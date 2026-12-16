@@ -28,7 +28,9 @@ import {
   buildRealtimeVideoMessage,
   buildToolResponseMessage,
   mapCopilotToolToGatewayRequest,
+  normalizeCopilotToolCall,
   resolveLiveProviderConfig,
+  safeJsonParse,
 } from "../runtime/live-providers.mjs";
 
 export {
@@ -49,7 +51,9 @@ export {
   buildRealtimeVideoMessage,
   buildToolResponseMessage,
   mapCopilotToolToGatewayRequest,
+  normalizeCopilotToolCall,
   resolveLiveProviderConfig,
+  safeJsonParse,
 };
 
 const LIVE_DIR = dirname(fileURLToPath(import.meta.url));

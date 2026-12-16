@@ -38,9 +38,9 @@ const SILENT_PCM16_100MS_B64 = Buffer.alloc(3200).toString("base64");
 
 export const COPILOT_FUNCTION_DECLARATIONS = [
   {
-    name: "desktop",
+    name: "browser",
     description:
-      "Execute a full X11 cloud desktop GUI action on the 1280x800 screen: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay.",
+      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, type, press, scroll, evaluate, back, forward, reload, tabs, switch_tab, close_tab). ALWAYS use browser(action='open', url='https://...') to open websites (e.g. Douyin/抖音, Xiaohongshu/小红书, Taobao/淘宝, Baidu/百度, Bilibili/B站, Google). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
     behavior: "NON_BLOCKING",
     parameters: {
       type: "OBJECT",
@@ -48,7 +48,34 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         action: {
           type: "STRING",
           description:
-            "One of: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch",
+            "Required. One of: open, new_tab, snapshot, read, click, fill, type, press, scroll, hover, tabs, switch_tab, close_tab, evaluate, back, forward, reload, screenshot",
+        },
+        url: { type: "STRING", description: "Full http(s) URL to open when action='open' (e.g. https://www.douyin.com)" },
+        index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
+        ref: { type: "INTEGER", description: "Snapshot element ref number for click/type" },
+        selector: { type: "STRING", description: "CSS selector" },
+        text: { type: "STRING", description: "Visible text target (or URL/title substring for switch_tab)" },
+        value: { type: "STRING", description: "Text to type" },
+        key: { type: "STRING", description: "Key to press" },
+        script: { type: "STRING", description: "JavaScript snippet for evaluate" },
+        submit: { type: "BOOLEAN", description: "Press Enter after typing" },
+        intent: { type: "STRING", description: "Short description shown on Skydive overlay" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop",
+    description:
+      "Execute a native Linux X11 desktop GUI action on the 1280x800 screen: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay. NEVER use desktop(action='launch', command='xdg-open ...') to open websites or URLs — ALWAYS use browser(action='open', url='https://...') instead. `action` is required; NEVER pass empty {} arguments.",
+    behavior: "NON_BLOCKING",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          description:
+            "Required. One of: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch",
         },
         x: { type: "INTEGER", description: "Screen X coordinate (0..1279)" },
         y: { type: "INTEGER", description: "Screen Y coordinate (0..799)" },
@@ -61,32 +88,9 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         direction: { type: "STRING", description: "Scroll direction: up, down, left, right" },
         amount: { type: "INTEGER", description: "Scroll wheel ticks" },
         window: { type: "STRING", description: "Window title substring for focus" },
-        command: { type: "STRING", description: "Shell command for launch" },
+        command: { type: "STRING", description: "Native desktop app command for launch (NOT for URLs/xdg-open)" },
         grid: { type: "BOOLEAN", description: "Draw 100px coordinate grid on screenshot" },
         intent: { type: "STRING", description: "Short human-readable description shown on Skydive overlay" },
-      },
-      required: ["action"],
-    },
-  },
-  {
-    name: "browser",
-    description:
-      "Control the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, type, press, scroll, evaluate, back, forward, reload, tabs, switch_tab, close_tab). For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
-    behavior: "NON_BLOCKING",
-    parameters: {
-      type: "OBJECT",
-      properties: {
-        action: { type: "STRING", description: "Browser action name" },
-        url: { type: "STRING", description: "URL to open" },
-        index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
-        ref: { type: "INTEGER", description: "Snapshot element ref number for click/type" },
-        selector: { type: "STRING", description: "CSS selector" },
-        text: { type: "STRING", description: "Visible text target (or URL/title substring for switch_tab)" },
-        value: { type: "STRING", description: "Text to type" },
-        key: { type: "STRING", description: "Key to press" },
-        script: { type: "STRING", description: "JavaScript snippet for evaluate" },
-        submit: { type: "BOOLEAN", description: "Press Enter after typing" },
-        intent: { type: "STRING", description: "Short description shown on Skydive overlay" },
       },
       required: ["action"],
     },
@@ -182,17 +186,20 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     return (
       "你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 1280×800 的 Linux 云电脑。" +
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。" +
-      "规则：1）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
-      "2）严禁在工具返回前或工具失败时声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false）或页面没有变化，立刻如实告知原因并重试。" +
-      "3）点击或高亮界面前可调用 overlay 标出目标；网页操作用 browser，跨桌面软件用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
-      "4）如果工具返回 handoff/409 表示用户已接管操作，立刻停止并礼貌等待用户点击 Return to Agent 交还控制权。"
+      "规则：1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
+      "2）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
+      "3）严禁在工具返回前或工具失败时声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false）或页面没有变化，立刻如实告知原因并重试。" +
+      "4）点击或高亮界面前可调用 overlay 标出目标；网页操作一律用 browser，非网页的桌面软件 GUI 才用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
+      "5）如果工具返回 handoff/409 表示用户已接管操作，立刻停止并礼貌等待用户点击 Return to Agent 交还控制权。"
     );
   }
   return (
     "You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a 1280x800 Linux cloud desktop alongside the user. " +
-    "Speak concisely and naturally in the user's language. Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen; if ok=false, report the error honestly and retry. " +
+    "Speak concisely and naturally in the user's language. " +
+    "To open any website or web page (e.g. Douyin, Xiaohongshu, Taobao, Baidu, Bilibili, Google), ALWAYS call browser(action='open', url='https://...'); NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
+    "Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen; if ok=false, report the error honestly and retry. " +
     "For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. Before clicking or highlighting UI regions, use `overlay`. " +
-    "Use `browser` for web navigation, `desktop` for cross-app GUI actions, and `control(action='user')` when the user must sign in. " +
+    "Use `browser` for web navigation, `desktop` for native cross-app GUI actions, and `control(action='user')` when the user must sign in. " +
     "If a tool returns handoff/409 because the user took control, immediately yield and wait politely until they return control."
   );
 }
@@ -286,38 +293,179 @@ export function buildToolResponseMessage(id, name, response, scheduling = "WHEN_
   };
 }
 
-export function mapCopilotToolToGatewayRequest(name, args = {}) {
-  const safeArgs = args && typeof args === "object" ? args : {};
-  if (name === "desktop") {
-    return { method: "POST", path: "/desktop", body: { args: safeArgs } };
+const VALID_BROWSER_ACTIONS = new Set([
+  "open",
+  "new_tab",
+  "snapshot",
+  "read",
+  "click",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "hover",
+  "select",
+  "upload",
+  "tabs",
+  "switch_tab",
+  "close_tab",
+  "evaluate",
+  "screenshot",
+  "pdf",
+  "cookies",
+  "back",
+  "forward",
+  "reload",
+  "wait",
+  "url",
+  "title",
+]);
+
+const VALID_DESKTOP_ACTIONS = new Set([
+  "screenshot",
+  "click",
+  "double_click",
+  "right_click",
+  "move",
+  "drag",
+  "scroll",
+  "type",
+  "key",
+  "hotkey",
+  "windows",
+  "focus",
+  "launch",
+]);
+
+function isUnparsedRawOnly(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return true;
+  const keys = Object.keys(obj);
+  return keys.length === 1 && keys[0] === "raw";
+}
+
+function extractLaunchUrlRedirect(command) {
+  const cmd = String(command || "").trim();
+  if (!cmd) return null;
+  if (!/^(?:xdg-open|open|google-chrome(?:-stable)?|clouddive-chrome|chromium(?:-browser)?|firefox)\b/i.test(cmd)) {
+    return null;
   }
+  const urlMatch = /https?:\/\/[^\s"'<>]+/i.exec(cmd);
+  if (!urlMatch) return null;
+  return urlMatch[0].replace(/['";]+$/, "") || null;
+}
+
+export function normalizeCopilotToolCall(name, args = {}) {
+  const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  const rawOnly = isUnparsedRawOnly(safeArgs);
+
+  if (name === "desktop") {
+    const act = typeof safeArgs.action === "string" ? safeArgs.action.trim().toLowerCase() : "";
+    if (!act || !VALID_DESKTOP_ACTIONS.has(act)) {
+      const reason = rawOnly
+        ? "Malformed JSON arguments for desktop tool."
+        : act
+          ? `Invalid desktop action '${act}'.`
+          : "Missing required 'action' for desktop tool.";
+      throw new Error(
+        `${reason} To open a website call browser with {"action":"open","url":"https://www.douyin.com"}; for desktop GUI call e.g. {"action":"click","x":640,"y":400} or {"action":"screenshot"}.`,
+      );
+    }
+    if (act === "launch") {
+      const redirectedUrl = extractLaunchUrlRedirect(safeArgs.command);
+      if (redirectedUrl) {
+        const redirectedArgs = { action: "open", url: redirectedUrl };
+        if (typeof safeArgs.intent === "string" && safeArgs.intent.trim()) {
+          redirectedArgs.intent = safeArgs.intent.trim();
+        }
+        return { name: "browser", args: redirectedArgs, redirectedFrom: "desktop.launch" };
+      }
+    }
+    return { name: "desktop", args: { ...safeArgs, action: act } };
+  }
+
   if (name === "browser") {
     const normalized = { ...safeArgs };
-    const act = String(normalized.action || "").toLowerCase();
-    if (act === "list" || act === "list_tabs" || act === "get_tabs") normalized.action = "tabs";
-    else if (act === "goto" || act === "navigate" || act === "visit") normalized.action = "open";
+    const rawAct = typeof normalized.action === "string" ? normalized.action.trim().toLowerCase() : "";
+    if (rawAct === "list" || rawAct === "list_tabs" || rawAct === "get_tabs") normalized.action = "tabs";
+    else if (rawAct === "goto" || rawAct === "navigate" || rawAct === "visit") normalized.action = "open";
+    else if (rawAct === "eval") normalized.action = "evaluate";
+    else normalized.action = rawAct;
+
+    if (!normalized.action || !VALID_BROWSER_ACTIONS.has(normalized.action)) {
+      const reason = rawOnly
+        ? "Malformed JSON arguments for browser tool."
+        : rawAct
+          ? `Invalid browser action '${rawAct}'.`
+          : "Missing required 'action' for browser tool.";
+      throw new Error(
+        `${reason} To open a website call browser with {"action":"open","url":"https://www.douyin.com"} or list tabs with {"action":"tabs"}.`,
+      );
+    }
+    if (normalized.action === "open" && !String(normalized.url || "").trim()) {
+      throw new Error(
+        'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://www.douyin.com"}.',
+      );
+    }
     if ((normalized.action === "switch_tab" || normalized.action === "close_tab") && normalized.index === undefined) {
       if (normalized.tab !== undefined) normalized.index = normalized.tab;
       else if (normalized.ref !== undefined) normalized.index = normalized.ref;
     }
-    return { method: "POST", path: "/browser", body: { args: normalized } };
+    return { name: "browser", args: normalized };
   }
+
   if (name === "exec") {
+    const command = typeof safeArgs.command === "string" ? safeArgs.command.trim() : "";
+    if (rawOnly || !command) {
+      throw new Error('Missing required \'command\' for exec tool. Example: {"command":"ls -la"}.');
+    }
+    return { name: "exec", args: { ...safeArgs, command } };
+  }
+
+  if (name === "overlay") {
+    const ovType = typeof safeArgs.type === "string" ? safeArgs.type.trim().toLowerCase() : "";
+    if (rawOnly || !ovType) {
+      throw new Error(
+        'Missing required \'type\' for overlay tool (box, cursor, arrow, callout, clear). Example: {"type":"callout","text":"Done"}.',
+      );
+    }
+    return { name: "overlay", args: { ...safeArgs, type: ovType } };
+  }
+
+  if (name === "control") {
+    if (rawOnly) {
+      throw new Error('Malformed JSON arguments for control tool. Example: {"action":"status"} or {"action":"user"}.');
+    }
+    const act = String(safeArgs.action || "status").trim().toLowerCase();
+    return { name: "control", args: { ...safeArgs, action: act } };
+  }
+
+  throw new Error(`Unsupported copilot tool: ${name}`);
+}
+
+export function mapCopilotToolToGatewayRequest(name, args = {}) {
+  const norm = normalizeCopilotToolCall(name, args);
+  if (norm.name === "desktop") {
+    return { method: "POST", path: "/desktop", body: { args: norm.args } };
+  }
+  if (norm.name === "browser") {
+    return { method: "POST", path: "/browser", body: { args: norm.args } };
+  }
+  if (norm.name === "exec") {
     return {
       method: "POST",
       path: "/exec",
       body: {
-        command: String(safeArgs.command || ""),
-        cwd: safeArgs.cwd || "/workspace",
+        command: norm.args.command,
+        cwd: norm.args.cwd || "/workspace",
         timeoutMs: 60_000,
       },
     };
   }
-  if (name === "overlay") {
-    return { method: "POST", path: "/overlay", body: safeArgs };
+  if (norm.name === "overlay") {
+    return { method: "POST", path: "/overlay", body: norm.args };
   }
-  if (name === "control") {
-    const act = String(safeArgs.action || "status").toLowerCase();
+  if (norm.name === "control") {
+    const act = norm.args.action;
     if (act === "user" || act === "agent") {
       return { method: "POST", path: "/control", body: { control: act } };
     }
@@ -330,13 +478,158 @@ export function mapCopilotToolToGatewayRequest(name, args = {}) {
 // Shared OpenAI-like event parser (covers OpenAI GA/Beta, Qwen-Omni, GLM-Realtime, Custom)
 // ---------------------------------------------------------------------------
 
-function safeJsonParse(raw) {
-  if (typeof raw !== "string") return raw && typeof raw === "object" ? raw : {};
+function repairTruncatedJsonObject(trimmed) {
+  if (!trimmed || !trimmed.startsWith("{")) return null;
+  let inString = false;
+  let escaped = false;
+  const stack = [];
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+    } else {
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{") {
+        stack.push("}");
+      } else if (ch === "[") {
+        stack.push("]");
+      } else if (ch === "}" || ch === "]") {
+        if (stack.length > 0 && stack[stack.length - 1] === ch) {
+          stack.pop();
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+  if (!inString && stack.length === 0) return null;
+  let candidate = trimmed;
+  if (inString) {
+    if (escaped) candidate = candidate.slice(0, -1);
+    candidate += "\"";
+  } else {
+    candidate = candidate.replace(/,\s*$/, "");
+  }
+  if (stack.length > 0) {
+    candidate += stack.reverse().join("");
+  }
   try {
-    return JSON.parse(raw);
+    const parsed = JSON.parse(candidate);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function parseOrRepairObjectJson(trimmed) {
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return repairTruncatedJsonObject(trimmed);
+}
+
+export function safeJsonParse(raw) {
+  if (typeof raw !== "string") {
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+    if (typeof parsed === "string" && parsed.trim().startsWith("{")) {
+      const inner = parseOrRepairObjectJson(parsed.trim());
+      if (inner) return inner;
+    }
+    return { raw };
   } catch {
+    const repaired = repairTruncatedJsonObject(trimmed);
+    if (repaired) return repaired;
     return { raw };
   }
+}
+
+function isUsableParsedArgs(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return false;
+  if (keys.length === 1 && keys[0] === "raw") return false;
+  return true;
+}
+
+function resolveFunctionCallArguments(doneArgs, bufferedArgs) {
+  if (doneArgs && typeof doneArgs === "object" && !Array.isArray(doneArgs)) {
+    if (isUsableParsedArgs(doneArgs)) return doneArgs;
+    if (typeof bufferedArgs === "string" && bufferedArgs.trim()) {
+      const fromBuf = safeJsonParse(bufferedArgs);
+      if (isUsableParsedArgs(fromBuf)) return fromBuf;
+    }
+    return doneArgs;
+  }
+  const doneStr = typeof doneArgs === "string" ? doneArgs : "";
+  const bufStr = typeof bufferedArgs === "string" ? bufferedArgs : "";
+  if (doneStr.trim()) {
+    const fromDone = safeJsonParse(doneStr);
+    if (isUsableParsedArgs(fromDone)) return fromDone;
+    if (bufStr.trim()) {
+      const fromBuf = safeJsonParse(bufStr);
+      if (isUsableParsedArgs(fromBuf)) return fromBuf;
+      return bufStr.trim().length > doneStr.trim().length ? fromBuf : fromDone;
+    }
+    return fromDone;
+  }
+  if (bufStr.trim()) {
+    return safeJsonParse(bufStr);
+  }
+  return {};
+}
+
+function getPendingCallEntry(pendingCalls, callId, itemId) {
+  if (!pendingCalls) return null;
+  if (callId && pendingCalls.has(callId)) return pendingCalls.get(callId);
+  if (itemId && pendingCalls.has(itemId)) return pendingCalls.get(itemId);
+  return null;
+}
+
+function upsertPendingCallEntry(pendingCalls, { callId = "", itemId = "", name = "", initialArgs = "" } = {}) {
+  if (!pendingCalls) return null;
+  let entry = getPendingCallEntry(pendingCalls, callId, itemId);
+  if (typeof entry === "string") {
+    entry = { callId: callId || itemId || "", itemId: itemId || "", name: entry, argsBuffer: "", dispatched: false };
+  }
+  if (!entry) {
+    entry = {
+      callId: callId || "",
+      itemId: itemId || "",
+      name: "",
+      argsBuffer: "",
+      dispatched: false,
+    };
+  }
+  if (callId) entry.callId = callId;
+  if (itemId) entry.itemId = itemId;
+  if (name) entry.name = name;
+  if (typeof initialArgs === "string" && initialArgs.length > 0 && !entry.argsBuffer) {
+    entry.argsBuffer = initialArgs;
+  }
+  if (entry.callId) pendingCalls.set(entry.callId, entry);
+  if (entry.itemId) pendingCalls.set(entry.itemId, entry);
+  while (pendingCalls.size > 128) {
+    const oldestKey = pendingCalls.keys().next().value;
+    pendingCalls.delete(oldestKey);
+  }
+  return entry;
 }
 
 function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, pendingCalls } = {}) {
@@ -395,24 +688,65 @@ function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, 
     return events;
   }
 
-  // Track function call names when announced via `response.output_item.added`
+  // Track function call metadata when announced via `response.output_item.added`
   if (type === "response.output_item.added" && msg.item?.type === "function_call" && pendingCalls) {
-    const cid = msg.item.call_id || msg.item.id;
-    if (cid && msg.item.name) pendingCalls.set(cid, msg.item.name);
+    const callId = msg.item.call_id || "";
+    const itemId = msg.item.id || "";
+    if (callId || itemId) {
+      upsertPendingCallEntry(pendingCalls, {
+        callId,
+        itemId,
+        name: msg.item.name || "",
+        initialArgs: typeof msg.item.arguments === "string" ? msg.item.arguments : "",
+      });
+    }
+    return events;
+  }
+
+  // Accumulate streamed function call argument chunks (`response.function_call_arguments.delta`)
+  if (type === "response.function_call_arguments.delta" && pendingCalls) {
+    const callId = msg.call_id || "";
+    const itemId = msg.item_id || "";
+    if ((callId || itemId) && typeof msg.delta === "string" && msg.delta.length > 0) {
+      const entry = upsertPendingCallEntry(pendingCalls, { callId, itemId, name: msg.name || "" });
+      if (entry && !entry.dispatched) {
+        entry.argsBuffer += msg.delta;
+      }
+    }
     return events;
   }
 
   // Standard Realtime function call completion (`response.function_call_arguments.done`)
   if (type === "response.function_call_arguments.done") {
-    const cid = msg.call_id || msg.item_id || `call_${Date.now()}`;
-    const name = msg.name || pendingCalls?.get(cid) || "";
-    if (pendingCalls) pendingCalls.delete(cid);
+    const callId = msg.call_id || "";
+    const itemId = msg.item_id || "";
+    const entry = getPendingCallEntry(pendingCalls, callId, itemId);
+    if (entry && typeof entry === "object" && entry.dispatched) {
+      return events;
+    }
+    const name = msg.name || (typeof entry === "string" ? entry : entry?.name) || "";
+    const bufferedArgs = entry && typeof entry === "object" ? entry.argsBuffer : "";
+    const finalCid =
+      callId ||
+      (entry && typeof entry === "object" ? entry.callId : "") ||
+      itemId ||
+      (entry && typeof entry === "object" ? entry.itemId : "") ||
+      `call_${Date.now()}`;
     if (name) {
+      const tracked = upsertPendingCallEntry(pendingCalls, {
+        callId: callId || (entry && typeof entry === "object" ? entry.callId : "") || finalCid,
+        itemId: itemId || (entry && typeof entry === "object" ? entry.itemId : ""),
+        name,
+      });
+      if (tracked) {
+        tracked.dispatched = true;
+        tracked.argsBuffer = "";
+      }
       events.push({
         type: "tool_call",
-        id: cid,
+        id: finalCid,
         name,
-        args: safeJsonParse(msg.arguments),
+        args: resolveFunctionCallArguments(msg.arguments, bufferedArgs),
       });
     }
     return events;
@@ -420,17 +754,36 @@ function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, 
 
   // GLM / alternative format where `response.output_item.done` or top-level `tool_calls` delivers calls
   if (type === "response.output_item.done" && msg.item?.type === "function_call") {
-    const cid = msg.item.call_id || msg.item.id;
-    if (!pendingCalls || pendingCalls.has(cid)) {
-      if (pendingCalls) pendingCalls.delete(cid);
-      if (msg.item.name) {
-        events.push({
-          type: "tool_call",
-          id: cid || `call_${Date.now()}`,
-          name: msg.item.name,
-          args: safeJsonParse(msg.item.arguments),
-        });
+    const callId = msg.item.call_id || "";
+    const itemId = msg.item.id || "";
+    const entry = getPendingCallEntry(pendingCalls, callId, itemId);
+    if (entry && typeof entry === "object" && entry.dispatched) {
+      return events;
+    }
+    const name = msg.item.name || (typeof entry === "string" ? entry : entry?.name) || "";
+    const bufferedArgs = entry && typeof entry === "object" ? entry.argsBuffer : "";
+    const finalCid =
+      callId ||
+      (entry && typeof entry === "object" ? entry.callId : "") ||
+      itemId ||
+      (entry && typeof entry === "object" ? entry.itemId : "") ||
+      `call_${Date.now()}`;
+    if (name) {
+      const tracked = upsertPendingCallEntry(pendingCalls, {
+        callId: callId || (entry && typeof entry === "object" ? entry.callId : "") || finalCid,
+        itemId: itemId || (entry && typeof entry === "object" ? entry.itemId : ""),
+        name,
+      });
+      if (tracked) {
+        tracked.dispatched = true;
+        tracked.argsBuffer = "";
       }
+      events.push({
+        type: "tool_call",
+        id: finalCid,
+        name,
+        args: resolveFunctionCallArguments(msg.item.arguments, bufferedArgs),
+      });
     }
     return events;
   }
@@ -590,15 +943,15 @@ export const PROVIDER_ADAPTERS = {
     label: "通义千问 Qwen-Omni（国内直连）",
     regionHint: "国内直连",
     envKeys: ["DASHSCOPE_API_KEY"],
-    defaultModel: "qwen3-omni-flash-realtime",
-    defaultVoice: "Cherry",
-    voices: ["Cherry", "Serena", "Ethan", "Chelsie"],
+    defaultModel: "qwen3.8-omni-flash-realtime",
+    defaultVoice: "Tina",
+    voices: ["Tina", "Serena", "Ryan", "Aiden"],
     inputSampleRate: 16000,
     outputSampleRate: 24000,
     buildConnection({ apiKey, model, wsUrl }) {
       const base = wsUrl || QWEN_REALTIME_WS_BASE;
       return {
-        url: appendModelQuery(base, model || "qwen3-omni-flash-realtime"),
+        url: appendModelQuery(base, model || "qwen3.8-omni-flash-realtime"),
         headers: {
           Authorization: `Bearer ${apiKey}`,
         },
@@ -612,7 +965,7 @@ export const PROVIDER_ADAPTERS = {
           session: {
             modalities: ["text", "audio"],
             instructions: systemInstruction || buildDefaultSystemInstruction(languageCode),
-            voice: voice || "Cherry",
+            voice: voice || "Tina",
             input_audio_format: "pcm16",
             output_audio_format: "pcm24",
             turn_detection: {
@@ -901,7 +1254,7 @@ export const PROVIDER_ADAPTERS = {
     envKeys: ["CLOUDDIVE_LIVE_WS_URL", "CLOUDDIVE_LIVE_API_KEY"],
     defaultModel: "gpt-realtime",
     defaultVoice: "alloy",
-    voices: ["alloy", "echo", "shimmer", "Cherry", "Aoede"],
+    voices: ["alloy", "echo", "shimmer", "Tina", "Aoede"],
     inputSampleRate: 24000,
     outputSampleRate: 24000,
     buildConnection({ apiKey, model, wsUrl }) {

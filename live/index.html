@@ -551,7 +551,11 @@ function startVoice() {
     } else if (msg.type === "tool_call") {
       appendMsg("tool", `${msg.name}(${JSON.stringify(msg.args).slice(0, 140)})`, "tool");
     } else if (msg.type === "tool_result") {
-      const detail = msg.ok ? (msg.url ? `OK · ${msg.url}` : "OK") : `FAILED: ${msg.error || "error"}`;
+      const detail = msg.ok
+        ? (msg.url ? `OK · ${msg.url}` : "OK")
+        : msg.handoff
+          ? "当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作"
+          : `FAILED: ${msg.error || "error"}`;
       appendMsg("tool", `${msg.name} -> ${detail}`, "tool");
     } else if (msg.type === "vision_frame") {
       const kbPart = msg.kb ? ` · ${msg.kb}KB` : "";

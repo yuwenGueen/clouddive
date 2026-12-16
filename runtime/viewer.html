@@ -2816,7 +2816,12 @@ function startBuiltInVoice() {
     } else if (msg.type === "tool_call") {
       setVoiceCaption("system", `执行操作: ${msg.name}(${msg.args?.action || msg.args?.type || ""})`);
     } else if (msg.type === "tool_result") {
-      if (!msg.ok) setVoiceCaption("system", `${msg.name} 失败: ${msg.error || "错误"}`);
+      if (msg.handoff) {
+        showToast("当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作", 4000);
+        setVoiceCaption("system", "当前由你控制画面，请先点击底部 Return to Agent 交还控制权");
+      } else if (!msg.ok) {
+        setVoiceCaption("system", `${msg.name} 失败: ${msg.error || "错误"}`);
+      }
     } else if (msg.type === "request_client_frame") {
       sendBuiltInCanvasFrame(Boolean(msg.force));
     } else if (msg.type === "error") {

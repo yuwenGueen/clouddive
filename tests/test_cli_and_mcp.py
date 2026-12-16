@@ -626,15 +626,15 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         args = parser.parse_args([
             "live",
             "--provider", "qwen",
-            "--model", "qwen3-omni-flash-realtime",
-            "--voice", "Cherry",
+            "--model", "qwen3.8-omni-flash-realtime",
+            "--voice", "Tina",
             "--ws-url", "wss://example.test/realtime",
             "--api-key", "sk-dummy",
             "--no-browser",
         ])
         self.assertEqual(args.provider, "qwen")
-        self.assertEqual(args.model, "qwen3-omni-flash-realtime")
-        self.assertEqual(args.voice, "Cherry")
+        self.assertEqual(args.model, "qwen3.8-omni-flash-realtime")
+        self.assertEqual(args.voice, "Tina")
         self.assertEqual(args.ws_url, "wss://example.test/realtime")
         self.assertEqual(args.api_key, "sk-dummy")
         self.assertTrue(args.no_browser)

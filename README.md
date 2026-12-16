@@ -230,7 +230,7 @@ CloudDive ships a shared multi-provider real-time voice + vision engine with two
 
 | Provider ID | Platform & Network | Default Model | Environment Variable | Default Voice | Sample Rate (In / Out) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`qwen`** | Alibaba Cloud DashScope Qwen-Omni-Realtime (**Direct in China**) | `qwen3-omni-flash-realtime` | `DASHSCOPE_API_KEY` | `Cherry` | 16kHz / 24kHz |
+| **`qwen`** | Alibaba Cloud DashScope Qwen-Omni-Realtime (**Direct in China**) | `qwen3.8-omni-flash-realtime` | `DASHSCOPE_API_KEY` | `Tina` | 16kHz / 24kHz |
 | **`glm`** | Zhipu AI GLM-Realtime (**Direct in China**) | `glm-realtime-air` | `ZHIPU_API_KEY` | `tongtong` | 16kHz / 24kHz |
 | **`gemini`** | Google Gemini 4 Live (v1beta `BidiGenerateContent`) | `gemini-4-live` | `GEMINI_API_KEY` | `Aoede` | 16kHz / 24kHz |
 | **`openai`** | OpenAI Realtime API (GA & Beta event compatible) | `gpt-realtime` | `OPENAI_API_KEY` | `alloy` | 24kHz / 24kHz |

@@ -228,7 +228,7 @@ CloudDive 内置共享多厂商实时语音+视觉引擎，支持两种使用模
 
 | 厂商 ID | 平台与网络 | 默认模型 | 环境变量 | 默认音色 | 采样率（入 / 出） |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`qwen`** | 阿里云百炼 通义千问 Qwen-Omni-Realtime（**国内直连**） | `qwen3-omni-flash-realtime` | `DASHSCOPE_API_KEY` | `Cherry` | 16kHz / 24kHz |
+| **`qwen`** | 阿里云百炼 通义千问 Qwen-Omni-Realtime（**国内直连**） | `qwen3.8-omni-flash-realtime` | `DASHSCOPE_API_KEY` | `Tina` | 16kHz / 24kHz |
 | **`glm`** | 智谱 AI GLM-Realtime（**国内直连**） | `glm-realtime-air` | `ZHIPU_API_KEY` | `tongtong` | 16kHz / 24kHz |
 | **`gemini`** | Google Gemini 4 Live（v1beta BidiGenerateContent） | `gemini-4-live` | `GEMINI_API_KEY` | `Aoede` | 16kHz / 24kHz |
 | **`openai`** | OpenAI Realtime API（兼容 GA & Beta 事件） | `gpt-realtime` | `OPENAI_API_KEY` | `alloy` | 24kHz / 24kHz |

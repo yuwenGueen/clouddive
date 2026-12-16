@@ -10,10 +10,37 @@ import {
   DEFAULT_LIVE_LANGUAGE,
   PROVIDER_ADAPTERS,
   connectUpstreamWebSocket,
+  isSecretEnvKey,
+  normalizeCopilotToolCall,
   resolveLiveProviderConfig,
 } from "./live-providers.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function sanitizeLogValue(val) {
+  if (typeof val !== "string") return val;
+  return val
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, "[REDACTED]")
+    .slice(0, 120);
+}
+
+function summarizeToolArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return "{}";
+  const safe = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (isSecretEnvKey(k) || /(?:token|secret|password|api_?key|authorization)/i.test(k)) {
+      safe[k] = "[REDACTED]";
+    } else if (typeof v === "string") {
+      safe[k] = sanitizeLogValue(v);
+    } else if (typeof v === "number" || typeof v === "boolean") {
+      safe[k] = v;
+    } else if (v && typeof v === "object") {
+      safe[k] = Array.isArray(v) ? `[Array(${v.length})]` : "{...}";
+    }
+  }
+  const text = JSON.stringify(safe);
+  return text.length > 180 ? `${text.slice(0, 177)}...` : text;
+}
 
 export function createLiveEngine({
   env = process.env,
@@ -184,8 +211,10 @@ export function createLiveEngine({
     activeSessions.add(sessionHandle);
 
     const resolveTabsAndRunTool = async (callName, rawArgs) => {
-      const callArgs = { ...(rawArgs || {}) };
-      if (callName === "browser" && callArgs.action === "switch_tab" && callArgs.index === undefined) {
+      const normalized = normalizeCopilotToolCall(callName, rawArgs);
+      const effectiveName = normalized.name;
+      const callArgs = { ...(normalized.args || {}) };
+      if (effectiveName === "browser" && callArgs.action === "switch_tab" && callArgs.index === undefined) {
         const query = String(callArgs.text || callArgs.url || callArgs.title || "").trim().toLowerCase();
         if (query) {
           try {
@@ -202,7 +231,8 @@ export function createLiveEngine({
           } catch {}
         }
       }
-      return executeTool(callName, callArgs);
+      const result = await executeTool(effectiveName, callArgs);
+      return { effectiveName, effectiveArgs: callArgs, result };
     };
 
     const connectProvider = ({ providerId, model, voice, lang }) => {
@@ -340,9 +370,14 @@ export function createLiveEngine({
             onActivity?.();
             sendClient({ type: "tool_call", id: ev.id, name: ev.name, args: ev.args || {} });
             void (async () => {
+              let effectiveName = ev.name;
+              let effectiveArgs = ev.args || {};
               let result;
               try {
-                result = await resolveTabsAndRunTool(ev.name, ev.args || {});
+                const execOut = await resolveTabsAndRunTool(ev.name, ev.args || {});
+                effectiveName = execOut.effectiveName;
+                effectiveArgs = execOut.effectiveArgs;
+                result = execOut.result;
               } catch (err) {
                 result = { ok: false, error: err instanceof Error ? err.message : String(err) };
               }
@@ -377,15 +412,25 @@ export function createLiveEngine({
                 id: ev.id,
                 name: ev.name,
                 ok: succeeded,
+                handoff: isHandoff,
                 error: succeeded ? undefined : toolPayload.error,
                 url: inner?.url,
               });
-              console.error(`${logPrefix} tool provider=${chosenId} name=${ev.name} ok=${succeeded} err=${toolPayload.error || ""}`);
+              const routeTag = effectiveName !== ev.name ? `${ev.name}->${effectiveName}` : ev.name;
+              const argsSummary = summarizeToolArgs(effectiveArgs);
+              console.error(
+                `${logPrefix} tool provider=${chosenId} name=${routeTag} args=${argsSummary} ok=${succeeded} err=${toolPayload.error || ""}`,
+              );
               if (upstream === peer && peer.readyState === 1) {
                 const respMsgs = adapter.buildToolResponseMessages(ev.id, ev.name, toolPayload);
                 for (const rm of respMsgs) sendUpstreamJson(rm);
               }
-              if (ev.name === "browser" || ev.name === "desktop") {
+              if (
+                ev.name === "browser" ||
+                ev.name === "desktop" ||
+                effectiveName === "browser" ||
+                effectiveName === "desktop"
+              ) {
                 void pushFreshVisionFrame({ force: true });
               }
             })();

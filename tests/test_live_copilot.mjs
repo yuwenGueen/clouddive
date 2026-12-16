@@ -6,7 +6,10 @@
 //   - Local live/copilot-server.mjs zero key exposure in HTML & /api/session-info
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   COPILOT_FUNCTION_DECLARATIONS,
   DEFAULT_LIVE_MODEL,
@@ -16,6 +19,7 @@ import {
   PROVIDER_ADAPTERS,
   PROVIDER_ORDER,
   QWEN_REALTIME_WS_BASE,
+  buildDefaultSystemInstruction,
   buildGeminiSetupMessage,
   buildRealtimeAudioMessage,
   buildRealtimeTextMessage,
@@ -23,7 +27,9 @@ import {
   buildToolResponseMessage,
   createCopilotServer,
   mapCopilotToolToGatewayRequest,
+  normalizeCopilotToolCall,
   resolveLiveProviderConfig,
+  safeJsonParse,
 } from "../live/copilot-server.mjs";
 import { createLiveEngine } from "../runtime/live-engine.mjs";
 import { connectUpstreamWebSocket, isSecretEnvKey } from "../runtime/live-providers.mjs";
@@ -49,11 +55,115 @@ assert.ok(setup.setup.inputAudioTranscription);
 assert.ok(setup.setup.outputAudioTranscription);
 
 const decls = setup.setup.tools[0].functionDeclarations;
-assert.deepEqual(decls.map((d) => d.name), ["desktop", "browser", "exec", "overlay", "control"]);
+assert.deepEqual(decls.map((d) => d.name), ["browser", "desktop", "exec", "overlay", "control"]);
 for (const d of decls) {
   assert.equal(d.behavior, "NON_BLOCKING", `Tool ${d.name} must declare behavior=NON_BLOCKING for Gemini 4 Live`);
 }
 assert.equal(COPILOT_FUNCTION_DECLARATIONS.length, 5);
+
+// 1b. Qwen 3.8 Realtime defaults & system instruction guidance
+assert.equal(PROVIDER_ADAPTERS.qwen.defaultModel, "qwen3.8-omni-flash-realtime");
+assert.equal(PROVIDER_ADAPTERS.qwen.defaultVoice, "Tina");
+assert.deepEqual(PROVIDER_ADAPTERS.qwen.voices, ["Tina", "Serena", "Ryan", "Aiden"]);
+const qwenConn = PROVIDER_ADAPTERS.qwen.buildConnection({ apiKey: "sk-test" });
+assert.ok(qwenConn.url.includes("model=qwen3.8-omni-flash-realtime"));
+const qwenSetup = PROVIDER_ADAPTERS.qwen.buildSetupMessages({});
+assert.equal(qwenSetup[0].session.voice, "Tina");
+assert.equal(qwenSetup[0].session.tools[0].name, "browser");
+const zhInst = buildDefaultSystemInstruction("cmn-CN");
+assert.ok(zhInst.includes("browser") && zhInst.includes("xdg-open"));
+const enInst = buildDefaultSystemInstruction("en-US");
+assert.ok(enInst.includes("browser") && enInst.includes("xdg-open"));
+
+// 1c. Truncated JSON repair & delta argument accumulation (including call_id/item_id aliasing & dedup)
+assert.deepEqual(
+  safeJsonParse('{"action": "launch", "command": "xdg-open https://www.douyin.com", "intent": "打开抖音网页'),
+  { action: "launch", command: "xdg-open https://www.douyin.com", intent: "打开抖音网页" },
+);
+assert.deepEqual(safeJsonParse('{"action":"open","url":"https://www.douyin.com"'), {
+  action: "open",
+  url: "https://www.douyin.com",
+});
+assert.deepEqual(safeJsonParse('{"action":"open","url":"https://www.douyin.com\\'), {
+  action: "open",
+  url: "https://www.douyin.com",
+});
+assert.deepEqual(safeJsonParse('{"action":"click","x":100,"y":200,'), {
+  action: "click",
+  x: 100,
+  y: 200,
+});
+assert.deepEqual(safeJsonParse('{"action":'), { raw: '{"action":' });
+assert.deepEqual(safeJsonParse(""), {});
+
+// Test delta accumulation with empty `done.arguments`, item_id/call_id aliasing, and output_item.done dedup
+{
+  const pendingCalls = new Map();
+  const state = { pendingCalls };
+  assert.deepEqual(
+    PROVIDER_ADAPTERS.qwen.parseServerMessage(
+      {
+        type: "response.output_item.added",
+        item: { id: "item_dy_1", call_id: "call_dy_1", type: "function_call", name: "browser", arguments: "" },
+      },
+      state,
+    ),
+    [],
+  );
+  // Delta arrives with only item_id in chunk 1 and call_id in chunk 2 (missing closing `"}`)
+  assert.deepEqual(
+    PROVIDER_ADAPTERS.qwen.parseServerMessage(
+      {
+        type: "response.function_call_arguments.delta",
+        item_id: "item_dy_1",
+        delta: '{"action":"open","url":"https://www.',
+      },
+      state,
+    ),
+    [],
+  );
+  assert.deepEqual(
+    PROVIDER_ADAPTERS.qwen.parseServerMessage(
+      {
+        type: "response.function_call_arguments.delta",
+        call_id: "call_dy_1",
+        delta: "douyin.com",
+      },
+      state,
+    ),
+    [],
+  );
+  // `done` has empty `arguments: ""` -> falls back to buffered deltas + repairs truncated JSON
+  const doneEvents = PROVIDER_ADAPTERS.qwen.parseServerMessage(
+    {
+      type: "response.function_call_arguments.done",
+      item_id: "item_dy_1",
+      arguments: "",
+    },
+    state,
+  );
+  assert.equal(doneEvents.length, 1);
+  assert.equal(doneEvents[0].type, "tool_call");
+  assert.equal(doneEvents[0].id, "call_dy_1");
+  assert.equal(doneEvents[0].name, "browser");
+  assert.deepEqual(doneEvents[0].args, { action: "open", url: "https://www.douyin.com" });
+
+  // Subsequent `response.output_item.done` for same call MUST NOT dispatch a duplicate tool_call
+  const dupEvents = PROVIDER_ADAPTERS.qwen.parseServerMessage(
+    {
+      type: "response.output_item.done",
+      item: {
+        id: "item_dy_1",
+        call_id: "call_dy_1",
+        type: "function_call",
+        name: "browser",
+        arguments: '{"action":"open","url":"https://www.douyin.com"}',
+      },
+    },
+    state,
+  );
+  assert.deepEqual(dupEvents, [], "output_item.done after function_call_arguments.done must not duplicate tool_call");
+}
 
 // 2. Realtime input builders & secret env detector
 const audMsg = buildRealtimeAudioMessage("AAAA");
@@ -112,6 +222,75 @@ assert.deepEqual(mapCopilotToolToGatewayRequest("control", { action: "status" })
   path: "/status",
 });
 assert.throws(() => mapCopilotToolToGatewayRequest("unknown_tool", {}));
+
+// 3b. Smart desktop(launch, xdg-open/google-chrome/open <url>) -> browser(open, url) fallback & strict action validation
+assert.deepEqual(
+  mapCopilotToolToGatewayRequest("desktop", {
+    action: "launch",
+    command: "xdg-open https://www.douyin.com",
+    intent: "打开抖音",
+  }),
+  {
+    method: "POST",
+    path: "/browser",
+    body: { args: { action: "open", url: "https://www.douyin.com", intent: "打开抖音" } },
+  },
+);
+assert.deepEqual(
+  mapCopilotToolToGatewayRequest("desktop", {
+    action: "launch",
+    command: "google-chrome --new-tab 'https://www.xiaohongshu.com/explore'",
+  }),
+  {
+    method: "POST",
+    path: "/browser",
+    body: { args: { action: "open", url: "https://www.xiaohongshu.com/explore" } },
+  },
+);
+assert.deepEqual(
+  mapCopilotToolToGatewayRequest("desktop", {
+    action: "launch",
+    command: "open https://www.baidu.com",
+  }),
+  {
+    method: "POST",
+    path: "/browser",
+    body: { args: { action: "open", url: "https://www.baidu.com" } },
+  },
+);
+// Normal desktop app launch stays on /desktop
+assert.deepEqual(
+  mapCopilotToolToGatewayRequest("desktop", {
+    action: "launch",
+    command: "xfce4-terminal --working-directory=/workspace",
+  }),
+  {
+    method: "POST",
+    path: "/desktop",
+    body: { args: { action: "launch", command: "xfce4-terminal --working-directory=/workspace" } },
+  },
+);
+// Empty {} or unparsed { raw } MUST be rejected (not silently treated as screenshot!)
+assert.throws(
+  () => mapCopilotToolToGatewayRequest("desktop", {}),
+  /Missing required 'action'.*browser.*douyin\.com/,
+);
+assert.throws(
+  () => mapCopilotToolToGatewayRequest("desktop", { raw: '{"action":' }),
+  /Malformed JSON arguments/,
+);
+assert.throws(
+  () => mapCopilotToolToGatewayRequest("browser", {}),
+  /Missing required 'action'.*browser.*douyin\.com/,
+);
+assert.throws(
+  () => mapCopilotToolToGatewayRequest("browser", { raw: "broken" }),
+  /Malformed JSON arguments/,
+);
+assert.equal(
+  normalizeCopilotToolCall("desktop", { action: "launch", command: "xdg-open https://www.douyin.com" }).name,
+  "browser",
+);
 
 // 4. Qwen precondition check: sends 100ms silent PCM16 primer BEFORE first image if no audio sent yet
 const qwenVidNoAudio = PROVIDER_ADAPTERS.qwen.buildVideoMessages("FAKEJPEG", { hasSentAudio: false });
@@ -193,9 +372,45 @@ mockUpstream.on("upgrade", (req, sock, head) => {
         // OpenAI / Qwen / GLM / Custom dialect
         if (msg.type === "session.update") {
           sendJson({ type: "session.updated", session: msg.session });
+        } else if (msg.type === "conversation.item.create" && msg.item?.type === "message") {
+          const txt = msg.item?.content?.[0]?.text || "";
+          rec.lastUserText = txt;
         } else if (msg.type === "response.create" && !rec.sentTool) {
           rec.sentTool = true;
-          if (dialect === "glm") {
+          if (rec.lastUserText === "test-empty-args") {
+            sendJson({
+              type: "response.function_call_arguments.done",
+              call_id: "qwen-empty-1",
+              name: "desktop",
+              arguments: "{}",
+            });
+          } else if (rec.lastUserText === "test-xdg-open-truncated") {
+            sendJson({
+              type: "response.output_item.added",
+              item: { id: "item-xdg-1", call_id: "call-xdg-1", type: "function_call", name: "desktop", arguments: "" },
+            });
+            sendJson({
+              type: "response.function_call_arguments.delta",
+              item_id: "item-xdg-1",
+              delta: '{"action":"launch","command":"xdg-open https://www.douyin.com","intent":"打开抖音网页',
+            });
+            sendJson({
+              type: "response.function_call_arguments.done",
+              item_id: "item-xdg-1",
+              arguments: "",
+            });
+            sendJson({
+              type: "response.output_item.done",
+              item: { id: "item-xdg-1", call_id: "call-xdg-1", type: "function_call", name: "desktop", arguments: "" },
+            });
+          } else if (rec.lastUserText === "test-handoff-409") {
+            sendJson({
+              type: "response.function_call_arguments.done",
+              call_id: "qwen-handoff-1",
+              name: "browser",
+              arguments: JSON.stringify({ action: "open", url: "https://www.douyin.com" }),
+            });
+          } else if (dialect === "glm") {
             sendJson({
               type: "response.output_item.added",
               item: { type: "function_call", call_id: `${dialect}-call-1`, name: "overlay" },
@@ -272,11 +487,15 @@ for (const secret of [
 }
 
 // Mount liveEngine on a local HTTP test server
+let simulateHandoff = false;
 const liveEngine = createLiveEngine({
   env: mockEnv,
   executeTool: async (name, args) => {
     toolCalls.push({ name, args });
-    return { ok: true, count: 1, items: [args] };
+    if (simulateHandoff) {
+      return { ok: false, httpStatus: 409, exitCode: 125, handoff: true, error: "Human controls desktop" };
+    }
+    return { ok: true, count: 1, items: [args], url: args?.url };
   },
   captureFrameBase64: async () => "RkFLRUpQRUc=",
 });
@@ -362,10 +581,73 @@ try {
   assert.equal(oaReady.inputSampleRate, 24000);
   sws.close(1000, "done");
   assert.ok(sev.some((e) => e.type === "session_meta" && e.provider === "openai"));
+
+  // Test LiveEngine rejecting empty {} desktop args (MUST return ok=false & NOT call executeTool!)
+  {
+    const callsBefore = toolCalls.length;
+    const { ws: ews, waitFor: ewait } = await openClientWs(`ws://127.0.0.1:${engPort}/viewer/live?provider=qwen`);
+    await ewait((e) => e.type === "ready" && e.provider === "qwen");
+    ews.send(JSON.stringify({ type: "text", text: "test-empty-args" }));
+    const tr = await ewait((e) => e.type === "tool_result" && e.id === "qwen-empty-1");
+    assert.equal(tr.ok, false, "Empty {} args MUST fail with ok=false");
+    assert.equal(tr.handoff, false);
+    assert.ok(String(tr.error || "").includes("Missing required 'action'"));
+    assert.equal(toolCalls.length, callsBefore, "Rejected empty {} call must NOT reach executeTool");
+    ews.close(1000, "done");
+    await new Promise((r) => setTimeout(r, 40));
+  }
+
+  // Test LiveEngine delta buffering + truncated JSON repair + desktop(launch, xdg-open) auto-routing to browser.open
+  {
+    const callsBefore = toolCalls.length;
+    const { ws: xws, waitFor: xwait } = await openClientWs(`ws://127.0.0.1:${engPort}/viewer/live?provider=qwen`);
+    await xwait((e) => e.type === "ready" && e.provider === "qwen");
+    xws.send(JSON.stringify({ type: "text", text: "test-xdg-open-truncated" }));
+    const tr = await xwait((e) => e.type === "tool_result" && e.id === "call-xdg-1");
+    assert.equal(tr.ok, true);
+    assert.equal(tr.url, "https://www.douyin.com");
+    assert.equal(toolCalls.length, callsBefore + 1, "Must execute exactly once (no duplicate from output_item.done)");
+    assert.equal(toolCalls[callsBefore].name, "browser");
+    assert.deepEqual(toolCalls[callsBefore].args, {
+      action: "open",
+      url: "https://www.douyin.com",
+      intent: "打开抖音网页",
+    });
+    xws.close(1000, "done");
+    await new Promise((r) => setTimeout(r, 40));
+  }
+
+  // Test LiveEngine forwarding handoff: true in tool_result on 409/125 takeover
+  {
+    simulateHandoff = true;
+    try {
+      const { ws: hws, waitFor: hwait } = await openClientWs(`ws://127.0.0.1:${engPort}/viewer/live?provider=qwen`);
+      await hwait((e) => e.type === "ready" && e.provider === "qwen");
+      hws.send(JSON.stringify({ type: "text", text: "test-handoff-409" }));
+      const tr = await hwait((e) => e.type === "tool_result" && e.id === "qwen-handoff-1");
+      assert.equal(tr.ok, false);
+      assert.equal(tr.handoff, true, "tool_result must propagate handoff: true on 409/125");
+      assert.ok(String(tr.error || "").includes("409/125"));
+      hws.close(1000, "done");
+      await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      simulateHandoff = false;
+    }
+  }
 } finally {
   liveEngine.shutdown();
   engineSrv.close();
   mockUpstream.close();
+}
+
+// 5b. Verify viewer.html shows Return to Agent toast when tool_result has handoff: true
+{
+  const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const viewerHtml = readFileSync(join(repoRoot, "runtime/viewer.html"), "utf8");
+  assert.ok(
+    viewerHtml.includes('showToast("当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作", 4000)'),
+    "viewer.html must show Return to Agent toast on handoff tool_result",
+  );
 }
 
 // 6. Local live/copilot-server.mjs serves multi-provider UI and NEVER leaks any API key or token
