@@ -341,6 +341,12 @@ printf '%s' "$GEMINI_API_KEY" | clouddive live setup --backend github --provider
 clouddive doctor --json
 ```
 
+### 麦克风与操作回执
+
+- Mac 优先使用内置麦克风。网页不会试开默认输入或 iPhone。首次使用若看不到设备名，请在浏览器的网站设置中允许麦克风，回到页面点「刷新」。可手选其他本地输入，选择只保存在当前网站。静音会释放麦克风。
+- 云端和本机窗口都会单独显示工具执行状态。识别到明确的操作指令后，缺少对应回执时会拦截模型的口头回报。若没有执行写操作，会再请求一次工具调用。页面跳转导致只读查询失败时可重试一次。执行回执只代表该步骤的结果，请以页面确认最终业务状态。
+- 千问报告 300 秒无响应时进入休眠。未静音时网页仍在本地检测声音，可以开口、输入文字或点「继续」建立新会话。停止语音可完全关闭麦克风。重连不回放旧操作，图片解码异常时会暂时切换为纯语音。
+
 ### 模式一：云端内置语音（推荐，电脑与 iPhone Safari 同一链接直接点 🎙️）
 
 1. 运行 `clouddive live setup --target cloud`（或 `both`），按当前后端自动拿到精确的 **CNB 密钥文件直达链接与占位符 YAML 模板**（自动感知 `CLOUDDIVE_SECRETS_REPO` 与 `CLOUDDIVE_SECRETS_FILE`）或通过 `--sync-github` 同步 **GitHub Codespaces Secrets**；也可参考 [`template/secrets.example.yml`](template/secrets.example.yml) 手动填写。
@@ -489,6 +495,7 @@ python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
 node tests/test_live_copilot.mjs
+node tests/test_live_reliability.mjs
 ```
 
 ---

@@ -343,6 +343,12 @@ printf '%s' "$GEMINI_API_KEY" | clouddive live setup --backend github --provider
 clouddive doctor --json
 ```
 
+### Microphone and execution status
+
+- On Mac the copilot prefers the built-in mic and skips iPhone and default inputs. If device labels are hidden, allow microphone access in the browser’s site settings, then click Refresh (刷新). Explicit choices are saved per origin. Mute releases the microphone.
+- Both clients show tool receipts separately. For recognized commands, the engine withholds narration without a matching result and can request one more tool call if no mutation ran. Only read operations retry once during a navigation race. Check the page for the final outcome of a multi-step task.
+- After Qwen reports 300 seconds without a response, the session sleeps. Speech detection remains local while unmuted. Speak, type or click Continue (继续) to start a new session. Stop voice to release the mic. Reconnection never replays past actions. Image decoding errors trigger an audio-only fallback.
+
 ### Mode 1: Built-In Cloud Voice (Recommended — One Link for Desktop & iPhone Safari 🎙️)
 
 1. Run `clouddive live setup --target cloud` (or `both`) to get the exact **CNB secrets file URL & placeholder YAML** (auto-aware of `CLOUDDIVE_SECRETS_REPO` & `CLOUDDIVE_SECRETS_FILE`) or to sync **GitHub Codespaces Secrets** via `--sync-github` / `gh secret set`. You can also edit your secrets file manually based on [`template/secrets.example.yml`](template/secrets.example.yml).
@@ -491,6 +497,7 @@ python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
 node tests/test_live_copilot.mjs
+node tests/test_live_reliability.mjs
 ```
 
 ---

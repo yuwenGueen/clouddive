@@ -1,0 +1,345 @@
+// Shared by the embedded viewer and localhost copilot. Never probe the default
+// Mac input with getUserMedia: even a short-lived probe can wake an iPhone.
+const phone = /iphone|continuity|连续互通|連續互通/i;
+const builtIn = /macbook|imac|built[ -]?in (?:microphone|mic)|internal mic|内建麦克风|内置麦克风|內建麥克風/i;
+const preference = "clouddive.mic.v1";
+
+export function microphoneOptions(devices, mac, saved = "") {
+  const inputs = devices.filter(d => d.kind === "audioinput" && d.deviceId && d.label &&
+    !["default", "communications"].includes(d.deviceId) && !(mac && phone.test(d.label)));
+  const selected = inputs.find(d => d.deviceId === saved) ||
+    (mac ? inputs.find(d => builtIn.test(d.label)) : null);
+  return { inputs, id: selected?.deviceId || "" };
+}
+
+// Retain fractional samples between blocks (notably on 44.1 kHz devices).
+export class Resampler {
+  constructor(inputRate, outputRate) {
+    this.step = inputRate / outputRate;
+    this.phase = 0;
+    this.sum = 0;
+    this.samples = 0;
+  }
+  convert(input) {
+    const out = new Int16Array(Math.ceil(input.length / this.step) + 1);
+    let n = 0;
+    for (const value of input) {
+      this.sum += value;
+      this.samples++;
+      this.phase++;
+      if (this.phase >= this.step) {
+        const sample = Math.min(1, Math.max(-1, this.sum / this.samples));
+        do {
+          out[n++] = sample * (sample < 0 ? 32768 : 32767);
+          this.phase -= this.step;
+        } while (this.phase >= this.step);
+        this.sum = this.samples = 0;
+      }
+    }
+    return out.subarray(0, n);
+  }
+}
+
+function workletSource() {
+  return Resampler.toString() + `
+class MicProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.reset(options.processorOptions.rate);
+    this.port.onmessage = e => this.reset(e.data);
+  }
+  reset(rate) {
+    this.resampler = new Resampler(sampleRate, rate);
+    this.block = new Int16Array(Math.round(rate * 0.032));
+    this.used = 0;
+  }
+  process(inputs) {
+    if (inputs[0]?.[0]) for (const sample of this.resampler.convert(inputs[0][0])) {
+      this.block[this.used++] = sample;
+      if (this.used === this.block.length) {
+        this.port.postMessage(this.block);
+        this.used = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("clouddive-mic", MicProcessor);`;
+}
+
+export class Playback {
+  constructor() {
+    this.sources = new Set();
+    this.next = 0;
+    this.target = 0.12;
+    this.underruns = 0;
+    this.carry = null;
+  }
+  stop() {
+    for (const source of this.sources) source.stop();
+    this.sources.clear();
+    this.next = 0;
+    this.carry = null;
+  }
+  play(ctx, data, rate) {
+    const bin = atob(data);
+    const bytes = new Uint8Array(bin.length + Number(this.carry !== null));
+    let offset = 0;
+    if (this.carry !== null) bytes[offset++] = this.carry;
+    for (let i = 0; i < bin.length; i++) bytes[offset++] = bin.charCodeAt(i);
+    this.carry = bytes.length % 2 ? bytes.at(-1) : null;
+    const pcm = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+    if (!pcm.length) return;
+    const audio = ctx.createBuffer(1, pcm.length, rate);
+    const channel = audio.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+    const source = ctx.createBufferSource();
+    source.buffer = audio;
+    source.connect(ctx.destination);
+    const now = ctx.currentTime;
+    // Grow on underrun, decay slowly during stable playback. Never leave a
+    // fresh gap merely because the next block arrived close to its deadline.
+    if (this.next && now > this.next && now - this.next < 0.5) {
+      this.target = Math.min(0.26, this.target + 0.04);
+      this.underruns++;
+    } else {
+      this.target = Math.max(0.09, this.target - audio.duration * 0.001);
+    }
+    const start = this.next > now ? this.next : now + this.target;
+    this.next = start + audio.duration;
+    this.sources.add(source);
+    source.onended = () => this.sources.delete(source);
+    source.start(start);
+  }
+}
+
+export function createVoiceAudio({ select, refresh, hint, send }) {
+  const mac = /Mac/i.test([navigator.userAgentData?.platform, navigator.platform, navigator.userAgent].join(" ")) &&
+    !/iPhone|iPad|iPod/i.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1 && navigator.platform === "MacIntel");
+  const media = navigator.mediaDevices;
+  const playback = new Playback();
+  let ctx, stream, source, node, gain, worklet, fallback;
+  let generation = 0, enabled = false, rate = 16000, saved = "";
+  try { saved = localStorage.getItem(preference) || ""; } catch {}
+
+  function unlock() {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    if (!ctx || ctx.state === "closed") ctx = new Audio();
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+  }
+  function release() {
+    generation++;
+    if (node?.port) node.port.onmessage = null;
+    if (node && !node.port) node.onaudioprocess = null;
+    for (const part of [source, node, gain]) part?.disconnect();
+    stream?.getTracks().forEach(t => t.stop());
+    stream = source = gain = node = null;
+  }
+  function transmit(pcm) {
+    if (!enabled || !stream) return;
+    const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    send(btoa(String.fromCharCode(...bytes)));
+  }
+  async function start() {
+    enabled = true;
+    release();
+    const epoch = generation;
+    hint.textContent = "";
+    try {
+      if (!ctx || !media?.getUserMedia) throw new Error("此浏览器不支持麦克风");
+      const list = await media.enumerateDevices();
+      if (epoch !== generation) return;
+      const { inputs, id } = microphoneOptions(list, mac, saved);
+      select.replaceChildren(new Option(mac ? "请选择麦克风" : "系统默认麦克风", ""));
+      for (const input of inputs) select.add(new Option(input.label, input.deviceId));
+      select.value = id;
+      if (mac && !id) {
+        hint.textContent = inputs.length ? "请选用本机麦克风，当前未开麦" :
+          "未开麦。请在浏览器网站设置中允许麦克风，再点「刷新」。也可输入文字。";
+        return;
+      }
+      const input = await media.getUserMedia({
+        video: false,
+        audio: { ...(id ? { deviceId: { exact: id } } : {}), echoCancellation: true,
+          noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
+      stream = input;
+      const track = stream.getAudioTracks()[0];
+      const actual = track.getSettings?.().deviceId;
+      if (mac && (phone.test(track.label) || (actual && actual !== id))) throw new Error("麦克风与选择不符，已停止");
+      track.onended = () => {
+        if (epoch !== generation) return;
+        release();
+        hint.textContent = "麦克风已断开，请重新选择";
+      };
+      if (ctx.audioWorklet && typeof AudioWorkletNode === "function") {
+        try {
+          if (!worklet) {
+            const url = URL.createObjectURL(new Blob([workletSource()], { type: "application/javascript" }));
+            worklet = ctx.audioWorklet.addModule(url).finally(() => URL.revokeObjectURL(url));
+          }
+          await worklet;
+          if (epoch !== generation) return;
+          node = new AudioWorkletNode(ctx, "clouddive-mic", { processorOptions: { rate } });
+          node.port.onmessage = e => { if (epoch === generation) transmit(e.data); };
+        } catch { /* Safari and restricted webviews support ScriptProcessor. */ }
+      }
+      if (epoch !== generation) return;
+      if (!node) {
+        fallback = new Resampler(ctx.sampleRate, rate);
+        node = ctx.createScriptProcessor(1024, 1, 1);
+        node.onaudioprocess = e => { if (epoch === generation) transmit(fallback.convert(e.inputBuffer.getChannelData(0))); };
+      }
+      source = ctx.createMediaStreamSource(stream);
+      gain = ctx.createGain();
+      gain.gain.value = 0;
+      source.connect(node);
+      node.connect(gain);
+      gain.connect(ctx.destination);
+    } catch {
+      if (epoch !== generation) return;
+      release();
+      hint.textContent = "未开麦，请检查权限和设备后点「刷新」。可继续输入文字。";
+    }
+  }
+  select.onchange = () => {
+    saved = select.value;
+    try { localStorage.setItem(preference, saved); } catch {}
+    if (enabled) void start();
+  };
+  refresh.onclick = () => { if (enabled) { unlock(); void start(); } };
+  return {
+    unlock, start,
+    setRate(value) {
+      if (!value || value === rate) return;
+      rate = value;
+      node?.port?.postMessage(value);
+      if (fallback) fallback = new Resampler(ctx.sampleRate, rate);
+    },
+    mute() { enabled = false; release(); hint.textContent = ""; },
+    play(data, hz) { unlock(); if (ctx) playback.play(ctx, data, hz); },
+    interrupt() { playback.stop(); },
+    endTurn() { playback.carry = null; },
+  };
+}
+
+// Dormant sessions keep speech detection local. No silence, video or audio
+// leaves the page until explicit resume, text, or two voiced input blocks.
+export function createVoiceSession({ socket, status, indicator, local = false }) {
+  const resume = document.getElementById("voiceResume");
+  const task = document.getElementById("voiceTask");
+  let state = "off", muted = false, label = "", voiced = 0, capturing = false;
+  const pending = [];
+  function send(msg) {
+    const ws = socket();
+    if (ws?.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify(msg));
+  }
+  const audio = createVoiceAudio({
+    select: document.getElementById("micDevice"),
+    refresh: document.getElementById("micRefresh"),
+    hint: document.getElementById("micHint"),
+    send(data) {
+      if (muted) return;
+      if (state === "ready") return send({ type: "audio", data });
+      if (state !== "sleeping" && state !== "waking") return;
+      pending.push(data);
+      if (pending.length > (state === "sleeping" ? 10 : 110)) pending.shift();
+      if (state === "sleeping") {
+        const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+        const pcm = new Int16Array(bytes.buffer);
+        const energy = pcm.reduce((s, v) => s + v * v, 0) / pcm.length;
+        voiced = energy > 600 ** 2 ? voiced + 1 : 0;
+        if (voiced >= 2) wake();
+      }
+    },
+  });
+  function display(message, live = false) {
+    indicator.className = (local ? "dot " : "") + (live ? "live" : "warn");
+    status.textContent = message;
+  }
+  function listening() {
+    const text = label + (muted ? " · 已静音" : " · 聆听中");
+    if (status.textContent !== text) display(text, true);
+  }
+  function wake() {
+    if (state !== "sleeping") return;
+    state = "waking";
+    resume.hidden = true;
+    display("正在恢复语音…");
+    send({ type: "resume" });
+  }
+  resume.onclick = () => { audio.unlock(); wake(); };
+  function stop() {
+    state = "off";
+    pending.length = voiced = 0;
+    resume.hidden = true;
+    audio.interrupt();
+    audio.mute();
+    capturing = muted = false;
+    task.textContent = "";
+  }
+  return {
+    unlock: audio.unlock, interrupt: audio.interrupt, setRate: audio.setRate, stop,
+    canSendFrame: () => state === "ready" && socket()?.bufferedAmount < 32768,
+    text(text) { wake(); send({ type: "text", text }); },
+    mute(value) {
+      muted = value;
+      if (value) {
+        pending.length = voiced = 0;
+        audio.mute();
+        capturing = false;
+        if (state === "ready") send({ type: "audio_end" });
+      } else if (state === "ready" || state === "sleeping") {
+        audio.unlock();
+        capturing = true;
+        void audio.start();
+        wake();
+      }
+      if (state === "ready") listening();
+      else if (state === "sleeping") display("闲置休眠，输入或点击继续");
+    },
+    handle(msg) {
+      if (msg.type === "session_meta") {
+        audio.setRate(msg.inputSampleRate);
+        if (state !== "waking") state = "connecting";
+        resume.hidden = true;
+      } else if (msg.type === "ready") {
+        audio.setRate(msg.inputSampleRate);
+        state = "ready";
+        label = (msg.label || msg.provider) + (msg.visionSuspended ? " · 纯语音" : "");
+        listening();
+        for (const data of pending.splice(0)) send({ type: "audio", data });
+        if (!capturing && !muted) {
+          capturing = true;
+          void audio.start();
+        }
+      } else if (msg.type === "sleeping") {
+        state = "sleeping";
+        voiced = pending.length = 0;
+        audio.interrupt();
+        resume.hidden = false;
+        display(muted ? "闲置休眠，输入或点击继续" : "闲置休眠，开口或输入继续");
+      } else if (msg.type === "reconnecting") {
+        state = "waking";
+        audio.interrupt();
+        display(msg.message);
+      } else if (msg.type === "error") {
+        display("语音提示 · " + msg.message);
+      } else if (msg.type === "audio" || msg.type === "transcript") {
+        if (state === "ready") listening();
+        if (msg.type === "audio") audio.play(msg.data, msg.sampleRate || 24000);
+      } else if (msg.type === "interrupted") audio.interrupt();
+      else if (msg.type === "turn_state" && msg.turnComplete) audio.endTurn();
+      else if (msg.type === "task_state") {
+        task.textContent = msg.message;
+        task.style.color = msg.state === "failed" ? "#fbbf24" : "#7dd3fc";
+      } else if (msg.type === "closed") {
+        stop();
+        display("连接断开，请重新开始语音");
+      }
+    },
+  };
+}

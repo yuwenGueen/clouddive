@@ -3,6 +3,7 @@
 // Mounted inside BOTH the container :18866 gateway (WSS /viewer/live)
 // AND the optional local copilot server (live/copilot-server.mjs, WS /ws/live).
 
+import { createLiveTasks } from "./live-tasks.mjs";
 import { createHash } from "node:crypto";
 import { encodeWsFrame, decodeWsFrames } from "./stream.mjs";
 import {
@@ -10,36 +11,27 @@ import {
   DEFAULT_LIVE_LANGUAGE,
   PROVIDER_ADAPTERS,
   connectUpstreamWebSocket,
-  isSecretEnvKey,
-  normalizeCopilotToolCall,
   resolveLiveProviderConfig,
 } from "./live-providers.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-function sanitizeLogValue(val) {
-  if (typeof val !== "string") return val;
-  return val
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, "[REDACTED]")
-    .slice(0, 120);
+export function safeDiagnostic(value) {
+  return String(value || "unknown")
+    .replace(/[\r\n\t]/g, " ")
+    .replace(/(?:https?|wss?):\/\/[^\s]+/gi, "[URL]")
+    .replace(/\bBearer\s+\S+|\bsk-[\w-]+/gi, "[REDACTED]")
+    .replace(/((?:token|authorization|api[_-]?key|secret|password|cookie)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,}]+)/gi, "$1[REDACTED]")
+    .replace(/[\w+\/=-]{40,}/g, "[REDACTED]")
+    .slice(0, 240);
 }
 
-function summarizeToolArgs(args) {
-  if (!args || typeof args !== "object" || Array.isArray(args)) return "{}";
-  const safe = {};
-  for (const [k, v] of Object.entries(args)) {
-    if (isSecretEnvKey(k) || /(?:token|secret|password|api_?key|authorization)/i.test(k)) {
-      safe[k] = "[REDACTED]";
-    } else if (typeof v === "string") {
-      safe[k] = sanitizeLogValue(v);
-    } else if (typeof v === "number" || typeof v === "boolean") {
-      safe[k] = v;
-    } else if (v && typeof v === "object") {
-      safe[k] = Array.isArray(v) ? `[Array(${v.length})]` : "{...}";
-    }
-  }
-  const text = JSON.stringify(safe);
-  return text.length > 180 ? `${text.slice(0, 177)}...` : text;
+export function validVisionFrame(data) {
+  if (typeof data !== "string" || data.length > 256 * 1024 || data.length % 4 ||
+      !data.startsWith("/9j/") || !/^[a-zA-Z0-9+/]+={0,2}$/.test(data)) return false;
+  const bytes = Buffer.from(data, "base64");
+  return bytes.length > 100 && bytes.readUInt16BE(bytes.length - 2) === 0xffd9 &&
+    bytes.includes(Buffer.from([0xff, 0xda])); // start of scan
 }
 
 export function createLiveEngine({
@@ -88,6 +80,13 @@ export function createLiveEngine({
     let activeVoice = "";
     let activeLang = url.searchParams.get("lang") || getConfig().publicInfo.languageCode || DEFAULT_LIVE_LANGUAGE;
     let upstreamReady = false;
+    let sleeping = false;
+    let reconnectTimer = null;
+    let recoveryAttempts = 0;
+    let pendingText = [];
+    let tasks;
+    let finishFrame;
+    let visionSuspended = false;
     let hasSentAudio = false;
     let lastAudioSentAt = 0;
     let pendingCalls = new Map();
@@ -131,6 +130,7 @@ export function createLiveEngine({
       if (closed || !b64 || !activeAdapter || !upstream || upstream.readyState !== 1 || !upstreamReady || !visionEnabled) {
         return false;
       }
+      if (visionSuspended || (source !== "canvas-640p" && !validVisionFrame(b64))) return false;
       const hash = createHash("sha1").update(b64).digest("hex");
       const now = Date.now();
       const ageMs = now - lastVisionSentAt;
@@ -160,13 +160,23 @@ export function createLiveEngine({
 
     const pushFreshVisionFrame = async ({ force = false } = {}) => {
       if (closed || !upstream || upstream.readyState !== 1 || !upstreamReady || !visionEnabled) return false;
+      if (visionSuspended) return false;
+      const owner = upstream;
       if (clientProvidesFrames) {
-        sendClient({ type: "request_client_frame", force });
-        return true;
+        return new Promise(resolve => {
+          const timer = setTimeout(() => finishFrame?.(false), 500);
+          finishFrame = sent => {
+            clearTimeout(timer);
+            finishFrame = null;
+            resolve(sent);
+          };
+          sendClient({ type: "request_client_frame", force });
+        });
       }
       if (typeof captureFrameBase64 !== "function") return false;
       try {
         const b64 = await captureFrameBase64();
+        if (upstream !== owner || clientProvidesFrames) return false;
         return sendVisionBase64(b64, { force, source: "cloud-640p" });
       } catch {
         return false;
@@ -175,7 +185,7 @@ export function createLiveEngine({
 
     const startVision = () => {
       stopVision();
-      if (!visionEnabled || currentFps <= 0 || !upstreamReady) return;
+      if (visionSuspended || !visionEnabled || currentFps <= 0 || !upstreamReady) return;
       if (clientProvidesFrames) {
         sendClient({ type: "request_client_frame", force: true });
         return;
@@ -194,6 +204,8 @@ export function createLiveEngine({
     };
 
     const closeUpstream = () => {
+      clearTimeout(reconnectTimer);
+      finishFrame?.(false);
       stopVision();
       upstreamReady = false;
       hasSentAudio = false;
@@ -206,6 +218,7 @@ export function createLiveEngine({
         upstream = null;
         try {
           old.removeAllListeners();
+          old.on("error", () => {});
           old.close(1000, "switching");
         } catch {}
       }
@@ -222,32 +235,23 @@ export function createLiveEngine({
     const sessionHandle = { close: cleanup };
     activeSessions.add(sessionHandle);
 
-    const resolveTabsAndRunTool = async (callName, rawArgs) => {
-      const normalized = normalizeCopilotToolCall(callName, rawArgs);
-      const effectiveName = normalized.name;
-      const callArgs = { ...(normalized.args || {}) };
-      if (effectiveName === "browser" && callArgs.action === "switch_tab" && callArgs.index === undefined) {
-        const query = String(callArgs.text || callArgs.url || callArgs.title || "").trim().toLowerCase();
-        if (query) {
-          try {
-            const tabsRes = await executeTool("browser", { action: "tabs" });
-            const innerTabs = tabsRes?.result?.tabs || tabsRes?.tabs || [];
-            const tokens = query.split(/[\s\-–—|:_/]+/).filter((t) => t.length >= 2);
-            for (let i = 0; i < innerTabs.length; i++) {
-              const hay = String(innerTabs[i]).toLowerCase();
-              if (hay.includes(query) || tokens.some((tok) => hay.includes(tok))) {
-                callArgs.index = i;
-                break;
-              }
-            }
-          } catch {}
-        }
+    const resume = () => {
+      if (!sleeping || closed) return;
+      connectProvider({ providerId: activeProviderId, model: activeModel, voice: activeVoice, lang: activeLang });
+    };
+
+    const submitText = text => {
+      if (!upstreamReady) {
+        if (pendingText.length < 5) pendingText.push(text);
+        resume();
+        return;
       }
-      const result = await executeTool(effectiveName, callArgs);
-      return { effectiveName, effectiveArgs: callArgs, result };
+      tasks.begin(text);
+      for (const m of activeAdapter.buildTextMessages(text)) sendUpstreamJson(m);
     };
 
     const connectProvider = ({ providerId, model, voice, lang }) => {
+      sleeping = false;
       closeUpstream();
       const { publicInfo, credentials } = getConfig();
       const wanted = String(providerId || "").toLowerCase();
@@ -308,10 +312,48 @@ export function createLiveEngine({
 
       const peer = wsConnector(connSpec.url, { headers: connSpec.headers, env });
       upstream = peer;
+      const diagnostic = value => {
+        let text = String(value || "unknown");
+        if (cred.apiKey) text = text.replaceAll(cred.apiKey, "[REDACTED]");
+        return safeDiagnostic(text);
+      };
+      let responseActive = false;
+      let continuation = null;
+      const current = () => upstream === peer && !closed;
+      const sendText = text => {
+        for (const m of adapter.buildTextMessages(text)) sendUpstreamJson(m);
+      };
+      tasks = createLiveTasks({
+        executeTool, current, emit: sendClient,
+        log: info => console.error(logPrefix, "tool", chosenId, safeDiagnostic(JSON.stringify(info))),
+        retry: () => sendText("上轮没有执行回执。仅对刚才明确要求、尚未执行的操作调用对应工具。不要口述计划、重复操作或猜测目标。"),
+        async respond(ev, output, { refresh, last, valid }) {
+          if (refresh && last) {
+            // Keep the reply bounded even if X11 or the viewer stalls.
+            let timer;
+            output.frameUpdated = await Promise.race([
+              pushFreshVisionFrame({ force: true }),
+              new Promise(resolve => { timer = setTimeout(() => resolve(false), 650); }),
+            ]);
+            clearTimeout(timer);
+          }
+          if (!valid()) return;
+          for (const msg of adapter.buildToolResponseMessages(ev.id, ev.name, output)) {
+            if (msg.type === "response.create") {
+              if (!last || !output.ok) continue;
+              if (responseActive) {
+                continuation = () => { if (valid()) sendUpstreamJson(msg); };
+                continue;
+              }
+            }
+            sendUpstreamJson(msg);
+          }
+        },
+      });
 
       peer.on("open", () => {
         if (upstream !== peer || closed) return;
-        console.error(`${logPrefix} upstream open provider=${chosenId} model=${activeModel} voice=${activeVoice}`);
+        console.error(logPrefix, "upstream open", chosenId, diagnostic(activeModel), diagnostic(activeVoice));
         const setupMsgs = adapter.buildSetupMessages({
           model: activeModel,
           voice: activeVoice,
@@ -338,6 +380,8 @@ export function createLiveEngine({
         } catch {
           return;
         }
+        if (!parsed || typeof parsed !== "object") return;
+        if (parsed.type === "response.created") responseActive = true;
         const events = adapter.parseServerMessage(parsed, { pendingCalls });
         for (const ev of events) {
           if (ev.type === "ready") {
@@ -350,12 +394,18 @@ export function createLiveEngine({
                 model: activeModel,
                 voice: activeVoice,
                 languageCode: activeLang,
+                visionSuspended,
                 inputSampleRate: adapter.inputSampleRate,
                 outputSampleRate: adapter.outputSampleRate,
               });
               startVision();
+              for (const text of pendingText.splice(0)) submitText(text);
             }
+          } else if (ev.type === "buffer_reset") {
+            hasSentAudio = false;
+            lastAudioSentAt = 0;
           } else if (ev.type === "audio") {
+            if (tasks.blockReply()) continue;
             onActivity?.();
             sendClient({
               type: "audio",
@@ -364,11 +414,27 @@ export function createLiveEngine({
               mimeType: `audio/pcm;rate=${ev.sampleRate || adapter.outputSampleRate}`,
             });
           } else if (ev.type === "interrupted") {
+            continuation = null;
+            tasks.begin();
             sendClient({ type: "interrupted" });
           } else if (ev.type === "transcript") {
             onActivity?.();
+            if (ev.role === "user") tasks.transcript(ev.text);
+            else {
+              tasks.modelTranscript(ev.text);
+              if (tasks.blockReply()) continue;
+            }
             sendClient({ type: "transcript", role: ev.role, text: ev.text });
           } else if (ev.type === "turn_complete") {
+            if (ev.turnComplete !== false) {
+              responseActive = false;
+              const next = continuation;
+              continuation = null;
+              if (!ev.cancelled) {
+                if (next) next();
+                else tasks.complete();
+              }
+            }
             if (activeProviderId === "qwen") {
               hasSentAudio = false;
               lastAudioSentAt = 0;
@@ -381,75 +447,16 @@ export function createLiveEngine({
           } else if (ev.type === "go_away") {
             sendClient({ type: "go_away", timeLeft: ev.timeLeft });
           } else if (ev.type === "error") {
-            sendClient({ type: "error", message: ev.message });
+            const message = diagnostic(ev.message);
+            console.error(logPrefix, "upstream event error", chosenId, message);
+            if (/image before append audio/i.test(message)) {
+              hasSentAudio = false;
+              lastAudioSentAt = 0;
+            }
+            sendClient({ type: "error", message });
           } else if (ev.type === "tool_call") {
             onActivity?.();
-            sendClient({ type: "tool_call", id: ev.id, name: ev.name, args: ev.args || {} });
-            void (async () => {
-              let effectiveName = ev.name;
-              let effectiveArgs = ev.args || {};
-              let result;
-              try {
-                const execOut = await resolveTabsAndRunTool(ev.name, ev.args || {});
-                effectiveName = execOut.effectiveName;
-                effectiveArgs = execOut.effectiveArgs;
-                result = execOut.result;
-              } catch (err) {
-                result = { ok: false, error: err instanceof Error ? err.message : String(err) };
-              }
-              const inner = result?.result && typeof result.result === "object" ? result.result : result;
-              const isHandoff = Boolean(result?.handoff || result?.httpStatus === 409 || result?.exitCode === 125);
-              const succeeded =
-                !isHandoff &&
-                result?.ok !== false &&
-                inner?.ok !== false &&
-                !(typeof result?.exitCode === "number" && result.exitCode !== 0);
-              const compactInner = inner && typeof inner === "object" ? { ...inner } : inner;
-              if (compactInner && typeof compactInner === "object") {
-                delete compactInner.timing;
-                if (typeof compactInner.snapshot === "string" && compactInner.snapshot.length > 1500) {
-                  compactInner.snapshot = compactInner.snapshot.slice(0, 1500) + "\n...(truncated)";
-                }
-              }
-              const toolPayload = succeeded
-                ? compactInner
-                : {
-                    ok: false,
-                    error: isHandoff
-                      ? "Human currently holds desktop control (409/125). Politely ask the user to click 'Return to Agent' first."
-                      : inner?.error || result?.error || `Tool failed (exitCode=${result?.exitCode ?? "?"})`,
-                    url: inner?.url,
-                    title: inner?.title,
-                    tabs: inner?.tabs,
-                    handoff: isHandoff,
-                  };
-              sendClient({
-                type: "tool_result",
-                id: ev.id,
-                name: ev.name,
-                ok: succeeded,
-                handoff: isHandoff,
-                error: succeeded ? undefined : toolPayload.error,
-                url: inner?.url,
-              });
-              const routeTag = effectiveName !== ev.name ? `${ev.name}->${effectiveName}` : ev.name;
-              const argsSummary = summarizeToolArgs(effectiveArgs);
-              console.error(
-                `${logPrefix} tool provider=${chosenId} name=${routeTag} args=${argsSummary} ok=${succeeded} err=${toolPayload.error || ""}`,
-              );
-              if (upstream === peer && peer.readyState === 1) {
-                const respMsgs = adapter.buildToolResponseMessages(ev.id, ev.name, toolPayload);
-                for (const rm of respMsgs) sendUpstreamJson(rm);
-              }
-              if (
-                ev.name === "browser" ||
-                ev.name === "desktop" ||
-                effectiveName === "browser" ||
-                effectiveName === "desktop"
-              ) {
-                void pushFreshVisionFrame({ force: true });
-              }
-            })();
+            tasks.enqueue(ev);
           }
         }
       });
@@ -457,18 +464,35 @@ export function createLiveEngine({
       peer.on("close", (evt) => {
         if (upstream !== peer || closed) return;
         const code = evt?.code ?? 1006;
-        const reason = evt?.reason || "";
-        console.error(`${logPrefix} upstream closed provider=${chosenId} code=${code} reason=${reason}`);
+        const reason = diagnostic(evt?.reason);
+        console.error(logPrefix, "upstream closed", chosenId, code, reason);
         upstream = null;
         upstreamReady = false;
+        finishFrame?.(false);
         stopVision();
+        if (chosenId === "qwen" && code === 1007 && /no response was generated for 300 seconds/i.test(reason)) {
+          sleeping = true;
+          sendClient({ type: "sleeping" });
+          return;
+        }
+        const imageError = code === 1007 && /broken data stream.*image/i.test(reason);
+        if ((imageError || [1006, 1011, 1012, 1013].includes(code)) && recoveryAttempts < 2) {
+          if (imageError) visionSuspended = true;
+          recoveryAttempts++;
+          sendClient({ type: "reconnecting", message: imageError ? "画面解码失败，正在切换至纯语音" : "连接波动，正在重连…" });
+          reconnectTimer = setTimeout(() => {
+            if (!closed && !upstream) connectProvider({ providerId: chosenId, model: activeModel, voice: activeVoice, lang: activeLang });
+          }, 400 * recoveryAttempts);
+          return;
+        }
         sendClient({ type: "closed", provider: chosenId, code, reason });
       });
 
       peer.on("error", (err) => {
         if (upstream !== peer || closed) return;
-        console.error(`${logPrefix} upstream error provider=${chosenId}: ${err?.message || "unknown"}`);
-        sendClient({ type: "error", provider: chosenId, message: err?.message || "Upstream WebSocket error." });
+        const message = diagnostic(err?.message);
+        console.error(logPrefix, "upstream error", chosenId, message);
+        sendClient({ type: "error", provider: chosenId, message });
       });
     };
 
@@ -483,6 +507,7 @@ export function createLiveEngine({
       lang: initialLang,
     });
 
+    let fragments = [], fragmentBytes = 0;
     const processClientFrames = () => {
       if (!rxBuf.length) return;
       const { frames, remaining } = decodeWsFrames(rxBuf);
@@ -496,21 +521,36 @@ export function createLiveEngine({
           try { socket.write(encodeWsFrame(0x0a, f.payload)); } catch { cleanup(); }
           continue;
         }
-        if (f.opcode !== 0x01) continue;
+        if (f.opcode === 0x01) {
+          fragments = [];
+          fragmentBytes = 0;
+        } else if (f.opcode !== 0x00 || !fragments.length) continue;
+        fragmentBytes += f.payload.length;
+        if (fragmentBytes > 512 * 1024) return cleanup();
+        fragments.push(f.payload);
+        if (!f.fin) continue;
+        const payload = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
+        fragments = [];
         let msg;
         try {
-          msg = JSON.parse(f.payload.toString("utf8"));
+          msg = JSON.parse(payload.toString("utf8"));
         } catch {
           continue;
         }
-        if (msg.type === "switch_provider") {
+        if (!msg || typeof msg !== "object") continue;
+        if (msg.type === "resume") {
+          resume();
+        } else if (msg.type === "switch_provider") {
+          pendingText = [];
+          recoveryAttempts = 0;
+          visionSuspended = false;
           connectProvider({
             providerId: msg.provider || "auto",
             model: msg.model || undefined,
             voice: msg.voice || undefined,
             lang: msg.lang || activeLang,
           });
-        } else if (msg.type === "audio" && typeof msg.data === "string" && activeAdapter && upstream?.readyState === 1) {
+        } else if (msg.type === "audio" && typeof msg.data === "string" && upstreamReady && activeAdapter && upstream?.readyState === 1) {
           onActivity?.();
           hasSentAudio = true;
           lastAudioSentAt = Date.now();
@@ -523,20 +563,20 @@ export function createLiveEngine({
             hasSentAudio = false;
             lastAudioSentAt = 0;
           }
-        } else if (msg.type === "text" && typeof msg.text === "string" && activeAdapter && upstream?.readyState === 1) {
+        } else if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim()) {
           onActivity?.();
-          for (const tm of activeAdapter.buildTextMessages(msg.text)) {
-            sendUpstreamJson(tm);
-          }
+          submitText(msg.text);
         } else if (msg.type === "interrupt" && activeAdapter && upstream?.readyState === 1) {
           const cancelMsg = activeAdapter.buildCancelMessage();
           if (cancelMsg) sendUpstreamJson(cancelMsg);
         } else if (msg.type === "frame" && typeof msg.data === "string") {
+          if (!upstreamReady || visionSuspended || !validVisionFrame(msg.data)) continue;
           if (!clientProvidesFrames) {
             clientProvidesFrames = true;
             stopVision();
           }
-          sendVisionBase64(msg.data, { force: Boolean(msg.force), source: "canvas-640p" });
+          const sent = sendVisionBase64(msg.data, { force: Boolean(msg.force), source: "canvas-640p" });
+          if (msg.force) finishFrame?.(sent);
         } else if (msg.type === "vision") {
           visionEnabled = Boolean(msg.enabled);
           if (Number.isFinite(Number(msg.fps)) && Number(msg.fps) > 0) {

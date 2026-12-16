@@ -994,7 +994,7 @@ const MIME_TYPES = {
 function viewerAssetPath(pathname) {
   if (pathname === "/viewer" || pathname === "/viewer/") return "/index.html";
   if (
-    /^\/viewer\/(?:index\.html|viewer-math\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
+    /^\/viewer\/(?:index\.html|viewer-math\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
     !pathname.includes("..")
   ) {
     return pathname.slice(7);
@@ -1136,13 +1136,14 @@ async function handle(req, res) {
   // Serve viewer static assets directly from Node
   const vPath = viewerAssetPath(url.pathname);
   if (vPath && (req.method === "GET" || req.method === "HEAD")) {
-    const isPublicStaticLib = vPath === "/viewer-math.mjs" || vPath.startsWith("/core/") || vPath.startsWith("/vendor/");
+    const isViewerModule = vPath === "/viewer-math.mjs" || vPath === "/live-audio.mjs";
+    const isPublicStaticLib = isViewerModule || vPath.startsWith("/core/") || vPath.startsWith("/vendor/");
     if (!isPublicStaticLib && !viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     let fullPath = resolve(VIEWER_DIR, vPath.slice(1));
     if (!fullPath.startsWith(VIEWER_DIR + "/")) return json(res, 403, { error: "forbidden" });
     let info = await stat(fullPath).catch(() => null);
-    if (!info?.isFile() && vPath === "/viewer-math.mjs") {
-      fullPath = resolve(RUNTIME_DIR, "viewer-math.mjs");
+    if (!info?.isFile() && isViewerModule) {
+      fullPath = resolve(RUNTIME_DIR, vPath.slice(1));
       info = await stat(fullPath).catch(() => null);
     }
     if (!info?.isFile() && vPath === "/index.html") {
@@ -1151,7 +1152,7 @@ async function handle(req, res) {
     }
     if (!info?.isFile()) return json(res, 404, { error: "not found" });
     const contentType = MIME_TYPES[extname(fullPath).toLowerCase()] || "application/octet-stream";
-    const cacheControl = vPath === "/index.html" ? "no-store" : "public, max-age=3600";
+    const cacheControl = vPath === "/index.html" || isViewerModule ? "no-store" : "public, max-age=3600";
     res.writeHead(200, {
       "content-type": contentType,
       "content-length": info.size,

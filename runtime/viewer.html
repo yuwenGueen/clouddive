@@ -379,6 +379,11 @@
       width: auto;
     }
   }
+  #micRow { display: flex; gap: 6px; align-items: center; }
+  #micDevice { flex: 1; min-width: 0; }
+  #micRow button, #micDevice { font-size: 12px; color: #e2e8f0; background: #1e293b; border: 1px solid #475569; padding: 4px 7px; border-radius: 7px; }
+  #micHint, #voiceTask { font-size: 12px; color: #fcd34d; overflow-wrap: anywhere; }
+  #micHint:empty, #voiceTask:empty { display: none; }
 </style>
 </head>
 <body>
@@ -453,6 +458,13 @@
     <div id="voiceStripTools">
       <select id="voiceStripProvider" aria-label="Switch voice provider"></select>
     </div>
+    <div id="micRow">
+      <select id="micDevice" aria-label="麦克风"><option>连接后选择麦克风</option></select>
+      <button type="button" id="micRefresh" title="刷新麦克风列表">刷新</button>
+      <button type="button" id="voiceResume" hidden>继续</button>
+    </div>
+    <div id="micHint" role="status"></div>
+    <div id="voiceTask" role="status"></div>
     <div id="voiceCaption">点击后直接开口说话，或在下方输入文字指令…</div>
     <form id="voiceTextForm">
       <input id="voiceTextInput" type="text" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
@@ -480,6 +492,7 @@
 </div>
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
+import { createVoiceSession } from "./live-audio.mjs";
 import {
   DEFAULT_DESK_W,
   DEFAULT_DESK_H,
@@ -617,18 +630,7 @@ let selectedVoiceProvider = "";
 let voiceActive = false;
 let voiceWs = null;
 let voiceMuted = false;
-let voiceMicStream = null;
-let voiceMicCtx = null;
-let voiceMicNode = null;
-let voiceMicSource = null;
-let voiceMicGain = null;
-let voiceWorkletUrl = null;
-let voicePlayCtx = null;
-let voiceNextPlayTime = 0;
-let voiceActiveSources = [];
-let voicePcmCarryByte = null;
-let voiceInputRate = 16000;
-let voiceOutputRate = 24000;
+const voice = createVoiceSession({ socket: () => voiceWs, status: voiceStatusLabel, indicator: voiceDot });
 let voiceVisionTimer = null;
 let voiceCaptionRole = "";
 let voiceStripCollapsed = false;
@@ -2463,160 +2465,6 @@ function setVoiceCaption(role, chunk, { append = false } = {}) {
   voiceCaption.scrollTop = voiceCaption.scrollHeight;
 }
 
-function unlockVoiceAudioSync() {
-  // iOS Safari requires creating and resuming AudioContext synchronously inside the user tap gesture.
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) return;
-  try {
-    if (!voicePlayCtx || voicePlayCtx.state === "closed") {
-      voicePlayCtx = new AudioCtx();
-    }
-    if (voicePlayCtx.state === "suspended") {
-      void voicePlayCtx.resume();
-    }
-  } catch {}
-  try {
-    if (!voiceMicCtx || voiceMicCtx.state === "closed") {
-      voiceMicCtx = new AudioCtx();
-    }
-    if (voiceMicCtx.state === "suspended") {
-      void voiceMicCtx.resume();
-    }
-  } catch {}
-}
-
-function stopVoicePlayback() {
-  for (const s of voiceActiveSources) {
-    try { s.stop(); } catch {}
-  }
-  voiceActiveSources = [];
-  voicePcmCarryByte = null;
-  if (voicePlayCtx) {
-    try { voiceNextPlayTime = voicePlayCtx.currentTime; } catch {}
-  }
-}
-
-function playVoicePcm(base64, sampleRate = voiceOutputRate || 24000) {
-  const rate = Math.max(8000, Math.min(48000, Number(sampleRate) || 24000));
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) return;
-  if (!voicePlayCtx || voicePlayCtx.state === "closed") voicePlayCtx = new AudioCtx();
-  if (voicePlayCtx.state === "suspended") void voicePlayCtx.resume();
-
-  const bin = atob(base64);
-  const offset = voicePcmCarryByte !== null ? 1 : 0;
-  const totalBytes = bin.length + offset;
-  if (totalBytes < 2) {
-    if (bin.length === 1) voicePcmCarryByte = bin.charCodeAt(0);
-    return;
-  }
-  const evenBytes = totalBytes - (totalBytes & 1);
-  const buf = new Uint8Array(evenBytes);
-  if (voicePcmCarryByte !== null) {
-    buf[0] = voicePcmCarryByte;
-    voicePcmCarryByte = null;
-  }
-  const copyLen = evenBytes - offset;
-  for (let i = 0; i < copyLen; i++) buf[i + offset] = bin.charCodeAt(i);
-  if (totalBytes & 1) {
-    voicePcmCarryByte = bin.charCodeAt(bin.length - 1);
-  }
-
-  const sampleCount = evenBytes >> 1;
-  const view = new DataView(buf.buffer);
-  const audioBuf = voicePlayCtx.createBuffer(1, sampleCount, rate);
-  const chan = audioBuf.getChannelData(0);
-  for (let i = 0; i < sampleCount; i++) {
-    chan[i] = view.getInt16(i * 2, true) / 32768;
-  }
-  const src = voicePlayCtx.createBufferSource();
-  src.buffer = audioBuf;
-  src.connect(voicePlayCtx.destination);
-  const now = voicePlayCtx.currentTime;
-  const startAt = voiceNextPlayTime > now + 0.005 ? voiceNextPlayTime : now + 0.04;
-  src.start(startAt);
-  voiceNextPlayTime = startAt + audioBuf.duration;
-  voiceActiveSources.push(src);
-  src.onended = () => {
-    voiceActiveSources = voiceActiveSources.filter((x) => x !== src);
-  };
-}
-
-function uint8ToBase64(u8) {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < u8.length; i += chunk) {
-    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
-
-function resampleFloat32ToInt16Base64(float32, inRate, targetRate) {
-  const outRate = Math.max(8000, Math.min(48000, Number(targetRate) || 16000));
-  if (inRate === outRate) {
-    const out = new Int16Array(float32.length);
-    for (let i = 0; i < float32.length; i++) {
-      const s = Math.max(-1, Math.min(1, float32[i] || 0));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return uint8ToBase64(new Uint8Array(out.buffer));
-  }
-  const ratio = inRate / outRate;
-  const outLen = Math.max(1, Math.floor(float32.length / ratio));
-  const out = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(float32.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-    let sum = 0;
-    for (let j = start; j < end; j++) sum += float32[j] || 0;
-    const s = Math.max(-1, Math.min(1, sum / (end - start)));
-    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-  return uint8ToBase64(new Uint8Array(out.buffer));
-}
-
-function createMicWorkletUrl() {
-  const src = `
-class CloudDiveMicProcessor extends AudioWorkletProcessor {
-  constructor(options) {
-    super();
-    this.targetRate = (options && options.processorOptions && options.processorOptions.targetRate) || 16000;
-    this.buffer = [];
-    this.port.onmessage = (e) => {
-      if (e.data && e.data.type === "setTargetRate" && e.data.targetRate > 0) {
-        this.targetRate = e.data.targetRate;
-        this.buffer = [];
-      }
-    };
-  }
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (!ch || !ch.length) return true;
-    for (let i = 0; i < ch.length; i++) this.buffer.push(ch[i]);
-    const needed = Math.max(1024, Math.floor(sampleRate * 0.085));
-    if (this.buffer.length >= needed) {
-      const ratio = sampleRate / this.targetRate;
-      const outLen = Math.max(1, Math.floor(this.buffer.length / ratio));
-      const out = new Int16Array(outLen);
-      for (let i = 0; i < outLen; i++) {
-        const start = Math.floor(i * ratio);
-        const end = Math.min(this.buffer.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-        let sum = 0;
-        for (let j = start; j < end; j++) sum += this.buffer[j];
-        const s = Math.max(-1, Math.min(1, sum / (end - start)));
-        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-      }
-      this.buffer = [];
-      this.port.postMessage(out.buffer, [out.buffer]);
-    }
-    return true;
-  }
-}
-registerProcessor("clouddive-mic-processor", CloudDiveMicProcessor);
-`;
-  return URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
-}
-
 function captureCanvasFrame640() {
   if (!rendered || activeCodec === "novnc") return "";
   if (!captureCanvas) {
@@ -2640,6 +2488,7 @@ function captureCanvasFrame640() {
 
 function sendBuiltInCanvasFrame(force = false) {
   if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
+  if (!voice.canSendFrame()) return;
   const b64 = captureCanvasFrame640();
   if (b64) {
     try { voiceWs.send(JSON.stringify({ type: "frame", data: b64, force })); } catch {}
@@ -2661,85 +2510,11 @@ function startVoiceVisionTimer() {
   }, 2000);
 }
 
-async function startBuiltInMic() {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    setVoiceCaption("system", "当前浏览器不支持麦克风，可直接输入文字指令");
-    return;
-  }
-  try {
-    voiceMicStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-    });
-    if (!voiceActive) {
-      voiceMicStream.getTracks().forEach((t) => t.stop());
-      voiceMicStream = null;
-      return;
-    }
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!voiceMicCtx || voiceMicCtx.state === "closed") voiceMicCtx = new AudioCtx();
-    if (voiceMicCtx.state === "suspended") await voiceMicCtx.resume().catch(() => {});
-
-    voiceMicSource = voiceMicCtx.createMediaStreamSource(voiceMicStream);
-    voiceMicGain = voiceMicCtx.createGain();
-    voiceMicGain.gain.value = 0;
-
-    let workletOk = false;
-    if (voiceMicCtx.audioWorklet && typeof AudioWorkletNode === "function") {
-      try {
-        voiceWorkletUrl = createMicWorkletUrl();
-        await voiceMicCtx.audioWorklet.addModule(voiceWorkletUrl);
-        if (!voiceActive) return;
-        const node = new AudioWorkletNode(voiceMicCtx, "clouddive-mic-processor", {
-          processorOptions: { targetRate: voiceInputRate },
-        });
-        node.port.onmessage = (e) => {
-          if (voiceMuted || !voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
-          const b64 = uint8ToBase64(new Uint8Array(e.data));
-          voiceWs.send(JSON.stringify({ type: "audio", data: b64 }));
-        };
-        voiceMicNode = node;
-        voiceMicSource.connect(node);
-        node.connect(voiceMicGain);
-        voiceMicGain.connect(voiceMicCtx.destination);
-        workletOk = true;
-      } catch {
-        if (voiceWorkletUrl) {
-          try { URL.revokeObjectURL(voiceWorkletUrl); } catch {}
-          voiceWorkletUrl = null;
-        }
-      }
-    }
-    if (!workletOk && typeof voiceMicCtx.createScriptProcessor === "function") {
-      const sp = voiceMicCtx.createScriptProcessor(2048, 1, 1);
-      sp.onaudioprocess = (e) => {
-        if (voiceMuted || !voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
-        const b64 = resampleFloat32ToInt16Base64(
-          e.inputBuffer.getChannelData(0),
-          voiceMicCtx.sampleRate,
-          voiceInputRate,
-        );
-        voiceWs.send(JSON.stringify({ type: "audio", data: b64 }));
-      };
-      voiceMicNode = sp;
-      voiceMicSource.connect(sp);
-      sp.connect(voiceMicGain);
-      voiceMicGain.connect(voiceMicCtx.destination);
-    }
-  } catch (err) {
-    setVoiceCaption("system", `麦克风不可用（${err?.message || "未授权"}），仍可直接发文字指令`);
-  }
-}
-
 async function stopBuiltInVoice() {
   voiceActive = false;
   voiceMuted = false;
   stopVoiceVisionTimer();
-  stopVoicePlayback();
-  if (voiceMicNode) { try { voiceMicNode.disconnect(); } catch {} voiceMicNode = null; }
-  if (voiceMicSource) { try { voiceMicSource.disconnect(); } catch {} voiceMicSource = null; }
-  if (voiceMicGain) { try { voiceMicGain.disconnect(); } catch {} voiceMicGain = null; }
-  if (voiceWorkletUrl) { try { URL.revokeObjectURL(voiceWorkletUrl); } catch {} voiceWorkletUrl = null; }
-  if (voiceMicStream) { voiceMicStream.getTracks().forEach((t) => t.stop()); voiceMicStream = null; }
+  voice.stop();
   if (voiceWs) {
     const old = voiceWs;
     voiceWs = null;
@@ -2751,20 +2526,12 @@ async function stopBuiltInVoice() {
   updateHud();
 }
 
-function updateVoiceInputSampleRate(rate) {
-  if (!Number.isFinite(Number(rate)) || Number(rate) <= 0) return;
-  voiceInputRate = Number(rate);
-  if (voiceMicNode && voiceMicNode.port) {
-    try { voiceMicNode.port.postMessage({ type: "setTargetRate", targetRate: voiceInputRate }); } catch {}
-  }
-}
-
 function startBuiltInVoice() {
   if (!liveInfo.available) {
     showToast("容器尚未配置实时语音 Key（支持千问/智谱/Gemini/OpenAI）", 2600);
     return;
   }
-  unlockVoiceAudioSync();
+  voice.unlock();
   voiceActive = true;
   voiceMuted = false;
   voiceStripCollapsed = false;
@@ -2786,30 +2553,22 @@ function startBuiltInVoice() {
     if (voiceWs !== ws) return;
     let msg;
     try { msg = JSON.parse(evt.data); } catch { return; }
+    voice.handle(msg);
     if (msg.type === "session_meta") {
       if (msg.provider) {
         selectedVoiceProvider = msg.provider;
         voiceProviderSelect.value = msg.provider;
         voiceStripProvider.value = msg.provider;
       }
-      if (msg.inputSampleRate) updateVoiceInputSampleRate(msg.inputSampleRate);
-      if (msg.outputSampleRate) voiceOutputRate = Number(msg.outputSampleRate);
       voiceStatusLabel.textContent = `连接 ${msg.label || msg.provider}...`;
     } else if (msg.type === "ready") {
-      if (msg.inputSampleRate) updateVoiceInputSampleRate(msg.inputSampleRate);
-      if (msg.outputSampleRate) voiceOutputRate = Number(msg.outputSampleRate);
-      voiceDot.className = "live";
-      voiceStatusLabel.textContent = `${msg.label || msg.provider} · 聆听中`;
       setVoiceCaption("system", "已连接，请直接开口说话或输入指令");
-      startVoiceVisionTimer();
-      if (!voiceMicStream) void startBuiltInMic();
-    } else if (msg.type === "audio") {
-      playVoicePcm(msg.data, msg.sampleRate || voiceOutputRate);
+      if (!msg.visionSuspended) startVoiceVisionTimer();
+    } else if (msg.type === "sleeping" || msg.type === "reconnecting") {
+      stopVoiceVisionTimer();
     } else if (msg.type === "interrupted") {
-      stopVoicePlayback();
       voiceCaptionRole = "";
     } else if (msg.type === "turn_state" && msg.turnComplete) {
-      voicePcmCarryByte = null;
       voiceCaptionRole = "";
     } else if (msg.type === "transcript") {
       setVoiceCaption(msg.role === "user" ? "user" : "model", msg.text || "", { append: true });
@@ -2825,21 +2584,25 @@ function startBuiltInVoice() {
     } else if (msg.type === "request_client_frame") {
       sendBuiltInCanvasFrame(Boolean(msg.force));
     } else if (msg.type === "error") {
-      voiceDot.className = "err";
-      voiceStatusLabel.textContent = "语音异常";
       setVoiceCaption("system", msg.message || "连接异常");
     } else if (msg.type === "closed") {
+      void stopBuiltInVoice();
+      voiceStrip.style.display = "flex";
       voiceDot.className = "";
       voiceStatusLabel.textContent = `连接已断开 (${msg.code || ""})`;
       setVoiceCaption("system", `会话已断开（${msg.reason || msg.code || "closed"}），可点击 🎙️ 重连`);
       stopVoiceVisionTimer();
-      stopVoicePlayback();
+      voice.interrupt();
     }
   };
   ws.onclose = () => {
     if (voiceWs === ws && voiceActive) {
+      voiceActive = false;
+      updateHud();
+      voice.stop();
+      stopVoiceVisionTimer();
       voiceDot.className = "";
-      voiceStatusLabel.textContent = "已断开";
+      voiceStatusLabel.textContent = "已断开，请重新开始语音";
     }
   };
 }
@@ -2850,7 +2613,7 @@ function handleVoiceProviderChange(nextId) {
   voiceProviderSelect.value = nextId;
   voiceStripProvider.value = nextId;
   if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
-    stopVoicePlayback();
+    voice.interrupt();
     voiceDot.className = "";
     voiceStatusLabel.textContent = `切换到 ${nextId}...`;
     setVoiceCaption("system", "正在切换厂商并重连…");
@@ -2875,9 +2638,7 @@ voiceMuteBtn.addEventListener("click", () => {
   voiceMuted = !voiceMuted;
   voiceMuteBtn.classList.toggle("muted", voiceMuted);
   voiceMuteBtn.textContent = voiceMuted ? "🎙️" : "🔇";
-  if (voiceMuted && voiceWs?.readyState === WebSocket.OPEN) {
-    try { voiceWs.send(JSON.stringify({ type: "audio_end" })); } catch {}
-  }
+  voice.mute(voiceMuted);
 });
 voiceCollapseBtn.addEventListener("click", () => {
   voiceStripCollapsed = !voiceStripCollapsed;
@@ -2893,7 +2654,7 @@ voiceTextForm.addEventListener("submit", (e) => {
   voiceTextInput.value = "";
   if (voiceWs?.readyState === WebSocket.OPEN) {
     setVoiceCaption("user", val);
-    voiceWs.send(JSON.stringify({ type: "text", text: val }));
+    voice.text(val);
   }
 });
 

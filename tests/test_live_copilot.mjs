@@ -35,6 +35,7 @@ import { createLiveEngine } from "../runtime/live-engine.mjs";
 import { connectUpstreamWebSocket, isSecretEnvKey } from "../runtime/live-providers.mjs";
 import { decodeWsFrames, encodeWsFrame } from "../runtime/stream.mjs";
 
+const JPEG = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAxAP/bAEMACAQEBAQEBQUFBQUFBgYGBgYGBgYGBgYGBgcHBwgICAcHBwYGBwcICAgICQkJCAgICAkJCgoKDAwLCw4ODhERFP/EAEsAAQEAAAAAAAAAAAAAAAAAAAAIAQEAAAAAAAAAAAAAAAAAAAAAEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAEAAQAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8An8AH/9k=";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 // 1. Protocol & adapter metadata assertions
@@ -332,6 +333,7 @@ mockUpstream.on("upgrade", (req, sock, head) => {
     auth: req.headers.authorization || "",
     messages: [],
   };
+  rec.sendJson = msg => sendJson(msg);
   mockSessions.push(rec);
 
   const sendJson = (obj) => {
@@ -497,7 +499,7 @@ const liveEngine = createLiveEngine({
     }
     return { ok: true, count: 1, items: [args], url: args?.url };
   },
-  captureFrameBase64: async () => "RkFLRUpQRUc=",
+  captureFrameBase64: async () => JPEG,
 });
 const engineSrv = createServer();
 engineSrv.on("upgrade", (req, sock, head) => liveEngine.handleUpgrade(req, sock, head));
@@ -639,7 +641,7 @@ try {
     const qwenPrimerEngine = createLiveEngine({
       env: mockEnv,
       executeTool: async (name, args) => ({ ok: true, name, args }),
-      captureFrameBase64: async () => "RkFLRUpQRUc=",
+      captureFrameBase64: async () => JPEG,
       qwenAudioPrimerWindowMs: 80,
     });
     const primerSrv = createServer();
@@ -659,7 +661,7 @@ try {
       qws.send(JSON.stringify({ type: "audio", data: "BBBBBB==" }));
       await new Promise((r) => setTimeout(r, 15));
       const beforeImmediateIdx = rec.messages.length;
-      qws.send(JSON.stringify({ type: "frame", data: "RlJBTUUx", force: true }));
+      qws.send(JSON.stringify({ type: "frame", data: JPEG, force: true }));
       await qwait((e) => e.type === "vision_frame" && e.count >= 2);
       await new Promise((r) => setTimeout(r, 20));
       const immediateSlice = rec.messages.slice(beforeImmediateIdx);
@@ -674,7 +676,7 @@ try {
       qws.send(JSON.stringify({ type: "text", text: "qwen-turn-reset" }));
       await qwait((e) => e.type === "turn_state" && e.turnComplete === true);
       const beforeAfterTurnIdx = rec.messages.length;
-      qws.send(JSON.stringify({ type: "frame", data: "RlJBTUUy", force: true }));
+      qws.send(JSON.stringify({ type: "frame", data: JPEG, force: true }));
       await qwait((e) => e.type === "vision_frame" && e.count >= 3);
       await new Promise((r) => setTimeout(r, 20));
       const afterTurnSlice = rec.messages.slice(beforeAfterTurnIdx);
@@ -688,7 +690,7 @@ try {
       // 3. Wait past audio silence window (> 80ms) without any audio -> next frame MUST also prepend silent primer
       await new Promise((r) => setTimeout(r, 110));
       const beforeStaleIdx = rec.messages.length;
-      qws.send(JSON.stringify({ type: "frame", data: "RlJBTUUz", force: true }));
+      qws.send(JSON.stringify({ type: "frame", data: JPEG, force: true }));
       await qwait((e) => e.type === "vision_frame" && e.count >= 4);
       await new Promise((r) => setTimeout(r, 20));
       const staleSlice = rec.messages.slice(beforeStaleIdx);
@@ -699,6 +701,15 @@ try {
         `Qwen must prepend silent audio primer when audio is stale, got: ${JSON.stringify(staleSlice)}`,
       );
 
+      for (const event of ["committed", "cleared"]) {
+        rec.sendJson({ type: "input_audio_buffer." + event });
+        const start = rec.messages.length;
+        await new Promise(r => setTimeout(r, 25));
+        qws.send(JSON.stringify({ type: "frame", data: JPEG, force: true }));
+        await qwait(e => e.type === "vision_frame" && e.count >= (event === "committed" ? 5 : 6));
+        await new Promise(r => setTimeout(r, 10));
+        assert.deepEqual(rec.messages.slice(start).map(m => m.type), ["input_audio_buffer.append", "input_image_buffer.append"]);
+      }
       qws.close(1000, "done");
       await new Promise((r) => setTimeout(r, 40));
     } finally {
@@ -738,6 +749,8 @@ const port = server.address().port;
 try {
   const html = await fetch(`http://127.0.0.1:${port}/`).then((r) => r.text());
   assert.ok(html.includes("CloudDive Live"));
+  assert.ok(html.includes('id="micDevice"'));
+  assert.ok((await fetch(`http://127.0.0.1:${port}/live-audio.mjs`).then(r => r.text())).includes("createVoiceSession"));
   assert.ok(html.includes('id="providerSelect"'));
   assert.ok(!html.includes("dummy-super-secret-gemini-key"));
   assert.ok(!html.includes("sk-dashscope-super-secret"));

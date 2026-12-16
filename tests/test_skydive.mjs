@@ -728,8 +728,11 @@ try {
   assert.ok(viewerHtml.includes('id="barVoiceBtn"'), "viewer.html missing #barVoiceBtn");
   assert.ok(viewerHtml.includes('id="voiceProviderSelect"'), "viewer.html missing #voiceProviderSelect");
   assert.ok(viewerHtml.includes('id="voiceStrip"') && viewerHtml.includes('id="voiceStripProvider"'), "viewer.html missing collapsible #voiceStrip");
-  assert.ok(viewerHtml.includes("function unlockVoiceAudioSync()"), "viewer.html missing synchronous iOS Safari AudioContext unlock");
-  assert.ok(viewerHtml.includes("AudioWorkletProcessor") && viewerHtml.includes("createScriptProcessor"), "viewer.html must support AudioWorklet + ScriptProcessorNode fallback");
+  const audioResponse = await fetch(`http://127.0.0.1:${gwPort}/viewer/live-audio.mjs`);
+  assert.equal(audioResponse.status, 200);
+  const audioModule = await audioResponse.text();
+  assert.ok(viewerHtml.includes("voice.unlock()") && audioModule.includes("ctx.resume()"), "missing synchronous audio unlock");
+  assert.ok(audioModule.includes("AudioWorkletProcessor") && audioModule.includes("createScriptProcessor"), "viewer.html must support AudioWorklet + ScriptProcessorNode fallback");
   assert.ok(viewerHtml.includes('withTicket("./live/providers")'), "viewer.html must fetch ./live/providers");
   assert.ok(viewerHtml.includes("./live?"), "viewer.html must connect WSS ./live");
 

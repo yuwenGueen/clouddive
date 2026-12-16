@@ -186,9 +186,9 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     return (
       "你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 1280×800 的 Linux 云电脑。" +
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。" +
-      "规则：1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
+      "收到操作请求时，第一步直接发起工具调用，禁止先口述计划或假装正在操作。仅在本轮工具已成功返回后汇报该步结果。规则：1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
       "2）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
-      "3）严禁在工具返回前或工具失败时声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false）或页面没有变化，立刻如实告知原因并重试。" +
+      "3）严禁在工具返回前或工具失败时声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false）或页面没有变化，如实告知原因，禁止重复点击或提交。" +
       "4）点击或高亮界面前可调用 overlay 标出目标；网页操作一律用 browser，非网页的桌面软件 GUI 才用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
       "5）如果工具返回 handoff/409 表示用户已接管操作，立刻停止并礼貌等待用户点击 Return to Agent 交还控制权。"
     );
@@ -197,7 +197,7 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     "You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a 1280x800 Linux cloud desktop alongside the user. " +
     "Speak concisely and naturally in the user's language. " +
     "To open any website or web page (e.g. Douyin, Xiaohongshu, Taobao, Baidu, Bilibili, Google), ALWAYS call browser(action='open', url='https://...'); NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
-    "Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen; if ok=false, report the error honestly and retry. " +
+    "Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen; if ok=false, report the error honestly. Do not repeat a mutation. Call tools first without narrating plans. " +
     "For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. Before clicking or highlighting UI regions, use `overlay`. " +
     "Use `browser` for web navigation, `desktop` for native cross-app GUI actions, and `control(action='user')` when the user must sign in. " +
     "If a tool returns handoff/409 because the user took control, immediately yield and wait politely until they return control."
@@ -637,7 +637,7 @@ function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, 
   if (!msg || typeof msg !== "object") return events;
   const type = String(msg.type || "");
 
-  if (type === "session.created" || type === "session.updated") {
+  if (type === "session.updated") {
     events.push({ type: "ready" });
     return events;
   }
@@ -648,6 +648,9 @@ function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, 
     return events;
   }
 
+  if (type === "input_audio_buffer.committed" || type === "input_audio_buffer.cleared") {
+    return [{ type: "buffer_reset" }];
+  }
   if (type === "input_audio_buffer.speech_started") {
     events.push({ type: "interrupted" });
     return events;
@@ -804,7 +807,15 @@ function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, 
   }
 
   if (type === "response.done" || type === "response.cancelled") {
-    events.push({ type: "turn_complete", interactionStatus: "IDLE" });
+    const cancelled = type === "response.cancelled" || ["cancelled", "failed", "incomplete"].includes(msg.response?.status);
+    if (!cancelled && Array.isArray(msg.response?.output)) {
+      for (const item of msg.response.output) {
+        if (item.type === "function_call" && item.status !== "cancelled") {
+          events.push(...parseOpenAiFamilyServerMessage({ type: "response.output_item.done", item }, { pendingCalls }));
+        }
+      }
+    }
+    events.push({ type: "turn_complete", interactionStatus: "IDLE", cancelled });
     return events;
   }
 
@@ -957,7 +968,7 @@ export const PROVIDER_ADAPTERS = {
         },
       };
     },
-    buildSetupMessages({ voice, languageCode, systemInstruction, tools }) {
+    buildSetupMessages({ model = "qwen3.8-omni-flash-realtime", voice, languageCode, systemInstruction, tools }) {
       return [
         {
           event_id: nextEventId(),
@@ -968,10 +979,11 @@ export const PROVIDER_ADAPTERS = {
             voice: voice || "Tina",
             input_audio_format: "pcm16",
             output_audio_format: "pcm24",
+            input_audio_transcription: { model: "qwen3-asr-flash-realtime" },
             turn_detection: {
-              type: "server_vad",
+              type: /^qwen3\.[58]-omni/i.test(model) ? "semantic_vad" : "server_vad",
               threshold: 0.5,
-              silence_duration_ms: 800,
+              silence_duration_ms: 600,
             },
             tools: toOpenAiTools(tools || COPILOT_FUNCTION_DECLARATIONS),
           },
@@ -986,10 +998,8 @@ export const PROVIDER_ADAPTERS = {
       };
     },
     buildAudioEndMessage() {
-      return {
-        event_id: nextEventId(),
-        type: "input_audio_buffer.commit",
-      };
+      // VAD commits automatically. An explicit empty commit causes an upstream error.
+      return null;
     },
     buildVideoMessages(base64Jpeg, { hasSentAudio = false } = {}) {
       // DashScope official requirement: at least one `input_audio_buffer.append` must precede `input_image_buffer.append`.
@@ -1093,10 +1103,8 @@ export const PROVIDER_ADAPTERS = {
       };
     },
     buildAudioEndMessage() {
-      return {
-        event_id: nextEventId(),
-        type: "input_audio_buffer.commit",
-      };
+      // VAD commits automatically. An explicit empty commit causes an upstream error.
+      return null;
     },
     buildVideoMessages(base64Jpeg) {
       return [
@@ -1194,7 +1202,8 @@ export const PROVIDER_ADAPTERS = {
       };
     },
     buildAudioEndMessage() {
-      return { type: "input_audio_buffer.commit" };
+      // VAD commits automatically. An explicit empty commit causes an upstream error.
+      return null;
     },
     buildVideoMessages(base64Jpeg) {
       return [
@@ -1285,7 +1294,8 @@ export const PROVIDER_ADAPTERS = {
       return { type: "input_audio_buffer.append", audio: base64Pcm };
     },
     buildAudioEndMessage() {
-      return { type: "input_audio_buffer.commit" };
+      // VAD commits automatically. An explicit empty commit causes an upstream error.
+      return null;
     },
     buildVideoMessages(base64Jpeg) {
       return [

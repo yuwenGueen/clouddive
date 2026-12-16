@@ -93,6 +93,7 @@ export function createCopilotServer(options = {}) {
   if (options.languageCode) overrides.languageCode = String(options.languageCode);
   if (options.wsUrl) overrides.wsUrl = String(options.wsUrl);
 
+  const audioModule = readFileSync(join(LIVE_DIR, "../runtime/live-audio.mjs"));
   const indexHtml = readFileSync(join(LIVE_DIR, "index.html"), "utf8");
 
   async function callGateway(method, path, body) {
@@ -175,6 +176,11 @@ export function createCopilotServer(options = {}) {
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       res.end(indexHtml);
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/live-audio.mjs") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" });
+      res.end(audioModule);
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/session-info") {
