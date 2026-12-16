@@ -6958,6 +6958,23 @@ def cmd_archives(cfg, args):
 
 
 def cmd_logs(cfg, args):
+    if getattr(args, "voice", None):
+        if args.session and args.voice != "show":
+            raise CloudDiveError("--session may only be used with --voice show.")
+        require_config(cfg)
+        active = resolve_active(cfg)
+        path = "/live/debug"
+        if args.voice in ("show", "status"):
+            query = urllib.parse.urlencode({"action": args.voice, "session": args.session, "limit": args.limit})
+            st, data = gateway_api(cfg, active, "GET", path + "?" + query)
+        else:
+            st, data = gateway_api(cfg, active, "POST", path, {"action": args.voice})
+        if st != 200 or not isinstance(data, dict) or not data.get("ok"):
+            if st == 409:
+                raise CloudDiveError("Multiple voice sessions. Enable logging in the intended viewer.")
+            raise CloudDiveError(f"Voice diagnostics unavailable (HTTP {st}). Check the running gateway version.")
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
     out = op_logs(cfg, sn=args.sn, stage=args.stage)
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
@@ -7617,6 +7634,10 @@ def build_parser():
     add_profile_args(p_lg)
     p_lg.add_argument("--sn", default="")
     p_lg.add_argument("--stage", default="")
+    p_lg.add_argument("--voice", nargs="?", const="show", choices=["status", "show", "on", "off", "clear"],
+                      help="Cloud voice diagnostics. Capture the current or next session for up to 30 minutes.")
+    p_lg.add_argument("--session", default="", help="Filter --voice show by session ID")
+    p_lg.add_argument("--limit", type=int, default=100, help="Number of voice events to show (max 600)")
     p_lg.set_defaults(func=cmd_logs)
 
     p_mcp = sub.add_parser("mcp", help="Run standard JSON-RPC 2.0 stdio MCP server")

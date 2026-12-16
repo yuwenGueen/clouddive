@@ -148,6 +148,15 @@ try {
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/status`)).status, 401);
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=500`)).status, 401);
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/viewer/live/providers`)).status, 401);
+  const debugUrl = `http://127.0.0.1:${gwPort}/live/debug`;
+  assert.equal((await fetch(debugUrl)).status, 401);
+  assert.equal((await fetch(debugUrl, { method: "POST", body: '{"action":"on"}' })).status, 401);
+  assert.equal((await fetch(debugUrl + "?action=clear", { headers: authHeaders })).status, 400);
+  for (const action of ["on", "off"]) {
+    const res = await fetch(debugUrl, { method: "POST", headers: authHeaders, body: JSON.stringify({ action }) });
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal((await res.json()).armed, action === "on");
+  }
   // Unauthenticated WSS /viewer/live upgrade must return 401
   await new Promise((resolve, reject) => {
     const ws = connectUpstreamWebSocket(`ws://127.0.0.1:${gwPort}/viewer/live?provider=custom`);

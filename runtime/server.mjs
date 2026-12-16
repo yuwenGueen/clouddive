@@ -423,6 +423,7 @@ function isReadOnlyProbe(req) {
   return (
     pathname === "/health" ||
     pathname === "/status" ||
+    pathname === "/live/debug" ||
     pathname === "/overlay" ||
     pathname === "/control/wait" ||
     pathname === "/viewer/state" ||
@@ -1164,6 +1165,18 @@ async function handle(req, res) {
 
   // All remaining API routes require Bearer token.
   if (!bearerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+
+  if (url.pathname === "/live/debug") {
+    const read = req.method === "GET";
+    if (!read && req.method !== "POST") return json(res, 405, { error: "Method not allowed" });
+    const params = read ? Object.fromEntries(url.searchParams) : await readJson(req, 1024);
+    const action = params?.action || "status";
+    if (!(read ? ["show", "status"] : ["on", "off", "clear"]).includes(action)) {
+      return json(res, 400, { error: "Invalid debug action" });
+    }
+    const result = liveEngine.debugApi(action, params.session, params.limit);
+    return json(res, result.ok ? 200 : 409, result, { "cache-control": "no-store" });
+  }
 
   if (req.method === "GET" && url.pathname === "/status") {
     const [chrome, novnc, runtime] = await Promise.all([

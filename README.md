@@ -359,6 +359,12 @@ clouddive doctor --json
    - Barge-in voice interruption (VAD `interrupted`) flushes playback instantly; active voice sessions keep the idle timer alive so the container won't shut down mid-conversation.
    - All model API keys live strictly in the `:18866` gateway process memory for outbound WSS connections and are **forcibly stripped** before spawning `/exec`, Chrome, or any desktop process — completely invisible inside the cloud desktop.
 
+#### Voice diagnostics
+
+Enable **调试日志** in either voice panel and export or clear the current session before disconnecting. Capture is off by default. Events include available transcripts, text commands, model replies (`blocked` indicates gateway suppression), tool summaries, timing and failure categories. A successful receipt means the executor reported success. Diagnostics omit raw media, typed tool values and page bodies. Redaction is best effort. Avoid speaking secrets and review exports before sharing.
+
+On the cloud gateway, `clouddive logs --voice on` enables the sole current session or arms the next connection for up to 30 minutes from activation. Run `clouddive logs --voice show` for the latest 100 events, optionally with `--session ID` or `--limit 600`. Use `--voice status` to check, `--voice off` to stop, or `--voice clear` to erase all sessions on the gateway. Events stay in process memory for one hour, capped at 600 across sessions. Restarting clears them.
+
 ### Mode 2: Local `clouddive live` (Keys Stay Strictly on `127.0.0.1`)
 
 Prefer never storing LLM API keys in cloud secrets? Configure once with `clouddive live setup --target local` and launch directly — `clouddive live` automatically loads `CLOUDDIVE_LIVE_*` and provider keys from your active `config.env` / `secrets.env` (explicit shell environment variables and CLI flags still take precedence):
@@ -498,6 +504,7 @@ node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs
+node tests/test_live_debug.mjs
 ```
 
 ---

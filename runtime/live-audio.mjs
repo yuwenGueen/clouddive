@@ -309,6 +309,23 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     if (ws?.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify(msg));
   }
+  const toggle = document.getElementById("debugToggle");
+  const download = document.getElementById("debugExport");
+  const clear = document.getElementById("debugClear");
+  const note = document.getElementById("voiceDebugNote");
+  function debugStatus(msg) {
+    toggle.disabled = download.disabled = clear.disabled = !msg;
+    toggle.checked = Boolean(msg?.enabled);
+    note.textContent = msg?.enabled
+      ? "记录转写、回复和操作至 " + new Date(msg.until).toLocaleTimeString() + "，请勿口述敏感信息。"
+      : "";
+  }
+  toggle.onchange = () => {
+    toggle.disabled = true;
+    send({ type: "debug", action: toggle.checked ? "on" : "off" });
+  };
+  download.onclick = () => send({ type: "debug", action: "export" });
+  clear.onclick = () => send({ type: "debug", action: "clear" });
   const audio = createVoiceAudio({
     select: document.getElementById("micDevice"),
     refresh: document.getElementById("micRefresh"),
@@ -360,6 +377,7 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     audio.mute();
     capturing = muted = false;
     task.textContent = "";
+    debugStatus(null);
   }
   return {
     unlock: audio.unlock, interrupt: audio.interrupt, setRate: audio.setRate, stop,
@@ -382,7 +400,17 @@ export function createVoiceSession({ socket, status, indicator, local = false })
       else if (state === "sleeping") display("闲置休眠，输入或点击继续");
     },
     handle(msg) {
-      if (msg.type === "session_meta") {
+      if (msg.type === "debug_status") {
+        debugStatus(msg);
+      } else if (msg.type === "debug_export") {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(msg.rows, null, 2)], { type: "application/json" }));
+        link.download = "clouddive-voice-" + msg.session + ".json";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      } else if (msg.type === "debug_cleared") {
+        note.textContent = "本次已清空。" + (toggle.checked ? "仍在记录，请勿口述敏感信息。" : "");
+      } else if (msg.type === "session_meta") {
         audio.setRate(msg.inputSampleRate);
         if (state !== "waking") state = "connecting";
         resume.hidden = true;

@@ -1,0 +1,209 @@
+// Volatile diagnostics. Never send transcripts to stdout, the workspace or
+// the state archive. CLI access requires the gateway bearer credential.
+import { randomUUID } from "node:crypto";
+
+const SESSION_MS = 30 * 60_000;
+const RETENTION_MS = 60 * 60_000;
+const LIMIT = 600;
+const MASK = "[已隐藏]";
+
+export function redactText(value, secrets = []) {
+  let text = String(value ?? "").slice(0, 8192);
+  for (const secret of secrets) if (secret) text = text.replaceAll(secret, MASK);
+  if (/密码|口令|验证码|校验码|动态码|密钥|银行卡|身份证|住址|私钥|password|passcode|cookie|authorization|\b(?:otp|pin|token|secret|bearer)\b|api[_ -]?key|access[_ -]?token/i.test(text)) return MASK;
+  return text
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+    .replace(/(?:https?|wss?):\/\/\S+|data:[^\s]+/gi, "[URL]")
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, MASK)
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]+|[a-zA-Z0-9+/_=-]{28,}/g, MASK)
+    .replace(/(?:\d[ .()-]*){4,}|[零一二三四五六七八九幺〇]{4,}/g, MASK)
+    .slice(0, 1200);
+}
+
+// Explicit allowlist: never serialize free-form tool args, input values,
+// command lines, page snapshots, scripts, output bodies or cookies.
+export function safeArgs(name, args, clean) {
+  const fields = {};
+  for (const key of ["index", "ref", "x", "y", "amount", "submit"]) {
+    if (["number", "boolean"].includes(typeof args?.[key])) fields[key] = args[key];
+  }
+  const action = args?.action;
+  if (name === "browser" && ["click", "hover", "switch_tab"].includes(action) && typeof args.text === "string") {
+    fields.text = clean(args.text).slice(0, 80);
+  }
+  if (typeof args?.selector === "string") {
+    fields.selector = clean(args.selector.slice(0, 512).replace(/\[.*?\]|(["']).*?\1/g, "…")).slice(0, 100);
+  }
+  if (typeof args?.url === "string") {
+    try { fields.host = clean(new URL(args.url).hostname); } catch { fields.host = "invalid"; }
+  }
+  if (["type", "fill"].includes(action)) {
+    fields.hasValue = typeof args.value === "string";
+    fields.hasText = typeof args.text === "string";
+  }
+  return fields;
+}
+
+export function failureCategory(error, handoff) {
+  if (handoff) return "human_control";
+  if (/Turn superseded/.test(error)) return "superseded";
+  if (/Previous step failed/.test(error)) return "previous_step_failed";
+  if (/requires a 'value' string/.test(error)) return "missing_value";
+  if (/execution context was destroyed|because of a navigation/i.test(error)) return "navigation";
+  if (/not found or stale|detached from DOM/i.test(error)) return "stale_ref";
+  if (/intercepts pointer|not visible|not enabled|not stable/i.test(error)) return "not_actionable";
+  if (/timeout|timed out/i.test(error)) {
+    if (/locator|waiting for .*visible|wait_for/i.test(error)) return "locator_timeout";
+    if (/click/i.test(error)) return "click_timeout";
+    return "timeout";
+  }
+  if (/requires|missing required|invalid .*action|malformed/i.test(error)) return "invalid_arguments";
+  return "tool_error";
+}
+
+export function createLiveDebug({ secrets = [], now = Date.now } = {}) {
+  const clean = value => redactText(value, secrets);
+  let rows = [], seq = 0, nextUntil = 0;
+  const sessions = new Set();
+  function prune() {
+    const cutoff = now() - RETENTION_MS;
+    rows = rows.filter(row => row.ts > cutoff);
+    for (const session of sessions) session.expire();
+  }
+  const timer = setInterval(prune, 5000);
+  timer.unref?.();
+
+  function attach(send) {
+    const session = randomUUID();
+    let until = 0, turn = 0, generation = 0, provider = "", pending = null, callSeq = 0;
+    let audioStarted = false, ended = true;
+    const enabled = () => until > 0 && now() < until;
+    const notify = () => send({ type: "debug_status", enabled: enabled(), until, session });
+    function push(event, data = {}, ts = now(), atTurn = turn) {
+      if (!enabled()) return;
+      rows.push({ seq: ++seq, ts, session, turn: atTurn, provider, event, ...data });
+      if (rows.length > LIMIT) rows.shift();
+    }
+    function flush() {
+      if (!pending) return;
+      const { role, text, blocked, ts } = pending;
+      pending = null;
+      push(role, { text: clean(text), blocked }, ts);
+    }
+    function record(event, data) {
+      if (!enabled()) return;
+      if (event === "turn_complete") {
+        ended = !data?.cancelled;
+        audioStarted = false;
+      }
+      flush();
+      push(event, data);
+    }
+    function begin(source) {
+      flush();
+      turn++;
+      ended = audioStarted = false;
+      push("turn", { source });
+    }
+    function set(on) {
+      if (on && enabled()) return;
+      if (!on) record("disabled");
+      generation++;
+      until = on ? now() + SESSION_MS : 0;
+      pending = null;
+      if (on) push("enabled");
+      notify();
+    }
+    const handle = {
+      set, enabled,
+      expire() { if (until && !enabled()) set(false); },
+      discard() { generation++; pending = null; },
+    };
+    sessions.add(handle);
+    if (nextUntil > now()) {
+      until = nextUntil;
+      push("enabled");
+      nextUntil = 0;
+    }
+    return {
+      record,
+      provider(id) { flush(); provider = id; record("connect"); notify(); },
+      begin,
+      firstAudio(blocked) {
+        if (!audioStarted && enabled()) {
+          audioStarted = true;
+          push("first_audio", { blocked });
+        }
+      },
+      text(role, chunk, blocked = false) {
+        if (!enabled()) return;
+        if (role === "user" && ended) begin("speech");
+        if (pending && (pending.role !== role || pending.blocked !== blocked)) flush();
+        pending ??= { role, text: "", blocked, ts: now() };
+        // Redact whole utterances, never independent ASR/token deltas.
+        if (pending.text.length < 4096) pending.text += String(chunk).slice(0, 4096);
+      },
+      error(message) { if (enabled()) record("error", { message: clean(message) }); },
+      tool(ev) {
+        if (!enabled()) return;
+        const call = ++callSeq, atTurn = turn, startProvider = provider;
+        const started = now(), initial = generation;
+        const label = value => typeof value === "string" && /^[a-z_]{1,30}$/.test(value) ? value : "unknown";
+        const details = { call, name: label(ev.name), action: label(ev.args?.action || ev.args?.type),
+          args: safeArgs(ev.name, ev.args, clean) };
+        record("tool_call", details);
+        return (output, info) => {
+          if (!enabled() || initial !== generation || !sessions.has(handle)) return;
+          flush();
+          const data = { call, provider: startProvider, name: label(info.name), action: label(info.action),
+            ms: now() - started, ok: output.ok, stale: info.stale, retried: info.retried };
+          if (!output.ok) {
+            data.category = failureCategory(output.error, output.handoff);
+            // Playwright call logs may contain DOM snippets and typed values.
+            const timeout = /timeout (\d+)ms/i.exec(output.error);
+            if (timeout) data.timeoutMs = Number(timeout[1]);
+            const method = /^(?:Page|Locator|Frame)\.[a-z_]+(?=:)/i.exec(output.error);
+            if (method) data.method = method[0];
+          }
+          push("tool_result", data, now(), atTurn);
+        };
+      },
+      message(action) {
+        if (action === "on" || action === "off") set(action === "on");
+        if (action === "clear") {
+          handle.discard();
+          rows = rows.filter(row => row.session !== session);
+          send({ type: "debug_cleared" });
+        }
+        if (action === "export") {
+          send({ type: "debug_export", session, rows: api("show", session, LIMIT).rows });
+        }
+      },
+      close() { record("disconnect"); pending = null; sessions.delete(handle); },
+    };
+  }
+  function api(action, session = "", limit = 100) {
+    prune();
+    if (action === "on") {
+      // Arm only the next connection when nobody is online. Do not silently
+      // enable every future user of a shared gateway.
+      if (sessions.size > 1) return { ok: false, error: "Multiple sessions. Enable logging in the intended viewer." };
+      if (sessions.size) for (const s of sessions) s.set(true);
+      else nextUntil = now() + SESSION_MS;
+    } else if (action === "off") {
+      nextUntil = 0;
+      for (const s of sessions) s.set(false);
+    } else if (action === "clear") {
+      for (const s of sessions) s.discard();
+      rows = [];
+    }
+    const result = { ok: true, armed: nextUntil > now(), armedUntil: nextUntil > now() ? nextUntil : 0,
+      enabled: [...sessions].filter(s => s.enabled()).length, sessions: sessions.size, entries: rows.length };
+    if (action === "show") {
+      result.rows = rows.filter(row => !session || row.session === session)
+        .sort((a, b) => a.ts - b.ts || a.seq - b.seq).slice(-Math.min(LIMIT, Math.max(1, Number(limit) || 100)));
+    }
+    return result;
+  }
+  return { attach, api, shutdown() { clearInterval(timer); sessions.clear(); rows = []; } };
+}

@@ -62,6 +62,7 @@ const engine = createLiveEngine({
   },
   executeTool: async (name, args) => { calls.push(args.action); return { exitCode: 0, result: { ok: true, url: args.url } }; },
 });
+assert.equal(engine.debugApi("on").armed, true);
 engine.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "mock" } }, client);
 const input = msg => client.emit("data", encodeWsFrame(1, JSON.stringify(msg)));
 const peer = peers[0];
@@ -109,6 +110,17 @@ peers[1].emit("close", { code: 1007, reason: "broken data stream when reading im
 assert.equal(events.at(-1).type, "reconnecting");
 await delay(460);
 assert.equal(peers.length, 3);
+const trace = engine.debugApi("show").rows;
+assert.ok(trace.some(r => r.event === "user" && r.text === "请帮我打开示例网站"));
+assert.ok(trace.some(r => r.event === "model" && r.blocked && r.text === "已经打开了"));
+assert.ok(trace.some(r => r.event === "missing_tool_retry"));
+assert.equal(trace.filter(r => r.event === "tool_call").length, 1);
+assert.ok(trace.some(r => r.event === "tool_result" && r.ok && r.action === "open" && r.turn === 1));
+assert.ok(!JSON.stringify(trace).includes("AAAA"));
+input({ type: "debug", action: "off" });
+assert.equal(events.at(-1).enabled, false);
+input({ type: "debug", action: "clear" });
+assert.equal(engine.debugApi("show").entries, 0);
 engine.shutdown();
 
 const results = [], executed = [];

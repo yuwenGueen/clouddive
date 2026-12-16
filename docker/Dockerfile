@@ -123,6 +123,7 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
     && node --check /opt/clouddive/runtime/automation-client.mjs \
     && node --check /opt/clouddive/runtime/live-providers.mjs \
+    && node --check /opt/clouddive/runtime/live-debug.mjs \
     && node --check /opt/clouddive/runtime/live-tasks.mjs \
     && node --check /opt/clouddive/runtime/live-audio.mjs \
     && node --check /opt/clouddive/runtime/live-engine.mjs \

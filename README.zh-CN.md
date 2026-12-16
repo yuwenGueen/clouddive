@@ -357,6 +357,12 @@ clouddive doctor --json
    - 说话打断模型（VAD `interrupted`）瞬间清空音频播放队列；活跃语音交互期间自动续命防闲置误关机；
    - 所有实时模型 Key 仅由 `:18866` 网关进程在内存中用于建立出站 WSS，向 `/exec` 终端、Chrome 与全部桌面子进程派发前**强制剥离**，云端终端与网页绝对不可见。
 
+#### 语音会话调试
+
+连接语音后可勾选「调试日志」，断开前可导出或清空本次记录。本机和云端均默认关闭。记录包括可用的转写、文字指令、模型回复（`blocked` 表示被网关拦截）、工具调用摘要、耗时和失败类别。工具成功仅表示执行器返回成功。调试记录不含原始音视频、工具输入值或完整网页。自动脱敏有局限，请避免口述敏感信息，分享导出文件前请检查内容。
+
+云端可用 `clouddive logs --voice on` 开启当前唯一会话或等待下一次连接，从开启时算起最多 30 分钟。用 `clouddive logs --voice show` 读取最近 100 条，可加 `--session ID` 或 `--limit 600`。用 `--voice status` 查看状态，`--voice off` 停止记录，`--voice clear` 清空整个网关的调试记录。记录只在进程内存中保留 1 小时，所有会话合计最多 600 条，重启即清空。
+
 ### 模式二：本机 `clouddive live`（Key 严格留在本机 `127.0.0.1`）
 
 如果你希望模型 API Key 完全不放进云端密钥仓、只保留在自己电脑内存中，先跑一次 `clouddive live setup --target local`，之后直接运行 `clouddive live` 即可自动加载当前有效 `config.env` / `secrets.env` 中的 `CLOUDDIVE_LIVE_*` 与对应厂商 Key（当前 shell 显式环境变量与命令行参数始终优先于文件）：
@@ -496,6 +502,7 @@ node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs
+node tests/test_live_debug.mjs
 ```
 
 ---

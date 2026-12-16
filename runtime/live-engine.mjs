@@ -3,6 +3,7 @@
 // Mounted inside BOTH the container :18866 gateway (WSS /viewer/live)
 // AND the optional local copilot server (live/copilot-server.mjs, WS /ws/live).
 
+import { createLiveDebug } from "./live-debug.mjs";
 import { createLiveTasks } from "./live-tasks.mjs";
 import { createHash } from "node:crypto";
 import { encodeWsFrame, decodeWsFrames } from "./stream.mjs";
@@ -10,6 +11,7 @@ import {
   COPILOT_FUNCTION_DECLARATIONS,
   DEFAULT_LIVE_LANGUAGE,
   PROVIDER_ADAPTERS,
+  isSecretEnvKey,
   connectUpstreamWebSocket,
   resolveLiveProviderConfig,
 } from "./live-providers.mjs";
@@ -46,6 +48,11 @@ export function createLiveEngine({
   logPrefix = "[clouddive-live]",
 } = {}) {
   const activeSessions = new Set();
+  const debug = createLiveDebug({
+    secrets: Object.entries(env)
+      .filter(([key, value]) => value && isSecretEnvKey(key) && /key|token|secret|password|credential|cookie/i.test(key))
+      .map(([, value]) => value),
+  });
 
   function getConfig() {
     return resolveLiveProviderConfig(env, overrides);
@@ -228,12 +235,14 @@ export function createLiveEngine({
       if (closed) return;
       closed = true;
       activeSessions.delete(sessionHandle);
+      trace.close();
       closeUpstream();
       try { socket.destroy(); } catch {}
     };
 
     const sessionHandle = { close: cleanup };
     activeSessions.add(sessionHandle);
+    const trace = debug.attach(sendClient);
 
     const resume = () => {
       if (!sleeping || closed) return;
@@ -246,6 +255,9 @@ export function createLiveEngine({
         resume();
         return;
       }
+      trace.begin("text");
+      trace.text("user", text);
+      trace.record("submitted");
       tasks.begin(text);
       for (const m of activeAdapter.buildTextMessages(text)) sendUpstreamJson(m);
     };
@@ -282,6 +294,7 @@ export function createLiveEngine({
 
       activeAdapter = adapter;
       activeProviderId = chosenId;
+      trace.provider(chosenId);
       activeModel = model || cred.model || adapter.defaultModel;
       activeVoice = voice || cred.voice || adapter.defaultVoice;
       if (lang) activeLang = lang;
@@ -324,9 +337,12 @@ export function createLiveEngine({
         for (const m of adapter.buildTextMessages(text)) sendUpstreamJson(m);
       };
       tasks = createLiveTasks({
-        executeTool, current, emit: sendClient,
+        executeTool, current, emit: sendClient, traceTool: trace.tool,
         log: info => console.error(logPrefix, "tool", chosenId, safeDiagnostic(JSON.stringify(info))),
-        retry: () => sendText("上轮没有执行回执。仅对刚才明确要求、尚未执行的操作调用对应工具。不要口述计划、重复操作或猜测目标。"),
+        retry: () => {
+          trace.record("missing_tool_retry");
+          sendText("上轮没有执行回执。仅对刚才明确要求、尚未执行的操作调用对应工具。不要口述计划、重复操作或猜测目标。");
+        },
         async respond(ev, output, { refresh, last, valid }) {
           if (refresh && last) {
             // Keep the reply bounded even if X11 or the viewer stalls.
@@ -387,6 +403,7 @@ export function createLiveEngine({
           if (ev.type === "ready") {
             if (!upstreamReady) {
               upstreamReady = true;
+              trace.record("ready");
               sendClient({
                 type: "ready",
                 provider: chosenId,
@@ -405,6 +422,7 @@ export function createLiveEngine({
             hasSentAudio = false;
             lastAudioSentAt = 0;
           } else if (ev.type === "audio") {
+            trace.firstAudio(tasks.blockReply());
             if (tasks.blockReply()) continue;
             onActivity?.();
             sendClient({
@@ -415,18 +433,23 @@ export function createLiveEngine({
             });
           } else if (ev.type === "interrupted") {
             continuation = null;
+            trace.begin("speech");
             tasks.begin();
             sendClient({ type: "interrupted" });
           } else if (ev.type === "transcript") {
             onActivity?.();
-            if (ev.role === "user") tasks.transcript(ev.text);
-            else {
+            if (ev.role === "user") {
+              trace.text("user", ev.text);
+              tasks.transcript(ev.text);
+            } else {
               tasks.modelTranscript(ev.text);
+              trace.text("model", ev.text, tasks.blockReply());
               if (tasks.blockReply()) continue;
             }
             sendClient({ type: "transcript", role: ev.role, text: ev.text });
           } else if (ev.type === "turn_complete") {
             if (ev.turnComplete !== false) {
+              trace.record("turn_complete", { cancelled: Boolean(ev.cancelled), blocked: tasks.blockReply() });
               responseActive = false;
               const next = continuation;
               continuation = null;
@@ -448,6 +471,7 @@ export function createLiveEngine({
             sendClient({ type: "go_away", timeLeft: ev.timeLeft });
           } else if (ev.type === "error") {
             const message = diagnostic(ev.message);
+            trace.error(message);
             console.error(logPrefix, "upstream event error", chosenId, message);
             if (/image before append audio/i.test(message)) {
               hasSentAudio = false;
@@ -465,6 +489,7 @@ export function createLiveEngine({
         if (upstream !== peer || closed) return;
         const code = evt?.code ?? 1006;
         const reason = diagnostic(evt?.reason);
+        trace.record("closed", { code });
         console.error(logPrefix, "upstream closed", chosenId, code, reason);
         upstream = null;
         upstreamReady = false;
@@ -491,6 +516,7 @@ export function createLiveEngine({
       peer.on("error", (err) => {
         if (upstream !== peer || closed) return;
         const message = diagnostic(err?.message);
+        trace.error(message);
         console.error(logPrefix, "upstream error", chosenId, message);
         sendClient({ type: "error", provider: chosenId, message });
       });
@@ -538,7 +564,9 @@ export function createLiveEngine({
           continue;
         }
         if (!msg || typeof msg !== "object") continue;
-        if (msg.type === "resume") {
+        if (msg.type === "debug") {
+          trace.message(msg.action);
+        } else if (msg.type === "resume") {
           resume();
         } else if (msg.type === "switch_provider") {
           pendingText = [];
@@ -602,6 +630,7 @@ export function createLiveEngine({
       try { s.close(); } catch {}
     }
     activeSessions.clear();
+    debug.shutdown();
   }
 
   return {
@@ -609,5 +638,6 @@ export function createLiveEngine({
     handleUpgrade,
     shutdown,
     activeCount: () => activeSessions.size,
+    debugApi: debug.api,
   };
 }

@@ -39,6 +39,19 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_voice_logs(self):
+        args = self.cli.argparse.Namespace(voice="show", session="a&b", limit=5)
+        with mock.patch.object(self.cli, "require_config"), mock.patch.object(self.cli, "resolve_active", return_value={}), \
+             mock.patch.object(self.cli, "gateway_api", return_value=(200, {"ok": True})) as api, mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_logs({}, args)
+            api.assert_called_once_with({}, {}, "GET", "/live/debug?action=show&session=a%26b&limit=5")
+            args.voice = "clear"
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.cmd_logs({}, args)
+            args.session = ""
+            self.cli.cmd_logs({}, args)
+            api.assert_called_with({}, {}, "POST", "/live/debug", {"action": "clear"})
+
     def test_config_precedence_and_no_hardcoded_repo(self):
         # Fresh config must not contain any hardcoded personal repo name.
         base_env = {

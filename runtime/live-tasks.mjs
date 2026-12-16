@@ -51,7 +51,7 @@ function receipt(result) {
   return payload;
 }
 
-export function createLiveTasks({ executeTool, emit, current, respond, retry, log }) {
+export function createLiveTasks({ executeTool, emit, current, respond, retry, log, traceTool }) {
   let tail = Promise.resolve();
   const seen = new Set();
   let turn;
@@ -102,13 +102,16 @@ export function createLiveTasks({ executeTool, emit, current, respond, retry, lo
   function enqueue(ev) {
     if (ev.id && seen.has(ev.id)) return;
     if (ev.id) seen.add(ev.id);
+    const finishTrace = traceTool?.(ev);
     const task = turn;
     task.pending++;
     const valid = () => current() && turn === task;
     const run = async () => {
-      if (!valid()) return;
+      const cancelled = () => finishTrace?.({ ok: false, error: "Turn superseded" },
+        { name: ev.name, action: ev.args?.action, stale: true, retried: false });
+      if (!valid()) return cancelled();
       const start = Date.now();
-      let name = ev.name, args = ev.args || {}, output;
+      let name = ev.name, args = ev.args || {}, output, retried = false;
       try {
         ({ name, args } = normalizeCopilotToolCall(name, args));
         if (task.failed || task.blocked) throw new Error("Previous step failed. No further action executed.");
@@ -121,7 +124,8 @@ export function createLiveTasks({ executeTool, emit, current, respond, retry, lo
         if (!output.ok && !output.handoff && name === "browser" && observe.has(args.action) &&
             navigationRace.test(output.error)) {
           await delay(180);
-          if (!valid()) return;
+          if (!valid()) return cancelled();
+          retried = true;
           output = receipt(await executeTool(name, args));
         }
       } catch (e) {
@@ -129,6 +133,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, retry, lo
       }
       const action = args.action || args.type || "command";
       const ms = Date.now() - start;
+      finishTrace?.(output, { name, action, stale: !valid(), retried });
       log({ name, action, ms, ok: output.ok, handoff: Boolean(output.handoff) });
       if (!valid()) return;
       if (output.ok) {
