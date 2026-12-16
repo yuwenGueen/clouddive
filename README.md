@@ -345,7 +345,7 @@ clouddive doctor --json
 
 ### Microphone and execution status
 
-- On Mac the copilot prefers the built-in mic and skips iPhone and default inputs. If device labels are hidden, allow microphone access in the browser’s site settings, then click Refresh (刷新). Explicit choices are saved per origin. Mute releases the microphone.
+- On Mac the copilot prefers the built-in mic and skips iPhone and default inputs. When device names are hidden, click 复制设置地址 and paste the address into Chrome to allow the site to use your mic. The page checks again on return and indicates listening only after audio arrives. Explicit choices are saved per origin. Mute releases the microphone.
 - Both clients show tool receipts separately. For recognized commands, the engine withholds narration without a matching result and can request one more tool call if no mutation ran. Only read operations retry once during a navigation race. Check the page for the final outcome of a multi-step task.
 - After Qwen reports 300 seconds without a response, the session sleeps. Speech detection remains local while unmuted. Speak, type or click Continue (继续) to start a new session. Stop voice to release the mic. Reconnection never replays past actions. Image decoding errors trigger an audio-only fallback.
 

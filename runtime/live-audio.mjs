@@ -113,11 +113,58 @@ export class Playback {
   }
 }
 
-export function createVoiceAudio({ select, refresh, hint, send }) {
+export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
   const mac = /Mac/i.test([navigator.userAgentData?.platform, navigator.platform, navigator.userAgent].join(" ")) &&
     !/iPhone|iPad|iPod/i.test(navigator.userAgent) && !(navigator.maxTouchPoints > 1 && navigator.platform === "MacIntel");
   const media = navigator.mediaDevices;
   const playback = new Playback();
+  const settings = document.getElementById("micSettings");
+  const chrome = /Chrome\//.test(navigator.userAgent) && !/Edg\//.test(navigator.userAgent);
+  let permission, waiting = false, inputState = "";
+  function report(state) {
+    if (inputState === state) return;
+    inputState = state;
+    onInput(state);
+  }
+  function needPermission() {
+    waiting = true;
+    report("未开麦");
+    const denied = permission?.state === "denied";
+    hint.textContent = (denied ? "未开麦，麦克风权限已被阻止。" : "未开麦，浏览器尚未显示可用的麦克风。") +
+      (chrome ? "复制设置地址，在 Chrome 地址栏粘贴并回车，将麦克风改成「允许」，再返回本页。" :
+        "请在浏览器的网站设置中允许麦克风，返回后自动重试。");
+    settings.hidden = !chrome;
+  }
+  settings.onclick = async () => {
+    const url = "chrome://settings/content/siteDetails?site=" + encodeURIComponent(location.origin);
+    try {
+      await navigator.clipboard.writeText(url);
+      settings.textContent = "已复制";
+    } catch {
+      hint.textContent = "请将以下地址粘贴到 Chrome 地址栏并回车，再将麦克风改为「允许」：" + url;
+    }
+  };
+  function retryIfAllowed() {
+    if (enabled && waiting && (!permission || permission.state === "granted") && !document.hidden) void start();
+  }
+  function permissionChanged() {
+    if (!enabled || !mac) return;
+    if (permission.state === "granted") retryIfAllowed();
+    else {
+      release();
+      needPermission();
+    }
+  }
+  // Keep a single listener per controller, even across reconnects.
+  if (mac && navigator.permissions?.query) {
+    navigator.permissions.query({ name: "microphone" }).then(result => {
+      permission = result;
+      permission.addEventListener("change", permissionChanged);
+      retryIfAllowed();
+    }).catch(() => {});
+  }
+  document.addEventListener("visibilitychange", retryIfAllowed);
+  window.addEventListener("focus", retryIfAllowed);
   let ctx, stream, source, node, gain, worklet, fallback;
   let generation = 0, enabled = false, rate = 16000, saved = "";
   try { saved = localStorage.getItem(preference) || ""; } catch {}
@@ -137,12 +184,19 @@ export function createVoiceAudio({ select, refresh, hint, send }) {
     stream = source = gain = node = null;
   }
   function transmit(pcm) {
-    if (!enabled || !stream) return;
+    if (!enabled || !stream || !pcm.length) return;
+    const track = stream.getAudioTracks()[0];
+    if (!track || track.muted || track.readyState !== "live" || !track.enabled) return;
+    report("聆听中");
     const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     send(btoa(String.fromCharCode(...bytes)));
   }
   async function start() {
     enabled = true;
+    waiting = false;
+    settings.hidden = true;
+    settings.textContent = "复制设置地址";
+    report("正在检测麦克风");
     release();
     const epoch = generation;
     hint.textContent = "";
@@ -155,10 +209,16 @@ export function createVoiceAudio({ select, refresh, hint, send }) {
       for (const input of inputs) select.add(new Option(input.label, input.deviceId));
       select.value = id;
       if (mac && !id) {
-        hint.textContent = inputs.length ? "请选用本机麦克风，当前未开麦" :
-          "未开麦。请在浏览器网站设置中允许麦克风，再点「刷新」。也可输入文字。";
+        if (inputs.length) {
+          report("未开麦");
+          hint.textContent = "未开麦，请从列表中选择本机麦克风。";
+        } else if (permission?.state === "granted") {
+          report("未开麦");
+          hint.textContent = "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
+        } else needPermission();
         return;
       }
+      report("正在开麦");
       const input = await media.getUserMedia({
         video: false,
         audio: { ...(id ? { deviceId: { exact: id } } : {}), echoCancellation: true,
@@ -169,9 +229,11 @@ export function createVoiceAudio({ select, refresh, hint, send }) {
       const track = stream.getAudioTracks()[0];
       const actual = track.getSettings?.().deviceId;
       if (mac && (phone.test(track.label) || (actual && actual !== id))) throw new Error("麦克风与选择不符，已停止");
+      track.onmute = () => { if (epoch === generation) report("麦克风暂停"); };
       track.onended = () => {
         if (epoch !== generation) return;
         release();
+        report("未开麦");
         hint.textContent = "麦克风已断开，请重新选择";
       };
       if (ctx.audioWorklet && typeof AudioWorkletNode === "function") {
@@ -198,10 +260,13 @@ export function createVoiceAudio({ select, refresh, hint, send }) {
       source.connect(node);
       node.connect(gain);
       gain.connect(ctx.destination);
-    } catch {
+    } catch (error) {
       if (epoch !== generation) return;
       release();
-      hint.textContent = "未开麦，请检查权限和设备后点「刷新」。可继续输入文字。";
+      if (error.name === "NotAllowedError" && permission?.state !== "granted") return needPermission();
+      report("未开麦");
+      hint.textContent = error.name === "NotReadableError" ? "未开麦，设备正忙或不可用。请检查设备后刷新。" :
+        "未开麦，请检查浏览器和系统麦克风权限后刷新。可继续输入文字。";
     }
   }
   select.onchange = () => {
@@ -218,7 +283,13 @@ export function createVoiceAudio({ select, refresh, hint, send }) {
       node?.port?.postMessage(value);
       if (fallback) fallback = new Resampler(ctx.sampleRate, rate);
     },
-    mute() { enabled = false; release(); hint.textContent = ""; },
+    mute() {
+      enabled = waiting = false;
+      release();
+      settings.hidden = true;
+      hint.textContent = "";
+      report("未开麦");
+    },
     play(data, hz) { unlock(); if (ctx) playback.play(ctx, data, hz); },
     interrupt() { playback.stop(); },
     endTurn() { playback.carry = null; },
@@ -232,6 +303,7 @@ export function createVoiceSession({ socket, status, indicator, local = false })
   const task = document.getElementById("voiceTask");
   let state = "off", muted = false, label = "", voiced = 0, capturing = false;
   const pending = [];
+  let inputState = "未开麦";
   function send(msg) {
     const ws = socket();
     if (ws?.readyState !== WebSocket.OPEN) return;
@@ -241,6 +313,11 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     select: document.getElementById("micDevice"),
     refresh: document.getElementById("micRefresh"),
     hint: document.getElementById("micHint"),
+    onInput(next) {
+      inputState = next;
+      if (state === "ready") listening();
+      if (state === "sleeping") sleeping();
+    },
     send(data) {
       if (muted) return;
       if (state === "ready") return send({ type: "audio", data });
@@ -261,8 +338,11 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     status.textContent = message;
   }
   function listening() {
-    const text = label + (muted ? " · 已静音" : " · 聆听中");
-    if (status.textContent !== text) display(text, true);
+    const text = (muted ? "已静音" : inputState) + " · " + label;
+    if (status.textContent !== text) display(text, !muted && inputState === "聆听中");
+  }
+  function sleeping() {
+    display(!muted && inputState === "聆听中" ? "闲置休眠，开口或输入继续" : "闲置休眠，输入或点击继续");
   }
   function wake() {
     if (state !== "sleeping") return;
@@ -321,7 +401,7 @@ export function createVoiceSession({ socket, status, indicator, local = false })
         voiced = pending.length = 0;
         audio.interrupt();
         resume.hidden = false;
-        display(muted ? "闲置休眠，输入或点击继续" : "闲置休眠，开口或输入继续");
+        sleeping();
       } else if (msg.type === "reconnecting") {
         state = "waking";
         audio.interrupt();

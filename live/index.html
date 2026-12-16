@@ -91,6 +91,8 @@
   #micDevice { flex: 1; min-width: 0; }
   #micRow button, #micDevice { font-size: 12px; color: #e2e8f0; background: #1e293b; border: 1px solid #475569; padding: 4px 7px; border-radius: 7px; }
   #micHint, #voiceTask { font-size: 12px; color: #fcd34d; overflow-wrap: anywhere; }
+  #micHint { user-select: text; -webkit-user-select: text; }
+  #micSettings { align-self: flex-start; border-radius: 6px; border: 1px solid #475569; color: #e2e8f0; background: #1e293b; padding: 5px 9px; cursor: pointer; }
   #micHint:empty, #voiceTask:empty { display: none; }
 </style>
 </head>
@@ -124,6 +126,7 @@
       <button type="button" id="voiceResume" hidden>继续</button>
     </div>
     <div id="micHint" role="status"></div>
+    <button id="micSettings" class="secondary" type="button" hidden>复制设置地址</button>
     <div id="voiceTask" role="status"></div>
     <div id="voiceState"><span id="vdot" class="dot"></span><span id="vtext">未连接</span></div>
       <div class="row">

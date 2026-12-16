@@ -127,4 +127,63 @@ assert.deepEqual(executed, ["snapshot", "snapshot", "click"]);
 assert.deepEqual(results.filter(e => e.type === "tool_result").map(e => e.ok), [true, false, false]);
 assert.equal(queue.blockReply(), true);
 queue.complete();
+
+// A ready model, incoming speech or a permission change alone cannot turn the
+// listening indicator green. Only packets from a live local track can do so.
+{
+  const { createVoiceSession } = await import("../runtime/live-audio.mjs");
+  const permission = new EventTarget();
+  permission.state = "prompt";
+  const elements = new Map();
+  globalThis.document = Object.assign(new EventTarget(), {
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, { style: {}, replaceChildren() {}, add() {} });
+      return elements.get(id);
+    },
+  });
+  globalThis.Option = class {};
+  let processor;
+  const track = { readyState: "live", enabled: true, label: "MacBook Air Microphone", stop() { this.readyState = "ended"; } };
+  const audioNode = { connect() {}, disconnect() {} };
+  globalThis.window = Object.assign(new EventTarget(), {
+    AudioContext: class {
+      sampleRate = 48000;
+      createMediaStreamSource() { return audioNode; }
+      createGain() { return { ...audioNode, gain: {} }; }
+      createScriptProcessor() { return processor = { ...audioNode }; }
+    },
+  });
+  const opened = [];
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    platform: "MacIntel", userAgent: "Chrome/159", permissions: { query: async () => permission },
+    mediaDevices: {
+      enumerateDevices: async () => permission.state === "granted" ? devices : [],
+      getUserMedia: async opts => {
+        opened.push(opts.audio.deviceId.exact);
+        return { getTracks: () => [track], getAudioTracks: () => [track] };
+      },
+    },
+  } });
+  const status = {}, indicator = {};
+  const voice = createVoiceSession({ status, indicator, socket: () => null });
+  voice.unlock();
+  voice.handle({ type: "ready", provider: "qwen" });
+  await delay(0);
+  voice.handle({ type: "transcript", role: "model", text: "test" });
+  assert.match(status.textContent, /未开麦/);
+  assert.equal(document.getElementById("micSettings").hidden, false);
+  assert.deepEqual(opened, []);
+  permission.state = "granted";
+  permission.dispatchEvent(new Event("change"));
+  await delay(0);
+  assert.deepEqual(opened, ["3"]);
+  assert.doesNotMatch(status.textContent, /聆听中/);
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(1024) } });
+  assert.match(status.textContent, /聆听中/);
+  permission.state = "denied";
+  permission.dispatchEvent(new Event("change"));
+  assert.equal(track.readyState, "ended");
+  assert.match(status.textContent, /未开麦/);
+  voice.stop();
+}
 console.log("PASS test_live_reliability.mjs");

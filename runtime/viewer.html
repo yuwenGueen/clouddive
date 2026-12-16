@@ -383,6 +383,8 @@
   #micDevice { flex: 1; min-width: 0; }
   #micRow button, #micDevice { font-size: 12px; color: #e2e8f0; background: #1e293b; border: 1px solid #475569; padding: 4px 7px; border-radius: 7px; }
   #micHint, #voiceTask { font-size: 12px; color: #fcd34d; overflow-wrap: anywhere; }
+  #micHint { user-select: text; -webkit-user-select: text; }
+  #micSettings { align-self: flex-start; border-radius: 6px; border: 1px solid #475569; color: #e2e8f0; background: #1e293b; padding: 5px 9px; cursor: pointer; }
   #micHint:empty, #voiceTask:empty { display: none; }
 </style>
 </head>
@@ -464,8 +466,9 @@
       <button type="button" id="voiceResume" hidden>继续</button>
     </div>
     <div id="micHint" role="status"></div>
+    <button id="micSettings" class="secondary" type="button" hidden>复制设置地址</button>
     <div id="voiceTask" role="status"></div>
-    <div id="voiceCaption">点击后直接开口说话，或在下方输入文字指令…</div>
+    <div id="voiceCaption">可在下方输入文字指令…</div>
     <form id="voiceTextForm">
       <input id="voiceTextInput" type="text" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
       <button id="voiceTextSendBtn" type="submit">发送</button>
@@ -2562,7 +2565,7 @@ function startBuiltInVoice() {
       }
       voiceStatusLabel.textContent = `连接 ${msg.label || msg.provider}...`;
     } else if (msg.type === "ready") {
-      setVoiceCaption("system", "已连接，请直接开口说话或输入指令");
+      setVoiceCaption("system", "模型已连接。显示「聆听中」后可说话，也可输入文字。");
       if (!msg.visionSuspended) startVoiceVisionTimer();
     } else if (msg.type === "sleeping" || msg.type === "reconnecting") {
       stopVoiceVisionTimer();
