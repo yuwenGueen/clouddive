@@ -1,310 +1,323 @@
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+
 # CloudDive
 
-**支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面**
+**Open-Source Cloud Skydive & Persistent Linux Desktop for GitHub Codespaces + CNB**
 
-给 **Orca、Cindy、WorkBuddy、T3 Code、OpenClaw、Claude Code、Codex** 等任意 AI Agent 配一台**一套镜像通吃 CNB 与 GitHub Codespaces、按需唤醒、不占本机、用完即毁、加密保留登录态与软件、且电脑/手机直开多厂商实时语音副驾驶**的云电脑。
-
----
-
-## 为什么做 CloudDive？
-
-平时让 AI Agent 帮你上网查资料、登录后台、跑脚本或操作桌面软件，经常会遇到几个头疼问题：
-
-- **抢电脑**：本地浏览器自动化一来，鼠标焦点被抢、窗口乱跳，你根本没法同时干别的；
-- **离不了本机**：合上电脑盖子或出门只带手机时，没法随时派活，也没法顺手帮 AI 扫个登录码；
-- **常驻云主机太贵**：租一台 24 小时挂着的云桌面，绝大多数时间都在吃灰白花钱；
-- **临时容器用完就忘**：普通沙箱一关机，网站登录态、自己装的工具和工作区文件全没了。
-
-**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 17 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 `1280×800` Linux 桌面，自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
+Give any AI Agent — **Orca, Cindy, WorkBuddy, T3 Code, OpenClaw, Claude Code, Codex**, and more — its own **on-demand cloud computer powered by a single open-source image across both GitHub Codespaces and CNB**: zero local machine interference, zero always-on monthly bills, destroy-when-done, encrypted persistence for browser logins and installed software, and a built-in multi-provider real-time voice copilot straight from desktop or mobile browsers.
 
 ---
 
-## CNB 国内免费方案 vs GitHub Codespaces 海外免费方案
+## Why CloudDive?
 
-| 对比维度 | CNB 后端（`--backend cnb`，默认） | GitHub Codespaces 后端（`--backend github`） |
+When asking an AI Agent to browse the web, log into dashboards, run scripts, or operate GUI software, you quickly hit four recurring pain points:
+
+- **Fighting over your own machine**: Local browser automation steals window focus, hijacks your cursor, and interrupts whatever you are doing.
+- **Tethered to your laptop**: Close your lid or step away with just your phone, and you can neither dispatch tasks nor scan a login QR code for your AI.
+- **Always-on cloud VMs waste money**: Paying 24/7 for an idle cloud desktop that sits unused most of the day burns budget unnecessarily.
+- **Ephemeral sandboxes forget everything**: Ordinary disposable containers wipe website sessions, installed CLI/GUI tools, and workspace files as soon as they shut down.
+
+**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 17 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full `1280×800` Linux desktop on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
+
+---
+
+## GitHub Codespaces vs CNB Backends
+
+| Dimension | GitHub Codespaces (`--backend github`) | CNB (`--backend cnb`, CLI default) |
 | :--- | :--- | :--- |
-| **网络与访问区域** | 国内直连极速（适合访问国内网站、飞书、微信/企微生态） | 海外原生节点（可选 `SoutheastAsia` / `WestUs2` / `WestEurope` 等，适合访问海外站点与 API） |
-| **免费额度参考** | CNB 免费个人云原生开发额度 | GitHub Free 每月 **120 核小时**（默认 2 核 `basicLinux32gb` 可用 **60 小时/月**）+ **15 GB** 免费存储 |
-| **默认机器规格** | 4 核（`.cnb.yml` 可配 `cpus`） | 2 核 `basicLinux32gb`（`--machine` / `--location` 可覆盖） |
-| **公开基础镜像源** | `docker.cnb.cool/yuwen-gueen/clouddive:latest` | `ghcr.io/yuwengueen/clouddive:latest`（Fork 后自带 GitHub Actions 自动构建） |
-| **加密状态存档** | 私有 CNB 仓库 Release（`state-store`） | 私有 GitHub 仓库 Release（`state-store`），同一 `CLDVGCM1` AES-256-GCM 加密格式 |
-| **密钥注入方式** | 私有 CNB 密钥仓（`allow_slugs` 白名单） | 私有 GitHub 仓库 `Settings -> Secrets -> Codespaces` |
-| **关机与防计费机制** | `clouddive down` 先存档再停机并删记录；闲置 30 分钟容器自驱停机 | `clouddive down` 先存档再 **`DELETE` 直接销毁**（避免停机残留吃满 15GB 免费存储）；闲置 30 分钟容器优先自销毁，无删权时降级停机 |
-| **适合人群** | 国内主力日常使用、追求 35 秒极速冷启 | 海外网络访问需求、习惯 GitHub 生态或作为跨区域备用云桌面 |
+| **Network & Regions** | Global native regions (`SoutheastAsia`, `WestUs2`, `WestEurope`, etc.; ideal for global sites & APIs) | Direct high-speed access in mainland China (ideal for domestic sites, Feishu/Lark, WeChat/WeCom workflows) |
+| **Free Tier Reference** | GitHub Free: **120 core-hours/month** (**60 hours/month** on default 2-core `basicLinux32gb`) + **15 GB** free storage | CNB free personal cloud-native development quota |
+| **Default Machine Spec** | 2-core `basicLinux32gb` (overridable via `--machine` / `--location`) | 4 cores (configurable via `cpus` in `.cnb.yml`) |
+| **Public Base Image** | `ghcr.io/yuwengueen/clouddive:latest` (includes GitHub Actions auto-build on fork) | `docker.cnb.cool/yuwen-gueen/clouddive:latest` |
+| **Encrypted State Archive** | Private GitHub Release (`state-store`), same `CLDVGCM1` AES-256-GCM format | Private CNB Release (`state-store`), same `CLDVGCM1` AES-256-GCM format |
+| **Secrets Injection** | Private GitHub repo `Settings -> Secrets -> Codespaces` | Private CNB secrets repo (`allow_slugs` allowlist) |
+| **Shutdown & Anti-Billing** | `clouddive down` saves then **`DELETE`s the Codespace directly** (prevents stopped instances from exhausting the 15 GB storage cap); after 30m idle the container prefers self-delete and falls back to stop if lacking delete scope | `clouddive down` saves then stops and removes the workspace record; after 30m idle the container self-stops |
+| **Best For** | Global network access, GitHub ecosystem users, or a cross-region backup cloud desktop | Daily driver in mainland China, ~35s ultra-fast cold starts |
 
 ---
 
-## 核心亮点
+## Key Features
 
-- **不占本机、零常驻月租**：云端独立运行，本地电脑合盖或只用手机也能随时派活、随时接管；默认闲置 30 分钟由容器自动完成加密存档并关机销毁，无需本机挂定时任务。
-- **20fps WebCodecs H.264 + 4:4:4 高清静止补帧**：内置低延迟视频流引擎，默认 **HD 高清档**（支持一键切换 **SD 省流量**），画面静止约 350ms 自动补发一帧 `yuvj444p` 4:4:4 无损色度清晰静止帧，小号中文字体依然锐利；浏览器不支持 WebCodecs 时自动无感降级 MJPEG 或 noVNC，断线与关机自动冻结最后一帧并弹出磨砂提示卡，绝不闪黑屏。
-- **多厂商实时语音 + 视觉内置副驾驶（电脑 & iPhone 同一链接直开 🎙️）**：
-  - 实时语音引擎已合并进容器主网关 `:18866`（`WSS /viewer/live`），无需额外起本地服务或暴露新端口；
-  - 纯 WebSocket 零重依赖直连 **4+1 路主流实时模型**：**阿里云百炼 Qwen-Omni（国内直连）**、**智谱 GLM-Realtime（国内直连）**、**Google Gemini 4 Live**、**OpenAI Realtime** 及 **Custom 自定义兼容端点**；
-  - 在私有密钥仓配置任意 1 个或多个 Key 后，电脑（Orca 标签页/独立窗）与 **iPhone Safari** 打开云桌面链接即可直接点 **🎙️ 语音** 开麦对话、看屏操作并随时下拉切换厂商；未配置 Key 时按钮自动隐藏、零打扰；
-  - 也完整保留可选本机模式 **`clouddive live`**，方便只愿把 API Key 留在本机 `127.0.0.1` 的用户。
-- **Skydive 桌面动态标注浮层**：通过实时 SSE 通道在视频画面上精准叠加 SVG/HTML 标注——高亮框（`box`）、箭头指引（`arrow`）、顶部步骤说明卡（`callout`）、AI 虚拟光标与点击波纹（`cursor`）；执行 `desktop` 或带坐标的 `browser` 操作时自动广播轨迹，一眼看清 AI 正在点哪里。
-- **零摩擦接管 + 一键 `clouddive handoff` 极速登录交接**：
-  - 需要你扫码登录、输密码或过验证码时，Agent 只需**一次调用** `clouddive handoff`（或 MCP `clouddive_handoff`），自动完成开机、打开目标网页、弹出指引提示、打开或复用画面、移交控制权并进入等待；
-  - 你随时可以在画面上**直接点击/输入**或**连按两下 `Esc`** 毫秒级抢回控制权（立即中断 AI 操作并返回 `HTTP 409`）；
-  - 操作完成后点击画面底部醒目的脉冲按钮 **`✓ Done · Return to Agent`**（或按 `Alt+Shift+R`），毫秒级唤醒等待中的 Bot 自动继续往下执行，不用再回聊天框打字催促。
-- **完整可持久化 Linux 桌面**：基于 Debian 12 Bookworm 打造的轻量完整桌面壳——`openbox` 窗口管理器（正常可切换的最大化 Chrome + 右键应用菜单）、深色 `tint2` 任务栏、`xfce4-terminal` 终端、`pcmanfm` 文件管理器、`mousepad` 编辑器、`fcitx5` 中文拼音输入法（`Ctrl+Space` 切换）；通过流式 `AES-256-GCM (CLDVGCM1) + zstd` 加密存档与 **Chromium 白名单清单模型（Allowlist Manifest）** 持久化：
-  - Chrome 关键登录态与持久化数据（`Local State`、`Cookies` / `Network/Cookies`、`Login Data`、`Web Data`、`Preferences` / `Secure Preferences`、`Bookmarks`、`Local Storage`、`Session Storage`、限额 `IndexedDB`、会话与扩展存储，天然跳过庞大缓存目录，归档更小更快）；
-  - `/workspace` 工作区文件；
-  - `/workspace/.clouddive/local/bin` 用户自装便携工具（自动加入 `PATH`）；
-  - `/workspace/.clouddive/config` 桌面软件配置；
-  - `/workspace/.clouddive/packages.txt` 声明式软件包（用 `clouddive install apt:... pip:... npm:...` 安装后，下次重建容器开机后台自动补装，重启不丢软件）。
-- **手机端开箱即用**：手机浏览器打开实时画面自动适配刘海与底部安全区（四边零裁切），顶部控制栏默认折叠成右上角极简胶囊；支持**一键 90° 横屏铺满**（竖屏画面面积放大 2.5 倍以上，触控点击与滑动滚动方向精确对齐），在 iOS Safari / 微信 / WebView 中自动隐藏无效全屏按钮，切横屏或切换画质后自动收起菜单；自带底部快捷按键栏（`Esc / Enter / ⌫ / Tab / 粘贴或输中文 / 🎙️ 语音 / 2x 缩放平移 / 横屏 / PgUp / PgDn`），手机登录网站、输中文验证码、语音指挥同样顺手。
-- **零依赖单文件 CLI + 17 工具 MCP + 通用 Skill + 可选 Orca 插件**：
-  - 本地 CLI 仅依赖 Python 3 标准库，单文件直接运行，同时内置标准 JSON-RPC 2.0 `stdio` MCP Server（共 17 个 `clouddive_*` 工具）与通用 `skills/clouddive/SKILL.md`；
-  - 提供独立弹窗（`--window`）、Orca 内嵌分屏页（`--orca-tab`）、无边框嵌入协议（`?embed=1`）以及可选的 Orca 右侧栏插件（`plugins/orca-clouddive/`）。
-  - > **说明**：实时语音模型与 Orca 插件均**完全可选**。不配置任何模型 API Key、不安装插件时，CloudDive 的全部核心云桌面、高清流、标注、接管与持久化能力均 100% 独立可用。
+- **Zero Local Interference, Zero Always-On Bills**: Runs independently in the cloud so you can dispatch tasks or take over even with your laptop closed or from a phone alone. After 30 minutes of inactivity by default, the container encrypts, uploads, and shuts itself down autonomously — no local cron job required.
+- **20fps WebCodecs H.264 + 4:4:4 Lossless-Chroma Still Refinement**: Built-in low-latency video streaming defaults to **HD** (one-click switch to **SD** bandwidth-saver) and automatically pushes a crisp `yuvj444p` 4:4:4 still frame after ~350ms of stillness so fine code and CJK text remain razor-sharp. Automatically degrades to MJPEG or noVNC when WebCodecs is unsupported, and freezes the last frame with a frosted status card on disconnect or power-off — never flashing a black screen.
+- **Built-in Multi-Provider Real-Time Voice + Vision Copilot (Same Link on Desktop & iPhone 🎙️)**:
+  - Merged directly into the container's single authenticated gateway `:18866` (`WSS /viewer/live`) — no extra local service or extra port needed.
+  - Pure WebSocket with zero heavy SDK dependencies across **4+1 real-time providers**: **Alibaba Cloud DashScope Qwen-Omni** (direct in China), **Zhipu GLM-Realtime** (direct in China), **Google Gemini 4 Live**, **OpenAI Realtime**, and **Custom** OpenAI-Realtime-compatible endpoints.
+  - Add one or more API keys to your private GitHub Codespaces Secrets or CNB secrets repo, open the viewer URL on desktop (Orca tab / standalone window) or **iPhone Safari**, tap **🎙️ Voice** to talk while watching the screen, and hot-swap providers from the dropdown at any time. When no voice keys are configured, the button stays hidden with zero clutter.
+  - Also retains the optional local mode **`clouddive live`** for users who prefer keeping model API keys strictly on `127.0.0.1`.
+- **Skydive Dynamic Desktop Annotation Overlay**: Overlays real-time SVG/HTML annotations onto the live stream over SSE — highlight boxes (`box`), directional arrows (`arrow`), top step callouts (`callout`), and an AI virtual cursor with click ripples (`cursor`). Automatically broadcasts trajectories during `desktop` or coordinate-based `browser` actions so you always see what the AI is clicking.
+- **Frictionless Takeover + One-Shot `clouddive handoff`**:
+  - Whenever login, QR code scanning, 2FA, or a CAPTCHA is required, the Agent makes a **single call** to `clouddive handoff` (or MCP `clouddive_handoff`) to boot, open the target URL, display guidance, open or reuse the viewer, transfer control, and block until you finish.
+  - Reclaim control in milliseconds at any moment by **clicking/typing directly on the stream** or **double-pressing `Esc`** (immediately interrupts in-flight AI actions with `HTTP 409`).
+  - Once done, click the pulsing **`✓ Done · Return to Agent`** bar at the bottom (or press `Alt+Shift+R`) to wake the waiting Agent in milliseconds — no need to switch back to chat and type "done".
+- **Full Persistent Linux Desktop**: Lightweight Debian 12 Bookworm desktop shell featuring `openbox` (normal switchable maximized Chrome + right-click app menu), dark `tint2` taskbar, `xfce4-terminal`, `pcmanfm` file manager, `mousepad` editor, and `fcitx5` Chinese Pinyin IME (`Ctrl+Space`). Persisted with streaming `AES-256-GCM (CLDVGCM1) + zstd` archives and the **Chromium Allowlist Manifest**:
+  - Essential Chrome logins and persistent profile data (`Local State`, `Cookies` / `Network/Cookies`, `Login Data`, `Web Data`, `Preferences` / `Secure Preferences`, `Bookmarks`, `Local Storage`, `Session Storage`, bounded `IndexedDB`, sessions, and extension storage — naturally skipping massive cache folders for smaller, faster snapshots);
+  - `/workspace` project files;
+  - `/workspace/.clouddive/local/bin` portable user binaries (automatically on `PATH`);
+  - `/workspace/.clouddive/config` desktop application configs;
+  - `/workspace/.clouddive/packages.txt` declarative packages (installed via `clouddive install apt:... pip:... npm:...` and asynchronously restored in the background whenever the container is rebuilt).
+- **Mobile-Ready Out of the Box**: Automatically respects mobile notch and home-indicator safe areas (zero edge clipping) and collapses the top HUD into a compact top-right pill. Supports **one-tap 90° landscape fill** (2.5x+ larger viewing area in portrait with accurately remapped touch taps and swipe scrolling), hides unsupported fullscreen controls on iOS Safari / WeChat / WebViews, auto-collapses menus after toggling landscape or quality, and includes a quick-action bar (`Esc / Enter / ⌫ / Tab / Paste or CJK Input / 🎙️ Voice / 2x Zoom & Pan / Landscape / PgUp / PgDn`).
+- **Zero-Dependency Single-File CLI + 17-Tool MCP + Universal Skill + Optional Orca Plugin**:
+  - Local CLI depends only on the Python 3 standard library, runs as a single file, and ships with a standard JSON-RPC 2.0 `stdio` MCP Server (17 `clouddive_*` tools) plus a universal [`skills/clouddive/SKILL.md`](skills/clouddive/SKILL.md).
+  - Supports standalone app windows (`--window`), Orca embedded split tabs (`--orca-tab`), chromeless embed mode (`?embed=1`), and an optional Orca sidebar plugin (`plugins/orca-clouddive/`).
+  - > **Note**: Both real-time voice models and the Orca plugin are **completely optional**. Without configuring any LLM API key or installing any plugin, 100% of CloudDive's core cloud desktop, HD streaming, overlay, takeover, and encrypted persistence features work standalone.
 
 ---
 
-## 整体架构与公私仓安全隔离
+## Architecture & Public/Private Security Isolation
 
 ```mermaid
 flowchart LR
-    subgraph Local["本机 / 手机浏览器 / AI Agent 客户端"]
-        CLI["clouddive CLI 与 stdio MCP（17 个工具）"]
-        CFG["本机配置 ~/.config/clouddive（0600 权限）"]
-        BROWSER["电脑 / iPhone Safari 同一 HTTPS 链接（画面 + 内置 🎙️ 语音）"]
-        LIVE["可选：本机 clouddive live（127.0.0.1:18867，Key 仅留本机）"]
+    subgraph Local["Local Machine / Mobile Browser / AI Agent Client"]
+        CLI["clouddive CLI & stdio MCP (17 Tools)"]
+        CFG["Local Config ~/.config/clouddive (0600 perms)"]
+        BROWSER["Desktop / iPhone Safari Single HTTPS URL (Video + Built-in 🎙️ Voice)"]
+        LIVE["Optional: Local clouddive live (127.0.0.1:18867, keys stay local)"]
     end
 
-    subgraph Public["公开开源仓（不含任何个人数据）"]
-        IMG["公开基础镜像：CNB Docker / GHCR（ghcr.io/<owner>/clouddive:latest）"]
+    subgraph Public["Public Open-Source Repo (Zero Personal Data)"]
+        IMG["Public Base Image: GHCR (ghcr.io/{owner}/clouddive:latest) / CNB Docker"]
     end
 
-    subgraph Private["你自己的私有仓库（CNB 私有仓 或 GitHub 私有仓）"]
-        SEC["私有密钥（CNB 密钥仓 allow_slugs 或 GitHub Codespaces Secrets）"]
-        GW["单端口鉴权网关 :18866（内存控制状态机 + Node X11 输入桥接 + WSS 视频流 + SSE 标注 + WSS /viewer/live）"]
-        DESK["X11 :99 完整 Linux 桌面 1280×800（UDS JSON-RPC 2.0 自动化守护 + Openbox + tint2 + fcitx5 + Chrome）"]
-        REL["私有 Release: state-store（CNB / GitHub Releases，CLDVGCM1 AES-256-GCM + zstd 加密存档）"]
+    subgraph Private["Your Private Repo (GitHub Private Repo or CNB Private Repo)"]
+        SEC["Private Secrets (GitHub Codespaces Secrets or CNB allow_slugs Vault)"]
+        GW["Single-Port Auth Gateway :18866 (Control State Machine + Node X11 Bridge + WSS Video + SSE Overlays + WSS /viewer/live)"]
+        DESK["X11 :99 Full Linux Desktop 1280x800 (UDS JSON-RPC 2.0 Daemon + Openbox + tint2 + fcitx5 + Chrome)"]
+        REL["Private Release: state-store (GitHub / CNB Releases, CLDVGCM1 AES-256-GCM + zstd Encrypted Archive)"]
     end
 
-    CFG -. "读取配置与 Token" .-> CLI
+    CFG -. "Read config & tokens" .-> CLI
     CLI -- "HTTPS Bearer :18866" --> GW
-    BROWSER -- "HTTPS + WSS（画面 + 内置语音）" --> GW
-    LIVE -. "本机转发工具调用" .-> GW
-    IMG -- "拉取纯净基础环境" --> GW
-    SEC -- "注入网关 Token / 存档密钥 / 可选实时语音 Key" --> GW
-    GW -- "严格剥离全部密钥后派生子进程" --> DESK
-    DESK <-- "开机解密恢复 / 关机或闲置加密上传" --> REL
+    BROWSER -- "HTTPS + WSS (Stream + Built-in Voice)" --> GW
+    LIVE -. "Local tool-call relay" .-> GW
+    IMG -- "Pull clean base image" --> GW
+    SEC -- "Inject gateway token / archive key / optional voice keys" --> GW
+    GW -- "Spawn child processes with all secrets stripped" --> DESK
+    DESK <-- "Decrypt & restore on boot / Encrypt & upload on shutdown or idle" --> REL
 ```
 
-### 公私仓严格隔离原则
+### Strict Public/Private Repository Separation
 
-> **重要安全提示**：公开仓只放开源代码与纯净空镜像；你的个人 Cookie、网站登录态、工作区文件和密钥**必须保存在你自己的私有仓库（私有 CNB 仓库/密钥仓 或 私有 GitHub 仓库/Codespaces Secrets）中**，切勿将任何私密存档或密钥写入公开仓库！
+> **Important Security Notice**: The public repository holds only open-source code and a clean base image. Your personal cookies, website sessions, workspace files, and secrets **must live exclusively in your own private repository (private GitHub repo + Codespaces Secrets, or private CNB repo + private CNB secrets vault)** — never write private snapshots or secrets into a public repository!
 
-| 组件 | 存放位置 | 包含内容 | 安全边界 |
+| Component | Location | Contents | Security Boundary |
 | :--- | :--- | :--- | :--- |
-| **公开代码与基础镜像** | 公开仓库（CNB / GitHub + GHCR） | 源码、`Dockerfile`、`.github/workflows/build-image.yml`、桌面默认配置、CLI/MCP、测试与文档 | 零密钥、零个人存档、零隐私痕迹；任意 Fork 均可自动构建自己的 GHCR 镜像 |
-| **个人运行仓** | **你自己的私有 CNB 或 GitHub 仓库**（如 `<组织或用户名>/my-clouddive`） | CNB 放 `.cnb.yml`；GitHub 放 `.devcontainer/devcontainer.json`，及私有 `state-store` Release | 仅本人/授权成员可访问；最多保留最近 3 份加密快照 |
-| **加密存档文件** | 私有运行仓的 `state-store` Release | Chromium 白名单持久化数据、`/workspace`、`.clouddive/local`、`.clouddive/config`、`packages.txt` | 流式 `CLDVGCM1` 加密（PBKDF2-SHA256 20 万次迭代 + AES-256-GCM），恢复异常时自动写 `restore-failed` 保护远端旧档不被覆盖 |
-| **访问凭证与实时模型密钥** | **CNB 私有密钥仓 / GitHub Codespaces Secrets** + 本机 `0600` 文件 | `CLOUDDIVE_API_TOKEN`、`CLOUDDIVE_ARCHIVE_KEY`、`CNB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` / `CLOUDDIVE_GH_TOKEN`，以及可选的 8 类大模型 API Key | 统一策略模块 `env-policy.mjs` 在向 `/exec`、Chrome、桌面应用、UDS 自动化守护进程与 `packages.py` 派发子进程前强制剥离全部 CNB/GitHub/Codespaces 凭据及 8 类模型 Key；`/viewer/live/providers` 仅返回厂商元数据，绝不返回任何 Key 明文或前缀 |
+| **Public Code & Base Image** | Public repository (GitHub + GHCR / CNB) | Source code, `Dockerfile`, `.github/workflows/build-image.yml`, desktop defaults, CLI/MCP, tests, docs | Zero secrets, zero personal snapshots, zero private artifacts; any fork can automatically build its own GHCR image |
+| **Personal Runtime Repo** | **Your private GitHub or CNB repository** (e.g., `<user-or-org>/my-clouddive`) | `.devcontainer/devcontainer.json` (GitHub) or `.cnb.yml` (CNB), plus private `state-store` Release | Accessible only to you / authorized members; retains up to the latest 3 encrypted snapshots |
+| **Encrypted State Archives** | `state-store` Release in your private runtime repo | Chromium allowlisted profile data, `/workspace`, `.clouddive/local`, `.clouddive/config`, `packages.txt` | Streaming `CLDVGCM1` encryption (PBKDF2-SHA256 200k iterations + AES-256-GCM); writes `restore-failed` guard on restore error so remote archives are never overwritten |
+| **Access Tokens & Voice Keys** | **GitHub Codespaces Secrets / CNB Private Secrets Vault** + local `0600` file | `CLOUDDIVE_API_TOKEN`, `CLOUDDIVE_ARCHIVE_KEY`, `GITHUB_TOKEN` / `GH_TOKEN` / `CLOUDDIVE_GH_TOKEN` / `CNB_TOKEN`, plus optional 8 categories of LLM API keys | Unified policy module `env-policy.mjs` strips all GitHub/Codespaces/CNB credentials and 8 LLM key categories before spawning `/exec`, Chrome, desktop apps, the UDS automation daemon, and `packages.py`; `/viewer/live/providers` returns provider metadata only, never raw keys or prefixes |
 
 ---
 
-## 3 分钟快速上手
+## 3-Minute Quick Start
 
-### 方案 A：CNB 国内免费后端（默认 `--backend cnb`）
+### Option A: GitHub Codespaces (Global Free Tier, `--backend github`)
 
-#### 第 1 步：创建你自己的私有 CNB 运行仓与私有密钥仓
+#### Step 1: Create Your Private GitHub Repository & Add `.devcontainer`
 
-1. 在 [CNB (`cnb.cool`)](https://cnb.cool) 新建一个**私有仓库**作为你的个人云桌面运行仓，例如 `<你的组织>/my-clouddive`。
-2. 复制本仓库的 [`template/.cnb.yml`](template/.cnb.yml) 到你的私有仓库根目录 `.cnb.yml`，将其中 `imports:` 的地址改成你自己的私有密钥文件地址。
-3. 在你自己的私有密钥仓库（如 `<你的组织>/secrets`）中，参考 [`template/secrets.example.yml`](template/secrets.example.yml) 新建 `clouddive.yml`，并将 `allow_slugs` 改成 `["<你的组织>/my-clouddive"]`（如需手机/电脑直接开麦语音副驾驶，可在此文件按注释补充任意 1 个或多个实时模型 Key）。
-4. 在 CNB 个人设置中生成一个具备该私有仓工作区与 Release 读写权限的 `CNB_TOKEN`。
+1. Create a **private repository** on GitHub, e.g., `<your-username>/my-clouddive`.
+2. Copy [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) from this repository into `.devcontainer/devcontainer.json` in your private repository (defaults to the public image `ghcr.io/yuwengueen/clouddive:latest`; if you fork this repo, GitHub Actions automatically builds and publishes `ghcr.io/<your-username>/clouddive:latest` which you can substitute directly).
+3. Go to your private repo's **Settings → Secrets and variables → Codespaces** and add these Repository Secrets:
+   - `CLOUDDIVE_API_TOKEN`: Bearer token guarding the `:18866` gateway (generated by `clouddive init` below)
+   - `CLOUDDIVE_ARCHIVE_KEY`: Master key for streaming AES-256-GCM archive encryption (generated by `clouddive init` below)
+   - Optional `CLOUDDIVE_GH_TOKEN`: A PAT with `codespace` + `repo` scopes if you want the container to self-`DELETE` after 30 minutes of inactivity (the default built-in `GITHUB_TOKEN` can upload Releases and stop, but cannot delete Codespaces)
+   - Optional real-time voice keys: `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DASHSCOPE_API_KEY`, `ZHIPU_API_KEY`, etc.
 
-#### 第 2 步：安装本机 CLI 并初始化 CNB 配置
+#### Step 2: Install Local CLI, Authorize `gh`, and Initialize GitHub Backend
 
-CloudDive CLI 是单文件 Python 3 脚本，**零第三方依赖**，macOS / Linux 开箱即用：
+CloudDive CLI is a single Python 3 script with **zero third-party dependencies** that works out of the box on macOS and Linux:
 
 ```bash
-git clone https://cnb.cool/yuwen-gueen/clouddive.git
+# Clone from GitHub (global) or CNB (China)
+git clone https://github.com/yuwenGueen/clouddive.git
+# git clone https://cnb.cool/yuwen-gueen/clouddive.git
+
 mkdir -p ~/.local/bin
 ln -sf "$(pwd)/clouddive/cli/clouddive" ~/.local/bin/clouddive
 
-# 确保 ~/.local/bin 在 PATH 中，检查版本
+# Ensure ~/.local/bin is in your PATH and verify installation
 clouddive --version
 
-# 交互初始化 ~/.config/clouddive/{config.env, secrets.env (0600)}
-# --generate-keys 会自动生成强随机 64 位十六进制 API Token 与存档加密密钥
-clouddive init --repo <你的组织>/my-clouddive --generate-keys
-```
-
-将终端输出的 `CLOUDDIVE_API_TOKEN` 和 `CLOUDDIVE_ARCHIVE_KEY` 填入第 1 步的私有密钥文件 `clouddive.yml` 即可完成绑定。
-
----
-
-### 方案 B：GitHub Codespaces 海外免费后端（`--backend github`）
-
-#### 第 1 步：创建你自己的私有 GitHub 仓库并放入 `.devcontainer`
-
-1. 在 GitHub 新建一个**私有仓库**，例如 `<你的用户名>/my-clouddive`。
-2. 复制本仓库根目录的 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) 到你的私有仓库 `.devcontainer/devcontainer.json`（默认使用公开镜像 `ghcr.io/yuwengueen/clouddive:latest`；若你 Fork 了本仓库，Actions 会自动推送 `ghcr.io/<你的用户名>/clouddive:latest`，也可直接替换）。
-3. 进入该私有仓库 **Settings → Secrets and variables → Codespaces**，添加以下 Repository Secrets：
-   - `CLOUDDIVE_API_TOKEN`：网关访问 Bearer Token（由下方 `clouddive init` 生成）
-   - `CLOUDDIVE_ARCHIVE_KEY`：加密存档主密钥（由下方 `clouddive init` 生成）
-   - 可选 `CLOUDDIVE_GH_TOKEN`：若希望容器闲置 30 分钟时具备 `DELETE` 自销毁权限（默认内置 `GITHUB_TOKEN` 仅能读写当前仓 Release 与停机），可补充一个带 `codespace` + `repo` 权限的 PAT；
-   - 可选实时语音 Key：`DASHSCOPE_API_KEY` / `ZHIPU_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` 等。
-
-#### 第 2 步：授权本机 `gh` 并初始化 GitHub 后端配置
-
-```bash
-# 1. 重要：为本机 GitHub CLI 补充 codespace 权限（默认 gh 登录不含该 scope！）
+# 1. Important: add the `codespace` scope to GitHub CLI (not included by default!)
 gh auth refresh -s codespace
 
-# 2. 初始化 GitHub 后端配置（如同时使用 CNB 与 GitHub，可用 CLOUDDIVE_CONFIG_DIR 区分配置目录）
-clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
-# 或指定独立配置目录，与 CNB 配置互不干扰：
-# CLOUDDIVE_CONFIG_DIR=~/.config/clouddive-gh clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
+# 2. Initialize ~/.config/clouddive/{config.env, secrets.env (0600)}
+# --generate-keys creates strong random 64-hex API token & archive encryption key
+clouddive init --backend github --repo <your-username>/my-clouddive --generate-keys
+# Tip: using both GitHub and CNB? Isolate config directories with CLOUDDIVE_CONFIG_DIR:
+# CLOUDDIVE_CONFIG_DIR=~/.config/clouddive-gh clouddive init --backend github --repo <your-username>/my-clouddive --generate-keys
 ```
 
-将生成的 `CLOUDDIVE_API_TOKEN` 和 `CLOUDDIVE_ARCHIVE_KEY` 填入第 1 步的 GitHub Codespaces Secrets 后即可一键唤醒：
+Copy the generated `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` into your repo's GitHub Codespaces Secrets from Step 1, then boot on demand:
 
 ```bash
-# 按需创建 2 核 basicLinux32gb Codespace（吃满免费 60 小时/月），支持 --machine 与 --location 覆盖
+# Launch a 2-core basicLinux32gb Codespace (maximizes the 60 free hours/month); override with --machine / --location
 clouddive up --backend github
-# 指定亚太节点或更大规格示例：
+# Example specifying region and machine type:
 # clouddive up --backend github --location SoutheastAsia --machine basicLinux32gb
 
-# 用完立即存档并直接 DELETE 销毁 Codespace（释放存储，不占每月 15GB 免费上限）
+# Encrypt-save state and immediately DELETE the Codespace (reclaims storage so you stay under the 15 GB free cap)
 clouddive down --backend github
 ```
 
-> **GitHub Codespaces 防踩坑提示**：
-> 1. **`gh` 权限范围**：若 `clouddive up --backend github` 返回 `HTTP 401/403`，请先运行 `gh auth refresh -s codespace` 补充 Codespaces 权限。
-> 2. **15GB 存储防爆**：GitHub Free 每月免费存储仅 15GB，停机但未删除的 Codespace 仍持续计入磁盘占用；CloudDive 的 `clouddive down` 会先将加密快照上传至私有 GitHub Release 再**直接 `DELETE` 销毁实例**（除非显式传入 `--keep-record`）。
-> 3. **端口公开与安全鉴权**：`.devcontainer/devcontainer.json` 与 `boot.sh` / `clouddive up` 会将 `:18866` 端口设为 `public`，以便本机 CLI 与手机 Safari 直连；该端口全程受强随机 `CLOUDDIVE_API_TOKEN` Bearer 鉴权 + 30 分钟 HMAC 签权票据保护，未经鉴权请求一律返回 `401`。
+> **GitHub Codespaces Tips**:
+> 1. **`gh` Scope Requirement**: If `clouddive up --backend github` returns `HTTP 401/403`, run `gh auth refresh -s codespace` first.
+> 2. **15 GB Storage Protection**: Stopped-but-undeleted Codespaces still count toward GitHub Free's 15 GB storage limit. `clouddive down` always uploads an encrypted snapshot to your private GitHub Release first and then **directly `DELETE`s the instance** (unless `--keep-record` is explicitly passed).
+> 3. **Public Port Forwarding & Auth**: `.devcontainer/devcontainer.json`, `boot.sh`, and `clouddive up` mark port `:18866` as `public` so your local CLI and iPhone Safari can connect directly. Every endpoint is strictly guarded by your high-entropy `CLOUDDIVE_API_TOKEN` Bearer token plus 30-minute HMAC-signed viewer tickets — unauthenticated requests always receive `401`.
 
 ---
 
-### 第 3 步（双后端完全通用）：开机、看画面、派活与持久化
+### Option B: CNB (`cnb.cool`) (China Free Tier, default `--backend cnb`)
+
+#### Step 1: Create Your Private CNB Runtime Repo & Private Secrets Vault
+
+1. Create a **private repository** on [CNB (`cnb.cool`)](https://cnb.cool) as your personal cloud desktop runner, e.g., `<your-org>/my-clouddive`.
+2. Copy [`template/.cnb.yml`](template/.cnb.yml) to `.cnb.yml` in the root of your private repo, and update `imports:` to point to your private secrets file.
+3. In your private secrets repository (e.g., `<your-org>/secrets`), create `clouddive.yml` based on [`template/secrets.example.yml`](template/secrets.example.yml) and set `allow_slugs` to `["<your-org>/my-clouddive"]` (optionally uncomment any real-time voice model API keys you want available in the viewer).
+4. Generate a `CNB_TOKEN` in your CNB user settings with workspace and Release read/write permissions for that private repo.
+
+#### Step 2: Install Local CLI & Initialize CNB Backend
 
 ```bash
-# 1. 按需唤醒云端 Linux 桌面（约 35 秒就绪，自动解密恢复上次状态与软件）
+# If not already installed, clone from CNB or GitHub and symlink the CLI
+git clone https://cnb.cool/yuwen-gueen/clouddive.git
+# git clone https://github.com/yuwenGueen/clouddive.git
+
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/clouddive/cli/clouddive" ~/.local/bin/clouddive
+clouddive --version
+
+# Interactive init for ~/.config/clouddive/{config.env, secrets.env (0600)}
+clouddive init --repo <your-org>/my-clouddive --generate-keys
+```
+
+Paste the printed `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` into `clouddive.yml` from Step 1 and you are ready to go.
+
+---
+
+### Step 3 (Identical Across Both Backends): Boot, Stream, Automate & Persist
+
+```bash
+# 1. Wake your cloud Linux desktop on demand (~35–60s ready, auto-restores encrypted state & packages)
 clouddive up
 
-# 2. 直接展开实时高清画面（无需复制外链；若私有密钥仓已配语音 Key，页面内自带 🎙️ 一键开麦）
-clouddive viewer --window                  # 弹出无地址栏原生感独立小窗
-clouddive viewer --orca-tab --split right  # 在 Orca 内嵌分屏标签页中直接打开
+# 2. Open the live HD stream directly (if voice keys are configured, 🎙️ Voice is built right into the page)
+clouddive viewer --window                  # Native-feel chromeless standalone window
+clouddive viewer --orca-tab --split right  # Embedded split tab inside Orca
 
-# 3. 打开网页或启动任意 Linux 桌面软件
+# 3. Open webpages or launch any native Linux GUI app
 clouddive browser open "https://example.com"
 clouddive desktop launch "xfce4-terminal --working-directory=/workspace"
 clouddive desktop launch "pcmanfm /workspace"
 
-# 4. 需要人工登录/扫码/过验证码时：一条命令极速接管并等待自动续跑
-clouddive handoff --url "https://example.com/login" --message "请完成登录后点击底部 Done 按钮" --open window --json
+# 4. Need human login, QR scan, or CAPTCHA? One-shot handoff + millisecond resume
+clouddive handoff --url "https://example.com/login" --message "Please sign in, then click Done below" --open window --json
 
-# 5. 安装常用软件并持久化（容器销毁重建后开机自动恢复）
+# 5. Install tools declaratively so they survive container teardown & rebuilds
 clouddive install apt:htop pip:rich
 
-# 6. 用完立即存档关机（或者直接不管，闲置 30 分钟自动存档销毁）
+# 6. Encrypt-save and destroy immediately (or walk away — auto-saves & destroys after 30m idle)
 clouddive down
 ```
 
 ---
 
-## 实时语音 + 视觉副驾驶（4+1 路纯 WebSocket，支持手机直开）
+## Real-Time Voice + Vision Copilot (4+1 Pure WebSocket Providers)
 
-CloudDive 内置共享多厂商实时语音+视觉引擎，支持两种使用模式，按你的隐私与设备习惯任选（也可同时使用）：
+CloudDive ships a shared multi-provider real-time voice + vision engine with two deployment modes (pick either or use both):
 
-### 支持的 5 路纯 WebSocket 厂商
+### Supported 5 Pure WebSocket Providers
 
-| 厂商 ID | 平台与网络 | 默认模型 | 环境变量 | 默认音色 | 采样率（入 / 出） |
+| Provider ID | Platform & Network | Default Model | Environment Variable | Default Voice | Sample Rate (In / Out) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`qwen`** | 阿里云百炼 通义千问 Qwen-Omni-Realtime（**国内直连**） | `qwen3-omni-flash-realtime` | `DASHSCOPE_API_KEY` | `Cherry` | 16kHz / 24kHz |
-| **`glm`** | 智谱 AI GLM-Realtime（**国内直连**） | `glm-realtime-air` | `ZHIPU_API_KEY` | `tongtong` | 16kHz / 24kHz |
-| **`gemini`** | Google Gemini 4 Live（v1beta BidiGenerateContent） | `gemini-4-live` | `GEMINI_API_KEY` | `Aoede` | 16kHz / 24kHz |
-| **`openai`** | OpenAI Realtime API（兼容 GA & Beta 事件） | `gpt-realtime` | `OPENAI_API_KEY` | `alloy` | 24kHz / 24kHz |
-| **`custom`** | 任意兼容 OpenAI Realtime 协议的自定义端点 | `CLOUDDIVE_LIVE_MODEL` | `CLOUDDIVE_LIVE_WS_URL` + 可选 `CLOUDDIVE_LIVE_API_KEY` | `alloy` | 24kHz / 24kHz |
+| **`qwen`** | Alibaba Cloud DashScope Qwen-Omni-Realtime (**Direct in China**) | `qwen3-omni-flash-realtime` | `DASHSCOPE_API_KEY` | `Cherry` | 16kHz / 24kHz |
+| **`glm`** | Zhipu AI GLM-Realtime (**Direct in China**) | `glm-realtime-air` | `ZHIPU_API_KEY` | `tongtong` | 16kHz / 24kHz |
+| **`gemini`** | Google Gemini 4 Live (v1beta `BidiGenerateContent`) | `gemini-4-live` | `GEMINI_API_KEY` | `Aoede` | 16kHz / 24kHz |
+| **`openai`** | OpenAI Realtime API (GA & Beta event compatible) | `gpt-realtime` | `OPENAI_API_KEY` | `alloy` | 24kHz / 24kHz |
+| **`custom`** | Any OpenAI-Realtime-compatible custom endpoint | `CLOUDDIVE_LIVE_MODEL` | `CLOUDDIVE_LIVE_WS_URL` + optional `CLOUDDIVE_LIVE_API_KEY` | `alloy` | 24kHz / 24kHz |
 
-> **关于火山引擎豆包 SeedRealtime 的调研说明**：经核查官方实时对话文档，其 WebSocket 通道采用自定义二进制协议帧与多组应用鉴权头，且主要面向纯语音对话，多模态实时视频流仍强依赖重型 RTC SDK。为保持 CloudDive 零重依赖与极简镜像体积，暂未强塞 RTC SDK，优先原生支持上述 5 路轻量纯 WebSocket 实时多模态协议。
+> **Note on Volcano Engine Doubao SeedRealtime**: Official realtime documentation indicates its WebSocket protocol uses custom binary framing with multi-header app auth focused on voice-only dialogue, while live multimodal video still depends on a heavy RTC SDK. To keep CloudDive dependency-light and the container image lean, CloudDive natively supports the 5 lightweight pure-WebSocket multimodal protocols above.
 
-### 模式一：云端内置语音（推荐，电脑与 iPhone Safari 同一链接直接点 🎙️）
+### Mode 1: Built-In Cloud Voice (Recommended — One Link for Desktop & iPhone Safari 🎙️)
 
-1. 在你自己的私有 CNB 密钥文件（如 `secrets/clouddive.yml`）中，取消注释并填入上述任意 1 个或多个厂商的 API Key（例如国内直连推荐填 `DASHSCOPE_API_KEY` 或 `ZHIPU_API_KEY`），参考 [`template/secrets.example.yml`](template/secrets.example.yml)。
-2. 唤醒云桌面后，无论在电脑浏览器、Orca 内嵌分屏页还是 **iPhone Safari** 打开同一个 `clouddive viewer` 链接：
-   - 顶部 HUD 与手机底部快捷栏会自动出现 **🎙️ 语音** 按钮与厂商切换下拉框；
-   - 点击 **🎙️ 语音** 即在用户点击手势内同步解锁音频上下文（深度适配 iOS Safari `AudioWorklet` + `ScriptProcessorNode` 自动降级），立即开始边看画面边说话指挥 AI 操作浏览器/桌面；
-   - 对话中随时可在下拉框切换厂商（例如从 `qwen` 切到 `glm` 或 `gemini`），自动无缝重连并适配采样率；
-   - 说话打断模型（VAD `interrupted`）瞬间清空音频播放队列；活跃语音交互期间自动续命防闲置误关机；
-   - 所有实时模型 Key 仅由 `:18866` 网关进程在内存中用于建立出站 WSS，向 `/exec` 终端、Chrome 与全部桌面子进程派发前**强制剥离**，云端终端与网页绝对不可见。
+1. Add one or more provider API keys above to your **GitHub Codespaces Secrets** or your private **CNB secrets file** (e.g., `secrets/clouddive.yml`, see [`template/secrets.example.yml`](template/secrets.example.yml)).
+2. After booting your desktop, open the same `clouddive viewer` URL on desktop Chrome, an Orca embedded tab, or **iPhone Safari**:
+   - The **🎙️ Voice** button and provider selector automatically appear in the top HUD and mobile quick bar.
+   - Tapping **🎙️ Voice** unlocks the audio context synchronously inside the user gesture (`AudioWorklet` with seamless `ScriptProcessorNode` fallback for iOS Safari) so you can watch the desktop and steer the browser/desktop by voice immediately.
+   - Hot-swap providers mid-session from the dropdown (e.g., `gemini` ↔ `openai` ↔ `qwen` ↔ `glm`) with automatic reconnect and sample-rate adaptation.
+   - Barge-in voice interruption (VAD `interrupted`) flushes playback instantly; active voice sessions keep the idle timer alive so the container won't shut down mid-conversation.
+   - All model API keys live strictly in the `:18866` gateway process memory for outbound WSS connections and are **forcibly stripped** before spawning `/exec`, Chrome, or any desktop process — completely invisible inside the cloud desktop.
 
-### 模式二：本机 `clouddive live`（Key 严格留在本机 `127.0.0.1`）
+### Mode 2: Local `clouddive live` (Keys Stay Strictly on `127.0.0.1`)
 
-如果你希望模型 API Key 完全不放进 CNB 密钥仓、只保留在自己电脑内存中，可以在本机运行：
+Prefer never storing LLM API keys in cloud secrets? Run the copilot locally on your machine:
 
 ```bash
-# 自动探测本机已导出的任意实时模型 Key（按 qwen -> glm -> gemini -> openai -> custom 顺序）
-export DASHSCOPE_API_KEY="你的-dashscope-key"
+# Auto-detect any exported realtime API key (order: qwen -> glm -> gemini -> openai -> custom)
+export GEMINI_API_KEY="your-gemini-key"
 clouddive live --window
 
-# 指定厂商 / 自定义模型或端点
-clouddive live --provider glm --window
-clouddive live --provider gemini --voice Aoede --window
+# Explicit provider, voice, or custom endpoint
+clouddive live --provider openai --voice alloy --window
+clouddive live --provider qwen --window
 clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model "your-model" --window
 ```
 
-本机启动 `http://127.0.0.1:18867` 双栏界面：左侧嵌入 `?embed=1` 云桌面，右侧支持厂商下拉热切换、麦克风采集、文字指令与实时工具日志。
+Launches a split-pane console at `http://127.0.0.1:18867`: embedded `?embed=1` cloud desktop on the left, live provider switcher, mic capture, text commands, and real-time tool call logs on the right.
 
 ---
 
-## 日常常用命令速查
+## Command Cheat Sheet
 
-| 场景 | 命令示例 | 说明 |
+| Use Case | Command Example | Notes |
 | :--- | :--- | :--- |
-| 初始化（CNB / GitHub） | `clouddive init --repo <org>/<repo> --generate-keys`<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys` | 生成 `0600` 本地配置与强随机密钥；可通过 `--backend` 或 `CLOUDDIVE_BACKEND` 切换双后端 |
-| 开机 / 查看状态 / 关机 | `clouddive up`（GitHub 支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
-| 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |
-| 查看实时画面（含内置 🎙️ 语音） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc` 与 `--embed` 纯画布模式 |
-| 本机独立语音副驾驶 | `clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | API Key 仅留本机 `127.0.0.1`，支持对话中切换厂商 |
-| 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
-| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | 通过 Playwright/CDP 驱动云端有头 Chrome |
-| 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认"`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹；人类一接管立即 `409` 中断保护 |
-| 屏幕动态标注 | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | 在实时画面叠加高亮框、箭头、步骤条或 AI 光标 |
-| 控制权切换与等待 | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | 手动移交/回收控制权，或长轮询等待人类交还 |
-| 云端命令与文件传输 | `clouddive exec "<bash 命令>"`<br>`clouddive upload <本地> <远端>` / `download <远端> <本地>` | `/exec` 自动剥离全部密钥；`/workspace/.clouddive/local/bin` 自动在 `PATH` 中 |
-| 持久化软件管理 | `clouddive install apt:jq pip:httpx npm:tsx`<br>`clouddive packages list\|remove\|sync` | 写入 `/workspace/.clouddive/packages.txt`，开机后台异步幂等恢复 |
-| 存档与构建日志 | `clouddive archives` / `clouddive logs` | 查看私有加密快照列表（CNB / GitHub Releases）与工作区状态日志 |
+| Initialize (GitHub / CNB) | `clouddive init --backend github --repo <user>/<repo> --generate-keys`<br>`clouddive init --repo <org>/<repo> --generate-keys` | Generates `0600` local config & random keys; switch backends via `--backend` or `CLOUDDIVE_BACKEND` |
+| Boot / Status / Teardown | `clouddive up` (GitHub supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
+| Manual Encrypted Snapshot | `clouddive save` | Uploads a fresh snapshot to your private `state-store` Release without shutting down |
+| Live Stream (+ Built-in 🎙️ Voice) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc` and `--embed` chromeless canvas mode |
+| Local Voice Copilot | `clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | Keeps API keys strictly on `127.0.0.1` with live mid-session provider switching |
+| One-Shot Login Handoff | `clouddive handoff --url <url> --message "<hint>" --open orca-tab --json` | Single call to boot, open URL, show callout, reuse viewer, hand over control, wait, and clear overlays on return |
+| Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | Drives headed Chrome inside the cloud desktop via Playwright/CDP |
+| Full-Desktop GUI Control | `clouddive desktop screenshot --grid --out /tmp/grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "Click Confirm"`<br>`clouddive desktop windows` / `launch "<cmd>"` | Operates any X11 window with live AI cursor ripples; immediate `409` abort when a human takes over |
+| Dynamic Screen Overlays | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | Renders highlight boxes, arrows, step callouts, and AI cursor on the live stream |
+| Control Handoff & Wait | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | Manually transfer/reclaim control or long-poll until the human returns control |
+| Remote Exec & File Transfer | `clouddive exec "<bash cmd>"`<br>`clouddive upload <local> <remote>` / `download <remote> <local>` | `/exec` strips all secrets; `/workspace/.clouddive/local/bin` is automatically on `PATH` |
+| Persistent Packages | `clouddive install apt:jq pip:httpx npm:tsx`<br>`clouddive packages list\|remove\|sync` | Persisted in `/workspace/.clouddive/packages.txt` and idempotently restored in the background on boot |
+| Archives & Logs | `clouddive archives` / `clouddive logs` | Lists private encrypted snapshots (GitHub / CNB Releases) and workspace status logs |
 
-### 跟 AI Agent 用自然语言怎么说？
+### Natural Language Prompt Examples
 
-接好 Skill 或 MCP 后，直接跟你的 Agent 说大白话即可：
+Once the Skill or MCP server is installed, just talk to your AI Agent naturally:
 
-- **需要登录网站继续干活**：
-  > “用 CloudDive 打开 XXX 网站让我扫个码登录，我点完 Return to Agent 后你帮我导出本月数据保存到 `/workspace`。”
-- **远程打开桌面工具排障**：
-  > “唤醒 CloudDive，帮我装一下 `apt:htop` 和 `pip:rich`，再打开终端和文件管理器放到屏幕上让我看。”
-- **出门用手机接管或直接开麦语音指挥**：
-  > “在 CloudDive 打开后台发我 viewer 链接，我在手机 Safari 上直接点 🎙️ 语音边看边操作。”
+- **Login & continue automating**:
+  > "Open example.com in CloudDive so I can sign in. Once I click Return to Agent, export this month's report and save it to `/workspace`."
+- **Remote desktop tooling & troubleshooting**:
+  > "Boot CloudDive, install `apt:htop` and `pip:rich`, then open a terminal and file manager on screen so I can inspect them."
+- **Take over or steer by voice from your phone**:
+  > "Open the admin dashboard in CloudDive and send me the viewer link — I'll tap 🎙️ Voice on iPhone Safari and walk you through it."
 
-> **手机端操作小贴士**：手机打开画面后默认折叠右上角悬浮胶囊（不挡内容）；配置了实时语音 Key 后胶囊里直接带 **🎙️** 按钮一键开麦，字幕条位于顶部且可折叠，绝不挡住底部的绿色交还条或快捷栏；点 **`Menu` → `↻ 横屏`** 一键 90° 横屏铺满，需要输入中文或粘贴验证码时点 **`Menu` → `Keys` → `粘贴/输中文`**。
+> **Mobile Tip**: On mobile browsers the HUD collapses into a top-right floating pill to keep the viewport unobstructed. When a voice key is configured, **🎙️** appears directly inside the pill with a collapsible top caption strip that never blocks the bottom green return bar or quick-action toolbar. Tap **`Menu` → `↻ Landscape`** for instant 90° full-bleed rotation, and **`Menu` → `Keys` → `Paste / Text`** to paste OTPs or enter CJK text.
 
 ---
 
-## 主流 AI 客户端接入指引
+## AI Client Integration
 
-CloudDive 原生支持 **Orca、Cindy、WorkBuddy、T3 Code、OpenClaw、Claude Code、Codex** 等支持 Agent Skill 或 MCP 协议的客户端：
+CloudDive works natively with **Orca, Cindy, WorkBuddy, T3 Code, OpenClaw, Claude Code, Codex**, and any client supporting Agent Skills or MCP:
 
-### 1. 安装通用 Agent Skill（推荐）
+### 1. Install the Universal Agent Skill (Recommended)
 
-将 `skills/clouddive/SKILL.md` 复制到本机统一技能目录（多数主流客户端会自动发现）：
+Copy [`skills/clouddive/SKILL.md`](skills/clouddive/SKILL.md) into the shared local skills directory (auto-discovered by most modern coding agents):
 
 ```bash
 mkdir -p ~/.agents/skills/clouddive
 cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL.md
 ```
 
-安装后，Agent 会自动掌握 CloudDive 的标准工作流（例如登录验证优先一步调用 `clouddive handoff`，绝不碎步多轮截大图拖慢响应）。
+This teaches your Agent the optimal CloudDive workflow (such as using single-shot `clouddive handoff` for logins instead of slow multi-turn screenshot loops).
 
-### 2. 配置标准 stdio MCP Server（17 个工具）
+### 2. Configure the Standard stdio MCP Server (17 Tools)
 
-在任意支持 MCP 的客户端（Claude Code、Codex、Orca、WorkBuddy、T3 Code、OpenClaw、Cindy 等）中加入如下配置：
+Add the following configuration to any MCP-compatible client (Claude Code, Codex, Orca, WorkBuddy, T3 Code, OpenClaw, Cindy, etc.):
 
 ```json
 {
@@ -317,15 +330,15 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 }
 ```
 
-内置全部 17 个工具：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`、`clouddive_upload`、`clouddive_download`、`clouddive_viewer`、`clouddive_control`、`clouddive_handoff`、`clouddive_wait_control`、`clouddive_install`、`clouddive_packages`、`clouddive_save`、`clouddive_down`、`clouddive_archives`。
+Included 17 tools: `clouddive_up`, `clouddive_status`, `clouddive_exec`, `clouddive_browser`, `clouddive_desktop`, `clouddive_overlay`, `clouddive_upload`, `clouddive_download`, `clouddive_viewer`, `clouddive_control`, `clouddive_handoff`, `clouddive_wait_control`, `clouddive_install`, `clouddive_packages`, `clouddive_save`, `clouddive_down`, `clouddive_archives`.
 
-### 3. Orca 深度集成（内嵌分屏页 + 右侧栏插件）
+### 3. Deep Orca Integration (Embedded Split Tab + Sidebar Plugin)
 
-如果你使用 **Orca**，还可以进一步启用内嵌浏览器分屏直出和开源右侧栏控制面板插件（`plugins/orca-clouddive/`），详见专门的中文指南：[`docs/orca.md`](docs/orca.md)。
+If you use **Orca**, you can also enable embedded browser split tabs (`--orca-tab`) and the open-source right-sidebar control panel plugin (`plugins/orca-clouddive/`). See the dedicated guide: [`docs/orca.md`](docs/orca.md) *(Chinese)*.
 
 ---
 
-## 本地测试
+## Local Tests
 
 ```bash
 node tests/test_crypto_stream.mjs
@@ -338,6 +351,6 @@ node tests/test_live_copilot.mjs
 
 ---
 
-## 开源协议
+## License
 
-本项目基于 **MIT License** 开源，详见 [`LICENSE`](LICENSE)。
+Released under the **MIT License**. See [`LICENSE`](LICENSE) for details.
