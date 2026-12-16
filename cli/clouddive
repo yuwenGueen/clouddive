@@ -1887,8 +1887,19 @@ def provision_cnb_private_repo(
     bootstrap_file_written = False
 
     ref_q = urllib.parse.quote(branch, safe="")
-    fst, _fdata = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}/-/git/contents/.cnb.yml?ref={ref_q}")
-    if fst != 200:
+    fst, fdata = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}/-/git/contents/.cnb.yml?ref={ref_q}")
+    cnb_yml_exists = (
+        fst == 200
+        and isinstance(fdata, dict)
+        and str(fdata.get("type") or "").strip().lower() not in ("", "empty")
+        and (
+            str(fdata.get("name") or "").strip() == ".cnb.yml"
+            or str(fdata.get("path") or "").strip() == ".cnb.yml"
+            or bool(fdata.get("sha"))
+            or bool(fdata.get("content"))
+        )
+    )
+    if not cnb_yml_exists:
         cnb_yml = render_cnb_bootstrap_yaml(
             image=image,
             secrets_file_url=secrets_file_url,

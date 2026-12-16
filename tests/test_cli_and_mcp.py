@@ -1473,7 +1473,8 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             def do_GET(self):
                 path_only = self.path.split("?", 1)[0]
                 if "/-/git/contents/" in path_only:
-                    self._send(404, {"message": "not found"})
+                    # Simulate real CNB API quirk: empty repos return HTTP 200 with {"type": "empty", ...}!
+                    self._send(200, {"type": "empty", "size": 0, "path": "", "name": "", "sha": ""})
                     return
                 slug = path_only.lstrip("/")
                 if slug in cnb_state["repos"]:
@@ -1858,7 +1859,8 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                     self._send(200, {"webide": "https://webide.mock.cnb.cool/ws"})
                     return
                 if "/-/git/contents/" in path_only:
-                    self._send(404, {"message": "not found"})
+                    # Simulate real CNB API quirk: empty repos return HTTP 200 with {"type": "empty", ...}!
+                    self._send(200, {"type": "empty", "size": 0, "path": "", "name": "", "sha": ""})
                     return
                 slug = path_only.lstrip("/")
                 if slug in cnb_state["repos"]:
