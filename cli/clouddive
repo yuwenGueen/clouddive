@@ -13,8 +13,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -25,6 +27,9 @@ import urllib.request
 VERSION = "1.0.0"
 DEFAULT_BACKEND = "cnb"
 VALID_BACKENDS = ("cnb", "github")
+DEFAULT_BOT_MODE = "shared"
+VALID_BOT_MODES = ("shared", "isolated")
+PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 DEFAULT_API_ENDPOINT = "https://api.cnb.cool"
 DEFAULT_GITHUB_API_ENDPOINT = "https://api.github.com"
 DEFAULT_GITHUB_MACHINE = "basicLinux32gb"
@@ -54,17 +59,124 @@ class CloudDiveError(Exception):
         self.details = details
 
 
-def get_config_paths(env=None):
+def normalize_bot_mode(raw, *, default=DEFAULT_BOT_MODE):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val not in VALID_BOT_MODES:
+        raise CloudDiveError(f"Unsupported bot mode '{raw}'. Use one of: {', '.join(VALID_BOT_MODES)}.")
+    return val
+
+
+def is_valid_profile_name(name):
+    val = str(name or "").strip()
+    if not val or ".." in val or "/" in val or "\\" in val:
+        return False
+    return bool(PROFILE_NAME_RE.fullmatch(val))
+
+
+def validate_profile_name(name, *, allow_default=True):
+    val = str(name or "").strip()
+    if not val:
+        raise CloudDiveError("Profile name cannot be empty.")
+    if not is_valid_profile_name(val):
+        raise CloudDiveError(
+            f"Invalid profile name '{name}'. Must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ "
+            "and must not contain '..' or '/'."
+        )
+    if not allow_default and val == "default":
+        raise CloudDiveError(
+            "Profile name 'default' is reserved for the root configuration (~/.config/clouddive). "
+            "Use `clouddive init` to configure the default workspace."
+        )
+    return val
+
+
+def get_clouddive_home(env=None):
     env = os.environ if env is None else env
-    config_dir = Path(env.get("CLOUDDIVE_CONFIG_DIR", str(Path.home() / ".config" / "clouddive")))
+    raw = str(env.get("CLOUDDIVE_HOME") or "").strip()
+    return Path(raw).expanduser() if raw else (Path.home() / ".config" / "clouddive")
+
+
+def resolve_config_context(env=None, profile_override=None, mode_override=None):
+    env = os.environ if env is None else env
+    home_dir = get_clouddive_home(env)
+    root_config_file = home_dir / "config.env"
+    root_secrets_file = home_dir / "secrets.env"
+    root_cfg = parse_env_file(root_config_file)
+
+    persisted_raw = root_cfg.get("CLOUDDIVE_BOT_MODE", "")
+    persisted_mode = normalize_bot_mode(persisted_raw, default=DEFAULT_BOT_MODE)
+
+    if mode_override is not None and str(mode_override).strip() != "":
+        bot_mode = normalize_bot_mode(mode_override)
+        mode_source = "flag"
+    elif str(env.get("CLOUDDIVE_BOT_MODE") or "").strip():
+        bot_mode = normalize_bot_mode(env.get("CLOUDDIVE_BOT_MODE"))
+        mode_source = "env"
+    elif str(persisted_raw).strip():
+        bot_mode = persisted_mode
+        mode_source = "config"
+    else:
+        bot_mode = DEFAULT_BOT_MODE
+        mode_source = "default"
+
+    raw_profile = (
+        str(profile_override)
+        if (profile_override is not None and str(profile_override).strip() != "")
+        else str(env.get("CLOUDDIVE_PROFILE") or "")
+    ).strip()
+    requested_profile = validate_profile_name(raw_profile, allow_default=True) if raw_profile else ""
+
+    explicit_cfg_dir_raw = str(env.get("CLOUDDIVE_CONFIG_DIR") or "").strip()
+    if explicit_cfg_dir_raw:
+        config_dir = Path(explicit_cfg_dir_raw).expanduser()
+        explicit_config_dir = True
+        if requested_profile:
+            effective_profile = requested_profile
+        elif config_dir == home_dir:
+            effective_profile = "default"
+        else:
+            effective_profile = config_dir.name or "custom"
+    else:
+        explicit_config_dir = False
+        if bot_mode == "isolated" and requested_profile and requested_profile != "default":
+            effective_profile = requested_profile
+            config_dir = home_dir / "profiles" / requested_profile
+        else:
+            effective_profile = "default"
+            config_dir = home_dir
+
     config_file = Path(env.get("CLOUDDIVE_CONFIG_FILE", str(config_dir / "config.env")))
     secrets_file = Path(env.get("CLOUDDIVE_SECRETS_FILE", str(config_dir / "secrets.env")))
     state_file = config_dir / "state.json"
+
     return {
+        "home_dir": home_dir,
+        "root_config_file": root_config_file,
+        "root_secrets_file": root_secrets_file,
         "config_dir": config_dir,
         "config_file": config_file,
         "secrets_file": secrets_file,
         "state_file": state_file,
+        "bot_mode": bot_mode,
+        "persisted_bot_mode": persisted_mode,
+        "mode_source": mode_source,
+        "profile": effective_profile,
+        "requested_profile": requested_profile,
+        "explicit_config_dir": explicit_config_dir,
+        "initialized": config_file.is_file(),
+    }
+
+
+def get_config_paths(env=None, profile_override=None, mode_override=None):
+    ctx = resolve_config_context(env=env, profile_override=profile_override, mode_override=mode_override)
+    return {
+        "home_dir": ctx["home_dir"],
+        "config_dir": ctx["config_dir"],
+        "config_file": ctx["config_file"],
+        "secrets_file": ctx["secrets_file"],
+        "state_file": ctx["state_file"],
     }
 
 
@@ -120,9 +232,16 @@ def detect_gh_cli_token(env=None):
     return ""
 
 
-def load_config(env=None, repo_override=None, backend_override=None):
+def load_config(env=None, repo_override=None, backend_override=None, profile_override=None, mode_override=None):
     env = os.environ if env is None else env
-    paths = get_config_paths(env)
+    ctx = resolve_config_context(env=env, profile_override=profile_override, mode_override=mode_override)
+    paths = {
+        "home_dir": ctx["home_dir"],
+        "config_dir": ctx["config_dir"],
+        "config_file": ctx["config_file"],
+        "secrets_file": ctx["secrets_file"],
+        "state_file": ctx["state_file"],
+    }
     cfg = {
         "CLOUDDIVE_BACKEND": DEFAULT_BACKEND,
         "CLOUDDIVE_REPO": "",
@@ -180,30 +299,58 @@ def load_config(env=None, repo_override=None, backend_override=None):
         cfg["CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE"].strip() or DEFAULT_GITHUB_PORT_URL_TEMPLATE
     )
 
-    if cfg["CLOUDDIVE_BACKEND"] == "cnb" and not cfg["CNB_TOKEN"] and not env.get("CLOUDDIVE_DISABLE_GIT_CREDENTIAL"):
-        try:
-            proc = subprocess.run(
-                ["git", "credential", "fill"],
-                input="protocol=https\nhost=cnb.cool\n\n",
-                text=True,
-                capture_output=True,
-                timeout=5,
-            )
-            for line in proc.stdout.splitlines():
-                if line.startswith("password="):
-                    cfg["CNB_TOKEN"] = line.split("=", 1)[1].strip()
-                    break
-        except Exception:
-            pass
-    elif cfg["CLOUDDIVE_BACKEND"] == "github" and not cfg["GITHUB_TOKEN"]:
-        cfg["GITHUB_TOKEN"] = detect_gh_cli_token(env)
+    uninitialized_isolated = (
+        ctx["bot_mode"] == "isolated"
+        and ctx["profile"] != "default"
+        and not ctx["explicit_config_dir"]
+        and not ctx["initialized"]
+    )
+    if not uninitialized_isolated:
+        if cfg["CLOUDDIVE_BACKEND"] == "cnb" and not cfg["CNB_TOKEN"] and not env.get("CLOUDDIVE_DISABLE_GIT_CREDENTIAL"):
+            try:
+                proc = subprocess.run(
+                    ["git", "credential", "fill"],
+                    input="protocol=https\nhost=cnb.cool\n\n",
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                for line in proc.stdout.splitlines():
+                    if line.startswith("password="):
+                        cfg["CNB_TOKEN"] = line.split("=", 1)[1].strip()
+                        break
+            except Exception:
+                pass
+        elif cfg["CLOUDDIVE_BACKEND"] == "github" and not cfg["GITHUB_TOKEN"]:
+            cfg["GITHUB_TOKEN"] = detect_gh_cli_token(env)
 
     cfg["_paths"] = paths
     cfg["_env"] = env
+    cfg["_profile_meta"] = ctx
+    cfg["_repo_override"] = repo_override or ""
+    cfg["_backend_override"] = backend_override or ""
+    cfg["_profile_override"] = profile_override or ""
+    cfg["_mode_override"] = mode_override or ""
     return cfg
 
 
 def require_config(cfg, need_api_token=True, need_repo=True):
+    meta = cfg.get("_profile_meta") or {}
+    if (
+        meta.get("bot_mode") == "isolated"
+        and meta.get("profile") not in ("", "default")
+        and not meta.get("explicit_config_dir")
+        and not meta.get("initialized")
+    ):
+        pname = meta["profile"]
+        cfg_file = cfg["_paths"]["config_file"]
+        raise CloudDiveError(
+            f"Isolated profile '{pname}' is not initialized (missing {cfg_file}). "
+            "Refusing to fall back to the default cloud desktop. "
+            f"Run `clouddive profile init {pname} --repo <org>/clouddive-{pname} --generate-keys` "
+            "to initialize an isolated cloud desktop, or switch back to shared mode with "
+            "`clouddive profile mode shared`."
+        )
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
     if need_repo and not cfg.get("CLOUDDIVE_REPO"):
         hint = (
@@ -241,7 +388,7 @@ def write_secure_file(path, content, mode=0o600):
         os.chmod(path.parent, 0o700)
     except OSError:
         pass
-    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(content)
@@ -250,6 +397,26 @@ def write_secure_file(path, content, mode=0o600):
         os.chmod(path, mode)
     except OSError:
         pass
+
+
+def update_env_file_key(path, key, value):
+    """Atomically set or update KEY=VALUE in an env file while preserving comments and other keys."""
+    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.is_file() else 0o600
+    lines = path.read_text("utf-8").splitlines() if path.is_file() else ["# CloudDive non-secret configuration"]
+    key_pattern = re.compile(rf"^(\s*(?:export\s+)?){re.escape(key)}\s*=")
+    new_lines = []
+    replaced = False
+    for line in lines:
+        m = key_pattern.match(line)
+        if m:
+            if not replaced:
+                new_lines.append(f"{m.group(1)}{key}={value}")
+                replaced = True
+            continue
+        new_lines.append(line)
+    if not replaced:
+        new_lines.append(f"{key}={value}")
+    write_secure_file(path, "\n".join(new_lines) + "\n", mode=existing_mode)
 
 
 def save_state(cfg, obj):
@@ -1131,6 +1298,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             config_lines.append(f"CLOUDDIVE_GITHUB_API_ENDPOINT={final_gh_api}")
     else:
         config_lines.append(f"CLOUDDIVE_API_ENDPOINT={final_api}")
+    if not cfg.get("_is_subprofile") and existing_cfg.get("CLOUDDIVE_BOT_MODE"):
+        config_lines.append(f"CLOUDDIVE_BOT_MODE={normalize_bot_mode(existing_cfg['CLOUDDIVE_BOT_MODE'])}")
     write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
 
     secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
@@ -1178,20 +1347,244 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
     return out
 
 
+def _profile_summary_fields(cfg):
+    meta = cfg.get("_profile_meta") or {}
+    return {
+        "botMode": meta.get("bot_mode", DEFAULT_BOT_MODE),
+        "profile": meta.get("profile", "default"),
+    }
+
+
+def list_profiles(env=None):
+    """List default and all profiles under CLOUDDIVE_HOME/profiles/* (never reads or prints secrets)."""
+    home_dir = get_clouddive_home(env)
+    items = []
+
+    def build_entry(name, path_dir, *, is_default):
+        cfg_file = path_dir / "config.env"
+        sec_file = path_dir / "secrets.env"
+        initialized = cfg_file.is_file()
+        parsed = parse_env_file(cfg_file) if initialized else {}
+        backend = ""
+        if initialized:
+            try:
+                backend = normalize_backend(parsed.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND)
+            except CloudDiveError:
+                backend = str(parsed.get("CLOUDDIVE_BACKEND") or "")
+        return {
+            "name": name,
+            "isDefault": is_default,
+            "path": str(path_dir),
+            "configFile": str(cfg_file),
+            "initialized": initialized,
+            "backend": backend,
+            "repo": str(parsed.get("CLOUDDIVE_REPO") or "").strip().strip("/"),
+            "hasSecretsFile": sec_file.is_file(),
+        }
+
+    items.append(build_entry("default", home_dir, is_default=True))
+    profiles_dir = home_dir / "profiles"
+    if profiles_dir.is_dir():
+        for child in sorted(profiles_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir():
+                continue
+            if child.name == "default" or not is_valid_profile_name(child.name):
+                continue
+            items.append(build_entry(child.name, child, is_default=False))
+    return items
+
+
+def op_profile_status(cfg):
+    env = cfg.get("_env") or os.environ
+    meta = cfg.get("_profile_meta") or resolve_config_context(env=env)
+    return {
+        "ok": True,
+        "botMode": meta["bot_mode"],
+        "persistedBotMode": meta["persisted_bot_mode"],
+        "modeSource": meta["mode_source"],
+        "profile": meta["profile"],
+        "requestedProfile": meta["requested_profile"],
+        "explicitConfigDir": meta["explicit_config_dir"],
+        "configDir": str(meta["config_dir"]),
+        "configFile": str(meta["config_file"]),
+        "initialized": meta["initialized"],
+        "backend": cfg.get("CLOUDDIVE_BACKEND", DEFAULT_BACKEND) if meta["initialized"] else "",
+        "repo": cfg.get("CLOUDDIVE_REPO", "") if meta["initialized"] else "",
+        "homeDir": str(meta["home_dir"]),
+        "profiles": list_profiles(env),
+    }
+
+
+def op_profile_mode(cfg, target_mode):
+    mode = normalize_bot_mode(target_mode)
+    env = cfg.get("_env") or os.environ
+    home_dir = get_clouddive_home(env)
+    root_cfg_file = home_dir / "config.env"
+    prev_raw = parse_env_file(root_cfg_file).get("CLOUDDIVE_BOT_MODE", "")
+    prev_mode = normalize_bot_mode(prev_raw, default=DEFAULT_BOT_MODE)
+    update_env_file_key(root_cfg_file, "CLOUDDIVE_BOT_MODE", mode)
+    return {
+        "ok": True,
+        "botMode": mode,
+        "previousMode": prev_mode,
+        "configFile": str(root_cfg_file),
+        "homeDir": str(home_dir),
+    }
+
+
+def op_profile_list(cfg):
+    env = cfg.get("_env") or os.environ
+    meta = cfg.get("_profile_meta") or resolve_config_context(env=env)
+    return {
+        "ok": True,
+        "botMode": meta["bot_mode"],
+        "persistedBotMode": meta["persisted_bot_mode"],
+        "homeDir": str(meta["home_dir"]),
+        "profiles": list_profiles(env),
+    }
+
+
+def op_profile_init(
+    cfg,
+    *,
+    name,
+    backend=None,
+    repo=None,
+    port=None,
+    state_tag=None,
+    branch=None,
+    api_endpoint=None,
+    cnb_token=None,
+    github_token=None,
+    machine=None,
+    location=None,
+    api_token=None,
+    archive_key=None,
+    generate_keys=False,
+    force=False,
+    interactive=False,
+):
+    profile_name = validate_profile_name(name, allow_default=False)
+    env = cfg.get("_env") or os.environ
+    home_dir = get_clouddive_home(env)
+    profile_dir = home_dir / "profiles" / profile_name
+    root_sec = parse_env_file(home_dir / "secrets.env")
+    existing_profile_cfg = parse_env_file(profile_dir / "config.env")
+    existing_profile_sec = parse_env_file(profile_dir / "secrets.env")
+
+    final_backend = normalize_backend(
+        backend or existing_profile_cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND
+    )
+
+    reused_cnb_token = False
+    reused_github_token = False
+    eff_cnb_token = cnb_token
+    eff_github_token = github_token
+    if final_backend == "cnb" and not eff_cnb_token and not existing_profile_sec.get("CNB_TOKEN"):
+        if root_sec.get("CNB_TOKEN"):
+            eff_cnb_token = root_sec["CNB_TOKEN"]
+            reused_cnb_token = True
+    elif final_backend == "github" and not eff_github_token and not (
+        existing_profile_sec.get("GITHUB_TOKEN") or existing_profile_sec.get("CLOUDDIVE_GH_TOKEN")
+    ):
+        root_gh = root_sec.get("GITHUB_TOKEN") or root_sec.get("CLOUDDIVE_GH_TOKEN") or ""
+        if root_gh:
+            eff_github_token = root_gh
+            reused_github_token = True
+
+    root_api_token = root_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
+    if api_token and root_api_token and str(api_token).strip() == root_api_token:
+        raise CloudDiveError(
+            "Profile CLOUDDIVE_API_TOKEN must be independent and must not reuse the default cloud desktop's token."
+        )
+
+    # Always ensure an isolated profile has its own dedicated API token & archive key.
+    need_fresh_keys = bool(generate_keys) or (not api_token and not existing_profile_sec.get("CLOUDDIVE_API_TOKEN"))
+    profile_env = dict(env)
+    for k in ("CLOUDDIVE_API_TOKEN", "CLOUDDIVE_ARCHIVE_KEY", "CLOUDDIVE_CONFIG_DIR", "CLOUDDIVE_CONFIG_FILE", "CLOUDDIVE_SECRETS_FILE"):
+        profile_env.pop(k, None)
+    if final_backend != "github":
+        for k in ("GITHUB_TOKEN", "GH_TOKEN", "CLOUDDIVE_GH_TOKEN"):
+            profile_env.pop(k, None)
+
+    profile_cfg = {
+        "CLOUDDIVE_BACKEND": final_backend,
+        "_paths": {
+            "home_dir": home_dir,
+            "config_dir": profile_dir,
+            "config_file": profile_dir / "config.env",
+            "secrets_file": profile_dir / "secrets.env",
+            "state_file": profile_dir / "state.json",
+        },
+        "_env": profile_env,
+        "_is_subprofile": True,
+    }
+
+    out = op_init(
+        profile_cfg,
+        backend=final_backend,
+        repo=repo,
+        port=port,
+        state_tag=state_tag,
+        branch=branch,
+        api_endpoint=api_endpoint,
+        cnb_token=eff_cnb_token,
+        github_token=eff_github_token,
+        machine=machine,
+        location=location,
+        api_token=api_token,
+        archive_key=archive_key,
+        generate_keys=need_fresh_keys,
+        force=force,
+        interactive=interactive,
+    )
+    out["profile"] = profile_name
+    out["profileDir"] = str(profile_dir)
+    out["reusedCnbToken"] = reused_cnb_token
+    out["reusedGithubToken"] = reused_github_token
+    return out
+
+
+def op_profile_delete(cfg, name):
+    profile_name = validate_profile_name(name, allow_default=False)
+    env = cfg.get("_env") or os.environ
+    home_dir = get_clouddive_home(env)
+    profiles_root = (home_dir / "profiles").resolve()
+    profile_dir = (home_dir / "profiles" / profile_name).resolve()
+    if profile_dir.parent != profiles_root:
+        raise CloudDiveError(f"Refusing to delete unsafe profile path for '{name}'.")
+    if not profile_dir.exists():
+        raise CloudDiveError(f"Profile '{profile_name}' does not exist at {profile_dir}.")
+    shutil.rmtree(profile_dir)
+    return {
+        "ok": True,
+        "deleted": True,
+        "profile": profile_name,
+        "path": str(profile_dir),
+        "note": "Only local profile configuration was deleted; remote repository and encrypted archives were left untouched.",
+    }
+
+
 def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
     require_config(cfg)
-    return get_backend(cfg).up(
+    res = get_backend(cfg).up(
         branch=branch,
         wait=wait,
         machine=machine,
         location=location,
         log_stderr=log_stderr,
     )
+    if isinstance(res, dict):
+        res.update(_profile_summary_fields(cfg))
+    return res
 
 
 def op_status(cfg):
     require_config(cfg)
-    return get_backend(cfg).status()
+    res = get_backend(cfg).status()
+    if isinstance(res, dict):
+        res.update(_profile_summary_fields(cfg))
+    return res
 
 
 def op_exec(cfg, *, command, timeout=120, cwd="/workspace"):
@@ -2379,10 +2772,14 @@ def handle_mcp_request(cfg, req):
         if not isinstance(tool_name, str) or not tool_name:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Missing tool name."}}
         try:
-            # Reload config dynamically so `clouddive init` changes take effect without restarting MCP.
+            # Reload config dynamically so `clouddive init` and `clouddive profile mode` changes
+            # take effect immediately without restarting MCP.
             live_cfg = load_config(
-                repo_override=cfg.get("CLOUDDIVE_REPO") or None,
+                env=cfg.get("_env"),
+                repo_override=cfg.get("_repo_override") or None,
                 backend_override=cfg.get("_backend_override") or None,
+                profile_override=cfg.get("_profile_override") or None,
+                mode_override=cfg.get("_mode_override") or None,
             )
             result = dispatch_mcp_tool(live_cfg, tool_name, tool_args)
             return {
@@ -2504,6 +2901,7 @@ def cmd_up(cfg, args):
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({'new workspace' if out['startedNew'] else 'reused running workspace'})")
+        print(f"  Mode:       {out.get('botMode', DEFAULT_BOT_MODE)} (profile={out.get('profile', 'default')})")
         print(f"  Repo:       {out['repo']}")
         print(f"  SN:         {out['sn']}")
         if out.get("machine"):
@@ -2532,7 +2930,11 @@ def cmd_status(cfg, args):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         extra = f" | Stopped: {result['stoppedCount']}" if "stoppedCount" in result else ""
-        print(f"Backend: {result.get('backend', 'cnb')} | Repo: {result['repo']} | Running workspaces: {result['runningCount']}{extra}")
+        print(
+            f"Backend: {result.get('backend', 'cnb')} | Mode: {result.get('botMode', DEFAULT_BOT_MODE)} "
+            f"| Profile: {result.get('profile', 'default')} | Repo: {result['repo']} "
+            f"| Running workspaces: {result['runningCount']}{extra}"
+        )
         for e in result["workspaces"]:
             gs = e.get("gatewayStatus", {})
             print(
@@ -2973,6 +3375,109 @@ def cmd_logs(cfg, args):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+def cmd_profile_status(cfg, args):
+    out = op_profile_status(cfg)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"Bot Mode:        {out['botMode']} (source={out['modeSource']}, persisted={out['persistedBotMode']})")
+    req_note = f" (requested={out['requestedProfile']})" if out.get("requestedProfile") else ""
+    print(f"Active Profile:  {out['profile']}{req_note}")
+    print(f"Active Config:   {out['configDir']}{' [CLOUDDIVE_CONFIG_DIR]' if out.get('explicitConfigDir') else ''}")
+    if out.get("initialized"):
+        print(f"Active Target:   backend={out['backend']} repo={out['repo']}")
+    else:
+        print("Active Target:   (not initialized)")
+    print(f"\nProfiles under {out['homeDir']}:")
+    for p in out["profiles"]:
+        state = f"backend={p['backend']} repo={p['repo']}" if p["initialized"] else "not initialized"
+        print(f"  - {p['name']}: {state} ({p['path']})")
+
+
+def cmd_profile_mode(cfg, args):
+    out = op_profile_mode(cfg, args.target_mode)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"CloudDive bot mode updated: {out['previousMode']} -> {out['botMode']}")
+    print(f"  Config file: {out['configFile']}")
+    if out["botMode"] == "shared":
+        print("  Routing:     All bots share the default cloud desktop (~/.config/clouddive/).")
+    else:
+        print("  Routing:     Each bot with --profile / CLOUDDIVE_PROFILE uses ~/.config/clouddive/profiles/<name>/.")
+
+
+def cmd_profile_list(cfg, args):
+    out = op_profile_list(cfg)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"CloudDive profiles (mode={out['botMode']}, home={out['homeDir']}):")
+    for p in out["profiles"]:
+        state = f"backend={p['backend']} repo={p['repo']}" if p["initialized"] else "not initialized"
+        print(f"  - {p['name']}: {state} ({p['path']})")
+
+
+def cmd_profile_init(cfg, args):
+    target_backend = getattr(args, "init_backend", None) or getattr(args, "backend", None)
+    target_repo = getattr(args, "init_repo", None) or getattr(args, "repo", None)
+    interactive = (
+        sys.stdin.isatty()
+        and not args.non_interactive
+        and not (target_repo and (args.cnb_token or args.github_token or args.generate_keys))
+    )
+    out = op_profile_init(
+        cfg,
+        name=args.name,
+        backend=target_backend,
+        repo=target_repo,
+        port=args.port,
+        state_tag=args.state_tag,
+        branch=args.branch,
+        api_endpoint=args.api_endpoint,
+        cnb_token=args.cnb_token,
+        github_token=args.github_token,
+        machine=args.machine,
+        location=args.location,
+        api_token=args.api_token,
+        archive_key=args.archive_key,
+        generate_keys=args.generate_keys,
+        force=args.force,
+        interactive=interactive,
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"CloudDive profile '{out['profile']}' saved:")
+    print(f"  Backend:      {out['backend']}")
+    print(f"  Repo:         {out['repo']}")
+    if out.get("reusedCnbToken"):
+        print("  CNB Token:    reused from default profile (~/.config/clouddive/secrets.env)")
+    if out.get("reusedGithubToken"):
+        print("  GitHub Token: reused from default profile (~/.config/clouddive/secrets.env)")
+    print(f"  Config file:  {out['configFile']}")
+    print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
+    if out.get("githubSecretsSnippet"):
+        print("\nAdd these dedicated secrets in GitHub -> Repo Settings -> Secrets and variables -> Codespaces:")
+        print("---")
+        print(out["githubSecretsSnippet"].rstrip())
+        print("---")
+    elif out.get("secretYamlSnippet"):
+        print(f"\nPaste these dedicated secrets into your CNB Secret Repository (e.g. <org>/secrets/-/blob/main/clouddive-{out['profile']}.yml):")
+        print("---")
+        print(out["secretYamlSnippet"].rstrip())
+        print("---")
+
+
+def cmd_profile_delete(cfg, args):
+    out = op_profile_delete(cfg, args.name)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"Deleted local profile '{out['profile']}' ({out['path']}).")
+    print("Remote repository and encrypted state archives were not modified.")
+
+
 def cmd_mcp(cfg, _args):
     run_mcp_stdio(cfg)
 
@@ -2985,9 +3490,33 @@ def build_parser():
     p.add_argument("--version", action="version", version=f"clouddive {VERSION}")
     p.add_argument("--backend", choices=["cnb", "github"], default=None, help="Cloud backend to use (cnb or github; defaults to config or cnb)")
     p.add_argument("--repo", default=None, help="Override private repository slug (org/repo or owner/repo)")
+    p.add_argument("--profile", default=None, help="Bot/workspace profile name (overrides CLOUDDIVE_PROFILE)")
+    p.add_argument(
+        "--mode",
+        dest="bot_mode",
+        choices=list(VALID_BOT_MODES),
+        default=None,
+        help="Override multi-bot routing mode (shared or isolated)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    def add_profile_args(subparser, *, include_mode=True):
+        subparser.add_argument(
+            "--profile",
+            default=argparse.SUPPRESS,
+            help="Bot/workspace profile name (overrides CLOUDDIVE_PROFILE)",
+        )
+        if include_mode:
+            subparser.add_argument(
+                "--mode",
+                dest="bot_mode",
+                choices=list(VALID_BOT_MODES),
+                default=argparse.SUPPRESS,
+                help="Override multi-bot routing mode (shared or isolated)",
+            )
+
     p_init = sub.add_parser("init", help="Initialize ~/.config/clouddive/config.env and secrets.env (0600)")
+    add_profile_args(p_init)
     p_init.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
     p_init.add_argument("--repo", dest="repo", default=None, help="Private repository slug (e.g. your-org/my-clouddive or your-user/my-clouddive)")
     p_init.add_argument("--port", default=None)
@@ -3006,7 +3535,51 @@ def build_parser():
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
+    p_pr = sub.add_parser("profile", help="Manage multi-bot shared/isolated mode and per-bot isolated profiles")
+    pr_sub = p_pr.add_subparsers(dest="profile_cmd", required=True)
+
+    p_pr_st = pr_sub.add_parser("status", help="Show active bot mode (shared/isolated), active profile, and initialized profiles")
+    add_profile_args(p_pr_st)
+    p_pr_st.add_argument("--json", action="store_true")
+    p_pr_st.set_defaults(func=cmd_profile_status)
+
+    p_pr_md = pr_sub.add_parser("mode", help="Switch global multi-bot mode between shared (one desktop) and isolated (per-profile desktops)")
+    p_pr_md.add_argument("target_mode", choices=list(VALID_BOT_MODES), help="Target global bot mode (shared or isolated)")
+    p_pr_md.add_argument("--json", action="store_true")
+    p_pr_md.set_defaults(func=cmd_profile_mode)
+
+    p_pr_ls = pr_sub.add_parser("list", help="List default and all profiles under ~/.config/clouddive/profiles/")
+    add_profile_args(p_pr_ls)
+    p_pr_ls.add_argument("--json", action="store_true")
+    p_pr_ls.set_defaults(func=cmd_profile_list)
+
+    p_pr_in = pr_sub.add_parser("init", help="Initialize an isolated per-bot profile under ~/.config/clouddive/profiles/<name>/")
+    p_pr_in.add_argument("name", help="Profile name (e.g. coder, ops, researcher; ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)")
+    p_pr_in.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
+    p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile")
+    p_pr_in.add_argument("--port", default=None)
+    p_pr_in.add_argument("--state-tag", default=None)
+    p_pr_in.add_argument("--branch", default=None)
+    p_pr_in.add_argument("--api-endpoint", default=None)
+    p_pr_in.add_argument("--cnb-token", default=None, help="Optional CNB token (auto-reuses default profile's CNB_TOKEN if omitted)")
+    p_pr_in.add_argument("--github-token", default=None, help="Optional GitHub token (auto-reuses default profile's GITHUB_TOKEN if omitted)")
+    p_pr_in.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
+    p_pr_in.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
+    p_pr_in.add_argument("--api-token", default=None)
+    p_pr_in.add_argument("--archive-key", default=None)
+    p_pr_in.add_argument("--generate-keys", action="store_true", help="Generate dedicated random API token and archive encryption key")
+    p_pr_in.add_argument("--non-interactive", action="store_true")
+    p_pr_in.add_argument("--force", action="store_true")
+    p_pr_in.add_argument("--json", action="store_true")
+    p_pr_in.set_defaults(func=cmd_profile_init)
+
+    p_pr_rm = pr_sub.add_parser("delete", help="Delete local profile directory ~/.config/clouddive/profiles/<name>/ (remote repo untouched)")
+    p_pr_rm.add_argument("name", help="Profile name to delete locally")
+    p_pr_rm.add_argument("--json", action="store_true")
+    p_pr_rm.set_defaults(func=cmd_profile_delete)
+
     p_up = sub.add_parser("up", help="Start (or reuse) cloud workspace (CNB or GitHub Codespaces), restore state, wait until ready")
+    add_profile_args(p_up)
     p_up.add_argument("--branch", default=None)
     p_up.add_argument("--wait", type=int, default=300)
     p_up.add_argument("--machine", default=None, help="Override GitHub Codespaces machine SKU (default: basicLinux32gb)")
@@ -3015,10 +3588,12 @@ def build_parser():
     p_up.set_defaults(func=cmd_up)
 
     p_st = sub.add_parser("status", help="Show running cloud workspace and gateway status")
+    add_profile_args(p_st)
     p_st.add_argument("--json", action="store_true")
     p_st.set_defaults(func=cmd_status)
 
     p_ex = sub.add_parser("exec", help="Execute a shell command inside the remote desktop")
+    add_profile_args(p_ex)
     p_ex.add_argument("--timeout", type=int, default=120)
     p_ex.add_argument("--cwd", default="/workspace")
     p_ex.add_argument("--json", action="store_true")
@@ -3026,18 +3601,21 @@ def build_parser():
     p_ex.set_defaults(func=cmd_exec)
 
     p_upf = sub.add_parser("upload", help="Upload a local file to remote path")
+    add_profile_args(p_upf)
     p_upf.add_argument("local_path")
     p_upf.add_argument("remote_path")
     p_upf.add_argument("--json", action="store_true")
     p_upf.set_defaults(func=cmd_upload)
 
     p_dlf = sub.add_parser("download", help="Download a remote file to local path")
+    add_profile_args(p_dlf)
     p_dlf.add_argument("remote_path")
     p_dlf.add_argument("local_path")
     p_dlf.add_argument("--json", action="store_true")
     p_dlf.set_defaults(func=cmd_download)
 
     p_br = sub.add_parser("browser", help="Drive remote Chrome browser via Playwright/CDP")
+    add_profile_args(p_br)
     p_br.add_argument(
         "action",
         choices=[
@@ -3066,6 +3644,7 @@ def build_parser():
     p_br.set_defaults(func=cmd_browser)
 
     p_dt = sub.add_parser("desktop", help="Drive full 1280x800 Linux X11 desktop GUI across any app")
+    add_profile_args(p_dt)
     p_dt.add_argument(
         "action",
         choices=[
@@ -3091,9 +3670,11 @@ def build_parser():
     p_dt.set_defaults(func=cmd_desktop)
 
     p_ov = sub.add_parser("overlay", help="Draw or clear live Skydive annotations on the cloud desktop stream")
+    add_profile_args(p_ov)
     ov_sub = p_ov.add_subparsers(dest="overlay_cmd", required=True)
 
     p_ov_box = ov_sub.add_parser("box", help="Draw a highlight box")
+    add_profile_args(p_ov_box)
     p_ov_box.add_argument("--id", default=None)
     p_ov_box.add_argument("--x", type=int, required=True)
     p_ov_box.add_argument("--y", type=int, required=True)
@@ -3106,6 +3687,7 @@ def build_parser():
     p_ov_box.set_defaults(func=cmd_overlay)
 
     p_ov_cur = ov_sub.add_parser("cursor", help="Move AI virtual cursor (with optional click ripple)")
+    add_profile_args(p_ov_cur)
     p_ov_cur.add_argument("--id", default=None)
     p_ov_cur.add_argument("--x", type=int, required=True)
     p_ov_cur.add_argument("--y", type=int, required=True)
@@ -3115,6 +3697,7 @@ def build_parser():
     p_ov_cur.set_defaults(func=cmd_overlay)
 
     p_ov_arr = ov_sub.add_parser("arrow", help="Draw a directional arrow")
+    add_profile_args(p_ov_arr)
     p_ov_arr.add_argument("--id", default=None)
     p_ov_arr.add_argument("--from-x", dest="fromX", type=int, required=True)
     p_ov_arr.add_argument("--from-y", dest="fromY", type=int, required=True)
@@ -3126,6 +3709,7 @@ def build_parser():
     p_ov_arr.set_defaults(func=cmd_overlay)
 
     p_ov_cal = ov_sub.add_parser("callout", help="Show a step or status callout banner")
+    add_profile_args(p_ov_cal)
     p_ov_cal.add_argument("text")
     p_ov_cal.add_argument("--id", default=None)
     p_ov_cal.add_argument("--title", default=None)
@@ -3139,13 +3723,16 @@ def build_parser():
     p_ov_cal.set_defaults(func=cmd_overlay)
 
     p_ov_ls = ov_sub.add_parser("list", help="List active overlays")
+    add_profile_args(p_ov_ls)
     p_ov_ls.set_defaults(func=cmd_overlay)
 
     p_ov_cl = ov_sub.add_parser("clear", help="Clear all overlays or one overlay by --id")
+    add_profile_args(p_ov_cl)
     p_ov_cl.add_argument("--id", default=None)
     p_ov_cl.set_defaults(func=cmd_overlay)
 
     p_ho = sub.add_parser("handoff", help="One-call fast human handoff: up -> open URL -> warning callout -> control user -> open/reuse viewer -> wait -> clear overlay")
+    add_profile_args(p_ho)
     p_ho.add_argument("--url", default=None, help="Optional URL to open in cloud Chrome before handing off")
     p_ho.add_argument("--message", default=None, help="Short instruction shown on the warning callout overlay")
     p_ho.add_argument("--title", default=None, help="Optional title on the warning callout overlay")
@@ -3158,15 +3745,19 @@ def build_parser():
     p_ho.set_defaults(func=cmd_handoff)
 
     p_ct = sub.add_parser("control", help="Switch or wait for human/agent control lock")
+    add_profile_args(p_ct)
     ct_sub = p_ct.add_subparsers(dest="control_cmd", required=True)
 
     p_ct_u = ct_sub.add_parser("user", help="Hand interactive control to the human viewer")
+    add_profile_args(p_ct_u)
     p_ct_u.set_defaults(func=cmd_control, owner="user")
 
     p_ct_a = ct_sub.add_parser("agent", help="Return control to the AI agent")
+    add_profile_args(p_ct_a)
     p_ct_a.set_defaults(func=cmd_control, owner="agent")
 
     p_ct_w = ct_sub.add_parser("wait", help="Block until control switches to agent or user (long-poll)")
+    add_profile_args(p_ct_w)
     p_ct_w.add_argument("--until", choices=["agent", "user"], default="agent", help="Target control owner (default: agent)")
     p_ct_w.add_argument("--after-revision", type=int, default=None, help="Require control revision > N before matching")
     p_ct_w.add_argument("--timeout", type=float, default=300, help="Maximum total seconds to wait (default: 300)")
@@ -3176,6 +3767,7 @@ def build_parser():
     p_ct_w.set_defaults(func=cmd_control_wait)
 
     p_vw = sub.add_parser("viewer", help="Mint a fresh live Skydive desktop viewer URL (or open directly in app window / Orca tab)")
+    add_profile_args(p_vw, include_mode=False)
     p_vw.add_argument("--embed", action="store_true", help="Append embed=1 (chromeless canvas + postMessage bridge)")
     p_vw.add_argument("--mode", choices=["auto", "h264", "jpeg", "novnc"], default=None, help="Preferred video stream mode")
     p_vw.add_argument("--window", action="store_true", help="Open directly in a chromeless standalone desktop app window (--app=...)")
@@ -3185,6 +3777,7 @@ def build_parser():
     p_vw.set_defaults(func=cmd_viewer)
 
     p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom)")
+    add_profile_args(p_lv, include_mode=False)
     p_lv.add_argument("--port", type=int, default=18867)
     p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default="auto", help="Realtime provider (default: auto-detect configured key)")
     p_lv.add_argument("--model", default="", help="Override realtime model name (defaults to selected provider's recommended model)")
@@ -3199,33 +3792,41 @@ def build_parser():
     p_lv.set_defaults(func=cmd_live)
 
     p_in = sub.add_parser("install", help="Install apt:/pip:/npm: packages and persist them in .clouddive/packages.txt")
+    add_profile_args(p_in)
     p_in.add_argument("specs", nargs="+", help="Package specs (e.g. apt:htop pip:rich npm:cowsay)")
     p_in.add_argument("--no-persist", dest="no_persist", action="store_true", help="Install now without writing to packages.txt")
     p_in.add_argument("--json", action="store_true")
     p_in.set_defaults(func=cmd_install)
 
     p_pk = sub.add_parser("packages", help="Manage declarative packages in /workspace/.clouddive/packages.txt")
+    add_profile_args(p_pk)
     pk_sub = p_pk.add_subparsers(dest="packages_cmd", required=True)
     p_pk_ls = pk_sub.add_parser("list", help="List persisted packages and sync status")
+    add_profile_args(p_pk_ls)
     p_pk_ls.set_defaults(func=cmd_packages)
     p_pk_in = pk_sub.add_parser("install", help="Install and persist packages")
+    add_profile_args(p_pk_in)
     p_pk_in.add_argument("specs", nargs="+")
     p_pk_in.add_argument("--no-persist", dest="no_persist", action="store_true")
     p_pk_in.set_defaults(func=cmd_packages)
     p_pk_rm = pk_sub.add_parser("remove", help="Remove package specs from packages.txt")
+    add_profile_args(p_pk_rm)
     p_pk_rm.add_argument("specs", nargs="+")
     p_pk_rm.add_argument("--uninstall", action="store_true", help="Also uninstall from the running container")
     p_pk_rm.set_defaults(func=cmd_packages)
     p_pk_sy = pk_sub.add_parser("sync", help="Trigger idempotent restore of packages.txt")
+    add_profile_args(p_pk_sy)
     p_pk_sy.set_defaults(func=cmd_packages)
 
     p_sv = sub.add_parser("save", help="Save encrypted Chrome profile, user toolchain, desktop config & /workspace snapshot")
+    add_profile_args(p_sv)
     p_sv.add_argument("--no-restart-chrome", action="store_true")
     p_sv.add_argument("--force", action="store_true")
     p_sv.add_argument("--json", action="store_true")
     p_sv.set_defaults(func=cmd_save)
 
     p_dn = sub.add_parser("down", help="Save encrypted state, stop and destroy workspace")
+    add_profile_args(p_dn)
     p_dn.add_argument("--no-save", action="store_true")
     p_dn.add_argument("--keep-record", action="store_true")
     p_dn.add_argument("--force", action="store_true")
@@ -3233,15 +3834,18 @@ def build_parser():
     p_dn.set_defaults(func=cmd_down)
 
     p_ar = sub.add_parser("archives", help="List encrypted state snapshots stored in private Release (CNB or GitHub)")
+    add_profile_args(p_ar)
     p_ar.add_argument("--json", action="store_true")
     p_ar.set_defaults(func=cmd_archives)
 
     p_lg = sub.add_parser("logs", help="Show workspace/build status and optional stage logs")
+    add_profile_args(p_lg)
     p_lg.add_argument("--sn", default="")
     p_lg.add_argument("--stage", default="")
     p_lg.set_defaults(func=cmd_logs)
 
     p_mcp = sub.add_parser("mcp", help="Run standard JSON-RPC 2.0 stdio MCP server")
+    add_profile_args(p_mcp)
     p_mcp.set_defaults(func=cmd_mcp)
 
     return p
@@ -3250,12 +3854,17 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    repo_override = getattr(args, "repo", None) if args.cmd != "init" else None
+    repo_override = getattr(args, "repo", None) if args.cmd not in ("init", "profile") else None
     backend_override = getattr(args, "backend", None)
-    cfg = load_config(repo_override=repo_override, backend_override=backend_override)
-    if backend_override:
-        cfg["_backend_override"] = backend_override
+    profile_override = getattr(args, "profile", None)
+    mode_override = getattr(args, "bot_mode", None)
     try:
+        cfg = load_config(
+            repo_override=repo_override,
+            backend_override=backend_override,
+            profile_override=profile_override,
+            mode_override=mode_override,
+        )
         args.func(cfg, args)
     except CloudDiveError as err:
         print(f"ERROR: {err}", file=sys.stderr)

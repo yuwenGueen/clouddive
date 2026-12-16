@@ -4,7 +4,52 @@
 
 **Open-Source Cloud Skydive & Persistent Linux Desktop for GitHub Codespaces + CNB**
 
-Give any AI Agent — **Orca, Cindy, WorkBuddy, T3 Code, OpenClaw, Claude Code, Codex**, and more — its own **on-demand cloud computer powered by a single open-source image across both GitHub Codespaces and CNB**: zero local machine interference, zero always-on monthly bills, destroy-when-done, encrypted persistence for browser logins and installed software, and a built-in multi-provider real-time voice copilot straight from desktop or mobile browsers.
+Give any AI Agent — **Orca, Cindy, WorkBuddy, T3 Code, OpenClaw, Claude Code, Codex**, and more — its own **on-demand cloud computer powered by a single open-source image across both GitHub Codespaces and CNB**: zero local machine interference, zero always-on monthly bills, destroy-when-done, encrypted persistence for browser logins and installed software, a one-command **multi-bot `shared` / `isolated` switch**, and a built-in multi-provider real-time voice copilot straight from desktop or mobile browsers.
+
+---
+
+## Copy-Ready Prompts for AI Agents & Orca Bots
+
+### 1. One-Sentence Auto-Install Prompt (Copy to Any AI Agent)
+
+Paste this directly into **Orca, Claude Code, Codex, Cindy, WorkBuddy, T3 Code, or OpenClaw** to let it install and wire up CloudDive automatically:
+
+```text
+Please install and connect CloudDive (https://github.com/yuwenGueen/clouddive or https://cnb.cool/yuwen-gueen/clouddive) for me: clone the repo locally, symlink cli/clouddive to ~/.local/bin/clouddive, install skills/clouddive/SKILL.md to ~/.agents/skills/clouddive/SKILL.md, configure the `clouddive mcp` stdio MCP server if supported (and install plugins/orca-clouddive if we are in Orca), then guide me to initialize my private CNB or GitHub Codespaces repo with `clouddive init --generate-keys` and run `clouddive profile status` to verify.
+```
+
+### 2. Copy-Ready System Prompt for a New Orca Bot (Supports Shared / Isolated One-Click Switch)
+
+When creating a new Orca Bot (replace `<bot-name>` with e.g. `coder`, `researcher`, or `ops`), paste the block below into its **System Prompt**:
+
+```text
+You have access to a persistent on-demand Linux cloud desktop via CloudDive (`clouddive` CLI and `clouddive_*` MCP tools).
+
+1. Bot identity & multi-bot switch:
+   - Always pass `--profile <bot-name>` (or set `CLOUDDIVE_PROFILE=<bot-name>`) on every `clouddive` command, or use the MCP server configured with `args: ["mcp", "--profile", "<bot-name>"]`.
+   - The user controls globally whether all bots share one desktop (`clouddive profile mode shared`, default) or each bot uses its own isolated cloud desktop (`clouddive profile mode isolated`).
+   - If an isolated profile is not initialized yet, NEVER fall back to another bot's desktop; report the error and guide the user to run `clouddive profile init <bot-name> --repo <org>/clouddive-<bot-name> --generate-keys` or `clouddive profile mode shared`.
+2. Fast one-shot login handoff:
+   - Whenever a site requires login, QR scan, 2FA, or CAPTCHA, call `clouddive handoff --profile <bot-name> --url "<url>" --message "<short instruction>" --open orca-tab --json` (or MCP `clouddive_handoff`) in ONE step instead of multi-turn screenshot loops.
+3. Everyday desktop & browser use:
+   - Use `clouddive browser` / `clouddive_browser` for websites, `clouddive desktop` / `clouddive_desktop` for native Linux GUI apps, `clouddive overlay` for visual highlights, and `clouddive install` for persistent packages.
+   - Leave the cloud desktop online after interactive tasks (it auto-saves and destroys itself after 30 minutes of inactivity) unless the user explicitly asks for `clouddive down`.
+   - Never print or expose any token, archive key, or LLM API key.
+```
+
+Switch all bots between **shared** and **isolated** mode anytime with a single command (takes effect immediately, even for running MCP servers):
+
+```bash
+# Shared mode (default): all bots share one cloud desktop (~/.config/clouddive/)
+clouddive profile mode shared
+
+# Isolated mode: each bot uses its own desktop (~/.config/clouddive/profiles/<bot-name>/)
+clouddive profile init <bot-name> --repo <your-org>/clouddive-<bot-name> --generate-keys
+clouddive profile mode isolated
+
+# Inspect active mode, effective profile, and all configured profiles (never prints secrets)
+clouddive profile status
+```
 
 ---
 
@@ -272,6 +317,7 @@ Launches a split-pane console at `http://127.0.0.1:18867`: embedded `?embed=1` c
 | Use Case | Command Example | Notes |
 | :--- | :--- | :--- |
 | Initialize (GitHub / CNB) | `clouddive init --backend github --repo <user>/<repo> --generate-keys`<br>`clouddive init --repo <org>/<repo> --generate-keys` | Generates `0600` local config & random keys; switch backends via `--backend` or `CLOUDDIVE_BACKEND` |
+| Multi-Bot Mode & Profiles | `clouddive profile mode shared\|isolated`<br>`clouddive profile init <bot> --repo <org>/<repo> --generate-keys`<br>`clouddive profile status\|list\|delete <bot>` | One-click toggle between sharing one desktop (`shared`, default) and per-bot isolated desktops (`isolated`); auto-reuses platform token while generating dedicated gateway/archive keys |
 | Boot / Status / Teardown | `clouddive up` (GitHub supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
 | Manual Encrypted Snapshot | `clouddive save` | Uploads a fresh snapshot to your private `state-store` Release without shutting down |
 | Live Stream (+ Built-in 🎙️ Voice) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc` and `--embed` chromeless canvas mode |
@@ -330,11 +376,36 @@ Add the following configuration to any MCP-compatible client (Claude Code, Codex
 }
 ```
 
+When wiring up multiple bots so they can seamlessly toggle between **shared** and **isolated** desktops, pass a per-bot `--profile` argument (or `CLOUDDIVE_PROFILE` environment variable):
+
+```json
+{
+  "mcpServers": {
+    "clouddive": {
+      "command": "clouddive",
+      "args": ["mcp", "--profile", "<bot-name>"]
+    }
+  }
+}
+```
+
+> Or via environment variable: `"env": { "CLOUDDIVE_PROFILE": "<bot-name>" }`. Running `clouddive profile mode shared` or `clouddive profile mode isolated` reloads dynamically on the next MCP tool call with zero restart needed.
+
 Included 17 tools: `clouddive_up`, `clouddive_status`, `clouddive_exec`, `clouddive_browser`, `clouddive_desktop`, `clouddive_overlay`, `clouddive_upload`, `clouddive_download`, `clouddive_viewer`, `clouddive_control`, `clouddive_handoff`, `clouddive_wait_control`, `clouddive_install`, `clouddive_packages`, `clouddive_save`, `clouddive_down`, `clouddive_archives`.
 
-### 3. Deep Orca Integration (Embedded Split Tab + Sidebar Plugin)
+### 3. Multi-Bot Shared vs. Isolated Switch (`shared` / `isolated`)
 
-If you use **Orca**, you can also enable embedded browser split tabs (`--orca-tab`) and the open-source right-sidebar control panel plugin (`plugins/orca-clouddive/`). See the dedicated guide: [`docs/orca.md`](docs/orca.md) *(Chinese)*.
+| Mode | Command | Routing Behavior |
+| :--- | :--- | :--- |
+| **`shared` (Default)** | `clouddive profile mode shared` | Every bot — even if it passes `--profile <bot>` or `CLOUDDIVE_PROFILE=<bot>` — routes to the shared default desktop (`~/.config/clouddive/`). |
+| **`isolated`** | `clouddive profile mode isolated` | Bots with `--profile <bot>` / `CLOUDDIVE_PROFILE=<bot>` route to `~/.config/clouddive/profiles/<bot>/`. Uninitialized profiles return a clear error and **never** silently fall back to the default desktop. Direct terminal commands without `--profile` continue using `default`. |
+
+- **One-line profile creation**: `clouddive profile init <bot> --repo <org>/clouddive-<bot> --generate-keys` automatically reuses your `CNB_TOKEN` / `GITHUB_TOKEN` from `~/.config/clouddive/secrets.env`, while generating a **dedicated** `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` (`0600` perms) so isolated desktops never share secrets.
+- **Per-command overrides & backward compatibility**: Explicit `CLOUDDIVE_CONFIG_DIR` keeps highest priority (100% backward compatible); otherwise mode precedence is `--mode` > `CLOUDDIVE_BOT_MODE` > `~/.config/clouddive/config.env` > `shared`. Both `clouddive status --json`, `clouddive up --json`, and MCP `clouddive_status` include `"botMode"` and `"profile"`.
+
+### 4. Deep Orca Integration (Embedded Split Tab, Bot Templates & Sidebar Plugin)
+
+If you use **Orca**, you can also enable embedded browser split tabs (`--orca-tab`), copy-ready new Bot templates, and the open-source right-sidebar control panel plugin (`plugins/orca-clouddive/`). See the dedicated guide: [`docs/orca.md`](docs/orca.md) *(Chinese)*.
 
 ---
 

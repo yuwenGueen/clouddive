@@ -4,7 +4,52 @@
 
 **支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面**
 
-给 **Orca、Cindy、WorkBuddy、T3 Code、OpenClaw、Claude Code、Codex** 等任意 AI Agent 配一台**一套镜像通吃 CNB 与 GitHub Codespaces、按需唤醒、不占本机、用完即毁、加密保留登录态与软件、且电脑/手机直开多厂商实时语音副驾驶**的云电脑。
+给 **Orca、Cindy、WorkBuddy、T3 Code、OpenClaw、Claude Code、Codex** 等任意 AI Agent 配一台**一套镜像通吃 CNB 与 GitHub Codespaces、按需唤醒、不占本机、用完即毁、加密保留登录态与软件、支持多 Bot 共用/独立一键开关、且电脑/手机直开多厂商实时语音副驾驶**的云电脑。
+
+---
+
+## 一键复制给 AI Agent / Orca Bot
+
+### 1. 一句话让任意 AI Agent 自动安装并接入 CloudDive
+
+把下面这段话直接复制发给 **Orca、Claude Code、Codex、Cindy、WorkBuddy、T3 Code 或 OpenClaw**，即可让它自动帮你装好并接通：
+
+```text
+请帮我安装并接入 CloudDive（仓库：https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：先克隆到本地，把 cli/clouddive 软链到 ~/.local/bin/clouddive，把 skills/clouddive/SKILL.md 安装到 ~/.agents/skills/clouddive/SKILL.md，按当前客户端能力配好 `clouddive mcp`（如果在 Orca 里也顺手校验并安装 plugins/orca-clouddive 插件），然后引导我用 `clouddive init --generate-keys` 初始化我自己的私有 CNB 或 GitHub Codespaces 运行仓，并运行 `clouddive profile status` 确认状态正常。
+```
+
+### 2. 给新建 Orca Bot 直接复制的系统指令（System Prompt）
+
+新建 Orca Bot 时（把下面 `<bot名>` 换成你的 Bot 英文名，如 `coder`、`researcher`、`ops`），直接把整段粘进该 Bot 的 **System Prompt / 系统指令**：
+
+```text
+你可以通过 CloudDive（`clouddive` CLI 与 `clouddive_*` MCP 工具）按需唤醒并操控云端持久化 Linux 桌面与有头 Chrome 浏览器。
+
+1. Bot 身份标识与多 Bot 共用/隔离一键开关：
+   - 执行任意 `clouddive` CLI 命令时请固定带上 `--profile <bot名>`（或环境变量 `CLOUDDIVE_PROFILE=<bot名>`）；若走 MCP，请在配置中使用 `args: ["mcp", "--profile", "<bot名>"]`。
+   - 用户可通过全局开关一键决定所有 Bot 共用一台云桌面（`clouddive profile mode shared`，默认）或各用各的独立云桌面（`clouddive profile mode isolated`）。
+   - 在 `isolated` 模式下，如果 `<bot名>` 对应的 profile 尚未初始化，严禁串台回退到默认云主机；请直接把报错提示给用户，引导其执行 `clouddive profile init <bot名> --repo <org>/clouddive-<bot名> --generate-keys` 或切回共用模式 `clouddive profile mode shared`。
+2. 一步极速登录交接（硬性规范）：
+   - 凡是遇到网站登录、扫码、短信验证或图形验证码，必须一步直接调用 `clouddive handoff --profile <bot名> --url "<网址>" --message "<简明指引>" --open orca-tab --json`（或 MCP 工具 `clouddive_handoff`），不要拆成多轮截大图碎步操作。
+3. 日常桌面与安全规范：
+   - 网页操作优先用 `clouddive browser` / `clouddive_browser`，原生 Linux 桌面软件用 `clouddive desktop` / `clouddive_desktop`，重点指引配合 `clouddive overlay`，持久化装软件用 `clouddive install`。
+   - 交互式任务完成后默认保持云桌面在线（闲置 30 分钟会自动加密存档并销毁），除非用户明确要求 `clouddive down`。
+   - 严禁打印、回显或泄露任何 Token、存档密钥或大模型 API Key。
+```
+
+随时用一条命令在「多 Bot 共用一台」和「各 Bot 各用各的」之间一键热切换（已运行的 MCP 也会在下一次调用时立刻生效，无需重启）：
+
+```bash
+# 共用模式（默认）：无论各个 Bot 传什么 --profile，统一共用 ~/.config/clouddive/ 默认云桌面
+clouddive profile mode shared
+
+# 隔离模式：各 Bot 按名字路由到 ~/.config/clouddive/profiles/<bot名>/ 独立云桌面
+clouddive profile init <bot名> --repo <你的组织>/clouddive-<bot名> --generate-keys
+clouddive profile mode isolated
+
+# 查看当前模式、生效 profile 与全部已初始化 profile（绝不输出任何 Token/Key）
+clouddive profile status
+```
 
 ---
 
@@ -270,6 +315,7 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | 场景 | 命令示例 | 说明 |
 | :--- | :--- | :--- |
 | 初始化（CNB / GitHub） | `clouddive init --repo <org>/<repo> --generate-keys`<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys` | 生成 `0600` 本地配置与强随机密钥；可通过 `--backend` 或 `CLOUDDIVE_BACKEND` 切换双后端 |
+| 多 Bot 共用 / 隔离切换 | `clouddive profile mode shared\|isolated`<br>`clouddive profile init <bot> --repo <org>/<repo> --generate-keys`<br>`clouddive profile status\|list\|delete <bot>` | 一键切换多 Bot 共用一台（`shared`，默认）或各用各的独立云桌面（`isolated`）；新建 profile 自动复用平台 Token 并独立生成网关/存档密钥 |
 | 开机 / 查看状态 / 关机 | `clouddive up`（GitHub 支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
 | 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |
 | 查看实时画面（含内置 🎙️ 语音） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc` 与 `--embed` 纯画布模式 |
@@ -328,11 +374,36 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 }
 ```
 
+如果是给多个 Bot 分别配置并希望随时一键切换「共用一台 / 各用各的」，只需给每个 Bot 加上自己的 `--profile` 参数（或 `CLOUDDIVE_PROFILE` 环境变量）：
+
+```json
+{
+  "mcpServers": {
+    "clouddive": {
+      "command": "clouddive",
+      "args": ["mcp", "--profile", "<bot名>"]
+    }
+  }
+}
+```
+
+> 也可通过环境变量传入：`"env": { "CLOUDDIVE_PROFILE": "<bot名>" }`。执行 `clouddive profile mode shared` 或 `clouddive profile mode isolated` 后，已启动的 MCP 进程会在下一次工具调用时自动热生效，无需重启。
+
 内置全部 17 个工具：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`、`clouddive_upload`、`clouddive_download`、`clouddive_viewer`、`clouddive_control`、`clouddive_handoff`、`clouddive_wait_control`、`clouddive_install`、`clouddive_packages`、`clouddive_save`、`clouddive_down`、`clouddive_archives`。
 
-### 3. Orca 深度集成（内嵌分屏页 + 右侧栏插件）
+### 3. 多 Bot 共用 / 独立隔离一键开关（`shared` / `isolated`）
 
-如果你使用 **Orca**，还可以进一步启用内嵌浏览器分屏直出和开源右侧栏控制面板插件（`plugins/orca-clouddive/`），详见专门的中文指南：[`docs/orca.md`](docs/orca.md)。
+| 模式 | 切换命令 | 路由行为 |
+| :--- | :--- | :--- |
+| **`shared`（默认，多 Bot 共用）** | `clouddive profile mode shared` | 无论各个 Bot 是否传了自己的 `--profile <bot名>` / `CLOUDDIVE_PROFILE=<bot名>`，统一路由到共享默认配置目录 `~/.config/clouddive/`（所有 Bot 共用同一台云桌面）。 |
+| **`isolated`（各 Bot 各用各的）** | `clouddive profile mode isolated` | 带 `--profile <bot名>` / `CLOUDDIVE_PROFILE=<bot名>` 的 Bot 自动路由到 `~/.config/clouddive/profiles/<bot名>/`；若该 profile 尚未初始化，直接报错并引导初始化，**绝不静默串台到默认云主机**。你在本机终端直接敲命令（不传 `--profile`）仍走默认目录（`profile: "default"`）。 |
+
+- **一键建独立 profile**：`clouddive profile init <bot名> --repo <你的组织>/clouddive-<bot名> --generate-keys` 会自动从 `~/.config/clouddive/secrets.env` 复用同平台 `CNB_TOKEN` / `GITHUB_TOKEN`，但为该 profile 独立生成全新的 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY`（`0600` 权限），绝不和默认云主机混用。
+- **优先级与向后兼容**：显式传入 `CLOUDDIVE_CONFIG_DIR` 环境变量始终最高优先（与现有 `~/.config/clouddive-gh` 等独立配置目录写法 100% 兼容）；其余按 `--mode` > `CLOUDDIVE_BOT_MODE` > 根 `~/.config/clouddive/config.env` > 默认 `shared` 解析。`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均附带 `"botMode"` 与 `"profile"` 字段，一目了然。
+
+### 4. Orca 深度集成（内嵌分屏页、新建 Bot 模板与右侧栏插件）
+
+如果你使用 **Orca**，还可以进一步启用内嵌浏览器分屏直出、新建 Orca Bot 一键复制模板与开源右侧栏控制面板插件（`plugins/orca-clouddive/`），详见专门的中文指南：[`docs/orca.md`](docs/orca.md)。
 
 ---
 

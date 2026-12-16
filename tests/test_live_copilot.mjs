@@ -634,6 +634,78 @@ try {
       simulateHandoff = false;
     }
   }
+  // Test Qwen silent PCM16 primer after turn_complete and after audio silence timeout
+  {
+    const qwenPrimerEngine = createLiveEngine({
+      env: mockEnv,
+      executeTool: async (name, args) => ({ ok: true, name, args }),
+      captureFrameBase64: async () => "RkFLRUpQRUc=",
+      qwenAudioPrimerWindowMs: 80,
+    });
+    const primerSrv = createServer();
+    primerSrv.on("upgrade", (req, sock, head) => qwenPrimerEngine.handleUpgrade(req, sock, head));
+    await new Promise((r) => primerSrv.listen(0, "127.0.0.1", r));
+    const primerPort = primerSrv.address().port;
+    try {
+      const sessIdx = mockSessions.length;
+      const { ws: qws, events: qev, waitFor: qwait } = await openClientWs(
+        `ws://127.0.0.1:${primerPort}/viewer/live?provider=qwen`,
+      );
+      await qwait((e) => e.type === "ready" && e.provider === "qwen");
+      await qwait((e) => e.type === "vision_frame");
+      const rec = mockSessions[sessIdx];
+
+      // 1. Send fresh audio, then immediately send a client frame within window -> NO extra silent primer
+      qws.send(JSON.stringify({ type: "audio", data: "BBBBBB==" }));
+      await new Promise((r) => setTimeout(r, 15));
+      const beforeImmediateIdx = rec.messages.length;
+      qws.send(JSON.stringify({ type: "frame", data: "RlJBTUUx", force: true }));
+      await qwait((e) => e.type === "vision_frame" && e.count >= 2);
+      await new Promise((r) => setTimeout(r, 20));
+      const immediateSlice = rec.messages.slice(beforeImmediateIdx);
+      assert.equal(
+        immediateSlice.filter((m) => m.type === "input_audio_buffer.append").length,
+        0,
+        "Fresh audio within window should not inject redundant silent primer",
+      );
+      assert.equal(immediateSlice.filter((m) => m.type === "input_image_buffer.append").length, 1);
+
+      // 2. Complete a turn (response.done -> turn_complete resets hasSentAudio) -> next frame MUST prepend silent primer
+      qws.send(JSON.stringify({ type: "text", text: "qwen-turn-reset" }));
+      await qwait((e) => e.type === "turn_state" && e.turnComplete === true);
+      const beforeAfterTurnIdx = rec.messages.length;
+      qws.send(JSON.stringify({ type: "frame", data: "RlJBTUUy", force: true }));
+      await qwait((e) => e.type === "vision_frame" && e.count >= 3);
+      await new Promise((r) => setTimeout(r, 20));
+      const afterTurnSlice = rec.messages.slice(beforeAfterTurnIdx);
+      const turnPrimerIdx = afterTurnSlice.findIndex((m) => m.type === "input_audio_buffer.append");
+      const turnImgIdx = afterTurnSlice.findIndex((m) => m.type === "input_image_buffer.append");
+      assert.ok(
+        turnPrimerIdx >= 0 && turnImgIdx > turnPrimerIdx,
+        `Qwen must prepend silent audio primer before image after turn_complete, got: ${JSON.stringify(afterTurnSlice)}`,
+      );
+
+      // 3. Wait past audio silence window (> 80ms) without any audio -> next frame MUST also prepend silent primer
+      await new Promise((r) => setTimeout(r, 110));
+      const beforeStaleIdx = rec.messages.length;
+      qws.send(JSON.stringify({ type: "frame", data: "RlJBTUUz", force: true }));
+      await qwait((e) => e.type === "vision_frame" && e.count >= 4);
+      await new Promise((r) => setTimeout(r, 20));
+      const staleSlice = rec.messages.slice(beforeStaleIdx);
+      const stalePrimerIdx = staleSlice.findIndex((m) => m.type === "input_audio_buffer.append");
+      const staleImgIdx = staleSlice.findIndex((m) => m.type === "input_image_buffer.append");
+      assert.ok(
+        stalePrimerIdx >= 0 && staleImgIdx > stalePrimerIdx,
+        `Qwen must prepend silent audio primer when audio is stale, got: ${JSON.stringify(staleSlice)}`,
+      );
+
+      qws.close(1000, "done");
+      await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      qwenPrimerEngine.shutdown();
+      primerSrv.close();
+    }
+  }
 } finally {
   liveEngine.shutdown();
   engineSrv.close();

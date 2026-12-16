@@ -50,6 +50,7 @@ export function createLiveEngine({
   onActivity,
   wsConnector = connectUpstreamWebSocket,
   defaultVisionFps = 0.5,
+  qwenAudioPrimerWindowMs = 4000,
   logPrefix = "[clouddive-live]",
 } = {}) {
   const activeSessions = new Set();
@@ -88,6 +89,7 @@ export function createLiveEngine({
     let activeLang = url.searchParams.get("lang") || getConfig().publicInfo.languageCode || DEFAULT_LIVE_LANGUAGE;
     let upstreamReady = false;
     let hasSentAudio = false;
+    let lastAudioSentAt = 0;
     let pendingCalls = new Map();
     let visionTimer = null;
     let visionEnabled = true;
@@ -130,15 +132,24 @@ export function createLiveEngine({
         return false;
       }
       const hash = createHash("sha1").update(b64).digest("hex");
-      const ageMs = Date.now() - lastVisionSentAt;
+      const now = Date.now();
+      const ageMs = now - lastVisionSentAt;
       if (!force && hash === lastVisionHash && ageMs < 15_000) {
         return false;
       }
       lastVisionHash = hash;
-      lastVisionSentAt = Date.now();
-      const msgs = activeAdapter.buildVideoMessages(b64, { hasSentAudio });
+      lastVisionSentAt = now;
+      const needsQwenPrimer =
+        activeProviderId === "qwen" &&
+        (!hasSentAudio || !lastAudioSentAt || now - lastAudioSentAt > qwenAudioPrimerWindowMs);
+      const msgs = activeAdapter.buildVideoMessages(b64, {
+        hasSentAudio: needsQwenPrimer ? false : hasSentAudio,
+      });
       for (const m of msgs) {
-        if (m?.type === "input_audio_buffer.append") hasSentAudio = true;
+        if (m?.type === "input_audio_buffer.append") {
+          hasSentAudio = true;
+          lastAudioSentAt = Date.now();
+        }
         sendUpstreamJson(m);
       }
       visionFramesSent += 1;
@@ -186,6 +197,7 @@ export function createLiveEngine({
       stopVision();
       upstreamReady = false;
       hasSentAudio = false;
+      lastAudioSentAt = 0;
       pendingCalls = new Map();
       lastVisionHash = "";
       lastVisionSentAt = 0;
@@ -357,6 +369,10 @@ export function createLiveEngine({
             onActivity?.();
             sendClient({ type: "transcript", role: ev.role, text: ev.text });
           } else if (ev.type === "turn_complete") {
+            if (activeProviderId === "qwen") {
+              hasSentAudio = false;
+              lastAudioSentAt = 0;
+            }
             sendClient({
               type: "turn_state",
               turnComplete: ev.turnComplete !== false,
@@ -497,11 +513,16 @@ export function createLiveEngine({
         } else if (msg.type === "audio" && typeof msg.data === "string" && activeAdapter && upstream?.readyState === 1) {
           onActivity?.();
           hasSentAudio = true;
+          lastAudioSentAt = Date.now();
           sendUpstreamJson(activeAdapter.buildAudioMessage(msg.data));
         } else if (msg.type === "audio_end" && activeAdapter && upstream?.readyState === 1) {
           onActivity?.();
           const endMsg = activeAdapter.buildAudioEndMessage();
           if (endMsg) sendUpstreamJson(endMsg);
+          if (activeProviderId === "qwen") {
+            hasSentAudio = false;
+            lastAudioSentAt = 0;
+          }
         } else if (msg.type === "text" && typeof msg.text === "string" && activeAdapter && upstream?.readyState === 1) {
           onActivity?.();
           for (const tm of activeAdapter.buildTextMessages(msg.text)) {

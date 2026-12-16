@@ -1,6 +1,6 @@
 ---
 name: clouddive
-description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
+description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多 Bot 共用/独立隔离一键开关（`clouddive profile mode shared|isolated` + `--profile <name>` / `CLOUDDIVE_PROFILE`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
 ---
 
 # CloudDive — 支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面
@@ -22,13 +22,28 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
   clouddive handoff --url "https://example.com/login" --message "请完成登录，完成后点底部按钮交还" --open window --json
   ```
 
-## 前置条件
+## 前置条件与多 Bot 共用 / 独立隔离一键开关
 
 - `clouddive` 已在 `PATH` 中（例如 `~/.local/bin/clouddive`）。
-- 本机配置存在于 `~/.config/clouddive/config.env`（`CLOUDDIVE_BACKEND=cnb|github`、`CLOUDDIVE_REPO=<组织或用户名>/<私有仓>`）与 `~/.config/clouddive/secrets.env`（`0600` 权限，含 `CNB_TOKEN` 或 `GITHUB_TOKEN` 与 `CLOUDDIVE_API_TOKEN`）。
+- 本机默认配置存在于 `~/.config/clouddive/config.env`（`CLOUDDIVE_BACKEND=cnb|github`、`CLOUDDIVE_REPO=<组织或用户名>/<私有仓>`、`CLOUDDIVE_BOT_MODE=shared|isolated`）与 `~/.config/clouddive/secrets.env`（`0600` 权限，含 `CNB_TOKEN` 或 `GITHUB_TOKEN` 与 `CLOUDDIVE_API_TOKEN`）。
 - 若尚未初始化：
   - CNB 后端：`clouddive init --repo <你的组织>/<你的私有仓> --generate-keys`
   - GitHub Codespaces 后端：先确保 `gh auth refresh -s codespace`，再执行 `clouddive init --backend github --repo <你的用户名>/<你的私有仓> --generate-keys`（默认 `basicLinux32gb` 2 核吃满免费 60 小时/月，支持 `clouddive up --machine ... --location ...`）。
+- **多 Bot 共用 / 隔离开关（`clouddive profile`）**：
+  - 全局参数 `--profile <name>` / `--mode <shared|isolated>`（及环境变量 `CLOUDDIVE_PROFILE` / `CLOUDDIVE_BOT_MODE`，同样支持 `clouddive mcp --profile <name> --mode ...`）。
+  - 路由优先级：显式 `CLOUDDIVE_CONFIG_DIR` 始终优先（100% 向后兼容）> 有效模式（`--mode` > `CLOUDDIVE_BOT_MODE` > 根 `config.env` > 默认 `shared`）。
+  - **`shared` 模式（默认，多 Bot 共用）**：执行 `clouddive profile mode shared` 后，无论各个 Bot 是否传了 `--profile <bot>` / `CLOUDDIVE_PROFILE=<bot>`，统一路由到 `~/.config/clouddive/` 共用同一台云桌面。
+  - **`isolated` 模式（各 Bot 各用各的）**：执行 `clouddive profile mode isolated` 后，带 `--profile <bot>` 的 Bot 路由到 `~/.config/clouddive/profiles/<bot>/`；**若该 profile 未初始化会直接报错并拒绝静默串台到默认云主机**，请引导用户运行 `clouddive profile init <bot> --repo <org>/clouddive-<bot> --generate-keys`（自动复用默认 `CNB_TOKEN`/`GITHUB_TOKEN` 并生成独立网关/存档密钥）或切回 `clouddive profile mode shared`。
+  - 常用命令：
+    ```bash
+    clouddive profile status --json
+    clouddive profile list --json
+    clouddive profile mode shared
+    clouddive profile mode isolated
+    clouddive profile init <bot> --repo <org>/clouddive-<bot> --generate-keys
+    clouddive profile delete <bot>
+    ```
+  - `clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均返回 `"botMode"` 与 `"profile"` 字段，便于确认当前命中的云桌面。
 
 ## 标准工作流
 
@@ -126,7 +141,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 
 ## MCP 工具列表（17 个）
 
-通过 `clouddive mcp` 接入时可直接调用：
+通过 `clouddive mcp`（或按 Bot 标识配置 `clouddive mcp --profile <bot名>` / `CLOUDDIVE_PROFILE=<bot名>`，全局模式切换零重启热生效）接入时可直接调用：
 - 生命周期与终端：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
 - 浏览器、全桌面与标注：`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`
 - 持久化软件：`clouddive_install`、`clouddive_packages`
