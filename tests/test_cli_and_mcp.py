@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from unittest import mock
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "cli" / "clouddive"
@@ -1655,6 +1656,488 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             self.assertIn("--create-repo", p_blocked.stderr)
             self.assertIn("--auto-create", p_blocked.stderr)
             self.assertFalse((home_dir / "profiles" / "blockedbot").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cnb_shared_secrets_file_mode_persistence_and_status(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-sf-mode"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (home_dir / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-main\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            "CNB_TOKEN=tok_cnb_must_never_leak\nCLOUDDIVE_API_TOKEN=tok_root_must_never_leak\n",
+            encoding="utf-8",
+        )
+        (home_dir / "shared-secrets.env").write_text(
+            "CLOUDDIVE_API_TOKEN=tok_shared_must_never_leak\nCLOUDDIVE_ARCHIVE_KEY=arc_shared_must_never_leak\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o600)
+        os.chmod(home_dir / "shared-secrets.env", 0o600)
+        env = self._isolated_home_env(home_dir)
+
+        # 1. Default status has secretsFile=""
+        st0 = json.loads(
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "status", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(st0["secretsFile"], "")
+
+        # 2. Set isolated + --auto-create + --secrets-repo + --secrets-file
+        m1 = json.loads(
+            subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "mode", "isolated",
+                    "--auto-create",
+                    "--secrets-repo", "demo-org/my-vault",
+                    "--secrets-file", "clouddive-bots.yml",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertTrue(m1["ok"])
+        self.assertEqual(m1["botMode"], "isolated")
+        self.assertTrue(m1["autoCreateRepo"])
+        self.assertEqual(m1["secretsRepo"], "demo-org/my-vault")
+        self.assertEqual(m1["secretsFile"], "clouddive-bots.yml")
+
+        parsed_root = self.cli.parse_env_file(home_dir / "config.env")
+        self.assertEqual(parsed_root["CLOUDDIVE_REPO"], "demo-org/shared-main")
+        self.assertEqual(parsed_root["CLOUDDIVE_BOT_MODE"], "isolated")
+        self.assertEqual(parsed_root["CLOUDDIVE_AUTO_CREATE_REPO"], "true")
+        self.assertEqual(parsed_root["CLOUDDIVE_SECRETS_REPO"], "demo-org/my-vault")
+        self.assertEqual(parsed_root["CLOUDDIVE_SECRETS_FILE"], "clouddive-bots.yml")
+
+        # 3. `profile status` (JSON & text) reports secretsFile and leaks ZERO secrets
+        for cmd in (["profile", "status", "--json"], ["profile", "status"], ["profile", "list", "--json"]):
+            proc = subprocess.run(
+                [sys.executable, str(CLI_PATH), *cmd],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            combined = proc.stdout + proc.stderr
+            for secret_val in (
+                "tok_cnb_must_never_leak",
+                "tok_root_must_never_leak",
+                "tok_shared_must_never_leak",
+                "arc_shared_must_never_leak",
+            ):
+                self.assertNotIn(secret_val, combined)
+            if "--json" in cmd:
+                data = json.loads(proc.stdout)
+                self.assertEqual(data["secretsFile"], "clouddive-bots.yml")
+            else:
+                self.assertIn("Secrets File:    clouddive-bots.yml", proc.stdout)
+
+        # 4. Switching mode without --secrets-file or re-running `init` preserves CLOUDDIVE_SECRETS_FILE
+        m_shared = json.loads(
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "mode", "shared", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(m_shared["secretsFile"], "clouddive-bots.yml")
+        self.assertTrue(m_shared["autoCreateRepo"])
+        self.assertEqual(m_shared["secretsRepo"], "demo-org/my-vault")
+
+        subprocess.run(
+            [sys.executable, str(CLI_PATH), "init", "--repo", "demo-org/shared-main", "--non-interactive", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(self.cli.parse_env_file(home_dir / "config.env").get("CLOUDDIVE_SECRETS_FILE"), "clouddive-bots.yml")
+
+        # 5. Accept full https:// URL, then clear via --no-secrets-file without losing other fields
+        full_url = "https://cnb.cool/demo-org/other-vault/-/blob/main/fleet-bots.yml"
+        m_url = json.loads(
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--secrets-file", full_url, "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(m_url["secretsFile"], full_url)
+
+        m_clear = json.loads(
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--no-secrets-file", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(m_clear["secretsFile"], "")
+        self.assertTrue(m_clear["autoCreateRepo"])
+        self.assertEqual(m_clear["secretsRepo"], "demo-org/my-vault")
+        cleared_root = self.cli.parse_env_file(home_dir / "config.env")
+        self.assertNotIn("CLOUDDIVE_SECRETS_FILE", cleared_root)
+        self.assertEqual(cleared_root["CLOUDDIVE_AUTO_CREATE_REPO"], "true")
+        self.assertEqual(cleared_root["CLOUDDIVE_SECRETS_REPO"], "demo-org/my-vault")
+        self.assertEqual(cleared_root["CLOUDDIVE_REPO"], "demo-org/shared-main")
+
+        # 6. Env CLOUDDIVE_SECRETS_FILE=clouddive-bots.yml must NOT break local secrets.env loading,
+        # while legacy local .env path override continues to work.
+        cfg_env_sf = self.cli.load_config(env={**env, "CLOUDDIVE_SECRETS_FILE": "clouddive-bots.yml"})
+        self.assertEqual(cfg_env_sf["CNB_TOKEN"], "tok_cnb_must_never_leak")
+        self.assertEqual(cfg_env_sf["_profile_meta"]["cnb_secrets_file"], "clouddive-bots.yml")
+
+        alt_sec = Path(self.tmp.name) / "alt-secrets.env"
+        alt_sec.write_text("CNB_TOKEN=tok_from_alt_env\nCLOUDDIVE_API_TOKEN=api_from_alt_env\n", encoding="utf-8")
+        cfg_legacy = self.cli.load_config(env={**env, "CLOUDDIVE_SECRETS_FILE": str(alt_sec)})
+        self.assertEqual(cfg_legacy["CNB_TOKEN"], "tok_from_alt_env")
+        self.assertEqual(cfg_legacy["_profile_meta"]["cnb_secrets_file"], "")
+
+    def test_cnb_shared_secrets_file_init_zero_click_up_and_public_refusal(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-cnb-shared-sf"
+        bare_root = Path(self.tmp.name) / "cnb-sf-bare"
+        bare_root.mkdir(parents=True, exist_ok=True)
+
+        cnb_state = {
+            "repos": {
+                "demo-org/clouddive-pubshared": {
+                    "path": "demo-org/clouddive-pubshared",
+                    "visibility_level": "Public",
+                },
+            },
+            "create_calls": [],
+            "start_calls": [],
+            "running": {},
+            "gateway_auth_headers": [],
+        }
+
+        class MockCnbAndGatewayHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/health":
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True})
+                    return
+                if path_only == "/status":
+                    cnb_state["gateway_auth_headers"].append(self.headers.get("Authorization", ""))
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "restoreInfo": {"fresh": True}})
+                    return
+                if path_only == "/workspace/list":
+                    qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                    slug = (qs.get("slug") or [""])[0]
+                    ws = cnb_state["running"].get(slug)
+                    self._send(200, {"list": [ws] if ws else []})
+                    return
+                if "/-/workspace/detail/" in path_only:
+                    self._send(200, {"webide": "https://webide.mock.cnb.cool/ws"})
+                    return
+                if "/-/git/contents/" in path_only:
+                    self._send(404, {"message": "not found"})
+                    return
+                slug = path_only.lstrip("/")
+                if slug in cnb_state["repos"]:
+                    self._send(200, cnb_state["repos"][slug])
+                    return
+                self._send(404, {"message": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/viewer-ticket":
+                    cnb_state["gateway_auth_headers"].append(self.headers.get("Authorization", ""))
+                    self._send(200, {"ok": True, "viewerPath": "/viewer?ticket=mock-ticket"})
+                    return
+                if path_only.endswith("/-/repos"):
+                    owner = path_only.lstrip("/")[:-len("/-/repos")]
+                    rname = body.get("name", "")
+                    slug = f"{owner}/{rname}"
+                    cnb_state["create_calls"].append(slug)
+                    bare_p = bare_root / f"{slug}.git"
+                    bare_p.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["git", "init", "--bare", str(bare_p)], check=True, capture_output=True)
+                    rec = {"path": slug, "name": rname, "visibility_level": "Private", "clone_url": f"file://{bare_p}"}
+                    cnb_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                if path_only.endswith("/-/workspace/start"):
+                    slug = path_only.lstrip("/")[:-len("/-/workspace/start")]
+                    sn = f"cnb-sn-{len(cnb_state['start_calls']) + 1}"
+                    cnb_state["start_calls"].append({"slug": slug, "branch": body.get("branch"), "sn": sn})
+                    cnb_state["running"][slug] = {
+                        "slug": slug,
+                        "status": "running",
+                        "sn": sn,
+                        "pipeline_id": "pipe-1",
+                        "business_id": f"biz-{len(cnb_state['start_calls'])}",
+                        "branch": body.get("branch", "main"),
+                        "create_time": "2026-12-16T00:00:00Z",
+                    }
+                    self._send(200, {"sn": sn, "buildLogUrl": f"https://cnb.cool/{slug}/-/build/logs/{sn}"})
+                    return
+                self._send(404, {"message": f"unhandled {self.path}"})
+
+        srv, mock_base = self._start_mock_gateway(MockCnbAndGatewayHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            root_api_tok = "r" * 64
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-main\nCLOUDDIVE_API_ENDPOINT={mock_base}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                f"CNB_TOKEN=tok_cnb_shared_mock\nCLOUDDIVE_API_TOKEN={root_api_tok}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+            env = {
+                **self._isolated_home_env(home_dir),
+                "CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}",
+            }
+
+            # 1. HARD SECURITY RED LINE: Public repo MUST be rejected BEFORE writing shared-secrets.env or profile!
+            p_pub = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "pubshared",
+                    "--create-repo", "--secrets-file", "clouddive-bots.yml",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_pub.returncode, 0)
+            self.assertIn("SECURITY REFUSAL", p_pub.stderr)
+            self.assertFalse((home_dir / "shared-secrets.env").exists())
+            self.assertFalse((home_dir / "profiles" / "pubshared").exists())
+
+            # 2. First-time shared-file init (no shared-secrets.env & root secrets.env lacks CLOUDDIVE_ARCHIVE_KEY):
+            # generates fresh pair, saves to shared-secrets.env (0600), returns needsSecretsPaste=True + allow_slugs wildcard
+            p_first = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "firstbot",
+                    "--create-repo", "--secrets-file", "clouddive-bots.yml", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_first = json.loads(p_first.stdout)
+            self.assertTrue(o_first["ok"])
+            self.assertEqual(o_first["secretsMode"], "shared-file")
+            self.assertTrue(o_first["needsSecretsPaste"])
+            self.assertFalse(o_first["secretsSynced"])
+            self.assertEqual(o_first["secretsSource"], "generated")
+            self.assertEqual(o_first["secretsFileUrl"], "https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-bots.yml")
+            self.assertIn('allow_slugs: ["demo-org/clouddive-*"]', o_first["secretsSnippet"])
+
+            shared_sec_path = home_dir / "shared-secrets.env"
+            self.assertTrue(shared_sec_path.is_file())
+            self.assertEqual(stat.S_IMODE(shared_sec_path.stat().st_mode), 0o600)
+            shared_sec = self.cli.parse_env_file(shared_sec_path)
+            fleet_api_tok = shared_sec["CLOUDDIVE_API_TOKEN"]
+            fleet_arc_key = shared_sec["CLOUDDIVE_ARCHIVE_KEY"]
+            self.assertGreaterEqual(len(fleet_api_tok), 64)
+            self.assertGreaterEqual(len(fleet_arc_key), 64)
+            self.assertNotEqual(fleet_api_tok, root_api_tok)
+
+            first_yml = subprocess.run(
+                ["git", "--git-dir", str(bare_root / "demo-org/clouddive-firstbot.git"), "show", "main:.cnb.yml"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("- https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-bots.yml", first_yml)
+
+            # 3. Second bot reuses shared-secrets.env -> needsSecretsPaste=False, secretsSynced=True, ZERO secret leak in output
+            p_second = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "secondbot",
+                    "--create-repo", "--secrets-file", "clouddive-bots.yml", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_second = json.loads(p_second.stdout)
+            self.assertTrue(o_second["ok"])
+            self.assertEqual(o_second["secretsMode"], "shared-file")
+            self.assertFalse(o_second["needsSecretsPaste"])
+            self.assertTrue(o_second["secretsSynced"])
+            self.assertEqual(o_second["secretsSource"], "shared-secrets.env")
+            self.assertEqual(o_second["secretsSnippet"], "")
+            self.assertNotIn(fleet_api_tok, p_second.stdout + p_second.stderr)
+            self.assertNotIn(fleet_arc_key, p_second.stdout + p_second.stderr)
+            sec2_path = home_dir / "profiles" / "secondbot" / "secrets.env"
+            self.assertEqual(stat.S_IMODE(sec2_path.stat().st_mode), 0o600)
+            sec2 = self.cli.parse_env_file(sec2_path)
+            self.assertEqual(sec2["CLOUDDIVE_API_TOKEN"], fleet_api_tok)
+            self.assertEqual(sec2["CLOUDDIVE_ARCHIVE_KEY"], fleet_arc_key)
+            self.assertEqual(sec2["CNB_TOKEN"], "tok_cnb_shared_mock")
+
+            # 4. Precedence: --secrets-file flag (full URL) > CLOUDDIVE_SECRETS_FILE env > root config.env
+            subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "mode", "isolated",
+                    "--auto-create", "--secrets-repo", "demo-org/secrets",
+                    "--secrets-file", "clouddive-bots.yml", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            p_env_sf = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "envsfbot", "--create-repo", "--json"],
+                env={**env, "CLOUDDIVE_SECRETS_FILE": "env-fleet.yml"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                json.loads(p_env_sf.stdout)["secretsFileUrl"],
+                "https://cnb.cool/demo-org/secrets/-/blob/main/env-fleet.yml",
+            )
+            custom_url = "https://cnb.cool/custom-org/vault/-/blob/main/direct.yml"
+            p_flag_url = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "urlbot",
+                    "--create-repo", "--secrets-file", custom_url, "--json",
+                ],
+                env={**env, "CLOUDDIVE_SECRETS_FILE": "env-fleet.yml"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_flag_url = json.loads(p_flag_url.stdout)
+            self.assertEqual(o_flag_url["secretsFileUrl"], custom_url)
+            self.assertTrue(o_flag_url["secretsSynced"])
+            self.assertFalse(o_flag_url["needsSecretsPaste"])
+            url_yml = subprocess.run(
+                ["git", "--git-dir", str(bare_root / "demo-org/clouddive-urlbot.git"), "show", "main:.cnb.yml"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn(f"- {custom_url}", url_yml)
+
+            # 5. op_up (CLI + MCP) zero-click auto-provision private repo & immediately boot CNB workspace!
+            with mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
+                cfg_cli = self.cli.load_config(env=env, profile_override="zeroclick")
+                up_res = self.cli.op_up(cfg_cli, wait=15, log_stderr=False)
+                self.assertTrue(up_res["ok"])
+                self.assertEqual(up_res["backend"], "cnb")
+                self.assertEqual(up_res["repo"], "demo-org/clouddive-zeroclick")
+                self.assertEqual(up_res["botMode"], "isolated")
+                self.assertEqual(up_res["profile"], "zeroclick")
+                self.assertTrue(up_res["startedNew"])
+                self.assertTrue(up_res["autoProvisioned"])
+                self.assertTrue(up_res["provisionResult"]["repoCreated"])
+                self.assertTrue(up_res["provisionResult"]["bootstrapFileWritten"])
+                self.assertTrue(up_res["provisionResult"]["secretsSynced"])
+                self.assertFalse(up_res["provisionResult"]["needsSecretsPaste"])
+                self.assertEqual(up_res["provisionResult"]["secretsMode"], "shared-file")
+                self.assertTrue(up_res["health"]["ready"])
+                self.assertEqual(up_res["viewerUrl"], f"{mock_base}/viewer?ticket=mock-ticket")
+                self.assertIn(f"Bearer {fleet_api_tok}", cnb_state["gateway_auth_headers"])
+
+                # MCP clouddive_up also seamlessly auto-provisions & boots with zero clicks
+                mcp_cfg = self.cli.load_config(env=env, profile_override="mcpzero")
+                mcp_resp = self.cli.handle_mcp_request(
+                    mcp_cfg,
+                    {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "clouddive_up", "arguments": {"wait": 15}}},
+                )
+                self.assertFalse(mcp_resp["result"]["isError"])
+                mcp_data = json.loads(mcp_resp["result"]["content"][0]["text"])
+                self.assertTrue(mcp_data["ok"])
+                self.assertTrue(mcp_data["autoProvisioned"])
+                self.assertEqual(mcp_data["repo"], "demo-org/clouddive-mcpzero")
+                self.assertEqual(mcp_data["profile"], "mcpzero")
+                self.assertEqual(mcp_data["provisionResult"]["secretsMode"], "shared-file")
+                self.assertTrue(mcp_data["health"]["ready"])
+
+                # op_up on an existing Public repo still triggers SECURITY REFUSAL without starting workspace
+                starts_before = len(cnb_state["start_calls"])
+                cfg_pub = self.cli.load_config(env=env, profile_override="pubshared")
+                with self.assertRaises(self.cli.CloudDiveError) as ctx_err:
+                    self.cli.op_up(cfg_pub, wait=15, log_stderr=False)
+                self.assertIn("SECURITY REFUSAL", str(ctx_err.exception))
+                self.assertEqual(len(cnb_state["start_calls"]), starts_before)
+
+            # 6. Fallback to root secrets.env when shared-secrets.env is absent and root has paired keys,
+            # plus explicit --api-token / --archive-key override.
+            shared_sec_path.unlink()
+            root_paired_api = "a" * 64
+            root_paired_arc = "b" * 64
+            (home_dir / "secrets.env").write_text(
+                f"CNB_TOKEN=tok_cnb_shared_mock\nCLOUDDIVE_API_TOKEN={root_paired_api}\nCLOUDDIVE_ARCHIVE_KEY={root_paired_arc}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+            p_root_fb = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "rootfb", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_root_fb = json.loads(p_root_fb.stdout)
+            self.assertEqual(o_root_fb["secretsMode"], "shared-file")
+            self.assertTrue(o_root_fb["secretsSynced"])
+            self.assertFalse(o_root_fb["needsSecretsPaste"])
+            self.assertEqual(o_root_fb["secretsSource"], "root-secrets.env")
+            self.assertNotIn(root_paired_api, p_root_fb.stdout + p_root_fb.stderr)
+            self.assertNotIn(root_paired_arc, p_root_fb.stdout + p_root_fb.stderr)
+            fb_sec = self.cli.parse_env_file(home_dir / "profiles" / "rootfb" / "secrets.env")
+            self.assertEqual(fb_sec["CLOUDDIVE_API_TOKEN"], root_paired_api)
+            self.assertEqual(fb_sec["CLOUDDIVE_ARCHIVE_KEY"], root_paired_arc)
+
+            exp_api = "c" * 64
+            exp_arc = "d" * 64
+            p_exp = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "expbot",
+                    "--create-repo", "--api-token", exp_api, "--archive-key", exp_arc, "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_exp = json.loads(p_exp.stdout)
+            self.assertTrue(o_exp["secretsSynced"])
+            self.assertFalse(o_exp["needsSecretsPaste"])
+            self.assertEqual(o_exp["secretsSource"], "args")
+            exp_sec = self.cli.parse_env_file(home_dir / "profiles" / "expbot" / "secrets.env")
+            self.assertEqual(exp_sec["CLOUDDIVE_API_TOKEN"], exp_api)
+            self.assertEqual(exp_sec["CLOUDDIVE_ARCHIVE_KEY"], exp_arc)
         finally:
             srv.shutdown()
             srv.server_close()

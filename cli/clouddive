@@ -132,6 +132,77 @@ def get_clouddive_home(env=None):
     return Path(raw).expanduser() if raw else (Path.home() / ".config" / "clouddive")
 
 
+def _is_local_secrets_env_override(raw):
+    val = str(raw or "").strip()
+    if not val:
+        return False
+    if val.startswith(("https://", "http://")):
+        return False
+    if val.lower().endswith(".env"):
+        return True
+    if val.startswith(("/", "~/", "./", "../")):
+        return True
+    return False
+
+
+def _normalize_cnb_secrets_file(raw, *, allow_empty=False):
+    val = str(raw or "").strip()
+    if not val:
+        if allow_empty:
+            return ""
+        raise CloudDiveError("CNB secrets file cannot be empty.")
+    if "\n" in val or "\r" in val:
+        raise CloudDiveError("CNB secrets file must not contain newline characters.")
+    if any(ch.isspace() for ch in val):
+        raise CloudDiveError(f"Invalid CNB secrets file '{raw}': whitespace is not allowed.")
+    if "://" in val:
+        parsed = urllib.parse.urlparse(val)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc or not parsed.path.strip("/"):
+            raise CloudDiveError(
+                f"Invalid CNB secrets file URL '{raw}'. Expected https://cnb.cool/<owner>/secrets/-/blob/main/<file>.yml"
+            )
+        return val
+    cleaned = val.lstrip("/")
+    if not cleaned or ".." in cleaned.split("/") or "\\" in cleaned:
+        raise CloudDiveError(
+            f"Invalid CNB secrets file '{raw}'. Pass a relative filename (e.g. clouddive-bots.yml) or an https:// URL."
+        )
+    return cleaned
+
+
+def _resolve_cnb_secrets_target(secrets_file, secrets_repo, default_filename):
+    cleaned_sf = _normalize_cnb_secrets_file(secrets_file, allow_empty=True)
+    if not cleaned_sf:
+        return {
+            "is_shared": False,
+            "secrets_repo": secrets_repo,
+            "secrets_filename": default_filename,
+            "secrets_file_url": f"https://cnb.cool/{secrets_repo}/-/blob/main/{default_filename}",
+            "configured_secrets_file": "",
+        }
+    if cleaned_sf.startswith(("https://", "http://")):
+        parsed = urllib.parse.urlparse(cleaned_sf)
+        url_path = parsed.path.strip("/")
+        fname = url_path.rsplit("/", 1)[-1] if url_path else cleaned_sf
+        derived_repo = secrets_repo
+        if "/-/blob/" in url_path:
+            derived_repo = url_path.split("/-/blob/", 1)[0].strip("/") or secrets_repo
+        return {
+            "is_shared": True,
+            "secrets_repo": derived_repo,
+            "secrets_filename": fname,
+            "secrets_file_url": cleaned_sf,
+            "configured_secrets_file": cleaned_sf,
+        }
+    return {
+        "is_shared": True,
+        "secrets_repo": secrets_repo,
+        "secrets_filename": cleaned_sf,
+        "secrets_file_url": f"https://cnb.cool/{secrets_repo}/-/blob/main/{cleaned_sf}",
+        "configured_secrets_file": cleaned_sf,
+    }
+
+
 def resolve_config_context(env=None, profile_override=None, mode_override=None):
     env = os.environ if env is None else env
     home_dir = get_clouddive_home(env)
@@ -148,6 +219,16 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
     )
     persisted_secrets_repo = str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
     secrets_repo = str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/") or persisted_secrets_repo
+    persisted_cnb_secrets_file = _normalize_cnb_secrets_file(
+        root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+    )
+    env_sf_raw = str(env.get("CLOUDDIVE_SECRETS_FILE") or "").strip()
+    env_cnb_secrets_file = (
+        _normalize_cnb_secrets_file(env_sf_raw, allow_empty=True)
+        if (env_sf_raw and not _is_local_secrets_env_override(env_sf_raw))
+        else ""
+    )
+    cnb_secrets_file = env_cnb_secrets_file or persisted_cnb_secrets_file
 
     if mode_override is not None and str(mode_override).strip() != "":
         bot_mode = normalize_bot_mode(mode_override)
@@ -189,7 +270,13 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
             config_dir = home_dir
 
     config_file = Path(env.get("CLOUDDIVE_CONFIG_FILE", str(config_dir / "config.env")))
-    secrets_file = Path(env.get("CLOUDDIVE_SECRETS_FILE", str(config_dir / "secrets.env")))
+    local_sec_override = str(env.get("CLOUDDIVE_LOCAL_SECRETS_FILE") or "").strip()
+    if local_sec_override:
+        secrets_file = Path(local_sec_override).expanduser()
+    elif env_sf_raw and _is_local_secrets_env_override(env_sf_raw):
+        secrets_file = Path(env_sf_raw).expanduser()
+    else:
+        secrets_file = config_dir / "secrets.env"
     state_file = config_dir / "state.json"
 
     return {
@@ -207,6 +294,8 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
         "persisted_auto_create_repo": persisted_auto_create,
         "secrets_repo": secrets_repo,
         "persisted_secrets_repo": persisted_secrets_repo,
+        "cnb_secrets_file": cnb_secrets_file,
+        "persisted_cnb_secrets_file": persisted_cnb_secrets_file,
         "profile": effective_profile,
         "requested_profile": requested_profile,
         "explicit_config_dir": explicit_config_dir,
@@ -465,6 +554,17 @@ def update_env_file_key(path, key, value):
         new_lines.append(line)
     if not replaced:
         new_lines.append(f"{key}={value}")
+    write_secure_file(path, "\n".join(new_lines) + "\n", mode=existing_mode)
+
+
+def remove_env_file_key(path, key):
+    """Atomically remove KEY=... lines from an env file while preserving comments and all other keys."""
+    if not path.is_file():
+        return
+    existing_mode = stat.S_IMODE(path.stat().st_mode)
+    lines = path.read_text("utf-8").splitlines()
+    key_pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=")
+    new_lines = [line for line in lines if not key_pattern.match(line)]
     write_secure_file(path, "\n".join(new_lines) + "\n", mode=existing_mode)
 
 
@@ -1253,7 +1353,7 @@ def gateway_api(cfg, active, method, path, body=None, timeout=180):
 
 def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
             cnb_token=None, github_token=None, machine=None, location=None, api_token=None, archive_key=None,
-            generate_keys=False, force=False, interactive=False, _keys_sink=None):
+            generate_keys=False, force=False, interactive=False, persist_archive_key=False, _keys_sink=None):
     paths = cfg["_paths"]
     env = cfg.get("_env") or os.environ
     existing_cfg = parse_env_file(paths["config_file"])
@@ -1355,6 +1455,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             config_lines.append(f"CLOUDDIVE_AUTO_CREATE_REPO={ac_str}")
         if existing_cfg.get("CLOUDDIVE_SECRETS_REPO"):
             config_lines.append(f"CLOUDDIVE_SECRETS_REPO={existing_cfg['CLOUDDIVE_SECRETS_REPO'].strip().strip('/')}")
+        if existing_cfg.get("CLOUDDIVE_SECRETS_FILE"):
+            config_lines.append(f"CLOUDDIVE_SECRETS_FILE={existing_cfg['CLOUDDIVE_SECRETS_FILE'].strip()}")
     write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
 
     secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
@@ -1364,6 +1466,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         secrets_lines.append(f"GITHUB_TOKEN={final_gh_token}")
     if final_api_token:
         secrets_lines.append(f"CLOUDDIVE_API_TOKEN={final_api_token}")
+    if persist_archive_key and final_archive_key:
+        secrets_lines.append(f"CLOUDDIVE_ARCHIVE_KEY={final_archive_key}")
     write_secure_file(paths["secrets_file"], "\n".join(secrets_lines) + "\n", mode=0o600)
 
     out = {
@@ -1708,6 +1812,7 @@ def provision_cnb_private_repo(
     image,
     secrets_repo,
     secrets_filename,
+    secrets_file_url=None,
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
     profile_name="",
@@ -1774,7 +1879,11 @@ def provision_cnb_private_repo(
             f"Failed to inspect CNB repository '{repo_slug}': HTTP {st} {_sanitize_secret_text(data, cnb_token)}"
         )
 
-    secrets_file_url = f"https://cnb.cool/{secrets_repo}/-/blob/main/{secrets_filename}"
+    secrets_file_url = (
+        str(secrets_file_url).strip()
+        if (secrets_file_url is not None and str(secrets_file_url).strip())
+        else f"https://cnb.cool/{secrets_repo}/-/blob/main/{secrets_filename}"
+    )
     bootstrap_file_written = False
 
     ref_q = urllib.parse.quote(branch, safe="")
@@ -2030,6 +2139,7 @@ def op_profile_status(cfg):
         "modeSource": meta["mode_source"],
         "autoCreateRepo": meta.get("auto_create_repo", False),
         "secretsRepo": meta.get("secrets_repo", ""),
+        "secretsFile": meta.get("cnb_secrets_file", ""),
         "profile": meta["profile"],
         "requestedProfile": meta["requested_profile"],
         "explicitConfigDir": meta["explicit_config_dir"],
@@ -2043,8 +2153,10 @@ def op_profile_status(cfg):
     }
 
 
-def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None):
+def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None, secrets_file=None, clear_secrets_file=False):
     mode = normalize_bot_mode(target_mode)
+    if clear_secrets_file and secrets_file is not None:
+        raise CloudDiveError("Cannot pass both --secrets-file and --no-secrets-file at the same time.")
     env = cfg.get("_env") or os.environ
     home_dir = get_clouddive_home(env)
     root_cfg_file = home_dir / "config.env"
@@ -2070,12 +2182,25 @@ def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None):
     else:
         final_secrets_repo = str(existing.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
 
+    if clear_secrets_file:
+        remove_env_file_key(root_cfg_file, "CLOUDDIVE_SECRETS_FILE")
+        final_secrets_file = ""
+    elif secrets_file is not None:
+        cleaned_sf = _normalize_cnb_secrets_file(secrets_file, allow_empty=False)
+        update_env_file_key(root_cfg_file, "CLOUDDIVE_SECRETS_FILE", cleaned_sf)
+        final_secrets_file = cleaned_sf
+    else:
+        final_secrets_file = _normalize_cnb_secrets_file(
+            existing.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
+
     return {
         "ok": True,
         "botMode": mode,
         "previousMode": prev_mode,
         "autoCreateRepo": final_auto_create,
         "secretsRepo": final_secrets_repo,
+        "secretsFile": final_secrets_file,
         "configFile": str(root_cfg_file),
         "homeDir": str(home_dir),
     }
@@ -2090,6 +2215,7 @@ def op_profile_list(cfg):
         "persistedBotMode": meta["persisted_bot_mode"],
         "autoCreateRepo": meta.get("auto_create_repo", False),
         "secretsRepo": meta.get("secrets_repo", ""),
+        "secretsFile": meta.get("cnb_secrets_file", ""),
         "homeDir": str(meta["home_dir"]),
         "profiles": list_profiles(env),
     }
@@ -2116,6 +2242,7 @@ def op_profile_init(
     interactive=False,
     create_repo=False,
     secrets_repo=None,
+    secrets_file=None,
     image=None,
 ):
     profile_name = validate_profile_name(name, allow_default=False)
@@ -2133,6 +2260,27 @@ def op_profile_init(
         or existing_profile_cfg.get("CLOUDDIVE_BACKEND")
         or root_cfg.get("CLOUDDIVE_BACKEND")
         or DEFAULT_BACKEND
+    )
+
+    env_sf_raw = str(env.get("CLOUDDIVE_SECRETS_FILE") or "").strip()
+    env_cnb_secrets_file = (
+        _normalize_cnb_secrets_file(env_sf_raw, allow_empty=True)
+        if (env_sf_raw and not _is_local_secrets_env_override(env_sf_raw))
+        else ""
+    )
+    root_cnb_secrets_file = _normalize_cnb_secrets_file(
+        root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+    )
+    flag_cnb_secrets_file = (
+        _normalize_cnb_secrets_file(secrets_file, allow_empty=False)
+        if secrets_file is not None
+        else ""
+    )
+    resolved_cnb_secrets_file = flag_cnb_secrets_file or env_cnb_secrets_file or root_cnb_secrets_file
+    use_cnb_shared_secrets = (
+        final_backend == "cnb"
+        and bool(resolved_cnb_secrets_file)
+        and (bool(create_repo) or bool(flag_cnb_secrets_file))
     )
 
     reused_cnb_token = False
@@ -2181,7 +2329,7 @@ def op_profile_init(
             eff_github_token = detect_gh_cli_token(env)
 
     root_api_token = root_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
-    if api_token and root_api_token and str(api_token).strip() == root_api_token:
+    if not use_cnb_shared_secrets and api_token and root_api_token and str(api_token).strip() == root_api_token:
         raise CloudDiveError(
             "Profile CLOUDDIVE_API_TOKEN must be independent and must not reuse the default cloud desktop's token."
         )
@@ -2239,6 +2387,30 @@ def op_profile_init(
         )
     )
 
+    cnb_secrets_target = None
+    if final_backend == "cnb" and (create_repo or use_cnb_shared_secrets):
+        if "/" in final_repo:
+            repo_owner = final_repo.rsplit("/", 1)[0].strip("/")
+        else:
+            root_repo_fallback = str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+            repo_owner = root_repo_fallback.rsplit("/", 1)[0].strip("/") if "/" in root_repo_fallback else ""
+        resolved_secrets_repo = (
+            str(secrets_repo or "").strip().strip("/")
+            or str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+            or str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+            or (f"{repo_owner}/secrets" if repo_owner else "")
+        )
+        if not (use_cnb_shared_secrets and resolved_cnb_secrets_file.startswith(("https://", "http://"))):
+            if "/" not in resolved_secrets_repo:
+                raise CloudDiveError(
+                    f"Invalid CNB secrets repository '{resolved_secrets_repo}'. Expected '<owner>/secrets'."
+                )
+        cnb_secrets_target = _resolve_cnb_secrets_target(
+            resolved_cnb_secrets_file if use_cnb_shared_secrets else "",
+            resolved_secrets_repo,
+            f"clouddive-{profile_slug}.yml",
+        )
+
     provision_info = None
     if create_repo:
         resolved_image = (
@@ -2251,26 +2423,15 @@ def op_profile_init(
                 raise CloudDiveError(
                     f"Private CNB repo slug must use '<owner>/<repo>' format, got '{final_repo}'."
                 )
-            repo_owner = final_repo.rsplit("/", 1)[0].strip("/")
-            resolved_secrets_repo = (
-                str(secrets_repo or "").strip().strip("/")
-                or str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
-                or str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
-                or f"{repo_owner}/secrets"
-            )
-            if "/" not in resolved_secrets_repo:
-                raise CloudDiveError(
-                    f"Invalid CNB secrets repository '{resolved_secrets_repo}'. Expected '<owner>/secrets'."
-                )
-            secrets_filename = f"clouddive-{profile_slug}.yml"
             provision_info = provision_cnb_private_repo(
                 api_endpoint=eff_api_endpoint or DEFAULT_API_ENDPOINT,
                 cnb_token=eff_cnb_token,
                 repo_slug=final_repo,
                 branch=eff_branch,
                 image=resolved_image,
-                secrets_repo=resolved_secrets_repo,
-                secrets_filename=secrets_filename,
+                secrets_repo=cnb_secrets_target["secrets_repo"],
+                secrets_filename=cnb_secrets_target["secrets_filename"],
+                secrets_file_url=cnb_secrets_target["secrets_file_url"],
                 port=eff_port,
                 state_tag=eff_tag,
                 profile_name=profile_name,
@@ -2290,10 +2451,64 @@ def op_profile_init(
             if provision_info.get("branch"):
                 eff_branch = provision_info["branch"]
 
-    # Always ensure an isolated profile has its own dedicated API token & archive key.
-    need_fresh_keys = bool(generate_keys) or (not api_token and not existing_profile_sec.get("CLOUDDIVE_API_TOKEN"))
+    shared_sec_file = home_dir / "shared-secrets.env"
+    shared_keys_found = False
+    shared_keys_source = ""
+    init_api_token = api_token
+    init_archive_key = archive_key
+    persist_archive_key = False
+
+    if use_cnb_shared_secrets:
+        shared_sec = parse_env_file(shared_sec_file)
+        explicit_api = str(api_token or "").strip()
+        explicit_arc = str(archive_key or "").strip()
+        s_api = shared_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
+        s_arc = shared_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
+        r_api = root_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
+        r_arc = root_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
+
+        if explicit_api and explicit_arc:
+            init_api_token = explicit_api
+            init_archive_key = explicit_arc
+            shared_keys_found = True
+            shared_keys_source = "args"
+        elif (explicit_api or s_api) and (explicit_arc or s_arc):
+            init_api_token = explicit_api or s_api
+            init_archive_key = explicit_arc or s_arc
+            shared_keys_found = True
+            shared_keys_source = "shared-secrets.env"
+        elif (explicit_api or s_api or r_api) and (explicit_arc or s_arc or r_arc):
+            init_api_token = explicit_api or s_api or r_api
+            init_archive_key = explicit_arc or s_arc or r_arc
+            shared_keys_found = True
+            shared_keys_source = "root-secrets.env"
+        else:
+            init_api_token = explicit_api or secrets.token_hex(32)
+            init_archive_key = explicit_arc or secrets.token_hex(32)
+            shared_content = (
+                "# CloudDive shared wildcard secrets (chmod 0600 — never commit to Git)\n"
+                f"CLOUDDIVE_API_TOKEN={init_api_token}\n"
+                f"CLOUDDIVE_ARCHIVE_KEY={init_archive_key}\n"
+            )
+            write_secure_file(shared_sec_file, shared_content, mode=0o600)
+            shared_keys_found = False
+            shared_keys_source = "generated"
+
+        need_fresh_keys = False
+        persist_archive_key = True
+    else:
+        # Always ensure an isolated profile has its own dedicated API token & archive key.
+        need_fresh_keys = bool(generate_keys) or (not api_token and not existing_profile_sec.get("CLOUDDIVE_API_TOKEN"))
+
     profile_env = dict(env)
-    for k in ("CLOUDDIVE_API_TOKEN", "CLOUDDIVE_ARCHIVE_KEY", "CLOUDDIVE_CONFIG_DIR", "CLOUDDIVE_CONFIG_FILE", "CLOUDDIVE_SECRETS_FILE"):
+    for k in (
+        "CLOUDDIVE_API_TOKEN",
+        "CLOUDDIVE_ARCHIVE_KEY",
+        "CLOUDDIVE_CONFIG_DIR",
+        "CLOUDDIVE_CONFIG_FILE",
+        "CLOUDDIVE_SECRETS_FILE",
+        "CLOUDDIVE_LOCAL_SECRETS_FILE",
+    ):
         profile_env.pop(k, None)
     if final_backend != "github":
         for k in ("GITHUB_TOKEN", "GH_TOKEN", "CLOUDDIVE_GH_TOKEN"):
@@ -2325,11 +2540,12 @@ def op_profile_init(
         github_token=eff_github_token or None,
         machine=eff_machine,
         location=eff_location,
-        api_token=api_token,
-        archive_key=archive_key,
+        api_token=init_api_token,
+        archive_key=init_archive_key,
         generate_keys=need_fresh_keys,
         force=force,
         interactive=interactive,
+        persist_archive_key=persist_archive_key,
         _keys_sink=keys_sink,
     )
     out["profile"] = profile_name
@@ -2337,31 +2553,72 @@ def op_profile_init(
     out["reusedCnbToken"] = reused_cnb_token
     out["reusedGithubToken"] = reused_github_token
 
+    if use_cnb_shared_secrets and cnb_secrets_target is not None:
+        out["secretsMode"] = "shared-file"
+        out["secretsRepo"] = cnb_secrets_target["secrets_repo"]
+        out["secretsFileName"] = cnb_secrets_target["secrets_filename"]
+        out["secretsFileUrl"] = cnb_secrets_target["secrets_file_url"]
+        out["sharedSecretsFile"] = str(shared_sec_file)
+        out["secretsSource"] = shared_keys_source
+        if shared_keys_found:
+            out["secretsSynced"] = True
+            out["needsSecretsPaste"] = False
+            out["secretsSnippet"] = ""
+            out.pop("secretYamlSnippet", None)
+            out["nextStep"] = (
+                f"Ready! Reused shared wildcard secrets ({cnb_secrets_target['secrets_file_url']}). "
+                f"Run `clouddive up --profile {profile_name}` to boot your isolated CNB desktop."
+            )
+        else:
+            out["secretsSynced"] = False
+            out["needsSecretsPaste"] = True
+            owner_part = out["repo"].rsplit("/", 1)[0].strip("/") if "/" in out["repo"] else ""
+            repo_leaf = out["repo"].rsplit("/", 1)[-1].strip("/")
+            wildcard_slug = f"{owner_part}/clouddive-*" if owner_part else "clouddive-*"
+            allow_entries = [wildcard_slug]
+            if out["repo"] and not repo_leaf.startswith("clouddive-"):
+                allow_entries.append(out["repo"])
+            allow_yaml = ", ".join(f'"{entry}"' for entry in allow_entries)
+            snippet = (
+                f"allow_slugs: [{allow_yaml}]\n"
+                f'CLOUDDIVE_API_TOKEN: "{keys_sink["api_token"]}"\n'
+                f'CLOUDDIVE_ARCHIVE_KEY: "{keys_sink["archive_key"]}"\n'
+            )
+            out["secretsSnippet"] = snippet
+            out["secretYamlSnippet"] = snippet
+            out["nextStep"] = (
+                f"One-time setup: paste the wildcard YAML into {cnb_secrets_target['secrets_file_url']} "
+                f"(keys saved to {shared_sec_file} with chmod 0600) and then run `clouddive up --profile {profile_name}`. "
+                "All future bots will auto-provision and boot with zero clicks."
+            )
+
     if provision_info is not None:
         out["repoCreated"] = provision_info["repoCreated"]
         out["bootstrapFileWritten"] = provision_info["bootstrapFileWritten"]
         out["bootstrapFile"] = provision_info["bootstrapFile"]
         out["image"] = provision_info["image"]
         if final_backend == "cnb":
-            out["secretsRepo"] = provision_info["secretsRepo"]
-            out["secretsFileName"] = provision_info["secretsFileName"]
-            out["secretsFileUrl"] = provision_info["secretsFileUrl"]
-            out["secretsSynced"] = False
-            out["needsSecretsPaste"] = True
-            if keys_sink.get("api_token") and keys_sink.get("archive_key"):
-                snippet = (
-                    f'allow_slugs: ["{out["repo"]}"]\n'
-                    f'CLOUDDIVE_API_TOKEN: "{keys_sink["api_token"]}"\n'
-                    f'CLOUDDIVE_ARCHIVE_KEY: "{keys_sink["archive_key"]}"\n'
+            if not use_cnb_shared_secrets:
+                out["secretsMode"] = "per-bot"
+                out["secretsRepo"] = provision_info["secretsRepo"]
+                out["secretsFileName"] = provision_info["secretsFileName"]
+                out["secretsFileUrl"] = provision_info["secretsFileUrl"]
+                out["secretsSynced"] = False
+                out["needsSecretsPaste"] = True
+                if keys_sink.get("api_token") and keys_sink.get("archive_key"):
+                    snippet = (
+                        f'allow_slugs: ["{out["repo"]}"]\n'
+                        f'CLOUDDIVE_API_TOKEN: "{keys_sink["api_token"]}"\n'
+                        f'CLOUDDIVE_ARCHIVE_KEY: "{keys_sink["archive_key"]}"\n'
+                    )
+                    out["secretsSnippet"] = snippet
+                    out["secretYamlSnippet"] = snippet
+                else:
+                    out["secretsSnippet"] = out.get("secretYamlSnippet", "")
+                out["nextStep"] = (
+                    f"CNB secret repositories do not allow API writes. Paste the 3-line YAML into "
+                    f"{provision_info['secretsFileUrl']} and then run `clouddive up --profile {profile_name}`."
                 )
-                out["secretsSnippet"] = snippet
-                out["secretYamlSnippet"] = snippet
-            else:
-                out["secretsSnippet"] = out.get("secretYamlSnippet", "")
-            out["nextStep"] = (
-                f"CNB secret repositories do not allow API writes. Paste the 3-line YAML into "
-                f"{provision_info['secretsFileUrl']} and then run `clouddive up --profile {profile_name}`."
-            )
         else:
             out["secretsSettingsUrl"] = provision_info["secretsSettingsUrl"]
             if keys_sink.get("api_token") and keys_sink.get("archive_key"):
@@ -2450,8 +2707,13 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
             "bootstrapFileWritten": bool(prov.get("bootstrapFileWritten")),
             "bootstrapFile": prov.get("bootstrapFile", ""),
             "secretsSynced": bool(prov.get("secretsSynced")),
+            "needsSecretsPaste": bool(prov.get("needsSecretsPaste")),
         }
-        if prov.get("backend") == "github" and prov.get("secretsSynced") is True:
+        if prov.get("secretsMode"):
+            provision_summary["secretsMode"] = prov["secretsMode"]
+        if prov.get("secretsFileUrl"):
+            provision_summary["secretsFileUrl"] = prov["secretsFileUrl"]
+        if prov.get("secretsSynced") is True and not prov.get("needsSecretsPaste"):
             cfg = load_config(
                 env=cfg.get("_env"),
                 repo_override=cfg.get("_repo_override") or None,
@@ -2459,6 +2721,12 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
                 profile_override=pname,
                 mode_override=cfg.get("_mode_override") or None,
             )
+            if (
+                prov.get("backend") == "cnb"
+                and prov.get("bootstrapFileWritten")
+                and "127.0.0.1" not in str(cfg.get("CLOUDDIVE_API_ENDPOINT", ""))
+            ):
+                time.sleep(2.0)
         else:
             details = {
                 "autoProvisioned": True,
@@ -2475,15 +2743,28 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
                 "secretsSnippet": prov.get("secretsSnippet", ""),
                 "nextCommand": f"clouddive up --profile {pname}",
             }
+            if prov.get("secretsMode"):
+                details["secretsMode"] = prov["secretsMode"]
+            if prov.get("sharedSecretsFile"):
+                details["sharedSecretsFile"] = prov["sharedSecretsFile"]
             if prov.get("secretsSyncNote"):
                 details["secretsSyncNote"] = prov["secretsSyncNote"]
             if prov.get("backend") == "cnb":
-                msg = (
-                    f"Auto-provisioned private CNB repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.cnb.yml')}' "
-                    f"for isolated profile '{pname}', but CNB secret repositories forbid API writes. "
-                    f"Paste the 3-line YAML into {prov.get('secretsFileUrl', '')} and then run "
-                    f"`clouddive up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
-                )
+                if prov.get("secretsMode") == "shared-file":
+                    msg = (
+                        f"Auto-provisioned private CNB repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.cnb.yml')}' "
+                        f"for isolated profile '{pname}', and generated new shared wildcard keys at {prov.get('sharedSecretsFile', '')} (0600). "
+                        f"One-time setup: paste the wildcard YAML into {prov.get('secretsFileUrl', '')} and then run "
+                        f"`clouddive up --profile {pname}` (all future bots will boot with zero clicks):\n\n"
+                        f"{prov.get('secretsSnippet', '').rstrip()}"
+                    )
+                else:
+                    msg = (
+                        f"Auto-provisioned private CNB repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.cnb.yml')}' "
+                        f"for isolated profile '{pname}', but CNB secret repositories forbid API writes. "
+                        f"Paste the 3-line YAML into {prov.get('secretsFileUrl', '')} and then run "
+                        f"`clouddive up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
+                    )
             else:
                 msg = (
                     f"Auto-provisioned private GitHub repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.devcontainer/devcontainer.json')}' "
@@ -3837,7 +4118,11 @@ def cmd_up(cfg, args):
         print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({'new workspace' if out['startedNew'] else 'reused running workspace'})")
         print(f"  Mode:       {out.get('botMode', DEFAULT_BOT_MODE)} (profile={out.get('profile', 'default')})")
         if out.get("autoProvisioned"):
-            print("  Auto-Prov:  provisioned isolated private repo & synced secrets")
+            prov_res = out.get("provisionResult") or {}
+            if prov_res.get("secretsMode") == "shared-file":
+                print("  Auto-Prov:  provisioned isolated private repo (CNB shared wildcard secrets)")
+            else:
+                print("  Auto-Prov:  provisioned isolated private repo & synced secrets")
         print(f"  Repo:       {out['repo']}")
         print(f"  SN:         {out['sn']}")
         if out.get("machine"):
@@ -4320,6 +4605,8 @@ def cmd_profile_status(cfg, args):
     print(f"Auto-Create:     {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
     if out.get("secretsRepo"):
         print(f"Secrets Repo:    {out['secretsRepo']}")
+    if out.get("secretsFile"):
+        print(f"Secrets File:    {out['secretsFile']}")
     req_note = f" (requested={out['requestedProfile']})" if out.get("requestedProfile") else ""
     print(f"Active Profile:  {out['profile']}{req_note}")
     print(f"Active Config:   {out['configDir']}{' [CLOUDDIVE_CONFIG_DIR]' if out.get('explicitConfigDir') else ''}")
@@ -4339,19 +4626,23 @@ def cmd_profile_mode(cfg, args):
         args.target_mode,
         auto_create=getattr(args, "auto_create", None),
         secrets_repo=getattr(args, "secrets_repo", None),
+        secrets_file=getattr(args, "secrets_file", None),
+        clear_secrets_file=bool(getattr(args, "no_secrets_file", False)),
     )
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
     print(f"CloudDive bot mode updated: {out['previousMode']} -> {out['botMode']}")
-    print(f"  Auto-Create: {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
+    print(f"  Auto-Create:  {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
     if out.get("secretsRepo"):
         print(f"  Secrets Repo: {out['secretsRepo']}")
-    print(f"  Config file: {out['configFile']}")
+    if out.get("secretsFile"):
+        print(f"  Secrets File: {out['secretsFile']}")
+    print(f"  Config file:  {out['configFile']}")
     if out["botMode"] == "shared":
-        print("  Routing:     All bots share the default cloud desktop (~/.config/clouddive/).")
+        print("  Routing:      All bots share the default cloud desktop (~/.config/clouddive/).")
     else:
-        print("  Routing:     Each bot with --profile / CLOUDDIVE_PROFILE uses ~/.config/clouddive/profiles/<name>/.")
+        print("  Routing:      Each bot with --profile / CLOUDDIVE_PROFILE uses ~/.config/clouddive/profiles/<name>/.")
 
 
 def cmd_profile_list(cfg, args):
@@ -4395,6 +4686,7 @@ def cmd_profile_init(cfg, args):
         interactive=interactive,
         create_repo=create_repo,
         secrets_repo=getattr(args, "secrets_repo", None),
+        secrets_file=getattr(args, "secrets_file", None),
         image=getattr(args, "image", None),
     )
     if args.json:
@@ -4410,6 +4702,8 @@ def cmd_profile_init(cfg, args):
         print(f"  Bootstrap:    {bf} ({'written' if out['bootstrapFileWritten'] else 'already existed, untouched'})")
     if out.get("image"):
         print(f"  Image:        {out['image']}")
+    if out.get("secretsMode"):
+        print(f"  Secrets Mode: {out['secretsMode']}")
     if out.get("reusedCnbToken"):
         print("  CNB Token:    reused from default profile (~/.config/clouddive/secrets.env)")
     if out.get("reusedGithubToken"):
@@ -4418,6 +4712,9 @@ def cmd_profile_init(cfg, args):
     print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
     if out.get("backend") == "github" and out.get("secretsSynced"):
         print("\nCodespaces Secrets synced automatically via `gh` CLI (CLOUDDIVE_API_TOKEN & CLOUDDIVE_ARCHIVE_KEY).")
+        print(f"Ready to boot: clouddive up --profile {out['profile']}")
+    elif out.get("backend") == "cnb" and out.get("secretsMode") == "shared-file" and out.get("secretsSynced"):
+        print(f"\nCNB shared wildcard secrets reused ({out.get('secretsFileUrl', '')}); zero web paste needed.")
         print(f"Ready to boot: clouddive up --profile {out['profile']}")
     elif out.get("githubSecretsSnippet"):
         target_hint = out.get("secretsSettingsUrl") or "GitHub -> Repo Settings -> Secrets and variables -> Codespaces"
@@ -4428,7 +4725,10 @@ def cmd_profile_init(cfg, args):
     elif out.get("secretsSnippet") or out.get("secretYamlSnippet"):
         snippet = out.get("secretsSnippet") or out.get("secretYamlSnippet")
         target_hint = out.get("secretsFileUrl") or f"<org>/secrets/-/blob/main/clouddive-{out['profile']}.yml"
-        print(f"\nPaste these 3 lines into your CNB Secret Repository ({target_hint}):")
+        if out.get("secretsMode") == "shared-file":
+            print(f"\nOne-time setup: paste this wildcard YAML into your CNB Secret Repository ({target_hint}):")
+        else:
+            print(f"\nPaste these 3 lines into your CNB Secret Repository ({target_hint}):")
         print("---")
         print(snippet.rstrip())
         print("---")
@@ -4531,6 +4831,20 @@ def build_parser():
         default=None,
         help="Persist default CNB secrets repository slug (e.g. <owner>/secrets) as CLOUDDIVE_SECRETS_REPO",
     )
+    sf_group = p_pr_md.add_mutually_exclusive_group()
+    sf_group.add_argument(
+        "--secrets-file",
+        dest="secrets_file",
+        default=None,
+        help="Persist shared CNB wildcard secrets file (filename like clouddive-bots.yml or full https://cnb.cool/... URL) as CLOUDDIVE_SECRETS_FILE",
+    )
+    sf_group.add_argument(
+        "--no-secrets-file",
+        dest="no_secrets_file",
+        action="store_true",
+        default=False,
+        help="Clear CLOUDDIVE_SECRETS_FILE from root config.env (revert to per-bot CNB secrets files)",
+    )
     p_pr_md.add_argument("--json", action="store_true")
     p_pr_md.set_defaults(func=cmd_profile_mode)
 
@@ -4545,6 +4859,7 @@ def build_parser():
     p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile (auto-derived as <owner>/clouddive-<name> with --create-repo)")
     p_pr_in.add_argument("--create-repo", dest="create_repo", action="store_true", help="Automatically verify/create a remote PRIVATE repo, push bootstrap config (.cnb.yml / .devcontainer/devcontainer.json), and sync GitHub Codespaces secrets via `gh` when available")
     p_pr_in.add_argument("--secrets-repo", dest="secrets_repo", default=None, help="CNB secrets repository slug (e.g. <owner>/secrets; overrides CLOUDDIVE_SECRETS_REPO and default <owner>/secrets)")
+    p_pr_in.add_argument("--secrets-file", dest="secrets_file", default=None, help="CNB shared wildcard secrets file (filename like clouddive-bots.yml or full https:// URL; overrides CLOUDDIVE_SECRETS_FILE)")
     p_pr_in.add_argument("--image", default=None, help="Override base Docker image written into .cnb.yml or .devcontainer/devcontainer.json")
     p_pr_in.add_argument("--port", default=None)
     p_pr_in.add_argument("--state-tag", default=None)

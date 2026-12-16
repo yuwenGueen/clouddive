@@ -1,6 +1,6 @@
 ---
 name: clouddive
-description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多 Bot 共用/独立隔离一键开关与私有仓自动创建（`clouddive profile mode shared|isolated [--auto-create]` + `profile init <name> --create-repo` + `--profile <name>` / `CLOUDDIVE_PROFILE`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
+description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多 Bot 共用/独立隔离一键开关与私有仓自动创建（`clouddive profile mode shared|isolated [--auto-create] [--secrets-file clouddive-bots.yml]` + `profile init <name> --create-repo` + `--profile <name>` / `CLOUDDIVE_PROFILE`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
 ---
 
 # CloudDive — 支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面
@@ -34,21 +34,23 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
   - 路由优先级：显式 `CLOUDDIVE_CONFIG_DIR` 始终优先（100% 向后兼容）> 有效模式（`--mode` > `CLOUDDIVE_BOT_MODE` > 根 `config.env` > 默认 `shared`）。
   - **`shared` 模式（默认，多 Bot 共用）**：执行 `clouddive profile mode shared` 后，无论各个 Bot 是否传了 `--profile <bot>` / `CLOUDDIVE_PROFILE=<bot>`，统一路由到 `~/.config/clouddive/` 共用同一台云桌面。
   - **`isolated` 模式（各 Bot 各用各的）**：执行 `clouddive profile mode isolated` 后，带 `--profile <bot>` 的 Bot 路由到 `~/.config/clouddive/profiles/<bot>/`；**若该 profile 未初始化，默认（`CLOUDDIVE_AUTO_CREATE_REPO=false`）直接报错并拒绝静默串台到默认云主机**，请引导用户运行 `clouddive profile init <bot> --create-repo`、开启 `clouddive profile mode isolated --auto-create` 或切回 `clouddive profile mode shared`。
-  - **自动建私有仓（`--create-repo` / `CLOUDDIVE_AUTO_CREATE_REPO=true`）**：
-    - `clouddive profile init <bot> --create-repo`（可省略 `--repo`，自动从根 `CLOUDDIVE_REPO` 提取 `<owner>` 推导 `<owner>/clouddive-<slug>`；可选 `--secrets-repo <owner>/secrets`、`--image <url>`）：写入前**强制校验目标仓可见性**，若已存在且为公开/非私有仓（CNB `visibility_level != Private` 或 GitHub `private !== true`），立即 `SECURITY REFUSAL` 拒写。
+  - **自动建私有仓（`--create-repo` / `CLOUDDIVE_AUTO_CREATE_REPO=true`）与 CNB 通配符共享密钥**：
+    - `clouddive profile init <bot> --create-repo`（可省略 `--repo`，自动从根 `CLOUDDIVE_REPO` 提取 `<owner>` 推导 `<owner>/clouddive-<slug>`；可选 `--secrets-repo <owner>/secrets`、`--secrets-file <file_or_url>`、`--image <url>`）：写入前**强制校验目标仓可见性**，若已存在且为公开/非私有仓（CNB `visibility_level != Private` 或 GitHub `private !== true`），立即 `SECURITY REFUSAL` 拒写。
     - **GitHub 后端（100% 全自动）**：自动建私有仓 + 幂等写 `.devcontainer/devcontainer.json` + 若 `gh` 可用则经 stdin 自动注入 Codespaces Secrets（`secretsSynced: true`）；开启 `--auto-create` 后首次 `clouddive up`（CLI/MCP）直接建仓并开机。
-    - **CNB 后端（自动建仓与 `.cnb.yml`）**：自动建私有仓 + 通过用完即删的 `0700` `GIT_ASKPASS` 幂等推送 `.cnb.yml`；因 CNB 密钥仓 API 禁写，返回 `needsSecretsPaste: true`、`secretsFileUrl` 与 3 行 YAML，用户粘贴后重跑 `clouddive up --profile <bot>` 即可开机。
+    - **CNB 后端共享通配符密钥模式（100% 零网页全自动）**：在 CNB 密钥仓一次性创建 `clouddive-bots.yml`（含 `allow_slugs: ["<org>/clouddive-*"]`，天然安全排除 `<org>/clouddive` 公开仓）并在 `~/.config/clouddive/shared-secrets.env`（`0600`）放入成对密钥后，运行 `clouddive profile mode isolated --auto-create --secrets-repo <org>/secrets --secrets-file clouddive-bots.yml`；新 Bot 建仓时 `.cnb.yml` 自动引用该共享文件、本机复用成对密钥写入 `profiles/<bot>/secrets.env`（`secretsMode: "shared-file"`, `needsSecretsPaste: false`, `secretsSynced: true`），CLI `clouddive up` / MCP `clouddive_up` **零点击无缝建仓并直接开机**！（未配 `shared-secrets.env` 时首次会自动生成保存并返回一次性通配符粘贴指引。）
+    - **CNB 后端按 Bot 独立密钥模式（未配 `CLOUDDIVE_SECRETS_FILE`）**：自动建私有仓 + 通过用完即删的 `0700` `GIT_ASKPASS` 幂等推送 `.cnb.yml`；因 CNB 密钥仓 API 禁写，返回 `needsSecretsPaste: true`、`secretsFileUrl` 与 3 行 YAML，用户粘贴后重跑 `clouddive up --profile <bot>` 即可开机。
   - 常用命令：
     ```bash
     clouddive profile status --json
     clouddive profile list --json
     clouddive profile mode shared
-    clouddive profile mode isolated --auto-create [--secrets-repo <org>/secrets]
+    clouddive profile mode isolated --auto-create [--secrets-repo <org>/secrets] [--secrets-file clouddive-bots.yml]
+    clouddive profile mode isolated --no-secrets-file
     clouddive profile mode isolated --no-auto-create
-    clouddive profile init <bot> --create-repo [--image <url>] [--secrets-repo <org>/secrets]
+    clouddive profile init <bot> --create-repo [--image <url>] [--secrets-repo <org>/secrets] [--secrets-file clouddive-bots.yml]
     clouddive profile delete <bot>
     ```
-  - `clouddive profile status --json` 输出 `autoCreateRepo` 与 `secretsRepo`；`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均返回 `"botMode"` 与 `"profile"` 字段，便于确认当前命中的云桌面。
+  - `clouddive profile status --json` 输出 `autoCreateRepo`、`secretsRepo` 与 `secretsFile`（仅文件名/URL，严禁输出密钥值）；`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均返回 `"botMode"` 与 `"profile"` 字段，便于确认当前命中的云桌面。
 
 ## 标准工作流
 
