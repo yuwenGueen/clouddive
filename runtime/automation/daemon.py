@@ -255,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     daemon = AutomationDaemon(
         args.socket,
         control_sock_path=args.control_socket,
-        browser_engine=BrowserEngine(cdp_url=args.cdp_url, run_dir=run_dir),
+        browser_engine=BrowserEngine(cdp_url=args.cdp_url, run_dir=run_dir, display=args.display),
         desktop_engine=DesktopEngine(display=args.display, run_dir=run_dir),
     )
     asyncio.run(daemon.serve_forever())

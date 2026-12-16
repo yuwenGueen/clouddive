@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
+import { connect as netConnect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { Playback, Resampler, microphoneOptions } from "../runtime/live-audio.mjs";
 import { createLiveEngine, safeDiagnostic, validVisionFrame } from "../runtime/live-engine.mjs";
@@ -204,6 +206,189 @@ engine.shutdown();
   assert.equal(trs.length, 2);
   assert.equal(trs[0].handoff, true);
   assert.equal(trs[1].handoff, true);
+
+  // Explicit switch_tab / open / new_tab pins the browser tab for the rest of the turn,
+  // preventing observe_current: true injection on subsequent snapshot/click/fill/type/press calls.
+  const recorded = [];
+  let failSwitch = true;
+  const pinQueue = createLiveTasks({
+    current: () => true,
+    emit() {},
+    log() {},
+    async respond() {},
+    async executeTool(name, args) {
+      recorded.push({ name, action: args.action, observe_current: args.observe_current });
+      if (args.action === "switch_tab" && failSwitch) {
+        failSwitch = false;
+        return { exitCode: 1, result: { ok: false, error: "No open tab matched 'missing'." } };
+      }
+      return { exitCode: 0, result: { ok: true, action: args.action } };
+    },
+  });
+  await pinQueue.enqueue({ name: "browser", id: "p-0", args: { action: "snapshot" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-1", args: { action: "switch_tab", text: "missing" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-2", args: { action: "snapshot" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-3", args: { action: "switch_tab", text: "飞书" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-4", args: { action: "snapshot" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-5", args: { action: "click", ref: 3 } });
+  await pinQueue.enqueue({ name: "browser", id: "p-6", args: { action: "fill", ref: 4, value: "demo" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-7", args: { action: "type", ref: 4, value: "demo2" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-8", args: { action: "press", key: "Enter" } });
+  // Next turn resets pinnedBrowserTab -> observe_current: true restored.
+  pinQueue.begin("next user utterance");
+  await pinQueue.enqueue({ name: "browser", id: "p-9", args: { action: "snapshot" } });
+  // open and new_tab also pin the tab for the rest of the turn.
+  await pinQueue.enqueue({ name: "browser", id: "p-10", args: { action: "open", url: "https://demo.feishu.cn/next/messenger/" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-11", args: { action: "snapshot" } });
+  pinQueue.begin("third turn");
+  await pinQueue.enqueue({ name: "browser", id: "p-12", args: { action: "new_tab", url: "https://example.org" } });
+  await pinQueue.enqueue({ name: "browser", id: "p-13", args: { action: "click", ref: 1 } });
+
+  assert.deepEqual(recorded, [
+    { name: "browser", action: "snapshot", observe_current: true },
+    { name: "browser", action: "switch_tab", observe_current: undefined },
+    { name: "browser", action: "snapshot", observe_current: true },
+    { name: "browser", action: "switch_tab", observe_current: undefined },
+    { name: "browser", action: "snapshot", observe_current: undefined },
+    { name: "browser", action: "click", observe_current: undefined },
+    { name: "browser", action: "fill", observe_current: undefined },
+    { name: "browser", action: "type", observe_current: undefined },
+    { name: "browser", action: "press", observe_current: undefined },
+    { name: "browser", action: "snapshot", observe_current: true },
+    { name: "browser", action: "open", observe_current: undefined },
+    { name: "browser", action: "snapshot", observe_current: undefined },
+    { name: "browser", action: "new_tab", observe_current: undefined },
+    { name: "browser", action: "click", observe_current: undefined },
+  ]);
+}
+
+// CLOSE_WAIT prevention: socket `end` (TCP half-close) AND WS Ping/Pong heartbeat timeout
+// both cleanly tear down activeSessions, debug sessions, upstream WS, and server sockets.
+{
+  const upstreamClosed = [];
+  const makeEngine = (heartbeatIntervalMs = 25_000) => createLiveEngine({
+    env: { DASHSCOPE_API_KEY: "dummy" },
+    heartbeatIntervalMs,
+    wsConnector() {
+      const peer = Object.assign(new EventEmitter(), {
+        readyState: 1,
+        closed: false,
+        send() {},
+        close() {
+          this.closed = true;
+          this.readyState = 3;
+          upstreamClosed.push(peer);
+        },
+      });
+      return peer;
+    },
+    executeTool: async () => ({ exitCode: 0, result: { ok: true } }),
+  });
+
+  // 1. Real TCP half-close (client FIN without WS close frame) on Node HTTP upgrade socket
+  const tcpEngine = makeEngine(25_000);
+  const srv = createServer();
+  srv.on("upgrade", (req, sock, head) => tcpEngine.handleUpgrade(req, sock, head));
+  await new Promise(resolve => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address();
+  try {
+    const rawSock = netConnect({ host: "127.0.0.1", port });
+    await new Promise((resolve, reject) => {
+      rawSock.once("error", reject);
+      rawSock.once("connect", () => {
+        rawSock.write(
+          "GET /viewer/live?provider=qwen HTTP/1.1\r\n" +
+          `Host: 127.0.0.1:${port}\r\n` +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+          "Sec-WebSocket-Version: 13\r\n\r\n",
+        );
+      });
+      let hdr = "";
+      const onData = chunk => {
+        hdr += chunk.toString("latin1");
+        if (hdr.includes("\r\n\r\n")) {
+          rawSock.off("data", onData);
+          resolve();
+        }
+      };
+      rawSock.on("data", onData);
+    });
+    assert.equal(tcpEngine.activeCount(), 1);
+    assert.equal(tcpEngine.debugApi("status").sessions, 1);
+
+    // Client sends FIN (half-close only, no WS 0x08 Close frame) -> server MUST NOT linger in CLOSE_WAIT.
+    const fullyClosed = new Promise(resolve => rawSock.once("close", resolve));
+    rawSock.end();
+    await Promise.race([fullyClosed, delay(500)]);
+    await delay(20);
+    assert.equal(tcpEngine.activeCount(), 0);
+    assert.equal(tcpEngine.debugApi("status").sessions, 0);
+    assert.equal(upstreamClosed.length, 1);
+    assert.equal(tcpEngine.debugApi("on").ok, true);
+    rawSock.destroy();
+  } finally {
+    tcpEngine.shutdown();
+    await new Promise(resolve => srv.close(resolve));
+  }
+
+  // 2. Server-side WS Ping/Pong heartbeat: responsive client (0x0a Pong) stays alive, silent client is reaped.
+  upstreamClosed.length = 0;
+  const hbEngine = makeEngine(35);
+  const makeMockSocket = ({ autoPong = false } = {}) => {
+    const sock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      pingsReceived: 0,
+      setNoDelay() {},
+      destroy() {
+        this.destroyed = true;
+      },
+      write(chunk) {
+        if (!Buffer.isBuffer(chunk)) return;
+        const { frames } = decodeWsFrames(chunk);
+        for (const f of frames) {
+          if (f.opcode === 0x09) {
+            this.pingsReceived++;
+            if (autoPong && !this.destroyed) {
+              // Masked RFC 6455 Pong frame (opcode 0x0a, masked empty payload)
+              const maskedPong = Buffer.from([0x8a, 0x80, 0x12, 0x34, 0x56, 0x78]);
+              this.emit("data", maskedPong);
+            }
+          }
+        }
+      },
+    });
+    return sock;
+  };
+
+  const aliveSock = makeMockSocket({ autoPong: true });
+  const deadSock = makeMockSocket({ autoPong: false });
+  hbEngine.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "k1" } }, aliveSock);
+  hbEngine.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "k2" } }, deadSock);
+  assert.equal(hbEngine.activeCount(), 2);
+  assert.equal(hbEngine.debugApi("status").sessions, 2);
+  assert.equal(hbEngine.debugApi("on").ok, false); // blocked while 2 sessions exist
+
+  await delay(120);
+  // Silent socket missed Pong -> cleaned up automatically; responsive socket survived with Pong frames.
+  assert.ok(aliveSock.pingsReceived >= 2, `expected >=2 pings, got ${aliveSock.pingsReceived}`);
+  assert.equal(aliveSock.destroyed, false);
+  assert.ok(deadSock.pingsReceived >= 1);
+  assert.equal(deadSock.destroyed, true);
+  assert.equal(hbEngine.activeCount(), 1);
+  assert.equal(hbEngine.debugApi("status").sessions, 1);
+  assert.equal(upstreamClosed.length, 1);
+  assert.equal(hbEngine.debugApi("on").ok, true); // no longer blocked by stale zombie session!
+
+  // Emitting `end` on the remaining socket immediately cleans it up as well.
+  aliveSock.emit("end");
+  assert.equal(aliveSock.destroyed, true);
+  assert.equal(hbEngine.activeCount(), 0);
+  assert.equal(hbEngine.debugApi("status").sessions, 0);
+  assert.equal(upstreamClosed.length, 2);
+  hbEngine.shutdown();
 }
 
 // Mac Chrome microphone permission handling:

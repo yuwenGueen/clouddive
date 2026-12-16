@@ -3710,6 +3710,25 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertEqual(d_auto["voice"]["voice"], "tongtong")
         self.assertTrue(d_auto["voice"]["localKeyConfigured"])
 
+    def test_cli_browser_switch_tab_flags_and_observe_current(self):
+        captured = []
+        orig_op_browser = self.cli.op_browser
+        self.cli.op_browser = lambda cfg, payload, out_path=None: (captured.append(dict(payload)), {"exitCode": 0, "result": {"ok": True}})[1]
+        parser = self.cli.build_parser()
+        try:
+            for argv, expected in [
+                (["browser", "switch_tab", "--index", "5"], {"action": "switch_tab", "index": 5}),
+                (["browser", "switch_tab", "--text", "飞书"], {"action": "switch_tab", "text": "飞书"}),
+                (["browser", "switch_tab", "2"], {"action": "switch_tab", "index": 2}),
+                (["browser", "snapshot", "--observe-current"], {"action": "snapshot", "observe_current": True}),
+            ]:
+                args = parser.parse_args(argv)
+                with io.StringIO() as buf, unittest.mock.patch("sys.stdout", buf):
+                    self.cli.cmd_browser({}, args)
+                self.assertEqual(captured[-1], expected)
+        finally:
+            self.cli.op_browser = orig_op_browser
+
 
 if __name__ == "__main__":
     unittest.main()

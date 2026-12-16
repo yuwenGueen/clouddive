@@ -13,9 +13,11 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 try:
     from . import HandoffInterrupted
@@ -180,6 +182,164 @@ def _normalize_url(raw_url: str) -> str:
     return f"https://{url}"
 
 
+TAB_QUERY_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("飞书", "feishu", "lark", "larksuite", "larkoffice"),
+    ("抖音", "douyin"),
+    ("百度", "baidu"),
+    ("微信", "weixin", "wechat"),
+    ("小红书", "xiaohongshu"),
+    ("淘宝", "taobao"),
+    ("b站", "哔哩哔哩", "bilibili"),
+    ("知乎", "zhihu"),
+    ("微博", "weibo"),
+    ("钉钉", "dingtalk"),
+    ("企业微信", "wecom", "wxwork"),
+    ("谷歌", "google"),
+    ("油管", "youtube"),
+)
+
+APP_PAGE_PATH_RE = re.compile(
+    r"/(?:messenger|next|chat|im|docs|docx|wiki|sheets|base|drive|mail|calendar|"
+    r"workspace|app|dashboard|console|inbox|messages|meetings|minutes|video|explore|"
+    r"search|space|note|item)(?:/|$)",
+    re.I,
+)
+
+MARKETING_ROOT_PATHS = {
+    "",
+    "/",
+    "/index.html",
+    "/index.htm",
+    "/home",
+    "/home/",
+    "/zh-cn",
+    "/zh-cn/",
+    "/en",
+    "/en/",
+}
+
+MARKETING_STATIC_PATH_RE = re.compile(
+    r"^/(?:about|download|pricing|product|products|landing|solutions|customers|privacy|terms|contact)(?:/|$)",
+    re.I,
+)
+
+
+def _expand_tab_terms(term: str) -> list[tuple[str, bool]]:
+    q = str(term or "").strip().lower()
+    if not q:
+        return []
+    out: list[tuple[str, bool]] = [(q, True)]
+    seen = {q}
+    for group in TAB_QUERY_ALIAS_GROUPS:
+        if q in group:
+            for alias in group:
+                if alias not in seen:
+                    seen.add(alias)
+                    out.append((alias, False))
+    return out
+
+
+def _term_in_text(term: str, text: str, *, is_direct: bool) -> bool:
+    if not term or not text:
+        return False
+    if is_direct:
+        return term in text
+    if term.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) is not None
+    return term in text
+
+
+def _score_tab_match(query: str, url: str, title: str) -> int:
+    """Score how well an open browser tab matches a switch_tab text query."""
+    q = str(query or "").strip().lower()
+    if not q:
+        return 0
+
+    raw_url = str(url or "").strip()
+    url_low = raw_url.lower()
+    title_low = str(title or "").strip().lower()
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    host_labels = [lbl for lbl in host.split(".") if lbl]
+    path = (parsed.path or "").lower()
+    path_and_query = f"{path}?{parsed.query.lower()}" if parsed.query else path
+
+    def score_term(term_str: str) -> tuple[int, bool]:
+        best_host = 0
+        best_path = 0
+        best_title = 0
+        host_hit = False
+        for cand, is_direct in _expand_tab_terms(term_str):
+            cand_host = 0
+            if host:
+                if cand == host:
+                    cand_host = 130 if is_direct else 120
+                elif cand in host_labels:
+                    cand_host = 105 if is_direct else 100
+                elif _term_in_text(cand, host, is_direct=is_direct):
+                    cand_host = 70 if is_direct else 60
+            if cand_host > best_host:
+                best_host = cand_host
+                host_hit = True
+
+            cand_path = 0
+            if _term_in_text(cand, path_and_query, is_direct=is_direct):
+                cand_path = 45 if is_direct else 35
+            elif not host and _term_in_text(cand, url_low, is_direct=is_direct):
+                cand_path = 45 if is_direct else 35
+            if cand_path > best_path:
+                best_path = cand_path
+
+            cand_title = 0
+            if title_low:
+                if title_low == cand:
+                    cand_title = 55 if is_direct else 45
+                elif _term_in_text(cand, title_low, is_direct=is_direct):
+                    cand_title = 25 if is_direct else 20
+            if cand_title > best_title:
+                best_title = cand_title
+
+        total = best_host + (0 if host_hit else best_path) + best_title
+        return total, host_hit
+
+    base_score, host_hit = score_term(q)
+    tokens = [t for t in q.split() if t]
+    if len(tokens) > 1:
+        tok_total = 0
+        tok_host_hit = False
+        all_matched = True
+        for tok in tokens:
+            ts, th = score_term(tok)
+            if ts <= 0:
+                all_matched = False
+                break
+            tok_total += ts
+            tok_host_hit = tok_host_hit or th
+        if all_matched and tok_total > base_score:
+            base_score = tok_total
+            host_hit = host_hit or tok_host_hit
+
+    if base_score <= 0:
+        return 0
+
+    if host_hit:
+        if APP_PAGE_PATH_RE.search(path):
+            base_score += 45
+        elif path in MARKETING_ROOT_PATHS:
+            base_score -= 15
+            if host.startswith("www."):
+                base_score -= 10
+        elif MARKETING_STATIC_PATH_RE.search(path):
+            base_score -= 5
+        else:
+            base_score += 15
+
+        if len(host_labels) >= 3 and host_labels[0] not in ("www", "m"):
+            base_score += 15
+
+    return max(1, base_score)
+
+
 def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
     lines = [f"Page: {title or '(untitled)'} | {url}"]
     elems = data.get("elements") or []
@@ -220,12 +380,14 @@ class BrowserEngine:
         cdp_url: str | None = None,
         run_dir: str | Path | None = None,
         downloads_dir: str | Path | None = None,
+        display: str | None = None,
     ):
         self.cdp_url = cdp_url or os.environ.get("CLOUDDIVE_CDP_URL", "http://127.0.0.1:9222")
         self.run_dir = Path(run_dir or os.environ.get("CLOUDDIVE_RUN_DIR", "/tmp/clouddive-run"))
         self.downloads_dir = Path(
             downloads_dir or Path(os.environ.get("CLOUDDIVE_WORKSPACE", "/workspace")) / "downloads"
         )
+        self.display = display or os.environ.get("DISPLAY", ":99")
         self._playwright = None
         self._browser = None
         self._context = None
@@ -291,6 +453,89 @@ class BrowserEngine:
                 continue
         return pages
 
+    async def _probe_page_state(self, pg: Any) -> tuple[bool, bool]:
+        """Return (visible, focused) for a page without raising."""
+        try:
+            state = await asyncio.wait_for(
+                pg.evaluate(
+                    "() => ({ visible: document.visibilityState === 'visible', "
+                    "focused: document.visibilityState === 'visible' && document.hasFocus() })"
+                ),
+                timeout=1.5,
+            )
+            if isinstance(state, dict):
+                return bool(state.get("visible")), bool(state.get("focused"))
+        except Exception:
+            pass
+        return False, False
+
+    async def _get_x11_active_window_title(self) -> str:
+        """Best-effort query of the active X11 window title for multi-window disambiguation."""
+        env = dict(os.environ)
+        if self.display:
+            env["DISPLAY"] = self.display
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "xdotool",
+                "getactivewindow",
+                "getwindowname",
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            return ""
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            return ""
+        if (proc.returncode or 0) != 0:
+            return ""
+        return stdout.decode("utf-8", "replace").strip()
+
+    async def _match_page_by_window_title(self, pages: list[Any], win_title: str) -> Any | None:
+        raw_win = str(win_title or "").strip()
+        if not raw_win:
+            return None
+        clean_win = re.sub(
+            r"\s*[-–—]\s*(?:Google Chrome|Chromium)(?:\s*\([^)]*\))?\s*$",
+            "",
+            raw_win,
+            flags=re.I,
+        ).strip()
+        win_clean_low = clean_win.lower()
+        win_raw_low = raw_win.lower()
+        best_page = None
+        best_rank: tuple[int, int] = (0, 0)
+        for pg in pages:
+            try:
+                t = (await asyncio.wait_for(pg.title(), timeout=1.5) or "").strip()
+            except Exception:
+                t = ""
+            t_low = t.lower()
+            if not t_low:
+                continue
+            rank = (0, 0)
+            if win_clean_low and t_low == win_clean_low:
+                rank = (3, len(t_low))
+            elif win_clean_low and (t_low in win_clean_low or win_clean_low in t_low):
+                rank = (2, min(len(t_low), len(win_clean_low)))
+            elif t_low in win_raw_low:
+                rank = (1, len(t_low))
+            if rank > best_rank:
+                best_rank = rank
+                best_page = pg
+        return best_page
+
     async def _get_active_page(self, *, observe_current: bool = False):
         await self._ensure_connected()
         pages = self._valid_pages()
@@ -299,32 +544,43 @@ class BrowserEngine:
             self._active_page = pg
             return pg
 
+        current = self._active_page if self._active_page in pages else None
         if observe_current and len(pages) > 1:
-            for pg in reversed(pages):
-                try:
-                    focused = await asyncio.wait_for(
-                        pg.evaluate("() => document.visibilityState === 'visible' && document.hasFocus()"),
-                        timeout=1.5,
-                    )
-                    if focused:
-                        self._active_page = pg
-                        return pg
-                except Exception:
-                    continue
-            for pg in reversed(pages):
-                try:
-                    visible = await asyncio.wait_for(
-                        pg.evaluate("() => document.visibilityState === 'visible'"),
-                        timeout=1.5,
-                    )
-                    if visible:
-                        self._active_page = pg
-                        return pg
-                except Exception:
-                    continue
+            cur_visible = False
+            if current is not None:
+                cur_visible, cur_focused = await self._probe_page_state(current)
+                if cur_focused:
+                    return current
 
-        if self._active_page in pages:
-            return self._active_page
+            other_visible: list[Any] = []
+            for pg in reversed(pages):
+                if pg is current:
+                    continue
+                visible, focused = await self._probe_page_state(pg)
+                if focused:
+                    self._active_page = pg
+                    return pg
+                if visible:
+                    other_visible.append(pg)
+
+            # When no tab holds document focus (e.g. overlapping Chrome windows or non-browser X11 focus),
+            # preserve self._active_page as long as it is still visible instead of letting a higher-index
+            # background window tab hijack it.
+            if current is not None and cur_visible:
+                return current
+
+            if len(other_visible) == 1:
+                self._active_page = other_visible[0]
+                return other_visible[0]
+            if len(other_visible) > 1:
+                win_title = await self._get_x11_active_window_title()
+                matched = await self._match_page_by_window_title(other_visible, win_title)
+                chosen = matched or other_visible[0]
+                self._active_page = chosen
+                return chosen
+
+        if current is not None:
+            return current
         self._active_page = pages[-1]
         return self._active_page
 
@@ -499,7 +755,7 @@ class BrowserEngine:
         revision: int | None,
     ) -> dict[str, Any]:
         observe_current = bool(args.get("observe_current"))
-        page = await self._get_active_page(observe_current=observe_current)
+        page = await self._get_active_page(observe_current=observe_current and action not in ("switch_tab", "new_tab"))
 
         if action == "open":
             url = _normalize_url(args.get("url") or args.get("target") or "")
@@ -723,21 +979,22 @@ class BrowserEngine:
                 if target_idx < 0 or target_idx >= len(pages):
                     raise ValueError(f"Tab index {target_idx} out of range (0..{len(pages) - 1}).")
             else:
-                query = str(args.get("text") or args.get("url") or args.get("title") or "").strip().lower()
+                query = str(args.get("text") or args.get("url") or args.get("title") or "").strip()
                 if not query:
                     raise ValueError("switch_tab requires 'index' or 'text' substring.")
+                best_score = 0
                 for i, pg in enumerate(pages):
                     t_title = ""
                     try:
                         t_title = await asyncio.wait_for(pg.title(), timeout=1.5)
                     except Exception:
                         pass
-                    hay = f"{pg.url or ''} {t_title}".lower()
-                    if query in hay:
+                    score = _score_tab_match(query, pg.url or "", t_title)
+                    if score > best_score:
+                        best_score = score
                         target_idx = i
-                        break
                 if target_idx is None:
-                    raise ValueError(f"No open tab matched '{query}'.")
+                    raise ValueError(f"No open tab matched '{query.lower()}'.")
             self._active_page = pages[target_idx]
             page = self._active_page
             try:

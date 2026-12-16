@@ -19,7 +19,13 @@ RUNTIME_DIR = REPO_ROOT / "runtime"
 sys.path.insert(0, str(RUNTIME_DIR))
 
 from automation import HandoffInterrupted
-from automation.browser_engine import BrowserEngine, SNAPSHOT_COLLECTOR_JS, _format_snapshot_lines, _normalize_url
+from automation.browser_engine import (
+    BrowserEngine,
+    SNAPSHOT_COLLECTOR_JS,
+    _format_snapshot_lines,
+    _normalize_url,
+    _score_tab_match,
+)
 from automation.daemon import AutomationDaemon
 from automation.desktop_engine import (
     DesktopEngine,
@@ -436,6 +442,185 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             err_out = await engine.dispatch({"action": "type", "ref": 2})
             self.assertEqual(err_out["exitCode"], 1)
             self.assertIn("type requires a 'value' string.", err_out["result"]["error"])
+
+        asyncio.run(scenario())
+
+    def test_observe_current_multi_window_preserves_active_tab_and_respects_focus(self):
+        async def scenario():
+            class _MultiTabPage:
+                def __init__(self, url: str, title: str, *, visible: bool = False, focused: bool = False):
+                    self.url = url
+                    self._title = title
+                    self.visible = visible
+                    self.focused = focused
+                    self.front_calls = 0
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return self._title
+
+                async def bring_to_front(self):
+                    self.front_calls += 1
+
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        return {"visible": self.visible, "focused": self.visible and self.focused}
+                    return {
+                        "epoch": 1,
+                        "viewport": {"width": 1280, "height": 800},
+                        "scroll": {"x": 0, "y": 0},
+                        "elements": [],
+                        "excerpt": self._title,
+                    }
+
+            tab_hidden = _MultiTabPage("https://partner.example.com/", "Partner Portal", visible=False, focused=False)
+            tab_feishu = _MultiTabPage(
+                "https://demo.feishu.cn/next/messenger/",
+                "Messenger - Feishu",
+                visible=True,
+                focused=False,
+            )
+            tab_douyin = _MultiTabPage(
+                "https://www.douyin.com/",
+                "抖音-记录美好生活",
+                visible=True,
+                focused=False,
+            )
+
+            engine = BrowserEngine()
+
+            class _FakeContext:
+                pages = [tab_hidden, tab_feishu, tab_douyin]
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            engine._browser = _FakeBrowser()
+            engine._context = _FakeContext()
+            engine._active_page = tab_feishu
+
+            x11_title = {"value": ""}
+
+            async def _fake_x11_title():
+                return x11_title["value"]
+
+            engine._get_x11_active_window_title = _fake_x11_title  # type: ignore[method-assign]
+
+            # 1. Multi-window dual-visible with no document.hasFocus():
+            #    MUST keep self._active_page (tab_feishu), NOT be hijacked by higher-index tab_douyin!
+            picked = await engine._get_active_page(observe_current=True)
+            self.assertIs(picked, tab_feishu)
+            snap = await engine.dispatch({"action": "snapshot", "observe_current": True})
+            self.assertEqual(snap["exitCode"], 0)
+            self.assertEqual(snap["result"]["url"], "https://demo.feishu.cn/next/messenger/")
+            self.assertEqual(snap["result"]["activeIndex"], 1)
+
+            # 2. If self._active_page itself holds focus, prioritize self._active_page even if another tab also claims focus.
+            tab_feishu.focused = True
+            tab_douyin.focused = True
+            picked_self_focus = await engine._get_active_page(observe_current=True)
+            self.assertIs(picked_self_focus, tab_feishu)
+
+            # 3. If self._active_page is NOT focused and another tab explicitly has hasFocus() === true, switch to it.
+            tab_feishu.focused = False
+            tab_douyin.focused = True
+            picked_other_focus = await engine._get_active_page(observe_current=True)
+            self.assertIs(picked_other_focus, tab_douyin)
+
+            # 4. When self._active_page is hidden and multiple windows have visible tabs (no focus),
+            #    prefer the tab matching the active X11 window title; fallback to visible page if unmatched.
+            tab_douyin.focused = False
+            engine._active_page = tab_hidden
+            x11_title["value"] = "Messenger - Feishu - Google Chrome"
+            picked_x11 = await engine._get_active_page(observe_current=True)
+            self.assertIs(picked_x11, tab_feishu)
+
+            engine._active_page = tab_hidden
+            x11_title["value"] = "Terminal - /workspace"
+            picked_fallback = await engine._get_active_page(observe_current=True)
+            self.assertIs(picked_fallback, tab_douyin)
+
+        asyncio.run(scenario())
+
+    def test_switch_tab_weighted_semantic_and_alias_matching(self):
+        async def scenario():
+            class _TabPage:
+                def __init__(self, url: str, title: str):
+                    self.url = url
+                    self._title = title
+                    self.front_calls = 0
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return self._title
+
+                async def bring_to_front(self):
+                    self.front_calls += 1
+
+            tabs = [
+                _TabPage("https://partner.example.com/", "示例伙伴 — 飞书服务商"),
+                _TabPage("https://www.feishu.cn/", "飞书官网 - 先进企业协作与管理平台"),
+                _TabPage("https://www.douyin.com/", "抖音-记录美好生活"),
+                _TabPage("https://www.bilibili.com/video/BV1demo/", "示例视频_哔哩哔哩_bilibili"),
+                _TabPage("https://filehelper.weixin.qq.com/", "微信文件传输助手"),
+                _TabPage("https://demo.feishu.cn/next/messenger/", "Messenger - Feishu"),
+                _TabPage("https://www.xiaohongshu.com/explore", "发现 - 小红书"),
+                _TabPage("https://www.taobao.com/", "淘宝网"),
+                _TabPage("https://www.baidu.com/s?wd=demo", "demo_百度搜索"),
+                _TabPage("https://skylark.example.com/", "Clark Engineering Blog"),
+            ]
+
+            # Verify strict score ordering: in-app chat > official homepage > third-party title mention > unrelated
+            score_chat = _score_tab_match("飞书", tabs[5].url, tabs[5]._title)
+            score_home = _score_tab_match("飞书", tabs[1].url, tabs[1]._title)
+            score_third_party = _score_tab_match("飞书", tabs[0].url, tabs[0]._title)
+            score_false_lark = _score_tab_match("飞书", tabs[9].url, tabs[9]._title)
+            self.assertGreater(score_chat, score_home)
+            self.assertGreater(score_home, score_third_party)
+            self.assertGreater(score_third_party, 0)
+            self.assertEqual(score_false_lark, 0)
+
+            engine = BrowserEngine()
+
+            class _FakeContext:
+                pages = tabs
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            engine._browser = _FakeBrowser()
+            engine._context = _FakeContext()
+            engine._active_page = tabs[2]
+
+            for query, expected_idx in [
+                ("飞书", 5),
+                ("feishu", 5),
+                ("抖音", 2),
+                ("douyin", 2),
+                ("B站", 3),
+                ("哔哩哔哩", 3),
+                ("微信", 4),
+                ("wechat", 4),
+                ("小红书", 6),
+                ("淘宝", 7),
+                ("百度", 8),
+                ("partner.example.com", 0),
+            ]:
+                out = await engine.dispatch({"action": "switch_tab", "text": query})
+                self.assertEqual(out["exitCode"], 0, (query, out))
+                self.assertEqual(out["result"]["index"], expected_idx, (query, out["result"]))
+                self.assertIs(engine._active_page, tabs[expected_idx])
+
+            # Non-matching query still returns a clean error
+            miss = await engine.dispatch({"action": "switch_tab", "text": "不存在的标签页"})
+            self.assertEqual(miss["exitCode"], 1)
+            self.assertIn("No open tab matched", miss["result"]["error"])
 
         asyncio.run(scenario())
 

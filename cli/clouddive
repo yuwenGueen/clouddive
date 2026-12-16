@@ -6512,9 +6512,21 @@ def cmd_browser(cfg, args):
             if args.target:
                 payload["paths"] = [p.strip() for p in args.target.split(",") if p.strip()]
         elif action == "switch_tab":
-            payload["index"] = int(args.target or 0)
+            if args.index is not None:
+                payload["index"] = int(args.index)
+            elif args.target is not None:
+                if str(args.target).strip().lstrip("-").isdigit():
+                    payload["index"] = int(args.target)
+                else:
+                    payload["text"] = str(args.target)
+            elif args.text:
+                payload["text"] = args.text
+            else:
+                payload["index"] = 0
         elif action == "close_tab":
-            if args.target is not None:
+            if args.index is not None:
+                payload["index"] = int(args.index)
+            elif args.target is not None:
                 payload["index"] = int(args.target)
         elif action == "screenshot":
             if args.full_page:
@@ -6522,6 +6534,8 @@ def cmd_browser(cfg, args):
         elif action == "pdf":
             if args.target:
                 payload["path"] = args.target
+        if args.observe_current:
+            payload["observe_current"] = True
         if args.screenshot:
             payload["screenshot"] = True
 
@@ -7403,8 +7417,10 @@ def build_parser():
     p_br.add_argument("target", nargs="?", default=None)
     p_br.add_argument("--payload", default="{}")
     p_br.add_argument("--ref", type=int, default=None)
+    p_br.add_argument("--index", type=int, default=None)
     p_br.add_argument("--selector", default=None)
     p_br.add_argument("--text", default=None)
+    p_br.add_argument("--observe-current", dest="observe_current", action="store_true")
     p_br.add_argument("--x", type=float, default=None)
     p_br.add_argument("--y", type=float, default=None)
     p_br.add_argument("--double", action="store_true")

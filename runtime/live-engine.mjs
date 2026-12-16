@@ -45,6 +45,7 @@ export function createLiveEngine({
   wsConnector = connectUpstreamWebSocket,
   defaultVisionFps = 0.5,
   qwenAudioPrimerWindowMs = 4000,
+  heartbeatIntervalMs = 25_000,
   logPrefix = "[clouddive-live]",
 } = {}) {
   const activeSessions = new Set();
@@ -80,6 +81,8 @@ export function createLiveEngine({
     socket.setNoDelay(true);
 
     let closed = false;
+    let alive = true;
+    let heartbeatTimer = null;
     let upstream = null;
     let activeAdapter = null;
     let activeProviderId = null;
@@ -120,6 +123,13 @@ export function createLiveEngine({
       if (visionTimer) {
         clearInterval(visionTimer);
         visionTimer = null;
+      }
+    };
+
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
       }
     };
 
@@ -234,6 +244,7 @@ export function createLiveEngine({
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      stopHeartbeat();
       activeSessions.delete(sessionHandle);
       trace.close();
       closeUpstream();
@@ -533,8 +544,12 @@ export function createLiveEngine({
           cleanup();
           return;
         }
+        alive = true;
         if (f.opcode === 0x09) {
           try { socket.write(encodeWsFrame(0x0a, f.payload)); } catch { cleanup(); }
+          continue;
+        }
+        if (f.opcode === 0x0a) {
           continue;
         }
         if (f.opcode === 0x01) {
@@ -607,10 +622,35 @@ export function createLiveEngine({
     };
 
     processClientFrames();
+    if (closed || socket.destroyed || socket.readableEnded) {
+      cleanup();
+      return;
+    }
+    const hbMs = Number(heartbeatIntervalMs);
+    if (Number.isFinite(hbMs) && hbMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        if (closed || socket.destroyed) {
+          stopHeartbeat();
+          return;
+        }
+        if (!alive) {
+          cleanup();
+          return;
+        }
+        alive = false;
+        try {
+          socket.write(encodeWsFrame(0x09, Buffer.alloc(0)));
+        } catch {
+          cleanup();
+        }
+      }, hbMs);
+      heartbeatTimer.unref?.();
+    }
     socket.on("data", (chunk) => {
       rxBuf = rxBuf.length ? Buffer.concat([rxBuf, chunk]) : chunk;
       processClientFrames();
     });
+    socket.on("end", cleanup);
     socket.on("close", cleanup);
     socket.on("error", cleanup);
   }

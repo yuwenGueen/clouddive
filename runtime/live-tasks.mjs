@@ -33,7 +33,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
   const seen = new Set();
   let turn;
   function begin(text = "") {
-    turn = { text, pending: 0, actions: [], handoff: false, ended: false };
+    turn = { text, pending: 0, actions: [], handoff: false, ended: false, pinnedBrowserTab: false };
     state("idle", "");
   }
   function state(status, message) {
@@ -72,7 +72,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
         } else {
           emit({ type: "tool_call", id: ev.id, name, args });
           state("running", "正在执行 " + name + " · " + (args.action || args.type || "command"));
-          if (name === "browser" && !["open", "new_tab", "switch_tab"].includes(args.action)) {
+          if (name === "browser" && !["open", "new_tab", "switch_tab"].includes(args.action) && !task.pinnedBrowserTab) {
             args = { ...args, observe_current: true };
           }
           output = receipt(await executeTool(name, args));
@@ -92,8 +92,12 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
       finishTrace?.(output, { name, action, stale: !valid(), retried });
       log({ name, action, ms, ok: output.ok, handoff: Boolean(output.handoff) });
       if (!valid()) return;
-      if (output.ok) task.actions.push({ name, action });
-      else if (output.handoff) task.handoff = true;
+      if (output.ok) {
+        task.actions.push({ name, action });
+        if (name === "browser" && ["open", "new_tab", "switch_tab"].includes(action)) {
+          task.pinnedBrowserTab = true;
+        }
+      } else if (output.handoff) task.handoff = true;
       emit({ type: "tool_result", id: ev.id, name, action, ms, ok: output.ok,
         handoff: Boolean(output.handoff), error: output.error, url: output.url });
       state(output.ok ? "done" : "failed", output.handoff ? "人工接管中，请点击 Return to Agent" :
