@@ -14,6 +14,7 @@ Covers:
 
 from __future__ import annotations
 
+import base64
 import http.server
 import importlib.machinery
 import importlib.util
@@ -600,6 +601,488 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
         self.assertIn("packages: write", wf_text)
         # Must not hardcode any personal owner inside GHCR workflow
         self.assertNotIn("yuwengueen", wf_text.lower())
+
+    def _make_fake_gh_cli(self, bin_dir: Path, log_file: Path, *, fail_secret: bool = False):
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        gh_path = bin_dir / "gh"
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"log_path = {str(log_file)!r}\n"
+            "argv = sys.argv[1:]\n"
+            "stdin_data = ''\n"
+            "if len(argv) >= 2 and argv[0] == 'secret' and argv[1] == 'set':\n"
+            "    stdin_data = sys.stdin.read()\n"
+            "with open(log_path, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': argv, 'stdin': stdin_data, 'has_token': bool(os.environ.get('GH_TOKEN'))}) + '\\n')\n"
+            "if len(argv) >= 2 and argv[0] == 'auth' and argv[1] == 'token':\n"
+            "    print('ghp_from_fake_gh_cli')\n"
+            "    sys.exit(0)\n"
+            "if len(argv) >= 2 and argv[0] == 'codespace' and argv[1] == 'ports':\n"
+            "    sys.exit(0)\n"
+            f"if {bool(fail_secret)!r} and len(argv) >= 2 and argv[0] == 'secret':\n"
+            "    sys.stderr.write('simulated missing codespace secrets scope\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.exit(0)\n"
+        )
+        gh_path.write_text(script, encoding="utf-8")
+        os.chmod(gh_path, 0o755)
+        return gh_path
+
+    def test_github_profile_init_create_repo_personal_org_security_idempotency_and_gh_secrets(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-gh-prov"
+        fake_bin = Path(self.tmp.name) / "fake-gh-bin"
+        gh_log = Path(self.tmp.name) / "gh-calls.jsonl"
+        self._make_fake_gh_cli(fake_bin, gh_log)
+
+        gh_state = {
+            "repos": {
+                "alicedev/clouddive-pub": {"full_name": "alicedev/clouddive-pub", "private": False, "visibility": "public", "default_branch": "main"},
+                "alicedev/clouddive-nullpriv": {"full_name": "alicedev/clouddive-nullpriv", "visibility": "internal", "default_branch": "main"},
+            },
+            "files": {},
+            "create_calls": [],
+            "put_calls": [],
+        }
+
+        class MockGitHubProvisionHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self):
+                if self.headers.get("Authorization") != "Bearer ghp_root_mock_secret":
+                    self._send(401, {"message": "Bad credentials"})
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/user":
+                    self._send(200, {"login": "AliceDev"})
+                    return
+                if path_only.startswith("/repos/") and "/contents/" in path_only:
+                    rest = path_only[len("/repos/"):]
+                    repo_part, file_path = rest.split("/contents/", 1)
+                    key = f"{repo_part.lower()}:{file_path}"
+                    if key in gh_state["files"]:
+                        self._send(200, {"name": Path(file_path).name, "path": file_path, "type": "file"})
+                        return
+                    self._send(404, {"message": "Not Found"})
+                    return
+                if path_only.startswith("/repos/"):
+                    slug = path_only[len("/repos/"):].lower()
+                    if slug in gh_state["repos"]:
+                        self._send(200, gh_state["repos"][slug])
+                        return
+                    self._send(404, {"message": "Not Found"})
+                    return
+                self._send(404, {"message": f"Unhandled GET {self.path}"})
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path == "/user/repos":
+                    rname = body["name"]
+                    slug = f"alicedev/{rname}".lower()
+                    gh_state["create_calls"].append({"endpoint": "/user/repos", "body": body})
+                    rec = {"full_name": f"AliceDev/{rname}", "private": bool(body.get("private")), "default_branch": "main"}
+                    gh_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                if self.path.startswith("/orgs/") and self.path.endswith("/repos"):
+                    org = self.path[len("/orgs/"):-len("/repos")]
+                    rname = body["name"]
+                    slug = f"{org}/{rname}".lower()
+                    gh_state["create_calls"].append({"endpoint": self.path, "body": body})
+                    rec = {"full_name": f"{org}/{rname}", "private": bool(body.get("private")), "default_branch": "main"}
+                    gh_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": f"Unhandled POST {self.path}"})
+
+            def do_PUT(self):
+                if not self._check_auth():
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.startswith("/repos/") and "/contents/" in self.path:
+                    rest = self.path[len("/repos/"):]
+                    repo_part, file_path = rest.split("/contents/", 1)
+                    key = f"{repo_part.lower()}:{file_path}"
+                    decoded = base64.b64decode(body["content"]).decode("utf-8")
+                    gh_state["files"][key] = decoded
+                    gh_state["put_calls"].append({"repo": repo_part, "path": file_path, "branch": body.get("branch"), "content": decoded})
+                    self._send(201, {"content": {"path": file_path}})
+                    return
+                self._send(404, {"message": f"Unhandled PUT {self.path}"})
+
+        gh_srv, gh_base = start_mock_server(MockGitHubProvisionHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            root_api_tok = "r" * 64
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=github\nCLOUDDIVE_REPO=alicedev/main-desk\nCLOUDDIVE_GITHUB_API_ENDPOINT={gh_base}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                f"GITHUB_TOKEN=ghp_root_mock_secret\nCLOUDDIVE_API_TOKEN={root_api_tok}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+
+            base_env = {
+                **os.environ,
+                "CLOUDDIVE_HOME": str(home_dir),
+                "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            }
+            for k in ("CLOUDDIVE_CONFIG_DIR", "CLOUDDIVE_CONFIG_FILE", "CLOUDDIVE_SECRETS_FILE", "CLOUDDIVE_BOT_MODE", "CLOUDDIVE_PROFILE", "CLOUDDIVE_DISABLE_GH_CLI", "GITHUB_TOKEN", "GH_TOKEN"):
+                base_env.pop(k, None)
+
+            # 1. Personal account: auto-derive alicedev/clouddive-coder-1, POST /user/repos, PUT devcontainer, gh secret set via stdin
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "Coder_1",
+                    "--create-repo",
+                    "--image", "ghcr.io/alicedev/clouddive:custom",
+                    "--json",
+                ],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o1 = json.loads(p1.stdout)
+            self.assertTrue(o1["ok"])
+            self.assertEqual(o1["backend"], "github")
+            self.assertEqual(o1["repo"], "alicedev/clouddive-coder-1")
+            self.assertTrue(o1["repoCreated"])
+            self.assertTrue(o1["bootstrapFileWritten"])
+            self.assertTrue(o1["secretsSynced"])
+            self.assertFalse(o1["needsSecretsPaste"])
+            self.assertEqual(gh_state["create_calls"][0]["endpoint"], "/user/repos")
+            self.assertIs(gh_state["create_calls"][0]["body"]["private"], True)
+            self.assertIs(gh_state["create_calls"][0]["body"]["auto_init"], True)
+            dc_obj = json.loads(gh_state["files"]["alicedev/clouddive-coder-1:.devcontainer/devcontainer.json"])
+            self.assertEqual(dc_obj["image"], "ghcr.io/alicedev/clouddive:custom")
+            self.assertEqual(dc_obj["containerEnv"]["CLOUDDIVE_BACKEND"], "github")
+
+            # Verify gh secret set received secrets strictly via stdin, NEVER via argv
+            gh_calls = [json.loads(line) for line in gh_log.read_text("utf-8").splitlines() if line.strip()]
+            secret_calls = [c for c in gh_calls if c["argv"][:2] == ["secret", "set"]]
+            self.assertEqual(len(secret_calls), 2)
+            self.assertEqual(secret_calls[0]["argv"], ["secret", "set", "CLOUDDIVE_API_TOKEN", "--app", "codespaces", "-R", "alicedev/clouddive-coder-1"])
+            self.assertEqual(secret_calls[1]["argv"], ["secret", "set", "CLOUDDIVE_ARCHIVE_KEY", "--app", "codespaces", "-R", "alicedev/clouddive-coder-1"])
+            coder_sec = self.cli.parse_env_file(home_dir / "profiles" / "Coder_1" / "secrets.env")
+            self.assertEqual(secret_calls[0]["stdin"], coder_sec["CLOUDDIVE_API_TOKEN"])
+            self.assertNotEqual(coder_sec["CLOUDDIVE_API_TOKEN"], root_api_tok)
+            self.assertGreaterEqual(len(secret_calls[1]["stdin"]), 64)
+            self.assertNotIn(secret_calls[0]["stdin"], " ".join(secret_calls[0]["argv"]))
+            self.assertNotIn(secret_calls[1]["stdin"], " ".join(secret_calls[1]["argv"]))
+
+            # 2. Organization account uses POST /orgs/<org>/repos; CLOUDDIVE_DISABLE_GH_CLI=1 gracefully sets secretsSynced=False
+            p2 = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "orgbot",
+                    "--backend", "github",
+                    "--repo", "my-cool-org/clouddive-orgbot",
+                    "--create-repo",
+                    "--json",
+                ],
+                env={**base_env, "CLOUDDIVE_DISABLE_GH_CLI": "1"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o2 = json.loads(p2.stdout)
+            self.assertTrue(o2["ok"])
+            self.assertTrue(o2["repoCreated"])
+            self.assertTrue(o2["bootstrapFileWritten"])
+            self.assertFalse(o2["secretsSynced"])
+            self.assertTrue(o2["needsSecretsPaste"])
+            self.assertIn("CLOUDDIVE_API_TOKEN=", o2["secretsSnippet"])
+            self.assertEqual(gh_state["create_calls"][1]["endpoint"], "/orgs/my-cool-org/repos")
+            self.assertIs(gh_state["create_calls"][1]["body"]["private"], True)
+
+            # 3. HARD SECURITY RED LINE: refuse public / non-private repo without writing devcontainer, secrets, or local profile
+            before_puts = len(gh_state["put_calls"])
+            for bad_bot in ("pub", "nullpriv"):
+                p_bad = subprocess.run(
+                    [sys.executable, str(CLI_PATH), "profile", "init", bad_bot, "--create-repo"],
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(p_bad.returncode, 0, f"{bad_bot} must be rejected")
+                self.assertIn("SECURITY REFUSAL", p_bad.stderr)
+                self.assertFalse((home_dir / "profiles" / bad_bot).exists())
+            self.assertEqual(len(gh_state["put_calls"]), before_puts)
+
+            # 4. Idempotency: existing private repo + existing .devcontainer/devcontainer.json not overwritten
+            before_creates = len(gh_state["create_calls"])
+            before_puts = len(gh_state["put_calls"])
+            p_idem = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "Coder_1", "--create-repo", "--json"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_idem = json.loads(p_idem.stdout)
+            self.assertTrue(o_idem["ok"])
+            self.assertFalse(o_idem["repoCreated"])
+            self.assertFalse(o_idem["bootstrapFileWritten"])
+            self.assertEqual(len(gh_state["create_calls"]), before_creates)
+            self.assertEqual(len(gh_state["put_calls"]), before_puts)
+
+            # 5. If gh CLI fails due to insufficient scope, gracefully return secretsSynced=False without crashing
+            fail_bin = Path(self.tmp.name) / "fake-gh-fail-bin"
+            fail_log = Path(self.tmp.name) / "gh-fail.jsonl"
+            self._make_fake_gh_cli(fail_bin, fail_log, fail_secret=True)
+            p_fail_gh = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "noscope", "--create-repo", "--json"],
+                env={**base_env, "PATH": f"{fail_bin}:{os.environ.get('PATH', '')}"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_fail_gh = json.loads(p_fail_gh.stdout)
+            self.assertTrue(o_fail_gh["ok"])
+            self.assertTrue(o_fail_gh["repoCreated"])
+            self.assertTrue(o_fail_gh["bootstrapFileWritten"])
+            self.assertFalse(o_fail_gh["secretsSynced"])
+            self.assertTrue(o_fail_gh["needsSecretsPaste"])
+            self.assertIn("simulated missing codespace secrets scope", o_fail_gh.get("secretsSyncNote", ""))
+        finally:
+            gh_srv.shutdown()
+            gh_srv.server_close()
+
+    def test_github_auto_create_up_end_to_end_and_fallback(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-gh-auto"
+        fake_bin = Path(self.tmp.name) / "fake-gh-bin-auto"
+        gh_log = Path(self.tmp.name) / "gh-auto-calls.jsonl"
+        self._make_fake_gh_cli(fake_bin, gh_log)
+
+        class MockGatewayHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True})
+                    return
+                if self.path == "/status":
+                    self._send(200, {"ok": True, "backend": "github", "ready": True})
+                    return
+                self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                if self.path == "/viewer-ticket":
+                    self._send(200, {"ok": True, "ticket": "t-auto", "viewerPath": "/viewer/index.html?ticket=t-auto"})
+                    return
+                self._send(404, {"error": "not found"})
+
+        gw_srv, gw_base = start_mock_server(MockGatewayHandler)
+        gh_state = {"repos": {}, "files": {}, "codespaces": {}}
+
+        class MockGitHubAutoUpHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/user":
+                    self._send(200, {"login": "alicedev"})
+                    return
+                if path_only.startswith("/repos/") and path_only.endswith("/codespaces"):
+                    slug = path_only[len("/repos/"):-len("/codespaces")].lower()
+                    cs_list = gh_state["codespaces"].get(slug, [])
+                    self._send(200, {"total_count": len(cs_list), "codespaces": cs_list})
+                    return
+                if path_only.startswith("/user/codespaces/"):
+                    cname = path_only[len("/user/codespaces/"):]
+                    for lst in gh_state["codespaces"].values():
+                        for c in lst:
+                            if c["name"] == cname:
+                                c["state"] = "Available"
+                                self._send(200, c)
+                                return
+                    self._send(404, {"message": "not found"})
+                    return
+                if path_only.startswith("/repos/") and "/contents/" in path_only:
+                    rest = path_only[len("/repos/"):]
+                    repo_part, file_path = rest.split("/contents/", 1)
+                    key = f"{repo_part.lower()}:{file_path}"
+                    if key in gh_state["files"]:
+                        self._send(200, {"path": file_path})
+                        return
+                    self._send(404, {"message": "not found"})
+                    return
+                if path_only.startswith("/repos/"):
+                    slug = path_only[len("/repos/"):].lower()
+                    if slug in gh_state["repos"]:
+                        self._send(200, gh_state["repos"][slug])
+                        return
+                    self._send(404, {"message": "not found"})
+                    return
+                self._send(404, {"message": f"Unhandled GET {self.path}"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path == "/user/repos":
+                    rname = body["name"]
+                    slug = f"alicedev/{rname}".lower()
+                    rec = {"full_name": slug, "private": True, "default_branch": "main"}
+                    gh_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                if self.path.startswith("/repos/") and self.path.endswith("/codespaces"):
+                    slug = self.path[len("/repos/"):-len("/codespaces")].lower()
+                    cname = f"{slug.replace('/', '-')}-cs1"
+                    cs = {
+                        "name": cname,
+                        "state": "Starting",
+                        "location": body.get("location", "SoutheastAsia"),
+                        "machine": {"name": body.get("machine", "basicLinux32gb")},
+                        "git_status": {"ref": body.get("ref", "main")},
+                        "web_url": f"https://{cname}.github.dev",
+                    }
+                    gh_state["codespaces"].setdefault(slug, []).append(cs)
+                    self._send(201, cs)
+                    return
+                self._send(404, {"message": f"Unhandled POST {self.path}"})
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.startswith("/repos/") and "/contents/" in self.path:
+                    rest = self.path[len("/repos/"):]
+                    repo_part, file_path = rest.split("/contents/", 1)
+                    gh_state["files"][f"{repo_part.lower()}:{file_path}"] = base64.b64decode(body["content"]).decode("utf-8")
+                    self._send(201, {"content": {"path": file_path}})
+                    return
+                self._send(404, {"message": f"Unhandled PUT {self.path}"})
+
+        gh_srv, gh_base = start_mock_server(MockGitHubAutoUpHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=github\n"
+                f"CLOUDDIVE_REPO=alicedev/main-desk\n"
+                f"CLOUDDIVE_GITHUB_API_ENDPOINT={gh_base}\n"
+                f"CLOUDDIVE_BOT_MODE=isolated\n"
+                f"CLOUDDIVE_AUTO_CREATE_REPO=true\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                "GITHUB_TOKEN=ghp_auto_secret\nCLOUDDIVE_API_TOKEN=root_tok_auto_0000\n",
+                encoding="utf-8",
+            )
+            base_env = {
+                **os.environ,
+                "CLOUDDIVE_HOME": str(home_dir),
+                "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
+                "CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE": gw_base,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            }
+            for k in ("CLOUDDIVE_CONFIG_DIR", "CLOUDDIVE_CONFIG_FILE", "CLOUDDIVE_SECRETS_FILE", "CLOUDDIVE_BOT_MODE", "CLOUDDIVE_PROFILE", "CLOUDDIVE_DISABLE_GH_CLI", "GITHUB_TOKEN", "GH_TOKEN"):
+                base_env.pop(k, None)
+
+            # 1. CLI `up --profile autobot` creates private repo, syncs secrets via gh, and seamlessly boots Codespace!
+            p_up = subprocess.run(
+                [sys.executable, str(CLI_PATH), "up", "--profile", "autobot", "--wait", "15", "--json"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_up = json.loads(p_up.stdout)
+            self.assertTrue(o_up["ok"])
+            self.assertTrue(o_up["autoProvisioned"])
+            self.assertTrue(o_up["provisionResult"]["repoCreated"])
+            self.assertTrue(o_up["provisionResult"]["bootstrapFileWritten"])
+            self.assertTrue(o_up["provisionResult"]["secretsSynced"])
+            self.assertEqual(o_up["backend"], "github")
+            self.assertEqual(o_up["botMode"], "isolated")
+            self.assertEqual(o_up["profile"], "autobot")
+            self.assertEqual(o_up["repo"], "alicedev/clouddive-autobot")
+            self.assertIn("/viewer/index.html?ticket=t-auto", o_up["viewerUrl"])
+
+            # 2. MCP `clouddive_up` for uninitialized `mcpghbot` also completes end-to-end automatically!
+            mcp_reqs = "\n".join(
+                json.dumps(r)
+                for r in (
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "clouddive_up", "arguments": {"wait": 15}}},
+                )
+            ) + "\n"
+            p_mcp = subprocess.run(
+                [sys.executable, str(CLI_PATH), "mcp", "--profile", "mcpghbot"],
+                input=mcp_reqs,
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=True,
+            )
+            mcp_r2 = json.loads(p_mcp.stdout.splitlines()[1])
+            self.assertFalse(mcp_r2["result"]["isError"])
+            mcp_data = json.loads(mcp_r2["result"]["content"][0]["text"])
+            self.assertTrue(mcp_data["ok"])
+            self.assertTrue(mcp_data["autoProvisioned"])
+            self.assertEqual(mcp_data["repo"], "alicedev/clouddive-mcpghbot")
+
+            # 3. When gh CLI is disabled (secretsSynced=False), `up` provisions repo/devcontainer then stops with clear manual guidance
+            p_manual = subprocess.run(
+                [sys.executable, str(CLI_PATH), "up", "--profile", "manualbot", "--wait", "15", "--json"],
+                env={**base_env, "CLOUDDIVE_DISABLE_GH_CLI": "1"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_manual.returncode, 0)
+            o_manual = json.loads(p_manual.stdout)
+            self.assertFalse(o_manual["ok"])
+            self.assertTrue(o_manual["autoProvisioned"])
+            self.assertTrue(o_manual["needsSecretsPaste"])
+            self.assertFalse(o_manual["secretsSynced"])
+            self.assertEqual(o_manual["repo"], "alicedev/clouddive-manualbot")
+            self.assertIn("alicedev/clouddive-manualbot/settings/secrets/codespaces", o_manual["secretsSettingsUrl"])
+            # Must NOT have created a Codespace before secrets are configured
+            self.assertNotIn("alicedev/clouddive-manualbot", gh_state["codespaces"])
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+            gh_srv.shutdown()
+            gh_srv.server_close()
 
 
 if __name__ == "__main__":

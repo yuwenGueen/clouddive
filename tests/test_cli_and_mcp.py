@@ -1164,6 +1164,501 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_cnb_profile_init_create_repo_derivation_security_idempotency_and_askpass(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-cnb-prov"
+        bare_root = Path(self.tmp.name) / "cnb-bare-repos"
+        sub_tmp = Path(self.tmp.name) / "sub-tmp"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        sub_tmp.mkdir(parents=True, exist_ok=True)
+
+        def ensure_bare_repo(slug):
+            p = bare_root / f"{slug}.git"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if not p.exists():
+                subprocess.run(["git", "init", "--bare", str(p)], check=True, capture_output=True)
+            return p
+
+        cnb_state = {
+            "repos": {
+                "demo-org/clouddive-pubbot": {"path": "demo-org/clouddive-pubbot", "visibility_level": "Public"},
+                "demo-org/clouddive-lowerpub": {"path": "demo-org/clouddive-lowerpub", "visibility_level": "public"},
+                "demo-org/clouddive-secretrepo": {"path": "demo-org/clouddive-secretrepo", "visibility_level": "Secret"},
+                "demo-org/clouddive-existing": {"path": "demo-org/clouddive-existing", "visibility_level": "Private"},
+            },
+            "create_calls": [],
+            "files": {
+                "demo-org/clouddive-existing:.cnb.yml": "# DO NOT OVERWRITE\n",
+            },
+        }
+        # Pre-populate existing private repo's bare git with sentinel .cnb.yml
+        existing_bare = ensure_bare_repo("demo-org/clouddive-existing")
+        seed_work = Path(self.tmp.name) / "seed-existing"
+        seed_work.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=seed_work, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-B", "main"], cwd=seed_work, check=True, capture_output=True)
+        (seed_work / ".cnb.yml").write_text("# DO NOT OVERWRITE\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".cnb.yml"], cwd=seed_work, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Seed", "-c", "user.email=seed@local", "commit", "-m", "seed"],
+            cwd=seed_work,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "remote", "add", "origin", f"file://{existing_bare}"], cwd=seed_work, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_work, check=True, capture_output=True)
+
+        class MockCnbProvisionHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self):
+                if self.headers.get("Authorization") != "Bearer cnb_secret_tok_mock_999":
+                    self._send(401, {"message": "unauthorized"})
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                path_only = self.path.split("?", 1)[0]
+                if "/-/git/contents/" in path_only:
+                    repo_part, file_path = path_only.lstrip("/").split("/-/git/contents/", 1)
+                    key = f"{repo_part}:{file_path}"
+                    if key in cnb_state["files"]:
+                        self._send(200, {"name": file_path, "type": "file"})
+                        return
+                    self._send(404, {"message": "not found"})
+                    return
+                slug = path_only.lstrip("/")
+                if slug in cnb_state["repos"]:
+                    self._send(200, cnb_state["repos"][slug])
+                    return
+                self._send(404, {"message": "repo not found"})
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.endswith("/-/repos"):
+                    owner = self.path.lstrip("/")[:-len("/-/repos")]
+                    rname = body.get("name", "")
+                    slug = f"{owner}/{rname}"
+                    cnb_state["create_calls"].append({"owner": owner, "body": body})
+                    bare_p = ensure_bare_repo(slug)
+                    rec = {
+                        "path": slug,
+                        "name": rname,
+                        "visibility_level": "Private",
+                        "clone_url": f"file://{bare_p}",
+                    }
+                    cnb_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": f"unhandled {self.path}"})
+
+        srv, mock_api = self._start_mock_gateway(MockCnbProvisionHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            default_api_tok = "d" * 64
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-main\nCLOUDDIVE_API_ENDPOINT={mock_api}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                f"CNB_TOKEN=cnb_secret_tok_mock_999\nCLOUDDIVE_API_TOKEN={default_api_tok}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+
+            env = {
+                **self._isolated_home_env(home_dir),
+                "CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}",
+                "TMPDIR": str(sub_tmp),
+            }
+
+            # 1. Auto-derive <owner>/clouddive-<slug>, create private repo, push .cnb.yml, write 0600 local profile
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "My_Bot",
+                    "--create-repo",
+                    "--image", "docker.cnb.cool/custom/clouddive:v2",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o1 = json.loads(p1.stdout)
+            self.assertTrue(o1["ok"])
+            self.assertEqual(o1["backend"], "cnb")
+            self.assertEqual(o1["profile"], "My_Bot")
+            self.assertEqual(o1["repo"], "demo-org/clouddive-my-bot")
+            self.assertTrue(o1["repoCreated"])
+            self.assertTrue(o1["bootstrapFileWritten"])
+            self.assertTrue(o1["needsSecretsPaste"])
+            self.assertFalse(o1["secretsSynced"])
+            self.assertEqual(o1["secretsFileUrl"], "https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-my-bot.yml")
+            self.assertIn('allow_slugs: ["demo-org/clouddive-my-bot"]', o1["secretsSnippet"])
+            self.assertIn("CLOUDDIVE_API_TOKEN:", o1["secretsSnippet"])
+            self.assertIn("CLOUDDIVE_ARCHIVE_KEY:", o1["secretsSnippet"])
+            self.assertNotIn("cnb_secret_tok_mock_999", p1.stdout + p1.stderr)
+            self.assertEqual(cnb_state["create_calls"][0]["owner"], "demo-org")
+            self.assertEqual(cnb_state["create_calls"][0]["body"]["name"], "clouddive-my-bot")
+            self.assertEqual(cnb_state["create_calls"][0]["body"]["visibility"], "private")
+
+            # Verify pushed .cnb.yml inside bare repo
+            pushed_yml = subprocess.run(
+                ["git", "--git-dir", str(bare_root / "demo-org/clouddive-my-bot.git"), "show", "main:.cnb.yml"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("image: docker.cnb.cool/custom/clouddive:v2", pushed_yml)
+            self.assertIn("- https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-my-bot.yml", pushed_yml)
+            # Verify askpass temp dir cleaned up completely
+            self.assertEqual(list(sub_tmp.iterdir()), [])
+            # Verify local profile secrets.env (0600) has independent API token
+            bot_sec_file = home_dir / "profiles" / "My_Bot" / "secrets.env"
+            self.assertEqual(stat.S_IMODE(bot_sec_file.stat().st_mode), 0o600)
+            bot_sec = self.cli.parse_env_file(bot_sec_file)
+            self.assertEqual(bot_sec["CNB_TOKEN"], "cnb_secret_tok_mock_999")
+            self.assertNotEqual(bot_sec["CLOUDDIVE_API_TOKEN"], default_api_tok)
+
+            # 2. Verify --secrets-repo precedence: flag > env > root config > default
+            self.cli.update_env_file_key(home_dir / "config.env", "CLOUDDIVE_SECRETS_REPO", "demo-org/root-vault")
+            p_env = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "envbot", "--create-repo", "--json"],
+                env={**env, "CLOUDDIVE_SECRETS_REPO": "demo-org/env-vault"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                json.loads(p_env.stdout)["secretsFileUrl"],
+                "https://cnb.cool/demo-org/env-vault/-/blob/main/clouddive-envbot.yml",
+            )
+            p_flag = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "flagbot",
+                    "--create-repo", "--secrets-repo", "demo-org/flag-vault", "--json",
+                ],
+                env={**env, "CLOUDDIVE_SECRETS_REPO": "demo-org/env-vault"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                json.loads(p_flag.stdout)["secretsFileUrl"],
+                "https://cnb.cool/demo-org/flag-vault/-/blob/main/clouddive-flagbot.yml",
+            )
+
+            # 3. Missing root CLOUDDIVE_REPO without --repo fails clearly
+            empty_home = Path(self.tmp.name) / "clouddive-home-empty"
+            empty_home.mkdir(parents=True, exist_ok=True)
+            p_norepo = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "orphan", "--create-repo"],
+                env=self._isolated_home_env(empty_home),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_norepo.returncode, 0)
+            self.assertIn("--repo", p_norepo.stderr)
+
+            # 4. HARD SECURITY RED LINE: refuse Public / public / Secret repos without writing local or remote files
+            for bad_bot in ("pubbot", "lowerpub", "secretrepo"):
+                p_bad = subprocess.run(
+                    [sys.executable, str(CLI_PATH), "profile", "init", bad_bot, "--create-repo"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(p_bad.returncode, 0, f"{bad_bot} must be rejected")
+                self.assertIn("SECURITY REFUSAL", p_bad.stderr)
+                self.assertFalse((home_dir / "profiles" / bad_bot).exists())
+                self.assertFalse((bare_root / f"demo-org/clouddive-{bad_bot}.git").exists())
+
+            # 5. Idempotency: existing Private repo + existing .cnb.yml must NOT be recreated or overwritten
+            before_creates = len(cnb_state["create_calls"])
+            p_idem = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "existing", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_idem = json.loads(p_idem.stdout)
+            self.assertTrue(o_idem["ok"])
+            self.assertFalse(o_idem["repoCreated"])
+            self.assertFalse(o_idem["bootstrapFileWritten"])
+            self.assertEqual(len(cnb_state["create_calls"]), before_creates)
+            still_yml = subprocess.run(
+                ["git", "--git-dir", str(existing_bare), "show", "main:.cnb.yml"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertEqual(still_yml, "# DO NOT OVERWRITE\n")
+
+            # 6. Verify _cnb_push_bootstrap_file uses 0700 GIT_ASKPASS, never puts CNB_TOKEN in argv/file, and cleans up on error
+            askpass_observed = []
+            real_run = subprocess.run
+
+            def spy_run(cmd, *a, **kw):
+                g_env = kw.get("env") or {}
+                ap = g_env.get("GIT_ASKPASS")
+                if ap:
+                    ap_path = Path(ap)
+                    askpass_observed.append({
+                        "cmd": list(cmd),
+                        "exists": ap_path.is_file(),
+                        "mode": stat.S_IMODE(ap_path.stat().st_mode) if ap_path.is_file() else 0,
+                        "content": ap_path.read_text("utf-8") if ap_path.is_file() else "",
+                        "prompt": g_env.get("GIT_TERMINAL_PROMPT"),
+                        "path": ap_path,
+                    })
+                return real_run(cmd, *a, **kw)
+
+            spy_bare = ensure_bare_repo("demo-org/clouddive-spy")
+            with mock.patch.object(self.cli.subprocess, "run", side_effect=spy_run):
+                written = self.cli._cnb_push_bootstrap_file(
+                    remote_url=f"file://{spy_bare}",
+                    cnb_token="super_secret_token_never_in_argv",
+                    branch="main",
+                    content="spy: ok\n",
+                    env=env,
+                )
+            self.assertTrue(written)
+            self.assertTrue(askpass_observed)
+            for rec in askpass_observed:
+                self.assertTrue(rec["exists"])
+                self.assertEqual(rec["mode"], 0o700)
+                self.assertEqual(rec["prompt"], "0")
+                self.assertNotIn("super_secret_token_never_in_argv", " ".join(rec["cmd"]))
+                self.assertNotIn("super_secret_token_never_in_argv", rec["content"])
+                # Must be deleted after completion
+                self.assertFalse(rec["path"].exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_profile_mode_auto_create_persistence_and_cnb_up_provisioning(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-cnb-auto"
+        bare_root = Path(self.tmp.name) / "cnb-auto-bare"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        cnb_state = {"repos": {}, "create_calls": []}
+
+        class MockCnbAutoHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path_only = self.path.split("?", 1)[0]
+                if "/-/git/contents/" in path_only:
+                    self._send(404, {"message": "not found"})
+                    return
+                slug = path_only.lstrip("/")
+                if slug in cnb_state["repos"]:
+                    self._send(200, cnb_state["repos"][slug])
+                    return
+                self._send(404, {"message": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.endswith("/-/repos"):
+                    owner = self.path.lstrip("/")[:-len("/-/repos")]
+                    rname = body.get("name", "")
+                    slug = f"{owner}/{rname}"
+                    cnb_state["create_calls"].append(slug)
+                    bare_p = bare_root / f"{slug}.git"
+                    bare_p.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["git", "init", "--bare", str(bare_p)], check=True, capture_output=True)
+                    rec = {"path": slug, "name": rname, "visibility_level": "Private", "clone_url": f"file://{bare_p}"}
+                    cnb_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": f"unhandled {self.path}"})
+
+        srv, mock_api = self._start_mock_gateway(MockCnbAutoHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-auto\nCLOUDDIVE_API_ENDPOINT={mock_api}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                "CNB_TOKEN=tok_auto_cnb\nCLOUDDIVE_API_TOKEN=tok_root_api_12345\n",
+                encoding="utf-8",
+            )
+            env = {
+                **self._isolated_home_env(home_dir),
+                "CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}",
+            }
+
+            # 1. Default status has autoCreateRepo=False, secretsRepo=""
+            st0 = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "profile", "status", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertFalse(st0["autoCreateRepo"])
+            self.assertEqual(st0["secretsRepo"], "")
+
+            # 2. Enable isolated + --auto-create + --secrets-repo
+            m1 = json.loads(
+                subprocess.run(
+                    [
+                        sys.executable, str(CLI_PATH), "profile", "mode", "isolated",
+                        "--auto-create", "--secrets-repo", "demo-org/my-vault", "--json",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertTrue(m1["ok"])
+            self.assertEqual(m1["botMode"], "isolated")
+            self.assertTrue(m1["autoCreateRepo"])
+            self.assertEqual(m1["secretsRepo"], "demo-org/my-vault")
+            root_parsed = self.cli.parse_env_file(home_dir / "config.env")
+            self.assertEqual(root_parsed["CLOUDDIVE_AUTO_CREATE_REPO"], "true")
+            self.assertEqual(root_parsed["CLOUDDIVE_SECRETS_REPO"], "demo-org/my-vault")
+
+            st1 = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "profile", "status", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertTrue(st1["autoCreateRepo"])
+            self.assertEqual(st1["secretsRepo"], "demo-org/my-vault")
+
+            # 3. CLI `up --profile newbot --json` auto-provisions CNB repo + .cnb.yml and stops with needsSecretsPaste
+            p_up = subprocess.run(
+                [sys.executable, str(CLI_PATH), "up", "--profile", "newbot", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_up.returncode, 0)
+            up_out = json.loads(p_up.stdout)
+            self.assertFalse(up_out["ok"])
+            self.assertTrue(up_out["autoProvisioned"])
+            self.assertTrue(up_out["needsSecretsPaste"])
+            self.assertTrue(up_out["repoCreated"])
+            self.assertTrue(up_out["bootstrapFileWritten"])
+            self.assertEqual(up_out["repo"], "demo-org/clouddive-newbot")
+            self.assertEqual(up_out["secretsFileUrl"], "https://cnb.cool/demo-org/my-vault/-/blob/main/clouddive-newbot.yml")
+            self.assertIn("CLOUDDIVE_API_TOKEN:", up_out["secretsSnippet"])
+            self.assertTrue((home_dir / "profiles" / "newbot" / "config.env").is_file())
+
+            # 4. MCP `clouddive_up` on uninitialized profile `mcpbot` also auto-provisions & returns structured needsSecretsPaste
+            mcp_reqs = "\n".join(
+                json.dumps(r)
+                for r in (
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "clouddive_up", "arguments": {}}},
+                )
+            ) + "\n"
+            p_mcp = subprocess.run(
+                [sys.executable, str(CLI_PATH), "mcp", "--profile", "mcpbot"],
+                input=mcp_reqs,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            mcp_r2 = json.loads(p_mcp.stdout.splitlines()[1])
+            self.assertTrue(mcp_r2["result"]["isError"])
+            mcp_data = json.loads(mcp_r2["result"]["content"][0]["text"])
+            self.assertTrue(mcp_data["autoProvisioned"])
+            self.assertTrue(mcp_data["needsSecretsPaste"])
+            self.assertTrue(mcp_data["repoCreated"])
+            self.assertEqual(mcp_data["repo"], "demo-org/clouddive-mcpbot")
+
+            # 5. Disable auto-create via --no-auto-create -> `up` refuses without creating repo
+            m2 = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--no-auto-create", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertFalse(m2["autoCreateRepo"])
+            self.assertEqual(self.cli.parse_env_file(home_dir / "config.env")["CLOUDDIVE_AUTO_CREATE_REPO"], "false")
+
+            # Re-running `clouddive init` preserves CLOUDDIVE_BOT_MODE, CLOUDDIVE_AUTO_CREATE_REPO & CLOUDDIVE_SECRETS_REPO
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--auto-create", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "init", "--repo", "demo-org/shared-auto", "--non-interactive", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            preserved = self.cli.parse_env_file(home_dir / "config.env")
+            self.assertEqual(preserved.get("CLOUDDIVE_BOT_MODE"), "isolated")
+            self.assertEqual(preserved.get("CLOUDDIVE_AUTO_CREATE_REPO"), "true")
+            self.assertEqual(preserved.get("CLOUDDIVE_SECRETS_REPO"), "demo-org/my-vault")
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--no-auto-create", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+            before_cnt = len(cnb_state["create_calls"])
+            p_blocked = subprocess.run(
+                [sys.executable, str(CLI_PATH), "up", "--profile", "blockedbot"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_blocked.returncode, 0)
+            self.assertEqual(len(cnb_state["create_calls"]), before_cnt)
+            self.assertIn("--create-repo", p_blocked.stderr)
+            self.assertIn("--auto-create", p_blocked.stderr)
+            self.assertFalse((home_dir / "profiles" / "blockedbot").exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

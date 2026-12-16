@@ -7,6 +7,7 @@ Reads non-secret settings from ~/.config/clouddive/config.env, secrets from
 """
 
 import argparse
+import base64
 import datetime
 import getpass
 import json
@@ -19,12 +20,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 VERSION = "1.0.0"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BACKEND = "cnb"
 VALID_BACKENDS = ("cnb", "github")
 DEFAULT_BOT_MODE = "shared"
@@ -32,6 +35,8 @@ VALID_BOT_MODES = ("shared", "isolated")
 PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 DEFAULT_API_ENDPOINT = "https://api.cnb.cool"
 DEFAULT_GITHUB_API_ENDPOINT = "https://api.github.com"
+DEFAULT_CNB_IMAGE = "docker.cnb.cool/yuwen-gueen/clouddive:latest"
+DEFAULT_GITHUB_IMAGE = "ghcr.io/yuwengueen/clouddive:latest"
 DEFAULT_GITHUB_MACHINE = "basicLinux32gb"
 DEFAULT_GITHUB_PORT_URL_TEMPLATE = "https://{name}-{port}.app.github.dev"
 DEFAULT_PORT = "18866"
@@ -57,6 +62,35 @@ class CloudDiveError(Exception):
         super().__init__(message)
         self.exit_code = exit_code
         self.details = details
+
+
+def parse_bool_flag(raw, *, default=False):
+    if isinstance(raw, bool):
+        return raw
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise CloudDiveError(f"Invalid boolean value '{raw}'. Expected true/false.")
+
+
+def normalize_profile_repo_slug(name):
+    slug = re.sub(r"[^a-z0-9-]+", "-", str(name or "").strip().lower())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-")
+    if not slug:
+        raise CloudDiveError(
+            f"Cannot derive a valid repository slug from profile name '{name}'. Pass --repo explicitly."
+        )
+    return slug
+
+
+def _is_gh_cli_disabled(env=None):
+    env = os.environ if env is None else env
+    raw = str(env.get("CLOUDDIVE_DISABLE_GH_CLI") or "").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
 
 
 def normalize_bot_mode(raw, *, default=DEFAULT_BOT_MODE):
@@ -107,6 +141,13 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
 
     persisted_raw = root_cfg.get("CLOUDDIVE_BOT_MODE", "")
     persisted_mode = normalize_bot_mode(persisted_raw, default=DEFAULT_BOT_MODE)
+    persisted_auto_create = parse_bool_flag(root_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO", ""), default=False)
+    env_auto_create_raw = str(env.get("CLOUDDIVE_AUTO_CREATE_REPO") or "").strip()
+    auto_create_repo = (
+        parse_bool_flag(env_auto_create_raw, default=False) if env_auto_create_raw else persisted_auto_create
+    )
+    persisted_secrets_repo = str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+    secrets_repo = str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/") or persisted_secrets_repo
 
     if mode_override is not None and str(mode_override).strip() != "":
         bot_mode = normalize_bot_mode(mode_override)
@@ -162,6 +203,10 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
         "bot_mode": bot_mode,
         "persisted_bot_mode": persisted_mode,
         "mode_source": mode_source,
+        "auto_create_repo": auto_create_repo,
+        "persisted_auto_create_repo": persisted_auto_create,
+        "secrets_repo": secrets_repo,
+        "persisted_secrets_repo": persisted_secrets_repo,
         "profile": effective_profile,
         "requested_profile": requested_profile,
         "explicit_config_dir": explicit_config_dir,
@@ -213,14 +258,15 @@ def normalize_backend(raw):
 
 def detect_gh_cli_token(env=None):
     env = os.environ if env is None else env
-    if env.get("CLOUDDIVE_DISABLE_GH_CLI"):
+    if _is_gh_cli_disabled(env):
         return ""
-    gh_bin = shutil.which("gh")
+    gh_bin = shutil.which("gh", path=env.get("PATH"))
     if not gh_bin:
         return ""
     try:
         proc = subprocess.run(
             [gh_bin, "auth", "token"],
+            env=dict(env),
             text=True,
             capture_output=True,
             timeout=5,
@@ -343,12 +389,15 @@ def require_config(cfg, need_api_token=True, need_repo=True):
         and not meta.get("initialized")
     ):
         pname = meta["profile"]
+        slug = normalize_profile_repo_slug(pname)
         cfg_file = cfg["_paths"]["config_file"]
         raise CloudDiveError(
             f"Isolated profile '{pname}' is not initialized (missing {cfg_file}). "
             "Refusing to fall back to the default cloud desktop. "
-            f"Run `clouddive profile init {pname} --repo <org>/clouddive-{pname} --generate-keys` "
-            "to initialize an isolated cloud desktop, or switch back to shared mode with "
+            f"Run `clouddive profile init {pname} --create-repo` "
+            f"(or `clouddive profile init {pname} --repo <org>/clouddive-{slug} --generate-keys`) "
+            "to initialize an isolated cloud desktop, enable automatic provisioning with "
+            "`clouddive profile mode isolated --auto-create`, or switch back to shared mode with "
             "`clouddive profile mode shared`."
         )
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
@@ -833,13 +882,13 @@ class GitHubBackend:
 
     def expose_port_public(self, codespace_name, log_stderr=False):
         env = self.cfg.get("_env") or os.environ
-        if env.get("CLOUDDIVE_DISABLE_GH_CLI"):
+        if _is_gh_cli_disabled(env):
             return False
-        gh_bin = shutil.which("gh")
+        gh_bin = shutil.which("gh", path=env.get("PATH"))
         if not gh_bin:
             return False
         port = self.cfg["CLOUDDIVE_PORT"]
-        cmd_env = {**os.environ, "GH_TOKEN": self.cfg["GITHUB_TOKEN"], "GITHUB_TOKEN": self.cfg["GITHUB_TOKEN"]}
+        cmd_env = {**env, "GH_TOKEN": self.cfg["GITHUB_TOKEN"], "GITHUB_TOKEN": self.cfg["GITHUB_TOKEN"]}
         try:
             proc = subprocess.run(
                 [gh_bin, "codespace", "ports", "visibility", f"{port}:public", "-c", codespace_name],
@@ -1204,7 +1253,7 @@ def gateway_api(cfg, active, method, path, body=None, timeout=180):
 
 def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
             cnb_token=None, github_token=None, machine=None, location=None, api_token=None, archive_key=None,
-            generate_keys=False, force=False, interactive=False):
+            generate_keys=False, force=False, interactive=False, _keys_sink=None):
     paths = cfg["_paths"]
     env = cfg.get("_env") or os.environ
     existing_cfg = parse_env_file(paths["config_file"])
@@ -1298,8 +1347,14 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             config_lines.append(f"CLOUDDIVE_GITHUB_API_ENDPOINT={final_gh_api}")
     else:
         config_lines.append(f"CLOUDDIVE_API_ENDPOINT={final_api}")
-    if not cfg.get("_is_subprofile") and existing_cfg.get("CLOUDDIVE_BOT_MODE"):
-        config_lines.append(f"CLOUDDIVE_BOT_MODE={normalize_bot_mode(existing_cfg['CLOUDDIVE_BOT_MODE'])}")
+    if not cfg.get("_is_subprofile"):
+        if existing_cfg.get("CLOUDDIVE_BOT_MODE"):
+            config_lines.append(f"CLOUDDIVE_BOT_MODE={normalize_bot_mode(existing_cfg['CLOUDDIVE_BOT_MODE'])}")
+        if existing_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO"):
+            ac_str = "true" if parse_bool_flag(existing_cfg["CLOUDDIVE_AUTO_CREATE_REPO"], default=False) else "false"
+            config_lines.append(f"CLOUDDIVE_AUTO_CREATE_REPO={ac_str}")
+        if existing_cfg.get("CLOUDDIVE_SECRETS_REPO"):
+            config_lines.append(f"CLOUDDIVE_SECRETS_REPO={existing_cfg['CLOUDDIVE_SECRETS_REPO'].strip().strip('/')}")
     write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
 
     secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
@@ -1344,7 +1399,578 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             f"CLOUDDIVE_API_TOKEN: \"{final_api_token}\"\n"
             f"CLOUDDIVE_ARCHIVE_KEY: \"{final_archive_key}\"\n"
         )
+    if isinstance(_keys_sink, dict):
+        _keys_sink["api_token"] = final_api_token
+        _keys_sink["archive_key"] = final_archive_key
+        _keys_sink["github_token"] = final_gh_token
+        _keys_sink["cnb_token"] = final_cnb_token
     return out
+
+
+_FALLBACK_CNB_YML_TEMPLATE = """# Auto-generated by CloudDive for your private CNB repository.
+# Never store personal encrypted archives or secrets in a public repository.
+$:
+  vscode:
+    - runner:
+        cpus: 4
+      docker:
+        image: docker.cnb.cool/yuwen-gueen/clouddive:latest
+      imports:
+        - https://cnb.cool/<your-org>/secrets/-/blob/main/clouddive.yml
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: 1h
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "18866"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "1800000"
+      stages:
+        - name: boot-clouddive
+          script: bash /opt/clouddive/runtime/boot.sh
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh
+"""
+
+_FALLBACK_DEVCONTAINER_JSON = {
+    "name": "CloudDive Persistent Linux Desktop",
+    "image": DEFAULT_GITHUB_IMAGE,
+    "hostRequirements": {"cpus": 2},
+    "forwardPorts": [18866],
+    "portsAttributes": {
+        "18866": {
+            "label": "CloudDive Authenticated Gateway",
+            "onAutoForward": "silent",
+            "visibility": "public",
+        }
+    },
+    "containerEnv": {
+        "CLOUDDIVE_BACKEND": "github",
+        "CLOUDDIVE_PORT": "18866",
+        "CLOUDDIVE_STATE_TAG": "state-store",
+        "CLOUDDIVE_KEEP_SNAPSHOTS": "3",
+        "CLOUDDIVE_IDLE_TIMEOUT_MS": "1800000",
+    },
+    "postStartCommand": "bash /opt/clouddive/runtime/boot.sh",
+}
+
+
+def _encode_slug_path(slug):
+    parts = [p for p in str(slug or "").strip().strip("/").split("/") if p]
+    return "/".join(urllib.parse.quote(p, safe="") for p in parts)
+
+
+def _sanitize_secret_text(text, *secret_values):
+    cleaned = str(text or "")
+    for sec in secret_values:
+        s = str(sec or "")
+        if s and len(s) >= 4:
+            cleaned = cleaned.replace(s, "***")
+    return cleaned
+
+
+def _validate_single_line(value, label):
+    val = str(value or "").strip()
+    if not val:
+        raise CloudDiveError(f"{label} cannot be empty.")
+    if "\n" in val or "\r" in val:
+        raise CloudDiveError(f"{label} must not contain newline characters.")
+    return val
+
+
+def render_cnb_bootstrap_yaml(*, image, secrets_file_url, port=DEFAULT_PORT, state_tag=DEFAULT_STATE_TAG):
+    clean_image = _validate_single_line(image, "image")
+    clean_url = _validate_single_line(secrets_file_url, "secrets_file_url")
+    clean_port = _validate_single_line(port, "port")
+    clean_tag = _validate_single_line(state_tag, "state_tag")
+
+    tpl_path = REPO_ROOT / "template" / ".cnb.yml"
+    raw = tpl_path.read_text("utf-8") if tpl_path.is_file() else _FALLBACK_CNB_YML_TEMPLATE
+    rendered, n_img = re.subn(
+        r"^(\s*image:\s*).*$",
+        lambda m: f"{m.group(1)}{clean_image}",
+        raw,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if n_img == 0:
+        raise CloudDiveError("Failed to inject image into .cnb.yml template.")
+    rendered, n_imp = re.subn(
+        r"^(\s*-\s*)https://cnb\.cool/.*$",
+        lambda m: f"{m.group(1)}{clean_url}",
+        rendered,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if n_imp == 0:
+        raise CloudDiveError("Failed to inject secrets import URL into .cnb.yml template.")
+    rendered = re.sub(
+        r'^(\s*CLOUDDIVE_PORT:\s*).*$',
+        lambda m: f'{m.group(1)}"{clean_port}"',
+        rendered,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    rendered = re.sub(
+        r'^(\s*CLOUDDIVE_STATE_TAG:\s*).*$',
+        lambda m: f'{m.group(1)}"{clean_tag}"',
+        rendered,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def render_github_devcontainer_json(*, image, port=DEFAULT_PORT, state_tag=DEFAULT_STATE_TAG):
+    clean_image = _validate_single_line(image, "image")
+    clean_port = _validate_single_line(port, "port")
+    clean_tag = _validate_single_line(state_tag, "state_tag")
+    try:
+        port_int = int(clean_port)
+    except ValueError:
+        raise CloudDiveError(f"Invalid port '{clean_port}'.")
+
+    tpl_path = REPO_ROOT / ".devcontainer" / "devcontainer.json"
+    if tpl_path.is_file():
+        data = json.loads(tpl_path.read_text("utf-8"))
+    else:
+        data = json.loads(json.dumps(_FALLBACK_DEVCONTAINER_JSON))
+
+    data["image"] = clean_image
+    data["forwardPorts"] = [port_int]
+    ports_attrs = data.get("portsAttributes") if isinstance(data.get("portsAttributes"), dict) else {}
+    port_attr = (
+        ports_attrs.get(clean_port)
+        or ports_attrs.get(str(DEFAULT_PORT))
+        or {
+            "label": "CloudDive Authenticated Gateway",
+            "onAutoForward": "silent",
+            "visibility": "public",
+        }
+    )
+    data["portsAttributes"] = {clean_port: port_attr}
+    cenv = data.get("containerEnv") if isinstance(data.get("containerEnv"), dict) else {}
+    cenv["CLOUDDIVE_BACKEND"] = "github"
+    cenv["CLOUDDIVE_PORT"] = clean_port
+    cenv["CLOUDDIVE_STATE_TAG"] = clean_tag
+    data["containerEnv"] = cenv
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=None, env=None):
+    env = os.environ if env is None else env
+    git_base = str(env.get("CLOUDDIVE_CNB_GIT_BASE_URL") or "").strip().rstrip("/")
+    if git_base:
+        return f"{git_base}/{repo_slug}.git"
+    if isinstance(repo_info, dict):
+        for key in ("git_url", "clone_url", "http_url_to_repo"):
+            val = str(repo_info.get(key) or "").strip()
+            if val and "@" not in urllib.parse.urlparse(val).netloc:
+                return val
+        web_url = str(repo_info.get("web_url") or "").strip().rstrip("/")
+        if web_url and "@" not in urllib.parse.urlparse(web_url).netloc:
+            return web_url if web_url.endswith(".git") else f"{web_url}.git"
+    parsed = urllib.parse.urlparse(str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/"))
+    host = parsed.netloc
+    if host.startswith("api."):
+        host = host[4:]
+    scheme = parsed.scheme or "https"
+    return f"{scheme}://{host}/{repo_slug}.git"
+
+
+def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_created=False, env=None):
+    """Push .cnb.yml to a private CNB repo using a temporary 0700 GIT_ASKPASS script.
+
+    Never passes CNB_TOKEN in CLI arguments, remote URLs, git config, or logs.
+    Returns True if .cnb.yml was written & pushed, or False if it already existed remotely.
+    """
+    env = os.environ if env is None else env
+    git_bin = shutil.which("git", path=env.get("PATH"))
+    if not git_bin:
+        raise CloudDiveError("`git` CLI is required on PATH to push .cnb.yml to your private CNB repository.")
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="clouddive-cnb-bootstrap-"))
+    askpass_path = tmp_root / "askpass.sh"
+    try:
+        try:
+            os.chmod(tmp_root, 0o700)
+        except OSError:
+            pass
+        askpass_script = (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  *Username*|*username*) printf \'%s\\n\' "cnb" ;;\n'
+            '  *) printf \'%s\\n\' "$CLOUDDIVE_GIT_ASKPASS_TOKEN" ;;\n'
+            "esac\n"
+        )
+        fd = os.open(askpass_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(askpass_script)
+        try:
+            os.chmod(askpass_path, 0o700)
+        except OSError:
+            pass
+
+        git_env = {
+            **dict(env),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": str(askpass_path),
+            "CLOUDDIVE_GIT_ASKPASS_TOKEN": cnb_token,
+        }
+
+        def run_git(git_args, cwd=None, check=True):
+            proc = subprocess.run(
+                [git_bin, "-c", "credential.helper=", *git_args],
+                cwd=str(cwd) if cwd else None,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if check and proc.returncode != 0:
+                detail = _sanitize_secret_text((proc.stderr or proc.stdout).strip()[:400], cnb_token)
+                raise CloudDiveError(f"git {git_args[0]} failed (rc={proc.returncode}): {detail}")
+            return proc
+
+        ls_proc = None
+        attempts = 2 if repo_created else 1
+        for attempt in range(attempts):
+            ls_proc = run_git(["ls-remote", "--heads", remote_url, branch], check=False)
+            if ls_proc.returncode == 0:
+                break
+            if attempt + 1 < attempts:
+                time.sleep(0.2 if remote_url.startswith(("file://", "http://127.0.0.1")) else 1.5)
+        if ls_proc is None or ls_proc.returncode != 0:
+            detail = _sanitize_secret_text(
+                ((ls_proc.stderr or ls_proc.stdout).strip()[:400] if ls_proc else "unknown error"),
+                cnb_token,
+            )
+            raise CloudDiveError(f"Failed to inspect CNB git remote '{remote_url}': {detail}")
+
+        work_dir = tmp_root / "repo"
+        has_remote_branch = bool(ls_proc.stdout.strip())
+        if has_remote_branch:
+            run_git(["clone", "--depth", "1", "--branch", branch, "--single-branch", remote_url, str(work_dir)])
+            if (work_dir / ".cnb.yml").is_file():
+                return False
+            (work_dir / ".cnb.yml").write_text(content, encoding="utf-8")
+            run_git(["add", ".cnb.yml"], cwd=work_dir)
+            run_git(
+                [
+                    "-c", "commit.gpgsign=false",
+                    "-c", "core.autocrlf=false",
+                    "-c", "user.name=CloudDive",
+                    "-c", "user.email=clouddive@noreply.local",
+                    "commit", "-m", "chore: bootstrap CloudDive .cnb.yml",
+                ],
+                cwd=work_dir,
+            )
+            run_git(["push", "origin", f"HEAD:{branch}"], cwd=work_dir)
+            return True
+
+        work_dir.mkdir(parents=True, exist_ok=True)
+        run_git(["init"], cwd=work_dir)
+        run_git(["checkout", "-B", branch], cwd=work_dir)
+        (work_dir / ".cnb.yml").write_text(content, encoding="utf-8")
+        run_git(["add", ".cnb.yml"], cwd=work_dir)
+        run_git(
+            [
+                "-c", "commit.gpgsign=false",
+                "-c", "core.autocrlf=false",
+                "-c", "user.name=CloudDive",
+                "-c", "user.email=clouddive@noreply.local",
+                "commit", "-m", "chore: bootstrap CloudDive .cnb.yml",
+            ],
+            cwd=work_dir,
+        )
+        run_git(["remote", "add", "origin", remote_url], cwd=work_dir)
+        run_git(["push", "-u", "origin", branch], cwd=work_dir)
+        return True
+    finally:
+        try:
+            askpass_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def provision_cnb_private_repo(
+    *,
+    api_endpoint,
+    cnb_token,
+    repo_slug,
+    branch,
+    image,
+    secrets_repo,
+    secrets_filename,
+    port=DEFAULT_PORT,
+    state_tag=DEFAULT_STATE_TAG,
+    profile_name="",
+    env=None,
+):
+    if "/" not in repo_slug:
+        raise CloudDiveError(f"CNB repo slug must use '<owner>/<repo>' format, got '{repo_slug}'.")
+    owner, repo_name = repo_slug.rsplit("/", 1)
+    owner = owner.strip("/")
+    repo_name = repo_name.strip("/")
+    if not owner or not repo_name:
+        raise CloudDiveError(f"Invalid CNB repo slug '{repo_slug}'.")
+    if not cnb_token:
+        raise CloudDiveError(
+            "CNB_TOKEN is required to create or verify a private CNB repository. "
+            "Configure it in ~/.config/clouddive/secrets.env or pass --cnb-token."
+        )
+
+    tmp_cfg = {"CLOUDDIVE_API_ENDPOINT": api_endpoint.rstrip("/"), "CNB_TOKEN": cnb_token}
+    encoded_repo = _encode_slug_path(repo_slug)
+    encoded_owner = _encode_slug_path(owner)
+
+    st, data = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}")
+    repo_created = False
+    repo_info = {}
+    if st == 200:
+        if not isinstance(data, dict):
+            raise CloudDiveError(f"Unexpected CNB repo metadata response for '{repo_slug}': {data}")
+        vis_raw = data.get("visibility_level")
+        if vis_raw is None:
+            vis_raw = data.get("visibility")
+        vis_str = str(vis_raw or "").strip()
+        if vis_str.lower() != "private":
+            raise CloudDiveError(
+                f"SECURITY REFUSAL: CNB repository '{repo_slug}' already exists with "
+                f"visibility_level='{vis_str or 'unknown'}' (must be 'Private'). "
+                "Refusing to write personal CloudDive configuration to a non-private repository!"
+            )
+        repo_info = data
+    elif st == 404:
+        create_payload = {
+            "name": repo_name,
+            "visibility": "private",
+            "description": f"CloudDive isolated private desktop for profile '{profile_name or repo_name}'",
+        }
+        cst, cdata = cnb_api(tmp_cfg, "POST", f"/{encoded_owner}/-/repos", create_payload)
+        if cst not in (200, 201):
+            raise CloudDiveError(
+                f"Failed to create private CNB repository '{repo_slug}': HTTP {cst} "
+                f"{_sanitize_secret_text(cdata, cnb_token)}. "
+                f"Ensure CNB_TOKEN has `group-resource:rw` permission on '{owner}'."
+            )
+        if isinstance(cdata, dict):
+            created_vis = cdata.get("visibility_level")
+            if created_vis is not None and str(created_vis).strip().lower() != "private":
+                raise CloudDiveError(
+                    f"SECURITY REFUSAL: Newly created CNB repository '{repo_slug}' reported "
+                    f"visibility_level='{created_vis}' (expected 'Private'). Aborting."
+                )
+            repo_info = cdata
+        repo_created = True
+    else:
+        raise CloudDiveError(
+            f"Failed to inspect CNB repository '{repo_slug}': HTTP {st} {_sanitize_secret_text(data, cnb_token)}"
+        )
+
+    secrets_file_url = f"https://cnb.cool/{secrets_repo}/-/blob/main/{secrets_filename}"
+    bootstrap_file_written = False
+
+    ref_q = urllib.parse.quote(branch, safe="")
+    fst, _fdata = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}/-/git/contents/.cnb.yml?ref={ref_q}")
+    if fst != 200:
+        cnb_yml = render_cnb_bootstrap_yaml(
+            image=image,
+            secrets_file_url=secrets_file_url,
+            port=port,
+            state_tag=state_tag,
+        )
+        remote_url = _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=repo_info, env=env)
+        bootstrap_file_written = _cnb_push_bootstrap_file(
+            remote_url=remote_url,
+            cnb_token=cnb_token,
+            branch=branch,
+            content=cnb_yml,
+            repo_created=repo_created,
+            env=env,
+        )
+
+    return {
+        "repoCreated": repo_created,
+        "bootstrapFileWritten": bootstrap_file_written,
+        "bootstrapFile": ".cnb.yml",
+        "image": image,
+        "secretsRepo": secrets_repo,
+        "secretsFileName": secrets_filename,
+        "secretsFileUrl": secrets_file_url,
+    }
+
+
+def provision_github_private_repo(
+    *,
+    api_endpoint,
+    github_token,
+    repo_slug,
+    branch,
+    image,
+    port=DEFAULT_PORT,
+    state_tag=DEFAULT_STATE_TAG,
+    profile_name="",
+):
+    parts = [p for p in str(repo_slug or "").strip().strip("/").split("/") if p]
+    if len(parts) != 2:
+        raise CloudDiveError(f"GitHub repo slug must use '<owner>/<repo>' format, got '{repo_slug}'.")
+    owner, repo_name = parts
+    if not github_token:
+        raise CloudDiveError(
+            "GITHUB_TOKEN is required to create or verify a private GitHub repository. "
+            "Run `gh auth refresh -s codespace,repo` or pass --github-token."
+        )
+
+    tmp_cfg = {"CLOUDDIVE_GITHUB_API_ENDPOINT": api_endpoint.rstrip("/"), "GITHUB_TOKEN": github_token}
+    owner_q = urllib.parse.quote(owner, safe="")
+    repo_q = urllib.parse.quote(repo_name, safe="")
+
+    st, data = github_api(tmp_cfg, "GET", f"/repos/{owner_q}/{repo_q}")
+    repo_created = False
+    repo_info = {}
+    if st == 200:
+        if not isinstance(data, dict) or data.get("private") is not True:
+            vis = data.get("visibility") if isinstance(data, dict) else "unknown"
+            priv = data.get("private") if isinstance(data, dict) else None
+            raise CloudDiveError(
+                f"SECURITY REFUSAL: GitHub repository '{repo_slug}' already exists and is not private "
+                f"(private={priv!r}, visibility={vis!r}). "
+                "Refusing to write personal CloudDive configuration to a non-private repository!"
+            )
+        repo_info = data
+    elif st == 404:
+        ust, udata = github_api(tmp_cfg, "GET", "/user")
+        if ust != 200 or not isinstance(udata, dict) or not udata.get("login"):
+            raise CloudDiveError(
+                f"Failed to query GitHub authenticated user (`GET /user`): HTTP {ust} "
+                f"{_sanitize_secret_text(udata, github_token)}"
+            )
+        auth_login = str(udata.get("login") or "").strip()
+        create_path = "/user/repos" if auth_login.lower() == owner.lower() else f"/orgs/{owner_q}/repos"
+        create_payload = {
+            "name": repo_name,
+            "private": True,
+            "auto_init": True,
+            "description": f"CloudDive isolated private desktop for profile '{profile_name or repo_name}'",
+        }
+        cst, cdata = github_api(tmp_cfg, "POST", create_path, create_payload)
+        if cst not in (200, 201):
+            raise CloudDiveError(
+                f"Failed to create private GitHub repository '{repo_slug}' via {create_path}: HTTP {cst} "
+                f"{_sanitize_secret_text(cdata, github_token)}"
+            )
+        if isinstance(cdata, dict):
+            if "private" in cdata and cdata.get("private") is not True:
+                raise CloudDiveError(
+                    f"SECURITY REFUSAL: Newly created GitHub repository '{repo_slug}' did not confirm private=true. Aborting."
+                )
+            repo_info = cdata
+        repo_created = True
+    else:
+        raise CloudDiveError(
+            f"Failed to inspect GitHub repository '{repo_slug}': HTTP {st} {_sanitize_secret_text(data, github_token)}"
+        )
+
+    target_branch = (
+        str(branch or "").strip()
+        or str(repo_info.get("default_branch") or "").strip()
+        or DEFAULT_BRANCH
+    )
+    ref_q = urllib.parse.quote(target_branch, safe="")
+    content_path = f"/repos/{owner_q}/{repo_q}/contents/.devcontainer/devcontainer.json"
+    fst, _fdata = github_api(tmp_cfg, "GET", f"{content_path}?ref={ref_q}")
+    bootstrap_file_written = False
+    if fst == 200:
+        bootstrap_file_written = False
+    elif fst == 404:
+        devcontainer_text = render_github_devcontainer_json(image=image, port=port, state_tag=state_tag)
+        put_payload = {
+            "message": "chore: bootstrap CloudDive .devcontainer/devcontainer.json",
+            "content": base64.b64encode(devcontainer_text.encode("utf-8")).decode("ascii"),
+            "branch": target_branch,
+        }
+        attempts = 3 if repo_created else 1
+        pst, pdata = 0, {}
+        for attempt in range(attempts):
+            pst, pdata = github_api(tmp_cfg, "PUT", content_path, put_payload)
+            if pst in (200, 201):
+                bootstrap_file_written = True
+                break
+            if attempt + 1 < attempts and pst in (404, 409, 422):
+                time.sleep(0.05 if "127.0.0.1" in api_endpoint else 1.0)
+                continue
+            break
+        if not bootstrap_file_written:
+            raise CloudDiveError(
+                f"Failed to write .devcontainer/devcontainer.json to '{repo_slug}': HTTP {pst} "
+                f"{_sanitize_secret_text(pdata, github_token)}"
+            )
+    else:
+        raise CloudDiveError(
+            f"Failed to inspect .devcontainer/devcontainer.json in '{repo_slug}': HTTP {fst} "
+            f"{_sanitize_secret_text(_fdata, github_token)}"
+        )
+
+    return {
+        "repoCreated": repo_created,
+        "bootstrapFileWritten": bootstrap_file_written,
+        "bootstrapFile": ".devcontainer/devcontainer.json",
+        "image": image,
+        "branch": target_branch,
+        "secretsSettingsUrl": f"https://github.com/{repo_slug}/settings/secrets/codespaces",
+    }
+
+
+def _sync_github_codespaces_secrets(*, repo_slug, github_token, api_token, archive_key, env=None):
+    """Push CLOUDDIVE_API_TOKEN & CLOUDDIVE_ARCHIVE_KEY to GitHub Codespaces Secrets via `gh` stdin pipe.
+
+    Never places secret values in CLI arguments or error logs. Returns (synced_bool, note_str).
+    """
+    env = os.environ if env is None else env
+    if _is_gh_cli_disabled(env):
+        return False, "gh CLI disabled (CLOUDDIVE_DISABLE_GH_CLI)"
+    gh_bin = shutil.which("gh", path=env.get("PATH"))
+    if not gh_bin:
+        return False, "gh CLI not found on PATH"
+    if not api_token or not archive_key:
+        return False, "no generated keys to sync"
+
+    gh_env = {**dict(env)}
+    if github_token:
+        gh_env["GH_TOKEN"] = github_token
+        gh_env["GITHUB_TOKEN"] = github_token
+
+    for secret_name, secret_val in (
+        ("CLOUDDIVE_API_TOKEN", api_token),
+        ("CLOUDDIVE_ARCHIVE_KEY", archive_key),
+    ):
+        try:
+            proc = subprocess.run(
+                [gh_bin, "secret", "set", secret_name, "--app", "codespaces", "-R", repo_slug],
+                input=secret_val,
+                env=gh_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as err:
+            return False, _sanitize_secret_text(str(err), github_token, api_token, archive_key)[:200]
+        if proc.returncode != 0:
+            err_msg = _sanitize_secret_text(
+                (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:200],
+                github_token,
+                api_token,
+                archive_key,
+            )
+            return False, f"gh secret set {secret_name} failed: {err_msg}"
+    return True, ""
 
 
 def _profile_summary_fields(cfg):
@@ -1402,6 +2028,8 @@ def op_profile_status(cfg):
         "botMode": meta["bot_mode"],
         "persistedBotMode": meta["persisted_bot_mode"],
         "modeSource": meta["mode_source"],
+        "autoCreateRepo": meta.get("auto_create_repo", False),
+        "secretsRepo": meta.get("secrets_repo", ""),
         "profile": meta["profile"],
         "requestedProfile": meta["requested_profile"],
         "explicitConfigDir": meta["explicit_config_dir"],
@@ -1415,18 +2043,39 @@ def op_profile_status(cfg):
     }
 
 
-def op_profile_mode(cfg, target_mode):
+def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None):
     mode = normalize_bot_mode(target_mode)
     env = cfg.get("_env") or os.environ
     home_dir = get_clouddive_home(env)
     root_cfg_file = home_dir / "config.env"
-    prev_raw = parse_env_file(root_cfg_file).get("CLOUDDIVE_BOT_MODE", "")
+    existing = parse_env_file(root_cfg_file)
+    prev_raw = existing.get("CLOUDDIVE_BOT_MODE", "")
     prev_mode = normalize_bot_mode(prev_raw, default=DEFAULT_BOT_MODE)
     update_env_file_key(root_cfg_file, "CLOUDDIVE_BOT_MODE", mode)
+
+    if auto_create is not None:
+        final_auto_create = parse_bool_flag(auto_create, default=False)
+        update_env_file_key(root_cfg_file, "CLOUDDIVE_AUTO_CREATE_REPO", "true" if final_auto_create else "false")
+    else:
+        final_auto_create = parse_bool_flag(existing.get("CLOUDDIVE_AUTO_CREATE_REPO", ""), default=False)
+
+    if secrets_repo is not None and str(secrets_repo).strip() != "":
+        cleaned_sr = str(secrets_repo).strip().strip("/")
+        if "/" not in cleaned_sr:
+            raise CloudDiveError(
+                f"Invalid --secrets-repo '{secrets_repo}'. Expected '<owner>/secrets' format."
+            )
+        update_env_file_key(root_cfg_file, "CLOUDDIVE_SECRETS_REPO", cleaned_sr)
+        final_secrets_repo = cleaned_sr
+    else:
+        final_secrets_repo = str(existing.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+
     return {
         "ok": True,
         "botMode": mode,
         "previousMode": prev_mode,
+        "autoCreateRepo": final_auto_create,
+        "secretsRepo": final_secrets_repo,
         "configFile": str(root_cfg_file),
         "homeDir": str(home_dir),
     }
@@ -1439,6 +2088,8 @@ def op_profile_list(cfg):
         "ok": True,
         "botMode": meta["bot_mode"],
         "persistedBotMode": meta["persisted_bot_mode"],
+        "autoCreateRepo": meta.get("auto_create_repo", False),
+        "secretsRepo": meta.get("secrets_repo", ""),
         "homeDir": str(meta["home_dir"]),
         "profiles": list_profiles(env),
     }
@@ -1463,40 +2114,181 @@ def op_profile_init(
     generate_keys=False,
     force=False,
     interactive=False,
+    create_repo=False,
+    secrets_repo=None,
+    image=None,
 ):
     profile_name = validate_profile_name(name, allow_default=False)
+    profile_slug = normalize_profile_repo_slug(profile_name)
     env = cfg.get("_env") or os.environ
     home_dir = get_clouddive_home(env)
     profile_dir = home_dir / "profiles" / profile_name
+    root_cfg = parse_env_file(home_dir / "config.env")
     root_sec = parse_env_file(home_dir / "secrets.env")
     existing_profile_cfg = parse_env_file(profile_dir / "config.env")
     existing_profile_sec = parse_env_file(profile_dir / "secrets.env")
 
     final_backend = normalize_backend(
-        backend or existing_profile_cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND
+        backend
+        or existing_profile_cfg.get("CLOUDDIVE_BACKEND")
+        or root_cfg.get("CLOUDDIVE_BACKEND")
+        or DEFAULT_BACKEND
     )
 
     reused_cnb_token = False
     reused_github_token = False
-    eff_cnb_token = cnb_token
-    eff_github_token = github_token
-    if final_backend == "cnb" and not eff_cnb_token and not existing_profile_sec.get("CNB_TOKEN"):
-        if root_sec.get("CNB_TOKEN"):
-            eff_cnb_token = root_sec["CNB_TOKEN"]
+    eff_cnb_token = (cnb_token or "").strip()
+    eff_github_token = (github_token or "").strip()
+    if final_backend == "cnb":
+        if not eff_cnb_token and existing_profile_sec.get("CNB_TOKEN"):
+            eff_cnb_token = existing_profile_sec["CNB_TOKEN"].strip()
+        if not eff_cnb_token and root_sec.get("CNB_TOKEN"):
+            eff_cnb_token = root_sec["CNB_TOKEN"].strip()
             reused_cnb_token = True
-    elif final_backend == "github" and not eff_github_token and not (
-        existing_profile_sec.get("GITHUB_TOKEN") or existing_profile_sec.get("CLOUDDIVE_GH_TOKEN")
-    ):
-        root_gh = root_sec.get("GITHUB_TOKEN") or root_sec.get("CLOUDDIVE_GH_TOKEN") or ""
-        if root_gh:
-            eff_github_token = root_gh
-            reused_github_token = True
+        if not eff_cnb_token and env.get("CNB_TOKEN"):
+            eff_cnb_token = env["CNB_TOKEN"].strip()
+        if not eff_cnb_token and create_repo and not env.get("CLOUDDIVE_DISABLE_GIT_CREDENTIAL"):
+            try:
+                proc = subprocess.run(
+                    ["git", "credential", "fill"],
+                    input="protocol=https\nhost=cnb.cool\n\n",
+                    text=True,
+                    capture_output=True,
+                    timeout=5,
+                )
+                for line in proc.stdout.splitlines():
+                    if line.startswith("password="):
+                        eff_cnb_token = line.split("=", 1)[1].strip()
+                        break
+            except Exception:
+                pass
+    elif final_backend == "github":
+        if not eff_github_token:
+            existing_gh = existing_profile_sec.get("GITHUB_TOKEN") or existing_profile_sec.get("CLOUDDIVE_GH_TOKEN") or ""
+            if existing_gh:
+                eff_github_token = existing_gh.strip()
+        if not eff_github_token:
+            root_gh = root_sec.get("GITHUB_TOKEN") or root_sec.get("CLOUDDIVE_GH_TOKEN") or ""
+            if root_gh:
+                eff_github_token = root_gh.strip()
+                reused_github_token = True
+        if not eff_github_token:
+            for alias in ("GITHUB_TOKEN", "GH_TOKEN", "CLOUDDIVE_GH_TOKEN"):
+                if env.get(alias):
+                    eff_github_token = env[alias].strip()
+                    break
+        if not eff_github_token:
+            eff_github_token = detect_gh_cli_token(env)
 
     root_api_token = root_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
     if api_token and root_api_token and str(api_token).strip() == root_api_token:
         raise CloudDiveError(
             "Profile CLOUDDIVE_API_TOKEN must be independent and must not reuse the default cloud desktop's token."
         )
+
+    final_repo = (repo or existing_profile_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    if not final_repo and create_repo:
+        root_repo = str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+        if "/" not in root_repo:
+            raise CloudDiveError(
+                f"Cannot derive default repository for profile '{profile_name}': root config "
+                f"({home_dir / 'config.env'}) has no valid CLOUDDIVE_REPO. "
+                f"Pass --repo <owner>/clouddive-{profile_slug} explicitly."
+            )
+        root_owner = root_repo.rsplit("/", 1)[0].strip("/")
+        if not root_owner:
+            raise CloudDiveError(
+                f"Cannot extract owner from root CLOUDDIVE_REPO='{root_repo}'. "
+                f"Pass --repo <owner>/clouddive-{profile_slug} explicitly."
+            )
+        final_repo = f"{root_owner}/clouddive-{profile_slug}"
+
+    eff_api_endpoint = (api_endpoint or "").strip().rstrip("/")
+    if not eff_api_endpoint:
+        if final_backend == "github":
+            eff_api_endpoint = (
+                existing_profile_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
+                or str(env.get("CLOUDDIVE_GITHUB_API_ENDPOINT") or env.get("GITHUB_API_URL") or "").strip()
+                or root_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
+                or ""
+            ).strip().rstrip("/")
+        else:
+            eff_api_endpoint = (
+                existing_profile_cfg.get("CLOUDDIVE_API_ENDPOINT")
+                or str(env.get("CLOUDDIVE_API_ENDPOINT") or env.get("CNB_API_ENDPOINT") or "").strip()
+                or root_cfg.get("CLOUDDIVE_API_ENDPOINT")
+                or ""
+            ).strip().rstrip("/")
+
+    eff_port = str(port or existing_profile_cfg.get("CLOUDDIVE_PORT") or DEFAULT_PORT).strip()
+    eff_tag = (state_tag or existing_profile_cfg.get("CLOUDDIVE_STATE_TAG") or DEFAULT_STATE_TAG).strip()
+    eff_branch = (branch or existing_profile_cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH).strip()
+    eff_machine = (
+        machine
+        or existing_profile_cfg.get("CLOUDDIVE_GITHUB_MACHINE")
+        or (root_cfg.get("CLOUDDIVE_GITHUB_MACHINE") if final_backend == "github" else "")
+        or None
+    )
+    eff_location = (
+        location
+        if location is not None
+        else (
+            existing_profile_cfg.get("CLOUDDIVE_GITHUB_LOCATION")
+            or (root_cfg.get("CLOUDDIVE_GITHUB_LOCATION") if final_backend == "github" else "")
+            or None
+        )
+    )
+
+    provision_info = None
+    if create_repo:
+        resolved_image = (
+            str(image).strip()
+            if (image is not None and str(image).strip())
+            else (DEFAULT_GITHUB_IMAGE if final_backend == "github" else DEFAULT_CNB_IMAGE)
+        )
+        if final_backend == "cnb":
+            if "/" not in final_repo:
+                raise CloudDiveError(
+                    f"Private CNB repo slug must use '<owner>/<repo>' format, got '{final_repo}'."
+                )
+            repo_owner = final_repo.rsplit("/", 1)[0].strip("/")
+            resolved_secrets_repo = (
+                str(secrets_repo or "").strip().strip("/")
+                or str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+                or str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+                or f"{repo_owner}/secrets"
+            )
+            if "/" not in resolved_secrets_repo:
+                raise CloudDiveError(
+                    f"Invalid CNB secrets repository '{resolved_secrets_repo}'. Expected '<owner>/secrets'."
+                )
+            secrets_filename = f"clouddive-{profile_slug}.yml"
+            provision_info = provision_cnb_private_repo(
+                api_endpoint=eff_api_endpoint or DEFAULT_API_ENDPOINT,
+                cnb_token=eff_cnb_token,
+                repo_slug=final_repo,
+                branch=eff_branch,
+                image=resolved_image,
+                secrets_repo=resolved_secrets_repo,
+                secrets_filename=secrets_filename,
+                port=eff_port,
+                state_tag=eff_tag,
+                profile_name=profile_name,
+                env=env,
+            )
+        else:
+            provision_info = provision_github_private_repo(
+                api_endpoint=eff_api_endpoint or DEFAULT_GITHUB_API_ENDPOINT,
+                github_token=eff_github_token,
+                repo_slug=final_repo,
+                branch=branch or existing_profile_cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or "",
+                image=resolved_image,
+                port=eff_port,
+                state_tag=eff_tag,
+                profile_name=profile_name,
+            )
+            if provision_info.get("branch"):
+                eff_branch = provision_info["branch"]
 
     # Always ensure an isolated profile has its own dedicated API token & archive key.
     need_fresh_keys = bool(generate_keys) or (not api_token and not existing_profile_sec.get("CLOUDDIVE_API_TOKEN"))
@@ -1520,28 +2312,84 @@ def op_profile_init(
         "_is_subprofile": True,
     }
 
+    keys_sink = {}
     out = op_init(
         profile_cfg,
         backend=final_backend,
-        repo=repo,
-        port=port,
-        state_tag=state_tag,
-        branch=branch,
-        api_endpoint=api_endpoint,
-        cnb_token=eff_cnb_token,
-        github_token=eff_github_token,
-        machine=machine,
-        location=location,
+        repo=final_repo or None,
+        port=eff_port,
+        state_tag=eff_tag,
+        branch=eff_branch,
+        api_endpoint=eff_api_endpoint or None,
+        cnb_token=eff_cnb_token or None,
+        github_token=eff_github_token or None,
+        machine=eff_machine,
+        location=eff_location,
         api_token=api_token,
         archive_key=archive_key,
         generate_keys=need_fresh_keys,
         force=force,
         interactive=interactive,
+        _keys_sink=keys_sink,
     )
     out["profile"] = profile_name
     out["profileDir"] = str(profile_dir)
     out["reusedCnbToken"] = reused_cnb_token
     out["reusedGithubToken"] = reused_github_token
+
+    if provision_info is not None:
+        out["repoCreated"] = provision_info["repoCreated"]
+        out["bootstrapFileWritten"] = provision_info["bootstrapFileWritten"]
+        out["bootstrapFile"] = provision_info["bootstrapFile"]
+        out["image"] = provision_info["image"]
+        if final_backend == "cnb":
+            out["secretsRepo"] = provision_info["secretsRepo"]
+            out["secretsFileName"] = provision_info["secretsFileName"]
+            out["secretsFileUrl"] = provision_info["secretsFileUrl"]
+            out["secretsSynced"] = False
+            out["needsSecretsPaste"] = True
+            if keys_sink.get("api_token") and keys_sink.get("archive_key"):
+                snippet = (
+                    f'allow_slugs: ["{out["repo"]}"]\n'
+                    f'CLOUDDIVE_API_TOKEN: "{keys_sink["api_token"]}"\n'
+                    f'CLOUDDIVE_ARCHIVE_KEY: "{keys_sink["archive_key"]}"\n'
+                )
+                out["secretsSnippet"] = snippet
+                out["secretYamlSnippet"] = snippet
+            else:
+                out["secretsSnippet"] = out.get("secretYamlSnippet", "")
+            out["nextStep"] = (
+                f"CNB secret repositories do not allow API writes. Paste the 3-line YAML into "
+                f"{provision_info['secretsFileUrl']} and then run `clouddive up --profile {profile_name}`."
+            )
+        else:
+            out["secretsSettingsUrl"] = provision_info["secretsSettingsUrl"]
+            if keys_sink.get("api_token") and keys_sink.get("archive_key"):
+                synced, sync_note = _sync_github_codespaces_secrets(
+                    repo_slug=out["repo"],
+                    github_token=keys_sink.get("github_token") or eff_github_token,
+                    api_token=keys_sink["api_token"],
+                    archive_key=keys_sink["archive_key"],
+                    env=env,
+                )
+                out["secretsSynced"] = synced
+                out["needsSecretsPaste"] = not synced
+                if sync_note:
+                    out["secretsSyncNote"] = sync_note
+                if out.get("githubSecretsSnippet"):
+                    out["secretsSnippet"] = out["githubSecretsSnippet"]
+                out["nextStep"] = (
+                    f"Ready! Run `clouddive up --profile {profile_name}` to boot your isolated GitHub Codespace."
+                    if synced
+                    else (
+                        f"Add CLOUDDIVE_API_TOKEN and CLOUDDIVE_ARCHIVE_KEY at {provision_info['secretsSettingsUrl']} "
+                        f"and then run `clouddive up --profile {profile_name}`."
+                    )
+                )
+            else:
+                out["secretsSynced"] = False
+                out["needsSecretsPaste"] = False
+                out["secretsSnippet"] = ""
     return out
 
 
@@ -1566,6 +2414,86 @@ def op_profile_delete(cfg, name):
 
 
 def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+    meta = cfg.get("_profile_meta") or {}
+    auto_provisioned = False
+    provision_summary = None
+    if (
+        meta.get("bot_mode") == "isolated"
+        and meta.get("profile") not in ("", "default")
+        and not meta.get("explicit_config_dir")
+        and not meta.get("initialized")
+        and meta.get("auto_create_repo")
+    ):
+        pname = meta["profile"]
+        if log_stderr:
+            print(
+                f"Isolated profile '{pname}' is not initialized; CLOUDDIVE_AUTO_CREATE_REPO=true -> provisioning private repository...",
+                file=sys.stderr,
+            )
+        prov = op_profile_init(
+            cfg,
+            name=pname,
+            backend=cfg.get("_backend_override") or None,
+            repo=cfg.get("_repo_override") or None,
+            branch=branch,
+            machine=machine,
+            location=location,
+            create_repo=True,
+            generate_keys=True,
+            interactive=False,
+        )
+        auto_provisioned = True
+        provision_summary = {
+            "repo": prov.get("repo", ""),
+            "backend": prov.get("backend", ""),
+            "repoCreated": bool(prov.get("repoCreated")),
+            "bootstrapFileWritten": bool(prov.get("bootstrapFileWritten")),
+            "bootstrapFile": prov.get("bootstrapFile", ""),
+            "secretsSynced": bool(prov.get("secretsSynced")),
+        }
+        if prov.get("backend") == "github" and prov.get("secretsSynced") is True:
+            cfg = load_config(
+                env=cfg.get("_env"),
+                repo_override=cfg.get("_repo_override") or None,
+                backend_override=cfg.get("_backend_override") or None,
+                profile_override=pname,
+                mode_override=cfg.get("_mode_override") or None,
+            )
+        else:
+            details = {
+                "autoProvisioned": True,
+                "needsSecretsPaste": True,
+                "secretsSynced": False,
+                "profile": pname,
+                "backend": prov.get("backend", ""),
+                "repo": prov.get("repo", ""),
+                "repoCreated": bool(prov.get("repoCreated")),
+                "bootstrapFileWritten": bool(prov.get("bootstrapFileWritten")),
+                "bootstrapFile": prov.get("bootstrapFile", ""),
+                "secretsFileUrl": prov.get("secretsFileUrl", ""),
+                "secretsSettingsUrl": prov.get("secretsSettingsUrl", ""),
+                "secretsSnippet": prov.get("secretsSnippet", ""),
+                "nextCommand": f"clouddive up --profile {pname}",
+            }
+            if prov.get("secretsSyncNote"):
+                details["secretsSyncNote"] = prov["secretsSyncNote"]
+            if prov.get("backend") == "cnb":
+                msg = (
+                    f"Auto-provisioned private CNB repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.cnb.yml')}' "
+                    f"for isolated profile '{pname}', but CNB secret repositories forbid API writes. "
+                    f"Paste the 3-line YAML into {prov.get('secretsFileUrl', '')} and then run "
+                    f"`clouddive up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
+                )
+            else:
+                msg = (
+                    f"Auto-provisioned private GitHub repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.devcontainer/devcontainer.json')}' "
+                    f"for isolated profile '{pname}', but GitHub Codespaces Secrets were not synced automatically "
+                    f"({prov.get('secretsSyncNote') or 'gh CLI unavailable'}). "
+                    f"Add CLOUDDIVE_API_TOKEN and CLOUDDIVE_ARCHIVE_KEY at {prov.get('secretsSettingsUrl', '')} "
+                    f"and then run `clouddive up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
+                )
+            raise CloudDiveError(msg, exit_code=1, details=details)
+
     require_config(cfg)
     res = get_backend(cfg).up(
         branch=branch,
@@ -1576,6 +2504,9 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
     )
     if isinstance(res, dict):
         res.update(_profile_summary_fields(cfg))
+        if auto_provisioned:
+            res["autoProvisioned"] = True
+            res["provisionResult"] = provision_summary
     return res
 
 
@@ -2791,11 +3722,14 @@ def handle_mcp_request(cfg, req):
                 },
             }
         except CloudDiveError as err:
+            err_payload = {"ok": False, "error": str(err)}
+            if isinstance(err.details, dict):
+                err_payload.update(err.details)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(err)}, ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps(err_payload, ensure_ascii=False)}],
                     "isError": True,
                 },
             }
@@ -2902,6 +3836,8 @@ def cmd_up(cfg, args):
     else:
         print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({'new workspace' if out['startedNew'] else 'reused running workspace'})")
         print(f"  Mode:       {out.get('botMode', DEFAULT_BOT_MODE)} (profile={out.get('profile', 'default')})")
+        if out.get("autoProvisioned"):
+            print("  Auto-Prov:  provisioned isolated private repo & synced secrets")
         print(f"  Repo:       {out['repo']}")
         print(f"  SN:         {out['sn']}")
         if out.get("machine"):
@@ -3381,6 +4317,9 @@ def cmd_profile_status(cfg, args):
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
     print(f"Bot Mode:        {out['botMode']} (source={out['modeSource']}, persisted={out['persistedBotMode']})")
+    print(f"Auto-Create:     {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
+    if out.get("secretsRepo"):
+        print(f"Secrets Repo:    {out['secretsRepo']}")
     req_note = f" (requested={out['requestedProfile']})" if out.get("requestedProfile") else ""
     print(f"Active Profile:  {out['profile']}{req_note}")
     print(f"Active Config:   {out['configDir']}{' [CLOUDDIVE_CONFIG_DIR]' if out.get('explicitConfigDir') else ''}")
@@ -3395,11 +4334,19 @@ def cmd_profile_status(cfg, args):
 
 
 def cmd_profile_mode(cfg, args):
-    out = op_profile_mode(cfg, args.target_mode)
+    out = op_profile_mode(
+        cfg,
+        args.target_mode,
+        auto_create=getattr(args, "auto_create", None),
+        secrets_repo=getattr(args, "secrets_repo", None),
+    )
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
     print(f"CloudDive bot mode updated: {out['previousMode']} -> {out['botMode']}")
+    print(f"  Auto-Create: {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
+    if out.get("secretsRepo"):
+        print(f"  Secrets Repo: {out['secretsRepo']}")
     print(f"  Config file: {out['configFile']}")
     if out["botMode"] == "shared":
         print("  Routing:     All bots share the default cloud desktop (~/.config/clouddive/).")
@@ -3412,7 +4359,7 @@ def cmd_profile_list(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
-    print(f"CloudDive profiles (mode={out['botMode']}, home={out['homeDir']}):")
+    print(f"CloudDive profiles (mode={out['botMode']}, autoCreate={out.get('autoCreateRepo', False)}, home={out['homeDir']}):")
     for p in out["profiles"]:
         state = f"backend={p['backend']} repo={p['repo']}" if p["initialized"] else "not initialized"
         print(f"  - {p['name']}: {state} ({p['path']})")
@@ -3421,9 +4368,11 @@ def cmd_profile_list(cfg, args):
 def cmd_profile_init(cfg, args):
     target_backend = getattr(args, "init_backend", None) or getattr(args, "backend", None)
     target_repo = getattr(args, "init_repo", None) or getattr(args, "repo", None)
+    create_repo = bool(getattr(args, "create_repo", False))
     interactive = (
         sys.stdin.isatty()
         and not args.non_interactive
+        and not create_repo
         and not (target_repo and (args.cnb_token or args.github_token or args.generate_keys))
     )
     out = op_profile_init(
@@ -3444,6 +4393,9 @@ def cmd_profile_init(cfg, args):
         generate_keys=args.generate_keys,
         force=args.force,
         interactive=interactive,
+        create_repo=create_repo,
+        secrets_repo=getattr(args, "secrets_repo", None),
+        image=getattr(args, "image", None),
     )
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -3451,22 +4403,37 @@ def cmd_profile_init(cfg, args):
     print(f"CloudDive profile '{out['profile']}' saved:")
     print(f"  Backend:      {out['backend']}")
     print(f"  Repo:         {out['repo']}")
+    if "repoCreated" in out:
+        print(f"  Remote Repo:  {'created new private repo' if out['repoCreated'] else 'verified existing private repo'}")
+    if "bootstrapFileWritten" in out:
+        bf = out.get("bootstrapFile", "")
+        print(f"  Bootstrap:    {bf} ({'written' if out['bootstrapFileWritten'] else 'already existed, untouched'})")
+    if out.get("image"):
+        print(f"  Image:        {out['image']}")
     if out.get("reusedCnbToken"):
         print("  CNB Token:    reused from default profile (~/.config/clouddive/secrets.env)")
     if out.get("reusedGithubToken"):
         print("  GitHub Token: reused from default profile (~/.config/clouddive/secrets.env)")
     print(f"  Config file:  {out['configFile']}")
     print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
-    if out.get("githubSecretsSnippet"):
-        print("\nAdd these dedicated secrets in GitHub -> Repo Settings -> Secrets and variables -> Codespaces:")
+    if out.get("backend") == "github" and out.get("secretsSynced"):
+        print("\nCodespaces Secrets synced automatically via `gh` CLI (CLOUDDIVE_API_TOKEN & CLOUDDIVE_ARCHIVE_KEY).")
+        print(f"Ready to boot: clouddive up --profile {out['profile']}")
+    elif out.get("githubSecretsSnippet"):
+        target_hint = out.get("secretsSettingsUrl") or "GitHub -> Repo Settings -> Secrets and variables -> Codespaces"
+        print(f"\nAdd these dedicated secrets at {target_hint}:")
         print("---")
         print(out["githubSecretsSnippet"].rstrip())
         print("---")
-    elif out.get("secretYamlSnippet"):
-        print(f"\nPaste these dedicated secrets into your CNB Secret Repository (e.g. <org>/secrets/-/blob/main/clouddive-{out['profile']}.yml):")
+    elif out.get("secretsSnippet") or out.get("secretYamlSnippet"):
+        snippet = out.get("secretsSnippet") or out.get("secretYamlSnippet")
+        target_hint = out.get("secretsFileUrl") or f"<org>/secrets/-/blob/main/clouddive-{out['profile']}.yml"
+        print(f"\nPaste these 3 lines into your CNB Secret Repository ({target_hint}):")
         print("---")
-        print(out["secretYamlSnippet"].rstrip())
+        print(snippet.rstrip())
         print("---")
+        if out.get("nextStep"):
+            print(out["nextStep"])
 
 
 def cmd_profile_delete(cfg, args):
@@ -3545,6 +4512,25 @@ def build_parser():
 
     p_pr_md = pr_sub.add_parser("mode", help="Switch global multi-bot mode between shared (one desktop) and isolated (per-profile desktops)")
     p_pr_md.add_argument("target_mode", choices=list(VALID_BOT_MODES), help="Target global bot mode (shared or isolated)")
+    p_pr_md.add_argument(
+        "--auto-create",
+        dest="auto_create",
+        action="store_true",
+        default=None,
+        help="Auto-provision private repo & profile when `up` hits an uninitialized isolated profile (persists CLOUDDIVE_AUTO_CREATE_REPO=true)",
+    )
+    p_pr_md.add_argument(
+        "--no-auto-create",
+        dest="auto_create",
+        action="store_false",
+        help="Disable automatic private repo provisioning (persists CLOUDDIVE_AUTO_CREATE_REPO=false)",
+    )
+    p_pr_md.add_argument(
+        "--secrets-repo",
+        dest="secrets_repo",
+        default=None,
+        help="Persist default CNB secrets repository slug (e.g. <owner>/secrets) as CLOUDDIVE_SECRETS_REPO",
+    )
     p_pr_md.add_argument("--json", action="store_true")
     p_pr_md.set_defaults(func=cmd_profile_mode)
 
@@ -3556,7 +4542,10 @@ def build_parser():
     p_pr_in = pr_sub.add_parser("init", help="Initialize an isolated per-bot profile under ~/.config/clouddive/profiles/<name>/")
     p_pr_in.add_argument("name", help="Profile name (e.g. coder, ops, researcher; ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)")
     p_pr_in.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
-    p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile")
+    p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile (auto-derived as <owner>/clouddive-<name> with --create-repo)")
+    p_pr_in.add_argument("--create-repo", dest="create_repo", action="store_true", help="Automatically verify/create a remote PRIVATE repo, push bootstrap config (.cnb.yml / .devcontainer/devcontainer.json), and sync GitHub Codespaces secrets via `gh` when available")
+    p_pr_in.add_argument("--secrets-repo", dest="secrets_repo", default=None, help="CNB secrets repository slug (e.g. <owner>/secrets; overrides CLOUDDIVE_SECRETS_REPO and default <owner>/secrets)")
+    p_pr_in.add_argument("--image", default=None, help="Override base Docker image written into .cnb.yml or .devcontainer/devcontainer.json")
     p_pr_in.add_argument("--port", default=None)
     p_pr_in.add_argument("--state-tag", default=None)
     p_pr_in.add_argument("--branch", default=None)
@@ -3867,6 +4856,9 @@ def main():
         )
         args.func(cfg, args)
     except CloudDiveError as err:
+        if getattr(args, "json", False) and isinstance(err.details, dict) and err.details.get("needsSecretsPaste"):
+            payload = {"ok": False, "error": str(err), **err.details}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         print(f"ERROR: {err}", file=sys.stderr)
         sys.exit(err.exit_code)
 

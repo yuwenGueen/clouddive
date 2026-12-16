@@ -1,6 +1,6 @@
 ---
 name: clouddive
-description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多 Bot 共用/独立隔离一键开关（`clouddive profile mode shared|isolated` + `--profile <name>` / `CLOUDDIVE_PROFILE`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
+description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多 Bot 共用/独立隔离一键开关与私有仓自动创建（`clouddive profile mode shared|isolated [--auto-create]` + `profile init <name> --create-repo` + `--profile <name>` / `CLOUDDIVE_PROFILE`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
 ---
 
 # CloudDive — 支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面
@@ -18,7 +18,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
   # 在 Orca 中（自动开机、开目标网址、推送指引条、复用已有 Orca 标签页或右分屏打开、移交控制权、底部弹出醒目绿色 Return 悬浮条、阻塞等待并自动清理浮层）：
   clouddive handoff --url "https://example.com/login" --message "请完成扫码/账号登录，完成后点击画面底部绿色按钮交还控制权" --open orca-tab --json
 
-  # 在非 Orca 环境中（弹出无地址栏独立小窗）：
+  # 在 Cindy 及其他非 Orca 客户端中（弹出无地址栏独立小窗，并务必把返回的 viewerUrl 链接发给用户）：
   clouddive handoff --url "https://example.com/login" --message "请完成登录，完成后点底部按钮交还" --open window --json
   ```
 
@@ -29,21 +29,26 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 - 若尚未初始化：
   - CNB 后端：`clouddive init --repo <你的组织>/<你的私有仓> --generate-keys`
   - GitHub Codespaces 后端：先确保 `gh auth refresh -s codespace`，再执行 `clouddive init --backend github --repo <你的用户名>/<你的私有仓> --generate-keys`（默认 `basicLinux32gb` 2 核吃满免费 60 小时/月，支持 `clouddive up --machine ... --location ...`）。
-- **多 Bot 共用 / 隔离开关（`clouddive profile`）**：
+- **多 Bot 共用 / 隔离开关与自动建私有仓（`clouddive profile`）**：
   - 全局参数 `--profile <name>` / `--mode <shared|isolated>`（及环境变量 `CLOUDDIVE_PROFILE` / `CLOUDDIVE_BOT_MODE`，同样支持 `clouddive mcp --profile <name> --mode ...`）。
   - 路由优先级：显式 `CLOUDDIVE_CONFIG_DIR` 始终优先（100% 向后兼容）> 有效模式（`--mode` > `CLOUDDIVE_BOT_MODE` > 根 `config.env` > 默认 `shared`）。
   - **`shared` 模式（默认，多 Bot 共用）**：执行 `clouddive profile mode shared` 后，无论各个 Bot 是否传了 `--profile <bot>` / `CLOUDDIVE_PROFILE=<bot>`，统一路由到 `~/.config/clouddive/` 共用同一台云桌面。
-  - **`isolated` 模式（各 Bot 各用各的）**：执行 `clouddive profile mode isolated` 后，带 `--profile <bot>` 的 Bot 路由到 `~/.config/clouddive/profiles/<bot>/`；**若该 profile 未初始化会直接报错并拒绝静默串台到默认云主机**，请引导用户运行 `clouddive profile init <bot> --repo <org>/clouddive-<bot> --generate-keys`（自动复用默认 `CNB_TOKEN`/`GITHUB_TOKEN` 并生成独立网关/存档密钥）或切回 `clouddive profile mode shared`。
+  - **`isolated` 模式（各 Bot 各用各的）**：执行 `clouddive profile mode isolated` 后，带 `--profile <bot>` 的 Bot 路由到 `~/.config/clouddive/profiles/<bot>/`；**若该 profile 未初始化，默认（`CLOUDDIVE_AUTO_CREATE_REPO=false`）直接报错并拒绝静默串台到默认云主机**，请引导用户运行 `clouddive profile init <bot> --create-repo`、开启 `clouddive profile mode isolated --auto-create` 或切回 `clouddive profile mode shared`。
+  - **自动建私有仓（`--create-repo` / `CLOUDDIVE_AUTO_CREATE_REPO=true`）**：
+    - `clouddive profile init <bot> --create-repo`（可省略 `--repo`，自动从根 `CLOUDDIVE_REPO` 提取 `<owner>` 推导 `<owner>/clouddive-<slug>`；可选 `--secrets-repo <owner>/secrets`、`--image <url>`）：写入前**强制校验目标仓可见性**，若已存在且为公开/非私有仓（CNB `visibility_level != Private` 或 GitHub `private !== true`），立即 `SECURITY REFUSAL` 拒写。
+    - **GitHub 后端（100% 全自动）**：自动建私有仓 + 幂等写 `.devcontainer/devcontainer.json` + 若 `gh` 可用则经 stdin 自动注入 Codespaces Secrets（`secretsSynced: true`）；开启 `--auto-create` 后首次 `clouddive up`（CLI/MCP）直接建仓并开机。
+    - **CNB 后端（自动建仓与 `.cnb.yml`）**：自动建私有仓 + 通过用完即删的 `0700` `GIT_ASKPASS` 幂等推送 `.cnb.yml`；因 CNB 密钥仓 API 禁写，返回 `needsSecretsPaste: true`、`secretsFileUrl` 与 3 行 YAML，用户粘贴后重跑 `clouddive up --profile <bot>` 即可开机。
   - 常用命令：
     ```bash
     clouddive profile status --json
     clouddive profile list --json
     clouddive profile mode shared
-    clouddive profile mode isolated
-    clouddive profile init <bot> --repo <org>/clouddive-<bot> --generate-keys
+    clouddive profile mode isolated --auto-create [--secrets-repo <org>/secrets]
+    clouddive profile mode isolated --no-auto-create
+    clouddive profile init <bot> --create-repo [--image <url>] [--secrets-repo <org>/secrets]
     clouddive profile delete <bot>
     ```
-  - `clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均返回 `"botMode"` 与 `"profile"` 字段，便于确认当前命中的云桌面。
+  - `clouddive profile status --json` 输出 `autoCreateRepo` 与 `secretsRepo`；`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均返回 `"botMode"` 与 `"profile"` 字段，便于确认当前命中的云桌面。
 
 ## 标准工作流
 
@@ -115,7 +120,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      ```
 
 4. **人机接管与自动续跑（登录 / 扫码 / 验证码）**：
-   - 优先**一步调用** `clouddive handoff --url "<url>" --message "<简明提示>" --open orca-tab --timeout 300 --json`（非 Orca 用 `--open window`；MCP 用 `clouddive_handoff`）。
+   - 优先**一步调用** `clouddive handoff --url "<url>" --message "<简明提示>" --open orca-tab --timeout 300 --json`（在 Cindy 及其他非 Orca 客户端用 `--open window` 并把返回的 `viewerUrl` 发给用户；MCP 用 `clouddive_handoff`）。
    - 该命令会在几秒内完成开机、打开页面、挂起指引条、复用/打开画面、移交控制权并推 SSE `waitingCount: 1`，画面底部弹出绿色脉冲 **`Bot waiting for you · [ ✓ Done · Return to Agent ]`** 悬浮条；用户点击后毫秒级唤醒返回最新页面 URL/标题并自动清空提示浮层。
    - 若超时（`timedOut: true`，退出码 `124`），礼貌提醒用户并询问是否继续等待。
    - 用户也可随时直接在画面点击/输入（Direct Takeover）或**连按两下 `Esc`** 主动抢权；需要底层控制权原语时可用 `clouddive control user|agent` 与 `clouddive control wait --until agent --timeout 300 --json`。
