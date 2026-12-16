@@ -3105,6 +3105,598 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_live_setup_non_interactive_lossless_cnb_placeholders_and_stdin(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-live-setup"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        orig_cnb_tok = "cnb_orig_keep_secret_1111"
+        orig_api_tok = "api_orig_keep_secret_2222"
+        orig_arc_key = "arc_orig_keep_secret_3333"
+        (home_dir / "config.env").write_text(
+            "# User custom comment\n"
+            "CLOUDDIVE_BACKEND=cnb\n"
+            "CLOUDDIVE_REPO=demo-org/desk-voice\n"
+            "CLOUDDIVE_BOT_MODE=isolated\n"
+            "CLOUDDIVE_SECRETS_REPO=demo-org/secrets\n"
+            "CLOUDDIVE_SECRETS_FILE=clouddive-bots.yml\n"
+            "CUSTOM_KEEP=yes\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            f"CNB_TOKEN={orig_cnb_tok}\n"
+            f"CLOUDDIVE_API_TOKEN={orig_api_tok}\n"
+            f"CLOUDDIVE_ARCHIVE_KEY={orig_arc_key}\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o644)  # verify live setup tightens to 0600
+
+        env = self._isolated_home_env(home_dir)
+        qwen_secret = "sk-qwen-live-super-secret-98765"
+
+        # 1. --api-key-stdin with qwen + shared wildcard CNB secrets file
+        p1 = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "qwen",
+                "--voice", "Serena",
+                "--model", "qwen3.8-omni-flash-realtime-custom",
+                "--target", "both",
+                "--api-key-stdin",
+                "--json",
+            ],
+            input=qwen_secret + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        combined1 = p1.stdout + p1.stderr
+        for sec in (qwen_secret, orig_cnb_tok, orig_api_tok, orig_arc_key):
+            self.assertNotIn(sec, combined1)
+
+        out1 = json.loads(p1.stdout)
+        self.assertTrue(out1["ok"])
+        self.assertEqual(out1["provider"], "qwen")
+        self.assertEqual(out1["voice"], "Serena")
+        self.assertEqual(out1["model"], "qwen3.8-omni-flash-realtime-custom")
+        self.assertEqual(out1["secretEnv"], "DASHSCOPE_API_KEY")
+        self.assertTrue(out1["localConfigUpdated"])
+        self.assertTrue(out1["localKeySaved"])
+        self.assertTrue(out1["localKeyConfigured"])
+        self.assertEqual(out1["cloudGuidance"]["backend"], "cnb")
+        self.assertEqual(out1["cloudGuidance"]["secretsMode"], "shared-file")
+        self.assertEqual(
+            out1["cloudGuidance"]["secretsFileUrl"],
+            "https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-bots.yml",
+        )
+        yaml1 = out1["cloudGuidance"]["yamlSnippet"]
+        self.assertIn('DASHSCOPE_API_KEY: "<YOUR_DASHSCOPE_API_KEY>"', yaml1)
+        self.assertIn('CLOUDDIVE_LIVE_PROVIDER: "qwen"', yaml1)
+        self.assertIn('CLOUDDIVE_LIVE_VOICE: "Serena"', yaml1)
+        self.assertIn('CLOUDDIVE_LIVE_QWEN_MODEL: "qwen3.8-omni-flash-realtime-custom"', yaml1)
+        self.assertNotIn(qwen_secret, yaml1)
+
+        # Verify lossless config.env + 0600 secrets.env preserving all original values
+        cfg_raw = (home_dir / "config.env").read_text("utf-8")
+        self.assertIn("# User custom comment", cfg_raw)
+        self.assertIn("CUSTOM_KEEP=yes", cfg_raw)
+        self.assertIn("CLOUDDIVE_REPO=demo-org/desk-voice", cfg_raw)
+        self.assertIn("CLOUDDIVE_LIVE_PROVIDER=qwen", cfg_raw)
+        self.assertIn("CLOUDDIVE_LIVE_VOICE=Serena", cfg_raw)
+        self.assertIn("CLOUDDIVE_LIVE_QWEN_MODEL=qwen3.8-omni-flash-realtime-custom", cfg_raw)
+
+        sec_path = home_dir / "secrets.env"
+        self.assertEqual(stat.S_IMODE(sec_path.stat().st_mode), 0o600)
+        sec_vals = self.cli.parse_env_file(sec_path)
+        self.assertEqual(sec_vals["CNB_TOKEN"], orig_cnb_tok)
+        self.assertEqual(sec_vals["CLOUDDIVE_API_TOKEN"], orig_api_tok)
+        self.assertEqual(sec_vals["CLOUDDIVE_ARCHIVE_KEY"], orig_arc_key)
+        self.assertEqual(sec_vals["DASHSCOPE_API_KEY"], qwen_secret)
+
+        # 2. Custom provider + switch back to default glm clears stale CLOUDDIVE_LIVE_MODEL
+        custom_secret = "sk-custom-rt-secret-4444"
+        p_custom = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "custom",
+                "--ws-url", "wss://rt.example.test/v1/realtime",
+                "--model", "my-rt-v1",
+                "--voice", "alloy",
+                "--api-key", custom_secret,
+                "--target", "both",
+                "--non-interactive",
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn(custom_secret, p_custom.stdout + p_custom.stderr)
+        out_custom = json.loads(p_custom.stdout)
+        self.assertIn('CLOUDDIVE_LIVE_API_KEY: "<YOUR_CLOUDDIVE_LIVE_API_KEY>"', out_custom["cloudGuidance"]["yamlSnippet"])
+        self.assertIn('CLOUDDIVE_LIVE_WS_URL: "wss://rt.example.test/v1/realtime"', out_custom["cloudGuidance"]["yamlSnippet"])
+        self.assertEqual(self.cli.parse_env_file(home_dir / "config.env").get("CLOUDDIVE_LIVE_MODEL"), "my-rt-v1")
+
+        glm_secret = "sk-glm-secret-5555"
+        p_glm = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "glm",
+                "--api-key", glm_secret,
+                "--target", "local",
+                "--non-interactive",
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn(glm_secret, p_glm.stdout + p_glm.stderr)
+        out_glm = json.loads(p_glm.stdout)
+        self.assertEqual(out_glm["provider"], "glm")
+        self.assertEqual(out_glm["model"], "glm-realtime-air")
+        self.assertEqual(out_glm["voice"], "tongtong")
+        self.assertIsNone(out_glm["cloudGuidance"])
+        cfg_after_glm = self.cli.parse_env_file(home_dir / "config.env")
+        self.assertEqual(cfg_after_glm.get("CLOUDDIVE_LIVE_PROVIDER"), "glm")
+        self.assertNotIn("CLOUDDIVE_LIVE_MODEL", cfg_after_glm)
+        sec_after_glm = self.cli.parse_env_file(sec_path)
+        self.assertEqual(sec_after_glm.get("DASHSCOPE_API_KEY"), qwen_secret)
+        self.assertEqual(sec_after_glm.get("ZHIPU_API_KEY"), glm_secret)
+        self.assertEqual(sec_after_glm.get("CLOUDDIVE_LIVE_API_KEY"), custom_secret)
+
+        # 3. Single-repo CNB mode (no CLOUDDIVE_SECRETS_FILE) & per-bot isolated mode URL derivation
+        home_single = Path(self.tmp.name) / "clouddive-home-cnb-single"
+        home_single.mkdir(parents=True, exist_ok=True)
+        (home_single / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/my-single-desk\n",
+            encoding="utf-8",
+        )
+        env_single = self._isolated_home_env(home_single)
+        p_single = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "openai",
+                "--target", "cloud",
+                "--non-interactive",
+                "--json",
+            ],
+            env=env_single,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_single = json.loads(p_single.stdout)
+        self.assertFalse(out_single["localConfigUpdated"])
+        self.assertFalse(out_single["localKeySaved"])
+        self.assertEqual(out_single["model"], "gpt-realtime")
+        self.assertEqual(out_single["voice"], "alloy")
+        self.assertEqual(out_single["cloudGuidance"]["secretsMode"], "single-repo")
+        self.assertEqual(
+            out_single["cloudGuidance"]["secretsFileUrl"],
+            "https://cnb.cool/demo-org/secrets/-/blob/main/clouddive.yml",
+        )
+        self.assertIn('OPENAI_API_KEY: "<YOUR_OPENAI_API_KEY>"', out_single["cloudGuidance"]["yamlSnippet"])
+
+        # Per-bot isolated CNB URL derivation with --project/--profile/--mode
+        p_perbot = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH),
+                "--project", "app-alpha", "--profile", "bot-one", "--mode", "isolated",
+                "live", "setup",
+                "--provider", "gemini",
+                "--target", "cloud",
+                "--non-interactive",
+                "--json",
+            ],
+            env=env_single,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_perbot = json.loads(p_perbot.stdout)
+        self.assertEqual(out_perbot["project"], "app-alpha")
+        self.assertEqual(out_perbot["profile"], "bot-one")
+        self.assertEqual(out_perbot["model"], "gemini-4-live")
+        self.assertEqual(out_perbot["voice"], "Aoede")
+        self.assertEqual(out_perbot["cloudGuidance"]["secretsMode"], "per-bot")
+        self.assertEqual(
+            out_perbot["cloudGuidance"]["secretsFileUrl"],
+            "https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-app-alpha-bot-one.yml",
+        )
+
+        # Reject passing both --api-key and --api-key-stdin
+        p_both_keys = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "qwen", "--api-key", "sk-a", "--api-key-stdin", "--non-interactive",
+            ],
+            input="sk-b\n",
+            env=env_single,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(p_both_keys.returncode, 0)
+
+    def test_live_setup_interactive_wizard_and_skip_key_guidance(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-live-tty"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (home_dir / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/desk-tty\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            "CNB_TOKEN=tok-cnb-keep\nCLOUDDIVE_API_TOKEN=tok-api-keep\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o600)
+        env = self._isolated_home_env(home_dir)
+
+        # 1. Interactive 3-step wizard selecting 1 (qwen), default voice, default model, entering secret, target 1 (both)
+        entered_secret = "sk-interactive-qwen-secret-7777"
+        p_int = subprocess.run(
+            [sys.executable, str(CLI_PATH), "live", "setup"],
+            input=f"1\n\n\n{entered_secret}\n1\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        combined = p_int.stdout + p_int.stderr
+        self.assertIn("[Step 1/3]", combined)
+        self.assertIn("[Step 2/3]", combined)
+        self.assertIn("[Step 3/3]", combined)
+        self.assertIn("https://bailian.console.aliyun.com/", combined)
+        self.assertIn("https://aistudio.google.com/apikey", combined)
+        self.assertIn("https://open.bigmodel.cn/usercenter/apikeys", combined)
+        self.assertIn("https://platform.openai.com/api-keys", combined)
+        self.assertIn("<YOUR_DASHSCOPE_API_KEY>", combined)
+        self.assertNotIn(entered_secret, combined)
+        self.assertEqual(self.cli.parse_env_file(home_dir / "secrets.env").get("DASHSCOPE_API_KEY"), entered_secret)
+        self.assertEqual(self.cli.parse_env_file(home_dir / "config.env").get("CLOUDDIVE_LIVE_PROVIDER"), "qwen")
+        self.assertEqual(self.cli.parse_env_file(home_dir / "config.env").get("CLOUDDIVE_LIVE_VOICE"), "Tina")
+
+        # 2. Interactive 3-step wizard skipping API key (Enter) -> guidance only, no empty key written
+        home_skip = Path(self.tmp.name) / "clouddive-home-live-skip"
+        home_skip.mkdir(parents=True, exist_ok=True)
+        (home_skip / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/desk-skip\n",
+            encoding="utf-8",
+        )
+        env_skip = self._isolated_home_env(home_skip)
+        p_skip = subprocess.run(
+            [sys.executable, str(CLI_PATH), "live", "setup", "--json"],
+            input="3\nKore\n\n\n1\n",
+            env=env_skip,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_skip = json.loads(p_skip.stdout)
+        self.assertTrue(out_skip["ok"])
+        self.assertEqual(out_skip["provider"], "gemini")
+        self.assertEqual(out_skip["voice"], "Kore")
+        self.assertEqual(out_skip["model"], "gemini-4-live")
+        self.assertFalse(out_skip["localKeySaved"])
+        self.assertFalse(out_skip["localKeyConfigured"])
+        self.assertFalse((home_skip / "secrets.env").exists())
+        self.assertIn('GEMINI_API_KEY: "<YOUR_GEMINI_API_KEY>"', out_skip["cloudGuidance"]["yamlSnippet"])
+
+    def test_live_setup_github_sync_via_gh_stdin_and_cloud_only_mode(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-live-gh"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (home_dir / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=github\nCLOUDDIVE_REPO=demo-user/desk-gh\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            "GITHUB_TOKEN=ghp_dummy_keep_0001\nCLOUDDIVE_API_TOKEN=api_dummy_keep_0002\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o600)
+
+        fake_bin = Path(self.tmp.name) / "fake-gh-bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        gh_log = Path(self.tmp.name) / "gh-calls.jsonl"
+        fake_gh = fake_bin / "gh"
+        fake_gh.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "stdin_val = sys.stdin.read()\n"
+            f"with open({str(gh_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'stdin': stdin_val}) + '\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_gh, 0o755)
+
+        env = self._isolated_home_env(
+            home_dir,
+            CLOUDDIVE_DISABLE_GH_CLI="0",
+            PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+        )
+        gem_secret = "AIza-fake-gemini-secret-gh-sync-12345"
+
+        # 1. --target cloud --sync-github pushes via stdin pipe, does NOT write local files, zero leak
+        p_cloud = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "gemini",
+                "--voice", "Kore",
+                "--target", "cloud",
+                "--api-key-stdin",
+                "--sync-github",
+                "--json",
+            ],
+            input=gem_secret + "\n",
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        combined = p_cloud.stdout + p_cloud.stderr
+        self.assertNotIn(gem_secret, combined)
+        self.assertNotIn("ghp_dummy_keep_0001", combined)
+        out = json.loads(p_cloud.stdout)
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["localConfigUpdated"])
+        self.assertFalse(out["localKeySaved"])
+        self.assertFalse(out["localKeyConfigured"])
+        cg = out["cloudGuidance"]
+        self.assertEqual(cg["backend"], "github")
+        self.assertEqual(cg["secretsSettingsUrl"], "https://github.com/demo-user/desk-gh/settings/secrets/codespaces")
+        self.assertTrue(cg["synced"])
+        self.assertEqual(cg["syncedSecrets"], ["GEMINI_API_KEY", "CLOUDDIVE_LIVE_PROVIDER", "CLOUDDIVE_LIVE_VOICE"])
+
+        recorded = [json.loads(ln) for ln in gh_log.read_text("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(recorded), 3)
+        by_secret = {r["argv"][2]: r for r in recorded}
+        self.assertEqual(
+            by_secret["GEMINI_API_KEY"]["argv"],
+            ["secret", "set", "GEMINI_API_KEY", "--app", "codespaces", "--repo", "demo-user/desk-gh"],
+        )
+        self.assertEqual(by_secret["GEMINI_API_KEY"]["stdin"], gem_secret)
+        # Ensure secret NEVER appeared in argv
+        for r in recorded:
+            self.assertNotIn(gem_secret, " ".join(r["argv"]))
+        self.assertEqual(by_secret["CLOUDDIVE_LIVE_PROVIDER"]["stdin"], "gemini")
+        self.assertEqual(by_secret["CLOUDDIVE_LIVE_VOICE"]["stdin"], "Kore")
+        # Local files untouched by --target cloud
+        self.assertNotIn("GEMINI_API_KEY", self.cli.parse_env_file(home_dir / "secrets.env"))
+
+        # 2. Without --sync-github, returns exact ghCommands and settings URL without calling gh
+        gh_log.unlink()
+        p_guide = subprocess.run(
+            [
+                sys.executable, str(CLI_PATH), "live", "setup",
+                "--provider", "openai",
+                "--target", "cloud",
+                "--non-interactive",
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out_g = json.loads(p_guide.stdout)
+        self.assertFalse(out_g["cloudGuidance"]["synced"])
+        self.assertFalse(gh_log.exists())
+        self.assertIn(
+            "gh secret set OPENAI_API_KEY --app codespaces --repo demo-user/desk-gh",
+            out_g["cloudGuidance"]["ghCommands"],
+        )
+
+    def test_cmd_live_auto_loads_config_and_respects_shell_and_cli_precedence(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-live-run"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (home_dir / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/desk-run\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            "CNB_TOKEN=tok-cnb-run\nCLOUDDIVE_API_TOKEN=tok-api-run\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o600)
+
+        base_env = self._isolated_home_env(home_dir)
+        cfg_setup = self.cli.load_config(env=base_env)
+        self.cli.op_live_setup(
+            cfg_setup,
+            provider="qwen",
+            voice="Serena",
+            model="qwen3.8-omni-flash-realtime-test",
+            target="local",
+            api_key="sk-file-qwen-key-111",
+            interactive=False,
+        )
+
+        # Also save a gemini key in secrets.env to test CLI provider switching
+        self.cli.update_env_file_key(home_dir / "secrets.env", "GEMINI_API_KEY", "sk-file-gemini-key-222", mode=0o600)
+
+        parser = self.cli.build_parser()
+        spawned_envs = []
+
+        class DummyProc:
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(cmd, env=None, **kw):
+            spawned_envs.append(dict(env or {}))
+            return DummyProc()
+
+        # 1. `clouddive live --no-browser` automatically loads config.env & secrets.env
+        cfg_clean = self.cli.load_config(env=base_env)
+        args_plain = parser.parse_args(["live", "--no-browser"])
+        with (
+            mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "http://127.0.0.1:1"}),
+            mock.patch.object(self.cli, "op_viewer", return_value={"viewerUrl": "http://127.0.0.1:1/viewer?embed=1"}),
+            mock.patch.object(self.cli.shutil, "which", return_value="/usr/bin/node"),
+            mock.patch.object(self.cli.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(self.cli.time, "sleep", return_value=None),
+            mock.patch.object(self.cli.sys, "stderr", io.StringIO()),
+        ):
+            self.cli.cmd_live(cfg_clean, args_plain)
+        self.assertEqual(len(spawned_envs), 1)
+        env1 = spawned_envs[0]
+        self.assertEqual(env1["CLOUDDIVE_LIVE_PROVIDER"], "qwen")
+        self.assertEqual(env1["CLOUDDIVE_LIVE_VOICE"], "Serena")
+        self.assertEqual(env1["CLOUDDIVE_LIVE_QWEN_MODEL"], "qwen3.8-omni-flash-realtime-test")
+        self.assertEqual(env1["DASHSCOPE_API_KEY"], "sk-file-qwen-key-111")
+
+        # 2. Shell env takes precedence over config.env & secrets.env
+        shell_override_env = {
+            **base_env,
+            "DASHSCOPE_API_KEY": "sk-shell-override-999",
+            "CLOUDDIVE_LIVE_VOICE": "Ryan",
+        }
+        cfg_shell = self.cli.load_config(env=shell_override_env)
+        with (
+            mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "http://127.0.0.1:1"}),
+            mock.patch.object(self.cli, "op_viewer", return_value={"viewerUrl": "http://127.0.0.1:1/viewer?embed=1"}),
+            mock.patch.object(self.cli.shutil, "which", return_value="/usr/bin/node"),
+            mock.patch.object(self.cli.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(self.cli.time, "sleep", return_value=None),
+            mock.patch.object(self.cli.sys, "stderr", io.StringIO()),
+        ):
+            self.cli.cmd_live(cfg_shell, args_plain)
+        env2 = spawned_envs[1]
+        self.assertEqual(env2["DASHSCOPE_API_KEY"], "sk-shell-override-999")
+        self.assertEqual(env2["CLOUDDIVE_LIVE_VOICE"], "Ryan")
+        self.assertEqual(env2["CLOUDDIVE_LIVE_PROVIDER"], "qwen")
+
+        # 3. Explicit CLI --provider gemini wins and does NOT leak Qwen's Serena voice into Gemini
+        args_cli_gem = parser.parse_args(["live", "--provider", "gemini", "--no-browser"])
+        with (
+            mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "http://127.0.0.1:1"}),
+            mock.patch.object(self.cli, "op_viewer", return_value={"viewerUrl": "http://127.0.0.1:1/viewer?embed=1"}),
+            mock.patch.object(self.cli.shutil, "which", return_value="/usr/bin/node"),
+            mock.patch.object(self.cli.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(self.cli.time, "sleep", return_value=None),
+            mock.patch.object(self.cli.sys, "stderr", io.StringIO()),
+        ):
+            self.cli.cmd_live(cfg_clean, args_cli_gem)
+        env3 = spawned_envs[2]
+        self.assertEqual(env3["CLOUDDIVE_LIVE_PROVIDER"], "gemini")
+        self.assertEqual(env3["GEMINI_API_KEY"], "sk-file-gemini-key-222")
+        self.assertNotIn("CLOUDDIVE_LIVE_VOICE", env3)
+
+        # 4. Re-running `clouddive init` preserves live config & voice keys
+        self.cli.op_init(cfg_clean, repo="demo-org/desk-run", interactive=False)
+        self.assertEqual(self.cli.parse_env_file(home_dir / "config.env").get("CLOUDDIVE_LIVE_PROVIDER"), "qwen")
+        self.assertEqual(self.cli.parse_env_file(home_dir / "secrets.env").get("DASHSCOPE_API_KEY"), "sk-file-qwen-key-111")
+
+    def test_doctor_non_blocking_voice_check_states_and_zero_leak(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-doc-voice"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (home_dir / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/desk-doc-voice\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            "CNB_TOKEN=tok-cnb-doc\nCLOUDDIVE_API_TOKEN=tok-api-doc\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o600)
+        env = self._isolated_home_env(home_dir)
+
+        # 1. Pure cloud desktop (no voice configured) -> voice=info, doctor ok=True, exit 0
+        p_info = subprocess.run(
+            [sys.executable, str(CLI_PATH), "doctor", "--skip-network", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_info = json.loads(p_info.stdout)
+        self.assertTrue(d_info["ok"])
+        v_chk_info = next(c for c in d_info["checks"] if c["id"] == "voice")
+        self.assertEqual(v_chk_info["status"], "info")
+        self.assertEqual(v_chk_info["provider"], "")
+        self.assertEqual(v_chk_info["voice"], "")
+        self.assertFalse(v_chk_info["localKeyConfigured"])
+        self.assertIn("clouddive live setup", v_chk_info["hint"])
+        self.assertEqual(d_info["voice"]["status"], "info")
+        self.assertFalse(d_info["voice"]["localKeyConfigured"])
+
+        # Text output also exits 0 and shows [i INFO]
+        p_info_txt = subprocess.run(
+            [sys.executable, str(CLI_PATH), "doctor", "--skip-network"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("[i INFO]", p_info_txt.stdout)
+        self.assertIn("clouddive live setup", p_info_txt.stdout)
+
+        # 2. Provider configured in config.env WITHOUT local key -> voice=warn, doctor STILL ok=True (exit 0)
+        self.cli.update_env_file_key(home_dir / "config.env", "CLOUDDIVE_LIVE_PROVIDER", "qwen")
+        self.cli.update_env_file_key(home_dir / "config.env", "CLOUDDIVE_LIVE_VOICE", "Tina")
+        p_warn = subprocess.run(
+            [sys.executable, str(CLI_PATH), "doctor", "--skip-network", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        d_warn = json.loads(p_warn.stdout)
+        self.assertTrue(d_warn["ok"])
+        v_chk_warn = next(c for c in d_warn["checks"] if c["id"] == "voice")
+        self.assertEqual(v_chk_warn["status"], "warn")
+        self.assertEqual(v_chk_warn["provider"], "qwen")
+        self.assertEqual(v_chk_warn["voice"], "Tina")
+        self.assertFalse(v_chk_warn["localKeyConfigured"])
+        self.assertEqual(v_chk_warn["missingEnv"], "DASHSCOPE_API_KEY")
+        self.assertIn("clouddive live setup --provider qwen", v_chk_warn["fix"])
+
+        # 3. Local key configured -> voice=pass, localKeyConfigured=True, ZERO key or fragment leak
+        voice_secret = "sk-qwen-doctor-never-leak-abcdef123456"
+        self.cli.update_env_file_key(home_dir / "secrets.env", "DASHSCOPE_API_KEY", voice_secret, mode=0o600)
+        for extra in (["--json"], []):
+            p_pass = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--skip-network", *extra],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            combined = p_pass.stdout + p_pass.stderr
+            self.assertNotIn(voice_secret, combined)
+            self.assertNotIn("abcdef123456", combined)
+            self.assertNotIn("sk-qwen-doctor", combined)
+            if "--json" in extra:
+                d_pass = json.loads(p_pass.stdout)
+                self.assertTrue(d_pass["ok"])
+                v_chk_pass = next(c for c in d_pass["checks"] if c["id"] == "voice")
+                self.assertEqual(v_chk_pass["status"], "pass")
+                self.assertEqual(v_chk_pass["provider"], "qwen")
+                self.assertEqual(v_chk_pass["voice"], "Tina")
+                self.assertTrue(v_chk_pass["localKeyConfigured"])
+                self.assertEqual(d_pass["voice"]["localKeyConfigured"], True)
+
+        # 4. Auto-detected key from shell env (without CLOUDDIVE_LIVE_PROVIDER) -> pass + zero leak
+        self.cli.remove_env_file_key(home_dir / "config.env", "CLOUDDIVE_LIVE_PROVIDER")
+        self.cli.remove_env_file_key(home_dir / "config.env", "CLOUDDIVE_LIVE_VOICE")
+        self.cli.remove_env_file_key(home_dir / "secrets.env", "DASHSCOPE_API_KEY")
+        glm_env_secret = "zhipu-auto-detect-secret-998877"
+        p_auto = subprocess.run(
+            [sys.executable, str(CLI_PATH), "doctor", "--skip-network", "--json"],
+            env={**env, "ZHIPU_API_KEY": glm_env_secret},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn(glm_env_secret, p_auto.stdout + p_auto.stderr)
+        d_auto = json.loads(p_auto.stdout)
+        self.assertTrue(d_auto["ok"])
+        self.assertEqual(d_auto["voice"]["status"], "pass")
+        self.assertEqual(d_auto["voice"]["provider"], "glm")
+        self.assertEqual(d_auto["voice"]["voice"], "tongtong")
+        self.assertTrue(d_auto["voice"]["localKeyConfigured"])
+
 
 if __name__ == "__main__":
     unittest.main()

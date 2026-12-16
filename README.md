@@ -10,47 +10,56 @@ Give any AI Agent — **Orca, Cindy, WorkBuddy, T3 Code, OpenClaw, Claude Code, 
 
 ## Copy-Ready Prompts for AI Agents & Any Bot (Orca / Cindy / More)
 
-### 1. One-Sentence Auto-Install Prompt (Copy to Any AI Agent)
+### 1. First-Time Machine Setup Prompt (Copy to Any AI Agent)
 
-Paste this directly into **Orca, Cindy, Claude Code, Codex, WorkBuddy, T3 Code, or OpenClaw** to let it install and wire up CloudDive automatically:
+Paste this directly into **Orca, Cindy, Claude Code, Codex, Cursor, WorkBuddy, T3 Code, or OpenClaw** on a brand-new machine (if CloudDive is already installed locally, the fast-path preflight skips redundant setup in seconds):
 
 ```text
-Please install and connect CloudDive (https://github.com/yuwenGueen/clouddive or https://cnb.cool/yuwen-gueen/clouddive) for me: clone the repo locally, symlink cli/clouddive to ~/.local/bin/clouddive, install skills/clouddive/SKILL.md to ~/.agents/skills/clouddive/SKILL.md, configure the `clouddive mcp` stdio MCP server if supported (and install plugins/orca-clouddive if we are in Orca), then ask me whether I prefer CNB (China free) or GitHub Codespaces (Global free 60h/mo), guide me with the exact token link & scopes to run `clouddive init --generate-keys`, and run `clouddive doctor` & `clouddive profile status` to verify.
+Please connect CloudDive (https://github.com/yuwenGueen/clouddive or https://cnb.cool/yuwen-gueen/clouddive) for me:
+1. Fast-path preflight FIRST: run `command -v clouddive && clouddive doctor --json` and check `~/.agents/skills/clouddive/SKILL.md`. If the CLI, global Skill, and main config are already ready (`ok: true`), IMMEDIATELY skip cloning, symlinking, overwriting the Skill, and reinstalling the Orca plugin.
+2. Only if missing: clone the repo locally, symlink `cli/clouddive` to `~/.local/bin/clouddive`, and install `skills/clouddive/SKILL.md` to `~/.agents/skills/clouddive/SKILL.md`.
+3. Client-aware integration:
+   - In Orca / Claude Code / Codex / Cursor (clients supporting stdio MCP): configure the stdio `clouddive mcp` server (and in Orca, also validate/install `plugins/orca-clouddive` if not yet installed).
+   - In Cindy: Cindy's MCP settings currently support HTTP/SSE only (NOT stdio) — use the `clouddive` CLI + global Skill directly and DO NOT attempt to register a stdio MCP server.
+4. Only if `clouddive doctor --json` shows uninitialized config: ask me whether I prefer CNB (China free) or GitHub Codespaces (Global free 60h/mo), provide the exact token creation URL & scopes, and guide me through `clouddive init --generate-keys`.
+5. Finally run `clouddive doctor` and `clouddive profile status` to confirm readiness (if I also want real-time voice copilot later, guide me with `clouddive live setup`).
 ```
 
-### 2. Copy-Ready System Prompt for Any New AI Bot (Orca / Cindy / Claude Code / Codex / More)
+### 2. Fast-Attach System Prompt for New Bots on an Existing Machine (Recommended for Bot Persona / `AGENTS.md` / System Prompt)
 
-When creating a new AI Bot in **Orca, Cindy, Claude Code, Codex, OpenClaw, or any other Agent client**, replace `<app-name>` with the client/service name (e.g., `orca` in Orca, `cindy` in Cindy, `codex` in Codex) and `<bot-name>` with the bot's English slug (e.g., `coder`, `researcher`, `ops`), then paste the block below into its **System Prompt**:
+When CloudDive is already installed on your machine and you create a new AI Bot in **Orca, Cindy, Claude Code, Codex, Cursor, OpenClaw, or any other client**, replace `<app-name>` with the client/service name (e.g., `orca`, `cindy`, `codex`) and `<bot-name>` with the bot's English slug (e.g., `coder`, `researcher`, `ops`), then paste this block directly into its **Bot Persona / `AGENTS.md` / System Prompt**:
 
 ```text
-You have access to a persistent on-demand Linux cloud desktop via CloudDive (`clouddive` CLI and `clouddive_*` MCP tools).
+You have direct access to an on-demand persistent Linux cloud desktop and headed Chrome browser via CloudDive (`clouddive` CLI; plus `clouddive_*` stdio MCP tools in clients that support stdio MCP).
 
-1. Multi-app & multi-bot identity (`--project` + `--profile`), per-project switch & private repo auto-provisioning:
-   - Always pass `--project <app-name> --profile <bot-name>` (e.g. in Orca: `--project orca --profile <bot-name>`; in Cindy: `--project cindy --profile <bot-name>`; or set `CLOUDDIVE_PROJECT=<app-name>` + `CLOUDDIVE_PROFILE=<bot-name>`) on every `clouddive` command, or configure MCP with `args: ["mcp", "--project", "<app-name>", "--profile", "<bot-name>"]`.
-   - Under `--project`, isolated auto-provisioning derives unique private repos `<org>/clouddive-orca-<bot-name>` / `<org>/clouddive-cindy-<bot-name>` (all matching the single CNB `allow_slugs: ["<org>/clouddive-*"]` wildcard) and inherits root `CNB_TOKEN` / `GITHUB_TOKEN` & `shared-secrets.env` automatically.
-   - The user can independently switch each project between shared mode (`clouddive --project <app-name> profile mode shared`) and isolated mode (`clouddive --project <app-name> profile mode isolated`, optionally with `--auto-create`), without affecting other apps on the same machine.
-   - If an isolated profile is not initialized yet, NEVER fall back to another bot's desktop:
-     * When auto-create is disabled (default), report the error and guide the user to run `clouddive --project <app-name> profile init <bot-name> --create-repo` (or enable `clouddive --project <app-name> profile mode isolated --auto-create`, or switch back to `clouddive --project <app-name> profile mode shared`).
-     * When auto-create is enabled and `up` returns `needsSecretsPaste: true` (e.g. per-bot CNB secret vault, or first-time wildcard `clouddive-bots.yml` setup), share the returned `secretsFileUrl` and YAML snippet so the user can paste it once and re-run `up`. When CNB shared wildcard secrets (`CLOUDDIVE_SECRETS_FILE`) or GitHub `gh` secret sync is already configured, `up` provisions and boots with zero clicks.
-2. Fast one-shot login handoff (client-aware viewer opening):
+1. Fast-execution & client rules (CRITICAL):
+   - No subcontracting: everyday CloudDive lifecycle, health, viewer, browser, desktop, exec, and handoff operations (`up`, `viewer`, `status`, `doctor`, `browser`, `desktop`, `exec`, `handoff`, `down`) are lightweight interactive calls — ALWAYS execute them directly in the current conversation. NEVER delegate or subcontract them via `hand-off` / sub-tasks / child agents.
+   - Cindy uses CLI directly: Cindy's MCP settings currently support HTTP/SSE only (not stdio). In Cindy, run `clouddive` CLI directly with the global Skill and NEVER attempt to configure stdio `clouddive mcp`.
+   - Always carry `--project <app-name> --profile <bot-name>` (or set `CLOUDDIVE_PROJECT=<app-name>` + `CLOUDDIVE_PROFILE=<bot-name>`) on every `clouddive` command; in stdio-MCP clients, configure `args: ["mcp", "--project", "<app-name>", "--profile", "<bot-name>"]`.
+2. One-step boot & isolated repo provisioning:
+   - Check `clouddive --project <app-name> --profile <bot-name> profile status --json` only when needed. When `botMode="isolated"` and `autoCreateRepo=true` (GitHub `gh` auto-sync or CNB with wildcard `secretsFile` configured), run ONE single command: `clouddive --project <app-name> --profile <bot-name> up --json` (automatically creates private repo `<org>/clouddive-<app-name>-<bot-name>` and boots in ~45s). Do NOT run `profile init` first and pause for a second turn!
+   - Immediately after `up` succeeds, open the live viewer (in Orca: `clouddive viewer --project <app-name> --profile <bot-name> --orca-tab --split right --json`; in Cindy or other clients: `clouddive viewer --project <app-name> --profile <bot-name> --window --json`) and return the clickable `viewerUrl` to the user.
+   - If `botMode="isolated"` and `autoCreateRepo=false` and the profile is uninitialized, NEVER fall back to another bot's desktop — report the error and guide `clouddive --project <app-name> profile init <bot-name> --create-repo` (or enable `--auto-create` / switch to `shared`).
+   - If `up` returns `needsSecretsPaste: true` (e.g. per-bot CNB secret vault or first-time wildcard setup), share the returned `secretsFileUrl` and YAML snippet so the user can paste it once and re-run `up`.
+3. One-shot login handoff (client-aware viewer opening):
    - Whenever a site requires login, QR scan, 2FA, or CAPTCHA, call `clouddive handoff` (or MCP `clouddive_handoff`) in ONE step instead of multi-turn screenshot loops:
-     * In **Orca**: `clouddive handoff --project orca --profile <bot-name> --url "<url>" --message "<short instruction>" --open orca-tab --json` (and use `clouddive viewer --project orca --profile <bot-name> --orca-tab --split right` when displaying the desktop directly).
-     * In **Cindy or any other client**: `clouddive handoff --project cindy --profile <bot-name> --url "<url>" --message "<short instruction>" --open window --json` and always reply with the accessible `viewerUrl` link so the user can open it on desktop or mobile Safari.
-3. Everyday desktop, concurrency & security rules:
-   - Use `clouddive browser` / `clouddive_browser` for websites, `clouddive desktop` / `clouddive_desktop` for native Linux GUI apps, `clouddive overlay` for visual highlights, and `clouddive install` for persistent packages.
-   - When taking screenshots, omit `--out` (CloudDive auto-saves to a unique per-identity temp file and returns `localScreenshot`) or pass a unique path such as `/tmp/clouddive-<app-name>-<bot-name>.jpg` so concurrent bots never overwrite each other.
-   - Leave the cloud desktop online after interactive tasks (it auto-saves and destroys itself after 30 minutes of inactivity) unless the user explicitly asks for `clouddive down`.
-   - Never print or expose any platform token, archive key, or LLM API key (only share generated one-time setup snippets when the user is actively initializing a brand-new profile).
+     * In **Orca**: `clouddive handoff --project <app-name> --profile <bot-name> --url "<url>" --message "<short instruction>" --open orca-tab --json`
+     * In **Cindy or any other client**: `clouddive handoff --project <app-name> --profile <bot-name> --url "<url>" --message "<short instruction>" --open window --json` and always reply with the clickable `viewerUrl` link.
+4. Everyday desktop, voice, concurrency & security rules:
+   - Use `clouddive browser` for websites, `clouddive desktop` for native Linux GUI apps, `clouddive overlay` for visual highlights, `clouddive install` for persistent packages, and guide `clouddive live setup` when the user wants to configure optional real-time voice copilot.
+   - When taking screenshots, omit `--out` (auto-saves to a unique per-identity temp file and returns `localScreenshot`) or pass `/tmp/clouddive-<app-name>-<bot-name>.jpg` so concurrent bots never overwrite each other.
+   - Leave the cloud desktop online after interactive tasks (auto-saves and destroys after 30 minutes of inactivity) unless the user explicitly asks for `clouddive down`.
+   - Never print or expose any platform token, archive key, or LLM API key.
 ```
 
-Switch all bots globally — or independently per app/service (`--project orca`, `--project cindy`, `--project codex`) — between **shared**, **isolated**, and **auto-provisioned isolated** mode anytime with a single command (takes effect immediately, even for running MCP servers):
+Switch all bots globally — or independently per app/service (`--project <app-name>`) — between **shared**, **isolated**, and **auto-provisioned isolated** mode anytime with a single command (takes effect immediately, even for running MCP servers):
 
 ```bash
 # Inspect default and ALL project namespaces, each project's botMode, and all sub-profiles (never prints secrets)
 clouddive project list
 clouddive profile status --all --json
 
-# Per-project independent toggles (changing Cindy NEVER affects Orca or default!)
+# Per-project independent toggles (changing one app NEVER affects another app or default!)
 clouddive --project orca profile mode shared
 clouddive --project cindy profile mode isolated
 
@@ -59,8 +68,8 @@ clouddive --project cindy profile mode isolated
 clouddive profile mode shared
 clouddive profile mode isolated --auto-create --secrets-repo <your-org>/secrets --secrets-file clouddive-bots.yml
 
-# Pre-create an isolated private repo for a specific app+bot (auto-derives <owner>/clouddive-cindy-<bot-name>)
-clouddive --project cindy profile init <bot-name> --create-repo
+# Pre-create an isolated private repo for a specific app+bot (auto-derives <owner>/clouddive-<app-name>-<bot-name>)
+clouddive --project <app-name> profile init <bot-name> --create-repo
 ```
 
 ---
@@ -313,9 +322,30 @@ CloudDive ships a shared multi-provider real-time voice + vision engine with two
 
 > **Note on Volcano Engine Doubao SeedRealtime**: Official realtime documentation indicates its WebSocket protocol uses custom binary framing with multi-header app auth focused on voice-only dialogue, while live multimodal video still depends on a heavy RTC SDK. To keep CloudDive dependency-light and the container image lean, CloudDive natively supports the 5 lightweight pure-WebSocket multimodal protocols above.
 
+### Quick Setup Wizard: `clouddive live setup`
+
+Run the interactive 3-step voice setup wizard (or scripted flags) to configure **local** (`clouddive live`), **cloud built-in** (Viewer 🎙️), or **both** in one go — with zero plaintext key echo in stdout/JSON:
+
+```bash
+# Interactive 3-step TTY wizard:
+#   1) Pick from the 4+1 providers (China direct: Qwen 3.8 / GLM; Global: Gemini 4 Live / OpenAI; or Custom) with official API key URLs
+#   2) Confirm default voice & model + hidden getpass key input (press Enter to skip for guidance only)
+#   3) Save losslessly to local config.env & 0600 secrets.env and/or print CNB placeholder YAML / GitHub `gh secret set` commands
+clouddive live setup
+
+# Non-interactive local + cloud guidance (reads key safely from stdin — never appears in shell argv)
+printf '%s' "$DASHSCOPE_API_KEY" | clouddive live setup --provider qwen --voice Tina --target both --api-key-stdin --json
+
+# GitHub Codespaces: sync voice secrets via `gh secret set --app codespaces --repo <repo>` stdin pipe
+printf '%s' "$GEMINI_API_KEY" | clouddive live setup --backend github --provider gemini --target both --api-key-stdin --sync-github
+
+# Verify optional voice status anytime (non-blocking: `info` if unconfigured, `pass` if ready, `warn` if key missing)
+clouddive doctor --json
+```
+
 ### Mode 1: Built-In Cloud Voice (Recommended — One Link for Desktop & iPhone Safari 🎙️)
 
-1. Add one or more provider API keys above to your **GitHub Codespaces Secrets** or your private **CNB secrets file** (e.g., `secrets/clouddive.yml`, see [`template/secrets.example.yml`](template/secrets.example.yml)).
+1. Run `clouddive live setup --target cloud` (or `both`) to get the exact **CNB secrets file URL & placeholder YAML** (auto-aware of `CLOUDDIVE_SECRETS_REPO` & `CLOUDDIVE_SECRETS_FILE`) or to sync **GitHub Codespaces Secrets** via `--sync-github` / `gh secret set`. You can also edit your secrets file manually based on [`template/secrets.example.yml`](template/secrets.example.yml).
 2. After booting your desktop, open the same `clouddive viewer` URL on desktop Chrome, an Orca embedded tab, or **iPhone Safari**:
    - The **🎙️ Voice** button and provider selector automatically appear in the top HUD and mobile quick bar.
    - Tapping **🎙️ Voice** unlocks the audio context synchronously inside the user gesture (`AudioWorklet` with seamless `ScriptProcessorNode` fallback for iOS Safari) so you can watch the desktop and steer the browser/desktop by voice immediately.
@@ -325,14 +355,16 @@ CloudDive ships a shared multi-provider real-time voice + vision engine with two
 
 ### Mode 2: Local `clouddive live` (Keys Stay Strictly on `127.0.0.1`)
 
-Prefer never storing LLM API keys in cloud secrets? Run the copilot locally on your machine:
+Prefer never storing LLM API keys in cloud secrets? Configure once with `clouddive live setup --target local` and launch directly — `clouddive live` automatically loads `CLOUDDIVE_LIVE_*` and provider keys from your active `config.env` / `secrets.env` (explicit shell environment variables and CLI flags still take precedence):
 
 ```bash
-# Auto-detect any exported realtime API key (order: qwen -> glm -> gemini -> openai -> custom)
-export GEMINI_API_KEY="your-gemini-key"
+# 1. Configure once (saved losslessly to config.env & 0600 secrets.env)
+clouddive live setup --target local
+
+# 2. Launch directly (auto-loads saved provider, voice & local API key)
 clouddive live --window
 
-# Explicit provider, voice, or custom endpoint
+# Or override temporarily via shell env or CLI flags:
 clouddive live --provider openai --voice alloy --window
 clouddive live --provider qwen --window
 clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model "your-model" --window
@@ -347,12 +379,13 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 | Use Case | Command Example | Notes |
 | :--- | :--- | :--- |
 | Initialize (Wizard / GitHub / CNB) | `clouddive init` (3-step wizard)<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys`<br>`clouddive init --backend cnb --repo <org>/<repo> --generate-keys` | Interactive 3-step onboarding (backend pick, direct token link / `gh` auto-detect + read-only verify, random keys) & `0600` local config |
-| Read-Only Health Check | `clouddive doctor` / `clouddive doctor --json` (supports `--project` / `--profile` / `--mode`) | Checks config, CNB/GitHub `/user` token validity & `X-OAuth-Scopes` (`codespace`/`repo`), `CLOUDDIVE_API_TOKEN`, `secrets.env` `0600` mode, and local deps (never prints secrets) |
-| Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `orca/ops` -> `clouddive-orca-ops`, `cindy/ops` -> `clouddive-cindy-ops`) with per-project `shared`/`isolated` switches and automatic inheritance of root tokens & `shared-secrets.env` |
+| Read-Only Health Check | `clouddive doctor` / `clouddive doctor --json` (supports `--project` / `--profile` / `--mode`) | Checks config, CNB/GitHub `/user` token validity & `X-OAuth-Scopes` (`codespace`/`repo`), `CLOUDDIVE_API_TOKEN`, `secrets.env` `0600` mode, local deps, and non-blocking optional `voice` status (never prints secrets) |
+| Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `<app>/<bot>` -> `clouddive-<app>-<bot>`) with per-project `shared`/`isolated` switches and automatic inheritance of root tokens & `shared-secrets.env` |
 | Boot / Status / Teardown | `clouddive up` (GitHub supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
 | Manual Encrypted Snapshot | `clouddive save` | Uploads a fresh snapshot to your private `state-store` Release without shutting down |
 | Live Stream (+ Built-in 🎙️ Voice) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc` and `--embed` chromeless canvas mode |
-| Local Voice Copilot | `clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | Keeps API keys strictly on `127.0.0.1` with live provider switching and automatic free-port fallback (`18867..18920`) |
+| Voice Copilot Setup Wizard | `clouddive live setup` (3-step TTY wizard)<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | Losslessly saves `config.env` + `0600` `secrets.env`, outputs placeholder CNB YAML & exact secrets URL, or syncs GitHub Codespaces Secrets via `gh` stdin (zero key echo) |
+| Local Voice Copilot | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | Auto-loads saved voice config/keys from `config.env`/`secrets.env` (shell env wins), keeps API keys strictly on `127.0.0.1`, auto-falls back ports `18867..18920` |
 | One-Shot Login Handoff | `clouddive handoff --url <url> --message "<hint>" --open orca-tab --json` | Single call to boot, open URL, show callout, reuse viewer, hand over control, wait, and clear overlays on return |
 | Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | Drives headed Chrome inside the cloud desktop via Playwright/CDP; omitting `--out` saves to a unique per-identity temp path |
 | Full-Desktop GUI Control | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "Click Confirm"`<br>`clouddive desktop windows` / `launch "<cmd>"` | Operates any X11 window with live AI cursor ripples; immediate `409` abort when a human takes over; omitting `--out` saves to a unique temp path |
@@ -394,7 +427,9 @@ This teaches your Agent the optimal CloudDive workflow (such as using single-sho
 
 ### 2. Configure the Standard stdio MCP Server (17 Tools)
 
-Add the following configuration to any MCP-compatible client (Claude Code, Codex, Orca, WorkBuddy, T3 Code, OpenClaw, Cindy, etc.):
+Add the following configuration to any client that supports **stdio MCP** (**Orca, Claude Code, Codex, Cursor, WorkBuddy, T3 Code, OpenClaw**, etc.):
+
+> **Note for Cindy users**: Cindy's MCP settings currently support **HTTP/SSE only (stdio is not supported)**. In Cindy, simply install the global Skill (`~/.agents/skills/clouddive/SKILL.md`) and invoke the `clouddive` CLI directly — do not attempt to register a stdio MCP server in Cindy.
 
 ```json
 {
@@ -407,7 +442,7 @@ Add the following configuration to any MCP-compatible client (Claude Code, Codex
 }
 ```
 
-When wiring up multiple bots across multiple apps/services on the same machine (e.g. Orca, Cindy, Codex, OpenClaw), pass both `--project <app-name>` and `--profile <bot-name>` (or `CLOUDDIVE_PROJECT` + `CLOUDDIVE_PROFILE` environment variables):
+When wiring up multiple bots across multiple apps/services on the same machine (e.g. Orca, Codex, Cursor, OpenClaw), pass both `--project <app-name>` and `--profile <bot-name>` (or `CLOUDDIVE_PROJECT` + `CLOUDDIVE_PROFILE` environment variables):
 
 ```json
 {
@@ -430,11 +465,11 @@ Included 17 tools: `clouddive_up`, `clouddive_status`, `clouddive_exec`, `cloudd
 | :--- | :--- | :--- |
 | **Default namespace (no `--project`)** | `clouddive profile mode shared\|isolated` | 100% backward compatible: uses `~/.config/clouddive/` (shared) and `~/.config/clouddive/profiles/<bot>/` (isolated, auto-derives `<owner>/clouddive-<bot>`). |
 | **Per-project `shared`** | `clouddive --project orca profile mode shared` | Routes all bots under `--project orca` to `~/.config/clouddive/projects/orca/` (automatically inheriting `~/.config/clouddive/` if `projects/orca/config.env` has no dedicated `CLOUDDIVE_REPO`). Changing `orca` never affects `cindy` or `default`. |
-| **Per-project `isolated`** | `clouddive --project cindy profile mode isolated [--auto-create]` | Routes `--project cindy --profile <bot>` to `~/.config/clouddive/projects/cindy/profiles/<bot>/`, auto-deriving unique private repo `<owner>/clouddive-cindy-<bot>` (or `<owner>/clouddive-<project>` when profile is empty/`default`). Automatically inherits root `CLOUDDIVE_AUTO_CREATE_REPO`, `CLOUDDIVE_SECRETS_REPO`, `CLOUDDIVE_SECRETS_FILE`, `CNB_TOKEN`/`GITHUB_TOKEN`, and `shared-secrets.env` unless overridden in that project. |
+| **Per-project `isolated`** | `clouddive --project <app> profile mode isolated [--auto-create]` | Routes `--project <app> --profile <bot>` to `~/.config/clouddive/projects/<app>/profiles/<bot>/`, auto-deriving unique private repo `<owner>/clouddive-<app>-<bot>` (or `<owner>/clouddive-<app>` when profile is empty/`default`). Automatically inherits root `CLOUDDIVE_AUTO_CREATE_REPO`, `CLOUDDIVE_SECRETS_REPO`, `CLOUDDIVE_SECRETS_FILE`, `CNB_TOKEN`/`GITHUB_TOKEN`, and `shared-secrets.env` unless overridden in that project. |
 | **Cross-project overview** | `clouddive project list [--json]`<br>`clouddive profile status --all [--json]` | Lists `default` and every project under `~/.config/clouddive/projects/*` along with each project's `botMode` and all sub-profiles (never prints secrets). |
 
 **Automatic Private Repo Provisioning (`--create-repo` / `CLOUDDIVE_AUTO_CREATE_REPO`)**:
-- **Auto-derived repo & strict privacy red line**: `clouddive [--project <app>] profile init <bot> --create-repo` derives `<owner>/clouddive-<slug>` (default namespace) or `<owner>/clouddive-<app>-<slug>` (project namespace, e.g., `clouddive-orca-<bot>`, `clouddive-cindy-<bot>`, all matching CNB `allow_slugs: ["<owner>/clouddive-*"]`) from the `<owner>` of your project or root `CLOUDDIVE_REPO`, accepts optional `--image <url>`, `--secrets-repo <owner>/secrets`, and `--secrets-file <file_or_url>`, and **always inspects existing repository visibility first** — if the target repository already exists and is **not private** (`visibility_level != Private` on CNB or `private !== true` on GitHub), CloudDive **immediately aborts with `SECURITY REFUSAL`** without writing any remote or local files.
+- **Auto-derived repo & strict privacy red line**: `clouddive [--project <app>] profile init <bot> --create-repo` derives `<owner>/clouddive-<slug>` (default namespace) or `<owner>/clouddive-<app>-<slug>` (project namespace, all matching CNB `allow_slugs: ["<owner>/clouddive-*"]`) from the `<owner>` of your project or root `CLOUDDIVE_REPO`, accepts optional `--image <url>`, `--secrets-repo <owner>/secrets`, and `--secrets-file <file_or_url>`, and **always inspects existing repository visibility first** — if the target repository already exists and is **not private** (`visibility_level != Private` on CNB or `private !== true` on GitHub), CloudDive **immediately aborts with `SECURITY REFUSAL`** without writing any remote or local files.
 - **GitHub Codespaces (`--backend github`) — 100% End-to-End Automatic**: Creates the private repo via `POST /user/repos` (personal) or `POST /orgs/<owner>/repos` (org), idempotently writes `.devcontainer/devcontainer.json` via the Contents API, writes `0600` local profile files reusing your `GITHUB_TOKEN`/`gh auth token` with fresh dedicated keys, and injects `CLOUDDIVE_API_TOKEN` & `CLOUDDIVE_ARCHIVE_KEY` into Codespaces Secrets via `gh secret set` over **stdin** (never in argv). Under `--auto-create`, when `secretsSynced` succeeds, `clouddive up` continues straight into booting the Codespace with zero manual steps (and gracefully falls back to manual instructions if `gh` is unavailable or lacks scope).
 - **CNB (`--backend cnb`) — Shared Wildcard Secrets Mode (100% Zero-Click) or Per-Bot Secret Paste**:
   - **Zero-Click Shared Wildcard Mode (`--secrets-file` / `CLOUDDIVE_SECRETS_FILE`)**: Create one shared secrets file in your CNB secret vault (e.g. `https://cnb.cool/<org>/secrets/-/blob/main/clouddive-bots.yml`) with `allow_slugs: ["<org>/clouddive-*"]` (the trailing `-` **safely excludes** the public `<org>/clouddive` repo while matching every `<org>/clouddive-<app>-<bot>` repo!) and store the matching `CLOUDDIVE_API_TOKEN` & `CLOUDDIVE_ARCHIVE_KEY` in `~/.config/clouddive/shared-secrets.env` (`chmod 0600`), then enable `clouddive profile mode isolated --auto-create --secrets-repo <org>/secrets --secrets-file clouddive-bots.yml`. Every new project/bot automatically inherits root tokens and `shared-secrets.env` (`secretsMode: "shared-file"`, `needsSecretsPaste: false`, `secretsSynced: true`), so `clouddive up` / MCP `clouddive_up` creates the private repo and boots straight through with **zero web clicks**!

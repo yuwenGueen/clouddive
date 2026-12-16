@@ -1,13 +1,24 @@
 ---
 name: clouddive
-description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持新手 3 步交互向导 `clouddive init` 与只读体检 `clouddive doctor [--json]`、按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多服务/多 Bot 二级命名空间隔离与私有仓自动创建（`--project <app>` / `CLOUDDIVE_PROJECT` + `--profile <name>` / `CLOUDDIVE_PROFILE` + `clouddive project list` + `clouddive [--project <app>] profile mode shared|isolated [--auto-create] [--secrets-file clouddive-bots.yml]` + `profile init <name> --create-repo`）、本机并发零冲突（`live` 端口自动避让 `18868..18920` + 唯一默认截图路径）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
+description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server；注：Cindy 当前仅支持 HTTP/SSE MCP，在 Cindy 中直接使用 `clouddive` CLI + 全局 Skill）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持秒级预检 Fast-path（`command -v clouddive && clouddive doctor --json`）、新手 3 步交互向导 `clouddive init`、语音副驾 3 步配置向导 `clouddive live setup` 与含非阻塞 `voice` 项的只读体检 `clouddive doctor [--json]`、按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多服务/多 Bot 二级命名空间隔离与私有仓自动创建（`--project <app>` / `CLOUDDIVE_PROJECT` + `--profile <name>` / `CLOUDDIVE_PROFILE` + `clouddive project list` + `clouddive [--project <app>] profile mode shared|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`）、防转包直执与一步到位开机、本机并发零冲突（`live` 端口自动避让 `18868..18920` + 唯一默认截图路径）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与自动继承配置的本机 `clouddive live`。
 ---
 
 # CloudDive — 支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面
 
 CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 **CNB（`cnb.cool`，`--backend cnb`，默认）** 与 **GitHub Codespaces（`--backend github`）** 两大按需云端后端，从你自己的**私有仓库 Release**（`state-store`）自动解密恢复 Chrome 登录态（Allowlist Manifest）、用户工具链（`/workspace/.clouddive/local`）、桌面软件配置（`/workspace/.clouddive/config`）、声明式软件包（`/workspace/.clouddive/packages.txt`）与 `/workspace` 文件，并通过单端口鉴权网关（`:18866`）提供 20fps WebCodecs H.264 + 4:4:4 高清静止补帧、Skydive 屏幕标注、内置 🎙️ 多厂商实时语音+视觉副驾驶（电脑与 iPhone 同一链接直开）、零摩擦接管以及闲置 30 分钟自动加密存档销毁能力。
 
-原生兼容 **Orca、Cindy、Claude Code、Codex、WorkBuddy、T3 Code、OpenClaw**（支持 `clouddive` CLI 与 `clouddive mcp` 17 个标准 JSON-RPC 2.0 stdio MCP 工具）。
+原生兼容 **Orca、Cindy、Claude Code、Codex、Cursor、WorkBuddy、T3 Code、OpenClaw**（支持 `clouddive` CLI；在支持 stdio MCP 的客户端也支持 `clouddive mcp` 17 个标准 JSON-RPC 2.0 stdio MCP 工具）。
+
+## 极速接入、防转包与一步开机硬性规范（必读）
+
+为避免重复安装、多轮传话或拆步开机白白浪费数分钟，所有 Agent 必须严格遵守以下 4 条快速执行规范：
+
+1. **秒级预检 Fast-path**：收到接入或使用请求时，先运行 `command -v clouddive && clouddive doctor --json`（并检查 `~/.agents/skills/clouddive/SKILL.md`）。若 CLI、全局 Skill 与主配置已就绪（`ok: true`），**立刻跳过克隆仓库、软链、覆盖 Skill 与重装 Orca 插件**，直接进入业务操作。
+2. **客户端能力区分（Cindy 直接走 CLI，绝不折腾 stdio MCP）**：
+   - **Orca / Claude Code / Codex / Cursor** 等支持 stdio MCP 的客户端：可配置 `clouddive mcp`（Orca 同步校验 `plugins/orca-clouddive`）；
+   - **Cindy**：Cindy 当前 MCP 设置仅支持 **HTTP/SSE（不支持 stdio）**，在 Cindy 中直接使用 `clouddive` CLI + 全局 Skill，**严禁尝试登记 stdio MCP**。
+3. **防转包规则**：日常 `clouddive` 开关机、状态检查、开 Viewer、操控浏览器/桌面、执行命令与人工交接（`up` / `viewer` / `status` / `doctor` / `browser` / `desktop` / `exec` / `handoff` / `down`）属于轻量交互，**必须在当前对话直接执行，严禁走 `hand-off` / 子任务 / 子 Agent 转包**。
+4. **一步到位开机规则**：当 `clouddive [--project <服务名>] --profile <bot名> profile status --json` 显示 `botMode="isolated"` 且 `autoCreateRepo=true`（GitHub `gh` 或 CNB 已配 `secretsFile` 通配符）时，**直接一步运行 `clouddive --project <服务名> --profile <bot名> up --json`**（自动创建私有仓并拉起，约 45 秒），**严禁先跑 `profile init` 停下来等第二轮**；开机后立刻弹 Viewer（Orca 用 `viewer --orca-tab --split right` / `handoff --open orca-tab`，Cindy 及其他客户端用 `viewer --window` / `handoff --open window`）并在回复中给出可点击的 `viewerUrl`。
 
 ## 极速登录交接硬性规范（必读）
 
@@ -56,7 +67,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 - **多服务（`--project`）+ 多 Bot（`--profile`）二级隔离与自动建私有仓**：
   - 全局参数 `--project <服务名>`（对应环境变量 `CLOUDDIVE_PROJECT`，如 `orca`、`cindy`、`codex`）与 `--profile <bot名>` / `--mode <shared|isolated>`（对应 `CLOUDDIVE_PROFILE` / `CLOUDDIVE_BOT_MODE`，同样支持 `clouddive mcp --project <服务名> --profile <bot名>` 且零重启热生效）。
   - **目录层级与向下继承**：未指定 `--project` 时 100% 沿用 `~/.config/clouddive/` 及 `~/.config/clouddive/profiles/<bot>/`；指定非默认 `--project <服务名>` 时使用 `~/.config/clouddive/projects/<服务名>/`（独立保存本项目的 `config.env` 与 `profiles/<bot>/`）。本项目未显式覆盖 `CLOUDDIVE_BOT_MODE`、`CLOUDDIVE_AUTO_CREATE_REPO`、`CLOUDDIVE_SECRETS_REPO`、`CLOUDDIVE_SECRETS_FILE`、`CLOUDDIVE_BACKEND`、`<owner>`、平台 Token 或 `shared-secrets.env` 时，自动向下继承顶层 `~/.config/clouddive/`，实现零重复配置且分项目互不干扰（修改 Cindy 绝不影响 Orca）。
-  - **唯一自动仓名推导**：未指定 `--project` 推导 `<owner>/clouddive-<bot>`；指定 `--project` 推导 `<owner>/clouddive-<服务名>-<bot>`（例如 Orca 用 `--project orca --profile <bot>` → `clouddive-orca-<bot>`，Cindy 用 `--project cindy --profile <bot>` → `clouddive-cindy-<bot>`；若 `profile` 为空/`default` 则 `<owner>/clouddive-<服务名>`），全部完美匹配 CNB `allow_slugs: ["<org>/clouddive-*"]` 通配符！
+  - **唯一自动仓名推导**：未指定 `--project` 推导 `<owner>/clouddive-<bot>`；指定 `--project` 推导 `<owner>/clouddive-<服务名>-<bot>`（若 `profile` 为空/`default` 则 `<owner>/clouddive-<服务名>`），全部完美匹配 CNB `allow_slugs: ["<org>/clouddive-*"]` 通配符！
   - 路由优先级：显式 `CLOUDDIVE_CONFIG_DIR` 始终优先（100% 向后兼容）> 有效模式（`--mode` > `CLOUDDIVE_BOT_MODE` > `<project_home>/config.env` > 顶层 `config.env` > 默认 `shared`）。
   - **`shared` 模式（默认）**：该项目下所有 Bot 路由到 `<project_home>/`（未单独给项目 `init` 专属仓时自动继承顶层默认桌面）。
   - **`isolated` 模式（各 Bot 各用各的）**：带 `--profile <bot>` 的 Bot 路由到 `<project_home>/profiles/<bot>/`；**若该 profile 未初始化，默认（`CLOUDDIVE_AUTO_CREATE_REPO=false`）直接报错并拒绝静默串台到默认云主机**，请引导用户运行 `clouddive [--project <服务名>] profile init <bot> --create-repo`、开启 `--auto-create` 或切回 `shared`。
@@ -155,13 +166,24 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
    - 若超时（`timedOut: true`，退出码 `124`），礼貌提醒用户并询问是否继续等待。
    - 用户也可随时直接在画面点击/输入（Direct Takeover）或**连按两下 `Esc`** 主动抢权；需要底层控制权原语时可用 `clouddive control user|agent` 与 `clouddive control wait --until agent --timeout 300 --json`。
 
-5. **实时语音 + 视觉副驾驶（5 路纯 WebSocket，完全可选）**：
-   - 支持 **阿里云百炼 Qwen-Omni（`DASHSCOPE_API_KEY`，国内直连）**、**智谱 GLM-Realtime（`ZHIPU_API_KEY`，国内直连）**、**Google Gemini 4 Live（`GEMINI_API_KEY`）**、**OpenAI Realtime（`OPENAI_API_KEY`）** 与 **自定义 OpenAI Realtime 兼容端点（`CLOUDDIVE_LIVE_WS_URL` + `CLOUDDIVE_LIVE_API_KEY`）**。
-   - **方式 A（云端内置语音，电脑和 iPhone 同一链接直开）**：将任意 1 个或多个 Key 写入私有 CNB 密钥文件（见 `template/secrets.example.yml`），重启后在 Viewer 页面（含 iPhone Safari）直接点击 **🎙️ 语音** 开麦，并可下拉即时切换厂商。未配 Key 时按钮自动隐藏。
-   - **方式 B（本机 `clouddive live`，Key 仅留本机 `127.0.0.1`，默认端口 `18867` 被占用时自动避让 `18868..18920`）**：
+5. **实时语音 + 视觉副驾驶（4+1 路纯 WebSocket，完全可选，优先引导 `clouddive live setup`）**：
+   - 支持 **阿里云百炼 Qwen-Omni（`qwen`，默认 `qwen3.8-omni-flash-realtime` / `Tina` / `DASHSCOPE_API_KEY`，中国大陆直连推荐）**、**智谱 GLM-Realtime（`glm`，默认 `glm-realtime-air` / `tongtong` / `ZHIPU_API_KEY`，国内直连）**、**Google Gemini 4 Live（`gemini`，默认 `gemini-4-live` / `Aoede` / `GEMINI_API_KEY`，海外推荐）**、**OpenAI Realtime（`openai`，默认 `gpt-realtime` / `alloy` / `OPENAI_API_KEY`）** 与 **自定义兼容端点（`custom`，`CLOUDDIVE_LIVE_WS_URL` + 可选 `CLOUDDIVE_LIVE_API_KEY` + `CLOUDDIVE_LIVE_MODEL`）**。
+   - **一键语音配置入口（`clouddive live setup`）**：当用户询问如何开启/切换语音副驾时，优先引导运行 `clouddive live setup`（支持全局 `--project`/`--profile`/`--mode`）：
      ```bash
-     clouddive live --provider auto --window
-     # 或指定厂商：qwen / glm / gemini / openai / custom
+     # 交互式 3 步向导（列 4+1 厂商与官方 API Key 链接 -> 确认默认音色/模型 + getpass 隐藏输入密钥 -> 落地本机/云端）
+     clouddive live setup
+
+     # 非交互模式（stdin 安全传 Key，绝不出现在命令行或日志中；CNB 仅输出占位符 YAML 与精确密钥文件链接；GitHub 支持 --sync-github）
+     printf '%s' "$DASHSCOPE_API_KEY" | clouddive live setup --provider qwen --voice Tina --target both --api-key-stdin --json
+     printf '%s' "$GEMINI_API_KEY" | clouddive live setup --backend github --provider gemini --target both --api-key-stdin --sync-github
+     ```
+   - **可选只读语音体检**：`clouddive doctor [--json]` 内置非阻塞 `voice` 项（报告 `provider`/`voice`/`localKeyConfigured` 布尔值，绝不打印密钥或片段；未配置记为 `info` 绝不导致 `doctor` 失败；配了 provider 但缺本机 Key 时记为 `warn` 并给修复命令）。
+   - **方式 A（云端内置语音，电脑和 iPhone 同一链接直开）**：按 `clouddive live setup --target cloud`（或 `both`）指引填入私有 CNB 密钥文件（或 GitHub `--sync-github`），重启后在 Viewer 页面（含 iPhone Safari）直接点击 **🎙️ 语音** 开麦，并可下拉即时切换厂商。未配 Key 时按钮自动隐藏。
+   - **方式 B（本机 `clouddive live`，Key 仅留本机 `127.0.0.1`，默认端口 `18867` 被占用时自动避让 `18868..18920`）**：
+     - `clouddive live` 会自动注入当前有效 `config.env` / `secrets.env` 中的 `CLOUDDIVE_LIVE_*` 及对应语音 Provider Key（当前 shell 显式环境变量优先于文件），完成 `clouddive live setup` 后可直接运行：
+     ```bash
+     clouddive live --window
+     # 或临时指定厂商：qwen / glm / gemini / openai / custom
      clouddive live --provider qwen --window
      ```
 
@@ -174,9 +196,9 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
    ```
    - **交互任务默认保持在线**：交互浏览或桌面协作结束后不要擅自立刻关机，留给用户继续查看或追问（容器会在闲置 30 分钟后自动加密存档并关机销毁；语音活跃期间会自动刷新活跃度防误关）。仅在用户明确要求关机或纯无头批处理任务结束时调用 `clouddive down`。
 
-## MCP 工具列表（17 个）
+## MCP 工具列表（17 个，仅限支持 stdio MCP 的客户端）
 
-通过 `clouddive mcp`（或按服务与 Bot 唯一标识配置 `clouddive mcp --project <服务名> --profile <bot名>` / `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`，项目与全局模式切换零重启热生效）接入时可直接调用：
+通过 `clouddive mcp`（或按服务与 Bot 唯一标识配置 `clouddive mcp --project <服务名> --profile <bot名>` / `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`，项目与全局模式切换零重启热生效）接入 Orca / Claude Code / Codex / Cursor 等支持 stdio MCP 的客户端时可直接调用（**Cindy 仅支持 HTTP/SSE MCP，请直接使用 `clouddive` CLI**）：
 - 生命周期与终端：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
 - 浏览器、全桌面与标注：`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`
 - 持久化软件：`clouddive_install`、`clouddive_packages`

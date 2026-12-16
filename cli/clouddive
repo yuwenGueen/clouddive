@@ -69,6 +69,108 @@ GITHUB_ACTIVE_STATES = {
 }
 GITHUB_TERMINAL_ERROR_STATES = {"Failed", "Deleted", "Unavailable", "Exporting"}
 
+LIVE_PROVIDER_ORDER = ("qwen", "glm", "gemini", "openai", "custom")
+VALID_LIVE_TARGETS = ("local", "cloud", "both")
+LIVE_PROVIDERS = {
+    "qwen": {
+        "id": "qwen",
+        "label": "Alibaba Cloud Bailian Qwen-Omni-Realtime (通义千问, China direct recommended)",
+        "shortLabel": "Qwen-Omni (Alibaba Cloud Bailian)",
+        "regionHint": "China direct recommended",
+        "defaultModel": "qwen3.8-omni-flash-realtime",
+        "defaultVoice": "Tina",
+        "voices": ("Tina", "Serena", "Ryan", "Aiden"),
+        "secretEnv": "DASHSCOPE_API_KEY",
+        "wsUrlEnv": "DASHSCOPE_REALTIME_URL",
+        "modelEnv": "CLOUDDIVE_LIVE_QWEN_MODEL",
+        "apiKeyUrl": "https://bailian.console.aliyun.com/?tab=model#/api-key",
+        "requiresWsUrl": False,
+        "secretOptional": False,
+    },
+    "glm": {
+        "id": "glm",
+        "label": "Zhipu AI GLM-Realtime (智谱 AI, China direct)",
+        "shortLabel": "GLM-Realtime (Zhipu AI)",
+        "regionHint": "China direct",
+        "defaultModel": "glm-realtime-air",
+        "defaultVoice": "tongtong",
+        "voices": ("tongtong", "xiaochen", "chuichui", "jam"),
+        "secretEnv": "ZHIPU_API_KEY",
+        "wsUrlEnv": "GLM_REALTIME_URL",
+        "modelEnv": "CLOUDDIVE_LIVE_GLM_MODEL",
+        "apiKeyUrl": "https://open.bigmodel.cn/usercenter/apikeys",
+        "requiresWsUrl": False,
+        "secretOptional": False,
+    },
+    "gemini": {
+        "id": "gemini",
+        "label": "Google Gemini 4 Live (Global recommended)",
+        "shortLabel": "Gemini 4 Live (Google)",
+        "regionHint": "Global recommended",
+        "defaultModel": "gemini-4-live",
+        "defaultVoice": "Aoede",
+        "voices": ("Aoede", "Kore", "Puck", "Charon", "Fenrir"),
+        "secretEnv": "GEMINI_API_KEY",
+        "wsUrlEnv": "GEMINI_REALTIME_URL",
+        "modelEnv": "CLOUDDIVE_LIVE_GEMINI_MODEL",
+        "apiKeyUrl": "https://aistudio.google.com/apikey",
+        "requiresWsUrl": False,
+        "secretOptional": False,
+    },
+    "openai": {
+        "id": "openai",
+        "label": "OpenAI Realtime API (Global)",
+        "shortLabel": "OpenAI Realtime",
+        "regionHint": "Global",
+        "defaultModel": "gpt-realtime",
+        "defaultVoice": "alloy",
+        "voices": ("alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"),
+        "secretEnv": "OPENAI_API_KEY",
+        "wsUrlEnv": "OPENAI_REALTIME_URL",
+        "modelEnv": "CLOUDDIVE_LIVE_OPENAI_MODEL",
+        "apiKeyUrl": "https://platform.openai.com/api-keys",
+        "requiresWsUrl": False,
+        "secretOptional": False,
+    },
+    "custom": {
+        "id": "custom",
+        "label": "Custom OpenAI-Realtime-Compatible Endpoint (自定义兼容端点)",
+        "shortLabel": "Custom Realtime Endpoint",
+        "regionHint": "Custom",
+        "defaultModel": "gpt-realtime",
+        "defaultVoice": "alloy",
+        "voices": ("alloy", "echo", "shimmer", "Tina", "Aoede"),
+        "secretEnv": "CLOUDDIVE_LIVE_API_KEY",
+        "wsUrlEnv": "CLOUDDIVE_LIVE_WS_URL",
+        "modelEnv": "CLOUDDIVE_LIVE_MODEL",
+        "apiKeyUrl": "",
+        "requiresWsUrl": True,
+        "secretOptional": True,
+    },
+}
+LIVE_CONFIG_ENV_KEYS = (
+    "CLOUDDIVE_LIVE_PROVIDER",
+    "CLOUDDIVE_LIVE_VOICE",
+    "CLOUDDIVE_LIVE_MODEL",
+    "CLOUDDIVE_LIVE_LANG",
+    "CLOUDDIVE_LIVE_WS_URL",
+    "CLOUDDIVE_LIVE_QWEN_MODEL",
+    "CLOUDDIVE_LIVE_GLM_MODEL",
+    "CLOUDDIVE_LIVE_GEMINI_MODEL",
+    "CLOUDDIVE_LIVE_OPENAI_MODEL",
+    "DASHSCOPE_REALTIME_URL",
+    "GLM_REALTIME_URL",
+    "GEMINI_REALTIME_URL",
+    "OPENAI_REALTIME_URL",
+)
+LIVE_SECRET_ENV_KEYS = (
+    "DASHSCOPE_API_KEY",
+    "ZHIPU_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "CLOUDDIVE_LIVE_API_KEY",
+)
+
 
 class CloudDiveError(Exception):
     """Structured operational error used across CLI and MCP modes."""
@@ -544,6 +646,116 @@ def parse_backend_choice(raw, *, default=DEFAULT_BACKEND):
     return normalize_backend(val)
 
 
+def normalize_live_provider(raw, *, default="qwen"):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    aliases = {
+        "dashscope": "qwen",
+        "bailian": "qwen",
+        "zhipu": "glm",
+        "google": "gemini",
+    }
+    val = aliases.get(val, val)
+    if val not in LIVE_PROVIDERS:
+        raise CloudDiveError(
+            f"Unsupported voice provider '{raw}'. Use one of: {', '.join(LIVE_PROVIDER_ORDER)}."
+        )
+    return val
+
+
+def parse_live_provider_choice(raw, *, default="qwen"):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    index_map = {str(idx): pid for idx, pid in enumerate(LIVE_PROVIDER_ORDER, start=1)}
+    if val in index_map:
+        return index_map[val]
+    return normalize_live_provider(val, default=default)
+
+
+def normalize_live_target(raw, *, default="both"):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val not in VALID_LIVE_TARGETS:
+        raise CloudDiveError(f"Unsupported voice setup target '{raw}'. Use one of: {', '.join(VALID_LIVE_TARGETS)}.")
+    return val
+
+
+def parse_live_target_choice(raw, *, default="both"):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("1", "both"):
+        return "both"
+    if val in ("2", "local"):
+        return "local"
+    if val in ("3", "cloud"):
+        return "cloud"
+    return normalize_live_target(val, default=default)
+
+
+def collect_file_live_env(cfg):
+    """Collect voice configuration & provider keys from effective config.env / secrets.env hierarchy.
+
+    Respects CLOUDDIVE_CONFIG_DIR isolation and root -> project -> active profile precedence.
+    """
+    paths = cfg["_paths"]
+    meta = cfg.get("_profile_meta") or {}
+    cfg_files = []
+    sec_files = []
+
+    def _add_unique(lst, path):
+        if path and path not in lst:
+            lst.append(path)
+
+    if meta.get("explicit_config_dir"):
+        _add_unique(cfg_files, paths["config_file"])
+        _add_unique(sec_files, paths["secrets_file"])
+    else:
+        _add_unique(cfg_files, meta.get("root_config_file"))
+        _add_unique(sec_files, meta.get("root_secrets_file"))
+        if not meta.get("is_default_project", True):
+            _add_unique(cfg_files, meta.get("project_config_file"))
+            _add_unique(sec_files, meta.get("project_secrets_file"))
+        _add_unique(cfg_files, paths["config_file"])
+        _add_unique(sec_files, paths["secrets_file"])
+
+    merged = {}
+    for cpath in cfg_files:
+        parsed = parse_env_file(cpath)
+        if not parsed:
+            continue
+        inner_provider = str(parsed.get("CLOUDDIVE_LIVE_PROVIDER") or "").strip().lower()
+        if inner_provider and inner_provider != "custom" and "CLOUDDIVE_LIVE_MODEL" not in parsed:
+            merged.pop("CLOUDDIVE_LIVE_MODEL", None)
+        for k in LIVE_CONFIG_ENV_KEYS:
+            val = str(parsed.get(k) or "").strip()
+            if val:
+                merged[k] = val
+    for spath in sec_files:
+        parsed = parse_env_file(spath)
+        if not parsed:
+            continue
+        for k in LIVE_SECRET_ENV_KEYS:
+            val = str(parsed.get(k) or "").strip()
+            if val:
+                merged[k] = val
+    return merged
+
+
+def collect_effective_live_env(cfg, *, env_override=None):
+    """Return effective voice env with explicit shell environment variables taking precedence over files."""
+    env = env_override if env_override is not None else (cfg.get("_env") if cfg.get("_env") is not None else os.environ)
+    merged = collect_file_live_env(cfg)
+    for k in (*LIVE_CONFIG_ENV_KEYS, *LIVE_SECRET_ENV_KEYS):
+        val = str(env.get(k) or "").strip()
+        if val:
+            merged[k] = val
+    return merged
+
+
 def _format_unconfigured_repo_error():
     return (
         "CLOUDDIVE_REPO is not configured yet. Choose one of the two supported backends to initialize:\n"
@@ -818,10 +1030,16 @@ def write_secure_file(path, content, mode=0o600):
         pass
 
 
-def update_env_file_key(path, key, value):
+def update_env_file_key(path, key, value, *, mode=None, default_header="# CloudDive non-secret configuration"):
     """Atomically set or update KEY=VALUE in an env file while preserving comments and other keys."""
-    existing_mode = stat.S_IMODE(path.stat().st_mode) if path.is_file() else 0o600
-    lines = path.read_text("utf-8").splitlines() if path.is_file() else ["# CloudDive non-secret configuration"]
+    val_str = str(value)
+    if "\n" in val_str or "\r" in val_str:
+        raise CloudDiveError(f"{key} must not contain newline characters.")
+    if mode is not None:
+        target_mode = mode
+    else:
+        target_mode = stat.S_IMODE(path.stat().st_mode) if path.is_file() else 0o600
+    lines = path.read_text("utf-8").splitlines() if path.is_file() else [default_header]
     key_pattern = re.compile(rf"^(\s*(?:export\s+)?){re.escape(key)}\s*=")
     new_lines = []
     replaced = False
@@ -829,24 +1047,24 @@ def update_env_file_key(path, key, value):
         m = key_pattern.match(line)
         if m:
             if not replaced:
-                new_lines.append(f"{m.group(1)}{key}={value}")
+                new_lines.append(f"{m.group(1)}{key}={val_str}")
                 replaced = True
             continue
         new_lines.append(line)
     if not replaced:
-        new_lines.append(f"{key}={value}")
-    write_secure_file(path, "\n".join(new_lines) + "\n", mode=existing_mode)
+        new_lines.append(f"{key}={val_str}")
+    write_secure_file(path, "\n".join(new_lines) + "\n", mode=target_mode)
 
 
-def remove_env_file_key(path, key):
+def remove_env_file_key(path, key, *, mode=None):
     """Atomically remove KEY=... lines from an env file while preserving comments and all other keys."""
     if not path.is_file():
         return
-    existing_mode = stat.S_IMODE(path.stat().st_mode)
+    target_mode = mode if mode is not None else stat.S_IMODE(path.stat().st_mode)
     lines = path.read_text("utf-8").splitlines()
     key_pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(key)}\s*=")
     new_lines = [line for line in lines if not key_pattern.match(line)]
-    write_secure_file(path, "\n".join(new_lines) + "\n", mode=existing_mode)
+    write_secure_file(path, "\n".join(new_lines) + "\n", mode=target_mode)
 
 
 def save_state(cfg, obj):
@@ -2090,6 +2308,9 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             sf_val = existing_cfg["CLOUDDIVE_SECRETS_FILE"].strip()
             if sf_val or not meta.get("is_default_project", True):
                 config_lines.append(f"CLOUDDIVE_SECRETS_FILE={sf_val}")
+    for live_cfg_key in LIVE_CONFIG_ENV_KEYS:
+        if existing_cfg.get(live_cfg_key):
+            config_lines.append(f"{live_cfg_key}={existing_cfg[live_cfg_key].strip()}")
     write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
 
     secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
@@ -2101,6 +2322,9 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         secrets_lines.append(f"CLOUDDIVE_API_TOKEN={final_api_token}")
     if persist_archive_key and final_archive_key:
         secrets_lines.append(f"CLOUDDIVE_ARCHIVE_KEY={final_archive_key}")
+    for live_sec_key in LIVE_SECRET_ENV_KEYS:
+        if existing_sec.get(live_sec_key):
+            secrets_lines.append(f"{live_sec_key}={existing_sec[live_sec_key].strip()}")
     write_secure_file(paths["secrets_file"], "\n".join(secrets_lines) + "\n", mode=0o600)
 
     out = {
@@ -2161,6 +2385,7 @@ def op_doctor(cfg, *, skip_network=False):
 
     # Collect secret values purely for sanitization guard (never returned or printed)
     existing_sec = parse_env_file(paths["secrets_file"]) if paths["secrets_file"].is_file() else {}
+    effective_live = collect_effective_live_env(cfg, env_override=env)
     secret_values = [
         cfg.get("CNB_TOKEN") or "",
         cfg.get("GITHUB_TOKEN") or "",
@@ -2170,6 +2395,8 @@ def op_doctor(cfg, *, skip_network=False):
         existing_sec.get("CLOUDDIVE_GH_TOKEN") or "",
         existing_sec.get("CLOUDDIVE_API_TOKEN") or "",
         existing_sec.get("CLOUDDIVE_ARCHIVE_KEY") or "",
+        *(effective_live.get(k) or "" for k in LIVE_SECRET_ENV_KEYS),
+        *(existing_sec.get(k) or "" for k in LIVE_SECRET_ENV_KEYS),
     ]
 
     def _clean(text):
@@ -2509,6 +2736,141 @@ def op_doctor(cfg, *, skip_network=False):
         dep_check["fix"] = dep_fix
     checks.append(dep_check)
 
+    # 6. Optional real-time voice copilot check (non-blocking: info/pass/warn only, never fails doctor)
+    voice_provider_raw = str(effective_live.get("CLOUDDIVE_LIVE_PROVIDER") or "").strip().lower()
+    voice_name_raw = str(effective_live.get("CLOUDDIVE_LIVE_VOICE") or "").strip()
+    provider_cred_flags = {
+        pid: (
+            bool(str(effective_live.get("CLOUDDIVE_LIVE_WS_URL") or "").strip())
+            if pid == "custom"
+            else bool(str(effective_live.get(LIVE_PROVIDERS[pid]["secretEnv"]) or "").strip())
+        )
+        for pid in LIVE_PROVIDER_ORDER
+    }
+    configured_voice_providers = [pid for pid in LIVE_PROVIDER_ORDER if provider_cred_flags[pid]]
+
+    proj_prof_flags = ""
+    if project not in ("", DEFAULT_PROJECT):
+        proj_prof_flags += f"--project {project} "
+    if profile not in ("", "default"):
+        proj_prof_flags += f"--profile {profile} "
+
+    if not voice_provider_raw or voice_provider_raw == "auto":
+        if configured_voice_providers:
+            auto_pid = configured_voice_providers[0]
+            spec = LIVE_PROVIDERS[auto_pid]
+            eff_voice = voice_name_raw or spec["defaultVoice"]
+            eff_model = (
+                str(effective_live.get(spec["modelEnv"]) or "").strip()
+                or (str(effective_live.get("CLOUDDIVE_LIVE_MODEL") or "").strip() if auto_pid == "custom" else "")
+                or spec["defaultModel"]
+            )
+            voice_check = {
+                "id": "voice",
+                "name": "Real-Time Voice Copilot (Optional)",
+                "status": "pass",
+                "optional": True,
+                "provider": auto_pid,
+                "model": eff_model,
+                "voice": eff_voice,
+                "localKeyConfigured": True,
+                "configuredProviders": configured_voice_providers,
+                "message": (
+                    f"Voice copilot ready locally (auto-detected provider={auto_pid}, voice={eff_voice}; "
+                    f"configured={','.join(configured_voice_providers)})."
+                ),
+            }
+        else:
+            voice_check = {
+                "id": "voice",
+                "name": "Real-Time Voice Copilot (Optional)",
+                "status": "info",
+                "optional": True,
+                "provider": "",
+                "model": "",
+                "voice": "",
+                "localKeyConfigured": False,
+                "configuredProviders": [],
+                "message": "Optional real-time voice copilot is not configured locally (pure cloud desktop works standalone).",
+                "hint": f"Run `clouddive {proj_prof_flags}live setup` anytime to configure optional real-time voice copilot.",
+            }
+    elif voice_provider_raw not in LIVE_PROVIDERS:
+        voice_check = {
+            "id": "voice",
+            "name": "Real-Time Voice Copilot (Optional)",
+            "status": "warn",
+            "optional": True,
+            "provider": voice_provider_raw,
+            "model": "",
+            "voice": voice_name_raw,
+            "localKeyConfigured": False,
+            "configuredProviders": configured_voice_providers,
+            "message": (
+                f"Configured CLOUDDIVE_LIVE_PROVIDER='{voice_provider_raw}' is not recognized "
+                f"(expected one of: {', '.join(LIVE_PROVIDER_ORDER)})."
+            ),
+            "fix": f"Run `clouddive {proj_prof_flags}live setup` to choose a supported voice provider.",
+        }
+    else:
+        spec = LIVE_PROVIDERS[voice_provider_raw]
+        eff_voice = voice_name_raw or spec["defaultVoice"]
+        eff_model = (
+            str(effective_live.get(spec["modelEnv"]) or "").strip()
+            or str(effective_live.get("CLOUDDIVE_LIVE_MODEL") or "").strip()
+            or spec["defaultModel"]
+        )
+        has_local_key = provider_cred_flags[voice_provider_raw]
+        required_env = spec["wsUrlEnv"] if voice_provider_raw == "custom" else spec["secretEnv"]
+        if has_local_key:
+            voice_check = {
+                "id": "voice",
+                "name": "Real-Time Voice Copilot (Optional)",
+                "status": "pass",
+                "optional": True,
+                "provider": voice_provider_raw,
+                "model": eff_model,
+                "voice": eff_voice,
+                "localKeyConfigured": True,
+                "configuredProviders": configured_voice_providers,
+                "message": (
+                    f"Voice copilot ready locally (provider={voice_provider_raw}, model={eff_model}, "
+                    f"voice={eff_voice}, {required_env} configured)."
+                ),
+            }
+        else:
+            voice_check = {
+                "id": "voice",
+                "name": "Real-Time Voice Copilot (Optional)",
+                "status": "warn",
+                "optional": True,
+                "provider": voice_provider_raw,
+                "model": eff_model,
+                "voice": eff_voice,
+                "localKeyConfigured": False,
+                "configuredProviders": configured_voice_providers,
+                "missingEnv": required_env,
+                "message": (
+                    f"Voice provider '{voice_provider_raw}' (voice={eff_voice}) is configured, "
+                    f"but local {required_env} is missing."
+                ),
+                "fix": (
+                    f"Run `clouddive {proj_prof_flags}live setup --provider {voice_provider_raw}` "
+                    f"to configure {required_env}."
+                ),
+            }
+            if spec["apiKeyUrl"]:
+                voice_check["url"] = spec["apiKeyUrl"]
+    checks.append(voice_check)
+
+    voice_summary = {
+        "status": voice_check["status"],
+        "provider": voice_check["provider"],
+        "model": voice_check.get("model", ""),
+        "voice": voice_check["voice"],
+        "localKeyConfigured": bool(voice_check["localKeyConfigured"]),
+        "configuredProviders": list(voice_check["configuredProviders"]),
+    }
+
     has_fail = any(c["status"] == "fail" for c in checks)
     has_warn = any(c["status"] == "warn" for c in checks)
     overall_status = "fail" if has_fail else ("warn" if has_warn else "ok")
@@ -2532,6 +2894,7 @@ def op_doctor(cfg, *, skip_network=False):
         "secretsFile": str(paths["secrets_file"]),
         "checks": checks,
         "dependencies": dependencies,
+        "voice": voice_summary,
         "tokenVerification": token_verification,
         "recommendations": recommendations,
     }
@@ -3115,6 +3478,522 @@ def _sync_github_codespaces_secrets(*, repo_slug, github_token, api_token, archi
             )
             return False, f"gh secret set {secret_name} failed: {err_msg}"
     return True, ""
+
+
+def _sync_github_live_secrets(*, repo_slug, github_token, secret_items, env=None):
+    """Push voice secrets/config to GitHub Codespaces Secrets via `gh secret set --app codespaces --repo` stdin pipe.
+
+    `secret_items` is an iterable of (env_name, env_value) tuples. Never places secret values in argv or logs.
+    Returns (synced_bool, synced_names_list, note_str).
+    """
+    env = os.environ if env is None else env
+    if _is_gh_cli_disabled(env):
+        return False, [], "gh CLI disabled (CLOUDDIVE_DISABLE_GH_CLI)"
+    gh_bin = shutil.which("gh", path=env.get("PATH"))
+    if not gh_bin:
+        return False, [], "gh CLI not found on PATH"
+    if not repo_slug or "/" not in str(repo_slug):
+        return False, [], "CLOUDDIVE_REPO is not configured in '<owner>/<repo>' format"
+    items = [(str(k).strip(), str(v)) for k, v in (secret_items or ()) if str(k).strip() and str(v) != ""]
+    if not items:
+        return False, [], "no voice secret values available to sync"
+
+    gh_env = dict(env)
+    if github_token:
+        gh_env["GH_TOKEN"] = github_token
+        gh_env["GITHUB_TOKEN"] = github_token
+
+    all_vals = [github_token, *(v for _, v in items)]
+    synced_names = []
+    for secret_name, secret_val in items:
+        try:
+            proc = subprocess.run(
+                [gh_bin, "secret", "set", secret_name, "--app", "codespaces", "--repo", repo_slug],
+                input=secret_val,
+                env=gh_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as err:
+            return False, synced_names, _sanitize_secret_text(str(err), *all_vals)[:200]
+        if proc.returncode != 0:
+            err_msg = _sanitize_secret_text(
+                (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()[:200],
+                *all_vals,
+            )
+            return False, synced_names, f"gh secret set {secret_name} failed: {err_msg}"
+        synced_names.append(secret_name)
+    return True, synced_names, ""
+
+
+def _resolve_cnb_voice_secrets_target(cfg):
+    """Resolve the active CNB secrets file URL & mode for voice YAML guidance."""
+    meta = cfg.get("_profile_meta") or {}
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    if "/" not in repo:
+        for fallback_cfg_path in (meta.get("project_config_file"), meta.get("root_config_file")):
+            if fallback_cfg_path and fallback_cfg_path.is_file():
+                cand = str(parse_env_file(fallback_cfg_path).get("CLOUDDIVE_REPO") or "").strip().strip("/")
+                if "/" in cand:
+                    repo = cand
+                    break
+    owner = repo.rsplit("/", 1)[0].strip("/") if "/" in repo else "<your-org>"
+    secrets_repo = str(meta.get("secrets_repo") or "").strip().strip("/") or f"{owner}/secrets"
+    cnb_sf = str(meta.get("cnb_secrets_file") or "").strip()
+    if cnb_sf:
+        target = _resolve_cnb_secrets_target(cnb_sf, secrets_repo, "clouddive.yml")
+        return {
+            "secretsMode": "shared-file",
+            "secretsRepo": target["secrets_repo"],
+            "secretsFileName": target["secrets_filename"],
+            "secretsFileUrl": target["secrets_file_url"],
+        }
+    project = meta.get("project", DEFAULT_PROJECT)
+    profile = meta.get("profile", "default")
+    is_isolated_sub = meta.get("bot_mode") == "isolated" and profile not in ("", "default") and not meta.get("explicit_config_dir")
+    if is_isolated_sub:
+        prof_slug = normalize_profile_repo_slug(profile)
+        if project in ("", DEFAULT_PROJECT):
+            fname = f"clouddive-{prof_slug}.yml"
+        else:
+            fname = f"clouddive-{normalize_profile_repo_slug(project)}-{prof_slug}.yml"
+        return {
+            "secretsMode": "per-bot",
+            "secretsRepo": secrets_repo,
+            "secretsFileName": fname,
+            "secretsFileUrl": f"https://cnb.cool/{secrets_repo}/-/blob/main/{fname}",
+        }
+    return {
+        "secretsMode": "single-repo",
+        "secretsRepo": secrets_repo,
+        "secretsFileName": "clouddive.yml",
+        "secretsFileUrl": f"https://cnb.cool/{secrets_repo}/-/blob/main/clouddive.yml",
+    }
+
+
+def _validate_ws_url(ws_url):
+    val = _validate_single_line(ws_url, "--ws-url")
+    if not val.startswith(("ws://", "wss://")):
+        raise CloudDiveError(f"Invalid WebSocket URL '{val}'. Expected a ws:// or wss:// URL.")
+    return val
+
+
+def op_live_setup(
+    cfg,
+    *,
+    provider=None,
+    voice=None,
+    model=None,
+    target=None,
+    api_key=None,
+    ws_url=None,
+    sync_github=False,
+    interactive=False,
+    quiet_stdout=False,
+):
+    """Configure optional real-time Voice + Vision Copilot for local `clouddive live` and/or cloud built-in voice.
+
+    Never echoes or returns any plaintext API key in stdout, stderr, or JSON output.
+    """
+    paths = cfg["_paths"]
+    env = cfg.get("_env") if cfg.get("_env") is not None else os.environ
+    meta = cfg.get("_profile_meta") or {}
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    project = meta.get("project", DEFAULT_PROJECT)
+    profile = meta.get("profile", "default")
+    identity = meta.get("identity") or format_identity(project, profile)
+    out_stream = _interactive_out_stream(quiet_stdout)
+
+    def _say(msg=""):
+        print(msg, file=out_stream)
+
+    existing_cfg = parse_env_file(paths["config_file"]) if paths["config_file"].is_file() else {}
+    existing_sec = parse_env_file(paths["secrets_file"]) if paths["secrets_file"].is_file() else {}
+    effective_before = collect_effective_live_env(cfg, env_override=env)
+    existing_provider = str(effective_before.get("CLOUDDIVE_LIVE_PROVIDER") or "").strip().lower()
+    default_provider = existing_provider if existing_provider in LIVE_PROVIDERS else "qwen"
+
+    final_provider = normalize_live_provider(provider, default=default_provider) if provider else default_provider
+    final_voice = str(voice or "").strip()
+    final_model = str(model or "").strip()
+    final_ws_url = str(ws_url or "").strip()
+    new_api_key = str(api_key or "").strip()
+    final_target = normalize_live_target(target, default="both") if target else None
+
+    if new_api_key:
+        _validate_single_line(new_api_key, "API key")
+    if final_ws_url:
+        final_ws_url = _validate_ws_url(final_ws_url)
+
+    if interactive:
+        _say("=== CloudDive Real-Time Voice Copilot Setup Wizard ===")
+        _say("\n[Step 1/3] Choose Realtime Voice Provider (4+1 pure-WebSocket providers)")
+        for idx, pid in enumerate(LIVE_PROVIDER_ORDER, start=1):
+            pinfo = LIVE_PROVIDERS[pid]
+            _say(f"  {idx}) {pid:<6} - {pinfo['label']}")
+            if pid == "custom":
+                _say(
+                    f"            Env: {pinfo['wsUrlEnv']} + optional {pinfo['secretEnv']} + {pinfo['modelEnv']} "
+                    f"(default voice={pinfo['defaultVoice']})"
+                )
+            else:
+                _say(
+                    f"            Default: model={pinfo['defaultModel']}, voice={pinfo['defaultVoice']}, "
+                    f"env={pinfo['secretEnv']}"
+                )
+                _say(f"            API Key: {pinfo['apiKeyUrl']}")
+
+        if not provider:
+            for attempt in range(3):
+                raw_choice = _prompt_line(
+                    f"\nSelect provider [1=qwen / 2=glm / 3=gemini / 4=openai / 5=custom] [{default_provider}]: ",
+                    quiet_stdout=quiet_stdout,
+                )
+                try:
+                    final_provider = parse_live_provider_choice(raw_choice, default=default_provider)
+                    break
+                except CloudDiveError as err:
+                    if attempt == 2:
+                        raise
+                    _say(f"  {err}")
+
+    spec = LIVE_PROVIDERS[final_provider]
+    existing_for_same_provider = existing_provider == final_provider
+    default_voice_prompt = (
+        str(existing_cfg.get("CLOUDDIVE_LIVE_VOICE") or "").strip()
+        if existing_for_same_provider and existing_cfg.get("CLOUDDIVE_LIVE_VOICE")
+        else spec["defaultVoice"]
+    )
+    default_model_prompt = (
+        str(existing_cfg.get(spec["modelEnv"]) or "").strip()
+        or (
+            str(existing_cfg.get("CLOUDDIVE_LIVE_MODEL") or "").strip()
+            if (existing_for_same_provider or final_provider == "custom")
+            else ""
+        )
+        or spec["defaultModel"]
+    )
+    existing_provider_ws = str(effective_before.get(spec["wsUrlEnv"]) or "").strip()
+    existing_provider_key = str(effective_before.get(spec["secretEnv"]) or "").strip()
+
+    if interactive:
+        _say(f"\n[Step 2/3] Voice, Model & Credentials ({spec['shortLabel']})")
+        if spec["apiKeyUrl"]:
+            _say(f"  Official API Key page: {spec['apiKeyUrl']}")
+        _say(f"  Available voices: {', '.join(spec['voices'])}")
+        if not final_voice:
+            raw_voice = _prompt_line(f"Voice [{default_voice_prompt}]: ", quiet_stdout=quiet_stdout)
+            final_voice = raw_voice or default_voice_prompt
+        if not final_model:
+            raw_model = _prompt_line(f"Model [{default_model_prompt}]: ", quiet_stdout=quiet_stdout)
+            final_model = raw_model or default_model_prompt
+        if final_provider == "custom" and not final_ws_url:
+            ws_hint = f" [{existing_provider_ws}]" if existing_provider_ws else ""
+            raw_ws = _prompt_line(
+                f"Custom Realtime WebSocket URL (wss://..., Enter to skip){ws_hint}: ",
+                quiet_stdout=quiet_stdout,
+            )
+            if raw_ws:
+                final_ws_url = _validate_ws_url(raw_ws)
+        if not new_api_key:
+            key_hint = (
+                f"{spec['secretEnv']} (hidden input; Enter to keep existing or print guidance only): "
+                if existing_provider_key
+                else f"{spec['secretEnv']} (hidden input; Enter to skip and print guidance only): "
+            )
+            entered_key = _prompt_secret(key_hint, quiet_stdout=quiet_stdout)
+            if entered_key:
+                new_api_key = _validate_single_line(entered_key, spec["secretEnv"])
+
+        _say("\n[Step 3/3] Choose Target Scope")
+        _say("  1) both  - Save local config/secrets (`clouddive live`) AND show cloud built-in voice guide (default)")
+        _say("  2) local - Save local config/secrets only (API key stays strictly on 127.0.0.1)")
+        _say("  3) cloud - Cloud built-in voice guidance / GitHub Codespaces Secrets sync only (no local write)")
+        if not final_target:
+            for attempt in range(3):
+                raw_target = _prompt_line(
+                    "Select target [1=both / 2=local / 3=cloud] [both]: ",
+                    quiet_stdout=quiet_stdout,
+                )
+                try:
+                    final_target = parse_live_target_choice(raw_target, default="both")
+                    break
+                except CloudDiveError as err:
+                    if attempt == 2:
+                        raise
+                    _say(f"  {err}")
+
+    if not final_voice:
+        final_voice = default_voice_prompt
+    if not final_model:
+        final_model = default_model_prompt
+    if not final_target:
+        final_target = "both"
+
+    final_voice = _validate_single_line(final_voice, "--voice")
+    final_model = _validate_single_line(final_model, "--model")
+
+    if sync_github:
+        if final_target == "local":
+            raise CloudDiveError("--sync-github cannot be used with --target local. Use --target cloud or --target both.")
+        if backend != "github":
+            raise CloudDiveError(
+                f"--sync-github requires the GitHub backend (current backend is '{backend}'; "
+                "pass --backend github or configure GitHub backend first)."
+            )
+
+    effective_ws_url = final_ws_url or existing_provider_ws
+    if (
+        not interactive
+        and final_provider == "custom"
+        and final_target in ("local", "both")
+        and not effective_ws_url
+    ):
+        raise CloudDiveError(
+            "Custom voice provider requires --ws-url (e.g. --ws-url wss://your-host/v1/realtime) "
+            "when writing local configuration."
+        )
+
+    local_config_updated = False
+    local_key_saved = False
+    if final_target in ("local", "both"):
+        update_env_file_key(paths["config_file"], "CLOUDDIVE_LIVE_PROVIDER", final_provider)
+        update_env_file_key(paths["config_file"], "CLOUDDIVE_LIVE_VOICE", final_voice)
+        if final_provider == "custom":
+            if final_model and (final_model != spec["defaultModel"] or model):
+                update_env_file_key(paths["config_file"], "CLOUDDIVE_LIVE_MODEL", final_model)
+            else:
+                remove_env_file_key(paths["config_file"], "CLOUDDIVE_LIVE_MODEL")
+        else:
+            # Clear stale generic CLOUDDIVE_LIVE_MODEL so switching from custom never overrides this provider's model.
+            remove_env_file_key(paths["config_file"], "CLOUDDIVE_LIVE_MODEL")
+            if final_model and final_model != spec["defaultModel"]:
+                update_env_file_key(paths["config_file"], spec["modelEnv"], final_model)
+            else:
+                remove_env_file_key(paths["config_file"], spec["modelEnv"])
+        if final_ws_url:
+            update_env_file_key(paths["config_file"], spec["wsUrlEnv"], final_ws_url)
+        local_config_updated = True
+
+        if new_api_key:
+            update_env_file_key(
+                paths["secrets_file"],
+                spec["secretEnv"],
+                new_api_key,
+                mode=0o600,
+                default_header="# CloudDive local secrets (chmod 0600 — never commit to Git)",
+            )
+            local_key_saved = True
+
+    effective_after = collect_effective_live_env(cfg, env_override=env)
+    local_key_after = str(effective_after.get(spec["secretEnv"]) or "").strip()
+    local_ws_after = str(effective_after.get(spec["wsUrlEnv"]) or "").strip()
+    local_key_configured = bool(local_ws_after) if final_provider == "custom" else bool(local_key_after)
+    effective_key_after = new_api_key or local_key_after
+    effective_ws_after = final_ws_url or local_ws_after
+
+    secret_values_for_scrub = [
+        new_api_key,
+        effective_key_after,
+        cfg.get("CNB_TOKEN") or "",
+        cfg.get("GITHUB_TOKEN") or "",
+        cfg.get("CLOUDDIVE_API_TOKEN") or "",
+        existing_sec.get("CNB_TOKEN") or "",
+        existing_sec.get("GITHUB_TOKEN") or "",
+        existing_sec.get("CLOUDDIVE_GH_TOKEN") or "",
+        existing_sec.get("CLOUDDIVE_API_TOKEN") or "",
+        existing_sec.get("CLOUDDIVE_ARCHIVE_KEY") or "",
+        *(existing_sec.get(k) or "" for k in LIVE_SECRET_ENV_KEYS),
+    ]
+
+    cloud_guidance = None
+    if final_target in ("cloud", "both"):
+        placeholder = f"<YOUR_{spec['secretEnv']}>"
+        if backend == "github":
+            gh_repo = repo or "<your-user>/<your-private-repo>"
+            gh_settings_url = f"https://github.com/{gh_repo}/settings/secrets/codespaces"
+            gh_commands = []
+            if final_provider == "custom":
+                ws_cmd_val = _sanitize_secret_text(
+                    effective_ws_after or "wss://<your-realtime-host>/v1/realtime", *secret_values_for_scrub
+                )
+                gh_commands.append(
+                    f'printf "%s" "{ws_cmd_val}" | gh secret set CLOUDDIVE_LIVE_WS_URL --app codespaces --repo {gh_repo}'
+                )
+                gh_commands.append(f"gh secret set CLOUDDIVE_LIVE_API_KEY --app codespaces --repo {gh_repo}")
+                gh_commands.append(
+                    f'printf "%s" "custom" | gh secret set CLOUDDIVE_LIVE_PROVIDER --app codespaces --repo {gh_repo}'
+                )
+                gh_commands.append(
+                    f'printf "%s" "{final_voice}" | gh secret set CLOUDDIVE_LIVE_VOICE --app codespaces --repo {gh_repo}'
+                )
+                if final_model:
+                    gh_commands.append(
+                        f'printf "%s" "{final_model}" | gh secret set CLOUDDIVE_LIVE_MODEL --app codespaces --repo {gh_repo}'
+                    )
+            else:
+                gh_commands.append(f"gh secret set {spec['secretEnv']} --app codespaces --repo {gh_repo}")
+                gh_commands.append(
+                    f'printf "%s" "{final_provider}" | gh secret set CLOUDDIVE_LIVE_PROVIDER --app codespaces --repo {gh_repo}'
+                )
+                gh_commands.append(
+                    f'printf "%s" "{final_voice}" | gh secret set CLOUDDIVE_LIVE_VOICE --app codespaces --repo {gh_repo}'
+                )
+                if final_model and final_model != spec["defaultModel"]:
+                    gh_commands.append(
+                        f'printf "%s" "{final_model}" | gh secret set {spec["modelEnv"]} --app codespaces --repo {gh_repo}'
+                    )
+                if effective_ws_after:
+                    ws_clean = _sanitize_secret_text(effective_ws_after, *secret_values_for_scrub)
+                    gh_commands.append(
+                        f'printf "%s" "{ws_clean}" | gh secret set {spec["wsUrlEnv"]} --app codespaces --repo {gh_repo}'
+                    )
+
+            gh_synced = False
+            synced_names = []
+            gh_sync_note = ""
+            if sync_github:
+                sync_items = []
+                if final_provider == "custom":
+                    if not effective_ws_after:
+                        gh_sync_note = "CLOUDDIVE_LIVE_WS_URL is required to sync custom provider to GitHub Codespaces Secrets."
+                    else:
+                        sync_items.append(("CLOUDDIVE_LIVE_WS_URL", effective_ws_after))
+                        if effective_key_after:
+                            sync_items.append(("CLOUDDIVE_LIVE_API_KEY", effective_key_after))
+                        sync_items.append(("CLOUDDIVE_LIVE_PROVIDER", "custom"))
+                        sync_items.append(("CLOUDDIVE_LIVE_VOICE", final_voice))
+                        if final_model:
+                            sync_items.append(("CLOUDDIVE_LIVE_MODEL", final_model))
+                else:
+                    if not effective_key_after:
+                        gh_sync_note = (
+                            f"No {spec['secretEnv']} provided or found locally to sync; "
+                            "pass --api-key-stdin or save it locally first."
+                        )
+                    else:
+                        sync_items.append((spec["secretEnv"], effective_key_after))
+                        sync_items.append(("CLOUDDIVE_LIVE_PROVIDER", final_provider))
+                        sync_items.append(("CLOUDDIVE_LIVE_VOICE", final_voice))
+                        if final_model and final_model != spec["defaultModel"]:
+                            sync_items.append((spec["modelEnv"], final_model))
+                        if effective_ws_after:
+                            sync_items.append((spec["wsUrlEnv"], effective_ws_after))
+                if sync_items:
+                    gh_synced, synced_names, gh_sync_note = _sync_github_live_secrets(
+                        repo_slug=repo,
+                        github_token=cfg.get("GITHUB_TOKEN") or "",
+                        secret_items=sync_items,
+                        env=env,
+                    )
+
+            cloud_guidance = {
+                "backend": "github",
+                "repo": repo,
+                "secretsSettingsUrl": gh_settings_url,
+                "ghCommands": gh_commands,
+                "synced": gh_synced,
+                "syncedSecrets": synced_names,
+                "note": (
+                    "Voice secrets synced to GitHub Codespaces Secrets; restart CloudDive to enable built-in 🎙️ Voice in Viewer."
+                    if gh_synced
+                    else (
+                        "Run the `gh secret set` commands above (or re-run with `--sync-github`), "
+                        f"or add secrets at {gh_settings_url}, then restart CloudDive to enable built-in 🎙️ Voice."
+                    )
+                ),
+            }
+            if gh_sync_note:
+                cloud_guidance["syncNote"] = _sanitize_secret_text(gh_sync_note, *secret_values_for_scrub)
+        else:
+            cnb_target = _resolve_cnb_voice_secrets_target(cfg)
+            yaml_lines = [f"# Append to {cnb_target['secretsFileUrl']}"]
+            if final_provider == "custom":
+                ws_yaml_val = _sanitize_secret_text(
+                    effective_ws_after or "wss://<your-realtime-host>/v1/realtime", *secret_values_for_scrub
+                )
+                yaml_lines.append(f'CLOUDDIVE_LIVE_WS_URL: "{ws_yaml_val}"')
+                yaml_lines.append(f'CLOUDDIVE_LIVE_API_KEY: "{placeholder}"')
+                yaml_lines.append('CLOUDDIVE_LIVE_PROVIDER: "custom"')
+                yaml_lines.append(f'CLOUDDIVE_LIVE_VOICE: "{final_voice}"')
+                if final_model:
+                    yaml_lines.append(f'CLOUDDIVE_LIVE_MODEL: "{final_model}"')
+            else:
+                yaml_lines.append(f'{spec["secretEnv"]}: "{placeholder}"')
+                yaml_lines.append(f'CLOUDDIVE_LIVE_PROVIDER: "{final_provider}"')
+                yaml_lines.append(f'CLOUDDIVE_LIVE_VOICE: "{final_voice}"')
+                if final_model and final_model != spec["defaultModel"]:
+                    yaml_lines.append(f'{spec["modelEnv"]}: "{final_model}"')
+                if effective_ws_after:
+                    ws_yaml_val = _sanitize_secret_text(effective_ws_after, *secret_values_for_scrub)
+                    yaml_lines.append(f'{spec["wsUrlEnv"]}: "{ws_yaml_val}"')
+            yaml_snippet = "\n".join(yaml_lines) + "\n"
+            cloud_guidance = {
+                "backend": "cnb",
+                "secretsMode": cnb_target["secretsMode"],
+                "secretsRepo": cnb_target["secretsRepo"],
+                "secretsFileName": cnb_target["secretsFileName"],
+                "secretsFileUrl": cnb_target["secretsFileUrl"],
+                "yamlSnippet": yaml_snippet,
+                "note": (
+                    f"Paste the YAML snippet into {cnb_target['secretsFileUrl']} "
+                    f"(replace {placeholder} with your real key), then restart CloudDive to enable built-in 🎙️ Voice in Viewer."
+                ),
+            }
+
+    proj_prof_flags = ""
+    if project not in ("", DEFAULT_PROJECT):
+        proj_prof_flags += f"--project {project} "
+    if profile not in ("", "default"):
+        proj_prof_flags += f"--profile {profile} "
+
+    next_steps = []
+    if final_target in ("local", "both"):
+        if local_key_configured:
+            next_steps.append(f"Run `clouddive {proj_prof_flags}live --window` to launch local Voice Copilot (auto-loads config & secrets).")
+        else:
+            next_steps.append(
+                f"Run `clouddive {proj_prof_flags}live setup --provider {final_provider}` to save your {spec['secretEnv']} locally."
+            )
+    if cloud_guidance:
+        if backend == "github":
+            if cloud_guidance.get("synced"):
+                next_steps.append(f"Restart your cloud desktop (`clouddive {proj_prof_flags}down && clouddive {proj_prof_flags}up`) to use built-in 🎙️ Voice in Viewer.")
+            else:
+                next_steps.append(f"Sync Codespaces Secrets via `gh secret set` or {cloud_guidance['secretsSettingsUrl']}, then restart CloudDive.")
+        else:
+            next_steps.append(f"Paste the placeholder YAML into {cloud_guidance['secretsFileUrl']} with your real key, then restart CloudDive.")
+    next_steps.append(f"Verify setup anytime with `clouddive {proj_prof_flags}doctor --json`.")
+
+    return {
+        "ok": True,
+        "project": project,
+        "profile": profile,
+        "identity": identity,
+        "backend": backend,
+        "repo": repo,
+        "provider": final_provider,
+        "providerLabel": spec["label"],
+        "model": final_model,
+        "defaultModel": spec["defaultModel"],
+        "voice": final_voice,
+        "defaultVoice": spec["defaultVoice"],
+        "availableVoices": list(spec["voices"]),
+        "secretEnv": spec["secretEnv"],
+        "wsUrlEnv": spec["wsUrlEnv"],
+        "wsUrlConfigured": bool(effective_ws_after),
+        "apiKeyUrl": spec["apiKeyUrl"],
+        "target": final_target,
+        "configFile": str(paths["config_file"]),
+        "secretsFile": str(paths["secrets_file"]),
+        "localConfigUpdated": local_config_updated,
+        "localKeySaved": local_key_saved,
+        "localKeyConfigured": local_key_configured,
+        "cloudGuidance": cloud_guidance,
+        "nextSteps": next_steps,
+    }
 
 
 def _profile_summary_fields(cfg):
@@ -5434,7 +6313,7 @@ def cmd_doctor(cfg, args):
             f"CloudDive Doctor | Status: {out['status'].upper()} | Backend: {out['backend']} "
             f"| Mode: {out['botMode']} | Identity: {out['identity']} | Repo: {out['repo'] or '(not configured)'}"
         )
-        icons = {"pass": "✓ PASS", "warn": "! WARN", "fail": "✗ FAIL", "skip": "- SKIP"}
+        icons = {"pass": "✓ PASS", "warn": "! WARN", "fail": "✗ FAIL", "info": "i INFO", "skip": "- SKIP"}
         for c in out["checks"]:
             tag = icons.get(c["status"], c["status"].upper())
             print(f"  [{tag}] {c['name']}: {c['message']}")
@@ -5442,6 +6321,8 @@ def cmd_doctor(cfg, args):
                 print(f"           Link: {c['url']}")
             if c.get("fix"):
                 print(f"           Fix:  {c['fix']}")
+            elif c.get("hint"):
+                print(f"           Hint: {c['hint']}")
         if out["ok"]:
             print("\nDoctor summary: ready to use (`clouddive up`).")
         else:
@@ -5805,6 +6686,101 @@ def cmd_viewer(cfg, args):
             print(f"Opened live CloudDive window via {data['window']['launcher']}.", file=sys.stderr)
 
 
+def cmd_live_setup(cfg, args):
+    api_key = str(getattr(args, "api_key", "") or "")
+    api_key_stdin = bool(getattr(args, "api_key_stdin", False))
+    if api_key and api_key_stdin:
+        raise CloudDiveError("Pass either --api-key or --api-key-stdin, not both.")
+    if api_key_stdin:
+        raw_stdin = sys.stdin.read()
+        key_val = raw_stdin.strip()
+        if not key_val:
+            raise CloudDiveError("--api-key-stdin received empty input from stdin.")
+        if "\n" in key_val or "\r" in key_val:
+            raise CloudDiveError("--api-key-stdin expects a single-line API key without embedded newlines.")
+        api_key = key_val
+
+    env = cfg.get("_env") if cfg.get("_env") is not None else os.environ
+    force_interactive = bool(getattr(args, "interactive", False)) or parse_bool_flag(
+        env.get("CLOUDDIVE_FORCE_INTERACTIVE"), default=False
+    )
+    has_direct_flags = bool(
+        args.provider
+        and (
+            api_key
+            or api_key_stdin
+            or args.target
+            or args.sync_github
+            or (args.provider == "custom" and args.ws_url)
+        )
+    )
+    interactive = (
+        not args.non_interactive
+        and not api_key_stdin
+        and (
+            force_interactive
+            or (sys.stdin.isatty() and not has_direct_flags)
+            or (not sys.stdin.isatty() and not args.provider and not has_direct_flags)
+        )
+    )
+
+    out = op_live_setup(
+        cfg,
+        provider=args.provider,
+        voice=args.voice,
+        model=args.model,
+        target=args.target,
+        api_key=api_key or None,
+        ws_url=args.ws_url,
+        sync_github=bool(getattr(args, "sync_github", False)),
+        interactive=interactive,
+        quiet_stdout=args.json,
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
+    print("\nCloudDive Real-Time Voice Copilot setup summary:")
+    print(f"  Provider:     {out['provider']} ({out['providerLabel']})")
+    print(f"  Model:        {out['model']}")
+    print(f"  Voice:        {out['voice']} (presets: {', '.join(out['availableVoices'])})")
+    print(f"  Target:       {out['target']}")
+    if out.get("apiKeyUrl"):
+        print(f"  API Key URL:  {out['apiKeyUrl']}")
+    if out.get("localConfigUpdated"):
+        print(f"  Config file:  {out['configFile']}")
+        if out.get("localKeySaved"):
+            print(f"  Secrets file: {out['secretsFile']} (chmod 0600, saved {out['secretEnv']})")
+        elif out.get("localKeyConfigured"):
+            print(f"  Local key:    {out['secretEnv']} already configured")
+        else:
+            print(f"  Local key:    {out['secretEnv']} not set yet (guidance only)")
+
+    cg = out.get("cloudGuidance")
+    if isinstance(cg, dict):
+        if cg.get("backend") == "github":
+            print(f"\nCloud Built-In Voice (GitHub Codespaces -> {cg['secretsSettingsUrl']}):")
+            if cg.get("synced"):
+                print(f"  ✓ Synced via `gh secret set` (stdin): {', '.join(cg.get('syncedSecrets') or [])}")
+            else:
+                if cg.get("syncNote"):
+                    print(f"  ! Sync note: {cg['syncNote']}")
+                print("  Commands (stdin / interactive — secrets never appear in argv):")
+                for cmd_line in cg.get("ghCommands") or []:
+                    print(f"    {cmd_line}")
+        else:
+            print(f"\nCloud Built-In Voice (CNB {cg.get('secretsMode', 'single-repo')} -> {cg['secretsFileUrl']}):")
+            print("  Paste the following YAML into your CNB secrets file (replace placeholder with your real key):")
+            print("---")
+            print(cg["yamlSnippet"].rstrip())
+            print("---")
+
+    if out.get("nextSteps"):
+        print("\nNext steps:")
+        for idx, step in enumerate(out["nextSteps"], start=1):
+            print(f"  {idx}. {step}")
+
+
 def cmd_live(cfg, args):
     require_config(cfg)
     active = resolve_active(cfg)
@@ -5816,7 +6792,8 @@ def cmd_live(cfg, args):
     if not node_bin:
         raise CloudDiveError("Node.js (v22+) is required on PATH to run `clouddive live`.")
 
-    env_port_raw = str(os.environ.get("CLOUDDIVE_LIVE_PORT") or "").strip()
+    base_env = dict(cfg.get("_env") if cfg.get("_env") is not None else os.environ)
+    env_port_raw = str(base_env.get("CLOUDDIVE_LIVE_PORT") or os.environ.get("CLOUDDIVE_LIVE_PORT") or "").strip()
     if args.port is not None:
         preferred_port = int(args.port)
         explicit_port = True
@@ -5837,32 +6814,47 @@ def cmd_live(cfg, args):
             file=sys.stderr,
         )
 
-    env = {
-        **os.environ,
+    # Merge config.env / secrets.env voice settings & keys underneath explicit shell env (shell > files).
+    file_live_env = collect_file_live_env(cfg)
+    env = dict(base_env)
+    file_provider = str(file_live_env.get("CLOUDDIVE_LIVE_PROVIDER") or "").strip().lower()
+    explicit_cli_provider = str(args.provider or "").strip().lower()
+    switching_provider_on_cli = bool(
+        explicit_cli_provider
+        and explicit_cli_provider != "auto"
+        and file_provider
+        and explicit_cli_provider != file_provider
+    )
+    for k, v in file_live_env.items():
+        if switching_provider_on_cli and k in ("CLOUDDIVE_LIVE_VOICE", "CLOUDDIVE_LIVE_MODEL"):
+            continue
+        if not str(env.get(k) or "").strip() and v:
+            env[k] = v
+
+    effective_provider = (args.provider or env.get("CLOUDDIVE_LIVE_PROVIDER") or "auto").strip().lower()
+    effective_lang = (args.lang or env.get("CLOUDDIVE_LIVE_LANG") or "cmn-CN").strip()
+    effective_fps = str(args.fps) if args.fps is not None else str(env.get("CLOUDDIVE_LIVE_FPS") or "0.5").strip()
+
+    env.update({
         "CLOUDDIVE_LIVE_PORT": str(actual_port),
         "CLOUDDIVE_GATEWAY_URL": active["base_url"],
         "CLOUDDIVE_API_TOKEN": cfg["CLOUDDIVE_API_TOKEN"],
         "CLOUDDIVE_VIEWER_EMBED_URL": viewer_data["viewerUrl"],
-        "CLOUDDIVE_LIVE_PROVIDER": args.provider,
-        "CLOUDDIVE_LIVE_LANG": args.lang,
-        "CLOUDDIVE_LIVE_FPS": str(args.fps),
-    }
+        "CLOUDDIVE_LIVE_PROVIDER": effective_provider,
+        "CLOUDDIVE_LIVE_LANG": effective_lang,
+        "CLOUDDIVE_LIVE_FPS": effective_fps,
+    })
     if args.model:
         env["CLOUDDIVE_LIVE_MODEL"] = args.model
     if args.voice:
         env["CLOUDDIVE_LIVE_VOICE"] = args.voice
     if args.ws_url:
         env["CLOUDDIVE_LIVE_WS_URL"] = args.ws_url
+        if effective_provider in LIVE_PROVIDERS and effective_provider != "custom":
+            env[LIVE_PROVIDERS[effective_provider]["wsUrlEnv"]] = args.ws_url
     if args.api_key:
-        prov = (args.provider or "auto").lower()
-        if prov == "qwen":
-            env["DASHSCOPE_API_KEY"] = args.api_key
-        elif prov == "glm":
-            env["ZHIPU_API_KEY"] = args.api_key
-        elif prov == "gemini":
-            env["GEMINI_API_KEY"] = args.api_key
-        elif prov == "openai":
-            env["OPENAI_API_KEY"] = args.api_key
+        if effective_provider in LIVE_PROVIDERS:
+            env[LIVE_PROVIDERS[effective_provider]["secretEnv"]] = args.api_key
         else:
             env["CLOUDDIVE_LIVE_API_KEY"] = args.api_key
     if any(env.get(k) for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")):
@@ -5885,13 +6877,14 @@ def cmd_live(cfg, args):
     ]
     print(
         f"Starting CloudDive Live Copilot at {local_url} "
-        f"(provider={args.provider}, configured={','.join(configured_keys) or 'none'}, lang={args.lang}, fps={args.fps})...",
+        f"(provider={effective_provider}, configured={','.join(configured_keys) or 'none'}, lang={effective_lang}, fps={effective_fps})...",
         file=sys.stderr,
     )
     if not configured_keys:
         print(
             "Note: No realtime provider API key is set locally (DASHSCOPE_API_KEY / ZHIPU_API_KEY / GEMINI_API_KEY / "
-            "OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL); desktop stream & Skydive overlays remain active while voice copilot is disabled.",
+            "OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL); run `clouddive live setup` to configure voice copilot. "
+            "Desktop stream & Skydive overlays remain active while voice copilot is disabled.",
             file=sys.stderr,
         )
 
@@ -6541,20 +7534,37 @@ def build_parser():
     p_vw.add_argument("--json", action="store_true")
     p_vw.set_defaults(func=cmd_viewer)
 
-    p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom)")
+    p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom) or run `live setup`")
     add_profile_args(p_lv, include_mode=False)
     p_lv.add_argument("--port", type=int, default=None, help="Local TCP port (default: 18867; auto-falls back to 18868..18920 if busy when omitted)")
-    p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default="auto", help="Realtime provider (default: auto-detect configured key)")
+    p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default=None, help="Realtime provider (default: configured CLOUDDIVE_LIVE_PROVIDER or auto-detect)")
     p_lv.add_argument("--model", default="", help="Override realtime model name (defaults to selected provider's recommended model)")
     p_lv.add_argument("--voice", default="", help="Override preset voice name")
-    p_lv.add_argument("--lang", default="cmn-CN", help="Spoken language code (e.g. cmn-CN, en-US, auto)")
+    p_lv.add_argument("--lang", default=None, help="Spoken language code (default: configured CLOUDDIVE_LIVE_LANG or cmn-CN)")
     p_lv.add_argument("--ws-url", dest="ws_url", default="", help="Custom OpenAI-Realtime-compatible WebSocket URL (for --provider custom)")
     p_lv.add_argument("--api-key", dest="api_key", default="", help="Temporary API key for the selected provider (never printed)")
-    p_lv.add_argument("--fps", type=float, default=0.5, help="Vision frame rate sent to realtime model (0.25..2)")
+    p_lv.add_argument("--fps", type=float, default=None, help="Vision frame rate sent to realtime model (0.25..2; default: 0.5)")
     p_lv.add_argument("--mode", choices=["auto", "h264", "jpeg", "novnc"], default="auto")
     p_lv.add_argument("--window", action="store_true", help="Open Live Copilot in a standalone app window")
     p_lv.add_argument("--no-browser", dest="no_browser", action="store_true", help="Start server without auto-opening a browser")
     p_lv.set_defaults(func=cmd_live)
+
+    lv_sub = p_lv.add_subparsers(dest="live_cmd", required=False)
+    p_lv_setup = lv_sub.add_parser("setup", help="Interactive 3-step or scripted setup wizard for optional Real-Time Voice Copilot (local & cloud built-in)")
+    add_profile_args(p_lv_setup)
+    p_lv_setup.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend for cloud voice guidance (cnb or github)")
+    p_lv_setup.add_argument("--provider", choices=list(LIVE_PROVIDER_ORDER), default=None, help="Realtime voice provider (qwen, glm, gemini, openai, custom)")
+    p_lv_setup.add_argument("--voice", default=None, help="Preset voice name (defaults to provider recommended voice)")
+    p_lv_setup.add_argument("--model", default=None, help="Override realtime model name (defaults to provider recommended model)")
+    p_lv_setup.add_argument("--target", choices=list(VALID_LIVE_TARGETS), default=None, help="Setup target: local, cloud, or both (default: both)")
+    p_lv_setup.add_argument("--api-key", dest="api_key", default=None, help="Provider API key (never echoed; prefer --api-key-stdin or interactive getpass)")
+    p_lv_setup.add_argument("--api-key-stdin", dest="api_key_stdin", action="store_true", help="Read provider API key securely from stdin (avoids argv/shell history)")
+    p_lv_setup.add_argument("--ws-url", dest="ws_url", default=None, help="Realtime WebSocket URL (required for --provider custom)")
+    p_lv_setup.add_argument("--sync-github", dest="sync_github", action="store_true", help="Sync voice secrets to GitHub Codespaces Secrets via `gh secret set` stdin pipe")
+    p_lv_setup.add_argument("--interactive", action="store_true", help="Force the 3-step interactive voice setup wizard")
+    p_lv_setup.add_argument("--non-interactive", dest="non_interactive", action="store_true", help="Run without interactive prompts")
+    p_lv_setup.add_argument("--json", action="store_true", help="Output structured JSON (never contains plaintext keys)")
+    p_lv_setup.set_defaults(func=cmd_live_setup)
 
     p_in = sub.add_parser("install", help="Install apt:/pip:/npm: packages and persist them in .clouddive/packages.txt")
     add_profile_args(p_in)
