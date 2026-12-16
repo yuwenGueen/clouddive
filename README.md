@@ -345,8 +345,8 @@ clouddive doctor --json
 
 ### Microphone and execution status
 
-- On Mac the copilot prefers the built-in mic and skips iPhone and default inputs. When device names are hidden, click 复制设置地址 and paste the address into Chrome to allow the site to use your mic. The page checks again on return and indicates listening only after audio arrives. Explicit choices are saved per origin. Mute releases the microphone.
-- Both clients show tool receipts separately. For recognized commands, the engine withholds narration without a matching result and can request one more tool call if no mutation ran. Only read operations retry once during a navigation race. Check the page for the final outcome of a multi-step task.
+- On Mac the copilot prefers the built-in mic and skips iPhone Continuity inputs. On a new origin (`prompt` state), it triggers the normal browser permission prompt to unlock device names, then immediately pins a non-iPhone Mac mic (stopping any Continuity track at once). Only when site permission is `denied` does it ask you to copy the Chrome settings URL (`复制设置地址`). The page checks again on return and indicates listening only after audio arrives. Explicit choices are saved per origin. Mute releases the microphone.
+- Both clients show tool receipts separately. Tool errors are returned to the model immediately so it can explain and self-correct in multi-step tasks; only human takeover (`409/125` handoff) halts remaining queued tool calls in the same turn. Only read operations retry once during a navigation race. Check the page for the final outcome of a multi-step task.
 - After Qwen reports 300 seconds without a response, the session sleeps. Speech detection remains local while unmuted. Speak, type or click Continue (继续) to start a new session. Stop voice to release the mic. Reconnection never replays past actions. Image decoding errors trigger an audio-only fallback.
 
 ### Mode 1: Built-In Cloud Voice (Recommended — One Link for Desktop & iPhone Safari 🎙️)

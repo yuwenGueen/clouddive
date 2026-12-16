@@ -1,5 +1,7 @@
-// Shared by the embedded viewer and localhost copilot. Never probe the default
-// Mac input with getUserMedia: even a short-lived probe can wake an iPhone.
+// Shared by the embedded viewer and localhost copilot. On Mac, prefer the
+// built-in mic and skip iPhone Continuity mics; when an origin is still in
+// "prompt" state with hidden device labels, trigger the normal permission
+// dialog, then immediately enumerate and pin a non-iPhone Mac mic.
 const phone = /iphone|continuity|连续互通|連續互通/i;
 const builtIn = /macbook|imac|built[ -]?in (?:microphone|mic)|internal mic|内建麦克风|内置麦克风|內建麥克風/i;
 const preference = "clouddive.mic.v1";
@@ -120,7 +122,7 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
   const playback = new Playback();
   const settings = document.getElementById("micSettings");
   const chrome = /Chrome\//.test(navigator.userAgent) && !/Edg\//.test(navigator.userAgent);
-  let permission, waiting = false, inputState = "";
+  let permission, permissionReady, waiting = false, inputState = "";
   function report(state) {
     if (inputState === state) return;
     inputState = state;
@@ -130,7 +132,7 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
     waiting = true;
     report("未开麦");
     const denied = permission?.state === "denied";
-    hint.textContent = (denied ? "未开麦，麦克风权限已被阻止。" : "未开麦，浏览器尚未显示可用的麦克风。") +
+    hint.textContent = (denied ? "未开麦，麦克风权限已被阻止。" : "未开麦，需要授予麦克风权限才能语音对话。") +
       (chrome ? "复制设置地址，在 Chrome 地址栏粘贴并回车，将麦克风改成「允许」，再返回本页。" :
         "请在浏览器的网站设置中允许麦克风，返回后自动重试。");
     settings.hidden = !chrome;
@@ -148,16 +150,16 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
     if (enabled && waiting && (!permission || permission.state === "granted") && !document.hidden) void start();
   }
   function permissionChanged() {
-    if (!enabled || !mac) return;
+    if (!enabled) return;
     if (permission.state === "granted") retryIfAllowed();
-    else {
+    else if (permission.state === "denied") {
       release();
       needPermission();
     }
   }
   // Keep a single listener per controller, even across reconnects.
-  if (mac && navigator.permissions?.query) {
-    navigator.permissions.query({ name: "microphone" }).then(result => {
+  if (navigator.permissions?.query) {
+    permissionReady = navigator.permissions.query({ name: "microphone" }).then(result => {
       permission = result;
       permission.addEventListener("change", permissionChanged);
       retryIfAllowed();
@@ -200,35 +202,99 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
     release();
     const epoch = generation;
     hint.textContent = "";
+    const audioConstraints = (deviceId = "") => ({
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    });
+    const populateDevices = (devices) => {
+      const res = microphoneOptions(devices, mac, saved);
+      select.replaceChildren(new Option(mac ? "请选择麦克风" : "系统默认麦克风", ""));
+      for (const item of res.inputs) select.add(new Option(item.label, item.deviceId));
+      select.value = res.id;
+      return res;
+    };
     try {
       if (!ctx || !media?.getUserMedia) throw new Error("此浏览器不支持麦克风");
-      const list = await media.enumerateDevices();
+      if (!permission && permissionReady) await permissionReady;
       if (epoch !== generation) return;
-      const { inputs, id } = microphoneOptions(list, mac, saved);
-      select.replaceChildren(new Option(mac ? "请选择麦克风" : "系统默认麦克风", ""));
-      for (const input of inputs) select.add(new Option(input.label, input.deviceId));
-      select.value = id;
+      if (permission?.state === "denied") return needPermission();
+
+      let list = await media.enumerateDevices();
+      if (epoch !== generation) return;
+      let { inputs, id } = populateDevices(list);
+      let input = null;
+
       if (mac && !id) {
         if (inputs.length) {
           report("未开麦");
           hint.textContent = "未开麦，请从列表中选择本机麦克风。";
-        } else if (permission?.state === "granted") {
+          return;
+        }
+        if (permission?.state === "granted") {
           report("未开麦");
           hint.textContent = "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
-        } else needPermission();
-        return;
+          return;
+        }
+        report("正在请求麦克风权限");
+        input = await media.getUserMedia({ video: false, audio: audioConstraints() });
+        if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
+        list = await media.enumerateDevices();
+        if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
+        ({ inputs, id } = populateDevices(list));
+
+        const initialTrack = input.getAudioTracks()[0];
+        const initialId = initialTrack?.getSettings?.().deviceId || "";
+        const initialIsPhone = phone.test(initialTrack?.label || "");
+        if (id) {
+          if (initialIsPhone || !initialId || initialId !== id) {
+            input.getTracks().forEach(t => t.stop());
+            input = null;
+          }
+        } else if (initialIsPhone) {
+          input.getTracks().forEach(t => t.stop());
+          report("未开麦");
+          hint.textContent = inputs.length
+            ? "未开麦，已避开 iPhone 麦克风，请从列表中选择本机麦克风。"
+            : "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
+          return;
+        } else if (inputs.length) {
+          if (initialId && inputs.some(item => item.deviceId === initialId)) {
+            id = initialId;
+            select.value = id;
+          } else {
+            input.getTracks().forEach(t => t.stop());
+            report("未开麦");
+            hint.textContent = "未开麦，请从列表中选择本机麦克风。";
+            return;
+          }
+        } else {
+          input.getTracks().forEach(t => t.stop());
+          report("未开麦");
+          hint.textContent = "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
+          return;
+        }
       }
+
       report("正在开麦");
-      const input = await media.getUserMedia({
-        video: false,
-        audio: { ...(id ? { deviceId: { exact: id } } : {}), echoCancellation: true,
-          noiseSuppression: true, autoGainControl: true, channelCount: 1 },
-      });
-      if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
+      if (!input) {
+        input = await media.getUserMedia({ video: false, audio: audioConstraints(id) });
+        if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
+        if (!mac && !inputs.length) {
+          try {
+            const refreshed = await media.enumerateDevices();
+            if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
+            populateDevices(refreshed);
+          } catch {}
+        }
+      }
       stream = input;
       const track = stream.getAudioTracks()[0];
+      if (!track) throw new Error("未检测到麦克风音轨");
       const actual = track.getSettings?.().deviceId;
-      if (mac && (phone.test(track.label) || (actual && actual !== id))) throw new Error("麦克风与选择不符，已停止");
+      if (mac && (phone.test(track.label) || (actual && id && actual !== id))) throw new Error("麦克风与选择不符，已停止");
       track.onmute = () => { if (epoch === generation) report("麦克风暂停"); };
       track.onended = () => {
         if (epoch !== generation) return;

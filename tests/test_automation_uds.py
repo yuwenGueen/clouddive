@@ -19,7 +19,7 @@ RUNTIME_DIR = REPO_ROOT / "runtime"
 sys.path.insert(0, str(RUNTIME_DIR))
 
 from automation import HandoffInterrupted
-from automation.browser_engine import SNAPSHOT_COLLECTOR_JS, _format_snapshot_lines, _normalize_url
+from automation.browser_engine import BrowserEngine, SNAPSHOT_COLLECTOR_JS, _format_snapshot_lines, _normalize_url
 from automation.daemon import AutomationDaemon
 from automation.desktop_engine import (
     DesktopEngine,
@@ -247,6 +247,195 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                     await daemon.stop()
                     ctrl_srv.close()
                     await ctrl_srv.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_desktop_chinese_clipboard_no_pipe_deadlock(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory(prefix="cd-xclip-") as tmp:
+                ws = Path(tmp) / "ws"
+                bin_dir = ws / ".clouddive" / "local" / "bin"
+                bin_dir.mkdir(parents=True)
+                clip_out = Path(tmp) / "clipboard.txt"
+                xdo_log = Path(tmp) / "xdotool.log"
+                win_class_file = Path(tmp) / "winclass.txt"
+                win_class_file.write_text("Google-chrome", encoding="utf-8")
+
+                # Simulate X11 xclip daemon: reads stdin, forks a sleeping child that keeps stdout/stderr open, exits 0.
+                fake_xclip = bin_dir / "xclip"
+                fake_xclip.write_text(
+                    "#!/bin/sh\n"
+                    f"cat > '{clip_out}'\n"
+                    "(sleep 3) &\n"
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                fake_xclip.chmod(0o755)
+
+                fake_xdotool = bin_dir / "xdotool"
+                fake_xdotool.write_text(
+                    "#!/bin/sh\n"
+                    f"printf '%s\\n' \"$*\" >> '{xdo_log}'\n"
+                    "case \"$*\" in\n"
+                    f"  *getwindowclassname*) cat '{win_class_file}' ;;\n"
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                fake_xdotool.chmod(0o755)
+
+                engine = DesktopEngine(display=":99", workspace=ws)
+                import time as _time
+                # Make sure xsel is not preferred over our fake xclip in this isolated PATH test
+                orig_path = os.environ.get("PATH")
+                os.environ["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+                try:
+                    t0 = _time.monotonic()
+                    res = await engine.dispatch({"action": "type", "content": "你好，CloudDive 中文测试！"})
+                    elapsed = _time.monotonic() - t0
+                    self.assertEqual(res["exitCode"], 0, res)
+                    self.assertTrue(res["result"]["ok"])
+                    self.assertLess(elapsed, 1.0, f"xclip clipboard write stalled ({elapsed:.2f}s)")
+                    self.assertEqual(clip_out.read_text(encoding="utf-8"), "你好，CloudDive 中文测试！")
+                    self.assertIn("key --clearmodifiers ctrl+v", xdo_log.read_text(encoding="utf-8"))
+
+                    # Terminal window must receive ctrl+shift+v
+                    xdo_log.write_text("", encoding="utf-8")
+                    win_class_file.write_text("Xfce4-terminal", encoding="utf-8")
+                    res2 = await engine.dispatch({"action": "type", "text": "终端中文输入"})
+                    self.assertEqual(res2["exitCode"], 0, res2)
+                    self.assertEqual(clip_out.read_text(encoding="utf-8"), "终端中文输入")
+                    self.assertIn("key --clearmodifiers ctrl+shift+v", xdo_log.read_text(encoding="utf-8"))
+                finally:
+                    if orig_path is None:
+                        os.environ.pop("PATH", None)
+                    else:
+                        os.environ["PATH"] = orig_path
+
+        asyncio.run(scenario())
+
+    def test_browser_resolve_fast_timeout_and_type_fill_param_tolerance(self):
+        async def scenario():
+            recorded_timeouts = []
+            typed_events = []
+
+            class _FakeElement:
+                def __init__(self, label):
+                    self.label = label
+                    self.disposed = False
+
+                async def evaluate(self, _expr):
+                    return True
+
+                async def scroll_into_view_if_needed(self, timeout=5000):
+                    return None
+
+                async def fill(self, value, timeout=10000):
+                    typed_events.append(("fill", self.label, value))
+
+                async def click(self, **kwargs):
+                    typed_events.append(("click", self.label))
+
+                async def dispose(self):
+                    self.disposed = True
+
+            class _FakeHandle:
+                def __init__(self, elem):
+                    self._elem = elem
+
+                def as_element(self):
+                    return self._elem
+
+                async def dispose(self):
+                    return None
+
+            class _FakeLocator:
+                def __init__(self, kind, target, should_timeout=False):
+                    self.kind = kind
+                    self.target = target
+                    self.should_timeout = should_timeout
+
+                @property
+                def first(self):
+                    return self
+
+                async def wait_for(self, state="attached", timeout=0):
+                    recorded_timeouts.append((self.kind, self.target, state, timeout))
+                    if self.should_timeout:
+                        raise RuntimeError(f"Locator.wait_for: Timeout {timeout}ms exceeded.")
+
+                async def element_handle(self):
+                    return _FakeElement(f"{self.kind}:{self.target}")
+
+            class _FakeKeyboard:
+                async def press(self, key):
+                    typed_events.append(("press", key))
+
+                async def type(self, value, delay=15):
+                    typed_events.append(("type_focused", value))
+
+            class _FakePage:
+                url = "https://example.test/app"
+                keyboard = _FakeKeyboard()
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return "Example App"
+
+                async def evaluate_handle(self, _expr, ref_id):
+                    return _FakeHandle(_FakeElement(f"ref:{ref_id}"))
+
+                def locator(self, sel):
+                    return _FakeLocator("selector", sel, should_timeout=("missing" in sel))
+
+                def get_by_text(self, txt, exact=False):
+                    return _FakeLocator("text", txt, should_timeout=("不存在" in txt))
+
+            page = _FakePage()
+            engine = BrowserEngine()
+
+            class _FakeContext:
+                pages = [page]
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            engine._browser = _FakeBrowser()
+            engine._context = _FakeContext()
+            engine._active_page = page
+
+            # 1. Default selector timeout is 3500ms and includes snapshot guidance
+            res_sel = await engine.dispatch({"action": "click", "selector": "#missing-btn"})
+            self.assertEqual(res_sel["exitCode"], 1)
+            self.assertEqual(recorded_timeouts[-1], ("selector", "#missing-btn", "attached", 3500))
+            self.assertIn("Timeout 3500ms exceeded", res_sel["result"]["error"])
+            self.assertIn("browser(action='snapshot')", res_sel["result"]["error"])
+
+            # 2. Explicit timeout_ms overrides default for text locator
+            res_txt = await engine.dispatch({"action": "click", "text": "不存在的按钮", "timeout_ms": 1200})
+            self.assertEqual(res_txt["exitCode"], 1)
+            self.assertEqual(recorded_timeouts[-1], ("text", "不存在的按钮", "visible", 1200))
+            self.assertIn("Timeout 1200ms exceeded", res_txt["result"]["error"])
+            self.assertIn("browser(action='snapshot')", res_txt["result"]["error"])
+
+            # 3. type & fill accept value, content, and text (both targeted and focused)
+            for args, expected in [
+                ({"action": "type", "ref": 2, "text": "中文关键词"}, ("fill", "ref:2", "中文关键词")),
+                ({"action": "type", "selector": "#kw", "content": "内容字段"}, ("fill", "selector:#kw", "内容字段")),
+                ({"action": "fill", "ref": 3, "text": "填充文本"}, ("fill", "ref:3", "填充文本")),
+                ({"action": "type", "text": "焦点文本"}, ("type_focused", "焦点文本")),
+                ({"action": "fill", "content": "焦点内容"}, ("type_focused", "焦点内容")),
+            ]:
+                out = await engine.dispatch(args)
+                self.assertEqual(out["exitCode"], 0, out)
+                self.assertEqual(typed_events[-1], expected)
+
+            # 4. Missing all of value/content/text still raises clear error
+            err_out = await engine.dispatch({"action": "type", "ref": 2})
+            self.assertEqual(err_out["exitCode"], 1)
+            self.assertIn("type requires a 'value' string.", err_out["result"]["error"])
 
         asyncio.run(scenario())
 

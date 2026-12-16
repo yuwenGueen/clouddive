@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import time
 from typing import Any, Awaitable, Callable
@@ -317,6 +318,42 @@ class DesktopEngine:
             return []
         return parse_wmctrl_lines(out.decode("utf-8", "replace"), active_wid=active_wid)
 
+    async def _write_clipboard(self, text: str, *, timeout: float = 3.0) -> bool:
+        data = text.encode("utf-8")
+        env = self._env()
+        search_path = env.get("PATH")
+        candidates: list[list[str]] = []
+        if shutil.which("xsel", path=search_path):
+            candidates.append(["xsel", "--clipboard", "--input"])
+        if shutil.which("xclip", path=search_path):
+            candidates.append(["xclip", "-selection", "clipboard", "-in"])
+        if not candidates:
+            candidates.append(["xclip", "-selection", "clipboard", "-in"])
+
+        for argv in candidates:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    env=env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            except FileNotFoundError:
+                continue
+            try:
+                await asyncio.wait_for(proc.communicate(data), timeout=timeout)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                await proc.wait()
+                continue
+            if (proc.returncode or 0) == 0:
+                return True
+        return False
+
     async def _type_text(self, text: str) -> None:
         if not text:
             return
@@ -326,16 +363,14 @@ class DesktopEngine:
                 return
             raise RuntimeError(err.decode("utf-8", "replace")[:250])
 
-        rc_clip, _, _ = await self._run_proc(
-            ["xclip", "-selection", "clipboard", "-in"],
-            timeout=4.0,
-            stdin_bytes=text.encode("utf-8"),
-        )
-        if rc_clip == 0:
+        if await self._write_clipboard(text):
+            await asyncio.sleep(0.05)
             _, cls_out, _ = await self._run_proc(["xdotool", "getactivewindow", "getwindowclassname"], timeout=3.0)
             cls_name = cls_out.decode("utf-8", "replace")
             chord = "ctrl+shift+v" if re.search(r"terminal|xterm|alacritty|kitty|konsole", cls_name, re.I) else "ctrl+v"
-            await self._run_proc(["xdotool", "key", "--clearmodifiers", chord], timeout=5.0)
+            rc_paste, _, err_paste = await self._run_proc(["xdotool", "key", "--clearmodifiers", chord], timeout=5.0)
+            if rc_paste != 0:
+                raise RuntimeError(err_paste.decode("utf-8", "replace")[:250])
             return
         await self._run_proc(["xdotool", "type", "--clearmodifiers", "--delay", "10", "--", text], timeout=10.0)
 
@@ -506,7 +541,12 @@ class DesktopEngine:
             return {"ok": True, "action": action, "keys": chord}
 
         if action == "type":
-            val = str(args.get("value") if args.get("value") is not None else (args.get("text") or ""))
+            raw_val = args.get("value")
+            if raw_val is None:
+                raw_val = args.get("content")
+            if raw_val is None:
+                raw_val = args.get("text")
+            val = "" if raw_val is None else str(raw_val)
             if val:
                 await self._type_text(val)
             if args.get("submit") is True:

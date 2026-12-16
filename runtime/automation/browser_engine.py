@@ -365,6 +365,12 @@ class BrowserEngine:
 
     async def _resolve_element_handle(self, page: Any, args: dict[str, Any]):
         """Resolve an ElementHandle via in-memory __cdRefMap ref, CSS selector, or visible text."""
+        raw_timeout = args.get("timeout_ms")
+        if raw_timeout is None or raw_timeout == "":
+            timeout_ms = 3_500
+        else:
+            timeout_ms = max(200, min(60_000, int(raw_timeout)))
+
         if args.get("ref") is not None:
             ref_id = int(args["ref"])
             handle = await page.evaluate_handle(
@@ -384,13 +390,29 @@ class BrowserEngine:
         if args.get("selector"):
             sel = str(args["selector"])
             loc = page.locator(sel).first
-            await loc.wait_for(state="attached", timeout=10_000)
+            try:
+                await loc.wait_for(state="attached", timeout=timeout_ms)
+            except Exception as err:
+                if "timeout" in str(err).lower():
+                    raise TimeoutError(
+                        f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for selector '{sel}'. "
+                        "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+                    ) from err
+                raise
             return await loc.element_handle(), f"selector:{sel}"
 
         if args.get("text"):
             txt = str(args["text"])
             loc = page.get_by_text(txt, exact=False).first
-            await loc.wait_for(state="visible", timeout=10_000)
+            try:
+                await loc.wait_for(state="visible", timeout=timeout_ms)
+            except Exception as err:
+                if "timeout" in str(err).lower():
+                    raise TimeoutError(
+                        f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for visible text '{txt}'. "
+                        "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+                    ) from err
+                raise
             return await loc.element_handle(), f"text:{txt}"
 
         return None, ""
@@ -565,7 +587,7 @@ class BrowserEngine:
             text_val = args.get("value")
             if text_val is None:
                 text_val = args.get("content")
-            if text_val is None and action == "fill":
+            if text_val is None:
                 text_val = args.get("text")
             if text_val is None:
                 raise ValueError(f"{action} requires a 'value' string.")

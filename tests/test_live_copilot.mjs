@@ -73,8 +73,10 @@ assert.equal(qwenSetup[0].session.voice, "Tina");
 assert.equal(qwenSetup[0].session.tools[0].name, "browser");
 const zhInst = buildDefaultSystemInstruction("cmn-CN");
 assert.ok(zhInst.includes("browser") && zhInst.includes("xdg-open"));
+assert.ok(zhInst.includes("snapshot") && zhInst.includes("Control+k") && zhInst.includes("ok=false"));
 const enInst = buildDefaultSystemInstruction("en-US");
 assert.ok(enInst.includes("browser") && enInst.includes("xdg-open"));
+assert.ok(enInst.includes("snapshot") && enInst.includes("Control+k") && enInst.includes("ok=false"));
 
 // 1c. Truncated JSON repair & delta argument accumulation (including call_id/item_id aliasing & dedup)
 assert.deepEqual(
@@ -291,6 +293,23 @@ assert.throws(
 assert.equal(
   normalizeCopilotToolCall("desktop", { action: "launch", command: "xdg-open https://www.douyin.com" }).name,
   "browser",
+);
+// type / fill parameter normalization accepts value, content, or text
+assert.equal(
+  normalizeCopilotToolCall("browser", { action: "type", ref: 5, text: "中文搜索" }).args.value,
+  "中文搜索",
+);
+assert.equal(
+  normalizeCopilotToolCall("browser", { action: "fill", selector: "#kw", content: "测试内容" }).args.value,
+  "测试内容",
+);
+assert.equal(
+  normalizeCopilotToolCall("browser", { action: "type", text: "焦点输入" }).args.value,
+  "焦点输入",
+);
+assert.equal(
+  normalizeCopilotToolCall("desktop", { action: "type", content: "桌面中文" }).args.value,
+  "桌面中文",
 );
 
 // 4. Qwen precondition check: sends 100ms silent PCM16 primer BEFORE first image if no audio sent yet

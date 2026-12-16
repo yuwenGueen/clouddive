@@ -333,16 +333,9 @@ export function createLiveEngine({
       let responseActive = false;
       let continuation = null;
       const current = () => upstream === peer && !closed;
-      const sendText = text => {
-        for (const m of adapter.buildTextMessages(text)) sendUpstreamJson(m);
-      };
       tasks = createLiveTasks({
         executeTool, current, emit: sendClient, traceTool: trace.tool,
         log: info => console.error(logPrefix, "tool", chosenId, safeDiagnostic(JSON.stringify(info))),
-        retry: () => {
-          trace.record("missing_tool_retry");
-          sendText("上轮没有执行回执。仅对刚才明确要求、尚未执行的操作调用对应工具。不要口述计划、重复操作或猜测目标。");
-        },
         async respond(ev, output, { refresh, last, valid }) {
           if (refresh && last) {
             // Keep the reply bounded even if X11 or the viewer stalls.
@@ -356,7 +349,7 @@ export function createLiveEngine({
           if (!valid()) return;
           for (const msg of adapter.buildToolResponseMessages(ev.id, ev.name, output)) {
             if (msg.type === "response.create") {
-              if (!last || !output.ok) continue;
+              if (!last) continue;
               if (responseActive) {
                 continuation = () => { if (valid()) sendUpstreamJson(msg); };
                 continue;
@@ -422,8 +415,7 @@ export function createLiveEngine({
             hasSentAudio = false;
             lastAudioSentAt = 0;
           } else if (ev.type === "audio") {
-            trace.firstAudio(tasks.blockReply());
-            if (tasks.blockReply()) continue;
+            trace.firstAudio(false);
             onActivity?.();
             sendClient({
               type: "audio",
@@ -442,14 +434,12 @@ export function createLiveEngine({
               trace.text("user", ev.text);
               tasks.transcript(ev.text);
             } else {
-              tasks.modelTranscript(ev.text);
-              trace.text("model", ev.text, tasks.blockReply());
-              if (tasks.blockReply()) continue;
+              trace.text("model", ev.text, false);
             }
             sendClient({ type: "transcript", role: ev.role, text: ev.text });
           } else if (ev.type === "turn_complete") {
             if (ev.turnComplete !== false) {
-              trace.record("turn_complete", { cancelled: Boolean(ev.cancelled), blocked: tasks.blockReply() });
+              trace.record("turn_complete", { cancelled: Boolean(ev.cancelled), blocked: false });
               responseActive = false;
               const next = continuation;
               continuation = null;

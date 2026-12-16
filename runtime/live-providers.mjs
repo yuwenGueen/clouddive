@@ -54,8 +54,8 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
         ref: { type: "INTEGER", description: "Snapshot element ref number for click/type" },
         selector: { type: "STRING", description: "CSS selector" },
-        text: { type: "STRING", description: "Visible text target (or URL/title substring for switch_tab)" },
-        value: { type: "STRING", description: "Text to type" },
+        text: { type: "STRING", description: "Visible text target for click/hover (or URL/title substring for switch_tab; fallback text to type/fill)" },
+        value: { type: "STRING", description: "Text to type or fill when action='type' or 'fill'" },
         key: { type: "STRING", description: "Key to press" },
         script: { type: "STRING", description: "JavaScript snippet for evaluate" },
         submit: { type: "BOOLEAN", description: "Press Enter after typing" },
@@ -186,21 +186,24 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     return (
       "你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 1280×800 的 Linux 云电脑。" +
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。" +
-      "收到操作请求时，第一步直接发起工具调用，禁止先口述计划或假装正在操作。仅在本轮工具已成功返回后汇报该步结果。规则：1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
-      "2）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
-      "3）严禁在工具返回前或工具失败时声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false）或页面没有变化，如实告知原因，禁止重复点击或提交。" +
-      "4）点击或高亮界面前可调用 overlay 标出目标；网页操作一律用 browser，非网页的桌面软件 GUI 才用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
-      "5）如果工具返回 handoff/409 表示用户已接管操作，立刻停止并礼貌等待用户点击 Return to Agent 交还控制权。"
+      "收到操作请求时，直接调用工具推进，不要在工具成功前声称已完成。规则：" +
+      "1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
+      "2）操作复杂网页（如飞书、微信网页版、管理后台的搜索框、联系人、按钮或表单）时，优先先调用 browser(action='snapshot') 获取真实元素编号 ref，再用 browser(action='click'|'fill'|'type', ref=...) 精准操作，或使用页面快捷键（如 browser(action='press', key='Control+k')）；不要盲猜 CSS selector，也不要轻易退回 desktop 盲点坐标。" +
+      "3）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
+      "4）严禁在工具返回成功前声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false，如元素未找到或超时），先简短如实说明，并立刻换更可靠的方式重试（例如先调用 browser(action='snapshot') 获取真实 ref 或改用快捷键），不要盲目重复同样的失败调用。" +
+      "5）点击或高亮界面前可调用 overlay 标出目标；网页操作一律用 browser，非网页的桌面软件 GUI 才用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
+      "6）如果工具返回 handoff/409 表示用户已接管操作，立刻停止后续操作并礼貌等待用户点击 Return to Agent 交还控制权。"
     );
   }
   return (
     "You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a 1280x800 Linux cloud desktop alongside the user. " +
     "Speak concisely and naturally in the user's language. " +
     "To open any website or web page (e.g. Douyin, Xiaohongshu, Taobao, Baidu, Bilibili, Google), ALWAYS call browser(action='open', url='https://...'); NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
-    "Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen; if ok=false, report the error honestly. Do not repeat a mutation. Call tools first without narrating plans. " +
+    "On complex web apps (such as Feishu/Lark, WeChat Web, or admin dashboards with search boxes, contacts, or forms), call browser(action='snapshot') first to get real element `ref` numbers before `click`/`fill`/`type`, or use page shortcuts like browser(action='press', key='Control+k'); do not guess CSS selectors and do not fall back to blind `desktop` coordinate clicks for web pages. " +
+    "Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen. If a tool returns ok=false (e.g. selector not found or timeout), report the issue honestly and immediately retry with a more reliable approach (such as calling browser(action='snapshot') for real refs or using a keyboard shortcut) instead of repeating the exact failing call. " +
     "For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. Before clicking or highlighting UI regions, use `overlay`. " +
     "Use `browser` for web navigation, `desktop` for native cross-app GUI actions, and `control(action='user')` when the user must sign in. " +
-    "If a tool returns handoff/409 because the user took control, immediately yield and wait politely until they return control."
+    "If a tool returns handoff/409 because the user took control, immediately stop further actions and wait politely until they return control."
   );
 }
 
@@ -380,7 +383,12 @@ export function normalizeCopilotToolCall(name, args = {}) {
         return { name: "browser", args: redirectedArgs, redirectedFrom: "desktop.launch" };
       }
     }
-    return { name: "desktop", args: { ...safeArgs, action: act } };
+    const normalizedDesktop = { ...safeArgs, action: act };
+    if (act === "type" && normalizedDesktop.value == null) {
+      if (normalizedDesktop.content != null) normalizedDesktop.value = String(normalizedDesktop.content);
+      else if (normalizedDesktop.text != null) normalizedDesktop.value = String(normalizedDesktop.text);
+    }
+    return { name: "desktop", args: normalizedDesktop };
   }
 
   if (name === "browser") {
@@ -405,6 +413,10 @@ export function normalizeCopilotToolCall(name, args = {}) {
       throw new Error(
         'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://www.douyin.com"}.',
       );
+    }
+    if ((normalized.action === "type" || normalized.action === "fill") && normalized.value == null) {
+      if (normalized.content != null) normalized.value = String(normalized.content);
+      else if (normalized.text != null) normalized.value = String(normalized.text);
     }
     if ((normalized.action === "switch_tab" || normalized.action === "close_tab") && normalized.index === undefined) {
       if (normalized.tab !== undefined) normalized.index = normalized.tab;
