@@ -4,9 +4,11 @@
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import sys
@@ -2140,6 +2142,676 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             exp_sec = self.cli.parse_env_file(home_dir / "profiles" / "expbot" / "secrets.env")
             self.assertEqual(exp_sec["CLOUDDIVE_API_TOKEN"], exp_api)
             self.assertEqual(exp_sec["CLOUDDIVE_ARCHIVE_KEY"], exp_arc)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_project_namespace_isolation_independent_modes_inheritance_and_zero_click_up(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-projects"
+        bare_root = Path(self.tmp.name) / "cnb-proj-bare"
+        bare_root.mkdir(parents=True, exist_ok=True)
+
+        cnb_state = {
+            "repos": {},
+            "create_calls": [],
+            "start_calls": [],
+            "running": {},
+            "gateway_auth_headers": [],
+        }
+
+        class MockMultiProjectCnbHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/health":
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True})
+                    return
+                if path_only == "/status":
+                    cnb_state["gateway_auth_headers"].append(self.headers.get("Authorization", ""))
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "restoreInfo": {"fresh": True}})
+                    return
+                if path_only == "/workspace/list":
+                    qs = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                    slug = (qs.get("slug") or [""])[0]
+                    ws = cnb_state["running"].get(slug)
+                    self._send(200, {"list": [ws] if ws else []})
+                    return
+                if "/-/workspace/detail/" in path_only:
+                    self._send(200, {"webide": "https://webide.mock.cnb.cool/ws"})
+                    return
+                if "/-/git/contents/" in path_only:
+                    self._send(200, {"type": "empty", "size": 0, "path": "", "name": "", "sha": ""})
+                    return
+                slug = path_only.lstrip("/")
+                if slug in cnb_state["repos"]:
+                    self._send(200, cnb_state["repos"][slug])
+                    return
+                self._send(404, {"message": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/viewer-ticket":
+                    cnb_state["gateway_auth_headers"].append(self.headers.get("Authorization", ""))
+                    self._send(200, {"ok": True, "viewerPath": "/viewer?ticket=proj-ticket"})
+                    return
+                if path_only.endswith("/-/repos"):
+                    owner = path_only.lstrip("/")[:-len("/-/repos")]
+                    rname = body.get("name", "")
+                    slug = f"{owner}/{rname}"
+                    cnb_state["create_calls"].append(slug)
+                    bare_p = bare_root / f"{slug}.git"
+                    bare_p.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["git", "init", "--bare", str(bare_p)], check=True, capture_output=True)
+                    rec = {"path": slug, "name": rname, "visibility_level": "Private", "clone_url": f"file://{bare_p}"}
+                    cnb_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                if path_only.endswith("/-/workspace/start"):
+                    slug = path_only.lstrip("/")[:-len("/-/workspace/start")]
+                    sn = f"proj-sn-{len(cnb_state['start_calls']) + 1}"
+                    cnb_state["start_calls"].append({"slug": slug, "branch": body.get("branch"), "sn": sn})
+                    cnb_state["running"][slug] = {
+                        "slug": slug,
+                        "status": "running",
+                        "sn": sn,
+                        "pipeline_id": "pipe-p",
+                        "business_id": f"biz-p-{len(cnb_state['start_calls'])}",
+                        "branch": body.get("branch", "main"),
+                        "create_time": "2026-12-16T00:00:00Z",
+                    }
+                    self._send(200, {"sn": sn, "buildLogUrl": f"https://cnb.cool/{slug}/-/build/logs/{sn}"})
+                    return
+                self._send(404, {"message": f"unhandled {self.path}"})
+
+        srv, mock_base = self._start_mock_gateway(MockMultiProjectCnbHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            root_api_tok = "r" * 64
+            fleet_api_tok = "f" * 64
+            fleet_arc_key = "k" * 64
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\n"
+                f"CLOUDDIVE_REPO=demo-org/shared-root\n"
+                f"CLOUDDIVE_API_ENDPOINT={mock_base}\n"
+                f"CLOUDDIVE_BOT_MODE=shared\n"
+                f"CLOUDDIVE_AUTO_CREATE_REPO=true\n"
+                f"CLOUDDIVE_SECRETS_REPO=demo-org/secrets\n"
+                f"CLOUDDIVE_SECRETS_FILE=clouddive-bots.yml\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                f"CNB_TOKEN=tok_root_cnb_proj_mock\nCLOUDDIVE_API_TOKEN={root_api_tok}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "shared-secrets.env").write_text(
+                f"CLOUDDIVE_API_TOKEN={fleet_api_tok}\nCLOUDDIVE_ARCHIVE_KEY={fleet_arc_key}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+            os.chmod(home_dir / "shared-secrets.env", 0o600)
+
+            env = {
+                **self._isolated_home_env(home_dir),
+                "CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}",
+            }
+
+            # 1. Validate project slug security & unique repo slug derivation
+            for bad_proj in ("../escape", "a/b", "foo..bar", ".hidden", "-dash", "bad\\slash"):
+                with self.assertRaises(self.cli.CloudDiveError):
+                    self.cli.validate_project_name(bad_proj)
+                bad_proc = subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", bad_proj, "profile", "status"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad_proc.returncode, 0)
+
+            self.assertEqual(self.cli.derive_repo_slug("demo-org", profile="ops"), "demo-org/clouddive-ops")
+            self.assertEqual(
+                self.cli.derive_repo_slug("demo-org", project="default", profile="ops"),
+                "demo-org/clouddive-ops",
+            )
+            self.assertEqual(
+                self.cli.derive_repo_slug("demo-org", project="orca", profile="ops"),
+                "demo-org/clouddive-orca-ops",
+            )
+            self.assertEqual(
+                self.cli.derive_repo_slug("demo-org", project="cindy", profile="ops"),
+                "demo-org/clouddive-cindy-ops",
+            )
+            self.assertEqual(
+                self.cli.derive_repo_slug("demo-org", project="codex", profile="default"),
+                "demo-org/clouddive-codex",
+            )
+            self.assertEqual(
+                self.cli.derive_repo_slug("demo-org", project="codex", profile=""),
+                "demo-org/clouddive-codex",
+            )
+
+            # 2. Set independent project modes: orca=shared, cindy=isolated (root stays shared!)
+            m_orca = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", "orca", "profile", "mode", "shared", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertEqual(m_orca["project"], "orca")
+            self.assertEqual(m_orca["botMode"], "shared")
+            self.assertEqual(Path(m_orca["configFile"]), home_dir / "projects" / "orca" / "config.env")
+
+            m_cindy = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", "cindy", "profile", "mode", "isolated", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertEqual(m_cindy["project"], "cindy")
+            self.assertEqual(m_cindy["botMode"], "isolated")
+            self.assertTrue(m_cindy["autoCreateRepo"])
+            self.assertEqual(m_cindy["secretsFile"], "clouddive-bots.yml")
+            self.assertEqual(Path(m_cindy["configFile"]), home_dir / "projects" / "cindy" / "config.env")
+
+            # Modifying cindy MUST NOT affect orca or root
+            self.assertEqual(self.cli.parse_env_file(home_dir / "config.env")["CLOUDDIVE_BOT_MODE"], "shared")
+            self.assertEqual(
+                self.cli.parse_env_file(home_dir / "projects" / "orca" / "config.env")["CLOUDDIVE_BOT_MODE"],
+                "shared",
+            )
+            self.assertEqual(
+                self.cli.parse_env_file(home_dir / "projects" / "cindy" / "config.env")["CLOUDDIVE_BOT_MODE"],
+                "isolated",
+            )
+
+            # 3. orca/ops (shared) inherits root desktop while cindy/ops (isolated) stays isolated under projects/cindy/profiles/ops
+            cfg_orca_ops_shared = self.cli.load_config(env=env, project_override="orca", profile_override="ops")
+            self.assertEqual(cfg_orca_ops_shared["_profile_meta"]["project"], "orca")
+            self.assertEqual(cfg_orca_ops_shared["_profile_meta"]["bot_mode"], "shared")
+            self.assertEqual(cfg_orca_ops_shared["_profile_meta"]["profile"], "default")
+            self.assertEqual(cfg_orca_ops_shared["_profile_meta"]["identity"], "orca/default")
+            self.assertTrue(cfg_orca_ops_shared["_profile_meta"]["inherited_from_root"])
+            self.assertEqual(cfg_orca_ops_shared["CLOUDDIVE_REPO"], "demo-org/shared-root")
+            self.assertEqual(cfg_orca_ops_shared["CLOUDDIVE_API_TOKEN"], root_api_tok)
+
+            cfg_cindy_ops_env = self.cli.load_config(env={**env, "CLOUDDIVE_PROJECT": "cindy", "CLOUDDIVE_PROFILE": "ops"})
+            self.assertEqual(cfg_cindy_ops_env["_profile_meta"]["project"], "cindy")
+            self.assertEqual(cfg_cindy_ops_env["_profile_meta"]["bot_mode"], "isolated")
+            self.assertEqual(cfg_cindy_ops_env["_profile_meta"]["profile"], "ops")
+            self.assertEqual(cfg_cindy_ops_env["_profile_meta"]["identity"], "cindy/ops")
+            self.assertEqual(
+                cfg_cindy_ops_env["_paths"]["config_dir"],
+                home_dir / "projects" / "cindy" / "profiles" / "ops",
+            )
+            self.assertEqual(cfg_cindy_ops_env["CLOUDDIVE_REPO"], "")
+            self.assertFalse(cfg_cindy_ops_env["_profile_meta"]["initialized"])
+
+            # 4. Zero-click auto-provision & boot for cindy/ops -> inherits root CNB_TOKEN & shared-secrets.env, creates demo-org/clouddive-cindy-ops
+            with mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
+                up_cindy = self.cli.op_up(cfg_cindy_ops_env, wait=15, log_stderr=False)
+                self.assertTrue(up_cindy["ok"])
+                self.assertEqual(up_cindy["project"], "cindy")
+                self.assertEqual(up_cindy["profile"], "ops")
+                self.assertEqual(up_cindy["identity"], "cindy/ops")
+                self.assertEqual(up_cindy["botMode"], "isolated")
+                self.assertEqual(up_cindy["repo"], "demo-org/clouddive-cindy-ops")
+                self.assertTrue(up_cindy["autoProvisioned"])
+                self.assertTrue(up_cindy["provisionResult"]["repoCreated"])
+                self.assertTrue(up_cindy["provisionResult"]["bootstrapFileWritten"])
+                self.assertTrue(up_cindy["provisionResult"]["secretsSynced"])
+                self.assertFalse(up_cindy["provisionResult"]["needsSecretsPaste"])
+                self.assertIn(f"Bearer {fleet_api_tok}", cnb_state["gateway_auth_headers"])
+
+                cindy_sec_path = home_dir / "projects" / "cindy" / "profiles" / "ops" / "secrets.env"
+                self.assertTrue(cindy_sec_path.is_file())
+                self.assertEqual(stat.S_IMODE(cindy_sec_path.stat().st_mode), 0o600)
+                cindy_sec = self.cli.parse_env_file(cindy_sec_path)
+                self.assertEqual(cindy_sec["CNB_TOKEN"], "tok_root_cnb_proj_mock")
+                self.assertEqual(cindy_sec["CLOUDDIVE_API_TOKEN"], fleet_api_tok)
+                self.assertEqual(cindy_sec["CLOUDDIVE_ARCHIVE_KEY"], fleet_arc_key)
+                self.assertFalse((home_dir / "profiles" / "ops").exists())
+                self.assertFalse((home_dir / "projects" / "orca" / "profiles" / "ops").exists())
+
+                # 5. Switch orca to isolated and boot orca/ops -> creates distinct demo-org/clouddive-orca-ops under projects/orca/profiles/ops
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", "orca", "profile", "mode", "isolated", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                cfg_orca_ops_iso = self.cli.load_config(env=env, project_override="orca", profile_override="ops")
+                up_orca = self.cli.op_up(cfg_orca_ops_iso, wait=15, log_stderr=False)
+                self.assertTrue(up_orca["ok"])
+                self.assertEqual(up_orca["project"], "orca")
+                self.assertEqual(up_orca["profile"], "ops")
+                self.assertEqual(up_orca["identity"], "orca/ops")
+                self.assertEqual(up_orca["repo"], "demo-org/clouddive-orca-ops")
+                self.assertTrue((home_dir / "projects" / "orca" / "profiles" / "ops" / "config.env").is_file())
+
+                # Switch orca back to shared while cindy stays isolated
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", "orca", "profile", "mode", "shared", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                st_orca = self.cli.op_status(self.cli.load_config(env=env, project_override="orca", profile_override="ops"))
+                st_cindy = self.cli.op_status(self.cli.load_config(env=env, project_override="cindy", profile_override="ops"))
+                self.assertEqual(st_orca["project"], "orca")
+                self.assertEqual(st_orca["botMode"], "shared")
+                self.assertEqual(st_orca["profile"], "default")
+                self.assertEqual(st_orca["identity"], "orca/default")
+                self.assertEqual(st_orca["repo"], "demo-org/shared-root")
+
+                self.assertEqual(st_cindy["project"], "cindy")
+                self.assertEqual(st_cindy["botMode"], "isolated")
+                self.assertEqual(st_cindy["profile"], "ops")
+                self.assertEqual(st_cindy["identity"], "cindy/ops")
+                self.assertEqual(st_cindy["repo"], "demo-org/clouddive-cindy-ops")
+
+            # 6. Project-local --no-secrets-file overrides root inheritance only for that project
+            m_clear_cindy = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", "cindy", "profile", "mode", "isolated", "--no-secrets-file", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertEqual(m_clear_cindy["secretsFile"], "")
+            self.assertEqual(
+                self.cli.resolve_config_context(env=env, project_override="cindy")["cnb_secrets_file"],
+                "",
+            )
+            self.assertEqual(
+                self.cli.resolve_config_context(env=env, project_override="orca")["cnb_secrets_file"],
+                "clouddive-bots.yml",
+            )
+            self.assertEqual(
+                self.cli.resolve_config_context(env=env)["cnb_secrets_file"],
+                "clouddive-bots.yml",
+            )
+
+            # 7. Project-level own config/shared-secrets override root inheritance, while still inheriting root CNB_TOKEN
+            codex_dir = home_dir / "projects" / "codex"
+            codex_dir.mkdir(parents=True, exist_ok=True)
+            (codex_dir / "config.env").write_text(
+                "CLOUDDIVE_BOT_MODE=shared\nCLOUDDIVE_REPO=demo-org/clouddive-codex\n",
+                encoding="utf-8",
+            )
+            codex_own_api = "x" * 64
+            (codex_dir / "secrets.env").write_text(f"CLOUDDIVE_API_TOKEN={codex_own_api}\n", encoding="utf-8")
+            os.chmod(codex_dir / "secrets.env", 0o600)
+            cfg_codex_own = self.cli.load_config(env=env, project_override="codex", profile_override="ops")
+            self.assertFalse(cfg_codex_own["_profile_meta"]["inherited_from_root"])
+            self.assertEqual(cfg_codex_own["CLOUDDIVE_REPO"], "demo-org/clouddive-codex")
+            self.assertEqual(cfg_codex_own["CLOUDDIVE_API_TOKEN"], codex_own_api)
+            self.assertEqual(cfg_codex_own["CNB_TOKEN"], "tok_root_cnb_proj_mock")
+
+            # Project-level --no-auto-create overrides root CLOUDDIVE_AUTO_CREATE_REPO=true only for that project
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "--project", "cindy", "profile", "mode", "isolated", "--no-auto-create", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            cfg_cindy_ghost = self.cli.load_config(env=env, project_override="cindy", profile_override="ghost")
+            self.assertFalse(cfg_cindy_ghost["_profile_meta"]["auto_create_repo"])
+            self.assertTrue(self.cli.resolve_config_context(env=env, project_override="orca")["auto_create_repo"])
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_ghost:
+                self.cli.op_up(cfg_cindy_ghost, wait=5, log_stderr=False)
+            self.assertIn("clouddive --project cindy profile init ghost --create-repo", str(ctx_ghost.exception))
+
+            # 8. Deleting ops in orca leaves cindy/ops completely untouched
+            del_orca = json.loads(
+                subprocess.run(
+                    [sys.executable, str(CLI_PATH), "--project", "orca", "profile", "delete", "ops", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertTrue(del_orca["deleted"])
+            self.assertEqual(del_orca["identity"], "orca/ops")
+            self.assertFalse((home_dir / "projects" / "orca" / "profiles" / "ops").exists())
+            self.assertTrue((home_dir / "projects" / "cindy" / "profiles" / "ops" / "config.env").is_file())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_project_list_profile_status_all_and_mcp_project_hot_reload(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-proj-list"
+
+        class MockCnbListHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                raw = json.dumps({"list": []}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv, mock_api = self._start_mock_gateway(MockCnbListHandler)
+        try:
+            home_dir.mkdir(parents=True, exist_ok=True)
+            secret_vals = (
+                "tok_root_cnb_never_leak",
+                "api_root_never_leak_0001",
+                "api_cindy_ops_never_leak_0002",
+                "api_orca_ops_never_leak_0003",
+            )
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-root\nCLOUDDIVE_API_ENDPOINT={mock_api}\nCLOUDDIVE_BOT_MODE=shared\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                f"CNB_TOKEN={secret_vals[0]}\nCLOUDDIVE_API_TOKEN={secret_vals[1]}\n",
+                encoding="utf-8",
+            )
+            cindy_ops_dir = home_dir / "projects" / "cindy" / "profiles" / "ops"
+            cindy_ops_dir.mkdir(parents=True, exist_ok=True)
+            (home_dir / "projects" / "cindy" / "config.env").write_text("CLOUDDIVE_BOT_MODE=isolated\n", encoding="utf-8")
+            (cindy_ops_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/clouddive-cindy-ops\nCLOUDDIVE_API_ENDPOINT={mock_api}\n",
+                encoding="utf-8",
+            )
+            (cindy_ops_dir / "secrets.env").write_text(
+                f"CNB_TOKEN={secret_vals[0]}\nCLOUDDIVE_API_TOKEN={secret_vals[2]}\n",
+                encoding="utf-8",
+            )
+            orca_ops_dir = home_dir / "projects" / "orca" / "profiles" / "ops"
+            orca_ops_dir.mkdir(parents=True, exist_ok=True)
+            (home_dir / "projects" / "orca" / "config.env").write_text("CLOUDDIVE_BOT_MODE=shared\n", encoding="utf-8")
+            (orca_ops_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/clouddive-orca-ops\nCLOUDDIVE_API_ENDPOINT={mock_api}\n",
+                encoding="utf-8",
+            )
+            (orca_ops_dir / "secrets.env").write_text(
+                f"CNB_TOKEN={secret_vals[0]}\nCLOUDDIVE_API_TOKEN={secret_vals[3]}\n",
+                encoding="utf-8",
+            )
+            env = self._isolated_home_env(home_dir)
+
+            # 1. `clouddive project list --json` and `clouddive profile status --all --json` + text output (0 secret leaks)
+            for cmd in (
+                ["project", "list", "--json"],
+                ["project", "list"],
+                ["profile", "status", "--all", "--json"],
+                ["profile", "status", "--all"],
+            ):
+                proc = subprocess.run(
+                    [sys.executable, str(CLI_PATH), *cmd],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                combined = proc.stdout + proc.stderr
+                for sec in secret_vals:
+                    self.assertNotIn(sec, combined)
+                if "--json" in cmd:
+                    data = json.loads(proc.stdout)
+                    self.assertTrue(data["ok"])
+                    by_name = {p["name"]: p for p in data["projects"]}
+                    self.assertEqual(set(by_name.keys()), {"default", "cindy", "orca"})
+                    self.assertEqual(by_name["default"]["botMode"], "shared")
+                    self.assertEqual(by_name["orca"]["botMode"], "shared")
+                    self.assertEqual(by_name["cindy"]["botMode"], "isolated")
+                    self.assertEqual([p["identity"] for p in by_name["cindy"]["profiles"]], ["cindy/default", "cindy/ops"])
+                    self.assertEqual([p["identity"] for p in by_name["orca"]["profiles"]], ["orca/default", "orca/ops"])
+                else:
+                    self.assertIn("[cindy]", proc.stdout)
+                    self.assertIn("[orca]", proc.stdout)
+                    self.assertIn("cindy/ops", proc.stdout)
+
+            # 2. `clouddive mcp --project cindy --profile ops` via CLI stdio + hot-reload mode switch
+            reqs = "\n".join(
+                json.dumps(r)
+                for r in (
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "clouddive_status", "arguments": {}}},
+                )
+            ) + "\n"
+            p_mcp = subprocess.run(
+                [sys.executable, str(CLI_PATH), "mcp", "--project", "cindy", "--profile", "ops"],
+                input=reqs,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            r2 = json.loads(p_mcp.stdout.splitlines()[1])
+            self.assertFalse(r2["result"]["isError"])
+            d2 = json.loads(r2["result"]["content"][0]["text"])
+            self.assertEqual(d2["project"], "cindy")
+            self.assertEqual(d2["profile"], "ops")
+            self.assertEqual(d2["identity"], "cindy/ops")
+            self.assertEqual(d2["botMode"], "isolated")
+            self.assertEqual(d2["repo"], "demo-org/clouddive-cindy-ops")
+
+            # Live hot-reload inside a running MCP session when project mode toggles shared <-> isolated
+            mcp_cfg = self.cli.load_config(env=env, project_override="cindy", profile_override="ops")
+            call_req = {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "clouddive_status", "arguments": {}}}
+
+            r_iso = self.cli.handle_mcp_request(mcp_cfg, call_req)
+            d_iso = json.loads(r_iso["result"]["content"][0]["text"])
+            self.assertEqual(d_iso["identity"], "cindy/ops")
+            self.assertEqual(d_iso["repo"], "demo-org/clouddive-cindy-ops")
+
+            self.cli.op_profile_mode(mcp_cfg, "shared")
+            r_sh = self.cli.handle_mcp_request(mcp_cfg, call_req)
+            d_sh = json.loads(r_sh["result"]["content"][0]["text"])
+            self.assertEqual(d_sh["project"], "cindy")
+            self.assertEqual(d_sh["botMode"], "shared")
+            self.assertEqual(d_sh["profile"], "default")
+            self.assertEqual(d_sh["identity"], "cindy/default")
+            self.assertEqual(d_sh["repo"], "demo-org/shared-root")
+
+            self.cli.op_profile_mode(mcp_cfg, "isolated")
+            r_back = self.cli.handle_mcp_request(mcp_cfg, call_req)
+            d_back = json.loads(r_back["result"]["content"][0]["text"])
+            self.assertEqual(d_back["identity"], "cindy/ops")
+            self.assertEqual(d_back["repo"], "demo-org/clouddive-cindy-ops")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_live_find_free_local_port_and_unique_default_screenshots(self):
+        # 1. find_free_local_port auto-skips occupied ports when explicit=False, raises on conflict when explicit=True
+        occupiers = []
+        try:
+            # Find a contiguous 3-port window by binding ephemeral base sockets
+            base_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            base_sock.bind(("127.0.0.1", 0))
+            base_sock.listen(1)
+            base_port = base_sock.getsockname()[1]
+            occupiers.append(base_sock)
+
+            # Explicit occupied port MUST raise CloudDiveError
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_busy:
+                self.cli.find_free_local_port(base_port, explicit=True)
+            self.assertIn(str(base_port), str(ctx_busy.exception))
+
+            # Non-explicit occupied port auto-selects the next free port
+            picked = self.cli.find_free_local_port(base_port, explicit=False, max_port=min(65535, base_port + 20))
+            self.assertGreater(picked, base_port)
+            self.assertLessEqual(picked, base_port + 20)
+
+            # Range exhausted raises CloudDiveError
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.find_free_local_port(base_port, explicit=False, max_port=base_port)
+
+            # Specifically verify default live port 18867 fallback behavior
+            s_18867 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s_18867.bind(("127.0.0.1", 18867))
+                s_18867.listen(1)
+                occupiers.append(s_18867)
+            except OSError:
+                s_18867.close()
+            fallback_18867 = self.cli.find_free_local_port(18867, explicit=False)
+            self.assertGreaterEqual(fallback_18867, 18868)
+            self.assertLessEqual(fallback_18867, 18920)
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.find_free_local_port(18867, explicit=True)
+
+            # Verify cmd_live auto-fallback when --port is omitted and explicit conflict error when --port is given
+            live_cfg = self.cli.load_config(env={
+                "CLOUDDIVE_CONFIG_DIR": str(self.cfg_dir),
+                "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
+                "CLOUDDIVE_REPO": "demo-org/demo-desk",
+                "CNB_TOKEN": "tok-cnb",
+                "CLOUDDIVE_API_TOKEN": "tok-api-live",
+            })
+            parser = self.cli.build_parser()
+            args_default = parser.parse_args(["live", "--no-browser"])
+            self.assertIsNone(args_default.port)
+
+            spawned_envs = []
+
+            class DummyProc:
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_popen(cmd, env=None, **kw):
+                spawned_envs.append(dict(env or {}))
+                return DummyProc()
+
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "http://127.0.0.1:1"}),
+                mock.patch.object(self.cli, "op_viewer", return_value={"viewerUrl": "http://127.0.0.1:1/viewer?embed=1"}),
+                mock.patch.object(self.cli.shutil, "which", return_value="/usr/bin/node"),
+                mock.patch.object(self.cli.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(self.cli.time, "sleep", return_value=None),
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(self.cli.sys, "stderr", stderr_buf),
+            ):
+                os.environ.pop("CLOUDDIVE_LIVE_PORT", None)
+                self.cli.cmd_live(live_cfg, args_default)
+            self.assertEqual(len(spawned_envs), 1)
+            chosen_port = int(spawned_envs[0]["CLOUDDIVE_LIVE_PORT"])
+            self.assertGreaterEqual(chosen_port, 18868)
+            self.assertIn(str(chosen_port), stderr_buf.getvalue())
+
+            args_explicit_busy = parser.parse_args(["live", "--port", "18867", "--no-browser"])
+            with (
+                mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "http://127.0.0.1:1"}),
+                mock.patch.object(self.cli, "op_viewer", return_value={"viewerUrl": "http://127.0.0.1:1/viewer?embed=1"}),
+                mock.patch.object(self.cli.shutil, "which", return_value="/usr/bin/node"),
+                mock.patch.object(self.cli.subprocess, "Popen", side_effect=fake_popen) as m_popen,
+            ):
+                with self.assertRaises(self.cli.CloudDiveError) as ctx_live_err:
+                    self.cli.cmd_live(live_cfg, args_explicit_busy)
+                self.assertIn("18867", str(ctx_live_err.exception))
+                m_popen.assert_not_called()
+        finally:
+            for s in occupiers:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+        # 2. Unique default screenshot paths prevent cross-bot overwrites when --out is omitted
+        shot_tmp = Path(self.tmp.name) / "shot-tmp"
+        shot_tmp.mkdir(parents=True, exist_ok=True)
+        shot_counter = {"n": 0}
+
+        class MockShotGateway(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                shot_counter["n"] += 1
+                kind = "browser" if self.path == "/browser" else "desktop"
+                remote_path = f"/run/clouddive/shot-{kind}-{shot_counter['n']}.jpg"
+                raw = json.dumps({"exitCode": 0, "result": {"ok": True, "action": "screenshot", "screenshot": remote_path}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path.startswith("/file?"):
+                    qs = urllib.parse.parse_qs(self.path.split("?", 1)[1])
+                    rpath = (qs.get("path") or [""])[0]
+                    payload = f"JPEG:{rpath}".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv, base = self._start_mock_gateway(MockShotGateway)
+        try:
+            home_shot = Path(self.tmp.name) / "clouddive-home-shot"
+            home_shot.mkdir(parents=True, exist_ok=True)
+            (home_shot / "config.env").write_text("CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-shot\n", encoding="utf-8")
+            (home_shot / "secrets.env").write_text("CNB_TOKEN=tok\nCLOUDDIVE_API_TOKEN=api-shot\n", encoding="utf-8")
+            shot_env = {**self._isolated_home_env(home_shot), "TMPDIR": str(shot_tmp)}
+
+            cfg_cindy = self.cli.load_config(env=shot_env, project_override="cindy", profile_override="ops")
+            cfg_orca = self.cli.load_config(env=shot_env, project_override="orca", profile_override="ops")
+
+            with mock.patch.object(self.cli, "resolve_active", return_value={"base_url": base, "sn": "sn-shot"}):
+                b1 = self.cli.op_browser(cfg_cindy, {"action": "screenshot"})
+                b2 = self.cli.op_browser(cfg_cindy, {"action": "screenshot"})
+                b3 = self.cli.op_browser(cfg_orca, {"action": "screenshot"})
+                d1 = self.cli.op_desktop(cfg_cindy, {"action": "screenshot", "grid": True})
+                explicit_out = shot_tmp / "custom-explicit.jpg"
+                d2 = self.cli.op_desktop(cfg_orca, {"action": "screenshot"}, out_path=str(explicit_out))
+
+            p_b1 = Path(b1["result"]["localScreenshot"])
+            p_b2 = Path(b2["result"]["localScreenshot"])
+            p_b3 = Path(b3["result"]["localScreenshot"])
+            p_d1 = Path(d1["result"]["localScreenshot"])
+            p_d2 = Path(d2["result"]["localScreenshot"])
+
+            self.assertEqual(len({p_b1, p_b2, p_b3, p_d1, p_d2}), 5)
+            self.assertIn("clouddive-cindy-ops-browser-", p_b1.name)
+            self.assertIn("clouddive-orca-ops-browser-", p_b3.name)
+            self.assertIn("clouddive-cindy-ops-desktop-", p_d1.name)
+            self.assertEqual(p_d2, explicit_out)
+            for p in (p_b1, p_b2, p_b3, p_d1):
+                self.assertTrue(p.is_file())
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+            self.assertEqual(p_b1.read_bytes(), b"JPEG:/run/clouddive/shot-browser-1.jpg")
+            self.assertEqual(p_b2.read_bytes(), b"JPEG:/run/clouddive/shot-browser-2.jpg")
+            self.assertEqual(p_b3.read_bytes(), b"JPEG:/run/clouddive/shot-browser-3.jpg")
+            self.assertEqual(p_d1.read_bytes(), b"JPEG:/run/clouddive/shot-desktop-4.jpg")
+            self.assertEqual(p_d2.read_bytes(), b"JPEG:/run/clouddive/shot-desktop-5.jpg")
         finally:
             srv.shutdown()
             srv.server_close()

@@ -16,6 +16,7 @@ import io
 import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import time
 from typing import Any, Awaitable, Callable
@@ -386,7 +387,11 @@ class DesktopEngine:
             grid = bool(args.get("grid"))
             jpg = await self.capture_jpeg_bytes(target_width=tw, target_height=th, quality=quality, grid=grid)
             self.run_dir.mkdir(parents=True, exist_ok=True)
-            shot_path = Path(args["path"]) if args.get("path") else (self.run_dir / f"shot-desktop-{int(time.time() * 1000)}.jpg")
+            shot_path = (
+                Path(args["path"])
+                if args.get("path")
+                else (self.run_dir / f"shot-desktop-{int(time.time() * 1000)}-{secrets.token_hex(3)}.jpg")
+            )
             shot_path.parent.mkdir(parents=True, exist_ok=True)
             shot_path.write_bytes(jpg)
             out: dict[str, Any] = {

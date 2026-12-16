@@ -17,6 +17,7 @@ import platform
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -32,6 +33,7 @@ DEFAULT_BACKEND = "cnb"
 VALID_BACKENDS = ("cnb", "github")
 DEFAULT_BOT_MODE = "shared"
 VALID_BOT_MODES = ("shared", "isolated")
+DEFAULT_PROJECT = "default"
 PROFILE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 DEFAULT_API_ENDPOINT = "https://api.cnb.cool"
 DEFAULT_GITHUB_API_ENDPOINT = "https://api.github.com"
@@ -40,6 +42,8 @@ DEFAULT_GITHUB_IMAGE = "ghcr.io/yuwengueen/clouddive:latest"
 DEFAULT_GITHUB_MACHINE = "basicLinux32gb"
 DEFAULT_GITHUB_PORT_URL_TEMPLATE = "https://{name}-{port}.app.github.dev"
 DEFAULT_PORT = "18866"
+DEFAULT_LIVE_PORT = 18867
+LIVE_PORT_SCAN_END = 18920
 DEFAULT_STATE_TAG = "state-store"
 DEFAULT_BRANCH = "main"
 GITHUB_ACTIVE_STATES = {
@@ -126,6 +130,94 @@ def validate_profile_name(name, *, allow_default=True):
     return val
 
 
+def is_valid_project_name(name):
+    return is_valid_profile_name(name)
+
+
+def validate_project_name(name, *, allow_default=True):
+    val = str(name or "").strip()
+    if not val:
+        raise CloudDiveError("Project name cannot be empty.")
+    if not is_valid_project_name(val):
+        raise CloudDiveError(
+            f"Invalid project name '{name}'. Must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ "
+            "and must not contain '..' or '/'."
+        )
+    if not allow_default and val == DEFAULT_PROJECT:
+        raise CloudDiveError(
+            "Project name 'default' is reserved for the root CloudDive namespace (~/.config/clouddive)."
+        )
+    return val
+
+
+def format_identity(project, profile):
+    proj = str(project or DEFAULT_PROJECT).strip() or DEFAULT_PROJECT
+    prof = str(profile or "default").strip() or "default"
+    if proj == DEFAULT_PROJECT:
+        return prof
+    return f"{proj}/{prof}"
+
+
+def derive_repo_slug(owner, *, project=None, profile=None):
+    clean_owner = str(owner or "").strip().strip("/")
+    if not clean_owner:
+        raise CloudDiveError("Cannot derive repository slug: owner cannot be empty.")
+    proj = str(project or "").strip()
+    prof = str(profile or "").strip()
+    parts = ["clouddive"]
+    if proj and proj != DEFAULT_PROJECT:
+        parts.append(normalize_profile_repo_slug(proj))
+    if prof and prof != "default":
+        parts.append(normalize_profile_repo_slug(prof))
+    if len(parts) == 1:
+        raise CloudDiveError("Cannot derive repository slug without a non-default project or profile name.")
+    return f"{clean_owner}/{'-'.join(parts)}"
+
+
+def _is_local_port_available(port, host="127.0.0.1"):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def find_free_local_port(
+    preferred_port=DEFAULT_LIVE_PORT,
+    *,
+    explicit=False,
+    host="127.0.0.1",
+    max_port=LIVE_PORT_SCAN_END,
+):
+    try:
+        start_port = int(preferred_port)
+    except (TypeError, ValueError):
+        raise CloudDiveError(f"Invalid local port '{preferred_port}'. Expected an integer between 1 and 65535.")
+    if start_port < 1 or start_port > 65535:
+        raise CloudDiveError(f"Invalid local port '{start_port}'. Expected an integer between 1 and 65535.")
+    if explicit:
+        if _is_local_port_available(start_port, host=host):
+            return start_port
+        raise CloudDiveError(
+            f"Requested local port {start_port} on {host} is already in use. "
+            "Pass a different --port or omit --port to auto-select the next free port."
+        )
+    end_port = min(65535, max(start_port, int(max_port)))
+    for candidate in range(start_port, end_port + 1):
+        if _is_local_port_available(candidate, host=host):
+            return candidate
+    raise CloudDiveError(
+        f"No free local port available on {host} in range {start_port}..{end_port}. "
+        "Pass an explicit --port <port>."
+    )
+
+
 def get_clouddive_home(env=None):
     env = os.environ if env is None else env
     raw = str(env.get("CLOUDDIVE_HOME") or "").strip()
@@ -203,25 +295,68 @@ def _resolve_cnb_secrets_target(secrets_file, secrets_repo, default_filename):
     }
 
 
-def resolve_config_context(env=None, profile_override=None, mode_override=None):
+_INHERITABLE_PROJECT_CFG_KEYS = (
+    "CLOUDDIVE_BACKEND",
+    "CLOUDDIVE_PORT",
+    "CLOUDDIVE_STATE_TAG",
+    "CLOUDDIVE_API_ENDPOINT",
+    "CLOUDDIVE_GITHUB_API_ENDPOINT",
+    "CLOUDDIVE_GITHUB_MACHINE",
+    "CLOUDDIVE_GITHUB_LOCATION",
+    "CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE",
+    "CLOUDDIVE_DEFAULT_BRANCH",
+)
+
+
+def resolve_config_context(env=None, profile_override=None, mode_override=None, project_override=None):
     env = os.environ if env is None else env
     home_dir = get_clouddive_home(env)
     root_config_file = home_dir / "config.env"
     root_secrets_file = home_dir / "secrets.env"
     root_cfg = parse_env_file(root_config_file)
 
-    persisted_raw = root_cfg.get("CLOUDDIVE_BOT_MODE", "")
-    persisted_mode = normalize_bot_mode(persisted_raw, default=DEFAULT_BOT_MODE)
-    persisted_auto_create = parse_bool_flag(root_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO", ""), default=False)
+    raw_project = (
+        str(project_override)
+        if (project_override is not None and str(project_override).strip() != "")
+        else str(env.get("CLOUDDIVE_PROJECT") or "")
+    ).strip()
+    requested_project = validate_project_name(raw_project, allow_default=True) if raw_project else ""
+    effective_project = requested_project or DEFAULT_PROJECT
+    is_default_project = effective_project == DEFAULT_PROJECT
+    project_home = home_dir if is_default_project else (home_dir / "projects" / effective_project)
+    project_config_file = project_home / "config.env"
+    project_secrets_file = project_home / "secrets.env"
+    project_cfg = root_cfg if is_default_project else parse_env_file(project_config_file)
+
+    project_mode_raw = str(project_cfg.get("CLOUDDIVE_BOT_MODE") or "").strip()
+    root_mode_raw = str(root_cfg.get("CLOUDDIVE_BOT_MODE") or "").strip()
+    persisted_mode = normalize_bot_mode(project_mode_raw or root_mode_raw, default=DEFAULT_BOT_MODE)
+
+    project_ac_raw = str(project_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO") or "").strip()
+    root_ac_raw = str(root_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO") or "").strip()
+    persisted_auto_create = parse_bool_flag(project_ac_raw if project_ac_raw else root_ac_raw, default=False)
     env_auto_create_raw = str(env.get("CLOUDDIVE_AUTO_CREATE_REPO") or "").strip()
     auto_create_repo = (
         parse_bool_flag(env_auto_create_raw, default=False) if env_auto_create_raw else persisted_auto_create
     )
-    persisted_secrets_repo = str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+
+    project_sr = str(project_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+    root_sr = str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+    persisted_secrets_repo = project_sr or root_sr
     secrets_repo = str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/") or persisted_secrets_repo
-    persisted_cnb_secrets_file = _normalize_cnb_secrets_file(
-        root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
-    )
+
+    if is_default_project:
+        persisted_cnb_secrets_file = _normalize_cnb_secrets_file(
+            root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
+    elif "CLOUDDIVE_SECRETS_FILE" in project_cfg:
+        persisted_cnb_secrets_file = _normalize_cnb_secrets_file(
+            project_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
+    else:
+        persisted_cnb_secrets_file = _normalize_cnb_secrets_file(
+            root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
     env_sf_raw = str(env.get("CLOUDDIVE_SECRETS_FILE") or "").strip()
     env_cnb_secrets_file = (
         _normalize_cnb_secrets_file(env_sf_raw, allow_empty=True)
@@ -236,9 +371,12 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
     elif str(env.get("CLOUDDIVE_BOT_MODE") or "").strip():
         bot_mode = normalize_bot_mode(env.get("CLOUDDIVE_BOT_MODE"))
         mode_source = "env"
-    elif str(persisted_raw).strip():
+    elif project_mode_raw:
         bot_mode = persisted_mode
         mode_source = "config"
+    elif not is_default_project and root_mode_raw:
+        bot_mode = persisted_mode
+        mode_source = "inherited"
     else:
         bot_mode = DEFAULT_BOT_MODE
         mode_source = "default"
@@ -264,10 +402,10 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
         explicit_config_dir = False
         if bot_mode == "isolated" and requested_profile and requested_profile != "default":
             effective_profile = requested_profile
-            config_dir = home_dir / "profiles" / requested_profile
+            config_dir = project_home / "profiles" / requested_profile
         else:
             effective_profile = "default"
-            config_dir = home_dir
+            config_dir = project_home
 
     config_file = Path(env.get("CLOUDDIVE_CONFIG_FILE", str(config_dir / "config.env")))
     local_sec_override = str(env.get("CLOUDDIVE_LOCAL_SECRETS_FILE") or "").strip()
@@ -279,10 +417,42 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
         secrets_file = config_dir / "secrets.env"
     state_file = config_dir / "state.json"
 
+    is_subprofile = not explicit_config_dir and bot_mode == "isolated" and effective_profile != "default"
+    config_parsed = parse_env_file(config_file) if config_file.is_file() else {}
+    own_has_repo = bool(str(config_parsed.get("CLOUDDIVE_REPO") or "").strip())
+    root_has_repo = bool(str(root_cfg.get("CLOUDDIVE_REPO") or "").strip())
+
+    if explicit_config_dir or is_subprofile:
+        inherited_from_root = False
+        initialized = config_file.is_file()
+    elif is_default_project:
+        inherited_from_root = False
+        initialized = config_file.is_file() and own_has_repo
+    else:
+        if own_has_repo:
+            inherited_from_root = False
+            initialized = True
+        elif root_has_repo:
+            inherited_from_root = True
+            initialized = True
+        else:
+            inherited_from_root = False
+            initialized = False
+
+    identity = format_identity(effective_project, effective_profile)
+
     return {
         "home_dir": home_dir,
+        "root_home": home_dir,
+        "project_home": project_home,
+        "project": effective_project,
+        "requested_project": requested_project,
+        "is_default_project": is_default_project,
+        "identity": identity,
         "root_config_file": root_config_file,
         "root_secrets_file": root_secrets_file,
+        "project_config_file": project_config_file,
+        "project_secrets_file": project_secrets_file,
         "config_dir": config_dir,
         "config_file": config_file,
         "secrets_file": secrets_file,
@@ -299,14 +469,21 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None):
         "profile": effective_profile,
         "requested_profile": requested_profile,
         "explicit_config_dir": explicit_config_dir,
-        "initialized": config_file.is_file(),
+        "inherited_from_root": inherited_from_root,
+        "initialized": initialized,
     }
 
 
-def get_config_paths(env=None, profile_override=None, mode_override=None):
-    ctx = resolve_config_context(env=env, profile_override=profile_override, mode_override=mode_override)
+def get_config_paths(env=None, profile_override=None, mode_override=None, project_override=None):
+    ctx = resolve_config_context(
+        env=env,
+        profile_override=profile_override,
+        mode_override=mode_override,
+        project_override=project_override,
+    )
     return {
         "home_dir": ctx["home_dir"],
+        "project_home": ctx["project_home"],
         "config_dir": ctx["config_dir"],
         "config_file": ctx["config_file"],
         "secrets_file": ctx["secrets_file"],
@@ -367,11 +544,24 @@ def detect_gh_cli_token(env=None):
     return ""
 
 
-def load_config(env=None, repo_override=None, backend_override=None, profile_override=None, mode_override=None):
+def load_config(
+    env=None,
+    repo_override=None,
+    backend_override=None,
+    profile_override=None,
+    mode_override=None,
+    project_override=None,
+):
     env = os.environ if env is None else env
-    ctx = resolve_config_context(env=env, profile_override=profile_override, mode_override=mode_override)
+    ctx = resolve_config_context(
+        env=env,
+        profile_override=profile_override,
+        mode_override=mode_override,
+        project_override=project_override,
+    )
     paths = {
         "home_dir": ctx["home_dir"],
+        "project_home": ctx["project_home"],
         "config_dir": ctx["config_dir"],
         "config_file": ctx["config_file"],
         "secrets_file": ctx["secrets_file"],
@@ -393,13 +583,53 @@ def load_config(env=None, repo_override=None, backend_override=None, profile_ove
         "GITHUB_TOKEN": "",
     }
 
-    for path in (paths["config_file"], paths["secrets_file"]):
-        parsed = parse_env_file(path)
-        for k, v in parsed.items():
-            if k in cfg and v != "":
-                cfg[k] = v
-        if not cfg["GITHUB_TOKEN"] and parsed.get("CLOUDDIVE_GH_TOKEN"):
-            cfg["GITHUB_TOKEN"] = parsed["CLOUDDIVE_GH_TOKEN"]
+    uninitialized_isolated = (
+        ctx["bot_mode"] == "isolated"
+        and ctx["profile"] != "default"
+        and not ctx["explicit_config_dir"]
+        and not ctx["initialized"]
+    )
+
+    def _merge_env_files(file_list):
+        for path in file_list:
+            parsed = parse_env_file(path)
+            for k, v in parsed.items():
+                if k in cfg and v != "":
+                    cfg[k] = v
+            if not cfg["GITHUB_TOKEN"] and parsed.get("CLOUDDIVE_GH_TOKEN"):
+                cfg["GITHUB_TOKEN"] = parsed["CLOUDDIVE_GH_TOKEN"]
+
+    if ctx["explicit_config_dir"] or ctx["is_default_project"]:
+        _merge_env_files((paths["config_file"], paths["secrets_file"]))
+    elif uninitialized_isolated:
+        for base_path in (ctx["root_config_file"], ctx["project_config_file"]):
+            parsed = parse_env_file(base_path)
+            for k in _INHERITABLE_PROJECT_CFG_KEYS:
+                if parsed.get(k):
+                    cfg[k] = parsed[k]
+    elif ctx["profile"] != "default":
+        for base_path in (ctx["root_config_file"], ctx["project_config_file"]):
+            parsed = parse_env_file(base_path)
+            for k in _INHERITABLE_PROJECT_CFG_KEYS:
+                if parsed.get(k):
+                    cfg[k] = parsed[k]
+        _merge_env_files((paths["config_file"], paths["secrets_file"]))
+    elif ctx["inherited_from_root"]:
+        _merge_env_files(
+            (ctx["root_config_file"], ctx["root_secrets_file"], paths["config_file"], paths["secrets_file"])
+        )
+    else:
+        root_parsed_cfg = parse_env_file(ctx["root_config_file"])
+        for k in _INHERITABLE_PROJECT_CFG_KEYS:
+            if root_parsed_cfg.get(k):
+                cfg[k] = root_parsed_cfg[k]
+        root_parsed_sec = parse_env_file(ctx["root_secrets_file"])
+        for k in ("CNB_TOKEN", "GITHUB_TOKEN"):
+            if root_parsed_sec.get(k):
+                cfg[k] = root_parsed_sec[k]
+        if not cfg["GITHUB_TOKEN"] and root_parsed_sec.get("CLOUDDIVE_GH_TOKEN"):
+            cfg["GITHUB_TOKEN"] = root_parsed_sec["CLOUDDIVE_GH_TOKEN"]
+        _merge_env_files((paths["config_file"], paths["secrets_file"]))
 
     # Environment variables always take precedence over files.
     for k in list(cfg.keys()):
@@ -434,12 +664,6 @@ def load_config(env=None, repo_override=None, backend_override=None, profile_ove
         cfg["CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE"].strip() or DEFAULT_GITHUB_PORT_URL_TEMPLATE
     )
 
-    uninitialized_isolated = (
-        ctx["bot_mode"] == "isolated"
-        and ctx["profile"] != "default"
-        and not ctx["explicit_config_dir"]
-        and not ctx["initialized"]
-    )
     if not uninitialized_isolated:
         if cfg["CLOUDDIVE_BACKEND"] == "cnb" and not cfg["CNB_TOKEN"] and not env.get("CLOUDDIVE_DISABLE_GIT_CREDENTIAL"):
             try:
@@ -466,6 +690,7 @@ def load_config(env=None, repo_override=None, backend_override=None, profile_ove
     cfg["_backend_override"] = backend_override or ""
     cfg["_profile_override"] = profile_override or ""
     cfg["_mode_override"] = mode_override or ""
+    cfg["_project_override"] = project_override or ""
     return cfg
 
 
@@ -478,16 +703,20 @@ def require_config(cfg, need_api_token=True, need_repo=True):
         and not meta.get("initialized")
     ):
         pname = meta["profile"]
-        slug = normalize_profile_repo_slug(pname)
+        proj = meta.get("project", DEFAULT_PROJECT)
+        is_def_proj = proj in ("", DEFAULT_PROJECT)
+        proj_flag = "" if is_def_proj else f"--project {proj} "
+        derived_leaf = derive_repo_slug("org", project=None if is_def_proj else proj, profile=pname).split("/", 1)[1]
         cfg_file = cfg["_paths"]["config_file"]
+        ident = meta.get("identity") or format_identity(proj, pname)
         raise CloudDiveError(
-            f"Isolated profile '{pname}' is not initialized (missing {cfg_file}). "
+            f"Isolated profile '{ident}' is not initialized (missing {cfg_file}). "
             "Refusing to fall back to the default cloud desktop. "
-            f"Run `clouddive profile init {pname} --create-repo` "
-            f"(or `clouddive profile init {pname} --repo <org>/clouddive-{slug} --generate-keys`) "
+            f"Run `clouddive {proj_flag}profile init {pname} --create-repo` "
+            f"(or `clouddive {proj_flag}profile init {pname} --repo <org>/{derived_leaf} --generate-keys`) "
             "to initialize an isolated cloud desktop, enable automatic provisioning with "
-            "`clouddive profile mode isolated --auto-create`, or switch back to shared mode with "
-            "`clouddive profile mode shared`."
+            f"`clouddive {proj_flag}profile mode isolated --auto-create`, or switch back to shared mode with "
+            f"`clouddive {proj_flag}profile mode shared`."
         )
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
     if need_repo and not cfg.get("CLOUDDIVE_REPO"):
@@ -1382,6 +1611,15 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         or existing_sec.get("CLOUDDIVE_GH_TOKEN")
         or (env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or env.get("CLOUDDIVE_GH_TOKEN") or "")
     ).strip()
+    meta = cfg.get("_profile_meta") or {}
+    if not cfg.get("_is_subprofile") and not meta.get("is_default_project", True) and not meta.get("explicit_config_dir"):
+        root_sec_inherit = parse_env_file(paths["home_dir"] / "secrets.env")
+        if final_backend == "cnb" and not final_cnb_token and root_sec_inherit.get("CNB_TOKEN"):
+            final_cnb_token = root_sec_inherit["CNB_TOKEN"].strip()
+        if final_backend == "github" and not final_gh_token:
+            root_gh_inherit = root_sec_inherit.get("GITHUB_TOKEN") or root_sec_inherit.get("CLOUDDIVE_GH_TOKEN") or ""
+            if root_gh_inherit:
+                final_gh_token = root_gh_inherit.strip()
     if final_backend == "github" and not final_gh_token:
         final_gh_token = detect_gh_cli_token(env)
     final_api_token = (api_token or existing_sec.get("CLOUDDIVE_API_TOKEN") or "").strip()
@@ -1455,8 +1693,10 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             config_lines.append(f"CLOUDDIVE_AUTO_CREATE_REPO={ac_str}")
         if existing_cfg.get("CLOUDDIVE_SECRETS_REPO"):
             config_lines.append(f"CLOUDDIVE_SECRETS_REPO={existing_cfg['CLOUDDIVE_SECRETS_REPO'].strip().strip('/')}")
-        if existing_cfg.get("CLOUDDIVE_SECRETS_FILE"):
-            config_lines.append(f"CLOUDDIVE_SECRETS_FILE={existing_cfg['CLOUDDIVE_SECRETS_FILE'].strip()}")
+        if "CLOUDDIVE_SECRETS_FILE" in existing_cfg:
+            sf_val = existing_cfg["CLOUDDIVE_SECRETS_FILE"].strip()
+            if sf_val or not meta.get("is_default_project", True):
+                config_lines.append(f"CLOUDDIVE_SECRETS_FILE={sf_val}")
     write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
 
     secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
@@ -1472,6 +1712,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
 
     out = {
         "ok": True,
+        "project": meta.get("project", DEFAULT_PROJECT),
+        "identity": meta.get("identity", "default"),
         "backend": final_backend,
         "repo": final_repo,
         "port": final_port,
@@ -2095,41 +2337,62 @@ def _sync_github_codespaces_secrets(*, repo_slug, github_token, api_token, archi
 
 def _profile_summary_fields(cfg):
     meta = cfg.get("_profile_meta") or {}
+    project = meta.get("project", DEFAULT_PROJECT)
+    profile = meta.get("profile", "default")
     return {
+        "project": project,
         "botMode": meta.get("bot_mode", DEFAULT_BOT_MODE),
-        "profile": meta.get("profile", "default"),
+        "profile": profile,
+        "identity": meta.get("identity") or format_identity(project, profile),
     }
 
 
-def list_profiles(env=None):
-    """List default and all profiles under CLOUDDIVE_HOME/profiles/* (never reads or prints secrets)."""
-    home_dir = get_clouddive_home(env)
+def list_profiles(env=None, project_override=None):
+    """List default and all profiles under project_home/profiles/* (never reads or prints secrets)."""
+    env = os.environ if env is None else env
+    root_home = get_clouddive_home(env)
+    raw_project = (
+        str(project_override)
+        if (project_override is not None and str(project_override).strip() != "")
+        else str(env.get("CLOUDDIVE_PROJECT") or "")
+    ).strip()
+    effective_project = validate_project_name(raw_project, allow_default=True) if raw_project else DEFAULT_PROJECT
+    is_default_project = effective_project == DEFAULT_PROJECT
+    project_home = root_home if is_default_project else (root_home / "projects" / effective_project)
+    root_cfg = parse_env_file(root_home / "config.env") if not is_default_project else {}
+    root_repo = str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
     items = []
 
     def build_entry(name, path_dir, *, is_default):
         cfg_file = path_dir / "config.env"
         sec_file = path_dir / "secrets.env"
-        initialized = cfg_file.is_file()
-        parsed = parse_env_file(cfg_file) if initialized else {}
+        parsed = parse_env_file(cfg_file) if cfg_file.is_file() else {}
+        repo = str(parsed.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+        initialized = bool(cfg_file.is_file() and repo) if is_default else cfg_file.is_file()
         backend = ""
         if initialized:
             try:
                 backend = normalize_backend(parsed.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND)
             except CloudDiveError:
                 backend = str(parsed.get("CLOUDDIVE_BACKEND") or "")
-        return {
+        entry = {
             "name": name,
+            "project": effective_project,
+            "identity": format_identity(effective_project, name),
             "isDefault": is_default,
             "path": str(path_dir),
             "configFile": str(cfg_file),
             "initialized": initialized,
             "backend": backend,
-            "repo": str(parsed.get("CLOUDDIVE_REPO") or "").strip().strip("/"),
+            "repo": repo,
             "hasSecretsFile": sec_file.is_file(),
         }
+        if is_default and not is_default_project and not initialized and root_repo:
+            entry["inheritedRepo"] = root_repo
+        return entry
 
-    items.append(build_entry("default", home_dir, is_default=True))
-    profiles_dir = home_dir / "profiles"
+    items.append(build_entry("default", project_home, is_default=True))
+    profiles_dir = project_home / "profiles"
     if profiles_dir.is_dir():
         for child in sorted(profiles_dir.iterdir(), key=lambda p: p.name):
             if not child.is_dir():
@@ -2140,11 +2403,67 @@ def list_profiles(env=None):
     return items
 
 
-def op_profile_status(cfg):
+def list_projects(env=None):
+    """List default and all projects under CLOUDDIVE_HOME/projects/* with their modes and profiles (never prints secrets)."""
+    env = os.environ if env is None else env
+    root_home = get_clouddive_home(env)
+    project_names = [DEFAULT_PROJECT]
+    projects_dir = root_home / "projects"
+    if projects_dir.is_dir():
+        for child in sorted(projects_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir():
+                continue
+            if child.name == DEFAULT_PROJECT or not is_valid_project_name(child.name):
+                continue
+            project_names.append(child.name)
+
+    items = []
+    for proj_name in project_names:
+        pctx = resolve_config_context(env=env, profile_override="default", project_override=proj_name)
+        profs = list_profiles(env=env, project_override=proj_name)
+        items.append({
+            "name": proj_name,
+            "isDefault": proj_name == DEFAULT_PROJECT,
+            "path": str(pctx["project_home"]),
+            "configFile": str(pctx["project_config_file"]),
+            "botMode": pctx["bot_mode"],
+            "persistedBotMode": pctx["persisted_bot_mode"],
+            "modeSource": pctx["mode_source"],
+            "autoCreateRepo": pctx["auto_create_repo"],
+            "secretsRepo": pctx["secrets_repo"],
+            "secretsFile": pctx["cnb_secrets_file"],
+            "initialized": pctx["initialized"],
+            "inheritedFromRoot": pctx["inherited_from_root"],
+            "profileCount": len(profs),
+            "profiles": profs,
+        })
+    return items
+
+
+def op_project_list(cfg):
     env = cfg.get("_env") or os.environ
-    meta = cfg.get("_profile_meta") or resolve_config_context(env=env)
+    home_dir = get_clouddive_home(env)
+    projects = list_projects(env)
     return {
         "ok": True,
+        "homeDir": str(home_dir),
+        "projectCount": len(projects),
+        "projects": projects,
+    }
+
+
+def op_profile_status(cfg, *, include_all=False):
+    env = cfg.get("_env") or os.environ
+    meta = cfg.get("_profile_meta") or resolve_config_context(
+        env=env,
+        project_override=cfg.get("_project_override") or None,
+    )
+    proj = meta.get("project", DEFAULT_PROJECT)
+    out = {
+        "ok": True,
+        "project": proj,
+        "requestedProject": meta.get("requested_project", ""),
+        "identity": meta.get("identity") or format_identity(proj, meta["profile"]),
         "botMode": meta["bot_mode"],
         "persistedBotMode": meta["persisted_bot_mode"],
         "modeSource": meta["mode_source"],
@@ -2154,14 +2473,20 @@ def op_profile_status(cfg):
         "profile": meta["profile"],
         "requestedProfile": meta["requested_profile"],
         "explicitConfigDir": meta["explicit_config_dir"],
+        "inheritedFromRoot": meta.get("inherited_from_root", False),
         "configDir": str(meta["config_dir"]),
         "configFile": str(meta["config_file"]),
         "initialized": meta["initialized"],
         "backend": cfg.get("CLOUDDIVE_BACKEND", DEFAULT_BACKEND) if meta["initialized"] else "",
         "repo": cfg.get("CLOUDDIVE_REPO", "") if meta["initialized"] else "",
         "homeDir": str(meta["home_dir"]),
-        "profiles": list_profiles(env),
+        "projectHome": str(meta.get("project_home", meta["home_dir"])),
+        "profiles": list_profiles(env, project_override=proj),
     }
+    if include_all:
+        out["allProjects"] = True
+        out["projects"] = list_projects(env)
+    return out
 
 
 def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None, secrets_file=None, clear_secrets_file=False):
@@ -2169,18 +2494,30 @@ def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None, se
     if clear_secrets_file and secrets_file is not None:
         raise CloudDiveError("Cannot pass both --secrets-file and --no-secrets-file at the same time.")
     env = cfg.get("_env") or os.environ
-    home_dir = get_clouddive_home(env)
-    root_cfg_file = home_dir / "config.env"
-    existing = parse_env_file(root_cfg_file)
-    prev_raw = existing.get("CLOUDDIVE_BOT_MODE", "")
+    meta = cfg.get("_profile_meta") or resolve_config_context(
+        env=env,
+        project_override=cfg.get("_project_override") or None,
+    )
+    home_dir = meta["home_dir"]
+    project_name = meta.get("project", DEFAULT_PROJECT)
+    is_default_project = project_name == DEFAULT_PROJECT
+    project_home = meta.get("project_home", home_dir)
+    target_cfg_file = project_home / "config.env"
+
+    root_cfg = parse_env_file(home_dir / "config.env")
+    existing = root_cfg if is_default_project else parse_env_file(target_cfg_file)
+    prev_raw = existing.get("CLOUDDIVE_BOT_MODE") or ("" if is_default_project else root_cfg.get("CLOUDDIVE_BOT_MODE", ""))
     prev_mode = normalize_bot_mode(prev_raw, default=DEFAULT_BOT_MODE)
-    update_env_file_key(root_cfg_file, "CLOUDDIVE_BOT_MODE", mode)
+    update_env_file_key(target_cfg_file, "CLOUDDIVE_BOT_MODE", mode)
 
     if auto_create is not None:
         final_auto_create = parse_bool_flag(auto_create, default=False)
-        update_env_file_key(root_cfg_file, "CLOUDDIVE_AUTO_CREATE_REPO", "true" if final_auto_create else "false")
+        update_env_file_key(target_cfg_file, "CLOUDDIVE_AUTO_CREATE_REPO", "true" if final_auto_create else "false")
     else:
-        final_auto_create = parse_bool_flag(existing.get("CLOUDDIVE_AUTO_CREATE_REPO", ""), default=False)
+        ac_raw = str(existing.get("CLOUDDIVE_AUTO_CREATE_REPO") or "").strip()
+        if not ac_raw and not is_default_project:
+            ac_raw = str(root_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO") or "").strip()
+        final_auto_create = parse_bool_flag(ac_raw, default=False)
 
     if secrets_repo is not None and str(secrets_repo).strip() != "":
         cleaned_sr = str(secrets_repo).strip().strip("/")
@@ -2188,47 +2525,65 @@ def op_profile_mode(cfg, target_mode, *, auto_create=None, secrets_repo=None, se
             raise CloudDiveError(
                 f"Invalid --secrets-repo '{secrets_repo}'. Expected '<owner>/secrets' format."
             )
-        update_env_file_key(root_cfg_file, "CLOUDDIVE_SECRETS_REPO", cleaned_sr)
+        update_env_file_key(target_cfg_file, "CLOUDDIVE_SECRETS_REPO", cleaned_sr)
         final_secrets_repo = cleaned_sr
     else:
-        final_secrets_repo = str(existing.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+        sr_raw = str(existing.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+        if not sr_raw and not is_default_project:
+            sr_raw = str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+        final_secrets_repo = sr_raw
 
     if clear_secrets_file:
-        remove_env_file_key(root_cfg_file, "CLOUDDIVE_SECRETS_FILE")
+        if not is_default_project and str(root_cfg.get("CLOUDDIVE_SECRETS_FILE") or "").strip():
+            update_env_file_key(target_cfg_file, "CLOUDDIVE_SECRETS_FILE", "")
+        else:
+            remove_env_file_key(target_cfg_file, "CLOUDDIVE_SECRETS_FILE")
         final_secrets_file = ""
     elif secrets_file is not None:
         cleaned_sf = _normalize_cnb_secrets_file(secrets_file, allow_empty=False)
-        update_env_file_key(root_cfg_file, "CLOUDDIVE_SECRETS_FILE", cleaned_sf)
+        update_env_file_key(target_cfg_file, "CLOUDDIVE_SECRETS_FILE", cleaned_sf)
         final_secrets_file = cleaned_sf
     else:
-        final_secrets_file = _normalize_cnb_secrets_file(
-            existing.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
-        )
+        if is_default_project:
+            sf_raw = existing.get("CLOUDDIVE_SECRETS_FILE", "")
+        elif "CLOUDDIVE_SECRETS_FILE" in existing:
+            sf_raw = existing.get("CLOUDDIVE_SECRETS_FILE", "")
+        else:
+            sf_raw = root_cfg.get("CLOUDDIVE_SECRETS_FILE", "")
+        final_secrets_file = _normalize_cnb_secrets_file(sf_raw, allow_empty=True)
 
     return {
         "ok": True,
+        "project": project_name,
         "botMode": mode,
         "previousMode": prev_mode,
         "autoCreateRepo": final_auto_create,
         "secretsRepo": final_secrets_repo,
         "secretsFile": final_secrets_file,
-        "configFile": str(root_cfg_file),
+        "configFile": str(target_cfg_file),
+        "projectHome": str(project_home),
         "homeDir": str(home_dir),
     }
 
 
 def op_profile_list(cfg):
     env = cfg.get("_env") or os.environ
-    meta = cfg.get("_profile_meta") or resolve_config_context(env=env)
+    meta = cfg.get("_profile_meta") or resolve_config_context(
+        env=env,
+        project_override=cfg.get("_project_override") or None,
+    )
+    proj = meta.get("project", DEFAULT_PROJECT)
     return {
         "ok": True,
+        "project": proj,
         "botMode": meta["bot_mode"],
         "persistedBotMode": meta["persisted_bot_mode"],
         "autoCreateRepo": meta.get("auto_create_repo", False),
         "secretsRepo": meta.get("secrets_repo", ""),
         "secretsFile": meta.get("cnb_secrets_file", ""),
         "homeDir": str(meta["home_dir"]),
-        "profiles": list_profiles(env),
+        "projectHome": str(meta.get("project_home", meta["home_dir"])),
+        "profiles": list_profiles(env, project_override=proj),
     }
 
 
@@ -2259,16 +2614,30 @@ def op_profile_init(
     profile_name = validate_profile_name(name, allow_default=False)
     profile_slug = normalize_profile_repo_slug(profile_name)
     env = cfg.get("_env") or os.environ
-    home_dir = get_clouddive_home(env)
-    profile_dir = home_dir / "profiles" / profile_name
+    meta = cfg.get("_profile_meta") or resolve_config_context(
+        env=env,
+        project_override=cfg.get("_project_override") or None,
+    )
+    home_dir = meta["home_dir"]
+    project_name = meta.get("project", DEFAULT_PROJECT)
+    is_default_project = project_name == DEFAULT_PROJECT
+    project_home = meta.get("project_home", home_dir)
+    project_slug = "" if is_default_project else normalize_profile_repo_slug(project_name)
+    identity = format_identity(project_name, profile_name)
+    proj_cmd_prefix = "" if is_default_project else f"--project {project_name} "
+
+    profile_dir = project_home / "profiles" / profile_name
     root_cfg = parse_env_file(home_dir / "config.env")
     root_sec = parse_env_file(home_dir / "secrets.env")
+    project_cfg = root_cfg if is_default_project else parse_env_file(project_home / "config.env")
+    project_sec = root_sec if is_default_project else parse_env_file(project_home / "secrets.env")
     existing_profile_cfg = parse_env_file(profile_dir / "config.env")
     existing_profile_sec = parse_env_file(profile_dir / "secrets.env")
 
     final_backend = normalize_backend(
         backend
         or existing_profile_cfg.get("CLOUDDIVE_BACKEND")
+        or project_cfg.get("CLOUDDIVE_BACKEND")
         or root_cfg.get("CLOUDDIVE_BACKEND")
         or DEFAULT_BACKEND
     )
@@ -2279,15 +2648,24 @@ def op_profile_init(
         if (env_sf_raw and not _is_local_secrets_env_override(env_sf_raw))
         else ""
     )
-    root_cnb_secrets_file = _normalize_cnb_secrets_file(
-        root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
-    )
+    if is_default_project:
+        inherited_cnb_secrets_file = _normalize_cnb_secrets_file(
+            root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
+    elif "CLOUDDIVE_SECRETS_FILE" in project_cfg:
+        inherited_cnb_secrets_file = _normalize_cnb_secrets_file(
+            project_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
+    else:
+        inherited_cnb_secrets_file = _normalize_cnb_secrets_file(
+            root_cfg.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True
+        )
     flag_cnb_secrets_file = (
         _normalize_cnb_secrets_file(secrets_file, allow_empty=False)
         if secrets_file is not None
         else ""
     )
-    resolved_cnb_secrets_file = flag_cnb_secrets_file or env_cnb_secrets_file or root_cnb_secrets_file
+    resolved_cnb_secrets_file = flag_cnb_secrets_file or env_cnb_secrets_file or inherited_cnb_secrets_file
     use_cnb_shared_secrets = (
         final_backend == "cnb"
         and bool(resolved_cnb_secrets_file)
@@ -2301,6 +2679,9 @@ def op_profile_init(
     if final_backend == "cnb":
         if not eff_cnb_token and existing_profile_sec.get("CNB_TOKEN"):
             eff_cnb_token = existing_profile_sec["CNB_TOKEN"].strip()
+        if not eff_cnb_token and not is_default_project and project_sec.get("CNB_TOKEN"):
+            eff_cnb_token = project_sec["CNB_TOKEN"].strip()
+            reused_cnb_token = True
         if not eff_cnb_token and root_sec.get("CNB_TOKEN"):
             eff_cnb_token = root_sec["CNB_TOKEN"].strip()
             reused_cnb_token = True
@@ -2326,6 +2707,11 @@ def op_profile_init(
             existing_gh = existing_profile_sec.get("GITHUB_TOKEN") or existing_profile_sec.get("CLOUDDIVE_GH_TOKEN") or ""
             if existing_gh:
                 eff_github_token = existing_gh.strip()
+        if not eff_github_token and not is_default_project:
+            proj_gh = project_sec.get("GITHUB_TOKEN") or project_sec.get("CLOUDDIVE_GH_TOKEN") or ""
+            if proj_gh:
+                eff_github_token = proj_gh.strip()
+                reused_github_token = True
         if not eff_github_token:
             root_gh = root_sec.get("GITHUB_TOKEN") or root_sec.get("CLOUDDIVE_GH_TOKEN") or ""
             if root_gh:
@@ -2339,28 +2725,42 @@ def op_profile_init(
         if not eff_github_token:
             eff_github_token = detect_gh_cli_token(env)
 
-    root_api_token = root_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
-    if not use_cnb_shared_secrets and api_token and root_api_token and str(api_token).strip() == root_api_token:
+    parent_api_tokens = {
+        tok
+        for tok in (
+            root_sec.get("CLOUDDIVE_API_TOKEN", "").strip(),
+            project_sec.get("CLOUDDIVE_API_TOKEN", "").strip(),
+        )
+        if tok
+    }
+    if not use_cnb_shared_secrets and api_token and str(api_token).strip() in parent_api_tokens:
         raise CloudDiveError(
             "Profile CLOUDDIVE_API_TOKEN must be independent and must not reuse the default cloud desktop's token."
         )
 
     final_repo = (repo or existing_profile_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    derived_leaf = derive_repo_slug("owner", project=None if is_default_project else project_name, profile=profile_name).split("/", 1)[1]
     if not final_repo and create_repo:
-        root_repo = str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
-        if "/" not in root_repo:
+        base_repo = str(project_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+        if "/" not in base_repo:
+            base_repo = str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+        if "/" not in base_repo:
             raise CloudDiveError(
-                f"Cannot derive default repository for profile '{profile_name}': root config "
-                f"({home_dir / 'config.env'}) has no valid CLOUDDIVE_REPO. "
-                f"Pass --repo <owner>/clouddive-{profile_slug} explicitly."
+                f"Cannot derive default repository for profile '{identity}': neither project config "
+                f"({project_home / 'config.env'}) nor root config ({home_dir / 'config.env'}) has a valid CLOUDDIVE_REPO. "
+                f"Pass --repo <owner>/{derived_leaf} explicitly."
             )
-        root_owner = root_repo.rsplit("/", 1)[0].strip("/")
-        if not root_owner:
+        base_owner = base_repo.rsplit("/", 1)[0].strip("/")
+        if not base_owner:
             raise CloudDiveError(
-                f"Cannot extract owner from root CLOUDDIVE_REPO='{root_repo}'. "
-                f"Pass --repo <owner>/clouddive-{profile_slug} explicitly."
+                f"Cannot extract owner from base CLOUDDIVE_REPO='{base_repo}'. "
+                f"Pass --repo <owner>/{derived_leaf} explicitly."
             )
-        final_repo = f"{root_owner}/clouddive-{profile_slug}"
+        final_repo = derive_repo_slug(
+            base_owner,
+            project=None if is_default_project else project_name,
+            profile=profile_name,
+        )
 
     eff_api_endpoint = (api_endpoint or "").strip().rstrip("/")
     if not eff_api_endpoint:
@@ -2368,6 +2768,7 @@ def op_profile_init(
             eff_api_endpoint = (
                 existing_profile_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
                 or str(env.get("CLOUDDIVE_GITHUB_API_ENDPOINT") or env.get("GITHUB_API_URL") or "").strip()
+                or project_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
                 or root_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
                 or ""
             ).strip().rstrip("/")
@@ -2375,6 +2776,7 @@ def op_profile_init(
             eff_api_endpoint = (
                 existing_profile_cfg.get("CLOUDDIVE_API_ENDPOINT")
                 or str(env.get("CLOUDDIVE_API_ENDPOINT") or env.get("CNB_API_ENDPOINT") or "").strip()
+                or project_cfg.get("CLOUDDIVE_API_ENDPOINT")
                 or root_cfg.get("CLOUDDIVE_API_ENDPOINT")
                 or ""
             ).strip().rstrip("/")
@@ -2385,6 +2787,7 @@ def op_profile_init(
     eff_machine = (
         machine
         or existing_profile_cfg.get("CLOUDDIVE_GITHUB_MACHINE")
+        or (project_cfg.get("CLOUDDIVE_GITHUB_MACHINE") if final_backend == "github" else "")
         or (root_cfg.get("CLOUDDIVE_GITHUB_MACHINE") if final_backend == "github" else "")
         or None
     )
@@ -2393,21 +2796,31 @@ def op_profile_init(
         if location is not None
         else (
             existing_profile_cfg.get("CLOUDDIVE_GITHUB_LOCATION")
+            or (project_cfg.get("CLOUDDIVE_GITHUB_LOCATION") if final_backend == "github" else "")
             or (root_cfg.get("CLOUDDIVE_GITHUB_LOCATION") if final_backend == "github" else "")
             or None
         )
     )
 
     cnb_secrets_target = None
+    default_cnb_secret_fname = (
+        f"clouddive-{profile_slug}.yml"
+        if is_default_project
+        else f"clouddive-{project_slug}-{profile_slug}.yml"
+    )
     if final_backend == "cnb" and (create_repo or use_cnb_shared_secrets):
         if "/" in final_repo:
             repo_owner = final_repo.rsplit("/", 1)[0].strip("/")
         else:
-            root_repo_fallback = str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
-            repo_owner = root_repo_fallback.rsplit("/", 1)[0].strip("/") if "/" in root_repo_fallback else ""
+            fallback_repo = (
+                str(project_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+                or str(root_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+            )
+            repo_owner = fallback_repo.rsplit("/", 1)[0].strip("/") if "/" in fallback_repo else ""
         resolved_secrets_repo = (
             str(secrets_repo or "").strip().strip("/")
             or str(env.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+            or str(project_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
             or str(root_cfg.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
             or (f"{repo_owner}/secrets" if repo_owner else "")
         )
@@ -2419,7 +2832,7 @@ def op_profile_init(
         cnb_secrets_target = _resolve_cnb_secrets_target(
             resolved_cnb_secrets_file if use_cnb_shared_secrets else "",
             resolved_secrets_repo,
-            f"clouddive-{profile_slug}.yml",
+            default_cnb_secret_fname,
         )
 
     provision_info = None
@@ -2445,7 +2858,7 @@ def op_profile_init(
                 secrets_file_url=cnb_secrets_target["secrets_file_url"],
                 port=eff_port,
                 state_tag=eff_tag,
-                profile_name=profile_name,
+                profile_name=identity,
                 env=env,
             )
         else:
@@ -2457,12 +2870,14 @@ def op_profile_init(
                 image=resolved_image,
                 port=eff_port,
                 state_tag=eff_tag,
-                profile_name=profile_name,
+                profile_name=identity,
             )
             if provision_info.get("branch"):
                 eff_branch = provision_info["branch"]
 
-    shared_sec_file = home_dir / "shared-secrets.env"
+    project_shared_sec_file = project_home / "shared-secrets.env"
+    root_shared_sec_file = home_dir / "shared-secrets.env"
+    used_shared_sec_file = project_shared_sec_file
     shared_keys_found = False
     shared_keys_source = ""
     init_api_token = api_token
@@ -2470,11 +2885,16 @@ def op_profile_init(
     persist_archive_key = False
 
     if use_cnb_shared_secrets:
-        shared_sec = parse_env_file(shared_sec_file)
+        project_shared_sec = parse_env_file(project_shared_sec_file)
+        root_shared_sec = project_shared_sec if is_default_project else parse_env_file(root_shared_sec_file)
         explicit_api = str(api_token or "").strip()
         explicit_arc = str(archive_key or "").strip()
-        s_api = shared_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
-        s_arc = shared_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
+        ps_api = project_shared_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
+        ps_arc = project_shared_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
+        rs_api = "" if is_default_project else root_shared_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
+        rs_arc = "" if is_default_project else root_shared_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
+        psec_api = "" if is_default_project else project_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
+        psec_arc = "" if is_default_project else project_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
         r_api = root_sec.get("CLOUDDIVE_API_TOKEN", "").strip()
         r_arc = root_sec.get("CLOUDDIVE_ARCHIVE_KEY", "").strip()
 
@@ -2483,16 +2903,36 @@ def op_profile_init(
             init_archive_key = explicit_arc
             shared_keys_found = True
             shared_keys_source = "args"
-        elif (explicit_api or s_api) and (explicit_arc or s_arc):
-            init_api_token = explicit_api or s_api
-            init_archive_key = explicit_arc or s_arc
+        elif (explicit_api or ps_api) and (explicit_arc or ps_arc):
+            init_api_token = explicit_api or ps_api
+            init_archive_key = explicit_arc or ps_arc
             shared_keys_found = True
             shared_keys_source = "shared-secrets.env"
-        elif (explicit_api or s_api or r_api) and (explicit_arc or s_arc or r_arc):
-            init_api_token = explicit_api or s_api or r_api
-            init_archive_key = explicit_arc or s_arc or r_arc
+            used_shared_sec_file = project_shared_sec_file
+        elif not is_default_project and (explicit_api or ps_api or rs_api) and (explicit_arc or ps_arc or rs_arc):
+            init_api_token = explicit_api or ps_api or rs_api
+            init_archive_key = explicit_arc or ps_arc or rs_arc
+            shared_keys_found = True
+            shared_keys_source = "root-shared-secrets.env"
+            used_shared_sec_file = root_shared_sec_file
+        elif (
+            not is_default_project
+            and (explicit_api or ps_api or rs_api or psec_api)
+            and (explicit_arc or ps_arc or rs_arc or psec_arc)
+        ):
+            init_api_token = explicit_api or ps_api or rs_api or psec_api
+            init_archive_key = explicit_arc or ps_arc or rs_arc or psec_arc
+            shared_keys_found = True
+            shared_keys_source = "project-secrets.env"
+            used_shared_sec_file = project_home / "secrets.env"
+        elif (explicit_api or ps_api or rs_api or psec_api or r_api) and (
+            explicit_arc or ps_arc or rs_arc or psec_arc or r_arc
+        ):
+            init_api_token = explicit_api or ps_api or rs_api or psec_api or r_api
+            init_archive_key = explicit_arc or ps_arc or rs_arc or psec_arc or r_arc
             shared_keys_found = True
             shared_keys_source = "root-secrets.env"
+            used_shared_sec_file = project_shared_sec_file
         else:
             init_api_token = explicit_api or secrets.token_hex(32)
             init_archive_key = explicit_arc or secrets.token_hex(32)
@@ -2501,9 +2941,10 @@ def op_profile_init(
                 f"CLOUDDIVE_API_TOKEN={init_api_token}\n"
                 f"CLOUDDIVE_ARCHIVE_KEY={init_archive_key}\n"
             )
-            write_secure_file(shared_sec_file, shared_content, mode=0o600)
+            write_secure_file(project_shared_sec_file, shared_content, mode=0o600)
             shared_keys_found = False
             shared_keys_source = "generated"
+            used_shared_sec_file = project_shared_sec_file
 
         need_fresh_keys = False
         persist_archive_key = True
@@ -2529,6 +2970,7 @@ def op_profile_init(
         "CLOUDDIVE_BACKEND": final_backend,
         "_paths": {
             "home_dir": home_dir,
+            "project_home": project_home,
             "config_dir": profile_dir,
             "config_file": profile_dir / "config.env",
             "secrets_file": profile_dir / "secrets.env",
@@ -2536,6 +2978,12 @@ def op_profile_init(
         },
         "_env": profile_env,
         "_is_subprofile": True,
+        "_profile_meta": {
+            "project": project_name,
+            "profile": profile_name,
+            "identity": identity,
+            "is_default_project": is_default_project,
+        },
     }
 
     keys_sink = {}
@@ -2559,7 +3007,9 @@ def op_profile_init(
         persist_archive_key=persist_archive_key,
         _keys_sink=keys_sink,
     )
+    out["project"] = project_name
     out["profile"] = profile_name
+    out["identity"] = identity
     out["profileDir"] = str(profile_dir)
     out["reusedCnbToken"] = reused_cnb_token
     out["reusedGithubToken"] = reused_github_token
@@ -2569,7 +3019,7 @@ def op_profile_init(
         out["secretsRepo"] = cnb_secrets_target["secrets_repo"]
         out["secretsFileName"] = cnb_secrets_target["secrets_filename"]
         out["secretsFileUrl"] = cnb_secrets_target["secrets_file_url"]
-        out["sharedSecretsFile"] = str(shared_sec_file)
+        out["sharedSecretsFile"] = str(used_shared_sec_file)
         out["secretsSource"] = shared_keys_source
         if shared_keys_found:
             out["secretsSynced"] = True
@@ -2578,7 +3028,7 @@ def op_profile_init(
             out.pop("secretYamlSnippet", None)
             out["nextStep"] = (
                 f"Ready! Reused shared wildcard secrets ({cnb_secrets_target['secrets_file_url']}). "
-                f"Run `clouddive up --profile {profile_name}` to boot your isolated CNB desktop."
+                f"Run `clouddive {proj_cmd_prefix}up --profile {profile_name}` to boot your isolated CNB desktop."
             )
         else:
             out["secretsSynced"] = False
@@ -2599,7 +3049,7 @@ def op_profile_init(
             out["secretYamlSnippet"] = snippet
             out["nextStep"] = (
                 f"One-time setup: paste the wildcard YAML into {cnb_secrets_target['secrets_file_url']} "
-                f"(keys saved to {shared_sec_file} with chmod 0600) and then run `clouddive up --profile {profile_name}`. "
+                f"(keys saved to {used_shared_sec_file} with chmod 0600) and then run `clouddive {proj_cmd_prefix}up --profile {profile_name}`. "
                 "All future bots will auto-provision and boot with zero clicks."
             )
 
@@ -2628,7 +3078,7 @@ def op_profile_init(
                     out["secretsSnippet"] = out.get("secretYamlSnippet", "")
                 out["nextStep"] = (
                     f"CNB secret repositories do not allow API writes. Paste the 3-line YAML into "
-                    f"{provision_info['secretsFileUrl']} and then run `clouddive up --profile {profile_name}`."
+                    f"{provision_info['secretsFileUrl']} and then run `clouddive {proj_cmd_prefix}up --profile {profile_name}`."
                 )
         else:
             out["secretsSettingsUrl"] = provision_info["secretsSettingsUrl"]
@@ -2647,11 +3097,11 @@ def op_profile_init(
                 if out.get("githubSecretsSnippet"):
                     out["secretsSnippet"] = out["githubSecretsSnippet"]
                 out["nextStep"] = (
-                    f"Ready! Run `clouddive up --profile {profile_name}` to boot your isolated GitHub Codespace."
+                    f"Ready! Run `clouddive {proj_cmd_prefix}up --profile {profile_name}` to boot your isolated GitHub Codespace."
                     if synced
                     else (
                         f"Add CLOUDDIVE_API_TOKEN and CLOUDDIVE_ARCHIVE_KEY at {provision_info['secretsSettingsUrl']} "
-                        f"and then run `clouddive up --profile {profile_name}`."
+                        f"and then run `clouddive {proj_cmd_prefix}up --profile {profile_name}`."
                     )
                 )
             else:
@@ -2664,18 +3114,25 @@ def op_profile_init(
 def op_profile_delete(cfg, name):
     profile_name = validate_profile_name(name, allow_default=False)
     env = cfg.get("_env") or os.environ
-    home_dir = get_clouddive_home(env)
-    profiles_root = (home_dir / "profiles").resolve()
-    profile_dir = (home_dir / "profiles" / profile_name).resolve()
+    meta = cfg.get("_profile_meta") or resolve_config_context(
+        env=env,
+        project_override=cfg.get("_project_override") or None,
+    )
+    project_name = meta.get("project", DEFAULT_PROJECT)
+    project_home = meta.get("project_home", get_clouddive_home(env))
+    profiles_root = (project_home / "profiles").resolve()
+    profile_dir = (project_home / "profiles" / profile_name).resolve()
     if profile_dir.parent != profiles_root:
         raise CloudDiveError(f"Refusing to delete unsafe profile path for '{name}'.")
     if not profile_dir.exists():
-        raise CloudDiveError(f"Profile '{profile_name}' does not exist at {profile_dir}.")
+        raise CloudDiveError(f"Profile '{format_identity(project_name, profile_name)}' does not exist at {profile_dir}.")
     shutil.rmtree(profile_dir)
     return {
         "ok": True,
         "deleted": True,
+        "project": project_name,
         "profile": profile_name,
+        "identity": format_identity(project_name, profile_name),
         "path": str(profile_dir),
         "note": "Only local profile configuration was deleted; remote repository and encrypted archives were left untouched.",
     }
@@ -2693,9 +3150,13 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
         and meta.get("auto_create_repo")
     ):
         pname = meta["profile"]
+        proj_name = meta.get("project", DEFAULT_PROJECT)
+        is_def_proj = proj_name in ("", DEFAULT_PROJECT)
+        proj_cmd_prefix = "" if is_def_proj else f"--project {proj_name} "
+        ident = meta.get("identity") or format_identity(proj_name, pname)
         if log_stderr:
             print(
-                f"Isolated profile '{pname}' is not initialized; CLOUDDIVE_AUTO_CREATE_REPO=true -> provisioning private repository...",
+                f"Isolated profile '{ident}' is not initialized; CLOUDDIVE_AUTO_CREATE_REPO=true -> provisioning private repository...",
                 file=sys.stderr,
             )
         prov = op_profile_init(
@@ -2731,6 +3192,7 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
                 backend_override=cfg.get("_backend_override") or None,
                 profile_override=pname,
                 mode_override=cfg.get("_mode_override") or None,
+                project_override=cfg.get("_project_override") or (None if is_def_proj else proj_name),
             )
             if (
                 prov.get("backend") == "cnb"
@@ -2743,7 +3205,9 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
                 "autoProvisioned": True,
                 "needsSecretsPaste": True,
                 "secretsSynced": False,
+                "project": proj_name,
                 "profile": pname,
+                "identity": ident,
                 "backend": prov.get("backend", ""),
                 "repo": prov.get("repo", ""),
                 "repoCreated": bool(prov.get("repoCreated")),
@@ -2752,7 +3216,7 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
                 "secretsFileUrl": prov.get("secretsFileUrl", ""),
                 "secretsSettingsUrl": prov.get("secretsSettingsUrl", ""),
                 "secretsSnippet": prov.get("secretsSnippet", ""),
-                "nextCommand": f"clouddive up --profile {pname}",
+                "nextCommand": f"clouddive {proj_cmd_prefix}up --profile {pname}",
             }
             if prov.get("secretsMode"):
                 details["secretsMode"] = prov["secretsMode"]
@@ -2764,25 +3228,25 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
                 if prov.get("secretsMode") == "shared-file":
                     msg = (
                         f"Auto-provisioned private CNB repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.cnb.yml')}' "
-                        f"for isolated profile '{pname}', and generated new shared wildcard keys at {prov.get('sharedSecretsFile', '')} (0600). "
+                        f"for isolated profile '{ident}', and generated new shared wildcard keys at {prov.get('sharedSecretsFile', '')} (0600). "
                         f"One-time setup: paste the wildcard YAML into {prov.get('secretsFileUrl', '')} and then run "
-                        f"`clouddive up --profile {pname}` (all future bots will boot with zero clicks):\n\n"
+                        f"`clouddive {proj_cmd_prefix}up --profile {pname}` (all future bots will boot with zero clicks):\n\n"
                         f"{prov.get('secretsSnippet', '').rstrip()}"
                     )
                 else:
                     msg = (
                         f"Auto-provisioned private CNB repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.cnb.yml')}' "
-                        f"for isolated profile '{pname}', but CNB secret repositories forbid API writes. "
+                        f"for isolated profile '{ident}', but CNB secret repositories forbid API writes. "
                         f"Paste the 3-line YAML into {prov.get('secretsFileUrl', '')} and then run "
-                        f"`clouddive up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
+                        f"`clouddive {proj_cmd_prefix}up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
                     )
             else:
                 msg = (
                     f"Auto-provisioned private GitHub repository '{prov['repo']}' and '{prov.get('bootstrapFile', '.devcontainer/devcontainer.json')}' "
-                    f"for isolated profile '{pname}', but GitHub Codespaces Secrets were not synced automatically "
+                    f"for isolated profile '{ident}', but GitHub Codespaces Secrets were not synced automatically "
                     f"({prov.get('secretsSyncNote') or 'gh CLI unavailable'}). "
                     f"Add CLOUDDIVE_API_TOKEN and CLOUDDIVE_ARCHIVE_KEY at {prov.get('secretsSettingsUrl', '')} "
-                    f"and then run `clouddive up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
+                    f"and then run `clouddive {proj_cmd_prefix}up --profile {pname}`:\n\n{prov.get('secretsSnippet', '').rstrip()}"
                 )
             raise CloudDiveError(msg, exit_code=1, details=details)
 
@@ -2885,6 +3349,53 @@ def op_download(cfg, *, remote_path, local_path):
         raise CloudDiveError(f"Download failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:300]}")
 
 
+def _identity_filename_slug(cfg):
+    meta = cfg.get("_profile_meta") or {}
+    proj = str(meta.get("project") or DEFAULT_PROJECT).strip() or DEFAULT_PROJECT
+    prof = str(meta.get("profile") or "default").strip() or "default"
+    req_prof = str(meta.get("requested_profile") or "").strip()
+    parts = []
+    if proj and proj != DEFAULT_PROJECT:
+        parts.append(normalize_profile_repo_slug(proj))
+    effective_bot = prof if prof != "default" else req_prof
+    if effective_bot and effective_bot != "default":
+        parts.append(normalize_profile_repo_slug(effective_bot))
+    return "-".join(parts) if parts else "default"
+
+
+def _download_gateway_screenshot(cfg, active, remote_shot, *, out_path=None, kind="screenshot"):
+    q = urllib.parse.urlencode({"path": remote_shot})
+    req = urllib.request.Request(
+        f"{active['base_url']}/file?{q}",
+        headers={"Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}"},
+    )
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = r.read()
+    if out_path:
+        dst = Path(out_path).expanduser()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+        try:
+            tmp.write_bytes(raw)
+            os.replace(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return str(dst)
+
+    id_slug = _identity_filename_slug(cfg)
+    ts_ms = int(time.time() * 1000)
+    env = cfg.get("_env") or os.environ
+    tmp_dir = str(env.get("TMPDIR") or "").strip() or None
+    fd, tmp_name = tempfile.mkstemp(prefix=f"clouddive-{id_slug}-{kind}-{ts_ms}-", suffix=".jpg", dir=tmp_dir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return tmp_name
+
+
 def op_browser(cfg, payload, out_path=None):
     require_config(cfg)
     active = resolve_active(cfg)
@@ -2898,18 +3409,18 @@ def op_browser(cfg, payload, out_path=None):
     if st != 200:
         raise CloudDiveError(f"/browser failed: HTTP {st} {data}")
     res_obj = data.get("result", data)
-    if out_path and isinstance(res_obj, dict) and res_obj.get("screenshot"):
-        remote_shot = res_obj["screenshot"]
-        q = urllib.parse.urlencode({"path": remote_shot})
-        req = urllib.request.Request(
-            f"{active['base_url']}/file?{q}",
-            headers={"Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}"},
-        )
-        dst = Path(out_path).expanduser()
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(req, timeout=60) as r:
-            dst.write_bytes(r.read())
-        res_obj["localScreenshot"] = str(dst)
+    if isinstance(res_obj, dict) and res_obj.get("screenshot"):
+        if out_path:
+            res_obj["localScreenshot"] = _download_gateway_screenshot(
+                cfg, active, res_obj["screenshot"], out_path=out_path, kind="browser"
+            )
+        else:
+            try:
+                res_obj["localScreenshot"] = _download_gateway_screenshot(
+                    cfg, active, res_obj["screenshot"], out_path=None, kind="browser"
+                )
+            except Exception as err:
+                res_obj["localScreenshotError"] = str(err)[:200]
     return data
 
 
@@ -3112,18 +3623,18 @@ def op_desktop(cfg, payload, out_path=None):
     if st != 200:
         raise CloudDiveError(f"/desktop failed: HTTP {st} {data}")
     res_obj = data.get("result", data)
-    if out_path and isinstance(res_obj, dict) and res_obj.get("screenshot"):
-        remote_shot = res_obj["screenshot"]
-        q = urllib.parse.urlencode({"path": remote_shot})
-        req = urllib.request.Request(
-            f"{active['base_url']}/file?{q}",
-            headers={"Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}"},
-        )
-        dst = Path(out_path).expanduser()
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(req, timeout=60) as r:
-            dst.write_bytes(r.read())
-        res_obj["localScreenshot"] = str(dst)
+    if isinstance(res_obj, dict) and res_obj.get("screenshot"):
+        if out_path:
+            res_obj["localScreenshot"] = _download_gateway_screenshot(
+                cfg, active, res_obj["screenshot"], out_path=out_path, kind="desktop"
+            )
+        else:
+            try:
+                res_obj["localScreenshot"] = _download_gateway_screenshot(
+                    cfg, active, res_obj["screenshot"], out_path=None, kind="desktop"
+                )
+            except Exception as err:
+                res_obj["localScreenshotError"] = str(err)[:200]
     return data
 
 
@@ -3565,7 +4076,7 @@ MCP_TOOLS = [
                 "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional URL filter for action=cookies op=get."},
                 "screenshot": {"type": "boolean", "description": "Also capture a JPEG screenshot after the action."},
                 "full_page": {"type": "boolean", "description": "Capture full scrollable page when screenshotting."},
-                "out_path": {"type": "string", "description": "Optional local path to auto-download the screenshot."},
+                "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -3606,7 +4117,7 @@ MCP_TOOLS = [
                 "command": {"type": "string", "description": "Shell command for action=launch."},
                 "grid": {"type": "boolean", "description": "Draw a 100px coordinate grid onto the screenshot."},
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
-                "out_path": {"type": "string", "description": "Optional local path to auto-download the screenshot."},
+                "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -4003,6 +4514,7 @@ def handle_mcp_request(cfg, req):
                 backend_override=cfg.get("_backend_override") or None,
                 profile_override=cfg.get("_profile_override") or None,
                 mode_override=cfg.get("_mode_override") or None,
+                project_override=cfg.get("_project_override") or None,
             )
             result = dispatch_mcp_tool(live_cfg, tool_name, tool_args)
             return {
@@ -4127,7 +4639,11 @@ def cmd_up(cfg, args):
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
         print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({'new workspace' if out['startedNew'] else 'reused running workspace'})")
-        print(f"  Mode:       {out.get('botMode', DEFAULT_BOT_MODE)} (profile={out.get('profile', 'default')})")
+        print(
+            f"  Mode:       {out.get('botMode', DEFAULT_BOT_MODE)} "
+            f"(identity={out.get('identity', out.get('profile', 'default'))}, "
+            f"project={out.get('project', DEFAULT_PROJECT)}, profile={out.get('profile', 'default')})"
+        )
         if out.get("autoProvisioned"):
             prov_res = out.get("provisionResult") or {}
             if prov_res.get("secretsMode") == "shared-file":
@@ -4164,8 +4680,9 @@ def cmd_status(cfg, args):
         extra = f" | Stopped: {result['stoppedCount']}" if "stoppedCount" in result else ""
         print(
             f"Backend: {result.get('backend', 'cnb')} | Mode: {result.get('botMode', DEFAULT_BOT_MODE)} "
-            f"| Profile: {result.get('profile', 'default')} | Repo: {result['repo']} "
-            f"| Running workspaces: {result['runningCount']}{extra}"
+            f"| Identity: {result.get('identity', result.get('profile', 'default'))} "
+            f"| Project: {result.get('project', DEFAULT_PROJECT)} | Profile: {result.get('profile', 'default')} "
+            f"| Repo: {result['repo']} | Running workspaces: {result['runningCount']}{extra}"
         )
         for e in result["workspaces"]:
             gs = e.get("gatewayStatus", {})
@@ -4475,9 +4992,30 @@ def cmd_live(cfg, args):
     if not node_bin:
         raise CloudDiveError("Node.js (v22+) is required on PATH to run `clouddive live`.")
 
+    env_port_raw = str(os.environ.get("CLOUDDIVE_LIVE_PORT") or "").strip()
+    if args.port is not None:
+        preferred_port = int(args.port)
+        explicit_port = True
+    elif env_port_raw:
+        try:
+            preferred_port = int(env_port_raw)
+        except ValueError:
+            raise CloudDiveError(f"Invalid CLOUDDIVE_LIVE_PORT '{env_port_raw}'. Expected an integer TCP port.")
+        explicit_port = True
+    else:
+        preferred_port = DEFAULT_LIVE_PORT
+        explicit_port = False
+
+    actual_port = find_free_local_port(preferred_port, explicit=explicit_port)
+    if not explicit_port and actual_port != preferred_port:
+        print(
+            f"Note: default live port {preferred_port} is already in use; switching to free local port {actual_port}.",
+            file=sys.stderr,
+        )
+
     env = {
         **os.environ,
-        "CLOUDDIVE_LIVE_PORT": str(args.port),
+        "CLOUDDIVE_LIVE_PORT": str(actual_port),
         "CLOUDDIVE_GATEWAY_URL": active["base_url"],
         "CLOUDDIVE_API_TOKEN": cfg["CLOUDDIVE_API_TOKEN"],
         "CLOUDDIVE_VIEWER_EMBED_URL": viewer_data["viewerUrl"],
@@ -4511,7 +5049,7 @@ def cmd_live(cfg, args):
             merged = ",".join([p for p in [existing_no_proxy, *extras] if p])
             env["NO_PROXY"] = merged
             env["no_proxy"] = merged
-    local_url = f"http://127.0.0.1:{args.port}"
+    local_url = f"http://127.0.0.1:{actual_port}"
     configured_keys = [
         name for name, k in (
             ("qwen", "DASHSCOPE_API_KEY"),
@@ -4608,10 +5146,13 @@ def cmd_logs(cfg, args):
 
 
 def cmd_profile_status(cfg, args):
-    out = op_profile_status(cfg)
+    include_all = bool(getattr(args, "all", False))
+    out = op_profile_status(cfg, include_all=include_all)
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
+    print(f"Project:         {out['project']}")
+    print(f"Identity:        {out['identity']}")
     print(f"Bot Mode:        {out['botMode']} (source={out['modeSource']}, persisted={out['persistedBotMode']})")
     print(f"Auto-Create:     {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
     if out.get("secretsRepo"):
@@ -4620,15 +5161,56 @@ def cmd_profile_status(cfg, args):
         print(f"Secrets File:    {out['secretsFile']}")
     req_note = f" (requested={out['requestedProfile']})" if out.get("requestedProfile") else ""
     print(f"Active Profile:  {out['profile']}{req_note}")
-    print(f"Active Config:   {out['configDir']}{' [CLOUDDIVE_CONFIG_DIR]' if out.get('explicitConfigDir') else ''}")
+    cfg_tag = " [CLOUDDIVE_CONFIG_DIR]" if out.get("explicitConfigDir") else (" [inherited from root]" if out.get("inheritedFromRoot") else "")
+    print(f"Active Config:   {out['configDir']}{cfg_tag}")
     if out.get("initialized"):
         print(f"Active Target:   backend={out['backend']} repo={out['repo']}")
     else:
         print("Active Target:   (not initialized)")
-    print(f"\nProfiles under {out['homeDir']}:")
-    for p in out["profiles"]:
-        state = f"backend={p['backend']} repo={p['repo']}" if p["initialized"] else "not initialized"
-        print(f"  - {p['name']}: {state} ({p['path']})")
+    if include_all and out.get("projects") is not None:
+        print(f"\nAll projects under {out['homeDir']}:")
+        for proj in out["projects"]:
+            ac_txt = "on" if proj.get("autoCreateRepo") else "off"
+            sf_txt = f", secretsFile={proj['secretsFile']}" if proj.get("secretsFile") else ""
+            print(f"  [{proj['name']}] mode={proj['botMode']} (source={proj['modeSource']}, autoCreate={ac_txt}{sf_txt}) ({proj['path']})")
+            for p in proj["profiles"]:
+                if p["initialized"]:
+                    state = f"backend={p['backend']} repo={p['repo']}"
+                elif p.get("inheritedRepo"):
+                    state = f"inherits root repo={p['inheritedRepo']}"
+                else:
+                    state = "not initialized"
+                print(f"    - {p['identity']}: {state} ({p['path']})")
+    else:
+        print(f"\nProfiles under {out.get('projectHome', out['homeDir'])}:")
+        for p in out["profiles"]:
+            if p["initialized"]:
+                state = f"backend={p['backend']} repo={p['repo']}"
+            elif p.get("inheritedRepo"):
+                state = f"inherits root repo={p['inheritedRepo']}"
+            else:
+                state = "not initialized"
+            print(f"  - {p['name']}: {state} ({p['path']})")
+
+
+def cmd_project_list(cfg, args):
+    out = op_project_list(cfg)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(f"CloudDive projects under {out['homeDir']} ({out['projectCount']} total):")
+    for proj in out["projects"]:
+        ac_txt = "on" if proj.get("autoCreateRepo") else "off"
+        sf_txt = f", secretsFile={proj['secretsFile']}" if proj.get("secretsFile") else ""
+        print(f"  [{proj['name']}] mode={proj['botMode']} (source={proj['modeSource']}, autoCreate={ac_txt}{sf_txt}) ({proj['path']})")
+        for p in proj["profiles"]:
+            if p["initialized"]:
+                state = f"backend={p['backend']} repo={p['repo']}"
+            elif p.get("inheritedRepo"):
+                state = f"inherits root repo={p['inheritedRepo']}"
+            else:
+                state = "not initialized"
+            print(f"    - {p['identity']}: {state} ({p['path']})")
 
 
 def cmd_profile_mode(cfg, args):
@@ -4643,7 +5225,9 @@ def cmd_profile_mode(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
-    print(f"CloudDive bot mode updated: {out['previousMode']} -> {out['botMode']}")
+    proj = out.get("project", DEFAULT_PROJECT)
+    proj_home = out.get("projectHome", out["homeDir"])
+    print(f"CloudDive bot mode updated [project={proj}]: {out['previousMode']} -> {out['botMode']}")
     print(f"  Auto-Create:  {'enabled' if out.get('autoCreateRepo') else 'disabled'}")
     if out.get("secretsRepo"):
         print(f"  Secrets Repo: {out['secretsRepo']}")
@@ -4651,9 +5235,9 @@ def cmd_profile_mode(cfg, args):
         print(f"  Secrets File: {out['secretsFile']}")
     print(f"  Config file:  {out['configFile']}")
     if out["botMode"] == "shared":
-        print("  Routing:      All bots share the default cloud desktop (~/.config/clouddive/).")
+        print(f"  Routing:      All bots in project '{proj}' share {proj_home}/ (inheriting root if uninitialized).")
     else:
-        print("  Routing:      Each bot with --profile / CLOUDDIVE_PROFILE uses ~/.config/clouddive/profiles/<name>/.")
+        print(f"  Routing:      Each bot with --profile / CLOUDDIVE_PROFILE uses {proj_home}/profiles/<name>/.")
 
 
 def cmd_profile_list(cfg, args):
@@ -4661,9 +5245,17 @@ def cmd_profile_list(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
-    print(f"CloudDive profiles (mode={out['botMode']}, autoCreate={out.get('autoCreateRepo', False)}, home={out['homeDir']}):")
+    print(
+        f"CloudDive profiles (project={out.get('project', DEFAULT_PROJECT)}, mode={out['botMode']}, "
+        f"autoCreate={out.get('autoCreateRepo', False)}, home={out.get('projectHome', out['homeDir'])}):"
+    )
     for p in out["profiles"]:
-        state = f"backend={p['backend']} repo={p['repo']}" if p["initialized"] else "not initialized"
+        if p["initialized"]:
+            state = f"backend={p['backend']} repo={p['repo']}"
+        elif p.get("inheritedRepo"):
+            state = f"inherits root repo={p['inheritedRepo']}"
+        else:
+            state = "not initialized"
         print(f"  - {p['name']}: {state} ({p['path']})")
 
 
@@ -4703,7 +5295,11 @@ def cmd_profile_init(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
-    print(f"CloudDive profile '{out['profile']}' saved:")
+    proj = out.get("project", DEFAULT_PROJECT)
+    proj_cmd_prefix = "" if proj == DEFAULT_PROJECT else f"--project {proj} "
+    print(f"CloudDive profile '{out.get('identity', out['profile'])}' saved:")
+    if proj != DEFAULT_PROJECT:
+        print(f"  Project:      {proj}")
     print(f"  Backend:      {out['backend']}")
     print(f"  Repo:         {out['repo']}")
     if "repoCreated" in out:
@@ -4716,17 +5312,17 @@ def cmd_profile_init(cfg, args):
     if out.get("secretsMode"):
         print(f"  Secrets Mode: {out['secretsMode']}")
     if out.get("reusedCnbToken"):
-        print("  CNB Token:    reused from default profile (~/.config/clouddive/secrets.env)")
+        print("  CNB Token:    reused from parent/default profile (~/.config/clouddive/secrets.env)")
     if out.get("reusedGithubToken"):
-        print("  GitHub Token: reused from default profile (~/.config/clouddive/secrets.env)")
+        print("  GitHub Token: reused from parent/default profile (~/.config/clouddive/secrets.env)")
     print(f"  Config file:  {out['configFile']}")
     print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
     if out.get("backend") == "github" and out.get("secretsSynced"):
         print("\nCodespaces Secrets synced automatically via `gh` CLI (CLOUDDIVE_API_TOKEN & CLOUDDIVE_ARCHIVE_KEY).")
-        print(f"Ready to boot: clouddive up --profile {out['profile']}")
+        print(f"Ready to boot: clouddive {proj_cmd_prefix}up --profile {out['profile']}")
     elif out.get("backend") == "cnb" and out.get("secretsMode") == "shared-file" and out.get("secretsSynced"):
         print(f"\nCNB shared wildcard secrets reused ({out.get('secretsFileUrl', '')}); zero web paste needed.")
-        print(f"Ready to boot: clouddive up --profile {out['profile']}")
+        print(f"Ready to boot: clouddive {proj_cmd_prefix}up --profile {out['profile']}")
     elif out.get("githubSecretsSnippet"):
         target_hint = out.get("secretsSettingsUrl") or "GitHub -> Repo Settings -> Secrets and variables -> Codespaces"
         print(f"\nAdd these dedicated secrets at {target_hint}:")
@@ -4752,7 +5348,7 @@ def cmd_profile_delete(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return
-    print(f"Deleted local profile '{out['profile']}' ({out['path']}).")
+    print(f"Deleted local profile '{out.get('identity', out['profile'])}' ({out['path']}).")
     print("Remote repository and encrypted state archives were not modified.")
 
 
@@ -4768,6 +5364,7 @@ def build_parser():
     p.add_argument("--version", action="version", version=f"clouddive {VERSION}")
     p.add_argument("--backend", choices=["cnb", "github"], default=None, help="Cloud backend to use (cnb or github; defaults to config or cnb)")
     p.add_argument("--repo", default=None, help="Override private repository slug (org/repo or owner/repo)")
+    p.add_argument("--project", default=None, help="Service/app project namespace (e.g. orca, cindy, codex; overrides CLOUDDIVE_PROJECT)")
     p.add_argument("--profile", default=None, help="Bot/workspace profile name (overrides CLOUDDIVE_PROFILE)")
     p.add_argument(
         "--mode",
@@ -4778,7 +5375,15 @@ def build_parser():
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    def add_project_arg(subparser):
+        subparser.add_argument(
+            "--project",
+            default=argparse.SUPPRESS,
+            help="Service/app project namespace (e.g. orca, cindy, codex; overrides CLOUDDIVE_PROJECT)",
+        )
+
     def add_profile_args(subparser, *, include_mode=True):
+        add_project_arg(subparser)
         subparser.add_argument(
             "--profile",
             default=argparse.SUPPRESS,
@@ -4813,16 +5418,27 @@ def build_parser():
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
+    p_pj = sub.add_parser("project", help="Inspect multi-service/app project namespaces under ~/.config/clouddive/projects/")
+    add_project_arg(p_pj)
+    pj_sub = p_pj.add_subparsers(dest="project_cmd", required=True)
+    p_pj_ls = pj_sub.add_parser("list", help="List default and all projects under ~/.config/clouddive/projects/* with botMode and profiles")
+    add_project_arg(p_pj_ls)
+    p_pj_ls.add_argument("--json", action="store_true")
+    p_pj_ls.set_defaults(func=cmd_project_list)
+
     p_pr = sub.add_parser("profile", help="Manage multi-bot shared/isolated mode and per-bot isolated profiles")
+    add_project_arg(p_pr)
     pr_sub = p_pr.add_subparsers(dest="profile_cmd", required=True)
 
     p_pr_st = pr_sub.add_parser("status", help="Show active bot mode (shared/isolated), active profile, and initialized profiles")
     add_profile_args(p_pr_st)
+    p_pr_st.add_argument("--all", action="store_true", help="List default and all projects under ~/.config/clouddive/projects/* with their botMode and profiles")
     p_pr_st.add_argument("--json", action="store_true")
     p_pr_st.set_defaults(func=cmd_profile_status)
 
-    p_pr_md = pr_sub.add_parser("mode", help="Switch global multi-bot mode between shared (one desktop) and isolated (per-profile desktops)")
-    p_pr_md.add_argument("target_mode", choices=list(VALID_BOT_MODES), help="Target global bot mode (shared or isolated)")
+    p_pr_md = pr_sub.add_parser("mode", help="Switch multi-bot mode between shared (one desktop) and isolated (per-profile desktops)")
+    add_project_arg(p_pr_md)
+    p_pr_md.add_argument("target_mode", choices=list(VALID_BOT_MODES), help="Target bot mode (shared or isolated)")
     p_pr_md.add_argument(
         "--auto-create",
         dest="auto_create",
@@ -4854,20 +5470,21 @@ def build_parser():
         dest="no_secrets_file",
         action="store_true",
         default=False,
-        help="Clear CLOUDDIVE_SECRETS_FILE from root config.env (revert to per-bot CNB secrets files)",
+        help="Clear CLOUDDIVE_SECRETS_FILE from config.env (revert to per-bot CNB secrets files)",
     )
     p_pr_md.add_argument("--json", action="store_true")
     p_pr_md.set_defaults(func=cmd_profile_mode)
 
-    p_pr_ls = pr_sub.add_parser("list", help="List default and all profiles under ~/.config/clouddive/profiles/")
+    p_pr_ls = pr_sub.add_parser("list", help="List default and all profiles under the active project")
     add_profile_args(p_pr_ls)
     p_pr_ls.add_argument("--json", action="store_true")
     p_pr_ls.set_defaults(func=cmd_profile_list)
 
-    p_pr_in = pr_sub.add_parser("init", help="Initialize an isolated per-bot profile under ~/.config/clouddive/profiles/<name>/")
+    p_pr_in = pr_sub.add_parser("init", help="Initialize an isolated per-bot profile under <project_home>/profiles/<name>/")
+    add_project_arg(p_pr_in)
     p_pr_in.add_argument("name", help="Profile name (e.g. coder, ops, researcher; ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)")
     p_pr_in.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
-    p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile (auto-derived as <owner>/clouddive-<name> with --create-repo)")
+    p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile (auto-derived as <owner>/clouddive-[<project>-]<name> with --create-repo)")
     p_pr_in.add_argument("--create-repo", dest="create_repo", action="store_true", help="Automatically verify/create a remote PRIVATE repo, push bootstrap config (.cnb.yml / .devcontainer/devcontainer.json), and sync GitHub Codespaces secrets via `gh` when available")
     p_pr_in.add_argument("--secrets-repo", dest="secrets_repo", default=None, help="CNB secrets repository slug (e.g. <owner>/secrets; overrides CLOUDDIVE_SECRETS_REPO and default <owner>/secrets)")
     p_pr_in.add_argument("--secrets-file", dest="secrets_file", default=None, help="CNB shared wildcard secrets file (filename like clouddive-bots.yml or full https:// URL; overrides CLOUDDIVE_SECRETS_FILE)")
@@ -4876,8 +5493,8 @@ def build_parser():
     p_pr_in.add_argument("--state-tag", default=None)
     p_pr_in.add_argument("--branch", default=None)
     p_pr_in.add_argument("--api-endpoint", default=None)
-    p_pr_in.add_argument("--cnb-token", default=None, help="Optional CNB token (auto-reuses default profile's CNB_TOKEN if omitted)")
-    p_pr_in.add_argument("--github-token", default=None, help="Optional GitHub token (auto-reuses default profile's GITHUB_TOKEN if omitted)")
+    p_pr_in.add_argument("--cnb-token", default=None, help="Optional CNB token (auto-reuses project/default profile's CNB_TOKEN if omitted)")
+    p_pr_in.add_argument("--github-token", default=None, help="Optional GitHub token (auto-reuses project/default profile's GITHUB_TOKEN if omitted)")
     p_pr_in.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
     p_pr_in.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
     p_pr_in.add_argument("--api-token", default=None)
@@ -4888,7 +5505,8 @@ def build_parser():
     p_pr_in.add_argument("--json", action="store_true")
     p_pr_in.set_defaults(func=cmd_profile_init)
 
-    p_pr_rm = pr_sub.add_parser("delete", help="Delete local profile directory ~/.config/clouddive/profiles/<name>/ (remote repo untouched)")
+    p_pr_rm = pr_sub.add_parser("delete", help="Delete local profile directory <project_home>/profiles/<name>/ (remote repo untouched)")
+    add_project_arg(p_pr_rm)
     p_pr_rm.add_argument("name", help="Profile name to delete locally")
     p_pr_rm.add_argument("--json", action="store_true")
     p_pr_rm.set_defaults(func=cmd_profile_delete)
@@ -4955,7 +5573,7 @@ def build_parser():
     p_br.add_argument("--seconds", type=float, default=None)
     p_br.add_argument("--screenshot", action="store_true")
     p_br.add_argument("--full-page", action="store_true")
-    p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path")
+    p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
     p_br.set_defaults(func=cmd_browser)
 
     p_dt = sub.add_parser("desktop", help="Drive full 1280x800 Linux X11 desktop GUI across any app")
@@ -4981,7 +5599,7 @@ def build_parser():
     p_dt.add_argument("--grid", action="store_true", help="Overlay a 100px coordinate grid onto the screenshot")
     p_dt.add_argument("--submit", action="store_true", help="Press Return after typing")
     p_dt.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
-    p_dt.add_argument("--out", default=None, help="Download resulting screenshot to this local path")
+    p_dt.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
     p_dt.set_defaults(func=cmd_desktop)
 
     p_ov = sub.add_parser("overlay", help="Draw or clear live Skydive annotations on the cloud desktop stream")
@@ -5093,7 +5711,7 @@ def build_parser():
 
     p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom)")
     add_profile_args(p_lv, include_mode=False)
-    p_lv.add_argument("--port", type=int, default=18867)
+    p_lv.add_argument("--port", type=int, default=None, help="Local TCP port (default: 18867; auto-falls back to 18868..18920 if busy when omitted)")
     p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default="auto", help="Realtime provider (default: auto-detect configured key)")
     p_lv.add_argument("--model", default="", help="Override realtime model name (defaults to selected provider's recommended model)")
     p_lv.add_argument("--voice", default="", help="Override preset voice name")
@@ -5171,6 +5789,7 @@ def main():
     args = parser.parse_args()
     repo_override = getattr(args, "repo", None) if args.cmd not in ("init", "profile") else None
     backend_override = getattr(args, "backend", None)
+    project_override = getattr(args, "project", None)
     profile_override = getattr(args, "profile", None)
     mode_override = getattr(args, "bot_mode", None)
     try:
@@ -5179,6 +5798,7 @@ def main():
             backend_override=backend_override,
             profile_override=profile_override,
             mode_override=mode_override,
+            project_override=project_override,
         )
         args.func(cfg, args)
     except CloudDiveError as err:

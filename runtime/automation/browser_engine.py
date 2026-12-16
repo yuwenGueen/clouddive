@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+import secrets
 import time
 from typing import Any, Awaitable, Callable
 
@@ -396,7 +397,11 @@ class BrowserEngine:
 
     async def _capture_screenshot(self, page: Any, *, full_page: bool = False, custom_path: str | None = None) -> str:
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        out_path = Path(custom_path) if custom_path else (self.run_dir / f"shot-browser-{int(time.time() * 1000)}.jpg")
+        out_path = (
+            Path(custom_path)
+            if custom_path
+            else (self.run_dir / f"shot-browser-{int(time.time() * 1000)}-{secrets.token_hex(3)}.jpg")
+        )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         await page.screenshot(path=str(out_path), type="jpeg", quality=82, full_page=bool(full_page))
         return str(out_path)

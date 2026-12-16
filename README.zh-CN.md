@@ -20,46 +20,46 @@
 
 ### 2. 新建 Bot 通用一键复制系统指令（Orca / Cindy / 任意 AI Bot 适用）
 
-在 **Orca、Cindy 或任意 AI Bot 客户端**新建 Bot 时（把下面 `<bot名>` 换成你的 Bot 英文名，如 `coder`、`researcher`、`ops`），直接把整段粘进该 Bot 的 **System Prompt / 系统指令**：
+在 **Orca、Cindy、Claude Code、Codex、OpenClaw 或任意 AI Bot 客户端**新建 Bot 时，把下面 `<服务名>` 替换成所属客户端/服务标识（例如 Orca 里填 `orca`，Cindy 里填 `cindy`，Codex 里填 `codex`），把 `<bot名>` 替换成该 Bot 的英文标识（如 `coder`、`researcher`、`ops`），直接把整段粘进该 Bot 的 **System Prompt / 系统指令**：
 
 ```text
 你可以通过 CloudDive（`clouddive` CLI 与 `clouddive_*` MCP 工具）按需唤醒并操控云端持久化 Linux 桌面与有头 Chrome 浏览器。
 
-1. Bot 身份标识、多 Bot 共用/隔离一键开关与私有仓自动创建：
-   - 执行任意 `clouddive` CLI 命令时请固定带上 `--profile <bot名>`（或环境变量 `CLOUDDIVE_PROFILE=<bot名>`）；若走 MCP，请在配置中使用 `args: ["mcp", "--profile", "<bot名>"]`。
-   - 用户可通过全局开关一键决定所有 Bot 共用一台云桌面（`clouddive profile mode shared`，默认）或各用各的独立云桌面（`clouddive profile mode isolated`，可选加 `--auto-create` 自动建私有仓）。
-   - 在 `isolated` 模式下，如果 `<bot名>` 对应的 profile 尚未初始化，严禁串台回退到默认云主机：
-     * 未开自动建仓时，请直接把报错提示给用户，引导其执行 `clouddive profile init <bot名> --create-repo`（或开启 `clouddive profile mode isolated --auto-create`，或切回 `clouddive profile mode shared`）；
+1. 多服务/多 Bot 二级唯一身份标识（`--project` + `--profile`）、分项目独立开关与自动建私有仓：
+   - 执行任意 `clouddive` CLI 命令时请固定带上 `--project <服务名> --profile <bot名>`（例如 Orca 中用 `--project orca --profile <bot名>`，Cindy 中用 `--project cindy --profile <bot名>`；或设置环境变量 `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`）；若走 MCP，请在配置中使用 `args: ["mcp", "--project", "<服务名>", "--profile", "<bot名>"]`。
+   - 隔离自动建仓会自动生成全局唯一私有仓名 `<组织>/clouddive-orca-<bot名>` / `<组织>/clouddive-cindy-<bot名>`，全部完美匹配同一份 CNB `allow_slugs: ["<组织>/clouddive-*"]` 通配符，并自动继承顶层 `CNB_TOKEN`/`GITHUB_TOKEN` 与 `shared-secrets.env`。
+   - 用户可按项目独立开关共用模式（`clouddive --project <服务名> profile mode shared`）或隔离模式（`clouddive --project <服务名> profile mode isolated`，可选加 `--auto-create`），修改某个服务绝不影响同一台电脑上的其他服务。
+   - 在 `isolated` 模式下，如果 `<服务名>/<bot名>` 对应的 profile 尚未初始化，严禁串台回退到默认云主机：
+     * 未开自动建仓时，请直接把报错提示给用户，引导其执行 `clouddive --project <服务名> profile init <bot名> --create-repo`（或开启 `clouddive --project <服务名> profile mode isolated --auto-create`，或切回 `clouddive --project <服务名> profile mode shared`）；
      * 已开自动建仓且 `up` 返回 `needsSecretsPaste: true`（如 CNB 按 Bot 独立密钥或首次生成通配符 `clouddive-bots.yml`）时，直接把返回的 `secretsFileUrl` 与 YAML 提示给用户，待其粘贴后再重跑 `up`；若已配 CNB 共享通配符密钥（`CLOUDDIVE_SECRETS_FILE`）或 GitHub `gh` 自动同步，`up` 会零点击直接建仓开机。
 2. 一步极速登录交接（按客户端自动选最优打开方式）：
    - 凡是遇到网站登录、扫码、短信验证或图形验证码，必须一步直接调用 `clouddive handoff`（或 MCP 工具 `clouddive_handoff`），不要拆成多轮截大图碎步操作：
-     * 在 **Orca** 中：使用 `--open orca-tab`（即 `clouddive handoff --profile <bot名> --url "<网址>" --message "<简明指引>" --open orca-tab --json`；直接展示画面用 `clouddive viewer --profile <bot名> --orca-tab --split right`）；
-     * 在 **Cindy 及其他客户端**中：使用 `--open window`（即 `clouddive handoff --profile <bot名> --url "<网址>" --message "<简明指引>" --open window --json`），并把返回的可访问 `viewerUrl` 链接发给用户，方便电脑或手机 Safari 直接打开。
-3. 日常桌面与安全规范：
+     * 在 **Orca** 中：使用 `--open orca-tab`（即 `clouddive handoff --project orca --profile <bot名> --url "<网址>" --message "<简明指引>" --open orca-tab --json`；直接展示画面用 `clouddive viewer --project orca --profile <bot名> --orca-tab --split right`）；
+     * 在 **Cindy 及其他客户端**中：使用 `--open window`（即 `clouddive handoff --project cindy --profile <bot名> --url "<网址>" --message "<简明指引>" --open window --json`），并把返回的可访问 `viewerUrl` 链接发给用户，方便电脑或手机 Safari 直接打开。
+3. 日常桌面、并发防冲突与安全规范：
    - 网页操作优先用 `clouddive browser` / `clouddive_browser`，原生 Linux 桌面软件用 `clouddive desktop` / `clouddive_desktop`，重点指引配合 `clouddive overlay`，持久化装软件用 `clouddive install`。
+   - 截图时建议省略 `--out`（自动写入带唯一身份前缀的临时文件并在 `result.localScreenshot` 返回路径），或显式使用唯一前缀路径 `/tmp/clouddive-<服务名>-<bot名>.jpg`，防止多 Bot 并发截图互相覆盖。
    - 交互式任务完成后默认保持云桌面在线（闲置 30 分钟会自动加密存档并销毁），除非用户明确要求 `clouddive down`。
    - 严禁打印、回显或泄露任何平台 Token、存档密钥或大模型 API Key（仅在用户初始化全新 profile 时按需展示待粘贴的配置指引）。
 ```
 
-随时用一条命令在「多 Bot 共用一台」「各 Bot 手动独立」和「新 Bot 自动建私有仓」之间一键热切换（已运行的 MCP 也会在下一次调用时立刻生效，无需重启）：
+随时用一条命令查看全部项目或按服务独立热切换「共用一台」「独立隔离」与「自动建私有仓」（已运行的 MCP 下一次调用即生效，无需重启）：
 
 ```bash
-# 共用模式（默认）：无论各个 Bot 传什么 --profile，统一共用 ~/.config/clouddive/ 默认云桌面
+# 一次列出 default 以及 ~/.config/clouddive/projects/* 下所有项目、各自 botMode 与全部子 profile（绝不输出密钥）
+clouddive project list
+clouddive profile status --all --json
+
+# 分项目独立开关（修改 Cindy 绝不影响 Orca 或顶层默认！）
+clouddive --project orca profile mode shared
+clouddive --project cindy profile mode isolated
+
+# 顶层默认配置与 CNB 零网页通配符共享密钥（各项目未单独覆盖时自动向下继承）
 clouddive profile mode shared
-
-# 隔离模式 + 一键自动建远端私有仓（自动推导 <owner>/clouddive-<bot名>，严禁写入公开仓）
-clouddive profile init <bot名> --create-repo
-clouddive profile mode isolated
-
-# 或开启全局自动建仓开关：之后任意新 Bot 首次 `up --profile <bot名>` 自动建私有仓并初始化
-clouddive profile mode isolated --auto-create
-# CNB 零网页全自动建仓开机（通配符密钥模式）：
-# 在 CNB 密钥仓新建一次 clouddive-bots.yml（allow_slugs: ["<你的组织>/clouddive-*"] 安全排除公开仓 <你的组织>/clouddive），
-# 并在本机 ~/.config/clouddive/shared-secrets.env（0600）写入成对密钥后执行：
 clouddive profile mode isolated --auto-create --secrets-repo <你的组织>/secrets --secrets-file clouddive-bots.yml
 
-# 查看当前模式、自动建仓开关、密钥仓/共享密钥文件与全部已初始化 profile（绝不输出任何 Token/Key）
-clouddive profile status
+# 手动为某个服务下的 Bot 提前建私有仓（自动推导 <owner>/clouddive-cindy-<bot名>，严禁写入公开仓）
+clouddive --project cindy profile init <bot名> --create-repo
 ```
 
 ---
@@ -317,7 +317,7 @@ clouddive live --provider gemini --voice Aoede --window
 clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model "your-model" --window
 ```
 
-本机启动 `http://127.0.0.1:18867` 双栏界面：左侧嵌入 `?embed=1` 云桌面，右侧支持厂商下拉热切换、麦克风采集、文字指令与实时工具日志。
+本机启动 `http://127.0.0.1:18867` 双栏界面（未显式指定 `--port` 且 `18867` 被占用时，自动顺序探测 `18868..18920` 空闲端口并在 stderr 打印实际端口；显式 `--port` 冲突时明确报错）：左侧嵌入 `?embed=1` 云桌面，右侧支持厂商下拉热切换、麦克风采集、文字指令与实时工具日志。
 
 ---
 
@@ -326,14 +326,14 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | 场景 | 命令示例 | 说明 |
 | :--- | :--- | :--- |
 | 初始化（CNB / GitHub） | `clouddive init --repo <org>/<repo> --generate-keys`<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys` | 生成 `0600` 本地配置与强随机密钥；可通过 `--backend` 或 `CLOUDDIVE_BACKEND` 切换双后端 |
-| 多 Bot 共用 / 隔离与自动建仓 | `clouddive profile mode shared\|isolated [--auto-create\|--no-auto-create] [--secrets-repo <owner>/secrets]`<br>`clouddive profile init <bot> --create-repo [--image <url>]`<br>`clouddive profile status\|list\|delete <bot>` | 一键切换多 Bot 共用（`shared`，默认）或独立隔离（`isolated`）；`--create-repo` / `--auto-create` 自动创建远端**私有**仓（严禁写入公开仓）并独立生成网关/存档密钥 |
+| 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `orca/ops` → `clouddive-orca-ops`，`cindy/ops` → `clouddive-cindy-ops`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env` |
 | 开机 / 查看状态 / 关机 | `clouddive up`（GitHub 支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
 | 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |
 | 查看实时画面（含内置 🎙️ 语音） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc` 与 `--embed` 纯画布模式 |
-| 本机独立语音副驾驶 | `clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | API Key 仅留本机 `127.0.0.1`，支持对话中切换厂商 |
+| 本机独立语音副驾驶 | `clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | API Key 仅留本机 `127.0.0.1`，支持对话中切换厂商，端口占用时自动避让 `18868..18920` |
 | 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
-| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | 通过 Playwright/CDP 驱动云端有头 Chrome |
-| 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认"`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹；人类一接管立即 `409` 中断保护 |
+| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | 通过 Playwright/CDP 驱动云端有头 Chrome；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
+| 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认"`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |
 | 屏幕动态标注 | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | 在实时画面叠加高亮框、箭头、步骤条或 AI 光标 |
 | 控制权切换与等待 | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | 手动移交/回收控制权，或长轮询等待人类交还 |
 | 云端命令与文件传输 | `clouddive exec "<bash 命令>"`<br>`clouddive upload <本地> <远端>` / `download <远端> <本地>` | `/exec` 自动剥离全部密钥；`/workspace/.clouddive/local/bin` 自动在 `PATH` 中 |
@@ -385,38 +385,39 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 }
 ```
 
-如果是给多个 Bot 分别配置并希望随时一键切换「共用一台 / 各用各的」，只需给每个 Bot 加上自己的 `--profile` 参数（或 `CLOUDDIVE_PROFILE` 环境变量）：
+如果在同一台电脑上同时为多个服务（Orca、Cindy、Codex、OpenClaw 等）下的多个 Bot 配置，只需同时加上 `--project <服务名>` 和 `--profile <bot名>`（或 `CLOUDDIVE_PROJECT` + `CLOUDDIVE_PROFILE` 环境变量）：
 
 ```json
 {
   "mcpServers": {
     "clouddive": {
       "command": "clouddive",
-      "args": ["mcp", "--profile", "<bot名>"]
+      "args": ["mcp", "--project", "<服务名>", "--profile", "<bot名>"]
     }
   }
 }
 ```
 
-> 也可通过环境变量传入：`"env": { "CLOUDDIVE_PROFILE": "<bot名>" }`。执行 `clouddive profile mode shared` 或 `clouddive profile mode isolated` 后，已启动的 MCP 进程会在下一次工具调用时自动热生效，无需重启。
+> 也可通过环境变量传入：`"env": { "CLOUDDIVE_PROJECT": "<服务名>", "CLOUDDIVE_PROFILE": "<bot名>" }`。执行 `clouddive --project <服务名> profile mode shared|isolated`（或修改顶层模式）后，已启动的 MCP 进程会在下一次工具调用时自动热生效，无需重启。
 
 内置全部 17 个工具：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`、`clouddive_upload`、`clouddive_download`、`clouddive_viewer`、`clouddive_control`、`clouddive_handoff`、`clouddive_wait_control`、`clouddive_install`、`clouddive_packages`、`clouddive_save`、`clouddive_down`、`clouddive_archives`。
 
-### 3. 多 Bot 共用 / 独立隔离一键开关与自动建私有仓
+### 3. 多服务（`--project`）+ 多 Bot（`--profile`）二级隔离与自动建私有仓
 
-| 模式 | 切换命令 | 路由行为 |
+| 范围 / 模式 | 切换命令 | 路由与目录层级 |
 | :--- | :--- | :--- |
-| **`shared`（默认，多 Bot 共用）** | `clouddive profile mode shared` | 无论各个 Bot 是否传了自己的 `--profile <bot名>` / `CLOUDDIVE_PROFILE=<bot名>`，统一路由到共享默认配置目录 `~/.config/clouddive/`（所有 Bot 共用同一台云桌面）。 |
-| **`isolated`（各 Bot 各用各的）** | `clouddive profile mode isolated` | 带 `--profile <bot名>` / `CLOUDDIVE_PROFILE=<bot名>` 的 Bot 自动路由到 `~/.config/clouddive/profiles/<bot名>/`；若该 profile 尚未初始化，直接报错并引导初始化，**绝不静默串台到默认云主机**。你在本机终端直接敲命令（不传 `--profile`）仍走默认目录（`profile: "default"`）。 |
-| **`isolated` + `--auto-create`（自动建私有仓）** | `clouddive profile mode isolated --auto-create [--secrets-file clouddive-bots.yml]` | 在根 `~/.config/clouddive/config.env` 持久化 `CLOUDDIVE_AUTO_CREATE_REPO=true`（及可选 `CLOUDDIVE_SECRETS_FILE`）。当 CLI `clouddive up` 或 MCP `clouddive_up` 遇到未初始化的隔离 profile 时自动创建远端私有仓并初始化本机 profile；GitHub 自动注密或 CNB 共享通配符密钥模式下直接零点击无缝开机。随时可用 `--no-auto-create` / `--no-secrets-file` 关闭。 |
+| **顶层默认命名空间（不传 `--project`）** | `clouddive profile mode shared\|isolated` | 100% 向后兼容：共用路由到 `~/.config/clouddive/`，隔离路由到 `~/.config/clouddive/profiles/<bot>/`（自动推导 `<owner>/clouddive-<bot>`）。 |
+| **分项目 `shared`（项目内共用）** | `clouddive --project orca profile mode shared` | 该项目下所有 Bot 路由到 `~/.config/clouddive/projects/orca/`（若未给该项目单独 `init` 专属仓，自动向下继承 `~/.config/clouddive/` 默认桌面）；修改 `orca` 开关绝不影响 `cindy` 或顶层！ |
+| **分项目 `isolated`（项目内各 Bot 独立）** | `clouddive --project cindy profile mode isolated [--auto-create]` | `--project cindy --profile <bot>` 路由到 `~/.config/clouddive/projects/cindy/profiles/<bot>/`，自动推导全局唯一私有仓 `<owner>/clouddive-cindy-<bot>`（若未传 profile 则 `<owner>/clouddive-<project>`）。未单独覆盖时自动继承顶层 `CLOUDDIVE_AUTO_CREATE_REPO`、`CLOUDDIVE_SECRETS_REPO`、`CLOUDDIVE_SECRETS_FILE`、`CNB_TOKEN`/`GITHUB_TOKEN` 与 `shared-secrets.env`，开箱零点击建仓！ |
+| **跨项目总览** | `clouddive project list [--json]`<br>`clouddive profile status --all [--json]` | 一次列出 `default` 与 `~/.config/clouddive/projects/*` 下所有项目、各自 `botMode` 与全部子 profile（严禁输出任何密钥）。 |
 
 **自动建私有运行仓能力（`--create-repo` 与 `CLOUDDIVE_AUTO_CREATE_REPO`）及双后端差异**：
-- **默认仓名推导与硬安全红线**：执行 `clouddive profile init <bot名> --create-repo` 时，若省略 `--repo`，会自动从根配置 `CLOUDDIVE_REPO` 提取 `<owner>` 推导为 `<owner>/clouddive-<小写slug>`（支持 `--image` 自定义镜像、`--secrets-repo` 覆盖 CNB 密钥仓（优先级 `--secrets-repo` > `CLOUDDIVE_SECRETS_REPO` 环境变量 > 根 `config.env` > 默认 `<owner>/secrets`）、以及 `--secrets-file` 指定 CNB 共享通配符密钥文件（优先级 `--secrets-file` > `CLOUDDIVE_SECRETS_FILE` 环境变量 > 根 `config.env` > 空））。**写入或推送任何文件前必先校验目标仓可见性**：如果目标仓已存在且非私有（CNB `visibility_level != Private` 或 GitHub `private !== true`），**立即抛 `SECURITY REFUSAL` 拒绝执行**，绝不向公开仓写入任何个人云桌面配置！
-- **GitHub Codespaces（`--backend github`）—— 100% 端到端全自动**：通过 `POST /user/repos`（个人）或 `POST /orgs/<owner>/repos`（组织）创建私有仓，幂等写入 `.devcontainer/devcontainer.json`，写入 `0600` 本机 profile（复用 `GITHUB_TOKEN`/`gh auth token` 并独立生成新密钥），并通过 `gh secret set ... --app codespaces` 走 **stdin 管道**（绝不经命令行参数）自动注入 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY`。开启 `--auto-create` 且 `secretsSynced` 成功时，首次 `clouddive up` 即可零手工干预直接开机！（若 `gh` 不可用或权限不足，则优雅标记 `secretsSynced: false` 并保留手动配置指引。）
+- **唯一仓名推导与硬安全红线**：执行 `clouddive [--project <服务名>] profile init <bot名> --create-repo` 时，省略 `--repo` 会从项目或顶层 `CLOUDDIVE_REPO` 提取 `<owner>`，自动推导为 `<owner>/clouddive-<小写slug>`（未指定项目）或 `<owner>/clouddive-<服务名>-<小写slug>`（指定项目，如 `clouddive-orca-<bot>`、`clouddive-cindy-<bot>`，天然不重名且全部命中 CNB `allow_slugs: ["<owner>/clouddive-*"]`）。**写入或推送任何文件前必先校验目标仓可见性**：如果目标仓已存在且非私有（CNB `visibility_level != Private` 或 GitHub `private !== true`），**立即抛 `SECURITY REFUSAL` 拒绝执行**，绝不向公开仓写入任何个人云桌面配置！
+- **GitHub Codespaces（`--backend github`）—— 100% 端到端全自动**：通过 `POST /user/repos`（个人）或 `POST /orgs/<owner>/repos`（组织）创建私有仓，幂等写入 `.devcontainer/devcontainer.json`，写入 `0600` 本机 profile（自动继承项目/顶层 `GITHUB_TOKEN`/`gh auth token` 并独立生成新密钥），并通过 `gh secret set ... --app codespaces` 走 **stdin 管道**自动注入 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY`。开启 `--auto-create` 且 `secretsSynced` 成功时，首次 `clouddive up` 即可零手工干预直接开机。
 - **CNB（`--backend cnb`）—— 支持共享通配符密钥（100% 零网页全自动）或按 Bot 独立密钥**：
-  - **零网页全自动通配符模式（`--secrets-file` / `CLOUDDIVE_SECRETS_FILE`）**：在 CNB 密钥仓（如 `https://cnb.cool/<org>/secrets/-/blob/main/clouddive-bots.yml`）一次性创建共享密钥文件并写入 `allow_slugs: ["<org>/clouddive-*"]`（带短横线 `-` 天然**安全排除** `<org>/clouddive` 公开仓！），将成对 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY` 存于本机 `~/.config/clouddive/shared-secrets.env`（`0600`），并执行 `clouddive profile mode isolated --auto-create --secrets-repo <org>/secrets --secrets-file clouddive-bots.yml`。此后任意新 Bot 建仓时 `.cnb.yml` 自动引用该共享密钥文件、本机复用成对密钥写入 `profiles/<bot>/secrets.env`（`secretsMode: "shared-file"`、`needsSecretsPaste: false`、`secretsSynced: true`），CLI `clouddive up` 与 MCP `clouddive_up` **100% 零网页点击、自动建私有仓并直接开机**！（若本机尚无 `shared-secrets.env`，首次会自动生成并保存到 `shared-secrets.env` (`0600`)，返回一次性 `allow_slugs: ["<org>/clouddive-*"]` 粘贴指引。）
-  - **按 Bot 独立密钥模式（未配置 `CLOUDDIVE_SECRETS_FILE` 时的默认行为）**：通过 `POST /<owner>/-/repos` 创建私有仓，借助用完立即 `finally` 删除的 `0700` 临时 `GIT_ASKPASS` 脚本（`CNB_TOKEN` 绝不出现在命令参数、URL 或日志中）幂等推送 `.cnb.yml`（指向 `https://cnb.cool/<secrets-repo>/-/blob/main/clouddive-<slug>.yml`），写入 `0600` 本机 profile 与独立密钥，并返回 `secretsFileUrl` 与 3 行 YAML，粘贴后再执行 `clouddive up --profile <bot名>` 即可开机。
-- **优先级与向后兼容**：显式传入 `CLOUDDIVE_CONFIG_DIR` 环境变量始终最高优先（与现有 `~/.config/clouddive-gh` 等独立配置目录写法 100% 兼容）；其余按 `--mode` > `CLOUDDIVE_BOT_MODE` > 根 `~/.config/clouddive/config.env` > 默认 `shared` 解析。`clouddive profile status --json` 同步输出 `autoCreateRepo`、`secretsRepo` 与 `secretsFile`（仅文件名/URL，严禁输出密钥值），`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均附带 `"botMode"` 与 `"profile"` 字段。
+  - **零网页全自动通配符模式（`--secrets-file` / `CLOUDDIVE_SECRETS_FILE`）**：在 CNB 密钥仓（如 `https://cnb.cool/<org>/secrets/-/blob/main/clouddive-bots.yml`）一次性创建共享密钥文件并写入 `allow_slugs: ["<org>/clouddive-*"]`（带短横线 `-` 天然**安全排除** `<org>/clouddive` 公开仓，同时通吃所有 `<org>/clouddive-<服务名>-<bot名>` 私有仓！），将成对密钥存于本机 `~/.config/clouddive/shared-secrets.env`（`0600`）并开启 `--auto-create --secrets-file clouddive-bots.yml`。此后任意新项目/新 Bot 自动继承顶层 Token 与 `shared-secrets.env`（`secretsMode: "shared-file"`、`needsSecretsPaste: false`、`secretsSynced: true`），CLI `clouddive up` 与 MCP `clouddive_up` **100% 零网页点击、自动建私有仓并直接开机**！
+  - **按 Bot 独立密钥模式（未配置 `CLOUDDIVE_SECRETS_FILE` 时的默认行为）**：通过 `POST /<owner>/-/repos` 创建私有仓，借助用完立即 `finally` 删除的 `0700` 临时 `GIT_ASKPASS` 脚本幂等推送 `.cnb.yml`（指向 `https://cnb.cool/<secrets-repo>/-/blob/main/clouddive-[<project>-]<slug>.yml`），返回 `secretsFileUrl` 与 3 行 YAML，粘贴后再执行 `clouddive [--project <服务名>] up --profile <bot名>` 即可开机。
+- **优先级与向后兼容**：显式传入 `CLOUDDIVE_CONFIG_DIR` 环境变量始终最高优先（100% 向后兼容）；其余按 `--mode` > `CLOUDDIVE_BOT_MODE` > `<project_home>/config.env` > `~/.config/clouddive/config.env` > 默认 `shared` 解析。`clouddive profile status --json`、`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 同步返回 `"project"`、`"profile"`、`"identity"`（如 `"cindy/ops"` 或 `"default"`）与 `"botMode"`。
 
 ### 4. Orca 深度集成（内嵌分屏页、新建 Bot 模板与右侧栏插件）
 
