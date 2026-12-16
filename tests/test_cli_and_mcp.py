@@ -2816,6 +2816,295 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_unconfigured_up_status_and_missing_cnb_token_guidance(self):
+        home_dir = Path(self.tmp.name) / "clouddive-home-unconfigured"
+        env = self._isolated_home_env(home_dir)
+
+        # 1. Unconfigured `up` and `status` must show dual-backend options & direct token creation links
+        for subcmd in ("up", "status"):
+            proc = subprocess.run(
+                [sys.executable, str(CLI_PATH), subcmd],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            err = proc.stderr
+            self.assertIn("CLOUDDIVE_REPO", err)
+            self.assertIn("clouddive init --backend cnb --repo <org>/<private-repo> --generate-keys", err)
+            self.assertIn("https://cnb.cool/profile/token", err)
+            self.assertIn("gh auth login -s codespace,repo", err)
+            self.assertIn("gh auth refresh -s codespace", err)
+            self.assertIn("clouddive init --backend github --repo <user>/<private-repo> --generate-keys", err)
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", err)
+
+        # 2. Configured CNB repo but missing CNB_TOKEN -> must include CNB token URL + minimum scopes + group-resource:rw
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (home_dir / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/my-desk\n",
+            encoding="utf-8",
+        )
+        (home_dir / "secrets.env").write_text(
+            "CLOUDDIVE_API_TOKEN=api_only_tok_0000\n",
+            encoding="utf-8",
+        )
+        os.chmod(home_dir / "secrets.env", 0o600)
+
+        p_missing_cnb = subprocess.run(
+            [sys.executable, str(CLI_PATH), "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(p_missing_cnb.returncode, 0)
+        err_cnb = p_missing_cnb.stderr
+        self.assertIn("CNB_TOKEN", err_cnb)
+        self.assertIn("https://cnb.cool/profile/token", err_cnb)
+        for scope in (
+            "repo-code:rw",
+            "repo-contents:rw",
+            "repo-cnb-trigger:rw",
+            "repo-cnb-detail:r",
+            "repo-cnb-history:r",
+            "group-resource:rw",
+        ):
+            self.assertIn(scope, err_cnb)
+
+    def test_interactive_init_wizard_cnb_and_github_with_mock_verify(self):
+        cnb_calls = []
+
+        class MockCnbUserHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                cnb_calls.append((self.path, auth))
+                if self.path == "/user":
+                    if auth == "Bearer cnb_valid_tok_secret_999":
+                        raw = json.dumps({"username": "demo-user", "nickname": "Demo User"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    raw = json.dumps({"errmsg": "invalid personal access token"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv, mock_cnb_base = self._start_mock_gateway(MockCnbUserHandler)
+        try:
+            # 1. Interactive init selecting `1` (CNB), pasting invalid token then retrying with valid token
+            home_cnb = Path(self.tmp.name) / "clouddive-home-init-cnb"
+            env_cnb = self._isolated_home_env(home_cnb, CLOUDDIVE_API_ENDPOINT=mock_cnb_base)
+            stdin_cnb = "1\ndemo-org/my-cnb-desk\ncnb_bad_tok_secret_111\ncnb_valid_tok_secret_999\n\n\n"
+            proc_cnb = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init"],
+                input=stdin_cnb,
+                env=env_cnb,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            combined_cnb = proc_cnb.stdout + proc_cnb.stderr
+            self.assertIn("Select cloud backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo)] [cnb]:", combined_cnb)
+            self.assertIn("https://cnb.cool/profile/token", combined_cnb)
+            self.assertIn("repo-code:rw", combined_cnb)
+            self.assertIn("group-resource:rw", combined_cnb)
+            self.assertIn("WARNING", combined_cnb)
+            self.assertIn("demo-user", combined_cnb)
+            self.assertIn("clouddive profile mode isolated --auto-create", combined_cnb)
+            self.assertIn("clouddive doctor", combined_cnb)
+            # Zero secret leakage for both rejected and accepted CNB tokens
+            self.assertNotIn("cnb_bad_tok_secret_111", combined_cnb)
+            self.assertNotIn("cnb_valid_tok_secret_999", combined_cnb)
+
+            loaded_cnb = self.cli.load_config(env=env_cnb)
+            self.assertEqual(loaded_cnb["CLOUDDIVE_BACKEND"], "cnb")
+            self.assertEqual(loaded_cnb["CLOUDDIVE_REPO"], "demo-org/my-cnb-desk")
+            self.assertEqual(loaded_cnb["CNB_TOKEN"], "cnb_valid_tok_secret_999")
+            self.assertGreaterEqual(len(loaded_cnb["CLOUDDIVE_API_TOKEN"]), 64)
+            self.assertEqual(stat.S_IMODE((home_cnb / "secrets.env").stat().st_mode), 0o600)
+
+            # 2. Interactive init selecting `cnb` with --skip-verify makes zero HTTP calls
+            calls_before = len(cnb_calls)
+            home_skip = Path(self.tmp.name) / "clouddive-home-init-skip"
+            env_skip = self._isolated_home_env(home_skip, CLOUDDIVE_API_ENDPOINT=mock_cnb_base)
+            proc_skip = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init", "--skip-verify"],
+                input="cnb\ndemo-org/my-skip-desk\ncnb_skip_tok_secret_222\n\n\n",
+                env=env_skip,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(len(cnb_calls), calls_before)
+            self.assertNotIn("cnb_skip_tok_secret_222", proc_skip.stdout + proc_skip.stderr)
+            loaded_skip = self.cli.load_config(env=env_skip)
+            self.assertEqual(loaded_skip["CLOUDDIVE_BACKEND"], "cnb")
+            self.assertEqual(loaded_skip["CLOUDDIVE_REPO"], "demo-org/my-skip-desk")
+            self.assertEqual(loaded_skip["CNB_TOKEN"], "cnb_skip_tok_secret_222")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_doctor_unconfigured_cnb_valid_invalid_permissions_and_zero_leak(self):
+        cnb_mode = {"valid_token": "cnb_doctor_valid_secret_777"}
+
+        class MockCnbDoctorHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == "/user":
+                    if self.headers.get("Authorization") == f"Bearer {cnb_mode['valid_token']}":
+                        raw = json.dumps({"username": "doctor-alice"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    raw = json.dumps({"errmsg": "token expired or invalid"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv, mock_cnb_base = self._start_mock_gateway(MockCnbDoctorHandler)
+        try:
+            # 1. Unconfigured doctor --json
+            home_empty = Path(self.tmp.name) / "clouddive-home-doc-empty"
+            env_empty = self._isolated_home_env(home_empty)
+            p_empty = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_empty,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_empty.returncode, 0)
+            d_empty = json.loads(p_empty.stdout)
+            self.assertFalse(d_empty["ok"])
+            self.assertFalse(d_empty["initialized"])
+            cfg_chk = next(c for c in d_empty["checks"] if c["id"] == "config")
+            self.assertEqual(cfg_chk["status"], "fail")
+            self.assertIn("https://cnb.cool/profile/token", cfg_chk["fix"])
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", cfg_chk["fix"])
+            self.assertIn("python3", d_empty["dependencies"])
+            self.assertTrue(d_empty["dependencies"]["python3"]["present"])
+
+            # 2. Valid CNB token + 0600 secrets.env -> ok=True, zero secret leak
+            home_ok = Path(self.tmp.name) / "clouddive-home-doc-cnb-ok"
+            home_ok.mkdir(parents=True, exist_ok=True)
+            api_secret = "api_doctor_secret_value_88888888"
+            arc_secret = "arc_doctor_secret_value_99999999"
+            (home_ok / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/doc-desk\nCLOUDDIVE_API_ENDPOINT={mock_cnb_base}\n",
+                encoding="utf-8",
+            )
+            (home_ok / "secrets.env").write_text(
+                f"CNB_TOKEN={cnb_mode['valid_token']}\nCLOUDDIVE_API_TOKEN={api_secret}\nCLOUDDIVE_ARCHIVE_KEY={arc_secret}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_ok / "secrets.env", 0o600)
+            env_ok = self._isolated_home_env(home_ok)
+
+            p_ok = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_ok,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            d_ok = json.loads(p_ok.stdout)
+            self.assertTrue(d_ok["ok"])
+            self.assertTrue(d_ok["initialized"])
+            self.assertEqual(d_ok["backend"], "cnb")
+            tok_chk = next(c for c in d_ok["checks"] if c["id"] == "platform_token")
+            self.assertEqual(tok_chk["status"], "pass")
+            self.assertTrue(tok_chk["verified"])
+            self.assertEqual(tok_chk["user"], "doctor-alice")
+            perm_chk = next(c for c in d_ok["checks"] if c["id"] == "secrets_permissions")
+            self.assertEqual(perm_chk["status"], "pass")
+            self.assertTrue(perm_chk["is0600"])
+            for secret in (cnb_mode["valid_token"], api_secret, arc_secret):
+                self.assertNotIn(secret, p_ok.stdout)
+                self.assertNotIn(secret, p_ok.stderr)
+
+            # 3. Loose permissions (0644) -> secrets_permissions warns with `chmod 600`
+            os.chmod(home_ok / "secrets.env", 0o644)
+            p_perm = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_ok,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            d_perm = json.loads(p_perm.stdout)
+            perm_warn = next(c for c in d_perm["checks"] if c["id"] == "secrets_permissions")
+            self.assertEqual(perm_warn["status"], "warn")
+            self.assertFalse(perm_warn["is0600"])
+            self.assertIn("chmod 600", perm_warn["fix"])
+            os.chmod(home_ok / "secrets.env", 0o600)
+
+            # 4. Invalid CNB token -> ok=False, suggests CNB token creation URL + scopes, zero leak
+            bad_cnb_tok = "cnb_doctor_bad_secret_55555"
+            (home_ok / "secrets.env").write_text(
+                f"CNB_TOKEN={bad_cnb_tok}\nCLOUDDIVE_API_TOKEN={api_secret}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_ok / "secrets.env", 0o600)
+            for extra_args in (["--json"], []):
+                p_bad = subprocess.run(
+                    [sys.executable, str(CLI_PATH), "doctor", *extra_args],
+                    env=env_ok,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(p_bad.returncode, 0)
+                combined_bad = p_bad.stdout + p_bad.stderr
+                self.assertNotIn(bad_cnb_tok, combined_bad)
+                self.assertNotIn(api_secret, combined_bad)
+                self.assertIn("https://cnb.cool/profile/token", combined_bad)
+                if "--json" in extra_args:
+                    d_bad = json.loads(p_bad.stdout)
+                    self.assertFalse(d_bad["ok"])
+                    bad_chk = next(c for c in d_bad["checks"] if c["id"] == "platform_token")
+                    self.assertEqual(bad_chk["status"], "fail")
+                    self.assertEqual(bad_chk["httpStatus"], 401)
+
+            # 5. --project / --profile / --mode isolated uninitialized check on doctor
+            p_iso = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--project", "app-alpha", "--profile", "bot-one", "--mode", "isolated", "--json"],
+                env=env_ok,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_iso.returncode, 0)
+            d_iso = json.loads(p_iso.stdout)
+            self.assertFalse(d_iso["ok"])
+            self.assertEqual(d_iso["project"], "app-alpha")
+            self.assertEqual(d_iso["profile"], "bot-one")
+            self.assertEqual(d_iso["identity"], "app-alpha/bot-one")
+            self.assertEqual(d_iso["botMode"], "isolated")
+            iso_cfg_chk = next(c for c in d_iso["checks"] if c["id"] == "config")
+            self.assertEqual(iso_cfg_chk["status"], "fail")
+            self.assertIn("--project app-alpha profile init bot-one --create-repo", iso_cfg_chk["fix"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

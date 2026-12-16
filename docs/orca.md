@@ -100,7 +100,7 @@ clouddive handoff \
 ### 1）一句话让任意 AI Agent 自动安装并接入 CloudDive（直接复制发送）
 
 ```text
-请帮我安装并接入 CloudDive（仓库：https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：先克隆到本地，把 cli/clouddive 软链到 ~/.local/bin/clouddive，把 skills/clouddive/SKILL.md 安装到 ~/.agents/skills/clouddive/SKILL.md，校验并安装 plugins/orca-clouddive 插件（或在当前客户端配置 `clouddive mcp`），然后引导我用 `clouddive init --generate-keys` 初始化私有 CNB / GitHub Codespaces 运行仓，并运行 `clouddive profile status` 确认状态。
+请帮我安装并接入 CloudDive（仓库：https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：先克隆到本地，把 cli/clouddive 软链到 ~/.local/bin/clouddive，把 skills/clouddive/SKILL.md 安装到 ~/.agents/skills/clouddive/SKILL.md，校验并安装 plugins/orca-clouddive 插件（或在当前客户端配置 `clouddive mcp`），然后先询问我选择 CNB（国内免费）还是 GitHub Codespaces（海外免费 60h/月），给出对应平台的一键创 Token 链接与权限清单并引导我运行 `clouddive init --generate-keys`，最后跑 `clouddive doctor` 与 `clouddive profile status` 确认状态。
 ```
 
 ### 2）通用新建 Bot 一键复制系统指令（Orca / Cindy / 任意 AI Bot 适用）
@@ -165,6 +165,17 @@ clouddive handoff \
 ### 4）多项目总览、分项目独立切换、自动建私有仓与全套管理命令
 
 ```bash
+# 只读一键体检（校验配置、Token 只读验活、GitHub X-OAuth-Scopes、secrets.env 0600 权限与本机依赖，绝不打印密钥）
+clouddive doctor
+clouddive --project orca doctor --json
+
+# 新手交互式 3 步初始化向导（选 CNB 国内免费 / GitHub Codespaces 海外免费 -> 直给 Token 链接或自动探测 gh + 只读验活 -> 生成密钥）
+#   CNB Token 创建页：https://cnb.cool/profile/token
+#     最小权限：repo-code:rw, repo-contents:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r（自动建私仓加勾 group-resource:rw）
+#   GitHub 授权：gh auth login -s codespace,repo（或 gh auth refresh -s codespace）
+#     无 gh 预勾权限 PAT 链接：https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive
+clouddive init
+
 # 一次查看 default 与 ~/.config/clouddive/projects/* 下所有项目、各自 botMode 与全部子 profile（严禁打印密钥）
 clouddive project list
 clouddive profile status --all --json

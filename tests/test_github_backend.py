@@ -1084,6 +1084,224 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
             gh_srv.shutdown()
             gh_srv.server_close()
 
+    def test_missing_github_token_interactive_init_and_doctor_scopes(self):
+        gh_state = {
+            "scopes_by_token": {
+                "gho_full_scope_secret_111": "repo, codespace, read:org",
+                "gho_no_codespace_secret_222": "repo, read:org",
+                "ghp_pasted_full_secret_333": "codespace, repo",
+            }
+        }
+
+        class MockGitHubUserScopeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == "/user":
+                    auth = self.headers.get("Authorization", "")
+                    tok = auth[7:].strip() if auth.startswith("Bearer ") else ""
+                    if tok in gh_state["scopes_by_token"]:
+                        raw = json.dumps({"login": "alicedev"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("X-OAuth-Scopes", gh_state["scopes_by_token"][tok])
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    raw = json.dumps({"message": "Bad credentials"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path.endswith("/codespaces"):
+                    raw = json.dumps({"message": "Resource not accessible by personal access token"}).encode("utf-8")
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        def clean_env(home_dir, **extra):
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("CLOUDDIVE_") and k not in ("CNB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
+            }
+            env["CLOUDDIVE_HOME"] = str(home_dir)
+            env["CLOUDDIVE_DISABLE_GIT_CREDENTIAL"] = "1"
+            env["CLOUDDIVE_DISABLE_GH_CLI"] = "1"
+            env.update(extra)
+            return env
+
+        gh_srv, gh_base = start_mock_server(MockGitHubUserScopeHandler)
+        try:
+            # 1. Missing GITHUB_TOKEN on status/up -> includes gh login/refresh + pre-scoped PAT URL
+            home_missing = Path(self.tmp.name) / "gh-home-missing"
+            home_missing.mkdir(parents=True, exist_ok=True)
+            (home_missing / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=github\nCLOUDDIVE_REPO=alicedev/my-gh-desk\nCLOUDDIVE_GITHUB_API_ENDPOINT={gh_base}\n",
+                encoding="utf-8",
+            )
+            (home_missing / "secrets.env").write_text("CLOUDDIVE_API_TOKEN=api_gh_only_000\n", encoding="utf-8")
+            os.chmod(home_missing / "secrets.env", 0o600)
+
+            p_miss = subprocess.run(
+                [sys.executable, str(CLI_PATH), "status"],
+                env=clean_env(home_missing),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_miss.returncode, 0)
+            self.assertIn("gh auth login -s codespace,repo", p_miss.stderr)
+            self.assertIn("gh auth refresh -s codespace", p_miss.stderr)
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", p_miss.stderr)
+
+            # 1b. GitHub 403 missing codespace scope on API call also includes both gh & pre-scoped PAT URL
+            p_403 = subprocess.run(
+                [sys.executable, str(CLI_PATH), "status"],
+                env=clean_env(home_missing, GITHUB_TOKEN="gho_no_codespace_secret_222"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_403.returncode, 0)
+            self.assertIn("gh auth refresh -s codespace", p_403.stderr)
+            self.assertIn("gh auth login -s codespace,repo", p_403.stderr)
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", p_403.stderr)
+
+            # 2. Interactive init choosing `2` (GitHub) without gh CLI -> prints both auth paths, verifies pasted PAT, zero leak
+            home_init2 = Path(self.tmp.name) / "gh-home-init-2"
+            env_init2 = clean_env(home_init2, CLOUDDIVE_GITHUB_API_ENDPOINT=gh_base)
+            p_init2 = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init"],
+                input="2\nalicedev/my-gh-desk\nghp_pasted_full_secret_333\n\n\n",
+                env=env_init2,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            combined2 = p_init2.stdout + p_init2.stderr
+            self.assertIn("Select cloud backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo)] [cnb]:", combined2)
+            self.assertIn("gh auth login -s codespace,repo", combined2)
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", combined2)
+            self.assertIn("alicedev", combined2)
+            self.assertIn("clouddive profile mode isolated --auto-create", combined2)
+            self.assertNotIn("ghp_pasted_full_secret_333", combined2)
+
+            loaded2 = self.cli.load_config(env=env_init2)
+            self.assertEqual(loaded2["CLOUDDIVE_BACKEND"], "github")
+            self.assertEqual(loaded2["CLOUDDIVE_REPO"], "alicedev/my-gh-desk")
+            self.assertEqual(loaded2["GITHUB_TOKEN"], "ghp_pasted_full_secret_333")
+            self.assertGreaterEqual(len(loaded2["CLOUDDIVE_API_TOKEN"]), 64)
+            self.assertEqual(stat.S_IMODE((home_init2 / "secrets.env").stat().st_mode), 0o600)
+
+            # 3. Interactive init choosing `github` with fake `gh` CLI missing `codespace` scope -> auto-reuses & warns `gh auth refresh -s codespace`
+            fake_bin = Path(self.tmp.name) / "fake-gh-bin"
+            fake_bin.mkdir(parents=True, exist_ok=True)
+            fake_gh = fake_bin / "gh"
+            fake_gh.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then\n"
+                "  echo \"gho_no_codespace_secret_222\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_gh, 0o755)
+
+            home_init_gh = Path(self.tmp.name) / "gh-home-init-cli"
+            env_init_gh = clean_env(
+                home_init_gh,
+                CLOUDDIVE_GITHUB_API_ENDPOINT=gh_base,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+            )
+            env_init_gh.pop("CLOUDDIVE_DISABLE_GH_CLI", None)
+            p_init_gh = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init"],
+                input="github\nalicedev/gh-cli-desk\n\n\n\n",
+                env=env_init_gh,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            combined_gh = p_init_gh.stdout + p_init_gh.stderr
+            self.assertIn("Auto-detected GitHub token", combined_gh)
+            self.assertIn("missing required scope(s): codespace", combined_gh)
+            self.assertIn("gh auth refresh -s codespace", combined_gh)
+            self.assertNotIn("gho_no_codespace_secret_222", combined_gh)
+
+            # 4. `clouddive doctor --json` for GitHub token WITH `codespace` + `repo` scopes -> ok=True, zero leak
+            home_doc = Path(self.tmp.name) / "gh-home-doctor"
+            home_doc.mkdir(parents=True, exist_ok=True)
+            api_secret = "api_gh_doctor_secret_444444"
+            (home_doc / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=github\nCLOUDDIVE_REPO=alicedev/doc-gh-desk\nCLOUDDIVE_GITHUB_API_ENDPOINT={gh_base}\n",
+                encoding="utf-8",
+            )
+            (home_doc / "secrets.env").write_text(
+                f"GITHUB_TOKEN=gho_full_scope_secret_111\nCLOUDDIVE_API_TOKEN={api_secret}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_doc / "secrets.env", 0o600)
+            env_doc = clean_env(home_doc)
+
+            p_doc_ok = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_doc,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            d_ok = json.loads(p_doc_ok.stdout)
+            self.assertTrue(d_ok["ok"])
+            self.assertEqual(d_ok["backend"], "github")
+            tok_ok = next(c for c in d_ok["checks"] if c["id"] == "platform_token")
+            self.assertEqual(tok_ok["status"], "pass")
+            self.assertTrue(tok_ok["verified"])
+            self.assertTrue(tok_ok["hasCodespaceScope"])
+            self.assertTrue(tok_ok["hasRepoScope"])
+            self.assertEqual(tok_ok["missingScopes"], [])
+            self.assertEqual(tok_ok["user"], "alicedev")
+            self.assertNotIn("gho_full_scope_secret_111", p_doc_ok.stdout + p_doc_ok.stderr)
+            self.assertNotIn(api_secret, p_doc_ok.stdout + p_doc_ok.stderr)
+
+            # 5. `clouddive doctor --json` for GitHub token MISSING `codespace` scope -> ok=False, exact fix, zero leak
+            (home_doc / "secrets.env").write_text(
+                f"GITHUB_TOKEN=gho_no_codespace_secret_222\nCLOUDDIVE_API_TOKEN={api_secret}\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_doc / "secrets.env", 0o600)
+
+            p_doc_noscope = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_doc,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_doc_noscope.returncode, 0)
+            d_ns = json.loads(p_doc_noscope.stdout)
+            self.assertFalse(d_ns["ok"])
+            tok_ns = next(c for c in d_ns["checks"] if c["id"] == "platform_token")
+            self.assertEqual(tok_ns["status"], "fail")
+            self.assertTrue(tok_ns["authenticated"])
+            self.assertFalse(tok_ns["hasCodespaceScope"])
+            self.assertTrue(tok_ns["hasRepoScope"])
+            self.assertEqual(tok_ns["missingScopes"], ["codespace"])
+            self.assertIn("gh auth refresh -s codespace", tok_ns["fix"])
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", tok_ns["fix"])
+            self.assertNotIn("gho_no_codespace_secret_222", p_doc_noscope.stdout + p_doc_noscope.stderr)
+            self.assertNotIn(api_secret, p_doc_noscope.stdout + p_doc_noscope.stderr)
+        finally:
+            gh_srv.shutdown()
+            gh_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

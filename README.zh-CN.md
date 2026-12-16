@@ -15,7 +15,7 @@
 把下面这段话直接复制发给 **Orca、Cindy、Claude Code、Codex、WorkBuddy、T3 Code 或 OpenClaw**，即可让它自动帮你装好并接通：
 
 ```text
-请帮我安装并接入 CloudDive（仓库：https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：先克隆到本地，把 cli/clouddive 软链到 ~/.local/bin/clouddive，把 skills/clouddive/SKILL.md 安装到 ~/.agents/skills/clouddive/SKILL.md，按当前客户端能力配好 `clouddive mcp`（如果在 Orca 里也顺手校验并安装 plugins/orca-clouddive 插件），然后引导我用 `clouddive init --generate-keys` 初始化我自己的私有 CNB 或 GitHub Codespaces 运行仓，并运行 `clouddive profile status` 确认状态正常。
+请帮我安装并接入 CloudDive（仓库：https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：先克隆到本地，把 cli/clouddive 软链到 ~/.local/bin/clouddive，把 skills/clouddive/SKILL.md 安装到 ~/.agents/skills/clouddive/SKILL.md，按当前客户端能力配好 `clouddive mcp`（如果在 Orca 里也顺手校验并安装 plugins/orca-clouddive 插件），然后先询问我选择 CNB（国内免费）还是 GitHub Codespaces（海外免费 60h/月），给出对应平台的一键创 Token 链接与权限清单并引导我运行 `clouddive init --generate-keys`，最后跑 `clouddive doctor` 与 `clouddive profile status` 确认状态正常。
 ```
 
 ### 2. 新建 Bot 通用一键复制系统指令（Orca / Cindy / 任意 AI Bot 适用）
@@ -167,16 +167,20 @@ flowchart LR
 
 ## 3 分钟快速上手
 
+> **零基础 3 步交互向导**：装好本机 CLI 后，直接在终端运行 **`clouddive init`** 即可进入 3 步新手向导——第 1 步选平台（`1=cnb` 国内免费 / `2=github` 海外 Codespaces 免费 60h/月），第 2 步直给创建 Token 链接或自动探测 `gh` 并做轻量只读验活（含检查 GitHub `X-OAuth-Scopes`），第 3 步自动生成强随机密钥。配置完成后随时可运行 **`clouddive doctor`**（或 `clouddive doctor --json`）一键只读体检。
+
 ### 方案 A：CNB 国内免费后端（默认 `--backend cnb`）
 
-#### 第 1 步：创建你自己的私有 CNB 运行仓与私有密钥仓
+#### 第 1 步：创建你自己的私有 CNB 运行仓、私有密钥仓与 `CNB_TOKEN`
 
 1. 在 [CNB (`cnb.cool`)](https://cnb.cool) 新建一个**私有仓库**作为你的个人云桌面运行仓，例如 `<你的组织>/my-clouddive`。
 2. 复制本仓库的 [`template/.cnb.yml`](template/.cnb.yml) 到你的私有仓库根目录 `.cnb.yml`，将其中 `imports:` 的地址改成你自己的私有密钥文件地址。
 3. 在你自己的私有密钥仓库（如 `<你的组织>/secrets`）中，参考 [`template/secrets.example.yml`](template/secrets.example.yml) 新建 `clouddive.yml`，并将 `allow_slugs` 改成 `["<你的组织>/my-clouddive"]`（如需手机/电脑直接开麦语音副驾驶，可在此文件按注释补充任意 1 个或多个实时模型 Key）。
-4. 在 CNB 个人设置中生成一个具备该私有仓工作区与 Release 读写权限的 `CNB_TOKEN`。
+4. 打开 CNB Token 创建直达页 [`https://cnb.cool/profile/token`](https://cnb.cool/profile/token) 生成 `CNB_TOKEN`，按需勾选最小权限：
+   - **最小必勾权限**：`repo-code:rw`、`repo-contents:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`
+   - **可选（多 Bot 自动建私有仓 `--create-repo` / `--auto-create` 需要）**：额外勾选 `group-resource:rw`
 
-#### 第 2 步：安装本机 CLI 并初始化 CNB 配置
+#### 第 2 步：安装本机 CLI、初始化 CNB 配置并运行 `doctor` 体检
 
 CloudDive CLI 是单文件 Python 3 脚本，**零第三方依赖**，macOS / Linux 开箱即用：
 
@@ -191,9 +195,14 @@ ln -sf "$(pwd)/clouddive/cli/clouddive" ~/.local/bin/clouddive
 # 确保 ~/.local/bin 在 PATH 中，检查版本
 clouddive --version
 
-# 交互初始化 ~/.config/clouddive/{config.env, secrets.env (0600)}
+# 初始化 ~/.config/clouddive/{config.env, secrets.env (0600)}
 # --generate-keys 会自动生成强随机 64 位十六进制 API Token 与存档加密密钥
-clouddive init --repo <你的组织>/my-clouddive --generate-keys
+clouddive init --backend cnb --repo <你的组织>/my-clouddive --generate-keys
+# 或者直接运行交互式 3 步新手向导（自动选平台、展示 Token 链接与权限并做只读验活）：
+# clouddive init
+
+# 一键只读体检（校验配置、CNB /user 验活、secrets.env 0600 权限与本机依赖，绝不打印密钥）
+clouddive doctor
 ```
 
 将终端输出的 `CLOUDDIVE_API_TOKEN` 和 `CLOUDDIVE_ARCHIVE_KEY` 填入第 1 步的私有密钥文件 `clouddive.yml` 即可完成绑定。
@@ -202,17 +211,20 @@ clouddive init --repo <你的组织>/my-clouddive --generate-keys
 
 ### 方案 B：GitHub Codespaces 海外免费后端（`--backend github`）
 
-#### 第 1 步：创建你自己的私有 GitHub 仓库并放入 `.devcontainer`
+#### 第 1 步：创建你自己的私有 GitHub 仓库、获取授权并放入 `.devcontainer`
 
 1. 在 GitHub 新建一个**私有仓库**，例如 `<你的用户名>/my-clouddive`。
 2. 复制本仓库根目录的 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) 到你的私有仓库 `.devcontainer/devcontainer.json`（默认使用公开镜像 `ghcr.io/yuwengueen/clouddive:latest`；若你 Fork 了本仓库，Actions 会自动推送 `ghcr.io/<你的用户名>/clouddive:latest`，也可直接替换）。
-3. 进入该私有仓库 **Settings → Secrets and variables → Codespaces**，添加以下 Repository Secrets：
+3. 准备 GitHub 鉴权（必含 **`repo`** 与 **`codespace`** 两个权限）：
+   - **推荐（已装 `gh` CLI）**：执行 `gh auth login -s codespace,repo`（已登录过则执行 `gh auth refresh -s codespace` 补权）；
+   - **无 `gh` CLI（一键预勾权限 PAT 直达链接）**：打开 [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive)，页面已自动预勾 `repo` 与 `codespace`，生成后复制即可。
+4. 进入该私有仓库 **Settings → Secrets and variables → Codespaces**，添加以下 Repository Secrets：
    - `CLOUDDIVE_API_TOKEN`：网关访问 Bearer Token（由下方 `clouddive init` 生成）
    - `CLOUDDIVE_ARCHIVE_KEY`：加密存档主密钥（由下方 `clouddive init` 生成）
    - 可选 `CLOUDDIVE_GH_TOKEN`：若希望容器闲置 30 分钟时具备 `DELETE` 自销毁权限（默认内置 `GITHUB_TOKEN` 仅能读写当前仓 Release 与停机），可补充一个带 `codespace` + `repo` 权限的 PAT；
    - 可选实时语音 Key：`DASHSCOPE_API_KEY` / `ZHIPU_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` 等。
 
-#### 第 2 步：安装本机 CLI、授权 `gh` 并初始化 GitHub 后端配置
+#### 第 2 步：安装本机 CLI、授权 `gh`、初始化 GitHub 后端并运行 `doctor` 体检
 
 ```bash
 # 如尚未安装本机 CLI，可从 GitHub 或 CNB 克隆并建立软链
@@ -221,13 +233,18 @@ git clone https://github.com/yuwenGueen/clouddive.git
 mkdir -p ~/.local/bin
 ln -sf "$(pwd)/clouddive/cli/clouddive" ~/.local/bin/clouddive
 
-# 1. 重要：为本机 GitHub CLI 补充 codespace 权限（默认 gh 登录不含该 scope！）
-gh auth refresh -s codespace
+# 1. 重要：为本机 GitHub CLI 授权 codespace + repo 权限（默认 gh 登录不含 codespace scope！）
+gh auth login -s codespace,repo
+# （若已登录过 gh，直接补权：gh auth refresh -s codespace）
+# （若未装 gh，请打开预勾权限 PAT 直达链接：https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive）
 
-# 2. 初始化 GitHub 后端配置（如同时使用 CNB 与 GitHub，可用 CLOUDDIVE_CONFIG_DIR 区分配置目录）
+# 2. 初始化 GitHub 后端配置（也可直接运行 `clouddive init` 进入交互式 3 步向导）
 clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
-# 或指定独立配置目录，与 CNB 配置互不干扰：
+# 如同时使用 CNB 与 GitHub，可用 CLOUDDIVE_CONFIG_DIR 区分配置目录，互不干扰：
 # CLOUDDIVE_CONFIG_DIR=~/.config/clouddive-gh clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
+
+# 3. 一键只读体检（自动校验配置、GitHub /user 验活 + X-OAuth-Scopes 是否含 codespace/repo、0600 权限与本机依赖）
+clouddive doctor
 ```
 
 将生成的 `CLOUDDIVE_API_TOKEN` 和 `CLOUDDIVE_ARCHIVE_KEY` 填入第 1 步的 GitHub Codespaces Secrets 后即可一键唤醒：
@@ -243,7 +260,7 @@ clouddive down --backend github
 ```
 
 > **GitHub Codespaces 防踩坑提示**：
-> 1. **`gh` 权限范围**：若 `clouddive up --backend github` 返回 `HTTP 401/403`，请先运行 `gh auth refresh -s codespace` 补充 Codespaces 权限。
+> 1. **`gh` 权限范围**：若 `clouddive up --backend github` 返回 `HTTP 401/403`（或 `clouddive doctor` 提示缺少 `codespace` scope），请先运行 `gh auth refresh -s codespace` 补充 Codespaces 权限，或使用预勾权限 PAT 链接 [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive)。
 > 2. **15GB 存储防爆**：GitHub Free 每月免费存储仅 15GB，停机但未删除的 Codespace 仍持续计入磁盘占用；CloudDive 的 `clouddive down` 会先将加密快照上传至私有 GitHub Release 再**直接 `DELETE` 销毁实例**（除非显式传入 `--keep-record`）。
 > 3. **端口公开与安全鉴权**：`.devcontainer/devcontainer.json` 与 `boot.sh` / `clouddive up` 会将 `:18866` 端口设为 `public`，以便本机 CLI 与手机 Safari 直连；该端口全程受强随机 `CLOUDDIVE_API_TOKEN` Bearer 鉴权 + 30 分钟 HMAC 签权票据保护，未经鉴权请求一律返回 `401`。
 
@@ -325,7 +342,8 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 
 | 场景 | 命令示例 | 说明 |
 | :--- | :--- | :--- |
-| 初始化（CNB / GitHub） | `clouddive init --repo <org>/<repo> --generate-keys`<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys` | 生成 `0600` 本地配置与强随机密钥；可通过 `--backend` 或 `CLOUDDIVE_BACKEND` 切换双后端 |
+| 初始化（3 步向导 / CNB / GitHub） | `clouddive init`（交互向导）<br>`clouddive init --backend cnb --repo <org>/<repo> --generate-keys`<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys` | 3 步新手向导（选双后端、直给 Token 链接 / 自动探测 `gh` + 只读验活、自动生成强随机密钥）并写 `0600` 本地配置 |
+| 一键只读体检 | `clouddive doctor` / `clouddive doctor --json`（支持 `--project` / `--profile` / `--mode`） | 体检配置初始化、CNB/GitHub Token 只读验活与 `X-OAuth-Scopes`（`codespace`/`repo`）、`CLOUDDIVE_API_TOKEN`、`secrets.env` `0600` 权限与本机依赖（绝不打印密钥） |
 | 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `orca/ops` → `clouddive-orca-ops`，`cindy/ops` → `clouddive-cindy-ops`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env` |
 | 开机 / 查看状态 / 关机 | `clouddive up`（GitHub 支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
 | 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |

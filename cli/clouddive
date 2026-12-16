@@ -46,6 +46,17 @@ DEFAULT_LIVE_PORT = 18867
 LIVE_PORT_SCAN_END = 18920
 DEFAULT_STATE_TAG = "state-store"
 DEFAULT_BRANCH = "main"
+CNB_TOKEN_CREATE_URL = "https://cnb.cool/profile/token"
+CNB_REQUIRED_SCOPES = (
+    "repo-code:rw",
+    "repo-contents:rw",
+    "repo-cnb-trigger:rw",
+    "repo-cnb-detail:r",
+    "repo-cnb-history:r",
+)
+CNB_AUTO_CREATE_SCOPE = "group-resource:rw"
+GITHUB_TOKEN_CREATE_URL = "https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive"
+GITHUB_REQUIRED_SCOPES = ("repo", "codespace")
 GITHUB_ACTIVE_STATES = {
     "Available",
     "Starting",
@@ -522,6 +533,60 @@ def normalize_backend(raw):
     return val
 
 
+def parse_backend_choice(raw, *, default=DEFAULT_BACKEND):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    if val in ("1", "cnb"):
+        return "cnb"
+    if val in ("2", "github", "gh", "codespaces", "codespace"):
+        return "github"
+    return normalize_backend(val)
+
+
+def _format_unconfigured_repo_error():
+    return (
+        "CLOUDDIVE_REPO is not configured yet. Choose one of the two supported backends to initialize:\n"
+        "  Option 1 · CNB (China free direct):\n"
+        f"    1) Create CNB token: {CNB_TOKEN_CREATE_URL}\n"
+        f"       Recommended scopes: {', '.join(CNB_REQUIRED_SCOPES)} "
+        f"(add {CNB_AUTO_CREATE_SCOPE} if you want automatic private repo creation)\n"
+        "    2) Run: clouddive init --backend cnb --repo <org>/<private-repo> --generate-keys\n"
+        "  Option 2 · GitHub Codespaces (Global free 60h/mo):\n"
+        "    1) Authorize GitHub CLI: `gh auth login -s codespace,repo` or `gh auth refresh -s codespace`\n"
+        f"       (Without `gh`, create a pre-scoped PAT: {GITHUB_TOKEN_CREATE_URL})\n"
+        "    2) Run: clouddive init --backend github --repo <user>/<private-repo> --generate-keys\n"
+        "  Or run the interactive 3-step setup wizard: `clouddive init` (and verify anytime with `clouddive doctor`)."
+    )
+
+
+def _format_missing_cnb_token_error(prefix="CNB_TOKEN is missing."):
+    return (
+        f"{prefix} Create a CNB Personal Access Token at {CNB_TOKEN_CREATE_URL}\n"
+        f"  Minimum recommended scopes: {', '.join(CNB_REQUIRED_SCOPES)}\n"
+        f"  Optional (for automatic private repo creation): {CNB_AUTO_CREATE_SCOPE}\n"
+        "  Then run `clouddive init --backend cnb` or set CNB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+    )
+
+
+def _format_missing_github_token_error(prefix="GITHUB_TOKEN is missing for GitHub Codespaces backend."):
+    return (
+        f"{prefix}\n"
+        "  Option A (recommended with GitHub CLI): run `gh auth login -s codespace,repo` "
+        "or `gh auth refresh -s codespace`\n"
+        f"  Option B (without gh CLI — pre-scoped PAT): {GITHUB_TOKEN_CREATE_URL}\n"
+        "  Then run `clouddive init --backend github` or set GITHUB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+    )
+
+
+def _format_github_codespace_scope_error(prefix):
+    return (
+        f"{prefix} Ensure your token has the `codespace` and `repo` scopes:\n"
+        "  - With GitHub CLI: run `gh auth refresh -s codespace` (or `gh auth login -s codespace,repo`)\n"
+        f"  - With PAT (without gh): create a pre-scoped token at {GITHUB_TOKEN_CREATE_URL}"
+    )
+
+
 def detect_gh_cli_token(env=None):
     env = os.environ if env is None else env
     if _is_gh_cli_disabled(env):
@@ -720,32 +785,19 @@ def require_config(cfg, need_api_token=True, need_repo=True):
         )
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
     if need_repo and not cfg.get("CLOUDDIVE_REPO"):
-        hint = (
-            "clouddive init --backend github --repo <owner>/<private-repo>"
-            if backend == "github"
-            else "clouddive init --repo <org>/<private-repo>"
-        )
-        raise CloudDiveError(
-            f"CLOUDDIVE_REPO is not configured. Run `{hint}` "
-            "or set CLOUDDIVE_REPO in ~/.config/clouddive/config.env."
-        )
+        raise CloudDiveError(_format_unconfigured_repo_error())
     if backend == "github":
         if need_repo and "/" not in cfg.get("CLOUDDIVE_REPO", ""):
             raise CloudDiveError("CLOUDDIVE_REPO for GitHub backend must use '<owner>/<repo>' format.")
         if not cfg.get("GITHUB_TOKEN"):
-            raise CloudDiveError(
-                "GITHUB_TOKEN is missing for GitHub Codespaces backend. "
-                "Run `gh auth refresh -s codespace` or `clouddive init --backend github`, "
-                "or set GITHUB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
-            )
+            raise CloudDiveError(_format_missing_github_token_error())
     else:
         if not cfg.get("CNB_TOKEN"):
-            raise CloudDiveError(
-                "CNB_TOKEN is missing. Run `clouddive init` or set CNB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
-            )
+            raise CloudDiveError(_format_missing_cnb_token_error())
     if need_api_token and not cfg.get("CLOUDDIVE_API_TOKEN"):
         raise CloudDiveError(
-            "CLOUDDIVE_API_TOKEN is missing. Run `clouddive init` or set CLOUDDIVE_API_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+            "CLOUDDIVE_API_TOKEN is missing. Run `clouddive init --generate-keys` "
+            "or set CLOUDDIVE_API_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
         )
 
 
@@ -813,7 +865,7 @@ def clear_state(cfg):
     cfg["_paths"]["state_file"].unlink(missing_ok=True)
 
 
-def http_json(method, url, token=None, body=None, timeout=30, extra_headers=None):
+def http_json_with_headers(method, url, token=None, body=None, timeout=30, extra_headers=None):
     headers = {"Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -827,24 +879,182 @@ def http_json(method, url, token=None, body=None, timeout=30, extra_headers=None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read().decode("utf-8", "replace")
+            resp_headers = {k.lower(): v for k, v in r.headers.items()}
             if not raw.strip():
-                return r.status, {}
+                return r.status, {}, resp_headers
             try:
-                return r.status, json.loads(raw)
+                return r.status, json.loads(raw), resp_headers
             except Exception:
-                return r.status, {"raw": raw[:500]}
+                return r.status, {"raw": raw[:500]}, resp_headers
     except urllib.error.HTTPError as e:
         try:
             raw = e.read().decode("utf-8", "replace")
+            resp_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
         finally:
             e.close()
         try:
             parsed = json.loads(raw) if raw.strip() else {}
         except Exception:
             parsed = {"raw": raw[:500]}
-        return e.code, parsed
+        return e.code, parsed, resp_headers
     except urllib.error.URLError as e:
         raise CloudDiveError(f"Network error calling {url}: {e.reason}")
+
+
+def http_json(method, url, token=None, body=None, timeout=30, extra_headers=None):
+    status, data, _headers = http_json_with_headers(
+        method, url, token=token, body=body, timeout=timeout, extra_headers=extra_headers
+    )
+    return status, data
+
+
+def verify_cnb_token(cnb_token, api_endpoint=DEFAULT_API_ENDPOINT, timeout=10):
+    token = str(cnb_token or "").strip()
+    if not token:
+        return {
+            "checked": False,
+            "ok": False,
+            "authenticated": False,
+            "status": "missing",
+            "message": "CNB_TOKEN is missing.",
+        }
+    url = f"{str(api_endpoint or DEFAULT_API_ENDPOINT).rstrip('/')}/user"
+    try:
+        st, data, _headers = http_json_with_headers("GET", url, token=token, timeout=timeout)
+    except (CloudDiveError, OSError, TimeoutError) as err:
+        return {
+            "checked": True,
+            "ok": False,
+            "authenticated": False,
+            "networkError": True,
+            "status": "network_error",
+            "message": _sanitize_secret_text(str(err), token),
+        }
+    if st == 200:
+        user = ""
+        if isinstance(data, dict):
+            user = str(data.get("username") or data.get("nickname") or data.get("name") or data.get("login") or "").strip()
+        return {
+            "checked": True,
+            "ok": True,
+            "authenticated": True,
+            "httpStatus": st,
+            "user": user,
+            "status": "ok",
+            "message": f"CNB token verified (user: {user})." if user else "CNB token verified.",
+        }
+    detail = ""
+    if isinstance(data, dict):
+        detail = str(data.get("errmsg") or data.get("message") or data.get("error") or "").strip()
+    detail = _sanitize_secret_text(detail, token)
+    suffix = f": {detail}" if detail else ""
+    return {
+        "checked": True,
+        "ok": False,
+        "authenticated": False,
+        "httpStatus": st,
+        "status": "unauthorized" if st in (401, 403) else "http_error",
+        "message": f"CNB API rejected token (HTTP {st}{suffix})." if st in (401, 403) else f"CNB API returned HTTP {st}{suffix}.",
+    }
+
+
+def verify_github_token(github_token, api_endpoint=DEFAULT_GITHUB_API_ENDPOINT, timeout=10):
+    token = str(github_token or "").strip()
+    if not token:
+        return {
+            "checked": False,
+            "ok": False,
+            "authenticated": False,
+            "status": "missing",
+            "message": "GITHUB_TOKEN is missing.",
+        }
+    url = f"{str(api_endpoint or DEFAULT_GITHUB_API_ENDPOINT).rstrip('/')}/user"
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": f"clouddive/{VERSION}",
+    }
+    try:
+        st, data, resp_headers = http_json_with_headers(
+            "GET", url, token=token, timeout=timeout, extra_headers=headers
+        )
+    except (CloudDiveError, OSError, TimeoutError) as err:
+        return {
+            "checked": True,
+            "ok": False,
+            "authenticated": False,
+            "networkError": True,
+            "status": "network_error",
+            "message": _sanitize_secret_text(str(err), token),
+        }
+    if st != 200:
+        detail = ""
+        if isinstance(data, dict):
+            detail = str(data.get("message") or data.get("error") or "").strip()
+        detail = _sanitize_secret_text(detail, token)
+        suffix = f": {detail}" if detail else ""
+        return {
+            "checked": True,
+            "ok": False,
+            "authenticated": False,
+            "httpStatus": st,
+            "status": "unauthorized" if st in (401, 403) else "http_error",
+            "message": f"GitHub API rejected token (HTTP {st}{suffix})." if st in (401, 403) else f"GitHub API returned HTTP {st}{suffix}.",
+        }
+    user = str(data.get("login") or "").strip() if isinstance(data, dict) else ""
+    scopes_known = "x-oauth-scopes" in resp_headers
+    raw_scopes = resp_headers.get("x-oauth-scopes", "") if scopes_known else ""
+    scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()] if scopes_known else []
+    if scopes_known:
+        scope_set = set(scopes)
+        has_codespace = "codespace" in scope_set
+        has_repo = "repo" in scope_set
+        missing_scopes = [s for s in GITHUB_REQUIRED_SCOPES if s not in scope_set]
+        scopes_ok = len(missing_scopes) == 0
+        if scopes_ok:
+            msg = (
+                f"GitHub token verified (user: {user}; scopes: {', '.join(scopes)})."
+                if user
+                else f"GitHub token verified (scopes: {', '.join(scopes)})."
+            )
+        else:
+            user_part = f" for user {user}" if user else ""
+            msg = f"GitHub token authenticated{user_part}, but missing required scope(s): {', '.join(missing_scopes)}."
+        return {
+            "checked": True,
+            "ok": scopes_ok,
+            "authenticated": True,
+            "httpStatus": st,
+            "user": user,
+            "scopesKnown": True,
+            "scopes": scopes,
+            "hasCodespaceScope": has_codespace,
+            "hasRepoScope": has_repo,
+            "missingScopes": missing_scopes,
+            "scopesOk": scopes_ok,
+            "status": "ok" if scopes_ok else "missing_scopes",
+            "message": msg,
+        }
+    msg = (
+        f"GitHub token verified (user: {user}; fine-grained/App token without X-OAuth-Scopes header — ensure Codespaces & Contents permissions)."
+        if user
+        else "GitHub token verified (fine-grained/App token without X-OAuth-Scopes header)."
+    )
+    return {
+        "checked": True,
+        "ok": True,
+        "authenticated": True,
+        "httpStatus": st,
+        "user": user,
+        "scopesKnown": False,
+        "scopes": [],
+        "hasCodespaceScope": None,
+        "hasRepoScope": None,
+        "missingScopes": [],
+        "scopesOk": True,
+        "status": "ok",
+        "message": msg,
+    }
 
 
 def cnb_api(cfg, method, path, body=None, timeout=30):
@@ -1199,8 +1409,9 @@ class GitHubBackend:
         st, data = github_api(self.cfg, "GET", f"/repos/{owner}/{repo}/codespaces")
         if st == 401 or st == 403:
             raise CloudDiveError(
-                f"GitHub Codespaces API rejected credentials (HTTP {st}: {data.get('message', data)}). "
-                "Ensure your token has the `codespace` scope (run `gh auth refresh -s codespace`)."
+                _format_github_codespace_scope_error(
+                    f"GitHub Codespaces API rejected credentials (HTTP {st}: {data.get('message', data)})."
+                )
             )
         if st != 200:
             raise CloudDiveError(f"Failed to list GitHub Codespaces for {self.cfg['CLOUDDIVE_REPO']}: HTTP {st} {data}")
@@ -1304,8 +1515,9 @@ class GitHubBackend:
             st, res = github_api(cfg, "POST", f"/repos/{owner}/{repo_name}/codespaces", payload, timeout=45)
             if st == 401 or st == 403:
                 raise CloudDiveError(
-                    f"Failed to create GitHub Codespace (HTTP {st}: {res.get('message', res)}). "
-                    "Ensure your token has the `codespace` scope (run `gh auth refresh -s codespace`)."
+                    _format_github_codespace_scope_error(
+                        f"Failed to create GitHub Codespace (HTTP {st}: {res.get('message', res)})."
+                    )
                 )
             if st not in (200, 201, 202) or not isinstance(res, dict) or not res.get("name"):
                 raise CloudDiveError(f"Failed to create GitHub Codespace for {repo}: HTTP {st} {res}")
@@ -1580,13 +1792,52 @@ def gateway_api(cfg, active, method, path, body=None, timeout=180):
 # ---------------------------------------------------------------------------
 
 
+def _interactive_out_stream(quiet_stdout=False):
+    return sys.stderr if quiet_stdout else sys.stdout
+
+
+def _prompt_line(prompt, *, quiet_stdout=False):
+    out = _interactive_out_stream(quiet_stdout)
+    if not quiet_stdout:
+        try:
+            return input(prompt).strip()
+        except EOFError:
+            return ""
+    out.write(prompt)
+    out.flush()
+    line = sys.stdin.readline()
+    return line.strip() if line else ""
+
+
+def _prompt_secret(prompt, *, quiet_stdout=False):
+    out = _interactive_out_stream(quiet_stdout)
+    if sys.stdin.isatty() and not quiet_stdout:
+        try:
+            return getpass.getpass(prompt).strip()
+        except EOFError:
+            return ""
+    out.write(prompt)
+    out.flush()
+    line = sys.stdin.readline()
+    return line.strip() if line else ""
+
+
 def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
             cnb_token=None, github_token=None, machine=None, location=None, api_token=None, archive_key=None,
-            generate_keys=False, force=False, interactive=False, persist_archive_key=False, _keys_sink=None):
+            generate_keys=False, force=False, interactive=False, persist_archive_key=False,
+            skip_verify=False, quiet_stdout=False, _keys_sink=None):
     paths = cfg["_paths"]
     env = cfg.get("_env") or os.environ
     existing_cfg = parse_env_file(paths["config_file"])
     existing_sec = parse_env_file(paths["secrets_file"])
+    meta = cfg.get("_profile_meta") or {}
+    out_stream = _interactive_out_stream(quiet_stdout)
+
+    def _say(msg=""):
+        print(msg, file=out_stream)
+
+    config_initialized = paths["config_file"].is_file() and bool((existing_cfg.get("CLOUDDIVE_REPO") or "").strip())
+    explicit_backend = bool(backend) or bool(cfg.get("_backend_override"))
 
     final_backend = normalize_backend(
         backend or existing_cfg.get("CLOUDDIVE_BACKEND") or cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND
@@ -1595,23 +1846,62 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
     final_port = str(port or existing_cfg.get("CLOUDDIVE_PORT") or DEFAULT_PORT).strip()
     final_tag = (state_tag or existing_cfg.get("CLOUDDIVE_STATE_TAG") or DEFAULT_STATE_TAG).strip()
     final_branch = (branch or existing_cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH).strip()
+    final_machine = (machine or existing_cfg.get("CLOUDDIVE_GITHUB_MACHINE") or DEFAULT_GITHUB_MACHINE).strip()
+    final_location = (location if location is not None else existing_cfg.get("CLOUDDIVE_GITHUB_LOCATION") or "").strip()
+
+    token_verification = None
+
+    if interactive:
+        _say("=== CloudDive Interactive Setup Wizard ===")
+        _say("[Step 1/3] Cloud Backend & Private Repository")
+        if not explicit_backend and not config_initialized:
+            for attempt in range(3):
+                raw_choice = _prompt_line(
+                    "Select cloud backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo)] [cnb]: ",
+                    quiet_stdout=quiet_stdout,
+                )
+                try:
+                    final_backend = parse_backend_choice(raw_choice, default=DEFAULT_BACKEND)
+                    break
+                except CloudDiveError as err:
+                    if attempt == 2:
+                        raise
+                    _say(f"  {err} Enter 1/cnb or 2/github.")
+
     final_api = (api_endpoint or existing_cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
     final_gh_api = (
         (api_endpoint if (final_backend == "github" and api_endpoint) else "")
         or existing_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
         or DEFAULT_GITHUB_API_ENDPOINT
     ).strip().rstrip("/")
-    final_machine = (machine or existing_cfg.get("CLOUDDIVE_GITHUB_MACHINE") or DEFAULT_GITHUB_MACHINE).strip()
-    final_location = (location if location is not None else existing_cfg.get("CLOUDDIVE_GITHUB_LOCATION") or "").strip()
+    verify_cnb_endpoint = (
+        api_endpoint
+        or env.get("CLOUDDIVE_API_ENDPOINT")
+        or env.get("CNB_API_ENDPOINT")
+        or existing_cfg.get("CLOUDDIVE_API_ENDPOINT")
+        or DEFAULT_API_ENDPOINT
+    ).strip().rstrip("/")
+    verify_gh_endpoint = (
+        (api_endpoint if (final_backend == "github" and api_endpoint) else "")
+        or env.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
+        or env.get("GITHUB_API_URL")
+        or existing_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
+        or DEFAULT_GITHUB_API_ENDPOINT
+    ).strip().rstrip("/")
 
     final_cnb_token = (cnb_token or existing_sec.get("CNB_TOKEN") or "").strip()
-    final_gh_token = (
-        github_token
-        or existing_sec.get("GITHUB_TOKEN")
-        or existing_sec.get("CLOUDDIVE_GH_TOKEN")
-        or (env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or env.get("CLOUDDIVE_GH_TOKEN") or "")
-    ).strip()
-    meta = cfg.get("_profile_meta") or {}
+    gh_token_source = ""
+    final_gh_token = ""
+    if github_token:
+        final_gh_token = github_token.strip()
+        gh_token_source = "--github-token flag"
+    elif existing_sec.get("GITHUB_TOKEN") or existing_sec.get("CLOUDDIVE_GH_TOKEN"):
+        final_gh_token = (existing_sec.get("GITHUB_TOKEN") or existing_sec.get("CLOUDDIVE_GH_TOKEN") or "").strip()
+        gh_token_source = "existing secrets.env"
+    elif env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or env.get("CLOUDDIVE_GH_TOKEN"):
+        final_gh_token = (env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or env.get("CLOUDDIVE_GH_TOKEN") or "").strip()
+        gh_token_source = "environment variable"
+
     if not cfg.get("_is_subprofile") and not meta.get("is_default_project", True) and not meta.get("explicit_config_dir"):
         root_sec_inherit = parse_env_file(paths["home_dir"] / "secrets.env")
         if final_backend == "cnb" and not final_cnb_token and root_sec_inherit.get("CNB_TOKEN"):
@@ -1620,38 +1910,141 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             root_gh_inherit = root_sec_inherit.get("GITHUB_TOKEN") or root_sec_inherit.get("CLOUDDIVE_GH_TOKEN") or ""
             if root_gh_inherit:
                 final_gh_token = root_gh_inherit.strip()
+                gh_token_source = "inherited root secrets.env"
     if final_backend == "github" and not final_gh_token:
-        final_gh_token = detect_gh_cli_token(env)
+        detected_gh = detect_gh_cli_token(env)
+        if detected_gh:
+            final_gh_token = detected_gh
+            gh_token_source = "gh CLI (`gh auth token`)"
     final_api_token = (api_token or existing_sec.get("CLOUDDIVE_API_TOKEN") or "").strip()
     final_archive_key = (archive_key or "").strip()
 
     if interactive:
         if not repo:
-            example = "your-user/my-clouddive" if final_backend == "github" else "my-org/my-clouddive"
+            example = "your-user/my-clouddive" if final_backend == "github" else "your-org/my-clouddive"
             label = "Private GitHub repo slug" if final_backend == "github" else "Private CNB repo slug"
-            val = input(f"{label} (e.g. {example}) [{final_repo}]: ").strip()
+            val = _prompt_line(f"{label} (e.g. {example}) [{final_repo}]: ", quiet_stdout=quiet_stdout)
             if val:
                 final_repo = val.strip("/")
+        if not final_repo:
+            if final_backend == "github":
+                raise CloudDiveError("Private GitHub repo slug is required (e.g. --backend github --repo your-user/my-clouddive).")
+            raise CloudDiveError("Private CNB repo slug is required (e.g. --repo your-org/my-clouddive).")
+
+        _say("\n[Step 2/3] Platform Token & Read-Only Verification")
         if final_backend == "github":
-            if not github_token and not final_gh_token:
-                val = getpass.getpass("GitHub Token with `codespace` & `repo` scope (Enter to use `gh auth token` later): ").strip()
+            if final_gh_token:
+                _say(f"  ✓ Auto-detected GitHub token ({gh_token_source}); reusing automatically.")
+                if not skip_verify:
+                    token_verification = verify_github_token(final_gh_token, api_endpoint=verify_gh_endpoint)
+                    if token_verification.get("ok"):
+                        _say(f"  ✓ {token_verification['message']}")
+                    elif token_verification.get("authenticated") and token_verification.get("missingScopes"):
+                        missing_str = ", ".join(token_verification["missingScopes"])
+                        _say(f"  ⚠ WARNING: GitHub token is missing required scope(s): {missing_str}")
+                        if "codespace" in token_verification["missingScopes"]:
+                            _say("    Fix (recommended): gh auth refresh -s codespace")
+                        else:
+                            _say("    Fix (recommended): gh auth login -s codespace,repo")
+                        _say(f"    Or create a pre-scoped PAT: {GITHUB_TOKEN_CREATE_URL}")
+                        if not github_token:
+                            override_tok = _prompt_secret(
+                                "Paste a GitHub token with `codespace` & `repo` scopes to override (Enter to keep current): ",
+                                quiet_stdout=quiet_stdout,
+                            )
+                            if override_tok:
+                                final_gh_token = override_tok
+                                token_verification = verify_github_token(final_gh_token, api_endpoint=verify_gh_endpoint)
+                                if token_verification.get("ok"):
+                                    _say(f"  ✓ {token_verification['message']}")
+                                else:
+                                    _say(f"  ⚠ WARNING: {token_verification['message']}")
+                    elif token_verification.get("networkError"):
+                        _say(f"  ⚠ Could not verify GitHub token online ({token_verification['message']}); continuing.")
+                    else:
+                        _say(f"  ⚠ WARNING: {token_verification['message']}")
+                        _say("    Option A (gh CLI): gh auth login -s codespace,repo")
+                        _say(f"    Option B (pre-scoped PAT): {GITHUB_TOKEN_CREATE_URL}")
+                        if not github_token:
+                            override_tok = _prompt_secret(
+                                "Paste a different GitHub Token to retry (Enter to continue anyway): ",
+                                quiet_stdout=quiet_stdout,
+                            )
+                            if override_tok:
+                                final_gh_token = override_tok
+                                token_verification = verify_github_token(final_gh_token, api_endpoint=verify_gh_endpoint)
+                                if token_verification.get("ok"):
+                                    _say(f"  ✓ {token_verification['message']}")
+                                else:
+                                    _say(f"  ⚠ WARNING: {token_verification['message']}")
+            elif not github_token:
+                _say("  No GitHub token detected. Choose one of the two ways to authorize:")
+                _say("    Option A (recommended with GitHub CLI): gh auth login -s codespace,repo")
+                _say("      (if already logged in: gh auth refresh -s codespace)")
+                _say(f"    Option B (without gh CLI — pre-scoped PAT): {GITHUB_TOKEN_CREATE_URL}")
+                val = _prompt_secret(
+                    "GitHub Token with `codespace` & `repo` scopes (Enter to authorize via `gh` later): ",
+                    quiet_stdout=quiet_stdout,
+                )
                 if val:
                     final_gh_token = val
-        elif not cnb_token:
-            prompt = "CNB Personal Access Token (leave blank to keep existing): " if final_cnb_token else "CNB Personal Access Token: "
-            val = getpass.getpass(prompt).strip()
-            if val:
-                final_cnb_token = val
-        if not api_token:
-            prompt = "CLOUDDIVE_API_TOKEN (Enter to keep existing or auto-generate): " if final_api_token else "CLOUDDIVE_API_TOKEN (Enter to auto-generate): "
-            val = getpass.getpass(prompt).strip()
-            if val:
-                final_api_token = val
-        if not archive_key:
-            secret_target = "GitHub Codespaces Secrets" if final_backend == "github" else "CNB secrets YAML"
-            val = getpass.getpass(f"CLOUDDIVE_ARCHIVE_KEY for {secret_target} (Enter to auto-generate): ").strip()
-            if val:
-                final_archive_key = val
+                    if not skip_verify:
+                        token_verification = verify_github_token(final_gh_token, api_endpoint=verify_gh_endpoint)
+                        if token_verification.get("ok"):
+                            _say(f"  ✓ {token_verification['message']}")
+                        elif token_verification.get("authenticated") and token_verification.get("missingScopes"):
+                            missing_str = ", ".join(token_verification["missingScopes"])
+                            _say(f"  ⚠ WARNING: GitHub token is missing required scope(s): {missing_str}")
+                            _say("    Run: gh auth refresh -s codespace")
+                            _say(f"    Or create a pre-scoped PAT: {GITHUB_TOKEN_CREATE_URL}")
+                        elif token_verification.get("networkError"):
+                            _say(f"  ⚠ Could not verify GitHub token online ({token_verification['message']}); continuing.")
+                        else:
+                            _say(f"  ⚠ WARNING: {token_verification['message']}")
+        else:
+            if not cnb_token:
+                _say(f"  Create a CNB Personal Access Token at: {CNB_TOKEN_CREATE_URL}")
+                _say(f"  Minimum recommended scopes: {', '.join(CNB_REQUIRED_SCOPES)}")
+                _say(f"  Optional (for automatic private repo creation): {CNB_AUTO_CREATE_SCOPE}")
+                prompt = "CNB Personal Access Token (leave blank to keep existing): " if final_cnb_token else "CNB Personal Access Token: "
+                val = _prompt_secret(prompt, quiet_stdout=quiet_stdout)
+                if val:
+                    final_cnb_token = val
+            if final_cnb_token and not skip_verify:
+                token_verification = verify_cnb_token(final_cnb_token, api_endpoint=verify_cnb_endpoint)
+                if token_verification.get("ok"):
+                    _say(f"  ✓ {token_verification['message']}")
+                elif token_verification.get("networkError"):
+                    _say(f"  ⚠ Could not verify CNB token online ({token_verification['message']}); continuing.")
+                else:
+                    _say(f"  ⚠ WARNING: {token_verification['message']} Check scopes at {CNB_TOKEN_CREATE_URL}.")
+                    if not cnb_token:
+                        retry_tok = _prompt_secret(
+                            "Paste a different CNB Token to retry (Enter to continue anyway): ",
+                            quiet_stdout=quiet_stdout,
+                        )
+                        if retry_tok:
+                            final_cnb_token = retry_tok
+                            token_verification = verify_cnb_token(final_cnb_token, api_endpoint=verify_cnb_endpoint)
+                            if token_verification.get("ok"):
+                                _say(f"  ✓ {token_verification['message']}")
+                            else:
+                                _say(f"  ⚠ WARNING: {token_verification['message']}")
+
+        _say("\n[Step 3/3] Gateway API Token & Archive Encryption Key")
+        if generate_keys:
+            _say("  Auto-generating strong random CLOUDDIVE_API_TOKEN and CLOUDDIVE_ARCHIVE_KEY (--generate-keys).")
+        else:
+            if not api_token:
+                prompt = "CLOUDDIVE_API_TOKEN (Enter to keep existing or auto-generate): " if final_api_token else "CLOUDDIVE_API_TOKEN (Enter to auto-generate): "
+                val = _prompt_secret(prompt, quiet_stdout=quiet_stdout)
+                if val:
+                    final_api_token = val
+            if not archive_key:
+                secret_target = "GitHub Codespaces Secrets" if final_backend == "github" else "CNB secrets YAML"
+                val = _prompt_secret(f"CLOUDDIVE_ARCHIVE_KEY for {secret_target} (Enter to auto-generate): ", quiet_stdout=quiet_stdout)
+                if val:
+                    final_archive_key = val
 
     if not final_repo:
         if final_backend == "github":
@@ -1728,6 +2121,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         "generatedApiToken": generated_api_token,
         "generatedArchiveKey": generated_archive_key,
     }
+    if token_verification is not None:
+        out["tokenVerification"] = token_verification
     if final_backend == "github":
         out["machine"] = final_machine
         if final_location:
@@ -1751,6 +2146,395 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         _keys_sink["github_token"] = final_gh_token
         _keys_sink["cnb_token"] = final_cnb_token
     return out
+
+
+def op_doctor(cfg, *, skip_network=False):
+    paths = cfg["_paths"]
+    env = cfg.get("_env") or os.environ
+    meta = cfg.get("_profile_meta") or {}
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip()
+    project = meta.get("project", DEFAULT_PROJECT)
+    profile = meta.get("profile", "default")
+    identity = meta.get("identity", format_identity(project, profile))
+    bot_mode = meta.get("bot_mode", DEFAULT_BOT_MODE)
+
+    # Collect secret values purely for sanitization guard (never returned or printed)
+    existing_sec = parse_env_file(paths["secrets_file"]) if paths["secrets_file"].is_file() else {}
+    secret_values = [
+        cfg.get("CNB_TOKEN") or "",
+        cfg.get("GITHUB_TOKEN") or "",
+        cfg.get("CLOUDDIVE_API_TOKEN") or "",
+        existing_sec.get("CNB_TOKEN") or "",
+        existing_sec.get("GITHUB_TOKEN") or "",
+        existing_sec.get("CLOUDDIVE_GH_TOKEN") or "",
+        existing_sec.get("CLOUDDIVE_API_TOKEN") or "",
+        existing_sec.get("CLOUDDIVE_ARCHIVE_KEY") or "",
+    ]
+
+    def _clean(text):
+        return _sanitize_secret_text(text, *secret_values)
+
+    checks = []
+    uninitialized_isolated = (
+        bot_mode == "isolated"
+        and profile not in ("", "default")
+        and not meta.get("explicit_config_dir")
+        and not meta.get("initialized")
+    )
+
+    # 1. Config & repository check
+    if uninitialized_isolated:
+        is_def_proj = project in ("", DEFAULT_PROJECT)
+        proj_flag = "" if is_def_proj else f"--project {project} "
+        checks.append({
+            "id": "config",
+            "name": "Configuration & Repository",
+            "status": "fail",
+            "initialized": False,
+            "backend": backend,
+            "repo": "",
+            "message": f"Isolated profile '{identity}' is not initialized (missing {paths['config_file']}).",
+            "fix": (
+                f"Run `clouddive {proj_flag}profile init {profile} --create-repo`, "
+                f"enable `clouddive {proj_flag}profile mode isolated --auto-create`, "
+                f"or switch to `clouddive {proj_flag}profile mode shared`."
+            ),
+        })
+    elif not repo:
+        checks.append({
+            "id": "config",
+            "name": "Configuration & Repository",
+            "status": "fail",
+            "initialized": False,
+            "backend": backend,
+            "repo": "",
+            "message": "CLOUDDIVE_REPO is not configured (neither CNB nor GitHub backend initialized).",
+            "fix": (
+                f"Option 1 (CNB China free): create token at {CNB_TOKEN_CREATE_URL}, then run "
+                "`clouddive init --backend cnb --repo <org>/<private-repo> --generate-keys`. "
+                "Option 2 (GitHub Codespaces free 60h/mo): run `gh auth login -s codespace,repo` "
+                f"(or create PAT at {GITHUB_TOKEN_CREATE_URL}), then run "
+                "`clouddive init --backend github --repo <user>/<private-repo> --generate-keys`. "
+                "Or run interactive setup: `clouddive init`."
+            ),
+            "urls": {
+                "cnbToken": CNB_TOKEN_CREATE_URL,
+                "githubToken": GITHUB_TOKEN_CREATE_URL,
+            },
+        })
+    elif backend == "github" and "/" not in repo:
+        checks.append({
+            "id": "config",
+            "name": "Configuration & Repository",
+            "status": "fail",
+            "initialized": True,
+            "backend": backend,
+            "repo": repo,
+            "message": f"CLOUDDIVE_REPO '{repo}' for GitHub backend must use '<owner>/<repo>' format.",
+            "fix": "Run `clouddive init --backend github --repo <user>/<private-repo> --generate-keys`.",
+        })
+    else:
+        checks.append({
+            "id": "config",
+            "name": "Configuration & Repository",
+            "status": "pass",
+            "initialized": True,
+            "backend": backend,
+            "repo": repo,
+            "message": f"Configured backend={backend}, repo={repo} (identity={identity}, mode={bot_mode}).",
+        })
+
+    # 2. Platform token presence + read-only verification
+    token_verification = None
+    if backend == "github":
+        gh_tok = str(cfg.get("GITHUB_TOKEN") or "").strip()
+        if not gh_tok:
+            checks.append({
+                "id": "platform_token",
+                "name": "GitHub Token & Scopes",
+                "status": "fail",
+                "backend": "github",
+                "present": False,
+                "verified": False,
+                "url": GITHUB_TOKEN_CREATE_URL,
+                "requiredScopes": list(GITHUB_REQUIRED_SCOPES),
+                "message": "GITHUB_TOKEN is missing for GitHub Codespaces backend.",
+                "fix": (
+                    "Run `gh auth login -s codespace,repo` (or `gh auth refresh -s codespace`), "
+                    f"or create a pre-scoped PAT at {GITHUB_TOKEN_CREATE_URL} and run `clouddive init --backend github`."
+                ),
+            })
+        elif skip_network:
+            checks.append({
+                "id": "platform_token",
+                "name": "GitHub Token & Scopes",
+                "status": "pass",
+                "backend": "github",
+                "present": True,
+                "verified": False,
+                "message": "GITHUB_TOKEN is configured (live API verification skipped).",
+            })
+        else:
+            token_verification = verify_github_token(gh_tok, api_endpoint=cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"])
+            chk = {
+                "id": "platform_token",
+                "name": "GitHub Token & Scopes",
+                "backend": "github",
+                "present": True,
+                "verified": bool(token_verification.get("ok")),
+                "authenticated": bool(token_verification.get("authenticated")),
+                "httpStatus": token_verification.get("httpStatus"),
+                "user": token_verification.get("user", ""),
+                "scopesKnown": token_verification.get("scopesKnown"),
+                "scopes": token_verification.get("scopes", []),
+                "hasCodespaceScope": token_verification.get("hasCodespaceScope"),
+                "hasRepoScope": token_verification.get("hasRepoScope"),
+                "missingScopes": token_verification.get("missingScopes", []),
+                "message": _clean(token_verification.get("message", "")),
+            }
+            if token_verification.get("ok"):
+                chk["status"] = "pass"
+            elif token_verification.get("authenticated") and token_verification.get("missingScopes"):
+                chk["status"] = "fail"
+                chk["url"] = GITHUB_TOKEN_CREATE_URL
+                chk["requiredScopes"] = list(GITHUB_REQUIRED_SCOPES)
+                if "codespace" in token_verification["missingScopes"]:
+                    chk["fix"] = (
+                        "Run `gh auth refresh -s codespace` (or `gh auth login -s codespace,repo`), "
+                        f"or create a pre-scoped PAT at {GITHUB_TOKEN_CREATE_URL}."
+                    )
+                else:
+                    chk["fix"] = (
+                        "Run `gh auth login -s codespace,repo`, "
+                        f"or create a pre-scoped PAT at {GITHUB_TOKEN_CREATE_URL}."
+                    )
+            elif token_verification.get("networkError"):
+                chk["status"] = "warn"
+                chk["networkError"] = True
+                chk["fix"] = "Check network connectivity to GitHub API or re-run with `--skip-network`."
+            else:
+                chk["status"] = "fail"
+                chk["url"] = GITHUB_TOKEN_CREATE_URL
+                chk["requiredScopes"] = list(GITHUB_REQUIRED_SCOPES)
+                chk["fix"] = (
+                    "Re-authenticate with `gh auth login -s codespace,repo` (or `gh auth refresh -s codespace`), "
+                    f"or create a pre-scoped PAT at {GITHUB_TOKEN_CREATE_URL} and update via `clouddive init --backend github`."
+                )
+            checks.append(chk)
+    else:
+        cnb_tok = str(cfg.get("CNB_TOKEN") or "").strip()
+        if not cnb_tok:
+            checks.append({
+                "id": "platform_token",
+                "name": "CNB Token",
+                "status": "fail",
+                "backend": "cnb",
+                "present": False,
+                "verified": False,
+                "url": CNB_TOKEN_CREATE_URL,
+                "requiredScopes": list(CNB_REQUIRED_SCOPES),
+                "optionalScopes": [CNB_AUTO_CREATE_SCOPE],
+                "message": "CNB_TOKEN is missing.",
+                "fix": (
+                    f"Create a CNB token at {CNB_TOKEN_CREATE_URL} with scopes: "
+                    f"{', '.join(CNB_REQUIRED_SCOPES)} (add {CNB_AUTO_CREATE_SCOPE} for automatic private repo creation), "
+                    "then run `clouddive init --backend cnb`."
+                ),
+            })
+        elif skip_network:
+            checks.append({
+                "id": "platform_token",
+                "name": "CNB Token",
+                "status": "pass",
+                "backend": "cnb",
+                "present": True,
+                "verified": False,
+                "message": "CNB_TOKEN is configured (live API verification skipped).",
+            })
+        else:
+            token_verification = verify_cnb_token(cnb_tok, api_endpoint=cfg["CLOUDDIVE_API_ENDPOINT"])
+            chk = {
+                "id": "platform_token",
+                "name": "CNB Token",
+                "backend": "cnb",
+                "present": True,
+                "verified": bool(token_verification.get("ok")),
+                "authenticated": bool(token_verification.get("authenticated")),
+                "httpStatus": token_verification.get("httpStatus"),
+                "user": token_verification.get("user", ""),
+                "message": _clean(token_verification.get("message", "")),
+            }
+            if token_verification.get("ok"):
+                chk["status"] = "pass"
+            elif token_verification.get("networkError"):
+                chk["status"] = "warn"
+                chk["networkError"] = True
+                chk["fix"] = "Check network connectivity to CNB API or re-run with `--skip-network`."
+            else:
+                chk["status"] = "fail"
+                chk["url"] = CNB_TOKEN_CREATE_URL
+                chk["requiredScopes"] = list(CNB_REQUIRED_SCOPES)
+                chk["optionalScopes"] = [CNB_AUTO_CREATE_SCOPE]
+                chk["fix"] = (
+                    f"Create or regenerate CNB_TOKEN at {CNB_TOKEN_CREATE_URL} with scopes: "
+                    f"{', '.join(CNB_REQUIRED_SCOPES)} (add {CNB_AUTO_CREATE_SCOPE} for auto-create), "
+                    "then run `clouddive init --backend cnb`."
+                )
+            checks.append(chk)
+
+    # 3. Gateway API token check
+    has_api_token = bool(str(cfg.get("CLOUDDIVE_API_TOKEN") or "").strip())
+    if has_api_token:
+        checks.append({
+            "id": "api_token",
+            "name": "Gateway API Token",
+            "status": "pass",
+            "present": True,
+            "message": "CLOUDDIVE_API_TOKEN is configured.",
+        })
+    else:
+        checks.append({
+            "id": "api_token",
+            "name": "Gateway API Token",
+            "status": "fail",
+            "present": False,
+            "message": "CLOUDDIVE_API_TOKEN is missing.",
+            "fix": (
+                f"Run `clouddive init --backend {backend} --generate-keys` "
+                f"or set CLOUDDIVE_API_TOKEN in {paths['secrets_file']} (chmod 0600)."
+            ),
+        })
+
+    # 4. secrets.env file permissions (0600)
+    sec_check_path = paths["secrets_file"]
+    if not sec_check_path.is_file() and meta.get("inherited_from_root") and meta["root_secrets_file"].is_file():
+        sec_check_path = meta["root_secrets_file"]
+    if sec_check_path.is_file():
+        sec_mode = stat.S_IMODE(sec_check_path.stat().st_mode)
+        sec_mode_str = f"0{sec_mode:03o}"
+        if sec_mode == 0o600:
+            checks.append({
+                "id": "secrets_permissions",
+                "name": "Secrets File Permissions",
+                "status": "pass",
+                "exists": True,
+                "path": str(sec_check_path),
+                "mode": sec_mode_str,
+                "is0600": True,
+                "message": f"{sec_check_path} permissions are {sec_mode_str} (0600).",
+            })
+        else:
+            checks.append({
+                "id": "secrets_permissions",
+                "name": "Secrets File Permissions",
+                "status": "warn",
+                "exists": True,
+                "path": str(sec_check_path),
+                "mode": sec_mode_str,
+                "is0600": False,
+                "message": f"{sec_check_path} has permissions {sec_mode_str} (expected 0600).",
+                "fix": f"chmod 600 {sec_check_path}",
+            })
+    else:
+        has_any_token = has_api_token and bool(cfg.get("GITHUB_TOKEN") if backend == "github" else cfg.get("CNB_TOKEN"))
+        checks.append({
+            "id": "secrets_permissions",
+            "name": "Secrets File Permissions",
+            "status": "pass" if has_any_token else "warn",
+            "exists": False,
+            "path": str(paths["secrets_file"]),
+            "mode": None,
+            "is0600": None,
+            "message": (
+                f"{paths['secrets_file']} does not exist (using environment/CLI credentials)."
+                if has_any_token
+                else f"{paths['secrets_file']} does not exist yet."
+            ),
+            **({} if has_any_token else {"fix": "Run `clouddive init --generate-keys` to create 0600 secrets.env."}),
+        })
+
+    # 5. Local dependencies
+    env_path = env.get("PATH")
+    py_path = shutil.which("python3", path=env_path) or sys.executable
+    node_path = shutil.which("node", path=env_path)
+    git_path = shutil.which("git", path=env_path)
+    gh_disabled = _is_gh_cli_disabled(env)
+    gh_path = None if gh_disabled else shutil.which("gh", path=env_path)
+    orca_path = shutil.which("orca", path=env_path)
+
+    dependencies = {
+        "python3": {"present": bool(py_path), "path": py_path or "", "version": platform.python_version(), "required": True},
+        "node": {"present": bool(node_path), "path": node_path or "", "required": False, "note": "Needed for local `clouddive live`"},
+        "git": {"present": bool(git_path), "path": git_path or "", "required": False, "note": "Needed for CNB auto-provisioning"},
+        "gh": {
+            "present": bool(gh_path),
+            "path": gh_path or "",
+            "required": False,
+            "disabledByEnv": gh_disabled,
+            "note": "Recommended for GitHub Codespaces auth & auto-secrets",
+        },
+        "orca": {"present": bool(orca_path), "path": orca_path or "", "required": False, "note": "Optional for `--orca-tab`"},
+    }
+    missing_recommended = []
+    if not git_path:
+        missing_recommended.append("git")
+    if not node_path:
+        missing_recommended.append("node")
+    if backend == "github" and not gh_path and not gh_disabled:
+        missing_recommended.append("gh")
+
+    if not py_path:
+        dep_status = "fail"
+        dep_msg = "python3 was not found in PATH."
+        dep_fix = "Install Python 3 and ensure `python3` is on PATH."
+    elif missing_recommended:
+        dep_status = "warn"
+        dep_msg = f"Optional/recommended local tool(s) missing: {', '.join(missing_recommended)}."
+        dep_fix = "Install missing optional tools as needed (e.g. `brew install git node gh` on macOS)."
+    else:
+        dep_status = "pass"
+        present_names = [k for k, v in dependencies.items() if v["present"]]
+        dep_msg = f"Local dependencies ready ({', '.join(present_names)})."
+        dep_fix = ""
+
+    dep_check = {
+        "id": "dependencies",
+        "name": "Local Dependencies",
+        "status": dep_status,
+        "dependencies": dependencies,
+        "message": dep_msg,
+    }
+    if dep_fix:
+        dep_check["fix"] = dep_fix
+    checks.append(dep_check)
+
+    has_fail = any(c["status"] == "fail" for c in checks)
+    has_warn = any(c["status"] == "warn" for c in checks)
+    overall_status = "fail" if has_fail else ("warn" if has_warn else "ok")
+    recommendations = []
+    for c in checks:
+        fix = c.get("fix")
+        if fix and fix not in recommendations:
+            recommendations.append(_clean(fix))
+
+    return {
+        "ok": not has_fail,
+        "status": overall_status,
+        "project": project,
+        "profile": profile,
+        "identity": identity,
+        "botMode": bot_mode,
+        "backend": backend,
+        "repo": repo,
+        "initialized": bool(repo) and not uninitialized_isolated,
+        "configFile": str(paths["config_file"]),
+        "secretsFile": str(paths["secrets_file"]),
+        "checks": checks,
+        "dependencies": dependencies,
+        "tokenVerification": token_verification,
+        "recommendations": recommendations,
+    }
 
 
 _FALLBACK_CNB_YML_TEMPLATE = """# Auto-generated by CloudDive for your private CNB repository.
@@ -2069,8 +2853,7 @@ def provision_cnb_private_repo(
         raise CloudDiveError(f"Invalid CNB repo slug '{repo_slug}'.")
     if not cnb_token:
         raise CloudDiveError(
-            "CNB_TOKEN is required to create or verify a private CNB repository. "
-            "Configure it in ~/.config/clouddive/secrets.env or pass --cnb-token."
+            _format_missing_cnb_token_error("CNB_TOKEN is required to create or verify a private CNB repository.")
         )
 
     tmp_cfg = {"CLOUDDIVE_API_ENDPOINT": api_endpoint.rstrip("/"), "CNB_TOKEN": cnb_token}
@@ -2186,8 +2969,7 @@ def provision_github_private_repo(
     owner, repo_name = parts
     if not github_token:
         raise CloudDiveError(
-            "GITHUB_TOKEN is required to create or verify a private GitHub repository. "
-            "Run `gh auth refresh -s codespace,repo` or pass --github-token."
+            _format_missing_github_token_error("GITHUB_TOKEN is required to create or verify a private GitHub repository.")
         )
 
     tmp_cfg = {"CLOUDDIVE_GITHUB_API_ENDPOINT": api_endpoint.rstrip("/"), "GITHUB_TOKEN": github_token}
@@ -4579,10 +5361,18 @@ def run_mcp_stdio(cfg):
 
 def cmd_init(cfg, args):
     target_backend = getattr(args, "init_backend", None) or getattr(args, "backend", None)
+    env = cfg.get("_env") or os.environ
+    force_interactive = getattr(args, "interactive", False) or parse_bool_flag(
+        env.get("CLOUDDIVE_FORCE_INTERACTIVE"), default=False
+    )
+    has_direct_flags = bool(args.repo and (args.cnb_token or args.github_token or args.generate_keys))
     interactive = (
-        sys.stdin.isatty()
-        and not args.non_interactive
-        and not (args.repo and (args.cnb_token or args.github_token or args.generate_keys))
+        not args.non_interactive
+        and (
+            force_interactive
+            or (sys.stdin.isatty() and not has_direct_flags)
+            or (not sys.stdin.isatty() and not args.repo and not has_direct_flags)
+        )
     )
     out = op_init(
         cfg,
@@ -4601,11 +5391,13 @@ def cmd_init(cfg, args):
         generate_keys=args.generate_keys,
         force=args.force,
         interactive=interactive,
+        skip_verify=getattr(args, "skip_verify", False),
+        quiet_stdout=args.json,
     )
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
-        print("CloudDive configuration saved:")
+        print("\nCloudDive configuration saved:")
         print(f"  Backend:      {out['backend']}")
         print(f"  Repo:         {out['repo']}")
         if out.get("machine"):
@@ -4613,7 +5405,7 @@ def cmd_init(cfg, args):
         print(f"  Config file:  {out['configFile']}")
         print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
         if out.get("githubSecretsSnippet"):
-            print("\nAdd these secrets in GitHub -> Repo Settings -> Secrets and variables -> Codespaces:")
+            print(f"\nAdd these secrets in GitHub -> https://github.com/{out['repo']}/settings/secrets/codespaces:")
             print("---")
             print(out["githubSecretsSnippet"].rstrip())
             print("---")
@@ -4624,6 +5416,38 @@ def cmd_init(cfg, args):
             print("---")
             print(out["secretYamlSnippet"].rstrip())
             print("---")
+        print("\nNext steps:")
+        print("  1. Verify config, tokens & permissions:  clouddive doctor")
+        if out["backend"] == "github":
+            print("  2. Boot your cloud desktop on demand:    clouddive up --backend github")
+        else:
+            print("  2. Boot your cloud desktop on demand:    clouddive up")
+        print("  3. Optional (multi-bot isolated repos):  clouddive profile mode isolated --auto-create")
+
+
+def cmd_doctor(cfg, args):
+    out = op_doctor(cfg, skip_network=getattr(args, "skip_network", False))
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"CloudDive Doctor | Status: {out['status'].upper()} | Backend: {out['backend']} "
+            f"| Mode: {out['botMode']} | Identity: {out['identity']} | Repo: {out['repo'] or '(not configured)'}"
+        )
+        icons = {"pass": "✓ PASS", "warn": "! WARN", "fail": "✗ FAIL", "skip": "- SKIP"}
+        for c in out["checks"]:
+            tag = icons.get(c["status"], c["status"].upper())
+            print(f"  [{tag}] {c['name']}: {c['message']}")
+            if c.get("url"):
+                print(f"           Link: {c['url']}")
+            if c.get("fix"):
+                print(f"           Fix:  {c['fix']}")
+        if out["ok"]:
+            print("\nDoctor summary: ready to use (`clouddive up`).")
+        else:
+            print("\nDoctor summary: action required before booting (`clouddive init` or follow fixes above).")
+    if not out["ok"]:
+        sys.exit(1)
 
 
 def cmd_up(cfg, args):
@@ -5398,7 +6222,7 @@ def build_parser():
                 help="Override multi-bot routing mode (shared or isolated)",
             )
 
-    p_init = sub.add_parser("init", help="Initialize ~/.config/clouddive/config.env and secrets.env (0600)")
+    p_init = sub.add_parser("init", help="Initialize ~/.config/clouddive/config.env and secrets.env (0600) via 3-step wizard or flags")
     add_profile_args(p_init)
     p_init.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
     p_init.add_argument("--repo", dest="repo", default=None, help="Private repository slug (e.g. your-org/my-clouddive or your-user/my-clouddive)")
@@ -5413,10 +6237,18 @@ def build_parser():
     p_init.add_argument("--api-token", default=None)
     p_init.add_argument("--archive-key", default=None)
     p_init.add_argument("--generate-keys", action="store_true", help="Generate random API token and archive encryption key")
+    p_init.add_argument("--skip-verify", dest="skip_verify", action="store_true", help="Skip live read-only token verification during interactive init")
+    p_init.add_argument("--interactive", action="store_true", help="Force the 3-step interactive setup wizard")
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true")
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=cmd_init)
+
+    p_doc = sub.add_parser("doctor", help="Read-only health check for CloudDive config, tokens, GitHub scopes, 0600 permissions, and local dependencies")
+    add_profile_args(p_doc)
+    p_doc.add_argument("--skip-network", dest="skip_network", action="store_true", help="Skip live read-only token API checks")
+    p_doc.add_argument("--json", action="store_true")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_pj = sub.add_parser("project", help="Inspect multi-service/app project namespaces under ~/.config/clouddive/projects/")
     add_project_arg(p_pj)
