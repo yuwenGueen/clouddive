@@ -1,0 +1,3266 @@
+#!/usr/bin/env python3
+"""CloudDive CLI and standard JSON-RPC 2.0 stdio MCP Server.
+
+Zero external dependencies (Python 3 standard library only).
+Reads non-secret settings from ~/.config/clouddive/config.env, secrets from
+~/.config/clouddive/secrets.env (chmod 0600), and environment variable overrides.
+"""
+
+import argparse
+import datetime
+import getpass
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "1.0.0"
+DEFAULT_BACKEND = "cnb"
+VALID_BACKENDS = ("cnb", "github")
+DEFAULT_API_ENDPOINT = "https://api.cnb.cool"
+DEFAULT_GITHUB_API_ENDPOINT = "https://api.github.com"
+DEFAULT_GITHUB_MACHINE = "basicLinux32gb"
+DEFAULT_GITHUB_PORT_URL_TEMPLATE = "https://{name}-{port}.app.github.dev"
+DEFAULT_PORT = "18866"
+DEFAULT_STATE_TAG = "state-store"
+DEFAULT_BRANCH = "main"
+GITHUB_ACTIVE_STATES = {
+    "Available",
+    "Starting",
+    "Provisioning",
+    "Rebuilding",
+    "Queued",
+    "Awaiting",
+    "Updating",
+    "Created",
+}
+GITHUB_TERMINAL_ERROR_STATES = {"Failed", "Deleted", "Unavailable", "Exporting"}
+
+
+class CloudDiveError(Exception):
+    """Structured operational error used across CLI and MCP modes."""
+
+    def __init__(self, message, exit_code=1, details=None):
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.details = details
+
+
+def get_config_paths(env=None):
+    env = os.environ if env is None else env
+    config_dir = Path(env.get("CLOUDDIVE_CONFIG_DIR", str(Path.home() / ".config" / "clouddive")))
+    config_file = Path(env.get("CLOUDDIVE_CONFIG_FILE", str(config_dir / "config.env")))
+    secrets_file = Path(env.get("CLOUDDIVE_SECRETS_FILE", str(config_dir / "secrets.env")))
+    state_file = config_dir / "state.json"
+    return {
+        "config_dir": config_dir,
+        "config_file": config_file,
+        "secrets_file": secrets_file,
+        "state_file": state_file,
+    }
+
+
+def parse_env_file(path):
+    values = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text("utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+            v = v[1:-1]
+        if k:
+            values[k] = v
+    return values
+
+
+def normalize_backend(raw):
+    val = str(raw or "").strip().lower()
+    if not val:
+        return DEFAULT_BACKEND
+    if val in ("gh", "codespaces", "codespace"):
+        return "github"
+    if val not in VALID_BACKENDS:
+        raise CloudDiveError(f"Unsupported backend '{raw}'. Use one of: {', '.join(VALID_BACKENDS)}.")
+    return val
+
+
+def detect_gh_cli_token(env=None):
+    env = os.environ if env is None else env
+    if env.get("CLOUDDIVE_DISABLE_GH_CLI"):
+        return ""
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return ""
+    try:
+        proc = subprocess.run(
+            [gh_bin, "auth", "token"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def load_config(env=None, repo_override=None, backend_override=None):
+    env = os.environ if env is None else env
+    paths = get_config_paths(env)
+    cfg = {
+        "CLOUDDIVE_BACKEND": DEFAULT_BACKEND,
+        "CLOUDDIVE_REPO": "",
+        "CLOUDDIVE_PORT": DEFAULT_PORT,
+        "CLOUDDIVE_STATE_TAG": DEFAULT_STATE_TAG,
+        "CLOUDDIVE_API_ENDPOINT": DEFAULT_API_ENDPOINT,
+        "CLOUDDIVE_GITHUB_API_ENDPOINT": DEFAULT_GITHUB_API_ENDPOINT,
+        "CLOUDDIVE_GITHUB_MACHINE": DEFAULT_GITHUB_MACHINE,
+        "CLOUDDIVE_GITHUB_LOCATION": "",
+        "CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE": DEFAULT_GITHUB_PORT_URL_TEMPLATE,
+        "CLOUDDIVE_DEFAULT_BRANCH": DEFAULT_BRANCH,
+        "CLOUDDIVE_API_TOKEN": "",
+        "CNB_TOKEN": "",
+        "GITHUB_TOKEN": "",
+    }
+
+    for path in (paths["config_file"], paths["secrets_file"]):
+        parsed = parse_env_file(path)
+        for k, v in parsed.items():
+            if k in cfg and v != "":
+                cfg[k] = v
+        if not cfg["GITHUB_TOKEN"] and parsed.get("CLOUDDIVE_GH_TOKEN"):
+            cfg["GITHUB_TOKEN"] = parsed["CLOUDDIVE_GH_TOKEN"]
+
+    # Environment variables always take precedence over files.
+    for k in list(cfg.keys()):
+        if env.get(k):
+            cfg[k] = env[k].strip()
+
+    if not env.get("CLOUDDIVE_API_ENDPOINT") and env.get("CNB_API_ENDPOINT"):
+        cfg["CLOUDDIVE_API_ENDPOINT"] = env["CNB_API_ENDPOINT"].strip()
+    if not env.get("CLOUDDIVE_GITHUB_API_ENDPOINT") and env.get("GITHUB_API_URL"):
+        cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"] = env["GITHUB_API_URL"].strip()
+    if not env.get("GITHUB_TOKEN"):
+        for alias in ("CLOUDDIVE_GH_TOKEN", "GH_TOKEN"):
+            if env.get(alias):
+                cfg["GITHUB_TOKEN"] = env[alias].strip()
+                break
+
+    if backend_override:
+        cfg["CLOUDDIVE_BACKEND"] = backend_override
+    cfg["CLOUDDIVE_BACKEND"] = normalize_backend(cfg["CLOUDDIVE_BACKEND"])
+
+    if repo_override:
+        cfg["CLOUDDIVE_REPO"] = repo_override.strip()
+
+    cfg["CLOUDDIVE_REPO"] = cfg["CLOUDDIVE_REPO"].strip().strip("/")
+    cfg["CLOUDDIVE_API_ENDPOINT"] = cfg["CLOUDDIVE_API_ENDPOINT"].rstrip("/") or DEFAULT_API_ENDPOINT
+    cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"] = (
+        cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"].rstrip("/") or DEFAULT_GITHUB_API_ENDPOINT
+    )
+    cfg["CLOUDDIVE_GITHUB_MACHINE"] = cfg["CLOUDDIVE_GITHUB_MACHINE"].strip() or DEFAULT_GITHUB_MACHINE
+    cfg["CLOUDDIVE_GITHUB_LOCATION"] = cfg["CLOUDDIVE_GITHUB_LOCATION"].strip()
+    cfg["CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE"] = (
+        cfg["CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE"].strip() or DEFAULT_GITHUB_PORT_URL_TEMPLATE
+    )
+
+    if cfg["CLOUDDIVE_BACKEND"] == "cnb" and not cfg["CNB_TOKEN"] and not env.get("CLOUDDIVE_DISABLE_GIT_CREDENTIAL"):
+        try:
+            proc = subprocess.run(
+                ["git", "credential", "fill"],
+                input="protocol=https\nhost=cnb.cool\n\n",
+                text=True,
+                capture_output=True,
+                timeout=5,
+            )
+            for line in proc.stdout.splitlines():
+                if line.startswith("password="):
+                    cfg["CNB_TOKEN"] = line.split("=", 1)[1].strip()
+                    break
+        except Exception:
+            pass
+    elif cfg["CLOUDDIVE_BACKEND"] == "github" and not cfg["GITHUB_TOKEN"]:
+        cfg["GITHUB_TOKEN"] = detect_gh_cli_token(env)
+
+    cfg["_paths"] = paths
+    cfg["_env"] = env
+    return cfg
+
+
+def require_config(cfg, need_api_token=True, need_repo=True):
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    if need_repo and not cfg.get("CLOUDDIVE_REPO"):
+        hint = (
+            "clouddive init --backend github --repo <owner>/<private-repo>"
+            if backend == "github"
+            else "clouddive init --repo <org>/<private-repo>"
+        )
+        raise CloudDiveError(
+            f"CLOUDDIVE_REPO is not configured. Run `{hint}` "
+            "or set CLOUDDIVE_REPO in ~/.config/clouddive/config.env."
+        )
+    if backend == "github":
+        if need_repo and "/" not in cfg.get("CLOUDDIVE_REPO", ""):
+            raise CloudDiveError("CLOUDDIVE_REPO for GitHub backend must use '<owner>/<repo>' format.")
+        if not cfg.get("GITHUB_TOKEN"):
+            raise CloudDiveError(
+                "GITHUB_TOKEN is missing for GitHub Codespaces backend. "
+                "Run `gh auth refresh -s codespace` or `clouddive init --backend github`, "
+                "or set GITHUB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+            )
+    else:
+        if not cfg.get("CNB_TOKEN"):
+            raise CloudDiveError(
+                "CNB_TOKEN is missing. Run `clouddive init` or set CNB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+            )
+    if need_api_token and not cfg.get("CLOUDDIVE_API_TOKEN"):
+        raise CloudDiveError(
+            "CLOUDDIVE_API_TOKEN is missing. Run `clouddive init` or set CLOUDDIVE_API_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+        )
+
+
+def write_secure_file(path, content, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def save_state(cfg, obj):
+    state_file = cfg["_paths"]["state_file"]
+    write_secure_file(state_file, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+
+
+def load_state(cfg):
+    try:
+        return json.loads(cfg["_paths"]["state_file"].read_text("utf-8"))
+    except Exception:
+        return {}
+
+
+def clear_state(cfg):
+    cfg["_paths"]["state_file"].unlink(missing_ok=True)
+
+
+def http_json(method, url, token=None, body=None, timeout=30, extra_headers=None):
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            if not raw.strip():
+                return r.status, {}
+            try:
+                return r.status, json.loads(raw)
+            except Exception:
+                return r.status, {"raw": raw[:500]}
+    except urllib.error.HTTPError as e:
+        try:
+            raw = e.read().decode("utf-8", "replace")
+        finally:
+            e.close()
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            parsed = {"raw": raw[:500]}
+        return e.code, parsed
+    except urllib.error.URLError as e:
+        raise CloudDiveError(f"Network error calling {url}: {e.reason}")
+
+
+def cnb_api(cfg, method, path, body=None, timeout=30):
+    return http_json(method, f"{cfg['CLOUDDIVE_API_ENDPOINT']}{path}", token=cfg["CNB_TOKEN"], body=body, timeout=timeout)
+
+
+def github_api(cfg, method, path, body=None, timeout=30):
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": f"clouddive/{VERSION}",
+    }
+    return http_json(
+        method,
+        f"{cfg['CLOUDDIVE_GITHUB_API_ENDPOINT']}{path}",
+        token=cfg["GITHUB_TOKEN"],
+        body=body,
+        timeout=timeout,
+        extra_headers=headers,
+    )
+
+
+def list_running_workspaces(cfg):
+    repo = urllib.parse.quote(cfg["CLOUDDIVE_REPO"], safe="")
+    status, data = cnb_api(cfg, "GET", f"/workspace/list?slug={repo}&status=running&page_size=20")
+    if status != 200:
+        raise CloudDiveError(f"Failed to list CNB workspaces: HTTP {status} {data}")
+    items = data.get("list") or []
+    return [w for w in items if w.get("slug") == cfg["CLOUDDIVE_REPO"] and w.get("status") == "running"]
+
+
+def workspace_base_url(cfg, ws):
+    bid = ws.get("business_id")
+    if not bid:
+        return ""
+    return f"https://{bid}-{cfg['CLOUDDIVE_PORT']}.cnb.run"
+
+
+def github_codespace_base_url(cfg, cs):
+    if isinstance(cs, dict) and cs.get("clouddive_base_url"):
+        return str(cs["clouddive_base_url"]).rstrip("/")
+    name = (cs.get("name") if isinstance(cs, dict) else str(cs or "")).strip()
+    if not name:
+        return ""
+    template = cfg.get("CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE") or DEFAULT_GITHUB_PORT_URL_TEMPLATE
+    return template.format(name=name, port=cfg["CLOUDDIVE_PORT"]).rstrip("/")
+
+
+class CnbBackend:
+    name = "cnb"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def list_running(self):
+        return list_running_workspaces(self.cfg)
+
+    def resolve_active(self):
+        running = self.list_running()
+        if not running:
+            clear_state(self.cfg)
+            raise CloudDiveError(f"No running workspace for {self.cfg['CLOUDDIVE_REPO']}. Run `clouddive up` first.")
+        ws = running[0]
+        base_url = workspace_base_url(self.cfg, ws)
+        if not base_url:
+            raise CloudDiveError(f"Running workspace {ws.get('sn')} has no business_id yet.")
+        state = {
+            "backend": "cnb",
+            "repo": self.cfg["CLOUDDIVE_REPO"],
+            "sn": ws.get("sn", ""),
+            "pipeline_id": ws.get("pipeline_id", ""),
+            "business_id": ws.get("business_id", ""),
+            "base_url": base_url,
+            "branch": ws.get("branch", ""),
+            "create_time": ws.get("create_time", ""),
+        }
+        save_state(self.cfg, state)
+        return state
+
+    def up(self, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+        cfg = self.cfg
+        repo = cfg["CLOUDDIVE_REPO"]
+        target_branch = branch or cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH
+        running = self.list_running()
+        started_new = False
+        sn = ""
+        build_log_url = ""
+
+        if running:
+            ws = running[0]
+            sn = ws.get("sn", "")
+        else:
+            st, res = cnb_api(cfg, "POST", f"/{repo}/-/workspace/start", {"branch": target_branch})
+            if st not in (200, 201):
+                raise CloudDiveError(f"Failed to start workspace: HTTP {st} {res}")
+            started_new = True
+            sn = res.get("sn", "")
+            build_log_url = res.get("buildLogUrl", "")
+            if log_stderr:
+                print(f"Starting CNB workspace for {repo} (branch={target_branch}, sn={sn})...", file=sys.stderr)
+
+        deadline = time.monotonic() + int(wait)
+        ws = None
+        while time.monotonic() < deadline:
+            running = self.list_running()
+            if sn:
+                ws = next((w for w in running if w.get("sn") == sn), None)
+            if not ws and running:
+                ws = running[0]
+                sn = ws.get("sn", "")
+            if ws and ws.get("business_id"):
+                break
+            if sn:
+                bst, binfo = cnb_api(cfg, "GET", f"/{repo}/-/build/status/{sn}")
+                if bst == 200 and binfo.get("status") in ("error", "failed", "cancel"):
+                    raise CloudDiveError(f"Workspace build {sn} ended with status={binfo.get('status')}. Log: {build_log_url}")
+            time.sleep(2)
+
+        if not ws or not ws.get("business_id"):
+            raise CloudDiveError(f"Timed out waiting for workspace {sn} to enter running state.")
+
+        base_url = workspace_base_url(cfg, ws)
+        if log_stderr:
+            print(f"Workspace running (sn={ws['sn']}, host={base_url}), waiting for gateway & restore...", file=sys.stderr)
+
+        health = None
+        last_err = ""
+        while time.monotonic() < deadline:
+            try:
+                hst, hdata = http_json("GET", f"{base_url}/health", timeout=8)
+                if hst == 200 and isinstance(hdata, dict) and hdata.get("ok") and hdata.get("ready"):
+                    health = hdata
+                    if hdata.get("chrome") and hdata.get("viewer"):
+                        break
+                    if time.monotonic() + 15 > deadline:
+                        break
+                else:
+                    last_err = f"HTTP {hst}"
+            except Exception as e:
+                last_err = str(e)
+
+            if sn:
+                bst, binfo = cnb_api(cfg, "GET", f"/{repo}/-/build/status/{sn}")
+                if bst == 200:
+                    if binfo.get("status") in ("error", "failed", "cancel"):
+                        raise CloudDiveError(f"Workspace {sn} failed during boot (status={binfo.get('status')}). Log: {build_log_url}")
+                    for pinfo in (binfo.get("pipelinesStatus") or {}).values():
+                        for stg in (pinfo.get("stages") or []):
+                            if stg.get("name") == "boot-clouddive" and stg.get("status") in ("error", "failed"):
+                                raise CloudDiveError(f"Workspace {sn} boot-clouddive stage failed. Log: {build_log_url}")
+            time.sleep(2)
+
+        if not health:
+            raise CloudDiveError(f"Timed out waiting for {base_url}/health ({last_err}).")
+
+        detail = {}
+        dst, ddata = cnb_api(cfg, "GET", f"/{repo}/-/workspace/detail/{ws['sn']}")
+        if dst == 200 and isinstance(ddata, dict):
+            detail = ddata
+
+        active = {
+            "backend": "cnb",
+            "repo": repo,
+            "sn": ws["sn"],
+            "pipeline_id": ws.get("pipeline_id", ""),
+            "business_id": ws["business_id"],
+            "base_url": base_url,
+            "branch": ws.get("branch", target_branch),
+            "webide_url": detail.get("webide", ""),
+            "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        save_state(cfg, active)
+
+        sst, status_data = gateway_api(cfg, active, "GET", "/status", timeout=20)
+        tst, ticket_data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+
+        viewer_url = ""
+        if tst == 200 and ticket_data.get("viewerPath"):
+            viewer_url = base_url + ticket_data["viewerPath"]
+
+        return {
+            "ok": True,
+            "backend": "cnb",
+            "startedNew": started_new,
+            "repo": repo,
+            "sn": active["sn"],
+            "businessId": active["business_id"],
+            "baseUrl": base_url,
+            "webideUrl": active["webide_url"],
+            "viewerUrl": viewer_url,
+            "health": health,
+            "status": status_data if sst == 200 else {},
+        }
+
+    def status(self):
+        cfg = self.cfg
+        running = self.list_running()
+        result = {"backend": "cnb", "repo": cfg["CLOUDDIVE_REPO"], "runningCount": len(running), "workspaces": []}
+        for w in running:
+            base_url = workspace_base_url(cfg, w)
+            entry = {
+                "sn": w.get("sn"),
+                "pipeline_id": w.get("pipeline_id"),
+                "business_id": w.get("business_id"),
+                "branch": w.get("branch"),
+                "create_time": w.get("create_time"),
+                "baseUrl": base_url,
+            }
+            if base_url:
+                try:
+                    st, sdata = http_json("GET", f"{base_url}/status", token=cfg["CLOUDDIVE_API_TOKEN"], timeout=10)
+                    entry["gatewayStatus"] = sdata if st == 200 else {"http": st}
+                except Exception as e:
+                    entry["gatewayStatus"] = {"error": str(e)}
+            result["workspaces"].append(entry)
+        return result
+
+    def down(self, *, no_save=False, keep_record=False, force=False, log_stderr=False):
+        cfg = self.cfg
+        running = self.list_running()
+        if not running:
+            clear_state(cfg)
+            return {
+                "ok": True,
+                "backend": "cnb",
+                "alreadyStopped": True,
+                "stopped": [],
+                "deleted": [],
+                "remainingRunning": 0,
+            }
+
+        stopped = []
+        deleted = []
+        save_results = []
+
+        for ws in running:
+            sn = ws["sn"]
+            base_url = workspace_base_url(cfg, ws)
+            if not no_save and base_url:
+                if log_stderr:
+                    print(f"Saving encrypted state from {sn} before shutdown...", file=sys.stderr)
+                st, sres = http_json(
+                    "POST",
+                    f"{base_url}/save",
+                    token=cfg["CLOUDDIVE_API_TOKEN"],
+                    body={"reason": "down", "force": bool(force), "restartChrome": False, "willShutdown": True},
+                    timeout=360,
+                )
+                save_results.append({"sn": sn, "http": st, **sres})
+                if st != 200 or not sres.get("ok"):
+                    raise CloudDiveError(
+                        f"Save failed on {sn} ({sres}). Aborting workspace destroy to prevent data loss! "
+                        "Re-run with --no-save to destroy without saving."
+                    )
+
+            if log_stderr:
+                print(f"Stopping CNB workspace {sn}...", file=sys.stderr)
+            st, stop_res = cnb_api(cfg, "POST", "/workspace/stop", {"sn": sn})
+            if st not in (200, 204):
+                raise CloudDiveError(f"Failed to stop workspace {sn}: HTTP {st} {stop_res}")
+            stopped.append(sn)
+
+            for _ in range(30):
+                cur_running = [w for w in self.list_running() if w.get("sn") == sn]
+                if not cur_running:
+                    break
+                time.sleep(1)
+
+            if not keep_record:
+                dst, del_res = cnb_api(cfg, "POST", "/workspace/delete", {"sn": sn})
+                if dst in (200, 204):
+                    deleted.append(sn)
+                elif log_stderr:
+                    print(f"Note: workspace/delete for {sn} returned HTTP {dst}: {del_res}", file=sys.stderr)
+
+        clear_state(cfg)
+        remaining = self.list_running()
+        return {
+            "ok": len(remaining) == 0,
+            "backend": "cnb",
+            "saved": save_results,
+            "stopped": stopped,
+            "deleted": deleted,
+            "remainingRunning": len(remaining),
+        }
+
+    def archives(self):
+        cfg = self.cfg
+        repo = cfg["CLOUDDIVE_REPO"]
+        tag = urllib.parse.quote(cfg["CLOUDDIVE_STATE_TAG"], safe="")
+        st, rel = cnb_api(cfg, "GET", f"/{repo}/-/releases/tags/{tag}")
+        if st == 404:
+            return {"backend": "cnb", "repo": repo, "tag": cfg["CLOUDDIVE_STATE_TAG"], "archives": []}
+        if st != 200:
+            raise CloudDiveError(f"Failed to query archives: HTTP {st} {rel}")
+        assets = [
+            {
+                "id": a.get("id"),
+                "name": a.get("name"),
+                "size": a.get("size"),
+                "updated_at": a.get("updated_at") or a.get("created_at"),
+            }
+            for a in (rel.get("assets") or [])
+            if str(a.get("name", "")).startswith("state-")
+        ]
+        assets.sort(key=lambda x: x["name"], reverse=True)
+        return {"backend": "cnb", "repo": repo, "tag": cfg["CLOUDDIVE_STATE_TAG"], "archives": assets}
+
+    def logs(self, *, sn="", stage=""):
+        cfg = self.cfg
+        repo = cfg["CLOUDDIVE_REPO"]
+        target_sn = sn or load_state(cfg).get("sn", "")
+        if not target_sn:
+            st, data = cnb_api(cfg, "GET", f"/{repo}/-/build/logs?page_size=5")
+            if st == 200 and data.get("data"):
+                target_sn = data["data"][0].get("sn", "")
+        if not target_sn:
+            raise CloudDiveError("No build SN specified or found.")
+        st, binfo = cnb_api(cfg, "GET", f"/{repo}/-/build/status/{target_sn}")
+        out = {"backend": "cnb", "sn": target_sn, "http": st, "status": binfo}
+        if stage and st == 200 and isinstance(binfo, dict):
+            matched = None
+            for pid, pinfo in (binfo.get("pipelinesStatus") or {}).items():
+                for stg in (pinfo.get("stages") or []):
+                    if stg.get("name") == stage or stg.get("id") == stage:
+                        matched = (pid, stg.get("id"), stg.get("name"))
+                        break
+                if matched:
+                    break
+            if matched:
+                pid, sid, sname = matched
+                lst, ldata = cnb_api(cfg, "GET", f"/{repo}/-/build/logs/stage/{target_sn}/{pid}/{sid}")
+                out["stageLog"] = {"pipelineId": pid, "stageId": sid, "stageName": sname, "http": lst, "data": ldata}
+        return out
+
+
+class GitHubBackend:
+    name = "github"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def _repo_parts(self):
+        repo = self.cfg["CLOUDDIVE_REPO"]
+        if "/" not in repo:
+            raise CloudDiveError("CLOUDDIVE_REPO must be '<owner>/<repo>' for GitHub backend.")
+        owner, name = repo.split("/", 1)
+        return urllib.parse.quote(owner, safe=""), urllib.parse.quote(name, safe="")
+
+    def list_all_codespaces(self):
+        owner, repo = self._repo_parts()
+        st, data = github_api(self.cfg, "GET", f"/repos/{owner}/{repo}/codespaces")
+        if st == 401 or st == 403:
+            raise CloudDiveError(
+                f"GitHub Codespaces API rejected credentials (HTTP {st}: {data.get('message', data)}). "
+                "Ensure your token has the `codespace` scope (run `gh auth refresh -s codespace`)."
+            )
+        if st != 200:
+            raise CloudDiveError(f"Failed to list GitHub Codespaces for {self.cfg['CLOUDDIVE_REPO']}: HTTP {st} {data}")
+        return list(data.get("codespaces") or [])
+
+    def list_running(self):
+        return [c for c in self.list_all_codespaces() if c.get("state") in GITHUB_ACTIVE_STATES]
+
+    def expose_port_public(self, codespace_name, log_stderr=False):
+        env = self.cfg.get("_env") or os.environ
+        if env.get("CLOUDDIVE_DISABLE_GH_CLI"):
+            return False
+        gh_bin = shutil.which("gh")
+        if not gh_bin:
+            return False
+        port = self.cfg["CLOUDDIVE_PORT"]
+        cmd_env = {**os.environ, "GH_TOKEN": self.cfg["GITHUB_TOKEN"], "GITHUB_TOKEN": self.cfg["GITHUB_TOKEN"]}
+        try:
+            proc = subprocess.run(
+                [gh_bin, "codespace", "ports", "visibility", f"{port}:public", "-c", codespace_name],
+                env=cmd_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode == 0:
+                return True
+            if log_stderr and proc.stderr.strip():
+                print(f"Note: gh port visibility hint: {proc.stderr.strip()[:200]}", file=sys.stderr)
+        except Exception:
+            pass
+        return False
+
+    def resolve_active(self):
+        running = self.list_running()
+        if not running:
+            clear_state(self.cfg)
+            raise CloudDiveError(
+                f"No running GitHub Codespace for {self.cfg['CLOUDDIVE_REPO']}. Run `clouddive up --backend github` first."
+            )
+        cs = next((c for c in running if c.get("state") == "Available"), running[0])
+        name = cs.get("name", "")
+        base_url = github_codespace_base_url(self.cfg, cs)
+        if not base_url:
+            raise CloudDiveError(f"Running Codespace {name} has no reachable forwarding URL.")
+        state = {
+            "backend": "github",
+            "repo": self.cfg["CLOUDDIVE_REPO"],
+            "sn": name,
+            "codespace_name": name,
+            "state": cs.get("state", ""),
+            "machine": (cs.get("machine") or {}).get("name", ""),
+            "location": cs.get("location", ""),
+            "base_url": base_url,
+            "branch": (cs.get("git_status") or {}).get("ref", ""),
+            "webide_url": cs.get("web_url", ""),
+            "create_time": cs.get("created_at", ""),
+        }
+        save_state(self.cfg, state)
+        return state
+
+    def up(self, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+        cfg = self.cfg
+        repo = cfg["CLOUDDIVE_REPO"]
+        owner, repo_name = self._repo_parts()
+        target_branch = branch or cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH
+        target_machine = (machine or cfg.get("CLOUDDIVE_GITHUB_MACHINE") or DEFAULT_GITHUB_MACHINE).strip()
+        target_location = (location if location is not None else cfg.get("CLOUDDIVE_GITHUB_LOCATION") or "").strip()
+
+        all_cs = self.list_all_codespaces()
+        active_list = [c for c in all_cs if c.get("state") in GITHUB_ACTIVE_STATES]
+        stopped_list = [c for c in all_cs if c.get("state") == "Shutdown"]
+
+        started_new = False
+        cs = None
+        name = ""
+
+        if active_list:
+            cs = next((c for c in active_list if c.get("state") == "Available"), active_list[0])
+            name = cs.get("name", "")
+        elif stopped_list:
+            cs = stopped_list[0]
+            name = cs.get("name", "")
+            st, res = github_api(cfg, "POST", f"/user/codespaces/{urllib.parse.quote(name, safe='')}/start")
+            if st not in (200, 201, 202):
+                raise CloudDiveError(f"Failed to start existing Codespace {name}: HTTP {st} {res}")
+            if isinstance(res, dict) and res.get("name"):
+                cs = res
+            started_new = True
+            if log_stderr:
+                print(f"Resuming GitHub Codespace {name} for {repo}...", file=sys.stderr)
+        else:
+            payload = {
+                "ref": target_branch,
+                "machine": target_machine,
+                "idle_timeout_minutes": 30,
+                "retention_period_minutes": 1440,
+            }
+            if target_location:
+                payload["location"] = target_location
+            st, res = github_api(cfg, "POST", f"/repos/{owner}/{repo_name}/codespaces", payload, timeout=45)
+            if st == 401 or st == 403:
+                raise CloudDiveError(
+                    f"Failed to create GitHub Codespace (HTTP {st}: {res.get('message', res)}). "
+                    "Ensure your token has the `codespace` scope (run `gh auth refresh -s codespace`)."
+                )
+            if st not in (200, 201, 202) or not isinstance(res, dict) or not res.get("name"):
+                raise CloudDiveError(f"Failed to create GitHub Codespace for {repo}: HTTP {st} {res}")
+            cs = res
+            name = res["name"]
+            started_new = True
+            if log_stderr:
+                print(
+                    f"Creating GitHub Codespace for {repo} (branch={target_branch}, machine={target_machine}, name={name})...",
+                    file=sys.stderr,
+                )
+
+        deadline = time.monotonic() + int(wait)
+        poll_interval = 0.05 if "127.0.0.1" in cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"] else 2.0
+
+        while time.monotonic() < deadline:
+            if cs and cs.get("state") == "Available":
+                break
+            st, info = github_api(cfg, "GET", f"/user/codespaces/{urllib.parse.quote(name, safe='')}")
+            if st == 200 and isinstance(info, dict):
+                cs = info
+                state_str = cs.get("state", "")
+                if state_str == "Available":
+                    break
+                if state_str in GITHUB_TERMINAL_ERROR_STATES:
+                    raise CloudDiveError(f"Codespace {name} entered terminal error state '{state_str}'.")
+            time.sleep(poll_interval)
+
+        if not cs or cs.get("state") != "Available":
+            raise CloudDiveError(f"Timed out waiting for GitHub Codespace {name} to become Available.")
+
+        port_exposed = self.expose_port_public(name, log_stderr=log_stderr)
+        base_url = github_codespace_base_url(cfg, cs)
+        if log_stderr:
+            print(f"Codespace Available (name={name}, host={base_url}), waiting for gateway & restore...", file=sys.stderr)
+
+        health = None
+        last_err = ""
+        retried_port = False
+        while time.monotonic() < deadline:
+            try:
+                hst, hdata = http_json("GET", f"{base_url}/health", timeout=8)
+                if hst == 200 and isinstance(hdata, dict) and hdata.get("ok") and hdata.get("ready"):
+                    health = hdata
+                    if hdata.get("chrome") and hdata.get("viewer"):
+                        break
+                    if time.monotonic() + 15 > deadline:
+                        break
+                else:
+                    last_err = f"HTTP {hst}"
+                    if hst in (302, 401, 403) and not retried_port:
+                        retried_port = True
+                        port_exposed = self.expose_port_public(name, log_stderr=log_stderr) or port_exposed
+            except Exception as e:
+                last_err = str(e)
+            time.sleep(poll_interval)
+
+        if not health:
+            raise CloudDiveError(
+                f"Timed out waiting for {base_url}/health ({last_err}). "
+                f"Ensure port {cfg['CLOUDDIVE_PORT']} is public (`gh codespace ports visibility {cfg['CLOUDDIVE_PORT']}:public -c {name}`)."
+            )
+
+        actual_machine = (cs.get("machine") or {}).get("name", target_machine)
+        actual_location = cs.get("location", target_location)
+        active = {
+            "backend": "github",
+            "repo": repo,
+            "sn": name,
+            "codespace_name": name,
+            "state": cs.get("state", "Available"),
+            "machine": actual_machine,
+            "location": actual_location,
+            "base_url": base_url,
+            "branch": (cs.get("git_status") or {}).get("ref", target_branch),
+            "webide_url": cs.get("web_url", ""),
+            "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        save_state(cfg, active)
+
+        sst, status_data = gateway_api(cfg, active, "GET", "/status", timeout=20)
+        tst, ticket_data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+
+        viewer_url = ""
+        if tst == 200 and ticket_data.get("viewerPath"):
+            viewer_url = base_url + ticket_data["viewerPath"]
+
+        return {
+            "ok": True,
+            "backend": "github",
+            "startedNew": started_new,
+            "repo": repo,
+            "sn": name,
+            "codespaceName": name,
+            "machine": actual_machine,
+            "location": actual_location,
+            "portVisibilityTriggered": port_exposed,
+            "baseUrl": base_url,
+            "webideUrl": active["webide_url"],
+            "viewerUrl": viewer_url,
+            "health": health,
+            "status": status_data if sst == 200 else {},
+        }
+
+    def status(self):
+        cfg = self.cfg
+        all_cs = self.list_all_codespaces()
+        running = [c for c in all_cs if c.get("state") in GITHUB_ACTIVE_STATES]
+        stopped = [c for c in all_cs if c.get("state") == "Shutdown"]
+        result = {
+            "backend": "github",
+            "repo": cfg["CLOUDDIVE_REPO"],
+            "runningCount": len(running),
+            "stoppedCount": len(stopped),
+            "workspaces": [],
+        }
+        for cs in running:
+            name = cs.get("name", "")
+            base_url = github_codespace_base_url(cfg, cs)
+            entry = {
+                "sn": name,
+                "codespaceName": name,
+                "state": cs.get("state"),
+                "machine": (cs.get("machine") or {}).get("name"),
+                "location": cs.get("location"),
+                "branch": (cs.get("git_status") or {}).get("ref"),
+                "create_time": cs.get("created_at"),
+                "webideUrl": cs.get("web_url"),
+                "baseUrl": base_url,
+            }
+            if base_url and cs.get("state") == "Available":
+                try:
+                    st, sdata = http_json("GET", f"{base_url}/status", token=cfg["CLOUDDIVE_API_TOKEN"], timeout=10)
+                    entry["gatewayStatus"] = sdata if st == 200 else {"http": st}
+                except Exception as e:
+                    entry["gatewayStatus"] = {"error": str(e)}
+            result["workspaces"].append(entry)
+        return result
+
+    def down(self, *, no_save=False, keep_record=False, force=False, log_stderr=False):
+        cfg = self.cfg
+        all_cs = self.list_all_codespaces()
+        running = [c for c in all_cs if c.get("state") in GITHUB_ACTIVE_STATES]
+        stopped_leftovers = [c for c in all_cs if c.get("state") == "Shutdown"]
+        targets = running if keep_record else (running + stopped_leftovers)
+
+        if not targets:
+            clear_state(cfg)
+            return {
+                "ok": True,
+                "backend": "github",
+                "alreadyStopped": True,
+                "stopped": [],
+                "deleted": [],
+                "remainingRunning": 0,
+            }
+
+        stopped = []
+        deleted = []
+        save_results = []
+        poll_interval = 0.05 if "127.0.0.1" in cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"] else 1.0
+
+        for cs in targets:
+            name = cs["name"]
+            is_available = cs.get("state") == "Available"
+            base_url = github_codespace_base_url(cfg, cs)
+            if is_available and not no_save and base_url:
+                if log_stderr:
+                    print(f"Saving encrypted state from Codespace {name} before destroy...", file=sys.stderr)
+                st, sres = http_json(
+                    "POST",
+                    f"{base_url}/save",
+                    token=cfg["CLOUDDIVE_API_TOKEN"],
+                    body={"reason": "down", "force": bool(force), "restartChrome": False, "willShutdown": True},
+                    timeout=360,
+                )
+                save_results.append({"sn": name, "http": st, **sres})
+                if st != 200 or not sres.get("ok"):
+                    raise CloudDiveError(
+                        f"Save failed on Codespace {name} ({sres}). Aborting destroy to prevent data loss! "
+                        "Re-run with --no-save to destroy without saving."
+                    )
+
+            encoded_name = urllib.parse.quote(name, safe="")
+            if keep_record:
+                if log_stderr:
+                    print(f"Stopping GitHub Codespace {name} (--keep-record)...", file=sys.stderr)
+                st, stop_res = github_api(cfg, "POST", f"/user/codespaces/{encoded_name}/stop")
+                if st not in (200, 202, 204):
+                    raise CloudDiveError(f"Failed to stop Codespace {name}: HTTP {st} {stop_res}")
+                stopped.append(name)
+            else:
+                if log_stderr:
+                    print(f"Destroying GitHub Codespace {name} (avoiding stopped 15GB storage usage)...", file=sys.stderr)
+                dst, del_res = github_api(cfg, "DELETE", f"/user/codespaces/{encoded_name}")
+                if dst not in (200, 202, 204):
+                    raise CloudDiveError(f"Failed to delete Codespace {name}: HTTP {dst} {del_res}")
+                stopped.append(name)
+                deleted.append(name)
+
+            for _ in range(30):
+                cur_running = [c for c in self.list_running() if c.get("name") == name]
+                if not cur_running:
+                    break
+                time.sleep(poll_interval)
+
+        clear_state(cfg)
+        remaining = self.list_running()
+        return {
+            "ok": len(remaining) == 0,
+            "backend": "github",
+            "saved": save_results,
+            "stopped": stopped,
+            "deleted": deleted,
+            "remainingRunning": len(remaining),
+        }
+
+    def archives(self):
+        cfg = self.cfg
+        repo = cfg["CLOUDDIVE_REPO"]
+        owner, repo_name = self._repo_parts()
+        tag = urllib.parse.quote(cfg["CLOUDDIVE_STATE_TAG"], safe="")
+        st, rel = github_api(cfg, "GET", f"/repos/{owner}/{repo_name}/releases/tags/{tag}")
+        if st == 404:
+            return {"backend": "github", "repo": repo, "tag": cfg["CLOUDDIVE_STATE_TAG"], "archives": []}
+        if st != 200:
+            raise CloudDiveError(f"Failed to query GitHub Release archives: HTTP {st} {rel}")
+        assets = [
+            {
+                "id": a.get("id"),
+                "name": a.get("name"),
+                "size": a.get("size"),
+                "updated_at": a.get("updated_at") or a.get("created_at"),
+            }
+            for a in (rel.get("assets") or [])
+            if str(a.get("name", "")).startswith("state-")
+        ]
+        assets.sort(key=lambda x: x["name"], reverse=True)
+        return {"backend": "github", "repo": repo, "tag": cfg["CLOUDDIVE_STATE_TAG"], "archives": assets}
+
+    def logs(self, *, sn="", stage=""):
+        cfg = self.cfg
+        target_name = sn or load_state(cfg).get("codespace_name") or load_state(cfg).get("sn", "")
+        if not target_name:
+            all_cs = self.list_all_codespaces()
+            if all_cs:
+                target_name = all_cs[0].get("name", "")
+        if not target_name:
+            raise CloudDiveError("No GitHub Codespace name specified or found.")
+        st, info = github_api(cfg, "GET", f"/user/codespaces/{urllib.parse.quote(target_name, safe='')}")
+        return {"backend": "github", "sn": target_name, "codespaceName": target_name, "http": st, "status": info}
+
+
+def get_backend(cfg):
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    if backend == "github":
+        return GitHubBackend(cfg)
+    return CnbBackend(cfg)
+
+
+def resolve_active(cfg):
+    return get_backend(cfg).resolve_active()
+
+
+def gateway_api(cfg, active, method, path, body=None, timeout=180):
+    url = active["base_url"].rstrip("/") + path
+    return http_json(method, url, token=cfg["CLOUDDIVE_API_TOKEN"], body=body, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Core Operations (shared by CLI subcommands and MCP tool handlers)
+# ---------------------------------------------------------------------------
+
+
+def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
+            cnb_token=None, github_token=None, machine=None, location=None, api_token=None, archive_key=None,
+            generate_keys=False, force=False, interactive=False):
+    paths = cfg["_paths"]
+    env = cfg.get("_env") or os.environ
+    existing_cfg = parse_env_file(paths["config_file"])
+    existing_sec = parse_env_file(paths["secrets_file"])
+
+    final_backend = normalize_backend(
+        backend or existing_cfg.get("CLOUDDIVE_BACKEND") or cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND
+    )
+    final_repo = (repo or existing_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    final_port = str(port or existing_cfg.get("CLOUDDIVE_PORT") or DEFAULT_PORT).strip()
+    final_tag = (state_tag or existing_cfg.get("CLOUDDIVE_STATE_TAG") or DEFAULT_STATE_TAG).strip()
+    final_branch = (branch or existing_cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH).strip()
+    final_api = (api_endpoint or existing_cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
+    final_gh_api = (
+        (api_endpoint if (final_backend == "github" and api_endpoint) else "")
+        or existing_cfg.get("CLOUDDIVE_GITHUB_API_ENDPOINT")
+        or DEFAULT_GITHUB_API_ENDPOINT
+    ).strip().rstrip("/")
+    final_machine = (machine or existing_cfg.get("CLOUDDIVE_GITHUB_MACHINE") or DEFAULT_GITHUB_MACHINE).strip()
+    final_location = (location if location is not None else existing_cfg.get("CLOUDDIVE_GITHUB_LOCATION") or "").strip()
+
+    final_cnb_token = (cnb_token or existing_sec.get("CNB_TOKEN") or "").strip()
+    final_gh_token = (
+        github_token
+        or existing_sec.get("GITHUB_TOKEN")
+        or existing_sec.get("CLOUDDIVE_GH_TOKEN")
+        or (env.get("GITHUB_TOKEN") or env.get("GH_TOKEN") or env.get("CLOUDDIVE_GH_TOKEN") or "")
+    ).strip()
+    if final_backend == "github" and not final_gh_token:
+        final_gh_token = detect_gh_cli_token(env)
+    final_api_token = (api_token or existing_sec.get("CLOUDDIVE_API_TOKEN") or "").strip()
+    final_archive_key = (archive_key or "").strip()
+
+    if interactive:
+        if not repo:
+            example = "your-user/my-clouddive" if final_backend == "github" else "my-org/my-clouddive"
+            label = "Private GitHub repo slug" if final_backend == "github" else "Private CNB repo slug"
+            val = input(f"{label} (e.g. {example}) [{final_repo}]: ").strip()
+            if val:
+                final_repo = val.strip("/")
+        if final_backend == "github":
+            if not github_token and not final_gh_token:
+                val = getpass.getpass("GitHub Token with `codespace` & `repo` scope (Enter to use `gh auth token` later): ").strip()
+                if val:
+                    final_gh_token = val
+        elif not cnb_token:
+            prompt = "CNB Personal Access Token (leave blank to keep existing): " if final_cnb_token else "CNB Personal Access Token: "
+            val = getpass.getpass(prompt).strip()
+            if val:
+                final_cnb_token = val
+        if not api_token:
+            prompt = "CLOUDDIVE_API_TOKEN (Enter to keep existing or auto-generate): " if final_api_token else "CLOUDDIVE_API_TOKEN (Enter to auto-generate): "
+            val = getpass.getpass(prompt).strip()
+            if val:
+                final_api_token = val
+        if not archive_key:
+            secret_target = "GitHub Codespaces Secrets" if final_backend == "github" else "CNB secrets YAML"
+            val = getpass.getpass(f"CLOUDDIVE_ARCHIVE_KEY for {secret_target} (Enter to auto-generate): ").strip()
+            if val:
+                final_archive_key = val
+
+    if not final_repo:
+        if final_backend == "github":
+            raise CloudDiveError("Private GitHub repo slug is required (e.g. --backend github --repo your-user/my-clouddive).")
+        raise CloudDiveError("Private CNB repo slug is required (e.g. --repo your-org/my-clouddive).")
+
+    generated_api_token = False
+    generated_archive_key = False
+    if generate_keys or (interactive and not final_api_token):
+        if not final_api_token or generate_keys:
+            final_api_token = secrets.token_hex(32)
+            generated_api_token = True
+    if generate_keys or (interactive and not final_archive_key):
+        if not final_archive_key or generate_keys:
+            final_archive_key = secrets.token_hex(32)
+            generated_archive_key = True
+
+    config_lines = [
+        "# CloudDive non-secret configuration",
+        f"CLOUDDIVE_BACKEND={final_backend}",
+        f"CLOUDDIVE_REPO={final_repo}",
+        f"CLOUDDIVE_PORT={final_port}",
+        f"CLOUDDIVE_STATE_TAG={final_tag}",
+        f"CLOUDDIVE_DEFAULT_BRANCH={final_branch}",
+    ]
+    if final_backend == "github":
+        config_lines.append(f"CLOUDDIVE_GITHUB_MACHINE={final_machine}")
+        if final_location:
+            config_lines.append(f"CLOUDDIVE_GITHUB_LOCATION={final_location}")
+        if final_gh_api != DEFAULT_GITHUB_API_ENDPOINT:
+            config_lines.append(f"CLOUDDIVE_GITHUB_API_ENDPOINT={final_gh_api}")
+    else:
+        config_lines.append(f"CLOUDDIVE_API_ENDPOINT={final_api}")
+    write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
+
+    secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
+    if final_cnb_token:
+        secrets_lines.append(f"CNB_TOKEN={final_cnb_token}")
+    if final_gh_token:
+        secrets_lines.append(f"GITHUB_TOKEN={final_gh_token}")
+    if final_api_token:
+        secrets_lines.append(f"CLOUDDIVE_API_TOKEN={final_api_token}")
+    write_secure_file(paths["secrets_file"], "\n".join(secrets_lines) + "\n", mode=0o600)
+
+    out = {
+        "ok": True,
+        "backend": final_backend,
+        "repo": final_repo,
+        "port": final_port,
+        "stateTag": final_tag,
+        "branch": final_branch,
+        "apiEndpoint": final_gh_api if final_backend == "github" else final_api,
+        "configFile": str(paths["config_file"]),
+        "secretsFile": str(paths["secrets_file"]),
+        "hasCnbToken": bool(final_cnb_token),
+        "hasGithubToken": bool(final_gh_token),
+        "hasApiToken": bool(final_api_token),
+        "generatedApiToken": generated_api_token,
+        "generatedArchiveKey": generated_archive_key,
+    }
+    if final_backend == "github":
+        out["machine"] = final_machine
+        if final_location:
+            out["location"] = final_location
+        if generated_api_token or generated_archive_key:
+            out["githubSecretsSnippet"] = (
+                f"# Add to GitHub repo `{final_repo}` -> Settings -> Secrets and variables -> Codespaces\n"
+                f"CLOUDDIVE_API_TOKEN={final_api_token}\n"
+                f"CLOUDDIVE_ARCHIVE_KEY={final_archive_key}\n"
+            )
+            out["ghRefreshHint"] = "gh auth refresh -s codespace"
+    elif generated_api_token or generated_archive_key:
+        out["secretYamlSnippet"] = (
+            f"allow_slugs:\n  - {final_repo}\n\n"
+            f"CLOUDDIVE_API_TOKEN: \"{final_api_token}\"\n"
+            f"CLOUDDIVE_ARCHIVE_KEY: \"{final_archive_key}\"\n"
+        )
+    return out
+
+
+def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+    require_config(cfg)
+    return get_backend(cfg).up(
+        branch=branch,
+        wait=wait,
+        machine=machine,
+        location=location,
+        log_stderr=log_stderr,
+    )
+
+
+def op_status(cfg):
+    require_config(cfg)
+    return get_backend(cfg).status()
+
+
+def op_exec(cfg, *, command, timeout=120, cwd="/workspace"):
+    require_config(cfg)
+    if not command or not str(command).strip():
+        raise CloudDiveError("Pass a non-empty command to execute.")
+    active = resolve_active(cfg)
+    st, data = gateway_api(
+        cfg,
+        active,
+        "POST",
+        "/exec",
+        {"command": str(command), "timeoutMs": int(timeout * 1000), "cwd": cwd or "/workspace"},
+        timeout=int(timeout) + 30,
+    )
+    if st != 200:
+        raise CloudDiveError(f"/exec failed: HTTP {st} {data}")
+    return data
+
+
+def op_upload(cfg, *, local_path, remote_path):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    src = Path(local_path).expanduser()
+    if not src.is_file():
+        raise CloudDiveError(f"Local file not found: {src}")
+    if not str(remote_path).startswith("/"):
+        raise CloudDiveError("remote_path must be an absolute path inside the container.")
+    q = urllib.parse.urlencode({"path": remote_path})
+    url = f"{active['base_url']}/file?{q}"
+    raw = src.read_bytes()
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        method="PUT",
+        headers={
+            "Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}",
+            "Content-Type": "application/octet-stream",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            return {
+                "ok": True,
+                "localPath": str(src),
+                "remotePath": remote_path,
+                "bytes": len(raw),
+                "httpStatus": r.status,
+            }
+    except urllib.error.HTTPError as e:
+        raise CloudDiveError(f"Upload failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:300]}")
+
+
+def op_download(cfg, *, remote_path, local_path):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    if not str(remote_path).startswith("/"):
+        raise CloudDiveError("remote_path must be an absolute path inside the container.")
+    q = urllib.parse.urlencode({"path": remote_path})
+    url = f"{active['base_url']}/file?{q}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}"})
+    dst = Path(local_path).expanduser()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            raw = r.read()
+        dst.write_bytes(raw)
+        return {
+            "ok": True,
+            "remotePath": remote_path,
+            "localPath": str(dst),
+            "bytes": len(raw),
+        }
+    except urllib.error.HTTPError as e:
+        raise CloudDiveError(f"Download failed: HTTP {e.code} {e.read().decode('utf-8', 'replace')[:300]}")
+
+
+def op_browser(cfg, payload, out_path=None):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    st, data = gateway_api(cfg, active, "POST", "/browser", {"args": payload}, timeout=180)
+    if st == 409:
+        raise CloudDiveError(
+            f"/browser blocked by human control (HTTP 409): {data.get('error', 'handoff')}",
+            exit_code=125,
+            details=data,
+        )
+    if st != 200:
+        raise CloudDiveError(f"/browser failed: HTTP {st} {data}")
+    res_obj = data.get("result", data)
+    if out_path and isinstance(res_obj, dict) and res_obj.get("screenshot"):
+        remote_shot = res_obj["screenshot"]
+        q = urllib.parse.urlencode({"path": remote_shot})
+        req = urllib.request.Request(
+            f"{active['base_url']}/file?{q}",
+            headers={"Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}"},
+        )
+        dst = Path(out_path).expanduser()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            dst.write_bytes(r.read())
+        res_obj["localScreenshot"] = str(dst)
+    return data
+
+
+def op_control(cfg, owner):
+    require_config(cfg)
+    if owner not in ("user", "agent"):
+        raise CloudDiveError("owner must be 'user' or 'agent'.")
+    active = resolve_active(cfg)
+    st, data = gateway_api(cfg, active, "POST", "/control", {"control": owner}, timeout=30)
+    if st != 200:
+        raise CloudDiveError(f"/control failed: HTTP {st} {data}")
+    return data
+
+
+def _fetch_browser_page_summary(cfg, active):
+    """Fetch lightweight current browser URL/title/tabs summary without running a full DOM snapshot."""
+    for extra in ({"observe_current": True}, {}):
+        payload = {"action": "evaluate", "script": "null", **extra}
+        st, data = gateway_api(cfg, active, "POST", "/browser", {"args": payload}, timeout=15)
+        if st == 200 and isinstance(data, dict) and data.get("exitCode", 0) == 0:
+            res_obj = data.get("result")
+            if isinstance(res_obj, dict) and res_obj.get("ok") is not False:
+                return {
+                    "url": res_obj.get("url", ""),
+                    "title": res_obj.get("title", ""),
+                    "tabs": res_obj.get("tabs", []),
+                }
+    return None
+
+
+def op_wait_control(
+    cfg,
+    *,
+    until="agent",
+    after_revision=None,
+    timeout=300,
+    include_page=True,
+    slice_ms=25000,
+    poll_interval=1.0,
+):
+    require_config(cfg)
+    if until not in ("agent", "user"):
+        raise CloudDiveError("until must be 'agent' or 'user'.")
+    try:
+        total_timeout = float(timeout)
+    except (TypeError, ValueError):
+        raise CloudDiveError("timeout must be a positive number of seconds.")
+    if total_timeout <= 0:
+        raise CloudDiveError("timeout must be greater than 0.")
+    if after_revision is not None:
+        after_revision = int(after_revision)
+
+    active = resolve_active(cfg)
+    started = time.monotonic()
+    deadline = started + total_timeout
+    fallback_polling = False
+    consecutive_errors = 0
+    last_state = {"control": None, "userControl": None, "revision": None}
+
+    def finalize_match(state_obj, used_fallback):
+        out = {
+            "ok": True,
+            "matched": True,
+            "timedOut": False,
+            "until": until,
+            "control": state_obj["control"],
+            "userControl": state_obj["userControl"],
+            "revision": state_obj["revision"],
+            "waitedMs": round((time.monotonic() - started) * 1000),
+            "fallbackPolling": used_fallback,
+        }
+        if include_page and state_obj["control"] == "agent":
+            try:
+                page = _fetch_browser_page_summary(cfg, active)
+                if page is not None:
+                    out["page"] = page
+            except Exception as err:
+                out["pageError"] = str(err)[:300]
+        return out
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+
+        if not fallback_polling:
+            chunk_ms = min(int(slice_ms), 30000, max(100, int(remaining * 1000)))
+            params = {"until": until, "timeout": str(chunk_ms)}
+            if after_revision is not None:
+                params["after_revision"] = str(after_revision)
+            query = urllib.parse.urlencode(params)
+            try:
+                st, data = gateway_api(
+                    cfg,
+                    active,
+                    "GET",
+                    f"/control/wait?{query}",
+                    timeout=(chunk_ms / 1000.0) + 15,
+                )
+            except CloudDiveError:
+                consecutive_errors += 1
+                if consecutive_errors >= 3:
+                    active = resolve_active(cfg)
+                    consecutive_errors = 0
+                sleep_s = min(1.5, max(0.05, deadline - time.monotonic()))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                continue
+
+            if st == 404:
+                fallback_polling = True
+                consecutive_errors = 0
+                continue
+            if st == 401:
+                raise CloudDiveError("Unauthorized calling /control/wait (check CLOUDDIVE_API_TOKEN).")
+            if st in (400, 403):
+                raise CloudDiveError(f"/control/wait failed: HTTP {st} {data}")
+            if st != 200 or not isinstance(data, dict):
+                consecutive_errors += 1
+                if consecutive_errors >= 3:
+                    active = resolve_active(cfg)
+                    consecutive_errors = 0
+                sleep_s = min(1.5, max(0.05, deadline - time.monotonic()))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                continue
+
+            consecutive_errors = 0
+            user_ctrl = bool(data.get("userControl"))
+            ctrl_name = data.get("control") or ("user" if user_ctrl else "agent")
+            rev = data.get("revision")
+            last_state = {"control": ctrl_name, "userControl": user_ctrl, "revision": rev}
+
+            if data.get("matched") is True:
+                return finalize_match(last_state, False)
+            if data.get("shuttingDown"):
+                return {
+                    "ok": False,
+                    "matched": False,
+                    "timedOut": False,
+                    "shuttingDown": True,
+                    "until": until,
+                    **last_state,
+                    "waitedMs": round((time.monotonic() - started) * 1000),
+                    "fallbackPolling": False,
+                }
+            continue
+
+        # Fallback polling for older CloudDive gateways that do not expose GET /control/wait.
+        try:
+            st, data = gateway_api(cfg, active, "GET", "/status", timeout=15)
+        except CloudDiveError:
+            consecutive_errors += 1
+            if consecutive_errors >= 3:
+                active = resolve_active(cfg)
+                consecutive_errors = 0
+            sleep_s = min(float(poll_interval), max(0.05, deadline - time.monotonic()))
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            continue
+
+        if st == 401:
+            raise CloudDiveError("Unauthorized calling /status during control wait fallback.")
+        if st == 200 and isinstance(data, dict):
+            consecutive_errors = 0
+            ctrl = data.get("control") or {}
+            user_ctrl = bool(ctrl.get("userControl"))
+            rev = int(ctrl.get("revision", 0))
+            ctrl_name = "user" if user_ctrl else "agent"
+            last_state = {"control": ctrl_name, "userControl": user_ctrl, "revision": rev}
+            if ctrl_name == until and (after_revision is None or rev > after_revision):
+                return finalize_match(last_state, True)
+
+        sleep_s = min(float(poll_interval), max(0.05, deadline - time.monotonic()))
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    return {
+        "ok": False,
+        "matched": False,
+        "timedOut": True,
+        "until": until,
+        "afterRevision": after_revision,
+        **last_state,
+        "waitedMs": round((time.monotonic() - started) * 1000),
+        "fallbackPolling": fallback_polling,
+    }
+
+
+def op_desktop(cfg, payload, out_path=None):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    st, data = gateway_api(cfg, active, "POST", "/desktop", {"args": payload}, timeout=180)
+    if st == 409:
+        raise CloudDiveError(
+            f"/desktop blocked by human control (HTTP 409): {data.get('error', 'handoff')}",
+            exit_code=125,
+            details=data,
+        )
+    if st != 200:
+        raise CloudDiveError(f"/desktop failed: HTTP {st} {data}")
+    res_obj = data.get("result", data)
+    if out_path and isinstance(res_obj, dict) and res_obj.get("screenshot"):
+        remote_shot = res_obj["screenshot"]
+        q = urllib.parse.urlencode({"path": remote_shot})
+        req = urllib.request.Request(
+            f"{active['base_url']}/file?{q}",
+            headers={"Authorization": f"Bearer {cfg['CLOUDDIVE_API_TOKEN']}"},
+        )
+        dst = Path(out_path).expanduser()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            dst.write_bytes(r.read())
+        res_obj["localScreenshot"] = str(dst)
+    return data
+
+
+def op_overlay(cfg, method="POST", payload=None, item_id=None):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    if method == "GET":
+        st, data = gateway_api(cfg, active, "GET", "/overlay", timeout=15)
+    elif method == "DELETE":
+        path = f"/overlay?id={urllib.parse.quote(str(item_id), safe='')}" if item_id else "/overlay"
+        st, data = gateway_api(cfg, active, "DELETE", path, timeout=15)
+    else:
+        st, data = gateway_api(cfg, active, "POST", "/overlay", payload, timeout=15)
+    if st != 200:
+        raise CloudDiveError(f"/overlay failed: HTTP {st} {data}")
+    return data
+
+
+def detect_app_browser():
+    """Find a Chromium-based browser supporting --app=<url> for chromeless Skydive windows."""
+    candidates = []
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Arc.app/Contents/MacOS/Arc",
+        ])
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def launch_app_window(url):
+    browser_bin = detect_app_browser()
+    if browser_bin:
+        subprocess.Popen(
+            [browser_bin, f"--app={url}", "--window-size=1320,860"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {"launcher": browser_bin, "mode": "app-window"}
+    if platform.system() == "Darwin":
+        subprocess.Popen(["open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"launcher": "open", "mode": "default-browser"}
+    opener = shutil.which("xdg-open")
+    if opener:
+        subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"launcher": opener, "mode": "default-browser"}
+    raise CloudDiveError("No local browser found to open window. Copy the viewerUrl manually.")
+
+
+def launch_orca_tab(url, split=None):
+    orca_bin = shutil.which("orca") or ("/opt/homebrew/bin/orca" if os.path.isfile("/opt/homebrew/bin/orca") else None)
+    if not orca_bin:
+        raise CloudDiveError("`orca` CLI not found on PATH. Install Orca or open viewerUrl with `--window`.")
+    cmd = [orca_bin, "tab", "create", "--url", url, "--focus", "--json"]
+    if split:
+        cmd.extend(["--split", split])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if proc.returncode != 0:
+        raise CloudDiveError(f"`orca tab create` failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
+    try:
+        return json.loads(proc.stdout)
+    except Exception:
+        return {"ok": True, "raw": proc.stdout.strip()}
+
+
+def ensure_orca_viewer_tab(viewer_url, base_url, split="right"):
+    """Reuse an already-open Orca viewer tab for this cloud desktop host, or open a new split tab."""
+    orca_bin = shutil.which("orca") or ("/opt/homebrew/bin/orca" if os.path.isfile("/opt/homebrew/bin/orca") else None)
+    if not orca_bin:
+        raise CloudDiveError("`orca` CLI not found on PATH. Install Orca or use `--open window`.")
+    target_host = urllib.parse.urlparse(base_url).netloc.lower()
+    if target_host:
+        try:
+            proc = subprocess.run([orca_bin, "tab", "list", "--json"], capture_output=True, text=True, timeout=15)
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout)
+                tabs = (parsed.get("result") or {}).get("tabs") if isinstance(parsed, dict) else None
+                if not isinstance(tabs, list):
+                    tabs = parsed.get("tabs", []) if isinstance(parsed, dict) else []
+                for tab in tabs:
+                    if not isinstance(tab, dict):
+                        continue
+                    turl = str(tab.get("url") or "")
+                    u = urllib.parse.urlparse(turl)
+                    if u.netloc.lower() == target_host and "/viewer" in (u.path or ""):
+                        page_id = tab.get("browserPageId") or tab.get("unifiedTabId")
+                        if not tab.get("active") and page_id:
+                            subprocess.run(
+                                [orca_bin, "tab", "switch", "--page", str(page_id), "--focus", "--json"],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                        return {
+                            "ok": True,
+                            "mode": "orca-tab",
+                            "reused": True,
+                            "browserPageId": page_id,
+                            "url": turl,
+                        }
+        except Exception:
+            pass
+    created = launch_orca_tab(viewer_url, split=split)
+    if isinstance(created, dict):
+        return {"mode": "orca-tab", "reused": False, **created}
+    return {"ok": True, "mode": "orca-tab", "reused": False}
+
+
+def op_handoff(
+    cfg,
+    *,
+    url=None,
+    message=None,
+    title=None,
+    open_mode="none",
+    split="right",
+    timeout=300,
+    wait=True,
+    keep_overlay=False,
+    log_stderr=False,
+):
+    """Single-call fast human handoff: ensure up -> optional open URL -> warning callout -> control user -> open/reuse viewer -> wait -> clean overlay."""
+    require_config(cfg)
+    started = time.monotonic()
+    open_mode = str(open_mode or "none").strip().lower()
+    if open_mode not in ("none", "orca-tab", "window"):
+        raise CloudDiveError("open_mode must be one of: none, orca-tab, window.")
+
+    started_new = False
+    try:
+        active = resolve_active(cfg)
+    except CloudDiveError:
+        if log_stderr:
+            print("CloudDive not running; waking workspace automatically...", file=sys.stderr)
+        op_up(cfg, wait=300, log_stderr=log_stderr)
+        active = resolve_active(cfg)
+        started_new = True
+
+    navigated_url = None
+    if url and str(url).strip():
+        target_url = str(url).strip()
+        try:
+            op_browser(cfg, {"action": "open", "url": target_url})
+        except CloudDiveError as err:
+            # If a previous session left human control active, reclaim briefly to navigate before handing back.
+            if "409" in str(err) or "human" in str(err).lower() or err.exit_code == 125:
+                op_control(cfg, "agent")
+                op_browser(cfg, {"action": "open", "url": target_url})
+            else:
+                raise
+        navigated_url = target_url
+
+    handoff_id = "handoff-callout"
+    callout_text = (str(message).strip() if message else "") or (
+        "请完成登录或验证，完成后点击画面底部的「✓ Done · Return to Agent」(Alt+Shift+R)。"
+    )
+    callout_payload = {
+        "type": "callout",
+        "id": handoff_id,
+        "tone": "warning",
+        "position": "top",
+        "title": (str(title).strip() if title else "Action Needed"),
+        "text": callout_text,
+        "ttlMs": 0,
+    }
+    op_overlay(cfg, method="POST", payload=callout_payload)
+
+    ctrl = op_control(cfg, "user")
+    viewer_info = op_viewer(cfg)
+    viewer_url = viewer_info.get("viewerUrl", "")
+
+    viewer_opened = None
+    if open_mode == "orca-tab":
+        viewer_opened = ensure_orca_viewer_tab(viewer_url, active["base_url"], split=split or "right")
+    elif open_mode == "window":
+        viewer_opened = launch_app_window(viewer_url)
+
+    if not wait:
+        return {
+            "ok": True,
+            "waiting": False,
+            "matched": False,
+            "timedOut": False,
+            "startedNew": started_new,
+            "navigatedUrl": navigated_url,
+            "control": ctrl.get("control", "user"),
+            "revision": ctrl.get("revision"),
+            "viewerUrl": viewer_url,
+            "viewerOpened": viewer_opened,
+            "overlayId": handoff_id,
+            "overlayCleared": False,
+            "elapsedMs": round((time.monotonic() - started) * 1000),
+        }
+
+    wait_res = op_wait_control(cfg, until="agent", timeout=timeout, include_page=True)
+    overlay_cleared = False
+    if wait_res.get("matched") and not keep_overlay:
+        try:
+            op_overlay(cfg, method="DELETE", item_id=handoff_id)
+            overlay_cleared = True
+        except Exception:
+            overlay_cleared = False
+
+    return {
+        "ok": bool(wait_res.get("matched")),
+        "matched": bool(wait_res.get("matched")),
+        "timedOut": bool(wait_res.get("timedOut", False)),
+        "startedNew": started_new,
+        "navigatedUrl": navigated_url,
+        "elapsedMs": round((time.monotonic() - started) * 1000),
+        "waitedMs": wait_res.get("waitedMs"),
+        "control": wait_res.get("control"),
+        "revision": wait_res.get("revision"),
+        "page": wait_res.get("page"),
+        "viewerUrl": viewer_url,
+        "viewerOpened": viewer_opened,
+        "overlayId": handoff_id,
+        "overlayCleared": overlay_cleared,
+    }
+
+
+def op_viewer(cfg, *, embed=False, mode=None):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    st, data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+    if st != 200:
+        raise CloudDiveError(f"/viewer-ticket failed: HTTP {st} {data}")
+    viewer_path = data.get("viewerPath", "")
+    extra = []
+    if embed:
+        extra.append("embed=1")
+    if mode:
+        extra.append(f"mode={urllib.parse.quote(str(mode), safe='')}")
+    if extra:
+        sep = "&" if "?" in viewer_path else "?"
+        viewer_path = viewer_path + sep + "&".join(extra)
+    viewer_url = active["base_url"] + viewer_path
+    data["viewerPath"] = viewer_path
+    data["viewerUrl"] = viewer_url
+    return data
+
+
+def op_packages_list(cfg):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    st, data = gateway_api(cfg, active, "GET", "/packages", timeout=30)
+    if st != 200 or not data.get("ok"):
+        raise CloudDiveError(f"/packages failed: HTTP {st} {data}")
+    return data
+
+
+def op_install(cfg, specs, *, persist=True):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    cleaned = [str(s).strip() for s in (specs if isinstance(specs, (list, tuple)) else [specs]) if str(s).strip()]
+    if not cleaned:
+        raise CloudDiveError("Pass at least one package spec (e.g. apt:htop, pip:rich, npm:cowsay).")
+    st, data = gateway_api(
+        cfg,
+        active,
+        "POST",
+        "/packages/install",
+        {"specs": cleaned, "persist": bool(persist)},
+        timeout=360,
+    )
+    if st != 200 or not data.get("ok"):
+        raise CloudDiveError(f"/packages/install failed: HTTP {st} {data}")
+    return data
+
+
+def op_packages_remove(cfg, specs, *, uninstall=False):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    cleaned = [str(s).strip() for s in (specs if isinstance(specs, (list, tuple)) else [specs]) if str(s).strip()]
+    if not cleaned:
+        raise CloudDiveError("Pass at least one package spec to remove.")
+    st, data = gateway_api(
+        cfg,
+        active,
+        "POST",
+        "/packages/remove",
+        {"specs": cleaned, "uninstall": bool(uninstall)},
+        timeout=240,
+    )
+    if st != 200 or not data.get("ok"):
+        raise CloudDiveError(f"/packages/remove failed: HTTP {st} {data}")
+    return data
+
+
+def op_packages_sync(cfg):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    st, data = gateway_api(cfg, active, "POST", "/packages/sync", {}, timeout=360)
+    if st != 200 or not data.get("ok"):
+        raise CloudDiveError(f"/packages/sync failed: HTTP {st} {data}")
+    return data
+
+
+def op_save(cfg, *, restart_chrome=True, force=False, reason="manual"):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    st, data = gateway_api(
+        cfg,
+        active,
+        "POST",
+        "/save",
+        {"reason": reason, "force": bool(force), "restartChrome": bool(restart_chrome), "willShutdown": False},
+        timeout=360,
+    )
+    if st != 200 or not data.get("ok"):
+        raise CloudDiveError(f"/save failed: HTTP {st} {data}")
+    return data
+
+
+def op_down(cfg, *, no_save=False, keep_record=False, force=False, log_stderr=False):
+    require_config(cfg)
+    return get_backend(cfg).down(
+        no_save=no_save,
+        keep_record=keep_record,
+        force=force,
+        log_stderr=log_stderr,
+    )
+
+
+def op_archives(cfg):
+    require_config(cfg, need_api_token=False)
+    return get_backend(cfg).archives()
+
+
+def op_logs(cfg, *, sn="", stage=""):
+    require_config(cfg, need_api_token=False)
+    return get_backend(cfg).logs(sn=sn, stage=stage)
+
+
+# ---------------------------------------------------------------------------
+# Standard JSON-RPC 2.0 stdio MCP Server (`clouddive mcp`)
+# ---------------------------------------------------------------------------
+
+
+MCP_TOOLS = [
+    {
+        "name": "clouddive_up",
+        "description": (
+            "Start (or reuse) the persistent CloudDive cloud desktop & headed Chrome workspace "
+            "(supports both CNB and GitHub Codespaces backends), restore encrypted state, wait for readiness, "
+            "and return gateway and Live Viewer URLs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "branch": {"type": "string", "description": "Git branch to boot (defaults to config default, usually main)."},
+                "wait": {"type": "integer", "description": "Max seconds to wait for boot and restore (default 300)."},
+                "machine": {"type": "string", "description": "Optional machine SKU for GitHub Codespaces (default basicLinux32gb)."},
+                "location": {"type": "string", "description": "Optional region/location for GitHub Codespaces (e.g. SoutheastAsia, WestUs2)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_status",
+        "description": (
+            "Check running CloudDive workspaces, gateway readiness, Chrome/viewer health, "
+            "idle countdown, control owner, and state restore status."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_exec",
+        "description": "Execute a shell command inside the running CloudDive cloud Linux container.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Bash command to run inside the container."},
+                "cwd": {"type": "string", "description": "Working directory inside container (default /workspace)."},
+                "timeout_seconds": {"type": "integer", "description": "Command timeout in seconds (default 120)."},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_browser",
+        "description": (
+            "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
+            "Supports open, snapshot, read, click, type, press, scroll, eval, screenshot, tabs, "
+            "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
+                        "eval", "evaluate", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
+                        "cookies", "back", "forward", "reload", "wait", "hover", "select", "upload",
+                        "pdf", "url", "title",
+                    ],
+                    "description": "Browser action to perform.",
+                },
+                "url": {"type": "string", "description": "Target URL for action=open."},
+                "ref": {"type": "integer", "description": "Element reference number from the latest snapshot."},
+                "selector": {"type": "string", "description": "CSS selector for click/type/hover/select/upload."},
+                "text": {"type": "string", "description": "Visible text to click or wait for."},
+                "value": {"type": "string", "description": "Text to type or option value to select."},
+                "values": {"type": "array", "items": {"type": "string"}, "description": "Option values for action=select."},
+                "key": {"type": "string", "description": "Keyboard key name for action=press (e.g. Enter, Escape)."},
+                "script": {"type": "string", "description": "JavaScript expression/function for action=eval/evaluate."},
+                "x": {"type": "number", "description": "Viewport X coordinate for click/hover."},
+                "y": {"type": "number", "description": "Viewport Y coordinate for click/hover."},
+                "double": {"type": "boolean", "description": "Double-click when action=click."},
+                "submit": {"type": "boolean", "description": "Press Enter after typing."},
+                "clear": {"type": "boolean", "description": "Clear input field before typing (default true)."},
+                "new_tab": {"type": "boolean", "description": "Open URL in a new tab."},
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction."},
+                "amount": {"type": "integer", "description": "Scroll pixels (default 600)."},
+                "seconds": {"type": "number", "description": "Seconds to wait for action=wait."},
+                "index": {"type": "integer", "description": "Tab index for switch_tab or close_tab."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Container file paths for action=upload."},
+                "path": {"type": "string", "description": "Output container path for action=pdf."},
+                "op": {"type": "string", "enum": ["get", "set", "clear"], "description": "Cookie operation for action=cookies."},
+                "cookies": {"type": "array", "items": {"type": "object"}, "description": "Cookie objects for action=cookies op=set."},
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional URL filter for action=cookies op=get."},
+                "screenshot": {"type": "boolean", "description": "Also capture a JPEG screenshot after the action."},
+                "full_page": {"type": "boolean", "description": "Capture full scrollable page when screenshotting."},
+                "out_path": {"type": "string", "description": "Optional local path to auto-download the screenshot."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_desktop",
+        "description": (
+            "Control the full 1280x800 Linux X11 desktop GUI across any software (not only Chrome): "
+            "screenshot (with optional 100px coordinate grid), click, double_click, right_click, move, drag, "
+            "scroll, type, key, hotkey, windows, focus, launch. Automatically shows Skydive AI cursor overlay "
+            "and yields immediately (409 handoff) if the human takes control."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "screenshot", "click", "double_click", "right_click", "move",
+                        "drag", "scroll", "type", "key", "hotkey", "windows", "focus", "launch",
+                    ],
+                    "description": "Desktop GUI action to perform.",
+                },
+                "x": {"type": "integer", "description": "Screen X coordinate (0..1279)."},
+                "y": {"type": "integer", "description": "Screen Y coordinate (0..799)."},
+                "from_x": {"type": "integer", "description": "Drag start X coordinate."},
+                "from_y": {"type": "integer", "description": "Drag start Y coordinate."},
+                "to_x": {"type": "integer", "description": "Drag end X coordinate."},
+                "to_y": {"type": "integer", "description": "Drag end Y coordinate."},
+                "button": {"type": "string", "enum": ["left", "middle", "right"], "description": "Mouse button."},
+                "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction."},
+                "amount": {"type": "integer", "description": "Scroll wheel ticks (default 5)."},
+                "value": {"type": "string", "description": "Text to type."},
+                "submit": {"type": "boolean", "description": "Press Return after typing."},
+                "keys": {"type": "string", "description": "Key name or hotkey combination (e.g. 'Return', 'ctrl+l', 'alt+F4')."},
+                "window": {"type": "string", "description": "Window title substring for action=focus."},
+                "command": {"type": "string", "description": "Shell command for action=launch."},
+                "grid": {"type": "boolean", "description": "Draw a 100px coordinate grid onto the screenshot."},
+                "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
+                "out_path": {"type": "string", "description": "Optional local path to auto-download the screenshot."},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_overlay",
+        "description": (
+            "Draw or clear live Skydive annotations on top of the cloud desktop stream so the human can see "
+            "where the agent is looking or acting: box, cursor, arrow, callout, clear, or list."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": ["box", "cursor", "arrow", "callout", "clear", "list"],
+                    "description": "Overlay primitive type, 'clear' to remove, or 'list' to inspect active overlays.",
+                },
+                "id": {"type": "string", "description": "Optional stable overlay id for updating or clearing one item."},
+                "x": {"type": "integer", "description": "X coordinate (0..1279)."},
+                "y": {"type": "integer", "description": "Y coordinate (0..799)."},
+                "width": {"type": "integer", "description": "Highlight box width."},
+                "height": {"type": "integer", "description": "Highlight box height."},
+                "fromX": {"type": "integer", "description": "Arrow start X."},
+                "fromY": {"type": "integer", "description": "Arrow start Y."},
+                "toX": {"type": "integer", "description": "Arrow end X."},
+                "toY": {"type": "integer", "description": "Arrow end Y."},
+                "label": {"type": "string", "description": "Short label on box, cursor, or arrow."},
+                "text": {"type": "string", "description": "Callout banner text."},
+                "title": {"type": "string", "description": "Optional callout title."},
+                "position": {"type": "string", "enum": ["top", "bottom", "anchor"], "description": "Callout placement."},
+                "tone": {"type": "string", "enum": ["info", "action", "success", "warning"], "description": "Callout visual tone."},
+                "step": {"type": "integer", "description": "Optional step index for multi-step progress."},
+                "total_steps": {"type": "integer", "description": "Optional total step count."},
+                "color": {"type": "string", "description": "Optional hex color (e.g. '#38bdf8')."},
+                "pulse": {"type": "boolean", "description": "Pulse animation for highlight box."},
+                "click": {"type": "boolean", "description": "Emit click ripple for cursor."},
+                "ttlMs": {"type": "integer", "description": "Auto-expire milliseconds (0 = persistent)."},
+            },
+            "required": ["type"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_upload",
+        "description": "Upload a local file to an absolute path inside the running CloudDive container.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "local_path": {"type": "string", "description": "Path to the local file to upload."},
+                "remote_path": {"type": "string", "description": "Destination absolute path in the container (e.g. /workspace/data.csv)."},
+            },
+            "required": ["local_path", "remote_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_download",
+        "description": "Download a file from the running CloudDive container to a local path.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "remote_path": {"type": "string", "description": "Source absolute path inside the container."},
+                "local_path": {"type": "string", "description": "Destination local file path."},
+            },
+            "required": ["remote_path", "local_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_viewer",
+        "description": "Mint a fresh 30-minute authenticated Live Viewer URL for real-time browser viewing and human takeover.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_control",
+        "description": "Switch interactive desktop/browser control lock between human ('user') and AI ('agent').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string", "enum": ["user", "agent"], "description": "Target control owner."},
+            },
+            "required": ["owner"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_handoff",
+        "description": (
+            "Preferred single-call fast human handoff for logins, QR codes, or CAPTCHAs. "
+            "In one call: ensures CloudDive is running (auto-up if stopped), optionally navigates Chrome to `url`, "
+            "displays a prominent warning callout overlay, switches control to 'user', opens or reuses the live viewer "
+            "(`open='orca-tab'` reuses existing Orca tab for this host without duplicates; `open='window'` pops a native app window), "
+            "blocks until the user clicks 'Done · Return to Agent', clears the handoff overlay, and returns the updated page URL/title."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Optional URL to open in cloud Chrome before handing control to the user."},
+                "message": {"type": "string", "description": "Short guidance displayed on the Skydive warning callout overlay."},
+                "title": {"type": "string", "description": "Optional short title on the warning callout (default: 'Action Needed')."},
+                "open": {
+                    "type": "string",
+                    "enum": ["none", "orca-tab", "window"],
+                    "description": "How to display the live desktop viewer (default: 'none'; use 'orca-tab' inside Orca or 'window' outside Orca).",
+                },
+                "split": {
+                    "type": "string",
+                    "enum": ["right", "left", "down", "up"],
+                    "description": "Split direction when creating a new Orca tab (default: 'right').",
+                },
+                "timeout": {"type": "number", "description": "Maximum seconds to wait for user return (default: 300)."},
+                "wait": {"type": "boolean", "description": "Block and wait until the user returns control (default: true)."},
+                "keep_overlay": {"type": "boolean", "description": "Keep the handoff callout overlay after returning (default: false)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_wait_control",
+        "description": (
+            "Block and wait via long-polling until CloudDive control switches to 'agent' "
+            "(for example right after the human clicks 'Return to Agent' in Live Viewer) or 'user'. "
+            "Returns immediately upon handoff with optional current browser page URL/title so the agent "
+            "can resume automatically without asking the human to message back in chat."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "until": {
+                    "type": "string",
+                    "enum": ["agent", "user"],
+                    "description": "Target control owner to wait for (default: 'agent').",
+                },
+                "after_revision": {
+                    "type": "integer",
+                    "description": (
+                        "Optional minimum control revision to wait past (requires revision > after_revision). "
+                        "Omit when you already called clouddive_control(owner='user'); pass the current revision "
+                        "only if control is still 'agent' and you want to wait for a future takeover to complete."
+                    ),
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Total maximum seconds to wait (default: 300).",
+                },
+                "include_page": {
+                    "type": "boolean",
+                    "description": "Include current browser page URL, title, and tabs when returning to agent (default: true).",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_install",
+        "description": (
+            "Install one or more packages (apt:<pkg>, pip:<pkg>, npm:<pkg>) immediately inside the cloud Linux desktop "
+            "and record them in /workspace/.clouddive/packages.txt so they automatically restore on future container restarts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "specs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Package specs such as ['apt:htop', 'pip:rich', 'npm:cowsay']. Bare names default to apt:<pkg>.",
+                },
+                "persist": {
+                    "type": "boolean",
+                    "description": "Record installed specs in /workspace/.clouddive/packages.txt for auto-restore on reboot (default true).",
+                },
+            },
+            "required": ["specs"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_packages",
+        "description": "List, sync, or remove declarative packages tracked in /workspace/.clouddive/packages.txt.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "sync", "remove"],
+                    "description": "Package management action (default: list).",
+                },
+                "specs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Package specs to remove (required when action='remove').",
+                },
+                "uninstall": {
+                    "type": "boolean",
+                    "description": "Also uninstall the package from the running container when action='remove'.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_save",
+        "description": "Gracefully close Chrome and upload an encrypted snapshot of Chrome profile + /workspace to private Release (CNB or GitHub).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "restart_chrome": {"type": "boolean", "description": "Restart Chrome after saving (default true)."},
+                "force": {"type": "boolean", "description": "Force save even if restore-failed marker exists (use carefully)."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_down",
+        "description": "Save encrypted state, stop, and destroy the running CloudDive workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "no_save": {"type": "boolean", "description": "Skip state save before destroying workspace."},
+                "keep_record": {"type": "boolean", "description": "Keep closed workspace record instead of deleting it."},
+                "force": {"type": "boolean", "description": "Force save before shutdown."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "clouddive_archives",
+        "description": "List encrypted state snapshots stored in the private Release (CNB or GitHub).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def dispatch_mcp_tool(cfg, name, arguments):
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "clouddive_up":
+        return op_up(
+            cfg,
+            branch=args.get("branch"),
+            wait=int(args.get("wait", 300)),
+            machine=args.get("machine"),
+            location=args.get("location"),
+            log_stderr=False,
+        )
+    if name == "clouddive_status":
+        return op_status(cfg)
+    if name == "clouddive_exec":
+        return op_exec(
+            cfg,
+            command=args.get("command", ""),
+            timeout=int(args.get("timeout_seconds", 120)),
+            cwd=args.get("cwd", "/workspace"),
+        )
+    if name == "clouddive_browser":
+        action = args.get("action")
+        if not action:
+            raise CloudDiveError("clouddive_browser requires 'action'.")
+        payload = {k: v for k, v in args.items() if k != "out_path" and v is not None}
+        if payload.get("action") == "eval":
+            payload["action"] = "evaluate"
+        return op_browser(cfg, payload, out_path=args.get("out_path"))
+    if name == "clouddive_desktop":
+        action = args.get("action")
+        if not action:
+            raise CloudDiveError("clouddive_desktop requires 'action'.")
+        payload = {k: v for k, v in args.items() if k != "out_path" and v is not None}
+        return op_desktop(cfg, payload, out_path=args.get("out_path"))
+    if name == "clouddive_overlay":
+        ov_type = args.get("type")
+        if ov_type == "list":
+            return op_overlay(cfg, method="GET")
+        if ov_type == "clear":
+            return op_overlay(cfg, method="DELETE", item_id=args.get("id"))
+        payload = {k: v for k, v in args.items() if v is not None}
+        return op_overlay(cfg, method="POST", payload=payload)
+    if name == "clouddive_upload":
+        return op_upload(cfg, local_path=args.get("local_path", ""), remote_path=args.get("remote_path", ""))
+    if name == "clouddive_download":
+        return op_download(cfg, remote_path=args.get("remote_path", ""), local_path=args.get("local_path", ""))
+    if name == "clouddive_viewer":
+        return op_viewer(cfg)
+    if name == "clouddive_control":
+        return op_control(cfg, args.get("owner", ""))
+    if name == "clouddive_handoff":
+        return op_handoff(
+            cfg,
+            url=args.get("url"),
+            message=args.get("message"),
+            title=args.get("title"),
+            open_mode=args.get("open", "none"),
+            split=args.get("split", "right"),
+            timeout=float(args.get("timeout", 300)),
+            wait=bool(args.get("wait", True)),
+            keep_overlay=bool(args.get("keep_overlay", False)),
+        )
+    if name == "clouddive_wait_control":
+        return op_wait_control(
+            cfg,
+            until=args.get("until", "agent"),
+            after_revision=args.get("after_revision"),
+            timeout=float(args.get("timeout", 300)),
+            include_page=bool(args.get("include_page", True)),
+        )
+    if name == "clouddive_save":
+        return op_save(
+            cfg,
+            restart_chrome=bool(args.get("restart_chrome", True)),
+            force=bool(args.get("force", False)),
+        )
+    if name == "clouddive_down":
+        return op_down(
+            cfg,
+            no_save=bool(args.get("no_save", False)),
+            keep_record=bool(args.get("keep_record", False)),
+            force=bool(args.get("force", False)),
+            log_stderr=False,
+        )
+    if name == "clouddive_install":
+        specs = args.get("specs") or ([] if not args.get("package") else [args["package"]])
+        return op_install(cfg, specs, persist=bool(args.get("persist", True)))
+    if name == "clouddive_packages":
+        act = str(args.get("action") or "list")
+        if act == "list":
+            return op_packages_list(cfg)
+        if act == "sync":
+            return op_packages_sync(cfg)
+        if act == "remove":
+            return op_packages_remove(cfg, args.get("specs") or [], uninstall=bool(args.get("uninstall", False)))
+        raise CloudDiveError(f"Unknown packages action: {act}")
+    if name == "clouddive_archives":
+        return op_archives(cfg)
+    raise CloudDiveError(f"Unknown tool: {name}")
+
+
+def handle_mcp_request(cfg, req):
+    if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or "method" not in req:
+        return {"jsonrpc": "2.0", "id": req.get("id") if isinstance(req, dict) else None, "error": {"code": -32600, "message": "Invalid Request"}}
+
+    req_id = req.get("id")
+    method = req.get("method")
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+    # Notifications have no id and expect no response.
+    if req_id is None:
+        return None
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion")
+        supported = {"2024-11-05", "2025-03-26", "2025-06-18"}
+        negotiated = client_version if client_version in supported else "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": negotiated,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "clouddive", "version": VERSION},
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}
+
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": []}}
+
+    if method == "tools/call":
+        tool_name = params.get("name")
+        tool_args = params.get("arguments") or {}
+        if not isinstance(tool_name, str) or not tool_name:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Missing tool name."}}
+        try:
+            # Reload config dynamically so `clouddive init` changes take effect without restarting MCP.
+            live_cfg = load_config(
+                repo_override=cfg.get("CLOUDDIVE_REPO") or None,
+                backend_override=cfg.get("_backend_override") or None,
+            )
+            result = dispatch_mcp_tool(live_cfg, tool_name, tool_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+                    "isError": False,
+                },
+            }
+        except CloudDiveError as err:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(err)}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+        except Exception as err:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"{type(err).__name__}: {err}"}, ensure_ascii=False)}],
+                    "isError": True,
+                },
+            }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def run_mcp_stdio(cfg):
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as err:
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {err}"}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        resp = handle_mcp_request(cfg, req)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+# ---------------------------------------------------------------------------
+# CLI Command Handlers
+# ---------------------------------------------------------------------------
+
+
+def cmd_init(cfg, args):
+    target_backend = getattr(args, "init_backend", None) or getattr(args, "backend", None)
+    interactive = (
+        sys.stdin.isatty()
+        and not args.non_interactive
+        and not (args.repo and (args.cnb_token or args.github_token or args.generate_keys))
+    )
+    out = op_init(
+        cfg,
+        backend=target_backend,
+        repo=args.repo,
+        port=args.port,
+        state_tag=args.state_tag,
+        branch=args.branch,
+        api_endpoint=args.api_endpoint,
+        cnb_token=args.cnb_token,
+        github_token=args.github_token,
+        machine=args.machine,
+        location=args.location,
+        api_token=args.api_token,
+        archive_key=args.archive_key,
+        generate_keys=args.generate_keys,
+        force=args.force,
+        interactive=interactive,
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print("CloudDive configuration saved:")
+        print(f"  Backend:      {out['backend']}")
+        print(f"  Repo:         {out['repo']}")
+        if out.get("machine"):
+            print(f"  Machine:      {out['machine']}")
+        print(f"  Config file:  {out['configFile']}")
+        print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
+        if out.get("githubSecretsSnippet"):
+            print("\nAdd these secrets in GitHub -> Repo Settings -> Secrets and variables -> Codespaces:")
+            print("---")
+            print(out["githubSecretsSnippet"].rstrip())
+            print("---")
+            print("Also ensure your local GitHub CLI token has the `codespace` scope:")
+            print("  gh auth refresh -s codespace")
+        elif out.get("secretYamlSnippet"):
+            print("\nPaste the following into your CNB Secret Repository (e.g. <org>/secrets/-/blob/main/clouddive.yml):")
+            print("---")
+            print(out["secretYamlSnippet"].rstrip())
+            print("---")
+
+
+def cmd_up(cfg, args):
+    out = op_up(
+        cfg,
+        branch=args.branch,
+        wait=args.wait,
+        machine=getattr(args, "machine", None),
+        location=getattr(args, "location", None),
+        log_stderr=not args.json,
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({'new workspace' if out['startedNew'] else 'reused running workspace'})")
+        print(f"  Repo:       {out['repo']}")
+        print(f"  SN:         {out['sn']}")
+        if out.get("machine"):
+            print(f"  Machine:    {out['machine']}")
+        print(f"  Gateway:    {out['baseUrl']}")
+        if out["viewerUrl"]:
+            print(f"  Live View:  {out['viewerUrl']}")
+        if out["webideUrl"]:
+            print(f"  WebIDE:     {out['webideUrl']}")
+        status_data = out.get("status") or {}
+        if status_data.get("idleTimeoutMs"):
+            mins = round(status_data["idleTimeoutMs"] / 60000, 1)
+            print(f"  Auto-Stop:  idle {mins} min (container self-driven)")
+        rinfo = status_data.get("restoreInfo") or {}
+        if rinfo.get("restoreFailed"):
+            print(f"  WARNING:    RESTORE FAILED ({rinfo.get('error', '')}) — save protection active!", file=sys.stderr)
+        elif rinfo.get("restored"):
+            print(f"  Restored:   {rinfo.get('archive')} ({rinfo.get('encryptedBytes', 0)} bytes encrypted)")
+        elif rinfo.get("fresh"):
+            print("  Restored:   fresh workspace (no previous archive)")
+
+
+def cmd_status(cfg, args):
+    result = op_status(cfg)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        extra = f" | Stopped: {result['stoppedCount']}" if "stoppedCount" in result else ""
+        print(f"Backend: {result.get('backend', 'cnb')} | Repo: {result['repo']} | Running workspaces: {result['runningCount']}{extra}")
+        for e in result["workspaces"]:
+            gs = e.get("gatewayStatus", {})
+            print(
+                f"  - sn={e['sn']} host={e['baseUrl']} ready={gs.get('ready')} "
+                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')} "
+                f"idleMs={gs.get('idleMs')} idleTimeoutMs={gs.get('idleTimeoutMs')} "
+                f"restoreFailed={gs.get('restoreFailed')}"
+            )
+
+
+def cmd_exec(cfg, args):
+    command = " ".join(args.command)
+    if command.startswith("-- "):
+        command = command[3:]
+    data = op_exec(cfg, command=command, timeout=args.timeout, cwd=args.cwd)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        if data.get("stdout"):
+            sys.stdout.write(data["stdout"])
+        if data.get("stderr"):
+            sys.stderr.write(data["stderr"])
+    sys.exit(int(data.get("exitCode", 0)))
+
+
+def cmd_upload(cfg, args):
+    out = op_upload(cfg, local_path=args.local_path, remote_path=args.remote_path)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"Uploaded {out['localPath']} ({out['bytes']} bytes) -> {out['remotePath']} (HTTP {out['httpStatus']})")
+
+
+def cmd_download(cfg, args):
+    out = op_download(cfg, remote_path=args.remote_path, local_path=args.local_path)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"Downloaded {out['remotePath']} ({out['bytes']} bytes) -> {out['localPath']}")
+
+
+def cmd_browser(cfg, args):
+    action = args.action
+    if action == "json":
+        payload = json.loads(args.payload)
+    else:
+        payload = {"action": action}
+        if action in ("open", "goto"):
+            if not args.target:
+                raise CloudDiveError(f"browser {action} requires a URL")
+            payload["url"] = args.target
+            if args.new_tab:
+                payload["new_tab"] = True
+        elif action == "new_tab":
+            if args.target:
+                payload["url"] = args.target
+        elif action == "click":
+            if args.ref is not None:
+                payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if args.text:
+                payload["text"] = args.text
+            if args.x is not None and args.y is not None:
+                payload["x"] = args.x
+                payload["y"] = args.y
+            if args.double:
+                payload["double"] = True
+        elif action in ("fill", "type"):
+            if args.target is None:
+                raise CloudDiveError(f"browser {action} requires text")
+            payload["value"] = args.target
+            if args.ref is not None:
+                payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if args.submit:
+                payload["submit"] = True
+        elif action == "cookies":
+            if args.target:
+                payload["op"] = args.target
+        elif action == "press":
+            if not args.target:
+                raise CloudDiveError("browser press requires a key name (e.g. Enter)")
+            payload["key"] = args.target
+        elif action == "scroll":
+            payload["direction"] = args.direction
+            payload["amount"] = args.amount
+            if args.ref is not None:
+                payload["ref"] = args.ref
+        elif action == "eval":
+            if not args.target:
+                raise CloudDiveError("browser eval requires a JS expression/function")
+            payload["action"] = "evaluate"
+            payload["script"] = args.target
+        elif action == "wait":
+            if args.text:
+                payload["text"] = args.text
+            if args.seconds is not None:
+                payload["seconds"] = args.seconds
+        elif action == "hover":
+            if args.ref is not None:
+                payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if args.x is not None and args.y is not None:
+                payload["x"] = args.x
+                payload["y"] = args.y
+        elif action == "select":
+            if args.ref is not None:
+                payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if args.target is not None:
+                payload["value"] = args.target
+        elif action == "upload":
+            if args.ref is not None:
+                payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if args.target:
+                payload["paths"] = [p.strip() for p in args.target.split(",") if p.strip()]
+        elif action == "switch_tab":
+            payload["index"] = int(args.target or 0)
+        elif action == "close_tab":
+            if args.target is not None:
+                payload["index"] = int(args.target)
+        elif action == "screenshot":
+            if args.full_page:
+                payload["full_page"] = True
+        elif action == "pdf":
+            if args.target:
+                payload["path"] = args.target
+        if args.screenshot:
+            payload["screenshot"] = True
+
+    data = op_browser(cfg, payload, out_path=args.out)
+    res_obj = data.get("result", data)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if data.get("exitCode", 0) != 0 or (isinstance(res_obj, dict) and res_obj.get("ok") is False):
+        sys.exit(1)
+
+
+def cmd_control(cfg, args):
+    data = op_control(cfg, args.owner)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_handoff(cfg, args):
+    out = op_handoff(
+        cfg,
+        url=args.url,
+        message=args.message,
+        title=args.title,
+        open_mode=args.open,
+        split=args.split,
+        timeout=args.timeout,
+        wait=not args.no_wait,
+        keep_overlay=args.keep_overlay,
+        log_stderr=not args.json,
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif args.no_wait:
+        print(f"Handoff ready (control=user, revision={out.get('revision')})")
+        if out.get("viewerUrl"):
+            print(f"  Live View:  {out['viewerUrl']}")
+    elif out.get("matched"):
+        print(f"User returned control to agent (elapsed={out.get('elapsedMs')}ms, waited={out.get('waitedMs')}ms)")
+        page = out.get("page") or {}
+        if page.get("url"):
+            print(f"  Page URL:   {page.get('url')}")
+        if page.get("title"):
+            print(f"  Page Title: {page.get('title')}")
+    elif out.get("timedOut"):
+        print(f"Timed out waiting for user return after {out.get('waitedMs')}ms.", file=sys.stderr)
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2), file=sys.stderr)
+    if not args.no_wait and not out.get("matched"):
+        sys.exit(124 if out.get("timedOut") else 1)
+
+
+def cmd_control_wait(cfg, args):
+    out = op_wait_control(
+        cfg,
+        until=args.until,
+        after_revision=args.after_revision,
+        timeout=args.timeout,
+        include_page=args.include_page,
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif out.get("matched"):
+        print(
+            f"Control switched to {out['control']} "
+            f"(revision={out.get('revision')}, waited={out.get('waitedMs')}ms"
+            f"{', fallback=status-poll' if out.get('fallbackPolling') else ''})"
+        )
+        page = out.get("page") or {}
+        if page.get("url"):
+            print(f"  Page URL:   {page.get('url')}")
+        if page.get("title"):
+            print(f"  Page Title: {page.get('title')}")
+    elif out.get("timedOut"):
+        print(
+            f"Timed out waiting for control='{out.get('until')}' after {out.get('waitedMs')}ms "
+            f"(current={out.get('control')}, revision={out.get('revision')}).",
+            file=sys.stderr,
+        )
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2), file=sys.stderr)
+    if not out.get("matched"):
+        sys.exit(124 if out.get("timedOut") else 1)
+
+
+def cmd_desktop(cfg, args):
+    action = args.action
+    if action == "json":
+        payload = json.loads(args.payload)
+    else:
+        payload = {"action": action}
+        if args.x is not None:
+            payload["x"] = args.x
+        if args.y is not None:
+            payload["y"] = args.y
+        if args.from_x is not None:
+            payload["from_x"] = args.from_x
+        if args.from_y is not None:
+            payload["from_y"] = args.from_y
+        if args.to_x is not None:
+            payload["to_x"] = args.to_x
+        if args.to_y is not None:
+            payload["to_y"] = args.to_y
+        if args.button:
+            payload["button"] = args.button
+        if args.direction:
+            payload["direction"] = args.direction
+        if args.amount is not None:
+            payload["amount"] = args.amount
+        if args.grid:
+            payload["grid"] = True
+        if args.submit:
+            payload["submit"] = True
+        if args.intent:
+            payload["intent"] = args.intent
+        if args.target is not None:
+            if action == "type":
+                payload["value"] = args.target
+            elif action in ("key", "hotkey"):
+                payload["keys"] = args.target
+            elif action == "focus":
+                payload["window"] = args.target
+            elif action == "launch":
+                payload["command"] = args.target
+    data = op_desktop(cfg, payload, out_path=args.out)
+    res_obj = data.get("result", data)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if data.get("exitCode", 0) != 0 or (isinstance(res_obj, dict) and res_obj.get("ok") is False):
+        sys.exit(1)
+
+
+def cmd_overlay(cfg, args):
+    ov_type = args.overlay_cmd
+    if ov_type == "list":
+        out = op_overlay(cfg, method="GET")
+    elif ov_type == "clear":
+        out = op_overlay(cfg, method="DELETE", item_id=args.id)
+    else:
+        payload = {"type": ov_type}
+        for key in ("id", "x", "y", "width", "height", "fromX", "fromY", "toX", "toY", "label", "text", "title", "position", "tone", "color", "step", "total_steps", "ttlMs"):
+            val = getattr(args, key, None)
+            if val is not None:
+                payload[key] = val
+        if getattr(args, "click", False):
+            payload["click"] = True
+        if getattr(args, "no_pulse", False):
+            payload["pulse"] = False
+        out = op_overlay(cfg, method="POST", payload=payload)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_viewer(cfg, args):
+    data = op_viewer(cfg, embed=args.embed, mode=args.mode)
+    if args.orca_tab:
+        data["orcaTab"] = launch_orca_tab(data["viewerUrl"], split=args.split)
+    elif args.window:
+        data["window"] = launch_app_window(data["viewerUrl"])
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(data["viewerUrl"])
+        if data.get("orcaTab"):
+            print("Opened live CloudDive stream inside an Orca embedded browser tab.", file=sys.stderr)
+        elif data.get("window"):
+            print(f"Opened live CloudDive window via {data['window']['launcher']}.", file=sys.stderr)
+
+
+def cmd_live(cfg, args):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    viewer_data = op_viewer(cfg, embed=True, mode=args.mode)
+    live_script = Path(__file__).resolve().parent.parent / "live" / "copilot-server.mjs"
+    if not live_script.is_file():
+        raise CloudDiveError(f"Live copilot server not found at {live_script}")
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise CloudDiveError("Node.js (v22+) is required on PATH to run `clouddive live`.")
+
+    env = {
+        **os.environ,
+        "CLOUDDIVE_LIVE_PORT": str(args.port),
+        "CLOUDDIVE_GATEWAY_URL": active["base_url"],
+        "CLOUDDIVE_API_TOKEN": cfg["CLOUDDIVE_API_TOKEN"],
+        "CLOUDDIVE_VIEWER_EMBED_URL": viewer_data["viewerUrl"],
+        "CLOUDDIVE_LIVE_PROVIDER": args.provider,
+        "CLOUDDIVE_LIVE_LANG": args.lang,
+        "CLOUDDIVE_LIVE_FPS": str(args.fps),
+    }
+    if args.model:
+        env["CLOUDDIVE_LIVE_MODEL"] = args.model
+    if args.voice:
+        env["CLOUDDIVE_LIVE_VOICE"] = args.voice
+    if args.ws_url:
+        env["CLOUDDIVE_LIVE_WS_URL"] = args.ws_url
+    if args.api_key:
+        prov = (args.provider or "auto").lower()
+        if prov == "qwen":
+            env["DASHSCOPE_API_KEY"] = args.api_key
+        elif prov == "glm":
+            env["ZHIPU_API_KEY"] = args.api_key
+        elif prov == "gemini":
+            env["GEMINI_API_KEY"] = args.api_key
+        elif prov == "openai":
+            env["OPENAI_API_KEY"] = args.api_key
+        else:
+            env["CLOUDDIVE_LIVE_API_KEY"] = args.api_key
+    if any(env.get(k) for k in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")):
+        env.setdefault("NODE_USE_ENV_PROXY", "1")
+        existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+        extras = [h for h in ("127.0.0.1", "localhost", ".cnb.run", ".cnb.cool", ".app.github.dev") if h not in existing_no_proxy]
+        if extras:
+            merged = ",".join([p for p in [existing_no_proxy, *extras] if p])
+            env["NO_PROXY"] = merged
+            env["no_proxy"] = merged
+    local_url = f"http://127.0.0.1:{args.port}"
+    configured_keys = [
+        name for name, k in (
+            ("qwen", "DASHSCOPE_API_KEY"),
+            ("glm", "ZHIPU_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+            ("openai", "OPENAI_API_KEY"),
+            ("custom", "CLOUDDIVE_LIVE_WS_URL"),
+        ) if env.get(k)
+    ]
+    print(
+        f"Starting CloudDive Live Copilot at {local_url} "
+        f"(provider={args.provider}, configured={','.join(configured_keys) or 'none'}, lang={args.lang}, fps={args.fps})...",
+        file=sys.stderr,
+    )
+    if not configured_keys:
+        print(
+            "Note: No realtime provider API key is set locally (DASHSCOPE_API_KEY / ZHIPU_API_KEY / GEMINI_API_KEY / "
+            "OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL); desktop stream & Skydive overlays remain active while voice copilot is disabled.",
+            file=sys.stderr,
+        )
+
+    proc = subprocess.Popen([node_bin, "--dns-result-order=ipv4first", str(live_script)], env=env)
+    try:
+        time.sleep(0.8)
+        if not args.no_browser:
+            if args.window:
+                launch_app_window(local_url)
+            elif platform.system() == "Darwin":
+                subprocess.Popen(["open", local_url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which("xdg-open"):
+                subprocess.Popen(["xdg-open", local_url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def cmd_install(cfg, args):
+    out = op_install(cfg, args.specs, persist=not args.no_persist)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_packages(cfg, args):
+    act = args.packages_cmd
+    if act == "list":
+        out = op_packages_list(cfg)
+    elif act == "install":
+        out = op_install(cfg, args.specs, persist=not args.no_persist)
+    elif act == "remove":
+        out = op_packages_remove(cfg, args.specs, uninstall=args.uninstall)
+    else:
+        out = op_packages_sync(cfg)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_save(cfg, args):
+    data = op_save(cfg, restart_chrome=not args.no_restart_chrome, force=args.force)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_down(cfg, args):
+    out = op_down(cfg, no_save=args.no_save, keep_record=args.keep_record, force=args.force, log_stderr=not args.json)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif out.get("alreadyStopped"):
+        print("No running workspace found.")
+    else:
+        for sr in out.get("saved", []):
+            print(f"Saved archive: {sr.get('archive')} ({sr.get('bytes', 0)} bytes, sha256={str(sr.get('sha256', ''))[:12]}...)")
+        print(
+            f"Stopped: {', '.join(out['stopped'])} | Deleted: {', '.join(out['deleted'])} "
+            f"| Remaining running: {out['remainingRunning']}"
+        )
+    if not out.get("ok"):
+        sys.exit(1)
+
+
+def cmd_archives(cfg, args):
+    out = op_archives(cfg)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"Encrypted archives in {out['repo']} (release {out['tag']}): {len(out['archives'])}")
+        for a in out["archives"]:
+            print(f"  - {a['name']} | {a['size']} bytes | {a['updated_at']}")
+
+
+def cmd_logs(cfg, args):
+    out = op_logs(cfg, sn=args.sn, stage=args.stage)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def cmd_mcp(cfg, _args):
+    run_mcp_stdio(cfg)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="clouddive",
+        description="CloudDive: on-demand persistent cloud desktop & browser CLI + stdio MCP server (CNB & GitHub Codespaces)",
+    )
+    p.add_argument("--version", action="version", version=f"clouddive {VERSION}")
+    p.add_argument("--backend", choices=["cnb", "github"], default=None, help="Cloud backend to use (cnb or github; defaults to config or cnb)")
+    p.add_argument("--repo", default=None, help="Override private repository slug (org/repo or owner/repo)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init", help="Initialize ~/.config/clouddive/config.env and secrets.env (0600)")
+    p_init.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
+    p_init.add_argument("--repo", dest="repo", default=None, help="Private repository slug (e.g. your-org/my-clouddive or your-user/my-clouddive)")
+    p_init.add_argument("--port", default=None)
+    p_init.add_argument("--state-tag", default=None)
+    p_init.add_argument("--branch", default=None)
+    p_init.add_argument("--api-endpoint", default=None)
+    p_init.add_argument("--cnb-token", default=None)
+    p_init.add_argument("--github-token", default=None, help="GitHub PAT with codespace & repo scopes (optional if gh CLI is logged in)")
+    p_init.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
+    p_init.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
+    p_init.add_argument("--api-token", default=None)
+    p_init.add_argument("--archive-key", default=None)
+    p_init.add_argument("--generate-keys", action="store_true", help="Generate random API token and archive encryption key")
+    p_init.add_argument("--non-interactive", action="store_true")
+    p_init.add_argument("--force", action="store_true")
+    p_init.add_argument("--json", action="store_true")
+    p_init.set_defaults(func=cmd_init)
+
+    p_up = sub.add_parser("up", help="Start (or reuse) cloud workspace (CNB or GitHub Codespaces), restore state, wait until ready")
+    p_up.add_argument("--branch", default=None)
+    p_up.add_argument("--wait", type=int, default=300)
+    p_up.add_argument("--machine", default=None, help="Override GitHub Codespaces machine SKU (default: basicLinux32gb)")
+    p_up.add_argument("--location", default=None, help="Override GitHub Codespaces location (e.g. SoutheastAsia, WestUs2)")
+    p_up.add_argument("--json", action="store_true")
+    p_up.set_defaults(func=cmd_up)
+
+    p_st = sub.add_parser("status", help="Show running cloud workspace and gateway status")
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+
+    p_ex = sub.add_parser("exec", help="Execute a shell command inside the remote desktop")
+    p_ex.add_argument("--timeout", type=int, default=120)
+    p_ex.add_argument("--cwd", default="/workspace")
+    p_ex.add_argument("--json", action="store_true")
+    p_ex.add_argument("command", nargs=argparse.REMAINDER)
+    p_ex.set_defaults(func=cmd_exec)
+
+    p_upf = sub.add_parser("upload", help="Upload a local file to remote path")
+    p_upf.add_argument("local_path")
+    p_upf.add_argument("remote_path")
+    p_upf.add_argument("--json", action="store_true")
+    p_upf.set_defaults(func=cmd_upload)
+
+    p_dlf = sub.add_parser("download", help="Download a remote file to local path")
+    p_dlf.add_argument("remote_path")
+    p_dlf.add_argument("local_path")
+    p_dlf.add_argument("--json", action="store_true")
+    p_dlf.set_defaults(func=cmd_download)
+
+    p_br = sub.add_parser("browser", help="Drive remote Chrome browser via Playwright/CDP")
+    p_br.add_argument(
+        "action",
+        choices=[
+            "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
+            "eval", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
+            "cookies", "back", "forward", "reload", "wait", "hover", "select", "upload",
+            "pdf", "url", "title", "json",
+        ],
+    )
+    p_br.add_argument("target", nargs="?", default=None)
+    p_br.add_argument("--payload", default="{}")
+    p_br.add_argument("--ref", type=int, default=None)
+    p_br.add_argument("--selector", default=None)
+    p_br.add_argument("--text", default=None)
+    p_br.add_argument("--x", type=float, default=None)
+    p_br.add_argument("--y", type=float, default=None)
+    p_br.add_argument("--double", action="store_true")
+    p_br.add_argument("--submit", action="store_true")
+    p_br.add_argument("--new-tab", action="store_true")
+    p_br.add_argument("--direction", default="down")
+    p_br.add_argument("--amount", type=int, default=600)
+    p_br.add_argument("--seconds", type=float, default=None)
+    p_br.add_argument("--screenshot", action="store_true")
+    p_br.add_argument("--full-page", action="store_true")
+    p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path")
+    p_br.set_defaults(func=cmd_browser)
+
+    p_dt = sub.add_parser("desktop", help="Drive full 1280x800 Linux X11 desktop GUI across any app")
+    p_dt.add_argument(
+        "action",
+        choices=[
+            "screenshot", "click", "double_click", "right_click", "move",
+            "drag", "scroll", "type", "key", "hotkey", "windows", "focus", "launch", "json",
+        ],
+    )
+    p_dt.add_argument("target", nargs="?", default=None, help="Text, key/hotkey combo, window name, or launch command")
+    p_dt.add_argument("--payload", default="{}")
+    p_dt.add_argument("--x", type=int, default=None)
+    p_dt.add_argument("--y", type=int, default=None)
+    p_dt.add_argument("--from-x", dest="from_x", type=int, default=None)
+    p_dt.add_argument("--from-y", dest="from_y", type=int, default=None)
+    p_dt.add_argument("--to-x", dest="to_x", type=int, default=None)
+    p_dt.add_argument("--to-y", dest="to_y", type=int, default=None)
+    p_dt.add_argument("--button", choices=["left", "middle", "right"], default=None)
+    p_dt.add_argument("--direction", choices=["up", "down", "left", "right"], default=None)
+    p_dt.add_argument("--amount", type=int, default=None)
+    p_dt.add_argument("--grid", action="store_true", help="Overlay a 100px coordinate grid onto the screenshot")
+    p_dt.add_argument("--submit", action="store_true", help="Press Return after typing")
+    p_dt.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
+    p_dt.add_argument("--out", default=None, help="Download resulting screenshot to this local path")
+    p_dt.set_defaults(func=cmd_desktop)
+
+    p_ov = sub.add_parser("overlay", help="Draw or clear live Skydive annotations on the cloud desktop stream")
+    ov_sub = p_ov.add_subparsers(dest="overlay_cmd", required=True)
+
+    p_ov_box = ov_sub.add_parser("box", help="Draw a highlight box")
+    p_ov_box.add_argument("--id", default=None)
+    p_ov_box.add_argument("--x", type=int, required=True)
+    p_ov_box.add_argument("--y", type=int, required=True)
+    p_ov_box.add_argument("--width", type=int, required=True)
+    p_ov_box.add_argument("--height", type=int, required=True)
+    p_ov_box.add_argument("--label", default=None)
+    p_ov_box.add_argument("--color", default=None)
+    p_ov_box.add_argument("--no-pulse", dest="no_pulse", action="store_true")
+    p_ov_box.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_box.set_defaults(func=cmd_overlay)
+
+    p_ov_cur = ov_sub.add_parser("cursor", help="Move AI virtual cursor (with optional click ripple)")
+    p_ov_cur.add_argument("--id", default=None)
+    p_ov_cur.add_argument("--x", type=int, required=True)
+    p_ov_cur.add_argument("--y", type=int, required=True)
+    p_ov_cur.add_argument("--click", action="store_true")
+    p_ov_cur.add_argument("--label", default=None)
+    p_ov_cur.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_cur.set_defaults(func=cmd_overlay)
+
+    p_ov_arr = ov_sub.add_parser("arrow", help="Draw a directional arrow")
+    p_ov_arr.add_argument("--id", default=None)
+    p_ov_arr.add_argument("--from-x", dest="fromX", type=int, required=True)
+    p_ov_arr.add_argument("--from-y", dest="fromY", type=int, required=True)
+    p_ov_arr.add_argument("--to-x", dest="toX", type=int, required=True)
+    p_ov_arr.add_argument("--to-y", dest="toY", type=int, required=True)
+    p_ov_arr.add_argument("--label", default=None)
+    p_ov_arr.add_argument("--color", default=None)
+    p_ov_arr.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_arr.set_defaults(func=cmd_overlay)
+
+    p_ov_cal = ov_sub.add_parser("callout", help="Show a step or status callout banner")
+    p_ov_cal.add_argument("text")
+    p_ov_cal.add_argument("--id", default=None)
+    p_ov_cal.add_argument("--title", default=None)
+    p_ov_cal.add_argument("--position", choices=["top", "bottom", "anchor"], default="top")
+    p_ov_cal.add_argument("--tone", choices=["info", "action", "success", "warning"], default="action")
+    p_ov_cal.add_argument("--x", type=int, default=None)
+    p_ov_cal.add_argument("--y", type=int, default=None)
+    p_ov_cal.add_argument("--step", type=int, default=None)
+    p_ov_cal.add_argument("--total-steps", dest="total_steps", type=int, default=None)
+    p_ov_cal.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_cal.set_defaults(func=cmd_overlay)
+
+    p_ov_ls = ov_sub.add_parser("list", help="List active overlays")
+    p_ov_ls.set_defaults(func=cmd_overlay)
+
+    p_ov_cl = ov_sub.add_parser("clear", help="Clear all overlays or one overlay by --id")
+    p_ov_cl.add_argument("--id", default=None)
+    p_ov_cl.set_defaults(func=cmd_overlay)
+
+    p_ho = sub.add_parser("handoff", help="One-call fast human handoff: up -> open URL -> warning callout -> control user -> open/reuse viewer -> wait -> clear overlay")
+    p_ho.add_argument("--url", default=None, help="Optional URL to open in cloud Chrome before handing off")
+    p_ho.add_argument("--message", default=None, help="Short instruction shown on the warning callout overlay")
+    p_ho.add_argument("--title", default=None, help="Optional title on the warning callout overlay")
+    p_ho.add_argument("--open", choices=["none", "orca-tab", "window"], default="none", help="Open or reuse live viewer (default: none)")
+    p_ho.add_argument("--split", choices=["right", "left", "down", "up"], default="right", help="Split direction when creating an Orca tab (default: right)")
+    p_ho.add_argument("--timeout", type=float, default=300, help="Maximum seconds to wait for user return (default: 300)")
+    p_ho.add_argument("--no-wait", dest="no_wait", action="store_true", help="Hand over control without blocking")
+    p_ho.add_argument("--keep-overlay", dest="keep_overlay", action="store_true", help="Do not clear the handoff overlay on return")
+    p_ho.add_argument("--json", action="store_true")
+    p_ho.set_defaults(func=cmd_handoff)
+
+    p_ct = sub.add_parser("control", help="Switch or wait for human/agent control lock")
+    ct_sub = p_ct.add_subparsers(dest="control_cmd", required=True)
+
+    p_ct_u = ct_sub.add_parser("user", help="Hand interactive control to the human viewer")
+    p_ct_u.set_defaults(func=cmd_control, owner="user")
+
+    p_ct_a = ct_sub.add_parser("agent", help="Return control to the AI agent")
+    p_ct_a.set_defaults(func=cmd_control, owner="agent")
+
+    p_ct_w = ct_sub.add_parser("wait", help="Block until control switches to agent or user (long-poll)")
+    p_ct_w.add_argument("--until", choices=["agent", "user"], default="agent", help="Target control owner (default: agent)")
+    p_ct_w.add_argument("--after-revision", type=int, default=None, help="Require control revision > N before matching")
+    p_ct_w.add_argument("--timeout", type=float, default=300, help="Maximum total seconds to wait (default: 300)")
+    p_ct_w.add_argument("--include-page", dest="include_page", action="store_true", default=True, help="Include current browser URL/title on agent resume (default: on)")
+    p_ct_w.add_argument("--no-include-page", dest="include_page", action="store_false", help="Skip fetching browser URL/title after wakeup")
+    p_ct_w.add_argument("--json", action="store_true")
+    p_ct_w.set_defaults(func=cmd_control_wait)
+
+    p_vw = sub.add_parser("viewer", help="Mint a fresh live Skydive desktop viewer URL (or open directly in app window / Orca tab)")
+    p_vw.add_argument("--embed", action="store_true", help="Append embed=1 (chromeless canvas + postMessage bridge)")
+    p_vw.add_argument("--mode", choices=["auto", "h264", "jpeg", "novnc"], default=None, help="Preferred video stream mode")
+    p_vw.add_argument("--window", action="store_true", help="Open directly in a chromeless standalone desktop app window (--app=...)")
+    p_vw.add_argument("--orca-tab", dest="orca_tab", action="store_true", help="Open directly inside an Orca embedded browser tab (`orca tab create`)")
+    p_vw.add_argument("--split", choices=["right", "left", "down", "up"], default=None, help="Split direction when used with --orca-tab")
+    p_vw.add_argument("--json", action="store_true")
+    p_vw.set_defaults(func=cmd_viewer)
+
+    p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom)")
+    p_lv.add_argument("--port", type=int, default=18867)
+    p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default="auto", help="Realtime provider (default: auto-detect configured key)")
+    p_lv.add_argument("--model", default="", help="Override realtime model name (defaults to selected provider's recommended model)")
+    p_lv.add_argument("--voice", default="", help="Override preset voice name")
+    p_lv.add_argument("--lang", default="cmn-CN", help="Spoken language code (e.g. cmn-CN, en-US, auto)")
+    p_lv.add_argument("--ws-url", dest="ws_url", default="", help="Custom OpenAI-Realtime-compatible WebSocket URL (for --provider custom)")
+    p_lv.add_argument("--api-key", dest="api_key", default="", help="Temporary API key for the selected provider (never printed)")
+    p_lv.add_argument("--fps", type=float, default=0.5, help="Vision frame rate sent to realtime model (0.25..2)")
+    p_lv.add_argument("--mode", choices=["auto", "h264", "jpeg", "novnc"], default="auto")
+    p_lv.add_argument("--window", action="store_true", help="Open Live Copilot in a standalone app window")
+    p_lv.add_argument("--no-browser", dest="no_browser", action="store_true", help="Start server without auto-opening a browser")
+    p_lv.set_defaults(func=cmd_live)
+
+    p_in = sub.add_parser("install", help="Install apt:/pip:/npm: packages and persist them in .clouddive/packages.txt")
+    p_in.add_argument("specs", nargs="+", help="Package specs (e.g. apt:htop pip:rich npm:cowsay)")
+    p_in.add_argument("--no-persist", dest="no_persist", action="store_true", help="Install now without writing to packages.txt")
+    p_in.add_argument("--json", action="store_true")
+    p_in.set_defaults(func=cmd_install)
+
+    p_pk = sub.add_parser("packages", help="Manage declarative packages in /workspace/.clouddive/packages.txt")
+    pk_sub = p_pk.add_subparsers(dest="packages_cmd", required=True)
+    p_pk_ls = pk_sub.add_parser("list", help="List persisted packages and sync status")
+    p_pk_ls.set_defaults(func=cmd_packages)
+    p_pk_in = pk_sub.add_parser("install", help="Install and persist packages")
+    p_pk_in.add_argument("specs", nargs="+")
+    p_pk_in.add_argument("--no-persist", dest="no_persist", action="store_true")
+    p_pk_in.set_defaults(func=cmd_packages)
+    p_pk_rm = pk_sub.add_parser("remove", help="Remove package specs from packages.txt")
+    p_pk_rm.add_argument("specs", nargs="+")
+    p_pk_rm.add_argument("--uninstall", action="store_true", help="Also uninstall from the running container")
+    p_pk_rm.set_defaults(func=cmd_packages)
+    p_pk_sy = pk_sub.add_parser("sync", help="Trigger idempotent restore of packages.txt")
+    p_pk_sy.set_defaults(func=cmd_packages)
+
+    p_sv = sub.add_parser("save", help="Save encrypted Chrome profile, user toolchain, desktop config & /workspace snapshot")
+    p_sv.add_argument("--no-restart-chrome", action="store_true")
+    p_sv.add_argument("--force", action="store_true")
+    p_sv.add_argument("--json", action="store_true")
+    p_sv.set_defaults(func=cmd_save)
+
+    p_dn = sub.add_parser("down", help="Save encrypted state, stop and destroy workspace")
+    p_dn.add_argument("--no-save", action="store_true")
+    p_dn.add_argument("--keep-record", action="store_true")
+    p_dn.add_argument("--force", action="store_true")
+    p_dn.add_argument("--json", action="store_true")
+    p_dn.set_defaults(func=cmd_down)
+
+    p_ar = sub.add_parser("archives", help="List encrypted state snapshots stored in private Release (CNB or GitHub)")
+    p_ar.add_argument("--json", action="store_true")
+    p_ar.set_defaults(func=cmd_archives)
+
+    p_lg = sub.add_parser("logs", help="Show workspace/build status and optional stage logs")
+    p_lg.add_argument("--sn", default="")
+    p_lg.add_argument("--stage", default="")
+    p_lg.set_defaults(func=cmd_logs)
+
+    p_mcp = sub.add_parser("mcp", help="Run standard JSON-RPC 2.0 stdio MCP server")
+    p_mcp.set_defaults(func=cmd_mcp)
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    repo_override = getattr(args, "repo", None) if args.cmd != "init" else None
+    backend_override = getattr(args, "backend", None)
+    cfg = load_config(repo_override=repo_override, backend_override=backend_override)
+    if backend_override:
+        cfg["_backend_override"] = backend_override
+    try:
+        args.func(cfg, args)
+    except CloudDiveError as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        sys.exit(err.exit_code)
+
+
+if __name__ == "__main__":
+    main()

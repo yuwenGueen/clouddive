@@ -1,0 +1,89 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "clouddive",
+  "name": "CloudDive Cloud Skydive",
+  "version": "1.0.0",
+  "description": "Control your encrypted, persistent CNB cloud desktop from Orca's right sidebar: live preview, one-click Orca embedded browser H.264 stream, takeover/return, wake/save/shutdown, and built-in MCP registration.",
+  "author": {
+    "name": "CloudDive Contributors",
+    "url": "https://cnb.cool/yuwen-gueen/clouddive"
+  },
+  "repository": "https://cnb.cool/yuwen-gueen/clouddive",
+  "homepage": "https://cnb.cool/yuwen-gueen/clouddive",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "clouddive",
+        "title": "CloudDive",
+        "icon": "cloud",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "clouddive.up",
+        "title": "CloudDive: Wake Cloud Desktop"
+      },
+      {
+        "id": "clouddive.openTab",
+        "title": "CloudDive: Open Live Skydive Stream in Orca Tab"
+      },
+      {
+        "id": "clouddive.openWindow",
+        "title": "CloudDive: Open Live Skydive Standalone Window"
+      },
+      {
+        "id": "clouddive.down",
+        "title": "CloudDive: Save & Shut Down Cloud Desktop"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "clouddive-status",
+        "text": "CloudDive",
+        "icon": "cloud",
+        "tone": "neutral",
+        "tooltip": "CloudDive Cloud Skydive — click to open Live Desktop Tab",
+        "command": "clouddive.openTab"
+      }
+    ],
+    "settings": [
+      {
+        "key": "cliPath",
+        "title": "CloudDive CLI Path",
+        "description": "Optional path to the `clouddive` executable. Leave blank to auto-detect ~/.local/bin/clouddive or PATH.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/.local/bin/clouddive"
+      },
+      {
+        "key": "previewIntervalSec",
+        "title": "Sidebar Preview Refresh (seconds)",
+        "description": "Interval for live screenshot previews inside the sandboxed sidebar panel (0 disables auto-refresh).",
+        "type": "integer",
+        "default": 3,
+        "minimum": 0,
+        "maximum": 60
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "clouddive",
+        "command": "clouddive",
+        "args": ["mcp"]
+      }
+    ]
+  }
+}

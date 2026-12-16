@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CloudDive Live — 实时语音+视觉云桌面副驾驶</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #090b10; color: #e2e8f0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  #app { display: flex; width: 100%; height: 100%; }
+  #deskPane {
+    flex: 1; display: flex; flex-direction: column; min-width: 0;
+    border-right: 1px solid rgba(255,255,255,0.08);
+  }
+  #deskBar {
+    height: 44px; padding: 0 12px; display: flex; align-items: center; gap: 8px;
+    background: #0f131c; border-bottom: 1px solid rgba(255,255,255,0.08);
+    font-size: 12px;
+  }
+  #deskBar .brand { font-weight: 700; color: #f8fafc; letter-spacing: 0.2px; }
+  #deskBar .pill {
+    padding: 3px 9px; border-radius: 999px; background: rgba(255,255,255,0.07);
+    color: #94a3b8; font-variant-numeric: tabular-nums;
+  }
+  #deskBar .spacer { flex: 1; }
+  button {
+    border: none; border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 600;
+    cursor: pointer; background: #2563eb; color: #fff; transition: opacity 120ms ease;
+  }
+  button:hover { opacity: 0.9; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.secondary { background: rgba(255,255,255,0.1); color: #e2e8f0; }
+  button.danger { background: #dc2626; }
+  button.success { background: #059669; }
+  #viewerFrame { flex: 1; width: 100%; border: none; background: #090b10; }
+  #copilotPane {
+    width: 375px; max-width: 44vw; display: flex; flex-direction: column;
+    background: #0d1119;
+  }
+  #copilotHeader {
+    padding: 12px 14px; border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  #voiceState {
+    font-size: 12px; color: #94a3b8; display: flex; align-items: center; gap: 6px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; }
+  .dot.live { background: #10b981; box-shadow: 0 0 8px rgba(16,185,129,0.7); }
+  .dot.warn { background: #f59e0b; }
+  #notice {
+    display: none; margin: 10px 14px 0; padding: 10px 12px; border-radius: 10px;
+    background: rgba(245,158,11,0.12); border: 1px solid rgba(245,158,11,0.35);
+    color: #fde68a; font-size: 12px; line-height: 1.5;
+  }
+  #feed {
+    flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+    font-size: 13px; line-height: 1.45;
+  }
+  .msg {
+    padding: 8px 10px; border-radius: 10px; background: rgba(255,255,255,0.05);
+    word-break: break-word;
+  }
+  .msg.user { background: rgba(37,99,235,0.22); border: 1px solid rgba(59,130,246,0.3); }
+  .msg.model { background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.28); }
+  .msg.tool {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.25); color: #bae6fd;
+  }
+  .msg .role { font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; opacity: 0.7; margin-bottom: 3px; }
+  #composer {
+    padding: 10px 12px; border-top: 1px solid rgba(255,255,255,0.08);
+    display: flex; gap: 8px;
+  }
+  #textInput {
+    flex: 1; border-radius: 8px; border: 1px solid rgba(255,255,255,0.14);
+    background: #131926; color: #f8fafc; padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  select {
+    border-radius: 8px; border: 1px solid rgba(255,255,255,0.14);
+    background: #131926; color: #e2e8f0; padding: 5px 8px; font-size: 12px;
+    max-width: 100%;
+  }
+  #providerSelect { flex: 1; min-width: 170px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="deskPane">
+    <div id="deskBar">
+      <span class="brand">CloudDive Cloud Skydive</span>
+      <span id="streamPill" class="pill">Stream...</span>
+      <span id="ctrlPill" class="pill">Agent</span>
+      <span class="spacer"></span>
+      <button id="takeBtn" type="button" class="secondary">接管控制</button>
+      <button id="modeBtn" type="button" class="secondary">H.264 / Auto</button>
+      <button id="clearOvBtn" type="button" class="secondary">清空标注</button>
+    </div>
+    <iframe id="viewerFrame" allow="clipboard-read; clipboard-write"></iframe>
+  </div>
+
+  <div id="copilotPane">
+    <div id="copilotHeader">
+      <div class="row">
+        <strong>CloudDive 实时语音副驾驶</strong>
+        <span id="modelPill" class="pill">--</span>
+      </div>
+      <div class="row">
+        <select id="providerSelect" title="选择实时语音模型厂商（对话中可直接切换）"></select>
+      </div>
+      <div id="voiceState"><span id="vdot" class="dot"></span><span id="vtext">未连接</span></div>
+      <div class="row">
+        <button id="connectBtn" type="button" class="success">🎙️ 开始语音</button>
+        <button id="muteBtn" type="button" class="secondary" disabled>静音</button>
+        <select id="langSelect" title="交互语言">
+          <option value="cmn-CN">中文 (普通话)</option>
+          <option value="en-US">English</option>
+          <option value="auto">Auto</option>
+        </select>
+        <select id="voiceSelect" title="音色"></select>
+        <select id="fpsSelect" title="视觉抽帧率">
+          <option value="0.5" selected>视觉: 0.5 fps (快)</option>
+          <option value="1">视觉: 1 fps</option>
+          <option value="2">视觉: 2 fps</option>
+          <option value="0">视觉: 关闭</option>
+        </select>
+      </div>
+    </div>
+    <div id="notice"></div>
+    <div id="feed"></div>
+    <form id="composer">
+      <input id="textInput" type="text" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
+      <button type="submit">发送</button>
+    </form>
+  </div>
+</div>
+<script type="module">
+const viewerFrame = document.getElementById("viewerFrame");
+const streamPill = document.getElementById("streamPill");
+const ctrlPill = document.getElementById("ctrlPill");
+const takeBtn = document.getElementById("takeBtn");
+const modeBtn = document.getElementById("modeBtn");
+const clearOvBtn = document.getElementById("clearOvBtn");
+const modelPill = document.getElementById("modelPill");
+const providerSelect = document.getElementById("providerSelect");
+const vdot = document.getElementById("vdot");
+const vtext = document.getElementById("vtext");
+const connectBtn = document.getElementById("connectBtn");
+const muteBtn = document.getElementById("muteBtn");
+const langSelect = document.getElementById("langSelect");
+const voiceSelect = document.getElementById("voiceSelect");
+const fpsSelect = document.getElementById("fpsSelect");
+const notice = document.getElementById("notice");
+const feed = document.getElementById("feed");
+const composer = document.getElementById("composer");
+const textInput = document.getElementById("textInput");
+
+let providersList = [];
+let activeInputSampleRate = 16000;
+let activeOutputSampleRate = 24000;
+let userControl = false;
+let streamModeIdx = 0;
+const streamModes = ["auto", "h264", "jpeg", "novnc"];
+let ws = null;
+let micStream = null;
+let audioCtx = null;
+let micSource = null;
+let micNode = null;
+let micGain = null;
+let micWorkletUrl = null;
+let muted = false;
+let playCtx = null;
+let nextPlayTime = 0;
+let activeSources = [];
+let pcmCarryByte = null;
+let lastTranscriptBubble = null;
+let lastTranscriptRole = null;
+let clientCaptureTimer = null;
+let clientCaptureSupported = false;
+let pendingForceFrame = false;
+
+function appendMsg(role, text, cls = role, { streamMerge = false } = {}) {
+  if (streamMerge && lastTranscriptBubble && lastTranscriptRole === role) {
+    lastTranscriptBubble.textContent += text;
+    feed.scrollTop = feed.scrollHeight;
+    return;
+  }
+  const div = document.createElement("div");
+  div.className = `msg ${cls}`;
+  div.innerHTML = `<div class="role">${role}</div><div></div>`;
+  div.lastChild.textContent = text;
+  feed.appendChild(div);
+  feed.scrollTop = feed.scrollHeight;
+  if (streamMerge) {
+    lastTranscriptBubble = div.lastChild;
+    lastTranscriptRole = role;
+  } else {
+    lastTranscriptBubble = null;
+    lastTranscriptRole = null;
+  }
+}
+
+function sendViewerCmd(msg) {
+  viewerFrame.contentWindow?.postMessage({ target: "clouddive-viewer", ...msg }, "*");
+}
+
+window.addEventListener("message", (event) => {
+  const d = event.data;
+  if (!d || d.source !== "clouddive-viewer") return;
+  if (d.type === "stream_stats") {
+    const codec = (d.codec || "...").toUpperCase();
+    const rtt = d.rttMs ? ` · ${d.rttMs}ms` : "";
+    streamPill.textContent = d.codec === "novnc" ? "noVNC" : `${codec} · ${d.fps || 0} fps${rtt}`;
+  } else if (d.type === "control_changed") {
+    userControl = Boolean(d.userControl);
+    ctrlPill.textContent = userControl ? "人工接管" : "Agent";
+    takeBtn.textContent = userControl ? "归还 Agent" : "接管控制";
+    takeBtn.className = userControl ? "danger" : "secondary";
+  } else if (d.type === "frame" && typeof d.data === "string") {
+    clientCaptureSupported = true;
+    if (ws && ws.readyState === WebSocket.OPEN && Number(fpsSelect.value) > 0) {
+      ws.send(JSON.stringify({ type: "frame", data: d.data, force: pendingForceFrame }));
+      pendingForceFrame = false;
+    }
+  }
+});
+
+takeBtn.addEventListener("click", () => sendViewerCmd({ type: "set_control", control: userControl ? "agent" : "user" }));
+modeBtn.addEventListener("click", () => {
+  streamModeIdx = (streamModeIdx + 1) % streamModes.length;
+  const m = streamModes[streamModeIdx];
+  modeBtn.textContent = `Mode: ${m.toUpperCase()}`;
+  sendViewerCmd({ type: "set_stream_mode", mode: m });
+});
+clearOvBtn.addEventListener("click", () => void fetch("/api/overlay/clear", { method: "POST" }));
+
+function populateVoicesForProvider(providerId, preferredVoice) {
+  const p = providersList.find((x) => x.id === providerId);
+  const voices = Array.isArray(p?.voices) && p.voices.length ? p.voices : [p?.voice || "alloy"];
+  voiceSelect.innerHTML = "";
+  for (const v of voices) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = v;
+    if (v === (preferredVoice || p?.voice)) opt.selected = true;
+    voiceSelect.appendChild(opt);
+  }
+  if (p?.model) modelPill.textContent = p.model;
+  if (p?.inputSampleRate) updateInputSampleRate(p.inputSampleRate);
+  if (p?.outputSampleRate) activeOutputSampleRate = Number(p.outputSampleRate);
+}
+
+function unlockAudioSync() {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    if (!playCtx || playCtx.state === "closed") playCtx = new AudioCtx();
+    if (playCtx.state === "suspended") void playCtx.resume();
+  } catch {}
+  try {
+    if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioCtx();
+    if (audioCtx.state === "suspended") void audioCtx.resume();
+  } catch {}
+}
+
+function stopPlayback() {
+  for (const s of activeSources) {
+    try { s.stop(); } catch {}
+  }
+  activeSources = [];
+  pcmCarryByte = null;
+  if (playCtx) nextPlayTime = playCtx.currentTime;
+}
+
+function playPcm(base64, sampleRate = activeOutputSampleRate || 24000, mimeType = "") {
+  const rateMatch = /rate=(\d+)/i.exec(String(mimeType || ""));
+  const rate = Math.max(8000, Math.min(48000, Number(sampleRate || rateMatch?.[1] || 24000)));
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  if (!playCtx || playCtx.state === "closed") playCtx = new AudioCtx();
+  if (playCtx.state === "suspended") void playCtx.resume();
+
+  const bin = atob(base64);
+  const offset = pcmCarryByte !== null ? 1 : 0;
+  const totalBytes = bin.length + offset;
+  if (totalBytes < 2) {
+    if (bin.length === 1) pcmCarryByte = bin.charCodeAt(0);
+    return;
+  }
+  const evenBytes = totalBytes - (totalBytes & 1);
+  const buf = new Uint8Array(evenBytes);
+  if (pcmCarryByte !== null) {
+    buf[0] = pcmCarryByte;
+    pcmCarryByte = null;
+  }
+  const copyLen = evenBytes - offset;
+  for (let i = 0; i < copyLen; i++) buf[i + offset] = bin.charCodeAt(i);
+  if (totalBytes & 1) {
+    pcmCarryByte = bin.charCodeAt(bin.length - 1);
+  }
+
+  const sampleCount = evenBytes >> 1;
+  const view = new DataView(buf.buffer);
+  const audioBuf = playCtx.createBuffer(1, sampleCount, rate);
+  const chan = audioBuf.getChannelData(0);
+  for (let i = 0; i < sampleCount; i++) {
+    chan[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  const src = playCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(playCtx.destination);
+  const now = playCtx.currentTime;
+  const startAt = nextPlayTime > now + 0.005 ? nextPlayTime : now + 0.04;
+  src.start(startAt);
+  nextPlayTime = startAt + audioBuf.duration;
+  activeSources.push(src);
+  src.onended = () => { activeSources = activeSources.filter((x) => x !== src); };
+}
+
+function uint8ToBase64(u8) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function resampleToInt16Base64(float32, inRate, targetRate) {
+  const outRate = Math.max(8000, Math.min(48000, Number(targetRate) || 16000));
+  if (inRate === outRate) {
+    const out = new Int16Array(float32.length);
+    for (let i = 0; i < float32.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32[i] || 0));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return uint8ToBase64(new Uint8Array(out.buffer));
+  }
+  const ratio = inRate / outRate;
+  const outLen = Math.max(1, Math.floor(float32.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += float32[j] || 0;
+    const s = Math.max(-1, Math.min(1, sum / (end - start)));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return uint8ToBase64(new Uint8Array(out.buffer));
+}
+
+function createMicWorkletUrl() {
+  const src = `
+class CloudDiveLocalMicProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.targetRate = (options && options.processorOptions && options.processorOptions.targetRate) || 16000;
+    this.buffer = [];
+    this.port.onmessage = (e) => {
+      if (e.data && e.data.type === "setTargetRate" && e.data.targetRate > 0) {
+        this.targetRate = e.data.targetRate;
+        this.buffer = [];
+      }
+    };
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch || !ch.length) return true;
+    for (let i = 0; i < ch.length; i++) this.buffer.push(ch[i]);
+    const needed = Math.max(1024, Math.floor(sampleRate * 0.085));
+    if (this.buffer.length >= needed) {
+      const ratio = sampleRate / this.targetRate;
+      const outLen = Math.max(1, Math.floor(this.buffer.length / ratio));
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(this.buffer.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = start; j < end; j++) sum += this.buffer[j];
+        const s = Math.max(-1, Math.min(1, sum / (end - start)));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      this.buffer = [];
+      this.port.postMessage(out.buffer, [out.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("clouddive-local-mic", CloudDiveLocalMicProcessor);
+`;
+  return URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+}
+
+function updateInputSampleRate(rate) {
+  if (!Number.isFinite(Number(rate)) || Number(rate) <= 0) return;
+  activeInputSampleRate = Number(rate);
+  if (micNode && micNode.port) {
+    try { micNode.port.postMessage({ type: "setTargetRate", targetRate: activeInputSampleRate }); } catch {}
+  }
+}
+
+function stopClientCapture() {
+  if (clientCaptureTimer) {
+    clearInterval(clientCaptureTimer);
+    clientCaptureTimer = null;
+  }
+}
+
+function requestCanvasFrame(force = false) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || Number(fpsSelect.value) <= 0) return;
+  if (force) pendingForceFrame = true;
+  sendViewerCmd({ type: "capture_frame", maxWidth: 640, quality: 0.55 });
+}
+
+function startClientCapture() {
+  stopClientCapture();
+  const fps = Number(fpsSelect.value);
+  if (!ws || ws.readyState !== WebSocket.OPEN || fps <= 0) return;
+  requestCanvasFrame(true);
+  const ms = Math.max(500, Math.round(1000 / fps));
+  clientCaptureTimer = setInterval(() => {
+    if (clientCaptureSupported) requestCanvasFrame(false);
+  }, ms);
+}
+
+async function startMicPipeline() {
+  if (micStream) return;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!audioCtx || audioCtx.state === "closed") audioCtx = new AudioCtx();
+    if (audioCtx.state === "suspended") await audioCtx.resume().catch(() => {});
+    micSource = audioCtx.createMediaStreamSource(micStream);
+    micGain = audioCtx.createGain();
+    micGain.gain.value = 0;
+
+    let workletOk = false;
+    if (audioCtx.audioWorklet && typeof AudioWorkletNode === "function") {
+      try {
+        micWorkletUrl = createMicWorkletUrl();
+        await audioCtx.audioWorklet.addModule(micWorkletUrl);
+        const node = new AudioWorkletNode(audioCtx, "clouddive-local-mic", {
+          processorOptions: { targetRate: activeInputSampleRate },
+        });
+        node.port.onmessage = (e) => {
+          if (muted || !ws || ws.readyState !== WebSocket.OPEN) return;
+          ws.send(JSON.stringify({ type: "audio", data: uint8ToBase64(new Uint8Array(e.data)) }));
+        };
+        micNode = node;
+        micSource.connect(node);
+        node.connect(micGain);
+        micGain.connect(audioCtx.destination);
+        workletOk = true;
+      } catch {
+        if (micWorkletUrl) {
+          try { URL.revokeObjectURL(micWorkletUrl); } catch {}
+          micWorkletUrl = null;
+        }
+      }
+    }
+    if (!workletOk && typeof audioCtx.createScriptProcessor === "function") {
+      const sp = audioCtx.createScriptProcessor(2048, 1, 1);
+      sp.onaudioprocess = (e) => {
+        if (muted || !ws || ws.readyState !== WebSocket.OPEN) return;
+        const b64 = resampleToInt16Base64(e.inputBuffer.getChannelData(0), audioCtx.sampleRate, activeInputSampleRate);
+        ws.send(JSON.stringify({ type: "audio", data: b64 }));
+      };
+      micNode = sp;
+      micSource.connect(sp);
+      sp.connect(micGain);
+      micGain.connect(audioCtx.destination);
+    }
+  } catch (err) {
+    appendMsg("system", `麦克风不可用 (${err.message})，仍可直接发文字指令。`, "tool");
+  }
+}
+
+async function stopVoice() {
+  stopClientCapture();
+  stopPlayback();
+  if (micNode) { try { micNode.disconnect(); } catch {} micNode = null; }
+  if (micSource) { try { micSource.disconnect(); } catch {} micSource = null; }
+  if (micGain) { try { micGain.disconnect(); } catch {} micGain = null; }
+  if (micWorkletUrl) { try { URL.revokeObjectURL(micWorkletUrl); } catch {} micWorkletUrl = null; }
+  if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+  if (ws) {
+    const old = ws;
+    ws = null;
+    try { old.onclose = null; old.close(); } catch {}
+  }
+  vdot.className = "dot";
+  vtext.textContent = "已断开";
+  connectBtn.textContent = "🎙️ 开始语音";
+  connectBtn.className = "success";
+  muteBtn.disabled = true;
+}
+
+function startVoice() {
+  unlockAudioSync();
+  vdot.className = "dot warn";
+  vtext.textContent = "正在连接实时模型...";
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const qs = new URLSearchParams({
+    provider: providerSelect.value || "auto",
+    lang: langSelect.value,
+    voice: voiceSelect.value || "",
+  });
+  ws = new WebSocket(`${proto}//${location.host}/ws/live?${qs.toString()}`);
+
+  ws.onmessage = async (evt) => {
+    const msg = JSON.parse(evt.data);
+    if (msg.type === "session_meta") {
+      if (msg.provider) providerSelect.value = msg.provider;
+      if (msg.model) modelPill.textContent = msg.model;
+      if (msg.inputSampleRate) updateInputSampleRate(msg.inputSampleRate);
+      if (msg.outputSampleRate) activeOutputSampleRate = Number(msg.outputSampleRate);
+      vtext.textContent = `连接 ${msg.label || msg.provider}...`;
+    } else if (msg.type === "ready") {
+      if (msg.model) modelPill.textContent = msg.model;
+      if (msg.inputSampleRate) updateInputSampleRate(msg.inputSampleRate);
+      if (msg.outputSampleRate) activeOutputSampleRate = Number(msg.outputSampleRate);
+      vdot.className = "dot live";
+      vtext.textContent = `${msg.label || msg.provider} · 聆听中`;
+      connectBtn.textContent = "⏹ 停止语音";
+      connectBtn.className = "danger";
+      muteBtn.disabled = false;
+      const fps = Number(fpsSelect.value);
+      ws.send(JSON.stringify({ type: "vision", enabled: fps > 0, fps: Math.max(0.25, fps) }));
+      startClientCapture();
+      void startMicPipeline();
+    } else if (msg.type === "audio") {
+      playPcm(msg.data, msg.sampleRate, msg.mimeType);
+    } else if (msg.type === "interrupted") {
+      stopPlayback();
+      lastTranscriptBubble = null;
+      lastTranscriptRole = null;
+    } else if (msg.type === "turn_state" && msg.turnComplete) {
+      pcmCarryByte = null;
+      lastTranscriptBubble = null;
+      lastTranscriptRole = null;
+    } else if (msg.type === "transcript") {
+      appendMsg(msg.role === "user" ? "你" : "副驾驶", msg.text, msg.role, { streamMerge: true });
+    } else if (msg.type === "tool_call") {
+      appendMsg("tool", `${msg.name}(${JSON.stringify(msg.args).slice(0, 140)})`, "tool");
+    } else if (msg.type === "tool_result") {
+      const detail = msg.ok ? (msg.url ? `OK · ${msg.url}` : "OK") : `FAILED: ${msg.error || "error"}`;
+      appendMsg("tool", `${msg.name} -> ${detail}`, "tool");
+    } else if (msg.type === "vision_frame") {
+      const kbPart = msg.kb ? ` · ${msg.kb}KB` : "";
+      vtext.textContent = `实时运行 · ${msg.count} 帧${kbPart}`;
+    } else if (msg.type === "request_client_frame") {
+      requestCanvasFrame(Boolean(msg.force));
+    } else if (msg.type === "error") {
+      appendMsg("error", msg.message, "tool");
+      vdot.className = "dot warn";
+      vtext.textContent = "异常";
+    } else if (msg.type === "closed") {
+      appendMsg("system", `实时会话已断开 (code=${msg.code}${msg.reason ? `: ${msg.reason}` : ""})，可点击开始重连。`, "tool");
+      void stopVoice();
+      vtext.textContent = `已断开 (${msg.code})`;
+    }
+  };
+  ws.onclose = () => void stopVoice();
+}
+
+connectBtn.addEventListener("click", () => {
+  if (ws) void stopVoice();
+  else startVoice();
+});
+
+providerSelect.addEventListener("change", () => {
+  const nextId = providerSelect.value;
+  populateVoicesForProvider(nextId);
+  if (ws?.readyState === WebSocket.OPEN) {
+    stopPlayback();
+    vdot.className = "dot warn";
+    vtext.textContent = `切换到 ${nextId}...`;
+    ws.send(JSON.stringify({
+      type: "switch_provider",
+      provider: nextId,
+      voice: voiceSelect.value || undefined,
+      lang: langSelect.value,
+    }));
+  }
+});
+
+muteBtn.addEventListener("click", () => {
+  muted = !muted;
+  muteBtn.textContent = muted ? "取消静音" : "静音";
+  if (muted && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "audio_end" }));
+  }
+});
+
+fpsSelect.addEventListener("change", () => {
+  const fps = Number(fpsSelect.value);
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "vision", enabled: fps > 0, fps: Math.max(0.25, fps) }));
+    if (fps > 0) startClientCapture();
+    else stopClientCapture();
+  }
+});
+
+composer.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const val = textInput.value.trim();
+  if (!val) return;
+  textInput.value = "";
+  if (ws?.readyState === WebSocket.OPEN) {
+    appendMsg("你", val, "user");
+    ws.send(JSON.stringify({ type: "text", text: val }));
+  } else {
+    appendMsg("system", "请先点击「🎙️ 开始语音」建立连接。", "tool");
+  }
+});
+
+const info = await fetch("/api/session-info").then((r) => r.json());
+providersList = Array.isArray(info.providers) ? info.providers : [];
+providerSelect.innerHTML = "";
+for (const p of providersList) {
+  const opt = document.createElement("option");
+  opt.value = p.id;
+  opt.textContent = p.configured ? `${p.label}` : `${p.label}（未配 Key）`;
+  opt.disabled = !p.configured;
+  if (p.id === info.defaultProvider) opt.selected = true;
+  providerSelect.appendChild(opt);
+}
+if (info.defaultProvider) {
+  populateVoicesForProvider(info.defaultProvider, info.voice);
+} else {
+  modelPill.textContent = info.model || "未配置";
+}
+if (info.languageCode && [...langSelect.options].some((o) => o.value === info.languageCode)) {
+  langSelect.value = info.languageCode;
+}
+if (info.viewerEmbedUrl) viewerFrame.src = info.viewerEmbedUrl;
+if (!info.available) {
+  notice.style.display = "block";
+  notice.textContent =
+    "本机未检测到任何实时模型 API Key（支持 DASHSCOPE_API_KEY / ZHIPU_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL）。左侧云桌面画面、Skydive 标注与零摩擦接管 100% 正常可用；导出任一 Key 后重启 clouddive live 即可启用语音副驾驶。";
+  connectBtn.disabled = true;
+}
+</script>
+</body>
+</html>

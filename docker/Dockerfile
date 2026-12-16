@@ -1,0 +1,144 @@
+# CloudDive — Open-Source Cloud Skydive & Persistent Linux Desktop (CNB & GitHub Codespaces)
+# Built cleanly from official Node 22 Debian Bookworm base image.
+FROM docker.io/library/node:22-bookworm-slim
+
+LABEL org.opencontainers.image.title="CloudDive" \
+      org.opencontainers.image.description="Open-Source Cloud Skydive & Persistent Linux Desktop on CNB and GitHub Codespaces" \
+      org.opencontainers.image.licenses="MIT"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:99 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    GTK_IM_MODULE=fcitx \
+    QT_IM_MODULE=fcitx \
+    XMODIFIERS=@im=fcitx \
+    SDL_IM_MODULE=fcitx \
+    XDG_CONFIG_HOME=/workspace/.clouddive/config \
+    PATH="/workspace/.clouddive/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    CLOUDDIVE_RUNTIME_DIR=/opt/clouddive/runtime \
+    CLOUDDIVE_DEFAULTS_DIR=/opt/clouddive/desktop-defaults \
+    CLOUDDIVE_STATE_DIR=/tmp/clouddive \
+    CLOUDDIVE_RUN_DIR=/tmp/clouddive-run \
+    CLOUDDIVE_WORKSPACE=/workspace
+
+# Core system tools, Python 3, compression, SSH, D-Bus, and networking utilities
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash ca-certificates curl wget gnupg git git-lfs rsync sudo \
+      python3 python3-pip python3-venv \
+      zstd xz-utils unzip p7zip-full sqlite3 jq procps libatomic1 \
+      dbus dbus-x11 openssh-client openssh-server \
+      iputils-ping dnsutils netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/*
+
+# Fonts (Latin, CJK Chinese/Japanese/Korean, Emoji)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+# Lightweight full Linux desktop shell, Chinese IME (fcitx5), X11 automation, VNC/noVNC & H.264 stream tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xvfb openbox tint2 xfce4-terminal pcmanfm mousepad \
+      adwaita-icon-theme hicolor-icon-theme x11-xserver-utils \
+      fcitx5 fcitx5-pinyin fcitx5-chinese-addons \
+      fcitx5-frontend-gtk2 fcitx5-frontend-gtk3 fcitx5-frontend-qt5 fcitx5-modules \
+      xdotool wmctrl x11-utils xclip \
+      x11vnc novnc websockify imagemagick ffmpeg python3-pil \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python Playwright + official Google Chrome Stable with system dependencies
+RUN python3 -m pip install --break-system-packages --no-cache-dir playwright \
+    && python3 -m playwright install --with-deps chrome \
+    && rm -rf /var/lib/apt/lists/*
+
+# Prepare SSH daemon directory and global shell profile for user-space PATH & IME env
+RUN mkdir -p /var/run/sshd /usr/local/share/applications \
+    && if [ ! -e /usr/local/bin/python ]; then ln -sf /usr/bin/python3 /usr/local/bin/python; fi \
+    && printf '%s\n' \
+      'export PATH="/workspace/.clouddive/local/bin:$PATH"' \
+      'export XDG_CONFIG_HOME="/workspace/.clouddive/config"' \
+      'export GTK_IM_MODULE="fcitx"' \
+      'export QT_IM_MODULE="fcitx"' \
+      'export XMODIFIERS="@im=fcitx"' \
+      'export SDL_IM_MODULE="fcitx"' \
+      > /etc/profile.d/clouddive.sh \
+    && chmod 644 /etc/profile.d/clouddive.sh
+
+# Launcher wrapper for Chrome & clean desktop entries referenced by tint2 taskbar
+RUN printf '%s\n' \
+      '#!/usr/bin/env bash' \
+      'exec google-chrome-stable --no-sandbox --test-type --disable-blink-features=AutomationControlled --no-first-run --no-default-browser-check --disable-dev-shm-usage --password-store=basic --remote-debugging-port=9222 --user-data-dir=/workspace/.clouddive/chrome "$@"' \
+      > /usr/local/bin/clouddive-chrome \
+    && chmod +x /usr/local/bin/clouddive-chrome \
+    && printf '[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/local/bin/clouddive-chrome\nIcon=google-chrome\nTerminal=false\nCategories=Network;WebBrowser;\n' > /usr/local/share/applications/clouddive-chrome.desktop \
+    && printf '[Desktop Entry]\nType=Application\nName=Terminal\nExec=xfce4-terminal --working-directory=/workspace\nIcon=utilities-terminal\nTerminal=false\nCategories=System;TerminalEmulator;\n' > /usr/local/share/applications/clouddive-terminal.desktop \
+    && printf '[Desktop Entry]\nType=Application\nName=File Manager\nExec=pcmanfm /workspace\nIcon=system-file-manager\nTerminal=false\nCategories=System;FileManager;\n' > /usr/local/share/applications/clouddive-files.desktop \
+    && printf '[Desktop Entry]\nType=Application\nName=Text Editor\nExec=mousepad\nIcon=accessories-text-editor\nTerminal=false\nCategories=Utility;TextEditor;\n' > /usr/local/share/applications/clouddive-editor.desktop
+
+# Bake CloudDive clean-room runtime and desktop defaults into /opt/clouddive
+WORKDIR /workspace
+COPY docker/desktop-defaults/ /opt/clouddive/desktop-defaults/
+COPY runtime/ /opt/clouddive/runtime/
+RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
+             /workspace/downloads /workspace/.clouddive/chrome \
+             /workspace/.clouddive/local/bin /workspace/.clouddive/config \
+    && chmod 700 /tmp/clouddive-run \
+    && cp -f /opt/clouddive/runtime/viewer.html /opt/clouddive/runtime/viewer/index.html \
+    && cp -f /opt/clouddive/runtime/viewer-math.mjs /opt/clouddive/runtime/viewer/viewer-math.mjs \
+    && ln -sfn /usr/share/novnc/core /opt/clouddive/runtime/viewer/core \
+    && ln -sfn /usr/share/novnc/vendor /opt/clouddive/runtime/viewer/vendor \
+    && chmod +x /opt/clouddive/runtime/boot.sh \
+                /opt/clouddive/runtime/desktop-session.sh \
+                /opt/clouddive/runtime/endstage-save.sh \
+                /opt/clouddive/runtime/server.mjs \
+                /opt/clouddive/runtime/control-hub.mjs \
+                /opt/clouddive/runtime/x11-input.mjs \
+                /opt/clouddive/runtime/shell-runner.mjs \
+                /opt/clouddive/runtime/env-policy.mjs \
+                /opt/clouddive/runtime/automation-client.mjs \
+                /opt/clouddive/runtime/stream.mjs \
+                /opt/clouddive/runtime/live-providers.mjs \
+                /opt/clouddive/runtime/live-engine.mjs \
+                /opt/clouddive/runtime/crypto-stream.mjs \
+                /opt/clouddive/runtime/state.py \
+                /opt/clouddive/runtime/packages.py \
+                /opt/clouddive/runtime/automation/daemon.py
+
+# Build-time verification of all desktop, IME, and clean-room runtime modules
+RUN node -v | grep -q '^v22\.' \
+    && python3 -c "import playwright, websockify, PIL; print('python deps ok')" \
+    && google-chrome-stable --version \
+    && ffmpeg -version | head -n 1 \
+    && ffmpeg -hide_banner -encoders | grep libx264 >/dev/null \
+    && ffmpeg -hide_banner -formats | grep x11grab >/dev/null \
+    && test -f /opt/clouddive/runtime/viewer/index.html \
+    && test -f /opt/clouddive/runtime/viewer/viewer-math.mjs \
+    && test ! -e /opt/clouddive/runtime/computer.py \
+    && test ! -e /opt/clouddive/runtime/remote.py \
+    && test ! -e /opt/clouddive/runtime/runtime.py \
+    && node --check /opt/clouddive/runtime/server.mjs \
+    && node --check /opt/clouddive/runtime/control-hub.mjs \
+    && node --check /opt/clouddive/runtime/x11-input.mjs \
+    && node --check /opt/clouddive/runtime/shell-runner.mjs \
+    && node --check /opt/clouddive/runtime/env-policy.mjs \
+    && node --check /opt/clouddive/runtime/automation-client.mjs \
+    && node --check /opt/clouddive/runtime/live-providers.mjs \
+    && node --check /opt/clouddive/runtime/live-engine.mjs \
+    && python3 -B -m py_compile \
+         /opt/clouddive/runtime/state.py \
+         /opt/clouddive/runtime/packages.py \
+         /opt/clouddive/runtime/automation/__init__.py \
+         /opt/clouddive/runtime/automation/browser_engine.py \
+         /opt/clouddive/runtime/automation/desktop_engine.py \
+         /opt/clouddive/runtime/automation/daemon.py \
+    && bash -n /opt/clouddive/runtime/boot.sh \
+    && bash -n /opt/clouddive/runtime/desktop-session.sh \
+    && bash -n /opt/clouddive/runtime/endstage-save.sh \
+    && test -f /opt/clouddive/runtime/viewer/core/rfb.js \
+    && test -d /opt/clouddive/runtime/viewer/vendor \
+    && test -f /opt/clouddive/desktop-defaults/tint2/tint2rc \
+    && test -f /opt/clouddive/desktop-defaults/openbox/rc.xml \
+    && test -f /opt/clouddive/desktop-defaults/openbox/menu.xml \
+    && command -v Xvfb openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd ffmpeg
+
+EXPOSE 18866

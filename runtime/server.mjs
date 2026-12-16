@@ -1,0 +1,1550 @@
+#!/usr/bin/env node
+// Single-port Bearer-authenticated gateway and self-driven idle auto-shutdown daemon for CloudDive.
+// Listens on ${CLOUDDIVE_HOST || 0.0.0.0}:${CLOUDDIVE_PORT || 18866}.
+//
+// Architecture (Clean-Room Modular Runtime):
+//   - runtime/control-hub.mjs       -> In-memory control & lifecycle state machine + read-only UDS query socket
+//   - runtime/x11-input.mjs         -> Pure Node.js X11 input bridge (WSS /viewer/input & /desktop input actions)
+//   - runtime/automation-client.mjs -> Line-delimited JSON-RPC 2.0 over Unix Domain Socket to automation/daemon.py
+//   - runtime/shell-runner.mjs      -> Bounded circular-ring /exec runner with AbortController teardown
+//   - runtime/env-policy.mjs        -> Unified CNB/CloudDive/8-provider LLM secret stripping policy
+//   - runtime/stream.mjs            -> 20fps WebCodecs H.264 + 4:4:4 Crisp Still JPEG / MJPEG video hub
+//   - runtime/live-engine.mjs       -> 5-provider pure-WebSocket Realtime Voice + Vision Copilot engine
+
+import { execFile } from "node:child_process";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { mkdir, stat, unlink } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import { createConnection } from "node:net";
+import { dirname, extname, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { createAutomationClient } from "./automation-client.mjs";
+import { createControlHub } from "./control-hub.mjs";
+import { buildSanitizedEnv } from "./env-policy.mjs";
+import { createLiveEngine } from "./live-engine.mjs";
+import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
+import { executeShellCommand } from "./shell-runner.mjs";
+import { createStreamHub } from "./stream.mjs";
+import { X11_INPUT_ACTIONS, createX11InputBridge } from "./x11-input.mjs";
+
+const execFileAsync = promisify(execFile);
+const RUNTIME_DIR = dirname(fileURLToPath(import.meta.url));
+const STATE_SCRIPT = process.env.CLOUDDIVE_STATE_SCRIPT || join(RUNTIME_DIR, "state.py");
+const PACKAGES_SCRIPT = process.env.CLOUDDIVE_PACKAGES_SCRIPT || join(RUNTIME_DIR, "packages.py");
+const SESSION_SCRIPT = process.env.CLOUDDIVE_SESSION_SCRIPT || join(RUNTIME_DIR, "desktop-session.sh");
+
+const HOST = process.env.CLOUDDIVE_HOST || "0.0.0.0";
+const PORT = Number(process.env.CLOUDDIVE_PORT ?? 18866);
+const API_TOKEN = (process.env.CLOUDDIVE_API_TOKEN ?? "").trim();
+const API_TOKEN_BUF = Buffer.from(API_TOKEN);
+const CWD = process.env.CLOUDDIVE_CWD ?? "/workspace";
+const DISPLAY_ID = process.env.DISPLAY || ":99";
+
+const STATE_DIR = process.env.CLOUDDIVE_STATE_DIR || "/tmp/clouddive";
+const RUN_DIR = process.env.CLOUDDIVE_RUN_DIR || "/tmp/clouddive-run";
+const AUTOMATION_SOCK = process.env.CLOUDDIVE_AUTOMATION_SOCK || join(RUN_DIR, "automation.sock");
+const CONTROL_SOCK = process.env.CLOUDDIVE_CONTROL_SOCK || join(RUN_DIR, "control-ro.sock");
+const CDP_PORT = Number(process.env.CLOUDDIVE_CDP_PORT ?? 9222);
+const NOVNC_WS_PORT = Number(process.env.CLOUDDIVE_NOVNC_PORT ?? 6080);
+
+const READY_FILE = join(STATE_DIR, "ready");
+const RESTORE_FAILED_FILE = join(STATE_DIR, "restore-failed");
+const SAVED_CLEAN_FILE = join(STATE_DIR, "saved-clean");
+const LAST_RESTORE_FILE = join(STATE_DIR, "last-restore.json");
+const PACKAGES_STATUS_FILE = join(STATE_DIR, "packages-status.json");
+
+const MAX_OUTPUT = 16 * 1024 * 1024;
+const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
+const TICKET_TTL_MS = 30 * 60_000;
+const DEFAULT_WAIT_TIMEOUT_MS = 25_000;
+const MAX_WAIT_TIMEOUT_MS = 30_000;
+
+const ALLOWED_DESKTOP_ACTIONS = new Set([
+  "screenshot",
+  "click",
+  "double_click",
+  "right_click",
+  "move",
+  "drag",
+  "scroll",
+  "type",
+  "key",
+  "hotkey",
+  "windows",
+  "focus",
+  "launch",
+]);
+
+function parseNonNegInt(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+const IDLE_TIMEOUT_MS = parseNonNegInt(process.env.CLOUDDIVE_IDLE_TIMEOUT_MS, 1_800_000);
+const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
+
+if (!API_TOKEN || API_TOKEN.length < 16) {
+  console.error("FATAL: CLOUDDIVE_API_TOKEN must be set (min 16 chars).");
+  process.exit(1);
+}
+
+// Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
+const childEnv = buildSanitizedEnv(process.env, { workspaceDir: CWD, display: DISPLAY_ID });
+
+let inflight = 0;
+let shuttingDown = false;
+let savePromise = null;
+let startServicesPromise = null;
+let idleCheckRunning = false;
+let idleShutdownState = IDLE_TIMEOUT_MS > 0 ? "armed" : "disabled";
+let lastIdleError = "";
+const overlays = new Map();
+const viewerEventClients = new Set();
+let overlaySeq = 0;
+
+// In-memory control & lifecycle state machine
+const controlHub = createControlHub();
+const automationClient = createAutomationClient({ socketPath: AUTOMATION_SOCK, defaultTimeoutMs: 120_000 });
+
+function json(res, status, body, extraHeaders = {}) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(data),
+    "cache-control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(data);
+}
+
+function safeEqualStr(a, b) {
+  const ba = Buffer.from(String(a ?? ""));
+  const bb = Buffer.from(String(b ?? ""));
+  return ba.length > 0 && ba.length === bb.length && timingSafeEqual(ba, bb);
+}
+
+function bearerAuthorized(req) {
+  const auth = req.headers.authorization ?? "";
+  if (!/^Bearer\s+/i.test(auth)) return false;
+  const given = Buffer.from(auth.replace(/^Bearer\s+/i, ""));
+  return API_TOKEN_BUF.length > 0 && given.length === API_TOKEN_BUF.length && timingSafeEqual(given, API_TOKEN_BUF);
+}
+
+function signTicket(expMs) {
+  const payload = `v1.${expMs}`;
+  const sig = createHmac("sha256", API_TOKEN).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyTicket(ticket) {
+  if (typeof ticket !== "string") return false;
+  const parts = ticket.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const expMs = Number(parts[1]);
+  if (!Number.isFinite(expMs) || expMs < Date.now()) return false;
+  return safeEqualStr(ticket, signTicket(expMs));
+}
+
+function parseCookies(req) {
+  const raw = req.headers.cookie ?? "";
+  const map = {};
+  for (const part of raw.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx > 0) {
+      map[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return map;
+}
+
+function viewerAuthorized(req) {
+  if (bearerAuthorized(req)) return true;
+  const cookies = parseCookies(req);
+  if (verifyTicket(cookies.clouddive_viewer)) return true;
+  try {
+    const u = new URL(req.url ?? "/", "http://clouddive");
+    const ticket = u.searchParams.get("ticket");
+    if (ticket && verifyTicket(ticket)) return true;
+  } catch {}
+  return false;
+}
+
+async function readJson(req, maxBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error("Request body too large.");
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  return raw ? JSON.parse(raw) : {};
+}
+
+function readJsonFile(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function broadcastViewerEvent(eventName, payload) {
+  if (viewerEventClients.size === 0) return;
+  const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const client of [...viewerEventClients]) {
+    if (client.writableEnded || client.destroyed) {
+      viewerEventClients.delete(client);
+      continue;
+    }
+    try {
+      client.write(frame);
+    } catch {
+      viewerEventClients.delete(client);
+    }
+  }
+}
+
+controlHub.on("control", (payload) => broadcastViewerEvent("control", payload));
+controlHub.on("lifecycle", (payload) => broadcastViewerEvent("lifecycle", payload));
+
+function currentOverlays() {
+  const now = Date.now();
+  let removed = false;
+  for (const [id, item] of overlays.entries()) {
+    if (item.expiresAt > 0 && item.expiresAt <= now) {
+      overlays.delete(id);
+      removed = true;
+    }
+  }
+  const items = [...overlays.values()];
+  if (removed) {
+    broadcastViewerEvent("overlay_sync", { items });
+  }
+  return items;
+}
+
+function clampCoord(val, max) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(max, Math.round(n)));
+}
+
+function normalizeOverlayItem(raw) {
+  if (!raw || typeof raw !== "object") throw new Error("Overlay item must be an object.");
+  const type = String(raw.type || "").toLowerCase();
+  if (type === "clear") return { type: "clear", id: raw.id ? String(raw.id) : null };
+  if (!["box", "cursor", "arrow", "callout"].includes(type)) {
+    throw new Error("Overlay type must be one of: box, cursor, arrow, callout, clear.");
+  }
+  const now = Date.now();
+  const defaultTtl = type === "cursor" ? 4000 : type === "arrow" ? 6000 : 8000;
+  const rawTtl = raw.ttlMs === undefined ? defaultTtl : Number(raw.ttlMs);
+  const ttlMs = Number.isFinite(rawTtl) && rawTtl >= 0 ? Math.min(600_000, Math.floor(rawTtl)) : defaultTtl;
+  const id = raw.id
+    ? String(raw.id).slice(0, 64)
+    : type === "cursor"
+      ? "ai-cursor"
+      : type === "callout"
+        ? "ai-callout"
+        : `ov-${++overlaySeq}`;
+  const color =
+    typeof raw.color === "string" && /^#[0-9a-fA-F]{3,8}$|^[a-zA-Z0-9(),.% -]{3,40}$/.test(raw.color)
+      ? raw.color
+      : undefined;
+  const label = typeof raw.label === "string" ? raw.label.slice(0, 140) : undefined;
+  const base = {
+    id,
+    type,
+    color,
+    label,
+    createdAt: now,
+    ttlMs,
+    expiresAt: ttlMs > 0 ? now + ttlMs : 0,
+  };
+  if (type === "box") {
+    return {
+      ...base,
+      x: clampCoord(raw.x, 1280),
+      y: clampCoord(raw.y, 800),
+      width: Math.max(4, clampCoord(raw.width ?? raw.w ?? 80, 1280)),
+      height: Math.max(4, clampCoord(raw.height ?? raw.h ?? 40, 800)),
+      pulse: raw.pulse !== false,
+    };
+  }
+  if (type === "cursor") {
+    return {
+      ...base,
+      x: clampCoord(raw.x, 1280),
+      y: clampCoord(raw.y, 800),
+      click: Boolean(raw.click),
+      button: raw.button === "right" ? "right" : "left",
+      clickSeq: raw.click ? ++overlaySeq : 0,
+    };
+  }
+  if (type === "arrow") {
+    return {
+      ...base,
+      fromX: clampCoord(raw.fromX ?? raw.from_x ?? raw.x, 1280),
+      fromY: clampCoord(raw.fromY ?? raw.from_y ?? raw.y, 800),
+      toX: clampCoord(raw.toX ?? raw.to_x, 1280),
+      toY: clampCoord(raw.toY ?? raw.to_y, 800),
+    };
+  }
+  return {
+    ...base,
+    text: String(raw.text ?? raw.label ?? "").slice(0, 280),
+    title: typeof raw.title === "string" ? raw.title.slice(0, 80) : undefined,
+    position: raw.position === "bottom" ? "bottom" : raw.position === "anchor" ? "anchor" : "top",
+    tone: ["info", "action", "success", "warning"].includes(raw.tone) ? raw.tone : "action",
+    x: raw.x !== undefined ? clampCoord(raw.x, 1280) : undefined,
+    y: raw.y !== undefined ? clampCoord(raw.y, 800) : undefined,
+    step: Number.isFinite(Number(raw.step)) ? Number(raw.step) : undefined,
+    totalSteps: Number.isFinite(Number(raw.totalSteps ?? raw.total_steps))
+      ? Number(raw.totalSteps ?? raw.total_steps)
+      : undefined,
+  };
+}
+
+function applyOverlayMutation(body) {
+  if (!body || typeof body !== "object") throw new Error("Invalid overlay payload.");
+  const list = Array.isArray(body.items) ? body.items : [body];
+  if (list.length === 0) throw new Error("Pass at least one overlay item.");
+  if (list.length > 50) throw new Error("At most 50 overlay items per request.");
+
+  for (const raw of list) {
+    const item = normalizeOverlayItem(raw);
+    if (item.type === "clear") {
+      if (item.id) overlays.delete(item.id);
+      else overlays.clear();
+    } else {
+      overlays.set(item.id, item);
+      while (overlays.size > 64) {
+        const oldestKey = overlays.keys().next().value;
+        overlays.delete(oldestKey);
+      }
+    }
+  }
+  const items = currentOverlays();
+  broadcastViewerEvent("overlay_sync", { items });
+  return items;
+}
+
+function emitAutoActionOverlay(source, args) {
+  if (!args || typeof args !== "object") return;
+  const action = String(args.action || "");
+  const items = [];
+  const label =
+    typeof args.intent === "string"
+      ? args.intent.slice(0, 120)
+      : typeof args.label === "string"
+        ? args.label.slice(0, 120)
+        : "";
+
+  if (action === "drag") {
+    const fx = args.from_x ?? args.fromX ?? args.x;
+    const fy = args.from_y ?? args.fromY ?? args.y;
+    const tx = args.to_x ?? args.toX;
+    const ty = args.to_y ?? args.toY;
+    if (fx !== undefined && fy !== undefined && tx !== undefined && ty !== undefined) {
+      items.push({ type: "arrow", fromX: fx, fromY: fy, toX: tx, toY: ty, label: label || "Drag", ttlMs: 3200 });
+      items.push({ type: "cursor", x: tx, y: ty, click: true, label: label || "Drag", ttlMs: 3500 });
+    }
+  } else if (
+    args.x !== undefined &&
+    args.y !== undefined &&
+    ["click", "double_click", "right_click", "move", "scroll", "hover"].includes(action)
+  ) {
+    items.push({
+      type: "cursor",
+      x: args.x,
+      y: args.y,
+      click: ["click", "double_click", "right_click"].includes(action),
+      button: action === "right_click" || args.button === "right" ? "right" : "left",
+      label: label || `${source === "desktop" ? "AI" : "Browser"} ${action}`,
+      ttlMs: 3500,
+    });
+  }
+
+  if (label) {
+    items.push({ type: "callout", text: label, tone: "action", ttlMs: 5000 });
+  } else if (source === "desktop" && ["type", "key", "hotkey", "launch", "focus"].includes(action)) {
+    const summary =
+      action === "hotkey"
+        ? `Hotkey: ${args.keys || args.key || ""}`
+        : action === "key"
+          ? `Key: ${args.keys || args.key || ""}`
+          : action === "launch"
+            ? `Launch: ${String(args.command || "").slice(0, 60)}`
+            : action === "focus"
+              ? `Focus window: ${String(args.window || "").slice(0, 60)}`
+              : "Typing on desktop...";
+    items.push({ type: "callout", text: summary, tone: "action", ttlMs: 3000 });
+  }
+
+  if (items.length > 0) {
+    try {
+      applyOverlayMutation({ items });
+    } catch {}
+  }
+}
+
+const overlayGcTimer = setInterval(() => {
+  if (overlays.size > 0) currentOverlays();
+}, 500);
+overlayGcTimer.unref();
+
+const sseKeepaliveTimer = setInterval(() => {
+  for (const client of [...viewerEventClients]) {
+    if (client.writableEnded || client.destroyed) {
+      viewerEventClients.delete(client);
+      continue;
+    }
+    try {
+      client.write(": ping\n\n");
+    } catch {
+      viewerEventClients.delete(client);
+    }
+  }
+}, 15_000);
+sseKeepaliveTimer.unref();
+
+function markDirty() {
+  unlink(SAVED_CLEAN_FILE).catch(() => {});
+}
+
+function isReadOnlyProbe(req) {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  const pathname = (req.url || "/").split("?")[0];
+  return (
+    pathname === "/health" ||
+    pathname === "/status" ||
+    pathname === "/overlay" ||
+    pathname === "/control/wait" ||
+    pathname === "/viewer/state" ||
+    pathname === "/viewer/events" ||
+    pathname === "/viewer/live/providers" ||
+    pathname === "/favicon.ico"
+  );
+}
+
+function portOpen(port) {
+  return new Promise((resolveOpen) => {
+    const sock = createConnection({ host: "127.0.0.1", port });
+    const done = (ok) => {
+      sock.destroy();
+      resolveOpen(ok);
+    };
+    sock.setTimeout(400);
+    sock.once("connect", () => done(true));
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
+  });
+}
+
+function displaySocketExists() {
+  const num = DISPLAY_ID.replace(/^:/, "").split(".")[0];
+  return Boolean(num) && existsSync(`/tmp/.X11-unix/X${num}`);
+}
+
+async function ensureDesktopServices() {
+  const [daemonOk, cdpOk] = await Promise.all([automationClient.ping(800), portOpen(CDP_PORT)]);
+  if (daemonOk && cdpOk && displaySocketExists()) return;
+  if (!existsSync(SESSION_SCRIPT)) return;
+  if (!startServicesPromise) {
+    startServicesPromise = execFileAsync("bash", [SESSION_SCRIPT, "start"], {
+      timeout: 60_000,
+      env: {
+        ...childEnv,
+        CLOUDDIVE_RUNTIME_DIR: RUNTIME_DIR,
+        CLOUDDIVE_STATE_DIR: STATE_DIR,
+        CLOUDDIVE_RUN_DIR: RUN_DIR,
+        CLOUDDIVE_WORKSPACE: CWD,
+        CLOUDDIVE_AUTOMATION_SOCK: AUTOMATION_SOCK,
+        CLOUDDIVE_CONTROL_SOCK: CONTROL_SOCK,
+        CLOUDDIVE_CDP_PORT: String(CDP_PORT),
+        CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
+      },
+    }).finally(() => {
+      startServicesPromise = null;
+    });
+  }
+  await startServicesPromise;
+}
+
+async function runPackagesCmd(subArgs, timeoutMs = 360_000) {
+  const pkgEnv = {
+    ...childEnv,
+    CLOUDDIVE_WORKSPACE: CWD,
+    CLOUDDIVE_STATE_DIR: STATE_DIR,
+  };
+  try {
+    const { stdout } = await execFileAsync("python3", [PACKAGES_SCRIPT, ...subArgs], {
+      timeout: timeoutMs,
+      env: pkgEnv,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return JSON.parse(stdout.trim().split("\n").pop() || "{}");
+  } catch (err) {
+    const out = err?.stdout?.trim()?.split("\n")?.pop();
+    if (out) {
+      try {
+        return JSON.parse(out);
+      } catch {}
+    }
+    return { ok: false, error: (err?.stderr || err?.message || String(err)).slice(0, 500) };
+  }
+}
+
+async function runSave({ reason = "api", force = false, restartChrome = false, willShutdown = false } = {}) {
+  if (savePromise) return savePromise;
+  const isShutdown = Boolean(willShutdown);
+  savePromise = (async () => {
+    controlHub.setLifecycle("saving", {
+      reason: String(reason),
+      willShutdown: isShutdown,
+      message: isShutdown
+        ? "Saving encrypted snapshot before shutdown..."
+        : "Saving encrypted snapshot...",
+      archive: null,
+    });
+    if (viewerEventClients.size > 0) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    const args = [STATE_SCRIPT, "save", "--reason", String(reason)];
+    if (force) args.push("--force");
+    if (restartChrome) args.push("--restart-chrome");
+    let result;
+    try {
+      const { stdout } = await execFileAsync("python3", args, {
+        timeout: 360_000,
+        env: {
+          ...process.env,
+          CLOUDDIVE_RUN_DIR: RUN_DIR,
+          CLOUDDIVE_AUTOMATION_SOCK: AUTOMATION_SOCK,
+          CLOUDDIVE_CONTROL_SOCK: CONTROL_SOCK,
+        },
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      result = JSON.parse(stdout.trim().split("\n").pop() || "{}");
+    } catch (err) {
+      const out = err?.stdout?.trim()?.split("\n")?.pop();
+      if (out) {
+        try {
+          result = JSON.parse(out);
+        } catch {}
+      }
+      if (!result) {
+        result = { ok: false, error: (err?.stderr || err?.message || String(err)).slice(0, 500) };
+      }
+    }
+
+    if (isShutdown && result.ok) {
+      controlHub.setLifecycle("shutting_down", {
+        reason: String(reason),
+        willShutdown: true,
+        archive: result.archive || null,
+        message: "Cloud desktop state saved; shutting down...",
+      });
+      if (viewerEventClients.size > 0) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    } else {
+      controlHub.setLifecycle("running", {
+        reason: String(reason),
+        willShutdown: false,
+        archive: result.archive || null,
+        message: null,
+      });
+    }
+    return result;
+  })().finally(() => {
+    savePromise = null;
+  });
+  return savePromise;
+}
+
+function detectRuntimeBackend(env = process.env) {
+  const explicit = String(env.CLOUDDIVE_BACKEND || "").trim().toLowerCase();
+  if (["github", "gh", "codespaces", "codespace"].includes(explicit)) return "github";
+  if (explicit === "cnb") return "cnb";
+  if (String(env.CODESPACES || "").trim().toLowerCase() === "true") return "github";
+  if (env.CODESPACE_NAME && !env.CNB_BUILD_ID) return "github";
+  if (env.GITHUB_REPOSITORY && !env.CNB_REPO_SLUG) return "github";
+  return "cnb";
+}
+
+function resolvePublicBaseUrl(env = process.env) {
+  const proxyTemplate = env.CNB_VSCODE_PROXY_URI || "";
+  if (proxyTemplate) return proxyTemplate.replace("{{port}}", String(PORT));
+  if (detectRuntimeBackend(env) === "github" && env.CODESPACE_NAME) {
+    const domain = (env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN || "app.github.dev").trim();
+    return `https://${String(env.CODESPACE_NAME).trim()}-${PORT}.${domain}`;
+  }
+  return "";
+}
+
+async function apiRequest(method, url, token, { body = undefined, extraHeaders = {} } = {}) {
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: "application/json",
+    ...extraHeaders,
+  };
+  let payload;
+  if (body !== undefined) {
+    payload = JSON.stringify(body);
+    headers["content-type"] = "application/json";
+  }
+  const resp = await fetch(url, {
+    method,
+    headers,
+    body: payload,
+    signal: AbortSignal.timeout(30_000),
+  });
+  const text = await resp.text().catch(() => "");
+  return { status: resp.status, ok: resp.ok, body: text.slice(0, 400) };
+}
+
+async function stopCurrentWorkspace() {
+  const backend = detectRuntimeBackend(process.env);
+  if (backend === "github") {
+    const apiBase = (
+      process.env.CLOUDDIVE_GITHUB_API_ENDPOINT ||
+      process.env.GITHUB_API_URL ||
+      "https://api.github.com"
+    ).replace(/\/+$/, "");
+    const codespaceName = (process.env.CODESPACE_NAME || "").trim();
+    const token = (
+      process.env.CLOUDDIVE_GH_TOKEN ||
+      process.env.GITHUB_TOKEN ||
+      process.env.GH_TOKEN ||
+      ""
+    ).trim();
+    if (!token || !codespaceName) {
+      return { ok: false, backend: "github", error: "Missing GITHUB_TOKEN or CODESPACE_NAME for GitHub Codespaces self-shutdown." };
+    }
+    const ghHeaders = {
+      accept: "application/vnd.github+json",
+      "x-github-api-version": "2022-11-28",
+      "user-agent": "clouddive-server/1.0",
+    };
+    const encoded = encodeURIComponent(codespaceName);
+    const attempts = [];
+
+    // Primary: destroy the Codespace directly so stopped disk images do not consume the 15GB/mo free quota.
+    const delEndpoint = `/user/codespaces/${encoded}`;
+    try {
+      const res = await apiRequest("DELETE", `${apiBase}${delEndpoint}`, token, { extraHeaders: ghHeaders });
+      attempts.push({ method: "DELETE", endpoint: delEndpoint, status: res.status, ok: res.ok });
+      if (res.ok) return { ok: true, backend: "github", method: "codespaces/delete", attempts };
+    } catch (err) {
+      attempts.push({ method: "DELETE", endpoint: delEndpoint, error: err instanceof Error ? err.message : String(err) });
+    }
+
+    // Fallback: stop the Codespace if the token lacks delete permission (e.g. default GITHUB_TOKEN).
+    const stopEndpoint = `/user/codespaces/${encoded}/stop`;
+    try {
+      const res = await apiRequest("POST", `${apiBase}${stopEndpoint}`, token, { extraHeaders: ghHeaders });
+      attempts.push({ method: "POST", endpoint: stopEndpoint, status: res.status, ok: res.ok });
+      if (res.ok) return { ok: true, backend: "github", method: "codespaces/stop", attempts };
+    } catch (err) {
+      attempts.push({ method: "POST", endpoint: stopEndpoint, error: err instanceof Error ? err.message : String(err) });
+    }
+
+    return { ok: false, backend: "github", error: "All GitHub Codespaces self-shutdown attempts failed.", attempts };
+  }
+
+  const apiBase = (process.env.CNB_API_ENDPOINT || "https://api.cnb.cool").replace(/\/+$/, "");
+  const repo = (process.env.CLOUDDIVE_REPO || process.env.CNB_REPO_SLUG || "").replace(/^\/+|\/+$/g, "");
+  const sn = (process.env.CNB_BUILD_ID || "").trim();
+  const pipelineId = (process.env.CNB_PIPELINE_ID || "").trim();
+  const token = (process.env.CLOUDDIVE_CNB_TOKEN || process.env.CNB_TOKEN || "").trim();
+
+  if (!token || !sn) {
+    return { ok: false, backend: "cnb", error: "Missing CNB_TOKEN or CNB_BUILD_ID for self-shutdown." };
+  }
+
+  const attempts = [];
+  if (repo) {
+    const endpoint = `/${repo}/-/build/stop/${encodeURIComponent(sn)}`;
+    try {
+      const res = await apiRequest("POST", `${apiBase}${endpoint}`, token);
+      attempts.push({ endpoint, status: res.status, ok: res.ok });
+      if (res.ok) return { ok: true, backend: "cnb", method: "build/stop", attempts };
+    } catch (err) {
+      attempts.push({ endpoint, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  try {
+    const payload = pipelineId ? { sn, pipelineId } : { sn };
+    const res = await apiRequest("POST", `${apiBase}/workspace/stop`, token, { body: payload });
+    attempts.push({ endpoint: "/workspace/stop", status: res.status, ok: res.ok });
+    if (res.ok) return { ok: true, backend: "cnb", method: "workspace/stop", attempts };
+  } catch (err) {
+    attempts.push({ endpoint: "/workspace/stop", error: err instanceof Error ? err.message : String(err) });
+  }
+
+  return { ok: false, backend: "cnb", error: "All CNB workspace stop API attempts failed.", attempts };
+}
+
+async function checkIdleShutdown() {
+  if (IDLE_TIMEOUT_MS <= 0 || idleCheckRunning || shuttingDown || savePromise || inflight > 0) return;
+  if (!existsSync(READY_FILE)) return;
+  const idleMs = controlHub.getIdleMs(inflight);
+  if (idleMs < IDLE_TIMEOUT_MS) return;
+
+  idleCheckRunning = true;
+  const activeBefore = controlHub.getLastActivityAt();
+  idleShutdownState = "saving";
+  console.log(
+    `[clouddive] idle timeout reached (idleMs=${idleMs}, thresholdMs=${IDLE_TIMEOUT_MS}); starting auto-save & self-shutdown...`,
+  );
+  try {
+    if (existsSync(RESTORE_FAILED_FILE)) {
+      console.warn("[clouddive] idle shutdown: restore-failed marker present, skipping upload to protect remote archives.");
+    } else if (existsSync(SAVED_CLEAN_FILE)) {
+      console.log("[clouddive] idle shutdown: state already clean, skipping redundant upload.");
+    } else {
+      const saveRes = await runSave({ reason: "idle-timeout", force: false, restartChrome: false, willShutdown: true });
+      if (!saveRes.ok) {
+        lastIdleError = saveRes.error || "unknown save error";
+        idleShutdownState = "save-failed-retrying";
+        console.error(`[clouddive] idle auto-save failed (${lastIdleError}); deferring self-shutdown to protect data.`);
+        return;
+      }
+      console.log(`[clouddive] idle auto-save succeeded: archive=${saveRes.archive || "skipped"} bytes=${saveRes.bytes || 0}`);
+    }
+
+    if (inflight > 0 || controlHub.getLastActivityAt() > activeBefore) {
+      idleShutdownState = "armed";
+      if (controlHub.getLifecycle().phase !== "running") {
+        controlHub.setLifecycle("running", { reason: "idle-timeout", willShutdown: false, message: null, archive: null });
+      }
+      console.log("[clouddive] activity resumed during idle save; cancelling self-shutdown.");
+      return;
+    }
+
+    idleShutdownState = "stopping";
+    shuttingDown = true;
+    if (controlHub.getLifecycle().phase !== "shutting_down") {
+      controlHub.setLifecycle("shutting_down", {
+        reason: "idle-timeout",
+        willShutdown: true,
+        message: "Idle timeout reached; shutting down...",
+      });
+      if (viewerEventClients.size > 0) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+    const stopRes = await stopCurrentWorkspace();
+    console.log(`[clouddive] idle self-stop result: ${JSON.stringify(stopRes)}`);
+    if (!stopRes.ok) {
+      lastIdleError = stopRes.error || "workspace stop failed";
+      shuttingDown = false;
+      idleShutdownState = "stop-failed-retrying";
+      controlHub.setLifecycle("running", { reason: "idle-timeout", willShutdown: false, message: null, archive: null });
+    }
+  } catch (err) {
+    lastIdleError = err instanceof Error ? err.message : String(err);
+    console.error("[clouddive] idle shutdown error:", lastIdleError);
+    shuttingDown = false;
+    idleShutdownState = "error-retrying";
+  } finally {
+    idleCheckRunning = false;
+  }
+}
+
+// Pure Node.js X11 input bridge (drives WSS /viewer/input and direct /desktop input actions)
+const x11Bridge = createX11InputBridge({
+  display: DISPLAY_ID,
+  env: childEnv,
+  width: 1280,
+  height: 800,
+  controlHub,
+  ensureDisplayReady: async () => {
+    await ensureDesktopServices();
+  },
+});
+
+const streamHub = createStreamHub({
+  display: DISPLAY_ID,
+  width: 1280,
+  height: 800,
+  childEnv,
+  ensureDisplayReady: async () => {
+    await ensureDesktopServices();
+  },
+});
+
+async function dispatchBrowserRpc(args, requestedRevision) {
+  const gate = controlHub.checkAgentAccess(requestedRevision);
+  if (!gate.allowed) {
+    return { status: gate.status, body: { ok: false, handoff: true, exitCode: gate.exitCode, error: gate.error, ...controlHub.getState() } };
+  }
+  emitAutoActionOverlay("browser", args);
+  markDirty();
+  if (!(await automationClient.ping(600))) {
+    await ensureDesktopServices();
+  }
+  try {
+    const out = await automationClient.call("browser.execute", { revision: gate.revision, args }, { timeoutMs: 120_000 });
+    if (out?.exitCode === 125 || out?.handoff) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          handoff: true,
+          exitCode: 125,
+          error: out?.result?.error || "Browser action interrupted by human takeover.",
+          ...controlHub.getState(),
+        },
+      };
+    }
+    return { status: 200, body: out };
+  } catch (err) {
+    return {
+      status: 502,
+      body: { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } },
+    };
+  }
+}
+
+async function dispatchDesktopAction(args, requestedRevision) {
+  const action = String(args?.action || "screenshot").trim().toLowerCase();
+  if (!ALLOWED_DESKTOP_ACTIONS.has(action)) {
+    return { status: 400, body: { ok: false, error: `Unknown desktop action '${action}'.` } };
+  }
+  const gate = controlHub.checkAgentAccess(requestedRevision);
+  if (!gate.allowed) {
+    return {
+      status: 409,
+      body: { ok: false, handoff: true, exitCode: 125, error: gate.error, ...controlHub.getState() },
+    };
+  }
+  if (action !== "screenshot" && action !== "windows") {
+    markDirty();
+  }
+  emitAutoActionOverlay("desktop", args);
+
+  // Direct pointer & keyboard actions run natively through x11-input.mjs unless explicitly forced to daemon.
+  const useDirectX11 = X11_INPUT_ACTIONS.has(action) && process.env.CLOUDDIVE_DESKTOP_INPUT_VIA_DAEMON !== "1";
+  if (useDirectX11) {
+    try {
+      const res = await x11Bridge.performAction(args);
+      const postGate = controlHub.checkAgentAccess(gate.revision);
+      if (!postGate.allowed) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            handoff: true,
+            exitCode: 125,
+            error: "Desktop action interrupted by human takeover.",
+            ...controlHub.getState(),
+          },
+        };
+      }
+      return { status: 200, body: { exitCode: 0, result: { ...res, width: 1280, height: 800 } } };
+    } catch (err) {
+      return {
+        status: 200,
+        body: { exitCode: 1, result: { ok: false, action, error: err instanceof Error ? err.message : String(err) } },
+      };
+    }
+  }
+
+  if (!(await automationClient.ping(600))) {
+    await ensureDesktopServices();
+  }
+  try {
+    const out = await automationClient.call("desktop.execute", { revision: gate.revision, args }, { timeoutMs: 60_000 });
+    if (out?.exitCode === 125 || out?.handoff) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          handoff: true,
+          exitCode: 125,
+          error: out?.result?.error || "Desktop action interrupted by human takeover.",
+          ...controlHub.getState(),
+        },
+      };
+    }
+    return { status: 200, body: out };
+  } catch (err) {
+    return {
+      status: 502,
+      body: { exitCode: 1, result: { ok: false, action, error: err instanceof Error ? err.message : String(err) } },
+    };
+  }
+}
+
+async function captureLiveFrameBase64() {
+  try {
+    const res = await automationClient.call("desktop.light_frame", { width: 640, height: 400, quality: 58 }, { timeoutMs: 4000 });
+    if (res?.ok && typeof res.base64 === "string" && res.base64.length > 100) {
+      return res.base64;
+    }
+  } catch {}
+  try {
+    const { stdout } = await execFileAsync(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "x11grab",
+        "-video_size",
+        "1280x800",
+        "-draw_mouse",
+        "1",
+        "-i",
+        DISPLAY_ID,
+        "-vframes",
+        "1",
+        "-vf",
+        "scale=640:400",
+        "-q:v",
+        "8",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+      ],
+      { encoding: "buffer", timeout: 5000, maxBuffer: 4 * 1024 * 1024, env: childEnv },
+    );
+    return stdout && stdout.length > 100 ? stdout.toString("base64") : "";
+  } catch {
+    return "";
+  }
+}
+
+async function executeLiveTool(name, rawArgs) {
+  const spec = mapCopilotToolToGatewayRequest(name, rawArgs);
+  controlHub.touchActivity();
+  if (spec.path === "/browser") {
+    const out = await dispatchBrowserRpc(spec.body?.args || {}, undefined);
+    return { httpStatus: out.status, ...(out.body || {}) };
+  }
+  if (spec.path === "/desktop") {
+    const out = await dispatchDesktopAction(spec.body?.args || {}, undefined);
+    return { httpStatus: out.status, ...(out.body || {}) };
+  }
+  if (spec.path === "/overlay") {
+    const items = applyOverlayMutation(spec.body);
+    return { ok: true, count: items.length, items };
+  }
+  if (spec.path === "/exec") {
+    const cmd = String(spec.body?.command || "").trim();
+    if (!cmd) return { ok: false, httpStatus: 400, error: "Pass a command." };
+    const limit = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Number(spec.body?.timeoutMs) || 60_000));
+    const cwd = typeof spec.body?.cwd === "string" && spec.body.cwd.startsWith("/") ? spec.body.cwd : CWD;
+    markDirty();
+    return executeShellCommand({ command: cmd, cwd, env: childEnv, timeoutMs: limit, maxOutputBytes: MAX_OUTPUT });
+  }
+  if (spec.path === "/control") {
+    const control = spec.body?.control;
+    if (control !== "user" && control !== "agent") {
+      return { ok: false, httpStatus: 400, error: "Pass control: 'user' or 'agent'." };
+    }
+    markDirty();
+    return controlHub.setOwner(control);
+  }
+  if (spec.path === "/status") {
+    return {
+      ok: true,
+      control: controlHub.getState(),
+      waitingCount: controlHub.waitingCount(),
+      overlayCount: currentOverlays().length,
+    };
+  }
+  throw new Error(`Unsupported live tool target: ${spec.path}`);
+}
+
+const liveEngine = createLiveEngine({
+  env: process.env,
+  executeTool: executeLiveTool,
+  captureFrameBase64: captureLiveFrameBase64,
+  onActivity: () => {
+    controlHub.touchActivity();
+  },
+  logPrefix: "[clouddive-live]",
+});
+
+const VIEWER_DIR = join(RUNTIME_DIR, "viewer");
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function viewerAssetPath(pathname) {
+  if (pathname === "/viewer" || pathname === "/viewer/") return "/index.html";
+  if (
+    /^\/viewer\/(?:index\.html|viewer-math\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
+    !pathname.includes("..")
+  ) {
+    return pathname.slice(7);
+  }
+  return null;
+}
+
+function proxyHeaders(req) {
+  const headers = { ...req.headers };
+  delete headers.host;
+  delete headers.authorization;
+  delete headers.cookie;
+  return headers;
+}
+
+async function handle(req, res) {
+  const url = new URL(req.url ?? "/", "http://clouddive");
+
+  if (req.method === "GET" && url.pathname === "/health") {
+    const [chrome, novnc, runtime] = await Promise.all([
+      portOpen(CDP_PORT),
+      portOpen(NOVNC_WS_PORT),
+      automationClient.ping(500),
+    ]);
+    const viewer = displaySocketExists() || novnc;
+    return json(res, 200, {
+      ok: true,
+      ready: existsSync(READY_FILE),
+      restoreFailed: existsSync(RESTORE_FAILED_FILE),
+      chrome,
+      viewer,
+      runtime,
+      idleMs: controlHub.getIdleMs(inflight),
+      idleTimeoutMs: IDLE_TIMEOUT_MS,
+      idleShutdownState,
+    });
+  }
+
+  if (req.method === "GET" && url.pathname === "/favicon.ico") {
+    res.writeHead(204, { "cache-control": "public, max-age=86400" });
+    return res.end();
+  }
+
+  // Viewer ticket exchange on GET /viewer or /viewer/index.html?ticket=...
+  if (req.method === "GET" && (url.pathname === "/viewer" || url.pathname === "/viewer/" || url.pathname === "/viewer/index.html")) {
+    const ticket = url.searchParams.get("ticket");
+    if (ticket && verifyTicket(ticket)) {
+      const isHttps =
+        req.headers["x-forwarded-proto"] === "https" ||
+        Boolean(process.env.CNB_VSCODE_PROXY_URI?.startsWith("https://")) ||
+        Boolean(process.env.CODESPACES === "true" || process.env.CODESPACE_NAME);
+      const isEmbed = url.searchParams.get("embed") === "1";
+      const modeParam = url.searchParams.get("mode");
+      const qualityParam = url.searchParams.get("quality");
+      const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
+      const cookieHeader = `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/viewer; HttpOnly; ${sameSite}; Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`;
+      if (isEmbed && url.pathname === "/viewer/index.html") {
+        const fullPath = resolve(VIEWER_DIR, "index.html");
+        const info = await stat(fullPath).catch(() => null);
+        if (!info?.isFile()) return json(res, 404, { error: "not found" });
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-length": info.size,
+          "set-cookie": cookieHeader,
+          "cache-control": "no-store",
+        });
+        createReadStream(fullPath).pipe(res);
+        return;
+      }
+      const nextParams = new URLSearchParams();
+      if (isEmbed) nextParams.set("embed", "1");
+      if (modeParam && ["auto", "h264", "jpeg", "novnc"].includes(modeParam)) nextParams.set("mode", modeParam);
+      if (qualityParam && ["hd", "sd"].includes(qualityParam.toLowerCase())) nextParams.set("quality", qualityParam.toLowerCase());
+      if (isEmbed) nextParams.set("ticket", ticket);
+      const q = nextParams.toString();
+      res.writeHead(302, {
+        location: `/viewer/index.html${q ? `?${q}` : ""}`,
+        "set-cookie": cookieHeader,
+        "cache-control": "no-store",
+      });
+      return res.end();
+    }
+  }
+
+  // Viewer control toggle (instant in-memory transition + millisecond waiter wakeup)
+  if (req.method === "POST" && url.pathname === "/viewer/control") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const body = await readJson(req);
+    const control = body.control === "user" ? "user" : body.control === "agent" ? "agent" : null;
+    if (!control) return json(res, 400, { error: "Pass control: 'user' or 'agent'." });
+    markDirty();
+    const out = controlHub.setOwner(control, typeof body.revision === "number" ? body.revision : undefined);
+    return json(res, 200, out);
+  }
+
+  if (req.method === "GET" && url.pathname === "/viewer/live/providers") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return json(res, 200, {
+      ok: true,
+      ...liveEngine.getProvidersInfo(),
+      activeSessions: liveEngine.activeCount(),
+    });
+  }
+
+  if (req.method === "GET" && url.pathname === "/viewer/state") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const lc = controlHub.getLifecycle();
+    return json(res, 200, {
+      ok: true,
+      ...controlHub.getFullSnapshot(),
+      overlays: currentOverlays(),
+      stream: streamHub.stats(),
+      live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
+      lifecycle: lc.phase,
+      lifecycleDetail: lc,
+    });
+  }
+
+  // Real-time SSE channel for Skydive Overlay, lifecycle & control handoff state (excluded from idleMs)
+  if (req.method === "GET" && url.pathname === "/viewer/events") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    res.flushHeaders?.();
+    viewerEventClients.add(res);
+    res.write(`event: control\ndata: ${JSON.stringify(controlHub.getFullSnapshot())}\n\n`);
+    res.write(`event: overlay_sync\ndata: ${JSON.stringify({ items: currentOverlays() })}\n\n`);
+    res.write(`event: lifecycle\ndata: ${JSON.stringify(controlHub.getLifecycle())}\n\n`);
+    res.on("close", () => {
+      viewerEventClients.delete(res);
+    });
+    return;
+  }
+
+  // Serve viewer static assets directly from Node
+  const vPath = viewerAssetPath(url.pathname);
+  if (vPath && (req.method === "GET" || req.method === "HEAD")) {
+    const isPublicStaticLib = vPath === "/viewer-math.mjs" || vPath.startsWith("/core/") || vPath.startsWith("/vendor/");
+    if (!isPublicStaticLib && !viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    let fullPath = resolve(VIEWER_DIR, vPath.slice(1));
+    if (!fullPath.startsWith(VIEWER_DIR + "/")) return json(res, 403, { error: "forbidden" });
+    let info = await stat(fullPath).catch(() => null);
+    if (!info?.isFile() && vPath === "/viewer-math.mjs") {
+      fullPath = resolve(RUNTIME_DIR, "viewer-math.mjs");
+      info = await stat(fullPath).catch(() => null);
+    }
+    if (!info?.isFile() && vPath === "/index.html") {
+      fullPath = resolve(RUNTIME_DIR, "viewer.html");
+      info = await stat(fullPath).catch(() => null);
+    }
+    if (!info?.isFile()) return json(res, 404, { error: "not found" });
+    const contentType = MIME_TYPES[extname(fullPath).toLowerCase()] || "application/octet-stream";
+    const cacheControl = vPath === "/index.html" ? "no-store" : "public, max-age=3600";
+    res.writeHead(200, {
+      "content-type": contentType,
+      "content-length": info.size,
+      "cache-control": cacheControl,
+    });
+    if (req.method === "HEAD") return res.end();
+    return pipeline(createReadStream(fullPath), res);
+  }
+
+  // All remaining API routes require Bearer token.
+  if (!bearerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+
+  if (req.method === "GET" && url.pathname === "/status") {
+    const [chrome, novnc, runtime] = await Promise.all([
+      portOpen(CDP_PORT),
+      portOpen(NOVNC_WS_PORT),
+      automationClient.ping(500),
+    ]);
+    const viewer = displaySocketExists() || novnc;
+    const backend = detectRuntimeBackend(process.env);
+    const publicBaseUrl = resolvePublicBaseUrl(process.env);
+    const lc = controlHub.getLifecycle();
+    return json(res, 200, {
+      ok: true,
+      backend,
+      ready: existsSync(READY_FILE),
+      restoreFailed: existsSync(RESTORE_FAILED_FILE),
+      restoreInfo: readJsonFile(LAST_RESTORE_FILE),
+      savedClean: readJsonFile(SAVED_CLEAN_FILE),
+      control: controlHub.getState(),
+      waitingCount: controlHub.waitingCount(),
+      overlayCount: currentOverlays().length,
+      stream: streamHub.stats(),
+      live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
+      lifecycle: lc.phase,
+      lifecycleDetail: lc,
+      packages: readJsonFile(PACKAGES_STATUS_FILE) || { phase: "idle", packages: [] },
+      chrome,
+      viewer,
+      runtime,
+      port: PORT,
+      publicBaseUrl,
+      repo: process.env.CLOUDDIVE_REPO || process.env.GITHUB_REPOSITORY || process.env.CNB_REPO_SLUG || "",
+      sn: process.env.CODESPACE_NAME || process.env.CNB_BUILD_ID || "",
+      idleMs: controlHub.getIdleMs(inflight),
+      idleTimeoutMs: IDLE_TIMEOUT_MS,
+      idleAutoShutdown: IDLE_TIMEOUT_MS > 0,
+      idleShutdownState,
+      lastIdleError: lastIdleError || undefined,
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer-ticket") {
+    await ensureDesktopServices();
+    const expMs = Date.now() + TICKET_TTL_MS;
+    const ticket = signTicket(expMs);
+    const detectedBase = resolvePublicBaseUrl(process.env);
+    const reqHost = req.headers["x-forwarded-host"] || req.headers.host || "";
+    const reqProto = req.headers["x-forwarded-proto"] || (detectedBase.startsWith("https://") ? "https" : "http");
+    const baseUrl = detectedBase || (reqHost ? `${reqProto}://${reqHost}` : "");
+    return json(res, 200, {
+      ok: true,
+      ticket,
+      expiresAt: new Date(expMs).toISOString(),
+      viewerPath: `/viewer/index.html?ticket=${encodeURIComponent(ticket)}`,
+      viewerUrl: baseUrl ? `${baseUrl}/viewer/index.html?ticket=${encodeURIComponent(ticket)}` : "",
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/exec") {
+    const { command, timeoutMs, cwd } = await readJson(req);
+    if (typeof command !== "string" || !command.trim()) return json(res, 400, { error: "Pass a command." });
+    const limit = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Number(timeoutMs) || 10 * 60_000));
+    const targetCwd = typeof cwd === "string" && cwd.startsWith("/") ? cwd : CWD;
+    markDirty();
+    const out = await executeShellCommand({
+      command,
+      cwd: targetCwd,
+      env: childEnv,
+      timeoutMs: limit,
+      maxOutputBytes: MAX_OUTPUT,
+    });
+    return json(res, 200, out);
+  }
+
+  const filePath = url.searchParams.get("path") ?? "";
+  if (url.pathname === "/file") {
+    if (!filePath.startsWith("/")) return json(res, 400, { error: "Pass an absolute path." });
+    if (req.method === "GET") {
+      const info = await stat(filePath).catch(() => null);
+      if (!info?.isFile()) return json(res, 404, { error: `${filePath} is not a file.` });
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": info.size });
+      return pipeline(createReadStream(filePath), res);
+    }
+    if (req.method === "PUT") {
+      markDirty();
+      await mkdir(dirname(filePath), { recursive: true });
+      await pipeline(req, createWriteStream(filePath));
+      return void res.writeHead(204).end();
+    }
+  }
+
+  if (req.method === "POST" && (url.pathname === "/browser" || url.pathname === "/runtime/browser")) {
+    const body = await readJson(req);
+    const args = typeof body.args === "object" && body.args !== null ? body.args : body;
+    const rev = typeof body.revision === "number" ? body.revision : undefined;
+    const out = await dispatchBrowserRpc(args, rev);
+    return json(res, out.status, out.body);
+  }
+
+  if (req.method === "POST" && (url.pathname === "/desktop" || url.pathname === "/runtime/desktop")) {
+    const body = await readJson(req);
+    const args = typeof body.args === "object" && body.args !== null ? body.args : body;
+    const rev = typeof body.revision === "number" ? body.revision : undefined;
+    const out = await dispatchDesktopAction(args, rev);
+    return json(res, out.status, out.body);
+  }
+
+  if (url.pathname === "/overlay") {
+    if (req.method === "GET") {
+      const items = currentOverlays();
+      return json(res, 200, { ok: true, count: items.length, items });
+    }
+    if (req.method === "DELETE") {
+      const id = url.searchParams.get("id");
+      if (id) overlays.delete(id);
+      else overlays.clear();
+      const items = currentOverlays();
+      broadcastViewerEvent("overlay_sync", { items });
+      return json(res, 200, { ok: true, count: items.length, items });
+    }
+    if (req.method === "POST") {
+      try {
+        const body = await readJson(req);
+        const items = applyOverlayMutation(body);
+        return json(res, 200, { ok: true, count: items.length, items });
+      } catch (err) {
+        return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/control/wait") {
+    const until = url.searchParams.get("until") || "agent";
+    if (until !== "agent" && until !== "user") {
+      return json(res, 400, { error: "Query param 'until' must be 'agent' or 'user'." });
+    }
+    const rawAfter = url.searchParams.get("after_revision");
+    let afterRevision = null;
+    if (rawAfter !== null && rawAfter !== "") {
+      if (!/^-?\d+$/.test(rawAfter)) {
+        return json(res, 400, { error: "Query param 'after_revision' must be an integer." });
+      }
+      afterRevision = Number(rawAfter);
+    }
+    const rawTimeout = url.searchParams.get("timeout");
+    let timeoutMs = DEFAULT_WAIT_TIMEOUT_MS;
+    if (rawTimeout !== null && rawTimeout !== "") {
+      const parsed = Number(rawTimeout);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return json(res, 400, { error: "Query param 'timeout' must be a non-negative number (ms)." });
+      }
+      timeoutMs = Math.min(MAX_WAIT_TIMEOUT_MS, Math.max(100, Math.floor(parsed)));
+    }
+
+    const ac = new AbortController();
+    res.once("close", () => ac.abort());
+    const outcome = await controlHub.waitForState({ until, afterRevision, timeoutMs, signal: ac.signal });
+    if (!res.writableEnded && !res.destroyed) {
+      return json(res, 200, outcome);
+    }
+    return;
+  }
+
+  if (req.method === "POST" && (url.pathname === "/control" || url.pathname === "/runtime/control")) {
+    const body = await readJson(req);
+    const control = body.control;
+    if (control !== "user" && control !== "agent") return json(res, 400, { error: "Pass control: 'user' or 'agent'." });
+    markDirty();
+    const out = controlHub.setOwner(control, typeof body.revision === "number" ? body.revision : undefined);
+    return json(res, 200, out);
+  }
+
+  if (req.method === "GET" && url.pathname === "/packages") {
+    const result = await runPackagesCmd(["list"], 30_000);
+    return json(res, result.ok ? 200 : 400, result);
+  }
+
+  if (req.method === "POST" && url.pathname === "/packages/install") {
+    const body = await readJson(req).catch(() => ({}));
+    const rawSpecs = Array.isArray(body.specs)
+      ? body.specs
+      : typeof body.spec === "string"
+        ? [body.spec]
+        : typeof body.package === "string"
+          ? [body.package]
+          : [];
+    const specs = rawSpecs.map((s) => String(s).trim()).filter(Boolean);
+    if (specs.length === 0) {
+      return json(res, 400, { ok: false, error: "Pass specs: ['apt:<pkg>', 'pip:<pkg>', 'npm:<pkg>']." });
+    }
+    markDirty();
+    const args = ["install", ...specs];
+    if (body.persist === false) args.push("--no-persist");
+    const result = await runPackagesCmd(args, 360_000);
+    return json(res, result.ok ? 200 : 400, result);
+  }
+
+  if (req.method === "POST" && url.pathname === "/packages/remove") {
+    const body = await readJson(req).catch(() => ({}));
+    const rawSpecs = Array.isArray(body.specs)
+      ? body.specs
+      : typeof body.spec === "string"
+        ? [body.spec]
+        : typeof body.package === "string"
+          ? [body.package]
+          : [];
+    const specs = rawSpecs.map((s) => String(s).trim()).filter(Boolean);
+    if (specs.length === 0) {
+      return json(res, 400, { ok: false, error: "Pass specs to remove from packages.txt." });
+    }
+    markDirty();
+    const args = ["remove", ...specs];
+    if (body.uninstall === true) args.push("--uninstall");
+    const result = await runPackagesCmd(args, 240_000);
+    return json(res, result.ok ? 200 : 400, result);
+  }
+
+  if (req.method === "POST" && url.pathname === "/packages/sync") {
+    const result = await runPackagesCmd(["sync"], 360_000);
+    return json(res, result.ok ? 200 : 500, result);
+  }
+
+  if (req.method === "POST" && url.pathname === "/save") {
+    const body = await readJson(req).catch(() => ({}));
+    const result = await runSave({
+      reason: body.reason || "api",
+      force: Boolean(body.force),
+      restartChrome: Boolean(body.restartChrome),
+      willShutdown: Boolean(body.willShutdown),
+    });
+    return json(res, result.ok ? 200 : 409, result);
+  }
+
+  return json(res, 404, { error: "not found" });
+}
+
+function forwardNoVncUpgrade(req, clientSocket, headBytes) {
+  const upstreamReq = request({
+    hostname: "127.0.0.1",
+    port: NOVNC_WS_PORT,
+    path: "/websockify",
+    headers: proxyHeaders(req),
+  });
+
+  const abortBoth = (peer) => {
+    try { clientSocket.destroy(); } catch {}
+    try { peer?.destroy(); } catch {}
+  };
+
+  upstreamReq.once("upgrade", (upstreamRes, upstreamSock, upstreamHead) => {
+    const statusLine = `HTTP/1.1 ${upstreamRes.statusCode} ${upstreamRes.statusMessage}\r\n`;
+    const headerLines = Object.entries(upstreamRes.headers)
+      .map(([name, val]) => `${name}: ${val}\r\n`)
+      .join("");
+    clientSocket.write(`${statusLine}${headerLines}\r\n`);
+    if (upstreamHead?.length) clientSocket.write(upstreamHead);
+    if (headBytes?.length) upstreamSock.write(headBytes);
+
+    upstreamSock.once("error", () => abortBoth(upstreamSock));
+    clientSocket.once("error", () => abortBoth(upstreamSock));
+    upstreamSock.once("close", () => clientSocket.end());
+    clientSocket.once("close", () => upstreamSock.end());
+    upstreamSock.pipe(clientSocket);
+    clientSocket.pipe(upstreamSock);
+  });
+
+  upstreamReq.once("response", (upstreamRes) => {
+    upstreamRes.resume();
+    clientSocket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+  });
+  upstreamReq.once("error", () => abortBoth(null));
+  upstreamReq.end();
+}
+
+const server = createServer(async (req, res) => {
+  const trackActivity = !isReadOnlyProbe(req);
+  if (trackActivity) {
+    inflight += 1;
+    controlHub.touchActivity();
+  }
+  try {
+    await handle(req, res);
+  } catch (err) {
+    if (res.headersSent) {
+      res.destroy();
+    } else {
+      json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  } finally {
+    if (trackActivity) {
+      inflight -= 1;
+      controlHub.touchActivity();
+    }
+  }
+});
+
+server.on("upgrade", async (req, socket, head) => {
+  const url = new URL(req.url ?? "/", "http://clouddive");
+  if (!viewerAuthorized(req)) {
+    socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    return;
+  }
+  if (url.pathname === "/viewer/stream") {
+    await streamHub.handleUpgrade(req, socket, head);
+    return;
+  }
+  if (url.pathname === "/viewer/live") {
+    liveEngine.handleUpgrade(req, socket, head);
+    return;
+  }
+  if (url.pathname === "/viewer/input") {
+    await x11Bridge.handleWebSocketUpgrade(req, socket, head);
+    return;
+  }
+  if (url.pathname === "/viewer/websockify") {
+    try {
+      await ensureDesktopServices();
+    } catch {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+      return;
+    }
+    forwardNoVncUpgrade(req, socket, head);
+    return;
+  }
+  socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
+});
+
+let idleTimer = null;
+if (IDLE_TIMEOUT_MS > 0) {
+  idleTimer = setInterval(() => {
+    void checkIdleShutdown();
+  }, IDLE_CHECK_INTERVAL_MS);
+  idleTimer.unref();
+}
+
+async function handleShutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (idleTimer) clearInterval(idleTimer);
+  clearInterval(overlayGcTimer);
+  clearInterval(sseKeepaliveTimer);
+  controlHub.drainWaitersForShutdown();
+  console.log(`[clouddive] received ${sig}, running fallback save check...`);
+  try {
+    if (controlHub.getLifecycle().phase !== "shutting_down") {
+      const res = await runSave({ reason: "sigterm", force: false, restartChrome: false, willShutdown: true });
+      console.log(`[clouddive] shutdown save result: ok=${res.ok} skipped=${Boolean(res.skipped)} archive=${res.archive || ""}`);
+      if (controlHub.getLifecycle().phase !== "shutting_down") {
+        controlHub.setLifecycle("shutting_down", { reason: "sigterm", willShutdown: true, message: "Container shutting down..." });
+        if (viewerEventClients.size > 0) {
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      }
+    }
+  } catch (e) {
+    console.error("[clouddive] shutdown save failed:", e instanceof Error ? e.message : String(e));
+    controlHub.setLifecycle("shutting_down", { reason: "sigterm", willShutdown: true, message: "Container shutting down..." });
+  }
+  liveEngine.shutdown();
+  streamHub.shutdown();
+  x11Bridge.close();
+  controlHub.close();
+  for (const client of [...viewerEventClients]) {
+    try { client.end(); } catch {}
+    viewerEventClients.delete(client);
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on("SIGTERM", () => void handleShutdown("SIGTERM"));
+process.on("SIGINT", () => void handleShutdown("SIGINT"));
+
+await controlHub.startQuerySocket(CONTROL_SOCK).catch((err) => {
+  console.warn(`[clouddive] warning: could not bind read-only control socket ${CONTROL_SOCK}: ${err.message}`);
+});
+
+server.requestTimeout = 0;
+server.headersTimeout = 60_000;
+server.listen(PORT, HOST, () => {
+  console.log(
+    `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
+      `(idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,
+  );
+});

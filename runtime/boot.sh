@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RUNTIME_DIR="${CLOUDDIVE_RUNTIME_DIR:-/opt/clouddive/runtime}"
+DEFAULTS_DIR="${CLOUDDIVE_DEFAULTS_DIR:-/opt/clouddive/desktop-defaults}"
+STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
+RUN_DIR="${CLOUDDIVE_RUN_DIR:-/tmp/clouddive-run}"
+WORKSPACE_DIR="${CLOUDDIVE_WORKSPACE:-/workspace}"
+PORT="${CLOUDDIVE_PORT:-18866}"
+
+export PATH="${WORKSPACE_DIR}/.clouddive/local/bin:${PATH}"
+export XDG_CONFIG_HOME="${WORKSPACE_DIR}/.clouddive/config"
+export GTK_IM_MODULE="${GTK_IM_MODULE:-fcitx}"
+export QT_IM_MODULE="${QT_IM_MODULE:-fcitx}"
+export XMODIFIERS="${XMODIFIERS:-@im=fcitx}"
+export SDL_IM_MODULE="${SDL_IM_MODULE:-fcitx}"
+
+mkdir -p "$STATE_DIR" "$RUN_DIR" \
+  "$WORKSPACE_DIR/downloads" \
+  "$WORKSPACE_DIR/.clouddive/chrome" \
+  "$WORKSPACE_DIR/.clouddive/local/bin" \
+  "$WORKSPACE_DIR/.clouddive/config"
+chmod 700 "$RUN_DIR" 2>/dev/null || true
+
+# Ensure viewer static assets are present if running outside the baked image.
+if [ ! -e "$RUNTIME_DIR/viewer/index.html" ] && [ -f "$RUNTIME_DIR/viewer.html" ]; then
+  mkdir -p "$RUNTIME_DIR/viewer"
+  cp -f "$RUNTIME_DIR/viewer.html" "$RUNTIME_DIR/viewer/index.html"
+fi
+if [ -f "$RUNTIME_DIR/viewer-math.mjs" ]; then
+  mkdir -p "$RUNTIME_DIR/viewer"
+  cp -f "$RUNTIME_DIR/viewer-math.mjs" "$RUNTIME_DIR/viewer/viewer-math.mjs"
+fi
+if [ ! -e "$RUNTIME_DIR/viewer/core" ] && [ -d /usr/share/novnc/core ]; then
+  ln -sfn /usr/share/novnc/core "$RUNTIME_DIR/viewer/core"
+fi
+if [ ! -e "$RUNTIME_DIR/viewer/vendor" ] && [ -d /usr/share/novnc/vendor ]; then
+  ln -sfn /usr/share/novnc/vendor "$RUNTIME_DIR/viewer/vendor"
+fi
+
+# Detect backend dynamically (supports both CNB and GitHub Codespaces).
+BACKEND="${CLOUDDIVE_BACKEND:-}"
+if [ -z "$BACKEND" ]; then
+  if [ "${CODESPACES:-}" = "true" ] || { [ -n "${CODESPACE_NAME:-}" ] && [ -z "${CNB_BUILD_ID:-}" ]; }; then
+    BACKEND="github"
+  else
+    BACKEND="cnb"
+  fi
+fi
+export CLOUDDIVE_BACKEND="$BACKEND"
+
+if [ "$BACKEND" = "github" ] && [ -z "${CLOUDDIVE_REPO:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+  export CLOUDDIVE_REPO="$GITHUB_REPOSITORY"
+fi
+
+# Validate required secrets without ever printing their values.
+for var in CLOUDDIVE_API_TOKEN CLOUDDIVE_ARCHIVE_KEY; do
+  if [ -z "${!var:-}" ]; then
+    echo "[clouddive] ERROR: required env var $var is missing" >&2
+    exit 1
+  fi
+done
+
+if [ "$BACKEND" = "github" ]; then
+  if [ -z "${CLOUDDIVE_GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then
+    echo "[clouddive] ERROR: required GitHub token (GITHUB_TOKEN / GH_TOKEN / CLOUDDIVE_GH_TOKEN) is missing" >&2
+    exit 1
+  fi
+else
+  if [ -z "${CLOUDDIVE_CNB_TOKEN:-}${CNB_TOKEN:-}" ]; then
+    echo "[clouddive] ERROR: required env var CNB_TOKEN is missing" >&2
+    exit 1
+  fi
+fi
+
+echo "[clouddive] restoring encrypted state (backend=${BACKEND})..."
+set +e
+RESTORE_OUT=$(python3 "$RUNTIME_DIR/state.py" restore)
+RESTORE_RC=$?
+set -e
+echo "[clouddive] restore rc=$RESTORE_RC result=$RESTORE_OUT"
+
+# Seed clean desktop defaults only where the user does not already have persisted config files.
+if [ -d "$DEFAULTS_DIR" ]; then
+  (
+    cd "$DEFAULTS_DIR"
+    find . -type f | while IFS= read -r rel; do
+      target="${WORKSPACE_DIR}/.clouddive/config/${rel#./}"
+      if [ ! -e "$target" ]; then
+        mkdir -p "$(dirname "$target")"
+        cp -f "$DEFAULTS_DIR/${rel#./}" "$target"
+      fi
+    done
+  )
+fi
+
+# Link standard ~/.config app directories to persisted /workspace/.clouddive/config
+mkdir -p "$HOME/.config"
+for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad; do
+  mkdir -p "${WORKSPACE_DIR}/.clouddive/config/${app}"
+  if [ ! -L "$HOME/.config/${app}" ]; then
+    rm -rf "$HOME/.config/${app}"
+    ln -sfn "${WORKSPACE_DIR}/.clouddive/config/${app}" "$HOME/.config/${app}"
+  fi
+done
+
+# Mark clean right after a successful restore/fresh boot so an idle shutdown skips redundant upload.
+if [ "$RESTORE_RC" -eq 0 ] && [ ! -f "$STATE_DIR/restore-failed" ]; then
+  printf '{"savedAt":"boot-clean","reason":"boot"}\n' > "$STATE_DIR/saved-clean"
+fi
+
+# Start single-port authenticated gateway + in-memory control hub + idle watchdog detached.
+if ! curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+  nohup setsid node --dns-result-order=ipv4first "$RUNTIME_DIR/server.mjs" </dev/null >>"$STATE_DIR/server.log" 2>&1 &
+  echo $! > "$STATE_DIR/server.pid"
+fi
+
+# Wait for gateway readiness (and its read-only control UDS socket).
+for _ in $(seq 1 40); do
+  if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+if ! curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+  echo "[clouddive] ERROR: gateway failed to become healthy on port ${PORT}" >&2
+  tail -n 40 "$STATE_DIR/server.log" >&2 || true
+  exit 1
+fi
+
+# Pre-warm full Linux desktop (Xvfb + D-Bus + Openbox + tint2 + fcitx5 + Chrome + noVNC fallback + UDS daemon).
+# desktop-session.sh scrubs all CNB/CloudDive/LLM secrets via env-policy.mjs before spawning any child.
+echo "[clouddive] warming up full Linux desktop, Chinese IME, Chrome, and UDS automation daemon..."
+bash "$RUNTIME_DIR/desktop-session.sh" start
+
+# Asynchronously restore declarative packages from /workspace/.clouddive/packages.txt without blocking readiness.
+if [ -f "$WORKSPACE_DIR/.clouddive/packages.txt" ] && [ -x "$RUNTIME_DIR/packages.py" ]; then
+  echo "[clouddive] starting asynchronous background package sync from .clouddive/packages.txt..."
+  nohup setsid node "$RUNTIME_DIR/env-policy.mjs" --exec -- \
+    env CLOUDDIVE_WORKSPACE="$WORKSPACE_DIR" CLOUDDIVE_STATE_DIR="$STATE_DIR" \
+    python3 "$RUNTIME_DIR/packages.py" sync </dev/null >>"$STATE_DIR/packages-sync.log" 2>&1 &
+fi
+
+HEALTH=$(curl -fsS "http://127.0.0.1:${PORT}/health")
+echo "[clouddive] ready (backend=${BACKEND}): $HEALTH"
+if [ "$BACKEND" = "github" ] && [ "${CODESPACES:-}" = "true" ] && [ -n "${CODESPACE_NAME:-}" ]; then
+  # Best-effort expose Bearer-authenticated :18866 port publicly so local CLI & mobile browsers can reach it.
+  if command -v gh >/dev/null 2>&1; then
+    nohup setsid bash -c "gh codespace ports visibility \"${PORT}:public\" -c \"${CODESPACE_NAME}\" >/dev/null 2>&1 || true" </dev/null >>"$STATE_DIR/ports.log" 2>&1 &
+  fi
+  GH_DOMAIN="${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-app.github.dev}"
+  echo "[clouddive] codespace gateway: https://${CODESPACE_NAME}-${PORT}.${GH_DOMAIN}"
+elif [ -n "${CNB_VSCODE_PROXY_URI:-}" ]; then
+  echo "[clouddive] proxy base: ${CNB_VSCODE_PROXY_URI//\{\{port\}\}/${PORT}}"
+fi

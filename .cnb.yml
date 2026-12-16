@@ -1,0 +1,82 @@
+main:
+  push:
+    - name: build-and-publish-clouddive
+      services:
+        - docker
+      stages:
+        - name: build-image
+          script: |
+            set -euo pipefail
+            IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            IMAGE_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_COMMIT_SHORT}"
+            docker build \
+              --platform linux/amd64 \
+              -f docker/Dockerfile \
+              -t "$IMAGE_LATEST" \
+              -t "$IMAGE_SHA" \
+              .
+        - name: verify-image
+          script: |
+            set -euo pipefail
+            IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            docker run --rm --entrypoint /bin/bash "$IMAGE_LATEST" -euo pipefail -c '
+              node -v
+              python3 --version
+              python3 -c "import playwright, websockify, PIL"
+              google-chrome-stable --version
+              ffmpeg -hide_banner -encoders | grep libx264 >/dev/null
+              ffmpeg -hide_banner -formats | grep x11grab >/dev/null
+              command -v Xvfb openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd
+
+              # Ensure legacy modules are completely absent
+              test ! -e /opt/clouddive/runtime/computer.py
+              test ! -e /opt/clouddive/runtime/remote.py
+              test ! -e /opt/clouddive/runtime/runtime.py
+
+              # Verify clean-room runtime modules
+              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
+                test -x "/opt/clouddive/runtime/$f"
+              done
+              test -x /opt/clouddive/runtime/automation/daemon.py
+              test -f /opt/clouddive/runtime/viewer/index.html
+              test -f /opt/clouddive/runtime/viewer/viewer-math.mjs
+              test -f /opt/clouddive/runtime/viewer/core/rfb.js
+              test -f /opt/clouddive/desktop-defaults/tint2/tint2rc
+              test -f /opt/clouddive/desktop-defaults/openbox/rc.xml
+              test -f /opt/clouddive/desktop-defaults/openbox/menu.xml
+
+              # In-container self-check of in-memory ControlHub + UDS automation daemon + env-policy
+              node --input-type=module -e "
+                import assert from \"node:assert/strict\";
+                import { createControlHub } from \"/opt/clouddive/runtime/control-hub.mjs\";
+                import { isSensitiveEnvKey } from \"/opt/clouddive/runtime/env-policy.mjs\";
+                import { CircularByteRing } from \"/opt/clouddive/runtime/shell-runner.mjs\";
+                const hub = createControlHub();
+                assert.equal(hub.checkAgentAccess(0).allowed, true);
+                const t1 = hub.setOwner(\"user\");
+                assert.equal(t1.revision, 1);
+                assert.equal(hub.checkAgentAccess(1).exitCode, 125);
+                hub.setOwner(\"agent\");
+                assert.equal(hub.checkAgentAccess(0).exitCode, 125);
+                assert.equal(hub.checkAgentAccess(1).allowed, true);
+                assert.equal(isSensitiveEnvKey(\"DASHSCOPE_API_KEY\"), true);
+                assert.equal(isSensitiveEnvKey(\"GITHUB_TOKEN\"), true);
+                assert.equal(isSensitiveEnvKey(\"GH_TOKEN\"), true);
+                assert.equal(isSensitiveEnvKey(\"CLOUDDIVE_GH_TOKEN\"), true);
+                assert.equal(isSensitiveEnvKey(\"CODESPACES_TOKEN\"), true);
+                const ring = new CircularByteRing(10);
+                ring.append(\"0123456789abcd\");
+                assert.equal(ring.discardedBytes, 4);
+                hub.close();
+              "
+              python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend clean-room modules ok\")"
+              echo "CloudDive clean-room image runtime self-check passed."
+            '
+        - name: push-image
+          script: |
+            set -euo pipefail
+            IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
+            IMAGE_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_COMMIT_SHORT}"
+            docker push "$IMAGE_LATEST"
+            docker push "$IMAGE_SHA"
+            echo "Published $IMAGE_LATEST and $IMAGE_SHA"

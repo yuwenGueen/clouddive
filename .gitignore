@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.env
+secrets*.yml
+!template/secrets.example.yml
+*.tar.zst
+*.tar.zst.enc
+node_modules/
+.vscode/

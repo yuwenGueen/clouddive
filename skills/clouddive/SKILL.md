@@ -1,0 +1,140 @@
+---
+name: clouddive
+description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（支持 Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与可选本机 `clouddive live`。
+---
+
+# CloudDive — 支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面
+
+CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 **CNB（`cnb.cool`，`--backend cnb`，默认）** 与 **GitHub Codespaces（`--backend github`）** 两大按需云端后端，从你自己的**私有仓库 Release**（`state-store`）自动解密恢复 Chrome 登录态（Allowlist Manifest）、用户工具链（`/workspace/.clouddive/local`）、桌面软件配置（`/workspace/.clouddive/config`）、声明式软件包（`/workspace/.clouddive/packages.txt`）与 `/workspace` 文件，并通过单端口鉴权网关（`:18866`）提供 20fps WebCodecs H.264 + 4:4:4 高清静止补帧、Skydive 屏幕标注、内置 🎙️ 多厂商实时语音+视觉副驾驶（电脑与 iPhone 同一链接直开）、零摩擦接管以及闲置 30 分钟自动加密存档销毁能力。
+
+原生兼容 **Orca、Cindy、Claude Code、Codex、WorkBuddy、T3 Code、OpenClaw**（支持 `clouddive` CLI 与 `clouddive mcp` 17 个标准 JSON-RPC 2.0 stdio MCP 工具）。
+
+## 极速登录交接硬性规范（必读）
+
+凡是需要用户**登录网站、扫码、输短信验证码或过图形验证码**的场景：
+- **严禁**拆成 4~5 轮碎步操作（`browser open` → 截图 → 读图 → `status` / `orca tab list` → `overlay` → `control user` → `control wait`）。交给人工登录前反复截大图拖慢高推理模型数分钟，纯属无效开销。
+- **必须一步调用复合命令 `clouddive handoff`（或 MCP 工具 `clouddive_handoff`）**：
+  ```bash
+  # 在 Orca 中（自动开机、开目标网址、推送指引条、复用已有 Orca 标签页或右分屏打开、移交控制权、底部弹出醒目绿色 Return 悬浮条、阻塞等待并自动清理浮层）：
+  clouddive handoff --url "https://example.com/login" --message "请完成扫码/账号登录，完成后点击画面底部绿色按钮交还控制权" --open orca-tab --json
+
+  # 在非 Orca 环境中（弹出无地址栏独立小窗）：
+  clouddive handoff --url "https://example.com/login" --message "请完成登录，完成后点底部按钮交还" --open window --json
+  ```
+
+## 前置条件
+
+- `clouddive` 已在 `PATH` 中（例如 `~/.local/bin/clouddive`）。
+- 本机配置存在于 `~/.config/clouddive/config.env`（`CLOUDDIVE_BACKEND=cnb|github`、`CLOUDDIVE_REPO=<组织或用户名>/<私有仓>`）与 `~/.config/clouddive/secrets.env`（`0600` 权限，含 `CNB_TOKEN` 或 `GITHUB_TOKEN` 与 `CLOUDDIVE_API_TOKEN`）。
+- 若尚未初始化：
+  - CNB 后端：`clouddive init --repo <你的组织>/<你的私有仓> --generate-keys`
+  - GitHub Codespaces 后端：先确保 `gh auth refresh -s codespace`，再执行 `clouddive init --backend github --repo <你的用户名>/<你的私有仓> --generate-keys`（默认 `basicLinux32gb` 2 核吃满免费 60 小时/月，支持 `clouddive up --machine ... --location ...`）。
+
+## 标准工作流
+
+1. **按需唤醒（或自动复用）云端 Linux 桌面**：
+   ```bash
+   clouddive up --json
+   ```
+   - 务必检查 `status.restoreFailed`：若为 `true`，**禁止**执行 `save --force`，先提醒用户以保护远端已有加密快照。
+   - `/workspace/.clouddive/packages.txt` 中的声明式软件包会在开机后后台异步补装，不阻塞就绪；可通过 `clouddive status --json`（`packages` 字段）或 `clouddive packages list` 查看进度。
+
+2. **直接展开实时云桌面画面（无需复制外链）**：
+   - 在 **Orca** 内（直接在右侧分屏内嵌标签页展开）：
+     ```bash
+     clouddive viewer --orca-tab --split right --json
+     ```
+   - 弹出原生感无地址栏独立桌面窗口：
+     ```bash
+     clouddive viewer --window --json
+     ```
+   - 生成可发给手机 Safari 或浏览器打开的 30 分钟签权链接：
+     ```bash
+     clouddive viewer
+     ```
+
+3. **操作浏览器、完整 Linux 桌面 GUI、实时标注与持久化软件**：
+   - **浏览器（Playwright/CDP，页内内存引用表零 DOM 污染，网页任务优先）**：
+     ```bash
+     clouddive browser open "https://example.com" --screenshot --out /tmp/clouddive-page.jpg
+     clouddive browser snapshot
+     clouddive browser click --ref 5
+     clouddive browser fill "hello world" --ref 8 --submit
+     clouddive browser type "hello world" --ref 8 --submit
+     clouddive browser tabs
+     clouddive browser switch_tab 0
+     clouddive browser eval "document.title"
+     ```
+   - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` `1280×800`）**：
+     ```bash
+     clouddive desktop screenshot --grid --out /tmp/clouddive-grid.jpg
+     clouddive desktop launch "xfce4-terminal --working-directory=/workspace"
+     clouddive desktop launch "pcmanfm /workspace"
+     clouddive desktop windows
+     clouddive desktop focus "Terminal"
+     clouddive desktop click --x 420 --y 310 --intent "点击确认按钮"
+     clouddive desktop hotkey "ctrl+l"
+     clouddive desktop type "https://example.com" --submit
+     ```
+     - 坐标操作会自动在实时画面渲染 Skydive AI 虚拟光标与点击波纹；一旦人类接管，立即返回 `HTTP 409` / 退出码 `125` 退让。
+   - **屏幕动态标注（`overlay`）**：
+     ```bash
+     clouddive overlay callout "第 1 步：打开账单设置" --step 1 --total-steps 3
+     clouddive overlay box --x 200 --y 140 --width 260 --height 60 --label "目标按钮"
+     clouddive overlay arrow --from-x 120 --from-y 120 --to-x 300 --to-y 180 --label "点这里"
+     clouddive overlay clear
+     ```
+   - **持久化软件与用户工具链（重启不丢）**：
+     ```bash
+     clouddive install apt:htop pip:rich npm:cowsay
+     clouddive packages list
+     clouddive packages remove apt:htop
+     ```
+     - 放入 `/workspace/.clouddive/local/bin/` 的自定义脚本/二进制自动在 `PATH` 中并随加密存档持久化。
+     - `/workspace/.clouddive/config/` 下的桌面应用配置自动软链至 `~/.config/` 并持久化。
+   - **命令执行与文件收发**：
+     ```bash
+     clouddive exec "ls -la /workspace"
+     clouddive upload ./local.csv /workspace/input.csv
+     clouddive download /workspace/output.pdf ./output.pdf
+     ```
+
+4. **人机接管与自动续跑（登录 / 扫码 / 验证码）**：
+   - 优先**一步调用** `clouddive handoff --url "<url>" --message "<简明提示>" --open orca-tab --timeout 300 --json`（非 Orca 用 `--open window`；MCP 用 `clouddive_handoff`）。
+   - 该命令会在几秒内完成开机、打开页面、挂起指引条、复用/打开画面、移交控制权并推 SSE `waitingCount: 1`，画面底部弹出绿色脉冲 **`Bot waiting for you · [ ✓ Done · Return to Agent ]`** 悬浮条；用户点击后毫秒级唤醒返回最新页面 URL/标题并自动清空提示浮层。
+   - 若超时（`timedOut: true`，退出码 `124`），礼貌提醒用户并询问是否继续等待。
+   - 用户也可随时直接在画面点击/输入（Direct Takeover）或**连按两下 `Esc`** 主动抢权；需要底层控制权原语时可用 `clouddive control user|agent` 与 `clouddive control wait --until agent --timeout 300 --json`。
+
+5. **实时语音 + 视觉副驾驶（5 路纯 WebSocket，完全可选）**：
+   - 支持 **阿里云百炼 Qwen-Omni（`DASHSCOPE_API_KEY`，国内直连）**、**智谱 GLM-Realtime（`ZHIPU_API_KEY`，国内直连）**、**Google Gemini 4 Live（`GEMINI_API_KEY`）**、**OpenAI Realtime（`OPENAI_API_KEY`）** 与 **自定义 OpenAI Realtime 兼容端点（`CLOUDDIVE_LIVE_WS_URL` + `CLOUDDIVE_LIVE_API_KEY`）**。
+   - **方式 A（云端内置语音，电脑和 iPhone 同一链接直开）**：将任意 1 个或多个 Key 写入私有 CNB 密钥文件（见 `template/secrets.example.yml`），重启后在 Viewer 页面（含 iPhone Safari）直接点击 **🎙️ 语音** 开麦，并可下拉即时切换厂商。未配 Key 时按钮自动隐藏。
+   - **方式 B（本机 `clouddive live`，Key 仅留本机 `127.0.0.1`）**：
+     ```bash
+     clouddive live --provider auto --window
+     # 或指定厂商：qwen / glm / gemini / openai / custom
+     clouddive live --provider qwen --window
+     ```
+
+6. **存档与关机**：
+   ```bash
+   clouddive save
+   clouddive down
+   clouddive status --json
+   clouddive archives --json
+   ```
+   - **交互任务默认保持在线**：交互浏览或桌面协作结束后不要擅自立刻关机，留给用户继续查看或追问（容器会在闲置 30 分钟后自动加密存档并关机销毁；语音活跃期间会自动刷新活跃度防误关）。仅在用户明确要求关机或纯无头批处理任务结束时调用 `clouddive down`。
+
+## MCP 工具列表（17 个）
+
+通过 `clouddive mcp` 接入时可直接调用：
+- 生命周期与终端：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
+- 浏览器、全桌面与标注：`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`
+- 持久化软件：`clouddive_install`、`clouddive_packages`
+- 文件传输：`clouddive_upload`、`clouddive_download`
+- 人机共驾：`clouddive_handoff`（首选一步登录交接）、`clouddive_viewer`、`clouddive_control`、`clouddive_wait_control`
+
+## 安全红线
+
+- 严禁打印、回显或提交 `CNB_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`、`CLOUDDIVE_GH_TOKEN`、`CLOUDDIVE_API_TOKEN`、`CLOUDDIVE_ARCHIVE_KEY` 及任何实时语音模型 API Key（`DASHSCOPE_API_KEY` / `ZHIPU_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` / `CLOUDDIVE_LIVE_API_KEY`）。
+- `restoreFailed` 为 `true` 时，未经用户明确确认严禁执行 `clouddive save --force`。
+- `CLOUDDIVE_REPO` 必须指向用户自己的**私有**仓库（CNB 或 GitHub），切勿把个人加密存档写入公开仓库；GitHub Codespaces 场景用完务必 `clouddive down`（直接 `DELETE` 销毁，避免停机吃满每月 15GB 免费存储）。

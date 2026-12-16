@@ -1,0 +1,23 @@
+{
+  "name": "CloudDive Persistent Linux Desktop",
+  "image": "ghcr.io/yuwengueen/clouddive:latest",
+  "hostRequirements": {
+    "cpus": 2
+  },
+  "forwardPorts": [18866],
+  "portsAttributes": {
+    "18866": {
+      "label": "CloudDive Authenticated Gateway",
+      "onAutoForward": "silent",
+      "visibility": "public"
+    }
+  },
+  "containerEnv": {
+    "CLOUDDIVE_BACKEND": "github",
+    "CLOUDDIVE_PORT": "18866",
+    "CLOUDDIVE_STATE_TAG": "state-store",
+    "CLOUDDIVE_KEEP_SNAPSHOTS": "3",
+    "CLOUDDIVE_IDLE_TIMEOUT_MS": "1800000"
+  },
+  "postStartCommand": "bash /opt/clouddive/runtime/boot.sh"
+}

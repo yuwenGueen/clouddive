@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+// Pure viewport geometry & coordinate inverse-mapping helpers for CloudDive Live Viewer.
+// Shared directly between runtime/viewer.html (browser) and tests/test_skydive.mjs (Node).
+
+export const DEFAULT_DESK_W = 1280;
+export const DEFAULT_DESK_H = 800;
+
+/**
+ * Compute exact screen layout, scale, clamped pan, and CSS transform for a 1280x800 desktop
+ * inside a viewport (vw x vh), supporting both normal orientation and forced 90deg clockwise
+ * landscape fill with arbitrary zoom >= 1 and pan.
+ */
+export function computeViewportLayout({
+  vw,
+  vh,
+  deskW = DEFAULT_DESK_W,
+  deskH = DEFAULT_DESK_H,
+  rotated = false,
+  zoom = 1,
+  panX = 0,
+  panY = 0,
+  topOffset = 0,
+  leftOffset = 0,
+  availW = null,
+  availH = null,
+  safeInsets = null,
+}) {
+  const safeVw = Math.max(1, Number(vw) || 1);
+  const safeVh = Math.max(1, Number(vh) || 1);
+  const insetTop = Math.max(0, Number(safeInsets?.top) || 0);
+  const insetBottom = Math.max(0, Number(safeInsets?.bottom) || 0);
+  const insetLeft = Math.max(0, Number(safeInsets?.left) || 0);
+  const insetRight = Math.max(0, Number(safeInsets?.right) || 0);
+
+  const safeTop = topOffset !== null && topOffset !== undefined && Number(topOffset) > 0
+    ? Number(topOffset)
+    : insetTop;
+  const safeLeft = leftOffset !== null && leftOffset !== undefined && Number(leftOffset) > 0
+    ? Number(leftOffset)
+    : insetLeft;
+  const safeAvailW = Math.max(
+    1,
+    availW !== null && availW !== undefined ? Number(availW) : safeVw - insetLeft - insetRight,
+  );
+  const safeAvailH = Math.max(
+    1,
+    availH !== null && availH !== undefined ? Number(availH) : safeVh - insetTop - insetBottom,
+  );
+  const safeZoom = Math.max(1, Math.min(4, Number(zoom) || 1));
+
+  const baseScale = rotated
+    ? Math.min(safeAvailH / deskW, safeAvailW / deskH)
+    : Math.min(safeAvailW / deskW, safeAvailH / deskH);
+  const scale = baseScale * safeZoom;
+
+  const screenW = (rotated ? deskH : deskW) * scale;
+  const screenH = (rotated ? deskW : deskH) * scale;
+
+  const maxPanX = Math.max(0, (screenW - safeAvailW) / 2);
+  const maxPanY = Math.max(0, (screenH - safeAvailH) / 2);
+  const clampedPanX = Math.max(-maxPanX, Math.min(maxPanX, Number(panX) || 0));
+  const clampedPanY = Math.max(-maxPanY, Math.min(maxPanY, Number(panY) || 0));
+
+  const cx = safeLeft + safeAvailW / 2 + clampedPanX;
+  const cy = safeTop + safeAvailH / 2 + clampedPanY;
+
+  const left = cx - screenW / 2;
+  const top = cy - screenH / 2;
+  const right = cx + screenW / 2;
+  const bottom = cy + screenH / 2;
+
+  const cssTransform = rotated
+    ? `translate(${cx}px, ${cy}px) rotate(90deg) scale(${scale}) translate(${-deskW / 2}px, ${-deskH / 2}px)`
+    : `translate(${cx}px, ${cy}px) scale(${scale}) translate(${-deskW / 2}px, ${-deskH / 2}px)`;
+
+  return {
+    deskW,
+    deskH,
+    rotated: Boolean(rotated),
+    baseScale,
+    zoom: safeZoom,
+    scale,
+    screenW,
+    screenH,
+    panX: clampedPanX,
+    panY: clampedPanY,
+    maxPanX,
+    maxPanY,
+    cx,
+    cy,
+    safeArea: {
+      top: insetTop,
+      right: insetRight,
+      bottom: insetBottom,
+      left: insetLeft,
+      availW: safeAvailW,
+      availH: safeAvailH,
+    },
+    rect: { left, top, right, bottom, width: screenW, height: screenH },
+    cssTransform,
+  };
+}
+
+/**
+ * Forward map desktop point (u, v) -> screen pixel (x, y).
+ */
+export function mapDesktopToClient(u, v, layout) {
+  const du = u - layout.deskW / 2;
+  const dv = v - layout.deskH / 2;
+  if (layout.rotated) {
+    return {
+      x: layout.cx - dv * layout.scale,
+      y: layout.cy + du * layout.scale,
+    };
+  }
+  return {
+    x: layout.cx + du * layout.scale,
+    y: layout.cy + dv * layout.scale,
+  };
+}
+
+/**
+ * Inverse map screen pixel (clientX, clientY) -> clamped desktop integer coordinate { x, y },
+ * or null if outside the rendered desktop canvas bounds.
+ */
+export function mapClientToDesktop(clientX, clientY, layout, { tolerancePx = 2 } = {}) {
+  const { rect, cx, cy, scale, deskW, deskH, rotated } = layout;
+  if (rect.width < 10 || rect.height < 10 || scale <= 0) return null;
+  if (
+    clientX < rect.left - tolerancePx ||
+    clientY < rect.top - tolerancePx ||
+    clientX > rect.right + tolerancePx ||
+    clientY > rect.bottom + tolerancePx
+  ) {
+    return null;
+  }
+  let u;
+  let v;
+  if (rotated) {
+    // Inverse of: x = cx - (v - H/2)*S, y = cy + (u - W/2)*S
+    u = (clientY - cy) / scale + deskW / 2;
+    v = -(clientX - cx) / scale + deskH / 2;
+  } else {
+    u = (clientX - cx) / scale + deskW / 2;
+    v = (clientY - cy) / scale + deskH / 2;
+  }
+  return {
+    x: Math.min(deskW - 1, Math.max(0, Math.round(u))),
+    y: Math.min(deskH - 1, Math.max(0, Math.round(v))),
+  };
+}
+
+const nz = (v) => (v === 0 ? 0 : v);
+
+/**
+ * Map a touch drag delta on screen (dsx = curX - lastX, dsy = curY - lastY) into desktop
+ * content-following scroll delta { dx, dy } (positive dy scrolls webpage down).
+ */
+export function mapTouchDragToDesktopScroll(dsx, dsy, { rotated = false, multiplier = 2 } = {}) {
+  if (rotated) {
+    // Visual UP on 90deg CW rotated page is +x (right on phone), so dragging finger +x scrolls DOWN (+dy).
+    // Visual LEFT on rotated page is -y (up on phone), so dragging finger -y scrolls RIGHT (+dx).
+    return {
+      dx: nz(-dsy * multiplier),
+      dy: nz(dsx * multiplier),
+    };
+  }
+  return {
+    dx: nz(-dsx * multiplier),
+    dy: nz(-dsy * multiplier),
+  };
+}
+
+/**
+ * Map a mouse wheel delta (deltaX, deltaY) in screen coords into desktop scroll delta.
+ */
+export function mapWheelToDesktopScroll(deltaX, deltaY, { rotated = false } = {}) {
+  const clamp = (n) => nz(Math.max(-2000, Math.min(2000, n)));
+  if (rotated) {
+    return {
+      dx: clamp(deltaY),
+      dy: clamp(-deltaX),
+    };
+  }
+  return {
+    dx: clamp(deltaX),
+    dy: clamp(deltaY),
+  };
+}

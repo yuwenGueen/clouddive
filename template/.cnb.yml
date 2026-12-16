@@ -1,0 +1,32 @@
+# 将本文件复制到你自己的私有 CNB 仓库根目录作为 `.cnb.yml`。
+# 切勿将个人加密存档或密钥存放在公开仓库中。
+$:
+  vscode:
+    - runner:
+        cpus: 4
+      docker:
+        # 官方公开基础镜像（也可替换为你自己构建的镜像）
+        image: docker.cnb.cool/yuwen-gueen/clouddive:latest
+      imports:
+        # 指向你自己的私有 CNB 密钥文件（内含 allow_slugs 白名单及可选实时语音模型 API Key）
+        # 可选在密钥文件中添加 DASHSCOPE_API_KEY / ZHIPU_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL
+        - https://cnb.cool/<你的组织>/secrets/-/blob/main/clouddive.yml
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: 1h
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "18866"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        # 容器自主闲置自动存档关机时间（毫秒，默认 30 分钟；设为 0 关闭自动关机）
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "1800000"
+        # 可选：指定默认实时语音厂商（qwen / glm / gemini / openai / custom），不填则按已配 Key 自动选择
+        # CLOUDDIVE_LIVE_PROVIDER: "qwen"
+      stages:
+        - name: boot-clouddive
+          script: bash /opt/clouddive/runtime/boot.sh
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh

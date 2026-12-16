@@ -1,0 +1,12 @@
+[Configuration]
+ColorForeground=#e2e8f0
+ColorBackground=#0f172a
+ColorCursor=#38bdf8
+FontName=Monospace 11
+ScrollingLines=5000
+MiscAlwaysShowTabs=FALSE
+MiscBell=FALSE
+MiscConfirmClose=FALSE
+MiscCursorBlinks=TRUE
+MiscMenubarDefault=TRUE
+MiscDefaultGeometry=96x28

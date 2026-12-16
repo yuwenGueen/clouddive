@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# CloudDive clean-room desktop session launcher (idempotent).
+# Starts Xvfb, D-Bus, Openbox, tint2, fcitx5, headed Chrome (CDP :9222),
+# noVNC fallback bridge (:5900/:6080), and the UDS JSON-RPC 2.0 automation daemon.
+# Always strips all CNB, CloudDive, and LLM API secrets via env-policy.mjs before spawning.
+
+set -euo pipefail
+
+MODE="${1:-start}"
+RUNTIME_DIR="${CLOUDDIVE_RUNTIME_DIR:-/opt/clouddive/runtime}"
+STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
+RUN_DIR="${CLOUDDIVE_RUN_DIR:-/tmp/clouddive-run}"
+WORKSPACE_DIR="${CLOUDDIVE_WORKSPACE:-/workspace}"
+AUTOMATION_SOCK="${CLOUDDIVE_AUTOMATION_SOCK:-${RUN_DIR}/automation.sock}"
+CONTROL_SOCK="${CLOUDDIVE_CONTROL_SOCK:-${RUN_DIR}/control-ro.sock}"
+CDP_PORT="${CLOUDDIVE_CDP_PORT:-9222}"
+VNC_PORT="${CLOUDDIVE_VNC_PORT:-5900}"
+NOVNC_WS_PORT="${CLOUDDIVE_NOVNC_PORT:-6080}"
+DISP="${DISPLAY:-:99}"
+CHROME_DIR="${WORKSPACE_DIR}/.clouddive/chrome"
+
+# Scrub every sensitive environment variable according to runtime/env-policy.mjs
+if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/env-policy.mjs" ]; then
+  while IFS= read -r secret_key; do
+    [ -n "$secret_key" ] && unset "$secret_key" || true
+  done < <(node "${RUNTIME_DIR}/env-policy.mjs" --print-unset 2>/dev/null || true)
+fi
+
+export DISPLAY="$DISP"
+export PATH="${WORKSPACE_DIR}/.clouddive/local/bin:${PATH}"
+export XDG_CONFIG_HOME="${WORKSPACE_DIR}/.clouddive/config"
+export GTK_IM_MODULE="fcitx"
+export QT_IM_MODULE="fcitx"
+export XMODIFIERS="@im=fcitx"
+export SDL_IM_MODULE="fcitx"
+
+mkdir -p "$STATE_DIR" "$RUN_DIR" "$CHROME_DIR" "${WORKSPACE_DIR}/downloads"
+chmod 700 "$RUN_DIR" 2>/dev/null || true
+
+tcp_ready() {
+  local port="$1"
+  python3 - "$port" <<'PY' >/dev/null 2>&1
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.4)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+daemon_ready() {
+  python3 - "$AUTOMATION_SOCK" <<'PY' >/dev/null 2>&1
+import json, socket, sys
+sock_path = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(0.8)
+try:
+    s.connect(sock_path)
+    s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"system.ping","params":{}}\n')
+    data = s.recv(4096)
+    msg = json.loads(data.decode("utf-8").splitlines()[0])
+    sys.exit(0 if msg.get("result", {}).get("ok") else 1)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+ensure_xvfb() {
+  local disp_num="${DISP#:}"
+  local xsock="/tmp/.X11-unix/X${disp_num}"
+  if [ ! -S "$xsock" ] || ! xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+    pkill -f "Xvfb ${DISP}" >/dev/null 2>&1 || true
+    rm -f "/tmp/.X${disp_num}-lock" "$xsock"
+    nohup setsid Xvfb "$DISP" -screen 0 1280x800x24 -ac +extension RANDR +render -noreset \
+      </dev/null >>"${RUN_DIR}/xvfb.log" 2>&1 &
+    for _ in $(seq 1 30); do
+      if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.2
+    done
+  fi
+}
+
+ensure_dbus() {
+  local addr_file="${RUN_DIR}/dbus.addr"
+  if [ -f "$addr_file" ] && pgrep -x dbus-daemon >/dev/null 2>&1; then
+    DBUS_SESSION_BUS_ADDRESS="$(cat "$addr_file")"
+    export DBUS_SESSION_BUS_ADDRESS
+    return
+  fi
+  if command -v dbus-daemon >/dev/null 2>&1; then
+    local addr
+    addr="$(dbus-daemon --session --fork --print-address 2>/dev/null || true)"
+    if [ -n "$addr" ]; then
+      printf '%s\n' "$addr" > "$addr_file"
+      export DBUS_SESSION_BUS_ADDRESS="$addr"
+    fi
+  fi
+}
+
+ensure_desktop_shell() {
+  if ! pgrep -x openbox >/dev/null 2>&1; then
+    nohup setsid openbox </dev/null >>"${RUN_DIR}/openbox.log" 2>&1 &
+    sleep 0.4
+  fi
+  if ! pgrep -x tint2 >/dev/null 2>&1; then
+    nohup setsid tint2 </dev/null >>"${RUN_DIR}/tint2.log" 2>&1 &
+  fi
+  if ! pgrep -x fcitx5 >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
+    nohup setsid fcitx5 -d </dev/null >>"${RUN_DIR}/fcitx5.log" 2>&1 &
+  fi
+}
+
+ensure_chrome() {
+  if tcp_ready "$CDP_PORT"; then
+    return
+  fi
+  if ! pgrep -f "[-]-user-data-dir=${CHROME_DIR}" >/dev/null 2>&1; then
+    rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
+    nohup setsid /usr/local/bin/clouddive-chrome \
+      --window-size=1280,800 --window-position=0,0 \
+      </dev/null >>"${RUN_DIR}/chrome.log" 2>&1 &
+  fi
+  for _ in $(seq 1 75); do
+    if curl -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1; then
+      return
+    fi
+    sleep 0.2
+  done
+  echo "[clouddive] warning: Chrome CDP did not become ready on :${CDP_PORT} within 15s" >&2
+}
+
+ensure_novnc_fallback() {
+  if ! tcp_ready "$VNC_PORT" && command -v x11vnc >/dev/null 2>&1; then
+    nohup setsid x11vnc -display "$DISP" -rfbport "$VNC_PORT" -listen 127.0.0.1 \
+      -localhost -nopw -forever -shared -noxdamage \
+      </dev/null >>"${RUN_DIR}/x11vnc.log" 2>&1 &
+    for _ in $(seq 1 25); do
+      tcp_ready "$VNC_PORT" && break
+      sleep 0.2
+    done
+  fi
+  if ! tcp_ready "$NOVNC_WS_PORT"; then
+    if command -v websockify >/dev/null 2>&1; then
+      nohup setsid websockify "127.0.0.1:${NOVNC_WS_PORT}" "127.0.0.1:${VNC_PORT}" \
+        </dev/null >>"${RUN_DIR}/websockify.log" 2>&1 &
+    else
+      nohup setsid python3 -m websockify "127.0.0.1:${NOVNC_WS_PORT}" "127.0.0.1:${VNC_PORT}" \
+        </dev/null >>"${RUN_DIR}/websockify.log" 2>&1 &
+    fi
+    for _ in $(seq 1 25); do
+      tcp_ready "$NOVNC_WS_PORT" && break
+      sleep 0.2
+    done
+  fi
+}
+
+ensure_automation_daemon() {
+  if daemon_ready; then
+    return
+  fi
+  pkill -f "automation/daemon\.py" >/dev/null 2>&1 || true
+  rm -f "$AUTOMATION_SOCK"
+  nohup setsid python3 "${RUNTIME_DIR}/automation/daemon.py" \
+    --socket "$AUTOMATION_SOCK" \
+    --control-socket "$CONTROL_SOCK" \
+    --cdp-url "http://127.0.0.1:${CDP_PORT}" \
+    --display "$DISP" \
+    </dev/null >>"${RUN_DIR}/automation-daemon.log" 2>&1 &
+  for _ in $(seq 1 50); do
+    if daemon_ready; then
+      return
+    fi
+    sleep 0.2
+  done
+  echo "[clouddive] ERROR: automation daemon failed to start on ${AUTOMATION_SOCK}" >&2
+  tail -n 30 "${RUN_DIR}/automation-daemon.log" >&2 || true
+  exit 1
+}
+
+case "$MODE" in
+  ensure-chrome)
+    ensure_xvfb
+    ensure_dbus
+    ensure_chrome
+    ensure_automation_daemon
+    ;;
+  start|*)
+    ensure_xvfb
+    ensure_dbus
+    ensure_desktop_shell
+    ensure_chrome
+    ensure_novnc_fallback
+    ensure_automation_daemon
+    ;;
+esac

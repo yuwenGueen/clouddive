@@ -1,0 +1,758 @@
+#!/usr/bin/env node
+// Unit tests for CloudDive v2 Cloud Skydive features:
+//   1. Overlay CRUD, TTL auto-expiration, and real-time /viewer/events SSE push (excluded from idleMs)
+//   2. Full Desktop POST /desktop auto-overlay cursor/ripple + HTTP 409 preemption under human control
+//   3. Dual-mode streaming engine (runtime/stream.mjs): Annex-B AU splitter, IDR keyframe detection,
+//      JPEG splitter, /viewer/stream WS handshake, H.264 key/delta + ~400ms Crisp Still JPEG,
+//      ping/pong RTT, live switch to MJPEG, and graceful H.264->JPEG degradation.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  FRAME_H264_DELTA,
+  FRAME_H264_KEY,
+  FRAME_MOTION_JPEG,
+  FRAME_STILL_JPEG,
+  STILL_SETTLE_MS,
+  buildH264Args,
+  buildJpegArgs,
+  buildStillArgs,
+  createAnnexBAuSplitter,
+  createJpegSplitter,
+  createStreamHub,
+  decodeWsFrames,
+  encodeWsFrame,
+  isH264Keyframe,
+  normalizeQuality,
+} from "../runtime/stream.mjs";
+import {
+  DEFAULT_DESK_H,
+  DEFAULT_DESK_W,
+  computeViewportLayout,
+  mapClientToDesktop,
+  mapDesktopToClient,
+  mapTouchDragToDesktopScroll,
+  mapWheelToDesktopScroll,
+} from "../runtime/viewer-math.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta.url));
+
+// ---------------------------------------------------------------------------
+// Part A: Pure stream.mjs protocol & dual-mode WebSocket hub tests
+// ---------------------------------------------------------------------------
+{
+  // 1. Annex-B AU splitting + IDR keyframe detection
+  const aus = [];
+  const splitter = createAnnexBAuSplitter((au) => aus.push(au));
+  const AUD = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x09, 0x10]);
+  const SPS_IDR = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+  const DELTA = Buffer.from([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x22, 0x33]);
+  splitter.push(Buffer.concat([AUD, SPS_IDR, AUD, DELTA, AUD]));
+  assert.equal(aus.length, 2);
+  assert.equal(isH264Keyframe(aus[0]), true);
+  assert.equal(isH264Keyframe(aus[1]), false);
+
+  // 2. JPEG SOI..EOI splitting
+  const jpgs = [];
+  const jsplit = createJpegSplitter((f) => jpgs.push(f));
+  const fakeJpg1 = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(120, 0xaa), Buffer.from([0xff, 0xd9])]);
+  const fakeJpg2 = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(130, 0xbb), Buffer.from([0xff, 0xd9])]);
+  jsplit.push(Buffer.concat([fakeJpg1, fakeJpg2]));
+  assert.equal(jpgs.length, 2);
+  assert.deepEqual(jpgs[0], fakeJpg1);
+  assert.deepEqual(jpgs[1], fakeJpg2);
+
+  // 3. StreamHub live WS handshake + H.264 key/delta + Crisp Still JPEG + RTT ping/pong + mode switch to JPEG
+  let emitH264 = null;
+  let emitJpeg = null;
+  const fakeStill = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(150, 0xcc), Buffer.from([0xff, 0xd9])]);
+  const hub = createStreamHub({
+    capabilitiesOverride: { hasFfmpeg: true, hasH264: true },
+    customProducerFactory: {
+      startH264: ({ onAu }) => {
+        emitH264 = onAu;
+        return { kill() {} };
+      },
+      startJpeg: ({ onFrame }) => {
+        emitJpeg = onFrame;
+        return { kill() {} };
+      },
+      captureStill: async () => fakeStill,
+    },
+  });
+
+  const wsSrv = createServer();
+  wsSrv.on("upgrade", (req, sock, head) => void hub.handleUpgrade(req, sock, head));
+  await new Promise((r) => wsSrv.listen(0, "127.0.0.1", r));
+  const wsPort = wsSrv.address().port;
+
+  try {
+    const received = [];
+    const sock = createConnection({ host: "127.0.0.1", port: wsPort });
+    let rx = Buffer.alloc(0);
+    let upgraded = false;
+
+    await new Promise((resolve, reject) => {
+      sock.on("error", reject);
+      sock.on("connect", () => {
+        const key = Buffer.from("clouddive-stream-key1").toString("base64");
+        sock.write(
+          `GET /viewer/stream?codec=h264 HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${wsPort}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      sock.on("data", (chunk) => {
+        rx = Buffer.concat([rx, chunk]);
+        if (!upgraded) {
+          const idx = rx.indexOf("\r\n\r\n");
+          if (idx < 0) return;
+          const hdr = rx.subarray(0, idx).toString("ascii");
+          assert.ok(hdr.includes("101 Switching Protocols"), `Unexpected WS response: ${hdr}`);
+          rx = rx.subarray(idx + 4);
+          upgraded = true;
+          resolve();
+        }
+        const { frames, remaining } = decodeWsFrames(rx);
+        rx = remaining;
+        for (const f of frames) received.push(f);
+      });
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const hello = JSON.parse(received.find((f) => f.opcode === 0x01).payload.toString("utf8"));
+    assert.equal(hello.type, "hello");
+    assert.equal(hello.codec, "h264");
+
+    // Emit H.264 keyframe + delta + wait for 400ms crisp still JPEG
+    emitH264(Buffer.concat([AUD, SPS_IDR]));
+    emitH264(Buffer.concat([AUD, DELTA]));
+
+    // Send RTT ping masked from client
+    const pingText = Buffer.from(JSON.stringify({ type: "ping", ts: 12345 }));
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const maskedPing = Buffer.alloc(pingText.length);
+    for (let i = 0; i < pingText.length; i++) maskedPing[i] = pingText[i] ^ mask[i & 3];
+    sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | pingText.length]), mask, maskedPing]));
+
+    await new Promise((r) => setTimeout(r, 550));
+
+    const binTypes = received.filter((f) => f.opcode === 0x02).map((f) => f.payload[0]);
+    assert.ok(binTypes.includes(FRAME_H264_KEY), `Missing H.264 keyframe: ${binTypes}`);
+    assert.ok(binTypes.includes(FRAME_H264_DELTA), `Missing H.264 delta: ${binTypes}`);
+    assert.ok(binTypes.includes(FRAME_STILL_JPEG), `Missing settled Crisp Still JPEG: ${binTypes}`);
+
+    const pongMsg = received
+      .filter((f) => f.opcode === 0x01)
+      .map((f) => JSON.parse(f.payload.toString("utf8")))
+      .find((m) => m.type === "pong");
+    assert.equal(pongMsg?.ts, 12345);
+
+    // Switch live mode to jpeg
+    const modeText = Buffer.from(JSON.stringify({ type: "mode", codec: "jpeg" }));
+    const maskedMode = Buffer.alloc(modeText.length);
+    for (let i = 0; i < modeText.length; i++) maskedMode[i] = modeText[i] ^ mask[i & 3];
+    sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | modeText.length]), mask, maskedMode]));
+    await new Promise((r) => setTimeout(r, 80));
+    emitJpeg(fakeJpg1);
+    await new Promise((r) => setTimeout(r, 80));
+    const binTypesAfter = received.filter((f) => f.opcode === 0x02).map((f) => f.payload[0]);
+    assert.ok(binTypesAfter.includes(FRAME_MOTION_JPEG), "Missing MJPEG fallback frame after mode switch");
+
+    sock.destroy();
+  } finally {
+    hub.shutdown();
+    wsSrv.close();
+  }
+
+  // 4. Verify automatic degradation when libx264 is unavailable (hasH264=false -> resolves jpeg)
+  const degHub = createStreamHub({
+    capabilitiesOverride: { hasFfmpeg: true, hasH264: false },
+    customProducerFactory: { startJpeg: () => ({ kill() {} }) },
+  });
+  assert.equal(degHub.stats().capabilities.hasH264, false);
+  degHub.shutdown();
+
+  // 5. Verify HD / SD ffmpeg quality arguments and 4:4:4 Crisp Still JPEG encoding arguments
+  assert.equal(normalizeQuality("hd"), "hd");
+  assert.equal(normalizeQuality("SD"), "sd");
+  assert.equal(normalizeQuality("unknown"), "hd");
+  assert.equal(STILL_SETTLE_MS, 350);
+
+  const h264Hd = buildH264Args(":99", 1280, 800, "hd");
+  assert.ok(h264Hd.includes("4000k") && h264Hd.includes("5500k") && h264Hd.includes("2500k"), `Unexpected H.264 HD args: ${h264Hd.join(" ")}`);
+  const h264Sd = buildH264Args(":99", 1280, 800, "sd");
+  assert.ok(h264Sd.includes("2000k"), `Unexpected H.264 SD args: ${h264Sd.join(" ")}`);
+
+  const jpegHd = buildJpegArgs(":99", 1280, 800, "hd");
+  assert.equal(jpegHd[jpegHd.indexOf("-q:v") + 1], "2", `MJPEG HD must use -q:v 2: ${jpegHd.join(" ")}`);
+  const jpegSd = buildJpegArgs(":99", 1280, 800, "sd");
+  assert.equal(jpegSd[jpegSd.indexOf("-q:v") + 1], "5", `MJPEG SD must use -q:v 5: ${jpegSd.join(" ")}`);
+
+  const stillArgs = buildStillArgs(":99", 1280, 800);
+  assert.equal(stillArgs[stillArgs.indexOf("-pix_fmt") + 1], "yuvj444p", "Crisp Still must use 4:4:4 yuvj444p");
+  assert.equal(stillArgs[stillArgs.indexOf("-q:v") + 1], "1", "Crisp Still must use -q:v 1");
+
+  // 6. Verify MJPEG client receives BOTH MJPEG (0x04) AND 4:4:4 Crisp Still (0x03) after settle,
+  //    supports dynamic quality=sd switching, and supports on-demand {"type":"still"} in MJPEG mode
+  let emitJpeg2 = null;
+  const startedJpegQualities = [];
+  let stillCaptureCount = 0;
+  const fakeStill444 = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(210, 0xdd), Buffer.from([0xff, 0xd9])]);
+  const hub2 = createStreamHub({
+    capabilitiesOverride: { hasFfmpeg: true, hasH264: true },
+    customProducerFactory: {
+      startH264: () => ({ kill() {} }),
+      startJpeg: ({ onFrame, quality }) => {
+        startedJpegQualities.push(quality);
+        emitJpeg2 = onFrame;
+        return { kill() {} };
+      },
+      captureStill: async () => {
+        stillCaptureCount += 1;
+        return fakeStill444;
+      },
+    },
+  });
+  const wsSrv2 = createServer();
+  wsSrv2.on("upgrade", (req, sock, head) => void hub2.handleUpgrade(req, sock, head));
+  await new Promise((r) => wsSrv2.listen(0, "127.0.0.1", r));
+  const wsPort2 = wsSrv2.address().port;
+
+  function sendMaskedJson(sock, obj) {
+    const payload = Buffer.from(JSON.stringify(obj));
+    const mask = Buffer.from([9, 8, 7, 6]);
+    const masked = Buffer.alloc(payload.length);
+    for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+    sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+  }
+
+  try {
+    const rxFrames = [];
+    const sock2 = createConnection({ host: "127.0.0.1", port: wsPort2 });
+    let rx2 = Buffer.alloc(0);
+    let up2 = false;
+
+    await new Promise((resolve, reject) => {
+      sock2.on("error", reject);
+      sock2.on("connect", () => {
+        const key = Buffer.from("clouddive-jpeg-hd-key").toString("base64");
+        sock2.write(
+          `GET /viewer/stream?codec=jpeg&quality=hd HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${wsPort2}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      sock2.on("data", (chunk) => {
+        rx2 = Buffer.concat([rx2, chunk]);
+        if (!up2) {
+          const idx = rx2.indexOf("\r\n\r\n");
+          if (idx < 0) return;
+          rx2 = rx2.subarray(idx + 4);
+          up2 = true;
+          resolve();
+        }
+        const { frames, remaining } = decodeWsFrames(rx2);
+        rx2 = remaining;
+        for (const f of frames) rxFrames.push(f);
+      });
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const helloJpeg = JSON.parse(rxFrames.find((f) => f.opcode === 0x01).payload.toString("utf8"));
+    assert.equal(helloJpeg.codec, "jpeg");
+    assert.equal(helloJpeg.quality, "hd");
+    assert.deepEqual(startedJpegQualities, ["hd"]);
+
+    // Emit two distinct MJPEG frames to trigger motion + 350ms settle -> must deliver 0x03 Crisp Still!
+    emitJpeg2(fakeJpg1);
+    emitJpeg2(fakeJpg2);
+    await new Promise((r) => setTimeout(r, 520));
+
+    const jpegTypes = rxFrames.filter((f) => f.opcode === 0x02).map((f) => f.payload[0]);
+    assert.ok(jpegTypes.includes(FRAME_MOTION_JPEG), `MJPEG client missing 0x04 frame: ${jpegTypes}`);
+    assert.ok(jpegTypes.includes(FRAME_STILL_JPEG), `MJPEG client missing settled 4:4:4 0x03 still: ${jpegTypes}`);
+    const stillsBeforeDemand = jpegTypes.filter((t) => t === FRAME_STILL_JPEG).length;
+
+    // Switch quality dynamically to SD -> producer restarts with "sd" and updated hello sent
+    sendMaskedJson(sock2, { type: "quality", quality: "sd" });
+    await new Promise((r) => setTimeout(r, 120));
+    const hellos = rxFrames
+      .filter((f) => f.opcode === 0x01)
+      .map((f) => JSON.parse(f.payload.toString("utf8")))
+      .filter((m) => m.type === "hello");
+    assert.equal(hellos[hellos.length - 1]?.quality, "sd", `Expected updated hello quality='sd', got ${JSON.stringify(hellos)}`);
+    assert.deepEqual(startedJpegQualities, ["hd", "sd"]);
+
+    // On-demand {"type":"still"} in MJPEG mode must immediately deliver another 0x03 frame
+    sendMaskedJson(sock2, { type: "still" });
+    await new Promise((r) => setTimeout(r, 120));
+    const stillsAfterDemand = rxFrames
+      .filter((f) => f.opcode === 0x02 && f.payload[0] === FRAME_STILL_JPEG)
+      .length;
+    assert.ok(
+      stillsAfterDemand > stillsBeforeDemand,
+      `On-demand still in MJPEG mode did not arrive (${stillsBeforeDemand} -> ${stillsAfterDemand})`,
+    );
+    assert.ok(stillCaptureCount >= 2);
+    sock2.destroy();
+  } finally {
+    hub2.shutdown();
+    wsSrv2.close();
+  }
+
+  // 7. Mobile 90-deg clockwise Landscape Fill coordinate & scroll inverse-mapping tests
+  //    Portrait phone 390x844: normal area vs rotated area + exact round-trip (<= 1px) across
+  //    4 corners + center + interior points at both zoom=1 and zoom=2 with pan.
+  const normalPortrait = computeViewportLayout({ vw: 390, vh: 844, rotated: false, zoom: 1 });
+  const rotPortrait1x = computeViewportLayout({ vw: 390, vh: 844, rotated: true, zoom: 1 });
+  const areaNormal = normalPortrait.screenW * normalPortrait.screenH;
+  const areaRotated = rotPortrait1x.screenW * rotPortrait1x.screenH;
+  assert.ok(
+    areaRotated / areaNormal > 2.5,
+    `90deg Landscape Fill should enlarge area >2.5x on 390x844 (got ${(areaRotated / areaNormal).toFixed(2)}x)`,
+  );
+  assert.ok(rotPortrait1x.cssTransform.includes("rotate(90deg)"));
+
+  const testPoints = [
+    [0, 0],
+    [DEFAULT_DESK_W - 1, 0],
+    [DEFAULT_DESK_W - 1, DEFAULT_DESK_H - 1],
+    [0, DEFAULT_DESK_H - 1],
+    [DEFAULT_DESK_W / 2, DEFAULT_DESK_H / 2],
+    [315, 520],
+    [980, 145],
+  ];
+
+  const layoutsToVerify = [
+    normalPortrait,
+    rotPortrait1x,
+    computeViewportLayout({ vw: 390, vh: 844, rotated: true, zoom: 2, panX: 45, panY: -70 }),
+    computeViewportLayout({ vw: 390, vh: 844, rotated: false, zoom: 2, panX: -50, panY: 30 }),
+  ];
+
+  for (const lay of layoutsToVerify) {
+    for (const [u, v] of testPoints) {
+      const client = mapDesktopToClient(u, v, lay);
+      const back = mapClientToDesktop(client.x, client.y, lay);
+      assert.ok(back !== null, `Mapped point (${u},${v}) fell outside rect in rotated=${lay.rotated} zoom=${lay.zoom}`);
+      assert.ok(
+        Math.abs(back.x - u) <= 1 && Math.abs(back.y - v) <= 1,
+        `Round-trip error > 1px for (${u},${v}) -> (${back.x},${back.y}) in rotated=${lay.rotated} zoom=${lay.zoom}`,
+      );
+    }
+  }
+
+  // Verify exact 90deg clockwise screen orientation of the 4 desktop corners on 390x844:
+  // Desktop top-left (0,0) -> screen top-right; Desktop top-right (1279,0) -> screen bottom-right;
+  // Desktop bottom-right (1279,799) -> screen bottom-left; Desktop bottom-left (0,799) -> screen top-left.
+  const pTL = mapDesktopToClient(0, 0, rotPortrait1x);
+  const pTR = mapDesktopToClient(DEFAULT_DESK_W - 1, 0, rotPortrait1x);
+  const pBR = mapDesktopToClient(DEFAULT_DESK_W - 1, DEFAULT_DESK_H - 1, rotPortrait1x);
+  const pBL = mapDesktopToClient(0, DEFAULT_DESK_H - 1, rotPortrait1x);
+  assert.ok(pTL.x > pBL.x && pTL.y < pTR.y, "90deg CW corner orientation mismatch (TL vs BL/TR)");
+  assert.ok(pTR.x > pBR.x && pBR.y > pBL.y, "90deg CW corner orientation mismatch (TR vs BR/BL)");
+
+  // Out-of-bounds tap on black bars returns null
+  assert.equal(mapClientToDesktop(195, 5, normalPortrait), null);
+
+  // Scroll vector mapping:
+  // Normal: dragging finger up (dsy = -50) scrolls page down (dy = +100)
+  assert.deepEqual(mapTouchDragToDesktopScroll(0, -50, { rotated: false, multiplier: 2 }), { dx: 0, dy: 100 });
+  assert.deepEqual(mapTouchDragToDesktopScroll(-30, 0, { rotated: false, multiplier: 2 }), { dx: 60, dy: 0 });
+  // 90deg CW rotated: visual UP is screen +x, so dragging finger +x (dsx=+50) scrolls page down (dy=+100);
+  // visual LEFT is screen -y, so dragging finger -y (dsy=-50) scrolls page right (dx=+100).
+  assert.deepEqual(mapTouchDragToDesktopScroll(50, 0, { rotated: true, multiplier: 2 }), { dx: 0, dy: 100 });
+  assert.deepEqual(mapTouchDragToDesktopScroll(0, -50, { rotated: true, multiplier: 2 }), { dx: 100, dy: 0 });
+  assert.deepEqual(mapWheelToDesktopScroll(0, 120, { rotated: false }), { dx: 0, dy: 120 });
+  assert.deepEqual(mapWheelToDesktopScroll(-120, 0, { rotated: true }), { dx: 0, dy: 120 });
+  // 8. iPhone safe-area-inset aware 90deg Landscape Fill & hardware-landscape coordinate tests:
+  //    Ensure ZERO clipping inside safe bounds and <= 1px inverse coordinate error across corners & center.
+  const safeCases = [
+    // iPhone 15 Pro portrait with Dynamic Island (59px top) + Home Indicator (34px bottom)
+    { vw: 393, vh: 852, rotated: true, zoom: 1, safeInsets: { top: 59, bottom: 34, left: 0, right: 0 } },
+    // Tighter iPhone Safari portrait with visible toolbars + safe insets (height=664)
+    { vw: 390, vh: 664, rotated: true, zoom: 1, safeInsets: { top: 47, bottom: 34, left: 0, right: 0 } },
+    // iPhone 15 Pro portrait 90deg Landscape Fill at 2x zoom + pan
+    { vw: 393, vh: 852, rotated: true, zoom: 2, panX: 35, panY: -55, safeInsets: { top: 59, bottom: 34, left: 0, right: 0 } },
+    // Hardware-landscape iPhone with side notch insets (47px left/right) + bottom home bar (21px)
+    { vw: 844, vh: 390, rotated: false, zoom: 1, safeInsets: { top: 0, bottom: 21, left: 47, right: 47 } },
+  ];
+  for (const sc of safeCases) {
+    const lay = computeViewportLayout(sc);
+    if (sc.zoom === 1) {
+      assert.ok(lay.rect.top >= sc.safeInsets.top - 0.5, `Top clipped into safe-area: rect.top=${lay.rect.top} < ${sc.safeInsets.top}`);
+      assert.ok(lay.rect.bottom <= sc.vh - sc.safeInsets.bottom + 0.5, `Bottom clipped into safe-area: rect.bottom=${lay.rect.bottom} > ${sc.vh - sc.safeInsets.bottom}`);
+      assert.ok(lay.rect.left >= sc.safeInsets.left - 0.5, `Left clipped into safe-area: rect.left=${lay.rect.left} < ${sc.safeInsets.left}`);
+      assert.ok(lay.rect.right <= sc.vw - sc.safeInsets.right + 0.5, `Right clipped into safe-area: rect.right=${lay.rect.right} > ${sc.vw - sc.safeInsets.right}`);
+    }
+    for (const [u, v] of testPoints) {
+      const client = mapDesktopToClient(u, v, lay);
+      const back = mapClientToDesktop(client.x, client.y, lay);
+      assert.ok(back !== null, `Safe-area mapped point (${u},${v}) fell outside rect`);
+      assert.ok(
+        Math.abs(back.x - u) <= 1 && Math.abs(back.y - v) <= 1,
+        `Safe-area round-trip error > 1px for (${u},${v}) -> (${back.x},${back.y})`,
+      );
+    }
+  }
+}
+// ---------------------------------------------------------------------------
+const stateDir = mkdtempSync(join(tmpdir(), "clouddive-v2-state-"));
+const runDir = mkdtempSync(join(tmpdir(), "clouddive-v2-run-"));
+const workDir = mkdtempSync(join(tmpdir(), "clouddive-v2-work-"));
+const fakeRuntimeDir = mkdtempSync(join(tmpdir(), "clouddive-v2-rt-"));
+writeFileSync(
+  join(fakeRuntimeDir, "state.py"),
+  `#!/usr/bin/env python3
+import json, sys, time
+time.sleep(0.18)
+reason = "api"
+if "--reason" in sys.argv:
+    reason = sys.argv[sys.argv.index("--reason") + 1]
+print(json.dumps({"ok": True, "reason": reason, "archive": f"state-{reason}.tar.zst.enc", "bytes": 1234}))
+`,
+);
+
+// Lightweight stub executable for CLOUDDIVE_XDOTOOL_BIN so server.mjs exercises real x11-input.mjs on macOS/Linux.
+const xdotoolLogFile = join(fakeRuntimeDir, "xdotool-calls.log");
+const fakeXdotool = join(fakeRuntimeDir, "fake-xdotool.sh");
+writeFileSync(
+  fakeXdotool,
+  `#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "${xdotoolLogFile}"
+exit 0
+`,
+);
+chmodSync(fakeXdotool, 0o755);
+
+const probe = createServer();
+await new Promise((r) => probe.listen(0, "127.0.0.1", r));
+const gwPort = probe.address().port;
+await new Promise((r) => probe.close(r));
+
+writeFileSync(join(stateDir, "ready"), "");
+writeFileSync(join(stateDir, "saved-clean"), JSON.stringify({ savedAt: "boot-clean" }));
+
+const apiToken = "v2-test-api-token-0123456789abcdef";
+const child = spawn(process.execPath, [SERVER_SCRIPT], {
+  env: {
+    ...process.env,
+    CLOUDDIVE_HOST: "127.0.0.1",
+    CLOUDDIVE_PORT: String(gwPort),
+    CLOUDDIVE_STATE_DIR: stateDir,
+    CLOUDDIVE_RUN_DIR: runDir,
+    CLOUDDIVE_STATE_SCRIPT: join(fakeRuntimeDir, "state.py"),
+    CLOUDDIVE_XDOTOOL_BIN: fakeXdotool,
+    CLOUDDIVE_CWD: workDir,
+    CLOUDDIVE_API_TOKEN: apiToken,
+    CLOUDDIVE_ARCHIVE_KEY: "v2-test-archive-key-0123456789abcdef",
+    CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+  },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+
+const auth = { authorization: `Bearer ${apiToken}`, "content-type": "application/json" };
+
+async function waitHealthy() {
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${gwPort}/health`);
+      if (r.status === 200) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error("v2 server did not start");
+}
+
+try {
+  await waitHealthy();
+
+  // 1. Unauthenticated /overlay, /desktop, /viewer/events must return 401
+  assert.equal((await fetch(`http://127.0.0.1:${gwPort}/overlay`)).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${gwPort}/viewer/events`)).status, 401);
+  assert.equal(
+    (await fetch(`http://127.0.0.1:${gwPort}/desktop`, { method: "POST", body: "{}" })).status,
+    401,
+  );
+
+  // 2. Connect SSE /viewer/events and verify real-time overlay push + TTL expiry
+  const sseAbort = new AbortController();
+  const sseResp = await fetch(`http://127.0.0.1:${gwPort}/viewer/events`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+    signal: sseAbort.signal,
+  });
+  assert.equal(sseResp.status, 200);
+  const sseEvents = [];
+  const sseReader = sseResp.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuf = "";
+  const pumpSse = (async () => {
+    try {
+      while (true) {
+        const { done, value } = await sseReader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true });
+        let sep;
+        while ((sep = sseBuf.indexOf("\n\n")) >= 0) {
+          const block = sseBuf.slice(0, sep);
+          sseBuf = sseBuf.slice(sep + 2);
+          const evLine = block.split("\n").find((l) => l.startsWith("event: "));
+          const dtLine = block.split("\n").find((l) => l.startsWith("data: "));
+          if (evLine && dtLine) {
+            sseEvents.push({ event: evLine.slice(7), data: JSON.parse(dtLine.slice(6)) });
+          }
+        }
+      }
+    } catch {}
+  })();
+
+  await new Promise((r) => setTimeout(r, 120));
+  assert.ok(sseEvents.some((e) => e.event === "control"), "SSE missing initial control event");
+  assert.ok(sseEvents.some((e) => e.event === "overlay_sync"), "SSE missing initial overlay_sync");
+  assert.ok(
+    sseEvents.some((e) => e.event === "lifecycle" && e.data.phase === "running"),
+    "SSE missing initial lifecycle running event",
+  );
+  const initViewerState = await fetch(`http://127.0.0.1:${gwPort}/viewer/state`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(initViewerState.lifecycle, "running");
+
+  // Push box + short-TTL callout
+  const ovRes = await fetch(`http://127.0.0.1:${gwPort}/overlay`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      items: [
+        { id: "test-box", type: "box", x: 100, y: 120, width: 220, height: 60, label: "Sign in", ttlMs: 350 },
+        { type: "callout", text: "Step 1", step: 1, totalSteps: 2, ttlMs: 5000 },
+      ],
+    }),
+  }).then((r) => r.json());
+  assert.equal(ovRes.ok, true);
+  assert.equal(ovRes.count, 2);
+
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(
+    sseEvents.some((e) => e.event === "overlay_sync" && e.data.items.some((it) => it.id === "test-box")),
+    "SSE did not broadcast test-box overlay",
+  );
+
+  // Wait for 350ms TTL to expire test-box automatically
+  await new Promise((r) => setTimeout(r, 650));
+  const afterExp = await fetch(`http://127.0.0.1:${gwPort}/overlay`, { headers: auth }).then((r) => r.json());
+  assert.equal(afterExp.items.some((it) => it.id === "test-box"), false, "Short-TTL box should have expired");
+  assert.equal(afterExp.items.some((it) => it.type === "callout"), true, "Longer-TTL callout should remain");
+
+  // 3. POST /desktop click auto-emits AI virtual cursor + click ripple overlay and runs native Node x11-input.mjs
+  const deskRes = await fetch(`http://127.0.0.1:${gwPort}/desktop`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ args: { action: "click", x: 420, y: 310, intent: "Click Submit" } }),
+  });
+  assert.equal(deskRes.status, 200);
+  const xdotoolLines1 = readFileSync(xdotoolLogFile, "utf8").trim().split("\n");
+  assert.equal(xdotoolLines1.length, 1);
+  assert.ok(xdotoolLines1[0].includes("420 310 click 1"), `Unexpected xdotool args: ${xdotoolLines1[0]}`);
+
+  await new Promise((r) => setTimeout(r, 100));
+  const ovAfterClick = await fetch(`http://127.0.0.1:${gwPort}/overlay`, { headers: auth }).then((r) => r.json());
+  const aiCursor = ovAfterClick.items.find((it) => it.type === "cursor");
+  assert.ok(aiCursor && aiCursor.x === 420 && aiCursor.y === 310 && aiCursor.click === true, "Desktop click should auto-broadcast cursor ripple");
+
+  // 4. Switch to human control -> POST /desktop MUST immediately return HTTP 409 handoff!
+  await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ control: "user" }),
+  });
+  const blockedRes = await fetch(`http://127.0.0.1:${gwPort}/desktop`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ args: { action: "click", x: 100, y: 100 } }),
+  });
+  assert.equal(blockedRes.status, 409);
+  const blockedBody = await blockedRes.json();
+  assert.equal(blockedBody.handoff, true);
+  const xdotoolLines2 = readFileSync(xdotoolLogFile, "utf8").trim().split("\n");
+  assert.equal(xdotoolLines2.length, 1, "Blocked desktop action must not invoke xdotool");
+
+  // 5. DELETE /overlay clears all annotations
+  const clr = await fetch(`http://127.0.0.1:${gwPort}/overlay`, { method: "DELETE", headers: auth }).then((r) => r.json());
+  assert.equal(clr.count, 0);
+
+  // 5b. GET /control/wait immediately broadcasts SSE waitingCount=1 on register and waitingCount=0 on abort/cleanup
+  const ctrlEventsBeforeWait = sseEvents.filter((e) => e.event === "control").length;
+  const waitAc = new AbortController();
+  const pendingWait = fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=15000`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+    signal: waitAc.signal,
+  }).catch(() => null);
+  await new Promise((r) => setTimeout(r, 120));
+  const ctrlWhileWaiting = sseEvents.filter((e) => e.event === "control").slice(ctrlEventsBeforeWait);
+  assert.ok(
+    ctrlWhileWaiting.some((e) => e.data.waitingCount === 1 && e.data.userControl === true),
+    `Expected immediate SSE control event with waitingCount=1, got ${JSON.stringify(ctrlWhileWaiting)}`,
+  );
+  waitAc.abort();
+  await pendingWait;
+  await new Promise((r) => setTimeout(r, 120));
+  const ctrlAfterAbort = sseEvents.filter((e) => e.event === "control").slice(ctrlEventsBeforeWait);
+  assert.equal(
+    ctrlAfterAbort[ctrlAfterAbort.length - 1]?.data?.waitingCount,
+    0,
+    `Expected SSE control event with waitingCount=0 after waiter disconnect, got ${JSON.stringify(ctrlAfterAbort)}`,
+  );
+
+  // 6. POST /save lifecycle broadcasts:
+  //    (a) normal save (willShutdown: false) -> saving -> running
+  const lcBeforeManual = sseEvents.filter((e) => e.event === "lifecycle").length;
+  const manualSavePromise = fetch(`http://127.0.0.1:${gwPort}/save`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ reason: "manual", restartChrome: true, willShutdown: false }),
+  }).then((r) => r.json());
+  await new Promise((r) => setTimeout(r, 80));
+  const midManualState = await fetch(`http://127.0.0.1:${gwPort}/viewer/state`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(midManualState.lifecycle, "saving", "Expected /viewer/state lifecycle='saving' mid-save");
+  assert.equal(midManualState.lifecycleDetail.willShutdown, false);
+  const manualSaveRes = await manualSavePromise;
+  assert.equal(manualSaveRes.ok, true);
+  await new Promise((r) => setTimeout(r, 80));
+  const postManualState = await fetch(`http://127.0.0.1:${gwPort}/viewer/state`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(postManualState.lifecycle, "running", "Expected /viewer/state lifecycle='running' after non-shutdown save");
+  const manualLcEvents = sseEvents.filter((e) => e.event === "lifecycle").slice(lcBeforeManual);
+  assert.equal(manualLcEvents.length, 2, `Expected [saving, running], got ${JSON.stringify(manualLcEvents)}`);
+  assert.equal(manualLcEvents[0].data.phase, "saving");
+  assert.equal(manualLcEvents[0].data.willShutdown, false);
+  assert.equal(manualLcEvents[1].data.phase, "running");
+
+  //    (b) shutdown save (willShutdown: true) -> saving (willShutdown: true) -> shutting_down
+  const lcBeforeDown = sseEvents.filter((e) => e.event === "lifecycle").length;
+  const downSavePromise = fetch(`http://127.0.0.1:${gwPort}/save`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ reason: "down", restartChrome: false, willShutdown: true }),
+  }).then((r) => r.json());
+  await new Promise((r) => setTimeout(r, 80));
+  const midDownState = await fetch(`http://127.0.0.1:${gwPort}/viewer/state`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(midDownState.lifecycle, "saving");
+  assert.equal(midDownState.lifecycleDetail.willShutdown, true);
+  const downSaveRes = await downSavePromise;
+  assert.equal(downSaveRes.ok, true);
+  await new Promise((r) => setTimeout(r, 80));
+  const postDownState = await fetch(`http://127.0.0.1:${gwPort}/viewer/state`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(postDownState.lifecycle, "shutting_down");
+  assert.equal(postDownState.lifecycleDetail.archive, "state-down.tar.zst.enc");
+  const downLcEvents = sseEvents.filter((e) => e.event === "lifecycle").slice(lcBeforeDown);
+  assert.equal(downLcEvents.length, 2, `Expected [saving, shutting_down], got ${JSON.stringify(downLcEvents)}`);
+  assert.equal(downLcEvents[0].data.phase, "saving");
+  assert.equal(downLcEvents[0].data.willShutdown, true);
+  assert.equal(downLcEvents[1].data.phase, "shutting_down");
+  assert.equal(downLcEvents[1].data.archive, "state-down.tar.zst.enc");
+
+  // 7. Static & structural guard audit of runtime/viewer.html (freeze last frame, offline card, mobile clarity/fullscreen/landscape/shortcuts)
+  const viewerHtml = readFileSync(join(ROOT, "runtime", "viewer.html"), "utf8");
+  assert.ok(viewerHtml.includes('es.addEventListener("lifecycle"'), "viewer.html must listen to SSE lifecycle");
+  assert.ok(viewerHtml.includes('report("lifecycle"'), "viewer.html must forward lifecycle via postMessage bridge");
+  assert.ok(viewerHtml.includes("Cloud Desktop Powered Off"), "viewer.html missing Powered Off frosted card");
+  assert.ok(viewerHtml.includes("Cloud Desktop Offline"), "viewer.html missing Offline frosted card");
+  assert.ok(viewerHtml.includes("Offline · Saved"), "viewer.html missing Offline · Saved HUD state");
+  assert.ok(viewerHtml.includes("Retry Connection"), "viewer.html missing Retry Connection button");
+  assert.ok(viewerHtml.includes("handoffBar"), "viewer.html missing floating handoffBar");
+  assert.ok(viewerHtml.includes("handoffReturnBtn"), "viewer.html missing clickable handoffReturnBtn");
+  assert.ok(viewerHtml.includes("✓ Done · Return to Agent"), "viewer.html missing prominent Done · Return to Agent copy");
+  assert.ok(viewerHtml.includes("waiting-pulse"), "viewer.html missing pulsing HUD button class");
+  assert.ok(viewerHtml.includes("positionHandoffBar"), "viewer.html missing visible-canvas positioning for handoffBar");
+  assert.ok(viewerHtml.includes("if (frameFrozen) return;"), "viewer.html must freeze canvas drawing when frameFrozen=true");
+  // Mobile viewport meta, pendingStill crisp frame queue, collapsible HUD, Landscape Fill, Fullscreen hiding, Toast bottom positioning & safe-area probe
+  assert.ok(viewerHtml.includes("viewport-fit=cover"), "viewer.html missing viewport-fit=cover");
+  assert.ok(viewerHtml.includes('name="apple-mobile-web-app-capable"'), "viewer.html missing apple-mobile-web-app-capable");
+  assert.ok(viewerHtml.includes('name="mobile-web-app-capable"'), "viewer.html missing mobile-web-app-capable");
+  assert.ok(viewerHtml.includes('name="theme-color"'), "viewer.html missing theme-color");
+  assert.ok(viewerHtml.includes("./viewer-math.mjs"), "viewer.html must import ./viewer-math.mjs");
+  assert.ok(viewerHtml.includes("pendingStill"), "viewer.html must queue pendingStill when stillImgBusy=true");
+  assert.ok(viewerHtml.includes("hudMenuBtn"), "viewer.html missing collapsible HUD menu button");
+  assert.ok(viewerHtml.includes("landscapeBtn"), "viewer.html missing Landscape Fill button");
+  assert.ok(viewerHtml.includes("fullscreenBtn"), "viewer.html missing Fullscreen button");
+  assert.ok(viewerHtml.includes("qualityBtn"), "viewer.html missing HD/SD quality button");
+  assert.ok(viewerHtml.includes("mobileDock") && viewerHtml.includes("mobileBar"), "viewer.html missing mobile shortcut bar");
+  assert.ok(viewerHtml.includes("imeComposer") && viewerHtml.includes("粘贴/输中文"), "viewer.html missing Chinese IME / paste composer");
+  assert.ok(viewerHtml.includes("toggleFullscreen") && viewerHtml.includes("setLandscapeFill") && viewerHtml.includes("toggleZoom2x"), "viewer.html missing mobile viewport helpers");
+  // iPhone Safari polish assertions:
+  // (a) Toast positioned at bottom safe-area with pointer-events: none (never top over HUD)
+  const toastCssBlock = viewerHtml.slice(viewerHtml.indexOf("#toast {"), viewerHtml.indexOf("#handoffBar {"));
+  assert.ok(toastCssBlock.includes("bottom: calc(18px + var(--cd-sab))"), "Toast must be anchored at bottom safe-area");
+  assert.equal(toastCssBlock.includes("top:"), false, "Toast must NOT use top positioning over HUD");
+  assert.ok(toastCssBlock.includes("pointer-events: none"), "Toast must have pointer-events: none");
+  assert.ok(viewerHtml.includes("function positionToast()"), "viewer.html must dynamically shift toast above mobileDock/handoffBar");
+  // (b) Hide ineffective fullscreen buttons when fullscreenEnabled is false (iOS Safari / WebView)
+  assert.ok(viewerHtml.includes("function supportsNativeFullscreen()"), "viewer.html missing supportsNativeFullscreen check");
+  assert.ok(viewerHtml.includes("doc.fullscreenEnabled || doc.webkitFullscreenEnabled"), "supportsNativeFullscreen must check fullscreenEnabled");
+  assert.ok(viewerHtml.includes('fullscreenBtn.style.display = nativeFs ? "" : "none"'), "Must hide HUD fullscreenBtn when native fullscreen unsupported");
+  assert.ok(viewerHtml.includes('barFullscreenBtn.style.display = nativeFs ? "" : "none"'), "Must hide mobile bar fullscreenBtn when native fullscreen unsupported");
+  // (c) Auto-collapse mobile HUD menu after toggling Landscape Fill, HD/SD quality, or stream Mode
+  assert.ok(viewerHtml.includes("function autoCollapseHudIfMobile()"), "viewer.html missing autoCollapseHudIfMobile()");
+  const setLandscapeBlock = viewerHtml.slice(viewerHtml.indexOf("function setLandscapeFill("), viewerHtml.indexOf("function toggleZoom2x("));
+  assert.ok(setLandscapeBlock.includes("autoCollapseHudIfMobile()"), "setLandscapeFill must auto-collapse mobile HUD");
+  const toggleQualityBlock = viewerHtml.slice(viewerHtml.indexOf("function toggleQuality("), viewerHtml.indexOf("function positionHandoffBar("));
+  assert.ok(toggleQualityBlock.includes("autoCollapseHudIfMobile()"), "toggleQuality must auto-collapse mobile HUD");
+  // (d) Safe-area probe & visualViewport integration
+  assert.ok(viewerHtml.includes('id="safeAreaProbe"'), "viewer.html missing #safeAreaProbe");
+  assert.ok(viewerHtml.includes("function readSafeAreaInsets()"), "viewer.html missing readSafeAreaInsets()");
+  assert.ok(viewerHtml.includes("window.visualViewport"), "viewer.html must integrate visualViewport");
+  // (e) Built-in multi-provider voice copilot UI & iOS Safari audio unlock hooks
+  assert.ok(viewerHtml.includes('id="voiceBtn"'), "viewer.html missing #voiceBtn");
+  assert.ok(viewerHtml.includes('id="barVoiceBtn"'), "viewer.html missing #barVoiceBtn");
+  assert.ok(viewerHtml.includes('id="voiceProviderSelect"'), "viewer.html missing #voiceProviderSelect");
+  assert.ok(viewerHtml.includes('id="voiceStrip"') && viewerHtml.includes('id="voiceStripProvider"'), "viewer.html missing collapsible #voiceStrip");
+  assert.ok(viewerHtml.includes("function unlockVoiceAudioSync()"), "viewer.html missing synchronous iOS Safari AudioContext unlock");
+  assert.ok(viewerHtml.includes("AudioWorkletProcessor") && viewerHtml.includes("createScriptProcessor"), "viewer.html must support AudioWorklet + ScriptProcessorNode fallback");
+  assert.ok(viewerHtml.includes('withTicket("./live/providers")'), "viewer.html must fetch ./live/providers");
+  assert.ok(viewerHtml.includes("./live?"), "viewer.html must connect WSS ./live");
+
+  // Verify gateway serves /viewer/viewer-math.mjs statically
+  const mathResp = await fetch(`http://127.0.0.1:${gwPort}/viewer/viewer-math.mjs`);
+  assert.equal(mathResp.status, 200, "Gateway must serve /viewer/viewer-math.mjs");
+  assert.ok((await mathResp.text()).includes("computeViewportLayout"));
+  // Ensure ws.onclose does NOT call startNoVnc() directly — must probe ./state via handleTransportDisconnect()
+  const onCloseBlock = viewerHtml.slice(viewerHtml.indexOf("ws.onclose = () => {"), viewerHtml.indexOf("ws.onerror = () => {"));
+  assert.ok(onCloseBlock.includes("handleTransportDisconnect"), "ws.onclose must delegate to handleTransportDisconnect");
+  assert.equal(onCloseBlock.includes("startNoVnc("), false, "ws.onclose must NOT blindly call startNoVnc()");
+  // Ensure startNoVnc() is guarded by lifecyclePhase === "running" and ./state probe
+  assert.ok(viewerHtml.includes('if (isLifecycleInactive() || lifecyclePhase !== "running") return;'));
+  assert.ok(viewerHtml.includes("class ViewerInputTransport"), "viewer.html must use clean-room ViewerInputTransport");
+  assert.ok(viewerHtml.includes('withTicket("./state")'), "viewer.html must probe ./state before noVNC fallback");
+
+  sseAbort.abort();
+  await pumpSse;
+  console.log("PASS test_skydive.mjs (H.264+MJPEG HD/SD + 4:4:4 StillJPEG, 90deg Landscape Fill math, Overlay SSE+TTL, /desktop 409, ViewerInputTransport, lifecycle SSE + mobile viewer guard)");
+} finally {
+  child.kill("SIGKILL");
+  rmSync(fakeRuntimeDir, { recursive: true, force: true });
+  rmSync(stateDir, { recursive: true, force: true });
+  rmSync(runDir, { recursive: true, force: true });
+  rmSync(workDir, { recursive: true, force: true });
+}

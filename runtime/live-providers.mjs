@@ -1,0 +1,1370 @@
+#!/usr/bin/env node
+// Shared multi-provider Realtime Voice + Vision protocol adapters & zero-dependency RFC 6455 WS client.
+// Supports 5 pure-WebSocket providers (zero heavy SDKs):
+//   1. gemini  - Google Gemini 4 Live (v1beta BidiGenerateContent, GEMINI_API_KEY)
+//   2. qwen    - Alibaba Cloud Bailian Qwen-Omni-Realtime (DASHSCOPE_API_KEY, China direct)
+//   3. glm     - Zhipu AI GLM-Realtime (ZHIPU_API_KEY, China direct)
+//   4. openai  - OpenAI Realtime GA/Beta API (OPENAI_API_KEY)
+//   5. custom  - Any OpenAI Realtime-compatible endpoint (CLOUDDIVE_LIVE_WS_URL + CLOUDDIVE_LIVE_API_KEY)
+
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import net from "node:net";
+import tls from "node:tls";
+import { decodeWsFrames } from "./stream.mjs";
+import { LLM_SECRET_CATEGORIES, isSensitiveEnvKey } from "./env-policy.mjs";
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+export const DEFAULT_LIVE_MODEL = "gemini-4-live";
+export const DEFAULT_LIVE_VOICE = "Aoede";
+export const DEFAULT_LIVE_LANGUAGE = "cmn-CN";
+export const GEMINI_LIVE_WS_BASE =
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+export const QWEN_REALTIME_WS_BASE = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
+export const GLM_REALTIME_WS_BASE = "wss://open.bigmodel.cn/api/paas/v4/realtime";
+export const OPENAI_REALTIME_WS_BASE = "wss://api.openai.com/v1/realtime";
+
+export const LIVE_SECRET_ENV_KEYS = Object.freeze([
+  ...new Set(Object.values(LLM_SECRET_CATEGORIES).flat()),
+]);
+
+export function isSecretEnvKey(key) {
+  return isSensitiveEnvKey(key);
+}
+
+// 100ms silent 16kHz Int16 mono PCM primer (3200 zero bytes -> base64) used when Qwen needs audio before first image frame.
+const SILENT_PCM16_100MS_B64 = Buffer.alloc(3200).toString("base64");
+
+export const COPILOT_FUNCTION_DECLARATIONS = [
+  {
+    name: "desktop",
+    description:
+      "Execute a full X11 cloud desktop GUI action on the 1280x800 screen: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay.",
+    behavior: "NON_BLOCKING",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: {
+          type: "STRING",
+          description:
+            "One of: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch",
+        },
+        x: { type: "INTEGER", description: "Screen X coordinate (0..1279)" },
+        y: { type: "INTEGER", description: "Screen Y coordinate (0..799)" },
+        from_x: { type: "INTEGER", description: "Drag start X" },
+        from_y: { type: "INTEGER", description: "Drag start Y" },
+        to_x: { type: "INTEGER", description: "Drag end X" },
+        to_y: { type: "INTEGER", description: "Drag end Y" },
+        value: { type: "STRING", description: "Text to type" },
+        keys: { type: "STRING", description: "Key or hotkey combination (e.g. Return, ctrl+l, alt+F4)" },
+        direction: { type: "STRING", description: "Scroll direction: up, down, left, right" },
+        amount: { type: "INTEGER", description: "Scroll wheel ticks" },
+        window: { type: "STRING", description: "Window title substring for focus" },
+        command: { type: "STRING", description: "Shell command for launch" },
+        grid: { type: "BOOLEAN", description: "Draw 100px coordinate grid on screenshot" },
+        intent: { type: "STRING", description: "Short human-readable description shown on Skydive overlay" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "browser",
+    description:
+      "Control the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, type, press, scroll, evaluate, back, forward, reload, tabs, switch_tab, close_tab). For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
+    behavior: "NON_BLOCKING",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "Browser action name" },
+        url: { type: "STRING", description: "URL to open" },
+        index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
+        ref: { type: "INTEGER", description: "Snapshot element ref number for click/type" },
+        selector: { type: "STRING", description: "CSS selector" },
+        text: { type: "STRING", description: "Visible text target (or URL/title substring for switch_tab)" },
+        value: { type: "STRING", description: "Text to type" },
+        key: { type: "STRING", description: "Key to press" },
+        script: { type: "STRING", description: "JavaScript snippet for evaluate" },
+        submit: { type: "BOOLEAN", description: "Press Enter after typing" },
+        intent: { type: "STRING", description: "Short description shown on Skydive overlay" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "exec",
+    description: "Run a bash command inside the CloudDive cloud Linux container.",
+    behavior: "NON_BLOCKING",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        command: { type: "STRING", description: "Bash command to run" },
+        cwd: { type: "STRING", description: "Working directory (default /workspace)" },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "overlay",
+    description:
+      "Draw live Skydive annotations on top of the user's cloud desktop stream: highlight box, AI cursor, arrow, callout banner, or clear.",
+    behavior: "NON_BLOCKING",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        type: { type: "STRING", description: "One of: box, cursor, arrow, callout, clear" },
+        x: { type: "INTEGER", description: "X coordinate (0..1279)" },
+        y: { type: "INTEGER", description: "Y coordinate (0..799)" },
+        width: { type: "INTEGER", description: "Box width" },
+        height: { type: "INTEGER", description: "Box height" },
+        fromX: { type: "INTEGER", description: "Arrow start X" },
+        fromY: { type: "INTEGER", description: "Arrow start Y" },
+        toX: { type: "INTEGER", description: "Arrow end X" },
+        toY: { type: "INTEGER", description: "Arrow end Y" },
+        label: { type: "STRING", description: "Label for box/cursor/arrow" },
+        text: { type: "STRING", description: "Callout message text" },
+        tone: { type: "STRING", description: "Callout tone: info, action, success, warning" },
+        ttlMs: { type: "INTEGER", description: "Auto-fade duration in ms" },
+      },
+      required: ["type"],
+    },
+  },
+  {
+    name: "control",
+    description:
+      "Inspect desktop human/agent control lock or hand control to the human user for login/QR/CAPTCHA.",
+    behavior: "NON_BLOCKING",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        action: { type: "STRING", description: "One of: status, user, agent" },
+      },
+      required: ["action"],
+    },
+  },
+];
+
+function lowerSchema(node) {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(lowerSchema);
+  const out = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" && typeof v === "string") out[k] = v.toLowerCase();
+    else out[k] = lowerSchema(v);
+  }
+  return out;
+}
+
+export function toOpenAiTools(decls = COPILOT_FUNCTION_DECLARATIONS) {
+  return decls.map((d) => ({
+    type: "function",
+    name: d.name,
+    description: d.description,
+    parameters: lowerSchema(d.parameters),
+  }));
+}
+
+export function toNestedFunctionTools(decls = COPILOT_FUNCTION_DECLARATIONS) {
+  return decls.map((d) => ({
+    type: "function",
+    function: {
+      name: d.name,
+      description: d.description,
+      parameters: lowerSchema(d.parameters),
+    },
+  }));
+}
+
+export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE) {
+  const lang = String(languageCode || "").trim();
+  const isChinese = !lang || /^(zh|cmn)/i.test(lang);
+  if (isChinese) {
+    return (
+      "你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 1280×800 的 Linux 云电脑。" +
+      "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。" +
+      "规则：1）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
+      "2）严禁在工具返回前或工具失败时声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false）或页面没有变化，立刻如实告知原因并重试。" +
+      "3）点击或高亮界面前可调用 overlay 标出目标；网页操作用 browser，跨桌面软件用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
+      "4）如果工具返回 handoff/409 表示用户已接管操作，立刻停止并礼貌等待用户点击 Return to Agent 交还控制权。"
+    );
+  }
+  return (
+    "You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a 1280x800 Linux cloud desktop alongside the user. " +
+    "Speak concisely and naturally in the user's language. Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen; if ok=false, report the error honestly and retry. " +
+    "For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. Before clicking or highlighting UI regions, use `overlay`. " +
+    "Use `browser` for web navigation, `desktop` for cross-app GUI actions, and `control(action='user')` when the user must sign in. " +
+    "If a tool returns handoff/409 because the user took control, immediately yield and wait politely until they return control."
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Backward-compatible Gemini helper exports & tool-to-gateway mapper
+// ---------------------------------------------------------------------------
+
+export function buildGeminiSetupMessage({
+  model = DEFAULT_LIVE_MODEL,
+  voice = DEFAULT_LIVE_VOICE,
+  languageCode = DEFAULT_LIVE_LANGUAGE,
+  systemInstruction,
+  tools = COPILOT_FUNCTION_DECLARATIONS,
+} = {}) {
+  const fullModel = model.startsWith("models/") ? model : `models/${model}`;
+  const lang = String(languageCode || "").trim();
+  const speechConfig = {
+    voiceConfig: {
+      prebuiltVoiceConfig: { voiceName: voice },
+    },
+  };
+  if (lang && lang.toLowerCase() !== "auto") {
+    speechConfig.languageCode = lang;
+  }
+  return {
+    setup: {
+      model: fullModel,
+      contextWindowCompression: {
+        slidingWindow: {},
+      },
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig,
+      },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      systemInstruction: {
+        parts: [{ text: systemInstruction || buildDefaultSystemInstruction(lang) }],
+      },
+      tools: [
+        {
+          functionDeclarations: tools,
+        },
+      ],
+    },
+  };
+}
+
+export function buildRealtimeAudioMessage(base64Pcm16k) {
+  return {
+    realtimeInput: {
+      audio: {
+        data: base64Pcm16k,
+        mimeType: "audio/pcm;rate=16000",
+      },
+    },
+  };
+}
+
+export function buildRealtimeVideoMessage(base64Jpeg) {
+  return {
+    realtimeInput: {
+      video: {
+        data: base64Jpeg,
+        mimeType: "image/jpeg",
+      },
+    },
+  };
+}
+
+export function buildRealtimeTextMessage(text) {
+  return {
+    realtimeInput: { text: String(text) },
+  };
+}
+
+export function buildToolResponseMessage(id, name, response, scheduling = "WHEN_IDLE") {
+  const item = {
+    id,
+    name,
+    response: typeof response === "object" && response !== null ? response : { result: response },
+  };
+  if (scheduling) {
+    item.scheduling = scheduling;
+  }
+  return {
+    toolResponse: {
+      functionResponses: [item],
+    },
+  };
+}
+
+export function mapCopilotToolToGatewayRequest(name, args = {}) {
+  const safeArgs = args && typeof args === "object" ? args : {};
+  if (name === "desktop") {
+    return { method: "POST", path: "/desktop", body: { args: safeArgs } };
+  }
+  if (name === "browser") {
+    const normalized = { ...safeArgs };
+    const act = String(normalized.action || "").toLowerCase();
+    if (act === "list" || act === "list_tabs" || act === "get_tabs") normalized.action = "tabs";
+    else if (act === "goto" || act === "navigate" || act === "visit") normalized.action = "open";
+    if ((normalized.action === "switch_tab" || normalized.action === "close_tab") && normalized.index === undefined) {
+      if (normalized.tab !== undefined) normalized.index = normalized.tab;
+      else if (normalized.ref !== undefined) normalized.index = normalized.ref;
+    }
+    return { method: "POST", path: "/browser", body: { args: normalized } };
+  }
+  if (name === "exec") {
+    return {
+      method: "POST",
+      path: "/exec",
+      body: {
+        command: String(safeArgs.command || ""),
+        cwd: safeArgs.cwd || "/workspace",
+        timeoutMs: 60_000,
+      },
+    };
+  }
+  if (name === "overlay") {
+    return { method: "POST", path: "/overlay", body: safeArgs };
+  }
+  if (name === "control") {
+    const act = String(safeArgs.action || "status").toLowerCase();
+    if (act === "user" || act === "agent") {
+      return { method: "POST", path: "/control", body: { control: act } };
+    }
+    return { method: "GET", path: "/status" };
+  }
+  throw new Error(`Unsupported copilot tool: ${name}`);
+}
+
+// ---------------------------------------------------------------------------
+// Shared OpenAI-like event parser (covers OpenAI GA/Beta, Qwen-Omni, GLM-Realtime, Custom)
+// ---------------------------------------------------------------------------
+
+function safeJsonParse(raw) {
+  if (typeof raw !== "string") return raw && typeof raw === "object" ? raw : {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return { raw };
+  }
+}
+
+function parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate = 24000, pendingCalls } = {}) {
+  const events = [];
+  if (!msg || typeof msg !== "object") return events;
+  const type = String(msg.type || "");
+
+  if (type === "session.created" || type === "session.updated") {
+    events.push({ type: "ready" });
+    return events;
+  }
+
+  if (type === "error") {
+    const errMsg = msg.error?.message || msg.message || JSON.stringify(msg.error || msg);
+    events.push({ type: "error", message: String(errMsg) });
+    return events;
+  }
+
+  if (type === "input_audio_buffer.speech_started") {
+    events.push({ type: "interrupted" });
+    return events;
+  }
+
+  // Audio chunks across OpenAI GA (`response.output_audio.delta`), Beta/Qwen/GLM (`response.audio.delta`, `audio.delta`)
+  if (
+    (type === "response.output_audio.delta" ||
+      type === "response.audio.delta" ||
+      type === "audio.delta") &&
+    typeof msg.delta === "string" &&
+    msg.delta.length > 0
+  ) {
+    events.push({ type: "audio", data: msg.delta, sampleRate: defaultOutputSampleRate });
+    return events;
+  }
+
+  // Output audio / text transcripts
+  if (
+    (type === "response.output_audio_transcript.delta" ||
+      type === "response.audio_transcript.delta" ||
+      type === "response.output_text.delta" ||
+      type === "response.text.delta") &&
+    typeof msg.delta === "string" &&
+    msg.delta.length > 0
+  ) {
+    events.push({ type: "transcript", role: "model", text: msg.delta });
+    return events;
+  }
+
+  // User input audio transcription
+  if (
+    type === "conversation.item.input_audio_transcription.completed" &&
+    typeof msg.transcript === "string" &&
+    msg.transcript.trim()
+  ) {
+    events.push({ type: "transcript", role: "user", text: msg.transcript.trim() });
+    return events;
+  }
+
+  // Track function call names when announced via `response.output_item.added`
+  if (type === "response.output_item.added" && msg.item?.type === "function_call" && pendingCalls) {
+    const cid = msg.item.call_id || msg.item.id;
+    if (cid && msg.item.name) pendingCalls.set(cid, msg.item.name);
+    return events;
+  }
+
+  // Standard Realtime function call completion (`response.function_call_arguments.done`)
+  if (type === "response.function_call_arguments.done") {
+    const cid = msg.call_id || msg.item_id || `call_${Date.now()}`;
+    const name = msg.name || pendingCalls?.get(cid) || "";
+    if (pendingCalls) pendingCalls.delete(cid);
+    if (name) {
+      events.push({
+        type: "tool_call",
+        id: cid,
+        name,
+        args: safeJsonParse(msg.arguments),
+      });
+    }
+    return events;
+  }
+
+  // GLM / alternative format where `response.output_item.done` or top-level `tool_calls` delivers calls
+  if (type === "response.output_item.done" && msg.item?.type === "function_call") {
+    const cid = msg.item.call_id || msg.item.id;
+    if (!pendingCalls || pendingCalls.has(cid)) {
+      if (pendingCalls) pendingCalls.delete(cid);
+      if (msg.item.name) {
+        events.push({
+          type: "tool_call",
+          id: cid || `call_${Date.now()}`,
+          name: msg.item.name,
+          args: safeJsonParse(msg.item.arguments),
+        });
+      }
+    }
+    return events;
+  }
+
+  if (Array.isArray(msg.tool_calls)) {
+    for (const tc of msg.tool_calls) {
+      const fn = tc.function || tc;
+      if (fn?.name) {
+        events.push({
+          type: "tool_call",
+          id: tc.id || tc.call_id || `call_${Date.now()}`,
+          name: fn.name,
+          args: safeJsonParse(fn.arguments),
+        });
+      }
+    }
+    return events;
+  }
+
+  if (type === "response.done" || type === "response.cancelled") {
+    events.push({ type: "turn_complete", interactionStatus: "IDLE" });
+    return events;
+  }
+
+  return events;
+}
+
+function appendModelQuery(baseUrl, model) {
+  if (!model) return baseUrl;
+  try {
+    const u = new URL(baseUrl);
+    if (!u.searchParams.has("model")) {
+      u.searchParams.set("model", model);
+    }
+    return u.toString();
+  } catch {
+    return baseUrl;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5 Provider Adapters: gemini, qwen, glm, openai, custom
+// ---------------------------------------------------------------------------
+
+let eventCounter = 0;
+const nextEventId = () => `cd_${Date.now()}_${++eventCounter}`;
+
+export const PROVIDER_ADAPTERS = {
+  gemini: {
+    id: "gemini",
+    label: "Gemini 4 Live",
+    regionHint: "Google",
+    envKeys: ["GEMINI_API_KEY"],
+    defaultModel: DEFAULT_LIVE_MODEL,
+    defaultVoice: DEFAULT_LIVE_VOICE,
+    voices: ["Aoede", "Kore", "Puck", "Charon", "Fenrir"],
+    inputSampleRate: 16000,
+    outputSampleRate: 24000,
+    buildConnection({ apiKey, wsUrl }) {
+      const base = wsUrl || GEMINI_LIVE_WS_BASE;
+      const sep = base.includes("?") ? "&" : "?";
+      return {
+        url: `${base}${sep}key=${encodeURIComponent(apiKey)}`,
+        headers: {},
+      };
+    },
+    buildSetupMessages({ model, voice, languageCode, systemInstruction, tools }) {
+      return [
+        buildGeminiSetupMessage({
+          model: model || DEFAULT_LIVE_MODEL,
+          voice: voice || DEFAULT_LIVE_VOICE,
+          languageCode: languageCode || DEFAULT_LIVE_LANGUAGE,
+          systemInstruction,
+          tools: tools || COPILOT_FUNCTION_DECLARATIONS,
+        }),
+      ];
+    },
+    buildAudioMessage(base64Pcm) {
+      return buildRealtimeAudioMessage(base64Pcm);
+    },
+    buildAudioEndMessage() {
+      return { realtimeInput: { audioStreamEnd: true } };
+    },
+    buildVideoMessages(base64Jpeg) {
+      return [buildRealtimeVideoMessage(base64Jpeg)];
+    },
+    buildTextMessages(text) {
+      return [buildRealtimeTextMessage(text)];
+    },
+    buildToolResponseMessages(callId, name, payload) {
+      return [buildToolResponseMessage(callId, name, payload, "WHEN_IDLE")];
+    },
+    buildCancelMessage() {
+      return null;
+    },
+    parseServerMessage(msg) {
+      const events = [];
+      if (!msg || typeof msg !== "object") return events;
+      if (msg.setupComplete) {
+        events.push({ type: "ready" });
+        return events;
+      }
+      if (msg.goAway) {
+        events.push({ type: "go_away", timeLeft: msg.goAway.timeLeft });
+      }
+      if (msg.error) {
+        events.push({ type: "error", message: msg.error.message || JSON.stringify(msg.error) });
+      }
+      const sc = msg.serverContent;
+      if (sc) {
+        if (sc.interrupted) events.push({ type: "interrupted" });
+        if (sc.inputTranscription?.text) {
+          events.push({ type: "transcript", role: "user", text: sc.inputTranscription.text });
+        }
+        if (sc.outputTranscription?.text) {
+          events.push({ type: "transcript", role: "model", text: sc.outputTranscription.text });
+        }
+        if (Array.isArray(sc.modelTurn?.parts)) {
+          for (const part of sc.modelTurn.parts) {
+            if (part.inlineData?.data) {
+              const rateMatch = /rate=(\d+)/i.exec(String(part.inlineData.mimeType || ""));
+              events.push({
+                type: "audio",
+                data: part.inlineData.data,
+                sampleRate: rateMatch ? Number(rateMatch[1]) : 24000,
+              });
+            }
+            if (part.text && !part.thought) {
+              events.push({ type: "transcript", role: "model", text: part.text });
+            }
+          }
+        }
+        if (sc.turnComplete || sc.interactionStatus) {
+          events.push({
+            type: "turn_complete",
+            turnComplete: Boolean(sc.turnComplete),
+            interactionStatus: sc.interactionStatus || null,
+          });
+        }
+      }
+      if (Array.isArray(msg.toolCall?.functionCalls)) {
+        for (const call of msg.toolCall.functionCalls) {
+          events.push({
+            type: "tool_call",
+            id: call.id,
+            name: call.name,
+            args: call.args || {},
+          });
+        }
+      }
+      return events;
+    },
+  },
+
+  qwen: {
+    id: "qwen",
+    label: "通义千问 Qwen-Omni（国内直连）",
+    regionHint: "国内直连",
+    envKeys: ["DASHSCOPE_API_KEY"],
+    defaultModel: "qwen3-omni-flash-realtime",
+    defaultVoice: "Cherry",
+    voices: ["Cherry", "Serena", "Ethan", "Chelsie"],
+    inputSampleRate: 16000,
+    outputSampleRate: 24000,
+    buildConnection({ apiKey, model, wsUrl }) {
+      const base = wsUrl || QWEN_REALTIME_WS_BASE;
+      return {
+        url: appendModelQuery(base, model || "qwen3-omni-flash-realtime"),
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+      };
+    },
+    buildSetupMessages({ voice, languageCode, systemInstruction, tools }) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "session.update",
+          session: {
+            modalities: ["text", "audio"],
+            instructions: systemInstruction || buildDefaultSystemInstruction(languageCode),
+            voice: voice || "Cherry",
+            input_audio_format: "pcm16",
+            output_audio_format: "pcm24",
+            turn_detection: {
+              type: "server_vad",
+              threshold: 0.5,
+              silence_duration_ms: 800,
+            },
+            tools: toOpenAiTools(tools || COPILOT_FUNCTION_DECLARATIONS),
+          },
+        },
+      ];
+    },
+    buildAudioMessage(base64Pcm) {
+      return {
+        event_id: nextEventId(),
+        type: "input_audio_buffer.append",
+        audio: base64Pcm,
+      };
+    },
+    buildAudioEndMessage() {
+      return {
+        event_id: nextEventId(),
+        type: "input_audio_buffer.commit",
+      };
+    },
+    buildVideoMessages(base64Jpeg, { hasSentAudio = false } = {}) {
+      // DashScope official requirement: at least one `input_audio_buffer.append` must precede `input_image_buffer.append`.
+      const out = [];
+      if (!hasSentAudio) {
+        out.push({
+          event_id: nextEventId(),
+          type: "input_audio_buffer.append",
+          audio: SILENT_PCM16_100MS_B64,
+        });
+      }
+      out.push({
+        event_id: nextEventId(),
+        type: "input_image_buffer.append",
+        image: base64Jpeg,
+      });
+      return out;
+    },
+    buildTextMessages(text) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: String(text) }],
+          },
+        },
+        { event_id: nextEventId(), type: "response.create" },
+      ];
+    },
+    buildToolResponseMessages(callId, _name, payload) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "conversation.item.create",
+          item: {
+            type: "function_call_output",
+            call_id: callId,
+            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+          },
+        },
+        { event_id: nextEventId(), type: "response.create" },
+      ];
+    },
+    buildCancelMessage() {
+      return { event_id: nextEventId(), type: "response.cancel" };
+    },
+    parseServerMessage(msg, state) {
+      return parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate: 24000, pendingCalls: state?.pendingCalls });
+    },
+  },
+
+  glm: {
+    id: "glm",
+    label: "智谱 GLM-Realtime（国内直连）",
+    regionHint: "国内直连",
+    envKeys: ["ZHIPU_API_KEY"],
+    defaultModel: "glm-realtime-air",
+    defaultVoice: "tongtong",
+    voices: ["tongtong", "xiaochen", "chuichui", "jam"],
+    inputSampleRate: 16000,
+    outputSampleRate: 24000,
+    buildConnection({ apiKey, wsUrl }) {
+      return {
+        url: wsUrl || GLM_REALTIME_WS_BASE,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+      };
+    },
+    buildSetupMessages({ model, voice, languageCode, systemInstruction, tools }) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "session.update",
+          session: {
+            model: model || "glm-realtime-air",
+            modalities: ["text", "audio"],
+            instructions: systemInstruction || buildDefaultSystemInstruction(languageCode),
+            voice: voice || "tongtong",
+            input_audio_format: "pcm16",
+            output_audio_format: "pcm",
+            turn_detection: { type: "server_vad" },
+            beta_fields: {
+              chat_mode: "video_passive",
+              tts_source: "e2e",
+              auto_search: false,
+            },
+            tools: toOpenAiTools(tools || COPILOT_FUNCTION_DECLARATIONS),
+          },
+        },
+      ];
+    },
+    buildAudioMessage(base64Pcm) {
+      return {
+        event_id: nextEventId(),
+        type: "input_audio_buffer.append",
+        audio: base64Pcm,
+      };
+    },
+    buildAudioEndMessage() {
+      return {
+        event_id: nextEventId(),
+        type: "input_audio_buffer.commit",
+      };
+    },
+    buildVideoMessages(base64Jpeg) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "input_audio_buffer.append_video_frame",
+          video_frame: base64Jpeg,
+        },
+      ];
+    },
+    buildTextMessages(text) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: String(text) }],
+          },
+        },
+        { event_id: nextEventId(), type: "response.create" },
+      ];
+    },
+    buildToolResponseMessages(callId, _name, payload) {
+      return [
+        {
+          event_id: nextEventId(),
+          type: "conversation.item.create",
+          item: {
+            type: "function_call_output",
+            call_id: callId,
+            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+          },
+        },
+        { event_id: nextEventId(), type: "response.create" },
+      ];
+    },
+    buildCancelMessage() {
+      return { event_id: nextEventId(), type: "response.cancel" };
+    },
+    parseServerMessage(msg, state) {
+      return parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate: 24000, pendingCalls: state?.pendingCalls });
+    },
+  },
+
+  openai: {
+    id: "openai",
+    label: "OpenAI Realtime",
+    regionHint: "OpenAI",
+    envKeys: ["OPENAI_API_KEY"],
+    defaultModel: "gpt-realtime",
+    defaultVoice: "alloy",
+    voices: ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
+    inputSampleRate: 24000,
+    outputSampleRate: 24000,
+    buildConnection({ apiKey, model, wsUrl }) {
+      const base = wsUrl || OPENAI_REALTIME_WS_BASE;
+      return {
+        url: appendModelQuery(base, model || "gpt-realtime"),
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+      };
+    },
+    buildSetupMessages({ model, voice, languageCode, systemInstruction, tools }) {
+      return [
+        {
+          type: "session.update",
+          session: {
+            type: "realtime",
+            model: model || "gpt-realtime",
+            instructions: systemInstruction || buildDefaultSystemInstruction(languageCode),
+            output_modalities: ["audio"],
+            audio: {
+              input: {
+                format: { type: "audio/pcm", rate: 24000 },
+                transcription: { model: "gpt-4o-mini-transcribe" },
+                turn_detection: { type: "server_vad" },
+              },
+              output: {
+                format: { type: "audio/pcm", rate: 24000 },
+                voice: voice || "alloy",
+              },
+            },
+            tools: toOpenAiTools(tools || COPILOT_FUNCTION_DECLARATIONS),
+          },
+        },
+      ];
+    },
+    buildAudioMessage(base64Pcm) {
+      return {
+        type: "input_audio_buffer.append",
+        audio: base64Pcm,
+      };
+    },
+    buildAudioEndMessage() {
+      return { type: "input_audio_buffer.commit" };
+    },
+    buildVideoMessages(base64Jpeg) {
+      return [
+        {
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [
+              {
+                type: "input_image",
+                image_url: `data:image/jpeg;base64,${base64Jpeg}`,
+              },
+            ],
+          },
+        },
+      ];
+    },
+    buildTextMessages(text) {
+      return [
+        {
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: String(text) }],
+          },
+        },
+        { type: "response.create" },
+      ];
+    },
+    buildToolResponseMessages(callId, _name, payload) {
+      return [
+        {
+          type: "conversation.item.create",
+          item: {
+            type: "function_call_output",
+            call_id: callId,
+            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+          },
+        },
+        { type: "response.create" },
+      ];
+    },
+    buildCancelMessage() {
+      return { type: "response.cancel" };
+    },
+    parseServerMessage(msg, state) {
+      return parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate: 24000, pendingCalls: state?.pendingCalls });
+    },
+  },
+
+  custom: {
+    id: "custom",
+    label: "自定义 Realtime 端点",
+    regionHint: "Custom",
+    envKeys: ["CLOUDDIVE_LIVE_WS_URL", "CLOUDDIVE_LIVE_API_KEY"],
+    defaultModel: "gpt-realtime",
+    defaultVoice: "alloy",
+    voices: ["alloy", "echo", "shimmer", "Cherry", "Aoede"],
+    inputSampleRate: 24000,
+    outputSampleRate: 24000,
+    buildConnection({ apiKey, model, wsUrl }) {
+      const base = wsUrl || "";
+      if (!base) throw new Error("CLOUDDIVE_LIVE_WS_URL is required for custom provider.");
+      const headers = {};
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      return {
+        url: appendModelQuery(base, model || ""),
+        headers,
+      };
+    },
+    buildSetupMessages({ model, voice, languageCode, systemInstruction, tools }) {
+      const session = {
+        type: "realtime",
+        modalities: ["text", "audio"],
+        instructions: systemInstruction || buildDefaultSystemInstruction(languageCode),
+        voice: voice || "alloy",
+        input_audio_format: "pcm16",
+        output_audio_format: "pcm16",
+        turn_detection: { type: "server_vad" },
+        tools: toOpenAiTools(tools || COPILOT_FUNCTION_DECLARATIONS),
+      };
+      if (model) session.model = model;
+      return [{ type: "session.update", session }];
+    },
+    buildAudioMessage(base64Pcm) {
+      return { type: "input_audio_buffer.append", audio: base64Pcm };
+    },
+    buildAudioEndMessage() {
+      return { type: "input_audio_buffer.commit" };
+    },
+    buildVideoMessages(base64Jpeg) {
+      return [
+        {
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_image", image_url: `data:image/jpeg;base64,${base64Jpeg}` }],
+          },
+        },
+      ];
+    },
+    buildTextMessages(text) {
+      return [
+        {
+          type: "conversation.item.create",
+          item: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: String(text) }],
+          },
+        },
+        { type: "response.create" },
+      ];
+    },
+    buildToolResponseMessages(callId, _name, payload) {
+      return [
+        {
+          type: "conversation.item.create",
+          item: {
+            type: "function_call_output",
+            call_id: callId,
+            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+          },
+        },
+        { type: "response.create" },
+      ];
+    },
+    buildCancelMessage() {
+      return { type: "response.cancel" };
+    },
+    parseServerMessage(msg, state) {
+      return parseOpenAiFamilyServerMessage(msg, { defaultOutputSampleRate: 24000, pendingCalls: state?.pendingCalls });
+    },
+  },
+};
+
+export const PROVIDER_ORDER = ["qwen", "glm", "gemini", "openai", "custom"];
+
+/**
+ * Resolve runtime configuration & public-safe provider catalog from env + optional overrides.
+ * `publicInfo` NEVER includes any API key, key prefix, or secret URL token.
+ */
+export function resolveLiveProviderConfig(env = process.env, overrides = {}) {
+  const get = (k) => String(env?.[k] ?? "").trim();
+
+  const credMap = {
+    qwen: {
+      apiKey: (overrides.provider === "qwen" && overrides.apiKey) || overrides.dashscopeApiKey || get("DASHSCOPE_API_KEY"),
+      model: (overrides.provider === "qwen" && overrides.model) || get("CLOUDDIVE_LIVE_QWEN_MODEL") || PROVIDER_ADAPTERS.qwen.defaultModel,
+      wsUrl: (overrides.provider === "qwen" && overrides.wsUrl) || get("DASHSCOPE_REALTIME_URL") || "",
+      voice: (overrides.provider === "qwen" && overrides.voice) || PROVIDER_ADAPTERS.qwen.defaultVoice,
+    },
+    glm: {
+      apiKey: (overrides.provider === "glm" && overrides.apiKey) || overrides.zhipuApiKey || get("ZHIPU_API_KEY"),
+      model: (overrides.provider === "glm" && overrides.model) || get("CLOUDDIVE_LIVE_GLM_MODEL") || PROVIDER_ADAPTERS.glm.defaultModel,
+      wsUrl: (overrides.provider === "glm" && overrides.wsUrl) || get("GLM_REALTIME_URL") || "",
+      voice: (overrides.provider === "glm" && overrides.voice) || PROVIDER_ADAPTERS.glm.defaultVoice,
+    },
+    gemini: {
+      apiKey: (overrides.provider === "gemini" && overrides.apiKey) || overrides.geminiApiKey || get("GEMINI_API_KEY"),
+      model: (overrides.provider === "gemini" && overrides.model) || get("CLOUDDIVE_LIVE_GEMINI_MODEL") || PROVIDER_ADAPTERS.gemini.defaultModel,
+      wsUrl: (overrides.provider === "gemini" && overrides.wsUrl) || get("GEMINI_REALTIME_URL") || "",
+      voice: (overrides.provider === "gemini" && overrides.voice) || PROVIDER_ADAPTERS.gemini.defaultVoice,
+    },
+    openai: {
+      apiKey: (overrides.provider === "openai" && overrides.apiKey) || overrides.openaiApiKey || get("OPENAI_API_KEY"),
+      model: (overrides.provider === "openai" && overrides.model) || get("CLOUDDIVE_LIVE_OPENAI_MODEL") || PROVIDER_ADAPTERS.openai.defaultModel,
+      wsUrl: (overrides.provider === "openai" && overrides.wsUrl) || get("OPENAI_REALTIME_URL") || "",
+      voice: (overrides.provider === "openai" && overrides.voice) || PROVIDER_ADAPTERS.openai.defaultVoice,
+    },
+    custom: {
+      apiKey: (overrides.provider === "custom" && overrides.apiKey) || overrides.customApiKey || get("CLOUDDIVE_LIVE_API_KEY"),
+      model: (overrides.provider === "custom" && overrides.model) || get("CLOUDDIVE_LIVE_MODEL") || PROVIDER_ADAPTERS.custom.defaultModel,
+      wsUrl: overrides.wsUrl || overrides.customWsUrl || get("CLOUDDIVE_LIVE_WS_URL"),
+      voice: (overrides.provider === "custom" && overrides.voice) || get("CLOUDDIVE_LIVE_VOICE") || PROVIDER_ADAPTERS.custom.defaultVoice,
+    },
+  };
+
+  // Allow explicit CLOUDDIVE_LIVE_MODEL override for active non-gemini provider when provider is explicitly set
+  const explicitProvider = String(overrides.provider || get("CLOUDDIVE_LIVE_PROVIDER") || "").toLowerCase();
+  if (explicitProvider && explicitProvider !== "auto" && credMap[explicitProvider]) {
+    if (overrides.model) credMap[explicitProvider].model = overrides.model;
+    else if (get("CLOUDDIVE_LIVE_MODEL")) credMap[explicitProvider].model = get("CLOUDDIVE_LIVE_MODEL");
+    if (overrides.voice) credMap[explicitProvider].voice = overrides.voice;
+    else if (get("CLOUDDIVE_LIVE_VOICE")) credMap[explicitProvider].voice = get("CLOUDDIVE_LIVE_VOICE");
+  }
+
+  const providers = PROVIDER_ORDER.map((id) => {
+    const adapter = PROVIDER_ADAPTERS[id];
+    const cfg = credMap[id];
+    const configured = id === "custom" ? Boolean(cfg.wsUrl) : Boolean(cfg.apiKey);
+    return {
+      id,
+      label: adapter.label,
+      regionHint: adapter.regionHint,
+      configured,
+      model: cfg.model,
+      defaultVoice: cfg.voice,
+      voices: adapter.voices,
+      inputSampleRate: adapter.inputSampleRate,
+      outputSampleRate: adapter.outputSampleRate,
+    };
+  });
+
+  const configuredList = providers.filter((p) => p.configured);
+  let defaultProvider = null;
+  if (explicitProvider && explicitProvider !== "auto") {
+    const hit = configuredList.find((p) => p.id === explicitProvider);
+    if (hit) defaultProvider = hit.id;
+  }
+  if (!defaultProvider && configuredList.length > 0) {
+    defaultProvider = configuredList[0].id;
+  }
+
+  return {
+    publicInfo: {
+      ok: true,
+      available: configuredList.length > 0,
+      defaultProvider,
+      languageCode: overrides.languageCode || get("CLOUDDIVE_LIVE_LANG") || DEFAULT_LIVE_LANGUAGE,
+      providers,
+      configuredProviders: configuredList.map((p) => p.id),
+    },
+    credentials: credMap,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Dependency RFC 6455 Client WebSocket (supports custom headers + HTTPS_PROXY)
+// ---------------------------------------------------------------------------
+
+function encodeMaskedWsFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf);
+  const len = payload.length;
+  const mask = randomBytes(4);
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(6);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(8);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  } else {
+    header = Buffer.allocUnsafe(14);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+    mask.copy(header, 10);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = payload[i] ^ mask[i & 3];
+  }
+  return Buffer.concat([header, masked]);
+}
+
+function shouldBypassProxy(hostname, env) {
+  const raw = String(env?.NO_PROXY || env?.no_proxy || "").trim();
+  if (!raw) return false;
+  const host = hostname.toLowerCase();
+  for (const part of raw.split(",")) {
+    const rule = part.trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === "*") return true;
+    const clean = rule.startsWith(".") ? rule.slice(1) : rule;
+    if (host === clean || host.endsWith("." + clean)) return true;
+  }
+  return false;
+}
+
+function resolveProxyUrl(targetUrl, env) {
+  if (shouldBypassProxy(targetUrl.hostname, env)) return null;
+  const isSecure = targetUrl.protocol === "wss:" || targetUrl.protocol === "https:";
+  const raw = isSecure
+    ? (env?.HTTPS_PROXY || env?.https_proxy || env?.HTTP_PROXY || env?.http_proxy || "")
+    : (env?.HTTP_PROXY || env?.http_proxy || "");
+  if (!raw.trim()) return null;
+  try {
+    return new URL(raw.trim());
+  } catch {
+    return null;
+  }
+}
+
+export function connectUpstreamWebSocket(wsUrl, { headers = {}, timeoutMs = 15_000, env = process.env } = {}) {
+  const emitter = new EventEmitter();
+  emitter.readyState = 0; // 0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED
+
+  const target = new URL(wsUrl);
+  const isSecure = target.protocol === "wss:";
+  const targetPort = Number(target.port || (isSecure ? 443 : 80));
+  const proxy = resolveProxyUrl(target, env);
+
+  let sock = null;
+  let closed = false;
+  let upgraded = false;
+  let rx = Buffer.alloc(0);
+  let fragOpcode = 0;
+  let fragChunks = [];
+
+  const fail = (err) => {
+    if (closed) return;
+    closed = true;
+    emitter.readyState = 3;
+    try { sock?.destroy(); } catch {}
+    emitter.emit("error", err instanceof Error ? err : new Error(String(err)));
+    emitter.emit("close", { code: 1006, reason: err instanceof Error ? err.message : String(err) });
+  };
+
+  const finishClose = (code = 1000, reason = "") => {
+    if (closed) return;
+    closed = true;
+    emitter.readyState = 3;
+    try { sock?.destroy(); } catch {}
+    emitter.emit("close", { code, reason });
+  };
+
+  const handshakeTimer = setTimeout(() => {
+    if (!upgraded && !closed) {
+      fail(new Error(`Upstream WebSocket handshake timed out after ${timeoutMs}ms`));
+    }
+  }, timeoutMs);
+  handshakeTimer.unref?.();
+
+  const expectedKey = randomBytes(16).toString("base64");
+  const expectedAccept = createHash("sha1").update(expectedKey + WS_GUID).digest("base64");
+
+  const startWsHandshake = (transport) => {
+    sock = transport;
+    sock.setNoDelay?.(true);
+    const pathAndQuery = `${target.pathname || "/"}${target.search || ""}`;
+    const hostHeader = (isSecure && targetPort === 443) || (!isSecure && targetPort === 80)
+      ? target.hostname
+      : `${target.hostname}:${targetPort}`;
+    const lines = [
+      `GET ${pathAndQuery} HTTP/1.1`,
+      `Host: ${hostHeader}`,
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Key: ${expectedKey}`,
+      "Sec-WebSocket-Version: 13",
+    ];
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v !== undefined && v !== null && String(v).length > 0) {
+        lines.push(`${k}: ${v}`);
+      }
+    }
+    transport.write(`${lines.join("\r\n")}\r\n\r\n`);
+
+    const pumpFrames = () => {
+      const { frames, remaining } = decodeWsFrames(rx);
+      rx = remaining;
+      for (const f of frames) {
+        if (f.opcode === 0x08) {
+          let code = 1000;
+          let reason = "";
+          if (f.payload.length >= 2) {
+            code = f.payload.readUInt16BE(0);
+            reason = f.payload.subarray(2).toString("utf8");
+          }
+          try { transport.write(encodeMaskedWsFrame(0x08, f.payload.subarray(0, 2))); } catch {}
+          finishClose(code, reason);
+          return;
+        }
+        if (f.opcode === 0x09) {
+          try { transport.write(encodeMaskedWsFrame(0x0a, f.payload)); } catch {}
+          continue;
+        }
+        if (f.opcode === 0x0a) continue;
+
+        if (f.opcode === 0x01 || f.opcode === 0x02) {
+          if (f.fin) {
+            emitter.emit("message", f.opcode === 0x01 ? f.payload.toString("utf8") : f.payload);
+          } else {
+            fragOpcode = f.opcode;
+            fragChunks = [f.payload];
+          }
+        } else if (f.opcode === 0x00 && fragOpcode) {
+          fragChunks.push(f.payload);
+          if (f.fin) {
+            const joined = Buffer.concat(fragChunks);
+            const op = fragOpcode;
+            fragOpcode = 0;
+            fragChunks = [];
+            emitter.emit("message", op === 0x01 ? joined.toString("utf8") : joined);
+          }
+        }
+      }
+    };
+
+    transport.on("data", (chunk) => {
+      if (closed) return;
+      rx = rx.length ? Buffer.concat([rx, chunk]) : chunk;
+      if (!upgraded) {
+        const sep = rx.indexOf("\r\n\r\n");
+        if (sep < 0) return;
+        const headStr = rx.subarray(0, sep).toString("latin1");
+        rx = rx.subarray(sep + 4);
+        const statusLine = headStr.split("\r\n")[0] || "";
+        if (!statusLine.includes(" 101 ")) {
+          clearTimeout(handshakeTimer);
+          fail(new Error(`Upstream WebSocket rejected (${statusLine})`));
+          return;
+        }
+        const acceptLine = headStr
+          .split("\r\n")
+          .find((l) => l.toLowerCase().startsWith("sec-websocket-accept:"));
+        if (acceptLine) {
+          const gotAccept = acceptLine.split(":").slice(1).join(":").trim();
+          if (gotAccept !== expectedAccept) {
+            clearTimeout(handshakeTimer);
+            fail(new Error("Upstream WebSocket Sec-WebSocket-Accept mismatch"));
+            return;
+          }
+        }
+        upgraded = true;
+        clearTimeout(handshakeTimer);
+        emitter.readyState = 1;
+        emitter.emit("open");
+      }
+      if (rx.length) pumpFrames();
+    });
+
+    transport.on("error", (err) => {
+      clearTimeout(handshakeTimer);
+      fail(err);
+    });
+    transport.on("close", () => {
+      clearTimeout(handshakeTimer);
+      finishClose(1006, "");
+    });
+  };
+
+  if (proxy) {
+    const proxyPort = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
+    const proxySock = net.connect({ host: proxy.hostname, port: proxyPort });
+    let proxyRx = Buffer.alloc(0);
+    proxySock.on("error", (err) => {
+      clearTimeout(handshakeTimer);
+      fail(new Error(`Proxy connect error: ${err.message}`));
+    });
+    proxySock.on("connect", () => {
+      const authLines = [];
+      if (proxy.username || proxy.password) {
+        const cred = Buffer.from(
+          `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`,
+        ).toString("base64");
+        authLines.push(`Proxy-Authorization: Basic ${cred}`);
+      }
+      const reqLines = [
+        `CONNECT ${target.hostname}:${targetPort} HTTP/1.1`,
+        `Host: ${target.hostname}:${targetPort}`,
+        ...authLines,
+      ];
+      proxySock.write(`${reqLines.join("\r\n")}\r\n\r\n`);
+    });
+    const onProxyData = (chunk) => {
+      proxyRx = proxyRx.length ? Buffer.concat([proxyRx, chunk]) : chunk;
+      const sep = proxyRx.indexOf("\r\n\r\n");
+      if (sep < 0) return;
+      proxySock.removeListener("data", onProxyData);
+      const statusLine = proxyRx.subarray(0, sep).toString("latin1").split("\r\n")[0] || "";
+      const extra = proxyRx.subarray(sep + 4);
+      if (!/ 200 /.test(statusLine)) {
+        clearTimeout(handshakeTimer);
+        fail(new Error(`Proxy CONNECT failed (${statusLine})`));
+        return;
+      }
+      if (isSecure) {
+        const tlsSock = tls.connect({ socket: proxySock, servername: target.hostname });
+        tlsSock.once("secureConnect", () => startWsHandshake(tlsSock));
+        tlsSock.on("error", (err) => {
+          clearTimeout(handshakeTimer);
+          fail(err);
+        });
+      } else {
+        if (extra.length) rx = extra;
+        startWsHandshake(proxySock);
+      }
+    };
+    proxySock.on("data", onProxyData);
+  } else if (isSecure) {
+    const tlsSock = tls.connect({ host: target.hostname, port: targetPort, servername: target.hostname });
+    tlsSock.once("secureConnect", () => startWsHandshake(tlsSock));
+    tlsSock.on("error", (err) => {
+      clearTimeout(handshakeTimer);
+      fail(err);
+    });
+  } else {
+    const rawSock = net.connect({ host: target.hostname, port: targetPort });
+    rawSock.once("connect", () => startWsHandshake(rawSock));
+    rawSock.on("error", (err) => {
+      clearTimeout(handshakeTimer);
+      fail(err);
+    });
+  }
+
+  emitter.send = (data) => {
+    if (closed || emitter.readyState !== 1 || !sock || sock.destroyed) return;
+    const isBuf = Buffer.isBuffer(data);
+    sock.write(encodeMaskedWsFrame(isBuf ? 0x02 : 0x01, isBuf ? data : Buffer.from(String(data), "utf8")));
+  };
+
+  emitter.close = (code = 1000, reason = "") => {
+    if (closed) return;
+    emitter.readyState = 2;
+    try {
+      const reasonBuf = Buffer.from(String(reason || ""), "utf8").subarray(0, 120);
+      const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
+      payload.writeUInt16BE(code, 0);
+      reasonBuf.copy(payload, 2);
+      sock?.write(encodeMaskedWsFrame(0x08, payload));
+    } catch {}
+    finishClose(code, reason);
+  };
+
+  return emitter;
+}

@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Clean-room async Playwright/CDP browser automation engine for CloudDive.
+
+Key design choices:
+- Zero DOM attribute mutation: element references live purely in a page-scoped
+  in-memory Map/WeakMap (`window.__cdRefMap`) rebuilt on every snapshot.
+- Structured dict returns designed for UDS JSON-RPC 2.0 transport (no stdout framing).
+- Automatic CDP reconnect, multi-tab management, and human-control preemption checks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from pathlib import Path
+import time
+from typing import Any, Awaitable, Callable
+
+try:
+    from . import HandoffInterrupted
+except ImportError:  # pragma: no cover
+    from automation import HandoffInterrupted  # type: ignore
+
+ControlCheckFn = Callable[[int | None], Awaitable[None]]
+
+# Injected strictly into page memory (never writes data-* attributes onto DOM nodes).
+SNAPSHOT_COLLECTOR_JS = r"""
+(maxItems) => {
+  const limit = Math.max(10, Math.min(400, Number(maxItems) || 220));
+  const registry = {
+    epoch: ((window.__cdRefMap && window.__cdRefMap.epoch) || 0) + 1,
+    byId: new Map(),
+    byNode: new WeakMap(),
+  };
+  window.__cdRefMap = registry;
+
+  const INTERACTIVE_TAGS = new Set([
+    "A", "BUTTON", "INPUT", "TEXTAREA", "SELECT", "SUMMARY", "OPTION"
+  ]);
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "textbox", "searchbox", "combobox", "listbox",
+    "option", "checkbox", "radio", "switch", "tab", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "slider"
+  ]);
+
+  const trimText = (s, n = 96) => {
+    const cleaned = String(s || "").replace(/\s+/g, " ").trim();
+    return cleaned.length > n ? cleaned.slice(0, n - 1) + "…" : cleaned;
+  };
+
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width >= 2 && rect.height >= 2;
+  };
+
+  const labelFor = (el) => {
+    const aria = el.getAttribute("aria-label");
+    if (aria && aria.trim()) return trimText(aria);
+    const labelledBy = el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      const parts = labelledBy.split(/\s+/)
+        .map((id) => document.getElementById(id)?.innerText || "")
+        .filter(Boolean);
+      if (parts.length) return trimText(parts.join(" "));
+    }
+    if (el.id) {
+      try {
+        const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (lbl && lbl.innerText) return trimText(lbl.innerText);
+      } catch {}
+    }
+    const placeholder = el.getAttribute("placeholder");
+    if (placeholder && placeholder.trim()) return trimText(placeholder);
+    const title = el.getAttribute("title");
+    if (title && title.trim()) return trimText(title);
+    const alt = el.getAttribute("alt");
+    if (alt && alt.trim()) return trimText(alt);
+    return trimText(el.innerText || el.textContent || "");
+  };
+
+  const isInteractive = (el) => {
+    const tag = el.tagName;
+    if (INTERACTIVE_TAGS.has(tag)) {
+      if (tag === "INPUT" && (el.getAttribute("type") || "").toLowerCase() === "hidden") return false;
+      return true;
+    }
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    if (el.isContentEditable) return true;
+    const ti = el.getAttribute("tabindex");
+    if (ti !== null && ti !== "" && Number(ti) >= 0) return true;
+    if (typeof el.onclick === "function" || el.hasAttribute("onclick")) return true;
+    const style = window.getComputedStyle(el);
+    if (style && style.cursor === "pointer" && el.childElementCount <= 3) {
+      const txt = (el.innerText || "").trim();
+      if (txt.length > 0 && txt.length <= 72) return true;
+    }
+    return false;
+  };
+
+  const results = [];
+  const visitRoot = (root) => {
+    if (!root || results.length >= limit) return;
+    const stack = [];
+    const children = root.children || [];
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+
+    while (stack.length > 0 && results.length < limit) {
+      const node = stack.pop();
+      if (!node || node.nodeType !== 1) continue;
+      const tag = node.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
+
+      if (isVisible(node) && isInteractive(node) && !registry.byNode.has(node)) {
+        const refId = results.length + 1;
+        registry.byId.set(refId, node);
+        registry.byNode.set(node, refId);
+        const r = node.getBoundingClientRect();
+        const inputType = tag === "INPUT" ? (node.getAttribute("type") || "text").toLowerCase() : "";
+        let value = "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+          value = inputType === "password"
+            ? (node.value ? "••••" : "")
+            : trimText(node.value || "", 80);
+        }
+        results.push({
+          ref: refId,
+          tag: tag.toLowerCase(),
+          type: inputType || undefined,
+          role: (node.getAttribute("role") || "").toLowerCase() || undefined,
+          name: labelFor(node),
+          value: value || undefined,
+          checked: (inputType === "checkbox" || inputType === "radio") ? Boolean(node.checked) : undefined,
+          disabled: Boolean(node.disabled || node.getAttribute("aria-disabled") === "true") || undefined,
+          href: tag === "A" && node.href ? trimText(node.href, 120) : undefined,
+          rect: {
+            x: Math.round(r.left),
+            y: Math.round(r.top),
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+          },
+          inViewport: r.bottom >= 0 && r.top <= window.innerHeight && r.right >= 0 && r.left <= window.innerWidth,
+        });
+      }
+
+      if (node.shadowRoot) visitRoot(node.shadowRoot);
+      const kids = node.children || [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
+  };
+
+  visitRoot(document.body || document.documentElement);
+
+  const rawBody = (document.body && document.body.innerText) ? document.body.innerText : "";
+  const bodyExcerpt = rawBody.replace(/\n{3,}/g, "\n\n").trim().slice(0, 3000);
+  return {
+    epoch: registry.epoch,
+    viewport: { width: window.innerWidth, height: window.innerHeight },
+    scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },
+    elements: results,
+    excerpt: bodyExcerpt,
+  };
+}
+"""
+
+
+def _normalize_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        raise ValueError("URL cannot be empty.")
+    lower = url.lower()
+    if any(lower.startswith(p) for p in ("http://", "https://", "file://", "about:", "data:", "chrome://")):
+        return url
+    return f"https://{url}"
+
+
+def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
+    lines = [f"Page: {title or '(untitled)'} | {url}"]
+    elems = data.get("elements") or []
+    lines.append(f"Interactive elements ({len(elems)}):")
+    for item in elems:
+        attrs = []
+        if item.get("type"):
+            attrs.append(f'type="{item["type"]}"')
+        if item.get("role"):
+            attrs.append(f'role="{item["role"]}"')
+        if item.get("value"):
+            attrs.append(f'value="{item["value"]}"')
+        if item.get("checked") is True:
+            attrs.append("checked")
+        if item.get("disabled") is True:
+            attrs.append("disabled")
+        if item.get("href"):
+            attrs.append(f'href="{item["href"]}"')
+        attr_str = (" " + " ".join(attrs)) if attrs else ""
+        r = item.get("rect") or {}
+        cx = int(r.get("x", 0)) + int(r.get("w", 0)) // 2
+        cy = int(r.get("y", 0)) + int(r.get("h", 0)) // 2
+        label = item.get("name") or ""
+        lines.append(f'[{item["ref"]}] <{item["tag"]}{attr_str}>{label}</{item["tag"]}> ({cx},{cy})')
+    excerpt = (data.get("excerpt") or "").strip()
+    if excerpt:
+        lines.append("")
+        lines.append("--- Visible Text ---")
+        lines.append(excerpt)
+    return "\n".join(lines)
+
+
+class BrowserEngine:
+    """Async Playwright/CDP engine with in-memory reference table and resilient reconnect."""
+
+    def __init__(
+        self,
+        cdp_url: str | None = None,
+        run_dir: str | Path | None = None,
+        downloads_dir: str | Path | None = None,
+    ):
+        self.cdp_url = cdp_url or os.environ.get("CLOUDDIVE_CDP_URL", "http://127.0.0.1:9222")
+        self.run_dir = Path(run_dir or os.environ.get("CLOUDDIVE_RUN_DIR", "/tmp/clouddive-run"))
+        self.downloads_dir = Path(
+            downloads_dir or Path(os.environ.get("CLOUDDIVE_WORKSPACE", "/workspace")) / "downloads"
+        )
+        self._playwright = None
+        self._browser = None
+        self._context = None
+        self._active_page = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def connected(self) -> bool:
+        try:
+            return self._browser is not None and self._browser.is_connected()
+        except Exception:
+            return False
+
+    async def detach(self) -> dict[str, Any]:
+        """Release Playwright CDP connection cleanly without terminating Chrome."""
+        async with self._lock:
+            await self._reset_connection()
+            return {"ok": True, "detached": True}
+
+    async def _reset_connection(self) -> None:
+        self._active_page = None
+        self._context = None
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
+
+    async def _ensure_connected(self):
+        if self.connected and self._context is not None:
+            return
+        await self._reset_connection()
+        from playwright.async_api import async_playwright
+
+        self._playwright = await async_playwright().start()
+        try:
+            self._browser = await self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=15_000)
+        except Exception:
+            await self._reset_connection()
+            raise
+        contexts = self._browser.contexts
+        self._context = contexts[0] if contexts else await self._browser.new_context(viewport={"width": 1280, "height": 800})
+
+    def _valid_pages(self) -> list[Any]:
+        if self._context is None:
+            return []
+        pages = []
+        for pg in self._context.pages:
+            try:
+                if pg.is_closed():
+                    continue
+                if str(pg.url or "").startswith("devtools://"):
+                    continue
+                pages.append(pg)
+            except Exception:
+                continue
+        return pages
+
+    async def _get_active_page(self, *, observe_current: bool = False):
+        await self._ensure_connected()
+        pages = self._valid_pages()
+        if not pages:
+            pg = await self._context.new_page()
+            self._active_page = pg
+            return pg
+
+        if observe_current and len(pages) > 1:
+            for pg in reversed(pages):
+                try:
+                    focused = await asyncio.wait_for(
+                        pg.evaluate("() => document.visibilityState === 'visible' && document.hasFocus()"),
+                        timeout=1.5,
+                    )
+                    if focused:
+                        self._active_page = pg
+                        return pg
+                except Exception:
+                    continue
+            for pg in reversed(pages):
+                try:
+                    visible = await asyncio.wait_for(
+                        pg.evaluate("() => document.visibilityState === 'visible'"),
+                        timeout=1.5,
+                    )
+                    if visible:
+                        self._active_page = pg
+                        return pg
+                except Exception:
+                    continue
+
+        if self._active_page in pages:
+            return self._active_page
+        self._active_page = pages[-1]
+        return self._active_page
+
+    async def _collect_tabs_info(self, active_page: Any) -> tuple[list[str], list[dict[str, Any]], int]:
+        pages = self._valid_pages()
+        tab_strings: list[str] = []
+        tab_details: list[dict[str, Any]] = []
+        active_idx = 0
+        for idx, pg in enumerate(pages):
+            is_active = pg is active_page
+            if is_active:
+                active_idx = idx
+            url = pg.url or ""
+            try:
+                title = await asyncio.wait_for(pg.title(), timeout=2.0)
+            except Exception:
+                title = ""
+            mark = "*" if is_active else ""
+            label = f"{idx}{mark}: {url}" + (f" — {title}" if title else "")
+            tab_strings.append(label)
+            tab_details.append({"index": idx, "active": is_active, "url": url, "title": title})
+        return tab_strings, tab_details, active_idx
+
+    async def _page_meta(self, page: Any) -> dict[str, Any]:
+        url = page.url or ""
+        try:
+            title = await asyncio.wait_for(page.title(), timeout=3.0)
+        except Exception:
+            title = ""
+        tabs, tab_details, active_idx = await self._collect_tabs_info(page)
+        return {
+            "url": url,
+            "title": title,
+            "tabs": tabs,
+            "tabDetails": tab_details,
+            "activeIndex": active_idx,
+        }
+
+    async def _resolve_element_handle(self, page: Any, args: dict[str, Any]):
+        """Resolve an ElementHandle via in-memory __cdRefMap ref, CSS selector, or visible text."""
+        if args.get("ref") is not None:
+            ref_id = int(args["ref"])
+            handle = await page.evaluate_handle(
+                "(id) => (window.__cdRefMap && window.__cdRefMap.byId && window.__cdRefMap.byId.get(id)) || null",
+                ref_id,
+            )
+            elem = handle.as_element()
+            if elem is None:
+                await handle.dispose()
+                raise ValueError(f"Element ref {ref_id} not found or stale; run snapshot again.")
+            connected = await elem.evaluate("(el) => Boolean(el && el.isConnected)")
+            if not connected:
+                await elem.dispose()
+                raise ValueError(f"Element ref {ref_id} is detached from DOM; run snapshot again.")
+            return elem, f"ref:{ref_id}"
+
+        if args.get("selector"):
+            sel = str(args["selector"])
+            loc = page.locator(sel).first
+            await loc.wait_for(state="attached", timeout=10_000)
+            return await loc.element_handle(), f"selector:{sel}"
+
+        if args.get("text"):
+            txt = str(args["text"])
+            loc = page.get_by_text(txt, exact=False).first
+            await loc.wait_for(state="visible", timeout=10_000)
+            return await loc.element_handle(), f"text:{txt}"
+
+        return None, ""
+
+    async def _capture_screenshot(self, page: Any, *, full_page: bool = False, custom_path: str | None = None) -> str:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        out_path = Path(custom_path) if custom_path else (self.run_dir / f"shot-browser-{int(time.time() * 1000)}.jpg")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        await page.screenshot(path=str(out_path), type="jpeg", quality=82, full_page=bool(full_page))
+        return str(out_path)
+
+    async def _evaluate_js(self, page: Any, script: str) -> Any:
+        code = str(script or "").strip()
+        if not code:
+            return None
+        expr_wrapper = (
+            "() => {\n"
+            f"  const __cdVal = ({code});\n"
+            '  return typeof __cdVal === "function" ? __cdVal() : __cdVal;\n'
+            "}"
+        )
+        try:
+            return await page.evaluate(expr_wrapper)
+        except Exception as first_err:
+            # Retry as a statement block when caller passes `const x = ...; return x;`
+            if "SyntaxError" in str(first_err) or "Unexpected" in str(first_err):
+                return await page.evaluate(f"() => {{\n{code}\n}}")
+            raise
+
+    async def dispatch(
+        self,
+        args: dict[str, Any],
+        control_check: ControlCheckFn | None = None,
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {"exitCode": 1, "result": {"ok": False, "error": "args must be a JSON object."}}
+
+        raw_action = str(args.get("action") or "").strip().lower()
+        alias_map = {
+            "goto": "open",
+            "navigate": "open",
+            "visit": "open",
+            "eval": "evaluate",
+            "list_tabs": "tabs",
+            "get_tabs": "tabs",
+            "list": "tabs",
+        }
+        action = alias_map.get(raw_action, raw_action)
+        if not action:
+            return {"exitCode": 1, "result": {"ok": False, "error": "Missing browser action."}}
+
+        async with self._lock:
+            if control_check is not None:
+                await control_check(revision)
+            try:
+                result = await self._run_action(action, args, control_check, revision)
+                return {"exitCode": 0, "result": result}
+            except HandoffInterrupted as hi:
+                return {
+                    "exitCode": HandoffInterrupted.exit_code,
+                    "handoff": True,
+                    "result": {"ok": False, "handoff": True, "error": str(hi)},
+                }
+            except Exception as err:
+                # If CDP transport broke mid-call, reset so next call reconnects cleanly.
+                msg = str(err)
+                if "Target closed" in msg or "Connection closed" in msg or "Browser has been closed" in msg:
+                    await self._reset_connection()
+                return {
+                    "exitCode": 1,
+                    "result": {"ok": False, "action": action, "error": msg[:600]},
+                }
+
+    async def _run_action(
+        self,
+        action: str,
+        args: dict[str, Any],
+        control_check: ControlCheckFn | None,
+        revision: int | None,
+    ) -> dict[str, Any]:
+        observe_current = bool(args.get("observe_current"))
+        page = await self._get_active_page(observe_current=observe_current)
+
+        if action == "open":
+            url = _normalize_url(args.get("url") or args.get("target") or "")
+            if args.get("new_tab"):
+                page = await self._context.new_page()
+                self._active_page = page
+            wait_until = str(args.get("wait_until") or "domcontentloaded")
+            timeout_ms = int(args.get("timeout_ms") or 30_000)
+            await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+            out = {"ok": True, "action": "open", **(await self._page_meta(page))}
+
+        elif action == "new_tab":
+            page = await self._context.new_page()
+            self._active_page = page
+            if args.get("url"):
+                await page.goto(_normalize_url(args["url"]), wait_until="domcontentloaded", timeout=30_000)
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+            out = {"ok": True, "action": "new_tab", **(await self._page_meta(page))}
+
+        elif action == "snapshot":
+            max_items = int(args.get("max_elements") or 220)
+            collected = await page.evaluate(SNAPSHOT_COLLECTOR_JS, max_items)
+            meta = await self._page_meta(page)
+            formatted = _format_snapshot_lines(collected, meta["url"], meta["title"])
+            out = {
+                "ok": True,
+                "action": "snapshot",
+                **meta,
+                "epoch": collected.get("epoch"),
+                "count": len(collected.get("elements") or []),
+                "elements": collected.get("elements") or [],
+                "snapshot": formatted,
+            }
+
+        elif action == "read":
+            max_chars = max(500, min(100_000, int(args.get("max_chars") or 24_000)))
+            text = await page.evaluate(
+                "(limit) => ((document.body && document.body.innerText) || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, limit)",
+                max_chars,
+            )
+            out = {"ok": True, "action": "read", **(await self._page_meta(page)), "text": text}
+
+        elif action == "click":
+            before_pages = set(self._valid_pages())
+            button = str(args.get("button") or "left")
+            double = bool(args.get("double"))
+            if args.get("ref") is not None or args.get("selector") or args.get("text"):
+                elem, target_desc = await self._resolve_element_handle(page, args)
+                try:
+                    await elem.scroll_into_view_if_needed(timeout=5000)
+                    if control_check is not None:
+                        await control_check(revision)
+                    if double:
+                        await elem.dblclick(button=button, timeout=10_000)
+                    else:
+                        await elem.click(button=button, timeout=10_000)
+                finally:
+                    await elem.dispose()
+            elif args.get("x") is not None and args.get("y") is not None:
+                x, y = float(args["x"]), float(args["y"])
+                target_desc = f"coord:{int(x)},{int(y)}"
+                if double:
+                    await page.mouse.dblclick(x, y, button=button)
+                else:
+                    await page.mouse.click(x, y, button=button)
+            else:
+                raise ValueError("click requires ref, selector, text, or x/y coordinates.")
+
+            await asyncio.sleep(0.15)
+            after_pages = self._valid_pages()
+            new_pages = [p for p in after_pages if p not in before_pages]
+            if new_pages:
+                self._active_page = new_pages[-1]
+                page = self._active_page
+            out = {"ok": True, "action": "click", "target": target_desc, **(await self._page_meta(page))}
+
+        elif action in ("fill", "type"):
+            text_val = args.get("value")
+            if text_val is None:
+                text_val = args.get("content")
+            if text_val is None and action == "fill":
+                text_val = args.get("text")
+            if text_val is None:
+                raise ValueError(f"{action} requires a 'value' string.")
+            text_val = str(text_val)
+            should_clear = True if action == "fill" else bool(args.get("clear", True))
+            has_target = args.get("ref") is not None or bool(args.get("selector"))
+
+            if has_target:
+                elem, target_desc = await self._resolve_element_handle(page, args)
+                try:
+                    await elem.scroll_into_view_if_needed(timeout=5000)
+                    if control_check is not None:
+                        await control_check(revision)
+                    if should_clear:
+                        try:
+                            await elem.fill(text_val, timeout=10_000)
+                        except Exception:
+                            await elem.click(timeout=5000)
+                            await page.keyboard.press("Control+a")
+                            await page.keyboard.press("Backspace")
+                            await page.keyboard.type(text_val, delay=15)
+                    else:
+                        await elem.click(timeout=5000)
+                        await page.keyboard.type(text_val, delay=15)
+                finally:
+                    await elem.dispose()
+            else:
+                target_desc = "focused"
+                if control_check is not None:
+                    await control_check(revision)
+                if args.get("clear") is True:
+                    await page.keyboard.press("Control+a")
+                    await page.keyboard.press("Backspace")
+                await page.keyboard.type(text_val, delay=15)
+
+            if args.get("submit"):
+                await page.keyboard.press("Enter")
+                await asyncio.sleep(0.15)
+            out = {"ok": True, "action": action, "target": target_desc, "length": len(text_val), **(await self._page_meta(page))}
+
+        elif action == "press":
+            key = str(args.get("key") or args.get("keys") or "").strip()
+            if not key:
+                raise ValueError("press requires a key name (e.g. Enter, Escape).")
+            await page.keyboard.press(key)
+            out = {"ok": True, "action": "press", "key": key, **(await self._page_meta(page))}
+
+        elif action == "scroll":
+            direction = str(args.get("direction") or "down").lower()
+            amount = max(10, min(10_000, int(args.get("amount") or 600)))
+            dx, dy = 0, 0
+            if direction == "down":
+                dy = amount
+            elif direction == "up":
+                dy = -amount
+            elif direction == "right":
+                dx = amount
+            elif direction == "left":
+                dx = -amount
+            else:
+                raise ValueError(f"Invalid scroll direction: {direction}")
+
+            if args.get("ref") is not None or args.get("selector"):
+                elem, _ = await self._resolve_element_handle(page, args)
+                try:
+                    await elem.evaluate("(el, d) => el.scrollBy(d.dx, d.dy)", {"dx": dx, "dy": dy})
+                finally:
+                    await elem.dispose()
+            else:
+                await page.mouse.wheel(dx, dy)
+            out = {"ok": True, "action": "scroll", "direction": direction, "amount": amount, **(await self._page_meta(page))}
+
+        elif action == "hover":
+            if args.get("ref") is not None or args.get("selector") or args.get("text"):
+                elem, target_desc = await self._resolve_element_handle(page, args)
+                try:
+                    await elem.scroll_into_view_if_needed(timeout=5000)
+                    await elem.hover(timeout=10_000)
+                finally:
+                    await elem.dispose()
+            elif args.get("x") is not None and args.get("y") is not None:
+                x, y = float(args["x"]), float(args["y"])
+                target_desc = f"coord:{int(x)},{int(y)}"
+                await page.mouse.move(x, y)
+            else:
+                raise ValueError("hover requires ref, selector, text, or x/y.")
+            out = {"ok": True, "action": "hover", "target": target_desc, **(await self._page_meta(page))}
+
+        elif action == "select":
+            elem, target_desc = await self._resolve_element_handle(page, args)
+            if elem is None:
+                raise ValueError("select requires ref or selector.")
+            vals = args.get("values")
+            if vals is None and args.get("value") is not None:
+                vals = [str(args["value"])]
+            if not vals:
+                await elem.dispose()
+                raise ValueError("select requires value or values.")
+            try:
+                selected = await elem.select_option(vals, timeout=10_000)
+            finally:
+                await elem.dispose()
+            out = {"ok": True, "action": "select", "target": target_desc, "selected": selected, **(await self._page_meta(page))}
+
+        elif action == "upload":
+            paths = args.get("paths") or ([] if not args.get("path") else [args["path"]])
+            if not paths:
+                raise ValueError("upload requires paths list.")
+            if args.get("ref") is not None or args.get("selector"):
+                elem, target_desc = await self._resolve_element_handle(page, args)
+            else:
+                loc = page.locator('input[type="file"]').first
+                elem = await loc.element_handle(timeout=10_000)
+                target_desc = 'input[type="file"]'
+            if elem is None:
+                raise ValueError("No file input element found.")
+            try:
+                await elem.set_input_files([str(p) for p in paths])
+            finally:
+                await elem.dispose()
+            out = {"ok": True, "action": "upload", "target": target_desc, "count": len(paths), **(await self._page_meta(page))}
+
+        elif action == "tabs":
+            out = {"ok": True, "action": "tabs", **(await self._page_meta(page))}
+
+        elif action == "switch_tab":
+            pages = self._valid_pages()
+            if not pages:
+                raise ValueError("No browser tabs open.")
+            target_idx = None
+            if args.get("index") is not None:
+                target_idx = int(args["index"])
+                if target_idx < 0 or target_idx >= len(pages):
+                    raise ValueError(f"Tab index {target_idx} out of range (0..{len(pages) - 1}).")
+            else:
+                query = str(args.get("text") or args.get("url") or args.get("title") or "").strip().lower()
+                if not query:
+                    raise ValueError("switch_tab requires 'index' or 'text' substring.")
+                for i, pg in enumerate(pages):
+                    t_title = ""
+                    try:
+                        t_title = await asyncio.wait_for(pg.title(), timeout=1.5)
+                    except Exception:
+                        pass
+                    hay = f"{pg.url or ''} {t_title}".lower()
+                    if query in hay:
+                        target_idx = i
+                        break
+                if target_idx is None:
+                    raise ValueError(f"No open tab matched '{query}'.")
+            self._active_page = pages[target_idx]
+            page = self._active_page
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+            out = {"ok": True, "action": "switch_tab", "index": target_idx, **(await self._page_meta(page))}
+
+        elif action == "close_tab":
+            pages = self._valid_pages()
+            if not pages:
+                raise ValueError("No browser tabs to close.")
+            if args.get("index") is not None:
+                idx = int(args["index"])
+                if idx < 0 or idx >= len(pages):
+                    raise ValueError(f"Tab index {idx} out of range (0..{len(pages) - 1}).")
+                target = pages[idx]
+            else:
+                target = page
+            if len(pages) == 1:
+                replacement = await self._context.new_page()
+                self._active_page = replacement
+            await target.close()
+            remaining = self._valid_pages()
+            if self._active_page not in remaining and remaining:
+                self._active_page = remaining[-1]
+            page = await self._get_active_page()
+            out = {"ok": True, "action": "close_tab", **(await self._page_meta(page))}
+
+        elif action == "evaluate":
+            script = args.get("script")
+            if observe_current and (script is None or str(script).strip() in ("", "null")):
+                val = None
+            else:
+                if not script:
+                    raise ValueError("evaluate requires 'script'.")
+                val = await self._evaluate_js(page, str(script))
+            out = {"ok": True, "action": "evaluate", "value": val, **(await self._page_meta(page))}
+
+        elif action == "screenshot":
+            shot_path = await self._capture_screenshot(
+                page,
+                full_page=bool(args.get("full_page")),
+                custom_path=args.get("path"),
+            )
+            out = {"ok": True, "action": "screenshot", "screenshot": shot_path, **(await self._page_meta(page))}
+
+        elif action == "pdf":
+            self.downloads_dir.mkdir(parents=True, exist_ok=True)
+            pdf_path = str(args.get("path") or (self.downloads_dir / f"page-{int(time.time())}.pdf"))
+            Path(pdf_path).parent.mkdir(parents=True, exist_ok=True)
+            await page.pdf(path=pdf_path)
+            out = {"ok": True, "action": "pdf", "path": pdf_path, **(await self._page_meta(page))}
+
+        elif action == "cookies":
+            op = str(args.get("op") or "get").lower()
+            if op == "get":
+                urls = args.get("urls")
+                cookies = await self._context.cookies(urls) if urls else await self._context.cookies()
+                out = {"ok": True, "action": "cookies", "op": "get", "count": len(cookies), "cookies": cookies}
+            elif op == "set":
+                items = args.get("cookies") or []
+                if not isinstance(items, list) or not items:
+                    raise ValueError("cookies set requires a non-empty 'cookies' list.")
+                await self._context.add_cookies(items)
+                out = {"ok": True, "action": "cookies", "op": "set", "count": len(items)}
+            elif op == "clear":
+                await self._context.clear_cookies()
+                out = {"ok": True, "action": "cookies", "op": "clear"}
+            else:
+                raise ValueError(f"Unsupported cookies op '{op}'.")
+
+        elif action == "back":
+            await page.go_back(wait_until="domcontentloaded", timeout=15_000)
+            out = {"ok": True, "action": "back", **(await self._page_meta(page))}
+
+        elif action == "forward":
+            await page.go_forward(wait_until="domcontentloaded", timeout=15_000)
+            out = {"ok": True, "action": "forward", **(await self._page_meta(page))}
+
+        elif action == "reload":
+            await page.reload(wait_until="domcontentloaded", timeout=20_000)
+            out = {"ok": True, "action": "reload", **(await self._page_meta(page))}
+
+        elif action == "wait":
+            timeout_ms = int(float(args.get("timeout_seconds") or 15) * 1000)
+            if args.get("text"):
+                await page.get_by_text(str(args["text"]), exact=False).first.wait_for(state="visible", timeout=timeout_ms)
+            elif args.get("selector"):
+                await page.locator(str(args["selector"])).first.wait_for(state="visible", timeout=timeout_ms)
+            else:
+                sec = max(0.0, min(30.0, float(args.get("seconds") or 1.0)))
+                await asyncio.sleep(sec)
+            out = {"ok": True, "action": "wait", **(await self._page_meta(page))}
+
+        elif action in ("url", "title"):
+            out = {"ok": True, "action": action, **(await self._page_meta(page))}
+
+        else:
+            raise ValueError(f"Unknown browser action '{action}'.")
+
+        if args.get("screenshot") is True and action != "screenshot":
+            out["screenshot"] = await self._capture_screenshot(page, full_page=bool(args.get("full_page")))
+
+        return out

@@ -1,0 +1,2903 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#090b10">
+<title>CloudDive Cloud Skydive</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --cd-sat: env(safe-area-inset-top, 0px);
+    --cd-sar: env(safe-area-inset-right, 0px);
+    --cd-sab: env(safe-area-inset-bottom, 0px);
+    --cd-sal: env(safe-area-inset-left, 0px);
+  }
+  #safeAreaProbe {
+    position: fixed; top: 0; left: 0; width: 0; height: 0;
+    visibility: hidden; pointer-events: none;
+    padding: var(--cd-sat) var(--cd-sar) var(--cd-sab) var(--cd-sal);
+  }
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden; background: #090b10;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  #stage {
+    position: fixed; inset: 0; overflow: hidden;
+    background: radial-gradient(circle at 50% 45%, #111622 0%, #090b10 72%);
+  }
+  #desktopBox {
+    position: absolute; left: 0; top: 0; width: 1280px; height: 800px;
+    transform-origin: 0 0; will-change: transform;
+  }
+  #videoCanvas {
+    position: absolute; inset: 0; width: 1280px; height: 800px;
+    display: block; outline: none; background: #090b10;
+    image-rendering: auto;
+  }
+  #novncScreen {
+    position: absolute; inset: 0; display: none; width: 1280px; height: 800px;
+  }
+  #novncScreen > div { background: #090b10 !important; }
+  #overlayFrame {
+    position: absolute; inset: 0; width: 1280px; height: 800px;
+    pointer-events: none; z-index: 10; overflow: visible;
+  }
+  #overlaySvg {
+    position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible;
+  }
+  #overlayCallouts {
+    position: absolute; inset: 0; pointer-events: none;
+  }
+  .skydive-callout {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    max-width: min(86%, 720px);
+    padding: 8px 14px; border-radius: 12px;
+    background: rgba(13, 18, 28, 0.9); color: #f1f5f9;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(10px);
+    font-size: 14px; line-height: 1.4; display: flex; align-items: center; gap: 8px;
+    animation: cdFadeIn 180ms ease-out;
+  }
+  .skydive-callout.top { top: 14px; }
+  .skydive-callout.bottom { bottom: 48px; }
+  .skydive-callout.anchor { transform: translate(-50%, -115%); }
+  .skydive-callout.tone-success { border-color: rgba(16, 185, 129, 0.65); }
+  .skydive-callout.tone-warning { border-color: rgba(245, 158, 11, 0.72); }
+  .skydive-step-badge {
+    padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(56, 189, 248, 0.22); color: #7dd3fc; white-space: nowrap;
+  }
+  .skydive-cursor {
+    position: absolute; left: 0; top: 0; pointer-events: none; z-index: 12;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform;
+  }
+  .skydive-cursor-label {
+    position: absolute; left: 18px; top: 14px; white-space: nowrap;
+    padding: 3px 8px; border-radius: 8px; font-size: 11px; font-weight: 600;
+    background: rgba(14, 165, 233, 0.92); color: #fff;
+    box-shadow: 0 4px 12px rgba(2, 132, 199, 0.45);
+  }
+  .skydive-ripple {
+    position: absolute; left: -16px; top: -16px; width: 32px; height: 32px;
+    border-radius: 50%; border: 2.5px solid #38bdf8;
+    animation: cdRipple 620ms ease-out forwards;
+  }
+  @keyframes cdRipple {
+    0% { transform: scale(0.35); opacity: 0.95; }
+    100% { transform: scale(2.1); opacity: 0; }
+  }
+  @keyframes cdPulse {
+    0%, 100% { stroke-opacity: 0.95; filter: drop-shadow(0 0 6px rgba(56,189,248,0.55)); }
+    50% { stroke-opacity: 0.45; filter: drop-shadow(0 0 2px rgba(56,189,248,0.2)); }
+  }
+  @keyframes cdFadeIn {
+    from { opacity: 0; transform: translate(-50%, -4px); }
+    to { opacity: 1; transform: translate(-50%, 0); }
+  }
+  @keyframes cdWaitingPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
+    55% { box-shadow: 0 0 0 9px rgba(16, 185, 129, 0); }
+  }
+  .skydive-box-pulse { animation: cdPulse 1.5s ease-in-out infinite; }
+  #touch { position: fixed; inset: 0; z-index: 15; touch-action: none; cursor: default; }
+  #touch.takeover-ready { cursor: pointer; }
+  #touch.human-active { cursor: crosshair; }
+  #touch.pan-active { cursor: grab; }
+  #reconnectBanner {
+    position: fixed; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); z-index: 25;
+    display: none; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.88); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.4);
+    font-size: 12px; backdrop-filter: blur(8px);
+  }
+  #toast {
+    position: fixed; bottom: calc(18px + var(--cd-sab)); left: 50%; transform: translateX(-50%); z-index: 32;
+    display: none; max-width: min(calc(100vw - 32px), 440px); padding: 8px 14px; border-radius: 12px;
+    background: rgba(15, 23, 42, 0.94); color: #e2e8f0; border: 1px solid rgba(56, 189, 248, 0.45);
+    font-size: 12.5px; line-height: 1.45; text-align: center; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); pointer-events: none;
+  }
+  #handoffBar {
+    position: fixed; left: 50%; bottom: calc(48px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); z-index: 26;
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center;
+    max-width: min(calc(100vw - 20px), 680px);
+    padding: 8px 12px; border-radius: 20px;
+    background: rgba(10, 16, 28, 0.93); color: #f1f5f9;
+    border: 1.5px solid rgba(16, 185, 129, 0.72);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(16, 185, 129, 0.22);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    font-size: 12.5px; line-height: 1.35; pointer-events: auto;
+  }
+  #handoffDot {
+    width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
+    background: #10b981;
+    animation: cdWaitingPulse 1.6s ease-in-out infinite;
+  }
+  #handoffText { color: #e2e8f0; font-weight: 500; }
+  #handoffReturnBtn {
+    border: none; border-radius: 999px; padding: 6px 14px; cursor: pointer;
+    font-size: 12.5px; font-weight: 650; white-space: nowrap;
+    background: linear-gradient(135deg, #059669, #10b981); color: #fff;
+    box-shadow: 0 4px 14px rgba(16, 185, 129, 0.42);
+    transition: transform 110ms ease, opacity 120ms ease;
+  }
+  #handoffReturnBtn:hover { opacity: 0.94; transform: translateY(-1px); }
+  #handoffReturnBtn:disabled { opacity: 0.55; cursor: wait; transform: none; }
+  #handoffShortcut {
+    font-size: 11px; color: #94a3b8; padding: 2px 7px; border-radius: 6px;
+    background: rgba(255, 255, 255, 0.07);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  /* Collapsible HUD capsule (minimal on mobile, full bar on desktop) */
+  #hud {
+    position: fixed;
+    top: calc(8px + var(--cd-sat));
+    right: calc(10px + var(--cd-sar));
+    z-index: 30;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
+    max-width: calc(100vw - 20px - var(--cd-sal) - var(--cd-sar));
+    padding: 5px 8px; border-radius: 20px;
+    background: rgba(13, 18, 28, 0.84); color: #eef2f6;
+    border: 1px solid rgba(255,255,255,0.14); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    font-size: 12px; box-shadow: 0 6px 22px rgba(0,0,0,0.42);
+  }
+  #hudExtras {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
+  }
+  #hud.collapsed #hudExtras { display: none; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
+  #dot.ok { background: #10b981; }
+  #dot.human { background: #ef4444; box-shadow: 0 0 8px rgba(239,68,68,0.7); }
+  #dot.err { background: #ef4444; }
+  #dot.offline { background: #64748b; }
+  #dot.saving { background: #38bdf8; box-shadow: 0 0 8px rgba(56,189,248,0.75); }
+  #metrics {
+    font-variant-numeric: tabular-nums; color: #94a3b8;
+    padding: 2px 8px; border-radius: 999px; background: rgba(255,255,255,0.06);
+  }
+  #hud button {
+    border: none; border-radius: 999px; padding: 5px 10px; cursor: pointer;
+    font-size: 12px; font-weight: 500; background: #2563eb; color: #fff;
+    transition: background 120ms ease, opacity 120ms ease; white-space: nowrap;
+  }
+  #hud button:hover { opacity: 0.92; }
+  #hud button.active { background: #dc2626; }
+  #hud button.waiting-pulse {
+    background: linear-gradient(135deg, #059669, #10b981);
+    color: #fff; font-weight: 650;
+    animation: cdWaitingPulse 1.6s ease-in-out infinite;
+  }
+  #hud button.secondary { background: rgba(255,255,255,0.12); color: #e2e8f0; }
+  #hud button.direct-on { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); }
+  #hud button.feature-on { background: rgba(56, 189, 248, 0.25); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.55); }
+  #hud button.voice-live {
+    background: linear-gradient(135deg, #059669, #10b981); color: #fff; font-weight: 650;
+    animation: cdWaitingPulse 1.6s ease-in-out infinite;
+  }
+  #hud select.hud-select {
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 999px;
+    background: rgba(15, 23, 42, 0.88); color: #e2e8f0;
+    padding: 4px 9px; font-size: 11.5px; outline: none; max-width: 155px;
+  }
+  #hud button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* Built-in Voice Copilot lightweight collapsible strip (top-left on desktop, below HUD on mobile; never collides with bottom dock/handoff) */
+  #voiceStrip {
+    position: fixed;
+    top: calc(8px + var(--cd-sat));
+    left: calc(10px + var(--cd-sal));
+    z-index: 29;
+    display: none; flex-direction: column; gap: 6px;
+    width: min(370px, calc(100vw - 20px - var(--cd-sal) - var(--cd-sar)));
+    padding: 8px 10px; border-radius: 14px;
+    background: rgba(11, 17, 29, 0.92); color: #f1f5f9;
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    font-size: 12px; pointer-events: auto;
+  }
+  #voiceStrip.collapsed { width: auto; max-width: calc(100vw - 20px - var(--cd-sal) - var(--cd-sar)); padding: 5px 9px; border-radius: 999px; }
+  #voiceStrip.collapsed #voiceStripBody { display: none; }
+  #voiceStripHead {
+    display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0;
+  }
+  #voiceDot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
+  #voiceDot.live { background: #10b981; box-shadow: 0 0 8px rgba(16,185,129,0.75); }
+  #voiceDot.err { background: #ef4444; }
+  #voiceStatusLabel {
+    flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: #e2e8f0; font-weight: 600;
+  }
+  #voiceStripHead button {
+    border: none; border-radius: 8px; padding: 4px 8px; cursor: pointer;
+    font-size: 11.5px; font-weight: 600; background: rgba(255,255,255,0.12); color: #e2e8f0;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  #voiceStripHead button.danger { background: #dc2626; color: #fff; }
+  #voiceStripHead button.muted { background: rgba(245, 158, 11, 0.25); color: #fde68a; }
+  #voiceStripBody { display: flex; flex-direction: column; gap: 6px; }
+  #voiceStripTools { display: flex; align-items: center; gap: 6px; }
+  #voiceStripProvider {
+    flex: 1; min-width: 0; border-radius: 8px; border: 1px solid rgba(148,163,184,0.28);
+    background: rgba(15, 23, 42, 0.92); color: #e2e8f0; padding: 4px 7px; font-size: 11.5px; outline: none;
+  }
+  #voiceCaption {
+    padding: 6px 8px; border-radius: 9px; background: rgba(255,255,255,0.06);
+    color: #cbd5e1; font-size: 12px; line-height: 1.4;
+    max-height: 54px; overflow-y: auto; word-break: break-word;
+  }
+  #voiceTextForm { display: flex; gap: 6px; }
+  #voiceTextInput {
+    flex: 1; min-width: 0; border-radius: 8px; border: 1px solid rgba(148,163,184,0.28);
+    background: rgba(15, 23, 42, 0.92); color: #f8fafc; padding: 6px 8px;
+    font-size: 13px; outline: none; user-select: text; -webkit-user-select: text;
+  }
+  #voiceTextInput:focus { border-color: #10b981; }
+  #voiceTextSendBtn {
+    border: none; border-radius: 8px; padding: 6px 11px; cursor: pointer;
+    font-size: 12px; font-weight: 600; background: #059669; color: #fff; white-space: nowrap;
+  }
+
+  /* Mobile bottom shortcut bar & inline Chinese IME / paste composer */
+  #mobileDock {
+    position: fixed;
+    left: calc(8px + var(--cd-sal));
+    right: calc(8px + var(--cd-sar));
+    bottom: calc(8px + var(--cd-sab));
+    z-index: 27;
+    display: none; flex-direction: column; align-items: center; gap: 8px;
+    pointer-events: none;
+  }
+  #imeComposer {
+    display: none; align-items: center; gap: 6px; width: min(560px, 100%);
+    padding: 6px 8px; border-radius: 14px;
+    background: rgba(13, 18, 28, 0.94); border: 1px solid rgba(56, 189, 248, 0.45);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55); backdrop-filter: blur(12px);
+    pointer-events: auto;
+  }
+  #imeField {
+    flex: 1; min-width: 0; border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 9px;
+    background: rgba(15, 23, 42, 0.9); color: #f8fafc; padding: 7px 10px;
+    font-size: 14px; outline: none; user-select: text; -webkit-user-select: text;
+  }
+  #imeField:focus { border-color: #38bdf8; }
+  #imeComposer button {
+    border: none; border-radius: 9px; padding: 7px 12px; cursor: pointer;
+    font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  }
+  #imeSendBtn { background: #2563eb; color: #fff; }
+  #imePasteBtn { background: rgba(255,255,255,0.12); color: #e2e8f0; }
+  #imeCloseBtn { background: rgba(255,255,255,0.08); color: #94a3b8; }
+  #mobileBar {
+    display: flex; align-items: center; gap: 6px; max-width: 100%;
+    overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+    padding: 6px 8px; border-radius: 16px;
+    background: rgba(13, 18, 28, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    pointer-events: auto;
+  }
+  #mobileBar::-webkit-scrollbar { display: none; }
+  #mobileBar button {
+    flex: 0 0 auto; min-height: 36px; padding: 6px 11px; border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 10px; background: rgba(30, 41, 59, 0.9); color: #f1f5f9;
+    font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    transition: background 110ms ease, border-color 110ms ease;
+  }
+  #mobileBar button:active { background: #2563eb; }
+  #mobileBar button.on {
+    background: rgba(56, 189, 248, 0.25); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.6);
+  }
+  #mobileBar button.accent {
+    background: rgba(37, 99, 235, 0.35); color: #bfdbfe; border-color: rgba(96, 165, 250, 0.55);
+  }
+
+  /* Frosted lifecycle / offline overlay */
+  #lifecycleBackdrop {
+    position: fixed; inset: 0; z-index: 28;
+    display: none; align-items: center; justify-content: center; padding: 24px;
+    background: rgba(9, 11, 16, 0.56);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    pointer-events: auto;
+  }
+  #lifecycleCard {
+    width: min(440px, 92vw); padding: 24px 26px; border-radius: 18px;
+    background: rgba(15, 23, 42, 0.9); color: #f1f5f9;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.58);
+    text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  #lifecycleBadge {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    letter-spacing: 0.03em; text-transform: uppercase;
+    background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  #lifecycleBadge.saved {
+    background: rgba(16, 185, 129, 0.16); color: #6ee7b7;
+    border-color: rgba(16, 185, 129, 0.38);
+  }
+  #lifecycleBadge.offline {
+    background: rgba(245, 158, 11, 0.16); color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.38);
+  }
+  #lifecycleTitle { margin: 2px 0 0; font-size: 18px; font-weight: 650; color: #f8fafc; }
+  #lifecycleDesc { margin: 0; font-size: 13px; line-height: 1.6; color: #cbd5e1; }
+  #lifecycleMeta {
+    font-size: 11.5px; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: rgba(255, 255, 255, 0.05); padding: 4px 10px; border-radius: 8px;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    display: none;
+  }
+  #retryConnBtn {
+    margin-top: 6px; border: none; border-radius: 999px; padding: 8px 18px;
+    cursor: pointer; font-size: 13px; font-weight: 600;
+    background: #2563eb; color: #fff;
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35);
+    display: none; transition: background 120ms ease, opacity 120ms ease;
+  }
+  #retryConnBtn:hover { background: #1d4ed8; }
+  #retryConnBtn:disabled { opacity: 0.55; cursor: wait; }
+  #mobileInput { position: fixed; opacity: 0; pointer-events: none; width: 1px; height: 1px; }
+
+  @media (max-width: 768px) {
+    #handoffShortcut { display: none; }
+    #hud { padding: 4px 7px; gap: 5px; }
+    #hud button { padding: 5px 9px; font-size: 11.5px; }
+    #voiceStrip {
+      top: calc(50px + var(--cd-sat));
+      left: calc(10px + var(--cd-sal));
+      right: calc(10px + var(--cd-sar));
+      width: auto;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="safeAreaProbe" aria-hidden="true"></div>
+<div id="stage">
+  <div id="desktopBox">
+    <canvas id="videoCanvas" width="1280" height="800"></canvas>
+    <div id="novncScreen"></div>
+    <div id="overlayFrame">
+      <svg id="overlaySvg" viewBox="0 0 1280 800" preserveAspectRatio="none">
+        <defs>
+          <marker id="cdArrowHead" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8"></polygon>
+          </marker>
+        </defs>
+        <g id="overlayShapes"></g>
+      </svg>
+      <div id="overlayCallouts"></div>
+      <div id="overlayCursorHost"></div>
+    </div>
+  </div>
+</div>
+<div id="touch"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="reconnectBanner">Stream reconnecting (last frame held)...</div>
+<div id="handoffBar" role="region" aria-label="Agent waiting for your action">
+  <span id="handoffDot"></span>
+  <span id="handoffText">Bot waiting for you · Finish your action, then click</span>
+  <button id="handoffReturnBtn" type="button">✓ Done · Return to Agent</button>
+  <span id="handoffShortcut">Alt+Shift+R</span>
+</div>
+<div id="mobileDock">
+  <div id="imeComposer">
+    <input id="imeField" type="text" placeholder="输入中文或粘贴文本后点发送…" autocomplete="off">
+    <button id="imePasteBtn" type="button">粘贴</button>
+    <button id="imeSendBtn" type="button">发送</button>
+    <button id="imeCloseBtn" type="button" aria-label="Close">✕</button>
+  </div>
+  <div id="mobileBar" role="toolbar" aria-label="Mobile quick actions">
+    <button type="button" data-key="Escape">Esc</button>
+    <button type="button" data-key="Return">Enter</button>
+    <button type="button" data-key="BackSpace">⌫</button>
+    <button type="button" data-key="Tab">Tab</button>
+    <button type="button" id="barImeBtn" class="accent">粘贴/输中文</button>
+    <button type="button" id="barVoiceBtn" style="display:none">🎙️ 语音</button>
+    <button type="button" id="barZoomBtn">2x</button>
+    <button type="button" id="barLandscapeBtn">↻ 横屏</button>
+    <button type="button" id="barFullscreenBtn">⛶ 全屏</button>
+    <button type="button" data-key="Page_Up">PgUp</button>
+    <button type="button" data-key="Page_Down">PgDn</button>
+    <button type="button" id="barCloseBtn" aria-label="Hide bar">✕</button>
+  </div>
+</div>
+<div id="lifecycleBackdrop" role="status" aria-live="polite">
+  <div id="lifecycleCard">
+    <div id="lifecycleBadge">Saving</div>
+    <h2 id="lifecycleTitle">Saving Encrypted Snapshot...</h2>
+    <p id="lifecycleDesc"></p>
+    <div id="lifecycleMeta"></div>
+    <button id="retryConnBtn" type="button">Retry Connection</button>
+  </div>
+</div>
+<div id="voiceStrip" role="region" aria-label="Built-in voice copilot">
+  <div id="voiceStripHead">
+    <span id="voiceDot"></span>
+    <span id="voiceStatusLabel">语音副驾驶连接中...</span>
+    <button id="voiceMuteBtn" type="button" title="Mute or unmute microphone">🔇</button>
+    <button id="voiceCollapseBtn" type="button" title="Collapse or expand caption strip">—</button>
+    <button id="voiceStopBtn" type="button" class="danger" title="Stop voice session">⏹</button>
+  </div>
+  <div id="voiceStripBody">
+    <div id="voiceStripTools">
+      <select id="voiceStripProvider" aria-label="Switch voice provider"></select>
+    </div>
+    <div id="voiceCaption">点击后直接开口说话，或在下方输入文字指令…</div>
+    <form id="voiceTextForm">
+      <input id="voiceTextInput" type="text" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
+      <button id="voiceTextSendBtn" type="submit">发送</button>
+    </form>
+  </div>
+</div>
+<div id="hud">
+  <span id="dot"></span>
+  <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
+  <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
+  <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
+  <div id="hudExtras">
+    <span id="statusText">Connecting...</span>
+    <span id="metrics">Stream...</span>
+    <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
+    <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
+    <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
+    <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / SD stream quality">HD</button>
+    <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
+    <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
+    <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
+    <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
+  </div>
+</div>
+<input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+<script type="module">
+import {
+  DEFAULT_DESK_W,
+  DEFAULT_DESK_H,
+  computeViewportLayout,
+  mapClientToDesktop,
+  mapTouchDragToDesktopScroll,
+  mapWheelToDesktopScroll,
+} from "./viewer-math.mjs";
+
+let rfbCtorPromise = null;
+function loadRfbCtor() {
+  if (!rfbCtorPromise) {
+    rfbCtorPromise = import("./core/rfb.js").then((m) => m.default);
+  }
+  return rfbCtorPromise;
+}
+
+const DESK_W = DEFAULT_DESK_W;
+const DESK_H = DEFAULT_DESK_H;
+const params = new URLSearchParams(location.search);
+const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+const embedTicket = hashParams.get("ticket") || params.get("ticket") || "";
+const isEmbed = params.get("embed") === "1";
+const isWebView = Boolean(window.ReactNativeWebView);
+
+if (embedTicket && params.has("ticket") && window.history?.replaceState) {
+  const cleanParams = new URLSearchParams(params);
+  cleanParams.delete("ticket");
+  const cleanSearch = cleanParams.toString();
+  try {
+    window.history.replaceState(null, "", `${location.pathname}${cleanSearch ? `?${cleanSearch}` : ""}`);
+  } catch {}
+}
+
+const hudEl = document.getElementById("hud");
+if (isWebView || isEmbed) {
+  hudEl.style.display = "none";
+}
+
+function withTicket(path) {
+  if (!embedTicket) return path;
+  const u = new URL(path, location.href);
+  u.searchParams.set("ticket", embedTicket);
+  return u.pathname + u.search;
+}
+
+function wsUrl(path) {
+  const u = new URL(withTicket(path), location.href);
+  u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  return u.href;
+}
+
+const report = (type, extra = {}) => {
+  window.ReactNativeWebView?.postMessage(JSON.stringify({ type, ...extra }));
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ source: "clouddive-viewer", type, ...extra }, "*");
+  }
+};
+
+const safeAreaProbe = document.getElementById("safeAreaProbe");
+const dot = document.getElementById("dot");
+const statusText = document.getElementById("statusText");
+const metricsEl = document.getElementById("metrics");
+const toggleBtn = document.getElementById("toggleBtn");
+const hudMenuBtn = document.getElementById("hudMenuBtn");
+const landscapeBtn = document.getElementById("landscapeBtn");
+const fullscreenBtn = document.getElementById("fullscreenBtn");
+const qualityBtn = document.getElementById("qualityBtn");
+const directBtn = document.getElementById("directBtn");
+const modeBtn = document.getElementById("modeBtn");
+const zoomBtn = document.getElementById("zoomBtn");
+const kbBtn = document.getElementById("kbBtn");
+const mobileInput = document.getElementById("mobileInput");
+const toastEl = document.getElementById("toast");
+const reconnectBanner = document.getElementById("reconnectBanner");
+const handoffBar = document.getElementById("handoffBar");
+const handoffReturnBtn = document.getElementById("handoffReturnBtn");
+const mobileDock = document.getElementById("mobileDock");
+const mobileBar = document.getElementById("mobileBar");
+const imeComposer = document.getElementById("imeComposer");
+const imeField = document.getElementById("imeField");
+const imePasteBtn = document.getElementById("imePasteBtn");
+const imeSendBtn = document.getElementById("imeSendBtn");
+const imeCloseBtn = document.getElementById("imeCloseBtn");
+const barImeBtn = document.getElementById("barImeBtn");
+const barVoiceBtn = document.getElementById("barVoiceBtn");
+const barZoomBtn = document.getElementById("barZoomBtn");
+const barLandscapeBtn = document.getElementById("barLandscapeBtn");
+const barFullscreenBtn = document.getElementById("barFullscreenBtn");
+const barCloseBtn = document.getElementById("barCloseBtn");
+const voiceBtn = document.getElementById("voiceBtn");
+const voiceProviderSelect = document.getElementById("voiceProviderSelect");
+const voiceStrip = document.getElementById("voiceStrip");
+const voiceDot = document.getElementById("voiceDot");
+const voiceStatusLabel = document.getElementById("voiceStatusLabel");
+const voiceMuteBtn = document.getElementById("voiceMuteBtn");
+const voiceCollapseBtn = document.getElementById("voiceCollapseBtn");
+const voiceStopBtn = document.getElementById("voiceStopBtn");
+const voiceStripProvider = document.getElementById("voiceStripProvider");
+const voiceCaption = document.getElementById("voiceCaption");
+const voiceTextForm = document.getElementById("voiceTextForm");
+const voiceTextInput = document.getElementById("voiceTextInput");
+const lifecycleBackdrop = document.getElementById("lifecycleBackdrop");
+const lifecycleBadge = document.getElementById("lifecycleBadge");
+const lifecycleTitle = document.getElementById("lifecycleTitle");
+const lifecycleDesc = document.getElementById("lifecycleDesc");
+const lifecycleMeta = document.getElementById("lifecycleMeta");
+const retryConnBtn = document.getElementById("retryConnBtn");
+const desktopBox = document.getElementById("desktopBox");
+const videoCanvas = document.getElementById("videoCanvas");
+const videoCtx = videoCanvas.getContext("2d");
+const novncScreen = document.getElementById("novncScreen");
+const overlayFrame = document.getElementById("overlayFrame");
+const overlayShapes = document.getElementById("overlayShapes");
+const overlayCallouts = document.getElementById("overlayCallouts");
+const overlayCursorHost = document.getElementById("overlayCursorHost");
+const touch = document.getElementById("touch");
+
+let control = false;
+let revision = 0;
+let waitingCount = 0;
+let directTakeover = true;
+let takeoverInFlight = null;
+let feedbackText = "";
+let feedbackTimer = null;
+let toastTimer = null;
+let connected = false;
+let inputFailed = false;
+let rendered = false;
+let lastEscAt = 0;
+
+// Built-in Voice Copilot state
+let liveInfo = { available: false, defaultProvider: null, providers: [] };
+let selectedVoiceProvider = "";
+let voiceActive = false;
+let voiceWs = null;
+let voiceMuted = false;
+let voiceMicStream = null;
+let voiceMicCtx = null;
+let voiceMicNode = null;
+let voiceMicSource = null;
+let voiceMicGain = null;
+let voiceWorkletUrl = null;
+let voicePlayCtx = null;
+let voiceNextPlayTime = 0;
+let voiceActiveSources = [];
+let voicePcmCarryByte = null;
+let voiceInputRate = 16000;
+let voiceOutputRate = 24000;
+let voiceVisionTimer = null;
+let voiceCaptionRole = "";
+let voiceStripCollapsed = false;
+
+function readSafeAreaInsets() {
+  const cs = safeAreaProbe ? getComputedStyle(safeAreaProbe) : null;
+  const num = (v) => {
+    const n = parseFloat(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  return {
+    top: num(cs?.paddingTop),
+    right: num(cs?.paddingRight),
+    bottom: num(cs?.paddingBottom),
+    left: num(cs?.paddingLeft),
+  };
+}
+
+function getViewportSize() {
+  const vv = window.visualViewport;
+  return {
+    vw: Math.max(1, Math.round(vv?.width || window.innerWidth)),
+    vh: Math.max(1, Math.round(vv?.height || window.innerHeight)),
+    offsetLeft: Number.isFinite(vv?.offsetLeft) ? vv.offsetLeft : 0,
+    offsetTop: Number.isFinite(vv?.offsetTop) ? vv.offsetTop : 0,
+  };
+}
+
+function isCompactViewport() {
+  const { vw, vh } = getViewportSize();
+  return vw <= 768 || vh <= 500;
+}
+
+function supportsNativeFullscreen() {
+  const doc = document;
+  const el = document.documentElement;
+  return Boolean(
+    (doc.fullscreenEnabled || doc.webkitFullscreenEnabled) &&
+    (typeof el.requestFullscreen === "function" || typeof el.webkitRequestFullscreen === "function"),
+  );
+}
+
+function autoCollapseHudIfMobile() {
+  if (isCompactViewport()) {
+    hudCollapsed = true;
+  }
+}
+
+// Mobile UI & viewport state
+let hudCollapsed = isCompactViewport();
+let landscapeFill = params.get("landscape") === "1";
+let mobileBarOpen = false;
+let zoom = 1;
+let panX = 0;
+let panY = 0;
+let viewportWidth = getViewportSize().vw;
+let viewportOverride;
+let currentLayout = computeViewportLayout({
+  vw: getViewportSize().vw,
+  vh: getViewportSize().vh,
+  rotated: landscapeFill,
+  safeInsets: readSafeAreaInsets(),
+});
+
+// Stream state
+let requestedMode = ["auto", "h264", "jpeg", "novnc"].includes(params.get("mode")) ? params.get("mode") : "auto";
+let requestedQuality = String(params.get("quality") || "hd").toLowerCase() === "sd" ? "sd" : "hd";
+let activeCodec = "connecting";
+let streamWs = null;
+let streamReconnectTimer = null;
+let decoder = null;
+let decoderNeedsKey = true;
+let novncRfb = null;
+let framesInWindow = 0;
+let currentFps = 0;
+let currentRttMs = null;
+let streamFailCount = 0;
+let stillImgBusy = false;
+let pendingStill = null;
+let captureCanvas = null;
+let captureCtx = null;
+
+// Lifecycle state ("running" | "saving" | "shutting_down" | "offline")
+let lifecyclePhase = "running";
+let lifecycleWillShutdown = false;
+let lifecycleArchive = null;
+let frameFrozen = false;
+let stateProbeFailCount = 0;
+let stateProbeInFlight = false;
+
+function positionToast() {
+  const safe = readSafeAreaInsets();
+  const { vh } = getViewportSize();
+  let bottomPx = safe.bottom + 18;
+  if (mobileBarOpen) {
+    const dockRect = mobileDock.getBoundingClientRect();
+    const dockH = dockRect.height > 0 ? dockRect.height : (imeComposer.style.display === "flex" ? 104 : 52);
+    bottomPx = Math.max(bottomPx, safe.bottom + dockH + 18);
+  }
+  if (handoffBar.style.display === "flex") {
+    const hbRect = handoffBar.getBoundingClientRect();
+    if (hbRect.height > 0) {
+      const handoffClearance = Math.max(0, vh - hbRect.top) + 12;
+      bottomPx = Math.max(bottomPx, handoffClearance);
+    } else {
+      bottomPx = Math.max(bottomPx, safe.bottom + 84);
+    }
+  }
+  const maxBottom = Math.max(24, vh - safe.top - 120);
+  toastEl.style.bottom = `${Math.round(Math.min(bottomPx, maxBottom))}px`;
+}
+
+function showToast(message, durationMs = 2200) {
+  clearTimeout(toastTimer);
+  toastEl.textContent = message;
+  positionToast();
+  toastEl.style.display = "block";
+  toastTimer = setTimeout(() => {
+    toastEl.style.display = "none";
+    toastTimer = null;
+  }, durationMs);
+}
+
+function isLifecycleInactive() {
+  return (
+    lifecyclePhase === "shutting_down" ||
+    lifecyclePhase === "offline" ||
+    (lifecyclePhase === "saving" && lifecycleWillShutdown)
+  );
+}
+
+function requestCrispStill() {
+  if (streamWs && streamWs.readyState === WebSocket.OPEN) {
+    try { streamWs.send(JSON.stringify({ type: "still" })); } catch {}
+  }
+}
+
+function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", showRetry = false }) {
+  lifecycleBadge.textContent = badgeText;
+  lifecycleBadge.className = badgeClass || "";
+  lifecycleTitle.textContent = title;
+  lifecycleDesc.textContent = desc;
+  if (meta) {
+    lifecycleMeta.textContent = meta;
+    lifecycleMeta.style.display = "block";
+  } else {
+    lifecycleMeta.textContent = "";
+    lifecycleMeta.style.display = "none";
+  }
+  retryConnBtn.style.display = showRetry ? "inline-flex" : "none";
+  retryConnBtn.disabled = false;
+  retryConnBtn.textContent = "Retry Connection";
+  lifecycleBackdrop.style.display = "flex";
+}
+
+function hideLifecycleCard() {
+  lifecycleBackdrop.style.display = "none";
+  retryConnBtn.style.display = "none";
+}
+
+function stopConnectionsForInactive({ keepEventSource = false } = {}) {
+  clearTimeout(streamReconnectTimer);
+  streamReconnectTimer = null;
+  pendingStill = null;
+  if (streamWs) {
+    try { streamWs.onclose = null; streamWs.onerror = null; streamWs.close(); } catch {}
+    streamWs = null;
+  }
+  if (decoder) {
+    try { decoder.close(); } catch {}
+    decoder = null;
+  }
+  decoderNeedsKey = true;
+  inputTransport.shutdown("Offline");
+  if (novncRfb) {
+    try { novncRfb.disconnect(); } catch {}
+    novncRfb = null;
+  }
+  if (!keepEventSource && eventSource) {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+  }
+  connected = false;
+  reconnectBanner.style.display = "none";
+  void stopBuiltInVoice();
+}
+
+function applyLifecycle(payload = {}) {
+  const phase = String(payload.phase || "running");
+  const willShutdown = Boolean(payload.willShutdown);
+  const archive = payload.archive ? String(payload.archive) : null;
+  const prevPhase = lifecyclePhase;
+
+  lifecyclePhase = phase;
+  lifecycleWillShutdown = willShutdown;
+  if (archive) lifecycleArchive = archive;
+
+  report("lifecycle", {
+    phase,
+    willShutdown,
+    reason: payload.reason || null,
+    archive: lifecycleArchive,
+    message: payload.message || null,
+  });
+
+  if (phase === "saving") {
+    frameFrozen = true;
+    reconnectBanner.style.display = "none";
+    if (willShutdown) {
+      stopConnectionsForInactive({ keepEventSource: true });
+      showLifecycleCard({
+        badgeText: "Powering Off",
+        badgeClass: "",
+        title: "Saving & Powering Off...",
+        desc: "正在加密存档云桌面状态并准备关机，请稍候…",
+        showRetry: false,
+      });
+    } else {
+      showLifecycleCard({
+        badgeText: "Saving",
+        badgeClass: "",
+        title: "Saving Encrypted Snapshot...",
+        desc: "状态正在加密存档，完成后将自动恢复实时画面。",
+        showRetry: false,
+      });
+    }
+    updateHud();
+    return;
+  }
+
+  if (phase === "shutting_down") {
+    frameFrozen = true;
+    stopConnectionsForInactive({ keepEventSource: false });
+    showLifecycleCard({
+      badgeText: "Saved · Powered Off",
+      badgeClass: "saved",
+      title: "Cloud Desktop Powered Off",
+      desc: "状态已加密存档，可关闭此标签页，或让 AI 重新执行 clouddive up 唤醒。",
+      meta: lifecycleArchive ? `Archive: ${lifecycleArchive}` : "",
+      showRetry: false,
+    });
+    updateHud();
+    return;
+  }
+
+  if (phase === "offline") {
+    frameFrozen = true;
+    stopConnectionsForInactive({ keepEventSource: false });
+    showLifecycleCard({
+      badgeText: "Offline",
+      badgeClass: "offline",
+      title: "Cloud Desktop Offline",
+      desc: "无法连接到云桌面网关，实例可能已关机、超时回收或网络中断。可关闭此标签页、点击下方重试，或让 AI 执行 clouddive up 唤醒。",
+      showRetry: true,
+    });
+    updateHud();
+    return;
+  }
+
+  frameFrozen = false;
+  lifecycleWillShutdown = false;
+  stateProbeFailCount = 0;
+  streamFailCount = 0;
+  hideLifecycleCard();
+  updateHud();
+  if (prevPhase === "saving" || prevPhase === "offline") {
+    if (!streamWs && !novncRfb) {
+      void startStream(requestedMode);
+    } else if (streamWs && streamWs.readyState === WebSocket.OPEN) {
+      decoderNeedsKey = true;
+      try { streamWs.send(JSON.stringify({ type: "keyframe" })); } catch {}
+      requestCrispStill();
+    }
+    if (!inputTransport.isReady()) {
+      inputTransport.open();
+    }
+  }
+}
+
+async function probeGatewayState() {
+  try {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 4000);
+    const res = await fetch(withTicket("./state"), { cache: "no-store", signal: ac.signal });
+    clearTimeout(timer);
+    if (res.status === 200) {
+      const data = await res.json().catch(() => null);
+      if (data && data.ok !== false) {
+        return { reachable: true, status: 200, data };
+      }
+    }
+    return { reachable: false, status: res.status, data: null };
+  } catch {
+    return { reachable: false, status: 0, data: null };
+  }
+}
+
+async function handleTransportDisconnect({ fromNoVnc = false } = {}) {
+  if (isLifecycleInactive() || lifecyclePhase === "saving" || stateProbeInFlight) return;
+  stateProbeInFlight = true;
+  try {
+    const probe = await probeGatewayState();
+    if (isLifecycleInactive()) return;
+    if (probe.reachable && probe.data) {
+      stateProbeFailCount = 0;
+      const srvPhase = probe.data.lifecycle || "running";
+      if (srvPhase === "saving" || srvPhase === "shutting_down") {
+        applyLifecycle(probe.data.lifecycleDetail || { phase: srvPhase, willShutdown: srvPhase === "shutting_down" });
+        return;
+      }
+      if (!fromNoVnc && requestedMode === "auto") {
+        void startNoVnc();
+        return;
+      }
+      streamReconnectTimer = setTimeout(() => {
+        if (!isLifecycleInactive() && lifecyclePhase === "running") {
+          void startStream(requestedMode);
+        }
+      }, 1500);
+      return;
+    }
+
+    stateProbeFailCount++;
+    if (stateProbeFailCount >= 2) {
+      applyLifecycle({ phase: "offline", willShutdown: true, reason: `probe_http_${probe.status}` });
+      return;
+    }
+    streamReconnectTimer = setTimeout(() => {
+      if (!isLifecycleInactive() && lifecyclePhase === "running") {
+        void startStream(requestedMode);
+      }
+    }, 1500);
+  } finally {
+    stateProbeInFlight = false;
+  }
+}
+
+function showFeedback(message, durationMs = 3000) {
+  clearTimeout(feedbackTimer);
+  feedbackText = message;
+  updateHud();
+  feedbackTimer = setTimeout(() => {
+    feedbackText = "";
+    feedbackTimer = null;
+    updateHud();
+  }, durationMs);
+}
+
+function isFullscreenActive() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+async function toggleFullscreen() {
+  if (!supportsNativeFullscreen()) {
+    if (!landscapeFill) {
+      setLandscapeFill(true);
+    }
+    return;
+  }
+  const doc = document;
+  const el = document.documentElement;
+  if (isFullscreenActive()) {
+    try {
+      await (doc.exitFullscreen?.() || doc.webkitExitFullscreen?.());
+    } catch {}
+    updateHud();
+    return;
+  }
+  const reqFs = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (typeof reqFs === "function") {
+    try {
+      await reqFs.call(el);
+      autoCollapseHudIfMobile();
+      updateHud();
+      return;
+    } catch {}
+  }
+  if (!landscapeFill) {
+    setLandscapeFill(true);
+    showToast("系统全屏不可用，已切换横屏铺满");
+  }
+}
+
+function setLandscapeFill(enabled) {
+  landscapeFill = Boolean(enabled);
+  zoom = 1;
+  panX = 0;
+  panY = 0;
+  autoCollapseHudIfMobile();
+  applyViewportTransform();
+  updateHud();
+  requestCrispStill();
+}
+
+function toggleZoom2x() {
+  if (zoom > 1.05) {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+  } else {
+    zoom = 2;
+    panX = 0;
+    panY = 0;
+    requestCrispStill();
+  }
+  applyViewportTransform();
+  updateHud();
+}
+
+function setMobileBarOpen(open) {
+  mobileBarOpen = Boolean(open);
+  mobileDock.style.display = mobileBarOpen ? "flex" : "none";
+  if (!mobileBarOpen) {
+    imeComposer.style.display = "none";
+  }
+  positionHandoffBar();
+  positionToast();
+  updateHud();
+}
+
+function toggleQuality() {
+  const next = requestedQuality === "hd" ? "sd" : "hd";
+  requestedQuality = next;
+  if (streamWs && streamWs.readyState === WebSocket.OPEN) {
+    try { streamWs.send(JSON.stringify({ type: "quality", quality: next })); } catch {}
+  }
+  autoCollapseHudIfMobile();
+  updateHud();
+  showToast(next === "hd" ? "画质已切换为 HD 高清" : "画质已切换为 SD 省流量", 1800);
+}
+
+function positionHandoffBar() {
+  const safe = readSafeAreaInsets();
+  const { vw, vh } = getViewportSize();
+  const rect = currentLayout.rect;
+  const dockReserve = mobileBarOpen ? (imeComposer.style.display === "flex" ? 112 : 60) : 0;
+  if (rect.width > 40 && rect.height > 40) {
+    const centerX = Math.max(safe.left + 24, Math.min(vw - safe.right - 24, rect.left + rect.width / 2));
+    const canvasBottomOffset = Math.max(0, vh - rect.bottom);
+    const taskbarInset = landscapeFill ? 12 : Math.round((42 / DESK_H) * rect.height);
+    const minBottom = safe.bottom + 14 + dockReserve;
+    const maxBottom = Math.max(minBottom, vh - safe.top - 76);
+    const bottomPx = Math.max(minBottom, Math.min(maxBottom, canvasBottomOffset + taskbarInset));
+    handoffBar.style.left = `${Math.round(centerX)}px`;
+    handoffBar.style.bottom = `${Math.round(bottomPx)}px`;
+  } else {
+    handoffBar.style.left = "50%";
+    handoffBar.style.bottom = `${Math.round(safe.bottom + 48 + dockReserve)}px`;
+  }
+  positionToast();
+}
+
+function applyViewportTransform() {
+  const safe = readSafeAreaInsets();
+  const { vw, vh } = getViewportSize();
+  const hasOverride = Boolean(viewportOverride && viewportOverride.height > 0);
+  currentLayout = computeViewportLayout({
+    vw,
+    vh,
+    deskW: DESK_W,
+    deskH: DESK_H,
+    rotated: landscapeFill,
+    zoom,
+    panX,
+    panY,
+    topOffset: hasOverride ? viewportOverride.top : safe.top,
+    leftOffset: safe.left,
+    availW: Math.max(1, vw - safe.left - safe.right),
+    availH: hasOverride ? viewportOverride.height : Math.max(1, vh - safe.top - safe.bottom),
+    safeInsets: safe,
+  });
+  panX = currentLayout.panX;
+  panY = currentLayout.panY;
+  desktopBox.style.transform = currentLayout.cssTransform;
+  positionHandoffBar();
+}
+
+function syncOverlayRect() {
+  applyViewportTransform();
+}
+
+function updateHud() {
+  hudEl.classList.toggle("collapsed", hudCollapsed);
+  hudMenuBtn.textContent = hudCollapsed ? "Menu" : "收起";
+
+  const inactive = isLifecycleInactive();
+  const controlsDisabled = inactive || lifecyclePhase === "saving";
+  toggleBtn.disabled = controlsDisabled;
+  directBtn.disabled = controlsDisabled;
+  modeBtn.disabled = controlsDisabled;
+  qualityBtn.disabled = controlsDisabled;
+  kbBtn.disabled = controlsDisabled;
+  voiceBtn.disabled = controlsDisabled;
+  barVoiceBtn.disabled = controlsDisabled;
+  voiceProviderSelect.disabled = controlsDisabled;
+  voiceStripProvider.disabled = controlsDisabled;
+
+  const canShowVoice = Boolean(liveInfo.available && !isEmbed && !isWebView);
+  voiceBtn.style.display = canShowVoice ? "" : "none";
+  barVoiceBtn.style.display = canShowVoice ? "" : "none";
+  voiceProviderSelect.style.display = canShowVoice && configuredVoiceProviders().length > 0 ? "" : "none";
+  if (canShowVoice) {
+    voiceBtn.textContent = voiceActive ? "⏹ 停语音" : (hudCollapsed ? "🎙️" : "🎙️ 语音");
+    voiceBtn.className = voiceActive ? "voice-live" : "secondary";
+    barVoiceBtn.textContent = voiceActive ? "⏹ 停语音" : "🎙️ 语音";
+    barVoiceBtn.classList.toggle("on", voiceActive);
+  }
+
+  landscapeBtn.className = landscapeFill ? "feature-on" : "secondary";
+  landscapeBtn.textContent = landscapeFill ? "↻ 退出横屏" : "↻ 横屏";
+  barLandscapeBtn.classList.toggle("on", landscapeFill);
+  barLandscapeBtn.textContent = landscapeFill ? "↻ 竖屏" : "↻ 横屏";
+
+  const nativeFs = supportsNativeFullscreen();
+  fullscreenBtn.style.display = nativeFs ? "" : "none";
+  barFullscreenBtn.style.display = nativeFs ? "" : "none";
+  if (nativeFs) {
+    const fsOn = isFullscreenActive();
+    fullscreenBtn.className = fsOn ? "feature-on" : "secondary";
+    fullscreenBtn.textContent = fsOn ? "⛶ 退出全屏" : "⛶ 全屏";
+    barFullscreenBtn.classList.toggle("on", fsOn);
+  }
+
+  qualityBtn.textContent = requestedQuality.toUpperCase();
+  qualityBtn.className = requestedQuality === "hd" ? "feature-on" : "secondary";
+
+  const zoomLabel = zoom > 1.05 ? `${zoom.toFixed(1).replace(/\.0$/, "")}x 复位` : "2x";
+  zoomBtn.textContent = zoom > 1.05 ? `${zoom.toFixed(1).replace(/\.0$/, "")}x` : "1x";
+  zoomBtn.className = zoom > 1.05 ? "feature-on" : "secondary";
+  barZoomBtn.textContent = zoomLabel;
+  barZoomBtn.classList.toggle("on", zoom > 1.05);
+
+  kbBtn.className = mobileBarOpen ? "feature-on" : "secondary";
+
+  if (lifecyclePhase === "shutting_down") {
+    dot.className = "offline";
+    statusText.textContent = "Offline · Saved";
+    metricsEl.textContent = "Powered Off";
+    touch.className = "";
+    handoffBar.style.display = "none";
+    return;
+  }
+  if (lifecyclePhase === "offline") {
+    dot.className = "err";
+    statusText.textContent = "Offline";
+    metricsEl.textContent = "Disconnected";
+    touch.className = "";
+    handoffBar.style.display = "none";
+    return;
+  }
+  if (lifecyclePhase === "saving") {
+    dot.className = "saving";
+    statusText.textContent = lifecycleWillShutdown ? "Powering Off..." : "Saving...";
+    metricsEl.textContent = "Frozen";
+    touch.className = "";
+    handoffBar.style.display = "none";
+    return;
+  }
+
+  const botWaitingUser = control && waitingCount > 0;
+  if (!connected) {
+    dot.className = inputFailed ? "err" : "";
+    statusText.textContent = inputFailed ? "Disconnected" : "Connecting...";
+  } else if (feedbackText) {
+    dot.className = "ok";
+    statusText.textContent = feedbackText;
+  } else if (control) {
+    dot.className = "human";
+    statusText.textContent = waitingCount > 0 ? "Human Control · Bot waiting" : "Human Control";
+  } else {
+    dot.className = "ok";
+    statusText.textContent = directTakeover ? "View Only · Click to Take Over" : "View Only";
+  }
+  toggleBtn.textContent = botWaitingUser
+    ? "✓ Done · Return to Agent"
+    : (control ? "Return to Agent" : (hudCollapsed ? "Control" : "Take Control"));
+  toggleBtn.className = botWaitingUser ? "active waiting-pulse" : (control ? "active" : "");
+  handoffBar.style.display = botWaitingUser ? "flex" : "none";
+  if (botWaitingUser) positionHandoffBar();
+  else positionToast();
+  directBtn.textContent = directTakeover ? "Direct: ON" : "Direct: OFF";
+  directBtn.className = directTakeover ? "direct-on" : "secondary";
+  modeBtn.textContent = requestedMode.toUpperCase();
+  touch.className = zoom > 1.05 ? "pan-active" : (control ? "human-active" : (directTakeover ? "takeover-ready" : ""));
+
+  const codecLabel = activeCodec === "h264" ? "H.264" : activeCodec === "jpeg" ? "JPEG" : activeCodec === "novnc" ? "noVNC" : "...";
+  const rttLabel = currentRttMs !== null ? `${currentRttMs}ms` : "--";
+  metricsEl.textContent = activeCodec === "novnc"
+    ? "noVNC"
+    : `${codecLabel} ${requestedQuality.toUpperCase()} · ${currentFps} fps · ${rttLabel}`;
+}
+
+// ---------------------------------------------------------------------------
+// Skydive SVG + HTML Overlay Renderer
+// ---------------------------------------------------------------------------
+let lastCursorClickSeq = 0;
+let cursorEl = null;
+
+function renderOverlays(items) {
+  syncOverlayRect();
+  const list = Array.isArray(items) ? items : [];
+  overlayShapes.innerHTML = "";
+  overlayCallouts.innerHTML = "";
+
+  let cursorItem = null;
+  for (const item of list) {
+    if (item.type === "box") {
+      const color = item.color || "#38bdf8";
+      const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      rect.setAttribute("x", String(item.x));
+      rect.setAttribute("y", String(item.y));
+      rect.setAttribute("width", String(item.width));
+      rect.setAttribute("height", String(item.height));
+      rect.setAttribute("rx", "8");
+      rect.setAttribute("fill", "rgba(56, 189, 248, 0.12)");
+      rect.setAttribute("stroke", color);
+      rect.setAttribute("stroke-width", "3");
+      if (item.pulse !== false) rect.setAttribute("class", "skydive-box-pulse");
+      g.appendChild(rect);
+      if (item.label) {
+        const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+        const tw = Math.min(320, item.label.length * 9 + 18);
+        const ly = Math.max(4, item.y - 28);
+        bg.setAttribute("x", String(item.x));
+        bg.setAttribute("y", String(ly));
+        bg.setAttribute("width", String(tw));
+        bg.setAttribute("height", "22");
+        bg.setAttribute("rx", "6");
+        bg.setAttribute("fill", color);
+        g.appendChild(bg);
+        const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        txt.setAttribute("x", String(item.x + 8));
+        txt.setAttribute("y", String(ly + 15));
+        txt.setAttribute("fill", "#08101c");
+        txt.setAttribute("font-size", "13");
+        txt.setAttribute("font-weight", "700");
+        txt.textContent = item.label;
+        g.appendChild(txt);
+      }
+      overlayShapes.appendChild(g);
+    } else if (item.type === "arrow") {
+      const color = item.color || "#38bdf8";
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+      line.setAttribute("x1", String(item.fromX));
+      line.setAttribute("y1", String(item.fromY));
+      line.setAttribute("x2", String(item.toX));
+      line.setAttribute("y2", String(item.toY));
+      line.setAttribute("stroke", color);
+      line.setAttribute("stroke-width", "4");
+      line.setAttribute("stroke-linecap", "round");
+      line.setAttribute("marker-end", "url(#cdArrowHead)");
+      overlayShapes.appendChild(line);
+      if (item.label) {
+        const mx = (item.fromX + item.toX) / 2;
+        const my = (item.fromY + item.toY) / 2 - 10;
+        const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        txt.setAttribute("x", String(mx));
+        txt.setAttribute("y", String(Math.max(18, my)));
+        txt.setAttribute("text-anchor", "middle");
+        txt.setAttribute("fill", "#f8fafc");
+        txt.setAttribute("font-size", "14");
+        txt.setAttribute("font-weight", "600");
+        txt.setAttribute("paint-order", "stroke");
+        txt.setAttribute("stroke", "#090b10");
+        txt.setAttribute("stroke-width", "4");
+        txt.textContent = item.label;
+        overlayShapes.appendChild(txt);
+      }
+    } else if (item.type === "callout") {
+      const div = document.createElement("div");
+      const pos = item.position || "top";
+      div.className = `skydive-callout ${pos} tone-${item.tone || "action"}`;
+      if (pos === "anchor" && item.x !== undefined && item.y !== undefined) {
+        div.style.left = `${item.x}px`;
+        div.style.top = `${item.y}px`;
+      }
+      if (item.step) {
+        const badge = document.createElement("span");
+        badge.className = "skydive-step-badge";
+        badge.textContent = item.totalSteps ? `Step ${item.step}/${item.totalSteps}` : `Step ${item.step}`;
+        div.appendChild(badge);
+      }
+      const body = document.createElement("span");
+      body.textContent = item.title ? `${item.title}: ${item.text}` : item.text;
+      div.appendChild(body);
+      overlayCallouts.appendChild(div);
+    } else if (item.type === "cursor") {
+      cursorItem = item;
+    }
+  }
+
+  if (cursorItem) {
+    if (!cursorEl) {
+      cursorEl = document.createElement("div");
+      cursorEl.className = "skydive-cursor";
+      cursorEl.innerHTML =
+        `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">` +
+        `<path d="M3 2L10.5 21L13.5 13.5L21 10.5L3 2Z" fill="#38bdf8" stroke="#08101c" stroke-width="2" stroke-linejoin="round"/></svg>` +
+        `<div class="skydive-cursor-label"></div>`;
+      overlayCursorHost.appendChild(cursorEl);
+    }
+    cursorEl.style.display = "block";
+    cursorEl.style.transform = `translate(${cursorItem.x}px, ${cursorItem.y}px)`;
+    const lbl = cursorEl.querySelector(".skydive-cursor-label");
+    lbl.textContent = cursorItem.label || "AI";
+    lbl.style.display = cursorItem.label ? "block" : "none";
+    if (cursorItem.click && cursorItem.createdAt !== lastCursorClickSeq) {
+      lastCursorClickSeq = cursorItem.createdAt;
+      const ripple = document.createElement("div");
+      ripple.className = "skydive-ripple";
+      cursorEl.appendChild(ripple);
+      setTimeout(() => ripple.remove(), 650);
+    }
+  } else if (cursorEl) {
+    cursorEl.style.display = "none";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dual-Mode High-Speed Video Engine (WebCodecs H.264 + 4:4:4 Crisp Still / MJPEG / noVNC)
+// ---------------------------------------------------------------------------
+async function canUseWebCodecsH264() {
+  if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") return false;
+  try {
+    const res = await VideoDecoder.isConfigSupported({
+      codec: "avc1.42E01F",
+      optimizeForLatency: true,
+    });
+    return Boolean(res?.supported);
+  } catch {
+    return false;
+  }
+}
+
+function teardownVideoStream() {
+  clearTimeout(streamReconnectTimer);
+  streamReconnectTimer = null;
+  pendingStill = null;
+  if (streamWs) {
+    try { streamWs.onclose = null; streamWs.onerror = null; streamWs.close(); } catch {}
+    streamWs = null;
+  }
+  if (decoder) {
+    try { decoder.close(); } catch {}
+    decoder = null;
+  }
+  decoderNeedsKey = true;
+}
+
+function teardownNoVnc() {
+  if (novncRfb) {
+    try { novncRfb.disconnect(); } catch {}
+    novncRfb = null;
+  }
+  novncScreen.innerHTML = "";
+  novncScreen.style.display = "none";
+}
+
+function paintJpegBlob(uint8, isStill = false) {
+  if (frameFrozen) return;
+  if (stillImgBusy) {
+    // High-priority 4:4:4 crisp still frame is NEVER dropped; queued and painted right after current draw.
+    if (isStill) pendingStill = uint8;
+    return;
+  }
+  stillImgBusy = true;
+  const blob = new Blob([uint8], { type: "image/jpeg" });
+  createImageBitmap(blob)
+    .then((bmp) => {
+      if (frameFrozen) {
+        bmp.close();
+        return;
+      }
+      videoCtx.drawImage(bmp, 0, 0, DESK_W, DESK_H);
+      bmp.close();
+      framesInWindow++;
+      if (!rendered) {
+        rendered = true;
+        report("frame");
+        if (inputTransport.isReady()) report("ready");
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      stillImgBusy = false;
+      if (pendingStill && !frameFrozen) {
+        const next = pendingStill;
+        pendingStill = null;
+        paintJpegBlob(next, true);
+      }
+    });
+}
+
+function ensureH264Decoder(avcCodec) {
+  if (decoder && decoder.state !== "closed") return;
+  decoderNeedsKey = true;
+  decoder = new VideoDecoder({
+    output: (frame) => {
+      if (frameFrozen) {
+        frame.close();
+        return;
+      }
+      videoCtx.drawImage(frame, 0, 0, DESK_W, DESK_H);
+      frame.close();
+      framesInWindow++;
+      if (!rendered) {
+        rendered = true;
+        report("frame");
+        if (inputTransport.isReady()) report("ready");
+      }
+    },
+    error: () => {
+      if (streamWs && streamWs.readyState === WebSocket.OPEN) {
+        streamWs.send(JSON.stringify({ type: "mode", codec: "jpeg" }));
+      }
+    },
+  });
+  decoder.configure({
+    codec: avcCodec || "avc1.42E01F",
+    optimizeForLatency: true,
+    hardwareAcceleration: "prefer-hardware",
+  });
+}
+
+async function startNoVnc() {
+  if (isLifecycleInactive() || lifecyclePhase !== "running") return;
+  teardownVideoStream();
+  videoCanvas.style.display = "none";
+  novncScreen.style.display = "block";
+  activeCodec = "novnc";
+  reconnectBanner.style.display = "none";
+  updateHud();
+  try {
+    const RFB = await loadRfbCtor();
+    if (activeCodec !== "novnc" || isLifecycleInactive()) return;
+    novncRfb = new RFB(novncScreen, wsUrl("./websockify"));
+  } catch {
+    connected = false;
+    inputFailed = true;
+    reconnectBanner.style.display = "flex";
+    updateHud();
+    return;
+  }
+  novncRfb.viewOnly = true;
+  novncRfb.scaleViewport = true;
+  novncRfb.clipViewport = true;
+  novncRfb.resizeSession = false;
+  novncRfb.background = "#090b10";
+  novncRfb.qualityLevel = 7;
+  novncRfb.compressionLevel = 4;
+  novncRfb.addEventListener("connect", () => {
+    connected = true;
+    inputFailed = false;
+    stateProbeFailCount = 0;
+    reconnectBanner.style.display = "none";
+    updateHud();
+    syncOverlayRect();
+    report("transport", { codec: "novnc" });
+  });
+  novncRfb.addEventListener("disconnect", () => {
+    connected = false;
+    if (isLifecycleInactive() || lifecyclePhase === "saving") return;
+    reconnectBanner.style.display = "flex";
+    updateHud();
+    void handleTransportDisconnect({ fromNoVnc: true });
+  });
+}
+
+async function startStream(mode = requestedMode) {
+  if (isLifecycleInactive()) return;
+  requestedMode = mode;
+  if (mode === "novnc") {
+    void startNoVnc();
+    return;
+  }
+  teardownNoVnc();
+  teardownVideoStream();
+  videoCanvas.style.display = "block";
+
+  let codecParam = mode;
+  if (mode === "auto" || mode === "h264") {
+    const okH264 = await canUseWebCodecsH264();
+    codecParam = okH264 ? "h264" : "jpeg";
+  }
+
+  if (isLifecycleInactive()) return;
+  const ws = new WebSocket(wsUrl(`./stream?codec=${codecParam}&quality=${requestedQuality}`));
+  ws.binaryType = "arraybuffer";
+  streamWs = ws;
+
+  ws.onopen = () => {
+    streamFailCount = 0;
+    stateProbeFailCount = 0;
+    connected = true;
+    inputFailed = false;
+    reconnectBanner.style.display = "none";
+    updateHud();
+    syncOverlayRect();
+  };
+
+  ws.onmessage = (event) => {
+    if (typeof event.data === "string") {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "hello") {
+          activeCodec = msg.codec;
+          if (msg.quality === "hd" || msg.quality === "sd") requestedQuality = msg.quality;
+          if (msg.codec === "h264") ensureH264Decoder(msg.avcCodec);
+          updateHud();
+          report("transport", { codec: activeCodec, quality: requestedQuality });
+        } else if (msg.type === "pong" && typeof msg.ts === "number") {
+          currentRttMs = Math.max(1, Math.round(performance.now() - msg.ts));
+          updateHud();
+        }
+      } catch {}
+      return;
+    }
+
+    if (frameFrozen) return;
+    const buf = new Uint8Array(event.data);
+    if (buf.length <= 13) return;
+    const frameType = buf[0];
+    const payload = buf.subarray(13);
+
+    if (frameType === 0x01 || frameType === 0x02) {
+      const isKey = frameType === 0x01;
+      if (decoderNeedsKey && !isKey) return;
+      ensureH264Decoder();
+      if (decoder && decoder.state === "configured") {
+        decoderNeedsKey = false;
+        try {
+          decoder.decode(new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: Math.round(performance.now() * 1000),
+            data: payload,
+          }));
+        } catch {
+          decoderNeedsKey = true;
+          try { ws.send(JSON.stringify({ type: "keyframe" })); } catch {}
+        }
+      }
+    } else if (frameType === 0x03 || frameType === 0x04) {
+      paintJpegBlob(payload, frameType === 0x03);
+    }
+  };
+
+  ws.onclose = () => {
+    if (streamWs !== ws) return;
+    streamWs = null;
+    connected = false;
+    if (isLifecycleInactive() || lifecyclePhase === "saving") return;
+    streamFailCount++;
+    reconnectBanner.style.display = "flex";
+    updateHud();
+    if (streamFailCount >= 2) {
+      void handleTransportDisconnect({ fromNoVnc: false });
+      return;
+    }
+    streamReconnectTimer = setTimeout(() => {
+      if (!isLifecycleInactive() && lifecyclePhase === "running" && requestedMode !== "novnc") {
+        void startStream(requestedMode);
+      }
+    }, 1200);
+  };
+  ws.onerror = () => {
+    try { ws.close(); } catch {}
+  };
+}
+
+setInterval(() => {
+  currentFps = framesInWindow;
+  framesInWindow = 0;
+  if (streamWs && streamWs.readyState === WebSocket.OPEN) {
+    try { streamWs.send(JSON.stringify({ type: "ping", ts: performance.now() })); } catch {}
+  }
+  updateHud();
+  report("stream_stats", { codec: activeCodec, quality: requestedQuality, fps: currentFps, rttMs: currentRttMs, connected });
+}, 1000);
+
+// ---------------------------------------------------------------------------
+// SSE Real-time Events (/viewer/events -> overlay + control handoff + lifecycle)
+// ---------------------------------------------------------------------------
+let eventSource = null;
+function connectEvents() {
+  if (eventSource) {
+    try { eventSource.close(); } catch {}
+  }
+  const es = new EventSource(withTicket("./events"));
+  eventSource = es;
+  es.addEventListener("control", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (typeof d.userControl === "boolean") control = d.userControl;
+      if (typeof d.revision === "number") revision = d.revision;
+      if (typeof d.waitingCount === "number") waitingCount = d.waitingCount;
+      updateHud();
+      report("control_changed", { userControl: control, control: control ? "user" : "agent", revision, waitingCount });
+    } catch {}
+  });
+  es.addEventListener("overlay_sync", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      renderOverlays(d.items || []);
+    } catch {}
+  });
+  es.addEventListener("lifecycle", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      applyLifecycle(d);
+    } catch {}
+  });
+}
+connectEvents();
+
+// ---------------------------------------------------------------------------
+// Clean-Room ViewerInputTransport (/viewer/input) + Direct Takeover + Gestures
+// ---------------------------------------------------------------------------
+class ViewerInputTransport {
+  #buildUrl;
+  #shouldReconnect;
+  #onOpen;
+  #onDrop;
+  #onAck;
+  #onError;
+  #ackTimeoutMs;
+  #batchWindowMs;
+  #maxCodePoints;
+  #socket = null;
+  #nextSeq = 0;
+  #inflight = new Map();
+  #queuedChars = [];
+  #batchHandle = null;
+  #retryHandle = null;
+  #retryAttempt = 0;
+  #halted = false;
+  #hadError = false;
+  #composing = false;
+
+  constructor({
+    buildUrl,
+    shouldReconnect,
+    onOpen,
+    onDrop,
+    onAck,
+    onError,
+    ackTimeoutMs = 5000,
+    batchWindowMs = 20,
+    maxCodePoints = 160,
+  }) {
+    this.#buildUrl = buildUrl;
+    this.#shouldReconnect = shouldReconnect;
+    this.#onOpen = onOpen;
+    this.#onDrop = onDrop;
+    this.#onAck = onAck;
+    this.#onError = onError;
+    this.#ackTimeoutMs = ackTimeoutMs;
+    this.#batchWindowMs = batchWindowMs;
+    this.#maxCodePoints = maxCodePoints;
+  }
+
+  isReady() {
+    return Boolean(this.#socket && this.#socket.readyState === WebSocket.OPEN);
+  }
+
+  hasError() {
+    return this.#hadError;
+  }
+
+  setComposing(active) {
+    this.#composing = Boolean(active);
+    if (!this.#composing && this.#queuedChars.length > 0) {
+      this.flushTextQueue();
+    }
+  }
+
+  open() {
+    if (!this.#shouldReconnect()) return;
+    this.#halted = false;
+    clearTimeout(this.#retryHandle);
+    this.#retryHandle = null;
+
+    if (this.#socket && (this.#socket.readyState === WebSocket.OPEN || this.#socket.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    const ws = new WebSocket(this.#buildUrl());
+    this.#socket = ws;
+
+    ws.addEventListener("open", () => {
+      if (this.#socket !== ws) return;
+      this.#retryAttempt = 0;
+      this.#hadError = false;
+      this.#onOpen?.();
+    });
+
+    ws.addEventListener("message", async (evt) => {
+      if (this.#socket !== ws) return;
+      let rawText = "";
+      try {
+        if (typeof evt.data === "string") rawText = evt.data;
+        else if (evt.data instanceof Blob) rawText = await evt.data.text();
+        else if (evt.data instanceof ArrayBuffer) rawText = new TextDecoder().decode(evt.data);
+      } catch {
+        return;
+      }
+      let packet;
+      try {
+        packet = JSON.parse(rawText);
+      } catch {
+        return;
+      }
+      const entry = this.#inflight.get(packet.id);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      this.#inflight.delete(packet.id);
+      const latencyMs = Math.max(0, Math.round(performance.now() - entry.sentAt));
+      if (packet.ok) {
+        entry.resolve(latencyMs);
+        this.#onAck?.(latencyMs);
+      } else {
+        const err = new Error(packet.error || "Input action rejected");
+        entry.reject(err);
+        this.#hadError = true;
+        this.#onError?.(err);
+      }
+    });
+
+    const handleDisconnect = () => {
+      if (this.#socket !== ws) return;
+      this.#socket = null;
+      clearTimeout(this.#batchHandle);
+      this.#batchHandle = null;
+      this.#queuedChars.length = 0;
+      this.#rejectAllInflight(new Error("Input transport disconnected"));
+      this.#hadError = true;
+      this.#onDrop?.();
+
+      if (!this.#halted && this.#shouldReconnect()) {
+        const delayMs = Math.min(4000, 500 * Math.pow(2, Math.min(3, this.#retryAttempt)));
+        this.#retryAttempt += 1;
+        this.#retryHandle = setTimeout(() => {
+          this.#retryHandle = null;
+          if (!this.#halted && this.#shouldReconnect()) this.open();
+        }, delayMs);
+      }
+    };
+
+    ws.addEventListener("close", handleDisconnect);
+    ws.addEventListener("error", handleDisconnect);
+  }
+
+  shutdown(reason = "Offline") {
+    this.#halted = true;
+    clearTimeout(this.#retryHandle);
+    this.#retryHandle = null;
+    clearTimeout(this.#batchHandle);
+    this.#batchHandle = null;
+    this.#queuedChars.length = 0;
+    const prev = this.#socket;
+    this.#socket = null;
+    if (prev) {
+      try { prev.close(); } catch {}
+    }
+    this.#rejectAllInflight(new Error(reason));
+  }
+
+  #rejectAllInflight(err) {
+    for (const entry of this.#inflight.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.#inflight.clear();
+  }
+
+  #sendFrame(payload) {
+    if (!this.isReady()) {
+      const err = new Error("Input transport is not connected");
+      this.#hadError = true;
+      this.#onError?.(err);
+      return Promise.reject(err);
+    }
+    const id = ++this.#nextSeq;
+    const sentAt = performance.now();
+    let resolveFn;
+    let rejectFn;
+    const promise = new Promise((res, rej) => {
+      resolveFn = res;
+      rejectFn = rej;
+    });
+    const timer = setTimeout(() => {
+      if (!this.#inflight.delete(id)) return;
+      const err = new Error(`Input ack timed out (id=${id})`);
+      this.#hadError = true;
+      rejectFn(err);
+      this.#onError?.(err);
+    }, this.#ackTimeoutMs);
+
+    this.#inflight.set(id, { promise, resolve: resolveFn, reject: rejectFn, timer, sentAt });
+    try {
+      this.#socket.send(JSON.stringify({ ...payload, id }));
+    } catch (err) {
+      clearTimeout(timer);
+      this.#inflight.delete(id);
+      this.#hadError = true;
+      rejectFn(err);
+      this.#onError?.(err);
+    }
+    return promise;
+  }
+
+  queueText(textChunk) {
+    if (!textChunk) return;
+    for (const cp of Array.from(String(textChunk))) {
+      this.#queuedChars.push(cp);
+    }
+    if (this.#composing) return;
+    if (this.#queuedChars.length >= this.#maxCodePoints) {
+      this.flushTextQueue();
+      return;
+    }
+    if (!this.#batchHandle) {
+      this.#batchHandle = setTimeout(() => {
+        this.#batchHandle = null;
+        this.flushTextQueue();
+      }, this.#batchWindowMs);
+    }
+  }
+
+  flushTextQueue() {
+    clearTimeout(this.#batchHandle);
+    this.#batchHandle = null;
+    if (this.#queuedChars.length === 0) return;
+    const pendingChars = this.#queuedChars.splice(0, this.#queuedChars.length);
+    for (let offset = 0; offset < pendingChars.length; offset += this.#maxCodePoints) {
+      const slice = pendingChars.slice(offset, offset + this.#maxCodePoints).join("");
+      void this.#sendFrame({ action: "type", text: slice }).catch(() => {});
+    }
+  }
+
+  enqueue(actionPayload) {
+    if (!actionPayload || typeof actionPayload !== "object") return;
+    if (actionPayload.action === "type") {
+      this.queueText(actionPayload.text ?? actionPayload.value ?? "");
+      return;
+    }
+    this.flushTextQueue();
+    void this.#sendFrame(actionPayload).catch(() => {});
+  }
+
+  async drain() {
+    this.flushTextQueue();
+    if (this.#hadError || !this.isReady()) {
+      throw new Error("Input transport unavailable");
+    }
+    const promises = [...this.#inflight.values()].map((item) => item.promise);
+    await Promise.all(promises);
+  }
+}
+
+const inputTransport = new ViewerInputTransport({
+  buildUrl: () => wsUrl("./input"),
+  shouldReconnect: () => !isLifecycleInactive(),
+  onOpen: () => {
+    inputFailed = false;
+    if (rendered) report("ready");
+    updateHud();
+  },
+  onDrop: () => {
+    inputFailed = true;
+    updateHud();
+  },
+  onAck: (ms) => {
+    report("inputTiming", { ms });
+  },
+  onError: () => {
+    inputFailed = true;
+    updateHud();
+    report("inputFailed");
+  },
+});
+inputTransport.open();
+
+async function setBrowserControl(wantUser) {
+  if (wantUser && takeoverInFlight) return takeoverInFlight;
+  toggleBtn.disabled = true;
+  handoffReturnBtn.disabled = true;
+  const p = (async () => {
+    try {
+      const res = await fetch(withTicket("./control"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ control: wantUser ? "user" : "agent" }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok !== false) {
+        control = Boolean(data.userControl ?? wantUser);
+        if (typeof data.revision === "number") revision = data.revision;
+        waitingCount = Number(data.waitingCount || 0);
+        if (!wantUser && !control) {
+          const resumed = Number(data.resumedWaiters || 0) > 0;
+          showFeedback(resumed ? "Returned to Agent — Bot resumed" : "Returned to Agent", resumed ? 3500 : 2500);
+        } else {
+          clearTimeout(feedbackTimer);
+          feedbackText = "";
+          updateHud();
+        }
+        report("control_changed", {
+          userControl: control,
+          control: control ? "user" : "agent",
+          revision,
+          waitingCount,
+          resumedWaiters: Number(data.resumedWaiters || 0),
+        });
+        return true;
+      }
+      return false;
+    } finally {
+      toggleBtn.disabled = false;
+      handoffReturnBtn.disabled = false;
+      if (wantUser) takeoverInFlight = null;
+    }
+  })();
+  if (wantUser) takeoverInFlight = p;
+  return p;
+}
+
+function submitDesktopInput(action) {
+  if (lifecyclePhase !== "running") return;
+  if (!control) {
+    if (!directTakeover) return;
+    void setBrowserControl(true).then((ok) => {
+      if (ok && control) inputTransport.enqueue(action);
+    });
+    return;
+  }
+  inputTransport.enqueue(action);
+}
+
+// Viewport resize & pointer gesture controller (normal + 90° clockwise Landscape Fill)
+const activePointers = new Map();
+let activeDrag = null;
+let activePinch = null;
+
+function onViewportResize() {
+  const { vw } = getViewportSize();
+  if (vw !== viewportWidth) {
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+  }
+  viewportWidth = vw;
+  applyViewportTransform();
+  updateHud();
+}
+window.addEventListener("resize", onViewportResize);
+window.addEventListener("orientationchange", () => setTimeout(onViewportResize, 80));
+window.visualViewport?.addEventListener("resize", onViewportResize);
+document.addEventListener("fullscreenchange", () => {
+  applyViewportTransform();
+  updateHud();
+});
+document.addEventListener("webkitfullscreenchange", () => {
+  applyViewportTransform();
+  updateHud();
+});
+
+function drainDragScroll() {
+  if (!activeDrag || activeDrag.isPanMode) return;
+  const stepX = Math.trunc(activeDrag.scrollAccX / 40) * 40;
+  const stepY = Math.trunc(activeDrag.scrollAccY / 40) * 40;
+  if (!stepX && !stepY) return;
+  activeDrag.scrollAccX -= stepX;
+  activeDrag.scrollAccY -= stepY;
+  if (activeDrag.originDesktop) {
+    submitDesktopInput({ action: "scroll", ...activeDrag.originDesktop, dx: stepX, dy: stepY });
+  }
+}
+
+touch.addEventListener("pointerdown", (evt) => {
+  if (lifecyclePhase !== "running") return;
+  activePointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
+  try { touch.setPointerCapture(evt.pointerId); } catch {}
+
+  if (activePointers.size === 2) {
+    const [p1, p2] = [...activePointers.values()];
+    activeDrag = null;
+    activePinch = {
+      startSpan: Math.hypot(p2.x - p1.x, p2.y - p1.y),
+      startZoom: zoom,
+      startPanX: panX,
+      startPanY: panY,
+      anchorX: (p1.x + p2.x) / 2,
+      anchorY: (p1.y + p2.y) / 2,
+    };
+    return;
+  }
+
+  if (activePointers.size !== 1 || activePinch || activeDrag) return;
+  const canDrive = control || directTakeover;
+  const isPanMode = zoom > 1.05 || Boolean(viewportOverride);
+  if (!canDrive && !isPanMode) return;
+
+  const deskPt = mapClientToDesktop(evt.clientX, evt.clientY, currentLayout);
+  if (!deskPt && !isPanMode) return;
+  if (deskPt) report("point", { y: evt.clientY / Math.max(1, window.innerHeight) });
+  if (!control && directTakeover && deskPt && zoom <= 1.05) {
+    void setBrowserControl(true);
+  }
+
+  activeDrag = {
+    pointerId: evt.pointerId,
+    originDesktop: deskPt,
+    isPanMode,
+    startX: evt.clientX,
+    startY: evt.clientY,
+    prevX: evt.clientX,
+    prevY: evt.clientY,
+    moved: false,
+    pressedAt: performance.now(),
+    scrollAccX: 0,
+    scrollAccY: 0,
+  };
+});
+
+touch.addEventListener("pointermove", (evt) => {
+  if (!activePointers.has(evt.pointerId)) return;
+  activePointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
+
+  if (activePinch) {
+    if (activePointers.size !== 2 || activePinch.startSpan <= 0) return;
+    const [p1, p2] = [...activePointers.values()];
+    const span = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const nextZoom = Math.max(1, Math.min(4, (activePinch.startZoom * span) / activePinch.startSpan));
+    const scaleRatio = nextZoom / activePinch.startZoom;
+    const midX = (p1.x + p2.x) / 2;
+    const midY = (p1.y + p2.y) / 2;
+    const safe = readSafeAreaInsets();
+    const { vw, vh } = getViewportSize();
+    const availW = Math.max(1, vw - safe.left - safe.right);
+    const topOff = viewportOverride?.top ?? safe.top;
+    const availH = viewportOverride?.height ?? Math.max(1, vh - safe.top - safe.bottom);
+    const centerX = safe.left + availW / 2;
+    const centerY = topOff + availH / 2;
+    zoom = nextZoom;
+    panX = (midX - centerX) - ((activePinch.anchorX - centerX) - activePinch.startPanX) * scaleRatio;
+    panY = (midY - centerY) - ((activePinch.anchorY - centerY) - activePinch.startPanY) * scaleRatio;
+    applyViewportTransform();
+    updateHud();
+    return;
+  }
+
+  if (!activeDrag || activeDrag.pointerId !== evt.pointerId) return;
+  if (!activeDrag.moved && Math.hypot(evt.clientX - activeDrag.startX, evt.clientY - activeDrag.startY) > 8) {
+    activeDrag.moved = true;
+  }
+  const deltaX = evt.clientX - activeDrag.prevX;
+  const deltaY = evt.clientY - activeDrag.prevY;
+  activeDrag.prevX = evt.clientX;
+  activeDrag.prevY = evt.clientY;
+
+  if (activeDrag.moved && activeDrag.isPanMode) {
+    panX += deltaX;
+    panY += deltaY;
+    applyViewportTransform();
+  } else if (activeDrag.moved && activeDrag.originDesktop) {
+    const vec = mapTouchDragToDesktopScroll(deltaX, deltaY, { rotated: landscapeFill, multiplier: 2 });
+    activeDrag.scrollAccX += vec.dx;
+    activeDrag.scrollAccY += vec.dy;
+    if (Math.abs(activeDrag.scrollAccX) >= 40 || Math.abs(activeDrag.scrollAccY) >= 40) {
+      drainDragScroll();
+    }
+  }
+});
+
+touch.addEventListener("pointerup", (evt) => {
+  activePointers.delete(evt.pointerId);
+  if (activePinch) {
+    if (activePointers.size === 0) {
+      activePinch = null;
+      if (zoom > 1.05) requestCrispStill();
+    }
+    return;
+  }
+  if (!activeDrag || activeDrag.pointerId !== evt.pointerId) return;
+  if (activeDrag.moved) {
+    drainDragScroll();
+  } else if (activeDrag.originDesktop) {
+    const longPress = performance.now() - activeDrag.pressedAt > 500;
+    const actionName = evt.button === 2 || longPress ? "right_click" : "click";
+    submitDesktopInput({ action: actionName, ...activeDrag.originDesktop });
+  }
+  activeDrag = null;
+});
+
+touch.addEventListener("pointercancel", () => {
+  activePointers.clear();
+  activeDrag = null;
+  activePinch = null;
+});
+touch.addEventListener("contextmenu", (evt) => evt.preventDefault());
+touch.addEventListener("wheel", (evt) => {
+  evt.preventDefault();
+  const deskPt = mapClientToDesktop(evt.clientX, evt.clientY, currentLayout);
+  if (!deskPt) return;
+  const sc = mapWheelToDesktopScroll(evt.deltaX, evt.deltaY, { rotated: landscapeFill });
+  submitDesktopInput({ action: "scroll", ...deskPt, dx: sc.dx, dy: sc.dy });
+}, { passive: false });
+
+const DESKTOP_KEY_TABLE = Object.freeze({
+  Enter: "Return",
+  Backspace: "BackSpace",
+  Tab: "Tab",
+  Escape: "Escape",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Home: "Home",
+  End: "End",
+  PageUp: "Page_Up",
+  PageDown: "Page_Down",
+  Delete: "Delete",
+  F5: "F5",
+});
+
+window.addEventListener("keydown", (evt) => {
+  if (lifecyclePhase !== "running") return;
+  if (document.activeElement === imeField || document.activeElement === voiceTextInput) return;
+  if (evt.key === "Escape") {
+    const now = performance.now();
+    if (!control && now - lastEscAt < 450) {
+      evt.preventDefault();
+      lastEscAt = 0;
+      void setBrowserControl(true);
+      return;
+    }
+    lastEscAt = now;
+  }
+  if (evt.altKey && evt.shiftKey && evt.code === "KeyR" && control) {
+    evt.preventDefault();
+    void setBrowserControl(false);
+    return;
+  }
+  if ((!control && !directTakeover) || evt.metaKey || evt.ctrlKey || evt.altKey) return;
+  if (document.activeElement === mobileInput || evt.isComposing) return;
+  const mappedKey = DESKTOP_KEY_TABLE[evt.key];
+  if (mappedKey) {
+    evt.preventDefault();
+    submitDesktopInput({ action: "key", key: mappedKey });
+  } else if (evt.key.length === 1) {
+    evt.preventDefault();
+    submitDesktopInput({ action: "type", text: evt.key });
+  }
+});
+
+mobileInput.addEventListener("compositionstart", () => inputTransport.setComposing(true));
+mobileInput.addEventListener("compositionend", () => {
+  inputTransport.setComposing(false);
+  if ((control || directTakeover) && mobileInput.value) {
+    submitDesktopInput({ action: "type", text: mobileInput.value });
+  }
+  mobileInput.value = "";
+});
+mobileInput.addEventListener("input", (evt) => {
+  if (evt.isComposing) return;
+  if (!control && !directTakeover) {
+    mobileInput.value = "";
+    return;
+  }
+  if (mobileInput.value) {
+    submitDesktopInput({ action: "type", text: mobileInput.value });
+    mobileInput.value = "";
+  }
+});
+mobileInput.addEventListener("keydown", (evt) => {
+  if ((!control && !directTakeover) || evt.isComposing) return;
+  const mappedKey = DESKTOP_KEY_TABLE[evt.key];
+  if (mappedKey) {
+    evt.preventDefault();
+    submitDesktopInput({ action: "key", key: mappedKey });
+  }
+});
+
+// Inline Chinese IME / Paste composer handlers
+function sendImeFieldText() {
+  const val = imeField.value;
+  if (!val) return;
+  submitDesktopInput({ action: "type", text: val });
+  imeField.value = "";
+  showToast("已发送文本到云桌面", 1400);
+}
+imeSendBtn.addEventListener("click", sendImeFieldText);
+imeField.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    sendImeFieldText();
+  }
+});
+imePasteBtn.addEventListener("click", async () => {
+  if (navigator.clipboard?.readText) {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip) {
+        imeField.value += clip;
+        imeField.focus();
+        return;
+      }
+    } catch {}
+  }
+  imeField.focus();
+  showToast("请长按输入框直接粘贴内容", 2000);
+});
+imeCloseBtn.addEventListener("click", () => {
+  imeComposer.style.display = "none";
+  positionHandoffBar();
+});
+
+// Mobile quick shortcut bar buttons
+mobileBar.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  const k = btn.dataset.key;
+  if (k) {
+    submitDesktopInput({ action: "key", key: k });
+  }
+});
+barImeBtn.addEventListener("click", () => {
+  const nextOpen = imeComposer.style.display !== "flex";
+  imeComposer.style.display = nextOpen ? "flex" : "none";
+  positionHandoffBar();
+  if (nextOpen) {
+    if (!control) void setBrowserControl(true);
+    imeField.focus();
+  }
+});
+barZoomBtn.addEventListener("click", toggleZoom2x);
+barLandscapeBtn.addEventListener("click", () => setLandscapeFill(!landscapeFill));
+barFullscreenBtn.addEventListener("click", () => void toggleFullscreen());
+barCloseBtn.addEventListener("click", () => setMobileBarOpen(false));
+
+// HUD buttons
+hudMenuBtn.addEventListener("click", () => {
+  hudCollapsed = !hudCollapsed;
+  updateHud();
+});
+toggleBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  void setBrowserControl(!control);
+});
+handoffReturnBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  void setBrowserControl(false);
+});
+landscapeBtn.addEventListener("click", () => setLandscapeFill(!landscapeFill));
+fullscreenBtn.addEventListener("click", () => void toggleFullscreen());
+qualityBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  toggleQuality();
+});
+directBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  directTakeover = !directTakeover;
+  updateHud();
+});
+modeBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  const order = ["auto", "h264", "jpeg", "novnc"];
+  const next = order[(order.indexOf(requestedMode) + 1) % order.length];
+  autoCollapseHudIfMobile();
+  void startStream(next);
+  updateHud();
+});
+zoomBtn.addEventListener("click", toggleZoom2x);
+kbBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  setMobileBarOpen(!mobileBarOpen);
+});
+retryConnBtn.addEventListener("click", async () => {
+  retryConnBtn.disabled = true;
+  retryConnBtn.textContent = "Checking connection...";
+  const probe = await probeGatewayState();
+  if (probe.reachable && probe.data) {
+    const srvPhase = probe.data.lifecycle || "running";
+    if (probe.data.live) populateVoiceProviders(probe.data.live);
+    if (srvPhase === "running") {
+      connectEvents();
+      applyLifecycle({ phase: "running", willShutdown: false });
+      return;
+    }
+    applyLifecycle(probe.data.lifecycleDetail || { phase: srvPhase, willShutdown: srvPhase === "shutting_down" });
+    return;
+  }
+  lifecycleMeta.textContent = `Still unreachable (HTTP ${probe.status || "ERR"}) — run clouddive up to wake a new desktop.`;
+  lifecycleMeta.style.display = "block";
+  retryConnBtn.disabled = false;
+  retryConnBtn.textContent = "Retry Connection";
+});
+
+// postMessage & window.CloudDiveViewer bridge for ?embed=1 hosts
+async function handleHostCommand(message) {
+  if (!message || typeof message !== "object") return;
+  if (message.type === "viewport") {
+    viewportOverride = message.height > 0 ? { top: message.top, height: message.height } : undefined;
+    applyViewportTransform();
+  }
+  if (message.type === "control" || message.type === "set_control") {
+    const wantUser = message.value === true || message.control === "user";
+    if (!wantUser) { inputTransport.flushTextQueue(); drainDragScroll(); activeDrag = null; }
+    await setBrowserControl(wantUser);
+  }
+  if (message.type === "set_stream_mode" && message.mode) {
+    void startStream(String(message.mode));
+  }
+  if (message.type === "set_quality" && message.quality) {
+    requestedQuality = String(message.quality).toLowerCase() === "sd" ? "sd" : "hd";
+    if (streamWs && streamWs.readyState === WebSocket.OPEN) {
+      try { streamWs.send(JSON.stringify({ type: "quality", quality: requestedQuality })); } catch {}
+    }
+    updateHud();
+  }
+  if (message.type === "set_landscape") {
+    setLandscapeFill(Boolean(message.value));
+  }
+  if (message.type === "set_direct_takeover") {
+    directTakeover = Boolean(message.value);
+    updateHud();
+  }
+  if (message.type === "capture_frame") {
+    const maxW = Math.max(320, Math.min(1280, Number(message.maxWidth) || 640));
+    const maxH = Math.round((DESK_H / DESK_W) * maxW);
+    const q = Math.max(0.25, Math.min(0.9, Number(message.quality) || 0.55));
+    if (!captureCanvas) {
+      captureCanvas = document.createElement("canvas");
+      captureCtx = captureCanvas.getContext("2d");
+    }
+    if (captureCanvas.width !== maxW || captureCanvas.height !== maxH) {
+      captureCanvas.width = maxW;
+      captureCanvas.height = maxH;
+    }
+    if (rendered && captureCtx) {
+      captureCtx.drawImage(videoCanvas, 0, 0, maxW, maxH);
+      const dataUrl = captureCanvas.toDataURL("image/jpeg", q);
+      const comma = dataUrl.indexOf(",");
+      if (comma > 0) {
+        report("frame", {
+          id: message.id || 0,
+          data: dataUrl.slice(comma + 1),
+          width: maxW,
+          height: maxH,
+        });
+      }
+    }
+  }
+  if (message.type === "input") submitDesktopInput(message.action);
+  if (message.type === "request_state") {
+    report("control_changed", { userControl: control, control: control ? "user" : "agent", revision, waitingCount });
+    report("stream_stats", { codec: activeCodec, quality: requestedQuality, fps: currentFps, rttMs: currentRttMs, connected });
+    report("lifecycle", { phase: lifecyclePhase, willShutdown: lifecycleWillShutdown, archive: lifecycleArchive });
+  }
+  if (message.type === "flush") {
+    drainDragScroll();
+    activeDrag = null;
+    control = false;
+    updateHud();
+    try {
+      await inputTransport.drain();
+      report("flushed", { id: message.id, ok: true });
+    } catch {
+      report("flushed", { id: message.id, ok: false });
+    }
+  }
+}
+
+window.CloudDiveViewer = handleHostCommand;
+window.addEventListener("message", (event) => {
+  if (event.data && event.data.target === "clouddive-viewer") {
+    void handleHostCommand(event.data);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Built-in Multi-Provider Realtime Voice + Vision Copilot (PC & iPhone Safari)
+// ---------------------------------------------------------------------------
+function configuredVoiceProviders() {
+  return (Array.isArray(liveInfo.providers) ? liveInfo.providers : []).filter((p) => p && p.configured);
+}
+
+function populateVoiceProviders(info) {
+  if (!info || typeof info !== "object") return;
+  liveInfo = {
+    available: Boolean(info.available),
+    defaultProvider: info.defaultProvider || null,
+    providers: Array.isArray(info.providers) ? info.providers : [],
+  };
+  const configured = configuredVoiceProviders();
+  if (!selectedVoiceProvider || !configured.some((p) => p.id === selectedVoiceProvider)) {
+    selectedVoiceProvider = liveInfo.defaultProvider || configured[0]?.id || "";
+  }
+  for (const sel of [voiceProviderSelect, voiceStripProvider]) {
+    sel.innerHTML = "";
+    for (const p of configured) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.label || p.id;
+      if (p.id === selectedVoiceProvider) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+  updateHud();
+}
+
+async function fetchLiveProviders() {
+  if (isEmbed || isWebView) return;
+  try {
+    const res = await fetch(withTicket("./live/providers"), { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && data.ok !== false) populateVoiceProviders(data);
+    }
+  } catch {}
+}
+
+function setVoiceCaption(role, chunk, { append = false } = {}) {
+  const prefix = role === "user" ? "你：" : role === "model" ? "AI：" : "";
+  if (append && voiceCaptionRole === role && voiceCaption.textContent.startsWith(prefix)) {
+    voiceCaption.textContent += chunk;
+  } else {
+    voiceCaptionRole = role;
+    voiceCaption.textContent = `${prefix}${chunk}`;
+  }
+  voiceCaption.scrollTop = voiceCaption.scrollHeight;
+}
+
+function unlockVoiceAudioSync() {
+  // iOS Safari requires creating and resuming AudioContext synchronously inside the user tap gesture.
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    if (!voicePlayCtx || voicePlayCtx.state === "closed") {
+      voicePlayCtx = new AudioCtx();
+    }
+    if (voicePlayCtx.state === "suspended") {
+      void voicePlayCtx.resume();
+    }
+  } catch {}
+  try {
+    if (!voiceMicCtx || voiceMicCtx.state === "closed") {
+      voiceMicCtx = new AudioCtx();
+    }
+    if (voiceMicCtx.state === "suspended") {
+      void voiceMicCtx.resume();
+    }
+  } catch {}
+}
+
+function stopVoicePlayback() {
+  for (const s of voiceActiveSources) {
+    try { s.stop(); } catch {}
+  }
+  voiceActiveSources = [];
+  voicePcmCarryByte = null;
+  if (voicePlayCtx) {
+    try { voiceNextPlayTime = voicePlayCtx.currentTime; } catch {}
+  }
+}
+
+function playVoicePcm(base64, sampleRate = voiceOutputRate || 24000) {
+  const rate = Math.max(8000, Math.min(48000, Number(sampleRate) || 24000));
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  if (!voicePlayCtx || voicePlayCtx.state === "closed") voicePlayCtx = new AudioCtx();
+  if (voicePlayCtx.state === "suspended") void voicePlayCtx.resume();
+
+  const bin = atob(base64);
+  const offset = voicePcmCarryByte !== null ? 1 : 0;
+  const totalBytes = bin.length + offset;
+  if (totalBytes < 2) {
+    if (bin.length === 1) voicePcmCarryByte = bin.charCodeAt(0);
+    return;
+  }
+  const evenBytes = totalBytes - (totalBytes & 1);
+  const buf = new Uint8Array(evenBytes);
+  if (voicePcmCarryByte !== null) {
+    buf[0] = voicePcmCarryByte;
+    voicePcmCarryByte = null;
+  }
+  const copyLen = evenBytes - offset;
+  for (let i = 0; i < copyLen; i++) buf[i + offset] = bin.charCodeAt(i);
+  if (totalBytes & 1) {
+    voicePcmCarryByte = bin.charCodeAt(bin.length - 1);
+  }
+
+  const sampleCount = evenBytes >> 1;
+  const view = new DataView(buf.buffer);
+  const audioBuf = voicePlayCtx.createBuffer(1, sampleCount, rate);
+  const chan = audioBuf.getChannelData(0);
+  for (let i = 0; i < sampleCount; i++) {
+    chan[i] = view.getInt16(i * 2, true) / 32768;
+  }
+  const src = voicePlayCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(voicePlayCtx.destination);
+  const now = voicePlayCtx.currentTime;
+  const startAt = voiceNextPlayTime > now + 0.005 ? voiceNextPlayTime : now + 0.04;
+  src.start(startAt);
+  voiceNextPlayTime = startAt + audioBuf.duration;
+  voiceActiveSources.push(src);
+  src.onended = () => {
+    voiceActiveSources = voiceActiveSources.filter((x) => x !== src);
+  };
+}
+
+function uint8ToBase64(u8) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < u8.length; i += chunk) {
+    bin += String.fromCharCode(...u8.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function resampleFloat32ToInt16Base64(float32, inRate, targetRate) {
+  const outRate = Math.max(8000, Math.min(48000, Number(targetRate) || 16000));
+  if (inRate === outRate) {
+    const out = new Int16Array(float32.length);
+    for (let i = 0; i < float32.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32[i] || 0));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return uint8ToBase64(new Uint8Array(out.buffer));
+  }
+  const ratio = inRate / outRate;
+  const outLen = Math.max(1, Math.floor(float32.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += float32[j] || 0;
+    const s = Math.max(-1, Math.min(1, sum / (end - start)));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return uint8ToBase64(new Uint8Array(out.buffer));
+}
+
+function createMicWorkletUrl() {
+  const src = `
+class CloudDiveMicProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.targetRate = (options && options.processorOptions && options.processorOptions.targetRate) || 16000;
+    this.buffer = [];
+    this.port.onmessage = (e) => {
+      if (e.data && e.data.type === "setTargetRate" && e.data.targetRate > 0) {
+        this.targetRate = e.data.targetRate;
+        this.buffer = [];
+      }
+    };
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch || !ch.length) return true;
+    for (let i = 0; i < ch.length; i++) this.buffer.push(ch[i]);
+    const needed = Math.max(1024, Math.floor(sampleRate * 0.085));
+    if (this.buffer.length >= needed) {
+      const ratio = sampleRate / this.targetRate;
+      const outLen = Math.max(1, Math.floor(this.buffer.length / ratio));
+      const out = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(this.buffer.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let sum = 0;
+        for (let j = start; j < end; j++) sum += this.buffer[j];
+        const s = Math.max(-1, Math.min(1, sum / (end - start)));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      this.buffer = [];
+      this.port.postMessage(out.buffer, [out.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor("clouddive-mic-processor", CloudDiveMicProcessor);
+`;
+  return URL.createObjectURL(new Blob([src], { type: "application/javascript" }));
+}
+
+function captureCanvasFrame640() {
+  if (!rendered || activeCodec === "novnc") return "";
+  if (!captureCanvas) {
+    captureCanvas = document.createElement("canvas");
+    captureCtx = captureCanvas.getContext("2d");
+  }
+  if (captureCanvas.width !== 640 || captureCanvas.height !== 400) {
+    captureCanvas.width = 640;
+    captureCanvas.height = 400;
+  }
+  if (!captureCtx) return "";
+  try {
+    captureCtx.drawImage(videoCanvas, 0, 0, 640, 400);
+    const dataUrl = captureCanvas.toDataURL("image/jpeg", 0.55);
+    const comma = dataUrl.indexOf(",");
+    return comma > 0 ? dataUrl.slice(comma + 1) : "";
+  } catch {
+    return "";
+  }
+}
+
+function sendBuiltInCanvasFrame(force = false) {
+  if (!voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
+  const b64 = captureCanvasFrame640();
+  if (b64) {
+    try { voiceWs.send(JSON.stringify({ type: "frame", data: b64, force })); } catch {}
+  }
+}
+
+function stopVoiceVisionTimer() {
+  if (voiceVisionTimer) {
+    clearInterval(voiceVisionTimer);
+    voiceVisionTimer = null;
+  }
+}
+
+function startVoiceVisionTimer() {
+  stopVoiceVisionTimer();
+  sendBuiltInCanvasFrame(true);
+  voiceVisionTimer = setInterval(() => {
+    sendBuiltInCanvasFrame(false);
+  }, 2000);
+}
+
+async function startBuiltInMic() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setVoiceCaption("system", "当前浏览器不支持麦克风，可直接输入文字指令");
+    return;
+  }
+  try {
+    voiceMicStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+    });
+    if (!voiceActive) {
+      voiceMicStream.getTracks().forEach((t) => t.stop());
+      voiceMicStream = null;
+      return;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!voiceMicCtx || voiceMicCtx.state === "closed") voiceMicCtx = new AudioCtx();
+    if (voiceMicCtx.state === "suspended") await voiceMicCtx.resume().catch(() => {});
+
+    voiceMicSource = voiceMicCtx.createMediaStreamSource(voiceMicStream);
+    voiceMicGain = voiceMicCtx.createGain();
+    voiceMicGain.gain.value = 0;
+
+    let workletOk = false;
+    if (voiceMicCtx.audioWorklet && typeof AudioWorkletNode === "function") {
+      try {
+        voiceWorkletUrl = createMicWorkletUrl();
+        await voiceMicCtx.audioWorklet.addModule(voiceWorkletUrl);
+        if (!voiceActive) return;
+        const node = new AudioWorkletNode(voiceMicCtx, "clouddive-mic-processor", {
+          processorOptions: { targetRate: voiceInputRate },
+        });
+        node.port.onmessage = (e) => {
+          if (voiceMuted || !voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
+          const b64 = uint8ToBase64(new Uint8Array(e.data));
+          voiceWs.send(JSON.stringify({ type: "audio", data: b64 }));
+        };
+        voiceMicNode = node;
+        voiceMicSource.connect(node);
+        node.connect(voiceMicGain);
+        voiceMicGain.connect(voiceMicCtx.destination);
+        workletOk = true;
+      } catch {
+        if (voiceWorkletUrl) {
+          try { URL.revokeObjectURL(voiceWorkletUrl); } catch {}
+          voiceWorkletUrl = null;
+        }
+      }
+    }
+    if (!workletOk && typeof voiceMicCtx.createScriptProcessor === "function") {
+      const sp = voiceMicCtx.createScriptProcessor(2048, 1, 1);
+      sp.onaudioprocess = (e) => {
+        if (voiceMuted || !voiceWs || voiceWs.readyState !== WebSocket.OPEN) return;
+        const b64 = resampleFloat32ToInt16Base64(
+          e.inputBuffer.getChannelData(0),
+          voiceMicCtx.sampleRate,
+          voiceInputRate,
+        );
+        voiceWs.send(JSON.stringify({ type: "audio", data: b64 }));
+      };
+      voiceMicNode = sp;
+      voiceMicSource.connect(sp);
+      sp.connect(voiceMicGain);
+      voiceMicGain.connect(voiceMicCtx.destination);
+    }
+  } catch (err) {
+    setVoiceCaption("system", `麦克风不可用（${err?.message || "未授权"}），仍可直接发文字指令`);
+  }
+}
+
+async function stopBuiltInVoice() {
+  voiceActive = false;
+  voiceMuted = false;
+  stopVoiceVisionTimer();
+  stopVoicePlayback();
+  if (voiceMicNode) { try { voiceMicNode.disconnect(); } catch {} voiceMicNode = null; }
+  if (voiceMicSource) { try { voiceMicSource.disconnect(); } catch {} voiceMicSource = null; }
+  if (voiceMicGain) { try { voiceMicGain.disconnect(); } catch {} voiceMicGain = null; }
+  if (voiceWorkletUrl) { try { URL.revokeObjectURL(voiceWorkletUrl); } catch {} voiceWorkletUrl = null; }
+  if (voiceMicStream) { voiceMicStream.getTracks().forEach((t) => t.stop()); voiceMicStream = null; }
+  if (voiceWs) {
+    const old = voiceWs;
+    voiceWs = null;
+    try { old.onclose = null; old.onerror = null; old.close(); } catch {}
+  }
+  voiceStrip.style.display = "none";
+  voiceMuteBtn.classList.remove("muted");
+  voiceMuteBtn.textContent = "🔇";
+  updateHud();
+}
+
+function updateVoiceInputSampleRate(rate) {
+  if (!Number.isFinite(Number(rate)) || Number(rate) <= 0) return;
+  voiceInputRate = Number(rate);
+  if (voiceMicNode && voiceMicNode.port) {
+    try { voiceMicNode.port.postMessage({ type: "setTargetRate", targetRate: voiceInputRate }); } catch {}
+  }
+}
+
+function startBuiltInVoice() {
+  if (!liveInfo.available) {
+    showToast("容器尚未配置实时语音 Key（支持千问/智谱/Gemini/OpenAI）", 2600);
+    return;
+  }
+  unlockVoiceAudioSync();
+  voiceActive = true;
+  voiceMuted = false;
+  voiceStripCollapsed = false;
+  voiceStrip.classList.remove("collapsed");
+  voiceCollapseBtn.textContent = "—";
+  voiceStrip.style.display = "flex";
+  voiceDot.className = "";
+  voiceStatusLabel.textContent = "正在连接实时语音...";
+  setVoiceCaption("system", "正在建立实时连接…");
+  autoCollapseHudIfMobile();
+  updateHud();
+
+  const qs = new URLSearchParams({ lang: "cmn-CN" });
+  if (selectedVoiceProvider) qs.set("provider", selectedVoiceProvider);
+  const ws = new WebSocket(wsUrl(`./live?${qs.toString()}`));
+  voiceWs = ws;
+
+  ws.onmessage = (evt) => {
+    if (voiceWs !== ws) return;
+    let msg;
+    try { msg = JSON.parse(evt.data); } catch { return; }
+    if (msg.type === "session_meta") {
+      if (msg.provider) {
+        selectedVoiceProvider = msg.provider;
+        voiceProviderSelect.value = msg.provider;
+        voiceStripProvider.value = msg.provider;
+      }
+      if (msg.inputSampleRate) updateVoiceInputSampleRate(msg.inputSampleRate);
+      if (msg.outputSampleRate) voiceOutputRate = Number(msg.outputSampleRate);
+      voiceStatusLabel.textContent = `连接 ${msg.label || msg.provider}...`;
+    } else if (msg.type === "ready") {
+      if (msg.inputSampleRate) updateVoiceInputSampleRate(msg.inputSampleRate);
+      if (msg.outputSampleRate) voiceOutputRate = Number(msg.outputSampleRate);
+      voiceDot.className = "live";
+      voiceStatusLabel.textContent = `${msg.label || msg.provider} · 聆听中`;
+      setVoiceCaption("system", "已连接，请直接开口说话或输入指令");
+      startVoiceVisionTimer();
+      if (!voiceMicStream) void startBuiltInMic();
+    } else if (msg.type === "audio") {
+      playVoicePcm(msg.data, msg.sampleRate || voiceOutputRate);
+    } else if (msg.type === "interrupted") {
+      stopVoicePlayback();
+      voiceCaptionRole = "";
+    } else if (msg.type === "turn_state" && msg.turnComplete) {
+      voicePcmCarryByte = null;
+      voiceCaptionRole = "";
+    } else if (msg.type === "transcript") {
+      setVoiceCaption(msg.role === "user" ? "user" : "model", msg.text || "", { append: true });
+    } else if (msg.type === "tool_call") {
+      setVoiceCaption("system", `执行操作: ${msg.name}(${msg.args?.action || msg.args?.type || ""})`);
+    } else if (msg.type === "tool_result") {
+      if (!msg.ok) setVoiceCaption("system", `${msg.name} 失败: ${msg.error || "错误"}`);
+    } else if (msg.type === "request_client_frame") {
+      sendBuiltInCanvasFrame(Boolean(msg.force));
+    } else if (msg.type === "error") {
+      voiceDot.className = "err";
+      voiceStatusLabel.textContent = "语音异常";
+      setVoiceCaption("system", msg.message || "连接异常");
+    } else if (msg.type === "closed") {
+      voiceDot.className = "";
+      voiceStatusLabel.textContent = `连接已断开 (${msg.code || ""})`;
+      setVoiceCaption("system", `会话已断开（${msg.reason || msg.code || "closed"}），可点击 🎙️ 重连`);
+      stopVoiceVisionTimer();
+      stopVoicePlayback();
+    }
+  };
+  ws.onclose = () => {
+    if (voiceWs === ws && voiceActive) {
+      voiceDot.className = "";
+      voiceStatusLabel.textContent = "已断开";
+    }
+  };
+}
+
+function handleVoiceProviderChange(nextId) {
+  if (!nextId) return;
+  selectedVoiceProvider = nextId;
+  voiceProviderSelect.value = nextId;
+  voiceStripProvider.value = nextId;
+  if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
+    stopVoicePlayback();
+    voiceDot.className = "";
+    voiceStatusLabel.textContent = `切换到 ${nextId}...`;
+    setVoiceCaption("system", "正在切换厂商并重连…");
+    voiceWs.send(JSON.stringify({ type: "switch_provider", provider: nextId }));
+  } else {
+    showToast(`默认语音厂商已切换为 ${nextId}`, 1600);
+  }
+}
+
+voiceBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  if (voiceActive) void stopBuiltInVoice();
+  else startBuiltInVoice();
+});
+barVoiceBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  if (voiceActive) void stopBuiltInVoice();
+  else startBuiltInVoice();
+});
+voiceStopBtn.addEventListener("click", () => void stopBuiltInVoice());
+voiceMuteBtn.addEventListener("click", () => {
+  voiceMuted = !voiceMuted;
+  voiceMuteBtn.classList.toggle("muted", voiceMuted);
+  voiceMuteBtn.textContent = voiceMuted ? "🎙️" : "🔇";
+  if (voiceMuted && voiceWs?.readyState === WebSocket.OPEN) {
+    try { voiceWs.send(JSON.stringify({ type: "audio_end" })); } catch {}
+  }
+});
+voiceCollapseBtn.addEventListener("click", () => {
+  voiceStripCollapsed = !voiceStripCollapsed;
+  voiceStrip.classList.toggle("collapsed", voiceStripCollapsed);
+  voiceCollapseBtn.textContent = voiceStripCollapsed ? "字幕" : "—";
+});
+voiceProviderSelect.addEventListener("change", () => handleVoiceProviderChange(voiceProviderSelect.value));
+voiceStripProvider.addEventListener("change", () => handleVoiceProviderChange(voiceStripProvider.value));
+voiceTextForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const val = voiceTextInput.value.trim();
+  if (!val) return;
+  voiceTextInput.value = "";
+  if (voiceWs?.readyState === WebSocket.OPEN) {
+    setVoiceCaption("user", val);
+    voiceWs.send(JSON.stringify({ type: "text", text: val }));
+  }
+});
+
+// Initial bootstrap
+applyViewportTransform();
+updateHud();
+void fetchLiveProviders();
+void startStream(requestedMode);
+report("loaded");
+</script>
+</body>
+</html>
