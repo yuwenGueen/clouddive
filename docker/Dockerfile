@@ -96,6 +96,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/x11-input.mjs \
                 /opt/clouddive/runtime/shell-runner.mjs \
                 /opt/clouddive/runtime/env-policy.mjs \
+                /opt/clouddive/runtime/resolution.mjs \
                 /opt/clouddive/runtime/automation-client.mjs \
                 /opt/clouddive/runtime/stream.mjs \
                 /opt/clouddive/runtime/live-providers.mjs \
@@ -122,6 +123,8 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/x11-input.mjs \
     && node --check /opt/clouddive/runtime/shell-runner.mjs \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
+    && node --check /opt/clouddive/runtime/resolution.mjs \
+    && node --check /opt/clouddive/runtime/stream.mjs \
     && node --check /opt/clouddive/runtime/automation-client.mjs \
     && node --check /opt/clouddive/runtime/live-providers.mjs \
     && node --check /opt/clouddive/runtime/live-debug.mjs \

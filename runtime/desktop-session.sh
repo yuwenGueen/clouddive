@@ -18,6 +18,19 @@ VNC_PORT="${CLOUDDIVE_VNC_PORT:-5900}"
 NOVNC_WS_PORT="${CLOUDDIVE_NOVNC_PORT:-6080}"
 DISP="${DISPLAY:-:99}"
 CHROME_DIR="${WORKSPACE_DIR}/.clouddive/chrome"
+RAW_RESOLUTION="${CLOUDDIVE_RESOLUTION:-}"
+if [ -z "$RAW_RESOLUTION" ] && [ -f "${RUN_DIR}/resolution" ]; then
+  RAW_RESOLUTION="$(tr -d '[:space:]' < "${RUN_DIR}/resolution" 2>/dev/null || true)"
+fi
+DESK_W=1280
+DESK_H=800
+if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; then
+  CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
+  if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" node "${RUNTIME_DIR}/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then
+    DESK_W="$_rw"
+    DESK_H="$_rh"
+  fi
+fi
 
 # Scrub every sensitive environment variable according to runtime/env-policy.mjs
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/env-policy.mjs" ]; then
@@ -36,6 +49,7 @@ export SDL_IM_MODULE="fcitx"
 
 mkdir -p "$STATE_DIR" "$RUN_DIR" "$CHROME_DIR" "${WORKSPACE_DIR}/downloads"
 chmod 700 "$RUN_DIR" 2>/dev/null || true
+printf '%sx%s\n' "$DESK_W" "$DESK_H" > "${RUN_DIR}/resolution"
 
 tcp_ready() {
   local port="$1"
@@ -78,7 +92,7 @@ ensure_xvfb() {
   if [ ! -S "$xsock" ] || ! xdpyinfo -display "$DISP" >/dev/null 2>&1; then
     pkill -f "Xvfb ${DISP}" >/dev/null 2>&1 || true
     rm -f "/tmp/.X${disp_num}-lock" "$xsock"
-    nohup setsid Xvfb "$DISP" -screen 0 1280x800x24 -ac +extension RANDR +render -noreset \
+    nohup setsid Xvfb "$DISP" -screen 0 "${DESK_W}x${DESK_H}x24" -ac +extension RANDR +render -noreset \
       </dev/null >>"${RUN_DIR}/xvfb.log" 2>&1 &
     for _ in $(seq 1 30); do
       if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
@@ -126,7 +140,7 @@ ensure_chrome() {
   if ! pgrep -f "[-]-user-data-dir=${CHROME_DIR}" >/dev/null 2>&1; then
     rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
     nohup setsid /usr/local/bin/clouddive-chrome \
-      --window-size=1280,800 --window-position=0,0 \
+      "--window-size=${DESK_W},${DESK_H}" --window-position=0,0 \
       </dev/null >>"${RUN_DIR}/chrome.log" 2>&1 &
   fi
   for _ in $(seq 1 75); do
@@ -174,6 +188,8 @@ ensure_automation_daemon() {
     --control-socket "$CONTROL_SOCK" \
     --cdp-url "http://127.0.0.1:${CDP_PORT}" \
     --display "$DISP" \
+    --width "$DESK_W" \
+    --height "$DESK_H" \
     </dev/null >>"${RUN_DIR}/automation-daemon.log" 2>&1 &
   for _ in $(seq 1 50); do
     if daemon_ready; then

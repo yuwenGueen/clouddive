@@ -6,9 +6,9 @@ export const DEFAULT_DESK_W = 1280;
 export const DEFAULT_DESK_H = 800;
 
 /**
- * Compute exact screen layout, scale, clamped pan, and CSS transform for a 1280x800 desktop
- * inside a viewport (vw x vh), supporting both normal orientation and forced 90deg clockwise
- * landscape fill with arbitrary zoom >= 1 and pan.
+ * Compute exact screen layout, scale, clamped pan, and CSS transform for a desktop (deskW x deskH,
+ * default 1280x800) inside a viewport (vw x vh), supporting both normal orientation and forced 90deg
+ * clockwise landscape fill with arbitrary zoom >= 1 and pan.
  */
 export function computeViewportLayout({
   vw,

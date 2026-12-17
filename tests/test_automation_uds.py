@@ -817,6 +817,70 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_dynamic_resolution_mapping_light_frame_and_daemon_rpc(self):
+        from automation.browser_engine import (
+            BrowserEngine,
+            _map_viewport_point_to_desktop,
+            _map_viewport_rect_to_desktop,
+        )
+        from automation.desktop_engine import DesktopEngine
+
+        win_1920 = {
+            "screenX": 0,
+            "screenY": 0,
+            "outerWidth": 1920,
+            "outerHeight": 1164,
+            "innerWidth": 1920,
+            "innerHeight": 1077,
+            "devicePixelRatio": 1,
+        }
+        mapped = _map_viewport_rect_to_desktop(
+            {"x": 1600, "y": 900, "width": 120, "height": 50},
+            win_1920,
+            desktop_width=1920,
+            desktop_height=1200,
+        )
+        self.assertEqual(mapped, {"x": 1660, "y": 1012, "box": {"x": 1600, "y": 987, "width": 120, "height": 50}})
+        # At 1920x1200, a 1400x800 box is within proportional threshold (1500x900)
+        wide = _map_viewport_rect_to_desktop(
+            {"x": 10, "y": 10, "width": 1400, "height": 800},
+            win_1920,
+            desktop_width=1920,
+            desktop_height=1200,
+        )
+        self.assertIn("box", wide)
+        pt = _map_viewport_point_to_desktop(1900, 1070, win_1920, desktop_width=1920, desktop_height=1200)
+        self.assertEqual(pt, {"x": 1900, "y": 1157})
+
+        # DesktopEngine proportional light frame & dynamic clamp
+        de = DesktopEngine(display=":99", width=1920, height=1080)
+        self.assertEqual(de._light_frame_size(640), (640, 360))
+        self.assertEqual(de._clamp_xy(2500, 1500), (1919, 1079))
+
+        # AutomationDaemon system.ping & system.set_resolution update both engines
+        async def run_rpc():
+            be = BrowserEngine(display=":99", width=1920, height=1200)
+            de2 = DesktopEngine(display=":99", width=1920, height=1200)
+            daemon = AutomationDaemon(Path(tempfile.gettempdir()) / "unused-cd-res.sock", browser_engine=be, desktop_engine=de2)
+            ping = await daemon.dispatch_rpc({"jsonrpc": "2.0", "id": 1, "method": "system.ping", "params": {}})
+            self.assertEqual(ping["result"]["width"], 1920)
+            self.assertEqual(ping["result"]["height"], 1200)
+
+            upd = await daemon.dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 2, "method": "system.set_resolution", "params": {"width": 2560, "height": 1440}}
+            )
+            self.assertEqual(upd["result"], {"ok": True, "width": 2560, "height": 1440})
+            self.assertEqual((be.width, be.height), (2560, 1440))
+            self.assertEqual((de2.width, de2.height), (2560, 1440))
+            self.assertEqual(de2._light_frame_size(640), (640, 360))
+
+            bad = await daemon.dispatch_rpc(
+                {"jsonrpc": "2.0", "id": 3, "method": "system.set_resolution", "params": {"width": 1281, "height": 800}}
+            )
+            self.assertIn("error", bad)
+
+        asyncio.run(run_rpc())
+
 
 if __name__ == "__main__":
     unittest.main()

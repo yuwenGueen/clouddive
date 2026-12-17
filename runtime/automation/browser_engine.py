@@ -269,8 +269,14 @@ def _resolve_viewport_transform(win_metrics: Any) -> tuple[float, float, float, 
     return sx + chrome_x_diff / 2.0, sy + chrome_y_diff, iw, ih, scale
 
 
-def _map_viewport_rect_to_desktop(rect: Any, win_metrics: Any) -> dict[str, Any] | None:
-    """Convert a viewport-relative element bounding rect to clamped 1280x800 X11 desktop overlay coords."""
+def _map_viewport_rect_to_desktop(
+    rect: Any,
+    win_metrics: Any,
+    *,
+    desktop_width: int = DESKTOP_WIDTH,
+    desktop_height: int = DESKTOP_HEIGHT,
+) -> dict[str, Any] | None:
+    """Convert a viewport-relative element bounding rect to clamped X11 desktop overlay coords."""
     if not isinstance(rect, dict):
         return None
     rx = _finite_number(rect.get("x"))
@@ -283,6 +289,8 @@ def _map_viewport_rect_to_desktop(rect: Any, win_metrics: Any) -> dict[str, Any]
     if tf is None:
         return None
     origin_x, origin_y, iw, ih, scale = tf
+    dw = max(1, int(desktop_width))
+    dh = max(1, int(desktop_height))
 
     vx1 = max(0.0, min(iw, rx))
     vy1 = max(0.0, min(ih, ry))
@@ -295,26 +303,35 @@ def _map_viewport_rect_to_desktop(rect: Any, win_metrics: Any) -> dict[str, Any]
     dy1 = origin_y + vy1 * scale
     dx2 = origin_x + vx2 * scale
     dy2 = origin_y + vy2 * scale
-    if dx2 <= 0 or dy2 <= 0 or dx1 >= DESKTOP_WIDTH or dy1 >= DESKTOP_HEIGHT:
+    if dx2 <= 0 or dy2 <= 0 or dx1 >= dw or dy1 >= dh:
         return None
 
-    cx1 = _clamp_int(dx1, 0, DESKTOP_WIDTH)
-    cy1 = _clamp_int(dy1, 0, DESKTOP_HEIGHT)
-    cx2 = _clamp_int(dx2, 0, DESKTOP_WIDTH)
-    cy2 = _clamp_int(dy2, 0, DESKTOP_HEIGHT)
+    cx1 = _clamp_int(dx1, 0, dw)
+    cy1 = _clamp_int(dy1, 0, dh)
+    cx2 = _clamp_int(dx2, 0, dw)
+    cy2 = _clamp_int(dy2, 0, dh)
     hint: dict[str, Any] = {
-        "x": _clamp_int((cx1 + cx2) / 2.0, 0, DESKTOP_WIDTH),
-        "y": _clamp_int((cy1 + cy2) / 2.0, 0, DESKTOP_HEIGHT),
+        "x": _clamp_int((cx1 + cx2) / 2.0, 0, dw),
+        "y": _clamp_int((cy1 + cy2) / 2.0, 0, dh),
     }
     bw = cx2 - cx1
     bh = cy2 - cy1
-    if 4 <= bw <= 1000 and 4 <= bh <= 600:
+    max_bw = int(round(dw * 1000 / DESKTOP_WIDTH))
+    max_bh = int(round(dh * 600 / DESKTOP_HEIGHT))
+    if 4 <= bw <= max_bw and 4 <= bh <= max_bh:
         hint["box"] = {"x": cx1, "y": cy1, "width": bw, "height": bh}
     return hint
 
 
-def _map_viewport_point_to_desktop(x: Any, y: Any, win_metrics: Any) -> dict[str, Any] | None:
-    """Convert a viewport-relative point to clamped 1280x800 X11 desktop overlay coords."""
+def _map_viewport_point_to_desktop(
+    x: Any,
+    y: Any,
+    win_metrics: Any,
+    *,
+    desktop_width: int = DESKTOP_WIDTH,
+    desktop_height: int = DESKTOP_HEIGHT,
+) -> dict[str, Any] | None:
+    """Convert a viewport-relative point to clamped X11 desktop overlay coords."""
     px = _finite_number(x)
     py = _finite_number(y)
     if px is None or py is None:
@@ -323,13 +340,15 @@ def _map_viewport_point_to_desktop(x: Any, y: Any, win_metrics: Any) -> dict[str
     if tf is None:
         return None
     origin_x, origin_y, iw, ih, scale = tf
+    dw = max(1, int(desktop_width))
+    dh = max(1, int(desktop_height))
     if px < 0 or py < 0 or px > iw or py > ih:
         return None
     dx = origin_x + px * scale
     dy = origin_y + py * scale
-    if dx < 0 or dy < 0 or dx > DESKTOP_WIDTH or dy > DESKTOP_HEIGHT:
+    if dx < 0 or dy < 0 or dx > dw or dy > dh:
         return None
-    return {"x": _clamp_int(dx, 0, DESKTOP_WIDTH), "y": _clamp_int(dy, 0, DESKTOP_HEIGHT)}
+    return {"x": _clamp_int(dx, 0, dw), "y": _clamp_int(dy, 0, dh)}
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -541,6 +560,8 @@ class BrowserEngine:
         run_dir: str | Path | None = None,
         downloads_dir: str | Path | None = None,
         display: str | None = None,
+        width: int = DESKTOP_WIDTH,
+        height: int = DESKTOP_HEIGHT,
     ):
         self.cdp_url = cdp_url or os.environ.get("CLOUDDIVE_CDP_URL", "http://127.0.0.1:9222")
         self.run_dir = Path(run_dir or os.environ.get("CLOUDDIVE_RUN_DIR", "/tmp/clouddive-run"))
@@ -548,11 +569,17 @@ class BrowserEngine:
             downloads_dir or Path(os.environ.get("CLOUDDIVE_WORKSPACE", "/workspace")) / "downloads"
         )
         self.display = display or os.environ.get("DISPLAY", ":99")
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
         self._playwright = None
         self._browser = None
         self._context = None
         self._active_page = None
         self._lock = asyncio.Lock()
+
+    def set_resolution(self, width: int, height: int) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
 
     @property
     def connected(self) -> bool:
@@ -596,7 +623,7 @@ class BrowserEngine:
             await self._reset_connection()
             raise
         contexts = self._browser.contexts
-        self._context = contexts[0] if contexts else await self._browser.new_context(viewport={"width": 1280, "height": 800})
+        self._context = contexts[0] if contexts else await self._browser.new_context(viewport={"width": self.width, "height": self.height})
 
     def _valid_pages(self) -> list[Any]:
         if self._context is None:
@@ -834,22 +861,33 @@ class BrowserEngine:
         return None, ""
 
     async def _compute_element_overlay(self, elem: Any) -> dict[str, Any] | None:
-        """Best-effort element center & box in 1280x800 desktop coordinates; never raises."""
+        """Best-effort element center & box in X11 desktop coordinates; never raises."""
         try:
             raw = await asyncio.wait_for(elem.evaluate(ELEMENT_OVERLAY_PROBE_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
         except Exception:
             return None
         if not isinstance(raw, dict):
             return None
-        return _map_viewport_rect_to_desktop(raw.get("rect"), raw.get("window"))
+        return _map_viewport_rect_to_desktop(
+            raw.get("rect"),
+            raw.get("window"),
+            desktop_width=self.width,
+            desktop_height=self.height,
+        )
 
     async def _compute_viewport_point_overlay(self, page: Any, x: float, y: float) -> dict[str, Any] | None:
-        """Best-effort viewport point in 1280x800 desktop coordinates; never raises."""
+        """Best-effort viewport point in X11 desktop coordinates; never raises."""
         try:
             metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
         except Exception:
             return None
-        return _map_viewport_point_to_desktop(x, y, metrics)
+        return _map_viewport_point_to_desktop(
+            x,
+            y,
+            metrics,
+            desktop_width=self.width,
+            desktop_height=self.height,
+        )
 
     async def _capture_screenshot(self, page: Any, *, full_page: bool = False, custom_path: str | None = None) -> str:
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -978,6 +1016,9 @@ class BrowserEngine:
                 "count": len(collected.get("elements") or []),
                 "elements": collected.get("elements") or [],
                 "snapshot": formatted,
+                "width": self.width,
+                "height": self.height,
+                "viewport": collected.get("viewport"),
             }
 
         elif action == "read":

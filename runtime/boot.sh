@@ -109,6 +109,24 @@ if [ "$RESTORE_RC" -eq 0 ] && [ ! -f "$STATE_DIR/restore-failed" ]; then
   printf '{"savedAt":"boot-clean","reason":"boot"}\n' > "$STATE_DIR/saved-clean"
 fi
 
+# Resolve desktop resolution once (single source of truth shared by gateway, Xvfb, Chrome, and automation daemon).
+DESK_W=1280
+DESK_H=800
+RAW_RESOLUTION="${CLOUDDIVE_RESOLUTION:-}"
+if [ -z "$RAW_RESOLUTION" ] && [ -f "$RUN_DIR/resolution" ]; then
+  RAW_RESOLUTION="$(tr -d '[:space:]' < "$RUN_DIR/resolution" 2>/dev/null || true)"
+fi
+if command -v node >/dev/null 2>&1 && [ -f "$RUNTIME_DIR/resolution.mjs" ]; then
+  CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
+  if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" node "$RUNTIME_DIR/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then
+    DESK_W="$_rw"
+    DESK_H="$_rh"
+  fi
+fi
+export CLOUDDIVE_RESOLUTION="${DESK_W}x${DESK_H}"
+printf '%sx%s\n' "$DESK_W" "$DESK_H" > "$RUN_DIR/resolution"
+echo "[clouddive] resolved desktop resolution: ${CLOUDDIVE_RESOLUTION} (requested=${RAW_RESOLUTION:-default})"
+
 # Start single-port authenticated gateway + in-memory control hub + idle watchdog detached.
 if ! curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
   nohup setsid node --dns-result-order=ipv4first "$RUNTIME_DIR/server.mjs" </dev/null >>"$STATE_DIR/server.log" 2>&1 &

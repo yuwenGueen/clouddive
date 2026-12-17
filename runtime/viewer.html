@@ -16,6 +16,8 @@
     --cd-sar: env(safe-area-inset-right, 0px);
     --cd-sab: env(safe-area-inset-bottom, 0px);
     --cd-sal: env(safe-area-inset-left, 0px);
+    --cd-desk-w: 1280px;
+    --cd-desk-h: 800px;
   }
   #safeAreaProbe {
     position: fixed; top: 0; left: 0; width: 0; height: 0;
@@ -32,20 +34,20 @@
     background: radial-gradient(circle at 50% 45%, #111622 0%, #090b10 72%);
   }
   #desktopBox {
-    position: absolute; left: 0; top: 0; width: 1280px; height: 800px;
+    position: absolute; left: 0; top: 0; width: var(--cd-desk-w); height: var(--cd-desk-h);
     transform-origin: 0 0; will-change: transform;
   }
   #videoCanvas {
-    position: absolute; inset: 0; width: 1280px; height: 800px;
+    position: absolute; inset: 0; width: var(--cd-desk-w); height: var(--cd-desk-h);
     display: block; outline: none; background: #090b10;
     image-rendering: auto;
   }
   #novncScreen {
-    position: absolute; inset: 0; display: none; width: 1280px; height: 800px;
+    position: absolute; inset: 0; display: none; width: var(--cd-desk-w); height: var(--cd-desk-h);
   }
   #novncScreen > div { background: #090b10 !important; }
   #overlayFrame {
-    position: absolute; inset: 0; width: 1280px; height: 800px;
+    position: absolute; inset: 0; width: var(--cd-desk-w); height: var(--cd-desk-h);
     pointer-events: none; z-index: 10; overflow: visible;
   }
   #overlaySvg {
@@ -179,10 +181,12 @@
   #dot.err { background: #ef4444; }
   #dot.offline { background: #64748b; }
   #dot.saving { background: #38bdf8; box-shadow: 0 0 8px rgba(56,189,248,0.75); }
-  #metrics {
+  #metrics, #resBadge {
     font-variant-numeric: tabular-nums; color: #94a3b8;
     padding: 2px 8px; border-radius: 999px; background: rgba(255,255,255,0.06);
+    white-space: nowrap;
   }
+  #resBadge { color: #cbd5e1; cursor: default; }
   #hud button {
     border: none; border-radius: 999px; padding: 5px 10px; cursor: pointer;
     font-size: 12px; font-weight: 500; background: #2563eb; color: #fff;
@@ -497,6 +501,7 @@
   <div id="hudExtras">
     <span id="statusText">Connecting...</span>
     <span id="metrics">Stream...</span>
+    <span id="resBadge" title="桌面分辨率在启动期生效；修改请运行 clouddive up --resolution auto|1920x1200（运行中需先 down 再 up）">1280×800</span>
     <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
     <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
     <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
@@ -529,8 +534,9 @@ function loadRfbCtor() {
   return rfbCtorPromise;
 }
 
-const DESK_W = DEFAULT_DESK_W;
-const DESK_H = DEFAULT_DESK_H;
+let DESK_W = DEFAULT_DESK_W;
+let DESK_H = DEFAULT_DESK_H;
+let resolutionSwitchable = false;
 const params = new URLSearchParams(location.search);
 const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
 const embedTicket = hashParams.get("ticket") || params.get("ticket") || "";
@@ -575,6 +581,7 @@ const safeAreaProbe = document.getElementById("safeAreaProbe");
 const dot = document.getElementById("dot");
 const statusText = document.getElementById("statusText");
 const metricsEl = document.getElementById("metrics");
+const resBadgeEl = document.getElementById("resBadge");
 const toggleBtn = document.getElementById("toggleBtn");
 const hudMenuBtn = document.getElementById("hudMenuBtn");
 const landscapeBtn = document.getElementById("landscapeBtn");
@@ -625,6 +632,7 @@ const videoCanvas = document.getElementById("videoCanvas");
 const videoCtx = videoCanvas.getContext("2d");
 const novncScreen = document.getElementById("novncScreen");
 const overlayFrame = document.getElementById("overlayFrame");
+const overlaySvg = document.getElementById("overlaySvg");
 const overlayShapes = document.getElementById("overlayShapes");
 const overlayCallouts = document.getElementById("overlayCallouts");
 const overlayCursorHost = document.getElementById("overlayCursorHost");
@@ -730,10 +738,12 @@ let streamWs = null;
 let streamReconnectTimer = null;
 let decoder = null;
 let decoderCodec = "";
+let decoderDims = "";
 let decoderNeedsKey = true;
 let highProfileFailed = false;
 let h264SupportProbed = false;
 const h264CodecSupport = new Map();
+const failedH264Codecs = new Set();
 let novncRfb = null;
 let framesInWindow = 0;
 let currentFps = 0;
@@ -1101,7 +1111,7 @@ function notifyStreamActivity() {
 }
 
 function toggleQuality() {
-  const highUsable = !highProfileFailed && (!h264SupportProbed || h264CodecSupport.get(AVC_HIGH) !== false);
+  const highUsable = !highProfileFailed && !failedH264Codecs.has(lastHelloAvcCodec) && (!h264SupportProbed || h264CodecSupport.get(AVC_HIGH) !== false);
   const order = activeCodec === "h264" && !highUsable ? ["sd"] : ["hd", "ultra", "sd"];
   const idx = order.indexOf(requestedQuality);
   const next = order[(idx + 1) % order.length];
@@ -1153,6 +1163,33 @@ function positionTopCallouts() {
     safeTop: safe.top,
   });
   overlayCallouts.style.setProperty("--cd-callout-top", `${topPx}px`);
+}
+
+function applyDesktopResolution(nextW, nextH) {
+  const w = Math.round(Number(nextW));
+  const h = Math.round(Number(nextH));
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w < 64 || h < 64 || w > 7680 || h > 4320) {
+    return false;
+  }
+  const changed = w !== DESK_W || h !== DESK_H;
+  DESK_W = w;
+  DESK_H = h;
+  document.documentElement.style.setProperty("--cd-desk-w", `${DESK_W}px`);
+  document.documentElement.style.setProperty("--cd-desk-h", `${DESK_H}px`);
+  if (videoCanvas.width !== DESK_W || videoCanvas.height !== DESK_H) {
+    videoCanvas.width = DESK_W;
+    videoCanvas.height = DESK_H;
+  }
+  overlaySvg?.setAttribute("viewBox", `0 0 ${DESK_W} ${DESK_H}`);
+  if (resBadgeEl) {
+    resBadgeEl.textContent = `${DESK_W}×${DESK_H}`;
+  }
+  if (changed) {
+    applyViewportTransform();
+    updateHud();
+    report("resolution_changed", { width: DESK_W, height: DESK_H, resolutionSwitchable });
+  }
+  return changed;
 }
 
 function applyViewportTransform() {
@@ -1448,9 +1485,9 @@ function renderOverlays(items) {
     const lbl = cursorEl.querySelector(".skydive-cursor-label");
     lbl.textContent = cursorItem.label || "AI";
     lbl.style.display = cursorItem.label ? "block" : "none";
-    lbl.style.left = cursorItem.x > 1040 ? "-6px" : "18px";
-    lbl.style.top = cursorItem.y > 760 ? "-24px" : "14px";
-    lbl.style.transform = cursorItem.x > 1040 ? "translateX(-100%)" : "";
+    lbl.style.left = cursorItem.x > Math.max(120, DESK_W - 240) ? "-6px" : "18px";
+    lbl.style.top = cursorItem.y > Math.max(60, DESK_H - 40) ? "-24px" : "14px";
+    lbl.style.transform = cursorItem.x > Math.max(120, DESK_W - 240) ? "translateX(-100%)" : "";
     const clickKey = `${cursorItem.createdAt || 0}:${cursorItem.clickSeq || 0}`;
     if (cursorItem.click && clickKey !== lastCursorClickKey) {
       lastCursorClickKey = clickKey;
@@ -1467,13 +1504,26 @@ function renderOverlays(items) {
 // ---------------------------------------------------------------------------
 // Dual-Mode High-Speed Video Engine (WebCodecs H.264 + 4:4:4 Crisp Still / MJPEG / noVNC)
 // ---------------------------------------------------------------------------
-async function canUseWebCodecsH264(avcCodec = AVC_BASELINE) {
+function isBaselineAvcCodec(codec) {
+  return String(codec || "").toUpperCase().startsWith("AVC1.42");
+}
+
+function isHighAvcCodec(codec) {
+  return String(codec || "").toUpperCase().startsWith("AVC1.64");
+}
+
+async function canUseWebCodecsH264(avcCodec = AVC_BASELINE, { width = null, height = null } = {}) {
   if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") return false;
   try {
-    const res = await VideoDecoder.isConfigSupported({
+    const cfg = {
       codec: avcCodec,
       optimizeForLatency: true,
-    });
+    };
+    if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      cfg.codedWidth = Math.round(width);
+      cfg.codedHeight = Math.round(height);
+    }
+    const res = await VideoDecoder.isConfigSupported(cfg);
     return Boolean(res?.supported);
   } catch {
     return false;
@@ -1493,10 +1543,12 @@ async function probeH264Support() {
 
 function isH264CodecUsable(avcCodec) {
   const codec = avcCodec || AVC_BASELINE;
-  if (codec === AVC_HIGH && highProfileFailed) return false;
+  if (failedH264Codecs.has(codec)) return false;
+  if (isHighAvcCodec(codec) && highProfileFailed) return false;
   if (h264CodecSupport.has(codec)) return Boolean(h264CodecSupport.get(codec));
-  if (codec.startsWith("avc1.64") && (highProfileFailed || h264CodecSupport.get(AVC_HIGH) === false)) return false;
-  return h264CodecSupport.get(AVC_BASELINE) !== false;
+  if (isHighAvcCodec(codec) && h264CodecSupport.get(AVC_HIGH) === false) return false;
+  if (isBaselineAvcCodec(codec) && h264CodecSupport.get(AVC_BASELINE) === false) return false;
+  return h264CodecSupport.get(AVC_BASELINE) !== false || h264CodecSupport.get(AVC_HIGH) === true;
 }
 
 function teardownVideoStream() {
@@ -1512,6 +1564,7 @@ function teardownVideoStream() {
     decoder = null;
   }
   decoderCodec = "";
+  decoderDims = "";
   decoderNeedsKey = true;
   stillLock.reset();
 }
@@ -1590,8 +1643,12 @@ function paintImageBlob(uint8, isStill = false, existingTicket = null) {
 }
 
 function downgradeH264Decoder(ws) {
+  if (decoderCodec) {
+    failedH264Codecs.add(decoderCodec);
+    h264CodecSupport.set(decoderCodec, false);
+  }
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  if (decoderCodec !== AVC_BASELINE && !highProfileFailed && h264CodecSupport.get(AVC_BASELINE) !== false && requestedQuality !== "sd") {
+  if (isHighAvcCodec(decoderCodec) && !highProfileFailed && h264CodecSupport.get(AVC_BASELINE) !== false && requestedQuality !== "sd") {
     highProfileFailed = true;
     requestedQuality = "sd";
     stillLock.onLocalUnlock();
@@ -1606,14 +1663,17 @@ function downgradeH264Decoder(ws) {
 
 function ensureH264Decoder(avcCodec) {
   const nextCodec = avcCodec || lastHelloAvcCodec || AVC_BASELINE;
+  const nextDims = `${DESK_W}x${DESK_H}`;
   if (decoder && decoder.state !== "closed") {
-    if (decoderCodec === nextCodec) return;
+    if (decoderCodec === nextCodec && decoderDims === nextDims) return;
     try { decoder.close(); } catch {}
     decoder = null;
     decoderCodec = "";
+    decoderDims = "";
   }
   decoderNeedsKey = true;
   decoderCodec = nextCodec;
+  decoderDims = nextDims;
   decoder = new VideoDecoder({
     output: (frame) => {
       if (frameFrozen || !stillLock.shouldDrawVideoFrame(frame.timestamp)) {
@@ -1633,11 +1693,20 @@ function ensureH264Decoder(avcCodec) {
       downgradeH264Decoder(streamWs);
     },
   });
-  decoder.configure({
-    codec: nextCodec,
-    optimizeForLatency: true,
-    hardwareAcceleration: "prefer-hardware",
-  });
+  try {
+    decoder.configure({
+      codec: nextCodec,
+      codedWidth: DESK_W,
+      codedHeight: DESK_H,
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-hardware",
+    });
+  } catch {
+    try { decoder.close(); } catch {}
+    decoder = null;
+    decoderDims = "";
+    downgradeH264Decoder(streamWs);
+  }
 }
 
 async function startNoVnc() {
@@ -1674,6 +1743,11 @@ async function startNoVnc() {
     updateHud();
     syncOverlayRect();
     report("transport", { codec: "novnc" });
+  });
+  novncRfb.addEventListener("desktopresize", (evt) => {
+    const dw = evt?.detail?.width;
+    const dh = evt?.detail?.height;
+    if (dw && dh) applyDesktopResolution(dw, dh);
   });
   novncRfb.addEventListener("disconnect", () => {
     connected = false;
@@ -1733,24 +1807,47 @@ async function startStream(mode = requestedMode) {
           const prevCodec = activeCodec;
           const prevEffective = lastEffectiveQuality;
           const prevAvc = lastHelloAvcCodec;
+          if (typeof msg.resolutionSwitchable === "boolean") {
+            resolutionSwitchable = msg.resolutionSwitchable;
+          }
+          const dimsChanged =
+            msg.width !== undefined && msg.height !== undefined
+              ? applyDesktopResolution(msg.width, msg.height)
+              : false;
+          if (dimsChanged) {
+            highProfileFailed = false;
+            failedH264Codecs.clear();
+          }
           activeCodec = msg.codec;
           if (["sd", "hd", "ultra"].includes(msg.quality)) requestedQuality = msg.quality;
           lastEffectiveQuality = normalizeQualityParam(msg.effectiveQuality || msg.quality || requestedQuality);
           if (typeof msg.avcCodec === "string" && msg.avcCodec) lastHelloAvcCodec = msg.avcCodec;
           const streamReset =
-            prevCodec !== activeCodec || prevEffective !== lastEffectiveQuality || prevAvc !== lastHelloAvcCodec;
+            dimsChanged || prevCodec !== activeCodec || prevEffective !== lastEffectiveQuality || prevAvc !== lastHelloAvcCodec;
           stillLock.onHello({ stillProtocol: msg.stillProtocol, motionEpoch: msg.motionEpoch, resetLock: streamReset });
           if (streamReset) pendingStill = null;
           if (msg.codec === "h264") {
-            if (!isH264CodecUsable(lastHelloAvcCodec)) {
-              decoderCodec = lastHelloAvcCodec;
+            const codecToUse = lastHelloAvcCodec;
+            if (!isH264CodecUsable(codecToUse)) {
+              decoderCodec = codecToUse;
               downgradeH264Decoder(ws);
             } else {
-              ensureH264Decoder(lastHelloAvcCodec);
+              ensureH264Decoder(codecToUse);
+              if (!h264CodecSupport.has(codecToUse)) {
+                const probeW = DESK_W;
+                const probeH = DESK_H;
+                void canUseWebCodecsH264(codecToUse, { width: probeW, height: probeH }).then((ok) => {
+                  h264CodecSupport.set(codecToUse, ok);
+                  if (!ok && streamWs === ws && lastHelloAvcCodec === codecToUse && DESK_W === probeW && DESK_H === probeH) {
+                    decoderCodec = codecToUse;
+                    downgradeH264Decoder(ws);
+                  }
+                });
+              }
             }
           }
           updateHud();
-          report("transport", { codec: activeCodec, quality: requestedQuality, avcCodec: lastHelloAvcCodec });
+          report("transport", { codec: activeCodec, quality: requestedQuality, avcCodec: lastHelloAvcCodec, width: DESK_W, height: DESK_H });
         } else if (msg.type === "motion") {
           if (stillLock.onMotion(msg.epoch)) {
             pendingStill = null;
@@ -2587,8 +2684,8 @@ async function handleHostCommand(message) {
     updateHud();
   }
   if (message.type === "capture_frame") {
-    const maxW = Math.max(320, Math.min(1280, Number(message.maxWidth) || 640));
-    const maxH = Math.round((DESK_H / DESK_W) * maxW);
+    const maxW = Math.max(320, Math.min(DESK_W, Number(message.maxWidth) || 640));
+    const maxH = Math.max(2, Math.round(((DESK_H / DESK_W) * maxW) / 2) * 2);
     const q = Math.max(0.25, Math.min(0.9, Number(message.quality) || 0.55));
     if (!captureCanvas) {
       captureCanvas = document.createElement("canvas");
@@ -2702,17 +2799,19 @@ function setVoiceCaption(role, chunk, { append = false } = {}) {
 
 function captureCanvasFrame640() {
   if (!rendered || activeCodec === "novnc") return "";
+  const targetW = Math.max(2, Math.floor(Math.min(640, DESK_W) / 2) * 2);
+  const targetH = Math.max(2, Math.round(((DESK_H / DESK_W) * targetW) / 2) * 2);
   if (!captureCanvas) {
     captureCanvas = document.createElement("canvas");
     captureCtx = captureCanvas.getContext("2d");
   }
-  if (captureCanvas.width !== 640 || captureCanvas.height !== 400) {
-    captureCanvas.width = 640;
-    captureCanvas.height = 400;
+  if (captureCanvas.width !== targetW || captureCanvas.height !== targetH) {
+    captureCanvas.width = targetW;
+    captureCanvas.height = targetH;
   }
   if (!captureCtx) return "";
   try {
-    captureCtx.drawImage(videoCanvas, 0, 0, 640, 400);
+    captureCtx.drawImage(videoCanvas, 0, 0, targetW, targetH);
     const dataUrl = captureCanvas.toDataURL("image/jpeg", 0.55);
     const comma = dataUrl.indexOf(",");
     return comma > 0 ? dataUrl.slice(comma + 1) : "";
@@ -2900,6 +2999,16 @@ if (hudEl && typeof ResizeObserver === "function") {
 }
 applyViewportTransform();
 updateHud();
+void probeGatewayState().then((probe) => {
+  if (probe?.reachable && probe.data) {
+    if (typeof probe.data.resolutionSwitchable === "boolean") {
+      resolutionSwitchable = probe.data.resolutionSwitchable;
+    }
+    if (probe.data.width && probe.data.height) {
+      applyDesktopResolution(probe.data.width, probe.data.height);
+    }
+  }
+});
 void fetchLiveProviders();
 void startStream(requestedMode);
 report("loaded");

@@ -15,6 +15,13 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_HEIGHT,
+  DEFAULT_WIDTH,
+  PRESET_RESOLUTIONS,
+  computeLightFrameSize,
+  parseResolutionSpec,
+} from "../runtime/resolution.mjs";
+import {
   FRAME_H264_DELTA,
   FRAME_H264_KEY,
   FRAME_MOTION_JPEG,
@@ -35,7 +42,10 @@ import {
   detectStillFormat,
   encodeWsFrame,
   isH264Keyframe,
+  maxStillPngBytesFor,
   normalizeQuality,
+  resolveH264EncodingSpec,
+  resolveH264Level,
 } from "../runtime/stream.mjs";
 import {
   DEFAULT_DESK_H,
@@ -1376,6 +1386,242 @@ try {
   assert.equal(rBogus.headers.get("location"), "/viewer/index.html");
   assert.ok(viewerHtml.includes("avc1.640028") && viewerHtml.includes("probeH264Support"), "viewer.html must probe High profile support before configuring VideoDecoder");
   assert.ok(viewerHtml.includes("createStillLockState") && viewerHtml.includes("shouldDrawVideoFrame"), "viewer.html must use stillLock to protect crisp still frames while continuing H.264 decode");
+  assert.ok(viewerHtml.includes("function applyDesktopResolution(") && viewerHtml.includes('id="resBadge"'), "viewer.html must expose dynamic applyDesktopResolution and read-only #resBadge");
+  assert.ok(!/<button[^>]*id="resBadge"/.test(viewerHtml), "#resBadge must be read-only span, not a fake switch button");
+
+  // (i) Dynamic resolution parser, H.264 level/codec math, viewport inverse-mapping, and high-res gateway clamp
+  {
+    assert.equal(DEFAULT_WIDTH, 1280);
+    assert.equal(DEFAULT_HEIGHT, 800);
+    assert.deepEqual(parseResolutionSpec(""), { width: 1280, height: 800, resolution: "1280x800", spec: "default", source: "default", warning: null });
+    assert.deepEqual(parseResolutionSpec("default"), { width: 1280, height: 800, resolution: "1280x800", spec: "default", source: "default", warning: null });
+    assert.equal(parseResolutionSpec("auto", { cpuCount: 1 }).resolution, "1280x800");
+    assert.equal(parseResolutionSpec("auto", { cpuCount: 2 }).resolution, "1280x800");
+    assert.equal(parseResolutionSpec("auto", { cpuCount: 4 }).resolution, "1920x1200");
+    assert.equal(parseResolutionSpec("auto", { cpuCount: 16 }).resolution, "1920x1200");
+    assert.equal(parseResolutionSpec("1920X1080").resolution, "1920x1080");
+    assert.equal(parseResolutionSpec("2560x1440").resolution, "2560x1440");
+    assert.equal(parseResolutionSpec("640x480").resolution, "640x480");
+    assert.equal(parseResolutionSpec("3840x2160").resolution, "3840x2160");
+    assert.equal(parseResolutionSpec("1366x768").resolution, "1366x768");
+    for (const bad of ["1281x800", "1280x801", "320x240", "4096x2160", "notares", "1920x", "-1280x800"]) {
+      assert.throws(() => parseResolutionSpec(bad, { strict: true }), `strict must reject ${bad}`);
+      const fb = parseResolutionSpec(bad, { strict: false });
+      assert.equal(fb.resolution, "1280x800", `non-strict must fall back for ${bad}`);
+      assert.equal(fb.source, "fallback");
+      assert.ok(fb.warning && fb.warning.includes("1280x800"));
+    }
+    assert.deepEqual(computeLightFrameSize(1280, 800), { width: 640, height: 400 });
+    assert.deepEqual(computeLightFrameSize(1920, 1200), { width: 640, height: 400 });
+    assert.deepEqual(computeLightFrameSize(1920, 1080), { width: 640, height: 360 });
+    assert.deepEqual(computeLightFrameSize(2560, 1440), { width: 640, height: 360 });
+
+    // CLI helper resolution.mjs --resolve
+    const { spawnSync } = await import("node:child_process");
+    const resScript = join(ROOT, "runtime", "resolution.mjs");
+    const cliAuto4 = spawnSync(process.execPath, [resScript, "--resolve", "--cpus", "4"], {
+      env: { ...process.env, CLOUDDIVE_RESOLUTION: "auto" },
+      encoding: "utf8",
+    });
+    assert.equal(cliAuto4.status, 0);
+    assert.equal(cliAuto4.stdout.trim(), "1920 1200");
+    const cliBad = spawnSync(process.execPath, [resScript, "--resolve"], {
+      env: { ...process.env, CLOUDDIVE_RESOLUTION: "--weird" },
+      encoding: "utf8",
+    });
+    assert.equal(cliBad.status, 0);
+    assert.equal(cliBad.stdout.trim(), "1280 800");
+    assert.ok(cliBad.stderr.includes("warning:"));
+
+    // ITU-T H.264 Table A-1 dynamic level & avcCodec
+    assert.equal(avcCodecForQuality("sd", 1280, 800), "avc1.42E01F");
+    assert.equal(avcCodecForQuality("hd", 1280, 800), "avc1.640028");
+    assert.equal(avcCodecForQuality("hd", 1440, 900), "avc1.640028");
+    assert.equal(avcCodecForQuality("sd", 1920, 1080), "avc1.42E028");
+    assert.equal(avcCodecForQuality("hd", 1920, 1080), "avc1.640028");
+    // 1920x1200 = 120x75 = 9,000 MBs > 8,704 (Level 4.2 MaxFS) -> Level 5.0 (0x32)
+    assert.equal(avcCodecForQuality("hd", 1920, 1200), "avc1.640032");
+    assert.equal(avcCodecForQuality("sd", 1920, 1200), "avc1.42E032");
+    assert.equal(resolveH264Level({ width: 1920, height: 1200, fps: 20, profile: "high" }).level, "5.0");
+    // 2560x1440 = 160x90 = 14,400 MBs -> 5.0 @ 20fps, 5.1 @ 45fps
+    assert.equal(avcCodecForQuality("hd", 2560, 1440, 20), "avc1.640032");
+    assert.equal(avcCodecForQuality("hd", 2560, 1440, 45), "avc1.640033");
+    // 3840x2160 = 240x135 = 32,400 MBs -> 5.1 @ 20fps
+    assert.equal(avcCodecForQuality("hd", 3840, 2160, 20), "avc1.640033");
+    const args1920 = buildH264Args(":99", 1920, 1200, "hd");
+    assert.equal(args1920[args1920.indexOf("-video_size") + 1], "1920x1200");
+    assert.equal(args1920[args1920.indexOf("-level") + 1], "5.0");
+    assert.equal(resolveH264EncodingSpec("hd", 1920, 1200).bitrate, "9000k");
+    assert.equal(maxStillPngBytesFor(1280, 800), MAX_STILL_PNG_BYTES);
+    assert.ok(maxStillPngBytesFor(1920, 1200) > MAX_STILL_PNG_BYTES);
+    assert.equal(maxStillPngBytesFor(3840, 2160), 5 * 1024 * 1024);
+
+    // Viewport layout & inverse mapping at 1920x1200 (normal & rotated)
+    const layHi = computeViewportLayout({ vw: 1920, vh: 1200, deskW: 1920, deskH: 1200 });
+    const ptClient = mapDesktopToClient(1850, 1150, layHi);
+    assert.deepEqual(mapClientToDesktop(ptClient.x, ptClient.y, layHi), { x: 1850, y: 1150 });
+    const layRot = computeViewportLayout({ vw: 390, vh: 844, deskW: 2560, deskH: 1440, rotated: true });
+    const ptRot = mapDesktopToClient(2500, 1400, layRot);
+    const ptBack = mapClientToDesktop(ptRot.x, ptRot.y, layRot);
+    assert.ok(ptBack && Math.abs(ptBack.x - 2500) <= 2 && Math.abs(ptBack.y - 1400) <= 2, JSON.stringify(ptBack));
+
+    // StreamHub setResolution updates stats and broadcasts new hello with updated avcCodec
+    const startedSizes = [];
+    const { createServer: createHttpSrv } = await import("node:http");
+    const rHub = createStreamHub({
+      width: 1280,
+      height: 800,
+      capabilitiesOverride: { hasFfmpeg: true, hasH264: true, hasPng: true },
+      customProducerFactory: {
+        startH264({ quality, width, height }) {
+          startedSizes.push(`${width}x${height}:${quality}`);
+          return { kill() {} };
+        },
+        captureStill: async () => null,
+      },
+    });
+    const rSrv = createHttpSrv();
+    rSrv.on("upgrade", (req, sock, head) => void rHub.handleUpgrade(req, sock, head));
+    await new Promise((r) => rSrv.listen(0, "127.0.0.1", r));
+    const rPort = rSrv.address().port;
+    const rxList = [];
+    const rSock = createConnection({ host: "127.0.0.1", port: rPort });
+    let rBuf = Buffer.alloc(0);
+    let rUp = false;
+    await new Promise((resolve, reject) => {
+      rSock.on("error", reject);
+      rSock.on("connect", () => {
+        const key = Buffer.from("cd-res-test-key!").toString("base64");
+        rSock.write(
+          `GET /viewer/stream?codec=h264&quality=hd HTTP/1.1\r\nHost: 127.0.0.1:${rPort}\r\nUpgrade: websocket\r\n` +
+          `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      rSock.on("data", (chunk) => {
+        rBuf = Buffer.concat([rBuf, chunk]);
+        if (!rUp) {
+          const idx = rBuf.indexOf("\r\n\r\n");
+          if (idx < 0) return;
+          rBuf = rBuf.subarray(idx + 4);
+          rUp = true;
+          resolve();
+        }
+        const { frames, remaining } = decodeWsFrames(rBuf);
+        rBuf = remaining;
+        for (const f of frames) {
+          if (f.opcode === 0x01) {
+            try { rxList.push(JSON.parse(f.payload.toString("utf8"))); } catch {}
+          }
+        }
+      });
+    });
+    const waitHello = async (pred) => {
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        const found = rxList.find((m) => m.type === "hello" && pred(m));
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`Timed out waiting for hello; got ${JSON.stringify(rxList)}`);
+    };
+    try {
+      const h0 = await waitHello(() => true);
+      assert.equal(h0.width, 1280);
+      assert.equal(h0.height, 800);
+      assert.equal(h0.resolutionSwitchable, false);
+      assert.deepEqual(h0.availableResolutions, [...PRESET_RESOLUTIONS]);
+      assert.equal(h0.avcCodec, "avc1.640028");
+      assert.equal(rHub.setResolution(1920, 1200), true);
+      const h1 = await waitHello((m) => m.width === 1920);
+      assert.equal(h1.height, 1200);
+      assert.equal(h1.resolution, "1920x1200");
+      assert.equal(h1.avcCodec, "avc1.640032");
+      assert.equal(rHub.stats().resolution, "1920x1200");
+      assert.ok(startedSizes.includes("1920x1200:hd"), JSON.stringify(startedSizes));
+    } finally {
+      rSock.destroy();
+      rHub.shutdown();
+      rSrv.close();
+    }
+
+    // Spawn secondary server.mjs at 1920x1200 and verify /health, /status, /overlay, /desktop, /viewer/resolution 501
+    const hiState = mkdtempSync(join(tmpdir(), "clouddive-hi-st-"));
+    const hiRun = mkdtempSync(join(tmpdir(), "clouddive-hi-rn-"));
+    const hiProbe = createNetServer();
+    await new Promise((r) => hiProbe.listen(0, "127.0.0.1", r));
+    const hiPort = hiProbe.address().port;
+    await new Promise((r) => hiProbe.close(r));
+    writeFileSync(join(hiState, "ready"), "");
+    const hiChild = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(hiPort),
+        CLOUDDIVE_STATE_DIR: hiState,
+        CLOUDDIVE_RUN_DIR: hiRun,
+        CLOUDDIVE_STATE_SCRIPT: join(fakeRuntimeDir, "state.py"),
+        CLOUDDIVE_XDOTOOL_BIN: fakeXdotool,
+        CLOUDDIVE_CWD: workDir,
+        CLOUDDIVE_API_TOKEN: apiToken,
+        CLOUDDIVE_ARCHIVE_KEY: "v2-test-archive-key-0123456789abcdef",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+        CLOUDDIVE_RESOLUTION: "1920x1200",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${hiPort}/health`);
+          if (r.status === 200) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const hiHealth = await (await fetch(`http://127.0.0.1:${hiPort}/health`)).json();
+      assert.equal(hiHealth.width, 1920);
+      assert.equal(hiHealth.height, 1200);
+      assert.equal(hiHealth.resolution, "1920x1200");
+      assert.equal(hiHealth.resolutionSwitchable, false);
+      assert.deepEqual(hiHealth.availableResolutions, [...PRESET_RESOLUTIONS]);
+
+      const hiStatus = await (await fetch(`http://127.0.0.1:${hiPort}/status`, { headers: auth })).json();
+      assert.equal(hiStatus.width, 1920);
+      assert.equal(hiStatus.height, 1200);
+      assert.ok(Number.isInteger(hiStatus.cpus) && hiStatus.cpus >= 1);
+
+      const hiOv = await (await fetch(`http://127.0.0.1:${hiPort}/overlay`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ type: "cursor", x: 3000, y: 2000 }),
+      })).json();
+      assert.equal(hiOv.items[0].x, 1920);
+      assert.equal(hiOv.items[0].y, 1200);
+
+      const hiClick = await (await fetch(`http://127.0.0.1:${hiPort}/desktop`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ action: "click", x: 3000, y: 2000 }),
+      })).json();
+      assert.equal(hiClick.result.x, 1919);
+      assert.equal(hiClick.result.y, 1199);
+      assert.equal(hiClick.result.width, 1920);
+      assert.equal(hiClick.result.height, 1200);
+
+      const hiResResp = await fetch(`http://127.0.0.1:${hiPort}/viewer/resolution`, {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify({ resolution: "2560x1440" }),
+      });
+      assert.equal(hiResResp.status, 501);
+      const hiResBody = await hiResResp.json();
+      assert.equal(hiResBody.resolutionSwitchable, false);
+      assert.equal(hiResBody.restartRequired, true);
+    } finally {
+      hiChild.kill("SIGKILL");
+      rmSync(hiState, { recursive: true, force: true });
+      rmSync(hiRun, { recursive: true, force: true });
+    }
+  }
 
   sseAbort.abort();
   await pumpSse;

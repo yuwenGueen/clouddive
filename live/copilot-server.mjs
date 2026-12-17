@@ -132,14 +132,11 @@ export function createCopilotServer(options = {}) {
   async function fetchVisionFrameBase64() {
     if (!gatewayUrl || !apiToken) return "";
     try {
-      const ex = await callGateway("POST", "/exec", {
-        command:
-          "ffmpeg -hide_banner -loglevel error -f x11grab -video_size 1280x800 -draw_mouse 1 -i :99 " +
-          "-vframes 1 -vf scale=640:400 -q:v 8 -f image2pipe -vcodec mjpeg pipe:1 | base64 -w0",
-        timeoutMs: 6000,
+      const lightRes = await callGateway("POST", "/desktop", {
+        args: { action: "screenshot", light: true, quality: 58, inline_base64: true, settle_seconds: 0 },
       });
-      const b64 = typeof ex?.stdout === "string" ? ex.stdout.trim() : "";
-      if (ex?.exitCode === 0 && b64.length > 500) {
+      const b64 = typeof lightRes?.result?.base64 === "string" ? lightRes.result.base64.trim() : "";
+      if (lightRes?.exitCode === 0 && b64.length > 500) {
         return b64;
       }
     } catch {}

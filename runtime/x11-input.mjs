@@ -148,6 +148,8 @@ export function createX11InputBridge({
 } = {}) {
   const activeSockets = new Set();
   const baseEnv = { ...env, DISPLAY: display };
+  let curWidth = Math.max(1, Math.round(Number(width) || 1280));
+  let curHeight = Math.max(1, Math.round(Number(height) || 800));
   let serialQueue = Promise.resolve();
 
   const runXdotool = async (args) => {
@@ -224,7 +226,7 @@ export function createX11InputBridge({
     }
 
     if (action === "click" || action === "double_click" || action === "right_click") {
-      const pt = clampPoint(payload.x, payload.y, width, height);
+      const pt = clampPoint(payload.x, payload.y, curWidth, curHeight);
       const btn =
         action === "right_click"
           ? "3"
@@ -238,7 +240,7 @@ export function createX11InputBridge({
     }
 
     if (action === "move") {
-      const pt = clampPoint(payload.x, payload.y, width, height);
+      const pt = clampPoint(payload.x, payload.y, curWidth, curHeight);
       await runXdotool(["mousemove", String(pt.x), String(pt.y)]);
       return { ok: true, action, x: pt.x, y: pt.y };
     }
@@ -247,10 +249,10 @@ export function createX11InputBridge({
       const start = clampPoint(
         payload.from_x ?? payload.fromX ?? payload.x,
         payload.from_y ?? payload.fromY ?? payload.y,
-        width,
-        height,
+        curWidth,
+        curHeight,
       );
-      const end = clampPoint(payload.to_x ?? payload.toX, payload.to_y ?? payload.toY, width, height);
+      const end = clampPoint(payload.to_x ?? payload.toX, payload.to_y ?? payload.toY, curWidth, curHeight);
       const btn = MOUSE_BUTTON_CODES[String(payload.button || "left").toLowerCase()] || "1";
       await runXdotool([
         "mousemove", String(start.x), String(start.y),
@@ -263,7 +265,7 @@ export function createX11InputBridge({
 
     if (action === "scroll") {
       const hasCoord = payload.x !== undefined && payload.y !== undefined;
-      const pt = hasCoord ? clampPoint(payload.x, payload.y, width, height) : null;
+      const pt = hasCoord ? clampPoint(payload.x, payload.y, curWidth, curHeight) : null;
       const plan = computeWheelPlan({
         dx: payload.dx,
         dy: payload.dy,
@@ -414,10 +416,24 @@ export function createX11InputBridge({
     activeSockets.clear();
   }
 
+  function setResolution(nextWidth, nextHeight) {
+    const nw = Math.round(Number(nextWidth));
+    const nh = Math.round(Number(nextHeight));
+    if (!Number.isFinite(nw) || !Number.isFinite(nh) || nw < 1 || nh < 1) return;
+    curWidth = nw;
+    curHeight = nh;
+  }
+
+  function getResolution() {
+    return { width: curWidth, height: curHeight };
+  }
+
   return {
     performAction,
     handleWebSocketUpgrade,
     activeConnections: () => activeSockets.size,
+    setResolution,
+    getResolution,
     close,
   };
 }

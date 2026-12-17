@@ -11,6 +11,7 @@ import {
   COPILOT_FUNCTION_DECLARATIONS,
   DEFAULT_LIVE_LANGUAGE,
   PROVIDER_ADAPTERS,
+  buildDefaultSystemInstruction,
   isSecretEnvKey,
   connectUpstreamWebSocket,
   resolveLiveProviderConfig,
@@ -41,6 +42,7 @@ export function createLiveEngine({
   overrides = {},
   executeTool,
   captureFrameBase64,
+  getDesktopSize = null,
   onActivity,
   wsConnector = connectUpstreamWebSocket,
   defaultVisionFps = 0.5,
@@ -374,10 +376,12 @@ export function createLiveEngine({
       peer.on("open", () => {
         if (upstream !== peer || closed) return;
         console.error(logPrefix, "upstream open", chosenId, diagnostic(activeModel), diagnostic(activeVoice));
+        const deskSize = typeof getDesktopSize === "function" ? getDesktopSize() : null;
         const setupMsgs = adapter.buildSetupMessages({
           model: activeModel,
           voice: activeVoice,
           languageCode: activeLang,
+          systemInstruction: deskSize ? buildDefaultSystemInstruction(activeLang, deskSize) : undefined,
           tools: COPILOT_FUNCTION_DECLARATIONS,
         });
         for (const m of setupMsgs) sendUpstreamJson(m);

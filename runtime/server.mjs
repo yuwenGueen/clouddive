@@ -13,7 +13,7 @@
 
 import { execFile } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, stat, unlink } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
@@ -27,6 +27,13 @@ import { buildSanitizedEnv } from "./env-policy.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
 import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
+import {
+  PRESET_RESOLUTIONS,
+  computeLightFrameSize,
+  detectCpuCount,
+  isValidResolution,
+  parseResolutionSpec,
+} from "./resolution.mjs";
 import { executeShellCommand } from "./shell-runner.mjs";
 import { createStreamHub } from "./stream.mjs";
 import { X11_INPUT_ACTIONS, createX11InputBridge } from "./x11-input.mjs";
@@ -56,6 +63,7 @@ const RESTORE_FAILED_FILE = join(STATE_DIR, "restore-failed");
 const SAVED_CLEAN_FILE = join(STATE_DIR, "saved-clean");
 const LAST_RESTORE_FILE = join(STATE_DIR, "last-restore.json");
 const PACKAGES_STATUS_FILE = join(STATE_DIR, "packages-status.json");
+const RESOLUTION_FILE = join(RUN_DIR, "resolution");
 
 const MAX_OUTPUT = 16 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
@@ -87,6 +95,60 @@ function parseNonNegInt(raw, fallback) {
 
 const IDLE_TIMEOUT_MS = parseNonNegInt(process.env.CLOUDDIVE_IDLE_TIMEOUT_MS, 1_800_000);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
+
+// Debian Bookworm Xvfb (xorg-server 21.1.7) locks RRScreenSetSizeRange max dimensions to the
+// startup `-screen 0 WxHx24` geometry and skips reallocating the root pixmap on resize, so
+// resolution changes apply at boot time (restart required). Kept behind this flag and shared
+// setters so a future RANDR-capable X server can enable live resizing without protocol breaks.
+const RESOLUTION_SWITCHABLE = false;
+const RUNTIME_CPU_COUNT = detectCpuCount();
+
+function resolveInitialDesktopResolution() {
+  let raw = String(process.env.CLOUDDIVE_RESOLUTION ?? "").trim();
+  if (!raw && existsSync(RESOLUTION_FILE)) {
+    try {
+      raw = readFileSync(RESOLUTION_FILE, "utf8").trim();
+    } catch {}
+  }
+  const parsed = parseResolutionSpec(raw, { cpuCount: RUNTIME_CPU_COUNT, strict: false });
+  if (parsed.warning) {
+    console.warn(`[clouddive] warning: ${parsed.warning}`);
+  }
+  try {
+    mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(RESOLUTION_FILE, `${parsed.width}x${parsed.height}\n`, "utf8");
+  } catch {}
+  return parsed;
+}
+
+const initialResolution = resolveInitialDesktopResolution();
+let desktopWidth = initialResolution.width;
+let desktopHeight = initialResolution.height;
+const resolutionSpec = initialResolution.spec;
+
+function desktopResolutionMeta() {
+  return {
+    width: desktopWidth,
+    height: desktopHeight,
+    resolution: `${desktopWidth}x${desktopHeight}`,
+    resolutionSwitchable: RESOLUTION_SWITCHABLE,
+    availableResolutions: [...PRESET_RESOLUTIONS],
+  };
+}
+
+function setDesktopResolution(nextWidth, nextHeight) {
+  if (!isValidResolution(nextWidth, nextHeight)) return false;
+  if (nextWidth === desktopWidth && nextHeight === desktopHeight) return false;
+  desktopWidth = nextWidth;
+  desktopHeight = nextHeight;
+  try {
+    mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(RESOLUTION_FILE, `${desktopWidth}x${desktopHeight}\n`, "utf8");
+  } catch {}
+  x11Bridge.setResolution(desktopWidth, desktopHeight);
+  streamHub.setResolution(desktopWidth, desktopHeight);
+  return true;
+}
 
 if (!API_TOKEN || API_TOKEN.length < 16) {
   console.error("FATAL: CLOUDDIVE_API_TOKEN must be set (min 16 chars).");
@@ -290,18 +352,18 @@ function normalizeOverlayItem(raw) {
   if (type === "box") {
     return {
       ...base,
-      x: clampCoord(raw.x, 1280),
-      y: clampCoord(raw.y, 800),
-      width: Math.max(4, clampCoord(raw.width ?? raw.w ?? 80, 1280)),
-      height: Math.max(4, clampCoord(raw.height ?? raw.h ?? 40, 800)),
+      x: clampCoord(raw.x, desktopWidth),
+      y: clampCoord(raw.y, desktopHeight),
+      width: Math.max(4, clampCoord(raw.width ?? raw.w ?? 80, desktopWidth)),
+      height: Math.max(4, clampCoord(raw.height ?? raw.h ?? 40, desktopHeight)),
       pulse: raw.pulse !== false,
     };
   }
   if (type === "cursor") {
     return {
       ...base,
-      x: clampCoord(raw.x, 1280),
-      y: clampCoord(raw.y, 800),
+      x: clampCoord(raw.x, desktopWidth),
+      y: clampCoord(raw.y, desktopHeight),
       click: Boolean(raw.click),
       button: raw.button === "right" ? "right" : "left",
       clickSeq: raw.click ? ++overlaySeq : 0,
@@ -310,10 +372,10 @@ function normalizeOverlayItem(raw) {
   if (type === "arrow") {
     return {
       ...base,
-      fromX: clampCoord(raw.fromX ?? raw.from_x ?? raw.x, 1280),
-      fromY: clampCoord(raw.fromY ?? raw.from_y ?? raw.y, 800),
-      toX: clampCoord(raw.toX ?? raw.to_x, 1280),
-      toY: clampCoord(raw.toY ?? raw.to_y, 800),
+      fromX: clampCoord(raw.fromX ?? raw.from_x ?? raw.x, desktopWidth),
+      fromY: clampCoord(raw.fromY ?? raw.from_y ?? raw.y, desktopHeight),
+      toX: clampCoord(raw.toX ?? raw.to_x, desktopWidth),
+      toY: clampCoord(raw.toY ?? raw.to_y, desktopHeight),
     };
   }
   return {
@@ -322,8 +384,8 @@ function normalizeOverlayItem(raw) {
     title: typeof raw.title === "string" ? raw.title.slice(0, 80) : undefined,
     position: raw.position === "bottom" ? "bottom" : raw.position === "anchor" ? "anchor" : "top",
     tone: ["info", "action", "success", "warning"].includes(raw.tone) ? raw.tone : "action",
-    x: raw.x !== undefined ? clampCoord(raw.x, 1280) : undefined,
-    y: raw.y !== undefined ? clampCoord(raw.y, 800) : undefined,
+    x: raw.x !== undefined ? clampCoord(raw.x, desktopWidth) : undefined,
+    y: raw.y !== undefined ? clampCoord(raw.y, desktopHeight) : undefined,
     step: Number.isFinite(Number(raw.step)) ? Number(raw.step) : undefined,
     totalSteps: Number.isFinite(Number(raw.totalSteps ?? raw.total_steps))
       ? Number(raw.totalSteps ?? raw.total_steps)
@@ -728,6 +790,7 @@ async function ensureDesktopServices() {
         CLOUDDIVE_CONTROL_SOCK: CONTROL_SOCK,
         CLOUDDIVE_CDP_PORT: String(CDP_PORT),
         CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
+        CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
       },
     }).finally(() => {
       startServicesPromise = null;
@@ -1024,8 +1087,8 @@ async function checkIdleShutdown() {
 const x11Bridge = createX11InputBridge({
   display: DISPLAY_ID,
   env: childEnv,
-  width: 1280,
-  height: 800,
+  width: desktopWidth,
+  height: desktopHeight,
   controlHub,
   ensureDisplayReady: async () => {
     await ensureDesktopServices();
@@ -1034,8 +1097,10 @@ const x11Bridge = createX11InputBridge({
 
 const streamHub = createStreamHub({
   display: DISPLAY_ID,
-  width: 1280,
-  height: 800,
+  width: desktopWidth,
+  height: desktopHeight,
+  resolutionSwitchable: RESOLUTION_SWITCHABLE,
+  availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
   ensureDisplayReady: async () => {
     await ensureDesktopServices();
@@ -1126,7 +1191,7 @@ async function dispatchDesktopAction(args, requestedRevision) {
           },
         };
       }
-      return { status: 200, body: { exitCode: 0, result: { ...res, width: 1280, height: 800 } } };
+      return { status: 200, body: { exitCode: 0, result: { ...res, width: desktopWidth, height: desktopHeight } } };
     } catch (err) {
       return {
         status: 200,
@@ -1162,8 +1227,9 @@ async function dispatchDesktopAction(args, requestedRevision) {
 }
 
 async function captureLiveFrameBase64() {
+  const light = computeLightFrameSize(desktopWidth, desktopHeight, 640);
   try {
-    const res = await automationClient.call("desktop.light_frame", { width: 640, height: 400, quality: 58 }, { timeoutMs: 4000 });
+    const res = await automationClient.call("desktop.light_frame", { width: light.width, height: light.height, quality: 58 }, { timeoutMs: 4000 });
     if (res?.ok && typeof res.base64 === "string" && res.base64.length > 100) {
       return res.base64;
     }
@@ -1178,7 +1244,7 @@ async function captureLiveFrameBase64() {
         "-f",
         "x11grab",
         "-video_size",
-        "1280x800",
+        `${desktopWidth}x${desktopHeight}`,
         "-draw_mouse",
         "1",
         "-i",
@@ -1186,7 +1252,7 @@ async function captureLiveFrameBase64() {
         "-vframes",
         "1",
         "-vf",
-        "scale=640:400",
+        `scale=${light.width}:${light.height}`,
         "-q:v",
         "8",
         "-f",
@@ -1249,6 +1315,7 @@ const liveEngine = createLiveEngine({
   env: process.env,
   executeTool: executeLiveTool,
   captureFrameBase64: captureLiveFrameBase64,
+  getDesktopSize: () => ({ width: desktopWidth, height: desktopHeight }),
   onActivity: () => {
     controlHub.touchActivity();
   },
@@ -1306,6 +1373,7 @@ async function handle(req, res) {
       idleMs: controlHub.getIdleMs(inflight),
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleShutdownState,
+      ...desktopResolutionMeta(),
     });
   }
 
@@ -1365,6 +1433,28 @@ async function handle(req, res) {
     return json(res, 200, out);
   }
 
+  // Extensible resolution endpoint (returns 501 honestly while Xvfb is boot-time only)
+  if (req.method === "POST" && url.pathname === "/viewer/resolution") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    if (!RESOLUTION_SWITCHABLE) {
+      return json(res, 501, {
+        ok: false,
+        error: "Live resolution switching is unavailable on Xvfb; resolution applies at boot time.",
+        restartRequired: true,
+        restartHint: "Run `clouddive up --resolution <auto|WxH>`, then restart with `clouddive down && clouddive up`.",
+        ...desktopResolutionMeta(),
+      });
+    }
+    const body = await readJson(req);
+    const rawSpec = body?.resolution ?? (body?.width && body?.height ? `${body.width}x${body.height}` : "");
+    const parsed = parseResolutionSpec(rawSpec, { cpuCount: RUNTIME_CPU_COUNT, strict: false });
+    if (parsed.source === "fallback") {
+      return json(res, 400, { ok: false, error: parsed.warning });
+    }
+    const changed = setDesktopResolution(parsed.width, parsed.height);
+    return json(res, 200, { ok: true, changed, ...desktopResolutionMeta() });
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/live/providers") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     return json(res, 200, {
@@ -1385,6 +1475,7 @@ async function handle(req, res) {
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       lifecycle: lc.phase,
       lifecycleDetail: lc,
+      ...desktopResolutionMeta(),
     });
   }
 
@@ -1489,6 +1580,9 @@ async function handle(req, res) {
       idleAutoShutdown: IDLE_TIMEOUT_MS > 0,
       idleShutdownState,
       lastIdleError: lastIdleError || undefined,
+      cpus: RUNTIME_CPU_COUNT,
+      resolutionSpec,
+      ...desktopResolutionMeta(),
     });
   }
 
@@ -1833,6 +1927,7 @@ server.headersTimeout = 60_000;
 server.listen(PORT, HOST, () => {
   console.log(
     `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
-      `(idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,
+      `(resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ` +
+      `idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,
   );
 });

@@ -67,7 +67,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
   {
     name: "desktop",
     description:
-      "Execute a native Linux X11 desktop GUI action on the 1280x800 screen: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay. NEVER use desktop(action='launch', command='xdg-open ...') to open websites or URLs — ALWAYS use browser(action='open', url='https://...') instead. `action` is required; NEVER pass empty {} arguments.",
+      "Execute a native Linux X11 desktop GUI action on the current screen (default 1280x800; inspect desktop screenshot/status width & height): screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay. NEVER use desktop(action='launch', command='xdg-open ...') to open websites or URLs — ALWAYS use browser(action='open', url='https://...') instead. `action` is required; NEVER pass empty {} arguments.",
     behavior: "NON_BLOCKING",
     parameters: {
       type: "OBJECT",
@@ -77,8 +77,8 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
           description:
             "Required. One of: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch",
         },
-        x: { type: "INTEGER", description: "Screen X coordinate (0..1279)" },
-        y: { type: "INTEGER", description: "Screen Y coordinate (0..799)" },
+        x: { type: "INTEGER", description: "Screen X coordinate (0..width-1, default 0..1279)" },
+        y: { type: "INTEGER", description: "Screen Y coordinate (0..height-1, default 0..799)" },
         from_x: { type: "INTEGER", description: "Drag start X" },
         from_y: { type: "INTEGER", description: "Drag start Y" },
         to_x: { type: "INTEGER", description: "Drag end X" },
@@ -117,8 +117,8 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
       type: "OBJECT",
       properties: {
         type: { type: "STRING", description: "One of: box, cursor, arrow, callout, clear" },
-        x: { type: "INTEGER", description: "X coordinate (0..1279)" },
-        y: { type: "INTEGER", description: "Y coordinate (0..799)" },
+        x: { type: "INTEGER", description: "X coordinate (0..width-1, default 0..1279)" },
+        y: { type: "INTEGER", description: "Y coordinate (0..height-1, default 0..799)" },
         width: { type: "INTEGER", description: "Box width" },
         height: { type: "INTEGER", description: "Box height" },
         fromX: { type: "INTEGER", description: "Arrow start X" },
@@ -179,12 +179,14 @@ export function toNestedFunctionTools(decls = COPILOT_FUNCTION_DECLARATIONS) {
   }));
 }
 
-export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE) {
+export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE, desktopSize = null) {
   const lang = String(languageCode || "").trim();
   const isChinese = !lang || /^(zh|cmn)/i.test(lang);
+  const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1280;
+  const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 800;
   if (isChinese) {
     return (
-      "你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 1280×800 的 Linux 云电脑。" +
+      `你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 ${w}×${h} 的 Linux 云电脑。` +
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。" +
       "收到操作请求时，直接调用工具推进，不要在工具成功前声称已完成。规则：" +
       "1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
@@ -196,7 +198,7 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     );
   }
   return (
-    "You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a 1280x800 Linux cloud desktop alongside the user. " +
+    `You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a ${w}x${h} Linux cloud desktop alongside the user. ` +
     "Speak concisely and naturally in the user's language. " +
     "To open any website or web page (e.g. Douyin, Xiaohongshu, Taobao, Baidu, Bilibili, Google), ALWAYS call browser(action='open', url='https://...'); NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
     "On complex web apps (such as Feishu/Lark, WeChat Web, or admin dashboards with search boxes, contacts, or forms), call browser(action='snapshot') first to get real element `ref` numbers before `click`/`fill`/`type`, or use page shortcuts like browser(action='press', key='Control+k'); do not guess CSS selectors and do not fall back to blind `desktop` coordinate clicks for web pages. " +

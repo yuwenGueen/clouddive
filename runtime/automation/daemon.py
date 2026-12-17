@@ -109,7 +109,19 @@ class AutomationDaemon:
                     "uptimeMs": round((time.monotonic() - self.started_at) * 1000),
                     "chromeConnected": self.browser.connected,
                     "display": self.desktop.display,
+                    "width": getattr(self.desktop, "width", 1280),
+                    "height": getattr(self.desktop, "height", 800),
                 }
+            elif method == "system.set_resolution":
+                w = int(params.get("width") or 0)
+                h = int(params.get("height") or 0)
+                if not (640 <= w <= 3840 and 480 <= h <= 2160 and w % 2 == 0 and h % 2 == 0):
+                    raise ValueError(f"Invalid desktop resolution {w}x{h}.")
+                if hasattr(self.desktop, "set_resolution"):
+                    self.desktop.set_resolution(w, h)
+                if hasattr(self.browser, "set_resolution"):
+                    self.browser.set_resolution(w, h)
+                result = {"ok": True, "width": w, "height": h}
             elif method == "system.shutdown":
                 await self.browser.detach()
                 self._stop_event.set()
@@ -125,11 +137,12 @@ class AutomationDaemon:
                 rev = params.get("revision")
                 result = await self.desktop.dispatch(args, control_check=self.control_client.verify, revision=rev)
             elif method == "desktop.light_frame":
-                result = await self.desktop.capture_light_frame(
-                    width=int(params.get("width") or 640),
-                    height=int(params.get("height") or 400),
-                    quality=int(params.get("quality") or 58),
-                )
+                lf_kwargs: dict[str, Any] = {"quality": int(params.get("quality") or 58)}
+                if params.get("width"):
+                    lf_kwargs["width"] = int(params["width"])
+                if params.get("height"):
+                    lf_kwargs["height"] = int(params["height"])
+                result = await self.desktop.capture_light_frame(**lf_kwargs)
             else:
                 if req_id is None:
                     return None
@@ -249,14 +262,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--cdp-url", default=os.environ.get("CLOUDDIVE_CDP_URL", "http://127.0.0.1:9222"))
     parser.add_argument("--display", default=os.environ.get("DISPLAY", ":99"))
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=800)
     args = parser.parse_args(argv)
 
     run_dir = Path(args.socket).parent
     daemon = AutomationDaemon(
         args.socket,
         control_sock_path=args.control_socket,
-        browser_engine=BrowserEngine(cdp_url=args.cdp_url, run_dir=run_dir, display=args.display),
-        desktop_engine=DesktopEngine(display=args.display, run_dir=run_dir),
+        browser_engine=BrowserEngine(
+            cdp_url=args.cdp_url,
+            run_dir=run_dir,
+            display=args.display,
+            width=args.width,
+            height=args.height,
+        ),
+        desktop_engine=DesktopEngine(
+            display=args.display,
+            width=args.width,
+            height=args.height,
+            run_dir=run_dir,
+        ),
     )
     asyncio.run(daemon.serve_forever())
     return 0

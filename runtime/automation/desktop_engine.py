@@ -2,8 +2,8 @@
 """Clean-room async X11 desktop automation engine for CloudDive.
 
 Provides:
-- Full-screen 1280x800 screenshot capture with optional 100px coordinate grid overlay
-- Fast 640x400 lightweight JPEG frames for Live Voice Copilot
+- Full-screen desktop screenshot capture (dynamic resolution, default 1280x800) with optional 100px grid overlay
+- Fast proportional lightweight JPEG frames (max 640px wide) for Live Voice Copilot
 - Window listing (`wmctrl`), window focusing, and secret-scrubbed GUI app launching
 - Mouse & keyboard control with pre-action human-handoff enforcement (409 / exit 125)
 """
@@ -165,13 +165,15 @@ def draw_coordinate_grid(jpeg_bytes: bytes, step: int = 100, quality: int = 84) 
     for x in range(step, w, step):
         draw.line([(x, 0), (x, h)], fill=line_color, width=1)
         label = str(x)
-        draw.rectangle([x + 2, 2, x + 32, 16], fill=pill_bg)
+        pill_w = max(24, len(label) * 6 + 6)
+        draw.rectangle([x + 2, 2, x + 2 + pill_w, 16], fill=pill_bg)
         draw.text((x + 4, 3), label, fill=text_color)
 
     for y in range(step, h, step):
         draw.line([(0, y), (w, y)], fill=line_color, width=1)
         label = str(y)
-        draw.rectangle([2, y + 2, 32, y + 16], fill=pill_bg)
+        pill_w = max(24, len(label) * 6 + 6)
+        draw.rectangle([2, y + 2, 2 + pill_w, y + 16], fill=pill_bg)
         draw.text((4, y + 3), label, fill=text_color)
 
     merged = Image.alpha_composite(img, overlay).convert("RGB")
@@ -219,11 +221,20 @@ class DesktopEngine:
         workspace: str | Path | None = None,
     ):
         self.display = display or os.environ.get("DISPLAY", ":99")
-        self.width = int(width)
-        self.height = int(height)
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
         self.run_dir = Path(run_dir or os.environ.get("CLOUDDIVE_RUN_DIR", "/tmp/clouddive-run"))
         self.workspace = Path(workspace or os.environ.get("CLOUDDIVE_WORKSPACE", "/workspace"))
         self._lock = asyncio.Lock()
+
+    def set_resolution(self, width: int, height: int) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+
+    def _light_frame_size(self, max_width: int = 640) -> tuple[int, int]:
+        lw = max(2, (min(int(max_width), self.width) // 2) * 2)
+        lh = max(2, int(round((self.height / self.width) * lw / 2.0)) * 2)
+        return lw, lh
 
     def _env(self) -> dict[str, str]:
         return scrubbed_desktop_env(self.display, self.workspace)
@@ -291,12 +302,20 @@ class DesktopEngine:
             out = draw_coordinate_grid(out, step=100, quality=max(75, min(95, quality)))
         return out
 
-    async def capture_light_frame(self, width: int = 640, height: int = 400, quality: int = 58) -> dict[str, Any]:
-        raw = await self.capture_jpeg_bytes(target_width=width, target_height=height, quality=quality, grid=False)
+    async def capture_light_frame(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+        quality: int = 58,
+    ) -> dict[str, Any]:
+        default_w, default_h = self._light_frame_size(640)
+        tw = int(width) if width else default_w
+        th = int(height) if height else default_h
+        raw = await self.capture_jpeg_bytes(target_width=tw, target_height=th, quality=quality, grid=False)
         return {
             "ok": True,
-            "width": width,
-            "height": height,
+            "width": tw,
+            "height": th,
             "bytes": len(raw),
             "base64": base64.b64encode(raw).decode("ascii"),
         }
@@ -416,8 +435,9 @@ class DesktopEngine:
             if control_check is not None:
                 await control_check(revision)
             is_light = bool(args.get("light"))
-            tw = int(args.get("width") or (640 if is_light else self.width))
-            th = int(args.get("height") or (400 if is_light else self.height))
+            default_tw, default_th = self._light_frame_size(640) if is_light else (self.width, self.height)
+            tw = int(args.get("width") or default_tw)
+            th = int(args.get("height") or default_th)
             quality = int(args.get("quality") or (58 if is_light else 82))
             grid = bool(args.get("grid"))
             jpg = await self.capture_jpeg_bytes(target_width=tw, target_height=th, quality=quality, grid=grid)
@@ -435,6 +455,7 @@ class DesktopEngine:
                 "screenshot": str(shot_path),
                 "width": tw,
                 "height": th,
+                "resolution": f"{self.width}x{self.height}",
                 "grid": grid,
                 "bytes": len(jpg),
             }
