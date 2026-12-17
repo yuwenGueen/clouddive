@@ -10,6 +10,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLiveEngine } from "../runtime/live-engine.mjs";
+import { isFavicon, serveFavicon } from "../runtime/favicon.mjs";
 import {
   COPILOT_FUNCTION_DECLARATIONS,
   DEFAULT_LIVE_LANGUAGE,
@@ -177,6 +178,9 @@ export function createCopilotServer(options = {}) {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       res.end(indexHtml);
       return;
+    }
+    if ((req.method === "GET" || req.method === "HEAD") && isFavicon(url.pathname)) {
+      return serveFavicon(res);
     }
     if (req.method === "GET" && url.pathname === "/live-audio.mjs") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" });

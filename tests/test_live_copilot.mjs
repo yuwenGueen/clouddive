@@ -768,6 +768,10 @@ const port = server.address().port;
 try {
   const html = await fetch(`http://127.0.0.1:${port}/`).then((r) => r.text());
   assert.ok(html.includes("CloudDive Live"));
+  assert.ok(html.includes('href="/favicon.svg"'));
+  const icon = await fetch(`http://127.0.0.1:${port}/favicon.svg`);
+  assert.equal(icon.headers.get("content-type"), "image/svg+xml");
+  assert.equal(await icon.text(), readFileSync(new URL("../docs/brand/clouddive-mark.svg", import.meta.url), "utf8"));
   assert.ok(html.includes('id="micDevice"'));
   assert.ok((await fetch(`http://127.0.0.1:${port}/live-audio.mjs`).then(r => r.text())).includes("createVoiceSession"));
   assert.ok(html.includes('id="providerSelect"'));

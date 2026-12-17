@@ -25,6 +25,7 @@ import { createAutomationClient } from "./automation-client.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
+import { isFavicon, serveFavicon } from "./favicon.mjs";
 import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
 import { executeShellCommand } from "./shell-runner.mjs";
 import { createStreamHub } from "./stream.mjs";
@@ -668,7 +669,7 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/state" ||
     pathname === "/viewer/events" ||
     pathname === "/viewer/live/providers" ||
-    pathname === "/favicon.ico"
+    isFavicon(pathname)
   );
 }
 
@@ -1285,9 +1286,8 @@ async function handle(req, res) {
     });
   }
 
-  if (req.method === "GET" && url.pathname === "/favicon.ico") {
-    res.writeHead(204, { "cache-control": "public, max-age=86400" });
-    return res.end();
+  if ((req.method === "GET" || req.method === "HEAD") && isFavicon(url.pathname)) {
+    return serveFavicon(res);
   }
 
   // Viewer ticket exchange on GET /viewer or /viewer/index.html?ticket=...

@@ -79,6 +79,7 @@ RUN printf '%s\n' \
 WORKDIR /workspace
 COPY docker/desktop-defaults/ /opt/clouddive/desktop-defaults/
 COPY runtime/ /opt/clouddive/runtime/
+COPY docs/brand/clouddive-mark.svg /opt/clouddive/docs/brand/clouddive-mark.svg
 RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
              /workspace/downloads /workspace/.clouddive/chrome \
              /workspace/.clouddive/local/bin /workspace/.clouddive/config \

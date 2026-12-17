@@ -1,6 +1,11 @@
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-# CloudDive
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/clouddive-dark.svg">
+    <img src="docs/brand/clouddive.svg" width="164" alt="CloudDive">
+  </picture>
+</h1>
 
 **支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面**
 

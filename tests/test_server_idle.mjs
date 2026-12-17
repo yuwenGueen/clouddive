@@ -149,6 +149,12 @@ try {
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=500`)).status, 401);
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/viewer/live/providers`)).status, 401);
   const debugUrl = `http://127.0.0.1:${gwPort}/live/debug`;
+  for (const path of ["/favicon.svg", "/favicon.ico"]) {
+    const icon = await fetch(`http://127.0.0.1:${gwPort}${path}`);
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers.get("content-type"), "image/svg+xml");
+    assert.ok((await icon.text()).includes('aria-label="CloudDive"'));
+  }
   assert.equal((await fetch(debugUrl)).status, 401);
   assert.equal((await fetch(debugUrl, { method: "POST", body: '{"action":"on"}' })).status, 401);
   assert.equal((await fetch(debugUrl + "?action=clear", { headers: authHeaders })).status, 400);
