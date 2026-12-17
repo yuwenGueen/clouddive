@@ -40,7 +40,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 当任意 Agent 首次使用前发现本机尚未配置 `clouddive`（或运行只读体检 `clouddive doctor --json` 报告 `ok: false` / 缺失 `CLOUDDIVE_REPO` / 缺失平台 Token / GitHub 缺少 `codespace` 权限）时，**严禁替用户盲选平台**，必须按以下步骤清晰引导用户一步不卡顿完成初始化：
 
 1. **确认云端后端（若用户消息/提示词已明确指定后端则直接执行对应分支，未指定时再主动询问）**：
-   - **方案 1 · CNB（国内免费直连，推荐国内日常主力）**：~35 秒极速冷启，直连国内网站与飞书/企微生态。
+   - **方案 1 · CNB（国内免费直连，推荐国内日常主力）**：~35 秒极速冷启，直连国内网站与飞书/企微生态（新建私有仓默认 4 核，已有仓沿用 `.cnb.yml`）。
    - **方案 2 · GitHub Codespaces（海外免费 60 小时/月，默认 2 核 `basicLinux32gb`）**：原生海外节点，适合海外站点与 GitHub 生态。
 2. **给出所选平台的一键创建 Token 直达链接与必勾权限清单**：
    - **若用户选 CNB**：
@@ -64,7 +64,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 - `clouddive` 已在 `PATH` 中（例如 `~/.local/bin/clouddive`）。
 - 本机默认配置存在于 `~/.config/clouddive/config.env`（`CLOUDDIVE_BACKEND=cnb|github`、`CLOUDDIVE_REPO=<组织或用户名>/<私有仓>`、`CLOUDDIVE_BOT_MODE=shared|isolated`）与 `~/.config/clouddive/secrets.env`（`0600` 权限，含 `CNB_TOKEN` 或 `GITHUB_TOKEN` 与 `CLOUDDIVE_API_TOKEN`）。
 - 随时可用 `clouddive doctor [--json]`（只读，绝不输出任何密钥明文）检查配置、Token 有效性、GitHub `X-OAuth-Scopes`、`secrets.env` 权限与本机依赖。
-- 若尚未初始化（也可直接运行 `clouddive init` 进入交互式 3 步向导，或在非交互场景指定参数；支持 `--create-repo`、`--bot`/`--name`、`--owner`、`--image`、`--auto-create`、`--secrets-repo`、`--secrets-file`）：
+- 若尚未初始化（也可直接运行 `clouddive init` 进入交互式 3 步向导，或在非交互场景指定参数；支持 `--create-repo`、`--bot`/`--name`、`--owner`、`--image`、`--cpus`、`--resolution`、`--auto-create`、`--secrets-repo`、`--secrets-file`）：
   - CNB 后端：先到 `https://cnb.cool/profile/token` 创建 Token（使用范围选「全部资源」或「指定目标组织（Group）」；最小必勾 `repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`，自动建仓加勾 `group-resource:rw`），再执行 `clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create --generate-keys`（CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段，不是用户名/昵称；或 `--repo <你的组织>/<已有私有仓>`）
   - GitHub Codespaces 后端：先执行 `gh auth login -s codespace,repo`（或 `gh auth refresh -s codespace`，无 `gh` 时使用预勾权限链接 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`），再执行 `clouddive init --backend github --create-repo --auto-create --generate-keys`（或 `--repo <你的用户名>/<已有私有仓>`；默认 `basicLinux32gb` 2 核吃满免费 60 小时/月，支持 `clouddive up --machine ... --location ...`）。
 - **多服务（`--project`）+ 多 Bot（`--profile`）二级隔离与自动建私有仓**：
@@ -87,7 +87,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
     clouddive --project cindy profile mode isolated
     clouddive --project orca profile mode shared
     clouddive profile mode isolated --auto-create [--secrets-repo <org>/secrets] [--secrets-file clouddive-bots.yml]
-    clouddive [--project <服务名>] profile init <bot> --create-repo [--image <url>] [--secrets-repo <org>/secrets] [--secrets-file clouddive-bots.yml]
+    clouddive [--project <服务名>] profile init <bot> --create-repo [--image <url>] [--cpus <N>] [--resolution <WxH|auto|default>] [--secrets-repo <org>/secrets] [--secrets-file clouddive-bots.yml]
     clouddive [--project <服务名>] profile delete <bot>
     ```
   - `clouddive profile status --json`、`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 均返回 `"project"`、`"profile"`、`"identity"`（如 `"cindy/ops"` 或 `"default"`）与 `"botMode"`（严禁输出任何密钥值）。
@@ -100,6 +100,13 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
    ```
    - 务必检查 `status.restoreFailed`：若为 `true`，**禁止**执行 `save --force`，先提醒用户以保护远端已有加密快照。
    - `/workspace/.clouddive/packages.txt` 中的声明式软件包会在开机后后台异步补装，不阻塞就绪；可通过 `clouddive status --json`（`packages` 字段）或 `clouddive packages list` 查看进度。
+   - **CPU 规格与桌面分辨率开关（`--cpus` / `--machine` / `--resolution`，跨后端通用）**：
+     - **Agent 行为守则（必守）**：**默认严格沿用当前配置，绝不擅自帮用户升配、改分辨率或强重启正在运行的实例**；仅当用户明确要求高配（如 8 核 / 16 核）、高分辨率或重负载任务时，才在 `init` / `profile init` / `up`（或 MCP `clouddive_up`）传入 `--cpus` / `--machine` / `--resolution`。
+     - **默认值与继承优先级**：未显式指定时，分辨率默认保持 **`1280×800`**（严格兼容既有坐标脚本与 2 核 Codespaces）；CNB 沿用私有仓 `.cnb.yml` 已有 `cpus`（新建仓默认 `4`），GitHub 默认 2 核 `basicLinux32gb`。优先级：`CLI 参数 (--cpus / --machine / --resolution)` > `环境变量 (CLOUDDIVE_CPUS / CLOUDDIVE_GITHUB_MACHINE / CLOUDDIVE_RESOLUTION)` > `profile config.env` > `project config.env` > `顶层 config.env` > `后端默认`（`init` / `profile init` 显式传入时写入 `config.env`；`up` 仅在显式传入且确有变化时才会无损更新远端引导文件，未传时不触碰远端文件）。
+     - **分辨率取值与重启生效**：`--resolution` 支持 `default`（`1280x800`）、`auto`（`<=2` 核用 `1280x800`，`>=4` 核用 `1920x1200`）、常见预设（`1280x800` / `1440x900` / `1600x1000` / `1920x1080` / `1920x1200` / `2560x1440`）或 `640..3840 × 480..2160` 范围内的任意偶数 `WxH`。当前 `Xvfb` 分辨率为**启动期生效**（不支持在线热切，Viewer 仅只读展示）；若实例已在运行且规格或分辨率变更，`up` **不会强重启**，而是返回 `restartRequired: true` 与提示，需由用户决定先 `clouddive down` 再 `clouddive up` 生效。
+     - **双后端差异与核时消耗提醒**：
+       - **CNB**：`--cpus` 接受任意正整数（不写死枚举，常见 2/4/8/16/32/64），仅在值确有变化时通过临时 `0700` `GIT_ASKPASS` 无损局部替换 `.cnb.yml` 的 `runner.cpus`（`--resolution` 更新 `env.CLOUDDIVE_RESOLUTION`），保留全部注释与用户自定义字段；缺少锚点时直接报错绝不覆盖整文件。**核时消耗提醒**：`8c` = `4c` 的 **2×**、`16c` = `4c` 的 **4×**。
+       - **GitHub Codespaces**：`--machine` 始终最高优先；仅传 `--cpus` 时优先查询 `GET /repos/{owner}/{repo}/codespaces/machines` 匹配 `cpus >= 目标` 的最接近可用 SKU（API 不可用时安全回退静态映射 `2→basicLinux32gb`、`4→standardLinux32gb`、`8→premiumLinux`、`16→largePremiumLinux`）；`--resolution` 仅在显式变更且非默认时无损 JSON 合并进 `.devcontainer/devcontainer.json` 的 `containerEnv.CLOUDDIVE_RESOLUTION`。**核时消耗提醒**：GitHub Free 每月 120 核小时（2c ≈ 60h、4c ≈ 30h、8c ≈ 15h、16c ≈ 7.5h）。
 
 2. **直接展开实时云桌面画面（无需复制外链）**：
    - 在 **Orca** 内（直接在右侧分屏内嵌标签页展开）：
@@ -130,7 +137,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      clouddive browser eval "document.title"
      ```
      - 导航/交互类操作会自动在实时画面渲染脱敏 Skydive 提示条（`open` 仅展示 `origin + pathname`，`fill`/`type` 不回显输入明文）与尽力而为的 AI 虚拟光标/目标高亮框（`snapshot`/`read`/`screenshot`/`tabs`/`url`/`title`/`eval` 等纯只读动作默认静默，除非显式传 `--intent`）；支持可选 `--intent "<步骤说明>"`（MCP `clouddive_browser` 同名参数 `intent`）。
-   - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` `1280×800`）**：
+   - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` 默认 `1280×800`，支持 `--resolution` 配置）**：
      ```bash
      # 同样建议省略 --out（自动返回唯一 result.localScreenshot），或使用带唯一身份前缀的路径：
      clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg
@@ -204,7 +211,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 ## MCP 工具列表（17 个，仅限支持 stdio MCP 的客户端）
 
 通过 `clouddive mcp`（或按服务与 Bot 唯一标识配置 `clouddive mcp --project <服务名> --profile <bot名>` / `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`，项目与全局模式切换零重启热生效）接入 Orca / Claude Code / Codex / Cursor 等支持 stdio MCP 的客户端时可直接调用（**Cindy 仅支持 HTTP/SSE MCP，请直接使用 `clouddive` CLI**）：
-- 生命周期与终端：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
+- 生命周期与终端：`clouddive_up`（支持可选 `cpus` / `resolution` / `machine` / `location`，仅在用户明确要求时传递）、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
 - 浏览器、全桌面与标注：`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`
 - 持久化软件：`clouddive_install`、`clouddive_packages`
 - 文件传输：`clouddive_upload`、`clouddive_download`

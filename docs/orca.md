@@ -52,6 +52,8 @@ orca plugin open local.clouddive
 
 ```bash
 clouddive up --json
+# 仅在用户明确要求高配或高分辨率时传递（默认 1280x800；8c=2×、16c=4× 4 核核时；运行中改配不强重启，需 down 后再 up 生效）：
+# clouddive up --cpus 8 --resolution 1920x1200 --json
 clouddive viewer --orca-tab --split right --json
 ```
 
@@ -225,7 +227,7 @@ clouddive --project cindy profile mode isolated
 # 顶层一键开启隔离 + 自动建仓 + CNB 共享通配符密钥（各项目未单独覆盖时自动向下继承 Token 与 shared-secrets.env）
 clouddive profile mode isolated --auto-create --secrets-repo <你的组织>/secrets --secrets-file clouddive-bots.yml
 
-# 为指定服务下的某个 Bot 提前自动建远端私有仓（自动推导 <owner>/clouddive-<服务名>-<bot名>，严禁写入公开仓）
+# 为指定服务下的某个 Bot 提前自动建远端私有仓（自动推导 <owner>/clouddive-<服务名>-<bot名>，严禁写入公开仓；可选 --cpus / --resolution，默认沿用已有配置）
 clouddive --project <服务名> profile init coder --create-repo
 # GitHub Codespaces（100% 端到端全自动：建私有仓 + 写 .devcontainer + gh stdin 注入 Codespaces Secrets）：
 # clouddive --project <服务名> profile init coder --backend github --create-repo

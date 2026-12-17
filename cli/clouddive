@@ -8311,8 +8311,10 @@ MCP_TOOLS = [
             "properties": {
                 "branch": {"type": "string", "description": "Git branch to boot (defaults to config default, usually main)."},
                 "wait": {"type": "integer", "description": "Max seconds to wait for boot and restore (default 300)."},
-                "machine": {"type": "string", "description": "Optional machine SKU for GitHub Codespaces (default basicLinux32gb)."},
+                "machine": {"type": "string", "description": "Optional machine SKU for GitHub Codespaces (default basicLinux32gb; takes precedence over cpus)."},
                 "location": {"type": "string", "description": "Optional region/location for GitHub Codespaces (e.g. SoutheastAsia, WestUs2)."},
+                "cpus": {"type": "integer", "minimum": 1, "description": "Optional CPU core count override (positive integer, e.g. 2, 4, 8, 16). Omit to keep current config; pass only when explicitly requested (CNB losslessly patches .cnb.yml runner.cpus, GitHub matches closest SKU >= cpus; running instances are never force-restarted)."},
+                "resolution": {"type": "string", "description": "Optional desktop resolution override: 'default' (1280x800), 'auto' (1280x800 for <=2 CPUs, 1920x1200 for >=4 CPUs), or even WxH within 640..3840 x 480..2160. Omit to keep current config; takes effect on boot/restart."},
             },
             "additionalProperties": False,
         },
@@ -8400,7 +8402,7 @@ MCP_TOOLS = [
     {
         "name": "clouddive_desktop",
         "description": (
-            "Control the full 1280x800 Linux X11 desktop GUI across any software (not only Chrome): "
+            "Control the full Linux X11 desktop GUI (default 1280x800) across any software (not only Chrome): "
             "screenshot (with optional 100px coordinate grid), click, double_click, right_click, move, drag, "
             "scroll, type, key, hotkey, windows, focus, launch. Automatically shows Skydive AI cursor overlay "
             "and yields immediately (409 handoff) if the human takes control."
@@ -8416,8 +8418,8 @@ MCP_TOOLS = [
                     ],
                     "description": "Desktop GUI action to perform.",
                 },
-                "x": {"type": "integer", "description": "Screen X coordinate (0..1279)."},
-                "y": {"type": "integer", "description": "Screen Y coordinate (0..799)."},
+                "x": {"type": "integer", "description": "Screen X coordinate (0..width-1, default 0..1279)."},
+                "y": {"type": "integer", "description": "Screen Y coordinate (0..height-1, default 0..799)."},
                 "from_x": {"type": "integer", "description": "Drag start X coordinate."},
                 "from_y": {"type": "integer", "description": "Drag start Y coordinate."},
                 "to_x": {"type": "integer", "description": "Drag end X coordinate."},
@@ -8453,8 +8455,8 @@ MCP_TOOLS = [
                     "description": "Overlay primitive type, 'clear' to remove, or 'list' to inspect active overlays.",
                 },
                 "id": {"type": "string", "description": "Optional stable overlay id for updating or clearing one item."},
-                "x": {"type": "integer", "description": "X coordinate (0..1279)."},
-                "y": {"type": "integer", "description": "Y coordinate (0..799)."},
+                "x": {"type": "integer", "description": "X coordinate (0..width-1, default 0..1279)."},
+                "y": {"type": "integer", "description": "Y coordinate (0..height-1, default 0..799)."},
                 "width": {"type": "integer", "description": "Highlight box width."},
                 "height": {"type": "integer", "description": "Highlight box height."},
                 "fromX": {"type": "integer", "description": "Arrow start X."},
@@ -8685,6 +8687,8 @@ def dispatch_mcp_tool(cfg, name, arguments):
             wait=int(args.get("wait", 300)),
             machine=args.get("machine"),
             location=args.get("location"),
+            cpus=args.get("cpus"),
+            resolution=args.get("resolution"),
             log_stderr=False,
         )
     if name == "clouddive_status":

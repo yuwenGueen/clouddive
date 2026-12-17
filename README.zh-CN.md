@@ -160,7 +160,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
 - **常驻云主机太贵**：租一台 24 小时挂着的云桌面，绝大多数时间都在吃灰白花钱；
 - **临时容器用完就忘**：普通沙箱一关机，网站登录态、自己装的工具和工作区文件全没了。
 
-**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 17 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 `1280×800` Linux 桌面，自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
+**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 17 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 Linux 桌面（默认 `1280×800`，支持 `--resolution` 配置），自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
 
 ---
 
@@ -170,7 +170,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
 | :--- | :--- | :--- |
 | **网络与访问区域** | 国内直连极速（适合访问国内网站、飞书、微信/企微生态） | 海外原生节点（可选 `SoutheastAsia` / `WestUs2` / `WestEurope` 等，适合访问海外站点与 API） |
 | **免费额度参考** | CNB 免费个人云原生开发额度 | GitHub Free 每月 **120 核小时**（默认 2 核 `basicLinux32gb` 可用 **60 小时/月**）+ **15 GB** 免费存储 |
-| **默认机器规格** | 4 核（`.cnb.yml` 可配 `cpus`） | 2 核 `basicLinux32gb`（`--machine` / `--location` 可覆盖） |
+| **默认机器规格** | 既有仓沿用 `.cnb.yml` 中的 `cpus`（新建仓默认 4 核；`--cpus` 仅在值变化时无损局部修改 `runner.cpus`；注意 8c = 2×、16c = 4× 4 核核时消耗） | 2 核 `basicLinux32gb`（支持 `--machine` / `--cpus` / `--location`；`--machine` 优先，`--cpus` 动态查询 `/codespaces/machines` 并含静态回退；120 核小时/月 ≈ 2c 60h、4c 30h、8c 15h、16c 7.5h） |
 | **公开基础镜像源** | `docker.cnb.cool/yuwen-gueen/clouddive:latest`（Fork 目录内自动推导为 `docker.cnb.cool/<slug>:latest`） | `ghcr.io/yuwengueen/clouddive:latest`（Fork 后自带 GitHub Actions 自动构建，Fork 目录内自动推导） |
 | **加密状态存档** | 私有 CNB 仓库 Release（`state-store`） | 私有 GitHub 仓库 Release（`state-store`），同一 `CLDVGCM1` AES-256-GCM 加密格式 |
 | **密钥注入方式** | 私有 CNB 密钥仓（`allow_slugs` 白名单） | 私有 GitHub 仓库 `Settings -> Secrets -> Codespaces` |
@@ -225,7 +225,7 @@ flowchart LR
     subgraph Private["你自己的私有仓库（CNB 私有仓 或 GitHub 私有仓）"]
         SEC["私有密钥（CNB 密钥仓 allow_slugs 或 GitHub Codespaces Secrets）"]
         GW["单端口鉴权网关 :18866（内存控制状态机 + Node X11 输入桥接 + WSS 视频流 + SSE 标注 + WSS /viewer/live）"]
-        DESK["X11 :99 完整 Linux 桌面 1280×800（UDS JSON-RPC 2.0 自动化守护 + Openbox + tint2 + fcitx5 + Chrome）"]
+        DESK["X11 :99 完整 Linux 桌面，默认 1280×800（UDS JSON-RPC 2.0 自动化守护 + Openbox + tint2 + fcitx5 + Chrome）"]
         REL["私有 Release: state-store（CNB / GitHub Releases，CLDVGCM1 AES-256-GCM + zstd 加密存档）"]
     end
 
@@ -350,8 +350,9 @@ clouddive doctor
 ```bash
 # 按需创建 2 核 basicLinux32gb Codespace（吃满免费 60 小时/月），支持 --machine 与 --location 覆盖
 clouddive up --backend github
-# 指定亚太节点或更大规格示例：
+# 指定亚太节点、机型 SKU 或核数/分辨率示例（分辨率为启动期生效）：
 # clouddive up --backend github --location SoutheastAsia --machine basicLinux32gb
+# clouddive up --backend github --cpus 4 --resolution 1920x1080
 
 # 用完立即存档并直接 DELETE 销毁 Codespace（释放存储，不占每月 15GB 免费上限）
 clouddive down --backend github
@@ -370,6 +371,8 @@ clouddive down --backend github
 ```bash
 # 1. 按需唤醒云端 Linux 桌面（约 35~60 秒就绪，自动解密恢复上次状态与软件）
 clouddive up
+# 可选规格/分辨率覆盖（按需传递，默认 1280x800；运行中实例改配不强重启，需 down 后再 up 生效）：
+# clouddive up --cpus 8 --resolution auto   # 预设：1280x800 / 1440x900 / 1600x1000 / 1920x1080 / 1920x1200 / 2560x1440，或 640..3840 x 480..2160 偶数 WxH
 
 # 2. 直接展开实时高清画面（无需复制外链；若私有密钥已配语音 Key，页面内自带 🎙️ 一键开麦）
 clouddive viewer --window                  # 弹出无地址栏原生感独立小窗
@@ -476,10 +479,10 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 
 | 场景 | 命令示例 | 说明 |
 | :--- | :--- | :--- |
-| 初始化（3 步向导 / 自动建私仓） | `clouddive init`（交互向导）<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys`<br>`clouddive init --backend github --create-repo --auto-create --generate-keys` | 3 步新手向导或一键初始化；支持 `--create-repo`（自动建私有仓并推送引导文件，重名自动规避）、`--bot`/`--name`、`--owner`、`--image`、`--auto-create`、`--secrets-file` |
+| 初始化（3 步向导 / 自动建私仓） | `clouddive init`（交互向导）<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys`<br>`clouddive init --backend github --create-repo --auto-create --generate-keys` | 3 步新手向导或一键初始化；支持 `--create-repo`（自动建私有仓并推送引导文件，重名自动规避）、`--bot`/`--name`、`--owner`、`--image`、`--cpus`、`--resolution`、`--auto-create`、`--secrets-file` |
 | 一键只读体检 | `clouddive doctor` / `clouddive doctor --json`（支持 `--project` / `--profile` / `--mode`） | 体检配置初始化、CNB/GitHub Token 只读验活与 `X-OAuth-Scopes`（`codespace`/`repo`）、`CLOUDDIVE_API_TOKEN`、`secrets.env` `0600` 权限、本机依赖及非阻塞可选 `voice` 状态（绝不打印密钥） |
 | 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `<服务>/<bot>` → `clouddive-<服务>-<bot>`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env` |
-| 开机 / 查看状态 / 关机 | `clouddive up`（GitHub 支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
+| 开机 / 查看状态 / 关机 | `clouddive up [--cpus <N>] [--resolution default\|auto\|WxH]`（GitHub 另支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；显式传 `--cpus`/`--resolution` 仅在变化时无损更新引导文件（CNB `.cnb.yml` / GitHub `devcontainer.json` 的 `containerEnv.CLOUDDIVE_RESOLUTION`），且不强重启运行中实例（返回 `restartRequired: true`，需 `down` 后再 `up` 生效；分辨率为启动期生效；8c = 2×、16c = 4× 4 核核时）。`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
 | 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |
 | 查看实时画面（含内置 🎙️ 语音） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc` 与 `--embed` 纯画布模式 |
 | 语音副驾配置向导 | `clouddive live setup`（3 步向导）<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | 无损写入本机 `config.env` 与 `0600` `secrets.env`，输出 CNB 占位符 YAML 与精确链接，或经 `gh` stdin 安全同步 GitHub Codespaces Secrets（绝不回显明文） |

@@ -5088,6 +5088,53 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_mcp_clouddive_up_optional_cpus_and_resolution_schema_and_dispatch(self):
+        self.assertEqual(len(self.cli.MCP_TOOLS), 17)
+        tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
+        up_tool = tools_by_name["clouddive_up"]
+        schema = up_tool["inputSchema"]
+        self.assertFalse(schema.get("required"))
+        self.assertIs(schema.get("additionalProperties"), False)
+        props = schema["properties"]
+        for legacy_key in ("branch", "wait", "machine", "location"):
+            self.assertIn(legacy_key, props)
+        self.assertEqual(props["cpus"]["type"], "integer")
+        self.assertEqual(props["cpus"]["minimum"], 1)
+        self.assertEqual(props["resolution"]["type"], "string")
+        self.assertIn("default 1280x800", tools_by_name["clouddive_desktop"]["description"])
+        self.assertIn("width-1", tools_by_name["clouddive_desktop"]["inputSchema"]["properties"]["x"]["description"])
+        self.assertIn("height-1", tools_by_name["clouddive_overlay"]["inputSchema"]["properties"]["y"]["description"])
+
+        home = Path(self.tmp.name) / "clouddive-home-mcp-spec"
+        home.mkdir(parents=True, exist_ok=True)
+        env = self._isolated_home_env(home)
+        cfg = self.cli.load_config(env=env)
+
+        calls = []
+        def _fake_up(c, **kwargs):
+            calls.append(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(self.cli, "op_up", side_effect=_fake_up):
+            self.cli.dispatch_mcp_tool(cfg, "clouddive_up", {})
+            self.cli.dispatch_mcp_tool(cfg, "clouddive_up", {"cpus": 8, "resolution": "1920x1200", "machine": "premiumLinux"})
+        self.assertIsNone(calls[0]["cpus"])
+        self.assertIsNone(calls[0]["resolution"])
+        self.assertEqual(calls[1]["cpus"], 8)
+        self.assertEqual(calls[1]["resolution"], "1920x1200")
+        self.assertEqual(calls[1]["machine"], "premiumLinux")
+
+        # Invalid cpus / resolution return structured MCP isError without calling backend
+        for bad_args in ({"cpus": 0}, {"cpus": True}, {"cpus": 1.5}, {"resolution": "1281x800"}, {"resolution": "bogus"}):
+            resp = self.cli.handle_mcp_request(
+                cfg,
+                {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {"name": "clouddive_up", "arguments": bad_args}},
+            )
+            self.assertTrue(resp["result"]["isError"], msg=f"bad_args={bad_args}")
+            payload = json.loads(resp["result"]["content"][0]["text"])
+            self.assertFalse(payload["ok"])
+            self.assertTrue(payload["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

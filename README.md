@@ -159,7 +159,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
 - **Always-on cloud VMs waste money**: Paying 24/7 for an idle cloud desktop that sits unused most of the day burns budget unnecessarily.
 - **Ephemeral sandboxes forget everything**: Ordinary disposable containers wipe website sessions, installed CLI/GUI tools, and workspace files as soon as they shut down.
 
-**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 17 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full `1280×800` Linux desktop on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
+**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 17 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full Linux desktop (default `1280×800`, configurable via `--resolution`) on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
 
 ---
 
@@ -169,7 +169,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
 | :--- | :--- | :--- |
 | **Network & Regions** | Global native regions (`SoutheastAsia`, `WestUs2`, `WestEurope`, etc.; ideal for global sites & APIs) | Direct high-speed access in mainland China (ideal for domestic sites, Feishu/Lark, WeChat/WeCom workflows) |
 | **Free Tier Reference** | GitHub Free: **120 core-hours/month** (**60 hours/month** on default 2-core `basicLinux32gb`) + **15 GB** free storage | CNB free personal cloud-native development quota |
-| **Default Machine Spec** | 2-core `basicLinux32gb` (overridable via `--machine` / `--location`) | 4 cores (configurable via `cpus` in `.cnb.yml`) |
+| **Default Machine Spec** | 2-core `basicLinux32gb` (overridable via `--machine` / `--cpus` / `--location`; `--machine` takes precedence, `--cpus` queries `/codespaces/machines` with static fallback; 120 core-hours/mo ≈ 60h @ 2c, 30h @ 4c, 15h @ 8c, 7.5h @ 16c) | Keeps existing `.cnb.yml` `cpus` (new repos default to 4 cores; overridable via `--cpus`, which losslessly patches `runner.cpus` only on change; note 8c = 2× and 16c = 4× 4c core-hour usage) |
 | **Public Base Image** | `ghcr.io/yuwengueen/clouddive:latest` (auto-built on fork via GitHub Actions; auto-derived from fork `origin`) | `docker.cnb.cool/yuwen-gueen/clouddive:latest` (auto-derived as `docker.cnb.cool/<slug>:latest` from fork `origin`) |
 | **Encrypted State Archive** | Private GitHub Release (`state-store`), same `CLDVGCM1` AES-256-GCM format | Private CNB Release (`state-store`), same `CLDVGCM1` AES-256-GCM format |
 | **Secrets Injection** | Private GitHub repo `Settings -> Secrets -> Codespaces` | Private CNB secrets repo (`allow_slugs` allowlist) |
@@ -224,7 +224,7 @@ flowchart LR
     subgraph Private["Your Private Repo (GitHub Private Repo or CNB Private Repo)"]
         SEC["Private Secrets (GitHub Codespaces Secrets or CNB allow_slugs Vault)"]
         GW["Single-Port Auth Gateway :18866 (Control State Machine + Node X11 Bridge + WSS Video + SSE Overlays + WSS /viewer/live)"]
-        DESK["X11 :99 Full Linux Desktop 1280x800 (UDS JSON-RPC 2.0 Daemon + Openbox + tint2 + fcitx5 + Chrome)"]
+        DESK["X11 :99 Full Linux Desktop, default 1280x800 (UDS JSON-RPC 2.0 Daemon + Openbox + tint2 + fcitx5 + Chrome)"]
         REL["Private Release: state-store (GitHub / CNB Releases, CLDVGCM1 AES-256-GCM + zstd Encrypted Archive)"]
     end
 
@@ -311,8 +311,9 @@ If `gh` is not installed (or if you bound an existing repo manually), copy the g
 ```bash
 # Launch a 2-core basicLinux32gb Codespace (maximizes the 60 free hours/month); override with --machine / --location
 clouddive up --backend github
-# Example specifying region and machine type:
+# Example specifying region, machine SKU, or CPU/resolution (resolution takes effect on boot/restart):
 # clouddive up --backend github --location SoutheastAsia --machine basicLinux32gb
+# clouddive up --backend github --cpus 4 --resolution 1920x1080
 
 # Encrypt-save state and immediately DELETE the Codespace (reclaims storage so you stay under the 15 GB free cap)
 clouddive down --backend github
@@ -372,6 +373,8 @@ Paste the printed `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` into `cloudd
 ```bash
 # 1. Wake your cloud Linux desktop on demand (~35–60s ready, auto-restores encrypted state & packages)
 clouddive up
+# Optional spec/resolution override (only pass when needed; default 1280x800; running instances return restartRequired instead of force-restarting):
+# clouddive up --cpus 8 --resolution auto   # presets: 1280x800, 1440x900, 1600x1000, 1920x1080, 1920x1200, 2560x1440, or even WxH (640..3840 x 480..2160)
 
 # 2. Open the live HD stream directly (if voice keys are configured, 🎙️ Voice is built right into the page)
 clouddive viewer --window                  # Native-feel chromeless standalone window
@@ -478,10 +481,10 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 
 | Use Case | Command Example | Notes |
 | :--- | :--- | :--- |
-| Initialize (Wizard / Auto-Create) | `clouddive init` (3-step wizard)<br>`clouddive init --backend github --create-repo --auto-create --generate-keys`<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys` | Interactive 3-step onboarding or one-shot setup; supports `--create-repo` (auto-creates private repo with collision avoidance), `--bot`/`--name`, `--owner`, `--image`, `--auto-create`, `--secrets-file` |
+| Initialize (Wizard / Auto-Create) | `clouddive init` (3-step wizard)<br>`clouddive init --backend github --create-repo --auto-create --generate-keys`<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys` | Interactive 3-step onboarding or one-shot setup; supports `--create-repo` (auto-creates private repo with collision avoidance), `--bot`/`--name`, `--owner`, `--image`, `--cpus`, `--resolution`, `--auto-create`, `--secrets-file` |
 | Read-Only Health Check | `clouddive doctor` / `clouddive doctor --json` (supports `--project` / `--profile` / `--mode`) | Checks config, CNB/GitHub `/user` token validity & `X-OAuth-Scopes` (`codespace`/`repo`), `CLOUDDIVE_API_TOKEN`, `secrets.env` `0600` mode, local deps, and non-blocking optional `voice` status (never prints secrets) |
 | Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `<app>/<bot>` -> `clouddive-<app>-<bot>`) with per-project `shared`/`isolated` switches and automatic inheritance of root tokens & `shared-secrets.env` |
-| Boot / Status / Teardown | `clouddive up` (GitHub supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
+| Boot / Status / Teardown | `clouddive up [--cpus <N>] [--resolution default\|auto\|WxH]` (GitHub also supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; explicit `--cpus`/`--resolution` losslessly patches bootstrap files only when changed (CNB `.cnb.yml` / GitHub `devcontainer.json` `containerEnv.CLOUDDIVE_RESOLUTION`) and never force-restarts running instances (`down` then `up` to apply; resolution is boot-time only; 8c = 2× and 16c = 4× 4c core-hours). `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
 | Manual Encrypted Snapshot | `clouddive save` | Uploads a fresh snapshot to your private `state-store` Release without shutting down |
 | Live Stream (+ Built-in 🎙️ Voice) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc` and `--embed` chromeless canvas mode |
 | Voice Copilot Setup Wizard | `clouddive live setup` (3-step TTY wizard)<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | Losslessly saves `config.env` + `0600` `secrets.env`, outputs placeholder CNB YAML & exact secrets URL, or syncs GitHub Codespaces Secrets via `gh` stdin (zero key echo) |
