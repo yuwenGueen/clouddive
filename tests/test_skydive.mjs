@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -447,6 +447,44 @@ await new Promise((r) => probe.close(r));
 writeFileSync(join(stateDir, "ready"), "");
 writeFileSync(join(stateDir, "saved-clean"), JSON.stringify({ savedAt: "boot-clean" }));
 
+// Lightweight mock UDS JSON-RPC 2.0 automation daemon for testing POST /browser auto-overlays without Chrome.
+const fakeAutoCalls = [];
+let nextBrowserRpcReply = async (args) => ({
+  exitCode: 0,
+  result: { ok: true, action: args.action, url: "https://example.test" },
+});
+const fakeAutoSock = join(runDir, "automation.sock");
+const fakeAutoSrv = createNetServer((sock) => {
+  let buf = "";
+  sock.setEncoding("utf8");
+  sock.on("data", (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      void (async () => {
+        const req = JSON.parse(line);
+        let result;
+        if (req.method === "system.ping") {
+          result = { ok: true, chromeConnected: true };
+        } else if (req.method === "browser.execute") {
+          const bArgs = req.params?.args || {};
+          fakeAutoCalls.push(bArgs);
+          result = await nextBrowserRpcReply(bArgs);
+        } else {
+          result = { exitCode: 0, result: { ok: true } };
+        }
+        if (!sock.destroyed && !sock.writableEnded) {
+          sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+        }
+      })();
+    }
+  });
+});
+await new Promise((r) => fakeAutoSrv.listen(fakeAutoSock, r));
+
 const apiToken = "v2-test-api-token-0123456789abcdef";
 const child = spawn(process.execPath, [SERVER_SCRIPT], {
   env: {
@@ -573,6 +611,234 @@ try {
   const ovAfterClick = await fetch(`http://127.0.0.1:${gwPort}/overlay`, { headers: auth }).then((r) => r.json());
   const aiCursor = ovAfterClick.items.find((it) => it.type === "cursor");
   assert.ok(aiCursor && aiCursor.x === 420 && aiCursor.y === 310 && aiCursor.click === true, "Desktop click should auto-broadcast cursor ripple");
+  assert.equal(aiCursor.ttlMs, 4000, "Desktop auto-cursor TTL should be 4000ms");
+  const aiDeskCallout = ovAfterClick.items.find((it) => it.id === "ai-callout");
+  assert.equal(aiDeskCallout?.text, "Click Submit");
+  assert.equal(aiDeskCallout?.ttlMs, 5500, "Explicit intent callout TTL should be 5500ms");
+
+  // 3b. POST /browser auto-overlays: default redacted callouts, read-only skip, explicit intent,
+  //     desktop-mapped cursor + lightweight box, _overlay stripped from HTTP response, and handoff protection.
+  const clearOverlays = () => fetch(`http://127.0.0.1:${gwPort}/overlay`, { method: "DELETE", headers: auth }).then((r) => r.json());
+  const getOverlays = () => fetch(`http://127.0.0.1:${gwPort}/overlay`, { headers: auth }).then((r) => r.json());
+  const postBrowser = (args) =>
+    fetch(`http://127.0.0.1:${gwPort}/browser`, { method: "POST", headers: auth, body: JSON.stringify({ args }) });
+  const resetAutoReply = () => {
+    nextBrowserRpcReply = async (args) => ({ exitCode: 0, result: { ok: true, action: args.action } });
+  };
+
+  // (i) open strips credentials, query string, and fragment; data:/file: never leak payloads
+  await clearOverlays();
+  resetAutoReply();
+  let brResp = await postBrowser({
+    action: "open",
+    url: "https://alice:hunter2@example.com/auth/login?token=secret_tok_99&next=/app#frag",
+  });
+  assert.equal(brResp.status, 200);
+  let ov = await getOverlays();
+  let co = ov.items.find((it) => it.id === "ai-callout");
+  assert.equal(co?.text, "Opening https://example.com/auth/login");
+  assert.equal(co?.ttlMs, 4000);
+  assert.equal(JSON.stringify(ov.items).includes("secret_tok_99"), false);
+  assert.equal(JSON.stringify(ov.items).includes("hunter2"), false);
+  assert.equal(JSON.stringify(ov.items).includes("frag"), false);
+  assert.equal(ov.items.some((it) => it.type === "cursor"), false);
+
+  await clearOverlays();
+  await postBrowser({ action: "goto", url: "data:text/html,top-secret-payload" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Opening data:...");
+  assert.equal(JSON.stringify(ov.items).includes("top-secret-payload"), false);
+
+  await clearOverlays();
+  await postBrowser({ action: "open", url: "file:///tmp/private-key.pem" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Opening local file");
+  assert.equal(JSON.stringify(ov.items).includes("private-key"), false);
+
+  // (ii) fill / type NEVER echo value, content, or text (even as fallback) in callout or cursor
+  for (const [bArgs, expectedText, secret] of [
+    [{ action: "fill", ref: 8, value: "P@ssw0rd-Fill!" }, "Filling #ref 8...", "P@ssw0rd-Fill!"],
+    [{ action: "type", ref: 9, content: "Secret-Content-1!" }, "Typing in #ref 9...", "Secret-Content-1!"],
+    [{ action: "type", text: "Secret-Fallback-2!" }, "Typing in field...", "Secret-Fallback-2!"],
+    [{ action: "fill", text: "Secret-Fallback-3!" }, "Filling field...", "Secret-Fallback-3!"],
+  ]) {
+    await clearOverlays();
+    nextBrowserRpcReply = async (args) => ({
+      exitCode: 0,
+      result: { ok: true, action: args.action, length: secret.length },
+      _overlay: { x: 420, y: 310, box: { x: 300, y: 290, width: 240, height: 40 } },
+    });
+    const res = await postBrowser(bArgs);
+    const body = await res.json();
+    assert.equal(body._overlay, undefined, "_overlay must be stripped from /browser HTTP response");
+    assert.equal(body.result.ok, true);
+    assert.equal(body.result.length, secret.length);
+    ov = await getOverlays();
+    const rawJson = JSON.stringify(ov.items);
+    assert.equal(rawJson.includes(secret), false, `Secret leaked into overlay for ${JSON.stringify(bArgs)}: ${rawJson}`);
+    assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, expectedText);
+    const cur = ov.items.find((it) => it.type === "cursor");
+    assert.ok(cur && cur.x === 420 && cur.y === 310 && cur.click === false && cur.ttlMs === 4000);
+    const box = ov.items.find((it) => it.id === "ai-target-box");
+    assert.ok(box && box.pulse === false && box.ttlMs === 2000 && box.width === 240 && box.height === 40);
+  }
+
+  // (iii) click with _overlay emits click ripple cursor + box and clamps coords; missing _overlay omits cursor cleanly
+  await clearOverlays();
+  nextBrowserRpcReply = async () => ({
+    exitCode: 0,
+    result: { ok: true, action: "click", target: "ref:5" },
+    _overlay: { x: 520, y: 340, box: { x: 480, y: 320, width: 80, height: 40 } },
+  });
+  brResp = await postBrowser({ action: "click", ref: 5, intent: "Open Billing Settings" });
+  const clickBody = await brResp.json();
+  assert.equal(clickBody._overlay, undefined);
+  assert.equal(clickBody.result.target, "ref:5");
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Open Billing Settings");
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.ttlMs, 5500);
+  let clickCur = ov.items.find((it) => it.type === "cursor");
+  assert.ok(clickCur && clickCur.x === 520 && clickCur.y === 340 && clickCur.click === true && clickCur.button === "left");
+  assert.equal(clickCur.label, "Open Billing Settings");
+
+  // right-click & double-click summaries + button flag + fallback omission
+  await clearOverlays();
+  resetAutoReply();
+  await postBrowser({ action: "click", ref: 6, double: true });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Double-clicking #ref 6");
+  assert.equal(ov.items.some((it) => it.type === "cursor"), false, "Missing _overlay must omit browser cursor");
+
+  await clearOverlays();
+  nextBrowserRpcReply = async () => ({
+    exitCode: 0,
+    result: { ok: true, action: "click" },
+    _overlay: { x: 1500, y: 950 },
+  });
+  await postBrowser({ action: "click", ref: 7, button: "right" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Right-clicking #ref 7");
+  clickCur = ov.items.find((it) => it.type === "cursor");
+  assert.ok(clickCur && clickCur.x === 1280 && clickCur.y === 800 && clickCur.click === true && clickCur.button === "right");
+
+  // coordinate-based browser click does NOT emit raw un-offset viewport coords when _overlay is absent
+  await clearOverlays();
+  resetAutoReply();
+  await postBrowser({ action: "click", x: 100, y: 200 });
+  ov = await getOverlays();
+  assert.equal(ov.items.some((it) => it.type === "cursor"), false);
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Clicking (100, 200)");
+
+  // (iv) other interactive/navigation summaries
+  for (const [bArgs, expectedText] of [
+    [{ action: "hover", text: "Account" }, 'Hovering "Account"'],
+    [{ action: "scroll", direction: "up" }, "Scrolling up"],
+    [{ action: "press", key: "Control+k" }, "Pressing Control+k"],
+    [{ action: "select", ref: 4, value: "opt-a" }, "Selecting option on #ref 4"],
+    [{ action: "upload", paths: ["/tmp/a.txt", "/tmp/b.txt"] }, "Uploading 2 files..."],
+    [{ action: "back" }, "Going back"],
+    [{ action: "forward" }, "Going forward"],
+    [{ action: "reload" }, "Reloading page"],
+    [{ action: "switch_tab", index: 2 }, "Switching to tab 2"],
+    [{ action: "switch_tab", url: "https://example.com/inbox?sid=hidden" }, "Switching tab: https://example.com/inbox"],
+    [{ action: "new_tab", url: "https://example.com/docs?k=secret" }, "New tab: https://example.com/docs"],
+    [{ action: "close_tab", index: 1 }, "Closing tab 1"],
+  ]) {
+    await clearOverlays();
+    await postBrowser(bArgs);
+    ov = await getOverlays();
+    assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, expectedText, `Unexpected summary for ${JSON.stringify(bArgs)}`);
+    assert.equal(JSON.stringify(ov.items).includes("hidden"), false);
+    assert.equal(JSON.stringify(ov.items).includes("secret"), false);
+  }
+
+  // (v) pure read-only actions stay silent unless explicit intent is provided
+  await clearOverlays();
+  for (const roAction of ["snapshot", "read", "screenshot", "tabs", "list_tabs", "url", "title", "text", "eval", "evaluate", "wait", "pdf", "cookies"]) {
+    await postBrowser({ action: roAction });
+  }
+  ov = await getOverlays();
+  assert.equal(ov.count, 0, `Read-only actions should not emit overlays, got: ${JSON.stringify(ov.items)}`);
+
+  await postBrowser({ action: "snapshot", intent: "Inspecting login form" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Inspecting login form");
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.ttlMs, 5500);
+
+  // (vi) handoff warning callout protection:
+  //      - handoff sequence (open -> POST handoff-callout) removes transient auto ai-callout so banners don't stack
+  await clearOverlays();
+  await postBrowser({ action: "open", url: "https://example.com/login" });
+  assert.equal((await getOverlays()).items.some((it) => it.id === "ai-callout"), true);
+  await fetch(`http://127.0.0.1:${gwPort}/overlay`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({
+      id: "handoff-callout",
+      type: "callout",
+      tone: "warning",
+      position: "top",
+      title: "Action Needed",
+      text: "Please sign in",
+      ttlMs: 0,
+    }),
+  });
+  ov = await getOverlays();
+  assert.equal(ov.items.length, 1, `Expected only handoff-callout after clearing auto ai-callout, got ${JSON.stringify(ov.items)}`);
+  assert.equal(ov.items[0].id, "handoff-callout");
+
+  //      - active handoff-callout is not overwritten or stacked over by subsequent auto browser/desktop callouts
+  await postBrowser({ action: "click", ref: 3, intent: "Should not cover handoff" });
+  await fetch(`http://127.0.0.1:${gwPort}/desktop`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ args: { action: "type", value: "abc", intent: "Should not cover handoff desktop" } }),
+  });
+  ov = await getOverlays();
+  assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, "Auto ai-callout must be suppressed while handoff-callout is active");
+  assert.equal(ov.items.find((it) => it.id === "handoff-callout")?.text, "Please sign in");
+
+  //      - deleting handoff-callout restores auto browser callouts
+  await fetch(`http://127.0.0.1:${gwPort}/overlay?id=handoff-callout`, { method: "DELETE", headers: auth });
+  await postBrowser({ action: "reload" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Reloading page");
+
+  //      - anonymous warning callout (default id ai-callout) is also not overwritten by auto callouts
+  await clearOverlays();
+  await fetch(`http://127.0.0.1:${gwPort}/overlay`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ type: "callout", tone: "warning", text: "Manual warning banner", ttlMs: 0 }),
+  });
+  await postBrowser({ action: "open", url: "https://example.com/other" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Manual warning banner");
+  await clearOverlays();
+
+  //      - user takeover mid-browser RPC suppresses delayed _overlay cursor/box broadcast
+  let releaseDelayedRpc;
+  nextBrowserRpcReply = () =>
+    new Promise((resolve) => {
+      releaseDelayedRpc = resolve;
+    });
+  const pendingClick = postBrowser({ action: "click", ref: 11 });
+  await new Promise((r) => setTimeout(r, 80));
+  await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ control: "user" }),
+  });
+  releaseDelayedRpc({ exitCode: 0, result: { ok: true, action: "click" }, _overlay: { x: 222, y: 333 } });
+  await pendingClick;
+  ov = await getOverlays();
+  assert.equal(ov.items.some((it) => it.type === "cursor"), false, "Stale _overlay cursor must not broadcast after human takeover");
+  await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ control: "agent" }),
+  });
+  resetAutoReply();
 
   // 4. Switch to human control -> POST /desktop MUST immediately return HTTP 409 handoff!
   await fetch(`http://127.0.0.1:${gwPort}/control`, {
@@ -580,6 +846,7 @@ try {
     headers: auth,
     body: JSON.stringify({ control: "user" }),
   });
+  const xdotoolLinesBeforeBlock = readFileSync(xdotoolLogFile, "utf8").trim().split("\n").length;
   const blockedRes = await fetch(`http://127.0.0.1:${gwPort}/desktop`, {
     method: "POST",
     headers: auth,
@@ -589,7 +856,7 @@ try {
   const blockedBody = await blockedRes.json();
   assert.equal(blockedBody.handoff, true);
   const xdotoolLines2 = readFileSync(xdotoolLogFile, "utf8").trim().split("\n");
-  assert.equal(xdotoolLines2.length, 1, "Blocked desktop action must not invoke xdotool");
+  assert.equal(xdotoolLines2.length, xdotoolLinesBeforeBlock, "Blocked desktop action must not invoke xdotool");
 
   // 5. DELETE /overlay clears all annotations
   const clr = await fetch(`http://127.0.0.1:${gwPort}/overlay`, { method: "DELETE", headers: auth }).then((r) => r.json());
@@ -748,12 +1015,18 @@ try {
   assert.ok(viewerHtml.includes('if (isLifecycleInactive() || lifecyclePhase !== "running") return;'));
   assert.ok(viewerHtml.includes("class ViewerInputTransport"), "viewer.html must use clean-room ViewerInputTransport");
   assert.ok(viewerHtml.includes('withTicket("./state")'), "viewer.html must probe ./state before noVNC fallback");
+  // (f) Skydive overlay renderer fixes: callout DOM reuse (no re-fade flicker), clickSeq ripple key, warning z-index
+  assert.ok(viewerHtml.includes("const calloutEls = new Map()"), "viewer.html must reuse callout DOM elements to prevent flicker");
+  assert.equal(viewerHtml.includes('overlayCallouts.innerHTML = ""'), false, "viewer.html must not wipe overlayCallouts on every sync");
+  assert.ok(viewerHtml.includes("cursorItem.clickSeq"), "viewer.html must deduplicate click ripples with clickSeq");
+  assert.ok(viewerHtml.includes(".skydive-callout.tone-warning") && viewerHtml.includes("z-index: 2"), "warning callout must stack above normal callouts");
 
   sseAbort.abort();
   await pumpSse;
   console.log("PASS test_skydive.mjs (H.264+MJPEG HD/SD + 4:4:4 StillJPEG, 90deg Landscape Fill math, Overlay SSE+TTL, /desktop 409, ViewerInputTransport, lifecycle SSE + mobile viewer guard)");
 } finally {
   child.kill("SIGKILL");
+  try { fakeAutoSrv.close(); } catch {}
   rmSync(fakeRuntimeDir, { recursive: true, force: true });
   rmSync(stateDir, { recursive: true, force: true });
   rmSync(runDir, { recursive: true, force: true });

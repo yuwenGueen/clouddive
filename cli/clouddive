@@ -5697,7 +5697,9 @@ MCP_TOOLS = [
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
             "Supports open, snapshot, read, click, type, press, scroll, eval, screenshot, tabs, "
-            "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf."
+            "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf. "
+            "Automatically shows a redacted Skydive callout and best-effort AI cursor overlay on "
+            "navigation/interaction actions (pass optional 'intent' for custom text)."
         ),
         "inputSchema": {
             "type": "object",
@@ -5737,6 +5739,7 @@ MCP_TOOLS = [
                 "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional URL filter for action=cookies op=get."},
                 "screenshot": {"type": "boolean", "description": "Also capture a JPEG screenshot after the action."},
                 "full_page": {"type": "boolean", "description": "Capture full scrollable page when screenshotting."},
+                "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -6538,6 +6541,8 @@ def cmd_browser(cfg, args):
             payload["observe_current"] = True
         if args.screenshot:
             payload["screenshot"] = True
+        if args.intent:
+            payload["intent"] = args.intent
 
     data = op_browser(cfg, payload, out_path=args.out)
     res_obj = data.get("result", data)
@@ -7431,6 +7436,7 @@ def build_parser():
     p_br.add_argument("--seconds", type=float, default=None)
     p_br.add_argument("--screenshot", action="store_true")
     p_br.add_argument("--full-page", action="store_true")
+    p_br.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
     p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
     p_br.set_defaults(func=cmd_browser)
 

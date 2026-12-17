@@ -118,13 +118,14 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      # 或显式指定唯一前缀路径，避免多 Bot 并发互相覆盖：
      clouddive browser open "https://example.com" --screenshot --out /tmp/clouddive-<project>-<bot>-page.jpg
      clouddive browser snapshot
-     clouddive browser click --ref 5
+     clouddive browser click --ref 5 --intent "打开登录入口"
      clouddive browser fill "hello world" --ref 8 --submit
      clouddive browser type "hello world" --ref 8 --submit
      clouddive browser tabs
      clouddive browser switch_tab 0
      clouddive browser eval "document.title"
      ```
+     - 导航/交互类操作会自动在实时画面渲染脱敏 Skydive 提示条（`open` 仅展示 `origin + pathname`，`fill`/`type` 不回显输入明文）与尽力而为的 AI 虚拟光标/目标高亮框（`snapshot`/`read`/`screenshot`/`tabs`/`url`/`title`/`eval` 等纯只读动作默认静默，除非显式传 `--intent`）；支持可选 `--intent "<步骤说明>"`（MCP `clouddive_browser` 同名参数 `intent`）。
    - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` `1280×800`）**：
      ```bash
      # 同样建议省略 --out（自动返回唯一 result.localScreenshot），或使用带唯一身份前缀的路径：

@@ -3721,6 +3721,18 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 (["browser", "switch_tab", "--text", "飞书"], {"action": "switch_tab", "text": "飞书"}),
                 (["browser", "switch_tab", "2"], {"action": "switch_tab", "index": 2}),
                 (["browser", "snapshot", "--observe-current"], {"action": "snapshot", "observe_current": True}),
+                (
+                    ["browser", "click", "--ref", "5", "--intent", "打开登录入口"],
+                    {"action": "click", "ref": 5, "intent": "打开登录入口"},
+                ),
+                (
+                    ["browser", "open", "https://example.com/login", "--intent", "前往登录页"],
+                    {"action": "open", "url": "https://example.com/login", "intent": "前往登录页"},
+                ),
+                (
+                    ["browser", "fill", "hello", "--ref", "8", "--submit", "--intent", "填写搜索词"],
+                    {"action": "fill", "value": "hello", "ref": 8, "submit": True, "intent": "填写搜索词"},
+                ),
             ]:
                 args = parser.parse_args(argv)
                 with io.StringIO() as buf, unittest.mock.patch("sys.stdout", buf):
@@ -3728,6 +3740,25 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 self.assertEqual(captured[-1], expected)
         finally:
             self.cli.op_browser = orig_op_browser
+
+    def test_mcp_browser_schema_and_dispatch_include_intent(self):
+        tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
+        br_schema = tools_by_name["clouddive_browser"]["inputSchema"]
+        self.assertIn("intent", br_schema["properties"])
+        self.assertEqual(br_schema["properties"]["intent"]["type"], "string")
+
+        captured = []
+        with mock.patch.object(
+            self.cli,
+            "op_browser",
+            side_effect=lambda cfg, payload, out_path=None: (captured.append((dict(payload), out_path)), {"exitCode": 0, "result": {"ok": True}})[1],
+        ):
+            self.cli.dispatch_mcp_tool(
+                {},
+                "clouddive_browser",
+                {"action": "click", "ref": 12, "intent": "点击提交按钮"},
+            )
+        self.assertEqual(captured[-1], ({"action": "click", "ref": 12, "intent": "点击提交按钮"}, None))
 
 
 if __name__ == "__main__":

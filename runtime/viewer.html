@@ -68,7 +68,7 @@
   .skydive-callout.bottom { bottom: 48px; }
   .skydive-callout.anchor { transform: translate(-50%, -115%); }
   .skydive-callout.tone-success { border-color: rgba(16, 185, 129, 0.65); }
-  .skydive-callout.tone-warning { border-color: rgba(245, 158, 11, 0.72); }
+  .skydive-callout.tone-warning { border-color: rgba(245, 158, 11, 0.72); z-index: 2; }
   .skydive-step-badge {
     padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
     background: rgba(56, 189, 248, 0.22); color: #7dd3fc; white-space: nowrap;
@@ -80,6 +80,7 @@
   }
   .skydive-cursor-label {
     position: absolute; left: 18px; top: 14px; white-space: nowrap;
+    max-width: 240px; overflow: hidden; text-overflow: ellipsis;
     padding: 3px 8px; border-radius: 8px; font-size: 11px; font-weight: 600;
     background: rgba(14, 165, 233, 0.92); color: #fff;
     box-shadow: 0 4px 12px rgba(2, 132, 199, 0.45);
@@ -1240,14 +1241,15 @@ function updateHud() {
 // ---------------------------------------------------------------------------
 // Skydive SVG + HTML Overlay Renderer
 // ---------------------------------------------------------------------------
-let lastCursorClickSeq = 0;
+let lastCursorClickKey = "";
 let cursorEl = null;
+const calloutEls = new Map();
 
 function renderOverlays(items) {
   syncOverlayRect();
   const list = Array.isArray(items) ? items : [];
   overlayShapes.innerHTML = "";
-  overlayCallouts.innerHTML = "";
+  const activeCalloutIds = new Set();
 
   let cursorItem = null;
   for (const item of list) {
@@ -1315,25 +1317,56 @@ function renderOverlays(items) {
         overlayShapes.appendChild(txt);
       }
     } else if (item.type === "callout") {
-      const div = document.createElement("div");
+      const id = String(item.id || "ai-callout");
+      activeCalloutIds.add(id);
       const pos = item.position || "top";
-      div.className = `skydive-callout ${pos} tone-${item.tone || "action"}`;
-      if (pos === "anchor" && item.x !== undefined && item.y !== undefined) {
-        div.style.left = `${item.x}px`;
-        div.style.top = `${item.y}px`;
+      const tone = item.tone || "action";
+      const sig = JSON.stringify([
+        pos,
+        tone,
+        item.title || "",
+        item.text || "",
+        item.step || 0,
+        item.totalSteps || 0,
+        item.x ?? null,
+        item.y ?? null,
+      ]);
+      let div = calloutEls.get(id);
+      if (!div || div.dataset.overlaySig !== sig) {
+        if (!div) {
+          div = document.createElement("div");
+          calloutEls.set(id, div);
+          overlayCallouts.appendChild(div);
+        }
+        div.dataset.overlaySig = sig;
+        div.className = `skydive-callout ${pos} tone-${tone}`;
+        if (pos === "anchor" && item.x !== undefined && item.y !== undefined) {
+          div.style.left = `${item.x}px`;
+          div.style.top = `${item.y}px`;
+        } else {
+          div.style.left = "";
+          div.style.top = "";
+        }
+        div.textContent = "";
+        if (item.step) {
+          const badge = document.createElement("span");
+          badge.className = "skydive-step-badge";
+          badge.textContent = item.totalSteps ? `Step ${item.step}/${item.totalSteps}` : `Step ${item.step}`;
+          div.appendChild(badge);
+        }
+        const body = document.createElement("span");
+        body.textContent = item.title ? `${item.title}: ${item.text}` : item.text;
+        div.appendChild(body);
       }
-      if (item.step) {
-        const badge = document.createElement("span");
-        badge.className = "skydive-step-badge";
-        badge.textContent = item.totalSteps ? `Step ${item.step}/${item.totalSteps}` : `Step ${item.step}`;
-        div.appendChild(badge);
-      }
-      const body = document.createElement("span");
-      body.textContent = item.title ? `${item.title}: ${item.text}` : item.text;
-      div.appendChild(body);
-      overlayCallouts.appendChild(div);
     } else if (item.type === "cursor") {
       cursorItem = item;
+    }
+  }
+
+  for (const [id, el] of calloutEls.entries()) {
+    if (!activeCalloutIds.has(id)) {
+      el.remove();
+      calloutEls.delete(id);
     }
   }
 
@@ -1352,8 +1385,12 @@ function renderOverlays(items) {
     const lbl = cursorEl.querySelector(".skydive-cursor-label");
     lbl.textContent = cursorItem.label || "AI";
     lbl.style.display = cursorItem.label ? "block" : "none";
-    if (cursorItem.click && cursorItem.createdAt !== lastCursorClickSeq) {
-      lastCursorClickSeq = cursorItem.createdAt;
+    lbl.style.left = cursorItem.x > 1040 ? "-6px" : "18px";
+    lbl.style.top = cursorItem.y > 760 ? "-24px" : "14px";
+    lbl.style.transform = cursorItem.x > 1040 ? "translateX(-100%)" : "";
+    const clickKey = `${cursorItem.createdAt || 0}:${cursorItem.clickSeq || 0}`;
+    if (cursorItem.click && clickKey !== lastCursorClickKey) {
+      lastCursorClickKey = clickKey;
       const ripple = document.createElement("div");
       ripple.className = "skydive-ripple";
       cursorEl.appendChild(ripple);

@@ -112,7 +112,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
   - 纯 WebSocket 零重依赖直连 **4+1 路主流实时模型**：**阿里云百炼 Qwen-Omni（国内直连）**、**智谱 GLM-Realtime（国内直连）**、**Google Gemini 4 Live**、**OpenAI Realtime** 及 **Custom 自定义兼容端点**；
   - 在私有密钥仓或 GitHub Codespaces Secrets 配置任意 1 个或多个 Key 后，电脑（Orca 标签页/独立窗）与 **iPhone Safari** 打开云桌面链接即可直接点 **🎙️ 语音** 开麦对话、看屏操作并随时下拉切换厂商；未配置 Key 时按钮自动隐藏、零打扰；
   - 也完整保留可选本机模式 **`clouddive live`**，方便只愿把 API Key 留在本机 `127.0.0.1` 的用户。
-- **Skydive 桌面动态标注浮层**：通过实时 SSE 通道在视频画面上精准叠加 SVG/HTML 标注——高亮框（`box`）、箭头指引（`arrow`）、顶部步骤说明卡（`callout`）、AI 虚拟光标与点击波纹（`cursor`）；执行 `desktop` 或带坐标的 `browser` 操作时自动广播轨迹，一眼看清 AI 正在点哪里。
+- **Skydive 桌面动态标注浮层**：通过实时 SSE 通道在视频画面上精准叠加 SVG/HTML 标注——高亮框（`box`）、箭头指引（`arrow`）、顶部步骤说明卡（`callout`）、AI 虚拟光标与点击波纹（`cursor`）；执行 `desktop` 或导航/交互类 `browser` 操作（含 `--ref` / 选择器定位，支持可选 `--intent`，纯只读观测默认静默）时自动广播脱敏提示条、轻量目标高亮与 AI 光标波纹，一眼看清 AI 正在做什么。
 - **零摩擦接管 + 一键 `clouddive handoff` 极速登录交接**：
   - 需要你扫码登录、输密码或过验证码时，Agent 只需**一次调用** `clouddive handoff`（或 MCP `clouddive_handoff`），自动完成开机、打开目标网页、弹出指引提示、打开或复用画面、移交控制权并进入等待；
   - 你随时可以在画面上**直接点击/输入**或**连按两下 `Esc`** 毫秒级抢回控制权（立即中断 AI 操作并返回 `HTTP 409`）；
@@ -397,7 +397,7 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | 语音副驾配置向导 | `clouddive live setup`（3 步向导）<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | 无损写入本机 `config.env` 与 `0600` `secrets.env`，输出 CNB 占位符 YAML 与精确链接，或经 `gh` stdin 安全同步 GitHub Codespaces Secrets（绝不回显明文） |
 | 本机独立语音副驾驶 | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | 自动加载 `config.env`/`secrets.env` 语音配置与 Key（shell 环境变量优先），API Key 仅留本机 `127.0.0.1`，端口占用自动避让 `18868..18920` |
 | 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
-| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | 通过 Playwright/CDP 驱动云端有头 Chrome；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
+| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | 通过 Playwright/CDP 驱动云端有头 Chrome，导航/交互操作自动展示脱敏 Skydive 提示与 AI 光标（支持可选 `--intent`）；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
 | 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认"`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |
 | 屏幕动态标注 | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | 在实时画面叠加高亮框、箭头、步骤条或 AI 光标 |
 | 控制权切换与等待 | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | 手动移交/回收控制权，或长轮询等待人类交还 |

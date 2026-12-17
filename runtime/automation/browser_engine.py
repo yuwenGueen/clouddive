@@ -11,6 +11,7 @@ Key design choices:
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 from pathlib import Path
 import re
@@ -170,6 +171,165 @@ SNAPSHOT_COLLECTOR_JS = r"""
   };
 }
 """
+
+
+DESKTOP_WIDTH = 1280
+DESKTOP_HEIGHT = 800
+OVERLAY_PROBE_TIMEOUT_S = 0.6
+
+WINDOW_METRICS_JS = r"""
+() => ({
+  screenX: window.screenX,
+  screenY: window.screenY,
+  outerWidth: window.outerWidth,
+  outerHeight: window.outerHeight,
+  innerWidth: window.innerWidth,
+  innerHeight: window.innerHeight,
+  devicePixelRatio: window.devicePixelRatio || 1,
+})
+"""
+
+ELEMENT_OVERLAY_PROBE_JS = r"""
+(el) => {
+  if (!el || typeof el.getBoundingClientRect !== "function") return null;
+  const r = el.getBoundingClientRect();
+  const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  let offX = 0;
+  let offY = 0;
+  let topWin = win;
+  try {
+    while (topWin && topWin.parent && topWin.parent !== topWin) {
+      const frame = topWin.frameElement;
+      if (!frame) return null;
+      const fr = frame.getBoundingClientRect();
+      offX += fr.left;
+      offY += fr.top;
+      topWin = topWin.parent;
+    }
+    return {
+      rect: { x: r.left + offX, y: r.top + offY, width: r.width, height: r.height },
+      window: {
+        screenX: topWin.screenX,
+        screenY: topWin.screenY,
+        outerWidth: topWin.outerWidth,
+        outerHeight: topWin.outerHeight,
+        innerWidth: topWin.innerWidth,
+        innerHeight: topWin.innerHeight,
+        devicePixelRatio: topWin.devicePixelRatio || 1,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+"""
+
+
+def _finite_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _clamp_int(val: float, lo: int, hi: int) -> int:
+    return max(lo, min(hi, int(round(val))))
+
+
+def _resolve_viewport_transform(win_metrics: Any) -> tuple[float, float, float, float, float] | None:
+    """Return (origin_x, origin_y, inner_w, inner_h, scale) mapping viewport CSS px to X11 desktop px."""
+    if not isinstance(win_metrics, dict):
+        return None
+    sx = _finite_number(win_metrics.get("screenX"))
+    sy = _finite_number(win_metrics.get("screenY"))
+    ow = _finite_number(win_metrics.get("outerWidth"))
+    oh = _finite_number(win_metrics.get("outerHeight"))
+    iw = _finite_number(win_metrics.get("innerWidth"))
+    ih = _finite_number(win_metrics.get("innerHeight"))
+    dpr = _finite_number(win_metrics.get("devicePixelRatio", 1.0))
+    if None in (sx, sy, ow, oh, iw, ih, dpr):
+        return None
+    if ow <= 0 or oh <= 0 or iw <= 0 or ih <= 0 or dpr < 0.25 or dpr > 4.0:
+        return None
+
+    # Under Xvfb (OS scale 1.0), page zoom scales devicePixelRatio while outerWidth/outerHeight stay in DIPs.
+    # Fall back to scale=1.0 if outer/inner are already reported in the same pixel space.
+    scale = dpr
+    if ow + 2.0 < iw * scale or oh + 2.0 < ih * scale:
+        if ow + 2.0 < iw or oh + 2.0 < ih:
+            return None
+        scale = 1.0
+
+    chrome_x_diff = max(0.0, ow - iw * scale)
+    chrome_y_diff = max(0.0, oh - ih * scale)
+    # Omit coordinates when outer-inner chrome delta is unusually large (e.g. docked DevTools / side panel).
+    if chrome_x_diff > 64.0 or chrome_y_diff > 280.0:
+        return None
+
+    return sx + chrome_x_diff / 2.0, sy + chrome_y_diff, iw, ih, scale
+
+
+def _map_viewport_rect_to_desktop(rect: Any, win_metrics: Any) -> dict[str, Any] | None:
+    """Convert a viewport-relative element bounding rect to clamped 1280x800 X11 desktop overlay coords."""
+    if not isinstance(rect, dict):
+        return None
+    rx = _finite_number(rect.get("x"))
+    ry = _finite_number(rect.get("y"))
+    rw = _finite_number(rect.get("width"))
+    rh = _finite_number(rect.get("height"))
+    if None in (rx, ry, rw, rh) or rw <= 0 or rh <= 0:
+        return None
+    tf = _resolve_viewport_transform(win_metrics)
+    if tf is None:
+        return None
+    origin_x, origin_y, iw, ih, scale = tf
+
+    vx1 = max(0.0, min(iw, rx))
+    vy1 = max(0.0, min(ih, ry))
+    vx2 = max(0.0, min(iw, rx + rw))
+    vy2 = max(0.0, min(ih, ry + rh))
+    if vx2 <= vx1 or vy2 <= vy1:
+        return None
+
+    dx1 = origin_x + vx1 * scale
+    dy1 = origin_y + vy1 * scale
+    dx2 = origin_x + vx2 * scale
+    dy2 = origin_y + vy2 * scale
+    if dx2 <= 0 or dy2 <= 0 or dx1 >= DESKTOP_WIDTH or dy1 >= DESKTOP_HEIGHT:
+        return None
+
+    cx1 = _clamp_int(dx1, 0, DESKTOP_WIDTH)
+    cy1 = _clamp_int(dy1, 0, DESKTOP_HEIGHT)
+    cx2 = _clamp_int(dx2, 0, DESKTOP_WIDTH)
+    cy2 = _clamp_int(dy2, 0, DESKTOP_HEIGHT)
+    hint: dict[str, Any] = {
+        "x": _clamp_int((cx1 + cx2) / 2.0, 0, DESKTOP_WIDTH),
+        "y": _clamp_int((cy1 + cy2) / 2.0, 0, DESKTOP_HEIGHT),
+    }
+    bw = cx2 - cx1
+    bh = cy2 - cy1
+    if 4 <= bw <= 1000 and 4 <= bh <= 600:
+        hint["box"] = {"x": cx1, "y": cy1, "width": bw, "height": bh}
+    return hint
+
+
+def _map_viewport_point_to_desktop(x: Any, y: Any, win_metrics: Any) -> dict[str, Any] | None:
+    """Convert a viewport-relative point to clamped 1280x800 X11 desktop overlay coords."""
+    px = _finite_number(x)
+    py = _finite_number(y)
+    if px is None or py is None:
+        return None
+    tf = _resolve_viewport_transform(win_metrics)
+    if tf is None:
+        return None
+    origin_x, origin_y, iw, ih, scale = tf
+    if px < 0 or py < 0 or px > iw or py > ih:
+        return None
+    dx = origin_x + px * scale
+    dy = origin_y + py * scale
+    if dx < 0 or dy < 0 or dx > DESKTOP_WIDTH or dy > DESKTOP_HEIGHT:
+        return None
+    return {"x": _clamp_int(dx, 0, DESKTOP_WIDTH), "y": _clamp_int(dy, 0, DESKTOP_HEIGHT)}
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -673,6 +833,24 @@ class BrowserEngine:
 
         return None, ""
 
+    async def _compute_element_overlay(self, elem: Any) -> dict[str, Any] | None:
+        """Best-effort element center & box in 1280x800 desktop coordinates; never raises."""
+        try:
+            raw = await asyncio.wait_for(elem.evaluate(ELEMENT_OVERLAY_PROBE_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
+        except Exception:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        return _map_viewport_rect_to_desktop(raw.get("rect"), raw.get("window"))
+
+    async def _compute_viewport_point_overlay(self, page: Any, x: float, y: float) -> dict[str, Any] | None:
+        """Best-effort viewport point in 1280x800 desktop coordinates; never raises."""
+        try:
+            metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
+        except Exception:
+            return None
+        return _map_viewport_point_to_desktop(x, y, metrics)
+
     async def _capture_screenshot(self, page: Any, *, full_page: bool = False, custom_path: str | None = None) -> str:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         out_path = (
@@ -730,7 +908,11 @@ class BrowserEngine:
                 await control_check(revision)
             try:
                 result = await self._run_action(action, args, control_check, revision)
-                return {"exitCode": 0, "result": result}
+                overlay = result.pop("_overlay", None) if isinstance(result, dict) else None
+                resp: dict[str, Any] = {"exitCode": 0, "result": result}
+                if overlay is not None:
+                    resp["_overlay"] = overlay
+                return resp
             except HandoffInterrupted as hi:
                 return {
                     "exitCode": HandoffInterrupted.exit_code,
@@ -756,6 +938,7 @@ class BrowserEngine:
     ) -> dict[str, Any]:
         observe_current = bool(args.get("observe_current"))
         page = await self._get_active_page(observe_current=observe_current and action not in ("switch_tab", "new_tab"))
+        overlay_hint: dict[str, Any] | None = None
 
         if action == "open":
             url = _normalize_url(args.get("url") or args.get("target") or "")
@@ -813,6 +996,7 @@ class BrowserEngine:
                 elem, target_desc = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
+                    overlay_hint = await self._compute_element_overlay(elem)
                     if control_check is not None:
                         await control_check(revision)
                     if double:
@@ -824,6 +1008,7 @@ class BrowserEngine:
             elif args.get("x") is not None and args.get("y") is not None:
                 x, y = float(args["x"]), float(args["y"])
                 target_desc = f"coord:{int(x)},{int(y)}"
+                overlay_hint = await self._compute_viewport_point_overlay(page, x, y)
                 if double:
                     await page.mouse.dblclick(x, y, button=button)
                 else:
@@ -855,6 +1040,7 @@ class BrowserEngine:
                 elem, target_desc = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
+                    overlay_hint = await self._compute_element_overlay(elem)
                     if control_check is not None:
                         await control_check(revision)
                     if should_clear:
@@ -909,6 +1095,7 @@ class BrowserEngine:
             if args.get("ref") is not None or args.get("selector"):
                 elem, _ = await self._resolve_element_handle(page, args)
                 try:
+                    overlay_hint = await self._compute_element_overlay(elem)
                     await elem.evaluate("(el, d) => el.scrollBy(d.dx, d.dy)", {"dx": dx, "dy": dy})
                 finally:
                     await elem.dispose()
@@ -921,12 +1108,14 @@ class BrowserEngine:
                 elem, target_desc = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
+                    overlay_hint = await self._compute_element_overlay(elem)
                     await elem.hover(timeout=10_000)
                 finally:
                     await elem.dispose()
             elif args.get("x") is not None and args.get("y") is not None:
                 x, y = float(args["x"]), float(args["y"])
                 target_desc = f"coord:{int(x)},{int(y)}"
+                overlay_hint = await self._compute_viewport_point_overlay(page, x, y)
                 await page.mouse.move(x, y)
             else:
                 raise ValueError("hover requires ref, selector, text, or x/y.")
@@ -943,6 +1132,7 @@ class BrowserEngine:
                 await elem.dispose()
                 raise ValueError("select requires value or values.")
             try:
+                overlay_hint = await self._compute_element_overlay(elem)
                 selected = await elem.select_option(vals, timeout=10_000)
             finally:
                 await elem.dispose()
@@ -1099,4 +1289,6 @@ class BrowserEngine:
         if args.get("screenshot") is True and action != "screenshot":
             out["screenshot"] = await self._capture_screenshot(page, full_page=bool(args.get("full_page")))
 
+        if overlay_hint is not None:
+            out["_overlay"] = overlay_hint
         return out

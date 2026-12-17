@@ -21,8 +21,12 @@ sys.path.insert(0, str(RUNTIME_DIR))
 from automation import HandoffInterrupted
 from automation.browser_engine import (
     BrowserEngine,
+    ELEMENT_OVERLAY_PROBE_JS,
     SNAPSHOT_COLLECTOR_JS,
+    WINDOW_METRICS_JS,
     _format_snapshot_lines,
+    _map_viewport_point_to_desktop,
+    _map_viewport_rect_to_desktop,
     _normalize_url,
     _score_tab_match,
 )
@@ -621,6 +625,195 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             miss = await engine.dispatch({"action": "switch_tab", "text": "不存在的标签页"})
             self.assertEqual(miss["exitCode"], 1)
             self.assertIn("No open tab matched", miss["result"]["error"])
+
+        asyncio.run(scenario())
+
+    def test_browser_overlay_coordinate_mapping_and_graceful_fallback(self):
+        # 1. Syntax-check injected probe scripts with Node.js
+        for name, script in [("ELEMENT_OVERLAY_PROBE_JS", ELEMENT_OVERLAY_PROBE_JS), ("WINDOW_METRICS_JS", WINDOW_METRICS_JS)]:
+            proc = subprocess.run(
+                ["node", "-e", f"const fn = {script}; if (typeof fn !== 'function') process.exit(1);"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"{name} invalid: {proc.stderr}")
+
+        # 2. Maximized Chrome on 1280x800 with 87px top bar (tab + omnibox) and 36px bottom taskbar
+        win_max = {
+            "screenX": 0,
+            "screenY": 0,
+            "outerWidth": 1280,
+            "outerHeight": 764,
+            "innerWidth": 1280,
+            "innerHeight": 677,
+            "devicePixelRatio": 1,
+        }
+        mapped = _map_viewport_rect_to_desktop({"x": 100, "y": 200, "width": 80, "height": 40}, win_max)
+        self.assertEqual(mapped, {"x": 140, "y": 307, "box": {"x": 100, "y": 287, "width": 80, "height": 40}})
+        self.assertEqual(_map_viewport_point_to_desktop(100, 200, win_max), {"x": 100, "y": 287})
+
+        # 3. Floating window with non-zero screenX/screenY and 4px total horizontal border
+        win_float = {
+            "screenX": 120,
+            "screenY": 60,
+            "outerWidth": 804,
+            "outerHeight": 600,
+            "innerWidth": 800,
+            "innerHeight": 510,
+            "devicePixelRatio": 1,
+        }
+        # origin_x = 120 + 2 = 122, origin_y = 60 + 90 = 150
+        mapped_f = _map_viewport_rect_to_desktop({"x": 50, "y": 40, "width": 100, "height": 30}, win_float)
+        self.assertEqual(mapped_f, {"x": 222, "y": 205, "box": {"x": 172, "y": 190, "width": 100, "height": 30}})
+
+        # 4. Page zoom 125% (dpr=1.25): innerWidth/Height shrink in CSS px while outer stays DIPs
+        win_zoom = {
+            "screenX": 0,
+            "screenY": 0,
+            "outerWidth": 1280,
+            "outerHeight": 764,
+            "innerWidth": 1024,
+            "innerHeight": 541.6,
+            "devicePixelRatio": 1.25,
+        }
+        mapped_z = _map_viewport_rect_to_desktop({"x": 80, "y": 100, "width": 80, "height": 32}, win_zoom)
+        self.assertEqual(mapped_z, {"x": 150, "y": 232, "box": {"x": 100, "y": 212, "width": 100, "height": 40}})
+
+        # 5. Partially off-screen right/bottom gets clipped to 1280x800; oversized container omits box but keeps center
+        win_edge = {
+            "screenX": 1000,
+            "screenY": 500,
+            "outerWidth": 500,
+            "outerHeight": 450,
+            "innerWidth": 500,
+            "innerHeight": 360,
+            "devicePixelRatio": 1,
+        }
+        clipped = _map_viewport_rect_to_desktop({"x": 240, "y": 190, "width": 100, "height": 60}, win_edge)
+        # origin=(1000, 590) -> raw desktop rect [1240..1340] x [780..840] -> clipped [1240..1280] x [780..800]
+        self.assertEqual(clipped, {"x": 1260, "y": 790, "box": {"x": 1240, "y": 780, "width": 40, "height": 20}})
+
+        huge = _map_viewport_rect_to_desktop({"x": 0, "y": 0, "width": 1200, "height": 650}, win_max)
+        self.assertEqual(huge, {"x": 600, "y": 412})
+
+        # 6. Invalid / off-screen / ambiguous DevTools / bool / NaN metrics gracefully return None
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": -200, "y": 10, "width": 50, "height": 20}, win_max))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": 10, "y": 10, "width": 0, "height": 20}, win_max))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": True, "y": 10, "width": 20, "height": 20}, win_max))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": float("nan"), "y": 10, "width": 20, "height": 20}, win_max))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": 10, "y": 10, "width": 20, "height": 20}, {**win_max, "innerHeight": 300}))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": 10, "y": 10, "width": 20, "height": 20}, {**win_max, "innerWidth": 900}))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": 10, "y": 10, "width": 20, "height": 20}, {**win_max, "outerHeight": 500}))
+        self.assertIsNone(_map_viewport_rect_to_desktop({"x": 10, "y": 10, "width": 20, "height": 20}, {**win_max, "devicePixelRatio": 10}))
+        self.assertIsNone(_map_viewport_point_to_desktop(-1, 50, win_max))
+
+        # 7. BrowserEngine.dispatch attaches _overlay on success (keeping result clean) and never fails when probe errors/times out
+        async def scenario():
+            probe_mode = {"mode": "ok"}
+
+            class _OverlayElem:
+                async def evaluate(self, expr, *extra):
+                    if "isConnected" in str(expr):
+                        return True
+                    if "scrollBy" in str(expr):
+                        return None
+                    if probe_mode["mode"] == "error":
+                        raise RuntimeError("cross-origin frame")
+                    if probe_mode["mode"] == "timeout":
+                        await asyncio.sleep(1.2)
+                    if probe_mode["mode"] == "bad":
+                        return "unexpected"
+                    return {"rect": {"x": 200, "y": 100, "width": 60, "height": 30}, "window": win_max}
+
+                async def scroll_into_view_if_needed(self, timeout=5000):
+                    return None
+
+                async def click(self, **kwargs):
+                    return None
+
+                async def hover(self, **kwargs):
+                    return None
+
+                async def fill(self, value, timeout=10000):
+                    return None
+
+                async def select_option(self, vals, timeout=10000):
+                    return list(vals)
+
+                async def dispose(self):
+                    return None
+
+            class _Handle:
+                def as_element(self):
+                    return _OverlayElem()
+
+                async def dispose(self):
+                    return None
+
+            class _Mouse:
+                async def click(self, x, y, button="left"):
+                    return None
+
+                async def move(self, x, y):
+                    return None
+
+            class _Page:
+                url = "https://example.test/form"
+                mouse = _Mouse()
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return "Form"
+
+                async def evaluate_handle(self, _expr, _ref):
+                    return _Handle()
+
+                async def evaluate(self, _expr):
+                    if probe_mode["mode"] == "error":
+                        raise RuntimeError("eval failed")
+                    return win_max
+
+            page = _Page()
+            engine = BrowserEngine()
+
+            class _Ctx:
+                pages = [page]
+
+            class _Br:
+                def is_connected(self):
+                    return True
+
+            engine._browser = _Br()
+            engine._context = _Ctx()
+            engine._active_page = page
+
+            expected_ov = {"x": 230, "y": 202, "box": {"x": 200, "y": 187, "width": 60, "height": 30}}
+            for args in [
+                {"action": "click", "ref": 1},
+                {"action": "fill", "ref": 2, "value": "secret"},
+                {"action": "hover", "ref": 3},
+                {"action": "select", "ref": 4, "value": "a"},
+                {"action": "scroll", "ref": 5, "direction": "down"},
+            ]:
+                out = await engine.dispatch(args)
+                self.assertEqual(out["exitCode"], 0, out)
+                self.assertNotIn("_overlay", out["result"])
+                self.assertEqual(out.get("_overlay"), expected_ov, (args, out))
+
+            # Coordinate click uses WINDOW_METRICS_JS to include the 87px top chrome offset
+            coord_out = await engine.dispatch({"action": "click", "x": 300, "y": 150})
+            self.assertEqual(coord_out["exitCode"], 0)
+            self.assertEqual(coord_out.get("_overlay"), {"x": 300, "y": 237})
+
+            # Probe error / bad return / timeout degrade to omitting _overlay without failing the click
+            for bad_mode in ("error", "bad", "timeout"):
+                probe_mode["mode"] = bad_mode
+                out = await engine.dispatch({"action": "click", "ref": 1})
+                self.assertEqual(out["exitCode"], 0, (bad_mode, out))
+                self.assertTrue(out["result"]["ok"])
+                self.assertNotIn("_overlay", out)
 
         asyncio.run(scenario())
 

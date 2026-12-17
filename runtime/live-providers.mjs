@@ -59,7 +59,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         key: { type: "STRING", description: "Key to press" },
         script: { type: "STRING", description: "JavaScript snippet for evaluate" },
         submit: { type: "BOOLEAN", description: "Press Enter after typing" },
-        intent: { type: "STRING", description: "Short description shown on Skydive overlay" },
+        intent: { type: "STRING", description: "Short human-readable description shown on Skydive overlay (auto-summarized when omitted)" },
       },
       required: ["action"],
     },

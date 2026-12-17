@@ -103,6 +103,7 @@ let idleCheckRunning = false;
 let idleShutdownState = IDLE_TIMEOUT_MS > 0 ? "armed" : "disabled";
 let lastIdleError = "";
 const overlays = new Map();
+const autoOverlays = new WeakSet();
 const viewerEventClients = new Set();
 let overlaySeq = 0;
 
@@ -310,7 +311,184 @@ function normalizeOverlayItem(raw) {
   };
 }
 
-function applyOverlayMutation(body) {
+const AUTO_CALLOUT_TTL_MS = 4000;
+const AUTO_INTENT_CALLOUT_TTL_MS = 5500;
+const AUTO_CURSOR_TTL_MS = 4000;
+const AUTO_ARROW_TTL_MS = 3800;
+const AUTO_BOX_TTL_MS = 2000;
+
+const BROWSER_ACTION_ALIASES = Object.freeze({
+  goto: "open",
+  navigate: "open",
+  visit: "open",
+  eval: "evaluate",
+  list_tabs: "tabs",
+  get_tabs: "tabs",
+  list: "tabs",
+});
+
+const BROWSER_OVERLAY_ACTIONS = new Set([
+  "open",
+  "new_tab",
+  "click",
+  "double_click",
+  "right_click",
+  "fill",
+  "type",
+  "hover",
+  "scroll",
+  "press",
+  "select",
+  "upload",
+  "back",
+  "forward",
+  "reload",
+  "switch_tab",
+  "close_tab",
+]);
+
+const BROWSER_CLICK_ACTIONS = new Set(["click", "double_click", "right_click"]);
+
+function normalizeBrowserAction(raw) {
+  const act = String(raw || "").trim().toLowerCase();
+  return BROWSER_ACTION_ALIASES[act] || act;
+}
+
+function truncateLabel(raw, maxLen) {
+  const cleaned = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, Math.max(1, maxLen - 1))}…` : cleaned;
+}
+
+function formatSanitizedUrl(rawUrl) {
+  const raw = String(rawUrl ?? "").trim();
+  if (!raw) return "";
+  if (/^(?:data|javascript|blob):/i.test(raw)) return `${raw.slice(0, raw.indexOf(":") + 1).toLowerCase()}...`;
+  if (/^file:/i.test(raw)) return "local file";
+  if (/^about:/i.test(raw)) return truncateLabel(raw.split(/[?#]/)[0], 48);
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `https://${raw}`;
+  try {
+    const u = new URL(candidate);
+    const pathname = u.pathname && u.pathname !== "/" ? u.pathname : "";
+    const base = u.origin && u.origin !== "null" ? u.origin : u.host;
+    if (base) return truncateLabel(`${base}${pathname}`, 72);
+  } catch {}
+  const stripped = raw
+    .split(/[?#]/)[0]
+    .replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/@]*@/, "$1");
+  return truncateLabel(stripped, 64);
+}
+
+function formatBrowserTarget(args, { allowText = false } = {}) {
+  if (args.ref !== undefined && args.ref !== null && String(args.ref).trim() !== "") {
+    return `#ref ${String(args.ref).trim()}`;
+  }
+  if (typeof args.selector === "string" && args.selector.trim()) {
+    return truncateLabel(args.selector, 40);
+  }
+  if (allowText && typeof args.text === "string" && args.text.trim()) {
+    return `"${truncateLabel(args.text, 36)}"`;
+  }
+  return "";
+}
+
+function formatBrowserSummary(action, args) {
+  if (action === "open") {
+    const safeUrl = formatSanitizedUrl(args.url || args.target || "");
+    return safeUrl ? `Opening ${safeUrl}` : "Opening page...";
+  }
+  if (action === "new_tab") {
+    const safeUrl = formatSanitizedUrl(args.url || args.target || "");
+    return safeUrl ? `New tab: ${safeUrl}` : "Opening new tab...";
+  }
+  if (BROWSER_CLICK_ACTIONS.has(action)) {
+    const verb =
+      action === "double_click" || args.double
+        ? "Double-clicking"
+        : action === "right_click" || args.button === "right"
+          ? "Right-clicking"
+          : "Clicking";
+    const target = formatBrowserTarget(args, { allowText: true });
+    if (target) return `${verb} ${target}`;
+    const nx = Number(args.x);
+    const ny = Number(args.y);
+    if (args.x !== undefined && args.y !== undefined && Number.isFinite(nx) && Number.isFinite(ny)) {
+      return `${verb} (${Math.round(nx)}, ${Math.round(ny)})`;
+    }
+    return `${verb}...`;
+  }
+  if (action === "fill") {
+    // Never echo args.value / args.content / args.text so secrets are not displayed on screen.
+    const target = formatBrowserTarget(args, { allowText: false });
+    return target ? `Filling ${target}...` : "Filling field...";
+  }
+  if (action === "type") {
+    // Never echo args.value / args.content / args.text so secrets are not displayed on screen.
+    const target = formatBrowserTarget(args, { allowText: false });
+    return target ? `Typing in ${target}...` : "Typing in field...";
+  }
+  if (action === "hover") {
+    const target = formatBrowserTarget(args, { allowText: true });
+    return target ? `Hovering ${target}` : "Hovering...";
+  }
+  if (action === "scroll") {
+    const dir = String(args.direction || "down").trim().toLowerCase();
+    const safeDir = ["up", "down", "left", "right"].includes(dir) ? dir : "down";
+    return `Scrolling ${safeDir}`;
+  }
+  if (action === "press") {
+    const key = truncateLabel(args.key || args.keys || "", 40);
+    return key ? `Pressing ${key}` : "Pressing key...";
+  }
+  if (action === "select") {
+    const target = formatBrowserTarget(args, { allowText: false });
+    return target ? `Selecting option on ${target}` : "Selecting option...";
+  }
+  if (action === "upload") {
+    const count = Array.isArray(args.paths) ? args.paths.length : args.path ? 1 : 0;
+    return count > 1 ? `Uploading ${count} files...` : "Uploading file...";
+  }
+  if (action === "back") return "Going back";
+  if (action === "forward") return "Going forward";
+  if (action === "reload") return "Reloading page";
+  if (action === "switch_tab") {
+    if (args.index !== undefined && args.index !== null && String(args.index).trim() !== "") {
+      return `Switching to tab ${String(args.index).trim()}`;
+    }
+    const q = truncateLabel(args.text || args.title || "", 32);
+    if (q) return `Switching tab: ${q}`;
+    if (args.url) {
+      const safeUrl = formatSanitizedUrl(args.url);
+      if (safeUrl) return `Switching tab: ${safeUrl}`;
+    }
+    return "Switching tab...";
+  }
+  if (action === "close_tab") {
+    if (args.index !== undefined && args.index !== null && String(args.index).trim() !== "") {
+      return `Closing tab ${String(args.index).trim()}`;
+    }
+    return "Closing tab";
+  }
+  return "";
+}
+
+function hasActiveWarningCallout(now = Date.now()) {
+  for (const item of overlays.values()) {
+    if (item.expiresAt > 0 && item.expiresAt <= now) continue;
+    if (item.type === "callout" && (item.id === "handoff-callout" || item.tone === "warning")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractOverlayLabel(args) {
+  if (typeof args.intent === "string" && args.intent.trim()) return args.intent.trim().slice(0, 120);
+  if (typeof args.label === "string" && args.label.trim()) return args.label.trim().slice(0, 120);
+  return "";
+}
+
+function applyOverlayMutation(body, { auto = false } = {}) {
   if (!body || typeof body !== "object") throw new Error("Invalid overlay payload.");
   const list = Array.isArray(body.items) ? body.items : [body];
   if (list.length === 0) throw new Error("Pass at least one overlay item.");
@@ -322,6 +500,19 @@ function applyOverlayMutation(body) {
       if (item.id) overlays.delete(item.id);
       else overlays.clear();
     } else {
+      if (auto) {
+        autoOverlays.add(item);
+      } else if (
+        item.type === "callout" &&
+        (item.id === "handoff-callout" || item.tone === "warning") &&
+        item.id !== "ai-callout"
+      ) {
+        // Clear any transient auto-action callout (e.g. from handoff's preceding open) so the warning banner isn't visually overlapped.
+        const existingAuto = overlays.get("ai-callout");
+        if (existingAuto && autoOverlays.has(existingAuto)) {
+          overlays.delete("ai-callout");
+        }
+      }
       overlays.set(item.id, item);
       while (overlays.size > 64) {
         const oldestKey = overlays.keys().next().value;
@@ -336,25 +527,23 @@ function applyOverlayMutation(body) {
 
 function emitAutoActionOverlay(source, args) {
   if (!args || typeof args !== "object") return;
-  const action = String(args.action || "");
+  const action =
+    source === "browser" ? normalizeBrowserAction(args.action) : String(args.action || "").trim().toLowerCase();
   const items = [];
-  const label =
-    typeof args.intent === "string"
-      ? args.intent.slice(0, 120)
-      : typeof args.label === "string"
-        ? args.label.slice(0, 120)
-        : "";
+  const label = extractOverlayLabel(args);
+  const shortCursorLabel = truncateLabel(label, 48);
 
-  if (action === "drag") {
+  if (source === "desktop" && action === "drag") {
     const fx = args.from_x ?? args.fromX ?? args.x;
     const fy = args.from_y ?? args.fromY ?? args.y;
     const tx = args.to_x ?? args.toX;
     const ty = args.to_y ?? args.toY;
     if (fx !== undefined && fy !== undefined && tx !== undefined && ty !== undefined) {
-      items.push({ type: "arrow", fromX: fx, fromY: fy, toX: tx, toY: ty, label: label || "Drag", ttlMs: 3200 });
-      items.push({ type: "cursor", x: tx, y: ty, click: true, label: label || "Drag", ttlMs: 3500 });
+      items.push({ type: "arrow", fromX: fx, fromY: fy, toX: tx, toY: ty, label: shortCursorLabel || "Drag", ttlMs: AUTO_ARROW_TTL_MS });
+      items.push({ type: "cursor", x: tx, y: ty, click: true, label: shortCursorLabel || "Drag", ttlMs: AUTO_CURSOR_TTL_MS });
     }
   } else if (
+    source === "desktop" &&
     args.x !== undefined &&
     args.y !== undefined &&
     ["click", "double_click", "right_click", "move", "scroll", "hover"].includes(action)
@@ -365,32 +554,82 @@ function emitAutoActionOverlay(source, args) {
       y: args.y,
       click: ["click", "double_click", "right_click"].includes(action),
       button: action === "right_click" || args.button === "right" ? "right" : "left",
-      label: label || `${source === "desktop" ? "AI" : "Browser"} ${action}`,
-      ttlMs: 3500,
+      label: shortCursorLabel || `AI ${action}`,
+      ttlMs: AUTO_CURSOR_TTL_MS,
     });
   }
 
-  if (label) {
-    items.push({ type: "callout", text: label, tone: "action", ttlMs: 5000 });
-  } else if (source === "desktop" && ["type", "key", "hotkey", "launch", "focus"].includes(action)) {
-    const summary =
-      action === "hotkey"
-        ? `Hotkey: ${args.keys || args.key || ""}`
-        : action === "key"
-          ? `Key: ${args.keys || args.key || ""}`
-          : action === "launch"
-            ? `Launch: ${String(args.command || "").slice(0, 60)}`
-            : action === "focus"
-              ? `Focus window: ${String(args.window || "").slice(0, 60)}`
-              : "Typing on desktop...";
-    items.push({ type: "callout", text: summary, tone: "action", ttlMs: 3000 });
+  if (!hasActiveWarningCallout()) {
+    if (label) {
+      items.push({ type: "callout", text: label, tone: "action", ttlMs: AUTO_INTENT_CALLOUT_TTL_MS });
+    } else if (source === "desktop" && ["type", "key", "hotkey", "launch", "focus"].includes(action)) {
+      const summary =
+        action === "hotkey"
+          ? `Hotkey: ${args.keys || args.key || ""}`
+          : action === "key"
+            ? `Key: ${args.keys || args.key || ""}`
+            : action === "launch"
+              ? `Launch: ${String(args.command || "").slice(0, 60)}`
+              : action === "focus"
+                ? `Focus window: ${String(args.window || "").slice(0, 60)}`
+                : "Typing on desktop...";
+      items.push({ type: "callout", text: summary, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS });
+    } else if (source === "browser" && BROWSER_OVERLAY_ACTIONS.has(action)) {
+      const summary = formatBrowserSummary(action, args);
+      if (summary) {
+        items.push({ type: "callout", text: summary, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS });
+      }
+    }
   }
 
   if (items.length > 0) {
     try {
-      applyOverlayMutation({ items });
+      applyOverlayMutation({ items }, { auto: true });
     } catch {}
   }
+}
+
+function emitBrowserResultOverlay(args, hint) {
+  if (!args || typeof args !== "object" || !hint || typeof hint !== "object") return;
+  const hx = typeof hint.x === "boolean" ? NaN : Number(hint.x);
+  const hy = typeof hint.y === "boolean" ? NaN : Number(hint.y);
+  if (!Number.isFinite(hx) || !Number.isFinite(hy)) return;
+  const action = normalizeBrowserAction(args.action);
+  const explicitLabel = extractOverlayLabel(args);
+  const cursorLabel = truncateLabel(explicitLabel || formatBrowserSummary(action, args) || `Browser ${action}`, 48);
+  const items = [
+    {
+      type: "cursor",
+      x: hx,
+      y: hy,
+      click: BROWSER_CLICK_ACTIONS.has(action),
+      button: action === "right_click" || args.button === "right" ? "right" : "left",
+      label: cursorLabel,
+      ttlMs: AUTO_CURSOR_TTL_MS,
+    },
+  ];
+  const box = hint.box;
+  if (box && typeof box === "object") {
+    const bx = typeof box.x === "boolean" ? NaN : Number(box.x);
+    const by = typeof box.y === "boolean" ? NaN : Number(box.y);
+    const bw = typeof box.width === "boolean" ? NaN : Number(box.width);
+    const bh = typeof box.height === "boolean" ? NaN : Number(box.height);
+    if (Number.isFinite(bx) && Number.isFinite(by) && Number.isFinite(bw) && Number.isFinite(bh) && bw >= 4 && bh >= 4) {
+      items.push({
+        id: "ai-target-box",
+        type: "box",
+        x: bx,
+        y: by,
+        width: bw,
+        height: bh,
+        pulse: false,
+        ttlMs: AUTO_BOX_TTL_MS,
+      });
+    }
+  }
+  try {
+    applyOverlayMutation({ items }, { auto: true });
+  } catch {}
 }
 
 const overlayGcTimer = setInterval(() => {
@@ -795,6 +1034,10 @@ async function dispatchBrowserRpc(args, requestedRevision) {
   }
   try {
     const out = await automationClient.call("browser.execute", { revision: gate.revision, args }, { timeoutMs: 120_000 });
+    const overlayHint = out && typeof out === "object" ? out._overlay : null;
+    if (out && typeof out === "object" && "_overlay" in out) {
+      delete out._overlay;
+    }
     if (out?.exitCode === 125 || out?.handoff) {
       return {
         status: 409,
@@ -806,6 +1049,14 @@ async function dispatchBrowserRpc(args, requestedRevision) {
           ...controlHub.getState(),
         },
       };
+    }
+    if (
+      overlayHint &&
+      out?.exitCode === 0 &&
+      out?.result?.ok !== false &&
+      controlHub.checkAgentAccess(gate.revision).allowed
+    ) {
+      emitBrowserResultOverlay(args, overlayHint);
     }
     return { status: 200, body: out };
   } catch (err) {
