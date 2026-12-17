@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for CloudDive CLI configuration parsing, init, and stdio MCP server."""
 
+import base64
 import datetime
 import http.server
 import importlib.machinery
@@ -4804,6 +4805,285 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 self.cli._resolve_repo_owner("github", api_endpoint=mock_api, github_token="gh_tok", repo_root=non_git),
                 "gh-login-user",
             )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cpus_and_resolution_validation_precedence_and_cnb_lossless_patch(self):
+        # 1. Validation & gentle non-common tier hint
+        self.assertEqual(self.cli.validate_cpus(8), 8)
+        self.assertEqual(self.cli.validate_cpus("32"), 32)
+        self.assertEqual(self.cli.validate_cpus("64"), 64)
+        self.assertEqual(self.cli.validate_cpus("12"), 12)
+        self.assertEqual(self.cli.cpu_tier_hint(16), "")
+        self.assertIn("outside common tiers", self.cli.cpu_tier_hint(12))
+        for bad_c in (0, -4, "0", "-2", "4.5", "abc", True, False, ""):
+            with self.assertRaises(self.cli.CloudDiveError, msg=f"cpus={bad_c!r}"):
+                self.cli.validate_cpus(bad_c)
+
+        self.assertEqual(self.cli.validate_resolution("default"), "1280x800")
+        self.assertEqual(self.cli.validate_resolution("AUTO"), "auto")
+        self.assertEqual(self.cli.validate_resolution("1920X1080"), "1920x1080")
+        self.assertEqual(self.cli.validate_resolution("640x480"), "640x480")
+        self.assertEqual(self.cli.validate_resolution("3840x2160"), "3840x2160")
+        for bad_r in ("1281x800", "1280x801", "320x240", "4096x2160", "invalid", ""):
+            with self.assertRaises(self.cli.CloudDiveError, msg=f"res={bad_r!r}"):
+                self.cli.validate_resolution(bad_r)
+
+        # 2. Unified precedence: flag > env > profile > project > root > default
+        home = Path(self.tmp.name) / "clouddive-home-spec-prec"
+        (home / "projects" / "appx" / "profiles" / "bot1").mkdir(parents=True, exist_ok=True)
+        (home / "profiles" / "defbot").mkdir(parents=True, exist_ok=True)
+        (home / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=org/root\nCLOUDDIVE_CPUS=4\nCLOUDDIVE_RESOLUTION=1440x900\n",
+            encoding="utf-8",
+        )
+        (home / "profiles" / "defbot" / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=org/defbot\n",
+            encoding="utf-8",
+        )
+        (home / "projects" / "appx" / "config.env").write_text(
+            "CLOUDDIVE_CPUS=8\nCLOUDDIVE_RESOLUTION=1600x1000\n",
+            encoding="utf-8",
+        )
+        (home / "projects" / "appx" / "profiles" / "bot1" / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=org/bot1\n",
+            encoding="utf-8",
+        )
+        base_env = self._isolated_home_env(home)
+        # Default-project isolated subprofile inherits root spec
+        cfg_defbot = self.cli.load_config(env=base_env, profile_override="defbot")
+        sp_defbot = self.cli.resolve_effective_spec(cfg_defbot)
+        self.assertEqual((sp_defbot["cpus"], sp_defbot["cpusSource"]), (4, "root"))
+        self.assertEqual((sp_defbot["resolution"], sp_defbot["resolutionSource"]), ("1440x900", "root"))
+        # Project beats root
+        cfg_bot1 = self.cli.load_config(env=base_env, project_override="appx", profile_override="bot1")
+        sp_proj = self.cli.resolve_effective_spec(cfg_bot1)
+        self.assertEqual((sp_proj["cpus"], sp_proj["cpusSource"]), (8, "project"))
+        self.assertEqual((sp_proj["resolution"], sp_proj["resolutionSource"]), ("1600x1000", "project"))
+        # Profile beats project
+        (home / "projects" / "appx" / "profiles" / "bot1" / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=org/bot1\nCLOUDDIVE_CPUS=16\nCLOUDDIVE_RESOLUTION=1920x1080\n",
+            encoding="utf-8",
+        )
+        cfg_bot1 = self.cli.load_config(env=base_env, project_override="appx", profile_override="bot1")
+        sp_prof = self.cli.resolve_effective_spec(cfg_bot1)
+        self.assertEqual((sp_prof["cpus"], sp_prof["cpusSource"]), (16, "profile"))
+        self.assertEqual((sp_prof["resolution"], sp_prof["resolutionSource"]), ("1920x1080", "profile"))
+        # Env beats profile
+        cfg_env = self.cli.load_config(
+            env={**base_env, "CLOUDDIVE_CPUS": "32", "CLOUDDIVE_RESOLUTION": "auto"},
+            project_override="appx",
+            profile_override="bot1",
+        )
+        sp_env = self.cli.resolve_effective_spec(cfg_env)
+        self.assertEqual((sp_env["cpus"], sp_env["cpusSource"]), (32, "env"))
+        self.assertEqual((sp_env["resolution"], sp_env["resolutionSource"]), ("auto", "env"))
+        # Flag beats env
+        sp_flag = self.cli.resolve_effective_spec(cfg_env, cpus=64, resolution="2560x1440")
+        self.assertEqual((sp_flag["cpus"], sp_flag["cpusSource"]), (64, "flag"))
+        self.assertEqual((sp_flag["resolution"], sp_flag["resolutionSource"]), ("2560x1440", "flag"))
+
+        # 3. Lossless patch_cnb_yaml_spec preserves comments, other pipelines, custom keys, CRLF
+        sample = (
+            "# Top user comment\r\n"
+            "main:\r\n"
+            "  push:\r\n"
+            "    - runner:\r\n"
+            "        cpus: 2  # keep push cpus\r\n"
+            "$:\r\n"
+            "  vscode:\r\n"
+            "    - runner:\r\n"
+            "        # cpus: 99 commented\r\n"
+            "        cpus: 4  # inline keep\r\n"
+            "        tags: cnb:arch:amd64\r\n"
+            "      custom_block:\r\n"
+            "        keep: true\r\n"
+            "      env:\r\n"
+            "        CLOUDDIVE_PORT: \"18866\"\r\n"
+            "        # CLOUDDIVE_RESOLUTION: \"1920x1200\"\r\n"
+        )
+        # No-op when unchanged (cpus=4, resolution=default while unset)
+        same, ch0 = self.cli.patch_cnb_yaml_spec(sample, cpus=4, resolution="default")
+        self.assertEqual(ch0, [])
+        self.assertEqual(same, sample)
+
+        patched, ch1 = self.cli.patch_cnb_yaml_spec(sample, cpus=8, resolution="1920x1200")
+        self.assertEqual(ch1, ["cpus", "resolution"])
+        self.assertIn("# Top user comment\r\n", patched)
+        self.assertIn("cpus: 2  # keep push cpus\r\n", patched)
+        self.assertIn("# cpus: 99 commented\r\n", patched)
+        self.assertIn("cpus: 8  # inline keep\r\n", patched)
+        self.assertIn("tags: cnb:arch:amd64\r\n", patched)
+        self.assertIn("keep: true\r\n", patched)
+        self.assertIn('CLOUDDIVE_RESOLUTION: "1920x1200"\r\n', patched)
+        self.assertIn('# CLOUDDIVE_RESOLUTION: "1920x1200"\r\n', patched)
+
+        # Updating existing CLOUDDIVE_RESOLUTION back to default writes "1280x800"
+        patched2, ch2 = self.cli.patch_cnb_yaml_spec(patched, resolution="default")
+        self.assertEqual(ch2, ["resolution"])
+        self.assertIn('        CLOUDDIVE_RESOLUTION: "1280x800"\r\n', patched2)
+
+        # Missing anchors & flow-style & tabs raise CloudDiveError instead of overwriting
+        for bad_yml in (
+            "main:\n  push: []\n",
+            "$:\n  tag_push: []\n",
+            "$:\n  vscode:\n    - docker:\n        image: x\n",
+            "$:\n  vscode:\n    - runner: { cpus: 4 }\n",
+            "$:\n\tvscode:\n\t\t- runner:\n\t\t\tcpus: 4\n",
+        ):
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.patch_cnb_yaml_spec(bad_yml, cpus=8)
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.patch_cnb_yaml_spec("$:\n  vscode:\n    - runner:\n        cpus: 4\n", resolution="1920x1200")
+
+        # render_cnb_bootstrap_yaml omits CLOUDDIVE_RESOLUTION for default and includes it for non-default
+        r_def = self.cli.render_cnb_bootstrap_yaml(secrets_file_url="https://cnb.cool/o/secrets/-/blob/main/a.yml")
+        self.assertIn("cpus: 4", r_def)
+        self.assertNotIn('\n        CLOUDDIVE_RESOLUTION:', r_def)
+        r_hi = self.cli.render_cnb_bootstrap_yaml(
+            secrets_file_url="https://cnb.cool/o/secrets/-/blob/main/a.yml", cpus=8, resolution="1920x1200"
+        )
+        self.assertIn("cpus: 8", r_hi)
+        self.assertIn('CLOUDDIVE_RESOLUTION: "1920x1200"', r_hi)
+
+        # 4. CnbBackend.up syncs .cnb.yml only on explicit change, never pushes when unchanged, never force-restarts running instance
+        bare_root = Path(self.tmp.name) / "bare-cnb-spec"
+        bare_repo = bare_root / "demo-org" / "spec-desk.git"
+        bare_repo.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+        seed_dir = Path(self.tmp.name) / "seed-cnb-spec"
+        subprocess.run(["git", "clone", f"file://{bare_repo}", str(seed_dir)], check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-B", "main"], cwd=seed_dir, check=True, capture_output=True)
+        init_yml = (
+            "# user header\n"
+            "$:\n"
+            "  vscode:\n"
+            "    - runner:\n"
+            "        cpus: 4  # keep\n"
+            "      custom: yes\n"
+            "      env:\n"
+            "        CLOUDDIVE_PORT: \"18866\"\n"
+        )
+        (seed_dir / ".cnb.yml").write_text(init_yml, encoding="utf-8")
+        subprocess.run(["git", "add", ".cnb.yml"], cwd=seed_dir, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.name=T", "-c", "user.email=t@local", "commit", "-m", "init"],
+            cwd=seed_dir, check=True, capture_output=True,
+        )
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_dir, check=True, capture_output=True)
+
+        def _commit_count():
+            return int(subprocess.check_output(["git", "--git-dir", str(bare_repo), "rev-list", "--count", "main"], text=True).strip())
+
+        def _remote_yml():
+            return subprocess.check_output(["git", "--git-dir", str(bare_repo), "show", "main:.cnb.yml"], text=True)
+
+        cnb_state = {"running": [], "stop_calls": 0, "delete_calls": 0, "start_calls": 0, "status_cpus": 4, "status_res": "1280x800"}
+
+        class MockCnbSpecHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p == "/workspace/list":
+                    self._send(200, {"list": list(cnb_state["running"])})
+                elif p == "/demo-org/spec-desk":
+                    self._send(200, {"path": "demo-org/spec-desk", "visibility_level": "Private", "clone_url": f"file://{bare_repo}"})
+                elif p.startswith("/demo-org/spec-desk/-/git/contents/.cnb.yml"):
+                    self._send(200, {"name": ".cnb.yml", "content": base64.b64encode(_remote_yml().encode("utf-8")).decode("ascii"), "encoding": "base64"})
+                elif p.startswith("/demo-org/spec-desk/-/workspace/detail/"):
+                    self._send(200, {"webide": ""})
+                elif p == "/health":
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": True})
+                elif p == "/status":
+                    self._send(200, {"ok": True, "ready": True, "cpus": cnb_state["status_cpus"], "resolution": cnb_state["status_res"]})
+                else:
+                    self._send(404, {"error": p})
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/demo-org/spec-desk/-/workspace/start":
+                    cnb_state["start_calls"] += 1
+                    cnb_state["running"] = [{"sn": "sn-spec-1", "slug": "demo-org/spec-desk", "business_id": "biz-1", "status": "running"}]
+                    self._send(200, {"sn": "sn-spec-1"})
+                elif self.path == "/workspace/stop":
+                    cnb_state["stop_calls"] += 1
+                    self._send(200, {})
+                elif self.path == "/workspace/delete":
+                    cnb_state["delete_calls"] += 1
+                    self._send(200, {})
+                elif self.path == "/viewer-ticket":
+                    self._send(200, {"ok": True, "viewerPath": "/viewer/index.html?ticket=t1"})
+                else:
+                    self._send(404, {})
+
+        srv, mock_base = self._start_mock_gateway(MockCnbSpecHandler)
+        try:
+            h2 = Path(self.tmp.name) / "clouddive-home-cnb-spec"
+            h2.mkdir(parents=True, exist_ok=True)
+            (h2 / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/spec-desk\nCLOUDDIVE_API_ENDPOINT={mock_base}\nCLOUDDIVE_CPUS=16\n",
+                encoding="utf-8",
+            )
+            secret_tok = "cnb_tok_never_leak_987654"
+            (h2 / "secrets.env").write_text(
+                f"CNB_TOKEN={secret_tok}\nCLOUDDIVE_API_TOKEN=api_spec_secret_1234567890\n",
+                encoding="utf-8",
+            )
+            os.chmod(h2 / "secrets.env", 0o600)
+            env2 = self._isolated_home_env(h2, CLOUDDIVE_CNB_GIT_BASE_URL=f"file://{bare_root}")
+            cfg2 = self.cli.load_config(env=env2)
+
+            # Doctor & profile status report cpus/resolution without leaking secrets
+            doc = self.cli.op_doctor(cfg2, skip_network=True)
+            self.assertEqual(doc["cpus"], 16)
+            self.assertEqual(doc["resolution"], "1280x800")
+            self.assertNotIn(secret_tok, json.dumps(doc))
+            pst = self.cli.op_profile_status(cfg2)
+            self.assertEqual(pst["cpus"], 16)
+            self.assertEqual(pst["resolution"], "1280x800")
+
+            # Omitting --cpus / --resolution on `up` MUST NOT touch remote .cnb.yml even though config.env has CLOUDDIVE_CPUS=16
+            with mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
+                u0 = self.cli.op_up(cfg2, wait=5)
+                self.assertEqual(_commit_count(), 1)
+                self.assertTrue(u0["startedNew"])
+                self.assertNotIn("configUpdated", u0)
+
+                # Explicit --cpus 4 (same as .cnb.yml) -> no commit pushed, no restartRequired
+                u_same = self.cli.op_up(cfg2, wait=5, cpus=4)
+                self.assertEqual(_commit_count(), 1)
+                self.assertFalse(u_same["configUpdated"])
+                self.assertFalse(u_same["restartRequired"])
+
+                # Explicit --cpus 8 --resolution 1920x1200 while running -> patches .cnb.yml, NO stop/delete, restartRequired=True
+                u_chg = self.cli.op_up(cfg2, wait=5, cpus=8, resolution="1920x1200")
+                self.assertEqual(_commit_count(), 2)
+                self.assertFalse(u_chg["startedNew"])
+                self.assertTrue(u_chg["configUpdated"])
+                self.assertEqual(u_chg["configChanges"], ["cpus", "resolution"])
+                self.assertTrue(u_chg["restartRequired"])
+                self.assertIn("down", u_chg["restartHint"])
+                self.assertIn("up", u_chg["restartHint"])
+                self.assertEqual(cnb_state["stop_calls"], 0)
+                self.assertEqual(cnb_state["delete_calls"], 0)
+                ry = _remote_yml()
+                self.assertIn("# user header", ry)
+                self.assertIn("cpus: 8  # keep", ry)
+                self.assertIn("custom: yes", ry)
+                self.assertIn('CLOUDDIVE_RESOLUTION: "1920x1200"', ry)
+                self.assertNotIn(secret_tok, ry)
+                log_txt = subprocess.check_output(["git", "--git-dir", str(bare_repo), "log", "-n", "1"], text=True)
+                self.assertNotIn(secret_tok, log_txt)
         finally:
             srv.shutdown()
             srv.server_close()

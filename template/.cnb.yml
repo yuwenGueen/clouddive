@@ -22,6 +22,8 @@ $:
         CLOUDDIVE_KEEP_SNAPSHOTS: "3"
         # 容器自主闲置自动存档关机时间（毫秒，默认 30 分钟；设为 0 关闭自动关机）
         CLOUDDIVE_IDLE_TIMEOUT_MS: "1800000"
+        # 可选：桌面分辨率（默认 1280x800；支持 auto 按核数自适应、预设或 640..3840 x 480..2160 偶数 WxH，重启生效）
+        # CLOUDDIVE_RESOLUTION: "1920x1200"
         # 可选：指定默认实时语音厂商（qwen / glm / gemini / openai / custom），不填则按已配 Key 自动选择
         # CLOUDDIVE_LIVE_PROVIDER: "qwen"
       stages:

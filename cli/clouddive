@@ -8,6 +8,7 @@ Reads non-secret settings from ~/.config/clouddive/config.env, secrets from
 
 import argparse
 import base64
+from contextlib import contextmanager
 import datetime
 import getpass
 import json
@@ -44,6 +45,22 @@ DEFAULT_CNB_IMAGE = "docker.cnb.cool/yuwen-gueen/clouddive:latest"
 DEFAULT_GITHUB_IMAGE = "ghcr.io/yuwengueen/clouddive:latest"
 DEFAULT_GITHUB_MACHINE = "basicLinux32gb"
 DEFAULT_GITHUB_PORT_URL_TEMPLATE = "https://{name}-{port}.app.github.dev"
+DEFAULT_CNB_CPUS = 4
+DEFAULT_GITHUB_CPUS = 2
+COMMON_CPU_TIERS = (2, 4, 8, 16, 32, 64)
+DEFAULT_RESOLUTION = "1280x800"
+RESOLUTION_MIN_W = 640
+RESOLUTION_MAX_W = 3840
+RESOLUTION_MIN_H = 480
+RESOLUTION_MAX_H = 2160
+PRESET_RESOLUTIONS = ("1280x800", "1440x900", "1600x1000", "1920x1080", "1920x1200", "2560x1440")
+RESOLUTION_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
+GITHUB_STATIC_CPU_MACHINES = (
+    (2, "basicLinux32gb"),
+    (4, "standardLinux32gb"),
+    (8, "premiumLinux"),
+    (16, "largePremiumLinux"),
+)
 DEFAULT_PORT = "18866"
 DEFAULT_LIVE_PORT = 18867
 LIVE_PORT_SCAN_END = 18920
@@ -624,7 +641,146 @@ _INHERITABLE_PROJECT_CFG_KEYS = (
     "CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE",
     "CLOUDDIVE_DEFAULT_BRANCH",
     "CLOUDDIVE_IMAGE",
+    "CLOUDDIVE_CPUS",
+    "CLOUDDIVE_RESOLUTION",
 )
+_SPEC_CFG_KEYS = ("CLOUDDIVE_CPUS", "CLOUDDIVE_RESOLUTION", "CLOUDDIVE_GITHUB_MACHINE")
+_SPEC_SOURCE_RANKS = {
+    "default": 0,
+    "root": 1,
+    "project": 2,
+    "profile": 3,
+    "config": 3,
+    "env": 4,
+    "flag": 5,
+}
+
+
+def validate_cpus(raw, *, allow_empty=False, label="--cpus"):
+    """Validate a positive integer CPU count without hard-locking platform SKU enums."""
+    if raw is None or (not isinstance(raw, bool) and str(raw).strip() == ""):
+        if allow_empty:
+            return None
+        raise CloudDiveError(f"{label} must be a positive integer (e.g. 2, 4, 8, 16).")
+    if isinstance(raw, bool):
+        raise CloudDiveError(f"Invalid {label} '{raw}'. Must be a positive integer (e.g. 2, 4, 8, 16).")
+    if isinstance(raw, int):
+        n = raw
+    else:
+        s = str(raw).strip()
+        if not re.fullmatch(r"\d+", s):
+            raise CloudDiveError(f"Invalid {label} '{raw}'. Must be a positive integer (e.g. 2, 4, 8, 16).")
+        n = int(s)
+    if n < 1:
+        raise CloudDiveError(f"Invalid {label} '{raw}'. Must be a positive integer >= 1 (e.g. 2, 4, 8, 16).")
+    return n
+
+
+def cpu_tier_hint(cpus):
+    if cpus is None or cpus in COMMON_CPU_TIERS:
+        return ""
+    tiers = ", ".join(str(t) for t in COMMON_CPU_TIERS)
+    return f"Note: --cpus {cpus} is outside common tiers ({tiers}); the backend will apply its available SKU limits."
+
+
+def validate_resolution(raw, *, allow_empty=False, label="--resolution"):
+    """Validate resolution: 'default' (1280x800), 'auto', or even WxH in 640..3840 x 480..2160."""
+    if raw is None or str(raw).strip() == "":
+        if allow_empty:
+            return ""
+        raise CloudDiveError(
+            f"{label} cannot be empty. Use 'default' ({DEFAULT_RESOLUTION}), 'auto', "
+            f"or even WxH ({RESOLUTION_MIN_W}..{RESOLUTION_MAX_W} x {RESOLUTION_MIN_H}..{RESOLUTION_MAX_H})."
+        )
+    s = str(raw).strip().lower()
+    if s == "default":
+        return DEFAULT_RESOLUTION
+    if s == "auto":
+        return "auto"
+    m = RESOLUTION_RE.fullmatch(s)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if (
+            RESOLUTION_MIN_W <= w <= RESOLUTION_MAX_W
+            and RESOLUTION_MIN_H <= h <= RESOLUTION_MAX_H
+            and w % 2 == 0
+            and h % 2 == 0
+        ):
+            return f"{w}x{h}"
+    presets = ", ".join(PRESET_RESOLUTIONS)
+    raise CloudDiveError(
+        f"Invalid {label} '{raw}'. Use 'default' ({DEFAULT_RESOLUTION}), 'auto', or an even WxH within "
+        f"{RESOLUTION_MIN_W}..{RESOLUTION_MAX_W} x {RESOLUTION_MIN_H}..{RESOLUTION_MAX_H} (presets: {presets})."
+    )
+
+
+def resolve_effective_spec(cfg, *, backend=None, cpus=None, machine=None, resolution=None):
+    """Resolve effective cpus/machine/resolution using unified precedence:
+    CLI flag > env > profile config.env > project config.env > root config.env > backend default.
+    """
+    eff_backend = normalize_backend(backend or cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND)
+    sources = dict(cfg.get("_spec_sources") or {})
+    env = cfg.get("_env") if cfg.get("_env") is not None else {}
+
+    def _pick_cfg(key):
+        val = str(cfg.get(key) or "").strip()
+        src = sources.get(key)
+        if not src:
+            if str(env.get(key) or "").strip():
+                src = "env"
+            elif val and not (key == "CLOUDDIVE_GITHUB_MACHINE" and val == DEFAULT_GITHUB_MACHINE):
+                src = "config"
+            else:
+                src = "default"
+        return val, src
+
+    if cpus is not None and str(cpus).strip() != "":
+        eff_cpus = validate_cpus(cpus, label="--cpus")
+        cpus_src = "flag"
+    else:
+        raw_c, c_src = _pick_cfg("CLOUDDIVE_CPUS")
+        if raw_c:
+            eff_cpus = validate_cpus(raw_c, label="CLOUDDIVE_CPUS")
+            cpus_src = c_src
+        else:
+            eff_cpus = None
+            cpus_src = "default"
+
+    if resolution is not None and str(resolution).strip() != "":
+        eff_res = validate_resolution(resolution, label="--resolution")
+        res_src = "flag"
+    else:
+        raw_r, r_src = _pick_cfg("CLOUDDIVE_RESOLUTION")
+        if raw_r:
+            eff_res = validate_resolution(raw_r, label="CLOUDDIVE_RESOLUTION")
+            res_src = r_src
+        else:
+            eff_res = ""
+            res_src = "default"
+
+    if machine is not None and str(machine).strip() != "":
+        eff_machine = str(machine).strip()
+        machine_src = "flag"
+    else:
+        raw_m, m_src = _pick_cfg("CLOUDDIVE_GITHUB_MACHINE")
+        if m_src != "default" and raw_m:
+            eff_machine = raw_m
+            machine_src = m_src
+        else:
+            eff_machine = DEFAULT_GITHUB_MACHINE
+            machine_src = "default"
+
+    return {
+        "backend": eff_backend,
+        "cpus": eff_cpus,
+        "effectiveCpus": eff_cpus if eff_cpus is not None else (DEFAULT_GITHUB_CPUS if eff_backend == "github" else DEFAULT_CNB_CPUS),
+        "cpusSource": cpus_src,
+        "resolution": eff_res,
+        "effectiveResolution": eff_res or DEFAULT_RESOLUTION,
+        "resolutionSource": res_src,
+        "machine": eff_machine,
+        "machineSource": machine_src,
+    }
 
 
 def resolve_config_context(env=None, profile_override=None, mode_override=None, project_override=None):
@@ -1073,6 +1229,8 @@ def load_config(
         "CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE": DEFAULT_GITHUB_PORT_URL_TEMPLATE,
         "CLOUDDIVE_DEFAULT_BRANCH": DEFAULT_BRANCH,
         "CLOUDDIVE_IMAGE": "",
+        "CLOUDDIVE_CPUS": "",
+        "CLOUDDIVE_RESOLUTION": "",
         "CLOUDDIVE_API_TOKEN": "",
         "CNB_TOKEN": "",
         "GITHUB_TOKEN": "",
@@ -1094,7 +1252,14 @@ def load_config(
             if not cfg["GITHUB_TOKEN"] and parsed.get("CLOUDDIVE_GH_TOKEN"):
                 cfg["GITHUB_TOKEN"] = parsed["CLOUDDIVE_GH_TOKEN"]
 
-    if ctx["explicit_config_dir"] or ctx["is_default_project"]:
+    if ctx["explicit_config_dir"]:
+        _merge_env_files((paths["config_file"], paths["secrets_file"]))
+    elif ctx["is_default_project"]:
+        if ctx["profile"] != "default":
+            root_spec_parsed = parse_env_file(ctx["root_config_file"])
+            for k in _SPEC_CFG_KEYS:
+                if root_spec_parsed.get(k):
+                    cfg[k] = root_spec_parsed[k]
         _merge_env_files((paths["config_file"], paths["secrets_file"]))
     elif uninitialized_isolated:
         for base_path in (ctx["root_config_file"], ctx["project_config_file"]):
@@ -1155,9 +1320,32 @@ def load_config(
     )
     cfg["CLOUDDIVE_GITHUB_MACHINE"] = cfg["CLOUDDIVE_GITHUB_MACHINE"].strip() or DEFAULT_GITHUB_MACHINE
     cfg["CLOUDDIVE_GITHUB_LOCATION"] = cfg["CLOUDDIVE_GITHUB_LOCATION"].strip()
+    cfg["CLOUDDIVE_CPUS"] = str(cfg.get("CLOUDDIVE_CPUS") or "").strip()
+    cfg["CLOUDDIVE_RESOLUTION"] = str(cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
     cfg["CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE"] = (
         cfg["CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE"].strip() or DEFAULT_GITHUB_PORT_URL_TEMPLATE
     )
+
+    spec_sources = {k: "default" for k in _SPEC_CFG_KEYS}
+    if ctx["explicit_config_dir"]:
+        exp_parsed = parse_env_file(paths["config_file"])
+        for k in _SPEC_CFG_KEYS:
+            if str(exp_parsed.get(k) or "").strip():
+                spec_sources[k] = "config"
+    else:
+        layered_files = [("root", ctx["root_config_file"])]
+        if not ctx["is_default_project"]:
+            layered_files.append(("project", ctx["project_config_file"]))
+        if ctx["profile"] != "default":
+            layered_files.append(("profile", paths["config_file"]))
+        for label, fpath in layered_files:
+            parsed_layer = parse_env_file(fpath)
+            for k in _SPEC_CFG_KEYS:
+                if str(parsed_layer.get(k) or "").strip():
+                    spec_sources[k] = label
+    for k in _SPEC_CFG_KEYS:
+        if str(env.get(k) or "").strip():
+            spec_sources[k] = "env"
 
     if not uninitialized_isolated:
         if cfg["CLOUDDIVE_BACKEND"] == "cnb" and not cfg["CNB_TOKEN"] and not env.get("CLOUDDIVE_DISABLE_GIT_CREDENTIAL"):
@@ -1181,6 +1369,7 @@ def load_config(
     cfg["_paths"] = paths
     cfg["_env"] = env
     cfg["_profile_meta"] = ctx
+    cfg["_spec_sources"] = spec_sources
     cfg["_repo_override"] = repo_override or ""
     cfg["_backend_override"] = backend_override or ""
     cfg["_profile_override"] = profile_override or ""
@@ -1854,11 +2043,36 @@ class CnbBackend:
         save_state(self.cfg, state)
         return state
 
-    def up(self, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+    def up(self, *, branch=None, wait=300, machine=None, location=None, cpus=None, resolution=None, skip_bootstrap_sync=False, log_stderr=False):
         cfg = self.cfg
         repo = cfg["CLOUDDIVE_REPO"]
         target_branch = branch or cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH
+        req_cpus = validate_cpus(cpus, label="--cpus") if (cpus is not None and str(cpus).strip() != "") else None
+        req_res = validate_resolution(resolution, label="--resolution") if (resolution is not None and str(resolution).strip() != "") else None
+        if req_cpus is not None and log_stderr:
+            hint = cpu_tier_hint(req_cpus)
+            if hint:
+                print(hint, file=sys.stderr)
+
         running = self.list_running()
+        config_updated = False
+        config_changes = []
+        if not skip_bootstrap_sync and (req_cpus is not None or req_res is not None):
+            upd = _cnb_update_bootstrap_file(
+                cfg=cfg,
+                repo_slug=repo,
+                branch=target_branch,
+                cpus=req_cpus,
+                resolution=req_res,
+                env=cfg.get("_env"),
+            )
+            config_updated = bool(upd.get("updated"))
+            config_changes = list(upd.get("changes") or [])
+            if config_updated and log_stderr:
+                print(f"Updated .cnb.yml in {repo} ({', '.join(config_changes)}).", file=sys.stderr)
+            if config_updated and not running and "127.0.0.1" not in str(cfg.get("CLOUDDIVE_API_ENDPOINT", "")):
+                time.sleep(1.5)
+
         started_new = False
         sn = ""
         build_log_url = ""
@@ -1968,7 +2182,7 @@ class CnbBackend:
         if tst == 200 and ticket_data.get("viewerPath"):
             viewer_url = base_url + ticket_data["viewerPath"]
 
-        return {
+        out_res = {
             "ok": True,
             "backend": "cnb",
             "startedNew": started_new,
@@ -1981,6 +2195,32 @@ class CnbBackend:
             "health": health,
             "status": status_data if sst == 200 else {},
         }
+        status_dict = status_data if (sst == 200 and isinstance(status_data, dict)) else {}
+        restart_required = False
+        if not started_new:
+            if config_updated:
+                restart_required = True
+            elif req_cpus is not None and isinstance(status_dict.get("cpus"), int) and status_dict["cpus"] != req_cpus:
+                restart_required = True
+            elif req_res is not None:
+                cur_res = str(status_dict.get("resolution") or "").strip().lower()
+                cur_spec = str(status_dict.get("resolutionSpec") or "").strip().lower()
+                if req_res == "auto":
+                    if cur_spec and cur_spec != "auto":
+                        restart_required = True
+                elif cur_res and cur_res != req_res:
+                    restart_required = True
+        if req_cpus is not None or req_res is not None or config_updated:
+            out_res["configUpdated"] = config_updated
+            out_res["configChanges"] = config_changes
+            out_res["restartRequired"] = restart_required
+            if restart_required:
+                out_res["restartHint"] = (
+                    "已更新配置，请运行 `clouddive down` 后再 `clouddive up` 生效。"
+                    if config_updated
+                    else "当前运行中实例与目标规格不一致，请运行 `clouddive down` 后再 `clouddive up` 生效。"
+                )
+        return out_res
 
     def status(self):
         cfg = self.cfg
@@ -2206,19 +2446,63 @@ class GitHubBackend:
         save_state(self.cfg, state)
         return state
 
-    def up(self, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+    def up(self, *, branch=None, wait=300, machine=None, location=None, cpus=None, resolution=None, skip_bootstrap_sync=False, log_stderr=False):
         cfg = self.cfg
         repo = cfg["CLOUDDIVE_REPO"]
         owner, repo_name = self._repo_parts()
         target_branch = branch or cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH
-        target_machine = (machine or cfg.get("CLOUDDIVE_GITHUB_MACHINE") or DEFAULT_GITHUB_MACHINE).strip()
         target_location = (location if location is not None else cfg.get("CLOUDDIVE_GITHUB_LOCATION") or "").strip()
+
+        req_machine = str(machine).strip() if (machine is not None and str(machine).strip() != "") else None
+        req_cpus = validate_cpus(cpus, label="--cpus") if (cpus is not None and str(cpus).strip() != "") else None
+        req_res = validate_resolution(resolution, label="--resolution") if (resolution is not None and str(resolution).strip() != "") else None
+        if req_cpus is not None and req_machine is None and log_stderr:
+            hint = cpu_tier_hint(req_cpus)
+            if hint:
+                print(hint, file=sys.stderr)
+
+        spec = resolve_effective_spec(cfg, backend="github", cpus=req_cpus, machine=req_machine, resolution=req_res)
+        m_rank = _SPEC_SOURCE_RANKS.get(spec["machineSource"], 0)
+        c_rank = _SPEC_SOURCE_RANKS.get(spec["cpusSource"], 0)
+        legacy_default_machine_in_cfg = (
+            spec["machineSource"] in ("root", "project", "profile", "config")
+            and spec["machine"] == DEFAULT_GITHUB_MACHINE
+        )
+        use_machine = (
+            m_rank > 0
+            and (
+                c_rank == 0
+                or m_rank > c_rank
+                or (m_rank == c_rank and not legacy_default_machine_in_cfg)
+            )
+        )
+        machine_selection = None
+        if use_machine:
+            target_machine = spec["machine"]
+        elif spec["cpus"] is not None:
+            machine_selection = resolve_github_machine_for_cpus(cfg, spec["cpus"], location=target_location or None)
+            target_machine = machine_selection["machine"]
+            if log_stderr and machine_selection.get("note"):
+                print(f"Note: {machine_selection['note']}", file=sys.stderr)
+        else:
+            target_machine = DEFAULT_GITHUB_MACHINE
 
         all_cs = self.list_all_codespaces()
         active_list = [c for c in all_cs if c.get("state") in GITHUB_ACTIVE_STATES]
         stopped_list = [c for c in all_cs if c.get("state") == "Shutdown"]
 
+        config_updated = False
+        config_changes = []
+        if not skip_bootstrap_sync and req_res is not None:
+            upd = _github_update_devcontainer_resolution(cfg, branch=target_branch, resolution=req_res)
+            config_updated = bool(upd.get("updated"))
+            if config_updated:
+                config_changes.append("resolution")
+                if log_stderr:
+                    print(f"Updated .devcontainer/devcontainer.json in {repo} (CLOUDDIVE_RESOLUTION={req_res}).", file=sys.stderr)
+
         started_new = False
+        resumed_existing = False
         cs = None
         name = ""
 
@@ -2234,6 +2518,7 @@ class GitHubBackend:
             if isinstance(res, dict) and res.get("name"):
                 cs = res
             started_new = True
+            resumed_existing = True
             if log_stderr:
                 print(f"Resuming GitHub Codespace {name} for {repo}...", file=sys.stderr)
         else:
@@ -2350,7 +2635,7 @@ class GitHubBackend:
         if tst == 200 and ticket_data.get("viewerPath"):
             viewer_url = base_url + ticket_data["viewerPath"]
 
-        return {
+        out_res = {
             "ok": True,
             "backend": "github",
             "startedNew": started_new,
@@ -2366,6 +2651,40 @@ class GitHubBackend:
             "health": health,
             "status": status_data if sst == 200 else {},
         }
+        if machine_selection is not None:
+            out_res["machineSelection"] = machine_selection
+        status_dict = status_data if (sst == 200 and isinstance(status_data, dict)) else {}
+        restart_required = False
+        reused_or_resumed = (not started_new) or resumed_existing
+        if reused_or_resumed:
+            if config_updated:
+                restart_required = True
+            if (req_machine is not None or req_cpus is not None) and actual_machine and target_machine and actual_machine != target_machine:
+                restart_required = True
+            elif req_res is not None:
+                cur_res = str(status_dict.get("resolution") or "").strip().lower()
+                cur_spec = str(status_dict.get("resolutionSpec") or "").strip().lower()
+                if req_res == "auto":
+                    if cur_spec and cur_spec != "auto":
+                        restart_required = True
+                elif cur_res and cur_res != req_res:
+                    restart_required = True
+        if req_machine is not None or req_cpus is not None or req_res is not None or config_updated:
+            out_res["configUpdated"] = config_updated
+            out_res["configChanges"] = config_changes
+            out_res["restartRequired"] = restart_required
+            if restart_required:
+                spec_note = (
+                    f"（目标 {target_machine}，当前 {actual_machine}）"
+                    if actual_machine and target_machine and actual_machine != target_machine
+                    else ""
+                )
+                out_res["restartHint"] = (
+                    f"已更新配置{spec_note}，请运行 `clouddive down --backend github` 后再 `clouddive up --backend github` 生效。"
+                    if config_updated
+                    else f"当前运行中实例与目标规格不一致{spec_note}，请运行 `clouddive down --backend github` 后再 `clouddive up --backend github` 生效。"
+                )
+        return out_res
 
     def status(self):
         cfg = self.cfg
@@ -2568,7 +2887,8 @@ def _prompt_secret(prompt, *, quiet_stdout=False):
 
 
 def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
-            cnb_token=None, github_token=None, machine=None, location=None, api_token=None, archive_key=None,
+            cnb_token=None, github_token=None, machine=None, location=None, cpus=None, resolution=None,
+            api_token=None, archive_key=None,
             generate_keys=False, force=False, interactive=False, persist_archive_key=False,
             skip_verify=False, quiet_stdout=False, create_repo=False, bot_name=None, owner=None,
             image=None, secrets_repo=None, secrets_file=None, auto_create=None, _keys_sink=None):
@@ -2620,7 +2940,24 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
     final_port = str(port or existing_cfg.get("CLOUDDIVE_PORT") or DEFAULT_PORT).strip()
     final_tag = (state_tag or existing_cfg.get("CLOUDDIVE_STATE_TAG") or DEFAULT_STATE_TAG).strip()
     final_branch = (branch or existing_cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH).strip()
-    final_machine = (machine or existing_cfg.get("CLOUDDIVE_GITHUB_MACHINE") or DEFAULT_GITHUB_MACHINE).strip()
+    explicit_machine = str(machine).strip() if (machine is not None and str(machine).strip() != "") else ""
+    explicit_cpus = validate_cpus(cpus, label="--cpus") if (cpus is not None and str(cpus).strip() != "") else None
+    explicit_resolution = (
+        validate_resolution(resolution, label="--resolution")
+        if (resolution is not None and str(resolution).strip() != "")
+        else ""
+    )
+    existing_cpus_raw = str(existing_cfg.get("CLOUDDIVE_CPUS") or "").strip()
+    existing_res_raw = str(existing_cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
+    final_cpus = explicit_cpus if explicit_cpus is not None else (validate_cpus(existing_cpus_raw, label="CLOUDDIVE_CPUS") if existing_cpus_raw else None)
+    final_resolution = explicit_resolution or (validate_resolution(existing_res_raw, label="CLOUDDIVE_RESOLUTION") if existing_res_raw else "")
+    existing_machine = str(existing_cfg.get("CLOUDDIVE_GITHUB_MACHINE") or "").strip()
+    if explicit_machine:
+        final_machine = explicit_machine
+    elif explicit_cpus is not None and existing_machine in ("", DEFAULT_GITHUB_MACHINE):
+        final_machine = ""
+    else:
+        final_machine = existing_machine or DEFAULT_GITHUB_MACHINE
     final_location = (location if location is not None else existing_cfg.get("CLOUDDIVE_GITHUB_LOCATION") or "").strip()
 
     effective_create_repo = bool(create_repo)
@@ -3151,6 +3488,7 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 resolved_secrets_repo,
                 default_fname,
             )
+            prov_spec = resolve_effective_spec(cfg, backend="cnb", cpus=final_cpus, resolution=final_resolution or None)
             provision_info = provision_cnb_private_repo(
                 api_endpoint=verify_cnb_endpoint or DEFAULT_API_ENDPOINT,
                 cnb_token=final_cnb_token,
@@ -3163,6 +3501,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 is_shared_secrets=use_cnb_shared_secrets,
                 port=final_port,
                 state_tag=final_tag,
+                cpus=prov_spec["cpus"],
+                resolution=prov_spec["resolution"] or None,
                 profile_name=effective_bot_name or identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -3173,6 +3513,7 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 cnb_secrets_target["secrets_filename"] = provision_info["secretsFileName"]
                 cnb_secrets_target["secrets_file_url"] = provision_info["secretsFileUrl"]
         else:
+            prov_spec = resolve_effective_spec(cfg, backend="github", resolution=final_resolution or None)
             provision_info = provision_github_private_repo(
                 api_endpoint=verify_gh_endpoint or DEFAULT_GITHUB_API_ENDPOINT,
                 github_token=final_gh_token,
@@ -3181,6 +3522,7 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 image=image_info["image"],
                 port=final_port,
                 state_tag=final_tag,
+                resolution=prov_spec["resolution"] or None,
                 profile_name=effective_bot_name or identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -3209,13 +3551,18 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         f"CLOUDDIVE_DEFAULT_BRANCH={final_branch}",
     ]
     if final_backend == "github":
-        config_lines.append(f"CLOUDDIVE_GITHUB_MACHINE={final_machine}")
+        if final_machine:
+            config_lines.append(f"CLOUDDIVE_GITHUB_MACHINE={final_machine}")
         if final_location:
             config_lines.append(f"CLOUDDIVE_GITHUB_LOCATION={final_location}")
         if final_gh_api != DEFAULT_GITHUB_API_ENDPOINT:
             config_lines.append(f"CLOUDDIVE_GITHUB_API_ENDPOINT={final_gh_api}")
     else:
         config_lines.append(f"CLOUDDIVE_API_ENDPOINT={final_api}")
+    if final_cpus is not None:
+        config_lines.append(f"CLOUDDIVE_CPUS={final_cpus}")
+    if final_resolution:
+        config_lines.append(f"CLOUDDIVE_RESOLUTION={final_resolution}")
     if existing_cfg.get("CLOUDDIVE_IMAGE"):
         config_lines.append(f"CLOUDDIVE_IMAGE={existing_cfg['CLOUDDIVE_IMAGE'].strip()}")
     persisted_bot_mode_raw = existing_cfg.get("CLOUDDIVE_BOT_MODE") or ""
@@ -3304,8 +3651,16 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
     }
     if token_verification is not None:
         out["tokenVerification"] = token_verification
+    if final_cpus is not None:
+        out["cpus"] = final_cpus
+        hint = cpu_tier_hint(final_cpus)
+        if hint:
+            out["cpusHint"] = hint
+    if final_resolution:
+        out["resolution"] = final_resolution
     if final_backend == "github":
-        out["machine"] = final_machine
+        if final_machine:
+            out["machine"] = final_machine
         if final_location:
             out["location"] = final_location
         if generated_api_token or generated_archive_key:
@@ -4026,6 +4381,26 @@ def op_doctor(cfg, *, skip_network=False):
             "hint": image_info["hint"],
         })
 
+    spec_out = {}
+    try:
+        eff_spec = resolve_effective_spec(cfg, backend=backend)
+        spec_out["cpus"] = eff_spec["effectiveCpus"]
+        spec_out["cpusSource"] = eff_spec["cpusSource"]
+        spec_out["resolution"] = eff_spec["effectiveResolution"]
+        spec_out["resolutionSource"] = eff_spec["resolutionSource"]
+        if backend == "github" and (eff_spec["machineSource"] != "default" or eff_spec["cpus"] is None):
+            spec_out["machine"] = eff_spec["machine"]
+            spec_out["machineSource"] = eff_spec["machineSource"]
+    except CloudDiveError as spec_err:
+        checks.append({
+            "id": "spec",
+            "name": "Machine Spec & Resolution",
+            "status": "warn",
+            "optional": True,
+            "message": _clean(str(spec_err)),
+            "fix": "Update CLOUDDIVE_CPUS / CLOUDDIVE_RESOLUTION to valid values.",
+        })
+
     has_fail = any(c["status"] == "fail" for c in checks)
     has_warn = any(c["status"] == "warn" for c in checks)
     overall_status = "fail" if has_fail else ("warn" if has_warn else "ok")
@@ -4048,6 +4423,7 @@ def op_doctor(cfg, *, skip_network=False):
         "configFile": str(paths["config_file"]),
         "secretsFile": str(paths["secrets_file"]),
         "image": image_summary,
+        **spec_out,
         "checks": checks,
         "dependencies": dependencies,
         "voice": voice_summary,
@@ -4130,12 +4506,221 @@ def _validate_single_line(value, label):
     return val
 
 
+def _yaml_split_eol(line):
+    body = line.rstrip("\r\n")
+    return body, line[len(body):]
+
+
+def _yaml_indent(body):
+    stripped = body.lstrip(" ")
+    if stripped.startswith("\t"):
+        raise CloudDiveError("Cannot safely patch .cnb.yml: tab indentation is not supported. Please update .cnb.yml manually.")
+    return len(body) - len(stripped)
+
+
+def _yaml_blank_or_comment(body):
+    s = body.strip()
+    return not s or s.startswith("#")
+
+
+def _yaml_block_end(lines, start_idx, parent_indent, *, allow_same_indent_seq=False):
+    i = start_idx
+    while i < len(lines):
+        body, _ = _yaml_split_eol(lines[i])
+        if not _yaml_blank_or_comment(body):
+            ind = _yaml_indent(body)
+            if ind < parent_indent:
+                return i
+            if ind == parent_indent:
+                if allow_same_indent_seq and re.match(r"^\s*-(?:\s|$)", body):
+                    pass
+                else:
+                    return i
+        i += 1
+    return len(lines)
+
+
+def _find_cnb_vscode_item_section(lines, key):
+    """Locate (header_idx, key_indent, section_end, value_rest) for `key` under `$ -> vscode[0]`."""
+    dollar_idx = None
+    dollar_indent = 0
+    for i, line in enumerate(lines):
+        body, _ = _yaml_split_eol(line)
+        if _yaml_blank_or_comment(body):
+            continue
+        ind = _yaml_indent(body)
+        if ind == 0 and re.match(r'^(?:\$|"\$"|\'\$\')\s*:(?:\s*(?:#.*)?)?$', body):
+            dollar_idx = i
+            break
+    if dollar_idx is None:
+        raise CloudDiveError("Cannot safely update .cnb.yml: missing top-level '$:' anchor. Please edit .cnb.yml manually.")
+
+    dollar_end = _yaml_block_end(lines, dollar_idx + 1, dollar_indent)
+    vscode_idx = None
+    vscode_indent = None
+    first_child_indent = None
+    for i in range(dollar_idx + 1, dollar_end):
+        body, _ = _yaml_split_eol(lines[i])
+        if _yaml_blank_or_comment(body):
+            continue
+        ind = _yaml_indent(body)
+        if first_child_indent is None:
+            first_child_indent = ind
+        if ind == first_child_indent:
+            m = re.match(r'^\s*vscode\s*:\s*(.*)$', body)
+            if m:
+                rest = m.group(1).strip()
+                if rest and not rest.startswith("#"):
+                    raise CloudDiveError("Cannot safely update .cnb.yml: inline/flow-style 'vscode:' is not supported.")
+                vscode_idx = i
+                vscode_indent = ind
+                break
+    if vscode_idx is None or vscode_indent is None:
+        raise CloudDiveError("Cannot safely update .cnb.yml: missing 'vscode:' anchor under '$:'. Please edit .cnb.yml manually.")
+
+    vscode_end = _yaml_block_end(lines, vscode_idx + 1, vscode_indent, allow_same_indent_seq=True)
+    dash_idx = None
+    dash_indent = None
+    dash_rest = ""
+    dash_line_body = ""
+    for i in range(vscode_idx + 1, vscode_end):
+        body, _ = _yaml_split_eol(lines[i])
+        if _yaml_blank_or_comment(body):
+            continue
+        m = re.match(r"^(\s*)-(?:\s+(.*)|\s*)$", body)
+        if m:
+            dash_idx = i
+            dash_indent = len(m.group(1))
+            dash_rest = (m.group(2) or "").strip()
+            dash_line_body = body
+            break
+        raise CloudDiveError("Cannot safely update .cnb.yml: expected a pipeline list item ('- ...') under 'vscode:'.")
+    if dash_idx is None or dash_indent is None:
+        raise CloudDiveError("Cannot safely update .cnb.yml: missing pipeline entry under '$ -> vscode:'. Please edit .cnb.yml manually.")
+
+    item_end = min(vscode_end, _yaml_block_end(lines, dash_idx + 1, dash_indent))
+    item_key_indent = None
+    if dash_rest and not dash_rest.startswith("#"):
+        after_dash = dash_line_body[dash_indent + 1:]
+        item_key_indent = dash_indent + 1 + (len(after_dash) - len(after_dash.lstrip(" ")))
+        m_first = re.match(rf"^{re.escape(key)}\s*:\s*(.*)$", dash_rest)
+        if m_first:
+            sec_end = min(item_end, _yaml_block_end(lines, dash_idx + 1, item_key_indent))
+            return dash_idx, item_key_indent, sec_end, m_first.group(1)
+    else:
+        for i in range(dash_idx + 1, item_end):
+            body, _ = _yaml_split_eol(lines[i])
+            if not _yaml_blank_or_comment(body):
+                item_key_indent = _yaml_indent(body)
+                break
+
+    if item_key_indent is None:
+        return None
+    for i in range(dash_idx + 1, item_end):
+        body, _ = _yaml_split_eol(lines[i])
+        if _yaml_blank_or_comment(body):
+            continue
+        ind = _yaml_indent(body)
+        if ind == item_key_indent:
+            m = re.match(rf"^\s*{re.escape(key)}\s*:\s*(.*)$", body)
+            if m:
+                sec_end = min(item_end, _yaml_block_end(lines, i + 1, item_key_indent))
+                return i, item_key_indent, sec_end, m.group(1)
+    return None
+
+
+def patch_cnb_yaml_spec(raw_yaml, *, cpus=None, resolution=None):
+    """Losslessly update runner.cpus and/or env.CLOUDDIVE_RESOLUTION under `$ -> vscode[0]`.
+
+    Preserves all comments, blank lines, ordering, and user-defined fields.
+    Raises CloudDiveError when required YAML anchors are missing instead of overwriting the file.
+    Returns (updated_text, list_of_changed_fields).
+    """
+    want_cpus = validate_cpus(cpus, label="--cpus") if cpus is not None else None
+    want_res = validate_resolution(resolution, label="--resolution") if resolution is not None else None
+    if want_cpus is None and want_res is None:
+        return raw_yaml, []
+
+    default_eol = "\r\n" if "\r\n" in raw_yaml else "\n"
+    lines = raw_yaml.splitlines(keepends=True)
+    changes = []
+
+    def _ensure_trailing_eol(idx):
+        body, eol = _yaml_split_eol(lines[idx])
+        if not eol:
+            lines[idx] = body + default_eol
+
+    def _upsert_mapping_key(section_name, target_key, formatted_value, *, raw_compare, skip_if_missing_default=False):
+        found = _find_cnb_vscode_item_section(lines, section_name)
+        if found is None:
+            if skip_if_missing_default:
+                return False
+            raise CloudDiveError(
+                f"Cannot safely update .cnb.yml: missing '{section_name}:' anchor under '$ -> vscode'. "
+                f"Please update {section_name}.{target_key} manually (refusing to overwrite your file)."
+            )
+        hdr_idx, key_indent, sec_end, val_rest = found
+        if val_rest.strip() and not val_rest.strip().startswith("#"):
+            raise CloudDiveError(
+                f"Cannot safely update .cnb.yml: inline/flow-style '{section_name}:' is not supported. "
+                f"Please update {section_name}.{target_key} manually."
+            )
+        child_indent = None
+        last_entry_idx = hdr_idx
+        key_re = re.compile(rf"^(\s*){re.escape(target_key)}\s*:\s*([^#\r\n]*?)(\s*#.*)?$")
+        for i in range(hdr_idx + 1, sec_end):
+            body, eol = _yaml_split_eol(lines[i])
+            if _yaml_blank_or_comment(body):
+                continue
+            ind = _yaml_indent(body)
+            if child_indent is None:
+                child_indent = ind
+            last_entry_idx = i
+            if ind == child_indent:
+                m = key_re.match(body)
+                if m:
+                    cur_raw = m.group(2).strip()
+                    if len(cur_raw) >= 2 and cur_raw[0] == cur_raw[-1] and cur_raw[0] in ('"', "'"):
+                        cur_raw = cur_raw[1:-1]
+                    if cur_raw == raw_compare:
+                        return False
+                    comment_part = m.group(3) or ""
+                    lines[i] = f"{m.group(1)}{target_key}: {formatted_value}{comment_part}{eol}"
+                    return True
+        if skip_if_missing_default:
+            return False
+        ins_indent = " " * (child_indent if child_indent is not None else key_indent + 2)
+        _ensure_trailing_eol(last_entry_idx)
+        lines.insert(last_entry_idx + 1, f"{ins_indent}{target_key}: {formatted_value}{default_eol}")
+        return True
+
+    if want_cpus is not None:
+        if _upsert_mapping_key("runner", "cpus", str(want_cpus), raw_compare=str(want_cpus)):
+            changes.append("cpus")
+
+    if want_res is not None:
+        if _upsert_mapping_key(
+            "env",
+            "CLOUDDIVE_RESOLUTION",
+            f'"{want_res}"',
+            raw_compare=want_res,
+            skip_if_missing_default=(want_res == DEFAULT_RESOLUTION),
+        ):
+            changes.append("resolution")
+
+    if not changes:
+        return raw_yaml, []
+    return "".join(lines), changes
+
+
 def render_cnb_bootstrap_yaml(
     *,
     image=None,
     secrets_file_url,
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
+    cpus=None,
+    resolution=None,
     env=None,
     repo_root=None,
 ):
@@ -4144,6 +4729,8 @@ def render_cnb_bootstrap_yaml(
     clean_url = _validate_single_line(secrets_file_url, "secrets_file_url")
     clean_port = _validate_single_line(port, "port")
     clean_tag = _validate_single_line(state_tag, "state_tag")
+    clean_cpus = validate_cpus(cpus, allow_empty=True, label="--cpus")
+    clean_res = validate_resolution(resolution, allow_empty=True, label="--resolution")
 
     tpl_path = REPO_ROOT / "template" / ".cnb.yml"
     raw = tpl_path.read_text("utf-8") if tpl_path.is_file() else _FALLBACK_CNB_YML_TEMPLATE
@@ -4179,9 +4766,162 @@ def render_cnb_bootstrap_yaml(
         count=1,
         flags=re.MULTILINE,
     )
+    if clean_cpus is not None or (clean_res and clean_res != DEFAULT_RESOLUTION):
+        rendered, _ = patch_cnb_yaml_spec(
+            rendered,
+            cpus=clean_cpus,
+            resolution=(clean_res if (clean_res and clean_res != DEFAULT_RESOLUTION) else None),
+        )
     if not rendered.endswith("\n"):
         rendered += "\n"
     return rendered
+
+
+def merge_devcontainer_resolution(raw_text, resolution):
+    """Losslessly merge containerEnv.CLOUDDIVE_RESOLUTION into a valid JSON devcontainer.json.
+
+    Preserves all other user-defined fields. Refuses to overwrite invalid JSON/JSONC.
+    Returns (updated_text, changed_bool).
+    """
+    clean_res = validate_resolution(resolution, label="--resolution")
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as err:
+        raise CloudDiveError(
+            f"Cannot safely update .devcontainer/devcontainer.json: invalid JSON ({err.msg}). "
+            "Please set containerEnv.CLOUDDIVE_RESOLUTION manually."
+        )
+    if not isinstance(data, dict):
+        raise CloudDiveError("Cannot safely update .devcontainer/devcontainer.json: root must be a JSON object.")
+    cenv = data.get("containerEnv")
+    if cenv is None:
+        cenv = {}
+    elif not isinstance(cenv, dict):
+        raise CloudDiveError("Cannot safely update .devcontainer/devcontainer.json: 'containerEnv' must be a JSON object.")
+    cur = str(cenv.get("CLOUDDIVE_RESOLUTION") or "").strip().lower()
+    if cur == clean_res or (not cur and clean_res == DEFAULT_RESOLUTION):
+        return raw_text, False
+    cenv["CLOUDDIVE_RESOLUTION"] = clean_res
+    data["containerEnv"] = cenv
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n", True
+
+
+def resolve_github_machine_static(target_cpus):
+    """Map target CPU count to the closest GitHub Codespaces static SKU >= target (capped at 16c)."""
+    want = validate_cpus(target_cpus, label="--cpus")
+    for c, sku in GITHUB_STATIC_CPU_MACHINES:
+        if c >= want:
+            note = "" if c == want else f"No exact {want}-core SKU in static map; selected closest higher SKU '{sku}' ({c} cores)."
+            return {"machine": sku, "cpus": c, "exact": c == want, "source": "static", "note": note}
+    top_c, top_sku = GITHUB_STATIC_CPU_MACHINES[-1]
+    return {
+        "machine": top_sku,
+        "cpus": top_c,
+        "exact": False,
+        "source": "static",
+        "note": f"Requested {want} CPUs exceeds static fallback map max ({top_c}); selected '{top_sku}' (pass --machine explicitly for larger SKUs).",
+    }
+
+
+def resolve_github_machine_for_cpus(cfg, target_cpus, *, location=None):
+    """Pick closest GitHub Codespaces SKU with cpus >= target via API, falling back to static map."""
+    want = validate_cpus(target_cpus, label="--cpus")
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    token = str(cfg.get("GITHUB_TOKEN") or "").strip()
+    if "/" not in repo or not token:
+        res = resolve_github_machine_static(want)
+        res["fallbackReason"] = "missing repo or token"
+        return res
+
+    owner, name = repo.split("/", 1)
+    path = f"/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(name, safe='')}/codespaces/machines"
+    query_paths = [f"{path}?location={urllib.parse.quote(location, safe='')}", path] if location else [path]
+    last_reason = ""
+    for qpath in query_paths:
+        try:
+            st, data = github_api(cfg, "GET", qpath, timeout=15)
+        except Exception as err:
+            last_reason = _sanitize_secret_text(str(err), token)[:160]
+            continue
+        if st != 200 or not isinstance(data, dict):
+            last_reason = f"HTTP {st}"
+            break
+        machines = data.get("machines")
+        if not isinstance(machines, list) or not machines:
+            last_reason = "empty machines list"
+            continue
+        candidates = []
+        available_desc = []
+        for m in machines:
+            if not isinstance(m, dict):
+                continue
+            mname = str(m.get("name") or "").strip()
+            mcpus = m.get("cpus")
+            if not mname or not isinstance(mcpus, int) or isinstance(mcpus, bool) or mcpus < 1:
+                continue
+            available_desc.append((mcpus, mname))
+            if mcpus >= want:
+                candidates.append((mcpus, int(m.get("memory_in_bytes") or 0), int(m.get("storage_in_bytes") or 0), mname))
+        if candidates:
+            candidates.sort()
+            best_c, _, _, best_name = candidates[0]
+            exact = best_c == want
+            note = "" if exact else f"No exact {want}-core SKU available; selected closest higher SKU '{best_name}' ({best_c} cores)."
+            return {"machine": best_name, "cpus": best_c, "exact": exact, "source": "api", "note": note}
+        if available_desc:
+            available_desc.sort()
+            listed = ", ".join(f"{n} ({c}c)" for c, n in available_desc)
+            raise CloudDiveError(
+                f"No GitHub Codespaces machine available with >= {want} CPUs for '{repo}'. "
+                f"Available machines: {listed}."
+            )
+
+    res = resolve_github_machine_static(want)
+    if last_reason:
+        res["fallbackReason"] = last_reason
+        prefix = f"GitHub machines API unavailable ({last_reason}); fell back to static mapping ({res['machine']})."
+        res["note"] = f"{prefix} {res['note']}".strip()
+    return res
+
+
+def _github_update_devcontainer_resolution(cfg, *, branch, resolution):
+    """Fetch, losslessly merge containerEnv.CLOUDDIVE_RESOLUTION, and commit .devcontainer/devcontainer.json if changed."""
+    clean_res = validate_resolution(resolution, label="--resolution")
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    token = str(cfg.get("GITHUB_TOKEN") or "").strip()
+    if "/" not in repo:
+        raise CloudDiveError("CLOUDDIVE_REPO must be '<owner>/<repo>' for GitHub backend.")
+    owner, name = repo.split("/", 1)
+    owner_q = urllib.parse.quote(owner, safe="")
+    repo_q = urllib.parse.quote(name, safe="")
+    ref_q = urllib.parse.quote(branch or DEFAULT_BRANCH, safe="")
+    content_path = f"/repos/{owner_q}/{repo_q}/contents/.devcontainer/devcontainer.json"
+    st, data = github_api(cfg, "GET", f"{content_path}?ref={ref_q}")
+    if st != 200 or not isinstance(data, dict) or not data.get("content") or not data.get("sha"):
+        raise CloudDiveError(
+            f"Cannot update .devcontainer/devcontainer.json in '{repo}' (branch '{branch}', HTTP {st}). "
+            "Ensure the file exists before passing --resolution."
+        )
+    try:
+        raw_text = base64.b64decode(str(data["content"]).encode("ascii")).decode("utf-8")
+    except Exception as err:
+        raise CloudDiveError(f"Failed to decode .devcontainer/devcontainer.json from GitHub: {err}")
+    updated_text, changed = merge_devcontainer_resolution(raw_text, clean_res)
+    if not changed:
+        return {"updated": False, "file": ".devcontainer/devcontainer.json"}
+    put_payload = {
+        "message": f"chore: set CloudDive resolution to {clean_res}",
+        "content": base64.b64encode(updated_text.encode("utf-8")).decode("ascii"),
+        "sha": data["sha"],
+        "branch": branch or DEFAULT_BRANCH,
+    }
+    pst, pdata = github_api(cfg, "PUT", content_path, put_payload)
+    if pst not in (200, 201):
+        raise CloudDiveError(
+            f"Failed to commit .devcontainer/devcontainer.json in '{repo}': HTTP {pst} "
+            f"{_sanitize_secret_text(pdata, token)}"
+        )
+    return {"updated": True, "file": ".devcontainer/devcontainer.json"}
 
 
 def render_github_devcontainer_json(
@@ -4189,6 +4929,7 @@ def render_github_devcontainer_json(
     image=None,
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
+    resolution=None,
     env=None,
     repo_root=None,
 ):
@@ -4196,6 +4937,7 @@ def render_github_devcontainer_json(
     clean_image = _validate_single_line(eff_image, "image")
     clean_port = _validate_single_line(port, "port")
     clean_tag = _validate_single_line(state_tag, "state_tag")
+    clean_res = validate_resolution(resolution, allow_empty=True, label="--resolution")
     try:
         port_int = int(clean_port)
     except ValueError:
@@ -4208,6 +4950,8 @@ def render_github_devcontainer_json(
         data = json.loads(json.dumps(_FALLBACK_DEVCONTAINER_JSON))
 
     data["image"] = clean_image
+    # Keep template hostRequirements.cpus (floor=2) untouched; Codespaces SKU is chosen at POST /codespaces
+    # via --machine / --cpus so raising CPUs once never blocks downgrading back to basicLinux32gb.
     data["forwardPorts"] = [port_int]
     ports_attrs = data.get("portsAttributes") if isinstance(data.get("portsAttributes"), dict) else {}
     port_attr = (
@@ -4224,6 +4968,8 @@ def render_github_devcontainer_json(
     cenv["CLOUDDIVE_BACKEND"] = "github"
     cenv["CLOUDDIVE_PORT"] = clean_port
     cenv["CLOUDDIVE_STATE_TAG"] = clean_tag
+    if clean_res and clean_res != DEFAULT_RESOLUTION:
+        cenv["CLOUDDIVE_RESOLUTION"] = clean_res
     data["containerEnv"] = cenv
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
@@ -4249,18 +4995,15 @@ def _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=None, env=None):
     return f"{scheme}://{host}/{repo_slug}.git"
 
 
-def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_created=False, env=None):
-    """Push .cnb.yml to a private CNB repo using a temporary 0700 GIT_ASKPASS script.
-
-    Never passes CNB_TOKEN in CLI arguments, remote URLs, git config, or logs.
-    Returns True if .cnb.yml was written & pushed, or False if it already existed remotely.
-    """
+@contextmanager
+def _cnb_git_session(*, cnb_token, env=None, prefix="clouddive-cnb-bootstrap-"):
+    """Provide an isolated temporary 0700 workspace & GIT_ASKPASS runner (never exposes token in argv/URL/logs)."""
     env = os.environ if env is None else env
     git_bin = shutil.which("git", path=env.get("PATH"))
     if not git_bin:
-        raise CloudDiveError("`git` CLI is required on PATH to push .cnb.yml to your private CNB repository.")
+        raise CloudDiveError("`git` CLI is required on PATH to read/push .cnb.yml in your private CNB repository.")
 
-    tmp_root = Path(tempfile.mkdtemp(prefix="clouddive-cnb-bootstrap-"))
+    tmp_root = Path(tempfile.mkdtemp(prefix=prefix))
     askpass_path = tmp_root / "askpass.sh"
     try:
         try:
@@ -4303,6 +5046,98 @@ def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_cre
                 raise CloudDiveError(f"git {git_args[0]} failed (rc={proc.returncode}): {detail}")
             return proc
 
+        yield tmp_root, run_git
+    finally:
+        try:
+            askpass_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def _cnb_update_bootstrap_file(*, cfg, repo_slug, branch, cpus=None, resolution=None, env=None):
+    """Losslessly patch .cnb.yml in an existing private CNB repo if cpus/resolution differs.
+
+    Reuses the temporary 0700 GIT_ASKPASS flow and never pushes when values are already identical.
+    """
+    want_cpus = validate_cpus(cpus, label="--cpus") if cpus is not None else None
+    want_res = validate_resolution(resolution, label="--resolution") if resolution is not None else None
+    if want_cpus is None and want_res is None:
+        return {"updated": False, "changes": [], "file": ".cnb.yml"}
+
+    cnb_token = str(cfg.get("CNB_TOKEN") or "").strip()
+    api_endpoint = str(cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
+    encoded_repo = _encode_slug_path(repo_slug)
+    ref_q = urllib.parse.quote(branch or DEFAULT_BRANCH, safe="")
+    repo_info = None
+
+    # Fast read-only precheck via contents API when content is returned (avoids unnecessary git clone/push).
+    try:
+        fst, fdata = cnb_api(cfg, "GET", f"/{encoded_repo}/-/git/contents/.cnb.yml?ref={ref_q}")
+        if fst == 200 and isinstance(fdata, dict) and fdata.get("content"):
+            raw_content = str(fdata["content"])
+            enc = str(fdata.get("encoding") or "base64").strip().lower()
+            if enc == "base64":
+                pre_text = base64.b64decode(raw_content.encode("ascii")).decode("utf-8")
+            else:
+                pre_text = raw_content
+            _, pre_changes = patch_cnb_yaml_spec(pre_text, cpus=want_cpus, resolution=want_res)
+            if not pre_changes:
+                return {"updated": False, "changes": [], "file": ".cnb.yml"}
+    except CloudDiveError:
+        raise
+    except Exception:
+        pass
+
+    try:
+        rst, rdata = cnb_api(cfg, "GET", f"/{encoded_repo}")
+        if rst == 200 and isinstance(rdata, dict):
+            repo_info = rdata
+    except Exception:
+        pass
+
+    remote_url = _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=repo_info, env=env)
+    with _cnb_git_session(cnb_token=cnb_token, env=env, prefix="clouddive-cnb-spec-") as (tmp_root, run_git):
+        work_dir = tmp_root / "repo"
+        target_branch = branch or DEFAULT_BRANCH
+        run_git(["clone", "--depth", "1", "--branch", target_branch, "--single-branch", remote_url, str(work_dir)])
+        cnb_path = work_dir / ".cnb.yml"
+        if not cnb_path.is_file():
+            raise CloudDiveError(
+                f"Cannot update .cnb.yml in '{repo_slug}' (branch '{target_branch}'): file not found."
+            )
+        cur_text = cnb_path.read_text("utf-8")
+        new_text, changes = patch_cnb_yaml_spec(cur_text, cpus=want_cpus, resolution=want_res)
+        if not changes or new_text == cur_text:
+            return {"updated": False, "changes": [], "file": ".cnb.yml"}
+        cnb_path.write_text(new_text, encoding="utf-8")
+        run_git(["add", ".cnb.yml"], cwd=work_dir)
+        parts = []
+        if "cpus" in changes:
+            parts.append(f"cpus={want_cpus}")
+        if "resolution" in changes:
+            parts.append(f"resolution={want_res}")
+        run_git(
+            [
+                "-c", "commit.gpgsign=false",
+                "-c", "core.autocrlf=false",
+                "-c", "user.name=CloudDive",
+                "-c", "user.email=clouddive@noreply.local",
+                "commit", "-m", f"chore: update CloudDive spec ({', '.join(parts)})",
+            ],
+            cwd=work_dir,
+        )
+        run_git(["push", "origin", f"HEAD:{target_branch}"], cwd=work_dir)
+        return {"updated": True, "changes": changes, "file": ".cnb.yml"}
+
+
+def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_created=False, env=None):
+    """Push .cnb.yml to a private CNB repo using a temporary 0700 GIT_ASKPASS script.
+
+    Never passes CNB_TOKEN in CLI arguments, remote URLs, git config, or logs.
+    Returns True if .cnb.yml was written & pushed, or False if it already existed remotely.
+    """
+    with _cnb_git_session(cnb_token=cnb_token, env=env, prefix="clouddive-cnb-bootstrap-") as (tmp_root, run_git):
         ls_proc = None
         attempts = 2 if repo_created else 1
         for attempt in range(attempts):
@@ -4357,12 +5192,6 @@ def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_cre
         run_git(["remote", "add", "origin", remote_url], cwd=work_dir)
         run_git(["push", "-u", "origin", branch], cwd=work_dir)
         return True
-    finally:
-        try:
-            askpass_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def _is_valid_owner_slug(raw):
@@ -4735,6 +5564,8 @@ def provision_cnb_private_repo(
     is_shared_secrets=False,
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
+    cpus=None,
+    resolution=None,
     profile_name="",
     avoid_collision=False,
     local_used_repos=None,
@@ -4879,6 +5710,8 @@ def provision_cnb_private_repo(
             secrets_file_url=eff_secrets_file_url,
             port=port,
             state_tag=state_tag,
+            cpus=cpus,
+            resolution=resolution,
             env=env,
         )
         remote_url = _cnb_git_remote_url(api_endpoint, actual_slug, repo_info=repo_info, env=env)
@@ -4914,6 +5747,7 @@ def provision_github_private_repo(
     image,
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
+    resolution=None,
     profile_name="",
     avoid_collision=False,
     local_used_repos=None,
@@ -5034,7 +5868,13 @@ def provision_github_private_repo(
     if fst == 200:
         bootstrap_file_written = False
     elif fst == 404:
-        devcontainer_text = render_github_devcontainer_json(image=image, port=port, state_tag=state_tag, env=env)
+        devcontainer_text = render_github_devcontainer_json(
+            image=image,
+            port=port,
+            state_tag=state_tag,
+            resolution=resolution,
+            env=env,
+        )
         put_payload = {
             "message": "chore: bootstrap CloudDive .devcontainer/devcontainer.json",
             "content": base64.b64encode(devcontainer_text.encode("utf-8")).decode("ascii"),
@@ -5784,6 +6624,18 @@ def op_profile_status(cfg, *, include_all=False):
         "projectHome": str(meta.get("project_home", meta["home_dir"])),
         "profiles": list_profiles(env, project_override=proj),
     }
+    try:
+        eff_backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND)
+        eff_spec = resolve_effective_spec(cfg, backend=eff_backend)
+        out["cpus"] = eff_spec["effectiveCpus"]
+        out["cpusSource"] = eff_spec["cpusSource"]
+        out["resolution"] = eff_spec["effectiveResolution"]
+        out["resolutionSource"] = eff_spec["resolutionSource"]
+        if eff_backend == "github" and (eff_spec["machineSource"] != "default" or eff_spec["cpus"] is None):
+            out["machine"] = eff_spec["machine"]
+            out["machineSource"] = eff_spec["machineSource"]
+    except CloudDiveError:
+        pass
     if include_all:
         out["allProjects"] = True
         out["projects"] = list_projects(env)
@@ -5902,6 +6754,8 @@ def op_profile_init(
     github_token=None,
     machine=None,
     location=None,
+    cpus=None,
+    resolution=None,
     api_token=None,
     archive_key=None,
     generate_keys=False,
@@ -6136,6 +6990,31 @@ def op_profile_init(
     eff_port = str(port or existing_profile_cfg.get("CLOUDDIVE_PORT") or DEFAULT_PORT).strip()
     eff_tag = (state_tag or existing_profile_cfg.get("CLOUDDIVE_STATE_TAG") or DEFAULT_STATE_TAG).strip()
     eff_branch = (branch or existing_profile_cfg.get("CLOUDDIVE_DEFAULT_BRANCH") or DEFAULT_BRANCH).strip()
+    explicit_cpus = validate_cpus(cpus, label="--cpus") if (cpus is not None and str(cpus).strip() != "") else None
+    explicit_resolution = (
+        validate_resolution(resolution, label="--resolution")
+        if (resolution is not None and str(resolution).strip() != "")
+        else ""
+    )
+    eff_cpus_raw = (
+        str(explicit_cpus)
+        if explicit_cpus is not None
+        else (
+            str(env.get("CLOUDDIVE_CPUS") or "").strip()
+            or str(existing_profile_cfg.get("CLOUDDIVE_CPUS") or "").strip()
+            or str(project_cfg.get("CLOUDDIVE_CPUS") or "").strip()
+            or str(root_cfg.get("CLOUDDIVE_CPUS") or "").strip()
+        )
+    )
+    eff_prov_cpus = validate_cpus(eff_cpus_raw, allow_empty=True, label="CLOUDDIVE_CPUS")
+    eff_res_raw = (
+        explicit_resolution
+        or str(env.get("CLOUDDIVE_RESOLUTION") or "").strip()
+        or str(existing_profile_cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
+        or str(project_cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
+        or str(root_cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
+    )
+    eff_prov_res = validate_resolution(eff_res_raw, allow_empty=True, label="CLOUDDIVE_RESOLUTION")
     eff_machine = (
         machine
         or existing_profile_cfg.get("CLOUDDIVE_GITHUB_MACHINE")
@@ -6143,6 +7022,8 @@ def op_profile_init(
         or (root_cfg.get("CLOUDDIVE_GITHUB_MACHINE") if final_backend == "github" else "")
         or None
     )
+    if explicit_cpus is not None and not machine and eff_machine == DEFAULT_GITHUB_MACHINE:
+        eff_machine = None
     eff_location = (
         location
         if location is not None
@@ -6227,6 +7108,8 @@ def op_profile_init(
                 is_shared_secrets=use_cnb_shared_secrets,
                 port=eff_port,
                 state_tag=eff_tag,
+                cpus=eff_prov_cpus,
+                resolution=eff_prov_res or None,
                 profile_name=identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -6245,6 +7128,7 @@ def op_profile_init(
                 image=resolved_image,
                 port=eff_port,
                 state_tag=eff_tag,
+                resolution=eff_prov_res or None,
                 profile_name=identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -6378,6 +7262,8 @@ def op_profile_init(
         github_token=eff_github_token or None,
         machine=eff_machine,
         location=eff_location,
+        cpus=explicit_cpus,
+        resolution=explicit_resolution or None,
         api_token=init_api_token,
         archive_key=init_archive_key,
         generate_keys=need_fresh_keys,
@@ -6530,8 +7416,14 @@ def op_profile_delete(cfg, name):
     }
 
 
-def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr=False):
+def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None, resolution=None, log_stderr=False):
     meta = cfg.get("_profile_meta") or {}
+    clean_cpus = validate_cpus(cpus, label="--cpus") if (cpus is not None and str(cpus).strip() != "") else None
+    clean_resolution = (
+        validate_resolution(resolution, label="--resolution")
+        if (resolution is not None and str(resolution).strip() != "")
+        else None
+    )
     auto_provisioned = False
     provision_summary = None
     if (
@@ -6559,6 +7451,8 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
             branch=branch,
             machine=machine,
             location=location,
+            cpus=clean_cpus,
+            resolution=clean_resolution,
             create_repo=True,
             generate_keys=True,
             interactive=False,
@@ -6657,11 +7551,15 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, log_stderr
             raise CloudDiveError(msg, exit_code=1, details=details)
 
     require_config(cfg)
+    skip_sync = bool(auto_provisioned and provision_summary and provision_summary.get("bootstrapFileWritten"))
     res = get_backend(cfg).up(
         branch=branch,
         wait=wait,
         machine=machine,
         location=location,
+        cpus=clean_cpus,
+        resolution=clean_resolution,
+        skip_bootstrap_sync=skip_sync,
         log_stderr=log_stderr,
     )
     if isinstance(res, dict):
@@ -6677,6 +7575,14 @@ def op_status(cfg):
     res = get_backend(cfg).status()
     if isinstance(res, dict):
         res.update(_profile_summary_fields(cfg))
+        try:
+            eff_spec = resolve_effective_spec(cfg)
+            res["cpus"] = eff_spec["effectiveCpus"]
+            res["resolution"] = eff_spec["effectiveResolution"]
+            if eff_spec["backend"] == "github" and (eff_spec["machineSource"] != "default" or eff_spec["cpus"] is None):
+                res["machine"] = eff_spec["machine"]
+        except CloudDiveError:
+            pass
     return res
 
 
@@ -8025,6 +8931,8 @@ def cmd_init(cfg, args):
             github_token=args.github_token,
             machine=args.machine,
             location=args.location,
+            cpus=getattr(args, "cpus", None),
+            resolution=getattr(args, "resolution", None),
             api_token=args.api_token,
             archive_key=args.archive_key,
             generate_keys=args.generate_keys,
@@ -8060,6 +8968,8 @@ def cmd_init(cfg, args):
         github_token=args.github_token,
         machine=args.machine,
         location=args.location,
+        cpus=getattr(args, "cpus", None),
+        resolution=getattr(args, "resolution", None),
         api_token=args.api_token,
         archive_key=args.archive_key,
         generate_keys=args.generate_keys,
@@ -8097,6 +9007,12 @@ def cmd_init(cfg, args):
             print(f"  Secrets Mode: {out['secretsMode']}")
         if out.get("machine"):
             print(f"  Machine:      {out['machine']}")
+        if out.get("cpus") is not None:
+            print(f"  CPUs:         {out['cpus']}")
+        if out.get("cpusHint"):
+            print(f"  CPU Note:     {out['cpusHint']}")
+        if out.get("resolution"):
+            print(f"  Resolution:   {out['resolution']}")
         print(f"  Config file:  {out['configFile']}")
         print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
         if out.get("backend") == "github" and out.get("secretsSynced"):
@@ -8139,6 +9055,15 @@ def cmd_doctor(cfg, args):
             f"CloudDive Doctor | Status: {out['status'].upper()} | Backend: {out['backend']} "
             f"| Mode: {out['botMode']} | Identity: {out['identity']} | Repo: {out['repo'] or '(not configured)'}"
         )
+        if out.get("cpus") is not None or out.get("resolution") or out.get("machine"):
+            spec_parts = []
+            if out.get("cpus") is not None:
+                spec_parts.append(f"cpus={out['cpus']} ({out.get('cpusSource', 'default')})")
+            if out.get("machine"):
+                spec_parts.append(f"machine={out['machine']} ({out.get('machineSource', 'default')})")
+            if out.get("resolution"):
+                spec_parts.append(f"resolution={out['resolution']} ({out.get('resolutionSource', 'default')})")
+            print(f"  Spec: {' | '.join(spec_parts)}")
         icons = {"pass": "✓ PASS", "warn": "! WARN", "fail": "✗ FAIL", "info": "i INFO", "skip": "- SKIP"}
         for c in out["checks"]:
             tag = icons.get(c["status"], c["status"].upper())
@@ -8164,6 +9089,8 @@ def cmd_up(cfg, args):
         wait=args.wait,
         machine=getattr(args, "machine", None),
         location=getattr(args, "location", None),
+        cpus=getattr(args, "cpus", None),
+        resolution=getattr(args, "resolution", None),
         log_stderr=not args.json,
     )
     if args.json:
@@ -8189,6 +9116,10 @@ def cmd_up(cfg, args):
         print(f"  SN:         {out['sn']}")
         if out.get("machine"):
             print(f"  Machine:    {out['machine']}")
+        if out.get("configUpdated"):
+            print(f"  Config:     updated ({', '.join(out.get('configChanges') or [])})")
+        if out.get("restartRequired"):
+            print(f"  Restart:    {out.get('restartHint', '已更新配置，请运行 down 后再 up 生效。')}")
         print(f"  Gateway:    {out['baseUrl']}")
         if out["viewerUrl"]:
             print(f"  Live View:  {out['viewerUrl']}")
@@ -8221,9 +9152,11 @@ def cmd_status(cfg, args):
         )
         for e in result["workspaces"]:
             gs = e.get("gatewayStatus", {})
+            res_txt = f" res={gs['resolution']}" if gs.get("resolution") else ""
+            cpu_txt = f" cpus={gs['cpus']}" if gs.get("cpus") is not None else ""
             print(
                 f"  - sn={e['sn']} host={e['baseUrl']} ready={gs.get('ready')} "
-                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')} "
+                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{res_txt}{cpu_txt} "
                 f"idleMs={gs.get('idleMs')} idleTimeoutMs={gs.get('idleTimeoutMs')} "
                 f"restoreFailed={gs.get('restoreFailed')}"
             )
@@ -8847,6 +9780,15 @@ def cmd_profile_status(cfg, args):
         print(f"Active Target:   backend={out['backend']} repo={out['repo']}")
     else:
         print("Active Target:   (not initialized)")
+    if out.get("cpus") is not None or out.get("resolution") or out.get("machine"):
+        sp = []
+        if out.get("cpus") is not None:
+            sp.append(f"cpus={out['cpus']} ({out.get('cpusSource', 'default')})")
+        if out.get("machine"):
+            sp.append(f"machine={out['machine']} ({out.get('machineSource', 'default')})")
+        if out.get("resolution"):
+            sp.append(f"resolution={out['resolution']} ({out.get('resolutionSource', 'default')})")
+        print(f"Active Spec:     {' '.join(sp)}")
     if include_all and out.get("projects") is not None:
         print(f"\nAll projects under {out['homeDir']}:")
         for proj in out["projects"]:
@@ -8964,6 +9906,12 @@ def _print_profile_init_result(out):
         print("  CNB Token:    reused from parent/default profile (~/.config/clouddive/secrets.env)")
     if out.get("reusedGithubToken"):
         print("  GitHub Token: reused from parent/default profile (~/.config/clouddive/secrets.env)")
+    if out.get("cpus") is not None:
+        print(f"  CPUs:         {out['cpus']}")
+    if out.get("cpusHint"):
+        print(f"  CPU Note:     {out['cpusHint']}")
+    if out.get("resolution"):
+        print(f"  Resolution:   {out['resolution']}")
     print(f"  Config file:  {out['configFile']}")
     print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
     if out.get("backend") == "github" and out.get("secretsSynced"):
@@ -9017,6 +9965,8 @@ def cmd_profile_init(cfg, args):
         github_token=args.github_token,
         machine=args.machine,
         location=args.location,
+        cpus=getattr(args, "cpus", None),
+        resolution=getattr(args, "resolution", None),
         api_token=args.api_token,
         archive_key=args.archive_key,
         generate_keys=args.generate_keys,
@@ -9109,6 +10059,8 @@ def build_parser():
     p_init.add_argument("--github-token", default=None, help="GitHub PAT with codespace & repo scopes (optional if gh CLI is logged in)")
     p_init.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
     p_init.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
+    p_init.add_argument("--cpus", default=None, help="Default CPU core count (positive integer, e.g. 2, 4, 8, 16; persisted as CLOUDDIVE_CPUS)")
+    p_init.add_argument("--resolution", default=None, help="Default desktop resolution: default (1280x800), auto, or even WxH (640..3840 x 480..2160; persisted as CLOUDDIVE_RESOLUTION)")
     p_init.add_argument("--api-token", default=None)
     p_init.add_argument("--archive-key", default=None)
     p_init.add_argument("--generate-keys", action="store_true", help="Generate random API token and archive encryption key")
@@ -9205,6 +10157,8 @@ def build_parser():
     p_pr_in.add_argument("--github-token", default=None, help="Optional GitHub token (auto-reuses project/default profile's GITHUB_TOKEN if omitted)")
     p_pr_in.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
     p_pr_in.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
+    p_pr_in.add_argument("--cpus", default=None, help="Default CPU core count for this profile (positive integer, e.g. 2, 4, 8, 16)")
+    p_pr_in.add_argument("--resolution", default=None, help="Default desktop resolution for this profile: default (1280x800), auto, or even WxH (640..3840 x 480..2160)")
     p_pr_in.add_argument("--api-token", default=None)
     p_pr_in.add_argument("--archive-key", default=None)
     p_pr_in.add_argument("--generate-keys", action="store_true", help="Generate dedicated random API token and archive encryption key")
@@ -9223,8 +10177,10 @@ def build_parser():
     add_profile_args(p_up)
     p_up.add_argument("--branch", default=None)
     p_up.add_argument("--wait", type=int, default=300)
-    p_up.add_argument("--machine", default=None, help="Override GitHub Codespaces machine SKU (default: basicLinux32gb)")
+    p_up.add_argument("--machine", default=None, help="Override GitHub Codespaces machine SKU (default: basicLinux32gb; takes precedence over --cpus)")
     p_up.add_argument("--location", default=None, help="Override GitHub Codespaces location (e.g. SoutheastAsia, WestUs2)")
+    p_up.add_argument("--cpus", default=None, help="Override CPU core count (positive integer; CNB patches .cnb.yml runner.cpus, GitHub matches closest SKU >= cpus)")
+    p_up.add_argument("--resolution", default=None, help="Override desktop resolution (default/1280x800, auto, or even WxH; patches bootstrap config, takes effect on restart)")
     p_up.add_argument("--json", action="store_true")
     p_up.set_defaults(func=cmd_up)
 
@@ -9288,7 +10244,7 @@ def build_parser():
     p_br.add_argument("--json", action="store_true", help="Output JSON (browser commands always emit JSON)")
     p_br.set_defaults(func=cmd_browser)
 
-    p_dt = sub.add_parser("desktop", help="Drive full 1280x800 Linux X11 desktop GUI across any app")
+    p_dt = sub.add_parser("desktop", help="Drive full Linux X11 desktop GUI across any app (default 1280x800)")
     add_profile_args(p_dt)
     p_dt.add_argument(
         "action",

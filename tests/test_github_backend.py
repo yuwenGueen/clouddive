@@ -1529,6 +1529,228 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
             gh_srv.shutdown()
             gh_srv.server_close()
 
+    def test_github_cpus_machine_matching_precedence_devcontainer_merge_and_restart_hint(self):
+        # 1. merge_devcontainer_resolution preserves custom fields, skips no-ops, rejects invalid JSON
+        raw_dc = json.dumps({
+            "name": "Custom",
+            "image": "ghcr.io/example/desk:latest",
+            "customizations": {"vscode": {"extensions": ["ms-python.python"]}},
+            "containerEnv": {"FOO": "bar"},
+        }, indent=2) + "\n"
+        same, ch0 = self.cli.merge_devcontainer_resolution(raw_dc, "default")
+        self.assertFalse(ch0)
+        self.assertEqual(same, raw_dc)
+        upd, ch1 = self.cli.merge_devcontainer_resolution(raw_dc, "1920x1200")
+        self.assertTrue(ch1)
+        parsed = json.loads(upd)
+        self.assertEqual(parsed["customizations"], {"vscode": {"extensions": ["ms-python.python"]}})
+        self.assertEqual(parsed["containerEnv"], {"FOO": "bar", "CLOUDDIVE_RESOLUTION": "1920x1200"})
+        same2, ch2 = self.cli.merge_devcontainer_resolution(upd, "1920x1200")
+        self.assertFalse(ch2)
+        self.assertEqual(same2, upd)
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.merge_devcontainer_resolution("{ // jsonc comment\n}", "1920x1200")
+        dc_def = json.loads(self.cli.render_github_devcontainer_json(resolution="default"))
+        self.assertEqual(dc_def["hostRequirements"]["cpus"], 2)
+        self.assertNotIn("CLOUDDIVE_RESOLUTION", dc_def["containerEnv"])
+        dc_hi = json.loads(self.cli.render_github_devcontainer_json(resolution="1920x1200"))
+        self.assertEqual(dc_hi["hostRequirements"]["cpus"], 2)
+        self.assertEqual(dc_hi["containerEnv"]["CLOUDDIVE_RESOLUTION"], "1920x1200")
+
+        # 2. Static fallback mapping
+        self.assertEqual(self.cli.resolve_github_machine_static(2)["machine"], "basicLinux32gb")
+        self.assertEqual(self.cli.resolve_github_machine_static(4)["machine"], "standardLinux32gb")
+        self.assertEqual(self.cli.resolve_github_machine_static(6)["machine"], "premiumLinux")
+        self.assertEqual(self.cli.resolve_github_machine_static(16)["machine"], "largePremiumLinux")
+        hi_static = self.cli.resolve_github_machine_static(32)
+        self.assertEqual(hi_static["machine"], "largePremiumLinux")
+        self.assertFalse(hi_static["exact"])
+
+        # 3. Dynamic /codespaces/machines API + fallback + --machine priority + devcontainer update + no force restart
+        class MockGw(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                if self.path == "/health":
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": True})
+                elif self.path == "/status":
+                    self._send(200, {"ok": True, "ready": True, "resolution": "1280x800"})
+                else:
+                    self._send(404, {})
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/viewer-ticket":
+                    self._send(200, {"ok": True, "viewerPath": "/viewer/index.html?ticket=tg1"})
+                else:
+                    self._send(404, {})
+
+        gw_srv, gw_base = start_mock_server(MockGw)
+        state = {
+            "machines_status": 200,
+            "machines": [
+                {"name": "basicLinux32gb", "cpus": 2, "memory_in_bytes": 8},
+                {"name": "customEightCore", "cpus": 8, "memory_in_bytes": 32},
+                {"name": "standardLinux32gb", "cpus": 4, "memory_in_bytes": 16},
+            ],
+            "codespaces": [],
+            "create_payloads": [],
+            "put_calls": [],
+            "delete_calls": 0,
+            "stop_calls": 0,
+            "devcontainer_sha": "sha-dc-1",
+            "devcontainer_text": raw_dc,
+        }
+
+        class MockGh(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p == "/repos/alice/desk/codespaces/machines":
+                    if state["machines_status"] != 200:
+                        self._send(state["machines_status"], {"message": "forbidden"})
+                    else:
+                        self._send(200, {"machines": state["machines"]})
+                elif p == "/repos/alice/desk/codespaces":
+                    self._send(200, {"codespaces": list(state["codespaces"])})
+                elif p == "/repos/alice/desk/contents/.devcontainer/devcontainer.json":
+                    self._send(200, {
+                        "sha": state["devcontainer_sha"],
+                        "content": base64.b64encode(state["devcontainer_text"].encode("utf-8")).decode("ascii"),
+                    })
+                else:
+                    self._send(404, {"path": p})
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                state["put_calls"].append(body)
+                state["devcontainer_text"] = base64.b64decode(body["content"]).decode("utf-8")
+                state["devcontainer_sha"] = f"sha-dc-{len(state['put_calls']) + 1}"
+                self._send(200, {"content": {"sha": state["devcontainer_sha"]}})
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.path == "/repos/alice/desk/codespaces":
+                    state["create_payloads"].append(body)
+                    cs = {
+                        "name": f"cs-{len(state['create_payloads'])}",
+                        "state": "Available",
+                        "location": body.get("location", "SoutheastAsia"),
+                        "machine": {"name": body.get("machine", "basicLinux32gb")},
+                        "git_status": {"ref": "main"},
+                        "web_url": "https://cs.github.dev",
+                    }
+                    state["codespaces"].append(cs)
+                    self._send(201, cs)
+                elif self.path.endswith("/stop"):
+                    state["stop_calls"] += 1
+                    self._send(200, {})
+                else:
+                    self._send(404, {})
+            def do_DELETE(self):
+                state["delete_calls"] += 1
+                self._send(204, {})
+
+        gh_srv, gh_base = start_mock_server(MockGh)
+        try:
+            env = {
+                "CLOUDDIVE_CONFIG_DIR": str(self.cfg_dir),
+                "CLOUDDIVE_DISABLE_GH_CLI": "1",
+                "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
+                "CLOUDDIVE_GITHUB_API_ENDPOINT": gh_base,
+                "CLOUDDIVE_GITHUB_PORT_URL_TEMPLATE": gw_base,
+            }
+            # Simulate legacy config.env with auto-written basicLinux32gb
+            self.cfg_dir.mkdir(parents=True, exist_ok=True)
+            (self.cfg_dir / "config.env").write_text(
+                "CLOUDDIVE_BACKEND=github\nCLOUDDIVE_REPO=alice/desk\nCLOUDDIVE_GITHUB_MACHINE=basicLinux32gb\n",
+                encoding="utf-8",
+            )
+            (self.cfg_dir / "secrets.env").write_text(
+                "GITHUB_TOKEN=ghp_spec_mock\nCLOUDDIVE_API_TOKEN=api_gh_spec_1234567890\n",
+                encoding="utf-8",
+            )
+            os.chmod(self.cfg_dir / "secrets.env", 0o600)
+            cfg = self.cli.load_config(env=env)
+
+            # Dynamic API picks closest >= 6 -> customEightCore (8c)
+            pick6 = self.cli.resolve_github_machine_for_cpus(cfg, 6)
+            self.assertEqual((pick6["machine"], pick6["source"], pick6["exact"]), ("customEightCore", "api", False))
+            # API returns machines all < 64 -> raises CloudDiveError listing available
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.resolve_github_machine_for_cpus(cfg, 64)
+            # API 403 -> static fallback
+            state["machines_status"] = 403
+            pick8_fb = self.cli.resolve_github_machine_for_cpus(cfg, 8)
+            self.assertEqual((pick8_fb["machine"], pick8_fb["source"]), ("premiumLinux", "static"))
+            state["machines_status"] = 200
+
+            # CLI --cpus 8 beats legacy basicLinux32gb in config.env; creates customEightCore
+            u1 = self.cli.op_up(cfg, wait=10, cpus=8)
+            self.assertEqual(state["create_payloads"][0]["machine"], "customEightCore")
+            self.assertEqual(u1["machine"], "customEightCore")
+            self.assertFalse(u1["restartRequired"])
+            self.assertEqual(len(state["put_calls"]), 0)
+
+            # CLI --machine beats --cpus at same tier; running instance differs -> restartRequired=True, NO delete/stop
+            u2 = self.cli.op_up(cfg, wait=10, cpus=8, machine="basicLinux32gb", resolution="1920x1200")
+            self.assertFalse(u2["startedNew"])
+            self.assertEqual(u2["machine"], "customEightCore")
+            self.assertTrue(u2["configUpdated"])
+            self.assertTrue(u2["restartRequired"])
+            self.assertIn("basicLinux32gb", u2["restartHint"])
+            self.assertEqual(len(state["put_calls"]), 1)
+            self.assertEqual(state["put_calls"][0]["sha"], "sha-dc-1")
+            self.assertEqual(state["delete_calls"], 0)
+            self.assertEqual(state["stop_calls"], 0)
+
+            # Same resolution again -> no extra PUT
+            u3 = self.cli.op_up(cfg, wait=10, resolution="1920x1200")
+            self.assertEqual(len(state["put_calls"]), 1)
+            self.assertFalse(u3["configUpdated"])
+            self.assertTrue(u3["restartRequired"])  # gateway status still reports 1280x800
+
+            # Fresh init --backend github --cpus 4 omits legacy CLOUDDIVE_GITHUB_MACHINE=basicLinux32gb
+            home_new = Path(self.tmp.name) / "gh-init-cpus4"
+            p_init = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "init", "--backend", "github",
+                    "--repo", "alice/desk2", "--github-token", "ghp_x",
+                    "--cpus", "4", "--resolution", "auto", "--generate-keys", "--non-interactive", "--json",
+                ],
+                env={**env, "CLOUDDIVE_CONFIG_DIR": str(home_new)},
+                capture_output=True, text=True, check=True,
+            )
+            o_init = json.loads(p_init.stdout)
+            self.assertEqual(o_init["cpus"], 4)
+            self.assertEqual(o_init["resolution"], "auto")
+            self.assertNotIn("machine", o_init)
+            cfg_txt = (home_new / "config.env").read_text("utf-8")
+            self.assertIn("CLOUDDIVE_CPUS=4", cfg_txt)
+            self.assertIn("CLOUDDIVE_RESOLUTION=auto", cfg_txt)
+            self.assertNotIn("CLOUDDIVE_GITHUB_MACHINE=", cfg_txt)
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+            gh_srv.shutdown()
+            gh_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
