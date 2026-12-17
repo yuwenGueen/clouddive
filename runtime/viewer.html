@@ -65,7 +65,7 @@
     font-size: 14px; line-height: 1.4; display: flex; align-items: center; gap: 8px;
     animation: cdFadeIn 180ms ease-out;
   }
-  .skydive-callout.top { top: 14px; }
+  .skydive-callout.top { top: var(--cd-callout-top, 60px); }
   .skydive-callout.bottom { bottom: 48px; }
   .skydive-callout.anchor { transform: translate(-50%, -115%); }
   .skydive-callout.tone-success { border-color: rgba(16, 185, 129, 0.65); }
@@ -512,6 +512,7 @@ import { createVoiceSession } from "./live-audio.mjs";
 import {
   DEFAULT_DESK_W,
   DEFAULT_DESK_H,
+  computeTopCalloutTop,
   computeViewportLayout,
   mapClientToDesktop,
   mapTouchDragToDesktopScroll,
@@ -1099,6 +1100,19 @@ function positionHandoffBar() {
   positionToast();
 }
 
+function positionTopCallouts() {
+  if (!overlayCallouts) return;
+  const safe = readSafeAreaInsets();
+  const hudHidden = !hudEl || hudEl.style.display === "none";
+  const hudRect = hudHidden ? null : hudEl.getBoundingClientRect();
+  const topPx = computeTopCalloutTop({
+    layout: currentLayout,
+    hudRect,
+    safeTop: safe.top,
+  });
+  overlayCallouts.style.setProperty("--cd-callout-top", `${topPx}px`);
+}
+
 function applyViewportTransform() {
   const safe = readSafeAreaInsets();
   const { vw, vh } = getViewportSize();
@@ -1121,6 +1135,7 @@ function applyViewportTransform() {
   panX = currentLayout.panX;
   panY = currentLayout.panY;
   desktopBox.style.transform = currentLayout.cssTransform;
+  positionTopCallouts();
   positionHandoffBar();
 }
 
@@ -1237,6 +1252,7 @@ function updateHud() {
   metricsEl.textContent = activeCodec === "novnc"
     ? "noVNC"
     : `${codecLabel} ${requestedQuality.toUpperCase()} · ${currentFps} fps · ${rttLabel}`;
+  positionTopCallouts();
 }
 
 // ---------------------------------------------------------------------------
@@ -2711,6 +2727,10 @@ voiceTextForm.addEventListener("submit", (e) => {
 });
 
 // Initial bootstrap
+if (hudEl && typeof ResizeObserver === "function") {
+  const hudResizeObserver = new ResizeObserver(() => positionTopCallouts());
+  hudResizeObserver.observe(hudEl);
+}
 applyViewportTransform();
 updateHud();
 void fetchLiveProviders();

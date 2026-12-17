@@ -211,7 +211,26 @@ function broadcastViewerEvent(eventName, payload) {
   }
 }
 
+const AUTO_TAKEOVER_CLEAR_IDS = Object.freeze(["ai-cursor", "ai-target-box"]);
+
+function clearAutoTakeoverOverlays() {
+  let removed = false;
+  for (const id of AUTO_TAKEOVER_CLEAR_IDS) {
+    const existing = overlays.get(id);
+    if (existing && autoOverlays.has(existing)) {
+      overlays.delete(id);
+      removed = true;
+    }
+  }
+  if (removed) {
+    const items = currentOverlays();
+    broadcastViewerEvent("overlay_sync", { items });
+  }
+  return removed;
+}
+
 controlHub.on("control", (payload) => broadcastViewerEvent("control", payload));
+controlHub.on("takeover", () => clearAutoTakeoverOverlays());
 controlHub.on("lifecycle", (payload) => broadcastViewerEvent("lifecycle", payload));
 
 function currentOverlays() {

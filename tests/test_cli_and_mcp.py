@@ -3828,6 +3828,9 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                     ["browser", "fill", "hello", "--ref", "8", "--submit", "--intent", "填写搜索词"],
                     {"action": "fill", "value": "hello", "ref": 8, "submit": True, "intent": "填写搜索词"},
                 ),
+                (["browser", "snapshot", "--json"], {"action": "snapshot"}),
+                (["browser", "--json", "tabs"], {"action": "tabs"}),
+                (["browser", "json", "--payload", '{"action":"url"}', "--json"], {"action": "url"}),
             ]:
                 args = parser.parse_args(argv)
                 with io.StringIO() as buf, unittest.mock.patch("sys.stdout", buf):
@@ -3835,6 +3838,23 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 self.assertEqual(captured[-1], expected)
         finally:
             self.cli.op_browser = orig_op_browser
+
+        dt_captured = []
+        orig_op_desktop = self.cli.op_desktop
+        self.cli.op_desktop = lambda cfg, payload, out_path=None: (dt_captured.append(dict(payload)), {"exitCode": 0, "result": {"ok": True}})[1]
+        try:
+            for argv, expected in [
+                (["desktop", "windows", "--json"], {"action": "windows"}),
+                (["desktop", "--json", "screenshot"], {"action": "screenshot"}),
+            ]:
+                args = parser.parse_args(argv)
+                with io.StringIO() as buf, unittest.mock.patch("sys.stdout", buf):
+                    self.cli.cmd_desktop({}, args)
+                    parsed = json.loads(buf.getvalue())
+                self.assertEqual(dt_captured[-1], expected)
+                self.assertEqual(parsed["exitCode"], 0)
+        finally:
+            self.cli.op_desktop = orig_op_desktop
 
     def test_mcp_browser_schema_and_dispatch_include_intent(self):
         tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
@@ -4339,6 +4359,119 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertEqual(o_doc_ovr["image"]["source"], "env")
         self.assertFalse(o_doc_ovr["image"]["isForkDerived"])
         self.assertFalse(any(c["id"] == "image" for c in o_doc_ovr["checks"]))
+
+    def test_cnb_up_waits_for_health_runtime_and_does_not_fabricate_on_timeout(self):
+        state = {"health_seq": [], "health_calls": 0, "status_runtime": True}
+
+        class MockRuntimeHealthHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/workspace/list":
+                    self._send(200, {"list": [{
+                        "sn": "cnb-rt-1",
+                        "slug": "demo-org/rt-desk",
+                        "status": "running",
+                        "business_id": "biz-rt",
+                        "branch": "main",
+                        "pipeline_id": "p1",
+                    }]})
+                    return
+                if "/-/workspace/detail/" in path_only:
+                    self._send(200, {"webide": "https://webide.mock/rt"})
+                    return
+                if path_only == "/health":
+                    idx = state["health_calls"]
+                    state["health_calls"] += 1
+                    seq = state["health_seq"]
+                    body = seq[idx] if idx < len(seq) else seq[-1]
+                    self._send(200, body)
+                    return
+                if path_only == "/status":
+                    state["status_seen"] = True
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": state["status_runtime"]})
+                    return
+                self._send(404, {"error": path_only})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/viewer-ticket":
+                    self._send(200, {"ok": True, "viewerPath": "/viewer/index.html?ticket=v1.9.sig"})
+                    return
+                self._send(404, {})
+
+        srv, mock_base = self._start_mock_gateway(MockRuntimeHealthHandler)
+        try:
+            home_dir = Path(self.tmp.name) / "clouddive-home-rt-race"
+            home_dir.mkdir(parents=True, exist_ok=True)
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/rt-desk\nCLOUDDIVE_API_ENDPOINT={mock_base}\nCLOUDDIVE_BASE_URL={mock_base}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                "CNB_TOKEN=tok_rt_secret_123456\nCLOUDDIVE_API_TOKEN=api_rt_secret_1234567890\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+            env = self._isolated_home_env(home_dir)
+
+            # 1. Transient runtime=False flips to True on second poll -> returned health.runtime is True
+            state["health_seq"] = [
+                {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": False},
+                {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": True},
+            ]
+            state["health_calls"] = 0
+            cfg = self.cli.load_config(env=env)
+            with unittest.mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
+                res_ok = self.cli.op_up(cfg, wait=5)
+            self.assertTrue(res_ok["health"]["runtime"])
+            self.assertTrue(res_ok["status"]["runtime"])
+            self.assertGreaterEqual(state["health_calls"], 2)
+
+            # 2. Persistent runtime=False past grace timeout -> returned truthfully as False (never fabricated)
+            state["health_seq"] = [
+                {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": False},
+            ]
+            state["health_calls"] = 0
+            state["status_runtime"] = True
+            with unittest.mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
+                res_false = self.cli.op_up(cfg, wait=5)
+            self.assertIs(res_false["health"]["runtime"], False)
+            self.assertIs(res_false["status"]["runtime"], True)
+            self.assertGreaterEqual(state["health_calls"], 2)
+
+            # 3. Runtime becomes ready only after grace window expires (during /status) -> post-status /health refresh catches it
+            state["health_calls"] = 0
+            state["status_seen"] = False
+            orig_get = MockRuntimeHealthHandler.do_GET
+
+            def _flip_after_status(handler):
+                if handler.path.split("?", 1)[0] == "/health" and state["status_seen"]:
+                    state["health_calls"] += 1
+                    handler._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "runtime": True})
+                    return
+                return orig_get(handler)
+
+            with unittest.mock.patch.object(MockRuntimeHealthHandler, "do_GET", _flip_after_status), \
+                 unittest.mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
+                res_refresh = self.cli.op_up(cfg, wait=5)
+            self.assertIs(res_refresh["health"]["runtime"], True)
+            self.assertIs(res_refresh["status"]["runtime"], True)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

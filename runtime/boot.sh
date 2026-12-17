@@ -96,7 +96,7 @@ fi
 
 # Link standard ~/.config app directories to persisted /workspace/.clouddive/config
 mkdir -p "$HOME/.config"
-for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad; do
+for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad gtk-3.0; do
   mkdir -p "${WORKSPACE_DIR}/.clouddive/config/${app}"
   if [ ! -L "$HOME/.config/${app}" ]; then
     rm -rf "$HOME/.config/${app}"

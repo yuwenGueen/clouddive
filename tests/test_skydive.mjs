@@ -34,6 +34,7 @@ import {
 import {
   DEFAULT_DESK_H,
   DEFAULT_DESK_W,
+  computeTopCalloutTop,
   computeViewportLayout,
   mapClientToDesktop,
   mapDesktopToClient,
@@ -840,6 +841,79 @@ try {
   });
   resetAutoReply();
 
+  //      - takeover (both POST /control and Direct Takeover POST /viewer/control) removes stale automatic
+  //        ai-cursor and ai-target-box and broadcasts overlay_sync, while preserving handoff-callout,
+  //        tone: "warning" callouts, and manually created overlays.
+  for (const controlPath of ["/control", "/viewer/control"]) {
+    await clearOverlays();
+    nextBrowserRpcReply = () => ({
+      exitCode: 0,
+      result: { ok: true, action: "click" },
+      _overlay: { x: 420, y: 310, box: { x: 380, y: 290, width: 80, height: 40 } },
+    });
+    await postBrowser({ action: "click", ref: 7, intent: "Clicking target" });
+    await fetch(`http://127.0.0.1:${gwPort}/overlay`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        items: [
+          { id: "handoff-callout", type: "callout", tone: "warning", position: "top", text: "Please complete 2FA", ttlMs: 0 },
+          { id: "custom-warn", type: "callout", tone: "warning", position: "top", text: "Keep warning", ttlMs: 0 },
+          { id: "manual-guide-box", type: "box", x: 10, y: 10, width: 60, height: 30, ttlMs: 0 },
+        ],
+      }),
+    });
+    ov = await getOverlays();
+    assert.ok(ov.items.some((it) => it.id === "ai-cursor"), `Precondition missing auto ai-cursor (${controlPath})`);
+    assert.ok(ov.items.some((it) => it.id === "ai-target-box"), `Precondition missing auto ai-target-box (${controlPath})`);
+
+    const sseBefore = sseEvents.length;
+    const takeRes = await fetch(`http://127.0.0.1:${gwPort}${controlPath}`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ control: "user" }),
+    });
+    assert.equal(takeRes.status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+
+    ov = await getOverlays();
+    assert.equal(ov.items.some((it) => it.id === "ai-cursor"), false, `Auto ai-cursor must clear on ${controlPath} user`);
+    assert.equal(ov.items.some((it) => it.id === "ai-target-box"), false, `Auto ai-target-box must clear on ${controlPath} user`);
+    assert.ok(ov.items.some((it) => it.id === "handoff-callout"), `handoff-callout must survive ${controlPath} user`);
+    assert.ok(ov.items.some((it) => it.id === "custom-warn"), `warning callout must survive ${controlPath} user`);
+    assert.ok(ov.items.some((it) => it.id === "manual-guide-box"), `manual overlay must survive ${controlPath} user`);
+    const syncAfter = sseEvents.slice(sseBefore).filter((e) => e.event === "overlay_sync");
+    assert.ok(syncAfter.length >= 1, `Expected overlay_sync broadcast after ${controlPath} user`);
+    const lastItems = syncAfter[syncAfter.length - 1].data.items;
+    assert.equal(lastItems.some((it) => it.id === "ai-cursor" || it.id === "ai-target-box"), false);
+
+    // Manually posted ai-cursor / ai-target-box must NOT be treated as auto and remain on takeover
+    await fetch(`http://127.0.0.1:${gwPort}/control`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ control: "agent" }),
+    });
+  }
+  await clearOverlays();
+  await fetch(`http://127.0.0.1:${gwPort}/overlay`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ id: "ai-cursor", type: "cursor", x: 50, y: 50, ttlMs: 0 }),
+  });
+  await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ control: "user" }),
+  });
+  assert.ok((await getOverlays()).items.some((it) => it.id === "ai-cursor"), "Manual ai-cursor must not be auto-cleared");
+  await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ control: "agent" }),
+  });
+  await clearOverlays();
+  resetAutoReply();
+
   // 4. Switch to human control -> POST /desktop MUST immediately return HTTP 409 handoff!
   await fetch(`http://127.0.0.1:${gwPort}/control`, {
     method: "POST",
@@ -1020,6 +1094,32 @@ try {
   assert.equal(viewerHtml.includes('overlayCallouts.innerHTML = ""'), false, "viewer.html must not wipe overlayCallouts on every sync");
   assert.ok(viewerHtml.includes("cursorItem.clickSeq"), "viewer.html must deduplicate click ripples with clickSeq");
   assert.ok(viewerHtml.includes(".skydive-callout.tone-warning") && viewerHtml.includes("z-index: 2"), "warning callout must stack above normal callouts");
+  assert.ok(viewerHtml.includes("var(--cd-callout-top, 60px)"), "top callout CSS must default below #hud via --cd-callout-top");
+  assert.ok(viewerHtml.includes("function positionTopCallouts()"), "viewer.html must dynamically compute top callout clearance below #hud");
+  assert.ok(viewerHtml.includes("ResizeObserver"), "viewer.html should observe #hud resize for top callout avoidance");
+
+  // (g) Pure top-callout HUD avoidance math across desktop/laptop/wrapped/mobile/embed viewports
+  const l2560 = computeViewportLayout({ vw: 2560, vh: 1236 });
+  const top2560Exp = computeTopCalloutTop({ layout: l2560, hudRect: { left: 1409, right: 2550, top: 8, bottom: 47, width: 1141, height: 39 } });
+  assert.ok(l2560.rect.top + top2560Exp * l2560.scale >= 47 + 10, `2560x1236 expanded HUD overlap: desktop top=${top2560Exp}`);
+  const top2560Col = computeTopCalloutTop({ layout: l2560, hudRect: { left: 2330, right: 2550, top: 8, bottom: 47, width: 220, height: 39 } });
+  assert.equal(top2560Col, 14, "2560x1236 collapsed HUD on far right should stay at default 14px");
+
+  const l1440 = computeViewportLayout({ vw: 1440, vh: 900 });
+  const top1440Exp = computeTopCalloutTop({ layout: l1440, hudRect: { left: 289, right: 1430, top: 8, bottom: 47, width: 1141, height: 39 } });
+  assert.ok(l1440.rect.top + top1440Exp * l1440.scale >= 47 + 10);
+
+  const l1280 = computeViewportLayout({ vw: 1280, vh: 800 });
+  const top1280Wrap = computeTopCalloutTop({ layout: l1280, hudRect: { left: 80, right: 1270, top: 8, bottom: 84, width: 1190, height: 76 } });
+  assert.ok(l1280.rect.top + top1280Wrap * l1280.scale >= 84 + 10, "wrapped 2-line HUD must push callout below 84px");
+
+  const lPhone = computeViewportLayout({ vw: 390, vh: 844, safeInsets: { top: 47 } });
+  const topPhone = computeTopCalloutTop({ layout: lPhone, hudRect: { left: 200, right: 380, top: 55, bottom: 90, width: 180, height: 35 }, safeTop: 47 });
+  assert.equal(topPhone, 14, "letterboxed portrait phone has plenty of top black bar so callout stays at 14px");
+
+  assert.equal(computeTopCalloutTop({ layout: l1280, hudRect: null }), 14, "hidden/embed HUD keeps default 14px");
+  const topTiny = computeTopCalloutTop({ layout: computeViewportLayout({ vw: 1280, vh: 80 }), hudRect: { left: 0, right: 1280, top: 0, bottom: 75, width: 1280, height: 75 } });
+  assert.ok(topTiny <= DEFAULT_DESK_H - 120, `top callout must stay clamped inside desktop frame: ${topTiny}`);
 
   sseAbort.abort();
   await pumpSse;

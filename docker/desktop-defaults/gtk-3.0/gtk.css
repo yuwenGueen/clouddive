@@ -1,0 +1,5 @@
+/* Give GTK3 VTE (xfce4-terminal) breathing room so top-row CJK glyphs do not clip against the menubar. */
+VteTerminal,
+vte-terminal {
+  padding: 4px 6px;
+}

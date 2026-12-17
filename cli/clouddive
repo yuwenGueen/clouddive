@@ -1517,6 +1517,27 @@ def github_codespace_base_url(cfg, cs):
     return template.format(name=name, port=cfg["CLOUDDIVE_PORT"]).rstrip("/")
 
 
+def _health_services_ready(hdata):
+    """Return True when /health reports chrome, viewer, and runtime (when included) are ready."""
+    if not isinstance(hdata, dict):
+        return False
+    runtime_ok = bool(hdata.get("runtime")) if "runtime" in hdata else True
+    return bool(hdata.get("chrome") and hdata.get("viewer") and runtime_ok)
+
+
+def _refresh_health_if_incomplete(base_url, health):
+    """Re-fetch /health once if an earlier snapshot had an unready service; never fabricate fields."""
+    if _health_services_ready(health):
+        return health
+    try:
+        hst, hdata = http_json("GET", f"{base_url}/health", timeout=5)
+        if hst == 200 and isinstance(hdata, dict) and hdata.get("ok"):
+            return hdata
+    except Exception:
+        pass
+    return health
+
+
 class CnbBackend:
     name = "cnb"
 
@@ -1596,14 +1617,25 @@ class CnbBackend:
 
         health = None
         last_err = ""
+        is_local_gw = "127.0.0.1" in base_url or "localhost" in base_url
+        poll_interval = 0.05 if is_local_gw else 2.0
+        runtime_grace_deadline = None
         while time.monotonic() < deadline:
             try:
                 hst, hdata = http_json("GET", f"{base_url}/health", timeout=8)
                 if hst == 200 and isinstance(hdata, dict) and hdata.get("ok") and hdata.get("ready"):
                     health = hdata
-                    if hdata.get("chrome") and hdata.get("viewer"):
+                    if _health_services_ready(hdata):
                         break
-                    if time.monotonic() + 15 > deadline:
+                    now = time.monotonic()
+                    if hdata.get("chrome") and hdata.get("viewer"):
+                        if runtime_grace_deadline is None:
+                            runtime_grace_deadline = min(deadline, now + (0.4 if is_local_gw else 15.0))
+                        if now >= runtime_grace_deadline:
+                            break
+                        time.sleep(0.05 if is_local_gw else 0.5)
+                        continue
+                    if now + 15 > deadline:
                         break
                 else:
                     last_err = f"HTTP {hst}"
@@ -1619,7 +1651,7 @@ class CnbBackend:
                         for stg in (pinfo.get("stages") or []):
                             if stg.get("name") == "boot-clouddive" and stg.get("status") in ("error", "failed"):
                                 raise CloudDiveError(f"Workspace {sn} boot-clouddive stage failed. Log: {build_log_url}")
-            time.sleep(2)
+            time.sleep(poll_interval)
 
         if not health:
             raise CloudDiveError(f"Timed out waiting for {base_url}/health ({last_err}).")
@@ -1644,6 +1676,8 @@ class CnbBackend:
 
         sst, status_data = gateway_api(cfg, active, "GET", "/status", timeout=20)
         tst, ticket_data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+        if not _health_services_ready(health):
+            health = _refresh_health_if_incomplete(base_url, health)
 
         viewer_url = ""
         if tst == 200 and ticket_data.get("viewerPath"):
@@ -1971,14 +2005,24 @@ class GitHubBackend:
         health = None
         last_err = ""
         retried_port = False
+        is_local_gw = "127.0.0.1" in base_url or "localhost" in base_url
+        runtime_grace_deadline = None
         while time.monotonic() < deadline:
             try:
                 hst, hdata = http_json("GET", f"{base_url}/health", timeout=8)
                 if hst == 200 and isinstance(hdata, dict) and hdata.get("ok") and hdata.get("ready"):
                     health = hdata
-                    if hdata.get("chrome") and hdata.get("viewer"):
+                    if _health_services_ready(hdata):
                         break
-                    if time.monotonic() + 15 > deadline:
+                    now = time.monotonic()
+                    if hdata.get("chrome") and hdata.get("viewer"):
+                        if runtime_grace_deadline is None:
+                            runtime_grace_deadline = min(deadline, now + (0.4 if is_local_gw else 15.0))
+                        if now >= runtime_grace_deadline:
+                            break
+                        time.sleep(0.05 if is_local_gw else 0.5)
+                        continue
+                    if now + 15 > deadline:
                         break
                 else:
                     last_err = f"HTTP {hst}"
@@ -2014,6 +2058,8 @@ class GitHubBackend:
 
         sst, status_data = gateway_api(cfg, active, "GET", "/status", timeout=20)
         tst, ticket_data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+        if not _health_services_ready(health):
+            health = _refresh_health_if_incomplete(base_url, health)
 
         viewer_url = ""
         if tst == 200 and ticket_data.get("viewerPath"):
@@ -8560,6 +8606,7 @@ def build_parser():
     p_br.add_argument("--full-page", action="store_true")
     p_br.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
     p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
+    p_br.add_argument("--json", action="store_true", help="Output JSON (browser commands always emit JSON)")
     p_br.set_defaults(func=cmd_browser)
 
     p_dt = sub.add_parser("desktop", help="Drive full 1280x800 Linux X11 desktop GUI across any app")
@@ -8586,6 +8633,7 @@ def build_parser():
     p_dt.add_argument("--submit", action="store_true", help="Press Return after typing")
     p_dt.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
     p_dt.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
+    p_dt.add_argument("--json", action="store_true", help="Output JSON (desktop commands always emit JSON)")
     p_dt.set_defaults(func=cmd_desktop)
 
     p_ov = sub.add_parser("overlay", help="Draw or clear live Skydive annotations on the cloud desktop stream")

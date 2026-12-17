@@ -187,3 +187,56 @@ export function mapWheelToDesktopScroll(deltaX, deltaY, { rotated = false } = {}
     dy: clamp(deltaY),
   };
 }
+
+/**
+ * Compute desktop-coordinate `top` offset (px inside #overlayCallouts) for centered top callouts
+ * (`.skydive-callout.top`, including warning/handoff banners) so they avoid overlapping the fixed
+ * `#hud` bar (expanded, wrapped, or collapsed) and top safe-area inset across viewports, letterbox
+ * offsets, and zoom levels, while staying inside the desktop frame.
+ */
+export function computeTopCalloutTop({
+  layout,
+  hudRect = null,
+  safeTop = 0,
+  defaultTop = 14,
+  gapPx = 10,
+  maxCalloutWidth = 720,
+  maxCalloutWidthRatio = 0.86,
+} = {}) {
+  const deskW = Math.max(1, Number(layout?.deskW) || DEFAULT_DESK_W);
+  const deskH = Math.max(1, Number(layout?.deskH) || DEFAULT_DESK_H);
+  const scale = Number(layout?.scale) || 0;
+  const rectTop = Number(layout?.rect?.top) || 0;
+  const baseTop = Math.max(0, Number(defaultTop) || 0);
+  const gap = Math.max(0, Number(gapPx) || 0);
+  const insetTop = Math.max(0, Number(safeTop) || 0);
+  const maxTop = Math.max(baseTop, Math.round(deskH - 120));
+
+  if (!layout || scale <= 0) {
+    return Math.round(Math.min(maxTop, Math.max(baseTop, 60)));
+  }
+  if (layout.rotated) {
+    // In 90deg CW landscape fill, the desktop top edge sits along the right viewport edge and the
+    // callout is centered vertically along the long phone axis, clear of the top-right HUD.
+    return Math.round(Math.min(maxTop, baseTop));
+  }
+
+  let minViewportTop = insetTop > 0 ? insetTop + gap : 0;
+  const hudW = Number(hudRect?.width) || 0;
+  const hudH = Number(hudRect?.height) || 0;
+  if (hudRect && hudW > 0 && hudH > 0) {
+    const hudLeft = Number(hudRect.left) || 0;
+    const hudRight = Number(hudRect.right ?? hudLeft + hudW);
+    const hudBottom = Number(hudRect.bottom ?? (Number(hudRect.top) || 0) + hudH);
+    const calloutDesktopW = Math.min(deskW * maxCalloutWidthRatio, maxCalloutWidth);
+    const halfScreenW = (calloutDesktopW * scale) / 2;
+    const calloutLeft = layout.cx - halfScreenW;
+    const calloutRight = layout.cx + halfScreenW;
+    if (calloutRight + gap > hudLeft && calloutLeft - gap < hudRight) {
+      minViewportTop = Math.max(minViewportTop, hudBottom + gap);
+    }
+  }
+
+  const neededDesktopTop = minViewportTop > 0 ? Math.ceil((minViewportTop - rectTop) / scale) : baseTop;
+  return Math.round(Math.max(baseTop, Math.min(maxTop, neededDesktopTop)));
+}
