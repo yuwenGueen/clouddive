@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -597,6 +598,8 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
         wf_text = wf.read_text("utf-8")
         self.assertIn("ghcr.io", wf_text)
         self.assertIn("GITHUB_REPOSITORY_OWNER", wf_text)
+        self.assertIn("GITHUB_REPOSITORY", wf_text)
+        self.assertIn("REPO_NAME_LOWER", wf_text)
         self.assertIn("workflow_dispatch", wf_text)
         self.assertIn("packages: write", wf_text)
         # Must not hardcode any personal owner inside GHCR workflow
@@ -816,19 +819,37 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
             self.assertEqual(gh_state["create_calls"][1]["endpoint"], "/orgs/my-cool-org/repos")
             self.assertIs(gh_state["create_calls"][1]["body"]["private"], True)
 
-            # 3. HARD SECURITY RED LINE: refuse public / non-private repo without writing devcontainer, secrets, or local profile
+            # 3. HARD SECURITY RED LINE: explicit --repo refuses public / non-private repo without writing devcontainer, secrets, or local profile
             before_puts = len(gh_state["put_calls"])
             for bad_bot in ("pub", "nullpriv"):
                 p_bad = subprocess.run(
-                    [sys.executable, str(CLI_PATH), "profile", "init", bad_bot, "--create-repo"],
+                    [
+                        sys.executable, str(CLI_PATH), "profile", "init", bad_bot,
+                        "--repo", f"alicedev/clouddive-{bad_bot}", "--create-repo",
+                    ],
                     env=base_env,
                     capture_output=True,
                     text=True,
                 )
                 self.assertNotEqual(p_bad.returncode, 0, f"{bad_bot} must be rejected")
                 self.assertIn("SECURITY REFUSAL", p_bad.stderr)
+                self.assertIn("--create-repo", p_bad.stderr)
                 self.assertFalse((home_dir / "profiles" / bad_bot).exists())
             self.assertEqual(len(gh_state["put_calls"]), before_puts)
+
+            # 3b. Auto-derived name colliding with existing public repo skips to -2 without writing to the public repo
+            p_pub_avoid = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "pub", "--create-repo", "--json"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_pub_avoid = json.loads(p_pub_avoid.stdout)
+            self.assertEqual(o_pub_avoid["requestedRepo"], "alicedev/clouddive-pub")
+            self.assertEqual(o_pub_avoid["repo"], "alicedev/clouddive-pub-2")
+            self.assertTrue(o_pub_avoid["renamedDueToCollision"])
+            self.assertNotIn("alicedev/clouddive-pub:.devcontainer/devcontainer.json", gh_state["files"])
 
             # 4. Idempotency: existing private repo + existing .devcontainer/devcontainer.json not overwritten
             before_creates = len(gh_state["create_calls"])
@@ -1298,6 +1319,212 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
             self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", tok_ns["fix"])
             self.assertNotIn("gho_no_codespace_secret_222", p_doc_noscope.stdout + p_doc_noscope.stderr)
             self.assertNotIn(api_secret, p_doc_noscope.stdout + p_doc_noscope.stderr)
+        finally:
+            gh_srv.shutdown()
+            gh_srv.server_close()
+
+    def test_github_init_create_repo_collision_race_and_fork_origin_devcontainer(self):
+        fork_repo = Path(self.tmp.name) / "gh-fork-checkout"
+        fork_cli = fork_repo / "cli" / "clouddive"
+        fork_cli.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CLI_PATH, fork_cli)
+        subprocess.run(["git", "init", str(fork_repo)], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(fork_repo), "remote", "add", "origin", "git@github.com:AliceDev/CloudDive.git"],
+            check=True,
+            capture_output=True,
+        )
+
+        gh_state = {
+            "repos": {
+                "alicedev/clouddive-ops-bot": {
+                    "full_name": "AliceDev/clouddive-ops-bot",
+                    "private": False,
+                    "visibility": "public",
+                    "default_branch": "main",
+                },
+            },
+            "files": {},
+            "create_calls": [],
+        }
+
+        class MockGhInitHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer ghp_init_fork_secret":
+                    self._send(401, {"message": "Bad credentials"})
+                    return
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/user":
+                    self._send(200, {"login": "AliceDev"})
+                    return
+                if path_only.startswith("/repos/") and "/contents/" in path_only:
+                    repo_part, fpath = path_only[len("/repos/"):].split("/contents/", 1)
+                    if f"{repo_part.lower()}:{fpath}" in gh_state["files"]:
+                        self._send(200, {"name": Path(fpath).name, "type": "file"})
+                    else:
+                        self._send(404, {"message": "Not Found"})
+                    return
+                if path_only.startswith("/repos/"):
+                    slug = path_only[len("/repos/"):].lower()
+                    if slug in gh_state["repos"]:
+                        self._send(200, gh_state["repos"][slug])
+                    else:
+                        self._send(404, {"message": "Not Found"})
+                    return
+                self._send(404, {"message": f"Unhandled {self.path}"})
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer ghp_init_fork_secret":
+                    self._send(401, {"message": "Bad credentials"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path == "/user/repos":
+                    rname = body["name"]
+                    slug = f"alicedev/{rname}".lower()
+                    gh_state["create_calls"].append(rname)
+                    if slug == "alicedev/clouddive-ops-bot-2":
+                        self._send(422, {"message": "Repository creation failed", "errors": [{"message": "name already exists"}]})
+                        return
+                    rec = {"full_name": f"AliceDev/{rname}", "private": True, "default_branch": "main"}
+                    gh_state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": f"Unhandled {self.path}"})
+
+            def do_PUT(self):
+                if self.headers.get("Authorization") != "Bearer ghp_init_fork_secret":
+                    self._send(401, {"message": "Bad credentials"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.startswith("/repos/") and "/contents/" in self.path:
+                    repo_part, fpath = self.path[len("/repos/"):].split("/contents/", 1)
+                    gh_state["files"][f"{repo_part.lower()}:{fpath}"] = base64.b64decode(body["content"]).decode("utf-8")
+                    self._send(201, {"content": {"path": fpath}})
+                    return
+                self._send(404, {"message": f"Unhandled {self.path}"})
+
+        gh_srv, gh_base = start_mock_server(MockGhInitHandler)
+        try:
+            home_dir = Path(self.tmp.name) / "gh-home-init-fork"
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("CLOUDDIVE_") and k not in ("CNB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
+            }
+            env["CLOUDDIVE_HOME"] = str(home_dir)
+            env["CLOUDDIVE_GITHUB_API_ENDPOINT"] = gh_base
+            env["CLOUDDIVE_DISABLE_GIT_CREDENTIAL"] = "1"
+            env["CLOUDDIVE_DISABLE_GH_CLI"] = "1"
+
+            # 1. init --create-repo derives owner from GET /user, skips public repo & 422 race -> -3, writes fork GHCR image
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(fork_cli), "init",
+                    "--backend", "github",
+                    "--name", "Ops Bot",
+                    "--create-repo", "--auto-create",
+                    "--github-token", "ghp_init_fork_secret",
+                    "--generate-keys", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o1 = json.loads(p1.stdout)
+            self.assertEqual(o1["repo"], "AliceDev/clouddive-ops-bot-3")
+            self.assertEqual(o1["requestedRepo"], "AliceDev/clouddive-ops-bot")
+            self.assertTrue(o1["renamedDueToCollision"])
+            self.assertTrue(o1["repoCreated"])
+            self.assertTrue(o1["bootstrapFileWritten"])
+            self.assertEqual(o1["botMode"], "isolated")
+            self.assertTrue(o1["autoCreateRepo"])
+            self.assertEqual(o1["image"], "ghcr.io/alicedev/clouddive:latest")
+            self.assertTrue(o1["isForkImage"])
+            self.assertIn("--image", o1["imageHint"])
+            self.assertIn("Actions", o1["imageHint"])
+            self.assertIn("Build & Publish CloudDive Image (GHCR)", o1["imageHint"])
+            self.assertIn("nextStep", o1)
+            dc = json.loads(gh_state["files"]["alicedev/clouddive-ops-bot-3:.devcontainer/devcontainer.json"])
+            self.assertEqual(dc["image"], "ghcr.io/alicedev/clouddive:latest")
+            self.assertNotIn("alicedev/clouddive-ops-bot:.devcontainer/devcontainer.json", gh_state["files"])
+            self.assertNotIn("ghp_init_fork_secret", p1.stdout + p1.stderr)
+
+            # 2. Re-running init --create-repo on the bound default workspace is idempotent
+            calls_before = len(gh_state["create_calls"])
+            o2 = json.loads(
+                subprocess.run(
+                    [sys.executable, str(fork_cli), "init", "--backend", "github", "--create-repo", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertEqual(o2["repo"], "AliceDev/clouddive-ops-bot-3")
+            self.assertFalse(o2["repoCreated"])
+            self.assertFalse(o2["renamedDueToCollision"])
+            self.assertEqual(len(gh_state["create_calls"]), calls_before)
+
+            # 3. doctor reports non-blocking fork image info check
+            o_doc = json.loads(
+                subprocess.run(
+                    [sys.executable, str(fork_cli), "doctor", "--skip-network", "--json"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            self.assertTrue(o_doc["ok"])
+            self.assertEqual(o_doc["image"]["image"], "ghcr.io/alicedev/clouddive:latest")
+            self.assertTrue(o_doc["image"]["isForkDerived"])
+            self.assertEqual(next(c for c in o_doc["checks"] if c["id"] == "image")["status"], "info")
+
+            # 4. Explicit --repo on public repo triggers SECURITY REFUSAL
+            home_pub = Path(self.tmp.name) / "gh-home-init-pub"
+            env_pub = {**env, "CLOUDDIVE_HOME": str(home_pub)}
+            p_pub = subprocess.run(
+                [
+                    sys.executable, str(fork_cli), "init",
+                    "--backend", "github",
+                    "--repo", "AliceDev/clouddive-ops-bot",
+                    "--github-token", "ghp_init_fork_secret",
+                    "--create-repo",
+                ],
+                env=env_pub,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_pub.returncode, 0)
+            self.assertIn("SECURITY REFUSAL", p_pub.stderr)
+            self.assertIn("--create-repo", p_pub.stderr)
+            self.assertFalse((home_pub / "config.env").exists())
+
+            # 5. Missing GITHUB_TOKEN with init --backend github --create-repo gives actionable gh & PAT commands
+            home_notok = Path(self.tmp.name) / "gh-home-init-notok"
+            p_notok = subprocess.run(
+                [sys.executable, str(fork_cli), "init", "--backend", "github", "--create-repo"],
+                env={**env, "CLOUDDIVE_HOME": str(home_notok)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_notok.returncode, 0)
+            self.assertIn("gh auth login -s codespace,repo", p_notok.stderr)
+            self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", p_notok.stderr)
         finally:
             gh_srv.shutdown()
             gh_srv.server_close()

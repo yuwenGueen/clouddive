@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import stat
 import subprocess
@@ -667,7 +668,9 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         env.update(extra)
         return env
 
-    def test_profile_mode_switch_lossless_and_default_shared(self):
+    def test_profile_mode_switch_lossless_and_default_isolated(self):
+        self.assertEqual(self.cli.DEFAULT_BOT_MODE, "isolated")
+        self.assertFalse(self.cli.DEFAULT_AUTO_CREATE_REPO)
         home_dir = Path(self.tmp.name) / "clouddive-home"
         home_dir.mkdir(parents=True, exist_ok=True)
         cfg_file = home_dir / "config.env"
@@ -689,7 +692,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
 
         env = self._isolated_home_env(home_dir)
 
-        # Default mode is shared when CLOUDDIVE_BOT_MODE is unset
+        # Default mode is isolated (and autoCreateRepo is False) when unset
         p_st = subprocess.run(
             [sys.executable, str(CLI_PATH), "profile", "status", "--json"],
             env=env,
@@ -698,33 +701,16 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             check=True,
         )
         st_out = json.loads(p_st.stdout)
-        self.assertEqual(st_out["botMode"], "shared")
-        self.assertEqual(st_out["persistedBotMode"], "shared")
+        self.assertEqual(st_out["botMode"], "isolated")
+        self.assertEqual(st_out["persistedBotMode"], "isolated")
         self.assertEqual(st_out["modeSource"], "default")
+        self.assertFalse(st_out["autoCreateRepo"])
         self.assertEqual(st_out["profile"], "default")
         self.assertEqual(st_out["repo"], "demo-org/shared-desk")
         self.assertNotIn("dummy_cnb_token_for_test", p_st.stdout)
         self.assertNotIn("api_super_secret_token_9876543210", p_st.stdout)
 
-        # Switch to isolated and verify lossless atomic update of root config.env
-        p_iso = subprocess.run(
-            [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--json"],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        iso_out = json.loads(p_iso.stdout)
-        self.assertTrue(iso_out["ok"])
-        self.assertEqual(iso_out["previousMode"], "shared")
-        self.assertEqual(iso_out["botMode"], "isolated")
-        raw_after_iso = cfg_file.read_text("utf-8")
-        self.assertIn("# User custom comment", raw_after_iso)
-        self.assertIn("CLOUDDIVE_REPO=demo-org/shared-desk", raw_after_iso)
-        self.assertIn("CUSTOM_NOTE=keep_me", raw_after_iso)
-        self.assertIn("CLOUDDIVE_BOT_MODE=isolated", raw_after_iso)
-
-        # Switch back to shared and verify no duplicate CLOUDDIVE_BOT_MODE lines
+        # Switch to shared explicitly and verify lossless atomic update of root config.env
         p_sh = subprocess.run(
             [sys.executable, str(CLI_PATH), "profile", "mode", "shared", "--json"],
             env=env,
@@ -733,15 +719,48 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             check=True,
         )
         sh_out = json.loads(p_sh.stdout)
+        self.assertTrue(sh_out["ok"])
         self.assertEqual(sh_out["previousMode"], "isolated")
         self.assertEqual(sh_out["botMode"], "shared")
         raw_after_sh = cfg_file.read_text("utf-8")
-        self.assertEqual(raw_after_sh.count("CLOUDDIVE_BOT_MODE="), 1)
-        self.assertIn("CLOUDDIVE_BOT_MODE=shared", raw_after_sh)
         self.assertIn("# User custom comment", raw_after_sh)
+        self.assertIn("CLOUDDIVE_REPO=demo-org/shared-desk", raw_after_sh)
         self.assertIn("CUSTOM_NOTE=keep_me", raw_after_sh)
+        self.assertIn("CLOUDDIVE_BOT_MODE=shared", raw_after_sh)
 
-        # Re-running `clouddive init` preserves CLOUDDIVE_BOT_MODE=isolated
+        # Switch back to isolated and verify no duplicate CLOUDDIVE_BOT_MODE lines and lossless comments
+        p_iso = subprocess.run(
+            [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        iso_out = json.loads(p_iso.stdout)
+        self.assertEqual(iso_out["previousMode"], "shared")
+        self.assertEqual(iso_out["botMode"], "isolated")
+        raw_after_iso = cfg_file.read_text("utf-8")
+        self.assertEqual(raw_after_iso.count("CLOUDDIVE_BOT_MODE="), 1)
+        self.assertIn("CLOUDDIVE_BOT_MODE=isolated", raw_after_iso)
+        self.assertIn("# User custom comment", raw_after_iso)
+        self.assertIn("CUSTOM_NOTE=keep_me", raw_after_iso)
+
+        # Re-running `clouddive init` preserves explicit CLOUDDIVE_BOT_MODE=shared and isolated
+        subprocess.run(
+            [sys.executable, str(CLI_PATH), "profile", "mode", "shared", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(CLI_PATH), "init", "--repo", "demo-org/shared-desk", "--non-interactive", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(self.cli.parse_env_file(cfg_file).get("CLOUDDIVE_BOT_MODE"), "shared")
         subprocess.run(
             [sys.executable, str(CLI_PATH), "profile", "mode", "isolated", "--json"],
             env=env,
@@ -903,7 +922,18 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             "CLOUDDIVE_DISABLE_GH_CLI": "1",
         }
 
-        # 1. Shared mode (default): --profile coder and CLOUDDIVE_PROFILE=coder both route to shared default
+        # 0. Default mode is isolated when CLOUDDIVE_BOT_MODE is unset
+        cfg_def_coder = self.cli.load_config(env=base_env, profile_override="coder")
+        self.assertEqual(cfg_def_coder["_profile_meta"]["bot_mode"], "isolated")
+        self.assertEqual(cfg_def_coder["_profile_meta"]["profile"], "coder")
+        self.assertEqual(cfg_def_coder["CLOUDDIVE_REPO"], "demo-org/clouddive-coder")
+        # Env CLOUDDIVE_BOT_MODE=shared explicitly opts back into shared mode
+        cfg_env_sh = self.cli.load_config(env={**base_env, "CLOUDDIVE_BOT_MODE": "shared"}, profile_override="coder")
+        self.assertEqual(cfg_env_sh["_profile_meta"]["bot_mode"], "shared")
+        self.assertEqual(cfg_env_sh["CLOUDDIVE_REPO"], "demo-org/shared-main")
+
+        # 1. Explicit shared mode (persisted in config.env): --profile coder and CLOUDDIVE_PROFILE=coder route to shared default
+        self.cli.op_profile_mode(cfg_def_coder, "shared")
         cfg_sh_flag = self.cli.load_config(env=base_env, profile_override="coder")
         self.assertEqual(cfg_sh_flag["CLOUDDIVE_REPO"], "demo-org/shared-main")
         self.assertEqual(cfg_sh_flag["CLOUDDIVE_API_TOKEN"], "api-default-1111")
@@ -1112,7 +1142,25 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 )
             ) + "\n"
 
-            # 1. `clouddive mcp --profile coder` under shared mode -> shared repo
+            # 0. Default mode is isolated when CLOUDDIVE_BOT_MODE is unset -> isolated coder repo
+            p0 = subprocess.run(
+                [sys.executable, str(CLI_PATH), "mcp", "--profile", "coder"],
+                input=reqs,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            r0 = json.loads(p0.stdout.splitlines()[1])
+            self.assertFalse(r0["result"]["isError"])
+            d0 = json.loads(r0["result"]["content"][0]["text"])
+            self.assertEqual(d0["repo"], "demo-org/coder-mcp")
+            self.assertEqual(d0["botMode"], "isolated")
+            self.assertEqual(d0["profile"], "coder")
+
+            # 1. `clouddive mcp --profile coder` under explicit shared mode -> shared repo
+            self.cli.op_profile_mode(self.cli.load_config(env=env), "shared")
             p1 = subprocess.run(
                 [sys.executable, str(CLI_PATH), "mcp", "--profile", "coder"],
                 input=reqs,
@@ -1390,23 +1438,50 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             self.assertNotEqual(p_norepo.returncode, 0)
             self.assertIn("--repo", p_norepo.stderr)
 
-            # 4. HARD SECURITY RED LINE: refuse Public / public / Secret repos without writing local or remote files
+            # 4. HARD SECURITY RED LINE: explicit --repo refuses Public / public / Secret repos without writing local or remote files
             for bad_bot in ("pubbot", "lowerpub", "secretrepo"):
                 p_bad = subprocess.run(
-                    [sys.executable, str(CLI_PATH), "profile", "init", bad_bot, "--create-repo"],
+                    [
+                        sys.executable, str(CLI_PATH), "profile", "init", bad_bot,
+                        "--repo", f"demo-org/clouddive-{bad_bot}", "--create-repo",
+                    ],
                     env=env,
                     capture_output=True,
                     text=True,
                 )
                 self.assertNotEqual(p_bad.returncode, 0, f"{bad_bot} must be rejected")
                 self.assertIn("SECURITY REFUSAL", p_bad.stderr)
+                self.assertIn("--create-repo", p_bad.stderr)
                 self.assertFalse((home_dir / "profiles" / bad_bot).exists())
                 self.assertFalse((bare_root / f"demo-org/clouddive-{bad_bot}.git").exists())
 
-            # 5. Idempotency: existing Private repo + existing .cnb.yml must NOT be recreated or overwritten
+            # 4b. Auto-derived name colliding with existing Public repo skips to -2 without touching the public repo
+            p_avoid = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "pubbot", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_avoid = json.loads(p_avoid.stdout)
+            self.assertTrue(o_avoid["ok"])
+            self.assertEqual(o_avoid["requestedRepo"], "demo-org/clouddive-pubbot")
+            self.assertEqual(o_avoid["repo"], "demo-org/clouddive-pubbot-2")
+            self.assertTrue(o_avoid["renamedDueToCollision"])
+            self.assertTrue(o_avoid["repoCreated"])
+            self.assertEqual(
+                o_avoid["secretsFileUrl"],
+                "https://cnb.cool/demo-org/root-vault/-/blob/main/clouddive-pubbot-2.yml",
+            )
+            self.assertFalse((bare_root / "demo-org/clouddive-pubbot.git").exists())
+
+            # 5. Idempotency: explicit --repo or already-bound Private repo + existing .cnb.yml must NOT be recreated or overwritten
             before_creates = len(cnb_state["create_calls"])
             p_idem = subprocess.run(
-                [sys.executable, str(CLI_PATH), "profile", "init", "existing", "--create-repo", "--json"],
+                [
+                    sys.executable, str(CLI_PATH), "profile", "init", "existing",
+                    "--repo", "demo-org/clouddive-existing", "--create-repo", "--json",
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -1416,6 +1491,20 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             self.assertTrue(o_idem["ok"])
             self.assertFalse(o_idem["repoCreated"])
             self.assertFalse(o_idem["bootstrapFileWritten"])
+            self.assertFalse(o_idem["renamedDueToCollision"])
+            self.assertEqual(len(cnb_state["create_calls"]), before_creates)
+            # Re-running without --repo on the now-bound profile also stays idempotent (no -2 created)
+            p_idem2 = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "existing", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_idem2 = json.loads(p_idem2.stdout)
+            self.assertEqual(o_idem2["repo"], "demo-org/clouddive-existing")
+            self.assertFalse(o_idem2["repoCreated"])
+            self.assertFalse(o_idem2["renamedDueToCollision"])
             self.assertEqual(len(cnb_state["create_calls"]), before_creates)
             still_yml = subprocess.run(
                 ["git", "--git-dir", str(existing_bare), "show", "main:.cnb.yml"],
@@ -1938,10 +2027,11 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 "CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}",
             }
 
-            # 1. HARD SECURITY RED LINE: Public repo MUST be rejected BEFORE writing shared-secrets.env or profile!
+            # 1. HARD SECURITY RED LINE: Explicit Public repo MUST be rejected BEFORE writing shared-secrets.env or profile!
             p_pub = subprocess.run(
                 [
                     sys.executable, str(CLI_PATH), "profile", "init", "pubshared",
+                    "--repo", "demo-org/clouddive-pubshared",
                     "--create-repo", "--secrets-file", "clouddive-bots.yml",
                 ],
                 env=env,
@@ -2100,9 +2190,11 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 self.assertEqual(mcp_data["provisionResult"]["secretsMode"], "shared-file")
                 self.assertTrue(mcp_data["health"]["ready"])
 
-                # op_up on an existing Public repo still triggers SECURITY REFUSAL without starting workspace
+                # op_up with explicit --repo on an existing Public repo still triggers SECURITY REFUSAL without starting workspace
                 starts_before = len(cnb_state["start_calls"])
-                cfg_pub = self.cli.load_config(env=env, profile_override="pubshared")
+                cfg_pub = self.cli.load_config(
+                    env=env, profile_override="pubshared", repo_override="demo-org/clouddive-pubshared"
+                )
                 with self.assertRaises(self.cli.CloudDiveError) as ctx_err:
                     self.cli.op_up(cfg_pub, wait=15, log_stderr=False)
                 self.assertIn("SECURITY REFUSAL", str(ctx_err.exception))
@@ -2791,7 +2883,10 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         try:
             home_shot = Path(self.tmp.name) / "clouddive-home-shot"
             home_shot.mkdir(parents=True, exist_ok=True)
-            (home_shot / "config.env").write_text("CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-shot\n", encoding="utf-8")
+            (home_shot / "config.env").write_text(
+                "CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=demo-org/shared-shot\nCLOUDDIVE_BOT_MODE=shared\n",
+                encoding="utf-8",
+            )
             (home_shot / "secrets.env").write_text("CNB_TOKEN=tok\nCLOUDDIVE_API_TOKEN=api-shot\n", encoding="utf-8")
             shot_env = {**self._isolated_home_env(home_shot), "TMPDIR": str(shot_tmp)}
 
@@ -3759,6 +3854,491 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 {"action": "click", "ref": 12, "intent": "点击提交按钮"},
             )
         self.assertEqual(captured[-1], ({"action": "click", "ref": 12, "intent": "点击提交按钮"}, None))
+
+    def test_bot_slug_sanitization_and_derive_repo_slug_rules(self):
+        self.assertEqual(self.cli.normalize_profile_repo_slug("  My__Bot 01! "), "my-bot-01")
+        self.assertEqual(self.cli.normalize_profile_repo_slug("Foo---Bar...Baz"), "foo-bar-baz")
+        self.assertEqual(self.cli.normalize_profile_repo_slug("测试机器人"), "bot")
+        self.assertEqual(self.cli.normalize_profile_repo_slug("---"), "bot")
+        self.assertEqual(self.cli.normalize_profile_repo_slug("   "), "bot")
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.normalize_profile_repo_slug("!!!", fallback=None)
+
+        long_slug = self.cli.normalize_profile_repo_slug("a" * 100)
+        self.assertLessEqual(len(long_slug), self.cli.MAX_BOT_REPO_SLUG_LEN)
+        self.assertFalse(long_slug.endswith("-"))
+
+        self.assertEqual(self.cli.derive_repo_slug("demo-org", allow_default=True), "demo-org/clouddive-default")
+        self.assertEqual(
+            self.cli.derive_repo_slug("demo-org", bot="My Bot!", allow_default=True),
+            "demo-org/clouddive-my-bot",
+        )
+        self.assertEqual(
+            self.cli.derive_repo_slug("demo-org", project="app", bot="Coder_1", allow_default=True),
+            "demo-org/clouddive-app-coder-1",
+        )
+        self.assertEqual(
+            self.cli.derive_repo_slug("demo-org", bot="小助手", allow_default=True),
+            "demo-org/clouddive-bot",
+        )
+        long_derived = self.cli.derive_repo_slug("demo-org", project="p" * 40, bot="b" * 40, allow_default=True)
+        leaf = long_derived.split("/", 1)[1]
+        self.assertTrue(leaf.startswith("clouddive-"))
+        self.assertLessEqual(len(leaf), self.cli.MAX_DERIVED_REPO_NAME_LEN)
+        self.assertFalse(leaf.endswith("-"))
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.derive_repo_slug("demo-org")
+
+    def test_cnb_init_create_repo_collision_avoidance_409_hex_local_and_403(self):
+        bare_root = Path(self.tmp.name) / "cnb-coll-bare"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        cnb_state = {
+            "repos": {
+                "demo-org/clouddive-default": {"path": "demo-org/clouddive-default", "visibility_level": "Private"},
+                "demo-org/clouddive-default-2": {"path": "demo-org/clouddive-default-2", "visibility_level": "Public"},
+                "demo-org/clouddive-busy": {"path": "demo-org/clouddive-busy", "visibility_level": "Private"},
+            },
+            "post_status_by_slug": {
+                "demo-org/clouddive-default-3": 409,
+                "demo-org/clouddive-default-4": 422,
+            },
+            "forbid_create": False,
+            "forbid_get": False,
+            "files": set(),
+            "create_calls": [],
+        }
+        for idx in range(2, 10):
+            cnb_state["repos"][f"demo-org/clouddive-busy-{idx}"] = {
+                "path": f"demo-org/clouddive-busy-{idx}",
+                "visibility_level": "Private",
+            }
+
+        class MockCnbCollisionHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer tok_cnb_coll_secret":
+                    self._send(401, {"errmsg": "unauthorized"})
+                    return
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/user":
+                    self._send(200, {"username": "demo-org", "nickname": "Demo Org"})
+                    return
+                if "/-/git/contents/" in path_only:
+                    repo_part, fpath = path_only.lstrip("/").split("/-/git/contents/", 1)
+                    if f"{repo_part}:{fpath}" in cnb_state["files"]:
+                        self._send(200, {"name": fpath, "type": "file"})
+                    else:
+                        self._send(404, {"message": "not found"})
+                    return
+                if cnb_state["forbid_get"]:
+                    self._send(403, {"errmsg": "forbidden"})
+                    return
+                slug = path_only.lstrip("/")
+                if slug in cnb_state["repos"]:
+                    self._send(200, cnb_state["repos"][slug])
+                    return
+                self._send(404, {"message": "not found"})
+
+            def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer tok_cnb_coll_secret":
+                    self._send(401, {"errmsg": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.endswith("/-/repos"):
+                    owner = self.path.lstrip("/")[:-len("/-/repos")]
+                    rname = body.get("name", "")
+                    slug = f"{owner}/{rname}"
+                    cnb_state["create_calls"].append(slug)
+                    if cnb_state["forbid_create"]:
+                        self._send(403, {"errmsg": "missing group-resource:rw"})
+                        return
+                    forced = cnb_state["post_status_by_slug"].get(slug)
+                    if forced:
+                        self._send(forced, {"errmsg": f"simulated {forced} conflict"})
+                        return
+                    bare_p = bare_root / f"{slug}.git"
+                    bare_p.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["git", "init", "--bare", str(bare_p)], check=True, capture_output=True)
+                    rec = {"path": slug, "name": rname, "visibility_level": "Private", "clone_url": f"file://{bare_p}"}
+                    cnb_state["repos"][slug] = rec
+                    cnb_state["files"].add(f"{slug}:.cnb.yml")
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": f"unhandled {self.path}"})
+
+        srv, mock_api = self._start_mock_gateway(MockCnbCollisionHandler)
+        try:
+            home_dir = Path(self.tmp.name) / "clouddive-home-coll"
+            env = self._isolated_home_env(
+                home_dir,
+                CLOUDDIVE_API_ENDPOINT=mock_api,
+                CLOUDDIVE_CNB_GIT_BASE_URL=f"file://{bare_root}",
+            )
+
+            # 1. init --create-repo --auto-create skips Private default, Public -2, 409 -3, 422 -4 -> -5
+            p1 = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "init",
+                    "--backend", "cnb",
+                    "--cnb-token", "tok_cnb_coll_secret",
+                    "--create-repo", "--auto-create", "--generate-keys", "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o1 = json.loads(p1.stdout)
+            self.assertEqual(o1["repo"], "demo-org/clouddive-default-5")
+            self.assertEqual(o1["requestedRepo"], "demo-org/clouddive-default")
+            self.assertTrue(o1["renamedDueToCollision"])
+            self.assertTrue(o1["repoCreated"])
+            self.assertEqual(o1["botMode"], "isolated")
+            self.assertTrue(o1["autoCreateRepo"])
+            self.assertEqual(o1["secretsFileUrl"], "https://cnb.cool/demo-org/secrets/-/blob/main/clouddive-default-5.yml")
+            self.assertEqual(self.cli.parse_env_file(home_dir / "config.env").get("CLOUDDIVE_AUTO_CREATE_REPO"), "true")
+            first_api_tok = self.cli.parse_env_file(home_dir / "secrets.env")["CLOUDDIVE_API_TOKEN"]
+            self.assertNotIn("tok_cnb_coll_secret", p1.stdout + p1.stderr)
+
+            # 2. Re-running init --create-repo on the same already-bound default is idempotent and keeps API token
+            before_cnt = len(cnb_state["create_calls"])
+            p2 = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init", "--backend", "cnb", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o2 = json.loads(p2.stdout)
+            self.assertEqual(o2["repo"], "demo-org/clouddive-default-5")
+            self.assertFalse(o2["repoCreated"])
+            self.assertFalse(o2["renamedDueToCollision"])
+            self.assertNotIn("requestedRepo", o2)
+            self.assertEqual(len(cnb_state["create_calls"]), before_cnt)
+            self.assertEqual(self.cli.parse_env_file(home_dir / "secrets.env")["CLOUDDIVE_API_TOKEN"], first_api_tok)
+
+            # 3. Local-only collision across profiles and across projects (orca/ops vs default/orca-ops)
+            for rel, rslug in (
+                ("profiles/My_Bot", "demo-org/clouddive-my-bot"),
+                ("projects/orca/profiles/ops", "demo-org/clouddive-orca-ops"),
+            ):
+                d = home_dir / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "config.env").write_text(f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO={rslug}\n", encoding="utf-8")
+
+            p_loc = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "My.Bot", "--create-repo"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("demo-org/clouddive-my-bot-2", p_loc.stdout)
+            self.assertIn("already in use", p_loc.stdout)
+            self.assertEqual(
+                self.cli.parse_env_file(home_dir / "profiles" / "My.Bot" / "config.env")["CLOUDDIVE_REPO"],
+                "demo-org/clouddive-my-bot-2",
+            )
+
+            # `init --profile orca-ops --create-repo` delegates to profile init and avoids cross-project collision
+            p_cross = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init", "--profile", "orca-ops", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_cross = json.loads(p_cross.stdout)
+            self.assertEqual(o_cross["requestedRepo"], "demo-org/clouddive-orca-ops")
+            self.assertEqual(o_cross["repo"], "demo-org/clouddive-orca-ops-2")
+            self.assertTrue(o_cross["renamedDueToCollision"])
+
+            # 4. When base and -2..-9 are all taken, falls back to 4-char lowercase hex suffix
+            p_hex = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "init", "busy", "--create-repo", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_hex = json.loads(p_hex.stdout)
+            self.assertTrue(o_hex["renamedDueToCollision"])
+            self.assertEqual(o_hex["requestedRepo"], "demo-org/clouddive-busy")
+            self.assertRegex(o_hex["repo"], r"^demo-org/clouddive-busy-[0-9a-f]{4}$")
+
+            # 5. Project init with non-ASCII --bot fallback & shared wildcard --secrets-file + --no-auto-create
+            p_proj = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "init",
+                    "--backend", "cnb",
+                    "--project", "app",
+                    "--bot", "小助手",
+                    "--owner", "demo-org",
+                    "--create-repo",
+                    "--no-auto-create",
+                    "--secrets-file", "clouddive-bots.yml",
+                    "--generate-keys",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            o_proj = json.loads(p_proj.stdout)
+            self.assertEqual(o_proj["repo"], "demo-org/clouddive-app-bot")
+            self.assertFalse(o_proj["autoCreateRepo"])
+            self.assertEqual(o_proj["secretsMode"], "shared-file")
+            self.assertIn('allow_slugs: ["demo-org/clouddive-*"]', o_proj["secretsSnippet"])
+            self.assertTrue((home_dir / "projects" / "app" / "shared-secrets.env").is_file())
+            self.assertEqual(
+                self.cli.parse_env_file(home_dir / "projects" / "app" / "config.env").get("CLOUDDIVE_SECRETS_FILE"),
+                "clouddive-bots.yml",
+            )
+
+            # 6. Explicit --repo public repo in `init --create-repo` triggers SECURITY REFUSAL without writing config
+            home_pub = Path(self.tmp.name) / "clouddive-home-coll-pub"
+            p_pub = subprocess.run(
+                [
+                    sys.executable, str(CLI_PATH), "init",
+                    "--backend", "cnb",
+                    "--repo", "demo-org/clouddive-default-2",
+                    "--cnb-token", "tok_cnb_coll_secret",
+                    "--create-repo",
+                ],
+                env=self._isolated_home_env(home_pub, CLOUDDIVE_API_ENDPOINT=mock_api),
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_pub.returncode, 0)
+            self.assertIn("SECURITY REFUSAL", p_pub.stderr)
+            self.assertIn("--create-repo", p_pub.stderr)
+            self.assertFalse((home_pub / "config.env").exists())
+
+            # 7. CNB 403 missing group-resource:rw on POST and GET yields actionable error & link without fallback
+            for forbid_key in ("forbid_create", "forbid_get"):
+                cnb_state[forbid_key] = True
+                home_403 = Path(self.tmp.name) / f"clouddive-home-403-{forbid_key}"
+                p_403 = subprocess.run(
+                    [
+                        sys.executable, str(CLI_PATH), "init",
+                        "--backend", "cnb",
+                        "--owner", "demo-org",
+                        "--bot", "noperm",
+                        "--cnb-token", "tok_cnb_coll_secret",
+                        "--create-repo",
+                    ],
+                    env=self._isolated_home_env(home_403, CLOUDDIVE_API_ENDPOINT=mock_api),
+                    capture_output=True,
+                    text=True,
+                )
+                cnb_state[forbid_key] = False
+                self.assertNotEqual(p_403.returncode, 0)
+                self.assertIn("403", p_403.stderr)
+                self.assertIn("group-resource:rw", p_403.stderr)
+                self.assertIn("https://cnb.cool/profile/token", p_403.stderr)
+                self.assertFalse((home_403 / "config.env").exists())
+                self.assertNotIn("tok_cnb_coll_secret", p_403.stderr)
+
+            # 8. Interactive wizard: pressing Enter on repo prompt auto-creates private repo and enables auto-create when answered 'y'
+            home_wiz = Path(self.tmp.name) / "clouddive-home-wiz-auto"
+            env_wiz = self._isolated_home_env(
+                home_wiz,
+                CLOUDDIVE_API_ENDPOINT=mock_api,
+                CLOUDDIVE_CNB_GIT_BASE_URL=f"file://{bare_root}",
+            )
+            p_wiz = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init"],
+                input="1\n\nAlphaBot\ntok_cnb_coll_secret\n\ny\n\n\n",
+                env=env_wiz,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn("tok_cnb_coll_secret", p_wiz.stdout + p_wiz.stderr)
+            wiz_cfg = self.cli.parse_env_file(home_wiz / "config.env")
+            self.assertEqual(wiz_cfg["CLOUDDIVE_REPO"], "demo-org/clouddive-alphabot")
+            self.assertEqual(wiz_cfg["CLOUDDIVE_AUTO_CREATE_REPO"], "true")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_fork_origin_image_derivation_precedence_and_non_blocking_hints(self):
+        # 1. URL parsing across HTTPS, SSH, ssh://, credentials, multi-level CNB subgroup, and unsupported URLs
+        cases = [
+            ("https://github.com/Alice/CloudDive.git", ("github", "github.com", "alice/clouddive")),
+            ("git@github.com:Alice/CloudDive.git", ("github", "github.com", "alice/clouddive")),
+            ("ssh://git@github.com:22/Alice/CloudDive", ("github", "github.com", "alice/clouddive")),
+            ("https://tok:secret_123@github.com/Alice/CloudDive.git", ("github", "github.com", "alice/clouddive")),
+            ("https://cnb.cool/Org/SubGroup/CloudDive.git", ("cnb", "cnb.cool", "org/subgroup/clouddive")),
+            ("git@cnb.cool:Org/Sub/CloudDive.git", ("cnb", "cnb.cool", "org/sub/clouddive")),
+            ("ssh://git@cnb.cool:22/Org/Sub/CloudDive/", ("cnb", "cnb.cool", "org/sub/clouddive")),
+            ("https://gitlab.com/alice/clouddive.git", None),
+            ("https://github.com/only-owner", None),
+            ("https://github.com/a/b/c", None),
+            ("", None),
+        ]
+        for url, expected in cases:
+            self.assertEqual(self.cli.parse_git_origin_repo(url), expected, url)
+
+        # 2. Upstream vs fork vs non-git vs mismatch vs precedence (--image > CLOUDDIVE_IMAGE env > config > origin > default)
+        non_git = Path(self.tmp.name) / "non-git-dir"
+        non_git.mkdir(parents=True, exist_ok=True)
+        clean_env = {"PATH": os.environ.get("PATH", "")}
+        d_cnb = self.cli.resolve_default_image("cnb", env=clean_env, repo_root=non_git)
+        self.assertEqual(d_cnb["image"], self.cli.DEFAULT_CNB_IMAGE)
+        self.assertEqual(d_cnb["source"], "default")
+        self.assertFalse(d_cnb["isForkDerived"])
+
+        def make_repo(name, origin_url):
+            r = Path(self.tmp.name) / name
+            r.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", str(r)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(r), "remote", "add", "origin", origin_url], check=True, capture_output=True)
+            return r
+
+        up_gh = make_repo("up-gh", "https://github.com/yuwenGueen/clouddive.git")
+        r_up_gh = self.cli.resolve_default_image("github", env=clean_env, repo_root=up_gh)
+        self.assertEqual(r_up_gh["image"], self.cli.DEFAULT_GITHUB_IMAGE)
+        self.assertFalse(r_up_gh["isForkDerived"])
+        self.assertNotIn("hint", r_up_gh)
+
+        fork_cnb = make_repo("fork-cnb", "https://tok:secret_url_999@cnb.cool/ForkOrg/Sub/CloudDive.git")
+        r_fk = self.cli.resolve_default_image("cnb", env=clean_env, repo_root=fork_cnb)
+        self.assertEqual(r_fk["image"], "docker.cnb.cool/forkorg/sub/clouddive:latest")
+        self.assertEqual(r_fk["source"], "origin")
+        self.assertTrue(r_fk["isForkDerived"])
+        self.assertIn("--image", r_fk["hint"])
+        self.assertIn("CLOUDDIVE_IMAGE", r_fk["hint"])
+        self.assertNotIn("secret_url_999", json.dumps(r_fk))
+
+        # Mismatched backend falls back to official default
+        r_mis = self.cli.resolve_default_image("github", env=clean_env, repo_root=fork_cnb)
+        self.assertEqual(r_mis["image"], self.cli.DEFAULT_GITHUB_IMAGE)
+        self.assertEqual(r_mis["source"], "default")
+        self.assertFalse(r_mis["isForkDerived"])
+
+        # Precedence check
+        r_cfg = self.cli.resolve_default_image("cnb", cfg={"CLOUDDIVE_IMAGE": "cfg/img:1"}, env=clean_env, repo_root=fork_cnb)
+        self.assertEqual((r_cfg["image"], r_cfg["source"], r_cfg["isForkDerived"]), ("cfg/img:1", "config", False))
+        r_env = self.cli.resolve_default_image(
+            "cnb", cfg={"CLOUDDIVE_IMAGE": "cfg/img:1"}, env={**clean_env, "CLOUDDIVE_IMAGE": "env/img:2"}, repo_root=fork_cnb
+        )
+        self.assertEqual((r_env["image"], r_env["source"], r_env["isForkDerived"]), ("env/img:2", "env", False))
+        r_flg = self.cli.resolve_default_image(
+            "cnb", image="flag/img:3", cfg={"CLOUDDIVE_IMAGE": "cfg/img:1"}, env={**clean_env, "CLOUDDIVE_IMAGE": "env/img:2"}, repo_root=fork_cnb
+        )
+        self.assertEqual((r_flg["image"], r_flg["source"], r_flg["isForkDerived"]), ("flag/img:3", "flag", False))
+
+        # Fallback template has no duplicate hardcoded official CNB image and uses dynamically resolved image
+        self.assertNotIn("yuwen-gueen", self.cli._FALLBACK_CNB_YML_TEMPLATE)
+        with mock.patch.object(self.cli, "REPO_ROOT", fork_cnb):
+            rendered = self.cli.render_cnb_bootstrap_yaml(
+                secrets_file_url="https://cnb.cool/forkorg/secrets/-/blob/main/clouddive.yml",
+                env=clean_env,
+            )
+        self.assertIn("image: docker.cnb.cool/forkorg/sub/clouddive:latest", rendered)
+
+        # 3. End-to-end subprocess check from a copied fork checkout (no template/.cnb.yml)
+        fork_cli = fork_cnb / "cli" / "clouddive"
+        fork_cli.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CLI_PATH, fork_cli)
+        subprocess.run(
+            ["git", "-C", str(fork_cnb), "remote", "set-url", "origin", "https://cnb.cool/ForkOrg/Sub/CloudDive.git"],
+            check=True,
+            capture_output=True,
+        )
+        home_fk = Path(self.tmp.name) / "clouddive-home-fork-e2e"
+        env_fk = self._isolated_home_env(home_fk)
+
+        o_init = json.loads(
+            subprocess.run(
+                [
+                    sys.executable, str(fork_cli), "init",
+                    "--backend", "cnb", "--repo", "forkorg/sub/priv",
+                    "--cnb-token", "tok_fk", "--generate-keys", "--non-interactive", "--json",
+                ],
+                env=env_fk,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(o_init["image"], "docker.cnb.cool/forkorg/sub/clouddive:latest")
+        self.assertTrue(o_init["isForkImage"])
+        self.assertIn("CLOUDDIVE_IMAGE", o_init["imageHint"])
+
+        o_pinit = json.loads(
+            subprocess.run(
+                [
+                    sys.executable, str(fork_cli), "profile", "init", "helper",
+                    "--repo", "forkorg/sub/priv2", "--non-interactive", "--json",
+                ],
+                env=env_fk,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertTrue(o_pinit["isForkImage"])
+        self.assertIn("CLOUDDIVE_IMAGE", o_pinit["imageHint"])
+
+        o_pinit_ovr = json.loads(
+            subprocess.run(
+                [
+                    sys.executable, str(fork_cli), "profile", "init", "helper2",
+                    "--repo", "forkorg/sub/priv3",
+                    "--image", self.cli.DEFAULT_CNB_IMAGE,
+                    "--non-interactive", "--json",
+                ],
+                env=env_fk,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertNotIn("imageHint", o_pinit_ovr)
+
+        o_doc = json.loads(
+            subprocess.run(
+                [sys.executable, str(fork_cli), "doctor", "--skip-network", "--json"],
+                env=env_fk,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertTrue(o_doc["ok"])
+        self.assertEqual(o_doc["status"], "ok")
+        self.assertEqual(o_doc["image"]["image"], "docker.cnb.cool/forkorg/sub/clouddive:latest")
+        self.assertTrue(o_doc["image"]["isForkDerived"])
+        img_chk = next(c for c in o_doc["checks"] if c["id"] == "image")
+        self.assertEqual(img_chk["status"], "info")
+        self.assertIn("CLOUDDIVE_IMAGE", img_chk["hint"])
+
+        o_doc_ovr = json.loads(
+            subprocess.run(
+                [sys.executable, str(fork_cli), "doctor", "--skip-network", "--json"],
+                env={**env_fk, "CLOUDDIVE_IMAGE": self.cli.DEFAULT_CNB_IMAGE},
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        self.assertEqual(o_doc_ovr["image"]["source"], "env")
+        self.assertFalse(o_doc_ovr["image"]["isForkDerived"])
+        self.assertFalse(any(c["id"] == "image" for c in o_doc_ovr["checks"]))
 
 
 if __name__ == "__main__":

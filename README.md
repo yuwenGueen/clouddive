@@ -10,24 +10,35 @@ Give any AI Agent — **Orca, Cindy, WorkBuddy, T3 Code, OpenClaw, Claude Code, 
 
 ## Copy-Ready Prompts for AI Agents & Any Bot (Orca / Cindy / More)
 
+> **Before you start**:
+> - **Just want to use it? No Fork needed**: Copy the prompt below directly to install. The CLI pulls the official public base image and creates a **dedicated private runtime repository** for you (never store personal archives or secrets in a public fork — **public GitHub forks cannot be directly converted to private**).
+> - **Already forked to customize or build your own image?**: Clone your own fork first (e.g. `https://github.com/<your-username>/clouddive` or `https://cnb.cool/<your-org>/clouddive`) and paste the prompt below directly inside that repository directory (or fill in `REPO_URL=` on the first line). The CLI automatically derives your fork's image from `git remote origin` (`github.com/<owner>/<repo>` → `ghcr.io/<owner>/<repo>:latest`, `cnb.cool/<slug>` → `docker.cnb.cool/<slug>:latest`, lowercased, matching `.github/workflows/build-image.yml` even if your fork is renamed).
+> - **GitHub Fork notes**: ① A public GitHub fork cannot be made private — always use a separate private runtime repo via `--create-repo` or `--repo <your-username>/<private-repo>`. ② For a first-time fork using your own GHCR image, open your fork's **Actions** tab, enable workflows, and trigger **`Build & Publish CloudDive Image (GHCR)`** once (push or manual `Run workflow`), then verify the GHCR package is pullable by your new private runtime repo (public visibility or granted repository access) — or temporarily use `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE=ghcr.io/yuwengueen/clouddive:latest`.
+
 ### 1. First-Time Machine Setup Prompt (Copy to Any AI Agent)
 
 Paste this directly into **Orca, Cindy, Claude Code, Codex, Cursor, WorkBuddy, T3 Code, or OpenClaw** on a brand-new machine (if CloudDive is already installed locally, the fast-path preflight skips redundant setup in seconds):
 
 ```text
-Please connect CloudDive (https://github.com/yuwenGueen/clouddive or https://cnb.cool/yuwen-gueen/clouddive) for me:
+REPO_URL=
+Please connect CloudDive for me (optional: set REPO_URL above to your own fork such as https://github.com/<your-username>/clouddive or https://cnb.cool/<your-org>/clouddive; otherwise reuse the current directory if it is already a CloudDive repo, or use the official repo https://github.com/yuwenGueen/clouddive or https://cnb.cool/yuwen-gueen/clouddive):
 1. Fast-path preflight FIRST: run `command -v clouddive && clouddive doctor --json` and check `~/.agents/skills/clouddive/SKILL.md`. If the CLI, global Skill, and main config are already ready (`ok: true`), IMMEDIATELY skip cloning, symlinking, overwriting the Skill, and reinstalling the Orca plugin.
-2. Only if missing: clone the repo locally, symlink `cli/clouddive` to `~/.local/bin/clouddive`, and install `skills/clouddive/SKILL.md` to `~/.agents/skills/clouddive/SKILL.md`.
+2. Only if missing:
+   - If the current working directory is already a `clouddive` repository (both `cli/clouddive` and `skills/clouddive/SKILL.md` exist), symlink/install directly from the current directory and DO NOT clone upstream;
+   - Otherwise, if `REPO_URL` is provided on the first line (e.g. `https://github.com/<your-username>/clouddive`), clone that URL; otherwise clone the official public repo (`https://github.com/yuwenGueen/clouddive` or `https://cnb.cool/yuwen-gueen/clouddive`);
+   - Symlink `cli/clouddive` to `~/.local/bin/clouddive` and install `skills/clouddive/SKILL.md` to `~/.agents/skills/clouddive/SKILL.md`.
 3. Client-aware integration:
    - In Orca / Claude Code / Codex / Cursor (clients supporting stdio MCP): configure the stdio `clouddive mcp` server (and in Orca, also validate/install `plugins/orca-clouddive` if not yet installed).
    - In Cindy: Cindy's MCP settings currently support HTTP/SSE only (NOT stdio) — use the `clouddive` CLI + global Skill directly and DO NOT attempt to register a stdio MCP server.
-4. Only if `clouddive doctor --json` shows uninitialized config: ask me whether I prefer CNB (China free) or GitHub Codespaces (Global free 60h/mo), provide the exact token creation URL & scopes, and guide me through `clouddive init --generate-keys`.
-5. Finally run `clouddive doctor` and `clouddive profile status` to confirm readiness (if I also want real-time voice copilot later, guide me with `clouddive live setup`).
+4. Only if `clouddive doctor --json` shows uninitialized config: CloudDive defaults to `isolated` mode (each bot gets its own private runtime repo, named after the bot via `--bot` / `--profile` with automatic collision avoidance). Ask me whether I prefer GitHub Codespaces (Global free 60h/mo) or CNB (China free), then run:
+   - **GitHub Codespaces**: first run `gh auth login -s codespace,repo` (if already logged in: `gh auth refresh -s codespace`; without `gh`, create a pre-scoped PAT at `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`), then run `clouddive init --backend github --create-repo --auto-create --generate-keys` (or omit `--auto-create` for manual per-bot creation; pass `--bot <name>` to name the private repo — when `gh` is available, `CLOUDDIVE_API_TOKEN` & `CLOUDDIVE_ARCHIVE_KEY` are auto-synced to Codespaces Secrets). Never pass a public GitHub fork to `--repo` (public forks cannot be made private).
+   - **CNB**: create a token at `https://cnb.cool/profile/token` (**be sure to include `group-resource:rw` for automatic private repo creation**), then run `clouddive init --backend cnb --create-repo --auto-create --generate-keys` (optionally add `--secrets-file clouddive-bots.yml` for zero-click wildcard secrets across future bots).
+5. Finally run `clouddive doctor` and `clouddive profile status` to confirm readiness. If installed from a first-time GitHub fork and `doctor` shows a non-blocking fork-image hint, remind me to enable Actions on the fork, trigger `Build & Publish CloudDive Image (GHCR)` once, and make sure the GHCR package is pullable by the private runtime repo — or temporarily pass `--image ghcr.io/yuwengueen/clouddive:latest` / set `CLOUDDIVE_IMAGE`. (If I also want real-time voice copilot later, guide me with `clouddive live setup`.)
 ```
 
 ### 2. Fast-Attach System Prompt for New Bots on an Existing Machine (Recommended for Bot Persona / `AGENTS.md` / System Prompt)
 
-When CloudDive is already installed on your machine and you create a new AI Bot in **Orca, Cindy, Claude Code, Codex, Cursor, OpenClaw, or any other client**, replace `<app-name>` with the client/service name (e.g., `orca`, `cindy`, `codex`) and `<bot-name>` with the bot's English slug (e.g., `coder`, `researcher`, `ops`), then paste this block directly into its **Bot Persona / `AGENTS.md` / System Prompt**:
+When CloudDive is already installed on your machine and you create a new AI Bot in **Orca, Cindy, Claude Code, Codex, Cursor, OpenClaw, or any other client**, replace `<app-name>` with the client/service name (e.g., `orca`, `cindy`, `codex`) and `<bot-name>` with the bot's English slug (e.g., `coder`, `researcher`, `ops`), then paste this block directly into its **Bot Persona / `AGENTS.md` / System Prompt** (defaults to `isolated`: each bot gets its own private runtime repo named after the bot with automatic collision avoidance; explicitly opt into sharing one desktop via `clouddive [--project <app-name>] profile mode shared`):
 
 ```text
 You have direct access to an on-demand persistent Linux cloud desktop and headed Chrome browser via CloudDive (`clouddive` CLI; plus `clouddive_*` stdio MCP tools in clients that support stdio MCP).
@@ -36,11 +47,12 @@ You have direct access to an on-demand persistent Linux cloud desktop and headed
    - No subcontracting: everyday CloudDive lifecycle, health, viewer, browser, desktop, exec, and handoff operations (`up`, `viewer`, `status`, `doctor`, `browser`, `desktop`, `exec`, `handoff`, `down`) are lightweight interactive calls — ALWAYS execute them directly in the current conversation. NEVER delegate or subcontract them via `hand-off` / sub-tasks / child agents.
    - Cindy uses CLI directly: Cindy's MCP settings currently support HTTP/SSE only (not stdio). In Cindy, run `clouddive` CLI directly with the global Skill and NEVER attempt to configure stdio `clouddive mcp`.
    - Always carry `--project <app-name> --profile <bot-name>` (or set `CLOUDDIVE_PROJECT=<app-name>` + `CLOUDDIVE_PROFILE=<bot-name>`) on every `clouddive` command; in stdio-MCP clients, configure `args: ["mcp", "--project", "<app-name>", "--profile", "<bot-name>"]`.
-2. One-step boot & isolated repo provisioning:
-   - Check `clouddive --project <app-name> --profile <bot-name> profile status --json` only when needed. When `botMode="isolated"` and `autoCreateRepo=true` (GitHub `gh` auto-sync or CNB with wildcard `secretsFile` configured), run ONE single command: `clouddive --project <app-name> --profile <bot-name> up --json` (automatically creates private repo `<org>/clouddive-<app-name>-<bot-name>` and boots in ~45s). Do NOT run `profile init` first and pause for a second turn!
+2. One-step boot & default isolated repo provisioning (`isolated` by default):
+   - CloudDive defaults to `isolated` mode: each bot gets its own private runtime repo auto-derived as `<owner>/clouddive-<app-name>-<bot-name>` (if already taken remotely or by another local bot, CloudDive appends `-2`..`-9` or a 4-char hex suffix automatically; a private repo already bound to this identity is reused idempotently).
+   - Check `clouddive --project <app-name> --profile <bot-name> profile status --json` only when needed. When `botMode="isolated"` and `autoCreateRepo=true` (GitHub `gh` auto-sync or CNB with wildcard `secretsFile` configured), run ONE single command: `clouddive --project <app-name> --profile <bot-name> up --json` (automatically creates the private repo and boots in ~45s). Do NOT run `profile init` first and pause for a second turn!
    - Immediately after `up` succeeds, open the live viewer (in Orca: `clouddive viewer --project <app-name> --profile <bot-name> --orca-tab --split right --json`; in Cindy or other clients: `clouddive viewer --project <app-name> --profile <bot-name> --window --json`) and return the clickable `viewerUrl` to the user.
-   - If `botMode="isolated"` and `autoCreateRepo=false` and the profile is uninitialized, NEVER fall back to another bot's desktop — report the error and guide `clouddive --project <app-name> profile init <bot-name> --create-repo` (or enable `--auto-create` / switch to `shared`).
-   - If `up` returns `needsSecretsPaste: true` (e.g. per-bot CNB secret vault or first-time wildcard setup), share the returned `secretsFileUrl` and YAML snippet so the user can paste it once and re-run `up`.
+   - If `botMode="isolated"` and `autoCreateRepo=false` and the profile is uninitialized, NEVER fall back to another bot's desktop — report the error and guide `clouddive --project <app-name> profile init <bot-name> --create-repo` (GitHub auto-syncs Codespaces Secrets via `gh`; CNB requires `group-resource:rw`; or enable `--auto-create` / switch to `shared`).
+   - If `up` returns `needsSecretsPaste: true` (e.g. GitHub without `gh` auto-sync, per-bot CNB secret vault, or first-time wildcard setup), share the returned `secretsSettingsUrl` / `secretsFileUrl` and snippet so the user can add it once and re-run `up`.
 3. One-shot login handoff (client-aware viewer opening):
    - Whenever a site requires login, QR scan, 2FA, or CAPTCHA, call `clouddive handoff` (or MCP `clouddive_handoff`) in ONE step instead of multi-turn screenshot loops:
      * In **Orca**: `clouddive handoff --project <app-name> --profile <bot-name> --url "<url>" --message "<short instruction>" --open orca-tab --json`
@@ -52,23 +64,23 @@ You have direct access to an on-demand persistent Linux cloud desktop and headed
    - Never print or expose any platform token, archive key, or LLM API key.
 ```
 
-Switch all bots globally — or independently per app/service (`--project <app-name>`) — between **shared**, **isolated**, and **auto-provisioned isolated** mode anytime with a single command (takes effect immediately, even for running MCP servers):
+Switch all bots globally — or independently per app/service (`--project <app-name>`) — between **isolated (default)**, **auto-provisioned isolated**, and **shared** mode anytime with a single command (takes effect immediately, even for running MCP servers; existing `CLOUDDIVE_BOT_MODE=shared` configs remain 100% honored):
 
 ```bash
 # Inspect default and ALL project namespaces, each project's botMode, and all sub-profiles (never prints secrets)
 clouddive project list
 clouddive profile status --all --json
 
-# Per-project independent toggles (changing one app NEVER affects another app or default!)
+# Per-project independent toggles (isolated by default; changing one app NEVER affects another app or default!)
 clouddive --project orca profile mode shared
 clouddive --project cindy profile mode isolated
 
-# Global shared mode (default) or global isolated + auto-create + CNB shared wildcard secrets
+# Explicitly opt into global shared mode, or enable auto-create + CNB shared wildcard secrets
 # (inherited automatically by every project unless that project overrides it)
 clouddive profile mode shared
 clouddive profile mode isolated --auto-create --secrets-repo <your-org>/secrets --secrets-file clouddive-bots.yml
 
-# Pre-create an isolated private repo for a specific app+bot (auto-derives <owner>/clouddive-<app-name>-<bot-name>)
+# Pre-create an isolated private repo for a specific app+bot (auto-derives <owner>/clouddive-<app-name>-<bot-name> with collision avoidance)
 clouddive --project <app-name> profile init <bot-name> --create-repo
 ```
 
@@ -94,7 +106,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
 | **Network & Regions** | Global native regions (`SoutheastAsia`, `WestUs2`, `WestEurope`, etc.; ideal for global sites & APIs) | Direct high-speed access in mainland China (ideal for domestic sites, Feishu/Lark, WeChat/WeCom workflows) |
 | **Free Tier Reference** | GitHub Free: **120 core-hours/month** (**60 hours/month** on default 2-core `basicLinux32gb`) + **15 GB** free storage | CNB free personal cloud-native development quota |
 | **Default Machine Spec** | 2-core `basicLinux32gb` (overridable via `--machine` / `--location`) | 4 cores (configurable via `cpus` in `.cnb.yml`) |
-| **Public Base Image** | `ghcr.io/yuwengueen/clouddive:latest` (includes GitHub Actions auto-build on fork) | `docker.cnb.cool/yuwen-gueen/clouddive:latest` |
+| **Public Base Image** | `ghcr.io/yuwengueen/clouddive:latest` (auto-built on fork via GitHub Actions; auto-derived from fork `origin`) | `docker.cnb.cool/yuwen-gueen/clouddive:latest` (auto-derived as `docker.cnb.cool/<slug>:latest` from fork `origin`) |
 | **Encrypted State Archive** | Private GitHub Release (`state-store`), same `CLDVGCM1` AES-256-GCM format | Private CNB Release (`state-store`), same `CLDVGCM1` AES-256-GCM format |
 | **Secrets Injection** | Private GitHub repo `Settings -> Secrets -> Codespaces` | Private CNB secrets repo (`allow_slugs` allowlist) |
 | **Shutdown & Anti-Billing** | `clouddive down` saves then **`DELETE`s the Codespace directly** (prevents stopped instances from exhausting the 15 GB storage cap); after 30m idle the container prefers self-delete and falls back to stop if lacking delete scope | `clouddive down` saves then stops and removes the workspace record; after 30m idle the container self-stops |
@@ -181,10 +193,12 @@ flowchart LR
 
 ### Option A: GitHub Codespaces (Global Free Tier, `--backend github`)
 
-#### Step 1: Create Your Private GitHub Repository & Add `.devcontainer`
+#### Step 1: Authorize GitHub & Choose Auto-Create (Recommended) or Manual Private Repo
 
-1. Create a **private repository** on GitHub, e.g., `<your-username>/my-clouddive`.
-2. Copy [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) from this repository into `.devcontainer/devcontainer.json` in your private repository (defaults to the public image `ghcr.io/yuwengueen/clouddive:latest`; if you fork this repo, GitHub Actions automatically builds and publishes `ghcr.io/<your-username>/clouddive:latest` which you can substitute directly).
+> **Shortcut (recommended)**: After installing the CLI and authorizing `gh` below, running `clouddive init --backend github --create-repo --auto-create --generate-keys` automatically creates a separate **private** GitHub repo (e.g. `<your-username>/clouddive-default`, or `--bot <name>`, with automatic collision avoidance), writes `.devcontainer/devcontainer.json` using the resolved base image, and syncs `CLOUDDIVE_API_TOKEN` & `CLOUDDIVE_ARCHIVE_KEY` into Codespaces Secrets via `gh` — you can skip manual steps 1, 2, and 4.
+
+1. Create a separate **private repository** on GitHub, e.g., `<your-username>/my-clouddive` (do **not** reuse a public fork — public GitHub forks cannot be directly converted to private).
+2. Copy [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) from this repository into `.devcontainer/devcontainer.json` in your private repository (defaults to `ghcr.io/yuwengueen/clouddive:latest`; if you fork this repo, `Build & Publish CloudDive Image (GHCR)` publishes `ghcr.io/<owner>/<repo>:latest` — even when renamed — and the CLI auto-derives it when run from your fork checkout).
 3. Prepare your GitHub authentication (requires **`repo`** and **`codespace`** scopes):
    - **Recommended (with `gh` CLI)**: run `gh auth login -s codespace,repo` (or `gh auth refresh -s codespace` if already logged in).
    - **Without `gh` CLI (pre-scoped PAT direct link)**: open [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive) to generate a Personal Access Token with `repo` and `codespace` already checked.
@@ -215,9 +229,12 @@ gh auth login -s codespace,repo
 # (No `gh` CLI? Create a pre-scoped PAT at: https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive)
 
 # 2. Initialize ~/.config/clouddive/{config.env, secrets.env (0600)}
-# --generate-keys creates strong random 64-hex API token & archive encryption key
-clouddive init --backend github --repo <your-username>/my-clouddive --generate-keys
-# Or run the interactive 3-step wizard: `clouddive init`
+# Option 1 (recommended): auto-create a private repo + write .devcontainer + sync Codespaces secrets via gh
+#   (defaults to `isolated` mode; pass `--bot <name>` to name the repo, e.g. <user>/clouddive-<name>; omit `--auto-create` for manual per-bot creation)
+clouddive init --backend github --create-repo --auto-create --generate-keys
+# Option 2: bind an existing private repo (never pass a public fork — rejected with SECURITY REFUSAL)
+# clouddive init --backend github --repo <your-username>/my-clouddive --generate-keys
+# Or run the interactive 3-step wizard (press Enter on the repo prompt to auto-create one): `clouddive init`
 # Tip: using both GitHub and CNB? Isolate config directories with CLOUDDIVE_CONFIG_DIR:
 # CLOUDDIVE_CONFIG_DIR=~/.config/clouddive-gh clouddive init --backend github --repo <your-username>/my-clouddive --generate-keys
 
@@ -225,7 +242,7 @@ clouddive init --backend github --repo <your-username>/my-clouddive --generate-k
 clouddive doctor
 ```
 
-Copy the generated `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` into your repo's GitHub Codespaces Secrets from Step 1, then boot on demand:
+If `gh` is not installed (or if you bound an existing repo manually), copy the generated `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` into your repo's GitHub Codespaces Secrets from Step 1 (when using `--create-repo` with `gh`, they are synced automatically). Then boot on demand:
 
 ```bash
 # Launch a 2-core basicLinux32gb Codespace (maximizes the 60 free hours/month); override with --machine / --location
@@ -238,9 +255,10 @@ clouddive down --backend github
 ```
 
 > **GitHub Codespaces Tips**:
-> 1. **`gh` Scope Requirement**: If `clouddive up --backend github` returns `HTTP 401/403` (or `clouddive doctor` reports missing `codespace` scope), run `gh auth refresh -s codespace` first — or use the pre-scoped PAT link [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive).
-> 2. **15 GB Storage Protection**: Stopped-but-undeleted Codespaces still count toward GitHub Free's 15 GB storage limit. `clouddive down` always uploads an encrypted snapshot to your private GitHub Release first and then **directly `DELETE`s the instance** (unless `--keep-record` is explicitly passed).
-> 3. **Public Port Forwarding & Auth**: `.devcontainer/devcontainer.json`, `boot.sh`, and `clouddive up` mark port `:18866` as `public` so your local CLI and iPhone Safari can connect directly. Every endpoint is strictly guarded by your high-entropy `CLOUDDIVE_API_TOKEN` Bearer token plus 30-minute HMAC-signed viewer tickets — unauthenticated requests always receive `401`.
+> 1. **`gh` Scope Requirement**: If `clouddive up --backend github` or `--create-repo` returns `HTTP 401/403` (or `clouddive doctor` reports missing scopes), run `gh auth refresh -s codespace` (or `gh auth login -s codespace,repo`) — or use the pre-scoped PAT link [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive).
+> 2. **Forking on GitHub**: ① **Public GitHub forks cannot be directly converted to private** — always let `--create-repo` create a separate private runtime repository (passing a public fork to `--repo` triggers `SECURITY REFUSAL`). ② If you want to use your fork's self-built GHCR image (`ghcr.io/<owner>/<repo>:latest`), open your fork's **Actions** tab, enable workflows, and run **`Build & Publish CloudDive Image (GHCR)`** once, and confirm the GHCR package is pullable by your new private runtime repo (public or granted repository access) — or temporarily override with `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE=ghcr.io/yuwengueen/clouddive:latest`.
+> 3. **15 GB Storage Protection**: Stopped-but-undeleted Codespaces still count toward GitHub Free's 15 GB storage limit. `clouddive down` always uploads an encrypted snapshot to your private GitHub Release first and then **directly `DELETE`s the instance** (unless `--keep-record` is explicitly passed).
+> 4. **Public Port Forwarding & Auth**: `.devcontainer/devcontainer.json`, `boot.sh`, and `clouddive up` mark port `:18866` as `public` so your local CLI and iPhone Safari can connect directly. Every endpoint is strictly guarded by your high-entropy `CLOUDDIVE_API_TOKEN` Bearer token plus 30-minute HMAC-signed viewer tickets — unauthenticated requests always receive `401`.
 
 ---
 
@@ -267,8 +285,11 @@ ln -sf "$(pwd)/clouddive/cli/clouddive" ~/.local/bin/clouddive
 clouddive --version
 
 # Initialize ~/.config/clouddive/{config.env, secrets.env (0600)}
-clouddive init --backend cnb --repo <your-org>/my-clouddive --generate-keys
-# Or run the interactive 3-step wizard (guides backend selection + token link + read-only verify):
+# Option 1 (recommended): auto-create a private repo + push .cnb.yml + generate keys (requires group-resource:rw)
+clouddive init --backend cnb --owner <your-org> --create-repo --auto-create --generate-keys
+# Option 2: bind an existing private repo
+# clouddive init --backend cnb --repo <your-org>/my-clouddive --generate-keys
+# Or run the interactive 3-step wizard (press Enter on the repo prompt to auto-create one):
 # clouddive init
 
 # Run read-only health check (verifies config, CNB /user token check, 0600 permissions, local tools)
@@ -390,7 +411,7 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 
 | Use Case | Command Example | Notes |
 | :--- | :--- | :--- |
-| Initialize (Wizard / GitHub / CNB) | `clouddive init` (3-step wizard)<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys`<br>`clouddive init --backend cnb --repo <org>/<repo> --generate-keys` | Interactive 3-step onboarding (backend pick, direct token link / `gh` auto-detect + read-only verify, random keys) & `0600` local config |
+| Initialize (Wizard / Auto-Create) | `clouddive init` (3-step wizard)<br>`clouddive init --backend github --create-repo --auto-create --generate-keys`<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys` | Interactive 3-step onboarding or one-shot setup; supports `--create-repo` (auto-creates private repo with collision avoidance), `--bot`/`--name`, `--owner`, `--image`, `--auto-create`, `--secrets-file` |
 | Read-Only Health Check | `clouddive doctor` / `clouddive doctor --json` (supports `--project` / `--profile` / `--mode`) | Checks config, CNB/GitHub `/user` token validity & `X-OAuth-Scopes` (`codespace`/`repo`), `CLOUDDIVE_API_TOKEN`, `secrets.env` `0600` mode, local deps, and non-blocking optional `voice` status (never prints secrets) |
 | Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `<app>/<bot>` -> `clouddive-<app>-<bot>`) with per-project `shared`/`isolated` switches and automatic inheritance of root tokens & `shared-secrets.env` |
 | Boot / Status / Teardown | `clouddive up` (GitHub supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
@@ -481,12 +502,13 @@ Included 17 tools: `clouddive_up`, `clouddive_status`, `clouddive_exec`, `cloudd
 | **Cross-project overview** | `clouddive project list [--json]`<br>`clouddive profile status --all [--json]` | Lists `default` and every project under `~/.config/clouddive/projects/*` along with each project's `botMode` and all sub-profiles (never prints secrets). |
 
 **Automatic Private Repo Provisioning (`--create-repo` / `CLOUDDIVE_AUTO_CREATE_REPO`)**:
-- **Auto-derived repo & strict privacy red line**: `clouddive [--project <app>] profile init <bot> --create-repo` derives `<owner>/clouddive-<slug>` (default namespace) or `<owner>/clouddive-<app>-<slug>` (project namespace, all matching CNB `allow_slugs: ["<owner>/clouddive-*"]`) from the `<owner>` of your project or root `CLOUDDIVE_REPO`, accepts optional `--image <url>`, `--secrets-repo <owner>/secrets`, and `--secrets-file <file_or_url>`, and **always inspects existing repository visibility first** — if the target repository already exists and is **not private** (`visibility_level != Private` on CNB or `private !== true` on GitHub), CloudDive **immediately aborts with `SECURITY REFUSAL`** without writing any remote or local files.
+- **Auto-derived repo, collision avoidance & strict privacy red line**: `clouddive init --create-repo` and `clouddive [--project <app>] profile init <bot> --create-repo` derive `<owner>/clouddive-<slug>` (default namespace; `init` without `--bot` falls back to `<owner>/clouddive-default`) or `<owner>/clouddive-<app>-<slug>` (project namespace, all matching CNB `allow_slugs: ["<owner>/clouddive-*"]`) from your project/root config or authenticated user/org. For **new / first-time auto-derived bindings**, CloudDive probes whether the target slug already exists remotely (including public repos and existing private repos) or is bound to another local `(project, profile)`, and automatically skips collisions (and `409`/`422` creation races) via `-2`..`-9` followed by a 4-char random hex suffix (returning `requestedRepo` and `renamedDueToCollision: true`). A private repo **already bound to the current `(project, profile)`** is reused idempotently. When **`--repo <public-repo>` is passed explicitly** (including a public fork), CloudDive never renames it — it **immediately aborts with `SECURITY REFUSAL`**. If CNB returns `403` due to missing `group-resource:rw`, it stops with a clear scope fix link instead of falling back.
+- **Dynamic default image derivation (zero `Sync fork` conflicts)**: Base image precedence is `--image` > `CLOUDDIVE_IMAGE` > `git remote origin` of the CloudDive checkout (`github.com/<owner>/<repo>` → `ghcr.io/<owner>/<repo>:latest`; `cnb.cool/<slug>` → `docker.cnb.cool/<slug>:latest`, supporting HTTPS, SSH, `ssh://`, and multi-level CNB subgroups, lowercased) > official default image. When a non-upstream fork image is used, `init`, `profile init`, and `doctor` display a non-blocking hint.
 - **GitHub Codespaces (`--backend github`) — 100% End-to-End Automatic**: Creates the private repo via `POST /user/repos` (personal) or `POST /orgs/<owner>/repos` (org), idempotently writes `.devcontainer/devcontainer.json` via the Contents API, writes `0600` local profile files reusing your `GITHUB_TOKEN`/`gh auth token` with fresh dedicated keys, and injects `CLOUDDIVE_API_TOKEN` & `CLOUDDIVE_ARCHIVE_KEY` into Codespaces Secrets via `gh secret set` over **stdin** (never in argv). Under `--auto-create`, when `secretsSynced` succeeds, `clouddive up` continues straight into booting the Codespace with zero manual steps (and gracefully falls back to manual instructions if `gh` is unavailable or lacks scope).
 - **CNB (`--backend cnb`) — Shared Wildcard Secrets Mode (100% Zero-Click) or Per-Bot Secret Paste**:
   - **Zero-Click Shared Wildcard Mode (`--secrets-file` / `CLOUDDIVE_SECRETS_FILE`)**: Create one shared secrets file in your CNB secret vault (e.g. `https://cnb.cool/<org>/secrets/-/blob/main/clouddive-bots.yml`) with `allow_slugs: ["<org>/clouddive-*"]` (the trailing `-` **safely excludes** the public `<org>/clouddive` repo while matching every `<org>/clouddive-<app>-<bot>` repo!) and store the matching `CLOUDDIVE_API_TOKEN` & `CLOUDDIVE_ARCHIVE_KEY` in `~/.config/clouddive/shared-secrets.env` (`chmod 0600`), then enable `clouddive profile mode isolated --auto-create --secrets-repo <org>/secrets --secrets-file clouddive-bots.yml`. Every new project/bot automatically inherits root tokens and `shared-secrets.env` (`secretsMode: "shared-file"`, `needsSecretsPaste: false`, `secretsSynced: true`), so `clouddive up` / MCP `clouddive_up` creates the private repo and boots straight through with **zero web clicks**!
   - **Per-Bot Independent Secrets Mode (default when `CLOUDDIVE_SECRETS_FILE` is unset)**: Creates the private repo via `POST /<owner>/-/repos`, idempotently pushes `.cnb.yml` (pointing to `https://cnb.cool/<secrets-repo>/-/blob/main/clouddive-[<project>-]<slug>.yml`) via a one-shot `0700` `GIT_ASKPASS` script deleted immediately in `finally` (never placing `CNB_TOKEN` in CLI args, URLs, or logs), writes `0600` local profile files with fresh dedicated keys, and returns `secretsFileUrl` + the exact 3-line YAML snippet (`needsSecretsPaste: true`). Paste once, then run `clouddive [--project <app>] up --profile <bot>`.
-- **Per-command overrides & backward compatibility**: Explicit `CLOUDDIVE_CONFIG_DIR` keeps highest priority (100% backward compatible); otherwise mode precedence is `--mode` > `CLOUDDIVE_BOT_MODE` > `<project_home>/config.env` > `~/.config/clouddive/config.env` > `shared`. `clouddive profile status --json`, `clouddive status --json`, `clouddive up --json`, and MCP `clouddive_status` include `"project"`, `"profile"`, `"identity"` (e.g. `"cindy/ops"` or `"default"`), and `"botMode"`.
+- **Per-command overrides & backward compatibility**: Explicit `CLOUDDIVE_CONFIG_DIR` keeps highest priority (100% backward compatible); otherwise mode precedence is `--mode` > `CLOUDDIVE_BOT_MODE` > `<project_home>/config.env` > `~/.config/clouddive/config.env` > **`isolated` (default)** (unprofiled `default` usage continues routing normally, and existing `CLOUDDIVE_BOT_MODE=shared` configs stay shared). `CLOUDDIVE_AUTO_CREATE_REPO` defaults to `false` (no silent repo creation on `up` without opt-in) and can be enabled via `clouddive init --auto-create` or `clouddive profile mode isolated --auto-create`. `clouddive profile status --json`, `clouddive status --json`, `clouddive up --json`, and MCP `clouddive_status` include `"project"`, `"profile"`, `"identity"` (e.g. `"cindy/ops"` or `"default"`), and `"botMode"`.
 
 ### 4. Deep Orca Integration (Embedded Split Tab, Bot Templates & Sidebar Plugin)
 

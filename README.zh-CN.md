@@ -10,24 +10,35 @@
 
 ## 一键复制给任意 AI Agent / Bot（Orca / Cindy / 通用）
 
+> **开始前说明**：
+> - **仅使用无需 Fork**：直接复制下方提示词安装即可，CLI 会使用官方公开基础镜像，并为你新建**独立的私有运行仓**（切勿将个人存档或密钥写入公开 Fork 仓；**GitHub 公开 Fork 无法直接转为私有**）。
+> - **已 Fork 二开 / 自建镜像**：先 `git clone` 你自己的 Fork（如 `https://github.com/<your-username>/clouddive` 或 `https://cnb.cool/<your-org>/clouddive`），并在该仓库目录内直接把下方提示词发给 AI（或把提示词首行的 `REPO_URL=` 填成你自己的 Fork 地址）。CLI 会自动按当前仓库 `git remote origin` 推导对应镜像（`github.com/<owner>/<repo>` → `ghcr.io/<owner>/<repo>:latest`，`cnb.cool/<slug>` → `docker.cnb.cool/<slug>:latest`，全小写，与 `.github/workflows/build-image.yml` 一致，Fork 后改名同样匹配）。
+> - **GitHub Fork 两个关键提示**：① GitHub 公开 Fork **无法直接转私有**，必须独立新建私有运行仓（`--create-repo` 或 `--repo <your-username>/<private-repo>`）；② 首次 Fork 如要使用自建 GHCR 镜像，需到 Fork 仓库的 **Actions** 页启用 workflow 并手动/推送触发一次 **`Build & Publish CloudDive Image (GHCR)`**，并确认该 GHCR Package 可被新建私有运行仓拉取（设为公开或在 Package 设置中授权私有仓访问）——或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE=ghcr.io/yuwengueen/clouddive:latest`。
+
 ### 1. 全新电脑首次安装（一句话自动安装并接入，带秒级预检）
 
 把下面这段话直接复制发给 **Orca、Cindy、Claude Code、Codex、Cursor、WorkBuddy、T3 Code 或 OpenClaw**（若本机已装好，开头 Fast-path 预检会自动秒跳冗余步骤）：
 
 ```text
-请帮我接入 CloudDive（仓库：https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：
+REPO_URL=
+请帮我接入 CloudDive（可选：在上方 REPO_URL 填写你自己的 Fork 地址，如 https://github.com/<your-username>/clouddive 或 https://cnb.cool/<your-org>/clouddive；留空且当前目录已是 CloudDive 仓库则直接复用当前目录；否则使用官方公开仓 https://cnb.cool/yuwen-gueen/clouddive 或 https://github.com/yuwenGueen/clouddive）：
 1. 先做秒级预检 Fast-path：运行 `command -v clouddive && clouddive doctor --json` 并检查 `~/.agents/skills/clouddive/SKILL.md`；如果 CLI、全局 Skill 与主配置已就绪（`ok: true`），立刻跳过克隆仓库、建立软链、覆盖 Skill 与重装 Orca 插件。
-2. 仅在缺失时才安装：克隆仓库到本地，把 `cli/clouddive` 软链到 `~/.local/bin/clouddive`，把 `skills/clouddive/SKILL.md` 安装到 `~/.agents/skills/clouddive/SKILL.md`。
+2. 仅在缺失时才安装：
+   - 若当前工作目录已是 `clouddive` 仓库（同时存在 `cli/clouddive` 与 `skills/clouddive/SKILL.md`），直接从当前目录软链安装，不要再去 clone 上游仓库；
+   - 否则若首行提供了 `REPO_URL`（如 `https://github.com/<your-username>/clouddive`），克隆该地址；未提供时再克隆官方公开仓（`https://cnb.cool/yuwen-gueen/clouddive` 或 `https://github.com/yuwenGueen/clouddive`）；
+   - 将 `cli/clouddive` 软链到 `~/.local/bin/clouddive`，把 `skills/clouddive/SKILL.md` 安装到 `~/.agents/skills/clouddive/SKILL.md`。
 3. 按客户端能力精准接入：
    - Orca / Claude Code / Codex / Cursor（支持 stdio MCP 的客户端）：配置 stdio `clouddive mcp`（若在 Orca 中，同步校验并按需安装 `plugins/orca-clouddive` 插件）；
    - Cindy：Cindy 当前 MCP 设置仅支持 HTTP/SSE（不支持 stdio），在 Cindy 中直接使用 `clouddive` CLI + 全局 Skill，不要尝试登记 stdio MCP。
-4. 仅在 `clouddive doctor --json` 提示主配置尚未初始化时，先询问我选择 CNB（国内免费）还是 GitHub Codespaces（海外免费 60h/月），给出对应平台的一键创 Token 链接与权限清单并引导运行 `clouddive init --generate-keys`。
-5. 最后运行 `clouddive doctor` 与 `clouddive profile status` 确认状态就绪（若我还想配实时语音副驾，再引导运行 `clouddive live setup`）。
+4. 仅在 `clouddive doctor --json` 提示主配置尚未初始化时：CloudDive 默认采用 `isolated` 模式（每个 Bot 拥有独立私有运行仓，按 `--bot` / `--profile` 命名，重名自动规避）。先询问我选择 CNB（国内免费）还是 GitHub Codespaces（海外免费 60h/月），然后按平台执行：
+   - **CNB**：在 `https://cnb.cool/profile/token` 创建 Token（**自动建私有仓务必额外勾选 `group-resource:rw`**），运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（如需后续新 Bot 零点击复用通配符密钥可加 `--secrets-file clouddive-bots.yml`；可用 `--bot <name>` 命名私有仓）。
+   - **GitHub Codespaces**：先运行 `gh auth login -s codespace,repo`（已登录过则 `gh auth refresh -s codespace`；无 `gh` 时用预勾权限 PAT 链接 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`），再运行 `clouddive init --backend github --create-repo --auto-create --generate-keys`（或省略 `--auto-create` 仅手动逐个建仓；可用 `--bot <name>` 命名；已装 `gh` 时会自动同步 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY` 到 Codespaces Secrets）。切勿把公开 GitHub Fork 仓传给 `--repo`（公开 Fork 无法直接转私有）。
+5. 最后运行 `clouddive doctor` 与 `clouddive profile status` 确认状态就绪。若从首次 GitHub Fork 目录安装且 `doctor` 提示镜像来自 Fork，提醒我去 Fork 仓库的 Actions 页启用 workflow、触发一次 `Build & Publish CloudDive Image (GHCR)` 并确认 GHCR Package 可被新建私有运行仓拉取，或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE`（若我还想配实时语音副驾，再引导运行 `clouddive live setup`）。
 ```
 
 ### 2. 已有本机环境新建 Bot 秒接模板（推荐直接复制进人设 / `AGENTS.md` / System Prompt）
 
-本机已装好 CloudDive 后，在 **Orca、Cindy、Claude Code、Codex、Cursor、OpenClaw 或任意 AI Bot 客户端**新建 Bot 时，把下面 `<服务名>` 替换成所属客户端标识（如 `orca`、`cindy`、`codex`），把 `<bot名>` 替换成该 Bot 的唯一英文标识（如 `coder`、`researcher`、`ops`），直接粘进该 Bot 的 **人设 / `AGENTS.md` / System Prompt**：
+本机已装好 CloudDive 后，在 **Orca、Cindy、Claude Code、Codex、Cursor、OpenClaw 或任意 AI Bot 客户端**新建 Bot 时，把下面 `<服务名>` 替换成所属客户端标识（如 `orca`、`cindy`、`codex`），把 `<bot名>` 替换成该 Bot 的唯一英文标识（如 `coder`、`researcher`、`ops`），直接粘进该 Bot 的 **人设 / `AGENTS.md` / System Prompt**（默认 `isolated`：每个 Bot 独立私有运行仓，按 Bot 名命名且重名自动规避；如需共用一台，可显式执行 `clouddive [--project <服务名>] profile mode shared`）：
 
 ```text
 你可以直接通过 CloudDive（`clouddive` CLI；在支持 stdio MCP 的客户端也可用 `clouddive_*` MCP 工具）按需唤醒并操控云端持久化 Linux 桌面与有头 Chrome 浏览器。
@@ -36,13 +47,14 @@
    - 严禁转包：日常 `clouddive` 开关机、状态检查、开 Viewer、操控浏览器/桌面、执行命令与人工交接（`up` / `viewer` / `status` / `doctor` / `browser` / `desktop` / `exec` / `handoff` / `down`）属于轻量交互，必须在当前对话直接执行，严禁走 `hand-off` / 子任务 / 子 Agent 转包！
    - Cindy 直接走 CLI：Cindy 当前 MCP 设置仅支持 HTTP/SSE（不支持 stdio），在 Cindy 中直接使用 `clouddive` CLI + 全局 Skill，不要尝试配置 stdio `clouddive mcp`。
    - 固定二级身份标识：执行任意 `clouddive` CLI 命令时始终带上 `--project <服务名> --profile <bot名>`（或设置环境变量 `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`）；支持 stdio MCP 的客户端对应配置为 `args: ["mcp", "--project", "<服务名>", "--profile", "<bot名>"]`。
-2. 一步到位开机与隔离建仓规则：
-   - 当 `clouddive --project <服务名> --profile <bot名> profile status --json` 显示 `botMode="isolated"` 且 `autoCreateRepo=true`（GitHub `gh` 或 CNB 已配 `secretsFile` 通配符）时，直接一步运行 `clouddive --project <服务名> --profile <bot名> up --json`（自动创建私有仓 `<组织>/clouddive-<服务名>-<bot名>` 并拉起，约 45 秒），严禁先跑 `profile init` 停下来等第二轮！
+2. 一步到位开机与默认隔离建仓规则（默认 `isolated`）：
+   - CloudDive 默认每个 Bot 拥有独立私有运行仓（按 Bot 名自动推导 `<owner>/clouddive-<服务名>-<bot名>`，若远端或本机其他 Bot 已占用同名仓会自动追加 `-2`..`-9` 或 4 位随机 hex 规避；已绑定当前 Bot 的私有仓会幂等复用）。
+   - 当 `clouddive --project <服务名> --profile <bot名> profile status --json` 显示 `botMode="isolated"` 且 `autoCreateRepo=true`（GitHub `gh` 或 CNB 已配 `secretsFile` 通配符）时，直接一步运行 `clouddive --project <服务名> --profile <bot名> up --json`（自动创建私有仓并拉起，约 45 秒），严禁先跑 `profile init` 停下来等第二轮！
    - 开机完成后立即弹出实时 Viewer 并返回可点击 `viewerUrl`：
      * 在 **Orca** 中：`clouddive viewer --project <服务名> --profile <bot名> --orca-tab --split right --json`；
      * 在 **Cindy 及其他客户端**中：`clouddive viewer --project <服务名> --profile <bot名> --window --json`，并在回复中附上可点击的 `viewerUrl` 链接（电脑和手机 Safari 通用）。
-   - 若处于 `isolated` 模式且 `autoCreateRepo=false` 且尚未初始化，严禁串台回退到默认云主机，请直接报错并引导运行 `clouddive --project <服务名> profile init <bot名> --create-repo`（或开启 `--auto-create` / 切回 `shared`）。
-   - 若 `up` 返回 `needsSecretsPaste: true`（CNB 按 Bot 独立密钥或首次生成通配符文件），直接把返回的 `secretsFileUrl` 与 YAML 展示给用户，待粘贴后重跑 `up`。
+   - 若处于 `isolated` 模式且 `autoCreateRepo=false` 且尚未初始化，严禁串台回退到默认云主机，请直接报错并引导运行 `clouddive --project <服务名> profile init <bot名> --create-repo`（GitHub 会通过 `gh` 自动同步 Codespaces Secrets；CNB 需 `group-resource:rw`；或开启 `--auto-create` / 显式切到 `shared`）。
+   - 若 `up` 返回 `needsSecretsPaste: true`（GitHub 未装 `gh` 无法自动同步、CNB 按 Bot 独立密钥或首次生成通配符文件），直接把返回的 `secretsSettingsUrl` / `secretsFileUrl` 与密钥片段展示给用户，待填入后重跑 `up`。
 3. 一步极速登录交接（按客户端自动选最优打开方式）：
    - 遇到网站登录、扫码、短信验证或图形验证码时，必须一步直接调用 `clouddive handoff`（或 MCP `clouddive_handoff`），禁止多轮截大图碎步操作：
      * 在 **Orca** 中：`clouddive handoff --project <服务名> --profile <bot名> --url "<网址>" --message "<简明指引>" --open orca-tab --json`；
@@ -54,22 +66,22 @@
    - 严禁打印、回显或泄露任何平台 Token、存档密钥或大模型 API Key。
 ```
 
-随时用一条命令查看全部项目或按服务独立热切换「共用一台」「独立隔离」与「自动建私有仓」（已运行的 MCP 下一次调用即生效，无需重启）：
+随时用一条命令查看全部项目或按服务独立热切换「独立隔离（默认）」「共用一台」与「自动建私有仓」（已运行的 MCP 下一次调用即生效，无需重启；已有 `CLOUDDIVE_BOT_MODE=shared` 配置保持向下兼容）：
 
 ```bash
 # 一次列出 default 以及 ~/.config/clouddive/projects/* 下所有项目、各自 botMode 与全部子 profile（绝不输出密钥）
 clouddive project list
 clouddive profile status --all --json
 
-# 分项目独立开关（修改一个服务绝不影响另一个服务或顶层默认！）
+# 分项目独立开关（默认 isolated；修改一个服务绝不影响另一个服务或顶层！）
 clouddive --project orca profile mode shared
 clouddive --project cindy profile mode isolated
 
-# 顶层默认配置与 CNB 零网页通配符共享密钥（各项目未单独覆盖时自动向下继承）
+# 顶层显式切回共用，或开启默认隔离下的自动建仓 + CNB 零网页通配符共享密钥
 clouddive profile mode shared
 clouddive profile mode isolated --auto-create --secrets-repo <你的组织>/secrets --secrets-file clouddive-bots.yml
 
-# 手动为某个服务下的 Bot 提前建私有仓（自动推导 <owner>/clouddive-<服务名>-<bot名>，严禁写入公开仓）
+# 手动为某个服务下的 Bot 提前建私有仓（自动推导 <owner>/clouddive-<服务名>-<bot名>，重名自动规避，严禁写入公开仓）
 clouddive --project <服务名> profile init <bot名> --create-repo
 ```
 
@@ -95,7 +107,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
 | **网络与访问区域** | 国内直连极速（适合访问国内网站、飞书、微信/企微生态） | 海外原生节点（可选 `SoutheastAsia` / `WestUs2` / `WestEurope` 等，适合访问海外站点与 API） |
 | **免费额度参考** | CNB 免费个人云原生开发额度 | GitHub Free 每月 **120 核小时**（默认 2 核 `basicLinux32gb` 可用 **60 小时/月**）+ **15 GB** 免费存储 |
 | **默认机器规格** | 4 核（`.cnb.yml` 可配 `cpus`） | 2 核 `basicLinux32gb`（`--machine` / `--location` 可覆盖） |
-| **公开基础镜像源** | `docker.cnb.cool/yuwen-gueen/clouddive:latest` | `ghcr.io/yuwengueen/clouddive:latest`（Fork 后自带 GitHub Actions 自动构建） |
+| **公开基础镜像源** | `docker.cnb.cool/yuwen-gueen/clouddive:latest`（Fork 目录内自动推导为 `docker.cnb.cool/<slug>:latest`） | `ghcr.io/yuwengueen/clouddive:latest`（Fork 后自带 GitHub Actions 自动构建，Fork 目录内自动推导） |
 | **加密状态存档** | 私有 CNB 仓库 Release（`state-store`） | 私有 GitHub 仓库 Release（`state-store`），同一 `CLDVGCM1` AES-256-GCM 加密格式 |
 | **密钥注入方式** | 私有 CNB 密钥仓（`allow_slugs` 白名单） | 私有 GitHub 仓库 `Settings -> Secrets -> Codespaces` |
 | **关机与防计费机制** | `clouddive down` 先存档再停机并删记录；闲置 30 分钟容器自驱停机 | `clouddive down` 先存档再 **`DELETE` 直接销毁**（避免停机残留吃满 15GB 免费存储）；闲置 30 分钟容器优先自销毁，无删权时降级停机 |
@@ -207,9 +219,11 @@ ln -sf "$(pwd)/clouddive/cli/clouddive" ~/.local/bin/clouddive
 clouddive --version
 
 # 初始化 ~/.config/clouddive/{config.env, secrets.env (0600)}
-# --generate-keys 会自动生成强随机 64 位十六进制 API Token 与存档加密密钥
-clouddive init --backend cnb --repo <你的组织>/my-clouddive --generate-keys
-# 或者直接运行交互式 3 步新手向导（自动选平台、展示 Token 链接与权限并做只读验活）：
+# 方式 1（推荐）：自动创建独立私有运行仓 + 推送 .cnb.yml + 生成密钥（需 CNB Token 勾选 group-resource:rw）
+clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create --generate-keys
+# 方式 2：绑定已有私有仓
+# clouddive init --backend cnb --repo <你的组织>/my-clouddive --generate-keys
+# 方式 3：直接运行交互式 3 步新手向导（仓库留空直接回车即可引导自动建私有仓）：
 # clouddive init
 
 # 一键只读体检（校验配置、CNB /user 验活、secrets.env 0600 权限与本机依赖，绝不打印密钥）
@@ -222,10 +236,12 @@ clouddive doctor
 
 ### 方案 B：GitHub Codespaces 海外免费后端（`--backend github`）
 
-#### 第 1 步：创建你自己的私有 GitHub 仓库、获取授权并放入 `.devcontainer`
+#### 第 1 步：准备 GitHub 授权，并选择自动建私有仓（推荐）或手动准备
 
-1. 在 GitHub 新建一个**私有仓库**，例如 `<你的用户名>/my-clouddive`。
-2. 复制本仓库根目录的 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) 到你的私有仓库 `.devcontainer/devcontainer.json`（默认使用公开镜像 `ghcr.io/yuwengueen/clouddive:latest`；若你 Fork 了本仓库，Actions 会自动推送 `ghcr.io/<你的用户名>/clouddive:latest`，也可直接替换）。
+> **一步省心方式（推荐）**：安装 CLI 并完成下方 `gh` 授权后，直接运行 `clouddive init --backend github --create-repo --auto-create --generate-keys`，CLI 会自动新建独立**私有** GitHub 仓（如 `<你的用户名>/clouddive-default` 或通过 `--bot <name>` 命名，重名自动规避）、写入带解析镜像的 `.devcontainer/devcontainer.json`，并通过 `gh` 自动同步 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY` 到 Codespaces Secrets，可跳过下方手动步骤 1、2、4。
+
+1. 在 GitHub 独立新建一个**私有仓库**，例如 `<你的用户名>/my-clouddive`（切勿直接复用公开 Fork 仓——**GitHub 公开 Fork 无法直接转私有**）。
+2. 复制本仓库根目录的 [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) 到你的私有仓库 `.devcontainer/devcontainer.json`（默认使用公开镜像 `ghcr.io/yuwengueen/clouddive:latest`；若你 Fork 了本仓库，`Build & Publish CloudDive Image (GHCR)` 会推送 `ghcr.io/<owner>/<repo>:latest`（改名亦匹配），在 Fork 目录内 CLI 会自动推导）。
 3. 准备 GitHub 鉴权（必含 **`repo`** 与 **`codespace`** 两个权限）：
    - **推荐（已装 `gh` CLI）**：执行 `gh auth login -s codespace,repo`（已登录过则执行 `gh auth refresh -s codespace` 补权）；
    - **无 `gh` CLI（一键预勾权限 PAT 直达链接）**：打开 [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive)，页面已自动预勾 `repo` 与 `codespace`，生成后复制即可。
@@ -249,8 +265,12 @@ gh auth login -s codespace,repo
 # （若已登录过 gh，直接补权：gh auth refresh -s codespace）
 # （若未装 gh，请打开预勾权限 PAT 直达链接：https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive）
 
-# 2. 初始化 GitHub 后端配置（也可直接运行 `clouddive init` 进入交互式 3 步向导）
-clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
+# 2. 初始化 GitHub 后端配置
+# 方式 1（推荐）：自动创建独立私有运行仓 + 写 .devcontainer + gh 自动同步 Codespaces Secrets
+#   （默认 isolated 模式；可用 --bot <name> 命名私有仓，如 <user>/clouddive-<name>；省略 --auto-create 仅手动逐个建仓）
+clouddive init --backend github --create-repo --auto-create --generate-keys
+# 方式 2：绑定已有私有仓（切勿填入公开 Fork 仓，CLI 会以 SECURITY REFUSAL 拒绝）
+# clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
 # 如同时使用 CNB 与 GitHub，可用 CLOUDDIVE_CONFIG_DIR 区分配置目录，互不干扰：
 # CLOUDDIVE_CONFIG_DIR=~/.config/clouddive-gh clouddive init --backend github --repo <你的用户名>/my-clouddive --generate-keys
 
@@ -258,7 +278,7 @@ clouddive init --backend github --repo <你的用户名>/my-clouddive --generate
 clouddive doctor
 ```
 
-将生成的 `CLOUDDIVE_API_TOKEN` 和 `CLOUDDIVE_ARCHIVE_KEY` 填入第 1 步的 GitHub Codespaces Secrets 后即可一键唤醒：
+若未使用 `gh`（或采用手动绑定已有仓），将生成的 `CLOUDDIVE_API_TOKEN` 和 `CLOUDDIVE_ARCHIVE_KEY` 填入第 1 步的 GitHub Codespaces Secrets（使用 `--create-repo` 且本机有 `gh` 时会自动同步），随后即可一键唤醒：
 
 ```bash
 # 按需创建 2 核 basicLinux32gb Codespace（吃满免费 60 小时/月），支持 --machine 与 --location 覆盖
@@ -271,9 +291,10 @@ clouddive down --backend github
 ```
 
 > **GitHub Codespaces 防踩坑提示**：
-> 1. **`gh` 权限范围**：若 `clouddive up --backend github` 返回 `HTTP 401/403`（或 `clouddive doctor` 提示缺少 `codespace` scope），请先运行 `gh auth refresh -s codespace` 补充 Codespaces 权限，或使用预勾权限 PAT 链接 [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive)。
-> 2. **15GB 存储防爆**：GitHub Free 每月免费存储仅 15GB，停机但未删除的 Codespace 仍持续计入磁盘占用；CloudDive 的 `clouddive down` 会先将加密快照上传至私有 GitHub Release 再**直接 `DELETE` 销毁实例**（除非显式传入 `--keep-record`）。
-> 3. **端口公开与安全鉴权**：`.devcontainer/devcontainer.json` 与 `boot.sh` / `clouddive up` 会将 `:18866` 端口设为 `public`，以便本机 CLI 与手机 Safari 直连；该端口全程受强随机 `CLOUDDIVE_API_TOKEN` Bearer 鉴权 + 30 分钟 HMAC 签权票据保护，未经鉴权请求一律返回 `401`。
+> 1. **`gh` 权限范围**：若 `clouddive up --backend github` 或 `--create-repo` 返回 `HTTP 401/403`（或 `clouddive doctor` 提示缺少权限），请先运行 `gh auth refresh -s codespace`（或 `gh auth login -s codespace,repo`），或使用预勾权限 PAT 链接 [`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`](https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive)。
+> 2. **GitHub Fork 必读**：① **GitHub 公开 Fork 无法直接转私有**，务必通过 `--create-repo` 或单独新建私有运行仓（将公开 Fork 传给 `--repo` 会触发 `SECURITY REFUSAL`）。② 首次 Fork 如要使用自建 GHCR 镜像（`ghcr.io/<owner>/<repo>:latest`），需到 Fork 仓库的 **Actions** 页启用 workflow 并手动/推送触发一次 **`Build & Publish CloudDive Image (GHCR)`**，并确认该 GHCR Package 可被新建私有运行仓拉取（设为公开或在 Package 设置中授权访问），或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE=ghcr.io/yuwengueen/clouddive:latest`。
+> 3. **15GB 存储防爆**：GitHub Free 每月免费存储仅 15GB，停机但未删除的 Codespace 仍持续计入磁盘占用；CloudDive 的 `clouddive down` 会先将加密快照上传至私有 GitHub Release 再**直接 `DELETE` 销毁实例**（除非显式传入 `--keep-record`）。
+> 4. **端口公开与安全鉴权**：`.devcontainer/devcontainer.json` 与 `boot.sh` / `clouddive up` 会将 `:18866` 端口设为 `public`，以便本机 CLI 与手机 Safari 直连；该端口全程受强随机 `CLOUDDIVE_API_TOKEN` Bearer 鉴权 + 30 分钟 HMAC 签权票据保护，未经鉴权请求一律返回 `401`。
 
 ---
 
@@ -388,7 +409,7 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 
 | 场景 | 命令示例 | 说明 |
 | :--- | :--- | :--- |
-| 初始化（3 步向导 / CNB / GitHub） | `clouddive init`（交互向导）<br>`clouddive init --backend cnb --repo <org>/<repo> --generate-keys`<br>`clouddive init --backend github --repo <user>/<repo> --generate-keys` | 3 步新手向导（选双后端、直给 Token 链接 / 自动探测 `gh` + 只读验活、自动生成强随机密钥）并写 `0600` 本地配置 |
+| 初始化（3 步向导 / 自动建私仓） | `clouddive init`（交互向导）<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys`<br>`clouddive init --backend github --create-repo --auto-create --generate-keys` | 3 步新手向导或一键初始化；支持 `--create-repo`（自动建私有仓并推送引导文件，重名自动规避）、`--bot`/`--name`、`--owner`、`--image`、`--auto-create`、`--secrets-file` |
 | 一键只读体检 | `clouddive doctor` / `clouddive doctor --json`（支持 `--project` / `--profile` / `--mode`） | 体检配置初始化、CNB/GitHub Token 只读验活与 `X-OAuth-Scopes`（`codespace`/`repo`）、`CLOUDDIVE_API_TOKEN`、`secrets.env` `0600` 权限、本机依赖及非阻塞可选 `voice` 状态（绝不打印密钥） |
 | 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `<服务>/<bot>` → `clouddive-<服务>-<bot>`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env` |
 | 开机 / 查看状态 / 关机 | `clouddive up`（GitHub 支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
@@ -479,12 +500,13 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 | **跨项目总览** | `clouddive project list [--json]`<br>`clouddive profile status --all [--json]` | 一次列出 `default` 与 `~/.config/clouddive/projects/*` 下所有项目、各自 `botMode` 与全部子 profile（严禁输出任何密钥）。 |
 
 **自动建私有运行仓能力（`--create-repo` 与 `CLOUDDIVE_AUTO_CREATE_REPO`）及双后端差异**：
-- **唯一仓名推导与硬安全红线**：执行 `clouddive [--project <服务名>] profile init <bot名> --create-repo` 时，省略 `--repo` 会从项目或顶层 `CLOUDDIVE_REPO` 提取 `<owner>`，自动推导为 `<owner>/clouddive-<小写slug>`（未指定项目）或 `<owner>/clouddive-<服务名>-<小写slug>`（指定项目，天然不重名且全部命中 CNB `allow_slugs: ["<owner>/clouddive-*"]`）。**写入或推送任何文件前必先校验目标仓可见性**：如果目标仓已存在且非私有（CNB `visibility_level != Private` 或 GitHub `private !== true`），**立即抛 `SECURITY REFUSAL` 拒绝执行**，绝不向公开仓写入任何个人云桌面配置！
+- **唯一仓名推导、重名自动规避与硬安全红线**：执行 `clouddive init --create-repo` 或 `clouddive [--project <服务名>] profile init <bot名> --create-repo` 时，省略 `--repo` 会从项目/顶层配置或当前认证用户/组织提取 `<owner>`，自动推导为 `<owner>/clouddive-<小写slug>`（未指定项目；`init` 未指定 `--bot` 时兜底 `<owner>/clouddive-default`）或 `<owner>/clouddive-<服务名>-<小写slug>`（指定项目，全部命中 CNB `allow_slugs: ["<owner>/clouddive-*"]`）。**新建/首次自动推导场景**会先探测远端（含公开仓、已有私有仓）及本机其他 `(project, profile)` 是否已占用，若冲突或建仓遇到 `409`/`422` 竞态，自动按 `-2`..`-9` 及短随机 4 位 hex 顺延规避（返回 `requestedRepo` 与 `renamedDueToCollision: true`）；**当前 `(project, profile)` 已绑定的私有仓**则幂等复用。若**显式指定 `--repo <公开仓>`**（含公开 Fork），绝不自动改名掩盖意图，**立即抛 `SECURITY REFUSAL` 拒绝执行**。CNB `403` 缺少 `group-resource:rw` 时直接报错并给出补权限链接，绝不静默回退公开仓或默认仓。
+- **动态默认镜像推导（零 `Sync fork` 冲突）**：默认镜像优先级为 `--image` > `CLOUDDIVE_IMAGE` > 当前仓库 `git remote origin`（`github.com/<owner>/<repo>` → `ghcr.io/<owner>/<repo>:latest`；`cnb.cool/<slug>` → `docker.cnb.cool/<slug>:latest`，支持 HTTPS/SSH/`ssh://` 与 CNB 多级子组，全小写）> 官方默认镜像。检测到非上游 Fork 镜像时，`init` / `profile init` / `doctor` 会输出非阻塞提示。
 - **GitHub Codespaces（`--backend github`）—— 100% 端到端全自动**：通过 `POST /user/repos`（个人）或 `POST /orgs/<owner>/repos`（组织）创建私有仓，幂等写入 `.devcontainer/devcontainer.json`，写入 `0600` 本机 profile（自动继承项目/顶层 `GITHUB_TOKEN`/`gh auth token` 并独立生成新密钥），并通过 `gh secret set ... --app codespaces` 走 **stdin 管道**自动注入 `CLOUDDIVE_API_TOKEN` 与 `CLOUDDIVE_ARCHIVE_KEY`。开启 `--auto-create` 且 `secretsSynced` 成功时，首次 `clouddive up` 即可零手工干预直接开机。
 - **CNB（`--backend cnb`）—— 支持共享通配符密钥（100% 零网页全自动）或按 Bot 独立密钥**：
   - **零网页全自动通配符模式（`--secrets-file` / `CLOUDDIVE_SECRETS_FILE`）**：在 CNB 密钥仓（如 `https://cnb.cool/<org>/secrets/-/blob/main/clouddive-bots.yml`）一次性创建共享密钥文件并写入 `allow_slugs: ["<org>/clouddive-*"]`（带短横线 `-` 天然**安全排除** `<org>/clouddive` 公开仓，同时通吃所有 `<org>/clouddive-<服务名>-<bot名>` 私有仓！），将成对密钥存于本机 `~/.config/clouddive/shared-secrets.env`（`0600`）并开启 `--auto-create --secrets-file clouddive-bots.yml`。此后任意新项目/新 Bot 自动继承顶层 Token 与 `shared-secrets.env`（`secretsMode: "shared-file"`、`needsSecretsPaste: false`、`secretsSynced: true`），CLI `clouddive up` 与 MCP `clouddive_up` **100% 零网页点击、自动建私有仓并直接开机**！
   - **按 Bot 独立密钥模式（未配置 `CLOUDDIVE_SECRETS_FILE` 时的默认行为）**：通过 `POST /<owner>/-/repos` 创建私有仓，借助用完立即 `finally` 删除的 `0700` 临时 `GIT_ASKPASS` 脚本幂等推送 `.cnb.yml`（指向 `https://cnb.cool/<secrets-repo>/-/blob/main/clouddive-[<project>-]<slug>.yml`），返回 `secretsFileUrl` 与 3 行 YAML，粘贴后再执行 `clouddive [--project <服务名>] up --profile <bot名>` 即可开机。
-- **优先级与向后兼容**：显式传入 `CLOUDDIVE_CONFIG_DIR` 环境变量始终最高优先（100% 向后兼容）；其余按 `--mode` > `CLOUDDIVE_BOT_MODE` > `<project_home>/config.env` > `~/.config/clouddive/config.env` > 默认 `shared` 解析。`clouddive profile status --json`、`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 同步返回 `"project"`、`"profile"`、`"identity"`（如 `"cindy/ops"` 或 `"default"`）与 `"botMode"`。
+- **优先级与向后兼容**：显式传入 `CLOUDDIVE_CONFIG_DIR` 环境变量始终最高优先（100% 向后兼容）；其余按 `--mode` > `CLOUDDIVE_BOT_MODE` > `<project_home>/config.env` > `~/.config/clouddive/config.env` > **默认 `isolated`** 解析（未传 `--profile` 的 `default` 主配置继续正常路由；已有 `CLOUDDIVE_BOT_MODE=shared` 配置严格保持共用）。`CLOUDDIVE_AUTO_CREATE_REPO` 默认为 `false`（不静默在 `up` 时建远端仓），可通过 `clouddive init --auto-create` 或 `clouddive profile mode isolated --auto-create` 显式开启。`clouddive profile status --json`、`clouddive status --json`、`clouddive up --json` 与 MCP `clouddive_status` 同步返回 `"project"`、`"profile"`、`"identity"`（如 `"cindy/ops"` 或 `"default"`）与 `"botMode"`。
 
 ### 4. Orca 深度集成（内嵌分屏页、新建 Bot 模板与右侧栏插件）
 
