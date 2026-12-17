@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for CloudDive CLI configuration parsing, init, and stdio MCP server."""
 
+import datetime
 import http.server
 import importlib.machinery
 import importlib.util
@@ -2969,14 +2970,17 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertIn("CNB_TOKEN", err_cnb)
         self.assertIn("https://cnb.cool/profile/token", err_cnb)
         for scope in (
+            "repo-basic-info:r",
             "repo-code:rw",
-            "repo-contents:rw",
+            "repo-release:rw",
             "repo-cnb-trigger:rw",
             "repo-cnb-detail:r",
             "repo-cnb-history:r",
+            "account-engage:rw",
             "group-resource:rw",
         ):
             self.assertIn(scope, err_cnb)
+        self.assertNotIn("repo-contents:rw", err_cnb)
 
     def test_interactive_init_wizard_cnb_and_github_with_mock_verify(self):
         cnb_calls = []
@@ -3951,7 +3955,10 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                     return
                 path_only = self.path.split("?", 1)[0]
                 if path_only == "/user":
-                    self._send(200, {"username": "demo-org", "nickname": "Demo Org"})
+                    self._send(200, {"username": "personal-user-not-org", "nickname": "Demo User"})
+                    return
+                if path_only == "/user/groups":
+                    self._send(200, [{"path": "demo-org", "name": "Demo Org"}])
                     return
                 if "/-/git/contents/" in path_only:
                     repo_part, fpath = path_only.lstrip("/").split("/-/git/contents/", 1)
@@ -4469,6 +4476,334 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 res_refresh = self.cli.op_up(cfg, wait=5)
             self.assertIs(res_refresh["health"]["runtime"], True)
             self.assertIs(res_refresh["status"]["runtime"], True)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cnb_introspect_verification_and_doctor_diagnostics(self):
+        all_required = list(self.cli.CNB_REQUIRED_SCOPES)
+        full_scopes = all_required + [self.cli.CNB_AUTO_CREATE_SCOPE]
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        soon_iso = (now_utc + datetime.timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        far_iso = (now_utc + datetime.timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        mode = {"status": 200, "body": {}, "user_calls": 0}
+        secret_tok = "cnb_intro_secret_987654321"
+
+        class MockIntrospectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != f"Bearer {secret_tok}":
+                    self._send(401, {"errmsg": "invalid token"})
+                    return
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/user/token/introspect":
+                    self._send(mode["status"], mode["body"])
+                    return
+                if path_only == "/user":
+                    mode["user_calls"] += 1
+                    self._send(200, {"username": "fallback-alice"})
+                    return
+                self._send(404, {})
+
+        srv, mock_api = self._start_mock_gateway(MockIntrospectHandler)
+        try:
+            # 1. Valid token without account-profile:r (and with repo-cnb-detail:rw satisfying :r) succeeds via introspect without calling /user
+            rw_superset = [("repo-cnb-detail:rw" if s == "repo-cnb-detail:r" else s) for s in full_scopes]
+            mode.update(status=200, user_calls=0, body={
+                "token_type": "personal",
+                "username": "alice-u",
+                "scopes": rw_superset,
+                "resource": {"range": "all"},
+                "expired_at": far_iso,
+            })
+            v_ok = self.cli.verify_cnb_token(secret_tok, api_endpoint=mock_api)
+            self.assertTrue(v_ok["ok"])
+            self.assertEqual(v_ok["verificationMethod"], "introspect")
+            self.assertEqual(v_ok["missingScopes"], [])
+            self.assertTrue(v_ok["hasAutoCreateScope"])
+            self.assertTrue(v_ok["resourceOk"])
+            self.assertFalse(v_ok["expiresSoon"])
+            self.assertEqual(mode["user_calls"], 0)
+
+            # 2. Missing required scopes + account-engage:r does NOT satisfy account-engage:rw
+            mode["body"] = {
+                "username": "alice-u",
+                "scopes": ["repo-basic-info:r", "repo-code:rw", "account-engage:r"],
+                "resource": {"range": "select", "type": "group", "path": "my-org"},
+            }
+            v_miss = self.cli.verify_cnb_token(secret_tok, api_endpoint=mock_api)
+            self.assertFalse(v_miss["ok"])
+            self.assertTrue(v_miss["authenticated"])
+            self.assertIn("repo-release:rw", v_miss["missingScopes"])
+            self.assertIn("account-engage:rw", v_miss["missingScopes"])
+            self.assertIn("repo-release:rw", v_miss["missingScopeDetails"])
+            self.assertTrue(v_miss["resourceOk"])
+
+            # 3. Resource scope none and select(repo) are flagged as invalid
+            for bad_res, expected_issue in [
+                ({"range": "none"}, "none"),
+                ({"range": "select", "type": "repo", "path": "my-org/single"}, "select_repo"),
+            ]:
+                mode["body"] = {"username": "alice-u", "scopes": full_scopes, "resource": bad_res}
+                v_res = self.cli.verify_cnb_token(secret_tok, api_endpoint=mock_api)
+                self.assertFalse(v_res["ok"])
+                self.assertIs(v_res["resourceOk"], False)
+                self.assertEqual(v_res["resourceIssue"], expected_issue)
+                self.assertIn("Group", v_res["resourceMessage"])
+
+            # 4. Expiring soon + missing optional group-resource:rw -> ok=True, doctor warns non-blockingly
+            home_dir = Path(self.tmp.name) / "clouddive-home-intro-doc"
+            home_dir.mkdir(parents=True, exist_ok=True)
+            (home_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO=my-org/desk\nCLOUDDIVE_AUTO_CREATE_REPO=true\nCLOUDDIVE_API_ENDPOINT={mock_api}\n",
+                encoding="utf-8",
+            )
+            (home_dir / "secrets.env").write_text(
+                f"CNB_TOKEN={secret_tok}\nCLOUDDIVE_API_TOKEN=api_intro_tok_1234567890\n",
+                encoding="utf-8",
+            )
+            os.chmod(home_dir / "secrets.env", 0o600)
+            env = self._isolated_home_env(home_dir)
+
+            mode["body"] = {
+                "username": "alice-u",
+                "scopes": all_required,
+                "resource": {"range": "select", "type": "group", "path": "my-org"},
+                "expired_at": soon_iso,
+            }
+            p_warn = subprocess.run([sys.executable, str(CLI_PATH), "doctor", "--json"], env=env, capture_output=True, text=True, check=True)
+            self.assertNotIn(secret_tok, p_warn.stdout + p_warn.stderr)
+            d_warn = json.loads(p_warn.stdout)
+            self.assertTrue(d_warn["ok"])
+            self.assertEqual(d_warn["status"], "warn")
+            tchk = next(c for c in d_warn["checks"] if c["id"] == "platform_token")
+            self.assertEqual(tchk["status"], "warn")
+            self.assertTrue(tchk["expiresSoon"])
+            self.assertEqual(tchk["missingAutoCreateScopes"], ["group-resource:rw"])
+
+            # 5. Group mismatch between token resource.path and CLOUDDIVE_REPO warns non-blockingly
+            mode["body"] = {
+                "username": "alice-u",
+                "scopes": full_scopes,
+                "resource": {"range": "select", "type": "group", "path": "other-org"},
+                "expired_at": far_iso,
+            }
+            d_mis = json.loads(
+                subprocess.run([sys.executable, str(CLI_PATH), "doctor", "--json"], env=env, capture_output=True, text=True, check=True).stdout
+            )
+            self.assertTrue(d_mis["ok"])
+            tchk_mis = next(c for c in d_mis["checks"] if c["id"] == "platform_token")
+            self.assertEqual(tchk_mis["status"], "warn")
+            self.assertTrue(tchk_mis.get("resourceMismatch"))
+
+            # 6. 401 on introspect fails without fallback to /user; 404 falls back gracefully to /user
+            mode["user_calls"] = 0
+            v_401 = self.cli.verify_cnb_token("wrong_tok", api_endpoint=mock_api)
+            self.assertFalse(v_401["ok"])
+            self.assertEqual(v_401["httpStatus"], 401)
+            self.assertEqual(mode["user_calls"], 0)
+
+            mode.update(status=404, body={"errmsg": "not found"}, user_calls=0)
+            v_fb = self.cli.verify_cnb_token(secret_tok, api_endpoint=mock_api)
+            self.assertTrue(v_fb["ok"])
+            self.assertEqual(v_fb["verificationMethod"], "user_fallback")
+            self.assertEqual(v_fb["user"], "fallback-alice")
+            self.assertEqual(mode["user_calls"], 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cnb_resolve_repo_owner_priority_urls_and_multi_group_handling(self):
+        api_state = {"introspect": {}, "groups": []}
+        bare_root = Path(self.tmp.name) / "cnb-owner-bare"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        non_git = Path(self.tmp.name) / "cnb-owner-nongit"
+        non_git.mkdir(parents=True, exist_ok=True)
+
+        def make_git(name, url):
+            r = Path(self.tmp.name) / name
+            r.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", str(r)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(r), "remote", "add", "origin", url], check=True, capture_output=True)
+            return r
+
+        fork_git = make_git("cnb-owner-fork", "https://cnb.cool/fork-org/clouddive.git")
+        upstream_git = make_git("cnb-owner-upstream", "https://cnb.cool/yuwen-gueen/clouddive.git")
+
+        class MockOwnerHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path_only = self.path.split("?", 1)[0]
+                if path_only == "/user/token/introspect":
+                    self._send(200, api_state["introspect"])
+                    return
+                if path_only == "/user/groups":
+                    self._send(200, api_state["groups"])
+                    return
+                if path_only == "/user":
+                    self._send(200, {"username": "personal-username", "login": "gh-login-user"})
+                    return
+                self._send(404, {})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.endswith("/-/repos"):
+                    owner = self.path.lstrip("/")[:-len("/-/repos")]
+                    rname = body.get("name", "")
+                    slug = f"{owner}/{rname}"
+                    bp = bare_root / f"{slug}.git"
+                    bp.parent.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(["git", "init", "--bare", str(bp)], check=True, capture_output=True)
+                    self._send(201, {"path": slug, "name": rname, "visibility_level": "Private", "clone_url": f"file://{bp}"})
+                    return
+                self._send(404, {})
+
+        srv, mock_api = self._start_mock_gateway(MockOwnerHandler)
+        try:
+            full_scopes = list(self.cli.CNB_REQUIRED_SCOPES) + [self.cli.CNB_AUTO_CREATE_SCOPE]
+            api_state["introspect"] = {
+                "username": "personal-username",
+                "scopes": full_scopes,
+                "resource": {"range": "select", "type": "group", "path": "scoped-org"},
+            }
+            api_state["groups"] = [{"path": "solo-org"}]
+
+            # 1. Explicit --owner extracts first segment from cnb.cool URLs and preserves subgroups
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", explicit_owner="https://cnb.cool/url-org/clouddive", project_cfg={"CLOUDDIVE_REPO": "cfg-org/r"}, repo_root=fork_git),
+                "url-org",
+            )
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", explicit_owner="https://cnb.cool/url-org/-/settings"),
+                "url-org",
+            )
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", explicit_owner="url-org/sub-team"),
+                "url-org/sub-team",
+            )
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli._resolve_repo_owner("cnb", explicit_owner="https://example.com/not-cnb")
+
+            # 2. Existing CLOUDDIVE_REPO / CLOUDDIVE_SECRETS_REPO beats fork origin
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", project_cfg={"CLOUDDIVE_REPO": "cfg-org/desk"}, repo_root=fork_git),
+                "cfg-org",
+            )
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", secrets_repo="sec-org/secrets", repo_root=fork_git),
+                "sec-org",
+            )
+
+            # 3. Non-upstream CNB fork origin beats introspect resource.path; upstream yuwen-gueen is excluded
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", api_endpoint=mock_api, cnb_token="tok", repo_root=fork_git),
+                "fork-org",
+            )
+            # 4. Upstream excluded -> introspect resource.path (select + group) beats /user/groups
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", api_endpoint=mock_api, cnb_token="tok", repo_root=upstream_git),
+                "scoped-org",
+            )
+
+            # 5a. resource.range=all -> single /user/groups org auto-selected (never personal-username!)
+            api_state["introspect"]["resource"] = {"range": "all"}
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", api_endpoint=mock_api, cnb_token="tok", repo_root=non_git),
+                "solo-org",
+            )
+
+            # 5b. Multiple /user/groups -> returns "" non-interactively and lists candidates; interactive picks by number
+            api_state["groups"] = [{"path": "org-alpha"}, {"path": "org-beta"}]
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", api_endpoint=mock_api, cnb_token="tok", repo_root=non_git),
+                "",
+            )
+            home_multi = Path(self.tmp.name) / "clouddive-home-multi-org"
+            env_multi = self._isolated_home_env(
+                home_multi,
+                CLOUDDIVE_API_ENDPOINT=mock_api,
+                CLOUDDIVE_CNB_GIT_BASE_URL=f"file://{bare_root}",
+            )
+            p_multi_fail = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init", "--backend", "cnb", "--cnb-token", "tok_m", "--create-repo", "--generate-keys"],
+                env=env_multi,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_multi_fail.returncode, 0)
+            self.assertIn("org-alpha", p_multi_fail.stderr)
+            self.assertIn("org-beta", p_multi_fail.stderr)
+
+            p_multi_pick = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init"],
+                input="1\n\npickbot\ntok_m\n2\nn\n\n\n",
+                env=env_multi,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("org-alpha", p_multi_pick.stdout)
+            self.assertIn("org-beta", p_multi_pick.stdout)
+            self.assertEqual(self.cli.parse_env_file(home_multi / "config.env")["CLOUDDIVE_REPO"], "org-beta/clouddive-pickbot")
+
+            # 5c. Zero /user/groups -> never returns username; guides creating an organization
+            api_state["groups"] = []
+            self.assertEqual(
+                self.cli._resolve_repo_owner("cnb", api_endpoint=mock_api, cnb_token="tok", repo_root=non_git),
+                "",
+            )
+            home_zero = Path(self.tmp.name) / "clouddive-home-zero-org"
+            env_zero = self._isolated_home_env(home_zero, CLOUDDIVE_API_ENDPOINT=mock_api)
+            p_zero = subprocess.run(
+                [sys.executable, str(CLI_PATH), "init", "--backend", "cnb", "--cnb-token", "tok_z", "--create-repo", "--generate-keys"],
+                env=env_zero,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_zero.returncode, 0)
+            self.assertNotIn("personal-username", p_zero.stderr)
+            self.assertIn("https://cnb.cool", p_zero.stderr)
+
+            # 6. Pasting a full CNB repo URL into interactive init normalizes to org/repo
+            home_url = Path(self.tmp.name) / "clouddive-home-url-paste"
+            env_url = self._isolated_home_env(home_url, CLOUDDIVE_API_ENDPOINT=mock_api)
+            subprocess.run(
+                [sys.executable, str(CLI_PATH), "init"],
+                input="1\nhttps://cnb.cool/pasted-org/my-desk/-/tree/main\ntok_u\n\n\n",
+                env=env_url,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(self.cli.parse_env_file(home_url / "config.env")["CLOUDDIVE_REPO"], "pasted-org/my-desk")
+
+            # 7. GitHub backend keeps original username behavior unchanged
+            self.assertEqual(
+                self.cli._resolve_repo_owner("github", api_endpoint=mock_api, github_token="gh_tok", repo_root=non_git),
+                "gh-login-user",
+            )
         finally:
             srv.shutdown()
             srv.server_close()

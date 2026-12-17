@@ -117,7 +117,7 @@ REPO_URL=
    - Orca / Claude Code / Codex / Cursor（支持 stdio MCP 的客户端）：配置 stdio `clouddive mcp`（若在 Orca 中同步校验并按需安装 `plugins/orca-clouddive` 插件）；
    - Cindy：Cindy 当前 MCP 设置仅支持 HTTP/SSE（不支持 stdio），直接使用 `clouddive` CLI + 全局 Skill，不要尝试登记 stdio MCP。
 4. 仅在 `doctor` 显示未初始化时：CloudDive 默认采用 `isolated`（每个 Bot 独立私有运行仓，按 `--bot` / `--profile` 命名、重名自动规避）。先询问我选择 CNB（国内免费）还是 GitHub Codespaces（海外免费 60h/月）：
-   - CNB：在 `https://cnb.cool/profile/token` 创 Token（**自动建私仓务必加勾 `group-resource:rw`**），运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（可选 `--secrets-file clouddive-bots.yml`）；
+   - CNB：在 `https://cnb.cool/profile/token` 创 Token（最小必勾 `repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`，**自动建私仓务必加勾 `group-resource:rw`**，`account-profile:r` 可选；使用范围选**「全部资源」或「指定目标组织（Group）」**），运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段，不是用户名/昵称；可选 `--secrets-file clouddive-bots.yml`）；
    - GitHub Codespaces：先运行 `gh auth login -s codespace,repo`（已登录过则 `gh auth refresh -s codespace`；无 `gh` 用预勾 PAT 链接 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`），再运行 `clouddive init --backend github --create-repo --auto-create --generate-keys`（有 `gh` 时自动同步 Codespaces Secrets；切勿把公开 Fork 传给 `--repo`）。
 5. 最后跑 `clouddive doctor` 与 `clouddive profile status` 确认状态（若从首次 GitHub Fork 安装且 `doctor` 提示镜像来自 Fork，提醒在 Actions 启用并运行一次 `Build & Publish CloudDive Image (GHCR)` 且确认 GHCR Package 可被私有仓拉取，或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE`；CNB Fork 镜像尚未推送完成时等待 CI 完成或暂用 `--image docker.cnb.cool/yuwen-gueen/clouddive:latest` / `CLOUDDIVE_IMAGE`；如需配实时语音副驾再引导 `clouddive live setup`）。
 ```
@@ -200,7 +200,9 @@ clouddive live setup
 
 # 新手交互式 3 步初始化向导（选 CNB 国内免费 / GitHub Codespaces 海外免费 -> 直给 Token 链接或自动探测 gh + 只读验活 -> 生成密钥）
 #   CNB Token 创建页：https://cnb.cool/profile/token
-#     最小权限：repo-code:rw, repo-contents:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r（自动建私仓加勾 group-resource:rw）
+#     最小必勾权限：repo-basic-info:r, repo-code:rw, repo-release:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r, account-engage:rw
+#     自动建私仓加勾：group-resource:rw（可选：account-profile:r，仅旧接口回退需要）；使用范围选「全部资源」或「指定目标组织（Group）」
+#     CNB 组织名 = https://cnb.cool/<这里>/clouddive 的第一段（不是用户名/昵称）
 #   GitHub 授权：gh auth login -s codespace,repo（或 gh auth refresh -s codespace）
 #     无 gh 预勾权限 PAT 链接：https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive
 clouddive init

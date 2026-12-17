@@ -46,8 +46,8 @@ Please connect CloudDive for me using CNB (official repo https://cnb.cool/yuwen-
    - Orca / Claude Code / Codex / Cursor (stdio-MCP clients): configure stdio `clouddive mcp` (in Orca, also validate/install `plugins/orca-clouddive` if missing).
    - Cindy (HTTP/SSE MCP only, no stdio): use `clouddive` CLI + global Skill directly; do NOT register a stdio MCP server.
 4. Only if `clouddive doctor --json` shows uninitialized config:
-   - Have me create a CNB token at `https://cnb.cool/profile/token` with minimum scopes (`repo-code:rw`, `repo-contents:rw`, `repo-cnb-trigger:rw`, `repo-cnb-detail:r`, `repo-cnb-history:r`) **plus `group-resource:rw`** for automatic private repo creation.
-   - Run `clouddive init --backend cnb --create-repo --auto-create --generate-keys` (defaults to `isolated` mode — a dedicated private runtime repo per bot; pass `--owner <your-org>` if my CNB group differs from my username, `--bot <name>` to name the repo with automatic collision avoidance via `-2`..`-9` or a 4-char hex suffix, and optionally `--secrets-file clouddive-bots.yml` for zero-click wildcard secrets across future bots).
+   - Have me create a CNB token at `https://cnb.cool/profile/token` with required minimum scopes (`repo-basic-info:r`, `repo-code:rw`, `repo-release:rw`, `repo-cnb-trigger:rw`, `repo-cnb-detail:r`, `repo-cnb-history:r`, `account-engage:rw`), **plus `group-resource:rw`** for automatic private repo creation (optional: `account-profile:r`, legacy `/user` fallback only; `GET /user/token/introspect` needs zero scopes). Set resource scope to **All resources (`all`)** or **Selected organization (`group`)** (NOT `none` or a single repo).
+   - Run `clouddive init --backend cnb --create-repo --auto-create --generate-keys` (defaults to `isolated` mode — a dedicated private runtime repo per bot; note CNB organization = the first path segment of `https://cnb.cool/<here>/clouddive`, not your username/nickname — CLI auto-detects it from config/fork/token/groups, or pass `--owner <your-org>` or a `https://cnb.cool/<your-org>` URL, `--bot <name>` with automatic collision avoidance via `-2`..`-9` or a 4-char hex suffix, and optionally `--secrets-file clouddive-bots.yml` for zero-click wildcard secrets across future bots).
    - If `needsSecretsPaste: true` is returned, show me the returned `secretsFileUrl` and YAML snippet so I can paste it once. Never pass a public repo to `--repo`.
 5. Run `clouddive doctor` and `clouddive profile status` to confirm readiness. (If I also want the optional real-time voice copilot later, guide me with `clouddive live setup`.)
 ```
@@ -88,8 +88,8 @@ Please connect CloudDive for me from my CNB fork (auto-derives `docker.cnb.cool/
    - Orca / Claude Code / Codex / Cursor (stdio-MCP clients): configure stdio `clouddive mcp` (in Orca, also validate/install `plugins/orca-clouddive` if missing).
    - Cindy (HTTP/SSE MCP only, no stdio): use `clouddive` CLI + global Skill directly; do NOT register a stdio MCP server.
 4. Only if `clouddive doctor --json` shows uninitialized config:
-   - Have me create a CNB token at `https://cnb.cool/profile/token` with minimum scopes (`repo-code:rw`, `repo-contents:rw`, `repo-cnb-trigger:rw`, `repo-cnb-detail:r`, `repo-cnb-history:r`) **plus `group-resource:rw`** for automatic private repo creation.
-   - Run `clouddive init --backend cnb --create-repo --auto-create --generate-keys` (defaults to `isolated` mode; pass `--owner <your-org>` if my CNB group differs from my username, `--bot <name>` to name the private runtime repo with automatic collision avoidance, and optionally `--secrets-file clouddive-bots.yml` for wildcard secrets). Never pass a public fork to `--repo`; if `needsSecretsPaste: true` is returned, show `secretsFileUrl` and the YAML snippet so I can paste it once.
+   - Have me create a CNB token at `https://cnb.cool/profile/token` with required minimum scopes (`repo-basic-info:r`, `repo-code:rw`, `repo-release:rw`, `repo-cnb-trigger:rw`, `repo-cnb-detail:r`, `repo-cnb-history:r`, `account-engage:rw`), **plus `group-resource:rw`** for automatic private repo creation (optional: `account-profile:r`, legacy `/user` fallback only). Set resource scope to **All resources (`all`)** or **Selected organization (`group`)** (NOT `none` or a single repo).
+   - Run `clouddive init --backend cnb --create-repo --auto-create --generate-keys` (defaults to `isolated` mode; note CNB organization = the first path segment of `https://cnb.cool/<here>/clouddive`, not your username/nickname — auto-detected from fork origin/token/groups or pass `--owner <your-org>` / `https://cnb.cool/<your-org>`, `--bot <name>` with automatic collision avoidance, and optionally `--secrets-file clouddive-bots.yml` for wildcard secrets). Never pass a public fork to `--repo`; if `needsSecretsPaste: true` is returned, show `secretsFileUrl` and the YAML snippet so I can paste it once.
 5. Run `clouddive doctor` and `clouddive profile status`. If my fork's CNB CI has not finished building and pushing `docker.cnb.cool/<slug>:latest` yet, remind me to wait for CI to finish — or temporarily override with `--image docker.cnb.cool/yuwen-gueen/clouddive:latest` / `CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest`. (Optional voice copilot: `clouddive live setup`.)
 ```
 
@@ -333,9 +333,12 @@ clouddive down --backend github
 1. Create a **private repository** on [CNB (`cnb.cool`)](https://cnb.cool) as your personal cloud desktop runner, e.g., `<your-org>/my-clouddive`.
 2. Copy [`template/.cnb.yml`](template/.cnb.yml) to `.cnb.yml` in the root of your private repo, and update `imports:` to point to your private secrets file.
 3. In your private secrets repository (e.g., `<your-org>/secrets`), create `clouddive.yml` based on [`template/secrets.example.yml`](template/secrets.example.yml) and set `allow_slugs` to `["<your-org>/my-clouddive"]` (optionally uncomment any real-time voice model API keys you want available in the viewer).
-4. Create your `CNB_TOKEN` directly at [`https://cnb.cool/profile/token`](https://cnb.cool/profile/token) with these minimum recommended scopes:
-   - Required minimum scopes: **`repo-code:rw`**, **`repo-contents:rw`**, **`repo-cnb-trigger:rw`**, **`repo-cnb-detail:r`**, **`repo-cnb-history:r`**
-   - Optional (only needed if using automatic private repo creation `--create-repo` / `--auto-create`): **`group-resource:rw`**
+4. Create your `CNB_TOKEN` directly at [`https://cnb.cool/profile/token`](https://cnb.cool/profile/token) with these exact minimum scopes (verified against `api.cnb.cool/swagger.json`; the CNB token page does not support URL query pre-selection):
+   - Required minimum scopes: **`repo-basic-info:r`**, **`repo-code:rw`**, **`repo-release:rw`**, **`repo-cnb-trigger:rw`**, **`repo-cnb-detail:r`**, **`repo-cnb-history:r`**, **`account-engage:rw`**
+   - Auto-create private repo (required for `--create-repo` / `--auto-create`): **`group-resource:rw`**
+   - Optional: **`account-profile:r`** (only needed for legacy `GET /user` fallback; `GET /user/token/introspect` requires zero scopes)
+   - Resource scope: select **All resources (`all`)** or **Selected organization (`group`)** — do NOT choose `none` (public only) or a single repository.
+   - Note: CNB organization = the first path segment of `https://cnb.cool/<here>/clouddive` (not your username/nickname).
 
 #### Step 2: Install Local CLI, Initialize CNB Backend & Verify with `doctor`
 
@@ -356,7 +359,7 @@ clouddive init --backend cnb --owner <your-org> --create-repo --auto-create --ge
 # Or run the interactive 3-step wizard (press Enter on the repo prompt to auto-create one):
 # clouddive init
 
-# Run read-only health check (verifies config, CNB /user token check, 0600 permissions, local tools)
+# Run read-only health check (verifies config, CNB /user/token/introspect scopes & resource range with /user fallback, 0600 permissions, local tools)
 clouddive doctor
 ```
 

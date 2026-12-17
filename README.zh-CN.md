@@ -30,8 +30,8 @@
    - Orca / Claude Code / Codex / Cursor（支持 stdio MCP）：配置 stdio `clouddive mcp`（在 Orca 中同步校验并按需安装 `plugins/orca-clouddive` 插件）；
    - Cindy（MCP 仅支持 HTTP/SSE，不支持 stdio）：直接使用 `clouddive` CLI + 全局 Skill，不要尝试登记 stdio MCP。
 4. 仅在 `clouddive doctor --json` 提示未初始化时：
-   - 引导我在 `https://cnb.cool/profile/token` 创建 CNB Token，勾选最小权限（`repo-code:rw`、`repo-contents:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`）并**务必额外勾选 `group-resource:rw`**（用于自动创建私有仓）。
-   - 运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（默认 `isolated` 模式，每个 Bot 拥有独立私有运行仓；若 CNB 组织名与用户名不同可加 `--owner <your-org>`，可用 `--bot <name>` 命名私有仓且重名自动按 `-2`..`-9` 或 4 位 hex 规避；如需后续新 Bot 零点击复用通配符密钥可加 `--secrets-file clouddive-bots.yml`）。
+   - 引导我在 `https://cnb.cool/profile/token` 创建 CNB Token，勾选最小必勾权限（`repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`），**务必额外勾选 `group-resource:rw`**（用于自动创建私有仓；`account-profile:r` 为可选，仅旧接口回退需要）；使用范围选择**「全部资源」或「指定目标组织（Group）」**（勿选 `none` 仅公开资源或单仓库）。
+   - 运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（默认 `isolated` 模式，每个 Bot 拥有独立私有运行仓；CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段，不是用户名/昵称——CLI 会按配置/Fork/Token/组织列表自动探测，也可用 `--owner <your-org>` 或直接粘贴 `https://cnb.cool/<your-org>` 链接指定；可用 `--bot <name>` 命名私有仓且重名自动按 `-2`..`-9` 或 4 位 hex 规避；如需后续新 Bot 零点击复用通配符密钥可加 `--secrets-file clouddive-bots.yml`）。
    - 若返回 `needsSecretsPaste: true`，把返回的 `secretsFileUrl` 与 YAML 片段展示给我以便一次性粘贴。切勿把公开仓传给 `--repo`。
 5. 运行 `clouddive doctor` 与 `clouddive profile status` 确认状态就绪。（若后续需要可选的实时语音副驾，再引导运行 `clouddive live setup`。）
 ```
@@ -66,8 +66,8 @@ REPO_URL=https://cnb.cool/<your-org>/clouddive
    - Orca / Claude Code / Codex / Cursor（支持 stdio MCP）：配置 stdio `clouddive mcp`（在 Orca 中同步校验并按需安装 `plugins/orca-clouddive` 插件）；
    - Cindy（MCP 仅支持 HTTP/SSE，不支持 stdio）：直接使用 `clouddive` CLI + 全局 Skill，不要尝试登记 stdio MCP。
 4. 仅在 `clouddive doctor --json` 提示未初始化时：
-   - 引导我在 `https://cnb.cool/profile/token` 创建 CNB Token（含最小权限 `repo-code:rw`、`repo-contents:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`，以及自动建私仓必勾的 **`group-resource:rw`**）。
-   - 运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（默认 `isolated` 模式；按需加 `--owner <your-org>`、`--bot <name>` 且重名自动规避，或加 `--secrets-file clouddive-bots.yml` 复用通配符密钥）。切勿把公开 Fork 传给 `--repo`；若返回 `needsSecretsPaste: true`，展示返回的 `secretsFileUrl` 与 YAML 片段以便一次性粘贴。
+   - 引导我在 `https://cnb.cool/profile/token` 创建 CNB Token（最小必勾权限：`repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`；自动建私仓必勾 **`group-resource:rw`**；`account-profile:r` 可选；使用范围选**「全部资源」或「指定目标组织（Group）」**，勿选 `none` 或单仓库）。
+   - 运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（默认 `isolated` 模式；CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段，不是用户名/昵称；按需加 `--owner <your-org>`、`--bot <name>` 且重名自动规避，或加 `--secrets-file clouddive-bots.yml` 复用通配符密钥）。切勿把公开 Fork 传给 `--repo`；若返回 `needsSecretsPaste: true`，展示返回的 `secretsFileUrl` 与 YAML 片段以便一次性粘贴。
 5. 运行 `clouddive doctor` 与 `clouddive profile status`。若我的 Fork 尚未完成 CNB CI 镜像构建与推送（`docker.cnb.cool/<slug>:latest`），提醒我等待 CI 完成，或暂用 `--image docker.cnb.cool/yuwen-gueen/clouddive:latest` / `CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest` 兜底。（可选实时语音副驾：`clouddive live setup`。）
 ```
 
@@ -263,9 +263,12 @@ flowchart LR
 1. 在 [CNB (`cnb.cool`)](https://cnb.cool) 新建一个**私有仓库**作为你的个人云桌面运行仓，例如 `<你的组织>/my-clouddive`。
 2. 复制本仓库的 [`template/.cnb.yml`](template/.cnb.yml) 到你的私有仓库根目录 `.cnb.yml`，将其中 `imports:` 的地址改成你自己的私有密钥文件地址。
 3. 在你自己的私有密钥仓库（如 `<你的组织>/secrets`）中，参考 [`template/secrets.example.yml`](template/secrets.example.yml) 新建 `clouddive.yml`，并将 `allow_slugs` 改成 `["<你的组织>/my-clouddive"]`（如需手机/电脑直接开麦语音副驾驶，可在此文件按注释补充任意 1 个或多个实时模型 Key）。
-4. 打开 CNB Token 创建直达页 [`https://cnb.cool/profile/token`](https://cnb.cool/profile/token) 生成 `CNB_TOKEN`，按需勾选最小权限：
-   - **最小必勾权限**：`repo-code:rw`、`repo-contents:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`
-   - **可选（多 Bot 自动建私有仓 `--create-repo` / `--auto-create` 需要）**：额外勾选 `group-resource:rw`
+4. 打开 CNB Token 创建直达页 [`https://cnb.cool/profile/token`](https://cnb.cool/profile/token) 生成 `CNB_TOKEN`（已对照 `api.cnb.cool/swagger.json` 核实；CNB Token 页面暂不支持 URL 参数预勾选）：
+   - **最小必勾权限**：`repo-basic-info:r`（读仓库与私有性校验）、`repo-code:rw`（读写 `.cnb.yml`）、`repo-release:rw`（加密存档 Release 读写）、`repo-cnb-trigger:rw`（启停云桌面与查构建状态/日志）、`repo-cnb-detail:r`（获取访问地址）、`repo-cnb-history:r`（查构建历史）、`account-engage:rw`（列出/停删云桌面与探测顶层组织）
+   - **自动建私有仓必勾（`--create-repo` / `--auto-create` 需要）**：额外勾选 `group-resource:rw`
+   - **可选**：`account-profile:r`（仅旧接口回退 `GET /user` 时需要；`GET /user/token/introspect` 为零 scope）
+   - **使用范围**：选择**「全部资源」**或**「指定目标组织（Group）」**（勿选 `none` 仅公开资源或单个仓库）
+   - CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段（不是用户名/昵称）。
 
 #### 第 2 步：安装本机 CLI、初始化 CNB 配置并运行 `doctor` 体检
 
@@ -290,7 +293,7 @@ clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create 
 # 方式 3：直接运行交互式 3 步新手向导（仓库留空直接回车即可引导自动建私有仓）：
 # clouddive init
 
-# 一键只读体检（校验配置、CNB /user 验活、secrets.env 0600 权限与本机依赖，绝不打印密钥）
+# 一键只读体检（校验配置、CNB /user/token/introspect 权限与资源范围及 /user 回退、secrets.env 0600 权限与本机依赖，绝不打印密钥）
 clouddive doctor
 ```
 

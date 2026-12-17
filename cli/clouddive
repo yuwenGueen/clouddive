@@ -50,14 +50,35 @@ LIVE_PORT_SCAN_END = 18920
 DEFAULT_STATE_TAG = "state-store"
 DEFAULT_BRANCH = "main"
 CNB_TOKEN_CREATE_URL = "https://cnb.cool/profile/token"
+DEFAULT_CNB_UPSTREAM_ORG = "yuwen-gueen"
 CNB_REQUIRED_SCOPES = (
+    "repo-basic-info:r",
     "repo-code:rw",
-    "repo-contents:rw",
+    "repo-release:rw",
     "repo-cnb-trigger:rw",
     "repo-cnb-detail:r",
     "repo-cnb-history:r",
+    "account-engage:rw",
 )
 CNB_AUTO_CREATE_SCOPE = "group-resource:rw"
+CNB_OPTIONAL_SCOPES = ("account-profile:r",)
+CNB_SCOPE_PURPOSES = {
+    "repo-basic-info:r": "read repository metadata and verify privacy (GET /{repo})",
+    "repo-code:rw": "read .cnb.yml and push bootstrap config via git",
+    "repo-release:rw": "read/write/clean encrypted state archives in Releases",
+    "repo-cnb-trigger:rw": "start/stop workspaces and inspect build status/stage logs",
+    "repo-cnb-detail:r": "fetch workspace access and WebIDE URLs",
+    "repo-cnb-history:r": "query workspace build history logs",
+    "account-engage:rw": "list/stop/delete workspaces and discover top-level organizations",
+    "group-resource:rw": "auto-create private repositories under a CNB organization",
+    "account-profile:r": "optional fallback for legacy GET /user lookup (introspect requires zero scopes)",
+}
+CNB_RESOURCE_SCOPE_HINT = (
+    "Resource scope (使用范围): select '全部资源' (all) or '指定目标组织 (Group)' (select -> group), "
+    "NOT 'none' (public only) or a single repository."
+)
+CNB_ORG_NAME_HINT = "CNB 组织名 = https://cnb.cool/<这里>/clouddive 的第一段（不是用户名/昵称）。"
+CNB_EXPIRY_WARN_DAYS = 14
 GITHUB_TOKEN_CREATE_URL = "https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive"
 GITHUB_REQUIRED_SCOPES = ("repo", "codespace")
 GITHUB_ACTIVE_STATES = {
@@ -950,8 +971,10 @@ def _format_unconfigured_repo_error():
         "CLOUDDIVE_REPO is not configured yet. Choose one of the two supported backends to initialize:\n"
         "  Option 1 · CNB (China free direct):\n"
         f"    1) Create CNB token: {CNB_TOKEN_CREATE_URL}\n"
-        f"       Recommended scopes: {', '.join(CNB_REQUIRED_SCOPES)} "
-        f"(add {CNB_AUTO_CREATE_SCOPE} for automatic private repo creation)\n"
+        f"       Required scopes: {', '.join(CNB_REQUIRED_SCOPES)}\n"
+        f"       Auto-create private repo: add {CNB_AUTO_CREATE_SCOPE} (optional: {', '.join(CNB_OPTIONAL_SCOPES)})\n"
+        f"       {CNB_RESOURCE_SCOPE_HINT}\n"
+        f"       {CNB_ORG_NAME_HINT}\n"
         "    2) Run: clouddive init --backend cnb --repo <org>/<private-repo> --generate-keys\n"
         "       (or auto-create a private repo: clouddive init --backend cnb --owner <org> --create-repo --auto-create --generate-keys)\n"
         "  Option 2 · GitHub Codespaces (Global free 60h/mo):\n"
@@ -966,8 +989,10 @@ def _format_unconfigured_repo_error():
 def _format_missing_cnb_token_error(prefix="CNB_TOKEN is missing."):
     return (
         f"{prefix} Create a CNB Personal Access Token at {CNB_TOKEN_CREATE_URL}\n"
-        f"  Minimum recommended scopes: {', '.join(CNB_REQUIRED_SCOPES)}\n"
-        f"  Optional (for automatic private repo creation): {CNB_AUTO_CREATE_SCOPE}\n"
+        f"  Required scopes: {', '.join(CNB_REQUIRED_SCOPES)}\n"
+        f"  Auto-create private repo (--create-repo / --auto-create): {CNB_AUTO_CREATE_SCOPE}\n"
+        f"  Optional: {', '.join(CNB_OPTIONAL_SCOPES)} (legacy /user fallback only)\n"
+        f"  {CNB_RESOURCE_SCOPE_HINT}\n"
         "  Then run `clouddive init --backend cnb` or set CNB_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
     )
 
@@ -1319,7 +1344,135 @@ def http_json(method, url, token=None, body=None, timeout=30, extra_headers=None
     return status, data
 
 
+def _cnb_scope_satisfied(granted_set, required):
+    """Return True if a granted CNB scope set satisfies `required` (':rw' satisfies ':r')."""
+    if required in granted_set:
+        return True
+    if required.endswith(":r"):
+        return f"{required[:-2]}:rw" in granted_set
+    return False
+
+
+def _format_cnb_scopes_with_purpose(scopes):
+    parts = []
+    for s in scopes:
+        purpose = CNB_SCOPE_PURPOSES.get(s)
+        parts.append(f"{s} ({purpose})" if purpose else s)
+    return "; ".join(parts)
+
+
+def _parse_cnb_expiry(expired_at_raw):
+    raw = str(expired_at_raw or "").strip()
+    if not raw:
+        return {"expiresAt": "", "expiresSoon": False, "expired": False, "expiresInDays": None, "expiryWarning": ""}
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        remaining_sec = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    except ValueError:
+        return {"expiresAt": raw, "expiresSoon": False, "expired": False, "expiresInDays": None, "expiryWarning": ""}
+    if remaining_sec <= 0:
+        return {
+            "expiresAt": raw,
+            "expiresSoon": True,
+            "expired": True,
+            "expiresInDays": 0,
+            "expiryWarning": f"CNB token expired at {raw}. Regenerate it at {CNB_TOKEN_CREATE_URL}.",
+        }
+    days_float = remaining_sec / 86400.0
+    if days_float <= CNB_EXPIRY_WARN_DAYS:
+        days_int = max(1, int(days_float))
+        label = "<1 day" if days_float < 1.0 else (f"{days_int} day" if days_int == 1 else f"{days_int} days")
+        return {
+            "expiresAt": raw,
+            "expiresSoon": True,
+            "expired": False,
+            "expiresInDays": round(days_float, 1),
+            "expiryWarning": f"CNB token expires in {label} ({raw}). Rotate it soon at {CNB_TOKEN_CREATE_URL}.",
+        }
+    return {
+        "expiresAt": raw,
+        "expiresSoon": False,
+        "expired": False,
+        "expiresInDays": round(days_float, 1),
+        "expiryWarning": "",
+    }
+
+
+def _evaluate_cnb_resource_scope(resource):
+    """Evaluate introspect `resource` object ({range, type, path})."""
+    if not isinstance(resource, dict) or not resource.get("range"):
+        return {
+            "resource": resource if isinstance(resource, dict) else None,
+            "resourceOk": None,
+            "resourceIssue": None,
+            "resourceMessage": "",
+        }
+    r_range = str(resource.get("range") or "").strip().lower()
+    r_type = str(resource.get("type") or "").strip().lower()
+    r_path = str(resource.get("path") or "").strip().strip("/")
+    clean_res = {"range": r_range}
+    if r_type:
+        clean_res["type"] = r_type
+    if r_path:
+        clean_res["path"] = r_path
+
+    if r_range == "all":
+        return {"resource": clean_res, "resourceOk": True, "resourceIssue": None, "resourceMessage": ""}
+    if r_range == "none":
+        return {
+            "resource": clean_res,
+            "resourceOk": False,
+            "resourceIssue": "none",
+            "resourceMessage": (
+                "CNB token resource scope is 'none' (public resources only / 仅公开资源). "
+                "Recreate the token and select '全部资源' (all) or '指定目标组织 (Group)'."
+            ),
+        }
+    if r_range == "select":
+        if r_type == "group" and r_path:
+            return {"resource": clean_res, "resourceOk": True, "resourceIssue": None, "resourceMessage": ""}
+        if r_type == "group" and not r_path:
+            return {
+                "resource": clean_res,
+                "resourceOk": False,
+                "resourceIssue": "select_empty",
+                "resourceMessage": (
+                    "CNB token resource scope is 'select' (group) without a target path. "
+                    "Select '全部资源' (all) or a valid target organization (Group)."
+                ),
+            }
+        kind_desc = f"single repository '{r_path}'" if r_type == "repo" and r_path else (
+            "a single repository" if r_type == "repo" else f"resource type '{r_type or 'unknown'}'"
+        )
+        return {
+            "resource": clean_res,
+            "resourceOk": False,
+            "resourceIssue": f"select_{r_type or 'unknown'}",
+            "resourceMessage": (
+                f"CNB token resource scope is restricted to {kind_desc} (range=select, type={r_type or 'unknown'}). "
+                "CloudDive needs access across the organization (runtime repo, secrets repo, and optional auto-created repos); "
+                "select '全部资源' (all) or '指定目标组织 (Group)'."
+            ),
+        }
+    return {
+        "resource": clean_res,
+        "resourceOk": None,
+        "resourceIssue": f"unknown_{r_range}",
+        "resourceMessage": "",
+    }
+
+
+def _fetch_cnb_introspect(cnb_token, api_endpoint=DEFAULT_API_ENDPOINT, timeout=10):
+    base = str(api_endpoint or DEFAULT_API_ENDPOINT).rstrip("/")
+    headers = {"Accept": "application/vnd.cnb.api+json, application/json"}
+    return http_json_with_headers("GET", f"{base}/user/token/introspect", token=cnb_token, timeout=timeout, extra_headers=headers)
+
+
 def verify_cnb_token(cnb_token, api_endpoint=DEFAULT_API_ENDPOINT, timeout=10):
+    """Verify CNB token via zero-scope GET /user/token/introspect, falling back to GET /user when unavailable."""
     token = str(cnb_token or "").strip()
     if not token:
         return {
@@ -1329,9 +1482,9 @@ def verify_cnb_token(cnb_token, api_endpoint=DEFAULT_API_ENDPOINT, timeout=10):
             "status": "missing",
             "message": "CNB_TOKEN is missing.",
         }
-    url = f"{str(api_endpoint or DEFAULT_API_ENDPOINT).rstrip('/')}/user"
+    base = str(api_endpoint or DEFAULT_API_ENDPOINT).rstrip("/")
     try:
-        st, data, _headers = http_json_with_headers("GET", url, token=token, timeout=timeout)
+        st, data, _headers = _fetch_cnb_introspect(token, api_endpoint=base, timeout=timeout)
     except (CloudDiveError, OSError, TimeoutError) as err:
         return {
             "checked": True,
@@ -1341,34 +1494,166 @@ def verify_cnb_token(cnb_token, api_endpoint=DEFAULT_API_ENDPOINT, timeout=10):
             "status": "network_error",
             "message": _sanitize_secret_text(str(err), token),
         }
-    if st == 200:
+
+    if st == 200 and isinstance(data, dict):
+        username = str(data.get("username") or "").strip()
+        token_type = str(data.get("token_type") or "").strip()
+        raw_scopes = data.get("scopes")
+        scopes_known = isinstance(raw_scopes, list)
+        scopes = [str(s).strip() for s in raw_scopes if str(s).strip()] if scopes_known else []
+        scope_set = set(scopes)
+
+        if scopes_known:
+            missing_scopes = [s for s in CNB_REQUIRED_SCOPES if not _cnb_scope_satisfied(scope_set, s)]
+            has_auto_create = _cnb_scope_satisfied(scope_set, CNB_AUTO_CREATE_SCOPE)
+            missing_auto_create = [] if has_auto_create else [CNB_AUTO_CREATE_SCOPE]
+            scopes_ok = len(missing_scopes) == 0
+        else:
+            missing_scopes = []
+            has_auto_create = None
+            missing_auto_create = []
+            scopes_ok = True
+
+        res_eval = _evaluate_cnb_resource_scope(data.get("resource"))
+        resource_ok = res_eval["resourceOk"]
+        exp_eval = _parse_cnb_expiry(data.get("expired_at"))
+
+        overall_ok = scopes_ok and (resource_ok is not False) and (not exp_eval["expired"])
+        problems = []
+        if missing_scopes:
+            problems.append(f"missing required scope(s): {_format_cnb_scopes_with_purpose(missing_scopes)}")
+        if resource_ok is False and res_eval["resourceMessage"]:
+            problems.append(res_eval["resourceMessage"])
+        if exp_eval["expired"]:
+            problems.append(exp_eval["expiryWarning"])
+
+        who = f"user: {username}" if username else (f"type: {token_type}" if token_type else "")
+        res_obj = res_eval["resource"] or {}
+        if res_obj.get("range") == "select" and res_obj.get("type") == "group" and res_obj.get("path"):
+            res_label = f"group:{res_obj['path']}"
+        elif res_obj.get("range"):
+            res_label = res_obj["range"]
+        else:
+            res_label = ""
+        meta_bits = [b for b in (who, f"resource: {res_label}" if res_label else "") if b]
+        meta_str = f" ({'; '.join(meta_bits)})" if meta_bits else ""
+
+        if overall_ok:
+            msg = f"CNB token verified via introspect{meta_str}."
+            if missing_auto_create:
+                msg += f" Optional auto-create scope missing: {CNB_AUTO_CREATE_SCOPE} (needed for --create-repo / --auto-create)."
+            if exp_eval["expiryWarning"]:
+                msg += f" {exp_eval['expiryWarning']}"
+            status_code = "ok"
+        else:
+            msg = f"CNB token authenticated{meta_str}, but " + "; ".join(problems)
+            status_code = "expired" if exp_eval["expired"] else ("missing_scopes" if missing_scopes else "invalid_resource")
+
+        return {
+            "checked": True,
+            "ok": overall_ok,
+            "authenticated": True,
+            "httpStatus": 200,
+            "verificationMethod": "introspect",
+            "user": username,
+            "username": username,
+            "tokenType": token_type,
+            "scopesKnown": scopes_known,
+            "scopes": scopes,
+            "scopesOk": scopes_ok,
+            "missingScopes": missing_scopes,
+            "missingScopeDetails": {s: CNB_SCOPE_PURPOSES.get(s, "") for s in missing_scopes},
+            "hasAutoCreateScope": has_auto_create,
+            "missingAutoCreateScopes": missing_auto_create,
+            "resource": res_eval["resource"],
+            "resourceOk": resource_ok,
+            "resourceIssue": res_eval["resourceIssue"],
+            "resourceMessage": res_eval["resourceMessage"],
+            "expiresAt": exp_eval["expiresAt"],
+            "expiresSoon": exp_eval["expiresSoon"],
+            "expired": exp_eval["expired"],
+            "expiresInDays": exp_eval["expiresInDays"],
+            "expiryWarning": exp_eval["expiryWarning"],
+            "status": status_code,
+            "message": msg,
+        }
+
+    if st == 401:
+        detail = ""
+        if isinstance(data, dict):
+            detail = str(data.get("errmsg") or data.get("message") or data.get("error") or "").strip()
+        detail = _sanitize_secret_text(detail, token)
+        suffix = f": {detail}" if detail else ""
+        return {
+            "checked": True,
+            "ok": False,
+            "authenticated": False,
+            "httpStatus": st,
+            "verificationMethod": "introspect",
+            "status": "unauthorized",
+            "message": f"CNB API rejected token (HTTP {st}{suffix}).",
+        }
+
+    # Graceful fallback to legacy GET /user (requires optional account-profile:r) when introspect returns 404/unsupported.
+    url = f"{base}/user"
+    try:
+        ust, udata, _headers = http_json_with_headers("GET", url, token=token, timeout=timeout)
+    except (CloudDiveError, OSError, TimeoutError) as err:
+        return {
+            "checked": True,
+            "ok": False,
+            "authenticated": False,
+            "networkError": True,
+            "verificationMethod": "user_fallback",
+            "status": "network_error",
+            "message": _sanitize_secret_text(str(err), token),
+        }
+    if ust == 200:
         user = ""
         username = ""
-        if isinstance(data, dict):
-            username = str(data.get("username") or data.get("login") or "").strip()
-            user = str(data.get("username") or data.get("nickname") or data.get("name") or data.get("login") or "").strip()
+        if isinstance(udata, dict):
+            username = str(udata.get("username") or udata.get("login") or "").strip()
+            user = str(udata.get("username") or udata.get("nickname") or udata.get("name") or udata.get("login") or "").strip()
         return {
             "checked": True,
             "ok": True,
             "authenticated": True,
-            "httpStatus": st,
+            "httpStatus": ust,
+            "verificationMethod": "user_fallback",
             "user": user,
             "username": username,
+            "scopesKnown": False,
+            "scopes": [],
+            "missingScopes": [],
+            "hasAutoCreateScope": None,
+            "missingAutoCreateScopes": [],
+            "resource": None,
+            "resourceOk": None,
             "status": "ok",
-            "message": f"CNB token verified (user: {user})." if user else "CNB token verified.",
+            "message": (
+                f"CNB token verified via /user fallback (user: {user}; scopes could not be inspected)."
+                if user
+                else "CNB token verified via /user fallback (scopes could not be inspected)."
+            ),
         }
     detail = ""
-    if isinstance(data, dict):
-        detail = str(data.get("errmsg") or data.get("message") or data.get("error") or "").strip()
+    if isinstance(udata, dict):
+        detail = str(udata.get("errmsg") or udata.get("message") or udata.get("error") or "").strip()
     detail = _sanitize_secret_text(detail, token)
     suffix = f": {detail}" if detail else ""
+    note = " (Note: account-profile:r is optional and only required when /user/token/introspect is unavailable.)" if ust == 403 else ""
     return {
         "checked": True,
         "ok": False,
         "authenticated": False,
-        "httpStatus": st,
-        "status": "unauthorized" if st in (401, 403) else "http_error",
-        "message": f"CNB API rejected token (HTTP {st}{suffix})." if st in (401, 403) else f"CNB API returned HTTP {st}{suffix}.",
+        "httpStatus": ust,
+        "verificationMethod": "user_fallback",
+        "status": "unauthorized" if ust in (401, 403) else "http_error",
+        "message": (
+            f"CNB API rejected token (HTTP {ust}{suffix}).{note}"
+            if ust in (401, 403)
+            else f"CNB API returned HTTP {ust}{suffix}."
+        ),
     }
 
 
@@ -2321,6 +2606,13 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         backend or existing_cfg.get("CLOUDDIVE_BACKEND") or cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND
     )
     explicit_repo = str(repo or "").strip().strip("/")
+    if final_backend == "cnb" and explicit_repo:
+        parsed_kind, parsed_val = _normalize_cnb_repo_input(explicit_repo)
+        if parsed_kind == "repo":
+            explicit_repo = parsed_val
+        elif parsed_kind == "owner" and not owner:
+            owner = parsed_val
+            explicit_repo = ""
     bound_repo = str(existing_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
     if bool(create_repo) and not explicit_repo and bool(backend) and prev_backend != final_backend:
         bound_repo = ""
@@ -2432,16 +2724,40 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             else:
                 example = "your-user/my-clouddive" if final_backend == "github" else "your-org/my-clouddive"
                 label = "Private GitHub repo slug" if final_backend == "github" else "Private CNB repo slug"
+                if final_backend == "cnb":
+                    _say(f"  {CNB_ORG_NAME_HINT}")
+                    _say("  提示：支持直接粘贴仓库/组织链接（如 https://cnb.cool/<org>/my-clouddive 或 https://cnb.cool/<org>），也支持留空自动探测。")
                 if final_repo or is_subprofile:
                     val = _prompt_line(f"{label} (e.g. {example}) [{final_repo}]: ", quiet_stdout=quiet_stdout)
                 else:
                     val = _prompt_line(
-                        f"{label} (e.g. {example}; press Enter to auto-create a new private repo): ",
+                        f"{label} (e.g. {example}; 支持直接粘贴仓库/组织链接，留空回车自动探测并建私有仓): "
+                        if final_backend == "cnb"
+                        else f"{label} (e.g. {example}; press Enter to auto-create a new private repo): ",
                         quiet_stdout=quiet_stdout,
                     )
                 if val:
-                    final_repo = val.strip("/")
-                    explicit_repo = final_repo
+                    if final_backend == "cnb":
+                        p_kind, p_val = _normalize_cnb_repo_input(val)
+                        if p_kind == "owner" and not is_subprofile:
+                            effective_owner = p_val
+                            effective_create_repo = True
+                            final_repo = ""
+                            explicit_repo = ""
+                            if not effective_bot_name:
+                                bval = _prompt_line(
+                                    "Bot/workspace name for new private repo [default]: ",
+                                    quiet_stdout=quiet_stdout,
+                                )
+                                if bval:
+                                    effective_bot_name = bval
+                            _say(f"  ✓ Using CNB organization '{p_val}'; will create an isolated private repository after Step 2.")
+                        else:
+                            final_repo = p_val
+                            explicit_repo = final_repo
+                    else:
+                        final_repo = val.strip("/")
+                        explicit_repo = final_repo
                 elif not final_repo and not is_subprofile:
                     effective_create_repo = True
                     if not effective_bot_name:
@@ -2528,62 +2844,121 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         else:
             if not cnb_token:
                 _say(f"  Create a CNB Personal Access Token at: {CNB_TOKEN_CREATE_URL}")
-                _say(f"  Minimum recommended scopes: {', '.join(CNB_REQUIRED_SCOPES)}")
+                _say(f"  Required scopes: {', '.join(CNB_REQUIRED_SCOPES)}")
                 if effective_create_repo:
                     _say(f"  Required for automatic private repo creation: {CNB_AUTO_CREATE_SCOPE}")
                 else:
-                    _say(f"  Optional (for automatic private repo creation): {CNB_AUTO_CREATE_SCOPE}")
+                    _say(f"  Auto-create private repo (optional): {CNB_AUTO_CREATE_SCOPE}")
+                _say(f"  Optional: {', '.join(CNB_OPTIONAL_SCOPES)} (legacy /user fallback only)")
+                _say(f"  {CNB_RESOURCE_SCOPE_HINT}")
                 prompt = "CNB Personal Access Token (leave blank to keep existing): " if final_cnb_token else "CNB Personal Access Token: "
                 val = _prompt_secret(prompt, quiet_stdout=quiet_stdout)
                 if val:
                     final_cnb_token = val
             if final_cnb_token and not skip_verify:
+                def _report_cnb_verification(tv):
+                    if tv.get("ok"):
+                        _say(f"  ✓ {tv['message']}")
+                        if effective_create_repo and tv.get("missingAutoCreateScopes"):
+                            _say(
+                                f"  ⚠ Note: missing `{CNB_AUTO_CREATE_SCOPE}` "
+                                f"({CNB_SCOPE_PURPOSES[CNB_AUTO_CREATE_SCOPE]}) — required for --create-repo."
+                            )
+                        return True
+                    if tv.get("networkError"):
+                        _say(f"  ⚠ Could not verify CNB token online ({tv['message']}); continuing.")
+                        return True
+                    _say(f"  ⚠ WARNING: {tv['message']}")
+                    if tv.get("authenticated"):
+                        if tv.get("missingScopes"):
+                            _say(f"    Missing scopes: {_format_cnb_scopes_with_purpose(tv['missingScopes'])}")
+                        if effective_create_repo and tv.get("missingAutoCreateScopes"):
+                            _say(
+                                f"    Auto-create scope missing: {CNB_AUTO_CREATE_SCOPE} "
+                                f"({CNB_SCOPE_PURPOSES[CNB_AUTO_CREATE_SCOPE]})"
+                            )
+                        if tv.get("resourceOk") is False:
+                            _say(f"    {CNB_RESOURCE_SCOPE_HINT}")
+                    _say(f"    Update/recreate token at: {CNB_TOKEN_CREATE_URL}")
+                    return False
+
                 token_verification = verify_cnb_token(final_cnb_token, api_endpoint=verify_cnb_endpoint)
-                if token_verification.get("ok"):
-                    _say(f"  ✓ {token_verification['message']}")
-                elif token_verification.get("networkError"):
-                    _say(f"  ⚠ Could not verify CNB token online ({token_verification['message']}); continuing.")
-                else:
-                    _say(f"  ⚠ WARNING: {token_verification['message']} Check scopes at {CNB_TOKEN_CREATE_URL}.")
-                    if not cnb_token:
-                        retry_tok = _prompt_secret(
-                            "Paste a different CNB Token to retry (Enter to continue anyway): ",
-                            quiet_stdout=quiet_stdout,
-                        )
-                        if retry_tok:
-                            final_cnb_token = retry_tok
-                            token_verification = verify_cnb_token(final_cnb_token, api_endpoint=verify_cnb_endpoint)
-                            if token_verification.get("ok"):
-                                _say(f"  ✓ {token_verification['message']}")
-                            else:
-                                _say(f"  ⚠ WARNING: {token_verification['message']}")
+                if not _report_cnb_verification(token_verification) and not cnb_token:
+                    retry_tok = _prompt_secret(
+                        "Paste a different CNB Token to retry (Enter to continue anyway): ",
+                        quiet_stdout=quiet_stdout,
+                    )
+                    if retry_tok:
+                        final_cnb_token = retry_tok
+                        token_verification = verify_cnb_token(final_cnb_token, api_endpoint=verify_cnb_endpoint)
+                        _report_cnb_verification(token_verification)
 
         if effective_create_repo and not is_subprofile:
             if final_backend == "cnb" and not final_cnb_token and env.get("CNB_TOKEN"):
                 final_cnb_token = env["CNB_TOKEN"].strip()
             if not final_repo and not effective_owner:
-                hint_owner = _resolve_repo_owner(
-                    final_backend,
-                    project_cfg=project_cfg,
-                    root_cfg=root_cfg,
-                    secrets_repo=explicit_secrets_repo or existing_cfg.get("CLOUDDIVE_SECRETS_REPO"),
-                    api_endpoint=verify_gh_endpoint if final_backend == "github" else verify_cnb_endpoint,
-                    cnb_token=final_cnb_token,
-                    github_token=final_gh_token,
-                    token_verification=token_verification,
-                )
                 if final_backend == "cnb":
-                    ow_prompt = (
-                        f"CNB organization / owner slug for new private repo [{hint_owner}]: "
-                        if hint_owner
-                        else "CNB organization / owner slug for new private repo (e.g. your-org): "
+                    owner_info = _resolve_cnb_owner_details(
+                        project_cfg=project_cfg,
+                        root_cfg=root_cfg,
+                        secrets_repo=explicit_secrets_repo or existing_cfg.get("CLOUDDIVE_SECRETS_REPO"),
+                        api_endpoint=verify_cnb_endpoint,
+                        cnb_token=final_cnb_token,
+                        token_verification=token_verification,
+                        env=env,
                     )
-                    oval = _prompt_line(ow_prompt, quiet_stdout=quiet_stdout)
-                    effective_owner = oval.strip("/") if oval else hint_owner
-                elif not hint_owner:
-                    oval = _prompt_line("GitHub owner/user slug for new private repo: ", quiet_stdout=quiet_stdout)
-                    if oval:
-                        effective_owner = oval.strip("/")
+                    hint_owner = owner_info.get("owner") or ""
+                    candidates = owner_info.get("candidates") or []
+                    _say(f"  {CNB_ORG_NAME_HINT}")
+                    if hint_owner:
+                        ow_prompt = (
+                            f"CNB organization slug/URL [{hint_owner}] "
+                            "(支持直接粘贴仓库/组织链接，留空回车使用自动探测结果): "
+                        )
+                        oval = _prompt_line(ow_prompt, quiet_stdout=quiet_stdout)
+                        effective_owner = _normalize_owner_input("cnb", oval) if oval else hint_owner
+                    elif len(candidates) > 1:
+                        _say("  Multiple CNB organizations detected; choose a number or paste an org slug/URL:")
+                        for idx, cand in enumerate(candidates, 1):
+                            _say(f"    {idx}. {cand}")
+                        oval = _prompt_line(
+                            f"Select organization (1-{len(candidates)}) or paste CNB org slug/URL: ",
+                            quiet_stdout=quiet_stdout,
+                        )
+                        if oval:
+                            if oval.strip().isdigit():
+                                pick = int(oval.strip())
+                                if 1 <= pick <= len(candidates):
+                                    effective_owner = candidates[pick - 1]
+                                else:
+                                    raise CloudDiveError(f"Selection '{oval}' out of range (1-{len(candidates)}).")
+                            else:
+                                effective_owner = _normalize_owner_input("cnb", oval)
+                    else:
+                        if owner_info.get("groupsError"):
+                            _say(f"  ⚠ Could not list CNB organizations automatically ({owner_info['groupsError']}).")
+                        else:
+                            _say("  No CNB organization (Group) found. CNB repositories must live under an organization — create one at https://cnb.cool first.")
+                        oval = _prompt_line(
+                            "CNB organization slug/URL (支持直接粘贴 https://cnb.cool/<org> 链接，或留空退出): ",
+                            quiet_stdout=quiet_stdout,
+                        )
+                        if oval:
+                            effective_owner = _normalize_owner_input("cnb", oval)
+                else:
+                    hint_owner = _resolve_repo_owner(
+                        final_backend,
+                        project_cfg=project_cfg,
+                        root_cfg=root_cfg,
+                        api_endpoint=verify_gh_endpoint,
+                        github_token=final_gh_token,
+                        token_verification=token_verification,
+                        env=env,
+                    )
+                    if not hint_owner:
+                        oval = _prompt_line("GitHub owner/user slug for new private repo: ", quiet_stdout=quiet_stdout)
+                        if oval:
+                            effective_owner = oval.strip("/")
             if effective_auto_create is None and not existing_cfg.get("CLOUDDIVE_AUTO_CREATE_REPO"):
                 ac_val = _prompt_line(
                     "Auto-create a private repo for future new bots on `clouddive up`? [y/N]: ",
@@ -2693,28 +3068,43 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         ).split("/", 1)[1]
         avoid_collision = not explicit_repo and not bound_repo
         if not final_repo:
-            resolved_owner = _resolve_repo_owner(
-                final_backend,
-                explicit_owner=effective_owner or None,
-                project_cfg=project_cfg,
-                root_cfg=root_cfg,
-                secrets_repo=explicit_secrets_repo or existing_cfg.get("CLOUDDIVE_SECRETS_REPO"),
-                api_endpoint=verify_gh_endpoint if final_backend == "github" else verify_cnb_endpoint,
-                cnb_token=final_cnb_token,
-                github_token=final_gh_token,
-                token_verification=token_verification,
-            )
-            if not resolved_owner:
-                if final_backend == "github" and not final_gh_token:
-                    raise CloudDiveError(
-                        _format_missing_github_token_error(
-                            "GITHUB_TOKEN is required to resolve your GitHub username and auto-create a private repository."
-                        )
-                    )
-                raise CloudDiveError(
-                    f"Cannot derive private repository owner for {final_backend}. "
-                    f"Pass --owner <owner> or --repo <owner>/{derived_leaf} explicitly (or provide a valid platform token)."
+            if final_backend == "cnb":
+                owner_info = _resolve_cnb_owner_details(
+                    explicit_owner=effective_owner or None,
+                    project_cfg=project_cfg,
+                    root_cfg=root_cfg,
+                    secrets_repo=explicit_secrets_repo or existing_cfg.get("CLOUDDIVE_SECRETS_REPO"),
+                    api_endpoint=verify_cnb_endpoint,
+                    cnb_token=final_cnb_token,
+                    token_verification=token_verification,
+                    env=env,
                 )
+                resolved_owner = owner_info.get("owner") or ""
+                if not resolved_owner:
+                    err_msg, err_details = _format_cnb_owner_resolution_error(owner_info, derived_leaf=derived_leaf)
+                    raise CloudDiveError(err_msg, details=err_details)
+            else:
+                resolved_owner = _resolve_repo_owner(
+                    final_backend,
+                    explicit_owner=effective_owner or None,
+                    project_cfg=project_cfg,
+                    root_cfg=root_cfg,
+                    api_endpoint=verify_gh_endpoint,
+                    github_token=final_gh_token,
+                    token_verification=token_verification,
+                    env=env,
+                )
+                if not resolved_owner:
+                    if not final_gh_token:
+                        raise CloudDiveError(
+                            _format_missing_github_token_error(
+                                "GITHUB_TOKEN is required to resolve your GitHub username and auto-create a private repository."
+                            )
+                        )
+                    raise CloudDiveError(
+                        f"Cannot derive private repository owner for {final_backend}. "
+                        f"Pass --owner <owner> or --repo <owner>/{derived_leaf} explicitly (or provide a valid platform token)."
+                    )
             final_repo = derive_repo_slug(
                 resolved_owner,
                 project=None if is_default_project else project_name,
@@ -3213,25 +3603,27 @@ def op_doctor(cfg, *, skip_network=False):
         if not cnb_tok:
             checks.append({
                 "id": "platform_token",
-                "name": "CNB Token",
+                "name": "CNB Token & Scopes",
                 "status": "fail",
                 "backend": "cnb",
                 "present": False,
                 "verified": False,
                 "url": CNB_TOKEN_CREATE_URL,
                 "requiredScopes": list(CNB_REQUIRED_SCOPES),
-                "optionalScopes": [CNB_AUTO_CREATE_SCOPE],
+                "autoCreateScopes": [CNB_AUTO_CREATE_SCOPE],
+                "optionalScopes": [CNB_AUTO_CREATE_SCOPE, *CNB_OPTIONAL_SCOPES],
                 "message": "CNB_TOKEN is missing.",
                 "fix": (
                     f"Create a CNB token at {CNB_TOKEN_CREATE_URL} with scopes: "
-                    f"{', '.join(CNB_REQUIRED_SCOPES)} (add {CNB_AUTO_CREATE_SCOPE} for automatic private repo creation), "
-                    "then run `clouddive init --backend cnb`."
+                    f"{', '.join(CNB_REQUIRED_SCOPES)} (add {CNB_AUTO_CREATE_SCOPE} for automatic private repo creation; "
+                    f"optional: {', '.join(CNB_OPTIONAL_SCOPES)}). {CNB_RESOURCE_SCOPE_HINT} "
+                    "Then run `clouddive init --backend cnb`."
                 ),
             })
         elif skip_network:
             checks.append({
                 "id": "platform_token",
-                "name": "CNB Token",
+                "name": "CNB Token & Scopes",
                 "status": "pass",
                 "backend": "cnb",
                 "present": True,
@@ -3242,17 +3634,93 @@ def op_doctor(cfg, *, skip_network=False):
             token_verification = verify_cnb_token(cnb_tok, api_endpoint=cfg["CLOUDDIVE_API_ENDPOINT"])
             chk = {
                 "id": "platform_token",
-                "name": "CNB Token",
+                "name": "CNB Token & Scopes",
                 "backend": "cnb",
                 "present": True,
                 "verified": bool(token_verification.get("ok")),
                 "authenticated": bool(token_verification.get("authenticated")),
+                "verificationMethod": token_verification.get("verificationMethod", ""),
                 "httpStatus": token_verification.get("httpStatus"),
                 "user": token_verification.get("user", ""),
+                "tokenType": token_verification.get("tokenType", ""),
+                "scopesKnown": token_verification.get("scopesKnown"),
+                "scopes": token_verification.get("scopes", []),
+                "missingScopes": token_verification.get("missingScopes", []),
+                "missingScopeDetails": token_verification.get("missingScopeDetails", {}),
+                "hasAutoCreateScope": token_verification.get("hasAutoCreateScope"),
+                "missingAutoCreateScopes": token_verification.get("missingAutoCreateScopes", []),
+                "resource": token_verification.get("resource"),
+                "resourceOk": token_verification.get("resourceOk"),
+                "resourceIssue": token_verification.get("resourceIssue"),
+                "expiresAt": token_verification.get("expiresAt", ""),
+                "expiresSoon": bool(token_verification.get("expiresSoon")),
                 "message": _clean(token_verification.get("message", "")),
             }
+            if token_verification.get("expiresInDays") is not None:
+                chk["expiresInDays"] = token_verification["expiresInDays"]
+
+            res_obj = token_verification.get("resource") or {}
+            res_mismatch_msg = ""
+            if (
+                token_verification.get("resourceOk") is True
+                and res_obj.get("range") == "select"
+                and res_obj.get("type") == "group"
+                and res_obj.get("path")
+                and repo
+            ):
+                rpath = str(res_obj["path"]).strip().strip("/").lower()
+                rrepo = str(repo).strip().strip("/").lower()
+                if rrepo != rpath and not rrepo.startswith(f"{rpath}/"):
+                    res_mismatch_msg = (
+                        f"Token is scoped to CNB group '{res_obj['path']}', which does not cover configured CLOUDDIVE_REPO='{repo}'."
+                    )
+                    chk["resourceMismatch"] = True
+
             if token_verification.get("ok"):
-                chk["status"] = "pass"
+                warnings = []
+                if token_verification.get("expiryWarning"):
+                    warnings.append(_clean(token_verification["expiryWarning"]))
+                if meta.get("auto_create_repo") and token_verification.get("missingAutoCreateScopes"):
+                    warnings.append(
+                        f"Auto-create is enabled (CLOUDDIVE_AUTO_CREATE_REPO=true), but token lacks `{CNB_AUTO_CREATE_SCOPE}` "
+                        f"({CNB_SCOPE_PURPOSES[CNB_AUTO_CREATE_SCOPE]})."
+                    )
+                if res_mismatch_msg:
+                    warnings.append(res_mismatch_msg)
+                if warnings:
+                    chk["status"] = "warn"
+                    chk["hint"] = " ".join(warnings)
+                    if res_mismatch_msg or (meta.get("auto_create_repo") and token_verification.get("missingAutoCreateScopes")):
+                        chk["url"] = CNB_TOKEN_CREATE_URL
+                else:
+                    chk["status"] = "pass"
+                    if token_verification.get("missingAutoCreateScopes"):
+                        chk["hint"] = (
+                            f"Optional: add `{CNB_AUTO_CREATE_SCOPE}` ({CNB_SCOPE_PURPOSES[CNB_AUTO_CREATE_SCOPE]}) "
+                            "if you plan to use `--create-repo` or `--auto-create`."
+                        )
+            elif token_verification.get("authenticated"):
+                chk["status"] = "fail"
+                chk["url"] = CNB_TOKEN_CREATE_URL
+                chk["requiredScopes"] = list(CNB_REQUIRED_SCOPES)
+                chk["autoCreateScopes"] = [CNB_AUTO_CREATE_SCOPE]
+                chk["optionalScopes"] = [CNB_AUTO_CREATE_SCOPE, *CNB_OPTIONAL_SCOPES]
+                fix_parts = []
+                if token_verification.get("missingScopes"):
+                    fix_parts.append(
+                        f"Missing required scope(s): {_format_cnb_scopes_with_purpose(token_verification['missingScopes'])}."
+                    )
+                if token_verification.get("missingAutoCreateScopes"):
+                    fix_parts.append(
+                        f"For automatic private repo creation, also enable `{CNB_AUTO_CREATE_SCOPE}` "
+                        f"({CNB_SCOPE_PURPOSES[CNB_AUTO_CREATE_SCOPE]})."
+                    )
+                if token_verification.get("resourceOk") is False:
+                    fix_parts.append(CNB_RESOURCE_SCOPE_HINT)
+                if token_verification.get("expired"):
+                    fix_parts.append(f"Token expired at {token_verification.get('expiresAt')}.")
+                fix_parts.append(f"Recreate CNB_TOKEN at {CNB_TOKEN_CREATE_URL} and update via `clouddive init --backend cnb`.")
+                chk["fix"] = " ".join(fix_parts)
             elif token_verification.get("networkError"):
                 chk["status"] = "warn"
                 chk["networkError"] = True
@@ -3261,11 +3729,13 @@ def op_doctor(cfg, *, skip_network=False):
                 chk["status"] = "fail"
                 chk["url"] = CNB_TOKEN_CREATE_URL
                 chk["requiredScopes"] = list(CNB_REQUIRED_SCOPES)
-                chk["optionalScopes"] = [CNB_AUTO_CREATE_SCOPE]
+                chk["autoCreateScopes"] = [CNB_AUTO_CREATE_SCOPE]
+                chk["optionalScopes"] = [CNB_AUTO_CREATE_SCOPE, *CNB_OPTIONAL_SCOPES]
                 chk["fix"] = (
                     f"Create or regenerate CNB_TOKEN at {CNB_TOKEN_CREATE_URL} with scopes: "
-                    f"{', '.join(CNB_REQUIRED_SCOPES)} (add {CNB_AUTO_CREATE_SCOPE} for auto-create), "
-                    "then run `clouddive init --backend cnb`."
+                    f"{', '.join(CNB_REQUIRED_SCOPES)} (add {CNB_AUTO_CREATE_SCOPE} for auto-create; "
+                    f"optional: {', '.join(CNB_OPTIONAL_SCOPES)}). {CNB_RESOURCE_SCOPE_HINT} "
+                    "Then run `clouddive init --backend cnb`."
                 )
             checks.append(chk)
 
@@ -3897,13 +4367,223 @@ def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_cre
 
 def _is_valid_owner_slug(raw):
     val = str(raw or "").strip().strip("/")
-    if not val or any(ch.isspace() for ch in val):
+    if not val or any(ch.isspace() for ch in val) or ":" in val or "\\" in val:
         return False
     parts = val.split("/")
     for part in parts:
-        if not part or part in (".", "..", "-") or "\\" in part:
+        if not part or part in (".", "..", "-"):
             return False
     return True
+
+
+def _extract_cnb_url_parts(raw):
+    """If `raw` is a cnb.cool URL (HTTPS/HTTP/SSH/git/bare host), return path segments before '/-/', else None."""
+    text = str(raw or "").strip()
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    path = ""
+    if "://" in text:
+        parsed = urllib.parse.urlparse(text)
+        if parsed.scheme.lower() not in ("http", "https", "ssh", "git"):
+            return None
+        if str(parsed.hostname or "").strip().lower() != "cnb.cool":
+            return None
+        path = str(parsed.path or "")
+    elif text.lower().startswith("cnb.cool/"):
+        path = text[len("cnb.cool"):]
+    else:
+        m = re.match(r"^(?:[^@/\s]+@)?cnb\.cool:(.+)$", text, flags=re.IGNORECASE)
+        if not m:
+            return None
+        path = m.group(1)
+    cleaned = path.strip().strip("/")
+    if "/-/" in cleaned:
+        cleaned = cleaned.split("/-/", 1)[0].strip("/")
+    if cleaned.lower().endswith(".git"):
+        cleaned = cleaned[:-4].strip("/")
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+    if any(p in (".", "..", "-") or ":" in p or "\\" in p for p in parts):
+        return []
+    return parts
+
+
+def _normalize_owner_input(backend, raw):
+    """Normalize explicit --owner input; for CNB URLs, extract the first path segment (<org>)."""
+    b = normalize_backend(backend)
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if b == "cnb":
+        url_parts = _extract_cnb_url_parts(text)
+        if url_parts is not None:
+            return url_parts[0] if url_parts else ""
+    return text.strip("/")
+
+
+def _normalize_cnb_repo_input(raw):
+    """Parse a CNB repo slug or URL into ('repo', '<org>/.../<repo>') or ('owner', '<org>')."""
+    text = str(raw or "").strip()
+    url_parts = _extract_cnb_url_parts(text)
+    if url_parts is not None:
+        if len(url_parts) == 1:
+            return ("owner", url_parts[0])
+        if len(url_parts) >= 2:
+            return ("repo", "/".join(url_parts))
+    cleaned = text.strip("/")
+    if "/" in cleaned:
+        return ("repo", cleaned)
+    return ("raw", cleaned)
+
+
+def _list_cnb_user_groups(api_endpoint, cnb_token, timeout=10):
+    """Return (groups_list, error_message) from GET /user/groups (top-level organizations)."""
+    tok = str(cnb_token or "").strip()
+    if not tok:
+        return [], ""
+    tmp_cfg = {
+        "CLOUDDIVE_API_ENDPOINT": str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/"),
+        "CNB_TOKEN": tok,
+    }
+    try:
+        gst, gdata = cnb_api(tmp_cfg, "GET", "/user/groups?page=1&page_size=50", timeout=timeout)
+    except Exception as err:
+        return [], _sanitize_secret_text(str(err), tok)
+    if gst == 200:
+        items = gdata if isinstance(gdata, list) else (gdata.get("list") if isinstance(gdata, dict) else [])
+        groups = []
+        seen = set()
+        for item in items or []:
+            if isinstance(item, dict):
+                gp = str(
+                    item.get("path") or item.get("full_path") or item.get("slug") or item.get("name") or ""
+                ).strip().strip("/")
+                if _is_valid_owner_slug(gp) and gp.lower() not in seen:
+                    seen.add(gp.lower())
+                    groups.append(gp)
+        return groups, ""
+    detail = ""
+    if isinstance(gdata, dict):
+        detail = _sanitize_secret_text(str(gdata.get("errmsg") or gdata.get("message") or gdata.get("error") or "").strip(), tok)
+    if gst == 403:
+        return [], f"HTTP 403 listing /user/groups (ensure CNB_TOKEN has `account-engage:rw`){': ' + detail if detail else ''}"
+    return [], f"HTTP {gst} listing /user/groups{': ' + detail if detail else ''}"
+
+
+def _format_cnb_owner_resolution_error(owner_info, *, derived_leaf="clouddive-default", identity=None):
+    candidates = owner_info.get("candidates") or []
+    prefix = f"Cannot derive CNB organization for profile '{identity}': " if identity else "Cannot derive CNB organization for new private repository: "
+    if len(candidates) > 1:
+        cand_list = ", ".join(candidates)
+        msg = (
+            f"{prefix}multiple CNB organizations found ({cand_list}). "
+            f"Pass `--owner <org>` (or `--owner https://cnb.cool/<org>`) or `--repo <org>/{derived_leaf}` explicitly.\n"
+            f"  {CNB_ORG_NAME_HINT}"
+        )
+        return msg, {"candidateOwners": list(candidates)}
+    groups_err = owner_info.get("groupsError") or ""
+    if groups_err:
+        msg = (
+            f"{prefix}{groups_err}. "
+            f"Pass `--owner <org>` (or `--owner https://cnb.cool/<org>`) or `--repo <org>/{derived_leaf}` explicitly.\n"
+            f"  {CNB_ORG_NAME_HINT}"
+        )
+        return msg, None
+    msg = (
+        f"{prefix}no CNB organization (Group) was found. "
+        "CNB repositories must be created under an organization (not a personal username/nickname). "
+        "Create an organization at https://cnb.cool first (or ensure CNB_TOKEN includes `account-engage:rw` to auto-discover groups), "
+        f"then pass `--owner <org>` (or `--owner https://cnb.cool/<org>`) or `--repo <org>/{derived_leaf}`.\n"
+        f"  {CNB_ORG_NAME_HINT}"
+    )
+    return msg, None
+
+
+def _resolve_cnb_owner_details(
+    *,
+    explicit_owner=None,
+    project_cfg=None,
+    root_cfg=None,
+    secrets_repo=None,
+    api_endpoint=None,
+    cnb_token=None,
+    token_verification=None,
+    repo_root=None,
+    env=None,
+):
+    """Resolve CNB organization slug in strict precedence (never falls back to personal username):
+      1. Explicit --owner (extracts first segment from https://cnb.cool/<org>[/...])
+      2. Existing CLOUDDIVE_REPO / CLOUDDIVE_SECRETS_REPO
+      3. Non-upstream CNB git remote origin <org> (excluding 'yuwen-gueen')
+      4. introspect resource.path when resource.range == 'select' and resource.type == 'group'
+      5. GET /user/groups top-level orgs (1 -> auto-select; >1 -> return candidates; 0 -> empty)
+    """
+    if explicit_owner is not None and str(explicit_owner).strip():
+        cand = _normalize_owner_input("cnb", explicit_owner)
+        if _is_valid_owner_slug(cand):
+            return {"owner": cand, "source": "explicit", "candidates": [cand], "groupsError": ""}
+        raise CloudDiveError(
+            f"Invalid --owner '{explicit_owner}' for cnb backend. "
+            f"Pass an organization slug or https://cnb.cool/<org> URL. {CNB_ORG_NAME_HINT}"
+        )
+
+    for cfg_map in (project_cfg or {}, root_cfg or {}):
+        base_repo = str(cfg_map.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+        if "/" in base_repo:
+            cfg_b_raw = str(cfg_map.get("CLOUDDIVE_BACKEND") or "").strip()
+            try:
+                cfg_b = normalize_backend(cfg_b_raw) if cfg_b_raw else DEFAULT_BACKEND
+            except CloudDiveError:
+                cfg_b = ""
+            if cfg_b == "cnb":
+                owner = base_repo.rsplit("/", 1)[0].strip("/")
+                if _is_valid_owner_slug(owner):
+                    return {"owner": owner, "source": "config_repo", "candidates": [owner], "groupsError": ""}
+
+    if secrets_repo and "/" in str(secrets_repo):
+        sr_owner = str(secrets_repo).strip().strip("/").rsplit("/", 1)[0].strip("/")
+        if _is_valid_owner_slug(sr_owner):
+            return {"owner": sr_owner, "source": "secrets_repo", "candidates": [sr_owner], "groupsError": ""}
+
+    origin_url = get_repo_origin_url(repo_root=repo_root, env=env)
+    parsed_origin = parse_git_origin_repo(origin_url)
+    if parsed_origin is not None:
+        origin_backend, _origin_host, origin_slug = parsed_origin
+        if origin_backend == "cnb" and "/" in origin_slug:
+            origin_org = origin_slug.split("/", 1)[0].strip("/")
+            if _is_valid_owner_slug(origin_org) and origin_org.lower() != DEFAULT_CNB_UPSTREAM_ORG:
+                return {"owner": origin_org, "source": "git_origin", "candidates": [origin_org], "groupsError": ""}
+
+    tok = str(cnb_token or "").strip()
+    resource = None
+    if isinstance(token_verification, dict) and isinstance(token_verification.get("resource"), dict):
+        resource = token_verification["resource"]
+    elif tok and token_verification is None:
+        try:
+            ist, idata, _ih = _fetch_cnb_introspect(tok, api_endpoint=api_endpoint or DEFAULT_API_ENDPOINT, timeout=10)
+            if ist == 200 and isinstance(idata, dict) and isinstance(idata.get("resource"), dict):
+                resource = idata["resource"]
+        except Exception:
+            resource = None
+    if isinstance(resource, dict):
+        if (
+            str(resource.get("range") or "").strip().lower() == "select"
+            and str(resource.get("type") or "").strip().lower() == "group"
+        ):
+            rpath = str(resource.get("path") or "").strip().strip("/")
+            if _is_valid_owner_slug(rpath):
+                return {"owner": rpath, "source": "introspect_resource", "candidates": [rpath], "groupsError": ""}
+
+    if tok:
+        groups, gerr = _list_cnb_user_groups(api_endpoint or DEFAULT_API_ENDPOINT, tok, timeout=10)
+        if len(groups) == 1:
+            return {"owner": groups[0], "source": "user_groups", "candidates": groups, "groupsError": ""}
+        if len(groups) > 1:
+            return {"owner": "", "source": "ambiguous_groups", "candidates": groups, "groupsError": ""}
+        return {"owner": "", "source": "no_groups", "candidates": [], "groupsError": gerr}
+
+    return {"owner": "", "source": "none", "candidates": [], "groupsError": ""}
 
 
 def _detect_cnb_git_credential_token(env=None):
@@ -3937,17 +4617,30 @@ def _resolve_repo_owner(
     cnb_token=None,
     github_token=None,
     token_verification=None,
+    repo_root=None,
+    env=None,
 ):
     """Resolve owner / CNB org slug for auto-derived private repository creation."""
     b = normalize_backend(backend)
+    if b == "cnb":
+        info = _resolve_cnb_owner_details(
+            explicit_owner=explicit_owner,
+            project_cfg=project_cfg,
+            root_cfg=root_cfg,
+            secrets_repo=secrets_repo,
+            api_endpoint=api_endpoint,
+            cnb_token=cnb_token,
+            token_verification=token_verification,
+            repo_root=repo_root,
+            env=env,
+        )
+        return info.get("owner") or ""
+
     if explicit_owner is not None and str(explicit_owner).strip():
         cand = str(explicit_owner).strip().strip("/")
-        if _is_valid_owner_slug(cand) and (b == "cnb" or "/" not in cand):
+        if _is_valid_owner_slug(cand) and "/" not in cand:
             return cand
-        raise CloudDiveError(
-            f"Invalid --owner '{explicit_owner}' for {b} backend."
-            + (" Expected '<owner>' without '/'." if b == "github" else "")
-        )
+        raise CloudDiveError(f"Invalid --owner '{explicit_owner}' for github backend. Expected '<owner>' without '/'.")
 
     for cfg_map in (project_cfg or {}, root_cfg or {}):
         base_repo = str(cfg_map.get("CLOUDDIVE_REPO") or "").strip().strip("/")
@@ -3957,67 +4650,29 @@ def _resolve_repo_owner(
                 cfg_b = normalize_backend(cfg_b_raw) if cfg_b_raw else DEFAULT_BACKEND
             except CloudDiveError:
                 cfg_b = ""
-            if cfg_b == b:
+            if cfg_b == "github":
                 owner = base_repo.rsplit("/", 1)[0].strip("/")
-                if _is_valid_owner_slug(owner) and (b == "cnb" or "/" not in owner):
+                if _is_valid_owner_slug(owner) and "/" not in owner:
                     return owner
 
-    if b == "cnb" and secrets_repo and "/" in str(secrets_repo):
-        sr_owner = str(secrets_repo).strip().strip("/").rsplit("/", 1)[0].strip("/")
-        if _is_valid_owner_slug(sr_owner):
-            return sr_owner
-
-    if b == "github":
-        if isinstance(token_verification, dict) and token_verification.get("authenticated"):
-            u = str(token_verification.get("user") or "").strip()
-            if _is_valid_owner_slug(u) and "/" not in u:
-                return u
-        tok = str(github_token or "").strip()
-        if tok:
-            tmp_cfg = {
-                "CLOUDDIVE_GITHUB_API_ENDPOINT": str(api_endpoint or DEFAULT_GITHUB_API_ENDPOINT).strip().rstrip("/"),
-                "GITHUB_TOKEN": tok,
-            }
-            try:
-                st, data = github_api(tmp_cfg, "GET", "/user")
-                if st == 200 and isinstance(data, dict):
-                    u = str(data.get("login") or "").strip()
-                    if _is_valid_owner_slug(u) and "/" not in u:
-                        return u
-            except Exception:
-                pass
-    else:
-        if isinstance(token_verification, dict) and token_verification.get("authenticated"):
-            u = str(token_verification.get("username") or "").strip()
-            if _is_valid_owner_slug(u):
-                return u
-        tok = str(cnb_token or "").strip()
-        if tok:
-            tmp_cfg = {
-                "CLOUDDIVE_API_ENDPOINT": str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/"),
-                "CNB_TOKEN": tok,
-            }
-            try:
-                st, data = cnb_api(tmp_cfg, "GET", "/user")
-                if st == 200 and isinstance(data, dict):
-                    u = str(data.get("username") or data.get("login") or "").strip()
-                    if _is_valid_owner_slug(u):
-                        return u
-            except Exception:
-                pass
-            try:
-                gst, gdata = cnb_api(tmp_cfg, "GET", "/user/groups?page=1&page_size=20")
-                if gst == 200:
-                    items = gdata if isinstance(gdata, list) else (gdata.get("list") if isinstance(gdata, dict) else [])
-                    for item in items or []:
-                        if isinstance(item, dict):
-                            gp = str(
-                                item.get("path") or item.get("full_path") or item.get("slug") or item.get("name") or ""
-                            ).strip().strip("/")
-                            if _is_valid_owner_slug(gp):
-                                return gp
-            except Exception:
-                pass
+    if isinstance(token_verification, dict) and token_verification.get("authenticated"):
+        u = str(token_verification.get("user") or "").strip()
+        if _is_valid_owner_slug(u) and "/" not in u:
+            return u
+    tok = str(github_token or "").strip()
+    if tok:
+        tmp_cfg = {
+            "CLOUDDIVE_GITHUB_API_ENDPOINT": str(api_endpoint or DEFAULT_GITHUB_API_ENDPOINT).strip().rstrip("/"),
+            "GITHUB_TOKEN": tok,
+        }
+        try:
+            st, data = github_api(tmp_cfg, "GET", "/user")
+            if st == 200 and isinstance(data, dict):
+                u = str(data.get("login") or "").strip()
+                if _is_valid_owner_slug(u) and "/" not in u:
+                    return u
+        except Exception:
+            pass
     return ""
 
 
@@ -4174,8 +4829,9 @@ def provision_cnb_private_repo(
             raise CloudDiveError(
                 f"Permission denied (HTTP 403) when inspecting CNB repository '{candidate}': "
                 f"{_sanitize_secret_text(data, cnb_token)}. "
-                f"Check CNB_TOKEN scopes ({', '.join(CNB_REQUIRED_SCOPES)}, plus `{CNB_AUTO_CREATE_SCOPE}` for auto-create) "
-                f"at {CNB_TOKEN_CREATE_URL}. Refusing to fall back to a public or default repository."
+                f"Check CNB_TOKEN scopes (requires `repo-basic-info:r`; full list: {', '.join(CNB_REQUIRED_SCOPES)}, "
+                f"plus `{CNB_AUTO_CREATE_SCOPE}` for auto-create) at {CNB_TOKEN_CREATE_URL}. "
+                f"{CNB_RESOURCE_SCOPE_HINT} Refusing to fall back to a public or default repository."
             )
         else:
             raise CloudDiveError(
@@ -5405,6 +6061,13 @@ def op_profile_init(
             ).strip().rstrip("/")
 
     explicit_repo = str(repo or "").strip().strip("/")
+    if final_backend == "cnb" and explicit_repo:
+        parsed_kind, parsed_val = _normalize_cnb_repo_input(explicit_repo)
+        if parsed_kind == "repo":
+            explicit_repo = parsed_val
+        elif parsed_kind == "owner" and not owner:
+            owner = parsed_val
+            explicit_repo = ""
     bound_repo = str(existing_profile_cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
     prev_prof_b_raw = str(existing_profile_cfg.get("CLOUDDIVE_BACKEND") or "").strip()
     if create_repo and not explicit_repo and bool(backend) and prev_prof_b_raw:
@@ -5423,29 +6086,45 @@ def op_profile_init(
         bot=eff_bot_label,
     ).split("/", 1)[1]
     if not final_repo and create_repo:
-        base_owner = _resolve_repo_owner(
-            final_backend,
-            explicit_owner=owner,
-            project_cfg=project_cfg,
-            root_cfg=root_cfg,
-            secrets_repo=secrets_repo or project_cfg.get("CLOUDDIVE_SECRETS_REPO") or root_cfg.get("CLOUDDIVE_SECRETS_REPO"),
-            api_endpoint=eff_api_endpoint or (DEFAULT_GITHUB_API_ENDPOINT if final_backend == "github" else DEFAULT_API_ENDPOINT),
-            cnb_token=eff_cnb_token,
-            github_token=eff_github_token,
-        )
-        if not base_owner:
-            if final_backend == "github" and not eff_github_token:
-                raise CloudDiveError(
-                    _format_missing_github_token_error(
-                        f"GITHUB_TOKEN is required to derive an owner and create a private repository for profile '{identity}'."
-                    )
-                )
-            raise CloudDiveError(
-                f"Cannot derive default repository for profile '{identity}': neither project config "
-                f"({project_home / 'config.env'}) nor root config ({home_dir / 'config.env'}) has a valid "
-                f"{final_backend} CLOUDDIVE_REPO, and no authenticated owner could be resolved. "
-                f"Pass --owner <owner> or --repo <owner>/{derived_leaf} explicitly."
+        if final_backend == "cnb":
+            owner_info = _resolve_cnb_owner_details(
+                explicit_owner=owner,
+                project_cfg=project_cfg,
+                root_cfg=root_cfg,
+                secrets_repo=secrets_repo or project_cfg.get("CLOUDDIVE_SECRETS_REPO") or root_cfg.get("CLOUDDIVE_SECRETS_REPO"),
+                api_endpoint=eff_api_endpoint or DEFAULT_API_ENDPOINT,
+                cnb_token=eff_cnb_token,
+                env=env,
             )
+            base_owner = owner_info.get("owner") or ""
+            if not base_owner:
+                err_msg, err_details = _format_cnb_owner_resolution_error(
+                    owner_info, derived_leaf=derived_leaf, identity=identity
+                )
+                raise CloudDiveError(err_msg, details=err_details)
+        else:
+            base_owner = _resolve_repo_owner(
+                final_backend,
+                explicit_owner=owner,
+                project_cfg=project_cfg,
+                root_cfg=root_cfg,
+                api_endpoint=eff_api_endpoint or DEFAULT_GITHUB_API_ENDPOINT,
+                github_token=eff_github_token,
+                env=env,
+            )
+            if not base_owner:
+                if not eff_github_token:
+                    raise CloudDiveError(
+                        _format_missing_github_token_error(
+                            f"GITHUB_TOKEN is required to derive an owner and create a private repository for profile '{identity}'."
+                        )
+                    )
+                raise CloudDiveError(
+                    f"Cannot derive default repository for profile '{identity}': neither project config "
+                    f"({project_home / 'config.env'}) nor root config ({home_dir / 'config.env'}) has a valid "
+                    f"{final_backend} CLOUDDIVE_REPO, and no authenticated owner could be resolved. "
+                    f"Pass --owner <owner> or --repo <owner>/{derived_leaf} explicitly."
+                )
         final_repo = derive_repo_slug(
             base_owner,
             project=None if is_default_project else project_name,

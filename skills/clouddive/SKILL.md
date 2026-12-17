@@ -44,10 +44,13 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
    - **方案 2 · GitHub Codespaces（海外免费 60 小时/月，默认 2 核 `basicLinux32gb`）**：原生海外节点，适合海外站点与 GitHub 生态。
 2. **给出所选平台的一键创建 Token 直达链接与必勾权限清单**：
    - **若用户选 CNB**：
-     - Token 创建直达链接：`https://cnb.cool/profile/token`
-     - 最小必勾权限：`repo-code:rw`、`repo-contents:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`
+     - Token 创建直达链接：`https://cnb.cool/profile/token`（暂不支持 URL 参数预勾选）
+     - 最小必勾权限：`repo-basic-info:r`（读仓库与私有性校验）、`repo-code:rw`（读写 `.cnb.yml`）、`repo-release:rw`（加密存档 Release 读写）、`repo-cnb-trigger:rw`（启停云桌面与构建状态/日志）、`repo-cnb-detail:r`（获取访问地址）、`repo-cnb-history:r`（查构建历史）、`account-engage:rw`（列出/停删云桌面与探测顶层组织）
      - **自动建私有仓（推荐 `--create-repo` / `--auto-create`）务必额外勾选**：`group-resource:rw`
-     - 拿到 Token 后，优先引导自动创建独立私有运行仓：`clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create --generate-keys`（如需后续新 Bot 零点击复用通配符密钥，可加 `--secrets-file clouddive-bots.yml`；也可通过 `--repo <你的组织>/<已有私有仓>` 绑定已有私有仓，或运行交互式 3 步向导 `clouddive init` 并在仓库提示直接回车自动建仓）。
+     - 可选：`account-profile:r`（仅旧接口回退 `GET /user` 时需要；`GET /user/token/introspect` 为零 scope）
+     - **使用范围**：选择**「全部资源」或「指定目标组织（Group）」**（勿选 `none` 仅公开资源或单个仓库）
+     - CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段（不是用户名/昵称）。
+     - 拿到 Token 后，优先引导自动创建独立私有运行仓：`clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create --generate-keys`（`--owner` 支持直接粘贴 `https://cnb.cool/<你的组织>` 链接，省略时按配置/Fork/Token 资源范围/顶层组织列表自动探测；如需后续新 Bot 零点击复用通配符密钥，可加 `--secrets-file clouddive-bots.yml`；也可通过 `--repo <你的组织>/<已有私有仓>` 绑定已有私有仓，或运行交互式 3 步向导 `clouddive init` 并在仓库提示直接回车自动探测建仓）。
    - **若用户选 GitHub Codespaces**：
      - 方式 A（已装 `gh` CLI，推荐）：引导运行 `gh auth login -s codespace,repo`（已登录过则运行 `gh auth refresh -s codespace` 补充 `codespace` scope）；
      - 方式 B（未装 `gh` CLI，一键预勾权限 PAT 直达链接）：`https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`（确保包含 `repo` 与 `codespace`）；
@@ -62,7 +65,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 - 本机默认配置存在于 `~/.config/clouddive/config.env`（`CLOUDDIVE_BACKEND=cnb|github`、`CLOUDDIVE_REPO=<组织或用户名>/<私有仓>`、`CLOUDDIVE_BOT_MODE=shared|isolated`）与 `~/.config/clouddive/secrets.env`（`0600` 权限，含 `CNB_TOKEN` 或 `GITHUB_TOKEN` 与 `CLOUDDIVE_API_TOKEN`）。
 - 随时可用 `clouddive doctor [--json]`（只读，绝不输出任何密钥明文）检查配置、Token 有效性、GitHub `X-OAuth-Scopes`、`secrets.env` 权限与本机依赖。
 - 若尚未初始化（也可直接运行 `clouddive init` 进入交互式 3 步向导，或在非交互场景指定参数；支持 `--create-repo`、`--bot`/`--name`、`--owner`、`--image`、`--auto-create`、`--secrets-repo`、`--secrets-file`）：
-  - CNB 后端：先到 `https://cnb.cool/profile/token` 创建 Token（自动建仓需 `group-resource:rw`），再执行 `clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create --generate-keys`（或 `--repo <你的组织>/<已有私有仓>`）
+  - CNB 后端：先到 `https://cnb.cool/profile/token` 创建 Token（使用范围选「全部资源」或「指定目标组织（Group）」；最小必勾 `repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`，自动建仓加勾 `group-resource:rw`），再执行 `clouddive init --backend cnb --owner <你的组织> --create-repo --auto-create --generate-keys`（CNB 组织名 = `https://cnb.cool/<这里>/clouddive` 的第一段，不是用户名/昵称；或 `--repo <你的组织>/<已有私有仓>`）
   - GitHub Codespaces 后端：先执行 `gh auth login -s codespace,repo`（或 `gh auth refresh -s codespace`，无 `gh` 时使用预勾权限链接 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`），再执行 `clouddive init --backend github --create-repo --auto-create --generate-keys`（或 `--repo <你的用户名>/<已有私有仓>`；默认 `basicLinux32gb` 2 核吃满免费 60 小时/月，支持 `clouddive up --machine ... --location ...`）。
 - **多服务（`--project`）+ 多 Bot（`--profile`）二级隔离与自动建私有仓**：
   - 全局参数 `--project <服务名>`（对应环境变量 `CLOUDDIVE_PROJECT`，如 `orca`、`cindy`、`codex`）与 `--profile <bot名>` / `--mode <shared|isolated>`（对应 `CLOUDDIVE_PROFILE` / `CLOUDDIVE_BOT_MODE`，同样支持 `clouddive mcp --project <服务名> --profile <bot名>` 且零重启热生效）。
