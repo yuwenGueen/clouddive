@@ -6,7 +6,7 @@
 //   [0]      uint8    frameType:
 //                       0x01 = H.264 Annex-B Keyframe (IDR with inline SPS+PPS)
 //                       0x02 = H.264 Annex-B Delta frame
-//                       0x03 = Crisp Still JPEG (4:4:4 yuvj444p -q:v 1 after ~350ms settle)
+//                       0x03 = Crisp Still frame (lossless PNG or 4:4:4 JPEG -q:v 1 after ~350ms settle)
 //                       0x04 = Motion JPEG (fallback stream when WebCodecs unavailable)
 //   [1..4]   uint32be sequence number
 //   [5..12]  float64be server timestamp (Date.now())
@@ -18,46 +18,107 @@ import { createHash } from "node:crypto";
 export const FRAME_H264_KEY = 0x01;
 export const FRAME_H264_DELTA = 0x02;
 export const FRAME_STILL_JPEG = 0x03;
+export const FRAME_STILL = FRAME_STILL_JPEG;
 export const FRAME_MOTION_JPEG = 0x04;
 
 export const STILL_SETTLE_MS = 350;
+export const STILL_PROTOCOL_VERSION = 2;
+export const H264_GOP_FRAMES = 120;
+export const H264_KEYINT_MIN_FRAMES = 60;
+export const MOTION_FRAME_THRESHOLD_BYTES = 2400;
+export const MAX_STILL_PNG_BYTES = 1536 * 1024; // 1.5 MiB cap before falling back to 4:4:4 JPEG
+export const QUALITY_ORDER = Object.freeze(["sd", "hd", "ultra"]);
+export const QUALITY_PROFILES = Object.freeze({
+  sd: Object.freeze({
+    bitrate: "2000k",
+    maxrate: "2800k",
+    bufsize: "1400k",
+    profile: "baseline",
+    level: "3.1",
+    preset: "ultrafast",
+    avcCodec: "avc1.42E01F",
+    mjpegQv: "5",
+  }),
+  hd: Object.freeze({
+    bitrate: "6000k",
+    maxrate: "8000k",
+    bufsize: "3600k",
+    profile: "high",
+    level: "4.0",
+    preset: "superfast",
+    avcCodec: "avc1.640028",
+    mjpegQv: "2",
+  }),
+  ultra: Object.freeze({
+    bitrate: "9000k",
+    maxrate: "12000k",
+    bufsize: "5000k",
+    profile: "high",
+    level: "4.0",
+    preset: "superfast",
+    avcCodec: "avc1.640028",
+    mjpegQv: "1",
+  }),
+});
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_SOCKET_BACKLOG = 2 * 1024 * 1024;
-const MOTION_FRAME_THRESHOLD_BYTES = 2400;
 
 export function normalizeQuality(raw) {
-  return String(raw || "hd").toLowerCase() === "sd" ? "sd" : "hd";
+  const q = String(raw || "hd").trim().toLowerCase();
+  return q === "sd" || q === "ultra" ? q : "hd";
+}
+
+export function avcCodecForQuality(quality = "hd") {
+  return QUALITY_PROFILES[normalizeQuality(quality)].avcCodec;
+}
+
+export function detectStillFormat(buf) {
+  if (
+    buf &&
+    buf.length >= 4 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return "png";
+  }
+  return "jpeg";
 }
 
 export function buildH264Args(display, width, height, quality = "hd") {
-  const q = normalizeQuality(quality);
-  const bitrate = q === "sd" ? "2000k" : "4000k";
-  const maxrate = q === "sd" ? "2800k" : "5500k";
-  const bufsize = q === "sd" ? "1400k" : "2500k";
+  const spec = QUALITY_PROFILES[normalizeQuality(quality)];
   return [
     "-hide_banner", "-loglevel", "error",
     "-f", "x11grab", "-framerate", "20", "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
-    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-    "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-level", "3.1",
-    "-g", "40", "-keyint_min", "20", "-sc_threshold", "0",
-    "-b:v", bitrate, "-maxrate", maxrate, "-bufsize", bufsize,
+    "-an", "-c:v", "libx264", "-preset", spec.preset, "-tune", "zerolatency",
+    "-pix_fmt", "yuv420p", "-profile:v", spec.profile, "-level", spec.level,
+    "-g", String(H264_GOP_FRAMES), "-keyint_min", String(H264_KEYINT_MIN_FRAMES), "-sc_threshold", "0",
+    "-b:v", spec.bitrate, "-maxrate", spec.maxrate, "-bufsize", spec.bufsize,
     "-x264-params", "repeat-headers=1:annexb=1:aud=1",
     "-f", "h264", "pipe:1",
   ];
 }
 
 export function buildJpegArgs(display, width, height, quality = "hd") {
-  const q = normalizeQuality(quality);
-  const qv = q === "sd" ? "5" : "2";
+  const spec = QUALITY_PROFILES[normalizeQuality(quality)];
   return [
     "-hide_banner", "-loglevel", "error",
     "-f", "x11grab", "-framerate", "12", "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
-    "-an", "-c:v", "mjpeg", "-q:v", qv, "-f", "image2pipe", "pipe:1",
+    "-an", "-c:v", "mjpeg", "-q:v", spec.mjpegQv, "-f", "image2pipe", "pipe:1",
   ];
 }
 
-export function buildStillArgs(display, width, height) {
+export function buildStillArgs(display, width, height, format = "jpeg") {
+  if (String(format || "jpeg").toLowerCase() === "png") {
+    return [
+      "-hide_banner", "-loglevel", "error",
+      "-f", "x11grab", "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
+      "-vframes", "1", "-pix_fmt", "rgb24", "-vcodec", "png", "-compression_level", "3",
+      "-f", "image2pipe", "pipe:1",
+    ];
+  }
   return [
     "-hide_banner", "-loglevel", "error",
     "-f", "x11grab", "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
@@ -208,8 +269,10 @@ export function createJpegSplitter(onFrame) {
 export function detectFfmpegCapabilities() {
   const res = spawnSync("ffmpeg", ["-hide_banner", "-encoders"], { encoding: "utf8", timeout: 3000 });
   const hasFfmpeg = res.status === 0;
-  const hasH264 = hasFfmpeg && /\blibx264\b/.test(res.stdout || "");
-  return { hasFfmpeg, hasH264 };
+  const stdout = res.stdout || "";
+  const hasH264 = hasFfmpeg && /\blibx264\b/.test(stdout);
+  const hasPng = hasFfmpeg && /^\s*V\S*\s+png\b/m.test(stdout);
+  return { hasFfmpeg, hasH264, hasPng };
 }
 
 function jpegFingerprint(buf) {
@@ -232,7 +295,12 @@ export function createStreamHub({
   capabilitiesOverride = null,
   customProducerFactory = null,
 } = {}) {
-  const caps = capabilitiesOverride || detectFfmpegCapabilities();
+  const rawCaps = capabilitiesOverride || detectFfmpegCapabilities();
+  const caps = {
+    hasFfmpeg: Boolean(rawCaps.hasFfmpeg),
+    hasH264: Boolean(rawCaps.hasH264),
+    hasPng: rawCaps.hasPng !== undefined ? Boolean(rawCaps.hasPng) : Boolean(rawCaps.hasFfmpeg),
+  };
   const clients = new Set();
   let seq = 0;
 
@@ -249,11 +317,15 @@ export function createStreamHub({
   let lastJpegFrame = null;
   let lastJpegSig = "";
 
-  // Shared 4:4:4 Crisp Still JPEG settle state (serves BOTH H.264 and MJPEG clients)
+  // Shared Crisp Still settle state (lossless PNG for HD/ULTRA with 4:4:4 JPEG fallback; serves BOTH H.264 and MJPEG)
+  let motionEpoch = 1;
   let lastMotionAt = 0;
-  let stillSentForMotionAt = 0;
+  let stillSentForEpoch = 0;
+  let lastStill = null; // { buf, format, epoch }
   let stillTimer = null;
   let stillInflight = false;
+  let pendingStillRequest = null; // { force, targetClient }
+  const clientStillTimers = new Set();
 
   function activeClients() {
     return [...clients].filter((c) => !c.closed);
@@ -263,10 +335,28 @@ export function createStreamHub({
     return [...clients].filter((c) => c.codec === codec && !c.closed);
   }
 
-  function desiredQualityFor(codec) {
-    const list = clientsFor(codec);
+  function bestQualityFrom(list) {
     if (list.length === 0) return "hd";
-    return list.some((c) => c.quality === "hd") ? "hd" : "sd";
+    let best = 0;
+    for (const c of list) {
+      const idx = QUALITY_ORDER.indexOf(normalizeQuality(c.quality));
+      if (idx > best) best = idx;
+    }
+    return QUALITY_ORDER[best];
+  }
+
+  function desiredQualityFor(codec) {
+    return bestQualityFrom(clientsFor(codec));
+  }
+
+  function preferredStillFormat(quality) {
+    return normalizeQuality(quality) === "sd" ? "jpeg" : (caps.hasPng ? "png" : "jpeg");
+  }
+
+  function canReuseCachedStill(client) {
+    if (!lastStill || lastStill.epoch !== motionEpoch) return false;
+    if (normalizeQuality(client.quality) === "sd") return lastStill.format === "jpeg";
+    return true;
   }
 
   function sendJson(client, obj) {
@@ -280,6 +370,7 @@ export function createStreamHub({
 
   function sendHello(client) {
     const effectiveQuality = client.codec === "h264" ? desiredQualityFor("h264") : desiredQualityFor("jpeg");
+    client.awaitingMotionNotify = false;
     sendJson(client, {
       type: "hello",
       codec: client.codec,
@@ -288,7 +379,10 @@ export function createStreamHub({
       width,
       height,
       fps: client.codec === "h264" ? 20 : 12,
-      avcCodec: "avc1.42E01F",
+      avcCodec: avcCodecForQuality(effectiveQuality),
+      stillProtocol: STILL_PROTOCOL_VERSION,
+      stillFormat: preferredStillFormat(client.quality),
+      motionEpoch,
       capabilities: caps,
     });
   }
@@ -309,87 +403,186 @@ export function createStreamHub({
     }
   }
 
+  function sendStillToClient(client, buf, format, epoch, ts = Date.now()) {
+    if (client.closed || client.socket.destroyed) return;
+    sendJson(client, { type: "still_meta", epoch, format, bytes: buf.length, ts });
+    sendBinary(client, FRAME_STILL_JPEG, buf, ts);
+    client.awaitingMotionNotify = true;
+  }
+
+  function runSingleStillCapture(format) {
+    const fmt = format === "png" ? "png" : "jpeg";
+    if (customProducerFactory?.captureStill) {
+      return Promise.resolve()
+        .then(() =>
+          customProducerFactory.captureStill({
+            format: fmt,
+            pixFmt: fmt === "png" ? "rgb24" : "yuvj444p",
+            quality: 1,
+          }),
+        )
+        .then((buf) => (buf && buf.length > 100 ? { buf, format: detectStillFormat(buf) } : null))
+        .catch(() => null);
+    }
+    return new Promise((resolveCapture) => {
+      const args = buildStillArgs(display, width, height, fmt);
+      const p = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "ignore"] });
+      const chunks = [];
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        resolveCapture(val);
+      };
+      const killTimer = setTimeout(() => {
+        try { p.kill("SIGKILL"); } catch {}
+        finish(null);
+      }, 3500);
+      p.stdout.on("data", (d) => chunks.push(d));
+      p.on("exit", (code) => {
+        if (code === 0 && chunks.length) {
+          const buf = Buffer.concat(chunks);
+          finish(buf.length > 100 ? { buf, format: detectStillFormat(buf) } : null);
+        } else {
+          finish(null);
+        }
+      });
+      p.on("error", () => finish(null));
+    });
+  }
+
   function captureCrispStill(force = false, targetClient = null) {
     const recipients = targetClient ? (targetClient.closed ? [] : [targetClient]) : activeClients();
-    if (stillInflight || recipients.length === 0) return;
-    stillInflight = true;
-    const motionStamp = lastMotionAt;
-
-    const deliver = (buf) => {
-      if (!buf || buf.length <= 100) return;
-      if (!force && lastMotionAt !== motionStamp) return;
-      stillSentForMotionAt = lastMotionAt;
-      const ts = Date.now();
-      const targets = targetClient ? (targetClient.closed ? [] : [targetClient]) : activeClients();
-      for (const c of targets) sendBinary(c, FRAME_STILL_JPEG, buf, ts);
-    };
-
-    if (customProducerFactory?.captureStill) {
-      Promise.resolve(customProducerFactory.captureStill({ pixFmt: "yuvj444p", quality: 1 }))
-        .then(deliver)
-        .catch(() => {})
-        .finally(() => {
-          stillInflight = false;
-        });
+    if (recipients.length === 0) return;
+    if (stillInflight) {
+      if (force || targetClient) {
+        pendingStillRequest = { force: Boolean(force), targetClient };
+      }
       return;
     }
+    stillInflight = true;
+    const capturedEpoch = motionEpoch;
+    const wantQuality = targetClient ? targetClient.quality : bestQualityFrom(recipients);
+    const wantFormat = preferredStillFormat(wantQuality);
 
-    const args = buildStillArgs(display, width, height);
-    const p = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "ignore"] });
-    const chunks = [];
-    const killTimer = setTimeout(() => {
-      try { p.kill("SIGKILL"); } catch {}
-    }, 3500);
-    p.stdout.on("data", (d) => chunks.push(d));
-    p.on("exit", (code) => {
-      clearTimeout(killTimer);
-      stillInflight = false;
-      if (code === 0 && chunks.length) {
-        deliver(Buffer.concat(chunks));
+    (async () => {
+      let result = await runSingleStillCapture(wantFormat);
+      if (wantFormat === "png" && (!result || (result.format === "png" && result.buf.length > MAX_STILL_PNG_BYTES))) {
+        if (motionEpoch === capturedEpoch) {
+          result = await runSingleStillCapture("jpeg");
+        } else {
+          result = null;
+        }
       }
-    });
-    p.on("error", () => {
-      clearTimeout(killTimer);
-      stillInflight = false;
-    });
+      if (!result || result.buf.length <= 100) return;
+      if (motionEpoch !== capturedEpoch) return;
+      if (!targetClient || capturedEpoch >= stillSentForEpoch) {
+        stillSentForEpoch = capturedEpoch;
+      }
+      lastStill = { buf: result.buf, format: result.format, epoch: capturedEpoch };
+      const ts = Date.now();
+      const targets = targetClient ? (targetClient.closed ? [] : [targetClient]) : activeClients();
+      for (const c of targets) {
+        sendStillToClient(c, result.buf, result.format, capturedEpoch, ts);
+      }
+    })()
+      .catch(() => {})
+      .finally(() => {
+        stillInflight = false;
+        const queued = pendingStillRequest;
+        pendingStillRequest = null;
+        if (motionEpoch !== capturedEpoch) {
+          if (motionEpoch > stillSentForEpoch && !stillTimer && activeClients().length > 0) {
+            scheduleCrispStill();
+          }
+          return;
+        }
+        if (queued && (!queued.targetClient || !queued.targetClient.closed)) {
+          captureCrispStill(queued.force, queued.targetClient);
+        }
+      });
   }
 
   function scheduleCrispStill() {
     if (stillTimer) clearTimeout(stillTimer);
     stillTimer = setTimeout(() => {
       stillTimer = null;
-      if (lastMotionAt > stillSentForMotionAt && activeClients().length > 0) {
+      if (motionEpoch > stillSentForEpoch && activeClients().length > 0) {
         captureCrispStill(false);
       }
     }, STILL_SETTLE_MS);
     stillTimer.unref();
   }
 
+  function scheduleClientStill(client) {
+    const joinEpoch = motionEpoch;
+    const t = setTimeout(() => {
+      clientStillTimers.delete(t);
+      if (client.closed) return;
+      if (motionEpoch !== joinEpoch) return;
+      if (canReuseCachedStill(client)) {
+        sendStillToClient(client, lastStill.buf, lastStill.format, lastStill.epoch);
+      } else {
+        captureCrispStill(true, client);
+      }
+    }, STILL_SETTLE_MS);
+    t.unref();
+    clientStillTimers.add(t);
+  }
+
+  function bumpMotion(ts = Date.now(), { scheduleStill = true } = {}) {
+    motionEpoch += 1;
+    lastMotionAt = ts;
+    lastStill = null;
+    for (const c of activeClients()) {
+      if (c.awaitingMotionNotify) {
+        c.awaitingMotionNotify = false;
+        sendJson(c, { type: "motion", epoch: motionEpoch, ts });
+      }
+    }
+    if (scheduleStill) scheduleCrispStill();
+  }
+
+  function notifyActivity() {
+    const list = activeClients();
+    if (list.length === 0) return;
+    const now = Date.now();
+    const anyLocked = list.some((c) => c.awaitingMotionNotify);
+    if (!anyLocked && now - lastMotionAt < 100) {
+      scheduleCrispStill();
+      return;
+    }
+    bumpMotion(now, { scheduleStill: true });
+  }
+
   function onH264Au(au) {
     const key = isH264Keyframe(au);
+    const hadKeyframe = lastKeyframe !== null;
     const ts = Date.now();
     if (key) lastKeyframe = au;
+    // Periodic IDRs alone do NOT represent screen motion; only real non-keyframe deltas or the
+    // initial keyframe of a newly started/restarted producer refresh the motion epoch & still timer.
+    const isMotion = (!key && au.length >= MOTION_FRAME_THRESHOLD_BYTES) || (key && !hadKeyframe);
+    if (isMotion) {
+      bumpMotion(ts, { scheduleStill: true });
+    }
     const type = key ? FRAME_H264_KEY : FRAME_H264_DELTA;
     for (const c of clientsFor("h264")) {
       sendBinary(c, type, au, ts);
-    }
-    if (key || au.length >= MOTION_FRAME_THRESHOLD_BYTES) {
-      lastMotionAt = ts;
-      scheduleCrispStill();
     }
   }
 
   function onJpegFrame(jpg) {
     lastJpegFrame = jpg;
     const ts = Date.now();
-    for (const c of clientsFor("jpeg")) {
-      sendBinary(c, FRAME_MOTION_JPEG, jpg, ts);
-    }
     const sig = jpegFingerprint(jpg);
     if (sig !== lastJpegSig) {
       lastJpegSig = sig;
-      lastMotionAt = ts;
-      scheduleCrispStill();
+      bumpMotion(ts, { scheduleStill: true });
+    }
+    for (const c of clientsFor("jpeg")) {
+      sendBinary(c, FRAME_MOTION_JPEG, jpg, ts);
     }
   }
 
@@ -419,20 +612,28 @@ export function createStreamHub({
     }
   }
 
-  function ensureH264Producer() {
+  function ensureH264Producer({ notifyPeers = false } = {}) {
     if (h264StopTimer) {
       clearTimeout(h264StopTimer);
       h264StopTimer = null;
     }
     const wantQuality = desiredQualityFor("h264");
-    if (h264Proc && h264Quality === wantQuality) return;
-    if (h264Proc && h264Quality !== wantQuality) {
+    if (h264Proc && h264Quality === wantQuality) return false;
+    const qualityChanged = Boolean(h264Proc && h264Quality !== wantQuality);
+    if (qualityChanged) {
       stopH264Producer();
     }
     h264Quality = wantQuality;
+    if (qualityChanged && notifyPeers) {
+      bumpMotion(Date.now(), { scheduleStill: true });
+      for (const c of clientsFor("h264")) {
+        c.needsKeyframe = true;
+        sendHello(c);
+      }
+    }
     if (customProducerFactory?.startH264) {
       h264Proc = customProducerFactory.startH264({ onAu: onH264Au, quality: wantQuality });
-      return;
+      return qualityChanged;
     }
     const splitter = createAnnexBAuSplitter(onH264Au);
     const args = buildH264Args(display, width, height, wantQuality);
@@ -450,22 +651,30 @@ export function createStreamHub({
     proc.on("error", () => {
       if (h264Proc === proc) h264Proc = null;
     });
+    return qualityChanged;
   }
 
-  function ensureJpegProducer() {
+  function ensureJpegProducer({ notifyPeers = false } = {}) {
     if (jpegStopTimer) {
       clearTimeout(jpegStopTimer);
       jpegStopTimer = null;
     }
     const wantQuality = desiredQualityFor("jpeg");
-    if (jpegProc && jpegQuality === wantQuality) return;
-    if (jpegProc && jpegQuality !== wantQuality) {
+    if (jpegProc && jpegQuality === wantQuality) return false;
+    const qualityChanged = Boolean(jpegProc && jpegQuality !== wantQuality);
+    if (qualityChanged) {
       stopJpegProducer();
     }
     jpegQuality = wantQuality;
+    if (qualityChanged && notifyPeers) {
+      bumpMotion(Date.now(), { scheduleStill: true });
+      for (const c of clientsFor("jpeg")) {
+        sendHello(c);
+      }
+    }
     if (customProducerFactory?.startJpeg) {
       jpegProc = customProducerFactory.startJpeg({ onFrame: onJpegFrame, quality: wantQuality });
-      return;
+      return qualityChanged;
     }
     const splitter = createJpegSplitter(onJpegFrame);
     const args = buildJpegArgs(display, width, height, wantQuality);
@@ -483,6 +692,7 @@ export function createStreamHub({
     proc.on("error", () => {
       if (jpegProc === proc) jpegProc = null;
     });
+    return qualityChanged;
   }
 
   function maybeStopIdleProducers() {
@@ -495,7 +705,7 @@ export function createStreamHub({
       }, 5000);
       h264StopTimer.unref();
     } else if (clientsFor("h264").length > 0) {
-      ensureH264Producer();
+      ensureH264Producer({ notifyPeers: true });
     }
     if (clientsFor("jpeg").length === 0 && jpegProc && !jpegStopTimer) {
       jpegStopTimer = setTimeout(() => {
@@ -506,7 +716,7 @@ export function createStreamHub({
       }, 5000);
       jpegStopTimer.unref();
     } else if (clientsFor("jpeg").length > 0) {
-      ensureJpegProducer();
+      ensureJpegProducer({ notifyPeers: true });
     }
   }
 
@@ -564,22 +774,28 @@ export function createStreamHub({
       quality,
       closed: false,
       needsKeyframe: codec === "h264",
+      awaitingMotionNotify: false,
       rxBuf: head?.length ? Buffer.from(head) : Buffer.alloc(0),
     };
     clients.add(client);
 
-    sendHello(client);
-
     if (codec === "h264") {
-      ensureH264Producer();
+      const changed = ensureH264Producer({ notifyPeers: true });
+      if (!changed) sendHello(client);
       if (lastKeyframe) sendBinary(client, FRAME_H264_KEY, lastKeyframe);
     } else {
-      ensureJpegProducer();
+      const changed = ensureJpegProducer({ notifyPeers: true });
+      if (!changed) sendHello(client);
       if (lastJpegFrame) sendBinary(client, FRAME_MOTION_JPEG, lastJpegFrame);
     }
-    // Always schedule an initial 4:4:4 crisp still shortly after connect for razor-sharp text.
-    lastMotionAt = Date.now();
-    scheduleCrispStill();
+    // Deliver a cached crisp still immediately when static, or schedule one without disturbing peer locks.
+    if (canReuseCachedStill(client)) {
+      sendStillToClient(client, lastStill.buf, lastStill.format, lastStill.epoch);
+    } else if (motionEpoch > stillSentForEpoch) {
+      scheduleCrispStill();
+    } else {
+      scheduleClientStill(client);
+    }
 
     const processRx = () => {
       if (!client.rxBuf.length) return;
@@ -602,34 +818,48 @@ export function createStreamHub({
             } else if (msg.type === "keyframe" && client.codec === "h264" && lastKeyframe) {
               sendBinary(client, FRAME_H264_KEY, lastKeyframe);
             } else if (msg.type === "still") {
-              // Works for BOTH H.264 and MJPEG clients!
-              lastMotionAt = Date.now();
+              // Works for BOTH H.264 and MJPEG clients without disturbing peer still locks.
               captureCrispStill(true, client);
+            } else if (msg.type === "activity") {
+              notifyActivity();
             } else if (msg.type === "quality") {
               const nextQ = normalizeQuality(msg.quality);
               client.quality = nextQ;
-              if (client.codec === "h264") ensureH264Producer();
-              else ensureJpegProducer();
-              sendHello(client);
-              if (nextQ === "hd") {
-                lastMotionAt = Date.now();
-                captureCrispStill(true, client);
+              const changed =
+                client.codec === "h264"
+                  ? ensureH264Producer({ notifyPeers: true })
+                  : ensureJpegProducer({ notifyPeers: true });
+              if (!changed) sendHello(client);
+              if (nextQ === "hd" || nextQ === "ultra") {
+                if (canReuseCachedStill(client) && !changed) {
+                  sendStillToClient(client, lastStill.buf, lastStill.format, lastStill.epoch);
+                } else if (!changed) {
+                  captureCrispStill(true, client);
+                } else {
+                  scheduleClientStill(client);
+                }
               }
             } else if (msg.type === "mode") {
               const next = resolveCodec(msg.codec);
               if (next !== "none" && next !== client.codec) {
                 client.codec = next;
                 client.needsKeyframe = next === "h264";
-                sendHello(client);
                 if (next === "h264") {
-                  ensureH264Producer();
+                  const changed = ensureH264Producer({ notifyPeers: true });
+                  if (!changed) sendHello(client);
                   if (lastKeyframe) sendBinary(client, FRAME_H264_KEY, lastKeyframe);
                 } else {
-                  ensureJpegProducer();
+                  const changed = ensureJpegProducer({ notifyPeers: true });
+                  if (!changed) sendHello(client);
                   if (lastJpegFrame) sendBinary(client, FRAME_MOTION_JPEG, lastJpegFrame);
                 }
-                lastMotionAt = Date.now();
-                scheduleCrispStill();
+                if (canReuseCachedStill(client)) {
+                  sendStillToClient(client, lastStill.buf, lastStill.format, lastStill.epoch);
+                } else if (motionEpoch > stillSentForEpoch) {
+                  scheduleCrispStill();
+                } else {
+                  scheduleClientStill(client);
+                }
                 maybeStopIdleProducers();
               }
             }
@@ -651,6 +881,8 @@ export function createStreamHub({
     if (stillTimer) clearTimeout(stillTimer);
     if (h264StopTimer) clearTimeout(h264StopTimer);
     if (jpegStopTimer) clearTimeout(jpegStopTimer);
+    for (const t of clientStillTimers) clearTimeout(t);
+    clientStillTimers.clear();
     for (const c of [...clients]) closeClient(c);
     stopH264Producer();
     stopJpegProducer();
@@ -664,8 +896,10 @@ export function createStreamHub({
       jpegClients: clientsFor("jpeg").length,
       h264Quality,
       jpegQuality,
+      motionEpoch,
+      stillFormat: lastStill?.format || null,
     };
   }
 
-  return { handleUpgrade, shutdown, stats };
+  return { handleUpgrade, shutdown, stats, notifyActivity };
 }

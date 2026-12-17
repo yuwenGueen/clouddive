@@ -1049,6 +1049,9 @@ async function dispatchBrowserRpc(args, requestedRevision) {
   }
   emitAutoActionOverlay("browser", args);
   markDirty();
+  if (BROWSER_OVERLAY_ACTIONS.has(normalizeBrowserAction(args?.action))) {
+    streamHub.notifyActivity();
+  }
   if (!(await automationClient.ping(600))) {
     await ensureDesktopServices();
   }
@@ -1101,6 +1104,7 @@ async function dispatchDesktopAction(args, requestedRevision) {
   }
   if (action !== "screenshot" && action !== "windows") {
     markDirty();
+    streamHub.notifyActivity();
   }
   emitAutoActionOverlay("desktop", args);
 
@@ -1338,7 +1342,7 @@ async function handle(req, res) {
       const nextParams = new URLSearchParams();
       if (isEmbed) nextParams.set("embed", "1");
       if (modeParam && ["auto", "h264", "jpeg", "novnc"].includes(modeParam)) nextParams.set("mode", modeParam);
-      if (qualityParam && ["hd", "sd"].includes(qualityParam.toLowerCase())) nextParams.set("quality", qualityParam.toLowerCase());
+      if (qualityParam && ["sd", "hd", "ultra"].includes(qualityParam.toLowerCase())) nextParams.set("quality", qualityParam.toLowerCase());
       if (isEmbed) nextParams.set("ticket", ticket);
       const q = nextParams.toString();
       res.writeHead(302, {

@@ -198,6 +198,7 @@
   #hud button.secondary { background: rgba(255,255,255,0.12); color: #e2e8f0; }
   #hud button.direct-on { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); }
   #hud button.feature-on { background: rgba(56, 189, 248, 0.25); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.55); }
+  #hud button.quality-ultra { background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(56, 189, 248, 0.34)); color: #a7f3d0; border: 1px solid rgba(52, 211, 153, 0.65); font-weight: 650; }
   #hud button.voice-live {
     background: linear-gradient(135deg, #059669, #10b981); color: #fff; font-weight: 650;
     animation: cdWaitingPulse 1.6s ease-in-out infinite;
@@ -499,7 +500,7 @@
     <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
     <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
     <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
-    <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / SD stream quality">HD</button>
+    <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / ULTRA / SD stream quality">HD</button>
     <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
     <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
@@ -514,6 +515,7 @@ import {
   DEFAULT_DESK_H,
   computeTopCalloutTop,
   computeViewportLayout,
+  createStillLockState,
   mapClientToDesktop,
   mapTouchDragToDesktopScroll,
   mapWheelToDesktopScroll,
@@ -713,13 +715,25 @@ let currentLayout = computeViewportLayout({
 });
 
 // Stream state
+const AVC_BASELINE = "avc1.42E01F";
+const AVC_HIGH = "avc1.640028";
+function normalizeQualityParam(raw) {
+  const q = String(raw || "hd").trim().toLowerCase();
+  return q === "sd" || q === "ultra" ? q : "hd";
+}
 let requestedMode = ["auto", "h264", "jpeg", "novnc"].includes(params.get("mode")) ? params.get("mode") : "auto";
-let requestedQuality = String(params.get("quality") || "hd").toLowerCase() === "sd" ? "sd" : "hd";
+let requestedQuality = normalizeQualityParam(params.get("quality"));
 let activeCodec = "connecting";
+let lastEffectiveQuality = requestedQuality;
+let lastHelloAvcCodec = AVC_BASELINE;
 let streamWs = null;
 let streamReconnectTimer = null;
 let decoder = null;
+let decoderCodec = "";
 let decoderNeedsKey = true;
+let highProfileFailed = false;
+let h264SupportProbed = false;
+const h264CodecSupport = new Map();
 let novncRfb = null;
 let framesInWindow = 0;
 let currentFps = 0;
@@ -727,6 +741,8 @@ let currentRttMs = null;
 let streamFailCount = 0;
 let stillImgBusy = false;
 let pendingStill = null;
+const stillLock = createStillLockState();
+let lastActivitySentAt = 0;
 let captureCanvas = null;
 let captureCtx = null;
 
@@ -820,7 +836,9 @@ function stopConnectionsForInactive({ keepEventSource = false } = {}) {
     try { decoder.close(); } catch {}
     decoder = null;
   }
+  decoderCodec = "";
   decoderNeedsKey = true;
+  stillLock.reset();
   inputTransport.shutdown("Offline");
   if (novncRfb) {
     try { novncRfb.disconnect(); } catch {}
@@ -918,6 +936,8 @@ function applyLifecycle(payload = {}) {
       void startStream(requestedMode);
     } else if (streamWs && streamWs.readyState === WebSocket.OPEN) {
       decoderNeedsKey = true;
+      stillLock.onLocalUnlock();
+      pendingStill = null;
       try { streamWs.send(JSON.stringify({ type: "keyframe" })); } catch {}
       requestCrispStill();
     }
@@ -1068,15 +1088,37 @@ function setMobileBarOpen(open) {
   updateHud();
 }
 
+function notifyStreamActivity() {
+  const wasLocked = stillLock.isLocked();
+  stillLock.onLocalUnlock();
+  pendingStill = null;
+  if (wasLocked) updateHud();
+  const now = performance.now();
+  if (streamWs && streamWs.readyState === WebSocket.OPEN && (wasLocked || now - lastActivitySentAt >= 150)) {
+    lastActivitySentAt = now;
+    try { streamWs.send(JSON.stringify({ type: "activity" })); } catch {}
+  }
+}
+
 function toggleQuality() {
-  const next = requestedQuality === "hd" ? "sd" : "hd";
+  const highUsable = !highProfileFailed && (!h264SupportProbed || h264CodecSupport.get(AVC_HIGH) !== false);
+  const order = activeCodec === "h264" && !highUsable ? ["sd"] : ["hd", "ultra", "sd"];
+  const idx = order.indexOf(requestedQuality);
+  const next = order[(idx + 1) % order.length];
+  if (next === requestedQuality && activeCodec === "h264" && !highUsable) {
+    showToast("当前浏览器仅支持 H.264 Baseline，保持 SD 档位（可切 JPEG 获得更高画质）", 2200);
+    return;
+  }
   requestedQuality = next;
+  stillLock.onLocalUnlock();
+  pendingStill = null;
   if (streamWs && streamWs.readyState === WebSocket.OPEN) {
     try { streamWs.send(JSON.stringify({ type: "quality", quality: next })); } catch {}
   }
   autoCollapseHudIfMobile();
   updateHud();
-  showToast(next === "hd" ? "画质已切换为 HD 高清" : "画质已切换为 SD 省流量", 1800);
+  const label = next === "ultra" ? "ULTRA 超清" : next === "hd" ? "HD 高清" : "SD 省流量";
+  showToast(`画质已切换为 ${label}`, 1800);
 }
 
 function positionHandoffBar() {
@@ -1186,7 +1228,8 @@ function updateHud() {
   }
 
   qualityBtn.textContent = requestedQuality.toUpperCase();
-  qualityBtn.className = requestedQuality === "hd" ? "feature-on" : "secondary";
+  qualityBtn.className =
+    requestedQuality === "ultra" ? "quality-ultra" : requestedQuality === "hd" ? "feature-on" : "secondary";
 
   const zoomLabel = zoom > 1.05 ? `${zoom.toFixed(1).replace(/\.0$/, "")}x 复位` : "2x";
   zoomBtn.textContent = zoom > 1.05 ? `${zoom.toFixed(1).replace(/\.0$/, "")}x` : "1x";
@@ -1249,9 +1292,12 @@ function updateHud() {
 
   const codecLabel = activeCodec === "h264" ? "H.264" : activeCodec === "jpeg" ? "JPEG" : activeCodec === "novnc" ? "noVNC" : "...";
   const rttLabel = currentRttMs !== null ? `${currentRttMs}ms` : "--";
+  const rateLabel = stillLock.isLocked()
+    ? (stillLock.getFormat() === "png" ? "PNG Still" : "Crisp Still")
+    : `${currentFps} fps`;
   metricsEl.textContent = activeCodec === "novnc"
     ? "noVNC"
-    : `${codecLabel} ${requestedQuality.toUpperCase()} · ${currentFps} fps · ${rttLabel}`;
+    : `${codecLabel} ${requestedQuality.toUpperCase()} · ${rateLabel} · ${rttLabel}`;
   positionTopCallouts();
 }
 
@@ -1421,17 +1467,36 @@ function renderOverlays(items) {
 // ---------------------------------------------------------------------------
 // Dual-Mode High-Speed Video Engine (WebCodecs H.264 + 4:4:4 Crisp Still / MJPEG / noVNC)
 // ---------------------------------------------------------------------------
-async function canUseWebCodecsH264() {
+async function canUseWebCodecsH264(avcCodec = AVC_BASELINE) {
   if (typeof VideoDecoder !== "function" || typeof EncodedVideoChunk !== "function") return false;
   try {
     const res = await VideoDecoder.isConfigSupported({
-      codec: "avc1.42E01F",
+      codec: avcCodec,
       optimizeForLatency: true,
     });
     return Boolean(res?.supported);
   } catch {
     return false;
   }
+}
+
+async function probeH264Support() {
+  if (h264SupportProbed) return;
+  const [highOk, baseOk] = await Promise.all([
+    canUseWebCodecsH264(AVC_HIGH),
+    canUseWebCodecsH264(AVC_BASELINE),
+  ]);
+  h264CodecSupport.set(AVC_HIGH, highOk);
+  h264CodecSupport.set(AVC_BASELINE, baseOk);
+  h264SupportProbed = true;
+}
+
+function isH264CodecUsable(avcCodec) {
+  const codec = avcCodec || AVC_BASELINE;
+  if (codec === AVC_HIGH && highProfileFailed) return false;
+  if (h264CodecSupport.has(codec)) return Boolean(h264CodecSupport.get(codec));
+  if (codec.startsWith("avc1.64") && (highProfileFailed || h264CodecSupport.get(AVC_HIGH) === false)) return false;
+  return h264CodecSupport.get(AVC_BASELINE) !== false;
 }
 
 function teardownVideoStream() {
@@ -1446,7 +1511,9 @@ function teardownVideoStream() {
     try { decoder.close(); } catch {}
     decoder = null;
   }
+  decoderCodec = "";
   decoderNeedsKey = true;
+  stillLock.reset();
 }
 
 function teardownNoVnc() {
@@ -1458,24 +1525,51 @@ function teardownNoVnc() {
   novncScreen.style.display = "none";
 }
 
-function paintJpegBlob(uint8, isStill = false) {
-  if (frameFrozen) return;
-  if (stillImgBusy) {
-    // High-priority 4:4:4 crisp still frame is NEVER dropped; queued and painted right after current draw.
-    if (isStill) pendingStill = uint8;
+function paintImageBlob(uint8, isStill = false, existingTicket = null) {
+  if (frameFrozen) {
+    if (isStill && !existingTicket) stillLock.beginStillDecode(uint8);
     return;
   }
+  let ticket = existingTicket;
+  let mjpegGen = 0;
+  if (isStill) {
+    if (!ticket) ticket = stillLock.beginStillDecode(uint8);
+    if (!ticket) return; // Stale still frame from an older motion epoch
+    if (stillImgBusy) {
+      // High-priority crisp still (PNG or 4:4:4 JPEG) is NEVER dropped; queued with its captured ticket.
+      pendingStill = { bytes: uint8, ticket };
+      return;
+    }
+  } else {
+    if (!stillLock.shouldAcceptMjpeg()) return;
+    if (stillImgBusy) return;
+    mjpegGen = stillLock.getGeneration();
+  }
   stillImgBusy = true;
-  const blob = new Blob([uint8], { type: "image/jpeg" });
+  const blob = new Blob([uint8], { type: isStill ? ticket.mime : "image/jpeg" });
   createImageBitmap(blob)
     .then((bmp) => {
       if (frameFrozen) {
         bmp.close();
         return;
       }
-      videoCtx.drawImage(bmp, 0, 0, DESK_W, DESK_H);
-      bmp.close();
-      framesInWindow++;
+      if (isStill) {
+        if (!stillLock.commitStillDecode(ticket)) {
+          bmp.close();
+          return;
+        }
+        videoCtx.drawImage(bmp, 0, 0, DESK_W, DESK_H);
+        bmp.close();
+        updateHud();
+      } else {
+        if (mjpegGen !== stillLock.getGeneration() || !stillLock.shouldAcceptMjpeg()) {
+          bmp.close();
+          return;
+        }
+        videoCtx.drawImage(bmp, 0, 0, DESK_W, DESK_H);
+        bmp.close();
+        framesInWindow++;
+      }
       if (!rendered) {
         rendered = true;
         report("frame");
@@ -1488,17 +1582,41 @@ function paintJpegBlob(uint8, isStill = false) {
       if (pendingStill && !frameFrozen) {
         const next = pendingStill;
         pendingStill = null;
-        paintJpegBlob(next, true);
+        if (next.ticket && next.ticket.gen === stillLock.getGeneration()) {
+          paintImageBlob(next.bytes, true, next.ticket);
+        }
       }
     });
 }
 
+function downgradeH264Decoder(ws) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (decoderCodec !== AVC_BASELINE && !highProfileFailed && h264CodecSupport.get(AVC_BASELINE) !== false && requestedQuality !== "sd") {
+    highProfileFailed = true;
+    requestedQuality = "sd";
+    stillLock.onLocalUnlock();
+    pendingStill = null;
+    updateHud();
+    try { ws.send(JSON.stringify({ type: "quality", quality: "sd" })); } catch {}
+    showToast("High Profile 解码不可用，已安全降级为 SD Baseline", 2400);
+    return;
+  }
+  try { ws.send(JSON.stringify({ type: "mode", codec: "jpeg" })); } catch {}
+}
+
 function ensureH264Decoder(avcCodec) {
-  if (decoder && decoder.state !== "closed") return;
+  const nextCodec = avcCodec || lastHelloAvcCodec || AVC_BASELINE;
+  if (decoder && decoder.state !== "closed") {
+    if (decoderCodec === nextCodec) return;
+    try { decoder.close(); } catch {}
+    decoder = null;
+    decoderCodec = "";
+  }
   decoderNeedsKey = true;
+  decoderCodec = nextCodec;
   decoder = new VideoDecoder({
     output: (frame) => {
-      if (frameFrozen) {
+      if (frameFrozen || !stillLock.shouldDrawVideoFrame(frame.timestamp)) {
         frame.close();
         return;
       }
@@ -1512,13 +1630,11 @@ function ensureH264Decoder(avcCodec) {
       }
     },
     error: () => {
-      if (streamWs && streamWs.readyState === WebSocket.OPEN) {
-        streamWs.send(JSON.stringify({ type: "mode", codec: "jpeg" }));
-      }
+      downgradeH264Decoder(streamWs);
     },
   });
   decoder.configure({
-    codec: avcCodec || "avc1.42E01F",
+    codec: nextCodec,
     optimizeForLatency: true,
     hardwareAcceleration: "prefer-hardware",
   });
@@ -1581,8 +1697,17 @@ async function startStream(mode = requestedMode) {
 
   let codecParam = mode;
   if (mode === "auto" || mode === "h264") {
-    const okH264 = await canUseWebCodecsH264();
-    codecParam = okH264 ? "h264" : "jpeg";
+    await probeH264Support();
+    const baseOk = Boolean(h264CodecSupport.get(AVC_BASELINE));
+    const highOk = Boolean(h264CodecSupport.get(AVC_HIGH)) && !highProfileFailed;
+    if (!baseOk && !highOk) {
+      codecParam = "jpeg";
+    } else {
+      codecParam = "h264";
+      if (requestedQuality !== "sd" && !highOk && baseOk) {
+        requestedQuality = "sd";
+      }
+    }
   }
 
   if (isLifecycleInactive()) return;
@@ -1605,11 +1730,33 @@ async function startStream(mode = requestedMode) {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "hello") {
+          const prevCodec = activeCodec;
+          const prevEffective = lastEffectiveQuality;
+          const prevAvc = lastHelloAvcCodec;
           activeCodec = msg.codec;
-          if (msg.quality === "hd" || msg.quality === "sd") requestedQuality = msg.quality;
-          if (msg.codec === "h264") ensureH264Decoder(msg.avcCodec);
+          if (["sd", "hd", "ultra"].includes(msg.quality)) requestedQuality = msg.quality;
+          lastEffectiveQuality = normalizeQualityParam(msg.effectiveQuality || msg.quality || requestedQuality);
+          if (typeof msg.avcCodec === "string" && msg.avcCodec) lastHelloAvcCodec = msg.avcCodec;
+          const streamReset =
+            prevCodec !== activeCodec || prevEffective !== lastEffectiveQuality || prevAvc !== lastHelloAvcCodec;
+          stillLock.onHello({ stillProtocol: msg.stillProtocol, motionEpoch: msg.motionEpoch, resetLock: streamReset });
+          if (streamReset) pendingStill = null;
+          if (msg.codec === "h264") {
+            if (!isH264CodecUsable(lastHelloAvcCodec)) {
+              decoderCodec = lastHelloAvcCodec;
+              downgradeH264Decoder(ws);
+            } else {
+              ensureH264Decoder(lastHelloAvcCodec);
+            }
+          }
           updateHud();
-          report("transport", { codec: activeCodec, quality: requestedQuality });
+          report("transport", { codec: activeCodec, quality: requestedQuality, avcCodec: lastHelloAvcCodec });
+        } else if (msg.type === "motion") {
+          if (stillLock.onMotion(msg.epoch)) {
+            pendingStill = null;
+          }
+        } else if (msg.type === "still_meta") {
+          stillLock.onStillMeta(msg);
         } else if (msg.type === "pong" && typeof msg.ts === "number") {
           currentRttMs = Math.max(1, Math.round(performance.now() - msg.ts));
           updateHud();
@@ -1627,13 +1774,14 @@ async function startStream(mode = requestedMode) {
     if (frameType === 0x01 || frameType === 0x02) {
       const isKey = frameType === 0x01;
       if (decoderNeedsKey && !isKey) return;
-      ensureH264Decoder();
+      ensureH264Decoder(lastHelloAvcCodec);
       if (decoder && decoder.state === "configured") {
         decoderNeedsKey = false;
+        const chunkTs = stillLock.beginH264Chunk();
         try {
           decoder.decode(new EncodedVideoChunk({
             type: isKey ? "key" : "delta",
-            timestamp: Math.round(performance.now() * 1000),
+            timestamp: chunkTs,
             data: payload,
           }));
         } catch {
@@ -1642,7 +1790,7 @@ async function startStream(mode = requestedMode) {
         }
       }
     } else if (frameType === 0x03 || frameType === 0x04) {
-      paintJpegBlob(payload, frameType === 0x03);
+      paintImageBlob(payload, frameType === 0x03);
     }
   };
 
@@ -1676,7 +1824,15 @@ setInterval(() => {
     try { streamWs.send(JSON.stringify({ type: "ping", ts: performance.now() })); } catch {}
   }
   updateHud();
-  report("stream_stats", { codec: activeCodec, quality: requestedQuality, fps: currentFps, rttMs: currentRttMs, connected });
+  report("stream_stats", {
+    codec: activeCodec,
+    quality: requestedQuality,
+    fps: currentFps,
+    rttMs: currentRttMs,
+    connected,
+    stillLocked: stillLock.isLocked(),
+    stillFormat: stillLock.getFormat() || null,
+  });
 }, 1000);
 
 // ---------------------------------------------------------------------------
@@ -2028,6 +2184,7 @@ async function setBrowserControl(wantUser) {
 
 function submitDesktopInput(action) {
   if (lifecyclePhase !== "running") return;
+  notifyStreamActivity();
   if (!control) {
     if (!directTakeover) return;
     void setBrowserControl(true).then((ok) => {
@@ -2414,7 +2571,9 @@ async function handleHostCommand(message) {
     void startStream(String(message.mode));
   }
   if (message.type === "set_quality" && message.quality) {
-    requestedQuality = String(message.quality).toLowerCase() === "sd" ? "sd" : "hd";
+    requestedQuality = normalizeQualityParam(message.quality);
+    stillLock.onLocalUnlock();
+    pendingStill = null;
     if (streamWs && streamWs.readyState === WebSocket.OPEN) {
       try { streamWs.send(JSON.stringify({ type: "quality", quality: requestedQuality })); } catch {}
     }
@@ -2456,7 +2615,15 @@ async function handleHostCommand(message) {
   if (message.type === "input") submitDesktopInput(message.action);
   if (message.type === "request_state") {
     report("control_changed", { userControl: control, control: control ? "user" : "agent", revision, waitingCount });
-    report("stream_stats", { codec: activeCodec, quality: requestedQuality, fps: currentFps, rttMs: currentRttMs, connected });
+    report("stream_stats", {
+    codec: activeCodec,
+    quality: requestedQuality,
+    fps: currentFps,
+    rttMs: currentRttMs,
+    connected,
+    stillLocked: stillLock.isLocked(),
+    stillFormat: stillLock.getFormat() || null,
+  });
     report("lifecycle", { phase: lifecyclePhase, willShutdown: lifecycleWillShutdown, archive: lifecycleArchive });
   }
   if (message.type === "flush") {

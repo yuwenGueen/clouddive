@@ -19,7 +19,12 @@ import {
   FRAME_H264_KEY,
   FRAME_MOTION_JPEG,
   FRAME_STILL_JPEG,
+  H264_GOP_FRAMES,
+  MAX_STILL_PNG_BYTES,
+  MOTION_FRAME_THRESHOLD_BYTES,
+  STILL_PROTOCOL_VERSION,
   STILL_SETTLE_MS,
+  avcCodecForQuality,
   buildH264Args,
   buildJpegArgs,
   buildStillArgs,
@@ -27,6 +32,7 @@ import {
   createJpegSplitter,
   createStreamHub,
   decodeWsFrames,
+  detectStillFormat,
   encodeWsFrame,
   isH264Keyframe,
   normalizeQuality,
@@ -36,6 +42,8 @@ import {
   DEFAULT_DESK_W,
   computeTopCalloutTop,
   computeViewportLayout,
+  createStillLockState,
+  detectStillMime,
   mapClientToDesktop,
   mapDesktopToClient,
   mapTouchDragToDesktopScroll,
@@ -184,25 +192,261 @@ const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta
   assert.equal(degHub.stats().capabilities.hasH264, false);
   degHub.shutdown();
 
-  // 5. Verify HD / SD ffmpeg quality arguments and 4:4:4 Crisp Still JPEG encoding arguments
+  // 5. Verify SD / HD / ULTRA ffmpeg quality arguments, GOP length, and PNG/JPEG Crisp Still encoding arguments
   assert.equal(normalizeQuality("hd"), "hd");
   assert.equal(normalizeQuality("SD"), "sd");
+  assert.equal(normalizeQuality("ULTRA"), "ultra");
   assert.equal(normalizeQuality("unknown"), "hd");
   assert.equal(STILL_SETTLE_MS, 350);
+  assert.equal(H264_GOP_FRAMES, 120);
+  assert.equal(avcCodecForQuality("sd"), "avc1.42E01F");
+  assert.equal(avcCodecForQuality("hd"), "avc1.640028");
+  assert.equal(avcCodecForQuality("ultra"), "avc1.640028");
 
   const h264Hd = buildH264Args(":99", 1280, 800, "hd");
-  assert.ok(h264Hd.includes("4000k") && h264Hd.includes("5500k") && h264Hd.includes("2500k"), `Unexpected H.264 HD args: ${h264Hd.join(" ")}`);
+  assert.equal(h264Hd[h264Hd.indexOf("-profile:v") + 1], "high");
+  assert.equal(h264Hd[h264Hd.indexOf("-level") + 1], "4.0");
+  assert.equal(h264Hd[h264Hd.indexOf("-preset") + 1], "superfast");
+  assert.equal(h264Hd[h264Hd.indexOf("-g") + 1], "120");
+  assert.ok(h264Hd.includes("6000k") && h264Hd.includes("8000k") && h264Hd.includes("3600k"), `Unexpected H.264 HD args: ${h264Hd.join(" ")}`);
   const h264Sd = buildH264Args(":99", 1280, 800, "sd");
-  assert.ok(h264Sd.includes("2000k"), `Unexpected H.264 SD args: ${h264Sd.join(" ")}`);
+  assert.equal(h264Sd[h264Sd.indexOf("-profile:v") + 1], "baseline");
+  assert.equal(h264Sd[h264Sd.indexOf("-level") + 1], "3.1");
+  assert.equal(h264Sd[h264Sd.indexOf("-preset") + 1], "ultrafast");
+  assert.ok(h264Sd.includes("2000k") && h264Sd.includes("2800k"), `Unexpected H.264 SD args: ${h264Sd.join(" ")}`);
+  const h264Ultra = buildH264Args(":99", 1280, 800, "ultra");
+  assert.equal(h264Ultra[h264Ultra.indexOf("-profile:v") + 1], "high");
+  assert.ok(h264Ultra.includes("9000k") && h264Ultra.includes("12000k"), `Unexpected H.264 ULTRA args: ${h264Ultra.join(" ")}`);
+  assert.ok(h264Hd.includes("1280x800") && h264Ultra.includes("1280x800"), "Desktop resolution must remain 1280x800");
 
   const jpegHd = buildJpegArgs(":99", 1280, 800, "hd");
   assert.equal(jpegHd[jpegHd.indexOf("-q:v") + 1], "2", `MJPEG HD must use -q:v 2: ${jpegHd.join(" ")}`);
   const jpegSd = buildJpegArgs(":99", 1280, 800, "sd");
   assert.equal(jpegSd[jpegSd.indexOf("-q:v") + 1], "5", `MJPEG SD must use -q:v 5: ${jpegSd.join(" ")}`);
+  const jpegUltra = buildJpegArgs(":99", 1280, 800, "ultra");
+  assert.equal(jpegUltra[jpegUltra.indexOf("-q:v") + 1], "1", `MJPEG ULTRA must use -q:v 1: ${jpegUltra.join(" ")}`);
 
   const stillArgs = buildStillArgs(":99", 1280, 800);
-  assert.equal(stillArgs[stillArgs.indexOf("-pix_fmt") + 1], "yuvj444p", "Crisp Still must use 4:4:4 yuvj444p");
-  assert.equal(stillArgs[stillArgs.indexOf("-q:v") + 1], "1", "Crisp Still must use -q:v 1");
+  assert.equal(stillArgs[stillArgs.indexOf("-pix_fmt") + 1], "yuvj444p", "Crisp Still JPEG must use 4:4:4 yuvj444p");
+  assert.equal(stillArgs[stillArgs.indexOf("-q:v") + 1], "1", "Crisp Still JPEG must use -q:v 1");
+  const stillPngArgs = buildStillArgs(":99", 1280, 800, "png");
+  assert.equal(stillPngArgs[stillPngArgs.indexOf("-vcodec") + 1], "png", "Crisp Still PNG must use png encoder");
+  assert.equal(stillPngArgs[stillPngArgs.indexOf("-pix_fmt") + 1], "rgb24", "Crisp Still PNG must use rgb24");
+
+  const fakePngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const fakePng = Buffer.concat([fakePngHeader, Buffer.alloc(160, 0x11)]);
+  assert.equal(detectStillFormat(fakePng), "png");
+  assert.equal(detectStillFormat(fakeStill), "jpeg");
+  assert.equal(detectStillMime(fakePng), "image/png");
+  assert.equal(detectStillMime(fakeStill), "image/jpeg");
+
+  // 5b. Verify pure still-lock state machine (async VideoFrame & createImageBitmap races, input unlock, legacy compat)
+  {
+    const legacy = createStillLockState();
+    legacy.onHello({});
+    assert.equal(legacy.isEnabled(), false);
+    const t0 = legacy.beginH264Chunk();
+    const st0 = legacy.beginStillDecode(fakeStill);
+    assert.equal(legacy.commitStillDecode(st0), true);
+    assert.equal(legacy.isLocked(), false);
+    assert.equal(legacy.shouldDrawVideoFrame(t0), true);
+
+    const lock = createStillLockState();
+    lock.onHello({ stillProtocol: STILL_PROTOCOL_VERSION, motionEpoch: 3, resetLock: true });
+    assert.equal(lock.isEnabled(), true);
+    const oldDeltaBeforeStill = lock.beginH264Chunk();
+    lock.onStillMeta({ epoch: 3, format: "png" });
+    const stillTicket = lock.beginStillDecode(fakePng);
+    assert.equal(stillTicket.mime, "image/png");
+    assert.equal(lock.commitStillDecode(stillTicket), true);
+    assert.equal(lock.isLocked(), true);
+    assert.equal(lock.getFormat(), "png");
+    // In-flight delta from before still lock & periodic IDR/skip deltas while static must be skipped
+    assert.equal(lock.shouldDrawVideoFrame(oldDeltaBeforeStill), false);
+    const staticIdr = lock.beginH264Chunk();
+    assert.equal(lock.shouldDrawVideoFrame(staticIdr), false);
+    assert.equal(lock.shouldAcceptMjpeg(), false);
+
+    // Start decoding a new still for epoch 3, then motion epoch 4 arrives before createImageBitmap resolves
+    lock.onStillMeta({ epoch: 3, format: "png" });
+    const staleTicket = lock.beginStillDecode(fakePng);
+    assert.equal(lock.onMotion(4), true);
+    assert.equal(lock.isLocked(), false);
+    assert.equal(lock.commitStillDecode(staleTicket), false, "stale async still must not overwrite motion epoch 4");
+    const motionDelta = lock.beginH264Chunk();
+    assert.equal(lock.shouldDrawVideoFrame(motionDelta), true);
+
+    // Lock at epoch 4, then local user input immediately unlocks and invalidates in-flight still
+    lock.onStillMeta({ epoch: 4, format: "jpeg" });
+    const ep4Ticket = lock.beginStillDecode(fakeStill);
+    assert.equal(lock.commitStillDecode(ep4Ticket), true);
+    assert.equal(lock.isLocked(), true);
+    assert.equal(lock.getFormat(), "jpeg");
+    lock.onStillMeta({ epoch: 4, format: "jpeg" });
+    const inFlightBeforeInput = lock.beginStillDecode(fakeStill);
+    lock.onLocalUnlock();
+    assert.equal(lock.isLocked(), false);
+    assert.equal(lock.commitStillDecode(inFlightBeforeInput), false);
+    const afterInputDelta = lock.beginH264Chunk();
+    assert.equal(lock.shouldDrawVideoFrame(afterInputDelta), true);
+  }
+
+  // 5c. Verify periodic IDR does NOT respawn crisp still, real delta emits motion BEFORE frame,
+  //     and PNG > 1.5MB or PNG error automatically falls back to 4:4:4 JPEG (while SD requests JPEG directly)
+  {
+    let emitH3 = null;
+    const captureCalls = [];
+    const startedH3 = [];
+    let stillMode = "png";
+    const oversizedPng = Buffer.concat([fakePngHeader, Buffer.alloc(MAX_STILL_PNG_BYTES + 64, 0x22)]);
+    const hub3 = createStreamHub({
+      capabilitiesOverride: { hasFfmpeg: true, hasH264: true, hasPng: true },
+      customProducerFactory: {
+        startH264: ({ onAu, quality }) => {
+          startedH3.push(quality);
+          emitH3 = onAu;
+          return { kill() {} };
+        },
+        captureStill: async ({ format }) => {
+          captureCalls.push(format);
+          if (format === "png") {
+            if (stillMode === "oversized") return oversizedPng;
+            if (stillMode === "fail") return null;
+            return fakePng;
+          }
+          return fakeStill;
+        },
+      },
+    });
+    const wsSrv3 = createServer();
+    wsSrv3.on("upgrade", (req, sock, head) => void hub3.handleUpgrade(req, sock, head));
+    await new Promise((r) => wsSrv3.listen(0, "127.0.0.1", r));
+    const wsPort3 = wsSrv3.address().port;
+
+    const connectWs = async (path) => {
+      const rxList = [];
+      const s = createConnection({ host: "127.0.0.1", port: wsPort3 });
+      let buf = Buffer.alloc(0);
+      let up = false;
+      await new Promise((resolve, reject) => {
+        s.on("error", reject);
+        s.on("connect", () => {
+          const key = Buffer.from(`cd-key-${Math.random().toString(16).slice(2, 10)}`).toString("base64");
+          s.write(
+            `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${wsPort3}\r\nUpgrade: websocket\r\n` +
+            `Connection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          );
+        });
+        s.on("data", (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          if (!up) {
+            const idx = buf.indexOf("\r\n\r\n");
+            if (idx < 0) return;
+            buf = buf.subarray(idx + 4);
+            up = true;
+            resolve();
+          }
+          const { frames, remaining } = decodeWsFrames(buf);
+          buf = remaining;
+          for (const f of frames) rxList.push(f);
+        });
+      });
+      return { sock: s, rxList };
+    };
+    const sendJsonMasked = (s, obj) => {
+      const payload = Buffer.from(JSON.stringify(obj));
+      const mask = Buffer.from([3, 5, 7, 11]);
+      const masked = Buffer.alloc(payload.length);
+      for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+      s.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, masked]));
+    };
+
+    try {
+      const c1 = await connectWs("/viewer/stream?codec=h264&quality=hd");
+      await new Promise((r) => setTimeout(r, 40));
+      const hello1 = JSON.parse(c1.rxList.find((f) => f.opcode === 0x01).payload.toString("utf8"));
+      assert.equal(hello1.avcCodec, "avc1.640028");
+      assert.equal(hello1.stillProtocol, STILL_PROTOCOL_VERSION);
+
+      // Initial IDR + tiny static delta -> settles and captures 1 lossless PNG still
+      emitH3(Buffer.concat([AUD, SPS_IDR]));
+      emitH3(Buffer.concat([AUD, DELTA]));
+      await new Promise((r) => setTimeout(r, 480));
+      assert.deepEqual(captureCalls, ["png"]);
+      const metas = c1.rxList
+        .filter((f) => f.opcode === 0x01)
+        .map((f) => JSON.parse(f.payload.toString("utf8")))
+        .filter((m) => m.type === "still_meta");
+      assert.equal(metas.length, 1);
+      assert.equal(metas[0].format, "png");
+
+      // Periodic IDR + tiny skip deltas while static must NOT trigger another capture or motion event
+      const rxCountBeforeIdr = c1.rxList.length;
+      const periodicIdr = Buffer.concat([AUD, SPS_IDR, Buffer.from([0xde, 0xad, 0xbe, 0xef])]);
+      emitH3(periodicIdr);
+      emitH3(Buffer.concat([AUD, DELTA]));
+      await new Promise((r) => setTimeout(r, 480));
+      assert.equal(captureCalls.length, 1, `Periodic IDR must NOT trigger captureStill: ${JSON.stringify(captureCalls)}`);
+      const motionsDuringStatic = c1.rxList
+        .slice(rxCountBeforeIdr)
+        .filter((f) => f.opcode === 0x01)
+        .map((f) => JSON.parse(f.payload.toString("utf8")))
+        .filter((m) => m.type === "motion");
+      assert.equal(motionsDuringStatic.length, 0);
+
+      // Real large non-keyframe delta emits `motion` BEFORE the binary delta frame, and PNG > 1.5MB falls back to JPEG
+      stillMode = "oversized";
+      const rxBeforeMotion = c1.rxList.length;
+      const bigDelta = Buffer.concat([AUD, DELTA, Buffer.alloc(MOTION_FRAME_THRESHOLD_BYTES + 200, 0x55)]);
+      emitH3(bigDelta);
+      await new Promise((r) => setTimeout(r, 480));
+      const newFrames = c1.rxList.slice(rxBeforeMotion);
+      const motionIdx = newFrames.findIndex((f) => f.opcode === 0x01 && JSON.parse(f.payload.toString("utf8")).type === "motion");
+      const deltaIdx = newFrames.findIndex((f) => f.opcode === 0x02 && f.payload[0] === FRAME_H264_DELTA);
+      assert.ok(motionIdx >= 0 && deltaIdx > motionIdx, `Expected motion JSON before binary delta (${motionIdx} vs ${deltaIdx})`);
+      assert.deepEqual(captureCalls.slice(-2), ["png", "jpeg"]);
+      const lastStillBin = [...newFrames].reverse().find((f) => f.opcode === 0x02 && f.payload[0] === FRAME_STILL_JPEG);
+      assert.equal(detectStillFormat(lastStillBin.payload.subarray(13)), "jpeg");
+
+      // PNG capture failure falls back to 4:4:4 JPEG when woken by notifyActivity()
+      stillMode = "fail";
+      const callsBeforeFail = captureCalls.length;
+      hub3.notifyActivity();
+      await new Promise((r) => setTimeout(r, 480));
+      assert.deepEqual(captureCalls.slice(callsBeforeFail), ["png", "jpeg"]);
+
+      // Switching to SD skips PNG and requests JPEG directly; switching to ULTRA uses avc1.640028 + PNG
+      stillMode = "png";
+      sendJsonMasked(c1.sock, { type: "quality", quality: "sd" });
+      await new Promise((r) => setTimeout(r, 80));
+      const hellosAfterSd = c1.rxList
+        .filter((f) => f.opcode === 0x01)
+        .map((f) => JSON.parse(f.payload.toString("utf8")))
+        .filter((m) => m.type === "hello");
+      assert.equal(hellosAfterSd[hellosAfterSd.length - 1].avcCodec, "avc1.42E01F");
+      const callsBeforeSdStill = captureCalls.length;
+      sendJsonMasked(c1.sock, { type: "still" });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(captureCalls.slice(callsBeforeSdStill), ["jpeg"]);
+
+      // Late-joining client in ultra mode bumps effectiveQuality & broadcasts hello with avc1.640028 to peer c1
+      const c2 = await connectWs("/viewer/stream?codec=h264&quality=ultra");
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(startedH3, ["hd", "sd", "ultra"]);
+      const c1HellosAfterUltra = c1.rxList
+        .filter((f) => f.opcode === 0x01)
+        .map((f) => JSON.parse(f.payload.toString("utf8")))
+        .filter((m) => m.type === "hello");
+      assert.equal(c1HellosAfterUltra[c1HellosAfterUltra.length - 1].effectiveQuality, "ultra");
+      assert.equal(c1HellosAfterUltra[c1HellosAfterUltra.length - 1].avcCodec, "avc1.640028");
+
+      c1.sock.destroy();
+      c2.sock.destroy();
+    } finally {
+      hub3.shutdown();
+      wsSrv3.close();
+    }
+  }
 
   // 6. Verify MJPEG client receives BOTH MJPEG (0x04) AND 4:4:4 Crisp Still (0x03) after settle,
   //    supports dynamic quality=sd switching, and supports on-demand {"type":"still"} in MJPEG mode
@@ -1120,6 +1364,18 @@ try {
   assert.equal(computeTopCalloutTop({ layout: l1280, hudRect: null }), 14, "hidden/embed HUD keeps default 14px");
   const topTiny = computeTopCalloutTop({ layout: computeViewportLayout({ vw: 1280, vh: 80 }), hudRect: { left: 0, right: 1280, top: 0, bottom: 75, width: 1280, height: 75 } });
   assert.ok(topTiny <= DEFAULT_DESK_H - 120, `top callout must stay clamped inside desktop frame: ${topTiny}`);
+
+  // (h) Viewer ticket redirect preserves quality=ultra/hd/sd and drops unknown values
+  const tResp = await fetch(`http://127.0.0.1:${gwPort}/viewer-ticket`, { method: "POST", headers: auth });
+  const tData = await tResp.json();
+  const rUltra = await fetch(`http://127.0.0.1:${gwPort}/viewer?ticket=${encodeURIComponent(tData.ticket)}&quality=ultra`, { redirect: "manual" });
+  assert.equal(rUltra.status, 302);
+  assert.equal(rUltra.headers.get("location"), "/viewer/index.html?quality=ultra");
+  const rBogus = await fetch(`http://127.0.0.1:${gwPort}/viewer?ticket=${encodeURIComponent(tData.ticket)}&quality=bogus`, { redirect: "manual" });
+  assert.equal(rBogus.status, 302);
+  assert.equal(rBogus.headers.get("location"), "/viewer/index.html");
+  assert.ok(viewerHtml.includes("avc1.640028") && viewerHtml.includes("probeH264Support"), "viewer.html must probe High profile support before configuring VideoDecoder");
+  assert.ok(viewerHtml.includes("createStillLockState") && viewerHtml.includes("shouldDrawVideoFrame"), "viewer.html must use stillLock to protect crisp still frames while continuing H.264 decode");
 
   sseAbort.abort();
   await pumpSse;

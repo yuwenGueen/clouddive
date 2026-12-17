@@ -240,3 +240,145 @@ export function computeTopCalloutTop({
   const neededDesktopTop = minViewportTop > 0 ? Math.ceil((minViewportTop - rectTop) / scale) : baseTop;
   return Math.round(Math.max(baseTop, Math.min(maxTop, neededDesktopTop)));
 }
+
+/**
+ * Detect MIME type of a 0x03 crisp still payload by magic bytes (PNG vs JPEG).
+ */
+export function detectStillMime(bytes) {
+  if (
+    bytes &&
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  return "image/jpeg";
+}
+
+/**
+ * Race-free still-frame lock state machine shared by runtime/viewer.html and Node unit tests.
+ * Keeps WebCodecs H.264 decoding continuously fed while skipping redundant yuv420p canvas draws
+ * once a crisp still (PNG or 4:4:4 JPEG) for the current motion epoch has been painted, and uses
+ * monotonic epochs + generations to prevent stale async createImageBitmap/VideoFrame callbacks
+ * from overwriting newer live motion frames or vice versa.
+ */
+export function createStillLockState({ maxTrackedChunks = 128 } = {}) {
+  let enabled = false;
+  let motionEpoch = 0;
+  let lockedEpoch = -1;
+  let generation = 0;
+  let format = "";
+  let pendingMeta = null;
+  let nextChunkToken = 0;
+  const chunkEpochs = new Map();
+
+  function clearLock() {
+    lockedEpoch = -1;
+    format = "";
+    pendingMeta = null;
+    generation += 1;
+  }
+
+  return {
+    reset({ nextEnabled = false, nextMotionEpoch = 0 } = {}) {
+      enabled = Boolean(nextEnabled);
+      motionEpoch = Math.max(0, Number(nextMotionEpoch) || 0);
+      nextChunkToken = 0;
+      chunkEpochs.clear();
+      clearLock();
+    },
+    onHello({ stillProtocol = 0, motionEpoch: srvEpoch, resetLock = false } = {}) {
+      if (Number(stillProtocol) >= 2 || typeof srvEpoch === "number") {
+        enabled = true;
+      }
+      const parsedEpoch = Math.max(0, Number(srvEpoch) || 0);
+      if (resetLock) {
+        motionEpoch = parsedEpoch;
+        chunkEpochs.clear();
+        clearLock();
+      } else if (parsedEpoch > motionEpoch) {
+        motionEpoch = parsedEpoch;
+        if (lockedEpoch > 0 && lockedEpoch < motionEpoch) {
+          clearLock();
+        }
+      }
+    },
+    onMotion(srvEpoch) {
+      enabled = true;
+      const parsedEpoch = Math.max(0, Number(srvEpoch) || 0);
+      if (parsedEpoch > motionEpoch) {
+        motionEpoch = parsedEpoch;
+        clearLock();
+        return true;
+      }
+      return false;
+    },
+    onLocalUnlock() {
+      clearLock();
+    },
+    onStillMeta(meta) {
+      enabled = true;
+      const parsedEpoch = Math.max(0, Number(meta?.epoch) || 0);
+      if (parsedEpoch > motionEpoch) {
+        motionEpoch = parsedEpoch;
+      }
+      pendingMeta = {
+        epoch: parsedEpoch || motionEpoch,
+        format: String(meta?.format || ""),
+      };
+    },
+    beginH264Chunk() {
+      const token = ++nextChunkToken;
+      chunkEpochs.set(token, motionEpoch);
+      if (chunkEpochs.size > maxTrackedChunks) {
+        const oldest = chunkEpochs.keys().next().value;
+        chunkEpochs.delete(oldest);
+      }
+      return token;
+    },
+    shouldDrawVideoFrame(timestamp) {
+      const frameEpoch = chunkEpochs.get(timestamp);
+      chunkEpochs.delete(timestamp);
+      if (!enabled || lockedEpoch <= 0 || typeof frameEpoch !== "number") {
+        return true;
+      }
+      return frameEpoch > lockedEpoch;
+    },
+    shouldAcceptMjpeg() {
+      return !enabled || lockedEpoch <= 0 || motionEpoch > lockedEpoch;
+    },
+    beginStillDecode(bytes) {
+      const meta = pendingMeta;
+      pendingMeta = null;
+      const mime = detectStillMime(bytes);
+      const epoch = meta?.epoch || motionEpoch;
+      if (enabled && epoch > 0 && epoch < motionEpoch) {
+        return null;
+      }
+      return {
+        epoch,
+        gen: generation,
+        mime,
+        format: mime === "image/png" ? "png" : "jpeg",
+      };
+    },
+    commitStillDecode(ticket) {
+      if (!ticket || ticket.gen !== generation) return false;
+      if (enabled && ticket.epoch > 0 && ticket.epoch < motionEpoch) return false;
+      format = ticket.format;
+      if (enabled && ticket.epoch > 0) {
+        lockedEpoch = ticket.epoch;
+      }
+      return true;
+    },
+    isLocked: () => enabled && lockedEpoch > 0 && lockedEpoch >= motionEpoch,
+    isEnabled: () => enabled,
+    getFormat: () => format,
+    getGeneration: () => generation,
+    getMotionEpoch: () => motionEpoch,
+    getLockedEpoch: () => lockedEpoch,
+  };
+}
