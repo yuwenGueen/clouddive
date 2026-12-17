@@ -103,7 +103,7 @@ clouddive handoff \
 
 ### 1）全新电脑首次安装：一句话自动安装并接入 CloudDive（带秒级预检）
 
-> **开始前说明**：
+> **开始前说明**（如需按 CNB / GitHub 与是否 Fork 拆分的独立一键复制框，也可直接查看 [`README.zh-CN.md`](../README.zh-CN.md) 顶部）：
 > - **仅使用无需 Fork**：直接复制下方提示词安装即可，CLI 会使用官方公开基础镜像并为你新建独立的私有运行仓（切勿将个人存档/密钥写入公开 Fork 仓，**GitHub 公开 Fork 无法直接转私有**）。
 > - **已 Fork 二开 / 自建镜像**：先 clone 你自己的 Fork（如 `https://github.com/<your-username>/clouddive` 或 `https://cnb.cool/<your-org>/clouddive`），并在该仓库目录内直接把下方提示词发给 AI（或把提示词首行的 `REPO_URL=` 替换成你的 Fork 地址）；CLI 会按 `git remote origin` 自动推导 Fork 镜像（`ghcr.io/<owner>/<repo>:latest` / `docker.cnb.cool/<slug>:latest`，改名亦匹配）。
 > - **GitHub Fork 提示**：首次 Fork 如需使用自建 GHCR 镜像，需到 Fork 仓库的 **Actions** 页启用 workflow 并触发一次 `Build & Publish CloudDive Image (GHCR)`，并确认 GHCR Package 可被新建私有运行仓拉取，或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE`。
@@ -119,7 +119,7 @@ REPO_URL=
 4. 仅在 `doctor` 显示未初始化时：CloudDive 默认采用 `isolated`（每个 Bot 独立私有运行仓，按 `--bot` / `--profile` 命名、重名自动规避）。先询问我选择 CNB（国内免费）还是 GitHub Codespaces（海外免费 60h/月）：
    - CNB：在 `https://cnb.cool/profile/token` 创 Token（**自动建私仓务必加勾 `group-resource:rw`**），运行 `clouddive init --backend cnb --create-repo --auto-create --generate-keys`（可选 `--secrets-file clouddive-bots.yml`）；
    - GitHub Codespaces：先运行 `gh auth login -s codespace,repo`（已登录过则 `gh auth refresh -s codespace`；无 `gh` 用预勾 PAT 链接 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive`），再运行 `clouddive init --backend github --create-repo --auto-create --generate-keys`（有 `gh` 时自动同步 Codespaces Secrets；切勿把公开 Fork 传给 `--repo`）。
-5. 最后跑 `clouddive doctor` 与 `clouddive profile status` 确认状态（若从首次 GitHub Fork 安装且 `doctor` 提示镜像来自 Fork，提醒在 Actions 启用并运行一次 `Build & Publish CloudDive Image (GHCR)` 且确认 GHCR Package 可被私有仓拉取，或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE`；如需配实时语音副驾再引导 `clouddive live setup`）。
+5. 最后跑 `clouddive doctor` 与 `clouddive profile status` 确认状态（若从首次 GitHub Fork 安装且 `doctor` 提示镜像来自 Fork，提醒在 Actions 启用并运行一次 `Build & Publish CloudDive Image (GHCR)` 且确认 GHCR Package 可被私有仓拉取，或暂用 `--image ghcr.io/yuwengueen/clouddive:latest` / `CLOUDDIVE_IMAGE`；CNB Fork 镜像尚未推送完成时等待 CI 完成或暂用 `--image docker.cnb.cool/yuwen-gueen/clouddive:latest` / `CLOUDDIVE_IMAGE`；如需配实时语音副驾再引导 `clouddive live setup`）。
 ```
 
 ### 2）已有本机环境新建 Bot 秒接模板（推荐直接复制进人设 / `AGENTS.md` / System Prompt）
@@ -140,7 +140,7 @@ REPO_URL=
      * 在 **Orca** 中：`clouddive viewer --project <服务名> --profile <bot名> --orca-tab --split right --json`；
      * 在 **Cindy 及其他客户端**中：`clouddive viewer --project <服务名> --profile <bot名> --window --json`，并附上可点击的 `viewerUrl` 链接。
    - 若处于 `isolated` 模式且 `autoCreateRepo=false` 且尚未初始化，严禁串台回退到默认云主机，请直接报错并引导执行 `clouddive --project <服务名> profile init <bot名> --create-repo`（GitHub 通过 `gh` 自动同步 Codespaces Secrets；CNB 需 `group-resource:rw`；或开启 `--auto-create` / 显式切到 `shared`）。
-   - 若 `up` 返回 `needsSecretsPaste: true`，向用户展示返回的 `secretsSettingsUrl` / `secretsFileUrl` 与密钥片段，待填入后重跑 `up`。
+   - 若 `up` 返回 `needsSecretsPaste: true`（GitHub 有 `gh` 时自动同步，仅无 `gh` 需手填 `secretsSettingsUrl`；CNB 已配通配符 `secretsFile` + `shared-secrets.env` 时自动同步，按 Bot 独立密钥或首次配置通配符需手填 `secretsFileUrl`），向用户展示返回的链接与密钥片段，待填入后重跑 `up`。
 3. 一步极速登录交接（按客户端区分打开方式）：
    - 遇到网站登录、扫码、短信验证或图形验证码时，必须一步调用 `clouddive handoff`（或 MCP `clouddive_handoff`），禁止多轮截大图拖慢响应：
      * 在 **Orca** 中：`clouddive handoff --project <服务名> --profile <bot名> --url "<网址>" --message "<简明指引>" --open orca-tab --json`；
