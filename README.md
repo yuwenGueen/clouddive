@@ -187,7 +187,9 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
   - Pure WebSocket with zero heavy SDK dependencies across **4+1 real-time providers**: **Alibaba Cloud DashScope Qwen-Omni** (direct in China), **Zhipu GLM-Realtime** (direct in China), **Google Gemini 4 Live**, **OpenAI Realtime**, and **Custom** OpenAI-Realtime-compatible endpoints.
   - Add one or more API keys to your private GitHub Codespaces Secrets or CNB secrets repo, open the viewer URL on desktop (Orca tab / standalone window) or **iPhone Safari**, tap **🎙️ Voice** to talk while watching the screen, and hot-swap providers from the dropdown at any time. When no voice keys are configured, the button stays hidden with zero clutter.
   - Also retains the optional local mode **`clouddive live`** for users who prefer keeping model API keys strictly on `127.0.0.1`.
-- **Skydive Dynamic Desktop Annotation Overlay**: Overlays real-time SVG/HTML annotations onto the live stream over SSE — highlight boxes (`box`), directional arrows (`arrow`), top step callouts (`callout`), and an AI virtual cursor with click ripples (`cursor`). Automatically broadcasts redacted callouts, lightweight target highlights, and best-effort AI cursor ripples during `desktop` and interactive `browser` actions (including `--ref` / selector calls, with optional `--intent`; read-only observations stay silent by default) so you always see what the AI is doing.
+- **Skydive Dynamic Desktop Annotation Overlay & 3-Layer Quiet Controls**: Overlays real-time SVG/HTML annotations onto the live stream over SSE — highlight boxes (`box`), directional arrows (`arrow`), top step callouts (`callout`), and an AI virtual cursor with click ripples (`cursor`). Automatically broadcasts redacted callouts, lightweight target highlights, and best-effort AI cursor ripples during `desktop` and interactive `browser` actions (including `--ref` / selector calls, with optional `--intent`; read-only observations stay silent by default). Supports 3-layer suppression whenever you want an unobstructed screen: container env `CLOUDDIVE_AUTO_OVERLAY=0`, per-call `--quiet` (API `quiet`/`no_overlay`, MCP `quiet: true`), and Viewer `?overlay=0` / `localStorage` toggle (always keeping critical `handoff` warning banners visible).
+- **Collapsible Viewer Web Tool Drawer (Default Closed)**: Click **工具** in the top HUD to open a frosted-glass right drawer with **Files** (sandboxed `/workspace` listing with `realpath` traversal/symlink protection, drag-and-drop/picker upload up to 100 MiB, safe attachment download), **Terminal** (bounded `/viewer/exec` running in the `env-policy.mjs` scrubbed environment), and **Settings / Status** (local & server-side auto-overlay toggles plus redacted runtime metadata: persistent/ephemeral mode, resolution, Dock auto-hide, TZ, LANG, redacted proxy, idle timeout, and service health). All `/viewer/*` endpoints are strictly protected by `viewerAuthorized` and never expose `CLOUDDIVE_API_TOKEN`.
+- **Native Ephemeral / Embedded Image Mode (`CLOUDDIVE_EPHEMERAL=1`) & Desktop Parameterization**: External CNB/Docker repos can reuse the public CloudDive image with one command (`CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN=... clouddive-boot`) without dummy archive scripts, archive keys, or remote tokens — skipping restore/upload cleanly while keeping gateway auth intact. Container env vars also parameterize Dock auto-hide (`CLOUDDIVE_HIDE_DOCK=1`), timezone (`TZ`/`CLOUDDIVE_TZ`), locale (`CLOUDDIVE_LANG`), and Chrome/session proxy (`CLOUDDIVE_PROXY`, strictly redacted in logs and status APIs).
 - **Frictionless Takeover + One-Shot `clouddive handoff`**:
   - Whenever login, QR code scanning, 2FA, or a CAPTCHA is required, the Agent makes a **single call** to `clouddive handoff` (or MCP `clouddive_handoff`) to boot, open the target URL, display guidance, open or reuse the viewer, transfer control, and block until you finish.
   - Reclaim control in milliseconds at any moment by **clicking/typing directly on the stream** or **double-pressing `Esc`** (immediately interrupts in-flight AI actions with `HTTP 409`).
@@ -477,6 +479,40 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 
 ---
 
+## Container Runtime Parameters, Quiet Overlays, Tool Drawer & Ephemeral Mode
+
+### Container Environment Parameters
+
+| Variable | Default | Description & Security Notes |
+| :--- | :--- | :--- |
+| `CLOUDDIVE_EPHEMERAL` | `0` | Set `1`/`true`/`yes`/`on` for native disposable/embedded mode: still enforces `CLOUDDIVE_API_TOKEN`, skips `CLOUDDIVE_ARCHIVE_KEY` & `CNB_TOKEN`/`GITHUB_TOKEN` checks and remote restore, and makes `POST /save`, idle shutdown save, and `endstage-save.sh` safely skip upload (`{"ok":true,"skipped":true,"reason":"ephemeral"}`). |
+| `CLOUDDIVE_AUTO_OVERLAY` | `1` | Set `0`/`false`/`off`/`none` to disable automatic action callouts, cursor ripples, and target boxes from `/browser` and `/desktop` while preserving explicit `POST /overlay` and `handoff` warning callouts. Runtime-switchable via `POST /viewer/preferences`. |
+| `CLOUDDIVE_HIDE_DOCK` | `0` | Set `1`/`true`/`yes`/`on` to enable `tint2` taskbar `autohide = 1` (or `0` to restore `autohide = 0`) losslessly on desktop session startup without altering other `tint2rc` settings. |
+| `CLOUDDIVE_TZ` / `TZ` | *(UTC)* | Validated IANA timezone (e.g. `Asia/Shanghai`, `America/New_York`, `UTC`) forwarded to desktop session, `/exec`, and Chrome; invalid/unsafe strings are ignored. |
+| `CLOUDDIVE_LANG` | `C.UTF-8` | Supports `zh_CN.UTF-8`, `en_US.UTF-8`, `zh-CN`, `en-US`, etc.; maps cleanly to desktop `LANG` (unsetting conflicting `LC_ALL`) and Chrome `--lang=`. |
+| `CLOUDDIVE_PROXY` | *(none)* | Validated `http://`, `https://`, `socks5://`, or `socks5h://` proxy forwarded to Chrome (`--proxy-server=` + loopback bypass `127.0.0.1;localhost;::1`) and desktop proxy env vars. Credentials are **always redacted** (`scheme://***@host:port`) in logs, `/status`, and `/viewer/state`. |
+| `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | Maximum single-file upload size (default 100 MiB) for `POST /viewer/files/upload`. |
+
+### 1-Line Ephemeral / Embedded Launch (External CNB or Docker Repos)
+
+Reuse the official CloudDive image directly in any external CNB pipeline or Docker container with zero archive setup or mock `state.py` wrappers (using the baked `/usr/local/bin/clouddive-boot` entrypoint):
+
+```bash
+# Inside a CNB stage or Docker container (generates/passes a >=16-char gateway token):
+CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
+  CLOUDDIVE_HIDE_DOCK=1 CLOUDDIVE_TZ="Asia/Shanghai" CLOUDDIVE_LANG="zh_CN.UTF-8" \
+  CLOUDDIVE_IDLE_TIMEOUT_MS=0 clouddive-boot
+```
+
+### 3-Layer Quiet Overlay Controls & Collapsible Viewer Tool Drawer
+
+- **Layer 1 (Container / Server)**: Start with `CLOUDDIVE_AUTO_OVERLAY=0`, or toggle live at runtime via `POST /viewer/preferences` (`{"autoOverlay": false}`) — explicit `POST /overlay` and `handoff` warning callouts always remain active.
+- **Layer 2 (Single Call)**: Pass `--quiet` to `clouddive browser ... --quiet` / `clouddive desktop ... --quiet`, `"quiet": true` in MCP `clouddive_browser` / `clouddive_desktop`, or `{"quiet": true}` / `{"no_overlay": true}` to `POST /browser` and `POST /desktop`.
+- **Layer 3 (Viewer Local)**: Append `?overlay=0` to the viewer URL (preserved through ticket redirects and saved in `localStorage`) or toggle inside the **Settings / Status** tab of the Viewer tool drawer — hides ordinary automatic callouts and cursor overlays while always preserving `handoff` warning banners.
+- **Collapsible Web Tool Drawer**: Collapsed by default so the stream stays uncluttered. Click **工具** in the HUD to open a frosted-glass side drawer (isolates pointer/wheel/keyboard events from X11, closes cleanly on `Esc`) with **Files** (`GET /viewer/files`, `POST /viewer/files/upload`, `GET /viewer/files/download`), **Terminal** (`POST /viewer/exec` with `env-policy.mjs` secret stripping and bounded timeout/output), and **Settings / Status** (overlay toggles + redacted runtime/health overview).
+
+---
+
 ## Command Cheat Sheet
 
 | Use Case | Command Example | Notes |
@@ -486,12 +522,12 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 | Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `<app>/<bot>` -> `clouddive-<app>-<bot>`) with per-project `shared`/`isolated` switches and automatic inheritance of root tokens & `shared-secrets.env` |
 | Boot / Status / Teardown | `clouddive up [--cpus <N>] [--resolution default\|auto\|WxH]` (GitHub also supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; explicit `--cpus`/`--resolution` losslessly patches bootstrap files only when changed (CNB `.cnb.yml` / GitHub `devcontainer.json` `containerEnv.CLOUDDIVE_RESOLUTION`) and never force-restarts running instances (`down` then `up` to apply; resolution is boot-time only; 8c = 2× and 16c = 4× 4c core-hours). `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
 | Manual Encrypted Snapshot | `clouddive save` | Uploads a fresh snapshot to your private `state-store` Release without shutting down |
-| Live Stream (+ Built-in 🎙️ Voice) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc` and `--embed` chromeless canvas mode |
+| Live Stream (+ Built-in 🎙️ Voice & Tool Drawer) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc`, `?overlay=0` quiet viewer toggle, collapsible HUD **工具** drawer (Files / Terminal / Settings), and `--embed` chromeless canvas mode |
 | Voice Copilot Setup Wizard | `clouddive live setup` (3-step TTY wizard)<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | Losslessly saves `config.env` + `0600` `secrets.env`, outputs placeholder CNB YAML & exact secrets URL, or syncs GitHub Codespaces Secrets via `gh` stdin (zero key echo) |
 | Local Voice Copilot | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | Auto-loads saved voice config/keys from `config.env`/`secrets.env` (shell env wins), keeps API keys strictly on `127.0.0.1`, auto-falls back ports `18867..18920` |
 | One-Shot Login Handoff | `clouddive handoff --url <url> --message "<hint>" --open orca-tab --json` | Single call to boot, open URL, show callout, reuse viewer, hand over control, wait, and clear overlays on return |
-| Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | Drives headed Chrome inside the cloud desktop via Playwright/CDP with automatic redacted Skydive callouts and best-effort cursor overlays (supports optional `--intent`); omitting `--out` saves to a unique per-identity temp path |
-| Full-Desktop GUI Control | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "Click Confirm"`<br>`clouddive desktop windows` / `launch "<cmd>"` | Operates any X11 window with live AI cursor ripples; immediate `409` abort when a human takes over; omitting `--out` saves to a unique temp path |
+| Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--quiet]` | Drives headed Chrome inside the cloud desktop via Playwright/CDP with automatic redacted Skydive callouts and best-effort cursor overlays (supports `--intent` and `--quiet` / MCP `quiet`); omitting `--out` saves to a unique per-identity temp path |
+| Full-Desktop GUI Control | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "Click Confirm" [--quiet]`<br>`clouddive desktop windows` / `launch "<cmd>"` | Operates any X11 window with live AI cursor ripples (supports `--quiet` / MCP `quiet`); immediate `409` abort when a human takes over; omitting `--out` saves to a unique temp path |
 | Dynamic Screen Overlays | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | Renders highlight boxes, arrows, step callouts, and AI cursor on the live stream |
 | Control Handoff & Wait | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | Manually transfer/reclaim control or long-poll until the human returns control |
 | Remote Exec & File Transfer | `clouddive exec "<bash cmd>"`<br>`clouddive upload <local> <remote>` / `download <remote> <local>` | `/exec` strips all secrets; `/workspace/.clouddive/local/bin` is automatically on `PATH` |
@@ -594,6 +630,9 @@ node tests/test_cleanroom_modules.mjs
 python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
+node tests/test_ephemeral_and_env.mjs
+node tests/test_quiet_overlays.mjs
+node tests/test_viewer_tools.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs
 node tests/test_live_debug.mjs

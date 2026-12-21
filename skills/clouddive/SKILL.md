@@ -136,7 +136,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      clouddive browser switch_tab 0
      clouddive browser eval "document.title"
      ```
-     - 导航/交互类操作会自动在实时画面渲染脱敏 Skydive 提示条（`open` 仅展示 `origin + pathname`，`fill`/`type` 不回显输入明文）与尽力而为的 AI 虚拟光标/目标高亮框（`snapshot`/`read`/`screenshot`/`tabs`/`url`/`title`/`eval` 等纯只读动作默认静默，除非显式传 `--intent`）；支持可选 `--intent "<步骤说明>"`（MCP `clouddive_browser` 同名参数 `intent`）。
+     - 导航/交互类操作会自动在实时画面渲染脱敏 Skydive 提示条（`open` 仅展示 `origin + pathname`，`fill`/`type` 不回显输入明文）与尽力而为的 AI 虚拟光标/目标高亮框（`snapshot`/`read`/`screenshot`/`tabs`/`url`/`title`/`eval` 等纯只读动作默认静默，除非显式传 `--intent`）；支持可选 `--intent "<步骤说明>"`（MCP `clouddive_browser` 同名参数 `intent`）与单次静默 `--quiet`（MCP `quiet: true` / API `quiet` 或 `no_overlay`，跳过当次自动标注；容器级默认静默可设 `CLOUDDIVE_AUTO_OVERLAY=0`，Viewer 端支持 `?overlay=0` 与抽屉开关，且始终保留 `handoff` 警告条）。
    - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` 默认 `1280×800`，支持 `--resolution` 配置）**：
      ```bash
      # 同样建议省略 --out（自动返回唯一 result.localScreenshot），或使用带唯一身份前缀的路径：
@@ -149,7 +149,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      clouddive desktop hotkey "ctrl+l"
      clouddive desktop type "https://example.com" --submit
      ```
-     - 坐标操作会自动在实时画面渲染 Skydive AI 虚拟光标与点击波纹；一旦人类接管，立即返回 `HTTP 409` / 退出码 `125` 退让。
+     - 坐标操作会自动在实时画面渲染 Skydive AI 虚拟光标与点击波纹（支持 `--quiet` / MCP `quiet: true` 跳过当次自动标注）；一旦人类接管，立即返回 `HTTP 409` / 退出码 `125` 退让。
    - **屏幕动态标注（`overlay`）**：
      ```bash
      clouddive overlay callout "第 1 步：打开账单设置" --step 1 --total-steps 3
@@ -165,6 +165,9 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      ```
      - 放入 `/workspace/.clouddive/local/bin/` 的自定义脚本/二进制自动在 `PATH` 中并随加密存档持久化。
      - `/workspace/.clouddive/config/` 下的桌面应用配置自动软链至 `~/.config/` 并持久化。
+   - **Viewer 可折叠轻量工具抽屉与容器参数化**：
+     - Viewer 顶部 HUD 提供默认收起的「工具」按钮，展开后在右侧半透明抽屉内提供 **文件**（`/workspace` 防穿越列表、一键下载与拖拽/选择上传）、**终端**（经 `env-policy.mjs` 脱敏的受限 `/viewer/exec`）与 **设置 / 状态**（切换本浏览器 `?overlay=0` 与服务端 `autoOverlay`、查看持久/临时模式、分辨率、Dock、时区、语言、脱敏代理与服务健康）。
+     - 支持外部 CNB / Docker 仓库原生临时嵌入模式：`CLOUDDIVE_EPHEMERAL=1` + `CLOUDDIVE_API_TOKEN` 直接运行 `clouddive-boot`（跳过存档密钥/平台 Token 校验与远端恢复/上传，`POST /save` 与 `endstage-save.sh` 安全返回 `skipped: true, reason: "ephemeral"`）；同时支持容器环境变量 `CLOUDDIVE_AUTO_OVERLAY=0|1`、`CLOUDDIVE_HIDE_DOCK=0|1`、`TZ`/`CLOUDDIVE_TZ`、`CLOUDDIVE_LANG` 与 `CLOUDDIVE_PROXY`（日志及 `/status`、`/viewer/state` 强制脱敏）。
    - **命令执行与文件收发**：
      ```bash
      clouddive exec "ls -la /workspace"
@@ -212,7 +215,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 
 通过 `clouddive mcp`（或按服务与 Bot 唯一标识配置 `clouddive mcp --project <服务名> --profile <bot名>` / `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`，项目与全局模式切换零重启热生效）接入 Orca / Claude Code / Codex / Cursor 等支持 stdio MCP 的客户端时可直接调用（**Cindy 仅支持 HTTP/SSE MCP，请直接使用 `clouddive` CLI**）：
 - 生命周期与终端：`clouddive_up`（支持可选 `cpus` / `resolution` / `machine` / `location`，仅在用户明确要求时传递）、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
-- 浏览器、全桌面与标注：`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`
+- 浏览器、全桌面与标注：`clouddive_browser`（支持可选 `intent` 与 `quiet`）、`clouddive_desktop`（支持可选 `intent` 与 `quiet`）、`clouddive_overlay`
 - 持久化软件：`clouddive_install`、`clouddive_packages`
 - 文件传输：`clouddive_upload`、`clouddive_download`
 - 人机共驾：`clouddive_handoff`（首选一步登录交接）、`clouddive_viewer`、`clouddive_control`、`clouddive_wait_control`

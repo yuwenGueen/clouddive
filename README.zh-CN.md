@@ -188,7 +188,9 @@ clouddive --project <服务名> profile init <bot名> --create-repo
   - 纯 WebSocket 零重依赖直连 **4+1 路主流实时模型**：**阿里云百炼 Qwen-Omni（国内直连）**、**智谱 GLM-Realtime（国内直连）**、**Google Gemini 4 Live**、**OpenAI Realtime** 及 **Custom 自定义兼容端点**；
   - 在私有密钥仓或 GitHub Codespaces Secrets 配置任意 1 个或多个 Key 后，电脑（Orca 标签页/独立窗）与 **iPhone Safari** 打开云桌面链接即可直接点 **🎙️ 语音** 开麦对话、看屏操作并随时下拉切换厂商；未配置 Key 时按钮自动隐藏、零打扰；
   - 也完整保留可选本机模式 **`clouddive live`**，方便只愿把 API Key 留在本机 `127.0.0.1` 的用户。
-- **Skydive 桌面动态标注浮层**：通过实时 SSE 通道在视频画面上精准叠加 SVG/HTML 标注——高亮框（`box`）、箭头指引（`arrow`）、顶部步骤说明卡（`callout`）、AI 虚拟光标与点击波纹（`cursor`）；执行 `desktop` 或导航/交互类 `browser` 操作（含 `--ref` / 选择器定位，支持可选 `--intent`，纯只读观测默认静默）时自动广播脱敏提示条、轻量目标高亮与 AI 光标波纹，一眼看清 AI 正在做什么。
+- **Skydive 桌面动态标注浮层与 3 层静默控制**：通过实时 SSE 通道在视频画面上精准叠加 SVG/HTML 标注——高亮框（`box`）、箭头指引（`arrow`）、顶部步骤说明卡（`callout`）、AI 虚拟光标与点击波纹（`cursor`）；执行 `desktop` 或导航/交互类 `browser` 操作（含 `--ref` / 选择器定位，支持可选 `--intent`，纯只读观测默认静默）时自动广播脱敏提示条、轻量目标高亮与 AI 光标波纹。支持 3 层按需静默：容器环境变量 `CLOUDDIVE_AUTO_OVERLAY=0`、单次调用 `--quiet`（API `quiet`/`no_overlay`、MCP `quiet: true`）与 Viewer 端 `?overlay=0` / `localStorage` 开关（始终保留 `handoff` 人工接管警告条）。
+- **Viewer 可折叠轻量 Web 工具抽屉（默认收起）**：点击顶部 HUD 的 **工具** 按钮即可在右侧滑出半透明毛玻璃抽屉，内置 **文件**（严格限制在 `/workspace` 根目录内防穿越/防符号链接逃逸、一键下载与拖拽/选择上传，默认限 100 MiB）、**终端**（复用 `shell-runner.mjs` 与 `env-policy.mjs` 脱敏环境的受限 `/viewer/exec`）与 **设置 / 状态**（实时切换本浏览器/服务端自动标注开关，只读查看持久/临时模式、分辨率、Dock 状态、时区、语言、脱敏代理与服务健康状态）。全部 `/viewer/*` 接口均受 `viewerAuthorized` 保护且绝不暴露 `CLOUDDIVE_API_TOKEN`。
+- **原生临时 / 嵌入式镜像模式（`CLOUDDIVE_EPHEMERAL=1`）与桌面环境参数化**：外部 CNB / Docker 仓库可直接 1 行嵌入启动官方镜像（`CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN=... clouddive-boot`），无需手写假存档脚本、无需 `CLOUDDIVE_ARCHIVE_KEY` 或平台 Token，自动跳过远端恢复与上传同时保留网关鉴权；同时原生支持 `CLOUDDIVE_HIDE_DOCK=1`（无损隐藏底部 Dock）、`TZ`/`CLOUDDIVE_TZ`（IANA 时区）、`CLOUDDIVE_LANG`（桌面与 Chrome 语言）及 `CLOUDDIVE_PROXY`（Chrome 与会话代理，日志与状态返回强制脱敏）。
 - **零摩擦接管 + 一键 `clouddive handoff` 极速登录交接**：
   - 需要你扫码登录、输密码或过验证码时，Agent 只需**一次调用** `clouddive handoff`（或 MCP `clouddive_handoff`），自动完成开机、打开目标网页、弹出指引提示、打开或复用画面、移交控制权并进入等待；
   - 你随时可以在画面上**直接点击/输入**或**连按两下 `Esc`** 毫秒级抢回控制权（立即中断 AI 操作并返回 `HTTP 409`）；
@@ -475,6 +477,40 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 
 ---
 
+## 容器运行参数、3 层静默标注、轻工具抽屉与临时嵌入模式
+
+### 容器环境变量参数化
+
+| 环境变量 | 默认值 | 说明与安全约束 |
+| :--- | :--- | :--- |
+| `CLOUDDIVE_EPHEMERAL` | `0` | 设为 `1`/`true`/`yes`/`on` 启用原生临时/嵌入式模式：仍强制校验 `CLOUDDIVE_API_TOKEN`（网关不裸奔），跳过 `CLOUDDIVE_ARCHIVE_KEY` 与 `CNB_TOKEN`/`GITHUB_TOKEN` 检查及远端恢复；`POST /save`、闲置自动关机存档与 `endstage-save.sh` 安全跳过上传并返回 `{"ok":true,"skipped":true,"reason":"ephemeral"}`。 |
+| `CLOUDDIVE_AUTO_OVERLAY` | `1` | 设为 `0`/`false`/`off`/`none` 关闭 `/browser` 与 `/desktop` 的自动弹字、AI 光标与目标高亮框，但完整保留显式 `POST /overlay` 与 `handoff` 警告条；支持运行期通过 `POST /viewer/preferences` 热切换。 |
+| `CLOUDDIVE_HIDE_DOCK` | `0` | 设为 `1`/`true`/`yes`/`on` 启动桌面时无损更新 `tint2rc` 为 `autohide = 1`（设为 `0` 恢复 `autohide = 0`），不破坏用户其他配置。 |
+| `CLOUDDIVE_TZ` / `TZ` | *（UTC）* | 严格校验合法 IANA 时区（如 `Asia/Shanghai`、`America/New_York`、`UTC`）并透传至桌面会话、`/exec` 与 Chrome；非法字符串自动忽略。 |
+| `CLOUDDIVE_LANG` | `C.UTF-8` | 兼容 `zh_CN.UTF-8`、`en_US.UTF-8`、`zh-CN`、`en-US` 等写法，自动映射到桌面 `LANG`（清除冲突的 `LC_ALL`）与 Chrome `--lang=`。 |
+| `CLOUDDIVE_PROXY` | *（空）* | 校验 `http://`、`https://`、`socks5://`、`socks5h://`（防参数注入），透传至 Chrome（`--proxy-server=` + 回环绕过 `127.0.0.1;localhost;::1`）及必要代理变量；任何日志、`/status`、`/viewer/state` 强制脱敏为 `scheme://***@host:port`，绝不泄露明文账密。 |
+| `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | `POST /viewer/files/upload` 单文件大小上限（默认 100 MiB，可配）。 |
+
+### 外部 CNB / Docker 仓库 1 行嵌入启动示例（临时模式）
+
+无需绕开 `boot.sh` 或手写假存档脚本，直接通过镜像内置入口 `/usr/local/bin/clouddive-boot` 一行拉起完整带鉴权云桌面：
+
+```bash
+# 在外部 CNB 流水线或任意 Docker 容器中启动（CLOUDDIVE_API_TOKEN 至少 16 位强随机字符）：
+CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
+  CLOUDDIVE_HIDE_DOCK=1 CLOUDDIVE_TZ="Asia/Shanghai" CLOUDDIVE_LANG="zh_CN.UTF-8" \
+  CLOUDDIVE_IDLE_TIMEOUT_MS=0 clouddive-boot
+```
+
+### 3 层静默自动标注与 Viewer 可折叠工具抽屉
+
+- **第 1 层（容器 / 服务端）**：启动时设置 `CLOUDDIVE_AUTO_OVERLAY=0`，或在运行中调用 `POST /viewer/preferences`（`{"autoOverlay": false}`）动态切换；显式 `POST /overlay` 与 `handoff` 警告条始终保留。
+- **第 2 层（单次调用）**：CLI 支持 `clouddive browser ... --quiet` 与 `clouddive desktop ... --quiet`；MCP `clouddive_browser` / `clouddive_desktop` 支持可选布尔字段 `quiet: true`；HTTP `POST /browser` 与 `POST /desktop` 支持 `quiet: true`（及兼容别名 `no_overlay: true`）。
+- **第 3 层（Viewer 浏览器侧）**：支持 URL 参数 `?overlay=0`（经过票据重定向自动保留）与 `localStorage` 记忆，或在抽屉「设置 / 状态」Tab 一键切换；关闭时隐藏普通自动标注/光标，始终保护 `handoff` 人工接管警告条不被误伤。
+- **轻量 Web 工具抽屉**：默认完全收起，不影响极简桌面流与手机横屏体验；点击 HUD **工具** 按钮从右侧滑出毛玻璃面板（完整阻断键鼠/滚轮穿透到 X11，按 `Esc` 收起并恢复焦点），包含 **文件**（`GET /viewer/files`、`POST /viewer/files/upload`、`GET /viewer/files/download`）、**终端**（`POST /viewer/exec`，复用 `env-policy.mjs` 脱敏环境与有界超时/输出）与 **设置 / 状态** 三个 Tab。
+
+---
+
 ## 日常常用命令速查
 
 | 场景 | 命令示例 | 说明 |
@@ -484,12 +520,12 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `<服务>/<bot>` → `clouddive-<服务>-<bot>`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env` |
 | 开机 / 查看状态 / 关机 | `clouddive up [--cpus <N>] [--resolution default\|auto\|WxH]`（GitHub 另支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；显式传 `--cpus`/`--resolution` 仅在变化时无损更新引导文件（CNB `.cnb.yml` / GitHub `devcontainer.json` 的 `containerEnv.CLOUDDIVE_RESOLUTION`），且不强重启运行中实例（返回 `restartRequired: true`，需 `down` 后再 `up` 生效；分辨率为启动期生效；8c = 2×、16c = 4× 4 核核时）。`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
 | 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |
-| 查看实时画面（含内置 🎙️ 语音） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc` 与 `--embed` 纯画布模式 |
+| 查看实时画面（含内置 🎙️ 语音与工具抽屉） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc`、`?overlay=0` 静默开关、HUD 可折叠 **工具** 抽屉（文件 / 终端 / 设置）与 `--embed` 纯画布模式 |
 | 语音副驾配置向导 | `clouddive live setup`（3 步向导）<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | 无损写入本机 `config.env` 与 `0600` `secrets.env`，输出 CNB 占位符 YAML 与精确链接，或经 `gh` stdin 安全同步 GitHub Codespaces Secrets（绝不回显明文） |
 | 本机独立语音副驾驶 | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | 自动加载 `config.env`/`secrets.env` 语音配置与 Key（shell 环境变量优先），API Key 仅留本机 `127.0.0.1`，端口占用自动避让 `18868..18920` |
 | 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
-| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ...` | 通过 Playwright/CDP 驱动云端有头 Chrome，导航/交互操作自动展示脱敏 Skydive 提示与 AI 光标（支持可选 `--intent`）；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
-| 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认"`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |
+| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--quiet]` | 通过 Playwright/CDP 驱动云端有头 Chrome，导航/交互操作自动展示脱敏 Skydive 提示与 AI 光标（支持可选 `--intent` 与 `--quiet` / MCP `quiet`）；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
+| 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认" [--quiet]`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹（支持 `--quiet` / MCP `quiet`）；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |
 | 屏幕动态标注 | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | 在实时画面叠加高亮框、箭头、步骤条或 AI 光标 |
 | 控制权切换与等待 | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | 手动移交/回收控制权，或长轮询等待人类交还 |
 | 云端命令与文件传输 | `clouddive exec "<bash 命令>"`<br>`clouddive upload <本地> <远端>` / `download <远端> <本地>` | `/exec` 自动剥离全部密钥；`/workspace/.clouddive/local/bin` 自动在 `PATH` 中 |
@@ -592,6 +628,9 @@ node tests/test_cleanroom_modules.mjs
 python3 -B -m unittest discover -s tests -p 'test_*.py' -v
 node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
+node tests/test_ephemeral_and_env.mjs
+node tests/test_quiet_overlays.mjs
+node tests/test_viewer_tools.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs
 node tests/test_live_debug.mjs
