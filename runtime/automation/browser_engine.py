@@ -176,6 +176,10 @@ SNAPSHOT_COLLECTOR_JS = r"""
 DESKTOP_WIDTH = 1280
 DESKTOP_HEIGHT = 800
 OVERLAY_PROBE_TIMEOUT_S = 0.6
+RESIZE_CDP_STEP_TIMEOUT_S = 0.45
+RESIZE_CDP_TOTAL_TIMEOUT_S = 0.9
+RESIZE_X11_STEP_TIMEOUT_S = 0.5
+RESIZE_MAX_X11_WINDOWS = 12
 
 WINDOW_METRICS_JS = r"""
 () => ({
@@ -581,89 +585,224 @@ class BrowserEngine:
         self.width = max(1, int(width))
         self.height = max(1, int(height))
 
+    @staticmethod
+    async def _run_x11_cmd(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        timeout: float = RESIZE_X11_STEP_TIMEOUT_S,
+    ) -> tuple[int, str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            return 127, ""
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+            return 124, ""
+        return int(proc.returncode or 0), stdout.decode("utf-8", "replace")
+
+    async def _resize_windows_via_wmctrl(self, w: int, h: int, env: dict[str, str]) -> int:
+        rc, out = await self._run_x11_cmd(["wmctrl", "-l", "-x"], env=env, timeout=RESIZE_X11_STEP_TIMEOUT_S)
+        if rc != 0 or not out:
+            return 0
+        wids: list[str] = []
+        seen: set[str] = set()
+        for line in out.splitlines():
+            parts = line.split(None, 4)
+            if len(parts) < 3:
+                continue
+            wid, desktop_id, wm_class = parts[0], parts[1], parts[2].lower()
+            if desktop_id == "-1":
+                continue
+            if ("chrome" in wm_class or "chromium" in wm_class) and wid not in seen:
+                seen.add(wid)
+                wids.append(wid)
+                if len(wids) >= RESIZE_MAX_X11_WINDOWS:
+                    break
+        if not wids:
+            return 0
+
+        async def _resize_one(wid: str) -> bool:
+            await self._run_x11_cmd(
+                ["wmctrl", "-i", "-r", wid, "-b", "remove,maximized_vert,maximized_horz"],
+                env=env,
+                timeout=RESIZE_X11_STEP_TIMEOUT_S,
+            )
+            rc_mv, _ = await self._run_x11_cmd(
+                ["wmctrl", "-i", "-r", wid, "-e", f"0,0,0,{w},{h}"],
+                env=env,
+                timeout=RESIZE_X11_STEP_TIMEOUT_S,
+            )
+            return rc_mv == 0
+
+        results = await asyncio.gather(*(_resize_one(wid) for wid in wids), return_exceptions=True)
+        return sum(1 for ok in results if ok is True)
+
+    async def _resize_windows_via_xdotool(self, w: int, h: int, env: dict[str, str]) -> int:
+        rc, out = await self._run_x11_cmd(
+            ["xdotool", "search", "--onlyvisible", "--class", "chrome"],
+            env=env,
+            timeout=RESIZE_X11_STEP_TIMEOUT_S,
+        )
+        if rc != 0 or not out:
+            return 0
+        wids: list[str] = []
+        seen: set[str] = set()
+        for line in out.splitlines():
+            wid = line.strip()
+            if wid and wid not in seen:
+                seen.add(wid)
+                wids.append(wid)
+                if len(wids) >= RESIZE_MAX_X11_WINDOWS:
+                    break
+        if not wids:
+            return 0
+
+        async def _resize_one(wid: str) -> bool:
+            rc_mv, _ = await self._run_x11_cmd(
+                ["xdotool", "windowmove", wid, "0", "0", "windowsize", wid, str(w), str(h)],
+                env=env,
+                timeout=RESIZE_X11_STEP_TIMEOUT_S,
+            )
+            return rc_mv == 0
+
+        results = await asyncio.gather(*(_resize_one(wid) for wid in wids), return_exceptions=True)
+        return sum(1 for ok in results if ok is True)
+
     async def resize_window_to_desktop(self, width: int, height: int) -> dict[str, Any]:
-        """Best-effort resize/reposition Chrome window to match a live desktop resolution change
-        without interrupting active pages or tabs."""
+        """Best-effort resize/reposition all visible Chrome windows to match a live desktop
+        resolution change with tight per-step timeouts and fast wmctrl/xdotool fallback."""
         self.set_resolution(width, height)
         w = self.width
         h = self.height
 
-        # 1. Try CDP Browser.setWindowBounds if Playwright is currently connected to Chrome.
+        # 1. Try CDP Browser.setWindowBounds with tight per-step & total deadlines when connected.
         if self.connected and self._context is not None:
             pages = self._valid_pages()
             target_page = self._active_page if self._active_page in pages else (pages[0] if pages else None)
             if target_page is not None and hasattr(self._context, "new_cdp_session"):
+                deadline = time.monotonic() + RESIZE_CDP_TOTAL_TIMEOUT_S
+
+                def _step_budget(cap: float = RESIZE_CDP_STEP_TIMEOUT_S) -> float:
+                    return max(0.05, min(cap, deadline - time.monotonic()))
+
                 cdp = None
+                resized_win_ids: set[int] = set()
                 try:
-                    cdp = await asyncio.wait_for(self._context.new_cdp_session(target_page), timeout=2.0)
-                    win_info = await asyncio.wait_for(cdp.send("Browser.getWindowForTarget"), timeout=2.0)
-                    win_id = win_info.get("windowId") if isinstance(win_info, dict) else None
-                    bounds = win_info.get("bounds") if isinstance(win_info, dict) else {}
-                    if win_id is not None:
+                    cdp = await asyncio.wait_for(self._context.new_cdp_session(target_page), timeout=_step_budget())
+
+                    async def _apply_win_bounds(win_id: int, bounds: dict[str, Any] | None) -> bool:
                         state = str((bounds or {}).get("windowState") or "normal")
                         if state in ("maximized", "fullscreen"):
                             await asyncio.wait_for(
                                 cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}}),
-                                timeout=2.0,
+                                timeout=_step_budget(),
                             )
                         await asyncio.wait_for(
                             cdp.send(
                                 "Browser.setWindowBounds",
                                 {"windowId": win_id, "bounds": {"left": 0, "top": 0, "width": w, "height": h}},
                             ),
-                            timeout=2.0,
+                            timeout=_step_budget(),
                         )
-                        return {"ok": True, "resized": True, "method": "cdp", "width": w, "height": h}
+                        return True
+
+                    win_info = await asyncio.wait_for(cdp.send("Browser.getWindowForTarget"), timeout=_step_budget())
+                    win_id = win_info.get("windowId") if isinstance(win_info, dict) else None
+                    bounds = win_info.get("bounds") if isinstance(win_info, dict) else {}
+                    if win_id is not None:
+                        await _apply_win_bounds(win_id, bounds)
+                        resized_win_ids.add(win_id)
+
+                    # Fast multi-window pass via Target.getTargets on the same CDP session when >1 page exists.
+                    if len(pages) > 1 and (deadline - time.monotonic()) > 0.15:
+                        try:
+                            targets_resp = await asyncio.wait_for(
+                                cdp.send("Target.getTargets"),
+                                timeout=_step_budget(0.25),
+                            )
+                            target_infos = targets_resp.get("targetInfos") if isinstance(targets_resp, dict) else None
+                            if isinstance(target_infos, list):
+                                page_tids = [
+                                    str(t.get("targetId"))
+                                    for t in target_infos
+                                    if isinstance(t, dict) and t.get("type") == "page" and t.get("targetId")
+                                ][:RESIZE_MAX_X11_WINDOWS]
+                                if len(page_tids) > 1 and (deadline - time.monotonic()) > 0.12:
+                                    win_lookups = await asyncio.gather(
+                                        *(
+                                            asyncio.wait_for(
+                                                cdp.send("Browser.getWindowForTarget", {"targetId": tid}),
+                                                timeout=_step_budget(0.25),
+                                            )
+                                            for tid in page_tids
+                                        ),
+                                        return_exceptions=True,
+                                    )
+                                    extra_windows: dict[int, dict[str, Any]] = {}
+                                    for info in win_lookups:
+                                        if not isinstance(info, dict):
+                                            continue
+                                        other_id = info.get("windowId")
+                                        if other_id is not None and other_id not in resized_win_ids and other_id not in extra_windows:
+                                            extra_windows[other_id] = info.get("bounds") if isinstance(info.get("bounds"), dict) else {}
+                                    if extra_windows and (deadline - time.monotonic()) > 0.1:
+                                        extra_results = await asyncio.gather(
+                                            *(_apply_win_bounds(oid, ob) for oid, ob in extra_windows.items()),
+                                            return_exceptions=True,
+                                        )
+                                        for oid, res in zip(extra_windows.keys(), extra_results):
+                                            if res is True:
+                                                resized_win_ids.add(oid)
+                        except Exception:
+                            pass
+
+                    if resized_win_ids:
+                        return {
+                            "ok": True,
+                            "resized": True,
+                            "method": "cdp",
+                            "windows": len(resized_win_ids),
+                            "width": w,
+                            "height": h,
+                        }
                 except Exception:
                     pass
                 finally:
                     if cdp is not None:
                         try:
-                            await cdp.detach()
+                            await asyncio.wait_for(cdp.detach(), timeout=0.25)
                         except Exception:
                             pass
 
-        # 2. Fallback: best-effort X11 wmctrl/xdotool resize of visible Chrome windows.
+        # 2. Fast fallback: batch-resize all visible Chrome windows via wmctrl (unmaximizing first),
+        #    falling back to xdotool batch resize if wmctrl is unavailable or finds no windows.
         env = dict(os.environ)
         if self.display:
             env["DISPLAY"] = self.display
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "xdotool",
-                "search",
-                "--onlyvisible",
-                "--class",
-                "chrome",
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
-            if (proc.returncode or 0) == 0:
-                wids = [line.strip() for line in stdout.decode("utf-8", "replace").splitlines() if line.strip()]
-                if wids:
-                    wid = wids[0]
-                    p_mv = await asyncio.create_subprocess_exec(
-                        "xdotool",
-                        "windowmove",
-                        wid,
-                        "0",
-                        "0",
-                        "windowsize",
-                        wid,
-                        str(w),
-                        str(h),
-                        env=env,
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                    )
-                    await asyncio.wait_for(p_mv.wait(), timeout=1.5)
-                    if (p_mv.returncode or 0) == 0:
-                        return {"ok": True, "resized": True, "method": "xdotool", "width": w, "height": h}
-        except Exception:
-            pass
+
+        wmctrl_count = await self._resize_windows_via_wmctrl(w, h, env)
+        if wmctrl_count > 0:
+            return {"ok": True, "resized": True, "method": "wmctrl", "windows": wmctrl_count, "width": w, "height": h}
+
+        xdotool_count = await self._resize_windows_via_xdotool(w, h, env)
+        if xdotool_count > 0:
+            return {"ok": True, "resized": True, "method": "xdotool", "windows": xdotool_count, "width": w, "height": h}
 
         return {"ok": True, "resized": False, "width": w, "height": h}
 

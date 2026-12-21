@@ -1706,16 +1706,19 @@ async function handleResolutionSwitchRequest(req, res) {
         privilegeDrop,
       });
 
-      const changed = setDesktopResolution(targetW, targetH);
+      // Reflow active Chrome windows BEFORE restarting ffmpeg so the first new-resolution
+      // IDR keyframe captures the already-resized layout instead of encoding a stale half-frame.
       let daemonSynced = false;
       try {
         const daemonRes = await automationClient.call(
           "system.set_resolution",
           { width: targetW, height: targetH },
-          { timeoutMs: 5000 },
+          { timeoutMs: 1800 },
         );
         daemonSynced = Boolean(daemonRes?.ok);
       } catch {}
+
+      const changed = setDesktopResolution(targetW, targetH);
 
       markDirty();
       controlHub.touchActivity();

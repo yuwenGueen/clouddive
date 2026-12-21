@@ -15,7 +15,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
-import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS } from "./resolution.mjs";
+import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS, detectCpuCount } from "./resolution.mjs";
 
 export const FRAME_H264_KEY = 0x01;
 export const FRAME_H264_DELTA = 0x02;
@@ -81,6 +81,15 @@ export const QUALITY_PROFILES = Object.freeze({
   }),
 });
 
+// Public-network-friendly dynamic H.264 tuning for high resolutions (> 1280x800).
+// Static clarity is guaranteed by the 350ms lossless PNG / 4:4:4 JPEG still lock,
+// so dynamic motion prioritizes ultrafast encoding latency and low VBV queuing.
+export const HIGH_RES_H264_TUNING = Object.freeze({
+  sd: Object.freeze({ baseBitrateKbps: 2000, baseMaxrateKbps: 2800, maxBitrateKbps: 3400, maxMaxrateKbps: 4600 }),
+  hd: Object.freeze({ baseBitrateKbps: 3600, baseMaxrateKbps: 4750, maxBitrateKbps: 8000, maxMaxrateKbps: 10000 }),
+  ultra: Object.freeze({ baseBitrateKbps: 4600, baseMaxrateKbps: 6200, maxBitrateKbps: 9600, maxMaxrateKbps: 12000 }),
+});
+
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_SOCKET_BACKLOG = 2 * 1024 * 1024;
 
@@ -142,6 +151,7 @@ export function resolveH264EncodingSpec(
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   fps = H264_DEFAULT_FPS,
+  { cpuCount = null } = {},
 ) {
   const q = normalizeQuality(quality);
   const base = QUALITY_PROFILES[q];
@@ -153,15 +163,22 @@ export function resolveH264EncodingSpec(
   let bitrate = base.bitrate;
   let maxrate = base.maxrate;
   let bufsize = base.bufsize;
+  let preset = base.preset;
+  let threads = null;
   let maxrateKbps = parseKbps(base.maxrate);
   if (ratio > 1) {
-    const factor = Math.min(2.5, Math.sqrt(ratio));
-    const bK = scaleKbps(parseKbps(base.bitrate), factor);
-    const mK = scaleKbps(parseKbps(base.maxrate), factor);
-    const bufK = scaleKbps(parseKbps(base.bufsize), factor);
+    const hi = HIGH_RES_H264_TUNING[q];
+    const factor = Math.sqrt(ratio);
+    const bK = Math.min(hi.maxBitrateKbps, scaleKbps(hi.baseBitrateKbps, factor));
+    const mK = Math.min(hi.maxMaxrateKbps, scaleKbps(hi.baseMaxrateKbps, factor));
+    const bufK = scaleKbps(mK, 0.5);
+    const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
+    const effCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectCpuCount();
     bitrate = `${bK}k`;
     maxrate = `${mK}k`;
     bufsize = `${bufK}k`;
+    preset = "ultrafast";
+    threads = Math.max(2, Math.min(4, Math.floor(effCpus / 2)));
     maxrateKbps = mK;
   }
 
@@ -179,6 +196,8 @@ export function resolveH264EncodingSpec(
     bitrate,
     maxrate,
     bufsize,
+    preset,
+    threads,
     level: lvl.level,
     avcCodec: `${prefix}${lvl.idc}`,
   };
@@ -215,12 +234,14 @@ export function detectStillFormat(buf) {
   return "jpeg";
 }
 
-export function buildH264Args(display, width, height, quality = "hd", fps = H264_DEFAULT_FPS) {
-  const spec = resolveH264EncodingSpec(quality, width, height, fps);
+export function buildH264Args(display, width, height, quality = "hd", fps = H264_DEFAULT_FPS, opts = {}) {
+  const spec = resolveH264EncodingSpec(quality, width, height, fps, opts);
   return [
     "-hide_banner", "-loglevel", "error",
     "-f", "x11grab", "-framerate", String(fps), "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
-    "-an", "-c:v", "libx264", "-preset", spec.preset, "-tune", "zerolatency",
+    "-an", "-c:v", "libx264",
+    ...(spec.threads ? ["-threads", String(spec.threads)] : []),
+    "-preset", spec.preset, "-tune", "zerolatency",
     "-pix_fmt", "yuv420p", "-profile:v", spec.profile, "-level", spec.level,
     "-g", String(H264_GOP_FRAMES), "-keyint_min", String(H264_KEYINT_MIN_FRAMES), "-sc_threshold", "0",
     "-b:v", spec.bitrate, "-maxrate", spec.maxrate, "-bufsize", spec.bufsize,
@@ -440,6 +461,7 @@ export function createStreamHub({
   };
   const clients = new Set();
   let seq = 0;
+  let streamGen = 1;
 
   // Shared H.264 producer state
   let h264Proc = null;
@@ -525,6 +547,7 @@ export function createStreamHub({
       stillProtocol: STILL_PROTOCOL_VERSION,
       stillFormat: preferredStillFormat(client.quality),
       motionEpoch,
+      streamGen,
       capabilities: caps,
     });
   }
@@ -777,7 +800,7 @@ export function createStreamHub({
     }
   }
 
-  function ensureH264Producer({ notifyPeers = false } = {}) {
+  function ensureH264Producer({ notifyPeers = false, preserveStreamGen = false, notifyOnStart = false } = {}) {
     if (h264StopTimer) {
       clearTimeout(h264StopTimer);
       h264StopTimer = null;
@@ -788,9 +811,14 @@ export function createStreamHub({
     if (qualityChanged) {
       stopH264Producer();
     }
+    if (!preserveStreamGen) {
+      streamGen += 1;
+    }
     h264Quality = wantQuality;
     const gen = ++h264Gen;
-    if (qualityChanged && notifyPeers) {
+    const didNotifyPeers = Boolean((qualityChanged || notifyOnStart) && notifyPeers);
+    if (didNotifyPeers) {
+      lastKeyframe = null;
       bumpMotion(Date.now(), { scheduleStill: true });
       for (const c of clientsFor("h264")) {
         c.needsKeyframe = true;
@@ -807,7 +835,7 @@ export function createStreamHub({
         width: curWidth,
         height: curHeight,
       });
-      return qualityChanged;
+      return didNotifyPeers;
     }
     const splitter = createAnnexBAuSplitter((au) => {
       if (gen !== h264Gen) return;
@@ -828,17 +856,19 @@ export function createStreamHub({
       if (h264Proc === proc) h264Proc = null;
       if (gen === h264Gen && clientsFor("h264").length > 0) {
         setTimeout(() => {
-          if (gen === h264Gen && clientsFor("h264").length > 0) ensureH264Producer();
+          if (gen === h264Gen && clientsFor("h264").length > 0) {
+            ensureH264Producer({ notifyPeers: true, notifyOnStart: true });
+          }
         }, 1000).unref();
       }
     });
     proc.on("error", () => {
       if (h264Proc === proc) h264Proc = null;
     });
-    return qualityChanged;
+    return didNotifyPeers;
   }
 
-  function ensureJpegProducer({ notifyPeers = false } = {}) {
+  function ensureJpegProducer({ notifyPeers = false, preserveStreamGen = false, notifyOnStart = false } = {}) {
     if (jpegStopTimer) {
       clearTimeout(jpegStopTimer);
       jpegStopTimer = null;
@@ -849,9 +879,14 @@ export function createStreamHub({
     if (qualityChanged) {
       stopJpegProducer();
     }
+    if (!preserveStreamGen) {
+      streamGen += 1;
+    }
     jpegQuality = wantQuality;
     const gen = ++jpegGen;
-    if (qualityChanged && notifyPeers) {
+    const didNotifyPeers = Boolean((qualityChanged || notifyOnStart) && notifyPeers);
+    if (didNotifyPeers) {
+      lastJpegFrame = null;
       bumpMotion(Date.now(), { scheduleStill: true });
       for (const c of clientsFor("jpeg")) {
         sendHello(c);
@@ -867,7 +902,7 @@ export function createStreamHub({
         width: curWidth,
         height: curHeight,
       });
-      return qualityChanged;
+      return didNotifyPeers;
     }
     const splitter = createJpegSplitter((jpg) => {
       if (gen !== jpegGen) return;
@@ -888,14 +923,16 @@ export function createStreamHub({
       if (jpegProc === proc) jpegProc = null;
       if (gen === jpegGen && clientsFor("jpeg").length > 0) {
         setTimeout(() => {
-          if (gen === jpegGen && clientsFor("jpeg").length > 0) ensureJpegProducer();
+          if (gen === jpegGen && clientsFor("jpeg").length > 0) {
+            ensureJpegProducer({ notifyPeers: true, notifyOnStart: true });
+          }
         }, 1000).unref();
       }
     });
     proc.on("error", () => {
       if (jpegProc === proc) jpegProc = null;
     });
-    return qualityChanged;
+    return didNotifyPeers;
   }
 
   function maybeStopIdleProducers() {
@@ -1098,6 +1135,7 @@ export function createStreamHub({
     if (nw === curWidth && nh === curHeight) return false;
     curWidth = nw;
     curHeight = nh;
+    streamGen += 1;
     lastStill = null;
     lastJpegSig = "";
     pendingStillRequest = null;
@@ -1108,8 +1146,8 @@ export function createStreamHub({
       c.needsKeyframe = c.codec === "h264";
       sendHello(c);
     }
-    if (clientsFor("h264").length > 0) ensureH264Producer({ notifyPeers: false });
-    if (clientsFor("jpeg").length > 0) ensureJpegProducer({ notifyPeers: false });
+    if (clientsFor("h264").length > 0) ensureH264Producer({ notifyPeers: false, preserveStreamGen: true });
+    if (clientsFor("jpeg").length > 0) ensureJpegProducer({ notifyPeers: false, preserveStreamGen: true });
     return true;
   }
 
@@ -1126,6 +1164,7 @@ export function createStreamHub({
       h264Quality,
       jpegQuality,
       motionEpoch,
+      streamGen,
       stillFormat: lastStill?.format || null,
     };
   }

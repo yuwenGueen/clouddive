@@ -161,7 +161,11 @@ export function createToolDrawerController({
   let resolutionSwitchable = false;
   let displayBackend = "xvfb";
   let resolutionSwitching = false;
+  let resolutionMetaEpoch = 0;
+  let latestResolutionMeta = null;
   let lastGatewayState = null;
+  let lastStateFetchedAt = 0;
+  let refreshStateInFlight = null;
   let drawerWorkspaceRoot = "/workspace";
   let drawerCurrentDir = "";
   let drawerFilesLoadedOnce = false;
@@ -229,24 +233,11 @@ export function createToolDrawerController({
         showToast(`切换分辨率失败：${data.error || `HTTP ${res.status}`}`, 2600);
         return;
       }
-      if (typeof data.resolutionSwitchable === "boolean") {
-        resolutionSwitchable = data.resolutionSwitchable;
-      }
-      if (typeof data.displayBackend === "string" && data.displayBackend) {
-        displayBackend = data.displayBackend;
-      }
-      if (lastGatewayState && data.width && data.height) {
-        lastGatewayState = {
-          ...lastGatewayState,
-          width: data.width,
-          height: data.height,
-          resolution: data.resolution || `${data.width}x${data.height}`,
-          displayBackend,
-          resolutionSwitchable,
-        };
-      }
+      // Update local state directly from the response metadata (never triggering a redundant
+      // synchronous probeGatewayState round-trip after a live resolution switch).
+      resolutionSwitching = false;
       onResolutionApplied?.(data);
-      renderStateGrid(lastGatewayState);
+      applyResolutionMeta(data);
       showToast(
         data.changed === false
           ? `当前已是 ${data.width}×${data.height}`
@@ -351,16 +342,44 @@ export function createToolDrawerController({
     addRow("服务健康", pills);
   }
 
-  async function refreshState() {
-    const probe = await probeGatewayState?.();
-    if (probe?.reachable && probe.data) {
-      applyGatewayStateMeta(probe.data);
+  async function refreshState({ force = false } = {}) {
+    if (!force && lastGatewayState && Date.now() - lastStateFetchedAt < 3000) {
+      return;
     }
+    if (refreshStateInFlight && !force) {
+      return refreshStateInFlight;
+    }
+    const reqResEpoch = resolutionMetaEpoch;
+    const req = Promise.resolve()
+      .then(() => probeGatewayState?.())
+      .then((probe) => {
+        if (probe?.reachable && probe.data) {
+          let merged = probe.data;
+          // Preserve fresher local resolution metadata if a switch completed while probe was in flight.
+          if (resolutionMetaEpoch !== reqResEpoch && latestResolutionMeta) {
+            merged = {
+              ...probe.data,
+              width: latestResolutionMeta.width ?? probe.data.width,
+              height: latestResolutionMeta.height ?? probe.data.height,
+              resolution: latestResolutionMeta.resolution ?? probe.data.resolution,
+              displayBackend,
+              resolutionSwitchable,
+            };
+          }
+          applyGatewayStateMeta(merged);
+        }
+      })
+      .finally(() => {
+        if (refreshStateInFlight === req) refreshStateInFlight = null;
+      });
+    refreshStateInFlight = req;
+    return req;
   }
 
   function applyGatewayStateMeta(data) {
     if (!data || typeof data !== "object") return;
     lastGatewayState = data;
+    lastStateFetchedAt = Date.now();
     if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
     if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
     if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
@@ -375,18 +394,25 @@ export function createToolDrawerController({
 
   function applyResolutionMeta(meta) {
     if (!meta || typeof meta !== "object") return;
+    resolutionMetaEpoch += 1;
     if (typeof meta.resolutionSwitchable === "boolean") resolutionSwitchable = meta.resolutionSwitchable;
     if (typeof meta.displayBackend === "string" && meta.displayBackend) displayBackend = meta.displayBackend;
-    if (lastGatewayState && meta.width && meta.height) {
-      lastGatewayState = {
-        ...lastGatewayState,
+    if (meta.width && meta.height) {
+      const nextRes = meta.resolution || `${meta.width}x${meta.height}`;
+      latestResolutionMeta = {
         width: meta.width,
         height: meta.height,
-        resolution: meta.resolution || `${meta.width}x${meta.height}`,
+        resolution: nextRes,
         displayBackend,
         resolutionSwitchable,
       };
-      renderStateGrid(lastGatewayState);
+      if (lastGatewayState) {
+        lastGatewayState = {
+          ...lastGatewayState,
+          ...latestResolutionMeta,
+        };
+        renderStateGrid(lastGatewayState);
+      }
     }
     syncResolutionUi();
   }
@@ -1020,9 +1046,15 @@ export function createToolDrawerController({
     }
   }
 
-  function setOpen(open) {
+  function setOpen(open, { tab = null } = {}) {
     const next = Boolean(open);
-    if (next === toolDrawerOpen) return;
+    if (tab && ["files", "clipboard", "terminal", "settings"].includes(tab)) {
+      activeDrawerTab = tab;
+    }
+    if (next === toolDrawerOpen) {
+      if (next && tab) setTab(tab);
+      return;
+    }
     toolDrawerOpen = next;
     toolDrawer.classList.toggle("open", toolDrawerOpen);
     toolDrawer.setAttribute("aria-hidden", toolDrawerOpen ? "false" : "true");
@@ -1228,7 +1260,7 @@ export function createToolDrawerController({
       syncSettingsUi();
     }
   });
-  drawerStateRefreshBtn?.addEventListener("click", () => void refreshState());
+  drawerStateRefreshBtn?.addEventListener("click", () => void refreshState({ force: true }));
 
   syncSettingsUi();
 

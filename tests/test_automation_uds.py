@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -953,6 +954,142 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertIn("error", bad)
 
         asyncio.run(run_rpc())
+
+    def test_resize_window_to_desktop_multi_window_cdp_and_wmctrl_fallback(self):
+        from automation.browser_engine import BrowserEngine
+
+        async def scenario():
+            # 1. Connected multi-window CDP fast path: resizes both active (unmaximizing first) and secondary window
+            cdp_calls = []
+            detached = {"count": 0}
+
+            class _FakePage:
+                def is_closed(self):
+                    return False
+
+                url = "https://example.test"
+
+            class _FakeCdp:
+                async def send(self, method, params=None):
+                    cdp_calls.append((method, params))
+                    if method == "Browser.getWindowForTarget":
+                        if not params:
+                            return {"windowId": 10, "bounds": {"windowState": "maximized"}}
+                        tid = params.get("targetId")
+                        if tid == "t1":
+                            return {"windowId": 10, "bounds": {"windowState": "normal"}}
+                        return {"windowId": 20, "bounds": {"windowState": "normal"}}
+                    if method == "Target.getTargets":
+                        return {
+                            "targetInfos": [
+                                {"targetId": "t1", "type": "page"},
+                                {"targetId": "t2", "type": "page"},
+                                {"targetId": "sw1", "type": "service_worker"},
+                            ]
+                        }
+                    if method == "Browser.setWindowBounds":
+                        return {}
+                    return {}
+
+                async def detach(self):
+                    detached["count"] += 1
+
+            p1, p2 = _FakePage(), _FakePage()
+
+            class _FakeCtx:
+                pages = [p1, p2]
+
+                async def new_cdp_session(self, _pg):
+                    return _FakeCdp()
+
+            class _FakeBr:
+                def is_connected(self):
+                    return True
+
+            be = BrowserEngine(display=":99")
+            be._browser = _FakeBr()
+            be._context = _FakeCtx()
+            be._active_page = p1
+
+            res_cdp = await be.resize_window_to_desktop(1920, 1080)
+            self.assertEqual(res_cdp["method"], "cdp")
+            self.assertTrue(res_cdp["resized"])
+            self.assertEqual(res_cdp["windows"], 2)
+            self.assertEqual(detached["count"], 1)
+            set_bounds = [p for m, p in cdp_calls if m == "Browser.setWindowBounds"]
+            self.assertIn({"windowId": 10, "bounds": {"windowState": "normal"}}, set_bounds)
+            self.assertIn({"windowId": 10, "bounds": {"left": 0, "top": 0, "width": 1920, "height": 1080}}, set_bounds)
+            self.assertIn({"windowId": 20, "bounds": {"left": 0, "top": 0, "width": 1920, "height": 1080}}, set_bounds)
+
+            # 2. Hung CDP step times out quickly (< 1.2s) and falls back to parallel wmctrl batch resize of visible Chrome windows
+            class _HungCdp:
+                async def send(self, _method, _params=None):
+                    await asyncio.sleep(5.0)
+                    return {}
+
+                async def detach(self):
+                    return None
+
+            class _HungCtx:
+                pages = [p1]
+
+                async def new_cdp_session(self, _pg):
+                    return _HungCdp()
+
+            x11_cmds = []
+
+            async def fake_run_x11_cmd(cmd, *, env, timeout=0.5):
+                x11_cmds.append(list(cmd))
+                if cmd[:2] == ["wmctrl", "-l"]:
+                    return (
+                        0,
+                        "\n".join(
+                            [
+                                "0x00800003  0 google-chrome.Google-chrome  host  Tab 1 - Google Chrome",
+                                "0x00800009  0 google-chrome.Google-chrome  host  Tab 2 - Google Chrome",
+                                "0x00400001 -1 tint2.Tint2                  host  tint2",
+                                "0x00600002  0 xfce4-terminal.Xfce4-terminal host Terminal",
+                            ]
+                        ),
+                    )
+                return 0, ""
+
+            be2 = BrowserEngine(display=":99")
+            be2._browser = _FakeBr()
+            be2._context = _HungCtx()
+            be2._active_page = p1
+            be2._run_x11_cmd = fake_run_x11_cmd  # type: ignore[method-assign]
+
+            t0 = time.monotonic()
+            res_fb = await be2.resize_window_to_desktop(2560, 1440)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.3, f"Hung CDP fallback took too long: {elapsed:.2f}s")
+            self.assertEqual(res_fb, {"ok": True, "resized": True, "method": "wmctrl", "windows": 2, "width": 2560, "height": 1440})
+            self.assertIn(["wmctrl", "-i", "-r", "0x00800003", "-b", "remove,maximized_vert,maximized_horz"], x11_cmds)
+            self.assertIn(["wmctrl", "-i", "-r", "0x00800003", "-e", "0,0,0,2560,1440"], x11_cmds)
+            self.assertIn(["wmctrl", "-i", "-r", "0x00800009", "-e", "0,0,0,2560,1440"], x11_cmds)
+            # Non-Chrome and sticky (-1) windows must not be touched
+            self.assertFalse(any("0x00400001" in c or "0x00600002" in c for c in x11_cmds))
+
+            # 3. When wmctrl is unavailable, xdotool fallback batch-resizes all visible Chrome windows
+            xd_cmds = []
+
+            async def fake_x11_xdotool_only(cmd, *, env, timeout=0.5):
+                xd_cmds.append(list(cmd))
+                if cmd[0] == "wmctrl":
+                    return 127, ""
+                if cmd[:2] == ["xdotool", "search"]:
+                    return 0, "1001\n1002\n"
+                return 0, ""
+
+            be3 = BrowserEngine(display=":99")
+            be3._run_x11_cmd = fake_x11_xdotool_only  # type: ignore[method-assign]
+            res_xd = await be3.resize_window_to_desktop(1440, 900)
+            self.assertEqual(res_xd, {"ok": True, "resized": True, "method": "xdotool", "windows": 2, "width": 1440, "height": 900})
+            self.assertIn(["xdotool", "windowmove", "1001", "0", "0", "windowsize", "1001", "1440", "900"], xd_cmds)
+            self.assertIn(["xdotool", "windowmove", "1002", "0", "0", "windowsize", "1002", "1440", "900"], xd_cmds)
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":

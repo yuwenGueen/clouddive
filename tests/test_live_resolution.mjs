@@ -31,8 +31,21 @@ import {
   parseCvtModeline,
   parseXrandrQuery,
 } from "../runtime/resolution.mjs";
-import { FRAME_H264_DELTA, FRAME_H264_KEY, createStreamHub, decodeWsFrames } from "../runtime/stream.mjs";
-import { computeFitResolution } from "../runtime/viewer-math.mjs";
+import {
+  FRAME_H264_DELTA,
+  FRAME_H264_KEY,
+  HIGH_RES_H264_TUNING,
+  MAX_STILL_PNG_BYTES,
+  STILL_SETTLE_MS,
+  avcCodecForQuality,
+  buildH264Args,
+  createStreamHub,
+  decodeWsFrames,
+  maxStillPngBytesFor,
+  resolveH264EncodingSpec,
+} from "../runtime/stream.mjs";
+import { computeFitResolution, createStillLockState } from "../runtime/viewer-math.mjs";
+import vm from "node:vm";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SERVER_SCRIPT = join(ROOT, "runtime", "server.mjs");
@@ -226,9 +239,10 @@ try {
       assert.equal(h0.resolution, "1280x800");
       assert.equal(h0.resolutionSwitchable, true);
       assert.equal(h0.avcCodec, "avc1.640028");
+      assert.ok(Number.isInteger(h0.streamGen) && h0.streamGen >= 1, `Expected integer streamGen in hello: ${JSON.stringify(h0)}`);
       assert.deepEqual(started, ["1280x800:hd"]);
 
-      // Resize to 1920x1200 -> kills producer 0, starts producer 1 with Level 5.0 (avc1.640032), sends new hello
+      // Resize to 1920x1200 -> kills producer 0, starts producer 1 with Level 5.0 (avc1.640032), bumps streamGen & sends new hello
       assert.equal(hub.setResolution(1920, 1200), true);
       await new Promise((r) => setTimeout(r, 60));
       assert.equal(killed.some((k) => k.id === 0 && k.sig === "SIGTERM"), true);
@@ -236,6 +250,7 @@ try {
       const h1 = rxMsgs.filter((m) => m.type === "hello").at(-1);
       assert.equal(h1.resolution, "1920x1200");
       assert.equal(h1.avcCodec, "avc1.640032");
+      assert.ok(h1.streamGen > h0.streamGen, `streamGen must increase on setResolution (${h0.streamGen} -> ${h1.streamGen})`);
 
       // Stale frames emitted from old producer 0 MUST be dropped silently!
       const binsBeforeStale = rxBins.length;
@@ -251,17 +266,299 @@ try {
       const newTypes = rxBins.slice(binsBeforeStale).map((p) => p[0]);
       assert.deepEqual(newTypes, [FRAME_H264_KEY, FRAME_H264_DELTA]);
 
-      // Resize to 4K 3840x2160 -> Level 5.1 (avc1.640033)
+      // Producer quality switch must also bump streamGen monotonically
+      const qText = Buffer.from(JSON.stringify({ type: "quality", quality: "ultra" }));
+      const qMask = Buffer.from([1, 3, 5, 7]);
+      const qMasked = Buffer.alloc(qText.length);
+      for (let i = 0; i < qText.length; i++) qMasked[i] = qText[i] ^ qMask[i & 3];
+      sock.write(Buffer.concat([Buffer.from([0x81, 0x80 | qText.length]), qMask, qMasked]));
+      await new Promise((r) => setTimeout(r, 60));
+      const h1Ultra = rxMsgs.filter((m) => m.type === "hello").at(-1);
+      assert.equal(h1Ultra.effectiveQuality, "ultra");
+      assert.ok(h1Ultra.streamGen > h1.streamGen, `streamGen must increase on producer quality rebuild (${h1.streamGen} -> ${h1Ultra.streamGen})`);
+
+      // Resize to 4K 3840x2160 -> Level 5.1 (avc1.640033) + monotonic streamGen
       assert.equal(hub.setResolution(3840, 2160), true);
       await new Promise((r) => setTimeout(r, 60));
       const h2 = rxMsgs.filter((m) => m.type === "hello").at(-1);
       assert.equal(h2.avcCodec, "avc1.640033");
+      assert.ok(h2.streamGen > h1Ultra.streamGen, `streamGen must increase on 4K switch (${h1Ultra.streamGen} -> ${h2.streamGen})`);
       assert.equal(hub.stats().resolution, "3840x2160");
+      assert.equal(hub.stats().streamGen, h2.streamGen);
     } finally {
       sock.destroy();
       hub.shutdown();
       srv.close();
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2b. High-resolution encoding tuning: ultrafast + bounded -threads + capped VBV/bitrate + ITU-T Level
+  // -------------------------------------------------------------------------
+  {
+    assert.ok(HIGH_RES_H264_TUNING.hd && HIGH_RES_H264_TUNING.ultra && HIGH_RES_H264_TUNING.sd);
+    assert.equal(STILL_SETTLE_MS, 350);
+    assert.equal(maxStillPngBytesFor(1280, 800), MAX_STILL_PNG_BYTES);
+
+    // <= 1280x800 must stay 100% backward-compatible
+    const baseHd = resolveH264EncodingSpec("hd", 1280, 800, 20, { cpuCount: 4 });
+    assert.equal(baseHd.preset, "superfast");
+    assert.equal(baseHd.bitrate, "6000k");
+    assert.equal(baseHd.maxrate, "8000k");
+    assert.equal(baseHd.bufsize, "3600k");
+    assert.equal(baseHd.level, "4.0");
+    assert.equal(baseHd.avcCodec, "avc1.640028");
+    assert.equal(baseHd.threads, null);
+    assert.equal(buildH264Args(":99", 1280, 800, "hd", 20, { cpuCount: 4 }).includes("-threads"), false);
+
+    // 1920x1080 HD: ultrafast, -threads 2 on 4-core, 5100k / 6800k / 3400k, Level 4.0
+    const hd1080 = resolveH264EncodingSpec("hd", 1920, 1080, 20, { cpuCount: 4 });
+    assert.equal(hd1080.preset, "ultrafast");
+    assert.equal(hd1080.threads, 2);
+    assert.equal(hd1080.bitrate, "5100k");
+    assert.equal(hd1080.maxrate, "6800k");
+    assert.equal(hd1080.bufsize, "3400k");
+    assert.equal(hd1080.level, "4.0");
+    assert.equal(hd1080.avcCodec, "avc1.640028");
+
+    // 1920x1200 HD: ultrafast, strictly Level 5.0 (avc1.640032), bounded -threads
+    const hd1200 = resolveH264EncodingSpec("hd", 1920, 1200, 20, { cpuCount: 4 });
+    assert.equal(hd1200.preset, "ultrafast");
+    assert.equal(hd1200.threads, 2);
+    assert.equal(hd1200.bitrate, "5400k");
+    assert.equal(hd1200.maxrate, "7100k");
+    assert.equal(hd1200.bufsize, "3600k");
+    assert.equal(hd1200.level, "5.0");
+    assert.equal(hd1200.avcCodec, "avc1.640032");
+    const args1200 = buildH264Args(":99", 1920, 1200, "hd", 20, { cpuCount: 4 });
+    assert.equal(args1200[args1200.indexOf("-preset") + 1], "ultrafast");
+    assert.equal(args1200[args1200.indexOf("-threads") + 1], "2");
+    assert.equal(args1200[args1200.indexOf("-level") + 1], "5.0");
+    assert.equal(args1200[args1200.indexOf("-b:v") + 1], "5400k");
+    assert.equal(args1200[args1200.indexOf("-maxrate") + 1], "7100k");
+    assert.equal(args1200[args1200.indexOf("-bufsize") + 1], "3600k");
+
+    // 2560x1440 (2K): HD 6800k/9000k/4500k, ULTRA <= 12000k maxrate, SD gently capped, Level 5.0/5.1
+    const hd2k = resolveH264EncodingSpec("hd", 2560, 1440, 20, { cpuCount: 16 });
+    assert.equal(hd2k.preset, "ultrafast");
+    assert.equal(hd2k.threads, 4);
+    assert.equal(hd2k.bitrate, "6800k");
+    assert.equal(hd2k.maxrate, "9000k");
+    assert.equal(hd2k.bufsize, "4500k");
+    assert.equal(hd2k.level, "5.0");
+    assert.equal(hd2k.avcCodec, "avc1.640032");
+    assert.equal(avcCodecForQuality("hd", 2560, 1440, 45), "avc1.640033");
+
+    const ultra4k = resolveH264EncodingSpec("ultra", 3840, 2160, 20, { cpuCount: 4 });
+    assert.equal(ultra4k.preset, "ultrafast");
+    assert.equal(ultra4k.bitrate, "9600k");
+    assert.equal(ultra4k.maxrate, "12000k");
+    assert.equal(ultra4k.bufsize, "6000k");
+    assert.equal(ultra4k.level, "5.1");
+    assert.equal(ultra4k.avcCodec, "avc1.640033");
+
+    const sd2k = resolveH264EncodingSpec("sd", 2560, 1440, 20, { cpuCount: 4 });
+    assert.equal(sd2k.preset, "ultrafast");
+    assert.equal(sd2k.bitrate, "3400k");
+    assert.equal(sd2k.maxrate, "4600k");
+    assert.equal(sd2k.bufsize, "2300k");
+    assert.equal(sd2k.avcCodec, "avc1.42E032");
+  }
+
+  // -------------------------------------------------------------------------
+  // 2c. viewer.html race test: HTTP/SSE resolution arriving BEFORE WS hello must NOT rebuild
+  //     active VideoDecoder for in-flight old frames, and WS hello MUST still unlock stillLock
+  //     & recreate VideoDecoder even across same-Level switches (1280x800 <-> 1920x1080).
+  // -------------------------------------------------------------------------
+  {
+    const viewerHtml = readFileSync(join(ROOT, "runtime", "viewer.html"), "utf8");
+    const drawerSrc = readFileSync(join(ROOT, "runtime", "viewer-drawer.mjs"), "utf8");
+
+    function extractFn(src, sig) {
+      const start = src.indexOf(sig);
+      assert.ok(start >= 0, `Missing ${sig}`);
+      const parenStart = src.indexOf("(", start);
+      let pDepth = 0;
+      let parenEnd = -1;
+      for (let i = parenStart; i < src.length; i += 1) {
+        if (src[i] === "(") pDepth += 1;
+        else if (src[i] === ")") {
+          pDepth -= 1;
+          if (pDepth === 0) {
+            parenEnd = i;
+            break;
+          }
+        }
+      }
+      assert.ok(parenEnd > parenStart, `Unterminated params for ${sig}`);
+      const braceStart = src.indexOf("{", parenEnd);
+      let depth = 0;
+      for (let i = braceStart; i < src.length; i += 1) {
+        if (src[i] === "{") depth += 1;
+        else if (src[i] === "}") {
+          depth -= 1;
+          if (depth === 0) return src.slice(start, i + 1);
+        }
+      }
+      throw new Error(`Unterminated function ${sig}`);
+    }
+
+    const applyFnSrc = extractFn(viewerHtml, "function applyDesktopResolution(nextW, nextH)");
+    const ensureFnSrc = extractFn(viewerHtml, "function ensureH264Decoder(avcCodec");
+    const helloFnSrc = extractFn(viewerHtml, "function handleStreamHello(msg, ws)");
+
+    assert.equal(applyFnSrc.includes("streamCodecW"), false, "applyDesktopResolution must NOT mutate streamCodecW");
+    assert.equal(applyFnSrc.includes("streamCodecH"), false, "applyDesktopResolution must NOT mutate streamCodecH");
+    assert.ok(ensureFnSrc.includes("streamCodecW") && ensureFnSrc.includes("streamCodecH"), "ensureH264Decoder must use streamCodecW/streamCodecH");
+    assert.equal(ensureFnSrc.includes("codedWidth: DESK_W"), false, "ensureH264Decoder must NOT configure VideoDecoder from DESK_W");
+
+    // Verify viewer-drawer.mjs updates resolution directly from POST response without calling probeGatewayState
+    const reqResFnSrc = extractFn(drawerSrc, "async function requestResolutionChange(specOrDims)");
+    assert.equal(/\bprobeGatewayState\s*\??\.\s*\(|\bprobeGatewayState\s*\(/.test(reqResFnSrc), false, "requestResolutionChange must not call probeGatewayState");
+    assert.equal(/\brefreshState\s*\(/.test(reqResFnSrc), false, "requestResolutionChange must not call refreshState");
+    assert.ok(reqResFnSrc.includes("applyResolutionMeta(data)"), "requestResolutionChange must update local state directly via applyResolutionMeta(data)");
+
+    // Execute the exact viewer.html functions in an isolated vm context to verify the full race flow
+    const decoderConfigs = [];
+    const decoderCloses = [];
+    const canvasSnapshotsDrawn = [];
+    let downgradeCalls = 0;
+    const stillLock = createStillLockState();
+
+    class MockVideoDecoder {
+      constructor(init) {
+        this.init = init;
+        this.state = "unconfigured";
+      }
+      configure(cfg) {
+        this.state = "configured";
+        this.cfg = cfg;
+        decoderConfigs.push({ ...cfg });
+      }
+      close() {
+        this.state = "closed";
+        decoderCloses.push(this.cfg ? `${this.cfg.codedWidth}x${this.cfg.codedHeight}` : "none");
+      }
+    }
+
+    const mockVideoCanvas = { width: 1280, height: 800 };
+    const mockCtx = {
+      drawImage: (_img, _x, _y, w, h) => canvasSnapshotsDrawn.push(`${w}x${h}`),
+    };
+    const sandbox = {
+      DEFAULT_DESK_W: 1280,
+      DEFAULT_DESK_H: 800,
+      AVC_BASELINE: "avc1.42E01F",
+      DESK_W: 1280,
+      DESK_H: 800,
+      streamCodecW: 1280,
+      streamCodecH: 800,
+      lastHelloW: 0,
+      lastHelloH: 0,
+      lastStreamGen: 0,
+      activeCodec: "connecting",
+      requestedQuality: "hd",
+      lastEffectiveQuality: "hd",
+      lastHelloAvcCodec: "avc1.42E01F",
+      resolutionSwitchable: true,
+      displayBackend: "xtigervnc",
+      highProfileFailed: false,
+      failedH264Codecs: new Set(),
+      h264CodecSupport: new Map([["avc1.640028", true], ["avc1.42E01F", true]]),
+      decoder: null,
+      decoderCodec: "",
+      decoderDims: "",
+      decoderNeedsKey: true,
+      pendingStill: null,
+      rendered: true,
+      frameFrozen: false,
+      framesInWindow: 0,
+      streamWs: { id: "ws-1" },
+      stillLock,
+      VideoDecoder: MockVideoDecoder,
+      videoCanvas: mockVideoCanvas,
+      videoCtx: mockCtx,
+      overlaySvg: { setAttribute() {} },
+      resBadgeEl: { textContent: "", title: "", classList: { toggle() {} } },
+      toolDrawerCtrl: { applyResolutionMeta() {} },
+      inputTransport: { isReady: () => true },
+      document: {
+        documentElement: { style: { setProperty() {} } },
+        createElement: () => ({ width: 0, height: 0, getContext: () => ({ drawImage() {} }) }),
+      },
+      normalizeQualityParam: (q) => (q === "sd" || q === "ultra" ? q : "hd"),
+      isH264CodecUsable: () => true,
+      canUseWebCodecsH264: async () => true,
+      downgradeH264Decoder: () => { downgradeCalls += 1; },
+      applyViewportTransform: () => {},
+      updateHud: () => {},
+      report: () => {},
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(`${applyFnSrc}\n${ensureFnSrc}\n${helloFnSrc}`, sandbox);
+
+    // Step 1: Initial WS hello at 1280x800 (avc1.640028, streamGen=2) + PNG still locks stillLock
+    sandbox.handleStreamHello(
+      { type: "hello", codec: "h264", quality: "hd", effectiveQuality: "hd", width: 1280, height: 800, avcCodec: "avc1.640028", stillProtocol: 2, motionEpoch: 5, streamGen: 2 },
+      sandbox.streamWs,
+    );
+    assert.equal(decoderConfigs.length, 1);
+    assert.equal(decoderConfigs[0].codedWidth, 1280);
+    assert.equal(decoderConfigs[0].codedHeight, 800);
+    sandbox.decoderNeedsKey = false;
+    stillLock.onStillMeta({ epoch: 5, format: "png" });
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const stTicket = stillLock.beginStillDecode(pngBytes);
+    assert.equal(stillLock.commitStillDecode(stTicket), true);
+    assert.equal(stillLock.isLocked(), true);
+    sandbox.pendingStill = { bytes: pngBytes, ticket: stTicket };
+
+    // Step 2: HTTP/SSE resolution (1920x1080) arrives EARLY before WS hello
+    const uiChanged = sandbox.applyDesktopResolution(1920, 1080);
+    assert.equal(uiChanged, true);
+    assert.equal(sandbox.DESK_W, 1920);
+    assert.equal(sandbox.DESK_H, 1080);
+    assert.equal(sandbox.streamCodecW, 1280, "HTTP/SSE must not change streamCodecW");
+    assert.equal(sandbox.streamCodecH, 800, "HTTP/SSE must not change streamCodecH");
+    assert.equal(canvasSnapshotsDrawn.at(-1), "1920x1080", "Previous frame must be preserved across canvas resize without blanking");
+
+    // Step 3: Trailing old 1280x800 H.264 delta arrives on WS -> ensureH264Decoder MUST NOT rebuild decoder
+    sandbox.ensureH264Decoder(sandbox.lastHelloAvcCodec);
+    assert.equal(decoderConfigs.length, 1, "In-flight old-resolution frame must NOT trigger premature VideoDecoder rebuild");
+    assert.equal(decoderCloses.length, 0);
+    assert.equal(downgradeCalls, 0);
+
+    // Step 4: WS hello arrives (1920x1080, SAME Level avc1.640028, streamGen=3)
+    // Even though applyDesktopResolution(1920, 1080) now returns false and avcCodec is unchanged,
+    // streamReset MUST be true -> unlock stillLock, clear pendingStill, set decoderNeedsKey, rebuild decoder at 1920x1080!
+    sandbox.handleStreamHello(
+      { type: "hello", codec: "h264", quality: "hd", effectiveQuality: "hd", width: 1920, height: 1080, avcCodec: "avc1.640028", stillProtocol: 2, motionEpoch: 6, streamGen: 3 },
+      sandbox.streamWs,
+    );
+    assert.equal(sandbox.streamCodecW, 1920);
+    assert.equal(sandbox.streamCodecH, 1080);
+    assert.equal(sandbox.lastStreamGen, 3);
+    assert.equal(stillLock.isLocked(), false, "WS hello must reliably unlock stillLock on same-Level resolution switch");
+    assert.equal(sandbox.pendingStill, null, "WS hello must clear pendingStill");
+    assert.equal(sandbox.decoderNeedsKey, true, "WS hello must require a fresh IDR keyframe");
+    assert.equal(decoderCloses.length, 1);
+    assert.equal(decoderConfigs.length, 2);
+    assert.equal(decoderConfigs[1].codedWidth, 1920);
+    assert.equal(decoderConfigs[1].codedHeight, 1080);
+
+    // Step 5: Same-resolution producer restart (only streamGen increments 3 -> 4) MUST also reset stillLock & rebuild decoder
+    sandbox.decoderNeedsKey = false;
+    stillLock.onStillMeta({ epoch: 6, format: "png" });
+    assert.equal(stillLock.commitStillDecode(stillLock.beginStillDecode(pngBytes)), true);
+    assert.equal(stillLock.isLocked(), true);
+    sandbox.handleStreamHello(
+      { type: "hello", codec: "h264", quality: "hd", effectiveQuality: "hd", width: 1920, height: 1080, avcCodec: "avc1.640028", stillProtocol: 2, motionEpoch: 7, streamGen: 4 },
+      sandbox.streamWs,
+    );
+    assert.equal(stillLock.isLocked(), false, "streamGen increment must unlock stillLock even at identical resolution");
+    assert.equal(sandbox.decoderNeedsKey, true);
+    assert.equal(decoderConfigs.length, 3);
+    assert.equal(downgradeCalls, 0);
   }
 
   // -------------------------------------------------------------------------
@@ -339,8 +636,10 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
   );
   chmodSync(mockCvt, 0o755);
 
-  // Mock automation daemon UDS socket to verify system.set_resolution RPC
+  // Mock automation daemon UDS socket to verify system.set_resolution RPC & strict switch ordering
   const daemonResCalls = [];
+  let daemonDelayMs = 0;
+  let daemonStallNext = false;
   const autoSock = join(runDir, "automation.sock");
   const autoSrv = createNetServer((sock) => {
     let buf = "";
@@ -353,12 +652,42 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
         buf = buf.slice(nl + 1);
         if (!line) continue;
         const req = JSON.parse(line);
-        let result = { ok: true };
         if (req.method === "system.set_resolution") {
-          daemonResCalls.push({ width: req.params?.width, height: req.params?.height });
-          result = { ok: true, width: req.params?.width, height: req.params?.height, windowResized: true };
+          const resFileOnEntry = existsSync(join(runDir, "resolution"))
+            ? readFileSync(join(runDir, "resolution"), "utf8").trim()
+            : "";
+          const xrandrModeOnEntry = readFileSync(xrandrStateFile, "utf8").trim();
+          const entry = {
+            width: req.params?.width,
+            height: req.params?.height,
+            resFileOnEntry,
+            xrandrModeOnEntry,
+            calledAt: Date.now(),
+            repliedAt: 0,
+          };
+          daemonResCalls.push(entry);
+          if (daemonStallNext) {
+            daemonStallNext = false;
+            // Intentionally never reply to verify tightened 1800ms timeout guard in server.mjs
+            continue;
+          }
+          const respond = () => {
+            entry.repliedAt = Date.now();
+            if (!sock.destroyed && !sock.writableEnded) {
+              sock.write(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: { ok: true, width: req.params?.width, height: req.params?.height, windowResized: true },
+                })}\n`,
+              );
+            }
+          };
+          if (daemonDelayMs > 0) setTimeout(respond, daemonDelayMs);
+          else respond();
+          continue;
         }
-        sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+        sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } })}\n`);
       }
     });
   });
@@ -450,7 +779,7 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
             sseBuf = sseBuf.slice(sep + 2);
             const ev = blk.split("\n").find((l) => l.startsWith("event: "));
             const dt = blk.split("\n").find((l) => l.startsWith("data: "));
-            if (ev && dt) sseEvents.push({ event: ev.slice(7), data: JSON.parse(dt.slice(6)) });
+            if (ev && dt) sseEvents.push({ event: ev.slice(7), data: JSON.parse(dt.slice(6)), receivedAt: Date.now() });
           }
         }
       } catch {}
@@ -472,12 +801,15 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
       assert.equal(r.status, 400, `Expected 400 for ${JSON.stringify(badBody)}, got ${r.status}`);
     }
 
-    // 3d. Preset live switch via POST /viewer/resolution
+    // 3d. Preset live switch via POST /viewer/resolution + verify strict ordering:
+    //     xrandr -> system.set_resolution -> setDesktopResolution (streamHub restart & resolution file) -> SSE
+    daemonDelayMs = 80;
     const sw1 = await fetch(`${base}/viewer/resolution`, {
       method: "POST",
       headers: viewerHeaders,
       body: JSON.stringify({ resolution: "1920x1080" }),
     });
+    daemonDelayMs = 0;
     assert.equal(sw1.status, 200);
     const sw1Body = await sw1.json();
     assert.equal(sw1Body.ok, true);
@@ -489,7 +821,50 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
     assert.equal(sw1Body.resolutionSwitchable, true);
     assert.equal(sw1Body.daemonSynced, true);
     assert.equal(readFileSync(join(runDir, "resolution"), "utf8").trim(), "1920x1080");
-    assert.deepEqual(daemonResCalls.at(-1), { width: 1920, height: 1080 });
+    const call1 = daemonResCalls.at(-1);
+    assert.equal(call1.width, 1920);
+    assert.equal(call1.height, 1080);
+    assert.equal(call1.xrandrModeOnEntry, "1920x1080", "xrandr must finish BEFORE system.set_resolution");
+    assert.equal(
+      call1.resFileOnEntry,
+      "1280x800",
+      "system.set_resolution must run BEFORE setDesktopResolution/streamHub restart updates resolution file",
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const sse1080 = sseEvents.find((e) => e.event === "resolution" && e.data.resolution === "1920x1080");
+    assert.ok(sse1080 && sse1080.receivedAt >= call1.repliedAt, "SSE resolution broadcast must happen AFTER system.set_resolution completes");
+
+    // 3d-ii. Verify tightened 1800ms daemon timeout does not hang switch when automation daemon stalls
+    daemonStallNext = true;
+    const stallStart = Date.now();
+    const swStall = await fetch(`${base}/viewer/resolution`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ resolution: "1600x900" }),
+    });
+    const stallElapsedMs = Date.now() - stallStart;
+    assert.equal(swStall.status, 200);
+    const swStallBody = await swStall.json();
+    assert.equal(swStallBody.ok, true);
+    assert.equal(swStallBody.changed, true);
+    assert.equal(swStallBody.daemonSynced, false);
+    assert.equal(swStallBody.resolution, "1600x900");
+    assert.ok(stallElapsedMs >= 1600 && stallElapsedMs < 3500, `Expected ~1800ms daemon timeout, got ${stallElapsedMs}ms`);
+    assert.equal(readFileSync(join(runDir, "resolution"), "utf8").trim(), "1600x900");
+
+    // Static ordering audit on server.mjs handleResolutionSwitchRequest
+    const serverSrc = readFileSync(SERVER_SCRIPT, "utf8");
+    const switchFnIdx = serverSrc.indexOf("async function handleResolutionSwitchRequest");
+    const switchBlock = serverSrc.slice(switchFnIdx, switchFnIdx + 3600);
+    const idxXrandr = switchBlock.indexOf("applyXrandrResolution(");
+    const idxDaemon = switchBlock.indexOf('"system.set_resolution"');
+    const idxSetDesk = switchBlock.indexOf("setDesktopResolution(targetW, targetH)");
+    const idxSse = switchBlock.indexOf('broadcastViewerEvent("resolution"');
+    assert.ok(
+      idxXrandr > 0 && idxDaemon > idxXrandr && idxSetDesk > idxDaemon && idxSse > idxSetDesk,
+      `Unexpected server.mjs resolution switch order: xrandr=${idxXrandr}, daemon=${idxDaemon}, setDesk=${idxSetDesk}, sse=${idxSse}`,
+    );
+    assert.ok(switchBlock.includes("timeoutMs: 1800"), "server.mjs must tighten system.set_resolution timeoutMs to 1800");
 
     // 3e. Non-preset custom even size via Bearer POST /resolution
     const sw2 = await fetch(`${base}/resolution`, {

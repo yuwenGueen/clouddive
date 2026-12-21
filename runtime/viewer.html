@@ -1151,6 +1151,13 @@ let requestedQuality = normalizeQualityParam(params.get("quality"));
 let activeCodec = "connecting";
 let lastEffectiveQuality = requestedQuality;
 let lastHelloAvcCodec = AVC_BASELINE;
+// In-band video decoder dimensions & monotonic stream generation (updated ONLY by WS `hello`,
+// strictly separated from UI/coordinate DESK_W/DESK_H to prevent HTTP/SSE resolution races).
+let streamCodecW = DEFAULT_DESK_W;
+let streamCodecH = DEFAULT_DESK_H;
+let lastHelloW = 0;
+let lastHelloH = 0;
+let lastStreamGen = 0;
 let streamWs = null;
 let streamReconnectTimer = null;
 let decoder = null;
@@ -1264,7 +1271,11 @@ function stopConnectionsForInactive({ keepEventSource = false } = {}) {
     decoder = null;
   }
   decoderCodec = "";
+  decoderDims = "";
   decoderNeedsKey = true;
+  lastHelloW = 0;
+  lastHelloH = 0;
+  lastStreamGen = 0;
   stillLock.reset();
   inputTransport.shutdown("Offline");
   if (novncRfb) {
@@ -1897,6 +1908,9 @@ function teardownVideoStream() {
   decoderCodec = "";
   decoderDims = "";
   decoderNeedsKey = true;
+  lastHelloW = 0;
+  lastHelloH = 0;
+  lastStreamGen = 0;
   stillLock.reset();
 }
 
@@ -1992,11 +2006,13 @@ function downgradeH264Decoder(ws) {
   try { ws.send(JSON.stringify({ type: "mode", codec: "jpeg" })); } catch {}
 }
 
-function ensureH264Decoder(avcCodec) {
+function ensureH264Decoder(avcCodec, { forceRecreate = false } = {}) {
   const nextCodec = avcCodec || lastHelloAvcCodec || AVC_BASELINE;
-  const nextDims = `${DESK_W}x${DESK_H}`;
+  const codecW = streamCodecW > 0 ? streamCodecW : DEFAULT_DESK_W;
+  const codecH = streamCodecH > 0 ? streamCodecH : DEFAULT_DESK_H;
+  const nextDims = `${codecW}x${codecH}`;
   if (decoder && decoder.state !== "closed") {
-    if (decoderCodec === nextCodec && decoderDims === nextDims) return;
+    if (!forceRecreate && decoderCodec === nextCodec && decoderDims === nextDims) return;
     try { decoder.close(); } catch {}
     decoder = null;
     decoderCodec = "";
@@ -2005,9 +2021,9 @@ function ensureH264Decoder(avcCodec) {
   decoderNeedsKey = true;
   decoderCodec = nextCodec;
   decoderDims = nextDims;
-  decoder = new VideoDecoder({
+  const createdDecoder = new VideoDecoder({
     output: (frame) => {
-      if (frameFrozen || !stillLock.shouldDrawVideoFrame(frame.timestamp)) {
+      if (decoder !== createdDecoder || frameFrozen || !stillLock.shouldDrawVideoFrame(frame.timestamp)) {
         frame.close();
         return;
       }
@@ -2021,23 +2037,107 @@ function ensureH264Decoder(avcCodec) {
       }
     },
     error: () => {
+      if (decoder !== createdDecoder) return;
       downgradeH264Decoder(streamWs);
     },
   });
+  decoder = createdDecoder;
   try {
-    decoder.configure({
+    createdDecoder.configure({
       codec: nextCodec,
-      codedWidth: DESK_W,
-      codedHeight: DESK_H,
+      codedWidth: codecW,
+      codedHeight: codecH,
       optimizeForLatency: true,
       hardwareAcceleration: "prefer-hardware",
     });
   } catch {
+    if (decoder === createdDecoder) {
+      try { createdDecoder.close(); } catch {}
+      decoder = null;
+      decoderDims = "";
+      downgradeH264Decoder(streamWs);
+    }
+  }
+}
+
+function handleStreamHello(msg, ws) {
+  const prevCodec = activeCodec;
+  const prevQuality = requestedQuality;
+  const prevEffective = lastEffectiveQuality;
+  const prevAvc = lastHelloAvcCodec;
+  const prevHelloW = lastHelloW;
+  const prevHelloH = lastHelloH;
+  const prevStreamGen = lastStreamGen;
+  if (typeof msg.resolutionSwitchable === "boolean") {
+    resolutionSwitchable = msg.resolutionSwitchable;
+    toolDrawerCtrl?.applyResolutionMeta?.({ resolutionSwitchable });
+  }
+  const helloW = Math.round(Number(msg.width));
+  const helloH = Math.round(Number(msg.height));
+  const hasValidHelloDims =
+    Number.isFinite(helloW) && Number.isFinite(helloH) &&
+    helloW >= 64 && helloH >= 64 && helloW <= 7680 && helloH <= 4320;
+  const hasStreamGen = Number.isFinite(Number(msg.streamGen));
+  const nextStreamGen = hasStreamGen ? Number(msg.streamGen) : prevStreamGen;
+  const helloDimsChanged = hasValidHelloDims && (helloW !== prevHelloW || helloH !== prevHelloH);
+  const streamGenChanged = hasStreamGen && nextStreamGen !== prevStreamGen;
+  if (hasValidHelloDims) {
+    streamCodecW = helloW;
+    streamCodecH = helloH;
+    lastHelloW = helloW;
+    lastHelloH = helloH;
+    applyDesktopResolution(helloW, helloH);
+  }
+  if (hasStreamGen) {
+    lastStreamGen = nextStreamGen;
+  }
+  if (helloDimsChanged) {
+    highProfileFailed = false;
+    failedH264Codecs.clear();
+  }
+  activeCodec = msg.codec;
+  if (["sd", "hd", "ultra"].includes(msg.quality)) requestedQuality = msg.quality;
+  lastEffectiveQuality = normalizeQualityParam(msg.effectiveQuality || msg.quality || requestedQuality);
+  if (typeof msg.avcCodec === "string" && msg.avcCodec) lastHelloAvcCodec = msg.avcCodec;
+  const streamReset =
+    helloDimsChanged ||
+    streamGenChanged ||
+    prevCodec !== activeCodec ||
+    prevQuality !== requestedQuality ||
+    prevEffective !== lastEffectiveQuality ||
+    prevAvc !== lastHelloAvcCodec;
+  stillLock.onHello({ stillProtocol: msg.stillProtocol, motionEpoch: msg.motionEpoch, resetLock: streamReset });
+  if (streamReset) {
+    pendingStill = null;
+    decoderNeedsKey = true;
+  }
+  if (msg.codec === "h264") {
+    const codecToUse = lastHelloAvcCodec;
+    if (!isH264CodecUsable(codecToUse)) {
+      decoderCodec = codecToUse;
+      downgradeH264Decoder(ws);
+    } else {
+      ensureH264Decoder(codecToUse, { forceRecreate: streamReset });
+      if (!h264CodecSupport.has(codecToUse)) {
+        const probeW = streamCodecW;
+        const probeH = streamCodecH;
+        void canUseWebCodecsH264(codecToUse, { width: probeW, height: probeH }).then((ok) => {
+          h264CodecSupport.set(codecToUse, ok);
+          if (!ok && streamWs === ws && lastHelloAvcCodec === codecToUse && streamCodecW === probeW && streamCodecH === probeH) {
+            decoderCodec = codecToUse;
+            downgradeH264Decoder(ws);
+          }
+        });
+      }
+    }
+  } else if (decoder) {
     try { decoder.close(); } catch {}
     decoder = null;
+    decoderCodec = "";
     decoderDims = "";
-    downgradeH264Decoder(streamWs);
   }
+  updateHud();
+  report("transport", { codec: activeCodec, quality: requestedQuality, avcCodec: lastHelloAvcCodec, width: DESK_W, height: DESK_H });
 }
 
 async function startNoVnc() {
@@ -2135,51 +2235,7 @@ async function startStream(mode = requestedMode) {
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === "hello") {
-          const prevCodec = activeCodec;
-          const prevEffective = lastEffectiveQuality;
-          const prevAvc = lastHelloAvcCodec;
-          if (typeof msg.resolutionSwitchable === "boolean") {
-            resolutionSwitchable = msg.resolutionSwitchable;
-            toolDrawerCtrl?.applyResolutionMeta?.({ resolutionSwitchable });
-          }
-          const dimsChanged =
-            msg.width !== undefined && msg.height !== undefined
-              ? applyDesktopResolution(msg.width, msg.height)
-              : false;
-          if (dimsChanged) {
-            highProfileFailed = false;
-            failedH264Codecs.clear();
-          }
-          activeCodec = msg.codec;
-          if (["sd", "hd", "ultra"].includes(msg.quality)) requestedQuality = msg.quality;
-          lastEffectiveQuality = normalizeQualityParam(msg.effectiveQuality || msg.quality || requestedQuality);
-          if (typeof msg.avcCodec === "string" && msg.avcCodec) lastHelloAvcCodec = msg.avcCodec;
-          const streamReset =
-            dimsChanged || prevCodec !== activeCodec || prevEffective !== lastEffectiveQuality || prevAvc !== lastHelloAvcCodec;
-          stillLock.onHello({ stillProtocol: msg.stillProtocol, motionEpoch: msg.motionEpoch, resetLock: streamReset });
-          if (streamReset) pendingStill = null;
-          if (msg.codec === "h264") {
-            const codecToUse = lastHelloAvcCodec;
-            if (!isH264CodecUsable(codecToUse)) {
-              decoderCodec = codecToUse;
-              downgradeH264Decoder(ws);
-            } else {
-              ensureH264Decoder(codecToUse);
-              if (!h264CodecSupport.has(codecToUse)) {
-                const probeW = DESK_W;
-                const probeH = DESK_H;
-                void canUseWebCodecsH264(codecToUse, { width: probeW, height: probeH }).then((ok) => {
-                  h264CodecSupport.set(codecToUse, ok);
-                  if (!ok && streamWs === ws && lastHelloAvcCodec === codecToUse && DESK_W === probeW && DESK_H === probeH) {
-                    decoderCodec = codecToUse;
-                    downgradeH264Decoder(ws);
-                  }
-                });
-              }
-            }
-          }
-          updateHud();
-          report("transport", { codec: activeCodec, quality: requestedQuality, avcCodec: lastHelloAvcCodec, width: DESK_W, height: DESK_H });
+          handleStreamHello(msg, ws);
         } else if (msg.type === "motion") {
           if (stillLock.onMotion(msg.epoch)) {
             pendingStill = null;
@@ -3460,8 +3516,7 @@ toolsBtn.addEventListener("click", () => {
 
 resBadgeEl?.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
-  toolDrawerCtrl.setOpen(true);
-  toolDrawerCtrl.setTab("settings");
+  toolDrawerCtrl.setOpen(true, { tab: "settings" });
 });
 
 // Initial bootstrap

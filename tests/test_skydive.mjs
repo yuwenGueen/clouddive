@@ -1461,10 +1461,19 @@ try {
     assert.equal(avcCodecForQuality("hd", 2560, 1440, 45), "avc1.640033");
     // 3840x2160 = 240x135 = 32,400 MBs -> 5.1 @ 20fps
     assert.equal(avcCodecForQuality("hd", 3840, 2160, 20), "avc1.640033");
-    const args1920 = buildH264Args(":99", 1920, 1200, "hd");
+    const args1920 = buildH264Args(":99", 1920, 1200, "hd", 20, { cpuCount: 4 });
     assert.equal(args1920[args1920.indexOf("-video_size") + 1], "1920x1200");
     assert.equal(args1920[args1920.indexOf("-level") + 1], "5.0");
-    assert.equal(resolveH264EncodingSpec("hd", 1920, 1200).bitrate, "9000k");
+    assert.equal(args1920[args1920.indexOf("-preset") + 1], "ultrafast");
+    assert.equal(args1920[args1920.indexOf("-threads") + 1], "2");
+    const spec1920 = resolveH264EncodingSpec("hd", 1920, 1200, 20, { cpuCount: 4 });
+    assert.equal(spec1920.bitrate, "5400k");
+    assert.equal(spec1920.maxrate, "7100k");
+    assert.equal(spec1920.bufsize, "3600k");
+    assert.equal(spec1920.preset, "ultrafast");
+    assert.equal(resolveH264EncodingSpec("hd", 1920, 1080, 20, { cpuCount: 4 }).bitrate, "5100k");
+    assert.equal(resolveH264EncodingSpec("hd", 2560, 1440, 20, { cpuCount: 4 }).maxrate, "9000k");
+    assert.equal(resolveH264EncodingSpec("ultra", 3840, 2160, 20, { cpuCount: 4 }).maxrate, "12000k");
     assert.equal(maxStillPngBytesFor(1280, 800), MAX_STILL_PNG_BYTES);
     assert.ok(maxStillPngBytesFor(1920, 1200) > MAX_STILL_PNG_BYTES);
     assert.equal(maxStillPngBytesFor(3840, 2160), 5 * 1024 * 1024);
@@ -1544,8 +1553,10 @@ try {
       assert.equal(h0.resolutionSwitchable, false);
       assert.deepEqual(h0.availableResolutions, [...PRESET_RESOLUTIONS]);
       assert.equal(h0.avcCodec, "avc1.640028");
+      assert.ok(Number.isInteger(h0.streamGen) && h0.streamGen >= 1);
       assert.equal(rHub.setResolution(1920, 1200), true);
       const h1 = await waitHello((m) => m.width === 1920);
+      assert.ok(h1.streamGen > h0.streamGen);
       assert.equal(h1.height, 1200);
       assert.equal(h1.resolution, "1920x1200");
       assert.equal(h1.avcCodec, "avc1.640032");
