@@ -168,6 +168,7 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/shell-runner.mjs \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
     && node --check /opt/clouddive/runtime/desktop-env.mjs \
+    && node --check /opt/clouddive/runtime/viewer-tools.mjs \
     && node --check /opt/clouddive/runtime/resolution.mjs \
     && test -x /usr/local/bin/clouddive-boot \
     && bash -n /usr/local/bin/clouddive-chrome \

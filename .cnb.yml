@@ -39,6 +39,7 @@ main:
               done
               test -x /usr/local/bin/clouddive-boot
               test -x /usr/local/bin/clouddive-chrome
+              test -f /opt/clouddive/runtime/viewer-tools.mjs
               test -x /opt/clouddive/runtime/automation/daemon.py
               test -f /opt/clouddive/runtime/viewer/index.html
               test -f /opt/clouddive/runtime/viewer/viewer-math.mjs

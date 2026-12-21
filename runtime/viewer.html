@@ -398,6 +398,178 @@
   #voiceDebug button { cursor: pointer; padding: 3px 7px; font-size: inherit; color: inherit; border: 1px solid #475569; background: #1e293b; border-radius: 6px; }
   #voiceDebugNote:not(:empty) { flex-basis: 100%; color: #fcd34d; }
   #micHint:empty, #voiceTask:empty { display: none; }
+
+  /* Collapsible right-side frosted glass Web Tool Drawer (default closed) */
+  #toolDrawer {
+    position: fixed;
+    top: calc(54px + var(--cd-sat));
+    right: calc(10px + var(--cd-sar));
+    bottom: calc(14px + var(--cd-sab));
+    width: min(410px, calc(100vw - 20px - var(--cd-sal) - var(--cd-sar)));
+    z-index: 31;
+    display: flex; flex-direction: column;
+    border-radius: 16px; overflow: hidden;
+    background: rgba(11, 17, 29, 0.92); color: #f1f5f9;
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    box-shadow: 0 20px 52px rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    transform: translateX(calc(100% + 28px));
+    opacity: 0; pointer-events: none; visibility: hidden;
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease, visibility 0s linear 180ms;
+    user-select: text; -webkit-user-select: text; touch-action: auto; outline: none;
+    font-size: 12.5px;
+  }
+  #toolDrawer.open {
+    transform: translateX(0); opacity: 1; pointer-events: auto; visibility: visible;
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease, visibility 0s;
+  }
+  #drawerHeader {
+    display: flex; align-items: center; gap: 6px;
+    padding: 9px 10px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    background: rgba(15, 23, 42, 0.72);
+    flex-shrink: 0;
+  }
+  #drawerTabs { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
+  #drawerTabs button {
+    flex: 1; border: 1px solid transparent; border-radius: 9px; padding: 6px 8px;
+    background: transparent; color: #94a3b8; font-size: 12px; font-weight: 600; cursor: pointer;
+    white-space: nowrap; transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  #drawerTabs button:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.06); }
+  #drawerTabs button.active {
+    background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.45);
+  }
+  #drawerCloseBtn {
+    border: none; border-radius: 8px; width: 28px; height: 28px; cursor: pointer;
+    background: rgba(255, 255, 255, 0.08); color: #cbd5e1; font-size: 13px; flex-shrink: 0;
+  }
+  #drawerCloseBtn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+  .drawer-pane {
+    display: none; flex: 1; min-height: 0; flex-direction: column; gap: 9px;
+    padding: 10px 12px; overflow: hidden;
+  }
+  .drawer-pane.active { display: flex; }
+  .drawer-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .drawer-btn {
+    border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 8px; padding: 5px 9px;
+    background: rgba(30, 41, 59, 0.88); color: #e2e8f0; font-size: 12px; font-weight: 550;
+    cursor: pointer; white-space: nowrap; text-decoration: none;
+  }
+  .drawer-btn:hover { background: rgba(51, 65, 85, 0.92); color: #fff; }
+  .drawer-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+  .drawer-btn.primary:hover { background: #1d4ed8; }
+  .drawer-btn:disabled { opacity: 0.5; cursor: wait; }
+  #drawerBreadcrumb {
+    display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
+    padding: 5px 8px; border-radius: 9px; background: rgba(255, 255, 255, 0.05);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #cbd5e1;
+    word-break: break-all;
+  }
+  #drawerBreadcrumb button {
+    border: none; background: transparent; color: #7dd3fc; cursor: pointer;
+    padding: 1px 4px; border-radius: 5px; font: inherit;
+  }
+  #drawerBreadcrumb button:hover { background: rgba(56, 189, 248, 0.16); }
+  #drawerDropZone {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 10px; border-radius: 10px;
+    border: 1.5px dashed rgba(148, 163, 184, 0.35);
+    background: rgba(15, 23, 42, 0.65); color: #cbd5e1; font-size: 12px;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+  #drawerDropZone.drag-over {
+    border-color: #38bdf8; background: rgba(56, 189, 248, 0.14); color: #f8fafc;
+  }
+  #drawerUploadStatus { font-size: 11.5px; color: #94a3b8; min-height: 0; }
+  #drawerUploadStatus:empty { display: none; }
+  #drawerFileList {
+    flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+    padding-right: 2px;
+  }
+  .drawer-file-item {
+    display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 9px;
+    background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  .drawer-file-item:hover { background: rgba(255, 255, 255, 0.08); }
+  .drawer-file-main {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
+    border: none; background: transparent; color: inherit; text-align: left; padding: 0;
+  }
+  .drawer-file-main.dir { cursor: pointer; }
+  .drawer-file-name {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; color: #f1f5f9;
+  }
+  .drawer-file-meta { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+  .drawer-empty { color: #94a3b8; font-size: 12px; text-align: center; padding: 20px 8px; }
+  .drawer-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .drawer-chip {
+    border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 999px; padding: 3px 9px;
+    background: rgba(30, 41, 59, 0.8); color: #cbd5e1; font-size: 11.5px; cursor: pointer;
+  }
+  .drawer-chip:hover { border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc; }
+  #drawerTermForm { display: flex; gap: 6px; }
+  #drawerCmdInput {
+    flex: 1; min-width: 0; border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 9px;
+    background: rgba(15, 23, 42, 0.94); color: #f8fafc; padding: 7px 9px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; outline: none;
+  }
+  #drawerCmdInput:focus { border-color: #38bdf8; }
+  #drawerTermMeta {
+    display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: #94a3b8;
+  }
+  #drawerTermExit {
+    padding: 2px 7px; border-radius: 999px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: rgba(255, 255, 255, 0.08); color: #cbd5e1;
+  }
+  #drawerTermExit.ok { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; }
+  #drawerTermExit.err { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+  #drawerTermOut {
+    flex: 1; min-height: 0; margin: 0; padding: 9px 10px; border-radius: 10px;
+    background: rgba(2, 6, 23, 0.88); border: 1px solid rgba(148, 163, 184, 0.16);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.5;
+    color: #e2e8f0; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  }
+  .term-cmd { color: #7dd3fc; font-weight: 600; }
+  .term-err { color: #fca5a5; }
+  .drawer-card {
+    padding: 10px 11px; border-radius: 11px;
+    background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.18);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .drawer-card-title { font-size: 12px; font-weight: 650; color: #cbd5e1; display: flex; align-items: center; justify-content: space-between; }
+  .drawer-toggle-row {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; cursor: pointer;
+  }
+  .drawer-toggle-row input { width: 16px; height: 16px; margin-top: 2px; accent-color: #38bdf8; flex-shrink: 0; cursor: pointer; }
+  .drawer-hint { font-size: 11px; line-height: 1.45; color: #94a3b8; }
+  #drawerSettingsScroll {
+    flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 2px;
+  }
+  #drawerStateGrid {
+    display: grid; grid-template-columns: auto 1fr; gap: 6px 10px; align-items: baseline; font-size: 12px;
+  }
+  #drawerStateGrid .k { color: #94a3b8; white-space: nowrap; }
+  #drawerStateGrid .v {
+    color: #f1f5f9; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+    word-break: break-all; text-align: right;
+  }
+  .drawer-health-pills { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+  .drawer-pill {
+    padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: rgba(148, 163, 184, 0.16); color: #cbd5e1;
+  }
+  .drawer-pill.ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+  .drawer-pill.warn { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
+  @media (max-width: 768px) {
+    #toolDrawer {
+      left: calc(8px + var(--cd-sal));
+      right: calc(8px + var(--cd-sar));
+      top: calc(52px + var(--cd-sat));
+      bottom: calc(8px + var(--cd-sab));
+      width: auto;
+    }
+  }
 </style>
 </head>
 <body>
@@ -493,6 +665,78 @@
     </form>
   </div>
 </div>
+<aside id="toolDrawer" role="complementary" aria-label="CloudDive 工具抽屉" aria-hidden="true" tabindex="-1">
+  <div id="drawerHeader">
+    <div id="drawerTabs" role="tablist">
+      <button type="button" role="tab" data-tab="files" class="active" aria-selected="true">文件</button>
+      <button type="button" role="tab" data-tab="terminal" aria-selected="false">终端</button>
+      <button type="button" role="tab" data-tab="settings" aria-selected="false">设置 / 状态</button>
+    </div>
+    <button id="drawerCloseBtn" type="button" title="关闭工具抽屉 (Esc)" aria-label="关闭工具抽屉">✕</button>
+  </div>
+  <section id="drawerPaneFiles" class="drawer-pane active" role="tabpanel" data-pane="files">
+    <div class="drawer-row">
+      <button id="drawerJumpDownloads" type="button" class="drawer-btn">downloads</button>
+      <button id="drawerJumpRoot" type="button" class="drawer-btn">/workspace</button>
+      <button id="drawerFilesRefresh" type="button" class="drawer-btn" style="margin-left:auto">刷新</button>
+    </div>
+    <div id="drawerBreadcrumb"></div>
+    <div id="drawerDropZone">
+      <span>拖拽文件到此上传（默认限 100 MiB）</span>
+      <button id="drawerUploadBtn" type="button" class="drawer-btn primary">选择文件</button>
+      <input id="drawerFileInput" type="file" multiple hidden>
+    </div>
+    <div id="drawerUploadStatus" role="status"></div>
+    <div id="drawerFileList"></div>
+  </section>
+  <section id="drawerPaneTerminal" class="drawer-pane" role="tabpanel" data-pane="terminal">
+    <div class="drawer-chips">
+      <button type="button" class="drawer-chip" data-cmd="ls -la">ls -la</button>
+      <button type="button" class="drawer-chip" data-cmd="df -h /workspace && free -h">磁盘 / 内存</button>
+      <button type="button" class="drawer-chip" data-cmd="ps aux | head -n 15">进程</button>
+      <button type="button" class="drawer-chip" data-cmd="pwd && uname -a">系统信息</button>
+    </div>
+    <form id="drawerTermForm">
+      <input id="drawerCmdInput" type="text" placeholder="输入 Shell 命令（脱敏环境执行）…" autocomplete="off" spellcheck="false">
+      <button id="drawerCmdRunBtn" type="submit" class="drawer-btn primary">运行</button>
+    </form>
+    <div id="drawerTermMeta">
+      <span id="drawerTermExit">就绪</span>
+      <span id="drawerTermDuration"></span>
+      <button id="drawerTermCopyBtn" type="button" class="drawer-btn" style="margin-left:auto">复制</button>
+      <button id="drawerTermClearBtn" type="button" class="drawer-btn">清空</button>
+    </div>
+    <pre id="drawerTermOut">输入命令并回车执行（子进程已通过 env-policy 剥离全部敏感凭证）。</pre>
+  </section>
+  <section id="drawerPaneSettings" class="drawer-pane" role="tabpanel" data-pane="settings">
+    <div id="drawerSettingsScroll">
+      <div class="drawer-card">
+        <div class="drawer-card-title"><span>Skydive 标注显隐</span></div>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>显示自动标注（本浏览器）</strong><br>
+            <span class="drawer-hint">联动 ?overlay=0|1 与 localStorage；关闭时隐藏普通自动提示/光标，人工接管（handoff）警告条始终保留显示。</span>
+          </span>
+          <input id="drawerOverlayLocalToggle" type="checkbox" checked>
+        </label>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>服务端自动标注推送</strong><br>
+            <span class="drawer-hint">实时切换容器 autoOverlay 开关（不影响显式 /overlay 与 handoff 警告条）。</span>
+          </span>
+          <input id="drawerAutoOverlayServerToggle" type="checkbox" checked>
+        </label>
+      </div>
+      <div class="drawer-card">
+        <div class="drawer-card-title">
+          <span>容器环境与运行状态</span>
+          <button id="drawerStateRefreshBtn" type="button" class="drawer-btn">刷新状态</button>
+        </div>
+        <div id="drawerStateGrid"></div>
+      </div>
+    </div>
+  </section>
+</aside>
 <div id="hud">
   <span id="dot"></span>
   <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
@@ -510,6 +754,7 @@
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
     <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
     <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
+    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（文件 / 终端 / 设置）">工具</button>
   </div>
 </div>
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
@@ -591,6 +836,31 @@ const directBtn = document.getElementById("directBtn");
 const modeBtn = document.getElementById("modeBtn");
 const zoomBtn = document.getElementById("zoomBtn");
 const kbBtn = document.getElementById("kbBtn");
+const toolsBtn = document.getElementById("toolsBtn");
+const toolDrawer = document.getElementById("toolDrawer");
+const drawerCloseBtn = document.getElementById("drawerCloseBtn");
+const drawerTabs = document.getElementById("drawerTabs");
+const drawerJumpDownloads = document.getElementById("drawerJumpDownloads");
+const drawerJumpRoot = document.getElementById("drawerJumpRoot");
+const drawerFilesRefresh = document.getElementById("drawerFilesRefresh");
+const drawerBreadcrumb = document.getElementById("drawerBreadcrumb");
+const drawerDropZone = document.getElementById("drawerDropZone");
+const drawerUploadBtn = document.getElementById("drawerUploadBtn");
+const drawerFileInput = document.getElementById("drawerFileInput");
+const drawerUploadStatus = document.getElementById("drawerUploadStatus");
+const drawerFileList = document.getElementById("drawerFileList");
+const drawerTermForm = document.getElementById("drawerTermForm");
+const drawerCmdInput = document.getElementById("drawerCmdInput");
+const drawerCmdRunBtn = document.getElementById("drawerCmdRunBtn");
+const drawerTermExit = document.getElementById("drawerTermExit");
+const drawerTermDuration = document.getElementById("drawerTermDuration");
+const drawerTermCopyBtn = document.getElementById("drawerTermCopyBtn");
+const drawerTermClearBtn = document.getElementById("drawerTermClearBtn");
+const drawerTermOut = document.getElementById("drawerTermOut");
+const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
+const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
+const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
+const drawerStateGrid = document.getElementById("drawerStateGrid");
 const mobileInput = document.getElementById("mobileInput");
 const toastEl = document.getElementById("toast");
 const reconnectBanner = document.getElementById("reconnectBanner");
@@ -707,6 +977,37 @@ function autoCollapseHudIfMobile() {
 }
 
 // Mobile UI & viewport state
+const OVERLAY_STORAGE_KEY = "clouddive_viewer_overlay_visible";
+function parseOverlayVisibilityParam(raw) {
+  if (raw === null || raw === undefined) return null;
+  const norm = String(raw).trim().toLowerCase();
+  if (["0", "false", "off", "none"].includes(norm)) return false;
+  if (["1", "true", "on"].includes(norm)) return true;
+  return null;
+}
+function loadInitialViewerOverlayVisible() {
+  const fromUrl = parseOverlayVisibilityParam(params.get("overlay"));
+  if (fromUrl !== null) return fromUrl;
+  try {
+    const saved = window.localStorage?.getItem(OVERLAY_STORAGE_KEY);
+    if (saved === "0" || saved === "false") return false;
+    if (saved === "1" || saved === "true") return true;
+  } catch {}
+  return true;
+}
+let viewerOverlayVisible = loadInitialViewerOverlayVisible();
+let serverAutoOverlay = true;
+let lastOverlayItems = [];
+let lastGatewayState = null;
+let toolDrawerOpen = false;
+let activeDrawerTab = "files";
+let drawerWorkspaceRoot = "/workspace";
+let drawerCurrentDir = "";
+let drawerFilesLoadedOnce = false;
+let drawerFocusBeforeOpen = null;
+const drawerCmdHistory = [];
+let drawerCmdHistIdx = -1;
+
 let hudCollapsed = isCompactViewport();
 let landscapeFill = params.get("landscape") === "1";
 let mobileBarOpen = false;
@@ -860,6 +1161,7 @@ function stopConnectionsForInactive({ keepEventSource = false } = {}) {
   }
   connected = false;
   reconnectBanner.style.display = "none";
+  if (toolDrawerOpen) setToolDrawerOpen(false);
   void stopBuiltInVoice();
 }
 
@@ -1233,6 +1535,7 @@ function updateHud() {
   modeBtn.disabled = controlsDisabled;
   qualityBtn.disabled = controlsDisabled;
   kbBtn.disabled = controlsDisabled;
+  toolsBtn.disabled = controlsDisabled;
   voiceBtn.disabled = controlsDisabled;
   barVoiceBtn.disabled = controlsDisabled;
   voiceProviderSelect.disabled = controlsDisabled;
@@ -1275,6 +1578,7 @@ function updateHud() {
   barZoomBtn.classList.toggle("on", zoom > 1.05);
 
   kbBtn.className = mobileBarOpen ? "feature-on" : "secondary";
+  toolsBtn.className = toolDrawerOpen ? "feature-on" : "secondary";
 
   if (lifecyclePhase === "shutting_down") {
     dot.className = "offline";
@@ -1345,9 +1649,16 @@ let lastCursorClickKey = "";
 let cursorEl = null;
 const calloutEls = new Map();
 
+function isProtectedOverlayItem(item) {
+  return Boolean(item && (item.id === "handoff-callout" || (item.type === "callout" && item.tone === "warning")));
+}
+
 function renderOverlays(items) {
   syncOverlayRect();
-  const list = Array.isArray(items) ? items : [];
+  lastOverlayItems = Array.isArray(items) ? items : [];
+  const list = viewerOverlayVisible
+    ? lastOverlayItems
+    : lastOverlayItems.filter((item) => isProtectedOverlayItem(item));
   overlayShapes.innerHTML = "";
   const activeCalloutIds = new Set();
 
@@ -1964,6 +2275,15 @@ function connectEvents() {
       applyLifecycle(d);
     } catch {}
   });
+  es.addEventListener("preferences", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (typeof d.autoOverlay === "boolean") {
+        serverAutoOverlay = d.autoOverlay;
+        syncDrawerSettingsUi();
+      }
+    } catch {}
+  });
 }
 connectEvents();
 
@@ -2481,6 +2801,13 @@ const DESKTOP_KEY_TABLE = Object.freeze({
 
 window.addEventListener("keydown", (evt) => {
   if (lifecyclePhase !== "running") return;
+  if (toolDrawerOpen && (toolDrawer.contains(evt.target) || toolDrawer.contains(document.activeElement))) {
+    if (evt.key === "Escape" && !evt.isComposing) {
+      evt.preventDefault();
+      setToolDrawerOpen(false);
+    }
+    return;
+  }
   if (document.activeElement === imeField || document.activeElement === voiceTextInput) return;
   if (evt.key === "Escape") {
     const now = performance.now();
@@ -2682,6 +3009,9 @@ async function handleHostCommand(message) {
   if (message.type === "set_direct_takeover") {
     directTakeover = Boolean(message.value);
     updateHud();
+  }
+  if (message.type === "set_overlay_visible") {
+    setViewerOverlayVisible(Boolean(message.value), { persist: message.persist !== false, silent: true });
   }
   if (message.type === "capture_frame") {
     const maxW = Math.max(320, Math.min(DESK_W, Number(message.maxWidth) || 640));
@@ -2992,6 +3322,507 @@ voiceTextForm.addEventListener("submit", (e) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Collapsible Lightweight Web Tool Drawer (Files / Terminal / Settings & Status)
+// ---------------------------------------------------------------------------
+function formatBytesHuman(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatShortTime(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (x) => String(x).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return "";
+  }
+}
+
+function formatDurationMs(ms) {
+  const n = Number(ms) || 0;
+  if (n < 1000) return `${Math.round(n)}ms`;
+  return `${(n / 1000).toFixed(2)}s`;
+}
+
+function setViewerOverlayVisible(visible, { persist = true, silent = false } = {}) {
+  viewerOverlayVisible = Boolean(visible);
+  if (persist) {
+    try { window.localStorage?.setItem(OVERLAY_STORAGE_KEY, viewerOverlayVisible ? "1" : "0"); } catch {}
+  }
+  syncDrawerSettingsUi();
+  renderOverlays(lastOverlayItems);
+  if (!silent) {
+    showToast(viewerOverlayVisible ? "已显示 Skydive 自动标注" : "已隐藏普通自动标注（handoff 警告条保留）", 2000);
+  }
+}
+
+function syncDrawerSettingsUi() {
+  if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = viewerOverlayVisible;
+  if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+}
+
+function renderDrawerStateGrid(state) {
+  if (!drawerStateGrid) return;
+  const s = state || lastGatewayState;
+  drawerStateGrid.textContent = "";
+  if (!s) {
+    const empty = document.createElement("div");
+    empty.className = "drawer-empty";
+    empty.textContent = "加载状态中…";
+    drawerStateGrid.appendChild(empty);
+    return;
+  }
+  const addRow = (label, valueOrNode) => {
+    const k = document.createElement("div");
+    k.className = "k";
+    k.textContent = label;
+    const v = document.createElement("div");
+    v.className = "v";
+    if (valueOrNode instanceof Node) v.appendChild(valueOrNode);
+    else v.textContent = String(valueOrNode ?? "-");
+    drawerStateGrid.appendChild(k);
+    drawerStateGrid.appendChild(v);
+  };
+
+  addRow("运行模式", s.ephemeral ? "临时模式 (Ephemeral)" : "持久化模式 (Persistent)");
+  addRow("分辨率", `${s.width || DESK_W}×${s.height || DESK_H}`);
+  addRow("Dock 任务栏", s.hideDock ? "自动隐藏 (autohide=1)" : "常驻显示 (autohide=0)");
+  addRow("时区 (TZ)", s.timezone || "默认 (UTC)");
+  addRow("语言 (LANG)", s.lang || "C.UTF-8");
+  addRow("浏览器代理", s.proxyConfigured ? (s.proxyRedacted || "已配置（已脱敏）") : "未配置");
+  const idleMin = Number(s.idleTimeoutMs) > 0 ? `${Math.round(s.idleTimeoutMs / 60000)} 分钟` : "已关闭";
+  const idleCur = Number.isFinite(Number(s.idleMs)) ? `（已闲置 ${Math.round(s.idleMs / 1000)}s）` : "";
+  addRow("闲置关机", `${idleMin}${Number(s.idleTimeoutMs) > 0 ? idleCur : ""}`);
+
+  const h = s.health || {};
+  const pills = document.createElement("div");
+  pills.className = "drawer-health-pills";
+  for (const [lbl, ok] of [
+    ["Ready", Boolean(h.ready)],
+    ["Chrome", Boolean(h.chrome)],
+    ["Viewer", Boolean(h.viewer)],
+    ["Daemon", Boolean(h.runtime)],
+  ]) {
+    const sp = document.createElement("span");
+    sp.className = `drawer-pill ${ok ? "ok" : "warn"}`;
+    sp.textContent = ok ? `${lbl}: OK` : `${lbl}: --`;
+    pills.appendChild(sp);
+  }
+  addRow("服务健康", pills);
+}
+
+async function refreshDrawerState() {
+  const probe = await probeGatewayState();
+  if (probe?.reachable && probe.data) {
+    applyGatewayStateMeta(probe.data);
+  }
+}
+
+function applyGatewayStateMeta(data) {
+  if (!data || typeof data !== "object") return;
+  lastGatewayState = data;
+  if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
+  if (typeof data.workspaceDir === "string" && data.workspaceDir) {
+    drawerWorkspaceRoot = data.workspaceDir;
+    if (drawerJumpRoot) drawerJumpRoot.textContent = drawerWorkspaceRoot;
+  }
+  syncDrawerSettingsUi();
+  renderDrawerStateGrid(data);
+}
+
+function renderDrawerBreadcrumb(listing) {
+  drawerBreadcrumb.textContent = "";
+  const rootBtn = document.createElement("button");
+  rootBtn.type = "button";
+  rootBtn.textContent = listing.root || drawerWorkspaceRoot;
+  rootBtn.addEventListener("click", () => void loadDrawerFiles(""));
+  drawerBreadcrumb.appendChild(rootBtn);
+  const rel = listing.relDir || "";
+  if (!rel) return;
+  const parts = rel.split("/").filter(Boolean);
+  let acc = "";
+  for (const seg of parts) {
+    const sep = document.createElement("span");
+    sep.textContent = "/";
+    drawerBreadcrumb.appendChild(sep);
+    acc = acc ? `${acc}/${seg}` : seg;
+    const targetRel = acc;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = seg;
+    btn.addEventListener("click", () => void loadDrawerFiles(targetRel));
+    drawerBreadcrumb.appendChild(btn);
+  }
+}
+
+function renderDrawerFileList(listing) {
+  drawerFileList.textContent = "";
+  const entries = Array.isArray(listing.entries) ? listing.entries : [];
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "drawer-empty";
+    empty.textContent = "当前目录为空，可拖拽或点击上方按钮上传文件。";
+    drawerFileList.appendChild(empty);
+    return;
+  }
+  for (const item of entries) {
+    const row = document.createElement("div");
+    row.className = "drawer-file-item";
+    const main = document.createElement(item.type === "dir" ? "button" : "div");
+    if (item.type === "dir") main.type = "button";
+    main.className = `drawer-file-main${item.type === "dir" ? " dir" : ""}`;
+    const nameEl = document.createElement("div");
+    nameEl.className = "drawer-file-name";
+    nameEl.textContent = `${item.type === "dir" ? "📁 " : "📄 "}${item.name}`;
+    nameEl.title = item.name;
+    const metaEl = document.createElement("div");
+    metaEl.className = "drawer-file-meta";
+    metaEl.textContent = item.type === "dir"
+      ? `目录 · ${formatShortTime(item.mtime)}`
+      : `${formatBytesHuman(item.size)} · ${formatShortTime(item.mtime)}`;
+    main.appendChild(nameEl);
+    main.appendChild(metaEl);
+    if (item.type === "dir") {
+      main.addEventListener("click", () => void loadDrawerFiles(item.relPath));
+    }
+    row.appendChild(main);
+
+    if (item.type === "file") {
+      const dlLink = document.createElement("a");
+      dlLink.className = "drawer-btn";
+      dlLink.textContent = "下载";
+      dlLink.href = withTicket(`./files/download?path=${encodeURIComponent(item.relPath)}`);
+      dlLink.download = item.name;
+      row.appendChild(dlLink);
+    }
+    drawerFileList.appendChild(row);
+  }
+}
+
+async function loadDrawerFiles(dirRel = drawerCurrentDir, { fallbackToRoot = false } = {}) {
+  drawerFilesRefresh.disabled = true;
+  try {
+    const qs = dirRel ? `?dir=${encodeURIComponent(dirRel)}` : "";
+    const res = await fetch(withTicket(`./files${qs}`), { cache: "no-store" });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok || data.ok === false) {
+      if (fallbackToRoot && dirRel) {
+        await loadDrawerFiles("", { fallbackToRoot: false });
+        return;
+      }
+      drawerFileList.textContent = "";
+      const errDiv = document.createElement("div");
+      errDiv.className = "drawer-empty";
+      errDiv.textContent = `加载失败：${data.error || `HTTP ${res.status}`}`;
+      drawerFileList.appendChild(errDiv);
+      return;
+    }
+    drawerFilesLoadedOnce = true;
+    drawerCurrentDir = data.relDir || "";
+    if (data.root) drawerWorkspaceRoot = data.root;
+    renderDrawerBreadcrumb(data);
+    renderDrawerFileList(data);
+  } catch (err) {
+    drawerFileList.textContent = "";
+    const errDiv = document.createElement("div");
+    errDiv.className = "drawer-empty";
+    errDiv.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
+    drawerFileList.appendChild(errDiv);
+  } finally {
+    drawerFilesRefresh.disabled = false;
+  }
+}
+
+async function uploadDrawerFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (files.length === 0) return;
+  drawerUploadBtn.disabled = true;
+  const targetDir = drawerCurrentDir || "downloads";
+  let okCount = 0;
+  let lastErr = "";
+  for (let i = 0; i < files.length; i += 1) {
+    const f = files[i];
+    drawerUploadStatus.textContent = `正在上传 (${i + 1}/${files.length}): ${f.name} (${formatBytesHuman(f.size)})…`;
+    try {
+      const qs = new URLSearchParams({ dir: targetDir, name: f.name });
+      const res = await fetch(withTicket(`./files/upload?${qs.toString()}`), {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: f,
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        lastErr = `${f.name}: ${data.error || `HTTP ${res.status}`}`;
+      } else {
+        okCount += 1;
+      }
+    } catch (err) {
+      lastErr = `${f.name}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  drawerUploadBtn.disabled = false;
+  drawerUploadStatus.textContent = lastErr
+    ? `上传完成 ${okCount}/${files.length}（失败：${lastErr}）`
+    : `已上传 ${okCount} 个文件到 ${targetDir}`;
+  await loadDrawerFiles(targetDir, { fallbackToRoot: true });
+}
+
+async function runDrawerCommand(rawCmd) {
+  const cmd = String(rawCmd || "").trim();
+  if (!cmd) return;
+  if (drawerCmdHistory[drawerCmdHistory.length - 1] !== cmd) {
+    drawerCmdHistory.push(cmd);
+    if (drawerCmdHistory.length > 40) drawerCmdHistory.shift();
+  }
+  drawerCmdHistIdx = drawerCmdHistory.length;
+  drawerCmdRunBtn.disabled = true;
+  drawerTermExit.className = "";
+  drawerTermExit.textContent = "运行中…";
+  drawerTermDuration.textContent = "";
+  drawerTermOut.textContent = "";
+  const hdr = document.createElement("span");
+  hdr.className = "term-cmd";
+  hdr.textContent = `$ ${cmd}\n`;
+  drawerTermOut.appendChild(hdr);
+
+  try {
+    const res = await fetch(withTicket("./exec"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ command: cmd, timeoutMs: 30_000 }),
+    });
+    const data = await res.json().catch(() => ({ ok: false, exitCode: 1, stderr: `HTTP ${res.status}` }));
+    const exitCode = Number.isFinite(Number(data.exitCode)) ? Number(data.exitCode) : (res.ok ? 0 : 1);
+    drawerTermExit.textContent = `exit ${exitCode}`;
+    drawerTermExit.className = exitCode === 0 && !data.timedOut ? "ok" : "err";
+    drawerTermDuration.textContent = Number.isFinite(Number(data.durationMs)) ? formatDurationMs(data.durationMs) : "";
+    if (data.stdout) {
+      drawerTermOut.appendChild(document.createTextNode(data.stdout));
+    }
+    if (data.stderr) {
+      const errSpan = document.createElement("span");
+      errSpan.className = "term-err";
+      errSpan.textContent = (data.stdout && !data.stdout.endsWith("\n") ? "\n" : "") + data.stderr;
+      drawerTermOut.appendChild(errSpan);
+    }
+    if (!data.stdout && !data.stderr && data.error) {
+      const errSpan = document.createElement("span");
+      errSpan.className = "term-err";
+      errSpan.textContent = String(data.error);
+      drawerTermOut.appendChild(errSpan);
+    }
+    drawerTermOut.scrollTop = drawerTermOut.scrollHeight;
+  } catch (err) {
+    drawerTermExit.textContent = "error";
+    drawerTermExit.className = "err";
+    const errSpan = document.createElement("span");
+    errSpan.className = "term-err";
+    errSpan.textContent = err instanceof Error ? err.message : String(err);
+    drawerTermOut.appendChild(errSpan);
+  } finally {
+    drawerCmdRunBtn.disabled = false;
+  }
+}
+
+function setDrawerTab(tabName) {
+  if (!["files", "terminal", "settings"].includes(tabName)) return;
+  activeDrawerTab = tabName;
+  for (const btn of drawerTabs.querySelectorAll("button[data-tab]")) {
+    const active = btn.dataset.tab === tabName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  for (const pane of toolDrawer.querySelectorAll(".drawer-pane")) {
+    pane.classList.toggle("active", pane.dataset.pane === tabName);
+  }
+  if (tabName === "files") {
+    void loadDrawerFiles(drawerFilesLoadedOnce ? drawerCurrentDir : "downloads", { fallbackToRoot: true });
+  } else if (tabName === "terminal") {
+    drawerCmdInput.focus({ preventScroll: true });
+  } else if (tabName === "settings") {
+    syncDrawerSettingsUi();
+    void refreshDrawerState();
+  }
+}
+
+function setToolDrawerOpen(open) {
+  const next = Boolean(open);
+  if (next === toolDrawerOpen) return;
+  toolDrawerOpen = next;
+  toolDrawer.classList.toggle("open", toolDrawerOpen);
+  toolDrawer.setAttribute("aria-hidden", toolDrawerOpen ? "false" : "true");
+  if (toolDrawerOpen) {
+    activeDrag = null;
+    drawerFocusBeforeOpen = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (isCompactViewport()) {
+      hudCollapsed = true;
+      if (mobileBarOpen) setMobileBarOpen(false);
+      if (voiceActive && !voiceStripCollapsed) {
+        voiceStripCollapsed = true;
+        voiceStrip.classList.add("collapsed");
+        voiceCollapseBtn.textContent = "字幕";
+      }
+    }
+    setDrawerTab(activeDrawerTab);
+    if (activeDrawerTab !== "terminal") {
+      toolDrawer.focus({ preventScroll: true });
+    }
+  } else {
+    if (toolDrawer.contains(document.activeElement)) {
+      document.activeElement.blur?.();
+    }
+    if (drawerFocusBeforeOpen && document.contains(drawerFocusBeforeOpen) && !toolDrawer.contains(drawerFocusBeforeOpen)) {
+      try { drawerFocusBeforeOpen.focus({ preventScroll: true }); } catch {}
+    }
+    drawerFocusBeforeOpen = null;
+  }
+  updateHud();
+}
+
+// Block pointer, mouse, wheel, touch, and keyboard events from leaking out of #toolDrawer to X11 canvas
+for (const evName of [
+  "pointerdown",
+  "pointermove",
+  "pointerup",
+  "mousedown",
+  "mouseup",
+  "click",
+  "dblclick",
+  "wheel",
+  "contextmenu",
+  "touchstart",
+  "touchmove",
+  "touchend",
+  "keyup",
+  "keypress",
+]) {
+  toolDrawer.addEventListener(evName, (evt) => {
+    evt.stopPropagation();
+  });
+}
+toolDrawer.addEventListener("keydown", (evt) => {
+  evt.stopPropagation();
+  if (evt.key === "Escape" && !evt.isComposing) {
+    evt.preventDefault();
+    setToolDrawerOpen(false);
+  }
+});
+
+toolsBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  setToolDrawerOpen(!toolDrawerOpen);
+});
+drawerCloseBtn.addEventListener("click", () => setToolDrawerOpen(false));
+drawerTabs.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-tab]");
+  if (btn) setDrawerTab(btn.dataset.tab);
+});
+drawerJumpDownloads.addEventListener("click", () => void loadDrawerFiles("downloads", { fallbackToRoot: true }));
+drawerJumpRoot.addEventListener("click", () => void loadDrawerFiles(""));
+drawerFilesRefresh.addEventListener("click", () => void loadDrawerFiles(drawerCurrentDir, { fallbackToRoot: true }));
+drawerUploadBtn.addEventListener("click", () => drawerFileInput.click());
+drawerFileInput.addEventListener("change", () => {
+  if (drawerFileInput.files?.length) {
+    void uploadDrawerFiles(drawerFileInput.files);
+    drawerFileInput.value = "";
+  }
+});
+drawerDropZone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  drawerDropZone.classList.add("drag-over");
+});
+drawerDropZone.addEventListener("dragleave", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  drawerDropZone.classList.remove("drag-over");
+});
+drawerDropZone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  drawerDropZone.classList.remove("drag-over");
+  if (e.dataTransfer?.files?.length) {
+    void uploadDrawerFiles(e.dataTransfer.files);
+  }
+});
+
+for (const chip of toolDrawer.querySelectorAll(".drawer-chip[data-cmd]")) {
+  chip.addEventListener("click", () => {
+    const cmd = chip.dataset.cmd || "";
+    drawerCmdInput.value = cmd;
+    void runDrawerCommand(cmd);
+  });
+}
+drawerTermForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void runDrawerCommand(drawerCmdInput.value);
+});
+drawerCmdInput.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowUp" && drawerCmdHistory.length > 0) {
+    e.preventDefault();
+    drawerCmdHistIdx = Math.max(0, drawerCmdHistIdx - 1);
+    drawerCmdInput.value = drawerCmdHistory[drawerCmdHistIdx] || "";
+  } else if (e.key === "ArrowDown" && drawerCmdHistory.length > 0) {
+    e.preventDefault();
+    drawerCmdHistIdx = Math.min(drawerCmdHistory.length, drawerCmdHistIdx + 1);
+    drawerCmdInput.value = drawerCmdHistory[drawerCmdHistIdx] || "";
+  }
+});
+drawerTermCopyBtn.addEventListener("click", async () => {
+  const txt = drawerTermOut.textContent || "";
+  if (!txt) return;
+  try {
+    await navigator.clipboard?.writeText(txt);
+    showToast("已复制终端输出", 1400);
+  } catch {
+    showToast("请手动选中终端输出复制", 1800);
+  }
+});
+drawerTermClearBtn.addEventListener("click", () => {
+  drawerTermOut.textContent = "";
+  drawerTermExit.className = "";
+  drawerTermExit.textContent = "已清空";
+  drawerTermDuration.textContent = "";
+});
+
+drawerOverlayLocalToggle.addEventListener("change", () => {
+  setViewerOverlayVisible(drawerOverlayLocalToggle.checked, { persist: true });
+});
+drawerAutoOverlayServerToggle.addEventListener("change", async () => {
+  const want = drawerAutoOverlayServerToggle.checked;
+  drawerAutoOverlayServerToggle.disabled = true;
+  try {
+    const res = await fetch(withTicket("./preferences"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ autoOverlay: want }),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) {
+      serverAutoOverlay = Boolean(data.autoOverlay);
+      showToast(serverAutoOverlay ? "已开启容器自动标注推送" : "已关闭容器自动标注推送（handoff 警告条保留）", 2000);
+    } else {
+      drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+      showToast("切换服务端自动标注失败", 1800);
+    }
+  } catch {
+    drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+    showToast("网络异常，切换失败", 1800);
+  } finally {
+    drawerAutoOverlayServerToggle.disabled = false;
+    syncDrawerSettingsUi();
+  }
+});
+drawerStateRefreshBtn.addEventListener("click", () => void refreshDrawerState());
+syncDrawerSettingsUi();
+
 // Initial bootstrap
 if (hudEl && typeof ResizeObserver === "function") {
   const hudResizeObserver = new ResizeObserver(() => positionTopCallouts());
@@ -3007,6 +3838,7 @@ void probeGatewayState().then((probe) => {
     if (probe.data.width && probe.data.height) {
       applyDesktopResolution(probe.data.width, probe.data.height);
     }
+    applyGatewayStateMeta(probe.data);
   }
 });
 void fetchLiveProviders();

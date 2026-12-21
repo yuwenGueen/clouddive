@@ -43,6 +43,15 @@ import {
 } from "./resolution.mjs";
 import { executeShellCommand } from "./shell-runner.mjs";
 import { createStreamHub } from "./stream.mjs";
+import {
+  DEFAULT_UPLOAD_MAX_BYTES,
+  VIEWER_EXEC_MAX_OUTPUT_BYTES,
+  ViewerToolError,
+  handleViewerUpload,
+  listWorkspaceDirectory,
+  normalizeViewerExecRequest,
+  prepareDownloadFile,
+} from "./viewer-tools.mjs";
 import { X11_INPUT_ACTIONS, createX11InputBridge } from "./x11-input.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -102,6 +111,7 @@ function parseNonNegInt(raw, fallback) {
 
 const IDLE_TIMEOUT_MS = parseNonNegInt(process.env.CLOUDDIVE_IDLE_TIMEOUT_MS, 1_800_000);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
+const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES));
 
 // Debian Bookworm Xvfb (xorg-server 21.1.7) locks RRScreenSetSizeRange max dimensions to the
 // startup `-screen 0 WxHx24` geometry and skips reallocating the root pixmap on resize, so
@@ -1570,6 +1580,12 @@ async function handle(req, res) {
   if (req.method === "GET" && url.pathname === "/viewer/state") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     const lc = controlHub.getLifecycle();
+    const [chrome, novnc, runtime] = await Promise.all([
+      portOpen(CDP_PORT),
+      portOpen(NOVNC_WS_PORT),
+      automationClient.ping(250),
+    ]);
+    const viewer = displaySocketExists() || novnc;
     return json(res, 200, {
       ok: true,
       ...controlHub.getFullSnapshot(),
@@ -1578,9 +1594,90 @@ async function handle(req, res) {
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       lifecycle: lc.phase,
       lifecycleDetail: lc,
+      workspaceDir: resolve(CWD),
+      idleMs: controlHub.getIdleMs(inflight),
+      idleTimeoutMs: IDLE_TIMEOUT_MS,
+      idleShutdownState,
+      health: {
+        ready: existsSync(READY_FILE),
+        restoreFailed: existsSync(RESTORE_FAILED_FILE),
+        chrome,
+        viewer,
+        runtime,
+      },
       ...desktopEnvPublicMeta(),
       ...desktopResolutionMeta(),
     });
+  }
+
+  // Viewer Web Tool Drawer: sandboxed workspace file listing, upload, download, and bounded /viewer/exec
+  if (req.method === "GET" && url.pathname === "/viewer/files") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const listing = await listWorkspaceDirectory(CWD, url.searchParams.get("dir") || "");
+      return json(res, 200, listing);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 500;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/files/upload") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const uploaded = await handleViewerUpload(req, url, CWD, { maxBytes: VIEWER_UPLOAD_MAX_BYTES });
+      markDirty();
+      return json(res, 200, uploaded);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 500;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/viewer/files/download") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const dl = await prepareDownloadFile(CWD, url.searchParams.get("path") || "");
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": dl.size,
+        "content-disposition": dl.contentDisposition,
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+      });
+      return pipeline(createReadStream(dl.targetReal), res);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 500;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/exec") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const body = await readJson(req, 64 * 1024);
+      const spec = await normalizeViewerExecRequest(body, CWD);
+      markDirty();
+      const out = await executeShellCommand({
+        command: spec.command,
+        cwd: spec.cwd,
+        env: childEnv,
+        timeoutMs: spec.timeoutMs,
+        maxOutputBytes: VIEWER_EXEC_MAX_OUTPUT_BYTES,
+      });
+      return json(res, 200, {
+        ok: out.exitCode === 0 && !out.timedOut,
+        exitCode: out.exitCode,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timedOut: out.timedOut,
+        durationMs: out.durationMs,
+        cwd: spec.cwd,
+      });
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 400;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   // Viewer preferences (read/toggle server-side autoOverlay safely under viewerAuthorized)

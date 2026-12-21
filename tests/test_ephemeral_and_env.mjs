@@ -272,6 +272,7 @@ try {
     "shell-runner.mjs",
     "env-policy.mjs",
     "desktop-env.mjs",
+    "viewer-tools.mjs",
     "resolution.mjs",
     "automation-client.mjs",
     "stream.mjs",
