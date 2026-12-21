@@ -1,4 +1,5 @@
 // Collapsible Web Tool Drawer controller for CloudDive Live Viewer:
+//   - AI Chat tab: built-in natural-language ReAct assistant (delegated to ./viewer-chat.mjs)
 //   - Files tab: sandboxed listing, upload, download, mkdir, rename, delete (confirmed), preview modal (text + raster image)
 //   - Clipboard tab: Cloud <-> Local sync (GET/POST /viewer/clipboard), optional Ctrl+V paste, Ctrl/Cmd+C sync hint pill
 //   - Terminal tab: bounded /viewer/exec in env-policy scrubbed environment
@@ -88,6 +89,7 @@ export function createToolDrawerController({
   isCompactViewport,
   onOpenCollapseCompactUi,
   onDrawerOpenChange,
+  onChatTabActivate,
 } = {}) {
   const toolDrawer = document.getElementById("toolDrawer");
   const drawerCloseBtn = document.getElementById("drawerCloseBtn");
@@ -156,7 +158,7 @@ export function createToolDrawerController({
   const drawerStateGrid = document.getElementById("drawerStateGrid");
 
   let toolDrawerOpen = false;
-  let activeDrawerTab = "files";
+  let activeDrawerTab = "chat";
   let serverAutoOverlay = true;
   let resolutionSwitchable = false;
   let displayBackend = "xvfb";
@@ -1023,8 +1025,10 @@ export function createToolDrawerController({
   // -------------------------------------------------------------------------
   // Drawer Open / Close / Tab Switching
   // -------------------------------------------------------------------------
+  const VALID_TABS = ["chat", "files", "clipboard", "terminal", "settings"];
+
   function setTab(tabName) {
-    if (!["files", "clipboard", "terminal", "settings"].includes(tabName)) return;
+    if (!VALID_TABS.includes(tabName)) return;
     activeDrawerTab = tabName;
     for (const btn of drawerTabs.querySelectorAll("button[data-tab]")) {
       const active = btn.dataset.tab === tabName;
@@ -1034,7 +1038,9 @@ export function createToolDrawerController({
     for (const pane of toolDrawer.querySelectorAll(".drawer-pane")) {
       pane.classList.toggle("active", pane.dataset.pane === tabName);
     }
-    if (tabName === "files") {
+    if (tabName === "chat") {
+      onChatTabActivate?.();
+    } else if (tabName === "files") {
       void loadFiles(drawerFilesLoadedOnce ? drawerCurrentDir : "downloads", { fallbackToRoot: true });
     } else if (tabName === "clipboard") {
       drawerClipText?.focus({ preventScroll: true });
@@ -1044,11 +1050,12 @@ export function createToolDrawerController({
       syncSettingsUi();
       void refreshState();
     }
+    onDrawerOpenChange?.(toolDrawerOpen, activeDrawerTab);
   }
 
   function setOpen(open, { tab = null } = {}) {
     const next = Boolean(open);
-    if (tab && ["files", "clipboard", "terminal", "settings"].includes(tab)) {
+    if (tab && VALID_TABS.includes(tab)) {
       activeDrawerTab = tab;
     }
     if (next === toolDrawerOpen) {
@@ -1064,7 +1071,7 @@ export function createToolDrawerController({
         onOpenCollapseCompactUi?.();
       }
       setTab(activeDrawerTab);
-      if (activeDrawerTab !== "terminal" && activeDrawerTab !== "clipboard") {
+      if (activeDrawerTab !== "chat" && activeDrawerTab !== "terminal" && activeDrawerTab !== "clipboard") {
         toolDrawer.focus({ preventScroll: true });
       }
     } else {
@@ -1078,7 +1085,7 @@ export function createToolDrawerController({
       }
       drawerFocusBeforeOpen = null;
     }
-    onDrawerOpenChange?.(toolDrawerOpen);
+    onDrawerOpenChange?.(toolDrawerOpen, activeDrawerTab);
   }
 
   // Event isolation so drawer / preview modal / sync hint never leak events to X11 canvas
@@ -1266,6 +1273,7 @@ export function createToolDrawerController({
 
   return {
     isOpen: () => toolDrawerOpen,
+    getActiveTab: () => activeDrawerTab,
     isPreviewOpen: () => previewOpen,
     containsTarget: (node) =>
       Boolean(

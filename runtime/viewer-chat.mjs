@@ -1,0 +1,886 @@
+// Collapsible AI Chat tab controller for CloudDive Live Viewer.
+// Pure browser ES Module (zero build tools, strict DOM-only textContent/createElement XSS safety).
+// Pure helpers are exported for Node unit testing.
+
+export function parseSseChunk(chunkText, state) {
+  const events = [];
+  const combined = (state.buffer || "") + String(chunkText || "");
+  const normalized = combined.replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  state.buffer = blocks.pop() ?? "";
+  for (const block of blocks) {
+    if (!block.trim()) continue;
+    let eventName = "message";
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim() || "message";
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) continue;
+    const rawData = dataLines.join("\n");
+    try {
+      events.push({ event: eventName, data: JSON.parse(rawData) });
+    } catch {
+      events.push({ event: eventName, data: { raw: rawData } });
+    }
+  }
+  return events;
+}
+
+export function tokenizeChatMarkdown(rawText) {
+  const text = String(rawText || "");
+  if (!text) return [];
+  const blocks = [];
+  const fenceRe = /```([A-Za-z0-9_+-]*)\n?([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = fenceRe.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      blocks.push({ type: "text", text: text.slice(lastIndex, match.index) });
+    }
+    blocks.push({ type: "code", lang: match[1] || "", code: match[2].replace(/\n$/, "") });
+    lastIndex = fenceRe.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    blocks.push({ type: "text", text: text.slice(lastIndex) });
+  }
+  return blocks;
+}
+
+export function formatToolBadgeLabel(name, action) {
+  const n = String(name || "tool");
+  const a = String(action || "");
+  if (n === "web_search") return "web_search";
+  return a ? `${n} · ${a}` : n;
+}
+
+function appendInlineFormattedText(parent, text) {
+  const lines = String(text || "").split("\n");
+  const inlineRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i > 0) parent.appendChild(document.createElement("br"));
+    const line = lines[i];
+    let last = 0;
+    let m;
+    inlineRe.lastIndex = 0;
+    while ((m = inlineRe.exec(line)) !== null) {
+      if (m.index > last) {
+        parent.appendChild(document.createTextNode(line.slice(last, m.index)));
+      }
+      const token = m[0];
+      if (token.startsWith("`") && token.endsWith("`")) {
+        const code = document.createElement("code");
+        code.className = "chat-inline-code";
+        code.textContent = token.slice(1, -1);
+        parent.appendChild(code);
+      } else if (token.startsWith("**") && token.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = token.slice(2, -2);
+        parent.appendChild(strong);
+      }
+      last = inlineRe.lastIndex;
+    }
+    if (last < line.length) {
+      parent.appendChild(document.createTextNode(line.slice(last)));
+    }
+  }
+}
+
+function renderMessageTextSafe(container, rawText, showToast) {
+  container.textContent = "";
+  const blocks = tokenizeChatMarkdown(rawText);
+  if (blocks.length === 0) return;
+  for (const blk of blocks) {
+    if (blk.type === "code") {
+      const wrap = document.createElement("div");
+      wrap.className = "chat-code-wrap";
+      const bar = document.createElement("div");
+      bar.className = "chat-code-bar";
+      const langSpan = document.createElement("span");
+      langSpan.textContent = blk.lang || "code";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "drawer-btn mini";
+      copyBtn.textContent = "复制";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard?.writeText(blk.code);
+          showToast?.("已复制代码块", 1400);
+        } catch {
+          showToast?.("请手动选中代码复制", 1600);
+        }
+      });
+      bar.appendChild(langSpan);
+      bar.appendChild(copyBtn);
+      const pre = document.createElement("pre");
+      pre.className = "chat-code";
+      const codeEl = document.createElement("code");
+      codeEl.textContent = blk.code;
+      pre.appendChild(codeEl);
+      wrap.appendChild(bar);
+      wrap.appendChild(pre);
+      container.appendChild(wrap);
+    } else {
+      const p = document.createElement("div");
+      p.className = "chat-text-seg";
+      appendInlineFormattedText(p, blk.text);
+      container.appendChild(p);
+    }
+  }
+}
+
+function formatStepMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "";
+  return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
+}
+
+export function createChatController({
+  withTicket,
+  showToast,
+  getLifecyclePhase,
+  onReturnToAgent,
+  onConfigChange,
+} = {}) {
+  const quickProviderEl = document.getElementById("chatQuickProvider");
+  const modelBadgeEl = document.getElementById("chatModelBadge");
+  const configToggleBtn = document.getElementById("chatConfigToggleBtn");
+  const clearBtn = document.getElementById("chatClearBtn");
+
+  // Collapsible config panel
+  const configPanel = document.getElementById("chatConfigPanel");
+  const cfgProviderEl = document.getElementById("chatCfgProvider");
+  const cfgBaseUrlEl = document.getElementById("chatCfgBaseUrl");
+  const cfgModelEl = document.getElementById("chatCfgModel");
+  const cfgModelHintEl = document.getElementById("chatCfgModelHint");
+  const cfgVisionModelEl = document.getElementById("chatCfgVisionModel");
+  const cfgApiKeyEl = document.getElementById("chatCfgApiKey");
+  const cfgKeyStatusEl = document.getElementById("chatCfgKeyStatus");
+  const cfgPersistRadios = Array.from(document.querySelectorAll('input[name="chatPersistMode"]'));
+  const cfgSecretTargets = document.getElementById("chatCfgSecretTargets");
+  const cfgSecretsRepoEl = document.getElementById("chatCfgSecretsRepo");
+  const cfgSecretsFileEl = document.getElementById("chatCfgSecretsFile");
+  const cfgPersistHintEl = document.getElementById("chatCfgPersistHint");
+  const cfgSaveBtn = document.getElementById("chatCfgSaveBtn");
+  const cfgClearOverrideBtn = document.getElementById("chatCfgClearOverrideBtn");
+  const cfgFeedbackEl = document.getElementById("chatCfgFeedback");
+
+  // Messages & composer
+  const messagesEl = document.getElementById("chatMessages");
+  const handoffNoticeEl = document.getElementById("chatHandoffNotice");
+  const handoffReturnBtn = document.getElementById("chatHandoffReturnBtn");
+  const inputEl = document.getElementById("chatInput");
+  const attachScreenEl = document.getElementById("chatAttachScreen");
+  const sendBtn = document.getElementById("chatSendBtn");
+  const stopBtn = document.getElementById("chatStopBtn");
+
+  let configState = null;
+  let configOpen = false;
+  let loadedOnce = false;
+  let busy = false;
+  let streamAbortController = null;
+  let messages = [];
+
+  function findProviderSpec(providerId) {
+    return (configState?.providers || []).find((p) => p.id === providerId) || null;
+  }
+
+  function getSelectedPersistMode() {
+    const checked = cfgPersistRadios.find((r) => r.checked);
+    return checked ? checked.value : "memory";
+  }
+
+  function setSelectedPersistMode(mode) {
+    for (const r of cfgPersistRadios) {
+      r.checked = r.value === mode;
+    }
+    syncSecretTargetInputs();
+  }
+
+  function syncSecretTargetInputs() {
+    const mode = getSelectedPersistMode();
+    const caps = configState?.persistenceCapabilities || {};
+    if (cfgSecretTargets) {
+      cfgSecretTargets.hidden = mode === "memory" || !caps.canPersistCnb;
+    }
+    if (mode === "independent" && caps.canPersistCnb) {
+      if (cfgSecretsRepoEl && !cfgSecretsRepoEl.dataset.userEdited) {
+        cfgSecretsRepoEl.value = caps.defaultIndependentRepo || "";
+      }
+      if (cfgSecretsFileEl && !cfgSecretsFileEl.dataset.userEdited) {
+        cfgSecretsFileEl.value = caps.defaultIndependentFile || "";
+      }
+    } else if (mode === "shared" && caps.canPersistCnb) {
+      if (cfgSecretsRepoEl && !cfgSecretsRepoEl.dataset.userEdited) {
+        cfgSecretsRepoEl.value = caps.defaultSharedRepo || "";
+      }
+      if (cfgSecretsFileEl && !cfgSecretsFileEl.dataset.userEdited) {
+        cfgSecretsFileEl.value = caps.defaultSharedFile || "";
+      }
+    }
+  }
+
+  function setConfigOpen(open) {
+    configOpen = Boolean(open);
+    if (configPanel) configPanel.hidden = !configOpen;
+    if (configToggleBtn) configToggleBtn.classList.toggle("primary", configOpen);
+  }
+
+  function populateProviderSelects() {
+    const providers = configState?.providers || [];
+    for (const sel of [quickProviderEl, cfgProviderEl]) {
+      if (!sel) continue;
+      sel.textContent = "";
+      for (const p of providers) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? " (环境)" : "";
+        opt.textContent = `${p.shortLabel} · ${p.regionHint}${badge}`;
+        sel.appendChild(opt);
+      }
+      if (configState?.provider) sel.value = configState.provider;
+    }
+  }
+
+  function fillConfigFormFromProvider(providerId, { preserveCurrent = false } = {}) {
+    const spec = findProviderSpec(providerId);
+    const sameAsActive = preserveCurrent && configState && configState.provider === providerId;
+    if (cfgBaseUrlEl) {
+      cfgBaseUrlEl.value = sameAsActive ? configState.baseUrl || "" : spec?.defaultBaseUrl || "";
+      cfgBaseUrlEl.placeholder = spec?.defaultBaseUrl || "https://your-openai-compatible-host/v1";
+    }
+    if (cfgModelEl) {
+      cfgModelEl.value = sameAsActive ? configState.model || "" : spec?.defaultModel || "";
+      cfgModelEl.placeholder = spec?.modelHint || spec?.defaultModel || "输入模型名称 / 接入点 ID";
+    }
+    if (cfgModelHintEl) {
+      cfgModelHintEl.textContent = spec?.modelHint || (spec?.suggestedModels?.length ? `推荐：${spec.suggestedModels.join(" / ")}` : "");
+    }
+    if (cfgVisionModelEl) {
+      cfgVisionModelEl.value = sameAsActive ? configState.visionModel || "" : spec?.defaultVisionModel || "";
+      cfgVisionModelEl.placeholder = spec?.defaultVisionModel || "可选：附带截图时使用的视觉模型";
+    }
+    if (cfgApiKeyEl) cfgApiKeyEl.value = "";
+    if (cfgKeyStatusEl) {
+      if (sameAsActive && configState?.apiKeyMask) {
+        const srcText =
+          configState.keySource === "memory"
+            ? "本次内存"
+            : configState.keySource === "chat_env"
+              ? "独立 Chat Secret"
+              : configState.sourceDetail || "外部环境变量";
+        cfgKeyStatusEl.textContent = `已配置 (${configState.apiKeyMask} · 来源: ${srcText})，留空保存将保留现有 Key`;
+      } else if (spec?.detectedInEnv) {
+        cfgKeyStatusEl.textContent = "已从环境检测到该供应商通用 Key，留空保存将直接复用";
+      } else if (spec && !spec.apiKeyRequired) {
+        cfgKeyStatusEl.textContent = "可选：本地或无需鉴权的 OpenAI 兼容接口可留空";
+      } else {
+        cfgKeyStatusEl.textContent = "未配置 API Key（仅加密传输，界面永不回显明文）";
+      }
+    }
+  }
+
+  function syncConfigUi() {
+    if (!configState) return;
+    populateProviderSelects();
+    fillConfigFormFromProvider(configState.provider, { preserveCurrent: true });
+
+    if (modelBadgeEl) {
+      if (configState.configured) {
+        const srcTag = configState.hasMemoryOverride ? "内存" : configState.source === "chat_env" ? "Chat Secret" : "环境";
+        modelBadgeEl.textContent = `${configState.model} · ${srcTag}`;
+        modelBadgeEl.className = "drawer-pill ok";
+        modelBadgeEl.title = `${configState.providerLabel} (${configState.baseUrl})`;
+      } else if (configState.needsModel) {
+        modelBadgeEl.textContent = "请填模型 ID";
+        modelBadgeEl.className = "drawer-pill warn";
+      } else {
+        modelBadgeEl.textContent = "未配置模型";
+        modelBadgeEl.className = "drawer-pill warn";
+      }
+    }
+
+    const caps = configState.persistenceCapabilities || {};
+    const canCnb = Boolean(caps.canPersistCnb);
+    for (const r of cfgPersistRadios) {
+      if (r.value === "independent" || r.value === "shared") {
+        r.disabled = !canCnb;
+      }
+    }
+    if (!canCnb && getSelectedPersistMode() !== "memory") {
+      setSelectedPersistMode("memory");
+    }
+    if (cfgSecretsRepoEl) delete cfgSecretsRepoEl.dataset.userEdited;
+    if (cfgSecretsFileEl) delete cfgSecretsFileEl.dataset.userEdited;
+    syncSecretTargetInputs();
+
+    if (cfgPersistHintEl) {
+      if (canCnb) {
+        cfgPersistHintEl.textContent =
+          `CNB 持久化就绪（运行仓 ${caps.runtimeRepo}）：写入前强制校验目标仓为 private，绝不写入公开仓或 Release。`;
+        cfgPersistHintEl.className = "drawer-hint";
+      } else {
+        cfgPersistHintEl.textContent = caps.reason || "当前环境仅支持内存生效。";
+        cfgPersistHintEl.className = "drawer-hint warn-text";
+      }
+    }
+
+    if (cfgClearOverrideBtn) {
+      cfgClearOverrideBtn.hidden = !configState.hasMemoryOverride;
+    }
+
+    onConfigChange?.(configState);
+  }
+
+  function syncBusyUi() {
+    const disabled = getLifecyclePhase?.() !== "running";
+    if (sendBtn) {
+      sendBtn.hidden = busy;
+      sendBtn.disabled = disabled || busy;
+    }
+    if (stopBtn) {
+      stopBtn.hidden = !busy;
+      stopBtn.disabled = !busy;
+    }
+    if (inputEl) inputEl.disabled = disabled;
+    if (clearBtn) clearBtn.disabled = disabled;
+  }
+
+  function buildStepCardEl(step) {
+    const details = document.createElement("details");
+    details.className = "chat-step";
+    details.dataset.stepId = step.id || "";
+
+    const summary = document.createElement("summary");
+    summary.className = "chat-step-head";
+
+    const badge = document.createElement("span");
+    badge.className = `chat-step-status ${
+      step.running ? "running" : step.handoff ? "handoff" : step.ok ? "ok" : "err"
+    }`;
+    badge.textContent = step.running ? "执行中" : step.handoff ? "接管" : step.ok ? "OK" : "失败";
+    summary.appendChild(badge);
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-step-name";
+    nameEl.textContent = formatToolBadgeLabel(step.name, step.action);
+    summary.appendChild(nameEl);
+
+    if (step.argsSummary) {
+      const argEl = document.createElement("span");
+      argEl.className = "chat-step-arg";
+      argEl.textContent = step.argsSummary;
+      argEl.title = step.argsSummary;
+      summary.appendChild(argEl);
+    }
+
+    if (step.ms !== undefined && !step.running) {
+      const msEl = document.createElement("span");
+      msEl.className = "chat-step-ms";
+      msEl.textContent = formatStepMs(step.ms);
+      summary.appendChild(msEl);
+    }
+
+    details.appendChild(summary);
+
+    const body = document.createElement("div");
+    body.className = "chat-step-body";
+    if (step.argsSummary) {
+      const line = document.createElement("div");
+      line.textContent = `参数：${step.argsSummary}`;
+      body.appendChild(line);
+    }
+    if (step.url) {
+      const line = document.createElement("div");
+      line.textContent = `页面：${step.url}`;
+      body.appendChild(line);
+    }
+    if (Number.isInteger(step.exitCode)) {
+      const line = document.createElement("div");
+      line.textContent = `退出码：${step.exitCode}`;
+      body.appendChild(line);
+    }
+    if (step.summary) {
+      const line = document.createElement("div");
+      line.className = "chat-step-summary";
+      line.textContent = `结果：${step.summary}`;
+      body.appendChild(line);
+    }
+    if (step.error && !step.ok) {
+      const line = document.createElement("div");
+      line.className = "chat-step-error";
+      line.textContent = `错误：${step.error}`;
+      body.appendChild(line);
+    }
+    details.appendChild(body);
+    return details;
+  }
+
+  function renderMessages({ scrollToBottom = true } = {}) {
+    if (!messagesEl) return;
+    const wasNearBottom =
+      messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 64;
+
+    messagesEl.textContent = "";
+    if (messages.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "chat-welcome";
+      const title = document.createElement("div");
+      title.className = "chat-welcome-title";
+      title.textContent = "CloudDive 内置 AI 自然语言助手";
+      const desc = document.createElement("div");
+      desc.className = "chat-welcome-desc";
+      desc.textContent = configState?.configured
+        ? "支持多步工具协同：联网搜索 (web_search)、操控浏览器 (browser)、执行命令 (exec)、桌面 GUI (desktop) 与 Skydive 标注。"
+        : "请先点击右上角「⚙ 配置」填写大模型供应商与 API Key（支持通义千问 / DeepSeek / 豆包 Ark / 智谱 / OpenAI / Gemini / OpenRouter / 自定义）。";
+      empty.appendChild(title);
+      empty.appendChild(desc);
+
+      const starters = [
+        "帮我检查 /workspace 目录和系统资源使用情况",
+        "帮我联网搜索最新的 Node.js LTS 版本号",
+        "查看云端浏览器当前打开了哪些标签页",
+      ];
+      const chips = document.createElement("div");
+      chips.className = "chat-starter-chips";
+      for (const s of starters) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "drawer-chip";
+        b.textContent = s;
+        b.addEventListener("click", () => {
+          if (inputEl) inputEl.value = s;
+          void sendCurrentInput();
+        });
+        chips.appendChild(b);
+      }
+      empty.appendChild(chips);
+      messagesEl.appendChild(empty);
+      return;
+    }
+
+    for (const msg of messages) {
+      const row = document.createElement("div");
+      row.className = `chat-msg ${msg.role === "user" ? "user" : "assistant"}`;
+
+      if (msg.role === "user") {
+        if (msg.attachedScreen) {
+          const tag = document.createElement("div");
+          tag.className = "chat-attach-tag";
+          tag.textContent = "📷 已附带当前桌面截图";
+          row.appendChild(tag);
+        }
+        const bubble = document.createElement("div");
+        bubble.className = "chat-bubble";
+        bubble.textContent = msg.content || "";
+        row.appendChild(bubble);
+      } else {
+        const card = document.createElement("div");
+        card.className = "chat-bubble";
+
+        if (Array.isArray(msg.steps) && msg.steps.length > 0) {
+          const stepsWrap = document.createElement("div");
+          stepsWrap.className = "chat-steps";
+          for (const st of msg.steps) {
+            stepsWrap.appendChild(buildStepCardEl(st));
+          }
+          card.appendChild(stepsWrap);
+        }
+
+        const textHost = document.createElement("div");
+        textHost.className = "chat-msg-text";
+        if (msg.content) {
+          renderMessageTextSafe(textHost, msg.content, showToast);
+        } else if (msg.streaming) {
+          const typing = document.createElement("span");
+          typing.className = "chat-typing";
+          typing.textContent = msg.steps?.some((s) => s.running) ? "正在执行工具…" : "思考中…";
+          textHost.appendChild(typing);
+        }
+        card.appendChild(textHost);
+
+        if (msg.handoff) {
+          const ho = document.createElement("div");
+          ho.className = "chat-msg-banner warn";
+          ho.textContent = "已因人工接管暂停后续操作；完成桌面操作后请点击「Return to Agent」再继续。";
+          card.appendChild(ho);
+        }
+        if (msg.aborted) {
+          const ab = document.createElement("div");
+          ab.className = "chat-msg-banner muted";
+          ab.textContent = "已手动停止本轮回复。";
+          card.appendChild(ab);
+        }
+        if (msg.error) {
+          const er = document.createElement("div");
+          er.className = "chat-msg-banner err";
+          er.textContent = msg.error;
+          card.appendChild(er);
+        }
+        row.appendChild(card);
+      }
+      messagesEl.appendChild(row);
+    }
+
+    if (scrollToBottom || wasNearBottom) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+  }
+
+  async function loadConfig({ openIfUnconfigured = false } = {}) {
+    try {
+      const res = await fetch(withTicket("./chat/config"), { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        configState = data;
+        syncConfigUi();
+        if (openIfUnconfigured && !configState.configured) {
+          setConfigOpen(true);
+        }
+      }
+    } catch {}
+  }
+
+  async function loadHistory() {
+    try {
+      const res = await fetch(withTicket("./chat/history"), { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok && Array.isArray(data.messages)) {
+        messages = data.messages.map((m) => ({
+          ...m,
+          steps: Array.isArray(m.steps) ? m.steps.map((s) => ({ ...s })) : [],
+        }));
+        renderMessages({ scrollToBottom: true });
+      }
+    } catch {}
+  }
+
+  async function refresh() {
+    const first = !loadedOnce;
+    loadedOnce = true;
+    await Promise.all([
+      loadConfig({ openIfUnconfigured: first }),
+      loadHistory(),
+    ]);
+    syncBusyUi();
+  }
+
+  async function saveConfigFromForm() {
+    if (!cfgProviderEl) return;
+    const provider = cfgProviderEl.value;
+    const baseUrl = (cfgBaseUrlEl?.value || "").trim();
+    const model = (cfgModelEl?.value || "").trim();
+    const visionModel = (cfgVisionModelEl?.value || "").trim();
+    const apiKey = (cfgApiKeyEl?.value || "").trim();
+    const persistMode = getSelectedPersistMode();
+    const payload = {
+      provider,
+      baseUrl,
+      model,
+      visionModel,
+      persistMode,
+    };
+    if (apiKey) payload.apiKey = apiKey;
+    if (persistMode === "independent" || persistMode === "shared") {
+      const sr = (cfgSecretsRepoEl?.value || "").trim();
+      const sf = (cfgSecretsFileEl?.value || "").trim();
+      if (sr) payload.secretsRepo = sr;
+      if (sf) payload.secretsFile = sf;
+    }
+
+    if (cfgSaveBtn) cfgSaveBtn.disabled = true;
+    if (cfgFeedbackEl) {
+      cfgFeedbackEl.textContent = persistMode === "memory" ? "正在保存内存配置…" : "正在校验私有仓并实时保存 Secret…";
+      cfgFeedbackEl.className = "drawer-hint";
+    }
+    try {
+      const res = await fetch(withTicket("./chat/config"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        const errMsg = data.error || `HTTP ${res.status}`;
+        if (cfgFeedbackEl) {
+          cfgFeedbackEl.textContent = `保存失败：${errMsg}`;
+          cfgFeedbackEl.className = "drawer-hint err-text";
+        }
+        showToast?.(`保存失败：${errMsg}`, 2800);
+        return;
+      }
+      configState = data.config;
+      syncConfigUi();
+      const p = data.persistence || {};
+      let okText = "已更新本次内存配置（立即生效）";
+      if (p.persisted) {
+        okText =
+          p.mode === "independent"
+            ? `已写入独立私有 Secret (${p.secretsRepo}/${p.secretsFile})${p.cnbYmlUpdated ? " 并更新 .cnb.yml imports" : ""}`
+            : `已无损合并到公共私有 Secret (${p.secretsRepo}/${p.secretsFile})`;
+      }
+      if (cfgFeedbackEl) {
+        cfgFeedbackEl.textContent = okText;
+        cfgFeedbackEl.className = "drawer-hint ok-text";
+      }
+      showToast?.(okText, 2400);
+      if (configState.configured) {
+        setConfigOpen(false);
+      }
+      renderMessages({ scrollToBottom: false });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (cfgFeedbackEl) {
+        cfgFeedbackEl.textContent = `网络异常：${msg}`;
+        cfgFeedbackEl.className = "drawer-hint err-text";
+      }
+      showToast?.(`保存失败：${msg}`, 2400);
+    } finally {
+      if (cfgSaveBtn) cfgSaveBtn.disabled = false;
+    }
+  }
+
+  async function clearMemoryOverride() {
+    if (cfgClearOverrideBtn) cfgClearOverrideBtn.disabled = true;
+    try {
+      const res = await fetch(withTicket("./chat/config"), { method: "DELETE" });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        showToast?.(`清除失败：${data.error || `HTTP ${res.status}`}`, 2200);
+        return;
+      }
+      configState = data.config;
+      syncConfigUi();
+      if (cfgFeedbackEl) {
+        cfgFeedbackEl.textContent = "已清除本次内存覆盖，回落至外部 Secret / 环境变量配置。";
+        cfgFeedbackEl.className = "drawer-hint";
+      }
+      showToast?.("已清除本次内存覆盖", 1800);
+    } finally {
+      if (cfgClearOverrideBtn) cfgClearOverrideBtn.disabled = false;
+    }
+  }
+
+  async function stopActiveRun() {
+    if (!busy) return;
+    try {
+      streamAbortController?.abort();
+    } catch {}
+    try {
+      await fetch(withTicket("./chat/abort"), { method: "POST" });
+    } catch {}
+  }
+
+  async function clearConversation() {
+    if (busy) await stopActiveRun();
+    try {
+      await fetch(withTicket("./chat/clear"), { method: "POST" });
+      messages = [];
+      if (handoffNoticeEl) handoffNoticeEl.hidden = true;
+      renderMessages({ scrollToBottom: false });
+      showToast?.("已清空对话历史（仅内存）", 1600);
+    } catch {
+      showToast?.("清空对话失败", 1800);
+    }
+  }
+
+  async function sendCurrentInput() {
+    if (busy || getLifecyclePhase?.() !== "running") return;
+    const text = String(inputEl?.value || "").trim();
+    if (!text) return;
+
+    if (!configState) await loadConfig();
+    if (!configState?.configured) {
+      setConfigOpen(true);
+      showToast?.("请先完成模型与 API Key 配置", 2200);
+      return;
+    }
+
+    const attachScreen = Boolean(attachScreenEl?.checked);
+    if (inputEl) inputEl.value = "";
+    if (handoffNoticeEl) handoffNoticeEl.hidden = true;
+
+    const userMsg = {
+      id: `local_u_${Date.now()}`,
+      role: "user",
+      content: text,
+      attachedScreen: attachScreen,
+    };
+    const aiMsg = {
+      id: `local_a_${Date.now()}`,
+      role: "assistant",
+      content: "",
+      steps: [],
+      streaming: true,
+      handoff: false,
+      aborted: false,
+      error: "",
+    };
+    messages.push(userMsg, aiMsg);
+    busy = true;
+    syncBusyUi();
+    renderMessages({ scrollToBottom: true });
+
+    const ac = new AbortController();
+    streamAbortController = ac;
+
+    try {
+      const res = await fetch(withTicket("./chat/send"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: text, attachScreen }),
+        signal: ac.signal,
+      });
+
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+      if (!res.ok || !ctype.includes("text/event-stream") || !res.body) {
+        const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        aiMsg.streaming = false;
+        aiMsg.error = data.error || `请求失败 (HTTP ${res.status})`;
+        if (data.needsConfig) setConfigOpen(true);
+        renderMessages({ scrollToBottom: true });
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      const sseState = { buffer: "" };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        const events = parseSseChunk(chunk, sseState);
+        for (const ev of events) {
+          const d = ev.data || {};
+          if (ev.event === "session") {
+            userMsg.attachedScreen = Boolean(d.attachedScreen);
+          } else if (ev.event === "delta") {
+            aiMsg.content += String(d.text || "");
+          } else if (ev.event === "tool_call") {
+            aiMsg.steps.push({
+              id: d.id,
+              name: d.name,
+              action: d.action,
+              argsSummary: d.argsSummary || "",
+              running: true,
+              ok: false,
+            });
+          } else if (ev.event === "tool_result") {
+            const target = aiMsg.steps.find((s) => s.id === d.id);
+            if (target) {
+              Object.assign(target, d, { running: false });
+            } else {
+              aiMsg.steps.push({ ...d, running: false });
+            }
+          } else if (ev.event === "handoff") {
+            aiMsg.handoff = true;
+            if (handoffNoticeEl) handoffNoticeEl.hidden = false;
+          } else if (ev.event === "error") {
+            aiMsg.error = String(d.message || "模型请求出错");
+          } else if (ev.event === "done") {
+            aiMsg.streaming = false;
+            if (d.aborted) aiMsg.aborted = true;
+            if (d.handoff) aiMsg.handoff = true;
+          }
+        }
+        renderMessages({ scrollToBottom: true });
+      }
+      aiMsg.streaming = false;
+      renderMessages({ scrollToBottom: true });
+    } catch (err) {
+      aiMsg.streaming = false;
+      if (ac.signal.aborted || err?.name === "AbortError") {
+        aiMsg.aborted = true;
+      } else {
+        aiMsg.error = err instanceof Error ? err.message : String(err);
+      }
+      renderMessages({ scrollToBottom: true });
+    } finally {
+      if (streamAbortController === ac) streamAbortController = null;
+      busy = false;
+      syncBusyUi();
+    }
+  }
+
+  // Wire listeners
+  configToggleBtn?.addEventListener("click", () => setConfigOpen(!configOpen));
+  clearBtn?.addEventListener("click", () => void clearConversation());
+
+  quickProviderEl?.addEventListener("change", async () => {
+    const nextProv = quickProviderEl.value;
+    if (!nextProv) return;
+    if (cfgProviderEl) cfgProviderEl.value = nextProv;
+    fillConfigFormFromProvider(nextProv, { preserveCurrent: false });
+    const spec = findProviderSpec(nextProv);
+    // If target provider already has an env key and a default model, switch immediately in memory;
+    // otherwise open config form so user can fill key/model cleanly.
+    if (spec?.keyConfigured && spec.defaultModel) {
+      const res = await fetch(withTicket("./chat/config"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: nextProv, persistMode: "memory" }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        configState = data.config;
+        syncConfigUi();
+        showToast?.(`已切换对话模型为 ${configState.providerLabel} (${configState.model})`, 1800);
+        return;
+      }
+    }
+    setConfigOpen(true);
+    cfgApiKeyEl?.focus({ preventScroll: true });
+  });
+
+  cfgProviderEl?.addEventListener("change", () => {
+    fillConfigFormFromProvider(cfgProviderEl.value, { preserveCurrent: true });
+  });
+
+  for (const radio of cfgPersistRadios) {
+    radio.addEventListener("change", () => {
+      if (cfgSecretsRepoEl) delete cfgSecretsRepoEl.dataset.userEdited;
+      if (cfgSecretsFileEl) delete cfgSecretsFileEl.dataset.userEdited;
+      syncSecretTargetInputs();
+    });
+  }
+  cfgSecretsRepoEl?.addEventListener("input", () => {
+    cfgSecretsRepoEl.dataset.userEdited = "1";
+  });
+  cfgSecretsFileEl?.addEventListener("input", () => {
+    cfgSecretsFileEl.dataset.userEdited = "1";
+  });
+
+  cfgSaveBtn?.addEventListener("click", () => void saveConfigFromForm());
+  cfgClearOverrideBtn?.addEventListener("click", () => void clearMemoryOverride());
+  sendBtn?.addEventListener("click", () => void sendCurrentInput());
+  stopBtn?.addEventListener("click", () => void stopActiveRun());
+
+  handoffReturnBtn?.addEventListener("click", async () => {
+    await onReturnToAgent?.();
+    if (handoffNoticeEl) handoffNoticeEl.hidden = true;
+  });
+
+  inputEl?.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      void sendCurrentInput();
+    }
+  });
+
+  syncBusyUi();
+
+  return {
+    refresh,
+    loadConfig,
+    focusInput: () => inputEl?.focus({ preventScroll: true }),
+    syncLifecycle: () => syncBusyUi(),
+    isBusy: () => busy,
+    getConfig: () => configState,
+  };
+}

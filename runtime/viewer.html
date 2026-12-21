@@ -432,10 +432,10 @@
     background: rgba(15, 23, 42, 0.72);
     flex-shrink: 0;
   }
-  #drawerTabs { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
+  #drawerTabs { display: flex; align-items: center; gap: 3px; flex: 1; min-width: 0; }
   #drawerTabs button {
-    flex: 1; border: 1px solid transparent; border-radius: 9px; padding: 6px 8px;
-    background: transparent; color: #94a3b8; font-size: 12px; font-weight: 600; cursor: pointer;
+    flex: 1; border: 1px solid transparent; border-radius: 9px; padding: 5px 5px;
+    background: transparent; color: #94a3b8; font-size: 11.5px; font-weight: 600; cursor: pointer;
     white-space: nowrap; transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
   }
   #drawerTabs button:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.06); }
@@ -642,6 +642,137 @@
   }
   .drawer-pill.ok { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
   .drawer-pill.warn { background: rgba(245, 158, 11, 0.22); color: #fde68a; }
+  .drawer-hint.warn-text { color: #fde68a; }
+  .drawer-hint.ok-text { color: #6ee7b7; }
+  .drawer-hint.err-text { color: #fca5a5; }
+
+  /* AI Chat Tab */
+  #chatTopBar { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; flex-shrink: 0; }
+  #chatQuickProvider {
+    flex: 1; min-width: 0; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(15, 23, 42, 0.92); color: #e2e8f0; padding: 4px 7px; font-size: 11.5px; outline: none;
+  }
+  #chatModelBadge { max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; }
+  #chatConfigPanel {
+    display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(56, 189, 248, 0.35);
+    max-height: 54%; overflow-y: auto; flex-shrink: 0;
+  }
+  #chatConfigPanel[hidden] { display: none; }
+  .chat-cfg-field { display: flex; flex-direction: column; gap: 3px; }
+  .chat-cfg-field label { font-size: 11px; color: #94a3b8; font-weight: 600; }
+  .chat-cfg-field input, .chat-cfg-field select {
+    border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 8px;
+    background: rgba(2, 6, 23, 0.9); color: #f8fafc; padding: 5px 8px;
+    font-size: 12px; outline: none; user-select: text; -webkit-user-select: text;
+  }
+  .chat-cfg-field input:focus, .chat-cfg-field select:focus { border-color: #38bdf8; }
+  .chat-radio-group { display: flex; flex-direction: column; gap: 4px; }
+  .chat-radio-item {
+    display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; color: #cbd5e1;
+    cursor: pointer; line-height: 1.35;
+  }
+  .chat-radio-item input { margin-top: 2px; accent-color: #38bdf8; }
+  #chatCfgSecretTargets { display: flex; flex-direction: column; gap: 6px; padding-left: 4px; border-left: 2px solid rgba(56, 189, 248, 0.35); }
+  #chatCfgSecretTargets[hidden] { display: none; }
+  #chatMessages {
+    flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+    padding: 4px 2px;
+  }
+  .chat-welcome {
+    display: flex; flex-direction: column; gap: 8px; padding: 14px 10px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  .chat-welcome-title { font-size: 13px; font-weight: 650; color: #f8fafc; }
+  .chat-welcome-desc { font-size: 11.5px; color: #94a3b8; line-height: 1.5; }
+  .chat-starter-chips { display: flex; flex-direction: column; gap: 5px; }
+  .chat-starter-chips .drawer-chip { text-align: left; border-radius: 9px; padding: 5px 9px; white-space: normal; }
+  .chat-msg { display: flex; flex-direction: column; gap: 3px; max-width: 100%; }
+  .chat-msg.user { align-items: flex-end; }
+  .chat-msg.assistant { align-items: flex-start; }
+  .chat-attach-tag { font-size: 10.5px; color: #7dd3fc; padding: 0 4px; }
+  .chat-bubble {
+    max-width: 96%; padding: 8px 10px; border-radius: 11px; line-height: 1.5;
+    word-break: break-word; font-size: 12.2px;
+  }
+  .chat-msg.user .chat-bubble {
+    background: rgba(37, 99, 235, 0.32); border: 1px solid rgba(96, 165, 250, 0.42); color: #f8fafc;
+    white-space: pre-wrap;
+  }
+  .chat-msg.assistant .chat-bubble {
+    width: 100%; box-sizing: border-box;
+    background: rgba(15, 23, 42, 0.86); border: 1px solid rgba(148, 163, 184, 0.2); color: #e2e8f0;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .chat-steps { display: flex; flex-direction: column; gap: 4px; }
+  .chat-step {
+    border-radius: 8px; background: rgba(2, 6, 23, 0.65); border: 1px solid rgba(148, 163, 184, 0.18);
+    font-size: 11px; overflow: hidden;
+  }
+  .chat-step-head {
+    display: flex; align-items: center; gap: 5px; padding: 4px 7px; cursor: pointer; list-style: none;
+  }
+  .chat-step-head::-webkit-details-marker { display: none; }
+  .chat-step-status {
+    padding: 1px 5px; border-radius: 5px; font-weight: 650; font-size: 10px; flex-shrink: 0;
+  }
+  .chat-step-status.running { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
+  .chat-step-status.ok { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; }
+  .chat-step-status.err { background: rgba(239, 68, 68, 0.24); color: #fca5a5; }
+  .chat-step-status.handoff { background: rgba(245, 158, 11, 0.24); color: #fde68a; }
+  .chat-step-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd5e1; font-weight: 600; flex-shrink: 0; }
+  .chat-step-arg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #94a3b8; }
+  .chat-step-ms { color: #64748b; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .chat-step-body {
+    padding: 5px 8px; border-top: 1px solid rgba(148, 163, 184, 0.14); color: #cbd5e1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.8px; line-height: 1.45;
+    display: flex; flex-direction: column; gap: 3px; word-break: break-all;
+  }
+  .chat-step-error { color: #fca5a5; }
+  .chat-msg-text { display: flex; flex-direction: column; gap: 5px; }
+  .chat-text-seg { white-space: pre-wrap; word-break: break-word; }
+  .chat-typing { color: #94a3b8; font-style: italic; }
+  .chat-inline-code {
+    padding: 1px 4px; border-radius: 5px; background: rgba(2, 6, 23, 0.85); color: #7dd3fc;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  }
+  .chat-code-wrap { border-radius: 8px; overflow: hidden; border: 1px solid rgba(148, 163, 184, 0.22); background: rgba(2, 6, 23, 0.92); }
+  .chat-code-bar {
+    display: flex; align-items: center; justify-content: space-between; padding: 3px 7px;
+    background: rgba(30, 41, 59, 0.72); color: #94a3b8; font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .chat-code {
+    margin: 0; padding: 7px 8px; overflow-x: auto; font-size: 11.2px; line-height: 1.45;
+    color: #e2e8f0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .chat-msg-banner {
+    padding: 5px 8px; border-radius: 7px; font-size: 11.2px; line-height: 1.4;
+  }
+  .chat-msg-banner.warn { background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.4); color: #fde68a; }
+  .chat-msg-banner.err { background: rgba(239, 68, 68, 0.16); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; }
+  .chat-msg-banner.muted { background: rgba(148, 163, 184, 0.12); color: #94a3b8; }
+  #chatHandoffNotice {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 6px 8px; border-radius: 9px; flex-shrink: 0;
+    background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a; font-size: 11.5px;
+  }
+  #chatHandoffNotice[hidden] { display: none; }
+  #chatComposer { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+  #chatInput {
+    width: 100%; box-sizing: border-box; resize: none; min-height: 52px; max-height: 120px;
+    border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 10px;
+    background: rgba(2, 6, 23, 0.9); color: #f8fafc; padding: 7px 9px;
+    font-family: inherit; font-size: 12.5px; line-height: 1.45; outline: none;
+    user-select: text; -webkit-user-select: text;
+  }
+  #chatInput:focus { border-color: #38bdf8; }
+  #chatComposerBar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .chat-attach-label {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer;
+  }
+  .chat-attach-label input { accent-color: #38bdf8; cursor: pointer; }
   @media (max-width: 768px) {
     #toolDrawer {
       left: calc(8px + var(--cd-sal));
@@ -749,14 +880,98 @@
 <aside id="toolDrawer" role="complementary" aria-label="CloudDive 工具抽屉" aria-hidden="true" tabindex="-1">
   <div id="drawerHeader">
     <div id="drawerTabs" role="tablist">
-      <button type="button" role="tab" data-tab="files" class="active" aria-selected="true">文件</button>
+      <button type="button" role="tab" data-tab="chat" class="active" aria-selected="true">AI 对话</button>
+      <button type="button" role="tab" data-tab="files" aria-selected="false">文件</button>
       <button type="button" role="tab" data-tab="clipboard" aria-selected="false">剪贴板</button>
       <button type="button" role="tab" data-tab="terminal" aria-selected="false">终端</button>
       <button type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
     </div>
     <button id="drawerCloseBtn" type="button" title="关闭工具抽屉 (Esc)" aria-label="关闭工具抽屉">✕</button>
   </div>
-  <section id="drawerPaneFiles" class="drawer-pane active" role="tabpanel" data-pane="files">
+  <section id="drawerPaneChat" class="drawer-pane active" role="tabpanel" data-pane="chat">
+    <div id="chatTopBar">
+      <select id="chatQuickProvider" aria-label="切换 AI 对话供应商"></select>
+      <span id="chatModelBadge" class="drawer-pill warn">未配置模型</span>
+      <button id="chatConfigToggleBtn" type="button" class="drawer-btn mini" title="展开/收起模型与密钥配置">⚙ 配置</button>
+      <button id="chatClearBtn" type="button" class="drawer-btn mini" title="清空当前内存对话历史">清空</button>
+    </div>
+    <div id="chatConfigPanel" hidden>
+      <div class="chat-cfg-field">
+        <label for="chatCfgProvider">供应商 (Provider)</label>
+        <select id="chatCfgProvider"></select>
+      </div>
+      <div class="chat-cfg-field">
+        <label for="chatCfgBaseUrl">Base URL (OpenAI 兼容接口)</label>
+        <input id="chatCfgBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
+      </div>
+      <div class="chat-cfg-field">
+        <label for="chatCfgModel">模型名称 (Model / 接入点 ID)</label>
+        <input id="chatCfgModel" type="text" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
+        <span id="chatCfgModelHint" class="drawer-hint"></span>
+      </div>
+      <div class="chat-cfg-field">
+        <label for="chatCfgVisionModel">视觉模型 (Vision Model，可选)</label>
+        <input id="chatCfgVisionModel" type="text" autocomplete="off" spellcheck="false" placeholder="附带画面截图时优先使用（如 qwen-vl-max）">
+      </div>
+      <div class="chat-cfg-field">
+        <label for="chatCfgApiKey">API Key</label>
+        <input id="chatCfgApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="输入新 Key（留空保留已有 Key）">
+        <span id="chatCfgKeyStatus" class="drawer-hint"></span>
+      </div>
+      <div class="chat-cfg-field">
+        <label>保存去向</label>
+        <div class="chat-radio-group">
+          <label class="chat-radio-item">
+            <input type="radio" name="chatPersistMode" value="memory" checked>
+            <span>仅本次内存生效（重启自动销毁，不写仓/不落盘）</span>
+          </label>
+          <label class="chat-radio-item">
+            <input type="radio" name="chatPersistMode" value="independent">
+            <span>存到独立私有 Secret（强校验 private 仓 + 自动补 .cnb.yml）</span>
+          </label>
+          <label class="chat-radio-item">
+            <input type="radio" name="chatPersistMode" value="shared">
+            <span>存到公共私有 Secret 文件（无损保留其他 Key）</span>
+          </label>
+        </div>
+      </div>
+      <div id="chatCfgSecretTargets" hidden>
+        <div class="chat-cfg-field">
+          <label for="chatCfgSecretsRepo">私有 Secret 仓库 (owner/repo)</label>
+          <input id="chatCfgSecretsRepo" type="text" autocomplete="off" spellcheck="false" placeholder="owner/secrets">
+        </div>
+        <div class="chat-cfg-field">
+          <label for="chatCfgSecretsFile">Secret 文件名 (.yml)</label>
+          <input id="chatCfgSecretsFile" type="text" autocomplete="off" spellcheck="false" placeholder="clouddive-chat-default.yml">
+        </div>
+      </div>
+      <div id="chatCfgPersistHint" class="drawer-hint"></div>
+      <div class="drawer-row">
+        <button id="chatCfgSaveBtn" type="button" class="drawer-btn primary">保存配置</button>
+        <button id="chatCfgClearOverrideBtn" type="button" class="drawer-btn danger" hidden>清除内存覆盖</button>
+      </div>
+      <div id="chatCfgFeedback" class="drawer-hint" role="status"></div>
+    </div>
+    <div id="chatMessages" role="log" aria-live="polite"></div>
+    <div id="chatHandoffNotice" hidden>
+      <span>人工接管中，操作完成后点击交还控制权</span>
+      <button id="chatHandoffReturnBtn" type="button" class="drawer-btn mini primary">Return to Agent</button>
+    </div>
+    <div id="chatComposer">
+      <textarea id="chatInput" rows="2" placeholder="用自然语言指挥云桌面… (Enter 发送，Shift+Enter 换行)" spellcheck="false"></textarea>
+      <div id="chatComposerBar">
+        <label class="chat-attach-label">
+          <input id="chatAttachScreen" type="checkbox">
+          <span>附带画面截图</span>
+        </label>
+        <div class="drawer-row">
+          <button id="chatSendBtn" type="button" class="drawer-btn primary">发送</button>
+          <button id="chatStopBtn" type="button" class="drawer-btn danger" hidden>⏹ 停止</button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="drawerPaneFiles" class="drawer-pane" role="tabpanel" data-pane="files">
     <div class="drawer-row">
       <button id="drawerJumpDownloads" type="button" class="drawer-btn">downloads</button>
       <button id="drawerJumpRoot" type="button" class="drawer-btn">/workspace</button>
@@ -890,6 +1105,7 @@
 <div id="hud">
   <span id="dot"></span>
   <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
+  <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
   <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
   <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
   <div id="hudExtras">
@@ -905,13 +1121,14 @@
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
     <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
     <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
-    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（文件 / 剪贴板 / 终端 / 设置）">工具</button>
+    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
   </div>
 </div>
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
 import { createVoiceSession } from "./live-audio.mjs";
 import { createDesktopAudioPlayer } from "./viewer-audio.mjs";
+import { createChatController } from "./viewer-chat.mjs";
 import { createToolDrawerController } from "./viewer-drawer.mjs";
 import {
   DEFAULT_DESK_W,
@@ -993,6 +1210,7 @@ const directBtn = document.getElementById("directBtn");
 const modeBtn = document.getElementById("modeBtn");
 const zoomBtn = document.getElementById("zoomBtn");
 const kbBtn = document.getElementById("kbBtn");
+const chatBtn = document.getElementById("chatBtn");
 const toolsBtn = document.getElementById("toolsBtn");
 const mobileInput = document.getElementById("mobileInput");
 const toastEl = document.getElementById("toast");
@@ -1123,6 +1341,7 @@ function autoCollapseHudIfMobile() {
 const initialOverlayVisible = loadInitialOverlayVisibility(params);
 let toolDrawerOpen = false;
 let toolDrawerCtrl = null;
+let chatCtrl = null;
 
 let hudCollapsed = isCompactViewport();
 let landscapeFill = params.get("landscape") === "1";
@@ -1706,7 +1925,9 @@ function updateHud() {
         : "点击开启云桌面音频回传（默认静音，按需采集）";
   }
   kbBtn.disabled = controlsDisabled;
+  if (chatBtn) chatBtn.disabled = controlsDisabled;
   toolsBtn.disabled = controlsDisabled;
+  chatCtrl?.syncLifecycle();
   voiceBtn.disabled = controlsDisabled;
   barVoiceBtn.disabled = controlsDisabled;
   voiceProviderSelect.disabled = controlsDisabled;
@@ -1749,6 +1970,10 @@ function updateHud() {
   barZoomBtn.classList.toggle("on", zoom > 1.05);
 
   kbBtn.className = mobileBarOpen ? "feature-on" : "secondary";
+  if (chatBtn) {
+    const chatOpen = Boolean(toolDrawerOpen && toolDrawerCtrl?.getActiveTab?.() === "chat");
+    chatBtn.className = chatOpen ? "feature-on" : "secondary";
+  }
   toolsBtn.className = toolDrawerOpen ? "feature-on" : "secondary";
   if (resBadgeEl) {
     resBadgeEl.disabled = controlsDisabled;
@@ -3447,6 +3672,15 @@ voiceTextForm.addEventListener("submit", (e) => {
   }
 });
 
+chatCtrl = createChatController({
+  withTicket,
+  showToast,
+  getLifecyclePhase: () => lifecyclePhase,
+  onReturnToAgent: async () => {
+    if (control) await setBrowserControl(false);
+  },
+});
+
 // ---------------------------------------------------------------------------
 // Collapsible Lightweight Web Tool Drawer (delegated to ./viewer-drawer.mjs)
 // ---------------------------------------------------------------------------
@@ -3502,11 +3736,27 @@ toolDrawerCtrl = createToolDrawerController({
       voiceCollapseBtn.textContent = "字幕";
     }
   },
+  onChatTabActivate: () => {
+    void chatCtrl.refresh().then(() => {
+      if (toolDrawerCtrl?.isOpen() && toolDrawerCtrl.getActiveTab() === "chat") {
+        chatCtrl.focusInput();
+      }
+    });
+  },
   onDrawerOpenChange: (open) => {
     toolDrawerOpen = Boolean(open);
     if (toolDrawerOpen) activeDrag = null;
     updateHud();
   },
+});
+
+chatBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  if (toolDrawerCtrl.isOpen() && toolDrawerCtrl.getActiveTab() === "chat") {
+    toolDrawerCtrl.setOpen(false);
+  } else {
+    toolDrawerCtrl.setOpen(true, { tab: "chat" });
+  }
 });
 
 toolsBtn.addEventListener("click", () => {

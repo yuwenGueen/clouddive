@@ -27,7 +27,7 @@ if [ ! -e "$RUNTIME_DIR/viewer/index.html" ] && [ -f "$RUNTIME_DIR/viewer.html" 
   mkdir -p "$RUNTIME_DIR/viewer"
   cp -f "$RUNTIME_DIR/viewer.html" "$RUNTIME_DIR/viewer/index.html"
 fi
-for _vmod in viewer-math.mjs viewer-overlay.mjs viewer-drawer.mjs viewer-audio.mjs live-audio.mjs; do
+for _vmod in viewer-math.mjs viewer-overlay.mjs viewer-drawer.mjs viewer-chat.mjs viewer-audio.mjs live-audio.mjs; do
   if [ -f "$RUNTIME_DIR/$_vmod" ]; then
     mkdir -p "$RUNTIME_DIR/viewer"
     cp -f "$RUNTIME_DIR/$_vmod" "$RUNTIME_DIR/viewer/$_vmod"

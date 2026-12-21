@@ -154,6 +154,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
     && cp -f /opt/clouddive/runtime/viewer-math.mjs /opt/clouddive/runtime/viewer/viewer-math.mjs \
     && cp -f /opt/clouddive/runtime/viewer-overlay.mjs /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
     && cp -f /opt/clouddive/runtime/viewer-drawer.mjs /opt/clouddive/runtime/viewer/viewer-drawer.mjs \
+    && cp -f /opt/clouddive/runtime/viewer-chat.mjs /opt/clouddive/runtime/viewer/viewer-chat.mjs \
     && cp -f /opt/clouddive/runtime/viewer-audio.mjs /opt/clouddive/runtime/viewer/viewer-audio.mjs \
     && cp -f /opt/clouddive/runtime/live-audio.mjs /opt/clouddive/runtime/viewer/live-audio.mjs \
     && ln -sfn /usr/share/novnc/core /opt/clouddive/runtime/viewer/core \
@@ -192,6 +193,7 @@ RUN node -v | grep -q '^v22\.' \
     && test -f /opt/clouddive/runtime/viewer/viewer-math.mjs \
     && test -f /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
     && test -f /opt/clouddive/runtime/viewer/viewer-drawer.mjs \
+    && test -f /opt/clouddive/runtime/viewer/viewer-chat.mjs \
     && test -f /opt/clouddive/runtime/viewer/viewer-audio.mjs \
     && test -f /opt/clouddive/runtime/viewer/live-audio.mjs \
     && test ! -e /opt/clouddive/runtime/computer.py \
@@ -212,6 +214,7 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/viewer-math.mjs \
     && node --check /opt/clouddive/runtime/viewer-overlay.mjs \
     && node --check /opt/clouddive/runtime/viewer-drawer.mjs \
+    && node --check /opt/clouddive/runtime/viewer-chat.mjs \
     && node --check /opt/clouddive/runtime/viewer-audio.mjs \
     && node --check /opt/clouddive/runtime/resolution.mjs \
     && test -x /usr/local/bin/clouddive-boot \
@@ -224,6 +227,8 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/live-tasks.mjs \
     && node --check /opt/clouddive/runtime/live-audio.mjs \
     && node --check /opt/clouddive/runtime/live-engine.mjs \
+    && node --check /opt/clouddive/runtime/chat-secrets.mjs \
+    && node --check /opt/clouddive/runtime/chat-agent.mjs \
     && node --check /opt/clouddive/runtime/web-search.mjs \
     && python3 -B -m py_compile \
          /opt/clouddive/runtime/state.py \
