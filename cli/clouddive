@@ -214,6 +214,105 @@ LIVE_SECRET_ENV_KEYS = (
     "CLOUDDIVE_LIVE_API_KEY",
 )
 
+CHAT_PROVIDER_ORDER = ("qwen", "deepseek", "ark", "zhipu", "openai", "gemini", "openrouter", "custom")
+VALID_CHAT_SCOPES = ("independent", "shared", "local")
+CHAT_PROVIDERS = {
+    "qwen": {
+        "id": "qwen",
+        "label": "通义千问 (Qwen / 阿里云百炼)",
+        "envKeys": ("DASHSCOPE_API_KEY",),
+        "defaultBaseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "defaultModel": "qwen-plus",
+        "defaultVisionModel": "qwen-vl-max",
+        "apiKeyRequired": True,
+    },
+    "deepseek": {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "envKeys": ("DEEPSEEK_API_KEY",),
+        "defaultBaseUrl": "https://api.deepseek.com/v1",
+        "defaultModel": "deepseek-chat",
+        "defaultVisionModel": "",
+        "apiKeyRequired": True,
+    },
+    "ark": {
+        "id": "ark",
+        "label": "火山方舟 (豆包 / Ark)",
+        "envKeys": ("ARK_API_KEY", "VOLC_API_KEY", "DOUBAO_API_KEY", "VOLCENGINE_API_KEY"),
+        "defaultBaseUrl": "https://ark.cn-beijing.volces.com/api/v3",
+        "defaultModel": "",
+        "defaultVisionModel": "",
+        "apiKeyRequired": True,
+    },
+    "zhipu": {
+        "id": "zhipu",
+        "label": "智谱 AI (GLM)",
+        "envKeys": ("ZHIPU_API_KEY",),
+        "defaultBaseUrl": "https://open.bigmodel.cn/api/paas/v4",
+        "defaultModel": "glm-4-plus",
+        "defaultVisionModel": "glm-4v-plus",
+        "apiKeyRequired": True,
+    },
+    "openai": {
+        "id": "openai",
+        "label": "OpenAI",
+        "envKeys": ("OPENAI_API_KEY",),
+        "defaultBaseUrl": "https://api.openai.com/v1",
+        "defaultModel": "gpt-4o-mini",
+        "defaultVisionModel": "gpt-4o-mini",
+        "apiKeyRequired": True,
+    },
+    "gemini": {
+        "id": "gemini",
+        "label": "Google Gemini",
+        "envKeys": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        "defaultBaseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "defaultModel": "gemini-2.5-flash",
+        "defaultVisionModel": "gemini-2.5-flash",
+        "apiKeyRequired": True,
+    },
+    "openrouter": {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "envKeys": ("OPENROUTER_API_KEY",),
+        "defaultBaseUrl": "https://openrouter.ai/api/v1",
+        "defaultModel": "openai/gpt-4o-mini",
+        "defaultVisionModel": "openai/gpt-4o-mini",
+        "apiKeyRequired": True,
+    },
+    "custom": {
+        "id": "custom",
+        "label": "自定义 OpenAI 兼容接口",
+        "envKeys": ("CLOUDDIVE_CHAT_API_KEY",),
+        "defaultBaseUrl": "",
+        "defaultModel": "",
+        "defaultVisionModel": "",
+        "apiKeyRequired": False,
+    },
+}
+CHAT_CONFIG_ENV_KEYS = (
+    "CLOUDDIVE_CHAT_PROVIDER",
+    "CLOUDDIVE_CHAT_BASE_URL",
+    "CLOUDDIVE_CHAT_MODEL",
+    "CLOUDDIVE_CHAT_VISION_MODEL",
+    "CLOUDDIVE_CHAT_SECRETS_REPO",
+    "CLOUDDIVE_CHAT_SECRETS_FILE",
+)
+CHAT_SECRET_ENV_KEYS = (
+    "CLOUDDIVE_CHAT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ARK_API_KEY",
+    "VOLC_API_KEY",
+    "DOUBAO_API_KEY",
+    "VOLCENGINE_API_KEY",
+    "ZHIPU_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+)
+
 
 class CloudDiveError(Exception):
     """Structured operational error used across CLI and MCP modes."""
@@ -1118,6 +1217,97 @@ def collect_effective_live_env(cfg, *, env_override=None):
     env = env_override if env_override is not None else (cfg.get("_env") if cfg.get("_env") is not None else os.environ)
     merged = collect_file_live_env(cfg)
     for k in (*LIVE_CONFIG_ENV_KEYS, *LIVE_SECRET_ENV_KEYS):
+        val = str(env.get(k) or "").strip()
+        if val:
+            merged[k] = val
+    return merged
+
+
+def _mask_api_key(key):
+    s = str(key or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "****"
+    if len(s) <= 8:
+        return f"****{s[-2:]}"
+    return f"****{s[-4:]}"
+
+
+def _validate_http_url(url, label="--base-url"):
+    val = _validate_single_line(url, label)
+    if any(ch.isspace() for ch in val):
+        raise CloudDiveError(f"Invalid {label} '{val}': must not contain whitespace.")
+    parsed = urllib.parse.urlparse(val)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise CloudDiveError(f"Invalid {label} '{val}'. Expected an http:// or https:// URL.")
+    return val.rstrip("/")
+
+
+def _validate_chat_repo_slug(raw, label="--secrets-repo"):
+    val = _validate_single_line(raw, label).strip("/")
+    parts = val.split("/")
+    if len(parts) < 2:
+        raise CloudDiveError(f"Invalid {label} '{raw}'. Expected '<owner>/<repo>' format.")
+    for part in parts:
+        if not part or part in (".", "..", "-") or not re.fullmatch(r"[A-Za-z0-9._-]+", part):
+            raise CloudDiveError(f"Invalid {label} '{raw}'.")
+    return val
+
+
+def _validate_chat_secrets_filename(raw, label="--secrets-file"):
+    val = _validate_single_line(raw, label).lstrip("/")
+    if not re.search(r"\.ya?ml$", val, flags=re.IGNORECASE):
+        raise CloudDiveError(f"Invalid {label} '{raw}'. Must end with .yml or .yaml.")
+    for part in val.split("/"):
+        if not part or part in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", part):
+            raise CloudDiveError(f"Invalid {label} '{raw}'.")
+    return val
+
+
+def collect_file_chat_env(cfg):
+    """Collect chat configuration & keys from config.env / secrets.env hierarchy."""
+    paths = cfg["_paths"]
+    meta = cfg.get("_profile_meta") or {}
+    cfg_files = []
+    sec_files = []
+
+    def _add_unique(lst, path):
+        if path and path not in lst:
+            lst.append(path)
+
+    if meta.get("explicit_config_dir"):
+        _add_unique(cfg_files, paths["config_file"])
+        _add_unique(sec_files, paths["secrets_file"])
+    else:
+        _add_unique(cfg_files, meta.get("root_config_file"))
+        _add_unique(sec_files, meta.get("root_secrets_file"))
+        if not meta.get("is_default_project", True):
+            _add_unique(cfg_files, meta.get("project_config_file"))
+            _add_unique(sec_files, meta.get("project_secrets_file"))
+        _add_unique(cfg_files, paths["config_file"])
+        _add_unique(sec_files, paths["secrets_file"])
+
+    merged = {}
+    for cpath in cfg_files:
+        parsed = parse_env_file(cpath)
+        for k in CHAT_CONFIG_ENV_KEYS:
+            val = str(parsed.get(k) or "").strip()
+            if val:
+                merged[k] = val
+    for spath in sec_files:
+        parsed = parse_env_file(spath)
+        for k in CHAT_SECRET_ENV_KEYS:
+            val = str(parsed.get(k) or "").strip()
+            if val:
+                merged[k] = val
+    return merged
+
+
+def collect_effective_chat_env(cfg, *, env_override=None):
+    env = env_override if env_override is not None else (cfg.get("_env") if cfg.get("_env") is not None else os.environ)
+    merged = collect_file_chat_env(cfg)
+    for k in (*CHAT_CONFIG_ENV_KEYS, *CHAT_SECRET_ENV_KEYS):
         val = str(env.get(k) or "").strip()
         if val:
             merged[k] = val
@@ -4814,6 +5004,744 @@ def patch_cnb_yaml_spec(raw_yaml, *, cpus=None, resolution=None):
     if not changes:
         return raw_yaml, []
     return "".join(lines), changes
+
+
+def _unquote_yaml_scalar(raw):
+    s = str(raw or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return json.loads(s)
+        except Exception:
+            return s[1:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _glob_matches_slug(pattern, slug):
+    pat = str(pattern or "").strip()
+    target = str(slug or "").strip()
+    if not pat or not target:
+        return False
+    if pat == target:
+        return True
+    regex = "^" + re.escape(pat).replace(r"\*", ".*") + "$"
+    return bool(re.match(regex, target, flags=re.IGNORECASE))
+
+
+def merge_cnb_secrets_yaml(existing_yaml="", updates=None, *, allow_slug="", is_new_file=False):
+    """Losslessly merge top-level key/value entries into a CNB secrets YAML file."""
+    raw = str(existing_yaml or "")
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines(keepends=True) if raw else []
+    if not lines and is_new_file:
+        lines.append(f"# CloudDive AI Chat Secrets (managed by CloudDive){eol}")
+
+    changed = False
+    if allow_slug:
+        allow_idx = -1
+        allow_rest = ""
+        for idx, line in enumerate(lines):
+            body, _ = _yaml_split_eol(line)
+            if _yaml_blank_or_comment(body):
+                continue
+            if _yaml_indent(body) == 0:
+                m = re.match(r"^allow_slugs\s*:\s*(.*)$", body)
+                if m:
+                    allow_idx = idx
+                    allow_rest = m.group(1).strip()
+                    break
+        if allow_idx < 0:
+            if is_new_file:
+                ins = 0
+                while ins < len(lines) and _yaml_split_eol(lines[ins])[0].strip().startswith("#"):
+                    ins += 1
+                lines.insert(ins, f"allow_slugs: [{json.dumps(allow_slug, ensure_ascii=False)}]{eol}")
+                changed = True
+        else:
+            flow_m = re.match(r"^\[(.*)\](?:\s*#.*)?$", allow_rest)
+            if flow_m:
+                existing_slugs = [
+                    _unquote_yaml_scalar(x) for x in flow_m.group(1).split(",") if _unquote_yaml_scalar(x)
+                ]
+                if not any(_glob_matches_slug(p, allow_slug) for p in existing_slugs):
+                    next_list = ", ".join(json.dumps(x, ensure_ascii=False) for x in (*existing_slugs, allow_slug))
+                    _, leol = _yaml_split_eol(lines[allow_idx])
+                    lines[allow_idx] = f"allow_slugs: [{next_list}]{leol or eol}"
+                    changed = True
+            elif not allow_rest or allow_rest.startswith("#"):
+                end_idx = _yaml_block_end(lines, allow_idx + 1, 0, allow_same_indent_seq=True)
+                existing_slugs = []
+                item_indent = "  "
+                last_item_idx = allow_idx
+                for i in range(allow_idx + 1, end_idx):
+                    body, _ = _yaml_split_eol(lines[i])
+                    if _yaml_blank_or_comment(body):
+                        continue
+                    im = re.match(r"^(\s*)-\s+(.*)$", body)
+                    if im:
+                        item_indent = im.group(1)
+                        last_item_idx = i
+                        existing_slugs.append(_unquote_yaml_scalar(re.sub(r"\s+#.*$", "", im.group(2))))
+                if not any(_glob_matches_slug(p, allow_slug) for p in existing_slugs):
+                    lb, le = _yaml_split_eol(lines[last_item_idx])
+                    if not le:
+                        lines[last_item_idx] = lb + eol
+                    lines.insert(last_item_idx + 1, f"{item_indent}- {json.dumps(allow_slug, ensure_ascii=False)}{eol}")
+                    changed = True
+            else:
+                single = _unquote_yaml_scalar(re.sub(r"\s+#.*$", "", allow_rest))
+                if not _glob_matches_slug(single, allow_slug):
+                    _, leol = _yaml_split_eol(lines[allow_idx])
+                    lines[allow_idx] = (
+                        f"allow_slugs: [{json.dumps(single, ensure_ascii=False)}, "
+                        f"{json.dumps(allow_slug, ensure_ascii=False)}]{leol or eol}"
+                    )
+                    changed = True
+
+    remaining = {}
+    for k, v in (updates or {}).items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
+            raise CloudDiveError(f"Invalid YAML env key '{k}'.")
+        remaining[str(k)] = None if v is None else str(v)
+
+    handled = set()
+    i = 0
+    while i < len(lines):
+        body, leol = _yaml_split_eol(lines[i])
+        if _yaml_blank_or_comment(body) or body.startswith((" ", "\t")):
+            i += 1
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:(.*)$", body)
+        if not m:
+            i += 1
+            continue
+        key = m.group(1)
+        if key in handled:
+            lines.pop(i)
+            changed = True
+            continue
+        if key not in remaining:
+            i += 1
+            continue
+        next_val = remaining.pop(key)
+        handled.add(key)
+        if next_val is None:
+            lines.pop(i)
+            changed = True
+            continue
+        formatted = f"{key}: {json.dumps(next_val, ensure_ascii=False)}"
+        cur_val = _unquote_yaml_scalar(m.group(2).strip())
+        if cur_val != next_val or body != formatted:
+            lines[i] = f"{formatted}{leol or eol}"
+            changed = True
+        i += 1
+
+    to_append = [f"{k}: {json.dumps(v, ensure_ascii=False)}{eol}" for k, v in remaining.items() if v is not None]
+    if to_append:
+        if lines:
+            lb, le = _yaml_split_eol(lines[-1])
+            if not le:
+                lines[-1] = lb + eol
+        lines.extend(to_append)
+        changed = True
+
+    out_text = "".join(lines)
+    return out_text, (changed or out_text != raw)
+
+
+def patch_cnb_yml_imports(raw_yaml, import_url):
+    """Losslessly ensure `import_url` is present under `$ -> vscode[0] -> imports` in `.cnb.yml`.
+
+    Supports block list, single-string scalar, inline flow list `[...]`, and missing `imports:` section.
+    """
+    target_url = _validate_http_url(import_url, "import_url")
+    eol = "\r\n" if "\r\n" in raw_yaml else "\n"
+    lines = raw_yaml.splitlines(keepends=True)
+
+    def _ensure_eol(idx):
+        b, le = _yaml_split_eol(lines[idx])
+        if not le:
+            lines[idx] = b + eol
+
+    found = _find_cnb_vscode_item_section(lines, "imports")
+    if found is None:
+        docker_found = _find_cnb_vscode_item_section(lines, "docker")
+        if docker_found is None:
+            raise CloudDiveError(
+                "Cannot safely update .cnb.yml imports: missing both 'imports:' and 'docker:' anchors under '$ -> vscode'."
+            )
+        _, key_indent, sec_end, _ = docker_found
+        if sec_end > 0:
+            _ensure_eol(sec_end - 1)
+        pad = " " * key_indent
+        lines.insert(sec_end, f"{pad}imports:{eol}")
+        lines.insert(sec_end + 1, f"{pad}  - {target_url}{eol}")
+        return "".join(lines), True
+
+    hdr_idx, key_indent, sec_end, val_rest = found
+    rest = val_rest.strip()
+    hdr_body, hdr_eol = _yaml_split_eol(lines[hdr_idx])
+    imp_pos = hdr_body.index("imports:") + len("imports:")
+    key_prefix = hdr_body[:imp_pos]
+    item_pad = " " * (key_indent + 2)
+
+    flow_m = re.match(r"^\[(.*)\](\s*#.*)?$", rest)
+    if flow_m:
+        existing = [_unquote_yaml_scalar(x) for x in flow_m.group(1).split(",") if _unquote_yaml_scalar(x)]
+        if target_url in existing:
+            return raw_yaml, False
+        comment = flow_m.group(2) or ""
+        repl = [
+            f"{key_prefix}{comment}{hdr_eol or eol}",
+            *(f"{item_pad}- {u}{eol}" for u in existing),
+            f"{item_pad}- {target_url}{eol}",
+        ]
+        lines[hdr_idx:hdr_idx + 1] = repl
+        return "".join(lines), True
+
+    if rest and not rest.startswith("#"):
+        cm = re.match(r'^((?:"(?:\\.|[^"])*"|\'(?:\'\'|[^\'])*\'|[^#]*?))(\s+#.*)?$', rest)
+        raw_single = cm.group(1).strip() if cm else rest
+        comment = (cm.group(2) or "") if cm else ""
+        existing_single = _unquote_yaml_scalar(raw_single)
+        if existing_single == target_url:
+            return raw_yaml, False
+        repl = [
+            f"{key_prefix}{comment}{hdr_eol or eol}",
+            f"{item_pad}- {existing_single}{eol}",
+            f"{item_pad}- {target_url}{eol}",
+        ]
+        lines[hdr_idx:hdr_idx + 1] = repl
+        return "".join(lines), True
+
+    last_item_idx = hdr_idx
+    detected_pad = item_pad
+    existing = []
+    for i in range(hdr_idx + 1, sec_end):
+        body, _ = _yaml_split_eol(lines[i])
+        if _yaml_blank_or_comment(body):
+            continue
+        im = re.match(r"^(\s*)-\s+(.*)$", body)
+        if im:
+            detected_pad = im.group(1)
+            last_item_idx = i
+            val = _unquote_yaml_scalar(re.sub(r"\s+#.*$", "", im.group(2)))
+            if val:
+                existing.append(val)
+    if target_url in existing:
+        return raw_yaml, False
+    _ensure_eol(last_item_idx)
+    lines.insert(last_item_idx + 1, f"{detected_pad}- {target_url}{eol}")
+    return "".join(lines), True
+
+
+def _verify_cnb_private_repo(cfg, repo_slug):
+    """STRICT CNB private repository gate before writing any secrets or .cnb.yml."""
+    clean_repo = _validate_chat_repo_slug(repo_slug, "repo")
+    cnb_token = str(cfg.get("CNB_TOKEN") or "").strip()
+    if not cnb_token:
+        raise CloudDiveError(
+            _format_missing_cnb_token_error(
+                f"SECURITY REFUSAL: CNB_TOKEN is required to verify private visibility of '{clean_repo}'."
+            )
+        )
+    encoded_repo = _encode_slug_path(clean_repo)
+    st, data = cnb_api(cfg, "GET", f"/{encoded_repo}")
+    if st != 200 or not isinstance(data, dict):
+        raise CloudDiveError(
+            f"SECURITY REFUSAL: Cannot verify CNB repository '{clean_repo}' is private (HTTP {st}: "
+            f"{_sanitize_secret_text(data, cnb_token)}). Refusing to write secrets."
+        )
+    vis_raw = data.get("visibility_level")
+    if vis_raw is None:
+        vis_raw = data.get("visibility")
+    if str(vis_raw or "").strip().lower() != "private":
+        raise CloudDiveError(
+            f"SECURITY REFUSAL: CNB repository '{clean_repo}' has visibility='{vis_raw or 'unknown'}' "
+            "(must be 'private'). Refusing to write secrets to a non-private repository!"
+        )
+    return data
+
+
+def _cnb_commit_and_push_file(cfg, *, repo_slug, branch, rel_file, transform_fn, commit_msg, repo_info=None, env=None):
+    cnb_token = str(cfg.get("CNB_TOKEN") or "").strip()
+    api_endpoint = str(cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
+    remote_url = _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=repo_info, env=env)
+    with _cnb_git_session(cnb_token=cnb_token, env=env, prefix="clouddive-chat-secret-") as (tmp_root, run_git):
+        work_dir = tmp_root / "repo"
+        target_branch = branch or DEFAULT_BRANCH
+        ls_proc = run_git(["ls-remote", "--heads", remote_url, target_branch], check=False)
+        has_branch = ls_proc.returncode == 0 and bool(ls_proc.stdout.strip())
+        if has_branch:
+            run_git(["clone", "--depth", "1", "--branch", target_branch, "--single-branch", remote_url, str(work_dir)])
+        else:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            run_git(["init"], cwd=work_dir)
+            run_git(["checkout", "-B", target_branch], cwd=work_dir)
+            run_git(["remote", "add", "origin", remote_url], cwd=work_dir)
+
+        target_path = (work_dir / rel_file).resolve()
+        if not str(target_path).startswith(str(work_dir.resolve()) + os.sep):
+            raise CloudDiveError(f"Unsafe target file path '{rel_file}'.")
+        existed = target_path.is_file()
+        existing_text = target_path.read_text("utf-8") if existed else ""
+        next_text, changed = transform_fn(existing_text, existed)
+        if not changed and existed:
+            return {"updated": False, "created": False}
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(next_text, encoding="utf-8")
+        run_git(["add", rel_file], cwd=work_dir)
+        diff_proc = run_git(["diff", "--cached", "--quiet"], cwd=work_dir, check=False)
+        if diff_proc.returncode == 0:
+            return {"updated": False, "created": False}
+        run_git(
+            [
+                "-c", "commit.gpgsign=false",
+                "-c", "core.autocrlf=false",
+                "-c", "user.name=CloudDive",
+                "-c", "user.email=clouddive@noreply.local",
+                "commit", "-m", commit_msg,
+            ],
+            cwd=work_dir,
+        )
+        if has_branch:
+            run_git(["push", "origin", f"HEAD:{target_branch}"], cwd=work_dir)
+        else:
+            run_git(["push", "-u", "origin", target_branch], cwd=work_dir)
+        return {"updated": True, "created": not existed}
+
+
+def _cnb_web_base(api_endpoint):
+    parsed = urllib.parse.urlparse(str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/"))
+    host = parsed.netloc
+    if host.startswith("api."):
+        host = host[4:]
+    scheme = parsed.scheme or "https"
+    return f"{scheme}://{host}"
+
+
+def _try_resolve_running_active(cfg):
+    """Best-effort resolve an already-running workspace without waking stopped instances."""
+    if not str(cfg.get("CLOUDDIVE_REPO") or "").strip() or not str(cfg.get("CLOUDDIVE_API_TOKEN") or "").strip():
+        return None
+    try:
+        return resolve_active(cfg)
+    except Exception:
+        return None
+
+
+def op_chat_setup(
+    cfg,
+    *,
+    provider=None,
+    base_url=None,
+    model=None,
+    vision_model=None,
+    api_key=None,
+    scope="independent",
+    secrets_repo=None,
+    secrets_file=None,
+    apply_live=None,
+):
+    """Configure AI Chat provider/model/key with independent/shared/local secret persistence and optional live hot-push."""
+    paths = cfg["_paths"]
+    env = cfg.get("_env") if cfg.get("_env") is not None else os.environ
+    meta = cfg.get("_profile_meta") or {}
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    branch = str(cfg.get("CLOUDDIVE_BRANCH") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
+    project = meta.get("project", DEFAULT_PROJECT)
+    profile = meta.get("profile", "default")
+    identity = meta.get("identity") or format_identity(project, profile)
+
+    final_scope = str(scope or "independent").strip().lower()
+    if final_scope not in VALID_CHAT_SCOPES:
+        raise CloudDiveError(f"Unsupported --scope '{scope}'. Use one of: {', '.join(VALID_CHAT_SCOPES)}.")
+
+    effective_before = collect_effective_chat_env(cfg, env_override=env)
+    existing_provider = str(effective_before.get("CLOUDDIVE_CHAT_PROVIDER") or "").strip().lower()
+    final_provider = str(provider or existing_provider or "qwen").strip().lower()
+    if final_provider not in CHAT_PROVIDERS:
+        raise CloudDiveError(
+            f"Unsupported chat provider '{final_provider}'. Use one of: {', '.join(CHAT_PROVIDER_ORDER)}."
+        )
+    spec = CHAT_PROVIDERS[final_provider]
+    same_provider = existing_provider == final_provider
+
+    if base_url is not None and str(base_url).strip() != "":
+        final_base_url = _validate_http_url(base_url, "--base-url")
+    elif same_provider and effective_before.get("CLOUDDIVE_CHAT_BASE_URL"):
+        final_base_url = _validate_http_url(effective_before["CLOUDDIVE_CHAT_BASE_URL"], "CLOUDDIVE_CHAT_BASE_URL")
+    else:
+        final_base_url = spec["defaultBaseUrl"]
+    if not final_base_url:
+        raise CloudDiveError(f"Provider '{final_provider}' requires --base-url (e.g. https://your-host/v1).")
+
+    if model is not None:
+        final_model = _validate_single_line(model, "--model") if str(model).strip() else ""
+    elif same_provider and effective_before.get("CLOUDDIVE_CHAT_MODEL"):
+        final_model = _validate_single_line(effective_before["CLOUDDIVE_CHAT_MODEL"], "CLOUDDIVE_CHAT_MODEL")
+    else:
+        final_model = spec["defaultModel"]
+
+    if vision_model is not None:
+        final_vision_model = _validate_single_line(vision_model, "--vision-model") if str(vision_model).strip() else ""
+    elif same_provider and effective_before.get("CLOUDDIVE_CHAT_VISION_MODEL"):
+        final_vision_model = _validate_single_line(
+            effective_before["CLOUDDIVE_CHAT_VISION_MODEL"], "CLOUDDIVE_CHAT_VISION_MODEL"
+        )
+    else:
+        final_vision_model = spec["defaultVisionModel"]
+
+    new_api_key = _validate_single_line(api_key, "--api-key") if (api_key is not None and str(api_key).strip()) else ""
+    effective_key = new_api_key
+    if not effective_key and same_provider and effective_before.get("CLOUDDIVE_CHAT_API_KEY"):
+        effective_key = str(effective_before["CLOUDDIVE_CHAT_API_KEY"]).strip()
+    if not effective_key:
+        for ek in spec["envKeys"]:
+            if ek == "CLOUDDIVE_CHAT_API_KEY":
+                continue
+            cand = str(effective_before.get(ek) or "").strip()
+            if cand:
+                effective_key = cand
+                break
+
+    if spec["apiKeyRequired"] and not effective_key:
+        raise CloudDiveError(
+            f"Provider '{final_provider}' requires an API key. Pass --api-key-stdin (recommended) or --api-key, "
+            f"or set {spec['envKeys'][0]} in your environment."
+        )
+    if not final_model:
+        raise CloudDiveError(
+            f"Provider '{final_provider}' requires --model (e.g. model name or Ark endpoint ID like ep-...)."
+        )
+
+    remote_result = {"scope": final_scope, "persisted": False}
+    persisted_ind_repo = ""
+    persisted_ind_file = ""
+    if final_scope in ("independent", "shared"):
+        if backend == "github":
+            if not repo or "/" not in repo:
+                raise CloudDiveError("CLOUDDIVE_REPO must be configured in '<owner>/<repo>' format for GitHub Codespaces Secrets.")
+            sync_items = [
+                ("CLOUDDIVE_CHAT_PROVIDER", final_provider),
+                ("CLOUDDIVE_CHAT_BASE_URL", final_base_url),
+                ("CLOUDDIVE_CHAT_MODEL", final_model),
+            ]
+            if final_vision_model:
+                sync_items.append(("CLOUDDIVE_CHAT_VISION_MODEL", final_vision_model))
+            if effective_key:
+                sync_items.append(("CLOUDDIVE_CHAT_API_KEY", effective_key))
+            synced, synced_names, sync_note = _sync_github_live_secrets(
+                repo_slug=repo,
+                github_token=cfg.get("GITHUB_TOKEN") or "",
+                secret_items=sync_items,
+                env=env,
+            )
+            if not synced:
+                raise CloudDiveError(f"Failed to sync Chat secrets to GitHub Codespaces ({repo}): {sync_note}")
+            remote_result = {
+                "scope": final_scope,
+                "backend": "github",
+                "persisted": True,
+                "repo": repo,
+                "syncedSecrets": synced_names,
+            }
+        else:
+            if not repo or "/" not in repo:
+                raise CloudDiveError("CLOUDDIVE_REPO must be configured in '<owner>/<repo>' format for CNB secret persistence.")
+            owner = repo.rsplit("/", 1)[0].strip("/")
+            prof_slug = normalize_profile_repo_slug(profile, fallback="default")
+            active_cfg_map = parse_env_file(paths["config_file"]) if paths["config_file"].is_file() else {}
+            if final_scope == "independent":
+                default_ind_repo = (
+                    str(effective_before.get("CLOUDDIVE_CHAT_SECRETS_REPO") or "").strip().strip("/")
+                    or str(active_cfg_map.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+                    or str(meta.get("secrets_repo") or "").strip().strip("/")
+                    or f"{owner}/secrets"
+                )
+                default_ind_file = (
+                    str(effective_before.get("CLOUDDIVE_CHAT_SECRETS_FILE") or "").strip().lstrip("/")
+                    or (
+                        f"clouddive-chat-{prof_slug}.yml"
+                        if project in ("", DEFAULT_PROJECT)
+                        else f"clouddive-chat-{normalize_profile_repo_slug(project, fallback='proj')}-{prof_slug}.yml"
+                    )
+                )
+                resolved_sf = _resolve_cnb_secrets_target(
+                    secrets_file or "",
+                    secrets_repo or default_ind_repo,
+                    default_ind_file,
+                )
+                target_repo = _validate_chat_repo_slug(secrets_repo or resolved_sf["secrets_repo"], "--secrets-repo")
+                target_file = _validate_chat_secrets_filename(resolved_sf["secrets_filename"], "--secrets-file")
+            else:
+                shared_target = _resolve_cnb_voice_secrets_target(cfg)
+                active_sr = str(active_cfg_map.get("CLOUDDIVE_SECRETS_REPO") or "").strip().strip("/")
+                active_sf = _normalize_cnb_secrets_file(active_cfg_map.get("CLOUDDIVE_SECRETS_FILE", ""), allow_empty=True)
+                resolved_sf = _resolve_cnb_secrets_target(
+                    secrets_file or active_sf or "",
+                    secrets_repo or active_sr or shared_target["secretsRepo"],
+                    shared_target["secretsFileName"],
+                )
+                target_repo = _validate_chat_repo_slug(secrets_repo or resolved_sf["secrets_repo"], "--secrets-repo")
+                target_file = _validate_chat_secrets_filename(resolved_sf["secrets_filename"], "--secrets-file")
+
+            # HARD SECURITY GATE: verify target secrets repo (and runtime repo for independent mode) is PRIVATE.
+            secret_repo_info = _verify_cnb_private_repo(cfg, target_repo)
+            runtime_repo_info = _verify_cnb_private_repo(cfg, repo) if final_scope == "independent" else None
+
+            yaml_updates = {
+                "CLOUDDIVE_CHAT_PROVIDER": final_provider,
+                "CLOUDDIVE_CHAT_BASE_URL": final_base_url,
+                "CLOUDDIVE_CHAT_MODEL": final_model,
+                "CLOUDDIVE_CHAT_VISION_MODEL": final_vision_model or None,
+            }
+            if effective_key:
+                yaml_updates["CLOUDDIVE_CHAT_API_KEY"] = effective_key
+            if final_scope == "independent":
+                yaml_updates["CLOUDDIVE_CHAT_SECRETS_REPO"] = target_repo
+                yaml_updates["CLOUDDIVE_CHAT_SECRETS_FILE"] = target_file
+                persisted_ind_repo = target_repo
+                persisted_ind_file = target_file
+
+            push_res = _cnb_commit_and_push_file(
+                cfg,
+                repo_slug=target_repo,
+                branch=DEFAULT_BRANCH,
+                rel_file=target_file,
+                transform_fn=lambda existing, existed: merge_cnb_secrets_yaml(
+                    existing, yaml_updates, allow_slug=repo, is_new_file=not existed
+                ),
+                commit_msg=f"chore(chat): update CloudDive AI chat secrets ({target_file})",
+                repo_info=secret_repo_info,
+                env=env,
+            )
+
+            api_ep = str(cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
+            import_url = f"{_cnb_web_base(api_ep)}/{target_repo}/-/blob/{DEFAULT_BRANCH}/{target_file}"
+            cnb_yml_updated = False
+            if final_scope == "independent":
+                def _patch_runtime_cnb(existing, existed):
+                    if not existed or not existing.strip():
+                        raise CloudDiveError(f"Cannot patch .cnb.yml in '{repo}' (branch '{branch}'): file not found.")
+                    return patch_cnb_yml_imports(existing, import_url)
+
+                rt_res = _cnb_commit_and_push_file(
+                    cfg,
+                    repo_slug=repo,
+                    branch=branch,
+                    rel_file=".cnb.yml",
+                    transform_fn=_patch_runtime_cnb,
+                    commit_msg=f"chore(chat): import {target_file} in .cnb.yml",
+                    repo_info=runtime_repo_info,
+                    env=env,
+                )
+                cnb_yml_updated = bool(rt_res.get("updated"))
+
+            remote_result = {
+                "scope": final_scope,
+                "backend": "cnb",
+                "persisted": True,
+                "secretsRepo": target_repo,
+                "secretsFile": target_file,
+                "secretsUrl": import_url,
+                "secretFileUpdated": bool(push_res.get("updated")),
+                "secretFileCreated": bool(push_res.get("created")),
+                "runtimeRepo": repo if final_scope == "independent" else None,
+                "cnbYmlUpdated": cnb_yml_updated,
+            }
+
+    # Persist local config.env & 0600 secrets.env after remote security gates succeed
+    update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_PROVIDER", final_provider)
+    update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_BASE_URL", final_base_url)
+    update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_MODEL", final_model)
+    if final_vision_model:
+        update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_VISION_MODEL", final_vision_model)
+    else:
+        remove_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_VISION_MODEL")
+    if persisted_ind_repo:
+        update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_SECRETS_REPO", persisted_ind_repo)
+    if persisted_ind_file:
+        update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_SECRETS_FILE", persisted_ind_file)
+
+    local_key_saved = False
+    if new_api_key:
+        update_env_file_key(
+            paths["secrets_file"],
+            "CLOUDDIVE_CHAT_API_KEY",
+            new_api_key,
+            mode=0o600,
+            default_header="# CloudDive local secrets (chmod 0600 — never commit to Git)",
+        )
+        local_key_saved = True
+
+    # Optional / auto live hot-push via Bearer POST /chat/config (memory-only on gateway)
+    live_applied = False
+    live_note = ""
+    should_try_live = apply_live is True or apply_live is None
+    if should_try_live:
+        active = None
+        if apply_live is True:
+            require_config(cfg)
+            active = resolve_active(cfg)
+        else:
+            active = _try_resolve_running_active(cfg)
+        if active is not None:
+            payload = {
+                "provider": final_provider,
+                "baseUrl": final_base_url,
+                "model": final_model,
+                "visionModel": final_vision_model,
+                "persistMode": "memory",
+            }
+            if effective_key:
+                payload["apiKey"] = effective_key
+            try:
+                st, data = gateway_api(cfg, active, "POST", "/chat/config", payload, timeout=30)
+                if st == 200 and isinstance(data, dict) and data.get("ok"):
+                    live_applied = True
+                else:
+                    err_detail = _sanitize_secret_text(
+                        (data.get("error") if isinstance(data, dict) else str(data)) or f"HTTP {st}",
+                        effective_key,
+                        cfg.get("CLOUDDIVE_API_TOKEN") or "",
+                    )
+                    if apply_live is True:
+                        raise CloudDiveError(f"Live chat config hot-push failed (HTTP {st}): {err_detail}")
+                    live_note = f"Running gateway rejected live chat config update (HTTP {st}): {err_detail}"
+            except CloudDiveError:
+                if apply_live is True:
+                    raise
+                live_note = "Running gateway unreachable for live hot-push; new config will apply on next start."
+            except Exception as err:
+                safe_err = _sanitize_secret_text(str(err), effective_key, cfg.get("CLOUDDIVE_API_TOKEN") or "")
+                if apply_live is True:
+                    raise CloudDiveError(f"Live chat config hot-push failed: {safe_err}")
+                live_note = f"Live hot-push skipped: {safe_err}"
+        else:
+            live_note = "No running workspace detected; config saved for next boot."
+
+    return {
+        "ok": True,
+        "project": project,
+        "profile": profile,
+        "identity": identity,
+        "backend": backend,
+        "repo": repo,
+        "provider": final_provider,
+        "providerLabel": spec["label"],
+        "baseUrl": final_base_url,
+        "model": final_model,
+        "visionModel": final_vision_model,
+        "apiKeyConfigured": bool(effective_key) or (final_provider == "custom"),
+        "apiKeyMask": _mask_api_key(effective_key),
+        "scope": final_scope,
+        "configFile": str(paths["config_file"]),
+        "secretsFile": str(paths["secrets_file"]),
+        "localKeySaved": local_key_saved,
+        "remote": remote_result,
+        "liveApplied": live_applied,
+        **({"liveNote": live_note} if live_note else {}),
+    }
+
+
+def op_chat_status(cfg):
+    """Inspect local and live running cloud AI Chat configuration (strictly masked)."""
+    paths = cfg["_paths"]
+    env = cfg.get("_env") if cfg.get("_env") is not None else os.environ
+    meta = cfg.get("_profile_meta") or {}
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    eff = collect_effective_chat_env(cfg, env_override=env)
+
+    prov = str(eff.get("CLOUDDIVE_CHAT_PROVIDER") or "").strip().lower()
+    if prov not in CHAT_PROVIDERS:
+        prov = ""
+        for pid in CHAT_PROVIDER_ORDER:
+            if pid == "custom":
+                continue
+            if any(eff.get(k) for k in CHAT_PROVIDERS[pid]["envKeys"]):
+                prov = pid
+                break
+        if not prov and eff.get("CLOUDDIVE_CHAT_BASE_URL"):
+            prov = "custom"
+
+    spec = CHAT_PROVIDERS.get(prov) if prov else None
+    key_val = str(eff.get("CLOUDDIVE_CHAT_API_KEY") or "").strip()
+    key_source = "CLOUDDIVE_CHAT_API_KEY" if key_val else ""
+    if not key_val and spec:
+        for ek in spec["envKeys"]:
+            if ek == "CLOUDDIVE_CHAT_API_KEY":
+                continue
+            cand = str(eff.get(ek) or "").strip()
+            if cand:
+                key_val = cand
+                key_source = ek
+                break
+
+    local_base_url = str(eff.get("CLOUDDIVE_CHAT_BASE_URL") or (spec["defaultBaseUrl"] if spec else "")).strip()
+    local_model = str(eff.get("CLOUDDIVE_CHAT_MODEL") or (spec["defaultModel"] if spec else "")).strip()
+    local_vision_model = str(
+        eff.get("CLOUDDIVE_CHAT_VISION_MODEL") or (spec["defaultVisionModel"] if spec else "")
+    ).strip()
+
+    local_info = {
+        "configured": bool(prov and local_base_url and local_model and (prov == "custom" or key_val)),
+        "provider": prov,
+        "providerLabel": spec["label"] if spec else "",
+        "baseUrl": local_base_url,
+        "model": local_model,
+        "visionModel": local_vision_model,
+        "apiKeyConfigured": bool(key_val),
+        "apiKeyMask": _mask_api_key(key_val),
+        "keySource": key_source,
+        "secretsRepo": str(eff.get("CLOUDDIVE_CHAT_SECRETS_REPO") or "").strip(),
+        "secretsFile": str(eff.get("CLOUDDIVE_CHAT_SECRETS_FILE") or "").strip(),
+        "configFile": str(paths["config_file"]),
+        "secretsFilePath": str(paths["secrets_file"]),
+    }
+
+    remote_info = {"running": False}
+    active = _try_resolve_running_active(cfg)
+    if active is not None:
+        try:
+            st, data = gateway_api(cfg, active, "GET", "/chat/config", timeout=15)
+            if st == 200 and isinstance(data, dict) and data.get("ok"):
+                remote_info = {
+                    "running": True,
+                    "configured": bool(data.get("configured")),
+                    "provider": data.get("provider", ""),
+                    "providerLabel": data.get("providerLabel", ""),
+                    "baseUrl": data.get("baseUrl", ""),
+                    "model": data.get("model", ""),
+                    "visionModel": data.get("visionModel", ""),
+                    "apiKeyMask": data.get("apiKeyMask", ""),
+                    "source": data.get("source", ""),
+                    "hasMemoryOverride": bool(data.get("hasMemoryOverride")),
+                    "persistenceCapabilities": data.get("persistenceCapabilities"),
+                }
+            else:
+                remote_info = {"running": True, "available": False, "httpStatus": st}
+        except Exception as err:
+            remote_info = {
+                "running": True,
+                "available": False,
+                "error": _sanitize_secret_text(str(err), cfg.get("CLOUDDIVE_API_TOKEN") or "")[:200],
+            }
+
+    return {
+        "ok": True,
+        "project": meta.get("project", DEFAULT_PROJECT),
+        "profile": meta.get("profile", "default"),
+        "identity": meta.get("identity") or format_identity(meta.get("project", DEFAULT_PROJECT), meta.get("profile", "default")),
+        "backend": backend,
+        "repo": repo,
+        "local": local_info,
+        "remote": remote_info,
+    }
 
 
 def render_cnb_bootstrap_yaml(
@@ -9973,6 +10901,86 @@ def cmd_live_debug(cfg, args):
     print(format_live_debug_output(action, out, session=session))
 
 
+def cmd_chat_setup(cfg, args):
+    api_key = str(getattr(args, "api_key", "") or "")
+    api_key_stdin = bool(getattr(args, "api_key_stdin", False))
+    if api_key and api_key_stdin:
+        raise CloudDiveError("Pass either --api-key or --api-key-stdin, not both.")
+    if api_key_stdin:
+        key_val = sys.stdin.read().strip()
+        if not key_val:
+            raise CloudDiveError("--api-key-stdin received empty input from stdin.")
+        if "\n" in key_val or "\r" in key_val:
+            raise CloudDiveError("--api-key-stdin expects a single-line API key without embedded newlines.")
+        api_key = key_val
+
+    out = op_chat_setup(
+        cfg,
+        provider=getattr(args, "provider", None),
+        base_url=getattr(args, "base_url", None),
+        model=getattr(args, "model", None),
+        vision_model=getattr(args, "vision_model", None),
+        api_key=api_key or None,
+        scope=getattr(args, "scope", "independent"),
+        secrets_repo=getattr(args, "secrets_repo", None),
+        secrets_file=getattr(args, "secrets_file", None),
+        apply_live=getattr(args, "apply_live", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+
+    print("\nCloudDive AI Chat setup summary:")
+    print(f"  Identity:     {out['identity']} ({out['backend']})")
+    print(f"  Provider:     {out['provider']} ({out['providerLabel']})")
+    print(f"  Base URL:     {out['baseUrl']}")
+    print(f"  Model:        {out['model']}")
+    if out.get("visionModel"):
+        print(f"  Vision Model: {out['visionModel']}")
+    print(f"  API Key:      {out['apiKeyMask'] or '(optional / not set)'}")
+    print(f"  Scope:        {out['scope']}")
+    print(f"  Local Config: {out['configFile']}")
+    if out.get("localKeySaved"):
+        print(f"  Local Secret: {out['secretsFile']} (chmod 0600)")
+    rem = out.get("remote") or {}
+    if rem.get("persisted"):
+        if rem.get("backend") == "github":
+            print(f"  GitHub Sync:  {rem['repo']} ({', '.join(rem.get('syncedSecrets') or [])})")
+        else:
+            print(f"  CNB Secret:   {rem['secretsUrl']}")
+            if rem.get("cnbYmlUpdated"):
+                print(f"  .cnb.yml:     Updated imports in {rem['runtimeRepo']}")
+    if out.get("liveApplied"):
+        print("  Live Gateway: ✓ Hot-pushed in memory (active immediately without restart)")
+    elif out.get("liveNote"):
+        print(f"  Live Gateway: {out['liveNote']}")
+
+
+def cmd_chat_status(cfg, args):
+    out = op_chat_status(cfg)
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    loc = out["local"]
+    rem = out["remote"]
+    print(f"CloudDive AI Chat Status ({out['identity']} · {out['backend']}):")
+    print(f"  Local:  configured={loc['configured']} provider={loc['provider'] or '-'} model={loc['model'] or '-'} key={loc['apiKeyMask'] or '-'}")
+    if loc.get("baseUrl"):
+        print(f"          baseUrl={loc['baseUrl']}")
+    if loc.get("secretsRepo") or loc.get("secretsFile"):
+        print(f"          chatSecret={loc.get('secretsRepo') or '-'}/{loc.get('secretsFile') or '-'}")
+    if rem.get("running"):
+        if rem.get("available") is False:
+            print(f"  Cloud:  running (chat endpoint unavailable: {rem.get('error') or rem.get('httpStatus')})")
+        else:
+            print(
+                f"  Cloud:  running · configured={rem.get('configured')} provider={rem.get('provider') or '-'} "
+                f"model={rem.get('model') or '-'} key={rem.get('apiKeyMask') or '-'} source={rem.get('source') or '-'}"
+            )
+    else:
+        print("  Cloud:  not running")
+
+
 def cmd_live(cfg, args):
     require_config(cfg)
     active = resolve_active(cfg)
@@ -10850,6 +11858,34 @@ def build_parser():
     p_lv_debug.add_argument("--session", default="", help="Filter `show` output by voice session ID")
     p_lv_debug.add_argument("--json", action="store_true", help="Print raw JSON from /live/debug")
     p_lv_debug.set_defaults(func=cmd_live_debug)
+
+    p_ch = sub.add_parser("chat", help="Configure and inspect CloudDive built-in AI natural-language Chat Drawer")
+    add_profile_args(p_ch)
+    ch_sub = p_ch.add_subparsers(dest="chat_cmd", required=True)
+
+    p_ch_setup = ch_sub.add_parser("setup", help="Configure AI Chat provider/model/key with independent/shared/local secret persistence and optional live hot-push")
+    add_profile_args(p_ch_setup)
+    p_ch_setup.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
+    p_ch_setup.add_argument("--provider", choices=list(CHAT_PROVIDER_ORDER), default=None, help="AI Chat provider (qwen, deepseek, ark, zhipu, openai, gemini, openrouter, custom)")
+    p_ch_setup.add_argument("--base-url", dest="base_url", default=None, help="OpenAI-compatible Base URL (optional for built-in providers; required for custom)")
+    p_ch_setup.add_argument("--model", default=None, help="Chat model name or Ark endpoint ID (e.g. qwen-plus, deepseek-chat, ep-...)")
+    p_ch_setup.add_argument("--vision-model", dest="vision_model", default=None, help="Optional vision model used when attaching desktop screenshots")
+    p_ch_setup.add_argument("--api-key", dest="api_key", default=None, help="Provider API key (never echoed; prefer --api-key-stdin)")
+    p_ch_setup.add_argument("--api-key-stdin", dest="api_key_stdin", action="store_true", help="Read provider API key securely from stdin")
+    p_ch_setup.add_argument("--scope", choices=list(VALID_CHAT_SCOPES), default="independent", help="Secret persistence scope: independent (default), shared, or local")
+    p_ch_setup.add_argument("--secrets-repo", dest="secrets_repo", default=None, help="Target private CNB secrets repository (owner/repo)")
+    p_ch_setup.add_argument("--secrets-file", dest="secrets_file", default=None, help="Target secrets YAML filename inside the private CNB secrets repository")
+    live_apply_group = p_ch_setup.add_mutually_exclusive_group()
+    live_apply_group.add_argument("--apply-live", dest="apply_live", action="store_true", default=None, help="Force hot-push to the running cloud desktop via Bearer POST /chat/config (fail if not running)")
+    live_apply_group.add_argument("--no-apply-live", dest="apply_live", action="store_false", help="Skip live hot-push even if a cloud desktop is currently running")
+    p_ch_setup.add_argument("--json", action="store_true", help="Output structured JSON (strictly masked, never prints plaintext keys)")
+    p_ch_setup.set_defaults(func=cmd_chat_setup)
+
+    p_ch_status = ch_sub.add_parser("status", help="Inspect local and running cloud AI Chat configuration (strictly masked)")
+    add_profile_args(p_ch_status)
+    p_ch_status.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
+    p_ch_status.add_argument("--json", action="store_true", help="Output structured JSON (strictly masked)")
+    p_ch_status.set_defaults(func=cmd_chat_status)
 
     p_in = sub.add_parser("install", help="Install apt:/pip:/npm: packages and persist them in .clouddive/packages.txt")
     add_profile_args(p_in)
