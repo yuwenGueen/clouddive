@@ -9784,6 +9784,8 @@ def _format_live_debug_row_detail(row):
         parts.append("OK" if row.get("ok") else "ERR")
         if isinstance(row.get("ms"), (int, float)):
             parts.append(f"{int(round(row['ms']))}ms")
+        if isinstance(row.get("exitCode"), int):
+            parts.append(f"exit={row['exitCode']}")
         if row.get("category"):
             parts.append(f"category={row['category']}")
         if isinstance(row.get("timeoutMs"), (int, float)):
@@ -9794,6 +9796,15 @@ def _format_live_debug_row_detail(row):
             parts.append("retried")
         if row.get("stale"):
             parts.append("stale")
+        if row.get("errorSummary"):
+            parts.append(f"err={_format_live_debug_value(row['errorSummary'])}")
+        return " ".join(parts)
+    if ev == "action_nudge":
+        parts = []
+        if row.get("attempt") is not None:
+            parts.append(f"attempt={row['attempt']}")
+        if row.get("text"):
+            parts.append(" ".join(str(row["text"]).splitlines()).strip())
         return " ".join(parts)
     if ev == "turn":
         src = row.get("source")

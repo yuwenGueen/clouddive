@@ -11,6 +11,7 @@ import {
   COPILOT_FUNCTION_DECLARATIONS,
   DEFAULT_LIVE_LANGUAGE,
   PROVIDER_ADAPTERS,
+  buildActionNudgePrompt,
   buildDefaultSystemInstruction,
   isSecretEnvKey,
   connectUpstreamWebSocket,
@@ -18,6 +19,43 @@ import {
 } from "./live-providers.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+const QUESTION_OR_CONFIRM_RE =
+  /(?:要不要|是否(?:需要|要|继续|确认)|需要我(?:帮你|现在)?|要我(?:帮你|现在)?|请确认|确认一下|先确认|告诉我|发我|发给我|请提供|请输入|请问|你想让我|你希望|should\s+i\b|would\s+you\s+like|do\s+you\s+want|please\s+confirm|let\s+me\s+know|could\s+you\s+tell\s+me|which\s+one)/i;
+
+const QUESTION_ENDING_RE =
+  /(?:吗|呢|行吗|好吗|可以吗|对吗|对不对|行不行|好不好|是不是|可不可以)$/;
+
+const HANDOFF_WAIT_RE =
+  /(?:控制权|return\s+to\s+agent|等你(?:操作|登录|扫码|完成|点|回来)|你先(?:操作|登录|扫码|输)|请你(?:操作|登录|扫码|手动)|请手动|人工接管|交还控制|waiting\s+for\s+you|return\s+control|take\s+over|once\s+you(?:'re|\s+are)?\s+(?:done|signed\s+in|logged\s+in))/i;
+
+const CLAUSE_NEGATION_OR_DONE_RE =
+  /(?:无法|没法|不能|做不到|不可用|不支持|办不到|没办法|已经(?:帮你)?(?:完成|搞定|打开|装好|安装|执行|查到|搜到)|刚(?:才)?(?:帮你|替你|为你)|已(?:经)?(?:帮你|完成|搞定|打开|装好|安装|执行|查到|搜到)|好了|完了|过了|cannot|can't|unable\s+to|won't|not\s+able\s+to|tool\s+is\s+unavailable|already\s+(?:done|opened|installed|completed|searched|checked|ran))/i;
+
+const ACTION_PROMISE_ZH_RE =
+  /(?:我这就|这就去|这就帮你|这就来|这就执行|这就打开|这就搜|这就查|这就装|这就试|马上帮你|马上就去|马上去|马上执行|马上打开|马上搜|马上查|马上装|现在就去|现在帮你|现在就帮你|现在执行|现在打开|现在搜|我来帮你|我来执行|我来打开|我来搜|我来查|我来装|先帮你|再试一次|再试一下|换个方式|换一种方式|换种方式|用[^\n，,。]{1,20}再试|去搜一下|去查一下|帮你搜|帮你查|帮你装|帮你安装|帮你打开|帮你执行|帮你点|帮你看下|帮你看一下|帮你操作|试一下安装|重新试一下|重新安装)/;
+
+const ACTION_PROMISE_EN_RE =
+  /\b(?:let\s+me\s+(?:search|check|open|run|install|try|click|look|execute|fetch|find)\b|(?:i'll|i\s+will|i'm\s+going\s+to|i\s+am\s+going\s+to)\s+(?:search|check|open|run|install|try|click|look|execute|retry|do\s+that|handle\s+that)\b|retrying\b|trying\s+(?:again|another\s+way|a\s+different\s+way)\b)/i;
+
+export function looksLikeUnfulfilledActionPromise(text) {
+  const raw = String(text || "").replace(/\s+/g, " ").trim();
+  if (raw.length < 4) return false;
+  if (/[?？]\s*$/.test(raw)) return false;
+  const trimmedEnding = raw.replace(/[。！!…~\s]+$/g, "");
+  if (!trimmedEnding || QUESTION_ENDING_RE.test(trimmedEnding)) return false;
+  if (QUESTION_OR_CONFIRM_RE.test(raw)) return false;
+  if (HANDOFF_WAIT_RE.test(raw)) return false;
+
+  const clauses = raw.split(/[。！!；;，,\n]+/).map(s => s.trim()).filter(Boolean);
+  for (const clause of clauses) {
+    if (CLAUSE_NEGATION_OR_DONE_RE.test(clause)) continue;
+    if (ACTION_PROMISE_ZH_RE.test(clause) || ACTION_PROMISE_EN_RE.test(clause)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function safeDiagnostic(value) {
   return String(value || "unknown")
@@ -103,6 +141,16 @@ export function createLiveEngine({
     let hasSentAudio = false;
     let lastAudioSentAt = 0;
     let pendingCalls = new Map();
+    let turnToolCalls = 0;
+    let turnModelText = "";
+    let turnActionNudges = 0;
+    let userTurnEnded = true;
+    const resetTurnTracking = () => {
+      turnToolCalls = 0;
+      turnModelText = "";
+      turnActionNudges = 0;
+      userTurnEnded = false;
+    };
     let visionTimer = null;
     let visionEnabled = true;
     let visionInflight = false;
@@ -231,6 +279,10 @@ export function createLiveEngine({
       hasSentAudio = false;
       lastAudioSentAt = 0;
       pendingCalls = new Map();
+      turnToolCalls = 0;
+      turnModelText = "";
+      turnActionNudges = 0;
+      userTurnEnded = true;
       lastVisionHash = "";
       lastVisionSentAt = 0;
       if (upstream) {
@@ -269,6 +321,7 @@ export function createLiveEngine({
         resume();
         return;
       }
+      resetTurnTracking();
       trace.begin("text");
       trace.text("user", text);
       trace.record("submitted");
@@ -441,27 +494,62 @@ export function createLiveEngine({
             });
           } else if (ev.type === "interrupted") {
             continuation = null;
+            resetTurnTracking();
             trace.begin("speech");
             tasks.begin();
             sendClient({ type: "interrupted" });
           } else if (ev.type === "transcript") {
             onActivity?.();
             if (ev.role === "user") {
+              if (userTurnEnded && !tasks.hasPending()) resetTurnTracking();
               trace.text("user", ev.text);
               tasks.transcript(ev.text);
             } else {
+              if (turnModelText.length < 4096) {
+                turnModelText += String(ev.text || "").slice(0, 4096 - turnModelText.length);
+              }
               trace.text("model", ev.text, false);
             }
             sendClient({ type: "transcript", role: ev.role, text: ev.text });
           } else if (ev.type === "turn_complete") {
             if (ev.turnComplete !== false) {
+              const spokenText = turnModelText;
+              turnModelText = "";
               trace.record("turn_complete", { cancelled: Boolean(ev.cancelled), blocked: false });
               responseActive = false;
               const next = continuation;
               continuation = null;
               if (!ev.cancelled) {
-                if (next) next();
-                else tasks.complete();
+                if (next) {
+                  next();
+                } else if (
+                  turnToolCalls === 0 &&
+                  !tasks.isHandoff() &&
+                  turnActionNudges < 1 &&
+                  !tasks.hasPending() &&
+                  looksLikeUnfulfilledActionPromise(spokenText)
+                ) {
+                  turnActionNudges += 1;
+                  trace.record("action_nudge", {
+                    attempt: turnActionNudges,
+                    text: trace.clean(spokenText).slice(0, 200),
+                  });
+                  sendClient({
+                    type: "task_state",
+                    state: "running",
+                    message: "模型仅口头回复未调工具，自动催促执行中…",
+                  });
+                  const nudgePrompt = buildActionNudgePrompt(activeLang);
+                  const nudgeMsgs = typeof activeAdapter.buildActionNudgeMessages === "function"
+                    ? activeAdapter.buildActionNudgeMessages(nudgePrompt)
+                    : activeAdapter.buildTextMessages(nudgePrompt);
+                  for (const m of nudgeMsgs) sendUpstreamJson(m);
+                } else {
+                  tasks.complete();
+                  userTurnEnded = true;
+                }
+              } else {
+                userTurnEnded = true;
               }
             }
             if (activeProviderId === "qwen") {
@@ -486,6 +574,7 @@ export function createLiveEngine({
             sendClient({ type: "error", message });
           } else if (ev.type === "tool_call") {
             onActivity?.();
+            turnToolCalls += 1;
             tasks.enqueue(ev);
           }
         }

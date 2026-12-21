@@ -7,17 +7,72 @@ import { setTimeout as delay } from "node:timers/promises";
 const observe = new Set(["read", "snapshot", "tabs", "title", "url", "screenshot", "windows"]);
 const navigationRace = /execution context was destroyed|cannot find context with specified id|most likely because of a navigation/i;
 
-function receipt(result) {
+function tailLines(text, maxLines = 4, maxChars = 500) {
+  const lines = String(text || "").split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return "";
+  const joined = lines.slice(-maxLines).join("\n");
+  return joined.length > maxChars ? "…" + joined.slice(-(maxChars - 1)) : joined;
+}
+
+function truncateTail(text, maxChars) {
+  const s = String(text || "").trim();
+  if (!s) return "";
+  return s.length > maxChars ? "…" + s.slice(-(maxChars - 1)) : s;
+}
+
+export function receipt(result) {
   const inner = result?.result && typeof result.result === "object" ? result.result : result;
-  const handoff = Boolean(result?.handoff || result?.httpStatus === 409 || result?.exitCode === 125);
-  const ok = !handoff && (result?.httpStatus ?? 200) < 400 && (result?.exitCode ?? 0) === 0 &&
+  const exitCode = Number.isInteger(result?.exitCode)
+    ? result.exitCode
+    : Number.isInteger(inner?.exitCode)
+      ? inner.exitCode
+      : undefined;
+  const timedOut = Boolean(result?.timedOut || inner?.timedOut);
+  const handoff = Boolean(result?.handoff || inner?.handoff || result?.httpStatus === 409 || exitCode === 125);
+  const rawStderr = typeof inner?.stderr === "string"
+    ? inner.stderr
+    : typeof result?.stderr === "string"
+      ? result.stderr
+      : "";
+  const rawStdout = typeof inner?.stdout === "string"
+    ? inner.stdout
+    : typeof result?.stdout === "string"
+      ? result.stdout
+      : "";
+  const ok = !handoff && !timedOut && (result?.httpStatus ?? 200) < 400 && (exitCode ?? 0) === 0 &&
     result?.ok !== false && inner?.ok !== false && !inner?.error && !result?.error &&
-    (inner?.ok === true || result?.ok === true || result?.exitCode === 0);
-  if (!ok) return {
-    ok: false, handoff,
-    error: handoff ? "Human currently holds desktop control (409/125). Wait for Return to Agent." :
-      String(inner?.error || result?.error || "Missing successful tool receipt").slice(0, 500),
-  };
+    (inner?.ok === true || result?.ok === true || exitCode === 0);
+  if (!ok) {
+    if (handoff) {
+      const errOut = {
+        ok: false,
+        handoff: true,
+        error: "Human currently holds desktop control (409/125). Wait for Return to Agent.",
+      };
+      if (exitCode !== undefined) errOut.exitCode = exitCode;
+      return errOut;
+    }
+    const explicitError = String(inner?.error || result?.error || "").trim();
+    const stderrTail = tailLines(rawStderr, 4, 500);
+    const stdoutTail = tailLines(rawStdout, 4, 500);
+    const error = (
+      explicitError ||
+      stderrTail ||
+      stdoutTail ||
+      (timedOut ? "Command timed out" : "") ||
+      (exitCode !== undefined && exitCode !== 0 ? `Command failed with exit code ${exitCode}` : "") ||
+      ((result?.httpStatus ?? 200) >= 400 ? `Tool request failed (HTTP ${result.httpStatus})` : "") ||
+      "Missing successful tool receipt"
+    ).slice(0, 500);
+    const errOut = { ok: false, handoff: false, error };
+    if (exitCode !== undefined) errOut.exitCode = exitCode;
+    if (timedOut) errOut.timedOut = true;
+    const trimmedStderr = truncateTail(rawStderr, 1500);
+    if (trimmedStderr) errOut.stderr = trimmedStderr;
+    const trimmedStdout = truncateTail(rawStdout, 1000);
+    if (trimmedStdout) errOut.stdout = trimmedStdout;
+    return errOut;
+  }
   const payload = { ...inner, ok: true };
   delete payload.timing;
   // snapshot already contains numbered refs. Do not send the entire DOM twice.
@@ -118,5 +173,12 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
     return tail;
   }
   begin();
-  return { begin, transcript, enqueue, complete };
+  return {
+    begin,
+    transcript,
+    enqueue,
+    complete,
+    hasPending: () => Boolean(turn?.pending > 0),
+    isHandoff: () => Boolean(turn?.handoff),
+  };
 }

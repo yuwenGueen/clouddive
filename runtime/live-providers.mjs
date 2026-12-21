@@ -40,7 +40,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
   {
     name: "browser",
     description:
-      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, type, press, scroll, evaluate, back, forward, reload, tabs, switch_tab, close_tab). ALWAYS use browser(action='open', url='https://...') to open websites (e.g. Douyin/抖音, Xiaohongshu/小红书, Taobao/淘宝, Baidu/百度, Bilibili/B站, Google). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
+      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, type, press, scroll, evaluate, back, forward, reload, tabs, switch_tab, close_tab). ALWAYS use browser(action='open', url='https://...') to open websites or search via China-direct Bing (https://cn.bing.com/search?q=...). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
     behavior: "NON_BLOCKING",
     parameters: {
       type: "OBJECT",
@@ -50,7 +50,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
           description:
             "Required. One of: open, new_tab, snapshot, read, click, fill, type, press, scroll, hover, tabs, switch_tab, close_tab, evaluate, back, forward, reload, screenshot",
         },
-        url: { type: "STRING", description: "Full http(s) URL to open when action='open' (e.g. https://www.douyin.com)" },
+        url: { type: "STRING", description: "Full http(s) URL to open when action='open' (e.g. https://example.com or https://cn.bing.com/search?q=...)" },
         index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
         ref: { type: "INTEGER", description: "Snapshot element ref number for click/type" },
         selector: { type: "STRING", description: "CSS selector" },
@@ -179,6 +179,23 @@ export function toNestedFunctionTools(decls = COPILOT_FUNCTION_DECLARATIONS) {
   }));
 }
 
+export function buildActionNudgePrompt(languageCode = DEFAULT_LIVE_LANGUAGE) {
+  const lang = String(languageCode || "").trim();
+  const isChinese = !lang || /^(zh|cmn)/i.test(lang);
+  if (isChinese) {
+    return (
+      "[系统纠偏] 你刚才口头说要执行操作，但本轮未发起任何工具调用。" +
+      "请现在立刻调用对应工具（browser / exec / desktop）实际执行，不要再只口头承诺；" +
+      "若工具不可用或需用户提供信息，请直接如实说明。"
+    );
+  }
+  return (
+    "[System Correction] You just promised to perform an action, but made zero tool calls in this turn. " +
+    "Call the appropriate tool (browser / exec / desktop) immediately right now instead of only making a verbal promise; " +
+    "if a tool is unavailable or you need information from the user, state that directly."
+  );
+}
+
 export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE, desktopSize = null) {
   const lang = String(languageCode || "").trim();
   const isChinese = !lang || /^(zh|cmn)/i.test(lang);
@@ -187,25 +204,26 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
   if (isChinese) {
     return (
       `你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 ${w}×${h} 的 Linux 云电脑。` +
-      "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。" +
-      "收到操作请求时，直接调用工具推进，不要在工具成功前声称已完成。规则：" +
-      "1）打开任何网页或网站（如抖音、小红书、淘宝、百度、B站等）必须使用 browser(action='open', url='https://...')，例如打开抖音调用 browser({\"action\":\"open\",\"url\":\"https://www.douyin.com\"})；严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
-      "2）操作复杂网页（如飞书、微信网页版、管理后台的搜索框、联系人、按钮或表单）时，优先先调用 browser(action='snapshot') 获取真实元素编号 ref，再用 browser(action='click'|'fill'|'type', ref=...) 精准操作，或使用页面快捷键（如 browser(action='press', key='Control+k')）；不要盲猜 CSS selector，也不要轻易退回 desktop 盲点坐标。" +
-      "3）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
-      "4）严禁在工具返回成功前声称已经完成！必须严格依据工具返回的 ok、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false，如元素未找到或超时），先简短如实说明，并立刻换更可靠的方式重试（例如先调用 browser(action='snapshot') 获取真实 ref 或改用快捷键），不要盲目重复同样的失败调用。" +
-      "5）点击或高亮界面前可调用 overlay 标出目标；网页操作一律用 browser，非网页的桌面软件 GUI 才用 desktop，需要用户扫码/输密码时用 control(action='user') 移交控制权。" +
-      "6）如果工具返回 handoff/409 表示用户已接管操作，立刻停止后续操作并礼貌等待用户点击 Return to Agent 交还控制权。"
+      "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。规则：" +
+      "1）严禁嘴炮与编造：凡是要搜索、打开网页、安装软件或执行命令，必须在同一轮立刻发起对应工具调用（browser / exec / desktop），严禁只口头说“我这就去/马上试/换个方式”却不调用工具；更严禁没执行搜索就声称“搜到了”或凭记忆编造软件包名与命令。" +
+      "2）打开网页与国内直连搜索：打开任何网页必须使用 browser(action='open', url='https://...')（例如 https://example.com）；需要网页搜索时默认优先使用国内直连的 Bing（browser(action='open', url='https://cn.bing.com/search?q=关键词')），不要先访问可能超时的 Google。严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
+      "3）操作复杂网页（如搜索框、联系人、按钮或表单）时，优先先调用 browser(action='snapshot') 获取真实元素编号 ref，再用 browser(action='click'|'fill'|'type', ref=...) 精准操作，或使用页面快捷键（如 browser(action='press', key='Control+k')）；不要盲猜 CSS selector，也不要轻易退回 desktop 盲点坐标。" +
+      "4）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
+      "5）如实汇报结果与基于真实报错自纠：严禁在工具返回成功前声称已经完成！必须严格依据工具返回的 ok、exitCode、stderr/stdout、url、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false），先简短如实说明真实报错原因，并立刻换更可靠的方式重试（例如先调用 browser(action='snapshot') 获取真实 ref、改用快捷键、或依据 stderr 修正命令），不要盲目重复同样的失败调用或瞎猜权限。" +
+      "6）防杂音误触发：如果听到的像是旁边人闲聊、环境串音或语义不完整的语音片段，不要擅自执行打开网站、安装软件或运行命令，简短确认或保持安静等待即可。" +
+      "7）点击或高亮界面前可调用 overlay 标出目标；网页操作一律用 browser，非网页的桌面软件 GUI 才用 desktop，命令行任务用 exec；需要用户扫码/输密码时用 control(action='user') 移交控制权；如果工具返回 handoff/409 表示用户已接管操作，立刻停止后续操作并礼貌等待用户点击 Return to Agent 交还控制权。"
     );
   }
   return (
     `You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a ${w}x${h} Linux cloud desktop alongside the user. ` +
-    "Speak concisely and naturally in the user's language. " +
-    "To open any website or web page (e.g. Douyin, Xiaohongshu, Taobao, Baidu, Bilibili, Google), ALWAYS call browser(action='open', url='https://...'); NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
-    "On complex web apps (such as Feishu/Lark, WeChat Web, or admin dashboards with search boxes, contacts, or forms), call browser(action='snapshot') first to get real element `ref` numbers before `click`/`fill`/`type`, or use page shortcuts like browser(action='press', key='Control+k'); do not guess CSS selectors and do not fall back to blind `desktop` coordinate clicks for web pages. " +
-    "Never claim an action succeeded before receiving the tool result (ok=true, updated url/tabs) and verifying on the live screen. If a tool returns ok=false (e.g. selector not found or timeout), report the issue honestly and immediately retry with a more reliable approach (such as calling browser(action='snapshot') for real refs or using a keyboard shortcut) instead of repeating the exact failing call. " +
-    "For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. Before clicking or highlighting UI regions, use `overlay`. " +
-    "Use `browser` for web navigation, `desktop` for native cross-app GUI actions, and `control(action='user')` when the user must sign in. " +
-    "If a tool returns handoff/409 because the user took control, immediately stop further actions and wait politely until they return control."
+    "Speak concisely and naturally in the user's language. Rules: " +
+    "1) No empty promises or fabrication: whenever you intend to search, open a webpage, install software, or run a command, invoke the corresponding tool (`browser` / `exec` / `desktop`) immediately in the SAME turn. Never merely say 'let me do that now' or 'retrying' without calling a tool, and never claim you found search results or invent package names from memory without actually executing a tool. " +
+    "2) Web navigation & China-direct search: ALWAYS call browser(action='open', url='https://...') to open any website (e.g. https://example.com). For web searches, prefer China-direct Bing first (`browser(action='open', url='https://cn.bing.com/search?q=...')`) instead of trying Google first and timing out. NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
+    "3) On complex web apps (search boxes, contacts, buttons, or forms), call browser(action='snapshot') first to get real element `ref` numbers before `click`/`fill`/`type`, or use page shortcuts like browser(action='press', key='Control+k'); do not guess CSS selectors and do not fall back to blind `desktop` coordinate clicks for web pages. " +
+    "4) For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. " +
+    "5) Report real results only: never claim an action succeeded before receiving ok=true and verifying on the live screen. If a tool returns ok=false, read the real error / exitCode / stderr, report it honestly, and immediately retry with a more reliable approach (such as calling browser(action='snapshot') for real refs or fixing the command from stderr) instead of repeating the exact failing call. " +
+    "6) Background chatter guard: if the audio sounds like ambient background conversation or an incomplete fragment, do NOT autonomously open websites, install software, or run commands — briefly ask to confirm or wait quietly. " +
+    "7) Before clicking or highlighting UI regions, use `overlay`. Use `browser` for web navigation, `desktop` for native cross-app GUI actions, `exec` for shell commands, and `control(action='user')` when the user must sign in. If a tool returns handoff/409 because the user took control, immediately stop further actions and wait politely until they return control."
   );
 }
 
@@ -372,7 +390,7 @@ export function normalizeCopilotToolCall(name, args = {}) {
           ? `Invalid desktop action '${act}'.`
           : "Missing required 'action' for desktop tool.";
       throw new Error(
-        `${reason} To open a website call browser with {"action":"open","url":"https://www.douyin.com"}; for desktop GUI call e.g. {"action":"click","x":640,"y":400} or {"action":"screenshot"}.`,
+        `${reason} To open a website call browser with {"action":"open","url":"https://example.com"}; for desktop GUI call e.g. {"action":"click","x":640,"y":400} or {"action":"screenshot"}.`,
       );
     }
     if (act === "launch") {
@@ -408,12 +426,12 @@ export function normalizeCopilotToolCall(name, args = {}) {
           ? `Invalid browser action '${rawAct}'.`
           : "Missing required 'action' for browser tool.";
       throw new Error(
-        `${reason} To open a website call browser with {"action":"open","url":"https://www.douyin.com"} or list tabs with {"action":"tabs"}.`,
+        `${reason} To open a website call browser with {"action":"open","url":"https://example.com"} or list tabs with {"action":"tabs"}.`,
       );
     }
     if (normalized.action === "open" && !String(normalized.url || "").trim()) {
       throw new Error(
-        'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://www.douyin.com"}.',
+        'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://example.com"}.',
       );
     }
     if ((normalized.action === "type" || normalized.action === "fill") && normalized.value == null) {

@@ -5347,7 +5347,21 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 "event": "tool_result", "call": 1, "name": "browser", "action": "click",
                 "ms": 10050, "ok": False, "category": "locator_timeout", "timeoutMs": 10000, "method": "Locator.click",
             },
-            {"seq": 6, "ts": 1734400013000, "session": "sess-aaa11111", "turn": 1, "provider": "qwen", "event": "model", "text": "我换个方式试试", "blocked": False},
+            {
+                "seq": 6, "ts": 1734400012500, "session": "sess-aaa11111", "turn": 1, "provider": "qwen",
+                "event": "tool_call", "call": 2, "name": "exec", "action": "command",
+                "args": {"cmdSummary": "npm install -g larkcli"},
+            },
+            {
+                "seq": 7, "ts": 1734400012800, "session": "sess-aaa11111", "turn": 1, "provider": "qwen",
+                "event": "tool_result", "call": 2, "name": "exec", "action": "command",
+                "ms": 300, "ok": False, "exitCode": 1, "category": "tool_error", "errorSummary": "npm error 404 Not Found",
+            },
+            {
+                "seq": 8, "ts": 1734400012900, "session": "sess-aaa11111", "turn": 1, "provider": "qwen",
+                "event": "action_nudge", "attempt": 1, "text": "我这就去搜一下",
+            },
+            {"seq": 9, "ts": 1734400013000, "session": "sess-aaa11111", "turn": 1, "provider": "qwen", "event": "model", "text": "我换个方式试试", "blocked": False},
         ]
         show_payload = {
             "ok": True,
@@ -5371,12 +5385,16 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             txt = buf.getvalue()
             self.assertIn("default=on", txt)
             self.assertIn("active=1/1", txt)
-            self.assertIn("entries=6 (showing 6)", txt)
+            self.assertIn("entries=9 (showing 9)", txt)
             self.assertIn("T1", txt)
             self.assertIn("qwen", txt)
             self.assertIn("帮我打开设置", txt)
             self.assertIn("#1 browser.click", txt)
             self.assertIn("ERR 10050ms category=locator_timeout timeout=10000ms method=Locator.click", txt)
+            self.assertIn('#2 exec.command cmdSummary="npm install -g larkcli"', txt)
+            self.assertIn('exit=1 category=tool_error err="npm error 404 Not Found"', txt)
+            self.assertIn("action_nudge", txt)
+            self.assertIn("attempt=1", txt)
             self.assertIn("我换个方式试试", txt)
 
             # (b) `show --session a&b --limit 25 --json` -> verbatim JSON

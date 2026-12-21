@@ -74,9 +74,16 @@ assert.equal(qwenSetup[0].session.tools[0].name, "browser");
 const zhInst = buildDefaultSystemInstruction("cmn-CN");
 assert.ok(zhInst.includes("browser") && zhInst.includes("xdg-open"));
 assert.ok(zhInst.includes("snapshot") && zhInst.includes("Control+k") && zhInst.includes("ok=false"));
+assert.doesNotMatch(zhInst, /douyin|抖音/i);
+assert.ok(zhInst.includes("cn.bing.com"));
+assert.ok(zhInst.includes("严禁嘴炮") && zhInst.includes("闲聊"));
 const enInst = buildDefaultSystemInstruction("en-US");
 assert.ok(enInst.includes("browser") && enInst.includes("xdg-open"));
 assert.ok(enInst.includes("snapshot") && enInst.includes("Control+k") && enInst.includes("ok=false"));
+assert.doesNotMatch(enInst, /douyin|抖音/i);
+assert.ok(enInst.includes("cn.bing.com"));
+assert.ok(/no empty promises/i.test(enInst) && /background/i.test(enInst));
+assert.doesNotMatch(JSON.stringify(COPILOT_FUNCTION_DECLARATIONS), /douyin|抖音/i);
 
 // 1c. Truncated JSON repair & delta argument accumulation (including call_id/item_id aliasing & dedup)
 assert.deepEqual(
@@ -276,7 +283,7 @@ assert.deepEqual(
 // Empty {} or unparsed { raw } MUST be rejected (not silently treated as screenshot!)
 assert.throws(
   () => mapCopilotToolToGatewayRequest("desktop", {}),
-  /Missing required 'action'.*browser.*douyin\.com/,
+  /Missing required 'action'.*browser.*example\.com/,
 );
 assert.throws(
   () => mapCopilotToolToGatewayRequest("desktop", { raw: '{"action":' }),
@@ -284,7 +291,7 @@ assert.throws(
 );
 assert.throws(
   () => mapCopilotToolToGatewayRequest("browser", {}),
-  /Missing required 'action'.*browser.*douyin\.com/,
+  /Missing required 'action'.*browser.*example\.com/,
 );
 assert.throws(
   () => mapCopilotToolToGatewayRequest("browser", { raw: "broken" }),

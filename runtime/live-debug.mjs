@@ -34,6 +34,38 @@ export function redactText(value, secrets = []) {
 
 // Explicit allowlist: never serialize free-form tool args, input values,
 // command lines, page snapshots, scripts, output bodies or cookies.
+// For `exec`, only keep a redacted first-line summary with assignment/secret
+// values masked so diagnostics stay safe while exposing failed commands.
+function redactExecCommandSummary(command, clean) {
+  const firstLine = String(command || "")
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .find(Boolean) || "";
+  if (!firstLine) return "";
+  const masked = firstLine
+    .replace(/\b([A-Za-z_][A-Za-z0-9_]*=)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;|&]+)/g, `$1${MASK}`)
+    .replace(/(--?[a-zA-Z0-9_-]+=)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;|&]+)/g, `$1${MASK}`)
+    .replace(/(--?(?:token|password|passwd|pass|secret|key|api-key|auth|authorization|cookie|header)\s+)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;|&]+)/gi, `$1${MASK}`)
+    .replace(/(-[Hu]\s+)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;|&]+)/g, `$1${MASK}`);
+  return clean(masked).replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+function summarizeErrorForDebug(output) {
+  const stderr = typeof output?.stderr === "string" ? output.stderr : "";
+  if (stderr.trim()) {
+    const lines = stderr.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const last = lines.at(-1) || "";
+    if (last) return last;
+  }
+  const err = String(output?.error || "").trim();
+  if (!err) return "";
+  const firstLine = err.split(/\r?\n/).map(l => l.trim()).find(Boolean) || "";
+  if (/^(?:Page|Locator|Frame)\.[a-z_]+:/i.test(firstLine) || /Call log:|waiting for locator/i.test(err)) {
+    return firstLine.replace(/locator\([^)]*\)/gi, "locator(…)").replace(/(["']).*?\1/g, "…");
+  }
+  return firstLine;
+}
+
 export function safeArgs(name, args, clean) {
   const fields = {};
   for (const key of ["index", "ref", "x", "y", "amount", "submit"]) {
@@ -42,6 +74,10 @@ export function safeArgs(name, args, clean) {
   const action = args?.action;
   if (name === "browser" && ["click", "hover", "switch_tab"].includes(action) && typeof args.text === "string") {
     fields.text = clean(args.text).slice(0, 80);
+  }
+  if (name === "exec" && typeof args?.command === "string") {
+    const cmdSummary = redactExecCommandSummary(args.command, clean);
+    if (cmdSummary) fields.cmdSummary = cmdSummary;
   }
   if (typeof args?.selector === "string") {
     fields.selector = clean(args.selector.slice(0, 512).replace(/\[.*?\]|(["']).*?\1/g, "…")).slice(0, 100);
@@ -142,6 +178,7 @@ export function createLiveDebug({ secrets = [], now = Date.now, defaultEnabled =
       push("enabled");
     }
     return {
+      clean,
       record,
       provider(id) { flush(); provider = id; record("connect"); notify(); },
       begin,
@@ -175,11 +212,20 @@ export function createLiveDebug({ secrets = [], now = Date.now, defaultEnabled =
             ms: now() - started, ok: output.ok, stale: info.stale, retried: info.retried };
           if (!output.ok) {
             data.category = failureCategory(output.error, output.handoff);
+            if (typeof output.exitCode === "number" && Number.isFinite(output.exitCode)) {
+              data.exitCode = output.exitCode;
+            }
             // Playwright call logs may contain DOM snippets and typed values.
-            const timeout = /timeout (\d+)ms/i.exec(output.error);
+            const rawErr = String(output.error || "");
+            const timeout = /timeout (\d+)ms/i.exec(rawErr);
             if (timeout) data.timeoutMs = Number(timeout[1]);
-            const method = /^(?:Page|Locator|Frame)\.[a-z_]+(?=:)/i.exec(output.error);
+            const method = /^(?:Page|Locator|Frame)\.[a-z_]+(?=:)/i.exec(rawErr);
             if (method) data.method = method[0];
+            const summarySource = summarizeErrorForDebug(output);
+            if (summarySource) {
+              const errorSummary = clean(summarySource).replace(/\s+/g, " ").trim().slice(0, 200);
+              if (errorSummary) data.errorSummary = errorSummary;
+            }
           }
           push("tool_result", data, now(), atTurn);
         };

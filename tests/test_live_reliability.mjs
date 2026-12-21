@@ -4,9 +4,9 @@ import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { Playback, Resampler, microphoneOptions } from "../runtime/live-audio.mjs";
-import { createLiveEngine, safeDiagnostic, validVisionFrame } from "../runtime/live-engine.mjs";
+import { createLiveEngine, looksLikeUnfulfilledActionPromise, safeDiagnostic, validVisionFrame } from "../runtime/live-engine.mjs";
 import { PROVIDER_ADAPTERS } from "../runtime/live-providers.mjs";
-import { createLiveTasks } from "../runtime/live-tasks.mjs";
+import { createLiveTasks, receipt } from "../runtime/live-tasks.mjs";
 import { decodeWsFrames, encodeWsFrame } from "../runtime/stream.mjs";
 
 const devices = ["Default - MacBook Air Microphone", "iPhone Microphone", "USB mic", "MacBook Air Microphone"]
@@ -88,13 +88,14 @@ assert.ok(!peer.sent.some(e => e.type === "input_image_buffer.append"));
 
 // Normal spoken replies and multi-step self-correction are never silenced or auto-interrupted.
 peer.deliver({ type: "input_audio_buffer.speech_started" });
-peer.deliver({ type: "conversation.item.input_audio_transcription.completed", transcript: "请帮我点一下搜索框" });
-peer.deliver({ type: "response.audio_transcript.delta", delta: "我先帮你看一下页面" });
+peer.deliver({ type: "conversation.item.input_audio_transcription.completed", transcript: "当前页面是什么" });
+peer.deliver({ type: "response.audio_transcript.delta", delta: "当前页面是空白主页，需要我点哪里吗？" });
 peer.deliver({ type: "response.audio.delta", delta: "AAAA" });
 peer.deliver({ type: "response.done" });
 assert.ok(events.some(e => e.type === "audio" && e.data === "AAAA"));
-assert.ok(events.some(e => e.type === "transcript" && e.role === "model" && e.text === "我先帮你看一下页面"));
+assert.ok(events.some(e => e.type === "transcript" && e.role === "model" && e.text === "当前页面是空白主页，需要我点哪里吗？"));
 assert.equal(events.filter(e => e.type === "interrupted").length, 1);
+assert.equal(peer.sent.filter(m => m.type === "response.create").length, 0);
 
 // Tool failure still triggers response.create so the model can recover with snapshot -> open in the SAME turn.
 const failedClick = {
@@ -146,8 +147,8 @@ assert.equal(events.at(-1).type, "reconnecting");
 await delay(460);
 assert.equal(peers.length, 3);
 const trace = engine.debugApi("show").rows;
-assert.ok(trace.some(r => r.event === "user" && r.text === "请帮我点一下搜索框"));
-assert.ok(trace.some(r => r.event === "model" && !r.blocked && r.text === "我先帮你看一下页面"));
+assert.ok(trace.some(r => r.event === "user" && r.text === "当前页面是什么"));
+assert.ok(trace.some(r => r.event === "model" && !r.blocked && r.text === "当前页面是空白主页，需要我点哪里吗？"));
 assert.equal(trace.filter(r => r.event === "tool_call").length, 3);
 assert.ok(trace.some(r => r.event === "tool_result" && !r.ok && r.action === "click" && r.category === "locator_timeout"));
 assert.ok(trace.some(r => r.event === "tool_result" && r.ok && r.action === "open" && r.turn === 1));
@@ -206,6 +207,202 @@ engine.shutdown();
   assert.equal(trs.length, 2);
   assert.equal(trs[0].handoff, true);
   assert.equal(trs[1].handoff, true);
+  assert.equal(handoffQueue.isHandoff(), true);
+  assert.equal(handoffQueue.hasPending(), false);
+
+  // receipt() preserves real exec stderr, stdout, and exitCode instead of "Missing successful tool receipt"
+  {
+    const npmErr = receipt({
+      exitCode: 1,
+      stdout: "resolving larkcli...\n",
+      stderr: "npm warn deprecated demo\nnpm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/larkcli\n",
+      timedOut: false,
+    });
+    assert.equal(npmErr.ok, false);
+    assert.equal(npmErr.handoff, false);
+    assert.equal(npmErr.exitCode, 1);
+    assert.doesNotMatch(npmErr.error, /Missing successful tool receipt/);
+    assert.match(npmErr.error, /E404/);
+    assert.match(npmErr.error, /404 Not Found/);
+    assert.match(npmErr.stderr, /npm error 404 Not Found/);
+    assert.equal(npmErr.stdout, "resolving larkcli...");
+
+    // Large stderr/stdout are tail-truncated to 1500 / 1000 chars
+    const longErr = receipt({
+      exitCode: 2,
+      stderr: "A".repeat(2000) + "ROOT_CAUSE_TAIL",
+      stdout: "B".repeat(1500) + "STDOUT_TAIL",
+    });
+    assert.equal(longErr.exitCode, 2);
+    assert.ok(longErr.stderr.length <= 1500 && longErr.stderr.endsWith("ROOT_CAUSE_TAIL"));
+    assert.ok(longErr.stdout.length <= 1000 && longErr.stdout.endsWith("STDOUT_TAIL"));
+
+    // Empty stderr falls back to stdout tail, then exitCode message
+    const stdoutOnly = receipt({ exitCode: 127, stderr: "", stdout: "bash: larkcli: command not found\n" });
+    assert.equal(stdoutOnly.exitCode, 127);
+    assert.match(stdoutOnly.error, /command not found/);
+
+    const codeOnly = receipt({ exitCode: 126, stderr: "", stdout: "" });
+    assert.equal(codeOnly.exitCode, 126);
+    assert.equal(codeOnly.error, "Command failed with exit code 126");
+
+    const timedOutExec = receipt({ exitCode: 124, timedOut: true, stderr: "", stdout: "" });
+    assert.equal(timedOutExec.ok, false);
+    assert.equal(timedOutExec.timedOut, true);
+    assert.equal(timedOutExec.exitCode, 124);
+    assert.equal(timedOutExec.error, "Command timed out");
+  }
+
+  // looksLikeUnfulfilledActionPromise positive & negative coverage
+  {
+    const positives = [
+      "明白了，我这就去搜一下",
+      "哦，是 larkcli 啊，我这就去搜",
+      "我换个方式再试一次",
+      "好，我这就用 sudo 再试一次安装",
+      "我这就执行命令，装好后告诉你进度",
+      "好的，我马上帮你打开设置",
+      "现在就去查一下这个文档",
+      "我来帮你安装一下",
+      "刚才安装失败，我换种方式再试一下",
+      "Let me search for that right now.",
+      "I'll run the command for you now.",
+      "Retrying with a different approach.",
+    ];
+    for (const s of positives) {
+      assert.equal(looksLikeUnfulfilledActionPromise(s), true, `expected positive match for: ${s}`);
+    }
+
+    const negatives = [
+      "",
+      "好的",
+      "明白了，需要我这就帮你搜索吗？",
+      "要不要我这就帮你打开？",
+      "我这就去搜，请问你要哪个版本？",
+      "请确认一下是否需要安装这个包",
+      "请把链接发我，我再帮你看",
+      "请告诉我你要安装的包名",
+      "当前页面需要扫码登录，等你操作完点击 Return to Agent",
+      "已移交控制权，请你先完成登录",
+      "抱歉，工具不可用，无法执行该命令。",
+      "已经帮你打开好了，现在可以看到首页。",
+      "我刚帮你查过了，当前没有新消息。",
+      "Should I run that install command now?",
+      "I cannot install that because the tool is unavailable.",
+      "I have already opened the page for you.",
+      "Waiting for you to sign in and return control.",
+    ];
+    for (const s of negatives) {
+      assert.equal(looksLikeUnfulfilledActionPromise(s), false, `expected negative match for: ${s}`);
+    }
+  }
+
+  // Anti-empty-promise auto-nudge in live-engine.mjs:
+  // 1) Qwen verbal promise with 0 tool_call -> triggers exactly 1 action_nudge (capped at 1, never loops)
+  // 2) Turn with real tool_call -> no nudge
+  // 3) Turn after handoff (409/125) -> no nudge
+  {
+    const nudgeEvents = [];
+    const nudgePeers = [];
+    let forceHandoff = false;
+    const nudgeClient = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      setNoDelay() {},
+      destroy() { this.destroyed = true; },
+      write(chunk) {
+        if (typeof chunk === "string") return;
+        for (const f of decodeWsFrames(chunk).frames) {
+          if (f.opcode === 1) nudgeEvents.push(JSON.parse(f.payload.toString("utf8")));
+        }
+      },
+    });
+    const nudgeEngine = createLiveEngine({
+      env: { DASHSCOPE_API_KEY: "dummy-nudge" },
+      heartbeatIntervalMs: 0,
+      wsConnector() {
+        const sent = [];
+        const p = Object.assign(new EventEmitter(), {
+          readyState: 1,
+          sent,
+          send(s) { sent.push(JSON.parse(s)); },
+          close() {},
+          deliver(msg) { this.emit("message", JSON.stringify(msg)); },
+        });
+        nudgePeers.push(p);
+        return p;
+      },
+      executeTool: async (_name, args) => {
+        if (forceHandoff) {
+          return { httpStatus: 409, exitCode: 125, handoff: true, result: { ok: false, handoff: true } };
+        }
+        return { exitCode: 0, result: { ok: true, action: args.action } };
+      },
+    });
+    nudgeEngine.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "nudge" } }, nudgeClient);
+    const p = nudgePeers[0];
+    p.emit("open");
+    p.deliver({ type: "session.updated" });
+
+    // Case 1: Model makes empty promise -> auto-nudged ONCE; second empty promise in same user turn does NOT loop.
+    p.deliver({ type: "input_audio_buffer.speech_started" });
+    p.deliver({ type: "conversation.item.input_audio_transcription.completed", transcript: "帮我搜一下 larkcli 怎么装" });
+    p.deliver({ type: "response.audio_transcript.delta", delta: "明白了，我这就去搜一下" });
+    p.deliver({ type: "response.done" });
+    const firstNudgeMsgs = p.sent.filter(m => m.type === "conversation.item.create" && m.item?.content?.[0]?.text?.includes("[系统纠偏]"));
+    assert.equal(firstNudgeMsgs.length, 1);
+    assert.equal(p.sent.filter(m => m.type === "response.create").length, 1);
+    assert.ok(nudgeEvents.some(e => e.type === "task_state" && e.state === "running" && e.message.includes("自动催促")));
+    assert.equal(nudgeEngine.debugApi("show").rows.filter(r => r.event === "action_nudge").length, 1);
+
+    // Model STILL fails to call a tool and makes another verbal promise -> hard cap prevents a 2nd nudge!
+    p.deliver({ type: "response.audio_transcript.delta", delta: "我换个方式再试一次" });
+    p.deliver({ type: "response.done" });
+    assert.equal(
+      p.sent.filter(m => m.type === "conversation.item.create" && m.item?.content?.[0]?.text?.includes("[系统纠偏]")).length,
+      1,
+      "action_nudge must be capped at 1 per user turn to prevent infinite loops",
+    );
+    assert.equal(nudgeEngine.debugApi("show").rows.filter(r => r.event === "action_nudge").length, 1);
+
+    // Case 2: Fresh turn where model makes a real tool_call alongside verbal promise -> NO nudge.
+    p.deliver({ type: "input_audio_buffer.speech_started" });
+    p.deliver({ type: "conversation.item.input_audio_transcription.completed", transcript: "帮我打开 bing" });
+    p.deliver({ type: "response.created" });
+    p.deliver({ type: "response.audio_transcript.delta", delta: "我这就帮你打开" });
+    p.deliver({
+      type: "response.output_item.done",
+      item: { type: "function_call", name: "browser", call_id: "c-real-1", arguments: JSON.stringify({ action: "open", url: "https://cn.bing.com" }) },
+    });
+    await delay(10);
+    p.deliver({ type: "response.done" });
+    await delay(10);
+    assert.equal(nudgeEngine.debugApi("show").rows.filter(r => r.event === "action_nudge").length, 1);
+
+    // Case 3: Handoff turn (409/125) -> NO nudge even if model later speaks a promise.
+    forceHandoff = true;
+    p.deliver({ type: "input_audio_buffer.speech_started" });
+    p.deliver({ type: "conversation.item.input_audio_transcription.completed", transcript: "点登录" });
+    p.deliver({ type: "response.created" });
+    p.deliver({
+      type: "response.output_item.done",
+      item: { type: "function_call", name: "browser", call_id: "c-ho-1", arguments: JSON.stringify({ action: "click", ref: 1 }) },
+    });
+    await delay(10);
+    p.deliver({ type: "response.audio_transcript.delta", delta: "我这就帮你继续操作" });
+    p.deliver({ type: "response.done" });
+    await delay(10);
+    assert.equal(nudgeEngine.debugApi("show").rows.filter(r => r.event === "action_nudge").length, 1);
+
+    // Case 4: Question turn -> NO nudge.
+    forceHandoff = false;
+    p.deliver({ type: "input_audio_buffer.speech_started" });
+    p.deliver({ type: "conversation.item.input_audio_transcription.completed", transcript: "安装一下" });
+    p.deliver({ type: "response.audio_transcript.delta", delta: "要不要我这就帮你安装？" });
+    p.deliver({ type: "response.done" });
+    assert.equal(nudgeEngine.debugApi("show").rows.filter(r => r.event === "action_nudge").length, 1);
+
+    nudgeEngine.shutdown();
+  }
 
   // Explicit switch_tab / open / new_tab pins the browser tab for the rest of the turn,
   // preventing observe_current: true injection on subsequent snapshot/click/fill/type/press calls.

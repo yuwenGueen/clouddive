@@ -59,7 +59,30 @@ assert.equal(parseLiveDebugEnabled(undefined, false), false);
   a.text("model", "已停止。known-private-");
   a.text("model", "key 13800138000 hidden@example.org");
   a.tool({ name: "browser", args: { action: "type", value: "hidden-value", text: "hidden-text" } });
-  a.tool({ name: "exec", args: { command: "echo hidden-cmd" } });
+  const finishExecOk = a.tool({ name: "exec", args: { command: "npm install -g larkcli\necho second-line" } });
+  finishExecOk(
+    {
+      ok: false,
+      exitCode: 1,
+      error: "npm error 404 Not Found - GET https://registry.npmjs.org/larkcli",
+      stderr: "npm warn deprecated foo\nnpm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/larkcli",
+    },
+    { name: "exec", action: "command", stale: false, retried: false },
+  );
+  const finishExecSecret = a.tool({
+    name: "exec",
+    args: { command: 'FOO=hidden-env curl -H "Authorization: Bearer hidden-tok" https://example.org/secret' },
+  });
+  finishExecSecret(
+    {
+      ok: false,
+      exitCode: 127,
+      error: "auth failed password=hidden-pass",
+      stderr: "fatal: token=known-private-key password=hidden-pass",
+    },
+    { name: "exec", action: "command", stale: false, retried: false },
+  );
+  a.tool({ name: "exec", args: { command: "API_KEY=hidden-key npm test" } });
   a.error("Authorization: Bearer hidden-auth");
   a.message("export");
 
@@ -67,14 +90,24 @@ assert.equal(parseLiveDebugEnabled(undefined, false), false);
   assert.equal(exported.type, "debug_export");
   assert.deepEqual(exported.rows, debug.api("show", exported.session).rows);
   assert.equal(debug.api("show", exported.session).defaultEnabled, true);
-  assert.doesNotMatch(JSON.stringify(exported.rows), /hidden|known-private|123456|13800138000/);
+  assert.doesNotMatch(JSON.stringify(exported.rows), /hidden|known-private|123456|13800138000|second-line/);
   assert.equal(exported.rows.find(r => r.event === "user").text, "请点击搜索");
   assert.equal(exported.rows.find(r => r.event === "model").blocked, true);
-  const result = exported.rows.find(r => r.event === "tool_result");
-  assert.equal(result.call, exported.rows.find(r => r.event === "tool_call").call);
+  const result = exported.rows.find(r => r.event === "tool_result" && r.name === "browser");
+  assert.equal(result.call, exported.rows.find(r => r.event === "tool_call" && r.name === "browser").call);
   assert.equal(result.category, "locator_timeout");
   assert.equal(result.ms, 10050);
   assert.equal(result.timeoutMs, 10000);
+  assert.ok(result.errorSummary && !result.errorSummary.includes("hidden"));
+  const execCalls = exported.rows.filter(r => r.event === "tool_call" && r.name === "exec");
+  assert.equal(execCalls[0].args.cmdSummary, "npm install -g larkcli");
+  assert.equal(execCalls[1].args.cmdSummary, "[已隐藏]");
+  assert.equal(execCalls[2].args.cmdSummary, "[已隐藏]");
+  const execResults = exported.rows.filter(r => r.event === "tool_result" && r.name === "exec");
+  assert.equal(execResults[0].exitCode, 1);
+  assert.equal(execResults[0].errorSummary, "npm error 404 Not Found - GET [URL]");
+  assert.equal(execResults[1].exitCode, 127);
+  assert.equal(execResults[1].errorSummary, "[已隐藏]");
   assert.equal(failureCategory("type requires a 'value' string."), "missing_value");
 
   // Second concurrent session also auto-enables when defaultEnabled is true
