@@ -23,13 +23,18 @@ import { fileURLToPath } from "node:url";
 import {
   AUDIO_CHANNELS,
   AUDIO_FORMAT,
+  AUDIO_FRAGMENT_MS,
   AUDIO_FRAME_PCM16,
   AUDIO_HEADER_BYTES,
   AUDIO_SAMPLE_RATE,
+  MAX_AUDIO_FRAGMENT_MS,
+  MIN_AUDIO_FRAGMENT_MS,
   buildPulseAudioArgs,
+  computePulseFragmentSize,
   createAudioStreamHub,
   createPcmFrameChunker,
   encodeAudioPacket,
+  resolveAudioFragmentMs,
 } from "../runtime/audio-stream.mjs";
 import { buildSanitizedEnv, isSensitiveEnvKey } from "../runtime/env-policy.mjs";
 import { decodeWsFrames } from "../runtime/stream.mjs";
@@ -48,9 +53,52 @@ try {
   // -------------------------------------------------------------------------
   // 1. Pure audio-stream.mjs & viewer-audio.mjs protocol/PCM/jitter math
   // -------------------------------------------------------------------------
-  const ffArgs = buildPulseAudioArgs({ source: "clouddive_sink.monitor", sampleRate: 24000, channels: 2 });
+  const ffArgs = buildPulseAudioArgs({ source: "clouddive_sink.monitor", sampleRate: 24000, channels: 2, env: {} });
   assert.ok(ffArgs.includes("pulse") && ffArgs.includes("clouddive_sink.monitor"));
   assert.ok(ffArgs.includes("pcm_s16le") && ffArgs.includes("s16le") && ffArgs.includes("24000"));
+  // Verify -fragment_size (plus -sample_rate/-channels) sits strictly AFTER `-f pulse` and BEFORE `-i`
+  const pulseFormatIdx = ffArgs.indexOf("pulse");
+  const inputIdx = ffArgs.indexOf("-i");
+  const fragFlagIdx = ffArgs.indexOf("-fragment_size");
+  const sampleRateFlagIdx = ffArgs.indexOf("-sample_rate");
+  const channelsFlagIdx = ffArgs.indexOf("-channels");
+  assert.ok(pulseFormatIdx > 0 && ffArgs[pulseFormatIdx - 1] === "-f", `Expected -f pulse: ${ffArgs.join(" ")}`);
+  assert.ok(
+    fragFlagIdx > pulseFormatIdx && fragFlagIdx < inputIdx,
+    `-fragment_size must be placed after -f pulse and before -i: ${ffArgs.join(" ")}`,
+  );
+  assert.ok(
+    sampleRateFlagIdx > pulseFormatIdx && sampleRateFlagIdx < inputIdx,
+    `-sample_rate must be placed after -f pulse and before -i: ${ffArgs.join(" ")}`,
+  );
+  assert.ok(
+    channelsFlagIdx > pulseFormatIdx && channelsFlagIdx < inputIdx,
+    `-channels must be placed after -f pulse and before -i: ${ffArgs.join(" ")}`,
+  );
+  assert.equal(AUDIO_FRAGMENT_MS, 40);
+  assert.equal(ffArgs[fragFlagIdx + 1], "3840", "Default 40ms @ 24kHz/2ch/s16le must compute 3840 bytes");
+  assert.equal(ffArgs[sampleRateFlagIdx + 1], "24000");
+  assert.equal(ffArgs[channelsFlagIdx + 1], "2");
+  const flushIdx = ffArgs.indexOf("-flush_packets");
+  assert.ok(flushIdx > inputIdx && ffArgs[flushIdx + 1] === "1", "Output must flush packets immediately");
+
+  // Custom fragmentMs, sampleRate/channels math, env override, and min/max clamping
+  assert.equal(computePulseFragmentSize({ sampleRate: 24000, channels: 2, fragmentMs: 20, env: {} }), 1920);
+  assert.equal(computePulseFragmentSize({ sampleRate: 48000, channels: 1, fragmentMs: 50, env: {} }), 4800);
+  assert.equal(resolveAudioFragmentMs(2, {}), MIN_AUDIO_FRAGMENT_MS);
+  assert.equal(resolveAudioFragmentMs(5000, {}), MAX_AUDIO_FRAGMENT_MS);
+  assert.equal(computePulseFragmentSize({ sampleRate: 24000, channels: 2, fragmentMs: 2, env: {} }), 960);
+  assert.equal(computePulseFragmentSize({ sampleRate: 24000, channels: 2, fragmentMs: 5000, env: {} }), 48000);
+  assert.equal(resolveAudioFragmentMs(undefined, { CLOUDDIVE_AUDIO_FRAGMENT_MS: "25" }), 25);
+  assert.equal(resolveAudioFragmentMs(undefined, { CLOUDDIVE_AUDIO_FRAGMENT_MS: "not-a-number" }), AUDIO_FRAGMENT_MS);
+  assert.equal(resolveAudioFragmentMs(-10, { CLOUDDIVE_AUDIO_FRAGMENT_MS: "25" }), AUDIO_FRAGMENT_MS);
+  const envArgs = buildPulseAudioArgs({
+    source: "clouddive_sink.monitor",
+    sampleRate: 24000,
+    channels: 2,
+    env: { CLOUDDIVE_AUDIO_FRAGMENT_MS: "25" },
+  });
+  assert.equal(envArgs[envArgs.indexOf("-fragment_size") + 1], "2400");
 
   // PCM chunker aligns arbitrary incoming pieces cleanly into exact frameBytes
   const chunks = [];

@@ -21,19 +21,52 @@ export const AUDIO_SAMPLE_RATE = 24000;
 export const AUDIO_CHANNELS = 2;
 export const AUDIO_FORMAT = "pcm_s16le";
 export const AUDIO_FRAME_MS = 20;
+export const AUDIO_FRAGMENT_MS = 40;
+export const MIN_AUDIO_FRAGMENT_MS = 10;
+export const MAX_AUDIO_FRAGMENT_MS = 500;
 export const AUDIO_IDLE_STOP_MS = 2000;
 export const MAX_AUDIO_SOCKET_BACKLOG = 256 * 1024;
 export const DEFAULT_PULSE_SINK = "clouddive_sink";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+export function resolveAudioFragmentMs(fragmentMs, env = process.env) {
+  const hasExplicit = fragmentMs !== undefined && fragmentMs !== null && String(fragmentMs).trim() !== "";
+  const rawInput = hasExplicit ? fragmentMs : env?.CLOUDDIVE_AUDIO_FRAGMENT_MS;
+  if (rawInput === undefined || rawInput === null || String(rawInput).trim() === "") {
+    return AUDIO_FRAGMENT_MS;
+  }
+  const n = Number(rawInput);
+  if (!Number.isFinite(n) || n <= 0) {
+    return AUDIO_FRAGMENT_MS;
+  }
+  return Math.max(MIN_AUDIO_FRAGMENT_MS, Math.min(MAX_AUDIO_FRAGMENT_MS, Math.round(n)));
+}
+
+export function computePulseFragmentSize({
+  sampleRate = AUDIO_SAMPLE_RATE,
+  channels = AUDIO_CHANNELS,
+  fragmentMs = undefined,
+  env = process.env,
+} = {}) {
+  const rate = Math.max(8000, Math.min(48000, Math.round(Number(sampleRate) || AUDIO_SAMPLE_RATE)));
+  const ch = Math.max(1, Math.min(2, Math.round(Number(channels) || AUDIO_CHANNELS)));
+  const ms = resolveAudioFragmentMs(fragmentMs, env);
+  const bytesPerSampleFrame = ch * 2;
+  const rawBytes = Math.round((rate * bytesPerSampleFrame * ms) / 1000);
+  return Math.max(bytesPerSampleFrame, Math.round(rawBytes / bytesPerSampleFrame) * bytesPerSampleFrame);
+}
+
 export function buildPulseAudioArgs({
   source = `${DEFAULT_PULSE_SINK}.monitor`,
   sampleRate = AUDIO_SAMPLE_RATE,
   channels = AUDIO_CHANNELS,
+  fragmentMs = undefined,
+  env = process.env,
 } = {}) {
   const rate = Math.max(8000, Math.min(48000, Math.round(Number(sampleRate) || AUDIO_SAMPLE_RATE)));
   const ch = Math.max(1, Math.min(2, Math.round(Number(channels) || AUDIO_CHANNELS)));
+  const fragmentSize = computePulseFragmentSize({ sampleRate: rate, channels: ch, fragmentMs, env });
   return [
     "-hide_banner",
     "-loglevel",
@@ -44,6 +77,12 @@ export function buildPulseAudioArgs({
     "low_delay",
     "-f",
     "pulse",
+    "-sample_rate",
+    String(rate),
+    "-channels",
+    String(ch),
+    "-fragment_size",
+    String(fragmentSize),
     "-i",
     String(source || `${DEFAULT_PULSE_SINK}.monitor`),
     "-vn",
@@ -53,6 +92,8 @@ export function buildPulseAudioArgs({
     String(rate),
     "-acodec",
     "pcm_s16le",
+    "-flush_packets",
+    "1",
     "-f",
     "s16le",
     "pipe:1",
@@ -118,6 +159,7 @@ export function createAudioStreamHub({
   sampleRate = AUDIO_SAMPLE_RATE,
   channels = AUDIO_CHANNELS,
   frameMs = AUDIO_FRAME_MS,
+  fragmentMs = undefined,
   idleStopMs = AUDIO_IDLE_STOP_MS,
   maxSocketBacklog = MAX_AUDIO_SOCKET_BACKLOG,
   childEnv = process.env,
@@ -130,6 +172,7 @@ export function createAudioStreamHub({
   const rate = Math.max(8000, Math.min(48000, Math.round(Number(sampleRate) || AUDIO_SAMPLE_RATE)));
   const ch = Math.max(1, Math.min(2, Math.round(Number(channels) || AUDIO_CHANNELS)));
   const chunkMs = Math.max(10, Math.min(100, Math.round(Number(frameMs) || AUDIO_FRAME_MS)));
+  const fragMs = resolveAudioFragmentMs(fragmentMs, process.env);
   const frameBytes = Math.round((rate * chunkMs) / 1000) * ch * 2;
   const sinkName = String(pulseSink || DEFAULT_PULSE_SINK).trim() || DEFAULT_PULSE_SINK;
   const sourceName = `${sinkName}.monitor`;
@@ -273,7 +316,12 @@ export function createAudioStreamHub({
       return;
     }
 
-    const args = buildPulseAudioArgs({ source: sourceName, sampleRate: rate, channels: ch });
+    const args = buildPulseAudioArgs({
+      source: sourceName,
+      sampleRate: rate,
+      channels: ch,
+      fragmentMs: fragMs,
+    });
     const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
     const spawnEnv = {
       ...childEnv,
@@ -421,6 +469,7 @@ export function createAudioStreamHub({
       sampleRate: rate,
       channels: ch,
       frameMs: chunkMs,
+      fragmentMs: fragMs,
       format: AUDIO_FORMAT,
       sink: sinkName,
       droppedFrames,

@@ -10,7 +10,7 @@
 //      401 unauth, 400 odd/out-of-bounds, 200 preset & custom switch, env-policy scrubbing on xrandr,
 //      automation daemon system.set_resolution RPC, ${RUN_DIR}/resolution update, SSE resolution broadcast,
 //      concurrent switch serialization lock, and Xvfb fallback returning 501 + restartRequired:true
-//   5. desktop-session.sh display backend selection (Xtigervnc primary w/ -RandR + no x11vnc vs Xvfb fallback)
+//   5. desktop-session.sh display backend selection (Xtigervnc primary without removed -RandR + no x11vnc vs Xvfb fallback)
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -565,9 +565,23 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
   assert.ok(sessionSrc.includes("-localhost yes"), "Xtigervnc must bind loopback via -localhost yes");
   assert.ok(sessionSrc.includes("-SecurityTypes None"), "Xtigervnc must configure -SecurityTypes None");
   assert.ok(sessionSrc.includes("-AlwaysShared"), "Xtigervnc must configure -AlwaysShared");
-  assert.ok(sessionSrc.includes("-RandR"), "Xtigervnc must pass -RandR preset modes");
+  assert.ok(sessionSrc.includes('-geometry "${DESK_W}x${DESK_H}"'), "Xtigervnc must pass -geometry");
+  assert.ok(sessionSrc.includes("-depth 24"), "Xtigervnc must pass -depth 24");
+  assert.equal(sessionSrc.includes("-RandR"), false, "TigerVNC 1.12+ removed -RandR; desktop-session.sh must NOT pass -RandR");
   assert.ok(sessionSrc.includes('${RUN_DIR}/display-backend'), "desktop-session.sh must record active display-backend");
   assert.ok(sessionSrc.includes('"$ACTIVE_DISPLAY_BACKEND" != "xtigervnc"'), "desktop-session.sh must skip x11vnc under Xtigervnc");
+
+  // Build & CI image verification must include live Xtigervnc :97 flag smoke check
+  for (const verifyFile of [
+    join(ROOT, "docker", "Dockerfile"),
+    join(ROOT, ".cnb.yml"),
+    join(ROOT, ".github", "workflows", "build-image.yml"),
+  ]) {
+    const src = readFileSync(verifyFile, "utf8");
+    assert.ok(src.includes("Xtigervnc :97"), `${verifyFile} must run Xtigervnc :97 smoke verification`);
+    assert.ok(src.includes("xdpyinfo -display :97"), `${verifyFile} must verify xdpyinfo on :97`);
+    assert.equal(src.includes("-RandR"), false, `${verifyFile} must NOT pass removed -RandR flag`);
+  }
 
   // Exercise desktop-session.sh bash syntax
   const bashSyntax = spawnSync("bash", ["-n", SESSION_SCRIPT], { encoding: "utf8" });

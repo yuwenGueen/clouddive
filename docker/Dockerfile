@@ -239,6 +239,34 @@ RUN node -v | grep -q '^v22\.' \
     && test -f /opt/clouddive/desktop-defaults/tint2/tint2rc \
     && test -f /opt/clouddive/desktop-defaults/openbox/rc.xml \
     && test -f /opt/clouddive/desktop-defaults/openbox/menu.xml \
-    && command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd ffmpeg
+    && command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd ffmpeg \
+    && ffmpeg -hide_banner -h demuxer=pulse | grep -q fragment_size \
+    && bash -euo pipefail -c ' \
+      mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix; \
+      rm -f /tmp/.X97-lock /tmp/.X11-unix/X97 /tmp/xtigervnc-smoke.log; \
+      Xtigervnc :97 -rfbport 5997 -localhost yes -SecurityTypes None -AlwaysShared -geometry 1280x800 -depth 24 </dev/null >/tmp/xtigervnc-smoke.log 2>&1 & \
+      vpid=$!; \
+      cleanup_xvnc() { \
+        kill "$vpid" 2>/dev/null || true; \
+        for _ in $(seq 1 15); do kill -0 "$vpid" 2>/dev/null || break; sleep 0.1; done; \
+        kill -9 "$vpid" 2>/dev/null || true; \
+        wait "$vpid" 2>/dev/null || true; \
+        rm -f /tmp/.X97-lock /tmp/.X11-unix/X97 /tmp/xtigervnc-smoke.log; \
+      }; \
+      trap cleanup_xvnc EXIT; \
+      ok=0; \
+      for _ in $(seq 1 25); do \
+        if ! kill -0 "$vpid" 2>/dev/null; then break; fi; \
+        if [ -S /tmp/.X11-unix/X97 ] && xdpyinfo -display :97 >/dev/null 2>&1 && xrandr -display :97 --query >/dev/null 2>&1; then \
+          ok=1; break; \
+        fi; \
+        sleep 0.2; \
+      done; \
+      if [ "$ok" != "1" ]; then \
+        echo "Xtigervnc :97 smoke check failed:" >&2; \
+        cat /tmp/xtigervnc-smoke.log >&2 || true; \
+        exit 1; \
+      fi; \
+    '
 
 EXPOSE 18866

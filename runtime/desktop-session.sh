@@ -230,27 +230,6 @@ finally:
 PY
 }
 
-build_randr_modes() {
-  if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; then
-    local out
-    out="$(CLOUDDIVE_RESOLUTION="${DESK_W}x${DESK_H}" node "${RUNTIME_DIR}/resolution.mjs" --randr-list 2>/dev/null || true)"
-    if [ -n "$out" ]; then
-      printf '%s\n' "$out"
-      return
-    fi
-  fi
-  local base="${DESK_W}x${DESK_H}"
-  local list="$base"
-  local m
-  for m in 1280x800 1440x900 1600x900 1600x1000 1920x1080 1920x1200 2560x1440; do
-    case ",${list}," in
-      *",${m},"*) ;;
-      *) list="${list},${m}" ;;
-    esac
-  done
-  printf '%s\n' "$list"
-}
-
 start_xvfb_server() {
   local disp_num="$1"
   local xsock="$2"
@@ -312,8 +291,6 @@ ensure_x_server() {
     pkill -f "Xtigervnc ${DISP}" >/dev/null 2>&1 || true
     pkill -f "Xvfb ${DISP}" >/dev/null 2>&1 || true
     rm -f "/tmp/.X${disp_num}-lock" "$xsock"
-    local randr_modes
-    randr_modes="$(build_randr_modes)"
     launch_bg_desktop "${RUN_DIR}/xtigervnc.log" \
       Xtigervnc "$DISP" \
       -rfbport "$VNC_PORT" \
@@ -321,8 +298,7 @@ ensure_x_server() {
       -SecurityTypes None \
       -AlwaysShared \
       -geometry "${DESK_W}x${DESK_H}" \
-      -depth 24 \
-      -RandR "$randr_modes"
+      -depth 24
     local ok=0
     for _ in $(seq 1 30); do
       if [ -S "$xsock" ] && run_as_desktop xdpyinfo -display "$DISP" >/dev/null 2>&1; then
