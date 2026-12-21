@@ -36,6 +36,9 @@ services:
       CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-zh_CN.UTF-8}"
       CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
+      # Optional Wave 2 display/audio knobs (defaults: Xtigervnc w/ Xvfb fallback + on-demand PulseAudio):
+      # CLOUDDIVE_DISPLAY_BACKEND: "auto" # auto | xtigervnc | xvfb
+      # CLOUDDIVE_AUDIO: "1"              # 1 (on-demand zero-viewer zero-CPU) | 0
       # Optional non-root desktop privilege drop hardening (runs X11/Chrome/exec as uid 1000 `clouddive` with --no-new-privs):
       # CLOUDDIVE_DROP_PRIVILEGES: "1"
       # CLOUDDIVE_DESKTOP_USER: "clouddive"
