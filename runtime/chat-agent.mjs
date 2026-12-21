@@ -1,0 +1,828 @@
+#!/usr/bin/env node
+// Zero-dependency OpenAI-compatible streaming multi-step ReAct Chat Agent for CloudDive.
+// NEVER exposed under CLIENT_VIEWER_MODULES. Keeps history strictly in memory (never writes /workspace or Release).
+
+import { randomUUID } from "node:crypto";
+import {
+  COPILOT_FUNCTION_DECLARATIONS,
+  normalizeCopilotToolCall,
+  safeJsonParse,
+  toNestedFunctionTools,
+} from "./live-providers.mjs";
+import { receipt } from "./live-tasks.mjs";
+import { redactChatSecrets } from "./chat-secrets.mjs";
+
+export const MAX_CHAT_ITERATIONS = 12;
+export const MAX_CHAT_HISTORY_MESSAGES = 40;
+const MAX_USER_MESSAGE_CHARS = 32_000;
+const MAX_TOOL_CONTENT_CHARS = 12_000;
+
+export function buildChatCompletionsUrl(baseUrl) {
+  const clean = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  return `${clean}/chat/completions`;
+}
+
+export function buildChatSystemPrompt(desktopSize = null) {
+  const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1280;
+  const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 800;
+  return (
+    `你是 CloudDive 云端桌面内置 AI 助手，正在直接协助用户查看并操控一台 ${w}×${h} 的持久化 Linux 云电脑。` +
+    "请使用清晰、简洁、准确的语言回复（默认跟随用户语言）。核心工作准则：\n" +
+    "1. 工具路由：查资料、文档、安装命令、CLI 用法、报错排查或事实问答时，优先调用 `web_search` 一步拿真实标题、链接和摘要；" +
+    "需要操作网页、登录、填表、看页面内容时使用 `browser`（每次 open/click/fill/type 等都会自动带回精简正文 `excerpt` 与可交互元素 `elements` 及 `ref`，可直接据此连续操作，必要时用 `browser(action='snapshot')` 获取完整 ref）；" +
+    "命令行、文件读写、安装软件、代码运行使用 `exec`（会返回真实 `exitCode`、`stdout`、`stderr`）；" +
+    "非浏览器的 Linux 原生桌面窗口 GUI 操作使用 `desktop`；高亮提示用户关注位置可使用 `overlay`；" +
+    "遇到登录/扫码/验证码需要人类亲自操作时，先用 `control(action='user')` 移交控制权并提醒用户完成后点击 Return to Agent。\n" +
+    "2. 绝不编造与如实自纠：绝不凭空编造命令输出、网页内容或搜索结果；每次操作必须依据工具真实返回值（ok/exitCode/stderr/stdout/url/excerpt/results）作答。" +
+    "如果工具返回失败，先看清真实报错并尝试修正重试，不要盲目重复同样的失败调用。\n" +
+    "3. 尊重人工接管：若任何工具返回 `handoff: true`（409/125），表示用户正在手动操作桌面，必须立即停止后续操作并礼貌等待用户交还控制权。\n" +
+    "4. 禁止泄露凭证：绝不尝试读取或回显系统密钥、环境变量 Token 或认证凭据。"
+  );
+}
+
+export function isVisionUnsupportedError(status, rawErrorText) {
+  if (status !== 400 && status !== 415 && status !== 422) return false;
+  const text = String(rawErrorText || "").toLowerCase();
+  return (
+    /image_url|multimodal|vision|does not support image|doesn't support image|not support image|unsupported.*image|invalid.*image|content must be a string|expected.*string.*content|input_image|cannot read image/i.test(
+      text,
+    ) || /不支持图片|不支持视觉|不支持多模态/.test(text)
+  );
+}
+
+function truncateText(text, maxLen) {
+  const s = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  return s.length > maxLen ? `${s.slice(0, Math.max(1, maxLen - 1))}…` : s;
+}
+
+export function summarizeToolArgs(name, args = {}, secrets = []) {
+  const clean = (val, maxLen = 120) => truncateText(redactChatSecrets(val, secrets), maxLen);
+  if (name === "web_search") {
+    return clean(args.query || "", 100);
+  }
+  if (name === "browser") {
+    const act = String(args.action || "");
+    if (act === "open" || act === "new_tab") {
+      try {
+        const u = new URL(String(args.url || ""));
+        return clean(`${u.origin}${u.pathname}`, 110);
+      } catch {
+        return clean(args.url || "", 110);
+      }
+    }
+    if (act === "fill" || act === "type") {
+      // Never echo typed/filled text in UI logs in case it is sensitive.
+      if (args.ref !== undefined) return `ref #${args.ref} (input redacted)`;
+      if (args.selector) return `${clean(args.selector, 60)} (input redacted)`;
+      return "(input redacted)";
+    }
+    if (args.ref !== undefined) return `ref #${args.ref}`;
+    if (args.selector) return clean(args.selector, 80);
+    if (args.text) return `"${clean(args.text, 60)}"`;
+    if (args.index !== undefined) return `tab #${args.index}`;
+    if (args.key) return clean(args.key, 40);
+    return act;
+  }
+  if (name === "exec") {
+    const firstLine = String(args.command || "").split(/\r?\n/)[0] || "";
+    const masked = firstLine.replace(
+      /\b([A-Za-z_][A-Za-z0-9_]*=)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;|&]+)/g,
+      "$1[REDACTED]",
+    );
+    return clean(masked, 120);
+  }
+  if (name === "desktop") {
+    const act = String(args.action || "");
+    if (act === "type") return "(text redacted)";
+    if (args.x !== undefined && args.y !== undefined) return `(${args.x}, ${args.y})`;
+    if (args.keys) return clean(args.keys, 50);
+    if (args.window) return clean(args.window, 60);
+    if (args.command) return clean(args.command, 80);
+    return act;
+  }
+  if (name === "overlay") {
+    return clean(args.text || args.label || args.type || "", 90);
+  }
+  if (name === "control") {
+    return clean(args.action || "status", 40);
+  }
+  return "";
+}
+
+export function summarizeToolResult(name, action, out = {}, secrets = []) {
+  const clean = (val, maxLen = 220) => truncateText(redactChatSecrets(val, secrets), maxLen);
+  if (out.handoff) {
+    return "人工接管中（409/125），等待 Return to Agent";
+  }
+  if (!out.ok) {
+    const parts = [];
+    if (Number.isInteger(out.exitCode)) parts.push(`exit ${out.exitCode}`);
+    const errText = out.error || out.stderr || out.stdout || "执行失败";
+    parts.push(clean(errText, 200));
+    return parts.join(" · ");
+  }
+  if (name === "web_search") {
+    const results = Array.isArray(out.results) ? out.results : [];
+    const topTitles = results
+      .slice(0, 2)
+      .map((r) => clean(r?.title || r?.url || "", 50))
+      .filter(Boolean)
+      .join(" / ");
+    return `返回 ${results.length} 条结果${topTitles ? `：${topTitles}` : ""}`;
+  }
+  if (name === "browser") {
+    const title = clean(out.title || "", 60);
+    const url = clean(out.url || "", 80);
+    const elemCount = Array.isArray(out.elements) ? out.elements.length : 0;
+    const pieces = [];
+    if (title) pieces.push(title);
+    else if (url) pieces.push(url);
+    if (elemCount > 0) pieces.push(`${elemCount} 个可交互元素`);
+    if (pieces.length === 0 && out.excerpt) pieces.push(clean(out.excerpt, 140));
+    return pieces.join(" · ") || `${action} 完成`;
+  }
+  if (name === "exec") {
+    const code = Number.isInteger(out.exitCode) ? out.exitCode : 0;
+    const preview = clean(out.stdout || out.stderr || "", 180);
+    return preview ? `exit ${code} · ${preview}` : `exit ${code}`;
+  }
+  if (name === "control") {
+    const owner = out.control?.control || out.control || "";
+    return owner ? `控制权: ${owner}` : "状态已查询";
+  }
+  return `${action} 完成`;
+}
+
+export function trimLlmHistory(messages, maxMessages = MAX_CHAT_HISTORY_MESSAGES) {
+  if (!Array.isArray(messages) || messages.length <= maxMessages) return Array.isArray(messages) ? [...messages] : [];
+  let sliced = messages.slice(-maxMessages);
+  // Never start on orphaned `tool` messages (OpenAI API requires every `tool` message to follow an assistant `tool_calls` message).
+  while (sliced.length > 0 && sliced[0]?.role === "tool") {
+    sliced.shift();
+  }
+  return sliced;
+}
+
+function sanitizeHistoryForOpenAi(messages) {
+  // Repair any incomplete assistant tool_calls at the tail (e.g. after an abrupt abort)
+  const out = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (msg.role === "assistant" && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      const expectedIds = new Set(msg.tool_calls.map((tc) => tc.id));
+      const matchedTools = [];
+      let j = i + 1;
+      while (j < messages.length && messages[j]?.role === "tool") {
+        if (expectedIds.has(messages[j].tool_call_id)) {
+          matchedTools.push(messages[j]);
+        }
+        j += 1;
+      }
+      if (matchedTools.length === expectedIds.size) {
+        out.push(msg, ...matchedTools);
+      } else if (msg.content && String(msg.content).trim()) {
+        out.push({ role: "assistant", content: String(msg.content) });
+      }
+      i = j - 1;
+      continue;
+    }
+    if (msg.role === "tool") continue;
+    out.push(msg);
+  }
+  return out;
+}
+
+function parseSseDataEvents(chunkText, lineState) {
+  const events = [];
+  const combined = lineState.buffer + chunkText;
+  const parts = combined.split(/\r?\n/);
+  lineState.buffer = parts.pop() ?? "";
+  for (const rawLine of parts) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(":")) continue;
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload) continue;
+    if (payload === "[DONE]") {
+      events.push({ done: true });
+      continue;
+    }
+    try {
+      events.push({ data: JSON.parse(payload) });
+    } catch {
+      // Ignore malformed/partial SSE JSON lines safely
+    }
+  }
+  return events;
+}
+
+function accumulateToolCallDelta(toolCallMap, tcDelta) {
+  if (!tcDelta || typeof tcDelta !== "object") return;
+  let idx;
+  if (Number.isInteger(tcDelta.index) && tcDelta.index >= 0) {
+    idx = tcDelta.index;
+  } else if (tcDelta.id) {
+    idx = toolCallMap.size;
+  } else {
+    idx = Math.max(0, toolCallMap.size - 1);
+  }
+
+  let entry = toolCallMap.get(idx);
+  if (!entry) {
+    entry = {
+      id: tcDelta.id || `call_${idx}_${randomUUID().slice(0, 8)}`,
+      type: "function",
+      function: { name: "", arguments: "" },
+    };
+    toolCallMap.set(idx, entry);
+  }
+  if (tcDelta.id) entry.id = String(tcDelta.id);
+  if (tcDelta.function?.name) {
+    entry.function.name += String(tcDelta.function.name);
+  }
+  if (typeof tcDelta.function?.arguments === "string") {
+    entry.function.arguments += tcDelta.function.arguments;
+  }
+}
+
+async function streamChatCompletion({
+  url,
+  apiKey,
+  model,
+  messages,
+  tools,
+  signal,
+  fetchImpl,
+  onDelta,
+  secrets,
+  screenAttached,
+}) {
+  const headers = {
+    "content-type": "application/json",
+    accept: "text/event-stream, application/json",
+  };
+  if (apiKey) {
+    headers.authorization = `Bearer ${apiKey}`;
+  }
+
+  const body = {
+    model,
+    messages,
+    stream: true,
+  };
+  if (Array.isArray(tools) && tools.length > 0) {
+    body.tools = tools;
+    body.tool_choice = "auto";
+  }
+
+  let resp;
+  try {
+    resp = await fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted || err?.name === "AbortError") {
+      const abortErr = new Error("Request aborted.");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    throw new Error(`连接模型接口失败：${redactChatSecrets(err instanceof Error ? err.message : String(err), secrets)}`);
+  }
+
+  if (!resp.ok) {
+    const errRaw = await resp.text().catch(() => "");
+    const safeErr = redactChatSecrets(errRaw.slice(0, 600), secrets);
+    if (screenAttached && isVisionUnsupportedError(resp.status, errRaw)) {
+      throw new Error(
+        `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」，或在设置中配置支持视觉的模型（Vision Model，如 qwen-vl-max / gpt-4o-mini / gemini-2.5-flash）。`,
+      );
+    }
+    let detail = safeErr;
+    try {
+      const parsed = JSON.parse(errRaw);
+      const msg = parsed?.error?.message || parsed?.message || parsed?.msg;
+      if (msg) detail = redactChatSecrets(String(msg), secrets);
+    } catch {}
+    throw new Error(`模型接口返回 HTTP ${resp.status}${detail ? `：${truncateText(detail, 260)}` : ""}`);
+  }
+
+  const ctype = String(resp.headers?.get?.("content-type") || "").toLowerCase();
+
+  // Fallback for proxies/providers that return plain JSON instead of SSE
+  if (ctype.includes("application/json") || !resp.body || typeof resp.body.getReader !== "function") {
+    const data = await resp.json();
+    const choice = data?.choices?.[0];
+    const msg = choice?.message || {};
+    const content = typeof msg.content === "string" ? msg.content : "";
+    if (content) onDelta?.(content);
+    const toolCalls = Array.isArray(msg.tool_calls)
+      ? msg.tool_calls.map((tc, i) => ({
+          id: tc.id || `call_${i}_${randomUUID().slice(0, 8)}`,
+          type: "function",
+          function: {
+            name: String(tc.function?.name || ""),
+            arguments:
+              typeof tc.function?.arguments === "string"
+                ? tc.function.arguments
+                : JSON.stringify(tc.function?.arguments || {}),
+          },
+        }))
+      : [];
+    return { content, toolCalls, finishReason: choice?.finish_reason || "stop" };
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const lineState = { buffer: "" };
+  let content = "";
+  let finishReason = "";
+  const toolCallMap = new Map();
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        const abortErr = new Error("Request aborted.");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunkText = decoder.decode(value, { stream: true });
+      const events = parseSseDataEvents(chunkText, lineState);
+      for (const ev of events) {
+        if (ev.done) break;
+        const parsed = ev.data;
+        if (!parsed || typeof parsed !== "object") continue;
+        if (parsed.error) {
+          const msg = parsed.error.message || JSON.stringify(parsed.error);
+          if (screenAttached && isVisionUnsupportedError(400, msg)) {
+            throw new Error(
+              `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」，或在设置中配置支持视觉的模型（Vision Model）。`,
+            );
+          }
+          throw new Error(`模型流报错：${truncateText(redactChatSecrets(String(msg), secrets), 260)}`);
+        }
+        const choice = parsed.choices?.[0];
+        if (!choice) continue;
+        if (choice.finish_reason) finishReason = String(choice.finish_reason);
+        const delta = choice.delta || choice.message;
+        if (!delta) continue;
+        if (typeof delta.content === "string" && delta.content.length > 0) {
+          content += delta.content;
+          onDelta?.(delta.content);
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tcDelta of delta.tool_calls) {
+            accumulateToolCallDelta(toolCallMap, tcDelta);
+          }
+        }
+      }
+    }
+    const trailing = decoder.decode();
+    if (trailing || lineState.buffer.trim()) {
+      const events = parseSseDataEvents(`${trailing}\n`, lineState);
+      for (const ev of events) {
+        if (ev.done || !ev.data) continue;
+        const choice = ev.data.choices?.[0];
+        const delta = choice?.delta || choice?.message;
+        if (typeof delta?.content === "string" && delta.content.length > 0) {
+          content += delta.content;
+          onDelta?.(delta.content);
+        }
+        if (Array.isArray(delta?.tool_calls)) {
+          for (const tcDelta of delta.tool_calls) {
+            accumulateToolCallDelta(toolCallMap, tcDelta);
+          }
+        }
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+
+  const toolCalls = [...toolCallMap.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, entry]) => entry)
+    .filter((entry) => entry.function.name);
+
+  return { content, toolCalls, finishReason: finishReason || (toolCalls.length > 0 ? "tool_calls" : "stop") };
+}
+
+function serializeReceiptForModel(toolReceipt) {
+  const raw = JSON.stringify(toolReceipt);
+  if (raw.length <= MAX_TOOL_CONTENT_CHARS) return raw;
+  return `${raw.slice(0, MAX_TOOL_CONTENT_CHARS)}…`;
+}
+
+export function createChatAgent({
+  chatSecrets,
+  executeTool,
+  captureFrameBase64 = null,
+  getDesktopSize = null,
+  onActivity = null,
+  fetchImpl = globalThis.fetch,
+  maxIterations = MAX_CHAT_ITERATIONS,
+  maxHistoryMessages = MAX_CHAT_HISTORY_MESSAGES,
+} = {}) {
+  let llmMessages = [];
+  let publicHistory = [];
+  let activeRun = null;
+  let historyEpoch = 0;
+
+  const toolsPayload = toNestedFunctionTools(COPILOT_FUNCTION_DECLARATIONS);
+
+  function pushPublicMessage(item) {
+    publicHistory.push(item);
+    if (publicHistory.length > maxHistoryMessages) {
+      publicHistory = publicHistory.slice(-maxHistoryMessages);
+    }
+  }
+
+  function isBusy() {
+    return Boolean(activeRun);
+  }
+
+  function getPublicHistory() {
+    return publicHistory.map((m) => ({
+      ...m,
+      ...(Array.isArray(m.steps) ? { steps: m.steps.map((s) => ({ ...s })) } : {}),
+    }));
+  }
+
+  function abortActive() {
+    if (!activeRun) return { aborted: false };
+    const run = activeRun;
+    run.abortedByUser = true;
+    try {
+      run.controller.abort();
+    } catch {}
+    return { aborted: true, runId: run.id };
+  }
+
+  function clearHistory() {
+    historyEpoch += 1;
+    abortActive();
+    llmMessages = [];
+    publicHistory = [];
+    return { cleared: true };
+  }
+
+  async function sendMessage({ message, attachScreen = false, signal = null, emit = () => {} } = {}) {
+    const userText = String(message ?? "").trim();
+    if (!userText) {
+      const err = new Error("请输入消息内容。");
+      err.statusCode = 400;
+      throw err;
+    }
+    if (userText.length > MAX_USER_MESSAGE_CHARS) {
+      const err = new Error(`消息过长（上限 ${MAX_USER_MESSAGE_CHARS} 字符）。`);
+      err.statusCode = 400;
+      throw err;
+    }
+    if (activeRun) {
+      const err = new Error("当前已有对话正在执行，请先点击「停止」或等待完成。");
+      err.statusCode = 409;
+      throw err;
+    }
+
+    const cfg = chatSecrets.getResolvedConfig();
+    if (!cfg.configured) {
+      const err = new Error(
+        cfg.needsModel
+          ? `已检测到 ${cfg.providerSpec.label} 的密钥，请先点击右上角齿轮填写模型名称 / 接入点 ID（如 ep-...）。`
+          : "尚未配置 AI 对话模型与密钥，请点击右上角齿轮（⚙）配置供应商和 API Key。",
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const completionsUrl = buildChatCompletionsUrl(cfg.baseUrl);
+    if (!completionsUrl) {
+      const err = new Error("无效的模型 Base URL，请在设置中检查。");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    onActivity?.();
+    const runEpoch = historyEpoch;
+    const runId = randomUUID();
+    const controller = new AbortController();
+    const runState = { id: runId, controller, abortedByUser: false };
+    activeRun = runState;
+
+    const onExternalAbort = () => {
+      try {
+        controller.abort();
+      } catch {}
+    };
+    if (signal) {
+      if (signal.aborted) onExternalAbort();
+      else signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const secrets = chatSecrets.getSecretValues();
+    let screenBase64 = "";
+    let screenAttached = false;
+    if (attachScreen && typeof captureFrameBase64 === "function") {
+      try {
+        const b64 = await captureFrameBase64();
+        if (typeof b64 === "string" && b64.length > 100) {
+          screenBase64 = b64;
+          screenAttached = true;
+        }
+      } catch {}
+    }
+
+    const activeModel = screenAttached && cfg.visionModel ? cfg.visionModel : cfg.model;
+
+    const userPublicEntry = {
+      id: `u_${runId.slice(0, 8)}`,
+      role: "user",
+      content: userText,
+      attachedScreen: screenAttached,
+      ts: Date.now(),
+    };
+    const assistantPublicEntry = {
+      id: `a_${runId.slice(0, 8)}`,
+      role: "assistant",
+      content: "",
+      steps: [],
+      model: activeModel,
+      provider: cfg.provider,
+      handoff: false,
+      aborted: false,
+      error: "",
+      ts: Date.now(),
+    };
+    pushPublicMessage(userPublicEntry);
+    pushPublicMessage(assistantPublicEntry);
+
+    const userLlmIndex = llmMessages.length;
+    const storedUserText = screenAttached ? `[已附带当前桌面截图]\n${userText}` : userText;
+    const activeUserContent = screenAttached
+      ? [
+          { type: "text", text: userText },
+          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${screenBase64}` } },
+        ]
+      : userText;
+
+    llmMessages.push({ role: "user", content: activeUserContent });
+
+    emit("session", {
+      runId,
+      provider: cfg.provider,
+      model: activeModel,
+      attachedScreen: screenAttached,
+    });
+
+    let iterations = 0;
+    let toolCallsCount = 0;
+    let handoffTriggered = false;
+    let maxIterationsReached = false;
+    let aborted = false;
+
+    try {
+      const cap = Math.max(1, Math.min(24, Number(maxIterations) || MAX_CHAT_ITERATIONS));
+
+      while (true) {
+        if (controller.signal.aborted) {
+          aborted = true;
+          break;
+        }
+        onActivity?.();
+
+        const reqMessages = [
+          { role: "system", content: buildChatSystemPrompt(getDesktopSize?.()) },
+          ...sanitizeHistoryForOpenAi(llmMessages),
+        ];
+
+        const turn = await streamChatCompletion({
+          url: completionsUrl,
+          apiKey: cfg.apiKey,
+          model: activeModel,
+          messages: reqMessages,
+          tools: toolsPayload,
+          signal: controller.signal,
+          fetchImpl,
+          secrets,
+          screenAttached,
+          onDelta: (chunk) => {
+            assistantPublicEntry.content += chunk;
+            emit("delta", { text: chunk });
+          },
+        });
+
+        if (controller.signal.aborted) {
+          aborted = true;
+          break;
+        }
+
+        const assistantMsg = {
+          role: "assistant",
+          content: turn.content || "",
+        };
+        if (turn.toolCalls.length > 0) {
+          assistantMsg.tool_calls = turn.toolCalls;
+        }
+        if (historyEpoch === runEpoch) {
+          llmMessages.push(assistantMsg);
+        }
+
+        if (turn.toolCalls.length === 0) {
+          break;
+        }
+
+        if (iterations >= cap) {
+          // Undo the unexecuted tool_calls from llmMessages so history stays schema-valid.
+          if (historyEpoch === runEpoch) {
+            llmMessages.pop();
+            if (turn.content) {
+              llmMessages.push({ role: "assistant", content: turn.content });
+            }
+          }
+          maxIterationsReached = true;
+          const notice = `\n\n（已达到单轮最大工具迭代上限 ${cap} 次，已自动停止以防止死循环。）`;
+          assistantPublicEntry.content += notice;
+          emit("delta", { text: notice });
+          break;
+        }
+
+        iterations += 1;
+
+        for (let idx = 0; idx < turn.toolCalls.length; idx += 1) {
+          const tc = turn.toolCalls[idx];
+          if (controller.signal.aborted) {
+            aborted = true;
+            break;
+          }
+
+          if (handoffTriggered) {
+            if (historyEpoch === runEpoch) {
+              llmMessages.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                name: tc.function.name,
+                content: JSON.stringify({
+                  ok: false,
+                  handoff: true,
+                  error: "Skipped because human currently holds desktop control (409/125).",
+                }),
+              });
+            }
+            continue;
+          }
+
+          toolCallsCount += 1;
+          const startedAt = Date.now();
+          let normName = tc.function.name;
+          let normArgs = {};
+          let toolReceipt = null;
+          let actionLabel = "command";
+          let argsSummary = "";
+
+          try {
+            const parsed = safeJsonParse(tc.function.arguments);
+            const normalized = normalizeCopilotToolCall(tc.function.name, parsed);
+            normName = normalized.name;
+            normArgs = normalized.args;
+            actionLabel = normArgs.action || normArgs.type || (normName === "web_search" ? "search" : "command");
+            argsSummary = summarizeToolArgs(normName, normArgs, secrets);
+
+            emit("tool_call", {
+              id: tc.id,
+              name: normName,
+              action: actionLabel,
+              argsSummary,
+              iteration: iterations,
+            });
+
+            const rawRes = await executeTool(normName, normArgs, { signal: controller.signal });
+            toolReceipt = receipt(rawRes);
+          } catch (err) {
+            if (controller.signal.aborted || err?.name === "AbortError") {
+              aborted = true;
+              break;
+            }
+            const errMsg = redactChatSecrets(err instanceof Error ? err.message : String(err), secrets).slice(0, 500);
+            actionLabel = normArgs.action || normArgs.type || (normName === "web_search" ? "search" : "command");
+            argsSummary = argsSummary || summarizeToolArgs(normName, normArgs, secrets);
+            toolReceipt = { ok: false, handoff: false, error: errMsg };
+          }
+
+          if (controller.signal.aborted) {
+            aborted = true;
+            break;
+          }
+
+          const ms = Date.now() - startedAt;
+          const summary = summarizeToolResult(normName, actionLabel, toolReceipt, secrets);
+          const safeError = toolReceipt.error ? redactChatSecrets(toolReceipt.error, secrets) : undefined;
+
+          const stepRecord = {
+            id: tc.id,
+            name: normName,
+            action: actionLabel,
+            argsSummary,
+            ok: Boolean(toolReceipt.ok),
+            ms,
+            handoff: Boolean(toolReceipt.handoff),
+            exitCode: Number.isInteger(toolReceipt.exitCode) ? toolReceipt.exitCode : undefined,
+            error: safeError,
+            url: toolReceipt.url,
+            summary,
+            iteration: iterations,
+          };
+          assistantPublicEntry.steps.push(stepRecord);
+
+          emit("tool_result", stepRecord);
+
+          if (historyEpoch === runEpoch) {
+            llmMessages.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              name: tc.function.name,
+              content: serializeReceiptForModel(toolReceipt),
+            });
+          }
+
+          if (toolReceipt.handoff) {
+            handoffTriggered = true;
+            assistantPublicEntry.handoff = true;
+            emit("handoff", {
+              message: "用户正在接管云桌面控制权（409/125），已停止后续工具调用。操作完成后请点击「Return to Agent」再继续。",
+              toolName: normName,
+              action: actionLabel,
+            });
+          }
+        }
+
+        if (aborted || handoffTriggered) {
+          break;
+        }
+      }
+
+      if (aborted) {
+        assistantPublicEntry.aborted = true;
+      }
+
+      emit("done", {
+        runId,
+        reason: aborted ? "aborted" : handoffTriggered ? "handoff" : maxIterationsReached ? "max_iterations" : "stop",
+        aborted,
+        handoff: handoffTriggered,
+        maxIterationsReached,
+        iterations,
+        toolCallsCount,
+      });
+    } catch (err) {
+      if (controller.signal.aborted || err?.name === "AbortError") {
+        assistantPublicEntry.aborted = true;
+        emit("done", {
+          runId,
+          reason: "aborted",
+          aborted: true,
+          handoff: false,
+          maxIterationsReached: false,
+          iterations,
+          toolCallsCount,
+        });
+      } else {
+        const safeMsg = redactChatSecrets(err instanceof Error ? err.message : String(err), secrets);
+        assistantPublicEntry.error = safeMsg;
+        emit("error", { message: safeMsg });
+      }
+    } finally {
+      // Replace multimodal base64 image in stored history with lightweight text marker so memory stays bounded.
+      if (historyEpoch === runEpoch) {
+        if (llmMessages[userLlmIndex]?.role === "user") {
+          llmMessages[userLlmIndex] = { role: "user", content: storedUserText };
+        }
+        llmMessages = trimLlmHistory(sanitizeHistoryForOpenAi(llmMessages), maxHistoryMessages);
+      }
+      if (signal) {
+        try {
+          signal.removeEventListener("abort", onExternalAbort);
+        } catch {}
+      }
+      if (activeRun === runState) {
+        activeRun = null;
+      }
+    }
+  }
+
+  return {
+    isBusy,
+    getPublicHistory,
+    clearHistory,
+    abortActive,
+    sendMessage,
+  };
+}

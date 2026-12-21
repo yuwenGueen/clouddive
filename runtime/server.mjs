@@ -21,9 +21,11 @@ import { dirname, extname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { DEFAULT_PULSE_SINK, createAudioStreamHub } from "./audio-stream.mjs";
+import { createAudioStreamHub, DEFAULT_PULSE_SINK } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
 import { resolveBuildInfo } from "./build-info.mjs";
+import { createChatAgent } from "./chat-agent.mjs";
+import { ChatSecretError, createChatSecretsManager } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
   buildPrivilegeDropCommand,
@@ -910,6 +912,9 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/events" ||
     pathname === "/viewer/preferences" ||
     pathname === "/viewer/live/providers" ||
+    pathname === "/viewer/chat/config" ||
+    pathname === "/viewer/chat/history" ||
+    pathname === "/chat/config" ||
     isFavicon(pathname)
   );
 }
@@ -1474,7 +1479,7 @@ async function captureLiveFrameBase64() {
   }
 }
 
-async function executeLiveTool(name, rawArgs) {
+async function executeLiveTool(name, rawArgs, { signal = null } = {}) {
   const spec = mapCopilotToolToGatewayRequest(name, rawArgs);
   controlHub.touchActivity();
   if (spec.path === "/browser") {
@@ -1499,9 +1504,18 @@ async function executeLiveTool(name, rawArgs) {
     const cmd = String(spec.body?.command || "").trim();
     if (!cmd) return { ok: false, httpStatus: 400, error: "Pass a command." };
     const limit = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Number(spec.body?.timeoutMs) || 60_000));
-    const cwd = typeof spec.body?.cwd === "string" && spec.body.cwd.startsWith("/") ? spec.body.cwd : CWD;
+    const explicitCwd = typeof rawArgs?.cwd === "string" && rawArgs.cwd.startsWith("/") ? rawArgs.cwd : "";
+    const cwd = explicitCwd || CWD;
     markDirty();
-    return executeShellCommand({ command: cmd, cwd, env: childEnv, timeoutMs: limit, maxOutputBytes: MAX_OUTPUT, privilegeDrop });
+    return executeShellCommand({
+      command: cmd,
+      cwd,
+      env: childEnv,
+      timeoutMs: limit,
+      maxOutputBytes: MAX_OUTPUT,
+      signal,
+      privilegeDrop,
+    });
   }
   if (spec.path === "/control") {
     const control = spec.body?.control;
@@ -1533,6 +1547,21 @@ const liveEngine = createLiveEngine({
   logPrefix: "[clouddive-live]",
 });
 
+const chatSecrets = createChatSecretsManager({
+  env: process.env,
+  runDir: RUN_DIR,
+});
+
+const chatAgent = createChatAgent({
+  chatSecrets,
+  executeTool: executeLiveTool,
+  captureFrameBase64: captureLiveFrameBase64,
+  getDesktopSize: () => ({ width: desktopWidth, height: desktopHeight }),
+  onActivity: () => {
+    controlHub.touchActivity();
+  },
+});
+
 const VIEWER_DIR = join(RUNTIME_DIR, "viewer");
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -1549,6 +1578,7 @@ const CLIENT_VIEWER_MODULES = new Set([
   "/viewer-math.mjs",
   "/viewer-overlay.mjs",
   "/viewer-drawer.mjs",
+  "/viewer-chat.mjs",
   "/viewer-audio.mjs",
   "/live-audio.mjs",
 ]);
@@ -1556,7 +1586,7 @@ const CLIENT_VIEWER_MODULES = new Set([
 function viewerAssetPath(pathname) {
   if (pathname === "/viewer" || pathname === "/viewer/") return "/index.html";
   if (
-    /^\/viewer\/(?:index\.html|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|viewer-audio\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
+    /^\/viewer\/(?:index\.html|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|viewer-chat\.mjs|viewer-audio\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
     !pathname.includes("..")
   ) {
     return pathname.slice(7);
@@ -1570,6 +1600,39 @@ function proxyHeaders(req) {
   delete headers.authorization;
   delete headers.cookie;
   return headers;
+}
+
+async function handleChatConfigRequest(req, res) {
+  if (req.method === "GET") {
+    return json(res, 200, { ok: true, ...chatSecrets.getPublicConfig() });
+  }
+  if (req.method === "POST") {
+    let body;
+    try {
+      body = await readJson(req, 64 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    try {
+      const out = await chatSecrets.updateConfig(body);
+      controlHub.touchActivity();
+      return json(res, 200, out);
+    } catch (err) {
+      const status = err instanceof ChatSecretError ? err.statusCode : 400;
+      const code = err instanceof ChatSecretError ? err.code : "CHAT_CONFIG_ERROR";
+      return json(res, status, {
+        ok: false,
+        code,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  if (req.method === "DELETE") {
+    const out = chatSecrets.clearMemoryOverride();
+    controlHub.touchActivity();
+    return json(res, 200, out);
+  }
+  return json(res, 405, { ok: false, error: "Method not allowed" });
 }
 
 async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) {
@@ -1872,6 +1935,99 @@ async function handle(req, res) {
     });
   }
 
+  // Built-in AI Chat Drawer routes (protected by viewerAuthorized; never returns plaintext keys)
+  if (url.pathname === "/viewer/chat/config") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleChatConfigRequest(req, res);
+  }
+
+  if (req.method === "GET" && url.pathname === "/viewer/chat/history") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return json(res, 200, {
+      ok: true,
+      busy: chatAgent.isBusy(),
+      messages: chatAgent.getPublicHistory(),
+    });
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/chat/abort") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const out = chatAgent.abortActive();
+    return json(res, 200, { ok: true, ...out });
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/chat/clear") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const out = chatAgent.clearHistory();
+    return json(res, 200, { ok: true, ...out });
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/chat/send") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    let body;
+    try {
+      body = await readJson(req, 128 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    const message = String(body?.message ?? "").trim();
+    if (!message) {
+      return json(res, 400, { ok: false, error: "请输入消息内容。" });
+    }
+    if (chatAgent.isBusy()) {
+      return json(res, 409, { ok: false, error: "当前已有对话正在执行，请先点击「停止」或等待完成。" });
+    }
+    const cfgCheck = chatSecrets.getResolvedConfig();
+    if (!cfgCheck.configured) {
+      return json(res, 400, {
+        ok: false,
+        needsConfig: true,
+        needsModel: cfgCheck.needsModel,
+        error: cfgCheck.needsModel
+          ? `已检测到 ${cfgCheck.providerSpec.label} 密钥，请先配置模型名称 / 接入点 ID。`
+          : "尚未配置 AI 对话供应商与 API Key，请先点击右上角齿轮（⚙）完成配置。",
+      });
+    }
+
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    res.flushHeaders?.();
+
+    const ac = new AbortController();
+    const onDisconnect = () => ac.abort();
+    req.once("aborted", onDisconnect);
+    res.once("close", onDisconnect);
+
+    const writeSse = (eventName, payload) => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      } catch {}
+    };
+
+    try {
+      await chatAgent.sendMessage({
+        message,
+        attachScreen: body?.attachScreen === true,
+        signal: ac.signal,
+        emit: writeSse,
+      });
+    } catch (err) {
+      writeSse("error", { message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      req.removeListener("aborted", onDisconnect);
+      res.removeListener("close", onDisconnect);
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    }
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/state") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     const lc = controlHub.getLifecycle();
@@ -1893,6 +2049,10 @@ async function handle(req, res) {
       audioEnabled: AUDIO_ENABLED,
       audioAvailable: audioHub.isAvailable(),
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
+      chat: (() => {
+        const c = chatSecrets.getPublicConfig();
+        return { configured: c.configured, provider: c.provider, model: c.model, source: c.source };
+      })(),
       lifecycle: lc.phase,
       lifecycleDetail: lc,
       workspaceDir: resolve(CWD),
@@ -2122,6 +2282,10 @@ async function handle(req, res) {
   // All remaining API routes require Bearer token.
   if (!bearerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
 
+  if (url.pathname === "/chat/config") {
+    return handleChatConfigRequest(req, res);
+  }
+
   if (url.pathname === "/clipboard") {
     return handleClipboardRequest(req, res, { isBearerRoute: true });
   }
@@ -2185,6 +2349,10 @@ async function handle(req, res) {
       audioEnabled: AUDIO_ENABLED,
       audioAvailable: audioHub.isAvailable(),
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
+      chat: (() => {
+        const c = chatSecrets.getPublicConfig();
+        return { configured: c.configured, provider: c.provider, model: c.model, source: c.source };
+      })(),
       lifecycle: lc.phase,
       lifecycleDetail: lc,
       packages: readJsonFile(PACKAGES_STATUS_FILE) || { phase: "idle", packages: [] },
@@ -2531,6 +2699,7 @@ async function handleShutdown(sig) {
     console.error("[clouddive] shutdown save failed:", e instanceof Error ? e.message : String(e));
     controlHub.setLifecycle("shutting_down", { reason: "sigterm", willShutdown: true, message: "Container shutting down..." });
   }
+  chatAgent.abortActive();
   liveEngine.shutdown();
   audioHub.shutdown();
   streamHub.shutdown();
