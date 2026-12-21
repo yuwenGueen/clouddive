@@ -97,13 +97,25 @@ export function receipt(result) {
   return payload;
 }
 
-export function createLiveTasks({ executeTool, emit, current, respond, log, traceTool }) {
+export function createLiveTasks({ executeTool, emit, current, respond, log, traceTool, beforeToolTakeover = null }) {
   let tail = Promise.resolve();
   const seen = new Set();
   let turn;
   function begin(text = "") {
-    turn = { text, pending: 0, actions: [], handoff: false, ended: false, pinnedBrowserTab: false };
+    turn = {
+      text,
+      pending: 0,
+      actions: [],
+      handoff: false,
+      ended: false,
+      pinnedBrowserTab: false,
+      preempted: false,
+      autoTakeoverAttempted: false,
+    };
     state("idle", "");
+  }
+  function markPreempted() {
+    if (turn) turn.preempted = true;
   }
   function state(status, message) {
     emit({ type: "task_state", state: status, message });
@@ -139,6 +151,12 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
             error: "Human currently holds desktop control (409/125). Wait for Return to Agent.",
           };
         } else {
+          if ((name === "browser" || name === "desktop") && typeof beforeToolTakeover === "function" && !task.autoTakeoverAttempted && !task.preempted) {
+            task.autoTakeoverAttempted = true;
+            try {
+              beforeToolTakeover({ name, args, task });
+            } catch {}
+          }
           emit({ type: "tool_call", id: ev.id, name, args });
           state("running", "正在执行 " + name + " · " + (args.action || args.type || (name === "web_search" ? "search" : "command")));
           if (name === "browser" && !["open", "new_tab", "switch_tab"].includes(args.action) && !task.pinnedBrowserTab) {
@@ -192,6 +210,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
     transcript,
     enqueue,
     complete,
+    markPreempted,
     hasPending: () => Boolean(turn?.pending > 0),
     isHandoff: () => Boolean(turn?.handoff),
   };

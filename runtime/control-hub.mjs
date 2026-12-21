@@ -10,17 +10,45 @@ import { dirname } from "node:path";
 
 export const HANDOFF_EXIT_CODE = 125;
 export const HANDOFF_HTTP_STATUS = 409;
+export const DEFAULT_AUTO_RETURN_MS = 60_000;
+export const MIN_AUTO_RETURN_MS = 5_000;
+export const MAX_AUTO_RETURN_MS = 3_600_000;
+const DEFAULT_IDLE_RETURN_CHECK_MS = 2_000;
 
-export function createControlHub() {
+export function parseAutoReturnMs(raw, fallback = DEFAULT_AUTO_RETURN_MS) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "boolean") return raw ? fallback : 0;
+  const text = String(raw).trim().toLowerCase();
+  if (!text) return fallback;
+  if (["0", "off", "false", "no", "none", "disabled"].includes(text)) return 0;
+  if (["true", "on", "yes", "default"].includes(text)) return fallback;
+  const n = Number(text);
+  if (!Number.isFinite(n)) return fallback;
+  if (n <= 0) return 0;
+  return Math.min(MAX_AUTO_RETURN_MS, Math.max(MIN_AUTO_RETURN_MS, Math.floor(n)));
+}
+
+export function createControlHub({
+  env = process.env,
+  autoReturnMs: initialAutoReturnMs = undefined,
+  idleCheckIntervalMs = DEFAULT_IDLE_RETURN_CHECK_MS,
+} = {}) {
   const emitter = new EventEmitter();
   emitter.setMaxListeners(64);
 
   let owner = "agent"; // "agent" | "user"
   let revision = 0;
   let lastActivityAt = Date.now();
+  let lastUserInputAt = lastActivityAt;
+  let autoReturnMs =
+    initialAutoReturnMs !== undefined
+      ? parseAutoReturnMs(initialAutoReturnMs, DEFAULT_AUTO_RETURN_MS)
+      : parseAutoReturnMs(env?.CLOUDDIVE_AUTO_RETURN_MS, DEFAULT_AUTO_RETURN_MS);
+  let lastPositiveAutoReturnMs = autoReturnMs > 0 ? autoReturnMs : DEFAULT_AUTO_RETURN_MS;
   let shuttingDown = false;
   let queryServer = null;
   let querySocketPath = null;
+  let idleReturnTimer = null;
 
   const waiters = new Set();
 
@@ -38,6 +66,7 @@ export function createControlHub() {
       control: owner,
       userControl: owner === "user",
       revision,
+      autoReturnMs,
     };
   }
 
@@ -46,6 +75,50 @@ export function createControlHub() {
       ...getState(),
       waitingCount: waiters.size,
     };
+  }
+
+  function getAutoReturnMs() {
+    return autoReturnMs;
+  }
+
+  function setAutoReturnMs(nextMs) {
+    let resolved;
+    if (nextMs === false || nextMs === 0) {
+      resolved = 0;
+    } else if (nextMs === true) {
+      resolved = lastPositiveAutoReturnMs;
+    } else if (typeof nextMs === "string") {
+      const low = nextMs.trim().toLowerCase();
+      if (!low) throw new Error("autoReturnMs cannot be empty.");
+      if (["0", "off", "false", "no", "none", "disabled"].includes(low)) {
+        resolved = 0;
+      } else if (["true", "on", "yes", "default"].includes(low)) {
+        resolved = lastPositiveAutoReturnMs;
+      } else {
+        const n = Number(low);
+        if (!Number.isFinite(n) || n < 0) {
+          throw new Error("autoReturnMs must be 0 or a positive number of milliseconds.");
+        }
+        resolved = n === 0 ? 0 : Math.min(MAX_AUTO_RETURN_MS, Math.max(MIN_AUTO_RETURN_MS, Math.floor(n)));
+      }
+    } else if (typeof nextMs === "number") {
+      if (!Number.isFinite(nextMs) || nextMs < 0) {
+        throw new Error("autoReturnMs must be 0 or a positive number of milliseconds.");
+      }
+      resolved = nextMs === 0 ? 0 : Math.min(MAX_AUTO_RETURN_MS, Math.max(MIN_AUTO_RETURN_MS, Math.floor(nextMs)));
+    } else {
+      throw new Error("autoReturnMs must be 0, boolean, or a positive number of milliseconds.");
+    }
+
+    const wasDisabled = autoReturnMs <= 0;
+    autoReturnMs = resolved;
+    if (autoReturnMs > 0) {
+      lastPositiveAutoReturnMs = autoReturnMs;
+      if (wasDisabled && owner === "user") {
+        lastUserInputAt = Date.now();
+      }
+    }
+    return autoReturnMs;
   }
 
   function emitControl(extra = {}) {
@@ -90,12 +163,13 @@ export function createControlHub() {
     return woken;
   }
 
-  function setOwner(nextOwner, explicitRevision = undefined) {
+  function setOwner(nextOwner, explicitRevision = undefined, opts = undefined) {
     if (nextOwner !== "agent" && nextOwner !== "user") {
       throw new Error("Control owner must be 'agent' or 'user'.");
     }
     const prevOwner = owner;
     const prevRevision = revision;
+    const now = Date.now();
 
     if (typeof explicitRevision === "number" && Number.isFinite(explicitRevision)) {
       revision = Math.max(0, Math.floor(explicitRevision));
@@ -103,19 +177,32 @@ export function createControlHub() {
       revision += 1;
     }
     owner = nextOwner;
-    lastActivityAt = Date.now();
+    lastActivityAt = now;
+    if (nextOwner === "user") {
+      lastUserInputAt = now;
+    }
+
+    const meta = {};
+    if (opts && typeof opts === "object") {
+      if (typeof opts.reason === "string" && opts.reason.trim()) {
+        meta.reason = opts.reason.trim();
+      }
+      if (opts.autoTakeover === true) meta.autoTakeover = true;
+      if (opts.autoReturned === true) meta.autoReturned = true;
+    }
 
     const resumedWaiters = wakeMatchingWaiters();
-    emitControl({ resumedWaiters });
+    emitControl({ resumedWaiters, ...meta });
 
     if (owner === "user" && (prevOwner !== "user" || revision !== prevRevision)) {
-      emitter.emit("takeover", getState());
+      emitter.emit("takeover", { ...getState(), ...meta });
     }
 
     return {
       ok: true,
       ...getFullSnapshot(),
       resumedWaiters,
+      ...meta,
     };
   }
 
@@ -254,13 +341,42 @@ export function createControlHub() {
     return lastActivityAt;
   }
 
+  function touchUserInput(now = Date.now()) {
+    const ts = Number(now);
+    lastUserInputAt = Number.isFinite(ts) ? ts : Date.now();
+    return lastUserInputAt;
+  }
+
   function getLastActivityAt() {
     return lastActivityAt;
+  }
+
+  function getLastUserInputAt() {
+    return lastUserInputAt;
   }
 
   function getIdleMs(inflightCount = 0) {
     if (inflightCount > 0) return 0;
     return Math.max(0, Date.now() - lastActivityAt);
+  }
+
+  function checkIdleAutoReturn(now = Date.now()) {
+    if (shuttingDown) return null;
+    if (owner !== "user") return null;
+    if (waiters.size > 0) return null;
+    if (autoReturnMs <= 0) return null;
+    const ts = Number(now);
+    const cur = Number.isFinite(ts) ? ts : Date.now();
+    if (cur - lastUserInputAt < autoReturnMs) return null;
+    return setOwner("agent", undefined, { reason: "idle_auto_return", autoReturned: true });
+  }
+
+  const parsedCheckMs = Number(idleCheckIntervalMs);
+  if (Number.isFinite(parsedCheckMs) && parsedCheckMs > 0) {
+    idleReturnTimer = setInterval(() => {
+      if (!shuttingDown) checkIdleAutoReturn();
+    }, Math.max(50, Math.floor(parsedCheckMs)));
+    idleReturnTimer.unref?.();
   }
 
   // Optional read-only Unix Domain Socket so subprocesses (automation daemon) can check live control state
@@ -321,6 +437,10 @@ export function createControlHub() {
   }
 
   function close() {
+    if (idleReturnTimer) {
+      clearInterval(idleReturnTimer);
+      idleReturnTimer = null;
+    }
     drainWaitersForShutdown();
     if (queryServer) {
       const srv = queryServer;
@@ -348,8 +468,13 @@ export function createControlHub() {
     setLifecycle,
     getLifecycle,
     touchActivity,
+    touchUserInput,
     getLastActivityAt,
+    getLastUserInputAt,
     getIdleMs,
+    getAutoReturnMs,
+    setAutoReturnMs,
+    checkIdleAutoReturn,
     startQuerySocket,
     getQuerySocketPath: () => querySocketPath,
     close,

@@ -387,7 +387,8 @@ export function createX11InputBridge({
         return;
       }
 
-      controlHub?.touchActivity();
+      controlHub?.touchUserInput?.();
+      controlHub?.touchActivity?.();
       onActivity?.();
 
       try {

@@ -82,6 +82,7 @@ export function createLiveEngine({
   captureFrameBase64,
   getDesktopSize = null,
   onActivity,
+  controlHub = null,
   wsConnector = connectUpstreamWebSocket,
   defaultVisionFps = 0.5,
   qwenAudioPrimerWindowMs = 4000,
@@ -296,9 +297,18 @@ export function createLiveEngine({
       }
     };
 
+    const onTakeover = () => {
+      if (closed || !tasks) return;
+      if (!userTurnEnded || tasks.hasPending()) {
+        tasks.markPreempted?.();
+      }
+    };
+    controlHub?.on?.("takeover", onTakeover);
+
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      controlHub?.off?.("takeover", onTakeover);
       stopHeartbeat();
       activeSessions.delete(sessionHandle);
       trace.close();
@@ -402,6 +412,18 @@ export function createLiveEngine({
       const current = () => upstream === peer && !closed;
       tasks = createLiveTasks({
         executeTool, current, emit: sendClient, traceTool: trace.tool,
+        beforeToolTakeover({ name, args }) {
+          if (!controlHub) return false;
+          const st = controlHub.getState?.();
+          const waiting = typeof controlHub.waitingCount === "function" ? controlHub.waitingCount() : 0;
+          if (st?.userControl === true && waiting === 0) {
+            controlHub.setOwner("agent", undefined, { reason: "auto_takeover_voice", autoTakeover: true });
+            trace.record("auto_takeover", { name, action: args?.action || "command" });
+            sendClient({ type: "auto_takeover", reason: "auto_takeover_voice", name });
+            return true;
+          }
+          return false;
+        },
         log: info => console.error(logPrefix, "tool", chosenId, safeDiagnostic(JSON.stringify(info))),
         async respond(ev, output, { refresh, last, valid }) {
           if (refresh && last) {
@@ -574,6 +596,10 @@ export function createLiveEngine({
             sendClient({ type: "error", message });
           } else if (ev.type === "tool_call") {
             onActivity?.();
+            if (userTurnEnded && !tasks.hasPending()) {
+              resetTurnTracking();
+              tasks.begin();
+            }
             turnToolCalls += 1;
             tasks.enqueue(ev);
           }

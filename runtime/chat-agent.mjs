@@ -38,7 +38,10 @@ export function buildChatSystemPrompt(desktopSize = null) {
     "2. 绝不编造与如实自纠：绝不凭空编造命令输出、网页内容或搜索结果；每次操作必须依据工具真实返回值（ok/exitCode/stderr/stdout/url/excerpt/results）作答。" +
     "如果工具返回失败，先看清真实报错并尝试修正重试，不要盲目重复同样的失败调用。\n" +
     "3. 尊重人工接管：若任何工具返回 `handoff: true`（409/125），表示用户正在手动操作桌面，必须立即停止后续操作并礼貌等待用户交还控制权。\n" +
-    "4. 禁止泄露凭证：绝不尝试读取或回显系统密钥、环境变量 Token 或认证凭据。"
+    "4. 禁止泄露凭证：绝不尝试读取或回显系统密钥、环境变量 Token 或认证凭据。\n" +
+    "5. 持久化 CLI 路径：手动下载或安装的 CLI 二进制文件优先放到 `/workspace/.clouddive/local/bin/`（已在 `PATH` 中且会随加密存档持久化），避免装到容器重启会被清空的 `/usr/local/bin/`。\n" +
+    "6. 阻塞式 OAuth / 扫码登录：执行会阻塞等待回调的登录命令（如 `lark-cli config init --new`、`gh auth login` 等）时，必须后台保活并重定向日志（例如 `nohup <cmd> > /tmp/auth.log 2>&1 </dev/null & sleep 2 && cat /tmp/auth.log`），拿到授权链接后用 `browser(action='open')` 打开并调用 `control(action='user')` 交给人扫码，严禁用 `timeout` 杀掉轮询进程。\n" +
+    "7. 高效读取项目文档：读取开源项目 README / Releases / 文档数据时，优先使用 `exec` 配合 `curl` 调用 GitHub API / `raw.githubusercontent.com`，或直接用 `browser(action='read')`，不要在复杂网页文件树里连续盲点 `ref` 消耗迭代步数。"
   );
 }
 
@@ -422,9 +425,31 @@ function serializeReceiptForModel(toolReceipt) {
   return `${raw.slice(0, MAX_TOOL_CONTENT_CHARS)}…`;
 }
 
+function appendAssistantTextSegment(entry, chunk) {
+  const text = String(chunk || "");
+  if (!text) return;
+  if (!Array.isArray(entry.segments)) entry.segments = [];
+  const last = entry.segments[entry.segments.length - 1];
+  if (last && last.type === "text") {
+    last.text += text;
+  } else {
+    entry.segments.push({ type: "text", text });
+  }
+}
+
+function appendAssistantStepSegment(entry, stepId) {
+  const id = String(stepId || "");
+  if (!id) return;
+  if (!Array.isArray(entry.segments)) entry.segments = [];
+  if (!entry.segments.some((seg) => seg.type === "step" && seg.stepId === id)) {
+    entry.segments.push({ type: "step", stepId: id });
+  }
+}
+
 export function createChatAgent({
   chatSecrets,
   executeTool,
+  controlHub = null,
   captureFrameBase64 = null,
   getDesktopSize = null,
   onActivity = null,
@@ -454,6 +479,7 @@ export function createChatAgent({
     return publicHistory.map((m) => ({
       ...m,
       ...(Array.isArray(m.steps) ? { steps: m.steps.map((s) => ({ ...s })) } : {}),
+      ...(Array.isArray(m.segments) ? { segments: m.segments.map((seg) => ({ ...seg })) } : {}),
     }));
   }
 
@@ -543,6 +569,26 @@ export function createChatAgent({
 
     const activeModel = screenAttached && cfg.visionModel ? cfg.visionModel : cfg.model;
 
+    let autoTakeover = false;
+    let externalHandoffWaiting = false;
+    let externalWaitingCount = 0;
+    if (controlHub && typeof controlHub.getState === "function") {
+      const ctrlState = controlHub.getState();
+      const waiting = typeof controlHub.waitingCount === "function" ? controlHub.waitingCount() : 0;
+      if (ctrlState?.userControl === true) {
+        if (waiting === 0) {
+          controlHub.setOwner("agent", undefined, {
+            reason: "auto_takeover_prompt",
+            autoTakeover: true,
+          });
+          autoTakeover = true;
+        } else {
+          externalHandoffWaiting = true;
+          externalWaitingCount = waiting;
+        }
+      }
+    }
+
     const userPublicEntry = {
       id: `u_${runId.slice(0, 8)}`,
       role: "user",
@@ -555,8 +601,11 @@ export function createChatAgent({
       role: "assistant",
       content: "",
       steps: [],
+      segments: [],
       model: activeModel,
       provider: cfg.provider,
+      autoTakeover,
+      ...(externalHandoffWaiting ? { externalHandoffWaiting: true } : {}),
       handoff: false,
       aborted: false,
       error: "",
@@ -581,6 +630,14 @@ export function createChatAgent({
       provider: cfg.provider,
       model: activeModel,
       attachedScreen: screenAttached,
+      autoTakeover,
+      ...(externalHandoffWaiting
+        ? {
+            externalHandoffWaiting: true,
+            waitingCount: externalWaitingCount,
+            notice: "当前存在外部 handoff 等待中，未自动接管控制权；请先完成桌面操作并点击「Return to Agent」。",
+          }
+        : {}),
     });
 
     let iterations = 0;
@@ -616,6 +673,7 @@ export function createChatAgent({
           screenAttached,
           onDelta: (chunk) => {
             assistantPublicEntry.content += chunk;
+            appendAssistantTextSegment(assistantPublicEntry, chunk);
             emit("delta", { text: chunk });
           },
         });
@@ -651,6 +709,7 @@ export function createChatAgent({
           maxIterationsReached = true;
           const notice = `\n\n（已达到单轮最大工具迭代上限 ${cap} 次，已自动停止以防止死循环。）`;
           assistantPublicEntry.content += notice;
+          appendAssistantTextSegment(assistantPublicEntry, notice);
           emit("delta", { text: notice });
           break;
         }
@@ -734,6 +793,7 @@ export function createChatAgent({
             ok: Boolean(toolReceipt.ok),
             ms,
             handoff: Boolean(toolReceipt.handoff),
+            ...(toolReceipt.timedOut ? { timedOut: true } : {}),
             exitCode: Number.isInteger(toolReceipt.exitCode) ? toolReceipt.exitCode : undefined,
             error: safeError,
             url: toolReceipt.url,
@@ -741,6 +801,7 @@ export function createChatAgent({
             iteration: iterations,
           };
           assistantPublicEntry.steps.push(stepRecord);
+          appendAssistantStepSegment(assistantPublicEntry, stepRecord.id);
 
           emit("tool_result", stepRecord);
 
@@ -756,8 +817,12 @@ export function createChatAgent({
           if (toolReceipt.handoff) {
             handoffTriggered = true;
             assistantPublicEntry.handoff = true;
+            const extWaiting = Boolean(controlHub?.waitingCount?.() > 0);
             emit("handoff", {
-              message: "用户正在接管云桌面控制权（409/125），已停止后续工具调用。操作完成后请点击「Return to Agent」再继续。",
+              message: extWaiting
+                ? "当前存在外部 handoff 等待中（409/125），未自动接管控制权。请先完成桌面操作并点击「Return to Agent」再继续。"
+                : "用户正在接管云桌面控制权（409/125），已停止后续工具调用。操作完成后请点击「Return to Agent」再继续。",
+              externalHandoffWaiting: extWaiting,
               toolName: normName,
               action: actionLabel,
             });
@@ -771,12 +836,14 @@ export function createChatAgent({
 
       if (aborted) {
         assistantPublicEntry.aborted = true;
+        assistantPublicEntry.abortReason = runState.abortedByUser ? "user" : "disconnect";
       }
 
       emit("done", {
         runId,
         reason: aborted ? "aborted" : handoffTriggered ? "handoff" : maxIterationsReached ? "max_iterations" : "stop",
         aborted,
+        ...(aborted ? { abortReason: runState.abortedByUser ? "user" : "disconnect" } : {}),
         handoff: handoffTriggered,
         maxIterationsReached,
         iterations,
@@ -785,10 +852,12 @@ export function createChatAgent({
     } catch (err) {
       if (controller.signal.aborted || err?.name === "AbortError") {
         assistantPublicEntry.aborted = true;
+        assistantPublicEntry.abortReason = runState.abortedByUser ? "user" : "disconnect";
         emit("done", {
           runId,
           reason: "aborted",
           aborted: true,
+          abortReason: runState.abortedByUser ? "user" : "disconnect",
           handoff: false,
           maxIterationsReached: false,
           iterations,

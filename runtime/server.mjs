@@ -25,7 +25,7 @@ import { createAudioStreamHub, DEFAULT_PULSE_SINK } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
 import { resolveBuildInfo } from "./build-info.mjs";
 import { createChatAgent } from "./chat-agent.mjs";
-import { ChatSecretError, createChatSecretsManager } from "./chat-secrets.mjs";
+import { ChatSecretError, createChatSecretsManager, redactChatSecrets } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
   buildPrivilegeDropCommand,
@@ -129,6 +129,7 @@ function parseNonNegInt(raw, fallback) {
 
 const IDLE_TIMEOUT_MS = parseNonNegInt(process.env.CLOUDDIVE_IDLE_TIMEOUT_MS, 1_800_000);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
+const CHAT_SSE_KEEPALIVE_MS = Math.max(100, parseNonNegInt(process.env.CLOUDDIVE_CHAT_SSE_KEEPALIVE_MS, 15_000));
 const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES));
 const CLIPBOARD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_MAX_BYTES, DEFAULT_CLIPBOARD_MAX_BYTES));
 const CLIPBOARD_TIMEOUT_MS = Math.max(250, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_TIMEOUT_MS, DEFAULT_CLIPBOARD_TIMEOUT_MS));
@@ -915,6 +916,7 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/chat/config" ||
     pathname === "/viewer/chat/history" ||
     pathname === "/chat/config" ||
+    pathname === "/chat/history" ||
     isFavicon(pathname)
   );
 }
@@ -1529,6 +1531,8 @@ async function executeLiveTool(name, rawArgs, { signal = null } = {}) {
     return {
       ok: true,
       control: controlHub.getState(),
+      autoReturnMs: controlHub.getAutoReturnMs(),
+      autoReturnEnabled: controlHub.getAutoReturnMs() > 0,
       waitingCount: controlHub.waitingCount(),
       overlayCount: currentOverlays().length,
     };
@@ -1539,6 +1543,7 @@ async function executeLiveTool(name, rawArgs, { signal = null } = {}) {
 const liveEngine = createLiveEngine({
   env: process.env,
   executeTool: executeLiveTool,
+  controlHub,
   captureFrameBase64: captureLiveFrameBase64,
   getDesktopSize: () => ({ width: desktopWidth, height: desktopHeight }),
   onActivity: () => {
@@ -1555,6 +1560,7 @@ const chatSecrets = createChatSecretsManager({
 const chatAgent = createChatAgent({
   chatSecrets,
   executeTool: executeLiveTool,
+  controlHub,
   captureFrameBase64: captureLiveFrameBase64,
   getDesktopSize: () => ({ width: desktopWidth, height: desktopHeight }),
   onActivity: () => {
@@ -1689,6 +1695,9 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
         privilegeDrop,
       });
       controlHub.touchActivity();
+      if (!isBearerRoute && controlHub.isUserControl()) {
+        controlHub.touchUserInput();
+      }
       markDirty();
       streamHub.notifyActivity();
       let pasted = false;
@@ -2002,7 +2011,34 @@ async function handle(req, res) {
     req.once("aborted", onDisconnect);
     res.once("close", onDisconnect);
 
+    const chatKeepaliveTimer = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(": keepalive\n\n");
+      } catch {}
+    }, CHAT_SSE_KEEPALIVE_MS);
+    chatKeepaliveTimer.unref?.();
+
+    const sanitizeChatLog = (raw) =>
+      redactText(redactChatSecrets(String(raw ?? ""), chatSecrets.getSecretValues()))
+        .replace(/[\r\n\t]+/g, " ")
+        .trim()
+        .slice(0, 180);
+
     const writeSse = (eventName, payload) => {
+      if (eventName === "error") {
+        console.error(`[clouddive-chat] error: ${sanitizeChatLog(payload?.message || "unknown")}`);
+      } else if (eventName === "tool_result" && payload && !payload.ok && !payload.handoff) {
+        const parts = [
+          `name=${String(payload.name || "unknown")}`,
+          `action=${String(payload.action || "unknown")}`,
+          `ms=${Number(payload.ms) || 0}`,
+        ];
+        if (Number.isInteger(payload.exitCode)) parts.push(`exit=${payload.exitCode}`);
+        if (payload.timedOut) parts.push("timedOut=true");
+        if (payload.error) parts.push(`err=${sanitizeChatLog(payload.error)}`);
+        console.error(`[clouddive-chat] tool_error ${parts.join(" ")}`);
+      }
       if (res.writableEnded || res.destroyed) return;
       try {
         res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
@@ -2017,8 +2053,11 @@ async function handle(req, res) {
         emit: writeSse,
       });
     } catch (err) {
-      writeSse("error", { message: err instanceof Error ? err.message : String(err) });
+      const safeErr = sanitizeChatLog(err instanceof Error ? err.message : String(err));
+      console.error(`[clouddive-chat] send_error: ${safeErr}`);
+      writeSse("error", { message: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()) });
     } finally {
+      clearInterval(chatKeepaliveTimer);
       req.removeListener("aborted", onDisconnect);
       res.removeListener("close", onDisconnect);
       if (!res.writableEnded && !res.destroyed) {
@@ -2043,6 +2082,7 @@ async function handle(req, res) {
       imageSha: BUILD_INFO.imageSha,
       builtAt: BUILD_INFO.builtAt,
       ...controlHub.getFullSnapshot(),
+      autoReturnEnabled: controlHub.getAutoReturnMs() > 0,
       overlays: currentOverlays(),
       stream: streamHub.stats(),
       audio: audioHub.stats(),
@@ -2209,22 +2249,96 @@ async function handle(req, res) {
     }
   }
 
-  // Viewer preferences (read/toggle server-side autoOverlay safely under viewerAuthorized)
+  // Viewer preferences (read/toggle server-side autoOverlay and idle autoReturnMs safely under viewerAuthorized)
   if (url.pathname === "/viewer/preferences") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     if (req.method === "GET") {
-      return json(res, 200, { ok: true, autoOverlay: autoOverlayEnabled });
+      const autoReturnMs = controlHub.getAutoReturnMs();
+      return json(res, 200, {
+        ok: true,
+        autoOverlay: autoOverlayEnabled,
+        autoReturnMs,
+        autoReturnEnabled: autoReturnMs > 0,
+      });
     }
     if (req.method === "POST") {
-      const body = await readJson(req, 16 * 1024);
-      const parsed = parseStrictBoolFlag(body?.autoOverlay);
-      if (parsed === null) {
-        return json(res, 400, { ok: false, error: "Pass autoOverlay: true or false." });
+      let body;
+      try {
+        body = await readJson(req, 16 * 1024);
+      } catch (err) {
+        return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
-      autoOverlayEnabled = parsed;
-      const clearedAutoOverlays = !autoOverlayEnabled ? clearAllAutoOverlays() : 0;
-      broadcastViewerEvent("preferences", { autoOverlay: autoOverlayEnabled });
-      return json(res, 200, { ok: true, autoOverlay: autoOverlayEnabled, clearedAutoOverlays });
+      const hasAutoOverlay = body && Object.prototype.hasOwnProperty.call(body, "autoOverlay");
+      const hasAutoReturnMs = body && Object.prototype.hasOwnProperty.call(body, "autoReturnMs");
+      const hasAutoReturnEnabled = body && Object.prototype.hasOwnProperty.call(body, "autoReturnEnabled");
+      if (!hasAutoOverlay && !hasAutoReturnMs && !hasAutoReturnEnabled) {
+        return json(res, 400, { ok: false, error: "Pass autoOverlay, autoReturnEnabled, or autoReturnMs." });
+      }
+
+      let nextAutoOverlay = autoOverlayEnabled;
+      if (hasAutoOverlay) {
+        const parsed = parseStrictBoolFlag(body.autoOverlay);
+        if (parsed === null) {
+          return json(res, 400, { ok: false, error: "Pass autoOverlay: true or false." });
+        }
+        nextAutoOverlay = parsed;
+      }
+
+      let nextAutoReturnInput = undefined;
+      if (hasAutoReturnEnabled) {
+        const parsedEnabled = parseStrictBoolFlag(body.autoReturnEnabled);
+        if (parsedEnabled === null) {
+          return json(res, 400, { ok: false, error: "Pass autoReturnEnabled: true or false." });
+        }
+        nextAutoReturnInput = parsedEnabled;
+      }
+      if (hasAutoReturnMs) {
+        const rawMs = body.autoReturnMs;
+        if (rawMs === null || rawMs === undefined || rawMs === "") {
+          return json(res, 400, { ok: false, error: "Pass autoReturnMs as 0 or positive milliseconds (5000..3600000)." });
+        }
+        if (typeof rawMs === "boolean") {
+          nextAutoReturnInput = rawMs;
+        } else if (typeof rawMs === "string" && ["0", "off", "false", "no", "none", "disabled"].includes(rawMs.trim().toLowerCase())) {
+          nextAutoReturnInput = 0;
+        } else {
+          const n = Number(rawMs);
+          if (!Number.isFinite(n) || n < 0) {
+            return json(res, 400, { ok: false, error: "Pass autoReturnMs as 0 or positive milliseconds (5000..3600000)." });
+          }
+          nextAutoReturnInput = n;
+        }
+      }
+
+      let clearedAutoOverlays = 0;
+      if (hasAutoOverlay) {
+        autoOverlayEnabled = nextAutoOverlay;
+        if (!autoOverlayEnabled) {
+          clearedAutoOverlays = clearAllAutoOverlays();
+        }
+      }
+      if (nextAutoReturnInput !== undefined) {
+        try {
+          controlHub.setAutoReturnMs(nextAutoReturnInput);
+        } catch (err) {
+          return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+
+      const autoReturnMs = controlHub.getAutoReturnMs();
+      const autoReturnEnabled = autoReturnMs > 0;
+      broadcastViewerEvent("preferences", {
+        autoOverlay: autoOverlayEnabled,
+        autoReturnMs,
+        autoReturnEnabled,
+      });
+      return json(res, 200, {
+        ok: true,
+        autoOverlay: autoOverlayEnabled,
+        autoReturnMs,
+        autoReturnEnabled,
+        clearedAutoOverlays,
+      });
     }
     return json(res, 405, { error: "Method not allowed" });
   }
@@ -2240,10 +2354,17 @@ async function handle(req, res) {
     });
     res.flushHeaders?.();
     viewerEventClients.add(res);
+    const curAutoReturnMs = controlHub.getAutoReturnMs();
     res.write(`event: control\ndata: ${JSON.stringify(controlHub.getFullSnapshot())}\n\n`);
     res.write(`event: overlay_sync\ndata: ${JSON.stringify({ items: currentOverlays() })}\n\n`);
     res.write(`event: lifecycle\ndata: ${JSON.stringify(controlHub.getLifecycle())}\n\n`);
-    res.write(`event: preferences\ndata: ${JSON.stringify({ autoOverlay: autoOverlayEnabled })}\n\n`);
+    res.write(
+      `event: preferences\ndata: ${JSON.stringify({
+        autoOverlay: autoOverlayEnabled,
+        autoReturnMs: curAutoReturnMs,
+        autoReturnEnabled: curAutoReturnMs > 0,
+      })}\n\n`,
+    );
     res.on("close", () => {
       viewerEventClients.delete(res);
     });
@@ -2284,6 +2405,14 @@ async function handle(req, res) {
 
   if (url.pathname === "/chat/config") {
     return handleChatConfigRequest(req, res);
+  }
+
+  if (req.method === "GET" && url.pathname === "/chat/history") {
+    return json(res, 200, {
+      ok: true,
+      busy: chatAgent.isBusy(),
+      messages: chatAgent.getPublicHistory(),
+    });
   }
 
   if (url.pathname === "/clipboard") {
@@ -2342,6 +2471,8 @@ async function handle(req, res) {
       restoreInfo: readJsonFile(LAST_RESTORE_FILE),
       savedClean: readJsonFile(SAVED_CLEAN_FILE),
       control: controlHub.getState(),
+      autoReturnMs: controlHub.getAutoReturnMs(),
+      autoReturnEnabled: controlHub.getAutoReturnMs() > 0,
       waitingCount: controlHub.waitingCount(),
       overlayCount: currentOverlays().length,
       stream: streamHub.stats(),
