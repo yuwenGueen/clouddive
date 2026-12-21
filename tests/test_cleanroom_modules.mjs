@@ -36,9 +36,9 @@ const tmpRoot = mkdtempSync(join(tmpdir(), "clouddive-cleanroom-"));
 
 try {
   // -------------------------------------------------------------------------
-  // 1. env-policy.mjs — all 8 LLM key categories + CNB/CloudDive isolation
+  // 1. env-policy.mjs — all 9 LLM/Chat key categories + CNB/CloudDive isolation
   // -------------------------------------------------------------------------
-  assert.equal(Object.keys(LLM_SECRET_CATEGORIES).length, 8, "Expected 8 LLM secret categories");
+  assert.equal(Object.keys(LLM_SECRET_CATEGORIES).length, 9, "Expected 9 LLM/Chat secret categories");
   const dirtyEnv = {
     PATH: "/usr/bin:/bin",
     HOME: "/root",
@@ -64,6 +64,13 @@ try {
     ARK_API_KEY: "sec-ark",
     DEEPSEEK_API_KEY: "sec-ds",
     CLOUDDIVE_LIVE_API_KEY: "sec-live",
+    CLOUDDIVE_CHAT_PROVIDER: "qwen",
+    CLOUDDIVE_CHAT_API_KEY: "sec-chat-key",
+    CLOUDDIVE_CHAT_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    CLOUDDIVE_CHAT_MODEL: "qwen-plus",
+    CLOUDDIVE_CHAT_VISION_MODEL: "qwen-vl-max",
+    CLOUDDIVE_CHAT_SECRETS_REPO: "acme/secrets",
+    CLOUDDIVE_CHAT_SECRETS_FILE: "clouddive-chat.yml",
   };
 
   for (const k of Object.keys(dirtyEnv)) {
@@ -294,7 +301,7 @@ try {
     hub.close();
   }
 
-  console.log("PASS test_cleanroom_modules.mjs (env-policy 8 categories, CircularByteRing + AbortController, ControlHub + UDS query, X11InputBridge + WSS /viewer/input)");
+  console.log("PASS test_cleanroom_modules.mjs (env-policy 9 categories, CircularByteRing + AbortController, ControlHub + UDS query, X11InputBridge + WSS /viewer/input)");
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
 }

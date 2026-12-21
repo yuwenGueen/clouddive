@@ -284,11 +284,14 @@ try {
     "live-tasks.mjs",
     "live-audio.mjs",
     "live-engine.mjs",
+    "chat-secrets.mjs",
+    "chat-agent.mjs",
     "web-search.mjs",
     "viewer.html",
     "viewer-math.mjs",
     "viewer-overlay.mjs",
     "viewer-drawer.mjs",
+    "viewer-chat.mjs",
     "viewer-audio.mjs",
   ]) {
     copyFileSync(join(ROOT, "runtime", f), join(bootRuntimeDir, f));
@@ -353,6 +356,9 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
       CLOUDDIVE_TZ: "Asia/Shanghai",
       CLOUDDIVE_LANG: "zh-CN",
       CLOUDDIVE_PROXY: `http://alice:${secretPass}@proxy.example.com:8080`,
+      CLOUDDIVE_CHAT_PROVIDER: "qwen",
+      CLOUDDIVE_CHAT_API_KEY: "sk-ephemeral-chat-secret-9988",
+      CLOUDDIVE_CHAT_MODEL: "qwen-plus",
     },
     encoding: "utf8",
     timeout: 25_000,
@@ -415,21 +421,24 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
     }).then((r) => r.json());
     assert.deepEqual(saveRes, { ok: true, skipped: true, reason: "ephemeral", ephemeral: true });
 
-    // /exec sees TZ, LANG, NO_PROXY while stripping CLOUDDIVE_API_TOKEN & CLOUDDIVE_PROXY
+    // /exec sees TZ, LANG, NO_PROXY while stripping CLOUDDIVE_API_TOKEN, CLOUDDIVE_PROXY & CLOUDDIVE_CHAT_*
     const execRes = await fetch(`http://127.0.0.1:${bootPort}/exec`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
-        command: 'printf "TZ=%s|LANG=%s|LC_ALL=%s|API=%s|CPROXY=%s|NOPROXY=%s" "$TZ" "$LANG" "${LC_ALL:-}" "${CLOUDDIVE_API_TOKEN:-}" "${CLOUDDIVE_PROXY:-}" "${NO_PROXY:-}"',
+        command: 'printf "TZ=%s|LANG=%s|LC_ALL=%s|API=%s|CPROXY=%s|CHATKEY=%s|CHATPROV=%s|NOPROXY=%s" "$TZ" "$LANG" "${LC_ALL:-}" "${CLOUDDIVE_API_TOKEN:-}" "${CLOUDDIVE_PROXY:-}" "${CLOUDDIVE_CHAT_API_KEY:-}" "${CLOUDDIVE_CHAT_PROVIDER:-}" "${NO_PROXY:-}"',
       }),
     }).then((r) => r.json());
     assert.equal(execRes.exitCode, 0);
-    assert.ok(execRes.stdout.startsWith("TZ=Asia/Shanghai|LANG=zh_CN.UTF-8|LC_ALL=|API=|CPROXY=|NOPROXY="), execRes.stdout);
+    assert.ok(execRes.stdout.startsWith("TZ=Asia/Shanghai|LANG=zh_CN.UTF-8|LC_ALL=|API=|CPROXY=|CHATKEY=|CHATPROV=|NOPROXY="), execRes.stdout);
     assert.ok(execRes.stdout.includes("127.0.0.1"), execRes.stdout);
 
-    // Server log must NEVER contain plaintext proxy password
+    // Server log & status must NEVER contain plaintext proxy password or chat API key
+    assert.equal(statusRaw.includes("sk-ephemeral-chat-secret-9988"), false, "/status leaked chat API key");
+    assert.equal(vsRaw.includes("sk-ephemeral-chat-secret-9988"), false, "/viewer/state leaked chat API key");
     const srvLog = readFileSync(join(bootStateDir, "server.log"), "utf8");
     assert.equal(srvLog.includes(secretPass), false, "server.log leaked proxy password");
+    assert.equal(srvLog.includes("sk-ephemeral-chat-secret-9988"), false, "server.log leaked chat API key");
     assert.ok(srvLog.includes("proxy=http://***@proxy.example.com:8080"), srvLog);
   } finally {
     if (serverPid > 0) {

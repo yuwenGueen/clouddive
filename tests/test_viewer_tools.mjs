@@ -65,6 +65,11 @@ const child = spawn(process.execPath, [SERVER_SCRIPT], {
     GITHUB_TOKEN: "ghp-secret-should-strip",
     DASHSCOPE_API_KEY: "dummy-qwen-key-strip",
     OPENAI_API_KEY: "dummy-oai-key-strip",
+    CLOUDDIVE_CHAT_API_KEY: "dummy-chat-key-strip-9900",
+    CLOUDDIVE_CHAT_BASE_URL: "https://chat.internal.test/v1",
+    CLOUDDIVE_CHAT_MODEL: "qwen-plus",
+    CLOUDDIVE_CHAT_SECRETS_REPO: "acme/secrets",
+    CLOUDDIVE_CHAT_SECRETS_FILE: "chat.yml",
     CLOUDDIVE_EPHEMERAL: "1",
     CLOUDDIVE_HIDE_DOCK: "1",
     CLOUDDIVE_TZ: "Asia/Shanghai",
@@ -122,7 +127,7 @@ try {
   const stateResp = await fetch(`${base}/viewer/state`, { headers: viewerCookieHeaders });
   assert.equal(stateResp.status, 200);
   const stateRaw = await stateResp.text();
-  for (const secret of [apiToken, proxyPass, "proxyuser", "cnb-secret-should-strip", "ghp-secret-should-strip", "dummy-qwen-key-strip"]) {
+  for (const secret of [apiToken, proxyPass, "proxyuser", "cnb-secret-should-strip", "ghp-secret-should-strip", "dummy-qwen-key-strip", "dummy-chat-key-strip-9900"]) {
     assert.equal(stateRaw.includes(secret), false, `Secret leaked in /viewer/state: ${secret}`);
   }
   const stateJson = JSON.parse(stateRaw);
@@ -297,16 +302,16 @@ try {
     headers: { ...viewerCookieHeaders, "content-type": "application/json" },
     body: JSON.stringify({
       command:
-        'printf "CNB=%s|GH=%s|API=%s|ARCH=%s|QWEN=%s|OAI=%s|CPROXY=%s|TZ=%s" ' +
+        'printf "CNB=%s|GH=%s|API=%s|ARCH=%s|QWEN=%s|OAI=%s|CHAT=%s|CHREPO=%s|CPROXY=%s|TZ=%s" ' +
         '"${CNB_TOKEN:-}" "${GITHUB_TOKEN:-}" "${CLOUDDIVE_API_TOKEN:-}" "${CLOUDDIVE_ARCHIVE_KEY:-}" ' +
-        '"${DASHSCOPE_API_KEY:-}" "${OPENAI_API_KEY:-}" "${CLOUDDIVE_PROXY:-}" "${TZ:-}"',
+        '"${DASHSCOPE_API_KEY:-}" "${OPENAI_API_KEY:-}" "${CLOUDDIVE_CHAT_API_KEY:-}" "${CLOUDDIVE_CHAT_SECRETS_REPO:-}" "${CLOUDDIVE_PROXY:-}" "${TZ:-}"',
     }),
   });
   assert.equal(execOk.status, 200);
   const execJson = await execOk.json();
   assert.equal(execJson.ok, true);
   assert.equal(execJson.exitCode, 0);
-  assert.equal(execJson.stdout, "CNB=|GH=|API=|ARCH=|QWEN=|OAI=|CPROXY=|TZ=Asia/Shanghai");
+  assert.equal(execJson.stdout, "CNB=|GH=|API=|ARCH=|QWEN=|OAI=|CHAT=|CHREPO=|CPROXY=|TZ=Asia/Shanghai");
   assert.equal(typeof execJson.durationMs, "number");
 
   // Activity should have been renewed right after /viewer/exec
@@ -337,22 +342,29 @@ try {
   const viewerHtml = readFileSync(VIEWER_HTML_PATH, "utf8");
   const drawerModPath = join(ROOT, "runtime", "viewer-drawer.mjs");
   const overlayModPath = join(ROOT, "runtime", "viewer-overlay.mjs");
+  const chatModPath = join(ROOT, "runtime", "viewer-chat.mjs");
   const drawerModSrc = readFileSync(drawerModPath, "utf8");
   const overlayModSrc = readFileSync(overlayModPath, "utf8");
+  const chatModSrc = readFileSync(chatModPath, "utf8");
 
   const scriptMatch = viewerHtml.match(/<script type="module">([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, "Missing <script type=\"module\"> in runtime/viewer.html");
   const extractedScript = join(tmpRoot, "viewer-inline.mjs");
   writeFileSync(extractedScript, scriptMatch[1], "utf8");
-  for (const modFile of [extractedScript, drawerModPath, overlayModPath]) {
+  for (const modFile of [extractedScript, drawerModPath, overlayModPath, chatModPath]) {
     const syntaxCheck = spawnSync(process.execPath, ["--check", modFile], { encoding: "utf8" });
     assert.equal(syntaxCheck.status, 0, `${modFile} failed node --check:\n${syntaxCheck.stderr}`);
   }
 
-  // Verify static serving of modular viewer assets & non-exposure of server-side viewer-tools.mjs
+  // Verify static serving of modular viewer assets & non-exposure of server-side modules
   assert.equal((await fetch(`${base}/viewer/viewer-drawer.mjs`)).status, 200);
   assert.equal((await fetch(`${base}/viewer/viewer-overlay.mjs`)).status, 200);
+  assert.equal((await fetch(`${base}/viewer/viewer-chat.mjs`)).status, 200);
   assert.notEqual((await fetch(`${base}/viewer/viewer-tools.mjs`)).status, 200);
+  assert.notEqual((await fetch(`${base}/viewer/chat-agent.mjs`)).status, 200);
+  assert.notEqual((await fetch(`${base}/viewer/chat-secrets.mjs`)).status, 200);
+  assert.notEqual((await fetch(`${base}/viewer/chat-agent.mjs`, { headers: bearerAuth })).status, 200);
+  assert.notEqual((await fetch(`${base}/viewer/chat-secrets.mjs`, { headers: bearerAuth })).status, 200);
 
   // Import and unit-test pure helpers exported by viewer-overlay.mjs & viewer-drawer.mjs
   const overlayMod = await import("../runtime/viewer-overlay.mjs");
@@ -375,9 +387,13 @@ try {
     ["viewer.html", viewerHtml],
     ["viewer-drawer.mjs", drawerModSrc],
     ["viewer-overlay.mjs", overlayModSrc],
+    ["viewer-chat.mjs", chatModSrc],
   ]) {
     assert.equal(src.includes("CLOUDDIVE_API_TOKEN"), false, `${label} must never reference CLOUDDIVE_API_TOKEN`);
   }
+  assert.equal(chatModSrc.includes("innerHTML"), false, "viewer-chat.mjs must never use innerHTML");
+  assert.ok(viewerHtml.includes('id="chatBtn"') && viewerHtml.includes('data-tab="chat"'), "Missing #chatBtn or chat tab");
+  assert.ok(viewerHtml.includes("./viewer-chat.mjs"), "viewer.html must import ./viewer-chat.mjs");
   assert.ok(viewerHtml.includes('id="toolsBtn"'), "Missing #toolsBtn in HUD");
   assert.ok(viewerHtml.includes('id="toolDrawer"') && viewerHtml.includes('aria-hidden="true"'), "Drawer must default hidden");
   assert.ok(viewerHtml.includes("let toolDrawerOpen = false;"), "Drawer state must default closed");

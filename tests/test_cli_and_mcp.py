@@ -5534,6 +5534,254 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertEqual(br_calls[1], {"action": "open", "url": "https://example.com", "include_context": False})
         self.assertEqual(br_calls[2], {"action": "open", "url": "https://example.com"})
 
+    def test_chat_setup_scopes_private_gate_apply_live_and_status(self):
+        # Confirm 18 MCP tools contract remains intact
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
+
+        git_base = Path(self.tmp.name) / "cnb-git"
+        secrets_bare = git_base / "acme" / "secrets.git"
+        runtime_bare = git_base / "acme" / "desk-bot.git"
+
+        def _seed_bare(bare_path, files_map):
+            bare_path.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--bare", str(bare_path)], check=True, capture_output=True)
+            seed_dir = Path(tempfile.mkdtemp(dir=self.tmp.name, prefix="seed-"))
+            try:
+                subprocess.run(["git", "init"], cwd=seed_dir, check=True, capture_output=True)
+                subprocess.run(["git", "checkout", "-B", "main"], cwd=seed_dir, check=True, capture_output=True)
+                for rel, text in files_map.items():
+                    p = seed_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(text, encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=seed_dir, check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@e.local", "commit", "-m", "seed"],
+                    cwd=seed_dir,
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(["git", "remote", "add", "origin", str(bare_path)], cwd=seed_dir, check=True, capture_output=True)
+                subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed_dir, check=True, capture_output=True)
+            finally:
+                shutil.rmtree(seed_dir, ignore_errors=True)
+
+        def _git_show(bare_path, rel):
+            proc = subprocess.run(
+                ["git", "--git-dir", str(bare_path), "show", f"main:{rel}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return proc.stdout
+
+        _seed_bare(
+            secrets_bare,
+            {
+                "clouddive-bots.yml": (
+                    'allow_slugs: ["acme/*"]\n'
+                    'CLOUDDIVE_API_TOKEN: "keep-api-token-0123456789"\n'
+                    'DASHSCOPE_API_KEY: "keep-dashscope-voice-key"\n'
+                ),
+            },
+        )
+        _seed_bare(
+            runtime_bare,
+            {
+                ".cnb.yml": (
+                    "$:\n"
+                    "  vscode:\n"
+                    "    - runner:\n"
+                    "        cpus: 4\n"
+                    "      imports: https://cnb.cool/acme/secrets/-/blob/main/clouddive-bots.yml\n"
+                    "      stages:\n"
+                    "        - name: boot\n"
+                    "          script: bash /opt/clouddive/runtime/boot.sh\n"
+                ),
+            },
+        )
+
+        # Configure local profile directory
+        self.cfg_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg_dir / "config.env").write_text(
+            'CLOUDDIVE_BACKEND="cnb"\n'
+            'CLOUDDIVE_REPO="acme/desk-bot"\n'
+            'CLOUDDIVE_SECRETS_REPO="acme/secrets"\n'
+            'CLOUDDIVE_SECRETS_FILE="clouddive-bots.yml"\n',
+            encoding="utf-8",
+        )
+        (self.cfg_dir / "secrets.env").write_text(
+            'CNB_TOKEN="cnb-secret-token-xyz"\n'
+            'CLOUDDIVE_API_TOKEN="gw-api-token-0123456789abcdef"\n',
+            encoding="utf-8",
+        )
+        os.chmod(self.cfg_dir / "secrets.env", 0o600)
+
+        base_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": self.tmp.name,
+            "CLOUDDIVE_HOME": str(Path(self.tmp.name) / "cdhome"),
+            "CLOUDDIVE_CONFIG_DIR": str(self.cfg_dir),
+            "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
+            "CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{git_base}",
+        }
+        cfg = self.cli.load_config(env=base_env, profile_override="coder")
+        parser = self.cli.build_parser()
+
+        # 1. --scope local writes config.env + chmod 0600 secrets.env, never leaks plaintext key
+        local_key = "sk-local-only-secret-4455"
+        args_local = parser.parse_args([
+            "chat", "setup",
+            "--provider", "deepseek",
+            "--model", "deepseek-chat",
+            "--scope", "local",
+            "--api-key-stdin",
+            "--no-apply-live",
+            "--json",
+        ])
+        out_buf = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(local_key)), mock.patch("sys.stdout", out_buf):
+            self.cli.cmd_chat_setup(cfg, args_local)
+        raw_local = out_buf.getvalue()
+        self.assertNotIn(local_key, raw_local)
+        parsed_local = json.loads(raw_local)
+        self.assertTrue(parsed_local["ok"])
+        self.assertEqual(parsed_local["provider"], "deepseek")
+        self.assertEqual(parsed_local["apiKeyMask"], "****4455")
+        self.assertEqual(parsed_local["scope"], "local")
+        self.assertFalse(parsed_local["remote"]["persisted"])
+        self.assertEqual(stat.S_IMODE((self.cfg_dir / "secrets.env").stat().st_mode), 0o600)
+        self.assertIn(local_key, (self.cfg_dir / "secrets.env").read_text("utf-8"))
+
+        # 2. CNB public repo MUST be hard-rejected before writing any secrets
+        def _mock_cnb_api(_cfg, method, path, *_a, **_kw):
+            if path.endswith("/acme/public-secrets"):
+                return (200, {"slug": "acme/public-secrets", "visibility_level": "Public"})
+            if path.endswith("/acme/secrets"):
+                return (200, {"slug": "acme/secrets", "visibility_level": "Private"})
+            if path.endswith("/acme/desk-bot"):
+                return (200, {"slug": "acme/desk-bot", "visibility_level": "Private"})
+            return (404, {"errmsg": "not found"})
+
+        with mock.patch.object(self.cli, "cnb_api", side_effect=_mock_cnb_api):
+            with self.assertRaises(self.cli.CloudDiveError) as pub_ctx:
+                self.cli.op_chat_setup(
+                    cfg,
+                    provider="qwen",
+                    model="qwen-plus",
+                    api_key="sk-never-write-public-9999",
+                    scope="independent",
+                    secrets_repo="acme/public-secrets",
+                    secrets_file="chat.yml",
+                    apply_live=False,
+                )
+            self.assertIn("SECURITY REFUSAL", str(pub_ctx.exception))
+
+            # 3. --scope independent + --apply-live: writes private secret file, upgrades single-string .cnb.yml imports, hot-pushes Bearer POST /chat/config
+            ind_key = "sk-ind-chat-secret-7788"
+            gw_calls = []
+
+            def _mock_gw(_cfg, active, method, path, body=None, timeout=180):
+                gw_calls.append((method, path, body))
+                if method == "POST" and path == "/chat/config":
+                    return (200, {"ok": True, "config": {"configured": True, "provider": body["provider"], "model": body["model"], "apiKeyMask": "****7788"}})
+                if method == "GET" and path == "/chat/config":
+                    return (200, {"ok": True, "configured": True, "provider": "qwen", "model": "qwen-plus", "apiKeyMask": "****7788", "source": "memory"})
+                return (404, {})
+
+            with mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "https://desk.example"}), \
+                 mock.patch.object(self.cli, "gateway_api", side_effect=_mock_gw):
+                res_ind = self.cli.op_chat_setup(
+                    cfg,
+                    provider="qwen",
+                    model="qwen-plus",
+                    vision_model="qwen-vl-max",
+                    api_key=ind_key,
+                    scope="independent",
+                    apply_live=True,
+                )
+            self.assertTrue(res_ind["ok"])
+            self.assertEqual(res_ind["apiKeyMask"], "****7788")
+            self.assertNotIn(ind_key, json.dumps(res_ind))
+            self.assertTrue(res_ind["remote"]["persisted"])
+            self.assertEqual(res_ind["remote"]["secretsFile"], "clouddive-chat-coder.yml")
+            self.assertTrue(res_ind["remote"]["cnbYmlUpdated"])
+            self.assertTrue(res_ind["liveApplied"])
+            self.assertEqual(gw_calls[0][0], "POST")
+            self.assertEqual(gw_calls[0][1], "/chat/config")
+            self.assertEqual(gw_calls[0][2]["persistMode"], "memory")
+            self.assertEqual(gw_calls[0][2]["apiKey"], ind_key)
+
+            sec_content = _git_show(secrets_bare, "clouddive-chat-coder.yml")
+            self.assertIn('allow_slugs: ["acme/desk-bot"]', sec_content)
+            self.assertIn(f'CLOUDDIVE_CHAT_API_KEY: "{ind_key}"', sec_content)
+            self.assertIn('CLOUDDIVE_CHAT_VISION_MODEL: "qwen-vl-max"', sec_content)
+
+            cnb_yml_content = _git_show(runtime_bare, ".cnb.yml")
+            self.assertIn("- https://cnb.cool/acme/secrets/-/blob/main/clouddive-bots.yml", cnb_yml_content)
+            self.assertIn("- https://cnb.cool/acme/secrets/-/blob/main/clouddive-chat-coder.yml", cnb_yml_content)
+
+            # 4. --scope shared: losslessly merges CLOUDDIVE_CHAT_* into clouddive-bots.yml keeping other keys intact
+            sh_key = "sk-shared-chat-secret-3344"
+            res_sh = self.cli.op_chat_setup(
+                cfg,
+                provider="zhipu",
+                model="glm-4-plus",
+                api_key=sh_key,
+                scope="shared",
+                apply_live=False,
+            )
+            self.assertTrue(res_sh["remote"]["persisted"])
+            self.assertEqual(res_sh["remote"]["secretsFile"], "clouddive-bots.yml")
+            shared_yml = _git_show(secrets_bare, "clouddive-bots.yml")
+            self.assertIn('CLOUDDIVE_API_TOKEN: "keep-api-token-0123456789"', shared_yml)
+            self.assertIn('DASHSCOPE_API_KEY: "keep-dashscope-voice-key"', shared_yml)
+            self.assertIn('CLOUDDIVE_CHAT_PROVIDER: "zhipu"', shared_yml)
+            self.assertIn(f'CLOUDDIVE_CHAT_API_KEY: "{sh_key}"', shared_yml)
+
+            # 5. `clouddive chat status --json` shows masked local & remote status without leaking keys
+            cfg_after = self.cli.load_config(env=base_env, profile_override="coder")
+            st_buf = io.StringIO()
+            st_args = parser.parse_args(["chat", "status", "--json"])
+            with mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "https://desk.example"}), \
+                 mock.patch.object(self.cli, "gateway_api", side_effect=_mock_gw), \
+                 mock.patch("sys.stdout", st_buf):
+                self.cli.cmd_chat_status(cfg_after, st_args)
+            st_raw = st_buf.getvalue()
+            self.assertNotIn(sh_key, st_raw)
+            self.assertNotIn(ind_key, st_raw)
+            st_json = json.loads(st_raw)
+            self.assertTrue(st_json["local"]["configured"])
+            self.assertEqual(st_json["local"]["provider"], "zhipu")
+            self.assertEqual(st_json["local"]["apiKeyMask"], "****3344")
+            self.assertTrue(st_json["remote"]["running"])
+            self.assertEqual(st_json["remote"]["apiKeyMask"], "****7788")
+
+        # 6. GitHub backend syncs CLOUDDIVE_CHAT_* via `gh secret set --app codespaces`
+        gh_cfg = {
+            **cfg,
+            "CLOUDDIVE_BACKEND": "github",
+            "CLOUDDIVE_REPO": "alice/desk-gh",
+            "GITHUB_TOKEN": "ghp_test_token_12345",
+        }
+        gh_key = "sk-gh-chat-secret-5566"
+        with mock.patch.object(
+            self.cli,
+            "_sync_github_live_secrets",
+            return_value=(True, ["CLOUDDIVE_CHAT_PROVIDER", "CLOUDDIVE_CHAT_BASE_URL", "CLOUDDIVE_CHAT_MODEL", "CLOUDDIVE_CHAT_API_KEY"], ""),
+        ) as gh_sync:
+            res_gh = self.cli.op_chat_setup(
+                gh_cfg,
+                provider="openai",
+                model="gpt-4o-mini",
+                api_key=gh_key,
+                scope="independent",
+                apply_live=False,
+            )
+        self.assertTrue(res_gh["remote"]["persisted"])
+        self.assertEqual(res_gh["remote"]["backend"], "github")
+        self.assertNotIn(gh_key, json.dumps(res_gh))
+        gh_sync.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
