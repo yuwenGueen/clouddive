@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { availableParallelism, cpus as osCpus } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -319,6 +320,7 @@ export async function applyXrandrResolution({
   prevWidth = null,
   prevHeight = null,
   timeoutMs = 8000,
+  privilegeDrop = null,
   execRunner = null,
 } = {}) {
   if (!isValidResolution(width, height)) {
@@ -329,11 +331,13 @@ export async function applyXrandrResolution({
   const runEnv = { ...env, DISPLAY: display };
 
   const runBin = async (bin, args) => {
+    const wrapped = buildPrivilegeDropCommand(bin, args, privilegeDrop);
+    const effEnv = { ...runEnv, ...wrapped.envOverrides };
     if (execRunner) {
-      return execRunner(bin, args, { env: runEnv, timeout: timeoutMs });
+      return execRunner(wrapped.command, wrapped.args, { env: effEnv, timeout: timeoutMs });
     }
-    const { stdout, stderr } = await execFileAsync(bin, args, {
-      env: runEnv,
+    const { stdout, stderr } = await execFileAsync(wrapped.command, wrapped.args, {
+      env: effEnv,
       timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
     });

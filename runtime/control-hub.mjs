@@ -4,7 +4,7 @@
 // plus an optional read-only Unix Domain Socket query endpoint for automation subprocesses.
 
 import { EventEmitter } from "node:events";
-import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { dirname } from "node:path";
 
@@ -265,7 +265,7 @@ export function createControlHub() {
 
   // Optional read-only Unix Domain Socket so subprocesses (automation daemon) can check live control state
   // in sub-millisecond time without relying on disk lock files.
-  async function startQuerySocket(sockPath) {
+  async function startQuerySocket(sockPath, { uid = null, gid = null } = {}) {
     if (!sockPath) return null;
     if (queryServer) return querySocketPath;
 
@@ -310,6 +310,9 @@ export function createControlHub() {
     });
 
     try {
+      if (Number.isInteger(uid) && Number.isInteger(gid)) {
+        chownSync(sockPath, uid, gid);
+      }
       chmodSync(sockPath, 0o600);
     } catch {}
 

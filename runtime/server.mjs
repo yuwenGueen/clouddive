@@ -13,7 +13,7 @@
 
 import { execFile } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chownSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, stat, unlink } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
@@ -25,6 +25,7 @@ import { createAutomationClient } from "./automation-client.mjs";
 import { resolveBuildInfo } from "./build-info.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
+  buildPrivilegeDropCommand,
   mergeNoProxy,
   parseStrictBoolFlag,
   parseTruthyFlag,
@@ -191,6 +192,9 @@ function setDesktopResolution(nextWidth, nextHeight) {
   try {
     mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
     writeFileSync(RESOLUTION_FILE, `${desktopWidth}x${desktopHeight}\n`, "utf8");
+    if (privilegeDrop?.active) {
+      chownSync(RESOLUTION_FILE, privilegeDrop.uid, privilegeDrop.gid);
+    }
   } catch {}
   x11Bridge.setResolution(desktopWidth, desktopHeight);
   streamHub.setResolution(desktopWidth, desktopHeight);
@@ -211,6 +215,18 @@ if (!API_TOKEN || API_TOKEN.length < 16) {
 const desktopEnv = resolveDesktopEnv(process.env);
 for (const w of desktopEnv.warnings) {
   console.warn(`[clouddive] warning: ${w}`);
+}
+const privilegeDrop = desktopEnv.privilegeSpec;
+if (privilegeDrop?.requested && privilegeDrop.isRoot && privilegeDrop.error) {
+  console.error(`FATAL: ${privilegeDrop.error}`);
+  process.exit(1);
+}
+if (privilegeDrop?.active) {
+  try {
+    mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
+    chownSync(RUN_DIR, privilegeDrop.uid, privilegeDrop.gid);
+    if (existsSync(RESOLUTION_FILE)) chownSync(RESOLUTION_FILE, privilegeDrop.uid, privilegeDrop.gid);
+  } catch {}
 }
 const EPHEMERAL = desktopEnv.ephemeral;
 let autoOverlayEnabled = desktopEnv.autoOverlay;
@@ -913,6 +929,9 @@ async function ensureDesktopServices() {
         CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
         CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
         CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
+        CLOUDDIVE_DROP_PRIVILEGES: desktopEnv.dropPrivilegesRequested ? "1" : "0",
+        CLOUDDIVE_DESKTOP_USER: desktopEnv.desktopUserTarget || "clouddive",
+        CLOUDDIVE_ALLOW_SUDO: desktopEnv.allowSudo ? "1" : "0",
         CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
         ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
         ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
@@ -1231,6 +1250,7 @@ const x11Bridge = createX11InputBridge({
   env: childEnv,
   width: desktopWidth,
   height: desktopHeight,
+  privilegeDrop,
   controlHub,
   ensureDisplayReady: async () => {
     await ensureDesktopServices();
@@ -1244,6 +1264,7 @@ const streamHub = createStreamHub({
   resolutionSwitchable: () => isResolutionSwitchable(),
   availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
+  privilegeDrop,
   ensureDisplayReady: async () => {
     await ensureDesktopServices();
   },
@@ -1381,34 +1402,37 @@ async function captureLiveFrameBase64() {
     }
   } catch {}
   try {
-    const { stdout } = await execFileAsync(
-      "ffmpeg",
-      [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "x11grab",
-        "-video_size",
-        `${desktopWidth}x${desktopHeight}`,
-        "-draw_mouse",
-        "1",
-        "-i",
-        DISPLAY_ID,
-        "-vframes",
-        "1",
-        "-vf",
-        `scale=${light.width}:${light.height}`,
-        "-q:v",
-        "8",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "mjpeg",
-        "pipe:1",
-      ],
-      { encoding: "buffer", timeout: 5000, maxBuffer: 4 * 1024 * 1024, env: childEnv },
-    );
+    const ffArgs = [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "x11grab",
+      "-video_size",
+      `${desktopWidth}x${desktopHeight}`,
+      "-draw_mouse",
+      "1",
+      "-i",
+      DISPLAY_ID,
+      "-vframes",
+      "1",
+      "-vf",
+      `scale=${light.width}:${light.height}`,
+      "-q:v",
+      "8",
+      "-f",
+      "image2pipe",
+      "-vcodec",
+      "mjpeg",
+      "pipe:1",
+    ];
+    const wrappedFf = buildPrivilegeDropCommand("ffmpeg", ffArgs, privilegeDrop);
+    const { stdout } = await execFileAsync(wrappedFf.command, wrappedFf.args, {
+      encoding: "buffer",
+      timeout: 5000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...childEnv, ...wrappedFf.envOverrides },
+    });
     return stdout && stdout.length > 100 ? stdout.toString("base64") : "";
   } catch {
     return "";
@@ -1436,7 +1460,7 @@ async function executeLiveTool(name, rawArgs) {
     const limit = Math.min(MAX_TIMEOUT_MS, Math.max(1000, Number(spec.body?.timeoutMs) || 60_000));
     const cwd = typeof spec.body?.cwd === "string" && spec.body.cwd.startsWith("/") ? spec.body.cwd : CWD;
     markDirty();
-    return executeShellCommand({ command: cmd, cwd, env: childEnv, timeoutMs: limit, maxOutputBytes: MAX_OUTPUT });
+    return executeShellCommand({ command: cmd, cwd, env: childEnv, timeoutMs: limit, maxOutputBytes: MAX_OUTPUT, privilegeDrop });
   }
   if (spec.path === "/control") {
     const control = spec.body?.control;
@@ -1518,6 +1542,7 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
         timeoutMs: CLIPBOARD_TIMEOUT_MS,
         xclipBin,
         xselBin,
+        privilegeDrop,
       });
       return json(res, 200, data);
     } catch (err) {
@@ -1556,6 +1581,7 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
         timeoutMs: CLIPBOARD_TIMEOUT_MS,
         xclipBin,
         xselBin,
+        privilegeDrop,
       });
       controlHub.touchActivity();
       markDirty();
@@ -1655,6 +1681,7 @@ async function handleResolutionSwitchRequest(req, res) {
         env: childEnv,
         prevWidth: desktopWidth,
         prevHeight: desktopHeight,
+        privilegeDrop,
       });
 
       const changed = setDesktopResolution(targetW, targetH);
@@ -1711,6 +1738,8 @@ async function handle(req, res) {
       builtAt: BUILD_INFO.builtAt,
       ready: existsSync(READY_FILE),
       ephemeral: EPHEMERAL,
+      dropPrivileges: Boolean(privilegeDrop?.active),
+      desktopUser: String(privilegeDrop?.desktopUser || "root"),
       restoreFailed: existsSync(RESTORE_FAILED_FILE),
       chrome,
       viewer,
@@ -1953,6 +1982,7 @@ async function handle(req, res) {
         env: childEnv,
         timeoutMs: spec.timeoutMs,
         maxOutputBytes: VIEWER_EXEC_MAX_OUTPUT_BYTES,
+        privilegeDrop,
       });
       return json(res, 200, {
         ok: out.exitCode === 0 && !out.timedOut,
@@ -2138,6 +2168,7 @@ async function handle(req, res) {
       env: childEnv,
       timeoutMs: limit,
       maxOutputBytes: MAX_OUTPUT,
+      privilegeDrop,
     });
     return json(res, 200, out);
   }
@@ -2443,9 +2474,11 @@ async function handleShutdown(sig) {
 process.on("SIGTERM", () => void handleShutdown("SIGTERM"));
 process.on("SIGINT", () => void handleShutdown("SIGINT"));
 
-await controlHub.startQuerySocket(CONTROL_SOCK).catch((err) => {
-  console.warn(`[clouddive] warning: could not bind read-only control socket ${CONTROL_SOCK}: ${err.message}`);
-});
+await controlHub
+  .startQuerySocket(CONTROL_SOCK, privilegeDrop?.active ? { uid: privilegeDrop.uid, gid: privilegeDrop.gid } : {})
+  .catch((err) => {
+    console.warn(`[clouddive] warning: could not bind read-only control socket ${CONTROL_SOCK}: ${err.message}`);
+  });
 
 server.requestTimeout = 0;
 server.headersTimeout = 60_000;
@@ -2454,6 +2487,7 @@ server.listen(PORT, HOST, () => {
     `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
       `(version=${BUILD_INFO.version}, imageSha=${BUILD_INFO.imageSha}, ` +
       `resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
+      `dropPrivileges=${Boolean(privilegeDrop?.active)}, desktopUser=${privilegeDrop?.desktopUser || "root"}, ` +
       `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.timezone || "default"}, ` +
       `lang=${desktopEnv.desktopLang || "default"}, proxy=${desktopEnv.proxyRedacted || "none"}, ` +
       `idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,

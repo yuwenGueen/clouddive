@@ -14,6 +14,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS } from "./resolution.mjs";
 
 export const FRAME_H264_KEY = 0x01;
@@ -420,6 +421,7 @@ export function createStreamHub({
   resolutionSwitchable = false,
   availableResolutions = PRESET_RESOLUTIONS,
   childEnv = process.env,
+  privilegeDrop = null,
   ensureDisplayReady = async () => {},
   capabilitiesOverride = null,
   customProducerFactory = null,
@@ -568,7 +570,11 @@ export function createStreamHub({
     }
     return new Promise((resolveCapture) => {
       const args = buildStillArgs(display, curWidth, curHeight, fmt);
-      const p = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "ignore"] });
+      const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
+      const p = spawn(wrapped.command, wrapped.args, {
+        env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
+        stdio: ["ignore", "pipe", "ignore"],
+      });
       const chunks = [];
       let settled = false;
       const finish = (val) => {
@@ -808,7 +814,11 @@ export function createStreamHub({
       onH264Au(au);
     });
     const args = buildH264Args(display, curWidth, curHeight, wantQuality);
-    const proc = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "pipe"] });
+    const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
+    const proc = spawn(wrapped.command, wrapped.args, {
+      env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     h264Proc = proc;
     proc.stdout.on("data", (chunk) => {
       if (gen !== h264Gen) return;
@@ -864,7 +874,11 @@ export function createStreamHub({
       onJpegFrame(jpg);
     });
     const args = buildJpegArgs(display, curWidth, curHeight, wantQuality);
-    const proc = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "pipe"] });
+    const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
+    const proc = spawn(wrapped.command, wrapped.args, {
+      env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     jpegProc = proc;
     proc.stdout.on("data", (chunk) => {
       if (gen !== jpegGen) return;

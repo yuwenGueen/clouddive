@@ -3,6 +3,7 @@
 // Uses a fixed-cap circular byte ring buffer and AbortController-based process-group teardown.
 
 import { spawn } from "node:child_process";
+import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 
 const INITIAL_RING_BYTES = 4096;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
@@ -133,10 +134,13 @@ export function executeShellCommand({
   timeoutMs = 600_000,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   signal = null,
+  privilegeDrop = null,
 }) {
   const startedAt = Date.now();
   const stdoutRing = new CircularByteRing(maxOutputBytes);
   const stderrRing = new CircularByteRing(maxOutputBytes);
+  const wrapped = buildPrivilegeDropCommand("/bin/bash", ["-c", command], privilegeDrop);
+  const spawnEnv = { ...env, ...wrapped.envOverrides };
 
   return new Promise((resolve) => {
     const controller = new AbortController();
@@ -148,9 +152,9 @@ export function executeShellCommand({
     let escalateTimer = null;
     let drainTimer = null;
 
-    const child = spawn("/bin/bash", ["-c", command], {
+    const child = spawn(wrapped.command, wrapped.args, {
       cwd,
-      env,
+      env: spawnEnv,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });

@@ -290,6 +290,8 @@ export function createToolDrawerController({
     addRow("镜像 SHA", formatShortSha(s.imageSha));
     addRow("构建时间", s.builtAt || "开发构建");
     addRow("运行模式", s.ephemeral ? "临时模式 (Ephemeral)" : "持久化模式 (Persistent)");
+    const secUser = s.desktopUser || "root";
+    addRow("安全模式", s.dropPrivileges ? `非 root 降权 (${secUser})` : `兼容模式 (${secUser})`);
     addRow("分辨率", `${s.width || desk.width}×${s.height || desk.height}`);
     const be = s.displayBackend || displayBackend || "xvfb";
     addRow("显示后端", be === "xtigervnc" ? "Xtigervnc（支持热切）" : "Xvfb（启动期生效）");

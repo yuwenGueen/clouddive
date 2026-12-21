@@ -4,6 +4,7 @@
 // helper invoked by boot.sh / desktop-session.sh / endstage-save.sh.
 
 import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -35,6 +36,9 @@ const SCRIPT_REGION_MAP = Object.freeze({
 
 const ALLOWED_PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 const FORBIDDEN_PROXY_CHARS_RE = /[\x00-\x1f\x7f\s'"`;$`\\]/;
+
+export const DEFAULT_DESKTOP_USER = "clouddive";
+const LINUX_USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 
 export function parseTruthyFlag(raw, defaultValue = false) {
   if (raw === undefined || raw === null) return Boolean(defaultValue);
@@ -100,6 +104,215 @@ export function parseDisplayBackend(raw) {
     backend: "auto",
     valid: false,
     warning: "Invalid CLOUDDIVE_DISPLAY_BACKEND value (use auto, xtigervnc, or xvfb); defaulting to auto.",
+  };
+}
+
+export function parseDropPrivilegesFlag(raw) {
+  return parseTruthyFlag(raw, false);
+}
+
+export function parseAllowSudoFlag(raw) {
+  return parseTruthyFlag(raw, false);
+}
+
+export function validateDesktopUser(raw) {
+  const val = String(raw ?? "").trim();
+  if (!val) {
+    return { user: DEFAULT_DESKTOP_USER, valid: true, warning: null };
+  }
+  if (!LINUX_USERNAME_RE.test(val)) {
+    return {
+      user: DEFAULT_DESKTOP_USER,
+      valid: false,
+      warning: `Invalid CLOUDDIVE_DESKTOP_USER '${val.slice(0, 32)}' (must match /^[a-z_][a-z0-9_-]{0,31}$/); defaulting to '${DEFAULT_DESKTOP_USER}'.`,
+    };
+  }
+  return { user: val, valid: true, warning: null };
+}
+
+export function lookupPasswdUser(username, passwdPath = "/etc/passwd") {
+  const target = String(username ?? "").trim();
+  if (!target || !LINUX_USERNAME_RE.test(target)) return null;
+  if (!existsSync(passwdPath)) return null;
+  try {
+    const raw = readFileSync(passwdPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line || line.startsWith("#")) continue;
+      const parts = line.split(":");
+      if (parts.length < 7) continue;
+      if (parts[0] === target) {
+        const uid = Number(parts[2]);
+        const gid = Number(parts[3]);
+        if (!Number.isInteger(uid) || uid < 0 || !Number.isInteger(gid) || gid < 0) return null;
+        return {
+          user: parts[0],
+          uid,
+          gid,
+          home: parts[5] || `/home/${parts[0]}`,
+          shell: parts[6] || "/bin/bash",
+        };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function detectCurrentRuntimeUser() {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  let username = "";
+  try {
+    username = userInfo().username || "";
+  } catch {}
+  if (!username) {
+    username = uid === 0 ? "root" : String(process.env.USER || process.env.LOGNAME || "user");
+  }
+  return { uid, username };
+}
+
+export function resolvePrivilegeSpec(
+  env = process.env,
+  {
+    currentUid = undefined,
+    currentUsername = undefined,
+    lookupUser = lookupPasswdUser,
+    setprivBin = undefined,
+  } = {},
+) {
+  const src = env || {};
+  const requested = parseDropPrivilegesFlag(src.CLOUDDIVE_DROP_PRIVILEGES);
+  const allowSudo = parseAllowSudoFlag(src.CLOUDDIVE_ALLOW_SUDO);
+  const userInfoParsed = validateDesktopUser(src.CLOUDDIVE_DESKTOP_USER);
+  const detected = detectCurrentRuntimeUser();
+  const uidNow = currentUid !== undefined ? currentUid : detected.uid;
+  const userNow = currentUsername !== undefined ? currentUsername : detected.username;
+  const isRoot = uidNow === 0;
+  const bin = String(setprivBin || src.CLOUDDIVE_SETPRIV_BIN || "setpriv").trim() || "setpriv";
+
+  const warnings = [];
+  if (userInfoParsed.warning) warnings.push(userInfoParsed.warning);
+
+  if (!requested) {
+    return {
+      requested: false,
+      active: false,
+      isRoot,
+      allowSudo,
+      noNewPrivs: false,
+      targetUser: userInfoParsed.user,
+      desktopUser: userNow || (isRoot ? "root" : "user"),
+      uid: null,
+      gid: null,
+      home: null,
+      shell: null,
+      setprivBin: bin,
+      error: null,
+      warnings,
+    };
+  }
+
+  if (!isRoot) {
+    return {
+      requested: true,
+      active: false,
+      isRoot: false,
+      allowSudo,
+      noNewPrivs: false,
+      targetUser: userInfoParsed.user,
+      desktopUser: userNow || "user",
+      uid: null,
+      gid: null,
+      home: null,
+      shell: null,
+      setprivBin: bin,
+      error: null,
+      warnings,
+    };
+  }
+
+  if (userInfoParsed.user === "root") {
+    const errMsg = "CLOUDDIVE_DROP_PRIVILEGES=1 cannot target 'root'; choose a non-root user such as 'clouddive'.";
+    warnings.push(errMsg);
+    return {
+      requested: true,
+      active: false,
+      isRoot: true,
+      allowSudo,
+      noNewPrivs: false,
+      targetUser: userInfoParsed.user,
+      desktopUser: "root",
+      uid: null,
+      gid: null,
+      home: null,
+      shell: null,
+      setprivBin: bin,
+      error: errMsg,
+      warnings,
+    };
+  }
+
+  const record = lookupUser(userInfoParsed.user);
+  if (!record || record.uid === 0) {
+    const errMsg = `CLOUDDIVE_DROP_PRIVILEGES=1 target user '${userInfoParsed.user}' was not found as a non-root account.`;
+    warnings.push(errMsg);
+    return {
+      requested: true,
+      active: false,
+      isRoot: true,
+      allowSudo,
+      noNewPrivs: false,
+      targetUser: userInfoParsed.user,
+      desktopUser: "root",
+      uid: null,
+      gid: null,
+      home: null,
+      shell: null,
+      setprivBin: bin,
+      error: errMsg,
+      warnings,
+    };
+  }
+
+  return {
+    requested: true,
+    active: true,
+    isRoot: true,
+    allowSudo,
+    noNewPrivs: !allowSudo,
+    targetUser: record.user,
+    desktopUser: record.user,
+    uid: record.uid,
+    gid: record.gid,
+    home: record.home,
+    shell: record.shell,
+    setprivBin: bin,
+    error: null,
+    warnings,
+  };
+}
+
+export function buildPrivilegeDropCommand(command, args = [], privSpec = null) {
+  const argList = Array.isArray(args) ? [...args] : [];
+  if (!privSpec || !privSpec.active) {
+    return { command, args: argList, envOverrides: {} };
+  }
+  const spArgs = [
+    `--reuid=${privSpec.uid}`,
+    `--regid=${privSpec.gid}`,
+    "--init-groups",
+  ];
+  if (privSpec.noNewPrivs) {
+    spArgs.push("--no-new-privs");
+  }
+  spArgs.push("--", command, ...argList);
+  const envOverrides = {
+    HOME: privSpec.home || `/home/${privSpec.desktopUser}`,
+    USER: privSpec.desktopUser,
+    LOGNAME: privSpec.desktopUser,
+  };
+  return {
+    command: privSpec.setprivBin || "setpriv",
+    args: spArgs,
+    envOverrides,
   };
 }
 
@@ -265,12 +478,13 @@ export function resolveDesktopEnv(env = process.env) {
   const autoOverlayInfo = parseAutoOverlaySetting(src.CLOUDDIVE_AUTO_OVERLAY);
   const hideDock = parseHideDockFlag(src.CLOUDDIVE_HIDE_DOCK);
   const displayBackendInfo = parseDisplayBackend(src.CLOUDDIVE_DISPLAY_BACKEND);
+  const privilegeSpec = resolvePrivilegeSpec(src);
   const rawTz = String(src.CLOUDDIVE_TZ ?? "").trim() || String(src.TZ ?? "").trim();
   const tzInfo = validateTimezone(rawTz);
   const langInfo = parseLangConfig(src.CLOUDDIVE_LANG);
   const proxyInfo = parseProxyConfig(src.CLOUDDIVE_PROXY);
 
-  const warnings = [];
+  const warnings = [...privilegeSpec.warnings];
   for (const item of [autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo]) {
     if (item.warning) warnings.push(item.warning);
   }
@@ -280,6 +494,12 @@ export function resolveDesktopEnv(env = process.env) {
     autoOverlay: autoOverlayInfo.enabled,
     hideDock,
     displayBackend: displayBackendInfo.backend,
+    dropPrivilegesRequested: privilegeSpec.requested,
+    dropPrivileges: privilegeSpec.active,
+    desktopUserTarget: privilegeSpec.targetUser,
+    desktopUser: privilegeSpec.desktopUser,
+    allowSudo: privilegeSpec.allowSudo,
+    privilegeSpec,
     timezone: tzInfo.timezone,
     desktopLang: langInfo.desktopLang,
     chromeLang: langInfo.chromeLang,
@@ -296,6 +516,8 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     ephemeral: Boolean(resolved.ephemeral),
     autoOverlay: Boolean(resolved.autoOverlay),
     hideDock: Boolean(resolved.hideDock),
+    dropPrivileges: Boolean(resolved.dropPrivileges),
+    desktopUser: String(resolved.desktopUser || "root"),
     timezone: resolved.timezone || "",
     lang: resolved.desktopLang || fallbackLang || "C.UTF-8",
     chromeLang: resolved.chromeLang || "",
@@ -350,6 +572,9 @@ function runCli(argv) {
       ["DESK_EPHEMERAL", resolved.ephemeral ? "1" : "0"],
       ["DESK_HIDE_DOCK", resolved.hideDock ? "1" : "0"],
       ["DESK_DISPLAY_BACKEND", resolved.displayBackend],
+      ["DESK_DROP_PRIVILEGES", resolved.dropPrivilegesRequested ? "1" : "0"],
+      ["DESK_USER", resolved.desktopUserTarget || DEFAULT_DESKTOP_USER],
+      ["DESK_ALLOW_SUDO", resolved.allowSudo ? "1" : "0"],
       ["DESK_TZ", resolved.timezone],
       ["DESK_LANG", resolved.desktopLang],
       ["DESK_CHROME_LANG", resolved.chromeLang],

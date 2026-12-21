@@ -53,6 +53,21 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir playwright \
     && python3 -m playwright install --with-deps chrome \
     && rm -rf /var/lib/apt/lists/*
 
+# Prepare non-root desktop user `clouddive` (uid 1000, /home/clouddive, /bin/bash) for optional CLOUDDIVE_DROP_PRIVILEGES=1
+RUN if ! id -u clouddive >/dev/null 2>&1; then \
+      if existing_user="$(getent passwd 1000 | cut -d: -f1)" && [ -n "$existing_user" ]; then \
+        userdel -r "$existing_user" 2>/dev/null || userdel "$existing_user" 2>/dev/null || true; \
+      fi; \
+      if existing_group="$(getent group 1000 | cut -d: -f1)" && [ -n "$existing_group" ]; then \
+        groupmod -n clouddive "$existing_group"; \
+      else \
+        groupadd -g 1000 clouddive; \
+      fi; \
+      useradd -m -u 1000 -g 1000 -s /bin/bash clouddive; \
+    fi \
+    && mkdir -p /home/clouddive/.config \
+    && chown -R clouddive:clouddive /home/clouddive
+
 # Prepare SSH daemon directory and global shell profile for user-space PATH & IME env
 RUN mkdir -p /var/run/sshd /usr/local/share/applications \
     && if [ ! -e /usr/local/bin/python ]; then ln -sf /usr/bin/python3 /usr/local/bin/python; fi \
@@ -134,6 +149,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
        CLOUDDIVE_IMAGE_SHA="${CLOUDDIVE_IMAGE_SHA}" \
        CLOUDDIVE_BUILT_AT="${CLOUDDIVE_BUILT_AT}" \
        node /opt/clouddive/runtime/build-info.mjs --write /opt/clouddive/runtime/build-info.json \
+    && chmod 644 /opt/clouddive/runtime/build-info.json \
     && cp -f /opt/clouddive/runtime/viewer.html /opt/clouddive/runtime/viewer/index.html \
     && cp -f /opt/clouddive/runtime/viewer-math.mjs /opt/clouddive/runtime/viewer/viewer-math.mjs \
     && cp -f /opt/clouddive/runtime/viewer-overlay.mjs /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
@@ -178,6 +194,9 @@ RUN node -v | grep -q '^v22\.' \
     && test ! -e /opt/clouddive/runtime/remote.py \
     && test ! -e /opt/clouddive/runtime/runtime.py \
     && test -f /opt/clouddive/runtime/build-info.json \
+    && id -u clouddive | grep -qx 1000 \
+    && command -v setpriv runuser \
+    && runuser -u clouddive -- test -r /opt/clouddive/runtime/build-info.json \
     && node --check /opt/clouddive/runtime/server.mjs \
     && node --check /opt/clouddive/runtime/build-info.mjs \
     && node --check /opt/clouddive/runtime/control-hub.mjs \

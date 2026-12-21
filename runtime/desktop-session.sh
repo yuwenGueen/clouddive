@@ -33,9 +33,12 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; th
   fi
 fi
 
-# Resolve validated desktop environment params (dock hide, display backend, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
+# Resolve validated desktop environment params (dock hide, display backend, privilege drop, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
 DESK_HIDE_DOCK=0
 DESK_DISPLAY_BACKEND="auto"
+DESK_DROP_PRIVILEGES=0
+DESK_USER="clouddive"
+DESK_ALLOW_SUDO=0
 DESK_TZ=""
 DESK_LANG=""
 DESK_CHROME_LANG=""
@@ -46,6 +49,9 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
     case "$_k" in
       DESK_HIDE_DOCK) DESK_HIDE_DOCK="$_v" ;;
       DESK_DISPLAY_BACKEND) DESK_DISPLAY_BACKEND="$_v" ;;
+      DESK_DROP_PRIVILEGES) DESK_DROP_PRIVILEGES="$_v" ;;
+      DESK_USER) DESK_USER="$_v" ;;
+      DESK_ALLOW_SUDO) DESK_ALLOW_SUDO="$_v" ;;
       DESK_TZ) DESK_TZ="$_v" ;;
       DESK_LANG) DESK_LANG="$_v" ;;
       DESK_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
@@ -55,6 +61,59 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
 fi
 ACTIVE_DISPLAY_BACKEND="xvfb"
+
+DROP_PRIVS_ACTIVE=0
+TARGET_UID=""
+TARGET_GID=""
+TARGET_HOME=""
+if [ "$DESK_DROP_PRIVILEGES" = "1" ] && [ "$(id -u)" -eq 0 ]; then
+  if ! id -u "$DESK_USER" >/dev/null 2>&1; then
+    echo "[clouddive] ERROR: CLOUDDIVE_DROP_PRIVILEGES=1 target user '${DESK_USER}' does not exist" >&2
+    exit 1
+  fi
+  TARGET_UID="$(id -u "$DESK_USER")"
+  TARGET_GID="$(id -g "$DESK_USER")"
+  if [ "$TARGET_UID" -eq 0 ]; then
+    echo "[clouddive] ERROR: CLOUDDIVE_DROP_PRIVILEGES=1 cannot target uid 0 user '${DESK_USER}'" >&2
+    exit 1
+  fi
+  TARGET_HOME="$(getent passwd "$DESK_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/${DESK_USER}"
+  DROP_PRIVS_ACTIVE=1
+  if [ "$DESK_ALLOW_SUDO" != "1" ]; then
+    rm -f "/etc/sudoers.d/${DESK_USER}" 2>/dev/null || true
+    gpasswd -d "$DESK_USER" sudo >/dev/null 2>&1 || true
+  fi
+fi
+
+run_as_desktop() {
+  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+    local -a sp_args=("--reuid=${TARGET_UID}" "--regid=${TARGET_GID}" "--init-groups")
+    if [ "$DESK_ALLOW_SUDO" != "1" ]; then
+      sp_args+=("--no-new-privs")
+    fi
+    env "HOME=${TARGET_HOME}" "USER=${DESK_USER}" "LOGNAME=${DESK_USER}" \
+      setpriv "${sp_args[@]}" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+launch_bg_desktop() {
+  local log_file="$1"
+  shift
+  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+    local -a sp_args=("--reuid=${TARGET_UID}" "--regid=${TARGET_GID}" "--init-groups")
+    if [ "$DESK_ALLOW_SUDO" != "1" ]; then
+      sp_args+=("--no-new-privs")
+    fi
+    nohup setsid env "HOME=${TARGET_HOME}" "USER=${DESK_USER}" "LOGNAME=${DESK_USER}" \
+      setpriv "${sp_args[@]}" -- "$@" \
+      </dev/null >>"$log_file" 2>&1 &
+  else
+    nohup setsid "$@" </dev/null >>"$log_file" 2>&1 &
+  fi
+}
 
 # Scrub every sensitive environment variable according to runtime/env-policy.mjs
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/env-policy.mjs" ]; then
@@ -103,6 +162,24 @@ mkdir -p "$STATE_DIR" "$RUN_DIR" "$CHROME_DIR" "${WORKSPACE_DIR}/downloads"
 chmod 700 "$RUN_DIR" 2>/dev/null || true
 printf '%sx%s\n' "$DESK_W" "$DESK_H" > "${RUN_DIR}/resolution"
 
+if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+  mkdir -p /tmp/.X11-unix
+  chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+  mkdir -p "${TARGET_HOME}/.config"
+  for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad gtk-3.0; do
+    mkdir -p "${WORKSPACE_DIR}/.clouddive/config/${app}"
+    if [ ! -L "${TARGET_HOME}/.config/${app}" ]; then
+      rm -rf "${TARGET_HOME}/.config/${app}"
+      ln -sfn "${WORKSPACE_DIR}/.clouddive/config/${app}" "${TARGET_HOME}/.config/${app}"
+    fi
+  done
+  chown -R "${TARGET_UID}:${TARGET_GID}" \
+    "$RUN_DIR" "$STATE_DIR" \
+    "${WORKSPACE_DIR}/.clouddive" "${WORKSPACE_DIR}/downloads" \
+    "${TARGET_HOME}/.config" 2>/dev/null || true
+  chown "${TARGET_UID}:${TARGET_GID}" "$TARGET_HOME" 2>/dev/null || true
+fi
+
 # Apply CLOUDDIVE_HIDE_DOCK safely to tint2rc without disturbing other user settings.
 TINT2_CFG="${WORKSPACE_DIR}/.clouddive/config/tint2/tint2rc"
 if [ ! -f "$TINT2_CFG" ] && [ -f "${DEFAULTS_DIR}/tint2/tint2rc" ]; then
@@ -111,6 +188,9 @@ if [ ! -f "$TINT2_CFG" ] && [ -f "${DEFAULTS_DIR}/tint2/tint2rc" ]; then
 fi
 if [ -f "$TINT2_CFG" ] && command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
   CLOUDDIVE_HIDE_DOCK="$DESK_HIDE_DOCK" node "${RUNTIME_DIR}/desktop-env.mjs" --apply-tint2 "$TINT2_CFG" >/dev/null || true
+  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+    chown "${TARGET_UID}:${TARGET_GID}" "$TINT2_CFG" 2>/dev/null || true
+  fi
 fi
 
 tcp_ready() {
@@ -175,22 +255,25 @@ start_xvfb_server() {
   pkill -f "Xvfb ${DISP}" >/dev/null 2>&1 || true
   pkill -f "Xtigervnc ${DISP}" >/dev/null 2>&1 || true
   rm -f "/tmp/.X${disp_num}-lock" "$xsock"
-  nohup setsid Xvfb "$DISP" -screen 0 "${DESK_W}x${DESK_H}x24" -ac +extension RANDR +render -noreset \
-    </dev/null >>"${RUN_DIR}/xvfb.log" 2>&1 &
+  launch_bg_desktop "${RUN_DIR}/xvfb.log" \
+    Xvfb "$DISP" -screen 0 "${DESK_W}x${DESK_H}x24" -ac +extension RANDR +render -noreset
   for _ in $(seq 1 30); do
-    if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+    if [ -S "$xsock" ] && run_as_desktop xdpyinfo -display "$DISP" >/dev/null 2>&1; then
       break
     fi
     sleep 0.2
   done
   ACTIVE_DISPLAY_BACKEND="xvfb"
   printf '%s\n' "$ACTIVE_DISPLAY_BACKEND" > "${RUN_DIR}/display-backend"
+  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+    chown "${TARGET_UID}:${TARGET_GID}" "${RUN_DIR}/display-backend" "${RUN_DIR}/xvfb.log" 2>/dev/null || true
+  fi
 }
 
 ensure_x_server() {
   local disp_num="${DISP#:}"
   local xsock="/tmp/.X11-unix/X${disp_num}"
-  if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+  if [ -S "$xsock" ] && run_as_desktop xdpyinfo -display "$DISP" >/dev/null 2>&1; then
     if [ -f "${RUN_DIR}/display-backend" ]; then
       local saved_be
       saved_be="$(tr -d '[:space:]' < "${RUN_DIR}/display-backend" 2>/dev/null || true)"
@@ -205,6 +288,9 @@ ensure_x_server() {
       ACTIVE_DISPLAY_BACKEND="xvfb"
     fi
     printf '%s\n' "$ACTIVE_DISPLAY_BACKEND" > "${RUN_DIR}/display-backend"
+    if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+      chown "${TARGET_UID}:${TARGET_GID}" "${RUN_DIR}/display-backend" 2>/dev/null || true
+    fi
     return
   fi
 
@@ -226,18 +312,18 @@ ensure_x_server() {
     rm -f "/tmp/.X${disp_num}-lock" "$xsock"
     local randr_modes
     randr_modes="$(build_randr_modes)"
-    nohup setsid Xtigervnc "$DISP" \
+    launch_bg_desktop "${RUN_DIR}/xtigervnc.log" \
+      Xtigervnc "$DISP" \
       -rfbport "$VNC_PORT" \
       -localhost yes \
       -SecurityTypes None \
       -AlwaysShared \
       -geometry "${DESK_W}x${DESK_H}" \
       -depth 24 \
-      -RandR "$randr_modes" \
-      </dev/null >>"${RUN_DIR}/xtigervnc.log" 2>&1 &
+      -RandR "$randr_modes"
     local ok=0
     for _ in $(seq 1 30); do
-      if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+      if [ -S "$xsock" ] && run_as_desktop xdpyinfo -display "$DISP" >/dev/null 2>&1; then
         ok=1
         break
       fi
@@ -246,6 +332,9 @@ ensure_x_server() {
     if [ "$ok" = "1" ]; then
       ACTIVE_DISPLAY_BACKEND="xtigervnc"
       printf '%s\n' "$ACTIVE_DISPLAY_BACKEND" > "${RUN_DIR}/display-backend"
+      if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+        chown "${TARGET_UID}:${TARGET_GID}" "${RUN_DIR}/display-backend" "${RUN_DIR}/xtigervnc.log" 2>/dev/null || true
+      fi
       return
     fi
     echo "[clouddive] warning: Xtigervnc failed to start on ${DISP}; falling back to Xvfb + x11vnc." >&2
@@ -263,9 +352,12 @@ ensure_dbus() {
   fi
   if command -v dbus-daemon >/dev/null 2>&1; then
     local addr
-    addr="$(dbus-daemon --session --fork --print-address 2>/dev/null || true)"
+    addr="$(run_as_desktop dbus-daemon --session --fork --print-address 2>/dev/null || true)"
     if [ -n "$addr" ]; then
       printf '%s\n' "$addr" > "$addr_file"
+      if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+        chown "${TARGET_UID}:${TARGET_GID}" "$addr_file" 2>/dev/null || true
+      fi
       export DBUS_SESSION_BUS_ADDRESS="$addr"
     fi
   fi
@@ -273,14 +365,14 @@ ensure_dbus() {
 
 ensure_desktop_shell() {
   if ! pgrep -x openbox >/dev/null 2>&1; then
-    nohup setsid openbox </dev/null >>"${RUN_DIR}/openbox.log" 2>&1 &
+    launch_bg_desktop "${RUN_DIR}/openbox.log" openbox
     sleep 0.4
   fi
   if ! pgrep -x tint2 >/dev/null 2>&1; then
-    nohup setsid tint2 </dev/null >>"${RUN_DIR}/tint2.log" 2>&1 &
+    launch_bg_desktop "${RUN_DIR}/tint2.log" tint2
   fi
   if ! pgrep -x fcitx5 >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
-    nohup setsid fcitx5 -d </dev/null >>"${RUN_DIR}/fcitx5.log" 2>&1 &
+    launch_bg_desktop "${RUN_DIR}/fcitx5.log" fcitx5 -d
   fi
 }
 
@@ -297,9 +389,7 @@ ensure_chrome() {
     if [ -n "$DESK_PROXY" ]; then
       chrome_args+=("--proxy-server=${DESK_PROXY}" "--proxy-bypass-list=127.0.0.1;localhost;::1")
     fi
-    nohup setsid /usr/local/bin/clouddive-chrome \
-      "${chrome_args[@]}" \
-      </dev/null >>"${RUN_DIR}/chrome.log" 2>&1 &
+    launch_bg_desktop "${RUN_DIR}/chrome.log" /usr/local/bin/clouddive-chrome "${chrome_args[@]}"
   fi
   for _ in $(seq 1 75); do
     if curl --noproxy '*' -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1; then
@@ -312,9 +402,9 @@ ensure_chrome() {
 
 ensure_novnc_fallback() {
   if [ "$ACTIVE_DISPLAY_BACKEND" != "xtigervnc" ] && ! tcp_ready "$VNC_PORT" && command -v x11vnc >/dev/null 2>&1; then
-    nohup setsid x11vnc -display "$DISP" -rfbport "$VNC_PORT" -listen 127.0.0.1 \
-      -localhost -nopw -forever -shared -noxdamage \
-      </dev/null >>"${RUN_DIR}/x11vnc.log" 2>&1 &
+    launch_bg_desktop "${RUN_DIR}/x11vnc.log" \
+      x11vnc -display "$DISP" -rfbport "$VNC_PORT" -listen 127.0.0.1 \
+      -localhost -nopw -forever -shared -noxdamage
     for _ in $(seq 1 25); do
       tcp_ready "$VNC_PORT" && break
       sleep 0.2
@@ -322,11 +412,11 @@ ensure_novnc_fallback() {
   fi
   if ! tcp_ready "$NOVNC_WS_PORT"; then
     if command -v websockify >/dev/null 2>&1; then
-      nohup setsid websockify "127.0.0.1:${NOVNC_WS_PORT}" "127.0.0.1:${VNC_PORT}" \
-        </dev/null >>"${RUN_DIR}/websockify.log" 2>&1 &
+      launch_bg_desktop "${RUN_DIR}/websockify.log" \
+        websockify "127.0.0.1:${NOVNC_WS_PORT}" "127.0.0.1:${VNC_PORT}"
     else
-      nohup setsid python3 -m websockify "127.0.0.1:${NOVNC_WS_PORT}" "127.0.0.1:${VNC_PORT}" \
-        </dev/null >>"${RUN_DIR}/websockify.log" 2>&1 &
+      launch_bg_desktop "${RUN_DIR}/websockify.log" \
+        python3 -m websockify "127.0.0.1:${NOVNC_WS_PORT}" "127.0.0.1:${VNC_PORT}"
     fi
     for _ in $(seq 1 25); do
       tcp_ready "$NOVNC_WS_PORT" && break
@@ -341,14 +431,14 @@ ensure_automation_daemon() {
   fi
   pkill -f "automation/daemon\.py" >/dev/null 2>&1 || true
   rm -f "$AUTOMATION_SOCK"
-  nohup setsid python3 "${RUNTIME_DIR}/automation/daemon.py" \
+  launch_bg_desktop "${RUN_DIR}/automation-daemon.log" \
+    python3 "${RUNTIME_DIR}/automation/daemon.py" \
     --socket "$AUTOMATION_SOCK" \
     --control-socket "$CONTROL_SOCK" \
     --cdp-url "http://127.0.0.1:${CDP_PORT}" \
     --display "$DISP" \
     --width "$DESK_W" \
-    --height "$DESK_H" \
-    </dev/null >>"${RUN_DIR}/automation-daemon.log" 2>&1 &
+    --height "$DESK_H"
   for _ in $(seq 1 50); do
     if daemon_ready; then
       return

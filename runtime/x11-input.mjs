@@ -7,6 +7,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
+import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 import { decodeWsFrames, encodeWsFrame } from "./stream.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -140,6 +141,7 @@ export function createX11InputBridge({
   height = 800,
   xdotoolBin = process.env.CLOUDDIVE_XDOTOOL_BIN || "xdotool",
   xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+  privilegeDrop = null,
   controlHub = null,
   onActivity = null,
   ensureDisplayReady = null,
@@ -153,11 +155,13 @@ export function createX11InputBridge({
   let serialQueue = Promise.resolve();
 
   const runXdotool = async (args) => {
+    const wrapped = buildPrivilegeDropCommand(xdotoolBin, args, privilegeDrop);
+    const runEnv = { ...baseEnv, ...wrapped.envOverrides };
     if (execRunner) {
-      return execRunner(xdotoolBin, args, { env: baseEnv, timeout: 10_000 });
+      return execRunner(wrapped.command, wrapped.args, { env: runEnv, timeout: 10_000 });
     }
-    const { stdout } = await execFileAsync(xdotoolBin, args, {
-      env: baseEnv,
+    const { stdout } = await execFileAsync(wrapped.command, wrapped.args, {
+      env: runEnv,
       timeout: 10_000,
       maxBuffer: 1024 * 1024,
     });
@@ -165,13 +169,15 @@ export function createX11InputBridge({
   };
 
   const writeClipboard = async (text) => {
+    const wrapped = buildPrivilegeDropCommand(xclipBin, ["-selection", "clipboard", "-in"], privilegeDrop);
+    const runEnv = { ...baseEnv, ...wrapped.envOverrides };
     if (clipboardRunner) {
-      await clipboardRunner(text, { env: baseEnv });
+      await clipboardRunner(text, { env: runEnv });
       return;
     }
     await new Promise((resolve, reject) => {
-      const child = spawn(xclipBin, ["-selection", "clipboard", "-in"], {
-        env: baseEnv,
+      const child = spawn(wrapped.command, wrapped.args, {
+        env: runEnv,
         stdio: ["pipe", "ignore", "pipe"],
       });
       let errText = "";

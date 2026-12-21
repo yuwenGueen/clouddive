@@ -36,6 +36,10 @@ services:
       CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-zh_CN.UTF-8}"
       CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
+      # Optional non-root desktop privilege drop hardening (runs X11/Chrome/exec as uid 1000 `clouddive` with --no-new-privs):
+      # CLOUDDIVE_DROP_PRIVILEGES: "1"
+      # CLOUDDIVE_DESKTOP_USER: "clouddive"
+      # CLOUDDIVE_ALLOW_SUDO: "0"
     volumes:
       - clouddive-workspace:/workspace
     command:

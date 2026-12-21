@@ -55,14 +55,48 @@ if [ "$BACKEND" = "github" ] && [ -z "${CLOUDDIVE_REPO:-}" ] && [ -n "${GITHUB_R
   export CLOUDDIVE_REPO="$GITHUB_REPOSITORY"
 fi
 
-# Detect ephemeral mode (skips remote archive restore/save and archive/platform token requirements).
+# Detect ephemeral mode and optional privilege-drop settings from desktop-env.mjs.
 IS_EPHEMERAL=0
+DESK_DROP_PRIVILEGES=0
+DESK_USER="clouddive"
+DESK_ALLOW_SUDO=0
 if command -v node >/dev/null 2>&1 && [ -f "$RUNTIME_DIR/desktop-env.mjs" ]; then
-  IS_EPHEMERAL="$(node "$RUNTIME_DIR/desktop-env.mjs" --is-ephemeral 2>/dev/null || echo 0)"
+  while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
+    case "$_k" in
+      DESK_EPHEMERAL) IS_EPHEMERAL="$_v" ;;
+      DESK_DROP_PRIVILEGES) DESK_DROP_PRIVILEGES="$_v" ;;
+      DESK_USER) DESK_USER="$_v" ;;
+      DESK_ALLOW_SUDO) DESK_ALLOW_SUDO="$_v" ;;
+    esac
+  done < <(node "$RUNTIME_DIR/desktop-env.mjs" --session-env)
 else
   case "$(printf '%s' "${CLOUDDIVE_EPHEMERAL:-}" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes|on) IS_EPHEMERAL=1 ;;
   esac
+fi
+
+DROP_PRIVS_ACTIVE=0
+TARGET_UID=""
+TARGET_GID=""
+TARGET_HOME=""
+if [ "$DESK_DROP_PRIVILEGES" = "1" ] && [ "$(id -u)" -eq 0 ]; then
+  if ! id -u "$DESK_USER" >/dev/null 2>&1; then
+    echo "[clouddive] ERROR: CLOUDDIVE_DROP_PRIVILEGES=1 target user '${DESK_USER}' does not exist" >&2
+    exit 1
+  fi
+  TARGET_UID="$(id -u "$DESK_USER")"
+  TARGET_GID="$(id -g "$DESK_USER")"
+  if [ "$TARGET_UID" -eq 0 ]; then
+    echo "[clouddive] ERROR: CLOUDDIVE_DROP_PRIVILEGES=1 cannot target uid 0 user '${DESK_USER}'" >&2
+    exit 1
+  fi
+  TARGET_HOME="$(getent passwd "$DESK_USER" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/${DESK_USER}"
+  DROP_PRIVS_ACTIVE=1
+  if [ "$DESK_ALLOW_SUDO" != "1" ]; then
+    rm -f "/etc/sudoers.d/${DESK_USER}" 2>/dev/null || true
+    gpasswd -d "$DESK_USER" sudo >/dev/null 2>&1 || true
+  fi
 fi
 
 # Always require CLOUDDIVE_API_TOKEN so the single-port gateway is never exposed unauthenticated.
@@ -118,14 +152,30 @@ if [ -d "$DEFAULTS_DIR" ]; then
 fi
 
 # Link standard ~/.config app directories to persisted /workspace/.clouddive/config
-mkdir -p "$HOME/.config"
-for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad gtk-3.0; do
-  mkdir -p "${WORKSPACE_DIR}/.clouddive/config/${app}"
-  if [ ! -L "$HOME/.config/${app}" ]; then
-    rm -rf "$HOME/.config/${app}"
-    ln -sfn "${WORKSPACE_DIR}/.clouddive/config/${app}" "$HOME/.config/${app}"
+link_user_desktop_config() {
+  local base_home="$1"
+  mkdir -p "${base_home}/.config"
+  for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad gtk-3.0; do
+    mkdir -p "${WORKSPACE_DIR}/.clouddive/config/${app}"
+    if [ ! -L "${base_home}/.config/${app}" ]; then
+      rm -rf "${base_home}/.config/${app}"
+      ln -sfn "${WORKSPACE_DIR}/.clouddive/config/${app}" "${base_home}/.config/${app}"
+    fi
+  done
+}
+
+link_user_desktop_config "$HOME"
+if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+  mkdir -p "$TARGET_HOME"
+  if [ "$TARGET_HOME" != "$HOME" ]; then
+    link_user_desktop_config "$TARGET_HOME"
   fi
-done
+  chown -R "${TARGET_UID}:${TARGET_GID}" \
+    "$RUN_DIR" "$STATE_DIR" \
+    "${WORKSPACE_DIR}/.clouddive" "${WORKSPACE_DIR}/downloads" \
+    "${TARGET_HOME}/.config" 2>/dev/null || true
+  chown "${TARGET_UID}:${TARGET_GID}" "$TARGET_HOME" 2>/dev/null || true
+fi
 
 # Mark clean right after a successful restore/fresh/ephemeral boot so an idle shutdown skips redundant upload.
 if [ "$IS_EPHEMERAL" = "1" ]; then
@@ -150,6 +200,10 @@ if command -v node >/dev/null 2>&1 && [ -f "$RUNTIME_DIR/resolution.mjs" ]; then
 fi
 export CLOUDDIVE_RESOLUTION="${DESK_W}x${DESK_H}"
 printf '%sx%s\n' "$DESK_W" "$DESK_H" > "$RUN_DIR/resolution"
+if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+  chown "${TARGET_UID}:${TARGET_GID}" "$RUN_DIR/resolution" 2>/dev/null || true
+  chown -R "${TARGET_UID}:${TARGET_GID}" "$STATE_DIR" 2>/dev/null || true
+fi
 echo "[clouddive] resolved desktop resolution: ${CLOUDDIVE_RESOLUTION} (requested=${RAW_RESOLUTION:-default})"
 
 # Start single-port authenticated gateway + in-memory control hub + idle watchdog detached.

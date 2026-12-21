@@ -7,6 +7,7 @@ import { randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, realpathSync } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 
 export const DEFAULT_UPLOAD_MAX_BYTES = 100 * 1024 * 1024; // 100 MiB
 export const DEFAULT_CLIPBOARD_MAX_BYTES = 256 * 1024; // 256 KiB
@@ -1016,7 +1017,7 @@ export async function preparePreviewFile(
 const EMPTY_CLIPBOARD_STDERR_RE =
   /target\s+\S+\s+not\s+available|can't\s+convert|no\s+selection|clipboard\s+is\s+empty|selection\s+is\s+empty|no\s+clipboard\s+owner|nothing\s+in/i;
 
-function spawnClipboardRead(bin, args, { env, maxBytes, timeoutMs }) {
+function spawnClipboardRead(bin, args, { env, maxBytes, timeoutMs, privilegeDrop = null }) {
   return new Promise((resolveRun) => {
     let settled = false;
     const finish = (result) => {
@@ -1026,8 +1027,9 @@ function spawnClipboardRead(bin, args, { env, maxBytes, timeoutMs }) {
       resolveRun(result);
     };
 
-    const child = spawn(bin, args, {
-      env,
+    const wrapped = buildPrivilegeDropCommand(bin, args, privilegeDrop);
+    const child = spawn(wrapped.command, wrapped.args, {
+      env: { ...env, ...wrapped.envOverrides },
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -1090,7 +1092,7 @@ function spawnClipboardRead(bin, args, { env, maxBytes, timeoutMs }) {
   });
 }
 
-function spawnClipboardWrite(bin, args, dataBuf, { env, timeoutMs }) {
+function spawnClipboardWrite(bin, args, dataBuf, { env, timeoutMs, privilegeDrop = null }) {
   return new Promise((resolveRun) => {
     let settled = false;
     const finish = (result) => {
@@ -1101,8 +1103,9 @@ function spawnClipboardWrite(bin, args, dataBuf, { env, timeoutMs }) {
       resolveRun(result);
     };
 
-    const child = spawn(bin, args, {
-      env,
+    const wrapped = buildPrivilegeDropCommand(bin, args, privilegeDrop);
+    const child = spawn(wrapped.command, wrapped.args, {
+      env: { ...env, ...wrapped.envOverrides },
       stdio: ["pipe", "ignore", "pipe"],
     });
 
@@ -1147,6 +1150,7 @@ export async function readX11Clipboard({
   timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
   xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
   xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel",
+  privilegeDrop = null,
 } = {}) {
   const limit = Math.max(1024, Math.floor(Number(maxBytes) || DEFAULT_CLIPBOARD_MAX_BYTES));
   const timeout = Math.max(250, Math.floor(Number(timeoutMs) || DEFAULT_CLIPBOARD_TIMEOUT_MS));
@@ -1156,15 +1160,17 @@ export async function readX11Clipboard({
     env: runEnv,
     maxBytes: limit,
     timeoutMs: timeout,
+    privilegeDrop,
   });
-  if (res.enoent) {
+  if (res.enoent || (privilegeDrop?.active && res.code === 127)) {
     res = await spawnClipboardRead(xselBin, ["--clipboard", "--output"], {
       env: runEnv,
       maxBytes: limit,
       timeoutMs: timeout,
+      privilegeDrop,
     });
   }
-  if (res.enoent) {
+  if (res.enoent || (privilegeDrop?.active && res.code === 127)) {
     throw new ViewerToolError(503, "Clipboard backend (xclip/xsel) is not available.");
   }
   if (res.timedOut) {
@@ -1194,6 +1200,7 @@ export async function writeX11Clipboard(
     timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
     xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
     xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel",
+    privilegeDrop = null,
   } = {},
 ) {
   if (typeof text !== "string") {
@@ -1210,14 +1217,16 @@ export async function writeX11Clipboard(
   let res = await spawnClipboardWrite(xclipBin, ["-i", "-selection", "clipboard"], buf, {
     env: runEnv,
     timeoutMs: timeout,
+    privilegeDrop,
   });
-  if (res.enoent) {
+  if (res.enoent || (privilegeDrop?.active && res.code === 127)) {
     res = await spawnClipboardWrite(xselBin, ["--clipboard", "--input"], buf, {
       env: runEnv,
       timeoutMs: timeout,
+      privilegeDrop,
     });
   }
-  if (res.enoent) {
+  if (res.enoent || (privilegeDrop?.active && res.code === 127)) {
     throw new ViewerToolError(503, "Clipboard backend (xclip/xsel) is not available.");
   }
   if (res.timedOut) {

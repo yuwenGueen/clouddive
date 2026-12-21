@@ -75,7 +75,9 @@ jobs:
             google-chrome-stable --version
             ffmpeg -hide_banner -encoders | grep libx264 >/dev/null
             ffmpeg -hide_banner -formats | grep x11grab >/dev/null
-            command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd
+            command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd setpriv runuser
+            id -u clouddive | grep -qx 1000
+            runuser -u clouddive -- test -r /opt/clouddive/runtime/build-info.json
 
             # Ensure removed legacy files are absent
             test ! -e /opt/clouddive/runtime/computer.py
