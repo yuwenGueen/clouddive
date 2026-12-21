@@ -251,6 +251,39 @@ engine.shutdown();
     assert.equal(timedOutExec.timedOut, true);
     assert.equal(timedOutExec.exitCode, 124);
     assert.equal(timedOutExec.error, "Command timed out");
+
+    // Browser action with compact excerpt + elements preserves both (capped to 1800 chars / 30 items, rect stripped)
+    const manyElements = Array.from({ length: 35 }, (_, i) => ({
+      ref: i + 1,
+      tag: "button",
+      name: `Btn ${i + 1}`,
+      rect: { x: 1, y: 2, w: 30, h: 20 },
+      inViewport: true,
+    }));
+    const ctxReceipt = receipt({
+      exitCode: 0,
+      result: {
+        ok: true,
+        action: "open",
+        url: "https://example.com",
+        title: "Example",
+        excerpt: "E".repeat(2200),
+        elements: manyElements,
+      },
+    });
+    assert.equal(ctxReceipt.ok, true);
+    assert.equal(ctxReceipt.excerpt.length, 1801);
+    assert.ok(ctxReceipt.excerpt.endsWith("…"));
+    assert.equal(ctxReceipt.elements.length, 30);
+    assert.deepEqual(ctxReceipt.elements[0], { ref: 1, tag: "button", name: "Btn 1" });
+    assert.equal("rect" in ctxReceipt.elements[0], false);
+
+    // Snapshot still drops duplicate elements array
+    const snapReceipt = receipt({
+      exitCode: 0,
+      result: { ok: true, action: "snapshot", snapshot: "[1] <button>Go</button>", elements: manyElements },
+    });
+    assert.equal("elements" in snapReceipt, false);
   }
 
   // looksLikeUnfulfilledActionPromise positive & negative coverage

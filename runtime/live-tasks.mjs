@@ -76,7 +76,21 @@ export function receipt(result) {
   const payload = { ...inner, ok: true };
   delete payload.timing;
   // snapshot already contains numbered refs. Do not send the entire DOM twice.
-  if (payload.snapshot) delete payload.elements;
+  if (payload.snapshot) {
+    delete payload.elements;
+  } else if (Array.isArray(payload.elements)) {
+    payload.elements = payload.elements.slice(0, 30).map(item => {
+      if (!item || typeof item !== "object") return item;
+      const compact = {};
+      for (const k of ["ref", "tag", "type", "name", "value", "href"]) {
+        if (item[k] !== undefined && item[k] !== null && item[k] !== "") compact[k] = item[k];
+      }
+      return compact;
+    });
+  }
+  if (typeof payload.excerpt === "string" && payload.excerpt.length > 1800) {
+    payload.excerpt = payload.excerpt.slice(0, 1800) + "…";
+  }
   for (const key of ["snapshot", "text", "stdout", "stderr"]) {
     if (typeof payload[key] === "string" && payload[key].length > 6000) payload[key] = payload[key].slice(0, 6000) + "…";
   }
@@ -126,7 +140,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
           };
         } else {
           emit({ type: "tool_call", id: ev.id, name, args });
-          state("running", "正在执行 " + name + " · " + (args.action || args.type || "command"));
+          state("running", "正在执行 " + name + " · " + (args.action || args.type || (name === "web_search" ? "search" : "command")));
           if (name === "browser" && !["open", "new_tab", "switch_tab"].includes(args.action) && !task.pinnedBrowserTab) {
             args = { ...args, observe_current: true };
           }
@@ -142,7 +156,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
       } catch (e) {
         output = { ok: false, error: String(e.message || e).slice(0, 500) };
       }
-      const action = args.action || args.type || "command";
+      const action = args.action || args.type || (name === "web_search" ? "search" : "command");
       const ms = Date.now() - start;
       finishTrace?.(output, { name, action, stale: !valid(), retried });
       log({ name, action, ms, ok: output.ok, handoff: Boolean(output.handoff) });

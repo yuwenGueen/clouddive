@@ -53,6 +53,7 @@ export const EXPLICIT_SECRET_KEYS = Object.freeze([
     "GITHUB_ACTIONS_RUNTIME_TOKEN",
     "VSCODE_GIT_ASKPASS_EXTRA_ARGS",
     "GIT_ASKPASS",
+    "TAVILY_API_KEY",
     ...Object.values(LLM_SECRET_CATEGORIES).flat(),
   ]),
 ]);

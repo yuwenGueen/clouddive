@@ -1091,6 +1091,123 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_browser_include_context_default_on_opt_out_and_timeout_degradation(self):
+        async def scenario():
+            from automation.browser_engine import BrowserEngine
+
+            eval_calls = []
+            stall_context = False
+
+            raw_elements = [
+                {
+                    "ref": i + 1,
+                    "tag": "a" if i % 2 == 0 else "button",
+                    "type": "submit" if i % 2 else None,
+                    "name": f"Item {i + 1}",
+                    "value": "",
+                    "href": f"https://example.com/{i + 1}" if i % 2 == 0 else None,
+                    "rect": {"x": 10, "y": 20 * i, "w": 100, "h": 30},
+                    "inViewport": i >= 10,  # items 11..35 are in viewport; items 1..10 are offscreen
+                }
+                for i in range(35)
+            ]
+
+            class _CtxPage:
+                url = "https://example.com/start"
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return "Example Docs"
+
+                async def bring_to_front(self):
+                    pass
+
+                async def goto(self, url, **_kwargs):
+                    self.url = url
+
+                async def go_back(self, **_kwargs):
+                    self.url = "https://example.com/prev"
+
+                async def reload(self, **_kwargs):
+                    pass
+
+                async def evaluate(self, script, *args):
+                    eval_calls.append(str(script)[:40])
+                    if stall_context:
+                        await asyncio.sleep(3.0)
+                    return {
+                        "epoch": 2,
+                        "viewport": {"width": 1280, "height": 800},
+                        "scroll": {"x": 0, "y": 0},
+                        "elements": raw_elements,
+                        "excerpt": "Visible body text " + ("X" * 1500),
+                    }
+
+                class keyboard:
+                    @staticmethod
+                    async def press(_key):
+                        pass
+
+            page = _CtxPage()
+            engine = BrowserEngine()
+
+            class _FakeContext:
+                pages = [page]
+
+                async def new_page(self):
+                    return page
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            engine._browser = _FakeBrowser()
+            engine._context = _FakeContext()
+            engine._active_page = page
+
+            # 1. Default include_context=True on page actions (open, press, reload, back)
+            res_open = await engine.dispatch({"action": "open", "url": "https://example.com/docs"})
+            self.assertEqual(res_open["exitCode"], 0, res_open)
+            r = res_open["result"]
+            self.assertTrue(r["ok"])
+            self.assertIn("excerpt", r)
+            self.assertEqual(len(r["excerpt"]), 1200)
+            self.assertIn("elements", r)
+            self.assertEqual(len(r["elements"]), 30)
+            # Viewport elements (ref 11..35) are prioritized ahead of offscreen elements (ref 1..10)
+            self.assertEqual(r["elements"][0]["ref"], 11)
+            self.assertNotIn("rect", r["elements"][0])
+            self.assertNotIn("inViewport", r["elements"][0])
+            self.assertEqual(r["elements"][0]["href"], "https://example.com/11")
+
+            # press also auto-includes compact context
+            res_press = await engine.dispatch({"action": "press", "key": "Enter"})
+            self.assertEqual(res_press["exitCode"], 0)
+            self.assertIn("excerpt", res_press["result"])
+            self.assertEqual(len(res_press["result"]["elements"]), 30)
+
+            # 2. Explicit include_context=False opts out cleanly without calling evaluate
+            before_evals = len(eval_calls)
+            res_opt_out = await engine.dispatch({"action": "open", "url": "https://example.com/quiet", "include_context": False})
+            self.assertEqual(res_opt_out["exitCode"], 0)
+            self.assertEqual(len(eval_calls), before_evals)
+            self.assertNotIn("excerpt", res_opt_out["result"])
+            self.assertNotIn("elements", res_opt_out["result"])
+
+            # 3. Context timeout degrades silently without failing the main action
+            stall_context = True
+            t0 = time.monotonic()
+            res_timeout = await engine.dispatch({"action": "reload"})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res_timeout["exitCode"], 0)
+            self.assertTrue(res_timeout["result"]["ok"])
+            self.assertNotIn("excerpt", res_timeout["result"])
+            self.assertLess(elapsed, 2.5)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

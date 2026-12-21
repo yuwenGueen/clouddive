@@ -159,7 +159,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
 - **Always-on cloud VMs waste money**: Paying 24/7 for an idle cloud desktop that sits unused most of the day burns budget unnecessarily.
 - **Ephemeral sandboxes forget everything**: Ordinary disposable containers wipe website sessions, installed CLI/GUI tools, and workspace files as soon as they shut down.
 
-**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 17 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full Linux desktop (default `1280×800`, configurable via `--resolution`) on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
+**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `search`, `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 18 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full Linux desktop (default `1280×800`, configurable via `--resolution`) on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
 
 ---
 
@@ -201,8 +201,8 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
   - `/workspace/.clouddive/config` desktop application configs;
   - `/workspace/.clouddive/packages.txt` declarative packages (installed via `clouddive install apt:... pip:... npm:...` and asynchronously restored in the background whenever the container is rebuilt).
 - **Mobile-Ready Out of the Box**: Automatically respects mobile notch and home-indicator safe areas (zero edge clipping) and collapses the top HUD into a compact top-right pill. Supports **one-tap 90° landscape fill** (2.5x+ larger viewing area in portrait with accurately remapped touch taps and swipe scrolling), hides unsupported fullscreen controls on iOS Safari / WeChat / WebViews, auto-collapses menus after toggling landscape or quality, and includes a quick-action bar (`Esc / Enter / ⌫ / Tab / Paste or CJK Input / 🎙️ Voice / 2x Zoom & Pan / Landscape / PgUp / PgDn`).
-- **Zero-Dependency Single-File CLI + 17-Tool MCP + Universal Skill + Optional Orca Plugin**:
-  - Local CLI depends only on the Python 3 standard library, runs as a single file, and ships with a standard JSON-RPC 2.0 `stdio` MCP Server (17 `clouddive_*` tools) plus a universal [`skills/clouddive/SKILL.md`](skills/clouddive/SKILL.md).
+- **Zero-Dependency Single-File CLI + 18-Tool MCP + Universal Skill + Optional Orca Plugin**:
+  - Local CLI depends only on the Python 3 standard library, runs as a single file, and ships with a standard JSON-RPC 2.0 `stdio` MCP Server (18 `clouddive_*` tools, including `clouddive_web_search`) plus a universal [`skills/clouddive/SKILL.md`](skills/clouddive/SKILL.md).
   - Supports standalone app windows (`--window`), Orca embedded split tabs (`--orca-tab`), chromeless embed mode (`?embed=1`), and an optional Orca sidebar plugin (`plugins/orca-clouddive/`).
   - > **Note**: Both real-time voice models and the Orca plugin are **completely optional**. Without configuring any LLM API key or installing any plugin, 100% of CloudDive's core cloud desktop, HD streaming, overlay, takeover, and encrypted persistence features work standalone.
 
@@ -213,7 +213,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
 ```mermaid
 flowchart LR
     subgraph Local["Local Machine / Mobile Browser / AI Agent Client"]
-        CLI["clouddive CLI & stdio MCP (17 Tools)"]
+        CLI["clouddive CLI & stdio MCP (18 Tools)"]
         CFG["Local Config ~/.config/clouddive (0600 perms)"]
         BROWSER["Desktop / iPhone Safari Single HTTPS URL (Video + Built-in 🎙️ Voice)"]
         LIVE["Optional: Local clouddive live (127.0.0.1:18867, keys stay local)"]
@@ -539,6 +539,7 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 | `CLOUDDIVE_ALLOW_SUDO` | `0` | When `0` and `CLOUDDIVE_DROP_PRIVILEGES=1`, attaches `setpriv --no-new-privs` to block setuid escalation and strips sudoers access for the desktop user. |
 | `CLOUDDIVE_AUDIO` | `1` | Starts headless PulseAudio with virtual output sink `clouddive_sink` (`PULSE_SERVER` / `PULSE_SINK`) for on-demand remote desktop audio over `WSS /viewer/audio`. Zero `ffmpeg` capture runs while no client listens; set `0`/`false`/`off` to disable. |
 | `CLOUDDIVE_LIVE_DEBUG` | `1` | Enables volatile, redacted in-memory realtime voice diagnostics by default for every new voice session (600-event ring buffer, 30m per session / 60m retention, never written to stdout, `/workspace`, or archives). Set `0`/`false`/`no`/`off` to default to off. |
+| `SEARXNG_URL` / `TAVILY_API_KEY` | *(none)* | Optional upstream web search backends for `POST /web-search` (`clouddive search`, MCP `clouddive_web_search`, and realtime voice `web_search`). Priority: `SEARXNG_URL` → `TAVILY_API_KEY` → zero-config China-direct Bing CN (`cn.bing.com`) → Bing Global (`www.bing.com`). `TAVILY_API_KEY` is strictly stripped from desktop/`/exec` child processes via `env-policy.mjs`. |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | Maximum single-file upload size (default 100 MiB) for `POST /viewer/files/upload`. |
 
 ### 1-Line Ephemeral / Embedded Launch (External CNB or Docker Repos)
@@ -575,7 +576,8 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | Local Voice Copilot | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | Auto-loads saved voice config/keys from `config.env`/`secrets.env` (shell env wins), keeps API keys strictly on `127.0.0.1`, auto-falls back ports `18867..18920` |
 | Voice Debug Timeline | `clouddive live debug [show\|status\|on\|off\|clear] [--limit N] [--session ID] [--json]` | Inspects or controls volatile redacted in-memory realtime voice diagnostics (enabled by default; disable default with `CLOUDDIVE_LIVE_DEBUG=0`; prints concise timeline or raw JSON) |
 | One-Shot Login Handoff | `clouddive handoff --url <url> --message "<hint>" --open orca-tab --json` | Single call to boot, open URL, show callout, reuse viewer, hand over control, wait, and clear overlays on return |
-| Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--quiet]` | Drives headed Chrome inside the cloud desktop via Playwright/CDP with automatic redacted Skydive callouts and best-effort cursor overlays (supports `--intent` and `--quiet` / MCP `quiet`); omitting `--out` saves to a unique per-identity temp path |
+| Fast Web Search | `clouddive search "<query>" [--limit 6] [--quiet] [--json]` | Zero-browser structured web search via `POST /web-search` (SearXNG → Tavily → China-direct Bing CN → Bing Global; unwraps Bing `ck/a` URLs and filters ads); also exposed as MCP `clouddive_web_search` and realtime voice `web_search` |
+| Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--no-context] [--quiet]` | Drives headed Chrome inside the cloud desktop via Playwright/CDP; page actions (`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload`) automatically return compact `excerpt` + viewport-prioritized interactive `elements` with live `ref` IDs (pass `--no-context` or `include_context: false` to omit). Supports `--intent`, `--quiet`, and unique default screenshot paths |
 | Full-Desktop GUI Control | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "Click Confirm" [--quiet]`<br>`clouddive desktop windows` / `launch "<cmd>"` | Operates any X11 window with live AI cursor ripples (supports `--quiet` / MCP `quiet`); immediate `409` abort when a human takes over; omitting `--out` saves to a unique temp path |
 | Dynamic Screen Overlays | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | Renders highlight boxes, arrows, step callouts, and AI cursor on the live stream |
 | Control Handoff & Wait | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | Manually transfer/reclaim control or long-poll until the human returns control |
@@ -613,7 +615,7 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 
 This teaches your Agent the optimal CloudDive workflow (such as using single-shot `clouddive handoff` for logins instead of slow multi-turn screenshot loops).
 
-### 2. Configure the Standard stdio MCP Server (17 Tools)
+### 2. Configure the Standard stdio MCP Server (18 Tools)
 
 Add the following configuration to any client that supports **stdio MCP** (**Orca, Claude Code, Codex, Cursor, WorkBuddy, T3 Code, OpenClaw**, etc.):
 
@@ -645,7 +647,7 @@ When wiring up multiple bots across multiple apps/services on the same machine (
 
 > Or via environment variables: `"env": { "CLOUDDIVE_PROJECT": "<app-name>", "CLOUDDIVE_PROFILE": "<bot-name>" }`. Running `clouddive --project <app-name> profile mode shared|isolated` (or updating root mode) reloads dynamically on the next MCP tool call with zero restart needed.
 
-Included 17 tools: `clouddive_up`, `clouddive_status`, `clouddive_exec`, `clouddive_browser`, `clouddive_desktop`, `clouddive_overlay`, `clouddive_upload`, `clouddive_download`, `clouddive_viewer`, `clouddive_control`, `clouddive_handoff`, `clouddive_wait_control`, `clouddive_install`, `clouddive_packages`, `clouddive_save`, `clouddive_down`, `clouddive_archives`.
+Included 18 tools: `clouddive_up`, `clouddive_status`, `clouddive_exec`, `clouddive_web_search`, `clouddive_browser`, `clouddive_desktop`, `clouddive_overlay`, `clouddive_upload`, `clouddive_download`, `clouddive_viewer`, `clouddive_control`, `clouddive_handoff`, `clouddive_wait_control`, `clouddive_install`, `clouddive_packages`, `clouddive_save`, `clouddive_down`, `clouddive_archives`.
 
 ### 3. Multi-App (`--project`) & Multi-Bot (`--profile`) Isolation + Automatic Private Repo Provisioning
 
@@ -690,6 +692,7 @@ node tests/test_audio_stream.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs
 node tests/test_live_debug.mjs
+node tests/test_web_search.mjs
 ```
 
 ---

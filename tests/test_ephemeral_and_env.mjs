@@ -284,6 +284,7 @@ try {
     "live-tasks.mjs",
     "live-audio.mjs",
     "live-engine.mjs",
+    "web-search.mjs",
     "viewer.html",
     "viewer-math.mjs",
     "viewer-overlay.mjs",

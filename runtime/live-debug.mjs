@@ -75,6 +75,15 @@ export function safeArgs(name, args, clean) {
   if (name === "browser" && ["click", "hover", "switch_tab"].includes(action) && typeof args.text === "string") {
     fields.text = clean(args.text).slice(0, 80);
   }
+  if (name === "web_search") {
+    const rawQuery = args?.query ?? args?.q ?? args?.keyword ?? args?.keywords ?? args?.text;
+    if (typeof rawQuery === "string" && rawQuery.trim()) {
+      fields.query = clean(rawQuery).slice(0, 80);
+    }
+    if (typeof args?.limit === "number" && Number.isFinite(args.limit)) {
+      fields.limit = args.limit;
+    }
+  }
   if (name === "exec" && typeof args?.command === "string") {
     const cmdSummary = redactExecCommandSummary(args.command, clean);
     if (cmdSummary) fields.cmdSummary = cmdSummary;

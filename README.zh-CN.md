@@ -160,7 +160,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
 - **常驻云主机太贵**：租一台 24 小时挂着的云桌面，绝大多数时间都在吃灰白花钱；
 - **临时容器用完就忘**：普通沙箱一关机，网站登录态、自己装的工具和工作区文件全没了。
 
-**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 17 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 Linux 桌面（默认 `1280×800`，支持 `--resolution` 配置），自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
+**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `search` / `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 18 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 Linux 桌面（默认 `1280×800`，支持 `--resolution` 配置），自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
 
 ---
 
@@ -202,8 +202,8 @@ clouddive --project <服务名> profile init <bot名> --create-repo
   - `/workspace/.clouddive/config` 桌面软件配置；
   - `/workspace/.clouddive/packages.txt` 声明式软件包（用 `clouddive install apt:... pip:... npm:...` 安装后，下次重建容器开机后台自动补装，重启不丢软件）。
 - **手机端开箱即用**：手机浏览器打开实时画面自动适配刘海与底部安全区（四边零裁切），顶部控制栏默认折叠成右上角极简胶囊；支持**一键 90° 横屏铺满**（竖屏画面面积放大 2.5 倍以上，触控点击与滑动滚动方向精确对齐），在 iOS Safari / 微信 / WebView 中自动隐藏无效全屏按钮，切横屏或切换画质后自动收起菜单；自带底部快捷按键栏（`Esc / Enter / ⌫ / Tab / 粘贴或输中文 / 🎙️ 语音 / 2x 缩放平移 / 横屏 / PgUp / PgDn`），手机登录网站、输中文验证码、语音指挥同样顺手。
-- **零依赖单文件 CLI + 17 工具 MCP + 通用 Skill + 可选 Orca 插件**：
-  - 本地 CLI 仅依赖 Python 3 标准库，单文件直接运行，同时内置标准 JSON-RPC 2.0 `stdio` MCP Server（共 17 个 `clouddive_*` 工具）与通用 [`skills/clouddive/SKILL.md`](skills/clouddive/SKILL.md)；
+- **零依赖单文件 CLI + 18 工具 MCP + 通用 Skill + 可选 Orca 插件**：
+  - 本地 CLI 仅依赖 Python 3 标准库，单文件直接运行，同时内置标准 JSON-RPC 2.0 `stdio` MCP Server（共 18 个 `clouddive_*` 工具，含 `clouddive_web_search`）与通用 [`skills/clouddive/SKILL.md`](skills/clouddive/SKILL.md)；
   - 提供独立弹窗（`--window`）、Orca 内嵌分屏页（`--orca-tab`）、无边框嵌入协议（`?embed=1`）以及可选的 Orca 右侧栏插件（`plugins/orca-clouddive/`）。
   - > **说明**：实时语音模型与 Orca 插件均**完全可选**。不配置任何模型 API Key、不安装插件时，CloudDive 的全部核心云桌面、高清流、标注、接管与持久化能力均 100% 独立可用。
 
@@ -214,7 +214,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
 ```mermaid
 flowchart LR
     subgraph Local["本机 / 手机浏览器 / AI Agent 客户端"]
-        CLI["clouddive CLI 与 stdio MCP（17 个工具）"]
+        CLI["clouddive CLI 与 stdio MCP（18 个工具）"]
         CFG["本机配置 ~/.config/clouddive（0600 权限）"]
         BROWSER["电脑 / iPhone Safari 同一 HTTPS 链接（画面 + 内置 🎙️ 语音）"]
         LIVE["可选：本机 clouddive live（127.0.0.1:18867，Key 仅留本机）"]
@@ -537,6 +537,7 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_ALLOW_SUDO` | `0` | 为 `0` 且开启降权时，降权执行附带 `setpriv --no-new-privs` 锁死 setuid 提权，并清理该用户的 sudoers 授权。 |
 | `CLOUDDIVE_AUDIO` | `1` | 幂等启动 headless PulseAudio 与虚拟声卡 `clouddive_sink`（导出无敏 `PULSE_SERVER` / `PULSE_SINK`），支持按需通过 `WSS /viewer/audio` 回传声音（零观看者不启动 `ffmpeg`，0% 额外 CPU）；设为 `0`/`false`/`off` 可关闭。 |
 | `CLOUDDIVE_LIVE_DEBUG` | `1` | 默认为每个新实时语音会话开启纯内存脱敏调试记录（上限 600 条、单次 30 分钟 / 保留 60 分钟，绝不写 stdout、不落盘 `/workspace`、不进加密存档）；设为 `0`/`false`/`no`/`off` 可关闭默认记录。 |
+| `SEARXNG_URL` / `TAVILY_API_KEY` | *（空）* | `POST /web-search`（`clouddive search`、MCP `clouddive_web_search` 与实时语音 `web_search`）的可选上游搜索源，按 `SEARXNG_URL` → `TAVILY_API_KEY` → 零配置国内直连 Bing（`cn.bing.com`）→ `www.bing.com` 自动降级；`TAVILY_API_KEY` 经 `env-policy.mjs` 强制剥离，不进桌面与 `/exec` 子进程。 |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | `POST /viewer/files/upload` 单文件大小上限（默认 100 MiB，可配）。 |
 
 ### 外部 CNB / Docker 仓库 1 行嵌入启动示例（临时模式）
@@ -573,7 +574,8 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | 本机独立语音副驾驶 | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | 自动加载 `config.env`/`secrets.env` 语音配置与 Key（shell 环境变量优先），API Key 仅留本机 `127.0.0.1`，端口占用自动避让 `18868..18920` |
 | 实时语音调试日志 | `clouddive live debug [show\|status\|on\|off\|clear] [--limit N] [--session ID] [--json]` | 查看或控制纯内存脱敏实时语音调试记录（默认开启，设 `CLOUDDIVE_LIVE_DEBUG=0` 可默认关闭；默认输出简洁时间线，`--json` 原样输出接口 JSON） |
 | 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
-| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--quiet]` | 通过 Playwright/CDP 驱动云端有头 Chrome，导航/交互操作自动展示脱敏 Skydive 提示与 AI 光标（支持可选 `--intent` 与 `--quiet` / MCP `quiet`）；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
+| 极速联网搜索 | `clouddive search "<关键词>" [--limit 6] [--quiet] [--json]` | 走网关 `POST /web-search` 免开浏览器直查标题、真实目标 URL 与摘要（SearXNG → Tavily → 国内直连 Bing CN → Bing Global，自动还原 `ck/a` 跳转并滤除广告）；同步开放为 MCP `clouddive_web_search` 与实时语音 `web_search` |
+| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--no-context] [--quiet]` | 通过 Playwright/CDP 驱动云端有头 Chrome；页面动作（`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload`）默认自动附带精简正文 `excerpt` 与视口优先核心可交互 `elements`（带有效 `ref`，传 `--no-context` 或 `include_context: false` 可关）。支持 `--intent`、`--quiet` 与唯一默认截图路径 |
 | 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认" [--quiet]`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹（支持 `--quiet` / MCP `quiet`）；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |
 | 屏幕动态标注 | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | 在实时画面叠加高亮框、箭头、步骤条或 AI 光标 |
 | 控制权切换与等待 | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | 手动移交/回收控制权，或长轮询等待人类交还 |
@@ -611,7 +613,7 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 
 安装后，Agent 会自动掌握 CloudDive 的标准工作流（例如登录验证优先一步调用 `clouddive handoff`，绝不碎步多轮截大图拖慢响应）。
 
-### 2. 配置标准 stdio MCP Server（17 个工具）
+### 2. 配置标准 stdio MCP Server（18 个工具）
 
 在任意支持 **stdio MCP** 的客户端（**Orca、Claude Code、Codex、Cursor、WorkBuddy、T3 Code、OpenClaw** 等）中加入如下配置：
 
@@ -643,7 +645,7 @@ cp /path/to/clouddive/skills/clouddive/SKILL.md ~/.agents/skills/clouddive/SKILL
 
 > 也可通过环境变量传入：`"env": { "CLOUDDIVE_PROJECT": "<服务名>", "CLOUDDIVE_PROFILE": "<bot名>" }`。执行 `clouddive --project <服务名> profile mode shared|isolated`（或修改顶层模式）后，已启动的 MCP 进程会在下一次工具调用时自动热生效，无需重启。
 
-内置全部 17 个工具：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`、`clouddive_upload`、`clouddive_download`、`clouddive_viewer`、`clouddive_control`、`clouddive_handoff`、`clouddive_wait_control`、`clouddive_install`、`clouddive_packages`、`clouddive_save`、`clouddive_down`、`clouddive_archives`。
+内置全部 18 个工具：`clouddive_up`、`clouddive_status`、`clouddive_exec`、`clouddive_web_search`、`clouddive_browser`、`clouddive_desktop`、`clouddive_overlay`、`clouddive_upload`、`clouddive_download`、`clouddive_viewer`、`clouddive_control`、`clouddive_handoff`、`clouddive_wait_control`、`clouddive_install`、`clouddive_packages`、`clouddive_save`、`clouddive_down`、`clouddive_archives`。
 
 ### 3. 多服务（`--project`）+ 多 Bot（`--profile`）二级隔离与自动建私有仓
 
@@ -688,6 +690,7 @@ node tests/test_audio_stream.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs
 node tests/test_live_debug.mjs
+node tests/test_web_search.mjs
 ```
 
 ---

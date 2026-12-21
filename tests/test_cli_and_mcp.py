@@ -187,18 +187,18 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         # 2. ping
         self.assertEqual(responses[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
 
-        # 3. tools/list (17 tools including clouddive_handoff, clouddive_wait_control, clouddive_desktop, clouddive_overlay, clouddive_install, clouddive_packages)
+        # 3. tools/list (18 tools including clouddive_web_search, clouddive_handoff, clouddive_wait_control, clouddive_desktop, clouddive_overlay, clouddive_install, clouddive_packages)
         tools = responses[2]["result"]["tools"]
         names = {t["name"] for t in tools}
         expected = {
-            "clouddive_up", "clouddive_status", "clouddive_exec", "clouddive_browser",
+            "clouddive_up", "clouddive_status", "clouddive_exec", "clouddive_web_search", "clouddive_browser",
             "clouddive_desktop", "clouddive_overlay",
             "clouddive_install", "clouddive_packages",
             "clouddive_upload", "clouddive_download", "clouddive_viewer", "clouddive_control",
             "clouddive_handoff", "clouddive_wait_control", "clouddive_save", "clouddive_down", "clouddive_archives",
         }
         self.assertEqual(names, expected)
-        self.assertEqual(len(tools), 17)
+        self.assertEqual(len(tools), 18)
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
 
@@ -5089,7 +5089,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             srv.server_close()
 
     def test_mcp_clouddive_up_optional_cpus_and_resolution_schema_and_dispatch(self):
-        self.assertEqual(len(self.cli.MCP_TOOLS), 17)
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
         tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
         up_tool = tools_by_name["clouddive_up"]
         schema = up_tool["inputSchema"]
@@ -5136,7 +5136,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             self.assertTrue(payload["error"])
 
     def test_cli_and_mcp_browser_desktop_quiet_flag(self):
-        self.assertEqual(len(self.cli.MCP_TOOLS), 17)
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
         tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
         for tool_name in ("clouddive_browser", "clouddive_desktop"):
             schema = tools_by_name[tool_name]["inputSchema"]
@@ -5449,6 +5449,90 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 with self.assertRaises(self.cli.CloudDiveError) as ctx:
                     self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", "on"]))
                 self.assertIn("Multiple sessions", str(ctx.exception))
+
+    def test_cli_search_mcp_web_search_and_browser_no_context(self):
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
+        tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
+
+        # 1. MCP clouddive_web_search schema & clouddive_browser include_context opt-out schema
+        ws_schema = tools_by_name["clouddive_web_search"]["inputSchema"]
+        self.assertEqual(ws_schema["required"], ["query"])
+        self.assertEqual(ws_schema["properties"]["query"]["type"], "string")
+        self.assertEqual(ws_schema["properties"]["limit"]["type"], "integer")
+        self.assertIs(ws_schema.get("additionalProperties"), False)
+
+        br_schema = tools_by_name["clouddive_browser"]["inputSchema"]
+        self.assertIn("include_context", br_schema["properties"])
+        self.assertEqual(br_schema["properties"]["include_context"]["type"], "boolean")
+
+        # 2. CLI `clouddive search` parsing, POST /web-search dispatch, text & JSON output
+        parser = self.cli.build_parser()
+        s_args = parser.parse_args(["--project", "cindy", "--profile", "coder", "search", "lark-cli", "install", "--limit", "4"])
+        self.assertEqual(s_args.project, "cindy")
+        self.assertEqual(s_args.profile, "coder")
+        self.assertEqual(s_args.query, ["lark-cli", "install"])
+        self.assertEqual(s_args.limit, 4)
+        self.assertIs(s_args.func, self.cli.cmd_search)
+
+        sample_resp = {
+            "ok": True,
+            "provider": "bing-cn",
+            "query": "lark-cli install",
+            "count": 2,
+            "results": [
+                {"title": "lark-cli Repo", "url": "https://github.com/larksuite/lark-cli", "snippet": "Install guide"},
+                {"title": "@larksuite/cli", "url": "https://www.npmjs.com/package/@larksuite/cli", "snippet": "npm package"},
+            ],
+        }
+        with mock.patch.object(self.cli, "require_config"), \
+             mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "https://desk.example"}):
+            buf_txt = io.StringIO()
+            with mock.patch.object(self.cli, "gateway_api", return_value=(200, sample_resp)) as api, \
+                 mock.patch("sys.stdout", buf_txt):
+                self.cli.cmd_search({}, s_args)
+            api.assert_called_once_with(
+                {}, {"base_url": "https://desk.example"}, "POST", "/web-search", {"query": "lark-cli install", "limit": 4}, timeout=30
+            )
+            txt = buf_txt.getvalue()
+            self.assertIn("provider=bing-cn", txt)
+            self.assertIn("1. lark-cli Repo", txt)
+            self.assertIn("https://github.com/larksuite/lark-cli", txt)
+            self.assertIn("Install guide", txt)
+
+            buf_json = io.StringIO()
+            s_json_args = parser.parse_args(["search", "lark-cli", "--quiet", "--json"])
+            with mock.patch.object(self.cli, "gateway_api", return_value=(200, sample_resp)) as api, \
+                 mock.patch("sys.stdout", buf_json):
+                self.cli.cmd_search({}, s_json_args)
+            api.assert_called_once_with(
+                {}, {"base_url": "https://desk.example"}, "POST", "/web-search", {"query": "lark-cli", "limit": 6, "quiet": True}, timeout=30
+            )
+            self.assertEqual(json.loads(buf_json.getvalue()), sample_resp)
+
+            # 3. MCP clouddive_web_search dispatch
+            with mock.patch.object(self.cli, "gateway_api", return_value=(200, sample_resp)) as api:
+                mcp_out = self.cli.dispatch_mcp_tool({}, "clouddive_web_search", {"query": "lark-cli", "limit": 3})
+            api.assert_called_once_with(
+                {}, {"base_url": "https://desk.example"}, "POST", "/web-search", {"query": "lark-cli", "limit": 3}, timeout=30
+            )
+            self.assertEqual(mcp_out, sample_resp)
+
+        # 4. CLI `browser --no-context` and MCP `clouddive_browser(include_context=False)`
+        br_nc_args = parser.parse_args(["browser", "open", "https://example.com", "--no-context"])
+        self.assertTrue(br_nc_args.no_context)
+        br_calls = []
+        with mock.patch.object(
+            self.cli,
+            "op_browser",
+            side_effect=lambda cfg, payload, out_path=None: (br_calls.append(dict(payload)), {"exitCode": 0, "result": {"ok": True}})[1],
+        ):
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.cli.cmd_browser({}, br_nc_args)
+            self.cli.dispatch_mcp_tool({}, "clouddive_browser", {"action": "open", "url": "https://example.com", "include_context": False})
+            self.cli.dispatch_mcp_tool({}, "clouddive_browser", {"action": "open", "url": "https://example.com"})
+        self.assertEqual(br_calls[0], {"action": "open", "url": "https://example.com", "include_context": False})
+        self.assertEqual(br_calls[1], {"action": "open", "url": "https://example.com", "include_context": False})
+        self.assertEqual(br_calls[2], {"action": "open", "url": "https://example.com"})
 
 
 if __name__ == "__main__":

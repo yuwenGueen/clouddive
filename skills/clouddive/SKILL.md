@@ -1,13 +1,13 @@
 ---
 name: clouddive
-description: 通过 `clouddive` CLI 或 `clouddive mcp`（17 工具 stdio MCP Server；注：Cindy 当前仅支持 HTTP/SSE MCP，在 Cindy 中直接使用 `clouddive` CLI + 全局 Skill）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持秒级预检 Fast-path（`command -v clouddive && clouddive doctor --json`）、新手 3 步交互向导 `clouddive init`、语音副驾 3 步配置向导 `clouddive live setup` 与含非阻塞 `voice` 项的只读体检 `clouddive doctor [--json]`、按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多服务/多 Bot 二级命名空间隔离与私有仓自动创建（`--project <app>` / `CLOUDDIVE_PROJECT` + `--profile <name>` / `CLOUDDIVE_PROFILE` + `clouddive project list` + `clouddive [--project <app>] profile mode shared|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`）、防转包直执与一步到位开机、本机并发零冲突（`live` 端口自动避让 `18868..18920` + 唯一默认截图路径）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与自动继承配置的本机 `clouddive live`。
+description: 通过 `clouddive` CLI 或 `clouddive mcp`（18 工具 stdio MCP Server，含极速免浏览器 `clouddive_web_search`；注：Cindy 当前仅支持 HTTP/SSE MCP，在 Cindy 中直接使用 `clouddive` CLI + 全局 Skill）操控支持 CNB 与 GitHub Codespaces 双后端（`--backend cnb|github`）的开源按需云桌面 CloudDive：支持秒级预检 Fast-path（`command -v clouddive && clouddive doctor --json`）、新手 3 步交互向导 `clouddive init`、语音副驾 3 步配置向导 `clouddive live setup` 与含非阻塞 `voice` 项的只读体检 `clouddive doctor [--json]`、按需唤醒与加密持久化 Linux 桌面（openbox + tint2 + xfce4-terminal + pcmanfm + mousepad + fcitx5 中文输入法 + 有头 Chrome + 声明式软件持久化 `clouddive install`）、多服务/多 Bot 二级命名空间隔离与私有仓自动创建（`--project <app>` / `CLOUDDIVE_PROJECT` + `--profile <name>` / `CLOUDDIVE_PROFILE` + `clouddive project list` + `clouddive [--project <app>] profile mode shared|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`）、防转包直执与一步到位开机、本机并发零冲突（`live` 端口自动避让 `18868..18920` + 唯一默认截图路径）、一步极速登录交接（`clouddive handoff` / `clouddive_handoff`）、20fps H.264/4:4:4 清晰静止帧流、Skydive SVG 桌面标注（`overlay`）、零摩擦接管与毫秒唤醒（`control wait`）、Orca 内嵌分屏 / 独立小窗直出（`viewer --orca-tab` / `--window`），以及电脑/手机 Viewer 内置 🎙️ 多厂商实时语音副驾驶（Qwen-Omni / GLM-Realtime / Gemini 4 Live / OpenAI Realtime / Custom）与自动继承配置的本机 `clouddive live`。
 ---
 
 # CloudDive — 支持 CNB + GitHub Codespaces 双后端的开源云端 Skydive 与持久化 Linux 桌面
 
 CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 **CNB（`cnb.cool`，`--backend cnb`，默认）** 与 **GitHub Codespaces（`--backend github`）** 两大按需云端后端，从你自己的**私有仓库 Release**（`state-store`）自动解密恢复 Chrome 登录态（Allowlist Manifest）、用户工具链（`/workspace/.clouddive/local`）、桌面软件配置（`/workspace/.clouddive/config`）、声明式软件包（`/workspace/.clouddive/packages.txt`）与 `/workspace` 文件，并通过单端口鉴权网关（`:18866`）提供 20fps WebCodecs H.264 + 4:4:4 高清静止补帧、Skydive 屏幕标注、内置 🎙️ 多厂商实时语音+视觉副驾驶（电脑与 iPhone 同一链接直开）、零摩擦接管以及闲置 30 分钟自动加密存档销毁能力。
 
-原生兼容 **Orca、Cindy、Claude Code、Codex、Cursor、WorkBuddy、T3 Code、OpenClaw**（支持 `clouddive` CLI；在支持 stdio MCP 的客户端也支持 `clouddive mcp` 17 个标准 JSON-RPC 2.0 stdio MCP 工具）。
+原生兼容 **Orca、Cindy、Claude Code、Codex、Cursor、WorkBuddy、T3 Code、OpenClaw**（支持 `clouddive` CLI；在支持 stdio MCP 的客户端也支持 `clouddive mcp` 18 个标准 JSON-RPC 2.0 stdio MCP 工具）。
 
 ## 极速接入、防转包与一步开机硬性规范（必读）
 
@@ -122,8 +122,14 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      clouddive viewer
      ```
 
-3. **操作浏览器、完整 Linux 桌面 GUI、实时标注与持久化软件**：
-   - **浏览器（Playwright/CDP，页内内存引用表零 DOM 污染，网页任务优先）**：
+3. **极速联网搜索、操作浏览器、完整 Linux 桌面 GUI、实时标注与持久化软件**：
+   - **极速免浏览器联网搜索（查资料 / 安装命令 / 文档 / 报错优先）**：
+     ```bash
+     clouddive search "lark-cli install" --limit 6
+     clouddive search "Python 3.14 release notes" --json
+     ```
+     - 网关 `POST /web-search` 按 `SEARXNG_URL` → `TAVILY_API_KEY` → 零配置国内直连 Bing（`cn.bing.com`）→ `www.bing.com` 自动降级，自动还原 Bing `ck/a` 目标 URL 并过滤广告；全渠道（CLI `clouddive search`、MCP `clouddive_web_search`、实时语音 `web_search`、REST）一致可用。
+   - **浏览器（Playwright/CDP，页内内存引用表零 DOM 污染，网页交互任务优先）**：
      ```bash
      # 建议省略 --out（自动写入带 <project>-<bot>-browser-<ts>-<rand> 唯一前缀的临时文件并在 result.localScreenshot 返回），
      # 或显式指定唯一前缀路径，避免多 Bot 并发互相覆盖：
@@ -136,6 +142,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      clouddive browser switch_tab 0
      clouddive browser eval "document.title"
      ```
+     - **全渠道默认附带页面摘要与可交互 `ref`**：`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload` 默认自动带回精简正文摘录 `excerpt`（约 1200 字）和视口优先的前 ~30 个核心可交互 `elements`（含已刷新 `window.__cdRefMap` 的有效 `ref`，可直接紧接 `click --ref` / `fill --ref`，免去每次操作后再多跑一轮 `snapshot`）；若脚本只需极简输出，可传 CLI `--no-context`、MCP `include_context: false` 或 REST `include_context: false` 按需关闭。
      - 导航/交互类操作会自动在实时画面渲染脱敏 Skydive 提示条（`open` 仅展示 `origin + pathname`，`fill`/`type` 不回显输入明文）与尽力而为的 AI 虚拟光标/目标高亮框（`snapshot`/`read`/`screenshot`/`tabs`/`url`/`title`/`eval` 等纯只读动作默认静默，除非显式传 `--intent`）；支持可选 `--intent "<步骤说明>"`（MCP `clouddive_browser` 同名参数 `intent`）与单次静默 `--quiet`（MCP `quiet: true` / API `quiet` 或 `no_overlay`，跳过当次自动标注；容器级默认静默可设 `CLOUDDIVE_AUTO_OVERLAY=0`，Viewer 端支持 `?overlay=0` 与抽屉开关，且始终保留 `handoff` 警告条）。
    - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` 默认 `1280×800`，支持 `--resolution` 配置）**：
      ```bash
@@ -217,11 +224,11 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
    ```
    - **交互任务默认保持在线**：交互浏览或桌面协作结束后不要擅自立刻关机，留给用户继续查看或追问（容器会在闲置 30 分钟后自动加密存档并关机销毁；语音活跃期间会自动刷新活跃度防误关）。仅在用户明确要求关机或纯无头批处理任务结束时调用 `clouddive down`。
 
-## MCP 工具列表（17 个，仅限支持 stdio MCP 的客户端）
+## MCP 工具列表（18 个，仅限支持 stdio MCP 的客户端）
 
 通过 `clouddive mcp`（或按服务与 Bot 唯一标识配置 `clouddive mcp --project <服务名> --profile <bot名>` / `CLOUDDIVE_PROJECT=<服务名>` + `CLOUDDIVE_PROFILE=<bot名>`，项目与全局模式切换零重启热生效）接入 Orca / Claude Code / Codex / Cursor 等支持 stdio MCP 的客户端时可直接调用（**Cindy 仅支持 HTTP/SSE MCP，请直接使用 `clouddive` CLI**）：
 - 生命周期与终端：`clouddive_up`（支持可选 `cpus` / `resolution` / `machine` / `location`，仅在用户明确要求时传递）、`clouddive_status`、`clouddive_exec`、`clouddive_save`、`clouddive_down`、`clouddive_archives`
-- 浏览器、全桌面与标注：`clouddive_browser`（支持可选 `intent` 与 `quiet`）、`clouddive_desktop`（支持可选 `intent` 与 `quiet`）、`clouddive_overlay`
+- 联网搜索、浏览器、全桌面与标注：`clouddive_web_search`（免开浏览器极速查资料/安装命令）、`clouddive_browser`（默认自动带回 `excerpt` + 核心 `ref` `elements`，支持可选 `include_context`、`intent` 与 `quiet`）、`clouddive_desktop`（支持可选 `intent` 与 `quiet`）、`clouddive_overlay`
 - 持久化软件：`clouddive_install`、`clouddive_packages`
 - 文件传输：`clouddive_upload`、`clouddive_download`
 - 人机共驾：`clouddive_handoff`（首选一步登录交接）、`clouddive_viewer`、`clouddive_control`、`clouddive_wait_control`

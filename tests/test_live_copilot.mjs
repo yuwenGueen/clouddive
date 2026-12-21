@@ -56,11 +56,11 @@ assert.ok(setup.setup.inputAudioTranscription);
 assert.ok(setup.setup.outputAudioTranscription);
 
 const decls = setup.setup.tools[0].functionDeclarations;
-assert.deepEqual(decls.map((d) => d.name), ["browser", "desktop", "exec", "overlay", "control"]);
+assert.deepEqual(decls.map((d) => d.name), ["web_search", "browser", "desktop", "exec", "overlay", "control"]);
 for (const d of decls) {
   assert.equal(d.behavior, "NON_BLOCKING", `Tool ${d.name} must declare behavior=NON_BLOCKING for Gemini 4 Live`);
 }
-assert.equal(COPILOT_FUNCTION_DECLARATIONS.length, 5);
+assert.equal(COPILOT_FUNCTION_DECLARATIONS.length, 6);
 
 // 1b. Qwen 3.8 Realtime defaults & system instruction guidance
 assert.equal(PROVIDER_ADAPTERS.qwen.defaultModel, "qwen3.8-omni-flash-realtime");
@@ -70,15 +70,18 @@ const qwenConn = PROVIDER_ADAPTERS.qwen.buildConnection({ apiKey: "sk-test" });
 assert.ok(qwenConn.url.includes("model=qwen3.8-omni-flash-realtime"));
 const qwenSetup = PROVIDER_ADAPTERS.qwen.buildSetupMessages({});
 assert.equal(qwenSetup[0].session.voice, "Tina");
-assert.equal(qwenSetup[0].session.tools[0].name, "browser");
+assert.equal(qwenSetup[0].session.tools[0].name, "web_search");
+assert.equal(qwenSetup[0].session.tools[1].name, "browser");
 const zhInst = buildDefaultSystemInstruction("cmn-CN");
-assert.ok(zhInst.includes("browser") && zhInst.includes("xdg-open"));
+assert.ok(zhInst.includes("web_search") && zhInst.includes("browser") && zhInst.includes("xdg-open"));
+assert.ok(zhInst.includes("excerpt") && zhInst.includes("elements"));
 assert.ok(zhInst.includes("snapshot") && zhInst.includes("Control+k") && zhInst.includes("ok=false"));
 assert.doesNotMatch(zhInst, /douyin|抖音/i);
 assert.ok(zhInst.includes("cn.bing.com"));
 assert.ok(zhInst.includes("严禁嘴炮") && zhInst.includes("闲聊"));
 const enInst = buildDefaultSystemInstruction("en-US");
-assert.ok(enInst.includes("browser") && enInst.includes("xdg-open"));
+assert.ok(enInst.includes("web_search") && enInst.includes("browser") && enInst.includes("xdg-open"));
+assert.ok(enInst.includes("excerpt") && enInst.includes("elements"));
 assert.ok(enInst.includes("snapshot") && enInst.includes("Control+k") && enInst.includes("ok=false"));
 assert.doesNotMatch(enInst, /douyin|抖音/i);
 assert.ok(enInst.includes("cn.bing.com"));
@@ -212,6 +215,25 @@ assert.deepEqual(mapCopilotToolToGatewayRequest("browser", { action: "open", url
   path: "/browser",
   body: { args: { action: "open", url: "https://example.com" } },
 });
+assert.deepEqual(mapCopilotToolToGatewayRequest("web_search", { query: "lark-cli install", limit: 5 }), {
+  method: "POST",
+  path: "/web-search",
+  body: { query: "lark-cli install", limit: 5 },
+});
+// web_search alias normalization (q / keyword / text -> query) and limit clamping
+assert.deepEqual(normalizeCopilotToolCall("web_search", { q: "node 22", limit: 99 }), {
+  name: "web_search",
+  args: { query: "node 22", limit: 10 },
+});
+assert.deepEqual(normalizeCopilotToolCall("web_search", { keyword: "clouddive" }), {
+  name: "web_search",
+  args: { query: "clouddive" },
+});
+assert.deepEqual(normalizeCopilotToolCall("web_search", { text: "bing search" }), {
+  name: "web_search",
+  args: { query: "bing search" },
+});
+assert.throws(() => normalizeCopilotToolCall("web_search", {}), /Missing required 'query'/);
 assert.deepEqual(mapCopilotToolToGatewayRequest("exec", { command: "ls -la" }), {
   method: "POST",
   path: "/exec",

@@ -7816,6 +7816,28 @@ def _download_gateway_screenshot(cfg, active, remote_shot, *, out_path=None, kin
     return tmp_name
 
 
+def op_web_search(cfg, query, *, limit=6, quiet=False):
+    q = str(query or "").strip()
+    if not q:
+        raise CloudDiveError("web_search requires a non-empty query.")
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        raise CloudDiveError("--limit must be an integer between 1 and 10.")
+    if lim < 1:
+        raise CloudDiveError("--limit must be an integer between 1 and 10.")
+    lim = min(10, lim)
+    require_config(cfg)
+    active = resolve_active(cfg)
+    body = {"query": q, "limit": lim}
+    if quiet:
+        body["quiet"] = True
+    st, data = gateway_api(cfg, active, "POST", "/web-search", body, timeout=30)
+    if st != 200 or not isinstance(data, dict):
+        raise CloudDiveError(f"/web-search failed: HTTP {st} {data}")
+    return data
+
+
 def op_browser(cfg, payload, out_path=None):
     require_config(cfg)
     active = resolve_active(cfg)
@@ -8454,13 +8476,33 @@ MCP_TOOLS = [
         },
     },
     {
+        "name": "clouddive_web_search",
+        "description": (
+            "Fast zero-browser web search via the CloudDive gateway (priority: SEARXNG_URL -> "
+            "TAVILY_API_KEY -> China-direct Bing CN -> Bing Global). Returns structured top results "
+            "with titles, unwrapped real URLs, and snippets. Prefer this FIRST for docs, install commands, "
+            "CLI usage, error lookup, or factual queries before opening a browser."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query or keywords."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Max results (1..10, default 6)."},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "clouddive_browser",
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
             "Supports open, snapshot, read, click, type, press, scroll, eval, screenshot, tabs, "
             "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf. "
-            "Automatically shows a redacted Skydive callout and best-effort AI cursor overlay on "
-            "navigation/interaction actions (pass optional 'intent' for custom text)."
+            "Page actions (open/new_tab/click/fill/type/press/switch_tab/back/forward/reload) "
+            "automatically return a compact page text excerpt and viewport-prioritized interactive "
+            "element refs (pass include_context=false to omit). Automatically shows a redacted Skydive "
+            "callout and best-effort AI cursor overlay on navigation/interaction actions."
         ),
         "inputSchema": {
             "type": "object",
@@ -8502,6 +8544,7 @@ MCP_TOOLS = [
                 "full_page": {"type": "boolean", "description": "Capture full scrollable page when screenshotting."},
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
                 "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout and cursor for this action."},
+                "include_context": {"type": "boolean", "description": "Auto-return compact visible excerpt and interactive element refs after page actions (default true; pass false to omit)."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -8544,6 +8587,7 @@ MCP_TOOLS = [
                 "grid": {"type": "boolean", "description": "Draw a 100px coordinate grid onto the screenshot."},
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
                 "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout and cursor for this action."},
+                "include_context": {"type": "boolean", "description": "Auto-return compact visible excerpt and interactive element refs after page actions (default true; pass false to omit)."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -8809,6 +8853,12 @@ def dispatch_mcp_tool(cfg, name, arguments):
             command=args.get("command", ""),
             timeout=int(args.get("timeout_seconds", 120)),
             cwd=args.get("cwd", "/workspace"),
+        )
+    if name == "clouddive_web_search":
+        return op_web_search(
+            cfg,
+            query=args.get("query", ""),
+            limit=int(args.get("limit", 6)),
         )
     if name == "clouddive_browser":
         action = args.get("action")
@@ -9316,12 +9366,37 @@ def cmd_download(cfg, args):
         print(f"Downloaded {out['remotePath']} ({out['bytes']} bytes) -> {out['localPath']}")
 
 
+def cmd_search(cfg, args):
+    raw_query = args.query
+    query = " ".join(raw_query).strip() if isinstance(raw_query, list) else str(raw_query or "").strip()
+    out = op_web_search(cfg, query, limit=args.limit, quiet=getattr(args, "quiet", False))
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        if not out.get("ok"):
+            sys.exit(1)
+        return
+    if not out.get("ok"):
+        print(f"Search failed ({out.get('provider', 'unknown')}): {out.get('error', 'unknown error')}", file=sys.stderr)
+        sys.exit(1)
+    results = out.get("results") if isinstance(out.get("results"), list) else []
+    print(f"Search results (provider={out.get('provider', 'unknown')}, count={len(results)}) for: {out.get('query', query)}")
+    for idx, item in enumerate(results, start=1):
+        if not isinstance(item, dict):
+            continue
+        print(f"{idx}. {item.get('title', '(untitled)')}")
+        print(f"   {item.get('url', '')}")
+        if item.get("snippet"):
+            print(f"   {item['snippet']}")
+
+
 def cmd_browser(cfg, args):
     action = args.action
     if action == "json":
         payload = json.loads(args.payload)
         if getattr(args, "quiet", False) and isinstance(payload, dict):
             payload["quiet"] = True
+        if getattr(args, "no_context", False) and isinstance(payload, dict):
+            payload["include_context"] = False
     else:
         payload = {"action": action}
         if action in ("open", "goto"):
@@ -9430,6 +9505,8 @@ def cmd_browser(cfg, args):
             payload["intent"] = args.intent
         if getattr(args, "quiet", False):
             payload["quiet"] = True
+        if getattr(args, "no_context", False):
+            payload["include_context"] = False
 
     data = op_browser(cfg, payload, out_path=args.out)
     res_obj = data.get("result", data)
@@ -10547,6 +10624,14 @@ def build_parser():
     p_dlf.add_argument("--json", action="store_true")
     p_dlf.set_defaults(func=cmd_download)
 
+    p_srch = sub.add_parser("search", help="Fast zero-browser web search via gateway POST /web-search (SearXNG -> Tavily -> China-direct Bing)")
+    add_profile_args(p_srch)
+    p_srch.add_argument("query", nargs="+", help="Search query keywords")
+    p_srch.add_argument("--limit", type=int, default=6, help="Maximum results to return (1..10; default: 6)")
+    p_srch.add_argument("--quiet", action="store_true", help="Skip automatic Skydive overlay callout")
+    p_srch.add_argument("--json", action="store_true", help="Output raw JSON")
+    p_srch.set_defaults(func=cmd_search)
+
     p_br = sub.add_parser("browser", help="Drive remote Chrome browser via Playwright/CDP")
     add_profile_args(p_br)
     p_br.add_argument(
@@ -10577,6 +10662,7 @@ def build_parser():
     p_br.add_argument("--full-page", action="store_true")
     p_br.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
     p_br.add_argument("--quiet", action="store_true", help="Skip automatic Skydive overlay callout/cursor for this action")
+    p_br.add_argument("--no-context", dest="no_context", action="store_true", help="Omit automatic compact page excerpt and interactive element refs on page actions")
     p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
     p_br.add_argument("--json", action="store_true", help="Output JSON (browser commands always emit JSON)")
     p_br.set_defaults(func=cmd_browser)

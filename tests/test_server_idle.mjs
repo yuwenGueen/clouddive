@@ -157,6 +157,11 @@ try {
   }
   assert.equal((await fetch(debugUrl)).status, 401);
   assert.equal((await fetch(debugUrl, { method: "POST", body: '{"action":"on"}' })).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${gwPort}/web-search`, { method: "POST", body: '{"query":"hi"}' })).status, 401);
+  assert.equal(
+    (await fetch(`http://127.0.0.1:${gwPort}/web-search`, { method: "POST", headers: authHeaders, body: "{}" })).status,
+    400,
+  );
   assert.equal((await fetch(debugUrl + "?action=clear", { headers: authHeaders })).status, 400);
   for (const action of ["on", "off"]) {
     const res = await fetch(debugUrl, { method: "POST", headers: authHeaders, body: JSON.stringify({ action }) });

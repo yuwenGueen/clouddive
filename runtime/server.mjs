@@ -34,9 +34,11 @@ import {
   toPublicDesktopEnvMeta,
 } from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
+import { redactText } from "./live-debug.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
 import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
+import { webSearch } from "./web-search.mjs";
 import {
   PRESET_RESOLUTIONS,
   applyXrandrResolution,
@@ -816,6 +818,18 @@ function emitAutoActionOverlay(source, args, { quiet = false } = {}) {
   }
 }
 
+function emitWebSearchOverlay(query, { quiet = false } = {}) {
+  if (!autoOverlayEnabled || quiet || hasActiveWarningCallout()) return;
+  const safeQuery = redactText(String(query || "").trim()).replace(/\s+/g, " ").trim().slice(0, 60);
+  if (!safeQuery) return;
+  try {
+    applyOverlayMutation(
+      { type: "callout", text: `正在联网搜索：${safeQuery}`, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS },
+      { auto: true },
+    );
+  } catch {}
+}
+
 function emitBrowserResultOverlay(args, hint, { quiet = false } = {}) {
   if (!autoOverlayEnabled || quiet || !args || typeof args !== "object" || !hint || typeof hint !== "object") return;
   const hx = typeof hint.x === "boolean" ? NaN : Number(hint.x);
@@ -1475,6 +1489,12 @@ async function executeLiveTool(name, rawArgs) {
     const items = applyOverlayMutation(spec.body);
     return { ok: true, count: items.length, items };
   }
+  if (spec.path === "/web-search") {
+    const query = String(spec.body?.query || "").trim();
+    if (!query) return { ok: false, httpStatus: 400, error: "Pass a search query." };
+    emitWebSearchOverlay(query);
+    return webSearch({ query, limit: spec.body?.limit, env: process.env });
+  }
   if (spec.path === "/exec") {
     const cmd = String(spec.body?.command || "").trim();
     if (!cmd) return { ok: false, httpStatus: 400, error: "Pass a command." };
@@ -2108,6 +2128,21 @@ async function handle(req, res) {
 
   if (req.method === "POST" && url.pathname === "/resolution") {
     return handleResolutionSwitchRequest(req, res);
+  }
+
+  if (req.method === "POST" && url.pathname === "/web-search") {
+    let body;
+    try {
+      body = await readJson(req, 8192);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    const query = String(body?.query || body?.q || "").trim();
+    if (!query) return json(res, 400, { ok: false, error: "Missing required 'query'." });
+    controlHub.touchActivity();
+    emitWebSearchOverlay(query, { quiet: isQuietFlagSet(body) });
+    const result = await webSearch({ query, limit: body?.limit, env: process.env });
+    return json(res, 200, result, { "cache-control": "no-store" });
   }
 
   if (url.pathname === "/live/debug") {

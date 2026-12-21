@@ -83,6 +83,8 @@ assert.equal(parseLiveDebugEnabled(undefined, false), false);
     { name: "exec", action: "command", stale: false, retried: false },
   );
   a.tool({ name: "exec", args: { command: "API_KEY=hidden-key npm test" } });
+  a.tool({ name: "web_search", args: { query: "lark-cli install", limit: 6 } });
+  a.tool({ name: "web_search", args: { query: "password=hidden-pwd known-private-key", limit: 4 } });
   a.error("Authorization: Bearer hidden-auth");
   a.message("export");
 
@@ -103,6 +105,9 @@ assert.equal(parseLiveDebugEnabled(undefined, false), false);
   assert.equal(execCalls[0].args.cmdSummary, "npm install -g larkcli");
   assert.equal(execCalls[1].args.cmdSummary, "[已隐藏]");
   assert.equal(execCalls[2].args.cmdSummary, "[已隐藏]");
+  const searchCalls = exported.rows.filter(r => r.event === "tool_call" && r.name === "web_search");
+  assert.deepEqual(searchCalls[0].args, { query: "lark-cli install", limit: 6 });
+  assert.deepEqual(searchCalls[1].args, { query: "[已隐藏]", limit: 4 });
   const execResults = exported.rows.filter(r => r.event === "tool_result" && r.name === "exec");
   assert.equal(execResults[0].exitCode, 1);
   assert.equal(execResults[0].errorSummary, "npm error 404 Not Found - GET [URL]");

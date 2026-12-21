@@ -224,6 +224,7 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/live-tasks.mjs \
     && node --check /opt/clouddive/runtime/live-audio.mjs \
     && node --check /opt/clouddive/runtime/live-engine.mjs \
+    && node --check /opt/clouddive/runtime/web-search.mjs \
     && python3 -B -m py_compile \
          /opt/clouddive/runtime/state.py \
          /opt/clouddive/runtime/packages.py \

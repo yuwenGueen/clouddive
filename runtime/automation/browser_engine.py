@@ -176,6 +176,21 @@ SNAPSHOT_COLLECTOR_JS = r"""
 DESKTOP_WIDTH = 1280
 DESKTOP_HEIGHT = 800
 OVERLAY_PROBE_TIMEOUT_S = 0.6
+CONTEXT_COLLECT_TIMEOUT_S = 1.5
+CONTEXT_MAX_EXCERPT_CHARS = 1200
+CONTEXT_MAX_ELEMENTS = 30
+CONTEXT_ELIGIBLE_ACTIONS = frozenset({
+    "open",
+    "new_tab",
+    "click",
+    "fill",
+    "type",
+    "press",
+    "switch_tab",
+    "back",
+    "forward",
+    "reload",
+})
 RESIZE_CDP_STEP_TIMEOUT_S = 0.45
 RESIZE_CDP_TOTAL_TIMEOUT_S = 0.9
 RESIZE_X11_STEP_TIMEOUT_S = 0.5
@@ -1016,6 +1031,40 @@ class BrowserEngine:
             tab_details.append({"index": idx, "active": is_active, "url": url, "title": title})
         return tab_strings, tab_details, active_idx
 
+    async def _collect_compact_context(self, page: Any) -> dict[str, Any] | None:
+        """Collect bounded visible excerpt + viewport-prioritized compact interactive refs.
+
+        Reuses SNAPSHOT_COLLECTOR_JS so window.__cdRefMap stays synchronized for immediate
+        follow-up click/fill/type by ref. Never raises on timeout or transient navigation.
+        """
+        try:
+            collected = await asyncio.wait_for(
+                page.evaluate(SNAPSHOT_COLLECTOR_JS, 120),
+                timeout=CONTEXT_COLLECT_TIMEOUT_S,
+            )
+        except Exception:
+            return None
+        if not isinstance(collected, dict):
+            return None
+
+        raw_elems = collected.get("elements")
+        compact_elems: list[dict[str, Any]] = []
+        if isinstance(raw_elems, list):
+            in_vp = [e for e in raw_elems if isinstance(e, dict) and e.get("inViewport") is True]
+            out_vp = [e for e in raw_elems if isinstance(e, dict) and e.get("inViewport") is not True]
+            for item in (in_vp + out_vp)[:CONTEXT_MAX_ELEMENTS]:
+                entry: dict[str, Any] = {}
+                for k in ("ref", "tag", "type", "name", "value", "href"):
+                    v = item.get(k)
+                    if v is not None and v != "":
+                        entry[k] = v
+                if "ref" in entry:
+                    compact_elems.append(entry)
+
+        raw_excerpt = str(collected.get("excerpt") or "").strip()
+        excerpt = raw_excerpt[:CONTEXT_MAX_EXCERPT_CHARS]
+        return {"excerpt": excerpt, "elements": compact_elems}
+
     async def _page_meta(self, page: Any) -> dict[str, Any]:
         url = page.url or ""
         try:
@@ -1551,6 +1600,20 @@ class BrowserEngine:
 
         else:
             raise ValueError(f"Unknown browser action '{action}'.")
+
+        raw_include_context = args.get("include_context")
+        if raw_include_context is None:
+            want_context = True
+        elif isinstance(raw_include_context, str):
+            want_context = raw_include_context.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            want_context = bool(raw_include_context)
+
+        if action in CONTEXT_ELIGIBLE_ACTIONS and want_context:
+            ctx = await self._collect_compact_context(page)
+            if isinstance(ctx, dict):
+                out["excerpt"] = ctx["excerpt"]
+                out["elements"] = ctx["elements"]
 
         if args.get("screenshot") is True and action != "screenshot":
             out["screenshot"] = await self._capture_screenshot(page, full_page=bool(args.get("full_page")))
