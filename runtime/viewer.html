@@ -398,7 +398,7 @@
   #voiceDebug label { display: flex; align-items: center; gap: 4px; cursor: pointer; margin-right: auto; }
   #voiceDebug input { width: auto; margin: 0; accent-color: #10b981; }
   #voiceDebug button { cursor: pointer; padding: 3px 7px; font-size: inherit; color: inherit; border: 1px solid #475569; background: #1e293b; border-radius: 6px; }
-  #voiceDebugNote:not(:empty) { flex-basis: 100%; color: #fcd34d; }
+  #voiceDebugNote:not(:empty) { flex-basis: 100%; font-size: 11px; line-height: 1.4; color: #94a3b8; }
   #micHint:empty, #voiceTask:empty { display: none; }
 
   /* Collapsible right-side frosted glass Web Tool Drawer (default closed) */
@@ -734,7 +734,7 @@
     <button id="micSettings" class="secondary" type="button" hidden>复制设置地址</button>
     <div id="voiceTask" role="status"></div>
     <div id="voiceDebug">
-      <label title="最多记录 30 分钟的转写、回复和操作摘要"><input type="checkbox" id="debugToggle" disabled>调试日志</label>
+      <label title="仅保存在内存中最多 30 分钟（自动脱敏、不落盘），取消勾选即可关闭"><input type="checkbox" id="debugToggle" disabled>调试日志</label>
       <button type="button" id="debugExport" disabled>导出本次</button>
       <button type="button" id="debugClear" disabled>清空本次</button>
       <span id="voiceDebugNote" role="status"></span>

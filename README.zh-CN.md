@@ -480,9 +480,23 @@ clouddive doctor --json
 
 #### 语音会话调试
 
-连接语音后可勾选「调试日志」，断开前可导出或清空本次记录。本机和云端均默认关闭。记录包括可用的转写、文字指令、模型回复（`blocked` 表示被网关拦截）、工具调用摘要、耗时和失败类别。工具成功仅表示执行器返回成功。调试记录不含原始音视频、工具输入值或完整网页。自动脱敏有局限，请避免口述敏感信息，分享导出文件前请检查内容。
+实时语音内存脱敏调试记录现已**默认开启**（如需默认关闭，可在容器或本机设置环境变量 `CLOUDDIVE_LIVE_DEBUG=0` / `false` / `no` / `off`）。建立语音连接后，Viewer 与本机面板中的「调试日志」会自动同步为勾选态；你可随时取消勾选停止当前会话记录，或在断开前点击「导出本次」「清空本次」。记录包含可用的转写、文字指令、模型回复（`blocked` 表示被网关拦截）、工具调用摘要、耗时与失败类别；全程严格仅驻留进程内存——绝不输出到 stdout、绝不落盘到 `/workspace`、绝不进入加密存档——不含原始音视频、工具输入值或完整网页，并经 `redactText` / `safeArgs` 自动脱敏。分享导出文件前请复核内容。
 
-云端可用 `clouddive logs --voice on` 开启当前唯一会话或等待下一次连接，从开启时算起最多 30 分钟。用 `clouddive logs --voice show` 读取最近 100 条，可加 `--session ID` 或 `--limit 600`。用 `--voice status` 查看状态，`--voice off` 停止记录，`--voice clear` 清空整个网关的调试记录。记录只在进程内存中保留 1 小时，所有会话合计最多 600 条，重启即清空。
+在云端网关上可通过 `clouddive live debug` 查看或控制实时语音调试日志（需网关 Bearer 鉴权；原 `clouddive logs --voice ...` 继续兼容保留）：
+
+```bash
+# 打印最近 100 条脱敏文本时间线（默认动作 show）
+clouddive [--project <服务>] [--profile <bot>] live debug
+clouddive live debug show --limit 200 --session <ID> --json
+
+# 查询状态、开启/预约记录、关闭当前在线会话记录、清空内存缓存
+clouddive live debug status [--json]
+clouddive live debug on
+clouddive live debug off
+clouddive live debug clear
+```
+
+单次会话最长记录 30 分钟，进程内存中最多保留 60 分钟且跨会话上限 600 条，服务重启即清空。
 
 ### 模式二：本机 `clouddive live`（Key 严格留在本机 `127.0.0.1`）
 
@@ -522,6 +536,7 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_DESKTOP_USER` | `clouddive` | 开启降权后的目标非 root Linux 用户名（镜像已预建 uid `1000` `clouddive`、`/home/clouddive`、`/bin/bash`），严格正则校验。 |
 | `CLOUDDIVE_ALLOW_SUDO` | `0` | 为 `0` 且开启降权时，降权执行附带 `setpriv --no-new-privs` 锁死 setuid 提权，并清理该用户的 sudoers 授权。 |
 | `CLOUDDIVE_AUDIO` | `1` | 幂等启动 headless PulseAudio 与虚拟声卡 `clouddive_sink`（导出无敏 `PULSE_SERVER` / `PULSE_SINK`），支持按需通过 `WSS /viewer/audio` 回传声音（零观看者不启动 `ffmpeg`，0% 额外 CPU）；设为 `0`/`false`/`off` 可关闭。 |
+| `CLOUDDIVE_LIVE_DEBUG` | `1` | 默认为每个新实时语音会话开启纯内存脱敏调试记录（上限 600 条、单次 30 分钟 / 保留 60 分钟，绝不写 stdout、不落盘 `/workspace`、不进加密存档）；设为 `0`/`false`/`no`/`off` 可关闭默认记录。 |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | `POST /viewer/files/upload` 单文件大小上限（默认 100 MiB，可配）。 |
 
 ### 外部 CNB / Docker 仓库 1 行嵌入启动示例（临时模式）
@@ -556,6 +571,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | 查看实时画面（含内置 🎙️ 语音与工具抽屉） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc`、`?overlay=0` 静默开关、HUD 可折叠 **工具** 抽屉（文件 / 终端 / 设置）与 `--embed` 纯画布模式 |
 | 语音副驾配置向导 | `clouddive live setup`（3 步向导）<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | 无损写入本机 `config.env` 与 `0600` `secrets.env`，输出 CNB 占位符 YAML 与精确链接，或经 `gh` stdin 安全同步 GitHub Codespaces Secrets（绝不回显明文） |
 | 本机独立语音副驾驶 | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | 自动加载 `config.env`/`secrets.env` 语音配置与 Key（shell 环境变量优先），API Key 仅留本机 `127.0.0.1`，端口占用自动避让 `18868..18920` |
+| 实时语音调试日志 | `clouddive live debug [show\|status\|on\|off\|clear] [--limit N] [--session ID] [--json]` | 查看或控制纯内存脱敏实时语音调试记录（默认开启，设 `CLOUDDIVE_LIVE_DEBUG=0` 可默认关闭；默认输出简洁时间线，`--json` 原样输出接口 JSON） |
 | 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
 | 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--quiet]` | 通过 Playwright/CDP 驱动云端有头 Chrome，导航/交互操作自动展示脱敏 Skydive 提示与 AI 光标（支持可选 `--intent` 与 `--quiet` / MCP `quiet`）；省略 `--out` 自动下载到带唯一身份前缀的临时文件 |
 | 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认" [--quiet]`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹（支持 `--quiet` / MCP `quiet`）；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |

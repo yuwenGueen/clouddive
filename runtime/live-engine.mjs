@@ -3,7 +3,7 @@
 // Mounted inside BOTH the container :18866 gateway (WSS /viewer/live)
 // AND the optional local copilot server (live/copilot-server.mjs, WS /ws/live).
 
-import { createLiveDebug } from "./live-debug.mjs";
+import { createLiveDebug, parseLiveDebugEnabled } from "./live-debug.mjs";
 import { createLiveTasks } from "./live-tasks.mjs";
 import { createHash } from "node:crypto";
 import { encodeWsFrame, decodeWsFrames } from "./stream.mjs";
@@ -52,6 +52,7 @@ export function createLiveEngine({
 } = {}) {
   const activeSessions = new Set();
   const debug = createLiveDebug({
+    defaultEnabled: parseLiveDebugEnabled(env?.CLOUDDIVE_LIVE_DEBUG, true),
     secrets: Object.entries(env)
       .filter(([key, value]) => value && isSecretEnvKey(key) && /key|token|secret|password|credential|cookie/i.test(key))
       .map(([, value]) => value),

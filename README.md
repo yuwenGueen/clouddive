@@ -482,9 +482,23 @@ clouddive doctor --json
 
 #### Voice diagnostics
 
-Enable **调试日志** in either voice panel and export or clear the current session before disconnecting. Capture is off by default. Events include available transcripts, text commands, model replies (`blocked` indicates gateway suppression), tool summaries, timing and failure categories. A successful receipt means the executor reported success. Diagnostics omit raw media, typed tool values and page bodies. Redaction is best effort. Avoid speaking secrets and review exports before sharing.
+In-memory redacted voice diagnostics are **enabled by default** on every new realtime voice session (set `CLOUDDIVE_LIVE_DEBUG=0` / `false` / `no` / `off` to default to off). When a session connects, **调试日志** in either voice panel syncs automatically to checked; you can uncheck it anytime to stop recording the current session, or click **导出本次** / **清空本次** before disconnecting. Events include available transcripts, text commands, model replies (`blocked` indicates gateway suppression), tool summaries, timing, and failure categories. Diagnostics are strictly volatile in process memory — never written to stdout, `/workspace`, or encrypted state archives — and omit raw media, typed tool values, and page bodies, with best-effort redaction (`redactText` / `safeArgs`). Review exports before sharing.
 
-On the cloud gateway, `clouddive logs --voice on` enables the sole current session or arms the next connection for up to 30 minutes from activation. Run `clouddive logs --voice show` for the latest 100 events, optionally with `--session ID` or `--limit 600`. Use `--voice status` to check, `--voice off` to stop, or `--voice clear` to erase all sessions on the gateway. Events stay in process memory for one hour, capped at 600 across sessions. Restarting clears them.
+On the cloud gateway, inspect or control diagnostics via `clouddive live debug` (requires Bearer auth; `clouddive logs --voice ...` remains supported as a compatible alias):
+
+```bash
+# Print a concise redacted timeline of the latest 100 events (default action: show)
+clouddive [--project <app>] [--profile <bot>] live debug
+clouddive live debug show --limit 200 --session <ID> --json
+
+# Check status, arm/enable, stop active session recording, or clear in-memory buffer
+clouddive live debug status [--json]
+clouddive live debug on
+clouddive live debug off
+clouddive live debug clear
+```
+
+Each session records for up to 30 minutes from activation; events stay in process memory for 60 minutes, capped at 600 across sessions, and are cleared on restart.
 
 ### Mode 2: Local `clouddive live` (Keys Stay Strictly on `127.0.0.1`)
 
@@ -524,6 +538,7 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 | `CLOUDDIVE_DESKTOP_USER` | `clouddive` | Target non-root Linux username (baked uid `1000`, `/home/clouddive`, `/bin/bash`) used when `CLOUDDIVE_DROP_PRIVILEGES=1`. Validated against strict POSIX username regex. |
 | `CLOUDDIVE_ALLOW_SUDO` | `0` | When `0` and `CLOUDDIVE_DROP_PRIVILEGES=1`, attaches `setpriv --no-new-privs` to block setuid escalation and strips sudoers access for the desktop user. |
 | `CLOUDDIVE_AUDIO` | `1` | Starts headless PulseAudio with virtual output sink `clouddive_sink` (`PULSE_SERVER` / `PULSE_SINK`) for on-demand remote desktop audio over `WSS /viewer/audio`. Zero `ffmpeg` capture runs while no client listens; set `0`/`false`/`off` to disable. |
+| `CLOUDDIVE_LIVE_DEBUG` | `1` | Enables volatile, redacted in-memory realtime voice diagnostics by default for every new voice session (600-event ring buffer, 30m per session / 60m retention, never written to stdout, `/workspace`, or archives). Set `0`/`false`/`no`/`off` to default to off. |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | Maximum single-file upload size (default 100 MiB) for `POST /viewer/files/upload`. |
 
 ### 1-Line Ephemeral / Embedded Launch (External CNB or Docker Repos)
@@ -558,6 +573,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | Live Stream (+ Built-in 🎙️ Voice & Tool Drawer) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc`, `?overlay=0` quiet viewer toggle, collapsible HUD **工具** drawer (Files / Terminal / Settings), and `--embed` chromeless canvas mode |
 | Voice Copilot Setup Wizard | `clouddive live setup` (3-step TTY wizard)<br>`clouddive live setup --provider qwen\|glm\|gemini\|openai\|custom --target local\|cloud\|both [--api-key-stdin] [--sync-github] [--json]` | Losslessly saves `config.env` + `0600` `secrets.env`, outputs placeholder CNB YAML & exact secrets URL, or syncs GitHub Codespaces Secrets via `gh` stdin (zero key echo) |
 | Local Voice Copilot | `clouddive live --window`<br>`clouddive live --provider auto\|qwen\|glm\|gemini\|openai\|custom --window` | Auto-loads saved voice config/keys from `config.env`/`secrets.env` (shell env wins), keeps API keys strictly on `127.0.0.1`, auto-falls back ports `18867..18920` |
+| Voice Debug Timeline | `clouddive live debug [show\|status\|on\|off\|clear] [--limit N] [--session ID] [--json]` | Inspects or controls volatile redacted in-memory realtime voice diagnostics (enabled by default; disable default with `CLOUDDIVE_LIVE_DEBUG=0`; prints concise timeline or raw JSON) |
 | One-Shot Login Handoff | `clouddive handoff --url <url> --message "<hint>" --open orca-tab --json` | Single call to boot, open URL, show callout, reuse viewer, hand over control, wait, and clear overlays on return |
 | Browser Automation | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--quiet]` | Drives headed Chrome inside the cloud desktop via Playwright/CDP with automatic redacted Skydive callouts and best-effort cursor overlays (supports `--intent` and `--quiet` / MCP `quiet`); omitting `--out` saves to a unique per-identity temp path |
 | Full-Desktop GUI Control | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "Click Confirm" [--quiet]`<br>`clouddive desktop windows` / `launch "<cmd>"` | Operates any X11 window with live AI cursor ripples (supports `--quiet` / MCP `quiet`); immediate `409` abort when a human takes over; omitting `--out` saves to a unique temp path |

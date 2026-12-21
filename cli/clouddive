@@ -195,6 +195,7 @@ LIVE_CONFIG_ENV_KEYS = (
     "CLOUDDIVE_LIVE_MODEL",
     "CLOUDDIVE_LIVE_LANG",
     "CLOUDDIVE_LIVE_WS_URL",
+    "CLOUDDIVE_LIVE_DEBUG",
     "CLOUDDIVE_LIVE_QWEN_MODEL",
     "CLOUDDIVE_LIVE_GLM_MODEL",
     "CLOUDDIVE_LIVE_GEMINI_MODEL",
@@ -204,6 +205,7 @@ LIVE_CONFIG_ENV_KEYS = (
     "GEMINI_REALTIME_URL",
     "OPENAI_REALTIME_URL",
 )
+VALID_LIVE_DEBUG_ACTIONS = ("show", "status", "on", "off", "clear")
 LIVE_SECRET_ENV_KEYS = (
     "DASHSCOPE_API_KEY",
     "ZHIPU_API_KEY",
@@ -9689,6 +9691,200 @@ def cmd_live_setup(cfg, args):
             print(f"  {idx}. {step}")
 
 
+def op_live_debug(cfg, action="show", *, session="", limit=100):
+    act = str(action or "show").strip().lower()
+    if act not in VALID_LIVE_DEBUG_ACTIONS:
+        raise CloudDiveError(
+            f"Invalid live debug action '{act}'. Supported actions: {', '.join(VALID_LIVE_DEBUG_ACTIONS)}."
+        )
+    sess = str(session or "").strip()
+    if sess and act != "show":
+        raise CloudDiveError("--session may only be used with `live debug show`.")
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        raise CloudDiveError("--limit must be a positive integer (1..600).")
+    if lim < 1:
+        raise CloudDiveError("--limit must be a positive integer (1..600).")
+    lim = min(600, lim)
+
+    require_config(cfg)
+    active = resolve_active(cfg)
+    path = "/live/debug"
+    if act in ("show", "status"):
+        params = {"action": act}
+        if act == "show":
+            if sess:
+                params["session"] = sess
+            params["limit"] = lim
+        st, data = gateway_api(cfg, active, "GET", path + "?" + urllib.parse.urlencode(params))
+    else:
+        st, data = gateway_api(cfg, active, "POST", path, {"action": act})
+
+    if st != 200 or not isinstance(data, dict) or not data.get("ok"):
+        if st == 409:
+            msg = (data.get("error") if isinstance(data, dict) else None) or (
+                "Multiple voice sessions. Enable logging in the intended viewer."
+            )
+            raise CloudDiveError(msg)
+        raise CloudDiveError(f"Voice diagnostics unavailable (HTTP {st}). Check the running gateway version.")
+    return data
+
+
+def _format_live_debug_ts(ts_ms, *, with_ms=True):
+    if not isinstance(ts_ms, (int, float)) or ts_ms <= 0:
+        return "--:--:--.---" if with_ms else "--:--:--"
+    try:
+        dt = datetime.datetime.fromtimestamp(ts_ms / 1000.0)
+    except (OverflowError, OSError, ValueError):
+        return "--:--:--.---" if with_ms else "--:--:--"
+    return dt.strftime("%H:%M:%S.%f")[:-3] if with_ms else dt.strftime("%H:%M:%S")
+
+
+def _format_live_debug_value(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    text = " ".join(str(val).splitlines()).strip()
+    if not text or any(ch.isspace() for ch in text):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+def _format_live_debug_row_detail(row):
+    ev = str(row.get("event") or "")
+    if ev in ("user", "model"):
+        parts = []
+        if row.get("blocked"):
+            parts.append("[blocked]")
+        text = " ".join(str(row.get("text") or "").splitlines()).strip()
+        if text:
+            parts.append(text)
+        return " ".join(parts)
+    if ev == "tool_call":
+        parts = []
+        if row.get("call") is not None:
+            parts.append(f"#{row['call']}")
+        name = str(row.get("name") or "unknown")
+        act = str(row.get("action") or "unknown")
+        parts.append(f"{name}.{act}")
+        args = row.get("args")
+        if isinstance(args, dict):
+            for k, v in args.items():
+                parts.append(f"{k}={_format_live_debug_value(v)}")
+        return " ".join(parts)
+    if ev == "tool_result":
+        parts = []
+        if row.get("call") is not None:
+            parts.append(f"#{row['call']}")
+        name = str(row.get("name") or "unknown")
+        act = str(row.get("action") or "unknown")
+        parts.append(f"{name}.{act}")
+        parts.append("OK" if row.get("ok") else "ERR")
+        if isinstance(row.get("ms"), (int, float)):
+            parts.append(f"{int(round(row['ms']))}ms")
+        if row.get("category"):
+            parts.append(f"category={row['category']}")
+        if isinstance(row.get("timeoutMs"), (int, float)):
+            parts.append(f"timeout={int(round(row['timeoutMs']))}ms")
+        if row.get("method"):
+            parts.append(f"method={row['method']}")
+        if row.get("retried"):
+            parts.append("retried")
+        if row.get("stale"):
+            parts.append("stale")
+        return " ".join(parts)
+    if ev == "turn":
+        src = row.get("source")
+        return f"source={src}" if src else ""
+    if ev == "turn_complete":
+        parts = []
+        if row.get("cancelled"):
+            parts.append("cancelled=true")
+        if row.get("blocked"):
+            parts.append("blocked=true")
+        return " ".join(parts)
+    if ev == "first_audio":
+        return "[blocked]" if row.get("blocked") else ""
+    if ev == "closed":
+        return f"code={row['code']}" if row.get("code") is not None else ""
+    if ev == "error":
+        return " ".join(str(row.get("message") or "").splitlines()).strip()
+    extras = [
+        f"{k}={_format_live_debug_value(v)}"
+        for k, v in row.items()
+        if k not in ("seq", "ts", "session", "turn", "provider", "event") and v is not None
+    ]
+    return " ".join(extras)
+
+
+def format_live_debug_output(action, data, *, session=""):
+    act = str(action or "show").strip().lower()
+    default_on = data.get("defaultEnabled")
+    default_str = "on" if default_on is True else ("off" if default_on is False else "unknown")
+    enabled_cnt = int(data.get("enabled") or 0)
+    sessions_cnt = int(data.get("sessions") or 0)
+    entries_cnt = int(data.get("entries") or 0)
+    armed = bool(data.get("armed"))
+    armed_until = data.get("armedUntil") or 0
+    armed_str = (
+        f"yes (until {_format_live_debug_ts(armed_until, with_ms=False)})"
+        if armed and armed_until
+        else ("yes" if armed else "no")
+    )
+
+    header_parts = [
+        f"default={default_str}",
+        f"active={enabled_cnt}/{sessions_cnt}",
+        f"armed={armed_str}",
+    ]
+    if session:
+        header_parts.append(f"session={session}")
+    if act == "show":
+        rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+        header_parts.append(f"entries={entries_cnt} (showing {len(rows)})")
+        lines = [f"Voice debug: {' | '.join(header_parts)}"]
+        if not rows:
+            lines.append("(no voice debug events recorded)")
+            return "\n".join(lines)
+        unique_sessions = {str(r.get("session") or "") for r in rows if isinstance(r, dict) and r.get("session")}
+        show_sid = len(unique_sessions) > 1 and not session
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            ts_str = _format_live_debug_ts(row.get("ts"))
+            sid_tag = f"[{str(row.get('session') or '-')[:8]}] " if show_sid else ""
+            turn_str = f"T{row.get('turn', 0)}"
+            prov_str = str(row.get("provider") or "-")
+            ev_str = str(row.get("event") or "-")
+            detail = _format_live_debug_row_detail(row)
+            prefix = f"{ts_str}  {sid_tag}{turn_str:<4}  {prov_str:<7}  {ev_str:<13}"
+            lines.append(f"{prefix}  {detail}".rstrip() if detail else prefix.rstrip())
+        return "\n".join(lines)
+
+    header_parts.append(f"entries={entries_cnt}")
+    lines = [f"Voice debug [{act}]: {' | '.join(header_parts)}"]
+    if act == "off" and default_on is True and sessions_cnt == 0:
+        lines.append(
+            "Note: defaultEnabled=true (new sessions auto-record unless CLOUDDIVE_LIVE_DEBUG=0 is set on the gateway)."
+        )
+    elif act == "clear":
+        lines.append("Cleared in-memory voice debug entries.")
+    return "\n".join(lines)
+
+
+def cmd_live_debug(cfg, args):
+    action = getattr(args, "debug_action", None) or "show"
+    session = getattr(args, "session", "") or ""
+    limit = getattr(args, "limit", 100)
+    out = op_live_debug(cfg, action, session=session, limit=limit)
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(format_live_debug_output(action, out, session=session))
+
+
 def cmd_live(cfg, args):
     require_config(cfg)
     active = resolve_active(cfg)
@@ -10509,7 +10705,7 @@ def build_parser():
     p_vw.add_argument("--json", action="store_true")
     p_vw.set_defaults(func=cmd_viewer)
 
-    p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom) or run `live setup`")
+    p_lv = sub.add_parser("live", help="Start optional local multi-provider Realtime Voice + Vision Copilot UI (qwen/glm/gemini/openai/custom), run `live setup`, or inspect `live debug`")
     add_profile_args(p_lv, include_mode=False)
     p_lv.add_argument("--port", type=int, default=None, help="Local TCP port (default: 18867; auto-falls back to 18868..18920 if busy when omitted)")
     p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default=None, help="Realtime provider (default: configured CLOUDDIVE_LIVE_PROVIDER or auto-detect)")
@@ -10540,6 +10736,23 @@ def build_parser():
     p_lv_setup.add_argument("--non-interactive", dest="non_interactive", action="store_true", help="Run without interactive prompts")
     p_lv_setup.add_argument("--json", action="store_true", help="Output structured JSON (never contains plaintext keys)")
     p_lv_setup.set_defaults(func=cmd_live_setup)
+
+    p_lv_debug = lv_sub.add_parser(
+        "debug",
+        help="Inspect or control in-memory redacted realtime voice debug diagnostics (`show`, `status`, `on`, `off`, `clear`)",
+    )
+    add_profile_args(p_lv_debug)
+    p_lv_debug.add_argument(
+        "debug_action",
+        nargs="?",
+        default="show",
+        choices=list(VALID_LIVE_DEBUG_ACTIONS),
+        help="Diagnostics action: show (default), status, on, off, or clear",
+    )
+    p_lv_debug.add_argument("--limit", type=int, default=100, help="Maximum number of voice events to show (1..600; default: 100)")
+    p_lv_debug.add_argument("--session", default="", help="Filter `show` output by voice session ID")
+    p_lv_debug.add_argument("--json", action="store_true", help="Print raw JSON from /live/debug")
+    p_lv_debug.set_defaults(func=cmd_live_debug)
 
     p_in = sub.add_parser("install", help="Install apt:/pip:/npm: packages and persist them in .clouddive/packages.txt")
     add_profile_args(p_in)

@@ -5287,6 +5287,151 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_live_debug_subcommand_parsing_http_and_timeline(self):
+        parser = self.cli.build_parser()
+
+        # 1. Argument parsing (defaults, explicit actions, --project/--profile before & after, flags)
+        a_default = parser.parse_args(["live", "debug"])
+        self.assertEqual(a_default.cmd, "live")
+        self.assertEqual(a_default.live_cmd, "debug")
+        self.assertEqual(a_default.debug_action, "show")
+        self.assertEqual(a_default.limit, 100)
+        self.assertEqual(a_default.session, "")
+        self.assertFalse(a_default.json)
+        self.assertIs(a_default.func, self.cli.cmd_live_debug)
+
+        a_prefix = parser.parse_args([
+            "--project", "cindy", "--profile", "coder",
+            "live", "debug", "show", "--limit", "25", "--session", "sess-1", "--json",
+        ])
+        self.assertEqual(a_prefix.project, "cindy")
+        self.assertEqual(a_prefix.profile, "coder")
+        self.assertEqual(a_prefix.debug_action, "show")
+        self.assertEqual(a_prefix.limit, 25)
+        self.assertEqual(a_prefix.session, "sess-1")
+        self.assertTrue(a_prefix.json)
+
+        a_suffix = parser.parse_args([
+            "live", "debug", "--project", "orca", "--profile", "ops", "status",
+        ])
+        self.assertEqual(a_suffix.project, "orca")
+        self.assertEqual(a_suffix.profile, "ops")
+        self.assertEqual(a_suffix.debug_action, "status")
+
+        a_flags_default_show = parser.parse_args(["live", "debug", "--limit", "15", "--json"])
+        self.assertEqual(a_flags_default_show.debug_action, "show")
+        self.assertEqual(a_flags_default_show.limit, 15)
+        self.assertTrue(a_flags_default_show.json)
+
+        for act in ("on", "off", "clear"):
+            a_act = parser.parse_args(["live", "debug", act])
+            self.assertEqual(a_act.debug_action, act)
+            self.assertIs(a_act.func, self.cli.cmd_live_debug)
+
+        # Ensure existing `live` and `live setup` subcommands remain intact
+        self.assertIs(parser.parse_args(["live", "--window"]).func, self.cli.cmd_live)
+        self.assertIs(parser.parse_args(["live", "setup", "--provider", "qwen"]).func, self.cli.cmd_live_setup)
+
+        # 2. HTTP dispatch & output formatting across all 5 actions
+        sample_rows = [
+            {"seq": 1, "ts": 1734400001000, "session": "sess-aaa11111", "turn": 0, "provider": "qwen", "event": "connect"},
+            {"seq": 2, "ts": 1734400001500, "session": "sess-aaa11111", "turn": 1, "provider": "qwen", "event": "turn", "source": "speech"},
+            {"seq": 3, "ts": 1734400002000, "session": "sess-aaa11111", "turn": 1, "provider": "qwen", "event": "user", "text": "帮我打开设置", "blocked": False},
+            {
+                "seq": 4, "ts": 1734400002250, "session": "sess-aaa11111", "turn": 1, "provider": "qwen",
+                "event": "tool_call", "call": 1, "name": "browser", "action": "click",
+                "args": {"text": "设置", "host": "example.org"},
+            },
+            {
+                "seq": 5, "ts": 1734400012300, "session": "sess-aaa11111", "turn": 1, "provider": "qwen",
+                "event": "tool_result", "call": 1, "name": "browser", "action": "click",
+                "ms": 10050, "ok": False, "category": "locator_timeout", "timeoutMs": 10000, "method": "Locator.click",
+            },
+            {"seq": 6, "ts": 1734400013000, "session": "sess-aaa11111", "turn": 1, "provider": "qwen", "event": "model", "text": "我换个方式试试", "blocked": False},
+        ]
+        show_payload = {
+            "ok": True,
+            "defaultEnabled": True,
+            "armed": False,
+            "armedUntil": 0,
+            "enabled": 1,
+            "sessions": 1,
+            "entries": len(sample_rows),
+            "rows": sample_rows,
+        }
+
+        with mock.patch.object(self.cli, "require_config"), \
+             mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "https://desk.example"}):
+            # (a) Default `show` text timeline
+            buf = io.StringIO()
+            with mock.patch.object(self.cli, "gateway_api", return_value=(200, show_payload)) as api, \
+                 mock.patch("sys.stdout", buf):
+                self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug"]))
+            api.assert_called_once_with({}, {"base_url": "https://desk.example"}, "GET", "/live/debug?action=show&limit=100")
+            txt = buf.getvalue()
+            self.assertIn("default=on", txt)
+            self.assertIn("active=1/1", txt)
+            self.assertIn("entries=6 (showing 6)", txt)
+            self.assertIn("T1", txt)
+            self.assertIn("qwen", txt)
+            self.assertIn("帮我打开设置", txt)
+            self.assertIn("#1 browser.click", txt)
+            self.assertIn("ERR 10050ms category=locator_timeout timeout=10000ms method=Locator.click", txt)
+            self.assertIn("我换个方式试试", txt)
+
+            # (b) `show --session a&b --limit 25 --json` -> verbatim JSON
+            buf_json = io.StringIO()
+            with mock.patch.object(self.cli, "gateway_api", return_value=(200, show_payload)) as api, \
+                 mock.patch("sys.stdout", buf_json):
+                self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", "show", "--session", "a&b", "--limit", "25", "--json"]))
+            api.assert_called_once_with(
+                {}, {"base_url": "https://desk.example"}, "GET", "/live/debug?action=show&session=a%26b&limit=25"
+            )
+            self.assertEqual(json.loads(buf_json.getvalue()), show_payload)
+
+            # (c) `status` -> GET /live/debug?action=status
+            status_payload = {
+                "ok": True, "defaultEnabled": False, "armed": True, "armedUntil": 1734401800000,
+                "enabled": 0, "sessions": 0, "entries": 0,
+            }
+            buf_st = io.StringIO()
+            with mock.patch.object(self.cli, "gateway_api", return_value=(200, status_payload)) as api, \
+                 mock.patch("sys.stdout", buf_st):
+                self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", "status"]))
+            api.assert_called_once_with({}, {"base_url": "https://desk.example"}, "GET", "/live/debug?action=status")
+            self.assertIn("Voice debug [status]:", buf_st.getvalue())
+            self.assertIn("default=off", buf_st.getvalue())
+            self.assertIn("armed=yes", buf_st.getvalue())
+
+            # (d) `on` / `off` / `clear` -> POST /live/debug
+            for act in ("on", "off", "clear"):
+                post_payload = {
+                    "ok": True, "defaultEnabled": True, "armed": act == "on", "armedUntil": 0,
+                    "enabled": 0, "sessions": 0, "entries": 0,
+                }
+                buf_p = io.StringIO()
+                with mock.patch.object(self.cli, "gateway_api", return_value=(200, post_payload)) as api, \
+                     mock.patch("sys.stdout", buf_p):
+                    self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", act]))
+                api.assert_called_once_with({}, {"base_url": "https://desk.example"}, "POST", "/live/debug", {"action": act})
+                self.assertIn(f"Voice debug [{act}]:", buf_p.getvalue())
+                if act == "off":
+                    self.assertIn("CLOUDDIVE_LIVE_DEBUG=0", buf_p.getvalue())
+                if act == "clear":
+                    self.assertIn("Cleared in-memory voice debug entries.", buf_p.getvalue())
+
+            # (e) Validation & error propagation (409, invalid --session with non-show, invalid --limit)
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", "clear", "--session", "s1"]))
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", "show", "--limit", "0"]))
+            with mock.patch.object(
+                self.cli, "gateway_api", return_value=(409, {"ok": False, "error": "Multiple sessions. Enable logging in the intended viewer."})
+            ):
+                with self.assertRaises(self.cli.CloudDiveError) as ctx:
+                    self.cli.cmd_live_debug({}, parser.parse_args(["live", "debug", "on"]))
+                self.assertIn("Multiple sessions", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

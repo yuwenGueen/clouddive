@@ -383,7 +383,7 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     toggle.disabled = download.disabled = clear.disabled = !msg;
     toggle.checked = Boolean(msg?.enabled);
     note.textContent = msg?.enabled
-      ? "记录转写、回复和操作至 " + new Date(msg.until).toLocaleTimeString() + "，请勿口述敏感信息。"
+      ? "内存脱敏记录至 " + new Date(msg.until).toLocaleTimeString() + "（不落盘，取消勾选可关闭）"
       : "";
   }
   toggle.onchange = () => {
@@ -475,7 +475,7 @@ export function createVoiceSession({ socket, status, indicator, local = false })
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       } else if (msg.type === "debug_cleared") {
-        note.textContent = "本次已清空。" + (toggle.checked ? "仍在记录，请勿口述敏感信息。" : "");
+        note.textContent = "本次记录已清空" + (toggle.checked ? "（仍在内存脱敏记录，取消勾选可关闭）" : "");
       } else if (msg.type === "session_meta") {
         audio.setRate(msg.inputSampleRate);
         if (state !== "waking") state = "connecting";

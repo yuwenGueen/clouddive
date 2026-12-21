@@ -202,6 +202,11 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      # 或临时指定厂商：qwen / glm / gemini / openai / custom
      clouddive live --provider qwen --window
      ```
+   - **实时语音内存脱敏调试日志（默认开启，可设 `CLOUDDIVE_LIVE_DEBUG=0` 关闭）**：
+     - 新建实时语音会话默认开启纯内存脱敏记录（绝不写 stdout、不落盘 `/workspace`、不进加密存档，上限 600 条、单次 30 分钟 / 保留 60 分钟，Viewer「调试日志」勾选框自动同步且可随时取消、清空或导出）；通过 `clouddive live debug` 随时查看脱敏文本时间线或控制开关：
+     ```bash
+     clouddive [--project <服务>] [--profile <bot>] live debug [show|status|on|off|clear] [--limit 100] [--session <ID>] [--json]
+     ```
 
 6. **存档与关机**：
    ```bash

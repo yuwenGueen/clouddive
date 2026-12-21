@@ -6,6 +6,18 @@ const SESSION_MS = 30 * 60_000;
 const RETENTION_MS = 60 * 60_000;
 const LIMIT = 600;
 const MASK = "[已隐藏]";
+const LIVE_DEBUG_ON_VALUES = new Set(["1", "true", "yes", "on"]);
+const LIVE_DEBUG_OFF_VALUES = new Set(["0", "false", "no", "off"]);
+
+export function parseLiveDebugEnabled(value, fallback = true) {
+  if (value === undefined || value === null) return Boolean(fallback);
+  if (typeof value === "boolean") return value;
+  const norm = String(value).trim().toLowerCase();
+  if (!norm) return Boolean(fallback);
+  if (LIVE_DEBUG_ON_VALUES.has(norm)) return true;
+  if (LIVE_DEBUG_OFF_VALUES.has(norm)) return false;
+  return Boolean(fallback);
+}
 
 export function redactText(value, secrets = []) {
   let text = String(value ?? "").slice(0, 8192);
@@ -61,8 +73,9 @@ export function failureCategory(error, handoff) {
   return "tool_error";
 }
 
-export function createLiveDebug({ secrets = [], now = Date.now } = {}) {
+export function createLiveDebug({ secrets = [], now = Date.now, defaultEnabled = true } = {}) {
   const clean = value => redactText(value, secrets);
+  const defaultOn = Boolean(defaultEnabled);
   let rows = [], seq = 0, nextUntil = 0;
   const sessions = new Set();
   function prune() {
@@ -124,6 +137,9 @@ export function createLiveDebug({ secrets = [], now = Date.now } = {}) {
       until = nextUntil;
       push("enabled");
       nextUntil = 0;
+    } else if (defaultOn) {
+      until = now() + SESSION_MS;
+      push("enabled");
     }
     return {
       record,
@@ -197,7 +213,8 @@ export function createLiveDebug({ secrets = [], now = Date.now } = {}) {
       for (const s of sessions) s.discard();
       rows = [];
     }
-    const result = { ok: true, armed: nextUntil > now(), armedUntil: nextUntil > now() ? nextUntil : 0,
+    const result = { ok: true, defaultEnabled: defaultOn, armed: nextUntil > now(),
+      armedUntil: nextUntil > now() ? nextUntil : 0,
       enabled: [...sessions].filter(s => s.enabled()).length, sessions: sessions.size, entries: rows.length };
     if (action === "show") {
       result.rows = rows.filter(row => !session || row.session === session)
