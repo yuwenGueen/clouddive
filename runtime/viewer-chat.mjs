@@ -58,6 +58,92 @@ export function formatToolBadgeLabel(name, action) {
   return a ? `${n} · ${a}` : n;
 }
 
+export function classifyChatStreamOutcome({ userStopped = false, sawDone = false, sawError = false, error = null } = {}) {
+  if (userStopped) return "user_stopped";
+  if (sawDone || sawError) return "complete";
+  if (error) return "disconnected";
+  return "disconnected";
+}
+
+export function appendChatTextSegment(msg, chunk) {
+  const text = String(chunk || "");
+  if (!text || !msg) return;
+  if (!Array.isArray(msg.segments)) msg.segments = [];
+  const last = msg.segments[msg.segments.length - 1];
+  if (last && last.type === "text") {
+    last.text += text;
+  } else {
+    msg.segments.push({ type: "text", text });
+  }
+}
+
+export function appendChatStepSegment(msg, stepId) {
+  const id = String(stepId || "");
+  if (!id || !msg) return;
+  if (!Array.isArray(msg.segments)) msg.segments = [];
+  if (!msg.segments.some((seg) => seg.type === "step" && seg.stepId === id)) {
+    msg.segments.push({ type: "step", stepId: id });
+  }
+}
+
+export function buildInterleavedRenderItems(msg) {
+  if (!msg || typeof msg !== "object") return [];
+  const steps = Array.isArray(msg.steps) ? msg.steps : [];
+  const segments = Array.isArray(msg.segments) ? msg.segments : [];
+  const items = [];
+
+  if (segments.length > 0) {
+    const stepById = new Map();
+    for (const st of steps) {
+      if (st && st.id !== undefined) stepById.set(String(st.id), st);
+    }
+    const usedIds = new Set();
+    for (const seg of segments) {
+      if (!seg || typeof seg !== "object") continue;
+      if (seg.type === "text") {
+        const text = String(seg.text || "");
+        if (!text) continue;
+        const prev = items[items.length - 1];
+        if (prev && prev.type === "text") {
+          prev.text += text;
+        } else {
+          items.push({ type: "text", text });
+        }
+      } else if (seg.type === "step" && seg.stepId !== undefined) {
+        const key = String(seg.stepId);
+        const st = stepById.get(key);
+        if (!st || usedIds.has(key)) continue;
+        usedIds.add(key);
+        const prev = items[items.length - 1];
+        if (prev && prev.type === "steps") {
+          prev.steps.push(st);
+        } else {
+          items.push({ type: "steps", steps: [st] });
+        }
+      }
+    }
+    const leftoverSteps = steps.filter((st) => st && !usedIds.has(String(st.id)));
+    if (leftoverSteps.length > 0) {
+      const prev = items[items.length - 1];
+      if (prev && prev.type === "steps") {
+        prev.steps.push(...leftoverSteps);
+      } else {
+        items.push({ type: "steps", steps: leftoverSteps });
+      }
+    }
+    return items;
+  }
+
+  // Smooth backward-compatible fallback when segments are absent
+  if (steps.length > 0) {
+    items.push({ type: "steps", steps: [...steps] });
+  }
+  if (msg.content) {
+    items.push({ type: "text", text: String(msg.content) });
+  }
+  return items;
+}
+
 function appendInlineFormattedText(parent, text) {
   const lines = String(text || "").split("\n");
   const inlineRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
@@ -183,6 +269,7 @@ export function createChatController({
   let loadedOnce = false;
   let busy = false;
   let streamAbortController = null;
+  let userStoppedActiveRun = false;
   let messages = [];
 
   function findProviderSpec(providerId) {
@@ -482,37 +569,62 @@ export function createChatController({
         const card = document.createElement("div");
         card.className = "chat-bubble";
 
-        if (Array.isArray(msg.steps) && msg.steps.length > 0) {
-          const stepsWrap = document.createElement("div");
-          stepsWrap.className = "chat-steps";
-          for (const st of msg.steps) {
-            stepsWrap.appendChild(buildStepCardEl(st));
+        const renderItems = buildInterleavedRenderItems(msg);
+        for (const item of renderItems) {
+          if (item.type === "steps") {
+            const stepsWrap = document.createElement("div");
+            stepsWrap.className = "chat-steps";
+            for (const st of item.steps) {
+              stepsWrap.appendChild(buildStepCardEl(st));
+            }
+            card.appendChild(stepsWrap);
+          } else if (item.type === "text") {
+            const textHost = document.createElement("div");
+            textHost.className = "chat-msg-text";
+            renderMessageTextSafe(textHost, item.text, showToast);
+            card.appendChild(textHost);
           }
-          card.appendChild(stepsWrap);
         }
 
-        const textHost = document.createElement("div");
-        textHost.className = "chat-msg-text";
-        if (msg.content) {
-          renderMessageTextSafe(textHost, msg.content, showToast);
-        } else if (msg.streaming) {
-          const typing = document.createElement("span");
-          typing.className = "chat-typing";
-          typing.textContent = msg.steps?.some((s) => s.running) ? "正在执行工具…" : "思考中…";
-          textHost.appendChild(typing);
+        if (msg.streaming) {
+          const hasRunningStep = Boolean(msg.steps?.some((s) => s.running));
+          const lastItem = renderItems[renderItems.length - 1];
+          if (renderItems.length === 0 || hasRunningStep || lastItem?.type === "steps") {
+            const statusHost = document.createElement("div");
+            statusHost.className = "chat-msg-text";
+            const typing = document.createElement("span");
+            typing.className = "chat-typing";
+            typing.textContent = hasRunningStep ? "正在执行工具…" : renderItems.length === 0 ? "思考中…" : "继续生成中…";
+            statusHost.appendChild(typing);
+            card.appendChild(statusHost);
+          }
         }
-        card.appendChild(textHost);
 
+        if (msg.externalHandoffNotice) {
+          const ext = document.createElement("div");
+          ext.className = "chat-msg-banner warn";
+          ext.textContent = msg.externalHandoffNotice;
+          card.appendChild(ext);
+        }
         if (msg.handoff) {
           const ho = document.createElement("div");
           ho.className = "chat-msg-banner warn";
-          ho.textContent = "已因人工接管暂停后续操作；完成桌面操作后请点击「Return to Agent」再继续。";
+          ho.textContent = msg.handoffMessage || "已因人工接管暂停后续操作；完成桌面操作后请点击「Return to Agent」再继续。";
           card.appendChild(ho);
+        }
+        if (msg.disconnectNotice) {
+          const dc = document.createElement("div");
+          dc.className = "chat-msg-banner warn";
+          dc.textContent = msg.disconnectNotice;
+          card.appendChild(dc);
         }
         if (msg.aborted) {
           const ab = document.createElement("div");
-          ab.className = "chat-msg-banner muted";
-          ab.textContent = "已手动停止本轮回复。";
+          ab.className = msg.abortReason === "disconnect" ? "chat-msg-banner warn" : "chat-msg-banner muted";
+          ab.textContent =
+            msg.abortReason === "disconnect"
+              ? "流连接中断，已同步服务端最新状态（未手动停止）。"
+              : "已手动停止本轮回复。";
           card.appendChild(ab);
         }
         if (msg.error) {
@@ -553,6 +665,7 @@ export function createChatController({
         messages = data.messages.map((m) => ({
           ...m,
           steps: Array.isArray(m.steps) ? m.steps.map((s) => ({ ...s })) : [],
+          segments: Array.isArray(m.segments) ? m.segments.map((seg) => ({ ...seg })) : [],
         }));
         renderMessages({ scrollToBottom: true });
       }
@@ -667,12 +780,48 @@ export function createChatController({
 
   async function stopActiveRun() {
     if (!busy) return;
+    userStoppedActiveRun = true;
     try {
       streamAbortController?.abort();
     } catch {}
     try {
       await fetch(withTicket("./chat/abort"), { method: "POST" });
     } catch {}
+  }
+
+  async function syncHistoryAfterDisconnect(aiMsg) {
+    try {
+      let data = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const res = await fetch(withTicket("./chat/history"), { cache: "no-store" });
+        const parsed = await res.json().catch(() => null);
+        if (res.ok && parsed?.ok && Array.isArray(parsed.messages)) {
+          data = parsed;
+          if (!parsed.busy) break;
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+      if (data && Array.isArray(data.messages)) {
+        messages = data.messages.map((m) => ({
+          ...m,
+          steps: Array.isArray(m.steps) ? m.steps.map((s) => ({ ...s })) : [],
+          segments: Array.isArray(m.segments) ? m.segments.map((seg) => ({ ...seg })) : [],
+        }));
+        const last = messages[messages.length - 1];
+        if (last && last.role === "assistant" && last.aborted && !last.abortReason) {
+          last.abortReason = "disconnect";
+        }
+        renderMessages({ scrollToBottom: true });
+        return true;
+      }
+    } catch {}
+    if (aiMsg) {
+      aiMsg.disconnectNotice = "流连接中断，同步最新状态失败，请刷新页面或重新发送。";
+      renderMessages({ scrollToBottom: true });
+    }
+    return false;
   }
 
   async function clearConversation() {
@@ -715,6 +864,7 @@ export function createChatController({
       role: "assistant",
       content: "",
       steps: [],
+      segments: [],
       streaming: true,
       handoff: false,
       aborted: false,
@@ -722,11 +872,14 @@ export function createChatController({
     };
     messages.push(userMsg, aiMsg);
     busy = true;
+    userStoppedActiveRun = false;
     syncBusyUi();
     renderMessages({ scrollToBottom: true });
 
     const ac = new AbortController();
     streamAbortController = ac;
+    let sawDone = false;
+    let sawError = false;
 
     try {
       const res = await fetch(withTicket("./chat/send"), {
@@ -759,8 +912,18 @@ export function createChatController({
           const d = ev.data || {};
           if (ev.event === "session") {
             userMsg.attachedScreen = Boolean(d.attachedScreen);
+            if (d.autoTakeover === true) aiMsg.autoTakeover = true;
+            if (d.externalHandoffWaiting === true) {
+              aiMsg.externalHandoffWaiting = true;
+              aiMsg.externalHandoffNotice =
+                d.notice || "当前存在外部 handoff 等待中，未自动接管控制权；请先完成桌面操作并点击「Return to Agent」。";
+              if (handoffNoticeEl) handoffNoticeEl.hidden = false;
+              showToast?.(aiMsg.externalHandoffNotice, 3000);
+            }
           } else if (ev.event === "delta") {
-            aiMsg.content += String(d.text || "");
+            const deltaText = String(d.text || "");
+            aiMsg.content += deltaText;
+            appendChatTextSegment(aiMsg, deltaText);
           } else if (ev.event === "tool_call") {
             aiMsg.steps.push({
               id: d.id,
@@ -770,38 +933,73 @@ export function createChatController({
               running: true,
               ok: false,
             });
+            appendChatStepSegment(aiMsg, d.id);
           } else if (ev.event === "tool_result") {
             const target = aiMsg.steps.find((s) => s.id === d.id);
             if (target) {
               Object.assign(target, d, { running: false });
             } else {
               aiMsg.steps.push({ ...d, running: false });
+              appendChatStepSegment(aiMsg, d.id);
             }
           } else if (ev.event === "handoff") {
             aiMsg.handoff = true;
+            if (typeof d.message === "string" && d.message) {
+              aiMsg.handoffMessage = d.message;
+            }
             if (handoffNoticeEl) handoffNoticeEl.hidden = false;
           } else if (ev.event === "error") {
+            sawError = true;
             aiMsg.error = String(d.message || "模型请求出错");
           } else if (ev.event === "done") {
+            sawDone = true;
             aiMsg.streaming = false;
-            if (d.aborted) aiMsg.aborted = true;
+            if (d.aborted) {
+              aiMsg.aborted = true;
+              aiMsg.abortReason = d.abortReason || (userStoppedActiveRun ? "user" : "disconnect");
+            }
             if (d.handoff) aiMsg.handoff = true;
           }
         }
         renderMessages({ scrollToBottom: true });
       }
       aiMsg.streaming = false;
-      renderMessages({ scrollToBottom: true });
+      const outcome = classifyChatStreamOutcome({
+        userStopped: userStoppedActiveRun,
+        sawDone,
+        sawError,
+      });
+      if (outcome === "user_stopped") {
+        aiMsg.aborted = true;
+        aiMsg.abortReason = "user";
+        renderMessages({ scrollToBottom: true });
+      } else if (outcome === "disconnected") {
+        aiMsg.disconnectNotice = "流连接中断，正在同步最新状态…";
+        renderMessages({ scrollToBottom: true });
+        await syncHistoryAfterDisconnect(aiMsg);
+      } else {
+        renderMessages({ scrollToBottom: true });
+      }
     } catch (err) {
       aiMsg.streaming = false;
-      if (ac.signal.aborted || err?.name === "AbortError") {
+      const outcome = classifyChatStreamOutcome({
+        userStopped: userStoppedActiveRun,
+        sawDone,
+        sawError,
+        error: err,
+      });
+      if (outcome === "user_stopped") {
         aiMsg.aborted = true;
+        aiMsg.abortReason = "user";
+        renderMessages({ scrollToBottom: true });
       } else {
-        aiMsg.error = err instanceof Error ? err.message : String(err);
+        aiMsg.disconnectNotice = "流连接中断，正在同步最新状态…";
+        renderMessages({ scrollToBottom: true });
+        await syncHistoryAfterDisconnect(aiMsg);
       }
-      renderMessages({ scrollToBottom: true });
     } finally {
       if (streamAbortController === ac) streamAbortController = null;
+      userStoppedActiveRun = false;
       busy = false;
       syncBusyUi();
     }

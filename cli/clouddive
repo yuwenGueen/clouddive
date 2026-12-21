@@ -5744,6 +5744,126 @@ def op_chat_status(cfg):
     }
 
 
+def op_chat_logs(cfg, *, limit=20):
+    """Fetch bounded in-memory redacted AI Chat history from the running gateway via Bearer GET /chat/history."""
+    try:
+        lim = int(limit)
+    except (TypeError, ValueError):
+        raise CloudDiveError("--limit must be a positive integer (1..200).")
+    if lim < 1:
+        raise CloudDiveError("--limit must be a positive integer (1..200).")
+    lim = min(200, lim)
+
+    require_config(cfg)
+    active = resolve_active(cfg)
+    meta = cfg.get("_profile_meta") or {}
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+
+    st, data = gateway_api(cfg, active, "GET", "/chat/history", timeout=15)
+    if st != 200 or not isinstance(data, dict) or not data.get("ok"):
+        raise CloudDiveError(
+            f"AI Chat history unavailable (HTTP {st}). Ensure the running cloud desktop image supports GET /chat/history."
+        )
+
+    all_messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+    shown = all_messages[-lim:] if len(all_messages) > lim else list(all_messages)
+    return {
+        "ok": True,
+        "project": meta.get("project", DEFAULT_PROJECT),
+        "profile": meta.get("profile", "default"),
+        "identity": meta.get("identity") or format_identity(meta.get("project", DEFAULT_PROJECT), meta.get("profile", "default")),
+        "backend": backend,
+        "busy": bool(data.get("busy")),
+        "total": len(all_messages),
+        "shown": len(shown),
+        "limit": lim,
+        "messages": shown,
+    }
+
+
+def _compact_chat_log_text(text, max_len=240):
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) > max_len:
+        return clean[: max(1, max_len - 1)] + "…"
+    return clean
+
+
+def format_chat_logs_output(data):
+    identity = data.get("identity") or "default/default"
+    backend = data.get("backend") or "cnb"
+    busy_str = "yes" if data.get("busy") else "no"
+    shown = int(data.get("shown") or 0)
+    total = int(data.get("total") or 0)
+    lines = [
+        f"CloudDive AI Chat Logs ({identity} · {backend}) | busy={busy_str} | messages={shown}/{total}"
+    ]
+    msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
+    if not msgs:
+        lines.append("(no in-memory AI chat messages recorded)")
+        return "\n".join(lines)
+
+    for idx, msg in enumerate(msgs, start=1):
+        if not isinstance(msg, dict):
+            continue
+        ts_str = _format_live_debug_ts(msg.get("ts"), with_ms=False)
+        role = str(msg.get("role") or "unknown")
+        if role == "user":
+            tags = ["[screen]"] if msg.get("attachedScreen") else []
+            tag_str = (" " + " ".join(tags)) if tags else ""
+            preview = _compact_chat_log_text(msg.get("content") or "", 280)
+            lines.append(f"[{idx}] {ts_str}  USER{tag_str}: {preview}")
+            continue
+
+        model = str(msg.get("model") or "-")
+        provider = str(msg.get("provider") or "")
+        model_label = f"{provider}/{model}" if provider else model
+        flags = []
+        if msg.get("autoTakeover"):
+            flags.append("[autoTakeover]")
+        if msg.get("externalHandoffWaiting"):
+            flags.append("[externalHandoffWaiting]")
+        if msg.get("handoff"):
+            flags.append("[handoff]")
+        if msg.get("aborted"):
+            reason = str(msg.get("abortReason") or "user")
+            flags.append(f"[aborted:{reason}]")
+        if msg.get("error"):
+            flags.append("[error]")
+        flag_str = (" " + " ".join(flags)) if flags else ""
+        lines.append(f"[{idx}] {ts_str}  ASSISTANT ({model_label}){flag_str}")
+
+        steps = msg.get("steps") if isinstance(msg.get("steps"), list) else []
+        for s_idx, st in enumerate(steps, start=1):
+            if not isinstance(st, dict):
+                continue
+            status = "HANDOFF" if st.get("handoff") else ("OK" if st.get("ok") else "ERR")
+            name = str(st.get("name") or "tool")
+            act = str(st.get("action") or "")
+            tool_label = f"{name}.{act}" if act else name
+            parts = [f"    step {s_idx}: [{status}] {tool_label}"]
+            if isinstance(st.get("ms"), (int, float)):
+                parts.append(f"{int(round(st['ms']))}ms")
+            if isinstance(st.get("exitCode"), int):
+                parts.append(f"exit={st['exitCode']}")
+            if st.get("timedOut"):
+                parts.append("timedOut=true")
+            if st.get("argsSummary"):
+                parts.append(f"args={_compact_chat_log_text(st['argsSummary'], 100)}")
+            if st.get("summary"):
+                parts.append(f"summary={_compact_chat_log_text(st['summary'], 140)}")
+            if st.get("error") and not st.get("ok"):
+                parts.append(f"err={_compact_chat_log_text(st['error'], 140)}")
+            lines.append(" · ".join(parts))
+
+        content = _compact_chat_log_text(msg.get("content") or "", 300)
+        if content:
+            lines.append(f"    reply: {content}")
+        if msg.get("error"):
+            lines.append(f"    error: {_compact_chat_log_text(msg['error'], 240)}")
+
+    return "\n".join(lines)
+
+
 def render_cnb_bootstrap_yaml(
     *,
     image=None,
@@ -10981,6 +11101,14 @@ def cmd_chat_status(cfg, args):
         print("  Cloud:  not running")
 
 
+def cmd_chat_logs(cfg, args):
+    out = op_chat_logs(cfg, limit=getattr(args, "limit", 20))
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    print(format_chat_logs_output(out))
+
+
 def cmd_live(cfg, args):
     require_config(cfg)
     active = resolve_active(cfg)
@@ -11886,6 +12014,17 @@ def build_parser():
     p_ch_status.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
     p_ch_status.add_argument("--json", action="store_true", help="Output structured JSON (strictly masked)")
     p_ch_status.set_defaults(func=cmd_chat_status)
+
+    p_ch_logs = ch_sub.add_parser(
+        "logs",
+        aliases=["history"],
+        help="Inspect bounded in-memory redacted AI Chat timeline, tool steps, and flags from the running cloud desktop",
+    )
+    add_profile_args(p_ch_logs)
+    p_ch_logs.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
+    p_ch_logs.add_argument("--limit", type=int, default=20, help="Maximum number of recent chat messages to show (1..200; default: 20)")
+    p_ch_logs.add_argument("--json", action="store_true", help="Output structured JSON from GET /chat/history")
+    p_ch_logs.set_defaults(func=cmd_chat_logs)
 
     p_in = sub.add_parser("install", help="Install apt:/pip:/npm: packages and persist them in .clouddive/packages.txt")
     add_profile_args(p_in)

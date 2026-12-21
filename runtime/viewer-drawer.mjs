@@ -154,12 +154,15 @@ export function createToolDrawerController({
   const drawerAudioStatus = document.getElementById("drawerAudioStatus");
   const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
   const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
+  const drawerAutoReturnToggle = document.getElementById("drawerAutoReturnToggle");
+  const drawerAutoReturnStatus = document.getElementById("drawerAutoReturnStatus");
   const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
   const drawerStateGrid = document.getElementById("drawerStateGrid");
 
   let toolDrawerOpen = false;
   let activeDrawerTab = "chat";
   let serverAutoOverlay = true;
+  let serverAutoReturnMs = 60_000;
   let resolutionSwitchable = false;
   let displayBackend = "xvfb";
   let resolutionSwitching = false;
@@ -278,6 +281,18 @@ export function createToolDrawerController({
   function syncSettingsUi() {
     if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
     if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+    if (drawerAutoReturnToggle) {
+      drawerAutoReturnToggle.checked = serverAutoReturnMs > 0;
+      drawerAutoReturnToggle.disabled = getLifecyclePhase?.() !== "running";
+    }
+    if (drawerAutoReturnStatus) {
+      if (serverAutoReturnMs > 0) {
+        const secs = Math.round(serverAutoReturnMs / 1000);
+        drawerAutoReturnStatus.textContent = `当前开启（${secs}s 无键鼠操作自动交还给 AI，外部 handoff 等待期间不生效）。`;
+      } else {
+        drawerAutoReturnStatus.textContent = "已关闭（仅发送新指令时自动接管，或手动点击 Return to Agent 交还）。";
+      }
+    }
     syncResolutionUi();
     syncAudioUi();
   }
@@ -326,6 +341,8 @@ export function createToolDrawerController({
     const idleMin = Number(s.idleTimeoutMs) > 0 ? `${Math.round(s.idleTimeoutMs / 60000)} 分钟` : "已关闭";
     const idleCur = Number.isFinite(Number(s.idleMs)) ? `（已闲置 ${Math.round(s.idleMs / 1000)}s）` : "";
     addRow("闲置关机", `${idleMin}${Number(s.idleTimeoutMs) > 0 ? idleCur : ""}`);
+    const retMs = typeof s.autoReturnMs === "number" ? s.autoReturnMs : serverAutoReturnMs;
+    addRow("空闲交还", retMs > 0 ? `${Math.round(retMs / 1000)}s 无操作交还给 AI` : "已关闭");
 
     const h = s.health || {};
     const pills = document.createElement("div");
@@ -383,6 +400,7 @@ export function createToolDrawerController({
     lastGatewayState = data;
     lastStateFetchedAt = Date.now();
     if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
+    if (typeof data.autoReturnMs === "number") serverAutoReturnMs = data.autoReturnMs;
     if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
     if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
     if (typeof data.audioAvailable === "boolean") onAudioAvailability?.(data.audioAvailable);
@@ -1267,6 +1285,36 @@ export function createToolDrawerController({
       syncSettingsUi();
     }
   });
+  drawerAutoReturnToggle?.addEventListener("change", async () => {
+    const want = drawerAutoReturnToggle.checked;
+    drawerAutoReturnToggle.disabled = true;
+    try {
+      const res = await fetch(withTicket("./preferences"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autoReturnEnabled: want }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        serverAutoReturnMs = typeof data.autoReturnMs === "number" ? data.autoReturnMs : want ? 60_000 : 0;
+        showToast(
+          serverAutoReturnMs > 0
+            ? `已开启空闲自动交还控制权（${Math.round(serverAutoReturnMs / 1000)}s）`
+            : "已关闭空闲自动交还控制权",
+          2000,
+        );
+      } else {
+        drawerAutoReturnToggle.checked = serverAutoReturnMs > 0;
+        showToast("切换空闲自动交还失败", 1800);
+      }
+    } catch {
+      drawerAutoReturnToggle.checked = serverAutoReturnMs > 0;
+      showToast("网络异常，切换失败", 1800);
+    } finally {
+      drawerAutoReturnToggle.disabled = false;
+      syncSettingsUi();
+    }
+  });
   drawerStateRefreshBtn?.addEventListener("click", () => void refreshState({ force: true }));
 
   syncSettingsUi();
@@ -1292,6 +1340,17 @@ export function createToolDrawerController({
     setServerAutoOverlay: (val) => {
       serverAutoOverlay = Boolean(val);
       syncSettingsUi();
+    },
+    setAutoReturnMs: (ms) => {
+      const n = Number(ms);
+      if (Number.isFinite(n) && n >= 0) {
+        serverAutoReturnMs = Math.floor(n);
+        if (lastGatewayState) {
+          lastGatewayState = { ...lastGatewayState, autoReturnMs: serverAutoReturnMs };
+          renderStateGrid(lastGatewayState);
+        }
+        syncSettingsUi();
+      }
     },
     syncSettingsUi,
     refreshState,

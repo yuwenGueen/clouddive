@@ -1074,6 +1074,16 @@
         </label>
       </div>
       <div class="drawer-card">
+        <div class="drawer-card-title"><span>人机控制权接管</span></div>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>空闲自动交还控制权</strong><br>
+            <span id="drawerAutoReturnStatus" class="drawer-hint">默认 60s 无键鼠操作自动交还给 AI，外部 handoff 等待期间不生效。</span>
+          </span>
+          <input id="drawerAutoReturnToggle" type="checkbox" checked>
+        </label>
+      </div>
+      <div class="drawer-card">
         <div class="drawer-card-title">
           <span>容器环境与运行状态</span>
           <button id="drawerStateRefreshBtn" type="button" class="drawer-btn">刷新状态</button>
@@ -2561,6 +2571,14 @@ function connectEvents() {
       if (typeof d.userControl === "boolean") control = d.userControl;
       if (typeof d.revision === "number") revision = d.revision;
       if (typeof d.waitingCount === "number") waitingCount = d.waitingCount;
+      if (typeof d.autoReturnMs === "number") {
+        toolDrawerCtrl?.setAutoReturnMs?.(d.autoReturnMs);
+      }
+      if (d.autoTakeover === true) {
+        showToast("已自动接管控制权执行指令（点画面或连按两次 Esc 可随时打断）", 2800);
+      } else if (d.autoReturned === true) {
+        showToast("空闲未操作，已自动交还控制权给 AI", 2600);
+      }
       updateHud();
       report("control_changed", { userControl: control, control: control ? "user" : "agent", revision, waitingCount });
     } catch {}
@@ -2582,6 +2600,9 @@ function connectEvents() {
       const d = JSON.parse(e.data);
       if (typeof d.autoOverlay === "boolean") {
         toolDrawerCtrl?.setServerAutoOverlay(d.autoOverlay);
+      }
+      if (typeof d.autoReturnMs === "number") {
+        toolDrawerCtrl?.setAutoReturnMs?.(d.autoReturnMs);
       }
     } catch {}
   });
