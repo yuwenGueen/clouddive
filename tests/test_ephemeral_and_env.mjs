@@ -285,6 +285,8 @@ try {
     "live-engine.mjs",
     "viewer.html",
     "viewer-math.mjs",
+    "viewer-overlay.mjs",
+    "viewer-drawer.mjs",
   ]) {
     copyFileSync(join(ROOT, "runtime", f), join(bootRuntimeDir, f));
   }

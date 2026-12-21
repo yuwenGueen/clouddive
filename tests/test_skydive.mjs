@@ -1331,10 +1331,20 @@ try {
   assert.ok(viewerHtml.includes('withTicket("./live/providers")'), "viewer.html must fetch ./live/providers");
   assert.ok(viewerHtml.includes("./live?"), "viewer.html must connect WSS ./live");
 
-  // Verify gateway serves /viewer/viewer-math.mjs statically
+  // Verify gateway serves client viewer ES modules statically (and NEVER exposes server-side viewer-tools.mjs)
   const mathResp = await fetch(`http://127.0.0.1:${gwPort}/viewer/viewer-math.mjs`);
   assert.equal(mathResp.status, 200, "Gateway must serve /viewer/viewer-math.mjs");
   assert.ok((await mathResp.text()).includes("computeViewportLayout"));
+  const overlayModResp = await fetch(`http://127.0.0.1:${gwPort}/viewer/viewer-overlay.mjs`);
+  assert.equal(overlayModResp.status, 200, "Gateway must serve /viewer/viewer-overlay.mjs");
+  const overlayModSrc = await overlayModResp.text();
+  assert.ok(overlayModSrc.includes("createOverlayRenderer"));
+  const drawerModResp = await fetch(`http://127.0.0.1:${gwPort}/viewer/viewer-drawer.mjs`);
+  assert.equal(drawerModResp.status, 200, "Gateway must serve /viewer/viewer-drawer.mjs");
+  assert.ok((await drawerModResp.text()).includes("createToolDrawerController"));
+  const serverOnlyResp = await fetch(`http://127.0.0.1:${gwPort}/viewer/viewer-tools.mjs`);
+  assert.notEqual(serverOnlyResp.status, 200, "Server-side viewer-tools.mjs must NEVER be exposed under /viewer/");
+
   // Ensure ws.onclose does NOT call startNoVnc() directly — must probe ./state via handleTransportDisconnect()
   const onCloseBlock = viewerHtml.slice(viewerHtml.indexOf("ws.onclose = () => {"), viewerHtml.indexOf("ws.onerror = () => {"));
   assert.ok(onCloseBlock.includes("handleTransportDisconnect"), "ws.onclose must delegate to handleTransportDisconnect");
@@ -1343,10 +1353,12 @@ try {
   assert.ok(viewerHtml.includes('if (isLifecycleInactive() || lifecyclePhase !== "running") return;'));
   assert.ok(viewerHtml.includes("class ViewerInputTransport"), "viewer.html must use clean-room ViewerInputTransport");
   assert.ok(viewerHtml.includes('withTicket("./state")'), "viewer.html must probe ./state before noVNC fallback");
-  // (f) Skydive overlay renderer fixes: callout DOM reuse (no re-fade flicker), clickSeq ripple key, warning z-index
-  assert.ok(viewerHtml.includes("const calloutEls = new Map()"), "viewer.html must reuse callout DOM elements to prevent flicker");
-  assert.equal(viewerHtml.includes('overlayCallouts.innerHTML = ""'), false, "viewer.html must not wipe overlayCallouts on every sync");
-  assert.ok(viewerHtml.includes("cursorItem.clickSeq"), "viewer.html must deduplicate click ripples with clickSeq");
+  // (f) Skydive overlay renderer fixes (modularized in viewer-overlay.mjs): callout DOM reuse, clickSeq ripple key, warning z-index
+  assert.ok(viewerHtml.includes("./viewer-overlay.mjs"), "viewer.html must import ./viewer-overlay.mjs");
+  assert.ok(viewerHtml.includes("./viewer-drawer.mjs"), "viewer.html must import ./viewer-drawer.mjs");
+  assert.ok(overlayModSrc.includes("const calloutEls = new Map()"), "viewer-overlay.mjs must reuse callout DOM elements to prevent flicker");
+  assert.equal(overlayModSrc.includes('overlayCallouts.innerHTML = ""'), false, "viewer-overlay.mjs must not wipe overlayCallouts on every sync");
+  assert.ok(overlayModSrc.includes("cursorItem.clickSeq"), "viewer-overlay.mjs must deduplicate click ripples with clickSeq");
   assert.ok(viewerHtml.includes(".skydive-callout.tone-warning") && viewerHtml.includes("z-index: 2"), "warning callout must stack above normal callouts");
   assert.ok(viewerHtml.includes("var(--cd-callout-top, 60px)"), "top callout CSS must default below #hud via --cd-callout-top");
   assert.ok(viewerHtml.includes("function positionTopCallouts()"), "viewer.html must dynamically compute top callout clearance below #hud");

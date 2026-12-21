@@ -1,0 +1,1090 @@
+// Collapsible Web Tool Drawer controller for CloudDive Live Viewer:
+//   - Files tab: sandboxed listing, upload, download, mkdir, rename, delete (confirmed), preview modal (text + raster image)
+//   - Clipboard tab: Cloud <-> Local sync (GET/POST /viewer/clipboard), optional Ctrl+V paste, Ctrl/Cmd+C sync hint pill
+//   - Terminal tab: bounded /viewer/exec in env-policy scrubbed environment
+//   - Settings / Status tab: overlay toggles + container runtime metadata & image build version/SHA/builtAt
+// Zero build tools; pure browser ES Module with pure helpers exportable to Node tests.
+
+export function formatBytesHuman(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatShortTime(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (x) => String(x).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return "";
+  }
+}
+
+export function formatDurationMs(ms) {
+  const n = Number(ms) || 0;
+  if (n < 1000) return `${Math.round(n)}ms`;
+  return `${(n / 1000).toFixed(2)}s`;
+}
+
+export function formatShortSha(sha) {
+  const clean = String(sha || "").trim();
+  if (!clean) return "dev";
+  if (/^[0-9a-fA-F]{12,64}$/.test(clean)) return clean.slice(0, 8);
+  return clean;
+}
+
+const ISOLATED_EVENTS = Object.freeze([
+  "pointerdown",
+  "pointermove",
+  "pointerup",
+  "mousedown",
+  "mouseup",
+  "click",
+  "dblclick",
+  "wheel",
+  "contextmenu",
+  "touchstart",
+  "touchmove",
+  "touchend",
+  "keyup",
+  "keypress",
+]);
+
+function isolateElementEvents(el, onEscape) {
+  if (!el) return;
+  for (const evName of ISOLATED_EVENTS) {
+    el.addEventListener(evName, (evt) => {
+      evt.stopPropagation();
+    });
+  }
+  el.addEventListener("keydown", (evt) => {
+    evt.stopPropagation();
+    if (evt.key === "Escape" && !evt.isComposing && typeof onEscape === "function") {
+      evt.preventDefault();
+      onEscape();
+    }
+  });
+}
+
+export function createToolDrawerController({
+  withTicket,
+  showToast,
+  probeGatewayState,
+  getLifecyclePhase,
+  getDesktopSize,
+  isOverlayVisible,
+  setOverlayVisible,
+  ensureUserControl,
+  isCompactViewport,
+  onOpenCollapseCompactUi,
+  onDrawerOpenChange,
+} = {}) {
+  const toolDrawer = document.getElementById("toolDrawer");
+  const drawerCloseBtn = document.getElementById("drawerCloseBtn");
+  const drawerTabs = document.getElementById("drawerTabs");
+
+  // Files tab elements
+  const drawerJumpDownloads = document.getElementById("drawerJumpDownloads");
+  const drawerJumpRoot = document.getElementById("drawerJumpRoot");
+  const drawerNewFolderBtn = document.getElementById("drawerNewFolderBtn");
+  const drawerFilesRefresh = document.getElementById("drawerFilesRefresh");
+  const drawerBreadcrumb = document.getElementById("drawerBreadcrumb");
+  const drawerDropZone = document.getElementById("drawerDropZone");
+  const drawerUploadBtn = document.getElementById("drawerUploadBtn");
+  const drawerFileInput = document.getElementById("drawerFileInput");
+  const drawerUploadStatus = document.getElementById("drawerUploadStatus");
+  const drawerFileList = document.getElementById("drawerFileList");
+  const drawerInlineDialog = document.getElementById("drawerInlineDialog");
+  const drawerDialogTitle = document.getElementById("drawerDialogTitle");
+  const drawerDialogDesc = document.getElementById("drawerDialogDesc");
+  const drawerDialogInput = document.getElementById("drawerDialogInput");
+  const drawerDialogCancelBtn = document.getElementById("drawerDialogCancelBtn");
+  const drawerDialogConfirmBtn = document.getElementById("drawerDialogConfirmBtn");
+
+  // Preview modal overlay elements
+  const previewBackdrop = document.getElementById("drawerPreviewBackdrop");
+  const previewTitle = document.getElementById("drawerPreviewTitle");
+  const previewMeta = document.getElementById("drawerPreviewMeta");
+  const previewZoomBtn = document.getElementById("drawerPreviewZoomBtn");
+  const previewCopyBtn = document.getElementById("drawerPreviewCopyBtn");
+  const previewDownloadLink = document.getElementById("drawerPreviewDownloadLink");
+  const previewCloseBtn = document.getElementById("drawerPreviewCloseBtn");
+  const previewBody = document.getElementById("drawerPreviewBody");
+
+  // Clipboard tab & takeover sync hint elements
+  const drawerClipStatus = document.getElementById("drawerClipStatus");
+  const drawerClipText = document.getElementById("drawerClipText");
+  const drawerClipPullBtn = document.getElementById("drawerClipPullBtn");
+  const drawerClipCopyLocalBtn = document.getElementById("drawerClipCopyLocalBtn");
+  const drawerClipReadLocalBtn = document.getElementById("drawerClipReadLocalBtn");
+  const drawerClipPushBtn = document.getElementById("drawerClipPushBtn");
+  const drawerClipPushPasteBtn = document.getElementById("drawerClipPushPasteBtn");
+  const clipSyncHint = document.getElementById("clipSyncHint");
+  const clipSyncPullBtn = document.getElementById("clipSyncPullBtn");
+  const clipSyncOpenBtn = document.getElementById("clipSyncOpenBtn");
+  const clipSyncCloseBtn = document.getElementById("clipSyncCloseBtn");
+
+  // Terminal tab elements
+  const drawerTermForm = document.getElementById("drawerTermForm");
+  const drawerCmdInput = document.getElementById("drawerCmdInput");
+  const drawerCmdRunBtn = document.getElementById("drawerCmdRunBtn");
+  const drawerTermExit = document.getElementById("drawerTermExit");
+  const drawerTermDuration = document.getElementById("drawerTermDuration");
+  const drawerTermCopyBtn = document.getElementById("drawerTermCopyBtn");
+  const drawerTermClearBtn = document.getElementById("drawerTermClearBtn");
+  const drawerTermOut = document.getElementById("drawerTermOut");
+
+  // Settings / Status tab elements
+  const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
+  const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
+  const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
+  const drawerStateGrid = document.getElementById("drawerStateGrid");
+
+  let toolDrawerOpen = false;
+  let activeDrawerTab = "files";
+  let serverAutoOverlay = true;
+  let lastGatewayState = null;
+  let drawerWorkspaceRoot = "/workspace";
+  let drawerCurrentDir = "";
+  let drawerFilesLoadedOnce = false;
+  let drawerFocusBeforeOpen = null;
+  const drawerCmdHistory = [];
+  let drawerCmdHistIdx = -1;
+
+  // Dialog & preview state
+  let activeDialogResolve = null;
+  let previewOpen = false;
+  let previewObjectUrl = null;
+  let previewCurrentText = "";
+  let previewImgZoomed = false;
+  let clipHintTimer = null;
+
+  function syncSettingsUi() {
+    if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
+    if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+  }
+
+  function renderStateGrid(state) {
+    if (!drawerStateGrid) return;
+    const s = state || lastGatewayState;
+    drawerStateGrid.textContent = "";
+    if (!s) {
+      const empty = document.createElement("div");
+      empty.className = "drawer-empty";
+      empty.textContent = "加载状态中…";
+      drawerStateGrid.appendChild(empty);
+      return;
+    }
+    const addRow = (label, valueOrNode) => {
+      const k = document.createElement("div");
+      k.className = "k";
+      k.textContent = label;
+      const v = document.createElement("div");
+      v.className = "v";
+      if (valueOrNode instanceof Node) v.appendChild(valueOrNode);
+      else v.textContent = String(valueOrNode ?? "-");
+      drawerStateGrid.appendChild(k);
+      drawerStateGrid.appendChild(v);
+    };
+
+    const desk = getDesktopSize?.() || { width: 1280, height: 800 };
+    addRow("镜像版本", s.version ? `v${s.version}` : "legacy");
+    addRow("镜像 SHA", formatShortSha(s.imageSha));
+    addRow("构建时间", s.builtAt || "开发构建");
+    addRow("运行模式", s.ephemeral ? "临时模式 (Ephemeral)" : "持久化模式 (Persistent)");
+    addRow("分辨率", `${s.width || desk.width}×${s.height || desk.height}`);
+    addRow("Dock 任务栏", s.hideDock ? "自动隐藏 (autohide=1)" : "常驻显示 (autohide=0)");
+    addRow("时区 (TZ)", s.timezone || "默认 (UTC)");
+    addRow("语言 (LANG)", s.lang || "C.UTF-8");
+    addRow("浏览器代理", s.proxyConfigured ? (s.proxyRedacted || "已配置（已脱敏）") : "未配置");
+    const idleMin = Number(s.idleTimeoutMs) > 0 ? `${Math.round(s.idleTimeoutMs / 60000)} 分钟` : "已关闭";
+    const idleCur = Number.isFinite(Number(s.idleMs)) ? `（已闲置 ${Math.round(s.idleMs / 1000)}s）` : "";
+    addRow("闲置关机", `${idleMin}${Number(s.idleTimeoutMs) > 0 ? idleCur : ""}`);
+
+    const h = s.health || {};
+    const pills = document.createElement("div");
+    pills.className = "drawer-health-pills";
+    for (const [lbl, ok] of [
+      ["Ready", Boolean(h.ready)],
+      ["Chrome", Boolean(h.chrome)],
+      ["Viewer", Boolean(h.viewer)],
+      ["Daemon", Boolean(h.runtime)],
+    ]) {
+      const sp = document.createElement("span");
+      sp.className = `drawer-pill ${ok ? "ok" : "warn"}`;
+      sp.textContent = ok ? `${lbl}: OK` : `${lbl}: --`;
+      pills.appendChild(sp);
+    }
+    addRow("服务健康", pills);
+  }
+
+  async function refreshState() {
+    const probe = await probeGatewayState?.();
+    if (probe?.reachable && probe.data) {
+      applyGatewayStateMeta(probe.data);
+    }
+  }
+
+  function applyGatewayStateMeta(data) {
+    if (!data || typeof data !== "object") return;
+    lastGatewayState = data;
+    if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
+    if (typeof data.workspaceDir === "string" && data.workspaceDir) {
+      drawerWorkspaceRoot = data.workspaceDir;
+      if (drawerJumpRoot) drawerJumpRoot.textContent = drawerWorkspaceRoot;
+    }
+    syncSettingsUi();
+    renderStateGrid(data);
+  }
+
+  // -------------------------------------------------------------------------
+  // In-Drawer Inline Dialog (New Folder / Rename / Delete Confirm — no native prompt/confirm)
+  // -------------------------------------------------------------------------
+  function closeInlineDialog(result = null) {
+    if (drawerInlineDialog) drawerInlineDialog.hidden = true;
+    const resolveFn = activeDialogResolve;
+    activeDialogResolve = null;
+    if (resolveFn) resolveFn(result);
+  }
+
+  function openInlineDialog({
+    title,
+    desc = "",
+    inputValue = null,
+    placeholder = "",
+    confirmLabel = "确认",
+    danger = false,
+  }) {
+    closeInlineDialog(null);
+    return new Promise((resolveDialog) => {
+      activeDialogResolve = resolveDialog;
+      drawerDialogTitle.textContent = title;
+      drawerDialogDesc.textContent = desc;
+      drawerDialogDesc.hidden = !desc;
+      const needsInput = inputValue !== null;
+      drawerDialogInput.hidden = !needsInput;
+      if (needsInput) {
+        drawerDialogInput.value = String(inputValue);
+        drawerDialogInput.placeholder = placeholder;
+      }
+      drawerDialogConfirmBtn.textContent = confirmLabel;
+      drawerDialogConfirmBtn.className = danger ? "drawer-btn danger" : "drawer-btn primary";
+      drawerInlineDialog.hidden = false;
+      if (needsInput) {
+        drawerDialogInput.focus();
+        drawerDialogInput.select();
+      } else {
+        drawerDialogConfirmBtn.focus();
+      }
+    });
+  }
+
+  drawerDialogCancelBtn?.addEventListener("click", () => closeInlineDialog(null));
+  drawerDialogConfirmBtn?.addEventListener("click", () => {
+    if (drawerDialogInput && !drawerDialogInput.hidden) {
+      closeInlineDialog(drawerDialogInput.value);
+    } else {
+      closeInlineDialog(true);
+    }
+  });
+  drawerDialogInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      closeInlineDialog(drawerDialogInput.value);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Read-only Safe File Preview Modal (Text + Raster Image Zoom)
+  // -------------------------------------------------------------------------
+  function closePreviewModal() {
+    previewOpen = false;
+    previewCurrentText = "";
+    previewImgZoomed = false;
+    if (previewObjectUrl) {
+      try { URL.revokeObjectURL(previewObjectUrl); } catch {}
+      previewObjectUrl = null;
+    }
+    if (previewBackdrop) previewBackdrop.style.display = "none";
+    if (previewBody) previewBody.textContent = "";
+  }
+
+  async function openFilePreview(item) {
+    if (!item || item.type !== "file") return;
+    closePreviewModal();
+    previewOpen = true;
+    previewTitle.textContent = item.name;
+    previewMeta.textContent = "加载预览中…";
+    previewZoomBtn.hidden = true;
+    previewCopyBtn.hidden = true;
+    previewDownloadLink.href = withTicket(`./files/download?path=${encodeURIComponent(item.relPath)}`);
+    previewDownloadLink.download = item.name;
+    previewBody.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "drawer-empty";
+    loading.textContent = "正在安全读取文件预览…";
+    previewBody.appendChild(loading);
+    previewBackdrop.style.display = "flex";
+    previewBackdrop.focus({ preventScroll: true });
+
+    try {
+      const res = await fetch(withTicket(`./files/preview?path=${encodeURIComponent(item.relPath)}`), {
+        cache: "no-store",
+      });
+      if (!previewOpen) return;
+      const ctype = (res.headers.get("content-type") || "").toLowerCase();
+
+      if (res.ok && ctype.startsWith("image/")) {
+        const blob = await res.blob();
+        if (!previewOpen) return;
+        previewObjectUrl = URL.createObjectURL(blob);
+        previewMeta.textContent = `${ctype.split(";")[0]} · ${formatBytesHuman(blob.size)}`;
+        previewZoomBtn.hidden = false;
+        previewZoomBtn.textContent = "放大 2x";
+        previewBody.textContent = "";
+        const wrap = document.createElement("div");
+        wrap.className = "preview-img-wrap";
+        const img = document.createElement("img");
+        img.className = "preview-img";
+        img.alt = item.name;
+        img.src = previewObjectUrl;
+        img.addEventListener("click", () => {
+          previewImgZoomed = !previewImgZoomed;
+          img.classList.toggle("zoomed", previewImgZoomed);
+          previewZoomBtn.textContent = previewImgZoomed ? "适应窗口" : "放大 2x";
+        });
+        wrap.appendChild(img);
+        previewBody.appendChild(wrap);
+        return;
+      }
+
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        previewMeta.textContent = `无法在线预览 (${res.status})`;
+        previewBody.textContent = "";
+        const msg = document.createElement("div");
+        msg.className = "drawer-empty";
+        msg.textContent = data.error || `暂不支持预览该文件（HTTP ${res.status}），请点击右上角下载。`;
+        previewBody.appendChild(msg);
+        return;
+      }
+
+      previewCurrentText = String(data.content || "");
+      const truncNote = data.truncated ? ` · 已截断至 ${formatBytesHuman(data.bytes)} / 共 ${formatBytesHuman(data.totalBytes)}` : "";
+      previewMeta.textContent = `${data.mime || "text/plain"} · ${formatBytesHuman(data.bytes)}${truncNote}`;
+      previewCopyBtn.hidden = false;
+      previewBody.textContent = "";
+      const pre = document.createElement("pre");
+      pre.className = "preview-text";
+      pre.textContent = previewCurrentText;
+      previewBody.appendChild(pre);
+    } catch (err) {
+      if (!previewOpen) return;
+      previewMeta.textContent = "预览失败";
+      previewBody.textContent = "";
+      const msg = document.createElement("div");
+      msg.className = "drawer-empty";
+      msg.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
+      previewBody.appendChild(msg);
+    }
+  }
+
+  previewCloseBtn?.addEventListener("click", closePreviewModal);
+  previewBackdrop?.addEventListener("click", (e) => {
+    if (e.target === previewBackdrop) closePreviewModal();
+  });
+  previewZoomBtn?.addEventListener("click", () => {
+    const img = previewBody?.querySelector("img.preview-img");
+    if (!img) return;
+    previewImgZoomed = !previewImgZoomed;
+    img.classList.toggle("zoomed", previewImgZoomed);
+    previewZoomBtn.textContent = previewImgZoomed ? "适应窗口" : "放大 2x";
+  });
+  previewCopyBtn?.addEventListener("click", async () => {
+    if (!previewCurrentText) return;
+    try {
+      await navigator.clipboard?.writeText(previewCurrentText);
+      showToast("已复制预览文本", 1500);
+    } catch {
+      showToast("浏览器拒绝自动复制，请在预览区手动选中复制", 2000);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Files Tab: Listing, Upload, Mkdir, Rename, Delete
+  // -------------------------------------------------------------------------
+  function renderBreadcrumb(listing) {
+    drawerBreadcrumb.textContent = "";
+    const rootBtn = document.createElement("button");
+    rootBtn.type = "button";
+    rootBtn.textContent = listing.root || drawerWorkspaceRoot;
+    rootBtn.addEventListener("click", () => void loadFiles(""));
+    drawerBreadcrumb.appendChild(rootBtn);
+    const rel = listing.relDir || "";
+    if (!rel) return;
+    const parts = rel.split("/").filter(Boolean);
+    let acc = "";
+    for (const seg of parts) {
+      const sep = document.createElement("span");
+      sep.textContent = "/";
+      drawerBreadcrumb.appendChild(sep);
+      acc = acc ? `${acc}/${seg}` : seg;
+      const targetRel = acc;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = seg;
+      btn.addEventListener("click", () => void loadFiles(targetRel));
+      drawerBreadcrumb.appendChild(btn);
+    }
+  }
+
+  async function handleMkdir() {
+    const name = await openInlineDialog({
+      title: "新建文件夹",
+      desc: `将在 ${drawerCurrentDir ? `${drawerWorkspaceRoot}/${drawerCurrentDir}` : drawerWorkspaceRoot} 中创建`,
+      inputValue: "",
+      placeholder: "输入文件夹名称…",
+      confirmLabel: "创建",
+    });
+    if (typeof name !== "string" || !name.trim()) return;
+    try {
+      const res = await fetch(withTicket("./files/mkdir"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ dir: drawerCurrentDir, name: name.trim() }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        showToast(`新建失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        return;
+      }
+      showToast(`已创建文件夹 ${data.name}`, 1600);
+      await loadFiles(drawerCurrentDir, { fallbackToRoot: true });
+    } catch (err) {
+      showToast(`新建失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+    }
+  }
+
+  async function handleRename(item) {
+    const nextName = await openInlineDialog({
+      title: `重命名 ${item.type === "dir" ? "文件夹" : "文件"}`,
+      desc: `原路径：${item.relPath}`,
+      inputValue: item.name,
+      placeholder: "输入新名称…",
+      confirmLabel: "重命名",
+    });
+    if (typeof nextName !== "string" || !nextName.trim() || nextName.trim() === item.name) return;
+    try {
+      const res = await fetch(withTicket("./files/rename"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path: item.relPath, newName: nextName.trim() }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        showToast(`重命名失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        return;
+      }
+      showToast(`已重命名为 ${data.name}`, 1600);
+      await loadFiles(drawerCurrentDir, { fallbackToRoot: true });
+    } catch (err) {
+      showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+    }
+  }
+
+  async function handleDelete(item) {
+    const confirmed = await openInlineDialog({
+      title: `确认删除${item.type === "dir" ? "文件夹" : "文件"}？`,
+      desc: item.type === "dir"
+        ? `将永久删除目录及其内部全部文件：${item.relPath}`
+        : `将永久删除文件：${item.relPath}`,
+      inputValue: null,
+      confirmLabel: "确认删除",
+      danger: true,
+    });
+    if (confirmed !== true) return;
+    try {
+      const res = await fetch(withTicket(`./files?path=${encodeURIComponent(item.relPath)}`), {
+        method: "DELETE",
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        showToast(`删除失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        return;
+      }
+      showToast(`已删除 ${item.name}`, 1600);
+      await loadFiles(drawerCurrentDir, { fallbackToRoot: true });
+    } catch (err) {
+      showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+    }
+  }
+
+  function renderFileList(listing) {
+    drawerFileList.textContent = "";
+    const entries = Array.isArray(listing.entries) ? listing.entries : [];
+    if (entries.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "drawer-empty";
+      empty.textContent = "当前目录为空，可新建文件夹或拖拽/点击上方按钮上传文件。";
+      drawerFileList.appendChild(empty);
+      return;
+    }
+    for (const item of entries) {
+      const row = document.createElement("div");
+      row.className = "drawer-file-item";
+      const main = document.createElement(item.type === "dir" ? "button" : "div");
+      if (item.type === "dir") main.type = "button";
+      main.className = `drawer-file-main${item.type === "dir" ? " dir" : ""}`;
+      const nameEl = document.createElement("div");
+      nameEl.className = "drawer-file-name";
+      nameEl.textContent = `${item.type === "dir" ? "📁 " : "📄 "}${item.name}`;
+      nameEl.title = item.name;
+      const metaEl = document.createElement("div");
+      metaEl.className = "drawer-file-meta";
+      metaEl.textContent = item.type === "dir"
+        ? `目录 · ${formatShortTime(item.mtime)}`
+        : `${formatBytesHuman(item.size)} · ${formatShortTime(item.mtime)}`;
+      main.appendChild(nameEl);
+      main.appendChild(metaEl);
+      if (item.type === "dir") {
+        main.addEventListener("click", () => void loadFiles(item.relPath));
+      }
+      row.appendChild(main);
+
+      const actions = document.createElement("div");
+      actions.className = "drawer-file-actions";
+
+      if (item.type === "file") {
+        const prevBtn = document.createElement("button");
+        prevBtn.type = "button";
+        prevBtn.className = "drawer-btn mini";
+        prevBtn.textContent = "预览";
+        prevBtn.addEventListener("click", () => void openFilePreview(item));
+        actions.appendChild(prevBtn);
+
+        const dlLink = document.createElement("a");
+        dlLink.className = "drawer-btn mini";
+        dlLink.textContent = "下载";
+        dlLink.href = withTicket(`./files/download?path=${encodeURIComponent(item.relPath)}`);
+        dlLink.download = item.name;
+        actions.appendChild(dlLink);
+      }
+
+      if (!item.protected) {
+        const renBtn = document.createElement("button");
+        renBtn.type = "button";
+        renBtn.className = "drawer-btn mini";
+        renBtn.textContent = "改名";
+        renBtn.title = "重命名";
+        renBtn.addEventListener("click", () => void handleRename(item));
+        actions.appendChild(renBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "drawer-btn mini danger";
+        delBtn.textContent = "删";
+        delBtn.title = "删除";
+        delBtn.addEventListener("click", () => void handleDelete(item));
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(actions);
+      drawerFileList.appendChild(row);
+    }
+  }
+
+  async function loadFiles(dirRel = drawerCurrentDir, { fallbackToRoot = false } = {}) {
+    drawerFilesRefresh.disabled = true;
+    try {
+      const qs = dirRel ? `?dir=${encodeURIComponent(dirRel)}` : "";
+      const res = await fetch(withTicket(`./files${qs}`), { cache: "no-store" });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        if (fallbackToRoot && dirRel) {
+          await loadFiles("", { fallbackToRoot: false });
+          return;
+        }
+        drawerFileList.textContent = "";
+        const errDiv = document.createElement("div");
+        errDiv.className = "drawer-empty";
+        errDiv.textContent = `加载失败：${data.error || `HTTP ${res.status}`}`;
+        drawerFileList.appendChild(errDiv);
+        return;
+      }
+      drawerFilesLoadedOnce = true;
+      drawerCurrentDir = data.relDir || "";
+      if (data.root) drawerWorkspaceRoot = data.root;
+      renderBreadcrumb(data);
+      renderFileList(data);
+    } catch (err) {
+      drawerFileList.textContent = "";
+      const errDiv = document.createElement("div");
+      errDiv.className = "drawer-empty";
+      errDiv.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
+      drawerFileList.appendChild(errDiv);
+    } finally {
+      drawerFilesRefresh.disabled = false;
+    }
+  }
+
+  async function uploadFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    drawerUploadBtn.disabled = true;
+    const targetDir = drawerCurrentDir || "downloads";
+    let okCount = 0;
+    let lastErr = "";
+    for (let i = 0; i < files.length; i += 1) {
+      const f = files[i];
+      drawerUploadStatus.textContent = `正在上传 (${i + 1}/${files.length}): ${f.name} (${formatBytesHuman(f.size)})…`;
+      try {
+        const qs = new URLSearchParams({ dir: targetDir, name: f.name });
+        const res = await fetch(withTicket(`./files/upload?${qs.toString()}`), {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body: f,
+        });
+        const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+        if (!res.ok || data.ok === false) {
+          lastErr = `${f.name}: ${data.error || `HTTP ${res.status}`}`;
+        } else {
+          okCount += 1;
+        }
+      } catch (err) {
+        lastErr = `${f.name}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    drawerUploadBtn.disabled = false;
+    drawerUploadStatus.textContent = lastErr
+      ? `上传完成 ${okCount}/${files.length}（失败：${lastErr}）`
+      : `已上传 ${okCount} 个文件到 ${targetDir}`;
+    await loadFiles(targetDir, { fallbackToRoot: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // Clipboard Tab (Cloud <-> Local Bidirectional Sync)
+  // -------------------------------------------------------------------------
+  async function tryCopyTextToLocalClipboard(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    if (drawerClipText) {
+      try {
+        drawerClipText.focus();
+        drawerClipText.select();
+        if (document.execCommand?.("copy")) return true;
+      } catch {}
+    }
+    return false;
+  }
+
+  async function pullCloudClipboard({ autoCopy = true, notifyToast = true } = {}) {
+    if (drawerClipPullBtn) drawerClipPullBtn.disabled = true;
+    if (drawerClipStatus) drawerClipStatus.textContent = "正在从云端拉取剪贴板…";
+    try {
+      const res = await fetch(withTicket("./clipboard"), { cache: "no-store" });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        const errMsg = data.error || `HTTP ${res.status}`;
+        if (drawerClipStatus) drawerClipStatus.textContent = `拉取失败：${errMsg}`;
+        if (notifyToast) showToast(`拉取云端剪贴板失败：${errMsg}`, 2200);
+        return { ok: false, error: errMsg };
+      }
+      const text = String(data.text || "");
+      const bytes = Number(data.bytes) || 0;
+      if (drawerClipText) drawerClipText.value = text;
+      if (!text) {
+        if (drawerClipStatus) drawerClipStatus.textContent = "云端剪贴板当前为空";
+        if (notifyToast) showToast("云端剪贴板为空", 1600);
+        return { ok: true, text: "", bytes: 0 };
+      }
+      let copied = false;
+      if (autoCopy) {
+        copied = await tryCopyTextToLocalClipboard(text);
+      }
+      const truncHint = data.truncated ? "（已截断至 256 KiB）" : "";
+      if (copied) {
+        if (drawerClipStatus) drawerClipStatus.textContent = `已拉取并复制到本机（${formatBytesHuman(bytes)}）${truncHint}`;
+        if (notifyToast) showToast(`已同步云端剪贴板到本机（${formatBytesHuman(bytes)}）`, 1800);
+      } else {
+        if (drawerClipStatus) drawerClipStatus.textContent = `已拉取（${formatBytesHuman(bytes)}）${truncHint}，浏览器限制自动写入，请点「选中复制」`;
+        if (notifyToast) showToast("已拉取云端内容到抽屉，请点击「选中复制」", 2200);
+      }
+      return { ok: true, text, bytes, copied };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (drawerClipStatus) drawerClipStatus.textContent = `网络异常：${errMsg}`;
+      if (notifyToast) showToast(`拉取失败：${errMsg}`, 2200);
+      return { ok: false, error: errMsg };
+    } finally {
+      if (drawerClipPullBtn) drawerClipPullBtn.disabled = false;
+    }
+  }
+
+  async function pushClipboardToCloud({ paste = false } = {}) {
+    const text = drawerClipText ? drawerClipText.value : "";
+    if (drawerClipPushBtn) drawerClipPushBtn.disabled = true;
+    if (drawerClipPushPasteBtn) drawerClipPushPasteBtn.disabled = true;
+    if (drawerClipStatus) drawerClipStatus.textContent = paste ? "正在写入云端并粘贴…" : "正在写入云端剪贴板…";
+    try {
+      if (paste && typeof ensureUserControl === "function") {
+        await ensureUserControl();
+      }
+      const res = await fetch(withTicket("./clipboard"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text, paste: Boolean(paste) }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        const errMsg = data.error || `HTTP ${res.status}`;
+        if (drawerClipStatus) drawerClipStatus.textContent = `写入失败：${errMsg}`;
+        showToast(`写入云端剪贴板失败：${errMsg}`, 2200);
+        return { ok: false, error: errMsg };
+      }
+      const sizeStr = formatBytesHuman(data.bytes || 0);
+      if (paste && data.pasted) {
+        if (drawerClipStatus) drawerClipStatus.textContent = `已写入云端（${sizeStr}）并发送 ${data.pasteChord || "Ctrl+V"}`;
+        showToast(`已写入云端剪贴板并粘贴（${sizeStr}）`, 1800);
+      } else {
+        if (drawerClipStatus) drawerClipStatus.textContent = `已写入云端剪贴板（${sizeStr}）`;
+        showToast(`已写入云端剪贴板（${sizeStr}）`, 1600);
+      }
+      return { ok: true, ...data };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (drawerClipStatus) drawerClipStatus.textContent = `网络异常：${errMsg}`;
+      showToast(`写入失败：${errMsg}`, 2200);
+      return { ok: false, error: errMsg };
+    } finally {
+      if (drawerClipPushBtn) drawerClipPushBtn.disabled = false;
+      if (drawerClipPushPasteBtn) drawerClipPushPasteBtn.disabled = false;
+    }
+  }
+
+  function hideCopySyncHint() {
+    clearTimeout(clipHintTimer);
+    clipHintTimer = null;
+    if (clipSyncHint) clipSyncHint.style.display = "none";
+  }
+
+  function showCopySyncHint() {
+    if (!clipSyncHint || getLifecyclePhase?.() !== "running") return;
+    clearTimeout(clipHintTimer);
+    clipSyncHint.style.display = "flex";
+    clipHintTimer = setTimeout(() => {
+      hideCopySyncHint();
+    }, 6500);
+  }
+
+  // -------------------------------------------------------------------------
+  // Terminal Tab (Bounded /viewer/exec)
+  // -------------------------------------------------------------------------
+  async function runCommand(rawCmd) {
+    const cmd = String(rawCmd || "").trim();
+    if (!cmd) return;
+    if (drawerCmdHistory[drawerCmdHistory.length - 1] !== cmd) {
+      drawerCmdHistory.push(cmd);
+      if (drawerCmdHistory.length > 40) drawerCmdHistory.shift();
+    }
+    drawerCmdHistIdx = drawerCmdHistory.length;
+    drawerCmdRunBtn.disabled = true;
+    drawerTermExit.className = "";
+    drawerTermExit.textContent = "运行中…";
+    drawerTermDuration.textContent = "";
+    drawerTermOut.textContent = "";
+    const hdr = document.createElement("span");
+    hdr.className = "term-cmd";
+    hdr.textContent = `$ ${cmd}\n`;
+    drawerTermOut.appendChild(hdr);
+
+    try {
+      const res = await fetch(withTicket("./exec"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ command: cmd, timeoutMs: 30_000 }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, exitCode: 1, stderr: `HTTP ${res.status}` }));
+      const exitCode = Number.isFinite(Number(data.exitCode)) ? Number(data.exitCode) : (res.ok ? 0 : 1);
+      drawerTermExit.textContent = `exit ${exitCode}`;
+      drawerTermExit.className = exitCode === 0 && !data.timedOut ? "ok" : "err";
+      drawerTermDuration.textContent = Number.isFinite(Number(data.durationMs)) ? formatDurationMs(data.durationMs) : "";
+      if (data.stdout) {
+        drawerTermOut.appendChild(document.createTextNode(data.stdout));
+      }
+      if (data.stderr) {
+        const errSpan = document.createElement("span");
+        errSpan.className = "term-err";
+        errSpan.textContent = (data.stdout && !data.stdout.endsWith("\n") ? "\n" : "") + data.stderr;
+        drawerTermOut.appendChild(errSpan);
+      }
+      if (!data.stdout && !data.stderr && data.error) {
+        const errSpan = document.createElement("span");
+        errSpan.className = "term-err";
+        errSpan.textContent = String(data.error);
+        drawerTermOut.appendChild(errSpan);
+      }
+      drawerTermOut.scrollTop = drawerTermOut.scrollHeight;
+    } catch (err) {
+      drawerTermExit.textContent = "error";
+      drawerTermExit.className = "err";
+      const errSpan = document.createElement("span");
+      errSpan.className = "term-err";
+      errSpan.textContent = err instanceof Error ? err.message : String(err);
+      drawerTermOut.appendChild(errSpan);
+    } finally {
+      drawerCmdRunBtn.disabled = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Drawer Open / Close / Tab Switching
+  // -------------------------------------------------------------------------
+  function setTab(tabName) {
+    if (!["files", "clipboard", "terminal", "settings"].includes(tabName)) return;
+    activeDrawerTab = tabName;
+    for (const btn of drawerTabs.querySelectorAll("button[data-tab]")) {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    for (const pane of toolDrawer.querySelectorAll(".drawer-pane")) {
+      pane.classList.toggle("active", pane.dataset.pane === tabName);
+    }
+    if (tabName === "files") {
+      void loadFiles(drawerFilesLoadedOnce ? drawerCurrentDir : "downloads", { fallbackToRoot: true });
+    } else if (tabName === "clipboard") {
+      drawerClipText?.focus({ preventScroll: true });
+    } else if (tabName === "terminal") {
+      drawerCmdInput.focus({ preventScroll: true });
+    } else if (tabName === "settings") {
+      syncSettingsUi();
+      void refreshState();
+    }
+  }
+
+  function setOpen(open) {
+    const next = Boolean(open);
+    if (next === toolDrawerOpen) return;
+    toolDrawerOpen = next;
+    toolDrawer.classList.toggle("open", toolDrawerOpen);
+    toolDrawer.setAttribute("aria-hidden", toolDrawerOpen ? "false" : "true");
+    if (toolDrawerOpen) {
+      drawerFocusBeforeOpen = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (isCompactViewport?.()) {
+        onOpenCollapseCompactUi?.();
+      }
+      setTab(activeDrawerTab);
+      if (activeDrawerTab !== "terminal" && activeDrawerTab !== "clipboard") {
+        toolDrawer.focus({ preventScroll: true });
+      }
+    } else {
+      closeInlineDialog(null);
+      closePreviewModal();
+      if (toolDrawer.contains(document.activeElement)) {
+        document.activeElement.blur?.();
+      }
+      if (drawerFocusBeforeOpen && document.contains(drawerFocusBeforeOpen) && !toolDrawer.contains(drawerFocusBeforeOpen)) {
+        try { drawerFocusBeforeOpen.focus({ preventScroll: true }); } catch {}
+      }
+      drawerFocusBeforeOpen = null;
+    }
+    onDrawerOpenChange?.(toolDrawerOpen);
+  }
+
+  // Event isolation so drawer / preview modal / sync hint never leak events to X11 canvas
+  isolateElementEvents(toolDrawer, () => {
+    if (drawerInlineDialog && !drawerInlineDialog.hidden) {
+      closeInlineDialog(null);
+    } else {
+      setOpen(false);
+    }
+  });
+  isolateElementEvents(previewBackdrop, closePreviewModal);
+  isolateElementEvents(clipSyncHint, hideCopySyncHint);
+
+  drawerCloseBtn?.addEventListener("click", () => setOpen(false));
+  drawerTabs?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-tab]");
+    if (btn) setTab(btn.dataset.tab);
+  });
+
+  // Files tab listeners
+  drawerJumpDownloads?.addEventListener("click", () => void loadFiles("downloads", { fallbackToRoot: true }));
+  drawerJumpRoot?.addEventListener("click", () => void loadFiles(""));
+  drawerNewFolderBtn?.addEventListener("click", () => void handleMkdir());
+  drawerFilesRefresh?.addEventListener("click", () => void loadFiles(drawerCurrentDir, { fallbackToRoot: true }));
+  drawerUploadBtn?.addEventListener("click", () => drawerFileInput.click());
+  drawerFileInput?.addEventListener("change", () => {
+    if (drawerFileInput.files?.length) {
+      void uploadFiles(drawerFileInput.files);
+      drawerFileInput.value = "";
+    }
+  });
+  drawerDropZone?.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    drawerDropZone.classList.add("drag-over");
+  });
+  drawerDropZone?.addEventListener("dragleave", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    drawerDropZone.classList.remove("drag-over");
+  });
+  drawerDropZone?.addEventListener("drop", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    drawerDropZone.classList.remove("drag-over");
+    if (e.dataTransfer?.files?.length) {
+      void uploadFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Clipboard tab & sync hint listeners
+  drawerClipPullBtn?.addEventListener("click", () => void pullCloudClipboard({ autoCopy: true, notifyToast: true }));
+  drawerClipCopyLocalBtn?.addEventListener("click", async () => {
+    const text = drawerClipText?.value || "";
+    if (!text) {
+      showToast("文本框暂无可复制内容", 1500);
+      return;
+    }
+    const ok = await tryCopyTextToLocalClipboard(text);
+    showToast(ok ? "已复制到本机剪贴板" : "已全选内容，请按 Ctrl/Cmd+C 复制", 1800);
+  });
+  drawerClipReadLocalBtn?.addEventListener("click", async () => {
+    if (navigator.clipboard?.readText) {
+      try {
+        const localText = await navigator.clipboard.readText();
+        if (drawerClipText) drawerClipText.value = localText;
+        if (drawerClipStatus) drawerClipStatus.textContent = `已读取本机剪贴板（${formatBytesHuman(new TextEncoder().encode(localText).length)}）`;
+        showToast("已读取本机剪贴板，点击「写入云端」即可同步", 1800);
+        return;
+      } catch {}
+    }
+    drawerClipText?.focus();
+    showToast("浏览器限制自动读取，请在文本框内直接按 Ctrl/Cmd+V 粘贴", 2200);
+  });
+  drawerClipPushBtn?.addEventListener("click", () => void pushClipboardToCloud({ paste: false }));
+  drawerClipPushPasteBtn?.addEventListener("click", () => void pushClipboardToCloud({ paste: true }));
+
+  clipSyncPullBtn?.addEventListener("click", async () => {
+    hideCopySyncHint();
+    const res = await pullCloudClipboard({ autoCopy: true, notifyToast: true });
+    if (res.ok && res.text && !res.copied) {
+      setOpen(true);
+      setTab("clipboard");
+    }
+  });
+  clipSyncOpenBtn?.addEventListener("click", () => {
+    hideCopySyncHint();
+    setOpen(true);
+    setTab("clipboard");
+    void pullCloudClipboard({ autoCopy: false, notifyToast: false });
+  });
+  clipSyncCloseBtn?.addEventListener("click", hideCopySyncHint);
+
+  // Terminal tab listeners
+  for (const chip of toolDrawer.querySelectorAll(".drawer-chip[data-cmd]")) {
+    chip.addEventListener("click", () => {
+      const cmd = chip.dataset.cmd || "";
+      drawerCmdInput.value = cmd;
+      void runCommand(cmd);
+    });
+  }
+  drawerTermForm?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    void runCommand(drawerCmdInput.value);
+  });
+  drawerCmdInput?.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp" && drawerCmdHistory.length > 0) {
+      e.preventDefault();
+      drawerCmdHistIdx = Math.max(0, drawerCmdHistIdx - 1);
+      drawerCmdInput.value = drawerCmdHistory[drawerCmdHistIdx] || "";
+    } else if (e.key === "ArrowDown" && drawerCmdHistory.length > 0) {
+      e.preventDefault();
+      drawerCmdHistIdx = Math.min(drawerCmdHistory.length, drawerCmdHistIdx + 1);
+      drawerCmdInput.value = drawerCmdHistory[drawerCmdHistIdx] || "";
+    }
+  });
+  drawerTermCopyBtn?.addEventListener("click", async () => {
+    const txt = drawerTermOut.textContent || "";
+    if (!txt) return;
+    try {
+      await navigator.clipboard?.writeText(txt);
+      showToast("已复制终端输出", 1400);
+    } catch {
+      showToast("请手动选中终端输出复制", 1800);
+    }
+  });
+  drawerTermClearBtn?.addEventListener("click", () => {
+    drawerTermOut.textContent = "";
+    drawerTermExit.className = "";
+    drawerTermExit.textContent = "已清空";
+    drawerTermDuration.textContent = "";
+  });
+
+  // Settings tab listeners
+  drawerOverlayLocalToggle?.addEventListener("change", () => {
+    setOverlayVisible?.(drawerOverlayLocalToggle.checked, { persist: true });
+  });
+  drawerAutoOverlayServerToggle?.addEventListener("change", async () => {
+    const want = drawerAutoOverlayServerToggle.checked;
+    drawerAutoOverlayServerToggle.disabled = true;
+    try {
+      const res = await fetch(withTicket("./preferences"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ autoOverlay: want }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        serverAutoOverlay = Boolean(data.autoOverlay);
+        showToast(serverAutoOverlay ? "已开启容器自动标注推送" : "已关闭容器自动标注推送（handoff 警告条保留）", 2000);
+      } else {
+        drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+        showToast("切换服务端自动标注失败", 1800);
+      }
+    } catch {
+      drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+      showToast("网络异常，切换失败", 1800);
+    } finally {
+      drawerAutoOverlayServerToggle.disabled = false;
+      syncSettingsUi();
+    }
+  });
+  drawerStateRefreshBtn?.addEventListener("click", () => void refreshState());
+
+  syncSettingsUi();
+
+  return {
+    isOpen: () => toolDrawerOpen,
+    isPreviewOpen: () => previewOpen,
+    containsTarget: (node) =>
+      Boolean(
+        (node && toolDrawer?.contains(node)) ||
+        (node && previewBackdrop?.contains(node)) ||
+        (node && clipSyncHint?.contains(node)),
+      ),
+    setOpen,
+    setTab,
+    closePreviewModal,
+    pullCloudClipboard,
+    showCopySyncHint,
+    hideCopySyncHint,
+    applyGatewayStateMeta,
+    setServerAutoOverlay: (val) => {
+      serverAutoOverlay = Boolean(val);
+      syncSettingsUi();
+    },
+    syncSettingsUi,
+    refreshState,
+  };
+}

@@ -27,10 +27,12 @@ if [ ! -e "$RUNTIME_DIR/viewer/index.html" ] && [ -f "$RUNTIME_DIR/viewer.html" 
   mkdir -p "$RUNTIME_DIR/viewer"
   cp -f "$RUNTIME_DIR/viewer.html" "$RUNTIME_DIR/viewer/index.html"
 fi
-if [ -f "$RUNTIME_DIR/viewer-math.mjs" ]; then
-  mkdir -p "$RUNTIME_DIR/viewer"
-  cp -f "$RUNTIME_DIR/viewer-math.mjs" "$RUNTIME_DIR/viewer/viewer-math.mjs"
-fi
+for _vmod in viewer-math.mjs viewer-overlay.mjs viewer-drawer.mjs live-audio.mjs; do
+  if [ -f "$RUNTIME_DIR/$_vmod" ]; then
+    mkdir -p "$RUNTIME_DIR/viewer"
+    cp -f "$RUNTIME_DIR/$_vmod" "$RUNTIME_DIR/viewer/$_vmod"
+  fi
+done
 if [ ! -e "$RUNTIME_DIR/viewer/core" ] && [ -d /usr/share/novnc/core ]; then
   ln -sfn /usr/share/novnc/core "$RUNTIME_DIR/viewer/core"
 fi

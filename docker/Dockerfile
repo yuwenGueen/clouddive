@@ -136,6 +136,9 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
        node /opt/clouddive/runtime/build-info.mjs --write /opt/clouddive/runtime/build-info.json \
     && cp -f /opt/clouddive/runtime/viewer.html /opt/clouddive/runtime/viewer/index.html \
     && cp -f /opt/clouddive/runtime/viewer-math.mjs /opt/clouddive/runtime/viewer/viewer-math.mjs \
+    && cp -f /opt/clouddive/runtime/viewer-overlay.mjs /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
+    && cp -f /opt/clouddive/runtime/viewer-drawer.mjs /opt/clouddive/runtime/viewer/viewer-drawer.mjs \
+    && cp -f /opt/clouddive/runtime/live-audio.mjs /opt/clouddive/runtime/viewer/live-audio.mjs \
     && ln -sfn /usr/share/novnc/core /opt/clouddive/runtime/viewer/core \
     && ln -sfn /usr/share/novnc/vendor /opt/clouddive/runtime/viewer/vendor \
     && chmod +x /opt/clouddive/runtime/boot.sh \
@@ -168,6 +171,9 @@ RUN node -v | grep -q '^v22\.' \
     && ffmpeg -hide_banner -formats | grep x11grab >/dev/null \
     && test -f /opt/clouddive/runtime/viewer/index.html \
     && test -f /opt/clouddive/runtime/viewer/viewer-math.mjs \
+    && test -f /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
+    && test -f /opt/clouddive/runtime/viewer/viewer-drawer.mjs \
+    && test -f /opt/clouddive/runtime/viewer/live-audio.mjs \
     && test ! -e /opt/clouddive/runtime/computer.py \
     && test ! -e /opt/clouddive/runtime/remote.py \
     && test ! -e /opt/clouddive/runtime/runtime.py \
@@ -180,6 +186,9 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
     && node --check /opt/clouddive/runtime/desktop-env.mjs \
     && node --check /opt/clouddive/runtime/viewer-tools.mjs \
+    && node --check /opt/clouddive/runtime/viewer-math.mjs \
+    && node --check /opt/clouddive/runtime/viewer-overlay.mjs \
+    && node --check /opt/clouddive/runtime/viewer-drawer.mjs \
     && node --check /opt/clouddive/runtime/resolution.mjs \
     && test -x /usr/local/bin/clouddive-boot \
     && bash -n /usr/local/bin/clouddive-chrome \

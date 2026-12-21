@@ -1455,10 +1455,17 @@ const MIME_TYPES = {
   ".ico": "image/x-icon",
 };
 
+const CLIENT_VIEWER_MODULES = new Set([
+  "/viewer-math.mjs",
+  "/viewer-overlay.mjs",
+  "/viewer-drawer.mjs",
+  "/live-audio.mjs",
+]);
+
 function viewerAssetPath(pathname) {
   if (pathname === "/viewer" || pathname === "/viewer/") return "/index.html";
   if (
-    /^\/viewer\/(?:index\.html|viewer-math\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
+    /^\/viewer\/(?:index\.html|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
     !pathname.includes("..")
   ) {
     return pathname.slice(7);
@@ -1884,7 +1891,7 @@ async function handle(req, res) {
   // Serve viewer static assets directly from Node
   const vPath = viewerAssetPath(url.pathname);
   if (vPath && (req.method === "GET" || req.method === "HEAD")) {
-    const isViewerModule = vPath === "/viewer-math.mjs" || vPath === "/live-audio.mjs";
+    const isViewerModule = CLIENT_VIEWER_MODULES.has(vPath);
     const isPublicStaticLib = isViewerModule || vPath.startsWith("/core/") || vPath.startsWith("/vendor/");
     if (!isPublicStaticLib && !viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     let fullPath = resolve(VIEWER_DIR, vPath.slice(1));

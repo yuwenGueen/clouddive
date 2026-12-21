@@ -332,32 +332,73 @@ try {
   assert.equal(execBadCwd.status, 403);
 
   // -------------------------------------------------------------------------
-  // 7. runtime/viewer.html: inline <script type="module"> syntax check + structural audit
+  // 7. Modular Viewer audit: viewer.html + viewer-drawer.mjs + viewer-overlay.mjs
   // -------------------------------------------------------------------------
   const viewerHtml = readFileSync(VIEWER_HTML_PATH, "utf8");
+  const drawerModPath = join(ROOT, "runtime", "viewer-drawer.mjs");
+  const overlayModPath = join(ROOT, "runtime", "viewer-overlay.mjs");
+  const drawerModSrc = readFileSync(drawerModPath, "utf8");
+  const overlayModSrc = readFileSync(overlayModPath, "utf8");
+
   const scriptMatch = viewerHtml.match(/<script type="module">([\s\S]*?)<\/script>/);
   assert.ok(scriptMatch, "Missing <script type=\"module\"> in runtime/viewer.html");
   const extractedScript = join(tmpRoot, "viewer-inline.mjs");
   writeFileSync(extractedScript, scriptMatch[1], "utf8");
-  const syntaxCheck = spawnSync(process.execPath, ["--check", extractedScript], { encoding: "utf8" });
-  assert.equal(syntaxCheck.status, 0, `viewer.html inline module failed node --check:\n${syntaxCheck.stderr}`);
+  for (const modFile of [extractedScript, drawerModPath, overlayModPath]) {
+    const syntaxCheck = spawnSync(process.execPath, ["--check", modFile], { encoding: "utf8" });
+    assert.equal(syntaxCheck.status, 0, `${modFile} failed node --check:\n${syntaxCheck.stderr}`);
+  }
 
-  // Structural & security guards on viewer.html
-  assert.equal(viewerHtml.includes("CLOUDDIVE_API_TOKEN"), false, "viewer.html must never reference CLOUDDIVE_API_TOKEN");
+  // Verify static serving of modular viewer assets & non-exposure of server-side viewer-tools.mjs
+  assert.equal((await fetch(`${base}/viewer/viewer-drawer.mjs`)).status, 200);
+  assert.equal((await fetch(`${base}/viewer/viewer-overlay.mjs`)).status, 200);
+  assert.notEqual((await fetch(`${base}/viewer/viewer-tools.mjs`)).status, 200);
+
+  // Import and unit-test pure helpers exported by viewer-overlay.mjs & viewer-drawer.mjs
+  const overlayMod = await import("../runtime/viewer-overlay.mjs");
+  const drawerMod = await import("../runtime/viewer-drawer.mjs");
+  assert.equal(overlayMod.isProtectedOverlayItem({ id: "handoff-callout", type: "callout", tone: "info" }), true);
+  assert.equal(overlayMod.isProtectedOverlayItem({ id: "w1", type: "callout", tone: "warning" }), true);
+  assert.equal(overlayMod.isProtectedOverlayItem({ id: "ai-cursor", type: "cursor" }), false);
+  assert.equal(
+    overlayMod.filterVisibleOverlays(
+      [{ id: "ai-cursor", type: "cursor" }, { id: "handoff-callout", type: "callout", tone: "warning" }],
+      false,
+    ).length,
+    1,
+  );
+  assert.equal(drawerMod.formatShortSha("abcdef1234567890abcdef1234567890abcdef12"), "abcdef12");
+  assert.equal(drawerMod.formatBytesHuman(2048), "2.0 KB");
+
+  // Structural & security guards across viewer.html + extracted ES modules
+  for (const [label, src] of [
+    ["viewer.html", viewerHtml],
+    ["viewer-drawer.mjs", drawerModSrc],
+    ["viewer-overlay.mjs", overlayModSrc],
+  ]) {
+    assert.equal(src.includes("CLOUDDIVE_API_TOKEN"), false, `${label} must never reference CLOUDDIVE_API_TOKEN`);
+  }
   assert.ok(viewerHtml.includes('id="toolsBtn"'), "Missing #toolsBtn in HUD");
   assert.ok(viewerHtml.includes('id="toolDrawer"') && viewerHtml.includes('aria-hidden="true"'), "Drawer must default hidden");
   assert.ok(viewerHtml.includes("let toolDrawerOpen = false;"), "Drawer state must default closed");
-  assert.ok(viewerHtml.includes("clouddive_viewer_overlay_visible"), "Missing localStorage persistence for overlay toggle");
-  assert.ok(viewerHtml.includes('params.get("overlay")'), "Missing ?overlay=0 URL param support");
-  assert.ok(viewerHtml.includes("function isProtectedOverlayItem("), "Missing handoff warning protection when hiding auto overlays");
+  assert.ok(viewerHtml.includes("./viewer-drawer.mjs") && viewerHtml.includes("./viewer-overlay.mjs"));
+  assert.ok(overlayModSrc.includes("clouddive_viewer_overlay_visible"), "Missing localStorage persistence for overlay toggle");
+  assert.ok(overlayModSrc.includes('params?.get?.("overlay")'), "Missing ?overlay=0 URL param support");
+  assert.ok(overlayModSrc.includes("export function isProtectedOverlayItem("), "Missing handoff warning protection when hiding auto overlays");
   assert.ok(viewerHtml.includes('id="drawerOverlayLocalToggle"') && viewerHtml.includes('id="drawerAutoOverlayServerToggle"'));
-  assert.ok(viewerHtml.includes('withTicket(`./files/upload?') && viewerHtml.includes('withTicket(`./files/download?path='));
-  assert.ok(viewerHtml.includes('withTicket("./exec")') && viewerHtml.includes('withTicket("./preferences")'));
-  assert.ok(viewerHtml.includes("evt.stopPropagation();"), "Drawer must stop pointer/key event propagation to X11 canvas");
+  assert.ok(viewerHtml.includes('data-tab="clipboard"') && viewerHtml.includes('id="drawerClipText"'));
+  assert.ok(viewerHtml.includes('id="drawerNewFolderBtn"') && viewerHtml.includes('id="drawerPreviewBackdrop"'));
+  assert.ok(viewerHtml.includes('id="clipSyncHint"') && viewerHtml.includes("showCopySyncHint()"));
+  assert.ok(drawerModSrc.includes('withTicket(`./files/upload?') && drawerModSrc.includes('withTicket(`./files/download?path='));
+  assert.ok(drawerModSrc.includes('withTicket("./files/mkdir")') && drawerModSrc.includes('withTicket("./files/rename")'));
+  assert.ok(drawerModSrc.includes('withTicket(`./files?path=') && drawerModSrc.includes('withTicket(`./files/preview?path='));
+  assert.ok(drawerModSrc.includes('withTicket("./clipboard")') && drawerModSrc.includes("镜像版本") && drawerModSrc.includes("镜像 SHA") && drawerModSrc.includes("构建时间"));
+  assert.ok(drawerModSrc.includes('withTicket("./exec")') && drawerModSrc.includes('withTicket("./preferences")'));
+  assert.ok(drawerModSrc.includes("evt.stopPropagation();"), "Drawer must stop pointer/key event propagation to X11 canvas");
 
   assert.equal(srvLogs.includes(proxyPass), false, "Server logs must never leak proxy password");
 
-  console.log("PASS test_viewer_tools.mjs (401 auth, cookie auth, /viewer/files traversal+symlink guard, raw+multipart upload+413, download headers, /viewer/exec scrubbing+timeout+activity, viewer.html syntax+drawer audit)");
+  console.log("PASS test_viewer_tools.mjs (401 auth, cookie auth, /viewer/files traversal+symlink guard, raw+multipart upload+413, download headers, /viewer/exec scrubbing+timeout+activity, modular viewer.html+drawer+overlay audit)");
 } finally {
   child.kill("SIGKILL");
   rmSync(tmpRoot, { recursive: true, force: true });

@@ -459,7 +459,81 @@
   .drawer-btn:hover { background: rgba(51, 65, 85, 0.92); color: #fff; }
   .drawer-btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
   .drawer-btn.primary:hover { background: #1d4ed8; }
+  .drawer-btn.danger { background: rgba(220, 38, 38, 0.22); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+  .drawer-btn.danger:hover { background: rgba(220, 38, 38, 0.42); color: #fff; }
+  .drawer-btn.mini { padding: 3px 6px; font-size: 11px; border-radius: 6px; }
   .drawer-btn:disabled { opacity: 0.5; cursor: wait; }
+  .drawer-file-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  #drawerInlineDialog {
+    padding: 9px 10px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(56, 189, 248, 0.45);
+    display: flex; flex-direction: column; gap: 7px; flex-shrink: 0;
+  }
+  #drawerInlineDialog[hidden] { display: none; }
+  #drawerDialogTitle { font-size: 12.5px; font-weight: 650; color: #f8fafc; }
+  #drawerDialogDesc { font-size: 11.5px; color: #cbd5e1; word-break: break-all; line-height: 1.4; }
+  #drawerDialogInput {
+    border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 8px;
+    background: rgba(2, 6, 23, 0.9); color: #f8fafc; padding: 6px 8px;
+    font-size: 12.5px; outline: none;
+  }
+  #drawerDialogInput:focus { border-color: #38bdf8; }
+  #drawerDialogActions { display: flex; justify-content: flex-end; gap: 6px; }
+  #drawerClipStatus { font-size: 11.5px; color: #94a3b8; min-height: 16px; }
+  #drawerClipText {
+    flex: 1; min-height: 140px; resize: none;
+    border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 10px;
+    background: rgba(2, 6, 23, 0.88); color: #f1f5f9; padding: 9px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5;
+    outline: none; user-select: text; -webkit-user-select: text;
+  }
+  #drawerClipText:focus { border-color: #38bdf8; }
+  #drawerPreviewBackdrop {
+    position: fixed; inset: 0; z-index: 35;
+    display: none; align-items: center; justify-content: center; padding: 18px;
+    background: rgba(2, 6, 23, 0.72);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    user-select: text; -webkit-user-select: text; touch-action: auto; outline: none;
+  }
+  #drawerPreviewModal {
+    width: min(860px, calc(100vw - 24px)); max-height: min(84vh, 760px);
+    display: flex; flex-direction: column; overflow: hidden;
+    border-radius: 14px; background: rgba(11, 17, 29, 0.96); color: #f1f5f9;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+  }
+  #drawerPreviewHead {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 10px 12px; border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(15, 23, 42, 0.85); flex-shrink: 0;
+  }
+  #drawerPreviewTitle { font-size: 13px; font-weight: 650; color: #f8fafc; word-break: break-all; }
+  #drawerPreviewMeta { font-size: 11px; color: #94a3b8; margin-right: auto; }
+  #drawerPreviewBody {
+    flex: 1; min-height: 160px; overflow: auto; padding: 12px;
+    background: rgba(2, 6, 23, 0.75);
+  }
+  .preview-text {
+    margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; line-height: 1.55; color: #e2e8f0;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .preview-img-wrap { display: flex; justify-content: center; align-items: flex-start; min-height: 100%; }
+  .preview-img {
+    max-width: 100%; max-height: 68vh; object-fit: contain; border-radius: 6px;
+    cursor: zoom-in; background: rgba(255, 255, 255, 0.04);
+  }
+  .preview-img.zoomed { max-width: none; max-height: none; width: auto; cursor: zoom-out; }
+  #clipSyncHint {
+    position: fixed; left: 50%; bottom: calc(20px + var(--cd-sab)); transform: translateX(-50%); z-index: 33;
+    display: none; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center;
+    padding: 7px 11px; border-radius: 999px;
+    background: rgba(13, 18, 28, 0.94); color: #e2e8f0;
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.52);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    font-size: 12px; pointer-events: auto;
+  }
   #drawerBreadcrumb {
     display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
     padding: 5px 8px; border-radius: 9px; background: rgba(255, 255, 255, 0.05);
@@ -669,8 +743,9 @@
   <div id="drawerHeader">
     <div id="drawerTabs" role="tablist">
       <button type="button" role="tab" data-tab="files" class="active" aria-selected="true">文件</button>
+      <button type="button" role="tab" data-tab="clipboard" aria-selected="false">剪贴板</button>
       <button type="button" role="tab" data-tab="terminal" aria-selected="false">终端</button>
-      <button type="button" role="tab" data-tab="settings" aria-selected="false">设置 / 状态</button>
+      <button type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
     </div>
     <button id="drawerCloseBtn" type="button" title="关闭工具抽屉 (Esc)" aria-label="关闭工具抽屉">✕</button>
   </div>
@@ -678,7 +753,17 @@
     <div class="drawer-row">
       <button id="drawerJumpDownloads" type="button" class="drawer-btn">downloads</button>
       <button id="drawerJumpRoot" type="button" class="drawer-btn">/workspace</button>
+      <button id="drawerNewFolderBtn" type="button" class="drawer-btn">+ 新建文件夹</button>
       <button id="drawerFilesRefresh" type="button" class="drawer-btn" style="margin-left:auto">刷新</button>
+    </div>
+    <div id="drawerInlineDialog" hidden>
+      <div id="drawerDialogTitle"></div>
+      <div id="drawerDialogDesc"></div>
+      <input id="drawerDialogInput" type="text" autocomplete="off" spellcheck="false">
+      <div id="drawerDialogActions">
+        <button id="drawerDialogCancelBtn" type="button" class="drawer-btn">取消</button>
+        <button id="drawerDialogConfirmBtn" type="button" class="drawer-btn primary">确认</button>
+      </div>
     </div>
     <div id="drawerBreadcrumb"></div>
     <div id="drawerDropZone">
@@ -688,6 +773,20 @@
     </div>
     <div id="drawerUploadStatus" role="status"></div>
     <div id="drawerFileList"></div>
+  </section>
+  <section id="drawerPaneClipboard" class="drawer-pane" role="tabpanel" data-pane="clipboard">
+    <div class="drawer-row">
+      <button id="drawerClipPullBtn" type="button" class="drawer-btn primary">从云端拉取并复制</button>
+      <button id="drawerClipCopyLocalBtn" type="button" class="drawer-btn">选中复制</button>
+    </div>
+    <div id="drawerClipStatus" role="status">支持云端 ↔ 本机双向 UTF-8 剪贴板同步（上限 256 KiB）</div>
+    <textarea id="drawerClipText" placeholder="点击「从云端拉取并复制」读取云桌面剪贴板，或粘贴文本后写入云端…" spellcheck="false"></textarea>
+    <div class="drawer-row">
+      <button id="drawerClipReadLocalBtn" type="button" class="drawer-btn">读取本机剪贴板</button>
+      <button id="drawerClipPushBtn" type="button" class="drawer-btn">写入云端</button>
+      <button id="drawerClipPushPasteBtn" type="button" class="drawer-btn primary">写入并粘贴 (Ctrl+V)</button>
+    </div>
+    <div class="drawer-hint">提示：接管画面时按 Ctrl/Cmd+C 将在底部出现一键拉取提示，不会强行弹出浏览器权限框。</div>
   </section>
   <section id="drawerPaneTerminal" class="drawer-pane" role="tabpanel" data-pane="terminal">
     <div class="drawer-chips">
@@ -737,6 +836,25 @@
     </div>
   </section>
 </aside>
+<div id="drawerPreviewBackdrop" role="dialog" aria-modal="true" aria-label="安全只读文件预览" tabindex="-1">
+  <div id="drawerPreviewModal">
+    <div id="drawerPreviewHead">
+      <span id="drawerPreviewTitle">文件预览</span>
+      <span id="drawerPreviewMeta"></span>
+      <button id="drawerPreviewZoomBtn" type="button" class="drawer-btn mini" hidden>放大 2x</button>
+      <button id="drawerPreviewCopyBtn" type="button" class="drawer-btn mini" hidden>复制文本</button>
+      <a id="drawerPreviewDownloadLink" class="drawer-btn mini" href="#" download>下载</a>
+      <button id="drawerPreviewCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭预览">✕</button>
+    </div>
+    <div id="drawerPreviewBody"></div>
+  </div>
+</div>
+<div id="clipSyncHint" role="status" aria-live="polite">
+  <span>已向云端发送复制</span>
+  <button id="clipSyncPullBtn" type="button" class="drawer-btn mini primary">拉取到本机</button>
+  <button id="clipSyncOpenBtn" type="button" class="drawer-btn mini">打开剪贴板</button>
+  <button id="clipSyncCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭提示">✕</button>
+</div>
 <div id="hud">
   <span id="dot"></span>
   <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
@@ -754,12 +872,13 @@
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
     <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
     <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
-    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（文件 / 终端 / 设置）">工具</button>
+    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（文件 / 剪贴板 / 终端 / 设置）">工具</button>
   </div>
 </div>
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
 import { createVoiceSession } from "./live-audio.mjs";
+import { createToolDrawerController } from "./viewer-drawer.mjs";
 import {
   DEFAULT_DESK_W,
   DEFAULT_DESK_H,
@@ -770,6 +889,7 @@ import {
   mapTouchDragToDesktopScroll,
   mapWheelToDesktopScroll,
 } from "./viewer-math.mjs";
+import { createOverlayRenderer, loadInitialOverlayVisibility } from "./viewer-overlay.mjs";
 
 let rfbCtorPromise = null;
 function loadRfbCtor() {
@@ -837,30 +957,6 @@ const modeBtn = document.getElementById("modeBtn");
 const zoomBtn = document.getElementById("zoomBtn");
 const kbBtn = document.getElementById("kbBtn");
 const toolsBtn = document.getElementById("toolsBtn");
-const toolDrawer = document.getElementById("toolDrawer");
-const drawerCloseBtn = document.getElementById("drawerCloseBtn");
-const drawerTabs = document.getElementById("drawerTabs");
-const drawerJumpDownloads = document.getElementById("drawerJumpDownloads");
-const drawerJumpRoot = document.getElementById("drawerJumpRoot");
-const drawerFilesRefresh = document.getElementById("drawerFilesRefresh");
-const drawerBreadcrumb = document.getElementById("drawerBreadcrumb");
-const drawerDropZone = document.getElementById("drawerDropZone");
-const drawerUploadBtn = document.getElementById("drawerUploadBtn");
-const drawerFileInput = document.getElementById("drawerFileInput");
-const drawerUploadStatus = document.getElementById("drawerUploadStatus");
-const drawerFileList = document.getElementById("drawerFileList");
-const drawerTermForm = document.getElementById("drawerTermForm");
-const drawerCmdInput = document.getElementById("drawerCmdInput");
-const drawerCmdRunBtn = document.getElementById("drawerCmdRunBtn");
-const drawerTermExit = document.getElementById("drawerTermExit");
-const drawerTermDuration = document.getElementById("drawerTermDuration");
-const drawerTermCopyBtn = document.getElementById("drawerTermCopyBtn");
-const drawerTermClearBtn = document.getElementById("drawerTermClearBtn");
-const drawerTermOut = document.getElementById("drawerTermOut");
-const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
-const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
-const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
-const drawerStateGrid = document.getElementById("drawerStateGrid");
 const mobileInput = document.getElementById("mobileInput");
 const toastEl = document.getElementById("toast");
 const reconnectBanner = document.getElementById("reconnectBanner");
@@ -977,36 +1073,9 @@ function autoCollapseHudIfMobile() {
 }
 
 // Mobile UI & viewport state
-const OVERLAY_STORAGE_KEY = "clouddive_viewer_overlay_visible";
-function parseOverlayVisibilityParam(raw) {
-  if (raw === null || raw === undefined) return null;
-  const norm = String(raw).trim().toLowerCase();
-  if (["0", "false", "off", "none"].includes(norm)) return false;
-  if (["1", "true", "on"].includes(norm)) return true;
-  return null;
-}
-function loadInitialViewerOverlayVisible() {
-  const fromUrl = parseOverlayVisibilityParam(params.get("overlay"));
-  if (fromUrl !== null) return fromUrl;
-  try {
-    const saved = window.localStorage?.getItem(OVERLAY_STORAGE_KEY);
-    if (saved === "0" || saved === "false") return false;
-    if (saved === "1" || saved === "true") return true;
-  } catch {}
-  return true;
-}
-let viewerOverlayVisible = loadInitialViewerOverlayVisible();
-let serverAutoOverlay = true;
-let lastOverlayItems = [];
-let lastGatewayState = null;
+const initialOverlayVisible = loadInitialOverlayVisibility(params);
 let toolDrawerOpen = false;
-let activeDrawerTab = "files";
-let drawerWorkspaceRoot = "/workspace";
-let drawerCurrentDir = "";
-let drawerFilesLoadedOnce = false;
-let drawerFocusBeforeOpen = null;
-const drawerCmdHistory = [];
-let drawerCmdHistIdx = -1;
+let toolDrawerCtrl = null;
 
 let hudCollapsed = isCompactViewport();
 let landscapeFill = params.get("landscape") === "1";
@@ -1161,7 +1230,8 @@ function stopConnectionsForInactive({ keepEventSource = false } = {}) {
   }
   connected = false;
   reconnectBanner.style.display = "none";
-  if (toolDrawerOpen) setToolDrawerOpen(false);
+  if (toolDrawerCtrl?.isOpen()) toolDrawerCtrl.setOpen(false);
+  toolDrawerCtrl?.hideCopySyncHint();
   void stopBuiltInVoice();
 }
 
@@ -1643,173 +1713,29 @@ function updateHud() {
 }
 
 // ---------------------------------------------------------------------------
-// Skydive SVG + HTML Overlay Renderer
+// Skydive SVG + HTML Overlay Renderer (delegated to ./viewer-overlay.mjs)
 // ---------------------------------------------------------------------------
-let lastCursorClickKey = "";
-let cursorEl = null;
-const calloutEls = new Map();
-
-function isProtectedOverlayItem(item) {
-  return Boolean(item && (item.id === "handoff-callout" || (item.type === "callout" && item.tone === "warning")));
-}
+const overlayRenderer = createOverlayRenderer({
+  overlayShapes,
+  overlayCallouts,
+  overlayCursorHost,
+  getDesktopSize: () => ({ width: DESK_W, height: DESK_H }),
+  syncOverlayRect,
+  initialVisible: initialOverlayVisible,
+  onVisibilityChange: ({ visible, silent }) => {
+    toolDrawerCtrl?.syncSettingsUi();
+    if (!silent) {
+      showToast(visible ? "已显示 Skydive 自动标注" : "已隐藏普通自动标注（handoff 警告条保留）", 2000);
+    }
+  },
+});
 
 function renderOverlays(items) {
-  syncOverlayRect();
-  lastOverlayItems = Array.isArray(items) ? items : [];
-  const list = viewerOverlayVisible
-    ? lastOverlayItems
-    : lastOverlayItems.filter((item) => isProtectedOverlayItem(item));
-  overlayShapes.innerHTML = "";
-  const activeCalloutIds = new Set();
+  overlayRenderer.render(items);
+}
 
-  let cursorItem = null;
-  for (const item of list) {
-    if (item.type === "box") {
-      const color = item.color || "#38bdf8";
-      const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
-      const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-      rect.setAttribute("x", String(item.x));
-      rect.setAttribute("y", String(item.y));
-      rect.setAttribute("width", String(item.width));
-      rect.setAttribute("height", String(item.height));
-      rect.setAttribute("rx", "8");
-      rect.setAttribute("fill", "rgba(56, 189, 248, 0.12)");
-      rect.setAttribute("stroke", color);
-      rect.setAttribute("stroke-width", "3");
-      if (item.pulse !== false) rect.setAttribute("class", "skydive-box-pulse");
-      g.appendChild(rect);
-      if (item.label) {
-        const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-        const tw = Math.min(320, item.label.length * 9 + 18);
-        const ly = Math.max(4, item.y - 28);
-        bg.setAttribute("x", String(item.x));
-        bg.setAttribute("y", String(ly));
-        bg.setAttribute("width", String(tw));
-        bg.setAttribute("height", "22");
-        bg.setAttribute("rx", "6");
-        bg.setAttribute("fill", color);
-        g.appendChild(bg);
-        const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
-        txt.setAttribute("x", String(item.x + 8));
-        txt.setAttribute("y", String(ly + 15));
-        txt.setAttribute("fill", "#08101c");
-        txt.setAttribute("font-size", "13");
-        txt.setAttribute("font-weight", "700");
-        txt.textContent = item.label;
-        g.appendChild(txt);
-      }
-      overlayShapes.appendChild(g);
-    } else if (item.type === "arrow") {
-      const color = item.color || "#38bdf8";
-      const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-      line.setAttribute("x1", String(item.fromX));
-      line.setAttribute("y1", String(item.fromY));
-      line.setAttribute("x2", String(item.toX));
-      line.setAttribute("y2", String(item.toY));
-      line.setAttribute("stroke", color);
-      line.setAttribute("stroke-width", "4");
-      line.setAttribute("stroke-linecap", "round");
-      line.setAttribute("marker-end", "url(#cdArrowHead)");
-      overlayShapes.appendChild(line);
-      if (item.label) {
-        const mx = (item.fromX + item.toX) / 2;
-        const my = (item.fromY + item.toY) / 2 - 10;
-        const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
-        txt.setAttribute("x", String(mx));
-        txt.setAttribute("y", String(Math.max(18, my)));
-        txt.setAttribute("text-anchor", "middle");
-        txt.setAttribute("fill", "#f8fafc");
-        txt.setAttribute("font-size", "14");
-        txt.setAttribute("font-weight", "600");
-        txt.setAttribute("paint-order", "stroke");
-        txt.setAttribute("stroke", "#090b10");
-        txt.setAttribute("stroke-width", "4");
-        txt.textContent = item.label;
-        overlayShapes.appendChild(txt);
-      }
-    } else if (item.type === "callout") {
-      const id = String(item.id || "ai-callout");
-      activeCalloutIds.add(id);
-      const pos = item.position || "top";
-      const tone = item.tone || "action";
-      const sig = JSON.stringify([
-        pos,
-        tone,
-        item.title || "",
-        item.text || "",
-        item.step || 0,
-        item.totalSteps || 0,
-        item.x ?? null,
-        item.y ?? null,
-      ]);
-      let div = calloutEls.get(id);
-      if (!div || div.dataset.overlaySig !== sig) {
-        if (!div) {
-          div = document.createElement("div");
-          calloutEls.set(id, div);
-          overlayCallouts.appendChild(div);
-        }
-        div.dataset.overlaySig = sig;
-        div.className = `skydive-callout ${pos} tone-${tone}`;
-        if (pos === "anchor" && item.x !== undefined && item.y !== undefined) {
-          div.style.left = `${item.x}px`;
-          div.style.top = `${item.y}px`;
-        } else {
-          div.style.left = "";
-          div.style.top = "";
-        }
-        div.textContent = "";
-        if (item.step) {
-          const badge = document.createElement("span");
-          badge.className = "skydive-step-badge";
-          badge.textContent = item.totalSteps ? `Step ${item.step}/${item.totalSteps}` : `Step ${item.step}`;
-          div.appendChild(badge);
-        }
-        const body = document.createElement("span");
-        body.textContent = item.title ? `${item.title}: ${item.text}` : item.text;
-        div.appendChild(body);
-      }
-    } else if (item.type === "cursor") {
-      cursorItem = item;
-    }
-  }
-
-  for (const [id, el] of calloutEls.entries()) {
-    if (!activeCalloutIds.has(id)) {
-      el.remove();
-      calloutEls.delete(id);
-    }
-  }
-
-  if (cursorItem) {
-    if (!cursorEl) {
-      cursorEl = document.createElement("div");
-      cursorEl.className = "skydive-cursor";
-      cursorEl.innerHTML =
-        `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">` +
-        `<path d="M3 2L10.5 21L13.5 13.5L21 10.5L3 2Z" fill="#38bdf8" stroke="#08101c" stroke-width="2" stroke-linejoin="round"/></svg>` +
-        `<div class="skydive-cursor-label"></div>`;
-      overlayCursorHost.appendChild(cursorEl);
-    }
-    cursorEl.style.display = "block";
-    cursorEl.style.transform = `translate(${cursorItem.x}px, ${cursorItem.y}px)`;
-    const lbl = cursorEl.querySelector(".skydive-cursor-label");
-    lbl.textContent = cursorItem.label || "AI";
-    lbl.style.display = cursorItem.label ? "block" : "none";
-    lbl.style.left = cursorItem.x > Math.max(120, DESK_W - 240) ? "-6px" : "18px";
-    lbl.style.top = cursorItem.y > Math.max(60, DESK_H - 40) ? "-24px" : "14px";
-    lbl.style.transform = cursorItem.x > Math.max(120, DESK_W - 240) ? "translateX(-100%)" : "";
-    const clickKey = `${cursorItem.createdAt || 0}:${cursorItem.clickSeq || 0}`;
-    if (cursorItem.click && clickKey !== lastCursorClickKey) {
-      lastCursorClickKey = clickKey;
-      const ripple = document.createElement("div");
-      ripple.className = "skydive-ripple";
-      cursorEl.appendChild(ripple);
-      setTimeout(() => ripple.remove(), 650);
-    }
-  } else if (cursorEl) {
-    cursorEl.style.display = "none";
-  }
+function setViewerOverlayVisible(visible, opts) {
+  overlayRenderer.setVisible(visible, opts);
 }
 
 // ---------------------------------------------------------------------------
@@ -2279,8 +2205,7 @@ function connectEvents() {
     try {
       const d = JSON.parse(e.data);
       if (typeof d.autoOverlay === "boolean") {
-        serverAutoOverlay = d.autoOverlay;
-        syncDrawerSettingsUi();
+        toolDrawerCtrl?.setServerAutoOverlay(d.autoOverlay);
       }
     } catch {}
   });
@@ -2801,14 +2726,28 @@ const DESKTOP_KEY_TABLE = Object.freeze({
 
 window.addEventListener("keydown", (evt) => {
   if (lifecyclePhase !== "running") return;
-  if (toolDrawerOpen && (toolDrawer.contains(evt.target) || toolDrawer.contains(document.activeElement))) {
+  if (
+    toolDrawerCtrl?.isPreviewOpen() ||
+    (toolDrawerCtrl?.isOpen() &&
+      (toolDrawerCtrl.containsTarget(evt.target) || toolDrawerCtrl.containsTarget(document.activeElement)))
+  ) {
     if (evt.key === "Escape" && !evt.isComposing) {
       evt.preventDefault();
-      setToolDrawerOpen(false);
+      if (toolDrawerCtrl.isPreviewOpen()) toolDrawerCtrl.closePreviewModal();
+      else toolDrawerCtrl.setOpen(false);
     }
     return;
   }
-  if (document.activeElement === imeField || document.activeElement === voiceTextInput) return;
+  const activeTag = document.activeElement?.tagName;
+  if (
+    document.activeElement === imeField ||
+    document.activeElement === voiceTextInput ||
+    activeTag === "INPUT" ||
+    activeTag === "TEXTAREA" ||
+    activeTag === "SELECT"
+  ) {
+    return;
+  }
   if (evt.key === "Escape") {
     const now = performance.now();
     if (!control && now - lastEscAt < 450) {
@@ -2822,6 +2761,20 @@ window.addEventListener("keydown", (evt) => {
   if (evt.altKey && evt.shiftKey && evt.code === "KeyR" && control) {
     evt.preventDefault();
     void setBrowserControl(false);
+    return;
+  }
+  // In takeover mode, forward Ctrl/Cmd+C to cloud desktop and offer a non-intrusive pull hint
+  if (
+    control &&
+    (evt.ctrlKey || evt.metaKey) &&
+    !evt.altKey &&
+    !evt.shiftKey &&
+    evt.code === "KeyC" &&
+    !window.getSelection?.()?.toString()
+  ) {
+    evt.preventDefault();
+    submitDesktopInput({ action: "hotkey", keys: "ctrl+c" });
+    toolDrawerCtrl?.showCopySyncHint();
     return;
   }
   if ((!control && !directTakeover) || evt.metaKey || evt.ctrlKey || evt.altKey) return;
@@ -3323,505 +3276,40 @@ voiceTextForm.addEventListener("submit", (e) => {
 });
 
 // ---------------------------------------------------------------------------
-// Collapsible Lightweight Web Tool Drawer (Files / Terminal / Settings & Status)
+// Collapsible Lightweight Web Tool Drawer (delegated to ./viewer-drawer.mjs)
 // ---------------------------------------------------------------------------
-function formatBytesHuman(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function formatShortTime(iso) {
-  if (!iso) return "";
-  try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return "";
-    const pad = (x) => String(x).padStart(2, "0");
-    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  } catch {
-    return "";
-  }
-}
-
-function formatDurationMs(ms) {
-  const n = Number(ms) || 0;
-  if (n < 1000) return `${Math.round(n)}ms`;
-  return `${(n / 1000).toFixed(2)}s`;
-}
-
-function setViewerOverlayVisible(visible, { persist = true, silent = false } = {}) {
-  viewerOverlayVisible = Boolean(visible);
-  if (persist) {
-    try { window.localStorage?.setItem(OVERLAY_STORAGE_KEY, viewerOverlayVisible ? "1" : "0"); } catch {}
-  }
-  syncDrawerSettingsUi();
-  renderOverlays(lastOverlayItems);
-  if (!silent) {
-    showToast(viewerOverlayVisible ? "已显示 Skydive 自动标注" : "已隐藏普通自动标注（handoff 警告条保留）", 2000);
-  }
-}
-
-function syncDrawerSettingsUi() {
-  if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = viewerOverlayVisible;
-  if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
-}
-
-function renderDrawerStateGrid(state) {
-  if (!drawerStateGrid) return;
-  const s = state || lastGatewayState;
-  drawerStateGrid.textContent = "";
-  if (!s) {
-    const empty = document.createElement("div");
-    empty.className = "drawer-empty";
-    empty.textContent = "加载状态中…";
-    drawerStateGrid.appendChild(empty);
-    return;
-  }
-  const addRow = (label, valueOrNode) => {
-    const k = document.createElement("div");
-    k.className = "k";
-    k.textContent = label;
-    const v = document.createElement("div");
-    v.className = "v";
-    if (valueOrNode instanceof Node) v.appendChild(valueOrNode);
-    else v.textContent = String(valueOrNode ?? "-");
-    drawerStateGrid.appendChild(k);
-    drawerStateGrid.appendChild(v);
-  };
-
-  addRow("运行模式", s.ephemeral ? "临时模式 (Ephemeral)" : "持久化模式 (Persistent)");
-  addRow("分辨率", `${s.width || DESK_W}×${s.height || DESK_H}`);
-  addRow("Dock 任务栏", s.hideDock ? "自动隐藏 (autohide=1)" : "常驻显示 (autohide=0)");
-  addRow("时区 (TZ)", s.timezone || "默认 (UTC)");
-  addRow("语言 (LANG)", s.lang || "C.UTF-8");
-  addRow("浏览器代理", s.proxyConfigured ? (s.proxyRedacted || "已配置（已脱敏）") : "未配置");
-  const idleMin = Number(s.idleTimeoutMs) > 0 ? `${Math.round(s.idleTimeoutMs / 60000)} 分钟` : "已关闭";
-  const idleCur = Number.isFinite(Number(s.idleMs)) ? `（已闲置 ${Math.round(s.idleMs / 1000)}s）` : "";
-  addRow("闲置关机", `${idleMin}${Number(s.idleTimeoutMs) > 0 ? idleCur : ""}`);
-
-  const h = s.health || {};
-  const pills = document.createElement("div");
-  pills.className = "drawer-health-pills";
-  for (const [lbl, ok] of [
-    ["Ready", Boolean(h.ready)],
-    ["Chrome", Boolean(h.chrome)],
-    ["Viewer", Boolean(h.viewer)],
-    ["Daemon", Boolean(h.runtime)],
-  ]) {
-    const sp = document.createElement("span");
-    sp.className = `drawer-pill ${ok ? "ok" : "warn"}`;
-    sp.textContent = ok ? `${lbl}: OK` : `${lbl}: --`;
-    pills.appendChild(sp);
-  }
-  addRow("服务健康", pills);
-}
-
-async function refreshDrawerState() {
-  const probe = await probeGatewayState();
-  if (probe?.reachable && probe.data) {
-    applyGatewayStateMeta(probe.data);
-  }
-}
-
-function applyGatewayStateMeta(data) {
-  if (!data || typeof data !== "object") return;
-  lastGatewayState = data;
-  if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
-  if (typeof data.workspaceDir === "string" && data.workspaceDir) {
-    drawerWorkspaceRoot = data.workspaceDir;
-    if (drawerJumpRoot) drawerJumpRoot.textContent = drawerWorkspaceRoot;
-  }
-  syncDrawerSettingsUi();
-  renderDrawerStateGrid(data);
-}
-
-function renderDrawerBreadcrumb(listing) {
-  drawerBreadcrumb.textContent = "";
-  const rootBtn = document.createElement("button");
-  rootBtn.type = "button";
-  rootBtn.textContent = listing.root || drawerWorkspaceRoot;
-  rootBtn.addEventListener("click", () => void loadDrawerFiles(""));
-  drawerBreadcrumb.appendChild(rootBtn);
-  const rel = listing.relDir || "";
-  if (!rel) return;
-  const parts = rel.split("/").filter(Boolean);
-  let acc = "";
-  for (const seg of parts) {
-    const sep = document.createElement("span");
-    sep.textContent = "/";
-    drawerBreadcrumb.appendChild(sep);
-    acc = acc ? `${acc}/${seg}` : seg;
-    const targetRel = acc;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = seg;
-    btn.addEventListener("click", () => void loadDrawerFiles(targetRel));
-    drawerBreadcrumb.appendChild(btn);
-  }
-}
-
-function renderDrawerFileList(listing) {
-  drawerFileList.textContent = "";
-  const entries = Array.isArray(listing.entries) ? listing.entries : [];
-  if (entries.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "drawer-empty";
-    empty.textContent = "当前目录为空，可拖拽或点击上方按钮上传文件。";
-    drawerFileList.appendChild(empty);
-    return;
-  }
-  for (const item of entries) {
-    const row = document.createElement("div");
-    row.className = "drawer-file-item";
-    const main = document.createElement(item.type === "dir" ? "button" : "div");
-    if (item.type === "dir") main.type = "button";
-    main.className = `drawer-file-main${item.type === "dir" ? " dir" : ""}`;
-    const nameEl = document.createElement("div");
-    nameEl.className = "drawer-file-name";
-    nameEl.textContent = `${item.type === "dir" ? "📁 " : "📄 "}${item.name}`;
-    nameEl.title = item.name;
-    const metaEl = document.createElement("div");
-    metaEl.className = "drawer-file-meta";
-    metaEl.textContent = item.type === "dir"
-      ? `目录 · ${formatShortTime(item.mtime)}`
-      : `${formatBytesHuman(item.size)} · ${formatShortTime(item.mtime)}`;
-    main.appendChild(nameEl);
-    main.appendChild(metaEl);
-    if (item.type === "dir") {
-      main.addEventListener("click", () => void loadDrawerFiles(item.relPath));
+toolDrawerCtrl = createToolDrawerController({
+  withTicket,
+  showToast,
+  probeGatewayState,
+  getLifecyclePhase: () => lifecyclePhase,
+  getDesktopSize: () => ({ width: DESK_W, height: DESK_H }),
+  isOverlayVisible: () => overlayRenderer.isVisible(),
+  setOverlayVisible: (visible, opts) => setViewerOverlayVisible(visible, opts),
+  ensureUserControl: async () => {
+    if (!control) await setBrowserControl(true);
+  },
+  isCompactViewport,
+  onOpenCollapseCompactUi: () => {
+    hudCollapsed = true;
+    if (mobileBarOpen) setMobileBarOpen(false);
+    if (voiceActive && !voiceStripCollapsed) {
+      voiceStripCollapsed = true;
+      voiceStrip.classList.add("collapsed");
+      voiceCollapseBtn.textContent = "字幕";
     }
-    row.appendChild(main);
-
-    if (item.type === "file") {
-      const dlLink = document.createElement("a");
-      dlLink.className = "drawer-btn";
-      dlLink.textContent = "下载";
-      dlLink.href = withTicket(`./files/download?path=${encodeURIComponent(item.relPath)}`);
-      dlLink.download = item.name;
-      row.appendChild(dlLink);
-    }
-    drawerFileList.appendChild(row);
-  }
-}
-
-async function loadDrawerFiles(dirRel = drawerCurrentDir, { fallbackToRoot = false } = {}) {
-  drawerFilesRefresh.disabled = true;
-  try {
-    const qs = dirRel ? `?dir=${encodeURIComponent(dirRel)}` : "";
-    const res = await fetch(withTicket(`./files${qs}`), { cache: "no-store" });
-    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-    if (!res.ok || data.ok === false) {
-      if (fallbackToRoot && dirRel) {
-        await loadDrawerFiles("", { fallbackToRoot: false });
-        return;
-      }
-      drawerFileList.textContent = "";
-      const errDiv = document.createElement("div");
-      errDiv.className = "drawer-empty";
-      errDiv.textContent = `加载失败：${data.error || `HTTP ${res.status}`}`;
-      drawerFileList.appendChild(errDiv);
-      return;
-    }
-    drawerFilesLoadedOnce = true;
-    drawerCurrentDir = data.relDir || "";
-    if (data.root) drawerWorkspaceRoot = data.root;
-    renderDrawerBreadcrumb(data);
-    renderDrawerFileList(data);
-  } catch (err) {
-    drawerFileList.textContent = "";
-    const errDiv = document.createElement("div");
-    errDiv.className = "drawer-empty";
-    errDiv.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
-    drawerFileList.appendChild(errDiv);
-  } finally {
-    drawerFilesRefresh.disabled = false;
-  }
-}
-
-async function uploadDrawerFiles(fileList) {
-  const files = Array.from(fileList || []).filter(Boolean);
-  if (files.length === 0) return;
-  drawerUploadBtn.disabled = true;
-  const targetDir = drawerCurrentDir || "downloads";
-  let okCount = 0;
-  let lastErr = "";
-  for (let i = 0; i < files.length; i += 1) {
-    const f = files[i];
-    drawerUploadStatus.textContent = `正在上传 (${i + 1}/${files.length}): ${f.name} (${formatBytesHuman(f.size)})…`;
-    try {
-      const qs = new URLSearchParams({ dir: targetDir, name: f.name });
-      const res = await fetch(withTicket(`./files/upload?${qs.toString()}`), {
-        method: "POST",
-        headers: { "content-type": "application/octet-stream" },
-        body: f,
-      });
-      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-      if (!res.ok || data.ok === false) {
-        lastErr = `${f.name}: ${data.error || `HTTP ${res.status}`}`;
-      } else {
-        okCount += 1;
-      }
-    } catch (err) {
-      lastErr = `${f.name}: ${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
-  drawerUploadBtn.disabled = false;
-  drawerUploadStatus.textContent = lastErr
-    ? `上传完成 ${okCount}/${files.length}（失败：${lastErr}）`
-    : `已上传 ${okCount} 个文件到 ${targetDir}`;
-  await loadDrawerFiles(targetDir, { fallbackToRoot: true });
-}
-
-async function runDrawerCommand(rawCmd) {
-  const cmd = String(rawCmd || "").trim();
-  if (!cmd) return;
-  if (drawerCmdHistory[drawerCmdHistory.length - 1] !== cmd) {
-    drawerCmdHistory.push(cmd);
-    if (drawerCmdHistory.length > 40) drawerCmdHistory.shift();
-  }
-  drawerCmdHistIdx = drawerCmdHistory.length;
-  drawerCmdRunBtn.disabled = true;
-  drawerTermExit.className = "";
-  drawerTermExit.textContent = "运行中…";
-  drawerTermDuration.textContent = "";
-  drawerTermOut.textContent = "";
-  const hdr = document.createElement("span");
-  hdr.className = "term-cmd";
-  hdr.textContent = `$ ${cmd}\n`;
-  drawerTermOut.appendChild(hdr);
-
-  try {
-    const res = await fetch(withTicket("./exec"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ command: cmd, timeoutMs: 30_000 }),
-    });
-    const data = await res.json().catch(() => ({ ok: false, exitCode: 1, stderr: `HTTP ${res.status}` }));
-    const exitCode = Number.isFinite(Number(data.exitCode)) ? Number(data.exitCode) : (res.ok ? 0 : 1);
-    drawerTermExit.textContent = `exit ${exitCode}`;
-    drawerTermExit.className = exitCode === 0 && !data.timedOut ? "ok" : "err";
-    drawerTermDuration.textContent = Number.isFinite(Number(data.durationMs)) ? formatDurationMs(data.durationMs) : "";
-    if (data.stdout) {
-      drawerTermOut.appendChild(document.createTextNode(data.stdout));
-    }
-    if (data.stderr) {
-      const errSpan = document.createElement("span");
-      errSpan.className = "term-err";
-      errSpan.textContent = (data.stdout && !data.stdout.endsWith("\n") ? "\n" : "") + data.stderr;
-      drawerTermOut.appendChild(errSpan);
-    }
-    if (!data.stdout && !data.stderr && data.error) {
-      const errSpan = document.createElement("span");
-      errSpan.className = "term-err";
-      errSpan.textContent = String(data.error);
-      drawerTermOut.appendChild(errSpan);
-    }
-    drawerTermOut.scrollTop = drawerTermOut.scrollHeight;
-  } catch (err) {
-    drawerTermExit.textContent = "error";
-    drawerTermExit.className = "err";
-    const errSpan = document.createElement("span");
-    errSpan.className = "term-err";
-    errSpan.textContent = err instanceof Error ? err.message : String(err);
-    drawerTermOut.appendChild(errSpan);
-  } finally {
-    drawerCmdRunBtn.disabled = false;
-  }
-}
-
-function setDrawerTab(tabName) {
-  if (!["files", "terminal", "settings"].includes(tabName)) return;
-  activeDrawerTab = tabName;
-  for (const btn of drawerTabs.querySelectorAll("button[data-tab]")) {
-    const active = btn.dataset.tab === tabName;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-selected", active ? "true" : "false");
-  }
-  for (const pane of toolDrawer.querySelectorAll(".drawer-pane")) {
-    pane.classList.toggle("active", pane.dataset.pane === tabName);
-  }
-  if (tabName === "files") {
-    void loadDrawerFiles(drawerFilesLoadedOnce ? drawerCurrentDir : "downloads", { fallbackToRoot: true });
-  } else if (tabName === "terminal") {
-    drawerCmdInput.focus({ preventScroll: true });
-  } else if (tabName === "settings") {
-    syncDrawerSettingsUi();
-    void refreshDrawerState();
-  }
-}
-
-function setToolDrawerOpen(open) {
-  const next = Boolean(open);
-  if (next === toolDrawerOpen) return;
-  toolDrawerOpen = next;
-  toolDrawer.classList.toggle("open", toolDrawerOpen);
-  toolDrawer.setAttribute("aria-hidden", toolDrawerOpen ? "false" : "true");
-  if (toolDrawerOpen) {
-    activeDrag = null;
-    drawerFocusBeforeOpen = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    if (isCompactViewport()) {
-      hudCollapsed = true;
-      if (mobileBarOpen) setMobileBarOpen(false);
-      if (voiceActive && !voiceStripCollapsed) {
-        voiceStripCollapsed = true;
-        voiceStrip.classList.add("collapsed");
-        voiceCollapseBtn.textContent = "字幕";
-      }
-    }
-    setDrawerTab(activeDrawerTab);
-    if (activeDrawerTab !== "terminal") {
-      toolDrawer.focus({ preventScroll: true });
-    }
-  } else {
-    if (toolDrawer.contains(document.activeElement)) {
-      document.activeElement.blur?.();
-    }
-    if (drawerFocusBeforeOpen && document.contains(drawerFocusBeforeOpen) && !toolDrawer.contains(drawerFocusBeforeOpen)) {
-      try { drawerFocusBeforeOpen.focus({ preventScroll: true }); } catch {}
-    }
-    drawerFocusBeforeOpen = null;
-  }
-  updateHud();
-}
-
-// Block pointer, mouse, wheel, touch, and keyboard events from leaking out of #toolDrawer to X11 canvas
-for (const evName of [
-  "pointerdown",
-  "pointermove",
-  "pointerup",
-  "mousedown",
-  "mouseup",
-  "click",
-  "dblclick",
-  "wheel",
-  "contextmenu",
-  "touchstart",
-  "touchmove",
-  "touchend",
-  "keyup",
-  "keypress",
-]) {
-  toolDrawer.addEventListener(evName, (evt) => {
-    evt.stopPropagation();
-  });
-}
-toolDrawer.addEventListener("keydown", (evt) => {
-  evt.stopPropagation();
-  if (evt.key === "Escape" && !evt.isComposing) {
-    evt.preventDefault();
-    setToolDrawerOpen(false);
-  }
+  },
+  onDrawerOpenChange: (open) => {
+    toolDrawerOpen = Boolean(open);
+    if (toolDrawerOpen) activeDrag = null;
+    updateHud();
+  },
 });
 
 toolsBtn.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
-  setToolDrawerOpen(!toolDrawerOpen);
+  toolDrawerCtrl.setOpen(!toolDrawerCtrl.isOpen());
 });
-drawerCloseBtn.addEventListener("click", () => setToolDrawerOpen(false));
-drawerTabs.addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-tab]");
-  if (btn) setDrawerTab(btn.dataset.tab);
-});
-drawerJumpDownloads.addEventListener("click", () => void loadDrawerFiles("downloads", { fallbackToRoot: true }));
-drawerJumpRoot.addEventListener("click", () => void loadDrawerFiles(""));
-drawerFilesRefresh.addEventListener("click", () => void loadDrawerFiles(drawerCurrentDir, { fallbackToRoot: true }));
-drawerUploadBtn.addEventListener("click", () => drawerFileInput.click());
-drawerFileInput.addEventListener("change", () => {
-  if (drawerFileInput.files?.length) {
-    void uploadDrawerFiles(drawerFileInput.files);
-    drawerFileInput.value = "";
-  }
-});
-drawerDropZone.addEventListener("dragover", (e) => {
-  e.preventDefault();
-  e.stopPropagation();
-  drawerDropZone.classList.add("drag-over");
-});
-drawerDropZone.addEventListener("dragleave", (e) => {
-  e.preventDefault();
-  e.stopPropagation();
-  drawerDropZone.classList.remove("drag-over");
-});
-drawerDropZone.addEventListener("drop", (e) => {
-  e.preventDefault();
-  e.stopPropagation();
-  drawerDropZone.classList.remove("drag-over");
-  if (e.dataTransfer?.files?.length) {
-    void uploadDrawerFiles(e.dataTransfer.files);
-  }
-});
-
-for (const chip of toolDrawer.querySelectorAll(".drawer-chip[data-cmd]")) {
-  chip.addEventListener("click", () => {
-    const cmd = chip.dataset.cmd || "";
-    drawerCmdInput.value = cmd;
-    void runDrawerCommand(cmd);
-  });
-}
-drawerTermForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  void runDrawerCommand(drawerCmdInput.value);
-});
-drawerCmdInput.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowUp" && drawerCmdHistory.length > 0) {
-    e.preventDefault();
-    drawerCmdHistIdx = Math.max(0, drawerCmdHistIdx - 1);
-    drawerCmdInput.value = drawerCmdHistory[drawerCmdHistIdx] || "";
-  } else if (e.key === "ArrowDown" && drawerCmdHistory.length > 0) {
-    e.preventDefault();
-    drawerCmdHistIdx = Math.min(drawerCmdHistory.length, drawerCmdHistIdx + 1);
-    drawerCmdInput.value = drawerCmdHistory[drawerCmdHistIdx] || "";
-  }
-});
-drawerTermCopyBtn.addEventListener("click", async () => {
-  const txt = drawerTermOut.textContent || "";
-  if (!txt) return;
-  try {
-    await navigator.clipboard?.writeText(txt);
-    showToast("已复制终端输出", 1400);
-  } catch {
-    showToast("请手动选中终端输出复制", 1800);
-  }
-});
-drawerTermClearBtn.addEventListener("click", () => {
-  drawerTermOut.textContent = "";
-  drawerTermExit.className = "";
-  drawerTermExit.textContent = "已清空";
-  drawerTermDuration.textContent = "";
-});
-
-drawerOverlayLocalToggle.addEventListener("change", () => {
-  setViewerOverlayVisible(drawerOverlayLocalToggle.checked, { persist: true });
-});
-drawerAutoOverlayServerToggle.addEventListener("change", async () => {
-  const want = drawerAutoOverlayServerToggle.checked;
-  drawerAutoOverlayServerToggle.disabled = true;
-  try {
-    const res = await fetch(withTicket("./preferences"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ autoOverlay: want }),
-    });
-    const data = await res.json().catch(() => null);
-    if (res.ok && data?.ok) {
-      serverAutoOverlay = Boolean(data.autoOverlay);
-      showToast(serverAutoOverlay ? "已开启容器自动标注推送" : "已关闭容器自动标注推送（handoff 警告条保留）", 2000);
-    } else {
-      drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
-      showToast("切换服务端自动标注失败", 1800);
-    }
-  } catch {
-    drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
-    showToast("网络异常，切换失败", 1800);
-  } finally {
-    drawerAutoOverlayServerToggle.disabled = false;
-    syncDrawerSettingsUi();
-  }
-});
-drawerStateRefreshBtn.addEventListener("click", () => void refreshDrawerState());
-syncDrawerSettingsUi();
 
 // Initial bootstrap
 if (hudEl && typeof ResizeObserver === "function") {
@@ -3838,7 +3326,7 @@ void probeGatewayState().then((probe) => {
     if (probe.data.width && probe.data.height) {
       applyDesktopResolution(probe.data.width, probe.data.height);
     }
-    applyGatewayStateMeta(probe.data);
+    toolDrawerCtrl.applyGatewayStateMeta(probe.data);
   }
 });
 void fetchLiveProviders();
