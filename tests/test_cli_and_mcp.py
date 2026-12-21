@@ -5135,6 +5135,47 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertTrue(payload["error"])
 
+    def test_cli_and_mcp_browser_desktop_quiet_flag(self):
+        self.assertEqual(len(self.cli.MCP_TOOLS), 17)
+        tools_by_name = {t["name"]: t for t in self.cli.MCP_TOOLS}
+        for tool_name in ("clouddive_browser", "clouddive_desktop"):
+            schema = tools_by_name[tool_name]["inputSchema"]
+            self.assertEqual(schema["required"], ["action"])
+            self.assertIn("quiet", schema["properties"])
+            self.assertEqual(schema["properties"]["quiet"]["type"], "boolean")
+
+        parser = self.cli.build_parser()
+        br_args = parser.parse_args(["browser", "click", "--ref", "5", "--quiet"])
+        self.assertTrue(br_args.quiet)
+        dt_args = parser.parse_args(["desktop", "click", "--x", "10", "--y", "20", "--quiet"])
+        self.assertTrue(dt_args.quiet)
+        br_json_args = parser.parse_args(["browser", "json", "--payload", '{"action":"open","url":"https://example.com"}', "--quiet"])
+        self.assertTrue(br_json_args.quiet)
+
+        br_calls = []
+        dt_calls = []
+        with mock.patch.object(
+            self.cli,
+            "op_browser",
+            side_effect=lambda cfg, payload, out_path=None: (br_calls.append(dict(payload)), {"exitCode": 0, "result": {"ok": True}})[1],
+        ), mock.patch.object(
+            self.cli,
+            "op_desktop",
+            side_effect=lambda cfg, payload, out_path=None: (dt_calls.append(dict(payload)), {"exitCode": 0, "result": {"ok": True}})[1],
+        ):
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.cli.cmd_browser({}, br_args)
+                self.cli.cmd_browser({}, br_json_args)
+                self.cli.cmd_desktop({}, dt_args)
+            self.cli.dispatch_mcp_tool({}, "clouddive_browser", {"action": "click", "ref": 7, "quiet": True})
+            self.cli.dispatch_mcp_tool({}, "clouddive_desktop", {"action": "click", "x": 30, "y": 40, "quiet": True})
+
+        self.assertEqual(br_calls[0], {"action": "click", "ref": 5, "quiet": True})
+        self.assertEqual(br_calls[1], {"action": "open", "url": "https://example.com", "quiet": True})
+        self.assertEqual(br_calls[2], {"action": "click", "ref": 7, "quiet": True})
+        self.assertEqual(dt_calls[0], {"action": "click", "x": 10, "y": 20, "quiet": True})
+        self.assertEqual(dt_calls[1], {"action": "click", "x": 30, "y": 40, "quiet": True})
+
 
 if __name__ == "__main__":
     unittest.main()

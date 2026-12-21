@@ -8393,6 +8393,7 @@ MCP_TOOLS = [
                 "screenshot": {"type": "boolean", "description": "Also capture a JPEG screenshot after the action."},
                 "full_page": {"type": "boolean", "description": "Capture full scrollable page when screenshotting."},
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
+                "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout and cursor for this action."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -8434,6 +8435,7 @@ MCP_TOOLS = [
                 "command": {"type": "string", "description": "Shell command for action=launch."},
                 "grid": {"type": "boolean", "description": "Draw a 100px coordinate grid onto the screenshot."},
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
+                "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout and cursor for this action."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -9201,6 +9203,8 @@ def cmd_browser(cfg, args):
     action = args.action
     if action == "json":
         payload = json.loads(args.payload)
+        if getattr(args, "quiet", False) and isinstance(payload, dict):
+            payload["quiet"] = True
     else:
         payload = {"action": action}
         if action in ("open", "goto"):
@@ -9307,6 +9311,8 @@ def cmd_browser(cfg, args):
             payload["screenshot"] = True
         if args.intent:
             payload["intent"] = args.intent
+        if getattr(args, "quiet", False):
+            payload["quiet"] = True
 
     data = op_browser(cfg, payload, out_path=args.out)
     res_obj = data.get("result", data)
@@ -9391,6 +9397,8 @@ def cmd_desktop(cfg, args):
     action = args.action
     if action == "json":
         payload = json.loads(args.payload)
+        if getattr(args, "quiet", False) and isinstance(payload, dict):
+            payload["quiet"] = True
     else:
         payload = {"action": action}
         if args.x is not None:
@@ -9417,6 +9425,8 @@ def cmd_desktop(cfg, args):
             payload["submit"] = True
         if args.intent:
             payload["intent"] = args.intent
+        if getattr(args, "quiet", False):
+            payload["quiet"] = True
         if args.target is not None:
             if action == "type":
                 payload["value"] = args.target
@@ -10244,6 +10254,7 @@ def build_parser():
     p_br.add_argument("--screenshot", action="store_true")
     p_br.add_argument("--full-page", action="store_true")
     p_br.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
+    p_br.add_argument("--quiet", action="store_true", help="Skip automatic Skydive overlay callout/cursor for this action")
     p_br.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
     p_br.add_argument("--json", action="store_true", help="Output JSON (browser commands always emit JSON)")
     p_br.set_defaults(func=cmd_browser)
@@ -10271,6 +10282,7 @@ def build_parser():
     p_dt.add_argument("--grid", action="store_true", help="Overlay a 100px coordinate grid onto the screenshot")
     p_dt.add_argument("--submit", action="store_true", help="Press Return after typing")
     p_dt.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
+    p_dt.add_argument("--quiet", action="store_true", help="Skip automatic Skydive overlay callout/cursor for this action")
     p_dt.add_argument("--out", default=None, help="Download resulting screenshot to this local path (defaults to a unique per-identity temp path)")
     p_dt.add_argument("--json", action="store_true", help="Output JSON (desktop commands always emit JSON)")
     p_dt.set_defaults(func=cmd_desktop)

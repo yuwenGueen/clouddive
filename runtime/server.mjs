@@ -23,7 +23,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createAutomationClient } from "./automation-client.mjs";
 import { createControlHub } from "./control-hub.mjs";
-import { mergeNoProxy, resolveDesktopEnv, toPublicDesktopEnvMeta } from "./desktop-env.mjs";
+import {
+  mergeNoProxy,
+  parseStrictBoolFlag,
+  parseTruthyFlag,
+  resolveDesktopEnv,
+  toPublicDesktopEnvMeta,
+} from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
@@ -161,9 +167,13 @@ for (const w of desktopEnv.warnings) {
   console.warn(`[clouddive] warning: ${w}`);
 }
 const EPHEMERAL = desktopEnv.ephemeral;
+let autoOverlayEnabled = desktopEnv.autoOverlay;
 
 function desktopEnvPublicMeta() {
-  return toPublicDesktopEnvMeta(desktopEnv, process.env.LANG || "C.UTF-8");
+  return {
+    ...toPublicDesktopEnvMeta(desktopEnv, process.env.LANG || "C.UTF-8"),
+    autoOverlay: autoOverlayEnabled,
+  };
 }
 
 // Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
@@ -320,6 +330,35 @@ function clearAutoTakeoverOverlays() {
     broadcastViewerEvent("overlay_sync", { items });
   }
   return removed;
+}
+
+function clearAllAutoOverlays() {
+  let removed = 0;
+  for (const [id, item] of overlays.entries()) {
+    if (autoOverlays.has(item)) {
+      overlays.delete(id);
+      removed += 1;
+    }
+  }
+  if (removed > 0) {
+    const items = currentOverlays();
+    broadcastViewerEvent("overlay_sync", { items });
+  }
+  return removed;
+}
+
+function isQuietFlagSet(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  return parseTruthyFlag(obj.quiet, false) || parseTruthyFlag(obj.no_overlay, false);
+}
+
+function stripOverlayControlArgs(args) {
+  if (!args || typeof args !== "object") return {};
+  if (!("quiet" in args) && !("no_overlay" in args)) return args;
+  const cleaned = { ...args };
+  delete cleaned.quiet;
+  delete cleaned.no_overlay;
+  return cleaned;
 }
 
 controlHub.on("control", (payload) => broadcastViewerEvent("control", payload));
@@ -614,16 +653,20 @@ function applyOverlayMutation(body, { auto = false } = {}) {
       else overlays.clear();
     } else {
       if (auto) {
+        item.auto = true;
         autoOverlays.add(item);
-      } else if (
-        item.type === "callout" &&
-        (item.id === "handoff-callout" || item.tone === "warning") &&
-        item.id !== "ai-callout"
-      ) {
-        // Clear any transient auto-action callout (e.g. from handoff's preceding open) so the warning banner isn't visually overlapped.
-        const existingAuto = overlays.get("ai-callout");
-        if (existingAuto && autoOverlays.has(existingAuto)) {
-          overlays.delete("ai-callout");
+      } else {
+        item.auto = false;
+        if (
+          item.type === "callout" &&
+          (item.id === "handoff-callout" || item.tone === "warning") &&
+          item.id !== "ai-callout"
+        ) {
+          // Clear any transient auto-action callout (e.g. from handoff's preceding open) so the warning banner isn't visually overlapped.
+          const existingAuto = overlays.get("ai-callout");
+          if (existingAuto && autoOverlays.has(existingAuto)) {
+            overlays.delete("ai-callout");
+          }
         }
       }
       overlays.set(item.id, item);
@@ -638,8 +681,8 @@ function applyOverlayMutation(body, { auto = false } = {}) {
   return items;
 }
 
-function emitAutoActionOverlay(source, args) {
-  if (!args || typeof args !== "object") return;
+function emitAutoActionOverlay(source, args, { quiet = false } = {}) {
+  if (!autoOverlayEnabled || quiet || !args || typeof args !== "object") return;
   const action =
     source === "browser" ? normalizeBrowserAction(args.action) : String(args.action || "").trim().toLowerCase();
   const items = [];
@@ -702,8 +745,8 @@ function emitAutoActionOverlay(source, args) {
   }
 }
 
-function emitBrowserResultOverlay(args, hint) {
-  if (!args || typeof args !== "object" || !hint || typeof hint !== "object") return;
+function emitBrowserResultOverlay(args, hint, { quiet = false } = {}) {
+  if (!autoOverlayEnabled || quiet || !args || typeof args !== "object" || !hint || typeof hint !== "object") return;
   const hx = typeof hint.x === "boolean" ? NaN : Number(hint.x);
   const hy = typeof hint.y === "boolean" ? NaN : Number(hint.y);
   if (!Number.isFinite(hx) || !Number.isFinite(hy)) return;
@@ -780,6 +823,7 @@ function isReadOnlyProbe(req) {
     pathname === "/control/wait" ||
     pathname === "/viewer/state" ||
     pathname === "/viewer/events" ||
+    pathname === "/viewer/preferences" ||
     pathname === "/viewer/live/providers" ||
     isFavicon(pathname)
   );
@@ -1158,21 +1202,23 @@ const streamHub = createStreamHub({
   },
 });
 
-async function dispatchBrowserRpc(args, requestedRevision) {
+async function dispatchBrowserRpc(args, requestedRevision, { quiet = false } = {}) {
   const gate = controlHub.checkAgentAccess(requestedRevision);
   if (!gate.allowed) {
     return { status: gate.status, body: { ok: false, handoff: true, exitCode: gate.exitCode, error: gate.error, ...controlHub.getState() } };
   }
-  emitAutoActionOverlay("browser", args);
+  const effectiveQuiet = Boolean(quiet) || isQuietFlagSet(args);
+  const cleanArgs = stripOverlayControlArgs(args);
+  emitAutoActionOverlay("browser", cleanArgs, { quiet: effectiveQuiet });
   markDirty();
-  if (BROWSER_OVERLAY_ACTIONS.has(normalizeBrowserAction(args?.action))) {
+  if (BROWSER_OVERLAY_ACTIONS.has(normalizeBrowserAction(cleanArgs?.action))) {
     streamHub.notifyActivity();
   }
   if (!(await automationClient.ping(600))) {
     await ensureDesktopServices();
   }
   try {
-    const out = await automationClient.call("browser.execute", { revision: gate.revision, args }, { timeoutMs: 120_000 });
+    const out = await automationClient.call("browser.execute", { revision: gate.revision, args: cleanArgs }, { timeoutMs: 120_000 });
     const overlayHint = out && typeof out === "object" ? out._overlay : null;
     if (out && typeof out === "object" && "_overlay" in out) {
       delete out._overlay;
@@ -1195,7 +1241,7 @@ async function dispatchBrowserRpc(args, requestedRevision) {
       out?.result?.ok !== false &&
       controlHub.checkAgentAccess(gate.revision).allowed
     ) {
-      emitBrowserResultOverlay(args, overlayHint);
+      emitBrowserResultOverlay(cleanArgs, overlayHint, { quiet: effectiveQuiet });
     }
     return { status: 200, body: out };
   } catch (err) {
@@ -1206,8 +1252,10 @@ async function dispatchBrowserRpc(args, requestedRevision) {
   }
 }
 
-async function dispatchDesktopAction(args, requestedRevision) {
-  const action = String(args?.action || "screenshot").trim().toLowerCase();
+async function dispatchDesktopAction(args, requestedRevision, { quiet = false } = {}) {
+  const effectiveQuiet = Boolean(quiet) || isQuietFlagSet(args);
+  const cleanArgs = stripOverlayControlArgs(args);
+  const action = String(cleanArgs?.action || "screenshot").trim().toLowerCase();
   if (!ALLOWED_DESKTOP_ACTIONS.has(action)) {
     return { status: 400, body: { ok: false, error: `Unknown desktop action '${action}'.` } };
   }
@@ -1222,13 +1270,13 @@ async function dispatchDesktopAction(args, requestedRevision) {
     markDirty();
     streamHub.notifyActivity();
   }
-  emitAutoActionOverlay("desktop", args);
+  emitAutoActionOverlay("desktop", cleanArgs, { quiet: effectiveQuiet });
 
   // Direct pointer & keyboard actions run natively through x11-input.mjs unless explicitly forced to daemon.
   const useDirectX11 = X11_INPUT_ACTIONS.has(action) && process.env.CLOUDDIVE_DESKTOP_INPUT_VIA_DAEMON !== "1";
   if (useDirectX11) {
     try {
-      const res = await x11Bridge.performAction(args);
+      const res = await x11Bridge.performAction(cleanArgs);
       const postGate = controlHub.checkAgentAccess(gate.revision);
       if (!postGate.allowed) {
         return {
@@ -1255,7 +1303,7 @@ async function dispatchDesktopAction(args, requestedRevision) {
     await ensureDesktopServices();
   }
   try {
-    const out = await automationClient.call("desktop.execute", { revision: gate.revision, args }, { timeoutMs: 60_000 });
+    const out = await automationClient.call("desktop.execute", { revision: gate.revision, args: cleanArgs }, { timeoutMs: 60_000 });
     if (out?.exitCode === 125 || out?.handoff) {
       return {
         status: 409,
@@ -1444,6 +1492,8 @@ async function handle(req, res) {
       const isEmbed = url.searchParams.get("embed") === "1";
       const modeParam = url.searchParams.get("mode");
       const qualityParam = url.searchParams.get("quality");
+      const overlayParam = url.searchParams.get("overlay");
+      const overlayParsed = overlayParam !== null ? parseStrictBoolFlag(overlayParam) : null;
       const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
       const cookieHeader = `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/viewer; HttpOnly; ${sameSite}; Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`;
       if (isEmbed && url.pathname === "/viewer/index.html") {
@@ -1463,6 +1513,7 @@ async function handle(req, res) {
       if (isEmbed) nextParams.set("embed", "1");
       if (modeParam && ["auto", "h264", "jpeg", "novnc"].includes(modeParam)) nextParams.set("mode", modeParam);
       if (qualityParam && ["sd", "hd", "ultra"].includes(qualityParam.toLowerCase())) nextParams.set("quality", qualityParam.toLowerCase());
+      if (overlayParsed !== null) nextParams.set("overlay", overlayParsed ? "1" : "0");
       if (isEmbed) nextParams.set("ticket", ticket);
       const q = nextParams.toString();
       res.writeHead(302, {
@@ -1532,6 +1583,26 @@ async function handle(req, res) {
     });
   }
 
+  // Viewer preferences (read/toggle server-side autoOverlay safely under viewerAuthorized)
+  if (url.pathname === "/viewer/preferences") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    if (req.method === "GET") {
+      return json(res, 200, { ok: true, autoOverlay: autoOverlayEnabled });
+    }
+    if (req.method === "POST") {
+      const body = await readJson(req, 16 * 1024);
+      const parsed = parseStrictBoolFlag(body?.autoOverlay);
+      if (parsed === null) {
+        return json(res, 400, { ok: false, error: "Pass autoOverlay: true or false." });
+      }
+      autoOverlayEnabled = parsed;
+      const clearedAutoOverlays = !autoOverlayEnabled ? clearAllAutoOverlays() : 0;
+      broadcastViewerEvent("preferences", { autoOverlay: autoOverlayEnabled });
+      return json(res, 200, { ok: true, autoOverlay: autoOverlayEnabled, clearedAutoOverlays });
+    }
+    return json(res, 405, { error: "Method not allowed" });
+  }
+
   // Real-time SSE channel for Skydive Overlay, lifecycle & control handoff state (excluded from idleMs)
   if (req.method === "GET" && url.pathname === "/viewer/events") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
@@ -1546,6 +1617,7 @@ async function handle(req, res) {
     res.write(`event: control\ndata: ${JSON.stringify(controlHub.getFullSnapshot())}\n\n`);
     res.write(`event: overlay_sync\ndata: ${JSON.stringify({ items: currentOverlays() })}\n\n`);
     res.write(`event: lifecycle\ndata: ${JSON.stringify(controlHub.getLifecycle())}\n\n`);
+    res.write(`event: preferences\ndata: ${JSON.stringify({ autoOverlay: autoOverlayEnabled })}\n\n`);
     res.on("close", () => {
       viewerEventClients.delete(res);
     });
@@ -1694,7 +1766,8 @@ async function handle(req, res) {
     const body = await readJson(req);
     const args = typeof body.args === "object" && body.args !== null ? body.args : body;
     const rev = typeof body.revision === "number" ? body.revision : undefined;
-    const out = await dispatchBrowserRpc(args, rev);
+    const quiet = isQuietFlagSet(body);
+    const out = await dispatchBrowserRpc(args, rev, { quiet });
     return json(res, out.status, out.body);
   }
 
@@ -1702,7 +1775,8 @@ async function handle(req, res) {
     const body = await readJson(req);
     const args = typeof body.args === "object" && body.args !== null ? body.args : body;
     const rev = typeof body.revision === "number" ? body.revision : undefined;
-    const out = await dispatchDesktopAction(args, rev);
+    const quiet = isQuietFlagSet(body);
+    const out = await dispatchDesktopAction(args, rev, { quiet });
     return json(res, out.status, out.body);
   }
 
