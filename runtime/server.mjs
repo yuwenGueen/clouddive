@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createAutomationClient } from "./automation-client.mjs";
 import { createControlHub } from "./control-hub.mjs";
+import { mergeNoProxy, resolveDesktopEnv, toPublicDesktopEnvMeta } from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
@@ -155,8 +156,38 @@ if (!API_TOKEN || API_TOKEN.length < 16) {
   process.exit(1);
 }
 
+const desktopEnv = resolveDesktopEnv(process.env);
+for (const w of desktopEnv.warnings) {
+  console.warn(`[clouddive] warning: ${w}`);
+}
+const EPHEMERAL = desktopEnv.ephemeral;
+
+function desktopEnvPublicMeta() {
+  return toPublicDesktopEnvMeta(desktopEnv, process.env.LANG || "C.UTF-8");
+}
+
 // Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
-const childEnv = buildSanitizedEnv(process.env, { workspaceDir: CWD, display: DISPLAY_ID });
+const childEnvExtra = {};
+if (desktopEnv.timezone) {
+  childEnvExtra.TZ = desktopEnv.timezone;
+}
+if (desktopEnv.desktopLang) {
+  childEnvExtra.LC_ALL = undefined;
+  childEnvExtra.LANG = desktopEnv.desktopLang;
+  if (desktopEnv.language) childEnvExtra.LANGUAGE = desktopEnv.language;
+}
+if (desktopEnv.proxy) {
+  childEnvExtra.HTTP_PROXY = desktopEnv.proxy;
+  childEnvExtra.HTTPS_PROXY = desktopEnv.proxy;
+  childEnvExtra.ALL_PROXY = desktopEnv.proxy;
+  childEnvExtra.http_proxy = desktopEnv.proxy;
+  childEnvExtra.https_proxy = desktopEnv.proxy;
+  childEnvExtra.all_proxy = desktopEnv.proxy;
+  const mergedNoProxy = mergeNoProxy(process.env.NO_PROXY || process.env.no_proxy || "");
+  childEnvExtra.NO_PROXY = mergedNoProxy;
+  childEnvExtra.no_proxy = mergedNoProxy;
+}
+const childEnv = buildSanitizedEnv(process.env, { workspaceDir: CWD, display: DISPLAY_ID, extra: childEnvExtra });
 
 let inflight = 0;
 let shuttingDown = false;
@@ -791,6 +822,10 @@ async function ensureDesktopServices() {
         CLOUDDIVE_CDP_PORT: String(CDP_PORT),
         CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
         CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
+        CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
+        ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
+        ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
+        ...(desktopEnv.proxy ? { CLOUDDIVE_PROXY: desktopEnv.proxy } : {}),
       },
     }).finally(() => {
       startServicesPromise = null;
@@ -824,6 +859,20 @@ async function runPackagesCmd(subArgs, timeoutMs = 360_000) {
 }
 
 async function runSave({ reason = "api", force = false, restartChrome = false, willShutdown = false } = {}) {
+  if (EPHEMERAL) {
+    if (willShutdown) {
+      controlHub.setLifecycle("shutting_down", {
+        reason: String(reason),
+        willShutdown: true,
+        archive: null,
+        message: "Ephemeral cloud desktop shutting down (archive skipped)...",
+      });
+      if (viewerEventClients.size > 0) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
+    return { ok: true, skipped: true, reason: "ephemeral", ephemeral: true };
+  }
   if (savePromise) return savePromise;
   const isShutdown = Boolean(willShutdown);
   savePromise = (async () => {
@@ -1029,7 +1078,9 @@ async function checkIdleShutdown() {
     `[clouddive] idle timeout reached (idleMs=${idleMs}, thresholdMs=${IDLE_TIMEOUT_MS}); starting auto-save & self-shutdown...`,
   );
   try {
-    if (existsSync(RESTORE_FAILED_FILE)) {
+    if (EPHEMERAL) {
+      console.log("[clouddive] idle shutdown: ephemeral mode enabled, skipping archive upload.");
+    } else if (existsSync(RESTORE_FAILED_FILE)) {
       console.warn("[clouddive] idle shutdown: restore-failed marker present, skipping upload to protect remote archives.");
     } else if (existsSync(SAVED_CLEAN_FILE)) {
       console.log("[clouddive] idle shutdown: state already clean, skipping redundant upload.");
@@ -1366,6 +1417,7 @@ async function handle(req, res) {
     return json(res, 200, {
       ok: true,
       ready: existsSync(READY_FILE),
+      ephemeral: EPHEMERAL,
       restoreFailed: existsSync(RESTORE_FAILED_FILE),
       chrome,
       viewer,
@@ -1475,6 +1527,7 @@ async function handle(req, res) {
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       lifecycle: lc.phase,
       lifecycleDetail: lc,
+      ...desktopEnvPublicMeta(),
       ...desktopResolutionMeta(),
     });
   }
@@ -1582,6 +1635,7 @@ async function handle(req, res) {
       lastIdleError: lastIdleError || undefined,
       cpus: RUNTIME_CPU_COUNT,
       resolutionSpec,
+      ...desktopEnvPublicMeta(),
       ...desktopResolutionMeta(),
     });
   }
@@ -1927,7 +1981,9 @@ server.headersTimeout = 60_000;
 server.listen(PORT, HOST, () => {
   console.log(
     `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
-      `(resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ` +
+      `(resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
+      `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.timezone || "default"}, ` +
+      `lang=${desktopEnv.desktopLang || "default"}, proxy=${desktopEnv.proxyRedacted || "none"}, ` +
       `idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,
   );
 });

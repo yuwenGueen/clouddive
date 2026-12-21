@@ -8,6 +8,7 @@ set -euo pipefail
 
 MODE="${1:-start}"
 RUNTIME_DIR="${CLOUDDIVE_RUNTIME_DIR:-/opt/clouddive/runtime}"
+DEFAULTS_DIR="${CLOUDDIVE_DEFAULTS_DIR:-/opt/clouddive/desktop-defaults}"
 STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
 RUN_DIR="${CLOUDDIVE_RUN_DIR:-/tmp/clouddive-run}"
 WORKSPACE_DIR="${CLOUDDIVE_WORKSPACE:-/workspace}"
@@ -32,6 +33,26 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; th
   fi
 fi
 
+# Resolve validated desktop environment params (dock hide, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
+DESK_HIDE_DOCK=0
+DESK_TZ=""
+DESK_LANG=""
+DESK_CHROME_LANG=""
+DESK_LANGUAGE=""
+DESK_PROXY=""
+if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
+  while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
+    case "$_k" in
+      DESK_HIDE_DOCK) DESK_HIDE_DOCK="$_v" ;;
+      DESK_TZ) DESK_TZ="$_v" ;;
+      DESK_LANG) DESK_LANG="$_v" ;;
+      DESK_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
+      DESK_LANGUAGE) DESK_LANGUAGE="$_v" ;;
+      DESK_PROXY) DESK_PROXY="$_v" ;;
+    esac
+  done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
+fi
+
 # Scrub every sensitive environment variable according to runtime/env-policy.mjs
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/env-policy.mjs" ]; then
   while IFS= read -r secret_key; do
@@ -47,9 +68,47 @@ export QT_IM_MODULE="fcitx"
 export XMODIFIERS="@im=fcitx"
 export SDL_IM_MODULE="fcitx"
 
+if [ -n "$DESK_TZ" ]; then
+  export TZ="$DESK_TZ"
+fi
+if [ -n "$DESK_LANG" ]; then
+  unset LC_ALL
+  export LANG="$DESK_LANG"
+  if [ -n "$DESK_LANGUAGE" ]; then
+    export LANGUAGE="$DESK_LANGUAGE"
+  fi
+fi
+if [ -n "$DESK_PROXY" ]; then
+  export HTTP_PROXY="$DESK_PROXY"
+  export HTTPS_PROXY="$DESK_PROXY"
+  export ALL_PROXY="$DESK_PROXY"
+  export http_proxy="$DESK_PROXY"
+  export https_proxy="$DESK_PROXY"
+  export all_proxy="$DESK_PROXY"
+  _no_proxy="${NO_PROXY:-${no_proxy:-}}"
+  for _h in 127.0.0.1 localhost ::1; do
+    case ",${_no_proxy}," in
+      *",${_h},"*) ;;
+      *) _no_proxy="${_no_proxy:+${_no_proxy},}${_h}" ;;
+    esac
+  done
+  export NO_PROXY="$_no_proxy"
+  export no_proxy="$_no_proxy"
+fi
+
 mkdir -p "$STATE_DIR" "$RUN_DIR" "$CHROME_DIR" "${WORKSPACE_DIR}/downloads"
 chmod 700 "$RUN_DIR" 2>/dev/null || true
 printf '%sx%s\n' "$DESK_W" "$DESK_H" > "${RUN_DIR}/resolution"
+
+# Apply CLOUDDIVE_HIDE_DOCK safely to tint2rc without disturbing other user settings.
+TINT2_CFG="${WORKSPACE_DIR}/.clouddive/config/tint2/tint2rc"
+if [ ! -f "$TINT2_CFG" ] && [ -f "${DEFAULTS_DIR}/tint2/tint2rc" ]; then
+  mkdir -p "$(dirname "$TINT2_CFG")"
+  cp -f "${DEFAULTS_DIR}/tint2/tint2rc" "$TINT2_CFG"
+fi
+if [ -f "$TINT2_CFG" ] && command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
+  CLOUDDIVE_HIDE_DOCK="$DESK_HIDE_DOCK" node "${RUNTIME_DIR}/desktop-env.mjs" --apply-tint2 "$TINT2_CFG" >/dev/null || true
+fi
 
 tcp_ready() {
   local port="$1"
@@ -139,12 +198,19 @@ ensure_chrome() {
   fi
   if ! pgrep -f "[-]-user-data-dir=${CHROME_DIR}" >/dev/null 2>&1; then
     rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
+    local chrome_args=("--window-size=${DESK_W},${DESK_H}" "--window-position=0,0")
+    if [ -n "$DESK_CHROME_LANG" ]; then
+      chrome_args+=("--lang=${DESK_CHROME_LANG}")
+    fi
+    if [ -n "$DESK_PROXY" ]; then
+      chrome_args+=("--proxy-server=${DESK_PROXY}" "--proxy-bypass-list=127.0.0.1;localhost;::1")
+    fi
     nohup setsid /usr/local/bin/clouddive-chrome \
-      "--window-size=${DESK_W},${DESK_H}" --window-position=0,0 \
+      "${chrome_args[@]}" \
       </dev/null >>"${RUN_DIR}/chrome.log" 2>&1 &
   fi
   for _ in $(seq 1 75); do
-    if curl -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1; then
+    if curl --noproxy '*' -fsS "http://127.0.0.1:${CDP_PORT}/json/version" >/dev/null 2>&1; then
       return
     fi
     sleep 0.2

@@ -22,13 +22,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CLOUDDIVE_RUN_DIR=/tmp/clouddive-run \
     CLOUDDIVE_WORKSPACE=/workspace
 
-# Core system tools, Python 3, compression, SSH, D-Bus, and networking utilities
+# Core system tools, Python 3, compression, SSH, D-Bus, locales, and networking utilities
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl wget gnupg git git-lfs rsync sudo \
+      bash ca-certificates curl wget gnupg git git-lfs rsync sudo locales \
       python3 python3-pip python3-venv \
       zstd xz-utils unzip p7zip-full sqlite3 jq procps libatomic1 \
       dbus dbus-x11 openssh-client openssh-server \
       iputils-ping dnsutils netcat-openbsd \
+    && sed -i 's/^# *\(en_US\.UTF-8\|zh_CN\.UTF-8\)/\1/' /etc/locale.gen \
+    && locale-gen \
     && rm -rf /var/lib/apt/lists/*
 
 # Fonts (Latin, CJK Chinese/Japanese/Korean, Emoji)
@@ -64,10 +66,50 @@ RUN mkdir -p /var/run/sshd /usr/local/share/applications \
       > /etc/profile.d/clouddive.sh \
     && chmod 644 /etc/profile.d/clouddive.sh
 
-# Launcher wrapper for Chrome & clean desktop entries referenced by tint2 taskbar
+# Launcher wrapper for Chrome (inherits desktop LANG & validated proxy env) & clean desktop entries referenced by tint2 taskbar
 RUN printf '%s\n' \
       '#!/usr/bin/env bash' \
-      'exec google-chrome-stable --no-sandbox --test-type --disable-blink-features=AutomationControlled --no-first-run --no-default-browser-check --disable-dev-shm-usage --password-store=basic --remote-debugging-port=9222 --user-data-dir=/workspace/.clouddive/chrome "$@"' \
+      'set -euo pipefail' \
+      'EXTRA_ARGS=()' \
+      'HAS_LANG=0' \
+      'HAS_PROXY=0' \
+      'HAS_BYPASS=0' \
+      'for arg in "$@"; do' \
+      '  case "$arg" in' \
+      '    --lang=*) HAS_LANG=1 ;;' \
+      '    --proxy-server=*) HAS_PROXY=1 ;;' \
+      '    --proxy-bypass-list=*) HAS_BYPASS=1 ;;' \
+      '  esac' \
+      'done' \
+      'if [ "$HAS_LANG" -eq 0 ] && [ -n "${LANG:-}" ]; then' \
+      '  case "$LANG" in' \
+      '    C|POSIX|C.UTF-8|C.utf8) ;;' \
+      '    *)' \
+      '      _lang_base="${LANG%%.*}"' \
+      '      _chrome_lang="${_lang_base//_/-}"' \
+      '      if [[ "$_chrome_lang" =~ ^[A-Za-z]{2,3}(-[A-Za-z]{2,4})?$ ]]; then' \
+      '        EXTRA_ARGS+=("--lang=${_chrome_lang}")' \
+      '      fi' \
+      '      ;;' \
+      '  esac' \
+      'fi' \
+      'if [ "$HAS_PROXY" -eq 0 ]; then' \
+      '  _proxy="${ALL_PROXY:-${HTTPS_PROXY:-${HTTP_PROXY:-${all_proxy:-${https_proxy:-${http_proxy:-}}}}}}"' \
+      '  case "$_proxy" in' \
+      '    http://*|https://*|socks5://*|socks5h://*)' \
+      '      case "$_proxy" in' \
+      '        *[[:space:]]*|*\"*|*\`*|*\;*|*\\*|*\$*) ;;' \
+      '        *)' \
+      '          EXTRA_ARGS+=("--proxy-server=${_proxy}")' \
+      '          if [ "$HAS_BYPASS" -eq 0 ]; then' \
+      '            EXTRA_ARGS+=("--proxy-bypass-list=127.0.0.1;localhost;::1")' \
+      '          fi' \
+      '          ;;' \
+      '      esac' \
+      '      ;;' \
+      '  esac' \
+      'fi' \
+      'exec google-chrome-stable --no-sandbox --test-type --disable-blink-features=AutomationControlled --no-first-run --no-default-browser-check --disable-dev-shm-usage --password-store=basic --remote-debugging-port=9222 --user-data-dir=/workspace/.clouddive/chrome ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"' \
       > /usr/local/bin/clouddive-chrome \
     && chmod +x /usr/local/bin/clouddive-chrome \
     && printf '[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/local/bin/clouddive-chrome\nIcon=google-chrome\nTerminal=false\nCategories=Network;WebBrowser;\n' > /usr/local/share/applications/clouddive-chrome.desktop \
@@ -96,6 +138,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/x11-input.mjs \
                 /opt/clouddive/runtime/shell-runner.mjs \
                 /opt/clouddive/runtime/env-policy.mjs \
+                /opt/clouddive/runtime/desktop-env.mjs \
                 /opt/clouddive/runtime/resolution.mjs \
                 /opt/clouddive/runtime/automation-client.mjs \
                 /opt/clouddive/runtime/stream.mjs \
@@ -104,7 +147,8 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/crypto-stream.mjs \
                 /opt/clouddive/runtime/state.py \
                 /opt/clouddive/runtime/packages.py \
-                /opt/clouddive/runtime/automation/daemon.py
+                /opt/clouddive/runtime/automation/daemon.py \
+    && ln -sfn /opt/clouddive/runtime/boot.sh /usr/local/bin/clouddive-boot
 
 # Build-time verification of all desktop, IME, and clean-room runtime modules
 RUN node -v | grep -q '^v22\.' \
@@ -123,7 +167,10 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/x11-input.mjs \
     && node --check /opt/clouddive/runtime/shell-runner.mjs \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
+    && node --check /opt/clouddive/runtime/desktop-env.mjs \
     && node --check /opt/clouddive/runtime/resolution.mjs \
+    && test -x /usr/local/bin/clouddive-boot \
+    && bash -n /usr/local/bin/clouddive-chrome \
     && node --check /opt/clouddive/runtime/stream.mjs \
     && node --check /opt/clouddive/runtime/automation-client.mjs \
     && node --check /opt/clouddive/runtime/live-providers.mjs \

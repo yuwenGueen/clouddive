@@ -53,32 +53,53 @@ if [ "$BACKEND" = "github" ] && [ -z "${CLOUDDIVE_REPO:-}" ] && [ -n "${GITHUB_R
   export CLOUDDIVE_REPO="$GITHUB_REPOSITORY"
 fi
 
-# Validate required secrets without ever printing their values.
-for var in CLOUDDIVE_API_TOKEN CLOUDDIVE_ARCHIVE_KEY; do
-  if [ -z "${!var:-}" ]; then
-    echo "[clouddive] ERROR: required env var $var is missing" >&2
-    exit 1
-  fi
-done
-
-if [ "$BACKEND" = "github" ]; then
-  if [ -z "${CLOUDDIVE_GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then
-    echo "[clouddive] ERROR: required GitHub token (GITHUB_TOKEN / GH_TOKEN / CLOUDDIVE_GH_TOKEN) is missing" >&2
-    exit 1
-  fi
+# Detect ephemeral mode (skips remote archive restore/save and archive/platform token requirements).
+IS_EPHEMERAL=0
+if command -v node >/dev/null 2>&1 && [ -f "$RUNTIME_DIR/desktop-env.mjs" ]; then
+  IS_EPHEMERAL="$(node "$RUNTIME_DIR/desktop-env.mjs" --is-ephemeral 2>/dev/null || echo 0)"
 else
-  if [ -z "${CLOUDDIVE_CNB_TOKEN:-}${CNB_TOKEN:-}" ]; then
-    echo "[clouddive] ERROR: required env var CNB_TOKEN is missing" >&2
-    exit 1
-  fi
+  case "$(printf '%s' "${CLOUDDIVE_EPHEMERAL:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) IS_EPHEMERAL=1 ;;
+  esac
 fi
 
-echo "[clouddive] restoring encrypted state (backend=${BACKEND})..."
-set +e
-RESTORE_OUT=$(python3 "$RUNTIME_DIR/state.py" restore)
-RESTORE_RC=$?
-set -e
-echo "[clouddive] restore rc=$RESTORE_RC result=$RESTORE_OUT"
+# Always require CLOUDDIVE_API_TOKEN so the single-port gateway is never exposed unauthenticated.
+if [ -z "${CLOUDDIVE_API_TOKEN:-}" ]; then
+  echo "[clouddive] ERROR: required env var CLOUDDIVE_API_TOKEN is missing" >&2
+  exit 1
+fi
+
+RESTORE_RC=0
+if [ "$IS_EPHEMERAL" = "1" ]; then
+  echo "[clouddive] ephemeral mode enabled (CLOUDDIVE_EPHEMERAL=1, backend=${BACKEND}): skipping remote state restore."
+  printf '{"ok":true,"backend":"%s","ephemeral":true,"skipped":true,"reason":"ephemeral","restored":false,"fresh":true,"restoreFailed":false}\n' "$BACKEND" > "$STATE_DIR/last-restore.json"
+  touch "$STATE_DIR/ready"
+else
+  # Validate required persistence secrets without ever printing their values.
+  if [ -z "${CLOUDDIVE_ARCHIVE_KEY:-}" ]; then
+    echo "[clouddive] ERROR: required env var CLOUDDIVE_ARCHIVE_KEY is missing" >&2
+    exit 1
+  fi
+
+  if [ "$BACKEND" = "github" ]; then
+    if [ -z "${CLOUDDIVE_GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then
+      echo "[clouddive] ERROR: required GitHub token (GITHUB_TOKEN / GH_TOKEN / CLOUDDIVE_GH_TOKEN) is missing" >&2
+      exit 1
+    fi
+  else
+    if [ -z "${CLOUDDIVE_CNB_TOKEN:-}${CNB_TOKEN:-}" ]; then
+      echo "[clouddive] ERROR: required env var CNB_TOKEN is missing" >&2
+      exit 1
+    fi
+  fi
+
+  echo "[clouddive] restoring encrypted state (backend=${BACKEND})..."
+  set +e
+  RESTORE_OUT=$(python3 "$RUNTIME_DIR/state.py" restore)
+  RESTORE_RC=$?
+  set -e
+  echo "[clouddive] restore rc=$RESTORE_RC result=$RESTORE_OUT"
+fi
 
 # Seed clean desktop defaults only where the user does not already have persisted config files.
 if [ -d "$DEFAULTS_DIR" ]; then
@@ -104,8 +125,10 @@ for app in openbox tint2 pcmanfm xfce4 fcitx5 mousepad gtk-3.0; do
   fi
 done
 
-# Mark clean right after a successful restore/fresh boot so an idle shutdown skips redundant upload.
-if [ "$RESTORE_RC" -eq 0 ] && [ ! -f "$STATE_DIR/restore-failed" ]; then
+# Mark clean right after a successful restore/fresh/ephemeral boot so an idle shutdown skips redundant upload.
+if [ "$IS_EPHEMERAL" = "1" ]; then
+  printf '{"savedAt":"boot-ephemeral","reason":"ephemeral","ephemeral":true}\n' > "$STATE_DIR/saved-clean"
+elif [ "$RESTORE_RC" -eq 0 ] && [ ! -f "$STATE_DIR/restore-failed" ]; then
   printf '{"savedAt":"boot-clean","reason":"boot"}\n' > "$STATE_DIR/saved-clean"
 fi
 
@@ -128,20 +151,20 @@ printf '%sx%s\n' "$DESK_W" "$DESK_H" > "$RUN_DIR/resolution"
 echo "[clouddive] resolved desktop resolution: ${CLOUDDIVE_RESOLUTION} (requested=${RAW_RESOLUTION:-default})"
 
 # Start single-port authenticated gateway + in-memory control hub + idle watchdog detached.
-if ! curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+if ! curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
   nohup setsid node --dns-result-order=ipv4first "$RUNTIME_DIR/server.mjs" </dev/null >>"$STATE_DIR/server.log" 2>&1 &
   echo $! > "$STATE_DIR/server.pid"
 fi
 
 # Wait for gateway readiness (and its read-only control UDS socket).
 for _ in $(seq 1 40); do
-  if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+  if curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
 done
 
-if ! curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+if ! curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
   echo "[clouddive] ERROR: gateway failed to become healthy on port ${PORT}" >&2
   tail -n 40 "$STATE_DIR/server.log" >&2 || true
   exit 1
@@ -160,7 +183,7 @@ if [ -f "$WORKSPACE_DIR/.clouddive/packages.txt" ] && [ -x "$RUNTIME_DIR/package
     python3 "$RUNTIME_DIR/packages.py" sync </dev/null >>"$STATE_DIR/packages-sync.log" 2>&1 &
 fi
 
-HEALTH=$(curl -fsS "http://127.0.0.1:${PORT}/health")
+HEALTH=$(curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health")
 echo "[clouddive] ready (backend=${BACKEND}): $HEALTH"
 if [ "$BACKEND" = "github" ] && [ "${CODESPACES:-}" = "true" ] && [ -n "${CODESPACE_NAME:-}" ]; then
   # Best-effort expose Bearer-authenticated :18866 port publicly so local CLI & mobile browsers can reach it.

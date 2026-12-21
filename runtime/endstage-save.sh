@@ -4,6 +4,13 @@ set -euo pipefail
 RUNTIME_DIR="${CLOUDDIVE_RUNTIME_DIR:-/opt/clouddive/runtime}"
 STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
 
+case "$(printf '%s' "${CLOUDDIVE_EPHEMERAL:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on)
+    echo '[clouddive] endstage: ephemeral mode (CLOUDDIVE_EPHEMERAL=1), skipping archive upload: {"ok":true,"skipped":true,"reason":"ephemeral"}'
+    exit 0
+    ;;
+esac
+
 if [ ! -f "$RUNTIME_DIR/state.py" ]; then
   echo "[clouddive] endstage: runtime not initialized, skipping."
   exit 0

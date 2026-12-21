@@ -152,6 +152,10 @@ def ensure_state_dir():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def is_ephemeral() -> bool:
+    return (os.environ.get("CLOUDDIVE_EPHEMERAL") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def detect_backend() -> str:
     explicit = (os.environ.get("CLOUDDIVE_BACKEND") or "").strip().lower()
     if explicit in ("github", "gh", "codespaces", "codespace"):
@@ -825,6 +829,25 @@ def do_restore():
         DESKTOP_CONFIG.mkdir(parents=True, exist_ok=True)
 
         backend = detect_backend()
+        if is_ephemeral():
+            result = {
+                "ok": True,
+                "backend": backend,
+                "ephemeral": True,
+                "skipped": True,
+                "reason": "ephemeral",
+                "restored": False,
+                "fresh": True,
+                "restoreFailed": False,
+            }
+            LAST_RESTORE_FILE.write_text(json.dumps(result, ensure_ascii=False), "utf-8")
+            SAVED_CLEAN_FILE.write_text(
+                json.dumps({"savedAt": "boot-ephemeral", "reason": "ephemeral", "ephemeral": True}, ensure_ascii=False),
+                "utf-8",
+            )
+            READY_FILE.touch()
+            return result
+
         repo = get_repo_slug(backend)
         enc_path = STATE_DIR / "restore.enc"
         tar_path = STATE_DIR / "restore.tar.zst"
@@ -907,6 +930,9 @@ def do_save(reason="manual", force=False, restart_chrome=False):
     ensure_state_dir()
     with SAVE_LOCK.open("a+") as gate:
         fcntl.flock(gate, fcntl.LOCK_EX)
+
+        if is_ephemeral():
+            return {"ok": True, "skipped": True, "reason": "ephemeral", "ephemeral": True}
 
         if not READY_FILE.exists() and not force:
             return {"ok": True, "skipped": True, "reason": "not-ready"}

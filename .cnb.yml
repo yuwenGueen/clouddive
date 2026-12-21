@@ -34,9 +34,11 @@ main:
               test ! -e /opt/clouddive/runtime/runtime.py
 
               # Verify clean-room runtime modules
-              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
+              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
                 test -x "/opt/clouddive/runtime/$f"
               done
+              test -x /usr/local/bin/clouddive-boot
+              test -x /usr/local/bin/clouddive-chrome
               test -x /opt/clouddive/runtime/automation/daemon.py
               test -f /opt/clouddive/runtime/viewer/index.html
               test -f /opt/clouddive/runtime/viewer/viewer-math.mjs
