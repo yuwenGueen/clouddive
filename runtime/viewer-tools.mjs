@@ -2,12 +2,17 @@
 // Secure sandboxed workspace file manager & bounded /viewer/exec helpers for CloudDive Viewer Tool Drawer.
 // Zero external dependencies; enforces realpath containment against `..` traversal and symlink escape.
 
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, realpathSync } from "node:fs";
-import { lstat, mkdir, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const DEFAULT_UPLOAD_MAX_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const DEFAULT_CLIPBOARD_MAX_BYTES = 256 * 1024; // 256 KiB
+export const DEFAULT_CLIPBOARD_TIMEOUT_MS = 3_000;
+export const PREVIEW_TEXT_MAX_BYTES = 256 * 1024; // 256 KiB
+export const PREVIEW_IMAGE_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB
 export const DEFAULT_VIEWER_EXEC_TIMEOUT_MS = 30_000;
 export const MAX_VIEWER_EXEC_TIMEOUT_MS = 120_000;
 export const VIEWER_EXEC_MAX_OUTPUT_BYTES = 256 * 1024;
@@ -26,6 +31,61 @@ export class ViewerToolError extends Error {
 export function isWithinRoot(rootReal, candidateReal) {
   const rel = relative(rootReal, candidateReal);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+export function isProtectedWorkspaceRelPath(relPath) {
+  const norm = String(relPath || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!norm) return true;
+  return norm === ".clouddive" || norm.startsWith(".clouddive/");
+}
+
+export function sanitizeSingleEntryName(rawName, label = "name") {
+  if (typeof rawName !== "string") {
+    throw new ViewerToolError(400, `Missing ${label}.`);
+  }
+  if (rawName.includes("\0") || /[\x00-\x1f\x7f]/.test(rawName)) {
+    throw new ViewerToolError(400, `Invalid ${label}.`);
+  }
+  const trimmed = rawName.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\")
+  ) {
+    throw new ViewerToolError(400, `Invalid ${label}.`);
+  }
+  if (trimmed.length > 200) {
+    throw new ViewerToolError(400, `${label} exceeds maximum length (200 chars).`);
+  }
+  return trimmed;
+}
+
+export function truncateUtf8Buffer(input, maxBytes) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input || "");
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (buf.length <= limit) {
+    return { text: buf.toString("utf8"), bytes: buf.length, truncated: false };
+  }
+  let end = limit;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end > 0) {
+    let start = end - 1;
+    while (start > 0 && (buf[start] & 0xc0) === 0x80) start -= 1;
+    const lead = buf[start];
+    let expectedLen = 1;
+    if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+    else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+    else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+    if (start + expectedLen > end) {
+      end = start;
+    }
+  }
+  const sliced = buf.subarray(0, end);
+  return { text: sliced.toString("utf8"), bytes: sliced.length, truncated: true };
 }
 
 function getCanonicalRoot(workspaceDir) {
@@ -220,6 +280,7 @@ export async function listWorkspaceDirectory(workspaceDir, rawDir = "") {
       size: info.isFile() ? info.size : 0,
       mtime: info.mtime.toISOString(),
       isSymlink,
+      protected: isProtectedWorkspaceRelPath(entryRel),
     });
   }
 
@@ -513,4 +574,657 @@ export async function normalizeViewerExecRequest(body, workspaceDir) {
   }
 
   return { command, cwd: targetCwd, timeoutMs };
+}
+
+/**
+ * Resolve a workspace entry strictly inside workspaceDir WITHOUT following a final symlink leaf,
+ * while verifying via realpath that the parent directory stays inside rootReal.
+ */
+async function resolveSafeWorkspaceEntryNoFollow(workspaceDir, rawPath) {
+  const { displayRoot, rootReal } = getCanonicalRoot(workspaceDir);
+  const input = rawPath === undefined || rawPath === null ? "" : String(rawPath).trim();
+  if (!input || input.includes("\0")) {
+    throw new ViewerToolError(400, "Invalid path.");
+  }
+
+  let candidate;
+  if (input.startsWith("/")) {
+    const abs = resolve(input);
+    if (isWithinRoot(rootReal, abs)) {
+      candidate = abs;
+    } else if (isWithinRoot(displayRoot, abs)) {
+      const relFromDisplay = relative(displayRoot, abs);
+      candidate = relFromDisplay ? resolve(rootReal, relFromDisplay) : rootReal;
+    } else {
+      throw new ViewerToolError(403, "Path escapes workspace root.");
+    }
+  } else {
+    candidate = resolve(rootReal, input);
+  }
+
+  if (!isWithinRoot(rootReal, candidate)) {
+    throw new ViewerToolError(403, "Path escapes workspace root.");
+  }
+
+  if (candidate === rootReal) {
+    return {
+      isRoot: true,
+      displayRoot,
+      rootReal,
+      parentReal: rootReal,
+      exactPath: rootReal,
+      leafName: "",
+      relPath: "",
+      displayPath: displayRoot,
+    };
+  }
+
+  const parentCandidate = dirname(candidate);
+  const leafName = basename(candidate);
+  try {
+    await lstat(parentCandidate);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      throw new ViewerToolError(404, "Parent directory not found.");
+    }
+    throw new ViewerToolError(400, "Unable to access parent directory.");
+  }
+
+  let parentReal;
+  try {
+    parentReal = await realpath(parentCandidate);
+  } catch {
+    throw new ViewerToolError(403, "Unable to resolve parent directory safely.");
+  }
+  if (!isWithinRoot(rootReal, parentReal)) {
+    throw new ViewerToolError(403, "Path escapes workspace root via symlink.");
+  }
+  const parentInfo = await stat(parentReal);
+  if (!parentInfo.isDirectory()) {
+    throw new ViewerToolError(400, "Parent path is not a directory.");
+  }
+
+  const exactPath = resolve(parentReal, leafName);
+  if (dirname(exactPath) !== parentReal || !isWithinRoot(rootReal, exactPath)) {
+    throw new ViewerToolError(403, "Path escapes workspace root.");
+  }
+  const relPath = relative(rootReal, exactPath);
+  return {
+    isRoot: false,
+    displayRoot,
+    rootReal,
+    parentReal,
+    exactPath,
+    leafName,
+    relPath,
+    displayPath: relPath ? join(displayRoot, relPath) : displayRoot,
+  };
+}
+
+export async function createWorkspaceDirectory(workspaceDir, body = {}) {
+  let rawDir = typeof body?.dir === "string" ? body.dir.trim() : "";
+  let rawName = typeof body?.name === "string" ? body.name : "";
+
+  if (!rawName && typeof body?.path === "string" && body.path.trim()) {
+    const rawPath = body.path.trim();
+    if (rawPath.includes("\0")) {
+      throw new ViewerToolError(400, "Invalid path.");
+    }
+    const normSegs = rawPath.replace(/\\/g, "/").split("/");
+    if (normSegs.includes("..")) {
+      throw new ViewerToolError(403, "Path escapes workspace root.");
+    }
+    const entry = await resolveSafeWorkspaceEntryNoFollow(workspaceDir, rawPath);
+    if (entry.isRoot) {
+      throw new ViewerToolError(403, "Cannot create workspace root.");
+    }
+    rawDir = relative(entry.rootReal, entry.parentReal);
+    rawName = entry.leafName;
+  }
+
+  const safeName = sanitizeSingleEntryName(rawName, "directory name");
+  const parent = await resolveSafeWorkspacePath(workspaceDir, rawDir, { allowMissingLeaf: false });
+  const parentInfo = await stat(parent.targetReal);
+  if (!parentInfo.isDirectory()) {
+    throw new ViewerToolError(400, "Parent path is not a directory.");
+  }
+
+  const targetPath = resolve(parent.targetReal, safeName);
+  if (dirname(targetPath) !== parent.targetReal || !isWithinRoot(parent.rootReal, targetPath)) {
+    throw new ViewerToolError(403, "Path escapes workspace root.");
+  }
+  const newRel = relative(parent.rootReal, targetPath);
+  if (isProtectedWorkspaceRelPath(newRel)) {
+    throw new ViewerToolError(403, "Refusing to create directory in protected workspace path.");
+  }
+
+  try {
+    await lstat(targetPath);
+    throw new ViewerToolError(409, "A file or directory with that name already exists.");
+  } catch (err) {
+    if (err instanceof ViewerToolError) throw err;
+    if (err?.code !== "ENOENT") {
+      throw new ViewerToolError(400, "Unable to inspect target path.");
+    }
+  }
+
+  await mkdir(targetPath, { recursive: false });
+  return {
+    ok: true,
+    name: safeName,
+    path: join(parent.displayRoot, newRel),
+    relPath: newRel,
+    dir: parent.displayPath,
+  };
+}
+
+export async function renameWorkspaceEntry(workspaceDir, body = {}) {
+  const rawSrc = typeof body?.from === "string" && body.from.trim()
+    ? body.from.trim()
+    : typeof body?.path === "string"
+      ? body.path.trim()
+      : "";
+  if (!rawSrc) {
+    throw new ViewerToolError(400, "Pass source path via 'path' or 'from'.");
+  }
+
+  const src = await resolveSafeWorkspaceEntryNoFollow(workspaceDir, rawSrc);
+  if (src.isRoot || isProtectedWorkspaceRelPath(src.relPath)) {
+    throw new ViewerToolError(403, "Refusing to rename or move protected workspace path.");
+  }
+
+  let srcStat;
+  try {
+    srcStat = await lstat(src.exactPath);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      throw new ViewerToolError(404, "Source path not found.");
+    }
+    throw new ViewerToolError(400, "Unable to access source path.");
+  }
+
+  if (srcStat.isSymbolicLink()) {
+    let realTarget;
+    try {
+      realTarget = await realpath(src.exactPath);
+    } catch {
+      throw new ViewerToolError(403, "Refusing to rename broken or escaping symlink.");
+    }
+    if (!isWithinRoot(src.rootReal, realTarget)) {
+      throw new ViewerToolError(403, "Refusing to rename symlink pointing outside workspace.");
+    }
+  }
+
+  const rawTo = typeof body?.to === "string" ? body.to.trim() : "";
+  const rawNewName = typeof body?.newName === "string" ? body.newName : "";
+  let destPath;
+  let destRel;
+  let destDisplay;
+  let safeDestName;
+
+  if (rawTo) {
+    const dst = await resolveSafeWorkspaceEntryNoFollow(workspaceDir, rawTo);
+    if (dst.isRoot || isProtectedWorkspaceRelPath(dst.relPath)) {
+      throw new ViewerToolError(403, "Refusing to move into protected workspace path.");
+    }
+    safeDestName = sanitizeSingleEntryName(dst.leafName, "target name");
+    destPath = dst.exactPath;
+    destRel = dst.relPath;
+    destDisplay = dst.displayPath;
+  } else if (rawNewName) {
+    safeDestName = sanitizeSingleEntryName(rawNewName, "new name");
+    destPath = resolve(src.parentReal, safeDestName);
+    if (dirname(destPath) !== src.parentReal || !isWithinRoot(src.rootReal, destPath)) {
+      throw new ViewerToolError(403, "Destination escapes workspace root.");
+    }
+    destRel = relative(src.rootReal, destPath);
+    if (isProtectedWorkspaceRelPath(destRel)) {
+      throw new ViewerToolError(403, "Refusing to rename into protected workspace path.");
+    }
+    destDisplay = join(src.displayRoot, destRel);
+  } else {
+    throw new ViewerToolError(400, "Pass 'newName' or 'to' for rename.");
+  }
+
+  if (destPath === src.exactPath) {
+    throw new ViewerToolError(400, "Source and destination paths are identical.");
+  }
+  if (srcStat.isDirectory() && isWithinRoot(src.exactPath, destPath)) {
+    throw new ViewerToolError(400, "Cannot move a directory into itself.");
+  }
+
+  try {
+    await lstat(destPath);
+    throw new ViewerToolError(409, "Destination path already exists.");
+  } catch (err) {
+    if (err instanceof ViewerToolError) throw err;
+    if (err?.code !== "ENOENT") {
+      throw new ViewerToolError(400, "Unable to inspect destination path.");
+    }
+  }
+
+  await rename(src.exactPath, destPath);
+  return {
+    ok: true,
+    name: safeDestName,
+    from: src.displayPath,
+    to: destDisplay,
+    relFrom: src.relPath,
+    relTo: destRel,
+  };
+}
+
+export async function deleteWorkspaceEntry(workspaceDir, rawPath) {
+  if (!rawPath || !String(rawPath).trim()) {
+    throw new ViewerToolError(400, "Pass a path via ?path=...");
+  }
+  const entry = await resolveSafeWorkspaceEntryNoFollow(workspaceDir, rawPath);
+  if (entry.isRoot || isProtectedWorkspaceRelPath(entry.relPath)) {
+    throw new ViewerToolError(403, "Refusing to delete workspace root or protected .clouddive directory.");
+  }
+
+  let ls;
+  try {
+    ls = await lstat(entry.exactPath);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      throw new ViewerToolError(404, "Target path not found.");
+    }
+    throw new ViewerToolError(400, "Unable to access target path.");
+  }
+
+  if (ls.isSymbolicLink()) {
+    let realTarget;
+    try {
+      realTarget = await realpath(entry.exactPath);
+    } catch {
+      throw new ViewerToolError(403, "Refusing to delete broken or escaping symlink.");
+    }
+    if (!isWithinRoot(entry.rootReal, realTarget)) {
+      throw new ViewerToolError(403, "Refusing to delete symlink pointing outside workspace.");
+    }
+    await unlink(entry.exactPath);
+    return { ok: true, deleted: entry.displayPath, relPath: entry.relPath, type: "symlink" };
+  }
+
+  if (ls.isDirectory()) {
+    await rm(entry.exactPath, { recursive: true, force: false });
+    return { ok: true, deleted: entry.displayPath, relPath: entry.relPath, type: "dir" };
+  }
+
+  await unlink(entry.exactPath);
+  return { ok: true, deleted: entry.displayPath, relPath: entry.relPath, type: "file" };
+}
+
+const RASTER_IMAGE_EXT_MIME = Object.freeze({
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+});
+
+function matchesRasterMagic(ext, header) {
+  if (!Buffer.isBuffer(header) || header.length < 4) return false;
+  if (ext === ".png") {
+    return (
+      header.length >= 8 &&
+      header[0] === 0x89 &&
+      header[1] === 0x50 &&
+      header[2] === 0x4e &&
+      header[3] === 0x47 &&
+      header[4] === 0x0d &&
+      header[5] === 0x0a &&
+      header[6] === 0x1a &&
+      header[7] === 0x0a
+    );
+  }
+  if (ext === ".jpg" || ext === ".jpeg") {
+    return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+  }
+  if (ext === ".gif") {
+    const sig = header.subarray(0, 6).toString("ascii");
+    return sig === "GIF87a" || sig === "GIF89a";
+  }
+  if (ext === ".webp") {
+    return (
+      header.length >= 12 &&
+      header.subarray(0, 4).toString("ascii") === "RIFF" &&
+      header.subarray(8, 12).toString("ascii") === "WEBP"
+    );
+  }
+  return false;
+}
+
+function looksBinaryBuffer(buf) {
+  const sampleLen = Math.min(buf.length, 8192);
+  if (sampleLen === 0) return false;
+  let ctrlCount = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const b = buf[i];
+    if (b === 0x00) return true;
+    if ((b < 0x09 || (b > 0x0d && b < 0x20)) && b !== 0x1b) {
+      ctrlCount += 1;
+    }
+  }
+  return ctrlCount / sampleLen > 0.1;
+}
+
+export async function preparePreviewFile(
+  workspaceDir,
+  rawPath,
+  { maxTextBytes = PREVIEW_TEXT_MAX_BYTES, maxImageBytes = PREVIEW_IMAGE_MAX_BYTES } = {},
+) {
+  if (!rawPath || !String(rawPath).trim()) {
+    throw new ViewerToolError(400, "Pass a file path via ?path=...");
+  }
+  const resolved = await resolveSafeWorkspacePath(workspaceDir, rawPath, { allowMissingLeaf: false });
+  const info = await stat(resolved.targetReal);
+  if (!info.isFile()) {
+    throw new ViewerToolError(400, "Target path is not a regular file.");
+  }
+
+  const fileName = basename(resolved.targetReal);
+  const ext = extname(fileName).toLowerCase();
+  const textLimit = Math.max(1024, Math.floor(Number(maxTextBytes) || PREVIEW_TEXT_MAX_BYTES));
+  const imageLimit = Math.max(1024, Math.floor(Number(maxImageBytes) || PREVIEW_IMAGE_MAX_BYTES));
+
+  // Only allow safe raster images (png/jpeg/webp/gif) as binary streams, verified by magic bytes.
+  // SVG and HTML are NEVER streamed as executable markup to prevent XSS.
+  const rasterMime = RASTER_IMAGE_EXT_MIME[ext];
+  if (rasterMime && info.size > 0) {
+    const headerBuf = Buffer.alloc(Math.min(16, info.size));
+    const fh = await open(resolved.targetReal, "r");
+    try {
+      await fh.read(headerBuf, 0, headerBuf.length, 0);
+    } finally {
+      await fh.close();
+    }
+    if (matchesRasterMagic(ext, headerBuf)) {
+      if (info.size > imageLimit) {
+        throw new ViewerToolError(413, `Image exceeds preview size limit (${imageLimit} bytes); download instead.`);
+      }
+      return {
+        kind: "image",
+        mime: rasterMime,
+        targetReal: resolved.targetReal,
+        size: info.size,
+        name: fileName,
+        path: resolved.displayPath,
+        relPath: resolved.relPath,
+      };
+    }
+  }
+
+  const toRead = Math.min(info.size, textLimit + 1);
+  const buf = Buffer.alloc(toRead);
+  if (toRead > 0) {
+    const fh = await open(resolved.targetReal, "r");
+    try {
+      const { bytesRead } = await fh.read(buf, 0, toRead, 0);
+      if (bytesRead < toRead) {
+        buf.fill(0, bytesRead);
+      }
+      const actualBuf = buf.subarray(0, bytesRead);
+      if (looksBinaryBuffer(actualBuf)) {
+        throw new ViewerToolError(415, "Binary file preview is not supported; download to view.");
+      }
+      const out = truncateUtf8Buffer(actualBuf, textLimit);
+      const mime =
+        ext === ".json"
+          ? "application/json; charset=utf-8"
+          : ext === ".md"
+            ? "text/markdown; charset=utf-8"
+            : "text/plain; charset=utf-8";
+      return {
+        kind: "text",
+        payload: {
+          ok: true,
+          kind: "text",
+          name: fileName,
+          path: resolved.displayPath,
+          relPath: resolved.relPath,
+          mime,
+          content: out.text,
+          bytes: out.bytes,
+          totalBytes: info.size,
+          truncated: out.truncated || info.size > textLimit,
+        },
+      };
+    } finally {
+      await fh.close();
+    }
+  }
+
+  return {
+    kind: "text",
+    payload: {
+      ok: true,
+      kind: "text",
+      name: fileName,
+      path: resolved.displayPath,
+      relPath: resolved.relPath,
+      mime: "text/plain; charset=utf-8",
+      content: "",
+      bytes: 0,
+      totalBytes: 0,
+      truncated: false,
+    },
+  };
+}
+
+const EMPTY_CLIPBOARD_STDERR_RE =
+  /target\s+\S+\s+not\s+available|can't\s+convert|no\s+selection|clipboard\s+is\s+empty|selection\s+is\s+empty|no\s+clipboard\s+owner|nothing\s+in/i;
+
+function spawnClipboardRead(bin, args, { env, maxBytes, timeoutMs }) {
+  return new Promise((resolveRun) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRun(result);
+    };
+
+    const child = spawn(bin, args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const outChunks = [];
+    let outLen = 0;
+    let exceeded = false;
+    let stderrText = "";
+
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish({ timedOut: true, enoent: false, code: null, stdoutBuf: Buffer.alloc(0), stderrText, exceeded });
+    }, timeoutMs);
+
+    const capBytes = maxBytes + 4;
+    child.stdout.on("data", (chunk) => {
+      if (exceeded) return;
+      if (outLen + chunk.length > maxBytes) {
+        const remain = Math.max(0, capBytes - outLen);
+        if (remain > 0) {
+          const piece = chunk.subarray(0, remain);
+          outChunks.push(piece);
+          outLen += piece.length;
+        }
+        exceeded = true;
+        try { child.kill("SIGKILL"); } catch {}
+        return;
+      }
+      outChunks.push(chunk);
+      outLen += chunk.length;
+    });
+
+    child.stderr.on("data", (chunk) => {
+      if (stderrText.length < 4096) {
+        stderrText += chunk.toString("utf8");
+      }
+    });
+
+    child.on("error", (err) => {
+      finish({
+        enoent: err?.code === "ENOENT",
+        error: err,
+        timedOut: false,
+        code: null,
+        stdoutBuf: Buffer.alloc(0),
+        stderrText: err?.message || String(err),
+        exceeded: false,
+      });
+    });
+
+    child.on("close", (code) => {
+      finish({
+        enoent: false,
+        timedOut: false,
+        code,
+        stdoutBuf: Buffer.concat(outChunks, outLen),
+        stderrText,
+        exceeded,
+      });
+    });
+  });
+}
+
+function spawnClipboardWrite(bin, args, dataBuf, { env, timeoutMs }) {
+  return new Promise((resolveRun) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { child.stderr?.destroy(); } catch {}
+      resolveRun(result);
+    };
+
+    const child = spawn(bin, args, {
+      env,
+      stdio: ["pipe", "ignore", "pipe"],
+    });
+
+    let stderrText = "";
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish({ timedOut: true, enoent: false, code: null, stderrText });
+    }, timeoutMs);
+
+    child.stderr.on("data", (chunk) => {
+      if (stderrText.length < 4096) {
+        stderrText += chunk.toString("utf8");
+      }
+    });
+
+    child.stdin.on("error", () => {});
+
+    child.on("error", (err) => {
+      finish({
+        enoent: err?.code === "ENOENT",
+        error: err,
+        timedOut: false,
+        code: null,
+        stderrText: err?.message || String(err),
+      });
+    });
+
+    // Listen to 'exit' rather than 'close' because xclip -i forks an X11 selection owner
+    // daemon and exits 0 immediately; waiting for stdio close could hang if fds linger.
+    child.on("exit", (code) => {
+      finish({ enoent: false, timedOut: false, code, stderrText });
+    });
+
+    child.stdin.end(dataBuf);
+  });
+}
+
+export async function readX11Clipboard({
+  env = process.env,
+  display = ":99",
+  maxBytes = DEFAULT_CLIPBOARD_MAX_BYTES,
+  timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
+  xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+  xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel",
+} = {}) {
+  const limit = Math.max(1024, Math.floor(Number(maxBytes) || DEFAULT_CLIPBOARD_MAX_BYTES));
+  const timeout = Math.max(250, Math.floor(Number(timeoutMs) || DEFAULT_CLIPBOARD_TIMEOUT_MS));
+  const runEnv = { ...env, DISPLAY: display };
+
+  let res = await spawnClipboardRead(xclipBin, ["-o", "-selection", "clipboard"], {
+    env: runEnv,
+    maxBytes: limit,
+    timeoutMs: timeout,
+  });
+  if (res.enoent) {
+    res = await spawnClipboardRead(xselBin, ["--clipboard", "--output"], {
+      env: runEnv,
+      maxBytes: limit,
+      timeoutMs: timeout,
+    });
+  }
+  if (res.enoent) {
+    throw new ViewerToolError(503, "Clipboard backend (xclip/xsel) is not available.");
+  }
+  if (res.timedOut) {
+    throw new ViewerToolError(504, "Clipboard read timed out.");
+  }
+  if (res.exceeded) {
+    const out = truncateUtf8Buffer(res.stdoutBuf, limit);
+    return { ok: true, text: out.text, bytes: out.bytes, truncated: true };
+  }
+  if (res.code === 0) {
+    const out = truncateUtf8Buffer(res.stdoutBuf, limit);
+    return { ok: true, text: out.text, bytes: out.bytes, truncated: out.truncated };
+  }
+  const errTrim = String(res.stderrText || "").trim();
+  if (res.stdoutBuf.length === 0 && (!errTrim || EMPTY_CLIPBOARD_STDERR_RE.test(errTrim))) {
+    return { ok: true, text: "", bytes: 0, truncated: false };
+  }
+  throw new ViewerToolError(503, errTrim || `Clipboard read failed (exit ${res.code}).`);
+}
+
+export async function writeX11Clipboard(
+  text,
+  {
+    env = process.env,
+    display = ":99",
+    maxBytes = DEFAULT_CLIPBOARD_MAX_BYTES,
+    timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
+    xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+    xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel",
+  } = {},
+) {
+  if (typeof text !== "string") {
+    throw new ViewerToolError(400, "Pass clipboard content as a string field 'text'.");
+  }
+  const limit = Math.max(1024, Math.floor(Number(maxBytes) || DEFAULT_CLIPBOARD_MAX_BYTES));
+  const timeout = Math.max(250, Math.floor(Number(timeoutMs) || DEFAULT_CLIPBOARD_TIMEOUT_MS));
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length > limit) {
+    throw new ViewerToolError(413, `Clipboard text exceeds maximum allowed size (${limit} bytes).`);
+  }
+  const runEnv = { ...env, DISPLAY: display };
+
+  let res = await spawnClipboardWrite(xclipBin, ["-i", "-selection", "clipboard"], buf, {
+    env: runEnv,
+    timeoutMs: timeout,
+  });
+  if (res.enoent) {
+    res = await spawnClipboardWrite(xselBin, ["--clipboard", "--input"], buf, {
+      env: runEnv,
+      timeoutMs: timeout,
+    });
+  }
+  if (res.enoent) {
+    throw new ViewerToolError(503, "Clipboard backend (xclip/xsel) is not available.");
+  }
+  if (res.timedOut) {
+    throw new ViewerToolError(504, "Clipboard write timed out.");
+  }
+  if (res.code !== 0) {
+    throw new ViewerToolError(503, String(res.stderrText || "").trim() || `Clipboard write failed (exit ${res.code}).`);
+  }
+  return { ok: true, bytes: buf.length };
 }

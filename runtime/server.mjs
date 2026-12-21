@@ -45,13 +45,21 @@ import {
 import { executeShellCommand } from "./shell-runner.mjs";
 import { createStreamHub } from "./stream.mjs";
 import {
+  DEFAULT_CLIPBOARD_MAX_BYTES,
+  DEFAULT_CLIPBOARD_TIMEOUT_MS,
   DEFAULT_UPLOAD_MAX_BYTES,
   VIEWER_EXEC_MAX_OUTPUT_BYTES,
   ViewerToolError,
+  createWorkspaceDirectory,
+  deleteWorkspaceEntry,
   handleViewerUpload,
   listWorkspaceDirectory,
   normalizeViewerExecRequest,
   prepareDownloadFile,
+  preparePreviewFile,
+  readX11Clipboard,
+  renameWorkspaceEntry,
+  writeX11Clipboard,
 } from "./viewer-tools.mjs";
 import { X11_INPUT_ACTIONS, createX11InputBridge } from "./x11-input.mjs";
 
@@ -114,6 +122,8 @@ function parseNonNegInt(raw, fallback) {
 const IDLE_TIMEOUT_MS = parseNonNegInt(process.env.CLOUDDIVE_IDLE_TIMEOUT_MS, 1_800_000);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
 const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES));
+const CLIPBOARD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_MAX_BYTES, DEFAULT_CLIPBOARD_MAX_BYTES));
+const CLIPBOARD_TIMEOUT_MS = Math.max(250, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_TIMEOUT_MS, DEFAULT_CLIPBOARD_TIMEOUT_MS));
 
 // Debian Bookworm Xvfb (xorg-server 21.1.7) locks RRScreenSetSizeRange max dimensions to the
 // startup `-screen 0 WxHx24` geometry and skips reallocating the root pixmap on resize, so
@@ -1464,6 +1474,81 @@ function proxyHeaders(req) {
   return headers;
 }
 
+async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) {
+  const xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip";
+  const xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel";
+  if (req.method === "GET") {
+    try {
+      const data = await readX11Clipboard({
+        env: childEnv,
+        display: DISPLAY_ID,
+        maxBytes: CLIPBOARD_MAX_BYTES,
+        timeoutMs: CLIPBOARD_TIMEOUT_MS,
+        xclipBin,
+        xselBin,
+      });
+      return json(res, 200, data);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 503;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (req.method === "POST") {
+    let body;
+    try {
+      body = await readJson(req, CLIPBOARD_MAX_BYTES + 64 * 1024);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /too large/i.test(msg) ? 413 : 400;
+      return json(res, status, { ok: false, error: msg });
+    }
+    const wantPaste = body?.paste === true;
+    if (isBearerRoute && wantPaste) {
+      const rev = typeof body?.revision === "number" ? body.revision : undefined;
+      const gate = controlHub.checkAgentAccess(rev);
+      if (!gate.allowed) {
+        return json(res, 409, {
+          ok: false,
+          handoff: true,
+          exitCode: 125,
+          error: gate.error,
+          ...controlHub.getState(),
+        });
+      }
+    }
+    try {
+      const out = await writeX11Clipboard(body?.text, {
+        env: childEnv,
+        display: DISPLAY_ID,
+        maxBytes: CLIPBOARD_MAX_BYTES,
+        timeoutMs: CLIPBOARD_TIMEOUT_MS,
+        xclipBin,
+        xselBin,
+      });
+      controlHub.touchActivity();
+      markDirty();
+      streamHub.notifyActivity();
+      let pasted = false;
+      let pasteChord;
+      if (wantPaste) {
+        const pasteRes = await x11Bridge.pasteFromClipboard();
+        pasted = Boolean(pasteRes?.ok);
+        pasteChord = pasteRes?.pasteChord;
+      }
+      return json(res, 200, {
+        ok: true,
+        bytes: out.bytes,
+        pasted,
+        ...(pasteChord ? { pasteChord } : {}),
+      });
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 503;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return json(res, 405, { error: "Method not allowed" });
+}
+
 async function handle(req, res) {
   const url = new URL(req.url ?? "/", "http://clouddive");
 
@@ -1618,12 +1703,79 @@ async function handle(req, res) {
     });
   }
 
-  // Viewer Web Tool Drawer: sandboxed workspace file listing, upload, download, and bounded /viewer/exec
+  // Viewer Web Tool Drawer: sandboxed workspace file listing, upload, download, mkdir, rename, delete, preview, clipboard, and bounded /viewer/exec
+  if (url.pathname === "/viewer/clipboard") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleClipboardRequest(req, res, { isBearerRoute: false });
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/files") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     try {
       const listing = await listWorkspaceDirectory(CWD, url.searchParams.get("dir") || "");
       return json(res, 200, listing);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 500;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "DELETE" && url.pathname === "/viewer/files") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const deleted = await deleteWorkspaceEntry(CWD, url.searchParams.get("path") || "");
+      markDirty();
+      return json(res, 200, deleted);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 500;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/files/mkdir") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const body = await readJson(req, 32 * 1024);
+      const created = await createWorkspaceDirectory(CWD, body);
+      markDirty();
+      return json(res, 200, created);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 400;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/files/rename") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const body = await readJson(req, 32 * 1024);
+      const moved = await renameWorkspaceEntry(CWD, body);
+      markDirty();
+      return json(res, 200, moved);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 400;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/viewer/files/preview") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    try {
+      const preview = await preparePreviewFile(CWD, url.searchParams.get("path") || "");
+      if (preview.kind === "image") {
+        res.writeHead(200, {
+          "content-type": preview.mime,
+          "content-length": preview.size,
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+          "content-security-policy": "default-src 'none'",
+        });
+        return pipeline(createReadStream(preview.targetReal), res);
+      }
+      return json(res, 200, preview.payload, {
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'",
+      });
     } catch (err) {
       const code = err instanceof ViewerToolError ? err.statusCode : 500;
       return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -1760,6 +1912,10 @@ async function handle(req, res) {
 
   // All remaining API routes require Bearer token.
   if (!bearerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+
+  if (url.pathname === "/clipboard") {
+    return handleClipboardRequest(req, res, { isBearerRoute: true });
+  }
 
   if (url.pathname === "/live/debug") {
     const read = req.method === "GET";

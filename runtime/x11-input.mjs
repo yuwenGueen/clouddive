@@ -309,6 +309,17 @@ export function createX11InputBridge({
     return task;
   }
 
+  function pasteFromClipboard() {
+    const task = serialQueue.then(async () => {
+      const isTerm = await detectTerminalFocus();
+      const pasteChord = isTerm ? "ctrl+shift+v" : "ctrl+v";
+      await runXdotool(["key", "--clearmodifiers", pasteChord]);
+      return { ok: true, pasteChord };
+    });
+    serialQueue = task.catch(() => {});
+    return task;
+  }
+
   async function handleWebSocketUpgrade(req, socket, head) {
     const wsKey = req.headers["sec-websocket-key"];
     if (!wsKey) {
@@ -430,6 +441,7 @@ export function createX11InputBridge({
 
   return {
     performAction,
+    pasteFromClipboard,
     handleWebSocketUpgrade,
     activeConnections: () => activeSockets.size,
     setResolution,
