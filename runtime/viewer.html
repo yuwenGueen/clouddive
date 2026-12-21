@@ -832,6 +832,16 @@
         <div id="drawerResStatus" class="drawer-hint">正在检测显示后端…</div>
       </div>
       <div class="drawer-card">
+        <div class="drawer-card-title"><span>远程音频回传</span></div>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>桌面声音播放（默认静音）</strong><br>
+            <span id="drawerAudioStatus" class="drawer-hint">按需采集 PulseAudio 虚拟声卡；无人收听时容器零开销。</span>
+          </span>
+          <input id="drawerAudioToggle" type="checkbox">
+        </label>
+      </div>
+      <div class="drawer-card">
         <div class="drawer-card-title"><span>Skydive 标注显隐</span></div>
         <label class="drawer-toggle-row">
           <span>
@@ -889,6 +899,7 @@
     <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
     <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
     <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
+    <button id="audioBtn" type="button" class="secondary" title="开启或静音云桌面声音回传（默认静音，按需采集）">🔇 静音</button>
     <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / ULTRA / SD stream quality">HD</button>
     <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
@@ -900,6 +911,7 @@
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
 import { createVoiceSession } from "./live-audio.mjs";
+import { createDesktopAudioPlayer } from "./viewer-audio.mjs";
 import { createToolDrawerController } from "./viewer-drawer.mjs";
 import {
   DEFAULT_DESK_W,
@@ -975,6 +987,7 @@ const toggleBtn = document.getElementById("toggleBtn");
 const hudMenuBtn = document.getElementById("hudMenuBtn");
 const landscapeBtn = document.getElementById("landscapeBtn");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
+const audioBtn = document.getElementById("audioBtn");
 const qualityBtn = document.getElementById("qualityBtn");
 const directBtn = document.getElementById("directBtn");
 const modeBtn = document.getElementById("modeBtn");
@@ -1051,6 +1064,16 @@ const voice = createVoiceSession({ socket: () => voiceWs, status: voiceStatusLab
 let voiceVisionTimer = null;
 let voiceCaptionRole = "";
 let voiceStripCollapsed = false;
+
+// On-demand remote desktop audio player (default muted; user gesture required to start AudioContext)
+const desktopAudio = createDesktopAudioPlayer({
+  wsUrl,
+  showToast,
+  onStateChange: () => {
+    toolDrawerCtrl?.syncSettingsUi();
+    updateHud();
+  },
+});
 
 function readSafeAreaInsets() {
   const cs = safeAreaProbe ? getComputedStyle(safeAreaProbe) : null;
@@ -1256,6 +1279,7 @@ function stopConnectionsForInactive({ keepEventSource = false } = {}) {
   reconnectBanner.style.display = "none";
   if (toolDrawerCtrl?.isOpen()) toolDrawerCtrl.setOpen(false);
   toolDrawerCtrl?.hideCopySyncHint();
+  desktopAudio.disable({ silent: true });
   void stopBuiltInVoice();
 }
 
@@ -1655,6 +1679,21 @@ function updateHud() {
   directBtn.disabled = controlsDisabled;
   modeBtn.disabled = controlsDisabled;
   qualityBtn.disabled = controlsDisabled;
+  if (audioBtn) {
+    const audioOn = desktopAudio.isEnabled();
+    const audioAvail = desktopAudio.isAvailable();
+    const audioConn = desktopAudio.isConnected();
+    const voiceMute = desktopAudio.isMutedByVoice();
+    audioBtn.disabled = controlsDisabled || !audioAvail;
+    audioBtn.style.display = audioAvail ? "" : "none";
+    audioBtn.className = audioOn ? "feature-on" : "secondary";
+    audioBtn.textContent = audioOn ? (audioConn ? "🔊 声音" : "🔊 连接中") : "🔇 静音";
+    audioBtn.title = voiceMute
+      ? "实时语音副驾运行中：为防回声啸叫已自动静音桌面音频"
+      : audioOn
+        ? "点击静音云桌面音频回传（断开后容器自动停止采集）"
+        : "点击开启云桌面音频回传（默认静音，按需采集）";
+  }
   kbBtn.disabled = controlsDisabled;
   toolsBtn.disabled = controlsDisabled;
   voiceBtn.disabled = controlsDisabled;
@@ -2960,6 +2999,10 @@ handoffReturnBtn.addEventListener("click", () => {
 });
 landscapeBtn.addEventListener("click", () => setLandscapeFill(!landscapeFill));
 fullscreenBtn.addEventListener("click", () => void toggleFullscreen());
+audioBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  desktopAudio.toggle();
+});
 qualityBtn.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
   toggleQuality();
@@ -3201,6 +3244,7 @@ function startVoiceVisionTimer() {
 async function stopBuiltInVoice() {
   voiceActive = false;
   voiceMuted = false;
+  desktopAudio.setVoiceCopilotActive(false);
   stopVoiceVisionTimer();
   voice.stop();
   if (voiceWs) {
@@ -3219,6 +3263,7 @@ function startBuiltInVoice() {
     showToast("容器尚未配置实时语音 Key（支持千问/智谱/Gemini/OpenAI）", 2600);
     return;
   }
+  desktopAudio.setVoiceCopilotActive(true);
   voice.unlock();
   voiceActive = true;
   voiceMuted = false;
@@ -3373,6 +3418,19 @@ toolDrawerCtrl = createToolDrawerController({
       applyDesktopResolution(meta.width, meta.height);
     }
   },
+  getAudioState: () => ({
+    enabled: desktopAudio.isEnabled(),
+    available: desktopAudio.isAvailable(),
+    connected: desktopAudio.isConnected(),
+    mutedByVoice: desktopAudio.isMutedByVoice(),
+    voiceActive,
+  }),
+  setAudioEnabled: (want) => {
+    if (want) return desktopAudio.enable();
+    desktopAudio.disable();
+    return false;
+  },
+  onAudioAvailability: (avail) => desktopAudio.setAvailable(avail),
   isOverlayVisible: () => overlayRenderer.isVisible(),
   setOverlayVisible: (visible, opts) => setViewerOverlayVisible(visible, opts),
   ensureUserControl: async () => {
@@ -3423,6 +3481,9 @@ void probeGatewayState().then((probe) => {
     }
     if (probe.data.width && probe.data.height) {
       applyDesktopResolution(probe.data.width, probe.data.height);
+    }
+    if (typeof probe.data.audioAvailable === "boolean") {
+      desktopAudio.setAvailable(probe.data.audioAvailable);
     }
     toolDrawerCtrl.applyGatewayStateMeta(probe.data);
   }

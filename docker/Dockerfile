@@ -38,13 +38,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
-# Lightweight full Linux desktop shell, Chinese IME (fcitx5), X11 automation, Xtigervnc/Xvfb, VNC/noVNC & H.264 stream tools
+# Lightweight full Linux desktop shell, Chinese IME (fcitx5), X11 automation, Xtigervnc/Xvfb, PulseAudio, VNC/noVNC & H.264 stream tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
       tigervnc-standalone-server xvfb openbox tint2 xfce4-terminal pcmanfm mousepad \
       adwaita-icon-theme hicolor-icon-theme x11-xserver-utils \
       fcitx5 fcitx5-pinyin fcitx5-chinese-addons \
       fcitx5-frontend-gtk2 fcitx5-frontend-gtk3 fcitx5-frontend-qt5 fcitx5-modules \
-      xdotool wmctrl x11-utils xclip \
+      xdotool wmctrl x11-utils xclip pulseaudio \
       x11vnc novnc websockify imagemagick ffmpeg python3-pil \
     && rm -rf /var/lib/apt/lists/*
 
@@ -154,6 +154,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
     && cp -f /opt/clouddive/runtime/viewer-math.mjs /opt/clouddive/runtime/viewer/viewer-math.mjs \
     && cp -f /opt/clouddive/runtime/viewer-overlay.mjs /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
     && cp -f /opt/clouddive/runtime/viewer-drawer.mjs /opt/clouddive/runtime/viewer/viewer-drawer.mjs \
+    && cp -f /opt/clouddive/runtime/viewer-audio.mjs /opt/clouddive/runtime/viewer/viewer-audio.mjs \
     && cp -f /opt/clouddive/runtime/live-audio.mjs /opt/clouddive/runtime/viewer/live-audio.mjs \
     && ln -sfn /usr/share/novnc/core /opt/clouddive/runtime/viewer/core \
     && ln -sfn /usr/share/novnc/vendor /opt/clouddive/runtime/viewer/vendor \
@@ -170,6 +171,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/resolution.mjs \
                 /opt/clouddive/runtime/automation-client.mjs \
                 /opt/clouddive/runtime/stream.mjs \
+                /opt/clouddive/runtime/audio-stream.mjs \
                 /opt/clouddive/runtime/live-providers.mjs \
                 /opt/clouddive/runtime/live-engine.mjs \
                 /opt/clouddive/runtime/crypto-stream.mjs \
@@ -185,10 +187,12 @@ RUN node -v | grep -q '^v22\.' \
     && ffmpeg -version | head -n 1 \
     && ffmpeg -hide_banner -encoders | grep libx264 >/dev/null \
     && ffmpeg -hide_banner -formats | grep x11grab >/dev/null \
+    && ffmpeg -hide_banner -formats | grep pulse >/dev/null \
     && test -f /opt/clouddive/runtime/viewer/index.html \
     && test -f /opt/clouddive/runtime/viewer/viewer-math.mjs \
     && test -f /opt/clouddive/runtime/viewer/viewer-overlay.mjs \
     && test -f /opt/clouddive/runtime/viewer/viewer-drawer.mjs \
+    && test -f /opt/clouddive/runtime/viewer/viewer-audio.mjs \
     && test -f /opt/clouddive/runtime/viewer/live-audio.mjs \
     && test ! -e /opt/clouddive/runtime/computer.py \
     && test ! -e /opt/clouddive/runtime/remote.py \
@@ -208,10 +212,12 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/viewer-math.mjs \
     && node --check /opt/clouddive/runtime/viewer-overlay.mjs \
     && node --check /opt/clouddive/runtime/viewer-drawer.mjs \
+    && node --check /opt/clouddive/runtime/viewer-audio.mjs \
     && node --check /opt/clouddive/runtime/resolution.mjs \
     && test -x /usr/local/bin/clouddive-boot \
     && bash -n /usr/local/bin/clouddive-chrome \
     && node --check /opt/clouddive/runtime/stream.mjs \
+    && node --check /opt/clouddive/runtime/audio-stream.mjs \
     && node --check /opt/clouddive/runtime/automation-client.mjs \
     && node --check /opt/clouddive/runtime/live-providers.mjs \
     && node --check /opt/clouddive/runtime/live-debug.mjs \
@@ -233,6 +239,6 @@ RUN node -v | grep -q '^v22\.' \
     && test -f /opt/clouddive/desktop-defaults/tint2/tint2rc \
     && test -f /opt/clouddive/desktop-defaults/openbox/rc.xml \
     && test -f /opt/clouddive/desktop-defaults/openbox/menu.xml \
-    && command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd ffmpeg
+    && command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd ffmpeg
 
 EXPOSE 18866

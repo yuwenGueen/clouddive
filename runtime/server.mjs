@@ -21,6 +21,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { DEFAULT_PULSE_SINK, createAudioStreamHub } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
 import { resolveBuildInfo } from "./build-info.mjs";
 import { createControlHub } from "./control-hub.mjs";
@@ -229,6 +230,10 @@ if (privilegeDrop?.active) {
   } catch {}
 }
 const EPHEMERAL = desktopEnv.ephemeral;
+const AUDIO_ENABLED = desktopEnv.audioEnabled;
+const PULSE_SOCK_PATH = join(RUN_DIR, "pulse", "native");
+const PULSE_SERVER_ADDR = (process.env.PULSE_SERVER || "").trim() || `unix:${PULSE_SOCK_PATH}`;
+const PULSE_SINK_NAME = (process.env.PULSE_SINK || "").trim() || DEFAULT_PULSE_SINK;
 let autoOverlayEnabled = desktopEnv.autoOverlay;
 
 function desktopEnvPublicMeta() {
@@ -240,6 +245,10 @@ function desktopEnvPublicMeta() {
 
 // Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
 const childEnvExtra = {};
+if (AUDIO_ENABLED) {
+  childEnvExtra.PULSE_SERVER = PULSE_SERVER_ADDR;
+  childEnvExtra.PULSE_SINK = PULSE_SINK_NAME;
+}
 if (desktopEnv.timezone) {
   childEnvExtra.TZ = desktopEnv.timezone;
 }
@@ -929,6 +938,7 @@ async function ensureDesktopServices() {
         CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
         CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
         CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
+        CLOUDDIVE_AUDIO: AUDIO_ENABLED ? "1" : "0",
         CLOUDDIVE_DROP_PRIVILEGES: desktopEnv.dropPrivilegesRequested ? "1" : "0",
         CLOUDDIVE_DESKTOP_USER: desktopEnv.desktopUserTarget || "clouddive",
         CLOUDDIVE_ALLOW_SUDO: desktopEnv.allowSudo ? "1" : "0",
@@ -1270,6 +1280,17 @@ const streamHub = createStreamHub({
   },
 });
 
+const audioHub = createAudioStreamHub({
+  enabled: AUDIO_ENABLED,
+  pulseServer: PULSE_SERVER_ADDR,
+  pulseSink: PULSE_SINK_NAME,
+  childEnv,
+  privilegeDrop,
+  ensureAudioReady: async () => {
+    await ensureDesktopServices();
+  },
+});
+
 async function dispatchBrowserRpc(args, requestedRevision, { quiet = false } = {}) {
   const gate = controlHub.checkAgentAccess(requestedRevision);
   if (!gate.allowed) {
@@ -1508,13 +1529,14 @@ const CLIENT_VIEWER_MODULES = new Set([
   "/viewer-math.mjs",
   "/viewer-overlay.mjs",
   "/viewer-drawer.mjs",
+  "/viewer-audio.mjs",
   "/live-audio.mjs",
 ]);
 
 function viewerAssetPath(pathname) {
   if (pathname === "/viewer" || pathname === "/viewer/") return "/index.html";
   if (
-    /^\/viewer\/(?:index\.html|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
+    /^\/viewer\/(?:index\.html|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|viewer-audio\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
     !pathname.includes("..")
   ) {
     return pathname.slice(7);
@@ -1740,6 +1762,8 @@ async function handle(req, res) {
       ephemeral: EPHEMERAL,
       dropPrivileges: Boolean(privilegeDrop?.active),
       desktopUser: String(privilegeDrop?.desktopUser || "root"),
+      audioEnabled: AUDIO_ENABLED,
+      audioAvailable: audioHub.isAvailable(),
       restoreFailed: existsSync(RESTORE_FAILED_FILE),
       chrome,
       viewer,
@@ -1842,6 +1866,9 @@ async function handle(req, res) {
       ...controlHub.getFullSnapshot(),
       overlays: currentOverlays(),
       stream: streamHub.stats(),
+      audio: audioHub.stats(),
+      audioEnabled: AUDIO_ENABLED,
+      audioAvailable: audioHub.isAvailable(),
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       lifecycle: lc.phase,
       lifecycleDetail: lc,
@@ -2116,6 +2143,9 @@ async function handle(req, res) {
       waitingCount: controlHub.waitingCount(),
       overlayCount: currentOverlays().length,
       stream: streamHub.stats(),
+      audio: audioHub.stats(),
+      audioEnabled: AUDIO_ENABLED,
+      audioAvailable: audioHub.isAvailable(),
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       lifecycle: lc.phase,
       lifecycleDetail: lc,
@@ -2407,6 +2437,10 @@ server.on("upgrade", async (req, socket, head) => {
     await streamHub.handleUpgrade(req, socket, head);
     return;
   }
+  if (url.pathname === "/viewer/audio") {
+    await audioHub.handleUpgrade(req, socket, head);
+    return;
+  }
   if (url.pathname === "/viewer/live") {
     liveEngine.handleUpgrade(req, socket, head);
     return;
@@ -2460,6 +2494,7 @@ async function handleShutdown(sig) {
     controlHub.setLifecycle("shutting_down", { reason: "sigterm", willShutdown: true, message: "Container shutting down..." });
   }
   liveEngine.shutdown();
+  audioHub.shutdown();
   streamHub.shutdown();
   x11Bridge.close();
   controlHub.close();

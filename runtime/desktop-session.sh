@@ -33,9 +33,10 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; th
   fi
 fi
 
-# Resolve validated desktop environment params (dock hide, display backend, privilege drop, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
+# Resolve validated desktop environment params (dock hide, display backend, audio, privilege drop, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
 DESK_HIDE_DOCK=0
 DESK_DISPLAY_BACKEND="auto"
+DESK_AUDIO_ENABLED=1
 DESK_DROP_PRIVILEGES=0
 DESK_USER="clouddive"
 DESK_ALLOW_SUDO=0
@@ -49,6 +50,7 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
     case "$_k" in
       DESK_HIDE_DOCK) DESK_HIDE_DOCK="$_v" ;;
       DESK_DISPLAY_BACKEND) DESK_DISPLAY_BACKEND="$_v" ;;
+      DESK_AUDIO_ENABLED) DESK_AUDIO_ENABLED="$_v" ;;
       DESK_DROP_PRIVILEGES) DESK_DROP_PRIVILEGES="$_v" ;;
       DESK_USER) DESK_USER="$_v" ;;
       DESK_ALLOW_SUDO) DESK_ALLOW_SUDO="$_v" ;;
@@ -363,6 +365,62 @@ ensure_dbus() {
   fi
 }
 
+ensure_pulseaudio() {
+  if [ "$DESK_AUDIO_ENABLED" != "1" ]; then
+    return
+  fi
+  if ! command -v pulseaudio >/dev/null 2>&1; then
+    return
+  fi
+  local pulse_dir="${RUN_DIR}/pulse"
+  local pulse_sock="${pulse_dir}/native"
+  local sink_name="clouddive_sink"
+  mkdir -p "$pulse_dir"
+  chmod 700 "$pulse_dir" 2>/dev/null || true
+  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+    chown -R "${TARGET_UID}:${TARGET_GID}" "$pulse_dir" 2>/dev/null || true
+  fi
+  export PULSE_SERVER="unix:${pulse_sock}"
+  export PULSE_SINK="${sink_name}"
+  export PULSE_RUNTIME_PATH="${pulse_dir}"
+  export PULSE_STATE_PATH="${pulse_dir}"
+
+  if [ -S "$pulse_sock" ] && command -v pactl >/dev/null 2>&1 && run_as_desktop pactl info >/dev/null 2>&1; then
+    run_as_desktop pactl set-default-sink "$sink_name" >/dev/null 2>&1 || true
+    return
+  fi
+
+  rm -f "$pulse_sock"
+  run_as_desktop pulseaudio \
+    --daemonize=yes \
+    --disallow-exit \
+    --exit-idle-time=-1 \
+    --disable-shm=yes \
+    -n \
+    --load="module-native-protocol-unix socket=${pulse_sock} auth-anonymous=1" \
+    --load="module-null-sink sink_name=${sink_name} sink_properties=device.description=CloudDiveVirtualAudio" \
+    --load="module-always-sink" \
+    </dev/null >>"${RUN_DIR}/pulseaudio.log" 2>&1 || true
+
+  for _ in $(seq 1 20); do
+    if [ -S "$pulse_sock" ]; then
+      if ! command -v pactl >/dev/null 2>&1 || run_as_desktop pactl info >/dev/null 2>&1; then
+        break
+      fi
+    fi
+    sleep 0.15
+  done
+  if [ -S "$pulse_sock" ] && command -v pactl >/dev/null 2>&1; then
+    if ! run_as_desktop pactl list short sinks 2>/dev/null | grep -q "$sink_name"; then
+      run_as_desktop pactl load-module module-null-sink "sink_name=${sink_name}" >/dev/null 2>&1 || true
+    fi
+    run_as_desktop pactl set-default-sink "$sink_name" >/dev/null 2>&1 || true
+  fi
+  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+    chown -R "${TARGET_UID}:${TARGET_GID}" "$pulse_dir" "${RUN_DIR}/pulseaudio.log" 2>/dev/null || true
+  fi
+}
+
 ensure_desktop_shell() {
   if ! pgrep -x openbox >/dev/null 2>&1; then
     launch_bg_desktop "${RUN_DIR}/openbox.log" openbox
@@ -454,12 +512,14 @@ case "$MODE" in
   ensure-chrome)
     ensure_x_server
     ensure_dbus
+    ensure_pulseaudio
     ensure_chrome
     ensure_automation_daemon
     ;;
   start|*)
     ensure_x_server
     ensure_dbus
+    ensure_pulseaudio
     ensure_desktop_shell
     ensure_chrome
     ensure_novnc_fallback

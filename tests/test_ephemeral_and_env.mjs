@@ -277,6 +277,7 @@ try {
     "resolution.mjs",
     "automation-client.mjs",
     "stream.mjs",
+    "audio-stream.mjs",
     "favicon.mjs",
     "live-providers.mjs",
     "live-debug.mjs",
@@ -287,6 +288,7 @@ try {
     "viewer-math.mjs",
     "viewer-overlay.mjs",
     "viewer-drawer.mjs",
+    "viewer-audio.mjs",
   ]) {
     copyFileSync(join(ROOT, "runtime", f), join(bootRuntimeDir, f));
   }

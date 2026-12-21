@@ -79,6 +79,9 @@ export function createToolDrawerController({
   getDesktopSize,
   getViewportFitResolution,
   onResolutionApplied,
+  getAudioState,
+  setAudioEnabled,
+  onAudioAvailability,
   isOverlayVisible,
   setOverlayVisible,
   ensureUserControl,
@@ -145,6 +148,8 @@ export function createToolDrawerController({
   const drawerResPresets = document.getElementById("drawerResPresets");
   const drawerResFitBtn = document.getElementById("drawerResFitBtn");
   const drawerResStatus = document.getElementById("drawerResStatus");
+  const drawerAudioToggle = document.getElementById("drawerAudioToggle");
+  const drawerAudioStatus = document.getElementById("drawerAudioStatus");
   const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
   const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
   const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
@@ -256,10 +261,32 @@ export function createToolDrawerController({
     }
   }
 
+  function syncAudioUi() {
+    const st = getAudioState?.() || { enabled: false, available: false, connected: false, mutedByVoice: false, voiceActive: false };
+    if (drawerAudioToggle) {
+      drawerAudioToggle.checked = Boolean(st.enabled);
+      drawerAudioToggle.disabled = !st.available || getLifecyclePhase?.() !== "running";
+    }
+    if (drawerAudioStatus) {
+      if (!st.available) {
+        drawerAudioStatus.textContent = "容器远程音频未就绪（PulseAudio 未运行或 CLOUDDIVE_AUDIO=0）。";
+      } else if (st.voiceActive || st.mutedByVoice) {
+        drawerAudioStatus.textContent = "实时语音副驾运行中：为避免回声啸叫，桌面音频已自动静音（停止语音后可重新开启）。";
+      } else if (st.enabled) {
+        drawerAudioStatus.textContent = st.connected
+          ? "正在通过 Web Audio API 低延迟播放桌面声音（关闭后容器 2 秒内停采）。"
+          : "正在连接 /viewer/audio 音频通道…";
+      } else {
+        drawerAudioStatus.textContent = "已静音（按需采集 PulseAudio 虚拟声卡；无人收听时容器 0% 额外开销）。";
+      }
+    }
+  }
+
   function syncSettingsUi() {
     if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
     if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
     syncResolutionUi();
+    syncAudioUi();
   }
 
   function renderStateGrid(state) {
@@ -295,6 +322,10 @@ export function createToolDrawerController({
     addRow("分辨率", `${s.width || desk.width}×${s.height || desk.height}`);
     const be = s.displayBackend || displayBackend || "xvfb";
     addRow("显示后端", be === "xtigervnc" ? "Xtigervnc（支持热切）" : "Xvfb（启动期生效）");
+    addRow(
+      "远程音频",
+      s.audioEnabled === false ? "已关闭 (CLOUDDIVE_AUDIO=0)" : s.audioAvailable ? "PulseAudio 就绪（按需采集）" : "未检测到 PulseAudio",
+    );
     addRow("Dock 任务栏", s.hideDock ? "自动隐藏 (autohide=1)" : "常驻显示 (autohide=0)");
     addRow("时区 (TZ)", s.timezone || "默认 (UTC)");
     addRow("语言 (LANG)", s.lang || "C.UTF-8");
@@ -333,6 +364,7 @@ export function createToolDrawerController({
     if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
     if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
     if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
+    if (typeof data.audioAvailable === "boolean") onAudioAvailability?.(data.audioAvailable);
     if (typeof data.workspaceDir === "string" && data.workspaceDir) {
       drawerWorkspaceRoot = data.workspaceDir;
       if (drawerJumpRoot) drawerJumpRoot.textContent = drawerWorkspaceRoot;
@@ -1160,6 +1192,13 @@ export function createToolDrawerController({
     if (fit && fit.width && fit.height) {
       void requestResolutionChange(fit);
     }
+  });
+  drawerAudioToggle?.addEventListener("change", () => {
+    const ok = setAudioEnabled?.(drawerAudioToggle.checked);
+    if (drawerAudioToggle.checked && ok === false) {
+      drawerAudioToggle.checked = false;
+    }
+    syncAudioUi();
   });
   drawerOverlayLocalToggle?.addEventListener("change", () => {
     setOverlayVisible?.(drawerOverlayLocalToggle.checked, { persist: true });

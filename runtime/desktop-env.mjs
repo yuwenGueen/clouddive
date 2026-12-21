@@ -115,6 +115,10 @@ export function parseAllowSudoFlag(raw) {
   return parseTruthyFlag(raw, false);
 }
 
+export function parseAudioEnabledFlag(raw) {
+  return parseTruthyFlag(raw, true);
+}
+
 export function validateDesktopUser(raw) {
   const val = String(raw ?? "").trim();
   if (!val) {
@@ -478,6 +482,7 @@ export function resolveDesktopEnv(env = process.env) {
   const autoOverlayInfo = parseAutoOverlaySetting(src.CLOUDDIVE_AUTO_OVERLAY);
   const hideDock = parseHideDockFlag(src.CLOUDDIVE_HIDE_DOCK);
   const displayBackendInfo = parseDisplayBackend(src.CLOUDDIVE_DISPLAY_BACKEND);
+  const audioEnabled = parseAudioEnabledFlag(src.CLOUDDIVE_AUDIO);
   const privilegeSpec = resolvePrivilegeSpec(src);
   const rawTz = String(src.CLOUDDIVE_TZ ?? "").trim() || String(src.TZ ?? "").trim();
   const tzInfo = validateTimezone(rawTz);
@@ -494,6 +499,7 @@ export function resolveDesktopEnv(env = process.env) {
     autoOverlay: autoOverlayInfo.enabled,
     hideDock,
     displayBackend: displayBackendInfo.backend,
+    audioEnabled,
     dropPrivilegesRequested: privilegeSpec.requested,
     dropPrivileges: privilegeSpec.active,
     desktopUserTarget: privilegeSpec.targetUser,
@@ -518,6 +524,7 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     hideDock: Boolean(resolved.hideDock),
     dropPrivileges: Boolean(resolved.dropPrivileges),
     desktopUser: String(resolved.desktopUser || "root"),
+    audioEnabled: Boolean(resolved.audioEnabled),
     timezone: resolved.timezone || "",
     lang: resolved.desktopLang || fallbackLang || "C.UTF-8",
     chromeLang: resolved.chromeLang || "",
@@ -572,6 +579,7 @@ function runCli(argv) {
       ["DESK_EPHEMERAL", resolved.ephemeral ? "1" : "0"],
       ["DESK_HIDE_DOCK", resolved.hideDock ? "1" : "0"],
       ["DESK_DISPLAY_BACKEND", resolved.displayBackend],
+      ["DESK_AUDIO_ENABLED", resolved.audioEnabled ? "1" : "0"],
       ["DESK_DROP_PRIVILEGES", resolved.dropPrivilegesRequested ? "1" : "0"],
       ["DESK_USER", resolved.desktopUserTarget || DEFAULT_DESKTOP_USER],
       ["DESK_ALLOW_SUDO", resolved.allowSudo ? "1" : "0"],

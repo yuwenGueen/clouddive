@@ -30,7 +30,8 @@ main:
               google-chrome-stable --version
               ffmpeg -hide_banner -encoders | grep libx264 >/dev/null
               ffmpeg -hide_banner -formats | grep x11grab >/dev/null
-              command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd setpriv runuser
+              ffmpeg -hide_banner -formats | grep pulse >/dev/null
+              command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd setpriv runuser
               id -u clouddive | grep -qx 1000
               runuser -u clouddive -- test -r /opt/clouddive/runtime/build-info.json
 
@@ -40,7 +41,7 @@ main:
               test ! -e /opt/clouddive/runtime/runtime.py
 
               # Verify clean-room runtime modules
-              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs build-info.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
+              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs build-info.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs audio-stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
                 test -x "/opt/clouddive/runtime/$f"
               done
               test -f /opt/clouddive/runtime/build-info.json
@@ -52,8 +53,9 @@ main:
               test -f /opt/clouddive/runtime/viewer/viewer-math.mjs
               test -f /opt/clouddive/runtime/viewer/viewer-overlay.mjs
               test -f /opt/clouddive/runtime/viewer/viewer-drawer.mjs
+              test -f /opt/clouddive/runtime/viewer/viewer-audio.mjs
               test -f /opt/clouddive/runtime/viewer/live-audio.mjs
-              for m in /opt/clouddive/runtime/viewer-*.mjs; do node --check "$m"; done
+              for m in /opt/clouddive/runtime/viewer-*.mjs /opt/clouddive/runtime/audio-stream.mjs; do node --check "$m"; done
               test -f /opt/clouddive/runtime/viewer/core/rfb.js
               test -f /opt/clouddive/desktop-defaults/tint2/tint2rc
               test -f /opt/clouddive/desktop-defaults/openbox/rc.xml
