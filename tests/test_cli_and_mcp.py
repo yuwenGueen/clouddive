@@ -5782,6 +5782,144 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertNotIn(gh_key, json.dumps(res_gh))
         gh_sync.assert_called_once()
 
+    def test_chat_logs_and_history_subcommands(self):
+        parser = self.cli.build_parser()
+        # Keep MCP 18-tool contract strictly unchanged
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
+
+        self.cfg_dir.mkdir(parents=True, exist_ok=True)
+        (self.cfg_dir / "config.env").write_text(
+            'CLOUDDIVE_BACKEND="cnb"\nCLOUDDIVE_REPO="acme/desk-bot"\n',
+            encoding="utf-8",
+        )
+        (self.cfg_dir / "secrets.env").write_text(
+            'CNB_TOKEN="cnb-secret-token-xyz"\nCLOUDDIVE_API_TOKEN="gw-api-token-0123456789abcdef"\n',
+            encoding="utf-8",
+        )
+        os.chmod(self.cfg_dir / "secrets.env", 0o600)
+        cfg = self.cli.load_config(
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": self.tmp.name,
+                "CLOUDDIVE_CONFIG_DIR": str(self.cfg_dir),
+            },
+            profile_override="coder",
+        )
+        sample_history = {
+            "ok": True,
+            "busy": False,
+            "messages": [
+                {
+                    "id": "u_1",
+                    "role": "user",
+                    "content": "检查系统并打开 GitHub",
+                    "attachedScreen": True,
+                    "ts": 1766300000000,
+                },
+                {
+                    "id": "a_1",
+                    "role": "assistant",
+                    "content": "先检查环境，再打开页面。",
+                    "model": "qwen-plus",
+                    "provider": "qwen",
+                    "autoTakeover": True,
+                    "handoff": True,
+                    "aborted": False,
+                    "error": "",
+                    "ts": 1766300005000,
+                    "steps": [
+                        {
+                            "id": "tc_1",
+                            "name": "exec",
+                            "action": "command",
+                            "argsSummary": "uname -a",
+                            "ok": True,
+                            "ms": 42,
+                            "exitCode": 0,
+                            "summary": "exit 0 · Linux",
+                        },
+                        {
+                            "id": "tc_2",
+                            "name": "browser",
+                            "action": "open",
+                            "argsSummary": "https://github.com",
+                            "ok": False,
+                            "handoff": True,
+                            "ms": 15,
+                            "error": "Human took control",
+                            "summary": "人工接管中（409/125），等待 Return to Agent",
+                        },
+                    ],
+                },
+                {
+                    "id": "u_2",
+                    "role": "user",
+                    "content": "继续",
+                    "attachedScreen": False,
+                    "ts": 1766300010000,
+                },
+                {
+                    "id": "a_2",
+                    "role": "assistant",
+                    "content": "",
+                    "model": "qwen-plus",
+                    "provider": "qwen",
+                    "autoTakeover": False,
+                    "handoff": False,
+                    "aborted": True,
+                    "abortReason": "disconnect",
+                    "error": "",
+                    "ts": 1766300015000,
+                    "steps": [],
+                },
+            ],
+        }
+
+        gw_calls = []
+
+        def _mock_gw(_cfg, _active, method, path, body=None, timeout=None):
+            gw_calls.append((method, path))
+            return 200, sample_history
+
+        # 1. `chat logs` human timeline output
+        args_logs = parser.parse_args(["chat", "logs", "--limit", "20"])
+        self.assertEqual(args_logs.chat_cmd, "logs")
+        buf = io.StringIO()
+        with mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "https://desk.example"}), \
+             mock.patch.object(self.cli, "gateway_api", side_effect=_mock_gw), \
+             mock.patch("sys.stdout", buf):
+            self.cli.cmd_chat_logs(cfg, args_logs)
+        out_txt = buf.getvalue()
+        self.assertEqual(gw_calls[-1], ("GET", "/chat/history"))
+        self.assertIn("messages=4/4", out_txt)
+        self.assertIn("qwen/qwen-plus", out_txt)
+        self.assertIn("[autoTakeover]", out_txt)
+        self.assertIn("[handoff]", out_txt)
+        self.assertIn("[aborted:disconnect]", out_txt)
+        self.assertIn("[screen]", out_txt)
+        self.assertIn("exec.command", out_txt)
+        self.assertIn("42ms", out_txt)
+        self.assertIn("exit=0", out_txt)
+        self.assertIn("[HANDOFF] browser.open", out_txt)
+
+        # 2. `chat history --limit 2 --json` alias + limit slicing
+        args_hist = parser.parse_args(["chat", "history", "--limit", "2", "--json"])
+        self.assertEqual(args_hist.chat_cmd, "history")
+        buf_json = io.StringIO()
+        with mock.patch.object(self.cli, "resolve_active", return_value={"base_url": "https://desk.example"}), \
+             mock.patch.object(self.cli, "gateway_api", side_effect=_mock_gw), \
+             mock.patch("sys.stdout", buf_json):
+            self.cli.cmd_chat_logs(cfg, args_hist)
+        parsed = json.loads(buf_json.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["total"], 4)
+        self.assertEqual(parsed["shown"], 2)
+        self.assertEqual([m["id"] for m in parsed["messages"]], ["u_2", "a_2"])
+
+        # 3. Invalid --limit raises CloudDiveError cleanly
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.op_chat_logs(cfg, limit=0)
+
 
 if __name__ == "__main__":
     unittest.main()

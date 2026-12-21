@@ -20,10 +20,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildChatCompletionsUrl,
+  buildChatSystemPrompt,
   createChatAgent,
   isVisionUnsupportedError,
   trimLlmHistory,
 } from "../runtime/chat-agent.mjs";
+import { createControlHub } from "../runtime/control-hub.mjs";
 import {
   CHAT_PROVIDER_ORDER,
   ChatSecretError,
@@ -34,7 +36,15 @@ import {
   patchCnbYmlImports,
   verifyCnbPrivateRepo,
 } from "../runtime/chat-secrets.mjs";
-import { formatToolBadgeLabel, parseSseChunk, tokenizeChatMarkdown } from "../runtime/viewer-chat.mjs";
+import {
+  appendChatStepSegment,
+  appendChatTextSegment,
+  buildInterleavedRenderItems,
+  classifyChatStreamOutcome,
+  formatToolBadgeLabel,
+  parseSseChunk,
+  tokenizeChatMarkdown,
+} from "../runtime/viewer-chat.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SERVER_SCRIPT = join(ROOT, "runtime", "server.mjs");
@@ -427,6 +437,17 @@ try {
   assert.equal(isVisionUnsupportedError(400, "Model does not support image_url input"), true);
   assert.equal(isVisionUnsupportedError(400, "Invalid API key"), false);
 
+  // Verify the 3 practical cloud-desktop rules are present in buildChatSystemPrompt
+  {
+    const sysPrompt = buildChatSystemPrompt({ width: 1280, height: 800 });
+    assert.ok(sysPrompt.includes("/workspace/.clouddive/local/bin/"));
+    assert.ok(sysPrompt.includes("/usr/local/bin/"));
+    assert.ok(sysPrompt.includes("nohup"));
+    assert.ok(sysPrompt.includes("timeout"));
+    assert.ok(sysPrompt.includes("raw.githubusercontent.com"));
+    assert.ok(sysPrompt.includes("browser(action='read')"));
+  }
+
   function makeSseResponse(chunks) {
     const enc = new TextEncoder();
     let idx = 0;
@@ -638,6 +659,107 @@ try {
     const doneEv = events.find((x) => x.e === "done");
     assert.equal(doneEv.d.reason, "aborted");
     assert.equal(doneEv.d.aborted, true);
+    assert.equal(doneEv.d.abortReason, "user");
+    assert.equal(agent.getPublicHistory()[1].abortReason, "user");
+
+    // External signal abort (network disconnect, NOT abortActive()) marks abortReason: "disconnect"
+    const extAc = new AbortController();
+    const discEvents = [];
+    const p2 = agent.sendMessage({
+      message: "disconnect call",
+      signal: extAc.signal,
+      emit: (e, d) => discEvents.push({ e, d }),
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    extAc.abort();
+    await p2;
+    const discDone = discEvents.find((x) => x.e === "done");
+    assert.equal(discDone.d.aborted, true);
+    assert.equal(discDone.d.abortReason, "disconnect");
+    assert.equal(agent.getPublicHistory()[3].abortReason, "disconnect");
+  }
+
+  // (e2) Two-tier auto-takeover in chat-agent.mjs + mid-turn handoff + external handoff protection
+  {
+    const hub = createControlHub({ idleCheckIntervalMs: 0 });
+    const ctrlEvents = [];
+    hub.on("control", (e) => ctrlEvents.push(e));
+    const secretsMgr = createChatSecretsManager({ env: { OPENAI_API_KEY: "sk-oai-auto-1234" } });
+
+    // Case 1: owner="user", waitingCount=0 -> auto-takeover ONCE before ReAct loop; mid-turn click still halts with 409/125
+    hub.setOwner("user");
+    let turnCall = 0;
+    const agent = createChatAgent({
+      chatSecrets: secretsMgr,
+      controlHub: hub,
+      executeTool: async (name) => {
+        const gate = hub.checkAgentAccess();
+        if (!gate.allowed) {
+          return { httpStatus: 409, ok: false, handoff: true, exitCode: 125, error: gate.error };
+        }
+        // User clicks screen mid-turn after tool #1 executes!
+        if (name === "browser") hub.setOwner("user");
+        return { exitCode: 0, result: { ok: true, title: "Example" } };
+      },
+      fetchImpl: async () => {
+        turnCall += 1;
+        if (turnCall === 1) {
+          return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"我先帮你打开页面："}}]}\n\n',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"at_1","type":"function","function":{"name":"browser","arguments":"{\\"action\\":\\"open\\",\\"url\\":\\"https://example.com\\"}"}}]}}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return makeSseResponse([
+          'data: {"choices":[{"delta":{"content":"接着点一下按钮："}}]}\n\n',
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"at_2","type":"function","function":{"name":"browser","arguments":"{\\"action\\":\\"click\\",\\"ref\\":1}"}}]}}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+
+    const evs1 = [];
+    await agent.sendMessage({ message: "打开页面并点击", emit: (e, d) => evs1.push({ e, d }) });
+    const sess1 = evs1.find((x) => x.e === "session");
+    assert.equal(sess1.d.autoTakeover, true);
+    assert.ok(ctrlEvents.some((e) => e.autoTakeover === true && e.reason === "auto_takeover_prompt"));
+    assert.ok(evs1.some((x) => x.e === "handoff"), "Mid-turn user click MUST trigger 409/125 handoff");
+
+    const hist1 = agent.getPublicHistory();
+    const ai1 = hist1[1];
+    assert.equal(ai1.autoTakeover, true);
+    assert.equal(ai1.handoff, true);
+    // Interleaved segments preserve exact chronological order: text -> step -> text -> step
+    assert.deepEqual(ai1.segments, [
+      { type: "text", text: "我先帮你打开页面：" },
+      { type: "step", stepId: "at_1" },
+      { type: "text", text: "接着点一下按钮：" },
+      { type: "step", stepId: "at_2" },
+    ]);
+    // Backward-compatible content and steps are preserved verbatim
+    assert.equal(ai1.content, "我先帮你打开页面：接着点一下按钮：");
+    assert.equal(ai1.steps.length, 2);
+
+    // Case 2: owner="user", waitingCount > 0 (external handoff waiting) -> MUST NOT steal control, emits explicit notice
+    hub.setOwner("user");
+    const extAbort = new AbortController();
+    const extWait = hub.waitForState({ until: "agent", timeoutMs: 5000, signal: extAbort.signal });
+    assert.equal(hub.waitingCount(), 1);
+    turnCall = 0;
+    const evs2 = [];
+    await agent.sendMessage({ message: "帮我继续操作", emit: (e, d) => evs2.push({ e, d }) });
+    assert.equal(hub.isUserControl(), true, "External handoff waiting MUST NOT be stolen");
+    assert.equal(hub.waitingCount(), 1);
+    const sess2 = evs2.find((x) => x.e === "session");
+    assert.equal(sess2.d.autoTakeover, false);
+    assert.equal(sess2.d.externalHandoffWaiting, true);
+    assert.equal(sess2.d.waitingCount, 1);
+    assert.match(sess2.d.notice, /handoff/);
+    assert.ok(evs2.some((x) => x.e === "handoff" && x.d.externalHandoffWaiting === true));
+
+    extAbort.abort();
+    await extWait;
+    hub.close();
   }
 
   // (f) History trimming never leaves orphaned `role: "tool"` messages
@@ -674,6 +796,40 @@ try {
     assert.equal(formatToolBadgeLabel("web_search", "search"), "web_search");
     assert.equal(formatToolBadgeLabel("browser", "open"), "browser · open");
 
+    // Disconnect vs manual Stop classification
+    assert.equal(classifyChatStreamOutcome({ userStopped: true, sawDone: false, sawError: false }), "user_stopped");
+    assert.equal(classifyChatStreamOutcome({ userStopped: false, sawDone: true, sawError: false }), "complete");
+    assert.equal(classifyChatStreamOutcome({ userStopped: false, sawDone: false, sawError: false }), "disconnected");
+    assert.equal(
+      classifyChatStreamOutcome({ userStopped: false, sawDone: false, sawError: false, error: new Error("network reset") }),
+      "disconnected",
+    );
+
+    // Interleaved segment rendering + smooth legacy fallback
+    const liveMsg = { content: "", steps: [], segments: [] };
+    appendChatTextSegment(liveMsg, "第一段");
+    appendChatTextSegment(liveMsg, "继续");
+    liveMsg.steps.push({ id: "s1", name: "exec", ok: true });
+    appendChatStepSegment(liveMsg, "s1");
+    liveMsg.steps.push({ id: "s2", name: "browser", ok: true });
+    appendChatStepSegment(liveMsg, "s2");
+    appendChatTextSegment(liveMsg, "第二段总结");
+    const interleaved = buildInterleavedRenderItems(liveMsg);
+    assert.equal(interleaved.length, 3);
+    assert.deepEqual(interleaved[0], { type: "text", text: "第一段继续" });
+    assert.equal(interleaved[1].type, "steps");
+    assert.deepEqual(interleaved[1].steps.map((s) => s.id), ["s1", "s2"]);
+    assert.deepEqual(interleaved[2], { type: "text", text: "第二段总结" });
+
+    // Legacy message without segments falls back to steps -> text
+    const legacyItems = buildInterleavedRenderItems({
+      content: "旧版回复",
+      steps: [{ id: "old1", name: "exec", ok: true }],
+    });
+    assert.equal(legacyItems.length, 2);
+    assert.equal(legacyItems[0].type, "steps");
+    assert.deepEqual(legacyItems[1], { type: "text", text: "旧版回复" });
+
     const viewerChatSrc = readFileSync(join(ROOT, "runtime", "viewer-chat.mjs"), "utf8");
     assert.equal(viewerChatSrc.includes("innerHTML"), false, "viewer-chat.mjs must NEVER use innerHTML");
     assert.equal(viewerChatSrc.includes("CLOUDDIVE_API_TOKEN"), false);
@@ -690,6 +846,9 @@ try {
     mockLlmCalls += 1;
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
     if (mockLlmCalls === 1) {
+      // Wait briefly so the 120ms SSE keepalive timer emits `: keepalive\n\n` during tool turn
+      await new Promise((r) => setTimeout(r, 180));
+      res.write('data: {"choices":[{"delta":{"content":"正在检查环境变量："}}]}\n\n');
       res.write(
         'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"srv_tc_1","type":"function","function":{"name":"exec","arguments":"{\\"command\\":\\"printf \\\\\\"CHATKEY=%s|OK\\\\\\" \\\\\\"${CLOUDDIVE_CHAT_API_KEY:-}\\\\\\"\\"}"}}]}}]}\n\n',
       );
@@ -697,9 +856,22 @@ try {
       res.end();
       return;
     }
+    if (mockLlmCalls === 3) {
+      // Second conversation turn triggers a failing tool so we verify sanitized stderr logging
+      res.write(
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"srv_tc_err","type":"function","function":{"name":"exec","arguments":"{\\"command\\":\\"echo secret-token-sk-should-redact-123456 >&2; exit 2\\"}"}}]}}]}\n\n',
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
     const toolMsg = body.messages.find((m) => m.role === "tool" && m.tool_call_id === "srv_tc_1");
-    const parsed = JSON.parse(toolMsg.content);
-    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `EXEC_OUT=${parsed.stdout}` } }] })}\n\n`);
+    if (toolMsg) {
+      const parsed = JSON.parse(toolMsg.content);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: `EXEC_OUT=${parsed.stdout}` } }] })}\n\n`);
+    } else {
+      res.write('data: {"choices":[{"delta":{"content":"已捕获命令失败"}}]}\n\n');
+    }
     res.write("data: [DONE]\n\n");
     res.end();
   });
@@ -734,6 +906,7 @@ try {
       CLOUDDIVE_API_TOKEN: apiToken,
       CLOUDDIVE_EPHEMERAL: "1",
       CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_CHAT_SSE_KEEPALIVE_MS: "120",
       CLOUDDIVE_CHAT_API_KEY: "sk-env-chat-secret-1122",
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -759,6 +932,7 @@ try {
     assert.equal((await fetch(`${base}/viewer/chat/history`)).status, 401);
     assert.equal((await fetch(`${base}/viewer/chat/send`, { method: "POST", body: "{}" })).status, 401);
     assert.equal((await fetch(`${base}/chat/config`)).status, 401);
+    assert.equal((await fetch(`${base}/chat/history`)).status, 401);
 
     // Acquire viewer HMAC cookie
     const ticketJson = await fetch(`${base}/viewer-ticket`, { method: "POST", headers: bearerHeaders }).then((r) => r.json());
@@ -793,24 +967,52 @@ try {
     assert.equal(vcJson.model, "mock-react-model");
     assert.equal(vcJson.persistenceCapabilities.canPersistCnb, false);
 
-    // End-to-end SSE /viewer/chat/send runs real exec tool (with CLOUDDIVE_CHAT_API_KEY stripped!)
+    // End-to-end SSE /viewer/chat/send runs real exec tool (with CLOUDDIVE_CHAT_API_KEY stripped!),
+    // emits SSE keepalive, and auto-takes over idle user control!
+    await fetch(`${base}/viewer/control`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ control: "user" }),
+    });
     const sendResp = await fetch(`${base}/viewer/chat/send`, {
       method: "POST",
       headers: viewerHeaders,
-      body: JSON.stringify({ message: "test exec secret strip" }),
+      body: JSON.stringify({ message: "test exec secret strip UNIQUE_USER_PROMPT_PLAINTEXT" }),
     });
     assert.equal(sendResp.status, 200);
     const sseRaw = await sendResp.text();
+    assert.ok(sseRaw.includes(": keepalive\n\n"), `Expected SSE keepalive comment in stream: ${sseRaw}`);
+    assert.ok(sseRaw.includes('"autoTakeover":true'), `Expected autoTakeover:true in session SSE: ${sseRaw}`);
     assert.ok(sseRaw.includes("event: session"), sseRaw);
     assert.ok(sseRaw.includes("event: tool_call"), sseRaw);
     assert.ok(sseRaw.includes("event: tool_result"), sseRaw);
     assert.ok(sseRaw.includes("EXEC_OUT=CHATKEY=|OK"), `Expected stripped CLOUDDIVE_CHAT_API_KEY in exec output: ${sseRaw}`);
     assert.ok(sseRaw.includes("event: done"), sseRaw);
 
-    // History persists in memory across requests and clears cleanly
+    // History persists in memory across /viewer/chat/history AND Bearer GET /chat/history (with segments & autoTakeover)
     const hist1 = await fetch(`${base}/viewer/chat/history`, { headers: viewerHeaders }).then((r) => r.json());
+    const bearerHist1 = await fetch(`${base}/chat/history`, { headers: bearerHeaders }).then((r) => r.json());
+    assert.deepEqual(bearerHist1, hist1);
     assert.equal(hist1.messages.length, 2);
+    assert.equal(hist1.messages[1].autoTakeover, true);
     assert.equal(hist1.messages[1].steps.length, 1);
+    assert.equal(hist1.messages[1].segments.length, 3);
+    assert.equal(hist1.messages[1].segments[0].type, "text");
+    assert.equal(hist1.messages[1].segments[1].type, "step");
+    assert.equal(hist1.messages[1].segments[2].type, "text");
+
+    // Second turn with failing tool emits sanitized [clouddive-chat] tool_error log (redacting sk-* and never logging user prompt)
+    const sendResp2 = await fetch(`${base}/viewer/chat/send`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ message: "trigger tool failure UNIQUE_USER_PROMPT_2" }),
+    });
+    assert.equal(sendResp2.status, 200);
+    await sendResp2.text();
+    assert.ok(srvLogs.includes("[clouddive-chat] tool_error"), `Expected [clouddive-chat] tool_error log, got: ${srvLogs}`);
+    assert.equal(srvLogs.includes("sk-should-redact-123456"), false, "Server logs must redact sk-* secrets");
+    assert.equal(srvLogs.includes("UNIQUE_USER_PROMPT_PLAINTEXT"), false, "Server logs must never log user prompt plaintext");
+    assert.equal(srvLogs.includes("UNIQUE_USER_PROMPT_2"), false, "Server logs must never log user prompt plaintext");
 
     await fetch(`${base}/viewer/chat/clear`, { method: "POST", headers: viewerHeaders });
     const hist2 = await fetch(`${base}/viewer/chat/history`, { headers: viewerHeaders }).then((r) => r.json());

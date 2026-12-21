@@ -402,6 +402,9 @@ try {
   assert.ok(overlayModSrc.includes('params?.get?.("overlay")'), "Missing ?overlay=0 URL param support");
   assert.ok(overlayModSrc.includes("export function isProtectedOverlayItem("), "Missing handoff warning protection when hiding auto overlays");
   assert.ok(viewerHtml.includes('id="drawerOverlayLocalToggle"') && viewerHtml.includes('id="drawerAutoOverlayServerToggle"'));
+  assert.ok(viewerHtml.includes('id="drawerAutoReturnToggle"') && viewerHtml.includes('已自动接管控制权执行指令') && viewerHtml.includes('空闲未操作，已自动交还控制权给 AI'));
+  assert.ok(drawerModSrc.includes("drawerAutoReturnToggle") && drawerModSrc.includes("autoReturnEnabled"));
+  assert.ok(chatModSrc.includes("buildInterleavedRenderItems") && chatModSrc.includes("流连接中断，正在同步最新状态…"));
   assert.ok(viewerHtml.includes('data-tab="clipboard"') && viewerHtml.includes('id="drawerClipText"'));
   assert.ok(viewerHtml.includes('id="drawerNewFolderBtn"') && viewerHtml.includes('id="drawerPreviewBackdrop"'));
   assert.ok(viewerHtml.includes('id="clipSyncHint"') && viewerHtml.includes("showCopySyncHint()"));

@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { Playback, Resampler, microphoneOptions } from "../runtime/live-audio.mjs";
+import { createControlHub } from "../runtime/control-hub.mjs";
 import { createLiveEngine, looksLikeUnfulfilledActionPromise, safeDiagnostic, validVisionFrame } from "../runtime/live-engine.mjs";
 import { PROVIDER_ADAPTERS } from "../runtime/live-providers.mjs";
 import { createLiveTasks, receipt } from "../runtime/live-tasks.mjs";
@@ -738,5 +739,135 @@ engine.shutdown();
   await delay(10);
   assert.deepEqual(deniedOpened, ["3"]);
   voice2.stop();
+}
+
+// Voice turn auto-takeover: once before first desktop/browser tool when idle userControl & waitingCount===0;
+// never steals external handoff waiters and never overrides mid-turn human click preemption.
+{
+  const runVoiceTakeoverCase = async ({ initialOwner, withWaiter = false, midTurnClickBeforeFirstTool = false, midTurnClickBeforeSecondTool = false }) => {
+    const hub = createControlHub({ idleCheckIntervalMs: 0 });
+    const controlEvents = [];
+    hub.on("control", (ev) => controlEvents.push(ev));
+    if (initialOwner === "user") hub.setOwner("user");
+
+    let waitAbort = null;
+    let waitPromise = null;
+    if (withWaiter) {
+      waitAbort = new AbortController();
+      waitPromise = hub.waitForState({ until: "agent", timeoutMs: 5000, signal: waitAbort.signal });
+    }
+
+    let upstreamPeer = null;
+    const toolExecs = [];
+    const clientEvents = [];
+    const voiceEngine = createLiveEngine({
+      env: { DASHSCOPE_API_KEY: "sk-voice-takeover-1234" },
+      controlHub: hub,
+      wsConnector: () => {
+        const p = Object.assign(new EventEmitter(), {
+          readyState: 1,
+          send(raw) {
+            const msg = JSON.parse(raw);
+            if (msg.type === "session.update") {
+              queueMicrotask(() => p.emit("message", JSON.stringify({ type: "session.updated" })));
+            }
+          },
+          close() { p.readyState = 3; },
+        });
+        upstreamPeer = p;
+        queueMicrotask(() => p.emit("open"));
+        return p;
+      },
+      executeTool: async (name, args) => {
+        if (name === "browser" || name === "desktop") {
+          const gate = hub.checkAgentAccess();
+          if (!gate.allowed) {
+            toolExecs.push({ name, action: args.action, allowed: false });
+            return { httpStatus: 409, ok: false, handoff: true, exitCode: 125, error: gate.error };
+          }
+        }
+        toolExecs.push({ name, action: args.action, allowed: true });
+        if (midTurnClickBeforeSecondTool && toolExecs.length === 1) {
+          hub.setOwner("user");
+        }
+        return { exitCode: 0, result: { ok: true, action: args.action } };
+      },
+    });
+
+    const mockSock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      setNoDelay() {},
+      destroy() { this.destroyed = true; },
+      write(chunk) {
+        if (!Buffer.isBuffer(chunk)) return;
+        const { frames } = decodeWsFrames(chunk);
+        for (const f of frames) {
+          if (f.opcode === 0x01) {
+            try { clientEvents.push(JSON.parse(f.payload.toString("utf8"))); } catch {}
+          }
+        }
+      },
+    });
+
+    voiceEngine.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" } }, mockSock);
+    await delay(20);
+
+    // Start a fresh user turn via transcript
+    upstreamPeer.emit("message", JSON.stringify({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: "帮我打开页面再点击",
+    }));
+    if (midTurnClickBeforeFirstTool) {
+      hub.setOwner("user");
+    }
+
+    // Tool call #1
+    upstreamPeer.emit("message", JSON.stringify({
+      type: "response.function_call_arguments.done",
+      call_id: "vc_1",
+      name: "browser",
+      arguments: JSON.stringify({ action: "open", url: "https://example.com" }),
+    }));
+    await delay(30);
+
+    if (midTurnClickBeforeSecondTool) {
+      upstreamPeer.emit("message", JSON.stringify({
+        type: "response.function_call_arguments.done",
+        call_id: "vc_2",
+        name: "browser",
+        arguments: JSON.stringify({ action: "click", ref: 1 }),
+      }));
+      await delay(30);
+    }
+
+    if (waitAbort) {
+      waitAbort.abort();
+      await waitPromise;
+    }
+    voiceEngine.shutdown();
+    hub.close();
+    return { toolExecs, clientEvents, controlEvents };
+  };
+
+  // Case 1: Idle user control (waitingCount===0) -> auto-takeover ONCE for tool #1; mid-turn click still halts tool #2 with 409/125
+  const r1 = await runVoiceTakeoverCase({ initialOwner: "user", midTurnClickBeforeSecondTool: true });
+  assert.equal(r1.toolExecs.length, 2);
+  assert.equal(r1.toolExecs[0].allowed, true);
+  assert.equal(r1.toolExecs[1].allowed, false);
+  assert.ok(r1.controlEvents.some((e) => e.autoTakeover === true && e.reason === "auto_takeover_voice"));
+  assert.ok(r1.clientEvents.some((e) => e.type === "tool_result" && e.id === "vc_2" && e.handoff === true));
+
+  // Case 2: Mid-turn user click BEFORE first tool -> must NOT auto-takeover; tool #1 immediately gets 409/125
+  const r2 = await runVoiceTakeoverCase({ initialOwner: "agent", midTurnClickBeforeFirstTool: true });
+  assert.equal(r2.toolExecs.length, 1);
+  assert.equal(r2.toolExecs[0].allowed, false);
+  assert.equal(r2.controlEvents.some((e) => e.autoTakeover === true), false);
+
+  // Case 3: External handoff waiting (waitingCount > 0) -> must NOT steal control
+  const r3 = await runVoiceTakeoverCase({ initialOwner: "user", withWaiter: true });
+  assert.equal(r3.toolExecs.length, 1);
+  assert.equal(r3.toolExecs[0].allowed, false);
+  assert.equal(r3.controlEvents.some((e) => e.autoTakeover === true), false);
 }
 console.log("PASS test_live_reliability.mjs");

@@ -136,13 +136,18 @@ try {
       401,
     );
 
-    // 2. /status, /viewer/state, /viewer/preferences all report autoOverlay: false
+    // 2. /status, /viewer/state, /viewer/preferences all report autoOverlay: false & default autoReturnMs: 60000
     const st = await fetch(`${base}/status`, { headers: auth }).then((r) => r.json());
     assert.equal(st.autoOverlay, false);
+    assert.equal(st.autoReturnMs, 60000);
+    assert.equal(st.autoReturnEnabled, true);
+    assert.equal(st.control.autoReturnMs, 60000);
     const vs = await fetch(`${base}/viewer/state`, { headers: auth }).then((r) => r.json());
     assert.equal(vs.autoOverlay, false);
+    assert.equal(vs.autoReturnMs, 60000);
+    assert.equal(vs.autoReturnEnabled, true);
     const pr = await fetch(`${base}/viewer/preferences`, { headers: auth }).then((r) => r.json());
-    assert.deepEqual(pr, { ok: true, autoOverlay: false });
+    assert.deepEqual(pr, { ok: true, autoOverlay: false, autoReturnMs: 60000, autoReturnEnabled: true });
 
     // 3. Browser & desktop actions emit ZERO auto overlays when CLOUDDIVE_AUTO_OVERLAY=0
     const b1 = await fetch(`${base}/browser`, {
@@ -212,6 +217,40 @@ try {
       body: JSON.stringify({ autoOverlay: "maybe" }),
     });
     assert.equal(badPref.status, 400);
+    const badAutoRet = await fetch(`${base}/viewer/preferences`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ autoReturnMs: "not-a-number" }),
+    });
+    assert.equal(badAutoRet.status, 400);
+
+    // Hot-update autoReturnEnabled & autoReturnMs via POST /viewer/preferences + SSE broadcast
+    const retOff = await fetch(`${base}/viewer/preferences`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ autoReturnEnabled: false }),
+    }).then((r) => r.json());
+    assert.equal(retOff.ok, true);
+    assert.equal(retOff.autoReturnMs, 0);
+    assert.equal(retOff.autoReturnEnabled, false);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(sseEvents.some((e) => e.event === "preferences" && e.data.autoReturnMs === 0 && e.data.autoReturnEnabled === false));
+
+    const retCustom = await fetch(`${base}/viewer/preferences`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ autoReturnMs: 12000 }),
+    }).then((r) => r.json());
+    assert.equal(retCustom.ok, true);
+    assert.equal(retCustom.autoReturnMs, 12000);
+    assert.equal(retCustom.autoReturnEnabled, true);
+
+    const retClamped = await fetch(`${base}/viewer/preferences`, {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({ autoReturnMs: 1000 }),
+    }).then((r) => r.json());
+    assert.equal(retClamped.autoReturnMs, 5000);
 
     // Enable autoOverlay via POST /viewer/preferences
     const prefOn = await fetch(`${base}/viewer/preferences`, {

@@ -26,6 +26,7 @@ from automation.browser_engine import (
     SNAPSHOT_COLLECTOR_JS,
     WINDOW_METRICS_JS,
     _format_snapshot_lines,
+    _is_page_crashed_error,
     _map_viewport_point_to_desktop,
     _map_viewport_rect_to_desktop,
     _normalize_url,
@@ -1205,6 +1206,177 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertTrue(res_timeout["result"]["ok"])
             self.assertNotIn("excerpt", res_timeout["result"])
             self.assertLess(elapsed, 2.5)
+
+        asyncio.run(scenario())
+
+    def test_crashed_tab_self_healing_and_listener_dedup(self):
+        # 1. _is_page_crashed_error helper accuracy
+        self.assertTrue(_is_page_crashed_error(RuntimeError("Page.goto: Page crashed")))
+        self.assertTrue(_is_page_crashed_error(RuntimeError("Target crashed while navigating")))
+        self.assertTrue(_is_page_crashed_error("Renderer process crashed unexpectedly"))
+        self.assertFalse(_is_page_crashed_error(RuntimeError("Timeout 30000ms exceeded")))
+        self.assertFalse(_is_page_crashed_error(""))
+
+        async def scenario():
+            class _FakeTab:
+                def __init__(self, name, *, fail_goto_err=None, fail_eval_err=None):
+                    self.name = name
+                    self.url = "about:blank"
+                    self.closed = False
+                    self.close_called = 0
+                    self.goto_calls = []
+                    self.fail_goto_err = fail_goto_err
+                    self.fail_eval_err = fail_eval_err
+                    self.listeners = {}
+
+                def is_closed(self):
+                    return self.closed
+
+                def on(self, event, cb):
+                    self.listeners.setdefault(event, []).append(cb)
+
+                def emit_crash(self):
+                    for cb in list(self.listeners.get("crash") or []):
+                        cb()
+
+                async def close(self):
+                    self.close_called += 1
+                    self.closed = True
+
+                async def bring_to_front(self):
+                    pass
+
+                async def title(self):
+                    return f"Title-{self.name}"
+
+                async def goto(self, url, **_kwargs):
+                    self.goto_calls.append(url)
+                    if self.fail_goto_err is not None:
+                        raise self.fail_goto_err
+                    self.url = url
+
+                async def evaluate(self, _script, *_args):
+                    if self.fail_eval_err is not None:
+                        raise self.fail_eval_err
+                    return {"epoch": 1, "elements": [], "excerpt": f"Body of {self.name}"}
+
+            class _FakeContext:
+                def __init__(self, initial_pages, fresh_queue):
+                    self.pages = list(initial_pages)
+                    self._fresh_queue = list(fresh_queue)
+
+                async def new_page(self):
+                    pg = self._fresh_queue.pop(0)
+                    self.pages.append(pg)
+                    return pg
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            # Case A: crash event fires while pg.is_closed() remains False -> listener deduped,
+            # _active_page cleared, _valid_pages skips dead page, next open creates fresh page cleanly.
+            tab_dead = _FakeTab("dead-event")
+            tab_clean = _FakeTab("clean-after-event")
+            ctx_a = _FakeContext([tab_dead], [tab_clean])
+            eng_a = BrowserEngine()
+            eng_a._browser = _FakeBrowser()
+            eng_a._context = ctx_a
+            eng_a._active_page = tab_dead
+
+            # Calling _valid_pages multiple times MUST attach crash listener only once
+            self.assertEqual(eng_a._valid_pages(), [tab_dead])
+            self.assertEqual(eng_a._valid_pages(), [tab_dead])
+            self.assertEqual(len(tab_dead.listeners.get("crash") or []), 1)
+
+            # Fire crash event (is_closed() stays False!)
+            stderr_buf = io.StringIO()
+            old_stderr = sys.stderr
+            sys.stderr = stderr_buf
+            try:
+                tab_dead.emit_crash()
+            finally:
+                sys.stderr = old_stderr
+            self.assertFalse(tab_dead.is_closed())
+            self.assertIn(tab_dead, eng_a._crashed_pages)
+            self.assertIsNone(eng_a._active_page)
+            self.assertEqual(eng_a._valid_pages(), [])
+            self.assertIn("[clouddive-browser]", stderr_buf.getvalue())
+
+            res_a = await eng_a.dispatch({"action": "open", "url": "https://example.com/ok"})
+            self.assertEqual(res_a["exitCode"], 0, res_a)
+            self.assertIs(eng_a._active_page, tab_clean)
+            self.assertEqual(tab_clean.url, "https://example.com/ok")
+
+            # Case B: open hits `Page.goto: Page crashed` -> marks old page crashed, closes it,
+            # creates fresh page, and automatically retries goto ONCE to succeed!
+            tab_boom = _FakeTab("boom", fail_goto_err=RuntimeError("Page.goto: Page crashed at https://secret.example/x?token=abc"))
+            tab_recovered = _FakeTab("recovered")
+            ctx_b = _FakeContext([tab_boom], [tab_recovered])
+            eng_b = BrowserEngine()
+            eng_b._browser = _FakeBrowser()
+            eng_b._context = ctx_b
+            eng_b._active_page = tab_boom
+
+            stderr_b = io.StringIO()
+            sys.stderr = stderr_b
+            try:
+                res_b = await eng_b.dispatch({"action": "open", "url": "https://example.com/retry"})
+            finally:
+                sys.stderr = old_stderr
+            self.assertEqual(res_b["exitCode"], 0, res_b)
+            self.assertTrue(res_b["result"]["ok"])
+            self.assertTrue(res_b["result"].get("recoveredFromCrash"))
+            self.assertIn(tab_boom, eng_b._crashed_pages)
+            self.assertEqual(tab_boom.close_called, 1)
+            self.assertIs(eng_b._active_page, tab_recovered)
+            self.assertEqual(tab_recovered.url, "https://example.com/retry")
+            # Sanitized stderr log must NOT leak URL/token query
+            self.assertIn("[clouddive-browser]", stderr_b.getvalue())
+            self.assertNotIn("token=abc", stderr_b.getvalue())
+
+            # Case C: new_tab hits Target closed on goto -> retries once on fresh page and succeeds
+            tab_base = _FakeTab("base")
+            tab_nt_bad = _FakeTab("nt-bad", fail_goto_err=RuntimeError("Target closed"))
+            tab_nt_ok = _FakeTab("nt-ok")
+            ctx_c = _FakeContext([tab_base], [tab_nt_bad, tab_nt_ok])
+            eng_c = BrowserEngine()
+            eng_c._browser = _FakeBrowser()
+            eng_c._context = ctx_c
+            eng_c._active_page = tab_base
+
+            res_c = await eng_c.dispatch({"action": "new_tab", "url": "https://example.com/new"})
+            self.assertEqual(res_c["exitCode"], 0, res_c)
+            self.assertTrue(res_c["result"].get("recoveredFromCrash"))
+            self.assertIs(eng_c._active_page, tab_nt_ok)
+            self.assertEqual(tab_nt_bad.close_called, 1)
+
+            # Case D: non-open action (read/snapshot) hits Page crashed -> dispatch catches it,
+            # marks page crashed, closes it, clears _active_page so subsequent open works cleanly!
+            tab_eval_boom = _FakeTab("eval-boom", fail_eval_err=RuntimeError("Page crashed during evaluate sk-secret12345"))
+            tab_next_ok = _FakeTab("next-ok")
+            ctx_d = _FakeContext([tab_eval_boom], [tab_next_ok])
+            eng_d = BrowserEngine()
+            eng_d._browser = _FakeBrowser()
+            eng_d._context = ctx_d
+            eng_d._active_page = tab_eval_boom
+
+            stderr_d = io.StringIO()
+            sys.stderr = stderr_d
+            try:
+                res_d1 = await eng_d.dispatch({"action": "read"})
+            finally:
+                sys.stderr = old_stderr
+            self.assertEqual(res_d1["exitCode"], 1)
+            self.assertIn(tab_eval_boom, eng_d._crashed_pages)
+            self.assertEqual(tab_eval_boom.close_called, 1)
+            self.assertIsNone(eng_d._active_page)
+            self.assertIn("[clouddive-browser]", stderr_d.getvalue())
+            self.assertNotIn("sk-secret12345", stderr_d.getvalue())
+
+            res_d2 = await eng_d.dispatch({"action": "open", "url": "https://example.com/fresh"})
+            self.assertEqual(res_d2["exitCode"], 0, res_d2)
+            self.assertIs(eng_d._active_page, tab_next_ok)
 
         asyncio.run(scenario())
 

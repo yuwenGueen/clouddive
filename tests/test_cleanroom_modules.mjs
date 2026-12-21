@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createControlHub } from "../runtime/control-hub.mjs";
+import { createControlHub, parseAutoReturnMs } from "../runtime/control-hub.mjs";
 import {
   LLM_SECRET_CATEGORIES,
   buildSanitizedEnv,
@@ -144,8 +144,65 @@ try {
   hub.on("control", (e) => ctrlEvents.push(e));
   hub.on("lifecycle", (e) => lcEvents.push(e));
 
-  assert.deepEqual(hub.getState(), { control: "agent", userControl: false, revision: 0 });
+  assert.deepEqual(hub.getState(), { control: "agent", userControl: false, revision: 0, autoReturnMs: 60000 });
+  assert.equal(hub.getFullSnapshot().autoReturnMs, 60000);
   assert.equal(hub.checkAgentAccess(0).allowed, true);
+
+  // parseAutoReturnMs + idle auto-return + touchUserInput isolation
+  assert.equal(parseAutoReturnMs(undefined), 60000);
+  assert.equal(parseAutoReturnMs("0"), 0);
+  assert.equal(parseAutoReturnMs("off"), 0);
+  assert.equal(parseAutoReturnMs("false"), 0);
+  assert.equal(parseAutoReturnMs("1000"), 5000);
+  assert.equal(parseAutoReturnMs("9999999"), 3600000);
+  assert.equal(parseAutoReturnMs("45000"), 45000);
+
+  const idleHub = createControlHub({ env: { CLOUDDIVE_AUTO_RETURN_MS: "15000" }, idleCheckIntervalMs: 0 });
+  const idleCtrlEvents = [];
+  idleHub.on("control", (e) => idleCtrlEvents.push(e));
+  assert.equal(idleHub.getAutoReturnMs(), 15000);
+  assert.equal(idleHub.getState().autoReturnMs, 15000);
+  assert.equal(idleHub.checkIdleAutoReturn(Date.now() + 999999), null); // agent mode -> no-op
+
+  const enteredUser = idleHub.setOwner("user", undefined, { reason: "direct_click" });
+  assert.equal(enteredUser.reason, "direct_click");
+  const initialUserTs = idleHub.getLastUserInputAt();
+  // AI touchActivity() MUST NOT reset lastUserInputAt
+  await new Promise((r) => setTimeout(r, 15));
+  idleHub.touchActivity();
+  assert.equal(idleHub.getLastUserInputAt(), initialUserTs);
+  assert.equal(idleHub.checkIdleAutoReturn(initialUserTs + 14_999), null);
+
+  // External handoff waiter (waiters.size > 0) MUST prevent idle auto-return
+  const extWaitAbort = new AbortController();
+  const extWait = idleHub.waitForState({ until: "agent", timeoutMs: 5000, signal: extWaitAbort.signal });
+  assert.equal(idleHub.waitingCount(), 1);
+  assert.equal(idleHub.checkIdleAutoReturn(initialUserTs + 120_000), null);
+  assert.equal(idleHub.isUserControl(), true);
+  extWaitAbort.abort();
+  await extWait;
+  assert.equal(idleHub.waitingCount(), 0);
+
+  // touchUserInput() resets idle timer; once threshold elapses with waiters.size === 0, auto-returns to agent
+  idleHub.touchUserInput(initialUserTs + 10_000);
+  assert.equal(idleHub.checkIdleAutoReturn(initialUserTs + 24_999), null);
+  const autoRet = idleHub.checkIdleAutoReturn(initialUserTs + 25_000);
+  assert.ok(autoRet);
+  assert.equal(autoRet.control, "agent");
+  assert.equal(autoRet.userControl, false);
+  assert.equal(autoRet.reason, "idle_auto_return");
+  assert.equal(autoRet.autoReturned, true);
+  assert.equal(idleCtrlEvents[idleCtrlEvents.length - 1].autoReturned, true);
+  assert.equal(idleCtrlEvents[idleCtrlEvents.length - 1].reason, "idle_auto_return");
+
+  // Disabling autoReturnMs (0 / false) suppresses idle auto-return; clamping works
+  assert.equal(idleHub.setAutoReturnMs(false), 0);
+  idleHub.setOwner("user");
+  assert.equal(idleHub.checkIdleAutoReturn(Date.now() + 999_999), null);
+  assert.equal(idleHub.setAutoReturnMs(1000), 5000);
+  assert.equal(idleHub.setAutoReturnMs(9_999_999), 3_600_000);
+  assert.throws(() => idleHub.setAutoReturnMs(-1));
+  idleHub.close();
 
   const ctrlSock = join(tmpRoot, "control-ro.sock");
   await hub.startQuerySocket(ctrlSock);
@@ -286,12 +343,14 @@ try {
     assert.equal(acks[0]?.id, 1);
     assert.equal(acks[0]?.ok, false);
 
-    // Switch to user control -> must accept & ACK ok: true
+    // Switch to user control -> must accept & ACK ok: true and refresh lastUserInputAt
     hub.setOwner("user");
+    hub.touchUserInput(1000);
     ws.send(JSON.stringify({ id: 2, action: "click", x: 333, y: 444 }));
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(acks[1]?.id, 2);
     assert.equal(acks[1]?.ok, true);
+    assert.ok(hub.getLastUserInputAt() > 1000, "WSS /viewer/input human input must call controlHub.touchUserInput()");
     assert.deepEqual(xCalls[xCalls.length - 1], ["mousemove", "333", "444", "click", "1"]);
 
     ws.close(1000, "done");
