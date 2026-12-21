@@ -188,7 +188,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
   - Add one or more API keys to your private GitHub Codespaces Secrets or CNB secrets repo, open the viewer URL on desktop (Orca tab / standalone window) or **iPhone Safari**, tap **🎙️ Voice** to talk while watching the screen, and hot-swap providers from the dropdown at any time. When no voice keys are configured, the button stays hidden with zero clutter.
   - Also retains the optional local mode **`clouddive live`** for users who prefer keeping model API keys strictly on `127.0.0.1`.
 - **Skydive Dynamic Desktop Annotation Overlay & 3-Layer Quiet Controls**: Overlays real-time SVG/HTML annotations onto the live stream over SSE — highlight boxes (`box`), directional arrows (`arrow`), top step callouts (`callout`), and an AI virtual cursor with click ripples (`cursor`). Automatically broadcasts redacted callouts, lightweight target highlights, and best-effort AI cursor ripples during `desktop` and interactive `browser` actions (including `--ref` / selector calls, with optional `--intent`; read-only observations stay silent by default). Supports 3-layer suppression whenever you want an unobstructed screen: container env `CLOUDDIVE_AUTO_OVERLAY=0`, per-call `--quiet` (API `quiet`/`no_overlay`, MCP `quiet: true`), and Viewer `?overlay=0` / `localStorage` toggle (always keeping critical `handoff` warning banners visible).
-- **Collapsible Viewer Web Tool Drawer (Default Closed)**: Click **工具** in the top HUD to open a frosted-glass right drawer with **Files** (sandboxed `/workspace` listing with `realpath` traversal/symlink protection, drag-and-drop/picker upload up to 100 MiB, safe attachment download), **Terminal** (bounded `/viewer/exec` running in the `env-policy.mjs` scrubbed environment), and **Settings / Status** (local & server-side auto-overlay toggles plus redacted runtime metadata: persistent/ephemeral mode, resolution, Dock auto-hide, TZ, LANG, redacted proxy, idle timeout, and service health). All `/viewer/*` endpoints are strictly protected by `viewerAuthorized` and never expose `CLOUDDIVE_API_TOKEN`.
+- **Collapsible Viewer Web Tool Drawer (Default Closed)**: Click **工具** in the top HUD to open a frosted-glass right drawer with **Files** (sandboxed `/workspace` listing with `realpath` traversal/symlink protection, drag-and-drop/picker upload up to 100 MiB, safe attachment download, new folder, rename, confirmed delete, and safe read-only text/raster-image preview with strict SVG/HTML XSS protection), **Clipboard** (Cloud ↔ Local bidirectional UTF-8 clipboard sync via `GET/POST /viewer/clipboard` & Bearer `/clipboard`, optional write-and-paste `Ctrl+V`, plus non-intrusive takeover `Ctrl/Cmd+C` sync hint), **Terminal** (bounded `/viewer/exec` running in the `env-policy.mjs` scrubbed environment), and **Settings / Status** (local & server-side auto-overlay toggles plus build version/short SHA/builtAt and redacted runtime metadata: persistent/ephemeral mode, resolution, Dock auto-hide, TZ, LANG, redacted proxy, idle timeout, and service health). All `/viewer/*` endpoints are strictly protected by `viewerAuthorized` and never expose `CLOUDDIVE_API_TOKEN`.
 - **Native Ephemeral / Embedded Image Mode (`CLOUDDIVE_EPHEMERAL=1`) & Desktop Parameterization**: External CNB/Docker repos can reuse the public CloudDive image with one command (`CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN=... clouddive-boot`) without dummy archive scripts, archive keys, or remote tokens — skipping restore/upload cleanly while keeping gateway auth intact. Container env vars also parameterize Dock auto-hide (`CLOUDDIVE_HIDE_DOCK=1`), timezone (`TZ`/`CLOUDDIVE_TZ`), locale (`CLOUDDIVE_LANG`), and Chrome/session proxy (`CLOUDDIVE_PROXY`, strictly redacted in logs and status APIs).
 - **Frictionless Takeover + One-Shot `clouddive handoff`**:
   - Whenever login, QR code scanning, 2FA, or a CAPTCHA is required, the Agent makes a **single call** to `clouddive handoff` (or MCP `clouddive_handoff`) to boot, open the target URL, display guidance, open or reuse the viewer, transfer control, and block until you finish.
@@ -399,6 +399,34 @@ clouddive down
 
 ---
 
+### Option C: Local Docker / Self-Hosted Server (10-Second Try)
+
+Want to try CloudDive locally or on your own Linux/macOS Docker host with zero GitHub/CNB setup? Use the bundled [`docker-compose.yml`](docker-compose.yml) (defaults to `ghcr.io/yuwengueen/clouddive:latest`, loopback-bound `127.0.0.1:18866`, `shm_size: 1gb`, persistent `/workspace` volume, built-in `healthcheck`, and `CLOUDDIVE_EPHEMERAL=1`):
+
+```bash
+# 1. Start with Docker Compose (generate a >=16-char token or put CLOUDDIVE_API_TOKEN=... in .env)
+export CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)"
+docker compose up -d
+# China mirror (CNB Docker Registry):
+# CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest docker compose up -d
+
+# Or launch with a single `docker run` command:
+docker run -d --name clouddive --init --shm-size=1g \
+  -p 127.0.0.1:18866:18866 \
+  -v clouddive-workspace:/workspace \
+  -e CLOUDDIVE_EPHEMERAL=1 \
+  -e CLOUDDIVE_IDLE_TIMEOUT_MS=0 \
+  -e CLOUDDIVE_API_TOKEN="$CLOUDDIVE_API_TOKEN" \
+  ghcr.io/yuwengueen/clouddive:latest \
+  /bin/bash -lc '/usr/local/bin/clouddive-boot && tail -f /tmp/clouddive/server.log'
+
+# 2. Mint a 30-minute signed Viewer URL (open viewerUrl in your browser)
+curl -fsS -X POST http://127.0.0.1:18866/viewer-ticket \
+  -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}"
+```
+
+---
+
 ## Real-Time Voice + Vision Copilot (4+1 Pure WebSocket Providers)
 
 CloudDive ships a shared multi-provider real-time voice + vision engine with two deployment modes (pick either or use both):
@@ -509,7 +537,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 - **Layer 1 (Container / Server)**: Start with `CLOUDDIVE_AUTO_OVERLAY=0`, or toggle live at runtime via `POST /viewer/preferences` (`{"autoOverlay": false}`) — explicit `POST /overlay` and `handoff` warning callouts always remain active.
 - **Layer 2 (Single Call)**: Pass `--quiet` to `clouddive browser ... --quiet` / `clouddive desktop ... --quiet`, `"quiet": true` in MCP `clouddive_browser` / `clouddive_desktop`, or `{"quiet": true}` / `{"no_overlay": true}` to `POST /browser` and `POST /desktop`.
 - **Layer 3 (Viewer Local)**: Append `?overlay=0` to the viewer URL (preserved through ticket redirects and saved in `localStorage`) or toggle inside the **Settings / Status** tab of the Viewer tool drawer — hides ordinary automatic callouts and cursor overlays while always preserving `handoff` warning banners.
-- **Collapsible Web Tool Drawer**: Collapsed by default so the stream stays uncluttered. Click **工具** in the HUD to open a frosted-glass side drawer (isolates pointer/wheel/keyboard events from X11, closes cleanly on `Esc`) with **Files** (`GET /viewer/files`, `POST /viewer/files/upload`, `GET /viewer/files/download`), **Terminal** (`POST /viewer/exec` with `env-policy.mjs` secret stripping and bounded timeout/output), and **Settings / Status** (overlay toggles + redacted runtime/health overview).
+- **Collapsible Web Tool Drawer**: Collapsed by default so the stream stays uncluttered. Click **工具** in the HUD to open a frosted-glass side drawer (modularized into zero-build `viewer-drawer.mjs` & `viewer-overlay.mjs`, isolates pointer/wheel/keyboard events from X11, closes cleanly on `Esc`) with **Files** (`GET /viewer/files`, `POST /viewer/files/upload`, `GET /viewer/files/download`, `POST /viewer/files/mkdir`, `POST /viewer/files/rename`, `DELETE /viewer/files`, `GET /viewer/files/preview`), **Clipboard** (`GET/POST /viewer/clipboard` & Bearer `/clipboard` with `env-policy.mjs` scrubbing, `xsel` fallback, optional `Ctrl+V` paste, and takeover `Ctrl/Cmd+C` sync hint), **Terminal** (`POST /viewer/exec` with `env-policy.mjs` secret stripping and bounded timeout/output), and **Settings / Status** (overlay toggles + image version/short SHA/builtAt + redacted runtime/health overview). Running `clouddive status` also checks remote `/health` version metadata and prints a non-blocking upgrade hint when the container image trails the local CLI.
 
 ---
 
@@ -632,6 +660,8 @@ node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
 node tests/test_ephemeral_and_env.mjs
 node tests/test_quiet_overlays.mjs
+node tests/test_build_info.mjs
+node tests/test_clipboard_and_files.mjs
 node tests/test_viewer_tools.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs

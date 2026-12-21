@@ -174,7 +174,18 @@ try {
   assert.ok(ghYml.includes("CLOUDDIVE_BUILT_AT="));
   assert.ok(ghYml.includes("/opt/clouddive/runtime/build-info.json"));
 
-  console.log("PASS test_build_info.mjs (CLI/runtime VERSION parity, build-info.json injection, /health+/status+/viewer/state metadata, Dockerfile & CI audit)");
+  // 6. docker-compose.yml quickstart invariants
+  const composeYml = readFileSync(join(ROOT, "docker-compose.yml"), "utf8");
+  assert.ok(composeYml.includes("ghcr.io/yuwengueen/clouddive:latest"));
+  assert.ok(composeYml.includes("docker.cnb.cool/yuwen-gueen/clouddive:latest"));
+  assert.ok(composeYml.includes("127.0.0.1:${CLOUDDIVE_PORT:-18866}:18866"));
+  assert.ok(composeYml.includes('shm_size: "1gb"'));
+  assert.ok(composeYml.includes("CLOUDDIVE_EPHEMERAL"));
+  assert.ok(composeYml.includes("CLOUDDIVE_API_TOKEN"));
+  assert.ok(composeYml.includes("clouddive-workspace:/workspace"));
+  assert.ok(composeYml.includes("healthcheck:"));
+
+  console.log("PASS test_build_info.mjs (CLI/runtime VERSION parity, build-info.json injection, /health+/status+/viewer/state metadata, Dockerfile & CI + docker-compose audit)");
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
 }

@@ -1,0 +1,61 @@
+# CloudDive — Local Docker / Self-Hosted 10-Second Experience
+#
+# Quick start (using GHCR default image):
+#   CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)" docker compose up -d
+#   # Or put CLOUDDIVE_API_TOKEN=... in a local .env file, then run:
+#   docker compose up -d
+#
+# China mirror (CNB Docker Registry):
+#   CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest \
+#     CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)" docker compose up -d
+#
+# Mint a 30-minute signed Viewer URL (open in desktop or mobile browser):
+#   curl -fsS -X POST http://127.0.0.1:18866/viewer-ticket \
+#     -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}"
+
+services:
+  clouddive:
+    # Default public image (GHCR).
+    # China mirror (CNB): docker.cnb.cool/yuwen-gueen/clouddive:latest
+    image: ${CLOUDDIVE_IMAGE:-ghcr.io/yuwengueen/clouddive:latest}
+    # Uncomment to build locally from source instead of pulling:
+    # build:
+    #   context: .
+    #   dockerfile: docker/Dockerfile
+    init: true
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "127.0.0.1:${CLOUDDIVE_PORT:-18866}:18866"
+    environment:
+      CLOUDDIVE_EPHEMERAL: "${CLOUDDIVE_EPHEMERAL:-1}"
+      CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:?Set CLOUDDIVE_API_TOKEN (min 16 chars) in .env or shell environment}"
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
+      CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-1280x800}"
+      CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-UTC}"
+      CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-zh_CN.UTF-8}"
+      CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
+      CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
+    volumes:
+      - clouddive-workspace:/workspace
+    command:
+      - /bin/bash
+      - -lc
+      - |
+        set -euo pipefail
+        /usr/local/bin/clouddive-boot
+        srv_pid="$$(cat /tmp/clouddive/server.pid)"
+        trap 'kill -TERM "$$srv_pid" 2>/dev/null || true; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$$srv_pid" 2>/dev/null || break; sleep 0.2; done; exit 0' TERM INT
+        tail -n +1 -f /tmp/clouddive/server.log &
+        tail_pid=$$!
+        while kill -0 "$$srv_pid" 2>/dev/null; do sleep 1; done
+        kill "$$tail_pid" 2>/dev/null || true
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' -fsS http://127.0.0.1:18866/health | grep -q '\"ready\":true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
+
+volumes:
+  clouddive-workspace:

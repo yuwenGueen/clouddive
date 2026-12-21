@@ -189,7 +189,7 @@ clouddive --project <服务名> profile init <bot名> --create-repo
   - 在私有密钥仓或 GitHub Codespaces Secrets 配置任意 1 个或多个 Key 后，电脑（Orca 标签页/独立窗）与 **iPhone Safari** 打开云桌面链接即可直接点 **🎙️ 语音** 开麦对话、看屏操作并随时下拉切换厂商；未配置 Key 时按钮自动隐藏、零打扰；
   - 也完整保留可选本机模式 **`clouddive live`**，方便只愿把 API Key 留在本机 `127.0.0.1` 的用户。
 - **Skydive 桌面动态标注浮层与 3 层静默控制**：通过实时 SSE 通道在视频画面上精准叠加 SVG/HTML 标注——高亮框（`box`）、箭头指引（`arrow`）、顶部步骤说明卡（`callout`）、AI 虚拟光标与点击波纹（`cursor`）；执行 `desktop` 或导航/交互类 `browser` 操作（含 `--ref` / 选择器定位，支持可选 `--intent`，纯只读观测默认静默）时自动广播脱敏提示条、轻量目标高亮与 AI 光标波纹。支持 3 层按需静默：容器环境变量 `CLOUDDIVE_AUTO_OVERLAY=0`、单次调用 `--quiet`（API `quiet`/`no_overlay`、MCP `quiet: true`）与 Viewer 端 `?overlay=0` / `localStorage` 开关（始终保留 `handoff` 人工接管警告条）。
-- **Viewer 可折叠轻量 Web 工具抽屉（默认收起）**：点击顶部 HUD 的 **工具** 按钮即可在右侧滑出半透明毛玻璃抽屉，内置 **文件**（严格限制在 `/workspace` 根目录内防穿越/防符号链接逃逸、一键下载与拖拽/选择上传，默认限 100 MiB）、**终端**（复用 `shell-runner.mjs` 与 `env-policy.mjs` 脱敏环境的受限 `/viewer/exec`）与 **设置 / 状态**（实时切换本浏览器/服务端自动标注开关，只读查看持久/临时模式、分辨率、Dock 状态、时区、语言、脱敏代理与服务健康状态）。全部 `/viewer/*` 接口均受 `viewerAuthorized` 保护且绝不暴露 `CLOUDDIVE_API_TOKEN`。
+- **Viewer 可折叠轻量 Web 工具抽屉（默认收起）**：点击顶部 HUD 的 **工具** 按钮即可在右侧滑出半透明毛玻璃抽屉，内置 **文件**（严格限制在 `/workspace` 根目录内防穿越/防符号链接逃逸、一键下载、拖拽/选择上传默认限 100 MiB、新建文件夹、安全重命名、弹窗二次确认删除及安全只读文本/光栅图片预览，SVG/HTML 一律按纯文本返回源码防 XSS）、**剪贴板**（云端 ↔ 本机双向 UTF-8 剪贴板同步 `GET/POST /viewer/clipboard` 及 Bearer `/clipboard`，支持写入并触发 `Ctrl+V` 与接管模式 `Ctrl/Cmd+C` 一键拉取提示）、**终端**（复用 `shell-runner.mjs` 与 `env-policy.mjs` 脱敏环境的受限 `/viewer/exec`）与 **设置 / 状态**（实时切换本浏览器/服务端自动标注开关，只读查看镜像版本/短 SHA/构建时间、持久/临时模式、分辨率、Dock 状态、时区、语言、脱敏代理与服务健康状态）。全部 `/viewer/*` 接口均受 `viewerAuthorized` 保护且绝不暴露 `CLOUDDIVE_API_TOKEN`。
 - **原生临时 / 嵌入式镜像模式（`CLOUDDIVE_EPHEMERAL=1`）与桌面环境参数化**：外部 CNB / Docker 仓库可直接 1 行嵌入启动官方镜像（`CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN=... clouddive-boot`），无需手写假存档脚本、无需 `CLOUDDIVE_ARCHIVE_KEY` 或平台 Token，自动跳过远端恢复与上传同时保留网关鉴权；同时原生支持 `CLOUDDIVE_HIDE_DOCK=1`（无损隐藏底部 Dock）、`TZ`/`CLOUDDIVE_TZ`（IANA 时区）、`CLOUDDIVE_LANG`（桌面与 Chrome 语言）及 `CLOUDDIVE_PROXY`（Chrome 与会话代理，日志与状态返回强制脱敏）。
 - **零摩擦接管 + 一键 `clouddive handoff` 极速登录交接**：
   - 需要你扫码登录、输密码或过验证码时，Agent 只需**一次调用** `clouddive handoff`（或 MCP `clouddive_handoff`），自动完成开机、打开目标网页、弹出指引提示、打开或复用画面、移交控制权并进入等待；
@@ -397,6 +397,34 @@ clouddive down
 
 ---
 
+### 方案 C：本地 Docker / 自建服务器（10 秒一键体验）
+
+想在本机或自建服务器零配置快速体验完整 CloudDive 桌面与实时流？直接使用仓库根目录内置的 [`docker-compose.yml`](docker-compose.yml)（默认拉取 `ghcr.io/yuwengueen/clouddive:latest`、仅绑定 `127.0.0.1:18866`、`shm_size: 1gb`、本地持久化命名卷挂 `/workspace`、内置 `healthcheck` 与 `CLOUDDIVE_EPHEMERAL=1`）：
+
+```bash
+# 1. 使用 Docker Compose 一键启动（传入至少 16 位强随机 Token，或写入同目录 .env）
+export CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)"
+docker compose up -d
+# 国内推荐改用 CNB 公开镜像源：
+# CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest docker compose up -d
+
+# 或使用 `docker run` 一行体验：
+docker run -d --name clouddive --init --shm-size=1g \
+  -p 127.0.0.1:18866:18866 \
+  -v clouddive-workspace:/workspace \
+  -e CLOUDDIVE_EPHEMERAL=1 \
+  -e CLOUDDIVE_IDLE_TIMEOUT_MS=0 \
+  -e CLOUDDIVE_API_TOKEN="$CLOUDDIVE_API_TOKEN" \
+  ghcr.io/yuwengueen/clouddive:latest \
+  /bin/bash -lc '/usr/local/bin/clouddive-boot && tail -f /tmp/clouddive/server.log'
+
+# 2. 获取 30 分钟签权 Viewer 链接（在浏览器打开返回的 viewerUrl 即可操作）
+curl -fsS -X POST http://127.0.0.1:18866/viewer-ticket \
+  -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}"
+```
+
+---
+
 ## 实时语音 + 视觉副驾驶（4+1 路纯 WebSocket，支持手机直开）
 
 CloudDive 内置共享多厂商实时语音+视觉引擎，支持两种使用模式，按你的隐私与设备习惯任选（也可同时使用）：
@@ -507,7 +535,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 - **第 1 层（容器 / 服务端）**：启动时设置 `CLOUDDIVE_AUTO_OVERLAY=0`，或在运行中调用 `POST /viewer/preferences`（`{"autoOverlay": false}`）动态切换；显式 `POST /overlay` 与 `handoff` 警告条始终保留。
 - **第 2 层（单次调用）**：CLI 支持 `clouddive browser ... --quiet` 与 `clouddive desktop ... --quiet`；MCP `clouddive_browser` / `clouddive_desktop` 支持可选布尔字段 `quiet: true`；HTTP `POST /browser` 与 `POST /desktop` 支持 `quiet: true`（及兼容别名 `no_overlay: true`）。
 - **第 3 层（Viewer 浏览器侧）**：支持 URL 参数 `?overlay=0`（经过票据重定向自动保留）与 `localStorage` 记忆，或在抽屉「设置 / 状态」Tab 一键切换；关闭时隐藏普通自动标注/光标，始终保护 `handoff` 人工接管警告条不被误伤。
-- **轻量 Web 工具抽屉**：默认完全收起，不影响极简桌面流与手机横屏体验；点击 HUD **工具** 按钮从右侧滑出毛玻璃面板（完整阻断键鼠/滚轮穿透到 X11，按 `Esc` 收起并恢复焦点），包含 **文件**（`GET /viewer/files`、`POST /viewer/files/upload`、`GET /viewer/files/download`）、**终端**（`POST /viewer/exec`，复用 `env-policy.mjs` 脱敏环境与有界超时/输出）与 **设置 / 状态** 三个 Tab。
+- **轻量 Web 工具抽屉**：默认完全收起，不影响极简桌面流与手机横屏体验；点击 HUD **工具** 按钮从右侧滑出毛玻璃面板（前端已零构建拆分为 `viewer-drawer.mjs` 与 `viewer-overlay.mjs`，完整阻断键鼠/滚轮穿透到 X11，按 `Esc` 收起并恢复焦点），包含 **文件**（`GET /viewer/files`、`POST /viewer/files/upload`、`GET /viewer/files/download`、`POST /viewer/files/mkdir`、`POST /viewer/files/rename`、`DELETE /viewer/files`、`GET /viewer/files/preview`）、**剪贴板**（`GET/POST /viewer/clipboard` 及 Bearer `/clipboard`，支持 `xsel` 兜底、写入并粘贴 `Ctrl+V` 与接管模式 `Ctrl/Cmd+C` 一键拉取提示）、**终端**（`POST /viewer/exec`，复用 `env-policy.mjs` 脱敏环境与有界超时/输出）与 **设置**（标注开关、镜像版本/短 SHA/构建时间与运行健康状态）四个 Tab。运行 `clouddive status` 时也会自动检测远端 `/health` 版本信息，镜像版本缺失或落后于本地 CLI 时给出清晰非阻塞升级提醒。
 
 ---
 
@@ -630,6 +658,8 @@ node tests/test_server_idle.mjs
 node tests/test_skydive.mjs
 node tests/test_ephemeral_and_env.mjs
 node tests/test_quiet_overlays.mjs
+node tests/test_build_info.mjs
+node tests/test_clipboard_and_files.mjs
 node tests/test_viewer_tools.mjs
 node tests/test_live_copilot.mjs
 node tests/test_live_reliability.mjs

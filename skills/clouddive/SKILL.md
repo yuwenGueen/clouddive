@@ -165,9 +165,10 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      ```
      - 放入 `/workspace/.clouddive/local/bin/` 的自定义脚本/二进制自动在 `PATH` 中并随加密存档持久化。
      - `/workspace/.clouddive/config/` 下的桌面应用配置自动软链至 `~/.config/` 并持久化。
-   - **Viewer 可折叠轻量工具抽屉与容器参数化**：
-     - Viewer 顶部 HUD 提供默认收起的「工具」按钮，展开后在右侧半透明抽屉内提供 **文件**（`/workspace` 防穿越列表、一键下载与拖拽/选择上传）、**终端**（经 `env-policy.mjs` 脱敏的受限 `/viewer/exec`）与 **设置 / 状态**（切换本浏览器 `?overlay=0` 与服务端 `autoOverlay`、查看持久/临时模式、分辨率、Dock、时区、语言、脱敏代理与服务健康）。
-     - 支持外部 CNB / Docker 仓库原生临时嵌入模式：`CLOUDDIVE_EPHEMERAL=1` + `CLOUDDIVE_API_TOKEN` 直接运行 `clouddive-boot`（跳过存档密钥/平台 Token 校验与远端恢复/上传，`POST /save` 与 `endstage-save.sh` 安全返回 `skipped: true, reason: "ephemeral"`）；同时支持容器环境变量 `CLOUDDIVE_AUTO_OVERLAY=0|1`、`CLOUDDIVE_HIDE_DOCK=0|1`、`TZ`/`CLOUDDIVE_TZ`、`CLOUDDIVE_LANG` 与 `CLOUDDIVE_PROXY`（日志及 `/status`、`/viewer/state` 强制脱敏）。
+   - **Viewer 可折叠轻量工具抽屉、双向剪贴板同步与容器参数化**：
+     - Viewer 顶部 HUD 提供默认收起的「工具」按钮（前端已零构建模块化为 `viewer-drawer.mjs` 与 `viewer-overlay.mjs`），展开后在右侧半透明抽屉内提供 **文件**（`/workspace` 防穿越/防符号链接逃逸列表、一键下载、拖拽/选择上传、新建文件夹 `mkdir`、安全重命名 `rename`、弹窗二次确认删除 `DELETE /viewer/files` 且保护根目录与 `.clouddive`、以及安全只读 `preview` 文本/光栅图片预览且 SVG/HTML 按纯文本返回防 XSS）、**剪贴板**（云端 ↔ 本机双向 UTF-8 同步 `GET/POST /viewer/clipboard` 及 Bearer 自动化接口 `GET/POST /clipboard`，支持可选写入并粘贴 `Ctrl+V` 与接管模式 `Ctrl/Cmd+C` 一键拉取提示）、**终端**（经 `env-policy.mjs` 脱敏的受限 `/viewer/exec`）与 **设置**（切换本浏览器 `?overlay=0` 与服务端 `autoOverlay`、查看镜像版本/短 SHA/构建时间、持久/临时模式、分辨率、Dock、时区、语言、脱敏代理与服务健康）。
+     - `clouddive status`（含 `--json`）会自动检测远端 `/health` 的 `version`/`imageSha`，当旧镜像缺失版本字段或落后于本地 CLI `VERSION` 时输出清晰非阻塞 `versionDrift` / `upgradeHint` 升级提醒。
+     - 支持外部 CNB / Docker 仓库原生临时嵌入模式与根目录 `docker-compose.yml` 10 秒本地体验（`CLOUDDIVE_EPHEMERAL=1` + `CLOUDDIVE_API_TOKEN`，默认 `127.0.0.1:18866`、`shm_size: 1gb`、本地持久化命名卷挂 `/workspace`、内置 `healthcheck`，默认 `ghcr.io/yuwengueen/clouddive:latest` 且注释提供 CNB 国内镜像 `docker.cnb.cool/yuwen-gueen/clouddive:latest`）；同时支持容器环境变量 `CLOUDDIVE_AUTO_OVERLAY=0|1`、`CLOUDDIVE_HIDE_DOCK=0|1`、`TZ`/`CLOUDDIVE_TZ`、`CLOUDDIVE_LANG` 与 `CLOUDDIVE_PROXY`（日志及 `/status`、`/viewer/state` 强制脱敏）。
    - **命令执行与文件收发**：
      ```bash
      clouddive exec "ls -la /workspace"
