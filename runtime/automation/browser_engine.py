@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import time
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
@@ -570,6 +571,38 @@ def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
     return "\n".join(lines)
 
 
+PAGE_CRASHED_ERROR_RE = re.compile(r"page\s+crashed|target\s+crashed|\bcrashed\b", re.I)
+
+
+def _is_page_crashed_error(err: Any) -> bool:
+    """Return True when an exception indicates a crashed browser tab/renderer."""
+    msg = str(err or "")
+    return bool(msg and PAGE_CRASHED_ERROR_RE.search(msg))
+
+
+def _is_page_target_closed_error(err: Any) -> bool:
+    """Return True when a page-level navigation failed because the target tab closed."""
+    low = str(err or "").lower()
+    return (
+        "target closed" in low
+        or "target page, context or browser has been closed" in low
+        or "page has been closed" in low
+    )
+
+
+def _sanitize_crash_log(text: Any) -> str:
+    raw = str(text or "").replace("\r", " ").replace("\n", " ")
+    raw = re.sub(r"(?:https?|wss?)://[^\s'\"<>]+", "[URL]", raw, flags=re.I)
+    raw = re.sub(r"\bBearer\s+\S+|\bsk-[\w-]+", "[REDACTED]", raw, flags=re.I)
+    raw = re.sub(
+        r"((?:token|authorization|api[_-]?key|secret|password|cookie)[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,}]+)",
+        r"\1[REDACTED]",
+        raw,
+        flags=re.I,
+    )
+    return raw[:240]
+
+
 class BrowserEngine:
     """Async Playwright/CDP engine with in-memory reference table and resilient reconnect."""
 
@@ -594,6 +627,8 @@ class BrowserEngine:
         self._browser = None
         self._context = None
         self._active_page = None
+        self._crashed_pages: set[Any] = set()
+        self._crash_listener_pages: set[Any] = set()
         self._lock = asyncio.Lock()
 
     def set_resolution(self, width: int, height: int) -> None:
@@ -837,6 +872,8 @@ class BrowserEngine:
     async def _reset_connection(self) -> None:
         self._active_page = None
         self._context = None
+        self._crashed_pages.clear()
+        self._crash_listener_pages.clear()
         if self._browser is not None:
             try:
                 await self._browser.close()
@@ -849,6 +886,78 @@ class BrowserEngine:
             except Exception:
                 pass
             self._playwright = None
+
+    def _log_crash_event(self, context: str, err: Any = None) -> None:
+        detail = _sanitize_crash_log(err) if err is not None else "page_crash_event"
+        try:
+            print(f"[clouddive-browser] crashed tab handled ({context}): {detail}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
+    def _mark_page_crashed(self, pg: Any, *, reason: str = "") -> None:
+        if pg is None:
+            return
+        self._crashed_pages.add(pg)
+        if self._active_page is pg:
+            self._active_page = None
+        if reason:
+            self._log_crash_event(reason)
+
+    def _attach_page_listeners(self, pg: Any) -> None:
+        if pg is None or pg in self._crash_listener_pages:
+            return
+        on_fn = getattr(pg, "on", None)
+        if not callable(on_fn):
+            return
+        self._crash_listener_pages.add(pg)
+
+        def _on_crash(*_args, **_kwargs):
+            self._mark_page_crashed(pg, reason="page_crash_event")
+
+        try:
+            on_fn("crash", _on_crash)
+        except Exception:
+            self._crash_listener_pages.discard(pg)
+
+    async def _close_crashed_page(self, pg: Any) -> None:
+        if pg is None:
+            return
+        self._mark_page_crashed(pg)
+        close_fn = getattr(pg, "close", None)
+        if callable(close_fn):
+            try:
+                await asyncio.wait_for(close_fn(), timeout=2.0)
+            except Exception:
+                pass
+
+    async def _create_fresh_page(self) -> Any:
+        pg = await self._context.new_page()
+        self._attach_page_listeners(pg)
+        self._active_page = pg
+        return pg
+
+    async def _goto_with_crash_recovery(
+        self,
+        page: Any,
+        url: str,
+        *,
+        wait_until: str = "domcontentloaded",
+        timeout_ms: int = 30_000,
+        action: str = "open",
+    ) -> tuple[Any, bool]:
+        try:
+            await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            return page, False
+        except Exception as err:
+            if not (_is_page_crashed_error(err) or _is_page_target_closed_error(err)):
+                raise
+            self._log_crash_event(f"{action}:goto_retry", err)
+            await self._close_crashed_page(page)
+            if not self.connected or self._context is None:
+                await self._ensure_connected()
+            fresh_page = await self._create_fresh_page()
+            await fresh_page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            return fresh_page, True
 
     async def _ensure_connected(self):
         if self.connected and self._context is not None:
@@ -864,6 +973,14 @@ class BrowserEngine:
             raise
         contexts = self._browser.contexts
         self._context = contexts[0] if contexts else await self._browser.new_context(viewport={"width": self.width, "height": self.height})
+        ctx_on = getattr(self._context, "on", None)
+        if callable(ctx_on):
+            try:
+                ctx_on("page", lambda pg: self._attach_page_listeners(pg))
+            except Exception:
+                pass
+        for pg in getattr(self._context, "pages", []) or []:
+            self._attach_page_listeners(pg)
 
     def _valid_pages(self) -> list[Any]:
         if self._context is None:
@@ -872,7 +989,11 @@ class BrowserEngine:
         for pg in self._context.pages:
             try:
                 if pg.is_closed():
+                    self._crash_listener_pages.discard(pg)
                     continue
+                if pg in self._crashed_pages:
+                    continue
+                self._attach_page_listeners(pg)
                 if str(pg.url or "").startswith("devtools://"):
                     continue
                 pages.append(pg)
@@ -967,9 +1088,7 @@ class BrowserEngine:
         await self._ensure_connected()
         pages = self._valid_pages()
         if not pages:
-            pg = await self._context.new_page()
-            self._active_page = pg
-            return pg
+            return await self._create_fresh_page()
 
         current = self._active_page if self._active_page in pages else None
         if observe_current and len(pages) > 1:
@@ -1232,9 +1351,15 @@ class BrowserEngine:
                     "result": {"ok": False, "handoff": True, "error": str(hi)},
                 }
             except Exception as err:
-                # If CDP transport broke mid-call, reset so next call reconnects cleanly.
                 msg = str(err)
-                if "Target closed" in msg or "Connection closed" in msg or "Browser has been closed" in msg:
+                if _is_page_crashed_error(err):
+                    bad_page = self._active_page
+                    self._log_crash_event(f"dispatch:{action}", err)
+                    if bad_page is not None:
+                        await self._close_crashed_page(bad_page)
+                    self._active_page = None
+                elif "Target closed" in msg or "Connection closed" in msg or "Browser has been closed" in msg:
+                    # If CDP transport broke mid-call, reset so next call reconnects cleanly.
                     await self._reset_connection()
                 return {
                     "exitCode": 1,
@@ -1255,27 +1380,42 @@ class BrowserEngine:
         if action == "open":
             url = _normalize_url(args.get("url") or args.get("target") or "")
             if args.get("new_tab"):
-                page = await self._context.new_page()
-                self._active_page = page
+                page = await self._create_fresh_page()
             wait_until = str(args.get("wait_until") or "domcontentloaded")
             timeout_ms = int(args.get("timeout_ms") or 30_000)
-            await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            page, recovered = await self._goto_with_crash_recovery(
+                page,
+                url,
+                wait_until=wait_until,
+                timeout_ms=timeout_ms,
+                action="open",
+            )
             try:
                 await page.bring_to_front()
             except Exception:
                 pass
             out = {"ok": True, "action": "open", **(await self._page_meta(page))}
+            if recovered:
+                out["recoveredFromCrash"] = True
 
         elif action == "new_tab":
-            page = await self._context.new_page()
-            self._active_page = page
+            page = await self._create_fresh_page()
+            recovered = False
             if args.get("url"):
-                await page.goto(_normalize_url(args["url"]), wait_until="domcontentloaded", timeout=30_000)
+                page, recovered = await self._goto_with_crash_recovery(
+                    page,
+                    _normalize_url(args["url"]),
+                    wait_until="domcontentloaded",
+                    timeout_ms=30_000,
+                    action="new_tab",
+                )
             try:
                 await page.bring_to_front()
             except Exception:
                 pass
             out = {"ok": True, "action": "new_tab", **(await self._page_meta(page))}
+            if recovered:
+                out["recoveredFromCrash"] = True
 
         elif action == "snapshot":
             max_items = int(args.get("max_elements") or 220)
@@ -1520,8 +1660,7 @@ class BrowserEngine:
             else:
                 target = page
             if len(pages) == 1:
-                replacement = await self._context.new_page()
-                self._active_page = replacement
+                await self._create_fresh_page()
             await target.close()
             remaining = self._valid_pages()
             if self._active_page not in remaining and remaining:
