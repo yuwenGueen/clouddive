@@ -22,6 +22,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createAutomationClient } from "./automation-client.mjs";
+import { resolveBuildInfo } from "./build-info.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
   mergeNoProxy,
@@ -56,6 +57,7 @@ import { X11_INPUT_ACTIONS, createX11InputBridge } from "./x11-input.mjs";
 
 const execFileAsync = promisify(execFile);
 const RUNTIME_DIR = dirname(fileURLToPath(import.meta.url));
+const BUILD_INFO = resolveBuildInfo({ runtimeDir: RUNTIME_DIR, env: process.env });
 const STATE_SCRIPT = process.env.CLOUDDIVE_STATE_SCRIPT || join(RUNTIME_DIR, "state.py");
 const PACKAGES_SCRIPT = process.env.CLOUDDIVE_PACKAGES_SCRIPT || join(RUNTIME_DIR, "packages.py");
 const SESSION_SCRIPT = process.env.CLOUDDIVE_SESSION_SCRIPT || join(RUNTIME_DIR, "desktop-session.sh");
@@ -1474,6 +1476,9 @@ async function handle(req, res) {
     const viewer = displaySocketExists() || novnc;
     return json(res, 200, {
       ok: true,
+      version: BUILD_INFO.version,
+      imageSha: BUILD_INFO.imageSha,
+      builtAt: BUILD_INFO.builtAt,
       ready: existsSync(READY_FILE),
       ephemeral: EPHEMERAL,
       restoreFailed: existsSync(RESTORE_FAILED_FILE),
@@ -1588,6 +1593,9 @@ async function handle(req, res) {
     const viewer = displaySocketExists() || novnc;
     return json(res, 200, {
       ok: true,
+      version: BUILD_INFO.version,
+      imageSha: BUILD_INFO.imageSha,
+      builtAt: BUILD_INFO.builtAt,
       ...controlHub.getFullSnapshot(),
       overlays: currentOverlays(),
       stream: streamHub.stats(),
@@ -1777,6 +1785,9 @@ async function handle(req, res) {
     const lc = controlHub.getLifecycle();
     return json(res, 200, {
       ok: true,
+      version: BUILD_INFO.version,
+      imageSha: BUILD_INFO.imageSha,
+      builtAt: BUILD_INFO.builtAt,
       backend,
       ready: existsSync(READY_FILE),
       restoreFailed: existsSync(RESTORE_FAILED_FILE),
@@ -2152,7 +2163,8 @@ server.headersTimeout = 60_000;
 server.listen(PORT, HOST, () => {
   console.log(
     `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
-      `(resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
+      `(version=${BUILD_INFO.version}, imageSha=${BUILD_INFO.imageSha}, ` +
+      `resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
       `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.timezone || "default"}, ` +
       `lang=${desktopEnv.desktopLang || "default"}, proxy=${desktopEnv.proxyRedacted || "none"}, ` +
       `idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,

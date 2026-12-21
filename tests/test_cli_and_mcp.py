@@ -5176,6 +5176,117 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertEqual(dt_calls[0], {"action": "click", "x": 10, "y": 20, "quiet": True})
         self.assertEqual(dt_calls[1], {"action": "click", "x": 30, "y": 40, "quiet": True})
 
+    def test_status_version_drift_detection_and_cli_output(self):
+        # 1. Pure version drift evaluator checks
+        d_missing = self.cli.evaluate_version_drift(None, None, local_version="1.0.0", backend="cnb")
+        self.assertTrue(d_missing["versionDrift"])
+        self.assertEqual(d_missing["status"], "missing")
+        self.assertIn("clouddive down && clouddive up", d_missing["upgradeHint"])
+
+        d_old = self.cli.evaluate_version_drift("0.9.5", "abcdef1234567890", local_version="1.0.0", backend="github")
+        self.assertTrue(d_old["versionDrift"])
+        self.assertEqual(d_old["status"], "outdated")
+        self.assertIn("0.9.5", d_old["upgradeHint"])
+        self.assertIn("abcdef12", d_old["upgradeHint"])
+        self.assertIn("--backend github", d_old["upgradeHint"])
+
+        d_same = self.cli.evaluate_version_drift("1.0.0", "abcdef1234567890", local_version="1.0.0", backend="cnb")
+        self.assertFalse(d_same["versionDrift"])
+        self.assertEqual(d_same["status"], "ok")
+        self.assertIsNone(d_same["upgradeHint"])
+
+        d_ahead = self.cli.evaluate_version_drift("1.2.0", "abcdef12", local_version="1.0.0", backend="cnb")
+        self.assertFalse(d_ahead["versionDrift"])
+        self.assertEqual(d_ahead["status"], "ahead")
+        self.assertIsNone(d_ahead["upgradeHint"])
+
+        # 2. End-to-end op_status & cmd_status (text + --json) against mock /health
+        health_payload = {"ok": True, "ready": True, "chrome": True, "viewer": True}
+
+        class VersionMockHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send(self, code, data):
+                raw = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p == "/health":
+                    self._send(200, health_payload)
+                    return
+                if p == "/status":
+                    self._send(200, {"ok": True, "ready": True, "chrome": True, "viewer": True, "idleMs": 100, "idleTimeoutMs": 0})
+                    return
+                self._send(404, {"error": "not found"})
+
+        srv, base_url = self._start_mock_gateway(VersionMockHandler)
+        try:
+            home = Path(self.tmp.name) / "clouddive-home-ver-drift"
+            home.mkdir(parents=True, exist_ok=True)
+            env = self._isolated_home_env(home)
+            cfg = self.cli.load_config(env=env)
+            cfg["CLOUDDIVE_REPO"] = "demo/private-desk"
+            cfg["CLOUDDIVE_API_TOKEN"] = "token-ver-drift-0123456789"
+            cfg["CNB_TOKEN"] = "cnb-ver-drift-token"
+            ws_item = {"sn": "sn-ver-1", "branch": "main"}
+
+            with mock.patch.object(self.cli.CnbBackend, "list_running", return_value=[ws_item]), mock.patch.object(
+                self.cli, "workspace_base_url", return_value=base_url
+            ):
+                # (a) Missing version field -> non-blocking upgradeHint in both JSON & plain text
+                st_missing = self.cli.op_status(cfg)
+                self.assertEqual(st_missing["cliVersion"], self.cli.VERSION)
+                self.assertTrue(st_missing["versionDrift"])
+                self.assertTrue(st_missing["workspaces"][0]["versionDrift"])
+                self.assertEqual(st_missing["workspaces"][0]["versionDriftReason"], "missing")
+                self.assertIn("older than local CLI", st_missing["upgradeHint"])
+
+                parser = self.cli.build_parser()
+                buf_txt = io.StringIO()
+                with mock.patch("sys.stdout", buf_txt):
+                    self.cli.cmd_status(cfg, parser.parse_args(["status"]))
+                txt_out = buf_txt.getvalue()
+                self.assertIn("version=legacy", txt_out)
+                self.assertIn("Upgrade hint:", txt_out)
+
+                # (b) Older remote version -> drift detected
+                health_payload.update({"version": "0.8.0", "imageSha": "deadbeef12345678", "builtAt": "2026-12-01T00:00:00Z"})
+                st_old = self.cli.op_status(cfg)
+                self.assertTrue(st_old["versionDrift"])
+                self.assertEqual(st_old["workspaces"][0]["remoteVersion"], "0.8.0")
+                self.assertEqual(st_old["workspaces"][0]["remoteImageSha"], "deadbeef12345678")
+                self.assertEqual(st_old["workspaces"][0]["versionDriftReason"], "outdated")
+
+                buf_json = io.StringIO()
+                with mock.patch("sys.stdout", buf_json):
+                    self.cli.cmd_status(cfg, parser.parse_args(["status", "--json"]))
+                parsed_json = json.loads(buf_json.getvalue())
+                self.assertTrue(parsed_json["versionDrift"])
+                self.assertIn("0.8.0", parsed_json["upgradeHint"])
+
+                # (c) Matching version -> zero drift, no upgrade hint
+                health_payload.update({"version": self.cli.VERSION, "imageSha": "1122334455667788"})
+                st_ok = self.cli.op_status(cfg)
+                self.assertFalse(st_ok["versionDrift"])
+                self.assertNotIn("upgradeHint", st_ok)
+                self.assertFalse(st_ok["workspaces"][0]["versionDrift"])
+
+                buf_ok = io.StringIO()
+                with mock.patch("sys.stdout", buf_ok):
+                    self.cli.cmd_status(cfg, parser.parse_args(["status"]))
+                ok_out = buf_ok.getvalue()
+                self.assertIn(f"version={self.cli.VERSION}@11223344", ok_out)
+                self.assertNotIn("Upgrade hint:", ok_out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

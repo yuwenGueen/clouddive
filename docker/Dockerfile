@@ -118,6 +118,10 @@ RUN printf '%s\n' \
     && printf '[Desktop Entry]\nType=Application\nName=Text Editor\nExec=mousepad\nIcon=accessories-text-editor\nTerminal=false\nCategories=Utility;TextEditor;\n' > /usr/local/share/applications/clouddive-editor.desktop
 
 # Bake CloudDive clean-room runtime and desktop defaults into /opt/clouddive
+ARG CLOUDDIVE_VERSION=
+ARG CLOUDDIVE_IMAGE_SHA=dev
+ARG CLOUDDIVE_BUILT_AT=
+
 WORKDIR /workspace
 COPY docker/desktop-defaults/ /opt/clouddive/desktop-defaults/
 COPY runtime/ /opt/clouddive/runtime/
@@ -126,6 +130,10 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
              /workspace/downloads /workspace/.clouddive/chrome \
              /workspace/.clouddive/local/bin /workspace/.clouddive/config \
     && chmod 700 /tmp/clouddive-run \
+    && CLOUDDIVE_VERSION="${CLOUDDIVE_VERSION}" \
+       CLOUDDIVE_IMAGE_SHA="${CLOUDDIVE_IMAGE_SHA}" \
+       CLOUDDIVE_BUILT_AT="${CLOUDDIVE_BUILT_AT}" \
+       node /opt/clouddive/runtime/build-info.mjs --write /opt/clouddive/runtime/build-info.json \
     && cp -f /opt/clouddive/runtime/viewer.html /opt/clouddive/runtime/viewer/index.html \
     && cp -f /opt/clouddive/runtime/viewer-math.mjs /opt/clouddive/runtime/viewer/viewer-math.mjs \
     && ln -sfn /usr/share/novnc/core /opt/clouddive/runtime/viewer/core \
@@ -134,6 +142,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/desktop-session.sh \
                 /opt/clouddive/runtime/endstage-save.sh \
                 /opt/clouddive/runtime/server.mjs \
+                /opt/clouddive/runtime/build-info.mjs \
                 /opt/clouddive/runtime/control-hub.mjs \
                 /opt/clouddive/runtime/x11-input.mjs \
                 /opt/clouddive/runtime/shell-runner.mjs \
@@ -162,7 +171,9 @@ RUN node -v | grep -q '^v22\.' \
     && test ! -e /opt/clouddive/runtime/computer.py \
     && test ! -e /opt/clouddive/runtime/remote.py \
     && test ! -e /opt/clouddive/runtime/runtime.py \
+    && test -f /opt/clouddive/runtime/build-info.json \
     && node --check /opt/clouddive/runtime/server.mjs \
+    && node --check /opt/clouddive/runtime/build-info.mjs \
     && node --check /opt/clouddive/runtime/control-hub.mjs \
     && node --check /opt/clouddive/runtime/x11-input.mjs \
     && node --check /opt/clouddive/runtime/shell-runner.mjs \

@@ -267,6 +267,7 @@ try {
   for (const f of [
     "boot.sh",
     "server.mjs",
+    "build-info.mjs",
     "control-hub.mjs",
     "x11-input.mjs",
     "shell-runner.mjs",

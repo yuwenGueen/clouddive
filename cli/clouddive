@@ -1991,6 +1991,105 @@ def github_codespace_base_url(cfg, cs):
     return template.format(name=name, port=cfg["CLOUDDIVE_PORT"]).rstrip("/")
 
 
+def _parse_semver_tuple(raw):
+    if not isinstance(raw, str):
+        return None
+    m = re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$", raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def format_short_sha(sha):
+    clean = str(sha or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{12,64}", clean):
+        return clean[:8]
+    return clean
+
+
+def evaluate_version_drift(remote_version, remote_sha=None, *, local_version=VERSION, backend="cnb"):
+    restart_cmd = (
+        "clouddive down --backend github && clouddive up --backend github"
+        if backend == "github"
+        else "clouddive down && clouddive up"
+    )
+    rv = remote_version.strip() if isinstance(remote_version, str) else ""
+    rsha = remote_sha.strip() if isinstance(remote_sha, str) else ""
+    if not rv:
+        return {
+            "status": "missing",
+            "versionDrift": True,
+            "localVersion": local_version,
+            "remoteVersion": None,
+            "remoteImageSha": rsha or None,
+            "upgradeHint": (
+                f"Remote image has no version metadata (older than local CLI v{local_version}). "
+                f"Pull/rebuild the latest image and restart with `{restart_cmd}`."
+            ),
+        }
+    rt = _parse_semver_tuple(rv)
+    lt = _parse_semver_tuple(local_version)
+    if rt is not None and lt is not None:
+        if rt < lt:
+            sha_note = f" ({format_short_sha(rsha)})" if rsha else ""
+            return {
+                "status": "outdated",
+                "versionDrift": True,
+                "localVersion": local_version,
+                "remoteVersion": rv,
+                "remoteImageSha": rsha or None,
+                "upgradeHint": (
+                    f"Remote image v{rv}{sha_note} is older than local CLI v{local_version}. "
+                    f"Pull/rebuild the latest image and restart with `{restart_cmd}`."
+                ),
+            }
+        status = "ahead" if rt > lt else "ok"
+        return {
+            "status": status,
+            "versionDrift": False,
+            "localVersion": local_version,
+            "remoteVersion": rv,
+            "remoteImageSha": rsha or None,
+            "upgradeHint": None,
+        }
+    return {
+        "status": "ok" if rv == local_version else "unknown",
+        "versionDrift": False,
+        "localVersion": local_version,
+        "remoteVersion": rv,
+        "remoteImageSha": rsha or None,
+        "upgradeHint": None,
+    }
+
+
+def _attach_gateway_version_info(base_url, entry, *, backend="cnb"):
+    health_data = None
+    if base_url:
+        try:
+            hst, hdata = http_json("GET", f"{base_url}/health", timeout=5)
+            if hst == 200 and isinstance(hdata, dict):
+                health_data = hdata
+        except Exception:
+            health_data = None
+    gs = entry.get("gatewayStatus")
+    status_data = gs if isinstance(gs, dict) and gs.get("ok") is True else None
+    if health_data is None and status_data is None:
+        return
+    remote_ver = (health_data or {}).get("version") or (status_data or {}).get("version")
+    remote_sha = (health_data or {}).get("imageSha") or (status_data or {}).get("imageSha")
+    remote_built = (health_data or {}).get("builtAt") or (status_data or {}).get("builtAt")
+    drift = evaluate_version_drift(remote_ver, remote_sha, local_version=VERSION, backend=backend)
+    entry["remoteVersion"] = drift["remoteVersion"]
+    if remote_sha:
+        entry["remoteImageSha"] = str(remote_sha).strip()
+    if remote_built:
+        entry["remoteBuiltAt"] = str(remote_built).strip()
+    entry["versionDrift"] = drift["versionDrift"]
+    if drift["versionDrift"]:
+        entry["versionDriftReason"] = drift["status"]
+        entry["upgradeHint"] = drift["upgradeHint"]
+
+
 def _health_services_ready(hdata):
     """Return True when /health reports chrome, viewer, and runtime (when included) are ready."""
     if not isinstance(hdata, dict):
@@ -2242,6 +2341,7 @@ class CnbBackend:
                     entry["gatewayStatus"] = sdata if st == 200 else {"http": st}
                 except Exception as e:
                     entry["gatewayStatus"] = {"error": str(e)}
+                _attach_gateway_version_info(base_url, entry, backend="cnb")
             result["workspaces"].append(entry)
         return result
 
@@ -2718,6 +2818,7 @@ class GitHubBackend:
                     entry["gatewayStatus"] = sdata if st == 200 else {"http": st}
                 except Exception as e:
                     entry["gatewayStatus"] = {"error": str(e)}
+                _attach_gateway_version_info(base_url, entry, backend="github")
             result["workspaces"].append(entry)
         return result
 
@@ -7575,6 +7676,11 @@ def op_status(cfg):
     res = get_backend(cfg).status()
     if isinstance(res, dict):
         res.update(_profile_summary_fields(cfg))
+        res["cliVersion"] = VERSION
+        drifted = [w for w in (res.get("workspaces") or []) if isinstance(w, dict) and w.get("versionDrift")]
+        res["versionDrift"] = bool(drifted)
+        if drifted and drifted[0].get("upgradeHint"):
+            res["upgradeHint"] = drifted[0]["upgradeHint"]
         try:
             eff_spec = resolve_effective_spec(cfg)
             res["cpus"] = eff_spec["effectiveCpus"]
@@ -9160,12 +9266,21 @@ def cmd_status(cfg, args):
             gs = e.get("gatewayStatus", {})
             res_txt = f" res={gs['resolution']}" if gs.get("resolution") else ""
             cpu_txt = f" cpus={gs['cpus']}" if gs.get("cpus") is not None else ""
+            ver_val = e.get("remoteVersion") or gs.get("version")
+            sha_val = format_short_sha(e.get("remoteImageSha") or gs.get("imageSha") or "")
+            ver_txt = ""
+            if ver_val:
+                ver_txt = f" version={ver_val}{'@' + sha_val if sha_val else ''}"
+            elif e.get("versionDrift"):
+                ver_txt = " version=legacy"
             print(
                 f"  - sn={e['sn']} host={e['baseUrl']} ready={gs.get('ready')} "
-                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{res_txt}{cpu_txt} "
+                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{res_txt}{cpu_txt}{ver_txt} "
                 f"idleMs={gs.get('idleMs')} idleTimeoutMs={gs.get('idleTimeoutMs')} "
                 f"restoreFailed={gs.get('restoreFailed')}"
             )
+            if e.get("versionDrift") and e.get("upgradeHint"):
+                print(f"    ! Upgrade hint: {e['upgradeHint']}")
 
 
 def cmd_exec(cfg, args):

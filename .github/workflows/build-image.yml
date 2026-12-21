@@ -35,9 +35,11 @@ jobs:
           REPO_NAME_LOWER="${GITHUB_REPOSITORY#*/}"
           REPO_NAME_LOWER="${REPO_NAME_LOWER,,}"
           SHORT_SHA="${GITHUB_SHA::8}"
+          BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           IMAGE_BASE="ghcr.io/${OWNER_LOWER}/${REPO_NAME_LOWER}"
           echo "image_latest=${IMAGE_BASE}:latest" >> "$GITHUB_OUTPUT"
           echo "image_sha=${IMAGE_BASE}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "built_at=${BUILT_AT}" >> "$GITHUB_OUTPUT"
           echo "source_url=https://github.com/${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
 
       - name: Build image (linux/amd64)
@@ -48,6 +50,9 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
+          build-args: |
+            CLOUDDIVE_IMAGE_SHA=${{ github.sha }}
+            CLOUDDIVE_BUILT_AT=${{ steps.meta.outputs.built_at }}
           tags: |
             ${{ steps.meta.outputs.image_latest }}
             ${{ steps.meta.outputs.image_sha }}
@@ -78,9 +83,10 @@ jobs:
             test ! -e /opt/clouddive/runtime/runtime.py
 
             # Verify runtime modules & viewer assets
-            for f in boot.sh desktop-session.sh endstage-save.sh server.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
+            for f in boot.sh desktop-session.sh endstage-save.sh server.mjs build-info.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
               test -x "/opt/clouddive/runtime/$f"
             done
+            test -f /opt/clouddive/runtime/build-info.json
             test -x /usr/local/bin/clouddive-boot
             test -x /usr/local/bin/clouddive-chrome
             test -f /opt/clouddive/runtime/viewer-tools.mjs

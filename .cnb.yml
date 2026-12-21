@@ -9,8 +9,12 @@ main:
             set -euo pipefail
             IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
             IMAGE_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_COMMIT_SHORT}"
+            BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            IMAGE_COMMIT="${CNB_COMMIT:-${CNB_COMMIT_SHORT:-dev}}"
             docker build \
               --platform linux/amd64 \
+              --build-arg "CLOUDDIVE_IMAGE_SHA=${IMAGE_COMMIT}" \
+              --build-arg "CLOUDDIVE_BUILT_AT=${BUILT_AT}" \
               -f docker/Dockerfile \
               -t "$IMAGE_LATEST" \
               -t "$IMAGE_SHA" \
@@ -34,9 +38,10 @@ main:
               test ! -e /opt/clouddive/runtime/runtime.py
 
               # Verify clean-room runtime modules
-              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
+              for f in boot.sh desktop-session.sh endstage-save.sh server.mjs build-info.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
                 test -x "/opt/clouddive/runtime/$f"
               done
+              test -f /opt/clouddive/runtime/build-info.json
               test -x /usr/local/bin/clouddive-boot
               test -x /usr/local/bin/clouddive-chrome
               test -f /opt/clouddive/runtime/viewer-tools.mjs
