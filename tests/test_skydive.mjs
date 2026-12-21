@@ -1398,8 +1398,9 @@ try {
   assert.equal(rBogus.headers.get("location"), "/viewer/index.html");
   assert.ok(viewerHtml.includes("avc1.640028") && viewerHtml.includes("probeH264Support"), "viewer.html must probe High profile support before configuring VideoDecoder");
   assert.ok(viewerHtml.includes("createStillLockState") && viewerHtml.includes("shouldDrawVideoFrame"), "viewer.html must use stillLock to protect crisp still frames while continuing H.264 decode");
-  assert.ok(viewerHtml.includes("function applyDesktopResolution(") && viewerHtml.includes('id="resBadge"'), "viewer.html must expose dynamic applyDesktopResolution and read-only #resBadge");
-  assert.ok(!/<button[^>]*id="resBadge"/.test(viewerHtml), "#resBadge must be read-only span, not a fake switch button");
+  assert.ok(viewerHtml.includes("function applyDesktopResolution(") && viewerHtml.includes('id="resBadge"'), "viewer.html must expose dynamic applyDesktopResolution and #resBadge");
+  assert.ok(viewerHtml.includes('id="drawerResPresets"') && viewerHtml.includes('id="drawerResFitBtn"'), "viewer.html must expose drawer live resolution controls");
+  assert.ok(viewerHtml.includes('es.addEventListener("resolution"'), "viewer.html must listen to SSE resolution events");
 
   // (i) Dynamic resolution parser, H.264 level/codec math, viewport inverse-mapping, and high-res gateway clamp
   {

@@ -186,7 +186,9 @@
     padding: 2px 8px; border-radius: 999px; background: rgba(255,255,255,0.06);
     white-space: nowrap;
   }
-  #resBadge { color: #cbd5e1; cursor: default; }
+  #resBadge { color: #cbd5e1; cursor: default; border: none; font-size: 12px; font-weight: 500; }
+  #resBadge.switchable { cursor: pointer; background: rgba(255,255,255,0.1); }
+  #resBadge.switchable:hover { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
   #hud button {
     border: none; border-radius: 999px; padding: 5px 10px; cursor: pointer;
     font-size: 12px; font-weight: 500; background: #2563eb; color: #fff;
@@ -582,6 +584,11 @@
     background: rgba(30, 41, 59, 0.8); color: #cbd5e1; font-size: 11.5px; cursor: pointer;
   }
   .drawer-chip:hover { border-color: rgba(56, 189, 248, 0.55); color: #7dd3fc; }
+  .drawer-chip.active {
+    background: rgba(56, 189, 248, 0.22); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.65); font-weight: 600;
+  }
+  .drawer-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+  #drawerResStatus { font-size: 11.5px; color: #94a3b8; }
   #drawerTermForm { display: flex; gap: 6px; }
   #drawerCmdInput {
     flex: 1; min-width: 0; border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 9px;
@@ -810,6 +817,21 @@
   <section id="drawerPaneSettings" class="drawer-pane" role="tabpanel" data-pane="settings">
     <div id="drawerSettingsScroll">
       <div class="drawer-card">
+        <div class="drawer-card-title">
+          <span>桌面分辨率</span>
+          <button id="drawerResFitBtn" type="button" class="drawer-btn mini primary">适配窗口</button>
+        </div>
+        <div id="drawerResPresets" class="drawer-chips">
+          <button type="button" class="drawer-chip" data-res="1280x800">1280×800</button>
+          <button type="button" class="drawer-chip" data-res="1440x900">1440×900</button>
+          <button type="button" class="drawer-chip" data-res="1600x900">1600×900</button>
+          <button type="button" class="drawer-chip" data-res="1920x1080">1920×1080</button>
+          <button type="button" class="drawer-chip" data-res="1920x1200">1920×1200</button>
+          <button type="button" class="drawer-chip" data-res="2560x1440">2560×1440</button>
+        </div>
+        <div id="drawerResStatus" class="drawer-hint">正在检测显示后端…</div>
+      </div>
+      <div class="drawer-card">
         <div class="drawer-card-title"><span>Skydive 标注显隐</span></div>
         <label class="drawer-toggle-row">
           <span>
@@ -863,7 +885,7 @@
   <div id="hudExtras">
     <span id="statusText">Connecting...</span>
     <span id="metrics">Stream...</span>
-    <span id="resBadge" title="桌面分辨率在启动期生效；修改请运行 clouddive up --resolution auto|1920x1200（运行中需先 down 再 up）">1280×800</span>
+    <button id="resBadge" type="button" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1280×800</button>
     <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
     <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
     <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
@@ -882,6 +904,7 @@ import { createToolDrawerController } from "./viewer-drawer.mjs";
 import {
   DEFAULT_DESK_W,
   DEFAULT_DESK_H,
+  computeFitResolution,
   computeTopCalloutTop,
   computeViewportLayout,
   createStillLockState,
@@ -902,6 +925,7 @@ function loadRfbCtor() {
 let DESK_W = DEFAULT_DESK_W;
 let DESK_H = DEFAULT_DESK_H;
 let resolutionSwitchable = false;
+let displayBackend = "xvfb";
 const params = new URLSearchParams(location.search);
 const hashParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
 const embedTicket = hashParams.get("ticket") || params.get("ticket") || "";
@@ -1549,17 +1573,44 @@ function applyDesktopResolution(nextW, nextH) {
   document.documentElement.style.setProperty("--cd-desk-w", `${DESK_W}px`);
   document.documentElement.style.setProperty("--cd-desk-h", `${DESK_H}px`);
   if (videoCanvas.width !== DESK_W || videoCanvas.height !== DESK_H) {
+    let snapshot = null;
+    if (rendered && videoCanvas.width > 0 && videoCanvas.height > 0) {
+      try {
+        snapshot = document.createElement("canvas");
+        snapshot.width = videoCanvas.width;
+        snapshot.height = videoCanvas.height;
+        snapshot.getContext("2d")?.drawImage(videoCanvas, 0, 0);
+      } catch {
+        snapshot = null;
+      }
+    }
     videoCanvas.width = DESK_W;
     videoCanvas.height = DESK_H;
+    if (snapshot && videoCtx) {
+      try {
+        videoCtx.drawImage(snapshot, 0, 0, DESK_W, DESK_H);
+      } catch {}
+    }
   }
   overlaySvg?.setAttribute("viewBox", `0 0 ${DESK_W} ${DESK_H}`);
   if (resBadgeEl) {
     resBadgeEl.textContent = `${DESK_W}×${DESK_H}`;
+    resBadgeEl.classList.toggle("switchable", Boolean(resolutionSwitchable));
+    resBadgeEl.title = resolutionSwitchable
+      ? `当前分辨率 ${DESK_W}×${DESK_H}（Xtigervnc 支持无重启热切，点击展开设置）`
+      : `当前分辨率 ${DESK_W}×${DESK_H}（Xvfb 启动期生效；点击展开设置查看）`;
   }
   if (changed) {
     applyViewportTransform();
     updateHud();
-    report("resolution_changed", { width: DESK_W, height: DESK_H, resolutionSwitchable });
+    toolDrawerCtrl?.applyResolutionMeta?.({
+      width: DESK_W,
+      height: DESK_H,
+      resolution: `${DESK_W}x${DESK_H}`,
+      resolutionSwitchable,
+      displayBackend,
+    });
+    report("resolution_changed", { width: DESK_W, height: DESK_H, resolutionSwitchable, displayBackend });
   }
   return changed;
 }
@@ -1649,6 +1700,10 @@ function updateHud() {
 
   kbBtn.className = mobileBarOpen ? "feature-on" : "secondary";
   toolsBtn.className = toolDrawerOpen ? "feature-on" : "secondary";
+  if (resBadgeEl) {
+    resBadgeEl.disabled = controlsDisabled;
+    resBadgeEl.classList.toggle("switchable", Boolean(resolutionSwitchable));
+  }
 
   if (lifecyclePhase === "shutting_down") {
     dot.className = "offline";
@@ -2046,6 +2101,7 @@ async function startStream(mode = requestedMode) {
           const prevAvc = lastHelloAvcCodec;
           if (typeof msg.resolutionSwitchable === "boolean") {
             resolutionSwitchable = msg.resolutionSwitchable;
+            toolDrawerCtrl?.applyResolutionMeta?.({ resolutionSwitchable });
           }
           const dimsChanged =
             msg.width !== undefined && msg.height !== undefined
@@ -2207,6 +2263,21 @@ function connectEvents() {
       if (typeof d.autoOverlay === "boolean") {
         toolDrawerCtrl?.setServerAutoOverlay(d.autoOverlay);
       }
+    } catch {}
+  });
+  es.addEventListener("resolution", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (typeof d.resolutionSwitchable === "boolean") {
+        resolutionSwitchable = d.resolutionSwitchable;
+      }
+      if (typeof d.displayBackend === "string" && d.displayBackend) {
+        displayBackend = d.displayBackend;
+      }
+      if (d.width && d.height) {
+        applyDesktopResolution(d.width, d.height);
+      }
+      toolDrawerCtrl?.applyResolutionMeta?.(d);
     } catch {}
   });
 }
@@ -3284,6 +3355,24 @@ toolDrawerCtrl = createToolDrawerController({
   probeGatewayState,
   getLifecyclePhase: () => lifecyclePhase,
   getDesktopSize: () => ({ width: DESK_W, height: DESK_H }),
+  getViewportFitResolution: () => {
+    const { vw, vh } = getViewportSize();
+    const safe = readSafeAreaInsets();
+    const availW = Math.max(1, vw - safe.left - safe.right);
+    const availH = Math.max(1, vh - safe.top - safe.bottom);
+    return computeFitResolution(availW, availH, { rotated: landscapeFill });
+  },
+  onResolutionApplied: (meta) => {
+    if (typeof meta?.resolutionSwitchable === "boolean") {
+      resolutionSwitchable = meta.resolutionSwitchable;
+    }
+    if (typeof meta?.displayBackend === "string" && meta.displayBackend) {
+      displayBackend = meta.displayBackend;
+    }
+    if (meta?.width && meta?.height) {
+      applyDesktopResolution(meta.width, meta.height);
+    }
+  },
   isOverlayVisible: () => overlayRenderer.isVisible(),
   setOverlayVisible: (visible, opts) => setViewerOverlayVisible(visible, opts),
   ensureUserControl: async () => {
@@ -3311,6 +3400,12 @@ toolsBtn.addEventListener("click", () => {
   toolDrawerCtrl.setOpen(!toolDrawerCtrl.isOpen());
 });
 
+resBadgeEl?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  toolDrawerCtrl.setOpen(true);
+  toolDrawerCtrl.setTab("settings");
+});
+
 // Initial bootstrap
 if (hudEl && typeof ResizeObserver === "function") {
   const hudResizeObserver = new ResizeObserver(() => positionTopCallouts());
@@ -3322,6 +3417,9 @@ void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {
     if (typeof probe.data.resolutionSwitchable === "boolean") {
       resolutionSwitchable = probe.data.resolutionSwitchable;
+    }
+    if (typeof probe.data.displayBackend === "string" && probe.data.displayBackend) {
+      displayBackend = probe.data.displayBackend;
     }
     if (probe.data.width && probe.data.height) {
       applyDesktopResolution(probe.data.width, probe.data.height);

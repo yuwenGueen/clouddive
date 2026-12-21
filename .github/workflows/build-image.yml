@@ -75,7 +75,7 @@ jobs:
             google-chrome-stable --version
             ffmpeg -hide_banner -encoders | grep libx264 >/dev/null
             ffmpeg -hide_banner -formats | grep x11grab >/dev/null
-            command -v Xvfb openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd
+            command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd
 
             # Ensure removed legacy files are absent
             test ! -e /opt/clouddive/runtime/computer.py

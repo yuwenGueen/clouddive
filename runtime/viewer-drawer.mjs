@@ -77,6 +77,8 @@ export function createToolDrawerController({
   probeGatewayState,
   getLifecyclePhase,
   getDesktopSize,
+  getViewportFitResolution,
+  onResolutionApplied,
   isOverlayVisible,
   setOverlayVisible,
   ensureUserControl,
@@ -140,6 +142,9 @@ export function createToolDrawerController({
   const drawerTermOut = document.getElementById("drawerTermOut");
 
   // Settings / Status tab elements
+  const drawerResPresets = document.getElementById("drawerResPresets");
+  const drawerResFitBtn = document.getElementById("drawerResFitBtn");
+  const drawerResStatus = document.getElementById("drawerResStatus");
   const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
   const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
   const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
@@ -148,6 +153,9 @@ export function createToolDrawerController({
   let toolDrawerOpen = false;
   let activeDrawerTab = "files";
   let serverAutoOverlay = true;
+  let resolutionSwitchable = false;
+  let displayBackend = "xvfb";
+  let resolutionSwitching = false;
   let lastGatewayState = null;
   let drawerWorkspaceRoot = "/workspace";
   let drawerCurrentDir = "";
@@ -164,9 +172,94 @@ export function createToolDrawerController({
   let previewImgZoomed = false;
   let clipHintTimer = null;
 
+  function syncResolutionUi() {
+    const desk = getDesktopSize?.() || { width: 1280, height: 800 };
+    const curSpec = `${desk.width}x${desk.height}`;
+    const disabled = !resolutionSwitchable || resolutionSwitching || getLifecyclePhase?.() !== "running";
+    if (drawerResPresets) {
+      for (const btn of drawerResPresets.querySelectorAll("button[data-res]")) {
+        const spec = btn.dataset.res || "";
+        btn.classList.toggle("active", spec === curSpec);
+        btn.disabled = disabled;
+      }
+    }
+    if (drawerResFitBtn) {
+      drawerResFitBtn.disabled = disabled;
+      drawerResFitBtn.textContent = resolutionSwitching ? "切换中…" : "适配窗口";
+    }
+    if (drawerResStatus) {
+      if (resolutionSwitching) {
+        drawerResStatus.textContent = "正在无重启切换分辨率并重建视频流…";
+      } else if (resolutionSwitchable) {
+        drawerResStatus.textContent = `当前 ${desk.width}×${desk.height}（Xtigervnc 支持无重启热切，点击预设或「适配窗口」即时生效）`;
+      } else {
+        drawerResStatus.textContent = `当前 ${desk.width}×${desk.height}（Xvfb 启动期生效；如需热切请启用 Xtigervnc 或重启更改 CLOUDDIVE_RESOLUTION）`;
+      }
+    }
+  }
+
+  async function requestResolutionChange(specOrDims) {
+    if (!resolutionSwitchable || resolutionSwitching) return;
+    if (getLifecyclePhase?.() !== "running") return;
+    const payload =
+      typeof specOrDims === "string"
+        ? { resolution: specOrDims }
+        : { width: specOrDims?.width, height: specOrDims?.height };
+    resolutionSwitching = true;
+    syncResolutionUi();
+    try {
+      const res = await fetch(withTicket("./resolution"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        if (typeof data.resolutionSwitchable === "boolean") {
+          resolutionSwitchable = data.resolutionSwitchable;
+        }
+        if (typeof data.displayBackend === "string" && data.displayBackend) {
+          displayBackend = data.displayBackend;
+        }
+        showToast(`切换分辨率失败：${data.error || `HTTP ${res.status}`}`, 2600);
+        return;
+      }
+      if (typeof data.resolutionSwitchable === "boolean") {
+        resolutionSwitchable = data.resolutionSwitchable;
+      }
+      if (typeof data.displayBackend === "string" && data.displayBackend) {
+        displayBackend = data.displayBackend;
+      }
+      if (lastGatewayState && data.width && data.height) {
+        lastGatewayState = {
+          ...lastGatewayState,
+          width: data.width,
+          height: data.height,
+          resolution: data.resolution || `${data.width}x${data.height}`,
+          displayBackend,
+          resolutionSwitchable,
+        };
+      }
+      onResolutionApplied?.(data);
+      renderStateGrid(lastGatewayState);
+      showToast(
+        data.changed === false
+          ? `当前已是 ${data.width}×${data.height}`
+          : `分辨率已无重启切换为 ${data.width}×${data.height}`,
+        2000,
+      );
+    } catch (err) {
+      showToast(`切换分辨率失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+    } finally {
+      resolutionSwitching = false;
+      syncResolutionUi();
+    }
+  }
+
   function syncSettingsUi() {
     if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
     if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+    syncResolutionUi();
   }
 
   function renderStateGrid(state) {
@@ -198,6 +291,8 @@ export function createToolDrawerController({
     addRow("构建时间", s.builtAt || "开发构建");
     addRow("运行模式", s.ephemeral ? "临时模式 (Ephemeral)" : "持久化模式 (Persistent)");
     addRow("分辨率", `${s.width || desk.width}×${s.height || desk.height}`);
+    const be = s.displayBackend || displayBackend || "xvfb";
+    addRow("显示后端", be === "xtigervnc" ? "Xtigervnc（支持热切）" : "Xvfb（启动期生效）");
     addRow("Dock 任务栏", s.hideDock ? "自动隐藏 (autohide=1)" : "常驻显示 (autohide=0)");
     addRow("时区 (TZ)", s.timezone || "默认 (UTC)");
     addRow("语言 (LANG)", s.lang || "C.UTF-8");
@@ -234,12 +329,32 @@ export function createToolDrawerController({
     if (!data || typeof data !== "object") return;
     lastGatewayState = data;
     if (typeof data.autoOverlay === "boolean") serverAutoOverlay = data.autoOverlay;
+    if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
+    if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
     if (typeof data.workspaceDir === "string" && data.workspaceDir) {
       drawerWorkspaceRoot = data.workspaceDir;
       if (drawerJumpRoot) drawerJumpRoot.textContent = drawerWorkspaceRoot;
     }
     syncSettingsUi();
     renderStateGrid(data);
+  }
+
+  function applyResolutionMeta(meta) {
+    if (!meta || typeof meta !== "object") return;
+    if (typeof meta.resolutionSwitchable === "boolean") resolutionSwitchable = meta.resolutionSwitchable;
+    if (typeof meta.displayBackend === "string" && meta.displayBackend) displayBackend = meta.displayBackend;
+    if (lastGatewayState && meta.width && meta.height) {
+      lastGatewayState = {
+        ...lastGatewayState,
+        width: meta.width,
+        height: meta.height,
+        resolution: meta.resolution || `${meta.width}x${meta.height}`,
+        displayBackend,
+        resolutionSwitchable,
+      };
+      renderStateGrid(lastGatewayState);
+    }
+    syncResolutionUi();
   }
 
   // -------------------------------------------------------------------------
@@ -1032,6 +1147,18 @@ export function createToolDrawerController({
   });
 
   // Settings tab listeners
+  drawerResPresets?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-res]");
+    if (btn && btn.dataset.res) {
+      void requestResolutionChange(btn.dataset.res);
+    }
+  });
+  drawerResFitBtn?.addEventListener("click", () => {
+    const fit = getViewportFitResolution?.();
+    if (fit && fit.width && fit.height) {
+      void requestResolutionChange(fit);
+    }
+  });
   drawerOverlayLocalToggle?.addEventListener("change", () => {
     setOverlayVisible?.(drawerOverlayLocalToggle.checked, { persist: true });
   });
@@ -1080,6 +1207,7 @@ export function createToolDrawerController({
     showCopySyncHint,
     hideCopySyncHint,
     applyGatewayStateMeta,
+    applyResolutionMeta,
     setServerAutoOverlay: (val) => {
       serverAutoOverlay = Boolean(val);
       syncSettingsUi();

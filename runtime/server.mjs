@@ -37,6 +37,7 @@ import { isFavicon, serveFavicon } from "./favicon.mjs";
 import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
 import {
   PRESET_RESOLUTIONS,
+  applyXrandrResolution,
   computeLightFrameSize,
   detectCpuCount,
   isValidResolution,
@@ -90,6 +91,7 @@ const SAVED_CLEAN_FILE = join(STATE_DIR, "saved-clean");
 const LAST_RESTORE_FILE = join(STATE_DIR, "last-restore.json");
 const PACKAGES_STATUS_FILE = join(STATE_DIR, "packages-status.json");
 const RESOLUTION_FILE = join(RUN_DIR, "resolution");
+const DISPLAY_BACKEND_FILE = join(RUN_DIR, "display-backend");
 
 const MAX_OUTPUT = 16 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
@@ -125,12 +127,25 @@ const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDD
 const CLIPBOARD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_MAX_BYTES, DEFAULT_CLIPBOARD_MAX_BYTES));
 const CLIPBOARD_TIMEOUT_MS = Math.max(250, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_TIMEOUT_MS, DEFAULT_CLIPBOARD_TIMEOUT_MS));
 
-// Debian Bookworm Xvfb (xorg-server 21.1.7) locks RRScreenSetSizeRange max dimensions to the
-// startup `-screen 0 WxHx24` geometry and skips reallocating the root pixmap on resize, so
-// resolution changes apply at boot time (restart required). Kept behind this flag and shared
-// setters so a future RANDR-capable X server can enable live resizing without protocol breaks.
-const RESOLUTION_SWITCHABLE = false;
+// Live resolution switching is enabled dynamically when desktop-session.sh starts Xtigervnc
+// (recorded in `${RUN_DIR}/display-backend`), and gracefully falls back to 501 boot-time mode on Xvfb.
 const RUNTIME_CPU_COUNT = detectCpuCount();
+
+function resolveDisplayBackend() {
+  if (existsSync(DISPLAY_BACKEND_FILE)) {
+    try {
+      const raw = readFileSync(DISPLAY_BACKEND_FILE, "utf8").trim().toLowerCase();
+      if (raw === "xtigervnc" || raw === "xvfb") return raw;
+    } catch {}
+  }
+  const envBe = String(process.env.CLOUDDIVE_DISPLAY_BACKEND || "").trim().toLowerCase();
+  if (envBe === "xtigervnc" || envBe === "xvfb") return envBe;
+  return "xvfb";
+}
+
+function isResolutionSwitchable() {
+  return resolveDisplayBackend() === "xtigervnc";
+}
 
 function resolveInitialDesktopResolution() {
   let raw = String(process.env.CLOUDDIVE_RESOLUTION ?? "").trim();
@@ -154,13 +169,16 @@ const initialResolution = resolveInitialDesktopResolution();
 let desktopWidth = initialResolution.width;
 let desktopHeight = initialResolution.height;
 const resolutionSpec = initialResolution.spec;
+let resolutionSwitchChain = Promise.resolve();
 
 function desktopResolutionMeta() {
+  const displayBackend = resolveDisplayBackend();
   return {
     width: desktopWidth,
     height: desktopHeight,
     resolution: `${desktopWidth}x${desktopHeight}`,
-    resolutionSwitchable: RESOLUTION_SWITCHABLE,
+    displayBackend,
+    resolutionSwitchable: displayBackend === "xtigervnc",
     availableResolutions: [...PRESET_RESOLUTIONS],
   };
 }
@@ -177,6 +195,12 @@ function setDesktopResolution(nextWidth, nextHeight) {
   x11Bridge.setResolution(desktopWidth, desktopHeight);
   streamHub.setResolution(desktopWidth, desktopHeight);
   return true;
+}
+
+function runSerializedResolutionSwitch(fn) {
+  const next = resolutionSwitchChain.then(fn, fn);
+  resolutionSwitchChain = next.catch(() => {});
+  return next;
 }
 
 if (!API_TOKEN || API_TOKEN.length < 16) {
@@ -888,6 +912,7 @@ async function ensureDesktopServices() {
         CLOUDDIVE_CDP_PORT: String(CDP_PORT),
         CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
         CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
+        CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
         CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
         ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
         ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
@@ -1216,7 +1241,7 @@ const streamHub = createStreamHub({
   display: DISPLAY_ID,
   width: desktopWidth,
   height: desktopHeight,
-  resolutionSwitchable: RESOLUTION_SWITCHABLE,
+  resolutionSwitchable: () => isResolutionSwitchable(),
   availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
   ensureDisplayReady: async () => {
@@ -1556,6 +1581,119 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
   return json(res, 405, { error: "Method not allowed" });
 }
 
+async function handleResolutionSwitchRequest(req, res) {
+  const displayBackend = resolveDisplayBackend();
+  if (displayBackend !== "xtigervnc") {
+    return json(res, 501, {
+      ok: false,
+      error: "Live resolution switching is unavailable on Xvfb; resolution applies at boot time.",
+      restartRequired: true,
+      restartHint: "Run `clouddive up --resolution <auto|WxH>`, then restart with `clouddive down && clouddive up`.",
+      ...desktopResolutionMeta(),
+    });
+  }
+
+  let body;
+  try {
+    body = await readJson(req, 16 * 1024);
+  } catch (err) {
+    return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+
+  let targetW;
+  let targetH;
+  if (body?.resolution !== undefined && body?.resolution !== null && String(body.resolution).trim() !== "") {
+    const parsed = parseResolutionSpec(body.resolution, { cpuCount: RUNTIME_CPU_COUNT, strict: false });
+    if (parsed.source === "fallback") {
+      return json(res, 400, { ok: false, error: parsed.warning, ...desktopResolutionMeta() });
+    }
+    targetW = parsed.width;
+    targetH = parsed.height;
+  } else if (body?.width !== undefined && body?.height !== undefined) {
+    const w = Number(body.width);
+    const h = Number(body.height);
+    if (!isValidResolution(w, h)) {
+      return json(res, 400, {
+        ok: false,
+        error: `Invalid resolution '${body.width}x${body.height}'. Use even integers within 640..3840 x 480..2160.`,
+        ...desktopResolutionMeta(),
+      });
+    }
+    targetW = w;
+    targetH = h;
+  } else {
+    return json(res, 400, {
+      ok: false,
+      error: "Pass 'resolution' (e.g. '1920x1080') or even integer 'width' and 'height'.",
+      ...desktopResolutionMeta(),
+    });
+  }
+
+  try {
+    const outcome = await runSerializedResolutionSwitch(async () => {
+      const activeBackend = resolveDisplayBackend();
+      if (activeBackend !== "xtigervnc") {
+        return {
+          status: 501,
+          body: {
+            ok: false,
+            error: "Live resolution switching is unavailable on Xvfb; resolution applies at boot time.",
+            restartRequired: true,
+            restartHint: "Run `clouddive up --resolution <auto|WxH>`, then restart with `clouddive down && clouddive up`.",
+            ...desktopResolutionMeta(),
+          },
+        };
+      }
+      if (targetW === desktopWidth && targetH === desktopHeight) {
+        return { status: 200, body: { ok: true, changed: false, ...desktopResolutionMeta() } };
+      }
+
+      const xrandrRes = await applyXrandrResolution({
+        width: targetW,
+        height: targetH,
+        display: DISPLAY_ID,
+        env: childEnv,
+        prevWidth: desktopWidth,
+        prevHeight: desktopHeight,
+      });
+
+      const changed = setDesktopResolution(targetW, targetH);
+      let daemonSynced = false;
+      try {
+        const daemonRes = await automationClient.call(
+          "system.set_resolution",
+          { width: targetW, height: targetH },
+          { timeoutMs: 5000 },
+        );
+        daemonSynced = Boolean(daemonRes?.ok);
+      } catch {}
+
+      markDirty();
+      controlHub.touchActivity();
+      const meta = desktopResolutionMeta();
+      broadcastViewerEvent("resolution", meta);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          changed,
+          method: xrandrRes.method,
+          output: xrandrRes.output,
+          daemonSynced,
+          ...meta,
+        },
+      };
+    });
+    return json(res, outcome.status, outcome.body);
+  } catch (err) {
+    return json(res, 502, {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+      ...desktopResolutionMeta(),
+    });
+  }
+}
+
 async function handle(req, res) {
   const url = new URL(req.url ?? "/", "http://clouddive");
 
@@ -1643,26 +1781,10 @@ async function handle(req, res) {
     return json(res, 200, out);
   }
 
-  // Extensible resolution endpoint (returns 501 honestly while Xvfb is boot-time only)
+  // Live resolution switching (Xtigervnc + xrandr, graceful 501 fallback on Xvfb)
   if (req.method === "POST" && url.pathname === "/viewer/resolution") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
-    if (!RESOLUTION_SWITCHABLE) {
-      return json(res, 501, {
-        ok: false,
-        error: "Live resolution switching is unavailable on Xvfb; resolution applies at boot time.",
-        restartRequired: true,
-        restartHint: "Run `clouddive up --resolution <auto|WxH>`, then restart with `clouddive down && clouddive up`.",
-        ...desktopResolutionMeta(),
-      });
-    }
-    const body = await readJson(req);
-    const rawSpec = body?.resolution ?? (body?.width && body?.height ? `${body.width}x${body.height}` : "");
-    const parsed = parseResolutionSpec(rawSpec, { cpuCount: RUNTIME_CPU_COUNT, strict: false });
-    if (parsed.source === "fallback") {
-      return json(res, 400, { ok: false, error: parsed.warning });
-    }
-    const changed = setDesktopResolution(parsed.width, parsed.height);
-    return json(res, 200, { ok: true, changed, ...desktopResolutionMeta() });
+    return handleResolutionSwitchRequest(req, res);
   }
 
   if (req.method === "GET" && url.pathname === "/viewer/live/providers") {
@@ -1922,6 +2044,10 @@ async function handle(req, res) {
 
   if (url.pathname === "/clipboard") {
     return handleClipboardRequest(req, res, { isBearerRoute: true });
+  }
+
+  if (req.method === "POST" && url.pathname === "/resolution") {
+    return handleResolutionSwitchRequest(req, res);
   }
 
   if (url.pathname === "/live/debug") {

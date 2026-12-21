@@ -3,8 +3,12 @@
 // Zero external dependencies; usable both as an ESM library (server.mjs, stream.mjs)
 // and as a CLI helper invoked by boot.sh / desktop-session.sh (`--resolve [spec]`).
 
+import { execFile } from "node:child_process";
 import { availableParallelism, cpus as osCpus } from "node:os";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 export const DEFAULT_WIDTH = 1280;
 export const DEFAULT_HEIGHT = 800;
@@ -22,6 +26,16 @@ export const AUTO_HIGH_HEIGHT = 1200;
 export const PRESET_RESOLUTIONS = Object.freeze([
   "1280x800",
   "1440x900",
+  "1600x900",
+  "1920x1080",
+  "1920x1200",
+  "2560x1440",
+]);
+
+export const XTIGERVNC_RANDR_PRESETS = Object.freeze([
+  "1280x800",
+  "1440x900",
+  "1600x900",
   "1600x1000",
   "1920x1080",
   "1920x1200",
@@ -142,11 +156,275 @@ export function computeLightFrameSize(width = DEFAULT_WIDTH, height = DEFAULT_HE
   return { width: outW, height: outH };
 }
 
+/**
+ * Clamp arbitrary viewport dimensions to a legal even desktop resolution within
+ * [MIN_WIDTH..MAX_WIDTH] x [MIN_HEIGHT..MAX_HEIGHT].
+ */
+export function computeViewportFitResolution(viewportW, viewportH) {
+  const rawW = Number(viewportW);
+  const rawH = Number(viewportH);
+  const clampedW = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Number.isFinite(rawW) ? rawW : DEFAULT_WIDTH));
+  const clampedH = Math.max(MIN_HEIGHT, Math.min(MAX_HEIGHT, Number.isFinite(rawH) ? rawH : DEFAULT_HEIGHT));
+  const width = Math.max(MIN_WIDTH, Math.floor(clampedW / 2) * 2);
+  const height = Math.max(MIN_HEIGHT, Math.floor(clampedH / 2) * 2);
+  return { width, height, resolution: `${width}x${height}` };
+}
+
+/**
+ * Build deduplicated comma-separated `-RandR` resolution list for Xtigervnc,
+ * always including the active boot resolution first plus standard presets.
+ */
+export function buildRandrModeList(width = DEFAULT_WIDTH, height = DEFAULT_HEIGHT) {
+  const seen = new Set();
+  const list = [];
+  const add = (spec) => {
+    const s = String(spec || "").trim().toLowerCase();
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    list.push(s);
+  };
+  if (isValidResolution(width, height)) {
+    add(`${Math.round(Number(width))}x${Math.round(Number(height))}`);
+  }
+  for (const preset of XTIGERVNC_RANDR_PRESETS) add(preset);
+  return list.join(",");
+}
+
+/**
+ * Parse `xrandr --query` stdout to extract connected output name, current mode, and available modes.
+ */
+export function parseXrandrQuery(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  let currentWidth = null;
+  let currentHeight = null;
+  const outputs = [];
+  let activeOutput = null;
+
+  for (const line of lines) {
+    const scrMatch = /current\s+(\d+)\s*x\s*(\d+)/i.exec(line);
+    if (scrMatch && currentWidth === null) {
+      currentWidth = Number(scrMatch[1]);
+      currentHeight = Number(scrMatch[2]);
+    }
+    const outMatch = /^([A-Za-z0-9._-]+)\s+(connected|disconnected)\b(.*)$/.exec(line);
+    if (outMatch) {
+      const name = outMatch[1];
+      const connected = outMatch[2] === "connected";
+      const rest = outMatch[3] || "";
+      const isPrimary = /\bprimary\b/.test(rest);
+      activeOutput = { name, connected, isPrimary, currentMode: null, modes: [] };
+      outputs.push(activeOutput);
+      continue;
+    }
+    if (activeOutput && /^\s+\S+/.test(line)) {
+      const modeMatch = /^\s+([A-Za-z0-9._x-]+)\s+/.exec(line);
+      if (modeMatch) {
+        const modeName = modeMatch[1];
+        if (!activeOutput.modes.includes(modeName)) {
+          activeOutput.modes.push(modeName);
+        }
+        if (line.includes("*")) {
+          activeOutput.currentMode = modeName;
+        }
+      }
+    }
+  }
+
+  const chosen =
+    outputs.find((o) => o.connected && o.isPrimary) ||
+    outputs.find((o) => o.connected) ||
+    outputs[0] ||
+    null;
+
+  return {
+    output: chosen?.name || null,
+    currentMode: chosen?.currentMode || null,
+    modes: chosen ? [...chosen.modes] : [],
+    currentWidth,
+    currentHeight,
+    outputs,
+  };
+}
+
+/**
+ * Parse `cvt <W> <H> [refresh]` stdout into `{ modeName, args }`.
+ */
+export function parseCvtModeline(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  for (const line of lines) {
+    const m = /^\s*Modeline\s+"([^"]+)"\s+(.+)$/i.exec(line.trim());
+    if (!m) continue;
+    const modeName = m[1].trim();
+    const args = m[2].trim().split(/\s+/).filter(Boolean);
+    if (modeName && args.length >= 9) {
+      return { modeName, args };
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure-JS CVT reduced-blanking modeline generator used as a zero-dependency fallback
+ * when the `cvt` binary is unavailable.
+ */
+export function buildSyntheticCvtModeline(width, height, refresh = 60) {
+  const w = Math.round(Number(width));
+  const h = Math.round(Number(height));
+  const hz = Math.max(24, Math.min(120, Math.round(Number(refresh) || 60)));
+  const hSyncStart = w + 48;
+  const hSyncEnd = hSyncStart + 32;
+  const hTotal = w + 160;
+  const vSyncStart = h + 3;
+  const vSyncEnd = vSyncStart + 6;
+  const vTotal = h + 30;
+  const pclkMhz = ((hTotal * vTotal * hz) / 1_000_000).toFixed(2);
+  return {
+    modeName: `${w}x${h}_${hz}.00`,
+    args: [
+      pclkMhz,
+      String(w),
+      String(hSyncStart),
+      String(hSyncEnd),
+      String(hTotal),
+      String(h),
+      String(vSyncStart),
+      String(vSyncEnd),
+      String(vTotal),
+      "+hsync",
+      "-vsync",
+    ],
+  };
+}
+
+function findMatchingModeName(modes, width, height) {
+  const exact = `${width}x${height}`;
+  if (modes.includes(exact)) return exact;
+  const prefix = `${exact}_`;
+  const prefixed = modes.find((m) => m.startsWith(prefix));
+  return prefixed || null;
+}
+
+/**
+ * Apply a live desktop resolution change on an RANDR-capable X server (Xtigervnc) via `xrandr`.
+ * Uses preset modes directly when present, otherwise registers a CVT mode (`--newmode`/`--addmode`/`--mode`)
+ * with `--fb` fallback and automatic rollback to the prior mode on failure.
+ */
+export async function applyXrandrResolution({
+  width,
+  height,
+  display = process.env.DISPLAY || ":99",
+  env = process.env,
+  xrandrBin = process.env.CLOUDDIVE_XRANDR_BIN || "xrandr",
+  cvtBin = process.env.CLOUDDIVE_CVT_BIN || "cvt",
+  prevWidth = null,
+  prevHeight = null,
+  timeoutMs = 8000,
+  execRunner = null,
+} = {}) {
+  if (!isValidResolution(width, height)) {
+    throw new Error(`Invalid target resolution ${width}x${height}.`);
+  }
+  const w = Math.round(Number(width));
+  const h = Math.round(Number(height));
+  const runEnv = { ...env, DISPLAY: display };
+
+  const runBin = async (bin, args) => {
+    if (execRunner) {
+      return execRunner(bin, args, { env: runEnv, timeout: timeoutMs });
+    }
+    const { stdout, stderr } = await execFileAsync(bin, args, {
+      env: runEnv,
+      timeout: timeoutMs,
+      maxBuffer: 1024 * 1024,
+    });
+    return { stdout: String(stdout || ""), stderr: String(stderr || "") };
+  };
+
+  const queryRes = await runBin(xrandrBin, ["--query"]);
+  const info = parseXrandrQuery(queryRes?.stdout ?? queryRes);
+  if (!info.output) {
+    throw new Error("xrandr reported no active display output.");
+  }
+
+  const output = info.output;
+  const prevMode =
+    info.currentMode ||
+    (isValidResolution(prevWidth, prevHeight) ? findMatchingModeName(info.modes, prevWidth, prevHeight) : null);
+  const targetMode = findMatchingModeName(info.modes, w, h);
+
+  const rollback = async () => {
+    if (prevMode) {
+      await runBin(xrandrBin, ["--output", output, "--mode", prevMode]).catch(() => {});
+    } else if (isValidResolution(prevWidth, prevHeight)) {
+      await runBin(xrandrBin, ["--fb", `${Math.round(Number(prevWidth))}x${Math.round(Number(prevHeight))}`]).catch(() => {});
+    }
+  };
+
+  if (targetMode) {
+    try {
+      await runBin(xrandrBin, ["--output", output, "--mode", targetMode]);
+      return { ok: true, output, mode: targetMode, method: "preset", width: w, height: h };
+    } catch (err) {
+      await rollback();
+      throw new Error(`xrandr mode switch to ${targetMode} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Non-preset valid even resolution: try cvt + --newmode/--addmode/--mode, with --fb fallback.
+  let modeline = null;
+  try {
+    const cvtRes = await runBin(cvtBin, [String(w), String(h), "60"]);
+    modeline = parseCvtModeline(cvtRes?.stdout ?? cvtRes);
+  } catch {
+    modeline = null;
+  }
+  if (!modeline) {
+    modeline = buildSyntheticCvtModeline(w, h, 60);
+  }
+
+  const modeName = modeline.modeName;
+  let customErr = null;
+  let stateMutated = false;
+  try {
+    try {
+      await runBin(xrandrBin, ["--newmode", modeName, ...modeline.args]);
+    } catch (err) {
+      const msg = String(err?.stderr || err?.message || err);
+      if (!/already exists|BadName/i.test(msg)) throw err;
+    }
+    await runBin(xrandrBin, ["--addmode", output, modeName]);
+    stateMutated = true;
+    await runBin(xrandrBin, ["--output", output, "--mode", modeName]);
+    return { ok: true, output, mode: modeName, method: "cvt", width: w, height: h };
+  } catch (err) {
+    customErr = err;
+  }
+
+  try {
+    await runBin(xrandrBin, ["--fb", `${w}x${h}`]);
+    const verify = await runBin(xrandrBin, ["--query"]);
+    const after = parseXrandrQuery(verify?.stdout ?? verify);
+    if (after.currentWidth === w && after.currentHeight === h) {
+      return { ok: true, output, mode: `${w}x${h}`, method: "fb", width: w, height: h };
+    }
+    throw new Error(
+      `xrandr --fb ${w}x${h} left screen at ${after.currentWidth ?? "?"}x${after.currentHeight ?? "?"}`,
+    );
+  } catch (fbErr) {
+    if (stateMutated) {
+      await rollback();
+    }
+    const detail = customErr instanceof Error ? customErr.message : String(customErr || fbErr);
+    throw new Error(`xrandr custom resolution ${w}x${h} failed: ${detail}`);
+  }
+}
+
 function runCli(argv) {
   let raw = process.env.CLOUDDIVE_RESOLUTION ?? "";
   let cpuCount = null;
   let strict = false;
   let asJson = false;
+  let randrList = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -154,6 +432,8 @@ function runCli(argv) {
       if (i + 1 < argv.length && !argv[i + 1].startsWith("--")) {
         raw = argv[++i];
       }
+    } else if (arg === "--randr-list") {
+      randrList = true;
     } else if (arg === "--cpus" && i + 1 < argv.length) {
       const n = Number(argv[++i]);
       if (Number.isInteger(n) && n >= 1) cpuCount = n;
@@ -171,7 +451,9 @@ function runCli(argv) {
     if (resolved.warning) {
       console.error(`[clouddive] warning: ${resolved.warning}`);
     }
-    if (asJson) {
+    if (randrList) {
+      process.stdout.write(`${buildRandrModeList(resolved.width, resolved.height)}\n`);
+    } else if (asJson) {
       process.stdout.write(`${JSON.stringify(resolved)}\n`);
     } else {
       process.stdout.write(`${resolved.width} ${resolved.height}\n`);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CloudDive clean-room desktop session launcher (idempotent).
-# Starts Xvfb, D-Bus, Openbox, tint2, fcitx5, headed Chrome (CDP :9222),
+# Starts Xtigervnc (or Xvfb fallback), D-Bus, Openbox, tint2, fcitx5, headed Chrome (CDP :9222),
 # noVNC fallback bridge (:5900/:6080), and the UDS JSON-RPC 2.0 automation daemon.
 # Always strips all CNB, CloudDive, and LLM API secrets via env-policy.mjs before spawning.
 
@@ -33,8 +33,9 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; th
   fi
 fi
 
-# Resolve validated desktop environment params (dock hide, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
+# Resolve validated desktop environment params (dock hide, display backend, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
 DESK_HIDE_DOCK=0
+DESK_DISPLAY_BACKEND="auto"
 DESK_TZ=""
 DESK_LANG=""
 DESK_CHROME_LANG=""
@@ -44,6 +45,7 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
   while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
     case "$_k" in
       DESK_HIDE_DOCK) DESK_HIDE_DOCK="$_v" ;;
+      DESK_DISPLAY_BACKEND) DESK_DISPLAY_BACKEND="$_v" ;;
       DESK_TZ) DESK_TZ="$_v" ;;
       DESK_LANG) DESK_LANG="$_v" ;;
       DESK_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
@@ -52,6 +54,7 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
     esac
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
 fi
+ACTIVE_DISPLAY_BACKEND="xvfb"
 
 # Scrub every sensitive environment variable according to runtime/env-policy.mjs
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/env-policy.mjs" ]; then
@@ -145,21 +148,110 @@ finally:
 PY
 }
 
-ensure_xvfb() {
+build_randr_modes() {
+  if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; then
+    local out
+    out="$(CLOUDDIVE_RESOLUTION="${DESK_W}x${DESK_H}" node "${RUNTIME_DIR}/resolution.mjs" --randr-list 2>/dev/null || true)"
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out"
+      return
+    fi
+  fi
+  local base="${DESK_W}x${DESK_H}"
+  local list="$base"
+  local m
+  for m in 1280x800 1440x900 1600x900 1600x1000 1920x1080 1920x1200 2560x1440; do
+    case ",${list}," in
+      *",${m},"*) ;;
+      *) list="${list},${m}" ;;
+    esac
+  done
+  printf '%s\n' "$list"
+}
+
+start_xvfb_server() {
+  local disp_num="$1"
+  local xsock="$2"
+  pkill -f "Xvfb ${DISP}" >/dev/null 2>&1 || true
+  pkill -f "Xtigervnc ${DISP}" >/dev/null 2>&1 || true
+  rm -f "/tmp/.X${disp_num}-lock" "$xsock"
+  nohup setsid Xvfb "$DISP" -screen 0 "${DESK_W}x${DESK_H}x24" -ac +extension RANDR +render -noreset \
+    </dev/null >>"${RUN_DIR}/xvfb.log" 2>&1 &
+  for _ in $(seq 1 30); do
+    if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.2
+  done
+  ACTIVE_DISPLAY_BACKEND="xvfb"
+  printf '%s\n' "$ACTIVE_DISPLAY_BACKEND" > "${RUN_DIR}/display-backend"
+}
+
+ensure_x_server() {
   local disp_num="${DISP#:}"
   local xsock="/tmp/.X11-unix/X${disp_num}"
-  if [ ! -S "$xsock" ] || ! xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+  if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+    if [ -f "${RUN_DIR}/display-backend" ]; then
+      local saved_be
+      saved_be="$(tr -d '[:space:]' < "${RUN_DIR}/display-backend" 2>/dev/null || true)"
+      if [ "$saved_be" = "xtigervnc" ] || [ "$saved_be" = "xvfb" ]; then
+        ACTIVE_DISPLAY_BACKEND="$saved_be"
+        return
+      fi
+    fi
+    if pgrep -f "Xtigervnc ${DISP}" >/dev/null 2>&1; then
+      ACTIVE_DISPLAY_BACKEND="xtigervnc"
+    else
+      ACTIVE_DISPLAY_BACKEND="xvfb"
+    fi
+    printf '%s\n' "$ACTIVE_DISPLAY_BACKEND" > "${RUN_DIR}/display-backend"
+    return
+  fi
+
+  local want_backend="xvfb"
+  if [ "$DESK_DISPLAY_BACKEND" = "xvfb" ]; then
+    want_backend="xvfb"
+  elif command -v Xtigervnc >/dev/null 2>&1; then
+    want_backend="xtigervnc"
+  else
+    if [ "$DESK_DISPLAY_BACKEND" = "xtigervnc" ]; then
+      echo "[clouddive] warning: CLOUDDIVE_DISPLAY_BACKEND=xtigervnc requested but Xtigervnc not found; falling back to Xvfb." >&2
+    fi
+    want_backend="xvfb"
+  fi
+
+  if [ "$want_backend" = "xtigervnc" ]; then
+    pkill -f "Xtigervnc ${DISP}" >/dev/null 2>&1 || true
     pkill -f "Xvfb ${DISP}" >/dev/null 2>&1 || true
     rm -f "/tmp/.X${disp_num}-lock" "$xsock"
-    nohup setsid Xvfb "$DISP" -screen 0 "${DESK_W}x${DESK_H}x24" -ac +extension RANDR +render -noreset \
-      </dev/null >>"${RUN_DIR}/xvfb.log" 2>&1 &
+    local randr_modes
+    randr_modes="$(build_randr_modes)"
+    nohup setsid Xtigervnc "$DISP" \
+      -rfbport "$VNC_PORT" \
+      -localhost yes \
+      -SecurityTypes None \
+      -AlwaysShared \
+      -geometry "${DESK_W}x${DESK_H}" \
+      -depth 24 \
+      -RandR "$randr_modes" \
+      </dev/null >>"${RUN_DIR}/xtigervnc.log" 2>&1 &
+    local ok=0
     for _ in $(seq 1 30); do
       if [ -S "$xsock" ] && xdpyinfo -display "$DISP" >/dev/null 2>&1; then
+        ok=1
         break
       fi
       sleep 0.2
     done
+    if [ "$ok" = "1" ]; then
+      ACTIVE_DISPLAY_BACKEND="xtigervnc"
+      printf '%s\n' "$ACTIVE_DISPLAY_BACKEND" > "${RUN_DIR}/display-backend"
+      return
+    fi
+    echo "[clouddive] warning: Xtigervnc failed to start on ${DISP}; falling back to Xvfb + x11vnc." >&2
   fi
+
+  start_xvfb_server "$disp_num" "$xsock"
 }
 
 ensure_dbus() {
@@ -219,7 +311,7 @@ ensure_chrome() {
 }
 
 ensure_novnc_fallback() {
-  if ! tcp_ready "$VNC_PORT" && command -v x11vnc >/dev/null 2>&1; then
+  if [ "$ACTIVE_DISPLAY_BACKEND" != "xtigervnc" ] && ! tcp_ready "$VNC_PORT" && command -v x11vnc >/dev/null 2>&1; then
     nohup setsid x11vnc -display "$DISP" -rfbport "$VNC_PORT" -listen 127.0.0.1 \
       -localhost -nopw -forever -shared -noxdamage \
       </dev/null >>"${RUN_DIR}/x11vnc.log" 2>&1 &
@@ -270,13 +362,13 @@ ensure_automation_daemon() {
 
 case "$MODE" in
   ensure-chrome)
-    ensure_xvfb
+    ensure_x_server
     ensure_dbus
     ensure_chrome
     ensure_automation_daemon
     ;;
   start|*)
-    ensure_xvfb
+    ensure_x_server
     ensure_dbus
     ensure_desktop_shell
     ensure_chrome

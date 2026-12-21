@@ -38,9 +38,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
-# Lightweight full Linux desktop shell, Chinese IME (fcitx5), X11 automation, VNC/noVNC & H.264 stream tools
+# Lightweight full Linux desktop shell, Chinese IME (fcitx5), X11 automation, Xtigervnc/Xvfb, VNC/noVNC & H.264 stream tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      xvfb openbox tint2 xfce4-terminal pcmanfm mousepad \
+      tigervnc-standalone-server xvfb openbox tint2 xfce4-terminal pcmanfm mousepad \
       adwaita-icon-theme hicolor-icon-theme x11-xserver-utils \
       fcitx5 fcitx5-pinyin fcitx5-chinese-addons \
       fcitx5-frontend-gtk2 fcitx5-frontend-gtk3 fcitx5-frontend-qt5 fcitx5-modules \
@@ -214,6 +214,6 @@ RUN node -v | grep -q '^v22\.' \
     && test -f /opt/clouddive/desktop-defaults/tint2/tint2rc \
     && test -f /opt/clouddive/desktop-defaults/openbox/rc.xml \
     && test -f /opt/clouddive/desktop-defaults/openbox/menu.xml \
-    && command -v Xvfb openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd ffmpeg
+    && command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip zstd import sshd ffmpeg
 
 EXPOSE 18866

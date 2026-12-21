@@ -4,6 +4,25 @@
 
 export const DEFAULT_DESK_W = 1280;
 export const DEFAULT_DESK_H = 800;
+export const MIN_DESK_W = 640;
+export const MAX_DESK_W = 3840;
+export const MIN_DESK_H = 480;
+export const MAX_DESK_H = 2160;
+
+/**
+ * Compute a valid even desktop resolution matching the current browser viewport
+ * (swapping width/height when 90deg landscape fill is active), clamped to
+ * [640..3840] x [480..2160].
+ */
+export function computeFitResolution(vw, vh, { rotated = false } = {}) {
+  const rawW = rotated ? Number(vh) : Number(vw);
+  const rawH = rotated ? Number(vw) : Number(vh);
+  const clampedW = Math.max(MIN_DESK_W, Math.min(MAX_DESK_W, Number.isFinite(rawW) ? rawW : DEFAULT_DESK_W));
+  const clampedH = Math.max(MIN_DESK_H, Math.min(MAX_DESK_H, Number.isFinite(rawH) ? rawH : DEFAULT_DESK_H));
+  const width = Math.max(MIN_DESK_W, Math.floor(clampedW / 2) * 2);
+  const height = Math.max(MIN_DESK_H, Math.floor(clampedH / 2) * 2);
+  return { width, height, resolution: `${width}x${height}` };
+}
 
 /**
  * Compute exact screen layout, scale, clamped pan, and CSS transform for a desktop (deskW x deskH,

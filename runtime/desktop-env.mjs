@@ -86,6 +86,23 @@ export function parseHideDockFlag(raw) {
   return parseTruthyFlag(raw, false);
 }
 
+const VALID_DISPLAY_BACKENDS = new Set(["auto", "xtigervnc", "xvfb"]);
+
+export function parseDisplayBackend(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase();
+  if (!norm || norm === "auto") {
+    return { backend: "auto", valid: true, warning: null };
+  }
+  if (VALID_DISPLAY_BACKENDS.has(norm)) {
+    return { backend: norm, valid: true, warning: null };
+  }
+  return {
+    backend: "auto",
+    valid: false,
+    warning: "Invalid CLOUDDIVE_DISPLAY_BACKEND value (use auto, xtigervnc, or xvfb); defaulting to auto.",
+  };
+}
+
 export function validateTimezone(raw) {
   const val = String(raw ?? "").trim();
   if (!val) {
@@ -247,13 +264,14 @@ export function resolveDesktopEnv(env = process.env) {
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
   const autoOverlayInfo = parseAutoOverlaySetting(src.CLOUDDIVE_AUTO_OVERLAY);
   const hideDock = parseHideDockFlag(src.CLOUDDIVE_HIDE_DOCK);
+  const displayBackendInfo = parseDisplayBackend(src.CLOUDDIVE_DISPLAY_BACKEND);
   const rawTz = String(src.CLOUDDIVE_TZ ?? "").trim() || String(src.TZ ?? "").trim();
   const tzInfo = validateTimezone(rawTz);
   const langInfo = parseLangConfig(src.CLOUDDIVE_LANG);
   const proxyInfo = parseProxyConfig(src.CLOUDDIVE_PROXY);
 
   const warnings = [];
-  for (const item of [autoOverlayInfo, tzInfo, langInfo, proxyInfo]) {
+  for (const item of [autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo]) {
     if (item.warning) warnings.push(item.warning);
   }
 
@@ -261,6 +279,7 @@ export function resolveDesktopEnv(env = process.env) {
     ephemeral,
     autoOverlay: autoOverlayInfo.enabled,
     hideDock,
+    displayBackend: displayBackendInfo.backend,
     timezone: tzInfo.timezone,
     desktopLang: langInfo.desktopLang,
     chromeLang: langInfo.chromeLang,
@@ -330,6 +349,7 @@ function runCli(argv) {
     const pairs = [
       ["DESK_EPHEMERAL", resolved.ephemeral ? "1" : "0"],
       ["DESK_HIDE_DOCK", resolved.hideDock ? "1" : "0"],
+      ["DESK_DISPLAY_BACKEND", resolved.displayBackend],
       ["DESK_TZ", resolved.timezone],
       ["DESK_LANG", resolved.desktopLang],
       ["DESK_CHROME_LANG", resolved.chromeLang],

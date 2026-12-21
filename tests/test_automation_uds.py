@@ -260,6 +260,79 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_system_set_resolution_updates_engines_and_resizes_chrome_window(self):
+        async def scenario():
+            cdp_calls = []
+            detached_flag = {"detached": False}
+
+            class _FakeCdpSession:
+                async def send(self, method, params=None):
+                    cdp_calls.append((method, params))
+                    if method == "Browser.getWindowForTarget":
+                        return {"windowId": 42, "bounds": {"windowState": "maximized", "width": 1280, "height": 800}}
+                    return {}
+
+                async def detach(self):
+                    detached_flag["detached"] = True
+
+            class _FakePage:
+                url = "https://example.test/session"
+                closed = False
+
+                def is_closed(self):
+                    return self.closed
+
+            page = _FakePage()
+
+            class _FakeContext:
+                pages = [page]
+
+                async def new_cdp_session(self, target_page):
+                    self.last_target = target_page
+                    return _FakeCdpSession()
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            with tempfile.TemporaryDirectory(prefix="cd-res-uds-") as tmp:
+                run_dir = Path(tmp)
+                auto_sock = run_dir / "automation.sock"
+                browser = BrowserEngine(run_dir=run_dir, width=1280, height=800)
+                browser._browser = _FakeBrowser()
+                browser._context = _FakeContext()
+                browser._active_page = page
+                desktop = DesktopEngine(display=":99", width=1280, height=800, run_dir=run_dir)
+                daemon = AutomationDaemon(auto_sock, browser_engine=browser, desktop_engine=desktop)
+                await daemon.start()
+                try:
+                    resp = await uds_rpc(auto_sock, "system.set_resolution", {"width": 1920, "height": 1200})
+                    self.assertTrue(resp["result"]["ok"], resp)
+                    self.assertEqual(resp["result"]["width"], 1920)
+                    self.assertEqual(resp["result"]["height"], 1200)
+                    self.assertEqual((desktop.width, desktop.height), (1920, 1200))
+                    self.assertEqual((browser.width, browser.height), (1920, 1200))
+                    self.assertFalse(page.is_closed())
+                    self.assertTrue(detached_flag["detached"])
+                    self.assertEqual(cdp_calls[0][0], "Browser.getWindowForTarget")
+                    self.assertEqual(
+                        cdp_calls[1],
+                        ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"windowState": "normal"}}),
+                    )
+                    self.assertEqual(
+                        cdp_calls[2],
+                        ("Browser.setWindowBounds", {"windowId": 42, "bounds": {"left": 0, "top": 0, "width": 1920, "height": 1200}}),
+                    )
+
+                    # Invalid odd resolution rejected cleanly
+                    bad = await uds_rpc(auto_sock, "system.set_resolution", {"width": 1921, "height": 1080})
+                    self.assertIn("error", bad)
+                    self.assertEqual((desktop.width, desktop.height), (1920, 1200))
+                finally:
+                    await daemon.stop()
+
+        asyncio.run(scenario())
+
     def test_desktop_chinese_clipboard_no_pipe_deadlock(self):
         async def scenario():
             with tempfile.TemporaryDirectory(prefix="cd-xclip-") as tmp:

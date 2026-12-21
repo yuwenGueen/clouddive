@@ -581,6 +581,92 @@ class BrowserEngine:
         self.width = max(1, int(width))
         self.height = max(1, int(height))
 
+    async def resize_window_to_desktop(self, width: int, height: int) -> dict[str, Any]:
+        """Best-effort resize/reposition Chrome window to match a live desktop resolution change
+        without interrupting active pages or tabs."""
+        self.set_resolution(width, height)
+        w = self.width
+        h = self.height
+
+        # 1. Try CDP Browser.setWindowBounds if Playwright is currently connected to Chrome.
+        if self.connected and self._context is not None:
+            pages = self._valid_pages()
+            target_page = self._active_page if self._active_page in pages else (pages[0] if pages else None)
+            if target_page is not None and hasattr(self._context, "new_cdp_session"):
+                cdp = None
+                try:
+                    cdp = await asyncio.wait_for(self._context.new_cdp_session(target_page), timeout=2.0)
+                    win_info = await asyncio.wait_for(cdp.send("Browser.getWindowForTarget"), timeout=2.0)
+                    win_id = win_info.get("windowId") if isinstance(win_info, dict) else None
+                    bounds = win_info.get("bounds") if isinstance(win_info, dict) else {}
+                    if win_id is not None:
+                        state = str((bounds or {}).get("windowState") or "normal")
+                        if state in ("maximized", "fullscreen"):
+                            await asyncio.wait_for(
+                                cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}}),
+                                timeout=2.0,
+                            )
+                        await asyncio.wait_for(
+                            cdp.send(
+                                "Browser.setWindowBounds",
+                                {"windowId": win_id, "bounds": {"left": 0, "top": 0, "width": w, "height": h}},
+                            ),
+                            timeout=2.0,
+                        )
+                        return {"ok": True, "resized": True, "method": "cdp", "width": w, "height": h}
+                except Exception:
+                    pass
+                finally:
+                    if cdp is not None:
+                        try:
+                            await cdp.detach()
+                        except Exception:
+                            pass
+
+        # 2. Fallback: best-effort X11 wmctrl/xdotool resize of visible Chrome windows.
+        env = dict(os.environ)
+        if self.display:
+            env["DISPLAY"] = self.display
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "xdotool",
+                "search",
+                "--onlyvisible",
+                "--class",
+                "chrome",
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+            if (proc.returncode or 0) == 0:
+                wids = [line.strip() for line in stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+                if wids:
+                    wid = wids[0]
+                    p_mv = await asyncio.create_subprocess_exec(
+                        "xdotool",
+                        "windowmove",
+                        wid,
+                        "0",
+                        "0",
+                        "windowsize",
+                        wid,
+                        str(w),
+                        str(h),
+                        env=env,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(p_mv.wait(), timeout=1.5)
+                    if (p_mv.returncode or 0) == 0:
+                        return {"ok": True, "resized": True, "method": "xdotool", "width": w, "height": h}
+        except Exception:
+            pass
+
+        return {"ok": True, "resized": False, "width": w, "height": h}
+
     @property
     def connected(self) -> bool:
         try:

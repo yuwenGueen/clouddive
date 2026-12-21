@@ -119,7 +119,9 @@ class AutomationDaemon:
                     raise ValueError(f"Invalid desktop resolution {w}x{h}.")
                 if hasattr(self.desktop, "set_resolution"):
                     self.desktop.set_resolution(w, h)
-                if hasattr(self.browser, "set_resolution"):
+                if hasattr(self.browser, "resize_window_to_desktop"):
+                    await self.browser.resize_window_to_desktop(w, h)
+                elif hasattr(self.browser, "set_resolution"):
                     self.browser.set_resolution(w, h)
                 result = {"ok": True, "width": w, "height": h}
             elif method == "system.shutdown":

@@ -426,6 +426,10 @@ export function createStreamHub({
 } = {}) {
   let curWidth = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
   let curHeight = Math.max(16, Math.round(Number(height) || DEFAULT_HEIGHT));
+  const isSwitchable = () =>
+    typeof resolutionSwitchable === "function"
+      ? Boolean(resolutionSwitchable())
+      : Boolean(resolutionSwitchable);
   const rawCaps = capabilitiesOverride || detectFfmpegCapabilities();
   const caps = {
     hasFfmpeg: Boolean(rawCaps.hasFfmpeg),
@@ -439,12 +443,14 @@ export function createStreamHub({
   let h264Proc = null;
   let h264Quality = "hd";
   let h264StopTimer = null;
+  let h264Gen = 0;
   let lastKeyframe = null;
 
   // Shared MJPEG producer state
   let jpegProc = null;
   let jpegQuality = "hd";
   let jpegStopTimer = null;
+  let jpegGen = 0;
   let lastJpegFrame = null;
   let lastJpegSig = "";
 
@@ -510,7 +516,7 @@ export function createStreamHub({
       width: curWidth,
       height: curHeight,
       resolution: `${curWidth}x${curHeight}`,
-      resolutionSwitchable: Boolean(resolutionSwitchable),
+      resolutionSwitchable: isSwitchable(),
       availableResolutions: [...availableResolutions],
       fps: client.codec === "h264" ? H264_DEFAULT_FPS : MJPEG_DEFAULT_FPS,
       avcCodec: avcCodecForQuality(effectiveQuality, curWidth, curHeight, H264_DEFAULT_FPS),
@@ -723,7 +729,22 @@ export function createStreamHub({
     }
   }
 
+  function terminateProducerProcess(proc) {
+    if (!proc) return;
+    try { proc.stdout?.removeAllListeners?.("data"); } catch {}
+    try { proc.kill("SIGTERM"); } catch {}
+    if (typeof proc.exitCode === "number" || proc.killed === true) {
+      const killer = setTimeout(() => {
+        if (proc.exitCode === null && !proc.signalCode) {
+          try { proc.kill("SIGKILL"); } catch {}
+        }
+      }, 1000);
+      killer.unref?.();
+    }
+  }
+
   function stopH264Producer() {
+    h264Gen += 1;
     if (h264StopTimer) {
       clearTimeout(h264StopTimer);
       h264StopTimer = null;
@@ -732,11 +753,12 @@ export function createStreamHub({
       const old = h264Proc;
       h264Proc = null;
       lastKeyframe = null;
-      try { old.kill("SIGTERM"); } catch {}
+      terminateProducerProcess(old);
     }
   }
 
   function stopJpegProducer() {
+    jpegGen += 1;
     if (jpegStopTimer) {
       clearTimeout(jpegStopTimer);
       jpegStopTimer = null;
@@ -745,7 +767,7 @@ export function createStreamHub({
       const old = jpegProc;
       jpegProc = null;
       lastJpegFrame = null;
-      try { old.kill("SIGTERM"); } catch {}
+      terminateProducerProcess(old);
     }
   }
 
@@ -761,6 +783,7 @@ export function createStreamHub({
       stopH264Producer();
     }
     h264Quality = wantQuality;
+    const gen = ++h264Gen;
     if (qualityChanged && notifyPeers) {
       bumpMotion(Date.now(), { scheduleStill: true });
       for (const c of clientsFor("h264")) {
@@ -769,19 +792,33 @@ export function createStreamHub({
       }
     }
     if (customProducerFactory?.startH264) {
-      h264Proc = customProducerFactory.startH264({ onAu: onH264Au, quality: wantQuality, width: curWidth, height: curHeight });
+      h264Proc = customProducerFactory.startH264({
+        onAu: (au) => {
+          if (gen !== h264Gen) return;
+          onH264Au(au);
+        },
+        quality: wantQuality,
+        width: curWidth,
+        height: curHeight,
+      });
       return qualityChanged;
     }
-    const splitter = createAnnexBAuSplitter(onH264Au);
+    const splitter = createAnnexBAuSplitter((au) => {
+      if (gen !== h264Gen) return;
+      onH264Au(au);
+    });
     const args = buildH264Args(display, curWidth, curHeight, wantQuality);
     const proc = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "pipe"] });
     h264Proc = proc;
-    proc.stdout.on("data", (chunk) => splitter.push(chunk));
+    proc.stdout.on("data", (chunk) => {
+      if (gen !== h264Gen) return;
+      splitter.push(chunk);
+    });
     proc.on("exit", () => {
       if (h264Proc === proc) h264Proc = null;
-      if (clientsFor("h264").length > 0) {
+      if (gen === h264Gen && clientsFor("h264").length > 0) {
         setTimeout(() => {
-          if (clientsFor("h264").length > 0) ensureH264Producer();
+          if (gen === h264Gen && clientsFor("h264").length > 0) ensureH264Producer();
         }, 1000).unref();
       }
     });
@@ -803,6 +840,7 @@ export function createStreamHub({
       stopJpegProducer();
     }
     jpegQuality = wantQuality;
+    const gen = ++jpegGen;
     if (qualityChanged && notifyPeers) {
       bumpMotion(Date.now(), { scheduleStill: true });
       for (const c of clientsFor("jpeg")) {
@@ -810,19 +848,33 @@ export function createStreamHub({
       }
     }
     if (customProducerFactory?.startJpeg) {
-      jpegProc = customProducerFactory.startJpeg({ onFrame: onJpegFrame, quality: wantQuality, width: curWidth, height: curHeight });
+      jpegProc = customProducerFactory.startJpeg({
+        onFrame: (jpg) => {
+          if (gen !== jpegGen) return;
+          onJpegFrame(jpg);
+        },
+        quality: wantQuality,
+        width: curWidth,
+        height: curHeight,
+      });
       return qualityChanged;
     }
-    const splitter = createJpegSplitter(onJpegFrame);
+    const splitter = createJpegSplitter((jpg) => {
+      if (gen !== jpegGen) return;
+      onJpegFrame(jpg);
+    });
     const args = buildJpegArgs(display, curWidth, curHeight, wantQuality);
     const proc = spawn("ffmpeg", args, { env: { ...childEnv, DISPLAY: display }, stdio: ["ignore", "pipe", "pipe"] });
     jpegProc = proc;
-    proc.stdout.on("data", (chunk) => splitter.push(chunk));
+    proc.stdout.on("data", (chunk) => {
+      if (gen !== jpegGen) return;
+      splitter.push(chunk);
+    });
     proc.on("exit", () => {
       if (jpegProc === proc) jpegProc = null;
-      if (clientsFor("jpeg").length > 0) {
+      if (gen === jpegGen && clientsFor("jpeg").length > 0) {
         setTimeout(() => {
-          if (clientsFor("jpeg").length > 0) ensureJpegProducer();
+          if (gen === jpegGen && clientsFor("jpeg").length > 0) ensureJpegProducer();
         }, 1000).unref();
       }
     });
@@ -1034,6 +1086,7 @@ export function createStreamHub({
     curHeight = nh;
     lastStill = null;
     lastJpegSig = "";
+    pendingStillRequest = null;
     stopH264Producer();
     stopJpegProducer();
     bumpMotion(Date.now(), { scheduleStill: true });
@@ -1052,7 +1105,7 @@ export function createStreamHub({
       width: curWidth,
       height: curHeight,
       resolution: `${curWidth}x${curHeight}`,
-      resolutionSwitchable: Boolean(resolutionSwitchable),
+      resolutionSwitchable: isSwitchable(),
       clients: clients.size,
       h264Clients: clientsFor("h264").length,
       jpegClients: clientsFor("jpeg").length,
