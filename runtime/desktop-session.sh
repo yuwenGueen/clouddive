@@ -45,6 +45,7 @@ DESK_LANG=""
 DESK_CHROME_LANG=""
 DESK_LANGUAGE=""
 DESK_PROXY=""
+DESK_CHROME_HOST_RESOLVER_RULES=""
 DESK_START_URL=""
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
   while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
@@ -60,6 +61,7 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
       DESK_LANGUAGE) DESK_LANGUAGE="$_v" ;;
       DESK_PROXY) DESK_PROXY="$_v" ;;
+      DESK_CHROME_HOST_RESOLVER_RULES) DESK_CHROME_HOST_RESOLVER_RULES="$_v" ;;
       DESK_START_URL) DESK_START_URL="$_v" ;;
     esac
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
@@ -364,11 +366,18 @@ ensure_pulseaudio() {
   export PULSE_STATE_PATH="${pulse_dir}"
 
   if [ -S "$pulse_sock" ] && command -v pactl >/dev/null 2>&1 && run_as_desktop pactl info >/dev/null 2>&1; then
-    run_as_desktop pactl set-default-sink "$sink_name" >/dev/null 2>&1 || true
-    return
+    if run_as_desktop pactl list short sinks 2>/dev/null | grep -q "$sink_name"; then
+      run_as_desktop pactl set-default-sink "$sink_name" >/dev/null 2>&1 || true
+      return
+    fi
+    if run_as_desktop pactl load-module module-null-sink "sink_name=${sink_name}" "sink_properties=device.description=CloudDiveVirtualAudio" >/dev/null 2>&1; then
+      run_as_desktop pactl set-default-sink "$sink_name" >/dev/null 2>&1 || true
+      return
+    fi
   fi
 
-  rm -f "$pulse_sock"
+  run_as_desktop pulseaudio --kill >/dev/null 2>&1 || true
+  rm -f "$pulse_sock" "${pulse_dir}/pid"
   run_as_desktop pulseaudio \
     --daemonize=yes \
     --disallow-exit \
@@ -390,7 +399,7 @@ ensure_pulseaudio() {
   done
   if [ -S "$pulse_sock" ] && command -v pactl >/dev/null 2>&1; then
     if ! run_as_desktop pactl list short sinks 2>/dev/null | grep -q "$sink_name"; then
-      run_as_desktop pactl load-module module-null-sink "sink_name=${sink_name}" >/dev/null 2>&1 || true
+      run_as_desktop pactl load-module module-null-sink "sink_name=${sink_name}" "sink_properties=device.description=CloudDiveVirtualAudio" >/dev/null 2>&1 || true
     fi
     run_as_desktop pactl set-default-sink "$sink_name" >/dev/null 2>&1 || true
   fi
@@ -424,6 +433,10 @@ ensure_chrome() {
     fi
     if [ -n "$DESK_PROXY" ]; then
       chrome_args+=("--proxy-server=${DESK_PROXY}" "--proxy-bypass-list=127.0.0.1;localhost;::1")
+    fi
+    if [ -n "$DESK_CHROME_HOST_RESOLVER_RULES" ]; then
+      export DESK_CHROME_HOST_RESOLVER_RULES
+      chrome_args+=("--host-resolver-rules=${DESK_CHROME_HOST_RESOLVER_RULES}")
     fi
     if [ -n "$DESK_START_URL" ]; then
       case "$DESK_START_URL" in
@@ -494,6 +507,9 @@ ensure_automation_daemon() {
 }
 
 case "$MODE" in
+  ensure-audio)
+    ensure_pulseaudio
+    ;;
   ensure-chrome)
     ensure_x_server
     ensure_dbus

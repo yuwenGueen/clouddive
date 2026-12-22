@@ -35,7 +35,9 @@ const SCRIPT_REGION_MAP = Object.freeze({
 });
 
 const ALLOWED_PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+const SOCKS5_PROXY_SCHEMES = new Set(["socks5:", "socks5h:"]);
 const FORBIDDEN_PROXY_CHARS_RE = /[\x00-\x1f\x7f\s'"`;$`\\]/;
+export const SOCKS5_HOST_RESOLVER_RULES = "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost";
 
 const ALLOWED_START_URL_SCHEMES = new Set(["http:", "https:"]);
 const FORBIDDEN_START_URL_CHARS_RE = /[\x00-\x1f\x7f\s'"`;$`\\<>]/;
@@ -578,6 +580,18 @@ export function parseProxyConfig(raw) {
   };
 }
 
+export function buildChromeHostResolverRules(rawProxy) {
+  const parsed = parseProxyConfig(rawProxy);
+  if (!parsed.valid || !parsed.proxyConfigured || !parsed.proxy) return "";
+  try {
+    const u = new URL(parsed.proxy);
+    if (SOCKS5_PROXY_SCHEMES.has(u.protocol)) {
+      return SOCKS5_HOST_RESOLVER_RULES;
+    }
+  } catch {}
+  return "";
+}
+
 export function mergeNoProxy(existing = "") {
   const parts = String(existing || "")
     .split(",")
@@ -633,6 +647,7 @@ export function resolveDesktopEnv(env = process.env) {
     proxy: proxyInfo.proxy,
     proxyConfigured: proxyInfo.proxyConfigured,
     proxyRedacted: proxyInfo.proxyRedacted,
+    chromeHostResolverRules: buildChromeHostResolverRules(proxyInfo.proxy),
     startUrl: startUrlInfo.startUrl,
     startUrlConfigured: startUrlInfo.startUrlConfigured,
     startUrlRedacted: startUrlInfo.startUrlRedacted,
@@ -714,6 +729,7 @@ function runCli(argv) {
       ["DESK_LANGUAGE", resolved.language],
       ["DESK_PROXY", resolved.proxy],
       ["DESK_PROXY_REDACTED", resolved.proxyRedacted || ""],
+      ["DESK_CHROME_HOST_RESOLVER_RULES", resolved.chromeHostResolverRules || ""],
       ["DESK_START_URL", resolved.startUrl],
       ["DESK_START_URL_REDACTED", resolved.startUrlRedacted || ""],
     ];

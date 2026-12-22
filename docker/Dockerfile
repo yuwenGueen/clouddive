@@ -81,19 +81,25 @@ RUN mkdir -p /var/run/sshd /usr/local/share/applications \
       > /etc/profile.d/clouddive.sh \
     && chmod 644 /etc/profile.d/clouddive.sh
 
-# Launcher wrapper for Chrome (inherits desktop LANG & validated proxy env) & clean desktop entries referenced by tint2 taskbar
+# Launcher wrapper for Chrome (inherits desktop LANG, validated proxy env, SOCKS5 DNS isolation & stale lock cleanup) & clean desktop entries referenced by tint2 taskbar
 RUN printf '%s\n' \
       '#!/usr/bin/env bash' \
       'set -euo pipefail' \
+      'CHROME_PROFILE_DIR="${CLOUDDIVE_CHROME_DIR:-/workspace/.clouddive/chrome}"' \
+      'if ! pgrep -f "[-]-user-data-dir=${CHROME_PROFILE_DIR}" >/dev/null 2>&1; then' \
+      '  rm -f "${CHROME_PROFILE_DIR}/SingletonLock" "${CHROME_PROFILE_DIR}/SingletonSocket" "${CHROME_PROFILE_DIR}/SingletonCookie" 2>/dev/null || true' \
+      'fi' \
       'EXTRA_ARGS=()' \
       'HAS_LANG=0' \
       'HAS_PROXY=0' \
       'HAS_BYPASS=0' \
+      'HAS_HOST_RESOLVER=0' \
       'for arg in "$@"; do' \
       '  case "$arg" in' \
       '    --lang=*) HAS_LANG=1 ;;' \
       '    --proxy-server=*) HAS_PROXY=1 ;;' \
       '    --proxy-bypass-list=*) HAS_BYPASS=1 ;;' \
+      '    --host-resolver-rules=*) HAS_HOST_RESOLVER=1 ;;' \
       '  esac' \
       'done' \
       'if [ "$HAS_LANG" -eq 0 ] && [ -n "${LANG:-}" ]; then' \
@@ -108,6 +114,7 @@ RUN printf '%s\n' \
       '      ;;' \
       '  esac' \
       'fi' \
+      '_detected_proxy=""' \
       'if [ "$HAS_PROXY" -eq 0 ]; then' \
       '  _proxy="${ALL_PROXY:-${HTTPS_PROXY:-${HTTP_PROXY:-${all_proxy:-${https_proxy:-${http_proxy:-}}}}}}"' \
       '  case "$_proxy" in' \
@@ -115,6 +122,7 @@ RUN printf '%s\n' \
       '      case "$_proxy" in' \
       '        *[[:space:]]*|*\"*|*\`*|*\;*|*\\*|*\$*) ;;' \
       '        *)' \
+      '          _detected_proxy="$_proxy"' \
       '          EXTRA_ARGS+=("--proxy-server=${_proxy}")' \
       '          if [ "$HAS_BYPASS" -eq 0 ]; then' \
       '            EXTRA_ARGS+=("--proxy-bypass-list=127.0.0.1;localhost;::1")' \
@@ -124,7 +132,18 @@ RUN printf '%s\n' \
       '      ;;' \
       '  esac' \
       'fi' \
-      'exec google-chrome-stable --no-sandbox --test-type --disable-blink-features=AutomationControlled --no-first-run --no-default-browser-check --disable-dev-shm-usage --password-store=basic --remote-debugging-port=9222 --user-data-dir=/workspace/.clouddive/chrome ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"' \
+      'if [ "$HAS_HOST_RESOLVER" -eq 0 ]; then' \
+      '  _rules="${DESK_CHROME_HOST_RESOLVER_RULES:-}"' \
+      '  if [ -n "$_rules" ]; then' \
+      '    case "$_rules" in' \
+      '      *\"*|*\`*|*\;*|*\\*|*\$*|*$'\''\n'\''*|*$'\''\r'\''*) ;;' \
+      '      *) EXTRA_ARGS+=("--host-resolver-rules=${_rules}") ;;' \
+      '    esac' \
+      '  elif [[ "$_detected_proxy" == socks5://* || "$_detected_proxy" == socks5h://* ]]; then' \
+      '    EXTRA_ARGS+=("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost")' \
+      '  fi' \
+      'fi' \
+      'exec google-chrome-stable --no-sandbox --test-type --disable-blink-features=AutomationControlled --no-first-run --no-default-browser-check --disable-dev-shm-usage --password-store=basic --remote-debugging-port=9222 "--user-data-dir=${CHROME_PROFILE_DIR}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"' \
       > /usr/local/bin/clouddive-chrome \
     && chmod +x /usr/local/bin/clouddive-chrome \
     && printf '[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/local/bin/clouddive-chrome\nIcon=google-chrome\nTerminal=false\nCategories=Network;WebBrowser;\n' > /usr/local/share/applications/clouddive-chrome.desktop \

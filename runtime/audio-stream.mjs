@@ -25,6 +25,8 @@ export const AUDIO_FRAGMENT_MS = 40;
 export const MIN_AUDIO_FRAGMENT_MS = 10;
 export const MAX_AUDIO_FRAGMENT_MS = 500;
 export const AUDIO_IDLE_STOP_MS = 2000;
+export const AUDIO_SELF_HEAL_COOLDOWN_MS = 5000;
+export const AUDIO_RETRY_DELAY_MS = 500;
 export const MAX_AUDIO_SOCKET_BACKLOG = 256 * 1024;
 export const DEFAULT_PULSE_SINK = "clouddive_sink";
 
@@ -161,6 +163,8 @@ export function createAudioStreamHub({
   frameMs = AUDIO_FRAME_MS,
   fragmentMs = undefined,
   idleStopMs = AUDIO_IDLE_STOP_MS,
+  selfHealCooldownMs = AUDIO_SELF_HEAL_COOLDOWN_MS,
+  retryDelayMs = AUDIO_RETRY_DELAY_MS,
   maxSocketBacklog = MAX_AUDIO_SOCKET_BACKLOG,
   childEnv = process.env,
   privilegeDrop = null,
@@ -177,6 +181,8 @@ export function createAudioStreamHub({
   const sinkName = String(pulseSink || DEFAULT_PULSE_SINK).trim() || DEFAULT_PULSE_SINK;
   const sourceName = `${sinkName}.monitor`;
   const stopDelayMs = Math.max(50, Math.floor(Number(idleStopMs) || AUDIO_IDLE_STOP_MS));
+  const healCooldownMs = Math.max(0, Math.floor(Number(selfHealCooldownMs ?? AUDIO_SELF_HEAL_COOLDOWN_MS)));
+  const restartDelayMs = Math.max(20, Math.floor(Number(retryDelayMs ?? AUDIO_RETRY_DELAY_MS)));
   const backlogLimit = Math.max(4096, Math.floor(Number(maxSocketBacklog) || MAX_AUDIO_SOCKET_BACKLOG));
 
   let cachedCaps = capabilitiesOverride
@@ -209,9 +215,37 @@ export function createAudioStreamHub({
   let audioProc = null;
   let audioGen = 0;
   let stopTimer = null;
+  let retryTimer = null;
   let seq = 0;
   let droppedFrames = 0;
   let closedAll = false;
+  let lastSelfHealAt = 0;
+  let selfHealPromise = null;
+  let selfHealCount = 0;
+  let lastSelfHealError = "";
+
+  async function triggerSelfHeal(reason = "connect") {
+    if (closedAll || !enabled || typeof ensureAudioReady !== "function") return false;
+    if (selfHealPromise) return selfHealPromise;
+    const now = Date.now();
+    if (lastSelfHealAt > 0 && healCooldownMs > 0 && now - lastSelfHealAt < healCooldownMs) {
+      return isAvailable();
+    }
+    lastSelfHealAt = now;
+    selfHealCount += 1;
+    selfHealPromise = (async () => {
+      try {
+        await ensureAudioReady({ reason });
+        lastSelfHealError = "";
+      } catch (err) {
+        lastSelfHealError = err instanceof Error ? err.message : String(err);
+      }
+      return isAvailable();
+    })().finally(() => {
+      selfHealPromise = null;
+    });
+    return selfHealPromise;
+  }
 
   function sendJson(client, obj) {
     if (client.closed || client.socket.destroyed) return;
@@ -279,6 +313,10 @@ export function createAudioStreamHub({
       clearTimeout(stopTimer);
       stopTimer = null;
     }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (audioProc) {
       const old = audioProc;
       audioProc = null;
@@ -286,11 +324,34 @@ export function createAudioStreamHub({
     }
   }
 
+  function scheduleProducerRecovery(gen, { needSelfHeal = false } = {}) {
+    if (closedAll || gen !== audioGen || clients.size === 0) return;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryTimer = setTimeout(async () => {
+      retryTimer = null;
+      if (closedAll || gen !== audioGen || clients.size === 0 || audioProc) return;
+      if (needSelfHeal || !isAvailable()) {
+        await triggerSelfHeal("ffmpeg_exit");
+      }
+      if (!closedAll && gen === audioGen && clients.size > 0 && !audioProc && isAvailable()) {
+        ensureProducer();
+      }
+    }, restartDelayMs);
+    retryTimer.unref?.();
+  }
+
   function ensureProducer() {
     if (closedAll || !enabled) return;
     if (stopTimer) {
       clearTimeout(stopTimer);
       stopTimer = null;
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
     }
     if (audioProc) return;
     const gen = ++audioGen;
@@ -302,8 +363,25 @@ export function createAudioStreamHub({
       },
     });
 
+    const wireExitRecovery = (proc) => {
+      if (!proc || typeof proc.on !== "function") return;
+      proc.on("exit", (code, sig) => {
+        if (audioProc === proc) audioProc = null;
+        if (!closedAll && gen === audioGen && clients.size > 0) {
+          const abnormal = (typeof code === "number" && code !== 0) || Boolean(sig) || !isAvailable();
+          scheduleProducerRecovery(gen, { needSelfHeal: abnormal });
+        }
+      });
+      proc.on("error", () => {
+        if (audioProc === proc) audioProc = null;
+        if (!closedAll && gen === audioGen && clients.size > 0) {
+          scheduleProducerRecovery(gen, { needSelfHeal: true });
+        }
+      });
+    };
+
     if (customProducerFactory?.startAudio) {
-      audioProc = customProducerFactory.startAudio({
+      const customProc = customProducerFactory.startAudio({
         onPcm: (buf) => {
           if (gen !== audioGen) return;
           chunker.push(buf);
@@ -313,6 +391,8 @@ export function createAudioStreamHub({
         channels: ch,
         frameBytes,
       });
+      audioProc = customProc;
+      wireExitRecovery(customProc);
       return;
     }
 
@@ -338,19 +418,8 @@ export function createAudioStreamHub({
       if (gen !== audioGen) return;
       chunker.push(data);
     });
-    proc.on("exit", () => {
-      if (audioProc === proc) audioProc = null;
-      if (!closedAll && gen === audioGen && clients.size > 0 && isAvailable()) {
-        setTimeout(() => {
-          if (!closedAll && gen === audioGen && clients.size > 0 && isAvailable()) {
-            ensureProducer();
-          }
-        }, 1000).unref();
-      }
-    });
-    proc.on("error", () => {
-      if (audioProc === proc) audioProc = null;
-    });
+    proc.stderr?.on("data", () => {});
+    wireExitRecovery(proc);
   }
 
   function scheduleIdleStop() {
@@ -385,9 +454,7 @@ export function createAudioStreamHub({
       return;
     }
     if (!isAvailable()) {
-      try {
-        await ensureAudioReady();
-      } catch {}
+      await triggerSelfHeal("upgrade");
     }
     if (!isAvailable()) {
       socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
@@ -473,12 +540,15 @@ export function createAudioStreamHub({
       format: AUDIO_FORMAT,
       sink: sinkName,
       droppedFrames,
+      selfHealCount,
+      ...(lastSelfHealError ? { lastSelfHealError } : {}),
     };
   }
 
   return {
     handleUpgrade,
     isAvailable,
+    ensureAudio: () => triggerSelfHeal("manual"),
     shutdown,
     stats,
   };

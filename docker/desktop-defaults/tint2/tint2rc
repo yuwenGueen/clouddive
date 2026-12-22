@@ -1,46 +1,54 @@
-# CloudDive sleek dark taskbar configuration (tint2)
+# CloudDive modern centered floating Dock configuration (tint2)
 #-------------------------------------
 # Backgrounds
-# Background 1: Panel bar
-rounded = 0
-border_width = 1
-border_sides = T
-background_color = #0d111a 96
-border_color = #243045 100
-
-# Background 2: Default taskbar item
-rounded = 6
+# Background 1: Floating rounded dark translucent Dock capsule
+rounded = 14
 border_width = 1
 border_sides = TBLR
-background_color = #182132 90
-border_color = #27344a 100
+background_color = #0f172a 86
+border_color = #334155 88
+background_color_hover = #0f172a 92
+border_color_hover = #475569 95
 
-# Background 3: Active taskbar item
-rounded = 6
+# Background 2: Default taskbar item pill
+rounded = 10
 border_width = 1
 border_sides = TBLR
-background_color = #1d4ed8 92
+background_color = #1e293b 78
+border_color = #334155 75
+background_color_hover = #334155 90
+border_color_hover = #475569 95
+
+# Background 3: Active taskbar item pill
+rounded = 10
+border_width = 1
+border_sides = TBLR
+background_color = #2563eb 90
 border_color = #60a5fa 100
+background_color_hover = #3b82f6 95
+border_color_hover = #93c5fd 100
 
-# Background 4: Urgent taskbar item
-rounded = 6
+# Background 4: Urgent taskbar item pill
+rounded = 10
 border_width = 1
 border_sides = TBLR
 background_color = #b45309 92
 border_color = #fbbf24 100
 
 # Background 5: Tooltip
-rounded = 6
+rounded = 8
 border_width = 1
+border_sides = TBLR
 background_color = #0f172a 96
-border_color = #334155 100
+border_color = #475569 95
 
 #-------------------------------------
-# Panel
+# Panel (centered adaptive-width floating Dock)
 panel_items = LTSC
-panel_size = 100% 36
-panel_margin = 0 0
-panel_padding = 8 4 8
+panel_size = 92% 40
+panel_shrink = 1
+panel_margin = 0 8
+panel_padding = 12 4 10
 panel_background_id = 1
 wm_menu = 1
 panel_dock = 0
@@ -49,6 +57,9 @@ panel_layer = top
 panel_monitor = all
 primary_monitor_first = 0
 autohide = 0
+autohide_show_timeout = 0.15
+autohide_hide_timeout = 0.6
+autohide_height = 2
 strut_policy = follow_size
 panel_window_name = tint2
 disable_transparency = 0
@@ -60,7 +71,7 @@ font_shadow = 0
 launcher_padding = 6 2 8
 launcher_background_id = 0
 launcher_icon_background_id = 0
-launcher_icon_size = 22
+launcher_icon_size = 24
 launcher_icon_asb = 100 0 0
 launcher_icon_theme_override = 0
 startup_notifications = 0
@@ -74,13 +85,13 @@ launcher_item_app = /usr/local/share/applications/clouddive-editor.desktop
 # Taskbar
 taskbar_mode = single_desktop
 taskbar_hide_if_empty = 0
-taskbar_padding = 4 2 6
+taskbar_padding = 6 2 6
 taskbar_background_id = 0
 taskbar_active_background_id = 0
 taskbar_name = 0
 taskbar_distribute_size = 0
 taskbar_sort_order = none
-task_align = left
+task_align = center
 
 #-------------------------------------
 # Task
@@ -88,8 +99,8 @@ task_text = 1
 task_icon = 1
 task_centered = 0
 urgent_nb_of_blink = 4
-task_maximum_size = 210 28
-task_padding = 8 3 6
+task_maximum_size = 180 30
+task_padding = 10 4 6
 task_font = Noto Sans 9.5
 task_tooltip = 1
 task_font_color = #cbd5e1 100
@@ -121,7 +132,7 @@ time2_format = %m-%d
 time1_font = Noto Sans Bold 9.5
 time2_font = Noto Sans 7.5
 clock_font_color = #e2e8f0 100
-clock_padding = 8 0
+clock_padding = 10 0
 clock_background_id = 0
 clock_tooltip = %Y-%m-%d %H:%M:%S
 
@@ -129,7 +140,7 @@ clock_tooltip = %Y-%m-%d %H:%M:%S
 # Tooltip
 tooltip_show_timeout = 0.4
 tooltip_hide_timeout = 0.1
-tooltip_padding = 6 4
+tooltip_padding = 8 5
 tooltip_background_id = 5
 tooltip_font_color = #f8fafc 100
 tooltip_font = Noto Sans 9
