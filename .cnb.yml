@@ -119,6 +119,11 @@ main:
                 assert.equal(isSensitiveEnvKey(\"GH_TOKEN\"), true);
                 assert.equal(isSensitiveEnvKey(\"CLOUDDIVE_GH_TOKEN\"), true);
                 assert.equal(isSensitiveEnvKey(\"CODESPACES_TOKEN\"), true);
+                assert.equal(isSensitiveEnvKey(\"ACC_PRODUCT_CONFIG_V2\"), true);
+                assert.equal(isSensitiveEnvKey(\"ACC_PRODUCT_CONFIG_V3\"), true);
+                assert.equal(isSensitiveEnvKey(\"ACC_PRODUCT_CONFIG\"), true);
+                assert.equal(isSensitiveEnvKey(\"ACC_PRODUCT_CONFIG_PATH\"), true);
+                assert.equal(isSensitiveEnvKey(\"CODEBUDDY_TOKEN\"), true);
                 assert.equal(parseDurationMs(\"2h\"), 7200000);
                 assert.equal(resolveIdleTimeoutMs({ CLOUDDIVE_KEEP_ALIVE: \"2h\" }), 7200000);
                 assert.equal(resolveIdleTimeoutMs({ CLOUDDIVE_KEEP_ALIVE: \"2h\", CLOUDDIVE_IDLE_SHUTDOWN: \"0\" }), 0);

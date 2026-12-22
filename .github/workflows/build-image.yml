@@ -156,7 +156,7 @@ jobs:
               hub.setOwner(\"agent\");
               assert.equal(hub.checkAgentAccess(0).exitCode, 125);
               assert.equal(hub.checkAgentAccess(1).allowed, true);
-              for (const k of [\"CNB_TOKEN\", \"GITHUB_TOKEN\", \"GH_TOKEN\", \"CLOUDDIVE_GH_TOKEN\", \"CODESPACES_TOKEN\", \"DASHSCOPE_API_KEY\"]) {
+              for (const k of [\"CNB_TOKEN\", \"GITHUB_TOKEN\", \"GH_TOKEN\", \"CLOUDDIVE_GH_TOKEN\", \"CODESPACES_TOKEN\", \"DASHSCOPE_API_KEY\", \"ACC_PRODUCT_CONFIG_V2\", \"ACC_PRODUCT_CONFIG_V3\", \"ACC_PRODUCT_CONFIG\", \"ACC_PRODUCT_CONFIG_PATH\", \"CODEBUDDY_TOKEN\"]) {
                 assert.equal(isSensitiveEnvKey(k), true, k);
               }
               const ring = new CircularByteRing(10);
