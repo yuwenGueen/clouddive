@@ -58,6 +58,51 @@ export function formatToolBadgeLabel(name, action) {
   return a ? `${n} · ${a}` : n;
 }
 
+export function formatElapsedTimer(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatLiveRunPillText({ phase = "thinking", step = null, progress = null } = {}) {
+  const clip = (val, max = 36) => {
+    const s = String(val || "").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    return s.length > max ? `${s.slice(0, Math.max(1, max - 1))}…` : s;
+  };
+  if (step && step.running) {
+    if (step.name === "browser" && step.action === "batch") {
+      const cur = Number(progress?.stepIndex);
+      const tot = Number(progress?.totalSteps);
+      const stepDesc = clip(progress?.stepLabel || progress?.stepAction || "", 18);
+      if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
+        return `批量操作浏览器 · ${cur}/${tot}${stepDesc ? ` · ${stepDesc}` : ""}`;
+      }
+      return "批量操作浏览器…";
+    }
+    if (step.name === "web_search") {
+      const q = clip(step.argsSummary, 28);
+      return q ? `联网搜索 · ${q}` : "联网搜索中…";
+    }
+    if (step.name === "browser") {
+      const act = String(step.action || "操作");
+      const arg = clip(step.argsSummary, 24);
+      return arg ? `操作浏览器 · ${act} · ${arg}` : `操作浏览器 · ${act}`;
+    }
+    if (step.name === "exec") {
+      const cmd = clip(step.argsSummary, 28);
+      return cmd ? `执行命令 · ${cmd}` : "执行命令中…";
+    }
+    if (step.name === "desktop") {
+      return `操作桌面 · ${step.action || "GUI"}`;
+    }
+    return `执行 ${formatToolBadgeLabel(step.name, step.action)}…`;
+  }
+  if (phase === "streaming") return "生成回复中…";
+  return "思考中…";
+}
+
 export function filterChatModels(models, query) {
   const list = Array.isArray(models)
     ? models.map((m) => (typeof m === "string" ? m.trim() : "")).filter(Boolean)
@@ -277,10 +322,14 @@ export function createChatController({
   const cfgClearOverrideBtn = document.getElementById("chatCfgClearOverrideBtn");
   const cfgFeedbackEl = document.getElementById("chatCfgFeedback");
 
-  // Messages & composer
+  // Messages, compact live running pill & composer
   const messagesEl = document.getElementById("chatMessages");
   const handoffNoticeEl = document.getElementById("chatHandoffNotice");
   const handoffReturnBtn = document.getElementById("chatHandoffReturnBtn");
+  const runPillEl = document.getElementById("chatRunPill");
+  const runStatusEl = document.getElementById("chatRunStatus");
+  const runTimerEl = document.getElementById("chatRunTimer");
+  const runStopBtn = document.getElementById("chatRunStopBtn");
   const inputEl = document.getElementById("chatInput");
   const attachScreenEl = document.getElementById("chatAttachScreen");
   const sendBtn = document.getElementById("chatSendBtn");
@@ -303,7 +352,57 @@ export function createChatController({
   let busy = false;
   let streamAbortController = null;
   let userStoppedActiveRun = false;
+  let runStartedAt = 0;
+  let runTimerHandle = null;
+  let activeRunPhase = "thinking";
+  let activeRunStep = null;
+  let activeRunProgress = null;
   let messages = [];
+
+  function updateRunPillUi() {
+    if (!runPillEl) return;
+    runPillEl.hidden = !busy;
+    if (!busy) return;
+    const text = formatLiveRunPillText({
+      phase: activeRunPhase,
+      step: activeRunStep,
+      progress: activeRunProgress,
+    });
+    if (runStatusEl) {
+      runStatusEl.textContent = text;
+      runStatusEl.title = text;
+    }
+    if (runTimerEl) {
+      runTimerEl.textContent = formatElapsedTimer(Date.now() - runStartedAt);
+    }
+  }
+
+  function startRunPill() {
+    runStartedAt = Date.now();
+    activeRunPhase = "thinking";
+    activeRunStep = null;
+    activeRunProgress = null;
+    if (runTimerHandle) clearInterval(runTimerHandle);
+    updateRunPillUi();
+    runTimerHandle = setInterval(() => {
+      if (!busy) {
+        stopRunPill();
+        return;
+      }
+      updateRunPillUi();
+    }, 500);
+  }
+
+  function stopRunPill() {
+    if (runTimerHandle) {
+      clearInterval(runTimerHandle);
+      runTimerHandle = null;
+    }
+    activeRunPhase = "thinking";
+    activeRunStep = null;
+    activeRunProgress = null;
+    if (runPillEl) runPillEl.hidden = true;
+  }
 
   function findProviderSpec(providerId) {
     return (configState?.providers || []).find((p) => p.id === providerId) || null;
@@ -671,6 +770,8 @@ export function createChatController({
       stopBtn.hidden = !busy;
       stopBtn.disabled = !busy;
     }
+    if (runStopBtn) runStopBtn.disabled = !busy;
+    if (runPillEl) runPillEl.hidden = !busy;
     if (inputEl) inputEl.disabled = disabled;
     if (clearBtn) clearBtn.disabled = disabled;
   }
@@ -688,12 +789,12 @@ export function createChatController({
       step.running ? "running" : step.handoff ? "handoff" : step.ok ? "ok" : "err"
     }`;
     badge.textContent = step.running
-      ? step.progressLabel || "执行中"
+      ? step.progressLabel || "…"
       : step.handoff
         ? "接管"
         : step.ok
-          ? "OK"
-          : "失败";
+          ? "✓"
+          : "✕";
     summary.appendChild(badge);
 
     const nameEl = document.createElement("span");
@@ -701,11 +802,14 @@ export function createChatController({
     nameEl.textContent = formatToolBadgeLabel(step.name, step.action);
     summary.appendChild(nameEl);
 
-    if (step.argsSummary) {
+    const briefPreview = step.running
+      ? step.argsSummary || ""
+      : step.argsSummary || step.summary || "";
+    if (briefPreview) {
       const argEl = document.createElement("span");
       argEl.className = "chat-step-arg";
-      argEl.textContent = step.argsSummary;
-      argEl.title = step.argsSummary;
+      argEl.textContent = briefPreview;
+      argEl.title = briefPreview;
       summary.appendChild(argEl);
     }
 
@@ -715,6 +819,12 @@ export function createChatController({
       msEl.textContent = formatStepMs(step.ms);
       summary.appendChild(msEl);
     }
+
+    const caret = document.createElement("span");
+    caret.className = "chat-step-caret";
+    caret.setAttribute("aria-hidden", "true");
+    caret.textContent = "▸";
+    summary.appendChild(caret);
 
     details.appendChild(summary);
 
@@ -830,7 +940,7 @@ export function createChatController({
           }
         }
 
-        if (msg.streaming) {
+        if (msg.streaming && !runPillEl) {
           const hasRunningStep = Boolean(msg.steps?.some((s) => s.running));
           const lastItem = renderItems[renderItems.length - 1];
           if (renderItems.length === 0 || hasRunningStep || lastItem?.type === "steps") {
@@ -1120,6 +1230,7 @@ export function createChatController({
     busy = true;
     userStoppedActiveRun = false;
     syncBusyUi();
+    startRunPill();
     renderMessages({ scrollToBottom: true });
 
     const ac = new AbortController();
@@ -1170,23 +1281,45 @@ export function createChatController({
             const deltaText = String(d.text || "");
             aiMsg.content += deltaText;
             appendChatTextSegment(aiMsg, deltaText);
+            activeRunPhase = "streaming";
+            activeRunStep = null;
+            activeRunProgress = null;
+            updateRunPillUi();
           } else if (ev.event === "tool_call") {
-            aiMsg.steps.push({
+            const newStep = {
               id: d.id,
               name: d.name,
               action: d.action,
               argsSummary: d.argsSummary || "",
               running: true,
               ok: false,
-            });
+            };
+            aiMsg.steps.push(newStep);
             appendChatStepSegment(aiMsg, d.id);
+            activeRunPhase = "tool";
+            activeRunStep = newStep;
+            activeRunProgress = null;
+            updateRunPillUi();
           } else if (ev.event === "tool_progress") {
             const target = aiMsg.steps.find((s) => s.id === d.id);
             if (target && target.running) {
               const cur = Number(d.stepIndex);
               const tot = Number(d.totalSteps);
-              const act = d.stepAction ? ` · ${String(d.stepAction)}` : "";
-              target.progressLabel = Number.isFinite(cur) && Number.isFinite(tot) && tot > 0 ? `${cur}/${tot}${act}` : "执行中";
+              const act = d.stepLabel
+                ? ` · ${String(d.stepLabel)}`
+                : d.stepAction
+                  ? ` · ${String(d.stepAction)}`
+                  : "";
+              target.progressLabel = Number.isFinite(cur) && Number.isFinite(tot) && tot > 0 ? `${cur}/${tot}${act}` : "…";
+              activeRunPhase = "tool";
+              activeRunStep = target;
+              activeRunProgress = {
+                stepIndex: d.stepIndex,
+                totalSteps: d.totalSteps,
+                stepAction: d.stepAction,
+                stepLabel: d.stepLabel,
+              };
+              updateRunPillUi();
             }
           } else if (ev.event === "tool_result") {
             const target = aiMsg.steps.find((s) => s.id === d.id);
@@ -1196,6 +1329,12 @@ export function createChatController({
             } else {
               aiMsg.steps.push({ ...d, running: false });
               appendChatStepSegment(aiMsg, d.id);
+            }
+            if (activeRunStep && activeRunStep.id === d.id) {
+              activeRunStep = null;
+              activeRunProgress = null;
+              activeRunPhase = "thinking";
+              updateRunPillUi();
             }
           } else if (ev.event === "handoff") {
             aiMsg.handoff = true;
@@ -1256,6 +1395,7 @@ export function createChatController({
       if (streamAbortController === ac) streamAbortController = null;
       userStoppedActiveRun = false;
       busy = false;
+      stopRunPill();
       syncBusyUi();
     }
   }
@@ -1379,6 +1519,7 @@ export function createChatController({
   cfgClearOverrideBtn?.addEventListener("click", () => void clearMemoryOverride());
   sendBtn?.addEventListener("click", () => void sendCurrentInput());
   stopBtn?.addEventListener("click", () => void stopActiveRun());
+  runStopBtn?.addEventListener("click", () => void stopActiveRun());
 
   handoffReturnBtn?.addEventListener("click", async () => {
     await onReturnToAgent?.();

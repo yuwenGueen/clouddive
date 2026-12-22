@@ -797,6 +797,7 @@ export function createChatAgent({
                   stepIndex: prog.stepIndex,
                   totalSteps: prog.totalSteps,
                   stepAction: prog.action,
+                  ...(prog.stepLabel ? { stepLabel: String(prog.stepLabel) } : {}),
                   status: prog.status,
                   ...(prog.ok !== undefined ? { ok: Boolean(prog.ok) } : {}),
                   ...(Number.isFinite(prog.ms) ? { ms: prog.ms } : {}),

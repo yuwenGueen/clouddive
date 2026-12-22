@@ -2,6 +2,8 @@
 // Pure browser ES Module (zero build tools); pure helpers are also unit-testable in Node.
 
 export const OVERLAY_STORAGE_KEY = "clouddive_viewer_overlay_visible";
+export const CURSOR_GLIDE_MIN_MS = 180;
+export const CURSOR_GLIDE_MAX_MS = 360;
 
 export function parseOverlayVisibilityParam(raw) {
   if (raw === null || raw === undefined) return null;
@@ -20,15 +22,120 @@ export function filterVisibleOverlays(items, visible) {
   return visible ? list : list.filter((item) => isProtectedOverlayItem(item));
 }
 
-export function loadInitialOverlayVisibility(params, storage = globalThis?.localStorage) {
+export function loadInitialOverlayVisibility(params, storage) {
   const fromUrl = parseOverlayVisibilityParam(params?.get?.("overlay"));
   if (fromUrl !== null) return fromUrl;
   try {
-    const saved = storage?.getItem?.(OVERLAY_STORAGE_KEY);
+    const store = storage !== undefined ? storage : (typeof window !== "undefined" ? window.localStorage : null);
+    const saved = store?.getItem?.(OVERLAY_STORAGE_KEY);
     if (saved === "0" || saved === "false") return false;
     if (saved === "1" || saved === "true") return true;
   } catch {}
   return true;
+}
+
+export function easeInOutCubic(t) {
+  const clamped = Math.max(0, Math.min(1, Number(t) || 0));
+  return clamped < 0.5
+    ? 4 * clamped * clamped * clamped
+    : 1 - Math.pow(-2 * clamped + 2, 3) / 2;
+}
+
+export function computeCursorGlideDuration(dx, dy) {
+  const dist = Math.hypot(Number(dx) || 0, Number(dy) || 0);
+  if (dist < 2) return 0;
+  return Math.round(
+    Math.max(CURSOR_GLIDE_MIN_MS, Math.min(CURSOR_GLIDE_MAX_MS, CURSOR_GLIDE_MIN_MS + Math.min(dist, 900) * 0.2)),
+  );
+}
+
+export function sampleCursorGlidePoint(from, to, progress, { reducedMotion = false } = {}) {
+  const fx = Number(from?.x) || 0;
+  const fy = Number(from?.y) || 0;
+  const tx = Number(to?.x) || 0;
+  const ty = Number(to?.y) || 0;
+  const t = Math.max(0, Math.min(1, Number(progress) || 0));
+  if (reducedMotion || t >= 1) return { x: tx, y: ty };
+  if (t <= 0) return { x: fx, y: fy };
+
+  const e = easeInOutCubic(t);
+  const dx = tx - fx;
+  const dy = ty - fy;
+  const dist = Math.hypot(dx, dy);
+  let arcX = 0;
+  let arcY = 0;
+  if (dist >= 24) {
+    const arcHeight = Math.min(20, dist * 0.055);
+    const sign = dx >= 0 ? -1 : 1;
+    const offset = Math.sin(Math.PI * e) * arcHeight * sign;
+    arcX = (-dy / dist) * offset;
+    arcY = (dx / dist) * offset;
+  }
+  return {
+    x: fx + dx * e + arcX,
+    y: fy + dy * e + arcY,
+  };
+}
+
+export function computeCursorPillPlacement(
+  x,
+  y,
+  deskW = 1280,
+  deskH = 800,
+  { pillWidth = 176, pillHeight = 26, margin = 8 } = {},
+) {
+  const px = Number(x) || 0;
+  const py = Number(y) || 0;
+  const w = Math.max(64, Number(deskW) || 1280);
+  const h = Math.max(64, Number(deskH) || 800);
+  const pw = Math.max(24, Number(pillWidth) || 176);
+  const ph = Math.max(18, Number(pillHeight) || 26);
+  const m = Math.max(0, Number(margin) || 8);
+
+  let left = 18;
+  let flipX = false;
+  if (px + left + pw > w - m) {
+    flipX = true;
+    left = -8;
+    // Ensure flipped pill never overflows left edge either
+    if (px + left - pw < m) {
+      left = Math.round(m + pw - px);
+    }
+  } else if (px + left < m) {
+    left = Math.round(m - px);
+  }
+
+  let top = 16;
+  let flipY = false;
+  if (py + top + ph > h - m) {
+    flipY = true;
+    top = -(ph + 4);
+    if (py + top < m) {
+      top = Math.round(m - py);
+    }
+  } else if (py + top < m) {
+    top = Math.round(m - py);
+  }
+
+  return {
+    left,
+    top,
+    flipX,
+    flipY,
+    transform: flipX ? "translateX(-100%)" : "",
+  };
+}
+
+function prefersReducedMotion() {
+  try {
+    return Boolean(
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function createOverlayRenderer({
@@ -45,7 +152,71 @@ export function createOverlayRenderer({
   let lastOverlayItems = [];
   let lastCursorClickKey = "";
   let cursorEl = null;
+  let cursorLabelEl = null;
+  let cursorPos = null;
+  let glideRafId = 0;
   const calloutEls = new Map();
+
+  function cancelCursorGlide() {
+    if (glideRafId && typeof cancelAnimationFrame === "function") {
+      try { cancelAnimationFrame(glideRafId); } catch {}
+    }
+    glideRafId = 0;
+  }
+
+  function ensureCursorElements() {
+    if (cursorEl) return;
+    cursorEl = document.createElement("div");
+    cursorEl.className = "skydive-cursor";
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("width", "24");
+    svg.setAttribute("height", "24");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M3 2L10.5 21L13.5 13.5L21 10.5L3 2Z");
+    path.setAttribute("fill", "#38bdf8");
+    path.setAttribute("stroke", "#08101c");
+    path.setAttribute("stroke-width", "1.8");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    cursorEl.appendChild(svg);
+
+    cursorLabelEl = document.createElement("div");
+    cursorLabelEl.className = "skydive-cursor-label";
+    cursorEl.appendChild(cursorLabelEl);
+    overlayCursorHost.appendChild(cursorEl);
+  }
+
+  function applyCursorPosition(px, py, deskW, deskH) {
+    cursorPos = { x: px, y: py };
+    cursorEl.style.transform = `translate(${px.toFixed(1)}px, ${py.toFixed(1)}px)`;
+    if (cursorLabelEl && cursorLabelEl.style.display !== "none") {
+      const measuredW = cursorLabelEl.offsetWidth > 0 ? cursorLabelEl.offsetWidth : 168;
+      const measuredH = cursorLabelEl.offsetHeight > 0 ? cursorLabelEl.offsetHeight : 24;
+      const place = computeCursorPillPlacement(px, py, deskW, deskH, {
+        pillWidth: measuredW,
+        pillHeight: measuredH,
+      });
+      cursorLabelEl.style.left = `${place.left}px`;
+      cursorLabelEl.style.top = `${place.top}px`;
+      cursorLabelEl.style.transform = place.transform;
+    }
+  }
+
+  function spawnClickHalo() {
+    if (!cursorEl) return;
+    const halo = document.createElement("div");
+    halo.className = "skydive-click-halo";
+    const ripple = document.createElement("div");
+    ripple.className = "skydive-ripple";
+    cursorEl.appendChild(halo);
+    cursorEl.appendChild(ripple);
+    setTimeout(() => {
+      halo.remove();
+      ripple.remove();
+    }, 660);
+  }
 
   function render(items) {
     syncOverlayRect?.();
@@ -176,32 +347,52 @@ export function createOverlayRenderer({
     }
 
     if (cursorItem) {
-      if (!cursorEl) {
-        cursorEl = document.createElement("div");
-        cursorEl.className = "skydive-cursor";
-        cursorEl.innerHTML =
-          `<svg width="24" height="24" viewBox="0 0 24 24" fill="none">` +
-          `<path d="M3 2L10.5 21L13.5 13.5L21 10.5L3 2Z" fill="#38bdf8" stroke="#08101c" stroke-width="2" stroke-linejoin="round"/></svg>` +
-          `<div class="skydive-cursor-label"></div>`;
-        overlayCursorHost.appendChild(cursorEl);
-      }
+      ensureCursorElements();
       cursorEl.style.display = "block";
-      cursorEl.style.transform = `translate(${cursorItem.x}px, ${cursorItem.y}px)`;
-      const lbl = cursorEl.querySelector(".skydive-cursor-label");
-      lbl.textContent = cursorItem.label || "AI";
-      lbl.style.display = cursorItem.label ? "block" : "none";
-      lbl.style.left = cursorItem.x > Math.max(120, deskW - 240) ? "-6px" : "18px";
-      lbl.style.top = cursorItem.y > Math.max(60, deskH - 40) ? "-24px" : "14px";
-      lbl.style.transform = cursorItem.x > Math.max(120, deskW - 240) ? "translateX(-100%)" : "";
+      const labelText = String(cursorItem.label || "").trim();
+      cursorLabelEl.textContent = labelText;
+      cursorLabelEl.style.display = labelText ? "block" : "none";
+
       const clickKey = `${cursorItem.createdAt || 0}:${cursorItem.clickSeq || 0}`;
-      if (cursorItem.click && clickKey !== lastCursorClickKey) {
+      const shouldPulseClick = Boolean(cursorItem.click && clickKey !== lastCursorClickKey);
+      if (shouldPulseClick) {
         lastCursorClickKey = clickKey;
-        const ripple = document.createElement("div");
-        ripple.className = "skydive-ripple";
-        cursorEl.appendChild(ripple);
-        setTimeout(() => ripple.remove(), 650);
+      }
+
+      const targetX = Number(cursorItem.x) || 0;
+      const targetY = Number(cursorItem.y) || 0;
+      const reduced = prefersReducedMotion();
+      const canGlide = Boolean(cursorPos && !reduced && typeof requestAnimationFrame === "function");
+      const duration = canGlide
+        ? computeCursorGlideDuration(targetX - cursorPos.x, targetY - cursorPos.y)
+        : 0;
+
+      cancelCursorGlide();
+      if (duration > 0) {
+        const startPos = { x: cursorPos.x, y: cursorPos.y };
+        const endPos = { x: targetX, y: targetY };
+        const startTime = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const step = (nowTs) => {
+          const now = typeof nowTs === "number" ? nowTs : (typeof performance !== "undefined" ? performance.now() : Date.now());
+          const progress = Math.max(0, Math.min(1, (now - startTime) / duration));
+          const pt = sampleCursorGlidePoint(startPos, endPos, progress, { reducedMotion: false });
+          applyCursorPosition(pt.x, pt.y, deskW, deskH);
+          if (progress < 1) {
+            glideRafId = requestAnimationFrame(step);
+          } else {
+            glideRafId = 0;
+            applyCursorPosition(endPos.x, endPos.y, deskW, deskH);
+            if (shouldPulseClick) spawnClickHalo();
+          }
+        };
+        glideRafId = requestAnimationFrame(step);
+      } else {
+        applyCursorPosition(targetX, targetY, deskW, deskH);
+        if (shouldPulseClick) spawnClickHalo();
       }
     } else if (cursorEl) {
+      cancelCursorGlide();
+      cursorPos = null;
       cursorEl.style.display = "none";
     }
   }

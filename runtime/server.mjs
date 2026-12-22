@@ -991,6 +991,59 @@ const BROWSER_OVERLAY_ACTIONS = new Set([
 ]);
 
 const BROWSER_CLICK_ACTIONS = new Set(["click", "double_click", "right_click"]);
+const BROWSER_NAVIGATION_CALLOUT_ACTIONS = new Set(["open", "new_tab"]);
+
+function formatCompactCursorLabel(action, args = {}) {
+  const act = normalizeBrowserAction(action);
+  if (act === "click" || act === "double_click" || act === "right_click") {
+    const isDouble = act === "double_click" || Boolean(args.double);
+    const isRight = act === "right_click" || args.button === "right";
+    if (isRight) return "右键点击";
+    const targetTxt =
+      typeof args.text === "string" && args.text.trim()
+        ? truncateLabel(args.text, 7)
+        : typeof args.name === "string" && args.name.trim()
+          ? truncateLabel(args.name, 7)
+          : "";
+    if (isDouble) return targetTxt ? `双击「${targetTxt}」` : "双击元素";
+    return targetTxt ? `点击「${targetTxt}」` : "点击元素";
+  }
+  // Never echo args.value / args.content / args.text on fill/type so secrets never appear on screen.
+  if (act === "fill") return "填写内容";
+  if (act === "type") return "输入内容";
+  if (act === "hover") {
+    const targetTxt =
+      typeof args.text === "string" && args.text.trim()
+        ? truncateLabel(args.text, 7)
+        : typeof args.name === "string" && args.name.trim()
+          ? truncateLabel(args.name, 7)
+          : "";
+    return targetTxt ? `悬停「${targetTxt}」` : "悬停元素";
+  }
+  if (act === "select") return "选择选项";
+  if (act === "scroll") {
+    const dir = String(args.direction || "down").trim().toLowerCase();
+    if (dir === "up") return "向上滚动";
+    if (dir === "left") return "向左滚动";
+    if (dir === "right") return "向右滚动";
+    return "向下滚动";
+  }
+  if (act === "press") {
+    const key = truncateLabel(args.key || args.keys || "", 8);
+    return key ? `按键 ${key}` : "按键操作";
+  }
+  if (act === "open") return "打开页面";
+  if (act === "new_tab") return "新建标签";
+  if (act === "wait") return "等待页面";
+  if (act === "dialog") return args.accept === false ? "取消弹窗" : "确认弹窗";
+  if (act === "fetch") return "请求数据";
+  if (act === "switch_tab") return "切换标签";
+  if (act === "close_tab") return "关闭标签";
+  if (act === "reload") return "刷新页面";
+  if (act === "back") return "返回上页";
+  if (act === "forward") return "前进下页";
+  return truncateLabel(act || "操作", 12);
+}
 
 function normalizeBrowserAction(raw) {
   const act = String(raw || "").trim().toLowerCase();
@@ -1221,7 +1274,7 @@ function emitAutoActionOverlay(source, args, { quiet = false } = {}) {
                 ? `Focus window: ${String(args.window || "").slice(0, 60)}`
                 : "Typing on desktop...";
       items.push({ type: "callout", text: summary, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS });
-    } else if (source === "browser" && BROWSER_OVERLAY_ACTIONS.has(action)) {
+    } else if (source === "browser" && BROWSER_NAVIGATION_CALLOUT_ACTIONS.has(action)) {
       const summary = formatBrowserSummary(action, args);
       if (summary) {
         items.push({ type: "callout", text: summary, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS });
@@ -1255,7 +1308,9 @@ function emitBrowserResultOverlay(args, hint, { quiet = false } = {}) {
   if (!Number.isFinite(hx) || !Number.isFinite(hy)) return;
   const action = normalizeBrowserAction(args.action);
   const explicitLabel = extractOverlayLabel(args);
-  const cursorLabel = truncateLabel(explicitLabel || formatBrowserSummary(action, args) || `Browser ${action}`, 48);
+  const cursorLabel = explicitLabel
+    ? truncateLabel(explicitLabel, 48)
+    : formatCompactCursorLabel(action, args);
   const items = [
     {
       type: "cursor",
@@ -1267,7 +1322,9 @@ function emitBrowserResultOverlay(args, hint, { quiet = false } = {}) {
       ttlMs: AUTO_CURSOR_TTL_MS,
     },
   ];
-  const box = hint.box;
+  // Only render a highlight box when explicit --intent/label was requested, keeping routine
+  // interactions restrained and unobtrusive.
+  const box = explicitLabel ? hint.box : null;
   if (box && typeof box === "object") {
     const bx = typeof box.x === "boolean" ? NaN : Number(box.x);
     const by = typeof box.y === "boolean" ? NaN : Number(box.y);
@@ -1932,10 +1989,12 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         streamHub.notifyActivity();
       }
       emitAutoActionOverlay("browser", stepArgs, { quiet: stepQuiet });
+      const stepLabel = extractOverlayLabel(stepArgs) || formatCompactCursorLabel(item.action, stepArgs);
       emitProgress({
         stepIndex: i + 1,
         totalSteps,
         action: item.action,
+        stepLabel,
         status: "running",
       });
 
@@ -2041,6 +2100,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         stepIndex: i + 1,
         totalSteps,
         action: item.action,
+        stepLabel,
         status: stepOk ? "ok" : "error",
         ok: stepOk,
         ms: stepMs,

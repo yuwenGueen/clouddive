@@ -910,12 +910,13 @@ try {
   assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Opening local file");
   assert.equal(JSON.stringify(ov.items).includes("private-key"), false);
 
-  // (ii) fill / type NEVER echo value, content, or text (even as fallback) in callout or cursor
-  for (const [bArgs, expectedText, secret] of [
-    [{ action: "fill", ref: 8, value: "P@ssw0rd-Fill!" }, "Filling #ref 8...", "P@ssw0rd-Fill!"],
-    [{ action: "type", ref: 9, content: "Secret-Content-1!" }, "Typing in #ref 9...", "Secret-Content-1!"],
-    [{ action: "type", text: "Secret-Fallback-2!" }, "Typing in field...", "Secret-Fallback-2!"],
-    [{ action: "fill", text: "Secret-Fallback-3!" }, "Filling field...", "Secret-Fallback-3!"],
+  // (ii) fill / type NEVER echo value, content, or text (even as fallback) in cursor or overlay,
+  //      and without explicit intent emit ONLY lightweight cursor (no top callout or target-box)
+  for (const [bArgs, expectedCursorLabel, secret] of [
+    [{ action: "fill", ref: 8, value: "P@ssw0rd-Fill!" }, "填写内容", "P@ssw0rd-Fill!"],
+    [{ action: "type", ref: 9, content: "Secret-Content-1!" }, "输入内容", "Secret-Content-1!"],
+    [{ action: "type", text: "Secret-Fallback-2!" }, "输入内容", "Secret-Fallback-2!"],
+    [{ action: "fill", text: "Secret-Fallback-3!" }, "填写内容", "Secret-Fallback-3!"],
   ]) {
     await clearOverlays();
     nextBrowserRpcReply = async (args) => ({
@@ -931,14 +932,15 @@ try {
     ov = await getOverlays();
     const rawJson = JSON.stringify(ov.items);
     assert.equal(rawJson.includes(secret), false, `Secret leaked into overlay for ${JSON.stringify(bArgs)}: ${rawJson}`);
-    assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, expectedText);
+    assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, `Routine ${bArgs.action} without intent must not pop top callout`);
+    assert.equal(ov.items.some((it) => it.id === "ai-target-box"), false, `Routine ${bArgs.action} without intent must not draw target-box`);
     const cur = ov.items.find((it) => it.type === "cursor");
     assert.ok(cur && cur.x === 420 && cur.y === 310 && cur.click === false && cur.ttlMs === 4000);
-    const box = ov.items.find((it) => it.id === "ai-target-box");
-    assert.ok(box && box.pulse === false && box.ttlMs === 2000 && box.width === 240 && box.height === 40);
+    assert.equal(cur.label, expectedCursorLabel);
   }
 
-  // (iii) click with _overlay emits click ripple cursor + box and clamps coords; missing _overlay omits cursor cleanly
+  // (iii) click with explicit intent emits top callout + click ripple cursor + target-box;
+  //       click without intent stays restrained (cursor pill only, no top callout/box)
   await clearOverlays();
   nextBrowserRpcReply = async () => ({
     exitCode: 0,
@@ -955,13 +957,15 @@ try {
   let clickCur = ov.items.find((it) => it.type === "cursor");
   assert.ok(clickCur && clickCur.x === 520 && clickCur.y === 340 && clickCur.click === true && clickCur.button === "left");
   assert.equal(clickCur.label, "Open Billing Settings");
+  const clickBox = ov.items.find((it) => it.id === "ai-target-box");
+  assert.ok(clickBox && clickBox.pulse === false && clickBox.ttlMs === 2000 && clickBox.width === 80 && clickBox.height === 40);
 
-  // right-click & double-click summaries + button flag + fallback omission
+  // right-click & double-click without intent: restrained (no callout/box), button flag + clamp + fallback omission
   await clearOverlays();
   resetAutoReply();
   await postBrowser({ action: "click", ref: 6, double: true });
   ov = await getOverlays();
-  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Double-clicking #ref 6");
+  assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, "Double-click without intent must not pop top callout");
   assert.equal(ov.items.some((it) => it.type === "cursor"), false, "Missing _overlay must omit browser cursor");
 
   await clearOverlays();
@@ -972,39 +976,45 @@ try {
   });
   await postBrowser({ action: "click", ref: 7, button: "right" });
   ov = await getOverlays();
-  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Right-clicking #ref 7");
+  assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, "Right-click without intent must not pop top callout");
   clickCur = ov.items.find((it) => it.type === "cursor");
   assert.ok(clickCur && clickCur.x === 1280 && clickCur.y === 800 && clickCur.click === true && clickCur.button === "right");
+  assert.equal(clickCur.label, "右键点击");
 
-  // coordinate-based browser click does NOT emit raw un-offset viewport coords when _overlay is absent
+  // coordinate-based browser click without intent stays quiet when _overlay is absent
   await clearOverlays();
   resetAutoReply();
   await postBrowser({ action: "click", x: 100, y: 200 });
   ov = await getOverlays();
   assert.equal(ov.items.some((it) => it.type === "cursor"), false);
-  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Clicking (100, 200)");
+  assert.equal(ov.items.some((it) => it.id === "ai-callout"), false);
 
-  // (iv) other interactive/navigation summaries
-  for (const [bArgs, expectedText] of [
-    [{ action: "hover", text: "Account" }, 'Hovering "Account"'],
-    [{ action: "scroll", direction: "up" }, "Scrolling up"],
-    [{ action: "press", key: "Control+k" }, "Pressing Control+k"],
-    [{ action: "select", ref: 4, value: "opt-a" }, "Selecting option on #ref 4"],
-    [{ action: "upload", paths: ["/tmp/a.txt", "/tmp/b.txt"] }, "Uploading 2 files..."],
-    [{ action: "back" }, "Going back"],
-    [{ action: "forward" }, "Going forward"],
-    [{ action: "reload" }, "Reloading page"],
-    [{ action: "switch_tab", index: 2 }, "Switching to tab 2"],
-    [{ action: "switch_tab", url: "https://example.com/inbox?sid=hidden" }, "Switching tab: https://example.com/inbox"],
-    [{ action: "new_tab", url: "https://example.com/docs?k=secret" }, "New tab: https://example.com/docs"],
-    [{ action: "close_tab", index: 1 }, "Closing tab 1"],
+  // (iv) new_tab keeps lightweight navigation callout (redacted), while routine non-navigation actions
+  //      stay quiet on top callout unless explicit intent is provided
+  await clearOverlays();
+  await postBrowser({ action: "new_tab", url: "https://example.com/docs?k=secret" });
+  ov = await getOverlays();
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "New tab: https://example.com/docs");
+  assert.equal(JSON.stringify(ov.items).includes("secret"), false);
+
+  for (const bArgs of [
+    { action: "hover", text: "Account" },
+    { action: "scroll", direction: "up" },
+    { action: "press", key: "Control+k" },
+    { action: "select", ref: 4, value: "opt-a" },
+    { action: "upload", paths: ["/tmp/a.txt", "/tmp/b.txt"] },
+    { action: "back" },
+    { action: "forward" },
+    { action: "reload" },
+    { action: "switch_tab", index: 2 },
+    { action: "switch_tab", url: "https://example.com/inbox?sid=hidden" },
+    { action: "close_tab", index: 1 },
   ]) {
     await clearOverlays();
     await postBrowser(bArgs);
     ov = await getOverlays();
-    assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, expectedText, `Unexpected summary for ${JSON.stringify(bArgs)}`);
+    assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, `Routine ${bArgs.action} without intent must stay quiet on top callout`);
     assert.equal(JSON.stringify(ov.items).includes("hidden"), false);
-    assert.equal(JSON.stringify(ov.items).includes("secret"), false);
   }
 
   // (v) pure read-only actions stay silent unless explicit intent is provided
@@ -1053,11 +1063,11 @@ try {
   assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, "Auto ai-callout must be suppressed while handoff-callout is active");
   assert.equal(ov.items.find((it) => it.id === "handoff-callout")?.text, "Please sign in");
 
-  //      - deleting handoff-callout restores auto browser callouts
+  //      - deleting handoff-callout restores auto navigation callouts
   await fetch(`http://127.0.0.1:${gwPort}/overlay?id=handoff-callout`, { method: "DELETE", headers: auth });
-  await postBrowser({ action: "reload" });
+  await postBrowser({ action: "open", url: "https://example.com/dashboard" });
   ov = await getOverlays();
-  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Reloading page");
+  assert.equal(ov.items.find((it) => it.id === "ai-callout")?.text, "Opening https://example.com/dashboard");
 
   //      - anonymous warning callout (default id ai-callout) is also not overwritten by auto callouts
   await clearOverlays();
