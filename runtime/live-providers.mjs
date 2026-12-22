@@ -60,7 +60,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
   {
     name: "browser",
     description:
-      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, type, press, scroll, evaluate, back, forward, reload, tabs, switch_tab, close_tab). ALWAYS use browser(action='open', url='https://...') to open websites or search via China-direct Bing (https://cn.bing.com/search?q=...). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
+      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, fill, type, press, scroll, hover, select, wait, evaluate, back, forward, reload, tabs, switch_tab, close_tab, batch). For deterministic multi-step sequences (clicking multiple tabs/channels, filling forms, opening-reading-closing items), prefer action='batch' with steps=[...] (max 40) to run consecutively inside the container with zero LLM round-trip delay and live cursor feedback. ALWAYS use browser(action='open', url='https://...') to open websites or search via China-direct Bing (https://cn.bing.com/search?q=...). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
     behavior: "NON_BLOCKING",
     parameters: {
       type: "OBJECT",
@@ -68,7 +68,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         action: {
           type: "STRING",
           description:
-            "Required. One of: open, new_tab, snapshot, read, click, fill, type, press, scroll, hover, tabs, switch_tab, close_tab, evaluate, back, forward, reload, screenshot",
+            "Required. One of: open, new_tab, snapshot, read, click, fill, type, press, scroll, hover, select, wait, tabs, switch_tab, close_tab, evaluate, back, forward, reload, screenshot, batch",
         },
         url: { type: "STRING", description: "Full http(s) URL to open when action='open' (e.g. https://example.com or https://cn.bing.com/search?q=...)" },
         index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
@@ -77,8 +77,19 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         text: { type: "STRING", description: "Visible text target for click/hover (or URL/title substring for switch_tab; fallback text to type/fill)" },
         value: { type: "STRING", description: "Text to type or fill when action='type' or 'fill'" },
         key: { type: "STRING", description: "Key to press" },
+        seconds: { type: "NUMBER", description: "Seconds to wait when action='wait' (0..10 in batch)" },
         script: { type: "STRING", description: "JavaScript snippet for evaluate" },
         submit: { type: "BOOLEAN", description: "Press Enter after typing" },
+        steps: {
+          type: "ARRAY",
+          description:
+            "Ordered list of browser step objects (max 40, no nested batch) when action='batch', e.g. [{\"action\":\"click\",\"ref\":3},{\"action\":\"wait\",\"seconds\":1},{\"action\":\"click\",\"ref\":8}]",
+          items: { type: "OBJECT" },
+        },
+        continue_on_error: {
+          type: "BOOLEAN",
+          description: "For action='batch': continue executing subsequent steps if one step fails (default false)",
+        },
         intent: { type: "STRING", description: "Short human-readable description shown on Skydive overlay (auto-summarized when omitted)" },
       },
       required: ["action"],
@@ -227,7 +238,7 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。规则：" +
       "1）严禁嘴炮与编造：凡是要搜索、打开网页、安装软件或执行命令，必须在同一轮立刻发起对应工具调用（web_search / browser / exec / desktop），严禁只口头说“我这就去/马上试/换个方式”却不调用工具；更严禁没执行搜索就声称“搜到了”或凭记忆编造软件包名与命令。" +
       "2）合理分工（搜索优先 web_search，交互再用 browser）：查资料、安装命令、CLI 用法、文档、报错、新闻或问答时，优先一步直接调用 web_search(query=...) 拿到真实标题、链接和摘要，不必重型开浏览器；只有需要交互、登录、看视频、填表或操作具体网页时才用 browser(action='open', url='https://...')（例如 https://example.com；若确需在浏览器里搜索，默认优先国内直连 Bing：https://cn.bing.com/search?q=关键词）。严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
-      "3）浏览器连贯操作：每次调用 browser 的 open/new_tab/click/fill/type/press/switch_tab/back/forward/reload 后，回执会自动附带页面正文摘录 excerpt 与核心可交互元素 elements（含最新 ref），你可以直接据此连续用 browser(action='click'|'fill'|'type', ref=...) 精准推进；若元素不在列表里或 ref 过期，再调用 browser(action='snapshot') 获取完整 ref，或使用快捷键（如 browser(action='press', key='Control+k')）；不要盲猜 CSS selector，也不要轻易退回 desktop 盲点坐标。" +
+      "3）浏览器连贯操作：每次调用 browser 的 open/new_tab/click/fill/type/press/switch_tab/back/forward/reload 后，回执会自动附带页面正文摘录 excerpt 与核心可交互元素 elements（含最新 ref），你可以直接据此连续用 browser(action='click'|'fill'|'type', ref=...) 精准推进；面对依次点击多个标签/频道、连续填表翻页、批量打开浏览等确定性多步操作，优先用 browser(action='batch', steps=[...]) 一次连贯执行（中间穿插 wait 0.5~1.5s），免去一步一停；若元素不在列表里或 ref 过期，再调用 browser(action='snapshot') 获取完整 ref，或使用快捷键（如 browser(action='press', key='Control+k')）；不要盲猜 CSS selector，也不要轻易退回 desktop 盲点坐标。" +
       "4）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
       "5）如实汇报结果与基于真实报错自纠：严禁在工具返回成功前声称已经完成！必须严格依据工具返回的 ok、results、exitCode、stderr/stdout、url、excerpt、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false），先简短如实说明真实报错原因，并立刻换更可靠的方式重试（例如先 web_search 查正确安装命令、snapshot 获取真实 ref、或依据 stderr 修正命令），不要盲目重复同样的失败调用或瞎猜权限。" +
       "6）防杂音误触发：如果听到的像是旁边人闲聊、环境串音或语义不完整的语音片段，不要擅自执行搜索、打开网站、安装软件或运行命令，简短确认或保持安静等待即可。" +
@@ -239,7 +250,7 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     "Speak concisely and naturally in the user's language. Rules: " +
     "1) No empty promises or fabrication: whenever you intend to search, open a webpage, install software, or run a command, invoke the corresponding tool (`web_search` / `browser` / `exec` / `desktop`) immediately in the SAME turn. Never merely say 'let me do that now' or 'retrying' without calling a tool, and never claim you found search results or invent package names from memory without actually executing a tool. " +
     "2) Tool routing (prefer `web_search` for lookup, `browser` for interaction): for docs, install commands, CLI usage, error lookup, news, or Q&A, call `web_search(query=...)` first in ONE step to get real titles, URLs, and snippets. Use `browser(action='open', url='https://...')` (e.g. https://example.com) only when you need to interact with a page, sign in, or watch/inspect a site (when searching inside a browser, prefer China-direct Bing: `https://cn.bing.com/search?q=...`). NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
-    "3) Fast browser follow-ups: `browser` actions (`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload`) automatically return a visible text `excerpt` and top interactive `elements` with live `ref` IDs so you can immediately continue with `click`/`fill`/`type` using `ref`; call `browser(action='snapshot')` if you need more elements or a refreshed ref, or use page shortcuts like `browser(action='press', key='Control+k')`. Do not guess CSS selectors or fall back to blind `desktop` coordinate clicks. " +
+    "3) Fast browser follow-ups: `browser` actions (`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload`) automatically return a visible text `excerpt` and top interactive `elements` with live `ref` IDs so you can immediately continue with `click`/`fill`/`type` using `ref`; for deterministic multi-step sequences (clicking several tabs/channels, filling multiple form fields, paginating), prefer a single `browser(action='batch', steps=[...])` call (interleaving short 0.5-1.5s `wait` steps) instead of pausing between each click; call `browser(action='snapshot')` if you need more elements or a refreshed ref, or use page shortcuts like `browser(action='press', key='Control+k')`. Do not guess CSS selectors or fall back to blind `desktop` coordinate clicks. " +
     "4) For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. " +
     "5) Report real results only: never claim an action succeeded before receiving ok=true and verifying the screen. If a tool returns ok=false, read the real error / exitCode / stderr, report it honestly, and immediately retry with a better approach (e.g. `web_search` for the real install command, `snapshot` for fresh refs, or fixing the command from stderr). " +
     "6) Background chatter guard: if the audio sounds like ambient background conversation or an incomplete fragment, do NOT autonomously search, open websites, install software, or run commands — briefly ask to confirm or wait quietly. " +
@@ -362,7 +373,33 @@ const VALID_BROWSER_ACTIONS = new Set([
   "wait",
   "url",
   "title",
+  "batch",
 ]);
+
+const VALID_BROWSER_BATCH_STEP_ACTIONS = new Set([
+  "open",
+  "new_tab",
+  "close_tab",
+  "click",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "hover",
+  "select",
+  "wait",
+  "back",
+  "forward",
+  "reload",
+  "switch_tab",
+  "read",
+  "snapshot",
+  "url",
+  "title",
+  "evaluate",
+]);
+
+const MAX_BROWSER_BATCH_STEPS = 40;
 
 const VALID_DESKTOP_ACTIONS = new Set([
   "screenshot",
@@ -453,6 +490,51 @@ export function normalizeCopilotToolCall(name, args = {}) {
       throw new Error(
         'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://example.com"}.',
       );
+    }
+    if (normalized.action === "batch") {
+      if (!Array.isArray(normalized.steps) || normalized.steps.length === 0) {
+        throw new Error(
+          'Missing required non-empty \'steps\' array for browser batch. Example: {"action":"batch","steps":[{"action":"click","ref":1},{"action":"wait","seconds":1}]}.',
+        );
+      }
+      if (normalized.steps.length > MAX_BROWSER_BATCH_STEPS) {
+        throw new Error(`browser batch supports at most ${MAX_BROWSER_BATCH_STEPS} steps (got ${normalized.steps.length}).`);
+      }
+      const normSteps = [];
+      for (let i = 0; i < normalized.steps.length; i += 1) {
+        const rawStep = normalized.steps[i];
+        if (!rawStep || typeof rawStep !== "object" || Array.isArray(rawStep)) {
+          throw new Error(`browser batch step #${i + 1} must be an object.`);
+        }
+        const rawStepAct = typeof rawStep.action === "string" ? rawStep.action.trim().toLowerCase() : "";
+        let stepAct = rawStepAct;
+        if (stepAct === "goto" || stepAct === "navigate" || stepAct === "visit") stepAct = "open";
+        else if (stepAct === "eval") stepAct = "evaluate";
+        if (stepAct === "batch") {
+          throw new Error(`browser batch step #${i + 1}: nested 'batch' is not allowed.`);
+        }
+        if (!stepAct || !VALID_BROWSER_BATCH_STEP_ACTIONS.has(stepAct)) {
+          throw new Error(`browser batch step #${i + 1}: invalid action '${rawStepAct}'.`);
+        }
+        const cleanStep = { ...rawStep, action: stepAct };
+        if (stepAct === "open" && !String(cleanStep.url || cleanStep.target || "").trim()) {
+          throw new Error(`browser batch step #${i + 1}: missing required 'url' for open.`);
+        }
+        if ((stepAct === "type" || stepAct === "fill") && cleanStep.value == null) {
+          if (cleanStep.content != null) cleanStep.value = String(cleanStep.content);
+          else if (cleanStep.text != null) cleanStep.value = String(cleanStep.text);
+        }
+        if ((stepAct === "switch_tab" || stepAct === "close_tab") && cleanStep.index === undefined) {
+          if (cleanStep.tab !== undefined) cleanStep.index = cleanStep.tab;
+          else if (cleanStep.ref !== undefined) cleanStep.index = cleanStep.ref;
+        }
+        normSteps.push(cleanStep);
+      }
+      normalized.steps = normSteps;
+      if (normalized.continue_on_error !== undefined) {
+        normalized.continue_on_error = Boolean(normalized.continue_on_error);
+      }
+      return { name: "browser", args: normalized };
     }
     if ((normalized.action === "type" || normalized.action === "fill") && normalized.value == null) {
       if (normalized.content != null) normalized.value = String(normalized.content);

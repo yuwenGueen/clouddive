@@ -7,7 +7,12 @@ import { createConnection } from "node:net";
 export function createAutomationClient({ socketPath, defaultTimeoutMs = 90_000 } = {}) {
   let reqSeq = 0;
 
-  function call(method, params = {}, { timeoutMs = defaultTimeoutMs } = {}) {
+  function call(method, params = {}, { timeoutMs = defaultTimeoutMs, signal = null } = {}) {
+    if (signal?.aborted) {
+      const abortErr = new Error(`Automation RPC '${method}' aborted.`);
+      abortErr.name = "AbortError";
+      return Promise.reject(abortErr);
+    }
     const id = ++reqSeq;
     const wire = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
 
@@ -16,14 +21,27 @@ export function createAutomationClient({ socketPath, defaultTimeoutMs = 90_000 }
       let settled = false;
       let buffer = "";
 
+      const onAbort = () => {
+        const abortErr = new Error(`Automation RPC '${method}' aborted.`);
+        abortErr.name = "AbortError";
+        finish(abortErr);
+      };
+
       const finish = (err, value) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (signal) {
+          try { signal.removeEventListener("abort", onAbort); } catch {}
+        }
         try { sock.destroy(); } catch {}
         if (err) reject(err);
         else resolve(value);
       };
+
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
 
       const timer = setTimeout(() => {
         finish(new Error(`Automation RPC '${method}' timed out after ${timeoutMs}ms`));

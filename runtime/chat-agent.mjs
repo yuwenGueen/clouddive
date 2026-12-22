@@ -41,7 +41,8 @@ export function buildChatSystemPrompt(desktopSize = null) {
     "4. 禁止泄露凭证：绝不尝试读取或回显系统密钥、环境变量 Token 或认证凭据。\n" +
     "5. 持久化 CLI 路径：手动下载或安装的 CLI 二进制文件优先放到 `/workspace/.clouddive/local/bin/`（已在 `PATH` 中且会随加密存档持久化），避免装到容器重启会被清空的 `/usr/local/bin/`。\n" +
     "6. 阻塞式 OAuth / 扫码登录：执行会阻塞等待回调的登录命令（如 `lark-cli config init --new`、`gh auth login` 等）时，必须后台保活并重定向日志（例如 `nohup <cmd> > /tmp/auth.log 2>&1 </dev/null & sleep 2 && cat /tmp/auth.log`），拿到授权链接后用 `browser(action='open')` 打开并调用 `control(action='user')` 交给人扫码，严禁用 `timeout` 杀掉轮询进程。\n" +
-    "7. 高效读取项目文档：读取开源项目 README / Releases / 文档数据时，优先使用 `exec` 配合 `curl` 调用 GitHub API / `raw.githubusercontent.com`，或直接用 `browser(action='read')`，不要在复杂网页文件树里连续盲点 `ref` 消耗迭代步数。"
+    "7. 高效读取项目文档：读取开源项目 README / Releases / 文档数据时，优先使用 `exec` 配合 `curl` 调用 GitHub API / `raw.githubusercontent.com`，或直接用 `browser(action='read')`，不要在复杂网页文件树里连续盲点 `ref` 消耗迭代步数。\n" +
+    "8. 浏览器批量连跑（告别一步一停）：面对「依次点击多个频道/标签、连续打开-浏览-关闭多个条目、批量填表翻页」等确定性多步网页操作，**优先使用 `browser(action='batch', steps=[...])`** 一次性下发整串动作（最多 40 步，中间穿插 `{\"action\":\"wait\",\"seconds\":0.8}` 等 0.5~1.5s 短等待，遍历场景可配 `continue_on_error: true`），在容器本地毫秒连跑并实时展示光标轨迹，仅末步采集页面上下文，大幅降低延迟。"
   );
 }
 
@@ -75,6 +76,15 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
       } catch {
         return clean(args.url || "", 110);
       }
+    }
+    if (act === "batch") {
+      const steps = Array.isArray(args.steps) ? args.steps : [];
+      const preview = steps
+        .slice(0, 4)
+        .map((s) => String(s?.action || "?"))
+        .join(" → ");
+      const suffix = steps.length > 4 ? " → …" : "";
+      return `${steps.length} 步连跑${preview ? ` (${preview}${suffix})` : ""}`;
     }
     if (act === "fill" || act === "type") {
       // Never echo typed/filled text in UI logs in case it is sensitive.
@@ -137,6 +147,19 @@ export function summarizeToolResult(name, action, out = {}, secrets = []) {
     return `返回 ${results.length} 条结果${topTitles ? `：${topTitles}` : ""}`;
   }
   if (name === "browser") {
+    if (action === "batch") {
+      const doneCount = Number.isInteger(out.completedSteps) ? out.completedSteps : (Array.isArray(out.results) ? out.results.length : 0);
+      const totalCount = Number.isInteger(out.totalSteps) ? out.totalSteps : doneCount;
+      const pieces = [`完成 ${doneCount}/${totalCount} 步`];
+      if (Number.isInteger(out.failedSteps) && out.failedSteps > 0) {
+        pieces.push(`${out.failedSteps} 步失败`);
+      }
+      const title = clean(out.title || "", 50);
+      const url = clean(out.url || "", 70);
+      if (title) pieces.push(title);
+      else if (url) pieces.push(url);
+      return pieces.join(" · ");
+    }
     const title = clean(out.title || "", 60);
     const url = clean(out.url || "", 80);
     const elemCount = Array.isArray(out.elements) ? out.elements.length : 0;
@@ -763,7 +786,23 @@ export function createChatAgent({
               iteration: iterations,
             });
 
-            const rawRes = await executeTool(normName, normArgs, { signal: controller.signal });
+            const rawRes = await executeTool(normName, normArgs, {
+              signal: controller.signal,
+              onProgress: (prog) => {
+                if (!prog || typeof prog !== "object" || controller.signal.aborted) return;
+                emit("tool_progress", {
+                  id: tc.id,
+                  name: normName,
+                  action: actionLabel,
+                  stepIndex: prog.stepIndex,
+                  totalSteps: prog.totalSteps,
+                  stepAction: prog.action,
+                  status: prog.status,
+                  ...(prog.ok !== undefined ? { ok: Boolean(prog.ok) } : {}),
+                  ...(Number.isFinite(prog.ms) ? { ms: prog.ms } : {}),
+                });
+              },
+            });
             toolReceipt = receipt(rawRes);
           } catch (err) {
             if (controller.signal.aborted || err?.name === "AbortError") {

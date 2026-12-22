@@ -20,6 +20,25 @@ function truncateTail(text, maxChars) {
   return s.length > maxChars ? "…" + s.slice(-(maxChars - 1)) : s;
 }
 
+function compactBatchStepResults(steps) {
+  if (!Array.isArray(steps)) return undefined;
+  return steps.slice(0, 40).map((s) => {
+    if (!s || typeof s !== "object") return s;
+    const out = {};
+    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "error"]) {
+      if (s[k] !== undefined && s[k] !== null && s[k] !== "") out[k] = s[k];
+    }
+    if (s.value !== undefined) {
+      const valStr = typeof s.value === "string" ? s.value : JSON.stringify(s.value);
+      out.value = valStr && valStr.length > 400 ? `${valStr.slice(0, 400)}…` : s.value;
+    }
+    if (typeof s.text === "string" && s.text) {
+      out.text = s.text.length > 400 ? `${s.text.slice(0, 400)}…` : s.text;
+    }
+    return out;
+  });
+}
+
 export function receipt(result) {
   const inner = result?.result && typeof result.result === "object" ? result.result : result;
   const exitCode = Number.isInteger(result?.exitCode)
@@ -50,6 +69,12 @@ export function receipt(result) {
         error: "Human currently holds desktop control (409/125). Wait for Return to Agent.",
       };
       if (exitCode !== undefined) errOut.exitCode = exitCode;
+      const completed = Number.isInteger(inner?.completedSteps) ? inner.completedSteps : result?.completedSteps;
+      const total = Number.isInteger(inner?.totalSteps) ? inner.totalSteps : result?.totalSteps;
+      if (Number.isInteger(completed)) errOut.completedSteps = completed;
+      if (Number.isInteger(total)) errOut.totalSteps = total;
+      const batchSteps = compactBatchStepResults(inner?.results ?? result?.results);
+      if (batchSteps) errOut.results = batchSteps;
       return errOut;
     }
     const explicitError = String(inner?.error || result?.error || "").trim();
@@ -71,6 +96,17 @@ export function receipt(result) {
     if (trimmedStderr) errOut.stderr = trimmedStderr;
     const trimmedStdout = truncateTail(rawStdout, 1000);
     if (trimmedStdout) errOut.stdout = trimmedStdout;
+    if (inner?.action === "batch" || result?.action === "batch") {
+      errOut.action = "batch";
+      for (const k of ["completedSteps", "totalSteps", "succeededSteps", "failedSteps", "failedStep"]) {
+        const v = inner?.[k] ?? result?.[k];
+        if (Number.isInteger(v)) errOut[k] = v;
+      }
+      const batchSteps = compactBatchStepResults(inner?.results ?? result?.results);
+      if (batchSteps) errOut.results = batchSteps;
+      if (inner?.url) errOut.url = inner.url;
+      if (inner?.title) errOut.title = inner.title;
+    }
     return errOut;
   }
   const payload = { ...inner, ok: true };
@@ -82,11 +118,14 @@ export function receipt(result) {
     payload.elements = payload.elements.slice(0, 30).map(item => {
       if (!item || typeof item !== "object") return item;
       const compact = {};
-      for (const k of ["ref", "tag", "type", "name", "value", "href"]) {
+      for (const k of ["ref", "tag", "type", "name", "value", "href", "frameIndex"]) {
         if (item[k] !== undefined && item[k] !== null && item[k] !== "") compact[k] = item[k];
       }
       return compact;
     });
+  }
+  if (payload.action === "batch" && Array.isArray(payload.results)) {
+    payload.results = compactBatchStepResults(payload.results);
   }
   if (typeof payload.excerpt === "string" && payload.excerpt.length > 1800) {
     payload.excerpt = payload.excerpt.slice(0, 1800) + "…";
@@ -159,7 +198,7 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
           }
           emit({ type: "tool_call", id: ev.id, name, args });
           state("running", "正在执行 " + name + " · " + (args.action || args.type || (name === "web_search" ? "search" : "command")));
-          if (name === "browser" && !["open", "new_tab", "switch_tab"].includes(args.action) && !task.pinnedBrowserTab) {
+          if (name === "browser" && !["open", "new_tab", "switch_tab", "batch"].includes(args.action) && !task.pinnedBrowserTab) {
             args = { ...args, observe_current: true };
           }
           output = receipt(await executeTool(name, args));
@@ -181,7 +220,13 @@ export function createLiveTasks({ executeTool, emit, current, respond, log, trac
       if (!valid()) return;
       if (output.ok) {
         task.actions.push({ name, action });
-        if (name === "browser" && ["open", "new_tab", "switch_tab"].includes(action)) {
+        if (
+          name === "browser" &&
+          (["open", "new_tab", "switch_tab"].includes(action) ||
+            (action === "batch" &&
+              Array.isArray(args.steps) &&
+              args.steps.some((st) => ["open", "new_tab", "switch_tab"].includes(st?.action))))
+        ) {
           task.pinnedBrowserTab = true;
         }
       } else if (output.handoff) task.handoff = true;

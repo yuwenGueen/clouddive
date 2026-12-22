@@ -128,6 +128,57 @@ function parseNonNegInt(raw, fallback) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
+const BATCH_MAX_STEPS = 40;
+const BATCH_MAX_WAIT_SECONDS = 10;
+const BATCH_DEFAULT_TIMEOUT_MS = Math.max(
+  500,
+  parseNonNegInt(process.env.CLOUDDIVE_BROWSER_BATCH_TIMEOUT_MS, 120_000),
+);
+const BATCH_ALLOWED_ACTIONS = new Set([
+  "open",
+  "new_tab",
+  "close_tab",
+  "click",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "hover",
+  "select",
+  "wait",
+  "back",
+  "forward",
+  "reload",
+  "switch_tab",
+  "read",
+  "snapshot",
+  "url",
+  "title",
+  "evaluate",
+]);
+
+function parseCdpIdleDetachMs(raw, fallback = 45_000) {
+  if (raw === undefined || raw === null) return fallback;
+  const text = String(raw).trim().toLowerCase();
+  if (!text) return fallback;
+  if (["0", "off", "false", "no", "none", "disabled"].includes(text)) return 0;
+  const n = Number(text);
+  if (!Number.isFinite(n)) return fallback;
+  return n <= 0 ? 0 : Math.floor(n);
+}
+
+const CDP_IDLE_DETACH_MS = parseCdpIdleDetachMs(process.env.CLOUDDIVE_CDP_IDLE_DETACH_MS, 45_000);
+const CDP_DETACH_CHECK_INTERVAL_MS =
+  CDP_IDLE_DETACH_MS > 0
+    ? Math.max(
+        50,
+        parseNonNegInt(
+          process.env.CLOUDDIVE_CDP_DETACH_CHECK_INTERVAL_MS,
+          Math.min(5_000, Math.max(50, Math.floor(CDP_IDLE_DETACH_MS / 3))),
+        ),
+      )
+    : 0;
+
 const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs(process.env);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
 const CHAT_SSE_KEEPALIVE_MS = Math.max(100, parseNonNegInt(process.env.CLOUDDIVE_CHAT_SSE_KEEPALIVE_MS, 15_000));
@@ -282,9 +333,15 @@ if (desktopEnv.proxy) {
 const childEnv = buildSanitizedEnv(process.env, { workspaceDir: CWD, display: DISPLAY_ID, extra: childEnvExtra });
 
 let inflight = 0;
+let browserInflightCount = 0;
+let lastBrowserActionAt = 0;
+let browserCdpActive = false;
+let pendingTakeoverDetach = false;
+let cdpDetachPromise = null;
 let shuttingDown = false;
 let savePromise = null;
 let startServicesPromise = null;
+let ensureAudioPromise = null;
 let idleCheckRunning = false;
 let idleShutdownState = IDLE_TIMEOUT_MS > 0 ? "armed" : "disabled";
 let lastIdleError = "";
@@ -766,8 +823,37 @@ function stripOverlayControlArgs(args) {
   return cleaned;
 }
 
+function scheduleBrowserDetach(reason = "idle") {
+  if (shuttingDown || savePromise || cdpDetachPromise) return;
+  if (reason === "idle") {
+    if (!browserCdpActive || browserInflightCount > 0 || lastBrowserActionAt <= 0) return;
+    if (Date.now() - lastBrowserActionAt < CDP_IDLE_DETACH_MS) return;
+  } else if (reason === "takeover") {
+    if (browserInflightCount > 0) {
+      pendingTakeoverDetach = true;
+      return;
+    }
+    pendingTakeoverDetach = false;
+  }
+  const detachStartedAt = Date.now();
+  cdpDetachPromise = automationClient
+    .call("browser.detach", {}, { timeoutMs: 2_000 })
+    .then(() => {
+      if (lastBrowserActionAt <= detachStartedAt && browserInflightCount === 0) {
+        browserCdpActive = false;
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      cdpDetachPromise = null;
+    });
+}
+
 controlHub.on("control", (payload) => broadcastViewerEvent("control", payload));
-controlHub.on("takeover", () => clearAutoTakeoverOverlays());
+controlHub.on("takeover", () => {
+  clearAutoTakeoverOverlays();
+  scheduleBrowserDetach("takeover");
+});
 controlHub.on("lifecycle", (payload) => broadcastViewerEvent("lifecycle", payload));
 
 function currentOverlays() {
@@ -1271,6 +1357,44 @@ function displaySocketExists() {
   return Boolean(num) && existsSync(`/tmp/.X11-unix/X${num}`);
 }
 
+function buildSessionScriptEnv() {
+  return {
+    ...childEnv,
+    CLOUDDIVE_RUNTIME_DIR: RUNTIME_DIR,
+    CLOUDDIVE_STATE_DIR: STATE_DIR,
+    CLOUDDIVE_RUN_DIR: RUN_DIR,
+    CLOUDDIVE_WORKSPACE: CWD,
+    CLOUDDIVE_AUTOMATION_SOCK: AUTOMATION_SOCK,
+    CLOUDDIVE_CONTROL_SOCK: CONTROL_SOCK,
+    CLOUDDIVE_CDP_PORT: String(CDP_PORT),
+    CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
+    CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
+    CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
+    CLOUDDIVE_AUDIO: AUDIO_ENABLED ? "1" : "0",
+    CLOUDDIVE_DROP_PRIVILEGES: desktopEnv.dropPrivilegesRequested ? "1" : "0",
+    CLOUDDIVE_DESKTOP_USER: desktopEnv.desktopUserTarget || "clouddive",
+    CLOUDDIVE_ALLOW_SUDO: desktopEnv.allowSudo ? "1" : "0",
+    CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
+    ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
+    ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
+    ...(desktopEnv.proxy ? { CLOUDDIVE_PROXY: desktopEnv.proxy } : {}),
+    ...(desktopEnv.startUrl ? { CLOUDDIVE_START_URL: desktopEnv.startUrl } : {}),
+  };
+}
+
+async function ensureAudioServices() {
+  if (!AUDIO_ENABLED || !existsSync(SESSION_SCRIPT)) return;
+  if (!ensureAudioPromise) {
+    ensureAudioPromise = execFileAsync("bash", [SESSION_SCRIPT, "ensure-audio"], {
+      timeout: 15_000,
+      env: buildSessionScriptEnv(),
+    }).finally(() => {
+      ensureAudioPromise = null;
+    });
+  }
+  await ensureAudioPromise;
+}
+
 async function ensureDesktopServices() {
   const [daemonOk, cdpOk] = await Promise.all([automationClient.ping(800), portOpen(CDP_PORT)]);
   if (daemonOk && cdpOk && displaySocketExists()) return;
@@ -1278,28 +1402,7 @@ async function ensureDesktopServices() {
   if (!startServicesPromise) {
     startServicesPromise = execFileAsync("bash", [SESSION_SCRIPT, "start"], {
       timeout: 60_000,
-      env: {
-        ...childEnv,
-        CLOUDDIVE_RUNTIME_DIR: RUNTIME_DIR,
-        CLOUDDIVE_STATE_DIR: STATE_DIR,
-        CLOUDDIVE_RUN_DIR: RUN_DIR,
-        CLOUDDIVE_WORKSPACE: CWD,
-        CLOUDDIVE_AUTOMATION_SOCK: AUTOMATION_SOCK,
-        CLOUDDIVE_CONTROL_SOCK: CONTROL_SOCK,
-        CLOUDDIVE_CDP_PORT: String(CDP_PORT),
-        CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
-        CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
-        CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
-        CLOUDDIVE_AUDIO: AUDIO_ENABLED ? "1" : "0",
-        CLOUDDIVE_DROP_PRIVILEGES: desktopEnv.dropPrivilegesRequested ? "1" : "0",
-        CLOUDDIVE_DESKTOP_USER: desktopEnv.desktopUserTarget || "clouddive",
-        CLOUDDIVE_ALLOW_SUDO: desktopEnv.allowSudo ? "1" : "0",
-        CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
-        ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
-        ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
-        ...(desktopEnv.proxy ? { CLOUDDIVE_PROXY: desktopEnv.proxy } : {}),
-        ...(desktopEnv.startUrl ? { CLOUDDIVE_START_URL: desktopEnv.startUrl } : {}),
-      },
+      env: buildSessionScriptEnv(),
     }).finally(() => {
       startServicesPromise = null;
     });
@@ -1640,27 +1743,440 @@ const audioHub = createAudioStreamHub({
   childEnv,
   privilegeDrop,
   ensureAudioReady: async () => {
-    await ensureDesktopServices();
+    await ensureAudioServices();
   },
 });
 
-async function dispatchBrowserRpc(args, requestedRevision, { quiet = false } = {}) {
+function validateBrowserBatchSteps(rawSteps) {
+  if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+    return { ok: false, error: "browser batch requires a non-empty 'steps' array." };
+  }
+  if (rawSteps.length > BATCH_MAX_STEPS) {
+    return { ok: false, error: `browser batch supports at most ${BATCH_MAX_STEPS} steps (got ${rawSteps.length}).` };
+  }
+  const normalized = [];
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const rawStep = rawSteps[i];
+    if (!rawStep || typeof rawStep !== "object" || Array.isArray(rawStep)) {
+      return { ok: false, error: `browser batch step #${i + 1} must be a JSON object.` };
+    }
+    const rawAction = String(rawStep.action || "").trim().toLowerCase();
+    const action = normalizeBrowserAction(rawAction);
+    if (action === "batch") {
+      return { ok: false, error: `browser batch step #${i + 1}: nested 'batch' is not allowed.` };
+    }
+    if (!action || !BATCH_ALLOWED_ACTIONS.has(action)) {
+      return {
+        ok: false,
+        error: `browser batch step #${i + 1}: unsupported action '${rawAction || "(empty)"}'.`,
+      };
+    }
+    const stepQuiet = isQuietFlagSet(rawStep);
+    const cleaned = stripOverlayControlArgs(rawStep);
+    cleaned.action = action;
+    if (action === "wait") {
+      if (cleaned.seconds !== undefined && cleaned.seconds !== null && String(cleaned.seconds).trim() !== "") {
+        const sec = Number(cleaned.seconds);
+        if (!Number.isFinite(sec)) {
+          return { ok: false, error: `browser batch step #${i + 1}: wait 'seconds' must be a finite number.` };
+        }
+        cleaned.seconds = Math.max(0, Math.min(BATCH_MAX_WAIT_SECONDS, sec));
+      } else if (!cleaned.text && !cleaned.selector) {
+        cleaned.seconds = 1;
+      }
+      if (
+        cleaned.timeout_seconds !== undefined &&
+        cleaned.timeout_seconds !== null &&
+        String(cleaned.timeout_seconds).trim() !== ""
+      ) {
+        const tsec = Number(cleaned.timeout_seconds);
+        if (!Number.isFinite(tsec)) {
+          return { ok: false, error: `browser batch step #${i + 1}: wait 'timeout_seconds' must be a finite number.` };
+        }
+        cleaned.timeout_seconds = Math.max(0.1, Math.min(BATCH_MAX_WAIT_SECONDS, tsec));
+      } else if (cleaned.text || cleaned.selector) {
+        cleaned.timeout_seconds = BATCH_MAX_WAIT_SECONDS;
+      }
+    }
+    const hasExplicitIncludeContext =
+      Object.prototype.hasOwnProperty.call(rawStep, "include_context") &&
+      rawStep.include_context !== undefined &&
+      rawStep.include_context !== null;
+    normalized.push({
+      action,
+      args: cleaned,
+      quiet: stepQuiet,
+      hasExplicitIncludeContext,
+      explicitIncludeContext: hasExplicitIncludeContext
+        ? (parseStrictBoolFlag(rawStep.include_context) ?? Boolean(rawStep.include_context))
+        : undefined,
+    });
+  }
+  return { ok: true, steps: normalized };
+}
+
+async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = false, signal = null, onProgress = null } = {}) {
+  const validated = validateBrowserBatchSteps(cleanArgs.steps);
+  if (!validated.ok) {
+    return { status: 400, body: { ok: false, exitCode: 1, error: validated.error } };
+  }
+  const steps = validated.steps;
+  const totalSteps = steps.length;
+  const continueOnError = parseTruthyFlag(cleanArgs.continue_on_error, false);
+  const topIncludeContext =
+    Object.prototype.hasOwnProperty.call(cleanArgs, "include_context") &&
+    cleanArgs.include_context !== undefined &&
+    cleanArgs.include_context !== null
+      ? (parseStrictBoolFlag(cleanArgs.include_context) ?? Boolean(cleanArgs.include_context))
+      : null;
+
+  const gate = controlHub.checkAgentAccess(requestedRevision);
+  if (!gate.allowed) {
+    return {
+      status: gate.status,
+      body: {
+        ok: false,
+        handoff: true,
+        exitCode: gate.exitCode,
+        action: "batch",
+        completedSteps: 0,
+        totalSteps,
+        results: [],
+        error: gate.error,
+        ...controlHub.getState(),
+      },
+    };
+  }
+  const expectedRev = gate.revision;
+  browserInflightCount += 1;
+  browserCdpActive = true;
+  lastBrowserActionAt = Date.now();
+  try {
+    if (!(await automationClient.ping(600))) {
+      await ensureDesktopServices();
+    }
+
+    const batchStartedAt = Date.now();
+    const batchDeadline = batchStartedAt + BATCH_DEFAULT_TIMEOUT_MS;
+    const results = [];
+    let completedSteps = 0;
+    let succeededSteps = 0;
+    let failedSteps = 0;
+    let failedStep = null;
+    let failedError = null;
+    let aborted = false;
+    let timedOut = false;
+    let lastMeta = {};
+    let lastContext = {};
+
+    const emitProgress = (payload) => {
+      if (typeof onProgress !== "function") return;
+      try {
+        onProgress(payload);
+      } catch {}
+    };
+
+    for (let i = 0; i < totalSteps; i += 1) {
+      if (signal?.aborted) {
+        aborted = true;
+        break;
+      }
+      const remainingMs = batchDeadline - Date.now();
+      if (remainingMs <= 0) {
+        timedOut = true;
+        break;
+      }
+
+      const stepGate = controlHub.checkAgentAccess(expectedRev);
+      if (!stepGate.allowed) {
+        return {
+          status: stepGate.status,
+          body: {
+            ok: false,
+            handoff: true,
+            exitCode: stepGate.exitCode,
+            action: "batch",
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            results,
+            ...lastMeta,
+            error: stepGate.error || "Browser batch interrupted by human takeover.",
+            ...controlHub.getState(),
+          },
+        };
+      }
+
+      const item = steps[i];
+      const isLast = i === totalSteps - 1;
+      const stepQuiet = Boolean(quiet) || item.quiet;
+      const stepArgs = { ...item.args };
+
+      // Optimize intermediate steps: skip heavy 1200-char DOM context collection unless explicitly requested.
+      if (item.hasExplicitIncludeContext) {
+        stepArgs.include_context = item.explicitIncludeContext;
+      } else if (!isLast) {
+        stepArgs.include_context = false;
+      } else if (topIncludeContext === false) {
+        stepArgs.include_context = false;
+      } else {
+        stepArgs.include_context = true;
+      }
+
+      lastBrowserActionAt = Date.now();
+      browserCdpActive = true;
+      controlHub.touchActivity();
+      markDirty();
+      if (BROWSER_OVERLAY_ACTIONS.has(item.action)) {
+        streamHub.notifyActivity();
+      }
+      emitAutoActionOverlay("browser", stepArgs, { quiet: stepQuiet });
+      emitProgress({
+        stepIndex: i + 1,
+        totalSteps,
+        action: item.action,
+        status: "running",
+      });
+
+      const stepStartedAt = Date.now();
+      let out;
+      try {
+        out = await automationClient.call(
+          "browser.execute",
+          { revision: expectedRev, args: stepArgs },
+          { timeoutMs: Math.min(remainingMs, 120_000), signal },
+        );
+      } catch (err) {
+        if (signal?.aborted || err?.name === "AbortError") {
+          aborted = true;
+          break;
+        }
+        if (Date.now() >= batchDeadline) {
+          timedOut = true;
+          break;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const stepMs = Date.now() - stepStartedAt;
+        completedSteps += 1;
+        failedSteps += 1;
+        results.push({ step: i + 1, action: item.action, ok: false, ms: stepMs, error: errMsg });
+        emitProgress({ stepIndex: i + 1, totalSteps, action: item.action, status: "error", ok: false, ms: stepMs });
+        if (!continueOnError) {
+          failedStep = i + 1;
+          failedError = errMsg;
+          break;
+        }
+        continue;
+      }
+
+      const overlayHint = out && typeof out === "object" ? out._overlay : null;
+      if (out && typeof out === "object" && "_overlay" in out) {
+        delete out._overlay;
+      }
+
+      if (out?.exitCode === 125 || out?.handoff) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            handoff: true,
+            exitCode: 125,
+            action: "batch",
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            results,
+            ...lastMeta,
+            error: out?.result?.error || "Browser batch interrupted by human takeover.",
+            ...controlHub.getState(),
+          },
+        };
+      }
+
+      const stepMs = Date.now() - stepStartedAt;
+      const stepRes = out?.result && typeof out.result === "object" ? out.result : {};
+      const stepOk = out?.exitCode === 0 && stepRes.ok !== false;
+
+      if (stepOk && overlayHint && controlHub.checkAgentAccess(expectedRev).allowed) {
+        emitBrowserResultOverlay(stepArgs, overlayHint, { quiet: stepQuiet });
+      }
+
+      completedSteps += 1;
+      if (stepOk) {
+        succeededSteps += 1;
+        const metaUpdate = {};
+        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex"]) {
+          if (stepRes[k] !== undefined) metaUpdate[k] = stepRes[k];
+        }
+        if (Object.keys(metaUpdate).length > 0) lastMeta = { ...lastMeta, ...metaUpdate };
+        if (stepRes.excerpt !== undefined || Array.isArray(stepRes.elements)) {
+          lastContext = {
+            ...(stepRes.excerpt !== undefined ? { excerpt: stepRes.excerpt } : {}),
+            ...(Array.isArray(stepRes.elements) ? { elements: stepRes.elements } : {}),
+          };
+        }
+      } else {
+        failedSteps += 1;
+      }
+
+      const stepSummary = {
+        step: i + 1,
+        action: item.action,
+        ok: stepOk,
+        ms: stepMs,
+        ...(stepRes.url ? { url: stepRes.url } : {}),
+        ...(stepRes.title ? { title: stepRes.title } : {}),
+        ...(stepRes.target ? { target: stepRes.target } : {}),
+        ...(stepRes.value !== undefined ? { value: stepRes.value } : {}),
+        ...(stepRes.text !== undefined ? { text: stepRes.text } : {}),
+        ...(stepRes.snapshot !== undefined ? { snapshot: stepRes.snapshot } : {}),
+        ...(stepRes.excerpt !== undefined ? { excerpt: stepRes.excerpt } : {}),
+        ...(Array.isArray(stepRes.elements) ? { elements: stepRes.elements } : {}),
+        ...(!stepOk ? { error: stepRes.error || out?.error || `Step ${i + 1} (${item.action}) failed.` } : {}),
+      };
+      results.push(stepSummary);
+      emitProgress({
+        stepIndex: i + 1,
+        totalSteps,
+        action: item.action,
+        status: stepOk ? "ok" : "error",
+        ok: stepOk,
+        ms: stepMs,
+      });
+
+      if (!stepOk && !continueOnError) {
+        failedStep = i + 1;
+        failedError = stepSummary.error;
+        break;
+      }
+    }
+
+    const durationMs = Date.now() - batchStartedAt;
+    if (aborted) {
+      return {
+        status: 200,
+        body: {
+          exitCode: 1,
+          result: {
+            ok: false,
+            aborted: true,
+            action: "batch",
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            durationMs,
+            results,
+            ...lastMeta,
+            ...lastContext,
+            error: "Browser batch aborted.",
+          },
+        },
+      };
+    }
+    if (timedOut) {
+      return {
+        status: 200,
+        body: {
+          exitCode: 1,
+          timedOut: true,
+          result: {
+            ok: false,
+            timedOut: true,
+            action: "batch",
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            durationMs,
+            results,
+            ...lastMeta,
+            ...lastContext,
+            error: `Browser batch exceeded time limit (${BATCH_DEFAULT_TIMEOUT_MS}ms).`,
+          },
+        },
+      };
+    }
+    if (!continueOnError && failedError) {
+      return {
+        status: 200,
+        body: {
+          exitCode: 1,
+          result: {
+            ok: false,
+            action: "batch",
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            failedStep,
+            durationMs,
+            results,
+            ...lastMeta,
+            ...lastContext,
+            error: failedError,
+          },
+        },
+      };
+    }
+
+    return {
+      status: 200,
+      body: {
+        exitCode: 0,
+        result: {
+          ok: true,
+          action: "batch",
+          completedSteps,
+          totalSteps,
+          succeededSteps,
+          failedSteps,
+          durationMs,
+          results,
+          ...lastMeta,
+          ...lastContext,
+        },
+      },
+    };
+  } finally {
+    browserInflightCount = Math.max(0, browserInflightCount - 1);
+    lastBrowserActionAt = Date.now();
+    if (pendingTakeoverDetach && browserInflightCount === 0 && controlHub.isUserControl()) {
+      scheduleBrowserDetach("takeover");
+    }
+  }
+}
+
+async function dispatchBrowserRpc(args, requestedRevision, { quiet = false, signal = null, onProgress = null } = {}) {
+  const effectiveQuiet = Boolean(quiet) || isQuietFlagSet(args);
+  const cleanArgs = stripOverlayControlArgs(args);
+  const normalizedAction = normalizeBrowserAction(cleanArgs?.action);
+  if (normalizedAction === "batch") {
+    return dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet: effectiveQuiet, signal, onProgress });
+  }
   const gate = controlHub.checkAgentAccess(requestedRevision);
   if (!gate.allowed) {
     return { status: gate.status, body: { ok: false, handoff: true, exitCode: gate.exitCode, error: gate.error, ...controlHub.getState() } };
   }
-  const effectiveQuiet = Boolean(quiet) || isQuietFlagSet(args);
-  const cleanArgs = stripOverlayControlArgs(args);
   emitAutoActionOverlay("browser", cleanArgs, { quiet: effectiveQuiet });
   markDirty();
-  if (BROWSER_OVERLAY_ACTIONS.has(normalizeBrowserAction(cleanArgs?.action))) {
+  if (BROWSER_OVERLAY_ACTIONS.has(normalizedAction)) {
     streamHub.notifyActivity();
   }
-  if (!(await automationClient.ping(600))) {
-    await ensureDesktopServices();
-  }
+  browserInflightCount += 1;
+  browserCdpActive = true;
+  lastBrowserActionAt = Date.now();
   try {
-    const out = await automationClient.call("browser.execute", { revision: gate.revision, args: cleanArgs }, { timeoutMs: 120_000 });
+    if (!(await automationClient.ping(600))) {
+      await ensureDesktopServices();
+    }
+    const out = await automationClient.call(
+      "browser.execute",
+      { revision: gate.revision, args: cleanArgs },
+      { timeoutMs: 120_000, signal },
+    );
     const overlayHint = out && typeof out === "object" ? out._overlay : null;
     if (out && typeof out === "object" && "_overlay" in out) {
       delete out._overlay;
@@ -1691,6 +2207,12 @@ async function dispatchBrowserRpc(args, requestedRevision, { quiet = false } = {
       status: 502,
       body: { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } },
     };
+  } finally {
+    browserInflightCount = Math.max(0, browserInflightCount - 1);
+    lastBrowserActionAt = Date.now();
+    if (pendingTakeoverDetach && browserInflightCount === 0 && controlHub.isUserControl()) {
+      scheduleBrowserDetach("takeover");
+    }
   }
 }
 
@@ -1813,11 +2335,11 @@ async function captureLiveFrameBase64() {
   }
 }
 
-async function executeLiveTool(name, rawArgs, { signal = null } = {}) {
+async function executeLiveTool(name, rawArgs, { signal = null, onProgress = null } = {}) {
   const spec = mapCopilotToolToGatewayRequest(name, rawArgs);
   controlHub.touchActivity();
   if (spec.path === "/browser") {
-    const out = await dispatchBrowserRpc(spec.body?.args || {}, undefined);
+    const out = await dispatchBrowserRpc(spec.body?.args || {}, undefined, { signal, onProgress });
     return { httpStatus: out.status, ...(out.body || {}) };
   }
   if (spec.path === "/desktop") {
@@ -2989,6 +3511,7 @@ async function handle(req, res) {
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleAutoShutdown: IDLE_TIMEOUT_MS > 0,
       idleShutdownState,
+      cdpIdleDetachMs: CDP_IDLE_DETACH_MS,
       lastIdleError: lastIdleError || undefined,
       cpus: RUNTIME_CPU_COUNT,
       resolutionSpec,
@@ -3053,8 +3576,20 @@ async function handle(req, res) {
     const args = typeof body.args === "object" && body.args !== null ? body.args : body;
     const rev = typeof body.revision === "number" ? body.revision : undefined;
     const quiet = isQuietFlagSet(body);
-    const out = await dispatchBrowserRpc(args, rev, { quiet });
-    return json(res, out.status, out.body);
+    const ac = new AbortController();
+    const onDisconnect = () => {
+      if (!res.writableEnded) ac.abort();
+    };
+    res.once("close", onDisconnect);
+    try {
+      const out = await dispatchBrowserRpc(args, rev, { quiet, signal: ac.signal });
+      if (!res.writableEnded && !res.destroyed) {
+        return json(res, out.status, out.body);
+      }
+      return;
+    } finally {
+      res.removeListener("close", onDisconnect);
+    }
   }
 
   if (req.method === "POST" && (url.pathname === "/desktop" || url.pathname === "/runtime/desktop")) {
@@ -3298,10 +3833,19 @@ if (IDLE_TIMEOUT_MS > 0) {
   idleTimer.unref();
 }
 
+let cdpDetachTimer = null;
+if (CDP_IDLE_DETACH_MS > 0 && CDP_DETACH_CHECK_INTERVAL_MS > 0) {
+  cdpDetachTimer = setInterval(() => {
+    scheduleBrowserDetach("idle");
+  }, CDP_DETACH_CHECK_INTERVAL_MS);
+  cdpDetachTimer.unref();
+}
+
 async function handleShutdown(sig) {
   if (shuttingDown) return;
   shuttingDown = true;
   if (idleTimer) clearInterval(idleTimer);
+  if (cdpDetachTimer) clearInterval(cdpDetachTimer);
   clearInterval(overlayGcTimer);
   clearInterval(sseKeepaliveTimer);
   controlHub.drainWaitersForShutdown();

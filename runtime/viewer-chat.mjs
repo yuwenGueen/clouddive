@@ -687,7 +687,13 @@ export function createChatController({
     badge.className = `chat-step-status ${
       step.running ? "running" : step.handoff ? "handoff" : step.ok ? "ok" : "err"
     }`;
-    badge.textContent = step.running ? "执行中" : step.handoff ? "接管" : step.ok ? "OK" : "失败";
+    badge.textContent = step.running
+      ? step.progressLabel || "执行中"
+      : step.handoff
+        ? "接管"
+        : step.ok
+          ? "OK"
+          : "失败";
     summary.appendChild(badge);
 
     const nameEl = document.createElement("span");
@@ -1174,9 +1180,18 @@ export function createChatController({
               ok: false,
             });
             appendChatStepSegment(aiMsg, d.id);
+          } else if (ev.event === "tool_progress") {
+            const target = aiMsg.steps.find((s) => s.id === d.id);
+            if (target && target.running) {
+              const cur = Number(d.stepIndex);
+              const tot = Number(d.totalSteps);
+              const act = d.stepAction ? ` · ${String(d.stepAction)}` : "";
+              target.progressLabel = Number.isFinite(cur) && Number.isFinite(tot) && tot > 0 ? `${cur}/${tot}${act}` : "执行中";
+            }
           } else if (ev.event === "tool_result") {
             const target = aiMsg.steps.find((s) => s.id === d.id);
             if (target) {
+              delete target.progressLabel;
               Object.assign(target, d, { running: false });
             } else {
               aiMsg.steps.push({ ...d, running: false });

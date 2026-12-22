@@ -10405,8 +10405,10 @@ MCP_TOOLS = [
         "name": "clouddive_browser",
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
-            "Supports open, snapshot, read, click, type, press, scroll, eval, screenshot, tabs, "
-            "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf. "
+            "Supports open, snapshot, read, click, fill, type, press, scroll, eval, screenshot, tabs, "
+            "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf, and batch "
+            "(run up to 40 consecutive browser steps locally in one call with live cursor overlays and "
+            "per-step 409/125 human-takeover preemption). "
             "Page actions (open/new_tab/click/fill/type/press/switch_tab/back/forward/reload) "
             "automatically return a compact page text excerpt and viewport-prioritized interactive "
             "element refs (pass include_context=false to omit). Automatically shows a redacted Skydive "
@@ -10421,9 +10423,18 @@ MCP_TOOLS = [
                         "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
                         "eval", "evaluate", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
                         "cookies", "back", "forward", "reload", "wait", "hover", "select", "upload",
-                        "pdf", "url", "title",
+                        "pdf", "url", "title", "batch",
                     ],
                     "description": "Browser action to perform.",
+                },
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Ordered list of browser step objects (max 40, no nested batch) when action='batch'.",
+                },
+                "continue_on_error": {
+                    "type": "boolean",
+                    "description": "For action='batch', continue executing remaining steps if a step fails (default false).",
                 },
                 "url": {"type": "string", "description": "Target URL for action=open."},
                 "ref": {"type": "integer", "description": "Element reference number from the latest snapshot."},
@@ -11405,6 +11416,19 @@ def cmd_browser(cfg, args):
         elif action == "pdf":
             if args.target:
                 payload["path"] = args.target
+        elif action == "batch":
+            raw_steps = args.steps if args.steps is not None else args.target
+            if not raw_steps:
+                raise CloudDiveError("browser batch requires --steps '<json array>'")
+            try:
+                parsed_steps = json.loads(raw_steps)
+            except Exception as err:
+                raise CloudDiveError(f"browser batch --steps must be valid JSON: {err}") from err
+            if not isinstance(parsed_steps, list) or not parsed_steps:
+                raise CloudDiveError("browser batch --steps must be a non-empty JSON array of step objects")
+            payload["steps"] = parsed_steps
+            if getattr(args, "continue_on_error", False):
+                payload["continue_on_error"] = True
         if args.observe_current:
             payload["observe_current"] = True
         if args.screenshot:
@@ -12675,11 +12699,13 @@ def build_parser():
             "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
             "eval", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
             "cookies", "back", "forward", "reload", "wait", "hover", "select", "upload",
-            "pdf", "url", "title", "json",
+            "pdf", "url", "title", "batch", "json",
         ],
     )
     p_br.add_argument("target", nargs="?", default=None)
     p_br.add_argument("--payload", default="{}")
+    p_br.add_argument("--steps", default=None, help="JSON array of step objects (max 40) for action=batch")
+    p_br.add_argument("--continue-on-error", dest="continue_on_error", action="store_true", help="Continue executing remaining steps in action=batch if one fails")
     p_br.add_argument("--ref", type=int, default=None)
     p_br.add_argument("--index", type=int, default=None)
     p_br.add_argument("--selector", default=None)
