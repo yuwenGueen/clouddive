@@ -544,7 +544,27 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 | `CLOUDDIVE_LIVE_DEBUG` | `1` | Enables volatile, redacted in-memory realtime voice diagnostics by default for every new voice session (600-event ring buffer, 30m per session / 60m retention, never written to stdout, `/workspace`, or archives). Set `0`/`false`/`no`/`off` to default to off. |
 | `SEARXNG_URL` / `TAVILY_API_KEY` | *(none)* | Optional upstream web search backends for `POST /web-search` (`clouddive search`, MCP `clouddive_web_search`, and realtime voice `web_search`). Priority: `SEARXNG_URL` → `TAVILY_API_KEY` → zero-config China-direct Bing CN (`cn.bing.com`) → Bing Global (`www.bing.com`). `TAVILY_API_KEY` is strictly stripped from desktop/`/exec` child processes via `env-policy.mjs`. |
 | `CLOUDDIVE_CHAT_*` | *(auto)* | Independent configuration for the built-in Viewer AI Chat Drawer (`CLOUDDIVE_CHAT_PROVIDER`, `CLOUDDIVE_CHAT_API_KEY`, `CLOUDDIVE_CHAT_BASE_URL`, `CLOUDDIVE_CHAT_MODEL`, `CLOUDDIVE_CHAT_VISION_MODEL`, `CLOUDDIVE_CHAT_SECRETS_REPO`, `CLOUDDIVE_CHAT_SECRETS_FILE`). Precedence: memory override > `CLOUDDIVE_CHAT_*` > generic provider keys (`DASHSCOPE_API_KEY`, `DEEPSEEK_API_KEY`, `ARK_API_KEY`, `ZHIPU_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`). Strictly stripped from desktop Chrome, terminal, `/exec`, and `/viewer/exec` via `env-policy.mjs`, never written to `/workspace` or `state-store` Releases. |
+| `CLOUDDIVE_KEEP_ALIVE` / `CLOUDDIVE_IDLE_SHUTDOWN` | `30m` / `1` | `CLOUDDIVE_KEEP_ALIVE` accepts duration strings (`30m`, `1h`, `2h`, `6h`, `12h`, `45s`, or ms) to align CNB `keepAliveTimeout` with container idle auto-shutdown when `CLOUDDIVE_IDLE_TIMEOUT_MS` is unset or `auto`. Set `CLOUDDIVE_IDLE_SHUTDOWN=0` (`false`/`off`) to disable container idle auto-shutdown completely. |
+| `CLOUDDIVE_START_URL` | *(none)* | Optional initial `http://` or `https://` URL opened automatically by headed Chrome on startup (validated against injection, max 2048 chars; redacted to `origin + pathname` in `/status`, `/viewer/state`, and logs so query parameters are never leaked). |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | Maximum single-file upload size (default 100 MiB) for `POST /viewer/files/upload`. |
+
+### CNB Web Trigger Buttons, Temporary Launch Parameters & `GET /` Token Unlock Page
+
+CloudDive ships native **CNB Web Trigger (`「执行 ▾」`)** custom buttons and a 4-group collapsible launch parameter form, paired with a zero-external-dependency dark token unlock page on `GET /` (with `POST /viewer/login`, `timingSafeEqual`, per-IP rate limiting, and `Path=/` `HttpOnly` session cookies — Bearer-only APIs never accept viewer cookies):
+
+- **Public repo (`.cnb/web_trigger.yml` + `.cnb.yml`)**:
+  - **「启动 CloudDive 云桌面（临时体验直开）」** (`onlyPreview: true`, port `8686`, enforced `CLOUDDIVE_EPHEMERAL=1`): enter a temporary >=16-char `CLOUDDIVE_API_TOKEN` (never logged), optionally tune CPUs, resolution, keep-alive, overlay/auto-return, language/timezone/audio/dock/proxy/start-URL, or privilege-drop in the 4-group form, then open the preview URL and unlock directly on `/`.
+  - **「手动构建并发布 CloudDive 镜像」**: manually rebuild, self-check, and publish the latest CloudDive image.
+- **Private runtime repo (`template/.cnb/web_trigger.yml` + `template/.cnb.yml`)**:
+  - Newly provisioned CNB private repos (`clouddive init --backend cnb --create-repo` / `profile init --create-repo`) automatically receive `.cnb.yml` (with `imports: &clouddive_imports`), `.cnb/web_trigger.yml`, and `.cnb/api_trigger.yml` in a single commit.
+  - Both buttons (**浏览器直开 `8686`** and **完整模式 · 含 CLI/Agent + WebIDE `18866`**) securely reuse your private CNB Secret (zero token input field in the form) and expose all 4 temporary parameter groups (including `CLOUDDIVE_CHAT_PROVIDER="auto"` and `CLOUDDIVE_LIVE_PROVIDER="auto"`).
+  - Existing private CNB repos can be upgraded losslessly in one command (strictly verified `visibility === "private"` before reading/writing):
+    ```bash
+    # Preview changes without pushing
+    clouddive [--project <app>] [--profile <bot>] profile sync-triggers --dry-run
+    # Losslessly add `&clouddive_imports`, trigger pipelines, and `.cnb/{web,api}_trigger.yml`
+    clouddive [--project <app>] [--profile <bot>] profile sync-triggers
+    ```
 
 ### 1-Line Ephemeral / Embedded Launch (External CNB or Docker Repos)
 
@@ -572,7 +592,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | :--- | :--- | :--- |
 | Initialize (Wizard / Auto-Create) | `clouddive init` (3-step wizard)<br>`clouddive init --backend github --create-repo --auto-create --generate-keys`<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys` | Interactive 3-step onboarding or one-shot setup; supports `--create-repo` (auto-creates private repo with collision avoidance), `--bot`/`--name`, `--owner`, `--image`, `--cpus`, `--resolution`, `--auto-create`, `--secrets-file` |
 | Read-Only Health Check | `clouddive doctor` / `clouddive doctor --json` (supports `--project` / `--profile` / `--mode`) | Checks config, CNB/GitHub `/user` token validity & `X-OAuth-Scopes` (`codespace`/`repo`), `CLOUDDIVE_API_TOKEN`, `secrets.env` `0600` mode, local deps, and non-blocking optional `voice` status (never prints secrets) |
-| Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `<app>/<bot>` -> `clouddive-<app>-<bot>`) with per-project `shared`/`isolated` switches and automatic inheritance of root tokens & `shared-secrets.env` |
+| Multi-App & Multi-Bot Profiles | `clouddive [--project <app>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <app>] profile init <bot> --create-repo`<br>`clouddive [--project <app>] [--profile <bot>] profile sync-triggers [--dry-run]`<br>`clouddive project list` / `profile status --all` | Two-level `--project <app>` + `--profile <bot>` isolation (e.g. `<app>/<bot>` -> `clouddive-<app>-<bot>`) with per-project `shared`/`isolated` switches, automatic inheritance of root tokens & `shared-secrets.env`, and `profile sync-triggers` to losslessly add CNB Web Trigger buttons to existing private CNB repos |
 | Boot / Status / Teardown | `clouddive up [--cpus <N>] [--resolution default\|auto\|WxH]` (GitHub also supports `--machine` / `--location`)<br>`clouddive status` / `clouddive down` | Reuses running instances; explicit `--cpus`/`--resolution` losslessly patches bootstrap files only when changed (CNB `.cnb.yml` / GitHub `devcontainer.json` `containerEnv.CLOUDDIVE_RESOLUTION`) and never force-restarts running instances (8c = 2× and 16c = 4× 4c core-hours). On `Xtigervnc` (default `auto`), resolutions can also be switched live without restart from Viewer Settings or `POST /viewer/resolution` / `POST /resolution` (`Xvfb` fallback remains boot-time only). `down` encrypt-saves then destroys (GitHub runs `DELETE` directly to protect the 15 GB cap) |
 | Manual Encrypted Snapshot | `clouddive save` | Uploads a fresh snapshot to your private `state-store` Release without shutting down |
 | Live Stream (+ Built-in 🎙️ Voice & Tool Drawer) | `clouddive viewer --window` / `--orca-tab --split right` | Supports `--mode auto\|h264\|jpeg\|novnc`, `?overlay=0` quiet viewer toggle, collapsible HUD **工具** drawer (Files / Terminal / Settings), and `--embed` chromeless canvas mode |
@@ -699,6 +719,7 @@ node tests/test_live_reliability.mjs
 node tests/test_live_debug.mjs
 node tests/test_web_search.mjs
 node tests/test_chat_agent.mjs
+node tests/test_web_triggers_and_unlock.mjs
 ```
 
 ---

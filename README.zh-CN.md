@@ -542,7 +542,27 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_LIVE_DEBUG` | `1` | 默认为每个新实时语音会话开启纯内存脱敏调试记录（上限 600 条、单次 30 分钟 / 保留 60 分钟，绝不写 stdout、不落盘 `/workspace`、不进加密存档）；设为 `0`/`false`/`no`/`off` 可关闭默认记录。 |
 | `SEARXNG_URL` / `TAVILY_API_KEY` | *（空）* | `POST /web-search`（`clouddive search`、MCP `clouddive_web_search` 与实时语音 `web_search`）的可选上游搜索源，按 `SEARXNG_URL` → `TAVILY_API_KEY` → 零配置国内直连 Bing（`cn.bing.com`）→ `www.bing.com` 自动降级；`TAVILY_API_KEY` 经 `env-policy.mjs` 强制剥离，不进桌面与 `/exec` 子进程。 |
 | `CLOUDDIVE_CHAT_*` | *（自动）* | Viewer 内置「AI 对话」独立配置与密钥环境变量（`CLOUDDIVE_CHAT_PROVIDER`、`CLOUDDIVE_CHAT_API_KEY`、`CLOUDDIVE_CHAT_BASE_URL`、`CLOUDDIVE_CHAT_MODEL`、`CLOUDDIVE_CHAT_VISION_MODEL`、`CLOUDDIVE_CHAT_SECRETS_REPO`、`CLOUDDIVE_CHAT_SECRETS_FILE`），优先级：内存覆盖 > `CLOUDDIVE_CHAT_*` > 外部通用 LLM Key（`DASHSCOPE_API_KEY` / `DEEPSEEK_API_KEY` / `ARK_API_KEY` / `ZHIPU_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`）；已完整纳入 `env-policy.mjs` 剥离列表，桌面 Chrome、终端、`/exec`、`/viewer/exec` 均读不到，绝不落盘 `/workspace` 或进 Release。 |
+| `CLOUDDIVE_KEEP_ALIVE` / `CLOUDDIVE_IDLE_SHUTDOWN` | `30m` / `1` | `CLOUDDIVE_KEEP_ALIVE` 支持时长字符串（`30m`、`1h`、`2h`、`6h`、`12h`、`45s` 或整数毫秒），当 `CLOUDDIVE_IDLE_TIMEOUT_MS` 未设或为 `auto` 时自动换算并对齐 CNB `keepAliveTimeout` 与容器闲置关机时间；设 `CLOUDDIVE_IDLE_SHUTDOWN=0`（`false`/`off`）则关闭容器闲置自动关机。 |
+| `CLOUDDIVE_START_URL` | *（空）* | 可选：Chrome 启动后自动打开的初始网址（仅允许 `http://` 或 `https://`，严格防注入，上限 2048 字符；在 `/status`、`/viewer/state` 与日志中脱敏为 `origin + pathname`，绝不暴露 query 敏感参数）。 |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | `POST /viewer/files/upload` 单文件大小上限（默认 100 MiB，可配）。 |
+
+### CNB 网页自定义按钮（Web Trigger）、4 分组临时调参与 `GET /` 口令解锁页
+
+CloudDive 原生内置 **CNB 仓库页「执行 ▾」自定义按钮**、4 分组可折叠临时调参表单，以及零外链深色 **`GET /` 口令解锁页**（`POST /viewer/login` 采用 `timingSafeEqual` + 单 IP 纯内存防爆破限流 + `Path=/` `HttpOnly` Cookie，刷新 `/` 自动 `302` 直达 `/viewer/index.html`，且 Bearer-only 接口绝不接受 Viewer Cookie）：
+
+- **公开主仓（`.cnb/web_trigger.yml` + `.cnb.yml`）**：
+  - **「启动 CloudDive 云桌面（临时体验直开）」**（`onlyPreview: true`、监听 `8686`、强制 `CLOUDDIVE_EPHEMERAL=1`）：在表单输入至少 16 位临时访问口令（绝不写入日志），按需调整 CPU 核数、分辨率、保活时长、自动标注/空闲交还、语言/时区/音频/Dock/代理/初始网址或非 root 降权，打开预览页后在 `/` 输入临时口令即可进入云桌面。
+  - **「手动构建并发布 CloudDive 镜像」**：一键触发构建、容器自检并推送最新基础镜像。
+- **私有运行仓（`template/.cnb/web_trigger.yml` + `template/.cnb.yml`）**：
+  - 通过 `clouddive init --backend cnb --create-repo` 或 `profile init --create-repo` 新建私有 CNB 仓时，会自动在同一次提交中写入带 `imports: &clouddive_imports` 锚点的 `.cnb.yml`、`.cnb/web_trigger.yml` 与 `.cnb/api_trigger.yml`。
+  - 提供 **「启动 CloudDive 云桌面（浏览器直开）」**（`8686` 仅预览）与 **「启动 CloudDive 云桌面（完整模式 · 含 CLI/Agent + WebIDE）」**（`18866` 完整模式）两个按钮，自动安全复用私有 Secret（表单绝不暴露口令输入框），完整支持 4 分组临时调参（含 `CLOUDDIVE_CHAT_PROVIDER="auto"` 与 `CLOUDDIVE_LIVE_PROVIDER="auto"` 自动探测）。
+  - **已有私有 CNB 仓一键无损补齐**（先强校验目标仓 `visibility === "private"`，保留原有自定义 `cpus`/`image`/`imports`/`env` 与注释）：
+    ```bash
+    # 先预览变更（不提交不推送）
+    clouddive [--project <服务>] [--profile <bot>] profile sync-triggers --dry-run
+    # 一键无损补齐 `&clouddive_imports` 锚点、触发流水线与 `.cnb/{web,api}_trigger.yml`
+    clouddive [--project <服务>] [--profile <bot>] profile sync-triggers
+    ```
 
 ### 外部 CNB / Docker 仓库 1 行嵌入启动示例（临时模式）
 
@@ -570,7 +590,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | :--- | :--- | :--- |
 | 初始化（3 步向导 / 自动建私仓） | `clouddive init`（交互向导）<br>`clouddive init --backend cnb --create-repo --auto-create --generate-keys`<br>`clouddive init --backend github --create-repo --auto-create --generate-keys` | 3 步新手向导或一键初始化；支持 `--create-repo`（自动建私有仓并推送引导文件，重名自动规避）、`--bot`/`--name`、`--owner`、`--image`、`--cpus`、`--resolution`、`--auto-create`、`--secrets-file` |
 | 一键只读体检 | `clouddive doctor` / `clouddive doctor --json`（支持 `--project` / `--profile` / `--mode`） | 体检配置初始化、CNB/GitHub Token 只读验活与 `X-OAuth-Scopes`（`codespace`/`repo`）、`CLOUDDIVE_API_TOKEN`、`secrets.env` `0600` 权限、本机依赖及非阻塞可选 `voice` 状态（绝不打印密钥） |
-| 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `<服务>/<bot>` → `clouddive-<服务>-<bot>`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env` |
+| 多服务 / 多 Bot 隔离与自动建仓 | `clouddive [--project <服务>] profile mode shared\|isolated [--auto-create] [--secrets-file clouddive-bots.yml]`<br>`clouddive [--project <服务>] profile init <bot> --create-repo`<br>`clouddive [--project <服务>] [--profile <bot>] profile sync-triggers [--dry-run]`<br>`clouddive project list` / `profile status --all` | 二级 `--project` + `--profile` 唯一命名空间（如 `<服务>/<bot>` → `clouddive-<服务>-<bot>`），分项目独立开关，自动继承顶层 Token 与 `shared-secrets.env`；`profile sync-triggers` 可为已有私有 CNB 仓一键无损补齐网页「执行 ▾」按钮与临时调参 |
 | 开机 / 查看状态 / 关机 | `clouddive up [--cpus <N>] [--resolution default\|auto\|WxH]`（GitHub 另支持 `--machine` / `--location`）<br>`clouddive status` / `clouddive down` | 自动复用运行中实例；显式传 `--cpus`/`--resolution` 仅在变化时无损更新引导文件（CNB `.cnb.yml` / GitHub `devcontainer.json` 的 `containerEnv.CLOUDDIVE_RESOLUTION`），且不强重启运行中实例（8c = 2×、16c = 4× 4 核核时）。在 `Xtigervnc`（默认 `auto`）下也可于 Viewer 设置或 `POST /viewer/resolution` / `POST /resolution` 无重启热切分辨率（`Xvfb` 回退仍为启动期生效）。`down` 先加密存档再彻底销毁（GitHub 直接 `DELETE` 避免占 15GB 免费存储） |
 | 手动触发一次加密存档 | `clouddive save` | 不关机，立刻上传最新快照到私有 `state-store` Release |
 | 查看实时画面（含内置 🎙️ 语音与工具抽屉） | `clouddive viewer --window` / `--orca-tab --split right` | 支持 `--mode auto\|h264\|jpeg\|novnc`、`?overlay=0` 静默开关、HUD 可折叠 **工具** 抽屉（文件 / 终端 / 设置）与 `--embed` 纯画布模式 |
@@ -697,6 +717,7 @@ node tests/test_live_reliability.mjs
 node tests/test_live_debug.mjs
 node tests/test_web_search.mjs
 node tests/test_chat_agent.mjs
+node tests/test_web_triggers_and_unlock.mjs
 ```
 
 ---

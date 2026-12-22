@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""Tests for CNB Web Trigger YAML schemas, anchor-safe patching, multi-file bootstrap, and `profile sync-triggers`."""
+
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_PATH = REPO_ROOT / "cli" / "clouddive"
+
+
+def _load_cli_module():
+    loader = importlib.machinery.SourceFileLoader("clouddive_cli_triggers_test", str(CLI_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _collect_input_keys(inputs_groups):
+    keys = {}
+    for grp in inputs_groups:
+        assert isinstance(grp, dict), f"Expected group object, got {type(grp)}"
+        assert "name" in grp and "collapsed" in grp and isinstance(grp.get("inputs"), dict)
+        for k, spec in grp["inputs"].items():
+            keys[k] = spec
+    return keys
+
+
+class TestCnbWebTriggersAndSync(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cli = _load_cli_module()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="clouddive-triggers-test-")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _isolated_env(self, home_dir, extra=None):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home_dir),
+            "CLOUDDIVE_HOME": str(home_dir / ".config" / "clouddive"),
+            "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_mcp_tool_count_contract_unchanged(self):
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
+
+    def test_root_and_template_yaml_schemas_and_anchors(self):
+        # 1. Root .cnb.yml
+        root_cnb = yaml.safe_load((REPO_ROOT / ".cnb.yml").read_text("utf-8"))
+        self.assertIn("main", root_cnb)
+        main_cfg = root_cnb["main"]
+        self.assertIn("push", main_cfg)
+        self.assertEqual(main_cfg["web_trigger_build_image"], main_cfg["push"])
+        self.assertEqual(main_cfg["api_trigger_clouddive_demo"], main_cfg["web_trigger_clouddive_demo"])
+
+        demo = main_cfg["web_trigger_clouddive_demo"][0]
+        self.assertEqual(demo["runner"]["cpus"], "$CLOUDDIVE_RUNNER_CPUS")
+        self.assertEqual(demo["docker"]["image"], "$CLOUDDIVE_IMAGE")
+        vs_opt = demo["services"][0]["options"]
+        self.assertIs(vs_opt["onlyPreview"], True)
+        self.assertIn("/usr/local/bin/clouddive-boot", vs_opt["launch"])
+        self.assertEqual(vs_opt["keepAliveTimeout"], "${CLOUDDIVE_KEEP_ALIVE}")
+        self.assertEqual(demo["env"]["CLOUDDIVE_EPHEMERAL"], "1")
+        self.assertEqual(demo["env"]["CLOUDDIVE_PORT"], "8686")
+        self.assertEqual(demo["env"]["CLOUDDIVE_IDLE_TIMEOUT_MS"], "auto")
+        # Token validation stage must exist and must never echo token value
+        stage_script = demo["stages"][0]["script"]
+        self.assertIn("CLOUDDIVE_API_TOKEN", stage_script)
+        self.assertIn("-lt 16", stage_script)
+        self.assertNotIn("echo \"$CLOUDDIVE_API_TOKEN\"", stage_script)
+
+        # 2. Root .cnb/web_trigger.yml
+        root_wt = yaml.safe_load((REPO_ROOT / ".cnb" / "web_trigger.yml").read_text("utf-8"))
+        self.assertEqual(root_wt["branch"][0]["reg"], "^main$")
+        btns = root_wt["branch"][0]["buttons"]
+        self.assertEqual(len(btns), 2)
+        for btn in btns:
+            self.assertEqual(btn["permissions"]["roles"], ["owner", "master", "developer"])
+
+        demo_btn, build_btn = btns[0], btns[1]
+        self.assertEqual(demo_btn["event"], "web_trigger_clouddive_demo")
+        self.assertIs(demo_btn["openWorkspace"], True)
+        self.assertEqual(demo_btn["groupName"], "CloudDive 云桌面")
+        self.assertEqual(len(demo_btn["inputs"]), 4)
+        self.assertIs(demo_btn["inputs"][0]["collapsed"], False)
+        for grp in demo_btn["inputs"][1:]:
+            self.assertIs(grp["collapsed"], True)
+        demo_keys = _collect_input_keys(demo_btn["inputs"])
+        self.assertIs(demo_keys["CLOUDDIVE_API_TOKEN"]["required"], True)
+        self.assertEqual(demo_keys["CLOUDDIVE_RUNNER_CPUS"]["default"], "4")
+        self.assertEqual(demo_keys["CLOUDDIVE_RESOLUTION"]["default"], "1280x800")
+        self.assertEqual(demo_keys["CLOUDDIVE_KEEP_ALIVE"]["default"], "1h")
+        for expected_k in (
+            "CLOUDDIVE_AUTO_OVERLAY",
+            "CLOUDDIVE_AUTO_RETURN_MS",
+            "CLOUDDIVE_IDLE_SHUTDOWN",
+            "CLOUDDIVE_LIVE_DEBUG",
+            "CLOUDDIVE_LANG",
+            "CLOUDDIVE_TZ",
+            "CLOUDDIVE_AUDIO",
+            "CLOUDDIVE_HIDE_DOCK",
+            "CLOUDDIVE_PROXY",
+            "CLOUDDIVE_START_URL",
+            "CLOUDDIVE_DROP_PRIVILEGES",
+            "CLOUDDIVE_DISPLAY_BACKEND",
+            "CLOUDDIVE_IMAGE",
+        ):
+            self.assertIn(expected_k, demo_keys)
+
+        self.assertEqual(build_btn["event"], "web_trigger_build_image")
+        self.assertEqual(build_btn["groupName"], "CloudDive 镜像")
+        self.assertNotIn("openWorkspace", build_btn)
+
+        # 3. Root .cnb/api_trigger.yml
+        root_at = yaml.safe_load((REPO_ROOT / ".cnb" / "api_trigger.yml").read_text("utf-8"))
+        self.assertEqual(root_at["triggers"][0]["event"], "api_trigger_clouddive_demo")
+
+        # 4. Template template/.cnb.yml
+        tpl_cnb_raw = (REPO_ROOT / "template" / ".cnb.yml").read_text("utf-8")
+        self.assertIn("imports: &clouddive_imports", tpl_cnb_raw)
+        tpl_cnb = yaml.safe_load(tpl_cnb_raw)
+        base_imports = tpl_cnb["$"]["vscode"][0]["imports"]
+        self.assertIsInstance(base_imports, list)
+        self.assertEqual(len(base_imports), 1)
+        prev = tpl_cnb["main"]["web_trigger_clouddive_preview"][0]
+        full = tpl_cnb["main"]["web_trigger_clouddive_full"][0]
+        self.assertEqual(tpl_cnb["main"]["api_trigger_clouddive_preview"], tpl_cnb["main"]["web_trigger_clouddive_preview"])
+        self.assertEqual(tpl_cnb["main"]["api_trigger_clouddive_full"], tpl_cnb["main"]["web_trigger_clouddive_full"])
+        self.assertEqual(prev["imports"], base_imports)
+        self.assertEqual(full["imports"], base_imports)
+        self.assertIs(prev["services"][0]["options"]["onlyPreview"], True)
+        self.assertEqual(prev["env"]["CLOUDDIVE_PORT"], "8686")
+        self.assertEqual(prev["endStages"][0]["name"], "fallback-save-state")
+        self.assertEqual(full["env"]["CLOUDDIVE_PORT"], "18866")
+        self.assertTrue(any(s.get("type") == "vscode:go" for s in full["stages"]))
+        self.assertEqual(full["endStages"][0]["name"], "fallback-save-state")
+
+        # 5. Template template/.cnb/web_trigger.yml
+        tpl_wt = yaml.safe_load((REPO_ROOT / "template" / ".cnb" / "web_trigger.yml").read_text("utf-8"))
+        self.assertEqual(tpl_wt["branch"][0]["reg"], "^main$")
+        t_btns = tpl_wt["branch"][0]["buttons"]
+        self.assertEqual([b["event"] for b in t_btns], ["web_trigger_clouddive_preview", "web_trigger_clouddive_full"])
+        for btn in t_btns:
+            self.assertEqual(btn["permissions"]["roles"], ["owner", "master", "developer"])
+            self.assertIs(btn["openWorkspace"], True)
+            self.assertEqual(btn["groupName"], "CloudDive 云桌面")
+            self.assertEqual(len(btn["inputs"]), 4)
+            self.assertIs(btn["inputs"][0]["collapsed"], False)
+            keys = _collect_input_keys(btn["inputs"])
+            self.assertNotIn("CLOUDDIVE_API_TOKEN", keys, "Private template must NEVER expose CLOUDDIVE_API_TOKEN input")
+            self.assertEqual(keys["CLOUDDIVE_EPHEMERAL"]["default"], "0")
+            self.assertEqual(keys["CLOUDDIVE_KEEP_ALIVE"]["default"], "30m")
+            self.assertEqual(keys["CLOUDDIVE_CHAT_PROVIDER"]["default"], "auto")
+            self.assertEqual(len(keys["CLOUDDIVE_CHAT_PROVIDER"]["options"]), 8)  # auto + 7 providers
+            self.assertEqual(keys["CLOUDDIVE_LIVE_PROVIDER"]["default"], "auto")
+            self.assertEqual(len(keys["CLOUDDIVE_LIVE_PROVIDER"]["options"]), 6)  # auto + 5 providers
+            self.assertIn("CLOUDDIVE_CHAT_MODEL", keys)
+            self.assertIn("CLOUDDIVE_START_URL", keys)
+
+        # 6. Template template/.cnb/api_trigger.yml
+        tpl_at = yaml.safe_load((REPO_ROOT / "template" / ".cnb" / "api_trigger.yml").read_text("utf-8"))
+        self.assertEqual(
+            [t["event"] for t in tpl_at["triggers"]],
+            ["api_trigger_clouddive_preview", "api_trigger_clouddive_full"],
+        )
+        for trig in tpl_at["triggers"]:
+            self.assertNotIn("CLOUDDIVE_API_TOKEN", trig["env"])
+
+    def test_fallback_templates_hygiene_and_renderers(self):
+        for attr in (
+            "_FALLBACK_CNB_YML_TEMPLATE",
+            "_FALLBACK_CNB_WEB_TRIGGER_YML_TEMPLATE",
+            "_FALLBACK_CNB_API_TRIGGER_YML_TEMPLATE",
+        ):
+            val = getattr(self.cli, attr)
+            self.assertNotIn("yuwen-gueen", val, f"{attr} must not hardcode official org")
+
+        custom_img = "docker.cnb.cool/custom-org/clouddive:v2"
+        no_tpl_root = Path(self.tmp.name) / "no-template-root"
+        no_tpl_root.mkdir(parents=True, exist_ok=True)
+        for root_override in (REPO_ROOT, no_tpl_root):
+            with mock.patch.object(self.cli, "REPO_ROOT", root_override):
+                cnb_txt = self.cli.render_cnb_bootstrap_yaml(
+                    image=custom_img,
+                    secrets_file_url="https://cnb.cool/custom-org/secrets/-/blob/main/clouddive.yml",
+                    port="19999",
+                    state_tag="my-state",
+                    cpus=8,
+                    resolution="1920x1200",
+                )
+                wt_txt = self.cli.render_cnb_web_trigger_yml(image=custom_img)
+                at_txt = self.cli.render_cnb_api_trigger_yml(image=custom_img)
+
+            cnb_doc = yaml.safe_load(cnb_txt)
+            self.assertEqual(cnb_doc["$"]["vscode"][0]["runner"]["cpus"], 8)
+            self.assertEqual(cnb_doc["$"]["vscode"][0]["docker"]["image"], custom_img)
+            self.assertEqual(cnb_doc["$"]["vscode"][0]["env"]["CLOUDDIVE_PORT"], "19999")
+            self.assertEqual(cnb_doc["$"]["vscode"][0]["env"]["CLOUDDIVE_STATE_TAG"], "my-state")
+            self.assertEqual(cnb_doc["$"]["vscode"][0]["env"]["CLOUDDIVE_RESOLUTION"], "1920x1200")
+            self.assertEqual(cnb_doc["main"]["web_trigger_clouddive_preview"][0]["env"]["CLOUDDIVE_PORT"], "8686")
+            self.assertEqual(cnb_doc["main"]["web_trigger_clouddive_preview"][0]["env"]["CLOUDDIVE_STATE_TAG"], "my-state")
+            self.assertEqual(cnb_doc["main"]["web_trigger_clouddive_full"][0]["env"]["CLOUDDIVE_PORT"], "19999")
+            self.assertEqual(cnb_doc["main"]["web_trigger_clouddive_full"][0]["env"]["CLOUDDIVE_STATE_TAG"], "my-state")
+
+            wt_doc = yaml.safe_load(wt_txt)
+            for btn in wt_doc["branch"][0]["buttons"]:
+                keys = _collect_input_keys(btn["inputs"])
+                self.assertEqual(keys["CLOUDDIVE_IMAGE"]["default"], custom_img)
+
+            at_doc = yaml.safe_load(at_txt)
+            for trig in at_doc["triggers"]:
+                self.assertEqual(trig["env"]["CLOUDDIVE_IMAGE"], custom_img)
+
+    def test_patch_cnb_yml_imports_preserves_anchor(self):
+        imp1 = "https://cnb.cool/acme/secrets/-/blob/main/clouddive.yml"
+        imp2 = "https://cnb.cool/acme/secrets/-/blob/main/clouddive-chat-bot.yml"
+        base = self.cli.render_cnb_bootstrap_yaml(secrets_file_url=imp1)
+        updated, changed = self.cli.patch_cnb_yml_imports(base, imp2)
+        self.assertTrue(changed)
+        self.assertIn("imports: &clouddive_imports\n", updated)
+        doc = yaml.safe_load(updated)
+        self.assertEqual(doc["$"]["vscode"][0]["imports"], [imp1, imp2])
+        self.assertEqual(doc["main"]["web_trigger_clouddive_preview"][0]["imports"], [imp1, imp2])
+        self.assertEqual(doc["main"]["web_trigger_clouddive_full"][0]["imports"], [imp1, imp2])
+
+        # Idempotent
+        again, changed2 = self.cli.patch_cnb_yml_imports(updated, imp2)
+        self.assertFalse(changed2)
+        self.assertEqual(again, updated)
+
+        # Single-string and flow-list with anchor
+        for variant in (
+            f"$:\n  vscode:\n    - imports: &clouddive_imports {imp1}\nmain:\n  web_trigger_x:\n    - imports: *clouddive_imports\n",
+            f"$:\n  vscode:\n    - imports: &clouddive_imports [{imp1}]\nmain:\n  web_trigger_x:\n    - imports: *clouddive_imports\n",
+        ):
+            res, ch = self.cli.patch_cnb_yml_imports(variant, imp2)
+            self.assertTrue(ch)
+            self.assertIn("imports: &clouddive_imports\n", res)
+            parsed = yaml.safe_load(res)
+            self.assertEqual(parsed["main"]["web_trigger_x"][0]["imports"], [imp1, imp2])
+
+    def test_patch_cnb_yml_web_triggers_lossless_and_idempotent(self):
+        legacy_yml = (
+            "# User custom header comment\n"
+            "$:\n"
+            "  vscode:\n"
+            "    - runner:\n"
+            "        cpus: 8  # keep my 8c\n"
+            "      docker:\n"
+            "        image: docker.cnb.cool/my-org/custom-clouddive:v3\n"
+            "      imports:\n"
+            "        - https://cnb.cool/my-org/secrets/-/blob/main/clouddive-bots.yml\n"
+            "      env:\n"
+            '        CLOUDDIVE_PORT: "18866"\n'
+            '        CLOUDDIVE_STATE_TAG: "custom-store"\n'
+            '        MY_CUSTOM_FLAG: "keep-me"\n'
+            "      stages:\n"
+            "        - name: boot-clouddive\n"
+            "          script: bash /opt/clouddive/runtime/boot.sh\n"
+            "\n"
+            "main:\n"
+            "  push:\n"
+            "    - name: my-custom-ci\n"
+            "      stages:\n"
+            "        - name: test\n"
+            "          script: echo ok\n"
+        )
+        patched, changed = self.cli.patch_cnb_yml_web_triggers(legacy_yml)
+        self.assertTrue(changed)
+        self.assertIn("# User custom header comment", patched)
+        self.assertIn("# keep my 8c", patched)
+        self.assertIn("imports: &clouddive_imports", patched)
+
+        doc = yaml.safe_load(patched)
+        self.assertEqual(doc["$"]["vscode"][0]["runner"]["cpus"], 8)
+        self.assertEqual(doc["$"]["vscode"][0]["docker"]["image"], "docker.cnb.cool/my-org/custom-clouddive:v3")
+        self.assertEqual(doc["$"]["vscode"][0]["env"]["MY_CUSTOM_FLAG"], "keep-me")
+        # User's existing main.push preserved intact
+        self.assertEqual(doc["main"]["push"][0]["name"], "my-custom-ci")
+        # Managed triggers inherit imports & state_tag
+        prev = doc["main"]["web_trigger_clouddive_preview"][0]
+        full = doc["main"]["web_trigger_clouddive_full"][0]
+        self.assertEqual(prev["imports"], ["https://cnb.cool/my-org/secrets/-/blob/main/clouddive-bots.yml"])
+        self.assertEqual(prev["env"]["CLOUDDIVE_PORT"], "8686")
+        self.assertEqual(prev["env"]["CLOUDDIVE_STATE_TAG"], "custom-store")
+        self.assertEqual(full["env"]["CLOUDDIVE_PORT"], "18866")
+        self.assertEqual(full["env"]["CLOUDDIVE_STATE_TAG"], "custom-store")
+
+        # Second call is a complete no-op
+        patched2, changed2 = self.cli.patch_cnb_yml_web_triggers(patched)
+        self.assertFalse(changed2)
+        self.assertEqual(patched2, patched)
+
+        # Works cleanly when `imports:` is absent (no undefined alias emitted)
+        no_imp = "$:\n  vscode:\n    - runner:\n        cpus: 4\n      docker:\n        image: img:1\n"
+        no_imp_out, ch_no = self.cli.patch_cnb_yml_web_triggers(no_imp)
+        self.assertTrue(ch_no)
+        self.assertNotIn("*clouddive_imports", no_imp_out)
+        parsed_no_imp = yaml.safe_load(no_imp_out)
+        self.assertNotIn("imports", parsed_no_imp["main"]["web_trigger_clouddive_preview"][0])
+
+    def test_bootstrap_single_commit_and_profile_sync_triggers_e2e(self):
+        bare_root = Path(self.tmp.name) / "bare"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        repos_meta = {}
+
+        def make_bare(slug):
+            p = bare_root / f"{slug}.git"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--bare", str(p)], check=True, capture_output=True)
+            return p
+
+        # Prepare a legacy private repo (has old .cnb.yml, missing .cnb/web_trigger.yml & .cnb/api_trigger.yml)
+        legacy_slug = "demo-org/clouddive-legacy"
+        legacy_bare = make_bare(legacy_slug)
+        seed = Path(self.tmp.name) / "seed-legacy"
+        subprocess.run(["git", "clone", f"file://{legacy_bare}", str(seed)], check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-B", "main"], cwd=seed, check=True, capture_output=True)
+        (seed / ".cnb.yml").write_text(
+            "$:\n"
+            "  vscode:\n"
+            "    - runner:\n"
+            "        cpus: 16\n"
+            "      docker:\n"
+            "        image: docker.cnb.cool/demo-org/my-custom-desk:latest\n"
+            "      imports:\n"
+            "        - https://cnb.cool/demo-org/secrets/-/blob/main/clouddive.yml\n"
+            "      env:\n"
+            '        CLOUDDIVE_PORT: "18866"\n'
+            '        CLOUDDIVE_STATE_TAG: "state-store"\n'
+            '        EXTRA_KEEP: "yes"\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", ".cnb.yml"], cwd=seed, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.name=T", "-c", "user.email=t@local", "commit", "-m", "init"],
+            cwd=seed, check=True, capture_output=True,
+        )
+        subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+        repos_meta[legacy_slug] = {"visibility_level": "Private", "git_url": f"file://{legacy_bare}"}
+
+        # Public repo (MUST be refused by strict private repo gate)
+        public_slug = "demo-org/clouddive-public"
+        repos_meta[public_slug] = {"visibility_level": "Public"}
+
+        class MockCnbHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if "/-/git/contents/" in path:
+                    self._send(200, {"type": "empty", "name": "", "path": "", "sha": ""})
+                    return
+                slug = path.lstrip("/")
+                if slug in repos_meta:
+                    self._send(200, repos_meta[slug])
+                    return
+                self._send(404, {"message": "not found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.endswith("/-/repos"):
+                    owner = self.path.lstrip("/")[:-len("/-/repos")]
+                    slug = f"{owner}/{body['name']}"
+                    bp = make_bare(slug)
+                    meta = {"visibility_level": "Private", "git_url": f"file://{bp}"}
+                    repos_meta[slug] = meta
+                    self._send(201, meta)
+                    return
+                self._send(404, {"message": "not found"})
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), MockCnbHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        try:
+            api_base = f"http://127.0.0.1:{port}"
+            env = self._isolated_env(
+                Path(self.tmp.name) / "home",
+                {"CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}"},
+            )
+
+            # A. New private CNB repo creation writes all 3 files in ONE single commit
+            prov = self.cli.provision_cnb_private_repo(
+                api_endpoint=api_base,
+                cnb_token="tok-test-cnb",
+                repo_slug="demo-org/clouddive-fresh",
+                branch="main",
+                image="docker.cnb.cool/demo-org/clouddive:latest",
+                secrets_repo="demo-org/secrets",
+                secrets_filename="clouddive-fresh.yml",
+                env=env,
+            )
+            self.assertTrue(prov["repoCreated"])
+            self.assertTrue(prov["bootstrapFileWritten"])
+            self.assertEqual(
+                prov["bootstrapFiles"],
+                [".cnb.yml", ".cnb/web_trigger.yml", ".cnb/api_trigger.yml"],
+            )
+            fresh_bare = bare_root / "demo-org" / "clouddive-fresh.git"
+            commit_cnt = int(subprocess.check_output(["git", "--git-dir", str(fresh_bare), "rev-list", "--count", "main"], text=True).strip())
+            self.assertEqual(commit_cnt, 1, "Bootstrap must create all 3 files in a single commit")
+            for rel in (".cnb.yml", ".cnb/web_trigger.yml", ".cnb/api_trigger.yml"):
+                blob = subprocess.check_output(["git", "--git-dir", str(fresh_bare), "show", f"main:{rel}"], text=True)
+                parsed = yaml.safe_load(blob)
+                self.assertIsInstance(parsed, dict, rel)
+
+            # B. `profile sync-triggers --dry-run --json` via subprocess on legacy private repo
+            cfg_dir = Path(env["CLOUDDIVE_HOME"])
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=cnb\nCLOUDDIVE_REPO={legacy_slug}\nCLOUDDIVE_API_ENDPOINT={api_base}\nCLOUDDIVE_BRANCH=main\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "secrets.env").write_text(
+                "CNB_TOKEN=tok-test-cnb\nCLOUDDIVE_API_TOKEN=0123456789abcdef0123456789abcdef\n",
+                encoding="utf-8",
+            )
+            os.chmod(cfg_dir / "secrets.env", 0o600)
+
+            def _legacy_commits():
+                return int(subprocess.check_output(["git", "--git-dir", str(legacy_bare), "rev-list", "--count", "main"], text=True).strip())
+
+            self.assertEqual(_legacy_commits(), 1)
+            dry_proc = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "sync-triggers", "--dry-run", "--json"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            dry_out = json.loads(dry_proc.stdout)
+            self.assertTrue(dry_out["ok"])
+            self.assertTrue(dry_out["dryRun"])
+            self.assertFalse(dry_out["pushed"])
+            self.assertTrue(dry_out["changed"])
+            self.assertEqual(dry_out["image"], "docker.cnb.cool/demo-org/my-custom-desk:latest")
+            self.assertEqual(dry_out["files"][".cnb.yml"]["action"], "update")
+            self.assertEqual(dry_out["files"][".cnb/web_trigger.yml"]["action"], "create")
+            self.assertEqual(dry_out["files"][".cnb/api_trigger.yml"]["action"], "create")
+            self.assertEqual(_legacy_commits(), 1, "--dry-run must NOT commit or push")
+
+            # C. Real `profile sync-triggers --json` applies cleanly in 1 commit, preserving custom settings
+            apply_proc = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "sync-triggers", "--json"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            apply_out = json.loads(apply_proc.stdout)
+            self.assertTrue(apply_out["ok"])
+            self.assertFalse(apply_out["dryRun"])
+            self.assertTrue(apply_out["pushed"])
+            self.assertTrue(apply_out["changed"])
+            self.assertEqual(_legacy_commits(), 2)
+
+            synced_cnb = yaml.safe_load(subprocess.check_output(["git", "--git-dir", str(legacy_bare), "show", "main:.cnb.yml"], text=True))
+            self.assertEqual(synced_cnb["$"]["vscode"][0]["runner"]["cpus"], 16)
+            self.assertEqual(synced_cnb["$"]["vscode"][0]["env"]["EXTRA_KEEP"], "yes")
+            self.assertEqual(synced_cnb["main"]["web_trigger_clouddive_preview"][0]["imports"], synced_cnb["$"]["vscode"][0]["imports"])
+            synced_wt = yaml.safe_load(subprocess.check_output(["git", "--git-dir", str(legacy_bare), "show", "main:.cnb/web_trigger.yml"], text=True))
+            wt_keys = _collect_input_keys(synced_wt["branch"][0]["buttons"][0]["inputs"])
+            self.assertEqual(wt_keys["CLOUDDIVE_IMAGE"]["default"], "docker.cnb.cool/demo-org/my-custom-desk:latest")
+
+            # D. Idempotent re-run pushes nothing
+            noop_proc = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "sync-triggers", "--json"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            noop_out = json.loads(noop_proc.stdout)
+            self.assertTrue(noop_out["ok"])
+            self.assertFalse(noop_out["changed"])
+            self.assertFalse(noop_out["pushed"])
+            self.assertEqual(_legacy_commits(), 2)
+
+            # E. Strict CNB private repo gate refuses Public repo even in --dry-run
+            pub_proc = subprocess.run(
+                [sys.executable, str(CLI_PATH), "profile", "sync-triggers", "--repo", public_slug, "--dry-run"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(pub_proc.returncode, 0)
+            self.assertIn("SECURITY REFUSAL", pub_proc.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
