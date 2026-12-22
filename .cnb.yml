@@ -169,6 +169,7 @@ main:
             backup: false
       env:
         CLOUDDIVE_EPHEMERAL: "1"
+        CLOUDDIVE_DEMO_AUTO_CLAIM: "1"
         CLOUDDIVE_PORT: "8686"
         CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"
         CLOUDDIVE_KEEP_ALIVE: ${CLOUDDIVE_KEEP_ALIVE}
@@ -189,11 +190,19 @@ main:
         - name: validate-demo-token
           script: |
             set -euo pipefail
-            if [ -z "${CLOUDDIVE_API_TOKEN:-}" ] || [ "${#CLOUDDIVE_API_TOKEN}" -lt 16 ]; then
-              echo "[clouddive] ERROR: CLOUDDIVE_API_TOKEN must be at least 16 characters." >&2
-              exit 1
+            _tok="${CLOUDDIVE_API_TOKEN:-}"
+            _tok="${_tok#"${_tok%%[![:space:]]*}"}"
+            _tok="${_tok%"${_tok##*[![:space:]]}"}"
+            if [ -z "$_tok" ]; then
+              echo "[clouddive] CLOUDDIVE_API_TOKEN left empty: boot will auto-generate a 32-char random strong token in memory (redacted)."
+              echo "[clouddive] the first browser visiting / will 0-click auto-unlock once and immediately lock."
+            else
+              if [ "${#_tok}" -lt 16 ]; then
+                echo "[clouddive] ERROR: CLOUDDIVE_API_TOKEN must be at least 16 characters when provided." >&2
+                exit 1
+              fi
+              echo "[clouddive] custom ephemeral demo token verified (length >= 16, redacted); auto-claim disabled."
+              echo "[clouddive] open the CNB preview page and enter this temporary token on / to unlock CloudDive."
             fi
-            echo "[clouddive] ephemeral demo token verified (length >= 16, redacted)."
-            echo "[clouddive] open the CNB preview page and enter this temporary token on / to unlock CloudDive."
 
   api_trigger_clouddive_demo: *clouddive_demo_pipeline

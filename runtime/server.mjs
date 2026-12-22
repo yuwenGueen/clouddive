@@ -239,6 +239,7 @@ if (privilegeDrop?.active) {
   } catch {}
 }
 const EPHEMERAL = desktopEnv.ephemeral;
+let demoClaimArmed = Boolean(EPHEMERAL && parseTruthyFlag(process.env.CLOUDDIVE_DEMO_CLAIM_ARMED, false));
 const AUDIO_ENABLED = desktopEnv.audioEnabled;
 const PULSE_SOCK_PATH = join(RUN_DIR, "pulse", "native");
 const PULSE_SERVER_ADDR = (process.env.PULSE_SERVER || "").trim() || `unix:${PULSE_SOCK_PATH}`;
@@ -426,14 +427,28 @@ function escapeHtml(raw) {
 const UNLOCK_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
 
-function renderUnlockPageHtml({ errorMessage = "" } = {}) {
+function renderUnlockPageHtml({ errorMessage = "", autoClaim = false } = {}) {
   const verText = escapeHtml(`v${BUILD_INFO.version}`);
   const shaText = escapeHtml(formatShortSha(BUILD_INFO.imageSha));
-  const modeLabel = EPHEMERAL ? "临时体验模式 · 不存档" : "持久化加密模式";
+  const modeLabel = autoClaim
+    ? "临时体验模式 · 自动解锁"
+    : EPHEMERAL
+      ? "临时体验模式 · 不存档"
+      : "持久化加密模式";
   const modeClass = EPHEMERAL ? "badge-ephemeral" : "badge-persist";
   const errHtml = errorMessage
     ? `<div id="errBox" class="err show" role="alert">${escapeHtml(errorMessage)}</div>`
     : `<div id="errBox" class="err" role="alert"></div>`;
+  const autoClaimBlock = autoClaim
+    ? `<div id="autoClaimBox" class="claim-box" role="status" aria-live="polite">
+      <div class="claim-row"><span class="claim-spin" aria-hidden="true"></span><span>正在自动解锁并进入云桌面…</span></div>
+      <div class="claim-sub">公开临时体验首次访问将自动一次性认领会话并立即上锁。</div>
+    </div>`
+    : "";
+  const manualHiddenAttr = autoClaim ? " hidden" : "";
+  const noscriptFallback = autoClaim
+    ? "<noscript><style>#autoClaimBox{display:none!important}#manualUnlockWrap[hidden]{display:block!important}</style></noscript>"
+    : "";
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -467,6 +482,19 @@ function renderUnlockPageHtml({ errorMessage = "" } = {}) {
   }
   .badge-ephemeral { background: rgba(245, 158, 11, 0.16); color: #fde68a; border-color: rgba(245, 158, 11, 0.35); }
   .badge-persist { background: rgba(16, 185, 129, 0.16); color: #a7f3d0; border-color: rgba(16, 185, 129, 0.35); }
+  .claim-box {
+    padding: 16px 14px; border-radius: 12px; margin-bottom: 6px;
+    background: rgba(14, 165, 233, 0.12); border: 1px solid rgba(56, 189, 248, 0.32);
+  }
+  .claim-row { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; color: #e0f2fe; }
+  .claim-sub { margin-top: 8px; font-size: 12px; line-height: 1.5; color: #94a3b8; }
+  .claim-spin {
+    width: 16px; height: 16px; border-radius: 50%; flex-shrink: 0;
+    border: 2px solid rgba(56, 189, 248, 0.28); border-top-color: #38bdf8;
+    animation: cdspin .8s linear infinite;
+  }
+  @keyframes cdspin { to { transform: rotate(360deg); } }
+  #manualUnlockWrap[hidden], #autoClaimBox[hidden] { display: none; }
   .desc { margin: 0 0 18px; font-size: 13px; line-height: 1.55; color: #94a3b8; }
   label { display: block; font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 7px; }
   .field { position: relative; display: flex; align-items: center; }
@@ -497,6 +525,7 @@ function renderUnlockPageHtml({ errorMessage = "" } = {}) {
   .btn:disabled { opacity: 0.58; cursor: not-allowed; }
   .foot { margin-top: 16px; font-size: 11.5px; line-height: 1.5; color: #64748b; }
 </style>
+${noscriptFallback}
 </head>
 <body>
   <main class="card">
@@ -508,16 +537,19 @@ function renderUnlockPageHtml({ errorMessage = "" } = {}) {
       <span class="badge">${verText} · ${shaText}</span>
       <span class="badge ${modeClass}">${escapeHtml(modeLabel)}</span>
     </div>
-    <p class="desc">请输入本次会话的访问口令（<code>CLOUDDIVE_API_TOKEN</code>）以解锁实时云桌面与内置工具。</p>
-    <form id="unlockForm" method="POST" action="/viewer/login" autocomplete="on">
-      <label for="tokenInput">访问口令</label>
-      <div class="field">
-        <input id="tokenInput" name="token" type="password" autocomplete="current-password" placeholder="输入 CLOUDDIVE_API_TOKEN" required autofocus>
-        <button id="toggleVis" class="toggle" type="button" aria-label="显示或隐藏口令">显示</button>
-      </div>
-      ${errHtml}
-      <button id="submitBtn" class="btn" type="submit">解锁进入云桌面</button>
-    </form>
+    ${autoClaimBlock}
+    <div id="manualUnlockWrap"${manualHiddenAttr}>
+      <p class="desc">请输入本次会话的访问口令（<code>CLOUDDIVE_API_TOKEN</code>）以解锁实时云桌面与内置工具。</p>
+      <form id="unlockForm" method="POST" action="/viewer/login" autocomplete="on">
+        <label for="tokenInput">访问口令</label>
+        <div class="field">
+          <input id="tokenInput" name="token" type="password" autocomplete="current-password" placeholder="输入 CLOUDDIVE_API_TOKEN" required${autoClaim ? "" : " autofocus"}>
+          <button id="toggleVis" class="toggle" type="button" aria-label="显示或隐藏口令">显示</button>
+        </div>
+        ${errHtml}
+        <button id="submitBtn" class="btn" type="submit">解锁进入云桌面</button>
+      </form>
+    </div>
     <div class="foot">访问口令仅用于签发 HttpOnly 会话凭证，绝不写入构建日志或服务端日志。</div>
   </main>
 <script>
@@ -527,6 +559,8 @@ function renderUnlockPageHtml({ errorMessage = "" } = {}) {
   var btn = document.getElementById("submitBtn");
   var errBox = document.getElementById("errBox");
   var toggle = document.getElementById("toggleVis");
+  var autoClaimBox = document.getElementById("autoClaimBox");
+  var manualWrap = document.getElementById("manualUnlockWrap");
   if (toggle && input) {
     toggle.addEventListener("click", function () {
       var show = input.type === "password";
@@ -538,6 +572,33 @@ function renderUnlockPageHtml({ errorMessage = "" } = {}) {
     if (!errBox) return;
     errBox.textContent = msg || "";
     errBox.classList.toggle("show", Boolean(msg));
+  }
+  function showManualUnlock(msg) {
+    if (autoClaimBox) autoClaimBox.hidden = true;
+    if (manualWrap) manualWrap.hidden = false;
+    if (msg) setErr(msg);
+    if (input) input.focus();
+  }
+  if (autoClaimBox && window.fetch) {
+    fetch("/viewer/demo-claim", {
+      method: "POST",
+      headers: { "accept": "application/json" },
+      credentials: "same-origin"
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (resp.ok && data && data.ok) {
+          window.location.replace(data.redirect || "/viewer/index.html");
+          return;
+        }
+        showManualUnlock(
+          resp.status === 403
+            ? "一次性自动解锁名额已被首个浏览器认领并上锁；如需继续访问，请输入访问口令。"
+            : ((data && data.error) || "自动解锁失败，请输入访问口令解锁。")
+        );
+      });
+    }).catch(function () {
+      showManualUnlock("自动解锁请求失败，请刷新重试或输入访问口令解锁。");
+    });
   }
   if (form && window.fetch) {
     form.addEventListener("submit", function (e) {
@@ -583,8 +644,8 @@ function renderUnlockPageHtml({ errorMessage = "" } = {}) {
 `;
 }
 
-function sendUnlockPage(res, status = 200, { errorMessage = "", headOnly = false, extraHeaders = {} } = {}) {
-  const html = renderUnlockPageHtml({ errorMessage });
+function sendUnlockPage(res, status = 200, { errorMessage = "", headOnly = false, autoClaim = false, extraHeaders = {} } = {}) {
+  const html = renderUnlockPageHtml({ errorMessage, autoClaim });
   res.writeHead(status, {
     "content-type": "text/html; charset=utf-8",
     "content-length": Buffer.byteLength(html),
@@ -2162,7 +2223,27 @@ async function handle(req, res) {
       });
       return res.end();
     }
-    return sendUnlockPage(res, 200, { headOnly: req.method === "HEAD" });
+    return sendUnlockPage(res, 200, { headOnly: req.method === "HEAD", autoClaim: demoClaimArmed });
+  }
+
+  // One-time 0-click auto-claim endpoint for public ephemeral demo (never triggered by GET/HEAD probes)
+  if (url.pathname === "/viewer/demo-claim") {
+    if (req.method !== "POST") {
+      return json(res, 405, { ok: false, error: "Method not allowed" });
+    }
+    if (!demoClaimArmed) {
+      return json(res, 403, { ok: false, error: "demo auto-claim is not available" });
+    }
+    // Atomic single-tick disarm before minting the session cookie
+    demoClaimArmed = false;
+    const ticket = signTicket(Date.now() + TICKET_TTL_MS);
+    const cookieHeader = buildViewerCookieHeader(req, ticket);
+    return json(
+      res,
+      200,
+      { ok: true, redirect: "/viewer/index.html" },
+      { "set-cookie": cookieHeader },
+    );
   }
 
   // Token unlock endpoint (JSON or form-urlencoded) with timingSafeEqual + per-IP anti-brute-force rate limit
@@ -2216,6 +2297,7 @@ async function handle(req, res) {
     }
 
     clearLoginFailures(clientIp);
+    demoClaimArmed = false;
     const ticket = signTicket(Date.now() + TICKET_TTL_MS);
     const cookieHeader = buildViewerCookieHeader(req, ticket);
     if (payload.wantsHtml) {
@@ -2450,6 +2532,7 @@ async function handle(req, res) {
       })(),
       lifecycle: lc.phase,
       lifecycleDetail: lc,
+      demoClaimArmed,
       workspaceDir: resolve(CWD),
       idleMs: controlHub.getIdleMs(inflight),
       idleTimeoutMs: IDLE_TIMEOUT_MS,
@@ -2841,6 +2924,7 @@ async function handle(req, res) {
       })(),
       lifecycle: lc.phase,
       lifecycleDetail: lc,
+      demoClaimArmed,
       packages: readJsonFile(PACKAGES_STATUS_FILE) || { phase: "idle", packages: [] },
       chrome,
       viewer,

@@ -2,7 +2,7 @@ branch:
   - reg: ^main$
     buttons:
       - name: 启动 CloudDive 云桌面（临时体验直开）
-        description: 浏览器直开临时 Linux 云桌面（自动启用 CLOUDDIVE_EPHEMERAL=1，不读写加密存档；打开预览页后输入下方设置的临时访问口令解锁）
+        description: 浏览器直开临时 Linux 云桌面（自动启用 CLOUDDIVE_EPHEMERAL=1，不读写加密存档；口令留空时自动生成强口令并首访 0 点击一次性自动进桌面）
         event: web_trigger_clouddive_demo
         openWorkspace: true
         groupName: CloudDive 云桌面
@@ -16,10 +16,11 @@ branch:
             collapsed: false
             inputs:
               CLOUDDIVE_API_TOKEN:
-                name: 临时访问口令（至少 16 位）
-                description: 请设置本次临时访问口令，至少 16 位，仅本次有效且绝不写入日志，打开页面后输入此口令进入云桌面
-                required: true
+                name: 临时访问口令（可选，留空自动直进）
+                description: 留空时启动自动生成 32 位随机强口令，首个打开预览页的浏览器将 0 点击自动解锁进云桌面（认领一次后立即上锁）；也可自定义 ≥16 位口令手动解锁
+                required: false
                 type: input
+                default: ""
               CLOUDDIVE_RUNNER_CPUS:
                 name: CPU 核数
                 description: 本次临时实例分配的 CPU 核数（高核数会按比例消耗核时）

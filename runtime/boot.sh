@@ -101,10 +101,43 @@ if [ "$DESK_DROP_PRIVILEGES" = "1" ] && [ "$(id -u)" -eq 0 ]; then
 fi
 
 # Always require CLOUDDIVE_API_TOKEN so the single-port gateway is never exposed unauthenticated.
-if [ -z "${CLOUDDIVE_API_TOKEN:-}" ]; then
-  echo "[clouddive] ERROR: required env var CLOUDDIVE_API_TOKEN is missing" >&2
-  exit 1
+# Strict exception ONLY for public ephemeral demo auto-claim:
+# requires IS_EPHEMERAL=1 AND CLOUDDIVE_DEMO_AUTO_CLAIM=1 AND empty CLOUDDIVE_API_TOKEN.
+_trimmed_api_token="${CLOUDDIVE_API_TOKEN:-}"
+_trimmed_api_token="${_trimmed_api_token#"${_trimmed_api_token%%[![:space:]]*}"}"
+_trimmed_api_token="${_trimmed_api_token%"${_trimmed_api_token##*[![:space:]]}"}"
+DEMO_AUTO_CLAIM=0
+case "$(printf '%s' "${CLOUDDIVE_DEMO_AUTO_CLAIM:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) DEMO_AUTO_CLAIM=1 ;;
+esac
+if [ -z "$_trimmed_api_token" ]; then
+  if [ "$IS_EPHEMERAL" = "1" ] && [ "$DEMO_AUTO_CLAIM" = "1" ]; then
+    if command -v node >/dev/null 2>&1; then
+      _gen_token="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(24).toString("base64url"))')"
+    elif command -v python3 >/dev/null 2>&1; then
+      _gen_token="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24), end="")')"
+    else
+      echo "[clouddive] ERROR: neither node nor python3 available to auto-generate demo token" >&2
+      exit 1
+    fi
+    if [ "${#_gen_token}" -lt 16 ]; then
+      echo "[clouddive] ERROR: auto-generated demo token failed length validation" >&2
+      exit 1
+    fi
+    export CLOUDDIVE_API_TOKEN="$_gen_token"
+    unset _gen_token
+    export CLOUDDIVE_DEMO_CLAIM_ARMED="1"
+    echo "[clouddive] ephemeral demo auto-claim armed: generated random 32-char strong token in memory (redacted; first browser on / unlocks once and locks)."
+  else
+    unset CLOUDDIVE_DEMO_CLAIM_ARMED
+    echo "[clouddive] ERROR: required env var CLOUDDIVE_API_TOKEN is missing" >&2
+    exit 1
+  fi
+else
+  export CLOUDDIVE_API_TOKEN="$_trimmed_api_token"
+  unset CLOUDDIVE_DEMO_CLAIM_ARMED
 fi
+unset _trimmed_api_token
 
 RESTORE_RC=0
 if [ "$IS_EPHEMERAL" = "1" ]; then

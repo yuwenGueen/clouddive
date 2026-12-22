@@ -11,7 +11,7 @@
 #       "branch": "main",
 #       "event": "api_trigger_clouddive_demo",
 #       "env": {
-#         "CLOUDDIVE_API_TOKEN": "<请替换为至少16位随机临时口令>",
+#         "CLOUDDIVE_API_TOKEN": "",
 #         "CLOUDDIVE_RUNNER_CPUS": "4",
 #         "CLOUDDIVE_RESOLUTION": "1280x800",
 #         "CLOUDDIVE_KEEP_ALIVE": "1h",
@@ -21,14 +21,15 @@
 #
 # 安全提示：
 # - 切勿在仓库或构建日志中写入真实 `CLOUDDIVE_API_TOKEN` 或 `CNB_TOKEN`；
+# - `CLOUDDIVE_API_TOKEN` 留空时启动自动生成 32 位随机强口令（首个浏览器打开 `/` 0 点击一次性解锁后立即上锁）；也可传入 ≥16 位自定义口令手动解锁；
 # - 公开体验模式强制开启 `CLOUDDIVE_EPHEMERAL=1` 且监听 `8686` 预览端口，不读写任何加密存档。
 
 triggers:
   - event: api_trigger_clouddive_demo
     branch: main
-    description: 通过 CNB OpenAPI 启动临时体验版 CloudDive 云桌面（onlyPreview 8686，需在打开 `/` 后输入临时访问口令解锁）
+    description: 通过 CNB OpenAPI 启动临时体验版 CloudDive 云桌面（onlyPreview 8686；口令留空自动生成强口令并首访 0 点击一次性解锁，也可传 ≥16 位自定义口令）
     env:
-      CLOUDDIVE_API_TOKEN: "<replace-with-at-least-16-char-temporary-token>"
+      CLOUDDIVE_API_TOKEN: ""
       CLOUDDIVE_RUNNER_CPUS: "4"
       CLOUDDIVE_RESOLUTION: "1280x800"
       CLOUDDIVE_KEEP_ALIVE: "1h"
