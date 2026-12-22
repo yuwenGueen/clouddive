@@ -530,15 +530,16 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_EPHEMERAL` | `0` | 设为 `1`/`true`/`yes`/`on` 启用原生临时/嵌入式模式：仍强制校验 `CLOUDDIVE_API_TOKEN`（网关不裸奔），跳过 `CLOUDDIVE_ARCHIVE_KEY` 与 `CNB_TOKEN`/`GITHUB_TOKEN` 检查及远端恢复；`POST /save`、闲置自动关机存档与 `endstage-save.sh` 安全跳过上传并返回 `{"ok":true,"skipped":true,"reason":"ephemeral"}`。 |
 | `CLOUDDIVE_AUTO_OVERLAY` | `1` | 设为 `0`/`false`/`off`/`none` 关闭 `/browser` 与 `/desktop` 的自动弹字、AI 光标与目标高亮框，但完整保留显式 `POST /overlay` 与 `handoff` 警告条；支持运行期通过 `POST /viewer/preferences` 热切换。 |
 | `CLOUDDIVE_AUTO_RETURN_MS` | `60000` | 人工接管态下无键鼠操作自动交还控制权给 AI 的阈值毫秒数（默认 60s；设为 `0`/`off`/`false` 关闭，正数钳位于 `5000..3600000`）；外部 `clouddive handoff` 等待期间（`waitingCount > 0`）绝不生效，支持运行期在 Viewer「设置」或经 `POST /viewer/preferences` 热切换。 |
-| `CLOUDDIVE_HIDE_DOCK` | `0` | 设为 `1`/`true`/`yes`/`on` 启动桌面时无损更新 `tint2rc` 为 `autohide = 1`（设为 `0` 恢复 `autohide = 0`），不破坏用户其他配置。 |
+| `CLOUDDIVE_HIDE_DOCK` | `0` | 默认桌面配备居中自适应宽度的现代深色半透明圆角浮空 Dock（`tint2rc`，`rounded = 14`、`panel_shrink = 1`，绝不覆盖用户已持久化的自定义配置）；设为 `1`/`true`/`yes`/`on` 启动时无损更新为 `autohide = 1`（设为 `0` 恢复 `autohide = 0`）。 |
 | `CLOUDDIVE_TZ` / `TZ` | *（UTC）* | 严格校验合法 IANA 时区（如 `Asia/Shanghai`、`America/New_York`、`UTC`）并透传至桌面会话、`/exec` 与 Chrome；非法字符串自动忽略。 |
 | `CLOUDDIVE_LANG` | `C.UTF-8` | 兼容 `zh_CN.UTF-8`、`en_US.UTF-8`、`zh-CN`、`en-US` 等写法，自动映射到桌面 `LANG`（清除冲突的 `LC_ALL`）与 Chrome `--lang=`。 |
-| `CLOUDDIVE_PROXY` | *（空）* | 校验 `http://`、`https://`、`socks5://`、`socks5h://`（防参数注入），透传至 Chrome（`--proxy-server=` + 回环绕过 `127.0.0.1;localhost;::1`）及必要代理变量；任何日志、`/status`、`/viewer/state` 强制脱敏为 `scheme://***@host:port`，绝不泄露明文账密。 |
+| `CLOUDDIVE_PROXY` | *（空）* | 校验 `http://`、`https://`、`socks5://`、`socks5h://`（防参数注入），透传至 Chrome（`--proxy-server=` + 回环绕过 `127.0.0.1;localhost;::1`）及必要代理变量；使用 `socks5://` / `socks5h://` 时自动为 Chrome 补加 `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost` 实现 DNS 防泄漏（不影响 HTTP/HTTPS 及直连）。任何日志、`/status`、`/viewer/state` 强制脱敏为 `scheme://***@host:port`。 |
+| `CLOUDDIVE_CDP_IDLE_DETACH_MS` | `45000` | 人工接管 / `handoff` 或浏览器空闲超过该毫秒数且无在途请求时，自动调用 `browser.detach` 释放 Playwright CDP 连接（绝不关闭 Chrome；`0`/`off` 关闭空闲断开；下次调用毫秒无缝重连）。 |
 | `CLOUDDIVE_DISPLAY_BACKEND` | `auto` | 显示服务后端：`auto`（默认优先 `Xtigervnc`，单进程监听 `:99` 与本地回环 RFB `:5900` 并支持 `xrandr` 无重启热切分辨率，不可用时自动退回 `Xvfb + x11vnc`）、`xtigervnc` 或 `xvfb`。热切路由为 `POST /viewer/resolution`（Viewer 鉴权）与 `POST /resolution`（Bearer 鉴权）；`xvfb` 下优雅返回 `501` 与 `restartRequired: true`。 |
 | `CLOUDDIVE_DROP_PRIVILEGES` | `0` | 可选非 root 降权加固：设为 `1` 且容器以 root 启动时，通过 `setpriv` 将 X Server、D-Bus、PulseAudio、Openbox/tint2/fcitx5、Chrome、websockify、automation daemon 与 `/exec`、`/viewer/exec`、`xclip`、`xdotool`、`xrandr`、`ffmpeg` 子进程降权至 `CLOUDDIVE_DESKTOP_USER` 运行；默认 `0` 保证现有 CNB / Codespaces / DinD 场景零回归。 |
 | `CLOUDDIVE_DESKTOP_USER` | `clouddive` | 开启降权后的目标非 root Linux 用户名（镜像已预建 uid `1000` `clouddive`、`/home/clouddive`、`/bin/bash`），严格正则校验。 |
 | `CLOUDDIVE_ALLOW_SUDO` | `0` | 为 `0` 且开启降权时，降权执行附带 `setpriv --no-new-privs` 锁死 setuid 提权，并清理该用户的 sudoers 授权。 |
-| `CLOUDDIVE_AUDIO` | `1` | 幂等启动 headless PulseAudio 与虚拟声卡 `clouddive_sink`（导出无敏 `PULSE_SERVER` / `PULSE_SINK`），支持按需通过 `WSS /viewer/audio` 回传声音（零观看者不启动 `ffmpeg`，0% 额外 CPU）；设为 `0`/`false`/`off` 可关闭。 |
+| `CLOUDDIVE_AUDIO` | `1` | 幂等启动 headless PulseAudio 与虚拟声卡 `clouddive_sink`（导出无敏 `PULSE_SERVER` / `PULSE_SINK`），支持按需通过 `WSS /viewer/audio` 回传声音并在 PulseAudio 断开或 `ffmpeg` 异常退出时自动触发带冷却节流的 `ensure-audio` 自愈重连（零观看者不启动 `ffmpeg`，0% 额外 CPU）；设为 `0`/`false`/`off` 可关闭。 |
 | `CLOUDDIVE_LIVE_DEBUG` | `1` | 默认为每个新实时语音会话开启纯内存脱敏调试记录（上限 600 条、单次 30 分钟 / 保留 60 分钟，绝不写 stdout、不落盘 `/workspace`、不进加密存档）；设为 `0`/`false`/`no`/`off` 可关闭默认记录。 |
 | `SEARXNG_URL` / `TAVILY_API_KEY` | *（空）* | `POST /web-search`（`clouddive search`、MCP `clouddive_web_search` 与实时语音 `web_search`）的可选上游搜索源，按 `SEARXNG_URL` → `TAVILY_API_KEY` → 零配置国内直连 Bing（`cn.bing.com`）→ `www.bing.com` 自动降级；`TAVILY_API_KEY` 经 `env-policy.mjs` 强制剥离，不进桌面与 `/exec` 子进程。 |
 | `CLOUDDIVE_CHAT_*` / `OPENAI_BASE_URL` | *（自动）* | Viewer 内置「AI 对话」独立配置与密钥环境变量（`CLOUDDIVE_CHAT_PROVIDER`、`CLOUDDIVE_CHAT_API_KEY`、`CLOUDDIVE_CHAT_BASE_URL`、`CLOUDDIVE_CHAT_MODEL`、`CLOUDDIVE_CHAT_VISION_MODEL`、`CLOUDDIVE_CHAT_SECRETS_REPO`、`CLOUDDIVE_CHAT_SECRETS_FILE`），优先级：内存覆盖 > `CLOUDDIVE_CHAT_*` > 外部通用 LLM Key（`DASHSCOPE_API_KEY` / `DEEPSEEK_API_KEY` / `ARK_API_KEY` / `ZHIPU_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY`）；同时兼容标准 `OPENAI_BASE_URL` / `OPENAI_API_BASE`（仅允许 `http://`/`https://` 且自动脱敏 userinfo）作为 `openai` 默认 `baseUrl`（支持本地回环 `127.0.0.1`/`localhost` 无鉴权 LiteLLM / One-API / Ollama 网关自动发现）；敏感密钥已完整纳入 `env-policy.mjs` 剥离列表，桌面 Chrome、终端、`/exec`、`/viewer/exec` 均读不到，绝不落盘 `/workspace` 或进 Release。 |
@@ -600,7 +601,7 @@ CLOUDDIVE_EPHEMERAL=1 CLOUDDIVE_API_TOKEN="replace-with-random-token-16plus" \
 | 实时语音调试日志 | `clouddive live debug [show\|status\|on\|off\|clear] [--limit N] [--session ID] [--json]` | 查看或控制纯内存脱敏实时语音调试记录（默认开启，设 `CLOUDDIVE_LIVE_DEBUG=0` 可默认关闭；默认输出简洁时间线，`--json` 原样输出接口 JSON） |
 | 一键极速登录交接 | `clouddive handoff --url <网址> --message "<提示>" --open orca-tab --json` | 单次调用完成开机、开页、弹提示、复用画面、交权与阻塞等待，用户点交还后毫秒唤醒并自动清浮层 |
 | 极速联网搜索 | `clouddive search "<关键词>" [--limit 6] [--quiet] [--json]` | 走网关 `POST /web-search` 免开浏览器直查标题、真实目标 URL 与摘要（SearXNG → Tavily → 国内直连 Bing CN → Bing Global，自动还原 `ck/a` 跳转并滤除广告）；同步开放为 MCP `clouddive_web_search` 与实时语音 `web_search` |
-| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--no-context] [--quiet]` | 通过 Playwright/CDP 驱动云端有头 Chrome 并内置崩溃标签页自愈（`Page crashed` / `Target closed` 自动新建干净页并重试一次）；页面动作（`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload`）默认自动附带精简正文 `excerpt` 与视口优先核心可交互 `elements`（带有效 `ref`，传 `--no-context` 或 `include_context: false` 可关）。支持 `--intent`、`--quiet` 与唯一默认截图路径 |
+| 浏览器操作 | `clouddive browser open\|snapshot\|click\|type\|screenshot ... [--no-context] [--quiet]`<br>`clouddive browser batch --steps '[{"action":"click","ref":3},{"action":"wait","seconds":0.8},{"action":"click","ref":8}]' [--continue-on-error] [--quiet]` | 通过 Playwright/CDP 驱动云端有头 Chrome，支持**多步 `batch` 本地连跑**（单次最多 40 步零 LLM 往返延迟、每步实时光标反馈与秒级 `409/125` 人工急停）、**跨 `iframe` 元素扫描与交互**（零 DOM 污染、嵌套偏移换算、`ref`/selector/text 回退与跨域光标映射）、**人工接管/空闲按需 `browser.detach`**、崩溃标签页自愈与陈旧 Profile 锁自动清理；页面动作默认自动附带精简 `excerpt` 与视口优先 `elements`（`--no-context` / `include_context: false` 可关） |
 | 全桌面跨软件 GUI 操作 | `clouddive desktop screenshot --grid --out /tmp/clouddive-<project>-<bot>-grid.jpg`<br>`clouddive desktop click --x 640 --y 400 --intent "点击确认" [--quiet]`<br>`clouddive desktop windows` / `launch "<命令>"` | 操控任意 X11 桌面窗口，自动广播 AI 光标波纹（支持 `--quiet` / MCP `quiet`）；人类一接管立即 `409` 中断保护；省略 `--out` 自动写入唯一临时路径 |
 | 屏幕动态标注 | `clouddive overlay box\|arrow\|callout\|cursor\|list\|clear` | 在实时画面叠加高亮框、箭头、步骤条或 AI 光标 |
 | 控制权切换与等待 | `clouddive control user\|agent`<br>`clouddive control wait --until agent --timeout 300` | 手动移交/回收控制权，或长轮询等待人类交还 |
@@ -718,6 +719,7 @@ node tests/test_live_debug.mjs
 node tests/test_web_search.mjs
 node tests/test_chat_agent.mjs
 node tests/test_web_triggers_and_unlock.mjs
+node tests/test_wave1_smooth.mjs
 ```
 
 ---

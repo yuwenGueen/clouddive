@@ -5920,6 +5920,67 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         with self.assertRaises(self.cli.CloudDiveError):
             self.cli.op_chat_logs(cfg, limit=0)
 
+    def test_browser_batch_cli_and_mcp_schema_contract(self):
+        # 1. Verify MCP still exposes exactly 18 tools with 0 new required fields on clouddive_browser
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
+        br_tool = next(t for t in self.cli.MCP_TOOLS if t["name"] == "clouddive_browser")
+        self.assertEqual(br_tool["inputSchema"]["required"], ["action"])
+        self.assertIn("batch", br_tool["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("steps", br_tool["inputSchema"]["properties"])
+        self.assertIn("continue_on_error", br_tool["inputSchema"]["properties"])
+
+        # 2. CLI `browser batch --steps ... --continue-on-error --quiet` builds exact gateway payload
+        parser = self.cli.build_parser()
+        steps_json = json.dumps([
+            {"action": "click", "ref": 1},
+            {"action": "wait", "seconds": 0.5},
+            {"action": "read"},
+        ])
+        args = parser.parse_args([
+            "browser", "batch", "--steps", steps_json, "--continue-on-error", "--quiet",
+        ])
+        self.assertEqual(args.action, "batch")
+        self.assertTrue(args.continue_on_error)
+        self.assertTrue(args.quiet)
+
+        captured = []
+
+        def _fake_op_browser(_cfg, payload, out_path=None):
+            captured.append(payload)
+            return {"exitCode": 0, "result": {"ok": True, "action": "batch", "completedSteps": 3, "totalSteps": 3, "results": []}}
+
+        buf = io.StringIO()
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), \
+             mock.patch("sys.stdout", buf):
+            self.cli.cmd_browser({}, args)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["action"], "batch")
+        self.assertEqual(len(captured[0]["steps"]), 3)
+        self.assertTrue(captured[0]["continue_on_error"])
+        self.assertTrue(captured[0]["quiet"])
+
+        # 3. MCP dispatch_mcp_tool forwards clouddive_browser(action='batch', steps=..., continue_on_error=True)
+        captured.clear()
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser):
+            res = self.cli.dispatch_mcp_tool(
+                {},
+                "clouddive_browser",
+                {
+                    "action": "batch",
+                    "steps": [{"action": "click", "ref": 2}, {"action": "wait", "seconds": 1}],
+                    "continue_on_error": True,
+                },
+            )
+        self.assertEqual(res["exitCode"], 0)
+        self.assertEqual(captured[0]["action"], "batch")
+        self.assertEqual(len(captured[0]["steps"]), 2)
+        self.assertTrue(captured[0]["continue_on_error"])
+
+        # 4. Invalid / empty --steps raises CloudDiveError cleanly
+        bad_args = parser.parse_args(["browser", "batch", "--steps", "[]"])
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.cmd_browser({}, bad_args)
+
 
 if __name__ == "__main__":
     unittest.main()

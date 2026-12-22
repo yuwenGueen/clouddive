@@ -101,9 +101,9 @@ main:
               node --input-type=module -e "
                 import assert from \"node:assert/strict\";
                 import { createControlHub } from \"/opt/clouddive/runtime/control-hub.mjs\";
-                import { parseDurationMs, resolveIdleTimeoutMs, validateStartUrl } from \"/opt/clouddive/runtime/desktop-env.mjs\";
+                import { buildChromeHostResolverRules, parseDurationMs, resolveIdleTimeoutMs, validateStartUrl } from \"/opt/clouddive/runtime/desktop-env.mjs\";
                 import { createChatSecretsManager } from \"/opt/clouddive/runtime/chat-secrets.mjs\";
-                import { resolveLiveProviderConfig } from \"/opt/clouddive/runtime/live-providers.mjs\";
+                import { normalizeCopilotToolCall, resolveLiveProviderConfig } from \"/opt/clouddive/runtime/live-providers.mjs\";
                 import { isSensitiveEnvKey } from \"/opt/clouddive/runtime/env-policy.mjs\";
                 import { CircularByteRing } from \"/opt/clouddive/runtime/shell-runner.mjs\";
                 const hub = createControlHub();
@@ -129,6 +129,9 @@ main:
                 assert.equal(resolveIdleTimeoutMs({ CLOUDDIVE_KEEP_ALIVE: \"2h\", CLOUDDIVE_IDLE_SHUTDOWN: \"0\" }), 0);
                 assert.equal(validateStartUrl(\"https://example.com/app?k=secret\").startUrlRedacted, \"https://example.com/app\");
                 assert.equal(validateStartUrl(\"javascript:alert(1)\").valid, false);
+                assert.ok(buildChromeHostResolverRules(\"socks5://127.0.0.1:1080\").includes(\"MAP * ~NOTFOUND\"));
+                assert.equal(buildChromeHostResolverRules(\"http://127.0.0.1:8080\"), \"\");
+                assert.equal(normalizeCopilotToolCall(\"browser\", { action: \"batch\", steps: [{ action: \"click\", ref: 1 }] }).args.action, \"batch\");
                 const chatAuto = createChatSecretsManager({ env: { CLOUDDIVE_CHAT_PROVIDER: \"AUTO\", DASHSCOPE_API_KEY: \"sk-smoke\" } }).getResolvedConfig();
                 assert.equal(chatAuto.provider, \"qwen\");
                 const liveAuto = resolveLiveProviderConfig({ CLOUDDIVE_LIVE_PROVIDER: \"AUTO\", DASHSCOPE_API_KEY: \"sk-smoke\" }).publicInfo;
@@ -145,9 +148,15 @@ main:
                 assert.ok(srv.includes(\"/viewer/login\"), \"missing /viewer/login route\");
                 assert.ok(srv.includes(\"/viewer/demo-claim\"), \"missing /viewer/demo-claim route\");
                 assert.ok(srv.includes(\"/viewer/chat/models\"), \"missing /viewer/chat/models route\");
+                assert.ok(srv.includes(\"dispatchBrowserBatch\"), \"missing dispatchBrowserBatch\");
+                assert.ok(srv.includes(\"CLOUDDIVE_CDP_IDLE_DETACH_MS\"), \"missing CLOUDDIVE_CDP_IDLE_DETACH_MS\");
                 assert.ok(srv.includes(\"Path=/;\"), \"missing Path=/ viewer cookie\");
+                const sess = readFileSync(\"/opt/clouddive/runtime/desktop-session.sh\", \"utf8\");
+                assert.ok(sess.includes(\"ensure-audio)\"), \"missing ensure-audio subcommand\");
+                const dock = readFileSync(\"/opt/clouddive/desktop-defaults/tint2/tint2rc\", \"utf8\");
+                assert.ok(dock.includes(\"panel_shrink = 1\") && dock.includes(\"rounded = 14\"), \"missing floating dock config\");
               "
-              python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend clean-room modules ok\")"
+              python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine, FRAME_LOCAL_RECT_JS; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; assert hasattr(BrowserEngine(), \"_frame_ref_maps\"); assert \"setAttribute\" not in FRAME_LOCAL_RECT_JS; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend clean-room modules ok\")"
               echo "CloudDive clean-room image runtime self-check passed."
             '
         - name: push-image

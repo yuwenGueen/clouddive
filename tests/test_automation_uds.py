@@ -1380,6 +1380,351 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_cross_iframe_snapshot_ref_resolution_fallback_overlay_and_detach_cleanup(self):
+        from automation.browser_engine import (
+            ELEMENT_LOCAL_RECT_JS,
+            FRAME_LOCAL_RECT_JS,
+            _format_frame_url_summary,
+        )
+
+        # 1. Syntax-check new JS helpers and verify zero DOM attribute mutation
+        for name, script in [("FRAME_LOCAL_RECT_JS", FRAME_LOCAL_RECT_JS), ("ELEMENT_LOCAL_RECT_JS", ELEMENT_LOCAL_RECT_JS)]:
+            proc = subprocess.run(
+                ["node", "-e", f"const fn = {script}; if (typeof fn !== 'function') process.exit(1);"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"{name} invalid: {proc.stderr}")
+            self.assertNotIn("setAttribute", script)
+
+        self.assertEqual(
+            _format_frame_url_summary("https://auth.example.com/oauth/embed?client_id=123&token=secret#frag"),
+            "https://auth.example.com/oauth/embed",
+        )
+
+        async def scenario():
+            win_max = {
+                "screenX": 0,
+                "screenY": 0,
+                "outerWidth": 1280,
+                "outerHeight": 764,
+                "innerWidth": 1280,
+                "innerHeight": 677,
+                "devicePixelRatio": 1,
+            }
+            events = []
+
+            class _FakeElem:
+                def __init__(self, label, *, local_rect, cross_origin=False):
+                    self.label = label
+                    self.local_rect = local_rect
+                    self.cross_origin = cross_origin
+                    self.disposed = False
+
+                async def evaluate(self, expr, *extra):
+                    s = str(expr)
+                    if "isConnected" in s:
+                        return True
+                    if "frameElement" in s:
+                        # Cross-origin iframe hits catch { return null; } in ELEMENT_OVERLAY_PROBE_JS
+                        if self.cross_origin:
+                            return None
+                        return {"rect": self.local_rect, "window": win_max}
+                    if "getBoundingClientRect" in s:
+                        return self.local_rect
+                    return None
+
+                async def scroll_into_view_if_needed(self, timeout=5000):
+                    return None
+
+                async def click(self, **kwargs):
+                    events.append(("click", self.label))
+
+                async def fill(self, val, timeout=10000):
+                    events.append(("fill", self.label, val))
+
+                async def dispose(self):
+                    self.disposed = True
+
+            class _FakeHandle:
+                def __init__(self, elem):
+                    self._elem = elem
+
+                def as_element(self):
+                    return self._elem
+
+                async def dispose(self):
+                    return None
+
+            class _FakeLocator:
+                def __init__(self, elem=None, label=""):
+                    self._elem = elem
+                    self._label = label
+
+                @property
+                def first(self):
+                    return self
+
+                async def wait_for(self, state="attached", timeout=0):
+                    if self._elem is None:
+                        raise RuntimeError(f"Locator.wait_for: Timeout {timeout}ms exceeded for {self._label}")
+
+                async def element_handle(self):
+                    return self._elem
+
+            class _FakeFrameElem:
+                def __init__(self, box, *, hidden=False, use_bounding_box_only=False):
+                    self._box = box
+                    self._hidden = hidden
+                    self._bb_only = use_bounding_box_only
+                    if not use_bounding_box_only:
+                        self.evaluate = self._eval  # type: ignore[method-assign]
+
+                async def _eval(self, _expr):
+                    if self._hidden:
+                        return None
+                    return self._box
+
+                async def bounding_box(self):
+                    if self._hidden:
+                        return None
+                    return self._box
+
+                async def dispose(self):
+                    return None
+
+            class _FakeFrame:
+                def __init__(
+                    self,
+                    url,
+                    *,
+                    parent_frame=None,
+                    frame_box=None,
+                    hidden=False,
+                    detached=False,
+                    stall=False,
+                    elements_spec=None,
+                    excerpt="",
+                    selectors=None,
+                    texts=None,
+                    use_bb_only=False,
+                ):
+                    self.url = url
+                    self.parent_frame = parent_frame
+                    self._frame_box = frame_box
+                    self._hidden = hidden
+                    self._detached = detached
+                    self._stall = stall
+                    self._elements_spec = elements_spec or []
+                    self._excerpt = excerpt
+                    self._selectors = selectors or {}
+                    self._texts = texts or {}
+                    self._use_bb_only = use_bb_only
+                    self._ref_elems = {}
+
+                def is_detached(self):
+                    return self._detached
+
+                async def frame_element(self):
+                    return _FakeFrameElem(self._frame_box, hidden=self._hidden, use_bounding_box_only=self._use_bb_only)
+
+                async def evaluate(self, script, *args):
+                    if self._stall:
+                        await asyncio.sleep(1.5)
+                    if "screenX" in str(script):
+                        return win_max
+                    self._ref_elems = {}
+                    out_elems = []
+                    for idx, spec in enumerate(self._elements_spec, start=1):
+                        self._ref_elems[idx] = _FakeElem(
+                            spec["label"],
+                            local_rect={"x": spec["x"], "y": spec["y"], "width": spec["w"], "height": spec["h"]},
+                            cross_origin=spec.get("cross_origin", True),
+                        )
+                        out_elems.append({
+                            "ref": idx,
+                            "tag": spec["tag"],
+                            "type": spec.get("type"),
+                            "name": spec["name"],
+                            "rect": {"x": spec["x"], "y": spec["y"], "w": spec["w"], "h": spec["h"]},
+                            "inViewport": True,
+                        })
+                    return {
+                        "epoch": 1,
+                        "viewport": {"width": 1280, "height": 677},
+                        "scroll": {"x": 0, "y": 0},
+                        "elements": out_elems,
+                        "excerpt": self._excerpt,
+                    }
+
+                async def evaluate_handle(self, _expr, local_ref):
+                    return _FakeHandle(self._ref_elems.get(local_ref))
+
+                def locator(self, sel):
+                    return _FakeLocator(self._selectors.get(sel), label=sel)
+
+                def get_by_text(self, txt, exact=False):
+                    return _FakeLocator(self._texts.get(txt), label=txt)
+
+            class _MultiFramePage(_FakeFrame):
+                def __init__(self):
+                    super().__init__(
+                        "https://app.example.com/login",
+                        elements_spec=[
+                            {"label": "main:home", "tag": "a", "name": "Home", "x": 20, "y": 10, "w": 60, "h": 24, "cross_origin": False},
+                        ],
+                        excerpt="Main portal header",
+                    )
+                    self.main_frame = self
+                    self.frames = [self]
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return "Portal Sign In"
+
+                async def goto(self, url, **_kwargs):
+                    self.url = url
+
+                async def bring_to_front(self):
+                    pass
+
+            page = _MultiFramePage()
+            pw_elem = _FakeElem("iframe1:password", local_rect={"x": 40, "y": 50, "width": 200, "height": 32}, cross_origin=True)
+            oauth_btn = _FakeElem("iframe2:oauth-ok", local_rect={"x": 30, "y": 20, "width": 100, "height": 36}, cross_origin=True)
+
+            # Single-level visible cross-origin login iframe at (100, 120)
+            f_login = _FakeFrame(
+                "https://sso.example.com/embed/login?secret=should-strip",
+                parent_frame=page,
+                frame_box={"x": 100, "y": 120, "width": 400, "height": 300},
+                elements_spec=[
+                    {"label": "iframe1:password", "tag": "input", "type": "password", "name": "Password", "x": 40, "y": 50, "w": 200, "h": 32},
+                ],
+                excerpt="SSO iframe login box",
+                selectors={"#sso-password": pw_elem},
+            )
+            # Nested 2-level iframe inside f_login at local (50, 60) -> top-level (150, 180)
+            f_nested = _FakeFrame(
+                "https://oauth.example.com/confirm?token=abc",
+                parent_frame=f_login,
+                frame_box={"x": 50, "y": 60, "width": 250, "height": 150},
+                elements_spec=[
+                    {"label": "iframe2:oauth-ok", "tag": "button", "name": "Authorize", "x": 30, "y": 20, "w": 100, "h": 36},
+                ],
+                excerpt="Confirm OAuth",
+                texts={"Authorize": oauth_btn},
+                use_bb_only=True,
+            )
+            # Hidden / 0-size / detached / slow frames must be skipped cleanly
+            f_hidden = _FakeFrame("https://ads.example.com/hidden", parent_frame=page, frame_box={"x": 0, "y": 0, "width": 100, "height": 100}, hidden=True)
+            f_zero = _FakeFrame("https://ads.example.com/pixel", parent_frame=page, frame_box={"x": 0, "y": 0, "width": 1, "height": 1})
+            f_detached = _FakeFrame("https://ads.example.com/gone", parent_frame=page, frame_box={"x": 0, "y": 0, "width": 100, "height": 100}, detached=True)
+            f_slow = _FakeFrame(
+                "https://ads.example.com/slow",
+                parent_frame=page,
+                frame_box={"x": 10, "y": 10, "width": 200, "height": 100},
+                stall=True,
+                elements_spec=[{"label": "slow", "tag": "button", "name": "Slow", "x": 5, "y": 5, "w": 40, "h": 20}],
+            )
+
+            page.frames = [page, f_hidden, f_zero, f_detached, f_login, f_nested, f_slow]
+
+            engine = BrowserEngine()
+
+            class _Ctx:
+                pages = [page]
+
+            class _Br:
+                def is_connected(self):
+                    return True
+
+                async def close(self):
+                    return None
+
+            engine._browser = _Br()
+            engine._context = _Ctx()
+            engine._active_page = page
+
+            # 1. Snapshot scans main frame + f_login + nested f_nested with accurate offset translation & skips hidden/zero/detached/slow
+            snap = await engine.dispatch({"action": "snapshot"})
+            self.assertEqual(snap["exitCode"], 0, snap)
+            elems = snap["result"]["elements"]
+            self.assertEqual(len(elems), 3, elems)
+            # ref 1 = main frame
+            self.assertEqual(elems[0]["ref"], 1)
+            self.assertNotIn("frameIndex", elems[0])
+            # ref 2 = f_login: (100+40, 120+50) = (140, 170), sanitized frameUrl without ?secret=...
+            self.assertEqual(elems[1]["ref"], 2)
+            self.assertEqual(elems[1]["frameIndex"], 1)
+            self.assertEqual(elems[1]["frameUrl"], "https://sso.example.com/embed/login")
+            self.assertNotIn("secret", elems[1]["frameUrl"])
+            self.assertEqual(elems[1]["rect"], {"x": 140, "y": 170, "w": 200, "h": 32})
+            # ref 3 = nested f_nested: outer (100,120) + inner (50,60) + elem (30,20) = (180, 200)
+            self.assertEqual(elems[2]["ref"], 3)
+            self.assertEqual(elems[2]["frameIndex"], 2)
+            self.assertEqual(elems[2]["rect"], {"x": 180, "y": 200, "w": 100, "h": 36})
+            self.assertIn("frame=1", snap["result"]["snapshot"])
+            self.assertIn("frame=2", snap["result"]["snapshot"])
+
+            # 2. Cross-iframe fill --ref 2 routes to f_login AND computes exact desktop overlay coords!
+            #    viewport rect = (140, 170, 200, 32), win_max top chrome = 87 -> desktop box (140, 257, 200, 32), center (240, 273)
+            fill_out = await engine.dispatch({"action": "fill", "ref": 2, "value": "my-secret-pw", "include_context": False})
+            self.assertEqual(fill_out["exitCode"], 0, fill_out)
+            self.assertEqual(events[-1], ("fill", "iframe1:password", "my-secret-pw"))
+            self.assertEqual(
+                fill_out.get("_overlay"),
+                {"x": 240, "y": 273, "box": {"x": 140, "y": 257, "width": 200, "height": 32}},
+            )
+
+            # 3. Cross-iframe click --ref 3 routes to nested f_nested AND computes nested overlay coords!
+            #    viewport rect = (180, 200, 100, 36), top chrome = 87 -> desktop box (180, 287, 100, 36), center (230, 305)
+            click_nested = await engine.dispatch({"action": "click", "ref": 3, "include_context": False})
+            self.assertEqual(click_nested["exitCode"], 0, click_nested)
+            self.assertEqual(events[-1], ("click", "iframe2:oauth-ok"))
+            self.assertEqual(
+                click_nested.get("_overlay"),
+                {"x": 230, "y": 305, "box": {"x": 180, "y": 287, "width": 100, "height": 36}},
+            )
+
+            # 4. Cross-iframe selector fallback & text fallback when main frame doesn't match
+            sel_out = await engine.dispatch({"action": "fill", "selector": "#sso-password", "value": "via-sel", "include_context": False})
+            self.assertEqual(sel_out["exitCode"], 0, sel_out)
+            self.assertEqual(events[-1], ("fill", "iframe1:password", "via-sel"))
+
+            txt_out = await engine.dispatch({"action": "click", "text": "Authorize", "include_context": False})
+            self.assertEqual(txt_out["exitCode"], 0, txt_out)
+            self.assertEqual(events[-1], ("click", "iframe2:oauth-ok"))
+
+            # 5. open with default include_context=True includes visible iframe elements with frameIndex
+            page.frames = [page, f_login, f_nested]
+            open_out = await engine.dispatch({"action": "open", "url": "https://app.example.com/login"})
+            self.assertEqual(open_out["exitCode"], 0, open_out)
+            ctx_elems = open_out["result"]["elements"]
+            self.assertEqual(len(ctx_elems), 3)
+            self.assertEqual(ctx_elems[1]["frameIndex"], 1)
+            self.assertEqual(ctx_elems[2]["frameIndex"], 2)
+            self.assertIn("SSO iframe login box", open_out["result"]["excerpt"])
+
+            # 6. Detached iframe ref raises clear error
+            f_login._detached = True
+            det_err = await engine.dispatch({"action": "click", "ref": 2, "include_context": False})
+            self.assertEqual(det_err["exitCode"], 1)
+            self.assertIn("detached iframe", det_err["result"]["error"])
+
+            # 7. detach() clears _frame_ref_maps, _crashed_pages, _crash_listener_pages cleanly
+            engine._crashed_pages.add("dummy")
+            engine._crash_listener_pages.add("dummy")
+            self.assertGreater(len(engine._frame_ref_maps), 0)
+            det_res = await engine.detach()
+            self.assertTrue(det_res["detached"])
+            self.assertEqual(len(engine._frame_ref_maps), 0)
+            self.assertEqual(len(engine._crashed_pages), 0)
+            self.assertEqual(len(engine._crash_listener_pages), 0)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

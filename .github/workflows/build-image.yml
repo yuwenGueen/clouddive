@@ -142,10 +142,13 @@ jobs:
             test -f /opt/clouddive/desktop-defaults/openbox/rc.xml
             test -f /opt/clouddive/desktop-defaults/openbox/menu.xml
 
-            # Self-check ControlHub, dual-backend env-policy (CNB + GitHub + 8 LLM keys), and CircularByteRing
+            # Self-check ControlHub, dual-backend env-policy (CNB + GitHub + 8 LLM keys), Wave 1 batch/SOCKS5/detach/audio/dock, and CircularByteRing
             node --input-type=module -e "
               import assert from \"node:assert/strict\";
+              import { readFileSync } from \"node:fs\";
               import { createControlHub } from \"/opt/clouddive/runtime/control-hub.mjs\";
+              import { buildChromeHostResolverRules } from \"/opt/clouddive/runtime/desktop-env.mjs\";
+              import { normalizeCopilotToolCall } from \"/opt/clouddive/runtime/live-providers.mjs\";
               import { isSensitiveEnvKey } from \"/opt/clouddive/runtime/env-policy.mjs\";
               import { CircularByteRing } from \"/opt/clouddive/runtime/shell-runner.mjs\";
               const hub = createControlHub();
@@ -159,12 +162,21 @@ jobs:
               for (const k of [\"CNB_TOKEN\", \"GITHUB_TOKEN\", \"GH_TOKEN\", \"CLOUDDIVE_GH_TOKEN\", \"CODESPACES_TOKEN\", \"DASHSCOPE_API_KEY\", \"ACC_PRODUCT_CONFIG_V2\", \"ACC_PRODUCT_CONFIG_V3\", \"ACC_PRODUCT_CONFIG\", \"ACC_PRODUCT_CONFIG_PATH\", \"CODEBUDDY_TOKEN\"]) {
                 assert.equal(isSensitiveEnvKey(k), true, k);
               }
+              assert.ok(buildChromeHostResolverRules(\"socks5://127.0.0.1:1080\").includes(\"MAP * ~NOTFOUND\"));
+              assert.equal(buildChromeHostResolverRules(\"http://127.0.0.1:8080\"), \"\");
+              assert.equal(normalizeCopilotToolCall(\"browser\", { action: \"batch\", steps: [{ action: \"click\", ref: 1 }] }).args.action, \"batch\");
+              const srv = readFileSync(\"/opt/clouddive/runtime/server.mjs\", \"utf8\");
+              assert.ok(srv.includes(\"dispatchBrowserBatch\") && srv.includes(\"CLOUDDIVE_CDP_IDLE_DETACH_MS\"));
+              const sess = readFileSync(\"/opt/clouddive/runtime/desktop-session.sh\", \"utf8\");
+              assert.ok(sess.includes(\"ensure-audio)\"));
+              const dock = readFileSync(\"/opt/clouddive/desktop-defaults/tint2/tint2rc\", \"utf8\");
+              assert.ok(dock.includes(\"panel_shrink = 1\") && dock.includes(\"rounded = 14\"));
               const ring = new CircularByteRing(10);
               ring.append(\"0123456789abcd\");
               assert.equal(ring.discardedBytes, 4);
               hub.close();
             "
-            python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend modules ok\")"
+            python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine, FRAME_LOCAL_RECT_JS; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; assert hasattr(BrowserEngine(), \"_frame_ref_maps\"); assert \"setAttribute\" not in FRAME_LOCAL_RECT_JS; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend modules ok\")"
             echo "CloudDive GHCR image runtime self-check passed."
           '
 
