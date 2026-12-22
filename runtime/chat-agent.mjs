@@ -42,7 +42,11 @@ export function buildChatSystemPrompt(desktopSize = null) {
     "5. 持久化 CLI 路径：手动下载或安装的 CLI 二进制文件优先放到 `/workspace/.clouddive/local/bin/`（已在 `PATH` 中且会随加密存档持久化），避免装到容器重启会被清空的 `/usr/local/bin/`。\n" +
     "6. 阻塞式 OAuth / 扫码登录：执行会阻塞等待回调的登录命令（如 `lark-cli config init --new`、`gh auth login` 等）时，必须后台保活并重定向日志（例如 `nohup <cmd> > /tmp/auth.log 2>&1 </dev/null & sleep 2 && cat /tmp/auth.log`），拿到授权链接后用 `browser(action='open')` 打开并调用 `control(action='user')` 交给人扫码，严禁用 `timeout` 杀掉轮询进程。\n" +
     "7. 高效读取项目文档：读取开源项目 README / Releases / 文档数据时，优先使用 `exec` 配合 `curl` 调用 GitHub API / `raw.githubusercontent.com`，或直接用 `browser(action='read')`，不要在复杂网页文件树里连续盲点 `ref` 消耗迭代步数。\n" +
-    "8. 浏览器批量连跑（告别一步一停）：面对「依次点击多个频道/标签、连续打开-浏览-关闭多个条目、批量填表翻页」等确定性多步网页操作，**优先使用 `browser(action='batch', steps=[...])`** 一次性下发整串动作（最多 40 步，中间穿插 `{\"action\":\"wait\",\"seconds\":0.8}` 等 0.5~1.5s 短等待，遍历场景可配 `continue_on_error: true`），在容器本地毫秒连跑并实时展示光标轨迹，仅末步采集页面上下文，大幅降低延迟。"
+    "8. 浏览器批量连跑与精准原语（告别一步一停与盲等）：面对「依次点击多个频道/标签、连续打开-浏览-关闭多个条目、批量填表翻页」等确定性多步网页操作，**优先使用 `browser(action='batch', steps=[...])`** 一次性下发整串动作（最多 40 步，容器本地毫秒连跑并实时展示光标轨迹，仅末步采集上下文）；" +
+    "在复杂长页面优先传 `browser(action='snapshot', scope='viewport')` 仅采集当前视口元素以大幅降噪省 Token，或用无障碍定位 `role`+`name`（自动跨 `iframe` 回退）；" +
+    "优先用状态等待 `browser(action='wait', state='visible'|'hidden', selector/text/ref/role/url=...)` 替代死等 `sleep`；" +
+    "若回执出现 `dialog: { pending: true }`（JS 原生 `alert/confirm/prompt`），用 `browser(action='dialog', accept=true|false, prompt_text=...)` 可控处理；" +
+    "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。"
   );
 }
 
@@ -77,6 +81,34 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
         return clean(args.url || "", 110);
       }
     }
+    if (act === "fetch") {
+      const m = String(args.method || "GET").toUpperCase();
+      const rawUrl = String(args.url || "");
+      let safeUrl = rawUrl.split(/[?#]/)[0];
+      try {
+        if (!rawUrl.startsWith("/")) {
+          const u = new URL(rawUrl);
+          safeUrl = `${u.origin}${u.pathname}`;
+        }
+      } catch {}
+      return clean(`${m} ${safeUrl}`, 110);
+    }
+    if (act === "dialog") {
+      return args.accept === false ? "dismiss" : "accept";
+    }
+    if (act === "snapshot" && args.scope === "viewport") {
+      return "viewport";
+    }
+    if (act === "wait") {
+      const st = args.state === "hidden" ? "hidden " : "";
+      if (args.url) return clean(`url ${args.url}`, 80);
+      if (args.ref !== undefined) return `${st}ref #${args.ref}`;
+      if (args.role) return clean(`${st}role=${args.role}${args.name ? ` "${args.name}"` : ""}`, 80);
+      if (args.selector) return clean(`${st}${args.selector}`, 80);
+      if (args.text) return clean(`${st}"${args.text}"`, 80);
+      if (args.seconds !== undefined) return `${args.seconds}s`;
+      return "wait";
+    }
     if (act === "batch") {
       const steps = Array.isArray(args.steps) ? args.steps : [];
       const preview = steps
@@ -90,10 +122,12 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
       // Never echo typed/filled text in UI logs in case it is sensitive.
       if (args.ref !== undefined) return `ref #${args.ref} (input redacted)`;
       if (args.selector) return `${clean(args.selector, 60)} (input redacted)`;
+      if (args.role) return `${clean(`role=${args.role}`, 60)} (input redacted)`;
       return "(input redacted)";
     }
     if (args.ref !== undefined) return `ref #${args.ref}`;
     if (args.selector) return clean(args.selector, 80);
+    if (args.role) return clean(`role=${args.role}${args.name ? ` "${args.name}"` : ""}`, 80);
     if (args.text) return `"${clean(args.text, 60)}"`;
     if (args.index !== undefined) return `tab #${args.index}`;
     if (args.key) return clean(args.key, 40);
@@ -160,10 +194,22 @@ export function summarizeToolResult(name, action, out = {}, secrets = []) {
       else if (url) pieces.push(url);
       return pieces.join(" · ");
     }
+    if (action === "fetch") {
+      const status = Number.isInteger(out.status) ? `HTTP ${out.status}` : "fetch 完成";
+      const size = Number.isFinite(Number(out.bytes)) ? `${out.bytes} B` : "";
+      return [status, size, out.truncated ? "已截断" : ""].filter(Boolean).join(" · ");
+    }
+    if (action === "dialog") {
+      if (out.handled) {
+        return `弹窗(${out.type || "dialog"}) 已${out.accepted ? "确认" : "取消"}`;
+      }
+      return "无挂起弹窗";
+    }
     const title = clean(out.title || "", 60);
     const url = clean(out.url || "", 80);
     const elemCount = Array.isArray(out.elements) ? out.elements.length : 0;
     const pieces = [];
+    if (out.dialog?.pending) pieces.push(`待处理弹窗(${out.dialog.type || "dialog"})`);
     if (title) pieces.push(title);
     else if (url) pieces.push(url);
     if (elemCount > 0) pieces.push(`${elemCount} 个可交互元素`);

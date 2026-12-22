@@ -25,7 +25,7 @@ function compactBatchStepResults(steps) {
   return steps.slice(0, 40).map((s) => {
     if (!s || typeof s !== "object") return s;
     const out = {};
-    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "error"]) {
+    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "status", "handled", "accepted", "dialog", "error"]) {
       if (s[k] !== undefined && s[k] !== null && s[k] !== "") out[k] = s[k];
     }
     if (s.value !== undefined) {
@@ -34,6 +34,9 @@ function compactBatchStepResults(steps) {
     }
     if (typeof s.text === "string" && s.text) {
       out.text = s.text.length > 400 ? `${s.text.slice(0, 400)}…` : s.text;
+    }
+    if (typeof s.body === "string" && s.body) {
+      out.body = s.body.length > 400 ? `${s.body.slice(0, 400)}…` : s.body;
     }
     return out;
   });
@@ -96,6 +99,16 @@ export function receipt(result) {
     if (trimmedStderr) errOut.stderr = trimmedStderr;
     const trimmedStdout = truncateTail(rawStdout, 1000);
     if (trimmedStdout) errOut.stdout = trimmedStdout;
+    if (inner?.dialog) errOut.dialog = inner.dialog;
+    if (inner?.action === "fetch") {
+      errOut.action = "fetch";
+      for (const k of ["status", "statusText", "url", "contentType", "bytes", "truncated", "binary"]) {
+        if (inner[k] !== undefined) errOut[k] = inner[k];
+      }
+      if (typeof inner.body === "string" && inner.body) {
+        errOut.body = inner.body.length > 6000 ? inner.body.slice(0, 6000) + "…" : inner.body;
+      }
+    }
     if (inner?.action === "batch" || result?.action === "batch") {
       errOut.action = "batch";
       for (const k of ["completedSteps", "totalSteps", "succeededSteps", "failedSteps", "failedStep"]) {
@@ -130,7 +143,7 @@ export function receipt(result) {
   if (typeof payload.excerpt === "string" && payload.excerpt.length > 1800) {
     payload.excerpt = payload.excerpt.slice(0, 1800) + "…";
   }
-  for (const key of ["snapshot", "text", "stdout", "stderr"]) {
+  for (const key of ["snapshot", "text", "body", "stdout", "stderr"]) {
     if (typeof payload[key] === "string" && payload[key].length > 6000) payload[key] = payload[key].slice(0, 6000) + "…";
   }
   return payload;

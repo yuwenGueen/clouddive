@@ -130,6 +130,7 @@ function parseNonNegInt(raw, fallback) {
 
 const BATCH_MAX_STEPS = 40;
 const BATCH_MAX_WAIT_SECONDS = 10;
+const BATCH_MAX_WAIT_TIMEOUT_SECONDS = 30;
 const BATCH_DEFAULT_TIMEOUT_MS = Math.max(
   500,
   parseNonNegInt(process.env.CLOUDDIVE_BROWSER_BATCH_TIMEOUT_MS, 120_000),
@@ -146,6 +147,8 @@ const BATCH_ALLOWED_ACTIONS = new Set([
   "hover",
   "select",
   "wait",
+  "dialog",
+  "fetch",
   "back",
   "forward",
   "reload",
@@ -1832,13 +1835,27 @@ function validateBrowserBatchSteps(rawSteps) {
     const cleaned = stripOverlayControlArgs(rawStep);
     cleaned.action = action;
     if (action === "wait") {
+      if (cleaned.state !== undefined && cleaned.state !== null && String(cleaned.state).trim() !== "") {
+        const stNorm = String(cleaned.state).trim().toLowerCase();
+        if (stNorm !== "visible" && stNorm !== "hidden") {
+          return { ok: false, error: `browser batch step #${i + 1}: wait 'state' must be 'visible' or 'hidden'.` };
+        }
+        cleaned.state = stNorm;
+      }
+      const hasCondition = Boolean(
+        cleaned.text ||
+        cleaned.selector ||
+        cleaned.url ||
+        cleaned.role ||
+        (cleaned.ref !== undefined && cleaned.ref !== null && String(cleaned.ref).trim() !== ""),
+      );
       if (cleaned.seconds !== undefined && cleaned.seconds !== null && String(cleaned.seconds).trim() !== "") {
         const sec = Number(cleaned.seconds);
         if (!Number.isFinite(sec)) {
           return { ok: false, error: `browser batch step #${i + 1}: wait 'seconds' must be a finite number.` };
         }
         cleaned.seconds = Math.max(0, Math.min(BATCH_MAX_WAIT_SECONDS, sec));
-      } else if (!cleaned.text && !cleaned.selector) {
+      } else if (!hasCondition) {
         cleaned.seconds = 1;
       }
       if (
@@ -1850,10 +1867,17 @@ function validateBrowserBatchSteps(rawSteps) {
         if (!Number.isFinite(tsec)) {
           return { ok: false, error: `browser batch step #${i + 1}: wait 'timeout_seconds' must be a finite number.` };
         }
-        cleaned.timeout_seconds = Math.max(0.1, Math.min(BATCH_MAX_WAIT_SECONDS, tsec));
-      } else if (cleaned.text || cleaned.selector) {
+        cleaned.timeout_seconds = Math.max(0.1, Math.min(BATCH_MAX_WAIT_TIMEOUT_SECONDS, tsec));
+      } else if (hasCondition) {
         cleaned.timeout_seconds = BATCH_MAX_WAIT_SECONDS;
       }
+    }
+    if (action === "fetch") {
+      const fUrl = String(cleaned.url || cleaned.target || "").trim();
+      if (!fUrl) {
+        return { ok: false, error: `browser batch step #${i + 1}: missing required 'url' for fetch.` };
+      }
+      cleaned.url = fUrl;
     }
     const hasExplicitIncludeContext =
       Object.prototype.hasOwnProperty.call(rawStep, "include_context") &&
@@ -2093,6 +2117,14 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         ...(stepRes.snapshot !== undefined ? { snapshot: stepRes.snapshot } : {}),
         ...(stepRes.excerpt !== undefined ? { excerpt: stepRes.excerpt } : {}),
         ...(Array.isArray(stepRes.elements) ? { elements: stepRes.elements } : {}),
+        ...(stepRes.dialog ? { dialog: stepRes.dialog } : {}),
+        ...(stepRes.handled !== undefined ? { handled: Boolean(stepRes.handled) } : {}),
+        ...(stepRes.accepted !== undefined ? { accepted: Boolean(stepRes.accepted) } : {}),
+        ...(stepRes.status !== undefined ? { status: stepRes.status } : {}),
+        ...(stepRes.contentType ? { contentType: stepRes.contentType } : {}),
+        ...(stepRes.bytes !== undefined ? { bytes: stepRes.bytes } : {}),
+        ...(stepRes.truncated !== undefined ? { truncated: Boolean(stepRes.truncated) } : {}),
+        ...(typeof stepRes.body === "string" && stepRes.body ? { body: stepRes.body } : {}),
         ...(!stepOk ? { error: stepRes.error || out?.error || `Step ${i + 1} (${item.action}) failed.` } : {}),
       };
       results.push(stepSummary);

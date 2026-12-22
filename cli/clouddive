@@ -10405,14 +10405,16 @@ MCP_TOOLS = [
         "name": "clouddive_browser",
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
-            "Supports open, snapshot, read, click, fill, type, press, scroll, eval, screenshot, tabs, "
-            "switch_tab, close_tab, back, forward, reload, wait, hover, select, upload, pdf, and batch "
+            "Supports open, snapshot (scope='full_page'|'viewport'), read, click, fill, type, press, scroll, "
+            "eval, screenshot, tabs, switch_tab, close_tab, back, forward, reload, wait (state='visible'|'hidden', "
+            "url, selector, text, ref, role), dialog (accept/dismiss alert/confirm/prompt without deadlocks), "
+            "fetch (in-page window.fetch reusing active login cookies), hover, select, upload, pdf, and batch "
             "(run up to 40 consecutive browser steps locally in one call with live cursor overlays and "
             "per-step 409/125 human-takeover preemption). "
-            "Page actions (open/new_tab/click/fill/type/press/switch_tab/back/forward/reload) "
+            "Supports ARIA role+name locators with cross-iframe fallback. "
+            "Page actions (open/new_tab/click/fill/type/press/switch_tab/back/forward/reload/dialog) "
             "automatically return a compact page text excerpt and viewport-prioritized interactive "
-            "element refs (pass include_context=false to omit). Automatically shows a redacted Skydive "
-            "callout and best-effort AI cursor overlay on navigation/interaction actions."
+            "element refs (pass include_context=false to omit)."
         ),
         "inputSchema": {
             "type": "object",
@@ -10422,8 +10424,8 @@ MCP_TOOLS = [
                     "enum": [
                         "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
                         "eval", "evaluate", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
-                        "cookies", "back", "forward", "reload", "wait", "hover", "select", "upload",
-                        "pdf", "url", "title", "batch",
+                        "cookies", "back", "forward", "reload", "wait", "dialog", "fetch", "hover",
+                        "select", "upload", "pdf", "url", "title", "batch",
                     ],
                     "description": "Browser action to perform.",
                 },
@@ -10436,9 +10438,14 @@ MCP_TOOLS = [
                     "type": "boolean",
                     "description": "For action='batch', continue executing remaining steps if a step fails (default false).",
                 },
-                "url": {"type": "string", "description": "Target URL for action=open."},
+                "url": {"type": "string", "description": "Target URL for action=open/fetch (relative /path or http(s)://), or URL substring/prefix for action=wait."},
                 "ref": {"type": "integer", "description": "Element reference number from the latest snapshot."},
-                "selector": {"type": "string", "description": "CSS selector for click/type/hover/select/upload."},
+                "selector": {"type": "string", "description": "CSS selector for click/type/hover/select/upload/wait."},
+                "role": {"type": "string", "description": "ARIA role locator (e.g. button, link, textbox; supports cross-iframe fallback)."},
+                "name": {"type": "string", "description": "Accessible name paired with role locator."},
+                "exact": {"type": "boolean", "description": "Require exact accessible name match when using role+name (default false)."},
+                "scope": {"type": "string", "enum": ["full_page", "viewport"], "description": "Snapshot scope: 'full_page' (default) or 'viewport' (visible elements only)."},
+                "state": {"type": "string", "enum": ["visible", "hidden"], "description": "Target state for action=wait: 'visible' (default) or 'hidden'."},
                 "text": {"type": "string", "description": "Visible text to click or wait for."},
                 "value": {"type": "string", "description": "Text to type or option value to select."},
                 "values": {"type": "array", "items": {"type": "string"}, "description": "Option values for action=select."},
@@ -10453,6 +10460,13 @@ MCP_TOOLS = [
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction."},
                 "amount": {"type": "integer", "description": "Scroll pixels (default 600)."},
                 "seconds": {"type": "number", "description": "Seconds to wait for action=wait."},
+                "timeout_seconds": {"type": "number", "description": "Timeout in seconds for conditional action=wait or action=dialog (max 30s)."},
+                "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds for action=fetch (default 10000) or element lookup."},
+                "accept": {"type": "boolean", "description": "For action=dialog: true to accept alert/confirm/prompt (default), false to dismiss."},
+                "prompt_text": {"type": "string", "description": "For action=dialog: optional input text for window.prompt()."},
+                "method": {"type": "string", "description": "HTTP method for action=fetch (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS)."},
+                "headers": {"type": "object", "description": "Optional request headers object for action=fetch."},
+                "body": {"type": "string", "description": "Optional request body string for action=fetch."},
                 "index": {"type": "integer", "description": "Tab index for switch_tab or close_tab."},
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Container file paths for action=upload."},
                 "path": {"type": "string", "description": "Output container path for action=pdf."},
@@ -11327,11 +11341,20 @@ def cmd_browser(cfg, args):
         elif action == "new_tab":
             if args.target:
                 payload["url"] = args.target
+        elif action == "snapshot":
+            if getattr(args, "scope", None):
+                payload["scope"] = args.scope
         elif action == "click":
             if args.ref is not None:
                 payload["ref"] = args.ref
             if args.selector:
                 payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
             if args.text:
                 payload["text"] = args.text
             if args.x is not None and args.y is not None:
@@ -11347,6 +11370,12 @@ def cmd_browser(cfg, args):
                 payload["ref"] = args.ref
             if args.selector:
                 payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
             if args.submit:
                 payload["submit"] = True
         elif action == "cookies":
@@ -11361,21 +11390,88 @@ def cmd_browser(cfg, args):
             payload["amount"] = args.amount
             if args.ref is not None:
                 payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
         elif action == "eval":
             if not args.target:
                 raise CloudDiveError("browser eval requires a JS expression/function")
             payload["action"] = "evaluate"
             payload["script"] = args.target
         elif action == "wait":
+            if args.ref is not None:
+                payload["ref"] = args.ref
+            if args.selector:
+                payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
             if args.text:
                 payload["text"] = args.text
+            if getattr(args, "state", None):
+                payload["state"] = args.state
+            if getattr(args, "url_wait", None):
+                payload["url"] = args.url_wait
             if args.seconds is not None:
                 payload["seconds"] = args.seconds
+            if getattr(args, "timeout_seconds", None) is not None:
+                payload["timeout_seconds"] = args.timeout_seconds
+        elif action == "dialog":
+            acc = getattr(args, "accept", None)
+            if acc is None and args.target is not None:
+                t_norm = str(args.target).strip().lower()
+                if t_norm in ("dismiss", "cancel", "false", "0", "no"):
+                    acc = False
+                elif t_norm in ("accept", "ok", "true", "1", "yes"):
+                    acc = True
+            payload["accept"] = True if acc is None else bool(acc)
+            if getattr(args, "prompt_text", None) is not None:
+                payload["prompt_text"] = args.prompt_text
+            if getattr(args, "timeout_seconds", None) is not None:
+                payload["timeout_seconds"] = args.timeout_seconds
+        elif action == "fetch":
+            fetch_url = args.target or getattr(args, "url_wait", None)
+            if not fetch_url:
+                raise CloudDiveError("browser fetch requires a URL (relative /path or http(s)://...)")
+            payload["url"] = fetch_url
+            if getattr(args, "method", None):
+                payload["method"] = args.method.upper()
+            raw_hdrs = getattr(args, "headers", None) or []
+            if raw_hdrs:
+                hdr_map = {}
+                for item in raw_hdrs:
+                    if ":" not in str(item):
+                        raise CloudDiveError(f"browser fetch --header must be 'Name: Value', got: {item}")
+                    k, v = str(item).split(":", 1)
+                    if k.strip():
+                        hdr_map[k.strip()] = v.strip()
+                if hdr_map:
+                    payload["headers"] = hdr_map
+            if getattr(args, "body", None) is not None:
+                payload["body"] = args.body
+            if getattr(args, "timeout_ms", None) is not None:
+                payload["timeout_ms"] = args.timeout_ms
         elif action == "hover":
             if args.ref is not None:
                 payload["ref"] = args.ref
             if args.selector:
                 payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
+            if args.text:
+                payload["text"] = args.text
             if args.x is not None and args.y is not None:
                 payload["x"] = args.x
                 payload["y"] = args.y
@@ -11384,6 +11480,12 @@ def cmd_browser(cfg, args):
                 payload["ref"] = args.ref
             if args.selector:
                 payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
             if args.target is not None:
                 payload["value"] = args.target
         elif action == "upload":
@@ -11391,6 +11493,12 @@ def cmd_browser(cfg, args):
                 payload["ref"] = args.ref
             if args.selector:
                 payload["selector"] = args.selector
+            if getattr(args, "role", None):
+                payload["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                payload["name"] = args.name
+            if getattr(args, "exact", False):
+                payload["exact"] = True
             if args.target:
                 payload["paths"] = [p.strip() for p in args.target.split(",") if p.strip()]
         elif action == "switch_tab":
@@ -11429,6 +11537,8 @@ def cmd_browser(cfg, args):
             payload["steps"] = parsed_steps
             if getattr(args, "continue_on_error", False):
                 payload["continue_on_error"] = True
+        if getattr(args, "timeout_ms", None) is not None and "timeout_ms" not in payload:
+            payload["timeout_ms"] = args.timeout_ms
         if args.observe_current:
             payload["observe_current"] = True
         if args.screenshot:
@@ -12698,8 +12808,8 @@ def build_parser():
         choices=[
             "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
             "eval", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
-            "cookies", "back", "forward", "reload", "wait", "hover", "select", "upload",
-            "pdf", "url", "title", "batch", "json",
+            "cookies", "back", "forward", "reload", "wait", "dialog", "fetch", "hover",
+            "select", "upload", "pdf", "url", "title", "batch", "json",
         ],
     )
     p_br.add_argument("target", nargs="?", default=None)
@@ -12709,6 +12819,12 @@ def build_parser():
     p_br.add_argument("--ref", type=int, default=None)
     p_br.add_argument("--index", type=int, default=None)
     p_br.add_argument("--selector", default=None)
+    p_br.add_argument("--role", default=None, help="ARIA role locator (e.g. button, link, textbox; supports cross-iframe fallback)")
+    p_br.add_argument("--name", default=None, help="Accessible name paired with --role")
+    p_br.add_argument("--exact", action="store_true", help="Exact accessible name match with --role --name")
+    p_br.add_argument("--scope", choices=["full_page", "viewport"], default=None, help="Snapshot scope (default: full_page; use viewport for visible elements only)")
+    p_br.add_argument("--state", choices=["visible", "hidden"], default=None, help="Wait state for action=wait (visible or hidden)")
+    p_br.add_argument("--url-wait", dest="url_wait", default=None, help="URL substring/prefix to wait for when action=wait")
     p_br.add_argument("--text", default=None)
     p_br.add_argument("--observe-current", dest="observe_current", action="store_true")
     p_br.add_argument("--x", type=float, default=None)
@@ -12719,6 +12835,15 @@ def build_parser():
     p_br.add_argument("--direction", default="down")
     p_br.add_argument("--amount", type=int, default=600)
     p_br.add_argument("--seconds", type=float, default=None)
+    p_br.add_argument("--timeout-seconds", dest="timeout_seconds", type=float, default=None, help="Timeout in seconds for action=wait or action=dialog (max 30s)")
+    p_br.add_argument("--timeout-ms", dest="timeout_ms", type=int, default=None, help="Timeout in ms for action=fetch (default 10000) or element lookup")
+    dlg_group = p_br.add_mutually_exclusive_group()
+    dlg_group.add_argument("--accept", dest="accept", action="store_true", default=None, help="Accept JS alert/confirm/prompt when action=dialog")
+    dlg_group.add_argument("--dismiss", dest="accept", action="store_false", help="Dismiss JS alert/confirm/prompt when action=dialog")
+    p_br.add_argument("--prompt-text", dest="prompt_text", default=None, help="Input text for window.prompt() when action=dialog --accept")
+    p_br.add_argument("--method", default=None, help="HTTP method for action=fetch (GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS)")
+    p_br.add_argument("--header", dest="headers", action="append", default=None, help="Repeatable 'Name: Value' header for action=fetch")
+    p_br.add_argument("--body", default=None, help="Request body string for action=fetch")
     p_br.add_argument("--screenshot", action="store_true")
     p_br.add_argument("--full-page", action="store_true")
     p_br.add_argument("--intent", default=None, help="Short step description shown on Skydive overlay")
