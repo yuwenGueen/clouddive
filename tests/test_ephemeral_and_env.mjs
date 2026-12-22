@@ -315,7 +315,7 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
   const bootPort = probe.address().port;
   await new Promise((r) => probe.close(r));
 
-  // (a) Ephemeral boot MUST still fail when CLOUDDIVE_API_TOKEN is missing
+  // (a) Ephemeral boot MUST still fail when CLOUDDIVE_API_TOKEN is missing without CLOUDDIVE_DEMO_AUTO_CLAIM=1
   const missingTokenBoot = spawnSync("bash", [join(bootRuntimeDir, "boot.sh")], {
     env: {
       PATH: bootPath,
@@ -334,6 +334,79 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
   assert.notEqual(missingTokenBoot.status, 0, "Ephemeral boot must refuse missing CLOUDDIVE_API_TOKEN");
   assert.ok(missingTokenBoot.stderr.includes("CLOUDDIVE_API_TOKEN"));
 
+  // (a2) Non-ephemeral boot MUST STILL fail even if CLOUDDIVE_DEMO_AUTO_CLAIM=1 and token is empty
+  const nonEphAutoClaimBoot = spawnSync("bash", [join(bootRuntimeDir, "boot.sh")], {
+    env: {
+      PATH: bootPath,
+      HOME: bootHomeDir,
+      CLOUDDIVE_RUNTIME_DIR: bootRuntimeDir,
+      CLOUDDIVE_DEFAULTS_DIR: join(ROOT, "docker", "desktop-defaults"),
+      CLOUDDIVE_STATE_DIR: bootStateDir,
+      CLOUDDIVE_RUN_DIR: bootRunDir,
+      CLOUDDIVE_WORKSPACE: bootWorkDir,
+      CLOUDDIVE_PORT: String(bootPort),
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_EPHEMERAL: "0",
+      CLOUDDIVE_DEMO_AUTO_CLAIM: "1",
+    },
+    encoding: "utf8",
+  });
+  assert.notEqual(nonEphAutoClaimBoot.status, 0, "Non-ephemeral boot must refuse missing token even with CLOUDDIVE_DEMO_AUTO_CLAIM=1");
+  assert.ok(nonEphAutoClaimBoot.stderr.includes("CLOUDDIVE_API_TOKEN"));
+
+  // (a3) Ephemeral + CLOUDDIVE_DEMO_AUTO_CLAIM=1 + empty token auto-generates 32-char token in memory & arms one-time claim
+  const autoClaimStateDir = join(tmpRoot, "autoclaim-state");
+  const autoClaimRunDir = join(tmpRoot, "autoclaim-run");
+  const autoClaimWorkDir = join(tmpRoot, "autoclaim-work");
+  mkdirSync(autoClaimStateDir, { recursive: true });
+  mkdirSync(autoClaimRunDir, { recursive: true });
+  mkdirSync(autoClaimWorkDir, { recursive: true });
+  const acProbe = createServer();
+  await new Promise((r) => acProbe.listen(0, "127.0.0.1", r));
+  const acPort = acProbe.address().port;
+  await new Promise((r) => acProbe.close(r));
+  const acBoot = spawnSync("bash", [join(bootRuntimeDir, "boot.sh")], {
+    env: {
+      PATH: bootPath,
+      HOME: bootHomeDir,
+      CLOUDDIVE_RUNTIME_DIR: bootRuntimeDir,
+      CLOUDDIVE_DEFAULTS_DIR: join(ROOT, "docker", "desktop-defaults"),
+      CLOUDDIVE_STATE_DIR: autoClaimStateDir,
+      CLOUDDIVE_RUN_DIR: autoClaimRunDir,
+      CLOUDDIVE_WORKSPACE: autoClaimWorkDir,
+      CLOUDDIVE_CWD: autoClaimWorkDir,
+      CLOUDDIVE_PORT: String(acPort),
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_EPHEMERAL: "1",
+      CLOUDDIVE_DEMO_AUTO_CLAIM: "1",
+      CLOUDDIVE_API_TOKEN: "",
+    },
+    encoding: "utf8",
+    timeout: 25_000,
+  });
+  const acPidPath = join(autoClaimStateDir, "server.pid");
+  const acPid = existsSync(acPidPath) ? Number(readFileSync(acPidPath, "utf8").trim()) : 0;
+  try {
+    assert.equal(acBoot.status, 0, `Auto-claim boot failed:\nSTDOUT:\n${acBoot.stdout}\nSTDERR:\n${acBoot.stderr}`);
+    assert.ok(acBoot.stdout.includes("ephemeral demo auto-claim armed"), acBoot.stdout);
+    const acRoot = await fetch(`http://127.0.0.1:${acPort}/`, { redirect: "manual" });
+    assert.equal(acRoot.status, 200);
+    const acHtml = await acRoot.text();
+    assert.ok(acHtml.includes('id="autoClaimBox"'));
+    const claim1 = await fetch(`http://127.0.0.1:${acPort}/viewer/demo-claim`, { method: "POST" });
+    assert.equal(claim1.status, 200);
+    const claim2 = await fetch(`http://127.0.0.1:${acPort}/viewer/demo-claim`, { method: "POST" });
+    assert.equal(claim2.status, 403);
+    const cookiePair = (claim1.headers.get("set-cookie") || "").split(";")[0];
+    const vsAc = await fetch(`http://127.0.0.1:${acPort}/viewer/state`, { headers: { cookie: cookiePair } }).then((r) => r.json());
+    assert.equal(vsAc.demoClaimArmed, false);
+  } finally {
+    if (acPid > 0) {
+      try { process.kill(acPid, "SIGKILL"); } catch {}
+    }
+  }
+
   // (b) Ephemeral boot succeeds with ONLY CLOUDDIVE_API_TOKEN (NO archive key, NO CNB_TOKEN, NO GITHUB_TOKEN!)
   const apiToken = "ephemeral-test-token-0123456789abcdef";
   const authHeaders = { authorization: `Bearer ${apiToken}`, "content-type": "application/json" };
@@ -351,7 +424,11 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
       CLOUDDIVE_HOST: "127.0.0.1",
       CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
       CLOUDDIVE_EPHEMERAL: "true",
+      CLOUDDIVE_DEMO_AUTO_CLAIM: "1",
+      CLOUDDIVE_DEMO_CLAIM_ARMED: "1",
       CLOUDDIVE_API_TOKEN: apiToken,
+      ACC_PRODUCT_CONFIG_V2: '{"api_key":"acc-secret-9988"}',
+      CODEBUDDY_TOKEN: "cb-secret-9988",
       CLOUDDIVE_HIDE_DOCK: "1",
       CLOUDDIVE_TZ: "Asia/Shanghai",
       CLOUDDIVE_LANG: "zh-CN",
@@ -421,16 +498,21 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
     }).then((r) => r.json());
     assert.deepEqual(saveRes, { ok: true, skipped: true, reason: "ephemeral", ephemeral: true });
 
-    // /exec sees TZ, LANG, NO_PROXY while stripping CLOUDDIVE_API_TOKEN, CLOUDDIVE_PROXY & CLOUDDIVE_CHAT_*
+    // Custom token MUST keep demoClaimArmed=false even when CLOUDDIVE_DEMO_AUTO_CLAIM=1
+    assert.equal(statusJson.demoClaimArmed, false);
+    assert.equal(vsJson.demoClaimArmed, false);
+    assert.equal((await fetch(`http://127.0.0.1:${bootPort}/viewer/demo-claim`, { method: "POST" })).status, 403);
+
+    // /exec sees TZ, LANG, NO_PROXY while stripping CLOUDDIVE_API_TOKEN, CLOUDDIVE_PROXY, CLOUDDIVE_CHAT_*, ACC_PRODUCT_CONFIG_V2 & CODEBUDDY_TOKEN
     const execRes = await fetch(`http://127.0.0.1:${bootPort}/exec`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
-        command: 'printf "TZ=%s|LANG=%s|LC_ALL=%s|API=%s|CPROXY=%s|CHATKEY=%s|CHATPROV=%s|NOPROXY=%s" "$TZ" "$LANG" "${LC_ALL:-}" "${CLOUDDIVE_API_TOKEN:-}" "${CLOUDDIVE_PROXY:-}" "${CLOUDDIVE_CHAT_API_KEY:-}" "${CLOUDDIVE_CHAT_PROVIDER:-}" "${NO_PROXY:-}"',
+        command: 'printf "TZ=%s|LANG=%s|LC_ALL=%s|API=%s|CPROXY=%s|CHATKEY=%s|CHATPROV=%s|ACC=%s|CB=%s|NOPROXY=%s" "$TZ" "$LANG" "${LC_ALL:-}" "${CLOUDDIVE_API_TOKEN:-}" "${CLOUDDIVE_PROXY:-}" "${CLOUDDIVE_CHAT_API_KEY:-}" "${CLOUDDIVE_CHAT_PROVIDER:-}" "${ACC_PRODUCT_CONFIG_V2:-}" "${CODEBUDDY_TOKEN:-}" "${NO_PROXY:-}"',
       }),
     }).then((r) => r.json());
     assert.equal(execRes.exitCode, 0);
-    assert.ok(execRes.stdout.startsWith("TZ=Asia/Shanghai|LANG=zh_CN.UTF-8|LC_ALL=|API=|CPROXY=|CHATKEY=|CHATPROV=|NOPROXY="), execRes.stdout);
+    assert.ok(execRes.stdout.startsWith("TZ=Asia/Shanghai|LANG=zh_CN.UTF-8|LC_ALL=|API=|CPROXY=|CHATKEY=|CHATPROV=|ACC=|CB=|NOPROXY="), execRes.stdout);
     assert.ok(execRes.stdout.includes("127.0.0.1"), execRes.stdout);
 
     // Server log & status must NEVER contain plaintext proxy password or chat API key

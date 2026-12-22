@@ -71,6 +71,12 @@ try {
     CLOUDDIVE_CHAT_VISION_MODEL: "qwen-vl-max",
     CLOUDDIVE_CHAT_SECRETS_REPO: "acme/secrets",
     CLOUDDIVE_CHAT_SECRETS_FILE: "clouddive-chat.yml",
+    ACC_PRODUCT_CONFIG: '{"token":"acc-0"}',
+    ACC_PRODUCT_CONFIG_V2: '{"token":"acc-v2"}',
+    ACC_PRODUCT_CONFIG_V3: '{"token":"acc-v3"}',
+    ACC_PRODUCT_CONFIG_PATH: "/run/secrets/acc_product_config",
+    ACC_PRODUCT_CONFIG_FUTURE: "future-acc",
+    CODEBUDDY_TOKEN: "cb-ide-secret-token",
   };
 
   for (const k of Object.keys(dirtyEnv)) {
@@ -86,14 +92,21 @@ try {
     assert.equal(stripped in scrubbed, false, `Key ${stripped} was not scrubbed`);
   }
 
-  // CLI --exec mode strips secrets cleanly
+  // CLI --exec mode strips secrets cleanly (including CNB/IDE injected credentials)
   const cliExec = spawnSync(
     process.execPath,
-    [ENV_POLICY_SCRIPT, "--exec", "--", process.execPath, "-e", "process.stdout.write(JSON.stringify({k:process.env.DASHSCOPE_API_KEY||'',u:process.env.USER_KEEP||''}))"],
+    [
+      ENV_POLICY_SCRIPT,
+      "--exec",
+      "--",
+      process.execPath,
+      "-e",
+      "process.stdout.write(JSON.stringify({k:process.env.DASHSCOPE_API_KEY||'',acc:process.env.ACC_PRODUCT_CONFIG_V2||'',cb:process.env.CODEBUDDY_TOKEN||'',u:process.env.USER_KEEP||''}))",
+    ],
     { env: { ...process.env, ...dirtyEnv }, encoding: "utf8" },
   );
   assert.equal(cliExec.status, 0, cliExec.stderr);
-  assert.deepEqual(JSON.parse(cliExec.stdout), { k: "", u: "safe-value" });
+  assert.deepEqual(JSON.parse(cliExec.stdout), { k: "", acc: "", cb: "", u: "safe-value" });
 
   // -------------------------------------------------------------------------
   // 2. shell-runner.mjs — CircularByteRing + AbortController timeout teardown

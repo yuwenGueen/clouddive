@@ -81,13 +81,30 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         self.assertIn("/usr/local/bin/clouddive-boot", vs_opt["launch"])
         self.assertEqual(vs_opt["keepAliveTimeout"], "${CLOUDDIVE_KEEP_ALIVE}")
         self.assertEqual(demo["env"]["CLOUDDIVE_EPHEMERAL"], "1")
+        self.assertEqual(demo["env"]["CLOUDDIVE_DEMO_AUTO_CLAIM"], "1")
         self.assertEqual(demo["env"]["CLOUDDIVE_PORT"], "8686")
         self.assertEqual(demo["env"]["CLOUDDIVE_IDLE_TIMEOUT_MS"], "auto")
-        # Token validation stage must exist and must never echo token value
+        # verify-image must assert CNB/IDE credential stripping
+        verify_script = main_cfg["push"][0]["stages"][1]["script"]
+        self.assertIn("ACC_PRODUCT_CONFIG_V2", verify_script)
+        self.assertIn("CODEBUDDY_TOKEN", verify_script)
+        self.assertIn("/viewer/demo-claim", verify_script)
+        self.assertIn("/viewer/chat/models", verify_script)
+        # Token validation stage must allow blank token (auto-gen + 0-click claim) and enforce >=16 when custom
         stage_script = demo["stages"][0]["script"]
         self.assertIn("CLOUDDIVE_API_TOKEN", stage_script)
         self.assertIn("-lt 16", stage_script)
         self.assertNotIn("echo \"$CLOUDDIVE_API_TOKEN\"", stage_script)
+        # Run validate-demo-token script directly against empty, short, and valid custom tokens
+        empty_val = subprocess.run(["bash", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": ""}, capture_output=True, text=True)
+        self.assertEqual(empty_val.returncode, 0, empty_val.stderr)
+        short_val = subprocess.run(["bash", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": "too-short-123"}, capture_output=True, text=True)
+        self.assertNotEqual(short_val.returncode, 0)
+        self.assertNotIn("too-short-123", short_val.stdout + short_val.stderr)
+        custom_tok = "custom-valid-demo-token-0123456789"
+        custom_val = subprocess.run(["bash", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": custom_tok}, capture_output=True, text=True)
+        self.assertEqual(custom_val.returncode, 0, custom_val.stderr)
+        self.assertNotIn(custom_tok, custom_val.stdout + custom_val.stderr)
 
         # 2. Root .cnb/web_trigger.yml
         root_wt = yaml.safe_load((REPO_ROOT / ".cnb" / "web_trigger.yml").read_text("utf-8"))
@@ -106,7 +123,10 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         for grp in demo_btn["inputs"][1:]:
             self.assertIs(grp["collapsed"], True)
         demo_keys = _collect_input_keys(demo_btn["inputs"])
-        self.assertIs(demo_keys["CLOUDDIVE_API_TOKEN"]["required"], True)
+        self.assertIs(demo_keys["CLOUDDIVE_API_TOKEN"]["required"], False)
+        self.assertEqual(demo_keys["CLOUDDIVE_API_TOKEN"]["default"], "")
+        self.assertIn("留空", demo_keys["CLOUDDIVE_API_TOKEN"]["name"])
+        self.assertIn("32 位", demo_keys["CLOUDDIVE_API_TOKEN"]["description"])
         self.assertEqual(demo_keys["CLOUDDIVE_RUNNER_CPUS"]["default"], "4")
         self.assertEqual(demo_keys["CLOUDDIVE_RESOLUTION"]["default"], "1280x800")
         self.assertEqual(demo_keys["CLOUDDIVE_KEEP_ALIVE"]["default"], "1h")
@@ -135,8 +155,10 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         root_at = yaml.safe_load((REPO_ROOT / ".cnb" / "api_trigger.yml").read_text("utf-8"))
         self.assertEqual(root_at["triggers"][0]["event"], "api_trigger_clouddive_demo")
 
-        # 4. Template template/.cnb.yml
+        # 4. Template template/.cnb.yml (MUST NEVER enable CLOUDDIVE_DEMO_AUTO_CLAIM)
         tpl_cnb_raw = (REPO_ROOT / "template" / ".cnb.yml").read_text("utf-8")
+        self.assertNotIn("CLOUDDIVE_DEMO_AUTO_CLAIM", tpl_cnb_raw)
+        self.assertNotIn("CLOUDDIVE_DEMO_CLAIM_ARMED", tpl_cnb_raw)
         self.assertIn("imports: &clouddive_imports", tpl_cnb_raw)
         tpl_cnb = yaml.safe_load(tpl_cnb_raw)
         base_imports = tpl_cnb["$"]["vscode"][0]["imports"]
@@ -156,7 +178,9 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         self.assertEqual(full["endStages"][0]["name"], "fallback-save-state")
 
         # 5. Template template/.cnb/web_trigger.yml
-        tpl_wt = yaml.safe_load((REPO_ROOT / "template" / ".cnb" / "web_trigger.yml").read_text("utf-8"))
+        tpl_wt_raw = (REPO_ROOT / "template" / ".cnb" / "web_trigger.yml").read_text("utf-8")
+        self.assertNotIn("CLOUDDIVE_DEMO_AUTO_CLAIM", tpl_wt_raw)
+        tpl_wt = yaml.safe_load(tpl_wt_raw)
         self.assertEqual(tpl_wt["branch"][0]["reg"], "^main$")
         t_btns = tpl_wt["branch"][0]["buttons"]
         self.assertEqual([b["event"] for b in t_btns], ["web_trigger_clouddive_preview", "web_trigger_clouddive_full"])
@@ -178,7 +202,9 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
             self.assertIn("CLOUDDIVE_START_URL", keys)
 
         # 6. Template template/.cnb/api_trigger.yml
-        tpl_at = yaml.safe_load((REPO_ROOT / "template" / ".cnb" / "api_trigger.yml").read_text("utf-8"))
+        tpl_at_raw = (REPO_ROOT / "template" / ".cnb" / "api_trigger.yml").read_text("utf-8")
+        self.assertNotIn("CLOUDDIVE_DEMO_AUTO_CLAIM", tpl_at_raw)
+        tpl_at = yaml.safe_load(tpl_at_raw)
         self.assertEqual(
             [t["event"] for t in tpl_at["triggers"]],
             ["api_trigger_clouddive_preview", "api_trigger_clouddive_full"],
@@ -194,6 +220,8 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         ):
             val = getattr(self.cli, attr)
             self.assertNotIn("yuwen-gueen", val, f"{attr} must not hardcode official org")
+            self.assertNotIn("CLOUDDIVE_DEMO_AUTO_CLAIM", val, f"{attr} must NEVER enable demo auto-claim")
+            self.assertNotIn("CLOUDDIVE_DEMO_CLAIM_ARMED", val, f"{attr} must NEVER arm demo claim")
 
         custom_img = "docker.cnb.cool/custom-org/clouddive:v2"
         no_tpl_root = Path(self.tmp.name) / "no-template-root"

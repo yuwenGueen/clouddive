@@ -29,8 +29,10 @@ import { createControlHub } from "../runtime/control-hub.mjs";
 import {
   CHAT_PROVIDER_ORDER,
   ChatSecretError,
+  buildModelsUrl,
   createChatSecretsManager,
   extractCnbYmlImports,
+  fetchAvailableModels,
   maskApiKey,
   mergeChatSecretsYaml,
   patchCnbYmlImports,
@@ -41,6 +43,7 @@ import {
   appendChatTextSegment,
   buildInterleavedRenderItems,
   classifyChatStreamOutcome,
+  filterChatModels,
   formatToolBadgeLabel,
   parseSseChunk,
   tokenizeChatMarkdown,
@@ -189,6 +192,170 @@ try {
     assert.equal(cnbCaps.canPersistCnb, true);
     assert.equal(cnbCaps.defaultIndependentRepo, "acme/secrets");
     assert.equal(cnbCaps.defaultIndependentFile, "clouddive-chat-desk-alpha.yml");
+  }
+
+  // -------------------------------------------------------------------------
+  // 1b. Standard OPENAI_BASE_URL / OPENAI_API_BASE + buildModelsUrl + fetchAvailableModels
+  // -------------------------------------------------------------------------
+  {
+    // OPENAI_BASE_URL + OPENAI_API_KEY auto-discovery
+    const mgr1 = createChatSecretsManager({
+      env: { OPENAI_BASE_URL: "https://litellm.example.com/v1/", OPENAI_API_KEY: "sk-litellm-1122" },
+    });
+    const pub1 = mgr1.getPublicConfig();
+    assert.equal(pub1.provider, "openai");
+    assert.equal(pub1.configured, true);
+    assert.equal(pub1.baseUrl, "https://litellm.example.com/v1");
+    assert.equal(pub1.providers.find((p) => p.id === "openai").defaultBaseUrl, "https://litellm.example.com/v1");
+
+    // Alias OPENAI_API_BASE works when OPENAI_BASE_URL is absent
+    const mgrAlias = createChatSecretsManager({
+      env: { OPENAI_API_BASE: "https://oneapi.example.com/v1", OPENAI_API_KEY: "sk-oneapi-3344" },
+    });
+    assert.equal(mgrAlias.getPublicConfig().baseUrl, "https://oneapi.example.com/v1");
+
+    // Higher-priority CLOUDDIVE_CHAT_BASE_URL overrides OPENAI_BASE_URL
+    const mgrOverride = createChatSecretsManager({
+      env: {
+        OPENAI_BASE_URL: "https://lower.example.com/v1",
+        OPENAI_API_KEY: "sk-oai-5566",
+        CLOUDDIVE_CHAT_PROVIDER: "openai",
+        CLOUDDIVE_CHAT_BASE_URL: "https://higher.example.com/v1",
+      },
+    });
+    assert.equal(mgrOverride.getPublicConfig().baseUrl, "https://higher.example.com/v1");
+
+    // Invalid OPENAI_BASE_URL (non-http scheme / whitespace) is safely ignored -> default OpenAI URL
+    for (const bad of ["ftp://bad.example.com/v1", "javascript:alert(1)", "https://bad host/v1"]) {
+      const mgrBad = createChatSecretsManager({ env: { OPENAI_BASE_URL: bad, OPENAI_API_KEY: "sk-safe-1234" } });
+      assert.equal(mgrBad.getPublicConfig().baseUrl, "https://api.openai.com/v1", `Must ignore invalid ${bad}`);
+    }
+
+    // Userinfo in OPENAI_BASE_URL is strictly redacted in public config & fetch URL is userinfo-free
+    const userinfoPass = "SuperSecretBaseUrlPass7788";
+    const mgrUi = createChatSecretsManager({
+      env: {
+        OPENAI_BASE_URL: `https://alice:${userinfoPass}@gw.example.com/v1/`,
+        OPENAI_API_KEY: "sk-ui-9900",
+      },
+    });
+    const pubUi = mgrUi.getPublicConfig();
+    assert.equal(pubUi.baseUrl, "https://***@gw.example.com/v1");
+    assert.equal(JSON.stringify(pubUi).includes(userinfoPass), false, "Public config leaked URL userinfo password");
+    assert.equal(JSON.stringify(pubUi).includes("alice"), false, "Public config leaked URL username");
+    assert.equal(mgrUi.getResolvedConfig().baseUrl, "https://gw.example.com/v1");
+
+    // Loopback keyless gateway discovery (Ollama / local LiteLLM on 127.0.0.1 / localhost)
+    for (const loopUrl of ["http://127.0.0.1:11434/v1", "http://localhost:4000/v1"]) {
+      const mgrLoop = createChatSecretsManager({ env: { OPENAI_BASE_URL: loopUrl } });
+      const pubLoop = mgrLoop.getPublicConfig();
+      assert.equal(pubLoop.provider, "openai");
+      assert.equal(pubLoop.configured, true, `Loopback ${loopUrl} should auto-discover without API key`);
+      assert.equal(pubLoop.keyConfigured, true);
+      assert.equal(pubLoop.baseUrl, loopUrl);
+      assert.equal(pubLoop.source, "provider_env");
+      assert.equal(pubLoop.sourceDetail, "OPENAI_BASE_URL");
+    }
+
+    // Non-loopback OPENAI_BASE_URL without key does NOT mark configured, but sets openai defaultBaseUrl
+    const mgrRemoteNoKey = createChatSecretsManager({ env: { OPENAI_BASE_URL: "https://remote.example.com/v1" } });
+    assert.equal(mgrRemoteNoKey.getPublicConfig().configured, false);
+    assert.equal(
+      mgrRemoteNoKey.getPublicConfig().providers.find((p) => p.id === "openai").defaultBaseUrl,
+      "https://remote.example.com/v1",
+    );
+
+    // Quick model switch preserves baseUrl, apiKey, visionModel & key source
+    const mgrQuick = createChatSecretsManager({
+      env: {
+        CLOUDDIVE_CHAT_PROVIDER: "custom",
+        CLOUDDIVE_CHAT_BASE_URL: "https://gw.example.com/v1",
+        CLOUDDIVE_CHAT_API_KEY: "sk-keep-me-1234",
+        CLOUDDIVE_CHAT_MODEL: "model-alpha",
+        CLOUDDIVE_CHAT_VISION_MODEL: "model-vision-1",
+      },
+    });
+    await mgrQuick.updateConfig({ model: "model-beta", persistMode: "memory" });
+    const qRes = mgrQuick.getResolvedConfig();
+    assert.equal(qRes.provider, "custom");
+    assert.equal(qRes.baseUrl, "https://gw.example.com/v1");
+    assert.equal(qRes.model, "model-beta");
+    assert.equal(qRes.visionModel, "model-vision-1");
+    assert.equal(qRes.apiKey, "sk-keep-me-1234");
+    assert.equal(qRes.keySource, "chat_env");
+
+    // buildModelsUrl pure tests
+    assert.equal(buildModelsUrl("https://api.openai.com/v1"), "https://api.openai.com/v1/models");
+    assert.equal(buildModelsUrl("https://api.openai.com/v1///"), "https://api.openai.com/v1/models");
+    assert.equal(buildModelsUrl("https://api.openai.com/v1/chat/completions"), "https://api.openai.com/v1/models");
+    assert.equal(buildModelsUrl("https://api.openai.com/v1/chat/completions/"), "https://api.openai.com/v1/models");
+    assert.equal(buildModelsUrl("https://api.openai.com/v1/models"), "https://api.openai.com/v1/models");
+    assert.equal(buildModelsUrl(""), "");
+
+    // fetchAvailableModels: OpenAI { data: [{ id }] } parsing + deduplication + Bearer auth
+    let capturedAuth = "";
+    let capturedUrl = "";
+    const liveDataRes = await fetchAvailableModels({
+      provider: "openai",
+      baseUrl: "https://api.openai.com/v1/chat/completions",
+      apiKey: "sk-models-secret-9999",
+      currentModel: "gpt-4o-mini",
+      fetchImpl: async (u, init) => {
+        capturedUrl = String(u);
+        capturedAuth = String(init?.headers?.authorization || "");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: "gpt-4.1" }, { id: "gpt-4o-mini" }, { id: "gpt-4.1" }, { id: "o3-mini" }],
+          }),
+        };
+      },
+    });
+    assert.equal(capturedUrl, "https://api.openai.com/v1/models");
+    assert.equal(capturedAuth, "Bearer sk-models-secret-9999");
+    assert.equal(liveDataRes.ok, true);
+    assert.equal(liveDataRes.live, true);
+    assert.deepEqual(liveDataRes.models, ["gpt-4.1", "gpt-4o-mini", "o3-mini"]);
+    assert.equal(liveDataRes.currentModel, "gpt-4o-mini");
+    assert.equal(liveDataRes.fallbackReason, "");
+
+    // fetchAvailableModels: { models: [{ id|name }] } parsing (including models/ prefix)
+    const liveAltRes = await fetchAvailableModels({
+      provider: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+      apiKey: "gem-secret-1111",
+      currentModel: "gemini-2.5-flash",
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          models: [{ name: "models/gemini-2.5-pro" }, { id: "gemini-2.5-flash" }, { name: "models/gemini-2.5-pro" }],
+        }),
+      }),
+    });
+    assert.equal(liveAltRes.live, true);
+    assert.deepEqual(liveAltRes.models, ["gemini-2.5-pro", "gemini-2.5-flash"]);
+
+    // fetchAvailableModels: HTTP failure smoothly falls back to currentModel + suggestedModels & redacts secret!
+    const leakKey = "sk-must-redact-models-err-5555";
+    const failRes = await fetchAvailableModels({
+      provider: "openai",
+      baseUrl: "https://api.openai.com/v1",
+      apiKey: leakKey,
+      currentModel: "my-current-model",
+      fetchImpl: async () => ({
+        ok: false,
+        status: 401,
+        text: async () => `{"error":{"message":"Invalid key ${leakKey} with Bearer ${leakKey}"}}`,
+      }),
+    });
+    assert.equal(failRes.ok, true);
+    assert.equal(failRes.live, false);
+    assert.equal(failRes.models[0], "my-current-model");
+    assert.ok(failRes.models.includes("gpt-4o-mini"));
+    assert.equal(failRes.fallbackReason.includes(leakKey), false, "fallbackReason must NEVER leak API key");
+    assert.ok(failRes.fallbackReason.includes("HTTP 401"));
   }
 
   // -------------------------------------------------------------------------
@@ -796,6 +963,14 @@ try {
     assert.equal(formatToolBadgeLabel("web_search", "search"), "web_search");
     assert.equal(formatToolBadgeLabel("browser", "open"), "browser · open");
 
+    // Searchable quick model picker filter helper
+    const sampleModels = ["gpt-4o", "gpt-4o-mini", "gpt-4.1-mini", "qwen-vl-max", "deepseek-reasoner"];
+    assert.deepEqual(filterChatModels(sampleModels, ""), sampleModels);
+    assert.deepEqual(filterChatModels(sampleModels, "mini"), ["gpt-4o-mini", "gpt-4.1-mini"]);
+    assert.deepEqual(filterChatModels(sampleModels, "GPT 4.1"), ["gpt-4.1-mini"]);
+    assert.deepEqual(filterChatModels(sampleModels, "qwen vl"), ["qwen-vl-max"]);
+    assert.deepEqual(filterChatModels(sampleModels, "nonexistent-xyz"), []);
+
     // Disconnect vs manual Stop classification
     assert.equal(classifyChatStreamOutcome({ userStopped: true, sawDone: false, sawError: false }), "user_stopped");
     assert.equal(classifyChatStreamOutcome({ userStopped: false, sawDone: true, sawError: false }), "complete");
@@ -836,10 +1011,35 @@ try {
   }
 
   // -------------------------------------------------------------------------
-  // 6. Full server.mjs HTTP integration: auth, Bearer hot-push, live SSE ReAct + env strip
+  // 6. Full server.mjs HTTP integration: auth, Bearer hot-push, /viewer/chat/models cache/refresh/fallback,
+  //    live SSE ReAct + env strip
   // -------------------------------------------------------------------------
   let mockLlmCalls = 0;
+  let mockModelsCalls = 0;
+  let mockModelsFail = false;
+  let lastModelsAuth = "";
   const mockLlmServer = createServer(async (req, res) => {
+    if (req.method === "GET" && (req.url || "").startsWith("/v1/models")) {
+      mockModelsCalls += 1;
+      lastModelsAuth = String(req.headers.authorization || "");
+      if (mockModelsFail) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: `upstream failure with ${lastModelsAuth}` } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: "mock-react-model" },
+            { id: "mock-fast-model" },
+            { id: "mock-vision-model" },
+            { id: "mock-react-model" },
+          ],
+        }),
+      );
+      return;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -929,6 +1129,7 @@ try {
 
     // Strict 401 on unauthenticated chat routes
     assert.equal((await fetch(`${base}/viewer/chat/config`)).status, 401);
+    assert.equal((await fetch(`${base}/viewer/chat/models`)).status, 401);
     assert.equal((await fetch(`${base}/viewer/chat/history`)).status, 401);
     assert.equal((await fetch(`${base}/viewer/chat/send`, { method: "POST", body: "{}" })).status, 401);
     assert.equal((await fetch(`${base}/chat/config`)).status, 401);
@@ -966,6 +1167,58 @@ try {
     assert.equal(vcJson.configured, true);
     assert.equal(vcJson.model, "mock-react-model");
     assert.equal(vcJson.persistenceCapabilities.canPersistCnb, false);
+
+    // GET /viewer/chat/models live fetch, 30s cache hit, ?refresh=1 force re-fetch, failure fallback & redaction
+    const m1Text = await fetch(`${base}/viewer/chat/models`, { headers: viewerHeaders }).then((r) => r.text());
+    assert.equal(m1Text.includes(secretChatKey), false, "/viewer/chat/models must NEVER return API key");
+    const m1 = JSON.parse(m1Text);
+    assert.equal(m1.ok, true);
+    assert.equal(m1.live, true);
+    assert.equal(m1.cached, false);
+    assert.deepEqual(m1.models, ["mock-react-model", "mock-fast-model", "mock-vision-model"]);
+    assert.equal(m1.currentModel, "mock-react-model");
+    assert.equal(lastModelsAuth, `Bearer ${secretChatKey}`);
+    assert.equal(mockModelsCalls, 1);
+
+    // Second call uses 30s cache without hitting upstream again
+    const m2 = await fetch(`${base}/viewer/chat/models`, { headers: viewerHeaders }).then((r) => r.json());
+    assert.equal(m2.cached, true);
+    assert.equal(mockModelsCalls, 1);
+
+    // ?refresh=1 bypasses cache and hits upstream again
+    const m3 = await fetch(`${base}/viewer/chat/models?refresh=1`, { headers: viewerHeaders }).then((r) => r.json());
+    assert.equal(m3.cached, false);
+    assert.equal(mockModelsCalls, 2);
+
+    // Quick model switch via POST /viewer/chat/config { model, persistMode: "memory" } preserves baseUrl & apiKey
+    const qSwitch = await fetch(`${base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ model: "mock-fast-model", persistMode: "memory" }),
+    }).then((r) => r.json());
+    assert.equal(qSwitch.ok, true);
+    assert.equal(qSwitch.config.model, "mock-fast-model");
+    assert.equal(qSwitch.config.baseUrl, `http://127.0.0.1:${mockLlmPort}/v1`);
+    assert.equal(qSwitch.config.apiKeyMask, "****6789");
+
+    // Failure fallback on ?refresh=1 smoothly returns currentModel with redacted fallbackReason
+    mockModelsFail = true;
+    const mFailText = await fetch(`${base}/viewer/chat/models?refresh=1`, { headers: viewerHeaders }).then((r) => r.text());
+    assert.equal(mFailText.includes(secretChatKey), false, "Fallback models response must redact API key");
+    const mFail = JSON.parse(mFailText);
+    assert.equal(mFail.ok, true);
+    assert.equal(mFail.live, false);
+    assert.equal(mFail.currentModel, "mock-fast-model");
+    assert.ok(mFail.models.includes("mock-fast-model"));
+    assert.ok(mFail.fallbackReason.includes("HTTP 500"));
+    mockModelsFail = false;
+
+    // Switch back to mock-react-model for ReAct E2E below
+    await fetch(`${base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ model: "mock-react-model", persistMode: "memory" }),
+    });
 
     // End-to-end SSE /viewer/chat/send runs real exec tool (with CLOUDDIVE_CHAT_API_KEY stripped!),
     // emits SSE keepalive, and auto-takes over idle user control!

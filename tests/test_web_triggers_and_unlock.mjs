@@ -418,6 +418,13 @@ try {
     assert.equal(statusJson.startUrlConfigured, true);
     assert.equal(statusJson.startUrlRedacted, "https://example.com/welcome");
     assert.equal(statusJson.idleTimeoutMs, 7_200_000);
+    assert.equal(statusJson.demoClaimArmed, false, "Custom token mode must NEVER arm demo auto-claim");
+
+    // 5g2. POST /viewer/demo-claim returns 403 when not armed
+    const unarmedClaim = await fetch(`${base}/viewer/demo-claim`, { method: "POST" });
+    assert.equal(unarmedClaim.status, 403);
+    assert.equal(unarmedClaim.headers.get("set-cookie"), null);
+    assert.equal((await fetch(`${base}/viewer/demo-claim`, { method: "GET" })).status, 405);
 
     // 5h. Server logs MUST NEVER contain API token, wrong token, ticket, or start URL query secret
     assert.equal(srvLogs.includes(apiToken), false, "server logs leaked API token");
@@ -426,6 +433,167 @@ try {
     assert.ok(srvLogs.includes("startUrl=https://example.com/welcome"), srvLogs);
   } finally {
     srv.kill("SIGKILL");
+  }
+
+  // -------------------------------------------------------------------------
+  // 5b. Demo auto-claim security boundary E2E:
+  //     - Non-ephemeral + CLOUDDIVE_DEMO_CLAIM_ARMED=1 MUST stay disarmed (403)
+  //     - Ephemeral + CLOUDDIVE_DEMO_CLAIM_ARMED=1: GET/HEAD probes do NOT consume claim,
+  //       first POST /viewer/demo-claim succeeds once with Path=/ HttpOnly cookie,
+  //       second/concurrent POST returns 403, subsequent GET / shows manual unlock form,
+  //       and viewer cookie remains strictly isolated from Bearer-only routes.
+  // -------------------------------------------------------------------------
+  {
+    const nonEphProbe = createServer();
+    await new Promise((r) => nonEphProbe.listen(0, "127.0.0.1", r));
+    const nonEphPort = nonEphProbe.address().port;
+    await new Promise((r) => nonEphProbe.close(r));
+
+    const nonEphSrv = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(nonEphPort),
+        CLOUDDIVE_STATE_DIR: join(tmpRoot, "noneph-state"),
+        CLOUDDIVE_RUN_DIR: join(tmpRoot, "noneph-run"),
+        CLOUDDIVE_CWD: join(tmpRoot, "noneph-work"),
+        CLOUDDIVE_API_TOKEN: apiToken,
+        CLOUDDIVE_EPHEMERAL: "0",
+        CLOUDDIVE_DEMO_CLAIM_ARMED: "1",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const nonEphBase = `http://127.0.0.1:${nonEphPort}`;
+    try {
+      for (let i = 0; i < 40; i++) {
+        try {
+          if ((await fetch(`${nonEphBase}/health`)).status === 200) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const st = await fetch(`${nonEphBase}/status`, { headers: { authorization: `Bearer ${apiToken}` } }).then((r) => r.json());
+      assert.equal(st.ephemeral, false);
+      assert.equal(st.demoClaimArmed, false, "Non-ephemeral server MUST ignore CLOUDDIVE_DEMO_CLAIM_ARMED=1");
+      const cl = await fetch(`${nonEphBase}/viewer/demo-claim`, { method: "POST" });
+      assert.equal(cl.status, 403);
+      const html = await fetch(`${nonEphBase}/`).then((r) => r.text());
+      assert.equal(html.includes('id="autoClaimBox"'), false);
+    } finally {
+      nonEphSrv.kill("SIGKILL");
+    }
+
+    const demoProbe = createServer();
+    await new Promise((r) => demoProbe.listen(0, "127.0.0.1", r));
+    const demoPort = demoProbe.address().port;
+    await new Promise((r) => demoProbe.close(r));
+
+    const demoTok = "demo-auto-claim-secret-0123456789ab";
+    const demoSrv = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(demoPort),
+        CLOUDDIVE_STATE_DIR: join(tmpRoot, "demo-state"),
+        CLOUDDIVE_RUN_DIR: join(tmpRoot, "demo-run"),
+        CLOUDDIVE_CWD: join(tmpRoot, "demo-work"),
+        CLOUDDIVE_API_TOKEN: demoTok,
+        CLOUDDIVE_EPHEMERAL: "1",
+        CLOUDDIVE_DEMO_CLAIM_ARMED: "1",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let demoLogs = "";
+    demoSrv.stdout.on("data", (d) => (demoLogs += d.toString()));
+    demoSrv.stderr.on("data", (d) => (demoLogs += d.toString()));
+
+    const demoBase = `http://127.0.0.1:${demoPort}`;
+    try {
+      for (let i = 0; i < 40; i++) {
+        try {
+          if ((await fetch(`${demoBase}/health`)).status === 200) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      // Repeated HEAD / and GET / health probes MUST NOT consume the one-time demo claim!
+      for (let i = 0; i < 3; i++) {
+        const headRes = await fetch(`${demoBase}/`, { method: "HEAD", redirect: "manual" });
+        assert.equal(headRes.status, 200);
+        assert.equal(headRes.headers.get("cache-control"), "no-store");
+        assert.equal(headRes.headers.get("set-cookie"), null);
+        const getRes = await fetch(`${demoBase}/`, { redirect: "manual" });
+        assert.equal(getRes.status, 200);
+        assert.equal(getRes.headers.get("cache-control"), "no-store");
+        assert.ok((getRes.headers.get("content-security-policy") || "").includes("default-src 'none'"));
+        const body = await getRes.text();
+        assert.ok(body.includes('id="autoClaimBox"'), "Armed GET / must render auto-claim transition");
+        assert.ok(body.includes('fetch("/viewer/demo-claim"'), "Armed GET / must auto-POST /viewer/demo-claim");
+        assert.equal(body.includes(demoTok), false, "Armed GET / must never leak token");
+        assert.equal(/https?:\/\//i.test(body), false, "Armed GET / must have zero external links");
+      }
+
+      // /status reports demoClaimArmed: true before claim and never leaks token
+      const stBeforeText = await fetch(`${demoBase}/status`, {
+        headers: { authorization: `Bearer ${demoTok}` },
+      }).then((r) => r.text());
+      assert.equal(stBeforeText.includes(demoTok), false);
+      assert.equal(JSON.parse(stBeforeText).demoClaimArmed, true);
+
+      // Concurrent POST /viewer/demo-claim: strictly ONE succeeds (200) and ALL others fail (403)
+      const [c1, c2, c3] = await Promise.all([
+        fetch(`${demoBase}/viewer/demo-claim`, { method: "POST" }),
+        fetch(`${demoBase}/viewer/demo-claim`, { method: "POST" }),
+        fetch(`${demoBase}/viewer/demo-claim`, { method: "POST" }),
+      ]);
+      const statuses = [c1.status, c2.status, c3.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 403, 403], `Exactly one claim must succeed, got ${statuses}`);
+
+      const winner = [c1, c2, c3].find((r) => r.status === 200);
+      const losers = [c1, c2, c3].filter((r) => r.status !== 200);
+      for (const l of losers) {
+        assert.equal(l.headers.get("set-cookie"), null);
+        const lj = await l.json();
+        assert.equal(lj.ok, false);
+        assert.equal(lj.error, "demo auto-claim is not available");
+      }
+
+      const claimCookie = winner.headers.get("set-cookie") || "";
+      assert.ok(claimCookie.startsWith("clouddive_viewer="));
+      assert.ok(claimCookie.includes("Path=/;"));
+      assert.ok(claimCookie.includes("HttpOnly"));
+      const winnerRaw = await winner.text();
+      assert.equal(winnerRaw.includes(demoTok), false);
+      assert.equal(winnerRaw.includes("v1."), false);
+      assert.deepEqual(JSON.parse(winnerRaw), { ok: true, redirect: "/viewer/index.html" });
+
+      const claimCookiePair = claimCookie.split(";")[0];
+
+      // After claim: /viewer/state reports demoClaimArmed: false, GET / with cookie 302s,
+      // GET / without cookie shows manual unlock card, and cookie cannot hit Bearer-only routes
+      const vsAfter = await fetch(`${demoBase}/viewer/state`, { headers: { cookie: claimCookiePair } }).then((r) => r.json());
+      assert.equal(vsAfter.ok, true);
+      assert.equal(vsAfter.demoClaimArmed, false);
+
+      const stAfter = await fetch(`${demoBase}/status`, { headers: { authorization: `Bearer ${demoTok}` } }).then((r) => r.json());
+      assert.equal(stAfter.demoClaimArmed, false);
+
+      const rootWithCookie = await fetch(`${demoBase}/`, { redirect: "manual", headers: { cookie: claimCookiePair } });
+      assert.equal(rootWithCookie.status, 302);
+      assert.equal(rootWithCookie.headers.get("location"), "/viewer/index.html");
+
+      const rootWithoutCookie = await fetch(`${demoBase}/`, { redirect: "manual" });
+      assert.equal(rootWithoutCookie.status, 200);
+      const afterHtml = await rootWithoutCookie.text();
+      assert.equal(afterHtml.includes('id="autoClaimBox"'), false, "Disarmed GET / must show manual unlock card");
+      assert.ok(afterHtml.includes('id="unlockForm"'));
+
+      assert.equal((await fetch(`${demoBase}/status`, { headers: { cookie: claimCookiePair } })).status, 401);
+      assert.equal(demoLogs.includes(demoTok), false);
+    } finally {
+      demoSrv.kill("SIGKILL");
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -462,7 +630,7 @@ try {
   assert.ok(sessionSrc.includes('chrome_args+=("$DESK_START_URL")'));
 
   console.log(
-    "PASS test_web_triggers_and_unlock.mjs (duration/keep-alive alignment, startUrl validation/redaction, auto provider normalization, &clouddive_imports anchor patch, GET / unlock + POST /viewer/login rate-limit/Path=/cookie/Bearer-isolation E2E, boot.sh/session audit)",
+    "PASS test_web_triggers_and_unlock.mjs (duration/keep-alive alignment, startUrl validation/redaction, auto provider normalization, &clouddive_imports anchor patch, GET / unlock + POST /viewer/login + one-time POST /viewer/demo-claim safety boundary E2E, boot.sh/session audit)",
   );
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
