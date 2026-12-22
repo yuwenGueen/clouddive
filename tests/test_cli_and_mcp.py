@@ -5981,6 +5981,90 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         with self.assertRaises(self.cli.CloudDiveError):
             self.cli.cmd_browser({}, bad_args)
 
+    def test_wave2_browser_primitives_cli_and_mcp_contract(self):
+        # 1. MCP contract: strictly 18 tools, clouddive_browser required stays ["action"]
+        self.assertEqual(len(self.cli.MCP_TOOLS), 18)
+        br_tool = next(t for t in self.cli.MCP_TOOLS if t["name"] == "clouddive_browser")
+        self.assertEqual(br_tool["inputSchema"]["required"], ["action"])
+        action_enum = br_tool["inputSchema"]["properties"]["action"]["enum"]
+        self.assertIn("dialog", action_enum)
+        self.assertIn("fetch", action_enum)
+        props = br_tool["inputSchema"]["properties"]
+        for key in ("scope", "role", "name", "exact", "state", "accept", "prompt_text", "method", "headers", "body", "timeout_seconds", "timeout_ms"):
+            self.assertIn(key, props, f"Missing optional MCP schema property '{key}'")
+
+        parser = self.cli.build_parser()
+        captured = []
+
+        def _fake_op_browser(_cfg, payload, out_path=None):
+            captured.append(payload)
+            return {"exitCode": 0, "result": {"ok": True, "action": payload["action"]}}
+
+        # 2. CLI `browser fetch` with method, repeated --header, body, timeout-ms
+        a_fetch = parser.parse_args([
+            "browser", "fetch", "/api/items",
+            "--method", "POST",
+            "--header", "X-Custom: abc",
+            "--header", "Accept: application/json",
+            "--body", '{"q":"demo"}',
+            "--timeout-ms", "8000",
+        ])
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_browser({}, a_fetch)
+        self.assertEqual(captured[-1]["action"], "fetch")
+        self.assertEqual(captured[-1]["url"], "/api/items")
+        self.assertEqual(captured[-1]["method"], "POST")
+        self.assertEqual(captured[-1]["headers"], {"X-Custom": "abc", "Accept": "application/json"})
+        self.assertEqual(captured[-1]["body"], '{"q":"demo"}')
+        self.assertEqual(captured[-1]["timeout_ms"], 8000)
+
+        # 3. CLI `browser dialog --dismiss` and `--accept --prompt-text`
+        a_dis = parser.parse_args(["browser", "dialog", "--dismiss"])
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_browser({}, a_dis)
+        self.assertEqual(captured[-1]["action"], "dialog")
+        self.assertIs(captured[-1]["accept"], False)
+
+        a_acc = parser.parse_args(["browser", "dialog", "--accept", "--prompt-text", "hello"])
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_browser({}, a_acc)
+        self.assertIs(captured[-1]["accept"], True)
+        self.assertEqual(captured[-1]["prompt_text"], "hello")
+
+        # 4. CLI `browser snapshot --scope viewport` + `click --role button --name 登录 --exact` + `wait --state hidden --url-wait`
+        a_snap = parser.parse_args(["browser", "snapshot", "--scope", "viewport"])
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_browser({}, a_snap)
+        self.assertEqual(captured[-1]["scope"], "viewport")
+
+        a_role = parser.parse_args(["browser", "click", "--role", "button", "--name", "登录", "--exact"])
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_browser({}, a_role)
+        self.assertEqual(captured[-1]["role"], "button")
+        self.assertEqual(captured[-1]["name"], "登录")
+        self.assertIs(captured[-1]["exact"], True)
+
+        a_wait = parser.parse_args([
+            "browser", "wait", "--state", "hidden", "--selector", ".spin", "--url-wait", "/dashboard", "--timeout-seconds", "12",
+        ])
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+            self.cli.cmd_browser({}, a_wait)
+        self.assertEqual(captured[-1]["state"], "hidden")
+        self.assertEqual(captured[-1]["selector"], ".spin")
+        self.assertEqual(captured[-1]["url"], "/dashboard")
+        self.assertEqual(captured[-1]["timeout_seconds"], 12.0)
+
+        # 5. MCP dispatch_mcp_tool forwards Wave 2 browser args cleanly
+        captured.clear()
+        with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser):
+            self.cli.dispatch_mcp_tool(
+                {},
+                "clouddive_browser",
+                {"action": "fetch", "url": "/api/me", "method": "GET", "timeout_ms": 5000},
+            )
+        self.assertEqual(captured[-1]["action"], "fetch")
+        self.assertEqual(captured[-1]["url"], "/api/me")
+
 
 if __name__ == "__main__":
     unittest.main()

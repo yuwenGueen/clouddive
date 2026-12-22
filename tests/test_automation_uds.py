@@ -1725,6 +1725,449 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_wave2_state_wait_dialog_fetch_viewport_snapshot_and_role_locator(self):
+        from automation.browser_engine import (
+            BROWSER_FETCH_JS,
+            REF_VISIBILITY_CHECK_JS,
+            _validate_fetch_url,
+        )
+
+        # 1. JS syntax & zero-setAttribute checks for all Wave 2 browser scripts
+        for name, script in [
+            ("SNAPSHOT_COLLECTOR_JS", SNAPSHOT_COLLECTOR_JS),
+            ("REF_VISIBILITY_CHECK_JS", REF_VISIBILITY_CHECK_JS),
+            ("BROWSER_FETCH_JS", BROWSER_FETCH_JS),
+        ]:
+            proc = subprocess.run(
+                ["node", "-e", f"const fn = {script}; if (typeof fn !== 'function') process.exit(1);"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"{name} invalid: {proc.stderr}")
+            self.assertNotIn("setAttribute", script)
+
+        # URL validator allows relative /... and http(s)://, rejects dangerous schemes & protocol-relative URLs
+        self.assertEqual(_validate_fetch_url("/api/me"), "/api/me")
+        self.assertEqual(_validate_fetch_url("https://api.example.test/v1/items"), "https://api.example.test/v1/items")
+        for bad_url in ("", "   ", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "//evil.test/x", "ftp://host/f"):
+            with self.assertRaises(ValueError, msg=f"Should reject fetch URL: {bad_url!r}"):
+                _validate_fetch_url(bad_url)
+
+        async def scenario():
+            events = []
+
+            class _FakeDialog:
+                def __init__(self, d_type, message, default_value=""):
+                    self.type = d_type
+                    self.message = message
+                    self.default_value = default_value
+                    self.resolved_event = asyncio.Event()
+                    self.outcome = None
+
+                async def accept(self, prompt_text=None):
+                    self.outcome = ("accept", prompt_text)
+                    self.resolved_event.set()
+
+                async def dismiss(self):
+                    self.outcome = ("dismiss", None)
+                    self.resolved_event.set()
+
+            class _FakeElem:
+                def __init__(self, label, *, trigger_dialog=None):
+                    self.label = label
+                    self.trigger_dialog = trigger_dialog
+                    self.disposed = False
+
+                async def evaluate(self, expr, *extra):
+                    if "isConnected" in str(expr):
+                        return True
+                    return None
+
+                async def scroll_into_view_if_needed(self, timeout=5000):
+                    return None
+
+                async def click(self, **kwargs):
+                    events.append(("click_start", self.label))
+                    if callable(self.trigger_dialog):
+                        dlg = self.trigger_dialog()
+                        # Simulate real Chromium CDP behavior: click() stays blocked until dialog is accepted/dismissed!
+                        await dlg.resolved_event.wait()
+                    events.append(("click_done", self.label))
+
+                async def fill(self, value, timeout=10000):
+                    events.append(("fill", self.label, value))
+
+                async def dispose(self):
+                    self.disposed = True
+
+            class _FakeHandle:
+                def __init__(self, elem):
+                    self._elem = elem
+
+                def as_element(self):
+                    return self._elem
+
+                async def dispose(self):
+                    return None
+
+            class _StateLocator:
+                def __init__(self, *, elem=None, states=None, label=""):
+                    self._elem = elem
+                    self._states = states or {}
+                    self._label = label
+
+                @property
+                def first(self):
+                    return self
+
+                async def wait_for(self, state="attached", timeout=0):
+                    events.append(("wait_for", self._label, state, timeout))
+                    if state == "hidden":
+                        if self._states.get("stays_visible"):
+                            raise RuntimeError(f"Locator.wait_for: Timeout {timeout}ms exceeded for {self._label}")
+                        return None
+                    if self._elem is None:
+                        raise RuntimeError(f"Locator.wait_for: Timeout {timeout}ms exceeded for {self._label}")
+                    return None
+
+                async def element_handle(self):
+                    return self._elem
+
+            class _FakeFrameElem:
+                def __init__(self, box):
+                    self._box = box
+
+                async def evaluate(self, _expr):
+                    return self._box
+
+                async def dispose(self):
+                    return None
+
+            class _FakeFrame:
+                def __init__(self, url, *, parent_frame=None, frame_box=None, roles=None, selectors=None, elements=None):
+                    self.url = url
+                    self.parent_frame = parent_frame
+                    self._frame_box = frame_box
+                    self._roles = roles or {}
+                    self._selectors = selectors or {}
+                    self._elements = elements or []
+                    self._ref_elems = {}
+
+                def is_detached(self):
+                    return False
+
+                async def frame_element(self):
+                    return _FakeFrameElem(self._frame_box)
+
+                async def evaluate(self, script, arg=None):
+                    s = str(script)
+                    if "__cdRefMap" in s and "getComputedStyle" in s and "maxItems" not in s:
+                        return False
+                    vp_only = isinstance(arg, dict) and bool(arg.get("viewportOnly"))
+                    out_elems = []
+                    self._ref_elems = {}
+                    for idx, spec in enumerate(self._elements, start=1):
+                        if vp_only and not spec.get("inViewport", True):
+                            continue
+                        self._ref_elems[idx] = _FakeElem(spec["label"])
+                        out_elems.append({
+                            "ref": idx,
+                            "tag": spec["tag"],
+                            "name": spec["name"],
+                            "rect": {"x": spec["x"], "y": spec["y"], "w": spec["w"], "h": spec["h"]},
+                            "inViewport": bool(spec.get("inViewport", True)),
+                        })
+                    return {
+                        "epoch": 1,
+                        "viewport": {"width": 1280, "height": 800},
+                        "scroll": {"x": 0, "y": 0},
+                        "elements": out_elems,
+                        "excerpt": f"Frame {self.url}",
+                    }
+
+                async def evaluate_handle(self, _expr, ref_id):
+                    return _FakeHandle(self._ref_elems.get(ref_id))
+
+                def locator(self, sel):
+                    spec = self._selectors.get(sel)
+                    if isinstance(spec, _StateLocator):
+                        return spec
+                    return _StateLocator(elem=spec, label=f"frame:{sel}")
+
+                def get_by_role(self, role, name=None, exact=False):
+                    key = (role, name, bool(exact))
+                    elem = self._roles.get(key) or self._roles.get((role, name, False))
+                    return _StateLocator(elem=elem, label=f"frame:role={role}:{name}")
+
+                def get_by_text(self, txt, exact=False):
+                    return _StateLocator(elem=None, label=f"frame:text={txt}")
+
+            class _Wave2Page(_FakeFrame):
+                def __init__(self):
+                    super().__init__(
+                        "https://app.example.test/step1",
+                        elements=[
+                            {"label": "main:visible-btn", "tag": "button", "name": "Visible Btn", "x": 40, "y": 50, "w": 100, "h": 30, "inViewport": True},
+                            {"label": "main:offscreen-btn", "tag": "button", "name": "Footer Btn", "x": 40, "y": 2400, "w": 100, "h": 30, "inViewport": False},
+                        ],
+                    )
+                    self.main_frame = self
+                    self.frames = [self]
+                    self.listeners = {}
+                    self.ref_visible_countdown = {1: 2}
+                    self.fetch_responses = {}
+
+                def is_closed(self):
+                    return False
+
+                def on(self, event, cb):
+                    self.listeners.setdefault(event, []).append(cb)
+
+                def emit_dialog(self, dlg):
+                    for cb in list(self.listeners.get("dialog") or []):
+                        cb(dlg)
+
+                async def title(self):
+                    return "Wave2 App"
+
+                async def goto(self, url, **_kwargs):
+                    self.url = url
+
+                async def bring_to_front(self):
+                    return None
+
+                async def evaluate(self, script, arg=None):
+                    s = str(script)
+                    # REF_VISIBILITY_CHECK_JS
+                    if "offsetWidth" in s and "getComputedStyle" in s and "maxItems" not in s:
+                        rid = int(arg)
+                        rem = self.ref_visible_countdown.get(rid, 0)
+                        if rem > 0:
+                            self.ref_visible_countdown[rid] = rem - 1
+                            return True
+                        return False
+                    # BROWSER_FETCH_JS
+                    if "AbortController" in s and isinstance(arg, dict) and "timeoutMs" in arg:
+                        target = arg["url"]
+                        if target in self.fetch_responses:
+                            return self.fetch_responses[target]
+                        return {
+                            "ok": True,
+                            "status": 200,
+                            "statusText": "OK",
+                            "url": target,
+                            "contentType": "application/json",
+                            "body": '{"ok":true}',
+                            "truncated": False,
+                            "bytes": 11,
+                        }
+                    return await super().evaluate(script, arg)
+
+            page = _Wave2Page()
+            main_submit = _FakeElem("main:role-submit")
+            iframe_login = _FakeElem("iframe:role-login")
+            page._roles[("button", "Submit", False)] = main_submit
+
+            child_in_vp = _FakeFrame(
+                "https://auth.example.test/embed",
+                parent_frame=page,
+                frame_box={"x": 80, "y": 100, "width": 400, "height": 300},
+                roles={("button", "SSO Login", True): iframe_login},
+                selectors={".spinner": _StateLocator(states={"stays_visible": False}, label="iframe:.spinner")},
+                elements=[{"label": "iframe:vp-item", "tag": "a", "name": "InVP", "x": 10, "y": 10, "w": 60, "h": 24, "inViewport": True}],
+            )
+            child_offscreen = _FakeFrame(
+                "https://ads.example.test/footer",
+                parent_frame=page,
+                frame_box={"x": 0, "y": 1600, "width": 400, "height": 200},
+                elements=[{"label": "iframe:offscreen-item", "tag": "a", "name": "OffVP", "x": 10, "y": 10, "w": 60, "h": 24, "inViewport": True}],
+            )
+            page.frames = [page, child_in_vp, child_offscreen]
+
+            last_dialog = {"dlg": None}
+
+            def _spawn_confirm():
+                dlg = _FakeDialog("confirm", "Are you sure you want to delete?", "")
+                last_dialog["dlg"] = dlg
+                page.emit_dialog(dlg)
+                return dlg
+
+            def _spawn_prompt():
+                dlg = _FakeDialog("prompt", "Enter tag name:", "default-tag")
+                last_dialog["dlg"] = dlg
+                page.emit_dialog(dlg)
+                return dlg
+
+            danger_btn = _FakeElem("main:delete-btn", trigger_dialog=_spawn_confirm)
+            prompt_btn = _FakeElem("main:prompt-btn", trigger_dialog=_spawn_prompt)
+            page._selectors["#delete-btn"] = danger_btn
+            page._selectors["#prompt-btn"] = prompt_btn
+            page._selectors[".spinner"] = _StateLocator(states={"stays_visible": False}, label="main:.spinner")
+
+            engine = BrowserEngine()
+
+            class _Ctx:
+                pages = [page]
+
+            class _Br:
+                def is_connected(self):
+                    return True
+
+            engine._browser = _Br()
+            engine._context = _Ctx()
+            engine._active_page = page
+
+            # (A) Deadlock-free JS dialog capture + action="dialog" accept/dismiss/prompt_text + nav auto-dismiss
+            t0 = time.monotonic()
+            click_dlg = await engine.dispatch({"action": "click", "selector": "#delete-btn", "include_context": False})
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8, f"click triggering confirm() must NOT deadlock ({elapsed:.2f}s)")
+            self.assertEqual(click_dlg["exitCode"], 0, click_dlg)
+            self.assertEqual(
+                click_dlg["result"]["dialog"],
+                {"pending": True, "type": "confirm", "message": "Are you sure you want to delete?", "defaultValue": ""},
+            )
+            # Subsequent non-dialog action returns clear pending dialog error immediately (no lock hang!)
+            blocked = await engine.dispatch({"action": "read"})
+            self.assertEqual(blocked["exitCode"], 1)
+            self.assertTrue(blocked["result"]["dialog"]["pending"])
+            self.assertIn("dialog", blocked["result"]["error"].lower())
+
+            # action="dialog" accepts and unblocks the parked click task cleanly
+            dlg_ok = await engine.dispatch({"action": "dialog", "accept": True, "include_context": False})
+            self.assertEqual(dlg_ok["exitCode"], 0, dlg_ok)
+            self.assertTrue(dlg_ok["result"]["handled"])
+            self.assertTrue(dlg_ok["result"]["accepted"])
+            self.assertEqual(last_dialog["dlg"].outcome, ("accept", None))
+            self.assertIn(("click_done", "main:delete-btn"), events)
+
+            # Prompt dialog with prompt_text
+            click_pr = await engine.dispatch({"action": "click", "selector": "#prompt-btn", "include_context": False})
+            self.assertEqual(click_pr["result"]["dialog"]["type"], "prompt")
+            self.assertEqual(click_pr["result"]["dialog"]["defaultValue"], "default-tag")
+            pr_ok = await engine.dispatch({"action": "dialog", "accept": True, "prompt_text": "v2.0", "include_context": False})
+            self.assertEqual(pr_ok["exitCode"], 0)
+            self.assertEqual(pr_ok["result"]["promptText"], "v2.0")
+            self.assertEqual(last_dialog["dlg"].outcome, ("accept", "v2.0"))
+
+            # Stale pending dialog auto-dismisses on navigation (open)
+            await engine.dispatch({"action": "click", "selector": "#delete-btn", "include_context": False})
+            nav_ok = await engine.dispatch({"action": "open", "url": "https://app.example.test/step2", "include_context": False})
+            self.assertEqual(nav_ok["exitCode"], 0, nav_ok)
+            self.assertEqual(nav_ok["result"]["autoDismissedDialog"]["type"], "confirm")
+            self.assertEqual(last_dialog["dlg"].outcome, ("dismiss", None))
+
+            # (B) State-based wait: selector state="hidden" (main + visible iframe), ref state="hidden", url match
+            w_hid = await engine.dispatch({"action": "wait", "state": "hidden", "selector": ".spinner", "timeout_seconds": 3})
+            self.assertEqual(w_hid["exitCode"], 0, w_hid)
+            self.assertEqual(w_hid["result"]["state"], "hidden")
+            self.assertTrue(any(e[0] == "wait_for" and e[1] == "iframe:.spinner" and e[2] == "hidden" for e in events))
+
+            w_ref = await engine.dispatch({"action": "wait", "state": "hidden", "ref": 1, "timeout_seconds": 2})
+            self.assertEqual(w_ref["exitCode"], 0, w_ref)
+
+            async def _navigate_later():
+                await asyncio.sleep(0.08)
+                page.url = "https://app.example.test/dashboard?ok=1"
+
+            nav_task = asyncio.create_task(_navigate_later())
+            w_url = await engine.dispatch({"action": "wait", "url": "/dashboard", "timeout_seconds": 2})
+            await nav_task
+            self.assertEqual(w_url["exitCode"], 0, w_url)
+            self.assertEqual(w_url["result"]["matchedUrl"], "/dashboard")
+
+            w_bad = await engine.dispatch({"action": "wait", "state": "bogus", "selector": ".spinner"})
+            self.assertEqual(w_bad["exitCode"], 1)
+
+            # (C) Authenticated in-page fetch: JSON, 24k truncation, binary metadata, HTTP 404, unsafe scheme rejection
+            page.fetch_responses["/api/big"] = {
+                "ok": True,
+                "status": 200,
+                "statusText": "OK",
+                "url": "https://app.example.test/api/big",
+                "contentType": "text/plain",
+                "body": "X" * 24000,
+                "truncated": True,
+                "bytes": 30000,
+            }
+            page.fetch_responses["/api/avatar.png"] = {
+                "ok": True,
+                "status": 200,
+                "statusText": "OK",
+                "url": "https://app.example.test/api/avatar.png",
+                "contentType": "image/png",
+                "body": "",
+                "truncated": False,
+                "bytes": 4096,
+                "binary": True,
+            }
+            page.fetch_responses["/api/missing"] = {
+                "ok": False,
+                "status": 404,
+                "statusText": "Not Found",
+                "url": "https://app.example.test/api/missing",
+                "contentType": "application/json",
+                "body": '{"error":"not_found"}',
+                "truncated": False,
+                "bytes": 21,
+            }
+            f_big = await engine.dispatch({"action": "fetch", "url": "/api/big"})
+            self.assertEqual(f_big["exitCode"], 0)
+            self.assertTrue(f_big["result"]["ok"])
+            self.assertTrue(f_big["result"]["truncated"])
+            self.assertEqual(len(f_big["result"]["body"]), 24000)
+
+            f_bin = await engine.dispatch({"action": "fetch", "url": "/api/avatar.png"})
+            self.assertTrue(f_bin["result"]["binary"])
+            self.assertEqual(f_bin["result"]["body"], "")
+            self.assertEqual(f_bin["result"]["bytes"], 4096)
+
+            f_404 = await engine.dispatch({"action": "fetch", "url": "/api/missing"})
+            self.assertFalse(f_404["result"]["ok"])
+            self.assertEqual(f_404["result"]["status"], 404)
+            self.assertEqual(f_404["result"]["body"], '{"error":"not_found"}')
+
+            f_bad = await engine.dispatch({"action": "fetch", "url": "file:///etc/passwd"})
+            self.assertEqual(f_bad["exitCode"], 1)
+
+            # (D) snapshot(scope="viewport") filters off-screen main elements & off-screen child iframes
+            snap_full = await engine.dispatch({"action": "snapshot"})
+            self.assertEqual(snap_full["exitCode"], 0)
+            self.assertEqual(snap_full["result"]["scope"], "full_page")
+            full_names = [e["name"] for e in snap_full["result"]["elements"]]
+            self.assertEqual(full_names, ["Visible Btn", "Footer Btn", "InVP", "OffVP"])
+
+            snap_vp = await engine.dispatch({"action": "snapshot", "scope": "viewport"})
+            self.assertEqual(snap_vp["exitCode"], 0)
+            self.assertEqual(snap_vp["result"]["scope"], "viewport")
+            vp_names = [e["name"] for e in snap_vp["result"]["elements"]]
+            self.assertEqual(vp_names, ["Visible Btn", "InVP"])
+            # Clicking ref 2 from viewport snapshot hits child_in_vp element cleanly
+            c_vp = await engine.dispatch({"action": "click", "ref": 2, "include_context": False})
+            self.assertEqual(c_vp["exitCode"], 0, c_vp)
+            self.assertIn(("click_done", "iframe:vp-item"), events)
+
+            # (E) ARIA role + name locator hits main frame AND falls back to visible child iframe
+            r_main = await engine.dispatch({"action": "click", "role": "button", "name": "Submit", "include_context": False})
+            self.assertEqual(r_main["exitCode"], 0, r_main)
+            self.assertIn(("click_done", "main:role-submit"), events)
+
+            r_iframe = await engine.dispatch(
+                {"action": "click", "role": "button", "name": "SSO Login", "exact": True, "include_context": False}
+            )
+            self.assertEqual(r_iframe["exitCode"], 0, r_iframe)
+            self.assertIn(("click_done", "iframe:role-login"), events)
+
+            # (F) detach() cleans up dialog listener & pending dialog state
+            await engine.dispatch({"action": "click", "selector": "#delete-btn", "include_context": False})
+            self.assertGreater(len(engine._pending_dialogs), 0)
+            await engine.detach()
+            self.assertEqual(len(engine._pending_dialogs), 0)
+            self.assertEqual(len(engine._dialog_listener_pages), 0)
+            self.assertEqual(len(engine._dialog_paused_tasks), 0)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()
