@@ -8,6 +8,88 @@ export const MIN_DESK_W = 640;
 export const MAX_DESK_W = 3840;
 export const MIN_DESK_H = 480;
 export const MAX_DESK_H = 2160;
+export const DOCK_MIN_VIEWPORT_WIDTH = 1024;
+export const DOCK_MIN_WIDTH = 300;
+export const DOCK_MAX_WIDTH = 540;
+export const DOCK_RESIZER_WIDTH = 5;
+
+export function normalizeDockMode(raw) {
+  const norm = String(raw || "").trim().toLowerCase();
+  if (norm === "left" || norm === "right" || norm === "overlay") return norm;
+  return "left";
+}
+
+export function clampDockWidth(rawWidth, viewportWidth = 1440) {
+  const vw = Math.max(320, Number(viewportWidth) || 1440);
+  const maxAllowed = Math.max(DOCK_MIN_WIDTH, Math.min(DOCK_MAX_WIDTH, Math.floor(vw * 0.48)));
+  const fallback = Math.round(Math.max(320, Math.min(420, vw * 0.28)));
+  const n = Number(rawWidth);
+  if (!Number.isFinite(n) || n <= 0) return Math.min(maxAllowed, fallback);
+  return Math.max(DOCK_MIN_WIDTH, Math.min(maxAllowed, Math.round(n)));
+}
+
+export function resolveEffectiveDockMode({
+  requestedMode = "left",
+  viewportWidth = 1440,
+  drawerOpen = false,
+  isEmbed = false,
+  isWebView = false,
+  minDesktopWidth = DOCK_MIN_VIEWPORT_WIDTH,
+} = {}) {
+  if (!drawerOpen || isEmbed || isWebView) return "closed";
+  const vw = Number(viewportWidth) || 0;
+  if (vw < minDesktopWidth) return "overlay";
+  return normalizeDockMode(requestedMode);
+}
+
+export function computeDockedStageRect({
+  vw,
+  vh,
+  dockMode = "left",
+  dockWidth = null,
+  resizerWidth = DOCK_RESIZER_WIDTH,
+  drawerOpen = false,
+  isEmbed = false,
+  isWebView = false,
+  minDesktopWidth = DOCK_MIN_VIEWPORT_WIDTH,
+} = {}) {
+  const safeVw = Math.max(1, Number(vw) || 1);
+  const safeVh = Math.max(1, Number(vh) || 1);
+  const effectiveMode = resolveEffectiveDockMode({
+    requestedMode: dockMode,
+    viewportWidth: safeVw,
+    drawerOpen,
+    isEmbed,
+    isWebView,
+    minDesktopWidth,
+  });
+  const clampedDockW = clampDockWidth(dockWidth, safeVw);
+  const dividerW = Math.max(0, Number(resizerWidth) || 0);
+  if (effectiveMode === "left") {
+    const used = Math.min(Math.max(0, safeVw - 1), clampedDockW + dividerW);
+    return {
+      effectiveMode,
+      docked: true,
+      dockWidth: clampedDockW,
+      stageRect: { left: used, top: 0, width: Math.max(1, safeVw - used), height: safeVh },
+    };
+  }
+  if (effectiveMode === "right") {
+    const used = Math.min(Math.max(0, safeVw - 1), clampedDockW + dividerW);
+    return {
+      effectiveMode,
+      docked: true,
+      dockWidth: clampedDockW,
+      stageRect: { left: 0, top: 0, width: Math.max(1, safeVw - used), height: safeVh },
+    };
+  }
+  return {
+    effectiveMode,
+    docked: false,
+    dockWidth: clampedDockW,
+    stageRect: { left: 0, top: 0, width: safeVw, height: safeVh },
+  };
+}
 
 /**
  * Compute a valid even desktop resolution matching the current browser viewport
@@ -38,6 +120,8 @@ export function computeViewportLayout({
   zoom = 1,
   panX = 0,
   panY = 0,
+  originX = 0,
+  originY = 0,
   topOffset = 0,
   leftOffset = 0,
   availW = null,
@@ -46,6 +130,8 @@ export function computeViewportLayout({
 }) {
   const safeVw = Math.max(1, Number(vw) || 1);
   const safeVh = Math.max(1, Number(vh) || 1);
+  const safeOriginX = Number.isFinite(Number(originX)) ? Number(originX) : 0;
+  const safeOriginY = Number.isFinite(Number(originY)) ? Number(originY) : 0;
   const insetTop = Math.max(0, Number(safeInsets?.top) || 0);
   const insetBottom = Math.max(0, Number(safeInsets?.bottom) || 0);
   const insetLeft = Math.max(0, Number(safeInsets?.left) || 0);
@@ -82,6 +168,8 @@ export function computeViewportLayout({
 
   const cx = safeLeft + safeAvailW / 2 + clampedPanX;
   const cy = safeTop + safeAvailH / 2 + clampedPanY;
+  const localCx = cx - safeOriginX;
+  const localCy = cy - safeOriginY;
 
   const left = cx - screenW / 2;
   const top = cy - screenH / 2;
@@ -91,6 +179,10 @@ export function computeViewportLayout({
   const cssTransform = rotated
     ? `translate(${cx}px, ${cy}px) rotate(90deg) scale(${scale}) translate(${-deskW / 2}px, ${-deskH / 2}px)`
     : `translate(${cx}px, ${cy}px) scale(${scale}) translate(${-deskW / 2}px, ${-deskH / 2}px)`;
+
+  const stageCssTransform = rotated
+    ? `translate(${localCx}px, ${localCy}px) rotate(90deg) scale(${scale}) translate(${-deskW / 2}px, ${-deskH / 2}px)`
+    : `translate(${localCx}px, ${localCy}px) scale(${scale}) translate(${-deskW / 2}px, ${-deskH / 2}px)`;
 
   return {
     deskW,
@@ -105,8 +197,12 @@ export function computeViewportLayout({
     panY: clampedPanY,
     maxPanX,
     maxPanY,
+    originX: safeOriginX,
+    originY: safeOriginY,
     cx,
     cy,
+    localCx,
+    localCy,
     safeArea: {
       top: insetTop,
       right: insetRight,
@@ -117,6 +213,7 @@ export function computeViewportLayout({
     },
     rect: { left, top, right, bottom, width: screenW, height: screenH },
     cssTransform,
+    stageCssTransform,
   };
 }
 

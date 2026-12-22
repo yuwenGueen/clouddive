@@ -29,8 +29,34 @@
     touch-action: none; user-select: none; -webkit-user-select: none;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   }
+  #appShell {
+    position: fixed; inset: 0; display: flex; flex-direction: row;
+    overflow: hidden; background: #090b10;
+  }
+  #appShell.resizing-dock { cursor: col-resize; }
+  #stageWrap {
+    position: relative; flex: 1 1 auto; min-width: 0; height: 100%;
+    overflow: hidden; order: 2;
+  }
+  #dockResizer {
+    display: none; flex: 0 0 5px; width: 5px; cursor: col-resize;
+    background: rgba(148, 163, 184, 0.14); position: relative; z-index: 32;
+    order: 2; transition: background 120ms ease; touch-action: none;
+  }
+  #dockResizer:hover, #dockResizer.dragging { background: rgba(56, 189, 248, 0.62); }
+  #appShell.docked #dockResizer { display: block; }
+  #appShell.dock-left #toolDrawer.open.docked {
+    order: 1; border-right: 1px solid rgba(148, 163, 184, 0.22);
+  }
+  #appShell.dock-left #dockResizer { order: 2; }
+  #appShell.dock-left #stageWrap { order: 3; }
+  #appShell.dock-right #stageWrap { order: 1; }
+  #appShell.dock-right #dockResizer { order: 2; }
+  #appShell.dock-right #toolDrawer.open.docked {
+    order: 3; border-left: 1px solid rgba(148, 163, 184, 0.22);
+  }
   #stage {
-    position: fixed; inset: 0; overflow: hidden;
+    position: absolute; inset: 0; overflow: hidden;
     background: radial-gradient(circle at 50% 45%, #111622 0%, #090b10 72%);
   }
   #desktopBox {
@@ -110,12 +136,12 @@
     55% { box-shadow: 0 0 0 9px rgba(16, 185, 129, 0); }
   }
   .skydive-box-pulse { animation: cdPulse 1.5s ease-in-out infinite; }
-  #touch { position: fixed; inset: 0; z-index: 15; touch-action: none; cursor: default; }
+  #touch { position: absolute; inset: 0; z-index: 15; touch-action: none; cursor: default; }
   #touch.takeover-ready { cursor: pointer; }
   #touch.human-active { cursor: crosshair; }
   #touch.pan-active { cursor: grab; }
   #reconnectBanner {
-    position: fixed; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); z-index: 25;
+    position: absolute; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); z-index: 25;
     display: none; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px;
     background: rgba(15, 23, 42, 0.88); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.4);
     font-size: 12px; backdrop-filter: blur(8px);
@@ -158,18 +184,25 @@
     background: rgba(255, 255, 255, 0.07);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
-  /* Collapsible HUD capsule (minimal on mobile, full bar on desktop) */
+  /* Collapsible HUD capsule (minimal on mobile, full bar on desktop, centered above canvas in docked split) */
   #hud {
-    position: fixed;
+    position: absolute;
     top: calc(8px + var(--cd-sat));
     right: calc(10px + var(--cd-sar));
     z-index: 30;
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
-    max-width: calc(100vw - 20px - var(--cd-sal) - var(--cd-sar));
+    max-width: calc(100% - 20px - var(--cd-sal) - var(--cd-sar));
     padding: 5px 8px; border-radius: 20px;
     background: rgba(13, 18, 28, 0.84); color: #eef2f6;
     border: 1px solid rgba(255,255,255,0.14); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     font-size: 12px; box-shadow: 0 6px 22px rgba(0,0,0,0.42);
+  }
+  #appShell.docked #hud {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    max-width: calc(100% - 20px);
+    justify-content: center;
   }
   #hudExtras {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
@@ -216,20 +249,23 @@
   }
   #hud button:disabled { opacity: 0.45; cursor: not-allowed; }
 
-  /* Built-in Voice Copilot lightweight collapsible strip (top-left on desktop, below HUD on mobile; never collides with bottom dock/handoff) */
+  /* Built-in Voice Copilot lightweight collapsible strip (top-left on desktop, below HUD on mobile/docked; never collides with bottom dock/handoff) */
   #voiceStrip {
-    position: fixed;
+    position: absolute;
     top: calc(8px + var(--cd-sat));
     left: calc(10px + var(--cd-sal));
     z-index: 29;
     display: none; flex-direction: column; gap: 6px;
-    width: min(370px, calc(100vw - 20px - var(--cd-sal) - var(--cd-sar)));
+    width: min(370px, calc(100% - 20px - var(--cd-sal) - var(--cd-sar)));
     padding: 8px 10px; border-radius: 14px;
     background: rgba(11, 17, 29, 0.92); color: #f1f5f9;
     border: 1px solid rgba(16, 185, 129, 0.45);
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
     backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
     font-size: 12px; pointer-events: auto;
+  }
+  #appShell.docked #voiceStrip {
+    top: calc(54px + var(--cd-sat));
   }
   #voiceStrip.collapsed { width: auto; max-width: calc(100vw - 20px - var(--cd-sal) - var(--cd-sar)); padding: 5px 9px; border-radius: 999px; }
   #voiceStrip.collapsed #voiceStripBody { display: none; }
@@ -425,6 +461,30 @@
     transform: translateX(0); opacity: 1; pointer-events: auto; visibility: visible;
     transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease, visibility 0s;
   }
+  #appShell.docked #toolDrawer.open.docked {
+    position: relative; top: auto; right: auto; bottom: auto; left: auto;
+    width: var(--cd-dock-w, clamp(320px, 28vw, 420px));
+    max-width: 48vw; min-width: 300px;
+    flex: 0 0 auto; height: 100%; border-radius: 0;
+    transform: none; opacity: 1; pointer-events: auto; visibility: visible;
+    background: rgba(11, 17, 29, 0.96); box-shadow: none; border: none;
+    transition: none;
+  }
+  #drawerDockControls {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    border-radius: 8px; background: rgba(2, 6, 23, 0.48);
+    border: 1px solid rgba(148, 163, 184, 0.16); flex-shrink: 0;
+  }
+  #drawerDockControls[hidden] { display: none; }
+  #drawerDockControls button {
+    border: none; border-radius: 6px; width: 24px; height: 24px; padding: 0;
+    cursor: pointer; background: transparent; color: #94a3b8;
+    font-size: 12px; line-height: 1;
+    display: inline-flex; align-items: center; justify-content: center;
+    transition: background 110ms ease, color 110ms ease;
+  }
+  #drawerDockControls button:hover { background: rgba(255, 255, 255, 0.08); color: #e2e8f0; }
+  #drawerDockControls button.active { background: rgba(56, 189, 248, 0.22); color: #7dd3fc; }
   #drawerHeader {
     display: flex; align-items: center; gap: 6px;
     padding: 9px 10px;
@@ -834,6 +894,8 @@
 </head>
 <body>
 <div id="safeAreaProbe" aria-hidden="true"></div>
+<div id="appShell">
+<div id="stageWrap">
 <div id="stage">
   <div id="desktopBox">
     <canvas id="videoCanvas" width="1280" height="800"></canvas>
@@ -853,45 +915,7 @@
   </div>
 </div>
 <div id="touch"></div>
-<div id="toast" role="status" aria-live="polite"></div>
 <div id="reconnectBanner">Stream reconnecting (last frame held)...</div>
-<div id="handoffBar" role="region" aria-label="Agent waiting for your action">
-  <span id="handoffDot"></span>
-  <span id="handoffText">Bot waiting for you · Finish your action, then click</span>
-  <button id="handoffReturnBtn" type="button">✓ Done · Return to Agent</button>
-  <span id="handoffShortcut">Alt+Shift+R</span>
-</div>
-<div id="mobileDock">
-  <div id="imeComposer">
-    <input id="imeField" type="text" placeholder="输入中文或粘贴文本后点发送…" autocomplete="off">
-    <button id="imePasteBtn" type="button">粘贴</button>
-    <button id="imeSendBtn" type="button">发送</button>
-    <button id="imeCloseBtn" type="button" aria-label="Close">✕</button>
-  </div>
-  <div id="mobileBar" role="toolbar" aria-label="Mobile quick actions">
-    <button type="button" data-key="Escape">Esc</button>
-    <button type="button" data-key="Return">Enter</button>
-    <button type="button" data-key="BackSpace">⌫</button>
-    <button type="button" data-key="Tab">Tab</button>
-    <button type="button" id="barImeBtn" class="accent">粘贴/输中文</button>
-    <button type="button" id="barVoiceBtn" style="display:none">🎙️ 语音</button>
-    <button type="button" id="barZoomBtn">2x</button>
-    <button type="button" id="barLandscapeBtn">↻ 横屏</button>
-    <button type="button" id="barFullscreenBtn">⛶ 全屏</button>
-    <button type="button" data-key="Page_Up">PgUp</button>
-    <button type="button" data-key="Page_Down">PgDn</button>
-    <button type="button" id="barCloseBtn" aria-label="Hide bar">✕</button>
-  </div>
-</div>
-<div id="lifecycleBackdrop" role="status" aria-live="polite">
-  <div id="lifecycleCard">
-    <div id="lifecycleBadge">Saving</div>
-    <h2 id="lifecycleTitle">Saving Encrypted Snapshot...</h2>
-    <p id="lifecycleDesc"></p>
-    <div id="lifecycleMeta"></div>
-    <button id="retryConnBtn" type="button">Retry Connection</button>
-  </div>
-</div>
 <div id="voiceStrip" role="region" aria-label="Built-in voice copilot">
   <div id="voiceStripHead">
     <span id="voiceDot"></span>
@@ -925,6 +949,30 @@
     </form>
   </div>
 </div>
+<div id="hud">
+  <span id="dot"></span>
+  <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
+  <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
+  <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
+  <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
+  <div id="hudExtras">
+    <span id="statusText">Connecting...</span>
+    <span id="metrics">Stream...</span>
+    <button id="resBadge" type="button" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1280×800</button>
+    <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
+    <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
+    <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
+    <button id="audioBtn" type="button" class="secondary" title="开启或静音云桌面声音回传（默认静音，按需采集）">🔇 静音</button>
+    <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / ULTRA / SD stream quality">HD</button>
+    <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
+    <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
+    <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
+    <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
+    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
+  </div>
+</div>
+</div>
+<div id="dockResizer" role="separator" aria-orientation="vertical" aria-label="拖拽调整侧栏宽度（双击重置）" title="拖拽调整宽度（双击重置）"></div>
 <aside id="toolDrawer" role="complementary" aria-label="CloudDive 工具抽屉" aria-hidden="true" tabindex="-1">
   <div id="drawerHeader">
     <div id="drawerTabs" role="tablist">
@@ -933,6 +981,11 @@
       <button type="button" role="tab" data-tab="clipboard" aria-selected="false">剪贴板</button>
       <button type="button" role="tab" data-tab="terminal" aria-selected="false">终端</button>
       <button type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
+    </div>
+    <div id="drawerDockControls" role="group" aria-label="停靠模式">
+      <button type="button" data-dock="left" title="停靠左侧（左聊右屏）" aria-label="停靠左侧">◧</button>
+      <button type="button" data-dock="right" title="停靠右侧" aria-label="停靠右侧">◨</button>
+      <button type="button" data-dock="overlay" title="浮层覆盖" aria-label="浮层覆盖">❐</button>
     </div>
     <button id="drawerCloseBtn" type="button" title="关闭工具抽屉 (Esc)" aria-label="关闭工具抽屉">✕</button>
   </div>
@@ -1153,6 +1206,45 @@
     </div>
   </section>
 </aside>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="handoffBar" role="region" aria-label="Agent waiting for your action">
+  <span id="handoffDot"></span>
+  <span id="handoffText">Bot waiting for you · Finish your action, then click</span>
+  <button id="handoffReturnBtn" type="button">✓ Done · Return to Agent</button>
+  <span id="handoffShortcut">Alt+Shift+R</span>
+</div>
+<div id="mobileDock">
+  <div id="imeComposer">
+    <input id="imeField" type="text" placeholder="输入中文或粘贴文本后点发送…" autocomplete="off">
+    <button id="imePasteBtn" type="button">粘贴</button>
+    <button id="imeSendBtn" type="button">发送</button>
+    <button id="imeCloseBtn" type="button" aria-label="Close">✕</button>
+  </div>
+  <div id="mobileBar" role="toolbar" aria-label="Mobile quick actions">
+    <button type="button" data-key="Escape">Esc</button>
+    <button type="button" data-key="Return">Enter</button>
+    <button type="button" data-key="BackSpace">⌫</button>
+    <button type="button" data-key="Tab">Tab</button>
+    <button type="button" id="barImeBtn" class="accent">粘贴/输中文</button>
+    <button type="button" id="barVoiceBtn" style="display:none">🎙️ 语音</button>
+    <button type="button" id="barZoomBtn">2x</button>
+    <button type="button" id="barLandscapeBtn">↻ 横屏</button>
+    <button type="button" id="barFullscreenBtn">⛶ 全屏</button>
+    <button type="button" data-key="Page_Up">PgUp</button>
+    <button type="button" data-key="Page_Down">PgDn</button>
+    <button type="button" id="barCloseBtn" aria-label="Hide bar">✕</button>
+  </div>
+</div>
+<div id="lifecycleBackdrop" role="status" aria-live="polite">
+  <div id="lifecycleCard">
+    <div id="lifecycleBadge">Saving</div>
+    <h2 id="lifecycleTitle">Saving Encrypted Snapshot...</h2>
+    <p id="lifecycleDesc"></p>
+    <div id="lifecycleMeta"></div>
+    <button id="retryConnBtn" type="button">Retry Connection</button>
+  </div>
+</div>
 <div id="drawerPreviewBackdrop" role="dialog" aria-modal="true" aria-label="安全只读文件预览" tabindex="-1">
   <div id="drawerPreviewModal">
     <div id="drawerPreviewHead">
@@ -1171,28 +1263,6 @@
   <button id="clipSyncPullBtn" type="button" class="drawer-btn mini primary">拉取到本机</button>
   <button id="clipSyncOpenBtn" type="button" class="drawer-btn mini">打开剪贴板</button>
   <button id="clipSyncCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭提示">✕</button>
-</div>
-<div id="hud">
-  <span id="dot"></span>
-  <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
-  <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
-  <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
-  <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
-  <div id="hudExtras">
-    <span id="statusText">Connecting...</span>
-    <span id="metrics">Stream...</span>
-    <button id="resBadge" type="button" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1280×800</button>
-    <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
-    <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
-    <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
-    <button id="audioBtn" type="button" class="secondary" title="开启或静音云桌面声音回传（默认静音，按需采集）">🔇 静音</button>
-    <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / ULTRA / SD stream quality">HD</button>
-    <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
-    <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
-    <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
-    <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
-    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
-  </div>
 </div>
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
@@ -1318,6 +1388,7 @@ const lifecycleTitle = document.getElementById("lifecycleTitle");
 const lifecycleDesc = document.getElementById("lifecycleDesc");
 const lifecycleMeta = document.getElementById("lifecycleMeta");
 const retryConnBtn = document.getElementById("retryConnBtn");
+const stageWrap = document.getElementById("stageWrap");
 const desktopBox = document.getElementById("desktopBox");
 const videoCanvas = document.getElementById("videoCanvas");
 const videoCtx = videoCanvas.getContext("2d");
@@ -1477,9 +1548,19 @@ let frameFrozen = false;
 let stateProbeFailCount = 0;
 let stateProbeInFlight = false;
 
+function getStageMetrics() {
+  const { vw, vh } = getViewportSize();
+  const r = stageWrap?.getBoundingClientRect?.();
+  if (r && r.width > 1 && r.height > 1) {
+    return { left: r.left, top: r.top, width: r.width, height: r.height, vw, vh };
+  }
+  return { left: 0, top: 0, width: vw, height: vh, vw, vh };
+}
+
 function positionToast() {
   const safe = readSafeAreaInsets();
-  const { vh } = getViewportSize();
+  const st = getStageMetrics();
+  const { vh } = st;
   let bottomPx = safe.bottom + 18;
   if (mobileBarOpen) {
     const dockRect = mobileDock.getBoundingClientRect();
@@ -1496,6 +1577,7 @@ function positionToast() {
     }
   }
   const maxBottom = Math.max(24, vh - safe.top - 120);
+  toastEl.style.left = `${Math.round(st.left + st.width / 2)}px`;
   toastEl.style.bottom = `${Math.round(Math.min(bottomPx, maxBottom))}px`;
 }
 
@@ -1941,32 +2023,46 @@ function applyDesktopResolution(nextW, nextH) {
 
 function applyViewportTransform() {
   const safe = readSafeAreaInsets();
-  const { vw, vh } = getViewportSize();
+  const st = getStageMetrics();
   const hasOverride = Boolean(viewportOverride && viewportOverride.height > 0);
+  const stageSafeLeft = Math.max(0, safe.left - st.left);
+  const stageSafeRight = Math.max(0, safe.right - Math.max(0, st.vw - (st.left + st.width)));
+  const stageSafeTop = Math.max(0, safe.top - st.top);
+  const stageSafeBottom = Math.max(0, safe.bottom - Math.max(0, st.vh - (st.top + st.height)));
   currentLayout = computeViewportLayout({
-    vw,
-    vh,
+    vw: st.vw,
+    vh: st.vh,
     deskW: DESK_W,
     deskH: DESK_H,
     rotated: landscapeFill,
     zoom,
     panX,
     panY,
-    topOffset: hasOverride ? viewportOverride.top : safe.top,
-    leftOffset: safe.left,
-    availW: Math.max(1, vw - safe.left - safe.right),
-    availH: hasOverride ? viewportOverride.height : Math.max(1, vh - safe.top - safe.bottom),
+    originX: st.left,
+    originY: st.top,
+    topOffset: hasOverride ? viewportOverride.top : st.top + stageSafeTop,
+    leftOffset: st.left + stageSafeLeft,
+    availW: Math.max(1, st.width - stageSafeLeft - stageSafeRight),
+    availH: hasOverride ? viewportOverride.height : Math.max(1, st.height - stageSafeTop - stageSafeBottom),
     safeInsets: safe,
   });
   panX = currentLayout.panX;
   panY = currentLayout.panY;
-  desktopBox.style.transform = currentLayout.cssTransform;
+  desktopBox.style.transform = currentLayout.stageCssTransform;
   positionTopCallouts();
   positionHandoffBar();
 }
 
-function syncOverlayRect() {
+function fitCanvas() {
   applyViewportTransform();
+}
+
+function updateOverlayLayout() {
+  applyViewportTransform();
+}
+
+function syncOverlayRect() {
+  updateOverlayLayout();
 }
 
 function updateHud() {
@@ -3022,7 +3118,8 @@ function onViewportResize() {
     panY = 0;
   }
   viewportWidth = vw;
-  applyViewportTransform();
+  toolDrawerCtrl?.syncDockLayout?.();
+  fitCanvas();
   updateHud();
 }
 window.addEventListener("resize", onViewportResize);
@@ -3108,11 +3205,15 @@ touch.addEventListener("pointermove", (evt) => {
     const midX = (p1.x + p2.x) / 2;
     const midY = (p1.y + p2.y) / 2;
     const safe = readSafeAreaInsets();
-    const { vw, vh } = getViewportSize();
-    const availW = Math.max(1, vw - safe.left - safe.right);
-    const topOff = viewportOverride?.top ?? safe.top;
-    const availH = viewportOverride?.height ?? Math.max(1, vh - safe.top - safe.bottom);
-    const centerX = safe.left + availW / 2;
+    const st = getStageMetrics();
+    const stageSafeLeft = Math.max(0, safe.left - st.left);
+    const stageSafeRight = Math.max(0, safe.right - Math.max(0, st.vw - (st.left + st.width)));
+    const stageSafeTop = Math.max(0, safe.top - st.top);
+    const stageSafeBottom = Math.max(0, safe.bottom - Math.max(0, st.vh - (st.top + st.height)));
+    const availW = Math.max(1, st.width - stageSafeLeft - stageSafeRight);
+    const topOff = viewportOverride?.top ?? st.top + stageSafeTop;
+    const availH = viewportOverride?.height ?? Math.max(1, st.height - stageSafeTop - stageSafeBottom);
+    const centerX = st.left + stageSafeLeft + availW / 2;
     const centerY = topOff + availH / 2;
     zoom = nextZoom;
     panX = (midX - centerX) - ((activePinch.anchorX - centerX) - activePinch.startPanX) * scaleRatio;
@@ -3773,10 +3874,14 @@ toolDrawerCtrl = createToolDrawerController({
   getLifecyclePhase: () => lifecyclePhase,
   getDesktopSize: () => ({ width: DESK_W, height: DESK_H }),
   getViewportFitResolution: () => {
-    const { vw, vh } = getViewportSize();
+    const st = getStageMetrics();
     const safe = readSafeAreaInsets();
-    const availW = Math.max(1, vw - safe.left - safe.right);
-    const availH = Math.max(1, vh - safe.top - safe.bottom);
+    const stageSafeLeft = Math.max(0, safe.left - st.left);
+    const stageSafeRight = Math.max(0, safe.right - Math.max(0, st.vw - (st.left + st.width)));
+    const stageSafeTop = Math.max(0, safe.top - st.top);
+    const stageSafeBottom = Math.max(0, safe.bottom - Math.max(0, st.vh - (st.top + st.height)));
+    const availW = Math.max(1, st.width - stageSafeLeft - stageSafeRight);
+    const availH = Math.max(1, st.height - stageSafeTop - stageSafeBottom);
     return computeFitResolution(availW, availH, { rotated: landscapeFill });
   },
   onResolutionApplied: (meta) => {
@@ -3809,6 +3914,12 @@ toolDrawerCtrl = createToolDrawerController({
     if (!control) await setBrowserControl(true);
   },
   isCompactViewport,
+  getViewportWidth: () => getViewportSize().vw,
+  isEmbeddedMode: () => Boolean(isEmbed || isWebView),
+  onDockLayoutChange: () => {
+    fitCanvas();
+    updateHud();
+  },
   onOpenCollapseCompactUi: () => {
     hudCollapsed = true;
     if (mobileBarOpen) setMobileBarOpen(false);
@@ -3866,7 +3977,14 @@ if (hudEl && typeof ResizeObserver === "function") {
   const hudResizeObserver = new ResizeObserver(() => positionTopCallouts());
   hudResizeObserver.observe(hudEl);
 }
-applyViewportTransform();
+if (stageWrap && typeof ResizeObserver === "function") {
+  const stageResizeObserver = new ResizeObserver(() => {
+    fitCanvas();
+    updateHud();
+  });
+  stageResizeObserver.observe(stageWrap);
+}
+fitCanvas();
 updateHud();
 void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {

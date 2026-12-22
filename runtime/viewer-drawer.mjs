@@ -6,6 +6,65 @@
 //   - Settings / Status tab: overlay toggles + container runtime metadata & image build version/SHA/builtAt
 // Zero build tools; pure browser ES Module with pure helpers exportable to Node tests.
 
+import {
+  DOCK_MIN_VIEWPORT_WIDTH,
+  clampDockWidth,
+  normalizeDockMode,
+  resolveEffectiveDockMode,
+} from "./viewer-math.mjs";
+
+export { DOCK_MIN_VIEWPORT_WIDTH, clampDockWidth, normalizeDockMode, resolveEffectiveDockMode };
+
+export const DOCK_MODE_STORAGE_KEY = "clouddive_viewer_dock_mode";
+export const DOCK_WIDTH_STORAGE_KEY = "clouddive_viewer_dock_width";
+
+function resolveStorage(explicit) {
+  if (explicit !== undefined) return explicit;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+  } catch {}
+  return null;
+}
+
+export function loadInitialDockMode(storage) {
+  try {
+    const saved = resolveStorage(storage)?.getItem?.(DOCK_MODE_STORAGE_KEY);
+    if (saved) return normalizeDockMode(saved);
+  } catch {}
+  return "left";
+}
+
+export function saveDockMode(mode, storage) {
+  const norm = normalizeDockMode(mode);
+  try {
+    resolveStorage(storage)?.setItem?.(DOCK_MODE_STORAGE_KEY, norm);
+  } catch {}
+  return norm;
+}
+
+export function loadInitialDockWidth(storage) {
+  try {
+    const raw = resolveStorage(storage)?.getItem?.(DOCK_WIDTH_STORAGE_KEY);
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 260 && n <= 720) return Math.round(n);
+  } catch {}
+  return null;
+}
+
+export function saveDockWidth(widthPx, storage) {
+  try {
+    const st = resolveStorage(storage);
+    if (widthPx === null || widthPx === undefined) {
+      st?.removeItem?.(DOCK_WIDTH_STORAGE_KEY);
+    } else {
+      const n = Math.round(Number(widthPx));
+      if (Number.isFinite(n) && n >= 260 && n <= 720) {
+        st?.setItem?.(DOCK_WIDTH_STORAGE_KEY, String(n));
+      }
+    }
+  } catch {}
+}
+
 export function formatBytesHuman(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
@@ -87,12 +146,19 @@ export function createToolDrawerController({
   setOverlayVisible,
   ensureUserControl,
   isCompactViewport,
+  getViewportWidth,
+  isEmbeddedMode,
+  onDockLayoutChange,
   onOpenCollapseCompactUi,
   onDrawerOpenChange,
   onChatTabActivate,
   onBeforeEscape,
+  storage,
 } = {}) {
+  const appShell = document.getElementById("appShell");
+  const dockResizer = document.getElementById("dockResizer");
   const toolDrawer = document.getElementById("toolDrawer");
+  const drawerDockControls = document.getElementById("drawerDockControls");
   const drawerCloseBtn = document.getElementById("drawerCloseBtn");
   const drawerTabs = document.getElementById("drawerTabs");
 
@@ -162,6 +228,9 @@ export function createToolDrawerController({
 
   let toolDrawerOpen = false;
   let activeDrawerTab = "chat";
+  let requestedDockMode = loadInitialDockMode(storage);
+  let effectiveDockMode = "closed";
+  let customDockWidth = loadInitialDockWidth(storage);
   let serverAutoOverlay = true;
   let serverAutoReturnMs = 60_000;
   let resolutionSwitchable = false;
@@ -1042,6 +1111,86 @@ export function createToolDrawerController({
   }
 
   // -------------------------------------------------------------------------
+  // Side-by-Side Dock Layout Management (left | right | overlay, >=1024px)
+  // -------------------------------------------------------------------------
+  function getCurrentViewportWidth() {
+    const w = Number(getViewportWidth?.());
+    if (Number.isFinite(w) && w > 0) return w;
+    return typeof window !== "undefined" ? Math.max(1, window.innerWidth || 1280) : 1280;
+  }
+
+  function applyCustomDockWidthCss(vw) {
+    if (!appShell) return;
+    if (customDockWidth !== null) {
+      const clamped = clampDockWidth(customDockWidth, vw);
+      appShell.style.setProperty("--cd-dock-w", `${clamped}px`);
+    } else {
+      appShell.style.removeProperty("--cd-dock-w");
+    }
+  }
+
+  function syncDockLayout() {
+    const vw = getCurrentViewportWidth();
+    const canDock = vw >= DOCK_MIN_VIEWPORT_WIDTH && !isEmbeddedMode?.();
+    effectiveDockMode = resolveEffectiveDockMode({
+      requestedMode: requestedDockMode,
+      viewportWidth: vw,
+      drawerOpen: toolDrawerOpen,
+      isEmbed: Boolean(isEmbeddedMode?.()),
+    });
+    const docked = effectiveDockMode === "left" || effectiveDockMode === "right";
+    applyCustomDockWidthCss(vw);
+
+    if (appShell) {
+      appShell.classList.toggle("docked", docked);
+      appShell.classList.toggle("dock-left", effectiveDockMode === "left");
+      appShell.classList.toggle("dock-right", effectiveDockMode === "right");
+    }
+    if (toolDrawer) {
+      toolDrawer.classList.toggle("docked", docked);
+      toolDrawer.classList.toggle("dock-left", effectiveDockMode === "left");
+      toolDrawer.classList.toggle("dock-right", effectiveDockMode === "right");
+      toolDrawer.classList.toggle("overlay-mode", !docked);
+    }
+    if (drawerDockControls) {
+      drawerDockControls.hidden = !canDock;
+      for (const btn of drawerDockControls.querySelectorAll("button[data-dock]")) {
+        const active = btn.dataset.dock === requestedDockMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    }
+    onDockLayoutChange?.({
+      requestedMode: requestedDockMode,
+      effectiveMode: effectiveDockMode,
+      docked,
+      drawerOpen: toolDrawerOpen,
+      canDock,
+    });
+    return effectiveDockMode;
+  }
+
+  function setDockMode(mode, { persist = true, notify = true } = {}) {
+    requestedDockMode = normalizeDockMode(mode);
+    if (persist) saveDockMode(requestedDockMode, storage);
+    const eff = syncDockLayout();
+    if (notify) {
+      const msg =
+        requestedDockMode === "left"
+          ? eff === "left"
+            ? "已切换为左侧并排分屏"
+            : "已记住左侧停靠（宽屏 ≥1024px 自动生效）"
+          : requestedDockMode === "right"
+            ? eff === "right"
+              ? "已切换为右侧并排分屏"
+              : "已记住右侧停靠（宽屏 ≥1024px 自动生效）"
+            : "已切换为浮层覆盖模式";
+      showToast?.(msg, 1600);
+    }
+    return eff;
+  }
+
+  // -------------------------------------------------------------------------
   // Drawer Open / Close / Tab Switching
   // -------------------------------------------------------------------------
   const VALID_TABS = ["chat", "files", "clipboard", "terminal", "settings"];
@@ -1084,6 +1233,7 @@ export function createToolDrawerController({
     toolDrawerOpen = next;
     toolDrawer.classList.toggle("open", toolDrawerOpen);
     toolDrawer.setAttribute("aria-hidden", toolDrawerOpen ? "false" : "true");
+    syncDockLayout();
     if (toolDrawerOpen) {
       drawerFocusBeforeOpen = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (isCompactViewport?.()) {
@@ -1121,6 +1271,51 @@ export function createToolDrawerController({
   isolateElementEvents(clipSyncHint, hideCopySyncHint);
 
   drawerCloseBtn?.addEventListener("click", () => setOpen(false));
+  drawerDockControls?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-dock]");
+    if (btn && btn.dataset.dock) {
+      setDockMode(btn.dataset.dock, { persist: true, notify: true });
+    }
+  });
+  if (dockResizer) {
+    let resizeDrag = null;
+    dockResizer.addEventListener("pointerdown", (e) => {
+      if (effectiveDockMode !== "left" && effectiveDockMode !== "right") return;
+      e.preventDefault();
+      e.stopPropagation();
+      resizeDrag = { pointerId: e.pointerId, side: effectiveDockMode };
+      dockResizer.classList.add("dragging");
+      appShell?.classList.add("resizing-dock");
+      try { dockResizer.setPointerCapture(e.pointerId); } catch {}
+    });
+    dockResizer.addEventListener("pointermove", (e) => {
+      if (!resizeDrag || e.pointerId !== resizeDrag.pointerId) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const vw = getCurrentViewportWidth();
+      const rawW = resizeDrag.side === "left" ? e.clientX : vw - e.clientX;
+      customDockWidth = clampDockWidth(rawW, vw);
+      applyCustomDockWidthCss(vw);
+    });
+    const finishResize = (e) => {
+      if (!resizeDrag || e.pointerId !== resizeDrag.pointerId) return;
+      e.stopPropagation();
+      resizeDrag = null;
+      dockResizer.classList.remove("dragging");
+      appShell?.classList.remove("resizing-dock");
+      saveDockWidth(customDockWidth, storage);
+      syncDockLayout();
+    };
+    dockResizer.addEventListener("pointerup", finishResize);
+    dockResizer.addEventListener("pointercancel", finishResize);
+    dockResizer.addEventListener("dblclick", (e) => {
+      e.stopPropagation();
+      customDockWidth = null;
+      saveDockWidth(null, storage);
+      syncDockLayout();
+      showToast?.("已重置侧栏为默认自适应宽度", 1500);
+    });
+  }
   drawerTabs?.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-tab]");
     if (btn) setTab(btn.dataset.tab);
@@ -1321,14 +1516,21 @@ export function createToolDrawerController({
   drawerStateRefreshBtn?.addEventListener("click", () => void refreshState({ force: true }));
 
   syncSettingsUi();
+  syncDockLayout();
 
   return {
     isOpen: () => toolDrawerOpen,
     getActiveTab: () => activeDrawerTab,
+    getDockMode: () => requestedDockMode,
+    getEffectiveDockMode: () => effectiveDockMode,
+    isDocked: () => effectiveDockMode === "left" || effectiveDockMode === "right",
+    setDockMode,
+    syncDockLayout,
     isPreviewOpen: () => previewOpen,
     containsTarget: (node) =>
       Boolean(
         (node && toolDrawer?.contains(node)) ||
+        (node && dockResizer?.contains(node)) ||
         (node && previewBackdrop?.contains(node)) ||
         (node && clipSyncHint?.contains(node)),
       ),
