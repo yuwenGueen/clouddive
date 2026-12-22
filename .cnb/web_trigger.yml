@@ -1,0 +1,248 @@
+branch:
+  - reg: ^main$
+    buttons:
+      - name: 启动 CloudDive 云桌面（临时体验直开）
+        description: 浏览器直开临时 Linux 云桌面（自动启用 CLOUDDIVE_EPHEMERAL=1，不读写加密存档；打开预览页后输入下方设置的临时访问口令解锁）
+        event: web_trigger_clouddive_demo
+        openWorkspace: true
+        groupName: CloudDive 云桌面
+        permissions:
+          roles:
+            - owner
+            - master
+            - developer
+        inputs:
+          - name: 算力与画面
+            collapsed: false
+            inputs:
+              CLOUDDIVE_API_TOKEN:
+                name: 临时访问口令（至少 16 位）
+                description: 请设置本次临时访问口令，至少 16 位，仅本次有效且绝不写入日志，打开页面后输入此口令进入云桌面
+                required: true
+                type: input
+              CLOUDDIVE_RUNNER_CPUS:
+                name: CPU 核数
+                description: 本次临时实例分配的 CPU 核数（高核数会按比例消耗核时）
+                required: false
+                type: select
+                default: "4"
+                options:
+                  - name: 2 核
+                    value: "2"
+                  - name: 4 核（默认）
+                    value: "4"
+                  - name: 8 核
+                    value: "8"
+                  - name: 16 核
+                    value: "16"
+                  - name: 32 核
+                    value: "32"
+                  - name: 64 核
+                    value: "64"
+              CLOUDDIVE_RESOLUTION:
+                name: 桌面分辨率
+                description: 初始桌面分辨率（Xtigervnc 后端支持在页面中无重启热切）
+                required: false
+                type: select
+                default: "1280x800"
+                options:
+                  - name: 1280x800（默认）
+                    value: "1280x800"
+                  - name: 1440x900
+                    value: "1440x900"
+                  - name: 1600x900
+                    value: "1600x900"
+                  - name: 1920x1080
+                    value: "1920x1080"
+                  - name: 1920x1200
+                    value: "1920x1200"
+                  - name: 2560x1440
+                    value: "2560x1440"
+                  - name: auto（按核数自适应）
+                    value: "auto"
+              CLOUDDIVE_KEEP_ALIVE:
+                name: 保活与闲置关机时长
+                description: 同时对齐 CNB 预览保活时间与容器闲置自动关机阈值
+                required: false
+                type: select
+                default: "1h"
+                options:
+                  - name: 30 分钟
+                    value: "30m"
+                  - name: 1 小时（默认）
+                    value: "1h"
+                  - name: 2 小时
+                    value: "2h"
+                  - name: 6 小时
+                    value: "6h"
+                  - name: 12 小时
+                    value: "12h"
+          - name: 交互与体验
+            collapsed: true
+            inputs:
+              CLOUDDIVE_AUTO_OVERLAY:
+                name: 自动操作标注（Skydive Overlay）
+                description: 自动展示 AI 操作提示条与虚拟光标（关闭仍保留显式标注与登录交接警告条）
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+              CLOUDDIVE_AUTO_RETURN_MS:
+                name: 人工接管空闲自动交还时长
+                description: 人类接管后无键鼠操作达到该时长自动交还给 AI（外部 handoff 等待期间不生效）
+                required: false
+                type: select
+                default: "60000"
+                options:
+                  - name: 60 秒（默认）
+                    value: "60000"
+                  - name: 30 秒
+                    value: "30000"
+                  - name: 120 秒
+                    value: "120000"
+                  - name: 关闭自动交还
+                    value: "0"
+              CLOUDDIVE_IDLE_SHUTDOWN:
+                name: 容器闲置自动关机
+                description: 开启则按上方保活时长闲置自动销毁；关闭则不按容器闲置自动关机
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+              CLOUDDIVE_LIVE_DEBUG:
+                name: 实时语音内存脱敏调试日志
+                description: 仅保留在内存中且严格脱敏，绝不写入日志或磁盘
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+          - name: 桌面环境与网络
+            collapsed: true
+            inputs:
+              CLOUDDIVE_LANG:
+                name: 桌面与浏览器语言
+                description: 透传至 Linux 桌面 locale 与 Chrome 启动语言
+                required: false
+                type: select
+                default: "zh_CN.UTF-8"
+                options:
+                  - name: 简体中文 (zh_CN.UTF-8)
+                    value: "zh_CN.UTF-8"
+                  - name: English (en_US.UTF-8)
+                    value: "en_US.UTF-8"
+                  - name: 繁體中文 (zh_TW.UTF-8)
+                    value: "zh_TW.UTF-8"
+                  - name: 日本語 (ja_JP.UTF-8)
+                    value: "ja_JP.UTF-8"
+                  - name: 한국어 (ko_KR.UTF-8)
+                    value: "ko_KR.UTF-8"
+              CLOUDDIVE_TZ:
+                name: 时区（IANA）
+                description: 桌面系统与 Chrome 使用的时区
+                required: false
+                type: select
+                default: "Asia/Shanghai"
+                options:
+                  - name: Asia/Shanghai（默认）
+                    value: "Asia/Shanghai"
+                  - name: UTC
+                    value: "UTC"
+                  - name: Asia/Tokyo
+                    value: "Asia/Tokyo"
+                  - name: Asia/Singapore
+                    value: "Asia/Singapore"
+                  - name: America/Los_Angeles
+                    value: "America/Los_Angeles"
+                  - name: America/New_York
+                    value: "America/New_York"
+                  - name: Europe/London
+                    value: "Europe/London"
+              CLOUDDIVE_AUDIO:
+                name: 远程桌面音频采集
+                description: 开启按需 PulseAudio 音频流（零观看者不采集，默认静音）
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+              CLOUDDIVE_HIDE_DOCK:
+                name: 自动隐藏底部任务栏（tint2）
+                description: 开启后自动隐藏底部任务栏，留出更大可视区域
+                required: false
+                type: switch
+                default: "0"
+                options:
+                  - name: 关闭
+                    value: "0"
+                  - name: 开启
+                    value: "1"
+              CLOUDDIVE_PROXY:
+                name: 可选代理地址
+                description: 支持 http://、https://、socks5://、socks5h://（状态与日志自动脱敏，选填）
+                required: false
+                type: input
+                default: ""
+              CLOUDDIVE_START_URL:
+                name: Chrome 初始打开网址
+                description: 仅支持 http:// 或 https://，启动桌面后自动在 Chrome 打开该页面（选填）
+                required: false
+                type: input
+                default: ""
+          - name: 高级与安全
+            collapsed: true
+            inputs:
+              CLOUDDIVE_DROP_PRIVILEGES:
+                name: 非 root 降权运行桌面与终端
+                description: 开启后以内置 clouddive(uid 1000) + setpriv --no-new-privs 运行桌面与命令
+                required: false
+                type: switch
+                default: "0"
+                options:
+                  - name: 关闭
+                    value: "0"
+                  - name: 开启
+                    value: "1"
+              CLOUDDIVE_DISPLAY_BACKEND:
+                name: X11 显示后端
+                description: auto 默认优先 Xtigervnc（支持无重启热切分辨率），异常自动回退 Xvfb
+                required: false
+                type: select
+                default: "auto"
+                options:
+                  - name: auto（默认，优先 Xtigervnc）
+                    value: "auto"
+                  - name: xtigervnc
+                    value: "xtigervnc"
+                  - name: xvfb
+                    value: "xvfb"
+              CLOUDDIVE_IMAGE:
+                name: 基础镜像地址
+                description: 本次启动使用的 CloudDive 容器镜像，默认官方最新公开镜像
+                required: false
+                type: input
+                default: "docker.cnb.cool/yuwen-gueen/clouddive:latest"
+
+      - name: 手动构建并发布 CloudDive 镜像
+        description: 手动触发构建、容器内运行时自检，并发布最新 CloudDive 基础镜像至 CNB Docker 制品库
+        event: web_trigger_build_image
+        groupName: CloudDive 镜像
+        permissions:
+          roles:
+            - owner
+            - master
+            - developer

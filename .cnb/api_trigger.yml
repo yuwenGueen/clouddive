@@ -1,0 +1,47 @@
+# CloudDive 公开仓库 CNB API Trigger 参考配置与示例参数
+#
+# 说明：
+# - 对应 `.cnb.yml` 中的 `main.api_trigger_clouddive_demo` 事件；
+# - 适合外部系统或脚本通过 CNB OpenAPI 临时拉起无存档体验云桌面：
+#
+#   curl -X POST "https://api.cnb.cool/yuwen-gueen/clouddive/-/build/start" \
+#     -H "Authorization: Bearer ${CNB_TOKEN}" \
+#     -H "Content-Type: application/json" \
+#     -d '{
+#       "branch": "main",
+#       "event": "api_trigger_clouddive_demo",
+#       "env": {
+#         "CLOUDDIVE_API_TOKEN": "<请替换为至少16位随机临时口令>",
+#         "CLOUDDIVE_RUNNER_CPUS": "4",
+#         "CLOUDDIVE_RESOLUTION": "1280x800",
+#         "CLOUDDIVE_KEEP_ALIVE": "1h",
+#         "CLOUDDIVE_IMAGE": "docker.cnb.cool/yuwen-gueen/clouddive:latest"
+#       }
+#     }'
+#
+# 安全提示：
+# - 切勿在仓库或构建日志中写入真实 `CLOUDDIVE_API_TOKEN` 或 `CNB_TOKEN`；
+# - 公开体验模式强制开启 `CLOUDDIVE_EPHEMERAL=1` 且监听 `8686` 预览端口，不读写任何加密存档。
+
+triggers:
+  - event: api_trigger_clouddive_demo
+    branch: main
+    description: 通过 CNB OpenAPI 启动临时体验版 CloudDive 云桌面（onlyPreview 8686，需在打开 `/` 后输入临时访问口令解锁）
+    env:
+      CLOUDDIVE_API_TOKEN: "<replace-with-at-least-16-char-temporary-token>"
+      CLOUDDIVE_RUNNER_CPUS: "4"
+      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_KEEP_ALIVE: "1h"
+      CLOUDDIVE_AUTO_OVERLAY: "1"
+      CLOUDDIVE_AUTO_RETURN_MS: "60000"
+      CLOUDDIVE_IDLE_SHUTDOWN: "1"
+      CLOUDDIVE_LIVE_DEBUG: "1"
+      CLOUDDIVE_LANG: "zh_CN.UTF-8"
+      CLOUDDIVE_TZ: "Asia/Shanghai"
+      CLOUDDIVE_AUDIO: "1"
+      CLOUDDIVE_HIDE_DOCK: "0"
+      CLOUDDIVE_PROXY: ""
+      CLOUDDIVE_START_URL: ""
+      CLOUDDIVE_DROP_PRIVILEGES: "0"
+      CLOUDDIVE_DISPLAY_BACKEND: "auto"
+      CLOUDDIVE_IMAGE: "docker.cnb.cool/yuwen-gueen/clouddive:latest"

@@ -1,5 +1,5 @@
 main:
-  push:
+  push: &build_and_publish_clouddive
     - name: build-and-publish-clouddive
       services:
         - docker
@@ -101,6 +101,9 @@ main:
               node --input-type=module -e "
                 import assert from \"node:assert/strict\";
                 import { createControlHub } from \"/opt/clouddive/runtime/control-hub.mjs\";
+                import { parseDurationMs, resolveIdleTimeoutMs, validateStartUrl } from \"/opt/clouddive/runtime/desktop-env.mjs\";
+                import { createChatSecretsManager } from \"/opt/clouddive/runtime/chat-secrets.mjs\";
+                import { resolveLiveProviderConfig } from \"/opt/clouddive/runtime/live-providers.mjs\";
                 import { isSensitiveEnvKey } from \"/opt/clouddive/runtime/env-policy.mjs\";
                 import { CircularByteRing } from \"/opt/clouddive/runtime/shell-runner.mjs\";
                 const hub = createControlHub();
@@ -116,10 +119,26 @@ main:
                 assert.equal(isSensitiveEnvKey(\"GH_TOKEN\"), true);
                 assert.equal(isSensitiveEnvKey(\"CLOUDDIVE_GH_TOKEN\"), true);
                 assert.equal(isSensitiveEnvKey(\"CODESPACES_TOKEN\"), true);
+                assert.equal(parseDurationMs(\"2h\"), 7200000);
+                assert.equal(resolveIdleTimeoutMs({ CLOUDDIVE_KEEP_ALIVE: \"2h\" }), 7200000);
+                assert.equal(resolveIdleTimeoutMs({ CLOUDDIVE_KEEP_ALIVE: \"2h\", CLOUDDIVE_IDLE_SHUTDOWN: \"0\" }), 0);
+                assert.equal(validateStartUrl(\"https://example.com/app?k=secret\").startUrlRedacted, \"https://example.com/app\");
+                assert.equal(validateStartUrl(\"javascript:alert(1)\").valid, false);
+                const chatAuto = createChatSecretsManager({ env: { CLOUDDIVE_CHAT_PROVIDER: \"AUTO\", DASHSCOPE_API_KEY: \"sk-smoke\" } }).getResolvedConfig();
+                assert.equal(chatAuto.provider, \"qwen\");
+                const liveAuto = resolveLiveProviderConfig({ CLOUDDIVE_LIVE_PROVIDER: \"AUTO\", DASHSCOPE_API_KEY: \"sk-smoke\" }).publicInfo;
+                assert.equal(liveAuto.defaultProvider, \"qwen\");
                 const ring = new CircularByteRing(10);
                 ring.append(\"0123456789abcd\");
                 assert.equal(ring.discardedBytes, 4);
                 hub.close();
+              "
+              node --input-type=module -e "
+                import assert from \"node:assert/strict\";
+                import { readFileSync } from \"node:fs\";
+                const srv = readFileSync(\"/opt/clouddive/runtime/server.mjs\", \"utf8\");
+                assert.ok(srv.includes(\"/viewer/login\"), \"missing /viewer/login route\");
+                assert.ok(srv.includes(\"Path=/;\"), \"missing Path=/ viewer cookie\");
               "
               python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend clean-room modules ok\")"
               echo "CloudDive clean-room image runtime self-check passed."
@@ -132,3 +151,49 @@ main:
             docker push "$IMAGE_LATEST"
             docker push "$IMAGE_SHA"
             echo "Published $IMAGE_LATEST and $IMAGE_SHA"
+
+  web_trigger_build_image: *build_and_publish_clouddive
+
+  web_trigger_clouddive_demo: &clouddive_demo_pipeline
+    - name: clouddive-demo-preview
+      runner:
+        cpus: $CLOUDDIVE_RUNNER_CPUS
+      docker:
+        image: $CLOUDDIVE_IMAGE
+      services:
+        - name: vscode
+          options:
+            onlyPreview: true
+            launch: bash -lc '/usr/local/bin/clouddive-boot'
+            keepAliveTimeout: ${CLOUDDIVE_KEEP_ALIVE}
+            backup: false
+      env:
+        CLOUDDIVE_EPHEMERAL: "1"
+        CLOUDDIVE_PORT: "8686"
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"
+        CLOUDDIVE_KEEP_ALIVE: ${CLOUDDIVE_KEEP_ALIVE}
+        CLOUDDIVE_RESOLUTION: ${CLOUDDIVE_RESOLUTION}
+        CLOUDDIVE_AUTO_OVERLAY: ${CLOUDDIVE_AUTO_OVERLAY}
+        CLOUDDIVE_AUTO_RETURN_MS: ${CLOUDDIVE_AUTO_RETURN_MS}
+        CLOUDDIVE_IDLE_SHUTDOWN: ${CLOUDDIVE_IDLE_SHUTDOWN}
+        CLOUDDIVE_LIVE_DEBUG: ${CLOUDDIVE_LIVE_DEBUG}
+        CLOUDDIVE_LANG: ${CLOUDDIVE_LANG}
+        CLOUDDIVE_TZ: ${CLOUDDIVE_TZ}
+        CLOUDDIVE_AUDIO: ${CLOUDDIVE_AUDIO}
+        CLOUDDIVE_HIDE_DOCK: ${CLOUDDIVE_HIDE_DOCK}
+        CLOUDDIVE_PROXY: ${CLOUDDIVE_PROXY}
+        CLOUDDIVE_START_URL: ${CLOUDDIVE_START_URL}
+        CLOUDDIVE_DROP_PRIVILEGES: ${CLOUDDIVE_DROP_PRIVILEGES}
+        CLOUDDIVE_DISPLAY_BACKEND: ${CLOUDDIVE_DISPLAY_BACKEND}
+      stages:
+        - name: validate-demo-token
+          script: |
+            set -euo pipefail
+            if [ -z "${CLOUDDIVE_API_TOKEN:-}" ] || [ "${#CLOUDDIVE_API_TOKEN}" -lt 16 ]; then
+              echo "[clouddive] ERROR: CLOUDDIVE_API_TOKEN must be at least 16 characters." >&2
+              exit 1
+            fi
+            echo "[clouddive] ephemeral demo token verified (length >= 16, redacted)."
+            echo "[clouddive] open the CNB preview page and enter this temporary token on / to unlock CloudDive."
+
+  api_trigger_clouddive_demo: *clouddive_demo_pipeline

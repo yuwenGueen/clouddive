@@ -3973,6 +3973,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         out["repoCreated"] = provision_info["repoCreated"]
         out["bootstrapFileWritten"] = provision_info["bootstrapFileWritten"]
         out["bootstrapFile"] = provision_info["bootstrapFile"]
+        if provision_info.get("bootstrapFiles"):
+            out["bootstrapFiles"] = list(provision_info["bootstrapFiles"])
         out["image"] = provision_info["image"]
         out["imageSource"] = image_info["source"]
         out["isForkImage"] = bool(image_info["isForkDerived"])
@@ -4733,7 +4735,7 @@ $:
         cpus: 4
       docker:
         image: __CLOUDDIVE_IMAGE__
-      imports:
+      imports: &clouddive_imports
         - https://cnb.cool/<your-org>/secrets/-/blob/main/clouddive.yml
       services:
         - name: vscode
@@ -4751,6 +4753,426 @@ $:
       endStages:
         - name: fallback-save-state
           script: bash /opt/clouddive/runtime/endstage-save.sh
+
+main:
+  web_trigger_clouddive_preview: &clouddive_preview_pipeline
+    - name: clouddive-preview
+      runner:
+        cpus: $CLOUDDIVE_RUNNER_CPUS
+      docker:
+        image: $CLOUDDIVE_IMAGE
+      imports: *clouddive_imports
+      services:
+        - name: vscode
+          options:
+            onlyPreview: true
+            launch: bash -lc '/usr/local/bin/clouddive-boot'
+            keepAliveTimeout: ${CLOUDDIVE_KEEP_ALIVE}
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "8686"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh
+  api_trigger_clouddive_preview: *clouddive_preview_pipeline
+
+  web_trigger_clouddive_full: &clouddive_full_pipeline
+    - name: clouddive-full
+      runner:
+        cpus: $CLOUDDIVE_RUNNER_CPUS
+      docker:
+        image: $CLOUDDIVE_IMAGE
+      imports: *clouddive_imports
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: ${CLOUDDIVE_KEEP_ALIVE}
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "18866"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"
+      stages:
+        - name: boot-clouddive
+          script: bash /opt/clouddive/runtime/boot.sh
+        - name: 开放云桌面入口
+          type: vscode:go
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh
+  api_trigger_clouddive_full: *clouddive_full_pipeline
+"""
+
+
+def _build_fallback_cnb_web_trigger_inputs():
+    return """        inputs:
+          - name: 算力与画面
+            collapsed: false
+            inputs:
+              CLOUDDIVE_RUNNER_CPUS:
+                name: CPU 核数
+                description: 本次临时调参的 CPU 核数（不影响 .cnb.yml 持久默认值）
+                required: false
+                type: select
+                default: "4"
+                options:
+                  - name: 2 核
+                    value: "2"
+                  - name: 4 核（默认）
+                    value: "4"
+                  - name: 8 核
+                    value: "8"
+                  - name: 16 核
+                    value: "16"
+                  - name: 32 核
+                    value: "32"
+                  - name: 64 核
+                    value: "64"
+              CLOUDDIVE_RESOLUTION:
+                name: 桌面分辨率
+                description: 初始桌面分辨率（Xtigervnc 后端支持页面内无重启热切）
+                required: false
+                type: select
+                default: "1280x800"
+                options:
+                  - name: 1280x800（默认）
+                    value: "1280x800"
+                  - name: 1440x900
+                    value: "1440x900"
+                  - name: 1600x900
+                    value: "1600x900"
+                  - name: 1920x1080
+                    value: "1920x1080"
+                  - name: 1920x1200
+                    value: "1920x1200"
+                  - name: 2560x1440
+                    value: "2560x1440"
+                  - name: auto（按核数自适应）
+                    value: "auto"
+              CLOUDDIVE_EPHEMERAL:
+                name: 持久化模式
+                description: 默认恢复并保存加密快照；选临时沙盒则干净启动且不读写远端存档
+                required: false
+                type: select
+                default: "0"
+                options:
+                  - name: 持久化恢复并存档（默认）
+                    value: "0"
+                  - name: 临时干净沙盒（不读写存档）
+                    value: "1"
+              CLOUDDIVE_KEEP_ALIVE:
+                name: 保活与闲置关机时长
+                description: 同时对齐 CNB 保活时间与容器闲置自动关机阈值
+                required: false
+                type: select
+                default: "30m"
+                options:
+                  - name: 30 分钟（默认）
+                    value: "30m"
+                  - name: 1 小时
+                    value: "1h"
+                  - name: 2 小时
+                    value: "2h"
+                  - name: 6 小时
+                    value: "6h"
+                  - name: 12 小时
+                    value: "12h"
+          - name: AI 助手与交互体验
+            collapsed: true
+            inputs:
+              CLOUDDIVE_CHAT_PROVIDER:
+                name: 内置 AI 对话供应商
+                description: 默认 auto 按私有密钥仓已配 Key 自动探测
+                required: false
+                type: select
+                default: "auto"
+                options:
+                  - name: auto（按已配 Key 自动探测）
+                    value: "auto"
+                  - name: 通义千问 Qwen (qwen)
+                    value: "qwen"
+                  - name: DeepSeek (deepseek)
+                    value: "deepseek"
+                  - name: 火山方舟 豆包/Ark (ark)
+                    value: "ark"
+                  - name: 智谱 GLM (zhipu)
+                    value: "zhipu"
+                  - name: OpenAI (openai)
+                    value: "openai"
+                  - name: Google Gemini (gemini)
+                    value: "gemini"
+                  - name: OpenRouter (openrouter)
+                    value: "openrouter"
+              CLOUDDIVE_CHAT_MODEL:
+                name: 内置 AI 对话模型覆盖（选填）
+                description: 留空沿用所选供应商默认模型或私有密钥仓配置
+                required: false
+                type: input
+                default: ""
+              CLOUDDIVE_LIVE_PROVIDER:
+                name: 实时语音副驾厂商
+                description: 默认 auto 按私有密钥仓已配语音 Key 自动选择
+                required: false
+                type: select
+                default: "auto"
+                options:
+                  - name: auto（按已配 Key 自动探测）
+                    value: "auto"
+                  - name: 通义千问 Qwen-Omni (qwen)
+                    value: "qwen"
+                  - name: 智谱 GLM-Realtime (glm)
+                    value: "glm"
+                  - name: Google Gemini 4 Live (gemini)
+                    value: "gemini"
+                  - name: OpenAI Realtime (openai)
+                    value: "openai"
+                  - name: 自定义兼容端点 (custom)
+                    value: "custom"
+              CLOUDDIVE_AUTO_OVERLAY:
+                name: 自动操作标注（Skydive Overlay）
+                description: 自动展示 AI 操作提示条与虚拟光标
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+              CLOUDDIVE_AUTO_RETURN_MS:
+                name: 人工接管空闲自动交还时长
+                description: 人类接管后无键鼠操作达到该时长自动交还给 AI
+                required: false
+                type: select
+                default: "60000"
+                options:
+                  - name: 60 秒（默认）
+                    value: "60000"
+                  - name: 30 秒
+                    value: "30000"
+                  - name: 120 秒
+                    value: "120000"
+                  - name: 关闭自动交还
+                    value: "0"
+              CLOUDDIVE_IDLE_SHUTDOWN:
+                name: 容器闲置自动关机
+                description: 开启则按保活时长闲置自动存档关机；关闭则不按容器闲置自动关机
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+              CLOUDDIVE_LIVE_DEBUG:
+                name: 实时语音内存脱敏调试日志
+                description: 仅保留在内存中且严格脱敏
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+          - name: 桌面环境与网络
+            collapsed: true
+            inputs:
+              CLOUDDIVE_LANG:
+                name: 桌面与浏览器语言
+                description: 透传至 Linux 桌面 locale 与 Chrome 启动语言
+                required: false
+                type: select
+                default: "zh_CN.UTF-8"
+                options:
+                  - name: 简体中文 (zh_CN.UTF-8)
+                    value: "zh_CN.UTF-8"
+                  - name: English (en_US.UTF-8)
+                    value: "en_US.UTF-8"
+                  - name: 繁體中文 (zh_TW.UTF-8)
+                    value: "zh_TW.UTF-8"
+                  - name: 日本語 (ja_JP.UTF-8)
+                    value: "ja_JP.UTF-8"
+                  - name: 한국어 (ko_KR.UTF-8)
+                    value: "ko_KR.UTF-8"
+              CLOUDDIVE_TZ:
+                name: 时区（IANA）
+                description: 桌面系统与 Chrome 使用的时区
+                required: false
+                type: select
+                default: "Asia/Shanghai"
+                options:
+                  - name: Asia/Shanghai（默认）
+                    value: "Asia/Shanghai"
+                  - name: UTC
+                    value: "UTC"
+                  - name: Asia/Tokyo
+                    value: "Asia/Tokyo"
+                  - name: Asia/Singapore
+                    value: "Asia/Singapore"
+                  - name: America/Los_Angeles
+                    value: "America/Los_Angeles"
+                  - name: America/New_York
+                    value: "America/New_York"
+                  - name: Europe/London
+                    value: "Europe/London"
+              CLOUDDIVE_AUDIO:
+                name: 远程桌面音频采集
+                description: 开启按需 PulseAudio 音频流
+                required: false
+                type: switch
+                default: "1"
+                options:
+                  - name: 开启
+                    value: "1"
+                  - name: 关闭
+                    value: "0"
+              CLOUDDIVE_HIDE_DOCK:
+                name: 自动隐藏底部任务栏（tint2）
+                description: 开启后自动隐藏底部任务栏
+                required: false
+                type: switch
+                default: "0"
+                options:
+                  - name: 关闭
+                    value: "0"
+                  - name: 开启
+                    value: "1"
+              CLOUDDIVE_PROXY:
+                name: 可选代理地址
+                description: 支持 http://、https://、socks5://、socks5h://（状态与日志自动脱敏）
+                required: false
+                type: input
+                default: ""
+              CLOUDDIVE_START_URL:
+                name: Chrome 初始打开网址
+                description: 仅支持 http:// 或 https://，启动桌面后自动在 Chrome 打开
+                required: false
+                type: input
+                default: ""
+          - name: 高级与安全
+            collapsed: true
+            inputs:
+              CLOUDDIVE_DROP_PRIVILEGES:
+                name: 非 root 降权运行桌面与终端
+                description: 开启后以内置 clouddive(uid 1000) + setpriv --no-new-privs 运行
+                required: false
+                type: switch
+                default: "0"
+                options:
+                  - name: 关闭
+                    value: "0"
+                  - name: 开启
+                    value: "1"
+              CLOUDDIVE_DISPLAY_BACKEND:
+                name: X11 显示后端
+                description: auto 默认优先 Xtigervnc（支持无重启热切分辨率）
+                required: false
+                type: select
+                default: "auto"
+                options:
+                  - name: auto（默认，优先 Xtigervnc）
+                    value: "auto"
+                  - name: xtigervnc
+                    value: "xtigervnc"
+                  - name: xvfb
+                    value: "xvfb"
+              CLOUDDIVE_IMAGE:
+                name: 基础镜像地址
+                description: 本次启动使用的 CloudDive 容器镜像
+                required: false
+                type: input
+                default: "__CLOUDDIVE_IMAGE__"
+"""
+
+
+_FALLBACK_CNB_WEB_TRIGGER_YML_TEMPLATE = (
+    "# 私有 CloudDive 运行仓 CNB 自定义触发按钮（自动复用私有密钥仓 Secret，绝不在表单暴露访问口令）\n"
+    "branch:\n"
+    "  - reg: ^main$\n"
+    "    buttons:\n"
+    "      - name: 启动 CloudDive 云桌面（浏览器直开）\n"
+    "        description: 仅预览模式直开云桌面（8686 端口，自动复用私有 Secret 与加密存档；进入 `/` 输入访问口令解锁）\n"
+    "        event: web_trigger_clouddive_preview\n"
+    "        openWorkspace: true\n"
+    "        groupName: CloudDive 云桌面\n"
+    "        permissions:\n"
+    "          roles:\n"
+    "            - owner\n"
+    "            - master\n"
+    "            - developer\n"
+    + _build_fallback_cnb_web_trigger_inputs()
+    + "\n"
+    "      - name: 启动 CloudDive 云桌面（完整模式 · 含 CLI/Agent + WebIDE）\n"
+    "        description: 启动完整云开发实例（18866 端口，兼容本机 clouddive CLI / MCP 接入与 CNB WebIDE）\n"
+    "        event: web_trigger_clouddive_full\n"
+    "        openWorkspace: true\n"
+    "        groupName: CloudDive 云桌面\n"
+    "        permissions:\n"
+    "          roles:\n"
+    "            - owner\n"
+    "            - master\n"
+    "            - developer\n"
+    + _build_fallback_cnb_web_trigger_inputs()
+)
+
+_FALLBACK_CNB_API_TRIGGER_YML_TEMPLATE = """# 私有 CloudDive 运行仓 CNB API Trigger 参考配置与示例参数
+# 访问口令与加密存档密钥自动复用 `.cnb.yml` 中的 `imports: *clouddive_imports`。
+triggers:
+  - event: api_trigger_clouddive_preview
+    branch: main
+    description: 启动私有 CloudDive 云桌面（浏览器直开预览 8686，自动复用私有 Secret 与加密存档）
+    env:
+      CLOUDDIVE_RUNNER_CPUS: "4"
+      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_EPHEMERAL: "0"
+      CLOUDDIVE_KEEP_ALIVE: "30m"
+      CLOUDDIVE_CHAT_PROVIDER: "auto"
+      CLOUDDIVE_CHAT_MODEL: ""
+      CLOUDDIVE_LIVE_PROVIDER: "auto"
+      CLOUDDIVE_AUTO_OVERLAY: "1"
+      CLOUDDIVE_AUTO_RETURN_MS: "60000"
+      CLOUDDIVE_IDLE_SHUTDOWN: "1"
+      CLOUDDIVE_LIVE_DEBUG: "1"
+      CLOUDDIVE_LANG: "zh_CN.UTF-8"
+      CLOUDDIVE_TZ: "Asia/Shanghai"
+      CLOUDDIVE_AUDIO: "1"
+      CLOUDDIVE_HIDE_DOCK: "0"
+      CLOUDDIVE_PROXY: ""
+      CLOUDDIVE_START_URL: ""
+      CLOUDDIVE_DROP_PRIVILEGES: "0"
+      CLOUDDIVE_DISPLAY_BACKEND: "auto"
+      CLOUDDIVE_IMAGE: "__CLOUDDIVE_IMAGE__"
+
+  - event: api_trigger_clouddive_full
+    branch: main
+    description: 启动私有 CloudDive 云桌面（完整模式 18866，含 CLI/MCP + WebIDE，自动复用私有 Secret 与加密存档）
+    env:
+      CLOUDDIVE_RUNNER_CPUS: "4"
+      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_EPHEMERAL: "0"
+      CLOUDDIVE_KEEP_ALIVE: "30m"
+      CLOUDDIVE_CHAT_PROVIDER: "auto"
+      CLOUDDIVE_CHAT_MODEL: ""
+      CLOUDDIVE_LIVE_PROVIDER: "auto"
+      CLOUDDIVE_AUTO_OVERLAY: "1"
+      CLOUDDIVE_AUTO_RETURN_MS: "60000"
+      CLOUDDIVE_IDLE_SHUTDOWN: "1"
+      CLOUDDIVE_LIVE_DEBUG: "1"
+      CLOUDDIVE_LANG: "zh_CN.UTF-8"
+      CLOUDDIVE_TZ: "Asia/Shanghai"
+      CLOUDDIVE_AUDIO: "1"
+      CLOUDDIVE_HIDE_DOCK: "0"
+      CLOUDDIVE_PROXY: ""
+      CLOUDDIVE_START_URL: ""
+      CLOUDDIVE_DROP_PRIVILEGES: "0"
+      CLOUDDIVE_DISPLAY_BACKEND: "auto"
+      CLOUDDIVE_IMAGE: "__CLOUDDIVE_IMAGE__"
 """
 
 _FALLBACK_DEVCONTAINER_JSON = {
@@ -5150,10 +5572,19 @@ def merge_cnb_secrets_yaml(existing_yaml="", updates=None, *, allow_slug="", is_
     return out_text, (changed or out_text != raw)
 
 
+def _split_yaml_anchor(rest):
+    trimmed = str(rest or "").strip()
+    m = re.match(r"^(&[A-Za-z0-9_-]+)(?:\s+(.*))?$", trimmed)
+    if not m:
+        return "", trimmed
+    return m.group(1), (m.group(2) or "").strip()
+
+
 def patch_cnb_yml_imports(raw_yaml, import_url):
     """Losslessly ensure `import_url` is present under `$ -> vscode[0] -> imports` in `.cnb.yml`.
 
-    Supports block list, single-string scalar, inline flow list `[...]`, and missing `imports:` section.
+    Supports block list, single-string scalar, inline flow list `[...]`, missing `imports:` section,
+    and preserves YAML anchors such as `imports: &clouddive_imports`.
     """
     target_url = _validate_http_url(import_url, "import_url")
     eol = "\r\n" if "\r\n" in raw_yaml else "\n"
@@ -5180,10 +5611,11 @@ def patch_cnb_yml_imports(raw_yaml, import_url):
         return "".join(lines), True
 
     hdr_idx, key_indent, sec_end, val_rest = found
-    rest = val_rest.strip()
+    anchor, rest = _split_yaml_anchor(val_rest)
     hdr_body, hdr_eol = _yaml_split_eol(lines[hdr_idx])
     imp_pos = hdr_body.index("imports:") + len("imports:")
     key_prefix = hdr_body[:imp_pos]
+    anchor_suffix = f" {anchor}" if anchor else ""
     item_pad = " " * (key_indent + 2)
 
     flow_m = re.match(r"^\[(.*)\](\s*#.*)?$", rest)
@@ -5193,7 +5625,7 @@ def patch_cnb_yml_imports(raw_yaml, import_url):
             return raw_yaml, False
         comment = flow_m.group(2) or ""
         repl = [
-            f"{key_prefix}{comment}{hdr_eol or eol}",
+            f"{key_prefix}{anchor_suffix}{comment}{hdr_eol or eol}",
             *(f"{item_pad}- {u}{eol}" for u in existing),
             f"{item_pad}- {target_url}{eol}",
         ]
@@ -5208,7 +5640,7 @@ def patch_cnb_yml_imports(raw_yaml, import_url):
         if existing_single == target_url:
             return raw_yaml, False
         repl = [
-            f"{key_prefix}{comment}{hdr_eol or eol}",
+            f"{key_prefix}{anchor_suffix}{comment}{hdr_eol or eol}",
             f"{item_pad}- {existing_single}{eol}",
             f"{item_pad}- {target_url}{eol}",
         ]
@@ -5234,6 +5666,256 @@ def patch_cnb_yml_imports(raw_yaml, import_url):
     _ensure_eol(last_item_idx)
     lines.insert(last_item_idx + 1, f"{detected_pad}- {target_url}{eol}")
     return "".join(lines), True
+
+
+def _extract_cnb_vscode_mapping_value(lines, section_name, key_name):
+    found = _find_cnb_vscode_item_section(lines, section_name)
+    if found is None:
+        return ""
+    hdr_idx, _, sec_end, val_rest = found
+    if val_rest.strip() and not val_rest.strip().startswith("#"):
+        return ""
+    child_indent = None
+    key_re = re.compile(rf"^\s*{re.escape(key_name)}\s*:\s*([^#\r\n]*?)(?:\s*#.*)?$")
+    for i in range(hdr_idx + 1, sec_end):
+        body, _ = _yaml_split_eol(lines[i])
+        if _yaml_blank_or_comment(body):
+            continue
+        ind = _yaml_indent(body)
+        if child_indent is None:
+            child_indent = ind
+        if ind == child_indent:
+            m = key_re.match(body)
+            if m:
+                return _unquote_yaml_scalar(m.group(1))
+    return ""
+
+
+def _extract_cnb_vscode_image(raw_yaml):
+    try:
+        lines = str(raw_yaml or "").splitlines(keepends=True)
+        val = _extract_cnb_vscode_mapping_value(lines, "docker", "image").strip()
+        if not val or val.startswith("$") or "__CLOUDDIVE_IMAGE__" in val:
+            return ""
+        return val
+    except Exception:
+        return ""
+
+
+_MANAGED_CNB_TRIGGER_EVENTS = (
+    "web_trigger_clouddive_preview",
+    "api_trigger_clouddive_preview",
+    "web_trigger_clouddive_full",
+    "api_trigger_clouddive_full",
+)
+
+
+def _render_cnb_main_trigger_block(
+    *,
+    child_indent=2,
+    imports_alias="*clouddive_imports",
+    full_port=DEFAULT_PORT,
+    state_tag=DEFAULT_STATE_TAG,
+    keep_snapshots="3",
+    eol="\n",
+):
+    ind = " " * child_indent
+    imp_line = f"{ind}    imports: {imports_alias}{eol}" if imports_alias else ""
+    lines = [
+        f"{ind}web_trigger_clouddive_preview: &clouddive_preview_pipeline{eol}",
+        f"{ind}  - name: clouddive-preview{eol}",
+        f"{ind}    runner:{eol}",
+        f"{ind}      cpus: $CLOUDDIVE_RUNNER_CPUS{eol}",
+        f"{ind}    docker:{eol}",
+        f"{ind}      image: $CLOUDDIVE_IMAGE{eol}",
+        *([imp_line] if imp_line else []),
+        f"{ind}    services:{eol}",
+        f"{ind}      - name: vscode{eol}",
+        f"{ind}        options:{eol}",
+        f"{ind}          onlyPreview: true{eol}",
+        f"{ind}          launch: bash -lc '/usr/local/bin/clouddive-boot'{eol}",
+        f"{ind}          keepAliveTimeout: ${{CLOUDDIVE_KEEP_ALIVE}}{eol}",
+        f"{ind}          backup: false{eol}",
+        f"{ind}    env:{eol}",
+        f'{ind}      CLOUDDIVE_PORT: "8686"{eol}',
+        f'{ind}      CLOUDDIVE_STATE_TAG: "{state_tag}"{eol}',
+        f'{ind}      CLOUDDIVE_KEEP_SNAPSHOTS: "{keep_snapshots}"{eol}',
+        f'{ind}      CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"{eol}',
+        f"{ind}    endStages:{eol}",
+        f"{ind}      - name: fallback-save-state{eol}",
+        f"{ind}        script: bash /opt/clouddive/runtime/endstage-save.sh{eol}",
+        f"{ind}api_trigger_clouddive_preview: *clouddive_preview_pipeline{eol}",
+        f"{eol}",
+        f"{ind}web_trigger_clouddive_full: &clouddive_full_pipeline{eol}",
+        f"{ind}  - name: clouddive-full{eol}",
+        f"{ind}    runner:{eol}",
+        f"{ind}      cpus: $CLOUDDIVE_RUNNER_CPUS{eol}",
+        f"{ind}    docker:{eol}",
+        f"{ind}      image: $CLOUDDIVE_IMAGE{eol}",
+        *([imp_line] if imp_line else []),
+        f"{ind}    services:{eol}",
+        f"{ind}      - name: vscode{eol}",
+        f"{ind}        options:{eol}",
+        f"{ind}          keepAliveTimeout: ${{CLOUDDIVE_KEEP_ALIVE}}{eol}",
+        f"{ind}          backup: false{eol}",
+        f"{ind}    env:{eol}",
+        f'{ind}      CLOUDDIVE_PORT: "{full_port}"{eol}',
+        f'{ind}      CLOUDDIVE_STATE_TAG: "{state_tag}"{eol}',
+        f'{ind}      CLOUDDIVE_KEEP_SNAPSHOTS: "{keep_snapshots}"{eol}',
+        f'{ind}      CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"{eol}',
+        f"{ind}    stages:{eol}",
+        f"{ind}      - name: boot-clouddive{eol}",
+        f"{ind}        script: bash /opt/clouddive/runtime/boot.sh{eol}",
+        f"{ind}      - name: 开放云桌面入口{eol}",
+        f"{ind}        type: vscode:go{eol}",
+        f"{ind}    endStages:{eol}",
+        f"{ind}      - name: fallback-save-state{eol}",
+        f"{ind}        script: bash /opt/clouddive/runtime/endstage-save.sh{eol}",
+        f"{ind}api_trigger_clouddive_full: *clouddive_full_pipeline{eol}",
+    ]
+    return lines
+
+
+def patch_cnb_yml_web_triggers(raw_yaml, *, port=None, state_tag=None, keep_snapshots=None):
+    """Losslessly ensure `&clouddive_imports` and CNB web/api trigger pipelines exist in `.cnb.yml`.
+
+    Preserves `$ -> vscode` (custom cpus, image, imports, env, stages, comments) and any non-CloudDive
+    triggers under `main:`. Idempotent when run repeatedly.
+    Returns (updated_text, changed_bool).
+    """
+    raw = str(raw_yaml or "")
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    lines = raw.splitlines(keepends=True)
+
+    # Validate `$ -> vscode[0]` anchor exists before modifying anything.
+    _find_cnb_vscode_item_section(lines, "docker")
+
+    existing_port = _extract_cnb_vscode_mapping_value(lines, "env", "CLOUDDIVE_PORT")
+    existing_tag = _extract_cnb_vscode_mapping_value(lines, "env", "CLOUDDIVE_STATE_TAG")
+    existing_keep = _extract_cnb_vscode_mapping_value(lines, "env", "CLOUDDIVE_KEEP_SNAPSHOTS")
+
+    eff_port = _validate_single_line(port or existing_port or DEFAULT_PORT, "port")
+    eff_tag = _validate_single_line(state_tag or existing_tag or DEFAULT_STATE_TAG, "state_tag")
+    eff_keep = _validate_single_line(keep_snapshots or existing_keep or "3", "keep_snapshots")
+
+    imports_alias = None
+    imp_found = _find_cnb_vscode_item_section(lines, "imports")
+    if imp_found is not None:
+        hdr_idx, key_indent, _, val_rest = imp_found
+        anchor, rest = _split_yaml_anchor(val_rest)
+        hdr_body, hdr_eol = _yaml_split_eol(lines[hdr_idx])
+        imp_pos = hdr_body.index("imports:") + len("imports:")
+        key_prefix = hdr_body[:imp_pos]
+        item_pad = " " * (key_indent + 2)
+        if anchor:
+            imports_alias = f"*{anchor[1:]}"
+        else:
+            imports_alias = "*clouddive_imports"
+            flow_m = re.match(r"^\[(.*)\](\s*#.*)?$", rest)
+            if flow_m:
+                existing_items = [_unquote_yaml_scalar(x) for x in flow_m.group(1).split(",") if _unquote_yaml_scalar(x)]
+                comment = flow_m.group(2) or ""
+                repl = [
+                    f"{key_prefix} &clouddive_imports{comment}{hdr_eol or eol}",
+                    *(f"{item_pad}- {u}{eol}" for u in existing_items),
+                ]
+                lines[hdr_idx:hdr_idx + 1] = repl
+            elif rest and not rest.startswith("#"):
+                cm = re.match(r'^((?:"(?:\\.|[^"])*"|\'(?:\'\'|[^\'])*\'|[^#]*?))(\s+#.*)?$', rest)
+                raw_single = cm.group(1).strip() if cm else rest
+                comment = (cm.group(2) or "") if cm else ""
+                existing_single = _unquote_yaml_scalar(raw_single)
+                repl = [
+                    f"{key_prefix} &clouddive_imports{comment}{hdr_eol or eol}",
+                    f"{item_pad}- {existing_single}{eol}",
+                ]
+                lines[hdr_idx:hdr_idx + 1] = repl
+            else:
+                comment = f" {rest}" if rest.startswith("#") else ""
+                lines[hdr_idx] = f"{key_prefix} &clouddive_imports{comment}{hdr_eol or eol}"
+
+    # Locate top-level `main:` block if present.
+    main_idx = None
+    for idx, line in enumerate(lines):
+        body, _ = _yaml_split_eol(line)
+        if _yaml_blank_or_comment(body):
+            continue
+        if _yaml_indent(body) == 0 and re.match(r'^(?:main|"main"|\'main\')\s*:(?:\s*(?:#.*)?)?$', body):
+            main_idx = idx
+            break
+
+    if main_idx is None:
+        if lines:
+            last_body, last_eol = _yaml_split_eol(lines[-1])
+            if not last_eol:
+                lines[-1] = last_body + eol
+            if last_body.strip():
+                lines.append(eol)
+        lines.append(f"main:{eol}")
+        lines.extend(
+            _render_cnb_main_trigger_block(
+                child_indent=2,
+                imports_alias=imports_alias,
+                full_port=eff_port,
+                state_tag=eff_tag,
+                keep_snapshots=eff_keep,
+                eol=eol,
+            )
+        )
+    else:
+        main_end = _yaml_block_end(lines, main_idx + 1, 0)
+        child_indent = None
+        for i in range(main_idx + 1, main_end):
+            body, _ = _yaml_split_eol(lines[i])
+            if not _yaml_blank_or_comment(body):
+                child_indent = _yaml_indent(body)
+                break
+        if child_indent is None or child_indent <= 0:
+            child_indent = 2
+
+        # Strip only the 4 managed CloudDive trigger keys under `main:`, preserving everything else.
+        managed_set = set(_MANAGED_CNB_TRIGGER_EVENTS)
+        rebuilt_main = [lines[main_idx]]
+        i = main_idx + 1
+        while i < main_end:
+            body, _ = _yaml_split_eol(lines[i])
+            if not _yaml_blank_or_comment(body) and _yaml_indent(body) == child_indent:
+                km = re.match(r'^\s*([A-Za-z0-9_.-]+)\s*:', body)
+                if km and km.group(1) in managed_set:
+                    i = min(main_end, _yaml_block_end(lines, i + 1, child_indent))
+                    continue
+            rebuilt_main.append(lines[i])
+            i += 1
+
+        # Trim trailing blank lines inside `main:` before appending the canonical 4 triggers cleanly.
+        while len(rebuilt_main) > 1 and not _yaml_split_eol(rebuilt_main[-1])[0].strip():
+            rebuilt_main.pop()
+        if len(rebuilt_main) > 1:
+            lb, le = _yaml_split_eol(rebuilt_main[-1])
+            if not le:
+                rebuilt_main[-1] = lb + eol
+            rebuilt_main.append(eol)
+        else:
+            lb, le = _yaml_split_eol(rebuilt_main[0])
+            if not le:
+                rebuilt_main[0] = lb + eol
+
+        rebuilt_main.extend(
+            _render_cnb_main_trigger_block(
+                child_indent=child_indent,
+                imports_alias=imports_alias,
+                full_port=eff_port,
+                state_tag=eff_tag,
+                keep_snapshots=eff_keep,
+                eol=eol,
+            )
+        )
+        if main_end < len(lines):
+            rebuilt_main.append(eol)
+        lines[main_idx:main_end] = rebuilt_main
+
+    updated = "".join(lines)
+    return updated, (updated != raw)
 
 
 def _verify_cnb_private_repo(cfg, repo_slug):
@@ -5904,17 +6586,15 @@ def render_cnb_bootstrap_yaml(
     if n_imp == 0:
         raise CloudDiveError("Failed to inject secrets import URL into .cnb.yml template.")
     rendered = re.sub(
-        r'^(\s*CLOUDDIVE_PORT:\s*).*$',
+        r'^(\s*CLOUDDIVE_PORT:\s*)"18866"$',
         lambda m: f'{m.group(1)}"{clean_port}"',
         rendered,
-        count=1,
         flags=re.MULTILINE,
     )
     rendered = re.sub(
         r'^(\s*CLOUDDIVE_STATE_TAG:\s*).*$',
         lambda m: f'{m.group(1)}"{clean_tag}"',
         rendered,
-        count=1,
         flags=re.MULTILINE,
     )
     if clean_cpus is not None or (clean_res and clean_res != DEFAULT_RESOLUTION):
@@ -5923,6 +6603,28 @@ def render_cnb_bootstrap_yaml(
             cpus=clean_cpus,
             resolution=(clean_res if (clean_res and clean_res != DEFAULT_RESOLUTION) else None),
         )
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def render_cnb_web_trigger_yml(*, image=None, env=None, repo_root=None):
+    eff_image = resolve_default_image("cnb", env=env, repo_root=repo_root)["image"] if image is None else image
+    clean_image = _validate_single_line(eff_image, "image")
+    tpl_path = REPO_ROOT / "template" / ".cnb" / "web_trigger.yml"
+    raw = tpl_path.read_text("utf-8") if tpl_path.is_file() else _FALLBACK_CNB_WEB_TRIGGER_YML_TEMPLATE
+    rendered = raw.replace("__CLOUDDIVE_IMAGE__", clean_image).replace(DEFAULT_CNB_IMAGE, clean_image)
+    if not rendered.endswith("\n"):
+        rendered += "\n"
+    return rendered
+
+
+def render_cnb_api_trigger_yml(*, image=None, env=None, repo_root=None):
+    eff_image = resolve_default_image("cnb", env=env, repo_root=repo_root)["image"] if image is None else image
+    clean_image = _validate_single_line(eff_image, "image")
+    tpl_path = REPO_ROOT / "template" / ".cnb" / "api_trigger.yml"
+    raw = tpl_path.read_text("utf-8") if tpl_path.is_file() else _FALLBACK_CNB_API_TRIGGER_YML_TEMPLATE
+    rendered = raw.replace("__CLOUDDIVE_IMAGE__", clean_image).replace(DEFAULT_CNB_IMAGE, clean_image)
     if not rendered.endswith("\n"):
         rendered += "\n"
     return rendered
@@ -6282,12 +6984,24 @@ def _cnb_update_bootstrap_file(*, cfg, repo_slug, branch, cpus=None, resolution=
         return {"updated": True, "changes": changes, "file": ".cnb.yml"}
 
 
-def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_created=False, env=None):
-    """Push .cnb.yml to a private CNB repo using a temporary 0700 GIT_ASKPASS script.
+def bootstrap_cnb_repo_files(
+    *,
+    remote_url,
+    cnb_token,
+    branch,
+    files,
+    repo_created=False,
+    commit_message="chore: bootstrap CloudDive .cnb.yml and CNB web triggers",
+    env=None,
+):
+    """Push one or more bootstrap files to a private CNB repo in a single commit via 0700 GIT_ASKPASS.
 
+    Never overwrites files that already exist on the remote branch.
     Never passes CNB_TOKEN in CLI arguments, remote URLs, git config, or logs.
-    Returns True if .cnb.yml was written & pushed, or False if it already existed remotely.
+    Returns the list of relative file paths written and pushed.
     """
+    if not isinstance(files, dict) or not files:
+        return []
     with _cnb_git_session(cnb_token=cnb_token, env=env, prefix="clouddive-cnb-bootstrap-") as (tmp_root, run_git):
         ls_proc = None
         attempts = 2 if repo_created else 1
@@ -6308,41 +7022,64 @@ def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_cre
         has_remote_branch = bool(ls_proc.stdout.strip())
         if has_remote_branch:
             run_git(["clone", "--depth", "1", "--branch", branch, "--single-branch", remote_url, str(work_dir)])
-            if (work_dir / ".cnb.yml").is_file():
-                return False
-            (work_dir / ".cnb.yml").write_text(content, encoding="utf-8")
-            run_git(["add", ".cnb.yml"], cwd=work_dir)
-            run_git(
-                [
-                    "-c", "commit.gpgsign=false",
-                    "-c", "core.autocrlf=false",
-                    "-c", "user.name=CloudDive",
-                    "-c", "user.email=clouddive@noreply.local",
-                    "commit", "-m", "chore: bootstrap CloudDive .cnb.yml",
-                ],
-                cwd=work_dir,
-            )
-            run_git(["push", "origin", f"HEAD:{branch}"], cwd=work_dir)
-            return True
+        else:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            run_git(["init"], cwd=work_dir)
+            run_git(["checkout", "-B", branch], cwd=work_dir)
+            run_git(["remote", "add", "origin", remote_url], cwd=work_dir)
 
-        work_dir.mkdir(parents=True, exist_ok=True)
-        run_git(["init"], cwd=work_dir)
-        run_git(["checkout", "-B", branch], cwd=work_dir)
-        (work_dir / ".cnb.yml").write_text(content, encoding="utf-8")
-        run_git(["add", ".cnb.yml"], cwd=work_dir)
+        work_root = work_dir.resolve()
+        written = []
+        for rel_path, content in files.items():
+            clean_rel = str(rel_path or "").strip().lstrip("/")
+            if not clean_rel:
+                continue
+            target_path = (work_dir / clean_rel).resolve()
+            if not str(target_path).startswith(str(work_root) + os.sep):
+                raise CloudDiveError(f"Unsafe bootstrap file path '{rel_path}'.")
+            if has_remote_branch and target_path.is_file():
+                continue
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(str(content), encoding="utf-8")
+            written.append(clean_rel)
+
+        if not written:
+            return []
+
+        run_git(["add", *written], cwd=work_dir)
         run_git(
             [
                 "-c", "commit.gpgsign=false",
                 "-c", "core.autocrlf=false",
                 "-c", "user.name=CloudDive",
                 "-c", "user.email=clouddive@noreply.local",
-                "commit", "-m", "chore: bootstrap CloudDive .cnb.yml",
+                "commit", "-m", commit_message,
             ],
             cwd=work_dir,
         )
-        run_git(["remote", "add", "origin", remote_url], cwd=work_dir)
-        run_git(["push", "-u", "origin", branch], cwd=work_dir)
-        return True
+        if has_remote_branch:
+            run_git(["push", "origin", f"HEAD:{branch}"], cwd=work_dir)
+        else:
+            run_git(["push", "-u", "origin", branch], cwd=work_dir)
+        return written
+
+
+def _cnb_push_bootstrap_file(*, remote_url, cnb_token, branch, content, repo_created=False, env=None):
+    """Push .cnb.yml to a private CNB repo using a temporary 0700 GIT_ASKPASS script.
+
+    Never passes CNB_TOKEN in CLI arguments, remote URLs, git config, or logs.
+    Returns True if .cnb.yml was written & pushed, or False if it already existed remotely.
+    """
+    written = bootstrap_cnb_repo_files(
+        remote_url=remote_url,
+        cnb_token=cnb_token,
+        branch=branch,
+        files={".cnb.yml": content},
+        repo_created=repo_created,
+        commit_message="chore: bootstrap CloudDive .cnb.yml",
+        env=env,
+    )
+    return ".cnb.yml" in written
 
 
 def _is_valid_owner_slug(raw):
@@ -6841,6 +7578,7 @@ def provision_cnb_private_repo(
             else f"https://cnb.cool/{secrets_repo}/-/blob/main/{eff_secrets_filename}"
         )
     bootstrap_file_written = False
+    bootstrap_files = []
 
     ref_q = urllib.parse.quote(branch, safe="")
     fst, fdata = cnb_api(tmp_cfg, "GET", f"/{encoded_actual}/-/git/contents/.cnb.yml?ref={ref_q}")
@@ -6865,15 +7603,23 @@ def provision_cnb_private_repo(
             resolution=resolution,
             env=env,
         )
+        web_trigger_yml = render_cnb_web_trigger_yml(image=image, env=env)
+        api_trigger_yml = render_cnb_api_trigger_yml(image=image, env=env)
         remote_url = _cnb_git_remote_url(api_endpoint, actual_slug, repo_info=repo_info, env=env)
-        bootstrap_file_written = _cnb_push_bootstrap_file(
+        bootstrap_files = bootstrap_cnb_repo_files(
             remote_url=remote_url,
             cnb_token=cnb_token,
             branch=branch,
-            content=cnb_yml,
+            files={
+                ".cnb.yml": cnb_yml,
+                ".cnb/web_trigger.yml": web_trigger_yml,
+                ".cnb/api_trigger.yml": api_trigger_yml,
+            },
             repo_created=repo_created,
+            commit_message="chore: bootstrap CloudDive .cnb.yml and CNB web triggers",
             env=env,
         )
+        bootstrap_file_written = ".cnb.yml" in bootstrap_files
 
     return {
         "repo": actual_slug,
@@ -6882,6 +7628,7 @@ def provision_cnb_private_repo(
         "repoCreated": repo_created,
         "bootstrapFileWritten": bootstrap_file_written,
         "bootstrapFile": ".cnb.yml",
+        "bootstrapFiles": bootstrap_files,
         "image": image,
         "secretsRepo": secrets_repo,
         "secretsFileName": eff_secrets_filename,
@@ -8473,6 +9220,8 @@ def op_profile_init(
         out["repoCreated"] = provision_info["repoCreated"]
         out["bootstrapFileWritten"] = provision_info["bootstrapFileWritten"]
         out["bootstrapFile"] = provision_info["bootstrapFile"]
+        if provision_info.get("bootstrapFiles"):
+            out["bootstrapFiles"] = list(provision_info["bootstrapFiles"])
         out["image"] = provision_info["image"]
         out["imageSource"] = image_info["source"]
         out["isForkImage"] = bool(image_info["isForkDerived"])
@@ -8538,6 +9287,117 @@ def op_profile_init(
         if image_info.get("hint"):
             out["imageHint"] = image_info["hint"]
     return out
+
+
+def op_profile_sync_triggers(cfg, *, dry_run=False, branch=None, image=None, repo=None):
+    """Losslessly sync CNB Web Trigger buttons and trigger pipelines to an existing private CNB repo."""
+    env = cfg.get("_env") or os.environ
+    meta = cfg.get("_profile_meta") or resolve_config_context(
+        env=env,
+        project_override=cfg.get("_project_override") or None,
+    )
+    project_name = meta.get("project", DEFAULT_PROJECT)
+    profile_name = meta.get("profile", "default")
+    identity = meta.get("identity") or format_identity(project_name, profile_name)
+
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND)
+    if backend != "cnb":
+        raise CloudDiveError(
+            f"`profile sync-triggers` is only supported for the CNB backend (active profile '{identity}' uses '{backend}')."
+        )
+
+    repo_slug = str(repo or cfg.get("CLOUDDIVE_REPO") or "").strip().strip("/")
+    if not repo_slug or "/" not in repo_slug:
+        raise CloudDiveError(
+            f"Profile '{identity}' has no valid CNB CLOUDDIVE_REPO configured. "
+            "Run `clouddive init` / `clouddive profile init` first or pass `--repo <org>/<private-repo>`."
+        )
+
+    target_branch = str(branch or cfg.get("CLOUDDIVE_BRANCH") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
+    cnb_token = str(cfg.get("CNB_TOKEN") or "").strip()
+    api_endpoint = str(cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
+
+    # STRICT CNB PRIVATE REPO GATE (enforced even in --dry-run).
+    repo_info = _verify_cnb_private_repo(cfg, repo_slug)
+    remote_url = _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=repo_info, env=env)
+
+    with _cnb_git_session(cnb_token=cnb_token, env=env, prefix="clouddive-sync-triggers-") as (tmp_root, run_git):
+        work_dir = tmp_root / "repo"
+        run_git(["clone", "--depth", "1", "--branch", target_branch, "--single-branch", remote_url, str(work_dir)])
+
+        cnb_yml_path = work_dir / ".cnb.yml"
+        if not cnb_yml_path.is_file():
+            raise CloudDiveError(
+                f"Cannot sync triggers for '{repo_slug}' (branch '{target_branch}'): `.cnb.yml` was not found."
+            )
+        cur_cnb_yml = cnb_yml_path.read_text("utf-8")
+        next_cnb_yml, cnb_changed = patch_cnb_yml_web_triggers(cur_cnb_yml)
+
+        if image is not None and str(image).strip():
+            eff_image = _validate_single_line(image, "--image")
+        else:
+            existing_img = _extract_cnb_vscode_image(cur_cnb_yml)
+            eff_image = existing_img or resolve_default_image("cnb", cfg=cfg, env=env)["image"]
+
+        desired_files = {
+            ".cnb.yml": next_cnb_yml,
+            ".cnb/web_trigger.yml": render_cnb_web_trigger_yml(image=eff_image, env=env),
+            ".cnb/api_trigger.yml": render_cnb_api_trigger_yml(image=eff_image, env=env),
+        }
+
+        file_plan = {}
+        changed_paths = []
+        for rel_path, next_content in desired_files.items():
+            fpath = work_dir / rel_path
+            existed = fpath.is_file()
+            cur_content = fpath.read_text("utf-8") if existed else ""
+            if rel_path == ".cnb.yml":
+                is_changed = bool(cnb_changed)
+            else:
+                is_changed = (not existed) or (cur_content != next_content)
+            action = ("create" if not existed else "update") if is_changed else "unchanged"
+            file_plan[rel_path] = {"action": action, "changed": is_changed}
+            if is_changed:
+                changed_paths.append(rel_path)
+
+        pushed = False
+        if changed_paths and not dry_run:
+            for rel_path in changed_paths:
+                fpath = work_dir / rel_path
+                fpath.parent.mkdir(parents=True, exist_ok=True)
+                fpath.write_text(desired_files[rel_path], encoding="utf-8")
+            run_git(["add", *changed_paths], cwd=work_dir)
+            diff_proc = run_git(["diff", "--cached", "--quiet"], cwd=work_dir, check=False)
+            if diff_proc.returncode != 0:
+                run_git(
+                    [
+                        "-c", "commit.gpgsign=false",
+                        "-c", "core.autocrlf=false",
+                        "-c", "user.name=CloudDive",
+                        "-c", "user.email=clouddive@noreply.local",
+                        "commit", "-m", "chore(cnb): sync CloudDive web trigger buttons and pipelines",
+                    ],
+                    cwd=work_dir,
+                )
+                run_git(["push", "origin", f"HEAD:{target_branch}"], cwd=work_dir)
+                pushed = True
+
+    web_base = _cnb_web_base(api_endpoint)
+    return {
+        "ok": True,
+        "dryRun": bool(dry_run),
+        "pushed": pushed,
+        "changed": bool(changed_paths),
+        "changedFiles": changed_paths,
+        "files": file_plan,
+        "project": project_name,
+        "profile": profile_name,
+        "identity": identity,
+        "repo": repo_slug,
+        "branch": target_branch,
+        "image": eff_image,
+        "repoUrl": f"{web_base}/{repo_slug}",
+    }
 
 
 def op_profile_delete(cfg, name):
@@ -11533,6 +12393,33 @@ def cmd_profile_init(cfg, args):
     _print_profile_init_result(out)
 
 
+def cmd_profile_sync_triggers(cfg, args):
+    out = op_profile_sync_triggers(
+        cfg,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        branch=getattr(args, "branch", None),
+        image=getattr(args, "image", None),
+        repo=getattr(args, "sync_repo", None) or getattr(args, "repo", None),
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return
+    mode_tag = " [dry-run]" if out["dryRun"] else ""
+    print(f"CloudDive CNB Web Trigger sync{mode_tag}: {out['repo']} (branch={out['branch']}, profile={out['identity']})")
+    print(f"  Default Image: {out['image']}")
+    for rel, info in out["files"].items():
+        print(f"  - {rel}: {info['action']}")
+    if out["dryRun"]:
+        if out["changed"]:
+            print("Dry-run only: no files were committed or pushed. Re-run without --dry-run to apply.")
+        else:
+            print("Already up to date; no changes needed.")
+    elif out["pushed"]:
+        print(f"Synced successfully! Open {out['repoUrl']} to use the 「执行 ▾」 CloudDive buttons.")
+    else:
+        print("Already up to date; nothing pushed.")
+
+
 def cmd_profile_delete(cfg, args):
     out = op_profile_delete(cfg, args.name)
     if args.json:
@@ -11715,6 +12602,18 @@ def build_parser():
     p_pr_in.add_argument("--force", action="store_true")
     p_pr_in.add_argument("--json", action="store_true")
     p_pr_in.set_defaults(func=cmd_profile_init)
+
+    p_pr_st_tr = pr_sub.add_parser(
+        "sync-triggers",
+        help="Losslessly sync CNB Web Trigger buttons (.cnb/web_trigger.yml, .cnb/api_trigger.yml) and .cnb.yml trigger pipelines to an existing private CNB repo",
+    )
+    add_profile_args(p_pr_st_tr)
+    p_pr_st_tr.add_argument("--repo", dest="sync_repo", default=None, help="Override private CNB repository slug (<org>/<private-repo>)")
+    p_pr_st_tr.add_argument("--branch", default=None, help="Target branch (default: profile branch or main)")
+    p_pr_st_tr.add_argument("--image", default=None, help="Override default image written into .cnb/web_trigger.yml")
+    p_pr_st_tr.add_argument("--dry-run", dest="dry_run", action="store_true", help="Preview changes without committing or pushing")
+    p_pr_st_tr.add_argument("--json", action="store_true")
+    p_pr_st_tr.set_defaults(func=cmd_profile_sync_triggers)
 
     p_pr_rm = pr_sub.add_parser("delete", help="Delete local profile directory <project_home>/profiles/<name>/ (remote repo untouched)")
     add_project_arg(p_pr_rm)
