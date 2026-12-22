@@ -7,12 +7,16 @@ main:
         - name: build-image
           script: |
             set -euo pipefail
+            export DOCKER_BUILDKIT=1
             IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
             IMAGE_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_COMMIT_SHORT}"
             BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
             IMAGE_COMMIT="${CNB_COMMIT:-${CNB_COMMIT_SHORT:-dev}}"
+            docker pull "$IMAGE_LATEST" || true
             docker build \
               --platform linux/amd64 \
+              --build-arg BUILDKIT_INLINE_CACHE=1 \
+              --cache-from "$IMAGE_LATEST" \
               --build-arg "CLOUDDIVE_IMAGE_SHA=${IMAGE_COMMIT}" \
               --build-arg "CLOUDDIVE_BUILT_AT=${BUILT_AT}" \
               -f docker/Dockerfile \
@@ -216,10 +220,24 @@ main:
       stages:
         - name: validate-demo-token
           script: |
-            set -euo pipefail
+            set -eu
             _tok="${CLOUDDIVE_API_TOKEN:-}"
-            _tok="${_tok#"${_tok%%[![:space:]]*}"}"
-            _tok="${_tok%"${_tok##*[![:space:]]}"}"
+            _tab="$(printf '\t')"
+            _cr="$(printf '\r')"
+            _nl="$(printf '\n_')"
+            _nl="${_nl%_}"
+            while :; do
+              case "$_tok" in
+                ' '*|"$_tab"*|"$_cr"*|"$_nl"*) _tok="${_tok#?}" ;;
+                *) break ;;
+              esac
+            done
+            while :; do
+              case "$_tok" in
+                *' '|*"$_tab"|*"$_cr"|*"$_nl") _tok="${_tok%?}" ;;
+                *) break ;;
+              esac
+            done
             if [ -z "$_tok" ]; then
               echo "[clouddive] CLOUDDIVE_API_TOKEN left empty: boot will auto-generate a 32-char random strong token in memory (redacted)."
               echo "[clouddive] the first browser visiting / will 0-click auto-unlock once and immediately lock."

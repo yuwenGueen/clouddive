@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -95,14 +96,15 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         self.assertIn("CLOUDDIVE_API_TOKEN", stage_script)
         self.assertIn("-lt 16", stage_script)
         self.assertNotIn("echo \"$CLOUDDIVE_API_TOKEN\"", stage_script)
-        # Run validate-demo-token script directly against empty, short, and valid custom tokens
-        empty_val = subprocess.run(["bash", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": ""}, capture_output=True, text=True)
+        # Run validate-demo-token script directly under POSIX /bin/sh against empty, short, and valid custom tokens
+        self.assertNotIn("pipefail", stage_script)
+        empty_val = subprocess.run(["/bin/sh", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": ""}, capture_output=True, text=True)
         self.assertEqual(empty_val.returncode, 0, empty_val.stderr)
-        short_val = subprocess.run(["bash", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": "too-short-123"}, capture_output=True, text=True)
-        self.assertNotEqual(short_val.returncode, 0)
+        short_val = subprocess.run(["/bin/sh", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": "too-short-123"}, capture_output=True, text=True)
+        self.assertEqual(short_val.returncode, 1)
         self.assertNotIn("too-short-123", short_val.stdout + short_val.stderr)
         custom_tok = "custom-valid-demo-token-0123456789"
-        custom_val = subprocess.run(["bash", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": custom_tok}, capture_output=True, text=True)
+        custom_val = subprocess.run(["/bin/sh", "-c", stage_script], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CLOUDDIVE_API_TOKEN": custom_tok}, capture_output=True, text=True)
         self.assertEqual(custom_val.returncode, 0, custom_val.stderr)
         self.assertNotIn(custom_tok, custom_val.stdout + custom_val.stderr)
 
@@ -211,6 +213,106 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         )
         for trig in tpl_at["triggers"]:
             self.assertNotIn("CLOUDDIVE_API_TOKEN", trig["env"])
+
+    def test_cnb_build_image_enables_buildkit_inline_cache(self):
+        root_cnb = yaml.safe_load((REPO_ROOT / ".cnb.yml").read_text("utf-8"))
+        for trigger_name in ("push", "web_trigger_build_image"):
+            stages = root_cnb["main"][trigger_name][0]["stages"]
+            build_stage = next((s for s in stages if s.get("name") == "build-image"), None)
+            self.assertIsNotNone(build_stage, f"{trigger_name} missing build-image stage")
+            script = build_stage["script"]
+            self.assertIn("export DOCKER_BUILDKIT=1", script)
+            self.assertIn('docker pull "$IMAGE_LATEST" || true', script)
+            self.assertIn("--build-arg BUILDKIT_INLINE_CACHE=1", script)
+            self.assertIn('--cache-from "$IMAGE_LATEST"', script)
+            self.assertIn("--platform linux/amd64", script)
+            self.assertIn("CLOUDDIVE_IMAGE_SHA=", script)
+            self.assertIn("CLOUDDIVE_BUILT_AT=", script)
+            self.assertIn('-t "$IMAGE_LATEST"', script)
+            self.assertIn('-t "$IMAGE_SHA"', script)
+            self.assertLess(
+                script.index('docker pull "$IMAGE_LATEST" || true'),
+                script.index("docker build"),
+                "docker pull cache warm-up must run before docker build",
+            )
+
+    def test_cnb_validate_demo_token_and_clouddive_image_scripts_posix_sh(self):
+        root_cnb = yaml.safe_load((REPO_ROOT / ".cnb.yml").read_text("utf-8"))
+        tpl_cnb = yaml.safe_load((REPO_ROOT / "template" / ".cnb.yml").read_text("utf-8"))
+
+        demo_stage = root_cnb["main"]["web_trigger_clouddive_demo"][0]["stages"][0]
+        self.assertEqual(demo_stage["name"], "validate-demo-token")
+        script = demo_stage["script"]
+        self.assertNotIn("pipefail", script)
+        self.assertNotIn("[:space:]", script)
+
+        shells = ["/bin/sh"]
+        dash_path = shutil.which("dash")
+        if dash_path and dash_path not in shells:
+            shells.append(dash_path)
+
+        base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        for sh in shells:
+            # 1. Syntax check (`sh -n`)
+            syn = subprocess.run([sh, "-n"], input=script, capture_output=True, text=True)
+            self.assertEqual(syn.returncode, 0, f"{sh} -n failed: {syn.stderr}")
+
+            # 2. Empty / unset / whitespace-only token -> exit 0
+            for label, extra in (
+                ("unset", {}),
+                ("empty", {"CLOUDDIVE_API_TOKEN": ""}),
+                ("whitespace-only", {"CLOUDDIVE_API_TOKEN": "  \t\r\n  "}),
+            ):
+                env = dict(base_env, **extra)
+                res = subprocess.run([sh, "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"{sh} ({label}) failed: {res.stderr}")
+                self.assertIn("auto-generate", res.stdout)
+
+            # 3. Short token (<16 chars after trim) -> exit 1, clear stderr, no plaintext leak
+            for short_tok in ("too-short-123", "   123456789012345   ", "\tspace-short\r\n"):
+                res = subprocess.run(
+                    [sh, "-c", script],
+                    env=dict(base_env, CLOUDDIVE_API_TOKEN=short_tok),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 1, f"{sh} short token {short_tok!r} expected rc=1, got {res.returncode}")
+                self.assertIn("at least 16 characters", res.stderr)
+                self.assertNotIn(short_tok.strip(), res.stdout + res.stderr)
+
+            # 4. Valid >=16 token (including whitespace padding & dash-tricky chars) -> exit 0, no plaintext leak
+            for valid_tok in (
+                "custom-valid-demo-token-0123456789",
+                "  space123456789012  ",
+                " \t-n_token_with_16ch\r\n ",
+            ):
+                res = subprocess.run(
+                    [sh, "-c", script],
+                    env=dict(base_env, CLOUDDIVE_API_TOKEN=valid_tok),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{sh} valid token failed: {res.stderr}")
+                self.assertIn("verified", res.stdout)
+                self.assertNotIn(valid_tok.strip(), res.stdout + res.stderr)
+
+        # Audit all stages/endStages running inside clouddive image across .cnb.yml & template/.cnb.yml
+        clouddive_pipelines = [
+            (".cnb.yml:web_trigger_clouddive_demo", root_cnb["main"]["web_trigger_clouddive_demo"][0]),
+            ("template/.cnb.yml:$.vscode", tpl_cnb["$"]["vscode"][0]),
+            ("template/.cnb.yml:web_trigger_clouddive_preview", tpl_cnb["main"]["web_trigger_clouddive_preview"][0]),
+            ("template/.cnb.yml:web_trigger_clouddive_full", tpl_cnb["main"]["web_trigger_clouddive_full"][0]),
+        ]
+        for label, pipeline in clouddive_pipelines:
+            for key in ("stages", "endStages"):
+                for st in pipeline.get(key, []):
+                    st_script = st.get("script")
+                    if not st_script:
+                        continue
+                    self.assertNotIn("pipefail", st_script, f"{label} {key}/{st.get('name')} contains bashism pipefail")
+                    for sh in shells:
+                        syn = subprocess.run([sh, "-n"], input=st_script, capture_output=True, text=True)
+                        self.assertEqual(syn.returncode, 0, f"{sh} -n failed for {label} {key}/{st.get('name')}: {syn.stderr}")
 
     def test_fallback_templates_hygiene_and_renderers(self):
         for attr in (
