@@ -180,6 +180,8 @@ OVERLAY_PROBE_TIMEOUT_S = 0.6
 CONTEXT_COLLECT_TIMEOUT_S = 1.5
 CONTEXT_MAX_EXCERPT_CHARS = 1200
 CONTEXT_MAX_ELEMENTS = 30
+MAX_CHILD_FRAMES = 16
+CHILD_FRAME_EVAL_TIMEOUT_S = 0.8
 CONTEXT_ELIGIBLE_ACTIONS = frozenset({
     "open",
     "new_tab",
@@ -192,10 +194,49 @@ CONTEXT_ELIGIBLE_ACTIONS = frozenset({
     "forward",
     "reload",
 })
+CONTEXT_EXPLICIT_EXTRA_ACTIONS = frozenset({
+    "wait",
+    "scroll",
+    "hover",
+    "select",
+    "close_tab",
+    "url",
+    "title",
+})
 RESIZE_CDP_STEP_TIMEOUT_S = 0.45
 RESIZE_CDP_TOTAL_TIMEOUT_S = 0.9
 RESIZE_X11_STEP_TIMEOUT_S = 0.5
 RESIZE_MAX_X11_WINDOWS = 12
+
+FRAME_LOCAL_RECT_JS = r"""
+(el) => {
+  if (!el || typeof el.getBoundingClientRect !== "function") return null;
+  const cs = window.getComputedStyle(el);
+  if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) {
+    return null;
+  }
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return null;
+  const bl = parseFloat(cs.borderLeftWidth) || 0;
+  const bt = parseFloat(cs.borderTopWidth) || 0;
+  const pl = parseFloat(cs.paddingLeft) || 0;
+  const pt = parseFloat(cs.paddingTop) || 0;
+  return {
+    x: r.left + bl + pl,
+    y: r.top + bt + pt,
+    width: r.width,
+    height: r.height,
+  };
+}
+"""
+
+ELEMENT_LOCAL_RECT_JS = r"""
+(el) => {
+  if (!el || typeof el.getBoundingClientRect !== "function") return null;
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+"""
 
 WINDOW_METRICS_JS = r"""
 () => ({
@@ -539,12 +580,34 @@ def _score_tab_match(query: str, url: str, title: str) -> int:
     return max(1, base_score)
 
 
+def _format_frame_url_summary(raw_url: Any, max_len: int = 80) -> str:
+    """Return a sanitized origin+path iframe URL summary (strips query/fragment/userinfo)."""
+    raw = str(raw_url or "").strip()
+    if not raw or raw in ("about:blank", "about:srcdoc"):
+        return raw
+    if raw.lower().startswith(("javascript:", "data:", "blob:")):
+        return raw.split(":", 1)[0].lower() + ":..."
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme and parsed.hostname:
+            port_part = f":{parsed.port}" if parsed.port else ""
+            path = parsed.path if parsed.path and parsed.path != "/" else ""
+            summary = f"{parsed.scheme}://{parsed.hostname}{port_part}{path}"
+            return summary if len(summary) <= max_len else (summary[: max_len - 1] + "…")
+    except Exception:
+        pass
+    clean = raw.split("?", 1)[0].split("#", 1)[0]
+    return clean if len(clean) <= max_len else (clean[: max_len - 1] + "…")
+
+
 def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
     lines = [f"Page: {title or '(untitled)'} | {url}"]
     elems = data.get("elements") or []
     lines.append(f"Interactive elements ({len(elems)}):")
     for item in elems:
         attrs = []
+        if item.get("frameIndex") is not None:
+            attrs.append(f'frame={item["frameIndex"]}')
         if item.get("type"):
             attrs.append(f'type="{item["type"]}"')
         if item.get("role"):
@@ -629,6 +692,7 @@ class BrowserEngine:
         self._active_page = None
         self._crashed_pages: set[Any] = set()
         self._crash_listener_pages: set[Any] = set()
+        self._frame_ref_maps: dict[Any, dict[int, tuple[Any, int]]] = {}
         self._lock = asyncio.Lock()
 
     def set_resolution(self, width: int, height: int) -> None:
@@ -874,6 +938,7 @@ class BrowserEngine:
         self._context = None
         self._crashed_pages.clear()
         self._crash_listener_pages.clear()
+        self._frame_ref_maps.clear()
         if self._browser is not None:
             try:
                 await self._browser.close()
@@ -898,6 +963,7 @@ class BrowserEngine:
         if pg is None:
             return
         self._crashed_pages.add(pg)
+        self._frame_ref_maps.pop(pg, None)
         if self._active_page is pg:
             self._active_page = None
         if reason:
@@ -990,8 +1056,10 @@ class BrowserEngine:
             try:
                 if pg.is_closed():
                     self._crash_listener_pages.discard(pg)
+                    self._frame_ref_maps.pop(pg, None)
                     continue
                 if pg in self._crashed_pages:
+                    self._frame_ref_maps.pop(pg, None)
                     continue
                 self._attach_page_listeners(pg)
                 if str(pg.url or "").startswith("devtools://"):
@@ -1150,15 +1218,254 @@ class BrowserEngine:
             tab_details.append({"index": idx, "active": is_active, "url": url, "title": title})
         return tab_strings, tab_details, active_idx
 
+    @staticmethod
+    def _is_frame_detached(frame: Any) -> bool:
+        fn = getattr(frame, "is_detached", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return True
+
+    async def _get_frame_viewport_box(self, frame: Any, main_frame: Any) -> dict[str, float] | None:
+        """Compute an iframe's top-level viewport offset & size, supporting multi-level nesting.
+
+        Returns None if the frame or any ancestor iframe is detached, hidden, or <2px.
+        """
+        chain: list[Any] = []
+        seen: set[Any] = set()
+        cur = frame
+        while cur is not None and cur is not main_frame and cur not in seen and len(chain) < 8:
+            seen.add(cur)
+            if self._is_frame_detached(cur):
+                return None
+            chain.append(cur)
+            cur = getattr(cur, "parent_frame", None)
+        if not chain:
+            return None
+
+        entries: list[tuple[dict[str, float], str]] = []
+
+        for fr in chain:
+            fe_fn = getattr(fr, "frame_element", None)
+            if not callable(fe_fn):
+                return None
+            fe = None
+            try:
+                fe = await asyncio.wait_for(fe_fn(), timeout=CHILD_FRAME_EVAL_TIMEOUT_S)
+                if fe is None:
+                    return None
+                eval_fn = getattr(fe, "evaluate", None)
+                got_box = None
+                eval_errored = False
+                if callable(eval_fn):
+                    try:
+                        res = await asyncio.wait_for(eval_fn(FRAME_LOCAL_RECT_JS), timeout=CHILD_FRAME_EVAL_TIMEOUT_S)
+                        if res is None:
+                            return None
+                        if isinstance(res, dict):
+                            fx = _finite_number(res.get("x"))
+                            fy = _finite_number(res.get("y"))
+                            fw = _finite_number(res.get("width"))
+                            fh = _finite_number(res.get("height"))
+                            if None not in (fx, fy, fw, fh) and fw >= 2.0 and fh >= 2.0:
+                                got_box = {"x": fx, "y": fy, "width": fw, "height": fh}
+                                entries.append((got_box, "eval"))
+                    except Exception:
+                        eval_errored = True
+                        got_box = None
+
+                if got_box is None:
+                    bb_fn = getattr(fe, "bounding_box", None)
+                    if not callable(bb_fn):
+                        return None
+                    box = await asyncio.wait_for(bb_fn(), timeout=CHILD_FRAME_EVAL_TIMEOUT_S)
+                    if not isinstance(box, dict):
+                        return None
+                    bx = _finite_number(box.get("x"))
+                    by = _finite_number(box.get("y"))
+                    bw = _finite_number(box.get("width"))
+                    bh = _finite_number(box.get("height"))
+                    if None in (bx, by, bw, bh) or bw < 2.0 or bh < 2.0:
+                        return None
+                    entries.append(
+                        (
+                            {"x": bx, "y": by, "width": bw, "height": bh},
+                            "bb_after_eval_err" if eval_errored else "bb_only",
+                        )
+                    )
+            except Exception:
+                return None
+            finally:
+                if fe is not None:
+                    disp_fn = getattr(fe, "dispose", None)
+                    if callable(disp_fn):
+                        try:
+                            await disp_fn()
+                        except Exception:
+                            pass
+
+        if len(entries) != len(chain):
+            return None
+
+        # If the leaf frame had Playwright's ElementHandle.evaluate and fell back to bounding_box()
+        # after an error, Playwright's bounding_box() already returns top-level viewport coordinates.
+        if entries[0][1] == "bb_after_eval_err" and len(chain) > 1:
+            inner = entries[0][0]
+            return {"x": inner["x"], "y": inner["y"], "width": inner["width"], "height": inner["height"]}
+
+        total_x = sum(b["x"] for b, _ in entries)
+        total_y = sum(b["y"] for b, _ in entries)
+        return {
+            "x": total_x,
+            "y": total_y,
+            "width": entries[0][0]["width"],
+            "height": entries[0][0]["height"],
+        }
+
+    async def _iter_visible_child_frames(self, page: Any) -> list[tuple[Any, dict[str, float]]]:
+        raw_frames = getattr(page, "frames", None)
+        if not raw_frames:
+            return []
+        main_frame = getattr(page, "main_frame", None)
+        visible: list[tuple[Any, dict[str, float]]] = []
+        for frame in raw_frames:
+            if len(visible) >= MAX_CHILD_FRAMES:
+                break
+            if frame is None or frame is main_frame or frame is page:
+                continue
+            if self._is_frame_detached(frame):
+                continue
+            try:
+                fbox = await asyncio.wait_for(
+                    self._get_frame_viewport_box(frame, main_frame),
+                    timeout=CHILD_FRAME_EVAL_TIMEOUT_S,
+                )
+            except Exception:
+                continue
+            if fbox is None:
+                continue
+            visible.append((frame, fbox))
+        return visible
+
+    async def _collect_page_snapshot(self, page: Any, *, max_items: int = 220) -> dict[str, Any]:
+        """Collect interactive elements across main frame and visible child iframes with zero DOM mutation."""
+        collected = await page.evaluate(SNAPSHOT_COLLECTOR_JS, max_items)
+        if not isinstance(collected, dict):
+            return {"epoch": 0, "viewport": {"width": self.width, "height": self.height}, "elements": [], "excerpt": ""}
+
+        main_elements = list(collected.get("elements") or [])
+        viewport = collected.get("viewport") or {"width": self.width, "height": self.height}
+        vp_w = float(_finite_number(viewport.get("width")) or self.width)
+        vp_h = float(_finite_number(viewport.get("height")) or self.height)
+        main_target = getattr(page, "main_frame", None) or page
+
+        frame_ref_map: dict[int, tuple[Any, int]] = {}
+        for item in main_elements:
+            if isinstance(item, dict) and item.get("ref") is not None:
+                try:
+                    rid = int(item["ref"])
+                    frame_ref_map[rid] = (main_target, rid)
+                except Exception:
+                    pass
+
+        combined_elements = list(main_elements)
+        next_ref = (max(frame_ref_map.keys()) + 1) if frame_ref_map else 1
+        main_excerpt = str(collected.get("excerpt") or "").strip()
+        extra_excerpts: list[str] = []
+
+        if len(combined_elements) < max_items:
+            child_frames = await self._iter_visible_child_frames(page)
+            for frame_idx, (frame, fbox) in enumerate(child_frames, start=1):
+                if len(combined_elements) >= max_items:
+                    break
+                remaining = max_items - len(combined_elements)
+                try:
+                    child_data = await asyncio.wait_for(
+                        frame.evaluate(SNAPSHOT_COLLECTOR_JS, min(max(remaining, 10), 120)),
+                        timeout=CHILD_FRAME_EVAL_TIMEOUT_S,
+                    )
+                except Exception:
+                    continue
+                if not isinstance(child_data, dict):
+                    continue
+
+                frame_url_summary = _format_frame_url_summary(getattr(frame, "url", ""))
+                fx = fbox["x"]
+                fy = fbox["y"]
+                fw = fbox["width"]
+                fh = fbox["height"]
+
+                for raw_el in child_data.get("elements") or []:
+                    if len(combined_elements) >= max_items:
+                        break
+                    if not isinstance(raw_el, dict) or raw_el.get("ref") is None:
+                        continue
+                    try:
+                        local_ref = int(raw_el["ref"])
+                    except Exception:
+                        continue
+                    global_ref = next_ref
+                    next_ref += 1
+                    r = raw_el.get("rect") or {}
+                    ex = float(_finite_number(r.get("x")) or 0.0)
+                    ey = float(_finite_number(r.get("y")) or 0.0)
+                    ew = float(_finite_number(r.get("w")) or 0.0)
+                    eh = float(_finite_number(r.get("h")) or 0.0)
+                    top_x = int(round(ex + fx))
+                    top_y = int(round(ey + fy))
+                    top_w = int(round(ew))
+                    top_h = int(round(eh))
+
+                    in_frame_clip = (
+                        (ex + ew) >= 0 and ex <= fw and (ey + eh) >= 0 and ey <= fh
+                    )
+                    in_top_vp = (
+                        in_frame_clip
+                        and (top_x + top_w) >= 0
+                        and top_x <= vp_w
+                        and (top_y + top_h) >= 0
+                        and top_y <= vp_h
+                    )
+
+                    translated = {
+                        **raw_el,
+                        "ref": global_ref,
+                        "rect": {"x": top_x, "y": top_y, "w": top_w, "h": top_h},
+                        "inViewport": in_top_vp,
+                        "frameIndex": frame_idx,
+                    }
+                    if frame_url_summary:
+                        translated["frameUrl"] = frame_url_summary
+                    frame_ref_map[global_ref] = (frame, local_ref)
+                    combined_elements.append(translated)
+
+                child_excerpt = str(child_data.get("excerpt") or "").strip()
+                if child_excerpt:
+                    extra_excerpts.append(child_excerpt[:600])
+
+        self._frame_ref_maps[page] = frame_ref_map
+        full_excerpt = main_excerpt
+        if extra_excerpts and len(full_excerpt) < 3000:
+            joined_extra = "\n".join(extra_excerpts)
+            full_excerpt = (f"{full_excerpt}\n{joined_extra}" if full_excerpt else joined_extra)[:3000]
+
+        return {
+            **collected,
+            "elements": combined_elements,
+            "excerpt": full_excerpt,
+        }
+
     async def _collect_compact_context(self, page: Any) -> dict[str, Any] | None:
-        """Collect bounded visible excerpt + viewport-prioritized compact interactive refs.
+        """Collect bounded visible excerpt + viewport-prioritized compact interactive refs (incl. iframes).
 
         Reuses SNAPSHOT_COLLECTOR_JS so window.__cdRefMap stays synchronized for immediate
         follow-up click/fill/type by ref. Never raises on timeout or transient navigation.
         """
         try:
             collected = await asyncio.wait_for(
-                page.evaluate(SNAPSHOT_COLLECTOR_JS, 120),
+                self._collect_page_snapshot(page, max_items=120),
                 timeout=CONTEXT_COLLECT_TIMEOUT_S,
             )
         except Exception:
@@ -1173,7 +1480,7 @@ class BrowserEngine:
             out_vp = [e for e in raw_elems if isinstance(e, dict) and e.get("inViewport") is not True]
             for item in (in_vp + out_vp)[:CONTEXT_MAX_ELEMENTS]:
                 entry: dict[str, Any] = {}
-                for k in ("ref", "tag", "type", "name", "value", "href"):
+                for k in ("ref", "tag", "type", "name", "value", "href", "frameIndex"):
                     v = item.get(k)
                     if v is not None and v != "":
                         entry[k] = v
@@ -1200,18 +1507,28 @@ class BrowserEngine:
         }
 
     async def _resolve_element_handle(self, page: Any, args: dict[str, Any]):
-        """Resolve an ElementHandle via in-memory __cdRefMap ref, CSS selector, or visible text."""
+        """Resolve an ElementHandle via cross-frame __cdRefMap ref, CSS selector, or visible text."""
         raw_timeout = args.get("timeout_ms")
         if raw_timeout is None or raw_timeout == "":
             timeout_ms = 3_500
         else:
             timeout_ms = max(200, min(60_000, int(raw_timeout)))
 
+        main_frame = getattr(page, "main_frame", None) or page
+
         if args.get("ref") is not None:
             ref_id = int(args["ref"])
-            handle = await page.evaluate_handle(
+            mapped = self._frame_ref_maps.get(page, {}).get(ref_id)
+            if mapped is not None:
+                target_frame, local_ref_id = mapped
+                if self._is_frame_detached(target_frame):
+                    raise ValueError(f"Element ref {ref_id} belongs to a detached iframe; run snapshot again.")
+            else:
+                target_frame, local_ref_id = page, ref_id
+
+            handle = await target_frame.evaluate_handle(
                 "(id) => (window.__cdRefMap && window.__cdRefMap.byId && window.__cdRefMap.byId.get(id)) || null",
-                ref_id,
+                local_ref_id,
             )
             elem = handle.as_element()
             if elem is None:
@@ -1221,52 +1538,176 @@ class BrowserEngine:
             if not connected:
                 await elem.dispose()
                 raise ValueError(f"Element ref {ref_id} is detached from DOM; run snapshot again.")
-            return elem, f"ref:{ref_id}"
+            return elem, f"ref:{ref_id}", target_frame
 
         if args.get("selector"):
             sel = str(args["selector"])
-            loc = page.locator(sel).first
+            child_frames = await self._iter_visible_child_frames(page)
+            if not child_frames:
+                loc = page.locator(sel).first
+                try:
+                    await loc.wait_for(state="attached", timeout=timeout_ms)
+                except Exception as err:
+                    if "timeout" in str(err).lower():
+                        raise TimeoutError(
+                            f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for selector '{sel}'. "
+                            "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+                        ) from err
+                    raise
+                return await loc.element_handle(), f"selector:{sel}", main_frame
+
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            first_try_ms = min(timeout_ms, 500)
             try:
-                await loc.wait_for(state="attached", timeout=timeout_ms)
-            except Exception as err:
-                if "timeout" in str(err).lower():
-                    raise TimeoutError(
-                        f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for selector '{sel}'. "
-                        "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-                    ) from err
-                raise
-            return await loc.element_handle(), f"selector:{sel}"
+                loc = page.locator(sel).first
+                await loc.wait_for(state="attached", timeout=first_try_ms)
+                return await loc.element_handle(), f"selector:{sel}", main_frame
+            except Exception as first_err:
+                if "timeout" not in str(first_err).lower():
+                    raise
+
+            for cf, _ in child_frames:
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= 50:
+                    break
+                try:
+                    c_loc = cf.locator(sel).first
+                    await c_loc.wait_for(state="attached", timeout=min(400, rem_ms))
+                    return await c_loc.element_handle(), f"selector:{sel}", cf
+                except Exception:
+                    continue
+
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms > 100:
+                try:
+                    loc = page.locator(sel).first
+                    await loc.wait_for(state="attached", timeout=rem_ms)
+                    return await loc.element_handle(), f"selector:{sel}", main_frame
+                except Exception as err:
+                    if "timeout" not in str(err).lower():
+                        raise
+            raise TimeoutError(
+                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for selector '{sel}'. "
+                "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+            )
 
         if args.get("text"):
             txt = str(args["text"])
-            loc = page.get_by_text(txt, exact=False).first
+            child_frames = await self._iter_visible_child_frames(page)
+            if not child_frames:
+                loc = page.get_by_text(txt, exact=False).first
+                try:
+                    await loc.wait_for(state="visible", timeout=timeout_ms)
+                except Exception as err:
+                    if "timeout" in str(err).lower():
+                        raise TimeoutError(
+                            f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for visible text '{txt}'. "
+                            "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+                        ) from err
+                    raise
+                return await loc.element_handle(), f"text:{txt}", main_frame
+
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            first_try_ms = min(timeout_ms, 500)
             try:
-                await loc.wait_for(state="visible", timeout=timeout_ms)
-            except Exception as err:
-                if "timeout" in str(err).lower():
-                    raise TimeoutError(
-                        f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for visible text '{txt}'. "
-                        "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-                    ) from err
-                raise
-            return await loc.element_handle(), f"text:{txt}"
+                loc = page.get_by_text(txt, exact=False).first
+                await loc.wait_for(state="visible", timeout=first_try_ms)
+                return await loc.element_handle(), f"text:{txt}", main_frame
+            except Exception as first_err:
+                if "timeout" not in str(first_err).lower():
+                    raise
 
-        return None, ""
+            for cf, _ in child_frames:
+                rem_ms = int((deadline - time.monotonic()) * 1000)
+                if rem_ms <= 50:
+                    break
+                try:
+                    c_loc = cf.get_by_text(txt, exact=False).first
+                    await c_loc.wait_for(state="visible", timeout=min(400, rem_ms))
+                    return await c_loc.element_handle(), f"text:{txt}", cf
+                except Exception:
+                    continue
 
-    async def _compute_element_overlay(self, elem: Any) -> dict[str, Any] | None:
-        """Best-effort element center & box in X11 desktop coordinates; never raises."""
+            rem_ms = int((deadline - time.monotonic()) * 1000)
+            if rem_ms > 100:
+                try:
+                    loc = page.get_by_text(txt, exact=False).first
+                    await loc.wait_for(state="visible", timeout=rem_ms)
+                    return await loc.element_handle(), f"text:{txt}", main_frame
+                except Exception as err:
+                    if "timeout" not in str(err).lower():
+                        raise
+            raise TimeoutError(
+                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for visible text '{txt}'. "
+                "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+            )
+
+        return None, "", main_frame
+
+    async def _compute_element_overlay(
+        self,
+        elem: Any,
+        *,
+        page: Any = None,
+        frame: Any = None,
+    ) -> dict[str, Any] | None:
+        """Best-effort element center & box in X11 desktop coordinates (supports cross-origin iframes); never raises."""
         try:
             raw = await asyncio.wait_for(elem.evaluate(ELEMENT_OVERLAY_PROBE_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
         except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            return _map_viewport_rect_to_desktop(
+                raw.get("rect"),
+                raw.get("window"),
+                desktop_width=self.width,
+                desktop_height=self.height,
+            )
+
+        # Cross-origin iframe fallback: combine frame viewport offset + local rect with top-level window metrics.
+        if page is None:
             return None
-        if not isinstance(raw, dict):
+        try:
+            rect: dict[str, Any] | None = None
+            main_frame = getattr(page, "main_frame", None)
+            if frame is not None and frame is not main_frame and frame is not page:
+                local_rect = await asyncio.wait_for(
+                    elem.evaluate(ELEMENT_LOCAL_RECT_JS),
+                    timeout=OVERLAY_PROBE_TIMEOUT_S,
+                )
+                frame_box = await asyncio.wait_for(
+                    self._get_frame_viewport_box(frame, main_frame),
+                    timeout=OVERLAY_PROBE_TIMEOUT_S,
+                )
+                if isinstance(local_rect, dict) and isinstance(frame_box, dict):
+                    lx = _finite_number(local_rect.get("x"))
+                    ly = _finite_number(local_rect.get("y"))
+                    lw = _finite_number(local_rect.get("width"))
+                    lh = _finite_number(local_rect.get("height"))
+                    if None not in (lx, ly, lw, lh):
+                        rect = {
+                            "x": lx + frame_box["x"],
+                            "y": ly + frame_box["y"],
+                            "width": lw,
+                            "height": lh,
+                        }
+            if rect is None:
+                bb_fn = getattr(elem, "bounding_box", None)
+                if callable(bb_fn):
+                    bb = await asyncio.wait_for(bb_fn(), timeout=OVERLAY_PROBE_TIMEOUT_S)
+                    if isinstance(bb, dict):
+                        rect = bb
+            if rect is None:
+                return None
+            metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
+            return _map_viewport_rect_to_desktop(
+                rect,
+                metrics,
+                desktop_width=self.width,
+                desktop_height=self.height,
+            )
+        except Exception:
             return None
-        return _map_viewport_rect_to_desktop(
-            raw.get("rect"),
-            raw.get("window"),
-            desktop_width=self.width,
-            desktop_height=self.height,
-        )
 
     async def _compute_viewport_point_overlay(self, page: Any, x: float, y: float) -> dict[str, Any] | None:
         """Best-effort viewport point in X11 desktop coordinates; never raises."""
@@ -1419,7 +1860,7 @@ class BrowserEngine:
 
         elif action == "snapshot":
             max_items = int(args.get("max_elements") or 220)
-            collected = await page.evaluate(SNAPSHOT_COLLECTOR_JS, max_items)
+            collected = await self._collect_page_snapshot(page, max_items=max_items)
             meta = await self._page_meta(page)
             formatted = _format_snapshot_lines(collected, meta["url"], meta["title"])
             out = {
@@ -1448,10 +1889,10 @@ class BrowserEngine:
             button = str(args.get("button") or "left")
             double = bool(args.get("double"))
             if args.get("ref") is not None or args.get("selector") or args.get("text"):
-                elem, target_desc = await self._resolve_element_handle(page, args)
+                elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
-                    overlay_hint = await self._compute_element_overlay(elem)
+                    overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     if control_check is not None:
                         await control_check(revision)
                     if double:
@@ -1492,10 +1933,10 @@ class BrowserEngine:
             has_target = args.get("ref") is not None or bool(args.get("selector"))
 
             if has_target:
-                elem, target_desc = await self._resolve_element_handle(page, args)
+                elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
-                    overlay_hint = await self._compute_element_overlay(elem)
+                    overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     if control_check is not None:
                         await control_check(revision)
                     if should_clear:
@@ -1548,9 +1989,9 @@ class BrowserEngine:
                 raise ValueError(f"Invalid scroll direction: {direction}")
 
             if args.get("ref") is not None or args.get("selector"):
-                elem, _ = await self._resolve_element_handle(page, args)
+                elem, _, elem_frame = await self._resolve_element_handle(page, args)
                 try:
-                    overlay_hint = await self._compute_element_overlay(elem)
+                    overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     await elem.evaluate("(el, d) => el.scrollBy(d.dx, d.dy)", {"dx": dx, "dy": dy})
                 finally:
                     await elem.dispose()
@@ -1560,10 +2001,10 @@ class BrowserEngine:
 
         elif action == "hover":
             if args.get("ref") is not None or args.get("selector") or args.get("text"):
-                elem, target_desc = await self._resolve_element_handle(page, args)
+                elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
-                    overlay_hint = await self._compute_element_overlay(elem)
+                    overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     await elem.hover(timeout=10_000)
                 finally:
                     await elem.dispose()
@@ -1577,7 +2018,7 @@ class BrowserEngine:
             out = {"ok": True, "action": "hover", "target": target_desc, **(await self._page_meta(page))}
 
         elif action == "select":
-            elem, target_desc = await self._resolve_element_handle(page, args)
+            elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
             if elem is None:
                 raise ValueError("select requires ref or selector.")
             vals = args.get("values")
@@ -1587,7 +2028,7 @@ class BrowserEngine:
                 await elem.dispose()
                 raise ValueError("select requires value or values.")
             try:
-                overlay_hint = await self._compute_element_overlay(elem)
+                overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                 selected = await elem.select_option(vals, timeout=10_000)
             finally:
                 await elem.dispose()
@@ -1598,7 +2039,7 @@ class BrowserEngine:
             if not paths:
                 raise ValueError("upload requires paths list.")
             if args.get("ref") is not None or args.get("selector"):
-                elem, target_desc = await self._resolve_element_handle(page, args)
+                elem, target_desc, _ = await self._resolve_element_handle(page, args)
             else:
                 loc = page.locator('input[type="file"]').first
                 elem = await loc.element_handle(timeout=10_000)
@@ -1730,7 +2171,8 @@ class BrowserEngine:
             elif args.get("selector"):
                 await page.locator(str(args["selector"])).first.wait_for(state="visible", timeout=timeout_ms)
             else:
-                sec = max(0.0, min(30.0, float(args.get("seconds") or 1.0)))
+                raw_sec = args.get("seconds")
+                sec = 1.0 if (raw_sec is None or raw_sec == "") else max(0.0, min(30.0, float(raw_sec)))
                 await asyncio.sleep(sec)
             out = {"ok": True, "action": "wait", **(await self._page_meta(page))}
 
@@ -1741,14 +2183,17 @@ class BrowserEngine:
             raise ValueError(f"Unknown browser action '{action}'.")
 
         raw_include_context = args.get("include_context")
+        explicit_true = False
         if raw_include_context is None:
-            want_context = True
+            want_context = action in CONTEXT_ELIGIBLE_ACTIONS
         elif isinstance(raw_include_context, str):
             want_context = raw_include_context.strip().lower() not in ("0", "false", "no", "off")
+            explicit_true = want_context
         else:
             want_context = bool(raw_include_context)
+            explicit_true = want_context
 
-        if action in CONTEXT_ELIGIBLE_ACTIONS and want_context:
+        if want_context and (action in CONTEXT_ELIGIBLE_ACTIONS or (explicit_true and action in CONTEXT_EXPLICIT_EXTRA_ACTIONS)):
             ctx = await self._collect_compact_context(page)
             if isinstance(ctx, dict):
                 out["excerpt"] = ctx["excerpt"]
