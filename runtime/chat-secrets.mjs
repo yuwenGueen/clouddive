@@ -168,6 +168,7 @@ export function redactChatSecrets(text, secrets = []) {
     }
   }
   return out
+    .replace(/\b(https?:\/\/)[^/\s@]+@/gi, "$1***@")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9._-]+/g, "[REDACTED]");
 }
@@ -201,7 +202,7 @@ export function validateHttpBaseUrl(raw, { allowEmpty = false } = {}) {
   try {
     parsed = new URL(s);
   } catch {
-    throw new ChatSecretError(`Invalid baseUrl '${s}'. Expected an http:// or https:// URL.`, 400, "INVALID_BASE_URL");
+    throw new ChatSecretError(`Invalid baseUrl '${redactChatSecrets(s)}'. Expected an http:// or https:// URL.`, 400, "INVALID_BASE_URL");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new ChatSecretError("baseUrl must use http:// or https://.", 400, "INVALID_BASE_URL");
@@ -210,6 +211,269 @@ export function validateHttpBaseUrl(raw, { allowEmpty = false } = {}) {
     throw new ChatSecretError("baseUrl must include a hostname.", 400, "INVALID_BASE_URL");
   }
   return s.replace(/\/+$/, "");
+}
+
+export function redactBaseUrl(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "[redacted-invalid-url]";
+    const pathname = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "") : "";
+    if (u.username || u.password) {
+      return `${u.protocol}//***@${u.host}${pathname}`;
+    }
+    return `${u.origin}${pathname}`;
+  } catch {
+    return s.replace(/\b(https?:\/\/)[^/\s@]+@/gi, "$1***@").replace(/\/+$/, "");
+  }
+}
+
+function stripBaseUrlUserinfo(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+    const pathname = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "") : "";
+    return `${u.origin}${pathname}`;
+  } catch {
+    return "";
+  }
+}
+
+function extractUrlSecretParts(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return [];
+  try {
+    const u = new URL(s);
+    if (!u.username && !u.password) return [];
+    const out = [];
+    if (u.password) {
+      out.push(u.password);
+      try {
+        const dec = decodeURIComponent(u.password);
+        if (dec && dec !== u.password) out.push(dec);
+      } catch {}
+    }
+    if (u.username && u.password) {
+      out.push(`${u.username}:${u.password}`);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function isLoopbackHttpUrl(rawUrl) {
+  const s = String(rawUrl ?? "").trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "localhost" || host === "127.0.0.1" || host === "::1") return true;
+    const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (m) {
+      return Number(m[1]) <= 255 && Number(m[2]) <= 255 && Number(m[3]) <= 255;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveOpenAiEnvBaseUrl(env = process.env) {
+  const candidates = [
+    ["OPENAI_BASE_URL", String(env?.OPENAI_BASE_URL ?? "").trim()],
+    ["OPENAI_API_BASE", String(env?.OPENAI_API_BASE ?? "").trim()],
+  ];
+  for (const [envName, raw] of candidates) {
+    if (!raw) continue;
+    try {
+      const valid = validateHttpBaseUrl(raw);
+      if (!valid) continue;
+      const parsed = new URL(valid);
+      const hasUserinfo = Boolean(parsed.username || parsed.password);
+      const fetchBaseUrl = hasUserinfo ? stripBaseUrlUserinfo(valid) : valid;
+      const redactedBaseUrl = redactBaseUrl(valid);
+      return {
+        baseUrl: fetchBaseUrl,
+        redactedBaseUrl,
+        envName,
+        hasUserinfo,
+        isLoopback: isLoopbackHttpUrl(fetchBaseUrl),
+        secretParts: extractUrlSecretParts(valid),
+      };
+    } catch {
+      // Invalid URL in OPENAI_BASE_URL / OPENAI_API_BASE is safely ignored
+    }
+  }
+  return {
+    baseUrl: "",
+    redactedBaseUrl: "",
+    envName: "",
+    hasUserinfo: false,
+    isLoopback: false,
+    secretParts: [],
+  };
+}
+
+export function buildModelsUrl(baseUrl) {
+  const clean = String(baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  const stripped = clean.replace(/\/chat\/completions$/i, "").replace(/\/+$/, "");
+  if (!stripped) return "";
+  if (/\/models$/i.test(stripped)) return stripped;
+  return `${stripped}/models`;
+}
+
+export function extractModelIdsFromPayload(payload) {
+  if (!payload || typeof payload !== "object") return [];
+  const rawList = Array.isArray(payload)
+    ? payload
+    : Array.isArray(payload.data)
+      ? payload.data
+      : Array.isArray(payload.models)
+        ? payload.models
+        : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    let id = "";
+    if (typeof item === "string") {
+      id = item.trim();
+    } else if (item && typeof item === "object") {
+      if (typeof item.id === "string" && item.id.trim()) {
+        id = item.id.trim();
+      } else if (typeof item.name === "string" && item.name.trim()) {
+        id = item.name.trim().replace(/^models\//, "");
+      }
+    }
+    if (!id || id.length > 160 || /[\r\n\x00-\x1f\x7f]/.test(id)) continue;
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function buildFallbackModelsList(currentModel, suggestedModels = []) {
+  const seen = new Set();
+  const out = [];
+  for (const candidate of [currentModel, ...(Array.isArray(suggestedModels) ? suggestedModels : [])]) {
+    const id = String(candidate ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+export async function fetchAvailableModels({
+  provider = "openai",
+  baseUrl = "",
+  apiKey = "",
+  currentModel = "",
+  suggestedModels = undefined,
+  secretValues = [],
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 6000,
+} = {}) {
+  const providerId = String(provider || "openai").trim().toLowerCase() || "openai";
+  const spec = CHAT_PROVIDERS[providerId] || null;
+  const fallbackList = buildFallbackModelsList(
+    currentModel,
+    suggestedModels !== undefined ? suggestedModels : spec?.suggestedModels || [],
+  );
+  const effectiveCurrentModel = String(currentModel ?? "").trim();
+  const allSecrets = [...new Set([apiKey, ...extractUrlSecretParts(baseUrl), ...(secretValues || [])].filter(Boolean))];
+
+  const fallback = (reason) => ({
+    ok: true,
+    live: false,
+    models: fallbackList,
+    currentModel: effectiveCurrentModel,
+    provider: providerId,
+    fallbackReason: redactChatSecrets(String(reason || "unavailable"), allSecrets).slice(0, 200),
+  });
+
+  const rawBase = String(baseUrl ?? "").trim();
+  if (!rawBase) return fallback("missing_base_url");
+
+  let validatedBase;
+  try {
+    validatedBase = validateHttpBaseUrl(rawBase);
+  } catch {
+    return fallback("invalid_base_url");
+  }
+  const fetchSafeBase = stripBaseUrlUserinfo(validatedBase) || validatedBase;
+  const modelsUrl = buildModelsUrl(fetchSafeBase);
+  if (!modelsUrl) return fallback("invalid_models_url");
+
+  const keylessAllowed = providerId === "custom" || (providerId === "openai" && isLoopbackHttpUrl(fetchSafeBase));
+  const cleanKey = String(apiKey ?? "").trim();
+  if (!cleanKey && !keylessAllowed) {
+    return fallback("missing_api_key");
+  }
+
+  const headers = { accept: "application/json" };
+  if (cleanKey) {
+    headers.authorization = `Bearer ${cleanKey}`;
+  }
+  const clampedTimeout = Math.max(500, Math.min(30_000, Number(timeoutMs) || 6000));
+
+  let resp;
+  try {
+    resp = await fetchImpl(modelsUrl, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(clampedTimeout),
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return fallback(msg || "network_error");
+  }
+
+  if (!resp || !resp.ok) {
+    const status = resp?.status ?? 0;
+    let detail = "";
+    try {
+      const text = await resp.text();
+      if (text) {
+        try {
+          const parsedErr = JSON.parse(text);
+          detail = String(parsedErr?.error?.message || parsedErr?.message || parsedErr?.msg || text);
+        } catch {
+          detail = text;
+        }
+      }
+    } catch {}
+    const cleanDetail = detail.replace(/\s+/g, " ").trim().slice(0, 140);
+    return fallback(cleanDetail ? `HTTP ${status}: ${cleanDetail}` : `HTTP ${status}`);
+  }
+
+  let data;
+  try {
+    data = await resp.json();
+  } catch {
+    return fallback("invalid_json_response");
+  }
+
+  const models = extractModelIdsFromPayload(data);
+  if (models.length === 0) {
+    return fallback("empty_models_list");
+  }
+
+  return {
+    ok: true,
+    live: true,
+    models,
+    currentModel: effectiveCurrentModel,
+    provider: providerId,
+    fallbackReason: "",
+  };
 }
 
 export function validateRepoSlug(raw, label = "secretsRepo") {
@@ -1034,26 +1298,55 @@ export function createChatSecretsManager({
     return { apiKey: "", envName: "" };
   }
 
+  function getProviderDefaultBaseInfo(providerId) {
+    const spec = CHAT_PROVIDERS[providerId];
+    if (!spec) return { baseUrl: "", redactedBaseUrl: "", envName: "", isLoopback: false };
+    if (providerId === "openai") {
+      const envOpenAi = resolveOpenAiEnvBaseUrl(env);
+      if (envOpenAi.baseUrl) {
+        return {
+          baseUrl: envOpenAi.baseUrl,
+          redactedBaseUrl: envOpenAi.redactedBaseUrl,
+          envName: envOpenAi.envName,
+          isLoopback: envOpenAi.isLoopback,
+        };
+      }
+    }
+    return {
+      baseUrl: spec.defaultBaseUrl,
+      redactedBaseUrl: spec.defaultBaseUrl,
+      envName: "",
+      isLoopback: isLoopbackHttpUrl(spec.defaultBaseUrl),
+    };
+  }
+
+  function isKeylessAllowed(providerId, baseUrl) {
+    return providerId === "custom" || (providerId === "openai" && isLoopbackHttpUrl(baseUrl));
+  }
+
   function resolveFromEnvOnly() {
     const rawChatProvider = getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase();
     const chatProviderRaw = rawChatProvider === "auto" ? "" : rawChatProvider;
     const chatApiKey = getEnv("CLOUDDIVE_CHAT_API_KEY");
-    const chatBaseUrl = getEnv("CLOUDDIVE_CHAT_BASE_URL");
+    const chatBaseUrlRaw = getEnv("CLOUDDIVE_CHAT_BASE_URL");
     const chatModel = getEnv("CLOUDDIVE_CHAT_MODEL");
     const chatVisionModel = getEnv("CLOUDDIVE_CHAT_VISION_MODEL");
+    const openAiEnvBase = resolveOpenAiEnvBaseUrl(env);
 
-    const hasChatEnv = Boolean(chatProviderRaw || chatApiKey || chatBaseUrl || chatModel || chatVisionModel);
+    const hasChatEnv = Boolean(chatProviderRaw || chatApiKey || chatBaseUrlRaw || chatModel || chatVisionModel);
     if (hasChatEnv) {
       let providerId = CHAT_PROVIDERS[chatProviderRaw] ? chatProviderRaw : "";
       if (!providerId) {
-        if (chatBaseUrl) {
-          const normBase = chatBaseUrl.replace(/\/+$/, "").toLowerCase();
-          const matchedByUrl = CHAT_PROVIDER_ORDER.find(
-            (id) => id !== "custom" && CHAT_PROVIDERS[id].defaultBaseUrl && CHAT_PROVIDERS[id].defaultBaseUrl.toLowerCase() === normBase,
-          );
+        if (chatBaseUrlRaw) {
+          const normBase = chatBaseUrlRaw.replace(/\/+$/, "").toLowerCase();
+          const matchedByUrl = CHAT_PROVIDER_ORDER.find((id) => {
+            if (id === "custom") return false;
+            const defUrl = getProviderDefaultBaseInfo(id).baseUrl;
+            return Boolean(defUrl && defUrl.toLowerCase() === normBase);
+          });
           providerId = matchedByUrl || "custom";
         } else {
-          // Try to align with any generic env key if provider omitted, else custom/openai
+          // Try to align with any generic env key if provider omitted, else openai (including loopback OPENAI_BASE_URL)
           const matchedGeneric = CHAT_PROVIDER_ORDER.find((id) => id !== "custom" && detectProviderEnvKey(id).apiKey);
           providerId = matchedGeneric || "openai";
         }
@@ -1061,25 +1354,36 @@ export function createChatSecretsManager({
       const spec = CHAT_PROVIDERS[providerId];
       const genericKey = detectProviderEnvKey(providerId);
       const apiKey = chatApiKey || genericKey.apiKey;
-      const baseUrl = (chatBaseUrl || spec.defaultBaseUrl).replace(/\/+$/, "");
+      const defaultBaseInfo = getProviderDefaultBaseInfo(providerId);
+      let baseUrl = defaultBaseInfo.baseUrl;
+      let baseUrlRedacted = defaultBaseInfo.redactedBaseUrl;
+      if (chatBaseUrlRaw) {
+        const cleanRaw = chatBaseUrlRaw.replace(/\/+$/, "");
+        baseUrl = stripBaseUrlUserinfo(cleanRaw) || cleanRaw;
+        baseUrlRedacted = redactBaseUrl(cleanRaw);
+      }
       const model = chatModel || spec.defaultModel;
       const visionModel = chatVisionModel || spec.defaultVisionModel || "";
       const keySource = chatApiKey ? "chat_env" : genericKey.apiKey ? "provider_env" : "none";
       const sourceDetail = chatApiKey
         ? "CLOUDDIVE_CHAT_API_KEY"
-        : genericKey.envName || (chatProviderRaw ? "CLOUDDIVE_CHAT_PROVIDER" : "CLOUDDIVE_CHAT_BASE_URL");
-      const keyConfigured = providerId === "custom" ? Boolean(baseUrl) : Boolean(apiKey);
-      const configured = Boolean(baseUrl && model && (providerId === "custom" || apiKey));
+        : genericKey.envName ||
+          (!chatBaseUrlRaw && defaultBaseInfo.envName ? defaultBaseInfo.envName : "") ||
+          (chatProviderRaw ? "CLOUDDIVE_CHAT_PROVIDER" : "CLOUDDIVE_CHAT_BASE_URL");
+      const keyless = isKeylessAllowed(providerId, baseUrl);
+      const keyConfigured = keyless ? Boolean(baseUrl) : Boolean(apiKey);
+      const configured = Boolean(baseUrl && model && (keyless || apiKey));
       return {
         provider: providerId,
         providerSpec: spec,
         baseUrl,
+        baseUrlRedacted,
         model,
         visionModel,
         apiKey,
         keyConfigured,
         configured,
-        needsModel: Boolean(baseUrl && (providerId === "custom" || apiKey) && !model),
+        needsModel: Boolean(baseUrl && (keyless || apiKey) && !model),
         source: "chat_env",
         keySource,
         sourceDetail,
@@ -1087,26 +1391,30 @@ export function createChatSecretsManager({
       };
     }
 
-    // Priority 3: Auto-discover from external generic LLM keys
+    // Priority 3: Auto-discover from external generic LLM keys (or loopback OPENAI_BASE_URL gateway)
     let firstKeyOnly = null;
     for (const providerId of CHAT_PROVIDER_ORDER) {
       if (providerId === "custom") continue;
       const spec = CHAT_PROVIDERS[providerId];
       const found = detectProviderEnvKey(providerId);
-      if (!found.apiKey) continue;
+      const baseInfo = getProviderDefaultBaseInfo(providerId);
+      const allowLoopbackOpenAi = providerId === "openai" && !found.apiKey && openAiEnvBase.isLoopback;
+      if (!found.apiKey && !allowLoopbackOpenAi) continue;
+      const keyless = isKeylessAllowed(providerId, baseInfo.baseUrl);
       const candidate = {
         provider: providerId,
         providerSpec: spec,
-        baseUrl: spec.defaultBaseUrl,
+        baseUrl: baseInfo.baseUrl,
+        baseUrlRedacted: baseInfo.redactedBaseUrl,
         model: spec.defaultModel,
         visionModel: spec.defaultVisionModel || "",
         apiKey: found.apiKey,
         keyConfigured: true,
-        configured: Boolean(spec.defaultBaseUrl && spec.defaultModel),
-        needsModel: Boolean(spec.defaultBaseUrl && !spec.defaultModel),
+        configured: Boolean(baseInfo.baseUrl && spec.defaultModel && (keyless || found.apiKey)),
+        needsModel: Boolean(baseInfo.baseUrl && (keyless || found.apiKey) && !spec.defaultModel),
         source: "provider_env",
-        keySource: "provider_env",
-        sourceDetail: found.envName,
+        keySource: found.apiKey ? "provider_env" : "none",
+        sourceDetail: found.envName || openAiEnvBase.envName,
         hasMemoryOverride: false,
       };
       if (candidate.configured) return candidate;
@@ -1120,6 +1428,7 @@ export function createChatSecretsManager({
       provider: fallbackSpec.id,
       providerSpec: fallbackSpec,
       baseUrl: fallbackSpec.defaultBaseUrl,
+      baseUrlRedacted: fallbackSpec.defaultBaseUrl,
       model: fallbackSpec.defaultModel,
       visionModel: fallbackSpec.defaultVisionModel,
       apiKey: "",
@@ -1139,7 +1448,15 @@ export function createChatSecretsManager({
 
     const providerId = CHAT_PROVIDERS[memoryOverride.provider] ? memoryOverride.provider : envResolved.provider;
     const spec = CHAT_PROVIDERS[providerId];
-    const baseUrl = (memoryOverride.baseUrl !== undefined ? memoryOverride.baseUrl : spec.defaultBaseUrl).replace(/\/+$/, "");
+    const defaultBaseInfo = getProviderDefaultBaseInfo(providerId);
+    const hasMemBase = memoryOverride.baseUrl !== undefined && memoryOverride.baseUrl !== "";
+    const baseUrl = (hasMemBase ? memoryOverride.baseUrl : defaultBaseInfo.baseUrl).replace(/\/+$/, "");
+    const baseUrlRedacted =
+      memoryOverride.baseUrlRedacted !== undefined && memoryOverride.baseUrlRedacted !== ""
+        ? memoryOverride.baseUrlRedacted
+        : hasMemBase
+          ? redactBaseUrl(memoryOverride.baseUrl)
+          : defaultBaseInfo.redactedBaseUrl;
     const model = memoryOverride.model !== undefined ? memoryOverride.model : spec.defaultModel;
     const visionModel =
       memoryOverride.visionModel !== undefined ? memoryOverride.visionModel : spec.defaultVisionModel || "";
@@ -1169,19 +1486,21 @@ export function createChatSecretsManager({
       }
     }
 
-    const keyConfigured = providerId === "custom" ? Boolean(baseUrl) : Boolean(apiKey);
-    const configured = Boolean(baseUrl && model && (providerId === "custom" || apiKey));
+    const keyless = isKeylessAllowed(providerId, baseUrl);
+    const keyConfigured = keyless ? Boolean(baseUrl) : Boolean(apiKey);
+    const configured = Boolean(baseUrl && model && (keyless || apiKey));
 
     return {
       provider: providerId,
       providerSpec: spec,
       baseUrl,
+      baseUrlRedacted,
       model,
       visionModel,
       apiKey,
       keyConfigured,
       configured,
-      needsModel: Boolean(baseUrl && (providerId === "custom" || apiKey) && !model),
+      needsModel: Boolean(baseUrl && (keyless || apiKey) && !model),
       source: "memory",
       keySource,
       sourceDetail,
@@ -1285,27 +1604,31 @@ export function createChatSecretsManager({
 
   function getPublicConfig() {
     const resolved = getResolvedConfig();
+    const openAiEnvBase = resolveOpenAiEnvBaseUrl(env);
     const providers = CHAT_PROVIDER_ORDER.map((id) => {
       const spec = CHAT_PROVIDERS[id];
       const envHit = detectProviderEnvKey(id);
+      const baseInfo = getProviderDefaultBaseInfo(id);
       const activeForProvider = resolved.provider === id;
+      const loopbackOpenAi = id === "openai" && openAiEnvBase.isLoopback;
       const keyAvailable =
         (activeForProvider && Boolean(resolved.apiKey)) ||
         Boolean(envHit.apiKey) ||
+        loopbackOpenAi ||
         (getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase() === id && Boolean(getEnv("CLOUDDIVE_CHAT_API_KEY")));
       return {
         id: spec.id,
         label: spec.label,
         shortLabel: spec.shortLabel,
         regionHint: spec.regionHint,
-        defaultBaseUrl: spec.defaultBaseUrl,
+        defaultBaseUrl: baseInfo.redactedBaseUrl,
         defaultModel: spec.defaultModel,
         defaultVisionModel: spec.defaultVisionModel,
         supportsVision: spec.supportsVision,
-        apiKeyRequired: spec.apiKeyRequired,
+        apiKeyRequired: loopbackOpenAi ? false : spec.apiKeyRequired,
         modelHint: spec.modelHint || "",
         suggestedModels: spec.suggestedModels,
-        detectedInEnv: Boolean(envHit.apiKey),
+        detectedInEnv: Boolean(envHit.apiKey) || loopbackOpenAi,
         keyConfigured: id === "custom" ? Boolean(activeForProvider ? resolved.baseUrl : getEnv("CLOUDDIVE_CHAT_BASE_URL")) : keyAvailable,
       };
     });
@@ -1316,7 +1639,7 @@ export function createChatSecretsManager({
       needsModel: resolved.needsModel,
       provider: resolved.provider,
       providerLabel: resolved.providerSpec.label,
-      baseUrl: resolved.baseUrl,
+      baseUrl: resolved.baseUrlRedacted || redactBaseUrl(resolved.baseUrl),
       model: resolved.model,
       visionModel: resolved.visionModel,
       apiKeyMask: maskApiKey(resolved.apiKey),
@@ -1334,6 +1657,13 @@ export function createChatSecretsManager({
     const current = getResolvedConfig();
     if (current.apiKey) vals.add(current.apiKey);
     if (memoryOverride?.apiKey) vals.add(memoryOverride.apiKey);
+    const openAiEnvBase = resolveOpenAiEnvBaseUrl(env);
+    for (const sp of openAiEnvBase.secretParts) {
+      if (sp) vals.add(sp);
+    }
+    for (const sp of extractUrlSecretParts(getEnv("CLOUDDIVE_CHAT_BASE_URL"))) {
+      if (sp) vals.add(sp);
+    }
     for (const k of [
       "CNB_TOKEN",
       "CLOUDDIVE_CNB_TOKEN",
@@ -1520,15 +1850,30 @@ export function createChatSecretsManager({
     }
     const spec = CHAT_PROVIDERS[rawProvider];
     const sameProviderAsCurrent = rawProvider === current.provider;
+    const defaultBaseInfo = getProviderDefaultBaseInfo(rawProvider);
 
-    const baseUrl =
-      body.baseUrl !== undefined
-        ? String(body.baseUrl).trim() !== ""
-          ? validateHttpBaseUrl(body.baseUrl)
-          : spec.defaultBaseUrl
-        : sameProviderAsCurrent && current.baseUrl
-          ? current.baseUrl
-          : spec.defaultBaseUrl;
+    let baseUrl = "";
+    let baseUrlRedacted = "";
+    if (body.baseUrl !== undefined) {
+      const trimmedBase = String(body.baseUrl).trim();
+      if (!trimmedBase) {
+        baseUrl = defaultBaseInfo.baseUrl;
+        baseUrlRedacted = defaultBaseInfo.redactedBaseUrl;
+      } else if (sameProviderAsCurrent && trimmedBase === (current.baseUrlRedacted || redactBaseUrl(current.baseUrl))) {
+        baseUrl = current.baseUrl;
+        baseUrlRedacted = current.baseUrlRedacted || redactBaseUrl(current.baseUrl);
+      } else {
+        const validated = validateHttpBaseUrl(trimmedBase);
+        baseUrl = stripBaseUrlUserinfo(validated) || validated;
+        baseUrlRedacted = redactBaseUrl(validated);
+      }
+    } else if (sameProviderAsCurrent && current.baseUrl) {
+      baseUrl = current.baseUrl;
+      baseUrlRedacted = current.baseUrlRedacted || redactBaseUrl(current.baseUrl);
+    } else {
+      baseUrl = defaultBaseInfo.baseUrl;
+      baseUrlRedacted = defaultBaseInfo.redactedBaseUrl;
+    }
 
     if (!baseUrl) {
       throw new ChatSecretError(
@@ -1554,9 +1899,10 @@ export function createChatSecretsManager({
           ? current.visionModel
           : spec.defaultVisionModel || "";
 
-    const clearApiKey = body.clearApiKey === true;
     const rawApiKey =
       body.apiKey !== undefined ? validateSingleLine(body.apiKey, "apiKey", { allowEmpty: true, maxLen: 512 }) : "";
+    const clearApiKey =
+      body.clearApiKey === true || (sameProviderAsCurrent && !rawApiKey && Boolean(memoryOverride?.clearApiKey));
 
     // Determine effective key (without leaking keys across unrelated providers)
     let effectiveKey = "";
@@ -1604,6 +1950,7 @@ export function createChatSecretsManager({
     memoryOverride = {
       provider: rawProvider,
       baseUrl,
+      baseUrlRedacted,
       model,
       visionModel,
       apiKey: storedMemKey,
@@ -1615,6 +1962,56 @@ export function createChatSecretsManager({
       config: getPublicConfig(),
       persistence,
     };
+  }
+
+  async function listAvailableModels({ provider = "", baseUrl = "", fetchImpl: overrideFetch = undefined, timeoutMs = 6000 } = {}) {
+    const current = getResolvedConfig();
+    const rawProvider = String(provider ?? "").trim().toLowerCase();
+    const targetProvider = rawProvider || current.provider;
+    if (!CHAT_PROVIDERS[targetProvider]) {
+      throw new ChatSecretError(
+        `Unsupported provider '${targetProvider}'. Supported: ${CHAT_PROVIDER_ORDER.join(", ")}.`,
+        400,
+        "INVALID_PROVIDER",
+      );
+    }
+    const spec = CHAT_PROVIDERS[targetProvider];
+    const sameProvider = targetProvider === current.provider;
+    const defaultBaseInfo = getProviderDefaultBaseInfo(targetProvider);
+
+    let effectiveBaseUrl = "";
+    if (String(baseUrl ?? "").trim()) {
+      effectiveBaseUrl = validateHttpBaseUrl(baseUrl);
+    } else if (sameProvider && current.baseUrl) {
+      effectiveBaseUrl = current.baseUrl;
+    } else {
+      effectiveBaseUrl = defaultBaseInfo.baseUrl;
+    }
+
+    let effectiveApiKey = "";
+    if (sameProvider) {
+      effectiveApiKey = current.apiKey;
+    } else if (memoryOverride && memoryOverride.provider === targetProvider && memoryOverride.apiKey) {
+      effectiveApiKey = memoryOverride.apiKey;
+    } else {
+      const envOnly = resolveFromEnvOnly();
+      if (envOnly.provider === targetProvider && envOnly.apiKey) {
+        effectiveApiKey = envOnly.apiKey;
+      } else {
+        effectiveApiKey = detectProviderEnvKey(targetProvider).apiKey;
+      }
+    }
+
+    return fetchAvailableModels({
+      provider: targetProvider,
+      baseUrl: effectiveBaseUrl,
+      apiKey: effectiveApiKey,
+      currentModel: sameProvider ? current.model : spec.defaultModel,
+      suggestedModels: spec.suggestedModels,
+      secretValues: getSecretValues(),
+      fetchImpl: overrideFetch || fetchImpl,
+      timeoutMs,
+    });
   }
 
   function clearMemoryOverride() {
@@ -1632,5 +2029,6 @@ export function createChatSecretsManager({
     getSecretValues,
     updateConfig,
     clearMemoryOverride,
+    fetchAvailableModels: listAvailableModels,
   };
 }

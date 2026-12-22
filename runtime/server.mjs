@@ -25,7 +25,7 @@ import { createAudioStreamHub, DEFAULT_PULSE_SINK } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
 import { formatShortSha, resolveBuildInfo } from "./build-info.mjs";
 import { createChatAgent } from "./chat-agent.mjs";
-import { ChatSecretError, createChatSecretsManager, redactChatSecrets } from "./chat-secrets.mjs";
+import { CHAT_PROVIDERS, ChatSecretError, createChatSecretsManager, redactChatSecrets } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
   buildPrivilegeDropCommand,
@@ -131,6 +131,7 @@ function parseNonNegInt(raw, fallback) {
 const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs(process.env);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
 const CHAT_SSE_KEEPALIVE_MS = Math.max(100, parseNonNegInt(process.env.CLOUDDIVE_CHAT_SSE_KEEPALIVE_MS, 15_000));
+const CHAT_MODELS_CACHE_TTL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_CHAT_MODELS_CACHE_TTL_MS, 30_000));
 const LOGIN_WINDOW_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_WINDOW_MS, 60_000));
 const LOGIN_MAX_FAILURES = Math.max(1, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_MAX_ATTEMPTS, 12));
 const MAX_LOGIN_TRACKED_IPS = 2048;
@@ -1243,6 +1244,7 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/preferences" ||
     pathname === "/viewer/live/providers" ||
     pathname === "/viewer/chat/config" ||
+    pathname === "/viewer/chat/models" ||
     pathname === "/viewer/chat/history" ||
     pathname === "/chat/config" ||
     pathname === "/chat/history" ||
@@ -1887,6 +1889,8 @@ const chatSecrets = createChatSecretsManager({
   runDir: RUN_DIR,
 });
 
+const chatModelsCache = new Map();
+
 const chatAgent = createChatAgent({
   chatSecrets,
   executeTool: executeLiveTool,
@@ -1950,7 +1954,12 @@ async function handleChatConfigRequest(req, res) {
       return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
     try {
+      const prev = chatSecrets.getResolvedConfig();
       const out = await chatSecrets.updateConfig(body);
+      const next = chatSecrets.getResolvedConfig();
+      if (prev.provider !== next.provider || prev.baseUrl !== next.baseUrl || prev.apiKey !== next.apiKey) {
+        chatModelsCache.clear();
+      }
       controlHub.touchActivity();
       return json(res, 200, out);
     } catch (err) {
@@ -1965,6 +1974,7 @@ async function handleChatConfigRequest(req, res) {
   }
   if (req.method === "DELETE") {
     const out = chatSecrets.clearMemoryOverride();
+    chatModelsCache.clear();
     controlHub.touchActivity();
     return json(res, 200, out);
   }
@@ -2385,6 +2395,48 @@ async function handle(req, res) {
   if (url.pathname === "/viewer/chat/config") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     return handleChatConfigRequest(req, res);
+  }
+
+  if (req.method === "GET" && url.pathname === "/viewer/chat/models") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const reqProvider = String(url.searchParams.get("provider") || "").trim().toLowerCase();
+    const forceRefresh = parseTruthyFlag(url.searchParams.get("refresh"), false);
+    const resolved = chatSecrets.getResolvedConfig();
+    const targetProvider = reqProvider || resolved.provider;
+    if (!CHAT_PROVIDERS[targetProvider]) {
+      return json(res, 400, { ok: false, error: `Unsupported provider '${targetProvider}'.` });
+    }
+    const targetCurrentModel =
+      targetProvider === resolved.provider ? resolved.model : CHAT_PROVIDERS[targetProvider].defaultModel;
+    const cacheKey = `${targetProvider}|${targetProvider === resolved.provider ? resolved.baseUrl : "default"}`;
+    const cached = !forceRefresh ? chatModelsCache.get(cacheKey) : null;
+    if (cached && Date.now() - cached.fetchedAt < CHAT_MODELS_CACHE_TTL_MS) {
+      const models =
+        !cached.result.live && targetCurrentModel && !cached.result.models.includes(targetCurrentModel)
+          ? [targetCurrentModel, ...cached.result.models]
+          : cached.result.models;
+      return json(res, 200, {
+        ...cached.result,
+        models,
+        currentModel: targetCurrentModel,
+        cached: true,
+      });
+    }
+    try {
+      const result = await chatSecrets.fetchAvailableModels({ provider: targetProvider });
+      if (chatModelsCache.size >= 32 && !chatModelsCache.has(cacheKey)) {
+        const oldestKey = chatModelsCache.keys().next().value;
+        if (oldestKey !== undefined) chatModelsCache.delete(oldestKey);
+      }
+      chatModelsCache.set(cacheKey, { fetchedAt: Date.now(), result });
+      return json(res, 200, { ...result, cached: false });
+    } catch (err) {
+      const status = err instanceof ChatSecretError ? err.statusCode : 400;
+      return json(res, status, {
+        ok: false,
+        error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()),
+      });
+    }
   }
 
   if (req.method === "GET" && url.pathname === "/viewer/chat/history") {

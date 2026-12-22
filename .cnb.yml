@@ -143,6 +143,8 @@ main:
                 import { readFileSync } from \"node:fs\";
                 const srv = readFileSync(\"/opt/clouddive/runtime/server.mjs\", \"utf8\");
                 assert.ok(srv.includes(\"/viewer/login\"), \"missing /viewer/login route\");
+                assert.ok(srv.includes(\"/viewer/demo-claim\"), \"missing /viewer/demo-claim route\");
+                assert.ok(srv.includes(\"/viewer/chat/models\"), \"missing /viewer/chat/models route\");
                 assert.ok(srv.includes(\"Path=/;\"), \"missing Path=/ viewer cookie\");
               "
               python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend clean-room modules ok\")"

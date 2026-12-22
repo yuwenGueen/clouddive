@@ -90,6 +90,7 @@ export function createToolDrawerController({
   onOpenCollapseCompactUi,
   onDrawerOpenChange,
   onChatTabActivate,
+  onBeforeEscape,
 } = {}) {
   const toolDrawer = document.getElementById("toolDrawer");
   const drawerCloseBtn = document.getElementById("drawerCloseBtn");
@@ -1110,6 +1111,8 @@ export function createToolDrawerController({
   isolateElementEvents(toolDrawer, () => {
     if (drawerInlineDialog && !drawerInlineDialog.hidden) {
       closeInlineDialog(null);
+    } else if (onBeforeEscape?.()) {
+      // Closed nested popover (e.g. AI chat model picker) without closing the drawer
     } else {
       setOpen(false);
     }

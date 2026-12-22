@@ -58,6 +58,19 @@ export function formatToolBadgeLabel(name, action) {
   return a ? `${n} · ${a}` : n;
 }
 
+export function filterChatModels(models, query) {
+  const list = Array.isArray(models)
+    ? models.map((m) => (typeof m === "string" ? m.trim() : "")).filter(Boolean)
+    : [];
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return list;
+  const terms = q.split(/\s+/).filter(Boolean);
+  return list.filter((id) => {
+    const lower = id.toLowerCase();
+    return terms.every((t) => lower.includes(t));
+  });
+}
+
 export function classifyChatStreamOutcome({ userStopped = false, sawDone = false, sawError = false, error = null } = {}) {
   if (userStopped) return "user_stopped";
   if (sawDone || sawError) return "complete";
@@ -237,6 +250,15 @@ export function createChatController({
   const configToggleBtn = document.getElementById("chatConfigToggleBtn");
   const clearBtn = document.getElementById("chatClearBtn");
 
+  // Searchable quick model picker popover
+  const modelPickerEl = document.getElementById("chatModelPicker");
+  const modelSearchInput = document.getElementById("chatModelSearchInput");
+  const modelRefreshBtn = document.getElementById("chatModelRefreshBtn");
+  const modelMetaEl = document.getElementById("chatModelMeta");
+  const modelListEl = document.getElementById("chatModelList");
+  const modelManualInput = document.getElementById("chatModelManualInput");
+  const modelManualApplyBtn = document.getElementById("chatModelManualApplyBtn");
+
   // Collapsible config panel
   const configPanel = document.getElementById("chatConfigPanel");
   const cfgProviderEl = document.getElementById("chatCfgProvider");
@@ -266,6 +288,17 @@ export function createChatController({
 
   let configState = null;
   let configOpen = false;
+  let modelPickerOpen = false;
+  let modelsLoading = false;
+  let modelsApplying = false;
+  let modelsFetchSeq = 0;
+  let modelsState = {
+    provider: "",
+    live: false,
+    models: [],
+    fallbackReason: "",
+    loaded: false,
+  };
   let loadedOnce = false;
   let busy = false;
   let streamAbortController = null;
@@ -313,8 +346,210 @@ export function createChatController({
 
   function setConfigOpen(open) {
     configOpen = Boolean(open);
+    if (configOpen && modelPickerOpen) setModelPickerOpen(false);
     if (configPanel) configPanel.hidden = !configOpen;
     if (configToggleBtn) configToggleBtn.classList.toggle("primary", configOpen);
+  }
+
+  function renderModelPickerList() {
+    if (!modelListEl) return;
+    if (modelMetaEl) {
+      modelMetaEl.textContent = "";
+      const srcBadge = document.createElement("span");
+      if (modelsLoading) {
+        srcBadge.className = "chat-mp-source";
+        srcBadge.textContent = "加载中…";
+      } else if (modelsState.live) {
+        srcBadge.className = "chat-mp-source live";
+        srcBadge.textContent = "实时 /v1/models";
+      } else {
+        srcBadge.className = "chat-mp-source fallback";
+        srcBadge.textContent = "预设推荐";
+        if (modelsState.fallbackReason) {
+          srcBadge.title = `回退原因：${modelsState.fallbackReason}`;
+        }
+      }
+      modelMetaEl.appendChild(srcBadge);
+
+      const filteredCount = filterChatModels(modelsState.models, modelSearchInput?.value || "").length;
+      const countSpan = document.createElement("span");
+      countSpan.textContent = modelsLoading
+        ? "正在拉取模型列表…"
+        : `${filteredCount}/${modelsState.models.length} 个模型`;
+      modelMetaEl.appendChild(countSpan);
+    }
+
+    modelListEl.textContent = "";
+    if (modelsLoading && modelsState.models.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "chat-mp-empty";
+      empty.textContent = "正在从上游获取可用模型列表…";
+      modelListEl.appendChild(empty);
+      return;
+    }
+
+    const query = modelSearchInput?.value || "";
+    const filtered = filterChatModels(modelsState.models, query);
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "chat-mp-empty";
+      empty.textContent = query.trim()
+        ? "无匹配模型，可在下方直接输入自定义模型 ID 回车应用"
+        : "暂无候选模型，可在下方手动输入模型 ID";
+      modelListEl.appendChild(empty);
+      return;
+    }
+
+    const activeModel = String(configState?.model || "").trim();
+    for (const modelId of filtered) {
+      const isCurrent = Boolean(activeModel && modelId === activeModel);
+      const itemBtn = document.createElement("button");
+      itemBtn.type = "button";
+      itemBtn.setAttribute("role", "option");
+      itemBtn.setAttribute("aria-selected", isCurrent ? "true" : "false");
+      itemBtn.className = `chat-mp-item${isCurrent ? " active" : ""}`;
+      itemBtn.disabled = modelsApplying;
+
+      const idSpan = document.createElement("span");
+      idSpan.className = "chat-mp-item-id";
+      idSpan.textContent = modelId;
+      idSpan.title = modelId;
+      itemBtn.appendChild(idSpan);
+
+      if (isCurrent) {
+        const chk = document.createElement("span");
+        chk.className = "chat-mp-item-check";
+        chk.textContent = "✓";
+        chk.setAttribute("aria-hidden", "true");
+        itemBtn.appendChild(chk);
+      }
+
+      itemBtn.addEventListener("click", () => {
+        void applyQuickModel(modelId);
+      });
+      modelListEl.appendChild(itemBtn);
+    }
+  }
+
+  async function loadAvailableModels({ refresh = false } = {}) {
+    if (!modelPickerEl) return;
+    const targetProvider = configState?.provider || "";
+    const seq = ++modelsFetchSeq;
+    modelsLoading = true;
+    if (modelRefreshBtn) modelRefreshBtn.disabled = true;
+    renderModelPickerList();
+    try {
+      const params = new URLSearchParams();
+      if (targetProvider) params.set("provider", targetProvider);
+      if (refresh) params.set("refresh", "1");
+      const q = params.toString();
+      const res = await fetch(withTicket(`./chat/models${q ? `?${q}` : ""}`), { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (seq !== modelsFetchSeq) return;
+      if (res.ok && data?.ok && Array.isArray(data.models)) {
+        modelsState = {
+          provider: data.provider || targetProvider,
+          live: Boolean(data.live),
+          models: data.models,
+          fallbackReason: String(data.fallbackReason || ""),
+          loaded: true,
+        };
+      } else {
+        const spec = findProviderSpec(targetProvider);
+        const fallback = [];
+        if (configState?.model) fallback.push(configState.model);
+        for (const m of spec?.suggestedModels || []) {
+          if (!fallback.includes(m)) fallback.push(m);
+        }
+        modelsState = {
+          provider: targetProvider,
+          live: false,
+          models: fallback,
+          fallbackReason: data?.error || `HTTP ${res.status}`,
+          loaded: true,
+        };
+      }
+    } catch (err) {
+      if (seq !== modelsFetchSeq) return;
+      const spec = findProviderSpec(targetProvider);
+      const fallback = [];
+      if (configState?.model) fallback.push(configState.model);
+      for (const m of spec?.suggestedModels || []) {
+        if (!fallback.includes(m)) fallback.push(m);
+      }
+      modelsState = {
+        provider: targetProvider,
+        live: false,
+        models: fallback,
+        fallbackReason: err instanceof Error ? err.message : "network_error",
+        loaded: true,
+      };
+    } finally {
+      if (seq === modelsFetchSeq) {
+        modelsLoading = false;
+        if (modelRefreshBtn) modelRefreshBtn.disabled = false;
+        renderModelPickerList();
+      }
+    }
+  }
+
+  async function applyQuickModel(rawModelId) {
+    const modelId = String(rawModelId || "").trim();
+    if (!modelId) {
+      showToast?.("请输入有效的模型 ID", 1600);
+      modelManualInput?.focus({ preventScroll: true });
+      return;
+    }
+    if (modelsApplying) return;
+    modelsApplying = true;
+    if (modelManualApplyBtn) modelManualApplyBtn.disabled = true;
+    renderModelPickerList();
+    try {
+      const res = await fetch(withTicket("./chat/config"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: modelId, persistMode: "memory" }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data?.ok === false) {
+        showToast?.(`切换模型失败：${data?.error || `HTTP ${res.status}`}`, 2400);
+        return;
+      }
+      configState = data.config;
+      if (modelId && !modelsState.models.includes(modelId) && !modelsState.live) {
+        modelsState.models = [modelId, ...modelsState.models];
+      }
+      syncConfigUi();
+      setModelPickerOpen(false);
+      showToast?.(`已切换对话模型：${configState.model || modelId}`, 1800);
+      renderMessages({ scrollToBottom: false });
+    } catch (err) {
+      showToast?.(`切换模型失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+    } finally {
+      modelsApplying = false;
+      if (modelManualApplyBtn) modelManualApplyBtn.disabled = false;
+      if (modelPickerOpen) renderModelPickerList();
+    }
+  }
+
+  function setModelPickerOpen(open) {
+    if (!modelPickerEl) return;
+    const next = Boolean(open);
+    if (next && configOpen) setConfigOpen(false);
+    modelPickerOpen = next;
+    modelPickerEl.hidden = !modelPickerOpen;
+    modelBadgeEl?.setAttribute("aria-expanded", modelPickerOpen ? "true" : "false");
+    if (modelPickerOpen) {
+      if (modelSearchInput) modelSearchInput.value = "";
+      if (modelManualInput) modelManualInput.value = "";
+      const activeProv = configState?.provider || "";
+      if (!modelsState.loaded || modelsState.provider !== activeProv) {
+        modelsState = { provider: activeProv, live: false, models: [], fallbackReason: "", loaded: false };
+      }
+      renderModelPickerList();
+      void loadAvailableModels({ refresh: false });
+      modelSearchInput?.focus({ preventScroll: true });
+    }
   }
 
   function populateProviderSelects() {
@@ -379,16 +614,19 @@ export function createChatController({
     if (modelBadgeEl) {
       if (configState.configured) {
         const srcTag = configState.hasMemoryOverride ? "内存" : configState.source === "chat_env" ? "Chat Secret" : "环境";
-        modelBadgeEl.textContent = `${configState.model} · ${srcTag}`;
-        modelBadgeEl.className = "drawer-pill ok";
-        modelBadgeEl.title = `${configState.providerLabel} (${configState.baseUrl})`;
+        modelBadgeEl.textContent = `${configState.model} ▾`;
+        modelBadgeEl.className = "drawer-pill ok chat-model-trigger";
+        modelBadgeEl.title = `${configState.providerLabel} · ${srcTag} (${configState.baseUrl}) — 点击搜索或切换模型`;
       } else if (configState.needsModel) {
-        modelBadgeEl.textContent = "请填模型 ID";
-        modelBadgeEl.className = "drawer-pill warn";
+        modelBadgeEl.textContent = "请填模型 ID ▾";
+        modelBadgeEl.className = "drawer-pill warn chat-model-trigger";
+        modelBadgeEl.title = "点击选择或输入模型 ID";
       } else {
-        modelBadgeEl.textContent = "未配置模型";
-        modelBadgeEl.className = "drawer-pill warn";
+        modelBadgeEl.textContent = "未配置模型 ▾";
+        modelBadgeEl.className = "drawer-pill warn chat-model-trigger";
+        modelBadgeEl.title = "点击选择模型或展开右上角齿轮配置 API Key";
       }
+      modelBadgeEl.setAttribute("aria-expanded", modelPickerOpen ? "true" : "false");
     }
 
     const caps = configState.persistenceCapabilities || {};
@@ -727,6 +965,7 @@ export function createChatController({
         return;
       }
       configState = data.config;
+      modelsState.loaded = false;
       syncConfigUi();
       const p = data.persistence || {};
       let okText = "已更新本次内存配置（立即生效）";
@@ -767,6 +1006,7 @@ export function createChatController({
         return;
       }
       configState = data.config;
+      modelsState.loaded = false;
       syncConfigUi();
       if (cfgFeedbackEl) {
         cfgFeedbackEl.textContent = "已清除本次内存覆盖，回落至外部 Secret / 环境变量配置。";
@@ -1009,9 +1249,76 @@ export function createChatController({
   configToggleBtn?.addEventListener("click", () => setConfigOpen(!configOpen));
   clearBtn?.addEventListener("click", () => void clearConversation());
 
+  modelBadgeEl?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (getLifecyclePhase?.() !== "running") return;
+    setModelPickerOpen(!modelPickerOpen);
+  });
+
+  if (modelPickerEl) {
+    for (const evName of ["pointerdown", "mousedown", "click", "wheel", "keyup", "keypress"]) {
+      modelPickerEl.addEventListener(evName, (evt) => {
+        evt.stopPropagation();
+      });
+    }
+    modelPickerEl.addEventListener("keydown", (evt) => {
+      evt.stopPropagation();
+      if (evt.key === "Escape" && !evt.isComposing) {
+        evt.preventDefault();
+        setModelPickerOpen(false);
+        modelBadgeEl?.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  modelSearchInput?.addEventListener("input", () => {
+    renderModelPickerList();
+  });
+  modelSearchInput?.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      const filtered = filterChatModels(modelsState.models, modelSearchInput.value);
+      if (filtered.length === 1) {
+        void applyQuickModel(filtered[0]);
+      } else {
+        const exact = filtered.find((m) => m.toLowerCase() === modelSearchInput.value.trim().toLowerCase());
+        if (exact) void applyQuickModel(exact);
+      }
+    }
+  });
+  modelRefreshBtn?.addEventListener("click", () => {
+    void loadAvailableModels({ refresh: true });
+  });
+  modelManualApplyBtn?.addEventListener("click", () => {
+    void applyQuickModel(modelManualInput?.value || "");
+  });
+  modelManualInput?.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      void applyQuickModel(modelManualInput.value);
+    }
+  });
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener(
+      "pointerdown",
+      (evt) => {
+        if (!modelPickerOpen) return;
+        const target = evt.target;
+        if (modelPickerEl?.contains(target) || modelBadgeEl?.contains(target)) return;
+        setModelPickerOpen(false);
+      },
+      true,
+    );
+  }
+
   quickProviderEl?.addEventListener("change", async () => {
     const nextProv = quickProviderEl.value;
     if (!nextProv) return;
+    setModelPickerOpen(false);
+    modelsState.loaded = false;
     if (cfgProviderEl) cfgProviderEl.value = nextProv;
     fillConfigFormFromProvider(nextProv, { preserveCurrent: false });
     const spec = findProviderSpec(nextProv);
@@ -1079,6 +1386,8 @@ export function createChatController({
     focusInput: () => inputEl?.focus({ preventScroll: true }),
     syncLifecycle: () => syncBusyUi(),
     isBusy: () => busy,
+    isModelPickerOpen: () => modelPickerOpen,
+    closeModelPicker: () => setModelPickerOpen(false),
     getConfig: () => configState,
   };
 }

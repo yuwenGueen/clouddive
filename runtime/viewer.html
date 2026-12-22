@@ -647,12 +647,60 @@
   .drawer-hint.err-text { color: #fca5a5; }
 
   /* AI Chat Tab */
+  #drawerPaneChat { position: relative; }
   #chatTopBar { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; flex-shrink: 0; }
   #chatQuickProvider {
     flex: 1; min-width: 0; border-radius: 8px; border: 1px solid rgba(148, 163, 184, 0.28);
     background: rgba(15, 23, 42, 0.92); color: #e2e8f0; padding: 4px 7px; font-size: 11.5px; outline: none;
   }
-  #chatModelBadge { max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1; }
+  #chatModelBadge {
+    max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 1;
+    border: 1px solid rgba(148, 163, 184, 0.28); cursor: pointer; font-family: inherit;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  #chatModelBadge:hover { border-color: #38bdf8; }
+  #chatModelBadge[aria-expanded="true"] { border-color: #38bdf8; box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22); }
+  #chatModelPicker {
+    position: absolute; top: 34px; left: 0; right: 0; z-index: 30;
+    display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 10px;
+    background: rgba(10, 15, 29, 0.98); border: 1px solid rgba(56, 189, 248, 0.42);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62); backdrop-filter: blur(12px);
+  }
+  #chatModelPicker[hidden] { display: none; }
+  .chat-mp-head, .chat-mp-manual { display: flex; align-items: center; gap: 5px; }
+  .chat-mp-head input, .chat-mp-manual input {
+    flex: 1; min-width: 0; border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 7px;
+    background: rgba(2, 6, 23, 0.92); color: #f8fafc; padding: 4px 8px;
+    font-size: 11.5px; outline: none; user-select: text; -webkit-user-select: text;
+  }
+  .chat-mp-head input:focus, .chat-mp-manual input:focus { border-color: #38bdf8; }
+  .chat-mp-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 10.5px; color: #94a3b8; padding: 0 2px;
+  }
+  .chat-mp-source {
+    padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600;
+    background: rgba(148, 163, 184, 0.16); color: #cbd5e1;
+  }
+  .chat-mp-source.live { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; }
+  .chat-mp-source.fallback { background: rgba(245, 158, 11, 0.18); color: #fde68a; }
+  .chat-mp-list {
+    max-height: 210px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
+    padding-right: 2px;
+  }
+  .chat-mp-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    width: 100%; text-align: left; border: 1px solid transparent; border-radius: 7px;
+    background: rgba(15, 23, 42, 0.72); color: #e2e8f0; padding: 5px 8px;
+    font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    cursor: pointer;
+  }
+  .chat-mp-item:hover:not(:disabled) { background: rgba(30, 41, 59, 0.95); border-color: rgba(56, 189, 248, 0.35); }
+  .chat-mp-item.active { background: rgba(14, 165, 233, 0.2); border-color: rgba(56, 189, 248, 0.55); color: #f8fafc; }
+  .chat-mp-item:disabled { opacity: 0.6; cursor: wait; }
+  .chat-mp-item-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+  .chat-mp-item-check { color: #38bdf8; font-weight: 700; flex-shrink: 0; }
+  .chat-mp-empty { padding: 10px 6px; text-align: center; font-size: 11.5px; color: #94a3b8; }
   #chatConfigPanel {
     display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 10px;
     background: rgba(15, 23, 42, 0.92); border: 1px solid rgba(56, 189, 248, 0.35);
@@ -891,9 +939,21 @@
   <section id="drawerPaneChat" class="drawer-pane active" role="tabpanel" data-pane="chat">
     <div id="chatTopBar">
       <select id="chatQuickProvider" aria-label="切换 AI 对话供应商"></select>
-      <span id="chatModelBadge" class="drawer-pill warn">未配置模型</span>
+      <button id="chatModelBadge" type="button" class="drawer-pill warn chat-model-trigger" aria-haspopup="listbox" aria-expanded="false" title="点击搜索或切换模型">未配置模型 ▾</button>
       <button id="chatConfigToggleBtn" type="button" class="drawer-btn mini" title="展开/收起模型与密钥配置">⚙ 配置</button>
       <button id="chatClearBtn" type="button" class="drawer-btn mini" title="清空当前内存对话历史">清空</button>
+    </div>
+    <div id="chatModelPicker" role="dialog" aria-label="快速切换对话模型" hidden>
+      <div class="chat-mp-head">
+        <input id="chatModelSearchInput" type="search" autocomplete="off" spellcheck="false" placeholder="搜索模型…" aria-label="搜索可用模型">
+        <button id="chatModelRefreshBtn" type="button" class="drawer-btn mini" title="从上游 /v1/models 刷新模型列表">刷新</button>
+      </div>
+      <div id="chatModelMeta" class="chat-mp-meta"></div>
+      <div id="chatModelList" class="chat-mp-list" role="listbox" aria-label="可用模型列表"></div>
+      <div class="chat-mp-manual">
+        <input id="chatModelManualInput" type="text" autocomplete="off" spellcheck="false" placeholder="手动输入模型 ID 回车应用…" aria-label="手动输入自定义模型 ID">
+        <button id="chatModelManualApplyBtn" type="button" class="drawer-btn mini primary">应用</button>
+      </div>
     </div>
     <div id="chatConfigPanel" hidden>
       <div class="chat-cfg-field">
@@ -3146,6 +3206,7 @@ window.addEventListener("keydown", (evt) => {
     if (evt.key === "Escape" && !evt.isComposing) {
       evt.preventDefault();
       if (toolDrawerCtrl.isPreviewOpen()) toolDrawerCtrl.closePreviewModal();
+      else if (chatCtrl?.isModelPickerOpen?.()) chatCtrl.closeModelPicker();
       else toolDrawerCtrl.setOpen(false);
     }
     return;
@@ -3764,8 +3825,18 @@ toolDrawerCtrl = createToolDrawerController({
       }
     });
   },
-  onDrawerOpenChange: (open) => {
+  onBeforeEscape: () => {
+    if (chatCtrl?.isModelPickerOpen?.()) {
+      chatCtrl.closeModelPicker();
+      return true;
+    }
+    return false;
+  },
+  onDrawerOpenChange: (open, tab) => {
     toolDrawerOpen = Boolean(open);
+    if (!toolDrawerOpen || tab !== "chat") {
+      chatCtrl?.closeModelPicker?.();
+    }
     if (toolDrawerOpen) activeDrag = null;
     updateHud();
   },
