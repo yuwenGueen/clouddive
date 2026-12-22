@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createAudioStreamHub, DEFAULT_PULSE_SINK } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
-import { resolveBuildInfo } from "./build-info.mjs";
+import { formatShortSha, resolveBuildInfo } from "./build-info.mjs";
 import { createChatAgent } from "./chat-agent.mjs";
 import { ChatSecretError, createChatSecretsManager, redactChatSecrets } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
@@ -33,6 +33,7 @@ import {
   parseStrictBoolFlag,
   parseTruthyFlag,
   resolveDesktopEnv,
+  resolveIdleTimeoutMs,
   toPublicDesktopEnvMeta,
 } from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
@@ -127,9 +128,12 @@ function parseNonNegInt(raw, fallback) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
-const IDLE_TIMEOUT_MS = parseNonNegInt(process.env.CLOUDDIVE_IDLE_TIMEOUT_MS, 1_800_000);
+const IDLE_TIMEOUT_MS = resolveIdleTimeoutMs(process.env);
 const IDLE_CHECK_INTERVAL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_IDLE_CHECK_INTERVAL_MS, 15_000));
 const CHAT_SSE_KEEPALIVE_MS = Math.max(100, parseNonNegInt(process.env.CLOUDDIVE_CHAT_SSE_KEEPALIVE_MS, 15_000));
+const LOGIN_WINDOW_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_WINDOW_MS, 60_000));
+const LOGIN_MAX_FAILURES = Math.max(1, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_MAX_ATTEMPTS, 12));
+const MAX_LOGIN_TRACKED_IPS = 2048;
 const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES));
 const CLIPBOARD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_MAX_BYTES, DEFAULT_CLIPBOARD_MAX_BYTES));
 const CLIPBOARD_TIMEOUT_MS = Math.max(250, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_TIMEOUT_MS, DEFAULT_CLIPBOARD_TIMEOUT_MS));
@@ -352,6 +356,269 @@ function viewerAuthorized(req) {
     if (ticket && verifyTicket(ticket)) return true;
   } catch {}
   return false;
+}
+
+function buildViewerCookieHeader(req, ticket) {
+  const isHttps =
+    req.headers["x-forwarded-proto"] === "https" ||
+    Boolean(req.socket?.encrypted) ||
+    Boolean(process.env.CNB_VSCODE_PROXY_URI?.startsWith("https://")) ||
+    Boolean(process.env.CODESPACES === "true" || process.env.CODESPACE_NAME);
+  const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
+  return `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`;
+}
+
+const loginFailureBuckets = new Map();
+
+function getLoginClientIp(req) {
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  if (xff) return xff.slice(0, 128);
+  const xri = String(req.headers["x-real-ip"] || "").trim();
+  if (xri) return xri.slice(0, 128);
+  return String(req.socket?.remoteAddress || "unknown").slice(0, 128);
+}
+
+function pruneLoginFailures(ip, now = Date.now()) {
+  const arr = loginFailureBuckets.get(ip);
+  if (!arr || arr.length === 0) return [];
+  const cutoff = now - LOGIN_WINDOW_MS;
+  const kept = arr.filter((ts) => ts > cutoff);
+  if (kept.length === 0) {
+    loginFailureBuckets.delete(ip);
+    return [];
+  }
+  loginFailureBuckets.set(ip, kept);
+  return kept;
+}
+
+function checkLoginRateLimit(ip, now = Date.now()) {
+  const kept = pruneLoginFailures(ip, now);
+  if (kept.length >= LOGIN_MAX_FAILURES) {
+    const retryAfterSec = Math.max(1, Math.ceil((kept[0] + LOGIN_WINDOW_MS - now) / 1000));
+    return { limited: true, retryAfterSec };
+  }
+  return { limited: false, retryAfterSec: 0 };
+}
+
+function recordLoginFailure(ip, now = Date.now()) {
+  const kept = pruneLoginFailures(ip, now);
+  kept.push(now);
+  if (loginFailureBuckets.size >= MAX_LOGIN_TRACKED_IPS && !loginFailureBuckets.has(ip)) {
+    const oldestKey = loginFailureBuckets.keys().next().value;
+    if (oldestKey !== undefined) loginFailureBuckets.delete(oldestKey);
+  }
+  loginFailureBuckets.set(ip, kept);
+}
+
+function clearLoginFailures(ip) {
+  loginFailureBuckets.delete(ip);
+}
+
+function escapeHtml(raw) {
+  return String(raw ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+const UNLOCK_PAGE_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
+
+function renderUnlockPageHtml({ errorMessage = "" } = {}) {
+  const verText = escapeHtml(`v${BUILD_INFO.version}`);
+  const shaText = escapeHtml(formatShortSha(BUILD_INFO.imageSha));
+  const modeLabel = EPHEMERAL ? "临时体验模式 · 不存档" : "持久化加密模式";
+  const modeClass = EPHEMERAL ? "badge-ephemeral" : "badge-persist";
+  const errHtml = errorMessage
+    ? `<div id="errBox" class="err show" role="alert">${escapeHtml(errorMessage)}</div>`
+    : `<div id="errBox" class="err" role="alert"></div>`;
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090b10">
+<title>CloudDive · 解锁云桌面</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; min-height: 100%; background: radial-gradient(circle at 50% 25%, #111827 0%, #090b10 72%);
+    color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .card {
+    width: 100%; max-width: 416px; padding: 28px 26px 24px; border-radius: 18px;
+    background: rgba(15, 23, 42, 0.86); border: 1px solid rgba(148, 163, 184, 0.18);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55); backdrop-filter: blur(14px);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .brand img { width: 36px; height: 36px; border-radius: 10px; }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; }
+  .badge {
+    display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: rgba(148, 163, 184, 0.14); color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+  }
+  .badge-ephemeral { background: rgba(245, 158, 11, 0.16); color: #fde68a; border-color: rgba(245, 158, 11, 0.35); }
+  .badge-persist { background: rgba(16, 185, 129, 0.16); color: #a7f3d0; border-color: rgba(16, 185, 129, 0.35); }
+  .desc { margin: 0 0 18px; font-size: 13px; line-height: 1.55; color: #94a3b8; }
+  label { display: block; font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 7px; }
+  .field { position: relative; display: flex; align-items: center; }
+  input[type="password"], input[type="text"] {
+    width: 100%; height: 42px; padding: 0 46px 0 13px; border-radius: 10px;
+    background: rgba(9, 11, 16, 0.85); color: #f8fafc; font-size: 14px;
+    border: 1px solid rgba(148, 163, 184, 0.28); outline: none; transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus { border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2); }
+  .toggle {
+    position: absolute; right: 6px; border: 0; background: transparent; color: #94a3b8;
+    cursor: pointer; padding: 6px 8px; border-radius: 7px; font-size: 12px;
+  }
+  .toggle:hover { color: #e2e8f0; background: rgba(148, 163, 184, 0.12); }
+  .err {
+    display: none; margin-top: 12px; padding: 9px 12px; border-radius: 10px;
+    font-size: 12.5px; line-height: 1.45; color: #fecaca;
+    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.36);
+  }
+  .err.show { display: block; }
+  .btn {
+    margin-top: 16px; width: 100%; height: 42px; border: 0; border-radius: 10px;
+    background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%); color: #fff;
+    font-size: 14px; font-weight: 600; cursor: pointer; transition: opacity .15s, transform .08s;
+  }
+  .btn:hover:not(:disabled) { opacity: 0.94; }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: 0.58; cursor: not-allowed; }
+  .foot { margin-top: 16px; font-size: 11.5px; line-height: 1.5; color: #64748b; }
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <img src="/favicon.svg" alt="CloudDive">
+      <h1>CloudDive 云桌面</h1>
+    </div>
+    <div class="meta">
+      <span class="badge">${verText} · ${shaText}</span>
+      <span class="badge ${modeClass}">${escapeHtml(modeLabel)}</span>
+    </div>
+    <p class="desc">请输入本次会话的访问口令（<code>CLOUDDIVE_API_TOKEN</code>）以解锁实时云桌面与内置工具。</p>
+    <form id="unlockForm" method="POST" action="/viewer/login" autocomplete="on">
+      <label for="tokenInput">访问口令</label>
+      <div class="field">
+        <input id="tokenInput" name="token" type="password" autocomplete="current-password" placeholder="输入 CLOUDDIVE_API_TOKEN" required autofocus>
+        <button id="toggleVis" class="toggle" type="button" aria-label="显示或隐藏口令">显示</button>
+      </div>
+      ${errHtml}
+      <button id="submitBtn" class="btn" type="submit">解锁进入云桌面</button>
+    </form>
+    <div class="foot">访问口令仅用于签发 HttpOnly 会话凭证，绝不写入构建日志或服务端日志。</div>
+  </main>
+<script>
+(function () {
+  var form = document.getElementById("unlockForm");
+  var input = document.getElementById("tokenInput");
+  var btn = document.getElementById("submitBtn");
+  var errBox = document.getElementById("errBox");
+  var toggle = document.getElementById("toggleVis");
+  if (toggle && input) {
+    toggle.addEventListener("click", function () {
+      var show = input.type === "password";
+      input.type = show ? "text" : "password";
+      toggle.textContent = show ? "隐藏" : "显示";
+    });
+  }
+  function setErr(msg) {
+    if (!errBox) return;
+    errBox.textContent = msg || "";
+    errBox.classList.toggle("show", Boolean(msg));
+  }
+  if (form && window.fetch) {
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var token = (input && input.value ? input.value : "").trim();
+      if (!token) {
+        setErr("请输入访问口令。");
+        if (input) input.focus();
+        return;
+      }
+      setErr("");
+      if (btn) { btn.disabled = true; btn.textContent = "正在验证…"; }
+      fetch("/viewer/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "accept": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ token: token })
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          if (resp.ok && data && data.ok) {
+            window.location.replace(data.redirect || "/viewer/index.html");
+            return;
+          }
+          if (resp.status === 429) {
+            var sec = Number(data && data.retryAfter) || Number(resp.headers.get("retry-after")) || 60;
+            setErr("尝试次数过多，请等待 " + sec + " 秒后重试。");
+          } else {
+            setErr((data && data.error) || "访问口令不正确，请重试。");
+          }
+          if (input) { input.focus(); input.select(); }
+        });
+      }).catch(function () {
+        setErr("网络请求失败，请检查连接后重试。");
+      }).finally(function () {
+        if (btn) { btn.disabled = false; btn.textContent = "解锁进入云桌面"; }
+      });
+    });
+  }
+})();
+</script>
+</body>
+</html>
+`;
+}
+
+function sendUnlockPage(res, status = 200, { errorMessage = "", headOnly = false, extraHeaders = {} } = {}) {
+  const html = renderUnlockPageHtml({ errorMessage });
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "content-length": Buffer.byteLength(html),
+    "cache-control": "no-store",
+    "x-frame-options": "SAMEORIGIN",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": UNLOCK_PAGE_CSP,
+    ...extraHeaders,
+  });
+  res.end(headOnly ? undefined : html);
+}
+
+async function readLoginPayload(req, maxBytes = 8192) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error("Request body too large.");
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
+  const accept = String(req.headers.accept || "").toLowerCase();
+  const isForm = contentType.includes("application/x-www-form-urlencoded");
+  const wantsHtml = isForm && !accept.includes("application/json");
+  if (!raw.trim()) return { token: "", wantsHtml };
+  if (isForm) {
+    const params = new URLSearchParams(raw);
+    return { token: String(params.get("token") ?? "").trim(), wantsHtml };
+  }
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object") throw new Error("Invalid JSON body.");
+  return { token: String(parsed.token ?? "").trim(), wantsHtml: false };
 }
 
 async function readJson(req, maxBytes = 2 * 1024 * 1024) {
@@ -904,6 +1171,7 @@ function isReadOnlyProbe(req) {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   const pathname = (req.url || "/").split("?")[0];
   return (
+    pathname === "/" ||
     pathname === "/health" ||
     pathname === "/status" ||
     pathname === "/live/debug" ||
@@ -967,6 +1235,7 @@ async function ensureDesktopServices() {
         ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
         ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
         ...(desktopEnv.proxy ? { CLOUDDIVE_PROXY: desktopEnv.proxy } : {}),
+        ...(desktopEnv.startUrl ? { CLOUDDIVE_START_URL: desktopEnv.startUrl } : {}),
       },
     }).finally(() => {
       startServicesPromise = null;
@@ -1874,21 +2143,107 @@ async function handle(req, res) {
     return serveFavicon(res);
   }
 
+  // Root landing & token unlock page (supports CNB onlyPreview: true direct browser access on /)
+  if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/") {
+    const ticketParam = url.searchParams.get("ticket");
+    if (ticketParam && verifyTicket(ticketParam)) {
+      const cookieHeader = buildViewerCookieHeader(req, ticketParam);
+      res.writeHead(302, {
+        location: "/viewer/index.html",
+        "set-cookie": cookieHeader,
+        "cache-control": "no-store",
+      });
+      return res.end();
+    }
+    if (viewerAuthorized(req)) {
+      res.writeHead(302, {
+        location: "/viewer/index.html",
+        "cache-control": "no-store",
+      });
+      return res.end();
+    }
+    return sendUnlockPage(res, 200, { headOnly: req.method === "HEAD" });
+  }
+
+  // Token unlock endpoint (JSON or form-urlencoded) with timingSafeEqual + per-IP anti-brute-force rate limit
+  if (url.pathname === "/viewer/login") {
+    if (req.method !== "POST") {
+      return json(res, 405, { ok: false, error: "Method not allowed" });
+    }
+    const clientIp = getLoginClientIp(req);
+    const rl = checkLoginRateLimit(clientIp);
+    if (rl.limited) {
+      const ct = String(req.headers["content-type"] || "").toLowerCase();
+      const acc = String(req.headers.accept || "").toLowerCase();
+      if (ct.includes("application/x-www-form-urlencoded") && !acc.includes("application/json")) {
+        return sendUnlockPage(res, 429, {
+          errorMessage: `尝试次数过多，请等待 ${rl.retryAfterSec} 秒后重试。`,
+          extraHeaders: { "retry-after": String(rl.retryAfterSec) },
+        });
+      }
+      return json(
+        res,
+        429,
+        {
+          ok: false,
+          error: "Too many failed unlock attempts. Please try again later.",
+          retryAfter: rl.retryAfterSec,
+        },
+        { "retry-after": String(rl.retryAfterSec) },
+      );
+    }
+
+    let payload;
+    try {
+      payload = await readLoginPayload(req, 8192);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Invalid login request.";
+      return json(res, /too large/i.test(msg) ? 413 : 400, { ok: false, error: msg });
+    }
+
+    const givenBuf = Buffer.from(payload.token);
+    const matched =
+      API_TOKEN_BUF.length > 0 &&
+      givenBuf.length === API_TOKEN_BUF.length &&
+      timingSafeEqual(givenBuf, API_TOKEN_BUF);
+
+    if (!matched) {
+      recordLoginFailure(clientIp);
+      if (payload.wantsHtml) {
+        return sendUnlockPage(res, 401, { errorMessage: "访问口令不正确，请重试。" });
+      }
+      return json(res, 401, { ok: false, error: "Invalid access token." });
+    }
+
+    clearLoginFailures(clientIp);
+    const ticket = signTicket(Date.now() + TICKET_TTL_MS);
+    const cookieHeader = buildViewerCookieHeader(req, ticket);
+    if (payload.wantsHtml) {
+      res.writeHead(302, {
+        location: "/viewer/index.html",
+        "set-cookie": cookieHeader,
+        "cache-control": "no-store",
+      });
+      return res.end();
+    }
+    return json(
+      res,
+      200,
+      { ok: true, redirect: "/viewer/index.html" },
+      { "set-cookie": cookieHeader },
+    );
+  }
+
   // Viewer ticket exchange on GET /viewer or /viewer/index.html?ticket=...
   if (req.method === "GET" && (url.pathname === "/viewer" || url.pathname === "/viewer/" || url.pathname === "/viewer/index.html")) {
     const ticket = url.searchParams.get("ticket");
     if (ticket && verifyTicket(ticket)) {
-      const isHttps =
-        req.headers["x-forwarded-proto"] === "https" ||
-        Boolean(process.env.CNB_VSCODE_PROXY_URI?.startsWith("https://")) ||
-        Boolean(process.env.CODESPACES === "true" || process.env.CODESPACE_NAME);
       const isEmbed = url.searchParams.get("embed") === "1";
       const modeParam = url.searchParams.get("mode");
       const qualityParam = url.searchParams.get("quality");
       const overlayParam = url.searchParams.get("overlay");
       const overlayParsed = overlayParam !== null ? parseStrictBoolFlag(overlayParam) : null;
-      const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
-      const cookieHeader = `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/viewer; HttpOnly; ${sameSite}; Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`;
+      const cookieHeader = buildViewerCookieHeader(req, ticket);
       if (isEmbed && url.pathname === "/viewer/index.html") {
         const fullPath = resolve(VIEWER_DIR, "index.html");
         const info = await stat(fullPath).catch(() => null);
@@ -2863,6 +3218,7 @@ server.listen(PORT, HOST, () => {
       `dropPrivileges=${Boolean(privilegeDrop?.active)}, desktopUser=${privilegeDrop?.desktopUser || "root"}, ` +
       `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.timezone || "default"}, ` +
       `lang=${desktopEnv.desktopLang || "default"}, proxy=${desktopEnv.proxyRedacted || "none"}, ` +
+      `startUrl=${desktopEnv.startUrlRedacted || "none"}, ` +
       `idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,
   );
 });

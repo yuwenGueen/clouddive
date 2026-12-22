@@ -45,6 +45,7 @@ DESK_LANG=""
 DESK_CHROME_LANG=""
 DESK_LANGUAGE=""
 DESK_PROXY=""
+DESK_START_URL=""
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
   while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
     case "$_k" in
@@ -59,6 +60,7 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
       DESK_LANGUAGE) DESK_LANGUAGE="$_v" ;;
       DESK_PROXY) DESK_PROXY="$_v" ;;
+      DESK_START_URL) DESK_START_URL="$_v" ;;
     esac
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
 fi
@@ -422,6 +424,13 @@ ensure_chrome() {
     fi
     if [ -n "$DESK_PROXY" ]; then
       chrome_args+=("--proxy-server=${DESK_PROXY}" "--proxy-bypass-list=127.0.0.1;localhost;::1")
+    fi
+    if [ -n "$DESK_START_URL" ]; then
+      case "$DESK_START_URL" in
+        http://*|https://*)
+          chrome_args+=("$DESK_START_URL")
+          ;;
+      esac
     fi
     launch_bg_desktop "${RUN_DIR}/chrome.log" /usr/local/bin/clouddive-chrome "${chrome_args[@]}"
   fi

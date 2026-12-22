@@ -7,6 +7,7 @@ STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
 RUN_DIR="${CLOUDDIVE_RUN_DIR:-/tmp/clouddive-run}"
 WORKSPACE_DIR="${CLOUDDIVE_WORKSPACE:-/workspace}"
 PORT="${CLOUDDIVE_PORT:-18866}"
+export CLOUDDIVE_PORT="$PORT"
 
 export PATH="${WORKSPACE_DIR}/.clouddive/local/bin:${PATH}"
 export XDG_CONFIG_HOME="${WORKSPACE_DIR}/.clouddive/config"
@@ -249,5 +250,9 @@ if [ "$BACKEND" = "github" ] && [ "${CODESPACES:-}" = "true" ] && [ -n "${CODESP
   GH_DOMAIN="${GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN:-app.github.dev}"
   echo "[clouddive] codespace gateway: https://${CODESPACE_NAME}-${PORT}.${GH_DOMAIN}"
 elif [ -n "${CNB_VSCODE_PROXY_URI:-}" ]; then
-  echo "[clouddive] proxy base: ${CNB_VSCODE_PROXY_URI//\{\{port\}\}/${PORT}}"
+  _proxy_base="${CNB_VSCODE_PROXY_URI//\{\{port\}\}/${PORT}}"
+  _proxy_base="${_proxy_base%%\?*}"
+  _proxy_base="${_proxy_base%%#*}"
+  _proxy_base="${_proxy_base%/}/"
+  echo "[clouddive] proxy base: ${_proxy_base}"
 fi

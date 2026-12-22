@@ -658,9 +658,16 @@ function findPipelineKey(lines, item, key) {
   return null;
 }
 
+function splitYamlAnchor(rest) {
+  const trimmed = String(rest ?? "").trim();
+  const m = /^(&[A-Za-z0-9_-]+)(?:\s+(.*))?$/.exec(trimmed);
+  if (!m) return { anchor: "", rest: trimmed };
+  return { anchor: m[1], rest: (m[2] || "").trim() };
+}
+
 /**
  * Extract all `imports:` entries from a CNB `.cnb.yml` file under `$ -> vscode[0]`.
- * Supports single-string, flow-array `[...]`, and multi-line block-array YAML styles.
+ * Supports single-string, flow-array `[...]`, multi-line block-array, and YAML anchors (`&...`).
  */
 export function extractCnbYmlImports(rawYaml) {
   try {
@@ -669,7 +676,7 @@ export function extractCnbYmlImports(rawYaml) {
     const item = findCnbVscodePipelineItem(lines);
     const imp = findPipelineKey(lines, item, "imports");
     if (!imp) return [];
-    const rest = imp.rest.trim();
+    const { rest } = splitYamlAnchor(imp.rest);
     if (rest && !rest.startsWith("#")) {
       const flowMatch = /^\[(.*)\](?:\s*#.*)?$/.exec(rest);
       if (flowMatch) {
@@ -700,9 +707,9 @@ export function extractCnbYmlImports(rawYaml) {
 /**
  * Losslessly ensure `importUrl` is listed in `$ -> vscode[0] -> imports` in `.cnb.yml`.
  * Supports:
- *   - Block list (`imports:\n  - url1`)
- *   - Single string (`imports: url1` -> seamlessly upgraded to 2-item block list)
- *   - Inline flow list (`imports: [url1]` -> appends seamlessly)
+ *   - Block list (`imports:\n  - url1`) with or without YAML anchor (`imports: &clouddive_imports`)
+ *   - Single string (`imports: url1` -> seamlessly upgraded to 2-item block list while preserving anchor)
+ *   - Inline flow list (`imports: [url1]` -> upgrades to block list while preserving anchor)
  *   - Missing `imports:` key (inserts cleanly after `docker:` or at top of pipeline item)
  */
 export function patchCnbYmlImports(rawYaml, importUrl) {
@@ -728,12 +735,13 @@ export function patchCnbYmlImports(rawYaml, importUrl) {
     return { content: lines.join(""), changed: true };
   }
 
-  const rest = imp.rest.trim();
+  const { anchor, rest } = splitYamlAnchor(imp.rest);
   const [hdrBody, hdrEol] = splitYamlEol(lines[imp.idx]);
   const keyPrefix = hdrBody.slice(0, hdrBody.indexOf("imports:") + "imports:".length);
+  const anchorSuffix = anchor ? ` ${anchor}` : "";
   const itemPad = " ".repeat(imp.keyIndent + 2);
 
-  // Case 1: Inline flow array `imports: [a, b]`
+  // Case 1: Inline flow array `imports: [a, b]` (with optional anchor)
   const flowMatch = /^\[(.*)\](\s*#.*)?$/.exec(rest);
   if (flowMatch) {
     const existing = flowMatch[1]
@@ -743,7 +751,7 @@ export function patchCnbYmlImports(rawYaml, importUrl) {
     if (existing.includes(targetUrl)) return { content: raw, changed: false };
     const comment = flowMatch[2] || "";
     const replacement = [
-      `${keyPrefix}${comment}${hdrEol || eol}`,
+      `${keyPrefix}${anchorSuffix}${comment}${hdrEol || eol}`,
       ...existing.map((u) => `${itemPad}- ${u}${eol}`),
       `${itemPad}- ${targetUrl}${eol}`,
     ];
@@ -751,7 +759,7 @@ export function patchCnbYmlImports(rawYaml, importUrl) {
     return { content: lines.join(""), changed: true };
   }
 
-  // Case 2: Single string `imports: https://...`
+  // Case 2: Single string `imports: https://...` (with optional anchor)
   if (rest && !rest.startsWith("#")) {
     const commentMatch = /^((?:"(?:\\.|[^"])*"|'(?:''|[^'])*'|[^#]*?))(\s+#.*)?$/.exec(rest);
     const rawSingle = commentMatch ? commentMatch[1].trim() : rest;
@@ -759,7 +767,7 @@ export function patchCnbYmlImports(rawYaml, importUrl) {
     const existingSingle = unquoteYamlScalar(rawSingle);
     if (existingSingle === targetUrl) return { content: raw, changed: false };
     const replacement = [
-      `${keyPrefix}${comment}${hdrEol || eol}`,
+      `${keyPrefix}${anchorSuffix}${comment}${hdrEol || eol}`,
       `${itemPad}- ${existingSingle}${eol}`,
       `${itemPad}- ${targetUrl}${eol}`,
     ];
@@ -767,7 +775,7 @@ export function patchCnbYmlImports(rawYaml, importUrl) {
     return { content: lines.join(""), changed: true };
   }
 
-  // Case 3: Block list `imports:\n  - ...`
+  // Case 3: Block list `imports:\n  - ...` (preserves `&clouddive_imports` anchor line untouched)
   let lastItemIdx = imp.idx;
   let detectedPad = itemPad;
   const existing = [];
@@ -1027,7 +1035,8 @@ export function createChatSecretsManager({
   }
 
   function resolveFromEnvOnly() {
-    const chatProviderRaw = getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase();
+    const rawChatProvider = getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase();
+    const chatProviderRaw = rawChatProvider === "auto" ? "" : rawChatProvider;
     const chatApiKey = getEnv("CLOUDDIVE_CHAT_API_KEY");
     const chatBaseUrl = getEnv("CLOUDDIVE_CHAT_BASE_URL");
     const chatModel = getEnv("CLOUDDIVE_CHAT_MODEL");
@@ -1037,8 +1046,13 @@ export function createChatSecretsManager({
     if (hasChatEnv) {
       let providerId = CHAT_PROVIDERS[chatProviderRaw] ? chatProviderRaw : "";
       if (!providerId) {
-        if (chatBaseUrl) providerId = "custom";
-        else {
+        if (chatBaseUrl) {
+          const normBase = chatBaseUrl.replace(/\/+$/, "").toLowerCase();
+          const matchedByUrl = CHAT_PROVIDER_ORDER.find(
+            (id) => id !== "custom" && CHAT_PROVIDERS[id].defaultBaseUrl && CHAT_PROVIDERS[id].defaultBaseUrl.toLowerCase() === normBase,
+          );
+          providerId = matchedByUrl || "custom";
+        } else {
           // Try to align with any generic env key if provider omitted, else custom/openai
           const matchedGeneric = CHAT_PROVIDER_ORDER.find((id) => id !== "custom" && detectProviderEnvKey(id).apiKey);
           providerId = matchedGeneric || "openai";

@@ -1462,9 +1462,11 @@ export function resolveLiveProviderConfig(env = process.env, overrides = {}) {
     },
   };
 
-  // Allow explicit CLOUDDIVE_LIVE_MODEL override for active non-gemini provider when provider is explicitly set
-  const explicitProvider = String(overrides.provider || get("CLOUDDIVE_LIVE_PROVIDER") || "").toLowerCase();
-  if (explicitProvider && explicitProvider !== "auto" && credMap[explicitProvider]) {
+  // Allow explicit CLOUDDIVE_LIVE_MODEL override for active non-gemini provider when provider is explicitly set.
+  // Normalize "auto" (case-insensitive) as unset so CNB Web Trigger select forms can safely pass value "auto".
+  const explicitProviderRaw = String(overrides.provider || get("CLOUDDIVE_LIVE_PROVIDER") || "").trim().toLowerCase();
+  const explicitProvider = explicitProviderRaw === "auto" ? "" : explicitProviderRaw;
+  if (explicitProvider && credMap[explicitProvider]) {
     if (overrides.model) credMap[explicitProvider].model = overrides.model;
     else if (get("CLOUDDIVE_LIVE_MODEL")) credMap[explicitProvider].model = get("CLOUDDIVE_LIVE_MODEL");
     if (overrides.voice) credMap[explicitProvider].voice = overrides.voice;
@@ -1490,7 +1492,7 @@ export function resolveLiveProviderConfig(env = process.env, overrides = {}) {
 
   const configuredList = providers.filter((p) => p.configured);
   let defaultProvider = null;
-  if (explicitProvider && explicitProvider !== "auto") {
+  if (explicitProvider) {
     const hit = configuredList.find((p) => p.id === explicitProvider);
     if (hit) defaultProvider = hit.id;
   }

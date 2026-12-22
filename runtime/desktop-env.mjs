@@ -37,6 +37,123 @@ const SCRIPT_REGION_MAP = Object.freeze({
 const ALLOWED_PROXY_SCHEMES = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 const FORBIDDEN_PROXY_CHARS_RE = /[\x00-\x1f\x7f\s'"`;$`\\]/;
 
+const ALLOWED_START_URL_SCHEMES = new Set(["http:", "https:"]);
+const FORBIDDEN_START_URL_CHARS_RE = /[\x00-\x1f\x7f\s'"`;$`\\<>]/;
+const MAX_START_URL_LENGTH = 2048;
+
+export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
+const DURATION_RE = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i;
+const DURATION_MULTIPLIERS = Object.freeze({
+  ms: 1,
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+});
+
+export function parseDurationMs(raw) {
+  if (raw === undefined || raw === null || typeof raw === "boolean") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0 || !Number.isSafeInteger(Math.floor(raw))) return null;
+    return Math.floor(raw);
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  const m = DURATION_RE.exec(str);
+  if (!m) return null;
+  const num = Number(m[1]);
+  const unit = (m[2] || "ms").toLowerCase();
+  const mult = DURATION_MULTIPLIERS[unit];
+  if (!Number.isFinite(num) || num < 0 || !mult) return null;
+  const result = Math.floor(num * mult);
+  if (!Number.isFinite(result) || result < 0 || !Number.isSafeInteger(result)) return null;
+  return result;
+}
+
+export function resolveIdleTimeoutMs(env = process.env, fallbackMs = DEFAULT_IDLE_TIMEOUT_MS) {
+  const src = env || {};
+  const rawShutdown = src.CLOUDDIVE_IDLE_SHUTDOWN;
+  if (rawShutdown !== undefined && rawShutdown !== null) {
+    if (rawShutdown === false) return 0;
+    const shutdownNorm = String(rawShutdown).trim().toLowerCase();
+    if (shutdownNorm && FALSY_VALUES.has(shutdownNorm)) return 0;
+  }
+
+  const rawTimeout = String(src.CLOUDDIVE_IDLE_TIMEOUT_MS ?? "").trim();
+  if (rawTimeout && rawTimeout.toLowerCase() !== "auto") {
+    const parsed = parseDurationMs(rawTimeout);
+    if (parsed !== null) return parsed;
+  }
+
+  const rawKeepAlive = String(src.CLOUDDIVE_KEEP_ALIVE ?? "").trim();
+  if (rawKeepAlive) {
+    const kaMs = parseDurationMs(rawKeepAlive);
+    if (kaMs !== null) return kaMs;
+  }
+
+  return fallbackMs;
+}
+
+export function redactStartUrl(raw) {
+  const val = String(raw ?? "").trim();
+  if (!val) return null;
+  try {
+    const u = new URL(val);
+    if (!ALLOWED_START_URL_SCHEMES.has(u.protocol) || !u.hostname) {
+      return "[redacted-invalid-url]";
+    }
+    const pathname = u.pathname && u.pathname !== "/" ? u.pathname : "";
+    return `${u.origin}${pathname}`;
+  } catch {
+    return "[redacted-invalid-url]";
+  }
+}
+
+export function validateStartUrl(raw) {
+  const val = String(raw ?? "").trim();
+  if (!val) {
+    return {
+      startUrl: "",
+      startUrlConfigured: false,
+      startUrlRedacted: null,
+      valid: true,
+      warning: null,
+    };
+  }
+  const invalid = (reason) => ({
+    startUrl: "",
+    startUrlConfigured: false,
+    startUrlRedacted: null,
+    valid: false,
+    warning: `Invalid CLOUDDIVE_START_URL (${reason}); ignoring.`,
+  });
+  if (val.length > MAX_START_URL_LENGTH) {
+    return invalid(`exceeds ${MAX_START_URL_LENGTH} chars`);
+  }
+  if (val.startsWith("-") || FORBIDDEN_START_URL_CHARS_RE.test(val)) {
+    return invalid("contains forbidden characters or leading dash");
+  }
+  let parsed;
+  try {
+    parsed = new URL(val);
+  } catch {
+    return invalid("malformed URL");
+  }
+  if (!ALLOWED_START_URL_SCHEMES.has(parsed.protocol)) {
+    return invalid("only http:// and https:// schemes are allowed");
+  }
+  if (!parsed.hostname) {
+    return invalid("missing hostname");
+  }
+  return {
+    startUrl: val,
+    startUrlConfigured: true,
+    startUrlRedacted: redactStartUrl(val),
+    valid: true,
+    warning: null,
+  };
+}
+
 export const DEFAULT_DESKTOP_USER = "clouddive";
 const LINUX_USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 
@@ -488,9 +605,11 @@ export function resolveDesktopEnv(env = process.env) {
   const tzInfo = validateTimezone(rawTz);
   const langInfo = parseLangConfig(src.CLOUDDIVE_LANG);
   const proxyInfo = parseProxyConfig(src.CLOUDDIVE_PROXY);
+  const startUrlInfo = validateStartUrl(src.CLOUDDIVE_START_URL);
+  const idleTimeoutMs = resolveIdleTimeoutMs(src);
 
   const warnings = [...privilegeSpec.warnings];
-  for (const item of [autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo]) {
+  for (const item of [autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo, startUrlInfo]) {
     if (item.warning) warnings.push(item.warning);
   }
 
@@ -500,6 +619,7 @@ export function resolveDesktopEnv(env = process.env) {
     hideDock,
     displayBackend: displayBackendInfo.backend,
     audioEnabled,
+    idleTimeoutMs,
     dropPrivilegesRequested: privilegeSpec.requested,
     dropPrivileges: privilegeSpec.active,
     desktopUserTarget: privilegeSpec.targetUser,
@@ -513,6 +633,9 @@ export function resolveDesktopEnv(env = process.env) {
     proxy: proxyInfo.proxy,
     proxyConfigured: proxyInfo.proxyConfigured,
     proxyRedacted: proxyInfo.proxyRedacted,
+    startUrl: startUrlInfo.startUrl,
+    startUrlConfigured: startUrlInfo.startUrlConfigured,
+    startUrlRedacted: startUrlInfo.startUrlRedacted,
     warnings,
   };
 }
@@ -530,6 +653,8 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     chromeLang: resolved.chromeLang || "",
     proxyConfigured: Boolean(resolved.proxyConfigured),
     proxyRedacted: resolved.proxyRedacted || null,
+    startUrlConfigured: Boolean(resolved.startUrlConfigured),
+    startUrlRedacted: resolved.startUrlRedacted || null,
   };
 }
 
@@ -589,6 +714,8 @@ function runCli(argv) {
       ["DESK_LANGUAGE", resolved.language],
       ["DESK_PROXY", resolved.proxy],
       ["DESK_PROXY_REDACTED", resolved.proxyRedacted || ""],
+      ["DESK_START_URL", resolved.startUrl],
+      ["DESK_START_URL_REDACTED", resolved.startUrlRedacted || ""],
     ];
     for (const [k, v] of pairs) {
       process.stdout.write(`${k}\0${v}\0`);
