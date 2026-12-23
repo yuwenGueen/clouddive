@@ -683,6 +683,16 @@ try {
     // Live server batch validation & execution for Wave 2 primitives
     const gw = await startWave2Gateway({
       onBrowserExecute: async (args) => {
+        if (args.action === "click" && args.target === "@21") {
+          const popup = { index: 1, url: "about:blank", title: "Tickets", newFrom: 0 };
+          return { exitCode: 0, result: { ok: true, popups: [popup], tabsSummary: [{ ...popup, active: true }] } };
+        }
+        if (args.action === "upload") {
+          return { exitCode: 0, result: { ok: true, count: args.files.length } };
+        }
+        if (args.action === "click" && args.target === "#download") {
+          return { exitCode: 0, result: { ok: true, download: { path: "/workspace/downloads/test.txt" } } };
+        }
         if (args.action === "dialog") {
           return { exitCode: 0, result: { ok: true, action: "dialog", handled: true, accepted: args.accept !== false } };
         }
@@ -738,6 +748,35 @@ try {
       assert.equal(bRes.result.results[1].accepted, true);
       assert.equal(bRes.result.results[3].status, 200);
       assert.equal(bRes.result.results[3].body, '{"user":"alice"}');
+
+      gw.browserCalls.length = 0;
+      const steps = [
+        { action: "click", target: "@21", label: "Check train tickets" },
+        { action: "wait", condition: "() => window.ready" },
+        { action: "wait", target: "text=Save", timeout_ms: 350 },
+        { action: "upload", target: "#upload", files: ["/tmp/ticket.txt"] },
+        { action: "click", target: "#download", follow_popup: false },
+      ];
+      const batch = await fetch(`${gw.base}/browser`, {
+        method: "POST", headers: gw.auth,
+        body: JSON.stringify({ args: { action: "batch", follow_popup: true, steps } }),
+      }).then((response) => response.json());
+      assert.equal(batch.exitCode, 0, JSON.stringify(batch));
+      assert.equal(gw.browserCalls[0].args.follow_popup, true);
+      assert.equal(gw.browserCalls[0].args.include_context, true);
+      assert.equal(gw.browserCalls[0].args.label, steps[0].label);
+      assert.equal(gw.browserCalls[1].args.condition, steps[1].condition);
+      assert.equal(gw.browserCalls[1].args.timeout_seconds, 8);
+      assert.equal(gw.browserCalls[1].args.seconds, undefined);
+      assert.equal(gw.browserCalls[2].args.timeout_ms, 350);
+      assert.equal(gw.browserCalls[2].args.timeout_seconds, undefined);
+      assert.equal(gw.browserCalls[4].args.follow_popup, false);
+      assert.equal(batch.result.popups[0].newFrom, 0);
+      assert.deepEqual(batch.result.results[0].popups, batch.result.popups);
+      assert.equal(batch.result.tabsSummary[0].active, true);
+      assert.equal(batch.result.results[3].count, 1);
+      assert.equal(batch.result.download.path, "/workspace/downloads/test.txt");
+      assert.deepEqual(batch.result.results[4].download, batch.result.download);
     } finally {
       gw.close();
     }

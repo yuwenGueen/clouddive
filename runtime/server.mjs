@@ -163,6 +163,7 @@ const BATCH_ALLOWED_ACTIONS = new Set([
   "scroll",
   "hover",
   "select",
+  "upload",
   "wait",
   "dialog",
   "fetch",
@@ -1205,7 +1206,8 @@ function formatBrowserSummary(action, args) {
     return target ? `Selecting option on ${target}` : "Selecting option...";
   }
   if (action === "upload") {
-    const count = Array.isArray(args.paths) ? args.paths.length : args.path ? 1 : 0;
+    const files = args.files ?? args.paths;
+    const count = Array.isArray(files) ? files.length : args.path ? 1 : 0;
     return count > 1 ? `Uploading ${count} files...` : "Uploading file...";
   }
   if (action === "back") return "Going back";
@@ -1971,6 +1973,8 @@ function validateBrowserBatchSteps(rawSteps) {
         cleaned.state = stNorm;
       }
       const hasCondition = Boolean(
+        cleaned.condition ||
+        cleaned.target ||
         cleaned.text ||
         cleaned.selector ||
         cleaned.url ||
@@ -1996,8 +2000,8 @@ function validateBrowserBatchSteps(rawSteps) {
           return { ok: false, error: `browser batch step #${i + 1}: wait 'timeout_seconds' must be a finite number.` };
         }
         cleaned.timeout_seconds = Math.max(0.1, Math.min(BATCH_MAX_WAIT_TIMEOUT_SECONDS, tsec));
-      } else if (hasCondition) {
-        cleaned.timeout_seconds = BATCH_MAX_WAIT_SECONDS;
+      } else if (hasCondition && cleaned.timeout_ms == null && cleaned.timeout == null) {
+        cleaned.timeout_seconds = 8;
       }
     }
     if (action === "fetch") {
@@ -2121,12 +2125,18 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
       const isLast = i === totalSteps - 1;
       const stepQuiet = Boolean(quiet) || item.quiet;
       const stepArgs = { ...item.args };
+      if (stepArgs.follow_popup == null && cleanArgs.follow_popup != null) {
+        stepArgs.follow_popup = cleanArgs.follow_popup;
+      }
 
       // Optimize intermediate steps: skip heavy 1200-char DOM context collection unless explicitly requested.
       if (item.hasExplicitIncludeContext) {
         stepArgs.include_context = item.explicitIncludeContext;
       } else if (!isLast) {
-        stepArgs.include_context = false;
+        stepArgs.include_context = topIncludeContext !== false &&
+          parseTruthyFlag(stepArgs.follow_popup, false) &&
+          (["click", "press"].includes(item.action) ||
+            (["type", "fill"].includes(item.action) && parseTruthyFlag(stepArgs.submit, false)));
       } else if (topIncludeContext === false) {
         stepArgs.include_context = false;
       } else {
@@ -2214,9 +2224,11 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
       if (stepOk) {
         succeededSteps += 1;
         const metaUpdate = {};
-        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex"]) {
+        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex", "tabsSummary", "download"]) {
           if (stepRes[k] !== undefined) metaUpdate[k] = stepRes[k];
         }
+        if (Array.isArray(stepRes.popups)) metaUpdate.popups = [...(lastMeta.popups || []), ...stepRes.popups];
+        if (Array.isArray(stepRes.tabDetails) && !stepRes.tabsSummary) delete lastMeta.tabsSummary;
         if (Object.keys(metaUpdate).length > 0) lastMeta = { ...lastMeta, ...metaUpdate };
         if (stepRes.excerpt !== undefined || Array.isArray(stepRes.elements)) {
           lastContext = {
@@ -2241,6 +2253,10 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         ...(stepRes.snapshot !== undefined ? { snapshot: stepRes.snapshot } : {}),
         ...(stepRes.excerpt !== undefined ? { excerpt: stepRes.excerpt } : {}),
         ...(Array.isArray(stepRes.elements) ? { elements: stepRes.elements } : {}),
+        ...(stepRes.popups ? { popups: stepRes.popups } : {}),
+        ...(stepRes.tabsSummary ? { tabsSummary: stepRes.tabsSummary } : {}),
+        ...(stepRes.download ? { download: stepRes.download } : {}),
+        ...(stepRes.count !== undefined ? { count: stepRes.count } : {}),
         ...(stepRes.dialog ? { dialog: stepRes.dialog } : {}),
         ...(stepRes.handled !== undefined ? { handled: Boolean(stepRes.handled) } : {}),
         ...(stepRes.accepted !== undefined ? { accepted: Boolean(stepRes.accepted) } : {}),

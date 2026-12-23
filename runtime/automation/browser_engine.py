@@ -135,10 +135,11 @@ SNAPSHOT_COLLECTOR_JS = r"""
   };
 
   const results = [];
-  const visitRoot = (root) => {
+  const viewportText = [];
+  const visitRoot = (root, includeRoot = false) => {
     if (!root || results.length >= limit) return;
     const stack = [];
-    const children = root.children || [];
+    const children = includeRoot ? [root] : root.children || [];
     for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
 
     while (stack.length > 0 && results.length < limit) {
@@ -147,7 +148,16 @@ SNAPSHOT_COLLECTOR_JS = r"""
       const tag = node.tagName;
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
 
-      if (isVisible(node) && isInteractive(node)) {
+      const visibleNode = isVisible(node);
+      if (viewportOnly && visibleNode && viewportText.length < 500) {
+        const r = node.getBoundingClientRect();
+        if (r.bottom >= 0 && r.top <= innerHeight && r.right >= 0 && r.left <= innerWidth) {
+          for (const child of node.childNodes) {
+            if (child.nodeType === 3 && child.nodeValue.trim()) viewportText.push(child.nodeValue.trim());
+          }
+        }
+      }
+      if (visibleNode && isInteractive(node)) {
         const r = node.getBoundingClientRect();
         const inVp = r.bottom >= 0 && r.top <= window.innerHeight && r.right >= 0 && r.left <= window.innerWidth;
         if (!viewportOnly || inVp) {
@@ -194,10 +204,11 @@ SNAPSHOT_COLLECTOR_JS = r"""
     }
   };
 
-  visitRoot(document.body || document.documentElement);
-  registry.visible = visible;
+  const root = opts.root || document.body || document.documentElement;
+  if (!opts.root || isVisible(root)) visitRoot(root, true);
+  if (!opts.root) registry.visible = visible;
 
-  const rawBody = (document.body && document.body.innerText) ? document.body.innerText : "";
+  const rawBody = viewportOnly ? viewportText.join("\n") : (opts.root && !isVisible(root) ? "" : root?.innerText || "");
   const bodyExcerpt = rawBody.replace(/\n{3,}/g, "\n\n").trim().slice(0, 3000);
   return {
     epoch: registry.epoch,
@@ -245,7 +256,7 @@ CONTEXT_EXPLICIT_EXTRA_ACTIONS = frozenset({
 FETCH_MAX_BODY_CHARS = 24_000
 FETCH_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 WAIT_ALLOWED_STATES = frozenset({"visible", "hidden"})
-SNAPSHOT_ALLOWED_SCOPES = frozenset({"full_page", "viewport"})
+SNAPSHOT_ALLOWED_SCOPES = frozenset({"full_page", "viewport", "subtree"})
 
 REF_VISIBILITY_CHECK_JS = r"""
 ([id, documentId]) => {
@@ -409,6 +420,104 @@ ELEMENT_OVERLAY_PROBE_JS = r"""
   }
 }
 """
+
+
+def _upload_paths(args: dict[str, Any]) -> list[str]:
+    paths = args.get("files", args.get("paths") or ([args["path"]] if args.get("path") else []))
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("upload requires a nonempty files array.")
+    tmp = Path("/tmp").resolve()
+    blocked = {
+        ".ssh", ".gnupg", ".gpg", ".aws", ".azure", ".kube", ".docker", ".config", ".git",
+        ".npmrc", ".netrc", ".pki", ".clouddive", ".credentials", "credentials", "credentials.json",
+        "key", ".key", "keys", ".keys", "secret", ".secret", "secrets", ".secrets", "private_keys",
+        "private-keys", "keychain", ".keychain", ".password-store", ".vault", ".certs", ".ssl", ".gcloud",
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    }
+    result = []
+    for raw in paths:
+        if not isinstance(raw, str) or not Path(raw).is_absolute():
+            raise ValueError("Upload files must be absolute paths under /workspace or /tmp.")
+        try:
+            path = Path(raw).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError) as err:
+            raise ValueError("Upload path does not resolve to a regular file.") from err
+        if str(Path(raw)).casefold().startswith(("/tmp/clouddive", f"{tmp}/clouddive")):
+            raise ValueError("Cannot upload runtime files.")
+        if path.is_relative_to(tmp):
+            parts = path.relative_to(tmp).parts
+            if parts and parts[0].casefold().startswith("clouddive"):
+                raise ValueError("Cannot upload runtime files.")
+        elif not path.is_relative_to("/workspace"):
+            raise ValueError("Upload files must be under /workspace or /tmp.")
+        for part in (*Path(raw).parts, *path.parts):
+            name = part.casefold()
+            if (name in blocked or name.startswith(".env") or
+                    name.endswith((".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"))):
+                raise ValueError("Cannot upload environment files, credentials or keys.")
+        if not path.is_file():
+            raise ValueError("Upload path must be a regular file.")
+        result.append(str(path))
+    return result
+
+
+def _parse_target(args: dict[str, Any]) -> dict[str, Any]:
+    """Translate the compact syntax only for actions that accept a DOM target."""
+    args = dict(args)
+    args.pop("_nth", None)
+    if args.get("ref") is not None:
+        return args
+    raw = args.get("target") or args.get("selector")
+    if not raw:
+        return args
+    selector = str(raw).strip()
+    suffix = re.search(r"\s*>>\s*nth\s*=\s*(-?\d+)$", selector)
+    if suffix:
+        args["_nth"] = int(suffix[1])
+        selector = selector[:suffix.start()].strip()
+    args.pop("selector", None)
+    ref = re.fullmatch(r"(?:@|ref=)(\d+)", selector)
+    if ref:
+        args["ref"] = int(ref[1])
+    elif selector.startswith("text="):
+        text = selector[5:].strip()
+        exact = len(text) >= 2 and text.startswith('"') and text.endswith('"')
+        args.pop("role", None)
+        args.update(text=json.loads(text) if exact else text, exact=exact)
+    elif selector.startswith("loc=role:"):
+        role = re.fullmatch(r'loc=role:([\w-]+)(?:\[name(\*?=)("(?:[^"\\]|\\.)*")\])?', selector)
+        if not role:
+            raise ValueError("Invalid loc=role target.")
+        args.update(role=role[1], name=json.loads(role[3]) if role[3] else None, exact=role[2] == "=")
+    elif selector.startswith("loc=href:"):
+        args["selector"] = 'a[href*=' + json.dumps(selector[9:], ensure_ascii=False) + ']'
+    else:
+        args["selector"] = selector.removeprefix("loc=css:").removeprefix("css=")
+    if not any(args.get(k) for k in ("ref", "role", "text", "selector")):
+        raise ValueError("Empty browser target.")
+    return args
+
+
+def _timeout_ms(args: dict[str, Any], default: int) -> int:
+    for key, scale in (("timeout_ms", 1), ("timeout", 1), ("timeout_seconds", 1000)):
+        if args.get(key) not in (None, ""):
+            return max(100, min(30_000, int(float(args[key]) * scale)))
+    return default
+
+
+async def _interruptible(coro, control_check: ControlCheckFn | None, revision: int | None):
+    if control_check is None:
+        return await coro
+    task = asyncio.create_task(coro)
+    try:
+        while not task.done():
+            await control_check(revision)
+            await asyncio.wait({task}, timeout=0.1)
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _finite_number(val: Any) -> float | None:
@@ -896,6 +1005,8 @@ class BrowserEngine:
         self._browser = None
         self._context = None
         self._active_page = None
+        self._opened_from: dict[Any, int] = {}
+        self._last_download: dict[Any, Any] = {}
         self._crashed_pages: set[Any] = set()
         self._crash_listener_pages: set[Any] = set()
         self._dialog_listener_pages: set[Any] = set()
@@ -1148,6 +1259,8 @@ class BrowserEngine:
     async def _reset_connection(self) -> None:
         self._active_page = None
         self._context = None
+        self._opened_from.clear()
+        self._last_download.clear()
         self._crashed_pages.clear()
         self._crash_listener_pages.clear()
         self._dialog_listener_pages.clear()
@@ -1224,9 +1337,17 @@ class BrowserEngine:
             def _on_crash(*_args, **_kwargs):
                 self._mark_page_crashed(pg, reason="page_crash_event")
 
+            def _on_close(*_args):
+                self._frame_ref_maps.pop(pg, None)
+                self._opened_from.pop(pg, None)
+                self._last_download.pop(pg, None)
+                self._crash_listener_pages.discard(pg)
+                self._dialog_listener_pages.discard(pg)
+
             try:
                 on_fn("crash", _on_crash)
-                on_fn("close", lambda *_: self._frame_ref_maps.pop(pg, None))
+                on_fn("close", _on_close)
+                on_fn("download", lambda download: self._last_download.update({pg: download}))
             except Exception:
                 self._crash_listener_pages.discard(pg)
 
@@ -1564,27 +1685,36 @@ class BrowserEngine:
         self._active_page = pages[-1]
         return self._active_page
 
-    async def _collect_tabs_info(self, active_page: Any) -> tuple[list[str], list[dict[str, Any]], int]:
-        pages = self._valid_pages()
+    async def _collect_tabs_info(
+        self, active_page: Any, pages: list[Any] | None = None,
+    ) -> tuple[list[str], list[dict[str, Any]], int]:
+        if pages is None:
+            pages = self._valid_pages()
         tab_strings: list[str] = []
         tab_details: list[dict[str, Any]] = []
         active_idx = 0
-        for idx, pg in enumerate(pages):
+
+        async def read_title(pg):
+            if pg not in self._pending_dialogs:
+                try:
+                    return await asyncio.wait_for(pg.title(), timeout=2.0)
+                except Exception:
+                    pass
+            return ""
+
+        titles = await asyncio.gather(*(read_title(pg) for pg in pages))
+        for idx, (pg, title) in enumerate(zip(pages, titles)):
             is_active = pg is active_page
             if is_active:
                 active_idx = idx
             url = pg.url or ""
-            if pg in self._pending_dialogs:
-                title = ""
-            else:
-                try:
-                    title = await asyncio.wait_for(pg.title(), timeout=2.0)
-                except Exception:
-                    title = ""
             mark = "*" if is_active else ""
             label = f"{idx}{mark}: {url}" + (f" — {title}" if title else "")
             tab_strings.append(label)
-            tab_details.append({"index": idx, "active": is_active, "url": url, "title": title})
+            detail = {"index": idx, "active": is_active, "url": url, "title": title}
+            if pg in self._opened_from:
+                detail["newFrom"] = self._opened_from[pg]
+            tab_details.append(detail)
         return tab_strings, tab_details, active_idx
 
     @staticmethod
@@ -1724,17 +1854,38 @@ class BrowserEngine:
         *,
         max_items: int = 220,
         scope: str = "full_page",
+        root: Any = None,
     ) -> dict[str, Any]:
         """Collect interactive elements across main frame and visible child iframes with zero DOM mutation."""
         norm_scope = str(scope or "full_page").strip().lower()
         if norm_scope == "full":
             norm_scope = "full_page"
         if norm_scope not in SNAPSHOT_ALLOWED_SCOPES:
-            raise ValueError(f"Invalid snapshot scope '{scope}'. Use 'full_page' or 'viewport'.")
+            raise ValueError(f"Invalid snapshot scope '{scope}'. Use 'full_page', 'viewport' or 'subtree'.")
         vp_only = norm_scope == "viewport"
 
         eval_arg: Any = {"maxItems": max_items, "viewportOnly": True} if vp_only else max_items
-        collected = await page.evaluate(SNAPSHOT_COLLECTOR_JS, eval_arg)
+        main_target = getattr(page, "main_frame", None) or page
+        target_frame = main_target
+        if norm_scope == "subtree":
+            if type(root) is int:
+                target = {"ref": root}
+            elif isinstance(root, str) and root.strip():
+                target = _parse_target({"target": root})
+            else:
+                raise ValueError("snapshot scope='subtree' requires a root ref or selector.")
+            elem, _, target_frame = await self._resolve_element_handle(page, target)
+            try:
+                child = await elem.content_frame()
+                if child is not None:
+                    target_frame = child
+                    collected = await child.evaluate(SNAPSHOT_COLLECTOR_JS, max_items)
+                else:
+                    collected = await target_frame.evaluate(SNAPSHOT_COLLECTOR_JS, {"root": elem, "maxItems": max_items})
+            finally:
+                await self._safe_dispose_elem(elem)
+        else:
+            collected = await page.evaluate(SNAPSHOT_COLLECTOR_JS, eval_arg)
         if not isinstance(collected, dict):
             return {"epoch": 0, "viewport": {"width": self.width, "height": self.height}, "elements": [], "excerpt": ""}
 
@@ -1742,15 +1893,19 @@ class BrowserEngine:
         viewport = collected.get("viewport") or {"width": self.width, "height": self.height}
         vp_w = float(_finite_number(viewport.get("width")) or self.width)
         vp_h = float(_finite_number(viewport.get("height")) or self.height)
-        main_target = getattr(page, "main_frame", None) or page
-
         refs = self._frame_ref_maps.get(page)
-        if refs is None or refs.documents.get(main_target) != collected.get("documentId", ""):
+        if refs is None or (target_frame is main_target and main_target in refs.documents
+                            and refs.documents[main_target] != collected.get("documentId", "")):
             refs = self._frame_ref_maps[page] = _PageRefs(self._next_global_ref)
         for frame in list(refs.documents):
             if self._is_frame_detached(frame):
                 refs.drop_frame(frame)
-        refs.sync(main_target, collected)
+        refs.sync(target_frame, collected)
+        frame_box = None
+        if target_frame is not main_target:
+            frame_box = await self._get_frame_viewport_box(target_frame, main_target)
+            if not frame_box:
+                raise ValueError("Subtree frame is detached or hidden.")
         combined_elements: list[dict[str, Any]] = []
         for item in raw_main_elements:
             if not isinstance(item, dict) or item.get("ref") is None:
@@ -1761,12 +1916,17 @@ class BrowserEngine:
                 local_rid = int(item["ref"])
             except Exception:
                 continue
-            combined_elements.append({**item, "ref": refs.register(main_target, local_rid)})
+            if frame_box:
+                rect = item["rect"]
+                rect["x"] += round(frame_box["x"])
+                rect["y"] += round(frame_box["y"])
+                item["frameIndex"] = page.frames.index(target_frame)
+            combined_elements.append({**item, "ref": refs.register(target_frame, local_rid)})
 
         main_excerpt = str(collected.get("excerpt") or "").strip()
         extra_excerpts: list[str] = []
 
-        if len(combined_elements) < max_items:
+        if norm_scope != "subtree" and len(combined_elements) < max_items:
             child_frames = await self._iter_visible_child_frames(page)
             for frame_idx, (frame, fbox) in enumerate(child_frames, start=1):
                 if len(combined_elements) >= max_items:
@@ -1884,23 +2044,66 @@ class BrowserEngine:
         excerpt = raw_excerpt[:CONTEXT_MAX_EXCERPT_CHARS]
         return {"excerpt": excerpt, "elements": compact_elems}
 
-    async def _page_meta(self, page: Any) -> dict[str, Any]:
-        url = page.url or ""
-        if page in self._pending_dialogs:
-            title = ""
-        else:
-            try:
-                title = await asyncio.wait_for(page.title(), timeout=3.0)
-            except Exception:
-                title = ""
-        tabs, tab_details, active_idx = await self._collect_tabs_info(page)
-        return {
-            "url": url,
-            "title": title,
+    async def _page_meta(self, page: Any, *, new_pages=()) -> dict[str, Any]:
+        pages = self._valid_pages()
+        tabs, details, active_idx = await self._collect_tabs_info(page, pages)
+        meta = {
+            "url": page.url or "",
+            "title": details[active_idx]["title"] if details else "",
             "tabs": tabs,
-            "tabDetails": tab_details,
+            "tabDetails": details,
             "activeIndex": active_idx,
         }
+        if len(details) > 1 or new_pages:
+            # Retain the active page and most recent tabs even for long-lived sessions.
+            recent = [i for i in range(len(details)) if i != active_idx][-7:]
+            indexes = sorted([active_idx, *recent])
+            meta["tabsSummary"] = [
+                {**details[i], "title": details[i]["title"][:80], "url": details[i]["url"][:180]}
+                for i in indexes
+            ]
+        if new_pages:
+            meta["popups"] = [
+                {k: info[k] for k in ("index", "url", "title", "newFrom")}
+                for pg, info in zip(pages, details) if pg in new_pages and "newFrom" in info
+            ]
+        return meta
+
+    async def _type_keys(self, page, elem, text, should_clear, control_check, revision):
+        # Keyboard.type uses insertText for characters outside the US keyboard
+        # layout, skipping keydown/keyup. Chromium CDP emits trusted events for
+        # these too, so IME-style station pickers can update on every keyup.
+        cdp = None
+        if not text.isascii():
+            if hasattr(self._context, "new_cdp_session"):
+                cdp = await self._context.new_cdp_session(page)
+            elif elem and should_clear:
+                return await elem.fill(text, timeout=10_000)
+            else:
+                return await page.keyboard.type(text, delay=20)
+        try:
+            for char in text:
+                if control_check is not None:
+                    await control_check(revision)
+                if char.isascii():
+                    await page.keyboard.type(char, delay=20)
+                else:
+                    await cdp.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": char, "text": char})
+                    await asyncio.sleep(0.02)
+                    await cdp.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": char})
+        finally:
+            if cdp:
+                await cdp.detach()
+
+    async def _save_download(self, download) -> dict[str, str]:
+        suggested = download.suggested_filename
+        name = re.sub(r"[^\w.-]", "_", suggested.replace("\\", "/").split("/")[-1]).strip(".") or "download"
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        if self.downloads_dir.is_symlink():
+            raise ValueError("Cannot save to a symlinked downloads directory.")
+        path = self.downloads_dir / f"{secrets.token_hex(8)}-{name[-56:]}"
+        await download.save_as(str(path))
+        return {"path": str(path), "suggestedFilename": suggested, "url": download.url}
 
     @staticmethod
     def _role_locator_kwargs(args: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
@@ -1913,6 +2116,20 @@ class BrowserEngine:
             kwargs["exact"] = exact
         desc = f'role:{role_name}[name="{kwargs["name"]}"]' if "name" in kwargs else f"role:{role_name}"
         return role_name, kwargs, desc
+
+    def _locator_spec(self, args):
+        def pick(loc):
+            return loc.nth(args["_nth"]) if "_nth" in args else loc.first
+
+        if args.get("selector"):
+            sel = str(args["selector"])
+            return lambda fr: pick(fr.locator(sel)), f"selector:{sel}", "attached"
+        if args.get("role"):
+            role, kwargs, desc = self._role_locator_kwargs(args)
+            return lambda fr: pick(fr.get_by_role(role, **kwargs)), desc, "visible"
+        text = str(args["text"])
+        exact = _parse_bool_flag(args.get("exact"), False)
+        return lambda fr: pick(fr.get_by_text(text, exact=exact)), f"text:{text}", "visible"
 
     async def _wait_for_ref_state(
         self,
@@ -1960,60 +2177,61 @@ class BrowserEngine:
         desc: str,
         state: str,
         timeout_ms: int,
-    ) -> None:
-        child_frames = await self._iter_visible_child_frames(page)
-        if state == "hidden":
-            if not child_frames:
-                await make_locator(page).wait_for(state="hidden", timeout=timeout_ms)
-                return
-            deadline = time.monotonic() + (timeout_ms / 1000.0)
-            await make_locator(page).wait_for(state="hidden", timeout=timeout_ms)
-            for cf, _ in child_frames:
-                if self._is_frame_detached(cf):
-                    continue
-                rem_ms = int((deadline - time.monotonic()) * 1000)
-                if rem_ms <= 0:
-                    raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for {desc} to become hidden.")
-                try:
-                    await make_locator(cf).wait_for(state="hidden", timeout=rem_ms)
-                except Exception as err:
-                    if self._is_frame_detached(cf):
-                        continue
-                    raise err
-            return
-
-        # state == "visible"
-        if not child_frames:
-            await make_locator(page).wait_for(state="visible", timeout=timeout_ms)
-            return
-        deadline = time.monotonic() + (timeout_ms / 1000.0)
-        first_try_ms = min(timeout_ms, 500)
-        try:
-            await make_locator(page).wait_for(state="visible", timeout=first_try_ms)
-            return
-        except Exception as first_err:
-            if "timeout" not in str(first_err).lower():
-                raise
-        for cf, _ in child_frames:
-            if self._is_frame_detached(cf):
-                continue
-            rem_ms = int((deadline - time.monotonic()) * 1000)
-            if rem_ms <= 50:
-                break
+    ) -> tuple[Any, Any]:
+        """Use one deadline, preferring the main document before visible child frames."""
+        deadline = time.monotonic() + timeout_ms / 1000
+        main = getattr(page, "main_frame", None) or page
+        loc = make_locator(page)
+        has_frames = len(getattr(page, "frames", None) or []) > 1
+        if not has_frames or state == "hidden":
+            await loc.wait_for(state=state, timeout=timeout_ms)
+            if not has_frames:
+                return loc, main
+        else:
             try:
-                await make_locator(cf).wait_for(state="visible", timeout=min(400, rem_ms))
-                return
-            except Exception:
-                continue
-        rem_ms = int((deadline - time.monotonic()) * 1000)
-        if rem_ms > 100:
-            try:
-                await make_locator(page).wait_for(state="visible", timeout=rem_ms)
-                return
+                await loc.wait_for(state=state, timeout=min(timeout_ms, 80))
+                return loc, main
             except Exception as err:
                 if "timeout" not in str(err).lower():
                     raise
-        raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for {desc} to become visible.")
+
+        # Hidden means absent everywhere. For a positive match, revisit all
+        # visible frames so late-loading controls can still satisfy the wait.
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            try:
+                children = await asyncio.wait_for(self._iter_visible_child_frames(page), timeout=remaining)
+            except asyncio.TimeoutError:
+                children = []
+            candidates = [(make_locator(frame), frame) for frame, _ in children]
+            if state != "hidden":
+                candidates.append((loc, main))
+            while time.monotonic() < deadline:
+                for candidate, frame in candidates:
+                    if self._is_frame_detached(frame):
+                        continue
+                    remaining_ms = int((deadline - time.monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        break
+                    budget = remaining_ms if state == "hidden" or not children else min(100, remaining_ms)
+                    try:
+                        await candidate.wait_for(state=state, timeout=budget)
+                    except Exception as err:
+                        if self._is_frame_detached(frame):
+                            continue
+                        if "timeout" not in str(err).lower():
+                            raise
+                        if state == "hidden":
+                            raise
+                        continue
+                    if state != "hidden":
+                        return candidate, frame
+                else:
+                    if state == "hidden":
+                        return loc, main
+                    continue
+                break
+        raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for {desc} to become {state}.")
 
     async def _wait_for_url(
         self,
@@ -2042,12 +2260,7 @@ class BrowserEngine:
 
     async def _resolve_element_handle(self, page: Any, args: dict[str, Any]):
         """Resolve an ElementHandle via cross-frame __cdRefMap ref, CSS selector, or visible text."""
-        raw_timeout = args.get("timeout_ms")
-        if raw_timeout is None or raw_timeout == "":
-            timeout_ms = 3_500
-        else:
-            timeout_ms = max(200, min(60_000, int(raw_timeout)))
-
+        timeout_ms = _timeout_ms(args, 3500)
         main_frame = getattr(page, "main_frame", None) or page
 
         if args.get("ref") is not None:
@@ -2075,160 +2288,21 @@ class BrowserEngine:
                 raise ValueError(missing)
             return elem, f"ref:{ref_id}", target_frame
 
-        if args.get("selector"):
-            sel = str(args["selector"])
-            child_frames = await self._iter_visible_child_frames(page)
-            if not child_frames:
-                loc = page.locator(sel).first
-                try:
-                    await loc.wait_for(state="attached", timeout=timeout_ms)
-                except Exception as err:
-                    if "timeout" in str(err).lower():
-                        raise TimeoutError(
-                            f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for selector '{sel}'. "
-                            "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-                        ) from err
-                    raise
-                return await loc.element_handle(), f"selector:{sel}", main_frame
-
-            deadline = time.monotonic() + (timeout_ms / 1000.0)
-            first_try_ms = min(timeout_ms, 500)
-            try:
-                loc = page.locator(sel).first
-                await loc.wait_for(state="attached", timeout=first_try_ms)
-                return await loc.element_handle(), f"selector:{sel}", main_frame
-            except Exception as first_err:
-                if "timeout" not in str(first_err).lower():
-                    raise
-
-            for cf, _ in child_frames:
-                rem_ms = int((deadline - time.monotonic()) * 1000)
-                if rem_ms <= 50:
-                    break
-                try:
-                    c_loc = cf.locator(sel).first
-                    await c_loc.wait_for(state="attached", timeout=min(400, rem_ms))
-                    return await c_loc.element_handle(), f"selector:{sel}", cf
-                except Exception:
-                    continue
-
-            rem_ms = int((deadline - time.monotonic()) * 1000)
-            if rem_ms > 100:
-                try:
-                    loc = page.locator(sel).first
-                    await loc.wait_for(state="attached", timeout=rem_ms)
-                    return await loc.element_handle(), f"selector:{sel}", main_frame
-                except Exception as err:
-                    if "timeout" not in str(err).lower():
-                        raise
-            raise TimeoutError(
-                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for selector '{sel}'. "
-                "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+        if not any(args.get(k) for k in ("selector", "role", "text")):
+            return None, "", main_frame
+        make_locator, desc, state = self._locator_spec(args)
+        try:
+            loc, frame = await self._wait_for_locator_state(
+                page, make_locator=make_locator, desc=desc, state=state, timeout_ms=timeout_ms,
             )
-
-        if args.get("role"):
-            role_name, role_kwargs, role_desc = self._role_locator_kwargs(args)
-            child_frames = await self._iter_visible_child_frames(page)
-            if not child_frames:
-                loc = page.get_by_role(role_name, **role_kwargs).first
-                try:
-                    await loc.wait_for(state="visible", timeout=timeout_ms)
-                except Exception as err:
-                    if "timeout" in str(err).lower():
-                        raise TimeoutError(
-                            f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for {role_desc}. "
-                            "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-                        ) from err
-                    raise
-                return await loc.element_handle(), role_desc, main_frame
-
-            deadline = time.monotonic() + (timeout_ms / 1000.0)
-            first_try_ms = min(timeout_ms, 500)
-            try:
-                loc = page.get_by_role(role_name, **role_kwargs).first
-                await loc.wait_for(state="visible", timeout=first_try_ms)
-                return await loc.element_handle(), role_desc, main_frame
-            except Exception as first_err:
-                if "timeout" not in str(first_err).lower():
-                    raise
-
-            for cf, _ in child_frames:
-                rem_ms = int((deadline - time.monotonic()) * 1000)
-                if rem_ms <= 50:
-                    break
-                try:
-                    c_loc = cf.get_by_role(role_name, **role_kwargs).first
-                    await c_loc.wait_for(state="visible", timeout=min(400, rem_ms))
-                    return await c_loc.element_handle(), role_desc, cf
-                except Exception:
-                    continue
-
-            rem_ms = int((deadline - time.monotonic()) * 1000)
-            if rem_ms > 100:
-                try:
-                    loc = page.get_by_role(role_name, **role_kwargs).first
-                    await loc.wait_for(state="visible", timeout=rem_ms)
-                    return await loc.element_handle(), role_desc, main_frame
-                except Exception as err:
-                    if "timeout" not in str(err).lower():
-                        raise
+            return await asyncio.wait_for(loc.element_handle(), timeout=timeout_ms / 1000), desc, frame
+        except Exception as err:
+            if "timeout" not in str(err).lower() and not isinstance(err, TimeoutError):
+                raise
             raise TimeoutError(
-                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for {role_desc}. "
+                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for {desc}. "
                 "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-            )
-
-        if args.get("text"):
-            txt = str(args["text"])
-            child_frames = await self._iter_visible_child_frames(page)
-            if not child_frames:
-                loc = page.get_by_text(txt, exact=False).first
-                try:
-                    await loc.wait_for(state="visible", timeout=timeout_ms)
-                except Exception as err:
-                    if "timeout" in str(err).lower():
-                        raise TimeoutError(
-                            f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for visible text '{txt}'. "
-                            "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-                        ) from err
-                    raise
-                return await loc.element_handle(), f"text:{txt}", main_frame
-
-            deadline = time.monotonic() + (timeout_ms / 1000.0)
-            first_try_ms = min(timeout_ms, 500)
-            try:
-                loc = page.get_by_text(txt, exact=False).first
-                await loc.wait_for(state="visible", timeout=first_try_ms)
-                return await loc.element_handle(), f"text:{txt}", main_frame
-            except Exception as first_err:
-                if "timeout" not in str(first_err).lower():
-                    raise
-
-            for cf, _ in child_frames:
-                rem_ms = int((deadline - time.monotonic()) * 1000)
-                if rem_ms <= 50:
-                    break
-                try:
-                    c_loc = cf.get_by_text(txt, exact=False).first
-                    await c_loc.wait_for(state="visible", timeout=min(400, rem_ms))
-                    return await c_loc.element_handle(), f"text:{txt}", cf
-                except Exception:
-                    continue
-
-            rem_ms = int((deadline - time.monotonic()) * 1000)
-            if rem_ms > 100:
-                try:
-                    loc = page.get_by_text(txt, exact=False).first
-                    await loc.wait_for(state="visible", timeout=rem_ms)
-                    return await loc.element_handle(), f"text:{txt}", main_frame
-                except Exception as err:
-                    if "timeout" not in str(err).lower():
-                        raise
-            raise TimeoutError(
-                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for visible text '{txt}'. "
-                "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
-            )
-
-        return None, "", main_frame
+            ) from err
 
     @staticmethod
     async def _describe_target(target: Any, locator: str, expression: str = TARGET_DESCRIPTION_JS) -> str:
@@ -2400,6 +2474,15 @@ class BrowserEngine:
                 }
             except Exception as err:
                 msg = str(err)
+                if action == "wait" and ("timeout" in msg.lower() or isinstance(err, TimeoutError)):
+                    msg = (msg[:350] + " 若元素未出现，请勿猜测选择器死等，请改用 snapshot 检查当前页面"
+                           "或检查 tabsSummary 是否打开了新标签页。")
+                if action == "click" and "intercepts pointer events" in msg:
+                    line = next(line for line in reversed(msg.splitlines()) if "intercepts pointer events" in line)
+                    tags = re.findall(r"<[a-zA-Z][^>]*>", line)
+                    blocker = " inside ".join(tag[:140] for tag in tags[:2]) or "overlay"
+                    msg = (f"Blocked by overlapping element {blocker} (intercepts pointer events). "
+                           "Press Escape, select an option inside the popup, or close the overlay first.")
                 if _is_page_crashed_error(err):
                     bad_page = self._active_page
                     self._log_crash_event(f"dispatch:{action}", err)
@@ -2421,6 +2504,16 @@ class BrowserEngine:
         control_check: ControlCheckFn | None,
         revision: int | None,
     ) -> dict[str, Any]:
+        if action == "upload":
+            _upload_paths(args)  # Reject unsafe input before touching the browser.
+        if action in ("fill", "type") and "submit" in args:
+            args = {**args, "submit": _parse_bool_flag(args["submit"], False)}
+        if action in ("fill", "type") and args.get("value") is None and args.get("content") is None:
+            # Historical text-only calls type into the focused field.
+            args = dict(args)
+            args["value"] = args.pop("text", None)
+        if action in ("click", "fill", "type", "press", "hover", "scroll", "select", "upload", "wait"):
+            args = _parse_target(args)
         observe_current = bool(args.get("observe_current"))
         page = await self._get_active_page(observe_current=observe_current and action not in ("switch_tab", "new_tab"))
         overlay_hint: dict[str, Any] | None = None
@@ -2435,6 +2528,10 @@ class BrowserEngine:
                 "call browser(action='dialog', accept=true|false) to handle it first.",
                 pending_info,
             )
+
+        track_pages = action in ("click", "press") or (action in ("type", "fill") and args.get("submit"))
+        if track_pages:
+            before_pages = self._valid_pages()
 
         if action == "open":
             url = _normalize_url(args.get("url") or args.get("target") or "")
@@ -2490,7 +2587,7 @@ class BrowserEngine:
         elif action == "snapshot":
             max_items = int(args.get("max_elements") or 220)
             scope = str(args.get("scope") or "full_page").strip().lower()
-            collected = await self._collect_page_snapshot(page, max_items=max_items, scope=scope)
+            collected = await self._collect_page_snapshot(page, max_items=max_items, scope=scope, root=args.get("root"))
             meta = await self._page_meta(page)
             formatted = _format_snapshot_lines(collected, meta["url"], meta["title"])
             out = {
@@ -2502,6 +2599,7 @@ class BrowserEngine:
                 "count": len(collected.get("elements") or []),
                 "elements": collected.get("elements") or [],
                 "snapshot": formatted,
+                "excerpt": collected.get("excerpt", ""),
                 "width": self.width,
                 "height": self.height,
                 "viewport": collected.get("viewport"),
@@ -2516,22 +2614,23 @@ class BrowserEngine:
             out = {"ok": True, "action": "read", **(await self._page_meta(page)), "text": text}
 
         elif action == "click":
-            before_pages = set(self._valid_pages())
+            self._last_download.pop(page, None)
+            click_timeout = _timeout_ms(args, 4000)
             button = str(args.get("button") or "left")
             double = bool(args.get("double"))
             dialog_triggered = False
             if args.get("ref") is not None or args.get("selector") or args.get("role") or args.get("text"):
                 elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
                 try:
-                    await elem.scroll_into_view_if_needed(timeout=5000)
+                    await elem.scroll_into_view_if_needed(timeout=click_timeout)
                     target_desc = await self._describe_target(elem, target_desc)
                     overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     if control_check is not None:
                         await control_check(revision)
                     click_coro = (
-                        elem.dblclick(button=button, timeout=10_000)
+                        elem.dblclick(button=button, timeout=click_timeout)
                         if double
-                        else elem.click(button=button, timeout=10_000)
+                        else elem.click(button=button, timeout=click_timeout)
                     )
                     dialog_triggered, _ = await self._await_with_dialog_guard(page, click_coro)
                 finally:
@@ -2551,73 +2650,59 @@ class BrowserEngine:
             else:
                 raise ValueError("click requires ref, selector, role, text, or x/y coordinates.")
 
-            if not dialog_triggered and page not in self._pending_dialogs:
-                await asyncio.sleep(0.15)
-            after_pages = self._valid_pages()
-            new_pages = [p for p in after_pages if p not in before_pages]
-            if new_pages:
-                self._active_page = new_pages[-1]
-                page = self._active_page
-            out = {"ok": True, "action": "click", "target": target_desc, **(await self._page_meta(page))}
+            out = {"ok": True, "action": "click", "target": target_desc}
 
         elif action in ("fill", "type"):
             text_val = args.get("value")
             if text_val is None:
                 text_val = args.get("content")
             if text_val is None:
-                text_val = args.get("text")
-            if text_val is None:
                 raise ValueError(f"{action} requires a 'value' string.")
             text_val = str(text_val)
-            should_clear = True if action == "fill" else bool(args.get("clear", True))
-            has_target = args.get("ref") is not None or bool(args.get("selector")) or bool(args.get("role"))
+            has_target = args.get("ref") is not None or any(args.get(k) for k in ("selector", "role", "text"))
+            should_clear = _parse_bool_flag(args.get("clear"), has_target)
             dialog_triggered = False
-
-            if has_target:
-                elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
-                try:
+            elem = None
+            try:
+                if has_target:
+                    elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
+                    if control_check is not None:
+                        await control_check(revision)
                     await elem.scroll_into_view_if_needed(timeout=5000)
                     target_desc = await self._describe_target(elem, target_desc)
                     overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
-                    if control_check is not None:
-                        await control_check(revision)
-                    if should_clear:
-                        try:
-                            dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.fill(text_val, timeout=10_000))
-                        except Exception:
-                            dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.click(timeout=5000))
-                            if not dialog_triggered:
-                                await page.keyboard.press("Control+a")
-                                await page.keyboard.press("Backspace")
-                                dialog_triggered, _ = await self._await_with_dialog_guard(
-                                    page,
-                                    page.keyboard.type(text_val, delay=15),
-                                )
-                    else:
-                        dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.click(timeout=5000))
-                        if not dialog_triggered:
-                            dialog_triggered, _ = await self._await_with_dialog_guard(
-                                page,
-                                page.keyboard.type(text_val, delay=15),
-                            )
-                finally:
-                    await self._safe_dispose_elem(elem, dialog_pending=dialog_triggered or (page in self._pending_dialogs))
-            else:
-                target_desc = await self._describe_target(
-                    page, "focused", f"() => ({TARGET_DESCRIPTION_JS})(document.activeElement)",
-                )
+                else:
+                    target_desc = await self._describe_target(
+                        page, "focused", f"() => ({TARGET_DESCRIPTION_JS})(document.activeElement)",
+                    )
                 if control_check is not None:
                     await control_check(revision)
-                if args.get("clear") is True:
-                    await page.keyboard.press("Control+a")
-                    await page.keyboard.press("Backspace")
-                dialog_triggered, _ = await self._await_with_dialog_guard(page, page.keyboard.type(text_val, delay=15))
+                if elem and action == "fill":
+                    if hasattr(elem, "get_attribute") and await elem.get_attribute("readonly") is not None:
+                        raise ValueError("Input is readonly. Click the calendar or use evaluate to remove readonly first.")
+                    dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.fill(text_val, timeout=10_000))
+                else:
+                    if elem:
+                        dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.click(timeout=4000))
+                    if not dialog_triggered:
+                        if control_check is not None:
+                            await control_check(revision)
+                        if should_clear:
+                            await page.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+                            await page.keyboard.press("Backspace")
+                        typing = self._type_keys(page, elem, text_val, should_clear, control_check, revision)
+                        dialog_triggered, _ = await self._await_with_dialog_guard(page, typing)
+            finally:
+                if elem:
+                    await self._safe_dispose_elem(elem, dialog_pending=dialog_triggered or page in self._pending_dialogs)
 
             if args.get("submit") and not dialog_triggered and page not in self._pending_dialogs:
-                dialog_triggered, _ = await self._await_with_dialog_guard(page, page.keyboard.press("Enter"))
-                if not dialog_triggered:
-                    await asyncio.sleep(0.15)
-            out = {"ok": True, "action": action, "target": target_desc, "length": len(text_val), **(await self._page_meta(page))}
+                await asyncio.sleep(0.15)
+                if control_check is not None:
+                    await control_check(revision)
+                if page not in self._pending_dialogs:
+                    await self._await_with_dialog_guard(page, page.keyboard.press("Enter"))
+            out = {"ok": True, "action": action, "target": target_desc, "length": len(text_val)}
 
         elif action == "press":
             key = str(args.get("key") or args.get("keys") or "").strip()
@@ -2641,7 +2726,7 @@ class BrowserEngine:
                     await self._safe_dispose_elem(elem, dialog_pending=page in self._pending_dialogs)
             else:
                 await self._await_with_dialog_guard(page, page.keyboard.press(key))
-            out = {"ok": True, "action": "press", "key": key, **(await self._page_meta(page))}
+            out = {"ok": True, "action": "press", "key": key}
 
         elif action == "scroll":
             direction = str(args.get("direction") or "down").lower()
@@ -2658,7 +2743,7 @@ class BrowserEngine:
             else:
                 raise ValueError(f"Invalid scroll direction: {direction}")
 
-            if args.get("ref") is not None or args.get("selector") or args.get("role"):
+            if args.get("ref") is not None or args.get("selector") or args.get("role") or args.get("text"):
                 elem, _, elem_frame = await self._resolve_element_handle(page, args)
                 try:
                     overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
@@ -2705,19 +2790,25 @@ class BrowserEngine:
             out = {"ok": True, "action": "select", "target": target_desc, "selected": selected, **(await self._page_meta(page))}
 
         elif action == "upload":
-            paths = args.get("paths") or ([] if not args.get("path") else [args["path"]])
-            if not paths:
-                raise ValueError("upload requires paths list.")
-            if args.get("ref") is not None or args.get("selector") or args.get("role"):
-                elem, target_desc, _ = await self._resolve_element_handle(page, args)
-            else:
-                loc = page.locator('input[type="file"]').first
-                elem = await loc.element_handle(timeout=10_000)
-                target_desc = 'input[type="file"]'
-            if elem is None:
-                raise ValueError("No file input element found.")
+            if args.get("ref") is None and not any(args.get(k) for k in ("selector", "role", "text")):
+                args = {**args, "selector": 'input[type="file"]', "timeout_ms": 10_000}
+            elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
             try:
-                await elem.set_input_files([str(p) for p in paths])
+                overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
+                direct = await elem.evaluate("el => el.tagName === 'INPUT' && el.type === 'file'")
+                if control_check is not None:
+                    await control_check(revision)
+                if direct:
+                    paths = _upload_paths(args)
+                    await elem.set_input_files(paths)
+                else:
+                    async with page.expect_file_chooser(timeout=5000) as info:
+                        await elem.click(timeout=4000)
+                    chooser = await info.value
+                    if control_check is not None:
+                        await control_check(revision)
+                    paths = _upload_paths(args)
+                    await chooser.set_files(paths)
             finally:
                 await self._safe_dispose_elem(elem)
             out = {"ok": True, "action": "upload", "target": target_desc, "count": len(paths), **(await self._page_meta(page))}
@@ -2963,59 +3054,36 @@ class BrowserEngine:
             out = {"ok": True, "action": "reload", **(await self._page_meta(page))}
 
         elif action == "wait":
-            raw_timeout = args.get("timeout_seconds")
-            timeout_s = 15.0 if (raw_timeout is None or raw_timeout == "") else max(0.1, min(30.0, float(raw_timeout)))
-            timeout_ms = int(timeout_s * 1000)
+            timeout_ms = _timeout_ms(args, 8000)
             state = str(args.get("state") or "visible").strip().lower()
             if state not in WAIT_ALLOWED_STATES:
                 raise ValueError(f"Invalid wait state '{state}'. Use 'visible' or 'hidden'.")
-
             wait_url = str(args.get("url") or "").strip()
-            has_ref = args.get("ref") is not None
-            has_selector = bool(args.get("selector"))
-            has_role = bool(args.get("role"))
-            has_text = bool(args.get("text"))
-            deadline = time.monotonic() + timeout_s
+            condition = str(args.get("condition") or "").strip()
+            deadline = time.monotonic() + timeout_ms / 1000
+
+            def remaining_ms():
+                return max(1, round((deadline - time.monotonic()) * 1000))
 
             if wait_url:
-                await self._wait_for_url(page, wait_url, timeout_s, control_check, revision)
-
-            if has_ref or has_selector or has_role or has_text:
-                rem_s = max(0.05, deadline - time.monotonic())
-                rem_ms = int(rem_s * 1000)
-                if has_ref:
-                    await self._wait_for_ref_state(page, int(args["ref"]), state, rem_s, control_check, revision)
-                elif has_selector:
-                    sel = str(args["selector"])
-                    await self._wait_for_locator_state(
-                        page,
-                        make_locator=lambda fr: fr.locator(sel).first,
-                        desc=f"selector '{sel}'",
-                        state=state,
-                        timeout_ms=rem_ms,
-                    )
-                elif has_role:
-                    role_name, role_kwargs, role_desc = self._role_locator_kwargs(args)
-                    await self._wait_for_locator_state(
-                        page,
-                        make_locator=lambda fr: fr.get_by_role(role_name, **role_kwargs).first,
-                        desc=role_desc,
-                        state=state,
-                        timeout_ms=rem_ms,
-                    )
-                elif has_text:
-                    txt = str(args["text"])
-                    await self._wait_for_locator_state(
-                        page,
-                        make_locator=lambda fr: fr.get_by_text(txt, exact=False).first,
-                        desc=f"text '{txt}'",
-                        state=state,
-                        timeout_ms=rem_ms,
-                    )
-            elif not wait_url:
+                await self._wait_for_url(page, wait_url, timeout_ms / 1000, control_check, revision)
+            if condition:
+                handle = await _interruptible(
+                    page.wait_for_function(condition, timeout=remaining_ms()), control_check, revision,
+                )
+                if handle is not None:
+                    await handle.dispose()
+            if args.get("ref") is not None:
+                await self._wait_for_ref_state(page, int(args["ref"]), state, remaining_ms() / 1000, control_check, revision)
+            elif args.get("selector") or args.get("role") or args.get("text"):
+                make_locator, desc, _ = self._locator_spec(args)
+                await _interruptible(self._wait_for_locator_state(
+                    page, make_locator=make_locator, desc=desc, state=state, timeout_ms=remaining_ms(),
+                ), control_check, revision)
+            elif not wait_url and not condition:
                 raw_sec = args.get("seconds")
                 sec = 1.0 if (raw_sec is None or raw_sec == "") else max(0.0, min(30.0, float(raw_sec)))
-                await asyncio.sleep(sec)
+                await _interruptible(asyncio.sleep(sec), control_check, revision)
 
             out = {"ok": True, "action": "wait", "state": state, **(await self._page_meta(page))}
             if wait_url:
@@ -3026,6 +3094,31 @@ class BrowserEngine:
 
         else:
             raise ValueError(f"Unknown browser action '{action}'.")
+
+        if action in ("click", "press", "type", "fill"):
+            new_pages = []
+            if track_pages:
+                if page not in self._pending_dialogs:
+                    await asyncio.sleep(0.15)
+                after_pages = self._valid_pages()
+                new_pages = [p for p in after_pages if p not in before_pages]
+                for popup in new_pages:
+                    self._opened_from[popup] = before_pages.index(page)
+                if action == "click":
+                    download = self._last_download.pop(page, None)
+                    if download:
+                        out["download"] = await self._save_download(download)
+                if new_pages and (_parse_bool_flag(args.get("follow_popup"), False) or page not in after_pages):
+                    if control_check is not None:
+                        await control_check(revision)
+                    page = self._active_page = new_pages[-1]
+                    await page.bring_to_front()
+                    if page not in self._pending_dialogs:
+                        try:
+                            await page.wait_for_load_state("domcontentloaded", timeout=2000)
+                        except Exception:
+                            pass  # Return available context even during slow navigations.
+            out.update(await self._page_meta(page, new_pages=new_pages))
 
         if auto_dismissed_dialog is not None:
             out["autoDismissedDialog"] = auto_dismissed_dialog
