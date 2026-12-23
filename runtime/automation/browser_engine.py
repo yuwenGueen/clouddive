@@ -11,6 +11,7 @@ Key design choices:
 from __future__ import annotations
 
 import asyncio
+import base64
 from itertools import count
 import json
 import math
@@ -18,10 +19,13 @@ import os
 from pathlib import Path
 import re
 import secrets
+import struct
 import sys
 import time
 from typing import Any, Awaitable, Callable
-from urllib.parse import urlparse
+import urllib.error
+from urllib.parse import quote, urlparse
+import urllib.request
 
 try:
     from . import HandoffInterrupted
@@ -225,6 +229,8 @@ SNAPSHOT_COLLECTOR_JS = r"""
 
 DESKTOP_WIDTH = 1280
 DESKTOP_HEIGHT = 800
+DEFAULT_CDP_CONNECT_TIMEOUT_MS = 8_000
+CDP_TARGET_PROBE_TIMEOUT_S = 1.2
 OVERLAY_PROBE_TIMEOUT_S = 0.6
 CONTEXT_COLLECT_TIMEOUT_S = 1.5
 CONTEXT_MAX_EXCERPT_CHARS = 1200
@@ -981,6 +987,424 @@ class _PageRefs:
         return local[local_id]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve_cdp_connect_timeout_ms() -> int:
+    raw = str(os.environ.get("CLOUDDIVE_CDP_CONNECT_TIMEOUT_MS") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            return max(2_000, min(30_000, val))
+        except ValueError:
+            pass
+    return DEFAULT_CDP_CONNECT_TIMEOUT_MS
+
+
+def _is_cdp_connect_timeout_error(err: BaseException) -> bool:
+    if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    return bool(re.search(r"timeout|timed out", str(err or ""), re.IGNORECASE))
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("127.0.0.1", "localhost", "::1")
+
+
+def _sanitize_cdp_target_url(raw_url: str | None) -> str:
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return "about:blank"
+    try:
+        parsed = urlparse(raw)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            path = parsed.path or "/"
+            if len(path) > 64:
+                path = path[:63] + "…"
+            return f"{parsed.scheme}://{parsed.netloc}{path}"
+        return parsed.scheme + ":" + (parsed.path[:40] if parsed.path else "")
+    except Exception:
+        return raw[:60]
+
+
+def _cdp_http_request_sync(
+    cdp_base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    timeout_s: float = 2.0,
+) -> tuple[int, str]:
+    parsed = urlparse(cdp_base_url)
+    if parsed.scheme not in ("http", "https") or not _is_loopback_host(parsed.hostname):
+        raise ValueError(f"Refusing non-loopback CDP endpoint: {cdp_base_url}")
+    base = f"{parsed.scheme}://{parsed.netloc}"
+    url = base + (path if path.startswith("/") else "/" + path)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+    req = urllib.request.Request(url, method=method.upper())
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+            return int(status), body
+    except urllib.error.HTTPError as exc:
+        body = exc.read(65536).decode("utf-8", errors="replace") if exc.fp else ""
+        return int(exc.code), body
+
+
+async def _cdp_http_request(
+    cdp_base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    timeout_s: float = 2.0,
+) -> tuple[int, str]:
+    return await asyncio.wait_for(
+        asyncio.to_thread(_cdp_http_request_sync, cdp_base_url, path, method=method, timeout_s=timeout_s),
+        timeout=timeout_s + 0.5,
+    )
+
+
+def _encode_ws_client_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    length = len(payload)
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    mask = secrets.token_bytes(4)
+    header.extend(mask)
+    masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+    return bytes(header) + masked
+
+
+async def _read_ws_frame(reader: asyncio.StreamReader) -> tuple[int, bool, bytes]:
+    head = await reader.readexactly(2)
+    b0, b1 = head[0], head[1]
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    if length > 4 * 1024 * 1024:
+        raise ValueError("CDP WebSocket frame too large")
+    mask = await reader.readexactly(4) if masked else b""
+    data = await reader.readexactly(length) if length else b""
+    if masked:
+        data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+    return opcode, fin, data
+
+
+async def _cdp_ws_exchange(
+    ws_url: str,
+    commands: list[dict[str, Any]],
+    *,
+    await_ids: set[int] | None = None,
+    timeout_s: float = CDP_TARGET_PROBE_TIMEOUT_S,
+) -> dict[int, dict[str, Any]]:
+    """Minimal pure-stdlib RFC-6455 CDP JSON-RPC exchange restricted to loopback."""
+    parsed = urlparse(ws_url)
+    if parsed.scheme != "ws" or not _is_loopback_host(parsed.hostname):
+        raise ValueError(f"Refusing non-loopback CDP WebSocket URL: {ws_url}")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path += "?" + parsed.query
+
+    want_ids = (
+        {int(c["id"]) for c in commands if "id" in c}
+        if await_ids is None
+        else set(await_ids)
+    )
+
+    async def _run() -> dict[int, dict[str, Any]]:
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            req = (
+                f"GET {target_path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+            writer.write(req)
+            await writer.drain()
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            status_line = raw_head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            if " 101 " not in status_line:
+                raise RuntimeError(f"CDP WebSocket handshake rejected: {status_line}")
+
+            for cmd in commands:
+                writer.write(_encode_ws_client_frame(json.dumps(cmd).encode("utf-8"), opcode=0x1))
+            await writer.drain()
+
+            if not want_ids:
+                return {}
+
+            replies: dict[int, dict[str, Any]] = {}
+            frag_buf = bytearray()
+            frag_opcode = 0
+            while len(replies) < len(want_ids):
+                opcode, fin, payload = await _read_ws_frame(reader)
+                if opcode == 0x8:  # close
+                    break
+                if opcode == 0x9:  # ping -> pong
+                    writer.write(_encode_ws_client_frame(payload[:125], opcode=0xA))
+                    await writer.drain()
+                    continue
+                if opcode == 0xA:  # pong
+                    continue
+                if opcode == 0x0:  # continuation
+                    frag_buf.extend(payload)
+                    if not fin:
+                        continue
+                    opcode = frag_opcode
+                    payload = bytes(frag_buf)
+                    frag_buf.clear()
+                    frag_opcode = 0
+                elif not fin:
+                    frag_opcode = opcode
+                    frag_buf = bytearray(payload)
+                    continue
+                if opcode != 0x1:
+                    continue
+                try:
+                    msg = json.loads(payload.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if isinstance(msg, dict) and isinstance(msg.get("id"), int) and msg["id"] in want_ids:
+                    replies[msg["id"]] = msg
+            return replies
+        finally:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.3)
+            except Exception:
+                pass
+
+    return await asyncio.wait_for(_run(), timeout=timeout_s)
+
+
+async def _probe_cdp_page_target(
+    target: dict[str, Any],
+    *,
+    timeout_s: float = CDP_TARGET_PROBE_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Probe the exact CDP handshake calls Playwright blocks on during connect_over_cdp."""
+    tid = str(target.get("id") or "")
+    ws_url = str(target.get("webSocketDebuggerUrl") or "")
+    url = str(target.get("url") or "")
+    t0 = time.monotonic()
+    if not ws_url:
+        return {"ok": False, "id": tid, "url": url, "reason": "missing_ws_url"}
+    try:
+        # Step 1: Page.enable + Page.getFrameTree
+        r1 = await _cdp_ws_exchange(
+            ws_url,
+            [
+                {"id": 1, "method": "Page.enable"},
+                {"id": 2, "method": "Page.getFrameTree"},
+            ],
+            await_ids={1, 2},
+            timeout_s=max(0.4, timeout_s * 0.5),
+        )
+        frame_id = (
+            (((r1.get(2) or {}).get("result") or {}).get("frameTree") or {}).get("frame") or {}
+        ).get("id") or tid
+        # Step 2: Runtime.enable + Page.createIsolatedWorld + Runtime.evaluate
+        # (exact CDP commands Playwright blocks on during connect_over_cdp)
+        rem = max(0.4, timeout_s - (time.monotonic() - t0))
+        r2 = await _cdp_ws_exchange(
+            ws_url,
+            [
+                {"id": 3, "method": "Runtime.enable"},
+                {
+                    "id": 4,
+                    "method": "Page.createIsolatedWorld",
+                    "params": {
+                        "frameId": frame_id,
+                        "worldName": "__clouddive_cdp_probe__",
+                        "grantUniveralAccess": True,
+                    },
+                },
+                {
+                    "id": 5,
+                    "method": "Runtime.evaluate",
+                    "params": {"expression": "1", "returnByValue": True},
+                },
+            ],
+            await_ids={3, 4, 5},
+            timeout_s=rem,
+        )
+        ok = (3 in r2) and (4 in r2) and (5 in r2) and ("error" not in (r2.get(4) or {}))
+        return {
+            "ok": ok,
+            "id": tid,
+            "url": url,
+            "ms": int((time.monotonic() - t0) * 1000),
+            **({} if ok else {"reason": "isolated_world_error"}),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "id": tid,
+            "url": url,
+            "ms": int((time.monotonic() - t0) * 1000),
+            "reason": type(exc).__name__,
+        }
+
+
+async def _unstick_cdp_page_target(target: dict[str, Any], *, timeout_s: float = 1.0) -> bool:
+    """Non-destructively abort infinite pending loads or stray modal dialogs on a stuck tab."""
+    ws_url = str(target.get("webSocketDebuggerUrl") or "")
+    if not ws_url:
+        return False
+    try:
+        await _cdp_ws_exchange(
+            ws_url,
+            [
+                {"id": 1, "method": "Page.stopLoading"},
+                {"id": 2, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}},
+            ],
+            await_ids={1},
+            timeout_s=timeout_s,
+        )
+        return True
+    except Exception:
+        # Even if waiting for id=1 timed out, fire-and-forget stopLoading best-effort.
+        try:
+            await _cdp_ws_exchange(
+                ws_url,
+                [{"id": 1, "method": "Page.stopLoading"}],
+                await_ids=set(),
+                timeout_s=0.6,
+            )
+            return True
+        except Exception:
+            return False
+
+
+def _looks_like_pending_navigation_target(target: dict[str, Any]) -> bool:
+    url = str(target.get("url") or "").strip()
+    title = str(target.get("title") or "").strip()
+    if not url or url == "about:blank" or url.startswith(("chrome://", "devtools://")):
+        return False
+    if not title:
+        return True
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        norm_title = title.lower().lstrip("www.")
+        norm_host = host.lstrip("www.")
+        if norm_host and (norm_title == norm_host or title.startswith(("http://", "https://"))):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def recover_stuck_cdp_targets(
+    cdp_url: str,
+    *,
+    close_if_still_stuck: bool = False,
+    probe_timeout_s: float = CDP_TARGET_PROBE_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Detect and unstick Chrome page targets that block Playwright connect_over_cdp."""
+    summary: dict[str, Any] = {
+        "acted": False,
+        "phase": "close" if close_if_still_stuck else "stop_loading",
+        "totalPages": 0,
+        "stuckCount": 0,
+        "stopped": [],
+        "closed": [],
+    }
+    try:
+        status, raw = await _cdp_http_request(cdp_url, "/json/list", method="GET", timeout_s=2.0)
+        if status != 200:
+            return summary
+        targets = json.loads(raw)
+        if not isinstance(targets, list):
+            return summary
+    except Exception:
+        return summary
+
+    page_targets = [
+        t for t in targets
+        if isinstance(t, dict)
+        and t.get("type") == "page"
+        and t.get("id")
+        and t.get("webSocketDebuggerUrl")
+        and not str(t.get("url") or "").startswith("devtools://")
+    ]
+    summary["totalPages"] = len(page_targets)
+    if not page_targets:
+        return summary
+
+    probes = await asyncio.gather(
+        *(_probe_cdp_page_target(t, timeout_s=probe_timeout_s) for t in page_targets),
+        return_exceptions=False,
+    )
+    stuck_targets = [t for t, pr in zip(page_targets, probes) if not pr.get("ok")]
+    summary["stuckCount"] = len(stuck_targets)
+
+    if not close_if_still_stuck:
+        candidates = stuck_targets or [t for t in page_targets if _looks_like_pending_navigation_target(t)]
+        if not candidates:
+            return summary
+        results = await asyncio.gather(
+            *(_unstick_cdp_page_target(t) for t in candidates),
+            return_exceptions=False,
+        )
+        for t, sent in zip(candidates, results):
+            if sent:
+                safe_url = _sanitize_cdp_target_url(t.get("url"))
+                summary["stopped"].append({"id": str(t["id"]), "url": safe_url})
+        summary["acted"] = bool(summary["stopped"])
+        if summary["acted"]:
+            urls = ", ".join(item["url"] for item in summary["stopped"])
+            print(f"[clouddive-browser] cdp_connect_recovery(stop_loading): {urls}", file=sys.stderr, flush=True)
+        return summary
+
+    # Phase B: surgically close ONLY targets confirmed unresponsive even after stopLoading
+    # (or still stuck in pending navigation after Phase A failed to unstick connect_over_cdp).
+    to_close = stuck_targets or [t for t in page_targets if _looks_like_pending_navigation_target(t)]
+    if not to_close:
+        return summary
+    if len(to_close) >= len(page_targets):
+        # Keep Chrome alive with a clean about:blank tab before closing the last wedged tab.
+        try:
+            st, _ = await _cdp_http_request(cdp_url, "/json/new?about:blank", method="PUT", timeout_s=2.0)
+            if st >= 400:
+                await _cdp_http_request(cdp_url, "/json/new?about:blank", method="GET", timeout_s=2.0)
+        except Exception:
+            pass
+    for t in to_close:
+        tid = str(t["id"])
+        try:
+            st, _ = await _cdp_http_request(cdp_url, f"/json/close/{quote(tid, safe='')}", method="GET", timeout_s=2.0)
+            if st < 400:
+                safe_url = _sanitize_cdp_target_url(t.get("url"))
+                summary["closed"].append({"id": tid, "url": safe_url})
+        except Exception:
+            continue
+    summary["acted"] = bool(summary["closed"])
+    if summary["acted"]:
+        urls = ", ".join(item["url"] for item in summary["closed"])
+        print(f"[clouddive-browser] cdp_connect_recovery(closed_unresponsive): {urls}", file=sys.stderr, flush=True)
+    return summary
+
+
 class BrowserEngine:
     """Async Playwright/CDP engine with in-memory reference table and resilient reconnect."""
 
@@ -1016,6 +1440,7 @@ class BrowserEngine:
         # Share one monotonically increasing sequence so a stale ref cannot hit another tab.
         self._next_global_ref = count(1)
         self._frame_ref_maps: dict[Any, _PageRefs] = {}
+        self._last_cdp_recovery: dict[str, Any] | None = None
         self._lock = asyncio.Lock()
 
     def set_resolution(self, width: int, height: int) -> None:
@@ -1509,18 +1934,53 @@ class BrowserEngine:
             await fresh_page.goto(url, wait_until=wait_until, timeout=timeout_ms)
             return fresh_page, True
 
-    async def _ensure_connected(self):
-        if self.connected and self._context is not None:
-            return
+    async def _connect_over_cdp_once(self, timeout_ms: int) -> None:
         await self._reset_connection()
         from playwright.async_api import async_playwright
 
         self._playwright = await async_playwright().start()
         try:
-            self._browser = await self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=15_000)
+            self._browser = await self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=timeout_ms)
         except Exception:
             await self._reset_connection()
             raise
+
+    async def _ensure_connected(self):
+        if self.connected and self._context is not None:
+            return
+        timeout_ms = _resolve_cdp_connect_timeout_ms()
+        self._last_cdp_recovery = None
+        try:
+            await self._connect_over_cdp_once(timeout_ms)
+        except Exception as first_err:
+            if not _is_cdp_connect_timeout_error(first_err):
+                raise
+            # Phase A: non-destructively abort stuck pending loads / modal dialogs on wedged tabs.
+            rec_a = await recover_stuck_cdp_targets(self.cdp_url, close_if_still_stuck=False)
+            self._last_cdp_recovery = rec_a
+            connected_after_a = False
+            if rec_a.get("acted"):
+                await asyncio.sleep(0.25)
+                try:
+                    await self._connect_over_cdp_once(timeout_ms)
+                    connected_after_a = True
+                except Exception as second_err:
+                    if not _is_cdp_connect_timeout_error(second_err):
+                        raise
+            if not connected_after_a:
+                # Phase B: surgically close ONLY targets still wedged after Page.stopLoading.
+                rec_b = await recover_stuck_cdp_targets(self.cdp_url, close_if_still_stuck=True)
+                if rec_b.get("acted"):
+                    self._last_cdp_recovery = {
+                        "stopped": rec_a.get("stopped") or [],
+                        "closed": rec_b.get("closed") or [],
+                        "phase": "close",
+                    }
+                    await asyncio.sleep(0.25)
+                    await self._connect_over_cdp_once(timeout_ms)
+                else:
+                    raise first_err
+
         contexts = self._browser.contexts
         self._context = contexts[0] if contexts else await self._browser.new_context(viewport={"width": self.width, "height": self.height})
         ctx_on = getattr(self._context, "on", None)
