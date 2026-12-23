@@ -694,6 +694,22 @@
   #drawerDialogInput:focus { border-color: #38bdf8; }
   #drawerDialogActions { display: flex; justify-content: flex-end; gap: 6px; }
   #drawerClipStatus { font-size: 11.5px; color: #94a3b8; min-height: 16px; }
+  #drawerClipImageCard {
+    display: flex; flex-direction: column; gap: 7px;
+    padding: 8px; border-radius: 10px;
+    background: rgba(15, 23, 42, 0.84);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+  }
+  #drawerClipImageCard[hidden] { display: none; }
+  #drawerClipImageThumb {
+    max-width: 100%; max-height: 150px; object-fit: contain; align-self: center;
+    border-radius: 6px; background: rgba(2, 6, 23, 0.72);
+  }
+  #drawerClipImageBar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    font-size: 11px; color: #94a3b8;
+  }
+  #drawerClipImageMeta { margin-right: auto; }
   #drawerClipText {
     flex: 1; min-height: 140px; resize: none;
     border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 10px;
@@ -1413,14 +1429,22 @@
       <button id="drawerClipPullBtn" type="button" class="drawer-btn primary">从云端拉取并复制</button>
       <button id="drawerClipCopyLocalBtn" type="button" class="drawer-btn">选中复制</button>
     </div>
-    <div id="drawerClipStatus" role="status">支持云端 ↔ 本机双向 UTF-8 剪贴板同步（上限 256 KiB）</div>
-    <textarea id="drawerClipText" placeholder="点击「从云端拉取并复制」读取云桌面剪贴板，或粘贴文本后写入云端…" spellcheck="false"></textarea>
+    <div id="drawerClipStatus" role="status">支持云端 ↔ 本机双向文字与图片实时剪贴板同步</div>
+    <div id="drawerClipImageCard" hidden>
+      <img id="drawerClipImageThumb" alt="云端剪贴板图片">
+      <div id="drawerClipImageBar">
+        <span id="drawerClipImageMeta">image/png</span>
+        <button id="drawerClipCopyImgBtn" type="button" class="drawer-btn primary mini">复制图片到本机</button>
+        <a id="drawerClipDownloadImgBtn" class="drawer-btn mini" download="cloud-clipboard.png">下载</a>
+      </div>
+    </div>
+    <textarea id="drawerClipText" placeholder="点击「从云端拉取并复制」读取云桌面剪贴板（文字/图片），或粘贴文本后写入云端…" spellcheck="false"></textarea>
     <div class="drawer-row">
       <button id="drawerClipReadLocalBtn" type="button" class="drawer-btn">读取本机剪贴板</button>
       <button id="drawerClipPushBtn" type="button" class="drawer-btn">写入云端</button>
       <button id="drawerClipPushPasteBtn" type="button" class="drawer-btn primary">写入并粘贴 (Ctrl+V)</button>
     </div>
-    <div class="drawer-hint">提示：接管画面时按 Ctrl/Cmd+C 将在底部出现一键拉取提示，不会强行弹出浏览器权限框。</div>
+    <div class="drawer-hint">提示：云端复制文字或右键「复制图片」会实时同步到本机；本机复制文字或截图在云桌面按粘贴快捷键可直接粘贴。</div>
   </section>
   <section id="drawerPaneTerminal" class="drawer-pane" role="tabpanel" data-pane="terminal">
     <div class="drawer-chips">

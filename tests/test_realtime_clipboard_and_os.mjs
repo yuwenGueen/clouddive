@@ -16,8 +16,10 @@ import {
 } from "../runtime/viewer-math.mjs";
 import {
   createClipboardWatcher,
+  hashBuffer,
   hashClipboardText,
   normalizeClipboardLineEndings,
+  parseX11TargetsList,
 } from "../runtime/viewer-tools.mjs";
 import { normalizeKeyChord } from "../runtime/x11-input.mjs";
 
@@ -132,6 +134,76 @@ test("createClipboardWatcher seeds silently, emits real cloud changes, and suppr
   assert.equal(watcher.isActive(), false);
 });
 
+test("parseX11TargetsList and createClipboardWatcher detect cloud image copies via TARGETS+TIMESTAMP with echo suppression", async () => {
+  const chromeTargets = parseX11TargetsList("TIMESTAMP\nTARGETS\nimage/png\ntext/html\n");
+  assert.ok(chromeTargets?.has("image/png"));
+  assert.equal(parseX11TargetsList("hello world this is plain text"), null);
+
+  let mode = "empty";
+  let ts = "1001";
+  let imgBuf = VALID_PNG;
+  let readImageCalls = 0;
+  const emitted = [];
+
+  const watcher = createClipboardWatcher({
+    intervalMs: 0,
+    readClipboard: async () => ({ ok: true, text: "", bytes: 0, truncated: false }),
+    readTargets: async () =>
+      mode === "image"
+        ? { ok: true, targets: new Set(["TIMESTAMP", "TARGETS", "image/png", "text/html"]) }
+        : { ok: true, targets: new Set(["TARGETS", "UTF8_STRING"]) },
+    readTimestamp: async () => ts,
+    readImage: async () => {
+      readImageCalls += 1;
+      return {
+        ok: true,
+        empty: false,
+        buffer: imgBuf,
+        mime: "image/png",
+        bytes: imgBuf.length,
+        hash: hashBuffer(imgBuf),
+      };
+    },
+    onChange: (ev) => emitted.push(ev),
+  });
+
+  watcher.setActive(true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(emitted.length, 0);
+
+  // Cloud Chrome "Copy Image" -> emits lightweight image event
+  mode = "image";
+  await watcher.pollNow();
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].kind, "image");
+  assert.equal(emitted[0].mime, "image/png");
+  assert.equal(emitted[0].hash, hashBuffer(VALID_PNG));
+  assert.equal(readImageCalls, 1);
+
+  // Unchanged X11 TIMESTAMP -> skips re-reading image bytes completely!
+  await watcher.pollNow();
+  assert.equal(readImageCalls, 1);
+  assert.equal(emitted.length, 1);
+
+  // Self-write from local screenshot paste -> suppressed, zero echo!
+  const pastedPng = Buffer.concat([VALID_PNG, Buffer.from([1, 2, 3, 4])]);
+  watcher.noteBinaryWrite(pastedPng);
+  imgBuf = pastedPng;
+  ts = "1002";
+  await watcher.pollNow();
+  assert.equal(emitted.length, 1);
+
+  // Next genuine cloud image copy -> emits!
+  const newCloudPng = Buffer.concat([VALID_PNG, Buffer.from([9, 8, 7, 6])]);
+  imgBuf = newCloudPng;
+  ts = "1003";
+  await watcher.pollNow();
+  assert.equal(emitted.length, 2);
+  assert.equal(emitted[1].hash, hashBuffer(newCloudPng));
+
+  watcher.close();
+});
+
 async function findFreePort() {
   const s = createServer();
   await new Promise((r) => s.listen(0, "127.0.0.1", r));
@@ -154,6 +226,8 @@ test("server.mjs SSE broadcasts real-time clipboard updates, normalizes CRLF wit
   writeFileSync(join(stateDir, "saved-clean"), JSON.stringify({ savedAt: "boot" }));
 
   const clipStore = join(tmpRoot, "clip.bin");
+  const clipTargetsFile = join(tmpRoot, "clip-targets.txt");
+  const clipTsFile = join(tmpRoot, "clip-ts.txt");
   const clipArgsLog = join(tmpRoot, "xclip-args.log");
   const xdotoolLog = join(tmpRoot, "xdotool.log");
 
@@ -168,15 +242,33 @@ test("server.mjs SSE broadcasts real-time clipboard updates, normalizes CRLF wit
 set -euo pipefail
 printf "%s\\n" "$*" >> "${clipArgsLog}"
 mode=""
+target=""
+prev=""
 for a in "$@"; do
   if [ "$a" = "-o" ]; then mode="out"; fi
   if [ "$a" = "-i" ]; then mode="in"; fi
+  if [ "$prev" = "-t" ]; then target="$a"; fi
+  prev="$a"
 done
 if [ "$mode" = "in" ]; then
   cat > "${clipStore}"
+  if [ -n "$target" ]; then
+    printf "TIMESTAMP\\nTARGETS\\n%s\\n" "$target" > "${clipTargetsFile}"
+  else
+    printf "TIMESTAMP\\nTARGETS\\nUTF8_STRING\\n" > "${clipTargetsFile}"
+  fi
+  date +%s%N > "${clipTsFile}"
   exit 0
 fi
 if [ "$mode" = "out" ]; then
+  if [ "$target" = "TARGETS" ]; then
+    if [ -f "${clipTargetsFile}" ]; then cat "${clipTargetsFile}"; exit 0; fi
+    exit 1
+  fi
+  if [ "$target" = "TIMESTAMP" ]; then
+    if [ -f "${clipTsFile}" ]; then cat "${clipTsFile}"; exit 0; fi
+    exit 1
+  fi
   if [ ! -f "${clipStore}" ]; then
     echo "Error: target STRING not available" >&2
     exit 1
@@ -282,11 +374,14 @@ exit 0
 
     // 2. Simulate cloud app copying text directly to X11 clipboard -> SSE emits clipboard event!
     writeFileSync(clipStore, "来自云端Chrome的复制", "utf8");
+    writeFileSync(clipTargetsFile, "TIMESTAMP\nTARGETS\nUTF8_STRING\n", "utf8");
+    writeFileSync(clipTsFile, "10001\n", "utf8");
     const waitClipDeadline = Date.now() + 3000;
     while (sseClipEvents.length === 0 && Date.now() < waitClipDeadline) {
       await new Promise((r) => setTimeout(r, 60));
     }
     assert.equal(sseClipEvents.length, 1);
+    assert.equal(sseClipEvents[0].kind, "text");
     assert.equal(sseClipEvents[0].text, "来自云端Chrome的复制");
     assert.equal(sseClipEvents[0].hash, hashClipboardText("来自云端Chrome的复制"));
 
@@ -303,9 +398,11 @@ exit 0
     await new Promise((r) => setTimeout(r, 320));
     assert.equal(sseClipEvents.length, 1, "self-write via /viewer/clipboard must not bounce back over SSE");
 
-    // 4. POST /viewer/clipboard/image auth, validation, and PNG paste
+    // 4. POST /viewer/clipboard/image auth, validation, PNG paste, and zero echo
     const unauthImg = await fetch(`${base}/viewer/clipboard/image`, { method: "POST", body: VALID_PNG });
     assert.equal(unauthImg.status, 401);
+    const unauthGetImg = await fetch(`${base}/viewer/clipboard/image`);
+    assert.equal(unauthGetImg.status, 401);
 
     const svgImg = await fetch(`${base}/viewer/clipboard/image?ticket=${encodeURIComponent(ticket)}`, {
       method: "POST",
@@ -328,6 +425,34 @@ exit 0
     assert.deepEqual(readFileSync(clipStore), VALID_PNG);
     assert.match(readFileSync(clipArgsLog, "utf8"), /-t image\/png/);
     assert.match(readFileSync(xdotoolLog, "utf8"), /key --clearmodifiers ctrl\+v/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(sseClipEvents.length, 1, "local image paste must not bounce back over SSE");
+
+    // 5. Simulate cloud Chrome "Copy Image" -> SSE emits lightweight kind=image & GET /viewer/clipboard/image serves exact PNG!
+    const cloudCopiedPng = Buffer.concat([VALID_PNG, Buffer.from([7, 7, 7, 7])]);
+    writeFileSync(clipStore, cloudCopiedPng);
+    writeFileSync(clipTargetsFile, "TIMESTAMP\nTARGETS\nimage/png\ntext/html\n", "utf8");
+    writeFileSync(clipTsFile, "20002\n", "utf8");
+    const waitImgDeadline = Date.now() + 3000;
+    while (sseClipEvents.length < 2 && Date.now() < waitImgDeadline) {
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    assert.equal(sseClipEvents.length, 2);
+    assert.equal(sseClipEvents[1].kind, "image");
+    assert.equal(sseClipEvents[1].mime, "image/png");
+    assert.equal(sseClipEvents[1].bytes, cloudCopiedPng.length);
+    assert.equal(sseClipEvents[1].hash, hashBuffer(cloudCopiedPng));
+    assert.equal("buffer" in sseClipEvents[1], false, "SSE payload must never carry raw binary buffer");
+
+    const fetchedImg = await fetch(
+      `${base}/viewer/clipboard/image?ticket=${encodeURIComponent(ticket)}&hash=${encodeURIComponent(sseClipEvents[1].hash)}`,
+    );
+    assert.equal(fetchedImg.status, 200);
+    assert.equal(fetchedImg.headers.get("content-type"), "image/png");
+    assert.equal(fetchedImg.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(fetchedImg.headers.get("content-security-policy"), "default-src 'none'");
+    assert.equal(fetchedImg.headers.get("x-clipboard-hash"), sseClipEvents[1].hash);
+    assert.deepEqual(Buffer.from(await fetchedImg.arrayBuffer()), cloudCopiedPng);
 
     sseAbort.abort();
     await pumpSse;
@@ -351,4 +476,7 @@ test("viewer.html and viewer-drawer.mjs wire real-time clipboard sync with zero 
   assert.match(html, /syncLocalClipboardToCloudOnFocus/);
   assert.match(html, /id="drawerClipAutoSyncToggle"/);
   assert.match(html, /id="drawerClipAutoPushToggle"/);
+  assert.match(html, /id="drawerClipImageCard"/);
+  assert.match(html, /id="drawerClipCopyImgBtn"/);
+  assert.match(drawer, /new ClipboardItem/);
 });

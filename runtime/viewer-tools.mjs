@@ -1244,8 +1244,134 @@ export function hashClipboardText(text) {
   return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex").slice(0, 24);
 }
 
+export function hashBuffer(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
+  return createHash("sha256").update(b).digest("hex").slice(0, 24);
+}
+
 export function normalizeClipboardLineEndings(text) {
   return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+const KNOWN_X11_TARGETS = new Set([
+  "TARGETS",
+  "TIMESTAMP",
+  "SAVE_TARGETS",
+  "MULTIPLE",
+  "UTF8_STRING",
+  "STRING",
+  "TEXT",
+  "text/plain",
+  "text/plain;charset=utf-8",
+  "text/html",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+const X11_TARGET_LINE_RE = /^[A-Za-z0-9_/.+;=-]{1,120}$/;
+const WATCHED_IMAGE_MIMES = Object.freeze(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+export function parseX11TargetsList(rawText) {
+  const lines = String(rawText || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  if (!lines.every((l) => X11_TARGET_LINE_RE.test(l))) return null;
+  if (!lines.some((l) => KNOWN_X11_TARGETS.has(l))) return null;
+  return new Set(lines);
+}
+
+export async function readX11ClipboardTargets({
+  env = process.env,
+  display = ":99",
+  timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
+  xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+  privilegeDrop = null,
+} = {}) {
+  const timeout = Math.max(250, Math.min(2000, Math.floor(Number(timeoutMs) || DEFAULT_CLIPBOARD_TIMEOUT_MS)));
+  const runEnv = { ...env, DISPLAY: display };
+  const res = await spawnClipboardRead(xclipBin, ["-o", "-selection", "clipboard", "-t", "TARGETS"], {
+    env: runEnv,
+    maxBytes: 16 * 1024,
+    timeoutMs: timeout,
+    privilegeDrop,
+  });
+  if (res.enoent || res.timedOut || res.code !== 0) {
+    return { ok: false, targets: null };
+  }
+  const targets = parseX11TargetsList(res.stdoutBuf.toString("utf8"));
+  return { ok: Boolean(targets), targets };
+}
+
+export async function readX11ClipboardTimestamp({
+  env = process.env,
+  display = ":99",
+  timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
+  xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+  privilegeDrop = null,
+} = {}) {
+  const timeout = Math.max(250, Math.min(2000, Math.floor(Number(timeoutMs) || DEFAULT_CLIPBOARD_TIMEOUT_MS)));
+  const runEnv = { ...env, DISPLAY: display };
+  const res = await spawnClipboardRead(xclipBin, ["-o", "-selection", "clipboard", "-t", "TIMESTAMP"], {
+    env: runEnv,
+    maxBytes: 128,
+    timeoutMs: timeout,
+    privilegeDrop,
+  });
+  if (res.enoent || res.timedOut || res.code !== 0) return null;
+  const trimmed = res.stdoutBuf.toString("utf8").trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
+}
+
+export async function readX11ClipboardImage({
+  env = process.env,
+  display = ":99",
+  maxBytes = DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
+  timeoutMs = 5_000,
+  xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+  privilegeDrop = null,
+  preferredMime = null,
+} = {}) {
+  const limit = Math.max(1024, Math.floor(Number(maxBytes) || DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES));
+  const timeout = Math.max(500, Math.floor(Number(timeoutMs) || 5_000));
+  const runEnv = { ...env, DISPLAY: display };
+  const candidates = preferredMime && WATCHED_IMAGE_MIMES.includes(preferredMime)
+    ? [preferredMime, ...WATCHED_IMAGE_MIMES.filter((m) => m !== preferredMime)]
+    : [...WATCHED_IMAGE_MIMES];
+
+  for (const targetMime of candidates) {
+    const res = await spawnClipboardRead(xclipBin, ["-o", "-selection", "clipboard", "-t", targetMime], {
+      env: runEnv,
+      maxBytes: limit,
+      timeoutMs: timeout,
+      privilegeDrop,
+    });
+    if (res.enoent || (privilegeDrop?.active && res.code === 127)) {
+      throw new ViewerToolError(503, "Image clipboard backend (xclip) is not available.");
+    }
+    if (res.timedOut) {
+      throw new ViewerToolError(504, "Clipboard image read timed out.");
+    }
+    if (res.exceeded) {
+      throw new ViewerToolError(413, `Clipboard image exceeds maximum allowed size (${limit} bytes).`);
+    }
+    if (res.code === 0 && res.stdoutBuf.length > 0) {
+      const detectedMime = detectSafeRasterMime(res.stdoutBuf);
+      if (detectedMime) {
+        return {
+          ok: true,
+          empty: false,
+          buffer: res.stdoutBuf,
+          mime: detectedMime,
+          bytes: res.stdoutBuf.length,
+          hash: hashBuffer(res.stdoutBuf),
+        };
+      }
+    }
+  }
+  return { ok: true, empty: true, buffer: null, mime: null, bytes: 0, hash: "" };
 }
 
 export async function writeX11ClipboardImage(
@@ -1292,6 +1418,9 @@ export async function writeX11ClipboardImage(
 
 export function createClipboardWatcher({
   readClipboard,
+  readTargets = null,
+  readTimestamp = null,
+  readImage = null,
   onChange,
   intervalMs = 550,
 } = {}) {
@@ -1302,11 +1431,65 @@ export function createClipboardWatcher({
   let timer = null;
   let lastHash = "";
   let suppressedHash = "";
+  let suppressedImageHash = "";
+  let lastImageTimestamp = "";
 
   async function pollOnce({ emit = true } = {}) {
     if (inFlight || typeof readClipboard !== "function") return;
     inFlight = true;
     try {
+      // Fast-path image detection via X11 TARGETS + TIMESTAMP (avoids re-reading multi-MB PNGs when unchanged)
+      if (typeof readTargets === "function" && typeof readImage === "function") {
+        const tRes = await readTargets().catch(() => null);
+        const targets = tRes?.ok ? tRes.targets : null;
+        if (targets) {
+          const hasText =
+            targets.has("UTF8_STRING") ||
+            targets.has("STRING") ||
+            targets.has("text/plain") ||
+            targets.has("text/plain;charset=utf-8") ||
+            targets.has("TEXT");
+          const imageMime = WATCHED_IMAGE_MIMES.find((m) => targets.has(m)) || null;
+          if (imageMime && !hasText) {
+            const ts = typeof readTimestamp === "function" ? await readTimestamp().catch(() => null) : null;
+            if (seeded && ts && ts === lastImageTimestamp) {
+              return;
+            }
+            const img = await readImage(imageMime).catch(() => null);
+            if (!img || img.empty || !img.buffer) {
+              if (!seeded) seeded = true;
+              return;
+            }
+            const imgHash = img.hash || hashBuffer(img.buffer);
+            const keyed = `img:${imgHash}`;
+            lastImageTimestamp = ts || "";
+            if (!seeded) {
+              seeded = true;
+              lastHash = keyed;
+              return;
+            }
+            if (keyed === lastHash) return;
+            lastHash = keyed;
+            if (suppressedImageHash && imgHash === suppressedImageHash) {
+              suppressedImageHash = "";
+              return;
+            }
+            if (emit) {
+              onChange?.({
+                kind: "image",
+                mime: img.mime,
+                bytes: img.bytes,
+                hash: imgHash,
+                buffer: img.buffer,
+                updatedAt: Date.now(),
+              });
+            }
+            return;
+          }
+        }
+      }
+
+      lastImageTimestamp = "";
       const data = await readClipboard();
       if (!data || data.ok === false) return;
       const text = String(data.text || "");
@@ -1325,6 +1508,7 @@ export function createClipboardWatcher({
       }
       if (emit) {
         onChange?.({
+          kind: "text",
           text,
           bytes: Number(data.bytes) || Buffer.byteLength(text, "utf8"),
           truncated: Boolean(data.truncated),
@@ -1362,6 +1546,7 @@ export function createClipboardWatcher({
       active = next;
       if (active) {
         seeded = false;
+        lastImageTimestamp = "";
         void pollOnce({ emit: false });
         startTimer();
       } else {
@@ -1373,11 +1558,19 @@ export function createClipboardWatcher({
       seeded = true;
       lastHash = hash;
       suppressedHash = hash;
+      lastImageTimestamp = "";
     },
-    noteBinaryWrite() {
+    noteBinaryWrite(buf = null) {
       seeded = true;
-      lastHash = "__binary__";
-      suppressedHash = "";
+      lastImageTimestamp = "";
+      if (buf && Buffer.byteLength(buf) > 0) {
+        const imgHash = hashBuffer(buf);
+        lastHash = `img:${imgHash}`;
+        suppressedImageHash = imgHash;
+      } else {
+        lastHash = "__binary__";
+        suppressedImageHash = "";
+      }
     },
     pollNow() {
       if (!active) return Promise.resolve();

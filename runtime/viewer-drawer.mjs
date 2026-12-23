@@ -201,6 +201,11 @@ export function createToolDrawerController({
 
   // Clipboard tab & takeover sync hint elements
   const drawerClipStatus = document.getElementById("drawerClipStatus");
+  const drawerClipImageCard = document.getElementById("drawerClipImageCard");
+  const drawerClipImageThumb = document.getElementById("drawerClipImageThumb");
+  const drawerClipImageMeta = document.getElementById("drawerClipImageMeta");
+  const drawerClipCopyImgBtn = document.getElementById("drawerClipCopyImgBtn");
+  const drawerClipDownloadImgBtn = document.getElementById("drawerClipDownloadImgBtn");
   const drawerClipText = document.getElementById("drawerClipText");
   const drawerClipPullBtn = document.getElementById("drawerClipPullBtn");
   const drawerClipCopyLocalBtn = document.getElementById("drawerClipCopyLocalBtn");
@@ -289,6 +294,8 @@ export function createToolDrawerController({
   let lastSyncedCloudText = "";
   let lastPushedLocalText = "";
   let pendingCloudClip = null;
+  let latestCloudClipImage = null;
+  let clipImageThumbUrl = null;
 
   function syncResolutionUi() {
     const desk = getDesktopSize?.() || { width: 1280, height: 800 };
@@ -439,7 +446,7 @@ export function createToolDrawerController({
     }
     if (drawerClipAutoSyncStatus) {
       drawerClipAutoSyncStatus.textContent = autoSyncCloudToLocal
-        ? `已开启：云端 ${modCopy}、右键复制或网页复制都会实时同步到本机（Chrome/Edge 免弹窗直写；Safari 拦截时自动弹一键同步条）。`
+        ? `已开启：云端 ${modCopy}、右键复制文字或图片都会实时同步到本机（Chrome/Edge 免弹窗直写；Safari 拦截时自动弹一键同步条）。`
         : "已关闭：需手动在「剪贴板」面板拉取云端复制内容。";
     }
     if (drawerClipAutoPushToggle) {
@@ -1081,6 +1088,79 @@ export function createToolDrawerController({
   // -------------------------------------------------------------------------
   // Clipboard Tab (Cloud <-> Local Bidirectional Sync)
   // -------------------------------------------------------------------------
+  async function normalizeClipBlobToPng(blob) {
+    if (!blob) return null;
+    if (String(blob.type || "").toLowerCase() === "image/png") return blob;
+    try {
+      if (typeof createImageBitmap === "function" && typeof document !== "undefined") {
+        const bmp = await createImageBitmap(blob);
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = bmp.width;
+          canvas.height = bmp.height;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(bmp, 0, 0);
+            const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+            if (pngBlob && pngBlob.size > 0) return pngBlob;
+          }
+        } finally {
+          bmp.close?.();
+        }
+      }
+    } catch {}
+    return blob;
+  }
+
+  async function tryWriteImageToLocalClipboard(blob) {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+      return false;
+    }
+    try {
+      const pngBlob = await normalizeClipBlobToPng(blob);
+      if (!pngBlob) return false;
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function clearClipImageCard() {
+    latestCloudClipImage = null;
+    if (clipImageThumbUrl) {
+      try { URL.revokeObjectURL(clipImageThumbUrl); } catch {}
+      clipImageThumbUrl = null;
+    }
+    if (drawerClipImageThumb) drawerClipImageThumb.removeAttribute("src");
+    if (drawerClipImageCard) drawerClipImageCard.hidden = true;
+  }
+
+  function showClipImageCard({ blob, bytes, mime, hash }) {
+    latestCloudClipImage = { blob, bytes, mime, hash };
+    if (clipImageThumbUrl) {
+      try { URL.revokeObjectURL(clipImageThumbUrl); } catch {}
+      clipImageThumbUrl = null;
+    }
+    try {
+      clipImageThumbUrl = URL.createObjectURL(blob);
+    } catch {
+      clipImageThumbUrl = null;
+    }
+    if (drawerClipImageThumb && clipImageThumbUrl) {
+      drawerClipImageThumb.src = clipImageThumbUrl;
+    }
+    if (drawerClipImageMeta) {
+      drawerClipImageMeta.textContent = `${mime || "image/png"} · ${formatBytesHuman(bytes || blob.size || 0)}`;
+    }
+    if (drawerClipDownloadImgBtn && clipImageThumbUrl) {
+      const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : mime === "image/gif" ? "gif" : "png";
+      drawerClipDownloadImgBtn.href = clipImageThumbUrl;
+      drawerClipDownloadImgBtn.download = `cloud-clipboard.${ext}`;
+    }
+    if (drawerClipImageCard) drawerClipImageCard.hidden = false;
+  }
+
   async function tryWriteLocalClipboardSilent(text) {
     if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
     try {
@@ -1116,8 +1196,55 @@ export function createToolDrawerController({
     }, 6500);
   }
 
+  async function handleCloudClipboardImageEvent(payload, { silentOnUnchanged = true } = {}) {
+    const hash = String(payload?.hash || "");
+    const keyed = hash ? `img:${hash}` : "";
+    if (silentOnUnchanged && keyed && keyed === lastSyncedCloudHash) {
+      return true;
+    }
+    try {
+      const qs = hash ? `?hash=${encodeURIComponent(hash)}` : "";
+      const res = await fetch(withTicket(`./clipboard/image${qs}`), { cache: "no-store" });
+      if (!res.ok) return false;
+      const rawBlob = await res.blob();
+      if (!rawBlob || rawBlob.size === 0) return false;
+      const mime = (res.headers.get("content-type") || payload?.mime || rawBlob.type || "image/png").split(";")[0];
+      const serverHash = res.headers.get("x-clipboard-hash") || hash || `${rawBlob.size}`;
+      const pngBlob = await normalizeClipBlobToPng(rawBlob);
+      const bytes = rawBlob.size;
+      showClipImageCard({ blob: pngBlob || rawBlob, bytes, mime, hash: serverHash });
+
+      if (!autoSyncCloudToLocal) {
+        if (drawerClipStatus) drawerClipStatus.textContent = `云端剪贴板有图片（${formatBytesHuman(bytes)}），可点击下方「复制图片到本机」`;
+        return false;
+      }
+
+      const canTryNow = typeof document === "undefined" || !document.hasFocus || document.hasFocus();
+      if (canTryNow && (await tryWriteImageToLocalClipboard(pngBlob || rawBlob))) {
+        lastSyncedCloudHash = `img:${serverHash}`;
+        pendingCloudClip = null;
+        hideCopySyncHint();
+        if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步云端图片到本机（${formatBytesHuman(bytes)}）`;
+        showToast(`已自动同步云端图片到本机剪贴板（${formatBytesHuman(bytes)}）`, 1800);
+        return true;
+      }
+
+      pendingCloudClip = { kind: "image", blob: pngBlob || rawBlob, bytes, hash: `img:${serverHash}`, mime };
+      if (drawerClipStatus) {
+        drawerClipStatus.textContent = `云端有新图片（${formatBytesHuman(bytes)}），点击「拉取到本机」即可写入本机剪贴板`;
+      }
+      showCopySyncHint(`云端新图片（${formatBytesHuman(bytes)}）`);
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
   async function handleCloudClipboardEvent(payload, { silentOnUnchanged = true } = {}) {
     if (!payload || typeof payload !== "object") return false;
+    if (payload.kind === "image") {
+      return await handleCloudClipboardImageEvent(payload, { silentOnUnchanged });
+    }
     const text = String(payload.text || "");
     if (!text) return false;
     const bytes = Number(payload.bytes) || new TextEncoder().encode(text).length;
@@ -1125,6 +1252,7 @@ export function createToolDrawerController({
     if (silentOnUnchanged && hash === lastSyncedCloudHash && text === lastSyncedCloudText) {
       return true;
     }
+    clearClipImageCard();
     if (drawerClipText) drawerClipText.value = text;
     const truncHint = payload.truncated ? "（已截断至 256 KiB）" : "";
 
@@ -1144,7 +1272,7 @@ export function createToolDrawerController({
       return true;
     }
 
-    pendingCloudClip = { text, bytes, hash, truncated: Boolean(payload.truncated) };
+    pendingCloudClip = { kind: "text", text, bytes, hash, truncated: Boolean(payload.truncated) };
     if (drawerClipStatus) {
       drawerClipStatus.textContent = `云端有新复制（${formatBytesHuman(bytes)}）${truncHint}，点击「拉取到本机」即可写入`;
     }
@@ -1165,8 +1293,11 @@ export function createToolDrawerController({
       try {
         const res = await fetch(withTicket("./clipboard"), { cache: "no-store" });
         const data = await res.json().catch(() => null);
-        if (!res.ok || !data?.ok || !data.text) return;
-        await handleCloudClipboardEvent(data, { silentOnUnchanged: true });
+        if (res.ok && data?.ok && data.text) {
+          await handleCloudClipboardEvent(data, { silentOnUnchanged: true });
+          return;
+        }
+        await handleCloudClipboardImageEvent({}, { silentOnUnchanged: true });
       } catch {}
     }, 150);
   }
@@ -1174,7 +1305,18 @@ export function createToolDrawerController({
   async function flushPendingCloudClipboard() {
     if (!pendingCloudClip || !autoSyncCloudToLocal || getLifecyclePhase?.() !== "running") return false;
     const item = pendingCloudClip;
-    if (await tryWriteLocalClipboardSilent(item.text)) {
+    if (item.kind === "image" && item.blob) {
+      if (await tryWriteImageToLocalClipboard(item.blob)) {
+        lastSyncedCloudHash = item.hash;
+        pendingCloudClip = null;
+        hideCopySyncHint();
+        if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步云端图片到本机（${formatBytesHuman(item.bytes)}）`;
+        showToast(`已自动同步云端图片到本机剪贴板（${formatBytesHuman(item.bytes)}）`, 1600);
+        return true;
+      }
+      return false;
+    }
+    if (item.text && (await tryWriteLocalClipboardSilent(item.text))) {
       lastSyncedCloudHash = item.hash;
       lastSyncedCloudText = item.text;
       pendingCloudClip = null;
@@ -1239,10 +1381,19 @@ export function createToolDrawerController({
       const bytes = Number(data.bytes) || 0;
       if (drawerClipText) drawerClipText.value = text;
       if (!text) {
+        // Text clipboard is empty — check if cloud clipboard currently holds an image!
+        const imgOk = await handleCloudClipboardImageEvent({}, { silentOnUnchanged: false });
+        if (imgOk) {
+          return { ok: true, kind: "image", copied: true };
+        }
+        if (latestCloudClipImage) {
+          return { ok: true, kind: "image", copied: false };
+        }
         if (drawerClipStatus) drawerClipStatus.textContent = "云端剪贴板当前为空";
         if (notifyToast) showToast("云端剪贴板为空", 1600);
         return { ok: true, text: "", bytes: 0 };
       }
+      clearClipImageCard();
       let copied = false;
       if (autoCopy) {
         copied = await tryCopyTextToLocalClipboard(text);
@@ -1648,8 +1799,38 @@ export function createToolDrawerController({
   drawerClipPushBtn?.addEventListener("click", () => void pushClipboardToCloud({ paste: false }));
   drawerClipPushPasteBtn?.addEventListener("click", () => void pushClipboardToCloud({ paste: true }));
 
+  drawerClipCopyImgBtn?.addEventListener("click", async () => {
+    if (!latestCloudClipImage?.blob) {
+      showToast("当前没有可复制的云端剪贴板图片", 1600);
+      return;
+    }
+    const ok = await tryWriteImageToLocalClipboard(latestCloudClipImage.blob);
+    if (ok) {
+      lastSyncedCloudHash = `img:${latestCloudClipImage.hash}`;
+      pendingCloudClip = null;
+      hideCopySyncHint();
+      showToast(`已复制图片到本机剪贴板（${formatBytesHuman(latestCloudClipImage.bytes)}）`, 1800);
+    } else {
+      showToast("浏览器限制自动写入图片，可点右侧「下载」保存", 2200);
+    }
+  });
+
   clipSyncPullBtn?.addEventListener("click", async () => {
     hideCopySyncHint();
+    if (pendingCloudClip?.kind === "image" && pendingCloudClip.blob) {
+      const item = pendingCloudClip;
+      const ok = await tryWriteImageToLocalClipboard(item.blob);
+      if (ok) {
+        lastSyncedCloudHash = item.hash;
+        pendingCloudClip = null;
+        if (drawerClipStatus) drawerClipStatus.textContent = `已同步图片到本机（${formatBytesHuman(item.bytes)}）`;
+        showToast(`已同步云端图片到本机剪贴板（${formatBytesHuman(item.bytes)}）`, 1800);
+        return;
+      }
+      setOpen(true);
+      setTab("clipboard");
+      return;
+    }
     if (pendingCloudClip?.text) {
       const item = pendingCloudClip;
       const ok = await tryCopyTextToLocalClipboard(item.text);
@@ -1666,7 +1847,7 @@ export function createToolDrawerController({
       return;
     }
     const res = await pullCloudClipboard({ autoCopy: true, notifyToast: true });
-    if (res.ok && res.text && !res.copied) {
+    if (res.ok && (res.text || res.kind === "image") && !res.copied) {
       setOpen(true);
       setTab("clipboard");
     }

@@ -73,6 +73,9 @@ import {
   prepareDownloadFile,
   preparePreviewFile,
   readX11Clipboard,
+  readX11ClipboardImage,
+  readX11ClipboardTargets,
+  readX11ClipboardTimestamp,
   renameWorkspaceEntry,
   writeX11Clipboard,
   writeX11ClipboardImage,
@@ -2028,6 +2031,8 @@ async function checkIdleShutdown() {
   }
 }
 
+let latestClipboardImage = null;
+
 const clipboardWatcher = createClipboardWatcher({
   intervalMs: CLIPBOARD_WATCH_MS,
   readClipboard: () =>
@@ -2040,7 +2045,51 @@ const clipboardWatcher = createClipboardWatcher({
       xselBin: process.env.CLOUDDIVE_XSEL_BIN || "xsel",
       privilegeDrop,
     }),
+  readTargets: () =>
+    readX11ClipboardTargets({
+      env: childEnv,
+      display: DISPLAY_ID,
+      timeoutMs: CLIPBOARD_TIMEOUT_MS,
+      xclipBin: process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+      privilegeDrop,
+    }),
+  readTimestamp: () =>
+    readX11ClipboardTimestamp({
+      env: childEnv,
+      display: DISPLAY_ID,
+      timeoutMs: CLIPBOARD_TIMEOUT_MS,
+      xclipBin: process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+      privilegeDrop,
+    }),
+  readImage: (preferredMime) =>
+    readX11ClipboardImage({
+      env: childEnv,
+      display: DISPLAY_ID,
+      maxBytes: CLIPBOARD_IMAGE_MAX_BYTES,
+      timeoutMs: Math.max(CLIPBOARD_TIMEOUT_MS, 5_000),
+      xclipBin: process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+      privilegeDrop,
+      preferredMime,
+    }),
   onChange: (payload) => {
+    if (payload?.kind === "image" && payload.buffer) {
+      latestClipboardImage = {
+        buffer: payload.buffer,
+        mime: payload.mime,
+        bytes: payload.bytes,
+        hash: payload.hash,
+        updatedAt: payload.updatedAt || Date.now(),
+      };
+      broadcastViewerEvent("clipboard", {
+        kind: "image",
+        mime: payload.mime,
+        bytes: payload.bytes,
+        hash: payload.hash,
+        updatedAt: latestClipboardImage.updatedAt,
+      });
+      return;
+    }
+    latestClipboardImage = null;
     broadcastViewerEvent("clipboard", payload);
   },
 });
@@ -2981,9 +3030,55 @@ async function readRawBodyBuffer(req, maxBytes) {
 
 async function handleClipboardImageRequest(req, res, url) {
   const xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip";
+  if (req.method === "GET") {
+    try {
+      const wantHash = String(url.searchParams.get("hash") || "").trim();
+      let img = null;
+      if (latestClipboardImage && (!wantHash || latestClipboardImage.hash === wantHash)) {
+        img = latestClipboardImage;
+      } else {
+        const live = await readX11ClipboardImage({
+          env: childEnv,
+          display: DISPLAY_ID,
+          maxBytes: CLIPBOARD_IMAGE_MAX_BYTES,
+          timeoutMs: Math.max(CLIPBOARD_TIMEOUT_MS, 5_000),
+          xclipBin,
+          privilegeDrop,
+        });
+        if (!live.empty && live.buffer) {
+          img = {
+            buffer: live.buffer,
+            mime: live.mime,
+            bytes: live.bytes,
+            hash: live.hash,
+            updatedAt: Date.now(),
+          };
+          latestClipboardImage = img;
+        }
+      }
+      if (!img || !img.buffer) {
+        return json(res, 404, { ok: false, empty: true, error: "No image in cloud clipboard." });
+      }
+      res.writeHead(200, {
+        "content-type": img.mime,
+        "content-length": img.bytes,
+        "x-clipboard-hash": img.hash,
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'",
+      });
+      return res.end(img.buffer);
+    } catch (err) {
+      const code = err instanceof ViewerToolError ? err.statusCode : 503;
+      return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (req.method !== "POST") {
+    return json(res, 405, { ok: false, error: "Method not allowed" });
+  }
   try {
     const buf = await readRawBodyBuffer(req, CLIPBOARD_IMAGE_MAX_BYTES);
-    clipboardWatcher.noteBinaryWrite();
+    clipboardWatcher.noteBinaryWrite(buf);
     const out = await writeX11ClipboardImage(buf, {
       env: childEnv,
       display: DISPLAY_ID,
@@ -3647,7 +3742,7 @@ async function handle(req, res) {
     return handleClipboardRequest(req, res, { isBearerRoute: false });
   }
 
-  if (req.method === "POST" && url.pathname === "/viewer/clipboard/image") {
+  if (url.pathname === "/viewer/clipboard/image") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     return handleClipboardImageRequest(req, res, url);
   }
