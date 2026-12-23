@@ -102,6 +102,7 @@ export function validVisionFrame(data) {
 
 export function createLiveEngine({
   env = process.env,
+  getExtraEnv = null,
   overrides = {},
   executeTool,
   captureFrameBase64,
@@ -148,7 +149,16 @@ export function createLiveEngine({
   });
 
   function getConfig() {
-    return resolveLiveProviderConfig(env, overrides);
+    const extra = getExtraEnv?.();
+    if (!extra) return resolveLiveProviderConfig(env, overrides);
+    // Explicit live overrides > current Viewer credentials > startup env.
+    // Only accept provider keys, never endpoints or public model metadata.
+    const merged = { ...env };
+    for (const key of ["DASHSCOPE_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]) {
+      const value = extra[key];
+      if (typeof value === "string" && value.trim()) merged[key] = value.trim();
+    }
+    return resolveLiveProviderConfig(merged, overrides);
   }
 
   function getProvidersInfo() {

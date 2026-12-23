@@ -104,6 +104,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
     def test_init_command_writes_0600_files_and_generates_keys(self):
         env = {
             **os.environ,
+            "CLOUDDIVE_CNB_AUTO_SYNC": "0",
             "CLOUDDIVE_CONFIG_DIR": str(self.cfg_dir),
             "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1",
         }
@@ -664,6 +665,8 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             for k, v in os.environ.items()
             if not k.startswith("CLOUDDIVE_") and k not in ("CNB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
         }
+        # Legacy manual onboarding fixtures. Default automatic sync has its own local Git/API tests.
+        env["CLOUDDIVE_CNB_AUTO_SYNC"] = "0"
         env["CLOUDDIVE_HOME"] = str(home_dir)
         env["CLOUDDIVE_DISABLE_GIT_CREDENTIAL"] = "1"
         env["CLOUDDIVE_DISABLE_GH_CLI"] = "1"
