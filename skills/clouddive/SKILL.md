@@ -119,7 +119,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      ```bash
      clouddive viewer --window --json
      ```
-   - 生成可发给手机 Safari 或浏览器打开的 30 分钟签权链接：
+   - 生成可发给手机 Safari 或浏览器打开的 30 分钟短效签权链接（打开或解锁后自动换发 12 小时 `HttpOnly` 会话 Cookie，可由 `CLOUDDIVE_VIEWER_SESSION_TTL_MS` 配置，运行期经 `POST /viewer/session/refresh` 自动滑动续期且不重置 `idleMs`；若会话过期返回 `401`，界面立即停重连并提示一键跳转 `/` 重新解锁）：
      ```bash
      clouddive viewer
      ```
@@ -223,7 +223,7 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      printf '%s' "$GEMINI_API_KEY" | clouddive live setup --backend github --provider gemini --target both --api-key-stdin --sync-github
      ```
    - **可选只读语音体检**：`clouddive doctor [--json]` 内置非阻塞 `voice` 项（报告 `provider`/`voice`/`localKeyConfigured` 布尔值，绝不打印密钥或片段；未配置记为 `info` 绝不导致 `doctor` 失败；配了 provider 但缺本机 Key 时记为 `warn` 并给修复命令）。
-   - **方式 A（云端内置语音，电脑和 iPhone 同一链接直开）**：按 `clouddive live setup --target cloud`（或 `both`）指引填入私有 CNB 密钥文件（或 GitHub `--sync-github`），重启后在 Viewer 页面（含 iPhone Safari）直接点击 **🎙️ 语音** 开麦，并可下拉即时切换厂商。未配 Key 时按钮自动隐藏。
+   - **方式 A（云端内置语音，电脑和 iPhone 同一链接直开）**：按 `clouddive live setup --target cloud`（或 `both`）指引填入私有 CNB 密钥文件（或 GitHub `--sync-github`），重启后在 Viewer 页面（含 iPhone Safari）直接点击 **🎙️ 语音** 开麦，并可下拉即时切换厂商。内置全链路防断连自愈（上游 `1000/1001/1005/1006/1011/1012/1013` 与 `go_away` 最多 5 次指数退避重连且稳定 `ready` 10s 自动清零计数、WS Ping + JSON `ping/pong` 双心跳与连续 2 周期失联容错防反代吞帧误杀、前端 `voiceWs` 自动退避重连 + 语音条一键「重连」按钮与 `401` 过期停循环提示）。未配 Key 时按钮自动隐藏。
    - **方式 B（本机 `clouddive live`，Key 仅留本机 `127.0.0.1`，默认端口 `18867` 被占用时自动避让 `18868..18920`）**：
      - `clouddive live` 会自动注入当前有效 `config.env` / `secrets.env` 中的 `CLOUDDIVE_LIVE_*` 及对应语音 Provider Key（当前 shell 显式环境变量优先于文件），完成 `clouddive live setup` 后可直接运行：
      ```bash

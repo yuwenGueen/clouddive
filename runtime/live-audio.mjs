@@ -6,6 +6,97 @@ const phone = /iphone|continuity|连续互通|連續互通/i;
 const builtIn = /macbook|imac|built[ -]?in (?:microphone|mic)|internal mic|内建麦克风|内置麦克风|內建麥克風/i;
 const preference = "clouddive.mic.v1";
 
+export const VOICE_RECONNECT_DELAYS_MS = Object.freeze([1000, 2000, 4000, 6000, 8000]);
+
+export const NON_RECOVERABLE_VOICE_ERROR_RE =
+  /\b(?:401|402|403|unauthorized|unauthenticated|forbidden|invalid[_ -]?api[_ -]?key|api[_ -]?key|invalid[_ -]?token|authentication|auth[_ -]?fail|quota|insufficient[_ -]?(?:quota|balance|credit|funds)|billing|payment[_ -]?required|arrears|overdue|account[_ -]?(?:suspended|disabled|frozen)|access[_ -]?denied|permission[_ -]?denied|model[_ -]?not[_ -]?found|NO_PROVIDER|PROVIDER_NOT_CONFIGURED)\b|鉴权|认证失败|密钥无效|欠费|余额不足|配额|额度耗尽|无权限/i;
+
+export function isNonRecoverableVoiceReason(reason) {
+  return NON_RECOVERABLE_VOICE_ERROR_RE.test(String(reason || ""));
+}
+
+export function createVoiceReconnectController({
+  delaysMs = VOICE_RECONNECT_DELAYS_MS,
+  setTimer = (...args) => globalThis.setTimeout(...args),
+  clearTimer = (id) => globalThis.clearTimeout(id),
+} = {}) {
+  const schedule = Array.isArray(delaysMs) && delaysMs.length > 0 ? [...delaysMs] : [...VOICE_RECONNECT_DELAYS_MS];
+  const maxAttempts = schedule.length;
+  let attempts = 0;
+  let userStopped = false;
+  let sessionExpired = false;
+  let timer = null;
+
+  function cancelTimer() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    get maxAttempts() { return maxAttempts; },
+    get attempts() { return attempts; },
+    get userStopped() { return userStopped; },
+    get sessionExpired() { return sessionExpired; },
+    get pending() { return timer !== null; },
+
+    beginSession() {
+      cancelTimer();
+      userStopped = false;
+      sessionExpired = false;
+      attempts = 0;
+    },
+
+    markReady() {
+      cancelTimer();
+      attempts = 0;
+      sessionExpired = false;
+    },
+
+    markUserStopped() {
+      cancelTimer();
+      userStopped = true;
+      attempts = 0;
+    },
+
+    markSessionExpired() {
+      cancelTimer();
+      sessionExpired = true;
+    },
+
+    cancelTimer,
+
+    scheduleReconnect({ lifecyclePhase = "running", reason = "", onReconnect } = {}) {
+      cancelTimer();
+      if (userStopped) {
+        return { scheduled: false, reason: "user_stopped", attempt: attempts, maxAttempts };
+      }
+      if (sessionExpired) {
+        return { scheduled: false, reason: "session_expired", attempt: attempts, maxAttempts };
+      }
+      if (lifecyclePhase !== "running") {
+        return { scheduled: false, reason: "not_running", attempt: attempts, maxAttempts };
+      }
+      if (isNonRecoverableVoiceReason(reason)) {
+        return { scheduled: false, reason: "non_recoverable", attempt: attempts, maxAttempts };
+      }
+      if (attempts >= maxAttempts) {
+        return { scheduled: false, reason: "exhausted", attempt: attempts, maxAttempts };
+      }
+      const delayMs = schedule[attempts];
+      attempts += 1;
+      const attempt = attempts;
+      timer = setTimer(() => {
+        timer = null;
+        if (userStopped || sessionExpired) return;
+        onReconnect?.(attempt, maxAttempts);
+      }, delayMs);
+      return { scheduled: true, attempt, maxAttempts, delayMs };
+    },
+  };
+}
+
 export function microphoneOptions(devices, mac, saved = "") {
   const inputs = devices.filter(d => d.kind === "audioinput" && d.deviceId && d.label &&
     !["default", "communications"].includes(d.deviceId) && !(mac && phone.test(d.label)));
@@ -372,7 +463,8 @@ export function createVoiceSession({ socket, status, indicator, local = false })
   let inputState = "未开麦";
   function send(msg) {
     const ws = socket();
-    if (ws?.readyState !== WebSocket.OPEN) return;
+    const openState = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+    if (!ws || ws.readyState !== openState) return;
     ws.send(JSON.stringify(msg));
   }
   const toggle = document.getElementById("debugToggle");
@@ -435,19 +527,31 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     send({ type: "resume" });
   }
   resume.onclick = () => { audio.unlock(); wake(); };
-  function stop() {
+  function stop({ preserveMute = false } = {}) {
     state = "off";
     pending.length = voiced = 0;
     resume.hidden = true;
     audio.interrupt();
     audio.mute();
-    capturing = muted = false;
+    capturing = false;
+    if (!preserveMute) muted = false;
     task.textContent = "";
     debugStatus(null);
   }
+  function suspend(message = "") {
+    state = "reconnecting";
+    pending.length = voiced = 0;
+    resume.hidden = true;
+    audio.interrupt();
+    audio.mute();
+    capturing = false;
+    debugStatus(null);
+    if (message) display(message, false);
+  }
   return {
-    unlock: audio.unlock, interrupt: audio.interrupt, setRate: audio.setRate, stop,
-    canSendFrame: () => state === "ready" && socket()?.bufferedAmount < 32768,
+    unlock: audio.unlock, interrupt: audio.interrupt, setRate: audio.setRate, stop, suspend,
+    isMuted: () => muted,
+    canSendFrame: () => state === "ready" && (socket()?.bufferedAmount ?? 0) < 32768,
     text(text) { wake(); send({ type: "text", text }); },
     mute(value) {
       muted = value;
@@ -466,6 +570,14 @@ export function createVoiceSession({ socket, status, indicator, local = false })
       else if (state === "sleeping") display("闲置休眠，输入或点击继续");
     },
     handle(msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "ping") {
+        send(msg.ts !== undefined ? { type: "pong", ts: msg.ts } : { type: "pong" });
+        return;
+      }
+      if (msg.type === "pong" || msg.type === "go_away") {
+        return;
+      }
       if (msg.type === "debug_status") {
         debugStatus(msg);
       } else if (msg.type === "debug_export") {

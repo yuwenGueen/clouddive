@@ -259,6 +259,10 @@
     background: linear-gradient(135deg, #059669, #10b981); color: #fff; font-weight: 650;
     animation: cdWaitingPulse 1.6s ease-in-out infinite;
   }
+  #hud button.session-expired-btn {
+    background: linear-gradient(135deg, #d97706, #f59e0b); color: #090b10; font-weight: 700;
+  }
+  #hud button[hidden] { display: none; }
   #hud select.hud-select {
     border: 1px solid rgba(255,255,255,0.16); border-radius: 999px;
     background: rgba(15, 23, 42, 0.88); color: #e2e8f0;
@@ -291,6 +295,7 @@
   }
   #voiceDot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
   #voiceDot.live { background: #10b981; box-shadow: 0 0 8px rgba(16,185,129,0.75); }
+  #voiceDot.warn { background: #f59e0b; }
   #voiceDot.err { background: #ef4444; }
   #voiceStatusLabel {
     flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -301,6 +306,11 @@
     font-size: 11.5px; font-weight: 600; background: rgba(255,255,255,0.12); color: #e2e8f0;
     white-space: nowrap; flex-shrink: 0;
   }
+  #voiceStripHead button[hidden] { display: none; }
+  #voiceStripHead button.reconnect { background: rgba(16, 185, 129, 0.25); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.5); }
+  #voiceStripHead button.reconnect:hover { background: rgba(16, 185, 129, 0.42); color: #fff; }
+  #voiceStripHead button.unlock { background: rgba(245, 158, 11, 0.28); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.55); }
+  #voiceStripHead button.unlock:hover { background: rgba(245, 158, 11, 0.45); color: #fff; }
   #voiceStripHead button.danger { background: #dc2626; color: #fff; }
   #voiceStripHead button.muted { background: rgba(245, 158, 11, 0.25); color: #fde68a; }
   #voiceStripBody { display: flex; flex-direction: column; gap: 6px; }
@@ -974,6 +984,8 @@
   <div id="voiceStripHead">
     <span id="voiceDot"></span>
     <span id="voiceStatusLabel">语音副驾驶连接中...</span>
+    <button id="voiceReconnectBtn" type="button" class="reconnect" title="立即重新连接实时语音" hidden>重连</button>
+    <button id="voiceUnlockBtn" type="button" class="unlock" title="前往解锁页重新解锁会话" hidden>重新解锁</button>
     <button id="voiceMuteBtn" type="button" title="Mute or unmute microphone">🔇</button>
     <button id="voiceCollapseBtn" type="button" title="Collapse or expand caption strip">—</button>
     <button id="voiceStopBtn" type="button" class="danger" title="Stop voice session">⏹</button>
@@ -1008,6 +1020,7 @@
   <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
   <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
   <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
+  <button id="sessionUnlockBtn" type="button" class="session-expired-btn" title="访问会话已过期，点击前往解锁页重新解锁" hidden>重新解锁</button>
   <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
   <div id="hudExtras">
     <span id="statusText">Connecting...</span>
@@ -1326,7 +1339,11 @@
 </div>
 <input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
-import { createVoiceSession } from "./live-audio.mjs";
+import {
+  createVoiceReconnectController,
+  createVoiceSession,
+  isNonRecoverableVoiceReason,
+} from "./live-audio.mjs";
 import { createDesktopAudioPlayer } from "./viewer-audio.mjs";
 import { createChatController } from "./viewer-chat.mjs";
 import { createToolDrawerController } from "./viewer-drawer.mjs";
@@ -1401,6 +1418,7 @@ const statusText = document.getElementById("statusText");
 const metricsEl = document.getElementById("metrics");
 const resBadgeEl = document.getElementById("resBadge");
 const toggleBtn = document.getElementById("toggleBtn");
+const sessionUnlockBtn = document.getElementById("sessionUnlockBtn");
 const hudMenuBtn = document.getElementById("hudMenuBtn");
 const landscapeBtn = document.getElementById("landscapeBtn");
 const fullscreenBtn = document.getElementById("fullscreenBtn");
@@ -1435,6 +1453,8 @@ const voiceProviderSelect = document.getElementById("voiceProviderSelect");
 const voiceStrip = document.getElementById("voiceStrip");
 const voiceDot = document.getElementById("voiceDot");
 const voiceStatusLabel = document.getElementById("voiceStatusLabel");
+const voiceReconnectBtn = document.getElementById("voiceReconnectBtn");
+const voiceUnlockBtn = document.getElementById("voiceUnlockBtn");
 const voiceMuteBtn = document.getElementById("voiceMuteBtn");
 const voiceCollapseBtn = document.getElementById("voiceCollapseBtn");
 const voiceStopBtn = document.getElementById("voiceStopBtn");
@@ -1477,12 +1497,23 @@ let lastEscAt = 0;
 let liveInfo = { available: false, defaultProvider: null, providers: [] };
 let selectedVoiceProvider = "";
 let voiceActive = false;
+let voiceUserStopped = true;
+let voiceConnectSeq = 0;
 let voiceWs = null;
 let voiceMuted = false;
 const voice = createVoiceSession({ socket: () => voiceWs, status: voiceStatusLabel, indicator: voiceDot });
+const voiceReconnect = createVoiceReconnectController();
 let voiceVisionTimer = null;
 let voiceCaptionRole = "";
 let voiceStripCollapsed = false;
+
+// Viewer session sliding refresh & 401 expiry state
+const SESSION_REFRESH_INTERVAL_MS = 15 * 60_000;
+const SESSION_REFRESH_VISIBILITY_THROTTLE_MS = 5 * 60_000;
+const SESSION_EXPIRED_MESSAGE = "当前访问会话已过期，请重新打开 Viewer 链接或前往解锁页重新解锁";
+let sessionExpired = false;
+let lastSessionRefreshAt = 0;
+let sessionRefreshInFlight = null;
 
 // On-demand remote desktop audio player (default muted; user gesture required to start AudioContext)
 const desktopAudio = createDesktopAudioPlayer({
@@ -1862,6 +1893,11 @@ async function handleTransportDisconnect({ fromNoVnc = false } = {}) {
       return;
     }
 
+    if (probe.status === 401) {
+      handleViewerSessionExpired({ showCard: true });
+      return;
+    }
+
     stateProbeFailCount++;
     if (stateProbeFailCount >= 2) {
       applyLifecycle({ phase: "offline", willShutdown: true, reason: `probe_http_${probe.status}` });
@@ -2206,6 +2242,10 @@ function updateHud() {
     resBadgeEl.classList.toggle("switchable", Boolean(resolutionSwitchable));
   }
 
+  if (sessionUnlockBtn) {
+    sessionUnlockBtn.hidden = !sessionExpired;
+  }
+
   if (lifecyclePhase === "shutting_down") {
     dot.className = "offline";
     statusText.textContent = "Offline · Saved";
@@ -2232,7 +2272,10 @@ function updateHud() {
   }
 
   const botWaitingUser = control && waitingCount > 0;
-  if (!connected) {
+  if (sessionExpired) {
+    dot.className = "err";
+    statusText.textContent = "访问会话已过期 · 请重新解锁";
+  } else if (!connected) {
     dot.className = inputFailed ? "err" : "";
     statusText.textContent = inputFailed ? "Disconnected" : "Connecting...";
   } else if (feedbackText) {
@@ -3550,6 +3593,10 @@ kbBtn.addEventListener("click", () => {
   setMobileBarOpen(!mobileBarOpen);
 });
 retryConnBtn.addEventListener("click", async () => {
+  if (sessionExpired) {
+    goToUnlockPage();
+    return;
+  }
   retryConnBtn.disabled = true;
   retryConnBtn.textContent = "Checking connection...";
   const probe = await probeGatewayState();
@@ -3765,7 +3812,132 @@ function startVoiceVisionTimer() {
   }, 2000);
 }
 
+function goToUnlockPage() {
+  try {
+    window.location.assign("/");
+  } catch {
+    window.location.href = "/";
+  }
+}
+
+function handleViewerSessionExpired({ fromVoice = false, showCard = false } = {}) {
+  const wasVoiceOpen = voiceActive || voiceStrip.style.display === "flex" || fromVoice;
+  sessionExpired = true;
+  voiceUserStopped = true;
+  voiceConnectSeq += 1;
+  voiceReconnect.markSessionExpired();
+  voiceActive = false;
+  desktopAudio.setVoiceCopilotActive(false);
+  stopVoiceVisionTimer();
+  voice.stop({ preserveMute: true });
+  if (voiceWs) {
+    const old = voiceWs;
+    voiceWs = null;
+    try { old.onclose = null; old.onerror = null; old.close(); } catch {}
+  }
+  if (eventSource) {
+    try { eventSource.close(); } catch {}
+    eventSource = null;
+  }
+  if (wasVoiceOpen) {
+    voiceStripCollapsed = false;
+    voiceStrip.classList.remove("collapsed");
+    voiceCollapseBtn.textContent = "—";
+    voiceStrip.style.display = "flex";
+    voiceDot.className = "err";
+    voiceStatusLabel.textContent = "访问会话已过期，请重新解锁";
+    voiceReconnectBtn.hidden = true;
+    voiceUnlockBtn.hidden = false;
+    setVoiceCaption("system", SESSION_EXPIRED_MESSAGE);
+  }
+  if (showCard) {
+    frameFrozen = true;
+    reconnectBanner.style.display = "none";
+    showLifecycleCard({
+      badgeText: "Session Expired",
+      badgeClass: "offline",
+      title: "访问会话已过期",
+      desc: SESSION_EXPIRED_MESSAGE,
+      showRetry: true,
+    });
+    retryConnBtn.textContent = "重新解锁";
+  }
+  showToast(SESSION_EXPIRED_MESSAGE, 5000);
+  updateHud();
+  report("session_expired", { message: SESSION_EXPIRED_MESSAGE });
+}
+
+async function refreshViewerSession({ force = false, source = "auto" } = {}) {
+  if (isLifecycleInactive() || lifecyclePhase !== "running") {
+    return { ok: false, expired: false, skipped: true };
+  }
+  if (!force && lastSessionRefreshAt > 0 && Date.now() - lastSessionRefreshAt < SESSION_REFRESH_VISIBILITY_THROTTLE_MS) {
+    return { ok: true, expired: false, skipped: true };
+  }
+  if (sessionRefreshInFlight) {
+    return sessionRefreshInFlight;
+  }
+  const run = (async () => {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 6000);
+    try {
+      const res = await fetch(withTicket("./session/refresh"), {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { accept: "application/json" },
+        signal: ac.signal,
+      });
+      clearTimeout(timer);
+      if (res.status === 401) {
+        handleViewerSessionExpired({ fromVoice: source === "voice" });
+        return { ok: false, expired: true, status: 401 };
+      }
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        lastSessionRefreshAt = Date.now();
+        if (sessionExpired) {
+          sessionExpired = false;
+          updateHud();
+        }
+        return { ok: true, expired: false, status: res.status, data };
+      }
+      return { ok: false, expired: false, status: res.status };
+    } catch {
+      clearTimeout(timer);
+      return { ok: false, expired: false, status: 0 };
+    }
+  })().finally(() => {
+    if (sessionRefreshInFlight === run) sessionRefreshInFlight = null;
+  });
+  sessionRefreshInFlight = run;
+  return run;
+}
+
+setInterval(() => {
+  if (lifecyclePhase === "running" && !sessionExpired) {
+    void refreshViewerSession({ force: true, source: "timer" });
+  }
+}, SESSION_REFRESH_INTERVAL_MS);
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && lifecyclePhase === "running" && !sessionExpired) {
+    void refreshViewerSession({ force: false, source: "visibility" });
+  }
+});
+
+sessionUnlockBtn?.addEventListener("click", goToUnlockPage);
+voiceUnlockBtn?.addEventListener("click", goToUnlockPage);
+
+function syncVoiceMuteUi() {
+  voiceMuteBtn.classList.toggle("muted", voiceMuted);
+  voiceMuteBtn.textContent = voiceMuted ? "🎙️" : "🔇";
+}
+
 async function stopBuiltInVoice() {
+  voiceUserStopped = true;
+  voiceConnectSeq += 1;
+  voiceReconnect.markUserStopped();
   voiceActive = false;
   voiceMuted = false;
   desktopAudio.setVoiceCopilotActive(false);
@@ -3776,30 +3948,80 @@ async function stopBuiltInVoice() {
     voiceWs = null;
     try { old.onclose = null; old.onerror = null; old.close(); } catch {}
   }
+  voiceReconnectBtn.hidden = true;
+  voiceUnlockBtn.hidden = true;
   voiceStrip.style.display = "none";
-  voiceMuteBtn.classList.remove("muted");
-  voiceMuteBtn.textContent = "🔇";
+  syncVoiceMuteUi();
   updateHud();
 }
 
-function startBuiltInVoice() {
-  if (!liveInfo.available) {
-    showToast("容器尚未配置实时语音 Key（支持千问/智谱/Gemini/OpenAI）", 2600);
+async function handleUnexpectedVoiceDisconnect({ code = "", reason = "" } = {}) {
+  stopVoiceVisionTimer();
+  voice.suspend();
+  if (voiceUserStopped || sessionExpired || lifecyclePhase !== "running") {
     return;
   }
-  desktopAudio.setVoiceCopilotActive(true);
-  voice.unlock();
-  voiceActive = true;
-  voiceMuted = false;
+  const seq = ++voiceConnectSeq;
+  const auth = await refreshViewerSession({ force: true, source: "voice" });
+  if (seq !== voiceConnectSeq || voiceUserStopped || lifecyclePhase !== "running") return;
+  if (auth.expired) return;
+
   voiceStripCollapsed = false;
   voiceStrip.classList.remove("collapsed");
   voiceCollapseBtn.textContent = "—";
   voiceStrip.style.display = "flex";
-  voiceDot.className = "";
-  voiceStatusLabel.textContent = "正在连接实时语音...";
-  setVoiceCaption("system", "正在建立实时连接…");
-  autoCollapseHudIfMobile();
+  voiceUnlockBtn.hidden = true;
+  voiceReconnectBtn.hidden = false;
+
+  const plan = voiceReconnect.scheduleReconnect({
+    lifecyclePhase,
+    reason,
+    onReconnect: (attempt, maxAttempts) => {
+      if (voiceUserStopped || sessionExpired || lifecyclePhase !== "running") return;
+      voiceDot.className = "warn";
+      voiceStatusLabel.textContent = `网络波动，正在自动重连 (${attempt}/${maxAttempts})…`;
+      void openVoiceSocket({ isReconnect: true, attempt, maxAttempts });
+    },
+  });
+
+  if (plan.scheduled) {
+    voiceActive = true;
+    voiceDot.className = "warn";
+    voiceStatusLabel.textContent = `网络波动，正在自动重连 (${plan.attempt}/${plan.maxAttempts})…`;
+    const sec = Math.max(1, Math.round(plan.delayMs / 1000));
+    setVoiceCaption(
+      "system",
+      `语音连接中断（${reason || code || "network"}），${sec} 秒后自动重连 (${plan.attempt}/${plan.maxAttempts})，也可点击「重连」立即重试…`,
+    );
+    updateHud();
+    return;
+  }
+
+  voiceActive = false;
+  desktopAudio.setVoiceCopilotActive(false);
+  voice.stop({ preserveMute: true });
+  voiceDot.className = "err";
+  if (plan.reason === "non_recoverable") {
+    voiceStatusLabel.textContent = "语音连接失败，请检查配置后重试";
+    setVoiceCaption("system", `会话无法自动恢复（${reason || code || "error"}），请检查模型配置后点击「重连」或稍后再试。`);
+  } else {
+    voiceStatusLabel.textContent = "自动重连失败，请点击「重连」";
+    setVoiceCaption("system", `连续 ${plan.maxAttempts} 次自动重连失败，请点击「重连」按钮或稍后再试。`);
+  }
   updateHud();
+}
+
+async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts = voiceReconnect.maxAttempts } = {}) {
+  const seq = ++voiceConnectSeq;
+  if (voiceWs) {
+    const old = voiceWs;
+    voiceWs = null;
+    try { old.onclose = null; old.onerror = null; old.close(); } catch {}
+  }
+
+  const auth = await refreshViewerSession({ force: true, source: "voice" });
+  if (seq !== voiceConnectSeq || voiceUserStopped || lifecyclePhase !== "running") return;
+  if (auth.expired) return;
 
   const qs = new URLSearchParams({ lang: "cmn-CN" });
   if (selectedVoiceProvider) qs.set("provider", selectedVoiceProvider);
@@ -3810,6 +4032,16 @@ function startBuiltInVoice() {
     if (voiceWs !== ws) return;
     let msg;
     try { msg = JSON.parse(evt.data); } catch { return; }
+    if (msg.type === "ping" || msg.type === "pong") {
+      voice.handle(msg);
+      return;
+    }
+    if (msg.type === "closed") {
+      voiceWs = null;
+      try { ws.onclose = null; ws.onerror = null; ws.close(); } catch {}
+      void handleUnexpectedVoiceDisconnect({ code: msg.code, reason: msg.reason });
+      return;
+    }
     voice.handle(msg);
     if (msg.type === "session_meta") {
       if (msg.provider) {
@@ -3817,12 +4049,23 @@ function startBuiltInVoice() {
         voiceProviderSelect.value = msg.provider;
         voiceStripProvider.value = msg.provider;
       }
-      voiceStatusLabel.textContent = `连接 ${msg.label || msg.provider}...`;
+      voiceStatusLabel.textContent = isReconnect && attempt > 0
+        ? `重连 ${msg.label || msg.provider} (${attempt}/${maxAttempts})…`
+        : `连接 ${msg.label || msg.provider}...`;
     } else if (msg.type === "ready") {
-      setVoiceCaption("system", "模型已连接。显示「聆听中」后可说话，也可输入文字。");
+      voiceReconnect.markReady();
+      voiceReconnectBtn.hidden = true;
+      voiceUnlockBtn.hidden = true;
+      if (voiceMuted) voice.mute(true);
+      setVoiceCaption("system", isReconnect ? "语音已重新连接。显示「聆听中」后可继续说话。" : "模型已连接。显示「聆听中」后可说话，也可输入文字。");
       if (!msg.visionSuspended) startVoiceVisionTimer();
+    } else if (msg.type === "go_away") {
+      setVoiceCaption("system", msg.message || "上游会话即将到期，稍后将自动平滑重连…");
     } else if (msg.type === "sleeping" || msg.type === "reconnecting") {
       stopVoiceVisionTimer();
+      if (msg.type === "reconnecting") {
+        voiceReconnectBtn.hidden = false;
+      }
     } else if (msg.type === "interrupted") {
       voiceCaptionRole = "";
     } else if (msg.type === "turn_state" && msg.turnComplete) {
@@ -3842,26 +4085,51 @@ function startBuiltInVoice() {
       sendBuiltInCanvasFrame(Boolean(msg.force));
     } else if (msg.type === "error") {
       setVoiceCaption("system", msg.message || "连接异常");
-    } else if (msg.type === "closed") {
-      void stopBuiltInVoice();
-      voiceStrip.style.display = "flex";
-      voiceDot.className = "";
-      voiceStatusLabel.textContent = `连接已断开 (${msg.code || ""})`;
-      setVoiceCaption("system", `会话已断开（${msg.reason || msg.code || "closed"}），可点击 🎙️ 重连`);
-      stopVoiceVisionTimer();
-      voice.interrupt();
+      if (msg.code === "NO_PROVIDER" || msg.code === "PROVIDER_NOT_CONFIGURED" || isNonRecoverableVoiceReason(msg.message)) {
+        voiceReconnectBtn.hidden = false;
+      }
     }
   };
-  ws.onclose = () => {
-    if (voiceWs === ws && voiceActive) {
-      voiceActive = false;
-      updateHud();
-      voice.stop();
-      stopVoiceVisionTimer();
-      voiceDot.className = "";
-      voiceStatusLabel.textContent = "已断开，请重新开始语音";
+  ws.onclose = (closeEvt) => {
+    if (voiceWs !== ws) return;
+    voiceWs = null;
+    if (!voiceUserStopped && lifecyclePhase === "running") {
+      void handleUnexpectedVoiceDisconnect({
+        code: closeEvt?.code || "",
+        reason: closeEvt?.reason || "",
+      });
     }
   };
+  ws.onerror = () => {
+    if (voiceWs !== ws) return;
+    try { ws.close(); } catch {}
+  };
+}
+
+function startBuiltInVoice({ preserveMute = false } = {}) {
+  if (!liveInfo.available) {
+    showToast("容器尚未配置实时语音 Key（支持千问/智谱/Gemini/OpenAI）", 2600);
+    return;
+  }
+  desktopAudio.setVoiceCopilotActive(true);
+  voice.unlock();
+  voiceUserStopped = false;
+  voiceReconnect.beginSession();
+  voiceActive = true;
+  if (!preserveMute) voiceMuted = false;
+  syncVoiceMuteUi();
+  voiceStripCollapsed = false;
+  voiceStrip.classList.remove("collapsed");
+  voiceCollapseBtn.textContent = "—";
+  voiceStrip.style.display = "flex";
+  voiceReconnectBtn.hidden = true;
+  voiceUnlockBtn.hidden = true;
+  voiceDot.className = "warn";
+  voiceStatusLabel.textContent = "正在连接实时语音...";
+  setVoiceCaption("system", "正在建立实时连接…");
+  autoCollapseHudIfMobile();
+  updateHud();
+  void openVoiceSocket({ isReconnect: preserveMute });
 }
 
 function handleVoiceProviderChange(nextId) {
@@ -3871,10 +4139,12 @@ function handleVoiceProviderChange(nextId) {
   voiceStripProvider.value = nextId;
   if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
     voice.interrupt();
-    voiceDot.className = "";
+    voiceDot.className = "warn";
     voiceStatusLabel.textContent = `切换到 ${nextId}...`;
     setVoiceCaption("system", "正在切换厂商并重连…");
     voiceWs.send(JSON.stringify({ type: "switch_provider", provider: nextId }));
+  } else if (voiceActive && !voiceUserStopped && !sessionExpired) {
+    startBuiltInVoice({ preserveMute: true });
   } else {
     showToast(`默认语音厂商已切换为 ${nextId}`, 1600);
   }
@@ -3890,11 +4160,14 @@ barVoiceBtn.addEventListener("click", () => {
   if (voiceActive) void stopBuiltInVoice();
   else startBuiltInVoice();
 });
+voiceReconnectBtn.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  startBuiltInVoice({ preserveMute: true });
+});
 voiceStopBtn.addEventListener("click", () => void stopBuiltInVoice());
 voiceMuteBtn.addEventListener("click", () => {
   voiceMuted = !voiceMuted;
-  voiceMuteBtn.classList.toggle("muted", voiceMuted);
-  voiceMuteBtn.textContent = voiceMuted ? "🎙️" : "🔇";
+  syncVoiceMuteUi();
   voice.mute(voiceMuted);
 });
 voiceCollapseBtn.addEventListener("click", () => {

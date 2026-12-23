@@ -274,6 +274,7 @@ try {
       CLOUDDIVE_STATE_DIR: stateDir,
       CLOUDDIVE_RUN_DIR: runDir,
       CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_SESSION_SCRIPT: join(tmpRoot, "no-session.sh"),
       CLOUDDIVE_API_TOKEN: apiToken,
       CLOUDDIVE_EPHEMERAL: "1",
       CLOUDDIVE_IDLE_TIMEOUT_MS: "auto",
@@ -357,6 +358,7 @@ try {
     assert.ok(setCookie.startsWith("clouddive_viewer="), `Missing clouddive_viewer cookie: ${setCookie}`);
     assert.ok(setCookie.includes("Path=/;"), `Cookie must have Path=/ : ${setCookie}`);
     assert.ok(setCookie.includes("HttpOnly"), `Cookie must be HttpOnly: ${setCookie}`);
+    assert.ok(setCookie.includes("Max-Age=43200"), `Default viewer session Cookie must be 12h (43200s): ${setCookie}`);
     const okLoginRaw = await okLogin.text();
     assert.equal(okLoginRaw.includes(apiToken), false);
     assert.equal(okLoginRaw.includes("v1."), false, "Login JSON body must not leak signed ticket");
@@ -364,6 +366,56 @@ try {
     assert.deepEqual(okLoginJson, { ok: true, redirect: "/viewer/index.html" });
 
     const cookiePair = setCookie.split(";")[0];
+
+    // 5c2. URL share ticket stays short-lived (30m) while Cookie exchange upgrades to 12h session Cookie
+    const ticketResp = await fetch(`${base}/viewer-ticket`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiToken}` },
+    });
+    assert.equal(ticketResp.status, 200);
+    const ticketJson = await ticketResp.json();
+    const ticketTtlMs = Date.parse(ticketJson.expiresAt) - Date.now();
+    assert.ok(
+      ticketTtlMs > 29 * 60_000 && ticketTtlMs <= 30 * 60_000 + 5000,
+      `URL share ticket must remain ~30m, got ${ticketTtlMs}ms`,
+    );
+
+    const rootEx = await fetch(`${base}/?ticket=${encodeURIComponent(ticketJson.ticket)}`, { redirect: "manual" });
+    assert.equal(rootEx.status, 302);
+    const rootExCookie = rootEx.headers.get("set-cookie") || "";
+    assert.ok(rootExCookie.includes("Max-Age=43200"), `GET /?ticket= must issue 12h session Cookie: ${rootExCookie}`);
+    assert.equal(
+      decodeURIComponent(rootExCookie.split(";")[0].split("=")[1]) !== ticketJson.ticket,
+      true,
+      "GET /?ticket= must mint a fresh 12h session ticket instead of reusing the 30m URL ticket",
+    );
+
+    const viewerEx = await fetch(`${base}/viewer?ticket=${encodeURIComponent(ticketJson.ticket)}`, { redirect: "manual" });
+    assert.equal(viewerEx.status, 302);
+    const viewerExCookie = viewerEx.headers.get("set-cookie") || "";
+    assert.ok(viewerExCookie.includes("Max-Age=43200"), `GET /viewer?ticket= must issue 12h session Cookie: ${viewerExCookie}`);
+
+    // 5c3. POST /viewer/session/refresh: 405 on GET, 401 without auth, 200 + Set-Cookie with valid session (zero secret leak)
+    assert.equal((await fetch(`${base}/viewer/session/refresh`, { method: "GET" })).status, 405);
+    const unauthRefresh = await fetch(`${base}/viewer/session/refresh`, { method: "POST" });
+    assert.equal(unauthRefresh.status, 401);
+    assert.equal(unauthRefresh.headers.get("set-cookie"), null);
+    assert.deepEqual(await unauthRefresh.json(), { ok: false, error: "unauthorized" });
+
+    const okRefresh = await fetch(`${base}/viewer/session/refresh`, {
+      method: "POST",
+      headers: { cookie: cookiePair },
+    });
+    assert.equal(okRefresh.status, 200);
+    const refreshCookie = okRefresh.headers.get("set-cookie") || "";
+    assert.ok(refreshCookie.startsWith("clouddive_viewer=") && refreshCookie.includes("Max-Age=43200"), refreshCookie);
+    const refreshRaw = await okRefresh.text();
+    assert.equal(refreshRaw.includes(apiToken), false, "refresh must never leak API token");
+    assert.equal(refreshRaw.includes("v1."), false, "refresh must never leak raw signed ticket");
+    const refreshJson = JSON.parse(refreshRaw);
+    assert.equal(refreshJson.ok, true);
+    assert.equal(refreshJson.ttlMs, 12 * 60 * 60_000);
+    assert.ok(Date.parse(refreshJson.expiresAt) - Date.now() > 11.5 * 60 * 60_000);
 
     // 5d. Form-urlencoded POST /viewer/login returns 302 redirect to /viewer/index.html + Path=/ cookie
     const formLogin = await fetch(`${base}/viewer/login`, {
@@ -563,6 +615,7 @@ try {
       assert.ok(claimCookie.startsWith("clouddive_viewer="));
       assert.ok(claimCookie.includes("Path=/;"));
       assert.ok(claimCookie.includes("HttpOnly"));
+      assert.ok(claimCookie.includes("Max-Age=43200"), `demo-claim must issue 12h session Cookie: ${claimCookie}`);
       const winnerRaw = await winner.text();
       assert.equal(winnerRaw.includes(demoTok), false);
       assert.equal(winnerRaw.includes("v1."), false);
@@ -593,6 +646,151 @@ try {
       assert.equal(demoLogs.includes(demoTok), false);
     } finally {
       demoSrv.kill("SIGKILL");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 5c. Short-TTL Viewer session Cookie expiry, sliding refresh, & invalid env fallback
+  // -------------------------------------------------------------------------
+  {
+    const ttlProbe = createServer();
+    await new Promise((r) => ttlProbe.listen(0, "127.0.0.1", r));
+    const ttlPort = ttlProbe.address().port;
+    await new Promise((r) => ttlProbe.close(r));
+
+    const ttlTok = "session-ttl-secret-token-0123456789";
+    const ttlSrv = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(ttlPort),
+        CLOUDDIVE_STATE_DIR: join(tmpRoot, "ttl-state"),
+        CLOUDDIVE_RUN_DIR: join(tmpRoot, "ttl-run"),
+        CLOUDDIVE_CWD: join(tmpRoot, "ttl-work"),
+        CLOUDDIVE_API_TOKEN: ttlTok,
+        CLOUDDIVE_EPHEMERAL: "1",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+        CLOUDDIVE_VIEWER_SESSION_TTL_MS: "800",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const ttlBase = `http://127.0.0.1:${ttlPort}`;
+    try {
+      for (let i = 0; i < 40; i++) {
+        try {
+          if ((await fetch(`${ttlBase}/health`)).status === 200) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      const loginRes = await fetch(`${ttlBase}/viewer/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: ttlTok }),
+      });
+      assert.equal(loginRes.status, 200);
+      const c1Header = loginRes.headers.get("set-cookie") || "";
+      assert.ok(c1Header.includes("Max-Age=1"), `Sub-second TTL must clamp Max-Age>=1: ${c1Header}`);
+      const c1 = c1Header.split(";")[0];
+
+      // Before half-life: /viewer/state does not spam Set-Cookie
+      const stEarly = await fetch(`${ttlBase}/viewer/state`, { headers: { cookie: c1 } });
+      assert.equal(stEarly.status, 200);
+      assert.equal(stEarly.headers.get("set-cookie"), null);
+
+      // Past half-life (~450ms of 800ms) while still valid:
+      // 1) /viewer/state proactively slides the cookie
+      // 2) POST /viewer/session/refresh returns 200 + renewed cookie C2
+      await new Promise((r) => setTimeout(r, 460));
+      const stHalf = await fetch(`${ttlBase}/viewer/state`, { headers: { cookie: c1 } });
+      assert.equal(stHalf.status, 200);
+      const slidHeader = stHalf.headers.get("set-cookie") || "";
+      assert.ok(slidHeader.startsWith("clouddive_viewer="), `Expected sliding Set-Cookie past half-life: ${slidHeader}`);
+
+      // /viewer/events also slides when remaining lifetime < half
+      const sseAc = new AbortController();
+      const sseRes = await fetch(`${ttlBase}/viewer/events`, { headers: { cookie: c1 }, signal: sseAc.signal });
+      assert.equal(sseRes.status, 200);
+      assert.ok((sseRes.headers.get("set-cookie") || "").startsWith("clouddive_viewer="));
+      sseAc.abort();
+
+      const refreshRes = await fetch(`${ttlBase}/viewer/session/refresh`, {
+        method: "POST",
+        headers: { cookie: c1 },
+      });
+      assert.equal(refreshRes.status, 200);
+      const refreshJson = await refreshRes.json();
+      assert.equal(refreshJson.ok, true);
+      assert.equal(refreshJson.ttlMs, 800);
+      const c2 = (refreshRes.headers.get("set-cookie") || "").split(";")[0];
+      assert.ok(c2.startsWith("clouddive_viewer=") && c2 !== c1);
+
+      // Wait another 450ms -> C1 is now EXPIRED (> 900ms > 800ms), while C2 is still VALID (~450ms < 800ms)!
+      await new Promise((r) => setTimeout(r, 450));
+      const expiredRefresh = await fetch(`${ttlBase}/viewer/session/refresh`, {
+        method: "POST",
+        headers: { cookie: c1 },
+      });
+      assert.equal(expiredRefresh.status, 401, "Expired cookie MUST be rejected with 401 and never renewed");
+      assert.equal(expiredRefresh.headers.get("set-cookie"), null);
+      assert.deepEqual(await expiredRefresh.json(), { ok: false, error: "unauthorized" });
+
+      const expiredState = await fetch(`${ttlBase}/viewer/state`, { headers: { cookie: c1 } });
+      assert.equal(expiredState.status, 401);
+      assert.equal(expiredState.headers.get("set-cookie"), null);
+
+      const validState = await fetch(`${ttlBase}/viewer/state`, { headers: { cookie: c2 } });
+      assert.equal(validState.status, 200, "Renewed cookie C2 must remain valid after C1 expired");
+
+      // POST /viewer/session/refresh must NOT reset idleMs (read-only probe exclusion)
+      const idleBefore = (await fetch(`${ttlBase}/status`, { headers: { authorization: `Bearer ${ttlTok}` } }).then((r) => r.json())).idleMs;
+      await new Promise((r) => setTimeout(r, 120));
+      const rIdle = await fetch(`${ttlBase}/viewer/session/refresh`, { method: "POST", headers: { cookie: c2 } });
+      assert.equal(rIdle.status, 200);
+      const idleAfter = (await fetch(`${ttlBase}/status`, { headers: { authorization: `Bearer ${ttlTok}` } }).then((r) => r.json())).idleMs;
+      assert.ok(idleAfter >= idleBefore + 80, `session/refresh must not reset idleMs (before=${idleBefore}, after=${idleAfter})`);
+    } finally {
+      ttlSrv.kill("SIGKILL");
+    }
+
+    // Invalid CLOUDDIVE_VIEWER_SESSION_TTL_MS falls back cleanly to 12h default
+    const badProbe = createServer();
+    await new Promise((r) => badProbe.listen(0, "127.0.0.1", r));
+    const badPort = badProbe.address().port;
+    await new Promise((r) => badProbe.close(r));
+    const badSrv = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(badPort),
+        CLOUDDIVE_STATE_DIR: join(tmpRoot, "badttl-state"),
+        CLOUDDIVE_RUN_DIR: join(tmpRoot, "badttl-run"),
+        CLOUDDIVE_CWD: join(tmpRoot, "badttl-work"),
+        CLOUDDIVE_API_TOKEN: ttlTok,
+        CLOUDDIVE_EPHEMERAL: "1",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+        CLOUDDIVE_VIEWER_SESSION_TTL_MS: "-500",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const badBase = `http://127.0.0.1:${badPort}`;
+    try {
+      for (let i = 0; i < 40; i++) {
+        try {
+          if ((await fetch(`${badBase}/health`)).status === 200) break;
+        } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      const r = await fetch(`${badBase}/viewer/session/refresh`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ttlTok}` },
+      });
+      assert.equal(r.status, 200);
+      const j = await r.json();
+      assert.equal(j.ttlMs, 12 * 60 * 60_000, "Invalid CLOUDDIVE_VIEWER_SESSION_TTL_MS must fall back to 12h");
+      assert.ok((r.headers.get("set-cookie") || "").includes("Max-Age=43200"));
+    } finally {
+      badSrv.kill("SIGKILL");
     }
   }
 

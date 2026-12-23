@@ -3,9 +3,28 @@ import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { Playback, Resampler, microphoneOptions } from "../runtime/live-audio.mjs";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import {
+  Playback,
+  Resampler,
+  VOICE_RECONNECT_DELAYS_MS,
+  createVoiceReconnectController,
+  isNonRecoverableVoiceReason,
+  microphoneOptions,
+} from "../runtime/live-audio.mjs";
 import { createControlHub } from "../runtime/control-hub.mjs";
-import { createLiveEngine, looksLikeUnfulfilledActionPromise, safeDiagnostic, validVisionFrame } from "../runtime/live-engine.mjs";
+import {
+  DEFAULT_HEARTBEAT_MISSED_LIMIT,
+  DEFAULT_MAX_RECOVERY_ATTEMPTS,
+  RECOVERABLE_UPSTREAM_CLOSE_CODES,
+  computeRecoveryDelayMs,
+  createLiveEngine,
+  isNonRecoverableUpstreamError,
+  looksLikeUnfulfilledActionPromise,
+  safeDiagnostic,
+  validVisionFrame,
+} from "../runtime/live-engine.mjs";
 import { PROVIDER_ADAPTERS } from "../runtime/live-providers.mjs";
 import { createLiveTasks, receipt } from "../runtime/live-tasks.mjs";
 import { decodeWsFrames, encodeWsFrame } from "../runtime/stream.mjs";
@@ -145,7 +164,7 @@ peers[1].deliver({ type: "session.updated" });
 assert.equal(peers[1].sent.filter(m => m.item?.content?.[0]?.text === "你好").length, 1);
 peers[1].emit("close", { code: 1007, reason: "broken data stream when reading image file" });
 assert.equal(events.at(-1).type, "reconnecting");
-await delay(460);
+await delay(560);
 assert.equal(peers.length, 3);
 const trace = engine.debugApi("show").rows;
 assert.ok(trace.some(r => r.event === "user" && r.text === "当前页面是什么"));
@@ -602,11 +621,11 @@ engine.shutdown();
   assert.equal(hbEngine.debugApi("status").sessions, 2);
   assert.equal(hbEngine.debugApi("on").ok, false); // blocked while 2 sessions exist
 
-  await delay(120);
-  // Silent socket missed Pong -> cleaned up automatically; responsive socket survived with Pong frames.
+  await delay(140);
+  // Silent socket missed 2 consecutive heartbeats -> cleaned up automatically; responsive socket survived with Pong frames.
   assert.ok(aliveSock.pingsReceived >= 2, `expected >=2 pings, got ${aliveSock.pingsReceived}`);
   assert.equal(aliveSock.destroyed, false);
-  assert.ok(deadSock.pingsReceived >= 1);
+  assert.ok(deadSock.pingsReceived >= 2, `expected >=2 pings before cleanup, got ${deadSock.pingsReceived}`);
   assert.equal(deadSock.destroyed, true);
   assert.equal(hbEngine.activeCount(), 1);
   assert.equal(hbEngine.debugApi("status").sessions, 1);
@@ -869,5 +888,436 @@ engine.shutdown();
   assert.equal(r3.toolExecs.length, 1);
   assert.equal(r3.toolExecs[0].allowed, false);
   assert.equal(r3.controlEvents.some((e) => e.autoTakeover === true), false);
+}
+
+// ---------------------------------------------------------------------------
+// Upstream reconnect resilience (stable-ready reset, 1000/1001/1005/go_away,
+// exponential backoff capped at 5, non-recoverable auth/quota short-circuit)
+// ---------------------------------------------------------------------------
+{
+  assert.equal(DEFAULT_MAX_RECOVERY_ATTEMPTS, 5);
+  assert.equal(DEFAULT_HEARTBEAT_MISSED_LIMIT, 2);
+  for (const code of [1000, 1001, 1005, 1006, 1011, 1012, 1013]) {
+    assert.equal(RECOVERABLE_UPSTREAM_CLOSE_CODES.has(code), true, `Expected code ${code} recoverable`);
+  }
+  assert.deepEqual(
+    [1, 2, 3, 4, 5].map((a) => computeRecoveryDelayMs(a)),
+    [500, 1000, 2000, 4000, 6000],
+  );
+  assert.equal(isNonRecoverableUpstreamError("401 Unauthorized: invalid_api_key"), true);
+  assert.equal(isNonRecoverableUpstreamError("Insufficient quota / billing arrears"), true);
+  assert.equal(isNonRecoverableUpstreamError("账户余额不足，请充值"), true);
+  assert.equal(isNonRecoverableUpstreamError("ECONNRESET"), false);
+  assert.equal(isNonRecoverableUpstreamError("normal closure"), false);
+
+  // Case A: Stable ready window resets recoveryAttempts -> survives > 5 sequential drops
+  // across 1000 / 1001 / 1005 / 1006 / 1011 / 1012 / 1013 / go_away without ever exhausting budget!
+  {
+    const evs = [];
+    const createdPeers = [];
+    const sock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      setNoDelay() {},
+      destroy() { this.destroyed = true; },
+      write(chunk) {
+        if (!Buffer.isBuffer(chunk)) return;
+        for (const f of decodeWsFrames(chunk).frames) {
+          if (f.opcode === 0x01) evs.push(JSON.parse(f.payload.toString("utf8")));
+        }
+      },
+    });
+    const eng = createLiveEngine({
+      env: { GEMINI_API_KEY: "dummy-gemini-key" },
+      heartbeatIntervalMs: 0,
+      maxRecoveryAttempts: 5,
+      recoveryBaseDelayMs: 15,
+      recoveryMaxDelayMs: 60,
+      recoveryStableWindowMs: 35,
+      wsConnector() {
+        const p = Object.assign(new EventEmitter(), {
+          readyState: 1,
+          send() {},
+          close() { this.readyState = 3; },
+          deliver(msg) { this.emit("message", JSON.stringify(msg)); },
+        });
+        createdPeers.push(p);
+        return p;
+      },
+      executeTool: async () => ({ exitCode: 0, result: { ok: true } }),
+    });
+    eng.handleUpgrade({ url: "/viewer/live?provider=gemini", headers: { "sec-websocket-key": "stable" } }, sock);
+    const makeReady = (p) => {
+      p.emit("open");
+      p.deliver({ setupComplete: {} });
+    };
+    makeReady(createdPeers[0]);
+
+    const codes = [1000, 1001, 1005, 1006, 1011, 1012, 1013, 1000];
+    for (let i = 0; i < codes.length; i += 1) {
+      await delay(45); // stay stable past 35ms window so recoveryAttempts resets to 0
+      const cur = createdPeers[i];
+      if (i === 0) {
+        // Test go_away forwarding before close
+        cur.deliver({ goAway: { timeLeft: "15s" } });
+      }
+      cur.emit("close", { code: codes[i], reason: i === 0 ? "session expiring" : "" });
+      await delay(30); // allow 15ms reconnect backoff to fire
+      assert.equal(createdPeers.length, i + 2, `Should have reconnected after code ${codes[i]} (iteration ${i})`);
+      makeReady(createdPeers[i + 1]);
+    }
+    const reconnectEvs = evs.filter((e) => e.type === "reconnecting");
+    assert.equal(reconnectEvs.length, codes.length);
+    assert.ok(reconnectEvs.every((e) => e.attempt === 1), `Every stable drop should reset attempt to 1: ${JSON.stringify(reconnectEvs)}`);
+    assert.ok(evs.some((e) => e.type === "go_away" && e.timeLeft === "15s"));
+    assert.equal(evs.some((e) => e.type === "closed"), false, "Stable recoveries must never emit closed");
+    eng.shutdown();
+  }
+
+  // Case B: Rapid flapping (< recoveryStableWindowMs) does NOT reset counter -> caps at 5 attempts with backoff, then emits closed
+  {
+    const evs = [];
+    const createdPeers = [];
+    const sock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      setNoDelay() {},
+      destroy() { this.destroyed = true; },
+      write(chunk) {
+        if (!Buffer.isBuffer(chunk)) return;
+        for (const f of decodeWsFrames(chunk).frames) {
+          if (f.opcode === 0x01) evs.push(JSON.parse(f.payload.toString("utf8")));
+        }
+      },
+    });
+    const eng = createLiveEngine({
+      env: { DASHSCOPE_API_KEY: "dummy-flap" },
+      heartbeatIntervalMs: 0,
+      maxRecoveryAttempts: 5,
+      recoveryBaseDelayMs: 10,
+      recoveryMaxDelayMs: 40,
+      recoveryStableWindowMs: 5000,
+      wsConnector() {
+        const p = Object.assign(new EventEmitter(), {
+          readyState: 1,
+          send() {},
+          close() { this.readyState = 3; },
+          deliver(msg) { this.emit("message", JSON.stringify(msg)); },
+        });
+        createdPeers.push(p);
+        return p;
+      },
+      executeTool: async () => ({ exitCode: 0, result: { ok: true } }),
+    });
+    eng.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "flap" } }, sock);
+    for (let i = 0; i < 6; i += 1) {
+      const p = createdPeers[i];
+      p.emit("open");
+      p.deliver({ type: "session.updated" }); // ready, but immediately drops (< 5000ms)
+      p.emit("close", { code: 1006, reason: "abrupt" });
+      if (i < 5) {
+        await delay(55);
+        assert.equal(createdPeers.length, i + 2, `Expected retry #${i + 1}`);
+      }
+    }
+    await delay(55);
+    assert.equal(createdPeers.length, 6, "Must stop after 5 recovery attempts (1 initial + 5 retries)");
+    const reconnectEvs = evs.filter((e) => e.type === "reconnecting");
+    assert.deepEqual(reconnectEvs.map((e) => e.attempt), [1, 2, 3, 4, 5]);
+    assert.deepEqual(reconnectEvs.map((e) => e.delayMs), [10, 20, 40, 40, 40]);
+    assert.equal(evs.filter((e) => e.type === "closed").length, 1);
+    eng.shutdown();
+  }
+
+  // Case C: Non-recoverable auth / quota error before close must NOT auto-reconnect
+  {
+    const evs = [];
+    const createdPeers = [];
+    const sock = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      setNoDelay() {},
+      destroy() { this.destroyed = true; },
+      write(chunk) {
+        if (!Buffer.isBuffer(chunk)) return;
+        for (const f of decodeWsFrames(chunk).frames) {
+          if (f.opcode === 0x01) evs.push(JSON.parse(f.payload.toString("utf8")));
+        }
+      },
+    });
+    const eng = createLiveEngine({
+      env: { DASHSCOPE_API_KEY: "dummy-auth" },
+      heartbeatIntervalMs: 0,
+      maxRecoveryAttempts: 5,
+      recoveryBaseDelayMs: 10,
+      wsConnector() {
+        const p = Object.assign(new EventEmitter(), {
+          readyState: 1,
+          send() {},
+          close() { this.readyState = 3; },
+          deliver(msg) { this.emit("message", JSON.stringify(msg)); },
+        });
+        createdPeers.push(p);
+        return p;
+      },
+      executeTool: async () => ({ exitCode: 0, result: { ok: true } }),
+    });
+    eng.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "autherr" } }, sock);
+    createdPeers[0].emit("open");
+    createdPeers[0].deliver({ type: "error", error: { message: "Invalid API key (401 Unauthorized)" } });
+    createdPeers[0].emit("close", { code: 1006, reason: "" });
+    await delay(40);
+    assert.equal(createdPeers.length, 1, "Auth failure must not trigger retry loop");
+    assert.equal(evs.some((e) => e.type === "reconnecting"), false);
+    assert.equal(evs.some((e) => e.type === "closed"), true);
+    eng.shutdown();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat tolerance (1 missed cycle survives, 2 consecutive cleans up) &
+// JSON ping/pong interoperability (survives reverse proxy stripping 0x09/0x0a)
+// ---------------------------------------------------------------------------
+{
+  const makeHbEngine = (hbMs, missedLimit = 2) => createLiveEngine({
+    env: { DASHSCOPE_API_KEY: "dummy-hb" },
+    heartbeatIntervalMs: hbMs,
+    heartbeatMissedLimit: missedLimit,
+    wsConnector() {
+      return Object.assign(new EventEmitter(), { readyState: 1, send() {}, close() {} });
+    },
+    executeTool: async () => ({ exitCode: 0, result: { ok: true } }),
+  });
+
+  // 1) 1 missed heartbeat survives; JSON {"type":"pong"} alone (no 0x0a Pong) resets missed counter;
+  //    client JSON {"type":"ping","ts":777} receives immediate {"type":"pong","ts":777}.
+  const eng = makeHbEngine(40, 2);
+  let jsonPingsSeen = 0;
+  let ctrlPingsSeen = 0;
+  const jsonRecv = [];
+  const proxySock = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    readableEnded: false,
+    setNoDelay() {},
+    destroy() { this.destroyed = true; },
+    write(chunk) {
+      if (!Buffer.isBuffer(chunk)) return;
+      for (const f of decodeWsFrames(chunk).frames) {
+        if (f.opcode === 0x09) {
+          ctrlPingsSeen += 1;
+          // Intentionally do NOT reply with 0x0a Pong (simulating CNB proxy stripping control frames)
+        } else if (f.opcode === 0x01) {
+          const msg = JSON.parse(f.payload.toString("utf8"));
+          jsonRecv.push(msg);
+          if (msg.type === "ping") {
+            jsonPingsSeen += 1;
+            // Skip replying to the 1st ping (1 missed cycle); reply JSON pong to the 2nd+ pings!
+            if (jsonPingsSeen >= 2 && !this.destroyed) {
+              this.emit("data", encodeWsFrame(0x01, JSON.stringify({ type: "pong", ts: msg.ts })));
+            }
+          }
+        }
+      }
+    },
+  });
+
+  // Silent socket to confirm it survives 1 miss (~65ms) and is reaped on 2nd consecutive miss (~145ms)
+  const silentSock = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    readableEnded: false,
+    setNoDelay() {},
+    destroy() { this.destroyed = true; },
+    write() {},
+  });
+
+  eng.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "proxy" } }, proxySock);
+  eng.handleUpgrade({ url: "/viewer/live?provider=qwen", headers: { "sec-websocket-key": "silent" } }, silentSock);
+
+  // At ~65ms: 1st ping sent (~40ms), not yet missed twice -> both sockets MUST still be alive
+  await delay(65);
+  assert.equal(silentSock.destroyed, false, "Silent socket must survive after only 1 ping sent");
+  assert.equal(proxySock.destroyed, false);
+
+  // At ~160ms: 3rd tick fired (~120ms) -> silentSock hit 2 consecutive misses and is destroyed;
+  // proxySock skipped 1st ping then answered via JSON pong on 2nd+ pings -> STILL ALIVE!
+  await delay(100);
+  assert.equal(silentSock.destroyed, true, "Silent socket must be cleaned up after 2 consecutive missed heartbeats");
+  assert.equal(proxySock.destroyed, false, "Proxy socket answering JSON pong after 1 miss must stay alive");
+  assert.ok(ctrlPingsSeen >= 2 && jsonPingsSeen >= 2, `Expected both 0x09 & JSON pings, got ctrl=${ctrlPingsSeen} json=${jsonPingsSeen}`);
+
+  // Client-initiated JSON ping gets immediate JSON pong with preserved ts
+  proxySock.emit("data", encodeWsFrame(0x01, JSON.stringify({ type: "ping", ts: 777 })));
+  assert.ok(jsonRecv.some((m) => m.type === "pong" && m.ts === 777), `Expected JSON pong ts=777, got ${JSON.stringify(jsonRecv)}`);
+  eng.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Frontend voice reconnect controller, live-audio.mjs JSON ping/pong & mute
+// preservation across suspend/ready, and viewer.html static/security audit
+// ---------------------------------------------------------------------------
+{
+  assert.deepEqual([...VOICE_RECONNECT_DELAYS_MS], [1000, 2000, 4000, 6000, 8000]);
+  assert.equal(isNonRecoverableVoiceReason("401 unauthorized"), true);
+  assert.equal(isNonRecoverableVoiceReason("quota exceeded"), true);
+  assert.equal(isNonRecoverableVoiceReason("network error"), false);
+
+  // Fake timers for deterministic frontend reconnect state machine testing
+  let nextTid = 1;
+  const scheduledTimers = new Map();
+  const ctrl = createVoiceReconnectController({
+    setTimer(fn, ms) {
+      const id = nextTid++;
+      scheduledTimers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer(id) {
+      scheduledTimers.delete(id);
+    },
+  });
+
+  ctrl.beginSession();
+  const fired = [];
+  const delaysSeen = [];
+  for (let i = 0; i < 5; i += 1) {
+    const res = ctrl.scheduleReconnect({
+      lifecyclePhase: "running",
+      reason: "1006",
+      onReconnect: (attempt, maxAttempts) => fired.push(`${attempt}/${maxAttempts}`),
+    });
+    assert.equal(res.scheduled, true);
+    assert.equal(res.attempt, i + 1);
+    assert.equal(res.maxAttempts, 5);
+    delaysSeen.push(res.delayMs);
+    const [tid, entry] = [...scheduledTimers.entries()][0];
+    scheduledTimers.delete(tid);
+    entry.fn();
+  }
+  assert.deepEqual(delaysSeen, [1000, 2000, 4000, 6000, 8000]);
+  assert.deepEqual(fired, ["1/5", "2/5", "3/5", "4/5", "5/5"]);
+
+  // 6th attempt is exhausted
+  const exhausted = ctrl.scheduleReconnect({ lifecyclePhase: "running", reason: "1006" });
+  assert.equal(exhausted.scheduled, false);
+  assert.equal(exhausted.reason, "exhausted");
+
+  // markReady resets retry counter to 0
+  ctrl.markReady();
+  assert.equal(ctrl.attempts, 0);
+  const fresh = ctrl.scheduleReconnect({ lifecyclePhase: "running", reason: "1006" });
+  assert.equal(fresh.scheduled, true);
+  assert.equal(fresh.attempt, 1);
+  assert.equal(fresh.delayMs, 1000);
+  assert.equal(ctrl.pending, true);
+  assert.equal(scheduledTimers.size, 1);
+
+  // User stop immediately clears pending timer & blocks further reconnects
+  ctrl.markUserStopped();
+  assert.equal(ctrl.pending, false);
+  assert.equal(scheduledTimers.size, 0);
+  assert.equal(ctrl.scheduleReconnect({ lifecyclePhase: "running", reason: "1006" }).reason, "user_stopped");
+
+  // Manual reconnect (beginSession) resets state; sessionExpired immediately halts loop
+  ctrl.beginSession();
+  const s1 = ctrl.scheduleReconnect({ lifecyclePhase: "running", reason: "1006" });
+  assert.equal(s1.scheduled, true);
+  ctrl.markSessionExpired();
+  assert.equal(ctrl.pending, false);
+  assert.equal(scheduledTimers.size, 0);
+  assert.equal(ctrl.scheduleReconnect({ lifecyclePhase: "running", reason: "1006" }).reason, "session_expired");
+
+  // Non-running lifecycle & non-recoverable errors do not schedule reconnects
+  ctrl.beginSession();
+  assert.equal(ctrl.scheduleReconnect({ lifecyclePhase: "saving", reason: "1006" }).reason, "not_running");
+  assert.equal(ctrl.scheduleReconnect({ lifecyclePhase: "offline", reason: "1006" }).reason, "not_running");
+  assert.equal(ctrl.scheduleReconnect({ lifecyclePhase: "running", reason: "401 invalid_api_key" }).reason, "non_recoverable");
+
+  // createVoiceSession JSON ping->pong + suspend preserving muted state
+  const { createVoiceSession } = await import("../runtime/live-audio.mjs");
+  const elements = new Map();
+  globalThis.document = Object.assign(new EventTarget(), {
+    hidden: false,
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, { style: {}, hidden: false, replaceChildren() {}, add() {} });
+      return elements.get(id);
+    },
+  });
+  globalThis.Option = class {};
+  let micStarts = 0;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      platform: "Linux",
+      userAgent: "Chrome/159",
+      mediaDevices: {
+        enumerateDevices: async () => [],
+        getUserMedia: async () => {
+          micStarts += 1;
+          const track = { readyState: "live", enabled: true, label: "Mic", getSettings: () => ({}), stop() {} };
+          return { getTracks: () => [track], getAudioTracks: () => [track] };
+        },
+      },
+    },
+  });
+  const sentFrames = [];
+  const fakeWs = { readyState: 1, bufferedAmount: 0, send(raw) { sentFrames.push(JSON.parse(raw)); } };
+  const stEl = { textContent: "" };
+  const indEl = { className: "" };
+  const sess = createVoiceSession({ socket: () => fakeWs, status: stEl, indicator: indEl });
+  sess.unlock();
+  sess.handle({ type: "ready", provider: "qwen", label: "Qwen" });
+  await delay(15);
+  assert.equal(micStarts, 1);
+  assert.equal(sess.canSendFrame(), true);
+
+  // Server ping -> immediate JSON pong without touching status label
+  const prevStatus = stEl.textContent;
+  sess.handle({ type: "ping", ts: 123456 });
+  sess.handle({ type: "pong" });
+  sess.handle({ type: "go_away", timeLeft: "10s" });
+  assert.deepEqual(sentFrames.at(-1), { type: "pong", ts: 123456 });
+  assert.equal(stEl.textContent, prevStatus);
+
+  // Mute -> suspend -> ready preserves muted preference (does NOT re-open mic!)
+  sess.mute(true);
+  assert.equal(sess.isMuted(), true);
+  sess.suspend("网络波动，正在自动重连 (1/5)…");
+  assert.equal(sess.canSendFrame(), false);
+  assert.equal(sess.isMuted(), true);
+  assert.equal(stEl.textContent, "网络波动，正在自动重连 (1/5)…");
+  sess.handle({ type: "ready", provider: "qwen", label: "Qwen" });
+  await delay(15);
+  assert.equal(micStarts, 1, "Muted preference must be respected after reconnect");
+  assert.match(stEl.textContent, /已静音/);
+
+  // Unmute -> suspend -> ready automatically restarts mic capture!
+  sess.mute(false);
+  await delay(15);
+  assert.equal(micStarts, 2);
+  sess.suspend("网络波动，正在自动重连 (1/5)…");
+  assert.equal(sess.canSendFrame(), false);
+  sess.handle({ type: "ready", provider: "qwen", label: "Qwen" });
+  await delay(15);
+  assert.equal(micStarts, 3, "Unmuted mic capture must automatically resume on ready after reconnect");
+  sess.stop();
+
+  // Static & zero-innerHTML audit of live-audio.mjs and viewer.html session/voice resilience hooks
+  const liveAudioSrc = readFileSync(fileURLToPath(new URL("../runtime/live-audio.mjs", import.meta.url)), "utf8");
+  assert.equal(liveAudioSrc.includes("innerHTML"), false, "live-audio.mjs must never use innerHTML");
+
+  const viewerHtmlSrc = readFileSync(fileURLToPath(new URL("../runtime/viewer.html", import.meta.url)), "utf8");
+  assert.ok(viewerHtmlSrc.includes('id="voiceReconnectBtn"'), "viewer.html missing #voiceReconnectBtn");
+  assert.ok(viewerHtmlSrc.includes('id="voiceUnlockBtn"'), "viewer.html missing #voiceUnlockBtn");
+  assert.ok(viewerHtmlSrc.includes('id="sessionUnlockBtn"'), "viewer.html missing #sessionUnlockBtn");
+  assert.ok(viewerHtmlSrc.includes('withTicket("./session/refresh")'), "viewer.html must call POST ./session/refresh");
+  assert.ok(viewerHtmlSrc.includes("visibilitychange"), "viewer.html must refresh session on visibilitychange");
+  assert.ok(
+    viewerHtmlSrc.includes("当前访问会话已过期，请重新打开 Viewer 链接或前往解锁页重新解锁"),
+    "viewer.html missing explicit 401 expired guidance copy",
+  );
+  assert.ok(viewerHtmlSrc.includes("voiceUserStopped"), "viewer.html must distinguish user stop vs unexpected disconnect");
+  assert.ok(viewerHtmlSrc.includes("createVoiceReconnectController"), "viewer.html must use createVoiceReconnectController");
+  assert.ok(viewerHtmlSrc.includes("网络波动，正在自动重连"), "viewer.html missing auto-reconnect status copy");
+  const voiceBlock = viewerHtmlSrc.slice(viewerHtmlSrc.indexOf("function goToUnlockPage()"));
+  assert.equal(voiceBlock.includes("innerHTML"), false, "new voice/session handlers in viewer.html must never use innerHTML");
 }
 console.log("PASS test_live_reliability.mjs");

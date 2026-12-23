@@ -103,6 +103,8 @@ const DISPLAY_BACKEND_FILE = join(RUN_DIR, "display-backend");
 const MAX_OUTPUT = 16 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
 const TICKET_TTL_MS = 30 * 60_000;
+const DEFAULT_VIEWER_SESSION_TTL_MS = 12 * 60 * 60_000;
+const MAX_VIEWER_SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 25_000;
 const MAX_WAIT_TIMEOUT_MS = 30_000;
 
@@ -127,6 +129,21 @@ function parseNonNegInt(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
+
+function parsePositiveInt(raw, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (raw === undefined || raw === null) return fallback;
+  const text = String(raw).trim();
+  if (!text) return fallback;
+  const n = Number(text);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) return fallback;
+  return Math.min(max, n);
+}
+
+const VIEWER_SESSION_TTL_MS = parsePositiveInt(
+  process.env.CLOUDDIVE_VIEWER_SESSION_TTL_MS,
+  DEFAULT_VIEWER_SESSION_TTL_MS,
+  { min: 1, max: MAX_VIEWER_SESSION_TTL_MS },
+);
 
 const BATCH_MAX_STEPS = 40;
 const BATCH_MAX_WAIT_SECONDS = 10;
@@ -387,13 +404,29 @@ function signTicket(expMs) {
   return `${payload}.${sig}`;
 }
 
-function verifyTicket(ticket) {
-  if (typeof ticket !== "string") return false;
+function parseVerifiedTicket(ticket, now = Date.now()) {
+  if (typeof ticket !== "string") return null;
   const parts = ticket.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  if (parts.length !== 3 || parts[0] !== "v1") return null;
   const expMs = Number(parts[1]);
-  if (!Number.isFinite(expMs) || expMs < Date.now()) return false;
-  return safeEqualStr(ticket, signTicket(expMs));
+  if (!Number.isFinite(expMs) || expMs < now) return null;
+  if (!safeEqualStr(ticket, signTicket(expMs))) return null;
+  return { ticket, expMs, remainingMs: Math.max(0, expMs - now) };
+}
+
+function verifyTicket(ticket) {
+  return parseVerifiedTicket(ticket) !== null;
+}
+
+function mintViewerSession(ttlMs = VIEWER_SESSION_TTL_MS, now = Date.now()) {
+  const expMs = now + ttlMs;
+  const ticket = signTicket(expMs);
+  return {
+    ticket,
+    expMs,
+    expiresAt: new Date(expMs).toISOString(),
+    ttlMs,
+  };
 }
 
 function parseCookies(req) {
@@ -420,14 +453,26 @@ function viewerAuthorized(req) {
   return false;
 }
 
-function buildViewerCookieHeader(req, ticket) {
+function buildViewerCookieHeader(req, ticket, ttlMs = VIEWER_SESSION_TTL_MS) {
   const isHttps =
     req.headers["x-forwarded-proto"] === "https" ||
     Boolean(req.socket?.encrypted) ||
     Boolean(process.env.CNB_VSCODE_PROXY_URI?.startsWith("https://")) ||
     Boolean(process.env.CODESPACES === "true" || process.env.CODESPACE_NAME);
   const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
-  return `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`;
+  const parsed = parseVerifiedTicket(ticket);
+  const remainingMs = parsed ? parsed.remainingMs : ttlMs;
+  const maxAgeSec = Math.max(1, Math.ceil(remainingMs / 1000));
+  return `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${maxAgeSec}`;
+}
+
+function maybeBuildSlidingViewerCookie(req, now = Date.now()) {
+  const cookies = parseCookies(req);
+  const parsed = parseVerifiedTicket(cookies.clouddive_viewer, now);
+  if (!parsed) return null;
+  if (parsed.remainingMs >= Math.floor(VIEWER_SESSION_TTL_MS / 2)) return null;
+  const renewed = mintViewerSession(VIEWER_SESSION_TTL_MS, now);
+  return buildViewerCookieHeader(req, renewed.ticket, renewed.ttlMs);
 }
 
 const loginFailureBuckets = new Map();
@@ -1376,8 +1421,9 @@ function markDirty() {
 }
 
 function isReadOnlyProbe(req) {
-  if (req.method !== "GET" && req.method !== "HEAD") return false;
   const pathname = (req.url || "/").split("?")[0];
+  if (req.method === "POST" && pathname === "/viewer/session/refresh") return true;
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
   return (
     pathname === "/" ||
     pathname === "/health" ||
@@ -2832,7 +2878,8 @@ async function handle(req, res) {
   if ((req.method === "GET" || req.method === "HEAD") && url.pathname === "/") {
     const ticketParam = url.searchParams.get("ticket");
     if (ticketParam && verifyTicket(ticketParam)) {
-      const cookieHeader = buildViewerCookieHeader(req, ticketParam);
+      const session = mintViewerSession();
+      const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
       res.writeHead(302, {
         location: "/viewer/index.html",
         "set-cookie": cookieHeader,
@@ -2841,9 +2888,11 @@ async function handle(req, res) {
       return res.end();
     }
     if (viewerAuthorized(req)) {
+      const slidingCookie = maybeBuildSlidingViewerCookie(req);
       res.writeHead(302, {
         location: "/viewer/index.html",
         "cache-control": "no-store",
+        ...(slidingCookie ? { "set-cookie": slidingCookie } : {}),
       });
       return res.end();
     }
@@ -2860,8 +2909,8 @@ async function handle(req, res) {
     }
     // Atomic single-tick disarm before minting the session cookie
     demoClaimArmed = false;
-    const ticket = signTicket(Date.now() + TICKET_TTL_MS);
-    const cookieHeader = buildViewerCookieHeader(req, ticket);
+    const session = mintViewerSession();
+    const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
     return json(
       res,
       200,
@@ -2922,8 +2971,8 @@ async function handle(req, res) {
 
     clearLoginFailures(clientIp);
     demoClaimArmed = false;
-    const ticket = signTicket(Date.now() + TICKET_TTL_MS);
-    const cookieHeader = buildViewerCookieHeader(req, ticket);
+    const session = mintViewerSession();
+    const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
     if (payload.wantsHtml) {
       res.writeHead(302, {
         location: "/viewer/index.html",
@@ -2940,6 +2989,24 @@ async function handle(req, res) {
     );
   }
 
+  // Sliding session refresh endpoint: strictly requires a valid existing viewer session; never renews expired cookies
+  if (url.pathname === "/viewer/session/refresh") {
+    if (req.method !== "POST") {
+      return json(res, 405, { ok: false, error: "Method not allowed" });
+    }
+    if (!viewerAuthorized(req)) {
+      return json(res, 401, { ok: false, error: "unauthorized" });
+    }
+    const session = mintViewerSession();
+    const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
+    return json(
+      res,
+      200,
+      { ok: true, expiresAt: session.expiresAt, ttlMs: session.ttlMs },
+      { "set-cookie": cookieHeader },
+    );
+  }
+
   // Viewer ticket exchange on GET /viewer or /viewer/index.html?ticket=...
   if (req.method === "GET" && (url.pathname === "/viewer" || url.pathname === "/viewer/" || url.pathname === "/viewer/index.html")) {
     const ticket = url.searchParams.get("ticket");
@@ -2949,7 +3016,8 @@ async function handle(req, res) {
       const qualityParam = url.searchParams.get("quality");
       const overlayParam = url.searchParams.get("overlay");
       const overlayParsed = overlayParam !== null ? parseStrictBoolFlag(overlayParam) : null;
-      const cookieHeader = buildViewerCookieHeader(req, ticket);
+      const session = mintViewerSession();
+      const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
       if (isEmbed && url.pathname === "/viewer/index.html") {
         const fullPath = resolve(VIEWER_DIR, "index.html");
         const info = await stat(fullPath).catch(() => null);
@@ -2998,11 +3066,17 @@ async function handle(req, res) {
 
   if (req.method === "GET" && url.pathname === "/viewer/live/providers") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
-    return json(res, 200, {
-      ok: true,
-      ...liveEngine.getProvidersInfo(),
-      activeSessions: liveEngine.activeCount(),
-    });
+    const slidingCookie = maybeBuildSlidingViewerCookie(req);
+    return json(
+      res,
+      200,
+      {
+        ok: true,
+        ...liveEngine.getProvidersInfo(),
+        activeSessions: liveEngine.activeCount(),
+      },
+      slidingCookie ? { "set-cookie": slidingCookie } : {},
+    );
   }
 
   // Built-in AI Chat Drawer routes (protected by viewerAuthorized; never returns plaintext keys)
@@ -3172,6 +3246,7 @@ async function handle(req, res) {
 
   if (req.method === "GET" && url.pathname === "/viewer/state") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const slidingCookie = maybeBuildSlidingViewerCookie(req);
     const lc = controlHub.getLifecycle();
     const [chrome, novnc, runtime] = await Promise.all([
       portOpen(CDP_PORT),
@@ -3212,7 +3287,7 @@ async function handle(req, res) {
       },
       ...desktopEnvPublicMeta(),
       ...desktopResolutionMeta(),
-    });
+    }, slidingCookie ? { "set-cookie": slidingCookie } : {});
   }
 
   // Viewer Web Tool Drawer: sandboxed workspace file listing, upload, download, mkdir, rename, delete, preview, clipboard, and bounded /viewer/exec
@@ -3450,11 +3525,13 @@ async function handle(req, res) {
   // Real-time SSE channel for Skydive Overlay, lifecycle & control handoff state (excluded from idleMs)
   if (req.method === "GET" && url.pathname === "/viewer/events") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const slidingCookie = maybeBuildSlidingViewerCookie(req);
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
+      ...(slidingCookie ? { "set-cookie": slidingCookie } : {}),
     });
     res.flushHeaders?.();
     viewerEventClients.add(res);
@@ -3495,10 +3572,12 @@ async function handle(req, res) {
     if (!info?.isFile()) return json(res, 404, { error: "not found" });
     const contentType = MIME_TYPES[extname(fullPath).toLowerCase()] || "application/octet-stream";
     const cacheControl = vPath === "/index.html" || isViewerModule ? "no-store" : "public, max-age=3600";
+    const slidingCookie = vPath === "/index.html" ? maybeBuildSlidingViewerCookie(req) : null;
     res.writeHead(200, {
       "content-type": contentType,
       "content-length": info.size,
       "cache-control": cacheControl,
+      ...(slidingCookie ? { "set-cookie": slidingCookie } : {}),
     });
     if (req.method === "HEAD") return res.end();
     return pipeline(createReadStream(fullPath), res);

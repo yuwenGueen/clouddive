@@ -328,7 +328,11 @@ function startVoice() {
     if (ws !== current) return;
     const msg = JSON.parse(evt.data);
     voice.handle(msg);
-    if (msg.type === "session_meta") {
+    if (msg.type === "ping" || msg.type === "pong") {
+      return;
+    } else if (msg.type === "go_away") {
+      appendMsg("system", msg.message || "上游会话即将到期，断开后将自动平滑重连…", "tool");
+    } else if (msg.type === "session_meta") {
       if (msg.provider) providerSelect.value = msg.provider;
       if (msg.model) modelPill.textContent = msg.model;
       vtext.textContent = `连接 ${msg.label || msg.provider}...`;

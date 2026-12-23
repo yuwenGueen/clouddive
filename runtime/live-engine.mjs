@@ -20,6 +20,31 @@ import {
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+export const RECOVERABLE_UPSTREAM_CLOSE_CODES = new Set([1000, 1001, 1005, 1006, 1011, 1012, 1013]);
+export const DEFAULT_MAX_RECOVERY_ATTEMPTS = 5;
+export const DEFAULT_RECOVERY_BASE_DELAY_MS = 500;
+export const DEFAULT_RECOVERY_MAX_DELAY_MS = 6000;
+export const DEFAULT_RECOVERY_STABLE_WINDOW_MS = 10_000;
+export const DEFAULT_HEARTBEAT_MISSED_LIMIT = 2;
+
+const NON_RECOVERABLE_UPSTREAM_REASON_RE =
+  /\b(?:401|402|403|unauthorized|unauthenticated|forbidden|invalid[_ -]?api[_ -]?key|api[_ -]?key|invalid[_ -]?token|authentication|auth[_ -]?fail|quota|insufficient[_ -]?(?:quota|balance|credit|funds)|billing|payment[_ -]?required|arrears|overdue|account[_ -]?(?:suspended|disabled|frozen)|access[_ -]?denied|permission[_ -]?denied|model[_ -]?not[_ -]?found)\b|鉴权|认证失败|密钥无效|欠费|余额不足|配额|额度耗尽|无权限/i;
+
+export function isNonRecoverableUpstreamError(value) {
+  return NON_RECOVERABLE_UPSTREAM_REASON_RE.test(String(value || ""));
+}
+
+export function computeRecoveryDelayMs(
+  attempt,
+  baseMs = DEFAULT_RECOVERY_BASE_DELAY_MS,
+  maxMs = DEFAULT_RECOVERY_MAX_DELAY_MS,
+) {
+  const safeBase = Math.max(0, Number(baseMs) || 0);
+  const safeMax = Math.max(safeBase, Number(maxMs) || safeBase);
+  const exp = Math.max(0, Math.floor(Number(attempt) || 1) - 1);
+  return Math.min(safeMax, safeBase * Math.pow(2, exp));
+}
+
 const QUESTION_OR_CONFIRM_RE =
   /(?:要不要|是否(?:需要|要|继续|确认)|需要我(?:帮你|现在)?|要我(?:帮你|现在)?|请确认|确认一下|先确认|告诉我|发我|发给我|请提供|请输入|请问|你想让我|你希望|should\s+i\b|would\s+you\s+like|do\s+you\s+want|please\s+confirm|let\s+me\s+know|could\s+you\s+tell\s+me|which\s+one)/i;
 
@@ -87,8 +112,33 @@ export function createLiveEngine({
   defaultVisionFps = 0.5,
   qwenAudioPrimerWindowMs = 4000,
   heartbeatIntervalMs = 25_000,
+  heartbeatMissedLimit = DEFAULT_HEARTBEAT_MISSED_LIMIT,
+  maxRecoveryAttempts = DEFAULT_MAX_RECOVERY_ATTEMPTS,
+  recoveryBaseDelayMs = DEFAULT_RECOVERY_BASE_DELAY_MS,
+  recoveryMaxDelayMs = DEFAULT_RECOVERY_MAX_DELAY_MS,
+  recoveryStableWindowMs = DEFAULT_RECOVERY_STABLE_WINDOW_MS,
   logPrefix = "[clouddive-live]",
 } = {}) {
+  const effectiveMissedLimit = Math.max(
+    1,
+    Number.isFinite(Number(heartbeatMissedLimit)) ? Math.floor(Number(heartbeatMissedLimit)) : DEFAULT_HEARTBEAT_MISSED_LIMIT,
+  );
+  const effectiveMaxRecovery = Math.max(
+    0,
+    Number.isFinite(Number(maxRecoveryAttempts)) ? Math.floor(Number(maxRecoveryAttempts)) : DEFAULT_MAX_RECOVERY_ATTEMPTS,
+  );
+  const effectiveBaseDelayMs = Math.max(
+    0,
+    Number.isFinite(Number(recoveryBaseDelayMs)) ? Number(recoveryBaseDelayMs) : DEFAULT_RECOVERY_BASE_DELAY_MS,
+  );
+  const effectiveMaxDelayMs = Math.max(
+    effectiveBaseDelayMs,
+    Number.isFinite(Number(recoveryMaxDelayMs)) ? Number(recoveryMaxDelayMs) : DEFAULT_RECOVERY_MAX_DELAY_MS,
+  );
+  const effectiveStableWindowMs = Math.max(
+    0,
+    Number.isFinite(Number(recoveryStableWindowMs)) ? Number(recoveryStableWindowMs) : DEFAULT_RECOVERY_STABLE_WINDOW_MS,
+  );
   const activeSessions = new Set();
   const debug = createLiveDebug({
     defaultEnabled: parseLiveDebugEnabled(env?.CLOUDDIVE_LIVE_DEBUG, true),
@@ -123,7 +173,8 @@ export function createLiveEngine({
     socket.setNoDelay(true);
 
     let closed = false;
-    let alive = true;
+    let missedHeartbeats = 0;
+    let awaitingHeartbeat = false;
     let heartbeatTimer = null;
     let upstream = null;
     let activeAdapter = null;
@@ -132,10 +183,25 @@ export function createLiveEngine({
     let activeVoice = "";
     let activeLang = url.searchParams.get("lang") || getConfig().publicInfo.languageCode || DEFAULT_LIVE_LANGUAGE;
     let upstreamReady = false;
+    let readySinceAt = 0;
+    let recoveryResetTimer = null;
+    let goAwayReceived = false;
+    let lastUpstreamError = "";
+    let lastUpstreamErrorAt = 0;
     let sleeping = false;
     let reconnectTimer = null;
     let recoveryAttempts = 0;
     let pendingText = [];
+    const markClientAlive = () => {
+      missedHeartbeats = 0;
+      awaitingHeartbeat = false;
+    };
+    const clearRecoveryResetTimer = () => {
+      if (recoveryResetTimer) {
+        clearTimeout(recoveryResetTimer);
+        recoveryResetTimer = null;
+      }
+    };
     let tasks;
     let finishFrame;
     let visionSuspended = false;
@@ -274,9 +340,15 @@ export function createLiveEngine({
 
     const closeUpstream = () => {
       clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      clearRecoveryResetTimer();
       finishFrame?.(false);
       stopVision();
       upstreamReady = false;
+      readySinceAt = 0;
+      goAwayReceived = false;
+      lastUpstreamError = "";
+      lastUpstreamErrorAt = 0;
       hasSentAudio = false;
       lastAudioSentAt = 0;
       pendingCalls = new Map();
@@ -487,6 +559,23 @@ export function createLiveEngine({
           if (ev.type === "ready") {
             if (!upstreamReady) {
               upstreamReady = true;
+              readySinceAt = Date.now();
+              lastUpstreamError = "";
+              lastUpstreamErrorAt = 0;
+              clearRecoveryResetTimer();
+              if (recoveryAttempts > 0) {
+                if (effectiveStableWindowMs === 0) {
+                  recoveryAttempts = 0;
+                } else {
+                  recoveryResetTimer = setTimeout(() => {
+                    recoveryResetTimer = null;
+                    if (!closed && upstream === peer && upstreamReady) {
+                      recoveryAttempts = 0;
+                    }
+                  }, effectiveStableWindowMs);
+                  recoveryResetTimer.unref?.();
+                }
+              }
               trace.record("ready");
               sendClient({
                 type: "ready",
@@ -584,9 +673,17 @@ export function createLiveEngine({
               interactionStatus: ev.interactionStatus || null,
             });
           } else if (ev.type === "go_away") {
-            sendClient({ type: "go_away", timeLeft: ev.timeLeft });
+            goAwayReceived = true;
+            trace.record("go_away", { timeLeft: ev.timeLeft ?? null });
+            sendClient({
+              type: "go_away",
+              timeLeft: ev.timeLeft,
+              message: "上游会话即将到期，断开后将自动平滑重连…",
+            });
           } else if (ev.type === "error") {
             const message = diagnostic(ev.message);
+            lastUpstreamError = message;
+            lastUpstreamErrorAt = Date.now();
             trace.error(message);
             console.error(logPrefix, "upstream event error", chosenId, message);
             if (/image before append audio/i.test(message)) {
@@ -610,7 +707,21 @@ export function createLiveEngine({
         if (upstream !== peer || closed) return;
         const code = evt?.code ?? 1006;
         const reason = diagnostic(evt?.reason);
-        trace.record("closed", { code });
+        const wasGoAway = goAwayReceived;
+        const recentErr = lastUpstreamErrorAt > 0 && Date.now() - lastUpstreamErrorAt <= 15_000 ? lastUpstreamError : "";
+        const wasStable =
+          upstreamReady &&
+          readySinceAt > 0 &&
+          Date.now() - readySinceAt >= effectiveStableWindowMs;
+        clearRecoveryResetTimer();
+        readySinceAt = 0;
+        goAwayReceived = false;
+        lastUpstreamError = "";
+        lastUpstreamErrorAt = 0;
+        if (wasStable) {
+          recoveryAttempts = 0;
+        }
+        trace.record("closed", { code, goAway: wasGoAway });
         console.error(logPrefix, "upstream closed", chosenId, code, reason);
         upstream = null;
         upstreamReady = false;
@@ -621,14 +732,44 @@ export function createLiveEngine({
           sendClient({ type: "sleeping" });
           return;
         }
+        if (sleeping) return;
         const imageError = code === 1007 && /broken data stream.*image/i.test(reason);
-        if ((imageError || [1006, 1011, 1012, 1013].includes(code)) && recoveryAttempts < 2) {
+        const nonRecoverable =
+          !imageError &&
+          (isNonRecoverableUpstreamError(reason) || isNonRecoverableUpstreamError(recentErr));
+        const recoverableCode =
+          imageError ||
+          RECOVERABLE_UPSTREAM_CLOSE_CODES.has(code) ||
+          (wasGoAway && !nonRecoverable);
+        if (!nonRecoverable && recoverableCode && recoveryAttempts < effectiveMaxRecovery) {
           if (imageError) visionSuspended = true;
-          recoveryAttempts++;
-          sendClient({ type: "reconnecting", message: imageError ? "画面解码失败，正在切换至纯语音" : "连接波动，正在重连…" });
+          recoveryAttempts += 1;
+          const delayMs = computeRecoveryDelayMs(recoveryAttempts, effectiveBaseDelayMs, effectiveMaxDelayMs);
+          trace.record("reconnecting", {
+            attempt: recoveryAttempts,
+            maxAttempts: effectiveMaxRecovery,
+            code,
+            delayMs,
+            goAway: wasGoAway,
+          });
+          sendClient({
+            type: "reconnecting",
+            attempt: recoveryAttempts,
+            maxAttempts: effectiveMaxRecovery,
+            delayMs,
+            code,
+            message: imageError
+              ? "画面解码失败，正在切换至纯语音"
+              : wasGoAway
+                ? `上游会话到期，正在自动平滑重连 (${recoveryAttempts}/${effectiveMaxRecovery})…`
+                : `连接波动，正在重连 (${recoveryAttempts}/${effectiveMaxRecovery})…`,
+          });
           reconnectTimer = setTimeout(() => {
-            if (!closed && !upstream) connectProvider({ providerId: chosenId, model: activeModel, voice: activeVoice, lang: activeLang });
-          }, 400 * recoveryAttempts);
+            reconnectTimer = null;
+            if (!closed && !sleeping && !upstream) {
+              connectProvider({ providerId: chosenId, model: activeModel, voice: activeVoice, lang: activeLang });
+            }
+          }, delayMs);
           return;
         }
         sendClient({ type: "closed", provider: chosenId, code, reason });
@@ -637,6 +778,8 @@ export function createLiveEngine({
       peer.on("error", (err) => {
         if (upstream !== peer || closed) return;
         const message = diagnostic(err?.message);
+        lastUpstreamError = message;
+        lastUpstreamErrorAt = Date.now();
         trace.error(message);
         console.error(logPrefix, "upstream error", chosenId, message);
         sendClient({ type: "error", provider: chosenId, message });
@@ -664,7 +807,7 @@ export function createLiveEngine({
           cleanup();
           return;
         }
-        alive = true;
+        markClientAlive();
         if (f.opcode === 0x09) {
           try { socket.write(encodeWsFrame(0x0a, f.payload)); } catch { cleanup(); }
           continue;
@@ -689,7 +832,11 @@ export function createLiveEngine({
           continue;
         }
         if (!msg || typeof msg !== "object") continue;
-        if (msg.type === "debug") {
+        if (msg.type === "ping") {
+          sendClient(msg.ts !== undefined ? { type: "pong", ts: msg.ts } : { type: "pong" });
+        } else if (msg.type === "pong") {
+          // Heartbeat acknowledgement already resets missedHeartbeats via markClientAlive().
+        } else if (msg.type === "debug") {
           trace.message(msg.action);
         } else if (msg.type === "resume") {
           resume();
@@ -753,13 +900,18 @@ export function createLiveEngine({
           stopHeartbeat();
           return;
         }
-        if (!alive) {
-          cleanup();
-          return;
+        if (awaitingHeartbeat) {
+          missedHeartbeats += 1;
+          if (missedHeartbeats >= effectiveMissedLimit) {
+            trace.record("heartbeat_timeout", { missedHeartbeats, limit: effectiveMissedLimit });
+            cleanup();
+            return;
+          }
         }
-        alive = false;
+        awaitingHeartbeat = true;
         try {
           socket.write(encodeWsFrame(0x09, Buffer.alloc(0)));
+          sendClient({ type: "ping", ts: Date.now() });
         } catch {
           cleanup();
         }
