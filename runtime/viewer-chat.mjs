@@ -456,22 +456,86 @@ export function tokenizeChatInline(line, { allowBold = true, allowCode = true } 
   return tokens;
 }
 
+export function formatChatLinkDisplay(rawLabel, url, { maxLen = 56 } = {}) {
+  const label = String(rawLabel ?? "").trim();
+  const safeUrl = String(url ?? "").trim();
+  if (!label || !/^https?:\/\//i.test(label) || label.length <= maxLen) {
+    return { text: label || safeUrl, compacted: false };
+  }
+  try {
+    const parsed = new URL(safeUrl || label);
+    const host = parsed.hostname.replace(/^www\./i, "");
+    const cleanPath = (parsed.pathname || "").replace(/\/+$/, "");
+
+    const cnbNew = cleanPath.match(/^\/([^/]+(?:\/[^/]+)+)\/-\/issues\/new$/i);
+    if (cnbNew) {
+      return { text: `${host}/${cnbNew[1]} · 新建 Issue`, compacted: true };
+    }
+    const ghNew = cleanPath.match(/^\/([^/]+\/[^/]+)\/issues\/new$/i);
+    if (ghNew) {
+      return { text: `${host}/${ghNew[1]} · 新建 Issue`, compacted: true };
+    }
+    const cnbIssue = cleanPath.match(/^\/([^/]+(?:\/[^/]+)+)\/-\/(?:issues|pulls)\/(\d+)$/i);
+    if (cnbIssue) {
+      return { text: `${host}/${cnbIssue[1]}#${cnbIssue[2]}`, compacted: true };
+    }
+    const ghIssue = cleanPath.match(/^\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)$/i);
+    if (ghIssue) {
+      return { text: `${host}/${ghIssue[1]}#${ghIssue[2]}`, compacted: true };
+    }
+
+    let readablePath = cleanPath;
+    try {
+      readablePath = decodeURIComponent(cleanPath);
+    } catch {}
+    if (/[\x00-\x1f\x7f]/.test(readablePath)) readablePath = cleanPath;
+
+    let display = `${host}${readablePath}`;
+    if (parsed.search) display += "…";
+    const cap = Math.max(24, Math.round(Number(maxLen) || 56) - 4);
+    if (display.length > cap) {
+      display = `${display.slice(0, cap - 1)}…`;
+    }
+    return { text: display, compacted: true };
+  } catch {
+    const cap = Math.max(24, Math.round(Number(maxLen) || 56) - 4);
+    return {
+      text: `${label.slice(0, cap - 1)}…`,
+      compacted: true,
+    };
+  }
+}
+
 function buildLinkGroupEl(token, handlers) {
   const group = document.createElement("span");
   group.className = "chat-link-group";
 
+  const formatted = formatChatLinkDisplay(token.label, token.url);
   const link = document.createElement("a");
-  link.className = token.isCode ? "chat-link code-link" : "chat-link";
+  link.className = token.isCode
+    ? `chat-link code-link${formatted.compacted ? " compact-url" : ""}`
+    : formatted.compacted
+      ? "chat-link compact-url"
+      : "chat-link";
   link.href = token.url;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.title = `点击在云端 Chrome 新标签页打开 · Cmd/Ctrl+点击在本机浏览器打开\n${token.url}`;
-  if (token.bold) {
+  if (formatted.compacted) {
+    const ico = document.createElement("span");
+    ico.className = "chat-link-ico";
+    ico.setAttribute("aria-hidden", "true");
+    ico.textContent = "🔗";
+    link.appendChild(ico);
+    const lbl = document.createElement("span");
+    lbl.textContent = formatted.text;
+    link.appendChild(lbl);
+  } else if (token.bold) {
     const strong = document.createElement("strong");
-    strong.textContent = token.label;
+    strong.textContent = formatted.text;
     link.appendChild(strong);
   } else {
-    link.textContent = token.label;
+    link.textContent = formatted.text;
   }
   link.addEventListener("click", (e) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {

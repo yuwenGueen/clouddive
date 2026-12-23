@@ -393,7 +393,7 @@ async function postIssueRequest({ platform, apiBase, repo, token, payload, fetch
       ? {
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
-          accept: "application/vnd.cnb.api+json, application/json",
+          accept: "application/vnd.cnb.api+json",
         }
       : {
           authorization: `Bearer ${token}`,
@@ -788,25 +788,19 @@ export function createFeedbackController({
     }
 
     const reasonText = parseIssueErrorMessage(attempt.text, attempt.status, secrets);
-    if (attempt.status === 401 || attempt.status === 403 || attempt.status === 404) {
-      return {
-        ok: true,
-        created: false,
-        fallback: true,
-        platform: target.platform,
-        platformLabel: target.platformLabel,
-        repo: target.repo,
-        title: safeTitle,
-        body: safeBody,
-        fallbackUrl,
-        reason: `${target.platformLabel} API 返回 ${attempt.status}（${reasonText}），已回退为预填页面。`,
-        permissionHint,
-      };
-    }
-
-    const err = new Error(`创建 ${target.platformLabel} Issue 失败：${reasonText}`);
-    err.statusCode = attempt.status >= 400 && attempt.status < 600 ? attempt.status : 502;
-    throw err;
+    return {
+      ok: true,
+      created: false,
+      fallback: true,
+      platform: target.platform,
+      platformLabel: target.platformLabel,
+      repo: target.repo,
+      title: safeTitle,
+      body: safeBody,
+      fallbackUrl,
+      reason: `${target.platformLabel} API 返回 ${attempt.status}（${reasonText}），已回退为预填页面。`,
+      permissionHint,
+    };
   }
 
   return {

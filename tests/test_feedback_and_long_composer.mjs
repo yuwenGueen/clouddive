@@ -24,6 +24,7 @@ import {
   MAX_CHAT_INPUT_CHARS,
   computeChatInputHeight,
   formatChatInputCounter,
+  formatChatLinkDisplay,
   shouldCollapseLongUserMessage,
   shouldSendChatOnKeydown,
 } from "../runtime/viewer-chat.mjs";
@@ -161,6 +162,8 @@ test("createFeedbackController retries without labels on CNB 403, enforces rate 
   assert.equal(res.url, "https://cnb.cool/yuwen-gueen/clouddive/-/issues/42");
   assert.equal(res.labelsApplied, false);
   assert.equal(calls.length, 2, "should retry once without labels after 403");
+  assert.equal(calls[0].headers.accept, "application/vnd.cnb.api+json", "CNB strictly requires a single Accept media type");
+  assert.equal(calls[0].headers["content-type"], "application/json");
   assert.equal(calls[0].redirect, "error");
   assert.equal("labels" in calls[1].body, false);
   assert.equal(calls[1].body.body.includes("cnb-secret-token-123456"), false);
@@ -277,6 +280,34 @@ test("long-input chat composer helpers handle auto-grow, expanded mode, counter,
   assert.equal(shouldSendChatOnKeydown({ key: "Enter", expanded: true }), false);
   assert.equal(shouldSendChatOnKeydown({ key: "Enter", metaKey: true, expanded: true }), true);
   assert.equal(shouldSendChatOnKeydown({ key: "Enter", ctrlKey: true, expanded: true }), true);
+
+  // Long bare URL compaction vs preserving short URLs & custom labels
+  assert.deepEqual(
+    formatChatLinkDisplay("12306 官网", "https://www.12306.cn/very/long/path?a=1&b=2&c=3&d=4&e=5&f=6"),
+    { text: "12306 官网", compacted: false },
+  );
+  assert.deepEqual(
+    formatChatLinkDisplay("https://kyfw.12306.cn/otn/resources/login.html", "https://kyfw.12306.cn/otn/resources/login.html"),
+    { text: "https://kyfw.12306.cn/otn/resources/login.html", compacted: false },
+  );
+  const longCnbIssue =
+    "https://cnb.cool/yuwen-gueen/clouddive/-/issues/new?title=%5BTEST%5D&body=" + "A".repeat(400);
+  assert.deepEqual(formatChatLinkDisplay(longCnbIssue, longCnbIssue), {
+    text: "cnb.cool/yuwen-gueen/clouddive · 新建 Issue",
+    compacted: true,
+  });
+  const longGhIssue =
+    "https://github.com/yuwenGueen/clouddive/issues/new?title=bug&body=" + "B".repeat(400);
+  assert.deepEqual(formatChatLinkDisplay(longGhIssue, longGhIssue), {
+    text: "github.com/yuwenGueen/clouddive · 新建 Issue",
+    compacted: true,
+  });
+  const longGeneric =
+    "https://www.example.com/docs/very/deep/nested/section/page?token=abc&ref=1234567890&utm_source=test";
+  const compactedGeneric = formatChatLinkDisplay(longGeneric, longGeneric);
+  assert.equal(compactedGeneric.compacted, true);
+  assert.ok(compactedGeneric.text.startsWith("example.com/"));
+  assert.ok(compactedGeneric.text.length <= 52);
 });
 
 async function startFeedbackServerTest(extraEnv, mockHandler) {

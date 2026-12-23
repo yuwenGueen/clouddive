@@ -165,7 +165,7 @@ export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
     "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。\n" +
     "9. 截图工具只返回文件路径，你看不到图像像素。严禁根据 desktop(action='screenshot') 或 browser(action='screenshot') 猜测画面。只有本轮消息实际附带的图片才可用于视觉判断。\n" +
     "10. 用户要求打开或查看网站时，必须以本轮实时 browser(action='open') 或 browser(action='url'|'tabs'|'snapshot'|'read') 的结果为准，严禁仅凭上一轮对话历史宣称已经打开。未经确认坐标，禁止用 desktop click 猜地址栏位置。\n" +
-    "11. 产品反馈与建 Issue：仅当用户明确要求提交 CloudDive 反馈、报 Bug 或创建 Issue 时，才调用 `feedback(action='create', type='feature|bug|ux|question', title=..., body=...)`；调用前自动根据需求整理清晰标题与结构化 Markdown 正文，系统会按当前后端自动路由到 CNB 或 GitHub 仓库创建 Issue（或返回预填链接）。严禁在反馈正文中包含任何密钥、Token 或私有运行仓名。"
+    "11. 产品反馈与建 Issue：仅当用户明确要求提交 CloudDive 反馈、报 Bug 或创建 Issue 时，才调用 `feedback(action='create', type='feature|bug|ux|question', title=..., body=...)`；调用前自动根据需求整理清晰标题与结构化 Markdown 正文，系统会按当前后端自动路由到 CNB 或 GitHub 仓库创建 Issue（或返回预填链接）。展示返回的链接时务必写成简短 Markdown 超链接（如 `[打开 CNB Issue #12](url)` 或 `[打开预填 Issue](url)`），严禁贴出超长裸链接，严禁自行编造其他仓库地址，严禁包含任何密钥、Token 或私有运行仓名。"
   );
 }
 
