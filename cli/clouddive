@@ -215,7 +215,7 @@ LIVE_SECRET_ENV_KEYS = (
     "CLOUDDIVE_LIVE_API_KEY",
 )
 
-CHAT_PROVIDER_ORDER = ("qwen", "deepseek", "ark", "zhipu", "openai", "gemini", "openrouter", "custom")
+CHAT_PROVIDER_ORDER = ("qwen", "deepseek", "ark", "zhipu", "openai", "gemini", "openrouter", "cnb", "custom")
 VALID_CHAT_SCOPES = ("independent", "shared", "local")
 CHAT_PROVIDERS = {
     "qwen": {
@@ -280,6 +280,16 @@ CHAT_PROVIDERS = {
         "defaultModel": "openai/gpt-4o-mini",
         "defaultVisionModel": "openai/gpt-4o-mini",
         "apiKeyRequired": True,
+    },
+    "cnb": {
+        "id": "cnb",
+        "label": "CNB 内置 AI (免费 AI Credits)",
+        "envKeys": (),
+        "defaultBaseUrl": "",
+        "defaultModel": "hy4-flash",
+        "defaultVisionModel": "hy4-flash",
+        "apiKeyRequired": False,
+        "pipelineManaged": True,
     },
     "custom": {
         "id": "custom",
@@ -5024,7 +5034,7 @@ def _build_fallback_cnb_web_trigger_inputs():
             inputs:
               CLOUDDIVE_CHAT_PROVIDER:
                 name: 内置 AI 对话供应商
-                description: 默认 auto 按私有密钥仓已配 Key 自动探测
+                description: 默认 auto 优先使用已配 Key，未配置时使用 CNB 内置 AI
                 required: false
                 type: select
                 default: "auto"
@@ -5045,6 +5055,8 @@ def _build_fallback_cnb_web_trigger_inputs():
                     value: "gemini"
                   - name: OpenRouter (openrouter)
                     value: "openrouter"
+                  - name: CNB 内置 AI (免费 AI Credits)
+                    value: "cnb"
               CLOUDDIVE_CHAT_MODEL:
                 name: 内置 AI 对话模型覆盖（选填）
                 description: 留空沿用所选供应商默认模型或私有密钥仓配置
@@ -6198,13 +6210,20 @@ def op_chat_setup(
     spec = CHAT_PROVIDERS[final_provider]
     same_provider = existing_provider == final_provider
 
-    if base_url is not None and str(base_url).strip() != "":
+    managed = spec.get("pipelineManaged", False)
+    if managed:
+        if backend != "cnb":
+            raise CloudDiveError("CNB built-in AI is only available in CNB pipelines.")
+        if api_key or base_url:
+            raise CloudDiveError("CNB pipelines supply the endpoint and credentials. Omit --api-key and --base-url.")
+        final_base_url = ""
+    elif base_url is not None and str(base_url).strip() != "":
         final_base_url = _validate_http_url(base_url, "--base-url")
     elif same_provider and effective_before.get("CLOUDDIVE_CHAT_BASE_URL"):
         final_base_url = _validate_http_url(effective_before["CLOUDDIVE_CHAT_BASE_URL"], "CLOUDDIVE_CHAT_BASE_URL")
     else:
         final_base_url = spec["defaultBaseUrl"]
-    if not final_base_url:
+    if not managed and not final_base_url:
         raise CloudDiveError(f"Provider '{final_provider}' requires --base-url (e.g. https://your-host/v1).")
 
     if model is not None:
@@ -6225,7 +6244,7 @@ def op_chat_setup(
 
     new_api_key = _validate_single_line(api_key, "--api-key") if (api_key is not None and str(api_key).strip()) else ""
     effective_key = new_api_key
-    if not effective_key and same_provider and effective_before.get("CLOUDDIVE_CHAT_API_KEY"):
+    if not managed and not effective_key and same_provider and effective_before.get("CLOUDDIVE_CHAT_API_KEY"):
         effective_key = str(effective_before["CLOUDDIVE_CHAT_API_KEY"]).strip()
     if not effective_key:
         for ek in spec["envKeys"]:
@@ -6236,6 +6255,10 @@ def op_chat_setup(
                 effective_key = cand
                 break
 
+    for token in (env.get("CNB_TOKEN"), cfg.get("CNB_TOKEN")):
+        values = (effective_key, final_base_url, final_model, final_vision_model, secrets_repo, secrets_file)
+        if token and any(token in str(value or "") for value in values):
+            raise CloudDiveError("A CNB token cannot be saved in Chat configuration.")
     if spec["apiKeyRequired"] and not effective_key:
         raise CloudDiveError(
             f"Provider '{final_provider}' requires an API key. Pass --api-key-stdin (recommended) or --api-key, "
@@ -6321,11 +6344,12 @@ def op_chat_setup(
             secret_repo_info = _verify_cnb_private_repo(cfg, target_repo)
             runtime_repo_info = _verify_cnb_private_repo(cfg, repo) if final_scope == "independent" else None
 
+            default_vision = managed and final_vision_model == spec["defaultVisionModel"]
             yaml_updates = {
                 "CLOUDDIVE_CHAT_PROVIDER": final_provider,
-                "CLOUDDIVE_CHAT_BASE_URL": final_base_url,
+                "CLOUDDIVE_CHAT_BASE_URL": final_base_url or None,
                 "CLOUDDIVE_CHAT_MODEL": final_model,
-                "CLOUDDIVE_CHAT_VISION_MODEL": final_vision_model or None,
+                "CLOUDDIVE_CHAT_VISION_MODEL": None if default_vision else final_vision_model or None,
             }
             if effective_key:
                 yaml_updates["CLOUDDIVE_CHAT_API_KEY"] = effective_key
@@ -6384,7 +6408,10 @@ def op_chat_setup(
 
     # Persist local config.env & 0600 secrets.env after remote security gates succeed
     update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_PROVIDER", final_provider)
-    update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_BASE_URL", final_base_url)
+    if final_base_url:
+        update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_BASE_URL", final_base_url)
+    else:
+        remove_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_BASE_URL")
     update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_MODEL", final_model)
     if final_vision_model:
         update_env_file_key(paths["config_file"], "CLOUDDIVE_CHAT_VISION_MODEL", final_vision_model)
@@ -6499,6 +6526,8 @@ def op_chat_status(cfg):
 
     spec = CHAT_PROVIDERS.get(prov) if prov else None
     key_val = str(eff.get("CLOUDDIVE_CHAT_API_KEY") or "").strip()
+    if prov == "cnb":
+        key_val = ""
     key_source = "CLOUDDIVE_CHAT_API_KEY" if key_val else ""
     if not key_val and spec:
         for ek in spec["envKeys"]:
@@ -6516,8 +6545,14 @@ def op_chat_status(cfg):
         eff.get("CLOUDDIVE_CHAT_VISION_MODEL") or (spec["defaultVisionModel"] if spec else "")
     ).strip()
 
+    local_ready = bool(local_base_url and (prov == "custom" or key_val))
+    if prov == "cnb":
+        local_base_url = ""
+        key_source = "cnb_pipeline"
+        local_ready = all(str(env.get(k) or "").strip() for k in ("CNB_BUILD_ID", "CNB_REPO_SLUG", "CNB_TOKEN"))
+
     local_info = {
-        "configured": bool(prov and local_base_url and local_model and (prov == "custom" or key_val)),
+        "configured": bool(prov and local_model and local_ready),
         "provider": prov,
         "providerLabel": spec["label"] if spec else "",
         "baseUrl": local_base_url,
@@ -12315,11 +12350,12 @@ def cmd_chat_setup(cfg, args):
     print("\nCloudDive AI Chat setup summary:")
     print(f"  Identity:     {out['identity']} ({out['backend']})")
     print(f"  Provider:     {out['provider']} ({out['providerLabel']})")
-    print(f"  Base URL:     {out['baseUrl']}")
+    print(f"  Base URL:     {out['baseUrl'] or '(CNB pipeline)'}")
     print(f"  Model:        {out['model']}")
     if out.get("visionModel"):
         print(f"  Vision Model: {out['visionModel']}")
-    print(f"  API Key:      {out['apiKeyMask'] or '(optional / not set)'}")
+    key_label = "(CNB pipeline)" if out["provider"] == "cnb" else out["apiKeyMask"] or "(optional / not set)"
+    print(f"  API Key:      {key_label}")
     print(f"  Scope:        {out['scope']}")
     print(f"  Local Config: {out['configFile']}")
     if out.get("localKeySaved"):
@@ -13325,7 +13361,7 @@ def build_parser():
     p_ch_setup = ch_sub.add_parser("setup", help="Configure AI Chat provider/model/key with independent/shared/local secret persistence and optional live hot-push")
     add_profile_args(p_ch_setup)
     p_ch_setup.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
-    p_ch_setup.add_argument("--provider", choices=list(CHAT_PROVIDER_ORDER), default=None, help="AI Chat provider (qwen, deepseek, ark, zhipu, openai, gemini, openrouter, custom)")
+    p_ch_setup.add_argument("--provider", choices=list(CHAT_PROVIDER_ORDER), default=None, help="AI Chat provider (qwen, deepseek, ark, zhipu, openai, gemini, openrouter, cnb, custom)")
     p_ch_setup.add_argument("--base-url", dest="base_url", default=None, help="OpenAI-compatible Base URL (optional for built-in providers; required for custom)")
     p_ch_setup.add_argument("--model", default=None, help="Chat model name or Ark endpoint ID (e.g. qwen-plus, deepseek-chat, ep-...)")
     p_ch_setup.add_argument("--vision-model", dest="vision_model", default=None, help="Optional vision model used when attaching desktop screenshots")

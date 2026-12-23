@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Comprehensive unit & integration tests for CloudDive AI Chat:
-//   1. runtime/chat-secrets.mjs: 3-tier priority, key masking, persistenceCapabilities (CNB/GitHub/ephemeral/local),
+//   1. runtime/chat-secrets.mjs: 4-tier priority, key masking, persistenceCapabilities (CNB/GitHub/ephemeral/local),
 //      CNB private repo 403 gate (public & check failure refused), lossless YAML merge, lossless .cnb.yml imports
 //      (single string / flow list / block list / missing), and real bare-git CNB independent & shared push + cleanup
 //   2. runtime/chat-agent.mjs: streaming SSE multi-step ReAct loop (web_search/browser/exec), attachScreen multimodal
@@ -89,9 +89,9 @@ function readFileFromBareRepo(bareDir, branch, relPath) {
 
 try {
   // -------------------------------------------------------------------------
-  // 1. chat-secrets.mjs: 3-tier priority, masking & persistenceCapabilities
+  // 1. chat-secrets.mjs: 4-tier priority, masking & persistenceCapabilities
   // -------------------------------------------------------------------------
-  assert.equal(CHAT_PROVIDER_ORDER.length, 8);
+  assert.deepEqual(CHAT_PROVIDER_ORDER, ["qwen", "deepseek", "ark", "zhipu", "openai", "gemini", "openrouter", "cnb", "custom"]);
   assert.equal(maskApiKey(""), "");
   assert.equal(maskApiKey("abc"), "****");
   assert.equal(maskApiKey("123456"), "****56");
@@ -1032,6 +1032,7 @@ try {
   let mockLlmCalls = 0;
   let mockModelsCalls = 0;
   const probes = [];
+  const pipelineToken = crypto.randomUUID();
   let mockModelsFail = false;
   let lastModelsAuth = "";
   const mockLlmServer = createServer(async (req, res) => {
@@ -1061,6 +1062,18 @@ try {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (req.url === "/team/desktop/-/ai/chat/completions") {
+      assert.equal(req.headers.authorization, "Bearer " + pipelineToken);
+      assert.equal(body.stream, true);
+      if (body.tools[0].function.name === "ping") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end('data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"ping"}}]}}]}\n\ndata: [DONE]\n\n');
+      } else {
+        res.writeHead(403);
+        res.end(JSON.stringify({ msg: pipelineToken }));
+      }
+      return;
+    }
     if (body.stream === false) {
       probes.push({ body, auth: req.headers.authorization });
       if (body.model === "mock-no-tools") {
@@ -1142,6 +1155,10 @@ try {
       CLOUDDIVE_API_TOKEN: apiToken,
       CLOUDDIVE_EPHEMERAL: "1",
       CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CNB_API_ENDPOINT: `http://127.0.0.1:${mockLlmPort}`,
+      CNB_BUILD_ID: "test-build",
+      CNB_REPO_SLUG: "team/desktop",
+      CNB_TOKEN: pipelineToken,
       CLOUDDIVE_CHAT_SSE_KEEPALIVE_MS: "120",
       CLOUDDIVE_CHAT_API_KEY: "sk-env-chat-secret-1122",
     },
@@ -1177,6 +1194,28 @@ try {
     const redir = await fetch(`${base}/viewer?ticket=${encodeURIComponent(ticketJson.ticket)}`, { redirect: "manual" });
     const cookieHeader = (redir.headers.get("set-cookie") || "").split(";")[0];
     const viewerHeaders = { cookie: cookieHeader, "content-type": "application/json" };
+
+    // The client cannot redirect the short-lived pipeline token to a custom gateway.
+    const switchCnb = await fetch(`${base}/viewer/chat/config`, {
+      method: "POST", headers: viewerHeaders,
+      body: JSON.stringify({ provider: "cnb", baseUrl: "http://127.0.0.1:1" }),
+    }).then((r) => r.json());
+    assert.equal(switchCnb.config.configured, true);
+    assert.equal(switchCnb.config.apiKeyMask, "");
+    assert.equal(JSON.stringify(switchCnb).includes(pipelineToken), false);
+    const cnbModels = await fetch(`${base}/viewer/chat/models`, { headers: viewerHeaders }).then((r) => r.json());
+    assert.equal(cnbModels.available, true);
+    assert.deepEqual(cnbModels.models, ["hy4-flash"]);
+    const cnbProbe = await fetch(`${base}/viewer/chat/probe`, {
+      method: "POST", headers: viewerHeaders, body: JSON.stringify({ provider: "cnb" }),
+    }).then((r) => r.json());
+    assert.equal(cnbProbe.toolsSupported, true);
+    const cnbError = await fetch(`${base}/viewer/chat/send`, {
+      method: "POST", headers: viewerHeaders, body: JSON.stringify({ message: "test error" }),
+    }).then((r) => r.text());
+    assert.match(cnbError, /HTTP 403/);
+    assert.equal(cnbError.includes(pipelineToken), false);
+    await fetch(`${base}/viewer/chat/clear`, { method: "POST", headers: viewerHeaders });
 
     // Bearer hot-push POST /chat/config
     const pushResp = await fetch(`${base}/chat/config`, {
@@ -1379,6 +1418,7 @@ try {
     assert.equal(delJson.config.hasMemoryOverride, false);
 
     // Server logs must NEVER contain any plaintext chat key
+    assert.equal(srvLogs.includes(pipelineToken), false);
     assert.equal(srvLogs.includes(secretChatKey), false);
     assert.equal(srvLogs.includes(sharedVoiceKey), false);
     assert.equal(srvLogs.includes("sk-env-chat-secret-1122"), false);
@@ -1407,7 +1447,7 @@ try {
     assert.match(src, /chat-agent\.mjs/, `${rel} must verify chat-agent.mjs`);
   }
 
-  console.log("PASS test_chat_agent.mjs (3-tier chat-secrets, CNB private 403 gate, bare-git independent/shared persist, YAML/.cnb.yml merge, ReAct SSE loop/vision/cap/handoff/abort, viewer-chat XSS guard, server.mjs E2E)");
+  console.log("PASS test_chat_agent.mjs (4-tier chat-secrets, CNB private 403 gate, bare-git independent/shared persist, YAML/.cnb.yml merge, ReAct SSE loop/vision/cap/handoff/abort, viewer-chat XSS guard, server.mjs E2E)");
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
 }

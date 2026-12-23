@@ -123,6 +123,9 @@ Launches a split-pane console at `http://127.0.0.1:18867` (if `18867` is already
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | Maximum single-file upload size (default 100 MiB) for `POST /viewer/files/upload`. |
 | `CLOUDDIVE_VIEWER_SESSION_TTL_MS` | `43200000` | Browser `clouddive_viewer` `HttpOnly` session cookie TTL in milliseconds (default 12 hours; URL share tickets from `POST /viewer-ticket` remain short-lived at 30 minutes). Silently sliding-refreshed via `POST /viewer/session/refresh` (excluded from `idleMs`) and active Viewer requests without ever renewing expired cookies (`401`). |
 
+In CNB pipelines, Viewer Chat falls back to `cnb` (`hy4-flash`, with tools and screenshots) after configured providers and local gateways.
+It uses your organization's monthly free AI Credits and the pipeline's temporary credentials. Set `CLOUDDIVE_CHAT_PROVIDER=cnb` to select it or `CLOUDDIVE_CHAT_CNB_AUTO=0` to disable automatic fallback.
+
 ### Chrome managed policies
 
 At startup CloudDive updates `/etc/opt/chrome/policies/managed/clouddive.json` before launching Chrome. If the file cannot be updated, startup continues with a warning and the existing policy (Baidu and translation off in the image). Check `chrome://policy` for the policies supported by your Chrome version.

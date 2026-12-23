@@ -25,7 +25,10 @@ import { createAudioStreamHub, DEFAULT_PULSE_SINK } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
 import { formatShortSha, resolveBuildInfo } from "./build-info.mjs";
 import { createChatAgent, probeChatModel } from "./chat-agent.mjs";
-import { CHAT_PROVIDERS, ChatSecretError, createChatSecretsManager, filterAndRankChatModels, redactChatSecrets } from "./chat-secrets.mjs";
+import {
+  CHAT_PROVIDERS, CNB_AI_UNAVAILABLE, ChatSecretError, createChatSecretsManager,
+  filterAndRankChatModels, isCnbPipelineAiAvailable, redactChatSecrets,
+} from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
   buildPrivilegeDropCommand,
@@ -2705,7 +2708,7 @@ async function handleChatConfigRequest(req, res) {
     try {
       body = await readJson(req, 64 * 1024);
     } catch (err) {
-      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return json(res, 400, { ok: false, error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()) });
     }
     try {
       const prev = chatSecrets.getResolvedConfig();
@@ -2722,7 +2725,7 @@ async function handleChatConfigRequest(req, res) {
       return json(res, status, {
         ok: false,
         code,
-        error: err instanceof Error ? err.message : String(err),
+        error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()),
       });
     }
   }
@@ -3190,9 +3193,13 @@ async function handle(req, res) {
       return json(res, 400, { ok: false, message: "无效的检测请求。" });
     }
     const cfg = chatSecrets.getResolvedConfig();
+    if ((body?.provider || cfg.provider) === "cnb" && !isCnbPipelineAiAvailable()) {
+      return json(res, 400, { ok: false, message: CNB_AI_UNAVAILABLE });
+    }
     const model = body?.model ?? cfg.model;
     if (typeof model !== "string" || model.length > 160 || /[\x00-\x1f\x7f]/.test(model) ||
-        (cfg.apiKey && model.includes(cfg.apiKey)) || (body?.provider && body.provider !== cfg.provider)) {
+        (cfg.apiKey && model.includes(cfg.apiKey)) || (process.env.CNB_TOKEN && model.includes(process.env.CNB_TOKEN)) ||
+        (body?.provider && body.provider !== cfg.provider)) {
       return json(res, 400, { ok: false, message: "请检查模型名称，并先保存供应商配置。" });
     }
     return json(res, 200, await probeChatModel({ ...cfg, model: model.trim() }));
@@ -3205,7 +3212,7 @@ async function handle(req, res) {
     const resolved = chatSecrets.getResolvedConfig();
     const targetProvider = reqProvider || resolved.provider;
     if (!CHAT_PROVIDERS[targetProvider]) {
-      return json(res, 400, { ok: false, error: `Unsupported provider '${targetProvider}'.` });
+      return json(res, 400, { ok: false, error: "不支持该对话供应商。" });
     }
     const targetCurrentModel =
       targetProvider === resolved.provider ? resolved.model : CHAT_PROVIDERS[targetProvider].defaultModel;
@@ -3281,7 +3288,7 @@ async function handle(req, res) {
         ok: false,
         needsConfig: true,
         needsModel: cfgCheck.needsModel,
-        error: cfgCheck.needsModel
+        error: cfgCheck.provider === "cnb" ? CNB_AI_UNAVAILABLE : cfgCheck.needsModel
           ? `已检测到 ${cfgCheck.providerSpec.label} 密钥，请先配置模型名称 / 接入点 ID。`
           : "尚未配置 AI 对话供应商与 API Key，请先点击右上角齿轮（⚙）完成配置。",
       });

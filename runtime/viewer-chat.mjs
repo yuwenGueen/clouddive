@@ -680,7 +680,10 @@ export function createChatController({
         const opt = document.createElement("option");
         opt.value = p.id;
         const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? " (环境)" : "";
-        opt.textContent = `${p.shortLabel} · ${p.regionHint}${badge}`;
+        opt.disabled = Boolean(p.pipelineManaged && !p.available);
+        opt.textContent = p.pipelineManaged
+          ? `CNB 内置 AI · ${p.available ? "免费 AI Credits ✓" : "仅 CNB 流水线可用"}`
+          : `${p.shortLabel} · ${p.regionHint}${badge}`;
         sel.appendChild(opt);
       }
       if (configState?.provider) sel.value = configState.provider;
@@ -689,10 +692,12 @@ export function createChatController({
 
   function fillConfigFormFromProvider(providerId, { preserveCurrent = false } = {}) {
     const spec = findProviderSpec(providerId);
+    const managed = Boolean(spec?.pipelineManaged);
     const sameAsActive = preserveCurrent && configState && configState.provider === providerId;
     if (cfgBaseUrlEl) {
       cfgBaseUrlEl.value = sameAsActive ? configState.baseUrl || "" : spec?.defaultBaseUrl || "";
-      cfgBaseUrlEl.placeholder = spec?.defaultBaseUrl || "https://your-openai-compatible-host/v1";
+      cfgBaseUrlEl.disabled = managed;
+      cfgBaseUrlEl.placeholder = managed ? "由当前 CNB 仓库自动推导" : spec?.defaultBaseUrl || "https://your-openai-compatible-host/v1";
     }
     if (cfgModelEl) {
       cfgModelEl.value = sameAsActive ? configState.model || "" : spec?.defaultModel || "";
@@ -705,9 +710,18 @@ export function createChatController({
       cfgVisionModelEl.value = sameAsActive ? configState.visionModel || "" : spec?.defaultVisionModel || "";
       cfgVisionModelEl.placeholder = spec?.defaultVisionModel || "可选：附带截图时使用的视觉模型";
     }
-    if (cfgApiKeyEl) cfgApiKeyEl.value = "";
+    const authHint = "CNB 流水线自动鉴权，无需填写密钥";
+    if (cfgApiKeyEl) {
+      cfgApiKeyEl.value = "";
+      cfgApiKeyEl.disabled = managed;
+      cfgApiKeyEl.placeholder = managed ? authHint : "输入新 Key（留空保留已有 Key）";
+    }
     if (cfgKeyStatusEl) {
-      if (sameAsActive && configState?.apiKeyMask) {
+      if (managed) {
+        cfgKeyStatusEl.textContent = spec.available
+          ? `${authHint}。接口地址由当前 CNB 仓库自动推导，使用 CNB 组织每月免费 AI Credits。`
+          : "CNB 内置 AI 仅在 CNB 流水线中可用，请切换供应商。";
+      } else if (sameAsActive && configState?.apiKeyMask) {
         const srcText =
           configState.keySource === "memory"
             ? "本次内存"
@@ -923,7 +937,7 @@ export function createChatController({
       desc.className = "chat-welcome-desc";
       desc.textContent = configState?.configured
         ? "支持多步工具协同：联网搜索 (web_search)、操控浏览器 (browser)、执行命令 (exec)、桌面 GUI (desktop) 与 Skydive 标注。"
-        : "请先点击右上角「⚙ 配置」填写大模型供应商与 API Key（支持通义千问 / DeepSeek / 豆包 Ark / 智谱 / OpenAI / Gemini / OpenRouter / 自定义）。";
+        : "请先点击右上角「⚙ 配置」选择供应商。CNB 流水线可直接使用内置 AI。";
       empty.appendChild(title);
       empty.appendChild(desc);
 
@@ -1087,7 +1101,7 @@ export function createChatController({
     const current = configState;
     if (!current?.keyConfigured || cfgProviderEl.value !== current.provider ||
         cfgBaseUrlEl.value.trim() !== current.baseUrl || cfgApiKeyEl.value.trim()) {
-      cfgFeedbackEl.textContent = "请先保存供应商、接口地址和密钥，再检测模型。";
+      cfgFeedbackEl.textContent = "请先保存供应商配置，再检测模型。";
       cfgFeedbackEl.className = "drawer-hint warn-text";
       return;
     }
@@ -1121,16 +1135,19 @@ export function createChatController({
     const baseUrl = (cfgBaseUrlEl?.value || "").trim();
     const model = (cfgModelEl?.value || "").trim();
     const visionModel = (cfgVisionModelEl?.value || "").trim();
-    const apiKey = (cfgApiKeyEl?.value || "").trim();
+    const managed = findProviderSpec(provider)?.pipelineManaged;
     const persistMode = getSelectedPersistMode();
     const payload = {
       provider,
-      baseUrl,
       model,
       visionModel,
       persistMode,
     };
-    if (apiKey) payload.apiKey = apiKey;
+    if (!managed) {
+      payload.baseUrl = baseUrl;
+      const apiKey = (cfgApiKeyEl?.value || "").trim();
+      if (apiKey) payload.apiKey = apiKey;
+    }
     if (persistMode === "independent" || persistMode === "shared") {
       const sr = (cfgSecretsRepoEl?.value || "").trim();
       const sf = (cfgSecretsFileEl?.value || "").trim();
@@ -1280,7 +1297,7 @@ export function createChatController({
     if (!configState) await loadConfig();
     if (!configState?.configured) {
       setConfigOpen(true);
-      showToast?.("请先完成模型与 API Key 配置", 2200);
+      showToast?.("请先完成供应商与模型配置", 2200);
       return;
     }
 

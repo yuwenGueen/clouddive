@@ -5759,6 +5759,24 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             self.assertTrue(st_json["remote"]["running"])
             self.assertEqual(st_json["remote"]["apiKeyMask"], "****7788")
 
+            # CNB uses a short-lived pipeline credential, never a stored Chat key.
+            args = parser.parse_args(["chat", "setup", "--provider", "cnb", "--no-apply-live"])
+            result = self.cli.op_chat_setup(
+                cfg, provider=args.provider, scope="shared", secrets_file="pipeline.yml", apply_live=False,
+            )
+            self.assertFalse(result["localKeySaved"])
+            self.assertEqual(result["apiKeyMask"], "")
+            pipeline_yaml = _git_show(secrets_bare, "pipeline.yml")
+            self.assertIn('CLOUDDIVE_CHAT_PROVIDER: "cnb"', pipeline_yaml)
+            self.assertIn('CLOUDDIVE_CHAT_MODEL: "hy4-flash"', pipeline_yaml)
+            self.assertNotIn("CLOUDDIVE_CHAT_API_KEY", pipeline_yaml)
+            self.assertNotIn("cnb-secret-token-xyz", pipeline_yaml)
+            with mock.patch.object(self.cli, "_try_resolve_running_active", return_value=None):
+                status = self.cli.op_chat_status(cfg)["local"]
+            self.assertEqual(status["keySource"], "cnb_pipeline")
+            self.assertEqual(status["apiKeyMask"], "")
+            self.assertFalse(status["configured"])
+
         # 6. GitHub backend syncs CLOUDDIVE_CHAT_* via `gh secret set --app codespaces`
         gh_cfg = {
             **cfg,
@@ -5772,6 +5790,11 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             "_sync_github_live_secrets",
             return_value=(True, ["CLOUDDIVE_CHAT_PROVIDER", "CLOUDDIVE_CHAT_BASE_URL", "CLOUDDIVE_CHAT_MODEL", "CLOUDDIVE_CHAT_API_KEY"], ""),
         ) as gh_sync:
+            with self.assertRaisesRegex(self.cli.CloudDiveError, "CNB pipelines"):
+                self.cli.op_chat_setup(gh_cfg, provider="cnb", apply_live=False)
+            with self.assertRaisesRegex(self.cli.CloudDiveError, "CNB token"):
+                self.cli.op_chat_setup(gh_cfg, provider="openai", api_key=cfg["CNB_TOKEN"], apply_live=False)
+            gh_sync.assert_not_called()
             res_gh = self.cli.op_chat_setup(
                 gh_cfg,
                 provider="openai",

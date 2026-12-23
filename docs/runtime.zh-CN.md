@@ -123,6 +123,9 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | `POST /viewer/files/upload` 单文件大小上限（默认 100 MiB，可配）。 |
 | `CLOUDDIVE_VIEWER_SESSION_TTL_MS` | `43200000` | 浏览器 `clouddive_viewer` `HttpOnly` 会话 Cookie 有效期毫秒数（默认 12 小时；`POST /viewer-ticket` 签发的 URL 分享票据仍保持 30 分钟短效安全边界）。运行期通过 `POST /viewer/session/refresh`（不重置 `idleMs`）及活跃 Viewer 请求自动滑动续期，已过期 Cookie 严格返回 `401` 绝不续命。 |
 
+在 CNB 流水线中，若未配置其他供应商或本地网关，Viewer 对话会自动使用 `cnb`（`hy4-flash`，支持工具调用和截图）。
+流水线自动鉴权，使用组织每月免费 AI Credits。可用 `CLOUDDIVE_CHAT_PROVIDER=cnb` 显式选择，或用 `CLOUDDIVE_CHAT_CNB_AUTO=0` 关闭自动回退。
+
 ### Chrome 托管策略
 
 桌面会话在启动 Chrome 前更新 `/etc/opt/chrome/policies/managed/clouddive.json`。写入失败时会发出警告并沿用已有策略，镜像预置百度搜索并关闭翻译。可在 `chrome://policy` 查看当前 Chrome 版本支持的策略。

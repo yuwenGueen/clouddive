@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { LLM_SECRET_CATEGORIES } from "./env-policy.mjs";
-import { parseEphemeralFlag } from "./desktop-env.mjs";
+import { parseEphemeralFlag, parseTruthyFlag } from "./desktop-env.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +27,7 @@ export const CHAT_PROVIDER_ORDER = Object.freeze([
   "openai",
   "gemini",
   "openrouter",
+  "cnb",
   "custom",
 ]);
 
@@ -127,6 +128,20 @@ export const CHAT_PROVIDERS = Object.freeze({
       "google/gemini-2.5-flash",
     ]),
   }),
+  cnb: Object.freeze({
+    id: "cnb",
+    label: "CNB 内置 AI (免费 AI Credits)",
+    shortLabel: "CNB AI",
+    regionHint: "CNB 流水线直连",
+    envKeys: Object.freeze([]),
+    defaultBaseUrl: "",
+    defaultModel: "hy4-flash",
+    defaultVisionModel: "hy4-flash",
+    supportsVision: true,
+    apiKeyRequired: false,
+    pipelineManaged: true,
+    suggestedModels: Object.freeze(["hy4-flash"]),
+  }),
   custom: Object.freeze({
     id: "custom",
     label: "自定义 OpenAI 兼容接口",
@@ -141,6 +156,12 @@ export const CHAT_PROVIDERS = Object.freeze({
     suggestedModels: Object.freeze([]),
   }),
 });
+
+export const CNB_AI_UNAVAILABLE = "CNB 内置 AI 仅在 CNB 流水线中可用，请检查流水线环境或切换供应商。";
+
+export function isCnbPipelineAiAvailable(env = process.env) {
+  return ["CNB_BUILD_ID", "CNB_REPO_SLUG", "CNB_TOKEN"].every((key) => Boolean(String(env?.[key] ?? "").trim()));
+}
 
 export class ChatSecretError extends Error {
   constructor(message, statusCode = 400, code = "CHAT_CONFIG_ERROR") {
@@ -371,7 +392,7 @@ export function classifyChatModelCapability(modelId, provider) {
   if (!name || (!/^ep-/i.test(name) && SPECIALIZED_MODEL.test(name))) {
     return { id, tier: "excluded", vision: false, toolsExpected: false, badge: "专用模型" };
   }
-  if (VISION_CHAT.test(name)) {
+  if (VISION_CHAT.test(name) || (provider === "cnb" && /^hy4/i.test(name))) {
     return { id, tier: "recommended", vision: true, toolsExpected: true, badge: "工具 + 视觉" };
   }
   if (TEXT_CHAT.test(name)) {
@@ -407,6 +428,7 @@ function buildFallbackModelsList(currentModel, suggestedModels = []) {
 
 export async function fetchAvailableModels({
   provider = "openai",
+  env = process.env,
   baseUrl = "",
   apiKey = "",
   currentModel = "",
@@ -417,6 +439,16 @@ export async function fetchAvailableModels({
 } = {}) {
   const providerId = String(provider || "openai").trim().toLowerCase() || "openai";
   const spec = CHAT_PROVIDERS[providerId] || null;
+  // The pipeline endpoint supports streaming completions only, with no model listing.
+  if (spec?.pipelineManaged) {
+    const available = isCnbPipelineAiAvailable(env);
+    return {
+      ok: true, provider: providerId, available, live: false,
+      ...filterAndRankChatModels(spec.suggestedModels, providerId, currentModel || spec.defaultModel),
+      fallbackReason: available ? "" : CNB_AI_UNAVAILABLE,
+      message: available ? "使用 CNB 组织每月免费 AI Credits，流水线自动鉴权。" : CNB_AI_UNAVAILABLE,
+    };
+  }
   const fallbackList = buildFallbackModelsList(
     currentModel,
     suggestedModels !== undefined ? suggestedModels : spec?.suggestedModels || [],
@@ -1322,12 +1354,22 @@ export function createChatSecretsManager({
 
   const getEnv = (key) => String(env?.[key] ?? "").trim();
 
+  function containsPipelineToken(value) {
+    const token = getEnv("CNB_TOKEN");
+    return Boolean(token && String(value ?? "").includes(token));
+  }
+
+  function getChatEnv(key) {
+    const value = getEnv(key);
+    return containsPipelineToken(value) ? "" : value;
+  }
+
   function detectProviderEnvKey(providerId) {
     const spec = CHAT_PROVIDERS[providerId];
     if (!spec) return { apiKey: "", envName: "" };
     for (const keyName of spec.envKeys) {
       if (keyName === "CLOUDDIVE_CHAT_API_KEY") continue;
-      const val = getEnv(keyName);
+      const val = getChatEnv(keyName);
       if (val) return { apiKey: val, envName: keyName };
     }
     return { apiKey: "", envName: "" };
@@ -1336,6 +1378,11 @@ export function createChatSecretsManager({
   function getProviderDefaultBaseInfo(providerId) {
     const spec = CHAT_PROVIDERS[providerId];
     if (!spec) return { baseUrl: "", redactedBaseUrl: "", envName: "", isLoopback: false };
+    if (spec.pipelineManaged) {
+      const endpoint = (getEnv("CNB_API_ENDPOINT") || "https://api.cnb.cool").replace(/\/+$/, "");
+      const baseUrl = isCnbPipelineAiAvailable(env) ? `${endpoint}/${encodeSlugPath(getEnv("CNB_REPO_SLUG"))}/-/ai` : "";
+      return { baseUrl, redactedBaseUrl: redactBaseUrl(baseUrl), envName: "", isLoopback: false };
+    }
     if (providerId === "openai") {
       const envOpenAi = resolveOpenAiEnvBaseUrl(env);
       if (envOpenAi.baseUrl) {
@@ -1359,15 +1406,35 @@ export function createChatSecretsManager({
     return providerId === "custom" || (providerId === "openai" && isLoopbackHttpUrl(baseUrl));
   }
 
+  // Resolve credentials and destination together, never from Viewer input or generic Chat overrides.
+  function resolveCnbPipeline(source, overrides = {}) {
+    const spec = CHAT_PROVIDERS.cnb;
+    const { baseUrl, redactedBaseUrl } = getProviderDefaultBaseInfo(spec.id);
+    const available = Boolean(baseUrl);
+    return {
+      provider: spec.id, providerSpec: spec, baseUrl, baseUrlRedacted: redactedBaseUrl,
+      model: overrides.model || spec.defaultModel,
+      visionModel: overrides.visionModel || spec.defaultVisionModel,
+      apiKey: available ? getEnv("CNB_TOKEN") : "",
+      keyConfigured: available, configured: available, needsModel: false,
+      source, keySource: available ? "cnb_pipeline" : "none",
+      sourceDetail: available ? spec.regionHint : CNB_AI_UNAVAILABLE,
+      hasMemoryOverride: source === "memory",
+    };
+  }
+
   function resolveFromEnvOnly() {
     const rawChatProvider = getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase();
     const chatProviderRaw = rawChatProvider === "auto" ? "" : rawChatProvider;
-    const chatApiKey = getEnv("CLOUDDIVE_CHAT_API_KEY");
-    const chatBaseUrlRaw = getEnv("CLOUDDIVE_CHAT_BASE_URL");
-    const chatModel = getEnv("CLOUDDIVE_CHAT_MODEL");
-    const chatVisionModel = getEnv("CLOUDDIVE_CHAT_VISION_MODEL");
+    const chatApiKey = getChatEnv("CLOUDDIVE_CHAT_API_KEY");
+    const chatBaseUrlRaw = getChatEnv("CLOUDDIVE_CHAT_BASE_URL");
+    const chatModel = getChatEnv("CLOUDDIVE_CHAT_MODEL");
+    const chatVisionModel = getChatEnv("CLOUDDIVE_CHAT_VISION_MODEL");
     const openAiEnvBase = resolveOpenAiEnvBaseUrl(env);
 
+    if (chatProviderRaw === "cnb") {
+      return resolveCnbPipeline("chat_env", { model: chatModel, visionModel: chatVisionModel });
+    }
     const hasChatEnv = Boolean(chatProviderRaw || chatApiKey || chatBaseUrlRaw || chatModel || chatVisionModel);
     if (hasChatEnv) {
       let providerId = CHAT_PROVIDERS[chatProviderRaw] ? chatProviderRaw : "";
@@ -1375,7 +1442,7 @@ export function createChatSecretsManager({
         if (chatBaseUrlRaw) {
           const normBase = chatBaseUrlRaw.replace(/\/+$/, "").toLowerCase();
           const matchedByUrl = CHAT_PROVIDER_ORDER.find((id) => {
-            if (id === "custom") return false;
+            if (id === "custom" || CHAT_PROVIDERS[id].pipelineManaged) return false;
             const defUrl = getProviderDefaultBaseInfo(id).baseUrl;
             return Boolean(defUrl && defUrl.toLowerCase() === normBase);
           });
@@ -1429,7 +1496,7 @@ export function createChatSecretsManager({
     // Priority 3: Auto-discover from external generic LLM keys (or loopback OPENAI_BASE_URL gateway)
     let firstKeyOnly = null;
     for (const providerId of CHAT_PROVIDER_ORDER) {
-      if (providerId === "custom") continue;
+      if (providerId === "custom" || CHAT_PROVIDERS[providerId].pipelineManaged) continue;
       const spec = CHAT_PROVIDERS[providerId];
       const found = detectProviderEnvKey(providerId);
       const baseInfo = getProviderDefaultBaseInfo(providerId);
@@ -1456,7 +1523,13 @@ export function createChatSecretsManager({
       if (!firstKeyOnly) firstKeyOnly = candidate;
     }
 
+    // Preserve even an incomplete third-party setup (e.g. Ark without a model).
     if (firstKeyOnly) return firstKeyOnly;
+
+    const demoAutoClaim = parseTruthyFlag(env.CLOUDDIVE_DEMO_AUTO_CLAIM, false);
+    if (isCnbPipelineAiAvailable(env) && parseTruthyFlag(env.CLOUDDIVE_CHAT_CNB_AUTO, !demoAutoClaim)) {
+      return resolveCnbPipeline("cnb_pipeline");
+    }
 
     const fallbackSpec = CHAT_PROVIDERS.qwen;
     return {
@@ -1478,6 +1551,7 @@ export function createChatSecretsManager({
   }
 
   function getResolvedConfig() {
+    if (memoryOverride?.provider === "cnb") return resolveCnbPipeline("memory", memoryOverride);
     const envResolved = resolveFromEnvOnly();
     if (!memoryOverride) return envResolved;
 
@@ -1650,7 +1724,7 @@ export function createChatSecretsManager({
         (activeForProvider && Boolean(resolved.apiKey)) ||
         Boolean(envHit.apiKey) ||
         loopbackOpenAi ||
-        (getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase() === id && Boolean(getEnv("CLOUDDIVE_CHAT_API_KEY")));
+        (getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase() === id && Boolean(getChatEnv("CLOUDDIVE_CHAT_API_KEY")));
       return {
         id: spec.id,
         label: spec.label,
@@ -1663,8 +1737,10 @@ export function createChatSecretsManager({
         apiKeyRequired: loopbackOpenAi ? false : spec.apiKeyRequired,
         modelHint: spec.modelHint || "",
         suggestedModels: spec.suggestedModels,
-        detectedInEnv: Boolean(envHit.apiKey) || loopbackOpenAi,
-        keyConfigured: id === "custom" ? Boolean(activeForProvider ? resolved.baseUrl : getEnv("CLOUDDIVE_CHAT_BASE_URL")) : keyAvailable,
+        ...(spec.pipelineManaged ? { pipelineManaged: true, available: Boolean(baseInfo.baseUrl) } : {}),
+        detectedInEnv: spec.pipelineManaged ? Boolean(baseInfo.baseUrl) : Boolean(envHit.apiKey) || loopbackOpenAi,
+        keyConfigured: spec.pipelineManaged ? Boolean(baseInfo.baseUrl)
+          : id === "custom" ? Boolean(activeForProvider ? resolved.baseUrl : getChatEnv("CLOUDDIVE_CHAT_BASE_URL")) : keyAvailable,
       };
     });
 
@@ -1679,7 +1755,7 @@ export function createChatSecretsManager({
       visionModel: resolved.visionModel,
       modelCapability: classifyChatModelCapability(resolved.model, resolved.provider),
       screenCapability: classifyChatModelCapability(resolved.visionModel || resolved.model, resolved.provider),
-      apiKeyMask: maskApiKey(resolved.apiKey),
+      apiKeyMask: resolved.providerSpec.pipelineManaged ? "" : maskApiKey(resolved.apiKey),
       source: resolved.source,
       keySource: resolved.keySource,
       sourceDetail: resolved.sourceDetail,
@@ -1698,7 +1774,7 @@ export function createChatSecretsManager({
     for (const sp of openAiEnvBase.secretParts) {
       if (sp) vals.add(sp);
     }
-    for (const sp of extractUrlSecretParts(getEnv("CLOUDDIVE_CHAT_BASE_URL"))) {
+    for (const sp of extractUrlSecretParts(getChatEnv("CLOUDDIVE_CHAT_BASE_URL"))) {
       if (sp) vals.add(sp);
     }
     for (const k of [
@@ -1878,20 +1954,30 @@ export function createChatSecretsManager({
 
     const current = getResolvedConfig();
     const rawProvider = body.provider !== undefined ? String(body.provider).trim().toLowerCase() : current.provider;
-    if (!CHAT_PROVIDERS[rawProvider]) {
+    const spec = CHAT_PROVIDERS[rawProvider];
+    // Never accept pipeline credentials in fields that could be echoed or persisted.
+    const fields = ["provider", "model", "visionModel", "secretsRepo", "secretsFile"];
+    if (!spec?.pipelineManaged) fields.push("apiKey", "baseUrl");
+    if (fields.some((key) => containsPipelineToken(body[key]))) {
+      throw new ChatSecretError("请勿在对话配置中填写流水线凭据。", 400, "INVALID_ARGUMENT");
+    }
+    if (!spec) {
       throw new ChatSecretError(
         `Unsupported provider '${rawProvider}'. Supported: ${CHAT_PROVIDER_ORDER.join(", ")}.`,
         400,
         "INVALID_PROVIDER",
       );
     }
-    const spec = CHAT_PROVIDERS[rawProvider];
     const sameProviderAsCurrent = rawProvider === current.provider;
     const defaultBaseInfo = getProviderDefaultBaseInfo(rawProvider);
 
     let baseUrl = "";
     let baseUrlRedacted = "";
-    if (body.baseUrl !== undefined) {
+    if (spec.pipelineManaged) {
+      if (!defaultBaseInfo.baseUrl) throw new ChatSecretError(CNB_AI_UNAVAILABLE, 400, "CNB_AI_UNAVAILABLE");
+      baseUrl = defaultBaseInfo.baseUrl;
+      baseUrlRedacted = defaultBaseInfo.redactedBaseUrl;
+    } else if (body.baseUrl !== undefined) {
       const trimmedBase = String(body.baseUrl).trim();
       if (!trimmedBase) {
         baseUrl = defaultBaseInfo.baseUrl;
@@ -1937,14 +2023,14 @@ export function createChatSecretsManager({
           : spec.defaultVisionModel || "";
 
     const rawApiKey =
-      body.apiKey !== undefined ? validateSingleLine(body.apiKey, "apiKey", { allowEmpty: true, maxLen: 512 }) : "";
+      !spec.pipelineManaged && body.apiKey !== undefined ? validateSingleLine(body.apiKey, "apiKey", { allowEmpty: true, maxLen: 512 }) : "";
     const clearApiKey =
       body.clearApiKey === true || (sameProviderAsCurrent && !rawApiKey && Boolean(memoryOverride?.clearApiKey));
 
     // Determine effective key (without leaking keys across unrelated providers)
     let effectiveKey = "";
     let storedMemKey = "";
-    if (clearApiKey) {
+    if (spec.pipelineManaged || clearApiKey) {
       effectiveKey = "";
       storedMemKey = "";
     } else if (rawApiKey) {
@@ -1971,28 +2057,21 @@ export function createChatSecretsManager({
     if (persistMode === "independent" || persistMode === "shared") {
       persistence = await persistToCnb({
         persistMode,
-        nextConfig: {
-          provider: rawProvider,
-          baseUrl,
-          model,
-          visionModel,
-          apiKey: effectiveKey,
-          clearApiKey,
-        },
+        nextConfig: spec.pipelineManaged
+          ? {
+              provider: rawProvider,
+              model: model || spec.defaultModel,
+              visionModel: visionModel === spec.defaultVisionModel ? "" : visionModel,
+            }
+          : { provider: rawProvider, baseUrl, model, visionModel, apiKey: effectiveKey, clearApiKey },
         secretsRepoInput: body.secretsRepo,
         secretsFileInput: body.secretsFile,
       });
     }
 
-    memoryOverride = {
-      provider: rawProvider,
-      baseUrl,
-      baseUrlRedacted,
-      model,
-      visionModel,
-      apiKey: storedMemKey,
-      clearApiKey,
-    };
+    memoryOverride = spec.pipelineManaged
+      ? { provider: rawProvider, model, visionModel }
+      : { provider: rawProvider, baseUrl, baseUrlRedacted, model, visionModel, apiKey: storedMemKey, clearApiKey };
 
     return {
       ok: true,
@@ -2014,6 +2093,9 @@ export function createChatSecretsManager({
     }
     const spec = CHAT_PROVIDERS[targetProvider];
     const sameProvider = targetProvider === current.provider;
+    if (spec.pipelineManaged) {
+      return fetchAvailableModels({ provider: targetProvider, env, currentModel: sameProvider ? current.model : spec.defaultModel });
+    }
     const defaultBaseInfo = getProviderDefaultBaseInfo(targetProvider);
 
     let effectiveBaseUrl = "";
@@ -2063,7 +2145,7 @@ export function createChatSecretsManager({
   // Only share a key with the matching official Realtime Voice endpoint (never forward custom proxy keys).
   function getLiveEnvOverrides() {
     const { provider, apiKey, baseUrl } = getResolvedConfig();
-    if (!apiKey || !["qwen", "zhipu", "openai", "gemini"].includes(provider)) return {};
+    if (!apiKey || containsPipelineToken(apiKey) || !["qwen", "zhipu", "openai", "gemini"].includes(provider)) return {};
     const spec = CHAT_PROVIDERS[provider];
     const officialBase = String(spec.defaultBaseUrl || "").replace(/\/+$/, "").toLowerCase();
     const activeBase = String(baseUrl || "").replace(/\/+$/, "").toLowerCase();

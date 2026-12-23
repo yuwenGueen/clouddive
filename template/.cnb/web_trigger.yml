@@ -89,7 +89,7 @@ branch:
             inputs:
               CLOUDDIVE_CHAT_PROVIDER:
                 name: 内置 AI 对话供应商
-                description: 默认 auto 按私有密钥仓已配 Key 自动探测
+                description: 默认 auto 优先使用已配 Key，未配置时使用 CNB 内置 AI
                 required: false
                 type: select
                 default: "auto"
@@ -110,6 +110,8 @@ branch:
                     value: "gemini"
                   - name: OpenRouter (openrouter)
                     value: "openrouter"
+                  - name: CNB 内置 AI (免费 AI Credits)
+                    value: "cnb"
               CLOUDDIVE_CHAT_MODEL:
                 name: 内置 AI 对话模型覆盖（选填）
                 description: 留空沿用所选供应商默认模型或私有密钥仓配置（火山方舟可填模型名或 ep-... 接入点）
@@ -379,7 +381,7 @@ branch:
             inputs:
               CLOUDDIVE_CHAT_PROVIDER:
                 name: 内置 AI 对话供应商
-                description: 默认 auto 按私有密钥仓已配 Key 自动探测
+                description: 默认 auto 优先使用已配 Key，未配置时使用 CNB 内置 AI
                 required: false
                 type: select
                 default: "auto"
@@ -400,6 +402,8 @@ branch:
                     value: "gemini"
                   - name: OpenRouter (openrouter)
                     value: "openrouter"
+                  - name: CNB 内置 AI (免费 AI Credits)
+                    value: "cnb"
               CLOUDDIVE_CHAT_MODEL:
                 name: 内置 AI 对话模型覆盖（选填）
                 description: 留空沿用所选供应商默认模型或私有密钥仓配置（火山方舟可填模型名或 ep-... 接入点）

@@ -197,7 +197,10 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
             self.assertEqual(keys["CLOUDDIVE_EPHEMERAL"]["default"], "0")
             self.assertEqual(keys["CLOUDDIVE_KEEP_ALIVE"]["default"], "30m")
             self.assertEqual(keys["CLOUDDIVE_CHAT_PROVIDER"]["default"], "auto")
-            self.assertEqual(len(keys["CLOUDDIVE_CHAT_PROVIDER"]["options"]), 8)  # auto + 7 providers
+            self.assertEqual(
+                [item["value"] for item in keys["CLOUDDIVE_CHAT_PROVIDER"]["options"]],
+                ["auto", "qwen", "deepseek", "ark", "zhipu", "openai", "gemini", "openrouter", "cnb"],
+            )
             self.assertEqual(keys["CLOUDDIVE_LIVE_PROVIDER"]["default"], "auto")
             self.assertEqual(len(keys["CLOUDDIVE_LIVE_PROVIDER"]["options"]), 6)  # auto + 5 providers
             self.assertIn("CLOUDDIVE_CHAT_MODEL", keys)

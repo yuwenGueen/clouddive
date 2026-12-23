@@ -12,7 +12,7 @@ import {
   toNestedFunctionTools,
 } from "./live-providers.mjs";
 import { receipt } from "./live-tasks.mjs";
-import { classifyChatModelCapability, redactChatSecrets } from "./chat-secrets.mjs";
+import { CNB_AI_UNAVAILABLE, classifyChatModelCapability, redactChatSecrets } from "./chat-secrets.mjs";
 
 export const MAX_CHAT_ITERATIONS = 40;
 export const MAX_CHAT_HISTORY_MESSAGES = 40;
@@ -105,37 +105,45 @@ export async function probeChatModel(cfg, fetchImpl = globalThis.fetch) {
   const { model, provider, baseUrl, apiKey } = cfg;
   const { tier, vision } = classifyChatModelCapability(model, provider);
   const result = { ok: false, reachable: false, toolsSupported: null, model, tier, vision };
+  if (provider === "cnb" && !cfg.keyConfigured) return { ...result, message: CNB_AI_UNAVAILABLE };
   if (!cfg.keyConfigured || !baseUrl || !model) return { ...result, message: "请先保存模型和接口配置。" };
   if (tier === "excluded") return { ...result, message: "该专用模型无法用于桌面对话，请切换推荐模型。" };
-  try {
+  const request = async (stream) => {
+    const signal = AbortSignal.timeout(stream ? 15_000 : 8000);
     const resp = await fetchImpl(buildChatCompletionsUrl(baseUrl), {
       method: "POST",
       headers: { "content-type": "application/json", ...(apiKey ? { authorization: "Bearer " + apiKey } : {}) },
       redirect: "error",
-      signal: AbortSignal.timeout(8000),
+      signal,
       body: JSON.stringify({
-        model, stream: false, max_tokens: 16, tool_choice: "auto",
+        // Leave room for reasoning tokens before the first tool call.
+        model, stream, max_tokens: stream ? 512 : 16, tool_choice: "auto",
         messages: [{ role: "user", content: "Call ping once." }],
         tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
       }),
     });
     result.reachable = true;
     if (!resp.ok) {
-      if (isToolsUnsupportedError(resp.status, await resp.text())) {
+      const detail = await resp.text();
+      if (!stream && resp.status === 400 &&
+          /non[- ]?stream(?:ing)?.*?(?:not supported|unsupported)|only supports? stream(?:ing)?/i.test(detail)) {
+        return request(true);
+      }
+      if (isToolsUnsupportedError(resp.status, detail)) {
         return { ...result, toolsSupported: false, message: TOOLS_UNSUPPORTED };
       }
       return { ...result, message: "接口返回 HTTP " + resp.status + "，请检查模型名称、密钥和接口配置。" };
     }
-    const data = await resp.json();
-    if (data?.error && isToolsUnsupportedError(400, JSON.stringify(data.error))) {
-      return { ...result, toolsSupported: false, message: TOOLS_UNSUPPORTED };
-    }
-    const msg = data?.choices?.[0]?.message;
-    if (msg?.tool_calls?.some((call) => call.function?.name === "ping")) {
+    const { toolCalls } = await readChatCompletion(resp, { signal, secrets: [apiKey], stream });
+    if (toolCalls.some((call) => call.function.name === "ping")) {
       return { ...result, ok: true, toolsSupported: true, message: "已验证工具调用。视觉能力未实测。" };
     }
     return { ...result, message: "接口可达，但未返回预期工具调用，能力未验证。" };
-  } catch {
+  };
+  try {
+    return await request(provider === "cnb");
+  } catch (err) {
+    if (err?.message === TOOLS_UNSUPPORTED) return { ...result, toolsSupported: false, message: TOOLS_UNSUPPORTED };
     return { ...result, message: result.reachable ? "模型响应无效或超时。" : "无法连接模型接口，请检查地址或稍后重试。" };
   }
 }
@@ -447,6 +455,7 @@ function accumulateToolCallDelta(toolCallMap, tcDelta) {
 
 async function streamChatCompletion({
   url,
+  provider,
   apiKey,
   model,
   messages,
@@ -480,6 +489,7 @@ async function streamChatCompletion({
     resp = await fetchImpl(url, {
       method: "POST",
       headers,
+      ...(provider === "cnb" ? { redirect: "error" } : {}),
       body: JSON.stringify(body),
       signal,
     });
@@ -510,10 +520,14 @@ async function streamChatCompletion({
     throw new Error(`模型接口返回 HTTP ${resp.status}${detail ? `：${truncateText(detail, 260)}` : ""}`);
   }
 
+  return readChatCompletion(resp, { model, signal, secrets, screenAttached, onDelta });
+}
+
+async function readChatCompletion(resp, { model, signal, secrets, screenAttached, onDelta, stream = true }) {
   const ctype = String(resp.headers?.get?.("content-type") || "").toLowerCase();
 
   // Fallback for proxies/providers that return plain JSON instead of SSE
-  if (ctype.includes("application/json") || !resp.body || typeof resp.body.getReader !== "function") {
+  if (!stream || ctype.includes("application/json") || !resp.body || typeof resp.body.getReader !== "function") {
     const data = await resp.json();
     if (data?.error) {
       if (isToolsUnsupportedError(400, JSON.stringify(data.error))) throw new Error(TOOLS_UNSUPPORTED);
@@ -547,7 +561,7 @@ async function streamChatCompletion({
   const toolCallMap = new Map();
 
   try {
-    while (true) {
+    readLoop: while (true) {
       if (signal?.aborted) {
         const abortErr = new Error("Request aborted.");
         abortErr.name = "AbortError";
@@ -559,7 +573,10 @@ async function streamChatCompletion({
       const chunkText = done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
       const events = parseSseDataEvents(chunkText, lineState);
       for (const ev of events) {
-        if (ev.done) break;
+        if (ev.done) {
+          try { await reader.cancel?.(); } catch {}
+          break readLoop;
+        }
         const parsed = ev.data;
         if (!parsed || typeof parsed !== "object") continue;
         if (parsed.error) {
@@ -710,7 +727,7 @@ export function createChatAgent({
     const cfg = chatSecrets.getResolvedConfig();
     if (!cfg.configured) {
       const err = new Error(
-        cfg.needsModel
+        cfg.provider === "cnb" ? CNB_AI_UNAVAILABLE : cfg.needsModel
           ? `已检测到 ${cfg.providerSpec.label} 的密钥，请先点击右上角齿轮填写模型名称 / 接入点 ID（如 ep-...）。`
           : "尚未配置 AI 对话模型与密钥，请点击右上角齿轮（⚙）配置供应商和 API Key。",
       );
@@ -867,6 +884,7 @@ export function createChatAgent({
 
         const turn = await streamChatCompletion({
           url: completionsUrl,
+          provider: cfg.provider,
           apiKey: cfg.apiKey,
           model: activeModel,
           messages: reqMessages,
