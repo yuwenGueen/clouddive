@@ -158,10 +158,14 @@ RUN printf '%s\n' \
       'exec google-chrome-stable --no-sandbox --test-type --disable-blink-features=AutomationControlled --no-first-run --no-default-browser-check --disable-dev-shm-usage --password-store=basic --remote-debugging-port=9222 "--user-data-dir=${CHROME_PROFILE_DIR}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"' \
       > /usr/local/bin/clouddive-chrome \
     && chmod +x /usr/local/bin/clouddive-chrome \
-    && printf '[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/local/bin/clouddive-chrome\nIcon=google-chrome\nTerminal=false\nCategories=Network;WebBrowser;\n' > /usr/local/share/applications/clouddive-chrome.desktop \
+    && printf '[Desktop Entry]\nType=Application\nName=Google Chrome\nExec=/usr/local/bin/clouddive-chrome %%U\nIcon=google-chrome\nTerminal=false\nCategories=Network;WebBrowser;\nMimeType=application/pdf;image/avif;image/bmp;image/gif;image/jpeg;image/png;image/svg+xml;image/webp;image/x-icon;text/html;text/xml;application/xhtml+xml;video/mp4;video/webm;audio/mpeg;audio/ogg;audio/wav;x-scheme-handler/http;x-scheme-handler/https;\n' > /usr/local/share/applications/clouddive-chrome.desktop \
+    && for f in /usr/share/applications/com.google.Chrome.desktop /usr/share/applications/google-chrome.desktop; do \
+         if [ -f "$f" ]; then sed -i 's|Exec=/usr/bin/google-chrome-stable|Exec=/usr/local/bin/clouddive-chrome|g' "$f"; fi; \
+       done \
     && printf '[Desktop Entry]\nType=Application\nName=Terminal\nExec=xfce4-terminal --working-directory=/workspace\nIcon=utilities-terminal\nTerminal=false\nCategories=System;TerminalEmulator;\n' > /usr/local/share/applications/clouddive-terminal.desktop \
     && printf '[Desktop Entry]\nType=Application\nName=File Manager\nExec=pcmanfm /workspace\nIcon=system-file-manager\nTerminal=false\nCategories=System;FileManager;\n' > /usr/local/share/applications/clouddive-files.desktop \
-    && printf '[Desktop Entry]\nType=Application\nName=Text Editor\nExec=mousepad\nIcon=accessories-text-editor\nTerminal=false\nCategories=Utility;TextEditor;\n' > /usr/local/share/applications/clouddive-editor.desktop
+    && printf '[Desktop Entry]\nType=Application\nName=Text Editor\nExec=mousepad %%F\nIcon=accessories-text-editor\nTerminal=false\nCategories=Utility;TextEditor;\n' > /usr/local/share/applications/clouddive-editor.desktop \
+    && (command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications /usr/share/applications || true)
 
 # Bake CloudDive clean-room runtime and desktop defaults into /opt/clouddive
 ARG CLOUDDIVE_VERSION=

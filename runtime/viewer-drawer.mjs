@@ -845,9 +845,10 @@ export function createToolDrawerController({
       const row = document.createElement("div");
       row.className = "drawer-file-item";
       row.dataset.relPath = item.relPath || "";
-      const main = document.createElement(item.type === "dir" ? "button" : "div");
-      if (item.type === "dir") main.type = "button";
-      main.className = `drawer-file-main${item.type === "dir" ? " dir" : ""}`;
+      const main = document.createElement("button");
+      main.type = "button";
+      main.className = `drawer-file-main ${item.type === "dir" ? "dir" : "file"}`;
+      main.title = item.type === "dir" ? `打开目录：${item.name}` : `点击预览：${item.name}`;
       const nameEl = document.createElement("div");
       nameEl.className = "drawer-file-name";
       nameEl.textContent = `${item.type === "dir" ? "📁 " : "📄 "}${item.name}`;
@@ -861,6 +862,8 @@ export function createToolDrawerController({
       main.appendChild(metaEl);
       if (item.type === "dir") {
         main.addEventListener("click", () => void loadFiles(item.relPath));
+      } else if (item.type === "file") {
+        main.addEventListener("click", () => void openFilePreview(item));
       }
       row.appendChild(main);
 

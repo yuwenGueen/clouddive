@@ -865,36 +865,36 @@ const RASTER_IMAGE_EXT_MIME = Object.freeze({
   ".gif": "image/gif",
 });
 
-function matchesRasterMagic(ext, header) {
-  if (!Buffer.isBuffer(header) || header.length < 4) return false;
-  if (ext === ".png") {
-    return (
-      header.length >= 8 &&
-      header[0] === 0x89 &&
-      header[1] === 0x50 &&
-      header[2] === 0x4e &&
-      header[3] === 0x47 &&
-      header[4] === 0x0d &&
-      header[5] === 0x0a &&
-      header[6] === 0x1a &&
-      header[7] === 0x0a
-    );
+function detectSafeRasterMime(header) {
+  if (!Buffer.isBuffer(header) || header.length < 4) return null;
+  if (
+    header.length >= 8 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47 &&
+    header[4] === 0x0d &&
+    header[5] === 0x0a &&
+    header[6] === 0x1a &&
+    header[7] === 0x0a
+  ) {
+    return "image/png";
   }
-  if (ext === ".jpg" || ext === ".jpeg") {
-    return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return "image/jpeg";
   }
-  if (ext === ".gif") {
+  if (header.length >= 6) {
     const sig = header.subarray(0, 6).toString("ascii");
-    return sig === "GIF87a" || sig === "GIF89a";
+    if (sig === "GIF87a" || sig === "GIF89a") return "image/gif";
   }
-  if (ext === ".webp") {
-    return (
-      header.length >= 12 &&
-      header.subarray(0, 4).toString("ascii") === "RIFF" &&
-      header.subarray(8, 12).toString("ascii") === "WEBP"
-    );
+  if (
+    header.length >= 12 &&
+    header.subarray(0, 4).toString("ascii") === "RIFF" &&
+    header.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
   }
-  return false;
+  return null;
 }
 
 function looksBinaryBuffer(buf) {
@@ -931,7 +931,7 @@ export async function preparePreviewFile(
   const imageLimit = Math.max(1024, Math.floor(Number(maxImageBytes) || PREVIEW_IMAGE_MAX_BYTES));
 
   // Only allow safe raster images (png/jpeg/webp/gif) as binary streams, verified by magic bytes.
-  // SVG and HTML are NEVER streamed as executable markup to prevent XSS.
+  // Also tolerates misnamed raster files (e.g. JPEG saved with .png suffix) while NEVER streaming SVG/HTML.
   const rasterMime = RASTER_IMAGE_EXT_MIME[ext];
   if (rasterMime && info.size > 0) {
     const headerBuf = Buffer.alloc(Math.min(16, info.size));
@@ -941,13 +941,14 @@ export async function preparePreviewFile(
     } finally {
       await fh.close();
     }
-    if (matchesRasterMagic(ext, headerBuf)) {
+    const detectedMime = detectSafeRasterMime(headerBuf);
+    if (detectedMime) {
       if (info.size > imageLimit) {
         throw new ViewerToolError(413, `Image exceeds preview size limit (${imageLimit} bytes); download instead.`);
       }
       return {
         kind: "image",
-        mime: rasterMime,
+        mime: detectedMime,
         targetReal: resolved.targetReal,
         size: info.size,
         name: fileName,

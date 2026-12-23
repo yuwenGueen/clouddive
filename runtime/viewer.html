@@ -782,7 +782,9 @@
     flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px;
     border: none; background: transparent; color: inherit; text-align: left; padding: 0;
   }
-  .drawer-file-main.dir { cursor: pointer; }
+  .drawer-file-main.dir, .drawer-file-main.file { cursor: pointer; }
+  .drawer-file-main.dir:hover .drawer-file-name,
+  .drawer-file-main.file:hover .drawer-file-name { color: #7dd3fc; }
   .drawer-file-name {
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; color: #f1f5f9;
   }

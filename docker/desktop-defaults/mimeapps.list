@@ -1,0 +1,24 @@
+[Default Applications]
+image/png=clouddive-chrome.desktop
+image/jpeg=clouddive-chrome.desktop
+image/jpg=clouddive-chrome.desktop
+image/webp=clouddive-chrome.desktop
+image/gif=clouddive-chrome.desktop
+image/svg+xml=clouddive-chrome.desktop
+image/bmp=clouddive-chrome.desktop
+image/avif=clouddive-chrome.desktop
+image/x-icon=clouddive-chrome.desktop
+application/pdf=clouddive-chrome.desktop
+text/html=clouddive-chrome.desktop
+application/xhtml+xml=clouddive-chrome.desktop
+video/mp4=clouddive-chrome.desktop
+video/webm=clouddive-chrome.desktop
+audio/mpeg=clouddive-chrome.desktop
+audio/ogg=clouddive-chrome.desktop
+audio/wav=clouddive-chrome.desktop
+x-scheme-handler/http=clouddive-chrome.desktop
+x-scheme-handler/https=clouddive-chrome.desktop
+text/plain=org.xfce.mousepad.desktop
+text/markdown=org.xfce.mousepad.desktop
+application/json=org.xfce.mousepad.desktop
+application/x-shellscript=org.xfce.mousepad.desktop

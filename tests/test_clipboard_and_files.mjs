@@ -484,11 +484,13 @@ try {
   }
 
   // Safe raster images (PNG/JPEG/GIF/WebP) return binary streams with strict security headers
+  writeFileSync(join(workDir, "docs", "jpeg-named.png"), VALID_JPEG);
   for (const [imgFile, expectedMime, expectedBuf] of [
     ["docs/sample.png", "image/png", VALID_PNG],
     ["docs/sample.jpg", "image/jpeg", VALID_JPEG],
     ["docs/sample.gif", "image/gif", VALID_GIF],
     ["docs/sample.webp", "image/webp", VALID_WEBP],
+    ["docs/jpeg-named.png", "image/jpeg", VALID_JPEG],
   ]) {
     const r = await fetch(`${base}/viewer/files/preview?path=${encodeURIComponent(imgFile)}`, { headers: viewerCookie });
     assert.equal(r.status, 200, imgFile);
@@ -499,6 +501,18 @@ try {
     const ab = Buffer.from(await r.arrayBuffer());
     assert.deepEqual(ab, expectedBuf);
   }
+
+  // Desktop file manager MIME associations & clickable Viewer file rows audit
+  const mimeApps = readFileSync(join(ROOT, "docker", "desktop-defaults", "mimeapps.list"), "utf8");
+  for (const mime of ["image/png=clouddive-chrome.desktop", "image/jpeg=clouddive-chrome.desktop", "image/webp=clouddive-chrome.desktop", "application/pdf=clouddive-chrome.desktop", "text/plain=org.xfce.mousepad.desktop"]) {
+    assert.ok(mimeApps.includes(mime), `mimeapps.list must include ${mime}`);
+  }
+  const dockerfileSrc = readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8");
+  assert.ok(dockerfileSrc.includes("Exec=/usr/local/bin/clouddive-chrome %%U"));
+  assert.ok(dockerfileSrc.includes("s|Exec=/usr/bin/google-chrome-stable|Exec=/usr/local/bin/clouddive-chrome|g"));
+  const drawerSrc = readFileSync(join(ROOT, "runtime", "viewer-drawer.mjs"), "utf8");
+  assert.ok(drawerSrc.includes('main.addEventListener("click", () => void openFilePreview(item))'));
+  assert.equal(drawerSrc.includes("innerHTML"), false);
 
   // Binary non-image -> 415; traversal/symlink -> 403
   assert.equal((await fetch(`${base}/viewer/files/preview?path=docs/raw.bin`, { headers: viewerCookie })).status, 415);
