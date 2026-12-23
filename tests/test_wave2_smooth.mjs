@@ -203,7 +203,7 @@ try {
     assert.equal(normalizeDockMode("left"), "left");
     assert.equal(normalizeDockMode("RIGHT"), "right");
     assert.equal(normalizeDockMode("overlay"), "overlay");
-    assert.equal(normalizeDockMode("bogus"), "left");
+    assert.equal(normalizeDockMode("bogus"), "right");
 
     assert.equal(clampDockWidth(null, 1440), 403);
     assert.equal(clampDockWidth(100, 1440), 300);
@@ -222,6 +222,9 @@ try {
 
     // Persistence helpers
     const st = createMemoryStorage();
+    assert.equal(loadInitialDockMode(st), "right");
+    assert.equal(saveDockMode("left", st), "left");
+    assert.equal(st.getItem(DOCK_MODE_STORAGE_KEY), "left");
     assert.equal(loadInitialDockMode(st), "left");
     assert.equal(saveDockMode("right", st), "right");
     assert.equal(st.getItem(DOCK_MODE_STORAGE_KEY), "right");

@@ -78,7 +78,7 @@ export function createDesktopImeBridge() {
 export function normalizeDockMode(raw) {
   const norm = String(raw || "").trim().toLowerCase();
   if (norm === "left" || norm === "right" || norm === "overlay") return norm;
-  return "left";
+  return "right";
 }
 
 export function clampDockWidth(rawWidth, viewportWidth = 1440) {
@@ -91,7 +91,7 @@ export function clampDockWidth(rawWidth, viewportWidth = 1440) {
 }
 
 export function resolveEffectiveDockMode({
-  requestedMode = "left",
+  requestedMode = "right",
   viewportWidth = 1440,
   drawerOpen = false,
   isEmbed = false,
@@ -107,7 +107,7 @@ export function resolveEffectiveDockMode({
 export function computeDockedStageRect({
   vw,
   vh,
-  dockMode = "left",
+  dockMode = "right",
   dockWidth = null,
   resizerWidth = DOCK_RESIZER_WIDTH,
   drawerOpen = false,

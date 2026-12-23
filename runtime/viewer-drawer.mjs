@@ -31,7 +31,7 @@ export function loadInitialDockMode(storage) {
     const saved = resolveStorage(storage)?.getItem?.(DOCK_MODE_STORAGE_KEY);
     if (saved) return normalizeDockMode(saved);
   } catch {}
-  return "left";
+  return "right";
 }
 
 export function saveDockMode(mode, storage) {
