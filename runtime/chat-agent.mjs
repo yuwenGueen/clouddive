@@ -10,7 +10,7 @@ import {
   toNestedFunctionTools,
 } from "./live-providers.mjs";
 import { receipt } from "./live-tasks.mjs";
-import { redactChatSecrets } from "./chat-secrets.mjs";
+import { classifyChatModelCapability, redactChatSecrets } from "./chat-secrets.mjs";
 
 export const MAX_CHAT_ITERATIONS = 12;
 export const MAX_CHAT_HISTORY_MESSAGES = 40;
@@ -46,8 +46,59 @@ export function buildChatSystemPrompt(desktopSize = null) {
     "在复杂长页面优先传 `browser(action='snapshot', scope='viewport')` 仅采集当前视口元素以大幅降噪省 Token，或用无障碍定位 `role`+`name`（自动跨 `iframe` 回退）；" +
     "优先用状态等待 `browser(action='wait', state='visible'|'hidden', selector/text/ref/role/url=...)` 替代死等 `sleep`；" +
     "若回执出现 `dialog: { pending: true }`（JS 原生 `alert/confirm/prompt`），用 `browser(action='dialog', accept=true|false, prompt_text=...)` 可控处理；" +
-    "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。"
+    "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。\n" +
+    "9. 截图工具只返回文件路径，你看不到图像像素。严禁根据 desktop(action='screenshot') 或 browser(action='screenshot') 猜测画面。只有本轮消息实际附带的图片才可用于视觉判断。\n" +
+    "10. 用户要求打开或查看网站时，必须以本轮实时 browser(action='open') 或 browser(action='url'|'tabs'|'snapshot'|'read') 的结果为准，严禁仅凭上一轮对话历史宣称已经打开。未经确认坐标，禁止用 desktop click 猜地址栏位置。"
   );
+}
+
+const SCREENSHOT_WARNING = "截图仅保存到本地路径，工具回执不包含图像像素，你绝对看不到截图画面内容。严禁声称看到了网页、文字、标识或窗口。请用 browser(action='url'|'tabs'|'snapshot'|'read') 或 desktop(action='windows') 核实真实状态。";
+const TOOLS_UNSUPPORTED = "该模型不支持工具调用，无法操控云桌面，请切换推荐模型。";
+
+export function isToolsUnsupportedError(status, detail) {
+  if (status !== 400 && status !== 422) return false;
+  return /\btools?\b|tool_choice|function[ _-]?call(?:ing|s)?|\bfunctions\b|工具调用|函数调用/i.test(detail) &&
+    /unsupported|not[ _-]?(?:supported|support|allowed|available|permitted|implemented)|doesn['’]t support|unknown (?:parameter|field|argument)|unrecognized|extra inputs are not permitted|不支持|不允许/i.test(detail);
+}
+
+// Probe the configured endpoint only. Never relay upstream bodies or errors to the viewer.
+export async function probeChatModel(cfg, fetchImpl = globalThis.fetch) {
+  const { model, provider, baseUrl, apiKey } = cfg;
+  const { tier, vision } = classifyChatModelCapability(model, provider);
+  const result = { ok: false, reachable: false, toolsSupported: null, model, tier, vision };
+  if (!cfg.keyConfigured || !baseUrl || !model) return { ...result, message: "请先保存模型和接口配置。" };
+  if (tier === "excluded") return { ...result, message: "该专用模型无法用于桌面对话，请切换推荐模型。" };
+  try {
+    const resp = await fetchImpl(buildChatCompletionsUrl(baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(apiKey ? { authorization: "Bearer " + apiKey } : {}) },
+      redirect: "error",
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        model, stream: false, max_tokens: 16, tool_choice: "auto",
+        messages: [{ role: "user", content: "Call ping once." }],
+        tools: [{ type: "function", function: { name: "ping", parameters: { type: "object", properties: {} } } }],
+      }),
+    });
+    result.reachable = true;
+    if (!resp.ok) {
+      if (isToolsUnsupportedError(resp.status, await resp.text())) {
+        return { ...result, toolsSupported: false, message: TOOLS_UNSUPPORTED };
+      }
+      return { ...result, message: "接口返回 HTTP " + resp.status + "，请检查模型名称、密钥和接口配置。" };
+    }
+    const data = await resp.json();
+    if (data?.error && isToolsUnsupportedError(400, JSON.stringify(data.error))) {
+      return { ...result, toolsSupported: false, message: TOOLS_UNSUPPORTED };
+    }
+    const msg = data?.choices?.[0]?.message;
+    if (msg?.tool_calls?.some((call) => call.function?.name === "ping")) {
+      return { ...result, ok: true, toolsSupported: true, message: "已验证工具调用。视觉能力未实测。" };
+    }
+    return { ...result, message: "接口可达，但未返回预期工具调用，能力未验证。" };
+  } catch {
+    return { ...result, message: result.reachable ? "模型响应无效或超时。" : "无法连接模型接口，请检查地址或稍后重试。" };
+  }
 }
 
 export function isVisionUnsupportedError(status, rawErrorText) {
@@ -369,7 +420,8 @@ async function streamChatCompletion({
 
   if (!resp.ok) {
     const errRaw = await resp.text().catch(() => "");
-    const safeErr = redactChatSecrets(errRaw.slice(0, 600), secrets);
+    if (isToolsUnsupportedError(resp.status, errRaw)) throw new Error(TOOLS_UNSUPPORTED);
+    const safeErr = redactChatSecrets(errRaw, secrets).slice(0, 600);
     if (screenAttached && isVisionUnsupportedError(resp.status, errRaw)) {
       throw new Error(
         `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」，或在设置中配置支持视觉的模型（Vision Model，如 qwen-vl-max / gpt-4o-mini / gemini-2.5-flash）。`,
@@ -389,6 +441,10 @@ async function streamChatCompletion({
   // Fallback for proxies/providers that return plain JSON instead of SSE
   if (ctype.includes("application/json") || !resp.body || typeof resp.body.getReader !== "function") {
     const data = await resp.json();
+    if (data?.error) {
+      if (isToolsUnsupportedError(400, JSON.stringify(data.error))) throw new Error(TOOLS_UNSUPPORTED);
+      throw new Error("模型接口返回错误，请检查配置。");
+    }
     const choice = data?.choices?.[0];
     const msg = choice?.message || {};
     const content = typeof msg.content === "string" ? msg.content : "";
@@ -424,8 +480,9 @@ async function streamChatCompletion({
         throw abortErr;
       }
       const { value, done } = await reader.read();
-      if (done) break;
-      const chunkText = decoder.decode(value, { stream: true });
+      // Flush the final line through the same error handling even if the
+      // provider closed the stream without a trailing newline.
+      const chunkText = done ? decoder.decode() + "\n" : decoder.decode(value, { stream: true });
       const events = parseSseDataEvents(chunkText, lineState);
       for (const ev of events) {
         if (ev.done) break;
@@ -433,6 +490,7 @@ async function streamChatCompletion({
         if (!parsed || typeof parsed !== "object") continue;
         if (parsed.error) {
           const msg = parsed.error.message || JSON.stringify(parsed.error);
+          if (isToolsUnsupportedError(400, JSON.stringify(parsed.error))) throw new Error(TOOLS_UNSUPPORTED);
           if (screenAttached && isVisionUnsupportedError(400, msg)) {
             throw new Error(
               `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」，或在设置中配置支持视觉的模型（Vision Model）。`,
@@ -455,24 +513,7 @@ async function streamChatCompletion({
           }
         }
       }
-    }
-    const trailing = decoder.decode();
-    if (trailing || lineState.buffer.trim()) {
-      const events = parseSseDataEvents(`${trailing}\n`, lineState);
-      for (const ev of events) {
-        if (ev.done || !ev.data) continue;
-        const choice = ev.data.choices?.[0];
-        const delta = choice?.delta || choice?.message;
-        if (typeof delta?.content === "string" && delta.content.length > 0) {
-          content += delta.content;
-          onDelta?.(delta.content);
-        }
-        if (Array.isArray(delta?.tool_calls)) {
-          for (const tcDelta of delta.tool_calls) {
-            accumulateToolCallDelta(toolCallMap, tcDelta);
-          }
-        }
-      }
+      if (done) break;
     }
   } finally {
     try {
@@ -491,6 +532,10 @@ async function streamChatCompletion({
 function serializeReceiptForModel(toolReceipt) {
   const raw = JSON.stringify(toolReceipt);
   if (raw.length <= MAX_TOOL_CONTENT_CHARS) return raw;
+  if (toolReceipt.imageVisibleToModel === false) {
+    const { ok, handoff, warning, imageVisibleToModel } = toolReceipt;
+    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, truncated: true });
+  }
   return `${raw.slice(0, MAX_TOOL_CONTENT_CHARS)}…`;
 }
 
@@ -606,6 +651,17 @@ export function createChatAgent({
       throw err;
     }
 
+    const selectedModel = attachScreen && cfg.visionModel ? cfg.visionModel : cfg.model;
+    const capability = classifyChatModelCapability(selectedModel, cfg.provider);
+    if (capability.tier === "excluded") {
+      emit("error", { message: "该专用模型无法用于桌面对话，请切换推荐模型。" });
+      return;
+    }
+    if (attachScreen && capability.vision === false) {
+      emit("error", { message: "仅文本模型不支持图片输入，请取消「附带画面截图」或配置视觉模型（Vision Model）。" });
+      return;
+    }
+
     onActivity?.();
     const runEpoch = historyEpoch;
     const runId = randomUUID();
@@ -624,20 +680,6 @@ export function createChatAgent({
     }
 
     const secrets = chatSecrets.getSecretValues();
-    let screenBase64 = "";
-    let screenAttached = false;
-    if (attachScreen && typeof captureFrameBase64 === "function") {
-      try {
-        const b64 = await captureFrameBase64();
-        if (typeof b64 === "string" && b64.length > 100) {
-          screenBase64 = b64;
-          screenAttached = true;
-        }
-      } catch {}
-    }
-
-    const activeModel = screenAttached && cfg.visionModel ? cfg.visionModel : cfg.model;
-
     let autoTakeover = false;
     let externalHandoffWaiting = false;
     let externalWaitingCount = 0;
@@ -657,6 +699,22 @@ export function createChatAgent({
         }
       }
     }
+
+    let screenBase64 = "";
+    let screenAttached = false;
+    if (attachScreen && !externalHandoffWaiting && !controller.signal.aborted && typeof captureFrameBase64 === "function") {
+      try {
+        const revision = controlHub?.getState?.().revision;
+        const b64 = await captureFrameBase64();
+        const stillAllowed = controlHub?.checkAgentAccess?.(revision).allowed ?? true;
+        if (stillAllowed && typeof b64 === "string" && b64.length > 100) {
+          screenBase64 = b64;
+          screenAttached = true;
+        }
+      } catch {}
+    }
+
+    const activeModel = screenAttached ? selectedModel : cfg.model;
 
     const userPublicEntry = {
       id: `u_${runId.slice(0, 8)}`,
@@ -865,6 +923,17 @@ export function createChatAgent({
           if (controller.signal.aborted) {
             aborted = true;
             break;
+          }
+
+          if ((normName === "desktop" || normName === "browser") &&
+              (actionLabel === "screenshot" || toolReceipt.screenshot ||
+                (actionLabel === "batch" && normArgs.steps?.some((step) => step.action === "screenshot")))) {
+            const warning = toolReceipt.handoff ? "截图回执不含像素。人工接管中，立即停止操作。"
+              : toolReceipt.ok ? SCREENSHOT_WARNING : "截图失败，没有图像像素。严禁猜测画面。";
+            // Put the guard before potentially large context, even on vision-capable models.
+            delete toolReceipt.imageVisibleToModel;
+            delete toolReceipt.warning;
+            toolReceipt = { imageVisibleToModel: false, warning, ...toolReceipt };
           }
 
           const ms = Date.now() - startedAt;

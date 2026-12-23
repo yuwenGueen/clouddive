@@ -1151,12 +1151,21 @@ try {
     const lastItems = syncAfter[syncAfter.length - 1].data.items;
     assert.equal(lastItems.some((it) => it.id === "ai-cursor" || it.id === "ai-target-box"), false);
 
-    // Manually posted ai-cursor / ai-target-box must NOT be treated as auto and remain on takeover
-    await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    // Returning control clears only handoff warnings, including for Viewer clients.
+    const beforeReturn = sseEvents.length;
+    await fetch(`http://127.0.0.1:${gwPort}${controlPath}`, {
       method: "POST",
       headers: auth,
       body: JSON.stringify({ control: "agent" }),
     });
+    await new Promise((r) => setTimeout(r, 40));
+    const sync = sseEvents.slice(beforeReturn).filter((e) => e.event === "overlay_sync").at(-1);
+    assert.ok(sync, "Return to agent must broadcast overlay_sync");
+    for (const items of [sync.data.items, (await getOverlays()).items]) {
+      assert.ok(!items.some((it) => it.id === "handoff-callout"));
+      assert.ok(items.some((it) => it.id === "custom-warn"));
+      assert.ok(items.some((it) => it.id === "manual-guide-box"));
+    }
   }
   await clearOverlays();
   await fetch(`http://127.0.0.1:${gwPort}/overlay`, {

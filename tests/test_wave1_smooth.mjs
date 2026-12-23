@@ -245,6 +245,74 @@ try {
   }
 
   // =========================================================================
+  // Simulate CDP loss while the daemon remains healthy. The injected session
+  // script never launches a desktop or touches the real Chrome profile.
+  {
+    const script = join(tmpRoot, "fake-session.sh");
+    const trace = join(tmpRoot, "chrome-starts");
+    writeFileSync(script, `[ "$1" = ensure-chrome ] || exit 0
+echo start >> "${trace}"
+sleep 0.2
+`);
+    const starts = () => existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n").length : 0;
+    const ok = { exitCode: 0, result: { ok: true } };
+    const failed = (error) => ({ exitCode: 1, result: { ok: false, error } });
+    const refused = failed("connect_over_cdp: connect ECONNREFUSED 127.0.0.1:9222");
+    const replies = [refused, refused, ok, ok];
+    const gw = await startWave1Gateway({
+      extraEnv: { CLOUDDIVE_SESSION_SCRIPT: script, CLOUDDIVE_AUTO_RETURN_MS: "5000" },
+      onBrowserExecute: () => replies.shift() || ok,
+    });
+    const post = (path, payload) => fetch(gw.base + path, {
+      method: "POST", headers: gw.auth, body: JSON.stringify(payload),
+    });
+    const browser = (args) => post("/browser", { args });
+    const open = { action: "open", url: "https://example.test/" };
+    try {
+      const pair = await Promise.all([browser(open), browser(open)]);
+      for (const response of pair) assert.equal((await response.json()).exitCode, 0);
+      assert.equal(starts(), 1);
+      assert.equal(gw.browserCalls.length, 4);
+      assert.match(gw.getLogs(), /Chrome automatically recovered/);
+
+      replies.push(ok, failed("Target page, context or browser has been closed"), ok);
+      const batch = await browser({ action: "batch", steps: [open, { action: "url" }] });
+      assert.equal((await batch.json()).result.succeededSteps, 2);
+      assert.deepEqual(gw.browserCalls.slice(4).map((c) => c.args.action), ["open", "url", "url"]);
+      assert.equal(starts(), 2);
+
+      replies.push(refused, refused, failed("not found"), { ...refused, handoff: true, exitCode: 125 });
+      assert.equal((await (await browser(open)).json()).exitCode, 1);
+      assert.equal((await (await browser(open)).json()).result.error, "not found");
+      assert.equal((await browser(open)).status, 409);
+      assert.equal(starts(), 3);
+      assert.equal(gw.browserCalls.length, 11);
+
+      // Takeover during repair cancels startup and prevents the original RPC from being replayed.
+      replies.push(failed("Browser has been closed"));
+      const pending = browser(open);
+      for (let i = 0; i < 100 && starts() < 4; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      assert.equal(starts(), 4);
+      await post("/control", { control: "user" });
+      assert.equal((await pending).status, 409);
+      assert.equal((await browser(open)).status, 409);
+      assert.equal(gw.browserCalls.length, 12);
+
+      const warning = await post("/overlay", { type: "callout", id: "custom", title: "Action Needed", tone: "warning", ttlMs: 0 });
+      assert.ok((await warning.json()).items.some((item) => item.id === "custom"));
+      // Idle auto-return uses the same control event as an explicit return.
+      for (let i = 0; i < 40; i++) {
+        const state = await fetch(gw.base + "/status", { headers: gw.auth }).then((r) => r.json());
+        if (state.control.control === "agent") break;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      const overlays = await fetch(gw.base + "/overlay", { headers: gw.auth }).then((r) => r.json());
+      assert.ok(!overlays.items.some((item) => item.id === "custom"));
+    } finally {
+      gw.close();
+    }
+  }
+
   // 2. Browser batch E2E via server.mjs (context, overlays, handoff, errors, validation)
   // =========================================================================
   {

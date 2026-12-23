@@ -1016,6 +1016,7 @@ try {
   // -------------------------------------------------------------------------
   let mockLlmCalls = 0;
   let mockModelsCalls = 0;
+  const probes = [];
   let mockModelsFail = false;
   let lastModelsAuth = "";
   const mockLlmServer = createServer(async (req, res) => {
@@ -1034,6 +1035,8 @@ try {
             { id: "mock-react-model" },
             { id: "mock-fast-model" },
             { id: "mock-vision-model" },
+            { id: "text-embedding-3-small" },
+            { id: lastModelsAuth },
             { id: "mock-react-model" },
           ],
         }),
@@ -1043,6 +1046,16 @@ try {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.stream === false) {
+      probes.push({ body, auth: req.headers.authorization });
+      if (body.model === "mock-no-tools") {
+        res.writeHead(422);
+        res.end(JSON.stringify({ error: { message: "tool_choice not supported " + req.headers.authorization } }));
+      } else {
+        res.end(JSON.stringify({ choices: [{ message: { tool_calls: [{ function: { name: "ping" } }] } }] }));
+      }
+      return;
+    }
     mockLlmCalls += 1;
     res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
     if (mockLlmCalls === 1) {
@@ -1131,6 +1144,7 @@ try {
     assert.equal((await fetch(`${base}/viewer/chat/config`)).status, 401);
     assert.equal((await fetch(`${base}/viewer/chat/models`)).status, 401);
     assert.equal((await fetch(`${base}/viewer/chat/history`)).status, 401);
+    assert.equal((await fetch(`${base}/viewer/chat/probe`, { method: "POST" })).status, 401);
     assert.equal((await fetch(`${base}/viewer/chat/send`, { method: "POST", body: "{}" })).status, 401);
     assert.equal((await fetch(`${base}/chat/config`)).status, 401);
     assert.equal((await fetch(`${base}/chat/history`)).status, 401);
@@ -1167,6 +1181,22 @@ try {
     assert.equal(vcJson.configured, true);
     assert.equal(vcJson.model, "mock-react-model");
     assert.equal(vcJson.persistenceCapabilities.canPersistCnb, false);
+    for (const model of ["mock-react-model", "mock-no-tools"]) {
+      const raw = await fetch(`${base}/viewer/chat/probe`, {
+        method: "POST", headers: viewerHeaders,
+        body: JSON.stringify({ model, baseUrl: "http://127.0.0.1:1", apiKey: "ignored" }),
+      }).then((r) => r.text());
+      assert.equal(raw.includes(secretChatKey), false);
+      const result = JSON.parse(raw);
+      assert.equal(result.reachable, true);
+      assert.equal(result.model, model);
+      assert.equal(result.toolsSupported, model === "mock-react-model");
+      if (!result.toolsSupported) assert.match(result.message, /不支持工具调用.*切换推荐模型/);
+      assert.equal(probes.at(-1).auth, "Bearer " + secretChatKey);
+      assert.equal(probes.at(-1).body.tools.length, 1);
+      assert.equal(probes.at(-1).body.max_tokens, 16);
+    }
+    assert.equal(probes.length, 2);
 
     // GET /viewer/chat/models live fetch, 30s cache hit, ?refresh=1 force re-fetch, failure fallback & redaction
     const m1Text = await fetch(`${base}/viewer/chat/models`, { headers: viewerHeaders }).then((r) => r.text());
@@ -1177,12 +1207,16 @@ try {
     assert.equal(m1.cached, false);
     assert.deepEqual(m1.models, ["mock-react-model", "mock-fast-model", "mock-vision-model"]);
     assert.equal(m1.currentModel, "mock-react-model");
+    assert.equal(m1.filteredOutCount, 1);
+    assert.deepEqual(m1.items.map((item) => item.id), m1.models);
     assert.equal(lastModelsAuth, `Bearer ${secretChatKey}`);
     assert.equal(mockModelsCalls, 1);
 
     // Second call uses 30s cache without hitting upstream again
     const m2 = await fetch(`${base}/viewer/chat/models`, { headers: viewerHeaders }).then((r) => r.json());
     assert.equal(m2.cached, true);
+    assert.deepEqual(m2.items, m1.items);
+    assert.equal(m2.filteredOutCount, m1.filteredOutCount);
     assert.equal(mockModelsCalls, 1);
 
     // ?refresh=1 bypasses cache and hits upstream again
@@ -1227,12 +1261,19 @@ try {
       headers: viewerHeaders,
       body: JSON.stringify({ control: "user" }),
     });
+    await fetch(`${base}/overlay`, {
+      method: "POST", headers: bearerHeaders,
+      body: JSON.stringify({ id: "handoff-callout", type: "callout", title: "Action Needed", tone: "warning", ttlMs: 0 }),
+    });
+    const readOverlays = async () => (await (await fetch(`${base}/overlay`, { headers: bearerHeaders })).json()).items;
+    assert.ok((await readOverlays()).some((item) => item.id === "handoff-callout"));
     const sendResp = await fetch(`${base}/viewer/chat/send`, {
       method: "POST",
       headers: viewerHeaders,
       body: JSON.stringify({ message: "test exec secret strip UNIQUE_USER_PROMPT_PLAINTEXT" }),
     });
     assert.equal(sendResp.status, 200);
+    assert.ok(!(await readOverlays()).some((item) => item.id === "handoff-callout"));
     const sseRaw = await sendResp.text();
     assert.ok(sseRaw.includes(": keepalive\n\n"), `Expected SSE keepalive comment in stream: ${sseRaw}`);
     assert.ok(sseRaw.includes('"autoTakeover":true'), `Expected autoTakeover:true in session SSE: ${sseRaw}`);

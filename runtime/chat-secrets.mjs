@@ -359,6 +359,40 @@ export function extractModelIdsFromPayload(payload) {
   return out;
 }
 
+// Match the model family, not an arbitrary gateway namespace. Opaque endpoints
+// cannot be classified safely from their provider alone.
+const SPECIALIZED_MODEL = /(?:^|[-_.:])(?:embeddings?|rerank(?:er)?|tts|asr|transcribe|whisper|cosyvoice|paraformer|sensevoice|sambert|wanx|dall-?e|imagen|cogview|cogvideo|flux|sdxl|sora|veo|kling|moderation|realtime|audio-only|ocr|translation|qwen(?:\d+(?:\.\d+)?)?-mt|gpt-image|qwen-image|image-generation|gemini-[0-9.]+-(?:flash|pro)-image)(?=$|[-_.:\d])/i;
+const VISION_CHAT = /^(?:qwen(?:\d+(?:\.\d+)?)?-vl|gpt-(?:4o|4\.1|5(?:\.\d+)?)|gemini-(?:2\.5-(?:flash|pro)|3(?:\.\d+)?)|claude-(?:3[.-][57]-sonnet|(?:sonnet|opus)-4)|glm-4(?:\.5)?v|doubao-(?:seed-1-6|1-5-vision))(?=$|[-_:])/i;
+const TEXT_CHAT = /^(?:qwen-(?:plus|max|turbo)|qwen3-coder|deepseek-(?:chat|reasoner)|glm-4-(?:plus|air)|doubao-1-5-pro)(?=$|[-_:])/i;
+
+export function classifyChatModelCapability(modelId, provider) {
+  const id = String(modelId ?? "").trim();
+  const name = id.split("/").pop().replaceAll("_", "-");
+  if (!name || (!/^ep-/i.test(name) && SPECIALIZED_MODEL.test(name))) {
+    return { id, tier: "excluded", vision: false, toolsExpected: false, badge: "专用模型" };
+  }
+  if (VISION_CHAT.test(name)) {
+    return { id, tier: "recommended", vision: true, toolsExpected: true, badge: "工具 + 视觉" };
+  }
+  if (TEXT_CHAT.test(name)) {
+    return { id, tier: "text_only", vision: false, toolsExpected: true, badge: "仅文本" };
+  }
+  return { id, tier: "other", vision: null, toolsExpected: null, badge: "未验证" };
+}
+
+export function filterAndRankChatModels(modelIds, provider, currentModel = "") {
+  const ids = extractModelIdsFromPayload(modelIds);
+  const items = [];
+  const rank = { recommended: 0, text_only: 1, other: 2 };
+  for (const id of ids) {
+    const item = classifyChatModelCapability(id, provider);
+    if (item.tier !== "excluded") items.push(item);
+  }
+  // Keep the upstream order within each tier, including on cached responses.
+  items.sort((a, b) => rank[a.tier] - rank[b.tier]);
+  return { models: items.map(({ id }) => id), items, filteredOutCount: ids.length - items.length, currentModel };
+}
+
 function buildFallbackModelsList(currentModel, suggestedModels = []) {
   const seen = new Set();
   const out = [];
@@ -390,11 +424,13 @@ export async function fetchAvailableModels({
   const effectiveCurrentModel = String(currentModel ?? "").trim();
   const allSecrets = [...new Set([apiKey, ...extractUrlSecretParts(baseUrl), ...(secretValues || [])].filter(Boolean))];
 
+  const rankedFallback = filterAndRankChatModels(fallbackList, providerId, effectiveCurrentModel);
   const fallback = (reason) => ({
     ok: true,
     live: false,
-    models: fallbackList,
-    currentModel: effectiveCurrentModel,
+    ...rankedFallback,
+    // Legacy clients expect the current model first when discovery fails.
+    models: fallbackList.filter((id) => rankedFallback.models.includes(id)),
     provider: providerId,
     fallbackReason: redactChatSecrets(String(reason || "unavailable"), allSecrets).slice(0, 200),
   });
@@ -450,7 +486,7 @@ export async function fetchAvailableModels({
         }
       }
     } catch {}
-    const cleanDetail = detail.replace(/\s+/g, " ").trim().slice(0, 140);
+    const cleanDetail = redactChatSecrets(detail, allSecrets).replace(/\s+/g, " ").trim().slice(0, 140);
     return fallback(cleanDetail ? `HTTP ${status}: ${cleanDetail}` : `HTTP ${status}`);
   }
 
@@ -469,8 +505,7 @@ export async function fetchAvailableModels({
   return {
     ok: true,
     live: true,
-    models,
-    currentModel: effectiveCurrentModel,
+    ...filterAndRankChatModels(models.filter((id) => !cleanKey || !id.includes(cleanKey)), providerId, effectiveCurrentModel),
     provider: providerId,
     fallbackReason: "",
   };
@@ -1642,6 +1677,8 @@ export function createChatSecretsManager({
       baseUrl: resolved.baseUrlRedacted || redactBaseUrl(resolved.baseUrl),
       model: resolved.model,
       visionModel: resolved.visionModel,
+      modelCapability: classifyChatModelCapability(resolved.model, resolved.provider),
+      screenCapability: classifyChatModelCapability(resolved.visionModel || resolved.model, resolved.provider),
       apiKeyMask: maskApiKey(resolved.apiKey),
       source: resolved.source,
       keySource: resolved.keySource,
@@ -2022,7 +2059,15 @@ export function createChatSecretsManager({
     };
   }
 
+  // Server-only snapshot. Never merge into process.env, child processes or public config.
+  function getLiveEnvOverrides() {
+    const { provider, apiKey } = getResolvedConfig();
+    if (!apiKey || !["qwen", "zhipu", "openai", "gemini"].includes(provider)) return {};
+    return { [CHAT_PROVIDERS[provider].envKeys[0]]: apiKey };
+  }
+
   return {
+    getLiveEnvOverrides,
     getResolvedConfig,
     getPublicConfig,
     getPersistenceCapabilities,

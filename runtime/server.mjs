@@ -24,8 +24,8 @@ import { promisify } from "node:util";
 import { createAudioStreamHub, DEFAULT_PULSE_SINK } from "./audio-stream.mjs";
 import { createAutomationClient } from "./automation-client.mjs";
 import { formatShortSha, resolveBuildInfo } from "./build-info.mjs";
-import { createChatAgent } from "./chat-agent.mjs";
-import { CHAT_PROVIDERS, ChatSecretError, createChatSecretsManager, redactChatSecrets } from "./chat-secrets.mjs";
+import { createChatAgent, probeChatModel } from "./chat-agent.mjs";
+import { CHAT_PROVIDERS, ChatSecretError, createChatSecretsManager, filterAndRankChatModels, redactChatSecrets } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
   buildPrivilegeDropCommand,
@@ -897,7 +897,23 @@ function scheduleBrowserDetach(reason = "idle") {
     });
 }
 
-controlHub.on("control", (payload) => broadcastViewerEvent("control", payload));
+let lastControl = controlHub.getState().control;
+controlHub.on("control", (payload) => {
+  const returned = lastControl === "user" && payload.control === "agent";
+  lastControl = payload.control;
+  broadcastViewerEvent("control", payload);
+  if (!returned) return;
+
+  // Manual warnings can be unrelated to ownership. Preserve them and all non-callouts.
+  let removed = false;
+  for (const [id, item] of overlays) {
+    if (item.type === "callout" && (/handoff/i.test(id) || /^action needed$/i.test(item.title?.trim()))) {
+      overlays.delete(id);
+      removed = true;
+    }
+  }
+  if (removed) broadcastViewerEvent("overlay_sync", { items: currentOverlays() });
+});
 controlHub.on("takeover", () => {
   clearAutoTakeoverOverlays();
   scheduleBrowserDetach("takeover");
@@ -1516,6 +1532,72 @@ async function ensureDesktopServices() {
   await startServicesPromise;
 }
 
+// The existing session script checks the persistent Chrome profile and starts
+// the automation daemon too. Share its startup, but keep each caller's own gate.
+let ensureChromePromise = null;
+function ensureChromeReady() {
+  if (!ensureChromePromise) {
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    controlHub.on("takeover", stop);
+    ensureChromePromise = execFileAsync("bash", [SESSION_SCRIPT, "ensure-chrome"], {
+      timeout: 60_000,
+      env: buildSessionScriptEnv(),
+      signal: controller.signal,
+    }).then(() => automationClient.ping(1500)).finally(() => {
+      controlHub.off("takeover", stop);
+      ensureChromePromise = null;
+    });
+  }
+  return ensureChromePromise;
+}
+
+const CDP_DISCONNECTED = /ECONNREFUSED|connect[_ ]?over[_ ]?cdp|127\.0\.0\.1:9222|target page, context or browser has been closed|target closed|browser has been closed|chrome (?:is )?not running/i;
+
+// A batch is executed as individual RPCs. Never replay completed steps.
+async function executeBrowserStep(args, revision, signal, deadline = Date.now() + 120_000) {
+  const gate = () => controlHub.checkAgentAccess(revision);
+  const call = async () => {
+    const access = gate();
+    if (!access.allowed) return access;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("Browser action timed out.");
+    const out = await automationClient.call(
+      "browser.execute", { revision, args }, { timeoutMs: Math.min(remaining, 120_000), signal },
+    );
+    if (out?.result?.handoff || out?.result?.exitCode === 125) {
+      return { ...out, handoff: true, exitCode: 125 };
+    }
+    return out;
+  };
+
+  let out;
+  try {
+    out = await call();
+  } catch (err) {
+    if (!CDP_DISCONNECTED.test(err.message) || err.name === "AbortError") throw err;
+    out = { exitCode: 1, result: { ok: false, error: err.message } };
+  }
+  const inner = out?.result;
+  if (out?.handoff || out?.exitCode === 125) return out;
+  const failed = out?.exitCode !== 0 || out?.ok === false || inner?.ok === false;
+  const detail = [inner?.error, out?.error, inner?.stderr, out?.stderr].join(" ");
+  if (!failed || !CDP_DISCONNECTED.test(detail) || signal?.aborted || Date.now() >= deadline) return out;
+  const access = gate();
+  if (!access.allowed) return access;
+  // Do not expose session script stderr (which can include private desktop settings).
+  const ready = await ensureChromeReady().catch(() => false);
+  if (!ready || signal?.aborted) {
+    const after = gate();
+    return after.allowed ? out : after;
+  }
+  const retry = await call();
+  if (retry?.exitCode === 0 && retry?.ok !== false && retry?.result?.ok !== false && !retry?.handoff) {
+    console.log("[clouddive-browser] Managed Chrome automatically recovered. Retry succeeded.");
+  }
+  return retry;
+}
+
 async function runPackagesCmd(subArgs, timeoutMs = 360_000) {
   const pkgEnv = {
     ...childEnv,
@@ -1979,7 +2061,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
   browserCdpActive = true;
   lastBrowserActionAt = Date.now();
   try {
-    if (!(await automationClient.ping(600))) {
+    if (!(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision).allowed) {
       await ensureDesktopServices();
     }
 
@@ -2071,11 +2153,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
       const stepStartedAt = Date.now();
       let out;
       try {
-        out = await automationClient.call(
-          "browser.execute",
-          { revision: expectedRev, args: stepArgs },
-          { timeoutMs: Math.min(remainingMs, 120_000), signal },
-        );
+        out = await executeBrowserStep(stepArgs, expectedRev, signal, batchDeadline);
       } catch (err) {
         if (signal?.aborted || err?.name === "AbortError") {
           aborted = true;
@@ -2307,14 +2385,10 @@ async function dispatchBrowserRpc(args, requestedRevision, { quiet = false, sign
   browserCdpActive = true;
   lastBrowserActionAt = Date.now();
   try {
-    if (!(await automationClient.ping(600))) {
+    if (!(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision).allowed) {
       await ensureDesktopServices();
     }
-    const out = await automationClient.call(
-      "browser.execute",
-      { revision: gate.revision, args: cleanArgs },
-      { timeoutMs: 120_000, signal },
-    );
+    const out = await executeBrowserStep(cleanArgs, gate.revision, signal);
     const overlayHint = out && typeof out === "object" ? out._overlay : null;
     if (out && typeof out === "object" && "_overlay" in out) {
       delete out._overlay;
@@ -3085,6 +3159,25 @@ async function handle(req, res) {
     return handleChatConfigRequest(req, res);
   }
 
+  if (req.method === "POST" && url.pathname === "/viewer/chat/probe") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    // A model ID can be tested before saving it. Never forward stored keys to a
+    // caller-supplied URL, follow redirects, or echo any request / upstream body.
+    let body;
+    try {
+      body = await readJson(req, 4096);
+    } catch {
+      return json(res, 400, { ok: false, message: "无效的检测请求。" });
+    }
+    const cfg = chatSecrets.getResolvedConfig();
+    const model = body?.model ?? cfg.model;
+    if (typeof model !== "string" || model.length > 160 || /[\x00-\x1f\x7f]/.test(model) ||
+        (cfg.apiKey && model.includes(cfg.apiKey)) || (body?.provider && body.provider !== cfg.provider)) {
+      return json(res, 400, { ok: false, message: "请检查模型名称，并先保存供应商配置。" });
+    }
+    return json(res, 200, await probeChatModel({ ...cfg, model: model.trim() }));
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/chat/models") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     const reqProvider = String(url.searchParams.get("provider") || "").trim().toLowerCase();
@@ -3099,13 +3192,12 @@ async function handle(req, res) {
     const cacheKey = `${targetProvider}|${targetProvider === resolved.provider ? resolved.baseUrl : "default"}`;
     const cached = !forceRefresh ? chatModelsCache.get(cacheKey) : null;
     if (cached && Date.now() - cached.fetchedAt < CHAT_MODELS_CACHE_TTL_MS) {
-      const models =
-        !cached.result.live && targetCurrentModel && !cached.result.models.includes(targetCurrentModel)
-          ? [targetCurrentModel, ...cached.result.models]
-          : cached.result.models;
+      const fallback = !cached.result.live && targetCurrentModel && !cached.result.models.includes(targetCurrentModel)
+        ? filterAndRankChatModels([targetCurrentModel, ...cached.result.models], targetProvider, targetCurrentModel)
+        : null;
       return json(res, 200, {
         ...cached.result,
-        models,
+        ...fallback,
         currentModel: targetCurrentModel,
         cached: true,
       });

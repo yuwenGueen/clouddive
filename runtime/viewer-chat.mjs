@@ -289,6 +289,7 @@ export function createChatController({
   getLifecyclePhase,
   onReturnToAgent,
   onConfigChange,
+  onConfigSaved,
 } = {}) {
   const quickProviderEl = document.getElementById("chatQuickProvider");
   const modelBadgeEl = document.getElementById("chatModelBadge");
@@ -318,6 +319,8 @@ export function createChatController({
   const cfgSecretsRepoEl = document.getElementById("chatCfgSecretsRepo");
   const cfgSecretsFileEl = document.getElementById("chatCfgSecretsFile");
   const cfgPersistHintEl = document.getElementById("chatCfgPersistHint");
+  const cfgProbeBtn = document.getElementById("chatCfgProbeBtn");
+  const screenHintEl = document.getElementById("chatScreenHint");
   const cfgSaveBtn = document.getElementById("chatCfgSaveBtn");
   const cfgClearOverrideBtn = document.getElementById("chatCfgClearOverrideBtn");
   const cfgFeedbackEl = document.getElementById("chatCfgFeedback");
@@ -475,6 +478,7 @@ export function createChatController({
       countSpan.textContent = modelsLoading
         ? "正在拉取模型列表…"
         : `${filteredCount}/${modelsState.models.length} 个模型`;
+      if (!modelsLoading && modelsState.filteredOutCount) countSpan.textContent += ` · 已过滤 ${modelsState.filteredOutCount} 个专用模型`;
       modelMetaEl.appendChild(countSpan);
     }
 
@@ -500,7 +504,19 @@ export function createChatController({
     }
 
     const activeModel = String(configState?.model || "").trim();
+    const groups = { recommended: "推荐 · 桌面全能", text_only: "仅文本（不可看图）", other: "其他（未验证）" };
+    let previousTier = "";
     for (const modelId of filtered) {
+      const capability = modelsState.capabilities?.get(modelId);
+      const tier = capability?.tier || "other";
+      if (tier !== previousTier) {
+        const heading = document.createElement("div");
+        heading.className = "chat-mp-group";
+        heading.setAttribute("role", "presentation");
+        heading.textContent = groups[tier];
+        modelListEl.appendChild(heading);
+        previousTier = tier;
+      }
       const isCurrent = Boolean(activeModel && modelId === activeModel);
       const itemBtn = document.createElement("button");
       itemBtn.type = "button";
@@ -514,6 +530,10 @@ export function createChatController({
       idSpan.textContent = modelId;
       idSpan.title = modelId;
       itemBtn.appendChild(idSpan);
+      const badge = document.createElement("span");
+      badge.className = `chat-mp-source ${tier === "recommended" ? "live" : tier === "text_only" ? "fallback" : ""}`;
+      badge.textContent = capability?.badge || "未验证";
+      itemBtn.appendChild(badge);
 
       if (isCurrent) {
         const chk = document.createElement("span");
@@ -549,7 +569,9 @@ export function createChatController({
         modelsState = {
           provider: data.provider || targetProvider,
           live: Boolean(data.live),
-          models: data.models,
+          models: Array.isArray(data.items) ? data.items.map((item) => item.id) : data.models,
+          capabilities: new Map((data.items || []).map((item) => [item.id, item])),
+          filteredOutCount: data.filteredOutCount || 0,
           fallbackReason: String(data.fallbackReason || ""),
           loaded: true,
         };
@@ -615,10 +637,8 @@ export function createChatController({
         return;
       }
       configState = data.config;
-      if (modelId && !modelsState.models.includes(modelId) && !modelsState.live) {
-        modelsState.models = [modelId, ...modelsState.models];
-      }
-      syncConfigUi();
+      if (!modelsState.live) modelsState.loaded = false;
+      syncConfigUi({ saved: true });
       setModelPickerOpen(false);
       showToast?.(`已切换对话模型：${configState.model || modelId}`, 1800);
       renderMessages({ scrollToBottom: false });
@@ -705,7 +725,7 @@ export function createChatController({
     }
   }
 
-  function syncConfigUi() {
+  function syncConfigUi({ saved = false } = {}) {
     if (!configState) return;
     populateProviderSelects();
     fillConfigFormFromProvider(configState.provider, { preserveCurrent: true });
@@ -714,8 +734,9 @@ export function createChatController({
       if (configState.configured) {
         const srcTag = configState.hasMemoryOverride ? "内存" : configState.source === "chat_env" ? "Chat Secret" : "环境";
         modelBadgeEl.textContent = `${configState.model} ▾`;
+        const badge = configState.modelCapability?.badge || "未验证";
         modelBadgeEl.className = "drawer-pill ok chat-model-trigger";
-        modelBadgeEl.title = `${configState.providerLabel} · ${srcTag} (${configState.baseUrl}) — 点击搜索或切换模型`;
+        modelBadgeEl.title = `${configState.providerLabel} · ${badge} · ${srcTag} (${configState.baseUrl}) — 点击搜索或切换模型`;
       } else if (configState.needsModel) {
         modelBadgeEl.textContent = "请填模型 ID ▾";
         modelBadgeEl.className = "drawer-pill warn chat-model-trigger";
@@ -757,7 +778,32 @@ export function createChatController({
       cfgClearOverrideBtn.hidden = !configState.hasMemoryOverride;
     }
 
+    const screen = configState.screenCapability;
+    const blocked = screen?.vision === false;
+    let hint = "";
+    if (screen?.tier === "excluded") hint = "该专用模型不支持桌面对话，请切换推荐模型。";
+    else if (blocked) hint = "仅文本模型，不支持画面截图。请在配置中指定视觉模型。";
+    else if (screen?.tier === "other") hint = "截图能力未验证，请先确认模型支持图片。";
+    else if (configState.visionModel && configState.visionModel !== configState.model) {
+      hint = `附带截图时将使用 ${configState.visionModel}`;
+    }
+    if (attachScreenEl) {
+      attachScreenEl.disabled = blocked;
+      if (blocked) attachScreenEl.checked = false;
+      attachScreenEl.title = hint;
+    }
+    if (screenHintEl) {
+      screenHintEl.hidden = !hint || !configState.configured;
+      screenHintEl.textContent = hint;
+      screenHintEl.className = blocked ? "drawer-hint warn-text" : "drawer-hint";
+    }
+
     onConfigChange?.(configState);
+    if (saved && onConfigSaved) {
+      // A separate voice refresh must not turn a successful save into an error.
+      const snapshot = configState;
+      Promise.resolve().then(() => onConfigSaved(snapshot)).catch(() => {});
+    }
   }
 
   function syncBusyUi() {
@@ -1036,6 +1082,39 @@ export function createChatController({
     syncBusyUi();
   }
 
+  async function probeModel() {
+    const model = cfgModelEl.value.trim();
+    const current = configState;
+    if (!current?.keyConfigured || cfgProviderEl.value !== current.provider ||
+        cfgBaseUrlEl.value.trim() !== current.baseUrl || cfgApiKeyEl.value.trim()) {
+      cfgFeedbackEl.textContent = "请先保存供应商、接口地址和密钥，再检测模型。";
+      cfgFeedbackEl.className = "drawer-hint warn-text";
+      return;
+    }
+    if (!model) {
+      cfgModelEl.focus();
+      return;
+    }
+    cfgProbeBtn.disabled = true;
+    cfgFeedbackEl.textContent = "正在检测工具调用能力…";
+    cfgFeedbackEl.className = "drawer-hint";
+    try {
+      const response = await fetch(withTicket("./chat/probe"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model, provider: current.provider }),
+      });
+      const data = await response.json();
+      if (current !== configState) return;
+      cfgFeedbackEl.textContent = `${model} · ${data.message || "检测失败，请稍后重试。"}`;
+      cfgFeedbackEl.className = data.ok ? "drawer-hint ok-text" : "drawer-hint warn-text";
+    } catch {
+      if (current === configState) cfgFeedbackEl.textContent = "检测失败，请检查网络连接。";
+    } finally {
+      cfgProbeBtn.disabled = false;
+    }
+  }
+
   async function saveConfigFromForm() {
     if (!cfgProviderEl) return;
     const provider = cfgProviderEl.value;
@@ -1082,7 +1161,7 @@ export function createChatController({
       }
       configState = data.config;
       modelsState.loaded = false;
-      syncConfigUi();
+      syncConfigUi({ saved: true });
       const p = data.persistence || {};
       let okText = "已更新本次内存配置（立即生效）";
       if (p.persisted) {
@@ -1123,7 +1202,7 @@ export function createChatController({
       }
       configState = data.config;
       modelsState.loaded = false;
-      syncConfigUi();
+      syncConfigUi({ saved: true });
       if (cfgFeedbackEl) {
         cfgFeedbackEl.textContent = "已清除本次内存覆盖，回落至外部 Secret / 环境变量配置。";
         cfgFeedbackEl.className = "drawer-hint";
@@ -1205,7 +1284,7 @@ export function createChatController({
       return;
     }
 
-    const attachScreen = Boolean(attachScreenEl?.checked);
+    const attachScreen = Boolean(attachScreenEl?.checked && !attachScreenEl.disabled);
     if (inputEl) inputEl.value = "";
     if (handoffNoticeEl) handoffNoticeEl.hidden = true;
 
@@ -1488,7 +1567,7 @@ export function createChatController({
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok) {
         configState = data.config;
-        syncConfigUi();
+        syncConfigUi({ saved: true });
         showToast?.(`已切换对话模型为 ${configState.providerLabel} (${configState.model})`, 1800);
         return;
       }
@@ -1515,6 +1594,7 @@ export function createChatController({
     cfgSecretsFileEl.dataset.userEdited = "1";
   });
 
+  cfgProbeBtn?.addEventListener("click", () => void probeModel());
   cfgSaveBtn?.addEventListener("click", () => void saveConfigFromForm());
   cfgClearOverrideBtn?.addEventListener("click", () => void clearMemoryOverride());
   sendBtn?.addEventListener("click", () => void sendCurrentInput());

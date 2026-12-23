@@ -775,6 +775,7 @@
     max-height: 210px; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
     padding-right: 2px;
   }
+  .chat-mp-group { padding: 5px 8px 2px; font-size: 11px; font-weight: 600; color: #cbd5e1; }
   .chat-mp-item {
     display: flex; align-items: center; justify-content: space-between; gap: 6px;
     width: 100%; text-align: left; border: 1px solid transparent; border-radius: 7px;
@@ -1071,7 +1072,7 @@
       <div id="chatModelMeta" class="chat-mp-meta"></div>
       <div id="chatModelList" class="chat-mp-list" role="listbox" aria-label="可用模型列表"></div>
       <div class="chat-mp-manual">
-        <input id="chatModelManualInput" type="text" autocomplete="off" spellcheck="false" placeholder="手动输入模型 ID 回车应用…" aria-label="手动输入自定义模型 ID">
+        <input id="chatModelManualInput" type="text" autocomplete="off" spellcheck="false" placeholder="自定义 ID / ep-…（能力未验证）" aria-label="手动输入自定义模型 ID">
         <button id="chatModelManualApplyBtn" type="button" class="drawer-btn mini primary">应用</button>
       </div>
     </div>
@@ -1128,6 +1129,7 @@
       <div id="chatCfgPersistHint" class="drawer-hint"></div>
       <div class="drawer-row">
         <button id="chatCfgSaveBtn" type="button" class="drawer-btn primary">保存配置</button>
+        <button id="chatCfgProbeBtn" type="button" class="drawer-btn" title="用已保存的接口检测当前模型能否调用工具">检测能力</button>
         <button id="chatCfgClearOverrideBtn" type="button" class="drawer-btn danger" hidden>清除内存覆盖</button>
       </div>
       <div id="chatCfgFeedback" class="drawer-hint" role="status"></div>
@@ -1145,9 +1147,10 @@
     </div>
     <div id="chatComposer">
       <textarea id="chatInput" rows="2" placeholder="用自然语言指挥云桌面… (Enter 发送，Shift+Enter 换行)" spellcheck="false"></textarea>
+      <div id="chatScreenHint" class="drawer-hint" role="status" hidden></div>
       <div id="chatComposerBar">
         <label class="chat-attach-label">
-          <input id="chatAttachScreen" type="checkbox">
+          <input id="chatAttachScreen" type="checkbox" aria-describedby="chatScreenHint">
           <span>附带画面截图</span>
         </label>
         <div class="drawer-row">
@@ -2413,7 +2416,7 @@ function teardownNoVnc() {
     try { novncRfb.disconnect(); } catch {}
     novncRfb = null;
   }
-  novncScreen.innerHTML = "";
+  novncScreen.textContent = "";
   novncScreen.style.display = "none";
 }
 
@@ -3731,7 +3734,7 @@ function populateVoiceProviders(info) {
     selectedVoiceProvider = liveInfo.defaultProvider || configured[0]?.id || "";
   }
   for (const sel of [voiceProviderSelect, voiceStripProvider]) {
-    sel.innerHTML = "";
+    sel.textContent = "";
     for (const p of configured) {
       const opt = document.createElement("option");
       opt.value = p.id;
