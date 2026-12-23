@@ -52,7 +52,7 @@ orca plugin open local.clouddive
 
 ```bash
 clouddive up --json
-# 仅在用户明确要求高配或高分辨率时传递（默认 1280x800；8c=2×、16c=4× 4 核核时；运行中改配不强重启，需 down 后再 up 生效）：
+# 仅在用户明确要求高配或高分辨率时传递（默认 1920x1080；8c=2×、16c=4× 4 核核时；运行中改配不强重启，需 down 后再 up 生效）：
 # clouddive up --cpus 8 --resolution 1920x1200 --json
 clouddive viewer --orca-tab --split right --json
 ```

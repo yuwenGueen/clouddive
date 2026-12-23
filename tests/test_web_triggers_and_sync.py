@@ -130,7 +130,10 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
         self.assertIn("留空", demo_keys["CLOUDDIVE_API_TOKEN"]["name"])
         self.assertIn("32 位", demo_keys["CLOUDDIVE_API_TOKEN"]["description"])
         self.assertEqual(demo_keys["CLOUDDIVE_RUNNER_CPUS"]["default"], "4")
-        self.assertEqual(demo_keys["CLOUDDIVE_RESOLUTION"]["default"], "1280x800")
+        self.assertEqual(demo_keys["CLOUDDIVE_RESOLUTION"]["default"], "1920x1080")
+        demo_res_vals = [opt["value"] for opt in demo_keys["CLOUDDIVE_RESOLUTION"]["options"]]
+        self.assertIn("1920x1080", demo_res_vals)
+        self.assertIn("1280x800", demo_res_vals)
         self.assertEqual(demo_keys["CLOUDDIVE_KEEP_ALIVE"]["default"], "1h")
         for expected_k in (
             "CLOUDDIVE_AUTO_OVERLAY",

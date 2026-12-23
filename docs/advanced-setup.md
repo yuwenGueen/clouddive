@@ -9,7 +9,7 @@ When asking an AI Agent to browse the web, log into dashboards, run scripts, or 
 - **Always-on cloud VMs waste money**: Paying 24/7 for an idle cloud desktop that sits unused most of the day burns budget unnecessarily.
 - **Ephemeral sandboxes forget everything**: Ordinary disposable containers wipe website sessions, installed CLI/GUI tools, and workspace files as soon as they shut down.
 
-**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `search`, `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 18 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full Linux desktop (default `1280×800`, configurable via `--resolution`) on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
+**CloudDive solves this cleanly**: one open-source base image works identically on both **[GitHub Codespaces](https://github.com/features/codespaces) (global free tier)** and **[CNB (`cnb.cool`)](https://cnb.cool) (China free tier)**. Switch backends anytime with `--backend github` or `--backend cnb` (default), reusing every `search`, `browser`, `desktop`, `overlay`, `handoff`, `viewer`, and `live` command plus all 18 MCP tools with zero differences. Keep **0 running instances and $0 always-on cost** when idle; boot a full Linux desktop (default `1920×1080`, configurable via `--resolution`) on demand in **~35–60 seconds**, automatically decrypting and restoring Chrome logins, installed tools, and workspace files from your own private Release; tear it down immediately when finished — or walk away and let the container **auto-encrypt, upload, and destroy itself after 30 minutes of inactivity**.
 
 ---
 
@@ -78,7 +78,7 @@ flowchart LR
     subgraph Private["Your Private Repo (GitHub Private Repo or CNB Private Repo)"]
         SEC["Private Secrets (GitHub Codespaces Secrets or CNB allow_slugs Vault)"]
         GW["Single-Port Auth Gateway :18866 (Control State Machine + Node X11 Bridge + WSS Video + SSE Overlays + WSS /viewer/live)"]
-        DESK["X11 :99 Full Linux Desktop, default 1280x800 (UDS JSON-RPC 2.0 Daemon + Openbox + tint2 + fcitx5 + Chrome)"]
+        DESK["X11 :99 Full Linux Desktop, default 1920x1080 (UDS JSON-RPC 2.0 Daemon + Openbox + tint2 + fcitx5 + Chrome)"]
         REL["Private Release: state-store (GitHub / CNB Releases, CLDVGCM1 AES-256-GCM + zstd Encrypted Archive)"]
     end
 
@@ -229,8 +229,8 @@ Paste the printed `CLOUDDIVE_API_TOKEN` and `CLOUDDIVE_ARCHIVE_KEY` into `cloudd
 ```bash
 # 1. Wake your cloud Linux desktop on demand (~35–60s ready, auto-restores encrypted state & packages)
 clouddive up
-# Optional spec/resolution override (only pass when needed; default 1280x800; running instances return restartRequired instead of force-restarting):
-# clouddive up --cpus 8 --resolution auto   # presets: 1280x800, 1440x900, 1600x1000, 1920x1080, 1920x1200, 2560x1440, or even WxH (640..3840 x 480..2160)
+# Optional spec/resolution override (only pass when needed; default 1920x1080; running instances return restartRequired instead of force-restarting):
+# clouddive up --cpus 8 --resolution auto   # presets: 1280x800, 1440x900, 1600x900, 1920x1080, 1920x1200, 2560x1440, or even WxH (640..3840 x 480..2160)
 
 # 2. Open the live HD stream directly (if voice keys are configured, 🎙️ Voice is built right into the page)
 clouddive viewer --window                  # Native-feel chromeless standalone window

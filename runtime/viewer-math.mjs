@@ -2,8 +2,8 @@
 // Pure viewport geometry and input helpers for CloudDive Live Viewer.
 // Shared directly between runtime/viewer.html (browser) and tests/test_skydive.mjs (Node).
 
-export const DEFAULT_DESK_W = 1280;
-export const DEFAULT_DESK_H = 800;
+export const DEFAULT_DESK_W = 1920;
+export const DEFAULT_DESK_H = 1080;
 export const MIN_DESK_W = 640;
 export const MAX_DESK_W = 3840;
 export const MIN_DESK_H = 480;
@@ -445,7 +445,7 @@ export function computeFitResolution(vw, vh, { rotated = false } = {}) {
 
 /**
  * Compute exact screen layout, scale, clamped pan, and CSS transform for a desktop (deskW x deskH,
- * default 1280x800) inside a viewport (vw x vh), supporting both normal orientation and forced 90deg
+ * default 1920x1080) inside a viewport (vw x vh), supporting both normal orientation and forced 90deg
  * clockwise landscape fill with arbitrary zoom >= 1 and pan.
  */
 export function computeViewportLayout({

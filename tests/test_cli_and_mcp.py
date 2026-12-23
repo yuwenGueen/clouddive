@@ -4824,7 +4824,12 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             with self.assertRaises(self.cli.CloudDiveError, msg=f"cpus={bad_c!r}"):
                 self.cli.validate_cpus(bad_c)
 
-        self.assertEqual(self.cli.validate_resolution("default"), "1280x800")
+        self.assertEqual(self.cli.validate_resolution("default"), "1920x1080")
+        self.assertEqual(self.cli.validate_resolution("1280x800"), "1280x800")
+        self.assertEqual(
+            self.cli.PRESET_RESOLUTIONS,
+            ("1280x800", "1440x900", "1600x900", "1920x1080", "1920x1200", "2560x1440"),
+        )
         self.assertEqual(self.cli.validate_resolution("AUTO"), "auto")
         self.assertEqual(self.cli.validate_resolution("1920X1080"), "1920x1080")
         self.assertEqual(self.cli.validate_resolution("640x480"), "640x480")
@@ -4922,10 +4927,14 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertIn('CLOUDDIVE_RESOLUTION: "1920x1200"\r\n', patched)
         self.assertIn('# CLOUDDIVE_RESOLUTION: "1920x1200"\r\n', patched)
 
-        # Updating existing CLOUDDIVE_RESOLUTION back to default writes "1280x800"
+        # Updating existing CLOUDDIVE_RESOLUTION back to default writes "1920x1080"
         patched2, ch2 = self.cli.patch_cnb_yaml_spec(patched, resolution="default")
         self.assertEqual(ch2, ["resolution"])
-        self.assertIn('        CLOUDDIVE_RESOLUTION: "1280x800"\r\n', patched2)
+        self.assertIn('        CLOUDDIVE_RESOLUTION: "1920x1080"\r\n', patched2)
+        # Explicit legacy 1280x800 remains selectable
+        patched3, ch3 = self.cli.patch_cnb_yaml_spec(patched2, resolution="1280x800")
+        self.assertEqual(ch3, ["resolution"])
+        self.assertIn('        CLOUDDIVE_RESOLUTION: "1280x800"\r\n', patched3)
 
         # Missing anchors & flow-style & tabs raise CloudDiveError instead of overwriting
         for bad_yml in (
@@ -4982,7 +4991,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         def _remote_yml():
             return subprocess.check_output(["git", "--git-dir", str(bare_repo), "show", "main:.cnb.yml"], text=True)
 
-        cnb_state = {"running": [], "stop_calls": 0, "delete_calls": 0, "start_calls": 0, "status_cpus": 4, "status_res": "1280x800"}
+        cnb_state = {"running": [], "stop_calls": 0, "delete_calls": 0, "start_calls": 0, "status_cpus": 4, "status_res": "1920x1080"}
 
         class MockCnbSpecHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -5049,11 +5058,11 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
             # Doctor & profile status report cpus/resolution without leaking secrets
             doc = self.cli.op_doctor(cfg2, skip_network=True)
             self.assertEqual(doc["cpus"], 16)
-            self.assertEqual(doc["resolution"], "1280x800")
+            self.assertEqual(doc["resolution"], "1920x1080")
             self.assertNotIn(secret_tok, json.dumps(doc))
             pst = self.cli.op_profile_status(cfg2)
             self.assertEqual(pst["cpus"], 16)
-            self.assertEqual(pst["resolution"], "1280x800")
+            self.assertEqual(pst["resolution"], "1920x1080")
 
             # Omitting --cpus / --resolution on `up` MUST NOT touch remote .cnb.yml even though config.env has CLOUDDIVE_CPUS=16
             with mock.patch.object(self.cli, "workspace_base_url", return_value=mock_base):
@@ -5104,7 +5113,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertEqual(props["cpus"]["type"], "integer")
         self.assertEqual(props["cpus"]["minimum"], 1)
         self.assertEqual(props["resolution"]["type"], "string")
-        self.assertIn("default 1280x800", tools_by_name["clouddive_desktop"]["description"])
+        self.assertIn("default 1920x1080", tools_by_name["clouddive_desktop"]["description"])
         self.assertIn("width-1", tools_by_name["clouddive_desktop"]["inputSchema"]["properties"]["x"]["description"])
         self.assertIn("height-1", tools_by_name["clouddive_overlay"]["inputSchema"]["properties"]["y"]["description"])
 

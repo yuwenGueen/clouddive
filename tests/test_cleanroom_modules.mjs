@@ -310,6 +310,11 @@ try {
   await bridge.performAction({ action: "drag", from_x: 10, from_y: 20, to_x: 300, to_y: 400 });
   assert.deepEqual(xCalls.pop(), ["mousemove", "10", "20", "mousedown", "1", "mousemove", "300", "400", "mouseup", "1"]);
 
+  assert.deepEqual(bridge.getResolution(), { width: 1920, height: 1080 });
+  const c0 = await bridge.performAction({ action: "click", x: 2500, y: 1500 });
+  assert.deepEqual({ x: c0.x, y: c0.y }, { x: 1919, y: 1079 });
+  xCalls.pop();
+  bridge.setResolution(1280, 800);
   assert.deepEqual(bridge.getResolution(), { width: 1280, height: 800 });
   const c1 = await bridge.performAction({ action: "click", x: 1800, y: 1100 });
   assert.deepEqual({ x: c1.x, y: c1.y }, { x: 1279, y: 799 });
@@ -319,7 +324,7 @@ try {
   const c2 = await bridge.performAction({ action: "click", x: 1800, y: 1100 });
   assert.deepEqual({ x: c2.x, y: c2.y }, { x: 1800, y: 1100 });
   xCalls.pop();
-  bridge.setResolution(1280, 800);
+  bridge.setResolution(1920, 1080);
 
   await bridge.performAction({ action: "type", text: "hello" });
   assert.deepEqual(xCalls.pop(), ["type", "--clearmodifiers", "--delay", "4", "--", "hello"]);

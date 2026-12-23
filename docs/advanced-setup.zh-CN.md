@@ -9,7 +9,7 @@
 - **常驻云主机太贵**：租一台 24 小时挂着的云桌面，绝大多数时间都在吃灰白花钱；
 - **临时容器用完就忘**：普通沙箱一关机，网站登录态、自己装的工具和工作区文件全没了。
 
-**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `search` / `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 18 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 Linux 桌面（默认 `1280×800`，支持 `--resolution` 配置），自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
+**CloudDive 的解法很简单**：同一份开源基础镜像同时兼容 **[CNB (`cnb.cool`)](https://cnb.cool) 国内免费工作区** 与 **[GitHub Codespaces](https://github.com/features/codespaces) 海外免费工作区**，通过 `--backend cnb`（默认）或 `--backend github` 一键切换，全部 `search` / `browser` / `desktop` / `overlay` / `handoff` / `viewer` / `live` 命令与 18 个 MCP 工具零差异复用。平时 **0 实例、0 常驻月租**；要用时约 **35~60 秒**按需拉起一台完整的 Linux 桌面（默认 `1920×1080`，支持 `--resolution` 配置），自动从你自己的私有 Release 解密恢复 Chrome 登录态、软件工具和文件；用完直接销毁，或放着不管 **闲置 30 分钟自动加密存档并销毁实例**。
 
 ---
 
@@ -78,7 +78,7 @@ flowchart LR
     subgraph Private["你自己的私有仓库（CNB 私有仓 或 GitHub 私有仓）"]
         SEC["私有密钥（CNB 密钥仓 allow_slugs 或 GitHub Codespaces Secrets）"]
         GW["单端口鉴权网关 :18866（内存控制状态机 + Node X11 输入桥接 + WSS 视频流 + SSE 标注 + WSS /viewer/live）"]
-        DESK["X11 :99 完整 Linux 桌面，默认 1280×800（UDS JSON-RPC 2.0 自动化守护 + Openbox + tint2 + fcitx5 + Chrome）"]
+        DESK["X11 :99 完整 Linux 桌面，默认 1920×1080（UDS JSON-RPC 2.0 自动化守护 + Openbox + tint2 + fcitx5 + Chrome）"]
         REL["私有 Release: state-store（CNB / GitHub Releases，CLDVGCM1 AES-256-GCM + zstd 加密存档）"]
     end
 
@@ -226,8 +226,8 @@ clouddive down --backend github
 ```bash
 # 1. 按需唤醒云端 Linux 桌面（约 35~60 秒就绪，自动解密恢复上次状态与软件）
 clouddive up
-# 可选规格/分辨率覆盖（按需传递，默认 1280x800；运行中实例改配不强重启，需 down 后再 up 生效）：
-# clouddive up --cpus 8 --resolution auto   # 预设：1280x800 / 1440x900 / 1600x1000 / 1920x1080 / 1920x1200 / 2560x1440，或 640..3840 x 480..2160 偶数 WxH
+# 可选规格/分辨率覆盖（按需传递，默认 1920x1080；运行中实例改配不强重启，需 down 后再 up 生效）：
+# clouddive up --cpus 8 --resolution auto   # 预设：1280x800 / 1440x900 / 1600x900 / 1920x1080 / 1920x1200 / 2560x1440，或 640..3840 x 480..2160 偶数 WxH
 
 # 2. 直接展开实时高清画面（无需复制外链；若私有密钥已配语音 Key，页面内自带 🎙️ 一键开麦）
 clouddive viewer --window                  # 弹出无地址栏原生感独立小窗

@@ -291,7 +291,7 @@ RUN node -v | grep -q '^v22\.' \
     && bash -euo pipefail -c ' \
       mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix; \
       rm -f /tmp/.X97-lock /tmp/.X11-unix/X97 /tmp/xtigervnc-smoke.log; \
-      Xtigervnc :97 -rfbport 5997 -localhost yes -SecurityTypes None -AlwaysShared -geometry 1280x800 -depth 24 </dev/null >/tmp/xtigervnc-smoke.log 2>&1 & \
+      Xtigervnc :97 -rfbport 5997 -localhost yes -SecurityTypes None -AlwaysShared -geometry 1920x1080 -depth 24 </dev/null >/tmp/xtigervnc-smoke.log 2>&1 & \
       vpid=$!; \
       cleanup_xvnc() { \
         kill "$vpid" 2>/dev/null || true; \

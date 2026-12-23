@@ -2,7 +2,7 @@
 """Clean-room async X11 desktop automation engine for CloudDive.
 
 Provides:
-- Full-screen desktop screenshot capture (dynamic resolution, default 1280x800) with optional 100px grid overlay
+- Full-screen desktop screenshot capture (dynamic resolution, default 1920x1080) with optional 100px grid overlay
 - Fast proportional lightweight JPEG frames (max 640px wide) for Live Voice Copilot
 - Window listing (`wmctrl`), window focusing, and secret-scrubbed GUI app launching
 - Mouse & keyboard control with pre-action human-handoff enforcement (409 / exit 125)
@@ -215,8 +215,8 @@ class DesktopEngine:
     def __init__(
         self,
         display: str | None = None,
-        width: int = 1280,
-        height: int = 800,
+        width: int = 1920,
+        height: int = 1080,
         run_dir: str | Path | None = None,
         workspace: str | Path | None = None,
     ):

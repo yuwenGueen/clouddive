@@ -148,7 +148,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
   {
     name: "desktop",
     description:
-      "Execute a native Linux X11 desktop GUI action on the current screen (default 1280x800; inspect desktop screenshot/status width & height): screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay. NEVER use desktop(action='launch', command='xdg-open ...') to open websites or URLs — ALWAYS use browser(action='open', url='https://...') instead. `action` is required; NEVER pass empty {} arguments.",
+      "Execute a native Linux X11 desktop GUI action on the current screen (default 1920x1080; inspect desktop screenshot/status width & height): screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch. Automatically shows the AI cursor overlay. NEVER use desktop(action='launch', command='xdg-open ...') to open websites or URLs — ALWAYS use browser(action='open', url='https://...') instead. `action` is required; NEVER pass empty {} arguments.",
     behavior: "NON_BLOCKING",
     parameters: {
       type: "OBJECT",
@@ -158,8 +158,8 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
           description:
             "Required. One of: screenshot, click, double_click, right_click, move, drag, scroll, type, key, hotkey, windows, focus, launch",
         },
-        x: { type: "INTEGER", description: "Screen X coordinate (0..width-1, default 0..1279)" },
-        y: { type: "INTEGER", description: "Screen Y coordinate (0..height-1, default 0..799)" },
+        x: { type: "INTEGER", description: "Screen X coordinate (0..width-1, default 0..1919)" },
+        y: { type: "INTEGER", description: "Screen Y coordinate (0..height-1, default 0..1079)" },
         from_x: { type: "INTEGER", description: "Drag start X" },
         from_y: { type: "INTEGER", description: "Drag start Y" },
         to_x: { type: "INTEGER", description: "Drag end X" },
@@ -198,8 +198,8 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
       type: "OBJECT",
       properties: {
         type: { type: "STRING", description: "One of: box, cursor, arrow, callout, clear" },
-        x: { type: "INTEGER", description: "X coordinate (0..width-1, default 0..1279)" },
-        y: { type: "INTEGER", description: "Y coordinate (0..height-1, default 0..799)" },
+        x: { type: "INTEGER", description: "X coordinate (0..width-1, default 0..1919)" },
+        y: { type: "INTEGER", description: "Y coordinate (0..height-1, default 0..1079)" },
         width: { type: "INTEGER", description: "Box width" },
         height: { type: "INTEGER", description: "Box height" },
         fromX: { type: "INTEGER", description: "Arrow start X" },
@@ -336,8 +336,8 @@ export function browserGuidance(isChinese = true) {
 export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE, desktopSize = null, now = new Date()) {
   const lang = String(languageCode || "").trim();
   const isChinese = !lang || /^(zh|cmn)/i.test(lang);
-  const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1280;
-  const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 800;
+  const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1920;
+  const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 1080;
   if (isChinese) {
     return (
       `你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 ${w}×${h} 的 Linux 云电脑。` +

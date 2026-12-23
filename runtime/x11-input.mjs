@@ -82,7 +82,7 @@ export function normalizeKeyChord(raw) {
   return parts.map(normalizeKeyToken).join("+");
 }
 
-export function clampPoint(x, y, width = 1280, height = 800) {
+export function clampPoint(x, y, width = 1920, height = 1080) {
   const nx = Math.round(Number(x));
   const ny = Math.round(Number(y));
   if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
@@ -137,8 +137,8 @@ export const X11_INPUT_ACTIONS = Object.freeze(
 export function createX11InputBridge({
   display = process.env.DISPLAY || ":99",
   env = process.env,
-  width = 1280,
-  height = 800,
+  width = 1920,
+  height = 1080,
   xdotoolBin = process.env.CLOUDDIVE_XDOTOOL_BIN || "xdotool",
   xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
   privilegeDrop = null,
@@ -154,8 +154,8 @@ export function createX11InputBridge({
     ? Math.max(0, Math.min(500, clipboardPasteSettleMs)) : 60;
   const activeSockets = new Set();
   const baseEnv = { ...env, DISPLAY: display };
-  let curWidth = Math.max(1, Math.round(Number(width) || 1280));
-  let curHeight = Math.max(1, Math.round(Number(height) || 800));
+  let curWidth = Math.max(1, Math.round(Number(width) || 1920));
+  let curHeight = Math.max(1, Math.round(Number(height) || 1080));
   let serialQueue = Promise.resolve();
 
   const runXdotool = async (args) => {

@@ -80,14 +80,14 @@ export function sampleCursorGlidePoint(from, to, progress, { reducedMotion = fal
 export function computeCursorPillPlacement(
   x,
   y,
-  deskW = 1280,
-  deskH = 800,
+  deskW = 1920,
+  deskH = 1080,
   { pillWidth = 176, pillHeight = 26, margin = 8 } = {},
 ) {
   const px = Number(x) || 0;
   const py = Number(y) || 0;
-  const w = Math.max(64, Number(deskW) || 1280);
-  const h = Math.max(64, Number(deskH) || 800);
+  const w = Math.max(64, Number(deskW) || 1920);
+  const h = Math.max(64, Number(deskH) || 1080);
   const pw = Math.max(24, Number(pillWidth) || 176);
   const ph = Math.max(18, Number(pillHeight) || 26);
   const m = Math.max(0, Number(margin) || 8);
@@ -222,7 +222,7 @@ export function createOverlayRenderer({
     syncOverlayRect?.();
     lastOverlayItems = Array.isArray(items) ? items : [];
     const list = filterVisibleOverlays(lastOverlayItems, viewerOverlayVisible);
-    const { width: deskW, height: deskH } = getDesktopSize?.() || { width: 1280, height: 800 };
+    const { width: deskW, height: deskH } = getDesktopSize?.() || { width: 1920, height: 1080 };
 
     overlayShapes.innerHTML = "";
     const activeCalloutIds = new Set();

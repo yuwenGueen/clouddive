@@ -13,7 +13,7 @@
 #       "env": {
 #         "CLOUDDIVE_API_TOKEN": "",
 #         "CLOUDDIVE_RUNNER_CPUS": "4",
-#         "CLOUDDIVE_RESOLUTION": "1280x800",
+#         "CLOUDDIVE_RESOLUTION": "1920x1080",
 #         "CLOUDDIVE_KEEP_ALIVE": "1h",
 #         "CLOUDDIVE_IMAGE": "docker.cnb.cool/yuwen-gueen/clouddive:latest"
 #       }
@@ -31,7 +31,7 @@ triggers:
     env:
       CLOUDDIVE_API_TOKEN: ""
       CLOUDDIVE_RUNNER_CPUS: "4"
-      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
       CLOUDDIVE_KEEP_ALIVE: "1h"
       CLOUDDIVE_AUTO_OVERLAY: "1"
       CLOUDDIVE_AUTO_RETURN_MS: "60000"

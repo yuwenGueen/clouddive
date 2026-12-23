@@ -23,8 +23,8 @@ RAW_RESOLUTION="${CLOUDDIVE_RESOLUTION:-}"
 if [ -z "$RAW_RESOLUTION" ] && [ -f "${RUN_DIR}/resolution" ]; then
   RAW_RESOLUTION="$(tr -d '[:space:]' < "${RUN_DIR}/resolution" 2>/dev/null || true)"
 fi
-DESK_W=1280
-DESK_H=800
+DESK_W=1920
+DESK_H=1080
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; then
   CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
   if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" node "${RUNTIME_DIR}/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then

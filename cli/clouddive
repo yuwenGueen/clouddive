@@ -58,12 +58,12 @@ DEFAULT_GITHUB_PORT_URL_TEMPLATE = "https://{name}-{port}.app.github.dev"
 DEFAULT_CNB_CPUS = 4
 DEFAULT_GITHUB_CPUS = 2
 COMMON_CPU_TIERS = (2, 4, 8, 16, 32, 64)
-DEFAULT_RESOLUTION = "1280x800"
+DEFAULT_RESOLUTION = "1920x1080"
 RESOLUTION_MIN_W = 640
 RESOLUTION_MAX_W = 3840
 RESOLUTION_MIN_H = 480
 RESOLUTION_MAX_H = 2160
-PRESET_RESOLUTIONS = ("1280x800", "1440x900", "1600x1000", "1920x1080", "1920x1200", "2560x1440")
+PRESET_RESOLUTIONS = ("1280x800", "1440x900", "1600x900", "1920x1080", "1920x1200", "2560x1440")
 RESOLUTION_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
 GITHUB_STATIC_CPU_MACHINES = (
     (2, "basicLinux32gb"),
@@ -805,7 +805,7 @@ def cpu_tier_hint(cpus):
 
 
 def validate_resolution(raw, *, allow_empty=False, label="--resolution"):
-    """Validate resolution: 'default' (1280x800), 'auto', or even WxH in 640..3840 x 480..2160."""
+    """Validate resolution: 'default' (1920x1080), 'auto', or even WxH in 640..3840 x 480..2160."""
     if raw is None or str(raw).strip() == "":
         if allow_empty:
             return ""
@@ -4994,15 +4994,15 @@ def _build_fallback_cnb_web_trigger_inputs():
                 description: 初始桌面分辨率（Xtigervnc 后端支持页面内无重启热切）
                 required: false
                 type: select
-                default: "1280x800"
+                default: "1920x1080"
                 options:
-                  - name: 1280x800（默认）
+                  - name: 1280x800
                     value: "1280x800"
                   - name: 1440x900
                     value: "1440x900"
                   - name: 1600x900
                     value: "1600x900"
-                  - name: 1920x1080
+                  - name: 1920x1080（默认）
                     value: "1920x1080"
                   - name: 1920x1200
                     value: "1920x1200"
@@ -5288,7 +5288,7 @@ triggers:
     description: 启动私有 CloudDive 云桌面（浏览器直开预览 8686，自动复用私有 Secret 与加密存档）
     env:
       CLOUDDIVE_RUNNER_CPUS: "4"
-      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
       CLOUDDIVE_EPHEMERAL: "0"
       CLOUDDIVE_KEEP_ALIVE: "30m"
       CLOUDDIVE_CHAT_PROVIDER: "auto"
@@ -5313,7 +5313,7 @@ triggers:
     description: 启动私有 CloudDive 云桌面（完整模式 18866，含 CLI/MCP + WebIDE，自动复用私有 Secret 与加密存档）
     env:
       CLOUDDIVE_RUNNER_CPUS: "4"
-      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
       CLOUDDIVE_EPHEMERAL: "0"
       CLOUDDIVE_KEEP_ALIVE: "30m"
       CLOUDDIVE_CHAT_PROVIDER: "auto"
@@ -10492,7 +10492,7 @@ MCP_TOOLS = [
                 "machine": {"type": "string", "description": "Optional machine SKU for GitHub Codespaces (default basicLinux32gb; takes precedence over cpus)."},
                 "location": {"type": "string", "description": "Optional region/location for GitHub Codespaces (e.g. SoutheastAsia, WestUs2)."},
                 "cpus": {"type": "integer", "minimum": 1, "description": "Optional CPU core count override (positive integer, e.g. 2, 4, 8, 16). Omit to keep current config; pass only when explicitly requested (CNB losslessly patches .cnb.yml runner.cpus, GitHub matches closest SKU >= cpus; running instances are never force-restarted)."},
-                "resolution": {"type": "string", "description": "Optional desktop resolution override: 'default' (1280x800), 'auto' (1280x800 for <=2 CPUs, 1920x1200 for >=4 CPUs), or even WxH within 640..3840 x 480..2160. Omit to keep current config; takes effect on boot/restart."},
+                "resolution": {"type": "string", "description": "Optional desktop resolution override: 'default' (1920x1080), 'auto' (1280x800 for <=2 CPUs, 1920x1200 for >=4 CPUs), or even WxH within 640..3840 x 480..2160. Omit to keep current config; takes effect on boot/restart."},
             },
             "additionalProperties": False,
         },
@@ -10633,7 +10633,7 @@ MCP_TOOLS = [
     {
         "name": "clouddive_desktop",
         "description": (
-            "Control the full Linux X11 desktop GUI (default 1280x800) across any software (not only Chrome): "
+            "Control the full Linux X11 desktop GUI (default 1920x1080) across any software (not only Chrome): "
             "screenshot (with optional 100px coordinate grid), click, double_click, right_click, move, drag, "
             "scroll, type, key, hotkey, windows, focus, launch. Automatically shows Skydive AI cursor overlay "
             "and yields immediately (409 handoff) if the human takes control."
@@ -10649,8 +10649,8 @@ MCP_TOOLS = [
                     ],
                     "description": "Desktop GUI action to perform.",
                 },
-                "x": {"type": "integer", "description": "Screen X coordinate (0..width-1, default 0..1279)."},
-                "y": {"type": "integer", "description": "Screen Y coordinate (0..height-1, default 0..799)."},
+                "x": {"type": "integer", "description": "Screen X coordinate (0..width-1, default 0..1919)."},
+                "y": {"type": "integer", "description": "Screen Y coordinate (0..height-1, default 0..1079)."},
                 "from_x": {"type": "integer", "description": "Drag start X coordinate."},
                 "from_y": {"type": "integer", "description": "Drag start Y coordinate."},
                 "to_x": {"type": "integer", "description": "Drag end X coordinate."},
@@ -10688,8 +10688,8 @@ MCP_TOOLS = [
                     "description": "Overlay primitive type, 'clear' to remove, or 'list' to inspect active overlays.",
                 },
                 "id": {"type": "string", "description": "Optional stable overlay id for updating or clearing one item."},
-                "x": {"type": "integer", "description": "X coordinate (0..width-1, default 0..1279)."},
-                "y": {"type": "integer", "description": "Y coordinate (0..height-1, default 0..799)."},
+                "x": {"type": "integer", "description": "X coordinate (0..width-1, default 0..1919)."},
+                "y": {"type": "integer", "description": "Y coordinate (0..height-1, default 0..1079)."},
                 "width": {"type": "integer", "description": "Highlight box width."},
                 "height": {"type": "integer", "description": "Highlight box height."},
                 "fromX": {"type": "integer", "description": "Arrow start X."},
@@ -13207,7 +13207,7 @@ def build_parser():
     p_init.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
     p_init.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
     p_init.add_argument("--cpus", default=None, help="Default CPU core count (positive integer, e.g. 2, 4, 8, 16; persisted as CLOUDDIVE_CPUS)")
-    p_init.add_argument("--resolution", default=None, help="Default desktop resolution: default (1280x800), auto, or even WxH (640..3840 x 480..2160; persisted as CLOUDDIVE_RESOLUTION)")
+    p_init.add_argument("--resolution", default=None, help="Default desktop resolution: default (1920x1080), auto, or even WxH (640..3840 x 480..2160; persisted as CLOUDDIVE_RESOLUTION)")
     p_init.add_argument("--api-token", default=None)
     p_init.add_argument("--archive-key", default=None)
     p_init.add_argument("--generate-keys", action="store_true", help="Generate random API token and archive encryption key")
@@ -13305,7 +13305,7 @@ def build_parser():
     p_pr_in.add_argument("--machine", default=None, help="Default GitHub Codespaces machine SKU (default: basicLinux32gb)")
     p_pr_in.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
     p_pr_in.add_argument("--cpus", default=None, help="Default CPU core count for this profile (positive integer, e.g. 2, 4, 8, 16)")
-    p_pr_in.add_argument("--resolution", default=None, help="Default desktop resolution for this profile: default (1280x800), auto, or even WxH (640..3840 x 480..2160)")
+    p_pr_in.add_argument("--resolution", default=None, help="Default desktop resolution for this profile: default (1920x1080), auto, or even WxH (640..3840 x 480..2160)")
     p_pr_in.add_argument("--api-token", default=None)
     p_pr_in.add_argument("--archive-key", default=None)
     p_pr_in.add_argument("--generate-keys", action="store_true", help="Generate dedicated random API token and archive encryption key")
@@ -13339,7 +13339,7 @@ def build_parser():
     p_up.add_argument("--machine", default=None, help="Override GitHub Codespaces machine SKU (default: basicLinux32gb; takes precedence over --cpus)")
     p_up.add_argument("--location", default=None, help="Override GitHub Codespaces location (e.g. SoutheastAsia, WestUs2)")
     p_up.add_argument("--cpus", default=None, help="Override CPU core count (positive integer; CNB patches .cnb.yml runner.cpus, GitHub matches closest SKU >= cpus)")
-    p_up.add_argument("--resolution", default=None, help="Override desktop resolution (default/1280x800, auto, or even WxH; patches bootstrap config, takes effect on restart)")
+    p_up.add_argument("--resolution", default=None, help="Override desktop resolution (default/1920x1080, auto, or even WxH; patches bootstrap config, takes effect on restart)")
     p_up.add_argument("--json", action="store_true")
     p_up.set_defaults(func=cmd_up)
 
@@ -13437,7 +13437,7 @@ def build_parser():
     p_br.add_argument("--json", action="store_true", help="Output JSON (browser commands always emit JSON)")
     p_br.set_defaults(func=cmd_browser)
 
-    p_dt = sub.add_parser("desktop", help="Drive full Linux X11 desktop GUI across any app (default 1280x800)")
+    p_dt = sub.add_parser("desktop", help="Drive full Linux X11 desktop GUI across any app (default 1920x1080)")
     add_profile_args(p_dt)
     p_dt.add_argument(
         "action",

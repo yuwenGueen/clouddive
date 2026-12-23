@@ -16,8 +16,8 @@
     --cd-sar: env(safe-area-inset-right, 0px);
     --cd-sab: env(safe-area-inset-bottom, 0px);
     --cd-sal: env(safe-area-inset-left, 0px);
-    --cd-desk-w: 1280px;
-    --cd-desk-h: 800px;
+    --cd-desk-w: 1920px;
+    --cd-desk-h: 1080px;
   }
   #safeAreaProbe {
     position: fixed; top: 0; left: 0; width: 0; height: 0;
@@ -1427,10 +1427,10 @@
 <div id="stageWrap">
 <div id="stage">
   <div id="desktopBox">
-    <canvas id="videoCanvas" width="1280" height="800"></canvas>
+    <canvas id="videoCanvas" width="1920" height="1080"></canvas>
     <div id="novncScreen"></div>
     <div id="overlayFrame">
-      <svg id="overlaySvg" viewBox="0 0 1280 800" preserveAspectRatio="none">
+      <svg id="overlaySvg" viewBox="0 0 1920 1080" preserveAspectRatio="none">
         <defs>
           <marker id="cdArrowHead" markerWidth="10" markerHeight="7" refX="8" refY="3.5" orient="auto">
             <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8"></polygon>
@@ -1493,7 +1493,7 @@
   <div id="hudExtras">
     <span id="statusText">Connecting...</span>
     <span id="metrics">Stream...</span>
-    <button id="resBadge" type="button" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1280×800</button>
+    <button id="resBadge" type="button" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1920×1080</button>
     <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
     <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
     <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>

@@ -209,9 +209,24 @@ const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta
   assert.equal(normalizeQuality("unknown"), "hd");
   assert.equal(STILL_SETTLE_MS, 350);
   assert.equal(H264_GOP_FRAMES, 120);
-  assert.equal(avcCodecForQuality("sd"), "avc1.42E01F");
+  assert.equal(avcCodecForQuality("sd"), "avc1.42E028");
+  assert.notEqual(avcCodecForQuality("sd"), "avc1.42E01F", "Default 1920x1080 SD must never emit Level 3.1");
   assert.equal(avcCodecForQuality("hd"), "avc1.640028");
   assert.equal(avcCodecForQuality("ultra"), "avc1.640028");
+  assert.equal(avcCodecForQuality("sd", 1280, 800), "avc1.42E01F");
+
+  const h264DefaultSd = buildH264Args(":99", 1920, 1080, "sd");
+  assert.equal(h264DefaultSd[h264DefaultSd.indexOf("-profile:v") + 1], "baseline");
+  assert.equal(h264DefaultSd[h264DefaultSd.indexOf("-level") + 1], "4.0");
+  assert.equal(h264DefaultSd[h264DefaultSd.indexOf("-preset") + 1], "ultrafast");
+  const h264DefaultHd = buildH264Args(":99", 1920, 1080, "hd");
+  assert.equal(h264DefaultHd[h264DefaultHd.indexOf("-profile:v") + 1], "high");
+  assert.equal(h264DefaultHd[h264DefaultHd.indexOf("-level") + 1], "4.0");
+  assert.equal(h264DefaultHd[h264DefaultHd.indexOf("-preset") + 1], "ultrafast");
+  const h264DefaultUltra = buildH264Args(":99", 1920, 1080, "ultra");
+  assert.equal(h264DefaultUltra[h264DefaultUltra.indexOf("-profile:v") + 1], "high");
+  assert.equal(h264DefaultUltra[h264DefaultUltra.indexOf("-level") + 1], "4.0");
+  assert.equal(h264DefaultUltra[h264DefaultUltra.indexOf("-preset") + 1], "ultrafast");
 
   const h264Hd = buildH264Args(":99", 1280, 800, "hd");
   assert.equal(h264Hd[h264Hd.indexOf("-profile:v") + 1], "high");
@@ -227,7 +242,7 @@ const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta
   const h264Ultra = buildH264Args(":99", 1280, 800, "ultra");
   assert.equal(h264Ultra[h264Ultra.indexOf("-profile:v") + 1], "high");
   assert.ok(h264Ultra.includes("9000k") && h264Ultra.includes("12000k"), `Unexpected H.264 ULTRA args: ${h264Ultra.join(" ")}`);
-  assert.ok(h264Hd.includes("1280x800") && h264Ultra.includes("1280x800"), "Desktop resolution must remain 1280x800");
+  assert.ok(h264Hd.includes("1280x800") && h264Ultra.includes("1280x800"), "Explicit 1280x800 desktop resolution must remain supported");
 
   const jpegHd = buildJpegArgs(":99", 1280, 800, "hd");
   assert.equal(jpegHd[jpegHd.indexOf("-q:v") + 1], "2", `MJPEG HD must use -q:v 2: ${jpegHd.join(" ")}`);
@@ -302,13 +317,13 @@ const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta
   }
 
   // 5c. Verify periodic IDR does NOT respawn crisp still, real delta emits motion BEFORE frame,
-  //     and PNG > 1.5MB or PNG error automatically falls back to 4:4:4 JPEG (while SD requests JPEG directly)
+  //     and PNG > maxStillPngBytesFor(default 1920x1080) or PNG error falls back to 4:4:4 JPEG (while SD requests JPEG directly)
   {
     let emitH3 = null;
     const captureCalls = [];
     const startedH3 = [];
     let stillMode = "png";
-    const oversizedPng = Buffer.concat([fakePngHeader, Buffer.alloc(MAX_STILL_PNG_BYTES + 64, 0x22)]);
+    const oversizedPng = Buffer.concat([fakePngHeader, Buffer.alloc(maxStillPngBytesFor() + 64, 0x22)]);
     const hub3 = createStreamHub({
       capabilitiesOverride: { hasFfmpeg: true, hasH264: true, hasPng: true },
       customProducerFactory: {
@@ -425,7 +440,7 @@ const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta
       await new Promise((r) => setTimeout(r, 480));
       assert.deepEqual(captureCalls.slice(callsBeforeFail), ["png", "jpeg"]);
 
-      // Switching to SD skips PNG and requests JPEG directly; switching to ULTRA uses avc1.640028 + PNG
+      // Switching to SD skips PNG and requests JPEG directly (1920x1080 SD uses Level 4.0 avc1.42E028, never 3.1); switching to ULTRA uses avc1.640028 + PNG
       stillMode = "png";
       sendJsonMasked(c1.sock, { type: "quality", quality: "sd" });
       await new Promise((r) => setTimeout(r, 80));
@@ -433,7 +448,7 @@ const SERVER_SCRIPT = fileURLToPath(new URL("../runtime/server.mjs", import.meta
         .filter((f) => f.opcode === 0x01)
         .map((f) => JSON.parse(f.payload.toString("utf8")))
         .filter((m) => m.type === "hello");
-      assert.equal(hellosAfterSd[hellosAfterSd.length - 1].avcCodec, "avc1.42E01F");
+      assert.equal(hellosAfterSd[hellosAfterSd.length - 1].avcCodec, "avc1.42E028");
       const callsBeforeSdStill = captureCalls.length;
       sendJsonMasked(c1.sock, { type: "still" });
       await new Promise((r) => setTimeout(r, 80));
@@ -972,13 +987,13 @@ try {
   nextBrowserRpcReply = async () => ({
     exitCode: 0,
     result: { ok: true, action: "click" },
-    _overlay: { x: 1500, y: 950 },
+    _overlay: { x: 2500, y: 1500 },
   });
   await postBrowser({ action: "click", ref: 7, button: "right" });
   ov = await getOverlays();
   assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, "Right-click without intent must not pop top callout");
   clickCur = ov.items.find((it) => it.type === "cursor");
-  assert.ok(clickCur && clickCur.x === 1280 && clickCur.y === 800 && clickCur.click === true && clickCur.button === "right");
+  assert.ok(clickCur && clickCur.x === 1920 && clickCur.y === 1080 && clickCur.click === true && clickCur.button === "right");
   assert.equal(clickCur.label, "右键点击");
 
   // coordinate-based browser click without intent stays quiet when _overlay is absent
@@ -1423,10 +1438,11 @@ try {
 
   // (i) Dynamic resolution parser, H.264 level/codec math, viewport inverse-mapping, and high-res gateway clamp
   {
-    assert.equal(DEFAULT_WIDTH, 1280);
-    assert.equal(DEFAULT_HEIGHT, 800);
-    assert.deepEqual(parseResolutionSpec(""), { width: 1280, height: 800, resolution: "1280x800", spec: "default", source: "default", warning: null });
-    assert.deepEqual(parseResolutionSpec("default"), { width: 1280, height: 800, resolution: "1280x800", spec: "default", source: "default", warning: null });
+    assert.equal(DEFAULT_WIDTH, 1920);
+    assert.equal(DEFAULT_HEIGHT, 1080);
+    assert.deepEqual(parseResolutionSpec(""), { width: 1920, height: 1080, resolution: "1920x1080", spec: "default", source: "default", warning: null });
+    assert.deepEqual(parseResolutionSpec("default"), { width: 1920, height: 1080, resolution: "1920x1080", spec: "default", source: "default", warning: null });
+    assert.equal(parseResolutionSpec("1280x800").resolution, "1280x800");
     assert.equal(parseResolutionSpec("auto", { cpuCount: 1 }).resolution, "1280x800");
     assert.equal(parseResolutionSpec("auto", { cpuCount: 2 }).resolution, "1280x800");
     assert.equal(parseResolutionSpec("auto", { cpuCount: 4 }).resolution, "1920x1200");
@@ -1439,18 +1455,31 @@ try {
     for (const bad of ["1281x800", "1280x801", "320x240", "4096x2160", "notares", "1920x", "-1280x800"]) {
       assert.throws(() => parseResolutionSpec(bad, { strict: true }), `strict must reject ${bad}`);
       const fb = parseResolutionSpec(bad, { strict: false });
-      assert.equal(fb.resolution, "1280x800", `non-strict must fall back for ${bad}`);
+      assert.equal(fb.resolution, "1920x1080", `non-strict must fall back for ${bad}`);
       assert.equal(fb.source, "fallback");
-      assert.ok(fb.warning && fb.warning.includes("1280x800"));
+      assert.ok(fb.warning && fb.warning.includes("1920x1080"));
     }
     assert.deepEqual(computeLightFrameSize(1280, 800), { width: 640, height: 400 });
     assert.deepEqual(computeLightFrameSize(1920, 1200), { width: 640, height: 400 });
     assert.deepEqual(computeLightFrameSize(1920, 1080), { width: 640, height: 360 });
+    assert.deepEqual(computeLightFrameSize(), { width: 640, height: 360 });
     assert.deepEqual(computeLightFrameSize(2560, 1440), { width: 640, height: 360 });
 
     // CLI helper resolution.mjs --resolve
     const { spawnSync } = await import("node:child_process");
     const resScript = join(ROOT, "runtime", "resolution.mjs");
+    const cliDefault = spawnSync(process.execPath, [resScript, "--resolve"], {
+      env: { ...process.env, CLOUDDIVE_RESOLUTION: "" },
+      encoding: "utf8",
+    });
+    assert.equal(cliDefault.status, 0);
+    assert.equal(cliDefault.stdout.trim(), "1920 1080");
+    const cliAuto2 = spawnSync(process.execPath, [resScript, "--resolve", "--cpus", "2"], {
+      env: { ...process.env, CLOUDDIVE_RESOLUTION: "auto" },
+      encoding: "utf8",
+    });
+    assert.equal(cliAuto2.status, 0);
+    assert.equal(cliAuto2.stdout.trim(), "1280 800");
     const cliAuto4 = spawnSync(process.execPath, [resScript, "--resolve", "--cpus", "4"], {
       env: { ...process.env, CLOUDDIVE_RESOLUTION: "auto" },
       encoding: "utf8",
@@ -1462,7 +1491,7 @@ try {
       encoding: "utf8",
     });
     assert.equal(cliBad.status, 0);
-    assert.equal(cliBad.stdout.trim(), "1280 800");
+    assert.equal(cliBad.stdout.trim(), "1920 1080");
     assert.ok(cliBad.stderr.includes("warning:"));
 
     // ITU-T H.264 Table A-1 dynamic level & avcCodec
@@ -1471,6 +1500,8 @@ try {
     assert.equal(avcCodecForQuality("hd", 1440, 900), "avc1.640028");
     assert.equal(avcCodecForQuality("sd", 1920, 1080), "avc1.42E028");
     assert.equal(avcCodecForQuality("hd", 1920, 1080), "avc1.640028");
+    assert.equal(avcCodecForQuality("ultra", 1920, 1080), "avc1.640028");
+    assert.equal(resolveH264Level({ width: 1920, height: 1080, fps: 20, profile: "baseline" }).level, "4.0");
     // 1920x1200 = 120x75 = 9,000 MBs > 8,704 (Level 4.2 MaxFS) -> Level 5.0 (0x32)
     assert.equal(avcCodecForQuality("hd", 1920, 1200), "avc1.640032");
     assert.equal(avcCodecForQuality("sd", 1920, 1200), "avc1.42E032");
@@ -1494,6 +1525,8 @@ try {
     assert.equal(resolveH264EncodingSpec("hd", 2560, 1440, 20, { cpuCount: 4 }).maxrate, "9000k");
     assert.equal(resolveH264EncodingSpec("ultra", 3840, 2160, 20, { cpuCount: 4 }).maxrate, "12000k");
     assert.equal(maxStillPngBytesFor(1280, 800), MAX_STILL_PNG_BYTES);
+    assert.ok(maxStillPngBytesFor(1920, 1080) > MAX_STILL_PNG_BYTES);
+    assert.equal(maxStillPngBytesFor(), maxStillPngBytesFor(1920, 1080));
     assert.ok(maxStillPngBytesFor(1920, 1200) > MAX_STILL_PNG_BYTES);
     assert.equal(maxStillPngBytesFor(3840, 2160), 5 * 1024 * 1024);
 

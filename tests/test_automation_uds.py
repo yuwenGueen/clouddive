@@ -798,12 +798,38 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             "innerHeight": 360,
             "devicePixelRatio": 1,
         }
-        clipped = _map_viewport_rect_to_desktop({"x": 240, "y": 190, "width": 100, "height": 60}, win_edge)
+        clipped = _map_viewport_rect_to_desktop(
+            {"x": 240, "y": 190, "width": 100, "height": 60},
+            win_edge,
+            desktop_width=1280,
+            desktop_height=800,
+        )
         # origin=(1000, 590) -> raw desktop rect [1240..1340] x [780..840] -> clipped [1240..1280] x [780..800]
         self.assertEqual(clipped, {"x": 1260, "y": 790, "box": {"x": 1240, "y": 780, "width": 40, "height": 20}})
 
-        huge = _map_viewport_rect_to_desktop({"x": 0, "y": 0, "width": 1200, "height": 650}, win_max)
+        huge = _map_viewport_rect_to_desktop(
+            {"x": 0, "y": 0, "width": 1200, "height": 650},
+            win_max,
+            desktop_width=1280,
+            desktop_height=800,
+        )
         self.assertEqual(huge, {"x": 600, "y": 412})
+
+        # 5b. Default 1920x1080 clipping & proportional oversized threshold (1500x810)
+        win_edge_1080 = {
+            "screenX": 1600,
+            "screenY": 800,
+            "outerWidth": 500,
+            "outerHeight": 450,
+            "innerWidth": 500,
+            "innerHeight": 360,
+            "devicePixelRatio": 1,
+        }
+        clipped_1080 = _map_viewport_rect_to_desktop({"x": 280, "y": 170, "width": 100, "height": 60}, win_edge_1080)
+        # origin=(1600, 890) -> raw desktop rect [1880..1980] x [1060..1120] -> clipped [1880..1920] x [1060..1080]
+        self.assertEqual(clipped_1080, {"x": 1900, "y": 1070, "box": {"x": 1880, "y": 1060, "width": 40, "height": 20}})
+        self.assertEqual((BrowserEngine().width, BrowserEngine().height), (1920, 1080))
+        self.assertEqual((DesktopEngine().width, DesktopEngine().height), (1920, 1080))
 
         # 6. Invalid / off-screen / ambiguous DevTools / bool / NaN metrics gracefully return None
         self.assertIsNone(_map_viewport_rect_to_desktop({"x": -200, "y": 10, "width": 50, "height": 20}, win_max))

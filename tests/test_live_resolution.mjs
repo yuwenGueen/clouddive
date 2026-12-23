@@ -311,6 +311,17 @@ try {
     assert.equal(baseHd.threads, null);
     assert.equal(buildH264Args(":99", 1280, 800, "hd", 20, { cpuCount: 4 }).includes("-threads"), false);
 
+    // 1920x1080 (global default): SD/HD/ULTRA MUST all use Level 4.0 (never illegal Level 3.1) and high-res tuning + expanded PNG cap
+    assert.ok(maxStillPngBytesFor(1920, 1080) > MAX_STILL_PNG_BYTES, "1920x1080 must expand still PNG cap beyond 1280x800 baseline");
+    assert.equal(maxStillPngBytesFor(), maxStillPngBytesFor(1920, 1080));
+    const sd1080 = resolveH264EncodingSpec("sd", 1920, 1080, 20, { cpuCount: 4 });
+    assert.equal(sd1080.preset, "ultrafast");
+    assert.equal(sd1080.threads, 2);
+    assert.equal(sd1080.level, "4.0");
+    assert.equal(sd1080.avcCodec, "avc1.42E028");
+    assert.notEqual(sd1080.level, "3.1", "1920x1080 SD must NEVER emit illegal H.264 Level 3.1");
+    assert.notEqual(sd1080.avcCodec, "avc1.42E01F");
+
     // 1920x1080 HD: ultrafast, -threads 2 on 4-core, 5100k / 6800k / 3400k, Level 4.0
     const hd1080 = resolveH264EncodingSpec("hd", 1920, 1080, 20, { cpuCount: 4 });
     assert.equal(hd1080.preset, "ultrafast");
@@ -320,6 +331,12 @@ try {
     assert.equal(hd1080.bufsize, "3400k");
     assert.equal(hd1080.level, "4.0");
     assert.equal(hd1080.avcCodec, "avc1.640028");
+
+    const ultra1080 = resolveH264EncodingSpec("ultra", 1920, 1080, 20, { cpuCount: 4 });
+    assert.equal(ultra1080.preset, "ultrafast");
+    assert.equal(ultra1080.threads, 2);
+    assert.equal(ultra1080.level, "4.0");
+    assert.equal(ultra1080.avcCodec, "avc1.640028");
 
     // 1920x1200 HD: ultrafast, strictly Level 5.0 (avc1.640032), bounded -threads
     const hd1200 = resolveH264EncodingSpec("hd", 1920, 1200, 20, { cpuCount: 4 });
@@ -580,7 +597,7 @@ try {
   const xrandrEnvFile = join(tmpRoot, "xrandr-env.log");
   const xrandrLockDir = join(tmpRoot, "xrandr-concurrency.lock");
   const xrandrRaceFile = join(tmpRoot, "xrandr-race.txt");
-  writeFileSync(xrandrStateFile, "1280x800", "utf8");
+  writeFileSync(xrandrStateFile, "1920x1080", "utf8");
 
   const mockXrandr = join(binDir, "mock-xrandr.sh");
   writeFileSync(
@@ -736,7 +753,7 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
     const h = await fetch(`${base}/health`).then((r) => r.json());
     assert.equal(h.displayBackend, "xtigervnc");
     assert.equal(h.resolutionSwitchable, true);
-    assert.equal(h.resolution, "1280x800");
+    assert.equal(h.resolution, "1920x1080");
     assert.deepEqual(h.availableResolutions, [...PRESET_RESOLUTIONS]);
 
     // 3b. Strict 401 when unauthenticated
@@ -801,38 +818,38 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
       assert.equal(r.status, 400, `Expected 400 for ${JSON.stringify(badBody)}, got ${r.status}`);
     }
 
-    // 3d. Preset live switch via POST /viewer/resolution + verify strict ordering:
+    // 3d. Preset live switch (1920x1080 -> 1280x800) via POST /viewer/resolution + verify strict ordering:
     //     xrandr -> system.set_resolution -> setDesktopResolution (streamHub restart & resolution file) -> SSE
     daemonDelayMs = 80;
     const sw1 = await fetch(`${base}/viewer/resolution`, {
       method: "POST",
       headers: viewerHeaders,
-      body: JSON.stringify({ resolution: "1920x1080" }),
+      body: JSON.stringify({ resolution: "1280x800" }),
     });
     daemonDelayMs = 0;
     assert.equal(sw1.status, 200);
     const sw1Body = await sw1.json();
     assert.equal(sw1Body.ok, true);
     assert.equal(sw1Body.changed, true);
-    assert.equal(sw1Body.width, 1920);
-    assert.equal(sw1Body.height, 1080);
-    assert.equal(sw1Body.resolution, "1920x1080");
+    assert.equal(sw1Body.width, 1280);
+    assert.equal(sw1Body.height, 800);
+    assert.equal(sw1Body.resolution, "1280x800");
     assert.equal(sw1Body.displayBackend, "xtigervnc");
     assert.equal(sw1Body.resolutionSwitchable, true);
     assert.equal(sw1Body.daemonSynced, true);
-    assert.equal(readFileSync(join(runDir, "resolution"), "utf8").trim(), "1920x1080");
+    assert.equal(readFileSync(join(runDir, "resolution"), "utf8").trim(), "1280x800");
     const call1 = daemonResCalls.at(-1);
-    assert.equal(call1.width, 1920);
-    assert.equal(call1.height, 1080);
-    assert.equal(call1.xrandrModeOnEntry, "1920x1080", "xrandr must finish BEFORE system.set_resolution");
+    assert.equal(call1.width, 1280);
+    assert.equal(call1.height, 800);
+    assert.equal(call1.xrandrModeOnEntry, "1280x800", "xrandr must finish BEFORE system.set_resolution");
     assert.equal(
       call1.resFileOnEntry,
-      "1280x800",
+      "1920x1080",
       "system.set_resolution must run BEFORE setDesktopResolution/streamHub restart updates resolution file",
     );
     await new Promise((r) => setTimeout(r, 40));
-    const sse1080 = sseEvents.find((e) => e.event === "resolution" && e.data.resolution === "1920x1080");
-    assert.ok(sse1080 && sse1080.receivedAt >= call1.repliedAt, "SSE resolution broadcast must happen AFTER system.set_resolution completes");
+    const sse1280 = sseEvents.find((e) => e.event === "resolution" && e.data.resolution === "1280x800");
+    assert.ok(sse1280 && sse1280.receivedAt >= call1.repliedAt, "SSE resolution broadcast must happen AFTER system.set_resolution completes");
 
     // 3d-ii. Verify tightened 1800ms daemon timeout does not hang switch when automation daemon stalls
     daemonStallNext = true;
@@ -901,7 +918,7 @@ echo "Modeline \\"\${w}x\${h}_60.00\\" 85.25 \${w} 1440 1576 1784 \${h} 771 781 
     // Verify SSE broadcast delivered `resolution` events
     await new Promise((r) => setTimeout(r, 80));
     const resEvents = sseEvents.filter((e) => e.event === "resolution");
-    assert.ok(resEvents.some((e) => e.data.resolution === "1920x1080"), JSON.stringify(resEvents));
+    assert.ok(resEvents.some((e) => e.data.resolution === "1280x800"), JSON.stringify(resEvents));
     assert.ok(resEvents.some((e) => e.data.resolution === "1920x1200"), JSON.stringify(resEvents));
 
     // Verify env-policy stripped all secrets from xrandr subprocess

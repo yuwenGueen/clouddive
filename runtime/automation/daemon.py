@@ -109,8 +109,8 @@ class AutomationDaemon:
                     "uptimeMs": round((time.monotonic() - self.started_at) * 1000),
                     "chromeConnected": self.browser.connected,
                     "display": self.desktop.display,
-                    "width": getattr(self.desktop, "width", 1280),
-                    "height": getattr(self.desktop, "height", 800),
+                    "width": getattr(self.desktop, "width", 1920),
+                    "height": getattr(self.desktop, "height", 1080),
                 }
             elif method == "system.set_resolution":
                 w = int(params.get("width") or 0)
@@ -267,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--cdp-url", default=os.environ.get("CLOUDDIVE_CDP_URL", "http://127.0.0.1:9222"))
     parser.add_argument("--display", default=os.environ.get("DISPLAY", ":99"))
-    parser.add_argument("--width", type=int, default=1280)
-    parser.add_argument("--height", type=int, default=800)
+    parser.add_argument("--width", type=int, default=1920)
+    parser.add_argument("--height", type=int, default=1080)
     args = parser.parse_args(argv)
 
     run_dir = Path(args.socket).parent

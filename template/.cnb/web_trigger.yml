@@ -40,15 +40,15 @@ branch:
                 description: 初始桌面分辨率（Xtigervnc 后端支持页面内无重启热切）
                 required: false
                 type: select
-                default: "1280x800"
+                default: "1920x1080"
                 options:
-                  - name: 1280x800（默认）
+                  - name: 1280x800
                     value: "1280x800"
                   - name: 1440x900
                     value: "1440x900"
                   - name: 1600x900
                     value: "1600x900"
-                  - name: 1920x1080
+                  - name: 1920x1080（默认）
                     value: "1920x1080"
                   - name: 1920x1200
                     value: "1920x1200"
@@ -332,15 +332,15 @@ branch:
                 description: 初始桌面分辨率（Xtigervnc 后端支持页面内无重启热切）
                 required: false
                 type: select
-                default: "1280x800"
+                default: "1920x1080"
                 options:
-                  - name: 1280x800（默认）
+                  - name: 1280x800
                     value: "1280x800"
                   - name: 1440x900
                     value: "1440x900"
                   - name: 1600x900
                     value: "1600x900"
-                  - name: 1920x1080
+                  - name: 1920x1080（默认）
                     value: "1920x1080"
                   - name: 1920x1200
                     value: "1920x1200"

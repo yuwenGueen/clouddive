@@ -16,7 +16,7 @@
 #       "event": "api_trigger_clouddive_preview",
 #       "env": {
 #         "CLOUDDIVE_RUNNER_CPUS": "4",
-#         "CLOUDDIVE_RESOLUTION": "1280x800",
+#         "CLOUDDIVE_RESOLUTION": "1920x1080",
 #         "CLOUDDIVE_EPHEMERAL": "0",
 #         "CLOUDDIVE_KEEP_ALIVE": "30m",
 #         "CLOUDDIVE_IMAGE": "docker.cnb.cool/yuwen-gueen/clouddive:latest"
@@ -29,7 +29,7 @@ triggers:
     description: 启动私有 CloudDive 云桌面（浏览器直开预览 8686，自动复用私有 Secret 与加密存档）
     env:
       CLOUDDIVE_RUNNER_CPUS: "4"
-      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
       CLOUDDIVE_EPHEMERAL: "0"
       CLOUDDIVE_KEEP_ALIVE: "30m"
       CLOUDDIVE_CHAT_PROVIDER: "auto"
@@ -54,7 +54,7 @@ triggers:
     description: 启动私有 CloudDive 云桌面（完整模式 18866，含 CLI/MCP + WebIDE，自动复用私有 Secret 与加密存档）
     env:
       CLOUDDIVE_RUNNER_CPUS: "4"
-      CLOUDDIVE_RESOLUTION: "1280x800"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
       CLOUDDIVE_EPHEMERAL: "0"
       CLOUDDIVE_KEEP_ALIVE: "30m"
       CLOUDDIVE_CHAT_PROVIDER: "auto"

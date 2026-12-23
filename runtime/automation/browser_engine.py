@@ -227,8 +227,11 @@ SNAPSHOT_COLLECTOR_JS = r"""
 """
 
 
-DESKTOP_WIDTH = 1280
-DESKTOP_HEIGHT = 800
+DESKTOP_WIDTH = 1920
+DESKTOP_HEIGHT = 1080
+# Reference baseline for proportional overlay highlight-box thresholds (1000/1280 width, 600/800 height).
+_OVERLAY_BOX_REF_WIDTH = 1280
+_OVERLAY_BOX_REF_HEIGHT = 800
 DEFAULT_CDP_CONNECT_TIMEOUT_MS = 8_000
 CDP_TARGET_PROBE_TIMEOUT_S = 1.2
 OVERLAY_PROBE_TIMEOUT_S = 0.6
@@ -617,8 +620,8 @@ def _map_viewport_rect_to_desktop(
     }
     bw = cx2 - cx1
     bh = cy2 - cy1
-    max_bw = int(round(dw * 1000 / DESKTOP_WIDTH))
-    max_bh = int(round(dh * 600 / DESKTOP_HEIGHT))
+    max_bw = int(round(dw * 1000 / _OVERLAY_BOX_REF_WIDTH))
+    max_bh = int(round(dh * 600 / _OVERLAY_BOX_REF_HEIGHT))
     if 4 <= bw <= max_bw and 4 <= bh <= max_bh:
         hint["box"] = {"x": cx1, "y": cy1, "width": bw, "height": bh}
     return hint

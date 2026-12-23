@@ -11,8 +11,8 @@ import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_WIDTH = 1280;
-export const DEFAULT_HEIGHT = 800;
+export const DEFAULT_WIDTH = 1920;
+export const DEFAULT_HEIGHT = 1080;
 export const DEFAULT_RESOLUTION = `${DEFAULT_WIDTH}x${DEFAULT_HEIGHT}`;
 
 export const MIN_WIDTH = 640;
@@ -21,6 +21,8 @@ export const MIN_HEIGHT = 480;
 export const MAX_HEIGHT = 2160;
 
 export const AUTO_HIGH_CPU_THRESHOLD = 4;
+export const AUTO_LOW_WIDTH = 1280;
+export const AUTO_LOW_HEIGHT = 800;
 export const AUTO_HIGH_WIDTH = 1920;
 export const AUTO_HIGH_HEIGHT = 1200;
 
@@ -76,10 +78,10 @@ export function isValidResolution(width, height) {
 
 /**
  * Resolve a CLOUDDIVE_RESOLUTION spec into concrete even dimensions.
- * - empty / "default" -> 1280x800 (preserves legacy compatibility & 2-core defaults)
+ * - empty / "default" -> 1920x1080 (global default desktop resolution)
  * - "auto"            -> <=2 (or <4) CPUs: 1280x800; >=4 CPUs: 1920x1200
  * - "WxH" (case-ins.) -> validated even integers within 640..3840 x 480..2160
- * - invalid           -> throws when strict=true; otherwise falls back to 1280x800 with warning
+ * - invalid           -> throws when strict=true; otherwise falls back to 1920x1080 with warning
  */
 export function parseResolutionSpec(raw, { cpuCount = null, strict = false } = {}) {
   const trimmed = String(raw ?? "").trim();
@@ -99,8 +101,8 @@ export function parseResolutionSpec(raw, { cpuCount = null, strict = false } = {
   if (lower === "auto") {
     const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
     const effectiveCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectCpuCount();
-    const width = effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_WIDTH : DEFAULT_WIDTH;
-    const height = effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_HEIGHT : DEFAULT_HEIGHT;
+    const width = effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_WIDTH : AUTO_LOW_WIDTH;
+    const height = effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_HEIGHT : AUTO_LOW_HEIGHT;
     return {
       width,
       height,

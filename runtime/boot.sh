@@ -219,8 +219,8 @@ elif [ "$RESTORE_RC" -eq 0 ] && [ ! -f "$STATE_DIR/restore-failed" ]; then
 fi
 
 # Resolve desktop resolution once (single source of truth shared by gateway, Xvfb, Chrome, and automation daemon).
-DESK_W=1280
-DESK_H=800
+DESK_W=1920
+DESK_H=1080
 RAW_RESOLUTION="${CLOUDDIVE_RESOLUTION:-}"
 if [ -z "$RAW_RESOLUTION" ] && [ -f "$RUN_DIR/resolution" ]; then
   RAW_RESOLUTION="$(tr -d '[:space:]' < "$RUN_DIR/resolution" 2>/dev/null || true)"

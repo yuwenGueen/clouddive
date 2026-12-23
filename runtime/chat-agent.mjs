@@ -141,8 +141,8 @@ export function buildChatCompletionsUrl(baseUrl) {
 }
 
 export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
-  const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1280;
-  const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 800;
+  const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1920;
+  const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 1080;
   return (
     `你是 CloudDive 云端桌面内置 AI 助手，正在直接协助用户查看并操控一台 ${w}×${h} 的持久化 Linux 云电脑。` +
     buildLocalTaskContext(now) +

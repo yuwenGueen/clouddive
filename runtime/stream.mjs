@@ -46,7 +46,9 @@ export const H264_LEVELS = Object.freeze([
   Object.freeze({ level: "5.2", idc: "34", maxFs: 36864, maxMbps: 2073600, maxBrBase: 240000, maxBrHigh: 300000 }),
 ]);
 
-const BASE_PIXELS = DEFAULT_WIDTH * DEFAULT_HEIGHT;
+export const LEGACY_BASE_WIDTH = 1280;
+export const LEGACY_BASE_HEIGHT = 800;
+const BASE_PIXELS = LEGACY_BASE_WIDTH * LEGACY_BASE_HEIGHT;
 export const QUALITY_ORDER = Object.freeze(["sd", "hd", "ultra"]);
 export const QUALITY_PROFILES = Object.freeze({
   sd: Object.freeze({
@@ -127,7 +129,7 @@ export function resolveH264Level({
   const isHigh = String(profile || "high").toLowerCase() === "high";
   const minNum = Number(minLevel) || 3.1;
 
-  if (!isHigh && w <= DEFAULT_WIDTH && h <= DEFAULT_HEIGHT && rate <= H264_DEFAULT_FPS && maxrateKbps <= 14000 && minNum <= 3.1) {
+  if (!isHigh && w <= LEGACY_BASE_WIDTH && h <= LEGACY_BASE_HEIGHT && rate <= H264_DEFAULT_FPS && maxrateKbps <= 14000 && minNum <= 3.1) {
     return H264_LEVELS[1]; // 3.1 (1F) — exact legacy SD codec string on <=1280x800
   }
 

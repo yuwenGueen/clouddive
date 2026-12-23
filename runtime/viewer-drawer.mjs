@@ -322,7 +322,7 @@ export function createToolDrawerController({
   let clipImageThumbUrl = null;
 
   function syncResolutionUi() {
-    const desk = getDesktopSize?.() || { width: 1280, height: 800 };
+    const desk = getDesktopSize?.() || { width: 1920, height: 1080 };
     const curSpec = `${desk.width}x${desk.height}`;
     const disabled = !resolutionSwitchable || resolutionSwitching || getLifecyclePhase?.() !== "running";
     if (drawerResPresets) {
@@ -513,7 +513,7 @@ export function createToolDrawerController({
       drawerStateGrid.appendChild(v);
     };
 
-    const desk = getDesktopSize?.() || { width: 1280, height: 800 };
+    const desk = getDesktopSize?.() || { width: 1920, height: 1080 };
     addRow("镜像版本", s.version ? `v${s.version}` : "legacy");
     addRow("镜像 SHA", formatShortSha(s.imageSha));
     addRow("构建时间", s.builtAt || "开发构建");

@@ -101,16 +101,16 @@ test("projectFloatingPanelAnchor preserves corner/edge anchor across resize and 
 });
 
 test("computeTopCalloutTop ignores HUD once dragged down away from the top banner band", () => {
-  const layout = computeViewportLayout({ vw: 1280, vh: 800 });
+  const layout = computeViewportLayout({ vw: 1920, vh: 1080 });
   const topOverlap = computeTopCalloutTop({
     layout,
-    hudRect: { left: 260, right: 1020, top: 8, bottom: 54, width: 760, height: 46 },
+    hudRect: { left: 580, right: 1340, top: 8, bottom: 54, width: 760, height: 46 },
   });
   assert.ok(topOverlap >= 64, `top-anchored HUD should push callout down, got ${topOverlap}`);
 
   const draggedToBottom = computeTopCalloutTop({
     layout,
-    hudRect: { left: 260, right: 1020, top: 730, bottom: 776, width: 760, height: 46 },
+    hudRect: { left: 580, right: 1340, top: 1010, bottom: 1056, width: 760, height: 46 },
   });
   assert.equal(draggedToBottom, 14, "bottom-dragged HUD must not push top callout down");
 });
