@@ -1496,6 +1496,23 @@
         </label>
       </div>
       <div class="drawer-card">
+        <div class="drawer-card-title"><span>实时剪贴板同步（跨系统）</span></div>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>云端复制自动同步到本机</strong><br>
+            <span id="drawerClipAutoSyncStatus" class="drawer-hint">云端复制内容实时同步到本机剪贴板（支持 Windows / macOS）。</span>
+          </span>
+          <input id="drawerClipAutoSyncToggle" type="checkbox" checked>
+        </label>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>切回窗口同步本机剪贴板到云端</strong><br>
+            <span id="drawerClipAutoPushStatus" class="drawer-hint">用于云端右键粘贴；默认关闭免弹权限框，直接按粘贴快捷键已支持文字和截图。</span>
+          </span>
+          <input id="drawerClipAutoPushToggle" type="checkbox">
+        </label>
+      </div>
+      <div class="drawer-card">
         <div class="drawer-card-title">
           <span>防误关与远程快捷键</span>
           <button id="drawerOpenKeysBtn" type="button" class="drawer-btn mini">打开快捷键面板</button>
@@ -1619,6 +1636,7 @@ import {
   createDesktopImeBridge,
   createStickyModifiers,
   createStillLockState,
+  detectClientPlatform,
   mapClientToDesktop,
   mapTouchDragToDesktopScroll,
   mapWheelToDesktopScroll,
@@ -3171,6 +3189,12 @@ function connectEvents() {
       }
     } catch {}
   });
+  es.addEventListener("clipboard", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      void toolDrawerCtrl?.handleCloudClipboardEvent?.(d);
+    } catch {}
+  });
   es.addEventListener("resolution", (e) => {
     try {
       const d = JSON.parse(e.data);
@@ -3773,8 +3797,37 @@ function canForwardDesktopInput(target) {
 function onDesktopPaste(evt) {
   clearTimeout(pasteFallback);
   if (evt.defaultPrevented || !canForwardDesktopInput(evt.target) || desktopIme.isComposing()) return;
+  const cd = evt.clipboardData;
+  if (cd && typeof handleDesktopImagePaste === "function") {
+    let imageBlob = null;
+    if (cd.items && cd.items.length > 0) {
+      for (const item of Array.from(cd.items)) {
+        if (item && item.kind === "file" && /^image\/(png|jpeg|webp|gif)$/i.test(String(item.type || ""))) {
+          imageBlob = item.getAsFile?.() || null;
+          if (imageBlob) break;
+        }
+      }
+    }
+    if (!imageBlob && cd.files && cd.files.length > 0) {
+      for (const f of Array.from(cd.files)) {
+        if (f && /^image\/(png|jpeg|webp|gif)$/i.test(String(f.type || ""))) {
+          imageBlob = f;
+          break;
+        }
+      }
+    }
+    if (imageBlob) {
+      evt.preventDefault();
+      void handleDesktopImagePaste(imageBlob);
+      return;
+    }
+  }
   evt.preventDefault();
-  submitDesktopInput(resolveDesktopPaste(evt.clipboardData?.getData("text/plain")));
+  const rawText = cd?.getData("text/plain");
+  submitDesktopInput(resolveDesktopPaste(rawText));
+  if (rawText && typeof toolDrawerCtrl?.mirrorLocalTextToCloud === "function") {
+    void toolDrawerCtrl.mirrorLocalTextToCloud(rawText);
+  }
 }
 
 mobileInput.addEventListener("paste", onDesktopPaste);
@@ -3824,7 +3877,13 @@ window.addEventListener("keydown", (evt) => {
     if (stickyResult?.action === "hotkey") {
       evt.preventDefault();
       submitDesktopInput({ action: "hotkey", keys: stickyResult.keys });
-      if (stickyResult.copySyncHint) toolDrawerCtrl?.showCopySyncHint();
+      if (stickyResult.copySyncHint || stickyResult.keys === "ctrl+x") {
+        if (typeof toolDrawerCtrl?.syncCloudClipboardAfterCopy === "function") {
+          toolDrawerCtrl.syncCloudClipboardAfterCopy();
+        } else if (stickyResult.copySyncHint) {
+          toolDrawerCtrl?.showCopySyncHint();
+        }
+      }
       return;
     }
   }
@@ -3833,6 +3892,7 @@ window.addEventListener("keydown", (evt) => {
     const shortcut = resolveDesktopShortcut(evt, {
       hasLocalSelection: Boolean(window.getSelection?.()?.toString()),
       passthroughLocked: typeof isKeyboardLockActive === "function" && isKeyboardLockActive(),
+      platform: typeof getClientPlatform === "function" ? getClientPlatform() : "auto",
     });
     if (shortcut?.action === "paste") {
       // Let the browser generate a trusted paste event first. Some embedded
@@ -3846,7 +3906,13 @@ window.addEventListener("keydown", (evt) => {
     if (shortcut) {
       evt.preventDefault();
       submitDesktopInput({ action: "hotkey", keys: shortcut.keys });
-      if (shortcut.copySyncHint) toolDrawerCtrl?.showCopySyncHint();
+      if (shortcut.copySyncHint || shortcut.keys === "ctrl+x") {
+        if (typeof toolDrawerCtrl?.syncCloudClipboardAfterCopy === "function") {
+          toolDrawerCtrl.syncCloudClipboardAfterCopy();
+        } else if (shortcut.copySyncHint) {
+          toolDrawerCtrl?.showCopySyncHint();
+        }
+      }
       return;
     }
   }
@@ -3924,6 +3990,59 @@ imeCloseBtn.addEventListener("click", () => {
 });
 
 // JumpServer-style Anti-Accidental-Close Guard, Fullscreen Keyboard Lock & Sticky/Combo Shortcut Pad
+const CLIENT_PLATFORM = detectClientPlatform();
+function getClientPlatform() {
+  return CLIENT_PLATFORM;
+}
+
+async function normalizeClipboardImageToPng(blob) {
+  if (!blob) return null;
+  if (String(blob.type || "").toLowerCase() === "image/png") return blob;
+  try {
+    if (typeof createImageBitmap === "function" && typeof document !== "undefined") {
+      const bmp = await createImageBitmap(blob);
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(bmp, 0, 0);
+          const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+          if (pngBlob && pngBlob.size > 0) return pngBlob;
+        }
+      } finally {
+        bmp.close?.();
+      }
+    }
+  } catch {}
+  return blob;
+}
+
+async function handleDesktopImagePaste(rawBlob) {
+  if (!rawBlob || lifecyclePhase !== "running") return;
+  showToast("正在粘贴本机截图到云端…", 1800);
+  try {
+    if (!control && directTakeover) {
+      await setBrowserControl(true);
+    }
+    const uploadBlob = await normalizeClipboardImageToPng(rawBlob);
+    const res = await fetch(withTicket("./clipboard/image?paste=1"), {
+      method: "POST",
+      headers: { "content-type": uploadBlob?.type || "image/png" },
+      body: uploadBlob,
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok || data?.ok === false) {
+      showToast(`粘贴图片失败：${data?.error || `HTTP ${res.status}`}`, 2400);
+      return;
+    }
+    showToast(`已粘贴图片到云端（${Math.max(1, Math.round((data.bytes || 0) / 1024))} KB）`, 1800);
+  } catch (err) {
+    showToast(`粘贴图片失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+  }
+}
+
 const UNLOAD_GUARD_STORAGE_KEY = "clouddive_viewer_unload_guard";
 const KBD_LOCK_STORAGE_KEY = "clouddive_viewer_kbd_lock";
 const stickyModifiers = createStickyModifiers();
@@ -4093,6 +4212,11 @@ window.addEventListener("blur", () => {
 });
 window.addEventListener("focus", () => {
   syncKeyboardLock();
+  void toolDrawerCtrl?.flushPendingCloudClipboard?.().then((flushed) => {
+    if (!flushed) {
+      void toolDrawerCtrl?.syncLocalClipboardToCloudOnFocus?.();
+    }
+  });
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {

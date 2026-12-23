@@ -9,6 +9,9 @@
 import {
   DOCK_MIN_VIEWPORT_WIDTH,
   clampDockWidth,
+  detectClientPlatform,
+  formatPlatformShortcut,
+  normalizeClipboardTextForCloud,
   normalizeDockMode,
   resolveEffectiveDockMode,
 } from "./viewer-math.mjs";
@@ -17,6 +20,8 @@ export { DOCK_MIN_VIEWPORT_WIDTH, clampDockWidth, normalizeDockMode, resolveEffe
 
 export const DOCK_MODE_STORAGE_KEY = "clouddive_viewer_dock_mode";
 export const DOCK_WIDTH_STORAGE_KEY = "clouddive_viewer_dock_width";
+export const CLIP_AUTO_SYNC_STORAGE_KEY = "clouddive_viewer_clip_autosync";
+export const CLIP_AUTO_PUSH_STORAGE_KEY = "clouddive_viewer_clip_autopush";
 
 function resolveStorage(explicit) {
   if (explicit !== undefined) return explicit;
@@ -232,6 +237,10 @@ export function createToolDrawerController({
   const drawerKeyboardLockToggle = document.getElementById("drawerKeyboardLockToggle");
   const drawerKeyboardLockStatus = document.getElementById("drawerKeyboardLockStatus");
   const drawerOpenKeysBtn = document.getElementById("drawerOpenKeysBtn");
+  const drawerClipAutoSyncToggle = document.getElementById("drawerClipAutoSyncToggle");
+  const drawerClipAutoSyncStatus = document.getElementById("drawerClipAutoSyncStatus");
+  const drawerClipAutoPushToggle = document.getElementById("drawerClipAutoPushToggle");
+  const drawerClipAutoPushStatus = document.getElementById("drawerClipAutoPushStatus");
   const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
   const drawerStateGrid = document.getElementById("drawerStateGrid");
 
@@ -264,6 +273,22 @@ export function createToolDrawerController({
   let previewCurrentText = "";
   let previewImgZoomed = false;
   let clipHintTimer = null;
+  let copySyncTimer = null;
+  const clientPlatform = detectClientPlatform();
+  const loadClipBoolPref = (key, fallback) => {
+    try {
+      const raw = resolveStorage(storage)?.getItem?.(key);
+      if (raw === "0" || raw === "false") return false;
+      if (raw === "1" || raw === "true") return true;
+    } catch {}
+    return fallback;
+  };
+  let autoSyncCloudToLocal = loadClipBoolPref(CLIP_AUTO_SYNC_STORAGE_KEY, true);
+  let autoPushLocalToCloud = loadClipBoolPref(CLIP_AUTO_PUSH_STORAGE_KEY, false);
+  let lastSyncedCloudHash = "";
+  let lastSyncedCloudText = "";
+  let lastPushedLocalText = "";
+  let pendingCloudClip = null;
 
   function syncResolutionUi() {
     const desk = getDesktopSize?.() || { width: 1280, height: 800 };
@@ -378,12 +403,16 @@ export function createToolDrawerController({
       keyboardLockSupported: false,
       keyboardLockActive: false,
     };
+    const modCopy = formatPlatformShortcut(clientPlatform, "C");
+    const modPaste = formatPlatformShortcut(clientPlatform, "V");
+    const modClose = formatPlatformShortcut(clientPlatform, "W");
+    const modReload = formatPlatformShortcut(clientPlatform, "R");
     if (drawerUnloadGuardToggle) {
       drawerUnloadGuardToggle.checked = Boolean(sc.unloadGuard);
     }
     if (drawerUnloadGuardStatus) {
       drawerUnloadGuardStatus.textContent = sc.unloadGuard
-        ? "已开启：接管云桌面或 AI/语音活跃时，误按 Cmd/Ctrl+W、Cmd/Ctrl+R 或关闭标签将弹确认框。"
+        ? `已开启：接管云桌面或 AI/语音活跃时，误按 ${modClose}、${modReload} 或关闭标签将弹确认框。`
         : "已关闭：关闭或刷新本页不再弹出二次确认。";
     }
     if (drawerKeyboardLockToggle) {
@@ -396,13 +425,34 @@ export function createToolDrawerController({
           "当前浏览器不支持全屏直通（仅 Chrome/Edge 支持）；请用顶部「快捷键」面板一键发送，或点「按住组合」再敲键盘。";
       } else if (sc.keyboardLockActive) {
         drawerKeyboardLockStatus.textContent =
-          "当前已激活直通：Ctrl/Cmd+W/T/N/R/Tab 与 Esc 正直达云端桌面（长按 Esc 可退出全屏）。";
+          `当前已激活直通：${modClose}/T/N/R/Tab 与 Esc 正直达云端桌面（长按 Esc 可退出全屏）。`;
       } else if (sc.keyboardLockEnabled) {
         drawerKeyboardLockStatus.textContent =
           "已就绪：进入全屏并接管云桌面时自动启用直通，退出全屏或切去聊天框自动释放。";
       } else {
         drawerKeyboardLockStatus.textContent =
-          "已关闭：全屏时保持浏览器默认快捷键，仍可通过「Keys」面板发送组合键。";
+          "已关闭：全屏时保持浏览器默认快捷键，仍可通过「快捷键」面板发送组合键。";
+      }
+    }
+    if (drawerClipAutoSyncToggle) {
+      drawerClipAutoSyncToggle.checked = autoSyncCloudToLocal;
+    }
+    if (drawerClipAutoSyncStatus) {
+      drawerClipAutoSyncStatus.textContent = autoSyncCloudToLocal
+        ? `已开启：云端 ${modCopy}、右键复制或网页复制都会实时同步到本机（Chrome/Edge 免弹窗直写；Safari 拦截时自动弹一键同步条）。`
+        : "已关闭：需手动在「剪贴板」面板拉取云端复制内容。";
+    }
+    if (drawerClipAutoPushToggle) {
+      drawerClipAutoPushToggle.checked = autoPushLocalToCloud;
+      drawerClipAutoPushToggle.disabled = typeof navigator === "undefined" || !navigator.clipboard?.readText;
+    }
+    if (drawerClipAutoPushStatus) {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+        drawerClipAutoPushStatus.textContent = `当前浏览器不支持后台读取本机剪贴板；直接按 ${modPaste} 仍可零弹窗粘贴文字与截图。`;
+      } else if (autoPushLocalToCloud) {
+        drawerClipAutoPushStatus.textContent = `已开启：切回云桌面窗口时自动同步本机剪贴板，支持直接右键粘贴（同时支持 ${modPaste} 粘贴文字和截图）。`;
+      } else {
+        drawerClipAutoPushStatus.textContent = `默认关闭免弹权限框；直接按 ${modPaste} 已支持零弹窗粘贴本机文字与截图，需要右键粘贴时可开启。`;
       }
     }
     syncResolutionUi();
@@ -1031,13 +1081,18 @@ export function createToolDrawerController({
   // -------------------------------------------------------------------------
   // Clipboard Tab (Cloud <-> Local Bidirectional Sync)
   // -------------------------------------------------------------------------
-  async function tryCopyTextToLocalClipboard(text) {
-    if (navigator.clipboard?.writeText) {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {}
+  async function tryWriteLocalClipboardSilent(text) {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
     }
+  }
+
+  async function tryCopyTextToLocalClipboard(text) {
+    if (await tryWriteLocalClipboardSilent(text)) return true;
     if (drawerClipText) {
       try {
         drawerClipText.focus();
@@ -1046,6 +1101,126 @@ export function createToolDrawerController({
       } catch {}
     }
     return false;
+  }
+
+  function showCopySyncHint(labelText) {
+    if (!clipSyncHint || getLifecyclePhase?.() !== "running") return;
+    const msgSpan = clipSyncHint.querySelector("span");
+    if (msgSpan && labelText) {
+      msgSpan.textContent = labelText;
+    }
+    clearTimeout(clipHintTimer);
+    clipSyncHint.style.display = "flex";
+    clipHintTimer = setTimeout(() => {
+      hideCopySyncHint();
+    }, 6500);
+  }
+
+  async function handleCloudClipboardEvent(payload, { silentOnUnchanged = true } = {}) {
+    if (!payload || typeof payload !== "object") return false;
+    const text = String(payload.text || "");
+    if (!text) return false;
+    const bytes = Number(payload.bytes) || new TextEncoder().encode(text).length;
+    const hash = String(payload.hash || `${bytes}:${text.slice(0, 64)}`);
+    if (silentOnUnchanged && hash === lastSyncedCloudHash && text === lastSyncedCloudText) {
+      return true;
+    }
+    if (drawerClipText) drawerClipText.value = text;
+    const truncHint = payload.truncated ? "（已截断至 256 KiB）" : "";
+
+    if (!autoSyncCloudToLocal) {
+      if (drawerClipStatus) drawerClipStatus.textContent = `云端剪贴板已更新（${formatBytesHuman(bytes)}）${truncHint}`;
+      return false;
+    }
+
+    const canTryNow = typeof document === "undefined" || !document.hasFocus || document.hasFocus();
+    if (canTryNow && (await tryWriteLocalClipboardSilent(text))) {
+      lastSyncedCloudHash = hash;
+      lastSyncedCloudText = text;
+      pendingCloudClip = null;
+      hideCopySyncHint();
+      if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步到本机（${formatBytesHuman(bytes)}）${truncHint}`;
+      showToast(`已自动同步到本机剪贴板（${formatBytesHuman(bytes)}）`, 1500);
+      return true;
+    }
+
+    pendingCloudClip = { text, bytes, hash, truncated: Boolean(payload.truncated) };
+    if (drawerClipStatus) {
+      drawerClipStatus.textContent = `云端有新复制（${formatBytesHuman(bytes)}）${truncHint}，点击「拉取到本机」即可写入`;
+    }
+    showCopySyncHint(`云端新复制（${formatBytesHuman(bytes)}）`);
+    return false;
+  }
+
+  function syncCloudClipboardAfterCopy() {
+    if (getLifecyclePhase?.() !== "running") return;
+    if (!autoSyncCloudToLocal) {
+      showCopySyncHint("已向云端发送复制");
+      return;
+    }
+    clearTimeout(copySyncTimer);
+    copySyncTimer = setTimeout(async () => {
+      copySyncTimer = null;
+      if (getLifecyclePhase?.() !== "running") return;
+      try {
+        const res = await fetch(withTicket("./clipboard"), { cache: "no-store" });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok || !data.text) return;
+        await handleCloudClipboardEvent(data, { silentOnUnchanged: true });
+      } catch {}
+    }, 150);
+  }
+
+  async function flushPendingCloudClipboard() {
+    if (!pendingCloudClip || !autoSyncCloudToLocal || getLifecyclePhase?.() !== "running") return false;
+    const item = pendingCloudClip;
+    if (await tryWriteLocalClipboardSilent(item.text)) {
+      lastSyncedCloudHash = item.hash;
+      lastSyncedCloudText = item.text;
+      pendingCloudClip = null;
+      hideCopySyncHint();
+      if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步到本机（${formatBytesHuman(item.bytes)}）`;
+      showToast(`已自动同步到本机剪贴板（${formatBytesHuman(item.bytes)}）`, 1400);
+      return true;
+    }
+    return false;
+  }
+
+  async function mirrorLocalTextToCloud(rawText) {
+    const normalized = normalizeClipboardTextForCloud(rawText);
+    if (!normalized || getLifecyclePhase?.() !== "running") return false;
+    lastPushedLocalText = normalized;
+    lastSyncedCloudText = normalized;
+    try {
+      const res = await fetch(withTicket("./clipboard"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: normalized, paste: false, normalizeLineEndings: true }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        if (data.hash) lastSyncedCloudHash = String(data.hash);
+        if (drawerClipText) drawerClipText.value = normalized;
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  async function syncLocalClipboardToCloudOnFocus() {
+    if (!autoPushLocalToCloud || getLifecyclePhase?.() !== "running") return false;
+    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) return false;
+    if (typeof document !== "undefined" && document.hasFocus && !document.hasFocus()) return false;
+    try {
+      const localText = await navigator.clipboard.readText();
+      const normalized = normalizeClipboardTextForCloud(localText);
+      if (!normalized || normalized === lastPushedLocalText || normalized === lastSyncedCloudText) {
+        return false;
+      }
+      return await mirrorLocalTextToCloud(normalized);
+    } catch {
+      return false;
+    }
   }
 
   async function pullCloudClipboard({ autoCopy = true, notifyToast = true } = {}) {
@@ -1103,7 +1278,7 @@ export function createToolDrawerController({
       const res = await fetch(withTicket("./clipboard"), {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text, paste: Boolean(paste) }),
+        body: JSON.stringify({ text, paste: Boolean(paste), normalizeLineEndings: true }),
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
@@ -1112,6 +1287,10 @@ export function createToolDrawerController({
         showToast(`写入云端剪贴板失败：${errMsg}`, 2200);
         return { ok: false, error: errMsg };
       }
+      const norm = normalizeClipboardTextForCloud(text);
+      lastPushedLocalText = norm;
+      lastSyncedCloudText = norm;
+      if (data.hash) lastSyncedCloudHash = String(data.hash);
       const sizeStr = formatBytesHuman(data.bytes || 0);
       if (paste && data.pasted) {
         if (drawerClipStatus) drawerClipStatus.textContent = `已写入云端（${sizeStr}）并发送 ${data.pasteChord || "Ctrl+V"}`;
@@ -1136,15 +1315,6 @@ export function createToolDrawerController({
     clearTimeout(clipHintTimer);
     clipHintTimer = null;
     if (clipSyncHint) clipSyncHint.style.display = "none";
-  }
-
-  function showCopySyncHint() {
-    if (!clipSyncHint || getLifecyclePhase?.() !== "running") return;
-    clearTimeout(clipHintTimer);
-    clipSyncHint.style.display = "flex";
-    clipHintTimer = setTimeout(() => {
-      hideCopySyncHint();
-    }, 6500);
   }
 
   // -------------------------------------------------------------------------
@@ -1480,6 +1650,21 @@ export function createToolDrawerController({
 
   clipSyncPullBtn?.addEventListener("click", async () => {
     hideCopySyncHint();
+    if (pendingCloudClip?.text) {
+      const item = pendingCloudClip;
+      const ok = await tryCopyTextToLocalClipboard(item.text);
+      if (ok) {
+        lastSyncedCloudHash = item.hash;
+        lastSyncedCloudText = item.text;
+        pendingCloudClip = null;
+        if (drawerClipStatus) drawerClipStatus.textContent = `已同步到本机（${formatBytesHuman(item.bytes)}）`;
+        showToast(`已同步云端剪贴板到本机（${formatBytesHuman(item.bytes)}）`, 1800);
+        return;
+      }
+      setOpen(true);
+      setTab("clipboard");
+      return;
+    }
     const res = await pullCloudClipboard({ autoCopy: true, notifyToast: true });
     if (res.ok && res.text && !res.copied) {
       setOpen(true);
@@ -1623,6 +1808,38 @@ export function createToolDrawerController({
   drawerOpenKeysBtn?.addEventListener("click", () => {
     onOpenShortcutPad?.();
   });
+  drawerClipAutoSyncToggle?.addEventListener("change", () => {
+    autoSyncCloudToLocal = Boolean(drawerClipAutoSyncToggle.checked);
+    try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_SYNC_STORAGE_KEY, autoSyncCloudToLocal ? "1" : "0"); } catch {}
+    if (!autoSyncCloudToLocal) {
+      pendingCloudClip = null;
+      hideCopySyncHint();
+    }
+    syncSettingsUi();
+    showToast(autoSyncCloudToLocal ? "已开启云端复制实时同步到本机" : "已关闭云端复制自动同步", 1800);
+  });
+  drawerClipAutoPushToggle?.addEventListener("change", async () => {
+    const want = Boolean(drawerClipAutoPushToggle.checked);
+    if (want && navigator.clipboard?.readText) {
+      try {
+        const localText = await navigator.clipboard.readText();
+        autoPushLocalToCloud = true;
+        try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_PUSH_STORAGE_KEY, "1"); } catch {}
+        if (localText) void mirrorLocalTextToCloud(localText);
+        showToast("已开启切回窗口自动同步本机剪贴板到云端", 2000);
+      } catch {
+        autoPushLocalToCloud = false;
+        drawerClipAutoPushToggle.checked = false;
+        try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_PUSH_STORAGE_KEY, "0"); } catch {}
+        showToast("浏览器未授予剪贴板读取权限，可继续直接按粘贴快捷键使用", 2400);
+      }
+    } else {
+      autoPushLocalToCloud = false;
+      try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_PUSH_STORAGE_KEY, "0"); } catch {}
+      showToast("已关闭切回窗口自动同步本机剪贴板", 1600);
+    }
+    syncSettingsUi();
+  });
   drawerStateRefreshBtn?.addEventListener("click", () => void refreshState({ force: true }));
 
   syncSettingsUi();
@@ -1649,6 +1866,11 @@ export function createToolDrawerController({
     openWorkspacePath,
     closePreviewModal,
     pullCloudClipboard,
+    handleCloudClipboardEvent,
+    syncCloudClipboardAfterCopy,
+    flushPendingCloudClipboard,
+    mirrorLocalTextToCloud,
+    syncLocalClipboardToCloudOnFocus,
     showCopySyncHint,
     hideCopySyncHint,
     applyGatewayStateMeta,

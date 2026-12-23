@@ -159,10 +159,48 @@ export function resolveStickyKeyChord(evt, stickyState) {
   };
 }
 
-export function resolveDesktopShortcut(evt, { hasLocalSelection = false, passthroughLocked = false } = {}) {
+export function detectClientPlatform(nav = typeof navigator !== "undefined" ? navigator : null) {
+  const raw = String(nav?.userAgentData?.platform || nav?.platform || nav?.userAgent || "").toLowerCase();
+  if (/mac|iphone|ipad|ipod/.test(raw)) return "mac";
+  if (/win/.test(raw)) return "win";
+  return "linux";
+}
+
+export function formatPlatformShortcut(platform, key) {
+  const k = String(key || "");
+  return platform === "mac" ? `⌘+${k}` : `Ctrl+${k}`;
+}
+
+export function normalizeClipboardTextForCloud(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+export function resolveDesktopShortcut(
+  evt,
+  { hasLocalSelection = false, passthroughLocked = false, platform = "auto" } = {},
+) {
   if (evt.isComposing || evt.keyCode === 229 || (evt.ctrlKey && evt.metaKey)) return null;
 
-  // Fullscreen Keyboard Lock passthrough: forward browser-reserved Alt & Ctrl/Cmd chords to remote desktop.
+  // On Windows, Meta is the OS Win key (Win+L locks PC, Win+D shows desktop) — never hijack it as Ctrl.
+  if (platform === "win" && evt.metaKey) return null;
+
+  // macOS Option-based word editing -> Linux Ctrl-based word editing
+  if (platform === "mac" && evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+    if (!evt.shiftKey && (evt.key === "Backspace" || evt.code === "Backspace")) {
+      return { action: "hotkey", keys: "ctrl+BackSpace" };
+    }
+    if (!evt.shiftKey && (evt.key === "Delete" || evt.code === "Delete")) {
+      return { action: "hotkey", keys: "ctrl+Delete" };
+    }
+    if (evt.key === "ArrowLeft" || evt.code === "ArrowLeft") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Left" : "ctrl+Left" };
+    }
+    if (evt.key === "ArrowRight" || evt.code === "ArrowRight") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Right" : "ctrl+Right" };
+    }
+  }
+
+  // Fullscreen Keyboard Lock passthrough: forward browser-reserved Alt chords to remote desktop.
   if (passthroughLocked && evt.altKey && !evt.ctrlKey && !evt.metaKey) {
     if (evt.key === "Tab" || evt.code === "Tab") {
       return { action: "hotkey", keys: evt.shiftKey ? "alt+shift+Tab" : "alt+Tab" };
@@ -186,6 +224,47 @@ export function resolveDesktopShortcut(evt, { hasLocalSelection = false, passthr
   if (evt.ctrlKey && !evt.shiftKey && (evt.code === "Space" || evt.key === " ")) {
     return { action: "hotkey", keys: "ctrl+space" };
   }
+  // Windows/Linux classic terminal copy: Ctrl+Insert
+  if (evt.ctrlKey && !evt.metaKey && !evt.shiftKey && (evt.key === "Insert" || evt.code === "Insert")) {
+    return { action: "hotkey", keys: "ctrl+Insert", copySyncHint: true };
+  }
+  // macOS Cmd+Arrow line/document navigation -> Linux Home/End / Ctrl+Home/End
+  if (platform === "mac" && evt.metaKey && !evt.ctrlKey) {
+    if (evt.key === "ArrowLeft" || evt.code === "ArrowLeft") {
+      return { action: "hotkey", keys: evt.shiftKey ? "shift+Home" : "Home" };
+    }
+    if (evt.key === "ArrowRight" || evt.code === "ArrowRight") {
+      return { action: "hotkey", keys: evt.shiftKey ? "shift+End" : "End" };
+    }
+    if (evt.key === "ArrowUp" || evt.code === "ArrowUp") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Home" : "ctrl+Home" };
+    }
+    if (evt.key === "ArrowDown" || evt.code === "ArrowDown") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+End" : "ctrl+End" };
+    }
+  }
+  // Windows/Linux Ctrl+Backspace / Ctrl+Delete / Ctrl+Arrow / Ctrl+Home/End
+  if (evt.ctrlKey && !evt.metaKey) {
+    if (!evt.shiftKey && (evt.key === "Backspace" || evt.code === "Backspace")) {
+      return { action: "hotkey", keys: "ctrl+BackSpace" };
+    }
+    if (!evt.shiftKey && (evt.key === "Delete" || evt.code === "Delete")) {
+      return { action: "hotkey", keys: "ctrl+Delete" };
+    }
+    if (evt.key === "ArrowLeft" || evt.code === "ArrowLeft") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Left" : "ctrl+Left" };
+    }
+    if (evt.key === "ArrowRight" || evt.code === "ArrowRight") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Right" : "ctrl+Right" };
+    }
+    if (evt.key === "Home" || evt.code === "Home") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Home" : "ctrl+Home" };
+    }
+    if (evt.key === "End" || evt.code === "End") {
+      return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+End" : "ctrl+End" };
+    }
+  }
+
   if (passthroughLocked && (evt.key === "Tab" || evt.code === "Tab")) {
     return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Tab" : "ctrl+Tab" };
   }
@@ -229,7 +308,8 @@ export function resolveDesktopShortcut(evt, { hasLocalSelection = false, passthr
 }
 
 export function resolveDesktopPaste(text) {
-  return text ? { action: "type", text } : { action: "hotkey", keys: "ctrl+v" };
+  const normalized = normalizeClipboardTextForCloud(text);
+  return normalized ? { action: "type", text: normalized } : { action: "hotkey", keys: "ctrl+v" };
 }
 
 // The native input owns printable text. Commit composition only at compositionend,

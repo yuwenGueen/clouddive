@@ -144,6 +144,7 @@ export function createX11InputBridge({
   privilegeDrop = null,
   controlHub = null,
   onActivity = null,
+  onClipboardWrite = null,
   ensureDisplayReady = null,
   execRunner = null,
   clipboardRunner = null,
@@ -172,6 +173,7 @@ export function createX11InputBridge({
   };
 
   const writeClipboard = async (text) => {
+    try { onClipboardWrite?.(text); } catch {}
     const wrapped = buildPrivilegeDropCommand(xclipBin, ["-selection", "clipboard", "-in"], privilegeDrop);
     const runEnv = { ...baseEnv, ...wrapped.envOverrides };
     if (clipboardRunner) {

@@ -3,7 +3,7 @@
 // Zero external dependencies; enforces realpath containment against `..` traversal and symlink escape.
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createWriteStream, existsSync, realpathSync } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -11,6 +11,7 @@ import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
 
 export const DEFAULT_UPLOAD_MAX_BYTES = 100 * 1024 * 1024; // 100 MiB
 export const DEFAULT_CLIPBOARD_MAX_BYTES = 256 * 1024; // 256 KiB
+export const DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const DEFAULT_CLIPBOARD_TIMEOUT_MS = 3_000;
 export const PREVIEW_TEXT_MAX_BYTES = 256 * 1024; // 256 KiB
 export const PREVIEW_IMAGE_MAX_BYTES = 20 * 1024 * 1024; // 20 MiB
@@ -1237,4 +1238,155 @@ export async function writeX11Clipboard(
     throw new ViewerToolError(503, String(res.stderrText || "").trim() || `Clipboard write failed (exit ${res.code}).`);
   }
   return { ok: true, bytes: buf.length };
+}
+
+export function hashClipboardText(text) {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex").slice(0, 24);
+}
+
+export function normalizeClipboardLineEndings(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+export async function writeX11ClipboardImage(
+  imageBuf,
+  {
+    env = process.env,
+    display = ":99",
+    maxBytes = DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
+    timeoutMs = DEFAULT_CLIPBOARD_TIMEOUT_MS,
+    xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+    privilegeDrop = null,
+  } = {},
+) {
+  const buf = Buffer.isBuffer(imageBuf) ? imageBuf : Buffer.from(imageBuf || []);
+  if (buf.length === 0) {
+    throw new ViewerToolError(400, "Empty image payload.");
+  }
+  const limit = Math.max(1024, Math.floor(Number(maxBytes) || DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES));
+  if (buf.length > limit) {
+    throw new ViewerToolError(413, `Clipboard image exceeds maximum allowed size (${limit} bytes).`);
+  }
+  const mime = detectSafeRasterMime(buf);
+  if (!mime) {
+    throw new ViewerToolError(415, "Only PNG, JPEG, GIF, and WebP raster images are supported.");
+  }
+  const timeout = Math.max(500, Math.floor(Number(timeoutMs) || DEFAULT_CLIPBOARD_TIMEOUT_MS));
+  const runEnv = { ...env, DISPLAY: display };
+  const res = await spawnClipboardWrite(xclipBin, ["-i", "-selection", "clipboard", "-t", mime], buf, {
+    env: runEnv,
+    timeoutMs: timeout,
+    privilegeDrop,
+  });
+  if (res.enoent || (privilegeDrop?.active && res.code === 127)) {
+    throw new ViewerToolError(503, "Image clipboard backend (xclip) is not available.");
+  }
+  if (res.timedOut) {
+    throw new ViewerToolError(504, "Clipboard image write timed out.");
+  }
+  if (res.code !== 0) {
+    throw new ViewerToolError(503, String(res.stderrText || "").trim() || `Clipboard image write failed (exit ${res.code}).`);
+  }
+  return { ok: true, bytes: buf.length, mime };
+}
+
+export function createClipboardWatcher({
+  readClipboard,
+  onChange,
+  intervalMs = 550,
+} = {}) {
+  const safeInterval = Number(intervalMs) === 0 ? 0 : Math.max(150, Math.floor(Number(intervalMs) || 550));
+  let active = false;
+  let seeded = false;
+  let inFlight = false;
+  let timer = null;
+  let lastHash = "";
+  let suppressedHash = "";
+
+  async function pollOnce({ emit = true } = {}) {
+    if (inFlight || typeof readClipboard !== "function") return;
+    inFlight = true;
+    try {
+      const data = await readClipboard();
+      if (!data || data.ok === false) return;
+      const text = String(data.text || "");
+      const hash = hashClipboardText(text);
+      if (!seeded) {
+        seeded = true;
+        lastHash = hash;
+        return;
+      }
+      if (hash === lastHash) return;
+      lastHash = hash;
+      if (!text) return;
+      if (suppressedHash && hash === suppressedHash) {
+        suppressedHash = "";
+        return;
+      }
+      if (emit) {
+        onChange?.({
+          text,
+          bytes: Number(data.bytes) || Buffer.byteLength(text, "utf8"),
+          truncated: Boolean(data.truncated),
+          hash,
+          updatedAt: Date.now(),
+        });
+      }
+    } catch {
+      // Clipboard may be temporarily unavailable during X11 startup/transition; retry on next tick.
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  function startTimer() {
+    if (timer || safeInterval <= 0) return;
+    timer = setInterval(() => {
+      if (!active) return;
+      void pollOnce({ emit: true });
+    }, safeInterval);
+    timer.unref?.();
+  }
+
+  function stopTimer() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    setActive(want) {
+      const next = Boolean(want);
+      if (next === active) return;
+      active = next;
+      if (active) {
+        seeded = false;
+        void pollOnce({ emit: false });
+        startTimer();
+      } else {
+        stopTimer();
+      }
+    },
+    noteWritten(text) {
+      const hash = hashClipboardText(text);
+      seeded = true;
+      lastHash = hash;
+      suppressedHash = hash;
+    },
+    noteBinaryWrite() {
+      seeded = true;
+      lastHash = "__binary__";
+      suppressedHash = "";
+    },
+    pollNow() {
+      if (!active) return Promise.resolve();
+      return pollOnce({ emit: true });
+    },
+    isActive: () => active,
+    close() {
+      active = false;
+      stopTimer();
+    },
+  };
 }

@@ -56,21 +56,26 @@ import {
 import { executeShellCommand } from "./shell-runner.mjs";
 import { createStreamHub } from "./stream.mjs";
 import {
+  DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
   DEFAULT_CLIPBOARD_MAX_BYTES,
   DEFAULT_CLIPBOARD_TIMEOUT_MS,
   DEFAULT_UPLOAD_MAX_BYTES,
   VIEWER_EXEC_MAX_OUTPUT_BYTES,
   ViewerToolError,
+  createClipboardWatcher,
   createWorkspaceDirectory,
   deleteWorkspaceEntry,
   handleViewerUpload,
+  hashClipboardText,
   listWorkspaceDirectory,
+  normalizeClipboardLineEndings,
   normalizeViewerExecRequest,
   prepareDownloadFile,
   preparePreviewFile,
   readX11Clipboard,
   renameWorkspaceEntry,
   writeX11Clipboard,
+  writeX11ClipboardImage,
 } from "./viewer-tools.mjs";
 import { X11_INPUT_ACTIONS, createX11InputBridge } from "./x11-input.mjs";
 
@@ -212,7 +217,15 @@ const LOGIN_MAX_FAILURES = Math.max(1, parseNonNegInt(process.env.CLOUDDIVE_LOGI
 const MAX_LOGIN_TRACKED_IPS = 2048;
 const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES));
 const CLIPBOARD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_MAX_BYTES, DEFAULT_CLIPBOARD_MAX_BYTES));
+const CLIPBOARD_IMAGE_MAX_BYTES = Math.max(
+  64 * 1024,
+  parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_IMAGE_MAX_BYTES, DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES),
+);
 const CLIPBOARD_TIMEOUT_MS = Math.max(250, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_TIMEOUT_MS, DEFAULT_CLIPBOARD_TIMEOUT_MS));
+const CLIPBOARD_WATCH_MS =
+  process.env.CLOUDDIVE_CLIPBOARD_WATCH_MS !== undefined
+    ? parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_WATCH_MS, 550)
+    : 550;
 
 // Live resolution switching is enabled dynamically when desktop-session.sh starts Xtigervnc
 // (recorded in `${RUN_DIR}/display-backend`), and gracefully falls back to 501 boot-time mode on Xvfb.
@@ -2015,6 +2028,23 @@ async function checkIdleShutdown() {
   }
 }
 
+const clipboardWatcher = createClipboardWatcher({
+  intervalMs: CLIPBOARD_WATCH_MS,
+  readClipboard: () =>
+    readX11Clipboard({
+      env: childEnv,
+      display: DISPLAY_ID,
+      maxBytes: CLIPBOARD_MAX_BYTES,
+      timeoutMs: CLIPBOARD_TIMEOUT_MS,
+      xclipBin: process.env.CLOUDDIVE_XCLIP_BIN || "xclip",
+      xselBin: process.env.CLOUDDIVE_XSEL_BIN || "xsel",
+      privilegeDrop,
+    }),
+  onChange: (payload) => {
+    broadcastViewerEvent("clipboard", payload);
+  },
+});
+
 // Pure Node.js X11 input bridge (drives WSS /viewer/input and direct /desktop input actions)
 const x11Bridge = createX11InputBridge({
   display: DISPLAY_ID,
@@ -2023,6 +2053,7 @@ const x11Bridge = createX11InputBridge({
   height: desktopHeight,
   privilegeDrop,
   controlHub,
+  onClipboardWrite: (text) => clipboardWatcher.noteWritten(text),
   ensureDisplayReady: async () => {
     await ensureDesktopServices();
   },
@@ -2892,7 +2923,14 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
       }
     }
     try {
-      const out = await writeX11Clipboard(body?.text, {
+      const textToWrite =
+        typeof body?.text === "string" && body?.normalizeLineEndings === true
+          ? normalizeClipboardLineEndings(body.text)
+          : body?.text;
+      if (typeof textToWrite === "string") {
+        clipboardWatcher.noteWritten(textToWrite);
+      }
+      const out = await writeX11Clipboard(textToWrite, {
         env: childEnv,
         display: DISPLAY_ID,
         maxBytes: CLIPBOARD_MAX_BYTES,
@@ -2926,6 +2964,59 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
     }
   }
   return json(res, 405, { error: "Method not allowed" });
+}
+
+async function readRawBodyBuffer(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new ViewerToolError(413, `Payload exceeds maximum allowed size (${maxBytes} bytes).`);
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function handleClipboardImageRequest(req, res, url) {
+  const xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip";
+  try {
+    const buf = await readRawBodyBuffer(req, CLIPBOARD_IMAGE_MAX_BYTES);
+    clipboardWatcher.noteBinaryWrite();
+    const out = await writeX11ClipboardImage(buf, {
+      env: childEnv,
+      display: DISPLAY_ID,
+      maxBytes: CLIPBOARD_IMAGE_MAX_BYTES,
+      timeoutMs: CLIPBOARD_TIMEOUT_MS,
+      xclipBin,
+      privilegeDrop,
+    });
+    controlHub.touchActivity();
+    if (controlHub.isUserControl()) {
+      controlHub.touchUserInput();
+    }
+    markDirty();
+    streamHub.notifyActivity();
+    const wantPaste = url.searchParams.get("paste") === "1";
+    let pasted = false;
+    let pasteChord;
+    if (wantPaste) {
+      const pasteRes = await x11Bridge.pasteFromClipboard();
+      pasted = Boolean(pasteRes?.ok);
+      pasteChord = pasteRes?.pasteChord;
+    }
+    return json(res, 200, {
+      ok: true,
+      bytes: out.bytes,
+      mime: out.mime,
+      pasted,
+      ...(pasteChord ? { pasteChord } : {}),
+    });
+  } catch (err) {
+    const code = err instanceof ViewerToolError ? err.statusCode : 503;
+    return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 async function handleResolutionSwitchRequest(req, res) {
@@ -3556,6 +3647,11 @@ async function handle(req, res) {
     return handleClipboardRequest(req, res, { isBearerRoute: false });
   }
 
+  if (req.method === "POST" && url.pathname === "/viewer/clipboard/image") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleClipboardImageRequest(req, res, url);
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/files") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     try {
@@ -3795,6 +3891,7 @@ async function handle(req, res) {
     });
     res.flushHeaders?.();
     viewerEventClients.add(res);
+    clipboardWatcher.setActive(true);
     const curAutoReturnMs = controlHub.getAutoReturnMs();
     res.write(`event: control\ndata: ${JSON.stringify(controlHub.getFullSnapshot())}\n\n`);
     res.write(`event: overlay_sync\ndata: ${JSON.stringify({ items: currentOverlays() })}\n\n`);
@@ -3808,6 +3905,9 @@ async function handle(req, res) {
     );
     res.on("close", () => {
       viewerEventClients.delete(res);
+      if (viewerEventClients.size === 0) {
+        clipboardWatcher.setActive(false);
+      }
     });
     return;
   }
@@ -4286,6 +4386,7 @@ async function handleShutdown(sig) {
   if (idleTimer) clearInterval(idleTimer);
   if (cdpDetachTimer) clearInterval(cdpDetachTimer);
   clearInterval(overlayGcTimer);
+  clipboardWatcher.close();
   clearInterval(sseKeepaliveTimer);
   controlHub.drainWaitersForShutdown();
   console.log(`[clouddive] received ${sig}, running fallback save check...`);
