@@ -213,7 +213,7 @@
     background: rgba(13, 18, 28, 0.84); color: #eef2f6;
     border: 1px solid rgba(255,255,255,0.14); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     font-size: 12px; box-shadow: 0 6px 22px rgba(0,0,0,0.42);
-    cursor: grab;
+    cursor: grab; touch-action: none;
   }
   #appShell.docked #hud {
     left: 50%;
@@ -248,6 +248,13 @@
     transition: color 120ms ease, background 120ms ease;
   }
   .drag-grip:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.09); }
+  @media (pointer: coarse), (max-width: 768px) {
+    .drag-grip {
+      min-width: 28px; min-height: 28px; padding: 5px 8px; font-size: 14px;
+      box-sizing: border-box;
+    }
+    #hud.is-dragged, #voiceStrip.collapsed.is-dragged { box-sizing: border-box; }
+  }
   #hud.is-dragging, #hud.is-dragging .drag-grip,
   #voiceStrip.is-dragging, #voiceStrip.is-dragging .drag-grip,
   #voiceStrip.is-dragging #voiceStripHead {
@@ -490,6 +497,10 @@
       left: calc(10px + var(--cd-sal));
       right: calc(10px + var(--cd-sar));
       width: auto;
+    }
+    #voiceStrip.is-dragged:not(.collapsed) {
+      box-sizing: border-box;
+      width: min(370px, calc(100% - 16px - var(--cd-sal) - var(--cd-sar)));
     }
   }
   #micRow { display: flex; gap: 6px; align-items: center; }
@@ -2021,6 +2032,8 @@ function setLandscapeFill(enabled) {
   autoCollapseHudIfMobile();
   applyViewportTransform();
   updateHud();
+  hudDragCtrl?.reflow?.();
+  voiceStripDragCtrl?.reflow?.();
   requestCrispStill();
 }
 
@@ -2048,6 +2061,8 @@ function setMobileBarOpen(open) {
   positionHandoffBar();
   positionToast();
   updateHud();
+  hudDragCtrl?.reflow?.();
+  voiceStripDragCtrl?.reflow?.();
 }
 
 function notifyStreamActivity() {
@@ -4453,9 +4468,13 @@ function attachFloatingDrag({
   }
   const region = dragRegionEl || el;
   const interactiveSel = "button, select, input, textarea, a, label, option";
+  const dragThreshold = 4;
+  const tapWindowMs = 360;
   let anchor = null;
   let dragState = null;
   let suppressClick = false;
+  let lastTap = null;
+  let lastPointerWasTouch = false;
 
   try {
     if (storageKey) {
@@ -4472,20 +4491,19 @@ function attachFloatingDrag({
     }
   } catch {}
 
-  function containerSafeInsets() {
+  function containerSafeInsets(cRect) {
     const safe = readSafeAreaInsets();
     const { vw, vh } = getViewportSize();
-    const cRect = container.getBoundingClientRect();
+    const dockInset = mobileBarOpen ? cRect.bottom - mobileDock.getBoundingClientRect().top : 0;
     return {
       left: Math.max(0, safe.left - cRect.left),
       right: Math.max(0, safe.right - Math.max(0, vw - cRect.right)),
       top: Math.max(0, safe.top - cRect.top),
-      bottom: Math.max(0, safe.bottom - Math.max(0, vh - cRect.bottom)),
+      bottom: Math.max(0, dockInset, safe.bottom - Math.max(0, vh - cRect.bottom)),
     };
   }
 
   function applyCoords(left, top) {
-    el.classList.add("is-dragged");
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
     onPositionChange?.();
@@ -4495,6 +4513,8 @@ function attachFloatingDrag({
     if (!anchor || dragState?.active) return;
     if (typeof getComputedStyle === "function" && getComputedStyle(el).display === "none") return;
     const cRect = container.getBoundingClientRect();
+    // The mobile voice strip changes width when its right edge is released.
+    el.classList.add("is-dragged");
     const eRect = el.getBoundingClientRect();
     if (cRect.width < 20 || cRect.height < 20 || eRect.width < 1 || eRect.height < 1) return;
     const pos = projectFloatingPanelAnchor({
@@ -4504,7 +4524,7 @@ function attachFloatingDrag({
       containerHeight: cRect.height,
       panelWidth: eRect.width,
       panelHeight: eRect.height,
-      safeInsets: containerSafeInsets(),
+      safeInsets: containerSafeInsets(cRect),
       margin: 8,
     });
     applyCoords(pos.left, pos.top);
@@ -4521,6 +4541,7 @@ function attachFloatingDrag({
 
   function reset({ silent = false } = {}) {
     dragState = null;
+    lastTap = null;
     el.classList.remove("is-dragging", "is-dragged");
     el.style.left = "";
     el.style.top = "";
@@ -4536,9 +4557,17 @@ function attachFloatingDrag({
     return target === region || Boolean(region.contains?.(target));
   }
 
+  region.ownerDocument?.addEventListener("pointerdown", (evt) => {
+    if (lastTap && !region.contains(evt.target)) lastTap = null;
+  }, true);
   region.addEventListener("pointerdown", (evt) => {
-    if (evt.button !== undefined && evt.button !== 0 && evt.pointerType !== "touch") return;
-    if (!isDragStartAllowed(evt.target)) return;
+    lastPointerWasTouch = evt.pointerType === "touch";
+    if (!lastPointerWasTouch) lastTap = null;
+    if (evt.isPrimary === false || !isDragStartAllowed(evt.target)) {
+      lastTap = null;
+      return;
+    }
+    if (evt.button !== undefined && evt.button !== 0 && !lastPointerWasTouch) return;
     const cRect = container.getBoundingClientRect();
     const eRect = el.getBoundingClientRect();
     dragState = {
@@ -4547,8 +4576,7 @@ function attachFloatingDrag({
       startClientY: evt.clientY,
       startLeft: eRect.left - cRect.left,
       startTop: eRect.top - cRect.top,
-      panelWidth: eRect.width,
-      panelHeight: eRect.height,
+      startTime: evt.timeStamp ?? Date.now(),
       active: false,
     };
     evt.stopPropagation();
@@ -4559,23 +4587,25 @@ function attachFloatingDrag({
     const dx = evt.clientX - dragState.startClientX;
     const dy = evt.clientY - dragState.startClientY;
     if (!dragState.active) {
-      if (Math.hypot(dx, dy) < 4) return;
+      if (Math.hypot(dx, dy) < dragThreshold) return;
       dragState.active = true;
+      lastTap = null;
       suppressClick = true;
-      el.classList.add("is-dragging");
+      el.classList.add("is-dragging", "is-dragged");
       try { region.setPointerCapture?.(evt.pointerId); } catch {}
     }
     evt.preventDefault();
     evt.stopPropagation();
     const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
     const pos = clampFloatingPanelPosition({
       x: dragState.startLeft + dx,
       y: dragState.startTop + dy,
       containerWidth: cRect.width,
       containerHeight: cRect.height,
-      panelWidth: dragState.panelWidth || el.getBoundingClientRect().width,
-      panelHeight: dragState.panelHeight || el.getBoundingClientRect().height,
-      safeInsets: containerSafeInsets(),
+      panelWidth: eRect.width,
+      panelHeight: eRect.height,
+      safeInsets: containerSafeInsets(cRect),
       margin: 8,
     });
     dragState.lastPos = pos;
@@ -4584,14 +4614,25 @@ function attachFloatingDrag({
 
   function finishDrag(evt) {
     if (!dragState || dragState.pointerId !== evt.pointerId) return;
-    const wasActive = dragState.active;
-    const lastPos = dragState.lastPos;
+    const { active: wasActive, lastPos, startTime, startClientX, startClientY } = dragState;
     dragState = null;
     if (wasActive) {
       el.classList.remove("is-dragging");
       try { region.releasePointerCapture?.(evt.pointerId); } catch {}
       if (lastPos) persistAnchor(lastPos);
       setTimeout(() => { suppressClick = false; }, 0);
+      return;
+    }
+    const previous = lastTap;
+    lastTap = null;
+    if (evt.type !== "pointerup" || evt.pointerType !== "touch" || !anchor || !isDragStartAllowed(evt.target)) return;
+    const { clientX: x, clientY: y } = evt;
+    const time = evt.timeStamp ?? Date.now();
+    if (time - startTime > tapWindowMs || Math.hypot(x - startClientX, y - startClientY) >= dragThreshold) return;
+    if (previous && time - previous.time <= tapWindowMs && Math.hypot(x - previous.x, y - previous.y) < 20) {
+      reset();
+    } else {
+      lastTap = { time, x, y };
     }
   }
   region.addEventListener("pointerup", finishDrag);
@@ -4603,6 +4644,8 @@ function attachFloatingDrag({
     evt.stopPropagation();
   }, true);
   region.addEventListener("dblclick", (evt) => {
+    // Some touch browsers also synthesize a mouse dblclick with different tap thresholds.
+    if (lastPointerWasTouch || evt.sourceCapabilities?.firesTouchEvents) return;
     if (!isDragStartAllowed(evt.target)) return;
     if (!anchor && !el.classList.contains("is-dragged")) return;
     evt.preventDefault();
@@ -4650,13 +4693,17 @@ if (voiceStrip && typeof ResizeObserver === "function") {
   voiceResizeObserver.observe(voiceStrip);
 }
 if (stageWrap && typeof ResizeObserver === "function") {
-  const stageResizeObserver = new ResizeObserver(() => {
-    fitCanvas();
-    updateHud();
+  const stageResizeObserver = new ResizeObserver((entries) => {
+    if (entries.some(({ target }) => target === stageWrap)) {
+      fitCanvas();
+      updateHud();
+    }
     hudDragCtrl.reflow();
     voiceStripDragCtrl.reflow();
   });
   stageResizeObserver.observe(stageWrap);
+  // The IME composer can change the dock height without resizing the stage.
+  stageResizeObserver.observe(mobileDock);
 }
 fitCanvas();
 updateHud();
