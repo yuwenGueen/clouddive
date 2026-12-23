@@ -3590,15 +3590,17 @@ async function handle(req, res) {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     let body;
     try {
-      body = await readJson(req, 128 * 1024);
+      body = await readJson(req, 8 * 1024 * 1024);
     } catch (err) {
-      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      return json(res, /too large/i.test(msg) ? 413 : 400, { ok: false, error: msg });
     }
     const resumeFromHandoff = body?.resumeFromHandoff === true;
     const resumeRevision = body?.resumeRevision;
     const message = String(body?.message ?? "").trim();
-    if (!resumeFromHandoff && !message) {
-      return json(res, 400, { ok: false, error: "请输入消息内容。" });
+    const rawAttachments = !resumeFromHandoff && Array.isArray(body?.attachments) ? body.attachments : [];
+    if (!resumeFromHandoff && !message && rawAttachments.length === 0) {
+      return json(res, 400, { ok: false, error: "请输入消息内容或添加附件。" });
     }
     if (resumeFromHandoff) {
       if (chatAgent.isBusy() || !chatAgent.getPendingReturn?.()) {
@@ -3670,6 +3672,7 @@ async function handle(req, res) {
       await chatAgent.sendMessage({
         message,
         attachScreen: resumeFromHandoff ? false : body?.attachScreen === true,
+        attachments: rawAttachments,
         resumeFromHandoff,
         resumeRevision,
         signal: ac.signal,

@@ -599,6 +599,98 @@ function formatStepMs(ms) {
   return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
 }
 
+export const MAX_PENDING_ATTACHMENTS = 4;
+export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+const CHAT_IMAGE_MIME_RE = /^image\/(png|jpe?g|webp|gif)$/i;
+const CHAT_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
+const GENERIC_PASTE_NAME_RE = /^(?:image|blob|clipboard|screenshot|pasted[-_ ]?image)(?:\.[a-z0-9]{1,8})?$/i;
+
+export function isChatImageFile(file) {
+  if (!file || typeof file !== "object") return false;
+  const mime = String(file.type || "").trim();
+  if (CHAT_IMAGE_MIME_RE.test(mime)) return true;
+  const name = String(file.name || "").trim();
+  return CHAT_IMAGE_EXT_RE.test(name);
+}
+
+export function formatAttachmentBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function extFromChatMime(mime) {
+  const m = String(mime || "").toLowerCase();
+  if (m === "image/jpeg" || m === "image/jpg") return ".jpg";
+  if (m === "image/webp") return ".webp";
+  if (m === "image/gif") return ".gif";
+  if (m === "image/png") return ".png";
+  if (m === "application/pdf") return ".pdf";
+  if (m === "text/plain") return ".txt";
+  if (m === "text/csv") return ".csv";
+  if (m === "application/json") return ".json";
+  return "";
+}
+
+function splitNameExt(name) {
+  const idx = name.lastIndexOf(".");
+  if (idx <= 0 || idx === name.length - 1 || name.length - idx > 10) {
+    return { stem: name, ext: "" };
+  }
+  return { stem: name.slice(0, idx), ext: name.slice(idx) };
+}
+
+export function buildChatUploadFilename(file, { now = new Date(), existingNames = null } = {}) {
+  const rawName = String(file?.name || "")
+    .replace(/^.*[/\\]/, "")
+    .replace(/[\x00-\x1f\x7f]+/g, "")
+    .trim();
+  const mime = String(file?.type || "").trim().toLowerCase();
+  let baseName = rawName;
+  if (!baseName || GENERIC_PASTE_NAME_RE.test(baseName)) {
+    const d = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date();
+    const pad = (v) => String(v).padStart(2, "0");
+    const stamp =
+      `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-` +
+      `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const ext = extFromChatMime(mime) || splitNameExt(rawName).ext || (isChatImageFile(file) ? ".png" : ".bin");
+    baseName = `paste-${stamp}${ext}`;
+  }
+  baseName = baseName.replace(/[/\\]+/g, "_").slice(0, 160);
+  if (!baseName || baseName === "." || baseName === "..") {
+    baseName = `attachment-${Date.now()}.bin`;
+  }
+  if (!existingNames || typeof existingNames.has !== "function") return baseName;
+  const lowerHas = (candidate) => existingNames.has(candidate.toLowerCase());
+  if (!lowerHas(baseName)) return baseName;
+  const { stem, ext } = splitNameExt(baseName);
+  for (let idx = 2; idx < 1000; idx += 1) {
+    const candidate = `${stem}-${idx}${ext}`;
+    if (!lowerHas(candidate)) return candidate;
+  }
+  return `${stem}-${Date.now()}${ext}`;
+}
+
+export function extractClipboardFiles(clipboardData) {
+  if (!clipboardData) return [];
+  const out = [];
+  const items = clipboardData.items ? Array.from(clipboardData.items) : [];
+  for (const item of items) {
+    if (item && item.kind === "file" && typeof item.getAsFile === "function") {
+      const f = item.getAsFile();
+      if (f) out.push(f);
+    }
+  }
+  if (out.length === 0 && clipboardData.files) {
+    for (const f of Array.from(clipboardData.files)) {
+      if (f) out.push(f);
+    }
+  }
+  return out;
+}
+
 export function shouldAutoResumeChatOnControl({
   prevUserControl = false,
   event = null,
@@ -623,7 +715,9 @@ export function createChatController({
   onConfigSaved,
   onCloudLinkOpened,
   onOpenWorkspacePath,
+  onPreviewWorkspaceFile,
 } = {}) {
+  const paneChatEl = document.getElementById("drawerPaneChat");
   const quickProviderEl = document.getElementById("chatQuickProvider");
   const modelBadgeEl = document.getElementById("chatModelBadge");
   const configToggleBtn = document.getElementById("chatConfigToggleBtn");
@@ -666,6 +760,10 @@ export function createChatController({
   const runStatusEl = document.getElementById("chatRunStatus");
   const runTimerEl = document.getElementById("chatRunTimer");
   const runStopBtn = document.getElementById("chatRunStopBtn");
+  const composerEl = document.getElementById("chatComposer");
+  const pendingAttachmentsEl = document.getElementById("chatPendingAttachments");
+  const attachBtn = document.getElementById("chatAttachBtn");
+  const fileInputEl = document.getElementById("chatFileInput");
   const inputEl = document.getElementById("chatInput");
   const attachScreenEl = document.getElementById("chatAttachScreen");
   const sendBtn = document.getElementById("chatSendBtn");
@@ -686,6 +784,7 @@ export function createChatController({
   };
   let loadedOnce = false;
   let busy = false;
+  let uploadingAttachments = false;
   let awaitingReturn = false;
   let awaitingReturnRevision = null;
   let streamAbortController = null;
@@ -696,6 +795,9 @@ export function createChatController({
   let activeRunStep = null;
   let activeRunProgress = null;
   let messages = [];
+  let pendingAttachments = [];
+  let pendingSeq = 0;
+  let chatDragDepth = 0;
 
   function updateRunPillUi() {
     if (!runPillEl) return;
@@ -1157,9 +1259,11 @@ export function createChatController({
 
   function syncBusyUi() {
     const disabled = getLifecyclePhase?.() !== "running";
+    const sendLocked = disabled || busy || uploadingAttachments;
     if (sendBtn) {
       sendBtn.hidden = busy;
-      sendBtn.disabled = disabled || busy;
+      sendBtn.disabled = sendLocked;
+      sendBtn.textContent = uploadingAttachments ? "上传中…" : "发送";
     }
     if (stopBtn) {
       stopBtn.hidden = !busy;
@@ -1167,8 +1271,234 @@ export function createChatController({
     }
     if (runStopBtn) runStopBtn.disabled = !busy;
     if (runPillEl) runPillEl.hidden = !busy;
-    if (inputEl) inputEl.disabled = disabled;
-    if (clearBtn) clearBtn.disabled = disabled;
+    if (inputEl) inputEl.disabled = disabled || uploadingAttachments;
+    if (attachBtn) {
+      attachBtn.disabled = sendLocked;
+      attachBtn.textContent =
+        pendingAttachments.length > 0
+          ? `📎 附件 (${pendingAttachments.length}/${MAX_PENDING_ATTACHMENTS})`
+          : "📎 附件";
+    }
+    if (clearBtn) clearBtn.disabled = disabled || uploadingAttachments;
+  }
+
+  function revokePendingPreview(item) {
+    if (item?.previewUrl && typeof URL?.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(item.previewUrl);
+      } catch {}
+    }
+  }
+
+  function clearPendingAttachments() {
+    for (const item of pendingAttachments) revokePendingPreview(item);
+    pendingAttachments = [];
+    renderPendingAttachments();
+    syncBusyUi();
+  }
+
+  function removePendingAttachment(id) {
+    const idx = pendingAttachments.findIndex((item) => item.id === id);
+    if (idx === -1) return;
+    const [removed] = pendingAttachments.splice(idx, 1);
+    revokePendingPreview(removed);
+    renderPendingAttachments();
+    syncBusyUi();
+  }
+
+  function renderPendingAttachments() {
+    if (!pendingAttachmentsEl) return;
+    pendingAttachmentsEl.textContent = "";
+    pendingAttachmentsEl.hidden = pendingAttachments.length === 0;
+    for (const item of pendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "chat-att-chip";
+      chip.setAttribute("role", "listitem");
+
+      if (item.kind === "image" && item.previewUrl) {
+        const img = document.createElement("img");
+        img.className = "chat-att-thumb";
+        img.src = item.previewUrl;
+        img.alt = item.name;
+        chip.appendChild(img);
+      } else {
+        const icon = document.createElement("span");
+        icon.className = "chat-att-icon";
+        icon.setAttribute("aria-hidden", "true");
+        icon.textContent = item.kind === "image" ? "🖼️" : "📄";
+        chip.appendChild(icon);
+      }
+
+      const info = document.createElement("div");
+      info.className = "chat-att-info";
+      const nameEl = document.createElement("span");
+      nameEl.className = "chat-att-name";
+      nameEl.textContent = item.name;
+      nameEl.title = item.name;
+      const metaEl = document.createElement("span");
+      metaEl.className = "chat-att-meta";
+      metaEl.textContent = `${item.kind === "image" ? "图片" : "文件"} · ${formatAttachmentBytes(item.size)}`;
+      info.appendChild(nameEl);
+      info.appendChild(metaEl);
+      chip.appendChild(info);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "chat-att-remove";
+      rmBtn.title = `移除 ${item.name}`;
+      rmBtn.setAttribute("aria-label", `移除 ${item.name}`);
+      rmBtn.textContent = "✕";
+      rmBtn.disabled = uploadingAttachments;
+      rmBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!uploadingAttachments) removePendingAttachment(item.id);
+      });
+      chip.appendChild(rmBtn);
+
+      pendingAttachmentsEl.appendChild(chip);
+    }
+  }
+
+  function addPendingFiles(fileList, { source = "picker" } = {}) {
+    if (getLifecyclePhase?.() !== "running") {
+      showToast?.("云桌面未运行，暂时无法添加附件", 1800);
+      return 0;
+    }
+    if (uploadingAttachments) {
+      showToast?.("正在上传附件，请稍候", 1500);
+      return 0;
+    }
+    const files = Array.from(fileList || []).filter((f) => f && typeof f.size === "number");
+    if (files.length === 0) return 0;
+
+    const existingNames = new Set(pendingAttachments.map((item) => item.name.toLowerCase()));
+    let added = 0;
+    let skippedCap = 0;
+    let skippedSize = 0;
+
+    for (const file of files) {
+      if (pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
+        skippedCap += 1;
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        skippedSize += 1;
+        continue;
+      }
+      const name = buildChatUploadFilename(file, { existingNames });
+      existingNames.add(name.toLowerCase());
+      const kind = isChatImageFile(file) ? "image" : "file";
+      let previewUrl = "";
+      if (kind === "image" && typeof URL?.createObjectURL === "function") {
+        try {
+          previewUrl = URL.createObjectURL(file);
+        } catch {}
+      }
+      pendingSeq += 1;
+      pendingAttachments.push({
+        id: `att_${pendingSeq}_${Date.now()}`,
+        file,
+        name,
+        size: file.size,
+        mime: String(file.type || "").trim().toLowerCase(),
+        kind,
+        previewUrl,
+      });
+      added += 1;
+    }
+
+    if (added > 0) {
+      renderPendingAttachments();
+      syncBusyUi();
+      if (source === "paste") {
+        showToast?.(
+          added === 1 ? "已粘贴附件到输入框，可直接按 Enter 发送" : `已粘贴 ${added} 个附件到输入框`,
+          1800,
+        );
+      } else if (source === "drop") {
+        showToast?.(added === 1 ? "已添加拖拽附件" : `已添加 ${added} 个附件`, 1600);
+      }
+      inputEl?.focus({ preventScroll: true });
+    }
+    if (skippedSize > 0) {
+      showToast?.(`有 ${skippedSize} 个文件超过 100 MiB 限制，已忽略`, 2400);
+    } else if (skippedCap > 0) {
+      showToast?.(`单条消息最多附带 ${MAX_PENDING_ATTACHMENTS} 个附件`, 2200);
+    }
+    return added;
+  }
+
+  async function buildVisionDataUrl(file, { maxLongEdge = 1280, quality = 0.84 } = {}) {
+    if (!file || !isChatImageFile(file)) return "";
+    if (typeof document !== "undefined" && typeof document.createElement === "function") {
+      let source = null;
+      let closeSource = () => {};
+      try {
+        if (typeof createImageBitmap === "function") {
+          const bmp = await createImageBitmap(file);
+          source = bmp;
+          closeSource = () => {
+            try { bmp.close(); } catch {}
+          };
+        } else if (typeof Image === "function" && typeof URL?.createObjectURL === "function") {
+          const tmpUrl = URL.createObjectURL(file);
+          closeSource = () => {
+            try { URL.revokeObjectURL(tmpUrl); } catch {}
+          };
+          source = await new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error("image_decode_failed"));
+            img.src = tmpUrl;
+          });
+        }
+        if (source) {
+          const rawW = Number(source.naturalWidth || source.width) || 0;
+          const rawH = Number(source.naturalHeight || source.height) || 0;
+          if (rawW > 0 && rawH > 0) {
+            const renderJpeg = (limit, q) => {
+              const scale = Math.min(1, limit / Math.max(rawW, rawH));
+              const w = Math.max(1, Math.round(rawW * scale));
+              const h = Math.max(1, Math.round(rawH * scale));
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return "";
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, w, h);
+              ctx.drawImage(source, 0, 0, w, h);
+              return canvas.toDataURL("image/jpeg", q);
+            };
+            let dataUrl = renderJpeg(maxLongEdge, quality);
+            if (dataUrl && dataUrl.length > 1_800_000) {
+              dataUrl = renderJpeg(960, 0.72);
+            }
+            if (dataUrl && dataUrl.startsWith("data:image/jpeg;base64,") && dataUrl.length <= 2 * 1024 * 1024) {
+              return dataUrl;
+            }
+          }
+        }
+      } catch {
+      } finally {
+        closeSource();
+      }
+    }
+    if (file.size <= 1_200_000 && typeof FileReader === "function") {
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("file_read_failed"));
+          reader.readAsDataURL(file);
+        });
+        if (/^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(dataUrl)) {
+          return dataUrl;
+        }
+      } catch {}
+    }
+    return "";
   }
 
   async function openUrlInCloudBrowser(url, triggerEl) {
@@ -1362,7 +1692,72 @@ export function createChatController({
         }
         const bubble = document.createElement("div");
         bubble.className = "chat-bubble";
-        appendInlineFormattedText(bubble, msg.content || "", inlineHandlers, { allowBold: false, allowCode: false });
+        const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+        if (atts.length > 0) {
+          const attList = document.createElement("div");
+          attList.className = "chat-msg-attachments";
+          for (const att of atts) {
+            if (!att || !att.relPath) continue;
+            if (att.kind === "image") {
+              const imgBtn = document.createElement("button");
+              imgBtn.type = "button";
+              imgBtn.className = "chat-msg-att-img-btn";
+              imgBtn.title = `点击预览大图 · ${att.path || `/workspace/${att.relPath}`}`;
+              const img = document.createElement("img");
+              img.className = "chat-msg-att-img";
+              img.alt = att.name || "图片附件";
+              img.loading = "lazy";
+              img.src = withTicket(`./files/preview?path=${encodeURIComponent(att.relPath)}`);
+              imgBtn.appendChild(img);
+              const cap = document.createElement("span");
+              cap.className = "chat-msg-att-caption";
+              cap.textContent = att.name || att.relPath;
+              imgBtn.appendChild(cap);
+              imgBtn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (typeof onPreviewWorkspaceFile === "function") {
+                  void onPreviewWorkspaceFile(att.relPath, att.name || att.relPath);
+                } else {
+                  void inlineHandlers.openWorkspacePath(att.relPath, att.path || `/workspace/${att.relPath}`);
+                }
+              });
+              attList.appendChild(imgBtn);
+            } else {
+              const fileBtn = document.createElement("button");
+              fileBtn.type = "button";
+              fileBtn.className = "chat-msg-att-file";
+              fileBtn.title = `点击在「文件」面板中定位并预览 · ${att.path || `/workspace/${att.relPath}`}`;
+              const ico = document.createElement("span");
+              ico.setAttribute("aria-hidden", "true");
+              ico.textContent = "📎";
+              const lbl = document.createElement("span");
+              lbl.className = "chat-msg-att-file-name";
+              lbl.textContent = att.name || att.relPath;
+              fileBtn.appendChild(ico);
+              fileBtn.appendChild(lbl);
+              if (Number(att.size) > 0) {
+                const sz = document.createElement("span");
+                sz.className = "chat-msg-att-file-size";
+                sz.textContent = formatAttachmentBytes(att.size);
+                fileBtn.appendChild(sz);
+              }
+              fileBtn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void inlineHandlers.openWorkspacePath(att.relPath, att.path || `/workspace/${att.relPath}`);
+              });
+              attList.appendChild(fileBtn);
+            }
+          }
+          bubble.appendChild(attList);
+        }
+        if (msg.content) {
+          const textEl = document.createElement("div");
+          textEl.className = "chat-user-text";
+          appendInlineFormattedText(textEl, msg.content, inlineHandlers, { allowBold: false, allowCode: false });
+          bubble.appendChild(textEl);
+        }
         row.appendChild(bubble);
       } else {
         const card = document.createElement("div");
@@ -1404,6 +1799,12 @@ export function createChatController({
           ext.className = "chat-msg-banner warn";
           ext.textContent = msg.externalHandoffNotice;
           card.appendChild(ext);
+        }
+        if (msg.sessionNotice && msg.sessionNotice !== msg.externalHandoffNotice) {
+          const sn = document.createElement("div");
+          sn.className = "chat-msg-banner warn";
+          sn.textContent = msg.sessionNotice;
+          card.appendChild(sn);
         }
         if (msg.handoff) {
           const ho = document.createElement("div");
@@ -1463,6 +1864,7 @@ export function createChatController({
       if (res.ok && data?.ok && Array.isArray(data.messages)) {
         messages = data.messages.map((m) => ({
           ...m,
+          ...(Array.isArray(m.attachments) ? { attachments: m.attachments.map((a) => ({ ...a })) } : {}),
           steps: Array.isArray(m.steps) ? m.steps.map((s) => ({ ...s })) : [],
           segments: Array.isArray(m.segments) ? m.segments.map((seg) => ({ ...seg })) : [],
         }));
@@ -1646,6 +2048,7 @@ export function createChatController({
       if (data && Array.isArray(data.messages)) {
         messages = data.messages.map((m) => ({
           ...m,
+          ...(Array.isArray(m.attachments) ? { attachments: m.attachments.map((a) => ({ ...a })) } : {}),
           steps: Array.isArray(m.steps) ? m.steps.map((s) => ({ ...s })) : [],
           segments: Array.isArray(m.segments) ? m.segments.map((seg) => ({ ...seg })) : [],
         }));
@@ -1743,6 +2146,9 @@ export function createChatController({
           const d = ev.data || {};
           if (ev.event === "session") {
             userMsg.attachedScreen = Boolean(d.attachedScreen);
+            if (Array.isArray(d.attachments) && d.attachments.length > 0) {
+              userMsg.attachments = d.attachments.map((a) => ({ ...a }));
+            }
             if (d.autoTakeover === true) aiMsg.autoTakeover = true;
             if (d.externalHandoffWaiting === true) {
               aiMsg.externalHandoffWaiting = true;
@@ -1750,6 +2156,9 @@ export function createChatController({
                 d.notice || "当前存在外部 handoff 等待中，未自动接管控制权；请先完成桌面操作并点击「Return to Agent」。";
               if (handoffNoticeEl) handoffNoticeEl.hidden = false;
               showToast?.(aiMsg.externalHandoffNotice, 3000);
+            } else if (typeof d.notice === "string" && d.notice) {
+              aiMsg.sessionNotice = d.notice;
+              showToast?.(d.notice, 3200);
             }
           } else if (ev.event === "delta") {
             const deltaText = String(d.text || "");
@@ -1880,9 +2289,10 @@ export function createChatController({
   }
 
   async function sendCurrentInput() {
-    if (busy || getLifecyclePhase?.() !== "running") return;
+    if (busy || uploadingAttachments || getLifecyclePhase?.() !== "running") return;
     const text = String(inputEl?.value || "").trim();
-    if (!text) return;
+    const hasPending = pendingAttachments.length > 0;
+    if (!text && !hasPending) return;
 
     if (!configState) await loadConfig();
     if (!configState?.configured) {
@@ -1892,6 +2302,59 @@ export function createChatController({
     }
 
     const attachScreen = Boolean(attachScreenEl?.checked && !attachScreenEl.disabled);
+    let uploadedAttachments = [];
+    let publicAttachments = [];
+
+    if (hasPending) {
+      uploadingAttachments = true;
+      renderPendingAttachments();
+      syncBusyUi();
+      try {
+        const snapshot = [...pendingAttachments];
+        const results = await Promise.all(
+          snapshot.map(async (item) => {
+            const qs = new URLSearchParams({ dir: "uploads", name: item.name });
+            const [uploadRes, visionDataUrl] = await Promise.all([
+              fetch(withTicket(`./files/upload?${qs.toString()}`), {
+                method: "POST",
+                headers: { "content-type": "application/octet-stream" },
+                body: item.file,
+              }).then(async (res) => {
+                const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+                if (!res.ok || data.ok === false) {
+                  throw new Error(`${item.name}: ${data.error || `HTTP ${res.status}`}`);
+                }
+                return data;
+              }),
+              item.kind === "image" ? buildVisionDataUrl(item.file) : Promise.resolve(""),
+            ]);
+            const base = {
+              name: uploadRes.name || item.name,
+              path: uploadRes.path || `/workspace/${uploadRes.relPath || `uploads/${item.name}`}`,
+              relPath: uploadRes.relPath || `uploads/${uploadRes.name || item.name}`,
+              size: Number(uploadRes.size) || item.size || 0,
+              mime: item.mime || "",
+              kind: item.kind,
+            };
+            return {
+              publicMeta: base,
+              wireMeta: visionDataUrl ? { ...base, visionDataUrl } : base,
+            };
+          }),
+        );
+        publicAttachments = results.map((r) => r.publicMeta);
+        uploadedAttachments = results.map((r) => r.wireMeta);
+      } catch (err) {
+        uploadingAttachments = false;
+        renderPendingAttachments();
+        syncBusyUi();
+        showToast?.(`附件上传失败：${err instanceof Error ? err.message : String(err)}`, 3000);
+        return;
+      }
+      uploadingAttachments = false;
+      clearPendingAttachments();
+    }
+
     if (inputEl) inputEl.value = "";
 
     const userMsg = {
@@ -1899,9 +2362,14 @@ export function createChatController({
       role: "user",
       content: text,
       attachedScreen: attachScreen,
+      ...(publicAttachments.length > 0 ? { attachments: publicAttachments } : {}),
     };
     await runChatStream({
-      payload: { message: text, attachScreen },
+      payload: {
+        message: text,
+        attachScreen,
+        ...(uploadedAttachments.length > 0 ? { attachments: uploadedAttachments } : {}),
+      },
       userMsg,
       isResume: false,
     });
@@ -2085,15 +2553,87 @@ export function createChatController({
     }
   });
 
+  attachBtn?.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (busy || uploadingAttachments || getLifecyclePhase?.() !== "running") return;
+    fileInputEl?.click();
+  });
+
+  fileInputEl?.addEventListener("change", () => {
+    const picked = fileInputEl.files;
+    if (picked && picked.length > 0) {
+      addPendingFiles(picked, { source: "picker" });
+    }
+    fileInputEl.value = "";
+  });
+
+  const pasteHostEl = paneChatEl || inputEl;
+  pasteHostEl?.addEventListener("paste", (e) => {
+    const target = e.target;
+    if (configPanel?.contains?.(target) || modelPickerEl?.contains?.(target)) return;
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    addPendingFiles(files, { source: "paste" });
+  });
+
+  const dropHostEl = paneChatEl || composerEl;
+  const hasDraggedFiles = (evt) => {
+    const types = evt?.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  };
+  const setChatDragOver = (on) => {
+    paneChatEl?.classList?.toggle?.("drag-over", Boolean(on));
+    composerEl?.classList?.toggle?.("drag-over", Boolean(on));
+  };
+  if (dropHostEl) {
+    dropHostEl.addEventListener("dragenter", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      chatDragDepth += 1;
+      setChatDragOver(true);
+    });
+    dropHostEl.addEventListener("dragover", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      setChatDragOver(true);
+    });
+    dropHostEl.addEventListener("dragleave", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      chatDragDepth = Math.max(0, chatDragDepth - 1);
+      if (chatDragDepth === 0) setChatDragOver(false);
+    });
+    dropHostEl.addEventListener("drop", (e) => {
+      chatDragDepth = 0;
+      setChatDragOver(false);
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      addPendingFiles(e.dataTransfer?.files, { source: "drop" });
+    });
+    dropHostEl.addEventListener("dragend", () => {
+      chatDragDepth = 0;
+      setChatDragOver(false);
+    });
+  }
+
   syncBusyUi();
 
   return {
     refresh,
     loadConfig,
     handleControlEvent,
+    addPendingFiles,
+    getPendingAttachments: () => pendingAttachments.map(({ id, name, size, mime, kind }) => ({ id, name, size, mime, kind })),
+    clearPendingAttachments,
     focusInput: () => inputEl?.focus({ preventScroll: true }),
     syncLifecycle: () => syncBusyUi(),
-    isBusy: () => busy,
+    isBusy: () => busy || uploadingAttachments,
     isAwaitingReturn: () => awaitingReturn,
     isModelPickerOpen: () => modelPickerOpen,
     closeModelPicker: () => setModelPickerOpen(false),

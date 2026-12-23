@@ -1005,6 +1005,21 @@ export function createToolDrawerController({
     }
   }
 
+  async function previewWorkspaceFile(rawRelPath, displayName = "") {
+    const cleanRel = String(rawRelPath || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    const parts = cleanRel ? cleanRel.split("/").filter(Boolean) : [];
+    if (parts.length === 0 || parts.some((seg) => seg === "." || seg === ".." || seg.includes("\0"))) {
+      showToast?.("无效的工作区路径", 2000);
+      return { ok: false, relPath: cleanRel };
+    }
+    const normalizedRel = parts.join("/");
+    const name = String(displayName || "").trim() || parts[parts.length - 1];
+    await openFilePreview({ type: "file", relPath: normalizedRel, name });
+    return { ok: true, relPath: normalizedRel };
+  }
+
   async function openWorkspacePath(rawRelPath) {
     const cleanRel = String(rawRelPath || "")
       .replace(/\\/g, "/")
@@ -2045,6 +2060,7 @@ export function createToolDrawerController({
     setOpen,
     setTab,
     openWorkspacePath,
+    previewWorkspaceFile,
     closePreviewModal,
     pullCloudClipboard,
     handleCloudClipboardEvent,

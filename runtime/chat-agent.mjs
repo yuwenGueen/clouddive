@@ -16,11 +16,84 @@ import { CNB_AI_UNAVAILABLE, classifyChatModelCapability, redactChatSecrets } fr
 
 export const MAX_CHAT_ITERATIONS = 40;
 export const MAX_CHAT_HISTORY_MESSAGES = 40;
+export const MAX_CHAT_ATTACHMENTS = 4;
 export const DEFAULT_RETURN_RESUME_MESSAGE = "✓ 已交还控制权，继续任务";
 export const DEFAULT_RETURN_RESUME_PROMPT =
   "用户已完成桌面手动操作并点击了 Return to Agent 交还控制权。请先通过 browser(action='snapshot') 或 read 检查当前最新页面状态（切勿沿用交接前的旧页面假设），确认结果后直接继续完成刚才未完成的任务。";
 const MAX_USER_MESSAGE_CHARS = 32_000;
 const MAX_TOOL_CONTENT_CHARS = 12_000;
+const MAX_ATTACHMENT_VISION_DATA_URL_CHARS = 2 * 1024 * 1024;
+const SAFE_VISION_DATA_URL_RE = /^data:image\/(jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+const RASTER_MIME_RE = /^image\/(png|jpe?g|webp|gif)$/i;
+
+function formatAttachmentSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function normalizeChatAttachments(rawAttachments) {
+  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawAttachments) {
+    if (out.length >= MAX_CHAT_ATTACHMENTS) break;
+    if (!item || typeof item !== "object") continue;
+    const relRaw = String(item.relPath ?? "").trim().replace(/^\/+/, "");
+    if (!relRaw || relRaw.length > 512 || /[\x00-\x1f\x7f\\]/.test(relRaw)) continue;
+    const segments = relRaw.split("/");
+    if (segments.some((seg) => !seg || seg === "." || seg === "..")) continue;
+    const relPath = segments.join("/");
+    if (seen.has(relPath)) continue;
+    seen.add(relPath);
+
+    const rawName = String(item.name ?? "")
+      .replace(/[\x00-\x1f\x7f/\\]+/g, "_")
+      .trim()
+      .slice(0, 180);
+    const name = rawName || segments[segments.length - 1];
+    const sizeNum = Number(item.size);
+    const size = Number.isFinite(sizeNum) && sizeNum > 0 ? Math.round(sizeNum) : 0;
+    const mime = String(item.mime ?? "")
+      .replace(/[\x00-\x1f\x7f]+/g, "")
+      .trim()
+      .toLowerCase()
+      .slice(0, 120);
+
+    const rawVision = typeof item.visionDataUrl === "string" ? item.visionDataUrl.trim() : "";
+    const visionDataUrl =
+      rawVision &&
+      rawVision.length <= MAX_ATTACHMENT_VISION_DATA_URL_CHARS &&
+      SAFE_VISION_DATA_URL_RE.test(rawVision)
+        ? rawVision
+        : "";
+    const isImage = Boolean(visionDataUrl) || item.kind === "image" || RASTER_MIME_RE.test(mime);
+
+    out.push({
+      name,
+      path: `/workspace/${relPath}`,
+      relPath,
+      size,
+      mime,
+      kind: isImage ? "image" : "file",
+      visionDataUrl,
+    });
+  }
+  return out;
+}
+
+function stripAttachmentVision(att) {
+  return {
+    name: att.name,
+    path: att.path,
+    relPath: att.relPath,
+    size: att.size,
+    mime: att.mime,
+    kind: att.kind,
+  };
+}
 
 const LOOP_WARNING = "相同调用已连续失败 2 次，请勿原样重试。根据报错改策略或参数。网页操作请检查 popups、tabsSummary 和遮挡浮层，用 snapshot(scope='viewport') 或 snapshot(scope='subtree', root=已知目标) 核实元素，联想框用 type(clear=true, submit=true) 替代 fill。";
 
@@ -511,7 +584,7 @@ async function streamChatCompletion({
     const safeErr = redactChatSecrets(errRaw, secrets).slice(0, 600);
     if (screenAttached && isVisionUnsupportedError(resp.status, errRaw)) {
       throw new Error(
-        `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」，或在设置中配置支持视觉的模型（Vision Model，如 qwen-vl-max / gpt-4o-mini / gemini-2.5-flash）。`,
+        `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」或移除图片附件，或在设置中配置支持视觉的模型（Vision Model，如 qwen-vl-max / gpt-4o-mini / gemini-2.5-flash）。`,
       );
     }
     let detail = safeErr;
@@ -587,7 +660,7 @@ async function readChatCompletion(resp, { model, signal, secrets, screenAttached
           if (isToolsUnsupportedError(400, JSON.stringify(parsed.error))) throw new Error(TOOLS_UNSUPPORTED);
           if (screenAttached && isVisionUnsupportedError(400, msg)) {
             throw new Error(
-              `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」，或在设置中配置支持视觉的模型（Vision Model）。`,
+              `当前模型 (${model}) 不支持图片输入；请取消勾选「附带画面截图」或移除图片附件，或在设置中配置支持视觉的模型（Vision Model）。`,
             );
           }
           throw new Error(`模型流报错：${truncateText(redactChatSecrets(String(msg), secrets), 260)}`);
@@ -717,6 +790,7 @@ export function createChatAgent({
   function getPublicHistory() {
     return publicHistory.map((m) => ({
       ...m,
+      ...(Array.isArray(m.attachments) ? { attachments: m.attachments.map((a) => ({ ...a })) } : {}),
       ...(Array.isArray(m.steps) ? { steps: m.steps.map((s) => ({ ...s })) } : {}),
       ...(Array.isArray(m.segments) ? { segments: m.segments.map((seg) => ({ ...seg })) } : {}),
     }));
@@ -745,6 +819,7 @@ export function createChatAgent({
   async function sendMessage({
     message,
     attachScreen = false,
+    attachments = [],
     resumeFromHandoff = false,
     resumeRevision = null,
     signal = null,
@@ -752,6 +827,7 @@ export function createChatAgent({
   } = {}) {
     let userText = String(message ?? "").trim();
     let displayUserText = userText;
+    const normalizedAttachments = resumeFromHandoff === true ? [] : normalizeChatAttachments(attachments);
     if (resumeFromHandoff === true) {
       const consumed = consumePendingReturn(resumeRevision);
       if (!consumed) {
@@ -761,10 +837,16 @@ export function createChatAgent({
       displayUserText = DEFAULT_RETURN_RESUME_MESSAGE;
     } else {
       clearPendingReturn();
-      if (!userText) {
-        const err = new Error("请输入消息内容。");
+      if (!userText && normalizedAttachments.length === 0) {
+        const err = new Error("请输入消息内容或添加附件。");
         err.statusCode = 400;
         throw err;
+      }
+      if (!userText && normalizedAttachments.length > 0) {
+        const allImages = normalizedAttachments.every((a) => a.kind === "image");
+        userText = allImages
+          ? "请查看我刚发送的图片附件，并直接告诉我重点内容或按上下文协助处理。"
+          : "请查看我刚上传到云桌面的附件，先确认文件内容再按需协助处理。";
       }
     }
     if (userText.length > MAX_USER_MESSAGE_CHARS) {
@@ -796,7 +878,9 @@ export function createChatAgent({
       throw err;
     }
 
-    const selectedModel = attachScreen && cfg.visionModel ? cfg.visionModel : cfg.model;
+    const candidateVisionAttachments = normalizedAttachments.filter((a) => Boolean(a.visionDataUrl));
+    const wantsVision = Boolean(attachScreen || candidateVisionAttachments.length > 0);
+    const selectedModel = wantsVision && cfg.visionModel ? cfg.visionModel : cfg.model;
     const capability = classifyChatModelCapability(selectedModel, cfg.provider);
     if (capability.tier === "excluded") {
       emit("error", { message: "该专用模型无法用于桌面对话，请切换推荐模型。" });
@@ -806,6 +890,11 @@ export function createChatAgent({
       emit("error", { message: "仅文本模型不支持图片输入，请取消「附带画面截图」或配置视觉模型（Vision Model）。" });
       return;
     }
+    const visionAttachments = capability.vision === false ? [] : candidateVisionAttachments;
+    const textOnlyAttachmentNotice =
+      candidateVisionAttachments.length > 0 && capability.vision === false
+        ? `当前模型 (${selectedModel}) 为仅文本模型，无法直接识别图片像素；原图已保存到 /workspace/uploads/，可切换视觉模型或让 AI 通过工具处理文件。`
+        : "";
 
     onActivity?.();
     const runEpoch = historyEpoch;
@@ -859,13 +948,35 @@ export function createChatAgent({
       } catch {}
     }
 
-    const activeModel = screenAttached ? selectedModel : cfg.model;
+    const hasVisionInput = Boolean(screenAttached || visionAttachments.length > 0);
+    const activeModel = hasVisionInput ? selectedModel : cfg.model;
+    const publicAttachments = normalizedAttachments.map(stripAttachmentVision);
+    const visionRelSet = new Set(visionAttachments.map((a) => a.relPath));
+
+    let attBlock = "";
+    if (normalizedAttachments.length > 0) {
+      const lines = normalizedAttachments.map((att, idx) => {
+        const kindLabel =
+          att.kind === "image"
+            ? (visionRelSet.has(att.relPath) ? "图片 · 本轮已附带像素可直接视觉识别" : "图片 · 仅文件路径，当前模型未收到像素")
+            : "文件";
+        const meta = [kindLabel, att.mime || null, formatAttachmentSize(att.size) || null].filter(Boolean).join(", ");
+        return `${idx + 1}. ${att.name} -> ${att.path} (${meta})`;
+      });
+      attBlock =
+        "[用户已上传以下附件到云桌面工作区，可直接用 browser(action='upload', path='...') 或 exec 读取处理]\n" +
+        lines.join("\n") +
+        (textOnlyAttachmentNotice ? `\n[注意：${textOnlyAttachmentNotice} 严禁猜测图片内容。]` : "");
+    }
+
+    const promptForLlm = attBlock ? `${attBlock}\n\n${userText}` : userText;
 
     const userPublicEntry = {
       id: `u_${runId.slice(0, 8)}`,
       role: "user",
       content: displayUserText,
       attachedScreen: screenAttached,
+      ...(publicAttachments.length > 0 ? { attachments: publicAttachments } : {}),
       ...(resumeFromHandoff === true ? { resumedFromHandoff: true } : {}),
       ts: Date.now(),
     };
@@ -888,29 +999,43 @@ export function createChatAgent({
     pushPublicMessage(assistantPublicEntry);
 
     const userLlmIndex = llmMessages.length;
-    const storedUserText = screenAttached ? `[已附带当前桌面截图]\n${userText}` : userText;
-    const activeUserContent = screenAttached
-      ? [
-          { type: "text", text: userText },
-          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${screenBase64}` } },
-        ]
-      : userText;
+    const storedUserText = screenAttached ? `[已附带当前桌面截图]\n${promptForLlm}` : promptForLlm;
+    let activeUserContent = promptForLlm;
+    if (hasVisionInput) {
+      const parts = [{ type: "text", text: promptForLlm }];
+      if (screenAttached) {
+        parts.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${screenBase64}` } });
+      }
+      for (const att of visionAttachments) {
+        parts.push({ type: "image_url", image_url: { url: att.visionDataUrl } });
+      }
+      activeUserContent = parts;
+    }
 
     llmMessages.push({ role: "user", content: activeUserContent });
+
+    const sessionNotices = [];
+    if (externalHandoffWaiting) {
+      sessionNotices.push("当前存在外部 handoff 等待中，未自动接管控制权；请先完成桌面操作并点击「Return to Agent」。");
+    }
+    if (textOnlyAttachmentNotice) {
+      sessionNotices.push(textOnlyAttachmentNotice);
+    }
 
     emit("session", {
       runId,
       provider: cfg.provider,
       model: activeModel,
       attachedScreen: screenAttached,
+      ...(publicAttachments.length > 0 ? { attachments: publicAttachments, visionAttachmentsCount: visionAttachments.length } : {}),
       autoTakeover,
       ...(externalHandoffWaiting
         ? {
             externalHandoffWaiting: true,
             waitingCount: externalWaitingCount,
-            notice: "当前存在外部 handoff 等待中，未自动接管控制权；请先完成桌面操作并点击「Return to Agent」。",
           }
         : {}),
+      ...(sessionNotices.length > 0 ? { notice: sessionNotices.join(" ") } : {}),
     });
 
     let iterations = 0;
@@ -948,7 +1073,7 @@ export function createChatAgent({
           signal: controller.signal,
           fetchImpl,
           secrets,
-          screenAttached,
+          screenAttached: hasVisionInput,
           onDelta: (chunk) => {
             assistantPublicEntry.content += chunk;
             appendAssistantTextSegment(assistantPublicEntry, chunk);
