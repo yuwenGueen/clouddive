@@ -161,7 +161,7 @@ test("createStickyModifiers and resolveStickyKeyChord send JumpServer-style comb
 test("REMOTE_SHORTCUT_PRESETS all map to valid X11 keysyms and viewer wires guards with zero innerHTML", () => {
   assert.ok(REMOTE_SHORTCUT_PRESETS.length >= 10);
   for (const preset of REMOTE_SHORTCUT_PRESETS) {
-    assert.ok(preset.id && preset.label && preset.hint);
+    assert.ok(preset.id && preset.name && preset.label && preset.hint);
     if (preset.keys) {
       assert.ok(normalizeKeyChord(preset.keys));
     } else {

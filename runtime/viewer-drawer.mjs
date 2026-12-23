@@ -393,7 +393,7 @@ export function createToolDrawerController({
     if (drawerKeyboardLockStatus) {
       if (!sc.keyboardLockSupported) {
         drawerKeyboardLockStatus.textContent =
-          "当前浏览器不支持全屏 Keyboard Lock（仅 Chrome/Edge 支持）；请使用顶部「Keys」组合键与粘滞修饰键面板安全发送 Ctrl+W / Alt+Tab。";
+          "当前浏览器不支持全屏直通（仅 Chrome/Edge 支持）；请用顶部「快捷键」面板一键发送，或点「按住组合」再敲键盘。";
       } else if (sc.keyboardLockActive) {
         drawerKeyboardLockStatus.textContent =
           "当前已激活直通：Ctrl/Cmd+W/T/N/R/Tab 与 Esc 正直达云端桌面（长按 Esc 可退出全屏）。";

@@ -470,8 +470,15 @@
     border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px;
     background: rgba(30, 41, 59, 0.9); color: #e2e8f0;
     font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 5px;
     transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
   }
+  #shortcutPad .sc-name { color: #f1f5f9; font-weight: 600; }
+  #shortcutPad .sc-key {
+    font-size: 10px; font-weight: 500; color: #94a3b8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  #shortcutPad button:hover .sc-key { color: #cbd5e1; }
   #shortcutPad button:hover {
     background: rgba(51, 65, 85, 0.96); border-color: rgba(148, 163, 184, 0.48); color: #fff;
   }
@@ -1251,7 +1258,7 @@
     <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
     <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
-    <button id="kbBtn" type="button" class="secondary" title="快捷键与防冲突组合键面板（支持粘滞 Ctrl/Alt/Shift/Super 与一键发送 Ctrl+W / Alt+Tab 等）">Keys</button>
+    <button id="kbBtn" type="button" class="secondary" title="快捷键面板：一键发送关标签/新标签/切窗口，或先点「按住组合」再敲键盘，绝不误关本机标签页">快捷键</button>
     <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
   </div>
 </div>
@@ -1491,7 +1498,7 @@
       <div class="drawer-card">
         <div class="drawer-card-title">
           <span>防误关与远程快捷键</span>
-          <button id="drawerOpenKeysBtn" type="button" class="drawer-btn mini">打开 Keys 面板</button>
+          <button id="drawerOpenKeysBtn" type="button" class="drawer-btn mini">打开快捷键面板</button>
         </div>
         <label class="drawer-toggle-row">
           <span>
@@ -1535,31 +1542,31 @@
   </div>
   <div id="shortcutPad" role="toolbar" aria-label="Remote shortcut combinations and sticky modifiers">
     <div class="shortcut-row" id="stickyModRow">
-      <span class="shortcut-row-label">粘滞键</span>
-      <button type="button" class="sticky-mod" data-sticky="ctrl" data-remote-key="1" title="点亮后敲键盘任意键（如 W）即发送 Ctrl+W 到云端，绝不误关本机标签页">Ctrl</button>
-      <button type="button" class="sticky-mod" data-sticky="alt" data-remote-key="1" title="点亮后敲键盘任意键（如 Tab / F4）即发送 Alt+… 到云端">Alt</button>
-      <button type="button" class="sticky-mod" data-sticky="shift" data-remote-key="1" title="点亮后可与 Ctrl/Alt 叠发 Shift 组合键">Shift</button>
-      <button type="button" class="sticky-mod" data-sticky="super" data-remote-key="1" title="点亮后发送 Super/Win 组合键到云端">Super</button>
-      <button type="button" id="stickyClearBtn" data-remote-key="1" hidden title="清除已按住的粘滞修饰键">清除</button>
+      <span class="shortcut-row-label" title="先点亮这里的键，再敲你电脑键盘上的字母，就能只发给云电脑、不触发本机浏览器">按住组合</span>
+      <button type="button" class="sticky-mod" data-sticky="ctrl" data-remote-key="1" title="先点亮 Ctrl，再敲键盘 W 即可关闭云端标签页，不会误关本机页面">Ctrl</button>
+      <button type="button" class="sticky-mod" data-sticky="alt" data-remote-key="1" title="先点亮 Alt，再敲 Tab 切换云端窗口、敲 F4 关闭云端窗口">Alt</button>
+      <button type="button" class="sticky-mod" data-sticky="shift" data-remote-key="1" title="可与 Ctrl 或 Alt 一起点亮，再敲键盘发三键组合">Shift</button>
+      <button type="button" class="sticky-mod" data-sticky="super" data-remote-key="1" title="云端 Linux 的 Win / Super 键（对应 Mac 的 Command 键位置）">Win键</button>
+      <button type="button" id="stickyClearBtn" data-remote-key="1" hidden title="取消当前按住的修饰键">取消</button>
       <span id="shortcutGuardPill" class="shortcut-status-pill" title="当前防误关与按键直通状态">防误关已开</span>
     </div>
     <div class="shortcut-row" id="shortcutComboRow">
-      <span class="shortcut-row-label">组合键</span>
+      <span class="shortcut-row-label">一键发送</span>
     </div>
   </div>
   <div id="mobileBar" role="toolbar" aria-label="Mobile quick actions">
-    <button type="button" data-key="Escape" data-remote-key="1">Esc</button>
-    <button type="button" data-key="Return" data-remote-key="1">Enter</button>
-    <button type="button" data-key="BackSpace" data-remote-key="1">⌫</button>
-    <button type="button" data-key="Tab" data-remote-key="1">Tab</button>
+    <button type="button" data-key="Escape" data-remote-key="1" title="取消 / 关闭弹窗 (Esc)">Esc</button>
+    <button type="button" data-key="Return" data-remote-key="1" title="回车确认 (Enter)">回车</button>
+    <button type="button" data-key="BackSpace" data-remote-key="1" title="退格删除 (Backspace)">⌫ 退格</button>
+    <button type="button" data-key="Tab" data-remote-key="1" title="切换焦点 / 缩进 (Tab)">Tab</button>
     <button type="button" id="barImeBtn" class="accent">粘贴/输中文</button>
     <button type="button" id="barVoiceBtn" style="display:none">🎙️ 语音</button>
     <button type="button" id="barZoomBtn">2x</button>
     <button type="button" id="barLandscapeBtn">↻ 横屏</button>
     <button type="button" id="barFullscreenBtn">⛶ 全屏</button>
-    <button type="button" data-key="Page_Up" data-remote-key="1">PgUp</button>
-    <button type="button" data-key="Page_Down" data-remote-key="1">PgDn</button>
-    <button type="button" id="barCloseBtn" aria-label="Hide bar">✕</button>
+    <button type="button" data-key="Page_Up" data-remote-key="1" title="向上翻页 (Page Up)">上翻页</button>
+    <button type="button" data-key="Page_Down" data-remote-key="1" title="向下翻页 (Page Down)">下翻页</button>
+    <button type="button" id="barCloseBtn" aria-label="Hide bar" title="收起快捷键栏">✕</button>
   </div>
 </div>
 <div id="lifecycleBackdrop" role="status" aria-live="polite">
@@ -3981,13 +3988,13 @@ function updateShortcutGuardUi() {
   }
   if (shortcutGuardPill) {
     if (keyboardLockActive) {
-      shortcutGuardPill.textContent = "⌨ 全屏直通中 · 长按 Esc 退出";
+      shortcutGuardPill.textContent = "⌨ 全屏直通中 · 长按 Esc 退全屏";
       shortcutGuardPill.className = "shortcut-status-pill active";
     } else if (stickyActive) {
-      shortcutGuardPill.textContent = `已按住 ${stickyLabel} · 请敲目标键`;
+      shortcutGuardPill.textContent = `已按住 ${stickyLabel} · 直接敲字母发往云端（不触发本机）`;
       shortcutGuardPill.className = "shortcut-status-pill active";
     } else if (unloadGuardEnabled) {
-      shortcutGuardPill.textContent = hasKeyboardLockApi ? "防误关已开 · 全屏自动直通" : "防误关已开 · 点组合键发远端";
+      shortcutGuardPill.textContent = hasKeyboardLockApi ? "防误关已开 · 全屏自动直通" : "防误关已开 · 点下面按钮发云端";
       shortcutGuardPill.className = "shortcut-status-pill";
     } else {
       shortcutGuardPill.textContent = "防误关已关";
@@ -3998,12 +4005,12 @@ function updateShortcutGuardUi() {
     if (stickyActive && lifecyclePhase === "running") {
       kbdLockBadge.hidden = false;
       kbdLockBadge.className = "sticky";
-      kbdLockBadge.textContent = `⌨ ${stickyLabel}+…`;
-      kbdLockBadge.title = `已按住粘滞键 ${stickyLabel}，敲键盘任意键将发往云端；点击清除`;
+      kbdLockBadge.textContent = `⌨ 按住 ${stickyLabel}`;
+      kbdLockBadge.title = `已按住 ${stickyLabel}，敲键盘任意键将发往云端；点击取消`;
     } else if (keyboardLockActive && lifecyclePhase === "running") {
       kbdLockBadge.hidden = false;
       kbdLockBadge.className = "";
-      kbdLockBadge.textContent = "⌨ 直通";
+      kbdLockBadge.textContent = "⌨ 全屏直通";
       kbdLockBadge.title = "全屏按键直通已开启：Ctrl/Cmd+W/T/N/R/Tab 与 Esc 直达云端；长按 Esc 退出全屏，点击可打开快捷键面板";
     } else {
       kbdLockBadge.hidden = true;
@@ -4122,7 +4129,14 @@ if (shortcutComboRow) {
     if (preset.keys) btn.dataset.hotkey = preset.keys;
     if (preset.key) btn.dataset.key = preset.key;
     btn.title = `${preset.hint}（${preset.label}）`;
-    btn.textContent = preset.label;
+    const nameEl = document.createElement("span");
+    nameEl.className = "sc-name";
+    nameEl.textContent = preset.name || preset.label;
+    const keyEl = document.createElement("span");
+    keyEl.className = "sc-key";
+    keyEl.textContent = preset.label;
+    btn.appendChild(nameEl);
+    btn.appendChild(keyEl);
     if (preset.id === "cad" || preset.id === "close_win") {
       btn.className = "danger-combo";
     }
@@ -4134,7 +4148,7 @@ if (shortcutComboRow) {
       const actionPayload = preset.keys
         ? { action: "hotkey", keys: preset.keys }
         : { action: "key", key: preset.key };
-      sendRemoteShortcutAction(actionPayload, preset.label);
+      sendRemoteShortcutAction(actionPayload, `${preset.name || ""} (${preset.label})`.trim());
     });
     shortcutComboRow.appendChild(btn);
   }
@@ -4167,7 +4181,7 @@ kbdLockBadge?.addEventListener("click", (e) => {
   e.stopPropagation();
   if (stickyModifiers.isAnyActive()) {
     clearStickyModifiers();
-    showToast("已清除粘滞修饰键", 1200);
+    showToast("已取消按住的组合键", 1200);
   } else {
     setMobileBarOpen(!mobileBarOpen);
   }

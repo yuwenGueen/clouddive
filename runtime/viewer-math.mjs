@@ -26,17 +26,17 @@ export const KEYBOARD_LOCK_CODES = Object.freeze([
 ]);
 
 export const REMOTE_SHORTCUT_PRESETS = Object.freeze([
-  { id: "close_tab", label: "Ctrl+W", keys: "ctrl+w", hint: "关闭云端标签页" },
-  { id: "new_tab", label: "Ctrl+T", keys: "ctrl+t", hint: "新建云端标签页" },
-  { id: "reopen_tab", label: "Ctrl+Shift+T", keys: "ctrl+shift+t", hint: "恢复已关标签页" },
-  { id: "reload_tab", label: "Ctrl+R", keys: "ctrl+r", hint: "刷新云端页面" },
-  { id: "next_tab", label: "Ctrl+Tab", keys: "ctrl+Tab", hint: "切换云端标签页" },
-  { id: "switch_win", label: "Alt+Tab", keys: "alt+Tab", hint: "切换云端窗口" },
-  { id: "close_win", label: "Alt+F4", keys: "alt+F4", hint: "关闭云端窗口" },
-  { id: "open_term", label: "Ctrl+Alt+T", keys: "ctrl+alt+t", hint: "打开云端终端" },
-  { id: "focus_url", label: "Ctrl+L", keys: "ctrl+l", hint: "聚焦云端地址栏" },
-  { id: "super_key", label: "Super", key: "super", hint: "云端桌面菜单键" },
-  { id: "cad", label: "Ctrl+Alt+Del", keys: "ctrl+alt+Delete", hint: "发送 Ctrl+Alt+Del" },
+  { id: "close_tab", name: "关标签", label: "Ctrl+W", keys: "ctrl+w", hint: "关闭云端浏览器当前标签页" },
+  { id: "new_tab", name: "新标签", label: "Ctrl+T", keys: "ctrl+t", hint: "在云端浏览器新建标签页" },
+  { id: "reopen_tab", name: "恢复标签", label: "Ctrl+⇧+T", keys: "ctrl+shift+t", hint: "恢复刚才误关的云端标签页" },
+  { id: "reload_tab", name: "刷新", label: "Ctrl+R", keys: "ctrl+r", hint: "刷新云端当前网页" },
+  { id: "next_tab", name: "切标签", label: "Ctrl+Tab", keys: "ctrl+Tab", hint: "切换到下一个云端标签页" },
+  { id: "switch_win", name: "切窗口", label: "Alt+Tab", keys: "alt+Tab", hint: "切换云端桌面上的应用窗口" },
+  { id: "close_win", name: "关窗口", label: "Alt+F4", keys: "alt+F4", hint: "关闭当前云端应用窗口" },
+  { id: "open_term", name: "开终端", label: "Ctrl+Alt+T", keys: "ctrl+alt+t", hint: "打开云端命令行终端" },
+  { id: "focus_url", name: "地址栏", label: "Ctrl+L", keys: "ctrl+l", hint: "快速选中云端浏览器地址栏" },
+  { id: "super_key", name: "桌面菜单", label: "Win", key: "super", hint: "打开云端桌面系统菜单（Super/Win 键）" },
+  { id: "cad", name: "系统中断", label: "Ctrl+Alt+Del", keys: "ctrl+alt+Delete", hint: "发送系统级 Ctrl+Alt+Del 组合键" },
 ]);
 
 export function shouldGuardPageUnload({
