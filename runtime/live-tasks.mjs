@@ -25,7 +25,7 @@ function compactBatchStepResults(steps) {
   return steps.slice(0, 40).map((s) => {
     if (!s || typeof s !== "object") return s;
     const out = {};
-    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "status", "handled", "accepted", "dialog", "error"]) {
+    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "status", "handled", "accepted", "dialog", "popups", "download", "error"]) {
       if (s[k] !== undefined && s[k] !== null && s[k] !== "") out[k] = s[k];
     }
     if (s.value !== undefined) {
@@ -64,9 +64,15 @@ export function receipt(result) {
   const ok = !handoff && !timedOut && (result?.httpStatus ?? 200) < 400 && (exitCode ?? 0) === 0 &&
     result?.ok !== false && inner?.ok !== false && !inner?.error && !result?.error &&
     (inner?.ok === true || result?.ok === true || exitCode === 0);
+  const browserContext = {};
+  for (const key of ["popups", "tabsSummary", "download", "target"]) {
+    const value = inner?.[key] ?? result?.[key];
+    if (value !== undefined) browserContext[key] = value;
+  }
   if (!ok) {
     if (handoff) {
       const errOut = {
+        ...browserContext,
         ok: false,
         handoff: true,
         error: "Human currently holds desktop control (409/125). Wait for Return to Agent.",
@@ -92,7 +98,7 @@ export function receipt(result) {
       ((result?.httpStatus ?? 200) >= 400 ? `Tool request failed (HTTP ${result.httpStatus})` : "") ||
       "Missing successful tool receipt"
     ).slice(0, 500);
-    const errOut = { ok: false, handoff: false, error };
+    const errOut = { ...browserContext, ok: false, handoff: false, error };
     if (exitCode !== undefined) errOut.exitCode = exitCode;
     if (timedOut) errOut.timedOut = true;
     const trimmedStderr = truncateTail(rawStderr, 1500);
@@ -122,7 +128,7 @@ export function receipt(result) {
     }
     return errOut;
   }
-  const payload = { ...inner, ok: true };
+  const payload = { ...browserContext, ...inner, ok: true };
   delete payload.timing;
   // snapshot already contains numbered refs. Do not send the entire DOM twice.
   if (payload.snapshot) {

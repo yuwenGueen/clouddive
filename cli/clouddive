@@ -10501,9 +10501,9 @@ MCP_TOOLS = [
         "name": "clouddive_browser",
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
-            "Supports open, snapshot (scope='full_page'|'viewport'), read, click, fill, type, press, scroll, "
+            "Supports open, snapshot (scope='full_page'|'full'|'viewport'|'subtree'), read, click, fill, type, press, scroll, "
             "eval, screenshot, tabs, switch_tab, close_tab, back, forward, reload, wait (state='visible'|'hidden', "
-            "url, selector, text, ref, role), dialog (accept/dismiss alert/confirm/prompt without deadlocks), "
+            "url, condition, target, selector, text, ref, role), dialog (accept/dismiss alert/confirm/prompt without deadlocks), "
             "fetch (in-page window.fetch reusing active login cookies), hover, select, upload, pdf, and batch "
             "(run up to 40 consecutive browser steps locally in one call with live cursor overlays and "
             "per-step 409/125 human-takeover preemption). "
@@ -10536,11 +10536,17 @@ MCP_TOOLS = [
                 },
                 "url": {"type": "string", "description": "Target URL for action=open/fetch (relative /path or http(s)://), or URL substring/prefix for action=wait."},
                 "ref": {"type": "integer", "description": "Element reference number from the latest snapshot."},
+                "target": {"type": "string", "description": "Element locator: @21, ref=21, text=partial, text=\"exact\", loc=role:button[name='Save'], loc=href:..., css=..., :has-text(...) or >> nth=N."},
                 "selector": {"type": "string", "description": "CSS selector for click/type/hover/select/upload/wait."},
                 "role": {"type": "string", "description": "ARIA role locator (e.g. button, link, textbox; supports cross-iframe fallback)."},
                 "name": {"type": "string", "description": "Accessible name paired with role locator."},
                 "exact": {"type": "boolean", "description": "Require exact accessible name match when using role+name (default false)."},
-                "scope": {"type": "string", "enum": ["full_page", "viewport"], "description": "Snapshot scope: 'full_page' (default) or 'viewport' (visible elements only)."},
+                "scope": {"type": "string", "enum": ["full_page", "full", "viewport", "subtree"], "description": "Snapshot full page, visible viewport or subtree under root."},
+                "root": {"type": "string", "description": "Subtree or iframe root ref (e.g. @12) or selector."},
+                "condition": {"type": "string", "description": "JavaScript expression that must become truthy for wait."},
+                "follow_popup": {"type": "boolean", "description": "Switch to a tab opened by click, press or batch."},
+                "label": {"type": "string", "description": "Short 3–6 word cursor action label, compatible with intent."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute container paths under /workspace or /tmp for upload."},
                 "state": {"type": "string", "enum": ["visible", "hidden"], "description": "Target state for action=wait: 'visible' (default) or 'hidden'."},
                 "text": {"type": "string", "description": "Visible text to click or wait for."},
                 "value": {"type": "string", "description": "Text to type or option value to select."},
@@ -11592,6 +11598,8 @@ def cmd_browser(cfg, args):
         elif action == "snapshot":
             if getattr(args, "scope", None):
                 payload["scope"] = args.scope
+            if getattr(args, "root", None):
+                payload["root"] = args.root
         elif action == "click":
             if args.ref is not None:
                 payload["ref"] = args.ref
@@ -11614,6 +11622,8 @@ def cmd_browser(cfg, args):
             if args.target is None:
                 raise CloudDiveError(f"browser {action} requires text")
             payload["value"] = args.target
+            if getattr(args, "clear", False):
+                payload["clear"] = True
             if args.ref is not None:
                 payload["ref"] = args.ref
             if args.selector:
@@ -11652,6 +11662,8 @@ def cmd_browser(cfg, args):
             payload["action"] = "evaluate"
             payload["script"] = args.target
         elif action == "wait":
+            if getattr(args, "condition", None):
+                payload["condition"] = args.condition
             if args.ref is not None:
                 payload["ref"] = args.ref
             if args.selector:
@@ -11747,7 +11759,9 @@ def cmd_browser(cfg, args):
                 payload["name"] = args.name
             if getattr(args, "exact", False):
                 payload["exact"] = True
-            if args.target:
+            if getattr(args, "files", None):
+                payload["files"] = args.files
+            elif args.target:
                 payload["paths"] = [p.strip() for p in args.target.split(",") if p.strip()]
         elif action == "switch_tab":
             if args.index is not None:
@@ -11787,6 +11801,12 @@ def cmd_browser(cfg, args):
                 payload["continue_on_error"] = True
         if getattr(args, "timeout_ms", None) is not None and "timeout_ms" not in payload:
             payload["timeout_ms"] = args.timeout_ms
+        if getattr(args, "element_target", None):
+            payload["target"] = args.element_target
+        if getattr(args, "follow_popup", False):
+            payload["follow_popup"] = True
+        if getattr(args, "label", None):
+            payload["label"] = args.label
         if args.observe_current:
             payload["observe_current"] = True
         if args.screenshot:
@@ -13067,6 +13087,11 @@ def build_parser():
         ],
     )
     p_br.add_argument("target", nargs="?", default=None)
+    p_br.add_argument("--target", dest="element_target", help="Element locator: @21, ref=21, text=..., loc=role:..., loc=href:... or css=...")
+    p_br.add_argument("--label", help="Short 3–6 word cursor action label")
+    p_br.add_argument("--follow-popup", action="store_true", help="Switch to the tab opened by click, press or batch")
+    p_br.add_argument("--files", nargs="+", action="extend", help="Upload container files under /workspace or /tmp")
+    p_br.add_argument("--clear", action="store_true", help="Clear the field before typing")
     p_br.add_argument("--payload", default="{}")
     p_br.add_argument("--steps", default=None, help="JSON array of step objects (max 40) for action=batch")
     p_br.add_argument("--continue-on-error", dest="continue_on_error", action="store_true", help="Continue executing remaining steps in action=batch if one fails")
@@ -13076,7 +13101,9 @@ def build_parser():
     p_br.add_argument("--role", default=None, help="ARIA role locator (e.g. button, link, textbox; supports cross-iframe fallback)")
     p_br.add_argument("--name", default=None, help="Accessible name paired with --role")
     p_br.add_argument("--exact", action="store_true", help="Exact accessible name match with --role --name")
-    p_br.add_argument("--scope", choices=["full_page", "viewport"], default=None, help="Snapshot scope (default: full_page; use viewport for visible elements only)")
+    p_br.add_argument("--scope", choices=["full_page", "full", "viewport", "subtree"], default=None, help="Snapshot full page, viewport or subtree")
+    p_br.add_argument("--root", help="Subtree or iframe root ref or selector for snapshot")
+    p_br.add_argument("--condition", help="JavaScript expression to wait for a truthy result")
     p_br.add_argument("--state", choices=["visible", "hidden"], default=None, help="Wait state for action=wait (visible or hidden)")
     p_br.add_argument("--url-wait", dest="url_wait", default=None, help="URL substring/prefix to wait for when action=wait")
     p_br.add_argument("--text", default=None)

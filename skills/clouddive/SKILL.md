@@ -142,6 +142,11 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      # 或显式指定唯一前缀路径，避免多 Bot 并发互相覆盖：
      clouddive browser open "https://example.com" --screenshot --out /tmp/clouddive-<project>-<bot>-page.jpg
      clouddive browser snapshot --scope viewport   # 复杂长页仅采当前视口元素降噪省 Token（默认 full_page）
+     clouddive browser snapshot --scope subtree --root '@12'  # 已观察到的弹窗或 iframe
+     clouddive browser click --target 'text="查看详情"' --follow-popup --label "查看订单详情"
+     clouddive browser type "上海" --target '@21' --clear --submit
+     clouddive browser wait --condition 'document.readyState === "complete"'
+     clouddive browser upload --target '@9' --files /workspace/report.pdf /tmp/notes.txt
      clouddive browser click --ref 5 --intent "打开登录入口"
      clouddive browser click --role button --name "登录" --exact
      clouddive browser fill "hello world" --ref 8 --submit
@@ -153,9 +158,12 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
      clouddive browser switch_tab 0
      clouddive browser eval "document.title"
      # 多步确定性网页操作优先用 batch 一次连跑（最多 40 步，支持串联 dialog/fetch/条件 wait，每步实时光标反馈且支持 409/125 秒级急停）：
-     clouddive browser batch --steps '[{"action":"click","role":"button","name":"删除"},{"action":"dialog","accept":true},{"action":"wait","state":"hidden","selector":".spin"},{"action":"read"}]' --continue-on-error
+     clouddive browser batch --steps '[{"action":"type","target":"@21","value":"上海","clear":true,"submit":true},{"action":"click","target":"@24","label":"查询可用车次"},{"action":"snapshot","scope":"viewport"}]'
      ```
-     - **多步连跑、Wave 2 浏览器原语、跨 `iframe` 与按需 CDP detach**：`browser batch`（CLI `--steps` / MCP `clouddive_browser(action="batch", steps=[...], continue_on_error=...)`）可一次连续执行最多 40 步（禁止嵌套 `batch`，盲等 `wait` 限 `0..10s`，条件 `wait` 支持 `timeout_seconds` 至 `30s`）；`wait` 支持 `state="visible"|"hidden"`（兼容 `selector`/`text`/`ref`/`role` 与跨 `iframe`）及 `url` 匹配；页面幂等挂载防死锁 JS 弹窗捕获（`click`/`fill`/`press`/`open` 触发 `alert`/`confirm`/`prompt` 时立即返回 `dialog: { pending: true, type, message, defaultValue }` 不卡锁，用 `browser dialog` 可控处理）；`browser fetch` 在当前页上下文发起原生同源 `window.fetch()`（拒绝 `file://`/`javascript:`/`data:`，24k 字符安全截断、二进制仅返元信息）；`snapshot` 支持 `scope="viewport"|"full_page"`（默认 `full_page`）并递归覆盖可见子 `iframe`（零 DOM 属性污染、嵌套偏移换算、`role`+`name`/`selector`/`text` 跨 `iframe` 自动降级查找）；人工接管 / `handoff` 及空闲超 `CLOUDDIVE_CDP_IDLE_DETACH_MS`（默认 `45000`ms，`0`/`off` 关闭）自动调用 `browser.detach` 释放 CDP 连接但不关 Chrome，下次调用毫秒无感重连。
+     - **同页连跑**。优先用 `browser batch` 或 MCP `clouddive_browser(action="batch", steps=[...])` 合并填表、点击、条件等待和最后观察。最多 40 步，不嵌套。仅在中间结果决定后续分支时拆开。12306、携程、飞猪和搜索建议等自动补全框用 `type(clear=true, submit=true)` 触发真实 keyup 和回车，核实选中项，别只用 `fill`。
+     - **先观察再定位**。优先 `snapshot(scope='viewport')`，弹窗或 iframe 用 `snapshot(scope='subtree', root='@12')`，必要时用 `full_page`（别名 `full`）。用最新快照替换示例目标。`target` 支持 `@21`、`ref=21`、`text=部分`、`text="精确"`、`loc=role:button[name='查询']`、`loc=href:...`、`css=...`、`:has-text(...)`、`>> nth=N`，兼容原有 `ref/selector/role+name/text`。上传的 `files` 仅用容器内 `/workspace` 或 `/tmp` 下的文件，旧 `paths` 仍可用。
+     - **等待和纠错**。`wait` 只等已知元素出现或消失（`state='hidden'`）、已知 URL 变化或明确 JS `condition`（`timeout_seconds` 最多 30 秒），严禁猜测选择器或 URL。点击后检查 `popups` 与 `tabsSummary` 的 `newFrom`，立即 `switch_tab` 查看新页，或对 click、press、batch 预设 `follow_popup=true`。下载路径看 `download`。click/fill/type/hover 自动滚动，无需预先 scroll。遇遮挡先关闭浮层、按 Escape 或选中候选项。关键操作可附 3–6 词中文 `label`，不要包含输入值。
+     - **会话和交接**。遇 `dialog.pending=true` 用 `browser dialog` 处理原生弹窗。`browser fetch` 复用登录态发起同源请求。人工接管或空闲超 `CLOUDDIVE_CDP_IDLE_DETACH_MS`（默认 45000 ms，0/off 关闭）自动 `browser.detach` 释放连接并保留 Chrome，下次操作自动重连。AI 对话默认每轮最多 40 次工具迭代（`CLOUDDIVE_CHAT_MAX_ITERATIONS` 可调 1–100），同一调用连续失败两次提示换策略，三次停止。成功或更换操作参数后重新计数。
      - **全渠道默认附带页面摘要与可交互 `ref`**：`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload` 默认自动带回精简正文摘录 `excerpt`（约 1200 字）和视口优先的前 ~30 个核心可交互 `elements`（含已刷新 `window.__cdRefMap` 与跨 `iframe` 引用表的有效 `ref`，可直接紧接 `click --ref` / `fill --ref`，免去每次操作后再多跑一轮 `snapshot`）；若脚本只需极简输出，可传 CLI `--no-context`、MCP `include_context: false` 或 REST `include_context: false` 按需关闭。
      - **拟人缓动光标与克制自动标注**：日常 `browser` 交互（`click`/`fill`/`type`/`hover`/`select`/`scroll` 及 `batch` 各步在未传 `--intent` 时）克制地仅推送拟人三次缓动滑行 AI 光标 + 3~12 字微标签 + 柔蓝点击光晕（不弹顶部大横幅/大高亮框挡内容，`fill`/`type` 绝不回显明文），同时完整保留显式 `--intent`、`open`/`new_tab` 导航轻提示（脱敏为 `origin + pathname`）、显式 `POST /overlay` 与 `handoff` 警告条；支持可选 `--intent "<步骤说明>"`（MCP `clouddive_browser` 同名参数 `intent`）与单次静默 `--quiet`（MCP `quiet: true` / API `quiet` 或 `no_overlay`；容器级可设 `CLOUDDIVE_AUTO_OVERLAY=0`，Viewer 端支持 `?overlay=0` 与抽屉开关，且始终保留 `handoff` 警告条）。
    - **全桌面跨软件 GUI（`openbox` + `tint2` + `xfce4-terminal` + `pcmanfm` + `mousepad` + `fcitx5` 中文输入法，`:99` 默认 `1280×800`，支持 `--resolution` 配置）**：

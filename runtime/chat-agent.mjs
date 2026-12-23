@@ -2,9 +2,10 @@
 // Zero-dependency OpenAI-compatible streaming multi-step ReAct Chat Agent for CloudDive.
 // NEVER exposed under CLIENT_VIEWER_MODULES. Keeps history strictly in memory (never writes /workspace or Release).
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   COPILOT_FUNCTION_DECLARATIONS,
+  browserGuidance,
   buildLocalTaskContext,
   normalizeCopilotToolCall,
   safeJsonParse,
@@ -13,10 +14,47 @@ import {
 import { receipt } from "./live-tasks.mjs";
 import { classifyChatModelCapability, redactChatSecrets } from "./chat-secrets.mjs";
 
-export const MAX_CHAT_ITERATIONS = 12;
+export const MAX_CHAT_ITERATIONS = 40;
 export const MAX_CHAT_HISTORY_MESSAGES = 40;
 const MAX_USER_MESSAGE_CHARS = 32_000;
 const MAX_TOOL_CONTENT_CHARS = 12_000;
+
+const LOOP_WARNING = "相同调用已连续失败 2 次，请勿原样重试。根据报错改策略或参数。网页操作请检查 popups、tabsSummary 和遮挡浮层，用 snapshot(scope='viewport') 或 snapshot(scope='subtree', root=已知目标) 核实元素，联想框用 type(clear=true, submit=true) 替代 fill。";
+
+function iterationLimit(value) {
+  const n = Number(value);
+  if (!String(value ?? "").trim() || !Number.isFinite(n)) return MAX_CHAT_ITERATIONS;
+  return Math.max(1, Math.min(100, Math.trunc(n)));
+}
+
+// Cursor captions do not change the action. Keep nested data (e.g. request headers)
+// and array order significant, but never retain input values in the retry counter.
+function failureSignature(name, args) {
+  function browserStep(step) {
+    if (!step || typeof step !== "object") return step;
+    const { label, intent, ...params } = step;
+    if (Array.isArray(params.steps)) params.steps = params.steps.map(browserStep);
+    return params;
+  }
+  const normalized = name === "browser" || name === "desktop" ? browserStep(args) : args;
+  const canonical = JSON.stringify([name, normalized], (_, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+  return createHash("sha256").update(canonical).digest("hex");
+}
+
+function redactFailure(error, args, secrets) {
+  let message = redactChatSecrets(error, secrets);
+  // A browser or driver error can quote the failed input verbatim.
+  const steps = Array.isArray(args.steps) ? args.steps : [args];
+  for (const step of steps) {
+    if (!["type", "fill", "dialog"].includes(step?.action)) continue;
+    const input = step.prompt_text ?? step.value ?? step.content ?? step.text;
+    if (typeof input === "string" && input) message = message.replaceAll(input, "[REDACTED]");
+  }
+  return message;
+}
 
 export function buildChatCompletionsUrl(baseUrl) {
   const clean = String(baseUrl || "").trim().replace(/\/+$/, "");
@@ -44,9 +82,8 @@ export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
     "5. 持久化 CLI 路径：手动下载或安装的 CLI 二进制文件优先放到 `/workspace/.clouddive/local/bin/`（已在 `PATH` 中且会随加密存档持久化），避免装到容器重启会被清空的 `/usr/local/bin/`。\n" +
     "6. 阻塞式 OAuth / 扫码登录：执行会阻塞等待回调的登录命令（如 `lark-cli config init --new`、`gh auth login` 等）时，必须后台保活并重定向日志（例如 `nohup <cmd> > /tmp/auth.log 2>&1 </dev/null & sleep 2 && cat /tmp/auth.log`），拿到授权链接后用 `browser(action='open')` 打开并调用 `control(action='user')` 交给人扫码，严禁用 `timeout` 杀掉轮询进程。\n" +
     "7. 高效读取项目文档：读取开源项目 README / Releases / 文档数据时，优先使用 `exec` 配合 `curl` 调用 GitHub API / `raw.githubusercontent.com`，或直接用 `browser(action='read')`，不要在复杂网页文件树里连续盲点 `ref` 消耗迭代步数。\n" +
-    "8. 浏览器批量连跑与精准原语（告别一步一停与盲等）：面对「依次点击多个频道/标签、连续打开-浏览-关闭多个条目、批量填表翻页」等确定性多步网页操作，**优先使用 `browser(action='batch', steps=[...])`** 一次性下发整串动作（最多 40 步，容器本地毫秒连跑并实时展示光标轨迹，仅末步采集上下文）；" +
-    "在复杂长页面优先传 `browser(action='snapshot', scope='viewport')` 仅采集当前视口元素以大幅降噪省 Token，或用无障碍定位 `role`+`name`（自动跨 `iframe` 回退）；" +
-    "优先用状态等待 `browser(action='wait', state='visible'|'hidden', selector/text/ref/role/url=...)` 替代死等 `sleep`；" +
+    "8. 浏览器操作：" + browserGuidance() +
+    "也可用 role+name 跨 iframe 定位。" +
     "若回执出现 `dialog: { pending: true }`（JS 原生 `alert/confirm/prompt`），用 `browser(action='dialog', accept=true|false, prompt_text=...)` 可控处理；" +
     "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。\n" +
     "9. 截图工具只返回文件路径，你看不到图像像素。严禁根据 desktop(action='screenshot') 或 browser(action='screenshot') 猜测画面。只有本轮消息实际附带的图片才可用于视觉判断。\n" +
@@ -149,16 +186,24 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
     if (act === "dialog") {
       return args.accept === false ? "dismiss" : "accept";
     }
-    if (act === "snapshot" && args.scope === "viewport") {
-      return "viewport";
+    if (act === "snapshot" && args.scope) {
+      return clean(args.scope === "subtree" ? `subtree ${args.root ?? args.target ?? ""}` : args.scope, 80);
+    }
+    if (act === "upload") {
+      const files = args.files ?? args.paths;
+      const target = args.target ?? (args.ref != null ? `ref #${args.ref}` : args.selector);
+      return clean(`上传 ${Array.isArray(files) ? files.length : 0} 个文件 ${target || ""}`, 100);
     }
     if (act === "press") {
       const key = args.key || args.keys || "press";
+      if (args.target) return clean(`${key} (${args.target})`, 80);
       return clean(args.ref == null ? key : `${key} (ref #${args.ref})`, 80);
     }
     if (act === "wait") {
       const st = args.state === "hidden" ? "hidden " : "";
+      if (args.condition) return clean(`condition ${String(args.condition).replace(/(["'`]).*?\1/g, "…")}`, 80);
       if (args.url) return clean(`url ${args.url}`, 80);
+      if (args.target) return clean(st + args.target, 80);
       if (args.ref !== undefined) return `${st}ref #${args.ref}`;
       if (args.role) return clean(`${st}role=${args.role}${args.name ? ` "${args.name}"` : ""}`, 80);
       if (args.selector) return clean(`${st}${args.selector}`, 80);
@@ -177,11 +222,13 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
     }
     if (act === "fill" || act === "type") {
       // Never echo typed/filled text in UI logs in case it is sensitive.
+      if (args.target) return `${clean(args.target, 60)} (input redacted)`;
       if (args.ref !== undefined) return `ref #${args.ref} (input redacted)`;
       if (args.selector) return `${clean(args.selector, 60)} (input redacted)`;
       if (args.role) return `${clean(`role=${args.role}`, 60)} (input redacted)`;
       return "(input redacted)";
     }
+    if (args.target) return clean(args.target, 80);
     if (args.ref !== undefined) return `ref #${args.ref}`;
     if (args.selector) return clean(args.selector, 80);
     if (args.role) return clean(`role=${args.role}${args.name ? ` "${args.name}"` : ""}`, 80);
@@ -217,6 +264,27 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
 }
 
 export function summarizeToolResult(name, action, out = {}, secrets = []) {
+  const summary = summarizeOutcome(name, action, out, secrets);
+  if (name !== "browser" || out.handoff) return summary;
+  const events = new Set();
+  const steps = action === "batch" && Array.isArray(out.results) ? out.results : [];
+  for (const item of [out, ...steps]) {
+    for (const popup of Array.isArray(item?.popups) ? item.popups : []) {
+      const index = popup?.index ?? popup?.tabIndex ?? (Number.isInteger(popup) ? popup : null);
+      events.add(index == null ? "新开标签页" : `新开 tab #${index}`);
+    }
+    if (item?.download) {
+      const d = item.download;
+      const file = typeof d === "string" ? d : d.filename || d.fileName || d.suggestedFilename || d.path;
+      events.add(`已下载 ${String(file || "文件").split("/").pop()}`);
+    }
+  }
+  if (!events.size) return summary;
+  const detail = truncateText(redactChatSecrets([...events].join(" · "), secrets), 140);
+  return summary === `${action} 完成` ? detail : `${summary} · ${detail}`;
+}
+
+function summarizeOutcome(name, action, out, secrets) {
   const clean = (val, maxLen = 220) => truncateText(redactChatSecrets(val, secrets), maxLen);
   if (out.handoff) {
     return "人工接管中（409/125），等待 Return to Agent";
@@ -538,9 +606,9 @@ async function streamChatCompletion({
 function serializeReceiptForModel(toolReceipt) {
   const raw = JSON.stringify(toolReceipt);
   if (raw.length <= MAX_TOOL_CONTENT_CHARS) return raw;
-  if (toolReceipt.imageVisibleToModel === false) {
-    const { ok, handoff, warning, imageVisibleToModel } = toolReceipt;
-    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, truncated: true });
+  if (toolReceipt.imageVisibleToModel === false || toolReceipt.loopWarning) {
+    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, failedStep } = toolReceipt;
+    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, loopWarning, error, failedStep, truncated: true });
   }
   return `${raw.slice(0, MAX_TOOL_CONTENT_CHARS)}…`;
 }
@@ -574,7 +642,7 @@ export function createChatAgent({
   getDesktopSize = null,
   onActivity = null,
   fetchImpl = globalThis.fetch,
-  maxIterations = MAX_CHAT_ITERATIONS,
+  maxIterations = process.env.CLOUDDIVE_CHAT_MAX_ITERATIONS,
   maxHistoryMessages = MAX_CHAT_HISTORY_MESSAGES,
 } = {}) {
   let llmMessages = [];
@@ -777,10 +845,13 @@ export function createChatAgent({
     let toolCallsCount = 0;
     let handoffTriggered = false;
     let maxIterationsReached = false;
+    let lastFailure = null;
+    let consecutiveFailures = 0;
+    let loopDetected = false;
     let aborted = false;
 
     try {
-      const cap = Math.max(1, Math.min(24, Number(maxIterations) || MAX_CHAT_ITERATIONS));
+      const cap = iterationLimit(maxIterations);
 
       while (true) {
         if (controller.signal.aborted) {
@@ -880,8 +951,8 @@ export function createChatAgent({
           let actionLabel = "command";
           let argsSummary = "";
 
+          const parsed = safeJsonParse(tc.function.arguments);
           try {
-            const parsed = safeJsonParse(tc.function.arguments);
             const normalized = normalizeCopilotToolCall(tc.function.name, parsed);
             normName = normalized.name;
             normArgs = normalized.args;
@@ -942,6 +1013,19 @@ export function createChatAgent({
             toolReceipt = { imageVisibleToModel: false, warning, ...toolReceipt };
           }
 
+          if (toolReceipt.ok || toolReceipt.handoff) {
+            lastFailure = null;
+            consecutiveFailures = 0;
+          } else {
+            const failedArgs = Object.keys(normArgs).length ? normArgs : parsed;
+            toolReceipt.error = redactFailure(toolReceipt.error, failedArgs, secrets);
+            const signature = failureSignature(normName, failedArgs);
+            consecutiveFailures = signature === lastFailure ? consecutiveFailures + 1 : 1;
+            lastFailure = signature;
+            if (consecutiveFailures === 2) toolReceipt = { loopWarning: LOOP_WARNING, ...toolReceipt };
+            loopDetected = consecutiveFailures >= 3;
+          }
+
           const ms = Date.now() - startedAt;
           const summary = summarizeToolResult(normName, actionLabel, toolReceipt, secrets);
           const safeError = toolReceipt.error ? redactChatSecrets(toolReceipt.error, secrets) : undefined;
@@ -975,6 +1059,19 @@ export function createChatAgent({
             });
           }
 
+          if (loopDetected) {
+            // Only retain calls paired with actual tool replies, even in a multi-call turn.
+            assistantMsg.tool_calls = turn.toolCalls.slice(0, idx + 1);
+            const substep = Number.isInteger(toolReceipt.failedStep) ? ` 中的第 ${toolReceipt.failedStep} 步` : "";
+            const step = `${normName}.${actionLabel}${substep}`;
+            const notice = `\n\n第 ${toolCallsCount} 步（${step}）连续失败 3 次，已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+            assistantPublicEntry.content += notice;
+            appendAssistantTextSegment(assistantPublicEntry, notice);
+            emit("delta", { text: notice });
+            if (historyEpoch === runEpoch) llmMessages.push({ role: "assistant", content: notice });
+            break;
+          }
+
           if (toolReceipt.handoff) {
             handoffTriggered = true;
             assistantPublicEntry.handoff = true;
@@ -990,7 +1087,7 @@ export function createChatAgent({
           }
         }
 
-        if (aborted || handoffTriggered) {
+        if (aborted || handoffTriggered || loopDetected) {
           break;
         }
       }
@@ -1002,7 +1099,7 @@ export function createChatAgent({
 
       emit("done", {
         runId,
-        reason: aborted ? "aborted" : handoffTriggered ? "handoff" : maxIterationsReached ? "max_iterations" : "stop",
+        reason: aborted ? "aborted" : handoffTriggered ? "handoff" : loopDetected ? "repeated_failure" : maxIterationsReached ? "max_iterations" : "stop",
         aborted,
         ...(aborted ? { abortReason: runState.abortedByUser ? "user" : "disconnect" } : {}),
         handoff: handoffTriggered,

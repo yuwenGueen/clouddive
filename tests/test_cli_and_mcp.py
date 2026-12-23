@@ -5984,6 +5984,42 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         with self.assertRaises(self.cli.CloudDiveError):
             self.cli.cmd_browser({}, bad_args)
 
+    def test_browser_target_and_popup_cli_and_mcp(self):
+        schema = next(t["inputSchema"] for t in self.cli.MCP_TOOLS if t["name"] == "clouddive_browser")
+        props = schema["properties"]
+        self.assertEqual(schema["required"], ["action"])
+        self.assertIn("upload", props["action"]["enum"])
+        self.assertEqual(set(props["scope"]["enum"]), {"full_page", "viewport", "full", "subtree"})
+        self.assertEqual(props["files"]["items"], {"type": "string"})
+        self.assertEqual(props["follow_popup"]["type"], "boolean")
+        parser = self.cli.build_parser()
+        cases = [
+            (["click", "--target", "text=详情", "--follow-popup", "--label", "打开商品详情", "--intent", "详情"],
+             dict(target="text=详情", follow_popup=True, label="打开商品详情", intent="详情")),
+            (["type", "上海", "--target", "@21", "--clear", "--submit"],
+             dict(value="上海", target="@21", clear=True, submit=True)),
+            (["press", "Enter", "--target", "ref=21", "--follow-popup"],
+             dict(key="Enter", target="ref=21", follow_popup=True)),
+            (["snapshot", "--scope", "subtree", "--root", "@12"], dict(scope="subtree", root="@12")),
+            (["snapshot", "--scope", "full"], dict(scope="full")),
+            (["wait", "--condition", "window.ready", "--timeout-seconds", "5"],
+             dict(condition="window.ready", timeout_seconds=5)),
+            (["batch", "--steps", '[{"action":"click","target":"@1"}]', "--follow-popup"],
+             dict(steps=[dict(action="click", target="@1")], follow_popup=True)),
+            (["upload", "--target", "@3", "--files", "/workspace/a b", "/tmp/c"],
+             dict(target="@3", files=["/workspace/a b", "/tmp/c"])),
+            (["upload", "/workspace/a,/tmp/b", "--ref", "3"], dict(paths=["/workspace/a", "/tmp/b"], ref=3)),
+        ]
+        for argv, fields in cases:
+            with self.subTest(argv=argv), mock.patch.object(self.cli, "op_browser", return_value={}) as op, mock.patch("sys.stdout", io.StringIO()):
+                expected = dict(action=argv[0], **fields)
+                self.assertTrue(expected.keys() <= props.keys())
+                self.cli.cmd_browser({}, parser.parse_args(["browser", *argv]))
+                op.assert_called_once_with({}, expected, out_path=None)
+                op.reset_mock()
+                self.cli.dispatch_mcp_tool({}, "clouddive_browser", expected)
+                op.assert_called_once_with({}, expected, out_path=None)
+
     def test_wave2_browser_primitives_cli_and_mcp_contract(self):
         # 1. MCP contract: strictly 18 tools, clouddive_browser required stays ["action"]
         self.assertEqual(len(self.cli.MCP_TOOLS), 18)

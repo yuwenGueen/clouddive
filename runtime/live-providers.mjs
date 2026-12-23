@@ -36,6 +36,37 @@ export function isSecretEnvKey(key) {
 // 100ms silent 16kHz Int16 mono PCM primer (3200 zero bytes -> base64) used when Qwen needs audio before first image frame.
 const SILENT_PCM16_100MS_B64 = Buffer.alloc(3200).toString("base64");
 
+const VALID_BROWSER_ACTIONS = new Set([
+  "open",
+  "new_tab",
+  "snapshot",
+  "read",
+  "click",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "hover",
+  "select",
+  "upload",
+  "tabs",
+  "switch_tab",
+  "close_tab",
+  "evaluate",
+  "screenshot",
+  "pdf",
+  "cookies",
+  "back",
+  "forward",
+  "reload",
+  "wait",
+  "dialog",
+  "fetch",
+  "url",
+  "title",
+  "batch",
+]);
+
 export const COPILOT_FUNCTION_DECLARATIONS = [
   {
     name: "web_search",
@@ -60,24 +91,30 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
   {
     name: "browser",
     description:
-      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, fill, type, press, scroll, hover, select, wait, dialog, fetch, evaluate, back, forward, reload, tabs, switch_tab, close_tab, batch). Supports viewport-scoped snapshots (scope='viewport'), ARIA role locators (role + optional name/exact across iframes), state-based waits (state='visible'|'hidden', url=...), deadlock-free JS alert/confirm/prompt handling (action='dialog'), and authenticated in-page fetch (action='fetch' reusing active cookies). For deterministic multi-step sequences, prefer action='batch' with steps=[...] (max 40) to run consecutively inside the container with zero LLM round-trip delay and live cursor feedback. ALWAYS use browser(action='open', url='https://...') to open websites or search via China-direct Bing (https://cn.bing.com/search?q=...). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
+      "PRIMARY tool for ANY website or web page task in the persistent headed Chrome browser via Playwright/CDP (open, snapshot, read, click, fill, type, press, scroll, hover, select, upload, wait, dialog, fetch, evaluate, back, forward, reload, tabs, switch_tab, close_tab, batch). Supports viewport-scoped snapshots (scope='viewport'), ARIA role locators (role + optional name/exact across iframes), state-based waits (state='visible'|'hidden', url=...), deadlock-free JS alert/confirm/prompt handling (action='dialog'), and authenticated in-page fetch (action='fetch' reusing active cookies). For deterministic multi-step sequences, prefer action='batch' with steps=[...] (max 40) to run consecutively inside the container with zero LLM round-trip delay and live cursor feedback. ALWAYS use browser(action='open', url='https://...') to open websites or search via China-direct Bing (https://cn.bing.com/search?q=...). NEVER pass empty {} arguments; `action` is required. For switch_tab, pass either 0-based `index` (0 = first tab) OR `text` (URL/title substring, e.g. 'CNB').",
     behavior: "NON_BLOCKING",
     parameters: {
       type: "OBJECT",
       properties: {
         action: {
           type: "STRING",
-          description:
-            "Required. One of: open, new_tab, snapshot, read, click, fill, type, press, scroll, hover, select, wait, dialog, fetch, tabs, switch_tab, close_tab, evaluate, back, forward, reload, screenshot, batch",
+          enum: [...VALID_BROWSER_ACTIONS],
+          description: "Required. One of: " + [...VALID_BROWSER_ACTIONS].join(", "),
         },
         url: { type: "STRING", description: "Target URL for action='open'/'fetch' (relative /path or http(s)://), or URL substring/prefix to wait for when action='wait'" },
         index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
         ref: { type: "INTEGER", description: "Current page element ref for click/fill/type/wait/press. Press focuses this element first." },
+        target: { type: "STRING", description: "Element locator: @21, ref=21, text=partial, text=\"exact\", loc=role:button[name='Save'], loc=href:..., css=..., :has-text(...) or >> nth=N. Legacy ref/selector/role+name/text also work." },
         selector: { type: "STRING", description: "CSS selector" },
         role: { type: "STRING", description: "ARIA role locator (e.g. button, link, textbox, dialog; supports cross-iframe fallback)" },
         name: { type: "STRING", description: "Accessible name paired with role locator" },
         exact: { type: "BOOLEAN", description: "Require exact accessible name match when using role+name (default false)" },
-        scope: { type: "STRING", description: "Snapshot scope: 'full_page' (default) or 'viewport' (only visible viewport elements to cut noise & tokens)" },
+        scope: { type: "STRING", enum: ["viewport", "full_page", "full", "subtree"], description: "Snapshot viewport, full_page (alias full), or subtree under root." },
+        root: { type: "STRING", description: "Subtree or iframe root ref (e.g. @12) or selector for snapshot." },
+        condition: { type: "STRING", description: "JavaScript expression to wait for a truthy result (waitForFunction) when action='wait'." },
+        follow_popup: { type: "BOOLEAN", description: "Automatically switch to a new tab opened by click, press or batch." },
+        files: { type: "ARRAY", items: { type: "STRING" }, description: "For upload, absolute container file paths under /workspace or /tmp only." },
+        label: { type: "STRING", description: "Optional 3–6 word action label beside the cursor. Compatible with intent. Omit sensitive values." },
         state: { type: "STRING", description: "For action='wait': 'visible' (default) or 'hidden' (wait until spinner/overlay disappears)" },
         text: { type: "STRING", description: "Visible text target for click/hover/wait (or URL/title substring for switch_tab; fallback text to type/fill)" },
         value: { type: "STRING", description: "Text to type or fill when action='type' or 'fill'" },
@@ -91,6 +128,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         body: { type: "STRING", description: "For action='fetch': optional request body string" },
         timeout_ms: { type: "INTEGER", description: "Timeout in milliseconds for fetch (default 10000) or element lookup" },
         script: { type: "STRING", description: "JavaScript snippet for evaluate" },
+        clear: { type: "BOOLEAN", description: "Clear input before typing." },
         submit: { type: "BOOLEAN", description: "Press Enter after typing" },
         steps: {
           type: "ARRAY",
@@ -257,6 +295,26 @@ export function buildLocalTaskContext(now = new Date(), isChinese = true) {
   );
 }
 
+export function browserGuidance(isChinese = true) {
+  return isChinese ? (
+    "同页填表、点击、等待和观察优先合并为 browser(action='batch', steps=[...])（最多 40 步），仅当中间结果决定后续分支时拆开。" +
+    "12306、携程、飞猪或搜索建议等自动补全框（输入或选择、上下键选择）用 type(clear=true, submit=true) 触发真实 keyup 和回车选中，核实候选项，不能只用 fill。" +
+    "wait 只等已知元素出现或消失（state='hidden'）、已知 URL 变化或明确的 JS condition，禁止猜测选择器或 URL。" +
+    "点击后检查 popups 和 tabsSummary 中的 newFrom，出现新标签页立即 switch_tab 查看，或预设 follow_popup=true 自动跟随。" +
+    "click/fill/type/hover 自动滚动，无需先 scroll。遇遮挡按提示关闭浮层、按 Escape 或选中候选项。" +
+    "优先 snapshot(scope='viewport')，弹窗或 iframe 用 snapshot(scope='subtree', root='@12')，仅必要时用 full_page。" +
+    "用最新 ref 或 target 定位，关键操作可加 3–6 词中文 label 显示在光标旁，勿含敏感值。"
+  ) : (
+    "Group predictable form entry, clicks, waits and observation on one page into browser(action='batch', steps=[...]) (max 40). Split only when the next step depends on intermediate results. " +
+    "For autocomplete (12306, Ctrip, Fliggy, search suggestions), use type(clear=true, submit=true) for real keyup and Enter, then verify the choice. Avoid fill alone. " +
+    "Only wait for known elements to appear or disappear (state='hidden'), known URL changes or an explicit JS condition. Never guess selectors or URLs. " +
+    "Check popups and tabsSummary for newFrom after clicks. Immediately switch_tab to the new tab or set follow_popup=true. " +
+    "click/fill/type/hover auto-scroll. If blocked, dismiss the overlay, press Escape or choose a suggestion. " +
+    "Prefer snapshot(scope='viewport') or snapshot(scope='subtree', root='@12') for dialogs and iframes. Use full_page only when needed. " +
+    "Use current refs or target. Add a concise 3–6 word cursor label for key actions without sensitive values. "
+  );
+}
+
 export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE, desktopSize = null, now = new Date()) {
   const lang = String(languageCode || "").trim();
   const isChinese = !lang || /^(zh|cmn)/i.test(lang);
@@ -269,7 +327,8 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。规则：" +
       "1）严禁嘴炮与编造：凡是要搜索、打开网页、安装软件或执行命令，必须在同一轮立刻发起对应工具调用（web_search / browser / exec / desktop），严禁只口头说“我这就去/马上试/换个方式”却不调用工具；更严禁没执行搜索就声称“搜到了”或凭记忆编造软件包名与命令。" +
       "2）合理分工（搜索优先 web_search，交互再用 browser）：查资料、安装命令、CLI 用法、文档、报错、新闻或问答时，优先一步直接调用 web_search(query=...) 拿到真实标题、链接和摘要，不必重型开浏览器；只有需要交互、登录、看视频、填表或操作具体网页时才用 browser(action='open', url='https://...')（例如 https://example.com；若确需在浏览器里搜索，默认优先国内直连 Bing：https://cn.bing.com/search?q=关键词）。严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
-      "3）浏览器连贯操作：每次调用 browser 的 open/new_tab/click/fill/type/press/switch_tab/back/forward/reload 后，回执会自动附带页面正文摘录 excerpt 与核心可交互元素 elements（含最新 ref），你可以直接据此连续用 browser(action='click'|'fill'|'type', ref=...) 精准推进；面对依次点击多个标签/频道、连续填表翻页、批量打开浏览等确定性多步操作，优先用 browser(action='batch', steps=[...]) 一次连贯执行（可串联 state='visible'|'hidden' 或 url 条件 wait，告别死等 sleep）；复杂长页面需要看当前屏元素时优先 browser(action='snapshot', scope='viewport')，也可用 role+name 语义定位按钮/输入框；若回执出现 dialog.pending=true 表示有原生 alert/confirm/prompt 弹窗，用 browser(action='dialog', accept=true|false) 处理；需要复用当前页面登录态读取站内 JSON/API 时可用 browser(action='fetch', url='/api/...')；也可使用快捷键（如 browser(action='press', key='Control+k')）；不要盲猜 CSS selector，也不要轻易退回 desktop 盲点坐标。" +
+      "3）浏览器连贯操作：根据回执 excerpt 与 elements 的最新 ref 或 role+name 跨 iframe 定位。" + browserGuidance() +
+      "若 dialog.pending=true，用 browser(action='dialog', accept=true|false) 处理原生弹窗。可用 browser(action='fetch', url='/api/...') 复用登录态读取站内数据，或 browser(action='press', key='Control+k') 使用快捷键，不要退回 desktop 盲点坐标。" +
       "4）切标签页前先确认 0 起始的 index（第 1 个标签页是 index=0），可用 browser(action='switch_tab', index=...) 或传 text 关键词，也可先查 browser(action='tabs')。" +
       "5）如实汇报结果与基于真实报错自纠：严禁在工具返回成功前声称已经完成！必须严格依据工具返回的 ok、results、exitCode、stderr/stdout、url、excerpt、tabs 以及你亲眼看到的最新画面作答；如果工具报错（ok=false），先简短如实说明真实报错原因，并立刻换更可靠的方式重试（例如先 web_search 查正确安装命令、snapshot 获取真实 ref、或依据 stderr 修正命令），不要盲目重复同样的失败调用或瞎猜权限。" +
       "6）防杂音误触发：如果听到的像是旁边人闲聊、环境串音或语义不完整的语音片段，不要擅自执行搜索、打开网站、安装软件或运行命令，简短确认或保持安静等待即可。" +
@@ -282,7 +341,8 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
     "Speak concisely and naturally in the user's language. Rules: " +
     "1) No empty promises or fabrication: whenever you intend to search, open a webpage, install software, or run a command, invoke the corresponding tool (`web_search` / `browser` / `exec` / `desktop`) immediately in the SAME turn. Never merely say 'let me do that now' or 'retrying' without calling a tool, and never claim you found search results or invent package names from memory without actually executing a tool. " +
     "2) Tool routing (prefer `web_search` for lookup, `browser` for interaction): for docs, install commands, CLI usage, error lookup, news, or Q&A, call `web_search(query=...)` first in ONE step to get real titles, URLs, and snippets. Use `browser(action='open', url='https://...')` (e.g. https://example.com) only when you need to interact with a page, sign in, or watch/inspect a site (when searching inside a browser, prefer China-direct Bing: `https://cn.bing.com/search?q=...`). NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +
-    "3) Fast browser follow-ups: `browser` actions (`open`/`new_tab`/`click`/`fill`/`type`/`press`/`switch_tab`/`back`/`forward`/`reload`) automatically return a visible text `excerpt` and top interactive `elements` with live `ref` IDs so you can immediately continue with `click`/`fill`/`type` using `ref`; for deterministic multi-step sequences (clicking several tabs/channels, filling multiple form fields, paginating), prefer a single `browser(action='batch', steps=[...])` call (chaining state-based `wait` with `state='visible'|'hidden'` or `url` instead of blind sleeps); on long pages prefer `browser(action='snapshot', scope='viewport')` to stay fast and low-noise, or locate controls via `role` + `name`; if a receipt returns `dialog.pending=true`, handle the JS alert/confirm/prompt via `browser(action='dialog', accept=true|false)`; use `browser(action='fetch', url='/api/...')` to reuse the active page's authenticated session for same-origin JSON/API reads; or use page shortcuts like `browser(action='press', key='Control+k')`. Do not guess CSS selectors or fall back to blind `desktop` coordinate clicks. " +
+    "3) Fast browser follow-ups: use excerpt and elements with live ref IDs or role + name across iframes. " + browserGuidance(false) +
+    "If dialog.pending=true, handle the native dialog with browser(action='dialog', accept=true|false). Use browser(action='fetch', url='/api/...') for authenticated same-origin reads or browser(action='press', key='Control+k') for shortcuts. Avoid blind desktop coordinates. " +
     "4) For switch_tab, use 0-based `index` (check `tabs` first) or pass `text`. " +
     "5) Report real results only: never claim an action succeeded before receiving ok=true and verifying the screen. If a tool returns ok=false, read the real error / exitCode / stderr, report it honestly, and immediately retry with a better approach (e.g. `web_search` for the real install command, `snapshot` for fresh refs, or fixing the command from stderr). " +
     "6) Background chatter guard: if the audio sounds like ambient background conversation or an incomplete fragment, do NOT autonomously search, open websites, install software, or run commands — briefly ask to confirm or wait quietly. " +
@@ -379,37 +439,6 @@ export function buildToolResponseMessage(id, name, response, scheduling = "WHEN_
   };
 }
 
-const VALID_BROWSER_ACTIONS = new Set([
-  "open",
-  "new_tab",
-  "snapshot",
-  "read",
-  "click",
-  "fill",
-  "type",
-  "press",
-  "scroll",
-  "hover",
-  "select",
-  "upload",
-  "tabs",
-  "switch_tab",
-  "close_tab",
-  "evaluate",
-  "screenshot",
-  "pdf",
-  "cookies",
-  "back",
-  "forward",
-  "reload",
-  "wait",
-  "dialog",
-  "fetch",
-  "url",
-  "title",
-  "batch",
-]);
-
 const VALID_BROWSER_BATCH_STEP_ACTIONS = new Set([
   "open",
   "new_tab",
@@ -421,6 +450,7 @@ const VALID_BROWSER_BATCH_STEP_ACTIONS = new Set([
   "scroll",
   "hover",
   "select",
+  "upload",
   "wait",
   "dialog",
   "fetch",
@@ -539,7 +569,7 @@ export function normalizeCopilotToolCall(name, args = {}) {
     if (normalized.action === "batch") {
       if (!Array.isArray(normalized.steps) || normalized.steps.length === 0) {
         throw new Error(
-          'Missing required non-empty \'steps\' array for browser batch. Example: {"action":"batch","steps":[{"action":"click","ref":1},{"action":"wait","seconds":1}]}.',
+          'Missing required non-empty \'steps\' array for browser batch. Example: {"action":"batch","steps":[{"action":"click","ref":1},{"action":"snapshot","scope":"viewport"}]}.',
         );
       }
       if (normalized.steps.length > MAX_BROWSER_BATCH_STEPS) {
