@@ -1496,6 +1496,7 @@ const mobileInput = document.getElementById("mobileInput");
 const toastEl = document.getElementById("toast");
 const reconnectBanner = document.getElementById("reconnectBanner");
 const handoffBar = document.getElementById("handoffBar");
+const handoffText = document.getElementById("handoffText");
 const handoffReturnBtn = document.getElementById("handoffReturnBtn");
 const mobileDock = document.getElementById("mobileDock");
 const mobileBar = document.getElementById("mobileBar");
@@ -1545,6 +1546,7 @@ const touch = document.getElementById("touch");
 let control = false;
 let revision = 0;
 let waitingCount = 0;
+let interactiveWaitingCount = 0;
 let directTakeover = true;
 let takeoverInFlight = null;
 let feedbackText = "";
@@ -2340,7 +2342,8 @@ function updateHud() {
     return;
   }
 
-  const botWaitingUser = control && waitingCount > 0;
+  const anyBotWaiting = waitingCount > 0 || interactiveWaitingCount > 0;
+  const botWaitingUser = control && anyBotWaiting;
   if (sessionExpired) {
     dot.className = "err";
     statusText.textContent = "访问会话已过期 · 请重新解锁";
@@ -2352,7 +2355,7 @@ function updateHud() {
     statusText.textContent = feedbackText;
   } else if (control) {
     dot.className = "human";
-    statusText.textContent = waitingCount > 0 ? "Human Control · Bot waiting" : "Human Control";
+    statusText.textContent = anyBotWaiting ? "Human Control · Bot waiting" : "Human Control";
   } else {
     dot.className = "ok";
     statusText.textContent = directTakeover ? "View Only · Click to Take Over" : "View Only";
@@ -2361,6 +2364,12 @@ function updateHud() {
     ? "✓ Done · Return to Agent"
     : (control ? "Return to Agent" : (hudCollapsed ? "Control" : "Take Control"));
   toggleBtn.className = botWaitingUser ? "active waiting-pulse" : (control ? "active" : "");
+  if (handoffText) {
+    handoffText.textContent =
+      waitingCount === 0 && interactiveWaitingCount > 0
+        ? "AI 正在等待你完成操作，交还控制权后将自动继续"
+        : "Bot waiting for you · Finish your action, then click";
+  }
   handoffBar.style.display = botWaitingUser ? "flex" : "none";
   if (botWaitingUser) positionHandoffBar();
   else positionToast();
@@ -2896,12 +2905,14 @@ function connectEvents() {
   es.addEventListener("control", (e) => {
     try {
       const d = JSON.parse(e.data);
+      const prevControl = control;
       if (typeof d.userControl === "boolean") {
         control = d.userControl;
         if (!control) releaseDesktopInput();
       }
       if (typeof d.revision === "number") revision = d.revision;
       if (typeof d.waitingCount === "number") waitingCount = d.waitingCount;
+      if (typeof d.interactiveWaitingCount === "number") interactiveWaitingCount = d.interactiveWaitingCount;
       if (typeof d.autoReturnMs === "number") {
         toolDrawerCtrl?.setAutoReturnMs?.(d.autoReturnMs);
       }
@@ -2911,7 +2922,8 @@ function connectEvents() {
         showToast("空闲未操作，已自动交还控制权给 AI", 2600);
       }
       updateHud();
-      report("control_changed", { userControl: control, control: control ? "user" : "agent", revision, waitingCount });
+      chatCtrl?.handleControlEvent?.(d, prevControl);
+      report("control_changed", { userControl: control, control: control ? "user" : "agent", revision, waitingCount, interactiveWaitingCount });
     } catch {}
   });
   es.addEventListener("overlay_sync", (e) => {
@@ -3237,22 +3249,30 @@ async function setBrowserControl(wantUser) {
       });
       const data = await res.json();
       if (res.ok && data.ok !== false) {
+        const prevControl = control;
         control = Boolean(data.userControl ?? wantUser);
         if (typeof data.revision === "number") revision = data.revision;
         waitingCount = Number(data.waitingCount || 0);
+        if (typeof data.interactiveWaitingCount === "number") {
+          interactiveWaitingCount = data.interactiveWaitingCount;
+        }
         if (!wantUser && !control) {
-          const resumed = Number(data.resumedWaiters || 0) > 0;
+          const resumed =
+            Number(data.resumedWaiters || 0) > 0 ||
+            (Array.isArray(data.resumedInteractiveWaiters) && data.resumedInteractiveWaiters.length > 0);
           showFeedback(resumed ? "Returned to Agent — Bot resumed" : "Returned to Agent", resumed ? 3500 : 2500);
         } else {
           clearTimeout(feedbackTimer);
           feedbackText = "";
           updateHud();
         }
+        chatCtrl?.handleControlEvent?.(data, prevControl);
         report("control_changed", {
           userControl: control,
           control: control ? "user" : "agent",
           revision,
           waitingCount,
+          interactiveWaitingCount,
           resumedWaiters: Number(data.resumedWaiters || 0),
         });
         return true;
@@ -4711,6 +4731,12 @@ hudDragCtrl.reflow();
 voiceStripDragCtrl.reflow();
 void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {
+    if (typeof probe.data.userControl === "boolean") control = probe.data.userControl;
+    if (typeof probe.data.revision === "number") revision = probe.data.revision;
+    if (typeof probe.data.waitingCount === "number") waitingCount = probe.data.waitingCount;
+    if (typeof probe.data.interactiveWaitingCount === "number") {
+      interactiveWaitingCount = probe.data.interactiveWaitingCount;
+    }
     if (typeof probe.data.resolutionSwitchable === "boolean") {
       resolutionSwitchable = probe.data.resolutionSwitchable;
     }
@@ -4723,6 +4749,7 @@ void probeGatewayState().then((probe) => {
     if (typeof probe.data.audioAvailable === "boolean") {
       desktopAudio.setAvailable(probe.data.audioAvailable);
     }
+    updateHud();
     toolDrawerCtrl.applyGatewayStateMeta(probe.data);
   }
 });

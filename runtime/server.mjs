@@ -2622,6 +2622,7 @@ async function executeLiveTool(name, rawArgs, { signal = null, onProgress = null
       autoReturnMs: controlHub.getAutoReturnMs(),
       autoReturnEnabled: controlHub.getAutoReturnMs() > 0,
       waitingCount: controlHub.waitingCount(),
+      interactiveWaitingCount: controlHub.interactiveWaitingCount(),
       overlayCount: currentOverlays().length,
     };
   }
@@ -3151,7 +3152,11 @@ async function handle(req, res) {
     const control = body.control === "user" ? "user" : body.control === "agent" ? "agent" : null;
     if (!control) return json(res, 400, { error: "Pass control: 'user' or 'agent'." });
     markDirty();
-    const out = controlHub.setOwner(control, typeof body.revision === "number" ? body.revision : undefined);
+    const out = controlHub.setOwner(
+      control,
+      typeof body.revision === "number" ? body.revision : undefined,
+      { reason: control === "agent" ? "viewer_return" : "viewer_takeover" },
+    );
     return json(res, 200, out);
   }
 
@@ -3248,9 +3253,12 @@ async function handle(req, res) {
 
   if (req.method === "GET" && url.pathname === "/viewer/chat/history") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const pendingReturn = chatAgent.getPendingReturn?.() || null;
     return json(res, 200, {
       ok: true,
       busy: chatAgent.isBusy(),
+      awaitingReturn: Boolean(pendingReturn),
+      pendingReturn,
       messages: chatAgent.getPublicHistory(),
     });
   }
@@ -3275,11 +3283,17 @@ async function handle(req, res) {
     } catch (err) {
       return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
+    const resumeFromHandoff = body?.resumeFromHandoff === true;
+    const resumeRevision = body?.resumeRevision;
     const message = String(body?.message ?? "").trim();
-    if (!message) {
+    if (!resumeFromHandoff && !message) {
       return json(res, 400, { ok: false, error: "请输入消息内容。" });
     }
-    if (chatAgent.isBusy()) {
+    if (resumeFromHandoff) {
+      if (chatAgent.isBusy() || !chatAgent.getPendingReturn?.()) {
+        return json(res, 200, { ok: true, alreadyResumed: true });
+      }
+    } else if (chatAgent.isBusy()) {
       return json(res, 409, { ok: false, error: "当前已有对话正在执行，请先点击「停止」或等待完成。" });
     }
     const cfgCheck = chatSecrets.getResolvedConfig();
@@ -3344,7 +3358,9 @@ async function handle(req, res) {
     try {
       await chatAgent.sendMessage({
         message,
-        attachScreen: body?.attachScreen === true,
+        attachScreen: resumeFromHandoff ? false : body?.attachScreen === true,
+        resumeFromHandoff,
+        resumeRevision,
         signal: ac.signal,
         emit: writeSse,
       });
@@ -3710,9 +3726,12 @@ async function handle(req, res) {
   }
 
   if (req.method === "GET" && url.pathname === "/chat/history") {
+    const pendingReturn = chatAgent.getPendingReturn?.() || null;
     return json(res, 200, {
       ok: true,
       busy: chatAgent.isBusy(),
+      awaitingReturn: Boolean(pendingReturn),
+      pendingReturn,
       messages: chatAgent.getPublicHistory(),
     });
   }
@@ -3776,6 +3795,7 @@ async function handle(req, res) {
       autoReturnMs: controlHub.getAutoReturnMs(),
       autoReturnEnabled: controlHub.getAutoReturnMs() > 0,
       waitingCount: controlHub.waitingCount(),
+      interactiveWaitingCount: controlHub.interactiveWaitingCount(),
       overlayCount: currentOverlays().length,
       stream: streamHub.stats(),
       audio: audioHub.stats(),
@@ -3952,7 +3972,11 @@ async function handle(req, res) {
     const control = body.control;
     if (control !== "user" && control !== "agent") return json(res, 400, { error: "Pass control: 'user' or 'agent'." });
     markDirty();
-    const out = controlHub.setOwner(control, typeof body.revision === "number" ? body.revision : undefined);
+    const out = controlHub.setOwner(
+      control,
+      typeof body.revision === "number" ? body.revision : undefined,
+      { reason: control === "agent" ? "viewer_return" : "viewer_takeover" },
+    );
     return json(res, 200, out);
   }
 

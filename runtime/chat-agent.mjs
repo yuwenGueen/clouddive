@@ -16,6 +16,9 @@ import { CNB_AI_UNAVAILABLE, classifyChatModelCapability, redactChatSecrets } fr
 
 export const MAX_CHAT_ITERATIONS = 40;
 export const MAX_CHAT_HISTORY_MESSAGES = 40;
+export const DEFAULT_RETURN_RESUME_MESSAGE = "✓ 已交还控制权，继续任务";
+export const DEFAULT_RETURN_RESUME_PROMPT =
+  "用户已完成桌面手动操作并点击了 Return to Agent 交还控制权。请先通过 browser(action='snapshot') 或 read 检查当前最新页面状态（切勿沿用交接前的旧页面假设），确认结果后直接继续完成刚才未完成的任务。";
 const MAX_USER_MESSAGE_CHARS = 32_000;
 const MAX_TOOL_CONTENT_CHARS = 12_000;
 
@@ -74,7 +77,7 @@ export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
     "需要操作网页、登录、填表、看页面内容时使用 `browser`（每次 open/click/fill/type 等都会自动带回精简正文 `excerpt` 与可交互元素 `elements` 及 `ref`，可直接据此连续操作，必要时用 `browser(action='snapshot')` 获取完整 ref）；" +
     "命令行、文件读写、安装软件、代码运行使用 `exec`（会返回真实 `exitCode`、`stdout`、`stderr`）；" +
     "非浏览器的 Linux 原生桌面窗口 GUI 操作使用 `desktop`；高亮提示用户关注位置可使用 `overlay`；" +
-    "遇到登录/扫码/验证码需要人类亲自操作时，先用 `control(action='user')` 移交控制权并提醒用户完成后点击 Return to Agent。\n" +
+    "遇到登录/扫码/验证码需要人类亲自操作时，先用 `control(action='user')` 移交控制权并简短提醒用户完成后点击 Return to Agent（点击后系统会实时自动唤醒你继续，无需用户再打字回复）。\n" +
     "2. 绝不编造与如实自纠：绝不凭空编造命令输出、网页内容或搜索结果；每次操作必须依据工具真实返回值（ok/exitCode/stderr/stdout/url/excerpt/results）作答。" +
     "如果工具返回失败，先看清真实报错并尝试修正重试，不要盲目重复同样的失败调用。\n" +
     "3. 尊重人工接管：若任何工具返回 `handoff: true`（409/125），表示用户正在手动操作桌面，必须立即停止后续操作并礼貌等待用户交还控制权。\n" +
@@ -666,6 +669,37 @@ export function createChatAgent({
   let publicHistory = [];
   let activeRun = null;
   let historyEpoch = 0;
+  let pendingReturn = null;
+
+  function clearPendingReturn() {
+    pendingReturn = null;
+    controlHub?.setInteractiveWaiting?.("chat", false);
+  }
+
+  function getPendingReturn() {
+    return pendingReturn ? { ...pendingReturn } : null;
+  }
+
+  function consumePendingReturn(revision = null) {
+    if (!pendingReturn) return null;
+    if (
+      revision !== null &&
+      revision !== undefined &&
+      Number.isFinite(Number(revision)) &&
+      Number(revision) < pendingReturn.revision
+    ) {
+      return null;
+    }
+    const consumed = { ...pendingReturn };
+    clearPendingReturn();
+    return consumed;
+  }
+
+  controlHub?.on?.("returned", (info) => {
+    if (info?.autoTakeover || info?.autoReturned) {
+      clearPendingReturn();
+    }
+  });
 
   const toolsPayload = toNestedFunctionTools(COPILOT_FUNCTION_DECLARATIONS);
 
@@ -689,6 +723,7 @@ export function createChatAgent({
   }
 
   function abortActive() {
+    clearPendingReturn();
     if (!activeRun) return { aborted: false };
     const run = activeRun;
     run.abortedByUser = true;
@@ -700,18 +735,37 @@ export function createChatAgent({
 
   function clearHistory() {
     historyEpoch += 1;
+    clearPendingReturn();
     abortActive();
     llmMessages = [];
     publicHistory = [];
     return { cleared: true };
   }
 
-  async function sendMessage({ message, attachScreen = false, signal = null, emit = () => {} } = {}) {
-    const userText = String(message ?? "").trim();
-    if (!userText) {
-      const err = new Error("请输入消息内容。");
-      err.statusCode = 400;
-      throw err;
+  async function sendMessage({
+    message,
+    attachScreen = false,
+    resumeFromHandoff = false,
+    resumeRevision = null,
+    signal = null,
+    emit = () => {},
+  } = {}) {
+    let userText = String(message ?? "").trim();
+    let displayUserText = userText;
+    if (resumeFromHandoff === true) {
+      const consumed = consumePendingReturn(resumeRevision);
+      if (!consumed) {
+        return { ok: true, alreadyResumed: true };
+      }
+      userText = userText || DEFAULT_RETURN_RESUME_PROMPT;
+      displayUserText = DEFAULT_RETURN_RESUME_MESSAGE;
+    } else {
+      clearPendingReturn();
+      if (!userText) {
+        const err = new Error("请输入消息内容。");
+        err.statusCode = 400;
+        throw err;
+      }
     }
     if (userText.length > MAX_USER_MESSAGE_CHARS) {
       const err = new Error(`消息过长（上限 ${MAX_USER_MESSAGE_CHARS} 字符）。`);
@@ -810,8 +864,9 @@ export function createChatAgent({
     const userPublicEntry = {
       id: `u_${runId.slice(0, 8)}`,
       role: "user",
-      content: userText,
+      content: displayUserText,
       attachedScreen: screenAttached,
+      ...(resumeFromHandoff === true ? { resumedFromHandoff: true } : {}),
       ts: Date.now(),
     };
     const assistantPublicEntry = {
@@ -861,6 +916,7 @@ export function createChatAgent({
     let iterations = 0;
     let toolCallsCount = 0;
     let handoffTriggered = false;
+    let handedControlToUser = false;
     let maxIterationsReached = false;
     let lastFailure = null;
     let consecutiveFailures = 0;
@@ -1090,6 +1146,10 @@ export function createChatAgent({
             break;
           }
 
+          if (normName === "control" && normArgs.action === "user" && toolReceipt.ok) {
+            handedControlToUser = true;
+          }
+
           if (toolReceipt.handoff) {
             handoffTriggered = true;
             assistantPublicEntry.handoff = true;
@@ -1115,12 +1175,35 @@ export function createChatAgent({
         assistantPublicEntry.abortReason = runState.abortedByUser ? "user" : "disconnect";
       }
 
+      let awaitingReturn = false;
+      let awaitingReturnRevision = null;
+      const currentCtrl = controlHub?.getState?.();
+      if (
+        !aborted &&
+        !loopDetected &&
+        historyEpoch === runEpoch &&
+        currentCtrl?.userControl === true &&
+        (handedControlToUser || (handoffTriggered && !externalHandoffWaiting))
+      ) {
+        awaitingReturn = true;
+        awaitingReturnRevision = currentCtrl.revision;
+        pendingReturn = {
+          runId,
+          revision: currentCtrl.revision,
+          reason: handedControlToUser ? "agent_handoff" : "user_takeover",
+          createdAt: Date.now(),
+        };
+        controlHub?.setInteractiveWaiting?.("chat", true);
+      }
+
       emit("done", {
         runId,
         reason: aborted ? "aborted" : handoffTriggered ? "handoff" : loopDetected ? "repeated_failure" : maxIterationsReached ? "max_iterations" : "stop",
         aborted,
         ...(aborted ? { abortReason: runState.abortedByUser ? "user" : "disconnect" } : {}),
         handoff: handoffTriggered,
+        awaitingReturn,
+        ...(awaitingReturn ? { awaitingReturnRevision } : {}),
         maxIterationsReached,
         iterations,
         toolCallsCount,
@@ -1166,6 +1249,9 @@ export function createChatAgent({
   return {
     isBusy,
     getPublicHistory,
+    getPendingReturn,
+    consumePendingReturn,
+    clearPendingReturn,
     clearHistory,
     abortActive,
     sendMessage,

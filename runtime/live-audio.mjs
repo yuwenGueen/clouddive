@@ -622,6 +622,9 @@ export function createVoiceSession({ socket, status, indicator, local = false })
       else if (msg.type === "task_state") {
         task.textContent = msg.message;
         task.style.color = msg.state === "failed" ? "#fbbf24" : "#7dd3fc";
+      } else if (msg.type === "control_returned") {
+        task.textContent = msg.message || "已感知交还控制权，正在继续…";
+        task.style.color = "#6ee7b7";
       } else if (msg.type === "closed") {
         stop();
         display("连接断开，请重新开始语音");

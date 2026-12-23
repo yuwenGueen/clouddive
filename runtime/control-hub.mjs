@@ -51,6 +51,7 @@ export function createControlHub({
   let idleReturnTimer = null;
 
   const waiters = new Set();
+  const interactiveWaiters = new Set();
 
   let lifecycle = {
     phase: "running",
@@ -74,7 +75,21 @@ export function createControlHub({
     return {
       ...getState(),
       waitingCount: waiters.size,
+      interactiveWaitingCount: interactiveWaiters.size,
+      interactiveWaiters: [...interactiveWaiters],
     };
+  }
+
+  function setInteractiveWaiting(id, active) {
+    const key = String(id ?? "").trim();
+    if (!key) return interactiveWaiters.size;
+    const had = interactiveWaiters.has(key);
+    if (active) interactiveWaiters.add(key);
+    else interactiveWaiters.delete(key);
+    if (had !== interactiveWaiters.has(key)) {
+      emitControl();
+    }
+    return interactiveWaiters.size;
   }
 
   function getAutoReturnMs() {
@@ -192,17 +207,31 @@ export function createControlHub({
     }
 
     const resumedWaiters = wakeMatchingWaiters();
-    emitControl({ resumedWaiters, ...meta });
+    const resumedInteractiveWaiters = nextOwner === "agent" && interactiveWaiters.size > 0
+      ? [...interactiveWaiters]
+      : [];
+    if (resumedInteractiveWaiters.length > 0) {
+      interactiveWaiters.clear();
+    }
+    const eventMeta = {
+      previousOwner: prevOwner,
+      resumedWaiters,
+      ...(resumedInteractiveWaiters.length > 0 ? { resumedInteractiveWaiters } : {}),
+      ...meta,
+    };
+    emitControl(eventMeta);
 
     if (owner === "user" && (prevOwner !== "user" || revision !== prevRevision)) {
-      emitter.emit("takeover", { ...getState(), ...meta });
+      emitter.emit("takeover", { ...getState(), previousOwner: prevOwner, ...meta });
+    }
+    if (owner === "agent" && prevOwner === "user") {
+      emitter.emit("returned", { ...getFullSnapshot(), ...eventMeta });
     }
 
     return {
       ok: true,
       ...getFullSnapshot(),
-      resumedWaiters,
-      ...meta,
+      ...eventMeta,
     };
   }
 
@@ -363,7 +392,7 @@ export function createControlHub({
   function checkIdleAutoReturn(now = Date.now()) {
     if (shuttingDown) return null;
     if (owner !== "user") return null;
-    if (waiters.size > 0) return null;
+    if (waiters.size > 0 || interactiveWaiters.size > 0) return null;
     if (autoReturnMs <= 0) return null;
     const ts = Number(now);
     const cur = Number.isFinite(ts) ? ts : Date.now();
@@ -461,6 +490,8 @@ export function createControlHub({
     getFullSnapshot,
     isUserControl: () => owner === "user",
     waitingCount: () => waiters.size,
+    interactiveWaitingCount: () => interactiveWaiters.size,
+    setInteractiveWaiting,
     setOwner,
     checkAgentAccess,
     waitForState,

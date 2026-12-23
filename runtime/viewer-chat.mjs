@@ -283,6 +283,21 @@ function formatStepMs(ms) {
   return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
 }
 
+export function shouldAutoResumeChatOnControl({
+  prevUserControl = false,
+  event = null,
+  awaitingReturn = false,
+  busy = false,
+  lifecyclePhase = "running",
+} = {}) {
+  if (lifecyclePhase !== "running" || busy || !event || event.userControl !== false) return false;
+  if (event.autoReturned === true || event.autoTakeover === true) return false;
+  const transitionedFromUser = prevUserControl === true || event.previousOwner === "user";
+  if (!transitionedFromUser) return false;
+  const resumedSelf = Array.isArray(event.resumedInteractiveWaiters) && event.resumedInteractiveWaiters.includes("chat");
+  return Boolean(awaitingReturn || resumedSelf);
+}
+
 export function createChatController({
   withTicket,
   showToast,
@@ -353,6 +368,8 @@ export function createChatController({
   };
   let loadedOnce = false;
   let busy = false;
+  let awaitingReturn = false;
+  let awaitingReturnRevision = null;
   let streamAbortController = null;
   let userStoppedActiveRun = false;
   let runStartedAt = 0;
@@ -1081,6 +1098,9 @@ export function createChatController({
           steps: Array.isArray(m.steps) ? m.steps.map((s) => ({ ...s })) : [],
           segments: Array.isArray(m.segments) ? m.segments.map((seg) => ({ ...seg })) : [],
         }));
+        awaitingReturn = Boolean(data.awaitingReturn);
+        awaitingReturnRevision = data.pendingReturn?.revision ?? null;
+        if (handoffNoticeEl) handoffNoticeEl.hidden = !awaitingReturn;
         renderMessages({ scrollToBottom: true });
       }
     } catch {}
@@ -1281,6 +1301,8 @@ export function createChatController({
     try {
       await fetch(withTicket("./chat/clear"), { method: "POST" });
       messages = [];
+      awaitingReturn = false;
+      awaitingReturnRevision = null;
       if (handoffNoticeEl) handoffNoticeEl.hidden = true;
       renderMessages({ scrollToBottom: false });
       showToast?.("已清空对话历史（仅内存）", 1600);
@@ -1289,28 +1311,7 @@ export function createChatController({
     }
   }
 
-  async function sendCurrentInput() {
-    if (busy || getLifecyclePhase?.() !== "running") return;
-    const text = String(inputEl?.value || "").trim();
-    if (!text) return;
-
-    if (!configState) await loadConfig();
-    if (!configState?.configured) {
-      setConfigOpen(true);
-      showToast?.("请先完成供应商与模型配置", 2200);
-      return;
-    }
-
-    const attachScreen = Boolean(attachScreenEl?.checked && !attachScreenEl.disabled);
-    if (inputEl) inputEl.value = "";
-    if (handoffNoticeEl) handoffNoticeEl.hidden = true;
-
-    const userMsg = {
-      id: `local_u_${Date.now()}`,
-      role: "user",
-      content: text,
-      attachedScreen: attachScreen,
-    };
+  async function runChatStream({ payload, userMsg, isResume = false }) {
     const aiMsg = {
       id: `local_a_${Date.now()}`,
       role: "assistant",
@@ -1324,6 +1325,9 @@ export function createChatController({
     };
     messages.push(userMsg, aiMsg);
     busy = true;
+    awaitingReturn = false;
+    awaitingReturnRevision = null;
+    if (handoffNoticeEl) handoffNoticeEl.hidden = true;
     userStoppedActiveRun = false;
     syncBusyUi();
     startRunPill();
@@ -1338,13 +1342,19 @@ export function createChatController({
       const res = await fetch(withTicket("./chat/send"), {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: text, attachScreen }),
+        body: JSON.stringify(payload),
         signal: ac.signal,
       });
 
       const ctype = (res.headers.get("content-type") || "").toLowerCase();
       if (!res.ok || !ctype.includes("text/event-stream") || !res.body) {
         const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        if (isResume && res.ok && data?.alreadyResumed) {
+          messages = messages.filter((m) => m !== userMsg && m !== aiMsg);
+          renderMessages({ scrollToBottom: false });
+          void loadHistory();
+          return;
+        }
         aiMsg.streaming = false;
         aiMsg.error = data.error || `请求失败 (HTTP ${res.status})`;
         if (data.needsConfig) setConfigOpen(true);
@@ -1449,6 +1459,11 @@ export function createChatController({
               aiMsg.abortReason = d.abortReason || (userStoppedActiveRun ? "user" : "disconnect");
             }
             if (d.handoff) aiMsg.handoff = true;
+            if (d.awaitingReturn === true) {
+              awaitingReturn = true;
+              awaitingReturnRevision = d.awaitingReturnRevision ?? null;
+              if (handoffNoticeEl) handoffNoticeEl.hidden = false;
+            }
           }
         }
         renderMessages({ scrollToBottom: true });
@@ -1494,6 +1509,77 @@ export function createChatController({
       stopRunPill();
       syncBusyUi();
     }
+  }
+
+  async function sendCurrentInput() {
+    if (busy || getLifecyclePhase?.() !== "running") return;
+    const text = String(inputEl?.value || "").trim();
+    if (!text) return;
+
+    if (!configState) await loadConfig();
+    if (!configState?.configured) {
+      setConfigOpen(true);
+      showToast?.("请先完成供应商与模型配置", 2200);
+      return;
+    }
+
+    const attachScreen = Boolean(attachScreenEl?.checked && !attachScreenEl.disabled);
+    if (inputEl) inputEl.value = "";
+
+    const userMsg = {
+      id: `local_u_${Date.now()}`,
+      role: "user",
+      content: text,
+      attachedScreen: attachScreen,
+    };
+    await runChatStream({
+      payload: { message: text, attachScreen },
+      userMsg,
+      isResume: false,
+    });
+  }
+
+  async function resumeAfterReturn(revision = null) {
+    if (busy || getLifecyclePhase?.() !== "running") return;
+    showToast?.("已感知交还控制权，AI 自动继续处理中…", 2400);
+    const userMsg = {
+      id: `local_u_${Date.now()}`,
+      role: "user",
+      content: "✓ 已交还控制权，继续任务",
+      attachedScreen: false,
+      resumedFromHandoff: true,
+    };
+    await runChatStream({
+      payload: {
+        resumeFromHandoff: true,
+        ...(revision !== null && revision !== undefined ? { resumeRevision: revision } : {}),
+      },
+      userMsg,
+      isResume: true,
+    });
+  }
+
+  function handleControlEvent(event, prevUserControl = false) {
+    if (!event || typeof event !== "object") return false;
+    if (event.userControl === false && (event.autoReturned === true || event.autoTakeover === true)) {
+      awaitingReturn = false;
+      awaitingReturnRevision = null;
+      if (handoffNoticeEl) handoffNoticeEl.hidden = true;
+      return false;
+    }
+    if (
+      shouldAutoResumeChatOnControl({
+        prevUserControl,
+        event,
+        awaitingReturn,
+        busy,
+        lifecyclePhase: getLifecyclePhase?.() || "running",
+      })
+    ) {
+      void resumeAfterReturn(event.revision ?? awaitingReturnRevision);
+      return true;
+    }
+    return false;
   }
 
   // Wire listeners
@@ -1636,9 +1722,11 @@ export function createChatController({
   return {
     refresh,
     loadConfig,
+    handleControlEvent,
     focusInput: () => inputEl?.focus({ preventScroll: true }),
     syncLifecycle: () => syncBusyUi(),
     isBusy: () => busy,
+    isAwaitingReturn: () => awaitingReturn,
     isModelPickerOpen: () => modelPickerOpen,
     closeModelPicker: () => setModelPickerOpen(false),
     getConfig: () => configState,

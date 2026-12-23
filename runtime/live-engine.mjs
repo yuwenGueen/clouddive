@@ -379,18 +379,56 @@ export function createLiveEngine({
       }
     };
 
+    let voiceAwaitingReturn = false;
+
+    const markVoiceAwaitingReturn = () => {
+      if (closed) return;
+      voiceAwaitingReturn = true;
+      controlHub?.setInteractiveWaiting?.("voice", true);
+    };
+
+    const clearVoiceAwaitingReturn = () => {
+      voiceAwaitingReturn = false;
+      controlHub?.setInteractiveWaiting?.("voice", false);
+    };
+
     const onTakeover = () => {
       if (closed || !tasks) return;
       if (!userTurnEnded || tasks.hasPending()) {
         tasks.markPreempted?.();
+        const extWaiting = typeof controlHub?.waitingCount === "function" ? controlHub.waitingCount() > 0 : false;
+        if (!extWaiting) markVoiceAwaitingReturn();
       }
     };
     controlHub?.on?.("takeover", onTakeover);
+
+    const onReturned = (info = {}) => {
+      if (closed || !voiceAwaitingReturn) return;
+      if (info.autoReturned || info.autoTakeover) {
+        clearVoiceAwaitingReturn();
+        return;
+      }
+      clearVoiceAwaitingReturn();
+      trace.record("control_returned", { revision: info.revision ?? 0, reason: info.reason || "" });
+      sendClient({
+        type: "control_returned",
+        control: "agent",
+        revision: info.revision ?? 0,
+        message: "已感知交还控制权，语音副驾驶正在继续…",
+      });
+      void pushFreshVisionFrame({ force: true });
+      submitText(
+        "[系统通知] 用户已完成桌面手动操作并点击了 Return to Agent 交还控制权。请立刻检查最新画面或调用 browser snapshot 确认状态，然后直接继续执行刚才未完成的任务，不需要再询问用户是否完成。",
+      );
+    };
+    controlHub?.on?.("returned", onReturned);
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
       controlHub?.off?.("takeover", onTakeover);
+      controlHub?.off?.("returned", onReturned);
+      clearVoiceAwaitingReturn();
       stopHeartbeat();
       activeSessions.delete(sessionHandle);
       trace.close();
@@ -493,7 +531,17 @@ export function createLiveEngine({
       let continuation = null;
       const current = () => upstream === peer && !closed;
       tasks = createLiveTasks({
-        executeTool, current, emit: sendClient, traceTool: trace.tool,
+        executeTool: async (name, args, opts) => {
+          const out = await executeTool(name, args, opts);
+          if (name === "control" && args?.action === "user" && out?.ok !== false) {
+            markVoiceAwaitingReturn();
+          } else if (out?.handoff === true) {
+            const extWaiting = typeof controlHub?.waitingCount === "function" ? controlHub.waitingCount() > 0 : false;
+            if (!extWaiting) markVoiceAwaitingReturn();
+          }
+          return out;
+        },
+        current, emit: sendClient, traceTool: trace.tool,
         beforeToolTakeover({ name, args }) {
           if (!controlHub) return false;
           const st = controlHub.getState?.();
