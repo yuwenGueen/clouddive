@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Pure viewport geometry & coordinate inverse-mapping helpers for CloudDive Live Viewer.
+// Pure viewport geometry and input helpers for CloudDive Live Viewer.
 // Shared directly between runtime/viewer.html (browser) and tests/test_skydive.mjs (Node).
 
 export const DEFAULT_DESK_W = 1280;
@@ -12,6 +12,68 @@ export const DOCK_MIN_VIEWPORT_WIDTH = 1024;
 export const DOCK_MIN_WIDTH = 300;
 export const DOCK_MAX_WIDTH = 540;
 export const DOCK_RESIZER_WIDTH = 5;
+
+// Allowlist only. Leave browser refresh, tab/window management and devtools alone.
+export function resolveDesktopShortcut(evt, { hasLocalSelection = false } = {}) {
+  if (evt.altKey || evt.isComposing || evt.keyCode === 229 || (evt.ctrlKey && evt.metaKey)) return null;
+  if (!evt.ctrlKey && !evt.metaKey) {
+    return evt.shiftKey && (evt.key === "Insert" || evt.code === "Insert") ? { action: "paste" } : null;
+  }
+  if (evt.ctrlKey && !evt.shiftKey && (evt.code === "Space" || evt.key === " ")) {
+    return { action: "hotkey", keys: "ctrl+space" };
+  }
+  const letter = (/^Key[A-Z]$/.test(evt.code) ? evt.code.slice(3) : evt.key)?.toLowerCase();
+  if (evt.shiftKey) return letter === "z" ? { action: "hotkey", keys: "ctrl+shift+z" } : null;
+  if (letter === "v") return { action: "paste" };
+  if (letter === "c") {
+    return hasLocalSelection ? null : { action: "hotkey", keys: "ctrl+c", copySyncHint: true };
+  }
+  if (!["a", "x", "z", "y", "f", "l"].includes(letter)) return null;
+  if (letter === "x" && hasLocalSelection) return null;
+  return { action: "hotkey", keys: `ctrl+${letter}` };
+}
+
+export function resolveDesktopPaste(text) {
+  return text ? { action: "type", text } : { action: "hotkey", keys: "ctrl+v" };
+}
+
+// The native input owns printable text. Commit composition only at compositionend,
+// whether the browser dispatches its final input before or after that event.
+export function createDesktopImeBridge() {
+  let composing = false;
+  let commit = null;
+  return {
+    isComposing: () => composing,
+    reset() {
+      composing = false;
+      commit = null;
+    },
+    onKeyDown() {
+      commit = null;
+    },
+    onCompositionStart() {
+      composing = true;
+      commit = null;
+    },
+    onCompositionEnd(evt, value) {
+      if (!composing) return "";
+      composing = false;
+      // An explicitly empty commit cancels preedit, even if the field is stale.
+      const text = evt.data ?? value;
+      commit = text ? { text, timeStamp: evt.timeStamp } : null;
+      return text;
+    },
+    onInput(evt, value) {
+      if (composing || evt.isComposing) return "";
+      const previous = commit;
+      commit = null;
+      // Only suppress an immediate echo. A new key or composition always wins.
+      if (!previous || value !== previous.text) return value;
+      const immediate = evt.timeStamp - previous.timeStamp <= 100;
+      return immediate || evt.inputType === "insertFromComposition" ? "" : value;
+    },
+  };
+}
 
 export function normalizeDockMode(raw) {
   const norm = String(raw || "").trim().toLowerCase();

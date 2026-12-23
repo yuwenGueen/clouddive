@@ -147,7 +147,10 @@ export function createX11InputBridge({
   ensureDisplayReady = null,
   execRunner = null,
   clipboardRunner = null,
+  clipboardPasteSettleMs = 60,
 } = {}) {
+  const settleMs = Number.isFinite(clipboardPasteSettleMs)
+    ? Math.max(0, Math.min(500, clipboardPasteSettleMs)) : 60;
   const activeSockets = new Set();
   const baseEnv = { ...env, DISPLAY: display };
   let curWidth = Math.max(1, Math.round(Number(width) || 1280));
@@ -190,8 +193,11 @@ export function createX11InputBridge({
         clearTimeout(timer);
         reject(err);
       });
-      child.on("close", (code) => {
+      child.stdin.on("error", () => {}); // A failed xclip can close stdin early.
+      // The forked selection owner may keep stderr open long after xclip exits.
+      child.on("exit", (code) => {
         clearTimeout(timer);
+        child.stderr.destroy();
         if (code === 0) resolve();
         else reject(new Error(errText.trim() || `xclip exited ${code}`));
       });
@@ -220,6 +226,9 @@ export function createX11InputBridge({
       const isTerm = await detectTerminalFocus();
       const pasteChord = isTerm ? "ctrl+shift+v" : "ctrl+v";
       await runXdotool(["key", "--clearmodifiers", pasteChord]);
+      // X11 delivers selection requests asynchronously. Keep the serial queue
+      // occupied until the target has had time to fetch this clipboard value.
+      if (settleMs) await new Promise((resolve) => setTimeout(resolve, settleMs));
     } catch {
       await runXdotool(["type", "--clearmodifiers", "--delay", "10", "--", text]);
     }

@@ -438,7 +438,11 @@
   }
   #retryConnBtn:hover { background: #1d4ed8; }
   #retryConnBtn:disabled { opacity: 0.55; cursor: wait; }
-  #mobileInput { position: fixed; opacity: 0; pointer-events: none; width: 1px; height: 1px; }
+  #mobileInput {
+    position: fixed; left: 50%; top: 50%; opacity: 0; pointer-events: none;
+    width: 1px; height: 24px; padding: 0; border: 0; font-size: 16px;
+    user-select: text; -webkit-user-select: text;
+  }
 
   @media (max-width: 768px) {
     #handoffShortcut { display: none; }
@@ -1340,7 +1344,7 @@
   <button id="clipSyncOpenBtn" type="button" class="drawer-btn mini">打开剪贴板</button>
   <button id="clipSyncCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭提示">✕</button>
 </div>
-<input id="mobileInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+<input id="mobileInput" type="text" tabindex="-1" aria-label="Cloud desktop keyboard" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script type="module">
 import {
   createVoiceReconnectController,
@@ -1356,10 +1360,13 @@ import {
   computeFitResolution,
   computeTopCalloutTop,
   computeViewportLayout,
+  createDesktopImeBridge,
   createStillLockState,
   mapClientToDesktop,
   mapTouchDragToDesktopScroll,
   mapWheelToDesktopScroll,
+  resolveDesktopPaste,
+  resolveDesktopShortcut,
 } from "./viewer-math.mjs";
 import { createOverlayRenderer, loadInitialOverlayVisibility } from "./viewer-overlay.mjs";
 
@@ -1494,7 +1501,7 @@ let toastTimer = null;
 let connected = false;
 let inputFailed = false;
 let rendered = false;
-let lastEscAt = 0;
+let lastEscAt = -Infinity;
 
 // Built-in Voice Copilot state
 let liveInfo = { available: false, defaultProvider: null, providers: [] };
@@ -1766,6 +1773,7 @@ function applyLifecycle(payload = {}) {
   const prevPhase = lifecyclePhase;
 
   lifecyclePhase = phase;
+  if (phase !== "running") releaseDesktopInput();
   lifecycleWillShutdown = willShutdown;
   if (archive) lifecycleArchive = archive;
 
@@ -2830,7 +2838,10 @@ function connectEvents() {
   es.addEventListener("control", (e) => {
     try {
       const d = JSON.parse(e.data);
-      if (typeof d.userControl === "boolean") control = d.userControl;
+      if (typeof d.userControl === "boolean") {
+        control = d.userControl;
+        if (!control) releaseDesktopInput();
+      }
       if (typeof d.revision === "number") revision = d.revision;
       if (typeof d.waitingCount === "number") waitingCount = d.waitingCount;
       if (typeof d.autoReturnMs === "number") {
@@ -3156,6 +3167,7 @@ inputTransport.open();
 
 async function setBrowserControl(wantUser) {
   if (wantUser && takeoverInFlight) return takeoverInFlight;
+  if (!wantUser) releaseDesktopInput();
   toggleBtn.disabled = true;
   handoffReturnBtn.disabled = true;
   const p = (async () => {
@@ -3191,7 +3203,10 @@ async function setBrowserControl(wantUser) {
     } finally {
       toggleBtn.disabled = false;
       handoffReturnBtn.disabled = false;
-      if (wantUser) takeoverInFlight = null;
+      if (wantUser) {
+        takeoverInFlight = null;
+        if (!control) releaseDesktopInput();
+      }
     }
   })();
   if (wantUser) takeoverInFlight = p;
@@ -3202,7 +3217,7 @@ function submitDesktopInput(action) {
   if (lifecyclePhase !== "running") return;
   notifyStreamActivity();
   if (!control) {
-    if (!directTakeover) return;
+    if (!directTakeover && !takeoverInFlight) return;
     void setBrowserControl(true).then((ok) => {
       if (ok && control) inputTransport.enqueue(action);
     });
@@ -3368,6 +3383,9 @@ touch.addEventListener("pointerup", (evt) => {
     const longPress = performance.now() - activeDrag.pressedAt > 500;
     const actionName = evt.button === 2 || longPress ? "right_click" : "click";
     submitDesktopInput({ action: actionName, ...activeDrag.originDesktop });
+    if (actionName === "click" && evt.pointerType !== "touch" && (control || directTakeover)) {
+      focusDesktopInput(evt.clientX, evt.clientY);
+    }
   }
   activeDrag = null;
 });
@@ -3403,36 +3421,88 @@ const DESKTOP_KEY_TABLE = Object.freeze({
   F5: "F5",
 });
 
+const desktopIme = createDesktopImeBridge();
+let pasteFallback = null;
+
+function isLocalInput(node) {
+  if (!node || node === mobileInput || node === window) return false;
+  return node.isContentEditable || node.matches?.("input, textarea, select, [role='textbox'], button:not(#toggleBtn, #kbBtn), a[href]") ||
+    toolDrawerCtrl?.containsTarget(node);
+}
+
+function localUiHasFocus(target) {
+  return toolDrawerCtrl?.isPreviewOpen() || chatCtrl?.isModelPickerOpen?.() ||
+    document.querySelector("#drawerInlineDialog:not([hidden])") ||
+    imeComposer.style.display === "flex" || isLocalInput(target) || isLocalInput(document.activeElement);
+}
+
+function focusDesktopInput(x, y) {
+  if (lifecyclePhase !== "running" || localUiHasFocus()) return;
+  const { vw, vh, offsetLeft, offsetTop } = getViewportSize();
+  const safe = readSafeAreaInsets();
+  const left = Math.max(safe.left, Math.min(vw - safe.right - 1, x ?? vw / 2));
+  const top = Math.max(safe.top, Math.min(vh - safe.bottom - 24, y ?? vh / 2));
+  mobileInput.style.left = `${offsetLeft + left}px`;
+  mobileInput.style.top = `${offsetTop + top}px`;
+  mobileInput.focus({ preventScroll: true });
+}
+
+function releaseDesktopInput() {
+  clearTimeout(pasteFallback);
+  if (document.activeElement === mobileInput) mobileInput.blur();
+}
+
+window.addEventListener("pointerdown", (evt) => {
+  if (evt.target !== touch && evt.target !== mobileInput) releaseDesktopInput();
+}, true);
+
+function desktopKeyboardActive() {
+  // Direct takeover defaults to on. Do not forward the local clipboard on page
+  // load before the user has interacted with the desktop.
+  return control || (document.activeElement === mobileInput && (directTakeover || takeoverInFlight));
+}
+
+function canForwardDesktopInput(target) {
+  return lifecyclePhase === "running" && desktopKeyboardActive() && !localUiHasFocus(target);
+}
+
+function onDesktopPaste(evt) {
+  clearTimeout(pasteFallback);
+  if (evt.defaultPrevented || !canForwardDesktopInput(evt.target) || desktopIme.isComposing()) return;
+  evt.preventDefault();
+  submitDesktopInput(resolveDesktopPaste(evt.clipboardData?.getData("text/plain")));
+}
+
+mobileInput.addEventListener("paste", onDesktopPaste);
+window.addEventListener("paste", (evt) => {
+  if (evt.target !== mobileInput) onDesktopPaste(evt);
+});
+
 window.addEventListener("keydown", (evt) => {
-  if (lifecyclePhase !== "running") return;
+  if (evt.defaultPrevented || lifecyclePhase !== "running") return;
   if (
-    toolDrawerCtrl?.isPreviewOpen() ||
-    (toolDrawerCtrl?.isOpen() &&
+    toolDrawerCtrl?.isPreviewOpen?.() ||
+    chatCtrl?.isModelPickerOpen?.() ||
+    (toolDrawerCtrl?.isOpen?.() &&
       (toolDrawerCtrl.containsTarget(evt.target) || toolDrawerCtrl.containsTarget(document.activeElement)))
   ) {
-    if (evt.key === "Escape" && !evt.isComposing) {
+    if (evt.key === "Escape" && !evt.isComposing && !desktopIme.isComposing() && evt.keyCode !== 229) {
       evt.preventDefault();
-      if (toolDrawerCtrl.isPreviewOpen()) toolDrawerCtrl.closePreviewModal();
-      else if (chatCtrl?.isModelPickerOpen?.()) chatCtrl.closeModelPicker();
-      else toolDrawerCtrl.setOpen(false);
+      if (toolDrawerCtrl?.isPreviewOpen?.()) toolDrawerCtrl.closePreviewModal?.();
+      else if (chatCtrl?.isModelPickerOpen?.()) chatCtrl.closeModelPicker?.();
+      else toolDrawerCtrl?.setOpen?.(false);
     }
     return;
   }
-  const activeTag = document.activeElement?.tagName;
-  if (
-    document.activeElement === imeField ||
-    document.activeElement === voiceTextInput ||
-    activeTag === "INPUT" ||
-    activeTag === "TEXTAREA" ||
-    activeTag === "SELECT"
-  ) {
-    return;
-  }
+  if (localUiHasFocus(evt.target)) return;
+  // Key code 229 also covers the first/last IME keystroke on WebKit.
+  if (evt.isComposing || desktopIme.isComposing() || evt.keyCode === 229) return;
+  desktopIme.onKeyDown();
   if (evt.key === "Escape") {
     const now = performance.now();
     if (!control && now - lastEscAt < 450) {
       evt.preventDefault();
-      lastEscAt = 0;
+      lastEscAt = -Infinity;
       void setBrowserControl(true);
       return;
     }
@@ -3443,58 +3513,60 @@ window.addEventListener("keydown", (evt) => {
     void setBrowserControl(false);
     return;
   }
-  // In takeover mode, forward Ctrl/Cmd+C to cloud desktop and offer a non-intrusive pull hint
-  if (
-    control &&
-    (evt.ctrlKey || evt.metaKey) &&
-    !evt.altKey &&
-    !evt.shiftKey &&
-    evt.code === "KeyC" &&
-    !window.getSelection?.()?.toString()
-  ) {
-    evt.preventDefault();
-    submitDesktopInput({ action: "hotkey", keys: "ctrl+c" });
-    toolDrawerCtrl?.showCopySyncHint();
-    return;
+
+  if (desktopKeyboardActive() && (evt.ctrlKey || evt.metaKey || evt.shiftKey)) {
+    const shortcut = resolveDesktopShortcut(evt, {
+      hasLocalSelection: Boolean(window.getSelection?.()?.toString()),
+    });
+    if (shortcut?.action === "paste") {
+      // Let the browser generate a trusted paste event first. Some embedded
+      // viewers only deliver keydown; use the cloud clipboard in that case.
+      clearTimeout(pasteFallback);
+      pasteFallback = setTimeout(() => {
+        if (canForwardDesktopInput() && !desktopIme.isComposing()) submitDesktopInput(resolveDesktopPaste(""));
+      }, 150);
+      return;
+    }
+    if (shortcut) {
+      evt.preventDefault();
+      submitDesktopInput({ action: "hotkey", keys: shortcut.keys });
+      if (shortcut.copySyncHint) toolDrawerCtrl?.showCopySyncHint();
+      return;
+    }
   }
-  if ((!control && !directTakeover) || evt.metaKey || evt.ctrlKey || evt.altKey) return;
-  if (document.activeElement === mobileInput || evt.isComposing) return;
+  if ((!control && !directTakeover && !takeoverInFlight) || evt.metaKey || evt.ctrlKey || evt.altKey) return;
   const mappedKey = DESKTOP_KEY_TABLE[evt.key];
-  if (mappedKey) {
+  if (mappedKey && !(evt.shiftKey && evt.key === "F5")) {
     evt.preventDefault();
-    submitDesktopInput({ action: "key", key: mappedKey });
-  } else if (evt.key.length === 1) {
+    if (evt.shiftKey) submitDesktopInput({ action: "hotkey", keys: "shift+" + mappedKey });
+    else submitDesktopInput({ action: "key", key: mappedKey });
+  } else if (document.activeElement !== mobileInput && evt.key.length === 1) {
     evt.preventDefault();
     submitDesktopInput({ action: "type", text: evt.key });
   }
 });
 
-mobileInput.addEventListener("compositionstart", () => inputTransport.setComposing(true));
-mobileInput.addEventListener("compositionend", () => {
+mobileInput.addEventListener("compositionstart", () => {
+  desktopIme.onCompositionStart();
+  inputTransport.setComposing(true);
+});
+mobileInput.addEventListener("compositionend", (evt) => {
+  const text = desktopIme.onCompositionEnd(evt, mobileInput.value);
   inputTransport.setComposing(false);
-  if ((control || directTakeover) && mobileInput.value) {
-    submitDesktopInput({ action: "type", text: mobileInput.value });
-  }
   mobileInput.value = "";
+  if (text && canForwardDesktopInput()) submitDesktopInput({ action: "type", text });
 });
 mobileInput.addEventListener("input", (evt) => {
-  if (evt.isComposing) return;
-  if (!control && !directTakeover) {
-    mobileInput.value = "";
-    return;
-  }
-  if (mobileInput.value) {
-    submitDesktopInput({ action: "type", text: mobileInput.value });
-    mobileInput.value = "";
-  }
+  if (desktopIme.isComposing()) return;
+  const text = desktopIme.onInput(evt, mobileInput.value);
+  mobileInput.value = "";
+  if (text && canForwardDesktopInput()) submitDesktopInput({ action: "type", text });
 });
-mobileInput.addEventListener("keydown", (evt) => {
-  if ((!control && !directTakeover) || evt.isComposing) return;
-  const mappedKey = DESKTOP_KEY_TABLE[evt.key];
-  if (mappedKey) {
-    evt.preventDefault();
-    submitDesktopInput({ action: "key", key: mappedKey });
-  }
+mobileInput.addEventListener("blur", () => {
+  clearTimeout(pasteFallback);
+  desktopIme.reset();
+  inputTransport.setComposing(false);
+  mobileInput.value = "";
 });
 
 // Inline Chinese IME / Paste composer handlers
@@ -3559,8 +3631,11 @@ hudMenuBtn.addEventListener("click", () => {
   hudCollapsed = !hudCollapsed;
   updateHud();
 });
-toggleBtn.addEventListener("click", () => {
+toggleBtn.addEventListener("click", (evt) => {
   if (lifecyclePhase !== "running") return;
+  const touchClick = evt.pointerType === "touch" || evt.sourceCapabilities?.firesTouchEvents ||
+    (!evt.pointerType && window.matchMedia("(pointer: coarse)").matches);
+  if (!control && !touchClick) focusDesktopInput();
   void setBrowserControl(!control);
 });
 handoffReturnBtn.addEventListener("click", () => {
@@ -3594,6 +3669,8 @@ zoomBtn.addEventListener("click", toggleZoom2x);
 kbBtn.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
   setMobileBarOpen(!mobileBarOpen);
+  if (mobileBarOpen && (control || directTakeover)) focusDesktopInput();
+  else releaseDesktopInput();
 });
 retryConnBtn.addEventListener("click", async () => {
   if (sessionExpired) {
@@ -3698,6 +3775,7 @@ async function handleHostCommand(message) {
     drainDragScroll();
     activeDrag = null;
     control = false;
+    releaseDesktopInput();
     updateHud();
     try {
       await inputTransport.drain();
@@ -4287,7 +4365,10 @@ toolDrawerCtrl = createToolDrawerController({
     if (!toolDrawerOpen || tab !== "chat") {
       chatCtrl?.closeModelPicker?.();
     }
-    if (toolDrawerOpen) activeDrag = null;
+    if (toolDrawerOpen) {
+      activeDrag = null;
+      releaseDesktopInput();
+    }
     updateHud();
   },
 });
