@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudDive</title>
+  <link rel="stylesheet" href="/ui/workspace.css">
+</head>
+<body>
+  <div class="cd-shell">
+    <header class="cd-header">
+      <div class="cd-brand">
+        <img class="cd-logo" src="/assets/icon.png" alt="CloudDive">
+        <div>
+          <h1 class="cd-h1" data-i18n="title">CloudDive 云桌面控制台</h1>
+          <p class="cd-subtitle" data-i18n="subtitle">按需拉起 CNB 与 GitHub Codespaces 持久化 Linux 桌面，在 Cindy 右侧栏实时交互。</p>
+        </div>
+      </div>
+      <div class="cd-header-actions">
+        <button type="button" class="cd-btn cd-btn-secondary" id="btn-import" data-i18n="btn_import">导入本机 CLI 档案</button>
+        <button type="button" class="cd-btn cd-btn-primary" id="btn-refresh" data-i18n="btn_refresh">刷新状态</button>
+      </div>
+    </header>
+
+    <div class="cd-banner" id="global-banner" hidden></div>
+
+    <section class="cd-grid" id="profiles-grid"></section>
+
+    <section class="cd-card cd-archives-panel" id="archives-panel" hidden>
+      <div class="cd-card-head">
+        <h2 class="cd-h2" id="archives-title">Archives</h2>
+        <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-archives" data-i18n="btn_close">关闭</button>
+      </div>
+      <div class="cd-archives-list" id="archives-list"></div>
+    </section>
+  </div>
+  <script src="/ui/workspace.js"></script>
+</body>
+</html>

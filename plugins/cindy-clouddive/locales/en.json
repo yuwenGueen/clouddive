@@ -1,0 +1,53 @@
+{
+  "name": "CloudDive Desktop",
+  "description": "Launch a persistent Linux cloud desktop inside Cindy's sidebar with 20fps HD streaming, AI browser/GUI control, and one-click login handoff.",
+  "whenToUse": "When the user wants a cloud browser to visit or sign into websites, drive Linux desktop apps, run isolated cloud shell commands, complete human QR/CAPTCHA handoffs, or manage CloudDive desktop instances.",
+  "mainView": {
+    "title": "CloudDive"
+  },
+  "network": {
+    "secrets": {
+      "cnb_token": {
+        "label": "CNB Access Token (CNB_TOKEN)",
+        "hint": "Create at cnb.cool/profile/token with repo-basic-info:r, repo-code:rw, repo-release:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r, account-engage:rw."
+      },
+      "github_token": {
+        "label": "GitHub Credentials (prefers local gh CLI)",
+        "hint": "Automatically reuses local gh CLI login when available; otherwise paste a fallback PAT with repo and codespace scopes."
+      },
+      "clouddive_api_token": {
+        "label": "CloudDive Gateway Token (CLOUDDIVE_API_TOKEN)",
+        "hint": "Must match the CLOUDDIVE_API_TOKEN secret (>=16 chars) configured in your private runner repository."
+      }
+    }
+  },
+  "tools": {
+    "clouddive_up": {
+      "description": "Wake or reuse a private CloudDive Linux cloud desktop on CNB or GitHub Codespaces, wait for encrypted state restore, and open the 20fps HD stream in Cindy's sidebar."
+    },
+    "clouddive_status": {
+      "description": "Inspect running CloudDive workspaces, health, resolution, CPU, idle countdown, control owner, version drift, and saved profiles."
+    },
+    "clouddive_open_viewer": {
+      "description": "Mint a 30-minute signed Viewer URL and open the live 20fps H.264 CloudDive desktop in Cindy's right-sidebar browser tab."
+    },
+    "clouddive_handoff": {
+      "description": "One-shot human login/QR/CAPTCHA handoff: ensure desktop is running, open target URL, show callout, hand control to user, open sidebar Viewer with an interactive return card, and optionally wait."
+    },
+    "clouddive_web_search": {
+      "description": "Run fast zero-browser web search through the CloudDive gateway (POST /web-search)."
+    },
+    "clouddive_browser": {
+      "description": "Drive the persistent headed Chrome browser inside CloudDive via Playwright/CDP, including 40-step batch actions, dialog/fetch primitives, and Cindy media screenshots."
+    },
+    "clouddive_desktop": {
+      "description": "Drive the full Linux X11 desktop GUI (default 1920x1080) with grid screenshots, mouse/keyboard input, window focus, and app launching."
+    },
+    "clouddive_exec": {
+      "description": "Run a bash command inside the running CloudDive Linux container (default cwd /workspace)."
+    },
+    "clouddive_manage": {
+      "description": "Manage CloudDive lifecycle and environment: save, down, archives, live set_resolution, control, overlay, packages, workdir files transfer, and read-only doctor."
+    }
+  }
+}

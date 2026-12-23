@@ -1,0 +1,567 @@
+{
+  "schemaVersion": 3,
+  "minCindyVersion": "0.1.202",
+  "id": "clouddive",
+  "name": "CloudDive 云桌面",
+  "version": "1.0.0",
+  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面，支持 20fps 高清画面、AI 浏览器与桌面操控及一键登录交接。",
+  "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
+  "icon": "assets/icon.png",
+  "readme": {
+    "en": "intro/en.md",
+    "zh-CN": "intro/zh-CN.md"
+  },
+  "locales": {
+    "en": "locales/en.json",
+    "zh-CN": "locales/zh-CN.json"
+  },
+  "repository": "https://github.com/yuwenGueen/clouddive",
+  "githubRelease": "yuwenGueen/clouddive",
+  "command": "clouddive",
+  "entry": "main.js",
+  "launch": "on-demand",
+  "showTaskPreferences": false,
+  "settingsHtml": "ui/settings.html",
+  "mainView": {
+    "title": "CloudDive",
+    "icon": "globe",
+    "navIcon": "assets/nav.svg",
+    "html": "ui/workspace.html"
+  },
+  "preview": {
+    "hosts": [
+      "*.cnb.run",
+      "*.app.github.dev",
+      "localhost"
+    ]
+  },
+  "network": {
+    "hosts": [
+      "api.cnb.cool",
+      "api.github.com",
+      "*.cnb.run",
+      "*.app.github.dev"
+    ],
+    "secrets": [
+      {
+        "key": "cnb_token",
+        "label": "CNB 访问令牌 (CNB_TOKEN)",
+        "source": "user",
+        "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw。",
+        "url": "https://cnb.cool/profile/token",
+        "inject": {
+          "header": "Authorization",
+          "format": "Bearer {value}",
+          "hosts": [
+            "api.cnb.cool"
+          ]
+        }
+      },
+      {
+        "key": "github_token",
+        "label": "GitHub 凭证（优先复用本机 gh CLI）",
+        "source": "gh-cli",
+        "hint": "本机已登录 gh CLI 时自动复用；未登录时可在此填入含 repo 与 codespace 权限的备用 PAT。",
+        "url": "https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive",
+        "inject": {
+          "header": "Authorization",
+          "format": "Bearer {value}",
+          "hosts": [
+            "api.github.com"
+          ]
+        }
+      },
+      {
+        "key": "clouddive_api_token",
+        "label": "CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)",
+        "source": "user",
+        "hint": "与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（至少 16 位），用于鉴权访问云桌面网关。",
+        "inject": {
+          "header": "Authorization",
+          "format": "Bearer {value}",
+          "hosts": [
+            "*.cnb.run",
+            "*.app.github.dev"
+          ]
+        }
+      }
+    ]
+  },
+  "setup": {
+    "requires": []
+  },
+  "node": {
+    "entry": "node/worker.cjs",
+    "protocol": "json-rpc-stdio",
+    "lifecycle": "on-demand",
+    "idleTimeoutSeconds": 180
+  },
+  "card": {
+    "externalLinks": true
+  },
+  "notify": true,
+  "sessionContext": true,
+  "manual": {
+    "items": [
+      {
+        "dir": "manual/getting-started",
+        "name": "getting-started",
+        "description": "CloudDive 插件初始化、CNB 与 GitHub 双后端配置、多 Profile 隔离及体检排障。"
+      },
+      {
+        "dir": "manual/automation",
+        "name": "automation",
+        "description": "浏览器批量连跑、登录扫码交接、桌面 GUI 操控、热切分辨率与加密存档安全规则。"
+      }
+    ]
+  },
+  "mcpApps": {
+    "host": {
+      "settings": [
+        {
+          "id": "default_backend",
+          "title": "默认云端后端",
+          "description": "CNB（国内免费直连）或 GitHub Codespaces（海外免费额度）。",
+          "type": "string",
+          "default": "cnb",
+          "options": [
+            { "label": "CNB（国内直连）", "value": "cnb" },
+            { "label": "GitHub Codespaces（海外）", "value": "github" }
+          ]
+        },
+        {
+          "id": "default_resolution",
+          "title": "默认桌面分辨率",
+          "description": "新建或启动云桌面时采用的默认分辨率（支持运行中通过 Xtigervnc 无重启热切）。",
+          "type": "string",
+          "default": "1920x1080",
+          "options": [
+            { "label": "1920×1080（推荐默认）", "value": "1920x1080" },
+            { "label": "1280×800（兼容低核）", "value": "1280x800" },
+            { "label": "1440×900", "value": "1440x900" },
+            { "label": "1600×900", "value": "1600x900" },
+            { "label": "1920×1200", "value": "1920x1200" },
+            { "label": "2560×1440", "value": "2560x1440" },
+            { "label": "auto（按核数自适应）", "value": "auto" }
+          ]
+        },
+        {
+          "id": "default_cpus",
+          "title": "默认 CPU 核数",
+          "description": "GitHub 新建 Codespace 或配置提示参考的默认核数（8c=2×、16c=4× 4 核核时消耗）。",
+          "type": "number",
+          "default": 4,
+          "options": [
+            { "label": "2 核", "value": 2 },
+            { "label": "4 核（默认）", "value": 4 },
+            { "label": "8 核", "value": 8 },
+            { "label": "16 核", "value": 16 }
+          ]
+        },
+        {
+          "id": "viewer_open_mode",
+          "title": "默认画面打开方式",
+          "description": "唤醒或登录交接时如何在 Cindy 中展示 20fps 实时云桌面。",
+          "type": "string",
+          "default": "sidebar",
+          "options": [
+            { "label": "Cindy 右侧栏内嵌打开（推荐）", "value": "sidebar" },
+            { "label": "仅在对话卡片提供打开入口", "value": "card" }
+          ]
+        },
+        {
+          "id": "auto_open_on_handoff",
+          "title": "登录交接时自动展开右侧栏",
+          "description": "当 Agent 发起扫码或登录交接时自动打开右侧栏云桌面并弹出提醒。",
+          "type": "boolean",
+          "default": true
+        },
+        {
+          "id": "profile_strategy",
+          "title": "多任务实例策略",
+          "description": "控制不同任务默认使用哪一个云桌面档案。",
+          "type": "string",
+          "default": "default",
+          "options": [
+            { "label": "使用默认选中档案（推荐）", "value": "default" },
+            { "label": "按本机项目目录匹配已绑定档案", "value": "by-workdir" }
+          ]
+        },
+        {
+          "id": "auto_overlay",
+          "title": "自动显示 AI 操作光标标注",
+          "description": "在浏览器和桌面操控时显示 Skydive AI 滑行光标与轻提示。",
+          "type": "boolean",
+          "default": true
+        }
+      ]
+    }
+  },
+  "tools": [
+    {
+      "name": "clouddive_up",
+      "description": "按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复并按配置在 Cindy 右侧栏展开 20fps 高清画面。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "title": "档案标识",
+            "description": "可选：已配置的 CloudDive 档案标识（如 default、cindy/ops）；省略时按插件设置自动解析。"
+          },
+          "repo": {
+            "type": "string",
+            "title": "私有运行仓",
+            "description": "可选：临时指定私有仓库 slug（owner/repo），仅允许私有仓库。"
+          },
+          "backend": {
+            "type": "string",
+            "enum": ["cnb", "github"],
+            "title": "云端后端",
+            "description": "可选：覆盖默认后端（cnb 或 github）。"
+          },
+          "branch": {
+            "type": "string",
+            "title": "分支",
+            "description": "可选：启动分支，默认 main。"
+          },
+          "resolution": {
+            "type": "string",
+            "title": "目标分辨率",
+            "description": "可选：仅当用户明确要求变更分辨率时传递（如 1920x1080、1280x800、1920x1200、auto）。运行中实例在 Xtigervnc 下可无重启热切。"
+          },
+          "machine": {
+            "type": "string",
+            "title": "GitHub 机型",
+            "description": "可选：GitHub Codespaces 机型 SKU（如 basicLinux32gb、standardLinux32gb）。"
+          },
+          "location": {
+            "type": "string",
+            "title": "GitHub 区域",
+            "description": "可选：GitHub Codespaces 区域（如 SoutheastAsia、WestUs2）。"
+          },
+          "openViewer": {
+            "type": "boolean",
+            "title": "自动打开右侧栏画面",
+            "description": "可选：是否自动在 Cindy 右侧栏展开实时云桌面，默认跟随插件设置。"
+          },
+          "waitSeconds": {
+            "type": "integer",
+            "minimum": 15,
+            "maximum": 300,
+            "title": "等待就绪秒数",
+            "description": "可选：最长等待秒数，默认 180。"
+          }
+        }
+      }
+    },
+    {
+      "name": "clouddive_status",
+      "description": "只读查询当前 CloudDive 云桌面运行状态、分辨率、CPU、闲置倒计时、控制权归属、存档恢复状态、镜像版本漂移及已配置档案列表。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "title": "档案标识",
+            "description": "可选：指定要查询的档案标识；省略时查询当前默认档案。"
+          },
+          "repo": {
+            "type": "string",
+            "title": "私有运行仓",
+            "description": "可选：临时指定私有仓库 slug（owner/repo）。"
+          },
+          "backend": {
+            "type": "string",
+            "enum": ["cnb", "github"],
+            "title": "云端后端",
+            "description": "可选：覆盖默认后端。"
+          },
+          "listProfiles": {
+            "type": "boolean",
+            "title": "列出全部档案",
+            "description": "可选：为 true 时一并返回插件中已保存的全部档案摘要。"
+          }
+        }
+      }
+    },
+    {
+      "name": "clouddive_open_viewer",
+      "description": "为运行中的 CloudDive 云桌面签发 30 分钟有效 Viewer 票据，并直接在 Cindy 右侧栏内置浏览器中展开 20fps 高清交互画面。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "title": "档案标识",
+            "description": "可选：指定档案标识。"
+          },
+          "repo": {
+            "type": "string",
+            "title": "私有运行仓",
+            "description": "可选：临时指定私有仓库 slug。"
+          },
+          "backend": {
+            "type": "string",
+            "enum": ["cnb", "github"],
+            "title": "云端后端",
+            "description": "可选：覆盖默认后端。"
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["auto", "h264", "jpeg", "novnc"],
+            "title": "视频流模式",
+            "description": "可选：指定传输模式，默认 auto。"
+          },
+          "openInSidebar": {
+            "type": "boolean",
+            "title": "在右侧栏打开",
+            "description": "可选：默认 true，自动调用 Cindy 右侧栏预览展开画面。"
+          }
+        }
+      }
+    },
+    {
+      "name": "clouddive_handoff",
+      "description": "一步完成人工登录/扫码/验证码交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "目标网址",
+            "description": "可选：交接前在云端 Chrome 中打开的 http/https 网址。"
+          },
+          "message": {
+            "type": "string",
+            "title": "提示文案",
+            "description": "展示在云桌面顶部提示条和聊天交互卡中的简明操作指引。"
+          },
+          "title": {
+            "type": "string",
+            "title": "提示标题",
+            "description": "可选：提示标题，默认「需要你接管操作」。"
+          },
+          "wait": {
+            "type": "boolean",
+            "title": "是否阻塞等待交还",
+            "description": "可选：默认 true，等待用户点击交还按钮后返回最新页面 URL 与标题；设为 false 时立即返回交互卡。"
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 600,
+            "title": "最长等待秒数",
+            "description": "可选：等待用户交还的超时秒数，默认 300。"
+          },
+          "profile": {
+            "type": "string",
+            "title": "档案标识",
+            "description": "可选：指定档案标识。"
+          },
+          "repo": {
+            "type": "string",
+            "title": "私有运行仓",
+            "description": "可选：临时指定私有仓库 slug。"
+          },
+          "backend": {
+            "type": "string",
+            "enum": ["cnb", "github"],
+            "title": "云端后端",
+            "description": "可选：覆盖默认后端。"
+          }
+        }
+      }
+    },
+    {
+      "name": "clouddive_web_search",
+      "description": "通过运行中的 CloudDive 网关执行免浏览器极速联网搜索（POST /web-search），返回标题、还原后的真实链接和摘要。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "title": "搜索关键词",
+            "description": "必填：搜索关键词或问题。"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "title": "返回条数",
+            "description": "可选：返回结果数量（1–10，默认 6）。"
+          },
+          "quiet": {
+            "type": "boolean",
+            "title": "静默模式",
+            "description": "可选：跳过桌面自动标注提示。"
+          },
+          "profile": {
+            "type": "string",
+            "title": "档案标识",
+            "description": "可选：指定档案标识。"
+          }
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "clouddive_browser",
+      "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。截图会自动入库供 Cindy 原生预览。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
+              "eval", "evaluate", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
+              "cookies", "back", "forward", "reload", "wait", "dialog", "fetch", "hover",
+              "select", "upload", "pdf", "url", "title", "batch"
+            ],
+            "title": "浏览器动作",
+            "description": "必填：要执行的浏览器动作。"
+          },
+          "url": { "type": "string", "title": "URL", "description": "open/new_tab/fetch 的目标网址，或 wait 的 URL 子串。" },
+          "ref": { "type": "integer", "title": "元素引用号", "description": "最新 snapshot 返回的元素 ref 编号。" },
+          "target": { "type": "string", "title": "定位表达式", "description": "如 @21、ref=21、text=登录、loc=role:button[name='提交']、css=...。" },
+          "selector": { "type": "string", "title": "CSS 选择器", "description": "CSS 选择器。" },
+          "role": { "type": "string", "title": "ARIA 角色", "description": "无障碍角色（支持跨 iframe）。" },
+          "name": { "type": "string", "title": "无障碍名称", "description": "配合 role 使用的可访问名称。" },
+          "exact": { "type": "boolean", "title": "精确匹配", "description": "配合 role+name 精确匹配。" },
+          "scope": { "type": "string", "enum": ["full_page", "full", "viewport", "subtree"], "title": "快照范围", "description": "snapshot 采集范围。" },
+          "root": { "type": "string", "title": "子树根节点", "description": "scope=subtree 时的根 ref 或选择器。" },
+          "text": { "type": "string", "title": "文本", "description": "要点击或等待的可见文本。" },
+          "value": { "type": "string", "title": "输入值", "description": "fill/type/select 的值。" },
+          "key": { "type": "string", "title": "按键", "description": "press 动作按键名（如 Enter、Escape、Control+k）。" },
+          "script": { "type": "string", "title": "JS 脚本", "description": "eval/evaluate 要执行的表达式。" },
+          "steps": { "type": "array", "items": { "type": "object" }, "title": "批量步骤", "description": "action=batch 时的有序步骤数组（最多 40 步）。" },
+          "continue_on_error": { "type": "boolean", "title": "出错继续", "description": "batch 模式下某步失败后是否继续。" },
+          "state": { "type": "string", "enum": ["visible", "hidden"], "title": "等待状态", "description": "wait 动作等待的元素状态。" },
+          "condition": { "type": "string", "title": "等待条件", "description": "wait 动作的 JS 真值表达式。" },
+          "seconds": { "type": "number", "title": "等待秒数", "description": "盲等秒数。" },
+          "timeout_seconds": { "type": "number", "title": "超时秒数", "description": "条件等待或弹窗超时秒数（最大 30）。" },
+          "accept": { "type": "boolean", "title": "确认弹窗", "description": "dialog 动作：true 确认，false 取消。" },
+          "prompt_text": { "type": "string", "title": "弹窗输入", "description": "dialog 动作 prompt 输入内容。" },
+          "method": { "type": "string", "title": "HTTP 方法", "description": "fetch 动作 HTTP 方法。" },
+          "headers": { "type": "object", "title": "请求头", "description": "fetch 动作请求头。" },
+          "body": { "type": "string", "title": "请求体", "description": "fetch 动作请求正文。" },
+          "index": { "type": "integer", "title": "标签索引", "description": "switch_tab/close_tab 的 0 起始标签序号。" },
+          "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "title": "滚动方向", "description": "scroll 方向。" },
+          "amount": { "type": "integer", "title": "滚动像素", "description": "scroll 像素数，默认 600。" },
+          "submit": { "type": "boolean", "title": "输入后回车", "description": "fill/type 后按 Enter。" },
+          "clear": { "type": "boolean", "title": "输入前清空", "description": "输入前清空原内容。" },
+          "follow_popup": { "type": "boolean", "title": "跟随新标签", "description": "自动切到点击产生的新标签页。" },
+          "screenshot": { "type": "boolean", "title": "附带截图", "description": "动作完成后附带截取画面并入库展示。" },
+          "full_page": { "type": "boolean", "title": "整页截图", "description": "截取完整可滚动页面。" },
+          "include_context": { "type": "boolean", "title": "附带页面摘要", "description": "是否自动附带精简正文摘录与核心元素 ref，默认 true。" },
+          "intent": { "type": "string", "title": "步骤说明", "description": "展示在 Skydive 浮层的简短中文说明。" },
+          "quiet": { "type": "boolean", "title": "静默标注", "description": "跳过当次自动光标与提示。" },
+          "profile": { "type": "string", "title": "档案标识", "description": "可选：指定档案标识。" }
+        },
+        "required": ["action"]
+      }
+    },
+    {
+      "name": "clouddive_desktop",
+      "description": "操控云端完整 Linux X11 桌面 GUI（默认 1920x1080）：截图（可选 100px 坐标网格）、键鼠点击/拖拽/滚轮/输入/快捷键、列出与聚焦窗口及启动原生桌面应用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "screenshot", "click", "double_click", "right_click", "move",
+              "drag", "scroll", "type", "key", "hotkey", "windows", "focus", "launch"
+            ],
+            "title": "桌面动作",
+            "description": "必填：要执行的 X11 桌面动作。"
+          },
+          "x": { "type": "integer", "title": "X 坐标", "description": "屏幕 X 坐标（0..width-1，默认 0..1919）。" },
+          "y": { "type": "integer", "title": "Y 坐标", "description": "屏幕 Y 坐标（0..height-1，默认 0..1079）。" },
+          "from_x": { "type": "integer", "title": "起点 X", "description": "拖拽起点 X。" },
+          "from_y": { "type": "integer", "title": "起点 Y", "description": "拖拽起点 Y。" },
+          "to_x": { "type": "integer", "title": "终点 X", "description": "拖拽终点 X。" },
+          "to_y": { "type": "integer", "title": "终点 Y", "description": "拖拽终点 Y。" },
+          "button": { "type": "string", "enum": ["left", "middle", "right"], "title": "鼠标按键", "description": "鼠标按键。" },
+          "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "title": "滚动方向", "description": "滚轮方向。" },
+          "amount": { "type": "integer", "title": "滚动格数", "description": "滚轮刻度数，默认 5。" },
+          "value": { "type": "string", "title": "输入文本", "description": "type 动作输入的文字。" },
+          "submit": { "type": "boolean", "title": "输入后回车", "description": "输入后按 Return。" },
+          "keys": { "type": "string", "title": "组合键", "description": "key/hotkey 按键组合（如 Return、ctrl+l、alt+F4）。" },
+          "window": { "type": "string", "title": "窗口标题", "description": "focus 动作匹配的窗口标题子串。" },
+          "command": { "type": "string", "title": "应用命令", "description": "launch 动作要启动的原生桌面应用命令（打开网页请用 clouddive_browser）。" },
+          "grid": { "type": "boolean", "title": "坐标网格", "description": "screenshot 时叠加 100px 坐标网格辅助定位。" },
+          "intent": { "type": "string", "title": "步骤说明", "description": "展示在 Skydive 浮层的简短说明。" },
+          "quiet": { "type": "boolean", "title": "静默标注", "description": "跳过当次自动光标标注。" },
+          "profile": { "type": "string", "title": "档案标识", "description": "可选：指定档案标识。" }
+        },
+        "required": ["action"]
+      }
+    },
+    {
+      "name": "clouddive_exec",
+      "description": "在运行中的 CloudDive 云端 Linux 容器内执行 Bash 命令（走脱敏环境，默认工作目录 /workspace），返回 exitCode、stdout 与 stderr。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "title": "Shell 命令",
+            "description": "必填：要在云端容器内执行的 Bash 命令。"
+          },
+          "cwd": {
+            "type": "string",
+            "title": "容器工作目录",
+            "description": "可选：默认 /workspace。"
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 300,
+            "title": "超时秒数",
+            "description": "可选：默认 120。"
+          },
+          "profile": {
+            "type": "string",
+            "title": "档案标识",
+            "description": "可选：指定档案标识。"
+          }
+        },
+        "required": ["command"]
+      }
+    },
+    {
+      "name": "clouddive_manage",
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件，写入本机前校验工作目录可写）、doctor（只读连通性与私有仓体检）。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "operation": {
+            "type": "string",
+            "enum": [
+              "save", "down", "archives", "set_resolution", "control",
+              "overlay", "packages", "files", "doctor"
+            ],
+            "title": "管理操作",
+            "description": "必填：要执行的管理操作。"
+          },
+          "resolution": { "type": "string", "title": "目标分辨率", "description": "set_resolution 使用，如 1920x1080、1280x800、2560x1440。" },
+          "owner": { "type": "string", "enum": ["status", "user", "agent"], "title": "控制权目标", "description": "control 使用：status 查询、user 交给人、agent 交给 AI。" },
+          "overlay": { "type": "object", "title": "标注参数", "description": "overlay 使用：{ type: box|cursor|arrow|callout|clear|list, ... }。" },
+          "packageAction": { "type": "string", "enum": ["list", "install", "remove", "sync"], "title": "软件包操作", "description": "packages 使用。" },
+          "specs": { "type": "array", "items": { "type": "string" }, "title": "软件包列表", "description": "packages install/remove 使用，如 [\"apt:htop\", \"pip:rich\"]。" },
+          "fileAction": { "type": "string", "enum": ["upload", "download"], "title": "文件传输方向", "description": "files 使用：upload（本机工作目录文件 → 云端 /workspace）或 download（云端 → 本机工作目录）。" },
+          "localPath": { "type": "string", "title": "本机相对路径", "description": "files 使用：相对于当前本地工作目录的路径（禁止越界）。" },
+          "remotePath": { "type": "string", "title": "云端绝对路径", "description": "files 使用：云端容器绝对路径（如 /workspace/report.md）。" },
+          "noSave": { "type": "boolean", "title": "关机不存档", "description": "down 使用：为 true 时跳过加密存档直接销毁，慎用。" },
+          "force": { "type": "boolean", "title": "强制存档", "description": "save/down 使用：仅在确认无恢复失败风险时使用，restoreFailed=true 时切勿强制覆盖。" },
+          "profile": { "type": "string", "title": "档案标识", "description": "可选：指定档案标识。" },
+          "repo": { "type": "string", "title": "私有运行仓", "description": "可选：临时指定私有仓库 slug。" },
+          "backend": { "type": "string", "enum": ["cnb", "github"], "title": "云端后端", "description": "可选：覆盖默认后端。" }
+        },
+        "required": ["operation"]
+      }
+    }
+  ]
+}

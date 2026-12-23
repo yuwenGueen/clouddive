@@ -10,3 +10,4 @@ secrets*.yml
 *.tar.zst.enc
 node_modules/
 .vscode/
+*.cindy

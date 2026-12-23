@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 210 210">
+  <style>
+    .cloud { fill: #1949E7; }
+    .dot { fill: #D94B16; }
+    @media (prefers-color-scheme: dark) {
+      .cloud { fill: #6FA0FF; }
+      .dot { fill: #FF8552; }
+    }
+  </style>
+  <g transform="translate(105 105) translate(-100 -100)">
+    <g transform="rotate(-15 100 100)">
+      <path class="cloud" d="M15 109C-1 83 16 52 46 50C63-3 137 4 151 52C186 54 200 94 178 119C150 90 124 79 100 79C75 79 48 86 15 109Z M25 116Q69 89 93 142Q106 172 80 190Q84 139 25 116ZM111 145Q136 93 166 121Q137 128 111 172Z"/>
+      <circle class="dot" cx="101" cy="109" r="16"/>
+    </g>
+  </g>
+</svg>
