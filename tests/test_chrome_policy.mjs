@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  buildChromeManagedPolicy,
+  resolveDesktopEnv,
+  writeChromeManagedPolicyFile,
+} from "../runtime/desktop-env.mjs";
+
+const runtime = fileURLToPath(new URL("../runtime/", import.meta.url));
+const cli = join(runtime, "desktop-env.mjs");
+const session = readFileSync(join(runtime, "desktop-session.sh"), "utf8");
+const docker = readFileSync(new URL("../docker/Dockerfile", import.meta.url), "utf8");
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), "clouddive-policy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("automatic search uses validated timezone or CNB, with Codespaces taking precedence", () => {
+  for (const key of ["CNB_BUILD_ID", "CNB_REPO_SLUG", "CNB_WORKSPACE", "CNB_VSCODE_PROXY_URI"]) {
+    assert.equal(resolveDesktopEnv({ [key]: "example" }).searchEngine, "baidu");
+  }
+  for (const TZ of ["Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi", "PRC"]) {
+    const resolved = resolveDesktopEnv({ TZ, CLOUDDIVE_SEARCH_ENGINE: "Auto" });
+    assert.deepEqual(resolved.warnings, []);
+    assert.equal(resolved.searchEngine, "baidu");
+    assert.equal(resolveDesktopEnv({ TZ, CODESPACES: "true" }).searchEngine, "google");
+    assert.equal(resolveDesktopEnv({ TZ, CLOUDDIVE_TZ: "UTC" }).searchEngine, "google");
+  }
+  for (const value of ["constructor", "__proto__", "invalid"]) {
+    const invalid = resolveDesktopEnv({ CLOUDDIVE_SEARCH_ENGINE: value, CNB_BUILD_ID: "1" });
+    assert.equal(invalid.searchEngineMode, "auto");
+    assert.equal(invalid.searchEngine, "baidu");
+    assert.match(invalid.warnings.join(), /CLOUDDIVE_SEARCH_ENGINE/);
+  }
+});
+
+test("translation accepts strict boolean spellings, defaults to off and warns on invalid values", () => {
+  for (const value of ["1", "true", "Yes", "ON", "0", "false", "no", "Off", undefined, "all", "none", "bad"]) {
+    const resolved = resolveDesktopEnv({ CLOUDDIVE_CHROME_TRANSLATE: value });
+    const enabled = ["1", "true", "Yes", "ON"].includes(value);
+    assert.equal(resolved.chromeTranslate, enabled);
+    assert.equal(buildChromeManagedPolicy(resolved).TranslateEnabled, enabled);
+    assert.equal(resolved.warnings.join().includes("CLOUDDIVE_CHROME_TRANSLATE"), ["all", "none", "bad"].includes(value));
+  }
+});
+
+test("explicit providers override deployment defaults for both search and suggestions", () => {
+  for (const [id, name, keyword, search, suggest] of [
+    ["baidu", "百度", "baidu.com", "www.baidu.com/s?wd={searchTerms}", "suggestion.baidu.com/su?wd={searchTerms}&action=opensearch"],
+    ["bing", "Bing", "bing.com", "www.bing.com/search?q={searchTerms}", "api.bing.com/osjson.aspx?query={searchTerms}"],
+    ["google", "Google", "google.com", "www.google.com/search?q={searchTerms}", "www.google.com/complete/search?client=chrome&q={searchTerms}"],
+    ["duckduckgo", "DuckDuckGo", "duckduckgo.com", "duckduckgo.com/?q={searchTerms}", "duckduckgo.com/ac/?q={searchTerms}&type=list"],
+  ]) {
+    const config = resolveDesktopEnv({
+      CLOUDDIVE_SEARCH_ENGINE: id.toUpperCase(),
+      CODESPACES: id === "baidu" ? "true" : "false",
+      CNB_BUILD_ID: "1",
+    });
+    assert.equal(config.searchEngineMode, id);
+    assert.equal(config.searchEngine, id);
+    const policy = buildChromeManagedPolicy(config);
+    assert.equal(policy.DefaultSearchProviderEnabled, true);
+    assert.equal(policy.DefaultSearchProviderName, name);
+    assert.equal(policy.DefaultSearchProviderKeyword, keyword);
+    assert.equal(policy.DefaultSearchProviderSearchURL, "https://" + search);
+    assert.equal(policy.DefaultSearchProviderSuggestURL, "https://" + suggest);
+    assert.deepEqual(policy.DefaultSearchProviderEncodings, ["UTF-8"]);
+  }
+});
+
+test("desktop policy suppresses prompts while keeping regular browser features available", () => {
+  const policy = buildChromeManagedPolicy(resolveDesktopEnv({}));
+  assert.equal(policy.DownloadDirectory, "/workspace/downloads");
+  assert.equal(policy.BrowserSignin, 0);
+  for (const key of ["DefaultNotificationsSetting", "DefaultGeolocationSetting", "NetworkPredictionOptions"]) {
+    assert.equal(policy[key], 2);
+  }
+  for (const key of ["SearchSuggestEnabled", "SyncDisabled", "ShowFullUrlsInAddressBar"]) {
+    assert.equal(policy[key], true);
+  }
+  for (const key of [
+    "TranslateEnabled", "SpellcheckEnabled", "PasswordManagerEnabled", "AutofillAddressEnabled",
+    "AutofillCreditCardEnabled", "PaymentMethodQueryEnabled", "PromotionalTabsEnabled",
+    "WelcomePageOnOSUpgradeEnabled", "DefaultBrowserSettingEnabled", "PrivacySandboxPromptEnabled",
+    "PrivacySandboxSiteEnabledAdsEnabled", "PrivacySandboxAdMeasurementEnabled", "PrivacySandboxAdTopicsEnabled",
+    "ShoppingListEnabled", "SideSearchEnabled", "MetricsReportingEnabled", "FeedbackSurveysEnabled",
+    "UserFeedbackAllowed", "UrlKeyedAnonymizedDataCollectionEnabled", "SafeBrowsingExtendedReportingEnabled",
+    "ComponentUpdatesEnabled", "BackgroundModeEnabled", "PromptForDownload",
+  ]) assert.equal(policy[key], false, key);
+  assert.doesNotMatch(Object.keys(policy).join(), /Extension|Capture|FileSelection|Printing|Microphone|Camera/);
+});
+
+test("CLI and library publish identical readable JSON and skip unchanged writes", (t) => {
+  const workspaceDir = join(tempDir(t), "work space");
+  const path = join(workspaceDir, "managed", "clouddive.json");
+  const env = { CLOUDDIVE_SEARCH_ENGINE: "duckduckgo", CLOUDDIVE_CHROME_TRANSLATE: "yes" };
+  const policy = buildChromeManagedPolicy(resolveDesktopEnv(env), { workspaceDir });
+  const write = (...args) => spawnSync(process.execPath, [cli, "--write-chrome-policy", ...args], { env, encoding: "utf8" });
+  const first = write(path, "--workspace", workspaceDir);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stdout.trim(), "updated");
+  assert.equal(statSync(path).mode & 0o777, 0o644);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), policy);
+  assert.equal(policy.DownloadDirectory, join(workspaceDir, "downloads"));
+  utimesSync(path, 1, 1);
+  assert.equal(write(path, "--workspace", workspaceDir).stdout.trim(), "unchanged");
+  assert.equal(writeChromeManagedPolicyFile(path, policy), false);
+  assert.equal(statSync(path).mtimeMs, 1000);
+  assert.equal(writeChromeManagedPolicyFile(path, buildChromeManagedPolicy(resolveDesktopEnv({}))), true);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).DefaultSearchProviderKeyword, "google.com");
+  assert.equal(write().status, 2);
+  assert.equal(write(path, "--workspace").status, 2);
+  assert.equal(write(join(path, "child")).status, 1);
+});
+
+test("session applies effective locales and policy before starting desktop processes", (t) => {
+  const workspace = tempDir(t);
+  const file = join(workspace, "managed", "clouddive.json");
+  // Execute only the environment setup, without creating X11, D-Bus or browser processes.
+  const end = session.indexOf('mkdir -p "$STATE_DIR"');
+  assert.ok(end > session.indexOf("--print-unset"));
+  const script = session.slice(0, end) + '\nprintenv\n';
+  const launch = (overrides) => spawnSync("bash", ["-c", script], {
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, LANG: "C.UTF-8", LC_ALL: "C.UTF-8",
+      CLOUDDIVE_RUNTIME_DIR: runtime, CLOUDDIVE_WORKSPACE: workspace, CLOUDDIVE_RUN_DIR: workspace,
+      CLOUDDIVE_CHROME_POLICY_FILE: file, CNB_BUILD_ID: "1", ...overrides,
+    },
+  });
+  const first = launch({});
+  assert.equal(first.status, 0, first.stderr);
+  assert.doesNotMatch(first.stdout, /^(LC_ALL=|CLOUDDIVE_)/m);
+  assert.match(first.stdout, /^LANG=zh_CN.UTF-8$/m);
+  assert.match(first.stdout, /^LANGUAGE=zh_CN:zh$/m);
+  assert.match(first.stdout, /^DESK_CHROME_TRANSLATE=0$/m);
+  const policy = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(policy.DefaultSearchProviderKeyword, "baidu.com");
+  assert.equal(policy.DownloadDirectory, join(workspace, "downloads"));
+  const fallback = launch({
+    CLOUDDIVE_CHROME_POLICY_FILE: join(file, "child"), CODESPACES: "true", CLOUDDIVE_CHROME_TRANSLATE: "yes",
+  });
+  assert.equal(fallback.status, 0, fallback.stderr);
+  assert.match(fallback.stderr, /warning: .*Chrome/);
+  assert.match(fallback.stdout, /^LANG=en_US.UTF-8$/m);
+  assert.match(fallback.stdout, /^DESK_CHROME_TRANSLATE=1$/m);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), policy);
+});
+
+test("image verifies its default policy and session starts the IME before Chrome", () => {
+  const path = "/etc/opt/chrome/policies/managed/clouddive.json";
+  assert.ok(docker.indexOf("--write-chrome-policy") > docker.indexOf("COPY runtime/"));
+  assert.ok(docker.includes("CLOUDDIVE_SEARCH_ENGINE=baidu CLOUDDIVE_CHROME_TRANSLATE=0"));
+  assert.ok(docker.includes("chmod 644 " + path));
+  assert.ok(docker.includes("test -f " + path));
+  assert.match(docker, /jq -e .*DefaultSearchProviderKeyword.*TranslateEnabled.*DownloadDirectory/);
+  assert.ok(session.includes("CLOUDDIVE_CHROME_POLICY_FILE:-" + path));
+  assert.ok(session.indexOf("--write-chrome-policy") < session.indexOf("--print-unset"));
+  assert.match(session, /fcitx5 -d\s+sleep 0\.2/);
+  assert.match(session, /ensure_dbus\s+ensure_pulseaudio\s+ensure_desktop_shell\s+ensure_chrome/);
+  assert.ok(session.includes('chrome_args+=("--lang=${DESK_CHROME_LANG}")'));
+});

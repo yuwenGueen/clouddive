@@ -89,19 +89,31 @@ RUN printf '%s\n' \
       'if ! pgrep -f "[-]-user-data-dir=${CHROME_PROFILE_DIR}" >/dev/null 2>&1; then' \
       '  rm -f "${CHROME_PROFILE_DIR}/SingletonLock" "${CHROME_PROFILE_DIR}/SingletonSocket" "${CHROME_PROFILE_DIR}/SingletonCookie" 2>/dev/null || true' \
       'fi' \
-      'EXTRA_ARGS=()' \
+      'EXTRA_ARGS=(' \
+      '  --disable-session-crashed-bubble --noerrdialogs --disable-component-update' \
+      '  --disable-background-networking --disable-sync --disable-renderer-backgrounding' \
+      '  --disable-background-timer-throttling --disable-backgrounding-occluded-windows' \
+      ')' \
+      'HAS_DISABLED_FEATURES=0' \
       'HAS_LANG=0' \
       'HAS_PROXY=0' \
       'HAS_BYPASS=0' \
       'HAS_HOST_RESOLVER=0' \
       'for arg in "$@"; do' \
       '  case "$arg" in' \
+      '    --disable-features=*) HAS_DISABLED_FEATURES=1 ;;' \
       '    --lang=*) HAS_LANG=1 ;;' \
       '    --proxy-server=*) HAS_PROXY=1 ;;' \
       '    --proxy-bypass-list=*) HAS_BYPASS=1 ;;' \
       '    --host-resolver-rules=*) HAS_HOST_RESOLVER=1 ;;' \
       '  esac' \
       'done' \
+      'if [ "$HAS_DISABLED_FEATURES" -eq 0 ]; then' \
+      '  case "${DESK_CHROME_TRANSLATE:-0}" in' \
+      '    1|true) ;;' \
+      '    *) EXTRA_ARGS+=("--disable-features=Translate") ;;' \
+      '  esac' \
+      'fi' \
       'if [ "$HAS_LANG" -eq 0 ] && [ -n "${LANG:-}" ]; then' \
       '  case "$LANG" in' \
       '    C|POSIX|C.UTF-8|C.utf8) ;;' \
@@ -164,6 +176,10 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
              /workspace/downloads /workspace/.clouddive/chrome \
              /workspace/.clouddive/local/bin /workspace/.clouddive/config \
     && chmod 700 /tmp/clouddive-run \
+    && install -d -m 755 /etc/opt/chrome/policies/managed \
+    && CLOUDDIVE_SEARCH_ENGINE=baidu CLOUDDIVE_CHROME_TRANSLATE=0 \
+       node /opt/clouddive/runtime/desktop-env.mjs --write-chrome-policy /etc/opt/chrome/policies/managed/clouddive.json \
+    && chmod 644 /etc/opt/chrome/policies/managed/clouddive.json \
     && CLOUDDIVE_VERSION="${CLOUDDIVE_VERSION}" \
        CLOUDDIVE_IMAGE_SHA="${CLOUDDIVE_IMAGE_SHA}" \
        CLOUDDIVE_BUILT_AT="${CLOUDDIVE_BUILT_AT}" \
@@ -204,6 +220,8 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
 RUN node -v | grep -q '^v22\.' \
     && python3 -c "import playwright, websockify, PIL; print('python deps ok')" \
     && google-chrome-stable --version \
+    && test -f /etc/opt/chrome/policies/managed/clouddive.json \
+    && jq -e '.DefaultSearchProviderKeyword == "baidu.com" and .TranslateEnabled == false and .DownloadDirectory == "/workspace/downloads"' /etc/opt/chrome/policies/managed/clouddive.json >/dev/null \
     && ffmpeg -version | head -n 1 \
     && ffmpeg -hide_banner -encoders | grep libx264 >/dev/null \
     && ffmpeg -hide_banner -formats | grep x11grab >/dev/null \

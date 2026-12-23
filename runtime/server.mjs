@@ -327,18 +327,18 @@ function desktopEnvPublicMeta() {
 }
 
 // Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
-const childEnvExtra = {};
+const childEnvExtra = {
+  LC_ALL: undefined,
+  LANG: desktopEnv.effectiveDesktopLang,
+  LANGUAGE: desktopEnv.effectiveLanguage || undefined,
+  DESK_CHROME_TRANSLATE: desktopEnv.chromeTranslate ? "1" : "0",
+};
 if (AUDIO_ENABLED) {
   childEnvExtra.PULSE_SERVER = PULSE_SERVER_ADDR;
   childEnvExtra.PULSE_SINK = PULSE_SINK_NAME;
 }
 if (desktopEnv.timezone) {
   childEnvExtra.TZ = desktopEnv.timezone;
-}
-if (desktopEnv.desktopLang) {
-  childEnvExtra.LC_ALL = undefined;
-  childEnvExtra.LANG = desktopEnv.desktopLang;
-  if (desktopEnv.language) childEnvExtra.LANGUAGE = desktopEnv.language;
 }
 if (desktopEnv.proxy) {
   childEnvExtra.HTTP_PROXY = desktopEnv.proxy;
@@ -1500,7 +1500,10 @@ function buildSessionScriptEnv() {
     CLOUDDIVE_ALLOW_SUDO: desktopEnv.allowSudo ? "1" : "0",
     CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
     ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
-    ...(desktopEnv.desktopLang ? { CLOUDDIVE_LANG: desktopEnv.desktopLang } : {}),
+    CLOUDDIVE_LANG: desktopEnv.effectiveDesktopLang,
+    CLOUDDIVE_SEARCH_ENGINE: desktopEnv.searchEngine,
+    CLOUDDIVE_CHROME_TRANSLATE: childEnvExtra.DESK_CHROME_TRANSLATE,
+    CLOUDDIVE_CHROME_POLICY_FILE: process.env.CLOUDDIVE_CHROME_POLICY_FILE,
     ...(desktopEnv.proxy ? { CLOUDDIVE_PROXY: desktopEnv.proxy } : {}),
     ...(desktopEnv.startUrl ? { CLOUDDIVE_START_URL: desktopEnv.startUrl } : {}),
   };

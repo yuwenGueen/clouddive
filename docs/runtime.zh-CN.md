@@ -105,7 +105,9 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_AUTO_RETURN_MS` | `60000` | 人工接管态下无键鼠操作自动交还控制权给 AI 的阈值毫秒数（默认 60s；设为 `0`/`off`/`false` 关闭，正数钳位于 `5000..3600000`）；外部 `clouddive handoff` 等待期间（`waitingCount > 0`）绝不生效，支持运行期在 Viewer「设置」或经 `POST /viewer/preferences` 热切换。 |
 | `CLOUDDIVE_HIDE_DOCK` | `0` | 默认桌面配备居中自适应宽度的现代深色半透明圆角浮空 Dock（`tint2rc`，`rounded = 14`、`panel_shrink = 1`，绝不覆盖用户已持久化的自定义配置）；设为 `1`/`true`/`yes`/`on` 启动时无损更新为 `autohide = 1`（设为 `0` 恢复 `autohide = 0`）。 |
 | `CLOUDDIVE_TZ` / `TZ` | *（UTC）* | 严格校验合法 IANA 时区（如 `Asia/Shanghai`、`America/New_York`、`UTC`）并透传至桌面会话、`/exec` 与 Chrome；非法字符串自动忽略。 |
-| `CLOUDDIVE_LANG` | `C.UTF-8` | 兼容 `zh_CN.UTF-8`、`en_US.UTF-8`、`zh-CN`、`en-US` 等写法，自动映射到桌面 `LANG`（清除冲突的 `LC_ALL`）与 Chrome `--lang=`。 |
+| `CLOUDDIVE_LANG` | *（自动）* | CNB 或 `Asia/Shanghai` 时区默认使用 `zh_CN.UTF-8` / `zh-CN`，Codespaces 和其他环境默认使用 `en_US.UTF-8` / `en-US`。显式指定区域设置或语言标签可覆盖桌面 `LANG` 和 Chrome `--lang`，会话会清除 `LC_ALL`。 |
+| `CLOUDDIVE_SEARCH_ENGINE` | `auto` | Chrome 地址栏搜索与联想建议，可选 `auto`、`baidu`、`bing`、`google`、`duckduckgo`。除 Codespaces 外，`auto` 在 CNB 或 `Asia/Shanghai`、`Asia/Chongqing`、`Asia/Harbin`、`Asia/Urumqi`、`PRC` 时区选择百度，其余情况选择 Google。 |
+| `CLOUDDIVE_CHROME_TRANSLATE` | `0` | 设为 `1` 允许 Chrome 提示翻译网页。 |
 | `CLOUDDIVE_PROXY` | *（空）* | 校验 `http://`、`https://`、`socks5://`、`socks5h://`（防参数注入），透传至 Chrome（`--proxy-server=` + 回环绕过 `127.0.0.1;localhost;::1`）及必要代理变量；使用 `socks5://` / `socks5h://` 时自动为 Chrome 补加 `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost` 实现 DNS 防泄漏（不影响 HTTP/HTTPS 及直连）。任何日志、`/status`、`/viewer/state` 强制脱敏为 `scheme://***@host:port`。 |
 | `CLOUDDIVE_CDP_IDLE_DETACH_MS` | `45000` | 人工接管 / `handoff` 或浏览器空闲超过该毫秒数且无在途请求时，自动调用 `browser.detach` 释放 Playwright CDP 连接（绝不关闭 Chrome；`0`/`off` 关闭空闲断开；下次调用毫秒无缝重连）。 |
 | `CLOUDDIVE_DISPLAY_BACKEND` | `auto` | 显示服务后端：`auto`（默认优先 `Xtigervnc`，单进程监听 `:99` 与本地回环 RFB `:5900` 并支持 `xrandr` 无重启热切分辨率，不可用时自动退回 `Xvfb + x11vnc`）、`xtigervnc` 或 `xvfb`。热切路由为 `POST /viewer/resolution`（Viewer 鉴权）与 `POST /resolution`（Bearer 鉴权）；`xvfb` 下优雅返回 `501` 与 `restartRequired: true`。 |
@@ -120,6 +122,12 @@ clouddive live --provider custom --ws-url "wss://your-host/v1/realtime" --model 
 | `CLOUDDIVE_START_URL` | *（空）* | 可选：Chrome 启动后自动打开的初始网址（仅允许 `http://` 或 `https://`，严格防注入，上限 2048 字符；在 `/status`、`/viewer/state` 与日志中脱敏为 `origin + pathname`，绝不暴露 query 敏感参数）。 |
 | `CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES` | `104857600` | `POST /viewer/files/upload` 单文件大小上限（默认 100 MiB，可配）。 |
 | `CLOUDDIVE_VIEWER_SESSION_TTL_MS` | `43200000` | 浏览器 `clouddive_viewer` `HttpOnly` 会话 Cookie 有效期毫秒数（默认 12 小时；`POST /viewer-ticket` 签发的 URL 分享票据仍保持 30 分钟短效安全边界）。运行期通过 `POST /viewer/session/refresh`（不重置 `idleMs`）及活跃 Viewer 请求自动滑动续期，已过期 Cookie 严格返回 `401` 绝不续命。 |
+
+### Chrome 托管策略
+
+桌面会话在启动 Chrome 前更新 `/etc/opt/chrome/policies/managed/clouddive.json`。写入失败时会发出警告并沿用已有策略，镜像预置百度搜索并关闭翻译。可在 `chrome://policy` 查看当前 Chrome 版本支持的策略。
+
+下载文件直接保存到工作区的 `downloads` 目录（默认 `/workspace/downloads`），无需选择位置。策略会阻止网站通知和定位，关闭密码保存、自动填充、浏览器登录、同步和拼写检查。启动器还会限制后台联网和组件更新。
 
 ### CNB 网页自定义按钮（Web Trigger）、4 分组临时调参与 `GET /` 口令解锁页
 

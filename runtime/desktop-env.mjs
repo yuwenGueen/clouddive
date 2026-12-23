@@ -3,9 +3,10 @@
 // Zero external dependencies; usable both as an ESM library (server.mjs) and as a CLI
 // helper invoked by boot.sh / desktop-session.sh / endstage-save.sh.
 
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TRUTHY_VALUES = new Set(["1", "true", "yes", "on"]);
@@ -14,7 +15,7 @@ const AUTO_OVERLAY_ON_VALUES = new Set(["1", "true", "yes", "on", "all"]);
 const AUTO_OVERLAY_OFF_VALUES = new Set(["0", "false", "no", "off", "none", "quiet"]);
 
 const TZ_FORMAT_RE =
-  /^(?:UTC|GMT|Etc\/UTC|Etc\/GMT(?:[+-](?:1[0-4]|[0-9]))?|[A-Za-z][A-Za-z0-9_+-]{0,23}(?:\/[A-Za-z0-9_+-]{1,32}){1,2})$/;
+  /^(?:UTC|GMT|PRC|Etc\/UTC|Etc\/GMT(?:[+-](?:1[0-4]|[0-9]))?|[A-Za-z][A-Za-z0-9_+-]{0,23}(?:\/[A-Za-z0-9_+-]{1,32}){1,2})$/;
 
 const LANG_FORMAT_RE =
   /^(?:(C|POSIX)(?:\.(?:UTF-8|utf8))?|([A-Za-z]{2,3})(?:[_-]([A-Za-z]{2,4}))?(?:\.([A-Za-z0-9-]+))?)$/i;
@@ -607,6 +608,43 @@ export function mergeNoProxy(existing = "") {
   return parts.join(",");
 }
 
+const CHINA_TIMEZONES = new Set(["Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi", "PRC"]);
+const SEARCH_PROVIDERS = {
+  baidu: {
+    name: "百度",
+    keyword: "baidu.com",
+    search: "https://www.baidu.com/s?wd={searchTerms}",
+    suggest: "https://suggestion.baidu.com/su?wd={searchTerms}&action=opensearch",
+  },
+  bing: {
+    name: "Bing",
+    keyword: "bing.com",
+    search: "https://www.bing.com/search?q={searchTerms}",
+    suggest: "https://api.bing.com/osjson.aspx?query={searchTerms}",
+  },
+  google: {
+    name: "Google",
+    keyword: "google.com",
+    search: "https://www.google.com/search?q={searchTerms}",
+    suggest: "https://www.google.com/complete/search?client=chrome&q={searchTerms}",
+  },
+  duckduckgo: {
+    name: "DuckDuckGo",
+    keyword: "duckduckgo.com",
+    search: "https://duckduckgo.com/?q={searchTerms}",
+    suggest: "https://duckduckgo.com/ac/?q={searchTerms}&type=list",
+  },
+};
+
+function resolveEffectiveLang(configured, useChinese) {
+  const lang = configured.desktopLang ? configured : BARE_LANG_DEFAULTS[useChinese ? "zh" : "en"];
+  return {
+    effectiveDesktopLang: lang.desktopLang,
+    effectiveChromeLang: lang.chromeLang,
+    effectiveLanguage: lang.language,
+  };
+}
+
 export function resolveDesktopEnv(env = process.env) {
   const src = env || {};
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
@@ -627,6 +665,21 @@ export function resolveDesktopEnv(env = process.env) {
     if (item.warning) warnings.push(item.warning);
   }
 
+  const codespaces = src.CODESPACES === "true" || Boolean(src.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN);
+  const cnb = Boolean(src.CNB_BUILD_ID || src.CNB_REPO_SLUG || src.CNB_WORKSPACE || src.CNB_VSCODE_PROXY_URI);
+  const preferBaidu = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
+  const preferChinese = !codespaces && (cnb || tzInfo.timezone === "Asia/Shanghai");
+  let searchEngineMode = String(src.CLOUDDIVE_SEARCH_ENGINE ?? "").trim().toLowerCase() || "auto";
+  if (searchEngineMode !== "auto" && !Object.hasOwn(SEARCH_PROVIDERS, searchEngineMode)) {
+    warnings.push("Invalid CLOUDDIVE_SEARCH_ENGINE value, defaulting to auto.");
+    searchEngineMode = "auto";
+  }
+  const translate = String(src.CLOUDDIVE_CHROME_TRANSLATE ?? "").trim().toLowerCase();
+  const chromeTranslate = TRUTHY_VALUES.has(translate);
+  if (translate && !chromeTranslate && !["0", "false", "no", "off"].includes(translate)) {
+    warnings.push("Invalid CLOUDDIVE_CHROME_TRANSLATE value, defaulting to disabled.");
+  }
+
   return {
     ephemeral,
     autoOverlay: autoOverlayInfo.enabled,
@@ -644,6 +697,10 @@ export function resolveDesktopEnv(env = process.env) {
     desktopLang: langInfo.desktopLang,
     chromeLang: langInfo.chromeLang,
     language: langInfo.language,
+    ...resolveEffectiveLang(langInfo, preferChinese),
+    searchEngineMode,
+    searchEngine: searchEngineMode === "auto" ? (preferBaidu ? "baidu" : "google") : searchEngineMode,
+    chromeTranslate,
     proxy: proxyInfo.proxy,
     proxyConfigured: proxyInfo.proxyConfigured,
     proxyRedacted: proxyInfo.proxyRedacted,
@@ -664,13 +721,74 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     desktopUser: String(resolved.desktopUser || "root"),
     audioEnabled: Boolean(resolved.audioEnabled),
     timezone: resolved.timezone || "",
-    lang: resolved.desktopLang || fallbackLang || "C.UTF-8",
-    chromeLang: resolved.chromeLang || "",
+    lang: resolved.effectiveDesktopLang || resolved.desktopLang || fallbackLang || "C.UTF-8",
+    chromeLang: resolved.effectiveChromeLang || resolved.chromeLang || "",
+    searchEngine: resolved.searchEngine,
+    chromeTranslate: Boolean(resolved.chromeTranslate),
     proxyConfigured: Boolean(resolved.proxyConfigured),
     proxyRedacted: resolved.proxyRedacted || null,
     startUrlConfigured: Boolean(resolved.startUrlConfigured),
     startUrlRedacted: resolved.startUrlRedacted || null,
   };
+}
+
+export function buildChromeManagedPolicy(resolved, { workspaceDir = "/workspace" } = {}) {
+  const provider = SEARCH_PROVIDERS[resolved.searchEngine];
+  return {
+    DefaultSearchProviderEnabled: true,
+    DefaultSearchProviderName: provider.name,
+    DefaultSearchProviderKeyword: provider.keyword,
+    DefaultSearchProviderSearchURL: provider.search,
+    DefaultSearchProviderSuggestURL: provider.suggest,
+    DefaultSearchProviderEncodings: ["UTF-8"],
+    SearchSuggestEnabled: true,
+    TranslateEnabled: Boolean(resolved.chromeTranslate),
+    SpellcheckEnabled: false,
+    BrowserSignin: 0,
+    SyncDisabled: true,
+    PasswordManagerEnabled: false,
+    AutofillAddressEnabled: false,
+    AutofillCreditCardEnabled: false,
+    PaymentMethodQueryEnabled: false,
+    PromotionalTabsEnabled: false,
+    WelcomePageOnOSUpgradeEnabled: false,
+    DefaultBrowserSettingEnabled: false,
+    ShowFullUrlsInAddressBar: true,
+    PrivacySandboxPromptEnabled: false,
+    PrivacySandboxSiteEnabledAdsEnabled: false,
+    PrivacySandboxAdMeasurementEnabled: false,
+    PrivacySandboxAdTopicsEnabled: false,
+    DefaultNotificationsSetting: 2,
+    DefaultGeolocationSetting: 2,
+    ShoppingListEnabled: false,
+    SideSearchEnabled: false,
+    MetricsReportingEnabled: false,
+    FeedbackSurveysEnabled: false,
+    UserFeedbackAllowed: false,
+    UrlKeyedAnonymizedDataCollectionEnabled: false,
+    SafeBrowsingExtendedReportingEnabled: false,
+    ComponentUpdatesEnabled: false,
+    BackgroundModeEnabled: false,
+    NetworkPredictionOptions: 2,
+    DownloadDirectory: resolve(workspaceDir, "downloads"),
+    PromptForDownload: false,
+  };
+}
+
+export function writeChromeManagedPolicyFile(filePath, policy) {
+  const content = `${JSON.stringify(policy, null, 2)}\n`;
+  if (existsSync(filePath) && readFileSync(filePath, "utf8") === content) return false;
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o755 });
+  // Chrome can reload policies while running. Publish only complete JSON files.
+  const temp = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, content, { flag: "wx" });
+    chmodSync(temp, 0o644);
+    renameSync(temp, filePath);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  return true;
 }
 
 export function updateTint2AutohideContent(content, hideDock) {
@@ -727,6 +845,11 @@ function runCli(argv) {
       ["DESK_LANG", resolved.desktopLang],
       ["DESK_CHROME_LANG", resolved.chromeLang],
       ["DESK_LANGUAGE", resolved.language],
+      ["DESK_EFFECTIVE_LANG", resolved.effectiveDesktopLang],
+      ["DESK_EFFECTIVE_CHROME_LANG", resolved.effectiveChromeLang],
+      ["DESK_EFFECTIVE_LANGUAGE", resolved.effectiveLanguage],
+      ["DESK_SEARCH_ENGINE", resolved.searchEngine],
+      ["DESK_CHROME_TRANSLATE", resolved.chromeTranslate ? "1" : "0"],
       ["DESK_PROXY", resolved.proxy],
       ["DESK_PROXY_REDACTED", resolved.proxyRedacted || ""],
       ["DESK_CHROME_HOST_RESOLVER_RULES", resolved.chromeHostResolverRules || ""],
@@ -735,6 +858,24 @@ function runCli(argv) {
     ];
     for (const [k, v] of pairs) {
       process.stdout.write(`${k}\0${v}\0`);
+    }
+    return;
+  }
+  if (cmd === "--write-chrome-policy") {
+    const [, filePath, flag, workspaceDir] = argv;
+    if (!filePath || filePath.startsWith("--") ||
+        !(argv.length === 2 || (argv.length === 4 && flag === "--workspace" && workspaceDir))) {
+      console.error("Usage: desktop-env.mjs --write-chrome-policy <path> [--workspace <dir>]");
+      process.exitCode = 2;
+      return;
+    }
+    try {
+      const policy = buildChromeManagedPolicy(resolved, { workspaceDir });
+      const changed = writeChromeManagedPolicyFile(filePath, policy);
+      process.stdout.write(changed ? "updated\n" : "unchanged\n");
+    } catch (err) {
+      console.error(`[clouddive] warning: cannot write Chrome managed policy (${err.code || "unknown error"}).`);
+      process.exitCode = 1;
     }
     return;
   }
@@ -749,7 +890,7 @@ function runCli(argv) {
     return;
   }
 
-  console.error("Usage: desktop-env.mjs [--json | --is-ephemeral | --session-env | --apply-tint2 <path>]");
+  console.error("Usage: desktop-env.mjs [--json | --is-ephemeral | --session-env | --write-chrome-policy <path> [--workspace <dir>] | --apply-tint2 <path>]");
   process.exit(2);
 }
 

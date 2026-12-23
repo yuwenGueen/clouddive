@@ -85,6 +85,31 @@ try {
     assert.equal(r.desktopLang, "");
   }
 
+  // Keep explicit locale fields separate from the defaults used by the session.
+  const defaults = resolveDesktopEnv({});
+  assert.equal(defaults.desktopLang, "");
+  assert.equal(defaults.chromeLang, "");
+  assert.equal(defaults.searchEngineMode, "auto");
+  assert.equal(defaults.searchEngine, "google");
+  assert.equal(defaults.chromeTranslate, false);
+  assert.equal(toPublicDesktopEnvMeta(defaults).lang, "en_US.UTF-8");
+  for (const [env, desktop, chrome, language, engine] of [
+    [{}, "en_US.UTF-8", "en-US", "en_US:en", "google"],
+    [{ CNB_BUILD_ID: "1" }, "zh_CN.UTF-8", "zh-CN", "zh_CN:zh", "baidu"],
+    [{ TZ: "Asia/Shanghai" }, "zh_CN.UTF-8", "zh-CN", "zh_CN:zh", "baidu"],
+    [{ CODESPACES: "true", CNB_BUILD_ID: "1", TZ: "Asia/Shanghai" }, "en_US.UTF-8", "en-US", "en_US:en", "google"],
+    [{ GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: "example.test", TZ: "Asia/Shanghai" }, "en_US.UTF-8", "en-US", "en_US:en", "google"],
+    [{ CLOUDDIVE_LANG: "ja", CNB_WORKSPACE: "1" }, "ja_JP.UTF-8", "ja-JP", "ja_JP:ja", "baidu"],
+    [{ CLOUDDIVE_LANG: "C.UTF-8", CNB_WORKSPACE: "1" }, "C.UTF-8", "", "", "baidu"],
+    [{ CLOUDDIVE_LANG: "zh-Hant", CODESPACES: "true" }, "zh_TW.UTF-8", "zh-TW", "zh_TW:zh", "google"],
+  ]) {
+    const resolved = resolveDesktopEnv({ LANG: "C.UTF-8", LC_ALL: "C.UTF-8", ...env });
+    assert.equal(resolved.effectiveDesktopLang, desktop);
+    assert.equal(resolved.effectiveChromeLang, chrome);
+    assert.equal(resolved.effectiveLanguage, language);
+    assert.equal(resolved.searchEngine, engine);
+  }
+
   // Proxy validation & strict credential redaction
   const secretPass = "SuperSecretProxyPass9876";
   const httpProxy = parseProxyConfig(`http://alice:${secretPass}@proxy.example.com:8080/`);
@@ -133,6 +158,8 @@ try {
       CLOUDDIVE_HIDE_DOCK: "true",
       CLOUDDIVE_TZ: "Asia/Shanghai",
       CLOUDDIVE_LANG: "zh-CN",
+      CLOUDDIVE_SEARCH_ENGINE: "Bing",
+      CLOUDDIVE_CHROME_TRANSLATE: "on",
       CLOUDDIVE_PROXY: `https://alice:${secretPass}@proxy.example.com:8443`,
     },
     encoding: "utf8",
@@ -145,6 +172,8 @@ try {
   assert.equal(cliMeta.timezone, "Asia/Shanghai");
   assert.equal(cliMeta.lang, "zh_CN.UTF-8");
   assert.equal(cliMeta.chromeLang, "zh-CN");
+  assert.equal(cliMeta.searchEngine, "bing");
+  assert.equal(cliMeta.chromeTranslate, true);
   assert.equal(cliMeta.proxyConfigured, true);
   assert.equal(cliMeta.proxyRedacted, "https://***@proxy.example.com:8443");
 
@@ -306,6 +335,9 @@ RUNTIME_DIR="\${CLOUDDIVE_RUNTIME_DIR}"
 WORKSPACE_DIR="\${CLOUDDIVE_WORKSPACE}"
 node "\${RUNTIME_DIR}/desktop-env.mjs" --apply-tint2 "\${WORKSPACE_DIR}/.clouddive/config/tint2/tint2rc" >/dev/null
 node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
+if [ -n "\${CLOUDDIVE_CHROME_POLICY_FILE:-}" ]; then
+  node "\${RUNTIME_DIR}/desktop-env.mjs" --write-chrome-policy "$CLOUDDIVE_CHROME_POLICY_FILE" --workspace "$WORKSPACE_DIR"
+fi
 `,
   );
   chmodSync(stubSession, 0o755);
@@ -410,6 +442,7 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
   // (b) Ephemeral boot succeeds with ONLY CLOUDDIVE_API_TOKEN (NO archive key, NO CNB_TOKEN, NO GITHUB_TOKEN!)
   const apiToken = "ephemeral-test-token-0123456789abcdef";
   const authHeaders = { authorization: `Bearer ${apiToken}`, "content-type": "application/json" };
+  const policyFile = join(tmpRoot, "internal-policy.json");
   const okBoot = spawnSync("bash", [join(bootRuntimeDir, "boot.sh")], {
     env: {
       PATH: bootPath,
@@ -432,6 +465,9 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
       CLOUDDIVE_HIDE_DOCK: "1",
       CLOUDDIVE_TZ: "Asia/Shanghai",
       CLOUDDIVE_LANG: "zh-CN",
+      CLOUDDIVE_SEARCH_ENGINE: "DuckDuckGo",
+      CLOUDDIVE_CHROME_TRANSLATE: "yes",
+      CLOUDDIVE_CHROME_POLICY_FILE: policyFile,
       CLOUDDIVE_PROXY: `http://alice:${secretPass}@proxy.example.com:8080`,
       CLOUDDIVE_CHAT_PROVIDER: "qwen",
       CLOUDDIVE_CHAT_API_KEY: "sk-ephemeral-chat-secret-9988",
@@ -474,6 +510,9 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
     assert.equal(statusJson.timezone, "Asia/Shanghai");
     assert.equal(statusJson.lang, "zh_CN.UTF-8");
     assert.equal(statusJson.chromeLang, "zh-CN");
+    assert.equal(statusJson.searchEngine, "duckduckgo");
+    assert.equal(statusJson.chromeTranslate, true);
+    assert.equal(statusRaw.includes(policyFile), false);
     assert.equal(statusJson.proxyConfigured, true);
     assert.equal(statusJson.proxyRedacted, "http://***@proxy.example.com:8080");
 
@@ -487,8 +526,25 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
     assert.equal(vsJson.hideDock, true);
     assert.equal(vsJson.timezone, "Asia/Shanghai");
     assert.equal(vsJson.lang, "zh_CN.UTF-8");
+    assert.equal(vsJson.searchEngine, "duckduckgo");
+    assert.equal(vsJson.chromeTranslate, true);
+    assert.equal(vsRaw.includes(policyFile), false);
     assert.equal(vsJson.proxyConfigured, true);
     assert.equal(vsJson.proxyRedacted, "http://***@proxy.example.com:8080");
+
+    // A missing daemon forces the gateway to restart the session via buildSessionScriptEnv.
+    const originalPolicy = JSON.parse(readFileSync(policyFile, "utf8"));
+    assert.equal(originalPolicy.DefaultSearchProviderKeyword, "duckduckgo.com");
+    assert.equal(originalPolicy.TranslateEnabled, true);
+    rmSync(policyFile);
+    const ticket = await fetch(`http://127.0.0.1:${bootPort}/viewer-ticket`, { method: "POST", headers: authHeaders });
+    assert.equal(ticket.status, 200);
+    assert.deepEqual(JSON.parse(readFileSync(policyFile, "utf8")), originalPolicy);
+    const chromeEnv = await fetch(`http://127.0.0.1:${bootPort}/exec`, {
+      method: "POST", headers: authHeaders,
+      body: JSON.stringify({ command: 'printf "%s|%s|%s" "$LANGUAGE" "$DESK_CHROME_TRANSLATE" "${CLOUDDIVE_CHROME_POLICY_FILE:-}"' }),
+    }).then(r => r.json());
+    assert.equal(chromeEnv.stdout, "zh_CN:zh|1|");
 
     // POST /save safely skips upload in ephemeral mode
     const saveRes = await fetch(`http://127.0.0.1:${bootPort}/save`, {
@@ -618,9 +674,35 @@ node "\${RUNTIME_DIR}/desktop-env.mjs" --json > "${sessionCaptureFile}"
   });
   assert.equal(chromeRun1.status, 0, chromeRun1.stderr);
   const args1 = chromeRun1.stdout.trim().split("\n");
+  for (const flag of [
+    "--disable-session-crashed-bubble", "--noerrdialogs", "--disable-component-update",
+    "--disable-background-networking", "--disable-sync", "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+    "--disable-features=Translate", "--remote-debugging-port=9222", "--password-store=basic",
+    "--no-first-run", "--no-default-browser-check", "--disable-dev-shm-usage",
+    "--no-sandbox", "--test-type", "--disable-blink-features=AutomationControlled",
+  ]) assert.ok(args1.includes(flag), `Missing ${flag}`);
   assert.ok(args1.includes("--lang=zh-CN"), `Missing --lang=zh-CN: ${chromeRun1.stdout}`);
   assert.ok(args1.includes("--proxy-server=socks5://127.0.0.1:1080"), `Missing --proxy-server: ${chromeRun1.stdout}`);
   assert.ok(args1.includes("--proxy-bypass-list=127.0.0.1;localhost;::1"), `Missing --proxy-bypass-list: ${chromeRun1.stdout}`);
+
+  for (const [translate, lang, explicit, expected] of [
+    ["1", "C.UTF-8", [], []],
+    ["true", "", [], []],
+    ["0", "en_US.UTF-8", ["--disable-features=Other", "--lang=ja-JP"], ["--disable-features=Other", "--lang=ja-JP"]],
+  ]) {
+    const run = spawnSync("bash", [testChromeWrapper, ...explicit], {
+      env: {
+        PATH: `${mockChromeBin}:${process.env.PATH}`,
+        CLOUDDIVE_CHROME_DIR: join(tmpRoot, "profile"),
+        DESK_CHROME_TRANSLATE: translate,
+        LANG: lang,
+      },
+      encoding: "utf8",
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(run.stdout.split("\n").filter(arg => /^--(disable-features|lang)=/.test(arg)), expected);
+  }
 
   // Reject unsafe proxy injection in wrapper
   const chromeRunBad = spawnSync("bash", [testChromeWrapper], {

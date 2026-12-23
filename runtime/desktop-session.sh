@@ -41,9 +41,11 @@ DESK_DROP_PRIVILEGES=0
 DESK_USER="clouddive"
 DESK_ALLOW_SUDO=0
 DESK_TZ=""
-DESK_LANG=""
-DESK_CHROME_LANG=""
-DESK_LANGUAGE=""
+DESK_LANG="en_US.UTF-8"
+DESK_CHROME_LANG="en-US"
+DESK_LANGUAGE="en_US:en"
+DESK_SEARCH_ENGINE="google"
+DESK_CHROME_TRANSLATE=0
 DESK_PROXY=""
 DESK_CHROME_HOST_RESOLVER_RULES=""
 DESK_START_URL=""
@@ -57,14 +59,23 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_USER) DESK_USER="$_v" ;;
       DESK_ALLOW_SUDO) DESK_ALLOW_SUDO="$_v" ;;
       DESK_TZ) DESK_TZ="$_v" ;;
-      DESK_LANG) DESK_LANG="$_v" ;;
-      DESK_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
-      DESK_LANGUAGE) DESK_LANGUAGE="$_v" ;;
+      DESK_EFFECTIVE_LANG) DESK_LANG="$_v" ;;
+      DESK_EFFECTIVE_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
+      DESK_EFFECTIVE_LANGUAGE) DESK_LANGUAGE="$_v" ;;
+      DESK_SEARCH_ENGINE) DESK_SEARCH_ENGINE="$_v" ;;
+      DESK_CHROME_TRANSLATE) DESK_CHROME_TRANSLATE="$_v" ;;
       DESK_PROXY) DESK_PROXY="$_v" ;;
       DESK_CHROME_HOST_RESOLVER_RULES) DESK_CHROME_HOST_RESOLVER_RULES="$_v" ;;
       DESK_START_URL) DESK_START_URL="$_v" ;;
     esac
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
+  if [ "$MODE" != "ensure-audio" ]; then
+    CLOUDDIVE_SEARCH_ENGINE="$DESK_SEARCH_ENGINE" CLOUDDIVE_CHROME_TRANSLATE="$DESK_CHROME_TRANSLATE" \
+      node "${RUNTIME_DIR}/desktop-env.mjs" --write-chrome-policy \
+        "${CLOUDDIVE_CHROME_POLICY_FILE:-/etc/opt/chrome/policies/managed/clouddive.json}" \
+        --workspace "$WORKSPACE_DIR" >/dev/null || \
+      echo "[clouddive] warning: continuing with existing Chrome policies" >&2
+  fi
 fi
 ACTIVE_DISPLAY_BACKEND="xvfb"
 
@@ -139,12 +150,13 @@ export SDL_IM_MODULE="fcitx"
 if [ -n "$DESK_TZ" ]; then
   export TZ="$DESK_TZ"
 fi
-if [ -n "$DESK_LANG" ]; then
-  unset LC_ALL
-  export LANG="$DESK_LANG"
-  if [ -n "$DESK_LANGUAGE" ]; then
-    export LANGUAGE="$DESK_LANGUAGE"
-  fi
+unset LC_ALL
+export LANG="$DESK_LANG"
+export DESK_CHROME_TRANSLATE
+if [ -n "$DESK_LANGUAGE" ]; then
+  export LANGUAGE="$DESK_LANGUAGE"
+else
+  unset LANGUAGE
 fi
 if [ -n "$DESK_PROXY" ]; then
   export HTTP_PROXY="$DESK_PROXY"
@@ -418,6 +430,7 @@ ensure_desktop_shell() {
   fi
   if ! pgrep -x fcitx5 >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
     launch_bg_desktop "${RUN_DIR}/fcitx5.log" fcitx5 -d
+    sleep 0.2
   fi
 }
 
