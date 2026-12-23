@@ -23,6 +23,7 @@ import {
   buildChatSystemPrompt,
   createChatAgent,
   isVisionUnsupportedError,
+  summarizeToolArgs,
   trimLlmHistory,
 } from "../runtime/chat-agent.mjs";
 import { createControlHub } from "../runtime/control-hub.mjs";
@@ -603,6 +604,20 @@ try {
   );
   assert.equal(isVisionUnsupportedError(400, "Model does not support image_url input"), true);
   assert.equal(isVisionUnsupportedError(400, "Invalid API key"), false);
+
+  assert.equal(summarizeToolArgs("browser", { action: "press", key: "Enter", ref: 62 }), "Enter (ref #62)");
+  assert.equal(summarizeToolArgs("browser", { action: "press", key: "Enter" }), "Enter");
+  const originalZone = process.env.TZ;
+  try {
+    process.env.TZ = "Asia/Shanghai";
+    const prompt = buildChatSystemPrompt(null, new Date("2026-12-23T03:15:00Z"));
+    assert.ok(prompt.includes("2026-12-23（周三）11:15 (Asia/Shanghai)"));
+    assert.match(prompt, /今天.*明天.*后天.*下周.*禁止猜测/);
+    assert.match(prompt, /12306.*自动补全.*候选项.*查询.*tab.*URL/);
+  } finally {
+    if (originalZone == null) delete process.env.TZ;
+    else process.env.TZ = originalZone;
+  }
 
   // Verify the 3 practical cloud-desktop rules are present in buildChatSystemPrompt
   {

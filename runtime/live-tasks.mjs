@@ -128,7 +128,7 @@ export function receipt(result) {
   if (payload.snapshot) {
     delete payload.elements;
   } else if (Array.isArray(payload.elements)) {
-    payload.elements = payload.elements.slice(0, 30).map(item => {
+    payload.elements = payload.elements.slice(0, 45).map(item => {
       if (!item || typeof item !== "object") return item;
       const compact = {};
       for (const k of ["ref", "tag", "type", "name", "value", "href", "frameIndex"]) {

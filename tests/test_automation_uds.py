@@ -417,6 +417,9 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                 async def fill(self, value, timeout=10000):
                     typed_events.append(("fill", self.label, value))
 
+                async def focus(self):
+                    typed_events.append(("focus", self.label))
+
                 async def click(self, **kwargs):
                     typed_events.append(("click", self.label))
 
@@ -468,8 +471,12 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                 async def title(self):
                     return "Example App"
 
-                async def evaluate_handle(self, _expr, ref_id):
-                    return _FakeHandle(_FakeElement(f"ref:{ref_id}"))
+                async def evaluate(self, script, arg=None):
+                    if script == SNAPSHOT_COLLECTOR_JS:
+                        return {"elements": [{"ref": i} for i in range(1, 4)]}
+
+                async def evaluate_handle(self, _expr, ref):
+                    return _FakeHandle(_FakeElement(f"ref:{ref[0]}"))
 
                 def locator(self, sel):
                     return _FakeLocator("selector", sel, should_timeout=("missing" in sel))
@@ -506,6 +513,7 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertIn("browser(action='snapshot')", res_txt["result"]["error"])
 
             # 3. type & fill accept value, content, and text (both targeted and focused)
+            await engine._collect_page_snapshot(page)
             for args, expected in [
                 ({"action": "type", "ref": 2, "text": "中文关键词"}, ("fill", "ref:2", "中文关键词")),
                 ({"action": "type", "selector": "#kw", "content": "内容字段"}, ("fill", "selector:#kw", "内容字段")),
@@ -516,6 +524,15 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                 out = await engine.dispatch(args)
                 self.assertEqual(out["exitCode"], 0, out)
                 self.assertEqual(typed_events[-1], expected)
+
+            typed_events.clear()
+            stale = await engine.dispatch({"action": "press", "ref": 62, "key": "Enter"})
+            self.assertFalse(stale["result"]["ok"])
+            self.assertIn("ref #62 not found on current page", stale["result"]["error"])
+            self.assertEqual(typed_events, [])
+            targeted = await engine.dispatch({"action": "press", "ref": 2, "key": "Enter"})
+            self.assertTrue(targeted["result"]["ok"])
+            self.assertEqual(typed_events, [("focus", "ref:2"), ("press", "Enter")])
 
             # 4. Missing all of value/content/text still raises clear error
             err_out = await engine.dispatch({"action": "type", "ref": 2})
@@ -845,7 +862,9 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                 async def evaluate_handle(self, _expr, _ref):
                     return _Handle()
 
-                async def evaluate(self, _expr):
+                async def evaluate(self, _expr, arg=None):
+                    if _expr == SNAPSHOT_COLLECTOR_JS:
+                        return {"elements": [{"ref": i} for i in range(1, 6)]}
                     if probe_mode["mode"] == "error":
                         raise RuntimeError("eval failed")
                     return win_max
@@ -864,6 +883,7 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             engine._context = _Ctx()
             engine._active_page = page
 
+            await engine._collect_page_snapshot(page)
             expected_ov = {"x": 230, "y": 202, "box": {"x": 200, "y": 187, "width": 60, "height": 30}}
             for args in [
                 {"action": "click", "ref": 1},
@@ -1108,9 +1128,9 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                     "value": "",
                     "href": f"https://example.com/{i + 1}" if i % 2 == 0 else None,
                     "rect": {"x": 10, "y": 20 * i, "w": 100, "h": 30},
-                    "inViewport": i >= 10,  # items 11..35 are in viewport; items 1..10 are offscreen
+                    "inViewport": i >= 10,  # items 11..50 are in viewport; items 1..10 are offscreen
                 }
-                for i in range(35)
+                for i in range(50)
             ]
 
             class _CtxPage:
@@ -1176,18 +1196,19 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertIn("excerpt", r)
             self.assertEqual(len(r["excerpt"]), 1200)
             self.assertIn("elements", r)
-            self.assertEqual(len(r["elements"]), 30)
-            # Viewport elements (ref 11..35) are prioritized ahead of offscreen elements (ref 1..10)
-            self.assertEqual(r["elements"][0]["ref"], 11)
+            self.assertEqual(len(r["elements"]), 45)
+            # In-viewport buttons precede links, then offscreen elements fill remaining slots.
+            self.assertEqual(r["elements"][0]["ref"], 12)
+            self.assertEqual(r["elements"][40]["ref"], 1)
             self.assertNotIn("rect", r["elements"][0])
             self.assertNotIn("inViewport", r["elements"][0])
-            self.assertEqual(r["elements"][0]["href"], "https://example.com/11")
+            self.assertEqual(r["elements"][20]["href"], "https://example.com/11")
 
             # press also auto-includes compact context
             res_press = await engine.dispatch({"action": "press", "key": "Enter"})
             self.assertEqual(res_press["exitCode"], 0)
             self.assertIn("excerpt", res_press["result"])
-            self.assertEqual(len(res_press["result"]["elements"]), 30)
+            self.assertEqual(len(res_press["result"]["elements"]), 45)
 
             # 2. Explicit include_context=False opts out cleanly without calling evaluate
             before_evals = len(eval_calls)
@@ -1558,7 +1579,7 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                     }
 
                 async def evaluate_handle(self, _expr, local_ref):
-                    return _FakeHandle(self._ref_elems.get(local_ref))
+                    return _FakeHandle(self._ref_elems.get(local_ref[0]))
 
                 def locator(self, sel):
                     return _FakeLocator(self._selectors.get(sel), label=sel)
@@ -1703,8 +1724,8 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertEqual(open_out["exitCode"], 0, open_out)
             ctx_elems = open_out["result"]["elements"]
             self.assertEqual(len(ctx_elems), 3)
-            self.assertEqual(ctx_elems[1]["frameIndex"], 1)
-            self.assertEqual(ctx_elems[2]["frameIndex"], 2)
+            self.assertEqual(ctx_elems[0]["frameIndex"], 1)
+            self.assertEqual(ctx_elems[1]["frameIndex"], 2)
             self.assertIn("SSO iframe login box", open_out["result"]["excerpt"])
 
             # 6. Detached iframe ref raises clear error
@@ -1886,7 +1907,7 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                     }
 
                 async def evaluate_handle(self, _expr, ref_id):
-                    return _FakeHandle(self._ref_elems.get(ref_id))
+                    return _FakeHandle(self._ref_elems.get(ref_id[0]))
 
                 def locator(self, sel):
                     spec = self._selectors.get(sel)
@@ -2142,8 +2163,10 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertEqual(snap_vp["result"]["scope"], "viewport")
             vp_names = [e["name"] for e in snap_vp["result"]["elements"]]
             self.assertEqual(vp_names, ["Visible Btn", "InVP"])
-            # Clicking ref 2 from viewport snapshot hits child_in_vp element cleanly
-            c_vp = await engine.dispatch({"action": "click", "ref": 2, "include_context": False})
+            # Switching to viewport must preserve the iframe ref despite skipping Footer Btn.
+            iframe_ref = snap_full["result"]["elements"][2]["ref"]
+            self.assertEqual(snap_vp["result"]["elements"][1]["ref"], iframe_ref)
+            c_vp = await engine.dispatch({"action": "click", "ref": iframe_ref, "include_context": False})
             self.assertEqual(c_vp["exitCode"], 0, c_vp)
             self.assertIn(("click_done", "iframe:vp-item"), events)
 

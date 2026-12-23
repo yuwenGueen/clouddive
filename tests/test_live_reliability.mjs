@@ -272,8 +272,8 @@ engine.shutdown();
     assert.equal(timedOutExec.exitCode, 124);
     assert.equal(timedOutExec.error, "Command timed out");
 
-    // Browser action with compact excerpt + elements preserves both (capped to 1800 chars / 30 items, rect stripped)
-    const manyElements = Array.from({ length: 35 }, (_, i) => ({
+    // Browser action with compact excerpt + elements preserves both (capped to 1800 chars / 45 items, rect stripped)
+    const manyElements = Array.from({ length: 50 }, (_, i) => ({
       ref: i + 1,
       tag: "button",
       name: `Btn ${i + 1}`,
@@ -294,7 +294,8 @@ engine.shutdown();
     assert.equal(ctxReceipt.ok, true);
     assert.equal(ctxReceipt.excerpt.length, 1801);
     assert.ok(ctxReceipt.excerpt.endsWith("…"));
-    assert.equal(ctxReceipt.elements.length, 30);
+    assert.equal(ctxReceipt.elements.length, 45);
+    assert.equal(ctxReceipt.elements.at(-1).ref, 45);
     assert.deepEqual(ctxReceipt.elements[0], { ref: 1, tag: "button", name: "Btn 1" });
     assert.equal("rect" in ctxReceipt.elements[0], false);
 

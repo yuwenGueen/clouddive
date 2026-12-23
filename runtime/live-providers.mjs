@@ -72,7 +72,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         },
         url: { type: "STRING", description: "Target URL for action='open'/'fetch' (relative /path or http(s)://), or URL substring/prefix to wait for when action='wait'" },
         index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
-        ref: { type: "INTEGER", description: "Snapshot element ref number for click/type/wait" },
+        ref: { type: "INTEGER", description: "Current page element ref for click/fill/type/wait/press. Press focuses this element first." },
         selector: { type: "STRING", description: "CSS selector" },
         role: { type: "STRING", description: "ARIA role locator (e.g. button, link, textbox, dialog; supports cross-iframe fallback)" },
         name: { type: "STRING", description: "Accessible name paired with role locator" },
@@ -239,7 +239,25 @@ export function buildActionNudgePrompt(languageCode = DEFAULT_LIVE_LANGUAGE) {
   );
 }
 
-export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE, desktopSize = null) {
+export function buildLocalTaskContext(now = new Date(), isChinese = true) {
+  const pad = n => String(n).padStart(2, "0");
+  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const weekday = now.toLocaleDateString(isChinese ? "zh-CN" : "en-US", { weekday: "short" });
+  if (isChinese) {
+    return (
+      `当前日期时间：${date}（${weekday}）${time} (${zone})。计算今天、明天、后天和下周必须严格以此日期为准，禁止猜测。\n` +
+      "在 12306、携程等车票、机票或酒店表单中，填写城市或站名后若出现自动补全下拉列表，先点击匹配的候选项或确认选中，再查询。若未跳转到预期页面，先核对当前标签页（tab）和 URL 再继续。\n"
+    );
+  }
+  return (
+    `Local date and time is ${date} (${weekday}) ${time} (${zone}). Use this date for today, tomorrow, the day after tomorrow and next week. Never guess. ` +
+    "On travel sites such as 12306 and Ctrip, select or confirm the matching autocomplete suggestion after entering a city or station before searching. If the expected page does not open, check the current tab and URL first. "
+  );
+}
+
+export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUAGE, desktopSize = null, now = new Date()) {
   const lang = String(languageCode || "").trim();
   const isChinese = !lang || /^(zh|cmn)/i.test(lang);
   const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1280;
@@ -247,6 +265,7 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
   if (isChinese) {
     return (
       `你是 CloudDive 云端桌面实时语音副驾驶，正在和用户一起查看并操作一台 ${w}×${h} 的 Linux 云电脑。` +
+      buildLocalTaskContext(now, true) +
       "请始终使用自然、标准、简短的中文（普通话）回复，不要夹杂奇怪外语或生硬翻译腔，除非用户明确要求说其他语言。规则：" +
       "1）严禁嘴炮与编造：凡是要搜索、打开网页、安装软件或执行命令，必须在同一轮立刻发起对应工具调用（web_search / browser / exec / desktop），严禁只口头说“我这就去/马上试/换个方式”却不调用工具；更严禁没执行搜索就声称“搜到了”或凭记忆编造软件包名与命令。" +
       "2）合理分工（搜索优先 web_search，交互再用 browser）：查资料、安装命令、CLI 用法、文档、报错、新闻或问答时，优先一步直接调用 web_search(query=...) 拿到真实标题、链接和摘要，不必重型开浏览器；只有需要交互、登录、看视频、填表或操作具体网页时才用 browser(action='open', url='https://...')（例如 https://example.com；若确需在浏览器里搜索，默认优先国内直连 Bing：https://cn.bing.com/search?q=关键词）。严禁使用 desktop(action='launch', command='xdg-open ...') 打开网页；调用任何工具都必须传完整的合法 JSON 参数，严禁传空参数 {}。" +
@@ -259,6 +278,7 @@ export function buildDefaultSystemInstruction(languageCode = DEFAULT_LIVE_LANGUA
   }
   return (
     `You are CloudDive Cloud Skydive, a real-time voice-and-vision copilot operating a ${w}x${h} Linux cloud desktop alongside the user. ` +
+    buildLocalTaskContext(now, false) +
     "Speak concisely and naturally in the user's language. Rules: " +
     "1) No empty promises or fabrication: whenever you intend to search, open a webpage, install software, or run a command, invoke the corresponding tool (`web_search` / `browser` / `exec` / `desktop`) immediately in the SAME turn. Never merely say 'let me do that now' or 'retrying' without calling a tool, and never claim you found search results or invent package names from memory without actually executing a tool. " +
     "2) Tool routing (prefer `web_search` for lookup, `browser` for interaction): for docs, install commands, CLI usage, error lookup, news, or Q&A, call `web_search(query=...)` first in ONE step to get real titles, URLs, and snippets. Use `browser(action='open', url='https://...')` (e.g. https://example.com) only when you need to interact with a page, sign in, or watch/inspect a site (when searching inside a browser, prefer China-direct Bing: `https://cn.bing.com/search?q=...`). NEVER use desktop(action='launch', command='xdg-open ...') for URLs, and NEVER call any tool with empty {} arguments. " +

@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import {
   COPILOT_FUNCTION_DECLARATIONS,
+  buildLocalTaskContext,
   normalizeCopilotToolCall,
   safeJsonParse,
   toNestedFunctionTools,
@@ -24,11 +25,12 @@ export function buildChatCompletionsUrl(baseUrl) {
   return `${clean}/chat/completions`;
 }
 
-export function buildChatSystemPrompt(desktopSize = null) {
+export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
   const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1280;
   const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 800;
   return (
     `你是 CloudDive 云端桌面内置 AI 助手，正在直接协助用户查看并操控一台 ${w}×${h} 的持久化 Linux 云电脑。` +
+    buildLocalTaskContext(now) +
     "请使用清晰、简洁、准确的语言回复（默认跟随用户语言）。核心工作准则：\n" +
     "1. 工具路由：查资料、文档、安装命令、CLI 用法、报错排查或事实问答时，优先调用 `web_search` 一步拿真实标题、链接和摘要；" +
     "需要操作网页、登录、填表、看页面内容时使用 `browser`（每次 open/click/fill/type 等都会自动带回精简正文 `excerpt` 与可交互元素 `elements` 及 `ref`，可直接据此连续操作，必要时用 `browser(action='snapshot')` 获取完整 ref）；" +
@@ -149,6 +151,10 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
     }
     if (act === "snapshot" && args.scope === "viewport") {
       return "viewport";
+    }
+    if (act === "press") {
+      const key = args.key || args.keys || "press";
+      return clean(args.ref == null ? key : `${key} (ref #${args.ref})`, 80);
     }
     if (act === "wait") {
       const st = args.state === "hidden" ? "hidden " : "";

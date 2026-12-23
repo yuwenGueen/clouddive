@@ -3,7 +3,7 @@
 
 Key design choices:
 - Zero DOM attribute mutation: element references live purely in a page-scoped
-  in-memory Map/WeakMap (`window.__cdRefMap`) rebuilt on every snapshot.
+  in-memory Map/WeakMap (`window.__cdRefMap`) preserved across snapshots of the same document.
 - Structured dict returns designed for UDS JSON-RPC 2.0 transport (no stdout framing).
 - Automatic CDP reconnect, multi-tab management, and human-control preemption checks.
 """
@@ -11,6 +11,7 @@ Key design choices:
 from __future__ import annotations
 
 import asyncio
+from itertools import count
 import json
 import math
 import os
@@ -29,44 +30,13 @@ except ImportError:  # pragma: no cover
 
 ControlCheckFn = Callable[[int | None], Awaitable[None]]
 
-# Injected strictly into page memory (never writes data-* attributes onto DOM nodes).
-SNAPSHOT_COLLECTOR_JS = r"""
-(arg) => {
-  const opts = (arg && typeof arg === "object") ? arg : { maxItems: arg };
-  const limit = Math.max(10, Math.min(400, Number(opts.maxItems) || 220));
-  const viewportOnly = Boolean(opts.viewportOnly);
-  const registry = {
-    epoch: ((window.__cdRefMap && window.__cdRefMap.epoch) || 0) + 1,
-    byId: new Map(),
-    byNode: new WeakMap(),
-  };
-  window.__cdRefMap = registry;
-
-  const INTERACTIVE_TAGS = new Set([
-    "A", "BUTTON", "INPUT", "TEXTAREA", "SELECT", "SUMMARY", "OPTION"
-  ]);
-  const INTERACTIVE_ROLES = new Set([
-    "button", "link", "textbox", "searchbox", "combobox", "listbox",
-    "option", "checkbox", "radio", "switch", "tab", "menuitem",
-    "menuitemcheckbox", "menuitemradio", "slider"
-  ]);
-
+ELEMENT_LABEL_JS = r"""
   const trimText = (s, n = 96) => {
     const cleaned = String(s || "").replace(/\s+/g, " ").trim();
     return cleaned.length > n ? cleaned.slice(0, n - 1) + "…" : cleaned;
   };
 
-  const isVisible = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
-      return false;
-    }
-    const rect = el.getBoundingClientRect();
-    return rect.width >= 2 && rect.height >= 2;
-  };
-
-  const labelFor = (el) => {
+  const labelFor = (el, includeText = true) => {
     const aria = el.getAttribute("aria-label");
     if (aria && aria.trim()) return trimText(aria);
     const labelledBy = el.getAttribute("aria-labelledby");
@@ -88,7 +58,60 @@ SNAPSHOT_COLLECTOR_JS = r"""
     if (title && title.trim()) return trimText(title);
     const alt = el.getAttribute("alt");
     if (alt && alt.trim()) return trimText(alt);
-    return trimText(el.innerText || el.textContent || "");
+    return includeText ? trimText(el.innerText || el.textContent || "") : "";
+  };
+"""
+
+TARGET_DESCRIPTION_JS = r"""
+(el) => {
+  if (!el) return "";
+""" + ELEMENT_LABEL_JS + r"""
+  const name = labelFor(el, !el.isContentEditable && !["BODY", "HTML", "TEXTAREA", "INPUT"].includes(el.tagName));
+  return ("<" + el.tagName.toLowerCase() + "> " + trimText(name || el.name || el.id)).trim();
+}
+"""
+
+# Injected strictly into page memory (never writes data-* attributes onto DOM nodes).
+SNAPSHOT_COLLECTOR_JS = r"""
+(arg) => {
+  const opts = (arg && typeof arg === "object") ? arg : { maxItems: arg };
+  const limit = Math.max(10, Math.min(400, Number(opts.maxItems) || 220));
+  const viewportOnly = Boolean(opts.viewportOnly);
+  let registry = window.__cdRefMap;
+  if (!registry?.documentId || registry.document !== document) {
+    registry = window.__cdRefMap = {
+      document, documentId: crypto.getRandomValues(new Uint32Array(4)).join("-"),
+      epoch: 0, nextId: 1, byId: new Map(), byNode: new WeakMap(), visible: new WeakSet(),
+    };
+  }
+  registry.epoch++;
+  const removedRefs = [];
+  for (const [id, el] of registry.byId) {
+    if (!el.isConnected || el.ownerDocument !== document) {
+      registry.byId.delete(id);
+      removedRefs.push(id);
+    }
+  }
+  const visible = new WeakSet();
+
+  const INTERACTIVE_TAGS = new Set([
+    "A", "BUTTON", "INPUT", "TEXTAREA", "SELECT", "SUMMARY", "OPTION"
+  ]);
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "textbox", "searchbox", "combobox", "listbox",
+    "option", "checkbox", "radio", "switch", "tab", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "slider"
+  ]);
+
+""" + ELEMENT_LABEL_JS + r"""
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.width >= 2 && rect.height >= 2;
   };
 
   const isInteractive = (el) => {
@@ -124,13 +147,17 @@ SNAPSHOT_COLLECTOR_JS = r"""
       const tag = node.tagName;
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
 
-      if (isVisible(node) && isInteractive(node) && !registry.byNode.has(node)) {
+      if (isVisible(node) && isInteractive(node)) {
         const r = node.getBoundingClientRect();
         const inVp = r.bottom >= 0 && r.top <= window.innerHeight && r.right >= 0 && r.left <= window.innerWidth;
         if (!viewportOnly || inVp) {
-          const refId = results.length + 1;
+          let refId = registry.byNode.get(node);
+          if (refId === undefined) {
+            refId = registry.nextId++;
+            registry.byNode.set(node, refId);
+          }
           registry.byId.set(refId, node);
-          registry.byNode.set(node, refId);
+          visible.add(node);
           const inputType = tag === "INPUT" ? (node.getAttribute("type") || "text").toLowerCase() : "";
           let value = "";
           if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
@@ -140,6 +167,8 @@ SNAPSHOT_COLLECTOR_JS = r"""
           }
           results.push({
             ref: refId,
+            isNew: (registry.epoch > 1 && !registry.visible.has(node)) || undefined,
+            focused: (node === node.getRootNode().activeElement) || undefined,
             tag: tag.toLowerCase(),
             type: inputType || undefined,
             role: (node.getAttribute("role") || "").toLowerCase() || undefined,
@@ -166,11 +195,14 @@ SNAPSHOT_COLLECTOR_JS = r"""
   };
 
   visitRoot(document.body || document.documentElement);
+  registry.visible = visible;
 
   const rawBody = (document.body && document.body.innerText) ? document.body.innerText : "";
   const bodyExcerpt = rawBody.replace(/\n{3,}/g, "\n\n").trim().slice(0, 3000);
   return {
     epoch: registry.epoch,
+    documentId: registry.documentId,
+    removedRefs,
     viewport: { width: window.innerWidth, height: window.innerHeight },
     scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },
     elements: results,
@@ -185,7 +217,7 @@ DESKTOP_HEIGHT = 800
 OVERLAY_PROBE_TIMEOUT_S = 0.6
 CONTEXT_COLLECT_TIMEOUT_S = 1.5
 CONTEXT_MAX_EXCERPT_CHARS = 1200
-CONTEXT_MAX_ELEMENTS = 30
+CONTEXT_MAX_ELEMENTS = 45
 MAX_CHILD_FRAMES = 16
 CHILD_FRAME_EVAL_TIMEOUT_S = 0.8
 CONTEXT_ELIGIBLE_ACTIONS = frozenset({
@@ -216,9 +248,10 @@ WAIT_ALLOWED_STATES = frozenset({"visible", "hidden"})
 SNAPSHOT_ALLOWED_SCOPES = frozenset({"full_page", "viewport"})
 
 REF_VISIBILITY_CHECK_JS = r"""
-(id) => {
-  const el = window.__cdRefMap && window.__cdRefMap.byId && window.__cdRefMap.byId.get(id);
-  if (!el || !el.isConnected) return false;
+([id, documentId]) => {
+  const registry = window.__cdRefMap;
+  const el = registry?.documentId === documentId && registry.byId.get(id);
+  if (!el?.isConnected || el.ownerDocument !== document) return false;
   const cs = window.getComputedStyle(el);
   if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) return false;
   const r = el.getBoundingClientRect();
@@ -791,6 +824,54 @@ def _sanitize_crash_log(text: Any) -> str:
     return raw[:240]
 
 
+def _context_priority(item: dict[str, Any]) -> int:
+    if not item.get("inViewport"):
+        return 3
+    if item.get("focused") or item.get("isNew"):
+        return 0
+    tag = item.get("tag")
+    if tag in ("input", "textarea", "select", "button", "option") or item.get("role") in (
+        "textbox", "searchbox", "combobox", "listbox", "option", "button", "checkbox", "radio", "switch",
+    ):
+        return 1
+    if tag == "a" and re.search(r"查询|搜索|登录|提交|确认|预订", re.sub(r"\s+", "", item.get("name") or "")):
+        return 1
+    return 2
+
+
+class _PageRefs:
+    """Keep refs for connected nodes even when the next scan skips their frame or viewport."""
+
+    def __init__(self, next_global_ref: count):
+        self.next_global_ref = next_global_ref
+        self.by_id: dict[int, tuple[Any, int, str]] = {}
+        self.by_frame: dict[Any, dict[int, int]] = {}
+        self.documents: dict[Any, str] = {}
+
+    def drop_frame(self, frame: Any) -> None:
+        self.documents.pop(frame, None)
+        for ref in self.by_frame.pop(frame, {}).values():
+            self.by_id.pop(ref, None)
+
+    def sync(self, frame: Any, snapshot: dict[str, Any]) -> None:
+        document_id = snapshot.get("documentId", "")
+        if self.documents.get(frame) != document_id:
+            self.drop_frame(frame)
+        self.documents[frame] = document_id
+        local = self.by_frame.setdefault(frame, {})
+        for removed in snapshot.get("removedRefs", []):
+            ref = local.pop(removed, None)
+            if ref is not None:
+                self.by_id.pop(ref, None)
+
+    def register(self, frame: Any, local_id: int) -> int:
+        local = self.by_frame[frame]
+        if local_id not in local:
+            ref = local[local_id] = next(self.next_global_ref)
+            self.by_id[ref] = (frame, local_id, self.documents[frame])
+        return local[local_id]
+
+
 class BrowserEngine:
     """Async Playwright/CDP engine with in-memory reference table and resilient reconnect."""
 
@@ -821,7 +902,9 @@ class BrowserEngine:
         self._pending_dialogs: dict[Any, dict[str, Any]] = {}
         self._dialog_events: dict[Any, asyncio.Event] = {}
         self._dialog_paused_tasks: dict[Any, list[asyncio.Task]] = {}
-        self._frame_ref_maps: dict[Any, dict[int, tuple[Any, int]]] = {}
+        # Share one monotonically increasing sequence so a stale ref cannot hit another tab.
+        self._next_global_ref = count(1)
+        self._frame_ref_maps: dict[Any, _PageRefs] = {}
         self._lock = asyncio.Lock()
 
     def set_resolution(self, width: int, height: int) -> None:
@@ -1143,6 +1226,7 @@ class BrowserEngine:
 
             try:
                 on_fn("crash", _on_crash)
+                on_fn("close", lambda *_: self._frame_ref_maps.pop(pg, None))
             except Exception:
                 self._crash_listener_pages.discard(pg)
 
@@ -1643,6 +1727,8 @@ class BrowserEngine:
     ) -> dict[str, Any]:
         """Collect interactive elements across main frame and visible child iframes with zero DOM mutation."""
         norm_scope = str(scope or "full_page").strip().lower()
+        if norm_scope == "full":
+            norm_scope = "full_page"
         if norm_scope not in SNAPSHOT_ALLOWED_SCOPES:
             raise ValueError(f"Invalid snapshot scope '{scope}'. Use 'full_page' or 'viewport'.")
         vp_only = norm_scope == "viewport"
@@ -1658,9 +1744,14 @@ class BrowserEngine:
         vp_h = float(_finite_number(viewport.get("height")) or self.height)
         main_target = getattr(page, "main_frame", None) or page
 
-        frame_ref_map: dict[int, tuple[Any, int]] = {}
+        refs = self._frame_ref_maps.get(page)
+        if refs is None or refs.documents.get(main_target) != collected.get("documentId", ""):
+            refs = self._frame_ref_maps[page] = _PageRefs(self._next_global_ref)
+        for frame in list(refs.documents):
+            if self._is_frame_detached(frame):
+                refs.drop_frame(frame)
+        refs.sync(main_target, collected)
         combined_elements: list[dict[str, Any]] = []
-        next_ref = 1
         for item in raw_main_elements:
             if not isinstance(item, dict) or item.get("ref") is None:
                 continue
@@ -1670,16 +1761,7 @@ class BrowserEngine:
                 local_rid = int(item["ref"])
             except Exception:
                 continue
-            if vp_only:
-                global_rid = next_ref
-                next_ref += 1
-                frame_ref_map[global_rid] = (main_target, local_rid)
-                combined_elements.append({**item, "ref": global_rid})
-            else:
-                frame_ref_map[local_rid] = (main_target, local_rid)
-                combined_elements.append(item)
-                if local_rid >= next_ref:
-                    next_ref = local_rid + 1
+            combined_elements.append({**item, "ref": refs.register(main_target, local_rid)})
 
         main_excerpt = str(collected.get("excerpt") or "").strip()
         extra_excerpts: list[str] = []
@@ -1708,6 +1790,7 @@ class BrowserEngine:
                 if not isinstance(child_data, dict):
                     continue
 
+                refs.sync(frame, child_data)
                 frame_url_summary = _format_frame_url_summary(getattr(frame, "url", ""))
 
                 for raw_el in child_data.get("elements") or []:
@@ -1742,25 +1825,21 @@ class BrowserEngine:
                     if vp_only and not in_top_vp:
                         continue
 
-                    global_ref = next_ref
-                    next_ref += 1
                     translated = {
                         **raw_el,
-                        "ref": global_ref,
+                        "ref": refs.register(frame, local_ref),
                         "rect": {"x": top_x, "y": top_y, "w": top_w, "h": top_h},
                         "inViewport": in_top_vp,
                         "frameIndex": frame_idx,
                     }
                     if frame_url_summary:
                         translated["frameUrl"] = frame_url_summary
-                    frame_ref_map[global_ref] = (frame, local_ref)
                     combined_elements.append(translated)
 
                 child_excerpt = str(child_data.get("excerpt") or "").strip()
                 if child_excerpt:
                     extra_excerpts.append(child_excerpt[:600])
 
-        self._frame_ref_maps[page] = frame_ref_map
         full_excerpt = main_excerpt
         if extra_excerpts and len(full_excerpt) < 3000:
             joined_extra = "\n".join(extra_excerpts)
@@ -1781,7 +1860,7 @@ class BrowserEngine:
         """
         try:
             collected = await asyncio.wait_for(
-                self._collect_page_snapshot(page, max_items=120),
+                self._collect_page_snapshot(page, max_items=400),
                 timeout=CONTEXT_COLLECT_TIMEOUT_S,
             )
         except Exception:
@@ -1792,16 +1871,14 @@ class BrowserEngine:
         raw_elems = collected.get("elements")
         compact_elems: list[dict[str, Any]] = []
         if isinstance(raw_elems, list):
-            in_vp = [e for e in raw_elems if isinstance(e, dict) and e.get("inViewport") is True]
-            out_vp = [e for e in raw_elems if isinstance(e, dict) and e.get("inViewport") is not True]
-            for item in (in_vp + out_vp)[:CONTEXT_MAX_ELEMENTS]:
+            candidates = (e for e in raw_elems if isinstance(e, dict) and e.get("ref") is not None)
+            for item in sorted(candidates, key=_context_priority)[:CONTEXT_MAX_ELEMENTS]:
                 entry: dict[str, Any] = {}
                 for k in ("ref", "tag", "type", "name", "value", "href", "frameIndex"):
                     v = item.get(k)
                     if v is not None and v != "":
                         entry[k] = v
-                if "ref" in entry:
-                    compact_elems.append(entry)
+                compact_elems.append(entry)
 
         raw_excerpt = str(collected.get("excerpt") or "").strip()
         excerpt = raw_excerpt[:CONTEXT_MAX_EXCERPT_CHARS]
@@ -1850,19 +1927,16 @@ class BrowserEngine:
         while True:
             if control_check is not None:
                 await control_check(revision)
-            mapped = self._frame_ref_maps.get(page, {}).get(ref_id)
-            if mapped is not None:
-                target_frame, local_ref_id = mapped
-            else:
-                target_frame, local_ref_id = page, ref_id
-
-            if self._is_frame_detached(target_frame):
+            refs = self._frame_ref_maps.get(page)
+            mapped = refs.by_id.get(ref_id) if refs else None
+            if mapped is None or self._is_frame_detached(mapped[0]):
                 is_vis = False
             else:
+                target_frame, local_ref_id, document_id = mapped
                 try:
                     is_vis = bool(
                         await asyncio.wait_for(
-                            target_frame.evaluate(REF_VISIBILITY_CHECK_JS, local_ref_id),
+                            target_frame.evaluate(REF_VISIBILITY_CHECK_JS, [local_ref_id, document_id]),
                             timeout=min(1.0, max(0.1, deadline - time.monotonic())),
                         )
                     )
@@ -1978,26 +2052,27 @@ class BrowserEngine:
 
         if args.get("ref") is not None:
             ref_id = int(args["ref"])
-            mapped = self._frame_ref_maps.get(page, {}).get(ref_id)
-            if mapped is not None:
-                target_frame, local_ref_id = mapped
-                if self._is_frame_detached(target_frame):
-                    raise ValueError(f"Element ref {ref_id} belongs to a detached iframe; run snapshot again.")
-            else:
-                target_frame, local_ref_id = page, ref_id
+            refs = self._frame_ref_maps.get(page)
+            mapped = refs.by_id.get(ref_id) if refs else None
+            missing = f"Element ref #{ref_id} not found on current page. Run snapshot again."
+            if mapped is None:
+                raise ValueError(missing)
+            target_frame, local_ref_id, document_id = mapped
+            if self._is_frame_detached(target_frame):
+                raise ValueError(f"Element ref #{ref_id} belongs to a detached iframe. Run snapshot again.")
 
             handle = await target_frame.evaluate_handle(
-                "(id) => (window.__cdRefMap && window.__cdRefMap.byId && window.__cdRefMap.byId.get(id)) || null",
-                local_ref_id,
+                """([id, documentId]) => {
+                  const registry = window.__cdRefMap;
+                  const el = registry?.documentId === documentId && registry.byId.get(id);
+                  return el?.isConnected && el.ownerDocument === document ? el : null;
+                }""",
+                [local_ref_id, document_id],
             )
             elem = handle.as_element()
             if elem is None:
                 await handle.dispose()
-                raise ValueError(f"Element ref {ref_id} not found or stale; run snapshot again.")
-            connected = await elem.evaluate("(el) => Boolean(el && el.isConnected)")
-            if not connected:
-                await elem.dispose()
-                raise ValueError(f"Element ref {ref_id} is detached from DOM; run snapshot again.")
+                raise ValueError(missing)
             return elem, f"ref:{ref_id}", target_frame
 
         if args.get("selector"):
@@ -2154,6 +2229,17 @@ class BrowserEngine:
             )
 
         return None, "", main_frame
+
+    @staticmethod
+    async def _describe_target(target: Any, locator: str, expression: str = TARGET_DESCRIPTION_JS) -> str:
+        # Read the label before clicking (which may navigate), never the input value.
+        try:
+            label = await asyncio.wait_for(target.evaluate(expression), timeout=OVERLAY_PROBE_TIMEOUT_S)
+            if isinstance(label, str) and label:
+                return f"{locator} {label}"
+        except Exception:
+            pass
+        return locator
 
     async def _compute_element_overlay(
         self,
@@ -2438,6 +2524,7 @@ class BrowserEngine:
                 elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
+                    target_desc = await self._describe_target(elem, target_desc)
                     overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     if control_check is not None:
                         await control_check(revision)
@@ -2451,7 +2538,9 @@ class BrowserEngine:
                     await self._safe_dispose_elem(elem, dialog_pending=dialog_triggered or (page in self._pending_dialogs))
             elif args.get("x") is not None and args.get("y") is not None:
                 x, y = float(args["x"]), float(args["y"])
-                target_desc = f"coord:{int(x)},{int(y)}"
+                target_desc = await self._describe_target(
+                    page, f"coord:{int(x)},{int(y)}", f"() => ({TARGET_DESCRIPTION_JS})(document.elementFromPoint({x},{y}))",
+                )
                 overlay_hint = await self._compute_viewport_point_overlay(page, x, y)
                 mouse_coro = (
                     page.mouse.dblclick(x, y, button=button)
@@ -2488,6 +2577,7 @@ class BrowserEngine:
                 elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
                 try:
                     await elem.scroll_into_view_if_needed(timeout=5000)
+                    target_desc = await self._describe_target(elem, target_desc)
                     overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
                     if control_check is not None:
                         await control_check(revision)
@@ -2513,7 +2603,9 @@ class BrowserEngine:
                 finally:
                     await self._safe_dispose_elem(elem, dialog_pending=dialog_triggered or (page in self._pending_dialogs))
             else:
-                target_desc = "focused"
+                target_desc = await self._describe_target(
+                    page, "focused", f"() => ({TARGET_DESCRIPTION_JS})(document.activeElement)",
+                )
                 if control_check is not None:
                     await control_check(revision)
                 if args.get("clear") is True:
@@ -2531,7 +2623,24 @@ class BrowserEngine:
             key = str(args.get("key") or args.get("keys") or "").strip()
             if not key:
                 raise ValueError("press requires a key name (e.g. Enter, Escape).")
-            await self._await_with_dialog_guard(page, page.keyboard.press(key))
+            if any(args.get(k) is not None for k in ("ref", "selector", "role", "text")):
+                elem, target_desc, _ = await self._resolve_element_handle(page, args)
+                if elem is None:
+                    raise ValueError("press requires a nonempty target when a locator is supplied.")
+                try:
+                    async def press_target():
+                        await elem.focus()
+                        if control_check is not None:
+                            await control_check(revision)
+                        if not await elem.evaluate("(el) => el.isConnected && el.getRootNode().activeElement === el"):
+                            raise ValueError(f"Cannot focus {target_desc} on current page.")
+                        await page.keyboard.press(key)
+
+                    await self._await_with_dialog_guard(page, press_target())
+                finally:
+                    await self._safe_dispose_elem(elem, dialog_pending=page in self._pending_dialogs)
+            else:
+                await self._await_with_dialog_guard(page, page.keyboard.press(key))
             out = {"ok": True, "action": "press", "key": key, **(await self._page_meta(page))}
 
         elif action == "scroll":

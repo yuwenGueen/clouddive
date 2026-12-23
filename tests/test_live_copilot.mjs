@@ -73,6 +73,21 @@ assert.equal(qwenSetup[0].session.voice, "Tina");
 assert.equal(qwenSetup[0].session.tools[0].name, "web_search");
 assert.equal(qwenSetup[0].session.tools[1].name, "browser");
 const zhInst = buildDefaultSystemInstruction("cmn-CN");
+const originalZone = process.env.TZ;
+try {
+  process.env.TZ = "America/Los_Angeles";
+  const now = new Date("2026-12-23T03:15:00Z");
+  const localZh = buildDefaultSystemInstruction("cmn-CN", null, now);
+  const localEn = buildDefaultSystemInstruction("en-US", null, now);
+  assert.ok(localZh.includes("2026-12-22（周二）19:15 (America/Los_Angeles)"));
+  assert.ok(localEn.includes("2026-12-22 (Tue) 19:15 (America/Los_Angeles)"));
+  assert.match(localZh, /明天.*下周.*禁止猜测/);
+  assert.match(localZh, /12306.*自动补全.*候选项.*查询.*tab.*URL/);
+  assert.match(localEn, /tomorrow.*next week.*autocomplete.*tab and URL/);
+} finally {
+  if (originalZone == null) delete process.env.TZ;
+  else process.env.TZ = originalZone;
+}
 assert.ok(zhInst.includes("web_search") && zhInst.includes("browser") && zhInst.includes("xdg-open"));
 assert.ok(zhInst.includes("excerpt") && zhInst.includes("elements"));
 assert.ok(zhInst.includes("snapshot") && zhInst.includes("Control+k") && zhInst.includes("ok=false"));
