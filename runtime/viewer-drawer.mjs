@@ -802,6 +802,7 @@ export function createToolDrawerController({
     for (const item of entries) {
       const row = document.createElement("div");
       row.className = "drawer-file-item";
+      row.dataset.relPath = item.relPath || "";
       const main = document.createElement(item.type === "dir" ? "button" : "div");
       if (item.type === "dir") main.type = "button";
       main.className = `drawer-file-main${item.type === "dir" ? " dir" : ""}`;
@@ -863,7 +864,7 @@ export function createToolDrawerController({
     }
   }
 
-  async function loadFiles(dirRel = drawerCurrentDir, { fallbackToRoot = false } = {}) {
+  async function loadFiles(dirRel = drawerCurrentDir, { fallbackToRoot = false, silentError = false } = {}) {
     drawerFilesRefresh.disabled = true;
     try {
       const qs = dirRel ? `?dir=${encodeURIComponent(dirRel)}` : "";
@@ -871,30 +872,81 @@ export function createToolDrawerController({
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
         if (fallbackToRoot && dirRel) {
-          await loadFiles("", { fallbackToRoot: false });
-          return;
+          return await loadFiles("", { fallbackToRoot: false, silentError });
         }
-        drawerFileList.textContent = "";
-        const errDiv = document.createElement("div");
-        errDiv.className = "drawer-empty";
-        errDiv.textContent = `加载失败：${data.error || `HTTP ${res.status}`}`;
-        drawerFileList.appendChild(errDiv);
-        return;
+        if (!silentError) {
+          drawerFileList.textContent = "";
+          const errDiv = document.createElement("div");
+          errDiv.className = "drawer-empty";
+          errDiv.textContent = `加载失败：${data.error || `HTTP ${res.status}`}`;
+          drawerFileList.appendChild(errDiv);
+        }
+        return null;
       }
       drawerFilesLoadedOnce = true;
       drawerCurrentDir = data.relDir || "";
       if (data.root) drawerWorkspaceRoot = data.root;
       renderBreadcrumb(data);
       renderFileList(data);
+      return data;
     } catch (err) {
-      drawerFileList.textContent = "";
-      const errDiv = document.createElement("div");
-      errDiv.className = "drawer-empty";
-      errDiv.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
-      drawerFileList.appendChild(errDiv);
+      if (!silentError) {
+        drawerFileList.textContent = "";
+        const errDiv = document.createElement("div");
+        errDiv.className = "drawer-empty";
+        errDiv.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
+        drawerFileList.appendChild(errDiv);
+      }
+      return null;
     } finally {
       drawerFilesRefresh.disabled = false;
     }
+  }
+
+  async function openWorkspacePath(rawRelPath) {
+    const cleanRel = String(rawRelPath || "")
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    const parts = cleanRel ? cleanRel.split("/").filter(Boolean) : [];
+    if (parts.some((seg) => seg === "." || seg === ".." || seg.includes("\0"))) {
+      showToast?.("无效的工作区路径", 2000);
+      return { ok: false, relPath: cleanRel };
+    }
+    const normalizedRel = parts.join("/");
+    setOpen(true, { tab: "files", skipLoad: true });
+    if (!normalizedRel) {
+      const rootListing = await loadFiles("");
+      return { ok: Boolean(rootListing), kind: "dir", relPath: "" };
+    }
+    const entryName = parts[parts.length - 1];
+    const parentDir = parts.slice(0, -1).join("/");
+    const parentListing = await loadFiles(parentDir, { silentError: true });
+    const matched = Array.isArray(parentListing?.entries)
+      ? parentListing.entries.find((e) => e && e.name === entryName)
+      : null;
+    if (matched?.type === "file") {
+      const row = Array.from(drawerFileList?.querySelectorAll?.(".drawer-file-item") || []).find(
+        (el) => el.dataset?.relPath === matched.relPath,
+      );
+      if (row) {
+        row.classList.add("locate-highlight");
+        row.scrollIntoView?.({ block: "nearest" });
+        setTimeout(() => row.classList.remove("locate-highlight"), 2200);
+      }
+      void openFilePreview(matched);
+      return { ok: true, kind: "file", relPath: matched.relPath };
+    }
+    if (matched?.type === "dir") {
+      const dirListing = await loadFiles(matched.relPath);
+      return { ok: Boolean(dirListing), kind: "dir", relPath: matched.relPath };
+    }
+    const directDir = await loadFiles(normalizedRel, { silentError: true });
+    if (directDir) {
+      return { ok: true, kind: "dir", relPath: directDir.relDir || normalizedRel };
+    }
+    await loadFiles(parentDir, { fallbackToRoot: true });
+    showToast?.(`未找到文件或目录：${drawerWorkspaceRoot}/${normalizedRel}`, 2400);
+    return { ok: false, relPath: normalizedRel };
   }
 
   async function uploadFiles(fileList) {
@@ -1195,7 +1247,7 @@ export function createToolDrawerController({
   // -------------------------------------------------------------------------
   const VALID_TABS = ["chat", "files", "clipboard", "terminal", "settings"];
 
-  function setTab(tabName) {
+  function setTab(tabName, { skipLoad = false } = {}) {
     if (!VALID_TABS.includes(tabName)) return;
     activeDrawerTab = tabName;
     for (const btn of drawerTabs.querySelectorAll("button[data-tab]")) {
@@ -1209,7 +1261,9 @@ export function createToolDrawerController({
     if (tabName === "chat") {
       onChatTabActivate?.();
     } else if (tabName === "files") {
-      void loadFiles(drawerFilesLoadedOnce ? drawerCurrentDir : "downloads", { fallbackToRoot: true });
+      if (!skipLoad) {
+        void loadFiles(drawerFilesLoadedOnce ? drawerCurrentDir : "downloads", { fallbackToRoot: true });
+      }
     } else if (tabName === "clipboard") {
       drawerClipText?.focus({ preventScroll: true });
     } else if (tabName === "terminal") {
@@ -1221,13 +1275,13 @@ export function createToolDrawerController({
     onDrawerOpenChange?.(toolDrawerOpen, activeDrawerTab);
   }
 
-  function setOpen(open, { tab = null } = {}) {
+  function setOpen(open, { tab = null, skipLoad = false } = {}) {
     const next = Boolean(open);
     if (tab && VALID_TABS.includes(tab)) {
       activeDrawerTab = tab;
     }
     if (next === toolDrawerOpen) {
-      if (next && tab) setTab(tab);
+      if (next && tab) setTab(tab, { skipLoad });
       return;
     }
     toolDrawerOpen = next;
@@ -1239,7 +1293,7 @@ export function createToolDrawerController({
       if (isCompactViewport?.()) {
         onOpenCollapseCompactUi?.();
       }
-      setTab(activeDrawerTab);
+      setTab(activeDrawerTab, { skipLoad });
       if (activeDrawerTab !== "chat" && activeDrawerTab !== "terminal" && activeDrawerTab !== "clipboard") {
         toolDrawer.focus({ preventScroll: true });
       }
@@ -1536,6 +1590,7 @@ export function createToolDrawerController({
       ),
     setOpen,
     setTab,
+    openWorkspacePath,
     closePreviewModal,
     pullCloudClipboard,
     showCopySyncHint,

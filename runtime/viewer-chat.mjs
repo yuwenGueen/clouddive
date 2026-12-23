@@ -202,39 +202,355 @@ export function buildInterleavedRenderItems(msg) {
   return items;
 }
 
-function appendInlineFormattedText(parent, text) {
-  const lines = String(text || "").split("\n");
-  const inlineRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (i > 0) parent.appendChild(document.createElement("br"));
-    const line = lines[i];
-    let last = 0;
-    let m;
-    inlineRe.lastIndex = 0;
-    while ((m = inlineRe.exec(line)) !== null) {
-      if (m.index > last) {
-        parent.appendChild(document.createTextNode(line.slice(last, m.index)));
-      }
-      const token = m[0];
-      if (token.startsWith("`") && token.endsWith("`")) {
-        const code = document.createElement("code");
-        code.className = "chat-inline-code";
-        code.textContent = token.slice(1, -1);
-        parent.appendChild(code);
-      } else if (token.startsWith("**") && token.endsWith("**")) {
-        const strong = document.createElement("strong");
-        strong.textContent = token.slice(2, -2);
-        parent.appendChild(strong);
-      }
-      last = inlineRe.lastIndex;
+export function normalizeSafeHttpUrl(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || trimmed.length > 4096 || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return null;
+  }
+  return parsed.href;
+}
+
+export function normalizeWorkspacePath(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || trimmed.length > 1024 || /[\x00-\x1f\x7f\s`'"<>|?*]/.test(trimmed)) return null;
+  if (trimmed !== "/workspace" && !trimmed.startsWith("/workspace/")) return null;
+  const isExplicitDir = trimmed === "/workspace" || trimmed.endsWith("/");
+  const clean = trimmed.replace(/\/+$/, "");
+  const suffix = clean.slice("/workspace".length).replace(/^\/+/, "");
+  if (suffix) {
+    const segs = suffix.split("/");
+    if (segs.some((s) => !s || s === "." || s === "..")) return null;
+  }
+  return {
+    displayPath: trimmed,
+    relPath: suffix,
+    isExplicitDir,
+  };
+}
+
+function countChar(str, ch) {
+  let n = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === ch) n += 1;
+  }
+  return n;
+}
+
+export function splitTrailingUrlPunctuation(rawUrl) {
+  let url = String(rawUrl || "");
+  let trailing = "";
+  while (url.length > 0) {
+    const last = url[url.length - 1];
+    if (".,;:!?'\"`".includes(last)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
     }
-    if (last < line.length) {
-      parent.appendChild(document.createTextNode(line.slice(last)));
+    if (last === ")" && countChar(url, ")") > countChar(url, "(")) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === "]" && countChar(url, "]") > countChar(url, "[")) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === "}" && countChar(url, "}") > countChar(url, "{")) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return { url, trailing };
+}
+
+const URL_STOP_RE = /[\s<>"'`\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/;
+const WS_PATH_STOP_RE = /[\s`'"<>|?*\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/;
+const WS_PATH_PREV_RE = /[A-Za-z0-9_.\-/]/;
+
+function pushInlineText(tokens, text) {
+  if (!text) return;
+  const prev = tokens[tokens.length - 1];
+  if (prev && prev.type === "text") {
+    prev.text += text;
+  } else {
+    tokens.push({ type: "text", text });
+  }
+}
+
+function parseMarkdownLinkAt(line, start) {
+  if (line[start] !== "[") return null;
+  let labelEnd = -1;
+  let bracketDepth = 0;
+  for (let i = start; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth === 0) {
+        labelEnd = i;
+        break;
+      }
+    }
+  }
+  if (labelEnd <= start + 1 || line[labelEnd + 1] !== "(") return null;
+  const rawLabel = line.slice(start + 1, labelEnd).trim();
+  if (!rawLabel) return null;
+
+  const urlStart = labelEnd + 2;
+  let rawUrl = "";
+  let closeParen = -1;
+
+  if (line[urlStart] === "<") {
+    const gt = line.indexOf(">", urlStart + 1);
+    if (gt === -1 || line[gt + 1] !== ")") return null;
+    rawUrl = line.slice(urlStart + 1, gt);
+    closeParen = gt + 1;
+  } else {
+    let parenDepth = 1;
+    for (let i = urlStart; i < line.length; i += 1) {
+      const ch = line[i];
+      if (/\s/.test(ch)) return null;
+      if (ch === "(") {
+        parenDepth += 1;
+      } else if (ch === ")") {
+        parenDepth -= 1;
+        if (parenDepth === 0) {
+          closeParen = i;
+          break;
+        }
+      }
+    }
+    if (closeParen === -1) return null;
+    rawUrl = line.slice(urlStart, closeParen);
+  }
+
+  const fullMatch = line.slice(start, closeParen + 1);
+  const safeUrl = normalizeSafeHttpUrl(rawUrl);
+  if (!safeUrl) {
+    return { token: { type: "text", text: fullMatch }, nextIndex: closeParen + 1 };
+  }
+  let label = rawLabel;
+  let bold = false;
+  if (label.startsWith("**") && label.endsWith("**") && label.length > 4) {
+    label = label.slice(2, -2);
+    bold = true;
+  }
+  return {
+    token: { type: "link", label, url: safeUrl, ...(bold ? { bold: true } : {}) },
+    nextIndex: closeParen + 1,
+  };
+}
+
+export function tokenizeChatInline(line, { allowBold = true, allowCode = true } = {}) {
+  const src = String(line || "");
+  if (!src) return [];
+  const tokens = [];
+  let i = 0;
+
+  while (i < src.length) {
+    // 1. Inline code (`...`): upgrade pure http(s) URLs & /workspace paths to clickable chips
+    if (allowCode && src[i] === "`") {
+      const end = src.indexOf("`", i + 1);
+      if (end > i + 1) {
+        const inner = src.slice(i + 1, end);
+        const trimmed = inner.trim();
+        if (trimmed && !/\s/.test(trimmed)) {
+          const safeUrl = normalizeSafeHttpUrl(trimmed);
+          if (safeUrl) {
+            tokens.push({ type: "link", label: trimmed, url: safeUrl, isCode: true });
+            i = end + 1;
+            continue;
+          }
+          const ws = normalizeWorkspacePath(trimmed);
+          if (ws) {
+            tokens.push({ type: "workspace_path", ...ws, isCode: true });
+            i = end + 1;
+            continue;
+          }
+        }
+        tokens.push({ type: "code", text: inner });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 2. Markdown link [label](https://...)
+    if (src[i] === "[") {
+      const parsed = parseMarkdownLinkAt(src, i);
+      if (parsed) {
+        if (parsed.token.type === "text") {
+          pushInlineText(tokens, parsed.token.text);
+        } else {
+          tokens.push(parsed.token);
+        }
+        i = parsed.nextIndex;
+        continue;
+      }
+    }
+
+    // 3. Bold **...** (recursively parses inner links / inline code / workspace paths)
+    if (allowBold && src.startsWith("**", i)) {
+      const end = src.indexOf("**", i + 2);
+      if (end > i + 2) {
+        const inner = src.slice(i + 2, end);
+        tokens.push({
+          type: "bold",
+          children: tokenizeChatInline(inner, { allowBold: false, allowCode }),
+        });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 4. Bare http:// or https:// URL
+    if (src.startsWith("https://", i) || src.startsWith("http://", i)) {
+      let end = i;
+      while (end < src.length && !URL_STOP_RE.test(src[end])) {
+        end += 1;
+      }
+      const rawSlice = src.slice(i, end);
+      const { url: candidate } = splitTrailingUrlPunctuation(rawSlice);
+      const safeUrl = normalizeSafeHttpUrl(candidate);
+      if (safeUrl && candidate.length > 0) {
+        tokens.push({ type: "link", label: candidate, url: safeUrl });
+        i += candidate.length;
+        continue;
+      }
+    }
+
+    // 5. Bare /workspace/... path
+    if (
+      src.startsWith("/workspace", i) &&
+      (i === 0 || !WS_PATH_PREV_RE.test(src[i - 1])) &&
+      (i + 10 >= src.length || src[i + 10] === "/" || WS_PATH_STOP_RE.test(src[i + 10]) || ".,;:!?)]}".includes(src[i + 10]))
+    ) {
+      let end = i + 10;
+      while (end < src.length && !WS_PATH_STOP_RE.test(src[end])) {
+        end += 1;
+      }
+      const rawSlice = src.slice(i, end);
+      const { url: candidate } = splitTrailingUrlPunctuation(rawSlice);
+      const ws = normalizeWorkspacePath(candidate);
+      if (ws && candidate.length > 0) {
+        tokens.push({ type: "workspace_path", ...ws });
+        i += candidate.length;
+        continue;
+      }
+    }
+
+    pushInlineText(tokens, src[i]);
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function buildLinkGroupEl(token, handlers) {
+  const group = document.createElement("span");
+  group.className = "chat-link-group";
+
+  const link = document.createElement("a");
+  link.className = token.isCode ? "chat-link code-link" : "chat-link";
+  link.href = token.url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.title = `点击在云端 Chrome 新标签页打开 · Cmd/Ctrl+点击在本机浏览器打开\n${token.url}`;
+  if (token.bold) {
+    const strong = document.createElement("strong");
+    strong.textContent = token.label;
+    link.appendChild(strong);
+  } else {
+    link.textContent = token.label;
+  }
+  link.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    void handlers?.openCloudUrl?.(token.url, link);
+  });
+  group.appendChild(link);
+
+  const ext = document.createElement("a");
+  ext.className = "chat-link-ext";
+  ext.href = token.url;
+  ext.target = "_blank";
+  ext.rel = "noopener noreferrer";
+  ext.title = "在本机浏览器新标签页打开";
+  ext.setAttribute("aria-label", "在本机浏览器新标签页打开");
+  ext.textContent = "↗";
+  group.appendChild(ext);
+
+  return group;
+}
+
+function buildWorkspacePathChipEl(token, handlers) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "chat-path-chip";
+  btn.dataset.workspacePath = token.relPath || "";
+  btn.title = token.isExplicitDir
+    ? `点击在「文件」面板中打开目录：${token.displayPath}`
+    : `点击在「文件」面板中定位并预览：${token.displayPath}`;
+  const icon = document.createElement("span");
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = token.isExplicitDir ? "📁" : "📄";
+  const text = document.createElement("span");
+  text.textContent = token.displayPath;
+  btn.appendChild(icon);
+  btn.appendChild(text);
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    void handlers?.openWorkspacePath?.(token.relPath, token.displayPath);
+  });
+  return btn;
+}
+
+function appendInlineTokens(parent, tokens, handlers) {
+  for (const tok of tokens) {
+    if (!tok) continue;
+    if (tok.type === "text") {
+      parent.appendChild(document.createTextNode(tok.text));
+    } else if (tok.type === "code") {
+      const code = document.createElement("code");
+      code.className = "chat-inline-code";
+      code.textContent = tok.text;
+      parent.appendChild(code);
+    } else if (tok.type === "bold") {
+      const strong = document.createElement("strong");
+      appendInlineTokens(strong, tok.children || [], handlers);
+      parent.appendChild(strong);
+    } else if (tok.type === "link") {
+      parent.appendChild(buildLinkGroupEl(tok, handlers));
+    } else if (tok.type === "workspace_path") {
+      parent.appendChild(buildWorkspacePathChipEl(tok, handlers));
     }
   }
 }
 
-function renderMessageTextSafe(container, rawText, showToast) {
+function appendInlineFormattedText(parent, text, handlers, options = {}) {
+  const lines = String(text || "").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    if (i > 0) parent.appendChild(document.createElement("br"));
+    const tokens = tokenizeChatInline(lines[i], options);
+    appendInlineTokens(parent, tokens, handlers);
+  }
+}
+
+function renderMessageTextSafe(container, rawText, showToast, handlers) {
   container.textContent = "";
   const blocks = tokenizeChatMarkdown(rawText);
   if (blocks.length === 0) return;
@@ -271,7 +587,7 @@ function renderMessageTextSafe(container, rawText, showToast) {
     } else {
       const p = document.createElement("div");
       p.className = "chat-text-seg";
-      appendInlineFormattedText(p, blk.text);
+      appendInlineFormattedText(p, blk.text, handlers);
       container.appendChild(p);
     }
   }
@@ -305,6 +621,8 @@ export function createChatController({
   onReturnToAgent,
   onConfigChange,
   onConfigSaved,
+  onCloudLinkOpened,
+  onOpenWorkspacePath,
 } = {}) {
   const quickProviderEl = document.getElementById("chatQuickProvider");
   const modelBadgeEl = document.getElementById("chatModelBadge");
@@ -853,6 +1171,50 @@ export function createChatController({
     if (clearBtn) clearBtn.disabled = disabled;
   }
 
+  async function openUrlInCloudBrowser(url, triggerEl) {
+    if (getLifecyclePhase?.() !== "running") {
+      showToast?.("云桌面未运行，无法在云端浏览器打开", 2000);
+      return false;
+    }
+    if (triggerEl?.dataset?.opening === "1") return false;
+    if (triggerEl?.dataset) triggerEl.dataset.opening = "1";
+    triggerEl?.classList?.add?.("opening");
+    showToast?.("正在云端 Chrome 新标签页打开…", 1600);
+    try {
+      const res = await fetch(withTicket("./browser/open"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url, newTab: true }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data?.ok === false) {
+        showToast?.(`云端浏览器打开失败：${data?.error || `HTTP ${res.status}`}`, 2600);
+        return false;
+      }
+      const label = String(data?.title || url).replace(/\s+/g, " ").trim();
+      showToast?.(`已在云端 Chrome 打开：${label.length > 56 ? `${label.slice(0, 55)}…` : label}`, 2200);
+      onCloudLinkOpened?.({ url: data?.url || url, title: data?.title || "" });
+      return true;
+    } catch (err) {
+      showToast?.(`云端浏览器打开失败：${err instanceof Error ? err.message : String(err)}`, 2600);
+      return false;
+    } finally {
+      if (triggerEl?.dataset) delete triggerEl.dataset.opening;
+      triggerEl?.classList?.remove?.("opening");
+    }
+  }
+
+  const inlineHandlers = {
+    openCloudUrl: openUrlInCloudBrowser,
+    openWorkspacePath: async (relPath, displayPath) => {
+      if (typeof onOpenWorkspacePath === "function") {
+        await onOpenWorkspacePath(relPath, displayPath);
+      } else {
+        showToast?.(`路径：${displayPath || `/workspace/${relPath}`}`, 1800);
+      }
+    },
+  };
+
   function buildStepCardEl(step) {
     const details = document.createElement("details");
     details.className = "chat-step";
@@ -914,7 +1276,13 @@ export function createChatController({
     }
     if (step.url) {
       const line = document.createElement("div");
-      line.textContent = `页面：${step.url}`;
+      const safeStepUrl = normalizeSafeHttpUrl(step.url);
+      if (safeStepUrl) {
+        line.appendChild(document.createTextNode("页面："));
+        line.appendChild(buildLinkGroupEl({ type: "link", label: step.url, url: safeStepUrl }, inlineHandlers));
+      } else {
+        line.textContent = `页面：${step.url}`;
+      }
       body.appendChild(line);
     }
     if (Number.isInteger(step.exitCode)) {
@@ -994,7 +1362,7 @@ export function createChatController({
         }
         const bubble = document.createElement("div");
         bubble.className = "chat-bubble";
-        bubble.textContent = msg.content || "";
+        appendInlineFormattedText(bubble, msg.content || "", inlineHandlers, { allowBold: false, allowCode: false });
         row.appendChild(bubble);
       } else {
         const card = document.createElement("div");
@@ -1012,7 +1380,7 @@ export function createChatController({
           } else if (item.type === "text") {
             const textHost = document.createElement("div");
             textHost.className = "chat-msg-text";
-            renderMessageTextSafe(textHost, item.text, showToast);
+            renderMessageTextSafe(textHost, item.text, showToast, inlineHandlers);
             card.appendChild(textHost);
           }
         }

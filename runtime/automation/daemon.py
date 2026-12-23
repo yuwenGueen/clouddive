@@ -133,7 +133,10 @@ class AutomationDaemon:
             elif method == "browser.execute":
                 args = params.get("args") if isinstance(params.get("args"), dict) else params
                 rev = params.get("revision")
-                result = await self.browser.dispatch(args, control_check=self.control_client.verify, revision=rev)
+                action_name = str(args.get("action") or "").strip().lower() if isinstance(args, dict) else ""
+                user_initiated = params.get("userInitiated") is True and action_name in ("new_tab", "open")
+                ctrl_check = None if user_initiated else self.control_client.verify
+                result = await self.browser.dispatch(args, control_check=ctrl_check, revision=rev)
             elif method == "desktop.execute":
                 args = params.get("args") if isinstance(params.get("args"), dict) else params
                 rev = params.get("revision")

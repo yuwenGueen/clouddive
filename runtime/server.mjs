@@ -1560,6 +1560,115 @@ function ensureChromeReady() {
   return ensureChromePromise;
 }
 
+let ensureViewerChromePromise = null;
+function ensureChromeReadyForViewer() {
+  if (!ensureViewerChromePromise) {
+    ensureViewerChromePromise = execFileAsync("bash", [SESSION_SCRIPT, "ensure-chrome"], {
+      timeout: 60_000,
+      env: buildSessionScriptEnv(),
+    }).then(() => automationClient.ping(1500)).finally(() => {
+      ensureViewerChromePromise = null;
+    });
+  }
+  return ensureViewerChromePromise;
+}
+
+function normalizeViewerBrowserUrl(rawUrl) {
+  const trimmed = String(rawUrl ?? "").trim();
+  if (!trimmed) return { ok: false, error: "Missing URL." };
+  if (trimmed.length > 4096 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return { ok: false, error: "Invalid URL." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid URL." };
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    return { ok: false, error: "Only http:// and https:// URLs can be opened." };
+  }
+  return { ok: true, url: parsed.href };
+}
+
+async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
+  const checked = normalizeViewerBrowserUrl(rawUrl);
+  if (!checked.ok) {
+    return { status: 400, body: { ok: false, error: checked.error } };
+  }
+  if (controlHub.getLifecycle().phase !== "running") {
+    return { status: 503, body: { ok: false, error: "Cloud desktop is not running." } };
+  }
+  const action = newTab === false ? "open" : "new_tab";
+  const args = { action, url: checked.url, include_context: false };
+  markDirty();
+  streamHub.notifyActivity();
+  browserInflightCount += 1;
+  browserCdpActive = true;
+  lastBrowserActionAt = Date.now();
+  try {
+    if (!(await automationClient.ping(600))) {
+      await ensureDesktopServices();
+    }
+    const callViewerOpen = () =>
+      automationClient.call(
+        "browser.execute",
+        { revision: null, userInitiated: true, args },
+        { timeoutMs: 45_000 },
+      );
+
+    let out;
+    try {
+      out = await callViewerOpen();
+    } catch (err) {
+      if (!CDP_DISCONNECTED.test(err instanceof Error ? err.message : String(err))) throw err;
+      out = { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+    }
+    const inner = out?.result;
+    const failed = out?.exitCode !== 0 || out?.ok === false || inner?.ok === false;
+    const detail = [inner?.error, out?.error, inner?.stderr, out?.stderr].join(" ");
+    if (failed && CDP_DISCONNECTED.test(detail)) {
+      const ready = await ensureChromeReadyForViewer().catch(() => false);
+      if (ready) {
+        out = await callViewerOpen();
+      }
+    }
+    const finalInner = out?.result && typeof out.result === "object" ? out.result : {};
+    if (out?.exitCode !== 0 || out?.ok === false || finalInner.ok === false) {
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          error: finalInner.error || out?.error || "Failed to open URL in cloud Chrome.",
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        action,
+        url: finalInner.url || checked.url,
+        title: String(finalInner.title || ""),
+      },
+    };
+  } catch (err) {
+    return {
+      status: 502,
+      body: {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    };
+  } finally {
+    browserInflightCount = Math.max(0, browserInflightCount - 1);
+    lastBrowserActionAt = Date.now();
+    if (controlHub.isUserControl() && browserInflightCount === 0) {
+      scheduleBrowserDetach("takeover");
+    }
+  }
+}
+
 const CDP_DISCONNECTED = /ECONNREFUSED|connect[_ ]?over[_ ]?cdp|127\.0\.0\.1:9222|target page, context or browser has been closed|target closed|browser has been closed|chrome (?:is )?not running/i;
 
 // A batch is executed as individual RPCs. Never replay completed steps.
@@ -3164,6 +3273,22 @@ async function handle(req, res) {
   if (req.method === "POST" && url.pathname === "/viewer/resolution") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     return handleResolutionSwitchRequest(req, res);
+  }
+
+  // Human-initiated link opening from Viewer (e.g. clicking a link in AI Chat) -> opens in cloud Chrome
+  if (req.method === "POST" && url.pathname === "/viewer/browser/open") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    let body;
+    try {
+      body = await readJson(req, 32 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    const out = await dispatchViewerBrowserOpen({
+      url: body?.url,
+      newTab: body?.newTab !== false,
+    });
+    return json(res, out.status, out.body);
   }
 
   if (req.method === "GET" && url.pathname === "/viewer/live/providers") {

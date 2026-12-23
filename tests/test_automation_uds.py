@@ -241,6 +241,23 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
                     self.assertEqual(blocked_br["result"]["exitCode"], 125)
                     self.assertTrue(blocked_br["result"]["handoff"])
 
+                    # 3b. Viewer human-initiated new_tab/open succeeds under userControl, while non-navigation actions stay blocked
+                    user_open = await uds_rpc(
+                        auto_sock,
+                        "browser.execute",
+                        {"revision": None, "userInitiated": True, "args": {"action": "new_tab", "url": "https://example.test"}},
+                    )
+                    self.assertEqual(user_open["result"]["exitCode"], 0)
+                    self.assertTrue(user_open["result"]["result"]["ok"])
+
+                    blocked_user_snap = await uds_rpc(
+                        auto_sock,
+                        "browser.execute",
+                        {"revision": 1, "userInitiated": True, "args": {"action": "snapshot"}},
+                    )
+                    self.assertEqual(blocked_user_snap["result"]["exitCode"], 125)
+                    self.assertTrue(blocked_user_snap["result"]["handoff"])
+
                     # 4. Return to agent at rev=1 -> stale rev=0 still rejected, rev=1 allowed
                     control_state["userControl"] = False
                     stale = await uds_rpc(auto_sock, "desktop.execute", {"revision": 0, "args": {"action": "windows"}})
