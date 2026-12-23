@@ -14,19 +14,214 @@ export const DOCK_MAX_WIDTH = 540;
 export const DOCK_RESIZER_WIDTH = 5;
 
 // Allowlist only. Leave browser refresh, tab/window management and devtools alone.
-export function resolveDesktopShortcut(evt, { hasLocalSelection = false } = {}) {
-  if (evt.altKey || evt.isComposing || evt.keyCode === 229 || (evt.ctrlKey && evt.metaKey)) return null;
+export const KEYBOARD_LOCK_CODES = Object.freeze([
+  "Escape",
+  "KeyW",
+  "KeyT",
+  "KeyN",
+  "KeyR",
+  "KeyL",
+  "Tab",
+  "F4",
+]);
+
+export const REMOTE_SHORTCUT_PRESETS = Object.freeze([
+  { id: "close_tab", label: "Ctrl+W", keys: "ctrl+w", hint: "关闭云端标签页" },
+  { id: "new_tab", label: "Ctrl+T", keys: "ctrl+t", hint: "新建云端标签页" },
+  { id: "reopen_tab", label: "Ctrl+Shift+T", keys: "ctrl+shift+t", hint: "恢复已关标签页" },
+  { id: "reload_tab", label: "Ctrl+R", keys: "ctrl+r", hint: "刷新云端页面" },
+  { id: "next_tab", label: "Ctrl+Tab", keys: "ctrl+Tab", hint: "切换云端标签页" },
+  { id: "switch_win", label: "Alt+Tab", keys: "alt+Tab", hint: "切换云端窗口" },
+  { id: "close_win", label: "Alt+F4", keys: "alt+F4", hint: "关闭云端窗口" },
+  { id: "open_term", label: "Ctrl+Alt+T", keys: "ctrl+alt+t", hint: "打开云端终端" },
+  { id: "focus_url", label: "Ctrl+L", keys: "ctrl+l", hint: "聚焦云端地址栏" },
+  { id: "super_key", label: "Super", key: "super", hint: "云端桌面菜单键" },
+  { id: "cad", label: "Ctrl+Alt+Del", keys: "ctrl+alt+Delete", hint: "发送 Ctrl+Alt+Del" },
+]);
+
+export function shouldGuardPageUnload({
+  enabled = true,
+  lifecyclePhase = "running",
+  userControl = false,
+  chatBusy = false,
+  voiceActive = false,
+  keyboardLocked = false,
+} = {}) {
+  if (!enabled || lifecyclePhase !== "running") return false;
+  return Boolean(userControl || chatBusy || voiceActive || keyboardLocked);
+}
+
+export function shouldHoldKeyboardLock({
+  enabled = true,
+  isFullscreen = false,
+  lifecyclePhase = "running",
+  desktopKeyboardFocused = false,
+  userControl = false,
+  drawerOpen = false,
+  drawerDocked = false,
+  localUiFocused = false,
+  hasKeyboardLockApi = false,
+} = {}) {
+  if (!enabled || !hasKeyboardLockApi || !isFullscreen || lifecyclePhase !== "running") return false;
+  if (!userControl || localUiFocused) return false;
+  if (drawerOpen && !drawerDocked) return false;
+  return Boolean(desktopKeyboardFocused);
+}
+
+const STICKY_MODIFIER_ORDER = Object.freeze(["ctrl", "alt", "shift", "super"]);
+const STICKY_KEY_MAP = Object.freeze({
+  Enter: "Return",
+  Backspace: "BackSpace",
+  Tab: "Tab",
+  Escape: "Escape",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "Page_Up",
+  PageDown: "Page_Down",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  " ": "space",
+  "+": "plus",
+  "=": "plus",
+  "-": "minus",
+});
+
+export function createStickyModifiers() {
+  const state = { ctrl: false, alt: false, shift: false, super: false };
+  return {
+    getState: () => ({ ...state }),
+    isAnyActive: () => STICKY_MODIFIER_ORDER.some((m) => state[m]),
+    activeList: () => STICKY_MODIFIER_ORDER.filter((m) => state[m]),
+    toggle(mod) {
+      if (!(mod in state)) return false;
+      state[mod] = !state[mod];
+      return state[mod];
+    },
+    set(mod, value) {
+      if (!(mod in state)) return false;
+      state[mod] = Boolean(value);
+      return state[mod];
+    },
+    clear() {
+      let changed = false;
+      for (const m of STICKY_MODIFIER_ORDER) {
+        if (state[m]) {
+          state[m] = false;
+          changed = true;
+        }
+      }
+      return changed;
+    },
+    formatLabel() {
+      const labels = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", super: "Super" };
+      return STICKY_MODIFIER_ORDER.filter((m) => state[m]).map((m) => labels[m]).join("+");
+    },
+  };
+}
+
+function resolveStickyKeyToken(evt) {
+  if (!evt) return null;
+  const code = String(evt.code || "");
+  const key = String(evt.key || "");
+  if (["Control", "Shift", "Alt", "Meta"].includes(key)) return "__modifier__";
+  if (/^Key([A-Z])$/.test(code)) return code.slice(3).toLowerCase();
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
+  if (/^F([1-9]|1[0-2])$/.test(key)) return key;
+  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  if (code === "Space") return "space";
+  if (STICKY_KEY_MAP[key]) return STICKY_KEY_MAP[key];
+  if (key.length === 1 && /^[a-zA-Z0-9]$/.test(key)) return key.toLowerCase();
+  return null;
+}
+
+export function resolveStickyKeyChord(evt, stickyState) {
+  if (!evt || !stickyState || evt.isComposing || evt.keyCode === 229) return null;
+  const activeMods = STICKY_MODIFIER_ORDER.filter((m) => Boolean(stickyState[m]));
+  if (activeMods.length === 0) return null;
+  const token = resolveStickyKeyToken(evt);
+  if (token === "__modifier__") return { ignore: true };
+  if (!token) return null;
+  const mods = [...activeMods];
+  if (evt.shiftKey && !mods.includes("shift")) {
+    const altIdx = mods.indexOf("alt");
+    const ctrlIdx = mods.indexOf("ctrl");
+    const insertAt = Math.max(ctrlIdx, altIdx) + 1;
+    mods.splice(insertAt, 0, "shift");
+  }
+  return {
+    action: "hotkey",
+    keys: `${mods.join("+")}+${token}`,
+    ...(mods.length === 1 && mods[0] === "ctrl" && token === "c" ? { copySyncHint: true } : {}),
+  };
+}
+
+export function resolveDesktopShortcut(evt, { hasLocalSelection = false, passthroughLocked = false } = {}) {
+  if (evt.isComposing || evt.keyCode === 229 || (evt.ctrlKey && evt.metaKey)) return null;
+
+  // Fullscreen Keyboard Lock passthrough: forward browser-reserved Alt & Ctrl/Cmd chords to remote desktop.
+  if (passthroughLocked && evt.altKey && !evt.ctrlKey && !evt.metaKey) {
+    if (evt.key === "Tab" || evt.code === "Tab") {
+      return { action: "hotkey", keys: evt.shiftKey ? "alt+shift+Tab" : "alt+Tab" };
+    }
+    if (!evt.shiftKey && (evt.key === "F4" || evt.code === "F4")) {
+      return { action: "hotkey", keys: "alt+F4" };
+    }
+    if (!evt.shiftKey && (evt.key === "ArrowLeft" || evt.code === "ArrowLeft")) {
+      return { action: "hotkey", keys: "alt+Left" };
+    }
+    if (!evt.shiftKey && (evt.key === "ArrowRight" || evt.code === "ArrowRight")) {
+      return { action: "hotkey", keys: "alt+Right" };
+    }
+    return null;
+  }
+
+  if (evt.altKey) return null;
   if (!evt.ctrlKey && !evt.metaKey) {
     return evt.shiftKey && (evt.key === "Insert" || evt.code === "Insert") ? { action: "paste" } : null;
   }
   if (evt.ctrlKey && !evt.shiftKey && (evt.code === "Space" || evt.key === " ")) {
     return { action: "hotkey", keys: "ctrl+space" };
   }
+  if (passthroughLocked && (evt.key === "Tab" || evt.code === "Tab")) {
+    return { action: "hotkey", keys: evt.shiftKey ? "ctrl+shift+Tab" : "ctrl+Tab" };
+  }
+  if (passthroughLocked && !evt.shiftKey && /^Digit([1-9])$/.test(String(evt.code || ""))) {
+    return { action: "hotkey", keys: `ctrl+${evt.code.slice(5)}` };
+  }
+  if (passthroughLocked && !evt.shiftKey && (evt.code === "Equal" || evt.key === "+" || evt.key === "=")) {
+    return { action: "hotkey", keys: "ctrl+plus" };
+  }
+  if (passthroughLocked && !evt.shiftKey && (evt.code === "Minus" || evt.key === "-")) {
+    return { action: "hotkey", keys: "ctrl+minus" };
+  }
+  if (passthroughLocked && !evt.shiftKey && (evt.code === "Digit0" || evt.key === "0")) {
+    return { action: "hotkey", keys: "ctrl+0" };
+  }
+  if (passthroughLocked && !evt.shiftKey && (evt.code === "BracketLeft" || evt.key === "[")) {
+    return { action: "hotkey", keys: "alt+Left" };
+  }
+  if (passthroughLocked && !evt.shiftKey && (evt.code === "BracketRight" || evt.key === "]")) {
+    return { action: "hotkey", keys: "alt+Right" };
+  }
+
   const letter = (/^Key[A-Z]$/.test(evt.code) ? evt.code.slice(3) : evt.key)?.toLowerCase();
-  if (evt.shiftKey) return letter === "z" ? { action: "hotkey", keys: "ctrl+shift+z" } : null;
+  if (evt.shiftKey) {
+    if (letter === "z") return { action: "hotkey", keys: "ctrl+shift+z" };
+    if (passthroughLocked && ["t", "r", "n"].includes(letter)) {
+      return { action: "hotkey", keys: `ctrl+shift+${letter}` };
+    }
+    return null;
+  }
   if (letter === "v") return { action: "paste" };
   if (letter === "c") {
     return hasLocalSelection ? null : { action: "hotkey", keys: "ctrl+c", copySyncHint: true };
+  }
+  if (passthroughLocked && ["w", "t", "r", "n"].includes(letter)) {
+    return { action: "hotkey", keys: `ctrl+${letter}` };
   }
   if (!["a", "x", "z", "y", "f", "l"].includes(letter)) return null;
   if (letter === "x" && hasLocalSelection) return null;

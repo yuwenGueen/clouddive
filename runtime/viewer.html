@@ -434,6 +434,72 @@
   #mobileBar button.accent {
     background: rgba(37, 99, 235, 0.35); color: #bfdbfe; border-color: rgba(96, 165, 250, 0.55);
   }
+  #kbdLockBadge {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 650;
+    border: 1px solid rgba(16, 185, 129, 0.55);
+    background: rgba(16, 185, 129, 0.18); color: #6ee7b7;
+    cursor: pointer; white-space: nowrap;
+  }
+  #kbdLockBadge.sticky {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(245, 158, 11, 0.2); color: #fde68a;
+  }
+  #kbdLockBadge[hidden] { display: none; }
+  #shortcutPad {
+    display: flex; flex-direction: column; gap: 6px;
+    max-width: min(calc(100vw - 20px), 780px);
+    padding: 7px 9px; border-radius: 14px;
+    background: rgba(13, 18, 28, 0.94);
+    border: 1px solid rgba(148, 163, 184, 0.26);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    pointer-events: auto;
+  }
+  .shortcut-row {
+    display: flex; align-items: center; gap: 5px; flex-wrap: nowrap;
+    overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  }
+  .shortcut-row::-webkit-scrollbar { display: none; }
+  .shortcut-row-label {
+    flex: 0 0 auto; font-size: 10.5px; font-weight: 600; color: #94a3b8;
+    padding: 0 3px; white-space: nowrap; user-select: none;
+  }
+  #shortcutPad button {
+    flex: 0 0 auto; min-height: 28px; padding: 3px 9px;
+    border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px;
+    background: rgba(30, 41, 59, 0.9); color: #e2e8f0;
+    font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  }
+  #shortcutPad button:hover {
+    background: rgba(51, 65, 85, 0.96); border-color: rgba(148, 163, 184, 0.48); color: #fff;
+  }
+  #shortcutPad button:active { background: #2563eb; border-color: #60a5fa; color: #fff; }
+  #shortcutPad button.sticky-mod.armed {
+    background: rgba(245, 158, 11, 0.26);
+    border-color: rgba(245, 158, 11, 0.78);
+    color: #fde68a;
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35);
+  }
+  #shortcutPad button.danger-combo {
+    border-color: rgba(239, 68, 68, 0.35); color: #fecaca;
+  }
+  #shortcutPad button.danger-combo:hover {
+    background: rgba(185, 28, 28, 0.32); border-color: rgba(239, 68, 68, 0.65); color: #fff;
+  }
+  .shortcut-status-pill {
+    flex: 0 0 auto; font-size: 10.5px; color: #94a3b8;
+    padding: 2px 7px; border-radius: 999px;
+    background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.18);
+    white-space: nowrap;
+  }
+  .shortcut-status-pill.active {
+    color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.14);
+  }
+  @media (pointer: coarse) {
+    #shortcutPad button { min-height: 34px; padding: 5px 11px; font-size: 12px; }
+  }
 
   /* Frosted lifecycle / offline overlay */
   #lifecycleBackdrop {
@@ -1168,6 +1234,7 @@
   <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
   <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
   <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
+  <button id="kbdLockBadge" type="button" data-remote-key="1" hidden title="全屏按键直通或粘滞修饰键状态"></button>
   <button id="sessionUnlockBtn" type="button" class="session-expired-btn" title="访问会话已过期，点击前往解锁页重新解锁" hidden>重新解锁</button>
   <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
   <div id="hudExtras">
@@ -1182,7 +1249,7 @@
     <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
     <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
     <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
-    <button id="kbBtn" type="button" class="secondary" title="Show or hide mobile shortcut keys bar">Keys</button>
+    <button id="kbBtn" type="button" class="secondary" title="快捷键与防冲突组合键面板（支持粘滞 Ctrl/Alt/Shift/Super 与一键发送 Ctrl+W / Alt+Tab 等）">Keys</button>
     <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
   </div>
 </div>
@@ -1421,6 +1488,26 @@
       </div>
       <div class="drawer-card">
         <div class="drawer-card-title">
+          <span>防误关与远程快捷键</span>
+          <button id="drawerOpenKeysBtn" type="button" class="drawer-btn mini">打开 Keys 面板</button>
+        </div>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>防误关 / 防误刷确认</strong><br>
+            <span id="drawerUnloadGuardStatus" class="drawer-hint">接管云桌面或 AI/语音活跃时，误按 Cmd/Ctrl+W 或刷新将弹窗确认。</span>
+          </span>
+          <input id="drawerUnloadGuardToggle" type="checkbox" checked>
+        </label>
+        <label class="drawer-toggle-row">
+          <span>
+            <strong>全屏按键直通（Keyboard Lock）</strong><br>
+            <span id="drawerKeyboardLockStatus" class="drawer-hint">Chrome/Edge 全屏接管时将 Ctrl/Cmd+W/T/N/R/Tab 与 Esc 直达云端（长按 Esc 退全屏）。</span>
+          </span>
+          <input id="drawerKeyboardLockToggle" type="checkbox" checked>
+        </label>
+      </div>
+      <div class="drawer-card">
+        <div class="drawer-card-title">
           <span>容器环境与运行状态</span>
           <button id="drawerStateRefreshBtn" type="button" class="drawer-btn">刷新状态</button>
         </div>
@@ -1444,18 +1531,32 @@
     <button id="imeSendBtn" type="button">发送</button>
     <button id="imeCloseBtn" type="button" aria-label="Close">✕</button>
   </div>
+  <div id="shortcutPad" role="toolbar" aria-label="Remote shortcut combinations and sticky modifiers">
+    <div class="shortcut-row" id="stickyModRow">
+      <span class="shortcut-row-label">粘滞键</span>
+      <button type="button" class="sticky-mod" data-sticky="ctrl" data-remote-key="1" title="点亮后敲键盘任意键（如 W）即发送 Ctrl+W 到云端，绝不误关本机标签页">Ctrl</button>
+      <button type="button" class="sticky-mod" data-sticky="alt" data-remote-key="1" title="点亮后敲键盘任意键（如 Tab / F4）即发送 Alt+… 到云端">Alt</button>
+      <button type="button" class="sticky-mod" data-sticky="shift" data-remote-key="1" title="点亮后可与 Ctrl/Alt 叠发 Shift 组合键">Shift</button>
+      <button type="button" class="sticky-mod" data-sticky="super" data-remote-key="1" title="点亮后发送 Super/Win 组合键到云端">Super</button>
+      <button type="button" id="stickyClearBtn" data-remote-key="1" hidden title="清除已按住的粘滞修饰键">清除</button>
+      <span id="shortcutGuardPill" class="shortcut-status-pill" title="当前防误关与按键直通状态">防误关已开</span>
+    </div>
+    <div class="shortcut-row" id="shortcutComboRow">
+      <span class="shortcut-row-label">组合键</span>
+    </div>
+  </div>
   <div id="mobileBar" role="toolbar" aria-label="Mobile quick actions">
-    <button type="button" data-key="Escape">Esc</button>
-    <button type="button" data-key="Return">Enter</button>
-    <button type="button" data-key="BackSpace">⌫</button>
-    <button type="button" data-key="Tab">Tab</button>
+    <button type="button" data-key="Escape" data-remote-key="1">Esc</button>
+    <button type="button" data-key="Return" data-remote-key="1">Enter</button>
+    <button type="button" data-key="BackSpace" data-remote-key="1">⌫</button>
+    <button type="button" data-key="Tab" data-remote-key="1">Tab</button>
     <button type="button" id="barImeBtn" class="accent">粘贴/输中文</button>
     <button type="button" id="barVoiceBtn" style="display:none">🎙️ 语音</button>
     <button type="button" id="barZoomBtn">2x</button>
     <button type="button" id="barLandscapeBtn">↻ 横屏</button>
     <button type="button" id="barFullscreenBtn">⛶ 全屏</button>
-    <button type="button" data-key="Page_Up">PgUp</button>
-    <button type="button" data-key="Page_Down">PgDn</button>
+    <button type="button" data-key="Page_Up" data-remote-key="1">PgUp</button>
+    <button type="button" data-key="Page_Down" data-remote-key="1">PgDn</button>
     <button type="button" id="barCloseBtn" aria-label="Hide bar">✕</button>
   </div>
 </div>
@@ -1500,11 +1601,14 @@ import { createToolDrawerController } from "./viewer-drawer.mjs";
 import {
   DEFAULT_DESK_W,
   DEFAULT_DESK_H,
+  KEYBOARD_LOCK_CODES,
+  REMOTE_SHORTCUT_PRESETS,
   clampFloatingPanelPosition,
   computeFitResolution,
   computeTopCalloutTop,
   computeViewportLayout,
   createDesktopImeBridge,
+  createStickyModifiers,
   createStillLockState,
   mapClientToDesktop,
   mapTouchDragToDesktopScroll,
@@ -1512,6 +1616,9 @@ import {
   projectFloatingPanelAnchor,
   resolveDesktopPaste,
   resolveDesktopShortcut,
+  resolveStickyKeyChord,
+  shouldGuardPageUnload,
+  shouldHoldKeyboardLock,
 } from "./viewer-math.mjs";
 import { createOverlayRenderer, loadInitialOverlayVisibility } from "./viewer-overlay.mjs";
 
@@ -1573,6 +1680,7 @@ const statusText = document.getElementById("statusText");
 const metricsEl = document.getElementById("metrics");
 const resBadgeEl = document.getElementById("resBadge");
 const toggleBtn = document.getElementById("toggleBtn");
+const kbdLockBadge = document.getElementById("kbdLockBadge");
 const sessionUnlockBtn = document.getElementById("sessionUnlockBtn");
 const hudMenuBtn = document.getElementById("hudMenuBtn");
 const landscapeBtn = document.getElementById("landscapeBtn");
@@ -1592,6 +1700,11 @@ const handoffBar = document.getElementById("handoffBar");
 const handoffText = document.getElementById("handoffText");
 const handoffReturnBtn = document.getElementById("handoffReturnBtn");
 const mobileDock = document.getElementById("mobileDock");
+const shortcutPad = document.getElementById("shortcutPad");
+const stickyModRow = document.getElementById("stickyModRow");
+const stickyClearBtn = document.getElementById("stickyClearBtn");
+const shortcutGuardPill = document.getElementById("shortcutGuardPill");
+const shortcutComboRow = document.getElementById("shortcutComboRow");
 const mobileBar = document.getElementById("mobileBar");
 const imeComposer = document.getElementById("imeComposer");
 const imeField = document.getElementById("imeField");
@@ -2152,6 +2265,7 @@ function setMobileBarOpen(open) {
   mobileDock.style.display = mobileBarOpen ? "flex" : "none";
   if (!mobileBarOpen) {
     imeComposer.style.display = "none";
+    if (typeof clearStickyModifiers === "function") clearStickyModifiers();
   }
   positionHandoffBar();
   positionToast();
@@ -2197,7 +2311,10 @@ function positionHandoffBar() {
   const safe = readSafeAreaInsets();
   const { vw, vh } = getViewportSize();
   const rect = currentLayout.rect;
-  const dockReserve = mobileBarOpen ? (imeComposer.style.display === "flex" ? 112 : 60) : 0;
+  const dockMeasuredH = mobileBarOpen ? mobileDock.getBoundingClientRect().height : 0;
+  const dockReserve = mobileBarOpen
+    ? Math.max(dockMeasuredH > 0 ? Math.ceil(dockMeasuredH) + 8 : 0, imeComposer.style.display === "flex" ? 184 : 132)
+    : 0;
   if (rect.width > 40 && rect.height > 40) {
     const centerX = Math.max(safe.left + 24, Math.min(vw - safe.right - 24, rect.left + rect.width / 2));
     const canvasBottomOffset = Math.max(0, vh - rect.bottom);
@@ -2409,6 +2526,9 @@ function updateHud() {
   if (sessionUnlockBtn) {
     sessionUnlockBtn.hidden = !sessionExpired;
   }
+
+  if (typeof syncKeyboardLock === "function") syncKeyboardLock();
+  if (typeof updateShortcutGuardUi === "function") updateShortcutGuardUi();
 
   if (lifecyclePhase === "shutting_down") {
     dot.className = "offline";
@@ -3599,7 +3719,7 @@ let pasteFallback = null;
 
 function isLocalInput(node) {
   if (!node || node === mobileInput || node === window) return false;
-  return node.isContentEditable || node.matches?.("input, textarea, select, [role='textbox'], button:not(#toggleBtn, #kbBtn), a[href]") ||
+  return node.isContentEditable || node.matches?.("input, textarea, select, [role='textbox'], button:not(#toggleBtn, #kbBtn, [data-remote-key]), a[href]") ||
     toolDrawerCtrl?.containsTarget(node);
 }
 
@@ -3626,7 +3746,9 @@ function releaseDesktopInput() {
 }
 
 window.addEventListener("pointerdown", (evt) => {
-  if (evt.target !== touch && evt.target !== mobileInput) releaseDesktopInput();
+  if (evt.target !== touch && evt.target !== mobileInput && !evt.target?.closest?.("[data-remote-key]")) {
+    releaseDesktopInput();
+  }
 }, true);
 
 function desktopKeyboardActive() {
@@ -3687,9 +3809,21 @@ window.addEventListener("keydown", (evt) => {
     return;
   }
 
-  if (desktopKeyboardActive() && (evt.ctrlKey || evt.metaKey || evt.shiftKey)) {
+  if (desktopKeyboardActive() && typeof consumeStickyDesktopKey === "function") {
+    const stickyResult = consumeStickyDesktopKey(evt);
+    if (stickyResult?.ignore) return;
+    if (stickyResult?.action === "hotkey") {
+      evt.preventDefault();
+      submitDesktopInput({ action: "hotkey", keys: stickyResult.keys });
+      if (stickyResult.copySyncHint) toolDrawerCtrl?.showCopySyncHint();
+      return;
+    }
+  }
+
+  if (desktopKeyboardActive() && (evt.ctrlKey || evt.metaKey || evt.shiftKey || evt.altKey)) {
     const shortcut = resolveDesktopShortcut(evt, {
       hasLocalSelection: Boolean(window.getSelection?.()?.toString()),
+      passthroughLocked: typeof isKeyboardLockActive === "function" && isKeyboardLockActive(),
     });
     if (shortcut?.action === "paste") {
       // Let the browser generate a trusted paste event first. Some embedded
@@ -3735,11 +3869,15 @@ mobileInput.addEventListener("input", (evt) => {
   mobileInput.value = "";
   if (text && canForwardDesktopInput()) submitDesktopInput({ action: "type", text });
 });
+mobileInput.addEventListener("focus", () => {
+  if (typeof onDesktopFocusChange === "function") onDesktopFocusChange(true);
+});
 mobileInput.addEventListener("blur", () => {
   clearTimeout(pasteFallback);
   desktopIme.reset();
   inputTransport.setComposing(false);
   mobileInput.value = "";
+  if (typeof onDesktopFocusChange === "function") onDesktopFocusChange(false);
 });
 
 // Inline Chinese IME / Paste composer handlers
@@ -3776,13 +3914,280 @@ imeCloseBtn.addEventListener("click", () => {
   positionHandoffBar();
 });
 
-// Mobile quick shortcut bar buttons
+// JumpServer-style Anti-Accidental-Close Guard, Fullscreen Keyboard Lock & Sticky/Combo Shortcut Pad
+const UNLOAD_GUARD_STORAGE_KEY = "clouddive_viewer_unload_guard";
+const KBD_LOCK_STORAGE_KEY = "clouddive_viewer_kbd_lock";
+const stickyModifiers = createStickyModifiers();
+const hasKeyboardLockApi = Boolean(
+  typeof navigator !== "undefined" &&
+  navigator.keyboard &&
+  typeof navigator.keyboard.lock === "function" &&
+  typeof navigator.keyboard.unlock === "function",
+);
+
+function loadBoolPref(key, fallback) {
+  try {
+    const raw = window.localStorage?.getItem(key);
+    if (raw === "0" || raw === "false") return false;
+    if (raw === "1" || raw === "true") return true;
+  } catch {}
+  return fallback;
+}
+
+let unloadGuardEnabled = loadBoolPref(UNLOAD_GUARD_STORAGE_KEY, true);
+let keyboardLockEnabled = loadBoolPref(KBD_LOCK_STORAGE_KEY, true);
+let keyboardLockActive = false;
+let keyboardLockSeq = 0;
+let keyboardLockToastShown = false;
+
+function isKeyboardLockActive() {
+  return keyboardLockActive;
+}
+
+function clearStickyModifiers() {
+  if (stickyModifiers.clear()) {
+    updateShortcutGuardUi();
+  }
+}
+
+function consumeStickyDesktopKey(evt) {
+  if (!stickyModifiers.isAnyActive()) return null;
+  const res = resolveStickyKeyChord(evt, stickyModifiers.getState());
+  if (!res) return null;
+  if (res.ignore) return res;
+  stickyModifiers.clear();
+  updateShortcutGuardUi();
+  showToast(`已发送 ${res.keys} 到云端`, 1400);
+  return res;
+}
+
+function updateShortcutGuardUi() {
+  const stickyActive = stickyModifiers.isAnyActive();
+  const stickyLabel = stickyModifiers.formatLabel();
+
+  if (stickyModRow) {
+    const st = stickyModifiers.getState();
+    for (const btn of stickyModRow.querySelectorAll("button.sticky-mod[data-sticky]")) {
+      const mod = btn.dataset.sticky || "";
+      const armed = Boolean(st[mod]);
+      btn.classList.toggle("armed", armed);
+      btn.setAttribute("aria-pressed", armed ? "true" : "false");
+    }
+  }
+  if (stickyClearBtn) {
+    stickyClearBtn.hidden = !stickyActive;
+  }
+  if (shortcutGuardPill) {
+    if (keyboardLockActive) {
+      shortcutGuardPill.textContent = "⌨ 全屏直通中 · 长按 Esc 退出";
+      shortcutGuardPill.className = "shortcut-status-pill active";
+    } else if (stickyActive) {
+      shortcutGuardPill.textContent = `已按住 ${stickyLabel} · 请敲目标键`;
+      shortcutGuardPill.className = "shortcut-status-pill active";
+    } else if (unloadGuardEnabled) {
+      shortcutGuardPill.textContent = hasKeyboardLockApi ? "防误关已开 · 全屏自动直通" : "防误关已开 · 点组合键发远端";
+      shortcutGuardPill.className = "shortcut-status-pill";
+    } else {
+      shortcutGuardPill.textContent = "防误关已关";
+      shortcutGuardPill.className = "shortcut-status-pill";
+    }
+  }
+  if (kbdLockBadge) {
+    if (stickyActive && lifecyclePhase === "running") {
+      kbdLockBadge.hidden = false;
+      kbdLockBadge.className = "sticky";
+      kbdLockBadge.textContent = `⌨ ${stickyLabel}+…`;
+      kbdLockBadge.title = `已按住粘滞键 ${stickyLabel}，敲键盘任意键将发往云端；点击清除`;
+    } else if (keyboardLockActive && lifecyclePhase === "running") {
+      kbdLockBadge.hidden = false;
+      kbdLockBadge.className = "";
+      kbdLockBadge.textContent = "⌨ 直通";
+      kbdLockBadge.title = "全屏按键直通已开启：Ctrl/Cmd+W/T/N/R/Tab 与 Esc 直达云端；长按 Esc 退出全屏，点击可打开快捷键面板";
+    } else {
+      kbdLockBadge.hidden = true;
+    }
+  }
+  if (kbBtn) {
+    kbBtn.className = mobileBarOpen || stickyActive ? "feature-on" : "secondary";
+  }
+  toolDrawerCtrl?.syncSettingsUi?.();
+}
+
+function syncKeyboardLock() {
+  const want = shouldHoldKeyboardLock({
+    enabled: keyboardLockEnabled,
+    isFullscreen: isFullscreenActive(),
+    lifecyclePhase,
+    desktopKeyboardFocused: document.activeElement === mobileInput || document.hasFocus?.(),
+    userControl: control,
+    drawerOpen: Boolean(toolDrawerCtrl?.isOpen?.()),
+    drawerDocked: Boolean(toolDrawerCtrl?.isDocked?.()),
+    localUiFocused: Boolean(localUiHasFocus()),
+    hasKeyboardLockApi,
+  });
+  if (want === keyboardLockActive) return;
+  const seq = ++keyboardLockSeq;
+  if (want) {
+    Promise.resolve(navigator.keyboard.lock(KEYBOARD_LOCK_CODES))
+      .then(() => {
+        if (seq !== keyboardLockSeq) {
+          try { navigator.keyboard.unlock(); } catch {}
+          return;
+        }
+        keyboardLockActive = true;
+        updateShortcutGuardUi();
+        if (!keyboardLockToastShown) {
+          keyboardLockToastShown = true;
+          showToast("全屏按键直通已开启：Ctrl/Cmd+W/T/R/Tab 直达云端（长按 Esc 退全屏）", 2800);
+        }
+      })
+      .catch(() => {
+        if (seq === keyboardLockSeq) {
+          keyboardLockActive = false;
+          updateShortcutGuardUi();
+        }
+      });
+  } else {
+    keyboardLockActive = false;
+    try { navigator.keyboard.unlock(); } catch {}
+    updateShortcutGuardUi();
+  }
+}
+
+function onDesktopFocusChange(focused) {
+  if (!focused && stickyModifiers.isAnyActive() && localUiHasFocus()) {
+    stickyModifiers.clear();
+  }
+  syncKeyboardLock();
+  updateShortcutGuardUi();
+}
+
+window.addEventListener("beforeunload", (evt) => {
+  if (
+    shouldGuardPageUnload({
+      enabled: unloadGuardEnabled,
+      lifecyclePhase,
+      userControl: control,
+      chatBusy: Boolean(chatCtrl?.isBusy?.()),
+      voiceActive,
+      keyboardLocked: keyboardLockActive,
+    })
+  ) {
+    evt.preventDefault();
+    evt.returnValue = "";
+  }
+});
+
+window.addEventListener("blur", () => {
+  clearStickyModifiers();
+  syncKeyboardLock();
+});
+window.addEventListener("focus", () => {
+  syncKeyboardLock();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearStickyModifiers();
+  }
+  syncKeyboardLock();
+});
+
+function isTouchDeviceLike() {
+  return window.matchMedia?.("(pointer: coarse)")?.matches || false;
+}
+
+function sendRemoteShortcutAction(payload, displayLabel) {
+  if (lifecyclePhase !== "running") return;
+  if (!control && !directTakeover) {
+    void setBrowserControl(true);
+  }
+  submitDesktopInput(payload);
+  if (displayLabel) {
+    showToast(`已发送 ${displayLabel} 到云端`, 1400);
+  }
+  if (!isTouchDeviceLike()) {
+    focusDesktopInput();
+  }
+}
+
+// Build JumpServer-style shortcut combo buttons strictly via DOM API (zero markup injection)
+if (shortcutComboRow) {
+  for (const preset of REMOTE_SHORTCUT_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.dataset.remoteKey = "1";
+    btn.dataset.presetId = preset.id;
+    if (preset.keys) btn.dataset.hotkey = preset.keys;
+    if (preset.key) btn.dataset.key = preset.key;
+    btn.title = `${preset.hint}（${preset.label}）`;
+    btn.textContent = preset.label;
+    if (preset.id === "cad" || preset.id === "close_win") {
+      btn.className = "danger-combo";
+    }
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      stickyModifiers.clear();
+      updateShortcutGuardUi();
+      const actionPayload = preset.keys
+        ? { action: "hotkey", keys: preset.keys }
+        : { action: "key", key: preset.key };
+      sendRemoteShortcutAction(actionPayload, preset.label);
+    });
+    shortcutComboRow.appendChild(btn);
+  }
+}
+
+stickyModRow?.addEventListener("click", (e) => {
+  const modBtn = e.target.closest?.("button.sticky-mod[data-sticky]");
+  if (!modBtn) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const mod = modBtn.dataset.sticky;
+  if (!mod) return;
+  stickyModifiers.toggle(mod);
+  updateShortcutGuardUi();
+  if (stickyModifiers.isAnyActive()) {
+    if (!control && !directTakeover) void setBrowserControl(true);
+    if (!isTouchDeviceLike()) focusDesktopInput();
+    showToast(`已按住 ${stickyModifiers.formatLabel()}：请直接敲目标按键发送到云端`, 2000);
+  }
+});
+
+stickyClearBtn?.addEventListener("click", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  clearStickyModifiers();
+});
+
+kbdLockBadge?.addEventListener("click", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (stickyModifiers.isAnyActive()) {
+    clearStickyModifiers();
+    showToast("已清除粘滞修饰键", 1200);
+  } else {
+    setMobileBarOpen(!mobileBarOpen);
+  }
+});
+
+// Mobile & Desktop quick shortcut bar buttons
 mobileBar.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
   const k = btn.dataset.key;
   if (k) {
-    submitDesktopInput({ action: "key", key: k });
+    e.stopPropagation();
+    if (stickyModifiers.isAnyActive()) {
+      const mods = stickyModifiers.activeList();
+      const chord = `${mods.join("+")}+${k}`;
+      const label = `${stickyModifiers.formatLabel()}+${btn.textContent || k}`;
+      stickyModifiers.clear();
+      updateShortcutGuardUi();
+      sendRemoteShortcutAction({ action: "hotkey", keys: chord }, label);
+    } else {
+      sendRemoteShortcutAction({ action: "key", key: k }, null);
+    }
   }
 });
 barImeBtn.addEventListener("click", () => {
@@ -4506,6 +4911,36 @@ toolDrawerCtrl = createToolDrawerController({
   onAudioAvailability: (avail) => desktopAudio.setAvailable(avail),
   isOverlayVisible: () => overlayRenderer.isVisible(),
   setOverlayVisible: (visible, opts) => setViewerOverlayVisible(visible, opts),
+  getShortcutSettings: () => ({
+    unloadGuard: unloadGuardEnabled,
+    keyboardLockEnabled,
+    keyboardLockSupported: hasKeyboardLockApi,
+    keyboardLockActive,
+  }),
+  setUnloadGuardEnabled: (want) => {
+    unloadGuardEnabled = Boolean(want);
+    try { window.localStorage?.setItem(UNLOAD_GUARD_STORAGE_KEY, unloadGuardEnabled ? "1" : "0"); } catch {}
+    updateShortcutGuardUi();
+    showToast(unloadGuardEnabled ? "已开启防误关 / 防误刷确认" : "已关闭防误关确认", 1800);
+  },
+  setKeyboardLockEnabled: (want) => {
+    keyboardLockEnabled = Boolean(want);
+    try { window.localStorage?.setItem(KBD_LOCK_STORAGE_KEY, keyboardLockEnabled ? "1" : "0"); } catch {}
+    syncKeyboardLock();
+    updateShortcutGuardUi();
+    showToast(
+      keyboardLockEnabled ? "已开启全屏按键直通（全屏接管时自动生效）" : "已关闭全屏按键直通",
+      1800,
+    );
+  },
+  onOpenShortcutPad: () => {
+    if (lifecyclePhase !== "running") return;
+    setMobileBarOpen(true);
+    if (toolDrawerCtrl?.isOpen?.() && !toolDrawerCtrl.isDocked?.()) {
+      toolDrawerCtrl.setOpen(false);
+    }
+    if (!isTouchDeviceLike()) focusDesktopInput();
+  },
   ensureUserControl: async () => {
     if (!control) await setBrowserControl(true);
   },

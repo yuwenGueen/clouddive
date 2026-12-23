@@ -144,6 +144,10 @@ export function createToolDrawerController({
   onAudioAvailability,
   isOverlayVisible,
   setOverlayVisible,
+  getShortcutSettings,
+  setUnloadGuardEnabled,
+  setKeyboardLockEnabled,
+  onOpenShortcutPad,
   ensureUserControl,
   isCompactViewport,
   getViewportWidth,
@@ -223,6 +227,11 @@ export function createToolDrawerController({
   const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
   const drawerAutoReturnToggle = document.getElementById("drawerAutoReturnToggle");
   const drawerAutoReturnStatus = document.getElementById("drawerAutoReturnStatus");
+  const drawerUnloadGuardToggle = document.getElementById("drawerUnloadGuardToggle");
+  const drawerUnloadGuardStatus = document.getElementById("drawerUnloadGuardStatus");
+  const drawerKeyboardLockToggle = document.getElementById("drawerKeyboardLockToggle");
+  const drawerKeyboardLockStatus = document.getElementById("drawerKeyboardLockStatus");
+  const drawerOpenKeysBtn = document.getElementById("drawerOpenKeysBtn");
   const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
   const drawerStateGrid = document.getElementById("drawerStateGrid");
 
@@ -361,6 +370,39 @@ export function createToolDrawerController({
         drawerAutoReturnStatus.textContent = `当前开启（${secs}s 无键鼠操作自动交还给 AI，外部 handoff 等待期间不生效）。`;
       } else {
         drawerAutoReturnStatus.textContent = "已关闭（仅发送新指令时自动接管，或手动点击 Return to Agent 交还）。";
+      }
+    }
+    const sc = getShortcutSettings?.() || {
+      unloadGuard: true,
+      keyboardLockEnabled: true,
+      keyboardLockSupported: false,
+      keyboardLockActive: false,
+    };
+    if (drawerUnloadGuardToggle) {
+      drawerUnloadGuardToggle.checked = Boolean(sc.unloadGuard);
+    }
+    if (drawerUnloadGuardStatus) {
+      drawerUnloadGuardStatus.textContent = sc.unloadGuard
+        ? "已开启：接管云桌面或 AI/语音活跃时，误按 Cmd/Ctrl+W、Cmd/Ctrl+R 或关闭标签将弹确认框。"
+        : "已关闭：关闭或刷新本页不再弹出二次确认。";
+    }
+    if (drawerKeyboardLockToggle) {
+      drawerKeyboardLockToggle.checked = Boolean(sc.keyboardLockEnabled);
+      drawerKeyboardLockToggle.disabled = !sc.keyboardLockSupported;
+    }
+    if (drawerKeyboardLockStatus) {
+      if (!sc.keyboardLockSupported) {
+        drawerKeyboardLockStatus.textContent =
+          "当前浏览器不支持全屏 Keyboard Lock（仅 Chrome/Edge 支持）；请使用顶部「Keys」组合键与粘滞修饰键面板安全发送 Ctrl+W / Alt+Tab。";
+      } else if (sc.keyboardLockActive) {
+        drawerKeyboardLockStatus.textContent =
+          "当前已激活直通：Ctrl/Cmd+W/T/N/R/Tab 与 Esc 正直达云端桌面（长按 Esc 可退出全屏）。";
+      } else if (sc.keyboardLockEnabled) {
+        drawerKeyboardLockStatus.textContent =
+          "已就绪：进入全屏并接管云桌面时自动启用直通，退出全屏或切去聊天框自动释放。";
+      } else {
+        drawerKeyboardLockStatus.textContent =
+          "已关闭：全屏时保持浏览器默认快捷键，仍可通过「Keys」面板发送组合键。";
       }
     }
     syncResolutionUi();
@@ -1566,6 +1608,17 @@ export function createToolDrawerController({
       drawerAutoReturnToggle.disabled = false;
       syncSettingsUi();
     }
+  });
+  drawerUnloadGuardToggle?.addEventListener("change", () => {
+    setUnloadGuardEnabled?.(drawerUnloadGuardToggle.checked);
+    syncSettingsUi();
+  });
+  drawerKeyboardLockToggle?.addEventListener("change", () => {
+    setKeyboardLockEnabled?.(drawerKeyboardLockToggle.checked);
+    syncSettingsUi();
+  });
+  drawerOpenKeysBtn?.addEventListener("click", () => {
+    onOpenShortcutPad?.();
   });
   drawerStateRefreshBtn?.addEventListener("click", () => void refreshState({ force: true }));
 
