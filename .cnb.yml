@@ -86,6 +86,7 @@ main:
               test -f /opt/clouddive/runtime/viewer-tools.mjs
               test -f /opt/clouddive/runtime/chat-secrets.mjs
               test -f /opt/clouddive/runtime/chat-agent.mjs
+              test -f /opt/clouddive/runtime/feedback.mjs
               test -f /opt/clouddive/runtime/web-search.mjs
               test -x /opt/clouddive/runtime/automation/daemon.py
               test -f /opt/clouddive/runtime/viewer/index.html
@@ -95,7 +96,7 @@ main:
               test -f /opt/clouddive/runtime/viewer/viewer-chat.mjs
               test -f /opt/clouddive/runtime/viewer/viewer-audio.mjs
               test -f /opt/clouddive/runtime/viewer/live-audio.mjs
-              for m in /opt/clouddive/runtime/viewer-*.mjs /opt/clouddive/runtime/audio-stream.mjs /opt/clouddive/runtime/chat-secrets.mjs /opt/clouddive/runtime/chat-agent.mjs /opt/clouddive/runtime/web-search.mjs; do node --check "$m"; done
+              for m in /opt/clouddive/runtime/viewer-*.mjs /opt/clouddive/runtime/audio-stream.mjs /opt/clouddive/runtime/chat-secrets.mjs /opt/clouddive/runtime/chat-agent.mjs /opt/clouddive/runtime/feedback.mjs /opt/clouddive/runtime/web-search.mjs; do node --check "$m"; done
               test -f /opt/clouddive/runtime/viewer/core/rfb.js
               test -f /opt/clouddive/desktop-defaults/tint2/tint2rc
               test -f /opt/clouddive/desktop-defaults/openbox/rc.xml

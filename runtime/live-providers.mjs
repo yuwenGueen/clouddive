@@ -229,6 +229,24 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
   },
 ];
 
+export const FEEDBACK_FUNCTION_DECLARATION = {
+  name: "feedback",
+  description:
+    "Create a CloudDive project feedback Issue on the matching repository (CNB when running on CNB, GitHub when running on GitHub), or inspect the target repository. ONLY call action='create' when the user explicitly asks to submit feedback, report a bug, or file a feature request Issue.",
+  behavior: "NON_BLOCKING",
+  parameters: {
+    type: "OBJECT",
+    properties: {
+      action: { type: "STRING", description: "One of: info, create" },
+      type: { type: "STRING", description: "Feedback category: feature, bug, ux, or question" },
+      title: { type: "STRING", description: "Concise issue title summarizing the user requirement" },
+      body: { type: "STRING", description: "Structured Markdown issue body (never include secrets or private repo names)" },
+      include_env: { type: "BOOLEAN", description: "Include sanitized runtime environment metadata (default true)" },
+    },
+    required: ["action"],
+  },
+};
+
 function lowerSchema(node) {
   if (!node || typeof node !== "object") return node;
   if (Array.isArray(node)) return node.map(lowerSchema);
@@ -665,6 +683,28 @@ export function normalizeCopilotToolCall(name, args = {}) {
     return { name: "control", args: { ...safeArgs, action: act } };
   }
 
+  if (name === "feedback") {
+    if (rawOnly) {
+      throw new Error(
+        'Malformed JSON arguments for feedback tool. Example: {"action":"create","type":"feature","title":"...","body":"..."}.',
+      );
+    }
+    const act = String(safeArgs.action || "info").trim().toLowerCase();
+    if (act !== "info" && act !== "create") {
+      throw new Error('feedback action must be "info" or "create".');
+    }
+    return {
+      name: "feedback",
+      args: {
+        action: act,
+        type: String(safeArgs.type || "feature").trim().toLowerCase(),
+        title: String(safeArgs.title || "").trim(),
+        body: String(safeArgs.body ?? safeArgs.description ?? "").trim(),
+        include_env: safeArgs.include_env !== false,
+      },
+    };
+  }
+
   throw new Error(`Unsupported copilot tool: ${name}`);
 }
 
@@ -706,6 +746,21 @@ export function mapCopilotToolToGatewayRequest(name, args = {}) {
       return { method: "POST", path: "/control", body: { control: act } };
     }
     return { method: "GET", path: "/status" };
+  }
+  if (norm.name === "feedback") {
+    if (norm.args.action === "create") {
+      return {
+        method: "POST",
+        path: "/feedback",
+        body: {
+          type: norm.args.type,
+          title: norm.args.title,
+          body: norm.args.body,
+          includeEnv: norm.args.include_env !== false,
+        },
+      };
+    }
+    return { method: "GET", path: "/feedback/meta" };
   }
   throw new Error(`Unsupported copilot tool: ${name}`);
 }

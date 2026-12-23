@@ -5,6 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   COPILOT_FUNCTION_DECLARATIONS,
+  FEEDBACK_FUNCTION_DECLARATION,
   browserGuidance,
   buildLocalTaskContext,
   normalizeCopilotToolCall,
@@ -163,7 +164,8 @@ export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
     "若回执出现 `dialog: { pending: true }`（JS 原生 `alert/confirm/prompt`），用 `browser(action='dialog', accept=true|false, prompt_text=...)` 可控处理；" +
     "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。\n" +
     "9. 截图工具只返回文件路径，你看不到图像像素。严禁根据 desktop(action='screenshot') 或 browser(action='screenshot') 猜测画面。只有本轮消息实际附带的图片才可用于视觉判断。\n" +
-    "10. 用户要求打开或查看网站时，必须以本轮实时 browser(action='open') 或 browser(action='url'|'tabs'|'snapshot'|'read') 的结果为准，严禁仅凭上一轮对话历史宣称已经打开。未经确认坐标，禁止用 desktop click 猜地址栏位置。"
+    "10. 用户要求打开或查看网站时，必须以本轮实时 browser(action='open') 或 browser(action='url'|'tabs'|'snapshot'|'read') 的结果为准，严禁仅凭上一轮对话历史宣称已经打开。未经确认坐标，禁止用 desktop click 猜地址栏位置。\n" +
+    "11. 产品反馈与建 Issue：仅当用户明确要求提交 CloudDive 反馈、报 Bug 或创建 Issue 时，才调用 `feedback(action='create', type='feature|bug|ux|question', title=..., body=...)`；调用前自动根据需求整理清晰标题与结构化 Markdown 正文，系统会按当前后端自动路由到 CNB 或 GitHub 仓库创建 Issue（或返回预填链接）。严禁在反馈正文中包含任何密钥、Token 或私有运行仓名。"
   );
 }
 
@@ -344,6 +346,12 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
   if (name === "control") {
     return clean(args.action || "status", 40);
   }
+  if (name === "feedback") {
+    if (args.action === "create") {
+      return clean(args.title || args.body || args.type || "create", 90);
+    }
+    return clean(args.action || "info", 40);
+  }
   return "";
 }
 
@@ -433,6 +441,18 @@ function summarizeOutcome(name, action, out, secrets) {
   if (name === "control") {
     const owner = out.control?.control || out.control || "";
     return owner ? `控制权: ${owner}` : "状态已查询";
+  }
+  if (name === "feedback") {
+    if (out.created && out.url) {
+      return `已创建 ${out.platformLabel || out.platform || ""} Issue${out.number ? ` #${out.number}` : ""} (${out.repo || ""})`;
+    }
+    if (out.fallback && out.fallbackUrl) {
+      return `已生成 ${out.platformLabel || out.platform || ""} 预填 Issue 链接 (${out.repo || ""})`;
+    }
+    if (out.repo) {
+      return `反馈目标: ${out.platformLabel || out.platform || ""} · ${out.repo}`;
+    }
+    return `${action} 完成`;
   }
   return `${action} 完成`;
 }
@@ -774,7 +794,7 @@ export function createChatAgent({
     }
   });
 
-  const toolsPayload = toNestedFunctionTools(COPILOT_FUNCTION_DECLARATIONS);
+  const toolsPayload = toNestedFunctionTools([...COPILOT_FUNCTION_DECLARATIONS, FEEDBACK_FUNCTION_DECLARATION]);
 
   function pushPublicMessage(item) {
     publicHistory.push(item);

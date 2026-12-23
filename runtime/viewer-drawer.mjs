@@ -248,6 +248,26 @@ export function createToolDrawerController({
   const drawerClipAutoPushStatus = document.getElementById("drawerClipAutoPushStatus");
   const drawerStateRefreshBtn = document.getElementById("drawerStateRefreshBtn");
   const drawerStateGrid = document.getElementById("drawerStateGrid");
+  const drawerFeedbackBtn = document.getElementById("drawerFeedbackBtn");
+  const drawerFeedbackSummary = document.getElementById("drawerFeedbackSummary");
+
+  // Feedback modal elements
+  const feedbackBackdrop = document.getElementById("feedbackBackdrop");
+  const feedbackTargetPill = document.getElementById("feedbackTargetPill");
+  const feedbackPlatformSelect = document.getElementById("feedbackPlatformSelect");
+  const feedbackCloseBtn = document.getElementById("feedbackCloseBtn");
+  const feedbackTypeGroup = document.getElementById("feedbackTypeGroup");
+  const feedbackBodyInput = document.getElementById("feedbackBodyInput");
+  const feedbackTitleInput = document.getElementById("feedbackTitleInput");
+  const feedbackIncludeEnv = document.getElementById("feedbackIncludeEnv");
+  const feedbackAiDraftBtn = document.getElementById("feedbackAiDraftBtn");
+  const feedbackResultBox = document.getElementById("feedbackResultBox");
+  const feedbackResultMsg = document.getElementById("feedbackResultMsg");
+  const feedbackResultActions = document.getElementById("feedbackResultActions");
+  const feedbackResultHint = document.getElementById("feedbackResultHint");
+  const feedbackStatus = document.getElementById("feedbackStatus");
+  const feedbackCancelBtn = document.getElementById("feedbackCancelBtn");
+  const feedbackSubmitBtn = document.getElementById("feedbackSubmitBtn");
 
   let toolDrawerOpen = false;
   let activeDrawerTab = "chat";
@@ -273,6 +293,10 @@ export function createToolDrawerController({
 
   // Dialog & preview state
   let activeDialogResolve = null;
+  let feedbackOpen = false;
+  let feedbackMeta = null;
+  let feedbackType = "feature";
+  let feedbackBusy = false;
   let previewOpen = false;
   let previewObjectUrl = null;
   let previewCurrentText = "";
@@ -778,6 +802,294 @@ export function createToolDrawerController({
       showToast("浏览器拒绝自动复制，请在预览区手动选中复制", 2000);
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Feedback Modal (Auto-routed CNB / GitHub Issue Creation + AI Draft)
+  // -------------------------------------------------------------------------
+  function setFeedbackType(nextType) {
+    feedbackType = ["feature", "bug", "ux", "question"].includes(nextType) ? nextType : "feature";
+    if (!feedbackTypeGroup) return;
+    for (const btn of feedbackTypeGroup.querySelectorAll("button[data-fb-type]")) {
+      const active = btn.dataset.fbType === feedbackType;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+  }
+
+  function clearFeedbackResult() {
+    if (!feedbackResultBox) return;
+    feedbackResultBox.hidden = true;
+    feedbackResultBox.className = "";
+    if (feedbackResultMsg) feedbackResultMsg.textContent = "";
+    if (feedbackResultActions) feedbackResultActions.textContent = "";
+    if (feedbackResultHint) {
+      feedbackResultHint.hidden = true;
+      feedbackResultHint.textContent = "";
+    }
+  }
+
+  function syncFeedbackMetaUi() {
+    if (!feedbackMeta) return;
+    const platLabel = feedbackMeta.platformLabel || (feedbackMeta.platform === "github" ? "GitHub" : "CNB");
+    if (feedbackTargetPill) {
+      feedbackTargetPill.textContent = `${platLabel} · ${feedbackMeta.repo}`;
+      feedbackTargetPill.className = `drawer-pill ${feedbackMeta.canAutoCreate ? "ok" : "warn"}`;
+      feedbackTargetPill.title = feedbackMeta.webIssuesUrl || "";
+    }
+    if (feedbackPlatformSelect) {
+      feedbackPlatformSelect.hidden = !feedbackMeta.configurablePlatform;
+      if (feedbackMeta.platform) feedbackPlatformSelect.value = feedbackMeta.platform;
+    }
+    if (feedbackSubmitBtn && !feedbackBusy) {
+      feedbackSubmitBtn.textContent = `创建 ${platLabel} Issue`;
+    }
+    if (feedbackAiDraftBtn) {
+      feedbackAiDraftBtn.disabled = feedbackBusy || !feedbackMeta.aiDraftAvailable;
+      feedbackAiDraftBtn.title = feedbackMeta.aiDraftAvailable
+        ? "使用当前已配置的 AI 对话模型将原始描述整理为规范 Issue 标题与正文"
+        : "请先在「AI 对话」配置模型后再使用 AI 整理";
+    }
+    if (feedbackStatus && !feedbackBusy) {
+      feedbackStatus.textContent = feedbackMeta.canAutoCreate
+        ? `将自动提交到 ${platLabel} 仓库 ${feedbackMeta.repo}`
+        : `将生成 ${platLabel} 仓库 ${feedbackMeta.repo} 的预填 Issue 链接`;
+    }
+    if (drawerFeedbackSummary) {
+      drawerFeedbackSummary.textContent = `当前启动环境：${platLabel} → 自动路由至 ${feedbackMeta.repo}（绝不附带密钥或私有仓名）。`;
+    }
+  }
+
+  async function loadFeedbackMeta(preferredPlatform = "") {
+    try {
+      const qs = preferredPlatform ? `?platform=${encodeURIComponent(preferredPlatform)}` : "";
+      const res = await fetch(withTicket(`./feedback/meta${qs}`), { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        feedbackMeta = data;
+        syncFeedbackMetaUi();
+      }
+    } catch {}
+  }
+
+  function closeFeedbackModal() {
+    feedbackOpen = false;
+    if (feedbackBackdrop) feedbackBackdrop.style.display = "none";
+  }
+
+  async function openFeedbackModal({ initialText = "", initialType = "" } = {}) {
+    if (!feedbackBackdrop) return;
+    closePreviewModal();
+    feedbackOpen = true;
+    clearFeedbackResult();
+    if (initialType) setFeedbackType(initialType);
+    if (initialText && feedbackBodyInput && !feedbackBodyInput.value.trim()) {
+      feedbackBodyInput.value = initialText;
+    }
+    feedbackBackdrop.style.display = "flex";
+    await loadFeedbackMeta(feedbackPlatformSelect && !feedbackPlatformSelect.hidden ? feedbackPlatformSelect.value : "");
+    feedbackBodyInput?.focus({ preventScroll: true });
+  }
+
+  function renderFeedbackResult(data) {
+    if (!feedbackResultBox || !feedbackResultMsg || !feedbackResultActions) return;
+    feedbackResultBox.hidden = false;
+    feedbackResultActions.textContent = "";
+
+    const platLabel = data.platformLabel || (data.platform === "github" ? "GitHub" : "CNB");
+    if (data.created) {
+      feedbackResultBox.className = "ok";
+      feedbackResultMsg.textContent = `✓ 已自动创建 ${platLabel} Issue${data.number ? ` #${data.number}` : ""}：${data.title || ""}`;
+      if (data.url) {
+        const openLink = document.createElement("a");
+        openLink.className = "drawer-btn mini primary";
+        openLink.href = data.url;
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        openLink.textContent = `打开 ${platLabel} Issue ↗`;
+        feedbackResultActions.appendChild(openLink);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "drawer-btn mini";
+        copyBtn.textContent = "复制链接";
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard?.writeText(data.url);
+            showToast("已复制 Issue 链接", 1600);
+          } catch {
+            showToast("请手动右键复制链接", 1800);
+          }
+        });
+        feedbackResultActions.appendChild(copyBtn);
+      }
+      if (feedbackResultHint) {
+        feedbackResultHint.hidden = true;
+        feedbackResultHint.textContent = "";
+      }
+      return;
+    }
+
+    feedbackResultBox.className = "warn";
+    feedbackResultMsg.textContent = data.reason || `已为你生成 ${platLabel} 预填 Issue，点击下方按钮一键提交。`;
+    if (data.fallbackUrl) {
+      const prefillLink = document.createElement("a");
+      prefillLink.className = "drawer-btn mini primary";
+      prefillLink.href = data.fallbackUrl;
+      prefillLink.target = "_blank";
+      prefillLink.rel = "noopener noreferrer";
+      prefillLink.textContent = `在 ${platLabel} 打开预填 Issue ↗`;
+      feedbackResultActions.appendChild(prefillLink);
+    }
+    if (data.body) {
+      const copyMdBtn = document.createElement("button");
+      copyMdBtn.type = "button";
+      copyMdBtn.className = "drawer-btn mini";
+      copyMdBtn.textContent = "复制 Markdown";
+      copyMdBtn.addEventListener("click", async () => {
+        try {
+          const full = data.title ? `# ${data.title}\n\n${data.body}` : data.body;
+          await navigator.clipboard?.writeText(full);
+          showToast("已复制 Issue 内容", 1600);
+        } catch {
+          showToast("复制失败，请手动复制", 1800);
+        }
+      });
+      feedbackResultActions.appendChild(copyMdBtn);
+    }
+    if (feedbackResultHint) {
+      feedbackResultHint.hidden = !data.permissionHint;
+      feedbackResultHint.textContent = data.permissionHint || "";
+    }
+  }
+
+  async function handleFeedbackAiDraft() {
+    if (feedbackBusy) return;
+    const rawText = String(feedbackBodyInput?.value || "").trim() || String(feedbackTitleInput?.value || "").trim();
+    if (!rawText) {
+      showToast("请先输入简要需求或问题描述", 1800);
+      feedbackBodyInput?.focus({ preventScroll: true });
+      return;
+    }
+    feedbackBusy = true;
+    if (feedbackAiDraftBtn) feedbackAiDraftBtn.disabled = true;
+    if (feedbackSubmitBtn) feedbackSubmitBtn.disabled = true;
+    if (feedbackStatus) feedbackStatus.textContent = "AI 正在整理需求为规范 Issue…";
+    clearFeedbackResult();
+    try {
+      const res = await fetch(withTicket("./feedback/draft"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: rawText, type: feedbackType }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        const msg = data.error || `HTTP ${res.status}`;
+        if (feedbackStatus) feedbackStatus.textContent = `AI 整理失败：${msg}`;
+        showToast(`AI 整理失败：${msg}`, 2400);
+        return;
+      }
+      if (data.type) setFeedbackType(data.type);
+      if (feedbackTitleInput && data.title) feedbackTitleInput.value = data.title;
+      if (feedbackBodyInput && data.body) feedbackBodyInput.value = data.body;
+      if (feedbackStatus) feedbackStatus.textContent = `已由 ${data.model || "AI"} 整理完成，确认无误后点击创建 Issue`;
+      showToast("AI 已整理好标题和需求正文", 1800);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (feedbackStatus) feedbackStatus.textContent = `AI 整理异常：${msg}`;
+      showToast(`AI 整理异常：${msg}`, 2200);
+    } finally {
+      feedbackBusy = false;
+      if (feedbackSubmitBtn) feedbackSubmitBtn.disabled = false;
+      syncFeedbackMetaUi();
+    }
+  }
+
+  async function handleFeedbackSubmit() {
+    if (feedbackBusy) return;
+    const title = String(feedbackTitleInput?.value || "").trim();
+    const body = String(feedbackBodyInput?.value || "").trim();
+    if (!title && !body) {
+      showToast("请先填写需求描述或标题", 1800);
+      feedbackBodyInput?.focus({ preventScroll: true });
+      return;
+    }
+    feedbackBusy = true;
+    if (feedbackSubmitBtn) {
+      feedbackSubmitBtn.disabled = true;
+      feedbackSubmitBtn.textContent = "提交中…";
+    }
+    if (feedbackAiDraftBtn) feedbackAiDraftBtn.disabled = true;
+    clearFeedbackResult();
+    const platLabel = feedbackMeta?.platformLabel || "目标仓库";
+    if (feedbackStatus) feedbackStatus.textContent = `正在向 ${platLabel} 创建 Issue…`;
+    try {
+      const ua = typeof navigator !== "undefined" ? String(navigator.userAgent || "").slice(0, 120) : "";
+      const platform =
+        feedbackMeta?.configurablePlatform && feedbackPlatformSelect ? feedbackPlatformSelect.value : "";
+      const res = await fetch(withTicket("./feedback"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          type: feedbackType,
+          title,
+          body,
+          includeEnv: feedbackIncludeEnv ? Boolean(feedbackIncludeEnv.checked) : true,
+          clientInfo: ua,
+          ...(platform ? { platform } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        const msg = data.error || `HTTP ${res.status}`;
+        if (feedbackStatus) feedbackStatus.textContent = `提交失败：${msg}`;
+        showToast(`提交失败：${msg}`, 2600);
+        return;
+      }
+      renderFeedbackResult(data);
+      if (data.created) {
+        if (feedbackTitleInput) feedbackTitleInput.value = "";
+        if (feedbackBodyInput) feedbackBodyInput.value = "";
+        if (feedbackStatus) feedbackStatus.textContent = `Issue 创建成功 (${data.repo})`;
+        showToast(`已创建 ${data.platformLabel || platLabel} Issue${data.number ? ` #${data.number}` : ""}`, 2400);
+      } else {
+        if (feedbackStatus) feedbackStatus.textContent = "已生成预填 Issue 链接，可一键打开提交";
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (feedbackStatus) feedbackStatus.textContent = `网络异常：${msg}`;
+      showToast(`提交失败：${msg}`, 2400);
+    } finally {
+      feedbackBusy = false;
+      if (feedbackSubmitBtn) feedbackSubmitBtn.disabled = false;
+      syncFeedbackMetaUi();
+    }
+  }
+
+  drawerFeedbackBtn?.addEventListener("click", () => void openFeedbackModal());
+  feedbackCloseBtn?.addEventListener("click", closeFeedbackModal);
+  feedbackCancelBtn?.addEventListener("click", closeFeedbackModal);
+  feedbackBackdrop?.addEventListener("click", (e) => {
+    if (e.target === feedbackBackdrop) closeFeedbackModal();
+  });
+  feedbackTypeGroup?.addEventListener("click", (e) => {
+    const btn = e.target?.closest?.("button[data-fb-type]");
+    if (!btn) return;
+    setFeedbackType(btn.dataset.fbType);
+  });
+  feedbackPlatformSelect?.addEventListener("change", () => {
+    void loadFeedbackMeta(feedbackPlatformSelect.value);
+  });
+  feedbackAiDraftBtn?.addEventListener("click", () => void handleFeedbackAiDraft());
+  feedbackSubmitBtn?.addEventListener("click", () => void handleFeedbackSubmit());
+  for (const el of [feedbackBodyInput, feedbackTitleInput]) {
+    el?.addEventListener("keydown", (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+        e.preventDefault();
+        void handleFeedbackSubmit();
+      }
+    });
+  }
 
   // -------------------------------------------------------------------------
   // Files Tab: Listing, Upload, Mkdir, Rename, Delete
@@ -2050,11 +2362,15 @@ export function createToolDrawerController({
     setDockMode,
     syncDockLayout,
     isPreviewOpen: () => previewOpen,
+    isFeedbackOpen: () => feedbackOpen,
+    openFeedbackModal,
+    closeFeedbackModal,
     containsTarget: (node) =>
       Boolean(
         (node && toolDrawer?.contains(node)) ||
         (node && dockResizer?.contains(node)) ||
         (node && previewBackdrop?.contains(node)) ||
+        (node && feedbackBackdrop?.contains(node)) ||
         (node && clipSyncHint?.contains(node)),
       ),
     setOpen,

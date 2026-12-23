@@ -315,6 +315,7 @@ try {
     "live-engine.mjs",
     "chat-secrets.mjs",
     "chat-agent.mjs",
+    "feedback.mjs",
     "web-search.mjs",
     "viewer.html",
     "viewer-math.mjs",

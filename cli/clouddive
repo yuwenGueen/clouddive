@@ -44,6 +44,15 @@ DEFAULT_API_ENDPOINT = "https://api.cnb.cool"
 DEFAULT_GITHUB_API_ENDPOINT = "https://api.github.com"
 DEFAULT_CNB_IMAGE = "docker.cnb.cool/yuwen-gueen/clouddive:latest"
 DEFAULT_GITHUB_IMAGE = "ghcr.io/yuwengueen/clouddive:latest"
+DEFAULT_CNB_FEEDBACK_REPO = "yuwen-gueen/clouddive"
+DEFAULT_GITHUB_FEEDBACK_REPO = "yuwenGueen/clouddive"
+FEEDBACK_TYPE_SPECS = {
+    "feature": ("[Feature]", ["enhancement"], "需求描述"),
+    "bug": ("[Bug]", ["bug"], "问题描述"),
+    "ux": ("[UX]", ["enhancement"], "优化建议"),
+    "question": ("[Feedback]", ["question"], "反馈内容"),
+}
+SAFE_FEEDBACK_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 DEFAULT_GITHUB_MACHINE = "basicLinux32gb"
 DEFAULT_GITHUB_PORT_URL_TEMPLATE = "https://{name}-{port}.app.github.dev"
 DEFAULT_CNB_CPUS = 4
@@ -12873,6 +12882,264 @@ def cmd_profile_delete(cfg, args):
     print("Remote repository and encrypted state archives were not modified.")
 
 
+def _sanitize_feedback_slug(raw):
+    clean = re.sub(r"^https?://(?:cnb\.cool|github\.com)/", "", str(raw or "").strip(), flags=re.IGNORECASE)
+    clean = re.sub(r"\.git$", "", clean, flags=re.IGNORECASE).strip("/")
+    if not clean or len(clean) > 180 or ".." in clean:
+        return ""
+    return clean if SAFE_FEEDBACK_SLUG_RE.match(clean) else ""
+
+
+def _derive_feedback_repo_from_image(image_ref, platform):
+    raw = str(image_ref or "").strip()
+    if not raw:
+        return ""
+    no_digest = raw.split("@", 1)[0]
+    last_colon = no_digest.rfind(":")
+    last_slash = no_digest.rfind("/")
+    no_tag = no_digest[:last_colon] if last_colon > last_slash else no_digest
+    if platform == "cnb":
+        m = re.match(r"^docker\.cnb\.cool/(.+)$", no_tag, flags=re.IGNORECASE)
+        if not m:
+            return ""
+        slug = _sanitize_feedback_slug(m.group(1))
+        return slug if slug and "/clouddive-" not in slug else ""
+    if platform == "github":
+        m = re.match(r"^ghcr\.io/([^/]+/[^/]+)$", no_tag, flags=re.IGNORECASE)
+        if not m:
+            return ""
+        slug = _sanitize_feedback_slug(m.group(1))
+        if not slug or "/clouddive-" in slug:
+            return ""
+        if slug.lower() == DEFAULT_GITHUB_FEEDBACK_REPO.lower():
+            return DEFAULT_GITHUB_FEEDBACK_REPO
+        return slug
+    return ""
+
+
+def resolve_feedback_target(cfg, target_repo="", backend_override="", env=None):
+    src_env = os.environ if env is None else env
+    backend = str(backend_override or cfg.get("CLOUDDIVE_BACKEND") or "cnb").strip().lower()
+    platform = "github" if backend == "github" else "cnb"
+    explicit = (
+        _sanitize_feedback_slug(target_repo)
+        or _sanitize_feedback_slug(src_env.get("CLOUDDIVE_FEEDBACK_REPO", ""))
+        or _sanitize_feedback_slug(
+            src_env.get("CLOUDDIVE_FEEDBACK_CNB_REPO", "")
+            if platform == "cnb"
+            else src_env.get("CLOUDDIVE_FEEDBACK_GITHUB_REPO", "")
+        )
+    )
+    image_derived = _derive_feedback_repo_from_image(
+        src_env.get("CLOUDDIVE_IMAGE") or cfg.get("CLOUDDIVE_IMAGE") or "",
+        platform,
+    )
+    default_repo = DEFAULT_GITHUB_FEEDBACK_REPO if platform == "github" else DEFAULT_CNB_FEEDBACK_REPO
+    repo = explicit or image_derived or default_repo
+    web_base = (
+        (src_env.get("CLOUDDIVE_GITHUB_WEB_URL") or "https://github.com").rstrip("/")
+        if platform == "github"
+        else (src_env.get("CLOUDDIVE_CNB_WEB_URL") or "https://cnb.cool").rstrip("/")
+    )
+    return {
+        "platform": platform,
+        "platformLabel": "GitHub" if platform == "github" else "CNB",
+        "repo": repo,
+        "webBase": web_base,
+    }
+
+
+def _redact_feedback_text(text, cfg, target_repo):
+    out = str(text or "")
+    for key in ("CNB_TOKEN", "GITHUB_TOKEN", "CLOUDDIVE_API_TOKEN", "CLOUDDIVE_ARCHIVE_KEY", "CLOUDDIVE_FEEDBACK_TOKEN"):
+        val = str(cfg.get(key) or os.environ.get(key) or "").strip()
+        if len(val) >= 6:
+            out = out.replace(val, "[REDACTED]")
+    out = re.sub(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b", "[REDACTED]", out)
+    out = re.sub(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "[REDACTED]", out)
+    out = re.sub(r"\bticket=v1\.[0-9]+\.[A-Za-z0-9_-]+", "ticket=[REDACTED]", out)
+    out = re.sub(r"\bBearer\s+[A-Za-z0-9._~+/-]{12,}\b", "Bearer [REDACTED]", out, flags=re.IGNORECASE)
+    priv_repo = _sanitize_feedback_slug(cfg.get("CLOUDDIVE_REPO") or "")
+    if priv_repo and priv_repo.lower() != str(target_repo or "").lower():
+        out = out.replace(priv_repo, "[private-runtime-repo]")
+    return out
+
+
+def _build_feedback_prefill_url(platform, repo, web_base, title, body, labels):
+    base = (
+        f"{web_base}/{repo}/issues/new"
+        if platform == "github"
+        else f"{web_base}/{repo}/-/issues/new"
+    )
+    params = {"title": title, "body": body}
+    if platform == "github" and labels:
+        params["labels"] = ",".join(labels)
+    url = f"{base}?{urllib.parse.urlencode(params)}"
+    if len(url) > 6000 and len(body) > 200:
+        params["body"] = body[:1800] + "\n\n…（内容较长已截断）"
+        url = f"{base}?{urllib.parse.urlencode(params)}"
+    return url
+
+
+def cmd_feedback(cfg, args):
+    raw_req = " ".join(getattr(args, "requirement", []) or []).strip()
+    raw_body = (getattr(args, "body", "") or "").strip() or raw_req
+    raw_title = (getattr(args, "title", "") or "").strip()
+    if not raw_title and not raw_body:
+        raise CloudDiveError("Pass feedback text, --title, or --body. Example: clouddive feedback \"支持自定义字体持久化\"")
+
+    fb_type = str(getattr(args, "type", "feature") or "feature").strip().lower()
+    if fb_type not in FEEDBACK_TYPE_SPECS:
+        fb_type = "feature"
+    prefix, default_labels, heading = FEEDBACK_TYPE_SPECS[fb_type]
+    target = resolve_feedback_target(cfg, target_repo=getattr(args, "target_repo", "") or "")
+    platform = target["platform"]
+    repo = target["repo"]
+    web_base = target["webBase"]
+
+    title_base = re.sub(r"\s+", " ", raw_title).strip()
+    if not title_base:
+        first_line = next(
+            (re.sub(r"^[#>*\-\s\d.]+", "", ln).strip() for ln in raw_body.splitlines() if ln.strip()),
+            "CloudDive 使用反馈",
+        )
+        title_base = (first_line[:67] + "…") if len(first_line) > 68 else first_line
+    if not re.match(r"^\[[^\]\r\n]{1,24}\]", title_base):
+        title_base = f"{prefix} {title_base}"
+    safe_title = _redact_feedback_text(title_base[:140], cfg, repo)
+
+    body_clean = _redact_feedback_text(raw_body or raw_title, cfg, repo)
+    sections = [body_clean if re.match(r"^#{1,3}\s+", body_clean) else f"### {heading}\n\n{body_clean}"]
+    if not getattr(args, "no_env", False):
+        env_rows = [
+            f"- **CLI Version**: `{VERSION}`",
+            f"- **Backend**: `{platform}`",
+            f"- **OS**: `{platform_mod.system()} {platform_mod.machine()}`" if "platform_mod" in globals() else f"- **Platform**: `{sys.platform}`",
+        ]
+        sections.append("### 运行环境（已脱敏）\n\n" + "\n".join(env_rows))
+    sections.append(f"---\n_Submitted via `clouddive feedback` ({target['platformLabel']})_")
+    safe_body = "\n\n".join(sections)
+
+    user_labels = [str(x).strip() for x in (getattr(args, "labels", None) or []) if str(x).strip()]
+    labels = user_labels if user_labels else list(default_labels)
+    fallback_url = _build_feedback_prefill_url(platform, repo, web_base, safe_title, safe_body, labels)
+
+    if getattr(args, "dry_run", False):
+        out = {
+            "ok": True,
+            "dryRun": True,
+            "platform": platform,
+            "platformLabel": target["platformLabel"],
+            "repo": repo,
+            "title": safe_title,
+            "body": safe_body,
+            "labels": labels,
+            "fallbackUrl": fallback_url,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"[dry-run] {target['platformLabel']} -> {repo}")
+            print(f"Title: {safe_title}")
+            print(f"Labels: {', '.join(labels)}")
+            print(f"Prefill URL: {fallback_url}")
+        return
+
+    token = str(
+        os.environ.get("CLOUDDIVE_FEEDBACK_TOKEN")
+        or (cfg.get("GITHUB_TOKEN") if platform == "github" else cfg.get("CNB_TOKEN"))
+        or ""
+    ).strip()
+
+    if not token:
+        out = {
+            "ok": True,
+            "created": False,
+            "fallback": True,
+            "platform": platform,
+            "platformLabel": target["platformLabel"],
+            "repo": repo,
+            "title": safe_title,
+            "fallbackUrl": fallback_url,
+            "reason": f"Missing {'GITHUB_TOKEN' if platform == 'github' else 'CNB_TOKEN'}; use prefilled URL.",
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"No {target['platformLabel']} token found. Open prefilled issue URL:")
+            print(fallback_url)
+        return
+
+    call_cfg = dict(cfg)
+    call_cfg["_no_redirect"] = True
+    if platform == "cnb":
+        call_cfg["CNB_TOKEN"] = token
+    else:
+        call_cfg["GITHUB_TOKEN"] = token
+
+    encoded_repo = "/".join(urllib.parse.quote(seg, safe="") for seg in repo.split("/"))
+    api_path = f"/{encoded_repo}/-/issues" if platform == "cnb" else f"/repos/{encoded_repo}/issues"
+    payload = {"title": safe_title, "body": safe_body}
+    if labels:
+        payload["labels"] = labels
+
+    api_fn = cnb_api if platform == "cnb" else github_api
+    status, data = api_fn(call_cfg, "POST", api_path, body=payload)
+    labels_applied = bool(labels) and status in (200, 201)
+    if status in (400, 403, 422) and labels:
+        status, data = api_fn(call_cfg, "POST", api_path, body={"title": safe_title, "body": safe_body})
+        labels_applied = False
+
+    if status in (200, 201) and isinstance(data, dict):
+        num = str(data.get("number") or data.get("iid") or data.get("id") or "")
+        issue_url = str(data.get("html_url") or data.get("web_url") or "").strip()
+        if not issue_url.startswith(("http://", "https://")):
+            issue_url = (
+                f"{web_base}/{repo}/-/issues/{num}"
+                if platform == "cnb"
+                else f"{web_base}/{repo}/issues/{num}"
+            )
+        out = {
+            "ok": True,
+            "created": True,
+            "fallback": False,
+            "platform": platform,
+            "platformLabel": target["platformLabel"],
+            "repo": repo,
+            "number": num,
+            "url": issue_url,
+            "title": safe_title,
+            "labelsApplied": labels_applied,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"Created {target['platformLabel']} Issue #{num} on {repo}:")
+            print(issue_url)
+        return
+
+    if status in (401, 403, 404):
+        out = {
+            "ok": True,
+            "created": False,
+            "fallback": True,
+            "platform": platform,
+            "platformLabel": target["platformLabel"],
+            "repo": repo,
+            "title": safe_title,
+            "fallbackUrl": fallback_url,
+            "reason": f"{target['platformLabel']} API returned HTTP {status}; use prefilled URL.",
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"{target['platformLabel']} API returned HTTP {status}. Open prefilled issue URL:")
+            print(fallback_url)
+        return
+
+    raise CloudDiveError(f"Failed to create {target['platformLabel']} issue on {repo}: HTTP {status}")
+
+
 def cmd_mcp(cfg, _args):
     run_mcp_stdio(cfg)
 
@@ -13456,6 +13723,23 @@ def build_parser():
     setup.add_argument("--dry-run", action="store_true")
     setup.add_argument("--json", action="store_true")
     setup.set_defaults(func=cmd_setup)
+
+    p_fb = sub.add_parser(
+        "feedback",
+        help="Create a CloudDive feedback Issue on CNB (when backend=cnb) or GitHub (when backend=github)",
+    )
+    add_profile_args(p_fb)
+    p_fb.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override target platform (cnb or github)")
+    p_fb.add_argument("requirement", nargs="*", help="Requirement or feedback text")
+    p_fb.add_argument("--type", choices=["feature", "bug", "ux", "question"], default="feature")
+    p_fb.add_argument("--title", default="", help="Optional issue title (auto-derived if omitted)")
+    p_fb.add_argument("--body", default="", help="Optional structured Markdown body")
+    p_fb.add_argument("--label", dest="labels", action="append", default=[], help="Optional issue label (repeatable)")
+    p_fb.add_argument("--target-repo", default="", help="Override feedback target repo (defaults to CNB or GitHub upstream)")
+    p_fb.add_argument("--no-env", action="store_true", help="Omit sanitized CLI environment metadata")
+    p_fb.add_argument("--dry-run", action="store_true", help="Preview routed repo, title, body, and prefill URL without creating")
+    p_fb.add_argument("--json", action="store_true")
+    p_fb.set_defaults(func=cmd_feedback)
 
     p_mcp = sub.add_parser("mcp", help="Run standard JSON-RPC 2.0 stdio MCP server")
     add_profile_args(p_mcp)

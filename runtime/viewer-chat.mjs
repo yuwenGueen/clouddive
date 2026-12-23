@@ -601,9 +601,86 @@ function formatStepMs(ms) {
 
 export const MAX_PENDING_ATTACHMENTS = 4;
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
+export const MAX_CHAT_INPUT_CHARS = 32_000;
+export const LONG_USER_MSG_CHAR_LIMIT = 600;
+export const LONG_USER_MSG_LINE_LIMIT = 10;
 const CHAT_IMAGE_MIME_RE = /^image\/(png|jpe?g|webp|gif)$/i;
 const CHAT_IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif)$/i;
 const GENERIC_PASTE_NAME_RE = /^(?:image|blob|clipboard|screenshot|pasted[-_ ]?image)(?:\.[a-z0-9]{1,8})?$/i;
+
+export function computeChatInputHeight({
+  scrollHeight = 52,
+  minHeight = 52,
+  maxHeight = 220,
+  manualHeight = null,
+  expanded = false,
+  expandedHeight = 300,
+} = {}) {
+  const minH = Math.max(40, Math.round(Number(minHeight) || 52));
+  const maxH = Math.max(minH, Math.round(Number(maxHeight) || 220));
+  const contentH = Math.max(minH, Math.ceil(Number(scrollHeight) || minH));
+  let target;
+  if (expanded) {
+    const expH = Math.max(minH, Math.min(maxH, Math.round(Number(expandedHeight) || maxH)));
+    target = Math.max(expH, Math.min(maxH, contentH));
+  } else if (Number.isFinite(Number(manualHeight)) && Number(manualHeight) > 0) {
+    target = Math.max(minH, Math.min(maxH, Math.round(Number(manualHeight))));
+  } else {
+    target = Math.max(minH, Math.min(maxH, contentH));
+  }
+  return {
+    height: target,
+    overflowY: contentH > target + 2 ? "auto" : "hidden",
+  };
+}
+
+export function formatChatInputCounter(rawText, maxChars = MAX_CHAT_INPUT_CHARS) {
+  const text = String(rawText ?? "");
+  const chars = text.length;
+  const lines = text ? text.split(/\r?\n/).length : 0;
+  const overLimit = chars > maxChars;
+  const warnLimit = Math.floor(maxChars * 0.75);
+  const visible = chars >= 120 || lines >= 4 || overLimit;
+  let label = "";
+  if (overLimit) {
+    label = `超出 ${chars.toLocaleString()} / ${maxChars.toLocaleString()} 字`;
+  } else if (chars > warnLimit) {
+    label = `${chars.toLocaleString()} / ${maxChars.toLocaleString()} 字`;
+  } else if (lines >= 2) {
+    label = `${chars.toLocaleString()} 字 · ${lines} 行`;
+  } else {
+    label = `${chars.toLocaleString()} 字`;
+  }
+  return {
+    visible,
+    chars,
+    lines,
+    overLimit,
+    tone: overLimit ? "err" : chars > warnLimit ? "warn" : "normal",
+    text: label,
+  };
+}
+
+export function shouldCollapseLongUserMessage(rawText) {
+  const text = String(rawText ?? "");
+  if (!text) return false;
+  if (text.length > LONG_USER_MSG_CHAR_LIMIT) return true;
+  return text.split(/\r?\n/).length > LONG_USER_MSG_LINE_LIMIT;
+}
+
+export function shouldSendChatOnKeydown({
+  key = "",
+  shiftKey = false,
+  ctrlKey = false,
+  metaKey = false,
+  isComposing = false,
+  expanded = false,
+} = {}) {
+  if (key !== "Enter" || isComposing) return false;
+  if (ctrlKey || metaKey) return true;
+  if (expanded) return false;
+  return !shiftKey;
+}
 
 export function isChatImageFile(file) {
   if (!file || typeof file !== "object") return false;
@@ -761,11 +838,14 @@ export function createChatController({
   const runTimerEl = document.getElementById("chatRunTimer");
   const runStopBtn = document.getElementById("chatRunStopBtn");
   const composerEl = document.getElementById("chatComposer");
+  const composerResizerEl = document.getElementById("chatComposerResizer");
   const pendingAttachmentsEl = document.getElementById("chatPendingAttachments");
   const attachBtn = document.getElementById("chatAttachBtn");
   const fileInputEl = document.getElementById("chatFileInput");
   const inputEl = document.getElementById("chatInput");
   const attachScreenEl = document.getElementById("chatAttachScreen");
+  const expandBtn = document.getElementById("chatExpandBtn");
+  const charCounterEl = document.getElementById("chatCharCounter");
   const sendBtn = document.getElementById("chatSendBtn");
   const stopBtn = document.getElementById("chatStopBtn");
 
@@ -785,6 +865,9 @@ export function createChatController({
   let loadedOnce = false;
   let busy = false;
   let uploadingAttachments = false;
+  let composerExpanded = false;
+  let manualInputHeight = null;
+  let inputOverLimit = false;
   let awaitingReturn = false;
   let awaitingReturnRevision = null;
   let streamAbortController = null;
@@ -798,6 +881,7 @@ export function createChatController({
   let pendingAttachments = [];
   let pendingSeq = 0;
   let chatDragDepth = 0;
+  const expandedUserMsgIds = new Set();
 
   function updateRunPillUi() {
     if (!runPillEl) return;
@@ -1257,13 +1341,72 @@ export function createChatController({
     }
   }
 
+  function syncChatComposerLayout() {
+    if (!inputEl) return;
+    const val = String(inputEl.value || "");
+    const counter = formatChatInputCounter(val, MAX_CHAT_INPUT_CHARS);
+    inputOverLimit = counter.overLimit;
+    if (charCounterEl) {
+      charCounterEl.hidden = !counter.visible;
+      charCounterEl.textContent = counter.text;
+      charCounterEl.className = `chat-char-counter${counter.tone !== "normal" ? ` ${counter.tone}` : ""}`;
+    }
+
+    const wasNearBottom =
+      messagesEl && messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 64;
+
+    const paneH = paneChatEl?.clientHeight || 640;
+    const normalMax = Math.max(120, Math.min(240, Math.round(paneH * 0.36)));
+    const expandedMax = Math.max(220, Math.min(520, Math.round(paneH * 0.6)));
+    const expandedBase = Math.max(180, Math.min(expandedMax, Math.round(paneH * 0.44)));
+
+    if (inputEl.style) {
+      inputEl.style.height = "auto";
+      const measured = inputEl.scrollHeight || 52;
+      const { height, overflowY } = computeChatInputHeight({
+        scrollHeight: measured,
+        minHeight: 52,
+        maxHeight: composerExpanded ? expandedMax : normalMax,
+        manualHeight: composerExpanded ? null : manualInputHeight,
+        expanded: composerExpanded,
+        expandedHeight: expandedBase,
+      });
+      inputEl.style.height = `${height}px`;
+      inputEl.style.overflowY = overflowY;
+    }
+
+    if (wasNearBottom && messagesEl) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+    syncBusyUi();
+  }
+
+  function setComposerExpanded(next) {
+    composerExpanded = Boolean(next);
+    if (composerExpanded) manualInputHeight = null;
+    composerEl?.classList?.toggle?.("expanded", composerExpanded);
+    if (expandBtn) {
+      expandBtn.classList.toggle("active", composerExpanded);
+      expandBtn.setAttribute("aria-pressed", composerExpanded ? "true" : "false");
+      expandBtn.textContent = composerExpanded ? "⤡ 收起" : "⤢ 展开";
+    }
+    if (inputEl) {
+      inputEl.placeholder = composerExpanded
+        ? "长文本编辑模式：Enter 换行，Cmd/Ctrl+Enter 或点击「发送」发送…"
+        : "用自然语言指挥云桌面… 支持粘贴截图或拖拽图片/文件 (Enter 发送，Shift+Enter 换行)";
+    }
+    syncChatComposerLayout();
+    inputEl?.focus?.({ preventScroll: true });
+  }
+
   function syncBusyUi() {
     const disabled = getLifecyclePhase?.() !== "running";
     const sendLocked = disabled || busy || uploadingAttachments;
     if (sendBtn) {
       sendBtn.hidden = busy;
-      sendBtn.disabled = sendLocked;
-      sendBtn.textContent = uploadingAttachments ? "上传中…" : "发送";
+      sendBtn.disabled = sendLocked || inputOverLimit;
+      sendBtn.textContent = uploadingAttachments ? "上传中…" : composerExpanded ? "发送 ⌘↵" : "发送";
+      sendBtn.title = composerExpanded ? "Cmd/Ctrl+Enter 发送" : "Enter 发送（Shift+Enter 换行）";
     }
     if (stopBtn) {
       stopBtn.hidden = !busy;
@@ -1279,6 +1422,7 @@ export function createChatController({
           ? `📎 附件 (${pendingAttachments.length}/${MAX_PENDING_ATTACHMENTS})`
           : "📎 附件";
     }
+    if (expandBtn) expandBtn.disabled = disabled || uploadingAttachments;
     if (clearBtn) clearBtn.disabled = disabled || uploadingAttachments;
   }
 
@@ -1753,10 +1897,29 @@ export function createChatController({
           bubble.appendChild(attList);
         }
         if (msg.content) {
+          const isLong = shouldCollapseLongUserMessage(msg.content);
+          const msgKey = String(msg.id || "");
+          const isExpanded = msgKey ? expandedUserMsgIds.has(msgKey) : false;
           const textEl = document.createElement("div");
-          textEl.className = "chat-user-text";
+          textEl.className = isLong && !isExpanded ? "chat-user-text collapsible" : "chat-user-text";
           appendInlineFormattedText(textEl, msg.content, inlineHandlers, { allowBold: false, allowCode: false });
           bubble.appendChild(textEl);
+          if (isLong) {
+            const toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = "chat-user-expand-btn";
+            toggleBtn.textContent = isExpanded ? "收起" : `展开全部（共 ${msg.content.length.toLocaleString()} 字）`;
+            toggleBtn.addEventListener("click", (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (msgKey) {
+                if (expandedUserMsgIds.has(msgKey)) expandedUserMsgIds.delete(msgKey);
+                else expandedUserMsgIds.add(msgKey);
+              }
+              renderMessages({ scrollToBottom: false });
+            });
+            bubble.appendChild(toggleBtn);
+          }
         }
         row.appendChild(bubble);
       } else {
@@ -2293,6 +2456,10 @@ export function createChatController({
     const text = String(inputEl?.value || "").trim();
     const hasPending = pendingAttachments.length > 0;
     if (!text && !hasPending) return;
+    if (text.length > MAX_CHAT_INPUT_CHARS) {
+      showToast?.(`消息超出 ${MAX_CHAT_INPUT_CHARS.toLocaleString()} 字上限，请精简后再发送`, 2600);
+      return;
+    }
 
     if (!configState) await loadConfig();
     if (!configState?.configured) {
@@ -2356,6 +2523,11 @@ export function createChatController({
     }
 
     if (inputEl) inputEl.value = "";
+    if (composerExpanded) {
+      setComposerExpanded(false);
+    } else {
+      syncChatComposerLayout();
+    }
 
     const userMsg = {
       id: `local_u_${Date.now()}`,
@@ -2545,13 +2717,84 @@ export function createChatController({
     if (handoffNoticeEl) handoffNoticeEl.hidden = true;
   });
 
+  inputEl?.addEventListener("input", () => {
+    syncChatComposerLayout();
+  });
+
   inputEl?.addEventListener("keydown", (e) => {
     e.stopPropagation();
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    if (
+      shouldSendChatOnKeydown({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        isComposing: e.isComposing,
+        expanded: composerExpanded,
+      })
+    ) {
       e.preventDefault();
       void sendCurrentInput();
     }
   });
+
+  expandBtn?.addEventListener("click", (e) => {
+    e.preventDefault();
+    setComposerExpanded(!composerExpanded);
+  });
+
+  if (composerResizerEl && inputEl) {
+    let resizeDrag = null;
+    composerResizerEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      resizeDrag = {
+        pointerId: e.pointerId,
+        startY: e.clientY,
+        startHeight: inputEl.getBoundingClientRect().height || 52,
+      };
+      composerEl?.classList?.add?.("resizing");
+      try { composerResizerEl.setPointerCapture?.(e.pointerId); } catch {}
+    });
+    composerResizerEl.addEventListener("pointermove", (e) => {
+      if (!resizeDrag || resizeDrag.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      const paneH = paneChatEl?.clientHeight || 640;
+      const maxH = Math.max(160, Math.min(480, Math.round(paneH * 0.58)));
+      const nextH = Math.max(52, Math.min(maxH, Math.round(resizeDrag.startHeight + (resizeDrag.startY - e.clientY))));
+      if (composerExpanded) composerExpanded = false;
+      composerEl?.classList?.remove?.("expanded");
+      if (expandBtn) {
+        expandBtn.classList.remove("active");
+        expandBtn.setAttribute("aria-pressed", "false");
+        expandBtn.textContent = "⤢ 展开";
+      }
+      manualInputHeight = nextH;
+      syncChatComposerLayout();
+    });
+    const endResize = (e) => {
+      if (!resizeDrag || resizeDrag.pointerId !== e.pointerId) return;
+      resizeDrag = null;
+      composerEl?.classList?.remove?.("resizing");
+      try { composerResizerEl.releasePointerCapture?.(e.pointerId); } catch {}
+    };
+    composerResizerEl.addEventListener("pointerup", endResize);
+    composerResizerEl.addEventListener("pointercancel", endResize);
+    composerResizerEl.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      manualInputHeight = null;
+      if (composerExpanded) setComposerExpanded(false);
+      else syncChatComposerLayout();
+    });
+  }
+
+  if (paneChatEl && typeof ResizeObserver === "function") {
+    const chatResizeObserver = new ResizeObserver(() => {
+      syncChatComposerLayout();
+    });
+    chatResizeObserver.observe(paneChatEl);
+  }
 
   attachBtn?.addEventListener("click", (e) => {
     e.preventDefault();
@@ -2622,6 +2865,7 @@ export function createChatController({
     });
   }
 
+  syncChatComposerLayout();
   syncBusyUi();
 
   return {
@@ -2631,6 +2875,8 @@ export function createChatController({
     addPendingFiles,
     getPendingAttachments: () => pendingAttachments.map(({ id, name, size, mime, kind }) => ({ id, name, size, mime, kind })),
     clearPendingAttachments,
+    setComposerExpanded,
+    isComposerExpanded: () => composerExpanded,
     focusInput: () => inputEl?.focus({ preventScroll: true }),
     syncLifecycle: () => syncBusyUi(),
     isBusy: () => busy || uploadingAttachments,

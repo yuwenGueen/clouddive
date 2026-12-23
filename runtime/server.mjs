@@ -40,6 +40,7 @@ import {
   toPublicDesktopEnvMeta,
 } from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
+import { createFeedbackController } from "./feedback.mjs";
 import { redactText } from "./live-debug.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
@@ -2815,12 +2816,38 @@ async function executeLiveTool(name, rawArgs, { signal = null, onProgress = null
       overlayCount: currentOverlays().length,
     };
   }
+  if (spec.path === "/feedback/meta") {
+    return feedbackCtrl.getPublicMeta();
+  }
+  if (spec.path === "/feedback") {
+    try {
+      return await feedbackCtrl.submit({ ...(spec.body || {}), signal });
+    } catch (err) {
+      return {
+        ok: false,
+        httpStatus: err?.statusCode || 500,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
   throw new Error(`Unsupported live tool target: ${spec.path}`);
 }
 
 const chatSecrets = createChatSecretsManager({
   env: process.env,
   runDir: RUN_DIR,
+});
+
+const feedbackCtrl = createFeedbackController({
+  env: process.env,
+  chatSecrets,
+  getEnvMeta: () => ({
+    version: BUILD_INFO.version,
+    imageSha: formatShortSha(BUILD_INFO.imageSha),
+    displayBackend: resolveDisplayBackend(),
+    resolution: `${desktopWidth}x${desktopHeight}`,
+    ephemeral: EPHEMERAL,
+  }),
 });
 
 const liveEngine = createLiveEngine({
@@ -3693,6 +3720,59 @@ async function handle(req, res) {
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/viewer/feedback/meta") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return json(res, 200, feedbackCtrl.getPublicMeta(url.searchParams.get("platform") || ""));
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/feedback/draft") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    let body;
+    try {
+      body = await readJson(req, 64 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    try {
+      const out = await feedbackCtrl.draft({
+        text: body?.text ?? body?.body ?? body?.description ?? "",
+        type: body?.type || "feature",
+      });
+      return json(res, 200, out);
+    } catch (err) {
+      const status = err?.statusCode || 500;
+      return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/feedback") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    let body;
+    try {
+      body = await readJson(req, 128 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    try {
+      const out = await feedbackCtrl.submit({
+        type: body?.type,
+        title: body?.title,
+        body: body?.body,
+        description: body?.description,
+        steps: body?.steps,
+        expected: body?.expected,
+        includeEnv: body?.includeEnv !== false,
+        clientInfo: body?.clientInfo,
+        platform: body?.platform,
+        labels: body?.labels,
+      });
+      return json(res, 200, out);
+    } catch (err) {
+      const status = err?.statusCode || 500;
+      return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/state") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     const slidingCookie = maybeBuildSlidingViewerCookie(req);
@@ -4301,6 +4381,37 @@ async function handle(req, res) {
       { reason: control === "agent" ? "viewer_return" : "viewer_takeover" },
     );
     return json(res, 200, out);
+  }
+
+  if (req.method === "GET" && url.pathname === "/feedback/meta") {
+    return json(res, 200, feedbackCtrl.getPublicMeta(url.searchParams.get("platform") || ""));
+  }
+
+  if (req.method === "POST" && url.pathname === "/feedback") {
+    let body;
+    try {
+      body = await readJson(req, 128 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    try {
+      const out = await feedbackCtrl.submit({
+        type: body?.type,
+        title: body?.title,
+        body: body?.body,
+        description: body?.description,
+        steps: body?.steps,
+        expected: body?.expected,
+        includeEnv: body?.includeEnv !== false,
+        clientInfo: body?.clientInfo,
+        platform: body?.platform,
+        labels: body?.labels,
+      });
+      return json(res, 200, out);
+    } catch (err) {
+      const status = err?.statusCode || 500;
+      return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   if (req.method === "GET" && url.pathname === "/packages") {
