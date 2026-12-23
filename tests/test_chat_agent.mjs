@@ -1110,6 +1110,14 @@ try {
   const child = spawn(process.execPath, [SERVER_SCRIPT], {
     env: {
       ...process.env,
+      DASHSCOPE_API_KEY: "",
+      ZHIPU_API_KEY: "",
+      OPENAI_API_KEY: "",
+      GEMINI_API_KEY: "",
+      GOOGLE_API_KEY: "",
+      CLOUDDIVE_LIVE_PROVIDER: "",
+      CLOUDDIVE_LIVE_API_KEY: "",
+      CLOUDDIVE_LIVE_WS_URL: "",
       CLOUDDIVE_HOST: "127.0.0.1",
       CLOUDDIVE_PORT: String(gwPort),
       CLOUDDIVE_STATE_DIR: stateDir,
@@ -1312,12 +1320,52 @@ try {
     const hist2 = await fetch(`${base}/viewer/chat/history`, { headers: viewerHeaders }).then((r) => r.json());
     assert.equal(hist2.messages.length, 0);
 
+    // Unified AI Chat + Voice key bridge E2E:
+    // 1) Custom/proxy chat config must NOT leak key to official live voice providers
+    await fetch(`${base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        baseUrl: `http://127.0.0.1:${mockLlmPort}/v1`,
+        model: "mock-react-model",
+        apiKey: secretChatKey,
+        persistMode: "memory",
+      }),
+    });
+    const liveWithProxy = await fetch(`${base}/viewer/live/providers`, { headers: viewerHeaders }).then((r) => r.json());
+    assert.equal(liveWithProxy.available, false);
+
+    // 2) Saving an official Qwen/DashScope key via /viewer/chat/config immediately lights up GET /viewer/live/providers
+    const sharedVoiceKey = "sk-shared-qwen-chat-voice-9876543210";
+    const saveQwen = await fetch(`${base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ provider: "qwen", apiKey: sharedVoiceKey, model: "qwen-vl-max", persistMode: "memory" }),
+    });
+    assert.equal(saveQwen.status, 200);
+    const liveAfterText = await fetch(`${base}/viewer/live/providers`, { headers: viewerHeaders }).then((r) => r.text());
+    assert.equal(liveAfterText.includes(sharedVoiceKey), false, "/viewer/live/providers must NEVER echo plaintext key");
+    const liveAfter = JSON.parse(liveAfterText);
+    assert.equal(liveAfter.available, true);
+    assert.equal(liveAfter.defaultProvider, "qwen");
+
+    // 3) Switching to custom provider disables Qwen live voice key cleanly
+    await fetch(`${base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({ provider: "custom", baseUrl: `http://127.0.0.1:${mockLlmPort}/v1`, model: "mock-react-model", persistMode: "memory" }),
+    });
+    const liveReset = await fetch(`${base}/viewer/live/providers`, { headers: viewerHeaders }).then((r) => r.json());
+    assert.equal(liveReset.available, false);
+
     // DELETE /chat/config removes memory override
     const delJson = await fetch(`${base}/chat/config`, { method: "DELETE", headers: bearerHeaders }).then((r) => r.json());
     assert.equal(delJson.config.hasMemoryOverride, false);
 
     // Server logs must NEVER contain any plaintext chat key
     assert.equal(srvLogs.includes(secretChatKey), false);
+    assert.equal(srvLogs.includes(sharedVoiceKey), false);
     assert.equal(srvLogs.includes("sk-env-chat-secret-1122"), false);
   } finally {
     child.kill("SIGKILL");

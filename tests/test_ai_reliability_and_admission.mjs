@@ -50,6 +50,8 @@ for (const [provider, name] of Object.entries({
   mgr.getLiveEnvOverrides()[name] = "changed";
   assert.equal(mgr.getLiveEnvOverrides()[name], apiKey);
   assert.ok(!JSON.stringify([response, mgr.getPublicConfig()]).includes(apiKey));
+  await mgr.updateConfig({ provider, apiKey, baseUrl: "http://127.0.0.1:4000/v1" });
+  assert.deepEqual(mgr.getLiveEnvOverrides(), {});
   mgr.clearMemoryOverride();
   assert.deepEqual(mgr.getLiveEnvOverrides(), {});
 }
@@ -190,4 +192,7 @@ try {
   delete globalThis.document;
   globalThis.fetch = previousFetch;
 }
+const serverSrc = readFileSync(new URL("../runtime/server.mjs", import.meta.url), "utf8");
+assert.match(serverSrc, /getExtraEnv:\s*\(\)\s*=>\s*chatSecrets\.getLiveEnvOverrides\(\)/);
+assert.match(html, /onConfigSaved:\s*\(\)\s*=>\s*\{\s*void fetchLiveProviders\(\);\s*\}/);
 console.log("PASS test_ai_reliability_and_admission.mjs");

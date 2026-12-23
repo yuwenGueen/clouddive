@@ -2606,8 +2606,14 @@ async function executeLiveTool(name, rawArgs, { signal = null, onProgress = null
   throw new Error(`Unsupported live tool target: ${spec.path}`);
 }
 
+const chatSecrets = createChatSecretsManager({
+  env: process.env,
+  runDir: RUN_DIR,
+});
+
 const liveEngine = createLiveEngine({
   env: process.env,
+  getExtraEnv: () => chatSecrets.getLiveEnvOverrides(),
   executeTool: executeLiveTool,
   controlHub,
   captureFrameBase64: captureLiveFrameBase64,
@@ -2616,11 +2622,6 @@ const liveEngine = createLiveEngine({
     controlHub.touchActivity();
   },
   logPrefix: "[clouddive-live]",
-});
-
-const chatSecrets = createChatSecretsManager({
-  env: process.env,
-  runDir: RUN_DIR,
 });
 
 const chatModelsCache = new Map();

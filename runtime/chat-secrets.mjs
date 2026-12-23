@@ -2060,10 +2060,15 @@ export function createChatSecretsManager({
   }
 
   // Server-only snapshot. Never merge into process.env, child processes or public config.
+  // Only share a key with the matching official Realtime Voice endpoint (never forward custom proxy keys).
   function getLiveEnvOverrides() {
-    const { provider, apiKey } = getResolvedConfig();
+    const { provider, apiKey, baseUrl } = getResolvedConfig();
     if (!apiKey || !["qwen", "zhipu", "openai", "gemini"].includes(provider)) return {};
-    return { [CHAT_PROVIDERS[provider].envKeys[0]]: apiKey };
+    const spec = CHAT_PROVIDERS[provider];
+    const officialBase = String(spec.defaultBaseUrl || "").replace(/\/+$/, "").toLowerCase();
+    const activeBase = String(baseUrl || "").replace(/\/+$/, "").toLowerCase();
+    if (officialBase && activeBase && activeBase !== officialBase) return {};
+    return { [spec.envKeys[0]]: apiKey };
   }
 
   return {
