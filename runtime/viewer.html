@@ -201,7 +201,7 @@
     background: rgba(255, 255, 255, 0.07);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
-  /* Collapsible HUD capsule (minimal on mobile, full bar on desktop, centered above canvas in docked split) */
+  /* Collapsible HUD capsule (minimal on mobile, full bar on desktop, centered above canvas in docked split; freely draggable) */
   #hud {
     position: absolute;
     top: calc(8px + var(--cd-sat));
@@ -213,6 +213,7 @@
     background: rgba(13, 18, 28, 0.84); color: #eef2f6;
     border: 1px solid rgba(255,255,255,0.14); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
     font-size: 12px; box-shadow: 0 6px 22px rgba(0,0,0,0.42);
+    cursor: grab;
   }
   #appShell.docked #hud {
     left: 50%;
@@ -221,6 +222,42 @@
     max-width: calc(100% - 20px);
     justify-content: center;
   }
+  #hud.is-dragged, #appShell.docked #hud.is-dragged {
+    right: auto;
+    bottom: auto;
+    transform: none;
+    width: max-content;
+    max-width: calc(100% - 16px - var(--cd-sal) - var(--cd-sar));
+    justify-content: flex-start;
+  }
+  #voiceStrip.is-dragged, #appShell.docked #voiceStrip.is-dragged {
+    right: auto;
+    bottom: auto;
+    transform: none;
+  }
+  #voiceStrip.collapsed.is-dragged {
+    width: max-content;
+  }
+  .drag-grip {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 2px 3px; border-radius: 6px;
+    color: rgba(148, 163, 184, 0.72);
+    font-size: 13px; line-height: 1; letter-spacing: -1.5px;
+    cursor: grab; user-select: none; -webkit-user-select: none;
+    touch-action: none; flex-shrink: 0;
+    transition: color 120ms ease, background 120ms ease;
+  }
+  .drag-grip:hover { color: #e2e8f0; background: rgba(255, 255, 255, 0.09); }
+  #hud.is-dragging, #hud.is-dragging .drag-grip,
+  #voiceStrip.is-dragging, #voiceStrip.is-dragging .drag-grip,
+  #voiceStrip.is-dragging #voiceStripHead {
+    cursor: grabbing !important;
+  }
+  #hud.is-dragging, #voiceStrip.is-dragging {
+    user-select: none; -webkit-user-select: none;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(56, 189, 248, 0.48);
+  }
+  #voiceStripHead { cursor: grab; touch-action: none; }
   #hudExtras {
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
   }
@@ -987,6 +1024,7 @@
 <div id="reconnectBanner">Stream reconnecting (last frame held)...</div>
 <div id="voiceStrip" role="region" aria-label="Built-in voice copilot">
   <div id="voiceStripHead">
+    <span id="voiceDragHandle" class="drag-grip" title="拖拽移动语音条（双击恢复默认位置）" aria-label="拖拽移动语音条">⋮⋮</span>
     <span id="voiceDot"></span>
     <span id="voiceStatusLabel">语音副驾驶连接中...</span>
     <button id="voiceReconnectBtn" type="button" class="reconnect" title="立即重新连接实时语音" hidden>重连</button>
@@ -1021,6 +1059,7 @@
   </div>
 </div>
 <div id="hud">
+  <span id="hudDragHandle" class="drag-grip" title="拖拽移动控制栏（双击恢复默认位置）" aria-label="拖拽移动控制栏">⋮⋮</span>
   <span id="dot"></span>
   <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
   <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
@@ -1357,6 +1396,7 @@ import { createToolDrawerController } from "./viewer-drawer.mjs";
 import {
   DEFAULT_DESK_W,
   DEFAULT_DESK_H,
+  clampFloatingPanelPosition,
   computeFitResolution,
   computeTopCalloutTop,
   computeViewportLayout,
@@ -1365,6 +1405,7 @@ import {
   mapClientToDesktop,
   mapTouchDragToDesktopScroll,
   mapWheelToDesktopScroll,
+  projectFloatingPanelAnchor,
   resolveDesktopPaste,
   resolveDesktopShortcut,
 } from "./viewer-math.mjs";
@@ -1583,6 +1624,8 @@ function autoCollapseHudIfMobile() {
 const initialOverlayVisible = loadInitialOverlayVisibility(params);
 let toolDrawerOpen = false;
 let toolDrawerCtrl = null;
+let hudDragCtrl = null;
+let voiceStripDragCtrl = null;
 let chatCtrl = null;
 
 let hudCollapsed = isCompactViewport();
@@ -3242,6 +3285,8 @@ function onViewportResize() {
   toolDrawerCtrl?.syncDockLayout?.();
   fitCanvas();
   updateHud();
+  hudDragCtrl?.reflow?.();
+  voiceStripDragCtrl?.reflow?.();
 }
 window.addEventListener("resize", onViewportResize);
 window.addEventListener("orientationchange", () => setTimeout(onViewportResize, 80));
@@ -4392,20 +4437,231 @@ resBadgeEl?.addEventListener("click", () => {
   toolDrawerCtrl.setOpen(true, { tab: "settings" });
 });
 
+// Floating panel drag controller (keeps #hud and #voiceStrip freely draggable inside #stageWrap,
+// persists normalized [0..1] anchor across resizes/collapse/dock changes, double-click resets)
+function attachFloatingDrag({
+  el,
+  container,
+  handleEl = null,
+  dragRegionEl = null,
+  storageKey = "",
+  label = "控制栏",
+  onPositionChange = null,
+} = {}) {
+  if (!el || !container) {
+    return { reflow() {}, reset() {}, isDragging: () => false, hasCustomPosition: () => false };
+  }
+  const region = dragRegionEl || el;
+  const interactiveSel = "button, select, input, textarea, a, label, option";
+  let anchor = null;
+  let dragState = null;
+  let suppressClick = false;
+
+  try {
+    if (storageKey) {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Number.isFinite(Number(parsed?.rx)) && Number.isFinite(Number(parsed?.ry))) {
+          anchor = {
+            rx: Math.max(0, Math.min(1, Number(parsed.rx))),
+            ry: Math.max(0, Math.min(1, Number(parsed.ry))),
+          };
+        }
+      }
+    }
+  } catch {}
+
+  function containerSafeInsets() {
+    const safe = readSafeAreaInsets();
+    const { vw, vh } = getViewportSize();
+    const cRect = container.getBoundingClientRect();
+    return {
+      left: Math.max(0, safe.left - cRect.left),
+      right: Math.max(0, safe.right - Math.max(0, vw - cRect.right)),
+      top: Math.max(0, safe.top - cRect.top),
+      bottom: Math.max(0, safe.bottom - Math.max(0, vh - cRect.bottom)),
+    };
+  }
+
+  function applyCoords(left, top) {
+    el.classList.add("is-dragged");
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    onPositionChange?.();
+  }
+
+  function reflow() {
+    if (!anchor || dragState?.active) return;
+    if (typeof getComputedStyle === "function" && getComputedStyle(el).display === "none") return;
+    const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    if (cRect.width < 20 || cRect.height < 20 || eRect.width < 1 || eRect.height < 1) return;
+    const pos = projectFloatingPanelAnchor({
+      rx: anchor.rx,
+      ry: anchor.ry,
+      containerWidth: cRect.width,
+      containerHeight: cRect.height,
+      panelWidth: eRect.width,
+      panelHeight: eRect.height,
+      safeInsets: containerSafeInsets(),
+      margin: 8,
+    });
+    applyCoords(pos.left, pos.top);
+  }
+
+  function persistAnchor(next) {
+    anchor = next ? { rx: next.rx, ry: next.ry } : null;
+    try {
+      if (!storageKey) return;
+      if (anchor) localStorage.setItem(storageKey, JSON.stringify(anchor));
+      else localStorage.removeItem(storageKey);
+    } catch {}
+  }
+
+  function reset({ silent = false } = {}) {
+    dragState = null;
+    el.classList.remove("is-dragging", "is-dragged");
+    el.style.left = "";
+    el.style.top = "";
+    persistAnchor(null);
+    onPositionChange?.();
+    if (!silent) showToast(`已恢复${label}默认位置`, 1400);
+  }
+
+  function isDragStartAllowed(target) {
+    if (!target) return false;
+    if (handleEl && (target === handleEl || handleEl.contains?.(target))) return true;
+    if (target.closest?.(interactiveSel)) return false;
+    return target === region || Boolean(region.contains?.(target));
+  }
+
+  region.addEventListener("pointerdown", (evt) => {
+    if (evt.button !== undefined && evt.button !== 0 && evt.pointerType !== "touch") return;
+    if (!isDragStartAllowed(evt.target)) return;
+    const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    dragState = {
+      pointerId: evt.pointerId,
+      startClientX: evt.clientX,
+      startClientY: evt.clientY,
+      startLeft: eRect.left - cRect.left,
+      startTop: eRect.top - cRect.top,
+      panelWidth: eRect.width,
+      panelHeight: eRect.height,
+      active: false,
+    };
+    evt.stopPropagation();
+  });
+
+  region.addEventListener("pointermove", (evt) => {
+    if (!dragState || dragState.pointerId !== evt.pointerId) return;
+    const dx = evt.clientX - dragState.startClientX;
+    const dy = evt.clientY - dragState.startClientY;
+    if (!dragState.active) {
+      if (Math.hypot(dx, dy) < 4) return;
+      dragState.active = true;
+      suppressClick = true;
+      el.classList.add("is-dragging");
+      try { region.setPointerCapture?.(evt.pointerId); } catch {}
+    }
+    evt.preventDefault();
+    evt.stopPropagation();
+    const cRect = container.getBoundingClientRect();
+    const pos = clampFloatingPanelPosition({
+      x: dragState.startLeft + dx,
+      y: dragState.startTop + dy,
+      containerWidth: cRect.width,
+      containerHeight: cRect.height,
+      panelWidth: dragState.panelWidth || el.getBoundingClientRect().width,
+      panelHeight: dragState.panelHeight || el.getBoundingClientRect().height,
+      safeInsets: containerSafeInsets(),
+      margin: 8,
+    });
+    dragState.lastPos = pos;
+    applyCoords(pos.left, pos.top);
+  });
+
+  function finishDrag(evt) {
+    if (!dragState || dragState.pointerId !== evt.pointerId) return;
+    const wasActive = dragState.active;
+    const lastPos = dragState.lastPos;
+    dragState = null;
+    if (wasActive) {
+      el.classList.remove("is-dragging");
+      try { region.releasePointerCapture?.(evt.pointerId); } catch {}
+      if (lastPos) persistAnchor(lastPos);
+      setTimeout(() => { suppressClick = false; }, 0);
+    }
+  }
+  region.addEventListener("pointerup", finishDrag);
+  region.addEventListener("pointercancel", finishDrag);
+  region.addEventListener("click", (evt) => {
+    if (!suppressClick) return;
+    suppressClick = false;
+    evt.preventDefault();
+    evt.stopPropagation();
+  }, true);
+  region.addEventListener("dblclick", (evt) => {
+    if (!isDragStartAllowed(evt.target)) return;
+    if (!anchor && !el.classList.contains("is-dragged")) return;
+    evt.preventDefault();
+    evt.stopPropagation();
+    reset();
+  });
+
+  return {
+    reflow,
+    reset,
+    isDragging: () => Boolean(dragState?.active),
+    hasCustomPosition: () => Boolean(anchor),
+  };
+}
+
+hudDragCtrl = attachFloatingDrag({
+  el: hudEl,
+  container: stageWrap,
+  handleEl: document.getElementById("hudDragHandle"),
+  dragRegionEl: hudEl,
+  storageKey: "clouddive.hud.pos.v1",
+  label: "控制栏",
+  onPositionChange: () => positionTopCallouts(),
+});
+
+voiceStripDragCtrl = attachFloatingDrag({
+  el: voiceStrip,
+  container: stageWrap,
+  handleEl: document.getElementById("voiceDragHandle"),
+  dragRegionEl: document.getElementById("voiceStripHead"),
+  storageKey: "clouddive.voiceStrip.pos.v1",
+  label: "语音条",
+});
+
 // Initial bootstrap
 if (hudEl && typeof ResizeObserver === "function") {
-  const hudResizeObserver = new ResizeObserver(() => positionTopCallouts());
+  const hudResizeObserver = new ResizeObserver(() => {
+    hudDragCtrl.reflow();
+    positionTopCallouts();
+  });
   hudResizeObserver.observe(hudEl);
+}
+if (voiceStrip && typeof ResizeObserver === "function") {
+  const voiceResizeObserver = new ResizeObserver(() => voiceStripDragCtrl.reflow());
+  voiceResizeObserver.observe(voiceStrip);
 }
 if (stageWrap && typeof ResizeObserver === "function") {
   const stageResizeObserver = new ResizeObserver(() => {
     fitCanvas();
     updateHud();
+    hudDragCtrl.reflow();
+    voiceStripDragCtrl.reflow();
   });
   stageResizeObserver.observe(stageWrap);
 }
 fitCanvas();
 updateHud();
+hudDragCtrl.reflow();
+voiceStripDragCtrl.reflow();
 void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {
     if (typeof probe.data.resolutionSwitchable === "boolean") {

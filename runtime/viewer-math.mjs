@@ -406,17 +406,103 @@ export function computeTopCalloutTop({
     const hudLeft = Number(hudRect.left) || 0;
     const hudRight = Number(hudRect.right ?? hudLeft + hudW);
     const hudBottom = Number(hudRect.bottom ?? (Number(hudRect.top) || 0) + hudH);
+    const hudTop = Number(hudRect.top ?? hudBottom - hudH);
     const calloutDesktopW = Math.min(deskW * maxCalloutWidthRatio, maxCalloutWidth);
     const halfScreenW = (calloutDesktopW * scale) / 2;
     const calloutLeft = layout.cx - halfScreenW;
     const calloutRight = layout.cx + halfScreenW;
-    if (calloutRight + gap > hudLeft && calloutLeft - gap < hudRight) {
+    const calloutDefaultTop = Math.max(minViewportTop, rectTop + baseTop * scale);
+    const calloutDefaultBottom = calloutDefaultTop + Math.max(36, 56 * scale);
+    if (
+      calloutRight + gap > hudLeft &&
+      calloutLeft - gap < hudRight &&
+      hudTop < calloutDefaultBottom + gap &&
+      hudBottom + gap > calloutDefaultTop
+    ) {
       minViewportTop = Math.max(minViewportTop, hudBottom + gap);
     }
   }
 
   const neededDesktopTop = minViewportTop > 0 ? Math.ceil((minViewportTop - rectTop) / scale) : baseTop;
   return Math.round(Math.max(baseTop, Math.min(maxTop, neededDesktopTop)));
+}
+
+/**
+ * Clamp a floating panel (such as #hud or #voiceStrip) strictly inside its container bounds
+ * while respecting safe-area insets and returning normalized [0..1] ratios for resize/collapse stability.
+ */
+export function clampFloatingPanelPosition({
+  x = 0,
+  y = 0,
+  containerWidth = 0,
+  containerHeight = 0,
+  panelWidth = 0,
+  panelHeight = 0,
+  safeInsets = null,
+  margin = 8,
+} = {}) {
+  const safeW = Math.max(0, Number(containerWidth) || 0);
+  const safeH = Math.max(0, Number(containerHeight) || 0);
+  const pW = Math.max(0, Number(panelWidth) || 0);
+  const pH = Math.max(0, Number(panelHeight) || 0);
+  const m = Math.max(0, Number(margin) || 0);
+  const insetLeft = Math.max(0, Number(safeInsets?.left) || 0);
+  const insetRight = Math.max(0, Number(safeInsets?.right) || 0);
+  const insetTop = Math.max(0, Number(safeInsets?.top) || 0);
+  const insetBottom = Math.max(0, Number(safeInsets?.bottom) || 0);
+
+  const minLeft = insetLeft + m;
+  const maxLeft = Math.max(minLeft, safeW - pW - insetRight - m);
+  const minTop = insetTop + m;
+  const maxTop = Math.max(minTop, safeH - pH - insetBottom - m);
+
+  const rawX = Number.isFinite(Number(x)) ? Number(x) : minLeft;
+  const rawY = Number.isFinite(Number(y)) ? Number(y) : minTop;
+  const left = Math.round(Math.max(minLeft, Math.min(maxLeft, rawX)));
+  const top = Math.round(Math.max(minTop, Math.min(maxTop, rawY)));
+  const spanX = maxLeft - minLeft;
+  const spanY = maxTop - minTop;
+  const rx = spanX > 0 ? Math.max(0, Math.min(1, (left - minLeft) / spanX)) : 0;
+  const ry = spanY > 0 ? Math.max(0, Math.min(1, (top - minTop) / spanY)) : 0;
+
+  return { left, top, minLeft, maxLeft, minTop, maxTop, rx, ry };
+}
+
+/**
+ * Project a saved normalized [0..1] floating panel anchor back into clamped container pixel coordinates.
+ */
+export function projectFloatingPanelAnchor({
+  rx = 0,
+  ry = 0,
+  containerWidth = 0,
+  containerHeight = 0,
+  panelWidth = 0,
+  panelHeight = 0,
+  safeInsets = null,
+  margin = 8,
+} = {}) {
+  const base = clampFloatingPanelPosition({
+    x: 0,
+    y: 0,
+    containerWidth,
+    containerHeight,
+    panelWidth,
+    panelHeight,
+    safeInsets,
+    margin,
+  });
+  const clampedRx = Math.max(0, Math.min(1, Number.isFinite(Number(rx)) ? Number(rx) : 0));
+  const clampedRy = Math.max(0, Math.min(1, Number.isFinite(Number(ry)) ? Number(ry) : 0));
+  return clampFloatingPanelPosition({
+    x: base.minLeft + clampedRx * (base.maxLeft - base.minLeft),
+    y: base.minTop + clampedRy * (base.maxTop - base.minTop),
+    containerWidth,
+    containerHeight,
+    panelWidth,
+    panelHeight,
+    safeInsets,
+    margin,
+  });
 }
 
 /**
