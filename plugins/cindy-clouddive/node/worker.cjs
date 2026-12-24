@@ -1,9 +1,12 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.1.0).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.2.0).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
-//   - Only consumes Host-injected `request.cindy.secrets` on manifest-allowlisted methods;
+//   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
+//     at 0700/0600 and decoupled from ~/.config/clouddive.
+//   - Only consumes Host-injected `request.cindy.secrets` on manifest-allowlisted methods
+//     (with optional fallback to explicitly configured local-vault via vault-provider.cjs);
 //     never accepts secret values from `params`, never caches/logs/returns secret values.
 //   - All CNB Git pushes use an isolated 0700 temp dir + 0700 GIT_ASKPASS script,
 //     always cleaned up in finally, with token scrubbing on all diagnostics.
@@ -19,6 +22,7 @@ const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
+const vaultProvider = require('./vault-provider.cjs');
 
 const ALLOWED_CONFIG_KEYS = new Set([
   'CLOUDDIVE_BACKEND',
@@ -1301,6 +1305,28 @@ function writeWorkdirTextFile({ workdir, localPath, content } = {}) {
 // JSON-RPC 2.0 Dispatcher
 // ---------------------------------------------------------------------------
 
+async function resolveOperationSecrets(hostSecrets, keys, pluginHomeOverride) {
+  const merged = {};
+  for (const k of keys) {
+    const val = hostSecrets && typeof hostSecrets[k] === 'string' ? hostSecrets[k].trim() : '';
+    if (val) merged[k] = val;
+  }
+  const missing = keys.filter((k) => !merged[k]);
+  if (missing.length === 0) return merged;
+  try {
+    const provider = vaultProvider.createVaultProvider({ pluginHome: pluginHomeOverride });
+    if (provider.provider === 'local-vault') {
+      for (const k of missing) {
+        try {
+          const v = await provider.getSecret(k);
+          if (typeof v === 'string' && v.trim()) merged[k] = v.trim();
+        } catch {}
+      }
+    }
+  } catch {}
+  return merged;
+}
+
 async function handleRpcMethod(method, params, cindyMeta = null) {
   const secrets = cindyMeta && typeof cindyMeta.secrets === 'object' ? cindyMeta.secrets : {};
   switch (method) {
@@ -1312,20 +1338,56 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
         hasGit: Boolean(findExecutableOnPath('git')),
         hasGh: Boolean(findExecutableOnPath('gh')),
       };
+    case 'plugin/init_home':
+      vaultProvider.initPluginHome({
+        pluginHome: params?.pluginHome,
+        pluginVersion: params?.pluginVersion || '1.2.0',
+      });
+      return vaultProvider.getPluginHomeStatus({
+        pluginHome: params?.pluginHome,
+        pluginVersion: params?.pluginVersion || '1.2.0',
+      });
+    case 'plugin/home_status':
+      return vaultProvider.getPluginHomeStatus({
+        pluginHome: params?.pluginHome,
+        ensureInit: Boolean(params?.ensureInit),
+        pluginVersion: params?.pluginVersion || '1.2.0',
+      });
+    case 'plugin/sync_profiles':
+      return vaultProvider.syncPluginProfiles({
+        pluginHome: params?.pluginHome,
+        profiles: params?.profiles,
+        defaultProfileId: params?.defaultProfileId,
+        pluginVersion: params?.pluginVersion || '1.2.0',
+      });
+    case 'vault/status':
+    case 'vault/health_check': {
+      const provider = vaultProvider.createVaultProvider({ pluginHome: params?.pluginHome });
+      const status = await provider.status();
+      return vaultProvider.redactVaultSummary(status);
+    }
     case 'local/scan_clouddive_home':
       return scanCloudDiveHome(params?.homeDir);
     case 'local/read_workdir_file':
       return readWorkdirTextFile(params || {});
     case 'local/write_workdir_file':
       return writeWorkdirTextFile(params || {});
-    case 'cnb/bootstrap_repo':
-      return opCnbBootstrapRepo(params || {}, secrets);
-    case 'cnb/sync_secrets':
-      return opCnbSyncSecrets(params || {}, secrets);
-    case 'cnb/patch_spec':
-      return opCnbPatchSpec(params || {}, secrets);
-    case 'github/sync_secrets':
-      return opGithubSyncSecrets(params || {}, secrets);
+    case 'cnb/bootstrap_repo': {
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], params?._testPluginHome);
+      return opCnbBootstrapRepo(params || {}, eff);
+    }
+    case 'cnb/sync_secrets': {
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], params?._testPluginHome);
+      return opCnbSyncSecrets(params || {}, eff);
+    }
+    case 'cnb/patch_spec': {
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], params?._testPluginHome);
+      return opCnbPatchSpec(params || {}, eff);
+    }
+    case 'github/sync_secrets': {
+      const eff = await resolveOperationSecrets(secrets, ['gateway_sync_token', 'archive_key', 'github_sync_pat'], params?._testPluginHome);
+      return opGithubSyncSecrets(params || {}, eff);
+    }
     case 'templates/render_devcontainer':
       return { ok: true, content: renderGithubDevcontainerJson(params || {}) };
     default: {
@@ -1403,4 +1465,5 @@ module.exports = {
   opCnbPatchSpec,
   opGithubSyncSecrets,
   handleRpcMethod,
+  vaultProvider,
 };

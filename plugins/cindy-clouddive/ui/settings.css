@@ -252,12 +252,49 @@ html, body {
   margin-top: 8px;
 }
 
+.cd-details-top {
+  margin-top: 0;
+}
+
 .cd-summary {
   cursor: pointer;
   font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary, rgba(128, 128, 128, 0.92));
   user-select: none;
+}
+
+.cd-summary-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary, inherit);
+}
+
+.cd-advanced-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.cd-sub-box {
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.2));
+  border-radius: 10px;
+  padding: 11px 12px;
+}
+
+.cd-inline-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cd-kv-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  margin: 6px 0 8px;
 }
 
 .cd-details-body {

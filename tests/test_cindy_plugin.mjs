@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -11,6 +12,7 @@ const require = createRequire(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'cindy-clouddive');
 const workerMod = require(path.join(PLUGIN_DIR, 'node', 'worker.cjs'));
+const vaultMod = require(path.join(PLUGIN_DIR, 'node', 'vault-provider.cjs'));
 
 function readJson(relPath) {
   return JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, relPath), 'utf8'));
@@ -27,11 +29,11 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v1.1.0, assets, templates, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v1.2.0, assets, templates, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '1.1.0');
+  assert.equal(manifest.version, '1.2.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
   assert.equal(manifest.entry, 'main.js');
@@ -95,6 +97,8 @@ test('manifest v1.1.0, assets, templates, mcpApps, secretBindings, manuals, and 
     manifest.mainView.html,
     manifest.mainView.navIcon,
     manifest.node.entry,
+    'node/vault-provider.cjs',
+    'docs/LOCAL_VAULT_CONTRACT.md',
     uiRes[0].file,
     'templates/cnb.yml',
     'templates/web_trigger.yml',
@@ -401,7 +405,7 @@ test('node/worker.cjs speaks JSON-RPC 2.0 over stdio', async () => {
   assert.equal(replies[1].error.code, -32601);
 });
 
-function createBrainHarness({ kvInitial = {}, fetchHandler, nodeHandler, previewHandler } = {}) {
+function createBrainHarness({ kvInitial = {}, secretsInitial = null, fetchHandler, nodeHandler, previewHandler } = {}) {
   let kvStore = structuredClone(kvInitial);
   let hostListener = null;
   const sentMessages = [];
@@ -442,6 +446,12 @@ function createBrainHarness({ kvInitial = {}, fetchHandler, nodeHandler, preview
           return { ok: true, status: 204, json: async () => ({}) };
         }
         return { ok: true, status: 200, json: async () => structuredClone(kvStore) };
+      }
+      if (url === '/secrets') {
+        if (secretsInitial === null) {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        return { ok: true, status: 200, json: async () => structuredClone(secretsInitial) };
       }
       throw new Error(`Unexpected sandbox fetch: ${url}`);
     },
@@ -860,4 +870,407 @@ test('main.js enforces private repo check, deposits screenshots, and guards read
   });
   assert.equal(roRes.resMsg.ok, false);
   assert.equal(roRes.resMsg.errorCode, 'WORKDIR_READ_ONLY');
+});
+
+// ---------------------------------------------------------------------------
+// v1.2.0 Tests: Independent Plugin Home, VaultProvider, Onboarding & Zero-CLI
+// ---------------------------------------------------------------------------
+
+test('independent plugin home initializes with 0700/0600 permissions, respects CLOUDDIVE_PLUGIN_HOME, and never stores secrets', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-plugin-home-test-'));
+  const isolatedHome = path.join(tmpBase, 'my-plugin-home');
+  const prevEnv = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = isolatedHome;
+
+  try {
+    assert.equal(vaultMod.resolvePluginHomePath(), path.resolve(isolatedHome));
+
+    const beforeStatus = await workerMod.handleRpcMethod('plugin/home_status', {});
+    assert.equal(beforeStatus.initialized, false);
+    assert.equal(beforeStatus.activeVaultProvider, 'cindy-vault');
+    assert.equal(beforeStatus.envOverrideActive, true);
+
+    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '1.2.0' });
+    assert.equal(initStatus.ok, true);
+    assert.equal(initStatus.initialized, true);
+    assert.equal(initStatus.permissionsOk, true);
+    assert.equal(initStatus.schemaVersion, 1);
+    assert.equal(initStatus.activeVaultProvider, 'cindy-vault');
+    assert.equal(initStatus.vaultHealthy, true);
+
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(isolatedHome).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'profiles')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'vault')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'state')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'manifest.json')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'vault', 'provider.json')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'profiles', 'index.json')).mode & 0o777, 0o600);
+    }
+
+    const manifestDoc = JSON.parse(fs.readFileSync(path.join(isolatedHome, 'manifest.json'), 'utf8'));
+    assert.equal(manifestDoc.schemaVersion, 1);
+    assert.equal(manifestDoc.pluginId, 'clouddive');
+    assert.equal(manifestDoc.activeVaultProvider, 'cindy-vault');
+
+    // sync_profiles strips secret-like fields cleanly
+    const syncRes = await workerMod.handleRpcMethod('plugin/sync_profiles', {
+      defaultProfileId: 'cnb-main',
+      profiles: [
+        {
+          id: 'cnb-main',
+          label: 'CNB Main',
+          backend: 'cnb',
+          repo: 'acme/desk-private',
+          cpus: 4,
+          resolution: '1920x1080',
+          cnb_token: 'SHOULD_NEVER_PERSIST',
+          secret: 'ALSO_STRIPPED',
+        },
+      ],
+    });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.profileCount, 1);
+    const profilesRaw = fs.readFileSync(path.join(isolatedHome, 'profiles', 'index.json'), 'utf8');
+    assert.doesNotMatch(profilesRaw, /SHOULD_NEVER_PERSIST|ALSO_STRIPPED/);
+    assert.match(profilesRaw, /acme\/desk-private/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevEnv;
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('VaultProvider supports default cindy-vault, file-encrypted AES-256-GCM round-trip, local-http loopback guard, exec-bridge, and traversal/symlink rejection', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-vault-test-'));
+  const homeDir = path.join(tmpBase, 'plugin-home');
+  const outsideFile = path.join(tmpBase, 'outside-secret.enc');
+  fs.writeFileSync(outsideFile, 'do-not-touch');
+
+  try {
+    vaultMod.initPluginHome({ pluginHome: homeDir });
+
+    // 1. Default cindy-vault
+    const defProv = vaultMod.createVaultProvider({ pluginHome: homeDir });
+    assert.equal(defProv.provider, 'cindy-vault');
+    const defStatus = await defProv.status();
+    assert.equal(defStatus.ok, true);
+    assert.equal(defStatus.healthy, true);
+    await assert.rejects(() => defProv.setSecret('cnb_token', 'val'), /cindy-vault is managed by Cindy Host/);
+
+    // 2. file-encrypted AES-256-GCM round-trip + ciphertext check + tamper/wrong-passphrase check
+    const providerPath = path.join(homeDir, 'vault', 'provider.json');
+    fs.writeFileSync(
+      providerPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        provider: 'local-vault',
+        mode: 'file-encrypted',
+        file: 'vault/secrets.enc',
+        passphraseEnv: 'TEST_CLOUDDIVE_VAULT_PASS',
+      }),
+      { mode: 0o600 },
+    );
+    const pass = 'ultra-strong-test-passphrase-2026!';
+    const encProv = vaultMod.createVaultProvider({ pluginHome: homeDir, passphrase: pass });
+    await encProv.setSecret('cnb_token', 'cnb-plaintext-value-9988776655');
+    await encProv.setSecret('clouddive_api_token', 'gw-plaintext-value-1122334455');
+
+    const encFilePath = path.join(homeDir, 'vault', 'secrets.enc');
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(encFilePath).mode & 0o777, 0o600);
+    }
+    const rawOnDisk = fs.readFileSync(encFilePath, 'utf8');
+    assert.doesNotMatch(rawOnDisk, /cnb-plaintext-value-9988776655/);
+    assert.doesNotMatch(rawOnDisk, /gw-plaintext-value-1122334455/);
+    assert.match(rawOnDisk, /aes-256-gcm/);
+
+    assert.equal(await encProv.getSecret('cnb_token'), 'cnb-plaintext-value-9988776655');
+    assert.equal(await encProv.getSecret('clouddive_api_token'), 'gw-plaintext-value-1122334455');
+    assert.equal(await encProv.getSecret('archive_key'), null);
+
+    const encStatus = await encProv.status();
+    assert.equal(encStatus.healthy, true);
+    assert.equal(encStatus.keys.cnb_token, true);
+    assert.equal(encStatus.keys.clouddive_api_token, true);
+    assert.equal(encStatus.keys.archive_key, false);
+    assert.doesNotMatch(JSON.stringify(encStatus), /plaintext-value/);
+
+    // Wrong passphrase fails closed
+    const badPassProv = vaultMod.createVaultProvider({ pluginHome: homeDir, passphrase: 'wrong-password' });
+    await assert.rejects(() => badPassProv.getSecret('cnb_token'), /decrypt/i);
+
+    // Delete works
+    await encProv.deleteSecret('cnb_token');
+    assert.equal(await encProv.getSecret('cnb_token'), null);
+
+    // 3. Path traversal & symlink escape rejection
+    fs.writeFileSync(
+      providerPath,
+      JSON.stringify({ schemaVersion: 1, provider: 'local-vault', mode: 'file-encrypted', file: '../outside-secret.enc' }),
+      { mode: 0o600 },
+    );
+    const travProv = vaultMod.createVaultProvider({ pluginHome: homeDir, passphrase: pass });
+    await assert.rejects(() => travProv.getSecret('cnb_token'), /escapes|forbidden/i);
+
+    const symlinkVaultFile = path.join(homeDir, 'vault', 'escape.enc');
+    fs.symlinkSync(outsideFile, symlinkVaultFile);
+    fs.writeFileSync(
+      providerPath,
+      JSON.stringify({ schemaVersion: 1, provider: 'local-vault', mode: 'file-encrypted', file: 'vault/escape.enc' }),
+      { mode: 0o600 },
+    );
+    const symProv = vaultMod.createVaultProvider({ pluginHome: homeDir, passphrase: pass });
+    await assert.rejects(() => symProv.getSecret('cnb_token'), /symlink/i);
+
+    // Symlink pluginHome itself rejected
+    const symHome = path.join(tmpBase, 'sym-home');
+    fs.symlinkSync(homeDir, symHome);
+    assert.throws(() => vaultMod.initPluginHome({ pluginHome: symHome }), /symlink/i);
+
+    // 4. local-http loopback-only enforcement + real loopback mock server + redirect refusal
+    for (const badUrl of [
+      'https://vault.evil.example.com',
+      'http://192.168.1.50:8200',
+      'http://169.254.169.254/latest',
+      'http://0.0.0.0:8200',
+      'http://localhost.evil.com:8200',
+      'http://user:pass@127.0.0.1:8200',
+    ]) {
+      assert.throws(() => vaultMod.assertLoopbackVaultEndpoint(badUrl), /loopback|credentials/i, `Should reject ${badUrl}`);
+    }
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/v1/sys/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ initialized: true, sealed: false }));
+        return;
+      }
+      if (req.url === '/v1/secret/data/clouddive/cnb_token') {
+        if (req.headers['x-vault-token'] !== 'loopback-auth-tok') {
+          res.writeHead(403);
+          res.end('{}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: { data: { value: 'cnb-from-http-vault-123456' } } }));
+        return;
+      }
+      if (req.url === '/v1/secret/data/clouddive/archive_key') {
+        res.writeHead(302, { Location: 'https://evil.example.com/steal' });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const prevTok = process.env.TEST_LOCAL_VAULT_TOK;
+    process.env.TEST_LOCAL_VAULT_TOK = 'loopback-auth-tok';
+
+    try {
+      fs.writeFileSync(
+        providerPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          provider: 'local-vault',
+          mode: 'local-http',
+          endpoint: `http://127.0.0.1:${port}`,
+          tokenEnv: 'TEST_LOCAL_VAULT_TOK',
+        }),
+        { mode: 0o600 },
+      );
+      const httpProv = vaultMod.createVaultProvider({ pluginHome: homeDir });
+      const hRes = await httpProv.checkHealth();
+      assert.equal(hRes.healthy, true);
+      assert.equal(await httpProv.getSecret('cnb_token'), 'cnb-from-http-vault-123456');
+      await assert.rejects(() => httpProv.getSecret('archive_key'), /redirect/i);
+
+      const stRes = await httpProv.status();
+      assert.equal(stRes.healthy, true);
+      assert.equal(stRes.keys.cnb_token, true);
+      assert.equal(stRes.keys.archive_key, false);
+      assert.doesNotMatch(JSON.stringify(stRes), /cnb-from-http-vault-123456/);
+    } finally {
+      server.close();
+      if (prevTok === undefined) delete process.env.TEST_LOCAL_VAULT_TOK;
+      else process.env.TEST_LOCAL_VAULT_TOK = prevTok;
+    }
+
+    // 5. exec-bridge disabled by default & allowlist guard
+    const fakeBridge = path.join(homeDir, 'vault', 'bridge.js');
+    fs.writeFileSync(
+      fakeBridge,
+      `#!${process.execPath}\nconst fs=require('fs');const req=JSON.parse(fs.readFileSync(0,'utf8'));\n` +
+        `if(req.op==='health') console.log(JSON.stringify({ok:true,healthy:true,detail:'bridge ok'}));\n` +
+        `else if(req.op==='status') console.log(JSON.stringify({ok:true,healthy:true,keys:{cnb_token:true}}));\n` +
+        `else if(req.op==='get'&&req.key==='cnb_token') console.log(JSON.stringify({ok:true,value:'bridge-cnb-val-99'}));\n` +
+        `else console.log(JSON.stringify({ok:false}));\n`,
+      { mode: 0o700 },
+    );
+    fs.writeFileSync(
+      providerPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        provider: 'local-vault',
+        mode: 'exec-bridge',
+        command: fakeBridge,
+        allowedCommands: [fakeBridge],
+      }),
+      { mode: 0o600 },
+    );
+    const disabledExec = vaultMod.createVaultProvider({ pluginHome: homeDir });
+    assert.equal((await disabledExec.checkHealth()).healthy, false);
+    await assert.rejects(() => disabledExec.getSecret('cnb_token'), /disabled/i);
+
+    fs.writeFileSync(
+      providerPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        provider: 'local-vault',
+        mode: 'exec-bridge',
+        enabled: true,
+        command: fakeBridge,
+        allowedCommands: [fakeBridge],
+      }),
+      { mode: 0o600 },
+    );
+    const enabledExec = vaultMod.createVaultProvider({ pluginHome: homeDir });
+    assert.equal((await enabledExec.checkHealth()).healthy, true);
+    assert.equal(await enabledExec.getSecret('cnb_token'), 'bridge-cnb-val-99');
+    const execSt = await enabledExec.status();
+    assert.equal(execSt.keys.cnb_token, true);
+    assert.doesNotMatch(JSON.stringify(execSt), /bridge-cnb-val-99/);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('doctor and clouddive_status return full redacted readiness (no tail/plaintext) and zero-CLI guidance on empty profiles', async () => {
+  const secretsMock = [
+    { key: 'cnb_token', saved: false },
+    { key: 'github_token', saved: false, hostSource: 'gh-cli', hostAvailable: true },
+    { key: 'clouddive_api_token', saved: true, tail: '9f8e' },
+    { key: 'archive_key', saved: false },
+    { key: 'cnb_git_token', saved: false },
+    { key: 'gateway_sync_token', saved: true, tail: '9f8e' },
+    { key: 'github_sync_pat', saved: false },
+  ];
+
+  const harness = createBrainHarness({
+    kvInitial: { default_backend: 'cnb', profiles: [] },
+    secretsInitial: secretsMock,
+    nodeHandler: async (req) => {
+      if (req.method === 'plugin/home_status') {
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            path: '/tmp/isolated/.clouddive-plugin',
+            initialized: true,
+            permissionsOk: true,
+            schemaVersion: 1,
+            activeVaultProvider: 'cindy-vault',
+            vaultMode: 'host-safe-storage',
+            vaultHealthy: true,
+            vault: { ok: true, provider: 'cindy-vault', mode: 'host-safe-storage', healthy: true, keys: {} },
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async () => ({ ok: true, status: 404, body: '{}' }),
+  });
+
+  // 1. clouddive_status with empty profiles does NOT throw and returns full redacted readiness
+  const stRes = await harness.callTool('clouddive_status', {});
+  assert.equal(stRes.resMsg.ok, true);
+  const st = JSON.parse(JSON.stringify(stRes.resMsg.result));
+  assert.equal(st.configured, false);
+  assert.deepEqual(st.backends.cnb, { tokenReady: false, gitSyncReady: false, hasProfile: false, ready: false });
+  assert.deepEqual(st.backends.github, { ghCliAvailable: true, patReady: false, hasProfile: false, ready: false });
+  assert.deepEqual(st.secrets, {
+    cnb_token: false,
+    github_token: false,
+    clouddive_api_token: true,
+    archive_key: false,
+    cnb_git_token: false,
+    gateway_sync_token: true,
+  });
+  assert.equal(st.pluginHome.path, '/tmp/isolated/.clouddive-plugin');
+  assert.equal(st.pluginHome.activeVaultProvider, 'cindy-vault');
+  assert.equal(st.nextStep.code, 'SETUP_CNB_TOKEN');
+  assert.equal(st.nextStep.forbidConnectAccountForCnb, true);
+  assert.equal(st.nextStep.zeroCliRequired, true);
+  assert.match(st.nextStep.summary, /connect_account/);
+  assert.match(st.nextStep.summary, /get_settings_link/);
+  assert.doesNotMatch(JSON.stringify(st), /9f8e/, 'Must never leak secret tail');
+  assert.doesNotMatch(JSON.stringify(st), /\.config\/clouddive/, 'Must never assume CLI ~/.config/clouddive');
+
+  // 2. doctor with empty profiles returns full redacted readiness too
+  const docRes = await harness.callTool('clouddive_manage', { operation: 'doctor' });
+  assert.equal(docRes.resMsg.ok, true);
+  const doc = JSON.parse(JSON.stringify(docRes.resMsg.result));
+  assert.equal(doc.ok, false);
+  assert.equal(doc.configured, false);
+  assert.deepEqual(doc.backends, st.backends);
+  assert.deepEqual(doc.secrets, st.secrets);
+  assert.equal(doc.pluginHome.activeVaultProvider, 'cindy-vault');
+  assert.equal(doc.nextStep.code, 'SETUP_CNB_TOKEN');
+  assert.ok(doc.checks.some((c) => c.id === 'secrets'));
+  assert.ok(doc.checks.some((c) => c.id === 'plugin_home' && c.ok === true));
+  assert.ok(doc.checks.some((c) => c.id === 'profile' && c.ok === false));
+  assert.doesNotMatch(JSON.stringify(doc), /9f8e/, 'Doctor must never leak secret tail');
+
+  // 3. When CNB token & git sync are saved, nextStep advances directly to INIT_PRIVATE_REPO
+  secretsMock[0].saved = true;
+  secretsMock[4].saved = true;
+  const doc2 = (await harness.callTool('clouddive_manage', { operation: 'doctor' })).resMsg.result;
+  assert.equal(doc2.backends.cnb.tokenReady, true);
+  assert.equal(doc2.backends.cnb.gitSyncReady, true);
+  assert.equal(doc2.nextStep.code, 'INIT_PRIVATE_REPO');
+  assert.match(doc2.nextStep.summary, /connect_account/);
+});
+
+test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design and forbid connect_account for CNB', () => {
+  const gettingStarted = fs.readFileSync(path.join(PLUGIN_DIR, 'manual', 'getting-started', 'MANUAL.md'), 'utf8');
+  assert.match(gettingStarted, /严禁调用 `connect_account`|禁止.*connect_account/);
+  assert.match(gettingStarted, /get_settings_link/);
+  assert.match(gettingStarted, /无需安装 `clouddive` CLI/);
+  assert.match(gettingStarted, /\.clouddive-plugin/);
+
+  const automationManual = fs.readFileSync(path.join(PLUGIN_DIR, 'manual', 'automation', 'MANUAL.md'), 'utf8');
+  assert.match(automationManual, /严禁调用 `connect_account`/);
+  assert.match(automationManual, /get_settings_link/);
+
+  const manifest = readJson('ghost.json');
+  const statusTool = manifest.tools.find((t) => t.name === 'clouddive_status');
+  const manageTool = manifest.tools.find((t) => t.name === 'clouddive_manage');
+  assert.match(statusTool.description, /connect_account/);
+  assert.match(manageTool.description, /connect_account/);
+
+  // Main workspace & statusbar quick-browser must NOT force ~/.config/clouddive or CLI import
+  const wsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workspace.html'), 'utf8');
+  const wsJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workspace.js'), 'utf8');
+  const quickHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'quick-browser.html'), 'utf8');
+  for (const [name, content] of [
+    ['ui/workspace.html', wsHtml],
+    ['ui/workspace.js', wsJs],
+    ['ui/quick-browser.html', quickHtml],
+  ]) {
+    assert.doesNotMatch(content, /\.config\/clouddive/, `${name} must not mention ~/.config/clouddive`);
+    assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
+  }
+
+  // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
+  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
+  const advStart = setHtml.indexOf('id="advanced-migration-details"');
+  const importIdx = setHtml.indexOf('id="btn-import-cli"');
+  assert.ok(advStart > 0, 'settings.html must have collapsed advanced-migration-details section');
+  assert.ok(importIdx > advStart, 'btn-import-cli must be tucked inside advanced-migration-details');
+  assert.match(setHtml, /id="btn-init-plugin-home"/);
+  assert.match(setHtml, /id="btn-check-vault"/);
+  assert.doesNotMatch(setHtml.slice(0, advStart), /\.config\/clouddive/, 'Main settings sections must not mention ~/.config/clouddive');
 });

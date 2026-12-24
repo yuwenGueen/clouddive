@@ -8,17 +8,15 @@
   const STRINGS = {
     'zh-CN': {
       title: 'CloudDive 云桌面控制台',
-      subtitle: 'Cindy 内置远程浏览器与 CNB / GitHub Codespaces 持久化 Linux 桌面总控台。',
-      btn_init_toggle: '+ 一键初始化私有仓',
-      btn_import: '导入本机 CLI 档案',
-      btn_importing: '正在导入…',
+      subtitle: '无需安装 CLI，在 Cindy 内按需拉起持久化 Linux 云桌面与内置远程浏览器。',
+      btn_init_toggle: '+ 新建 / 初始化云桌面',
       btn_refresh: '刷新状态',
       btn_refreshing: '刷新中…',
       btn_close: '关闭',
       ph_url_go: '输入任意网址回车直达云端 Chrome（休眠自动唤醒，如 github.com）',
       btn_url_go: '直达浏览',
       btn_url_going: '正在打开…',
-      init_panel_title: '零 CLI 一键初始化私有运行仓',
+      init_panel_title: '新建 / 初始化云桌面私有运行仓',
       f_backend: '云端后端',
       f_owner: '组织 / 用户名 (Owner)',
       btn_discover: '自动识别',
@@ -48,12 +46,10 @@
       btn_archives: '存档历史',
       btn_doctor: '体检',
       btn_ext_open: '在外部浏览器打开 ↗',
-      empty_title: '尚未配置 CloudDive 私有运行仓档案',
-      empty_desc: '点击下方一键初始化私有运行仓（支持 CNB / GitHub），或导入本机 ~/.config/clouddive 档案。',
+      empty_title: '开启你的第一台 CloudDive 云桌面',
+      empty_desc: '2 步即可开机（无需安装任何命令行工具）：1) 在「插件 → CloudDive 云桌面」设置页保存 CNB 令牌或 GitHub 凭证；2) 点击下方按钮一键创建并初始化私有运行仓。',
       archives_header: (id, tag) => `${id} · 远端加密快照（${tag}）`,
       archives_empty: '当前 Release 中暂无加密存档文件。',
-      banner_import_ok: (n) => `已同步 ${n} 个本机 CLI 档案。请确认已在「插件 → CloudDive 云桌面」设置页配置对应凭证。`,
-      banner_import_none: '未在本机 ~/.config/clouddive 找到档案，可直接点击上方「+ 一键初始化私有仓」。',
       banner_saved: (id) => `${id} 加密存档完成。`,
       banner_down: (id) => `${id} 已存档并销毁云端实例。`,
       banner_resized: (id, r) => `${id} 已无重启热切至 ${r}。`,
@@ -67,17 +63,15 @@
     },
     en: {
       title: 'CloudDive Workspace Console',
-      subtitle: 'Built-in remote browser & persistent CNB / GitHub Codespaces Linux desktop hub inside Cindy.',
-      btn_init_toggle: '+ One-Click Init Repo',
-      btn_import: 'Import Local CLI Profiles',
-      btn_importing: 'Importing…',
+      subtitle: 'Zero-CLI persistent Linux cloud desktop & built-in remote browser hub inside Cindy.',
+      btn_init_toggle: '+ New / Init Cloud Desktop',
       btn_refresh: 'Refresh',
       btn_refreshing: 'Refreshing…',
       btn_close: 'Close',
       ph_url_go: 'Enter any URL to open in cloud Chrome (auto-wakes if sleeping, e.g. github.com)',
       btn_url_go: 'Open URL',
       btn_url_going: 'Opening…',
-      init_panel_title: 'Zero-CLI One-Click Private Runner Setup',
+      init_panel_title: 'Create / Initialize Private Cloud Desktop Repo',
       f_backend: 'Backend',
       f_owner: 'Owner / Org',
       btn_discover: 'Detect',
@@ -107,12 +101,10 @@
       btn_archives: 'Archives',
       btn_doctor: 'Doctor',
       btn_ext_open: 'Open in External Browser ↗',
-      empty_title: 'No CloudDive Runner Profiles Configured',
-      empty_desc: 'Run One-Click Init below (CNB or GitHub) or import profiles from ~/.config/clouddive.',
+      empty_title: 'Launch Your First CloudDive Desktop',
+      empty_desc: '2 quick steps with zero CLI required: 1) Save your CNB token or GitHub credentials in Plugins → CloudDive Desktop Settings; 2) Click below to create & initialize your private runner repository.',
       archives_header: (id, tag) => `${id} · Encrypted Archives (${tag})`,
       archives_empty: 'No encrypted archives found in this release tag yet.',
-      banner_import_ok: (n) => `Imported ${n} local CLI profile(s). Make sure tokens are saved in Plugins → CloudDive Desktop Settings.`,
-      banner_import_none: 'No profiles found in ~/.config/clouddive. Use One-Click Init above.',
       banner_saved: (id) => `Encrypted archive saved for ${id}.`,
       banner_down: (id) => `${id} saved and destroyed cleanly.`,
       banner_resized: (id, r) => `${id} live-resized to ${r}.`,
@@ -344,28 +336,6 @@
     }
   }
 
-  async function runImport() {
-    const p = pack();
-    const btn = document.getElementById('btn-import');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = p.btn_importing;
-    }
-    try {
-      const res = await rpcCall('ui/import_local_cli', {}, 25000);
-      if (res?.found > 0) showBanner(p.banner_import_ok(res.found), 'ok');
-      else showBanner(p.banner_import_none, '');
-      await refreshStatuses();
-    } catch (err) {
-      showBanner(err instanceof Error ? err.message : String(err), 'err');
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = p.btn_import;
-      }
-    }
-  }
-
   function handlePreviewFeedback(res, id, url = '') {
     const p = pack();
     if (res && res.previewOpened === false && res.viewerUrl) {
@@ -443,13 +413,7 @@
         const panel = document.getElementById('ws-init-panel');
         if (panel) panel.hidden = false;
       });
-      const btnImp = document.createElement('button');
-      btnImp.type = 'button';
-      btnImp.className = 'cd-btn cd-btn-secondary';
-      btnImp.textContent = p.btn_import;
-      btnImp.addEventListener('click', () => { void runImport(); });
       acts.appendChild(btnInit);
-      acts.appendChild(btnImp);
       empty.appendChild(h);
       empty.appendChild(desc);
       empty.appendChild(acts);
@@ -744,7 +708,6 @@
 
   // Bind top-level controls
   document.getElementById('btn-refresh')?.addEventListener('click', () => { void refreshStatuses(); });
-  document.getElementById('btn-import')?.addEventListener('click', () => { void runImport(); });
   document.getElementById('btn-close-archives')?.addEventListener('click', () => {
     const panel = document.getElementById('archives-panel');
     if (panel) panel.hidden = true;

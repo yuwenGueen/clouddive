@@ -3,9 +3,9 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "1.1.0",
-  "releaseNotes": "v1.1.0 新增插件内零 CLI 一键初始化 CNB / GitHub 私有运行仓与密钥同步；default_cpus、default_resolution（含 auto）与 auto_overlay 动态真生效；新增 Cindy 状态栏右侧快捷远程浏览器弹层与 Viewer 远程浏览器地址栏体验。本次更新新增了受限方法级 Node 凭证绑定（仅用于 CNB Git 建仓/改配及远端密钥同步）与任务状态栏交互视图上下文读取，更新时请按提示复核权限。",
-  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面、AI 操控与扫码交接。",
+  "version": "1.2.0",
+  "releaseNotes": "v1.2.0 面向纯新用户（零 CLI）重构首次配置体验并建立独立插件目录与本地 Vault 接入底座：\n1. 修复新手引导 Bug：明确禁止配置 CNB 时调用 connect_account（消除误弹 GitHub 登录窗问题）；clouddive_status 与 doctor 即使在空档案下也返回完整脱敏的双后端凭证就绪态、独立插件目录状态与精准零 CLI 下一步指引。\n2. 纯新用户零 CLI 视角重塑：移除工作台顶栏、空态卡片和状态栏弹层中的 CLI 导入前置引导，旧版 ~/.config/clouddive 迁移下沉至设置页底部折叠区「高级与迁移（可选）」。\n3. 建立独立插件本机目录（默认 ~/.clouddive-plugin，支持 CLOUDDIVE_PLUGIN_HOME 覆盖，严格 0700/0600 权限）与可插拔 VaultProvider 抽象层（默认沿用 Cindy 内置加密保险库，支持后续接入本地 AES-256-GCM 加密文件、回环 HTTP Vault 或白名单 exec-bridge）。\n本次更新未新增任何权限声明。",
+  "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
   "readme": {
@@ -60,9 +60,9 @@
       },
       {
         "key": "github_token",
-        "label": "GitHub 凭证（优先复用本机 gh CLI）",
+        "label": "GitHub 凭证（仅 GitHub 后端使用，优先复用本机 gh）",
         "source": "gh-cli",
-        "hint": "本机已登录 gh CLI 时自动复用；未登录时可在此填入含 repo 与 codespace 权限的备用 PAT。",
+        "hint": "仅在使用 GitHub Codespaces 后端时需要（使用 CNB 后端请留空，且勿触发 GitHub 登录）。本机已登录 gh CLI 时自动复用；未登录时可在折叠区填入含 repo 与 codespace 权限的备用 PAT。",
         "url": "https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive",
         "inject": {
           "header": "Authorization",
@@ -147,7 +147,7 @@
       {
         "dir": "manual/getting-started",
         "name": "getting-started",
-        "description": "CloudDive 插件零 CLI 一键建仓初始化、CNB 与 GitHub 双后端切换、规格动态调优及体检排障。"
+        "description": "零 CLI 纯新用户 2 步上手、CNB 配置严禁调用 connect_account 规则、独立插件目录与本地 Vault 接入底座及规格调优。"
       },
       {
         "dir": "manual/automation",
@@ -285,7 +285,7 @@
   "tools": [
     {
       "name": "clouddive_up",
-      "description": "按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。",
+      "description": "按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -349,7 +349,7 @@
     },
     {
       "name": "clouddive_status",
-      "description": "只读查询当前 CloudDive 云桌面运行状态、分辨率、CPU、闲置倒计时、控制权归属、存档恢复状态、镜像版本漂移及已配置档案列表。",
+      "description": "只读查询 CloudDive 云桌面运行状态、分辨率、CPU、闲置倒计时、控制权归属、存档恢复状态、镜像版本漂移与档案列表；即使尚未配置任何档案也始终返回脱敏的双后端凭证就绪态（backends、secrets）、独立插件目录与 Vault 状态（pluginHome）及零 CLI 下一步引导（nextStep）。配置 CNB 时严禁调用 connect_account，应按 nextStep 引导用户前往插件设置页。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -625,7 +625,7 @@
     },
     {
       "name": "clouddive_manage",
-      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读连通性与私有仓体检）。",
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。",
       "parameters": {
         "type": "object",
         "properties": {

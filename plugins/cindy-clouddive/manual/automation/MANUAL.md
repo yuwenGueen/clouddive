@@ -19,4 +19,4 @@
 ## 4. 人工抢权（HTTP 409）与错误处理
 
 - 当 `clouddive_browser` 或 `clouddive_desktop` 返回 `HUMAN_CONTROL_ACTIVE`（HTTP 409）时，立即停止后续自动化操作并等待用户交还。
-- 遇到 `CREDENTIALS_MISSING` 或 `PROFILE_NOT_CONFIGURED` 时，引导用户打开插件设置页或工作台完成一键初始化，不要让用户把任何 Token 粘贴到聊天消息里。
+- 遇到 `CREDENTIALS_MISSING` 或 `PROFILE_NOT_CONFIGURED` 时，先查 `clouddive_manage({ operation: "doctor" })` 或 `clouddive_status` 获取 `backends`、`secrets`、`pluginHome` 与 `nextStep`：配置 CNB **严禁调用 `connect_account`**（否则会误弹 GitHub 登录窗），直接用 `get_settings_link({ page: "ghosts", query: "CloudDive" })` 引导用户在插件设置页完成零 CLI 一键初始化，也绝不要让用户把任何 Token 粘贴到聊天消息里。

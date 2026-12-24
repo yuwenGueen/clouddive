@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v1.1.0
-// Browser sandbox — zero direct Node/network/fs; uses cindy.fetch, cindy.preview, cindy.node, cindy.ui, /kv.
+// CloudDive Cindy Plugin Brain v1.2.0
+// Browser sandbox — zero direct Node/network/fs; uses cindy.fetch, cindy.preview, cindy.node, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '1.1.0';
+const PLUGIN_VERSION = '1.2.0';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const CNB_API_BASE = 'https://api.cnb.cool';
 const GITHUB_API_BASE = 'https://api.github.com';
@@ -361,6 +361,310 @@ async function writeKvConfig(nextCfg) {
   if (!resp.ok) {
     throw new PluginError('KV_WRITE_FAILED', t(`保存配置失败（HTTP ${resp.status}）`, `Failed to save settings (HTTP ${resp.status})`));
   }
+  // Best-effort sync of non-secret profile metadata into independent plugin home (~/.clouddive-plugin/profiles/index.json)
+  try {
+    if (cindy.node && typeof cindy.node.request === 'function') {
+      void cindy.node
+        .request({
+          method: 'plugin/sync_profiles',
+          params: {
+            profiles: Array.isArray(nextCfg?.profiles) ? nextCfg.profiles : [],
+            defaultProfileId: nextCfg?.defaultProfileId || '',
+            pluginVersion: PLUGIN_VERSION,
+          },
+          timeoutMs: 8000,
+        })
+        .catch(() => {});
+    }
+  } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Redacted Readiness Diagnostics (Secrets, Backends, Independent Plugin Home & Vault)
+// ---------------------------------------------------------------------------
+
+async function readSecretsReadiness() {
+  const empty = {
+    available: false,
+    ghCliAvailable: false,
+    secrets: {
+      cnb_token: false,
+      github_token: false,
+      clouddive_api_token: false,
+      archive_key: false,
+      cnb_git_token: false,
+      gateway_sync_token: false,
+      github_sync_pat: false,
+    },
+  };
+  try {
+    const resp = await fetch('/secrets');
+    if (!resp || !resp.ok) return empty;
+    const list = await resp.json();
+    if (!Array.isArray(list)) return empty;
+    const byKey = {};
+    for (const item of list) {
+      if (item && typeof item.key === 'string') {
+        byKey[item.key] = item;
+      }
+    }
+    // Strictly pure booleans only — NEVER read or emit secret values or tail fingerprints.
+    return {
+      available: true,
+      ghCliAvailable: Boolean(byKey.github_token?.hostAvailable),
+      secrets: {
+        cnb_token: Boolean(byKey.cnb_token?.saved),
+        github_token: Boolean(byKey.github_token?.saved),
+        clouddive_api_token: Boolean(byKey.clouddive_api_token?.saved),
+        archive_key: Boolean(byKey.archive_key?.saved),
+        cnb_git_token: Boolean(byKey.cnb_git_token?.saved),
+        gateway_sync_token: Boolean(byKey.gateway_sync_token?.saved),
+        github_sync_pat: Boolean(byKey.github_sync_pat?.saved),
+      },
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function readPluginHomeSummary({ ensureInit = false } = {}) {
+  const fallback = {
+    path: '~/.clouddive-plugin',
+    initialized: false,
+    permissionsOk: false,
+    schemaVersion: 1,
+    activeVaultProvider: 'cindy-vault',
+    vaultMode: 'host-safe-storage',
+    vaultHealthy: true,
+    vaultKeys: null,
+  };
+  try {
+    if (!cindy.node || typeof cindy.node.request !== 'function') return fallback;
+    const res = await cindy.node.request({
+      method: 'plugin/home_status',
+      params: { ensureInit: Boolean(ensureInit), pluginVersion: PLUGIN_VERSION },
+      timeoutMs: 10000,
+    });
+    if (!res?.ok || !res.result || typeof res.result !== 'object') return fallback;
+    const r = res.result;
+    return {
+      path: typeof r.path === 'string' && r.path ? r.path : fallback.path,
+      initialized: Boolean(r.initialized),
+      permissionsOk: Boolean(r.permissionsOk),
+      schemaVersion: Number(r.schemaVersion) || 1,
+      activeVaultProvider: String(r.activeVaultProvider || 'cindy-vault'),
+      vaultMode: String(r.vaultMode || 'host-safe-storage'),
+      vaultHealthy: Boolean(r.vaultHealthy),
+      vaultKeys: r.vault && typeof r.vault.keys === 'object' ? r.vault.keys : null,
+      ...(typeof r.vault?.detail === 'string' && r.vault.detail ? { vaultDetail: r.vault.detail } : {}),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfile }) {
+  const settingsLink = { page: 'ghosts', query: 'CloudDive' };
+  const base = {
+    recommendedBackend: preferredBackend,
+    settingsLink,
+    forbidConnectAccountForCnb: true,
+    zeroCliRequired: true,
+  };
+
+  if (!hasAnyProfile) {
+    if (preferredBackend === 'github') {
+      if (!backends.github.ghCliAvailable && !backends.github.patReady) {
+        return {
+          ...base,
+          code: 'SETUP_GITHUB_CREDENTIALS',
+          summary: t(
+            '尚未配置 GitHub 凭证与私有运行仓（无需安装 CLI）。如明确使用 GitHub Codespaces，可调用 connect_account 授权本机 gh，或通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页填写备用 PAT 后点击「一键创建并初始化私有仓」。若改用国内直连 CNB 后端，严禁调用 connect_account。',
+            'GitHub credentials and private runner repo are not configured yet (no CLI needed). For GitHub Codespaces, either authorize gh via connect_account or open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to save a fallback PAT, then click One-Click Create & Initialize. NEVER call connect_account for CNB.',
+          ),
+          steps: [
+            t('调用 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页（或仅在确认选用 GitHub 时授权 gh）', 'Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") (or authorize gh only when GitHub is chosen)'),
+            t('在「零 CLI 一键初始化私有运行仓」中选择 GitHub，点「自动识别」→「一键创建并初始化私有仓」', 'Choose GitHub in One-Click Private Runner Setup, click Auto-Detect → Create & Initialize'),
+          ],
+        };
+      }
+      return {
+        ...base,
+        code: 'INIT_PRIVATE_REPO',
+        summary: t(
+          'GitHub 凭证已就绪，但尚未创建私有运行仓档案。请打开插件设置页（get_settings_link(page="ghosts", query="CloudDive")）或左侧 CloudDive 工作台，点击「一键创建并初始化私有仓」即可零 CLI 开机。',
+          'GitHub credentials are ready, but no private runner profile exists yet. Open CloudDive Settings (get_settings_link(page="ghosts", query="CloudDive")) or the CloudDive Workspace and click One-Click Create & Initialize.',
+        ),
+        steps: [
+          t('打开插件设置页或左侧「CloudDive」工作台', 'Open CloudDive Settings or the CloudDive Workspace'),
+          t('选择 GitHub 后端并点击「一键创建并初始化私有仓」（网关口令与存档密钥将自动生成并同步）', 'Select GitHub and click One-Click Create & Initialize (gateway token and archive key auto-generate)'),
+        ],
+      };
+    }
+
+    // Default / CNB onboarding path (pure new user, zero CLI, NEVER connect_account)
+    if (!backends.cnb.tokenReady) {
+      return {
+        ...base,
+        code: 'SETUP_CNB_TOKEN',
+        summary: t(
+          '尚未配置 CNB 访问令牌与私有运行仓（无需安装 CloudDive CLI）。严禁对 CNB 配置调用 connect_account（否则会误弹 GitHub 登录窗）！请调用 get_settings_link(page="ghosts", query="CloudDive") 引导用户打开插件设置页：第 1 步保存 CNB Token（cnb_token），第 2 步点击「一键创建并初始化私有仓」即可直接开机。',
+          'CNB token and private runner repo are not configured yet (no CloudDive CLI required). NEVER call connect_account for CNB (it pops up a GitHub login dialog)! Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive Settings: Step 1 save cnb_token; Step 2 click One-Click Create & Initialize Private Repo.',
+        ),
+        steps: [
+          t('调用 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」设置页（严禁调用 connect_account）', 'Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive Settings (NEVER call connect_account)'),
+          t('在凭证区粘贴并保存 CNB 访问令牌（cnb_token）', 'Paste and save your CNB Access Token (cnb_token) in Credentials Vault'),
+          t('在「零 CLI 一键初始化私有运行仓」点「自动识别」→「一键创建并初始化私有仓」（自动生成并同步网关口令与存档密钥）', 'Click Auto-Detect → One-Click Create & Initialize Private Repo (auto-generates & syncs gateway token and archive key)'),
+        ],
+      };
+    }
+    if (!backends.cnb.gitSyncReady) {
+      return {
+        ...base,
+        code: 'ENABLE_CNB_GIT_SYNC',
+        summary: t(
+          '已检测到 cnb_token，但尚未启用 CNB Git 同步绑定（cnb_git_token）。请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页重新保存一次 CNB 令牌，随后点击「一键创建并初始化私有仓」。严禁对 CNB 调用 connect_account。',
+          'cnb_token is saved, but CNB Git sync binding (cnb_git_token) is missing. Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive"), re-save your CNB Token once, then click One-Click Create & Initialize. NEVER call connect_account for CNB.',
+        ),
+        steps: [
+          t('通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页（严禁调用 connect_account）', 'Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") (NEVER call connect_account)'),
+          t('重新保存一次 CNB Token，然后点击「一键创建并初始化私有仓」', 'Re-save your CNB Token once, then click One-Click Create & Initialize'),
+        ],
+      };
+    }
+    return {
+      ...base,
+      code: 'INIT_PRIVATE_REPO',
+      summary: t(
+        'CNB 访问令牌已就绪！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页（或左侧「CloudDive」工作台），点击「一键创建并初始化私有仓」即可完成配置并开机。严禁对 CNB 调用 connect_account。',
+        'CNB token is ready! Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") (or the CloudDive Workspace) and click One-Click Create & Initialize Private Repo. NEVER call connect_account for CNB.',
+      ),
+      steps: [
+        t('打开插件设置页或左侧「CloudDive」工作台（严禁调用 connect_account）', 'Open CloudDive Settings or the CloudDive Workspace (NEVER call connect_account)'),
+        t('点「自动识别」并点击「一键创建并初始化私有仓」', 'Click Auto-Detect and then One-Click Create & Initialize Private Repo'),
+      ],
+    };
+  }
+
+  // Profiles exist — check whether active backend secrets are complete
+  if (preferredBackend === 'cnb' && (!backends.cnb.tokenReady || !secrets.clouddive_api_token)) {
+    const missing = [];
+    if (!backends.cnb.tokenReady) missing.push('cnb_token');
+    if (!secrets.clouddive_api_token) missing.push('clouddive_api_token');
+    return {
+      ...base,
+      code: 'SETUP_MISSING_SECRETS',
+      summary: t(
+        `已有 CNB 档案，但缺少必需凭证：${missing.join('、')}。严禁对 CNB 调用 connect_account！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页补齐凭证。`,
+        `CNB profile exists, but required secret(s) are missing: ${missing.join(', ')}. NEVER call connect_account for CNB! Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to save them.`,
+      ),
+      steps: [
+        t(`通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页保存 ${missing.join(' 与 ')}`, `Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") and save ${missing.join(' & ')}`),
+      ],
+    };
+  }
+
+  if (preferredBackend === 'github' && ((!backends.github.ghCliAvailable && !backends.github.patReady) || !secrets.clouddive_api_token)) {
+    return {
+      ...base,
+      code: 'SETUP_MISSING_SECRETS',
+      summary: t(
+        '已有 GitHub 档案，但缺少 GitHub 凭证或网关口令（clouddive_api_token）。请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页补齐凭证（仅在需授权 gh 时使用 connect_account）。',
+        'GitHub profile exists, but GitHub auth or clouddive_api_token is missing. Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to complete setup (use connect_account only for gh auth).',
+      ),
+      steps: [
+        t('打开插件设置页确认 GitHub 凭证与 clouddive_api_token 已就绪', 'Open CloudDive Settings and confirm GitHub credentials and clouddive_api_token are ready'),
+      ],
+    };
+  }
+
+  return {
+    ...base,
+    code: 'READY',
+    summary: t(
+      'CloudDive 凭证与私有运行仓已就绪，可直接调用 clouddive_up 唤醒云桌面，或点击任务底栏右侧「CloudDive」入口直达远程浏览器。',
+      'CloudDive credentials and private runner profile are ready. Call clouddive_up to wake your desktop or click the statusbar CloudDive button to open any URL.',
+    ),
+    steps: [
+      t('调用 clouddive_up 唤醒并展开右侧栏云桌面', 'Call clouddive_up to wake and open the sidebar desktop'),
+    ],
+  };
+}
+
+async function buildReadinessDiagnostics(cfg, args = {}) {
+  const [cindySec, homeRaw] = await Promise.all([
+    readSecretsReadiness(),
+    readPluginHomeSummary({ ensureInit: false }),
+  ]);
+
+  const useLocalVault = homeRaw.activeVaultProvider === 'local-vault' && Boolean(homeRaw.vaultHealthy) && homeRaw.vaultKeys;
+  const lk = useLocalVault ? homeRaw.vaultKeys : {};
+
+  // Strictly pure booleans — zero plaintext, zero tail fingerprints
+  const secrets = {
+    cnb_token: Boolean(cindySec.secrets.cnb_token || lk.cnb_token),
+    github_token: Boolean(cindySec.secrets.github_token || lk.github_token),
+    clouddive_api_token: Boolean(cindySec.secrets.clouddive_api_token || lk.clouddive_api_token),
+    archive_key: Boolean(cindySec.secrets.archive_key || lk.archive_key),
+    cnb_git_token: Boolean(cindySec.secrets.cnb_git_token || lk.cnb_git_token),
+    gateway_sync_token: Boolean(cindySec.secrets.gateway_sync_token || lk.gateway_sync_token),
+  };
+
+  const profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+  const cnbHasProfile = profiles.some((p) => (p.backend || 'cnb') === 'cnb');
+  const ghHasProfile = profiles.some((p) => p.backend === 'github');
+  const ghCliAvailable = Boolean(cindySec.ghCliAvailable);
+
+  const backends = {
+    cnb: {
+      tokenReady: secrets.cnb_token,
+      gitSyncReady: secrets.cnb_git_token,
+      hasProfile: cnbHasProfile,
+      ready: Boolean(secrets.cnb_token && secrets.clouddive_api_token && cnbHasProfile),
+    },
+    github: {
+      ghCliAvailable,
+      patReady: secrets.github_token,
+      hasProfile: ghHasProfile,
+      ready: Boolean((ghCliAvailable || secrets.github_token) && secrets.clouddive_api_token && ghHasProfile),
+    },
+  };
+
+  const pluginHome = {
+    path: homeRaw.path,
+    initialized: Boolean(homeRaw.initialized),
+    permissionsOk: Boolean(homeRaw.permissionsOk),
+    schemaVersion: homeRaw.schemaVersion,
+    activeVaultProvider: homeRaw.activeVaultProvider,
+    vaultMode: homeRaw.vaultMode,
+    vaultHealthy: Boolean(homeRaw.vaultHealthy),
+    ...(homeRaw.vaultDetail ? { vaultDetail: homeRaw.vaultDetail } : {}),
+  };
+
+  const preferredBackend =
+    args.backend === 'github'
+      ? 'github'
+      : args.backend === 'cnb'
+        ? 'cnb'
+        : cfg.default_backend === 'github'
+          ? 'github'
+          : 'cnb';
+
+  const nextStep = buildZeroCliNextStep({
+    preferredBackend,
+    backends,
+    secrets,
+    hasAnyProfile: profiles.length > 0,
+  });
+
+  return {
+    backends,
+    secrets,
+    pluginHome,
+    nextStep,
+    preferredBackend,
+    secretsEndpointAvailable: cindySec.available,
+  };
 }
 
 function matchProfileByWorkdir(profiles, workdir) {
@@ -438,8 +742,8 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     throw new PluginError(
       'PROFILE_NOT_CONFIGURED',
       t(
-        '尚未配置 CloudDive 私有运行仓档案。请打开「插件 → CloudDive 云桌面」设置页或左侧 CloudDive 工作台，点击「一键初始化私有仓」或导入本机档案。',
-        'No CloudDive private runner profile is configured yet. Open Plugins → CloudDive Settings or the CloudDive Workspace to run One-Click Init or import local CLI profiles.',
+        '尚未配置 CloudDive 私有运行仓档案（无需安装 CLI）。请用 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」设置页保存凭证并点击「一键创建并初始化私有仓」（或打开左侧 CloudDive 工作台新建）。注意：配置 CNB 严禁调用 connect_account（否则会误弹 GitHub 登录窗）。',
+        'No CloudDive private runner profile is configured yet (no CLI required). Open Plugins → CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to save credentials and run One-Click Create & Initialize. Note: NEVER call connect_account for CNB setup (it opens a GitHub login dialog).',
       ),
     );
   }
@@ -480,10 +784,10 @@ function classifyFetchFailure(res, backendHint) {
   if (/凭证|secret|未配置|not configured|token/i.test(msg)) {
     const keyHint =
       backendHint === 'github'
-        ? t('请在本机登录 gh CLI（gh auth login -s codespace,repo）或在插件设置页填写备用 GitHub PAT。', 'Sign in with gh CLI (gh auth login -s codespace,repo) or save a fallback GitHub PAT in plugin settings.')
+        ? t('仅在使用 GitHub 后端时可调用 connect_account 授权 gh，或通过 get_settings_link(page="ghosts", query="CloudDive") 打开设置页填写备用 GitHub PAT。', 'For GitHub backend only, authorize gh via connect_account or open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to save a fallback PAT.')
         : backendHint === 'gateway'
-          ? t('请在「插件 → CloudDive 云桌面」设置页填写与私有仓一致的 CLOUDDIVE_API_TOKEN。', 'Save your CLOUDDIVE_API_TOKEN in Plugins → CloudDive Desktop Settings.')
-          : t('请在「插件 → CloudDive 云桌面」设置页填写 CNB 访问令牌（cnb_token）。', 'Save your CNB access token (cnb_token) in Plugins → CloudDive Desktop Settings.');
+          ? t('请通过 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」设置页填写与私有仓一致的 CLOUDDIVE_API_TOKEN（配置 CNB 严禁调用 connect_account）。', 'Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") and save your CLOUDDIVE_API_TOKEN (NEVER call connect_account for CNB).')
+          : t('严禁对 CNB 调用 connect_account（会误弹 GitHub 登录窗）！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」设置页保存 CNB 访问令牌（cnb_token）。', 'NEVER call connect_account for CNB (it triggers GitHub sign-in)! Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") and save your CNB token (cnb_token).');
     return new PluginError('CREDENTIALS_MISSING', `${msg} ${keyHint}`.trim());
   }
   return new PluginError(res?.errorCode || 'NETWORK_ERROR', msg || t('网络请求失败', 'Network request failed'));
@@ -1778,6 +2082,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
 
 async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
   const listProfiles = Boolean(args.listProfiles);
+  const diag = await buildReadinessDiagnostics(cfg, args);
   const profileSummaries = (cfg.profiles || []).map((p) => {
     const effCpus = normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4);
     return {
@@ -1801,8 +2106,19 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
   try {
     target = resolveTargetProfile(cfg, args, sessionCtx);
   } catch (err) {
-    if (listProfiles) {
-      return { ok: true, configured: false, profiles: profileSummaries, runningCount: 0, workspaces: [] };
+    if (err instanceof PluginError && err.code === 'PROFILE_NOT_CONFIGURED') {
+      return {
+        ok: true,
+        configured: false,
+        defaultBackend: cfg.default_backend || 'cnb',
+        profiles: profileSummaries,
+        runningCount: 0,
+        workspaces: [],
+        backends: diag.backends,
+        secrets: diag.secrets,
+        pluginHome: diag.pluginHome,
+        nextStep: diag.nextStep,
+      };
     }
     throw err;
   }
@@ -1845,6 +2161,7 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
 
   return {
     ok: true,
+    configured: true,
     profile: target.id,
     backend: target.backend,
     repo: target.repo,
@@ -1854,6 +2171,10 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
     restartRequired: restartRequiredProfiles.has(target.id),
     runningCount: workspaces.length,
     workspaces,
+    backends: diag.backends,
+    secrets: diag.secrets,
+    pluginHome: diag.pluginHome,
+    nextStep: diag.nextStep,
     ...(listProfiles ? { profiles: profileSummaries } : {}),
   };
 }
@@ -2375,14 +2696,49 @@ async function opArchives(target, { callId } = {}) {
 }
 
 async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
+  const diag = await buildReadinessDiagnostics(cfg, args);
   const checks = [];
+
+  const anyBackendCredReady =
+    diag.backends.cnb.tokenReady || diag.backends.github.ghCliAvailable || diag.backends.github.patReady;
+  const secretsChecked = diag.secretsEndpointAvailable || diag.pluginHome.activeVaultProvider === 'local-vault';
+  checks.push({
+    id: 'secrets',
+    ok: secretsChecked ? Boolean(anyBackendCredReady && diag.secrets.clouddive_api_token) : true,
+    detail: secretsChecked
+      ? t(
+          `CNB(token=${diag.backends.cnb.tokenReady ? '✓' : '✗'}, gitSync=${diag.backends.cnb.gitSyncReady ? '✓' : '✗'}) · GitHub(gh=${diag.backends.github.ghCliAvailable ? '✓' : '✗'}, pat=${diag.backends.github.patReady ? '✓' : '✗'}) · 网关口令=${diag.secrets.clouddive_api_token ? '✓' : '✗'} · 存档密钥=${diag.secrets.archive_key ? '✓' : '✗'}`,
+          `CNB(token=${diag.backends.cnb.tokenReady ? 'ok' : 'missing'}, gitSync=${diag.backends.cnb.gitSyncReady ? 'ok' : 'missing'}) · GitHub(gh=${diag.backends.github.ghCliAvailable ? 'ok' : 'missing'}, pat=${diag.backends.github.patReady ? 'ok' : 'missing'}) · gatewayToken=${diag.secrets.clouddive_api_token ? 'ok' : 'missing'} · archiveKey=${diag.secrets.archive_key ? 'ok' : 'missing'}`,
+        )
+      : t('宿主 /secrets 摘要不可用，将通过后续 API 连通性校验。', 'Host /secrets probe unavailable; verified via API checks.'),
+  });
+
+  checks.push({
+    id: 'plugin_home',
+    ok: Boolean(diag.pluginHome.vaultHealthy),
+    detail: t(
+      `目录 ${diag.pluginHome.path}（${diag.pluginHome.initialized ? '已初始化' : '待初始化'}）· Vault=${diag.pluginHome.activeVaultProvider}/${diag.pluginHome.vaultMode}（${diag.pluginHome.vaultHealthy ? '健康' : '异常'}）`,
+      `Home ${diag.pluginHome.path} (${diag.pluginHome.initialized ? 'initialized' : 'not initialized'}) · Vault=${diag.pluginHome.activeVaultProvider}/${diag.pluginHome.vaultMode} (${diag.pluginHome.vaultHealthy ? 'healthy' : 'unhealthy'})`,
+    ),
+  });
+
   let target = null;
   try {
     target = resolveTargetProfile(cfg, args, sessionCtx);
     checks.push({ id: 'profile', ok: true, detail: `${target.label} (${target.backend} · ${target.repo} · ${target.cpus}c · ${target.resolution})` });
   } catch (err) {
-    checks.push({ id: 'profile', ok: false, detail: err.message });
-    return { ok: false, checks };
+    checks.push({ id: 'profile', ok: false, code: err.code || 'PROFILE_NOT_CONFIGURED', detail: diag.nextStep.summary });
+    return {
+      ok: false,
+      configured: false,
+      defaultBackend: cfg.default_backend || 'cnb',
+      pluginVersion: PLUGIN_VERSION,
+      backends: diag.backends,
+      secrets: diag.secrets,
+      pluginHome: diag.pluginHome,
+      nextStep: diag.nextStep,
+      checks,
+    };
   }
 
   try {
@@ -2420,10 +2776,15 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
 
   return {
     ok: checks.every((c) => c.ok),
+    configured: true,
     profile: target.id,
     backend: target.backend,
     repo: target.repo,
     pluginVersion: PLUGIN_VERSION,
+    backends: diag.backends,
+    secrets: diag.secrets,
+    pluginHome: diag.pluginHome,
+    nextStep: diag.nextStep,
     checks,
   };
 }
@@ -2919,6 +3280,50 @@ async function handleUiRpc(msg) {
         defaultProfileId: nextDefault,
         profiles: nextProfiles,
       });
+      return;
+    }
+
+    if (method === 'ui/plugin_home_status') {
+      const res = await cindy.node.request({
+        method: 'plugin/home_status',
+        params: { pluginVersion: PLUGIN_VERSION },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('PLUGIN_HOME_ERROR', res?.message || 'Failed to inspect plugin home');
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/init_plugin_home') {
+      const res = await cindy.node.request({
+        method: 'plugin/init_home',
+        params: { pluginVersion: PLUGIN_VERSION },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('PLUGIN_HOME_INIT_ERROR', res?.message || 'Failed to initialize plugin home');
+      await cindy.node
+        .request({
+          method: 'plugin/sync_profiles',
+          params: {
+            profiles: Array.isArray(cfg.profiles) ? cfg.profiles : [],
+            defaultProfileId: cfg.defaultProfileId || '',
+            pluginVersion: PLUGIN_VERSION,
+          },
+          timeoutMs: 10000,
+        })
+        .catch(() => {});
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/vault_status') {
+      const res = await cindy.node.request({
+        method: 'vault/status',
+        params: {},
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_STATUS_ERROR', res?.message || 'Failed to check Vault status');
+      reply(true, res.result);
       return;
     }
 

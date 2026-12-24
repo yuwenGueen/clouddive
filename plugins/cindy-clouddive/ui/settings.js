@@ -11,8 +11,8 @@
       btn_switch_cnb: '切换默认到 CNB',
       btn_switch_github: '切换默认到 GitHub',
       btn_active_backend: '当前默认后端',
-      sec_init: '零 CLI 一键初始化私有运行仓',
-      sec_init_desc: '无需终端跑 clouddive init：自动校验或创建私有仓、写入启动模板与触发器，并把网关口令与存档密钥同步到远端私有密钥。',
+      sec_init: '一键初始化私有运行仓',
+      sec_init_desc: '无需安装任何命令行工具：2 步完成开机——先保存 CNB 令牌（或 GitHub 凭证），再一键创建或复用私有仓并自动同步网关口令与存档密钥。',
       f_owner: '组织 / 用户名 (Owner)',
       btn_discover: '自动识别',
       btn_discovering: '识别中…',
@@ -34,8 +34,8 @@
       btn_save: '保存',
       btn_clear: '清除',
       link_cnb_token: '前往 CNB 控制台创建令牌 ↗',
-      secret_gh_label: 'GitHub 凭证（Codespaces 后端）',
-      secret_gh_hint: '本机已登录 gh CLI 时自动复用；未登录时可展开下方填写备用 PAT。',
+      secret_gh_label: 'GitHub 凭证（仅 GitHub Codespaces 后端需要）',
+      secret_gh_hint: '若使用国内直连 CNB 后端可直接跳过本项；使用 GitHub 后端时会自动复用本机 gh 登录，也可展开填写备用 PAT。',
       secret_gh_ready_cli: '已检测到本机 gh CLI，可直接使用 GitHub Codespaces。',
       secret_gh_managed: 'GitHub 连接由 Cindy 宿主统一管理；如需使用独立 PAT，可展开下方配置。',
       gh_fallback_summary: '其他连接方式：填写备用 GitHub PAT',
@@ -95,11 +95,28 @@
       pill_need_setup: '待配置',
       btn_set_default: '设为默认',
       btn_delete: '删除',
-      profile_empty: '暂无档案。请使用上方「零 CLI 一键初始化私有运行仓」或点击「从本机 ~/.config/clouddive 导入」。',
+      profile_empty: '暂无档案。请先保存平台凭证，再使用上方「一键初始化私有运行仓」创建你的第一个云桌面。',
       saved_toast: '已保存',
       synced_toast: '已同步生效',
-      import_empty: '未在 ~/.config/clouddive 中发现私有仓档案，可使用上方一键初始化。',
-      import_done: (n, a, u) => `已扫描 ~/.config/clouddive：共发现 ${n} 个档案（新增 ${a}，更新 ${u}）。注：令牌需在凭证区保存至 Cindy 保险库。`,
+      sec_advanced: '高级与迁移（可选）：独立插件目录、本地 Vault 接入与旧版 CLI 导入',
+      adv_home_title: '独立插件本机目录与 Vault 接入底座',
+      adv_home_desc: '插件拥有独立于 CLI 的本机数据目录（默认 ~/.clouddive-plugin，支持 CLOUDDIVE_PLUGIN_HOME 覆盖，权限 0700/0600）。默认使用 Cindy 内置加密保险库，也可通过 vault/provider.json 接入本地加密 Vault 或回环 HTTP Vault。',
+      adv_home_path_label: '插件目录：',
+      adv_vault_provider_label: '当前 Vault：',
+      btn_init_home: '一键初始化插件目录',
+      btn_init_home_busy: '正在初始化…',
+      btn_check_vault: '检查 Vault 状态',
+      btn_check_vault_busy: '检查中…',
+      pill_home_ready: '目录已就绪',
+      pill_home_uninit: '待初始化',
+      pill_vault_ok: 'Vault 健康',
+      pill_vault_err: 'Vault 异常',
+      vault_cindy_label: 'Cindy 内置加密保险库 (cindy-vault)',
+      vault_local_label: (mode) => `本地 Vault 适配器 (local-vault · ${mode})`,
+      adv_cli_title: '从旧版 CloudDive CLI 迁移档案（可选）',
+      adv_cli_desc: '仅适用于此前在本机安装过命令行版 CloudDive 的老用户；新用户无需此步骤。只导入非敏感仓库配置，绝不读取本机明文密钥文件。',
+      import_empty: '未在本机发现旧版 ~/.config/clouddive 档案，请直接使用上方「一键初始化私有运行仓」。',
+      import_done: (n, a, u) => `已迁移 ${n} 个旧版档案（新增 ${a}，更新 ${u}）。注：令牌需在上方凭证区保存至 Cindy 保险库。`,
       doctor_ok: '体检通过',
       doctor_fail: '体检发现问题',
       restart_notice: (id, cpus) => `档案「${id}」的新规格（${cpus} 核）已写入私有仓配置。为避免丢失会话，运行中实例未被强杀；点击下方按钮即可安全存档并按新规格重启。`,
@@ -110,8 +127,8 @@
       btn_switch_cnb: 'Use CNB as Default',
       btn_switch_github: 'Use GitHub as Default',
       btn_active_backend: 'Active Default',
-      sec_init: 'Zero-CLI One-Click Private Runner Setup',
-      sec_init_desc: 'No terminal clouddive init needed: verify/create a Private repo, write starter templates, and sync gateway & archive secrets automatically.',
+      sec_init: 'One-Click Private Runner Setup',
+      sec_init_desc: 'No CLI installation needed: 2 quick steps — save your CNB token (or GitHub credentials), then create/verify a Private repo and sync gateway & archive secrets automatically.',
       f_owner: 'Owner / Org',
       btn_discover: 'Auto-Detect',
       btn_discovering: 'Detecting…',
@@ -133,8 +150,8 @@
       btn_save: 'Save',
       btn_clear: 'Clear',
       link_cnb_token: 'Open CNB Token Console ↗',
-      secret_gh_label: 'GitHub Credentials (Codespaces Backend)',
-      secret_gh_hint: 'Reuses local gh CLI login automatically; expand below only for a fallback PAT.',
+      secret_gh_label: 'GitHub Credentials (GitHub Codespaces Backend Only)',
+      secret_gh_hint: 'Skip this if you use CNB. For GitHub Codespaces, local gh CLI login is reused automatically or expand below for a fallback PAT.',
       secret_gh_ready_cli: 'Local gh CLI login detected — GitHub Codespaces is ready.',
       secret_gh_managed: 'GitHub sign-in is managed by Cindy host. Expand below only for a fallback PAT.',
       gh_fallback_summary: 'Other connection: fallback GitHub PAT',
@@ -194,11 +211,28 @@
       pill_need_setup: 'Setup needed',
       btn_set_default: 'Set Default',
       btn_delete: 'Delete',
-      profile_empty: 'No profiles yet. Use One-Click Setup above or import from ~/.config/clouddive.',
+      profile_empty: 'No profiles yet. Save your platform token and use One-Click Private Runner Setup above to create your first cloud desktop.',
       saved_toast: 'Saved',
       synced_toast: 'Synced live',
-      import_empty: 'No profiles found under ~/.config/clouddive. Use One-Click Setup above.',
-      import_done: (n, a, u) => `Scanned ~/.config/clouddive: found ${n} profile(s) (${a} added, ${u} updated). Save tokens in the Vault above.`,
+      sec_advanced: 'Advanced & Migration (Optional): Plugin Home, Local Vault & Legacy CLI Import',
+      adv_home_title: 'Independent Plugin Directory & Vault Provider Base',
+      adv_home_desc: 'Standalone local directory decoupled from any CLI (default ~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME, mode 0700/0600). Uses Cindy built-in vault by default; optionally attach a local encrypted or loopback HTTP Vault via vault/provider.json.',
+      adv_home_path_label: 'Plugin Home: ',
+      adv_vault_provider_label: 'Active Vault: ',
+      btn_init_home: 'Initialize Plugin Directory',
+      btn_init_home_busy: 'Initializing…',
+      btn_check_vault: 'Check Vault Status',
+      btn_check_vault_busy: 'Checking…',
+      pill_home_ready: 'Directory Ready',
+      pill_home_uninit: 'Not Initialized',
+      pill_vault_ok: 'Vault Healthy',
+      pill_vault_err: 'Vault Issue',
+      vault_cindy_label: 'Cindy Built-in Encrypted Vault (cindy-vault)',
+      vault_local_label: (mode) => `Local Vault Adapter (local-vault · ${mode})`,
+      adv_cli_title: 'Migrate Profiles from Legacy CloudDive CLI (Optional)',
+      adv_cli_desc: 'Only for existing CLI users migrating old configs; new users do not need this. Imports non-secret repo metadata only and never reads local plaintext secret files.',
+      import_empty: 'No legacy ~/.config/clouddive profiles found. Use One-Click Setup above.',
+      import_done: (n, a, u) => `Migrated ${n} legacy profile(s) (${a} added, ${u} updated). Save tokens in the Vault above.`,
       doctor_ok: 'Doctor Passed',
       doctor_fail: 'Doctor Found Issues',
       restart_notice: (id, cpus) => `Updated spec (${cpus}c) for '${id}'. Running instance was NOT killed; click below to save state and restart cleanly.`,
@@ -208,6 +242,7 @@
   let locale = 'zh-CN';
   let secretsStatus = {};
   let pendingRestartProfileId = '';
+  let lastPluginHomeInfo = null;
   let kvState = {
     default_backend: 'cnb',
     default_resolution: '1920x1080',
@@ -238,6 +273,7 @@
     });
     renderBackendSummary();
     renderProfiles();
+    if (typeof renderPluginHomeState === 'function') renderPluginHomeState();
   }
 
   async function initLocale() {
@@ -511,6 +547,7 @@
     syncPrefsForm();
     renderBackendSummary();
     renderProfiles();
+    if (typeof renderPluginHomeState === 'function') renderPluginHomeState();
   }
 
   async function persistKv(notifyToast) {
@@ -639,7 +676,7 @@
             showRestartBanner(p.id, nextCpus);
           }
         } catch (err) {
-          const banner = document.getElementById('import-status');
+          const banner = document.getElementById('profile-banner');
           if (banner) {
             banner.hidden = false;
             banner.className = 'cd-banner cd-banner-err';
@@ -698,6 +735,36 @@
       renderBackendSummary();
       renderProfiles();
     });
+  }
+
+  function renderPluginHomeState(info) {
+    if (info) lastPluginHomeInfo = info;
+    const cur = lastPluginHomeInfo;
+    const pack = langPack();
+    const pathEl = document.getElementById('plugin-home-path');
+    const homePill = document.getElementById('pill-plugin-home');
+    const vaultPill = document.getElementById('pill-vault-health');
+    const provName = document.getElementById('vault-provider-name');
+    if (pathEl && cur?.path) pathEl.textContent = cur.path;
+    if (homePill) {
+      homePill.className = `cd-pill ${cur?.initialized ? 'cd-pill-ok' : 'cd-pill-warn'}`;
+      homePill.textContent = cur?.initialized ? pack.pill_home_ready : pack.pill_home_uninit;
+    }
+    if (vaultPill) {
+      vaultPill.className = `cd-pill ${cur?.vaultHealthy ? 'cd-pill-ok' : 'cd-pill-warn'}`;
+      vaultPill.textContent = cur?.vaultHealthy ? pack.pill_vault_ok : pack.pill_vault_err;
+    }
+    if (provName) {
+      const active = cur?.activeVaultProvider || 'cindy-vault';
+      provName.textContent = active === 'local-vault' ? pack.vault_local_label(cur?.vaultMode || 'file-encrypted') : pack.vault_cindy_label;
+    }
+  }
+
+  async function refreshPluginHome() {
+    try {
+      const res = await rpcCall('ui/plugin_home_status', {}, 15000);
+      renderPluginHomeState(res);
+    } catch {}
   }
 
   function bindEvents() {
@@ -925,7 +992,7 @@
           showRestartBanner('', 0);
           showToast(pack.synced_toast);
         } catch (err) {
-          const banner = document.getElementById('import-status');
+          const banner = document.getElementById('profile-banner');
           if (banner) {
             banner.hidden = false;
             banner.className = 'cd-banner cd-banner-err';
@@ -934,6 +1001,67 @@
         } finally {
           btnRestartSpec.disabled = false;
           btnRestartSpec.textContent = pack.btn_restart_spec;
+        }
+      });
+    }
+
+    const btnInitHome = document.getElementById('btn-init-plugin-home');
+    const vaultOut = document.getElementById('vault-status-output');
+    if (btnInitHome && vaultOut) {
+      btnInitHome.addEventListener('click', async () => {
+        const pack = langPack();
+        btnInitHome.disabled = true;
+        btnInitHome.textContent = pack.btn_init_home_busy;
+        try {
+          const res = await rpcCall('ui/init_plugin_home', {}, 20000);
+          renderPluginHomeState(res);
+          const zh = /^zh\b/i.test(locale);
+          vaultOut.hidden = false;
+          vaultOut.className = `cd-banner ${res.initialized && res.permissionsOk ? 'cd-banner-ok' : 'cd-banner-warn'}`;
+          vaultOut.textContent = zh
+            ? `✓ 独立插件目录已初始化：${res.path}（schema v${res.schemaVersion} · 权限 0700/0600 ${res.permissionsOk ? '通过' : '待核查'} · Vault: ${res.activeVaultProvider}/${res.vaultMode}）`
+            : `✓ Plugin directory initialized at ${res.path} (schema v${res.schemaVersion} · permissions 0700/0600 ${res.permissionsOk ? 'ok' : 'check'} · Vault: ${res.activeVaultProvider}/${res.vaultMode})`;
+        } catch (err) {
+          vaultOut.hidden = false;
+          vaultOut.className = 'cd-banner cd-banner-err';
+          vaultOut.textContent = err instanceof Error ? err.message : String(err);
+        } finally {
+          btnInitHome.disabled = false;
+          btnInitHome.textContent = pack.btn_init_home;
+        }
+      });
+    }
+
+    const btnCheckVault = document.getElementById('btn-check-vault');
+    if (btnCheckVault && vaultOut) {
+      btnCheckVault.addEventListener('click', async () => {
+        const pack = langPack();
+        btnCheckVault.disabled = true;
+        btnCheckVault.textContent = pack.btn_check_vault_busy;
+        try {
+          const [homeRes, vaultRes] = await Promise.all([
+            rpcCall('ui/plugin_home_status', {}, 15000),
+            rpcCall('ui/vault_status', {}, 15000),
+          ]);
+          renderPluginHomeState(homeRes);
+          const zh = /^zh\b/i.test(locale);
+          const keyFlags = Object.entries(vaultRes?.keys || {})
+            .map(([k, v]) => `${k}=${v ? '✓' : '✗'}`)
+            .join(' · ');
+          vaultOut.hidden = false;
+          vaultOut.className = `cd-banner ${vaultRes?.healthy ? 'cd-banner-ok' : 'cd-banner-warn'}`;
+          vaultOut.textContent = [
+            `${vaultRes?.healthy ? '✓' : '⚠'} Vault: ${vaultRes?.provider || 'cindy-vault'} (${vaultRes?.mode || 'host-safe-storage'})`,
+            vaultRes?.detail ? `${zh ? '详情' : 'Detail'}: ${vaultRes.detail}` : '',
+            vaultRes?.provider === 'local-vault' && keyFlags ? `${zh ? '本地 Vault 键状态' : 'Local Vault keys'}: ${keyFlags}` : '',
+          ].filter(Boolean).join('\n');
+        } catch (err) {
+          vaultOut.hidden = false;
+          vaultOut.className = 'cd-banner cd-banner-err';
+          vaultOut.textContent = err instanceof Error ? err.message : String(err);
+        } finally {
+          btnCheckVault.disabled = false;
+          btnCheckVault.textContent = pack.btn_check_vault;
         }
       });
     }
@@ -981,6 +1109,9 @@
           const lines = [res.ok ? `✓ ${pack.doctor_ok}` : `⚠ ${pack.doctor_fail}`];
           for (const c of (res.checks || [])) {
             lines.push(`${c.ok ? '✓' : '✗'} [${c.id}] ${c.detail}`);
+          }
+          if (res.nextStep?.summary && !res.ok) {
+            lines.push(`→ ${res.nextStep.summary}`);
           }
           docBox.className = `cd-banner ${res.ok ? 'cd-banner-ok' : 'cd-banner-err'}`;
           docBox.textContent = lines.join('\n');
@@ -1088,5 +1219,5 @@
 
   bindEvents();
   syncInitBackendVisibility();
-  void initLocale().then(() => Promise.all([refreshSecrets(), loadKv()]));
+  void initLocale().then(() => Promise.all([refreshSecrets(), loadKv(), refreshPluginHome()]));
 })();

@@ -1,6 +1,6 @@
 {
   "name": "CloudDive 云桌面",
-  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面、AI 操控与扫码交接。",
+  "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "mainView": {
     "title": "CloudDive"
@@ -12,8 +12,8 @@
         "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；如需一键自动建私有仓再勾选 group-resource:rw。"
       },
       "github_token": {
-        "label": "GitHub 凭证（优先复用本机 gh CLI）",
-        "hint": "本机已登录 gh CLI 时自动复用；未登录时可在此填入含 repo 与 codespace 权限的备用 PAT。"
+        "label": "GitHub 凭证（仅 GitHub 后端使用，优先复用本机 gh）",
+        "hint": "仅在使用 GitHub Codespaces 后端时需要（使用 CNB 后端请留空，且勿触发 GitHub 登录）。本机已登录 gh CLI 时自动复用；未登录时可在折叠区填入含 repo 与 codespace 权限的备用 PAT。"
       },
       "clouddive_api_token": {
         "label": "CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)",

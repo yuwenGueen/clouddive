@@ -46,8 +46,8 @@
     <section class="cd-card cd-card-accent">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_init">零 CLI 一键初始化私有运行仓</h2>
-          <p class="cd-desc" data-i18n="sec_init_desc">无需终端跑 clouddive init：自动校验或创建私有仓、写入启动模板与触发器，并把网关口令与存档密钥同步到远端私有密钥。</p>
+          <h2 class="cd-title" data-i18n="sec_init">一键初始化私有运行仓</h2>
+          <p class="cd-desc" data-i18n="sec_init_desc">无需安装任何命令行工具：2 步完成开机——先在下方保存 CNB 令牌（或 GitHub 凭证），再点此一键创建或复用私有仓并自动同步网关口令与存档密钥。</p>
         </div>
       </div>
 
@@ -149,10 +149,10 @@
         <!-- GitHub Token (gh-cli priority) -->
         <div class="cd-secret-item" data-secret-key="github_token">
           <div class="cd-secret-top">
-            <span class="cd-secret-name" data-i18n="secret_gh_label">GitHub 凭证（Codespaces 后端）</span>
+            <span class="cd-secret-name" data-i18n="secret_gh_label">GitHub 凭证（仅 GitHub Codespaces 后端需要）</span>
             <span class="cd-pill" id="pill-github_token">…</span>
           </div>
-          <p class="cd-hint" id="gh-status-hint" data-i18n="secret_gh_hint">本机已登录 gh CLI 时自动复用；无需额外填写 PAT。</p>
+          <p class="cd-hint" id="gh-status-hint" data-i18n="secret_gh_hint">若使用国内直连 CNB 后端可直接跳过本项；使用 GitHub 后端时会自动复用本机 gh 登录，也可展开填写备用 PAT。</p>
           <details class="cd-details" id="gh-fallback-details">
             <summary class="cd-summary" data-i18n="gh_fallback_summary">其他连接方式：填写备用 GitHub PAT</summary>
             <div class="cd-details-body">
@@ -218,10 +218,9 @@
           <h2 class="cd-title" data-i18n="sec_profiles">私有运行仓档案 (Profiles)</h2>
           <p class="cd-desc" data-i18n="sec_profiles_desc">每个档案绑定一个私有运行仓与独立加密存档，可直接调整核数/分辨率并实时同步到云端配置。</p>
         </div>
-        <button type="button" class="cd-btn cd-btn-secondary" id="btn-import-cli" data-i18n="btn_import_cli">从本机 ~/.config/clouddive 导入</button>
       </div>
 
-      <div class="cd-banner" id="import-status" hidden></div>
+      <div class="cd-banner" id="profile-banner" hidden></div>
       <div class="cd-banner cd-banner-warn" id="restart-banner" hidden>
         <div id="restart-banner-text"></div>
         <div class="cd-banner-actions">
@@ -370,6 +369,45 @@
           <span data-i18n="pref_auto_overlay">在 AI 操控浏览器与桌面时自动显示 Skydive 滑行光标与步骤提示（实时同步容器）</span>
         </label>
       </div>
+    </section>
+
+    <!-- Advanced, Independent Plugin Home, Local Vault & Optional Legacy Migration -->
+    <section class="cd-card">
+      <details class="cd-details cd-details-top" id="advanced-migration-details">
+        <summary class="cd-summary cd-summary-title" data-i18n="sec_advanced">高级与迁移（可选）：独立插件目录、本地 Vault 接入与旧版 CLI 导入</summary>
+        <div class="cd-advanced-stack">
+          <div class="cd-sub-box">
+            <div class="cd-secret-top">
+              <span class="cd-secret-name" data-i18n="adv_home_title">独立插件本机目录与 Vault 接入底座</span>
+              <div class="cd-inline-pills">
+                <span class="cd-pill" id="pill-plugin-home">…</span>
+                <span class="cd-pill" id="pill-vault-health">…</span>
+              </div>
+            </div>
+            <p class="cd-hint" data-i18n="adv_home_desc">插件拥有独立于 CLI 的本机数据目录（默认 ~/.clouddive-plugin，支持 CLOUDDIVE_PLUGIN_HOME 覆盖，权限 0700/0600）。默认使用 Cindy 内置加密保险库，也可通过 vault/provider.json 接入本地加密 Vault 或回环 HTTP Vault。</p>
+            <div class="cd-kv-meta">
+              <div><strong data-i18n="adv_home_path_label">插件目录：</strong><code class="cd-code-token" id="plugin-home-path">~/.clouddive-plugin</code></div>
+              <div><strong data-i18n="adv_vault_provider_label">当前 Vault：</strong><span id="vault-provider-name">Cindy 内置加密保险库 (cindy-vault)</span></div>
+            </div>
+            <div class="cd-backend-acts">
+              <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-init-plugin-home" data-i18n="btn_init_home">一键初始化插件目录</button>
+              <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-check-vault" data-i18n="btn_check_vault">检查 Vault 状态</button>
+            </div>
+            <div class="cd-banner" id="vault-status-output" hidden></div>
+          </div>
+
+          <div class="cd-sub-box">
+            <div class="cd-secret-top">
+              <span class="cd-secret-name" data-i18n="adv_cli_title">从旧版 CloudDive CLI 迁移档案（可选）</span>
+            </div>
+            <p class="cd-hint" data-i18n="adv_cli_desc">仅适用于此前在本机安装过命令行版 CloudDive 的老用户；新用户无需此步骤。只导入非敏感仓库配置，绝不读取本机明文密钥文件。</p>
+            <div class="cd-backend-acts">
+              <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-import-cli" data-i18n="btn_import_cli">从本机 ~/.config/clouddive 导入</button>
+            </div>
+            <div class="cd-banner" id="import-status" hidden></div>
+          </div>
+        </div>
+      </details>
     </section>
   </main>
   <script src="/ui/settings.js"></script>

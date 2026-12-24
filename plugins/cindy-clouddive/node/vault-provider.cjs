@@ -1,0 +1,1244 @@
+'use strict';
+
+// Independent CloudDive Cindy Plugin Home & Pluggable VaultProvider Abstraction (v1.2.0)
+// Zero third-party dependencies — uses only Node.js built-ins.
+//
+// Security invariants:
+//   - Plugin home defaults to ~/.clouddive-plugin (overridable via CLOUDDIVE_PLUGIN_HOME),
+//     completely decoupled from ~/.config/clouddive.
+//   - Directories are enforced at mode 0700; sensitive metadata and encrypted vault files at 0600.
+//   - All paths inside plugin home are strictly confined via realpathSync with symlink-escape blocking.
+//   - Default VaultProvider is always `cindy-vault` (Cindy Host safeStorage).
+//   - `local-http` strictly allows loopback endpoints only (127.0.0.1 / localhost / [::1]) with redirects blocked.
+//   - `exec-bridge` is disabled by default, requires explicit opt-in + absolute allowlist + shell:false.
+//   - Public status/health summaries NEVER emit plaintext secret values, tails, passphrases, or tokens.
+
+const { spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const https = require('node:https');
+const os = require('node:os');
+const path = require('node:path');
+
+const PLUGIN_ID = 'clouddive';
+const PLUGIN_HOME_SCHEMA_VERSION = 1;
+const VAULT_SCHEMA_VERSION = 1;
+const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
+const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
+const VAULT_FILE_AAD = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
+
+const KNOWN_SECRET_KEYS = [
+  'cnb_token',
+  'github_token',
+  'clouddive_api_token',
+  'archive_key',
+  'cnb_git_token',
+  'gateway_sync_token',
+  'github_sync_pat',
+];
+
+const SECRET_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const FORBIDDEN_EXEC_BASENAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'cmd.exe', 'powershell', 'pwsh']);
+
+const ALLOWED_PROFILE_FIELDS = [
+  'id',
+  'label',
+  'backend',
+  'repo',
+  'branch',
+  'port',
+  'stateTag',
+  'cpus',
+  'resolution',
+  'machine',
+  'location',
+  'secretsRepo',
+  'secretsFile',
+  'workdirBinding',
+  'sessionBinding',
+  'taskKindBinding',
+];
+
+function makeError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function emptyKeysMap(initial = false) {
+  const map = {};
+  for (const k of KNOWN_SECRET_KEYS) map[k] = Boolean(initial);
+  return map;
+}
+
+function normalizeBooleanKeysMap(raw) {
+  const map = emptyKeysMap(false);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const k of KNOWN_SECRET_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(raw, k)) {
+        map[k] = Boolean(raw[k]);
+      }
+    }
+  } else if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string' && Object.prototype.hasOwnProperty.call(map, item)) {
+        map[item] = true;
+      }
+    }
+  }
+  return map;
+}
+
+function validateSecretKey(key) {
+  const k = String(key || '').trim();
+  if (!k || FORBIDDEN_KEYS.has(k) || !SECRET_KEY_RE.test(k)) {
+    throw makeError('VAULT_INVALID_KEY', `Invalid vault secret key '${key}'.`);
+  }
+  return k;
+}
+
+function expandHomePrefix(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (s === '~') return os.homedir();
+  if (s.startsWith('~/') || s.startsWith(`~${path.sep}`)) {
+    return path.join(os.homedir(), s.slice(2));
+  }
+  return s;
+}
+
+function resolvePluginHomePath(overridePath) {
+  const raw =
+    overridePath !== undefined && overridePath !== null && String(overridePath).trim() !== ''
+      ? String(overridePath).trim()
+      : String(process.env.CLOUDDIVE_PLUGIN_HOME || '').trim() ||
+        path.join(os.homedir(), DEFAULT_PLUGIN_HOME_DIRNAME);
+
+  if (!raw || raw.includes('\0')) {
+    throw makeError('PLUGIN_HOME_INVALID', 'Invalid plugin home path.');
+  }
+  const expanded = expandHomePrefix(raw);
+  return path.resolve(expanded);
+}
+
+function isInsideDir(rootReal, targetReal) {
+  const rel = path.relative(rootReal, targetReal);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function assertNoSymlinkChain(rootReal, targetCandidate) {
+  const rel = path.relative(rootReal, targetCandidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw makeError('VAULT_PATH_ESCAPE', 'Path traversal outside plugin home is forbidden.');
+  }
+  if (!rel) return;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = rootReal;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (fs.existsSync(cur)) {
+      const lst = fs.lstatSync(cur);
+      if (lst.isSymbolicLink()) {
+        throw makeError('VAULT_SYMLINK_FORBIDDEN', `Symlink inside plugin home is forbidden: ${rel}`);
+      }
+    }
+  }
+}
+
+function resolveConfinedPluginPath(pluginHomePath, relPath, { allowedSubdir = '' } = {}) {
+  const rawRel = String(relPath || '').trim();
+  if (!rawRel || rawRel.includes('\0')) {
+    throw makeError('VAULT_PATH_ESCAPE', 'Invalid relative path inside plugin home.');
+  }
+  if (path.isAbsolute(rawRel)) {
+    throw makeError('VAULT_PATH_ESCAPE', 'Plugin home data path must be relative to pluginHome.');
+  }
+
+  const homePath = resolvePluginHomePath(pluginHomePath);
+  if (fs.existsSync(homePath)) {
+    const homeLstat = fs.lstatSync(homePath);
+    if (homeLstat.isSymbolicLink()) {
+      throw makeError('VAULT_SYMLINK_FORBIDDEN', 'Plugin home directory itself must not be a symlink.');
+    }
+    if (!homeLstat.isDirectory()) {
+      throw makeError('PLUGIN_HOME_INVALID', 'Plugin home path exists but is not a directory.');
+    }
+  }
+
+  const rootReal = fs.existsSync(homePath) ? fs.realpathSync(homePath) : homePath;
+  const baseReal = allowedSubdir ? path.resolve(rootReal, allowedSubdir) : rootReal;
+  const candidate = path.resolve(rootReal, rawRel);
+
+  const relFromRoot = path.relative(rootReal, candidate);
+  if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    throw makeError('VAULT_PATH_ESCAPE', `Path escapes plugin home: ${rawRel}`);
+  }
+  if (allowedSubdir) {
+    const relFromSub = path.relative(baseReal, candidate);
+    if (!relFromSub || relFromSub.startsWith('..') || path.isAbsolute(relFromSub)) {
+      throw makeError('VAULT_PATH_ESCAPE', `Path must stay inside ${allowedSubdir}/: ${rawRel}`);
+    }
+  }
+
+  if (fs.existsSync(rootReal)) {
+    assertNoSymlinkChain(rootReal, candidate);
+    if (fs.existsSync(candidate)) {
+      const targetReal = fs.realpathSync(candidate);
+      if (!isInsideDir(rootReal, targetReal)) {
+        throw makeError('VAULT_SYMLINK_FORBIDDEN', `Resolved path escapes plugin home: ${rawRel}`);
+      }
+      if (allowedSubdir && fs.existsSync(baseReal)) {
+        const subReal = fs.realpathSync(baseReal);
+        if (!isInsideDir(subReal, targetReal)) {
+          throw makeError('VAULT_SYMLINK_FORBIDDEN', `Resolved path escapes ${allowedSubdir}/: ${rawRel}`);
+        }
+      }
+    }
+  }
+
+  return { rootReal, candidate, relNormalized: relFromRoot };
+}
+
+function ensureDirStrict(dirPath, mode = 0o700) {
+  if (fs.existsSync(dirPath)) {
+    const lst = fs.lstatSync(dirPath);
+    if (lst.isSymbolicLink()) {
+      throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink directory: ${dirPath}`);
+    }
+    if (!lst.isDirectory()) {
+      throw makeError('PLUGIN_HOME_INVALID', `Expected directory at: ${dirPath}`);
+    }
+  } else {
+    fs.mkdirSync(dirPath, { recursive: true, mode });
+  }
+  if (process.platform !== 'win32') {
+    fs.chmodSync(dirPath, mode);
+  }
+}
+
+function writeFileAtomicStrict(filePath, content, mode = 0o600) {
+  const parent = path.dirname(filePath);
+  ensureDirStrict(parent, 0o700);
+  if (fs.existsSync(filePath)) {
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink()) {
+      throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing to overwrite symlink: ${filePath}`);
+    }
+    if (lst.isDirectory()) {
+      throw makeError('PLUGIN_HOME_INVALID', `Target is a directory: ${filePath}`);
+    }
+  }
+  const tmpPath = path.join(parent, `.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode });
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, mode);
+    }
+    fs.renameSync(tmpPath, filePath);
+    if (process.platform !== 'win32') {
+      fs.chmodSync(filePath, mode);
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
+function checkPosixMode(targetPath, expectedMode) {
+  if (process.platform === 'win32') return true;
+  if (!fs.existsSync(targetPath)) return false;
+  const lst = fs.lstatSync(targetPath);
+  if (lst.isSymbolicLink()) return false;
+  return (lst.mode & 0o777) === expectedMode;
+}
+
+function readJsonConfined(pluginHomePath, relPath, { allowedSubdir = '' } = {}) {
+  const { candidate } = resolveConfinedPluginPath(pluginHomePath, relPath, { allowedSubdir });
+  if (!fs.existsSync(candidate)) return null;
+  const stat = fs.statSync(candidate);
+  if (!stat.isFile() || stat.size > 512 * 1024) {
+    throw makeError('VAULT_INVALID_FILE', `Invalid metadata file: ${relPath}`);
+  }
+  return JSON.parse(fs.readFileSync(candidate, 'utf8'));
+}
+
+// ---------------------------------------------------------------------------
+// Independent Plugin Home Lifecycle & Non-Secret Profile Registry
+// ---------------------------------------------------------------------------
+
+function sanitizeProfileEntry(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const field of ALLOWED_PROFILE_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(raw, field)) continue;
+    const val = raw[field];
+    if (val === undefined || val === null) continue;
+    if (field === 'cpus') {
+      const n = Number(val);
+      if (Number.isInteger(n) && n >= 1 && n <= 128) out.cpus = n;
+    } else if (typeof val === 'string') {
+      const clean = val.trim();
+      if (clean && !/[\r\n\0]/.test(clean) && clean.length <= 256) {
+        out[field] = clean;
+      }
+    }
+  }
+  if (!out.id || !out.repo) return null;
+  out.backend = out.backend === 'github' ? 'github' : 'cnb';
+  return out;
+}
+
+function initPluginHome({ pluginHome, pluginVersion = '1.2.0' } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  ensureDirStrict(homePath, 0o700);
+  const homeReal = fs.realpathSync(homePath);
+
+  for (const sub of ['profiles', 'vault', 'state']) {
+    const { candidate } = resolveConfinedPluginPath(homeReal, sub);
+    ensureDirStrict(candidate, 0o700);
+  }
+
+  const now = new Date().toISOString();
+  const providerFile = resolveConfinedPluginPath(homeReal, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' }).candidate;
+  let activeProvider = DEFAULT_VAULT_PROVIDER;
+  if (!fs.existsSync(providerFile)) {
+    const defaultProviderDoc = {
+      schemaVersion: VAULT_SCHEMA_VERSION,
+      provider: DEFAULT_VAULT_PROVIDER,
+      mode: 'host-safe-storage',
+      description: 'Default Cindy Host encrypted vault (network.secrets + node.secretBindings).',
+    };
+    writeFileAtomicStrict(providerFile, `${JSON.stringify(defaultProviderDoc, null, 2)}\n`, 0o600);
+  } else {
+    try {
+      const existingProv = readJsonConfined(homeReal, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' });
+      if (existingProv && typeof existingProv.provider === 'string') {
+        activeProvider = existingProv.provider;
+      }
+    } catch {}
+  }
+
+  const manifestFile = resolveConfinedPluginPath(homeReal, 'manifest.json').candidate;
+  let existingManifest = null;
+  if (fs.existsSync(manifestFile)) {
+    try {
+      existingManifest = readJsonConfined(homeReal, 'manifest.json');
+    } catch {}
+  }
+  const manifestDoc = {
+    schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
+    pluginId: PLUGIN_ID,
+    pluginVersion: String(pluginVersion || '1.2.0'),
+    activeVaultProvider: activeProvider,
+    layout: {
+      profiles: 'profiles',
+      vault: 'vault',
+      state: 'state',
+    },
+    createdAt: existingManifest?.createdAt || now,
+    updatedAt: now,
+  };
+  writeFileAtomicStrict(manifestFile, `${JSON.stringify(manifestDoc, null, 2)}\n`, 0o600);
+
+  const profilesIndex = resolveConfinedPluginPath(homeReal, path.join('profiles', 'index.json'), { allowedSubdir: 'profiles' }).candidate;
+  if (!fs.existsSync(profilesIndex)) {
+    writeFileAtomicStrict(
+      profilesIndex,
+      `${JSON.stringify({ schemaVersion: 1, defaultProfileId: '', profiles: [], updatedAt: now }, null, 2)}\n`,
+      0o600,
+    );
+  }
+
+  return {
+    ok: true,
+    path: homeReal,
+    initialized: true,
+    schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
+    activeVaultProvider: activeProvider,
+  };
+}
+
+function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '1.2.0' } = {}) {
+  const initRes = initPluginHome({ pluginHome, pluginVersion });
+  const homeReal = initRes.path;
+  const sanitized = [];
+  if (Array.isArray(profiles)) {
+    for (const item of profiles) {
+      const clean = sanitizeProfileEntry(item);
+      if (clean) sanitized.push(clean);
+    }
+  }
+  const defId = typeof defaultProfileId === 'string' ? defaultProfileId.trim().slice(0, 128) : '';
+  const doc = {
+    schemaVersion: 1,
+    defaultProfileId: defId,
+    profiles: sanitized,
+    updatedAt: new Date().toISOString(),
+  };
+  const { candidate } = resolveConfinedPluginPath(homeReal, path.join('profiles', 'index.json'), { allowedSubdir: 'profiles' });
+  writeFileAtomicStrict(candidate, `${JSON.stringify(doc, null, 2)}\n`, 0o600);
+  return {
+    ok: true,
+    path: homeReal,
+    profileCount: sanitized.length,
+    defaultProfileId: defId,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// VaultProvider Adapters
+// ---------------------------------------------------------------------------
+
+function assertLoopbackVaultEndpoint(rawEndpoint) {
+  const raw = String(rawEndpoint || '').trim();
+  if (!raw || /[\r\n\0\s]/.test(raw)) {
+    throw makeError('VAULT_LOOPBACK_REQUIRED', 'Local HTTP Vault endpoint must be a valid loopback URL.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw makeError('VAULT_LOOPBACK_REQUIRED', `Invalid Local HTTP Vault endpoint URL: ${raw}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw makeError('VAULT_LOOPBACK_REQUIRED', `Local HTTP Vault only allows http/https protocol (got ${parsed.protocol}).`);
+  }
+  if (parsed.username || parsed.password) {
+    throw makeError('VAULT_LOOPBACK_REQUIRED', 'Local HTTP Vault endpoint must not embed credentials.');
+  }
+  const host = String(parsed.hostname || '').toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw makeError(
+      'VAULT_LOOPBACK_REQUIRED',
+      `SECURITY REFUSAL: local-http Vault only allows loopback addresses (127.0.0.1, localhost, [::1]); refused host '${host}'.`,
+    );
+  }
+  return parsed;
+}
+
+function getDotPath(obj, dotPath) {
+  const parts = String(dotPath || '').split('.').filter(Boolean);
+  let cur = obj;
+  for (const part of parts) {
+    if (!cur || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, part)) {
+      return undefined;
+    }
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function loopbackHttpJson(baseUrl, reqPath, { method = 'GET', headers = {}, body = null, timeoutMs = 5000 } = {}) {
+  const baseParsed = assertLoopbackVaultEndpoint(baseUrl);
+  const cleanPath = String(reqPath || '/');
+  if (!cleanPath.startsWith('/') || cleanPath.includes('..') || cleanPath.startsWith('//')) {
+    throw makeError('VAULT_INVALID_PATH', `Unsafe local HTTP Vault path: ${cleanPath}`);
+  }
+  const target = new URL(cleanPath, baseParsed.origin);
+  assertLoopbackVaultEndpoint(target.origin);
+
+  const client = target.protocol === 'https:' ? https : http;
+  const clampedTimeout = Math.max(500, Math.min(15000, Number(timeoutMs) || 5000));
+  const payloadStr = body !== null && body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : null;
+  const reqHeaders = { Accept: 'application/json', ...headers };
+  if (payloadStr !== null) {
+    reqHeaders['Content-Type'] = 'application/json';
+    reqHeaders['Content-Length'] = Buffer.byteLength(payloadStr, 'utf8');
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      target,
+      {
+        method,
+        headers: reqHeaders,
+        timeout: clampedTimeout,
+      },
+      (res) => {
+        const status = Number(res.statusCode || 0);
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(makeError('VAULT_REDIRECT_FORBIDDEN', `Local HTTP Vault refused HTTP redirect (${status}).`));
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total <= 512 * 1024) chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let data = null;
+          try {
+            data = text.trim() ? JSON.parse(text) : null;
+          } catch {}
+          resolve({ status, data });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(makeError('VAULT_TIMEOUT', `Local HTTP Vault timed out after ${clampedTimeout}ms.`));
+    });
+    req.on('error', (err) => {
+      reject(makeError(err.code || 'VAULT_NETWORK_ERROR', `Local HTTP Vault request failed: ${err.message}`));
+    });
+    if (payloadStr !== null) req.write(payloadStr);
+    req.end();
+  });
+}
+
+function createCindyVaultProvider() {
+  return {
+    provider: 'cindy-vault',
+    mode: 'host-safe-storage',
+    getDescriptor() {
+      return { provider: 'cindy-vault', mode: 'host-safe-storage', label: 'Cindy Built-in Encrypted Vault' };
+    },
+    async checkHealth() {
+      return {
+        ok: true,
+        provider: 'cindy-vault',
+        mode: 'host-safe-storage',
+        healthy: true,
+        detail: 'Cindy Host safeStorage active',
+      };
+    },
+    async status(hostSecrets = null) {
+      const keys = emptyKeysMap(false);
+      if (hostSecrets && typeof hostSecrets === 'object') {
+        for (const k of KNOWN_SECRET_KEYS) {
+          if (typeof hostSecrets[k] === 'string' && hostSecrets[k].trim()) keys[k] = true;
+          else if (hostSecrets[k] === true) keys[k] = true;
+        }
+      }
+      return {
+        ok: true,
+        provider: 'cindy-vault',
+        mode: 'host-safe-storage',
+        healthy: true,
+        keys,
+        detail: 'Cindy Host safeStorage active',
+      };
+    },
+    async getSecret(key, hostSecrets = null) {
+      const k = validateSecretKey(key);
+      if (hostSecrets && typeof hostSecrets[k] === 'string' && hostSecrets[k].trim()) {
+        return hostSecrets[k].trim();
+      }
+      return null;
+    },
+    async setSecret() {
+      throw makeError('VAULT_HOST_MANAGED', 'cindy-vault is managed by Cindy Host via /secrets.');
+    },
+    async deleteSecret() {
+      throw makeError('VAULT_HOST_MANAGED', 'cindy-vault is managed by Cindy Host via /secrets.');
+    },
+  };
+}
+
+function encryptVaultMap(secretMap, passphrase) {
+  const pass = String(passphrase || '');
+  if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', 'Passphrase is required for file-encrypted vault.');
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = crypto.scryptSync(pass, salt, 32, { N: 16384, r: 8, p: 1 });
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(VAULT_FILE_AAD);
+  const plaintext = Buffer.from(JSON.stringify(secretMap), 'utf8');
+  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    version: 1,
+    cipher: 'aes-256-gcm',
+    kdf: 'scrypt',
+    salt: salt.toString('base64'),
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    ciphertext: encrypted.toString('base64'),
+    keys: Object.keys(secretMap).filter((k) => KNOWN_SECRET_KEYS.includes(k)).sort(),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function decryptVaultEnvelope(envelope, passphrase) {
+  const pass = String(passphrase || '');
+  if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', 'Passphrase is required to decrypt local vault file.');
+  if (!envelope || envelope.version !== 1 || envelope.cipher !== 'aes-256-gcm') {
+    throw makeError('VAULT_CORRUPT', 'Unsupported or corrupt encrypted vault envelope.');
+  }
+  const salt = Buffer.from(String(envelope.salt || ''), 'base64');
+  const iv = Buffer.from(String(envelope.iv || ''), 'base64');
+  const tag = Buffer.from(String(envelope.tag || ''), 'base64');
+  const ciphertext = Buffer.from(String(envelope.ciphertext || ''), 'base64');
+  if (salt.length < 16 || iv.length !== 12 || tag.length !== 16) {
+    throw makeError('VAULT_CORRUPT', 'Invalid cryptographic parameters in encrypted vault envelope.');
+  }
+  const key = crypto.scryptSync(pass, salt, 32, { N: 16384, r: 8, p: 1 });
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAAD(VAULT_FILE_AAD);
+  decipher.setAuthTag(tag);
+  try {
+    const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed = JSON.parse(plain);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Decrypted payload is not an object.');
+    }
+    return parsed;
+  } catch {
+    throw makeError('VAULT_DECRYPT_FAILED', 'Failed to decrypt local encrypted vault (wrong passphrase or tampered file).');
+  }
+}
+
+function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
+  const relFile = String(cfg?.file || 'vault/secrets.enc').trim();
+  const passphraseEnv = String(cfg?.passphraseEnv || 'CLOUDDIVE_VAULT_PASSPHRASE').trim();
+  const keyFileRel = String(cfg?.keyFile || '').trim();
+
+  const resolveVaultFile = () => resolveConfinedPluginPath(homePath, relFile, { allowedSubdir: 'vault' }).candidate;
+
+  const resolvePassphrase = () => {
+    if (typeof options.passphrase === 'string' && options.passphrase.length > 0) {
+      return options.passphrase;
+    }
+    if (passphraseEnv && typeof process.env[passphraseEnv] === 'string' && process.env[passphraseEnv].length > 0) {
+      return process.env[passphraseEnv];
+    }
+    if (keyFileRel) {
+      const kf = resolveConfinedPluginPath(homePath, keyFileRel, { allowedSubdir: 'vault' }).candidate;
+      if (fs.existsSync(kf)) {
+        if (!checkPosixMode(kf, 0o600)) {
+          throw makeError('VAULT_INSECURE_PERMISSIONS', `Vault keyFile must have 0600 permissions: ${keyFileRel}`);
+        }
+        const val = fs.readFileSync(kf, 'utf8').trim();
+        if (val) return val;
+      }
+    }
+    return '';
+  };
+
+  const readEnvelope = () => {
+    const target = resolveVaultFile();
+    if (!fs.existsSync(target)) return null;
+    if (!checkPosixMode(target, 0o600)) {
+      throw makeError('VAULT_INSECURE_PERMISSIONS', `Encrypted vault file must have 0600 permissions: ${relFile}`);
+    }
+    return JSON.parse(fs.readFileSync(target, 'utf8'));
+  };
+
+  const readDecryptedMap = () => {
+    const env = readEnvelope();
+    if (!env) return {};
+    const pass = resolvePassphrase();
+    return decryptVaultEnvelope(env, pass);
+  };
+
+  return {
+    provider: 'local-vault',
+    mode: 'file-encrypted',
+    getDescriptor() {
+      return { provider: 'local-vault', mode: 'file-encrypted', label: 'Local Encrypted Vault File (AES-256-GCM)' };
+    },
+    async checkHealth() {
+      try {
+        const target = resolveVaultFile();
+        const pass = resolvePassphrase();
+        if (!fs.existsSync(target)) {
+          return {
+            ok: true,
+            provider: 'local-vault',
+            mode: 'file-encrypted',
+            healthy: Boolean(pass),
+            detail: pass
+              ? 'Encrypted vault file ready (no secrets stored yet)'
+              : `Passphrase unavailable (set env ${passphraseEnv})`,
+          };
+        }
+        const env = readEnvelope();
+        if (!pass) {
+          return {
+            ok: true,
+            provider: 'local-vault',
+            mode: 'file-encrypted',
+            healthy: false,
+            detail: `Encrypted vault file present, but passphrase env ${passphraseEnv} is unset`,
+          };
+        }
+        decryptVaultEnvelope(env, pass);
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'file-encrypted',
+          healthy: true,
+          detail: 'AES-256-GCM local vault verified',
+        };
+      } catch (err) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'file-encrypted',
+          healthy: false,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async status() {
+      const keys = emptyKeysMap(false);
+      try {
+        const target = resolveVaultFile();
+        const pass = resolvePassphrase();
+        if (!fs.existsSync(target)) {
+          return {
+            ok: true,
+            provider: 'local-vault',
+            mode: 'file-encrypted',
+            healthy: Boolean(pass),
+            keys,
+            detail: pass ? 'Encrypted vault ready (empty)' : `Passphrase env ${passphraseEnv} is unset`,
+          };
+        }
+        const env = readEnvelope();
+        if (pass) {
+          const map = decryptVaultEnvelope(env, pass);
+          for (const k of KNOWN_SECRET_KEYS) {
+            keys[k] = typeof map[k] === 'string' && map[k].trim().length > 0;
+          }
+          return {
+            ok: true,
+            provider: 'local-vault',
+            mode: 'file-encrypted',
+            healthy: true,
+            keys,
+            detail: 'AES-256-GCM local vault verified',
+          };
+        }
+        const hintKeys = normalizeBooleanKeysMap(env.keys);
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'file-encrypted',
+          healthy: false,
+          keys: hintKeys,
+          detail: `Passphrase env ${passphraseEnv} is unset`,
+        };
+      } catch (err) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'file-encrypted',
+          healthy: false,
+          keys,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async getSecret(key) {
+      const k = validateSecretKey(key);
+      const map = readDecryptedMap();
+      return typeof map[k] === 'string' && map[k].trim() ? map[k].trim() : null;
+    },
+    async setSecret(key, value) {
+      const k = validateSecretKey(key);
+      const val = String(value ?? '').trim();
+      if (!val) throw makeError('VAULT_INVALID_VALUE', 'Secret value must be non-empty.');
+      const pass = resolvePassphrase();
+      if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', `Passphrase env ${passphraseEnv} is unset.`);
+      const target = resolveVaultFile();
+      const map = fs.existsSync(target) ? readDecryptedMap() : {};
+      map[k] = val;
+      const envelope = encryptVaultMap(map, pass);
+      writeFileAtomicStrict(target, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
+      return { ok: true, key: k };
+    },
+    async deleteSecret(key) {
+      const k = validateSecretKey(key);
+      const pass = resolvePassphrase();
+      if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', `Passphrase env ${passphraseEnv} is unset.`);
+      const target = resolveVaultFile();
+      if (!fs.existsSync(target)) return { ok: true, key: k };
+      const map = readDecryptedMap();
+      delete map[k];
+      const envelope = encryptVaultMap(map, pass);
+      writeFileAtomicStrict(target, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
+      return { ok: true, key: k };
+    },
+  };
+}
+
+function createLocalHttpVaultProvider(cfg) {
+  const endpointRaw = String(cfg?.endpoint || '').trim();
+  const healthPath = String(cfg?.healthPath || '/v1/sys/health').trim();
+  const statusPath = String(cfg?.statusPath || '').trim();
+  const secretPathTemplate = String(cfg?.secretPathTemplate || '/v1/secret/data/clouddive/{key}').trim();
+  const valueJsonPath = String(cfg?.valueJsonPath || 'data.data.value').trim();
+  const tokenEnv = String(cfg?.tokenEnv || 'CLOUDDIVE_LOCAL_VAULT_TOKEN').trim();
+  const tokenHeader = String(cfg?.tokenHeader || 'X-Vault-Token').trim();
+  const timeoutMs = Math.max(500, Math.min(15000, Number(cfg?.timeoutMs) || 5000));
+
+  const buildHeaders = () => {
+    const h = {};
+    const tok = tokenEnv ? String(process.env[tokenEnv] || '').trim() : '';
+    if (tok && tokenHeader && !/[\r\n]/.test(tokenHeader)) {
+      h[tokenHeader] = tok;
+    }
+    return h;
+  };
+
+  const resolveKeyPath = (key) => {
+    const k = validateSecretKey(key);
+    if (!secretPathTemplate.includes('{key}')) {
+      throw makeError('VAULT_INVALID_CONFIG', 'secretPathTemplate must include {key}.');
+    }
+    return secretPathTemplate.replace('{key}', encodeURIComponent(k));
+  };
+
+  const readSecretDirect = async (key) => {
+    assertLoopbackVaultEndpoint(endpointRaw);
+    const reqPath = resolveKeyPath(key);
+    const res = await loopbackHttpJson(endpointRaw, reqPath, {
+      method: 'GET',
+      headers: buildHeaders(),
+      timeoutMs,
+    });
+    if (res.status === 404) return null;
+    if (res.status < 200 || res.status >= 300) {
+      throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault returned HTTP ${res.status}.`);
+    }
+    const val = getDotPath(res.data, valueJsonPath) ?? getDotPath(res.data, 'value');
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
+  };
+
+  return {
+    provider: 'local-vault',
+    mode: 'local-http',
+    getDescriptor() {
+      return { provider: 'local-vault', mode: 'local-http', label: 'Local Loopback HTTP Vault' };
+    },
+    async checkHealth() {
+      try {
+        const parsed = assertLoopbackVaultEndpoint(endpointRaw);
+        const res = await loopbackHttpJson(parsed.origin, healthPath, {
+          method: 'GET',
+          headers: buildHeaders(),
+          timeoutMs,
+        });
+        const ok = res.status >= 200 && res.status < 300;
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'local-http',
+          healthy: ok,
+          detail: ok ? `Loopback Vault reachable (${parsed.host})` : `Loopback Vault health returned HTTP ${res.status}`,
+        };
+      } catch (err) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'local-http',
+          healthy: false,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async status() {
+      const keys = emptyKeysMap(false);
+      const health = await this.checkHealth();
+      if (!health.healthy) {
+        return { ...health, keys };
+      }
+      try {
+        if (statusPath) {
+          const parsed = assertLoopbackVaultEndpoint(endpointRaw);
+          const res = await loopbackHttpJson(parsed.origin, statusPath, {
+            method: 'GET',
+            headers: buildHeaders(),
+            timeoutMs,
+          });
+          if (res.status >= 200 && res.status < 300) {
+            return {
+              ...health,
+              keys: normalizeBooleanKeysMap(res.data?.keys || res.data),
+            };
+          }
+        }
+        // Fallback: probe known keys and immediately discard values, returning only booleans
+        for (const k of KNOWN_SECRET_KEYS) {
+          try {
+            const val = await readSecretDirect(k);
+            keys[k] = Boolean(val);
+          } catch {
+            keys[k] = false;
+          }
+        }
+        return { ...health, keys };
+      } catch (err) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'local-http',
+          healthy: false,
+          keys,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async getSecret(key) {
+      return readSecretDirect(key);
+    },
+    async setSecret(key, value) {
+      assertLoopbackVaultEndpoint(endpointRaw);
+      const val = String(value ?? '').trim();
+      if (!val) throw makeError('VAULT_INVALID_VALUE', 'Secret value must be non-empty.');
+      const reqPath = resolveKeyPath(key);
+      const writeBody = cfg?.writeFormat === 'flat' ? { value: val } : { data: { value: val } };
+      const res = await loopbackHttpJson(endpointRaw, reqPath, {
+        method: String(cfg?.writeMethod || 'POST').toUpperCase() === 'PUT' ? 'PUT' : 'POST',
+        headers: buildHeaders(),
+        body: writeBody,
+        timeoutMs,
+      });
+      if (res.status < 200 || res.status >= 300) {
+        throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault write failed (HTTP ${res.status}).`);
+      }
+      return { ok: true, key: validateSecretKey(key) };
+    },
+    async deleteSecret(key) {
+      assertLoopbackVaultEndpoint(endpointRaw);
+      const reqPath = resolveKeyPath(key);
+      const res = await loopbackHttpJson(endpointRaw, reqPath, {
+        method: 'DELETE',
+        headers: buildHeaders(),
+        timeoutMs,
+      });
+      if (res.status !== 404 && (res.status < 200 || res.status >= 300)) {
+        throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault delete failed (HTTP ${res.status}).`);
+      }
+      return { ok: true, key: validateSecretKey(key) };
+    },
+  };
+}
+
+function createExecBridgeVaultProvider(homePath, cfg) {
+  const enabled = cfg?.enabled === true;
+  const cmdRaw = String(cfg?.command || '').trim();
+  const allowedList = Array.isArray(cfg?.allowedCommands)
+    ? cfg.allowedCommands.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+  const timeoutMs = Math.max(500, Math.min(15000, Number(cfg?.timeoutMs) || 5000));
+
+  const resolveAllowedExec = () => {
+    if (!enabled) {
+      throw makeError('VAULT_EXEC_DISABLED', 'exec-bridge Vault adapter is disabled by default; explicitly set enabled: true.');
+    }
+    if (!cmdRaw || !path.isAbsolute(cmdRaw) || /[\r\n\0]/.test(cmdRaw)) {
+      throw makeError('VAULT_EXEC_INVALID', 'exec-bridge command must be a clean absolute path.');
+    }
+    if (allowedList.length === 0) {
+      throw makeError('VAULT_EXEC_NOT_ALLOWED', 'exec-bridge requires a non-empty allowedCommands allowlist.');
+    }
+    const baseName = path.basename(cmdRaw).toLowerCase();
+    if (FORBIDDEN_EXEC_BASENAMES.has(baseName)) {
+      throw makeError('VAULT_EXEC_FORBIDDEN', `Direct shell executable is forbidden in exec-bridge: ${baseName}`);
+    }
+    if (!fs.existsSync(cmdRaw)) {
+      throw makeError('VAULT_EXEC_NOT_FOUND', `exec-bridge command not found: ${cmdRaw}`);
+    }
+    const realCmd = fs.realpathSync(cmdRaw);
+    const stat = fs.statSync(realCmd);
+    if (!stat.isFile()) {
+      throw makeError('VAULT_EXEC_INVALID', 'exec-bridge command must be a regular file.');
+    }
+    const allowedReals = new Set();
+    for (const item of allowedList) {
+      if (path.isAbsolute(item) && fs.existsSync(item)) {
+        try {
+          allowedReals.add(fs.realpathSync(item));
+        } catch {}
+      }
+    }
+    if (!allowedReals.has(realCmd)) {
+      throw makeError('VAULT_EXEC_NOT_ALLOWED', 'exec-bridge command is not in allowedCommands.');
+    }
+    try {
+      fs.accessSync(realCmd, fs.constants.X_OK);
+    } catch {
+      throw makeError('VAULT_EXEC_NOT_EXECUTABLE', 'exec-bridge command is not executable.');
+    }
+    return realCmd;
+  };
+
+  const invokeBridge = (payload) => {
+    const realCmd = resolveAllowedExec();
+    const res = spawnSync(realCmd, [], {
+      shell: false,
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 256 * 1024,
+      env: {
+        PATH: process.env.PATH || '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin',
+        HOME: process.env.HOME || os.homedir(),
+        CLOUDDIVE_PLUGIN_HOME: resolvePluginHomePath(homePath),
+      },
+    });
+    if (res.error) {
+      throw makeError('VAULT_EXEC_ERROR', `exec-bridge error: ${res.error.message}`);
+    }
+    if (res.status !== 0) {
+      throw makeError('VAULT_EXEC_ERROR', `exec-bridge exited with code ${res.status}`);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(String(res.stdout || '').trim());
+    } catch {
+      throw makeError('VAULT_EXEC_INVALID_JSON', 'exec-bridge did not return valid JSON.');
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw makeError('VAULT_EXEC_INVALID_JSON', 'exec-bridge response must be a JSON object.');
+    }
+    return parsed;
+  };
+
+  return {
+    provider: 'local-vault',
+    mode: 'exec-bridge',
+    getDescriptor() {
+      return { provider: 'local-vault', mode: 'exec-bridge', label: 'Local Exec-Bridge Vault Adapter' };
+    },
+    async checkHealth() {
+      if (!enabled) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'exec-bridge',
+          healthy: false,
+          detail: 'exec-bridge disabled by default (set enabled: true to activate)',
+        };
+      }
+      try {
+        const res = invokeBridge({ op: 'health' });
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'exec-bridge',
+          healthy: Boolean(res.ok && res.healthy !== false),
+          detail: typeof res.detail === 'string' ? res.detail.slice(0, 160) : 'exec-bridge healthy',
+        };
+      } catch (err) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'exec-bridge',
+          healthy: false,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async status() {
+      const keys = emptyKeysMap(false);
+      if (!enabled) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'exec-bridge',
+          healthy: false,
+          keys,
+          detail: 'exec-bridge disabled by default',
+        };
+      }
+      try {
+        const res = invokeBridge({ op: 'status', keys: KNOWN_SECRET_KEYS });
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'exec-bridge',
+          healthy: Boolean(res.ok && res.healthy !== false),
+          keys: normalizeBooleanKeysMap(res.keys),
+          detail: typeof res.detail === 'string' ? res.detail.slice(0, 160) : 'exec-bridge ready',
+        };
+      } catch (err) {
+        return {
+          ok: true,
+          provider: 'local-vault',
+          mode: 'exec-bridge',
+          healthy: false,
+          keys,
+          detail: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async getSecret(key) {
+      const k = validateSecretKey(key);
+      const res = invokeBridge({ op: 'get', key: k });
+      if (!res.ok) return null;
+      return typeof res.value === 'string' && res.value.trim() ? res.value.trim() : null;
+    },
+    async setSecret(key, value) {
+      const k = validateSecretKey(key);
+      const val = String(value ?? '').trim();
+      if (!val) throw makeError('VAULT_INVALID_VALUE', 'Secret value must be non-empty.');
+      const res = invokeBridge({ op: 'set', key: k, value: val });
+      if (!res.ok) throw makeError('VAULT_EXEC_ERROR', 'exec-bridge failed to store secret.');
+      return { ok: true, key: k };
+    },
+    async deleteSecret(key) {
+      const k = validateSecretKey(key);
+      const res = invokeBridge({ op: 'delete', key: k });
+      if (!res.ok) throw makeError('VAULT_EXEC_ERROR', 'exec-bridge failed to delete secret.');
+      return { ok: true, key: k };
+    },
+  };
+}
+
+function loadProviderDescriptor(pluginHomePath) {
+  const homePath = resolvePluginHomePath(pluginHomePath);
+  if (!fs.existsSync(homePath)) {
+    return { schemaVersion: VAULT_SCHEMA_VERSION, provider: DEFAULT_VAULT_PROVIDER, mode: 'host-safe-storage' };
+  }
+  const doc = readJsonConfined(homePath, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' });
+  if (!doc || typeof doc !== 'object') {
+    return { schemaVersion: VAULT_SCHEMA_VERSION, provider: DEFAULT_VAULT_PROVIDER, mode: 'host-safe-storage' };
+  }
+  const provider = String(doc.provider || DEFAULT_VAULT_PROVIDER).trim();
+  if (provider !== 'cindy-vault' && provider !== 'local-vault') {
+    throw makeError('VAULT_INVALID_PROVIDER', `Unsupported vault provider '${provider}'.`);
+  }
+  return { ...doc, provider };
+}
+
+function createVaultProvider({ pluginHome, passphrase } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  const cfg = loadProviderDescriptor(homePath);
+  if (cfg.provider === 'cindy-vault') {
+    return createCindyVaultProvider();
+  }
+  const mode = String(cfg.mode || 'file-encrypted').trim();
+  if (mode === 'file-encrypted') {
+    return createFileEncryptedVaultProvider(homePath, cfg, { passphrase });
+  }
+  if (mode === 'local-http') {
+    return createLocalHttpVaultProvider(cfg);
+  }
+  if (mode === 'exec-bridge') {
+    return createExecBridgeVaultProvider(homePath, cfg);
+  }
+  throw makeError('VAULT_INVALID_MODE', `Unsupported local-vault mode '${mode}'.`);
+}
+
+function redactVaultSummary(raw) {
+  return {
+    ok: Boolean(raw?.ok),
+    provider: String(raw?.provider || DEFAULT_VAULT_PROVIDER),
+    mode: String(raw?.mode || 'host-safe-storage'),
+    healthy: Boolean(raw?.healthy),
+    keys: normalizeBooleanKeysMap(raw?.keys),
+    ...(typeof raw?.detail === 'string' && raw.detail ? { detail: raw.detail.slice(0, 200) } : {}),
+  };
+}
+
+async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '1.2.0', hostSecrets = null, passphrase } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (ensureInit) {
+    initPluginHome({ pluginHome: homePath, pluginVersion });
+  }
+
+  let initialized = false;
+  let permissionsOk = false;
+  let schemaVersion = PLUGIN_HOME_SCHEMA_VERSION;
+  let profileCount = 0;
+  let resolvedPath = homePath;
+  let initError = '';
+
+  try {
+    if (fs.existsSync(homePath)) {
+      const homeLstat = fs.lstatSync(homePath);
+      if (homeLstat.isSymbolicLink() || !homeLstat.isDirectory()) {
+        throw makeError('VAULT_SYMLINK_FORBIDDEN', 'Plugin home must be a real directory (not a symlink).');
+      }
+      resolvedPath = fs.realpathSync(homePath);
+      const manifestPath = resolveConfinedPluginPath(resolvedPath, 'manifest.json').candidate;
+      const profilesDir = resolveConfinedPluginPath(resolvedPath, 'profiles').candidate;
+      const vaultDir = resolveConfinedPluginPath(resolvedPath, 'vault').candidate;
+      const stateDir = resolveConfinedPluginPath(resolvedPath, 'state').candidate;
+      const providerPath = resolveConfinedPluginPath(resolvedPath, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' }).candidate;
+
+      initialized =
+        fs.existsSync(manifestPath) &&
+        fs.existsSync(profilesDir) &&
+        fs.existsSync(vaultDir) &&
+        fs.existsSync(stateDir) &&
+        fs.existsSync(providerPath);
+
+      if (initialized) {
+        permissionsOk =
+          checkPosixMode(resolvedPath, 0o700) &&
+          checkPosixMode(profilesDir, 0o700) &&
+          checkPosixMode(vaultDir, 0o700) &&
+          checkPosixMode(stateDir, 0o700) &&
+          checkPosixMode(manifestPath, 0o600) &&
+          checkPosixMode(providerPath, 0o600);
+
+        const mDoc = readJsonConfined(resolvedPath, 'manifest.json');
+        if (Number.isInteger(mDoc?.schemaVersion)) schemaVersion = mDoc.schemaVersion;
+
+        const pDoc = readJsonConfined(resolvedPath, path.join('profiles', 'index.json'), { allowedSubdir: 'profiles' });
+        if (Array.isArray(pDoc?.profiles)) profileCount = pDoc.profiles.length;
+      }
+    }
+  } catch (err) {
+    initError = err instanceof Error ? err.message : String(err);
+  }
+
+  let vaultSummary;
+  try {
+    const provider = createVaultProvider({ pluginHome: resolvedPath, passphrase });
+    vaultSummary = redactVaultSummary(await provider.status(hostSecrets));
+  } catch (err) {
+    vaultSummary = redactVaultSummary({
+      ok: false,
+      provider: 'local-vault',
+      mode: 'invalid',
+      healthy: false,
+      keys: emptyKeysMap(false),
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  return {
+    ok: !initError,
+    path: resolvedPath,
+    envOverrideActive: Boolean(String(process.env.CLOUDDIVE_PLUGIN_HOME || '').trim()),
+    initialized,
+    permissionsOk,
+    schemaVersion,
+    profileCount,
+    activeVaultProvider: vaultSummary.provider,
+    vaultMode: vaultSummary.mode,
+    vaultHealthy: vaultSummary.healthy,
+    vault: vaultSummary,
+    ...(initError ? { error: initError } : {}),
+  };
+}
+
+module.exports = {
+  PLUGIN_ID,
+  PLUGIN_HOME_SCHEMA_VERSION,
+  VAULT_SCHEMA_VERSION,
+  DEFAULT_PLUGIN_HOME_DIRNAME,
+  DEFAULT_VAULT_PROVIDER,
+  KNOWN_SECRET_KEYS,
+  resolvePluginHomePath,
+  resolveConfinedPluginPath,
+  assertLoopbackVaultEndpoint,
+  initPluginHome,
+  syncPluginProfiles,
+  loadProviderDescriptor,
+  createVaultProvider,
+  encryptVaultMap,
+  decryptVaultEnvelope,
+  redactVaultSummary,
+  getPluginHomeStatus,
+};
