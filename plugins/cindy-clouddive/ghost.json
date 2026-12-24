@@ -3,8 +3,9 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "1.0.0",
-  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面，支持 20fps 高清画面、AI 浏览器与桌面操控及一键登录交接。",
+  "version": "1.1.0",
+  "releaseNotes": "v1.1.0 新增插件内零 CLI 一键初始化 CNB / GitHub 私有运行仓与密钥同步；default_cpus、default_resolution（含 auto）与 auto_overlay 动态真生效；新增 Cindy 状态栏右侧快捷远程浏览器弹层与 Viewer 远程浏览器地址栏体验。本次更新新增了受限方法级 Node 凭证绑定（仅用于 CNB Git 建仓/改配及远端密钥同步）与任务状态栏交互视图上下文读取，更新时请按提示复核权限。",
+  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面、AI 操控与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
   "readme": {
@@ -47,7 +48,7 @@
         "key": "cnb_token",
         "label": "CNB 访问令牌 (CNB_TOKEN)",
         "source": "user",
-        "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw。",
+        "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；如需一键自动建私有仓再勾选 group-resource:rw。",
         "url": "https://cnb.cool/profile/token",
         "inject": {
           "header": "Authorization",
@@ -94,7 +95,47 @@
     "entry": "node/worker.cjs",
     "protocol": "json-rpc-stdio",
     "lifecycle": "on-demand",
-    "idleTimeoutSeconds": 180
+    "idleTimeoutSeconds": 180,
+    "secretBindings": [
+      {
+        "key": "cnb_git_token",
+        "label": "CNB Git 同步令牌（建仓与改配）",
+        "methods": [
+          "cnb/bootstrap_repo",
+          "cnb/sync_secrets",
+          "cnb/patch_spec"
+        ],
+        "hint": "在设置页保存 CNB 访问令牌时自动同步写入，仅在私有仓初始化、密钥同步与调整 .cnb.yml 核数时按方法临时注入。",
+        "url": "https://cnb.cool/profile/token"
+      },
+      {
+        "key": "gateway_sync_token",
+        "label": "网关口令同步副本 (CLOUDDIVE_API_TOKEN)",
+        "methods": [
+          "cnb/sync_secrets",
+          "github/sync_secrets"
+        ],
+        "hint": "在设置页保存或生成网关口令时自动同步写入，仅用于一键初始化向私有仓同步 CLOUDDIVE_API_TOKEN。"
+      },
+      {
+        "key": "archive_key",
+        "label": "加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)",
+        "methods": [
+          "cnb/sync_secrets",
+          "github/sync_secrets"
+        ],
+        "hint": "用于加密云桌面持久化快照，一键初始化时自动生成并同步至私有仓密钥（不会覆盖已有不同密钥）。"
+      },
+      {
+        "key": "github_sync_pat",
+        "label": "GitHub 备用 PAT 同步副本（可选）",
+        "methods": [
+          "github/sync_secrets"
+        ],
+        "hint": "仅在未使用本机 gh 登录且保存了备用 PAT 时，用于向 GitHub Codespaces 写入密钥。",
+        "url": "https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive"
+      }
+    ]
   },
   "card": {
     "externalLinks": true
@@ -106,17 +147,60 @@
       {
         "dir": "manual/getting-started",
         "name": "getting-started",
-        "description": "CloudDive 插件初始化、CNB 与 GitHub 双后端配置、多 Profile 隔离及体检排障。"
+        "description": "CloudDive 插件零 CLI 一键建仓初始化、CNB 与 GitHub 双后端切换、规格动态调优及体检排障。"
       },
       {
         "dir": "manual/automation",
         "name": "automation",
-        "description": "浏览器批量连跑、登录扫码交接、桌面 GUI 操控、热切分辨率与加密存档安全规则。"
+        "description": "内置远程浏览器直达、浏览器批量连跑、登录扫码交接、桌面 GUI 操控、热切分辨率与加密存档安全规则。"
       }
     ]
   },
   "mcpApps": {
+    "ui": {
+      "resources": [
+        {
+          "uri": "ui://clouddive/quick-browser",
+          "file": "ui/quick-browser.html",
+          "prefersBorder": false,
+          "localOnly": true,
+          "csp": {
+            "connectDomains": [],
+            "resourceDomains": []
+          }
+        }
+      ],
+      "tools": {
+        "clouddive_ui_state": {
+          "visibility": ["app"]
+        },
+        "clouddive_ui_action": {
+          "visibility": ["app"]
+        }
+      }
+    },
     "host": {
+      "views": [
+        {
+          "id": "quick-browser",
+          "title": "CloudDive 远程浏览器",
+          "resourceUri": "ui://clouddive/quick-browser",
+          "scope": "task"
+        }
+      ],
+      "contributions": [
+        {
+          "id": "statusbar-browser",
+          "title": "CloudDive",
+          "position": "statusbar.trailing",
+          "kind": "button",
+          "icon": "globe",
+          "view": "quick-browser",
+          "presentation": "popover",
+          "visible": true
+        }
+      ],
+      "capabilities": ["context"],
       "settings": [
         {
           "id": "default_backend",
@@ -132,7 +216,7 @@
         {
           "id": "default_resolution",
           "title": "默认桌面分辨率",
-          "description": "新建或启动云桌面时采用的默认分辨率（支持运行中通过 Xtigervnc 无重启热切）。",
+          "description": "新建或唤醒云桌面时自动对齐的目标分辨率（Xtigervnc 运行中自动无重启热切；auto 按核数 <=2→1280x800、>=4→1920x1200）。",
           "type": "string",
           "default": "1920x1080",
           "options": [
@@ -148,7 +232,7 @@
         {
           "id": "default_cpus",
           "title": "默认 CPU 核数",
-          "description": "GitHub 新建 Codespace 或配置提示参考的默认核数（8c=2×、16c=4× 4 核核时消耗）。",
+          "description": "GitHub 自动映射到对应 Codespaces 机型（2/4/8/16 核）；CNB 修改规格时自动无损更新 .cnb.yml（运行中不强杀）。",
           "type": "number",
           "default": 4,
           "options": [
@@ -179,18 +263,19 @@
         {
           "id": "profile_strategy",
           "title": "多任务实例策略",
-          "description": "控制不同任务默认使用哪一个云桌面档案。",
+          "description": "控制不同任务默认使用哪一个云桌面档案（严格基于宿主提供的项目目录、会话 ID 与任务类型）。",
           "type": "string",
           "default": "default",
           "options": [
             { "label": "使用默认选中档案（推荐）", "value": "default" },
-            { "label": "按本机项目目录匹配已绑定档案", "value": "by-workdir" }
+            { "label": "按本机项目目录匹配已绑定档案", "value": "by-workdir" },
+            { "label": "按当前会话 / 任务类型优先匹配已绑定档案", "value": "by-session" }
           ]
         },
         {
           "id": "auto_overlay",
           "title": "自动显示 AI 操作光标标注",
-          "description": "在浏览器和桌面操控时显示 Skydive AI 滑行光标与轻提示。",
+          "description": "在浏览器和桌面操控时显示 Skydive AI 滑行光标与轻提示，唤醒及修改设置时实时同步到云桌面。",
           "type": "boolean",
           "default": true
         }
@@ -200,7 +285,7 @@
   "tools": [
     {
       "name": "clouddive_up",
-      "description": "按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复并按配置在 Cindy 右侧栏展开 20fps 高清画面。",
+      "description": "按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -225,15 +310,22 @@
             "title": "分支",
             "description": "可选：启动分支，默认 main。"
           },
+          "cpus": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 128,
+            "title": "CPU 核数",
+            "description": "可选：覆盖核数（如 2/4/8/16）；GitHub 自动映射机型 SKU，CNB 在冷启动前更新 .cnb.yml。"
+          },
           "resolution": {
             "type": "string",
             "title": "目标分辨率",
-            "description": "可选：仅当用户明确要求变更分辨率时传递（如 1920x1080、1280x800、1920x1200、auto）。运行中实例在 Xtigervnc 下可无重启热切。"
+            "description": "可选：仅当用户明确要求变更分辨率时传递（如 1920x1080、1280x800、1920x1200、auto）。运行中实例在 Xtigervnc 下自动无重启热切对齐。"
           },
           "machine": {
             "type": "string",
             "title": "GitHub 机型",
-            "description": "可选：GitHub Codespaces 机型 SKU（如 basicLinux32gb、standardLinux32gb）。"
+            "description": "可选：显式指定 GitHub Codespaces 机型 SKU（如 basicLinux32gb、standardLinux32gb、premiumLinux、largePremiumLinux）。"
           },
           "location": {
             "type": "string",
@@ -533,20 +625,22 @@
     },
     {
       "name": "clouddive_manage",
-      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件，写入本机前校验工作目录可写）、doctor（只读连通性与私有仓体检）。",
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读连通性与私有仓体检）。",
       "parameters": {
         "type": "object",
         "properties": {
           "operation": {
             "type": "string",
             "enum": [
-              "save", "down", "archives", "set_resolution", "control",
+              "save", "down", "archives", "set_resolution", "update_spec", "control",
               "overlay", "packages", "files", "doctor"
             ],
             "title": "管理操作",
             "description": "必填：要执行的管理操作。"
           },
-          "resolution": { "type": "string", "title": "目标分辨率", "description": "set_resolution 使用，如 1920x1080、1280x800、2560x1440。" },
+          "cpus": { "type": "integer", "minimum": 1, "maximum": 128, "title": "目标核数", "description": "update_spec 使用，如 2、4、8、16。" },
+          "resolution": { "type": "string", "title": "目标分辨率", "description": "set_resolution / update_spec 使用，如 1920x1080、1280x800、2560x1440、auto。" },
+          "machine": { "type": "string", "title": "GitHub 机型覆盖", "description": "update_spec 可选：显式指定 GitHub Codespaces 机型 SKU。" },
           "owner": { "type": "string", "enum": ["status", "user", "agent"], "title": "控制权目标", "description": "control 使用：status 查询、user 交给人、agent 交给 AI。" },
           "overlay": { "type": "object", "title": "标注参数", "description": "overlay 使用：{ type: box|cursor|arrow|callout|clear|list, ... }。" },
           "packageAction": { "type": "string", "enum": ["list", "install", "remove", "sync"], "title": "软件包操作", "description": "packages 使用。" },
@@ -561,6 +655,51 @@
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "云端后端", "description": "可选：覆盖默认后端。" }
         },
         "required": ["operation"]
+      }
+    },
+    {
+      "name": "clouddive_ui_state",
+      "description": "仅供插件状态栏弹层读取当前 CloudDive 档案列表、运行态、分辨率、核数与后端摘要。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "profile": { "type": "string", "title": "档案标识", "description": "可选：优先查询的档案标识。" },
+          "sessionId": { "type": "string", "title": "会话 ID", "description": "可选：当前任务会话 ID。" },
+          "workingDir": { "type": "string", "title": "工作目录", "description": "可选：当前任务工作目录。" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "clouddive_ui_action",
+      "description": "仅供插件状态栏弹层执行远程浏览器直达、切换档案、热切分辨率、打开右侧栏、加密存档、关机与按新规格重启操作。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "browse",
+              "up",
+              "open_viewer",
+              "set_resolution",
+              "set_default",
+              "bind_session",
+              "save",
+              "down",
+              "restart_with_spec"
+            ],
+            "title": "界面动作",
+            "description": "必填：状态栏弹层发起的动作。"
+          },
+          "profile": { "type": "string", "title": "档案标识", "description": "目标档案标识。" },
+          "backend": { "type": "string", "enum": ["cnb", "github"], "title": "后端覆盖", "description": "可选：临时覆盖后端。" },
+          "url": { "type": "string", "title": "目标网址", "description": "action=browse 时导航的目标网址。" },
+          "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 时目标分辨率。" },
+          "sessionId": { "type": "string", "title": "会话 ID", "description": "用于右侧栏定位或会话绑定。" }
+        },
+        "required": ["action"],
+        "additionalProperties": false
       }
     }
   ]

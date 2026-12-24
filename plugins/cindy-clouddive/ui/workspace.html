@@ -13,16 +13,86 @@
         <img class="cd-logo" src="/assets/icon.png" alt="CloudDive">
         <div>
           <h1 class="cd-h1" data-i18n="title">CloudDive 云桌面控制台</h1>
-          <p class="cd-subtitle" data-i18n="subtitle">按需拉起 CNB 与 GitHub Codespaces 持久化 Linux 桌面，在 Cindy 右侧栏实时交互。</p>
+          <p class="cd-subtitle" data-i18n="subtitle">Cindy 内置远程浏览器与 CNB / GitHub Codespaces 持久化 Linux 桌面总控台。</p>
         </div>
       </div>
       <div class="cd-header-actions">
+        <button type="button" class="cd-btn cd-btn-primary" id="btn-toggle-init" data-i18n="btn_init_toggle">+ 一键初始化私有仓</button>
         <button type="button" class="cd-btn cd-btn-secondary" id="btn-import" data-i18n="btn_import">导入本机 CLI 档案</button>
-        <button type="button" class="cd-btn cd-btn-primary" id="btn-refresh" data-i18n="btn_refresh">刷新状态</button>
+        <button type="button" class="cd-btn cd-btn-ghost" id="btn-refresh" data-i18n="btn_refresh">刷新状态</button>
       </div>
     </header>
 
-    <div class="cd-banner" id="global-banner" hidden></div>
+    <!-- Remote Browser URL Direct Bar -->
+    <section class="cd-card cd-browser-bar-card">
+      <form class="cd-url-bar" id="ws-url-form" autocomplete="off">
+        <select class="cd-select cd-url-profile" id="ws-url-profile" aria-label="选择目标云桌面档案"></select>
+        <input type="text" class="cd-input cd-url-input" id="ws-url-input" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_url_go" placeholder="输入任意网址回车直达云端 Chrome（休眠自动唤醒，如 github.com）">
+        <button type="submit" class="cd-btn cd-btn-primary" id="ws-url-go" data-i18n="btn_url_go">直达浏览</button>
+      </form>
+      <div class="cd-backend-strip" id="backend-strip"></div>
+    </section>
+
+    <!-- Inline Zero-CLI One-Click Init Panel -->
+    <section class="cd-card cd-init-panel" id="ws-init-panel" hidden>
+      <div class="cd-card-head">
+        <h2 class="cd-h2" data-i18n="init_panel_title">零 CLI 一键初始化私有运行仓</h2>
+        <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-init" data-i18n="btn_close">关闭</button>
+      </div>
+      <form class="cd-form-grid" id="ws-init-form">
+        <label class="cd-field">
+          <span data-i18n="f_backend">云端后端</span>
+          <select class="cd-select" id="ws-init-backend">
+            <option value="cnb">CNB（国内直连）</option>
+            <option value="github">GitHub Codespaces（海外）</option>
+          </select>
+        </label>
+        <label class="cd-field">
+          <span data-i18n="f_owner">组织 / 用户名 (Owner)</span>
+          <div class="cd-inline-row">
+            <input type="text" class="cd-input" id="ws-init-owner" required placeholder="your-org">
+            <button type="button" class="cd-btn cd-btn-ghost" id="ws-btn-discover" data-i18n="btn_discover">自动识别</button>
+          </div>
+        </label>
+        <label class="cd-field">
+          <span data-i18n="f_repo_name">私有仓名称</span>
+          <input type="text" class="cd-input" id="ws-init-repo" required value="clouddive-desktop">
+        </label>
+        <label class="cd-field">
+          <span data-i18n="f_profile_id">档案标识 (ID)</span>
+          <input type="text" class="cd-input" id="ws-init-profile" required value="cindy-desktop">
+        </label>
+        <label class="cd-field">
+          <span data-i18n="f_cpus">CPU 核数</span>
+          <select class="cd-select" id="ws-init-cpus">
+            <option value="2">2 核</option>
+            <option value="4" selected>4 核（默认）</option>
+            <option value="8">8 核</option>
+            <option value="16">16 核</option>
+          </select>
+        </label>
+        <label class="cd-field">
+          <span data-i18n="f_resolution">默认分辨率</span>
+          <select class="cd-select" id="ws-init-res">
+            <option value="1920x1080" selected>1920×1080</option>
+            <option value="1280x800">1280×800</option>
+            <option value="1440x900">1440×900</option>
+            <option value="1600x900">1600×900</option>
+            <option value="1920x1200">1920×1200</option>
+            <option value="2560x1440">2560×1440</option>
+            <option value="auto">auto</option>
+          </select>
+        </label>
+        <div class="cd-form-actions cd-field-wide">
+          <button type="submit" class="cd-btn cd-btn-primary" id="ws-init-submit" data-i18n="btn_init_submit">一键创建并初始化</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="cd-banner" id="global-banner" hidden>
+      <div id="global-banner-text"></div>
+      <div class="cd-banner-links" id="global-banner-links"></div>
+    </div>
 
     <section class="cd-grid" id="profiles-grid"></section>
 

@@ -1,21 +1,34 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain (browser sandbox — zero direct Node/network/fs; uses cindy.fetch, cindy.preview, cindy.node, /kv).
+// CloudDive Cindy Plugin Brain v1.1.0
+// Browser sandbox — zero direct Node/network/fs; uses cindy.fetch, cindy.preview, cindy.node, cindy.ui, /kv.
 
-const PLUGIN_VERSION = '1.0.0';
+const PLUGIN_VERSION = '1.1.0';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const CNB_API_BASE = 'https://api.cnb.cool';
 const GITHUB_API_BASE = 'https://api.github.com';
 const DEFAULT_PORT = '18866';
 const DEFAULT_BRANCH = 'main';
 const DEFAULT_STATE_TAG = 'state-store';
+const DEFAULT_GITHUB_IMAGE = 'ghcr.io/yuwengueen/clouddive:latest';
+const DEFAULT_CNB_IMAGE = 'docker.cnb.cool/yuwen-gueen/clouddive:latest';
 const DEFAULT_GITHUB_MACHINE = 'basicLinux32gb';
 const DEFAULT_RESOLUTION = '1920x1080';
+const AUTO_HIGH_CPU_THRESHOLD = 4;
+const AUTO_LOW_RESOLUTION = '1280x800';
+const AUTO_HIGH_RESOLUTION = '1920x1200';
+const GITHUB_STATIC_CPU_MACHINES = [
+  [2, 'basicLinux32gb'],
+  [4, 'standardLinux32gb'],
+  [8, 'premiumLinux'],
+  [16, 'largePremiumLinux'],
+];
 const GITHUB_ACTIVE_STATES = new Set(['Available', 'Starting', 'Rebuilding', 'Queued', 'Provisioning', 'Updating', 'Awaiting']);
 const GITHUB_ERROR_STATES = new Set(['Failed', 'Unavailable', 'Deleted']);
 const PRESET_RESOLUTIONS = ['1280x800', '1440x900', '1600x900', '1920x1080', '1920x1200', '2560x1440'];
 const RESOLUTION_RE = /^(\d{3,4})x(\d{3,4})$/i;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 const GATEWAY_URL_RE = /^https:\/\/[a-z0-9-]+(?:\.cnb\.run|\.app\.github\.dev)$/i;
+const VALID_TASK_KINDS = new Set(['chat', 'im', 'scheduler', 'companion', 'orca_lead', 'orca_worker', 'plugin_task', 'learn']);
 
 const DEFAULT_SETTINGS = {
   default_backend: 'cnb',
@@ -29,10 +42,12 @@ const DEFAULT_SETTINGS = {
   profiles: [],
 };
 
-// In-memory card & RPC tracking
-const cardContexts = new Map(); // callId -> { profile, backend, repo, branch, port, baseUrl, viewerUrl, kind, message, title, sessionId }
+// In-memory card, RPC & statusbar state
+const cardContexts = new Map();
 const recentRpcIds = new Set();
+const restartRequiredProfiles = new Set(); // profileId -> true when CPU/machine spec updated while running
 let currentLocale = 'zh-CN';
+let lastStatusbarSummary = { running: false, backend: '', label: '' };
 
 function isEnglish() {
   return !/^zh\b/i.test(String(currentLocale || 'zh-CN'));
@@ -66,6 +81,105 @@ function safeJsonParse(raw) {
   }
 }
 
+// Pure-JS UTF-8 <-> Base64 helpers (zero dependency on Node Buffer or DOM globals)
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function utf8ToBytes(str) {
+  const bytes = [];
+  const s = String(str ?? '');
+  for (let i = 0; i < s.length; i += 1) {
+    let cp = s.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+    if (cp <= 0x7f) bytes.push(cp);
+    else if (cp <= 0x7ff) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp <= 0xffff) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  return bytes;
+}
+
+function bytesToUtf8(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length;) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+    } else if ((b0 & 0xe0) === 0xc0 && i < bytes.length) {
+      const b1 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < bytes.length) {
+      const b1 = bytes[i++];
+      const b2 = bytes[i++];
+      const b3 = bytes[i++];
+      const cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+      out += String.fromCharCode(0xd800 | (cp >> 10), 0xdc00 | (cp & 0x3ff));
+    }
+  }
+  return out;
+}
+
+function utf8ToBase64(str) {
+  const bytes = utf8ToBytes(str);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const triple = (a << 16) | (b << 8) | c;
+    out += B64_CHARS[(triple >> 18) & 63];
+    out += B64_CHARS[(triple >> 12) & 63];
+    out += i + 1 < bytes.length ? B64_CHARS[(triple >> 6) & 63] : '=';
+    out += i + 2 < bytes.length ? B64_CHARS[triple & 63] : '=';
+  }
+  return out;
+}
+
+function base64ToUtf8(b64) {
+  const clean = String(b64 || '').replace(/[\r\n\s]/g, '');
+  const bytes = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = B64_CHARS.indexOf(clean[i]);
+    const c1 = B64_CHARS.indexOf(clean[i + 1]);
+    const c2 = clean[i + 2] === '=' ? -1 : B64_CHARS.indexOf(clean[i + 2]);
+    const c3 = clean[i + 3] === '=' ? -1 : B64_CHARS.indexOf(clean[i + 3]);
+    if (c0 < 0 || c1 < 0) break;
+    bytes.push((c0 << 2) | (c1 >> 4));
+    if (c2 >= 0) bytes.push(((c1 & 15) << 4) | (c2 >> 2));
+    if (c3 >= 0) bytes.push(((c2 & 3) << 6) | c3);
+  }
+  return bytesToUtf8(bytes);
+}
+
+class PluginError extends Error {
+  constructor(code, message, details = null) {
+    super(message);
+    this.code = code || 'CLOUDDIVE_ERROR';
+    this.details = details;
+  }
+}
+
+function normalizeCpus(raw, fallback = 4) {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 128) {
+    throw new PluginError(
+      'INVALID_CPUS',
+      t(`无效 CPU 核数「${raw}」：请传 1..128 的整数（推荐 2 / 4 / 8 / 16）。`, `Invalid CPU count '${raw}'. Expected integer 1..128 (recommended 2 / 4 / 8 / 16).`),
+    );
+  }
+  return n;
+}
+
 function normalizeResolution(raw) {
   const s = String(raw || '').trim().toLowerCase();
   if (!s) return '';
@@ -86,6 +200,56 @@ function normalizeResolution(raw) {
       `Invalid resolution '${raw}'. Use even WxH in 640..3840 x 480..2160 (e.g. 1920x1080, 1280x800) or 'auto'.`,
     ),
   );
+}
+
+function resolveConcreteResolution(spec, cpus = 4) {
+  const clean = normalizeResolution(spec || DEFAULT_RESOLUTION);
+  if (!clean) return DEFAULT_RESOLUTION;
+  if (clean === 'auto') {
+    const c = Number(cpus);
+    return Number.isFinite(c) && c >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_RESOLUTION : AUTO_LOW_RESOLUTION;
+  }
+  return clean;
+}
+
+function resolveGithubMachineStatic(targetCpus) {
+  const want = normalizeCpus(targetCpus, 4);
+  for (const [c, sku] of GITHUB_STATIC_CPU_MACHINES) {
+    if (c >= want) {
+      return { machine: sku, cpus: c, exact: c === want, source: 'static' };
+    }
+  }
+  const [topC, topSku] = GITHUB_STATIC_CPU_MACHINES[GITHUB_STATIC_CPU_MACHINES.length - 1];
+  return { machine: topSku, cpus: topC, exact: false, source: 'static' };
+}
+
+function normalizeBrowseUrl(rawInput) {
+  const trimmed = String(rawInput ?? '').trim();
+  if (!trimmed) {
+    throw new PluginError('INVALID_URL', t('请输入要打开的网址。', 'Please enter a URL to open.'));
+  }
+  if (trimmed.length > 4096 || /[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    throw new PluginError('INVALID_URL', t(`网址格式不合法：${trimmed.slice(0, 80)}`, `Invalid URL: ${trimmed.slice(0, 80)}`));
+  }
+  let candidate = trimmed;
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(candidate)) {
+    if (/^(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)(?::\d{1,5})?(?:[/?#].*)?$/i.test(candidate)) {
+      const isLoop = /^(?:localhost|127(?:\.\d{1,3}){3})(?::\d{1,5})?(?:[/?#]|$)/i.test(candidate);
+      candidate = `${isLoop ? 'http' : 'https'}://${candidate}`;
+    } else if (!/^[A-Za-z][A-Za-z0-9+.-]*:/.test(candidate)) {
+      throw new PluginError('INVALID_URL', t('请输入有效的 http(s) 网址或域名（如 github.com）。', 'Enter a valid http(s) URL or domain (e.g. github.com).'));
+    }
+  }
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new PluginError('INVALID_URL', t(`无法解析网址：${trimmed}`, `Cannot parse URL: ${trimmed}`));
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    throw new PluginError('INVALID_URL', t('仅允许打开 http:// 或 https:// 网页地址。', 'Only http:// and https:// URLs are allowed.'));
+  }
+  return parsed.href;
 }
 
 function normalizeRepoSlug(raw) {
@@ -110,13 +274,69 @@ function assertValidGatewayUrl(url) {
   return clean;
 }
 
-class PluginError extends Error {
-  constructor(code, message, details = null) {
-    super(message);
-    this.code = code || 'CLOUDDIVE_ERROR';
-    this.details = details;
+function mergeDevcontainerResolution(rawText, resolution) {
+  const cleanRes = normalizeResolution(resolution);
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch (err) {
+    throw new PluginError(
+      'INVALID_DEVCONTAINER',
+      t(`.devcontainer/devcontainer.json 不是合法 JSON，请手动更新：${err.message}`, `Invalid .devcontainer/devcontainer.json: ${err.message}`),
+    );
   }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new PluginError('INVALID_DEVCONTAINER', t('devcontainer.json 根节点必须为 JSON 对象。', 'devcontainer.json root must be a JSON object.'));
+  }
+  const cenv = data.containerEnv && typeof data.containerEnv === 'object' && !Array.isArray(data.containerEnv)
+    ? { ...data.containerEnv }
+    : {};
+  const cur = String(cenv.CLOUDDIVE_RESOLUTION || '').trim().toLowerCase();
+  if (cur === cleanRes || (!cur && cleanRes === DEFAULT_RESOLUTION)) {
+    return { text: rawText, changed: false };
+  }
+  cenv.CLOUDDIVE_RESOLUTION = cleanRes;
+  data.containerEnv = cenv;
+  return { text: `${JSON.stringify(data, null, 2)}\n`, changed: true };
 }
+
+function renderDefaultDevcontainerJson({ port = DEFAULT_PORT, stateTag = DEFAULT_STATE_TAG, resolution = DEFAULT_RESOLUTION, image = DEFAULT_GITHUB_IMAGE } = {}) {
+  const portInt = Number(port) || 18866;
+  const cleanRes = normalizeResolution(resolution || DEFAULT_RESOLUTION) || DEFAULT_RESOLUTION;
+  const cenv = {
+    CLOUDDIVE_BACKEND: 'github',
+    CLOUDDIVE_PORT: String(portInt),
+    CLOUDDIVE_STATE_TAG: String(stateTag || DEFAULT_STATE_TAG),
+    CLOUDDIVE_KEEP_SNAPSHOTS: '3',
+    CLOUDDIVE_IDLE_TIMEOUT_MS: '1800000',
+  };
+  if (cleanRes && cleanRes !== DEFAULT_RESOLUTION) {
+    cenv.CLOUDDIVE_RESOLUTION = cleanRes;
+  }
+  return `${JSON.stringify(
+    {
+      name: 'CloudDive Persistent Linux Desktop',
+      image: image || DEFAULT_GITHUB_IMAGE,
+      hostRequirements: { cpus: 2 },
+      forwardPorts: [portInt],
+      portsAttributes: {
+        [String(portInt)]: {
+          label: 'CloudDive Authenticated Gateway',
+          onAutoForward: 'silent',
+          visibility: 'public',
+        },
+      },
+      containerEnv: cenv,
+      postStartCommand: 'bash /opt/clouddive/runtime/boot.sh',
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+// ---------------------------------------------------------------------------
+// KV Config & Profile Resolution (supports default, by-workdir, by-session)
+// ---------------------------------------------------------------------------
 
 async function readKvConfig() {
   try {
@@ -143,29 +363,74 @@ async function writeKvConfig(nextCfg) {
   }
 }
 
+function matchProfileByWorkdir(profiles, workdir) {
+  const wd = String(workdir || '').trim().replace(/\/+$/, '');
+  if (!wd) return null;
+  // Prefer longest matching workdir prefix
+  let best = null;
+  let bestLen = -1;
+  for (const p of profiles) {
+    const b = String(p.workdirBinding || '').trim().replace(/\/+$/, '');
+    if (b && (wd === b || wd.startsWith(`${b}/`)) && b.length > bestLen) {
+      best = p;
+      bestLen = b.length;
+    }
+  }
+  return best;
+}
+
 function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
   const profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
   const reqProfile = String(args.profile || '').trim();
   const reqRepo = String(args.repo || '').trim();
   const reqBackend = args.backend === 'cnb' || args.backend === 'github' ? args.backend : '';
+  const strategy = String(cfg.profile_strategy || 'default').trim();
 
   let chosen = null;
+  let matchedBy = 'default';
+
   if (reqProfile) {
     chosen = profiles.find((p) => p.id === reqProfile || p.label === reqProfile || p.repo === reqProfile) || null;
+    if (chosen) matchedBy = 'explicit';
   }
-  if (!chosen && !reqRepo && cfg.profile_strategy === 'by-workdir' && sessionCtx?.workdir) {
-    const wd = String(sessionCtx.workdir).replace(/\/+$/, '');
-    chosen =
-      profiles.find((p) => {
-        const b = String(p.workdirBinding || '').trim().replace(/\/+$/, '');
-        return b && (wd === b || wd.startsWith(`${b}/`));
-      }) || null;
+  if (!chosen && !reqRepo && strategy === 'by-session' && sessionCtx) {
+    const sid = String(sessionCtx.session_id || '').trim();
+    const tkind = String(sessionCtx.task_kind || '').trim();
+    if (sid) {
+      chosen = profiles.find((p) => String(p.sessionBinding || '').trim() === sid) || null;
+      if (chosen) matchedBy = 'session_id';
+    }
+    if (!chosen && tkind && VALID_TASK_KINDS.has(tkind)) {
+      chosen = profiles.find((p) => String(p.taskKindBinding || '').trim() === tkind) || null;
+      if (chosen) matchedBy = 'task_kind';
+    }
+    if (!chosen && sessionCtx.workdir) {
+      chosen = matchProfileByWorkdir(profiles, sessionCtx.workdir);
+      if (chosen) matchedBy = 'workdir';
+    }
+  }
+  if (!chosen && !reqRepo && strategy === 'by-workdir' && sessionCtx?.workdir) {
+    chosen = matchProfileByWorkdir(profiles, sessionCtx.workdir);
+    if (chosen) matchedBy = 'workdir';
+  }
+  if (!chosen && !reqRepo && reqBackend) {
+    // When caller requests a specific backend without naming a profile, prefer default if matching, else first profile on that backend
+    const defProf = profiles.find((p) => p.id === cfg.defaultProfileId);
+    if (defProf && defProf.backend === reqBackend) {
+      chosen = defProf;
+      matchedBy = 'default-backend';
+    } else {
+      chosen = profiles.find((p) => p.backend === reqBackend) || null;
+      if (chosen) matchedBy = 'backend-switch';
+    }
   }
   if (!chosen && !reqRepo && cfg.defaultProfileId) {
     chosen = profiles.find((p) => p.id === cfg.defaultProfileId) || null;
+    if (chosen) matchedBy = 'default';
   }
   if (!chosen && !reqRepo && profiles.length > 0) {
     chosen = profiles[0];
+    matchedBy = 'first';
   }
 
   const repoRaw = reqRepo || chosen?.repo || '';
@@ -173,14 +438,19 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     throw new PluginError(
       'PROFILE_NOT_CONFIGURED',
       t(
-        '尚未配置 CloudDive 私有运行仓档案。请打开 Cindy 左侧栏「插件 → CloudDive 云桌面」设置页添加私有仓，或点击「从本机 ~/.config/clouddive 导入档案」。',
-        'No CloudDive private runner profile is configured yet. Open Plugins → CloudDive Desktop Settings to add a private repo or import from ~/.config/clouddive.',
+        '尚未配置 CloudDive 私有运行仓档案。请打开「插件 → CloudDive 云桌面」设置页或左侧 CloudDive 工作台，点击「一键初始化私有仓」或导入本机档案。',
+        'No CloudDive private runner profile is configured yet. Open Plugins → CloudDive Settings or the CloudDive Workspace to run One-Click Init or import local CLI profiles.',
       ),
     );
   }
 
   const repo = normalizeRepoSlug(repoRaw);
   const backend = reqBackend || (chosen?.backend === 'github' ? 'github' : chosen?.backend === 'cnb' ? 'cnb' : cfg.default_backend === 'github' ? 'github' : 'cnb');
+  const effectiveCpus = normalizeCpus(args.cpus ?? chosen?.cpus ?? cfg.default_cpus ?? 4, 4);
+  const explicitMachine = String(args.machine || chosen?.machine || '').trim();
+  const staticMapped = resolveGithubMachineStatic(effectiveCpus);
+  const resolutionSpec = normalizeResolution(args.resolution || chosen?.resolution || cfg.default_resolution || DEFAULT_RESOLUTION) || DEFAULT_RESOLUTION;
+
   return {
     id: chosen?.id || reqProfile || repo,
     label: chosen?.label || chosen?.id || repo,
@@ -189,12 +459,21 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     branch: String(args.branch || chosen?.branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH,
     port: String(chosen?.port || DEFAULT_PORT).trim() || DEFAULT_PORT,
     stateTag: String(chosen?.stateTag || DEFAULT_STATE_TAG).trim() || DEFAULT_STATE_TAG,
-    resolution: chosen?.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
-    cpus: chosen?.cpus || cfg.default_cpus || 4,
-    machine: String(args.machine || chosen?.machine || DEFAULT_GITHUB_MACHINE).trim() || DEFAULT_GITHUB_MACHINE,
+    resolution: resolutionSpec,
+    resolutionSpec,
+    hasExplicitResolution: Boolean(args.resolution || chosen?.resolution),
+    cpus: effectiveCpus,
+    hasExplicitCpus: Boolean(args.cpus !== undefined && args.cpus !== null && args.cpus !== '' || (chosen?.cpus !== undefined && chosen?.cpus !== null && chosen?.cpus !== '')),
+    machineExplicit: explicitMachine,
+    machine: explicitMachine || staticMapped.machine,
     location: String(args.location !== undefined ? args.location : chosen?.location || '').trim(),
+    matchedBy,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Host Fetch & Backend APIs
+// ---------------------------------------------------------------------------
 
 function classifyFetchFailure(res, backendHint) {
   const msg = String(res?.message || '');
@@ -211,12 +490,7 @@ function classifyFetchFailure(res, backendHint) {
 }
 
 async function hostFetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 30000, callId, backendHint = 'cnb' } = {}) {
-  const req = {
-    url,
-    method,
-    headers,
-    timeoutMs,
-  };
+  const req = { url, method, headers, timeoutMs };
   if (body !== undefined) {
     req.body = typeof body === 'string' ? body : JSON.stringify(body);
   }
@@ -296,9 +570,13 @@ async function fetchGatewayScreenshotAsMedia(baseUrl, remoteShotPath, { callId, 
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Backend adapters (CNB & GitHub Codespaces)
-// ---------------------------------------------------------------------------
+function encodeSlugPath(slug) {
+  return String(slug || '')
+    .split('/')
+    .filter(Boolean)
+    .map(encodeURIComponent)
+    .join('/');
+}
 
 function cnbBaseUrl(ws, port) {
   const bid = String(ws?.business_id || '').trim();
@@ -313,11 +591,65 @@ function githubBaseUrl(cs, port) {
 }
 
 function splitGithubRepo(repo) {
-  const parts = repo.split('/');
-  if (parts.length !== 2) {
+  const parts = String(repo || '').split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
     throw new PluginError('INVALID_REPO', t(`GitHub 仓库格式应为 owner/repo：${repo}`, `GitHub repo must be owner/repo: ${repo}`));
   }
   return [encodeURIComponent(parts[0]), encodeURIComponent(parts[1])];
+}
+
+async function resolveGithubMachineForCpus(repo, targetCpus, { location = '', callId } = {}) {
+  const want = normalizeCpus(targetCpus, 4);
+  try {
+    const [owner, name] = splitGithubRepo(repo);
+    const basePath = `/repos/${owner}/${name}/codespaces/machines`;
+    const paths = location ? [`${basePath}?location=${encodeURIComponent(location)}`, basePath] : [basePath];
+    for (const p of paths) {
+      const res = await githubApi('GET', p, { timeoutMs: 12000, callId });
+      if (res.status !== 200 || !Array.isArray(res.data?.machines) || res.data.machines.length === 0) continue;
+      const candidates = res.data.machines
+        .filter((m) => m && typeof m.name === 'string' && Number.isInteger(m.cpus) && m.cpus >= want)
+        .sort((a, b) => a.cpus - b.cpus || (a.memory_in_bytes || 0) - (b.memory_in_bytes || 0));
+      if (candidates.length > 0) {
+        return {
+          machine: candidates[0].name,
+          cpus: candidates[0].cpus,
+          exact: candidates[0].cpus === want,
+          source: 'api',
+        };
+      }
+    }
+  } catch {}
+  return resolveGithubMachineStatic(want);
+}
+
+async function updateGithubDevcontainerResolution(repo, branch, resolution, { callId } = {}) {
+  const cleanRes = normalizeResolution(resolution);
+  const [owner, name] = splitGithubRepo(repo);
+  const ref = String(branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  const contentPath = `/repos/${owner}/${name}/contents/.devcontainer/devcontainer.json`;
+  const getRes = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(ref)}`, { callId });
+  if (getRes.status !== 200 || !getRes.data?.content || !getRes.data?.sha) {
+    return { updated: false, skipped: true, reason: `HTTP ${getRes.status}` };
+  }
+  const rawText = base64ToUtf8(getRes.data.content);
+  const merged = mergeDevcontainerResolution(rawText, cleanRes);
+  if (!merged.changed) {
+    return { updated: false, file: '.devcontainer/devcontainer.json' };
+  }
+  const putRes = await githubApi('PUT', contentPath, {
+    body: {
+      message: `chore: set CloudDive resolution to ${cleanRes}`,
+      content: utf8ToBase64(merged.text),
+      sha: getRes.data.sha,
+      branch: ref,
+    },
+    callId,
+  });
+  if (![200, 201].includes(putRes.status)) {
+    throw new PluginError('DEVCONTAINER_UPDATE_FAILED', t(`更新 .devcontainer/devcontainer.json 失败（HTTP ${putRes.status}）。`, `Failed to update .devcontainer/devcontainer.json (HTTP ${putRes.status}).`));
+  }
+  return { updated: true, file: '.devcontainer/devcontainer.json', resolution: cleanRes };
 }
 
 async function verifyPrivateRepo(target, callId) {
@@ -342,7 +674,7 @@ async function verifyPrivateRepo(target, callId) {
     return { private: true, visibility: 'private', defaultBranch: res.data?.default_branch || 'main' };
   }
 
-  const res = await cnbApi('GET', `/${target.repo}`, { callId });
+  const res = await cnbApi('GET', `/${encodeSlugPath(target.repo)}`, { callId });
   if (res.status === 401 || res.status === 403) {
     throw new PluginError(
       'CNB_AUTH_FAILED',
@@ -352,11 +684,11 @@ async function verifyPrivateRepo(target, callId) {
   if (res.status !== 200) {
     throw new PluginError('REPO_NOT_FOUND', t(`无法读取 CNB 仓库 ${target.repo}（HTTP ${res.status}）。`, `Cannot access CNB repo ${target.repo} (HTTP ${res.status}).`));
   }
-  const vis = String(res.data?.visibility_level || '').toLowerCase();
+  const vis = String(res.data?.visibility_level || res.data?.visibility || '').toLowerCase();
   if (vis && vis !== 'private') {
     throw new PluginError(
       'PUBLIC_REPO_REFUSED',
-      t(`安全拦截：${target.repo} 的可见性为 ${res.data?.visibility_level}（非私有仓）。CloudDive 严禁在公开仓库运行，请改用私有仓库。`, `SECURITY REFUSAL: ${target.repo} visibility is ${res.data?.visibility_level} (not Private).`),
+      t(`安全拦截：${target.repo} 的可见性为 ${res.data?.visibility_level || vis}（非私有仓）。CloudDive 严禁在公开仓库运行，请改用私有仓库。`, `SECURITY REFUSAL: ${target.repo} visibility is ${res.data?.visibility_level || vis} (not Private).`),
     );
   }
   return { private: true, visibility: res.data?.visibility_level || 'Private' };
@@ -385,6 +717,7 @@ async function listRunningWorkspaces(target, callId) {
           state: c.state,
           branch: c.git_status?.ref || target.branch,
           machine: c.machine?.name || '',
+          cpus: c.machine?.cpus || null,
           location: c.location || '',
           createTime: c.created_at || '',
           webideUrl: c.web_url || '',
@@ -435,6 +768,48 @@ async function resolveActiveWorkspace(target, callId) {
   }
   return active;
 }
+
+async function syncAutoOverlayToGateway(baseUrl, desiredAutoOverlay, currentValue, callId) {
+  const want = desiredAutoOverlay !== false;
+  if (typeof currentValue === 'boolean' && currentValue === want) {
+    return { synced: false, alreadyMatched: true, autoOverlay: want };
+  }
+  try {
+    const res = await gatewayApi(baseUrl, 'POST', '/viewer/preferences', {
+      body: { autoOverlay: want },
+      timeoutMs: 10000,
+      callId,
+    });
+    if (res.status === 200 && res.data?.ok) {
+      return { synced: true, autoOverlay: Boolean(res.data.autoOverlay) };
+    }
+    return { synced: false, status: res.status };
+  } catch (err) {
+    return { synced: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Statusbar Contribution Updater (native statusbar.trailing button)
+// ---------------------------------------------------------------------------
+
+function publishStatusbarContribution(nextSummary = null) {
+  if (nextSummary) lastStatusbarSummary = { ...lastStatusbarSummary, ...nextSummary };
+  if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return Promise.resolve();
+  return cindy.ui
+    .updateContribution('statusbar-browser', () => {
+      if (lastStatusbarSummary.running) {
+        const bTag = lastStatusbarSummary.backend === 'github' ? 'GH' : 'CNB';
+        return { title: `CloudDive · ${bTag}`, visible: true, disabled: false };
+      }
+      return { title: 'CloudDive', visible: true, disabled: false };
+    })
+    .catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Cards & Progress Helpers
+// ---------------------------------------------------------------------------
 
 function sendProgress(callId, progress, total, message) {
   if (!callId) return;
@@ -592,14 +967,492 @@ async function mintViewerTicket(baseUrl, { mode, callId } = {}) {
 }
 
 async function openSidebarPreview(viewerUrl, sessionId) {
-  if (typeof cindy.preview !== 'function' || !viewerUrl) return { ok: false, skipped: true };
+  if (typeof cindy.preview !== 'function' || !viewerUrl) {
+    return { ok: false, skipped: true, errorCode: 'PREVIEW_UNAVAILABLE' };
+  }
   try {
     const req = { url: viewerUrl, reuseExisting: true };
     if (sessionId) req.sessionId = sessionId;
-    return await cindy.preview(req);
+    const res = await cindy.preview(req);
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        errorCode: res?.errorCode || 'HOST_NOT_READY',
+        message: res?.message || t('当前没有处于台前的任务会话，无法自动展开右侧栏预览。', 'No active foreground task to host sidebar preview.'),
+      };
+    }
+    return res;
   } catch (err) {
-    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    return {
+      ok: false,
+      errorCode: 'HOST_NOT_READY',
+      message: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-CLI Owner Discovery, Private Repo Init & Dynamic Spec Sync
+// ---------------------------------------------------------------------------
+
+async function opDiscoverOwner(backend, { callId } = {}) {
+  const b = backend === 'github' ? 'github' : 'cnb';
+  if (b === 'github') {
+    const userRes = await githubApi('GET', '/user', { callId });
+    if (userRes.status !== 200 || !userRes.data?.login) {
+      throw new PluginError('GITHUB_AUTH_FAILED', t(`无法读取 GitHub 账号信息（HTTP ${userRes.status}）。请先登录 gh CLI 或保存备用 PAT。`, `Failed to query GitHub user (HTTP ${userRes.status}).`));
+    }
+    const login = String(userRes.data.login).trim();
+    const owners = [login];
+    try {
+      const orgsRes = await githubApi('GET', '/user/orgs?per_page=30', { callId });
+      if (orgsRes.status === 200 && Array.isArray(orgsRes.data)) {
+        for (const o of orgsRes.data) {
+          const l = String(o?.login || '').trim();
+          if (l && !owners.includes(l)) owners.push(l);
+        }
+      }
+    } catch {}
+    return { ok: true, backend: 'github', suggestedOwner: login, login, owners };
+  }
+
+  const owners = [];
+  let groupsError = '';
+  try {
+    const gRes = await cnbApi('GET', '/user/groups?page=1&page_size=50', { callId });
+    if (gRes.status === 200) {
+      const arr = Array.isArray(gRes.data) ? gRes.data : Array.isArray(gRes.data?.list) ? gRes.data.list : Array.isArray(gRes.data?.data) ? gRes.data.data : [];
+      for (const g of arr) {
+        const slug = String(g?.path || g?.full_path || g?.name || '').trim().replace(/^\/+|\/+$/g, '');
+        if (slug && !owners.includes(slug)) owners.push(slug);
+      }
+    } else {
+      groupsError = `HTTP ${gRes.status}`;
+    }
+  } catch (err) {
+    groupsError = err instanceof Error ? err.message : String(err);
+  }
+  if (owners.length === 0) {
+    try {
+      const uRes = await cnbApi('GET', '/user', { callId });
+      const uname = String(uRes.data?.username || uRes.data?.nickname || '').trim();
+      if (uname) owners.push(uname);
+    } catch {}
+  }
+  return {
+    ok: true,
+    backend: 'cnb',
+    suggestedOwner: owners[0] || '',
+    owners,
+    ...(groupsError && owners.length === 0 ? { note: groupsError } : {}),
+  };
+}
+
+async function ensureCnbPrivateRepoExists(repoSlug, description, { callId } = {}) {
+  const clean = normalizeRepoSlug(repoSlug);
+  const lastSlash = clean.lastIndexOf('/');
+  const owner = clean.slice(0, lastSlash);
+  const name = clean.slice(lastSlash + 1);
+  const getRes = await cnbApi('GET', `/${encodeSlugPath(clean)}`, { callId });
+  if (getRes.status === 200) {
+    const vis = String(getRes.data?.visibility_level || getRes.data?.visibility || '').toLowerCase();
+    if (vis !== 'private') {
+      throw new PluginError(
+        'PUBLIC_REPO_REFUSED',
+        t(`安全拦截：CNB 仓库 ${clean} 不是私有仓库（visibility=${vis || 'unknown'}），拒绝写入配置或密钥！`, `SECURITY REFUSAL: CNB repo ${clean} is not private (visibility=${vis || 'unknown'}).`),
+      );
+    }
+    return { repo: clean, created: false, visibility: 'Private' };
+  }
+  if (getRes.status !== 404) {
+    throw new PluginError('CNB_API_ERROR', t(`检查 CNB 仓库 ${clean} 失败（HTTP ${getRes.status}）。请核对 CNB_TOKEN 权限。`, `Failed to inspect CNB repo ${clean} (HTTP ${getRes.status}).`));
+  }
+  const createRes = await cnbApi('POST', `/${encodeSlugPath(owner)}/-/repos`, {
+    body: { name, visibility: 'private', description: description || `CloudDive private repository (${name})` },
+    callId,
+  });
+  if (![200, 201].includes(createRes.status)) {
+    throw new PluginError(
+      'CNB_CREATE_REPO_FAILED',
+      t(`自动创建私有 CNB 仓库 ${clean} 失败（HTTP ${createRes.status}）。请确认 CNB_TOKEN 已勾选 group-resource:rw 权限，或先在 CNB 手动建好私有仓再点初始化。`, `Failed to create private CNB repo ${clean} (HTTP ${createRes.status}). Grant group-resource:rw or create the private repo first.`),
+    );
+  }
+  const vis = String(createRes.data?.visibility_level || createRes.data?.visibility || 'private').toLowerCase();
+  if (vis && vis !== 'private') {
+    throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建 CNB 仓库 ${clean} 未确认为私有（visibility=${vis}）。`, `SECURITY REFUSAL: Created CNB repo ${clean} did not confirm Private visibility.`));
+  }
+  return { repo: clean, created: true, visibility: 'Private' };
+}
+
+async function opInitRepo(cfg, params = {}, { callId } = {}) {
+  const backend = params.backend === 'github' ? 'github' : 'cnb';
+  const ownerRaw = String(params.owner || '').trim().replace(/^\/+|\/+$/g, '');
+  const repoNameRaw = String(params.repoName || '').trim().replace(/^\/+|\/+$/g, '');
+  const fullRepo = params.repo ? normalizeRepoSlug(params.repo) : normalizeRepoSlug(`${ownerRaw}/${repoNameRaw}`);
+  const lastSlash = fullRepo.lastIndexOf('/');
+  const owner = fullRepo.slice(0, lastSlash);
+  const repoLeaf = fullRepo.slice(lastSlash + 1);
+  const branch = String(params.branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  const cpus = normalizeCpus(params.cpus ?? cfg.default_cpus ?? 4, 4);
+  const resolution = normalizeResolution(params.resolution || cfg.default_resolution || DEFAULT_RESOLUTION) || DEFAULT_RESOLUTION;
+  const profileId = String(params.profileId || `${backend}-${repoLeaf}`).trim().slice(0, 64);
+  const setDefault = params.setDefault !== false;
+
+  if (backend === 'cnb') {
+    const secretsRepo = normalizeRepoSlug(params.secretsRepo || `${owner}/secrets`);
+    const secretsFile = String(params.secretsFile || 'clouddive.yml').trim().replace(/^\/+/, '') || 'clouddive.yml';
+    const secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/main/${secretsFile}`;
+
+    // 1. Verify or create private runner repo + private secrets repo
+    const runnerRepoRes = await ensureCnbPrivateRepoExists(
+      fullRepo,
+      `CloudDive private desktop runner (${profileId})`,
+      { callId },
+    );
+    const secretsRepoRes = await ensureCnbPrivateRepoExists(
+      secretsRepo,
+      'CloudDive private secrets repository',
+      { callId },
+    );
+
+    // 2. Sync CLOUDDIVE_API_TOKEN + CLOUDDIVE_ARCHIVE_KEY to private CNB secrets repo (Host injects secrets)
+    const syncRes = await cindy.node.request({
+      method: 'cnb/sync_secrets',
+      params: {
+        secretsRepo,
+        secretsFile,
+        branch: 'main',
+        allowSlugs: [fullRepo],
+        force: Boolean(params.force),
+      },
+      timeoutMs: 60000,
+    });
+    if (!syncRes?.ok) {
+      throw new PluginError('CNB_SECRETS_SYNC_FAILED', syncRes?.message || t('同步 CNB 私有密钥仓失败。', 'Failed to sync CNB private secrets repository.'));
+    }
+
+    // 3. Bootstrap .cnb.yml, .cnb/web_trigger.yml, .cnb/api_trigger.yml into private runner repo
+    const bootRes = await cindy.node.request({
+      method: 'cnb/bootstrap_repo',
+      params: {
+        repo: fullRepo,
+        branch,
+        secretsFileUrl,
+        cpus,
+        resolution,
+        port: DEFAULT_PORT,
+        stateTag: DEFAULT_STATE_TAG,
+        image: DEFAULT_CNB_IMAGE,
+      },
+      timeoutMs: 60000,
+    });
+    if (!bootRes?.ok) {
+      throw new PluginError('CNB_BOOTSTRAP_FAILED', bootRes?.message || t('写入 CNB 私有仓启动模板失败。', 'Failed to bootstrap CNB runner repository files.'));
+    }
+
+    // 4. Persist profile into /kv (zero secrets stored in /kv)
+    const nextProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+    const entry = {
+      id: profileId,
+      label: String(params.label || profileId).trim() || profileId,
+      backend: 'cnb',
+      repo: fullRepo,
+      branch,
+      port: DEFAULT_PORT,
+      stateTag: DEFAULT_STATE_TAG,
+      cpus,
+      resolution,
+      secretsRepo,
+      secretsFile,
+      workdirBinding: String(params.workdirBinding || '').trim(),
+      sessionBinding: String(params.sessionBinding || '').trim(),
+      taskKindBinding: String(params.taskKindBinding || '').trim(),
+    };
+    const idx = nextProfiles.findIndex((p) => p.id === profileId);
+    if (idx >= 0) nextProfiles[idx] = { ...nextProfiles[idx], ...entry };
+    else nextProfiles.push(entry);
+
+    const nextDefault = setDefault || !cfg.defaultProfileId ? profileId : cfg.defaultProfileId;
+    await writeKvConfig({
+      ...cfg,
+      default_backend: setDefault ? 'cnb' : cfg.default_backend,
+      defaultProfileId: nextDefault,
+      profiles: nextProfiles,
+    });
+    bc?.postMessage({ type: 'settings-changed' });
+
+    return {
+      ok: true,
+      backend: 'cnb',
+      profileId,
+      repo: fullRepo,
+      repoCreated: runnerRepoRes.created,
+      secretsRepo,
+      secretsRepoCreated: secretsRepoRes.created,
+      secretsFile,
+      secretsFileUrl,
+      secretsSynced: Boolean(syncRes.result?.synced),
+      bootstrapFiles: bootRes.result?.written || [],
+      cpus,
+      resolution,
+      defaultProfileId: nextDefault,
+    };
+  }
+
+  // GitHub Codespaces zero-CLI private repo init
+  const [ownerQ, nameQ] = splitGithubRepo(fullRepo);
+  let repoCreated = false;
+  let actualBranch = branch;
+  const checkRes = await githubApi('GET', `/repos/${ownerQ}/${nameQ}`, { callId });
+  if (checkRes.status === 200) {
+    if (checkRes.data?.private !== true) {
+      throw new PluginError(
+        'PUBLIC_REPO_REFUSED',
+        t(`安全拦截：GitHub 仓库 ${fullRepo} 是公开仓库，严禁写入 CloudDive 配置或密钥！`, `SECURITY REFUSAL: GitHub repo ${fullRepo} is public.`),
+      );
+    }
+    actualBranch = String(params.branch || checkRes.data?.default_branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  } else if (checkRes.status === 404) {
+    const uRes = await githubApi('GET', '/user', { callId });
+    if (uRes.status !== 200 || !uRes.data?.login) {
+      throw new PluginError('GITHUB_AUTH_FAILED', t(`无法验证 GitHub 身份（HTTP ${uRes.status}）。请先登录 gh CLI 或保存备用 PAT。`, `Failed to authenticate with GitHub (HTTP ${uRes.status}).`));
+    }
+    const authLogin = String(uRes.data.login).trim();
+    const createPath = authLogin.toLowerCase() === owner.toLowerCase() ? '/user/repos' : `/orgs/${ownerQ}/repos`;
+    const cRes = await githubApi('POST', createPath, {
+      body: {
+        name: repoLeaf,
+        private: true,
+        auto_init: true,
+        description: `CloudDive isolated private desktop (${profileId})`,
+      },
+      callId,
+    });
+    if (![200, 201].includes(cRes.status)) {
+      throw new PluginError(
+        'GITHUB_CREATE_REPO_FAILED',
+        t(`创建 GitHub 私有仓 ${fullRepo} 失败（HTTP ${cRes.status}）。请确认具备 repo 与 codespace 权限。`, `Failed to create private GitHub repo ${fullRepo} (HTTP ${cRes.status}).`),
+      );
+    }
+    if ('private' in (cRes.data || {}) && cRes.data.private !== true) {
+      throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建仓库 ${fullRepo} 未确认为私有。`, `SECURITY REFUSAL: Created repo ${fullRepo} did not confirm private=true.`));
+    }
+    repoCreated = true;
+    actualBranch = String(cRes.data?.default_branch || branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  } else {
+    throw new PluginError('GITHUB_API_ERROR', t(`检查 GitHub 仓库 ${fullRepo} 失败（HTTP ${checkRes.status}）。`, `Failed to inspect GitHub repo ${fullRepo} (HTTP ${checkRes.status}).`));
+  }
+
+  // Write or update .devcontainer/devcontainer.json via GitHub Contents API
+  const contentPath = `/repos/${ownerQ}/${nameQ}/contents/.devcontainer/devcontainer.json`;
+  const dcCheck = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(actualBranch)}`, { callId });
+  let devcontainerWritten = false;
+  if (dcCheck.status === 404) {
+    const devText = renderDefaultDevcontainerJson({ port: DEFAULT_PORT, stateTag: DEFAULT_STATE_TAG, resolution });
+    const putPayload = {
+      message: 'chore: bootstrap CloudDive .devcontainer/devcontainer.json',
+      content: utf8ToBase64(devText),
+      branch: actualBranch,
+    };
+    const attempts = repoCreated ? 3 : 1;
+    let lastStatus = 0;
+    for (let i = 0; i < attempts; i += 1) {
+      const pRes = await githubApi('PUT', contentPath, { body: putPayload, callId });
+      lastStatus = pRes.status;
+      if ([200, 201].includes(pRes.status)) {
+        devcontainerWritten = true;
+        break;
+      }
+      if (i + 1 < attempts && [404, 409, 422].includes(pRes.status)) {
+        await sleep(800);
+      }
+    }
+    if (!devcontainerWritten) {
+      throw new PluginError('DEVCONTAINER_WRITE_FAILED', t(`写入 .devcontainer/devcontainer.json 失败（HTTP ${lastStatus}）。`, `Failed to write .devcontainer/devcontainer.json (HTTP ${lastStatus}).`));
+    }
+  } else if (dcCheck.status === 200) {
+    const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, { callId });
+    devcontainerWritten = Boolean(upd.updated);
+  }
+
+  // Sync CLOUDDIVE_API_TOKEN & CLOUDDIVE_ARCHIVE_KEY to GitHub Codespaces Secrets
+  let secretsSync = { synced: false, needsManualSecrets: true, secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`, reason: '' };
+  try {
+    const sRes = await cindy.node.request({
+      method: 'github/sync_secrets',
+      params: { repo: fullRepo },
+      timeoutMs: 45000,
+    });
+    if (sRes?.ok && sRes.result) {
+      secretsSync = sRes.result;
+    } else if (sRes?.message) {
+      secretsSync.reason = sRes.message;
+    }
+  } catch (err) {
+    secretsSync.reason = err instanceof Error ? err.message : String(err);
+  }
+
+  const mappedMachine = (await resolveGithubMachineForCpus(fullRepo, cpus, { location: params.location || '', callId })).machine;
+  const nextProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+  const entry = {
+    id: profileId,
+    label: String(params.label || profileId).trim() || profileId,
+    backend: 'github',
+    repo: fullRepo,
+    branch: actualBranch,
+    port: DEFAULT_PORT,
+    stateTag: DEFAULT_STATE_TAG,
+    cpus,
+    resolution,
+    machine: String(params.machine || '').trim(),
+    location: String(params.location || '').trim(),
+    workdirBinding: String(params.workdirBinding || '').trim(),
+    sessionBinding: String(params.sessionBinding || '').trim(),
+    taskKindBinding: String(params.taskKindBinding || '').trim(),
+  };
+  const idx = nextProfiles.findIndex((p) => p.id === profileId);
+  if (idx >= 0) nextProfiles[idx] = { ...nextProfiles[idx], ...entry };
+  else nextProfiles.push(entry);
+
+  const nextDefault = setDefault || !cfg.defaultProfileId ? profileId : cfg.defaultProfileId;
+  await writeKvConfig({
+    ...cfg,
+    default_backend: setDefault ? 'github' : cfg.default_backend,
+    defaultProfileId: nextDefault,
+    profiles: nextProfiles,
+  });
+  bc?.postMessage({ type: 'settings-changed' });
+
+  return {
+    ok: true,
+    backend: 'github',
+    profileId,
+    repo: fullRepo,
+    branch: actualBranch,
+    repoCreated,
+    devcontainerWritten,
+    secretsSynced: Boolean(secretsSync.synced),
+    needsManualSecrets: Boolean(secretsSync.needsManualSecrets),
+    secretsUrl: secretsSync.secretsUrl,
+    secretsSyncReason: secretsSync.reason || '',
+    cpus,
+    mappedMachine,
+    resolution,
+    defaultProfileId: nextDefault,
+  };
+}
+
+async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
+  const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const hasCpus = args.cpus !== undefined && args.cpus !== null && args.cpus !== '';
+  const hasRes = args.resolution !== undefined && args.resolution !== null && String(args.resolution).trim() !== '';
+  const hasMachine = args.machine !== undefined;
+
+  const nextCpus = hasCpus ? normalizeCpus(args.cpus, target.cpus) : target.cpus;
+  const nextRes = hasRes ? normalizeResolution(args.resolution) : target.resolutionSpec;
+  const nextMachineExplicit = hasMachine ? String(args.machine || '').trim() : target.machineExplicit;
+
+  // Update profile in /kv if present
+  const profiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+  const pIdx = profiles.findIndex((p) => p.id === target.id);
+  if (pIdx >= 0) {
+    profiles[pIdx] = {
+      ...profiles[pIdx],
+      ...(hasCpus ? { cpus: nextCpus } : {}),
+      ...(hasRes ? { resolution: nextRes } : {}),
+      ...(hasMachine ? { machine: nextMachineExplicit } : {}),
+    };
+    await writeKvConfig({ ...cfg, profiles });
+    bc?.postMessage({ type: 'settings-changed' });
+  }
+
+  // Inspect running workspace WITHOUT killing it!
+  const { running } = await listRunningWorkspaces(target, callId);
+  const active = running.length > 0 ? running[0] : null;
+  let repoFileUpdated = false;
+  let repoChanges = [];
+  let repoNote = '';
+  let liveResized = false;
+  let liveResolution = '';
+  let mappedMachine = '';
+
+  if (target.backend === 'cnb') {
+    if (hasCpus || hasRes) {
+      const patchRes = await cindy.node.request({
+        method: 'cnb/patch_spec',
+        params: {
+          repo: target.repo,
+          branch: target.branch,
+          ...(hasCpus ? { cpus: nextCpus } : {}),
+          ...(hasRes ? { resolution: nextRes } : {}),
+        },
+        timeoutMs: 60000,
+      });
+      if (!patchRes?.ok) {
+        throw new PluginError('CNB_PATCH_SPEC_FAILED', patchRes?.message || t('更新 .cnb.yml 规格失败。', 'Failed to patch .cnb.yml spec.'));
+      }
+      repoFileUpdated = Boolean(patchRes.result?.updated);
+      repoChanges = Array.isArray(patchRes.result?.changes) ? patchRes.result.changes : [];
+    }
+  } else {
+    mappedMachine = nextMachineExplicit || (await resolveGithubMachineForCpus(target.repo, nextCpus, { location: target.location, callId })).machine;
+    if (hasRes) {
+      try {
+        const dcRes = await updateGithubDevcontainerResolution(target.repo, target.branch, nextRes, { callId });
+        repoFileUpdated = Boolean(dcRes.updated);
+        if (repoFileUpdated) repoChanges.push('resolution');
+      } catch (err) {
+        repoNote = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
+  // If currently running and resolution changed, live-resize immediately under Xtigervnc!
+  if (active && active.baseUrl && hasRes) {
+    try {
+      const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId });
+      const health = hRes.status === 200 ? hRes.data || {} : {};
+      const concreteRes = resolveConcreteResolution(nextRes, active.cpus || nextCpus);
+      if (health.resolutionSwitchable && health.resolution !== concreteRes) {
+        const sw = await gatewayApi(active.baseUrl, 'POST', '/resolution', {
+          body: { resolution: concreteRes },
+          timeoutMs: 15000,
+          callId,
+        });
+        if (sw.status === 200 && sw.data?.ok) {
+          liveResized = true;
+          liveResolution = sw.data.resolution || concreteRes;
+        }
+      }
+    } catch {}
+  }
+
+  // Compute non-destructive restartRequired when compute spec (CPU/machine) changed while running
+  const computeChanged = hasCpus || (target.backend === 'github' && hasMachine);
+  const restartRequired = Boolean(active && computeChanged);
+  if (restartRequired) {
+    restartRequiredProfiles.add(target.id);
+  } else if (!active) {
+    restartRequiredProfiles.delete(target.id);
+  }
+
+  return {
+    ok: true,
+    profile: target.id,
+    backend: target.backend,
+    repo: target.repo,
+    cpus: nextCpus,
+    resolution: nextRes,
+    ...(mappedMachine ? { mappedMachine } : {}),
+    repoFileUpdated,
+    repoChanges,
+    ...(repoNote ? { repoNote } : {}),
+    liveResized,
+    ...(liveResolution ? { liveResolution } : {}),
+    running: Boolean(active),
+    restartRequired,
+    ...(active ? { runningWorkspace: { sn: active.sn, baseUrl: active.baseUrl } } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -608,7 +1461,6 @@ async function openSidebarPreview(viewerUrl, sessionId) {
 
 async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
-  const reqRes = args.resolution ? normalizeResolution(args.resolution) : '';
   const waitSec = Math.max(15, Math.min(300, Number(args.waitSeconds) || 180));
   const shouldOpen = args.openViewer !== undefined ? Boolean(args.openViewer) : cfg.viewer_open_mode !== 'card';
 
@@ -634,16 +1486,29 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   let sn = '';
   let baseUrl = '';
   let webideUrl = '';
+  let chosenMachine = '';
+  let specSyncNote = '';
 
   if (running.length > 0) {
     const active = running.find((w) => w.state === 'Available' || w.businessId) || running[0];
     sn = active.sn;
     baseUrl = active.baseUrl;
     webideUrl = active.webideUrl || '';
+    chosenMachine = active.machine || '';
   } else if (target.backend === 'github') {
     const [owner, name] = splitGithubRepo(target.repo);
+    // Sync non-default resolution into .devcontainer/devcontainer.json before cold boot if possible
+    if (target.resolutionSpec) {
+      await updateGithubDevcontainerResolution(target.repo, target.branch, target.resolutionSpec, { callId }).catch(() => {});
+    }
+    const desiredMachine = target.machineExplicit
+      ? target.machineExplicit
+      : (await resolveGithubMachineForCpus(target.repo, target.cpus, { location: target.location, callId })).machine;
+    chosenMachine = desiredMachine;
+
     const stopped = all.find((c) => c.state === 'Shutdown');
-    if (stopped && stopped.name) {
+    const stoppedMatchesMachine = Boolean(stopped && (!desiredMachine || !stopped.machine?.name || stopped.machine.name === desiredMachine));
+    if (stopped && stopped.name && stoppedMatchesMachine) {
       sn = stopped.name;
       const startRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(sn)}/start`, { callId, timeoutMs: 45000 });
       if (![200, 201, 202].includes(startRes.status)) {
@@ -653,7 +1518,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     } else {
       const payload = {
         ref: target.branch,
-        machine: target.machine || DEFAULT_GITHUB_MACHINE,
+        machine: desiredMachine || DEFAULT_GITHUB_MACHINE,
         idle_timeout_minutes: 30,
         retention_period_minutes: 1440,
       };
@@ -667,7 +1532,34 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       startedNew = true;
     }
   } else {
-    const startRes = await cnbApi('POST', `/${target.repo}/-/workspace/start`, {
+    // Cold-starting CNB: best-effort sync .cnb.yml runner.cpus / CLOUDDIVE_RESOLUTION if differs from desired config
+    try {
+      const fst = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(target.branch)}`, { callId });
+      let needsPatch = false;
+      if (fst.status === 200 && fst.data?.content) {
+        const rawYml = String(fst.data.encoding || 'base64').toLowerCase() === 'base64'
+          ? base64ToUtf8(fst.data.content)
+          : String(fst.data.content);
+        const cpuM = /^\s*cpus:\s*(\d+)/m.exec(rawYml);
+        const curCpus = cpuM ? Number(cpuM[1]) : null;
+        if (curCpus !== null && curCpus !== target.cpus) needsPatch = true;
+        const resM = /^\s*CLOUDDIVE_RESOLUTION:\s*["']?([^"'\r\n#]+)["']?/m.exec(rawYml);
+        const curRes = resM ? resM[1].trim().toLowerCase() : DEFAULT_RESOLUTION;
+        if (curRes !== target.resolutionSpec) needsPatch = true;
+      }
+      if (needsPatch) {
+        const pRes = await cindy.node.request({
+          method: 'cnb/patch_spec',
+          params: { repo: target.repo, branch: target.branch, cpus: target.cpus, resolution: target.resolutionSpec },
+          timeoutMs: 45000,
+        });
+        if (!pRes?.ok && pRes?.message) {
+          specSyncNote = pRes.message;
+        }
+      }
+    } catch {}
+
+    const startRes = await cnbApi('POST', `/${encodeSlugPath(target.repo)}/-/workspace/start`, {
       body: { branch: target.branch },
       callId,
       timeoutMs: 45000,
@@ -679,10 +1571,10 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     startedNew = true;
   }
 
+  restartRequiredProfiles.delete(target.id);
   const deadline = Date.now() + waitSec * 1000;
   let lastProgressAt = Date.now();
 
-  // Wait for running state & gateway URL
   if (!baseUrl) {
     if (callId) {
       updateCard(
@@ -724,7 +1616,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
           baseUrl = hit.baseUrl;
           break;
         }
-        const binfo = await cnbApi('GET', `/${target.repo}/-/build/status/${encodeURIComponent(sn)}`, { callId });
+        const binfo = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/build/status/${encodeURIComponent(sn)}`, { callId });
         if (binfo.status === 200 && ['error', 'failed', 'cancel'].includes(String(binfo.data?.status || ''))) {
           throw new PluginError('BOOT_FAILED', t(`CNB 构建 ${sn} 异常结束（status=${binfo.data?.status}）。`, `CNB build ${sn} failed (status=${binfo.data?.status}).`));
         }
@@ -737,7 +1629,6 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     throw new PluginError('BOOT_TIMEOUT', t(`等待云桌面 ${sn} 分配网关地址超时。`, `Timed out waiting for workspace ${sn} gateway URL.`));
   }
 
-  // Wait for /health ready
   if (callId) {
     updateCard(
       callId,
@@ -781,20 +1672,6 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     throw new PluginError('HEALTH_TIMEOUT', t(`等待云桌面就绪超时（${lastHealthErr}）。`, `Timed out waiting for desktop health (${lastHealthErr}).`));
   }
 
-  // Optional live resolution switch if user explicitly asked for a different resolution and Xtigervnc supports it
-  let liveResized = false;
-  if (reqRes && reqRes !== 'auto' && health.resolutionSwitchable && health.resolution !== reqRes) {
-    try {
-      const sw = await gatewayApi(baseUrl, 'POST', '/resolution', { body: { resolution: reqRes }, timeoutMs: 15000, callId });
-      if (sw.status === 200 && sw.data?.ok) {
-        health.resolution = sw.data.resolution || reqRes;
-        health.width = sw.data.width || health.width;
-        health.height = sw.data.height || health.height;
-        liveResized = true;
-      }
-    } catch {}
-  }
-
   let statusData = {};
   try {
     const sRes = await gatewayApi(baseUrl, 'GET', '/status', { timeoutMs: 15000, callId });
@@ -803,11 +1680,41 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     }
   } catch {}
 
+  // Dynamic resolution alignment: explicit arg > profile override > global default_resolution (with 'auto' resolved by actual CPUs!)
+  const actualCpus = Number(statusData.cpus || health.cpus || target.cpus || cfg.default_cpus || 4);
+  const desiredResolution = resolveConcreteResolution(target.resolutionSpec, actualCpus);
+  let liveResized = false;
+  if (desiredResolution && health.resolutionSwitchable && health.resolution !== desiredResolution) {
+    try {
+      const sw = await gatewayApi(baseUrl, 'POST', '/resolution', {
+        body: { resolution: desiredResolution },
+        timeoutMs: 15000,
+        callId,
+      });
+      if (sw.status === 200 && sw.data?.ok) {
+        health.resolution = sw.data.resolution || desiredResolution;
+        health.width = sw.data.width || health.width;
+        health.height = sw.data.height || health.height;
+        liveResized = true;
+      }
+    } catch {}
+  }
+
+  // Sync auto_overlay preference to running gateway
+  const overlaySync = await syncAutoOverlayToGateway(
+    baseUrl,
+    cfg.auto_overlay !== false,
+    statusData.autoOverlay,
+    callId,
+  );
+
   const ticket = await mintViewerTicket(baseUrl, { callId });
   let previewResult = null;
   if (shouldOpen) {
     previewResult = await openSidebarPreview(ticket.viewerUrl, sessionId);
   }
+
+  void publishStatusbarContribution({ running: true, backend: target.backend, label: target.label });
 
   const cardState = {
     profile: target.id,
@@ -832,14 +1739,14 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
         repo: target.repo,
         backend: target.backend,
         sn,
-        resolution: health.resolution || statusData.resolution || DEFAULT_RESOLUTION,
-        cpus: statusData.cpus || target.cpus,
+        resolution: health.resolution || statusData.resolution || desiredResolution,
+        cpus: actualCpus,
         displayBackend: health.displayBackend || statusData.displayBackend || '',
         restoreFailed: Boolean(health.restoreFailed || statusData.restoreFailed),
         idleText: formatIdleMinutes(statusData.idleMs ?? health.idleMs, statusData.idleTimeoutMs ?? health.idleTimeoutMs),
         viewerUrl: ticket.viewerUrl,
         running: true,
-        note: liveResized ? t(`已无重启热切至 ${health.resolution}`, `Live-switched to ${health.resolution}`) : '',
+        note: liveResized ? t(`已自动无重启热切对齐至 ${health.resolution}`, `Auto live-resized to ${health.resolution}`) : '',
       }),
       188,
     );
@@ -856,25 +1763,39 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     webideUrl,
     viewerUrl: ticket.viewerUrl,
     previewOpened: Boolean(previewResult?.ok),
+    ...(previewResult && !previewResult.ok ? { previewErrorCode: previewResult.errorCode || 'HOST_NOT_READY', previewMessage: previewResult.message || '' } : {}),
     liveResized,
+    targetResolution: desiredResolution,
+    autoOverlaySynced: Boolean(overlaySync.synced || overlaySync.alreadyMatched),
+    ...(chosenMachine ? { machine: chosenMachine } : {}),
+    ...(specSyncNote ? { specSyncNote } : {}),
     health,
     restoreFailed: Boolean(health.restoreFailed || statusData.restoreFailed),
-    resolution: health.resolution || statusData.resolution || DEFAULT_RESOLUTION,
-    cpus: statusData.cpus || target.cpus,
+    resolution: health.resolution || statusData.resolution || desiredResolution,
+    cpus: actualCpus,
   };
 }
 
 async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
   const listProfiles = Boolean(args.listProfiles);
-  const profileSummaries = (cfg.profiles || []).map((p) => ({
-    id: p.id,
-    label: p.label || p.id,
-    backend: p.backend || 'cnb',
-    repo: p.repo,
-    resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
-    cpus: p.cpus || cfg.default_cpus || 4,
-    isDefault: p.id === cfg.defaultProfileId,
-  }));
+  const profileSummaries = (cfg.profiles || []).map((p) => {
+    const effCpus = normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4);
+    return {
+      id: p.id,
+      label: p.label || p.id,
+      backend: p.backend || 'cnb',
+      repo: p.repo,
+      branch: p.branch || DEFAULT_BRANCH,
+      resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
+      cpus: effCpus,
+      machine: p.machine || (p.backend === 'github' ? resolveGithubMachineStatic(effCpus).machine : ''),
+      workdirBinding: p.workdirBinding || '',
+      sessionBinding: p.sessionBinding || '',
+      taskKindBinding: p.taskKindBinding || '',
+      restartRequired: restartRequiredProfiles.has(p.id),
+      isDefault: p.id === cfg.defaultProfileId,
+    };
+  });
 
   let target;
   try {
@@ -893,6 +1814,7 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
       sn: w.sn,
       branch: w.branch,
       state: w.state,
+      machine: w.machine || '',
       createTime: w.createTime,
       baseUrl: w.baseUrl,
     };
@@ -913,12 +1835,23 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
     workspaces.push(entry);
   }
 
+  if (target.id === cfg.defaultProfileId || !cfg.defaultProfileId) {
+    void publishStatusbarContribution({
+      running: workspaces.length > 0,
+      backend: target.backend,
+      label: target.label,
+    });
+  }
+
   return {
     ok: true,
     profile: target.id,
     backend: target.backend,
     repo: target.repo,
+    cpus: target.cpus,
+    machine: target.backend === 'github' ? target.machine : '',
     defaultResolution: target.resolution || DEFAULT_RESOLUTION,
+    restartRequired: restartRequiredProfiles.has(target.id),
     runningCount: workspaces.length,
     workspaces,
     ...(listProfiles ? { profiles: profileSummaries } : {}),
@@ -979,7 +1912,91 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = 
     baseUrl: active.baseUrl,
     viewerUrl: ticket.viewerUrl,
     previewOpened: Boolean(preview?.ok),
+    ...(preview && !preview.ok ? { previewErrorCode: preview.errorCode || 'HOST_NOT_READY', previewMessage: preview.message || '' } : {}),
     previewResult: preview,
+  };
+}
+
+async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+  const url = normalizeBrowseUrl(args.url);
+  const target = resolveTargetProfile(cfg, args, sessionCtx);
+  let active = null;
+  let startedNew = false;
+
+  try {
+    active = await resolveActiveWorkspace(target, callId);
+  } catch (err) {
+    if (err?.code === 'NOT_RUNNING') {
+      const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx });
+      active = { sn: booted.sn, baseUrl: booted.baseUrl };
+      startedNew = true;
+    } else {
+      throw err;
+    }
+  }
+
+  // Navigate cloud Chrome (prefer /viewer/browser/nav, fallback cleanly to /viewer/browser/open then /browser)
+  let navOk = false;
+  let finalUrl = url;
+  let finalTitle = '';
+  try {
+    const navRes = await gatewayApi(active.baseUrl, 'POST', '/viewer/browser/nav', {
+      body: { action: 'goto', url },
+      timeoutMs: 45000,
+      callId,
+    });
+    if (navRes.status === 200 && navRes.data?.ok) {
+      navOk = true;
+      finalUrl = navRes.data.url || url;
+      finalTitle = navRes.data.title || '';
+    }
+  } catch {}
+
+  if (!navOk) {
+    try {
+      const openRes = await gatewayApi(active.baseUrl, 'POST', '/viewer/browser/open', {
+        body: { url, newTab: false },
+        timeoutMs: 45000,
+        callId,
+      });
+      if (openRes.status === 200 && openRes.data?.ok) {
+        navOk = true;
+        finalUrl = openRes.data.url || url;
+        finalTitle = openRes.data.title || '';
+      }
+    } catch {}
+  }
+
+  if (!navOk) {
+    const bRes = await gatewayApi(active.baseUrl, 'POST', '/browser', {
+      body: { args: { action: 'open', url, include_context: false } },
+      timeoutMs: 45000,
+      callId,
+    });
+    if (bRes.status === 200 && bRes.data?.ok !== false) {
+      navOk = true;
+      finalUrl = bRes.data?.result?.url || url;
+      finalTitle = bRes.data?.result?.title || '';
+    }
+  }
+
+  const ticket = await mintViewerTicket(active.baseUrl, { callId });
+  const preview = await openSidebarPreview(ticket.viewerUrl, sessionId);
+  void publishStatusbarContribution({ running: true, backend: target.backend, label: target.label });
+
+  return {
+    ok: true,
+    profile: target.id,
+    backend: target.backend,
+    repo: target.repo,
+    sn: active.sn,
+    startedNew,
+    navigated: navOk,
+    url: finalUrl,
+    title: finalTitle,
+    viewerUrl: ticket.viewerUrl,
+    previewOpened: Boolean(preview?.ok),
+    ...(preview && !preview.ok ? { previewErrorCode: preview.errorCode || 'HOST_NOT_READY', previewMessage: preview.message || '' } : {}),
   };
 }
 
@@ -1277,6 +2294,7 @@ async function opSave(target, active, { force = false, restartChrome = true, wil
 async function opDown(target, { noSave = false, force = false, callId } = {}) {
   const { running } = await listRunningWorkspaces(target, callId);
   if (running.length === 0) {
+    restartRequiredProfiles.delete(target.id);
     return { ok: true, alreadyStopped: true, backend: target.backend, repo: target.repo, stopped: [] };
   }
   const stopped = [];
@@ -1309,7 +2327,15 @@ async function opDown(target, { noSave = false, force = false, callId } = {}) {
       stopped.push(w.sn);
     }
   }
+  restartRequiredProfiles.delete(target.id);
+  void publishStatusbarContribution({ running: false, backend: target.backend, label: target.label });
   return { ok: true, alreadyStopped: false, backend: target.backend, repo: target.repo, stopped };
+}
+
+async function opRestartWithSpec(cfg, args = {}, ctx = {}) {
+  const target = resolveTargetProfile(cfg, args, ctx.sessionCtx);
+  await opDown(target, { noSave: false, force: false, callId: ctx.callId });
+  return opUp(cfg, { ...args, profile: target.id }, ctx);
 }
 
 async function opArchives(target, { callId } = {}) {
@@ -1332,7 +2358,7 @@ async function opArchives(target, { callId } = {}) {
     };
   }
 
-  const res = await cnbApi('GET', `/${target.repo}/-/releases?page=1&page_size=20`, { callId });
+  const res = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/releases?page=1&page_size=20`, { callId });
   if (res.status !== 200) {
     throw new PluginError('ARCHIVES_FAILED', t(`读取 CNB Release 存档失败（HTTP ${res.status}）。`, `Failed to read CNB archives (HTTP ${res.status}).`));
   }
@@ -1353,13 +2379,12 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
   let target = null;
   try {
     target = resolveTargetProfile(cfg, args, sessionCtx);
-    checks.push({ id: 'profile', ok: true, detail: `${target.label} (${target.backend} · ${target.repo})` });
+    checks.push({ id: 'profile', ok: true, detail: `${target.label} (${target.backend} · ${target.repo} · ${target.cpus}c · ${target.resolution})` });
   } catch (err) {
     checks.push({ id: 'profile', ok: false, detail: err.message });
     return { ok: false, checks };
   }
 
-  // 1. Platform token + repo privacy
   try {
     const priv = await verifyPrivateRepo(target, callId);
     checks.push({ id: 'repo_privacy', ok: true, detail: `${target.repo} (${priv.visibility})` });
@@ -1367,7 +2392,6 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
     checks.push({ id: 'repo_privacy', ok: false, code: err.code, detail: err.message });
   }
 
-  // 2. Active workspace & gateway health
   try {
     const { running } = await listRunningWorkspaces(target, callId);
     if (running.length === 0) {
@@ -1386,7 +2410,7 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
         imageSha: hRes.data?.imageSha || '',
         restoreFailed: Boolean(hRes.data?.restoreFailed),
         detail: gwOk
-          ? `${w.sn} · ${hRes.data?.resolution || '?'} · ${hRes.data?.displayBackend || '?'} · sha=${String(hRes.data?.imageSha || '').slice(0, 8)}`
+          ? `${w.sn} · ${hRes.data?.resolution || '?'} · ${sRes.data?.cpus || target.cpus}c · ${hRes.data?.displayBackend || '?'} · sha=${String(hRes.data?.imageSha || '').slice(0, 8)}`
           : t(`网关状态异常（health=${hRes.status}, status=${sRes.status}；请核对 CLOUDDIVE_API_TOKEN）`, `Gateway check failed (health=${hRes.status}, status=${sRes.status}; verify CLOUDDIVE_API_TOKEN)`),
       });
     }
@@ -1406,26 +2430,22 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
 
 async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   const op = String(args.operation || '').trim().toLowerCase();
-  if (op === 'doctor') {
-    return opDoctor(cfg, args, { callId, sessionCtx });
-  }
-  const target = resolveTargetProfile(cfg, args, sessionCtx);
+  if (op === 'doctor') return opDoctor(cfg, args, { callId, sessionCtx });
+  if (op === 'update_spec') return opUpdateSpec(cfg, args, { callId, sessionCtx });
 
+  const target = resolveTargetProfile(cfg, args, sessionCtx);
   if (op === 'archives') return opArchives(target, { callId });
-  if (op === 'down') {
-    const res = await opDown(target, { noSave: Boolean(args.noSave), force: Boolean(args.force), callId });
-    return res;
-  }
+  if (op === 'down') return opDown(target, { noSave: Boolean(args.noSave), force: Boolean(args.force), callId });
 
   const active = await resolveActiveWorkspace(target, callId);
-
   if (op === 'save') {
     return opSave(target, active, { force: Boolean(args.force), restartChrome: true, willShutdown: false, reason: 'manual', callId });
   }
   if (op === 'set_resolution') {
-    const cleanRes = normalizeResolution(args.resolution);
-    if (!cleanRes) throw new PluginError('INVALID_ARGS', t('请提供目标分辨率 resolution（如 1920x1080）。', 'Provide target resolution (e.g. 1920x1080).'));
-    const res = await gatewayApi(active.baseUrl, 'POST', '/resolution', { body: { resolution: cleanRes }, timeoutMs: 20000, callId });
+    const cleanSpec = normalizeResolution(args.resolution);
+    if (!cleanSpec) throw new PluginError('INVALID_ARGS', t('请提供目标分辨率 resolution（如 1920x1080）。', 'Provide target resolution (e.g. 1920x1080).'));
+    const concreteRes = resolveConcreteResolution(cleanSpec, active.cpus || target.cpus);
+    const res = await gatewayApi(active.baseUrl, 'POST', '/resolution', { body: { resolution: concreteRes }, timeoutMs: 20000, callId });
     if (res.status === 501) {
       throw new PluginError('RESTART_REQUIRED', res.data?.error || t('当前 Xvfb 后端不支持热切，请调整设置后重启实例。', 'Live resize unavailable on Xvfb; restart required.'), res.data);
     }
@@ -1436,22 +2456,16 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   }
   if (op === 'control') {
     const owner = String(args.owner || 'status').trim().toLowerCase();
-    if (owner === 'status') {
-      const res = await gatewayApi(active.baseUrl, 'GET', '/control', { callId });
-      return res.data;
-    }
+    if (owner === 'status') return (await gatewayApi(active.baseUrl, 'GET', '/control', { callId })).data;
     if (owner !== 'user' && owner !== 'agent') {
       throw new PluginError('INVALID_ARGS', t('owner 只能为 status / user / agent。', 'owner must be status, user, or agent.'));
     }
-    const res = await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: owner }, callId });
-    return res.data;
+    return (await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: owner }, callId })).data;
   }
   if (op === 'overlay') {
     const ov = args.overlay && typeof args.overlay === 'object' ? args.overlay : { type: 'list' };
     const ovType = String(ov.type || 'list').toLowerCase();
-    if (ovType === 'list') {
-      return (await gatewayApi(active.baseUrl, 'GET', '/overlay', { callId })).data;
-    }
+    if (ovType === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/overlay', { callId })).data;
     if (ovType === 'clear') {
       const q = ov.id ? `?id=${encodeURIComponent(ov.id)}` : '';
       return (await gatewayApi(active.baseUrl, 'DELETE', `/overlay${q}`, { callId })).data;
@@ -1464,12 +2478,8 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
     if (pAct === 'sync') return (await gatewayApi(active.baseUrl, 'POST', '/packages/sync', { body: {}, timeoutMs: 180000, callId })).data;
     const specs = Array.isArray(args.specs) ? args.specs.map((s) => String(s).trim()).filter(Boolean) : [];
     if (specs.length === 0) throw new PluginError('INVALID_ARGS', t('请提供至少一个软件包 spec（如 apt:htop）。', 'Provide at least one package spec (e.g. apt:htop).'));
-    if (pAct === 'install') {
-      return (await gatewayApi(active.baseUrl, 'POST', '/packages/install', { body: { specs, persist: true }, timeoutMs: 180000, callId })).data;
-    }
-    if (pAct === 'remove') {
-      return (await gatewayApi(active.baseUrl, 'POST', '/packages/remove', { body: { specs, uninstall: false }, timeoutMs: 120000, callId })).data;
-    }
+    if (pAct === 'install') return (await gatewayApi(active.baseUrl, 'POST', '/packages/install', { body: { specs, persist: true }, timeoutMs: 180000, callId })).data;
+    if (pAct === 'remove') return (await gatewayApi(active.baseUrl, 'POST', '/packages/remove', { body: { specs, uninstall: false }, timeoutMs: 120000, callId })).data;
     throw new PluginError('INVALID_ARGS', `Unknown packageAction: ${pAct}`);
   }
   if (op === 'files') {
@@ -1528,6 +2538,148 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
 }
 
 // ---------------------------------------------------------------------------
+// App-Only Popover Tools (ui/quick-browser.html)
+// ---------------------------------------------------------------------------
+
+function wrapMcpToolResult(payload, isError = false) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
+  const effectiveCtx = sessionCtx || {
+    session_id: args.sessionId || '',
+    workdir: args.workingDir || '',
+  };
+  const profiles = (cfg.profiles || []).map((p) => ({
+    id: p.id,
+    label: p.label || p.id,
+    backend: p.backend || 'cnb',
+    repo: p.repo,
+    cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+    resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
+    isDefault: p.id === cfg.defaultProfileId,
+    restartRequired: restartRequiredProfiles.has(p.id),
+    sessionBinding: p.sessionBinding || '',
+  }));
+
+  if (profiles.length === 0) {
+    return {
+      ok: true,
+      configured: false,
+      defaultBackend: cfg.default_backend || 'cnb',
+      defaultProfileId: '',
+      activeProfile: null,
+      profiles: [],
+      running: false,
+    };
+  }
+
+  const target = resolveTargetProfile(cfg, { profile: args.profile }, effectiveCtx);
+  let ws = null;
+  let health = null;
+  let gatewayStatus = null;
+  let statusError = '';
+  try {
+    const { running } = await listRunningWorkspaces(target, callId);
+    if (running.length > 0) {
+      ws = running[0];
+      if (ws.baseUrl) {
+        const [hRes, sRes] = await Promise.all([
+          gatewayApi(ws.baseUrl, 'GET', '/health', { timeoutMs: 6000, callId }).catch(() => null),
+          gatewayApi(ws.baseUrl, 'GET', '/status', { timeoutMs: 6000, callId }).catch(() => null),
+        ]);
+        if (hRes?.status === 200) health = hRes.data;
+        if (sRes?.status === 200) gatewayStatus = sRes.data;
+      }
+    }
+  } catch (err) {
+    statusError = err instanceof Error ? err.message : String(err);
+  }
+
+  const isRunning = Boolean(ws);
+  void publishStatusbarContribution({ running: isRunning, backend: target.backend, label: target.label });
+
+  return {
+    ok: true,
+    configured: true,
+    defaultBackend: cfg.default_backend || 'cnb',
+    defaultProfileId: cfg.defaultProfileId || '',
+    profileStrategy: cfg.profile_strategy || 'default',
+    profiles,
+    activeProfile: {
+      id: target.id,
+      label: target.label,
+      backend: target.backend,
+      repo: target.repo,
+      cpus: Number(gatewayStatus?.cpus || target.cpus || 4),
+      resolution: health?.resolution || gatewayStatus?.resolution || target.resolution,
+      resolutionSwitchable: Boolean(health?.resolutionSwitchable),
+      displayBackend: health?.displayBackend || '',
+      restoreFailed: Boolean(health?.restoreFailed),
+      restartRequired: restartRequiredProfiles.has(target.id),
+      sn: ws?.sn || '',
+      idleText: isRunning ? formatIdleMinutes(gatewayStatus?.idleMs ?? health?.idleMs, gatewayStatus?.idleTimeoutMs ?? health?.idleTimeoutMs) : '',
+    },
+    running: isRunning,
+    presets: PRESET_RESOLUTIONS,
+    ...(statusError ? { statusError } : {}),
+  };
+}
+
+async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+  const act = String(args.action || '').trim().toLowerCase();
+  const effSessionId = String(args.sessionId || sessionId || '').trim() || undefined;
+  const ctx = { callId, sessionId: effSessionId, sessionCtx };
+
+  if (act === 'browse') {
+    return opBrowseUrl(cfg, { profile: args.profile, backend: args.backend, url: args.url }, ctx);
+  }
+  if (act === 'up') {
+    return opUp(cfg, { profile: args.profile, backend: args.backend, openViewer: true }, ctx);
+  }
+  if (act === 'open_viewer') {
+    return opOpenViewer(cfg, { profile: args.profile, backend: args.backend, openInSidebar: true }, ctx);
+  }
+  if (act === 'set_resolution') {
+    return opManage(cfg, { operation: 'set_resolution', profile: args.profile, backend: args.backend, resolution: args.resolution }, ctx);
+  }
+  if (act === 'save') {
+    return opManage(cfg, { operation: 'save', profile: args.profile, backend: args.backend }, ctx);
+  }
+  if (act === 'down') {
+    return opManage(cfg, { operation: 'down', profile: args.profile, backend: args.backend }, ctx);
+  }
+  if (act === 'restart_with_spec') {
+    return opRestartWithSpec(cfg, { profile: args.profile, backend: args.backend, openViewer: true }, ctx);
+  }
+  if (act === 'set_default') {
+    const pid = String(args.profile || '').trim();
+    const prof = (cfg.profiles || []).find((p) => p.id === pid);
+    if (!prof) throw new PluginError('PROFILE_NOT_FOUND', t(`未找到档案：${pid}`, `Profile not found: ${pid}`));
+    await writeKvConfig({ ...cfg, defaultProfileId: prof.id, default_backend: prof.backend || cfg.default_backend });
+    bc?.postMessage({ type: 'settings-changed' });
+    return { ok: true, defaultProfileId: prof.id, backend: prof.backend };
+  }
+  if (act === 'bind_session') {
+    const pid = String(args.profile || '').trim();
+    if (!effSessionId) throw new PluginError('NO_SESSION', t('当前无有效任务会话可绑定。', 'No active session available to bind.'));
+    const nextProfiles = (cfg.profiles || []).map((p) => {
+      if (p.id === pid) return { ...p, sessionBinding: effSessionId };
+      if (p.sessionBinding === effSessionId) return { ...p, sessionBinding: '' };
+      return p;
+    });
+    await writeKvConfig({ ...cfg, profile_strategy: 'by-session', profiles: nextProfiles });
+    bc?.postMessage({ type: 'settings-changed' });
+    return { ok: true, profile: pid, sessionId: effSessionId, profileStrategy: 'by-session' };
+  }
+  throw new PluginError('INVALID_ARGS', `Unknown ui action: ${act}`);
+}
+
+// ---------------------------------------------------------------------------
 // Card Action Handler (interactive buttons in chat cards)
 // ---------------------------------------------------------------------------
 
@@ -1552,7 +2704,6 @@ async function handleCardAction(msg) {
   }
 
   ack('accepted');
-  const cfg = await readKvConfig();
   const target = {
     id: cardCtx.profile,
     label: cardCtx.label,
@@ -1670,6 +2821,55 @@ async function handleUiRpc(msg) {
 
   try {
     const cfg = await readKvConfig();
+
+    if (method === 'ui/discover_owner') {
+      const result = await opDiscoverOwner(params?.backend, {});
+      reply(true, result);
+      return;
+    }
+
+    if (method === 'ui/init_repo') {
+      const result = await opInitRepo(cfg, params || {}, {});
+      reply(true, result);
+      return;
+    }
+
+    if (method === 'ui/update_spec') {
+      const result = await opUpdateSpec(cfg, params || {}, {});
+      reply(true, result);
+      return;
+    }
+
+    if (method === 'ui/restart_with_spec') {
+      const result = await opRestartWithSpec(cfg, { profile: params?.profile, openViewer: params?.openViewer !== false }, {});
+      reply(true, result);
+      return;
+    }
+
+    if (method === 'ui/browse') {
+      const result = await opBrowseUrl(cfg, { profile: params?.profile, backend: params?.backend, url: params?.url }, {});
+      reply(true, result);
+      return;
+    }
+
+    if (method === 'ui/sync_preferences') {
+      const wantOverlay = params?.autoOverlay !== undefined ? Boolean(params.autoOverlay) : cfg.auto_overlay !== false;
+      const syncedProfiles = [];
+      const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+      for (const p of list.slice(0, 6)) {
+        try {
+          const target = resolveTargetProfile(cfg, { profile: p.id });
+          const { running } = await listRunningWorkspaces(target);
+          if (running.length > 0 && running[0].baseUrl) {
+            const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined);
+            if (res.synced) syncedProfiles.push(p.id);
+          }
+        } catch {}
+      }
+      reply(true, { ok: true, autoOverlay: wantOverlay, syncedProfiles });
+      return;
+    }
+
     if (method === 'ui/import_local_cli') {
       const scan = await cindy.node.request({ method: 'local/scan_clouddive_home', params: {} });
       if (!scan?.ok) throw new PluginError('SCAN_FAILED', scan?.message || 'Failed to scan ~/.config/clouddive');
@@ -1693,6 +2893,8 @@ async function handleUiRpc(msg) {
           machine: p.machine || prev?.machine || '',
           location: p.location || prev?.location || '',
           workdirBinding: prev?.workdirBinding || '',
+          sessionBinding: prev?.sessionBinding || '',
+          taskKindBinding: prev?.taskKindBinding || '',
         };
         if (prev) updated += 1;
         else added += 1;
@@ -1732,28 +2934,39 @@ async function handleUiRpc(msg) {
         list.slice(0, 12).map(async (p) => {
           try {
             const st = await opStatus(cfg, { profile: p.id }, {});
-            return { id: p.id, label: p.label || p.id, backend: p.backend, repo: p.repo, ok: true, ...st };
+            return {
+              id: p.id,
+              label: p.label || p.id,
+              backend: p.backend,
+              repo: p.repo,
+              cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+              machine: p.machine || (p.backend === 'github' ? resolveGithubMachineStatic(p.cpus ?? cfg.default_cpus ?? 4).machine : ''),
+              ok: true,
+              ...st,
+            };
           } catch (err) {
             return {
               id: p.id,
               label: p.label || p.id,
               backend: p.backend,
               repo: p.repo,
+              cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
               ok: false,
               errorCode: err?.code || 'ERROR',
               error: err instanceof Error ? err.message : String(err),
+              restartRequired: restartRequiredProfiles.has(p.id),
               runningCount: 0,
               workspaces: [],
             };
           }
         }),
       );
-      reply(true, { profiles: results, defaultProfileId: cfg.defaultProfileId });
+      reply(true, { profiles: results, defaultProfileId: cfg.defaultProfileId, defaultBackend: cfg.default_backend || 'cnb' });
       return;
     }
 
     if (method === 'ui/up') {
-      const result = await opUp(cfg, { profile: params?.profile, resolution: params?.resolution, openViewer: params?.openViewer !== false }, {});
+      const result = await opUp(cfg, { profile: params?.profile, resolution: params?.resolution, cpus: params?.cpus, openViewer: params?.openViewer !== false }, {});
       reply(true, result);
       return;
     }
@@ -1817,9 +3030,17 @@ async function initLocale() {
 }
 
 void initLocale();
+if (typeof cindy.ping === 'function') {
+  void cindy.ping().then(() => publishStatusbarContribution()).catch(() => {});
+}
 
 cindy.onHostMessage(async (msg) => {
   if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'ui-consumers') {
+    void publishStatusbarContribution();
+    return;
+  }
 
   if (msg.type === 'host-context-changed' && msg.context) {
     currentLocale = msg.context.uiLocale || msg.context.locale || currentLocale;
@@ -1839,6 +3060,8 @@ cindy.onHostMessage(async (msg) => {
   const sessionCtx = args.session_context && typeof args.session_context === 'object' ? args.session_context : null;
   const sessionId = sessionCtx?.session_id || undefined;
   const ctx = { callId, sessionId, sessionCtx };
+
+  const isAppUiTool = msg.tool === 'clouddive_ui_state' || msg.tool === 'clouddive_ui_action';
 
   try {
     const cfg = await readKvConfig();
@@ -1871,6 +3094,12 @@ cindy.onHostMessage(async (msg) => {
       case 'clouddive_manage':
         result = await opManage(cfg, args, ctx);
         break;
+      case 'clouddive_ui_state':
+        result = wrapMcpToolResult(await opUiState(cfg, args, ctx));
+        break;
+      case 'clouddive_ui_action':
+        result = wrapMcpToolResult(await opUiAction(cfg, args, ctx));
+        break;
       default:
         throw new PluginError('UNKNOWN_TOOL', `Unknown tool: ${msg.tool}`);
     }
@@ -1879,6 +3108,15 @@ cindy.onHostMessage(async (msg) => {
   } catch (err) {
     const code = err instanceof PluginError ? err.code : 'CLOUDDIVE_ERROR';
     const message = err instanceof Error ? err.message : String(err);
+    if (isAppUiTool) {
+      await cindy.send({
+        type: 'tool-result',
+        callId,
+        ok: true,
+        result: wrapMcpToolResult({ ok: false, errorCode: code, error: message }, true),
+      });
+      return;
+    }
     await cindy.send({
       type: 'tool-result',
       callId,

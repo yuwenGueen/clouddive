@@ -1,6 +1,6 @@
 {
   "name": "CloudDive Desktop",
-  "description": "Launch a persistent Linux cloud desktop inside Cindy's sidebar with 20fps HD streaming, AI browser/GUI control, and one-click login handoff.",
+  "description": "Launch a persistent Linux cloud desktop and built-in remote browser inside Cindy's sidebar with one-click CNB/GitHub private repo setup, 20fps HD streaming, and QR login handoff.",
   "whenToUse": "When the user wants a cloud browser to visit or sign into websites, drive Linux desktop apps, run isolated cloud shell commands, complete human QR/CAPTCHA handoffs, or manage CloudDive desktop instances.",
   "mainView": {
     "title": "CloudDive"
@@ -9,7 +9,7 @@
     "secrets": {
       "cnb_token": {
         "label": "CNB Access Token (CNB_TOKEN)",
-        "hint": "Create at cnb.cool/profile/token with repo-basic-info:r, repo-code:rw, repo-release:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r, account-engage:rw."
+        "hint": "Create at cnb.cool/profile/token with repo-basic-info:r, repo-code/release/cnb-trigger:rw, repo-cnb-detail/history:r, account-engage:rw; add group-resource:rw for auto repo setup."
       },
       "github_token": {
         "label": "GitHub Credentials (prefers local gh CLI)",
@@ -21,9 +21,29 @@
       }
     }
   },
+  "node": {
+    "secretBindings": {
+      "cnb_git_token": {
+        "label": "CNB Git Sync Token (bootstrap & spec updates)",
+        "hint": "Automatically mirrored when saving your CNB Token in Settings; injected only for private repo bootstrap, secret sync, and .cnb.yml CPU/resolution patches."
+      },
+      "gateway_sync_token": {
+        "label": "Gateway Token Sync Copy (CLOUDDIVE_API_TOKEN)",
+        "hint": "Automatically mirrored when saving or generating your gateway token; injected only during one-click private repo secret sync."
+      },
+      "archive_key": {
+        "label": "Encrypted Archive Key (CLOUDDIVE_ARCHIVE_KEY)",
+        "hint": "Encrypts persistent cloud desktop snapshots. Generated and synced automatically during one-click setup without silently rotating existing keys."
+      },
+      "github_sync_pat": {
+        "label": "GitHub Fallback PAT Sync Copy (Optional)",
+        "hint": "Used only when writing GitHub Codespaces secrets without local gh CLI login."
+      }
+    }
+  },
   "tools": {
     "clouddive_up": {
-      "description": "Wake or reuse a private CloudDive Linux cloud desktop on CNB or GitHub Codespaces, wait for encrypted state restore, and open the 20fps HD stream in Cindy's sidebar."
+      "description": "Wake or reuse a private CloudDive Linux cloud desktop on CNB or GitHub Codespaces, auto-align resolution and autoOverlay preference, and open the 20fps HD stream in Cindy's sidebar."
     },
     "clouddive_status": {
       "description": "Inspect running CloudDive workspaces, health, resolution, CPU, idle countdown, control owner, version drift, and saved profiles."
@@ -47,7 +67,13 @@
       "description": "Run a bash command inside the running CloudDive Linux container (default cwd /workspace)."
     },
     "clouddive_manage": {
-      "description": "Manage CloudDive lifecycle and environment: save, down, archives, live set_resolution, control, overlay, packages, workdir files transfer, and read-only doctor."
+      "description": "Manage CloudDive lifecycle and environment: save, down, archives, live set_resolution, update_spec (CPU/resolution sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor."
+    },
+    "clouddive_ui_state": {
+      "description": "UI-only read tool for the statusbar quick-browser popover."
+    },
+    "clouddive_ui_action": {
+      "description": "UI-only action tool for the statusbar quick-browser popover."
     }
   }
 }

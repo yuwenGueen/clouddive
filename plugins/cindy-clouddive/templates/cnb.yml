@@ -1,0 +1,94 @@
+# 将本文件复制到你自己的私有 CNB 仓库根目录作为 `.cnb.yml`。
+# 切勿将个人加密存档或密钥存放在公开仓库中。
+$:
+  vscode:
+    - runner:
+        cpus: 4
+      docker:
+        # 官方公开基础镜像（也可替换为你自己构建的镜像）
+        image: docker.cnb.cool/yuwen-gueen/clouddive:latest
+      imports: &clouddive_imports
+        # 指向你自己的私有 CNB 密钥文件（内含 allow_slugs 白名单及可选实时语音模型 API Key）
+        # 可选在密钥文件中添加 DASHSCOPE_API_KEY / ZHIPU_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL
+        - https://cnb.cool/<你的组织>/secrets/-/blob/main/clouddive.yml
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: 1h
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "18866"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        # 容器自主闲置自动存档关机时间（毫秒，默认 30 分钟；设为 0 关闭自动关机）
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "1800000"
+        # 可选：桌面分辨率（默认 1920x1080；支持 auto 按核数自适应、预设或 640..3840 x 480..2160 偶数 WxH，重启生效）
+        # CLOUDDIVE_RESOLUTION: "1920x1200"
+        # 可选：桌面环境与静默标注参数
+        # CLOUDDIVE_AUTO_OVERLAY: "1"      # 设为 0/off 关闭自动操作弹字与 AI 光标（保留显式 /overlay 与 handoff 警告条）
+        # CLOUDDIVE_HIDE_DOCK: "0"         # 设为 1 自动隐藏底部 tint2 任务栏（不破坏其他 tint2rc 配置）
+        # CLOUDDIVE_TZ: "Asia/Shanghai"    # IANA 时区，透传到桌面会话与 Chrome
+        # CLOUDDIVE_LANG: "zh_CN.UTF-8"    # 兼容 zh-CN / en-US / zh_CN.UTF-8 / en_US.UTF-8
+        # CLOUDDIVE_PROXY: "http://host:port" # 支持 http/https/socks5/socks5h，日志与状态强制脱敏
+        # CLOUDDIVE_START_URL: "https://example.com" # 可选：Chrome 启动后自动打开的初始网址（仅 http/https）
+        # CLOUDDIVE_EPHEMERAL: "0"         # 设为 1 启用临时无存档嵌入模式（仍要求 CLOUDDIVE_API_TOKEN）
+        # 可选：指定默认实时语音厂商（qwen / glm / gemini / openai / custom），不填或 auto 则按已配 Key 自动选择
+        # CLOUDDIVE_LIVE_PROVIDER: "qwen"
+      stages:
+        - name: boot-clouddive
+          script: bash /opt/clouddive/runtime/boot.sh
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh
+
+main:
+  web_trigger_clouddive_preview: &clouddive_preview_pipeline
+    - name: clouddive-preview
+      runner:
+        cpus: $CLOUDDIVE_RUNNER_CPUS
+      docker:
+        image: $CLOUDDIVE_IMAGE
+      imports: *clouddive_imports
+      services:
+        - name: vscode
+          options:
+            onlyPreview: true
+            launch: bash -lc '/usr/local/bin/clouddive-boot'
+            keepAliveTimeout: ${CLOUDDIVE_KEEP_ALIVE}
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "8686"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh
+  api_trigger_clouddive_preview: *clouddive_preview_pipeline
+
+  web_trigger_clouddive_full: &clouddive_full_pipeline
+    - name: clouddive-full
+      runner:
+        cpus: $CLOUDDIVE_RUNNER_CPUS
+      docker:
+        image: $CLOUDDIVE_IMAGE
+      imports: *clouddive_imports
+      services:
+        - name: vscode
+          options:
+            keepAliveTimeout: ${CLOUDDIVE_KEEP_ALIVE}
+            backup: false
+      env:
+        CLOUDDIVE_PORT: "18866"
+        CLOUDDIVE_STATE_TAG: "state-store"
+        CLOUDDIVE_KEEP_SNAPSHOTS: "3"
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "auto"
+      stages:
+        - name: boot-clouddive
+          script: bash /opt/clouddive/runtime/boot.sh
+        - name: 开放云桌面入口
+          type: vscode:go
+      endStages:
+        - name: fallback-save-state
+          script: bash /opt/clouddive/runtime/endstage-save.sh
+  api_trigger_clouddive_full: *clouddive_full_pipeline

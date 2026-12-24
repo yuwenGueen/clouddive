@@ -1,6 +1,6 @@
 {
   "name": "CloudDive 云桌面",
-  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面，支持 20fps 高清画面、AI 浏览器与桌面操控及一键登录交接。",
+  "description": "在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面、AI 操控与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "mainView": {
     "title": "CloudDive"
@@ -9,7 +9,7 @@
     "secrets": {
       "cnb_token": {
         "label": "CNB 访问令牌 (CNB_TOKEN)",
-        "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw。"
+        "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；如需一键自动建私有仓再勾选 group-resource:rw。"
       },
       "github_token": {
         "label": "GitHub 凭证（优先复用本机 gh CLI）",
@@ -18,6 +18,26 @@
       "clouddive_api_token": {
         "label": "CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)",
         "hint": "与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（至少 16 位），用于鉴权访问云桌面网关。"
+      }
+    }
+  },
+  "node": {
+    "secretBindings": {
+      "cnb_git_token": {
+        "label": "CNB Git 同步令牌（建仓与改配）",
+        "hint": "在设置页保存 CNB 访问令牌时自动同步写入，仅用于私有仓初始化、密钥同步与调整 .cnb.yml 核数。"
+      },
+      "gateway_sync_token": {
+        "label": "网关口令同步副本 (CLOUDDIVE_API_TOKEN)",
+        "hint": "在设置页保存或生成网关口令时自动同步写入，仅用于一键初始化向私有仓同步 CLOUDDIVE_API_TOKEN。"
+      },
+      "archive_key": {
+        "label": "加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)",
+        "hint": "用于加密云桌面持久化快照，一键初始化时自动生成并同步至私有仓密钥（不会覆盖已有不同密钥）。"
+      },
+      "github_sync_pat": {
+        "label": "GitHub 备用 PAT 同步副本（可选）",
+        "hint": "仅在未使用本机 gh 登录且保存了备用 PAT 时，用于向 GitHub Codespaces 写入密钥。"
       }
     }
   }

@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CloudDive Remote Browser</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --cd-bg: var(--color-background-primary, Canvas);
+      --cd-card: var(--color-background-secondary, rgba(128, 128, 128, 0.08));
+      --cd-text: var(--color-text-primary, CanvasText);
+      --cd-muted: var(--color-text-secondary, rgba(128, 128, 128, 0.88));
+      --cd-border: var(--color-border-primary, rgba(128, 128, 128, 0.26));
+      --cd-brand: #1949E7;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--cd-bg);
+      color: var(--cd-text);
+      font: 12.5px/1.45 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
+    }
+    .pop {
+      width: 100%;
+      min-width: 300px;
+      max-width: 420px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #94a3b8;
+      flex: 0 0 auto;
+    }
+    .dot.on { background: #16a34a; }
+    .dot.warn { background: #d97706; }
+    .title {
+      font-weight: 650;
+      font-size: 13px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pill {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(128, 128, 128, 0.16);
+      white-space: nowrap;
+    }
+    .pill.cnb { background: rgba(25, 73, 231, 0.16); color: #2563eb; }
+    .pill.github { background: rgba(147, 51, 234, 0.16); color: #9333ea; }
+    .pill.ok { background: rgba(22, 163, 74, 0.16); color: #16a34a; }
+    .pill.warn { background: rgba(217, 119, 6, 0.18); color: #d97706; }
+    .url-form {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .input, .select {
+      width: 100%;
+      min-width: 0;
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-card);
+      color: var(--cd-text);
+      font: inherit;
+    }
+    .input:focus, .select:focus {
+      outline: 2px solid rgba(25, 73, 231, 0.35);
+      border-color: var(--cd-brand);
+    }
+    .url-form .input { flex: 1 1 auto; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--cd-border);
+      background: transparent;
+      color: var(--cd-text);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.primary { background: var(--cd-brand); border-color: var(--cd-brand); color: #fff; font-weight: 600; }
+    .btn.warn { background: #d97706; border-color: #d97706; color: #fff; font-weight: 600; }
+    .btn.danger { color: #dc2626; border-color: rgba(220, 38, 38, 0.38); }
+    .btn.mini { height: 24px; padding: 0 8px; font-size: 11px; border-radius: 6px; }
+    .btn.icon { width: 26px; height: 26px; padding: 0; }
+    .section {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 9px;
+      border-radius: 10px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-card);
+    }
+    .meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--cd-muted);
+    }
+    .profile-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .profile-row .select { flex: 1 1 auto; height: 28px; font-size: 12px; }
+    .chips {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .chip {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 999px;
+      border: 1px solid var(--cd-border);
+      background: transparent;
+      color: var(--cd-text);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .chip.active { background: var(--cd-brand); border-color: var(--cd-brand); color: #fff; }
+    .chip:disabled { opacity: 0.55; cursor: default; }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .status {
+      font-size: 11.5px;
+      color: var(--cd-muted);
+      overflow-wrap: anywhere;
+      min-height: 16px;
+    }
+    .status.err { color: #dc2626; }
+    .status.ok { color: #16a34a; }
+    .empty-box {
+      padding: 10px;
+      border-radius: 9px;
+      border: 1px dashed var(--cd-border);
+      font-size: 12px;
+      color: var(--cd-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="pop" id="root">
+    <div class="head">
+      <div class="title-wrap">
+        <span class="dot" id="dot"></span>
+        <span class="title" id="title">CloudDive 远程浏览器</span>
+        <span class="pill" id="backendPill" hidden>CNB</span>
+      </div>
+      <div class="row">
+        <span class="pill" id="statePill">连接中…</span>
+        <button type="button" class="btn icon" id="refreshBtn" title="刷新" aria-label="刷新" disabled>↻</button>
+      </div>
+    </div>
+
+    <div id="loadingBox" class="status">正在连接 CloudDive 状态…</div>
+
+    <div id="errorBox" class="empty-box" hidden>
+      <div id="errorText"></div>
+      <div class="row">
+        <button type="button" class="btn primary mini" id="retryBtn">重试</button>
+      </div>
+    </div>
+
+    <div id="emptyBox" class="empty-box" hidden>
+      <div id="emptyText">尚未配置私有运行仓档案。请打开左侧「CloudDive」工作台或「插件 → CloudDive 云桌面」设置页，点击「一键初始化私有仓」。</div>
+    </div>
+
+    <div id="contentBox" hidden style="display:flex;flex-direction:column;gap:8px">
+      <form class="url-form" id="urlForm" autocomplete="off">
+        <input class="input" id="urlInput" type="text" autocomplete="off" spellcheck="false" placeholder="输入网址回车直达（如 github.com）">
+        <button type="submit" class="btn primary" id="goBtn">前往</button>
+      </form>
+
+      <div class="section">
+        <div class="profile-row">
+          <select class="select" id="profileSelect" aria-label="选择云桌面档案"></select>
+          <button type="button" class="btn mini" id="setDefaultBtn" hidden>设为默认</button>
+          <button type="button" class="btn mini" id="bindSessionBtn" hidden>绑此会话</button>
+        </div>
+        <div class="meta" id="metaRow"></div>
+        <div class="chips" id="resChips" hidden></div>
+      </div>
+
+      <div class="actions" id="actionRow">
+        <button type="button" class="btn primary" id="openBtn" hidden>打开右侧栏</button>
+        <button type="button" class="btn primary" id="wakeBtn" hidden>唤醒并打开</button>
+        <button type="button" class="btn warn" id="restartBtn" hidden>按新规格重启</button>
+        <button type="button" class="btn" id="saveBtn" hidden>存档</button>
+        <button type="button" class="btn danger" id="downBtn" hidden>关机</button>
+      </div>
+    </div>
+
+    <div class="status" id="statusLine" role="status"></div>
+  </main>
+
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+
+    const STRINGS = {
+      zh: {
+        title: 'CloudDive 远程浏览器',
+        connecting: '连接中…',
+        loading: '正在加载云桌面状态…',
+        online: '在线',
+        idle: '已休眠',
+        unconfigured: '未配置',
+        go: '前往',
+        urlPlaceholder: '输入网址回车直达（如 github.com）',
+        setDefault: '设为默认',
+        bindSession: '绑此会话',
+        openSidebar: '打开右侧栏',
+        wakeAndOpen: '唤醒并打开',
+        restartSpec: '按新规格重启',
+        save: '存档',
+        down: '关机',
+        retry: '重试',
+        emptyHint: '尚未配置私有运行仓档案。请打开左侧「CloudDive」工作台或「插件 → CloudDive 云桌面」设置页，点击「一键初始化私有仓」。',
+        wakingBrowse: '正在唤醒云桌面并打开目标网址…',
+        opening: '正在打开右侧栏远程浏览器…',
+        saving: '正在执行加密存档…',
+        downing: '正在存档并销毁实例…',
+        restarting: '正在存档并按新规格重启…',
+        resizing: '正在无重启热切分辨率…',
+        doneOpened: '已在 Cindy 右侧栏展开远程浏览器。',
+        doneSaved: '加密存档完成。',
+        doneDown: '已存档并安全关机。',
+        doneDefault: '已设为默认档案。',
+        doneBound: '已将该档案绑定到当前任务会话。',
+        connectFailed: '无法连接 Cindy 宿主，请点击重试。',
+        loadFailed: '读取状态失败，请重试。',
+      },
+      en: {
+        title: 'CloudDive Remote Browser',
+        connecting: 'Connecting…',
+        loading: 'Loading desktop state…',
+        online: 'Online',
+        idle: 'Sleeping',
+        unconfigured: 'Not set up',
+        go: 'Go',
+        urlPlaceholder: 'Enter URL and press Enter (e.g. github.com)',
+        setDefault: 'Set Default',
+        bindSession: 'Bind Task',
+        openSidebar: 'Open Sidebar',
+        wakeAndOpen: 'Wake & Open',
+        restartSpec: 'Restart with Spec',
+        save: 'Save',
+        down: 'Shut Down',
+        retry: 'Retry',
+        emptyHint: 'No private runner profile yet. Open the CloudDive Workspace or Plugin Settings to run One-Click Init.',
+        wakingBrowse: 'Waking cloud desktop and opening URL…',
+        opening: 'Opening remote browser in sidebar…',
+        saving: 'Saving encrypted archive…',
+        downing: 'Saving and shutting down…',
+        restarting: 'Saving and restarting with new spec…',
+        resizing: 'Live-switching resolution…',
+        doneOpened: 'Opened remote browser in Cindy sidebar.',
+        doneSaved: 'Encrypted snapshot saved.',
+        doneDown: 'Saved and destroyed cleanly.',
+        doneDefault: 'Updated default profile.',
+        doneBound: 'Bound profile to current session.',
+        connectFailed: 'Could not connect to Cindy host. Click Retry.',
+        loadFailed: 'Failed to load desktop state. Click Retry.',
+      },
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const dotEl = $('dot');
+    const titleEl = $('title');
+    const backendPill = $('backendPill');
+    const statePill = $('statePill');
+    const refreshBtn = $('refreshBtn');
+    const loadingBox = $('loadingBox');
+    const errorBox = $('errorBox');
+    const errorText = $('errorText');
+    const retryBtn = $('retryBtn');
+    const emptyBox = $('emptyBox');
+    const emptyText = $('emptyText');
+    const contentBox = $('contentBox');
+    const urlForm = $('urlForm');
+    const urlInput = $('urlInput');
+    const goBtn = $('goBtn');
+    const profileSelect = $('profileSelect');
+    const setDefaultBtn = $('setDefaultBtn');
+    const bindSessionBtn = $('bindSessionBtn');
+    const metaRow = $('metaRow');
+    const resChips = $('resChips');
+    const openBtn = $('openBtn');
+    const wakeBtn = $('wakeBtn');
+    const restartBtn = $('restartBtn');
+    const saveBtn = $('saveBtn');
+    const downBtn = $('downBtn');
+    const statusLine = $('statusLine');
+
+    let app = null;
+    let connected = false;
+    let disposed = false;
+    let busy = false;
+    let loadSeq = 0;
+    let selectedProfileId = '';
+    let lastState = null;
+    let locale = 'zh-CN';
+
+    function tr() {
+      return /^zh\b/i.test(locale) ? STRINGS.zh : STRINGS.en;
+    }
+
+    function applyLocaleCopy() {
+      const s = tr();
+      document.documentElement.lang = /^zh\b/i.test(locale) ? 'zh-CN' : 'en';
+      titleEl.textContent = s.title;
+      urlInput.placeholder = s.urlPlaceholder;
+      goBtn.textContent = s.go;
+      setDefaultBtn.textContent = s.setDefault;
+      bindSessionBtn.textContent = s.bindSession;
+      openBtn.textContent = s.openSidebar;
+      wakeBtn.textContent = s.wakeAndOpen;
+      restartBtn.textContent = s.restartSpec;
+      saveBtn.textContent = s.save;
+      downBtn.textContent = s.down;
+      retryBtn.textContent = s.retry;
+      emptyText.textContent = s.emptyHint;
+    }
+
+    function setStatus(msg, kind = '') {
+      statusLine.textContent = msg || '';
+      statusLine.className = `status${kind ? ` ${kind}` : ''}`;
+    }
+
+    function applyHostContext() {
+      const ctx = app?.getHostContext?.() ?? {};
+      if (ctx.theme) {
+        document.documentElement.style.colorScheme = ctx.theme;
+      }
+      for (const [k, v] of Object.entries(ctx.styles?.variables ?? {})) {
+        document.documentElement.style.setProperty(k, v);
+      }
+      if (ctx.locale) {
+        locale = ctx.locale;
+        applyLocaleCopy();
+      }
+    }
+
+    function getSessionInfo() {
+      const c = app?.getHostContext?.()?.cindy ?? {};
+      return {
+        sessionId: c.source?.sessionId || '',
+        workingDir: c.context?.workingDir || c.context?.task?.workingDir || '',
+        visible: c.window?.visible ?? true,
+      };
+    }
+
+    function parseToolPayload(res) {
+      if (res?.structuredContent && typeof res.structuredContent === 'object') {
+        return res.structuredContent;
+      }
+      const txt = res?.content?.find((b) => b.type === 'text')?.text;
+      if (txt) {
+        try { return JSON.parse(txt); } catch {}
+      }
+      return { ok: !res?.isError, raw: txt || '' };
+    }
+
+    function setBusy(nextBusy) {
+      busy = Boolean(nextBusy);
+      for (const el of [refreshBtn, goBtn, urlInput, profileSelect, setDefaultBtn, bindSessionBtn, openBtn, wakeBtn, restartBtn, saveBtn, downBtn]) {
+        if (el) el.disabled = busy || !connected;
+      }
+      for (const chip of resChips.querySelectorAll('button')) {
+        chip.disabled = busy || chip.classList.contains('active');
+      }
+    }
+
+    function renderState(data) {
+      lastState = data;
+      const s = tr();
+      loadingBox.hidden = true;
+      errorBox.hidden = true;
+
+      if (!data?.configured || !Array.isArray(data.profiles) || data.profiles.length === 0) {
+        emptyBox.hidden = false;
+        contentBox.hidden = true;
+        dotEl.className = 'dot';
+        backendPill.hidden = true;
+        statePill.className = 'pill';
+        statePill.textContent = s.unconfigured;
+        setBusy(false);
+        return;
+      }
+
+      emptyBox.hidden = true;
+      contentBox.hidden = false;
+
+      const ap = data.activeProfile || data.profiles[0];
+      selectedProfileId = ap.id;
+      const isRunning = Boolean(data.running);
+
+      dotEl.className = `dot ${isRunning ? (ap.restoreFailed ? 'warn' : 'on') : ''}`;
+      backendPill.hidden = false;
+      backendPill.textContent = ap.backend === 'github' ? 'GitHub' : 'CNB';
+      backendPill.className = `pill ${ap.backend === 'github' ? 'github' : 'cnb'}`;
+      statePill.textContent = isRunning ? s.online : s.idle;
+      statePill.className = `pill ${isRunning ? 'ok' : ''}`;
+
+      profileSelect.textContent = '';
+      for (const p of data.profiles) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        const bPrefix = p.backend === 'github' ? '[GH]' : '[CNB]';
+        opt.textContent = `${bPrefix} ${p.label || p.id}${p.isDefault ? ' ★' : ''}`;
+        if (p.id === ap.id) opt.selected = true;
+        profileSelect.appendChild(opt);
+      }
+
+      const info = getSessionInfo();
+      setDefaultBtn.hidden = ap.id === data.defaultProfileId;
+      bindSessionBtn.hidden = !info.sessionId || data.profiles.length < 2;
+
+      metaRow.textContent = '';
+      const addMeta = (txt) => {
+        const sp = document.createElement('span');
+        sp.textContent = txt;
+        metaRow.appendChild(sp);
+      };
+      addMeta(ap.repo);
+      if (ap.resolution) addMeta(`· ${ap.resolution}`);
+      if (ap.cpus) addMeta(`· ${ap.cpus}c`);
+      if (ap.idleText) addMeta(`· ${ap.idleText}`);
+
+      resChips.textContent = '';
+      if (isRunning && ap.resolutionSwitchable && Array.isArray(data.presets)) {
+        resChips.hidden = false;
+        for (const r of data.presets) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `chip${ap.resolution === r ? ' active' : ''}`;
+          btn.textContent = r;
+          btn.disabled = ap.resolution === r || busy;
+          btn.addEventListener('click', () => {
+            void runAction({ action: 'set_resolution', profile: ap.id, resolution: r }, s.resizing, `${r}`);
+          });
+          resChips.appendChild(btn);
+        }
+      } else {
+        resChips.hidden = true;
+      }
+
+      openBtn.hidden = !isRunning;
+      wakeBtn.hidden = isRunning;
+      saveBtn.hidden = !isRunning;
+      downBtn.hidden = !isRunning;
+      restartBtn.hidden = !(isRunning && ap.restartRequired);
+
+      if (data.statusError) {
+        setStatus(data.statusError, 'err');
+      }
+      setBusy(false);
+    }
+
+    async function loadState(profileOverride = '') {
+      if (!connected || !app || disposed) return;
+      const seq = ++loadSeq;
+      const s = tr();
+      const info = getSessionInfo();
+      if (!info.visible) return;
+      if (!lastState) {
+        loadingBox.hidden = false;
+        loadingBox.textContent = s.loading;
+      }
+      errorBox.hidden = true;
+      setBusy(true);
+      try {
+        const args = {};
+        if (profileOverride) args.profile = profileOverride;
+        else if (selectedProfileId) args.profile = selectedProfileId;
+        if (info.sessionId) args.sessionId = info.sessionId;
+        if (info.workingDir) args.workingDir = info.workingDir;
+        const res = await app.callServerTool(
+          { name: 'clouddive_ui_state', arguments: args },
+          { timeout: 15_000, maxTotalTimeout: 15_000 },
+        );
+        if (seq !== loadSeq || disposed) return;
+        const payload = parseToolPayload(res);
+        if (res.isError || payload.ok === false) {
+          throw new Error(payload.error || s.loadFailed);
+        }
+        renderState(payload);
+      } catch (err) {
+        if (seq !== loadSeq || disposed) return;
+        loadingBox.hidden = true;
+        errorBox.hidden = false;
+        errorText.textContent = err instanceof Error ? err.message : s.loadFailed;
+        setBusy(false);
+      }
+    }
+
+    async function runAction(args, pendingText, successText, timeoutMs = 240_000) {
+      if (!connected || !app || busy || disposed) return;
+      const info = getSessionInfo();
+      setBusy(true);
+      setStatus(pendingText, '');
+      try {
+        const payloadArgs = { ...args };
+        if (info.sessionId && !payloadArgs.sessionId) payloadArgs.sessionId = info.sessionId;
+        const res = await app.callServerTool(
+          { name: 'clouddive_ui_action', arguments: payloadArgs },
+          { timeout: timeoutMs, maxTotalTimeout: timeoutMs },
+        );
+        if (disposed) return;
+        const data = parseToolPayload(res);
+        if (res.isError || data.ok === false) {
+          throw new Error(data.error || 'Action failed');
+        }
+        setStatus(successText || 'OK', 'ok');
+        await loadState(payloadArgs.profile || selectedProfileId);
+      } catch (err) {
+        if (disposed) return;
+        setStatus(err instanceof Error ? err.message : String(err), 'err');
+        setBusy(false);
+      }
+    }
+
+    async function connectHost() {
+      const s = tr();
+      errorBox.hidden = true;
+      loadingBox.hidden = false;
+      loadingBox.textContent = s.connecting;
+      if (app) {
+        try { await app.close(); } catch {}
+        app = null;
+      }
+      connected = false;
+      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '1.1.0' }, {}, { autoResize: true });
+      nextApp.onhostcontextchanged = () => {
+        applyHostContext();
+      };
+      nextApp.onteardown = async () => {
+        disposed = true;
+        return {};
+      };
+      app = nextApp;
+      try {
+        await nextApp.connect(undefined, { timeout: 10_000, maxTotalTimeout: 10_000 });
+        if (disposed) return;
+        connected = true;
+        applyHostContext();
+        applyLocaleCopy();
+        await loadState('');
+      } catch {
+        if (disposed) return;
+        loadingBox.hidden = true;
+        errorBox.hidden = false;
+        errorText.textContent = tr().connectFailed;
+        statePill.textContent = 'Offline';
+      }
+    }
+
+    urlForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const raw = String(urlInput.value || '').trim();
+      if (!raw) return;
+      const s = tr();
+      void runAction({ action: 'browse', profile: selectedProfileId, url: raw }, s.wakingBrowse, s.doneOpened);
+    });
+    profileSelect.addEventListener('change', () => {
+      selectedProfileId = profileSelect.value;
+      void loadState(selectedProfileId);
+    });
+    refreshBtn.addEventListener('click', () => {
+      setStatus('');
+      void loadState(selectedProfileId);
+    });
+    retryBtn.addEventListener('click', () => {
+      if (!connected) void connectHost();
+      else void loadState(selectedProfileId);
+    });
+    setDefaultBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'set_default', profile: selectedProfileId }, '…', s.doneDefault, 15_000);
+    });
+    bindSessionBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'bind_session', profile: selectedProfileId }, '…', s.doneBound, 15_000);
+    });
+    openBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'open_viewer', profile: selectedProfileId }, s.opening, s.doneOpened, 40_000);
+    });
+    wakeBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'up', profile: selectedProfileId }, s.wakingBrowse, s.doneOpened, 240_000);
+    });
+    restartBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'restart_with_spec', profile: selectedProfileId }, s.restarting, s.doneOpened, 240_000);
+    });
+    saveBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'save', profile: selectedProfileId }, s.saving, s.doneSaved, 180_000);
+    });
+    downBtn.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'down', profile: selectedProfileId }, s.downing, s.doneDown, 180_000);
+    });
+
+    applyLocaleCopy();
+    void connectHost();
+  </script>
+</body>
+</html>

@@ -8,13 +8,124 @@
 </head>
 <body>
   <main class="cd-settings" id="app">
+    <!-- Dual-Backend Readiness Overview -->
     <section class="cd-card">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_credentials">云端凭证与网关口令</h2>
-          <p class="cd-desc" data-i18n="sec_credentials_desc">凭证由 Cindy 加密保险库保管，仅在请求对应官方域名时自动注入，插件代码无法读回明文。</p>
+          <h2 class="cd-title" data-i18n="sec_backends">CNB / GitHub 双后端总览</h2>
+          <p class="cd-desc" data-i18n="sec_backends_desc">双后端可同时配置并随时一键无感切换，私有运行仓与加密快照彼此隔离。</p>
         </div>
         <button type="button" class="cd-btn cd-btn-ghost" id="btn-doctor" data-i18n="btn_doctor">运行体检</button>
+      </div>
+      <div class="cd-backend-grid">
+        <div class="cd-backend-box" id="backend-card-cnb">
+          <div class="cd-backend-head">
+            <span class="cd-secret-name">CNB（国内直连）</span>
+            <span class="cd-pill" id="pill-backend-cnb">…</span>
+          </div>
+          <div class="cd-hint" id="desc-backend-cnb">检查状态中…</div>
+          <div class="cd-backend-acts">
+            <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-use-cnb" data-i18n="btn_switch_cnb">切换默认到 CNB</button>
+          </div>
+        </div>
+        <div class="cd-backend-box" id="backend-card-github">
+          <div class="cd-backend-head">
+            <span class="cd-secret-name">GitHub Codespaces</span>
+            <span class="cd-pill" id="pill-backend-github">…</span>
+          </div>
+          <div class="cd-hint" id="desc-backend-github">检查状态中…</div>
+          <div class="cd-backend-acts">
+            <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-use-github" data-i18n="btn_switch_github">切换默认到 GitHub</button>
+          </div>
+        </div>
+      </div>
+      <div class="cd-banner" id="doctor-output" hidden></div>
+    </section>
+
+    <!-- Zero-CLI One-Click Private Repo Init Wizard -->
+    <section class="cd-card cd-card-accent">
+      <div class="cd-section-head">
+        <div>
+          <h2 class="cd-title" data-i18n="sec_init">零 CLI 一键初始化私有运行仓</h2>
+          <p class="cd-desc" data-i18n="sec_init_desc">无需终端跑 clouddive init：自动校验或创建私有仓、写入启动模板与触发器，并把网关口令与存档密钥同步到远端私有密钥。</p>
+        </div>
+      </div>
+
+      <form class="cd-form-grid" id="init-form">
+        <label class="cd-field">
+          <span data-i18n="f_backend">云端后端</span>
+          <select class="cd-select" id="init-backend">
+            <option value="cnb">CNB（国内直连）</option>
+            <option value="github">GitHub Codespaces（海外）</option>
+          </select>
+        </label>
+
+        <label class="cd-field">
+          <span data-i18n="f_owner">组织 / 用户名 (Owner)</span>
+          <div class="cd-inline-row">
+            <input type="text" class="cd-input" id="init-owner" required placeholder="your-org">
+            <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-discover-owner" data-i18n="btn_discover">自动识别</button>
+          </div>
+        </label>
+
+        <label class="cd-field">
+          <span data-i18n="f_repo_name">私有仓名称</span>
+          <input type="text" class="cd-input" id="init-repo-name" required value="clouddive-desktop" placeholder="clouddive-desktop">
+        </label>
+
+        <label class="cd-field">
+          <span data-i18n="f_profile_id">档案标识 (ID)</span>
+          <input type="text" class="cd-input" id="init-profile-id" required value="cindy-desktop" placeholder="cindy-desktop">
+        </label>
+
+        <label class="cd-field">
+          <span data-i18n="f_cpus">CPU 核数</span>
+          <select class="cd-select" id="init-cpus">
+            <option value="2">2 核</option>
+            <option value="4" selected>4 核（默认）</option>
+            <option value="8">8 核</option>
+            <option value="16">16 核</option>
+          </select>
+        </label>
+
+        <label class="cd-field">
+          <span data-i18n="f_init_res">默认分辨率</span>
+          <select class="cd-select" id="init-resolution">
+            <option value="1920x1080" selected>1920×1080（推荐）</option>
+            <option value="1280x800">1280×800</option>
+            <option value="1440x900">1440×900</option>
+            <option value="1600x900">1600×900</option>
+            <option value="1920x1200">1920×1200</option>
+            <option value="2560x1440">2560×1440</option>
+            <option value="auto">auto（按核数自适应）</option>
+          </select>
+        </label>
+
+        <label class="cd-field" id="init-secrets-repo-wrap">
+          <span data-i18n="f_secrets_repo">CNB 私有密钥仓（默认 &lt;owner&gt;/secrets）</span>
+          <input type="text" class="cd-input" id="init-secrets-repo" placeholder="留空自动使用 <owner>/secrets">
+        </label>
+
+        <label class="cd-field" id="init-secrets-file-wrap">
+          <span data-i18n="f_secrets_file">CNB 密钥文件名</span>
+          <input type="text" class="cd-input" id="init-secrets-file" value="clouddive.yml" placeholder="clouddive.yml">
+        </label>
+
+        <div class="cd-form-actions cd-field-wide">
+          <button type="submit" class="cd-btn cd-btn-primary" id="btn-init-submit" data-i18n="btn_init_repo">一键创建并初始化私有仓</button>
+        </div>
+      </form>
+
+      <div class="cd-banner" id="init-output" hidden></div>
+    </section>
+
+    <!-- Credentials Vault -->
+    <section class="cd-card">
+      <div class="cd-section-head">
+        <div>
+          <h2 class="cd-title" data-i18n="sec_credentials">云端凭证与加密密钥保险库</h2>
+          <p class="cd-desc" data-i18n="sec_credentials_desc">凭证由 Cindy 加密保险库保管，绝不写入 /kv 或日志；保存令牌时自动同步受限方法级建仓/改配绑定。</p>
+        </div>
       </div>
 
       <div class="cd-secret-list">
@@ -24,7 +135,7 @@
             <span class="cd-secret-name" data-i18n="secret_cnb_label">CNB 访问令牌 (CNB_TOKEN)</span>
             <span class="cd-pill" id="pill-cnb_token">…</span>
           </div>
-          <p class="cd-hint" data-i18n="secret_cnb_hint">用于操控 CNB 私有运行仓与云原生开发实例。勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw。</p>
+          <p class="cd-hint" id="hint-cnb-git" data-i18n="secret_cnb_hint">勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；一键建仓请加选 group-resource:rw。</p>
           <div class="cd-secret-row">
             <input type="password" class="cd-input" id="input-cnb_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_secret_token" placeholder="粘贴令牌后点击保存">
             <button type="button" class="cd-btn cd-btn-primary" data-save-secret="cnb_token" data-i18n="btn_save">保存</button>
@@ -64,7 +175,7 @@
             <span class="cd-secret-name" data-i18n="secret_api_label">CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)</span>
             <span class="cd-pill" id="pill-clouddive_api_token">…</span>
           </div>
-          <p class="cd-hint" data-i18n="secret_api_hint">必须与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（建议 ≥ 24 位），用于鉴权访问 18866 云桌面网关。</p>
+          <p class="cd-hint" data-i18n="secret_api_hint">与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（建议 ≥ 24 位），一键初始化时若未填将自动生成并同步。</p>
           <div class="cd-secret-row">
             <input type="password" class="cd-input" id="input-clouddive_api_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_api_token" placeholder="粘贴网关口令，或点击右侧生成">
             <button type="button" class="cd-btn cd-btn-primary" data-save-secret="clouddive_api_token" data-i18n="btn_save">保存</button>
@@ -73,7 +184,7 @@
           </div>
           <div class="cd-ephemeral-box" id="gen-token-box" hidden>
             <div class="cd-ephemeral-head">
-              <span data-i18n="gen_token_notice">已生成并存入 Cindy 保险库（仅本次显示，请同步填进私有运行仓的 CLOUDDIVE_API_TOKEN）：</span>
+              <span id="gen-token-notice" data-i18n="gen_token_notice">已生成并存入 Cindy 保险库（仅本次显示，建议备份保存）：</span>
             </div>
             <div class="cd-ephemeral-row">
               <code class="cd-code-token" id="gen-token-val"></code>
@@ -82,25 +193,45 @@
             </div>
           </div>
         </div>
-      </div>
 
-      <div class="cd-banner" id="doctor-output" hidden></div>
+        <!-- Archive Encryption Key -->
+        <div class="cd-secret-item" data-secret-key="archive_key">
+          <div class="cd-secret-top">
+            <span class="cd-secret-name" data-i18n="secret_archive_label">加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)</span>
+            <span class="cd-pill" id="pill-archive_key">…</span>
+          </div>
+          <p class="cd-hint" data-i18n="secret_archive_hint">用于加密云端持久化快照。一键初始化时若未设置将自动生成并同步；如已有旧存档，请粘贴原密钥避免无法解密。</p>
+          <div class="cd-secret-row">
+            <input type="password" class="cd-input" id="input-archive_key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_archive_key" placeholder="粘贴存档密钥，或点击生成">
+            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="archive_key" data-i18n="btn_save">保存</button>
+            <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-archive" data-i18n="btn_gen_archive">生成存档密钥</button>
+            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="archive_key" data-i18n="btn_clear">清除</button>
+          </div>
+        </div>
+      </div>
     </section>
 
+    <!-- Profiles & Dynamic Spec Tuning -->
     <section class="cd-card">
       <div class="cd-section-head">
         <div>
           <h2 class="cd-title" data-i18n="sec_profiles">私有运行仓档案 (Profiles)</h2>
-          <p class="cd-desc" data-i18n="sec_profiles_desc">每个档案绑定一个私有运行仓与独立加密存档，可随时切换默认档案或按本机项目目录自动匹配。</p>
+          <p class="cd-desc" data-i18n="sec_profiles_desc">每个档案绑定一个私有运行仓与独立加密存档，可直接调整核数/分辨率并实时同步到云端配置。</p>
         </div>
         <button type="button" class="cd-btn cd-btn-secondary" id="btn-import-cli" data-i18n="btn_import_cli">从本机 ~/.config/clouddive 导入</button>
       </div>
 
       <div class="cd-banner" id="import-status" hidden></div>
+      <div class="cd-banner cd-banner-warn" id="restart-banner" hidden>
+        <div id="restart-banner-text"></div>
+        <div class="cd-banner-actions">
+          <button type="button" class="cd-btn cd-btn-warn" id="btn-restart-spec" data-i18n="btn_restart_spec">存档并按新规格重启</button>
+        </div>
+      </div>
       <div class="cd-profile-list" id="profile-list"></div>
 
       <details class="cd-details" id="add-profile-details">
-        <summary class="cd-summary" data-i18n="add_profile_summary">+ 添加或更新云桌面档案</summary>
+        <summary class="cd-summary" data-i18n="add_profile_summary">+ 手动添加或编辑已有云桌面档案</summary>
         <form class="cd-form-grid" id="profile-form">
           <label class="cd-field">
             <span data-i18n="f_profile_id">档案标识 (ID)</span>
@@ -122,6 +253,16 @@
             <input type="text" class="cd-input" id="pf-branch" value="main" placeholder="main">
           </label>
           <label class="cd-field">
+            <span data-i18n="f_cpus_opt">覆盖 CPU 核数（可选）</span>
+            <select class="cd-select" id="pf-cpus">
+              <option value="" data-i18n="opt_follow_global">跟随全局默认</option>
+              <option value="2">2 核</option>
+              <option value="4">4 核</option>
+              <option value="8">8 核</option>
+              <option value="16">16 核</option>
+            </select>
+          </label>
+          <label class="cd-field">
             <span data-i18n="f_resolution">覆盖分辨率（可选）</span>
             <select class="cd-select" id="pf-resolution">
               <option value="" data-i18n="opt_follow_global">跟随全局默认</option>
@@ -134,22 +275,38 @@
               <option value="auto">auto</option>
             </select>
           </label>
+          <label class="cd-field">
+            <span data-i18n="f_machine">GitHub 机型覆盖（可选）</span>
+            <input type="text" class="cd-input" id="pf-machine" placeholder="留空按核数自动映射">
+          </label>
+          <label class="cd-field">
+            <span data-i18n="f_task_kind">任务类型匹配（可选）</span>
+            <select class="cd-select" id="pf-task-kind">
+              <option value="" data-i18n="opt_none">不限定</option>
+              <option value="companion">companion（伙伴）</option>
+              <option value="chat">chat（普通对话）</option>
+              <option value="orca_worker">orca_worker（协同 Worker）</option>
+              <option value="scheduler">scheduler（定时任务）</option>
+              <option value="im">im（消息渠道）</option>
+            </select>
+          </label>
           <label class="cd-field cd-field-wide">
             <span data-i18n="f_workdir">绑定本机项目目录（可选，用于按项目自动匹配）</span>
             <input type="text" class="cd-input" id="pf-workdir" placeholder="/path/to/your/project">
           </label>
           <div class="cd-form-actions cd-field-wide">
-            <button type="submit" class="cd-btn cd-btn-primary" data-i18n="btn_save_profile">保存档案</button>
+            <button type="submit" class="cd-btn cd-btn-primary" data-i18n="btn_save_profile">保存并同步规格</button>
           </div>
         </form>
       </details>
     </section>
 
+    <!-- Dynamic Global Preferences -->
     <section class="cd-card">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_prefs">默认桌面与交互偏好</h2>
-          <p class="cd-desc" data-i18n="sec_prefs_desc">与 Cindy 统一设置保持实时同步，无需重启即可生效。</p>
+          <h2 class="cd-title" data-i18n="sec_prefs">默认桌面与交互偏好（动态真生效）</h2>
+          <p class="cd-desc" data-i18n="sec_prefs_desc">修改核数、分辨率或光标标注时实时同步到运行中云桌面与私有仓配置。</p>
         </div>
         <span class="cd-toast" id="prefs-toast"></span>
       </div>
@@ -179,10 +336,10 @@
         <label class="cd-field">
           <span data-i18n="pref_cpus">默认 CPU 核数</span>
           <select class="cd-select" id="pref-defaultCpus">
-            <option value="2">2</option>
-            <option value="4">4</option>
-            <option value="8">8</option>
-            <option value="16">16</option>
+            <option value="2">2 核 (GitHub: basicLinux32gb)</option>
+            <option value="4">4 核 (GitHub: standardLinux32gb)</option>
+            <option value="8">8 核 (GitHub: premiumLinux)</option>
+            <option value="16">16 核 (GitHub: largePremiumLinux)</option>
           </select>
         </label>
 
@@ -199,6 +356,7 @@
           <select class="cd-select" id="pref-profileStrategy">
             <option value="default" data-i18n="opt_strat_default">使用默认选中档案（推荐）</option>
             <option value="by-workdir" data-i18n="opt_strat_workdir">按本机项目目录匹配已绑定档案</option>
+            <option value="by-session" data-i18n="opt_strat_session">按当前会话 / 任务类型优先匹配已绑定档案</option>
           </select>
         </label>
 
@@ -209,7 +367,7 @@
 
         <label class="cd-check cd-field-wide">
           <input type="checkbox" id="pref-autoOverlay">
-          <span data-i18n="pref_auto_overlay">在 AI 操控浏览器与桌面时自动显示 Skydive 滑行光标与步骤提示</span>
+          <span data-i18n="pref_auto_overlay">在 AI 操控浏览器与桌面时自动显示 Skydive 滑行光标与步骤提示（实时同步容器）</span>
         </label>
       </div>
     </section>

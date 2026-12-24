@@ -1,0 +1,75 @@
+# 私有 CloudDive 运行仓 CNB API Trigger 参考配置与示例参数
+#
+# 说明：
+# - 对应私有运行仓 `.cnb.yml` 中的 `api_trigger_clouddive_preview`（仅预览 8686）
+#   与 `api_trigger_clouddive_full`（完整模式 18866，含 CLI/MCP + WebIDE）；
+# - 访问口令（CLOUDDIVE_API_TOKEN）与加密存档密钥自动复用 `.cnb.yml` 中 `imports: *clouddive_imports`，
+#   调用 API 时无需在请求体传递密钥！
+#
+# 示例（请将 `<你的组织>/<你的私有仓>` 替换为实际私有仓路径）：
+#
+#   curl -X POST "https://api.cnb.cool/<你的组织>/<你的私有仓>/-/build/start" \
+#     -H "Authorization: Bearer ${CNB_TOKEN}" \
+#     -H "Content-Type: application/json" \
+#     -d '{
+#       "branch": "main",
+#       "event": "api_trigger_clouddive_preview",
+#       "env": {
+#         "CLOUDDIVE_RUNNER_CPUS": "4",
+#         "CLOUDDIVE_RESOLUTION": "1920x1080",
+#         "CLOUDDIVE_EPHEMERAL": "0",
+#         "CLOUDDIVE_KEEP_ALIVE": "30m",
+#         "CLOUDDIVE_IMAGE": "docker.cnb.cool/yuwen-gueen/clouddive:latest"
+#       }
+#     }'
+
+triggers:
+  - event: api_trigger_clouddive_preview
+    branch: main
+    description: 启动私有 CloudDive 云桌面（浏览器直开预览 8686，自动复用私有 Secret 与加密存档）
+    env:
+      CLOUDDIVE_RUNNER_CPUS: "4"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
+      CLOUDDIVE_EPHEMERAL: "0"
+      CLOUDDIVE_KEEP_ALIVE: "30m"
+      CLOUDDIVE_CHAT_PROVIDER: "auto"
+      CLOUDDIVE_CHAT_MODEL: ""
+      CLOUDDIVE_LIVE_PROVIDER: "auto"
+      CLOUDDIVE_AUTO_OVERLAY: "1"
+      CLOUDDIVE_AUTO_RETURN_MS: "60000"
+      CLOUDDIVE_IDLE_SHUTDOWN: "1"
+      CLOUDDIVE_LIVE_DEBUG: "1"
+      CLOUDDIVE_LANG: "zh_CN.UTF-8"
+      CLOUDDIVE_TZ: "Asia/Shanghai"
+      CLOUDDIVE_AUDIO: "1"
+      CLOUDDIVE_HIDE_DOCK: "0"
+      CLOUDDIVE_PROXY: ""
+      CLOUDDIVE_START_URL: ""
+      CLOUDDIVE_DROP_PRIVILEGES: "0"
+      CLOUDDIVE_DISPLAY_BACKEND: "auto"
+      CLOUDDIVE_IMAGE: "docker.cnb.cool/yuwen-gueen/clouddive:latest"
+
+  - event: api_trigger_clouddive_full
+    branch: main
+    description: 启动私有 CloudDive 云桌面（完整模式 18866，含 CLI/MCP + WebIDE，自动复用私有 Secret 与加密存档）
+    env:
+      CLOUDDIVE_RUNNER_CPUS: "4"
+      CLOUDDIVE_RESOLUTION: "1920x1080"
+      CLOUDDIVE_EPHEMERAL: "0"
+      CLOUDDIVE_KEEP_ALIVE: "30m"
+      CLOUDDIVE_CHAT_PROVIDER: "auto"
+      CLOUDDIVE_CHAT_MODEL: ""
+      CLOUDDIVE_LIVE_PROVIDER: "auto"
+      CLOUDDIVE_AUTO_OVERLAY: "1"
+      CLOUDDIVE_AUTO_RETURN_MS: "60000"
+      CLOUDDIVE_IDLE_SHUTDOWN: "1"
+      CLOUDDIVE_LIVE_DEBUG: "1"
+      CLOUDDIVE_LANG: "zh_CN.UTF-8"
+      CLOUDDIVE_TZ: "Asia/Shanghai"
+      CLOUDDIVE_AUDIO: "1"
+      CLOUDDIVE_HIDE_DOCK: "0"
+      CLOUDDIVE_PROXY: ""
+      CLOUDDIVE_START_URL: ""
+      CLOUDDIVE_DROP_PRIVILEGES: "0"
+      CLOUDDIVE_DISPLAY_BACKEND: "auto"
+      CLOUDDIVE_IMAGE: "docker.cnb.cool/yuwen-gueen/clouddive:latest"

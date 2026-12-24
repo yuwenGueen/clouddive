@@ -1,32 +1,22 @@
-# CloudDive 自动化编排与人机交接规范
+# CloudDive 自动化编排、内置远程浏览器与人机交接规范
 
-## 1. 工具分工原则
+## 1. Cindy 内置远程浏览器快捷入口
+
+- **状态栏右侧 `CloudDive` 弹层**：在任意本机任务底栏右侧点开，直接输入网址回车即可自动唤醒云桌面、导航云端 Chrome 并在 Cindy 右侧栏内置浏览器展开画面；也可一键切换 CNB / GitHub 档案、热切分辨率、存档或关机。
+- **Viewer 远程浏览器地址栏**：在 Cindy 右侧栏打开云桌面后，顶部内置紧凑浏览器控制条，支持实时 URL 显示/编辑回车导航、后退/前进/刷新/新建标签、下拉切换 Chrome 标签、后端标识（CNB/GitHub）、热切分辨率与接管/交还控制权。
+
+## 2. 工具分工原则
 
 - **查资料 / 找命令 / 查文档**：优先调用 `clouddive_web_search`，零浏览器开销直接拿真实标题、链接和摘要。
-- **网页交互 / 登录 / 填表**：使用 `clouddive_browser`。页面动作（`open`/`click`/`fill`/`type`/`press`/`switch_tab` 等）默认返回精简正文 `excerpt` 和核心元素 `ref`，同页多步确定性操作优先合并为 `action: "batch"`（最多 40 步）。
-- **原生 Linux 桌面软件**：仅对非浏览器 GUI 使用 `clouddive_desktop`，定位困难时传 `action: "screenshot", grid: true` 获取 100px 坐标网格图。
-- **命令行 / 脚本 / 代码**：使用 `clouddive_exec`（默认 `/workspace`）；需要与本机当前工作目录互传文本文件时使用 `clouddive_manage({ operation: "files", fileAction: "upload"|"download", localPath, remotePath })`。
+- **网页交互 / 登录 / 填表**：使用 `clouddive_browser`（同页多步确定性操作合并为 `action: "batch"`，最多 40 步）。
+- **原生 Linux 桌面软件**：仅对非浏览器 GUI 使用 `clouddive_desktop`，定位困难时传 `action: "screenshot", grid: true`。
+- **命令行 / 文件传输 / 规格调优**：容器命令用 `clouddive_exec`；动态调核数或分辨率用 `clouddive_manage({ operation: "update_spec", cpus, resolution })`（运行中改核数返回 `restartRequired: true`，绝不强杀）；本机工作目录文本文件互传用 `clouddive_manage({ operation: "files", ... })`。
 
-## 2. 一步登录 / 扫码 / 验证码交接
+## 3. 一步登录 / 扫码 / 验证码交接
 
-遇到任何需要人类登录、扫码、短信验证码或图形验证码的页面，禁止拆成多轮截图与状态查询，直接一步调用：
+遇到任何需要人类登录、扫码、短信验证码或图形验证码的页面，直接一步调用 `clouddive_handoff({ url, message, wait: true, timeoutSeconds: 300 })`：自动确保云桌面在线、打开目标网址、推送顶部警告指引条、移交控制权并在右侧栏展开画面，收到交还后返回最新 URL 与标题。
 
-```json
-{
-  "url": "https://example.com/login",
-  "message": "请完成扫码或账号登录，完成后点击卡片或画面底部的「交还控制权」",
-  "wait": true,
-  "timeoutSeconds": 300
-}
-```
+## 4. 人工抢权（HTTP 409）与错误处理
 
-调用 `clouddive_handoff` 后插件会自动：
-1. 确保云桌面在线并在 Chrome 打开目标网址；
-2. 推送桌面顶部 `warning` 指引条并移交控制权给用户；
-3. 在 Cindy 右侧栏直接展开 20fps 云桌面，并在对话末尾展示带「打开右侧栏」和「已完成 · 交还控制权」按钮的交互卡片；
-4. 收到交还后自动清理提示条并返回最新页面 URL 与标题。
-
-## 3. 人工抢权（HTTP 409）与错误处理
-
-- 当 `clouddive_browser` 或 `clouddive_desktop` 返回 `HUMAN_CONTROL_ACTIVE`（底层 HTTP 409）时，表示用户正在手动操作云桌面，立即停止后续自动化操作并等待用户交还。
-- 如返回 `CREDENTIALS_MISSING` 或 `PROFILE_NOT_CONFIGURED`，清晰提示用户前往「插件 → CloudDive 云桌面」设置页填写对应凭证或导入档案，不要要求用户把任何 Token 粘贴到聊天消息里。
+- 当 `clouddive_browser` 或 `clouddive_desktop` 返回 `HUMAN_CONTROL_ACTIVE`（HTTP 409）时，立即停止后续自动化操作并等待用户交还。
+- 遇到 `CREDENTIALS_MISSING` 或 `PROFILE_NOT_CONFIGURED` 时，引导用户打开插件设置页或工作台完成一键初始化，不要让用户把任何 Token 粘贴到聊天消息里。
