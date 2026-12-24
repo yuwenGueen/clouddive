@@ -1,4 +1,4 @@
-# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.2)
+# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.3)
 
 # CloudDive 插件独立本机目录与多隔离 Vault 域接入契约
 
@@ -40,7 +40,7 @@ This document specifies the standalone local filesystem layout of the **CloudDiv
 {
   "schemaVersion": 2,
   "pluginId": "clouddive",
-  "pluginVersion": "0.5.2",
+  "pluginVersion": "0.5.3",
   "defaultVaultScope": "default",
   "activeVaultProvider": "cindy-vault",
   "layout": {

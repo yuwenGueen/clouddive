@@ -1,10 +1,10 @@
-/* global BroadcastChannel, fetch, crypto, document */
-// CloudDive Cindy Plugin Workspace Console v0.5.2
+/* global fetch, document, window */
+// CloudDive Cindy Plugin Workspace Console v0.5.3
 (function () {
-  const CHANNEL_NAME = 'clouddive-plugin-v1';
+  const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
-  const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
-  const pendingRpc = new Map();
+  const deriveScopeSlug = shared.deriveScopeSlug;
+  const deriveSecretsFilePlaceholder = shared.deriveSecretsFilePlaceholder;
 
   const STRINGS = {
     'zh-CN': {
@@ -301,12 +301,10 @@
   let wsDiscoveryError = '';
   let wsSelectedAttachSlug = '';
   let wsSelectedInspect = null;
-  let wsDiscoverSeq = 0;
-  let wsInspectSeq = 0;
+  let wsInspecting = false;
+  const wsDiscoverGuard = shared.createRequestGuard();
+  const wsInspectGuard = shared.createRequestGuard();
   let wsInitPanelAutoOpened = false;
-  let wsGuideZoomed = false;
-  let wsGuideScrollTimer = null;
-  let wsGuideReturnFocusEl = null;
   let state = { profiles: [], defaultProfileId: '', defaultBackend: 'cnb', loaded: false };
 
   function isZh() {
@@ -317,28 +315,11 @@
     return isZh() ? STRINGS['zh-CN'] : STRINGS.en;
   }
 
-  function deriveScopeSlug(raw) {
-    let s = String(raw || '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^[-_]+|[-_]+$/g, '')
-      .slice(0, 48);
-    if (!s || s === 'default') s = s === 'default' ? 'profile-isolated' : 'isolated-vault';
-    return s;
-  }
-
-  function deriveSecretsFilePlaceholder(profileId) {
-    const safe = String(profileId || '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^[-_]+|[-_]+$/g, '')
-      .slice(0, 48);
-    return safe ? `clouddive-${safe}.yml` : 'clouddive.yml';
-  }
+  const wsGuideModal = shared.createGuideModalController({
+    getPack: pack,
+    isZh,
+    anchorToTrigger: false,
+  });
 
   function deriveUniqueProfileId(backend, leaf) {
     const cleanLeaf = String(leaf || 'desktop')
@@ -364,8 +345,6 @@
     return Boolean(wsSecretsStatus.cnb_token?.saved && wsSecretsStatus.cnb_git_token?.saved);
   }
 
-  let wsActiveGuideKey = 'cnb-token';
-
   function applyI18n() {
     const p = pack();
     document.documentElement.lang = isZh() ? 'zh-CN' : 'en';
@@ -388,139 +367,10 @@
     }
     const guideImg = document.getElementById('cnb-guide-img');
     if (guideImg) guideImg.setAttribute('alt', p.guide_img_alt);
-    applyWsGuideContent(wsActiveGuideKey);
-    syncWsGuideZoomUi();
+    wsGuideModal.refreshLocale();
     renderUrlBar();
     renderGrid();
     syncWsInitFormUi();
-  }
-
-  function getWsGuideSpec(guideKey) {
-    const p = pack();
-    switch (guideKey) {
-      case 'cnb-owner':
-        return {
-          title: p.guide_cnb_owner_title,
-          tip: p.guide_cnb_owner_tip,
-          imgSrc: '/assets/guide-cnb-owner.svg',
-          imgAlt: p.guide_cnb_owner_title,
-          isSvg: true,
-          linkHref: 'https://cnb.cool',
-          linkText: p.guide_cnb_owner_link,
-        };
-      case 'github-pat':
-        return {
-          title: p.guide_gh_pat_title,
-          tip: p.guide_gh_pat_tip,
-          imgSrc: '/assets/guide-github-pat.svg',
-          imgAlt: p.guide_gh_pat_title,
-          isSvg: true,
-          linkHref: 'https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive',
-          linkText: p.guide_gh_pat_link,
-        };
-      case 'vault-isolation':
-        return {
-          title: p.guide_vault_iso_title,
-          tip: p.guide_vault_iso_tip,
-          imgSrc: '/assets/guide-vault-isolation.svg',
-          imgAlt: p.guide_vault_iso_title,
-          isSvg: true,
-          linkHref: '',
-          linkText: '',
-        };
-      case 'secret-adoption':
-        return {
-          title: p.guide_secret_adopt_title,
-          tip: p.guide_secret_adopt_tip,
-          imgSrc: '/assets/guide-secret-adoption.svg',
-          imgAlt: p.guide_secret_adopt_title,
-          isSvg: true,
-          linkHref: '',
-          linkText: '',
-        };
-      case 'hybrid-workflow':
-        return {
-          title: p.guide_hybrid_title,
-          tip: p.guide_hybrid_tip,
-          imgSrc: '/assets/guide-hybrid-workflow.svg',
-          imgAlt: p.guide_hybrid_title,
-          isSvg: true,
-          linkHref: '',
-          linkText: '',
-        };
-      case 'cnb-token':
-      default:
-        return {
-          title: p.guide_modal_title,
-          tip: p.guide_modal_tip,
-          imgSrc: '/assets/cnb-token-guide.jpg',
-          imgAlt: p.guide_img_alt,
-          isSvg: false,
-          linkHref: 'https://cnb.cool/profile/token',
-          linkText: p.guide_open_cnb,
-        };
-    }
-  }
-
-  function applyWsGuideContent(guideKey) {
-    wsActiveGuideKey = guideKey || 'cnb-token';
-    const spec = getWsGuideSpec(wsActiveGuideKey);
-    const titleEl = document.getElementById('cnb-guide-title');
-    const tipEl = document.getElementById('cnb-guide-tip');
-    const imgEl = document.getElementById('cnb-guide-img');
-    const stageEl = document.getElementById('cnb-guide-stage');
-    const linkEl = document.getElementById('cnb-guide-link');
-    if (titleEl) titleEl.textContent = spec.title;
-    if (tipEl) tipEl.textContent = spec.tip;
-    if (imgEl) {
-      imgEl.setAttribute('src', spec.imgSrc);
-      imgEl.setAttribute('alt', spec.imgAlt);
-    }
-    if (stageEl) stageEl.classList.toggle('is-svg', Boolean(spec.isSvg));
-    if (linkEl) {
-      if (spec.linkHref) {
-        linkEl.hidden = false;
-        linkEl.setAttribute('href', spec.linkHref);
-        linkEl.textContent = spec.linkText;
-      } else {
-        linkEl.hidden = true;
-      }
-    }
-  }
-
-  function syncWsGuideZoomUi() {
-    const p = pack();
-    const img = document.getElementById('cnb-guide-img');
-    const hint = document.getElementById('cnb-guide-zoom-hint');
-    const btn = document.getElementById('btn-toggle-cnb-zoom');
-    if (img) img.classList.toggle('is-zoomed', wsGuideZoomed);
-    if (hint) hint.textContent = wsGuideZoomed ? p.guide_zoom_hint_zoomed : p.guide_zoom_hint_fit;
-    if (btn) btn.textContent = wsGuideZoomed ? p.guide_zoom_out : p.guide_zoom_in;
-  }
-
-  function openWsGuideModal(triggerEl, guideKey = 'cnb-token') {
-    const modal = document.getElementById('cnb-guide-modal');
-    if (!modal) return;
-    wsGuideReturnFocusEl = triggerEl || document.activeElement;
-    wsGuideZoomed = false;
-    applyWsGuideContent(guideKey || 'cnb-token');
-    syncWsGuideZoomUi();
-    modal.hidden = false;
-    const sc = document.getElementById('cnb-guide-scroll');
-    if (sc) { sc.scrollTop = 0; sc.scrollLeft = 0; }
-    document.getElementById('btn-close-cnb-guide')?.focus();
-  }
-
-  function closeWsGuideModal() {
-    const modal = document.getElementById('cnb-guide-modal');
-    if (!modal || modal.hidden) return;
-    modal.hidden = true;
-    wsGuideZoomed = false;
-    syncWsGuideZoomUi();
-    if (wsGuideReturnFocusEl && typeof wsGuideReturnFocusEl.focus === 'function') {
-      try { wsGuideReturnFocusEl.focus(); } catch {}
-    }
-    wsGuideReturnFocusEl = null;
   }
 
   function showBanner(text, kind, { viewerUrl = '' } = {}) {
@@ -553,103 +403,29 @@
     return `${num} B`;
   }
 
-  function generateStrongToken(numBytes = 24) {
-    const bytes = new Uint8Array(numBytes);
-    crypto.getRandomValues(bytes);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
-
   async function ensureInitSecretsReady({ apiTokenOnly = false } = {}) {
-    try {
-      const resp = await fetch('/secrets');
-      if (!resp.ok) return;
-      const list = await resp.json();
-      const map = Object.fromEntries((Array.isArray(list) ? list : []).map((x) => [x.key, x]));
-      if (!map.clouddive_api_token?.saved || !map.gateway_sync_token?.saved) {
-        const tok = generateStrongToken(24);
-        await fetch('/secrets/clouddive_api_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: tok }) });
-        await fetch('/secrets/gateway_sync_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: tok }) });
-      }
-      if (!apiTokenOnly && !map.archive_key?.saved) {
-        const ak = generateStrongToken(24);
-        await fetch('/secrets/archive_key', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: ak }) });
-      }
-    } catch {}
+    return shared.ensureInitSecretsReady({ apiTokenOnly, isZh: isZh() });
   }
 
   async function saveGlobalGatewayToken(tok) {
     const clean = String(tok || '').trim();
     if (clean.length < 16) return false;
-    const r1 = await fetch('/secrets/clouddive_api_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: clean }) });
-    if (!r1.ok) return false;
-    await fetch('/secrets/gateway_sync_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: clean }) }).catch(() => {});
+    const res = await shared.saveSecretPair('clouddive_api_token', 'gateway_sync_token', clean, { isZh: isZh() });
+    if (!res.ok) throw new Error(res.error || 'Failed to save gateway token pair');
     return true;
   }
 
   async function refreshWsSecrets() {
-    try {
-      const resp = await fetch('/secrets');
-      if (!resp.ok) return;
-      const list = await resp.json();
-      if (!Array.isArray(list)) return;
-      const next = {};
-      for (const item of list) {
-        if (item && item.key) next[item.key] = { saved: Boolean(item.saved), hostAvailable: Boolean(item.hostAvailable) };
-      }
-      wsSecretsStatus = next;
-      syncWsInitFormUi();
-    } catch {}
+    const next = await shared.fetchSecretsStatus();
+    if (!next) return;
+    wsSecretsStatus = next;
+    syncWsInitFormUi();
   }
 
-  async function rpcCall(method, params, timeoutMs) {
-    if (!bc) throw new Error('BroadcastChannel unavailable');
-    await fetch('/wake').catch(() => {});
-    const reqId = `ws-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    return new Promise((resolve, reject) => {
-      let attempts = 0;
-      let acked = false;
-      const sendOnce = () => {
-        attempts += 1;
-        bc.postMessage({ type: 'rpc-call', reqId, method, params: params || {} });
-      };
-      const retryTimer = setInterval(() => {
-        if (!pendingRpc.has(reqId) || acked || attempts >= 18) {
-          clearInterval(retryTimer);
-          return;
-        }
-        sendOnce();
-      }, 350);
-      const timer = setTimeout(() => {
-        clearInterval(retryTimer);
-        pendingRpc.delete(reqId);
-        reject(new Error('Request timed out'));
-      }, timeoutMs || 65000);
-      pendingRpc.set(reqId, {
-        ack: () => { acked = true; clearInterval(retryTimer); },
-        resolve: (val) => { clearInterval(retryTimer); clearTimeout(timer); resolve(val); },
-        reject: (err) => { clearInterval(retryTimer); clearTimeout(timer); reject(err); },
-      });
-      sendOnce();
-    });
-  }
-
-  if (bc) {
-    bc.onmessage = (ev) => {
-      const data = ev?.data;
-      if (!data || typeof data !== 'object') return;
-      if (data.type === 'rpc-ack' && data.reqId && pendingRpc.has(data.reqId)) {
-        pendingRpc.get(data.reqId).ack?.();
-        return;
-      }
-      if (data.type === 'rpc-reply' && data.reqId && pendingRpc.has(data.reqId)) {
-        const h = pendingRpc.get(data.reqId);
-        pendingRpc.delete(data.reqId);
-        if (data.ok) h.resolve(data.result);
-        else h.reject(new Error(data.error || 'RPC failed'));
-        return;
-      }
+  const rpcClient = shared.createRpcClient({
+    prefix: 'ws',
+    isZh,
+    onBroadcast(data) {
       if (data.type === 'locale-changed' && data.context) {
         locale = data.context.uiLocale || data.context.locale || locale;
         applyI18n();
@@ -658,8 +434,9 @@
       if (data.type === 'settings-changed') {
         void Promise.all([refreshWsSecrets(), refreshStatuses()]);
       }
-    };
-  }
+    },
+  });
+  const rpcCall = rpcClient.rpcCall;
 
   async function initLocale() {
     try {
@@ -1074,7 +851,7 @@
           btnDown.disabled = true;
           btnDown.textContent = p.btn_downing;
           try {
-            await rpcCall('ui/down', { profile: item.id }, 180000);
+            await rpcCall('ui/down', { profile: item.id, ...(ws?.sn ? { sn: ws.sn } : {}) }, 180000);
             showBanner(p.banner_down(item.id), 'ok');
             await refreshStatuses();
           } catch (err) {
@@ -1235,6 +1012,25 @@
     }
     if (paneA) paneA.hidden = wsWizardMode !== 'attach';
     if (paneC) paneC.hidden = wsWizardMode !== 'create';
+    if (!wsScopeManuallyEdited) {
+      const activePid =
+        wsWizardMode === 'attach'
+          ? String(document.getElementById('ws-attach-profile-id')?.value || '').trim()
+          : String(document.getElementById('ws-init-profile')?.value || '').trim();
+      const scEl = document.getElementById('ws-init-vault-scope');
+      if (scEl) scEl.value = deriveScopeSlug(activePid || 'cindy-desktop');
+    }
+  }
+
+  function syncWsAttachAiOverrideUi() {
+    const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
+    const modeEl = document.getElementById('ws-attach-ai-override-mode');
+    const customBox = document.getElementById('ws-attach-ai-override-custom');
+    if (!modeEl || !customBox) return;
+    const isoOpt = modeEl.querySelector('option[value="isolated-custom"]');
+    if (isoOpt) isoOpt.disabled = !isIso;
+    if (!isIso && modeEl.value === 'isolated-custom') modeEl.value = 'inherit-global';
+    customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
   }
 
   function renderWsAttachConfirm() {
@@ -1257,11 +1053,46 @@
     const tokWrap = document.getElementById('ws-attach-user-tok-wrap');
     const hintEl = document.getElementById('ws-attach-hint');
     const submitBtn = document.getElementById('ws-attach-submit');
+    syncWsAttachAiOverrideUi();
 
-    if (!repo.isCloudDive) {
+    const effProbeState =
+      wsSelectedInspect && wsSelectedInspect.repo === repo.slug && wsSelectedInspect.probeState
+        ? wsSelectedInspect.probeState
+        : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+
+    if (wsInspecting || effProbeState === 'unprobed') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      if (hintEl) hintEl.textContent = isZh() ? '该私有仓尚未初始化 CloudDive 模板，接入时将写入启动配置并同步密钥。' : 'Private repo has no CloudDive templates yet; attaching will bootstrap templates & sync secrets.';
+      if (hintEl) hintEl.textContent = isZh() ? '正在实时探测仓库模板与远端密钥状态，请稍候…' : 'Probing repository template & secrets status…';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = isZh() ? '正在探测…' : 'Probing…';
+      }
+      return;
+    }
+
+    if (effProbeState === 'probe_failed') {
+      if (adoptWrap) adoptWrap.hidden = true;
+      if (tokWrap) tokWrap.hidden = true;
+      const errMsg = wsSelectedInspect?.probeError || repo.probeError || '';
+      if (hintEl) {
+        hintEl.textContent = isZh()
+          ? `模板探测失败${errMsg ? `（${errMsg}）` : ''}：为防止误把已有仓当空仓覆盖，已阻止接入。请检查网络或令牌权限后重新点击该仓库复检。`
+          : `Template probe failed${errMsg ? ` (${errMsg})` : ''}: attach blocked to prevent overwriting an existing repo. Check network/permissions and click the repo to re-probe.`;
+      }
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = isZh() ? '探测失败 · 禁止盲接' : 'Probe Failed';
+      }
+      return;
+    }
+
+    if (submitBtn) submitBtn.disabled = false;
+
+    if (effProbeState === 'confirmed_empty') {
+      if (adoptWrap) adoptWrap.hidden = true;
+      if (tokWrap) tokWrap.hidden = true;
+      if (hintEl) hintEl.textContent = isZh() ? '已明确确认该私有仓暂无 CloudDive 模板，接入时将写入启动配置并仅同步网关口令（不覆写既有存档密钥）。' : 'Confirmed empty private repo: attaching will bootstrap templates & sync gateway token (never overwrites existing archive key).';
       if (submitBtn) submitBtn.textContent = p.btn_attach_init_submit;
       return;
     }
@@ -1389,13 +1220,17 @@
       wsAiCustomBox.hidden = !(isIso && wsAiModeEl.value === 'isolated-custom');
     }
 
-    const profVal = String(document.getElementById('ws-init-profile')?.value || '').trim();
+    const profVal =
+      wsWizardMode === 'attach'
+        ? String(document.getElementById('ws-attach-profile-id')?.value || '').trim()
+        : String(document.getElementById('ws-init-profile')?.value || '').trim();
     const scEl = document.getElementById('ws-init-vault-scope');
     if (scEl && !wsScopeManuallyEdited) scEl.value = deriveScopeSlug(profVal || 'cindy-desktop');
     const cnbAdv = document.getElementById('ws-init-cnb-secrets-details');
     if (cnbAdv) cnbAdv.hidden = b !== 'cnb';
     const sfEl = document.getElementById('ws-init-secrets-file');
-    if (sfEl) sfEl.placeholder = deriveSecretsFilePlaceholder(profVal || 'cindy-desktop');
+    if (sfEl) sfEl.placeholder = deriveSecretsFilePlaceholder(String(document.getElementById('ws-init-profile')?.value || '').trim() || 'cindy-desktop');
+    syncWsAttachAiOverrideUi();
 
     // Step 3 discovery status, owner select & attach list
     const cached = wsDiscoveryCache[b];
@@ -1482,9 +1317,26 @@
         const slugEl = document.createElement('strong');
         slugEl.textContent = r.slug;
         top.appendChild(slugEl);
+        const pState = r.probeState || (r.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
         const pill = document.createElement('span');
-        pill.className = `cd-pill ${r.alreadyBoundProfileId ? 'cd-pill-ok' : r.isCloudDive ? 'cd-pill-brand' : ''}`;
-        pill.textContent = r.alreadyBoundProfileId ? (isZh() ? `已绑定 · ${r.alreadyBoundProfileId}` : `Bound · ${r.alreadyBoundProfileId}`) : r.isCloudDive ? 'CloudDive' : 'Private';
+        pill.className = `cd-pill ${
+          r.alreadyBoundProfileId
+            ? 'cd-pill-ok'
+            : pState === 'confirmed_clouddive'
+              ? 'cd-pill-brand'
+              : pState === 'probe_failed'
+                ? 'cd-pill-warn'
+                : ''
+        }`;
+        pill.textContent = r.alreadyBoundProfileId
+          ? isZh() ? `已绑定 · ${r.alreadyBoundProfileId}` : `Bound · ${r.alreadyBoundProfileId}`
+          : pState === 'confirmed_clouddive'
+            ? 'CloudDive'
+            : pState === 'confirmed_empty'
+              ? isZh() ? '空私有仓' : 'Empty Private'
+              : pState === 'probe_failed'
+                ? isZh() ? '探测失败' : 'Probe Failed'
+                : isZh() ? '点击探测' : 'Click to Probe';
         top.appendChild(pill);
         btn.appendChild(top);
         const sub = document.createElement('div');
@@ -1497,7 +1349,7 @@
           const pidEl = document.getElementById('ws-attach-profile-id');
           if (pidEl) pidEl.value = deriveUniqueProfileId(b, r.name);
           syncWsInitFormUi();
-          if (r.isCloudDive && !r.alreadyBoundProfileId) void wsInspectSelectedRepo(r);
+          if (!r.alreadyBoundProfileId) void wsInspectSelectedRepo(r);
         });
         repoListEl.appendChild(btn);
       }
@@ -1508,7 +1360,9 @@
   }
 
   async function wsInspectSelectedRepo(repo) {
-    const seq = ++wsInspectSeq;
+    const token = wsInspectGuard.next();
+    wsInspecting = true;
+    renderWsAttachConfirm();
     try {
       const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
       const isoTok = isIso ? String(document.getElementById('ws-init-vault-token')?.value || '').trim() : '';
@@ -1524,20 +1378,35 @@
         },
         35000,
       );
-      if (seq !== wsInspectSeq) return;
+      if (!wsInspectGuard.isCurrent(token)) return;
       wsSelectedInspect = res;
-      renderWsAttachConfirm();
-    } catch {}
+      if (res) {
+        repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
+        repo.isCloudDive = repo.probeState === 'confirmed_clouddive';
+        repo.probeError = res.probeError || '';
+        if (res.detected) repo.detected = res.detected;
+      }
+    } catch (err) {
+      if (!wsInspectGuard.isCurrent(token)) return;
+      repo.probeState = 'probe_failed';
+      repo.probeError = err instanceof Error ? err.message : String(err);
+      wsSelectedInspect = { ok: false, repo: repo.slug, probeState: 'probe_failed', probeError: repo.probeError };
+    } finally {
+      if (wsInspectGuard.isCurrent(token)) {
+        wsInspecting = false;
+        syncWsInitFormUi();
+      }
+    }
   }
 
   async function wsDiscoverAccountRepos({ backend = wsWizardBackend, ephemeralToken = '' } = {}) {
-    const seq = ++wsDiscoverSeq;
+    const token = wsDiscoverGuard.next();
     wsDiscoveryLoading = true;
     wsDiscoveryError = '';
     syncWsInitFormUi();
     try {
       const res = await rpcCall('ui/discover_account_repos', { backend, ...(ephemeralToken ? { ephemeralToken } : {}) }, 35000);
-      if (seq !== wsDiscoverSeq) return;
+      if (!wsDiscoverGuard.isCurrent(token)) return;
       wsDiscoveryCache[backend] = res;
       const firstCd = (res?.repos || []).find((r) => r.isCloudDive && !r.alreadyBoundProfileId);
       if (!wsModeUserChosen) wsWizardMode = firstCd ? 'attach' : 'create';
@@ -1548,10 +1417,10 @@
         void wsInspectSelectedRepo(firstCd);
       }
     } catch (err) {
-      if (seq !== wsDiscoverSeq) return;
+      if (!wsDiscoverGuard.isCurrent(token)) return;
       wsDiscoveryError = err instanceof Error ? err.message : String(err);
     } finally {
-      if (seq === wsDiscoverSeq) {
+      if (wsDiscoverGuard.isCurrent(token)) {
         wsDiscoveryLoading = false;
         syncWsInitFormUi();
       }
@@ -1576,9 +1445,12 @@
     const inp = document.getElementById('ws-cnb-token-input');
     const val = String(inp?.value || '').trim();
     if (!val) return;
-    const r = await fetch('/secrets/cnb_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: val }) });
-    if (!r.ok) { showBanner('Failed to save CNB token', 'err'); return; }
-    await fetch('/secrets/cnb_git_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: val }) }).catch(() => {});
+    const pairRes = await shared.saveSecretPair('cnb_token', 'cnb_git_token', val, { isZh: isZh() });
+    if (!pairRes.ok) {
+      showBanner(pairRes.error || 'Failed to save CNB token pair', 'err');
+      await refreshWsSecrets();
+      return;
+    }
     if (inp) inp.value = '';
     wsRotatingToken = false;
     wsDiscoveryCache.cnb = null;
@@ -1590,9 +1462,12 @@
     const inp = document.getElementById('ws-gh-token-input');
     const val = String(inp?.value || '').trim();
     if (!val) return;
-    const r = await fetch('/secrets/github_token', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: val }) });
-    if (!r.ok) { showBanner('Failed to save GitHub PAT', 'err'); return; }
-    await fetch('/secrets/github_sync_pat', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: val }) }).catch(() => {});
+    const pairRes = await shared.saveSecretPair('github_token', 'github_sync_pat', val, { isZh: isZh() });
+    if (!pairRes.ok) {
+      showBanner(pairRes.error || 'Failed to save GitHub PAT pair', 'err');
+      await refreshWsSecrets();
+      return;
+    }
     if (inp) inp.value = '';
     wsRotatingToken = false;
     wsDiscoveryCache.github = null;
@@ -1610,7 +1485,42 @@
   });
   document.getElementById('ws-init-vault-mode')?.addEventListener('change', syncWsInitFormUi);
   document.getElementById('ws-init-profile')?.addEventListener('input', syncWsInitFormUi);
+  document.getElementById('ws-attach-profile-id')?.addEventListener('input', syncWsInitFormUi);
+  document.getElementById('ws-attach-ai-override-mode')?.addEventListener('change', syncWsAttachAiOverrideUi);
   document.getElementById('ws-init-vault-scope')?.addEventListener('input', () => { wsScopeManuallyEdited = true; });
+  document.getElementById('ws-btn-attach-manual-lookup')?.addEventListener('click', async () => {
+    const inp = document.getElementById('ws-attach-manual-repo-input');
+    const slug = String(inp?.value || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!slug || !slug.includes('/')) {
+      showBanner(isZh() ? '请输入完整仓库路径（如 owner/repo 或 team/sub/repo）。' : 'Enter a full repo slug such as owner/repo or team/sub/repo.', 'warn');
+      return;
+    }
+    if (!wsDiscoveryCache[wsWizardBackend]) {
+      wsDiscoveryCache[wsWizardBackend] = { backend: wsWizardBackend, owners: [], repos: [] };
+    }
+    const repos = wsDiscoveryCache[wsWizardBackend].repos || (wsDiscoveryCache[wsWizardBackend].repos = []);
+    let entry = repos.find((r) => r.slug === slug);
+    if (!entry) {
+      const parts = slug.split('/');
+      entry = {
+        slug,
+        name: parts[parts.length - 1],
+        owner: parts.slice(0, -1).join('/'),
+        branch: 'main',
+        isCloudDive: false,
+        probeState: 'unprobed',
+        alreadyBoundProfileId: '',
+      };
+      repos.unshift(entry);
+    }
+    wsSelectedAttachSlug = slug;
+    wsSelectedInspect = null;
+    const pidEl = document.getElementById('ws-attach-profile-id');
+    if (pidEl) pidEl.value = deriveUniqueProfileId(wsWizardBackend, entry.name);
+    setWsMode('attach', { user: true });
+    syncWsInitFormUi();
+    await wsInspectSelectedRepo(entry);
+  });
   document.getElementById('ws-btn-discover-iso')?.addEventListener('click', () => {
     const tok = String(document.getElementById('ws-init-vault-token')?.value || '').trim();
     if (!tok) { showBanner(pack().msg_need_iso_token, 'warn'); return; }
@@ -1656,16 +1566,46 @@
     const vaultPlatformToken = isIso && vaultProviderMode === 'file-encrypted' ? String(tokEl?.value || '').trim() : '';
     const vaultEndpoint = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('ws-init-vault-endpoint')?.value || '').trim() : '';
     const vaultTokenEnv = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('ws-init-vault-token-env')?.value || '').trim() : '';
-    const adoptionMode = repo.isCloudDive ? String(document.getElementById('ws-attach-adoption-mode')?.value || 'auto') : 'auto';
+    const effProbeState =
+      wsSelectedInspect && wsSelectedInspect.repo === repo.slug && wsSelectedInspect.probeState
+        ? wsSelectedInspect.probeState
+        : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+    if (effProbeState !== 'confirmed_clouddive' && effProbeState !== 'confirmed_empty') {
+      showBanner(isZh() ? '请等待仓库模板探测确认后再接入，严禁把探测失败当作空仓初始化。' : 'Wait for template probe confirmation before attaching.', 'warn');
+      return;
+    }
+    const isConfirmedCd = effProbeState === 'confirmed_clouddive';
+    const adoptionMode = isConfirmedCd ? String(document.getElementById('ws-attach-adoption-mode')?.value || 'auto') : 'auto';
     const userTokEl = document.getElementById('ws-attach-user-token');
     const userApiToken = adoptionMode === 'user-supplied-token' ? String(userTokEl?.value || '').trim() : '';
+    if (isConfirmedCd && adoptionMode === 'user-supplied-token' && userApiToken.length < 16) {
+      showBanner(isZh() ? '请填入至少 16 位 CLOUDDIVE_API_TOKEN' : 'Enter >=16 char CLOUDDIVE_API_TOKEN', 'warn');
+      userTokEl?.focus();
+      return;
+    }
+    const aiOvMode = String(document.getElementById('ws-attach-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
+    const attachAiOverride =
+      aiOvMode === 'disabled'
+        ? { mode: 'disabled' }
+        : isIso && aiOvMode === 'isolated-custom'
+          ? {
+              mode: 'isolated-custom',
+              provider: String(document.getElementById('ws-attach-ai-provider')?.value || 'qwen'),
+              model: String(document.getElementById('ws-attach-ai-model')?.value || '').trim(),
+              baseUrl: String(document.getElementById('ws-attach-ai-base-url')?.value || '').trim(),
+              injectOnBoot: true,
+            }
+          : isIso && aiOvMode === 'inherit-global'
+            ? { mode: 'inherit-global', allowGlobalInherit: true }
+            : { mode: 'inherit-global' };
+    const attachAiApiKey = isIso && aiOvMode === 'isolated-custom' ? String(document.getElementById('ws-attach-ai-api-key')?.value || '').trim() : '';
+
     const btn = document.getElementById('ws-attach-submit');
     if (btn) { btn.disabled = true; btn.textContent = p.btn_attaching; }
     try {
-      if (!repo.isCloudDive && !isIso) await ensureInitSecretsReady();
-      else if (adoptionMode === 'user-supplied-token' && !isIso) {
-        if (!(await saveGlobalGatewayToken(userApiToken))) throw new Error(isZh() ? '请填入至少 16 位 CLOUDDIVE_API_TOKEN' : 'Enter >=16 char CLOUDDIVE_API_TOKEN');
-      } else if (adoptionMode === 'sync-api-token-only' && !isIso) {
+      // NEVER overwrite global /secrets/clouddive_api_token BEFORE ui/attach_existing_repo validates and succeeds!
+      if (!isConfirmedCd && !isIso) await ensureInitSecretsReady({ apiTokenOnly: true });
+      else if (isConfirmedCd && adoptionMode === 'sync-api-token-only' && !isIso) {
         await ensureInitSecretsReady({ apiTokenOnly: true });
       }
       const res = await rpcCall(
@@ -1676,7 +1616,9 @@
           branch: repo.branch || 'main',
           profileId,
           setDefault: true,
-          ...(repo.isCloudDive
+          aiOverride: attachAiOverride,
+          ...(attachAiApiKey ? { aiOverrideApiKey: attachAiApiKey } : {}),
+          ...(isConfirmedCd
             ? {
                 secretAdoptionMode: adoptionMode,
                 ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
@@ -1696,16 +1638,31 @@
         },
         90000,
       );
+      if (isConfirmedCd && adoptionMode === 'user-supplied-token' && !isIso && res?.vaultMode !== 'isolated') {
+        await saveGlobalGatewayToken(userApiToken);
+        await refreshWsSecrets();
+      }
       if (userTokEl) userTokEl.value = '';
       if (tokEl) tokEl.value = '';
+      const aiKeyEl = document.getElementById('ws-attach-ai-api-key');
+      if (aiKeyEl) aiKeyEl.value = '';
       const panel = document.getElementById('ws-init-panel');
       if (panel) panel.hidden = true;
-      showBanner(
-        isZh()
-          ? `✓ 已安全接入 ${res.backend.toUpperCase()} 私有仓 ${res.repo}（档案 ${res.profileId}${res.vaultMode === 'isolated' ? ` · 独立 Vault: ${res.vaultScope}` : ''}）`
-          : `✓ Safely attached ${res.backend.toUpperCase()} private repo ${res.repo} (profile ${res.profileId}${res.vaultMode === 'isolated' ? ` · Isolated Vault: ${res.vaultScope}` : ''})`,
-        'ok',
-      );
+      if (res?.needsManualSecrets) {
+        showBanner(
+          isZh()
+            ? `已建档（${res.profileId}），但本机缺少 gh CLI 或密钥同步失败，密钥待手动同步/未验证：${res.secretsUrl || ''}`
+            : `Profile (${res.profileId}) created, but secrets require manual sync (unverified): ${res.secretsUrl || ''}`,
+          'warn',
+        );
+      } else {
+        showBanner(
+          isZh()
+            ? `✓ 已安全接入 ${res.backend.toUpperCase()} 私有仓 ${res.repo}（档案 ${res.profileId}${res.vaultMode === 'isolated' ? ` · 独立 Vault: ${res.vaultScope}` : ''}）`
+            : `✓ Safely attached ${res.backend.toUpperCase()} private repo ${res.repo} (profile ${res.profileId}${res.vaultMode === 'isolated' ? ` · Isolated Vault: ${res.vaultScope}` : ''})`,
+          'ok',
+        );
+      }
       await refreshStatuses();
     } catch (err) {
       showBanner(err instanceof Error ? err.message : String(err), 'err');
@@ -1874,44 +1831,8 @@
 
   document.getElementById('ws-init-ai-override-mode')?.addEventListener('change', syncWsInitFormUi);
 
-  // Universal Visual Guide Lightbox Modal
-  document.querySelectorAll('[data-open-cnb-guide], [data-open-guide]').forEach((btn) => {
-    btn.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      const key = btn.dataset.openGuide || 'cnb-token';
-      openWsGuideModal(btn, key);
-    });
-  });
-  document.getElementById('btn-close-cnb-guide')?.addEventListener('click', closeWsGuideModal);
-  document.getElementById('btn-close-cnb-guide-foot')?.addEventListener('click', closeWsGuideModal);
-  document.getElementById('cnb-guide-modal')?.addEventListener('click', (ev) => {
-    if (ev.target === document.getElementById('cnb-guide-modal')) closeWsGuideModal();
-  });
-  const toggleWsGuideZoom = () => {
-    wsGuideZoomed = !wsGuideZoomed;
-    syncWsGuideZoomUi();
-  };
-  document.getElementById('cnb-guide-img')?.addEventListener('click', toggleWsGuideZoom);
-  document.getElementById('btn-toggle-cnb-zoom')?.addEventListener('click', toggleWsGuideZoom);
-  document.getElementById('cnb-guide-scroll')?.addEventListener(
-    'scroll',
-    () => {
-      const sc = document.getElementById('cnb-guide-scroll');
-      if (!sc) return;
-      sc.classList.add('is-scrolling');
-      if (wsGuideScrollTimer) clearTimeout(wsGuideScrollTimer);
-      wsGuideScrollTimer = setTimeout(() => { sc.classList.remove('is-scrolling'); }, 2000);
-    },
-    { passive: true },
-  );
-  document.addEventListener('keydown', (ev) => {
-    const modal = document.getElementById('cnb-guide-modal');
-    if (ev.key === 'Escape' && modal && !modal.hidden) {
-      ev.preventDefault();
-      closeWsGuideModal();
-    }
-  });
+  // Universal Visual Guide Lightbox Modal via shared.js (includes collapsed CNB least-privilege scopes)
+  wsGuideModal.bindDomEvents();
 
   syncWsInitFormUi();
   void initLocale().then(() => Promise.all([refreshWsSecrets(), refreshStatuses()]));

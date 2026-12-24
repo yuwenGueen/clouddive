@@ -1,10 +1,16 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.2 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
+// CloudDive Cindy Plugin Panel v0.5.3 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
 (function () {
-  const CHANNEL_NAME = 'clouddive-plugin-v1';
+  const shared = window.CloudDiveUiShared || {};
+  const CHANNEL_NAME = shared.CHANNEL_NAME || 'clouddive-plugin-v1';
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
-  const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
-  const pendingRpc = new Map();
+  const rpcClient = shared.createRpcClient({
+    channelName: CHANNEL_NAME,
+    prefix: 'pnl',
+    isZh: () => /^zh\b/i.test(locale),
+    onBroadcast: (data) => handleChannelBroadcast(data),
+  });
+  const bc = rpcClient.bc;
 
   const STRINGS = {
     'zh-CN': {
@@ -615,12 +621,10 @@
   let pendingPrefWrites = 0;
   let toastTimer = null;
   let scrollTimer = null;
-  let guideScrollTimer = null;
-  let guideZoomed = false;
-  let guideReturnFocusEl = null;
-  let activeGuideKey = 'cnb-token';
   let vaultScopeManuallyEdited = false;
   let globalAiKeyConfigured = false;
+  const discoveryGuard = shared.createRequestGuard();
+  const inspectGuard = shared.createRequestGuard();
   const AI_PROVIDER_DEFAULTS = {
     qwen: { model: 'qwen-plus', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
     deepseek: { model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' },
@@ -638,8 +642,6 @@
   let wizardMode = 'create'; // 'attach' | 'create'
   let wizardModeUserChosen = false;
   let rotatingToken = false;
-  let discoverySeq = 0;
-  let inspectSeq = 0;
   const discoveryCache = {
     cnb: null,
     github: null,
@@ -692,29 +694,6 @@
     return `${num} B`;
   }
 
-  function deriveScopeSlug(raw) {
-    let s = String(raw || '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^[-_]+|[-_]+$/g, '')
-      .slice(0, 48);
-    if (!s || s === 'default') s = s === 'default' ? 'profile-isolated' : 'isolated-vault';
-    return s;
-  }
-
-  function deriveSecretsFilePlaceholder(profileId) {
-    const safe = String(profileId || '')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^[-_]+|[-_]+$/g, '')
-      .slice(0, 48);
-    return safe ? `clouddive-${safe}.yml` : 'clouddive.yml';
-  }
-
   function deriveUniqueProfileId(backend, repoLeaf) {
     const cleanLeaf = String(repoLeaf || 'desktop')
       .trim()
@@ -733,102 +712,24 @@
     return base;
   }
 
-  function generateStrongToken(numBytes = 24) {
-    const bytes = new Uint8Array(numBytes);
-    crypto.getRandomValues(bytes);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
+  const generateStrongToken = shared.generateStrongToken;
+  const deriveScopeSlug = shared.deriveScopeSlug;
+  const deriveSecretsFilePlaceholder = shared.deriveSecretsFilePlaceholder;
 
   async function ensureInitSecretsReady({ apiTokenOnly = false } = {}) {
-    try {
-      const resp = await fetch('/secrets');
-      if (!resp.ok) return;
-      const list = await resp.json();
-      const map = Object.fromEntries((Array.isArray(list) ? list : []).map((x) => [x.key, x]));
-      if (!map.clouddive_api_token?.saved || !map.gateway_sync_token?.saved) {
-        const tok = generateStrongToken(24);
-        await fetch('/secrets/clouddive_api_token', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ value: tok }),
-        });
-        await fetch('/secrets/gateway_sync_token', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ value: tok }),
-        });
-      }
-      if (!apiTokenOnly && !map.archive_key?.saved) {
-        const ak = generateStrongToken(24);
-        await fetch('/secrets/archive_key', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ value: ak }),
-        });
-      }
-    } catch {}
+    return shared.ensureInitSecretsReady({ apiTokenOnly, isZh: isZh() });
   }
 
   async function saveGlobalGatewayToken(tok) {
     const clean = String(tok || '').trim();
     if (clean.length < 16) return false;
-    const r1 = await fetch('/secrets/clouddive_api_token', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ value: clean }),
-    });
-    if (!r1.ok) return false;
-    await fetch('/secrets/gateway_sync_token', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ value: clean }),
-    }).catch(() => {});
+    const res = await shared.saveSecretPair('clouddive_api_token', 'gateway_sync_token', clean, { isZh: isZh() });
+    if (!res.ok) throw new Error(res.error || 'Failed to save gateway token');
     return true;
   }
 
-  async function rpcCall(method, params, timeoutMs) {
-    if (!bc) throw new Error('BroadcastChannel unavailable');
-    await fetch('/wake').catch(() => {});
-    const reqId = `pnl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    return new Promise((resolve, reject) => {
-      let attempts = 0;
-      let acked = false;
-      const sendOnce = () => {
-        attempts += 1;
-        bc.postMessage({ type: 'rpc-call', reqId, method, params: params || {} });
-      };
-      const retryTimer = setInterval(() => {
-        if (!pendingRpc.has(reqId) || acked || attempts >= 18) {
-          clearInterval(retryTimer);
-          return;
-        }
-        sendOnce();
-      }, 350);
-      const timer = setTimeout(() => {
-        clearInterval(retryTimer);
-        pendingRpc.delete(reqId);
-        reject(new Error(isZh() ? '请求超时，请重试' : 'Request timed out'));
-      }, timeoutMs || 65000);
-      pendingRpc.set(reqId, {
-        ack: () => {
-          acked = true;
-          clearInterval(retryTimer);
-        },
-        resolve: (val) => {
-          clearInterval(retryTimer);
-          clearTimeout(timer);
-          resolve(val);
-        },
-        reject: (err) => {
-          clearInterval(retryTimer);
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      sendOnce();
-    });
+  function rpcCall(method, params, timeoutMs) {
+    return rpcClient.rpcCall(method, params, timeoutMs);
   }
 
   function showNotice(text, kind) {
@@ -1003,7 +904,15 @@
     }
     if (attachPane) attachPane.hidden = wizardMode !== 'attach';
     if (createPane) createPane.hidden = wizardMode !== 'create';
+    syncWizardVaultScopeDefault();
+    syncAttachAiOverrideUi();
   }
+
+  const guideModalCtrl = shared.createGuideModalController({
+    getPack: () => pack(),
+    isZh: () => isZh(),
+    anchorToTrigger: false,
+  });
 
   function applyI18n() {
     const p = pack();
@@ -1030,147 +939,17 @@
       closeGuideBtn.setAttribute('aria-label', p.btn_close);
       closeGuideBtn.setAttribute('title', p.btn_close);
     }
-    const guideImg = $('cnb-guide-img');
-    if (guideImg) guideImg.setAttribute('alt', p.guide_img_alt);
-    applyGuideModalContent(activeGuideKey);
-    syncCnbGuideZoomUi();
+    guideModalCtrl.refreshLocale();
     syncGlobalAiUi();
     renderAll();
   }
 
-  function getGuideSpec(guideKey) {
-    const p = pack();
-    switch (guideKey) {
-      case 'cnb-owner':
-        return {
-          title: p.guide_cnb_owner_title,
-          tip: p.guide_cnb_owner_tip,
-          imgSrc: '/assets/guide-cnb-owner.svg',
-          imgAlt: p.guide_cnb_owner_title,
-          isSvg: true,
-          linkHref: 'https://cnb.cool',
-          linkText: p.guide_cnb_owner_link,
-        };
-      case 'github-pat':
-        return {
-          title: p.guide_gh_pat_title,
-          tip: p.guide_gh_pat_tip,
-          imgSrc: '/assets/guide-github-pat.svg',
-          imgAlt: p.guide_gh_pat_title,
-          isSvg: true,
-          linkHref: 'https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive',
-          linkText: p.guide_gh_pat_link,
-        };
-      case 'vault-isolation':
-        return {
-          title: p.guide_vault_iso_title,
-          tip: p.guide_vault_iso_tip,
-          imgSrc: '/assets/guide-vault-isolation.svg',
-          imgAlt: p.guide_vault_iso_title,
-          isSvg: true,
-          linkHref: '',
-          linkText: '',
-        };
-      case 'secret-adoption':
-        return {
-          title: p.guide_secret_adopt_title,
-          tip: p.guide_secret_adopt_tip,
-          imgSrc: '/assets/guide-secret-adoption.svg',
-          imgAlt: p.guide_secret_adopt_title,
-          isSvg: true,
-          linkHref: '',
-          linkText: '',
-        };
-      case 'hybrid-workflow':
-        return {
-          title: p.guide_hybrid_title,
-          tip: p.guide_hybrid_tip,
-          imgSrc: '/assets/guide-hybrid-workflow.svg',
-          imgAlt: p.guide_hybrid_title,
-          isSvg: true,
-          linkHref: '',
-          linkText: '',
-        };
-      case 'cnb-token':
-      default:
-        return {
-          title: p.guide_modal_title,
-          tip: p.guide_modal_tip,
-          imgSrc: '/assets/cnb-token-guide.jpg',
-          imgAlt: p.guide_img_alt,
-          isSvg: false,
-          linkHref: 'https://cnb.cool/profile/token',
-          linkText: p.guide_open_cnb,
-        };
-    }
-  }
-
-  function applyGuideModalContent(guideKey) {
-    activeGuideKey = guideKey || 'cnb-token';
-    const spec = getGuideSpec(activeGuideKey);
-    const titleEl = $('cnb-guide-title');
-    const tipEl = $('cnb-guide-tip');
-    const imgEl = $('cnb-guide-img');
-    const stageEl = $('cnb-guide-stage');
-    const linkEl = $('cnb-guide-link');
-    if (titleEl) titleEl.textContent = spec.title;
-    if (tipEl) tipEl.textContent = spec.tip;
-    if (imgEl) {
-      imgEl.setAttribute('src', spec.imgSrc);
-      imgEl.setAttribute('alt', spec.imgAlt);
-    }
-    if (stageEl) stageEl.classList.toggle('is-svg', Boolean(spec.isSvg));
-    if (linkEl) {
-      if (spec.linkHref) {
-        linkEl.hidden = false;
-        linkEl.setAttribute('href', spec.linkHref);
-        linkEl.textContent = spec.linkText;
-      } else {
-        linkEl.hidden = true;
-      }
-    }
-  }
-
-  function syncCnbGuideZoomUi() {
-    const p = pack();
-    const img = $('cnb-guide-img');
-    const hint = $('cnb-guide-zoom-hint');
-    const btn = $('btn-toggle-cnb-zoom');
-    if (img) img.classList.toggle('is-zoomed', guideZoomed);
-    if (hint) hint.textContent = guideZoomed ? p.guide_zoom_hint_zoomed : p.guide_zoom_hint_fit;
-    if (btn) btn.textContent = guideZoomed ? p.guide_zoom_out : p.guide_zoom_in;
-  }
-
   function openGuideModal(guideKey, triggerEl) {
-    const modal = $('cnb-guide-modal');
-    if (!modal) return;
-    guideReturnFocusEl = triggerEl || document.activeElement;
-    guideZoomed = false;
-    applyGuideModalContent(guideKey || 'cnb-token');
-    syncCnbGuideZoomUi();
-    modal.hidden = false;
-    const scroller = $('cnb-guide-scroll');
-    if (scroller) {
-      scroller.scrollTop = 0;
-      scroller.scrollLeft = 0;
-    }
-    $('btn-close-cnb-guide')?.focus();
-  }
-
-  function openCnbGuideModal(triggerEl) {
-    openGuideModal('cnb-token', triggerEl);
+    guideModalCtrl.open(guideKey || 'cnb-token', triggerEl);
   }
 
   function closeCnbGuideModal() {
-    const modal = $('cnb-guide-modal');
-    if (!modal || modal.hidden) return;
-    modal.hidden = true;
-    guideZoomed = false;
-    syncCnbGuideZoomUi();
-    if (guideReturnFocusEl && typeof guideReturnFocusEl.focus === 'function') {
-      try { guideReturnFocusEl.focus(); } catch {}
-    }
-    guideReturnFocusEl = null;
+    guideModalCtrl.close();
   }
 
   function renderHero() {
@@ -1519,19 +1298,38 @@
     const ownerGuideBtn = $('btn-cnb-owner-guide');
     if (ownerGuideBtn) ownerGuideBtn.hidden = b !== 'cnb';
     syncInitAiOverrideUi();
+    syncAttachAiOverrideUi();
+    syncWizardVaultScopeDefault();
 
     const profVal = String($('init-profile')?.value || '').trim();
-    const scopeInput = $('init-vault-scope');
-    if (scopeInput && !vaultScopeManuallyEdited) {
-      scopeInput.value = deriveScopeSlug(profVal || 'cindy-desktop');
-    }
-
     const cnbAdv = $('init-cnb-secrets-details');
     if (cnbAdv) cnbAdv.hidden = b !== 'cnb';
     const secFileInput = $('init-secrets-file');
     if (secFileInput) {
       secFileInput.placeholder = deriveSecretsFilePlaceholder(profVal || 'cindy-desktop');
     }
+  }
+
+  function syncWizardVaultScopeDefault() {
+    const scopeInput = $('init-vault-scope');
+    if (!scopeInput || vaultScopeManuallyEdited) return;
+    const attachProf = String($('attach-profile-id')?.value || '').trim();
+    const createProf = String($('init-profile')?.value || '').trim();
+    const activeProfileId = wizardMode === 'attach' && attachProf ? attachProf : createProf || 'cindy-desktop';
+    scopeInput.value = deriveScopeSlug(activeProfileId);
+  }
+
+  function syncAttachAiOverrideUi() {
+    const isIso = Boolean($('init-vault-isolated')?.checked);
+    const modeEl = $('attach-ai-override-mode');
+    const customBox = $('attach-ai-override-custom');
+    if (!modeEl || !customBox) return;
+    const isoOpt = modeEl.querySelector('option[value="isolated-custom"]');
+    if (isoOpt) isoOpt.disabled = !isIso;
+    if (!isIso && modeEl.value === 'isolated-custom') {
+      modeEl.value = 'inherit-global';
+    }
+    customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
   }
 
   function renderOwnerControls(owners) {
@@ -1625,8 +1423,50 @@
     const emptyBox = $('attach-empty-repo-box');
     const submitBtn = $('btn-attach-submit');
     const isIso = Boolean($('init-vault-isolated')?.checked);
+    const effProbeState =
+      selectedInspectResult && selectedInspectResult.repo === repo.slug && selectedInspectResult.probeState
+        ? selectedInspectResult.probeState
+        : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+    const effProbeError =
+      (selectedInspectResult && selectedInspectResult.repo === repo.slug ? selectedInspectResult.probeError : '') ||
+      repo.probeError ||
+      '';
 
-    if (!repo.isCloudDive) {
+    if (selectedInspectLoading || effProbeState === 'unprobed') {
+      if (cdBox) cdBox.hidden = false;
+      if (emptyBox) emptyBox.hidden = true;
+      const statusEl = $('attach-inspect-status');
+      if (statusEl) {
+        statusEl.className = 'cd-adopt-status';
+        statusEl.textContent = p.attach_inspecting;
+      }
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = p.attach_inspecting;
+      }
+      return;
+    }
+
+    if (effProbeState === 'probe_failed') {
+      if (cdBox) cdBox.hidden = false;
+      if (emptyBox) emptyBox.hidden = true;
+      const statusEl = $('attach-inspect-status');
+      if (statusEl) {
+        statusEl.className = 'cd-adopt-status is-warn';
+        statusEl.textContent = isZh()
+          ? `探测仓库模板失败（${effProbeError || '网络/权限异常'}），为防覆盖已有配置或存档密钥已禁止当作空仓初始化；请点击刷新重试。`
+          : `Template probe failed (${effProbeError || 'network/auth error'}). Refusing to initialize as empty; retry refresh.`;
+      }
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = isZh() ? '探测失败，暂不可接入' : 'Probe Failed';
+      }
+      return;
+    }
+
+    if (submitBtn) submitBtn.disabled = false;
+
+    if (effProbeState !== 'confirmed_clouddive') {
       if (cdBox) cdBox.hidden = true;
       if (emptyBox) emptyBox.hidden = false;
       if (submitBtn) submitBtn.textContent = p.btn_attach_init_submit;
@@ -1844,11 +1684,22 @@
 
           const badges = document.createElement('span');
           badges.className = 'cd-repo-badges';
-          if (repo.isCloudDive) {
+          const pState = repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+          if (pState === 'confirmed_clouddive') {
             const cdBadge = document.createElement('span');
             cdBadge.className = 'cd-badge cd-badge-cnb';
             cdBadge.textContent = p.badge_clouddive;
             badges.appendChild(cdBadge);
+          } else if (pState === 'probe_failed') {
+            const failBadge = document.createElement('span');
+            failBadge.className = 'cd-badge cd-badge-warn';
+            failBadge.textContent = isZh() ? '探测失败' : 'Probe Failed';
+            badges.appendChild(failBadge);
+          } else if (pState === 'unprobed') {
+            const uBadge = document.createElement('span');
+            uBadge.className = 'cd-badge';
+            uBadge.textContent = isZh() ? '待检测' : 'Unprobed';
+            badges.appendChild(uBadge);
           } else {
             const prBadge = document.createElement('span');
             prBadge.className = 'cd-badge';
@@ -1896,6 +1747,7 @@
     if (pidEl) {
       pidEl.value = deriveUniqueProfileId(wizardBackend, repo.name);
     }
+    syncWizardVaultScopeDefault();
     const modeSel = $('attach-adoption-mode');
     if (modeSel) modeSel.value = '';
     const tokEl = $('attach-user-token');
@@ -1903,13 +1755,14 @@
 
     renderStep3Repos();
 
-    if (!repo.alreadyBoundProfileId && repo.isCloudDive) {
+    // Live-inspect ANY selected unbound repo (including beyond first 12 / unprobed / probe_failed) so we never mistake unprobed/error for empty!
+    if (!repo.alreadyBoundProfileId) {
       void inspectSelectedRepo(repo);
     }
   }
 
   async function inspectSelectedRepo(repo) {
-    const seq = ++inspectSeq;
+    const seq = inspectGuard.next();
     selectedInspectLoading = true;
     renderAttachConfirmBox();
     try {
@@ -1927,21 +1780,29 @@
         },
         35000,
       );
-      if (seq !== inspectSeq) return;
+      if (!inspectGuard.isCurrent(seq)) return;
       selectedInspectResult = res;
-    } catch {
-      if (seq !== inspectSeq) return;
-      selectedInspectResult = null;
+      if (res && res.ok) {
+        repo.isCloudDive = Boolean(res.isCloudDive);
+        repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
+        repo.probeError = res.probeError || '';
+        if (res.detected) repo.detected = res.detected;
+      }
+    } catch (err) {
+      if (!inspectGuard.isCurrent(seq)) return;
+      repo.probeState = 'probe_failed';
+      repo.probeError = err instanceof Error ? err.message : String(err);
+      selectedInspectResult = { ok: false, repo: repo.slug, probeState: 'probe_failed', probeError: repo.probeError };
     } finally {
-      if (seq === inspectSeq) {
+      if (inspectGuard.isCurrent(seq)) {
         selectedInspectLoading = false;
-        renderAttachConfirmBox();
+        renderStep3Repos();
       }
     }
   }
 
   async function discoverAccountRepos({ backend = wizardBackend, ephemeralToken = '' } = {}) {
-    const seq = ++discoverySeq;
+    const seq = discoveryGuard.next();
     discoveryLoading = true;
     discoveryError = '';
     renderStep1And2();
@@ -1955,7 +1816,7 @@
         },
         35000,
       );
-      if (seq !== discoverySeq) return;
+      if (!discoveryGuard.isCurrent(seq)) return;
       discoveryCache[backend] = res;
       discoveryError = '';
 
@@ -1968,13 +1829,14 @@
         selectedAttachSlug = firstUnboundCd.slug;
         const pidEl = $('attach-profile-id');
         if (pidEl) pidEl.value = deriveUniqueProfileId(backend, firstUnboundCd.name);
+        syncWizardVaultScopeDefault();
         void inspectSelectedRepo(firstUnboundCd);
       }
     } catch (err) {
-      if (seq !== discoverySeq) return;
+      if (!discoveryGuard.isCurrent(seq)) return;
       discoveryError = err instanceof Error ? err.message : String(err);
     } finally {
-      if (seq === discoverySeq) {
+      if (discoveryGuard.isCurrent(seq)) {
         discoveryLoading = false;
         renderStep1And2();
         renderStep3Repos();
@@ -2308,23 +2170,10 @@
   }
 
   async function refreshSecrets() {
-    try {
-      const resp = await fetch('/secrets');
-      if (!resp.ok) return;
-      const list = await resp.json();
-      if (!Array.isArray(list)) return;
-      const next = {};
-      for (const item of list) {
-        if (item && item.key) {
-          next[item.key] = {
-            saved: Boolean(item.saved),
-            hostAvailable: Boolean(item.hostAvailable),
-          };
-        }
-      }
-      secretsStatus = next;
-      renderOnboarding();
-    } catch {}
+    const next = await shared.fetchSecretsStatus();
+    if (!next) return;
+    secretsStatus = next;
+    renderOnboarding();
   }
 
   async function refreshPluginHome(attempt = 1) {
@@ -2541,7 +2390,8 @@
         showPrefsToast(p.toast_spec_restart);
         void refreshStatuses();
       } else {
-        showPrefsToast(p.toast_saved);
+        const msg = shared.formatPreferenceSyncMessage(res, { isZh: isZh() });
+        showPrefsToast(msg.text || p.toast_saved);
       }
       renderAll();
     } catch (err) {
@@ -2694,8 +2544,16 @@
 
       if (action === 'down' && prof) {
         btn.textContent = p.btn_downing;
+        const activeWs = Array.isArray(prof.workspaces) && prof.workspaces.length > 0 ? prof.workspaces[0] : null;
         try {
-          await rpcCall('ui/down', { profile: prof.id }, 180000);
+          const downRes = await rpcCall(
+            'ui/down',
+            { profile: prof.id, ...(activeWs?.sn ? { sn: activeWs.sn } : {}) },
+            180000,
+          );
+          if (downRes && downRes.ok === false) {
+            throw new Error(downRes.error || 'Shutdown failed');
+          }
           hidePreviewHandoff();
           showNotice(p.msg_down(prof.label || prof.id), 'ok');
           await refreshStatuses();
@@ -2844,7 +2702,7 @@
     $('btn-recheck-creds')?.addEventListener('click', () => { void handleRecheck(); });
     $('btn-recheck-gh')?.addEventListener('click', () => { void handleRecheck(); });
 
-    // Step 2: In-place CNB token connect (write-only to /secrets/cnb_token + /secrets/cnb_git_token)
+    // Step 2: In-place CNB token connect (strict dual-write to /secrets/cnb_token + /secrets/cnb_git_token)
     const btnSaveCnb = $('btn-save-cnb-token');
     const inpCnb = $('panel-cnb-token-input');
     if (btnSaveCnb && inpCnb) {
@@ -2855,23 +2713,14 @@
         btnSaveCnb.disabled = true;
         btnSaveCnb.textContent = p.btn_saving_secret;
         try {
-          const r1 = await fetch('/secrets/cnb_token', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ value: val }),
-          });
-          if (!r1.ok) throw new Error(p.msg_cnb_save_err);
-          await fetch('/secrets/cnb_git_token', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ value: val }),
-          }).catch(() => {});
+          const pairRes = await shared.saveSecretPair('cnb_token', 'cnb_git_token', val, { isZh: isZh() });
+          await refreshSecrets();
+          if (!pairRes.ok) throw new Error(pairRes.error || p.msg_cnb_save_err);
           inpCnb.value = '';
           rotatingToken = false;
           discoveryCache.cnb = null;
           selectedAttachSlug = '';
           wizardModeUserChosen = false;
-          await refreshSecrets();
           showNotice(p.msg_cnb_saved, 'ok');
           await discoverAccountRepos({ backend: 'cnb' });
         } catch (err) {
@@ -2883,7 +2732,7 @@
       });
     }
 
-    // Step 2: In-place GitHub PAT connect (symmetric: write-only to /secrets/github_token + /secrets/github_sync_pat)
+    // Step 2: In-place GitHub PAT connect (strict dual-write to /secrets/github_token + /secrets/github_sync_pat)
     const btnSaveGh = $('btn-save-gh-token');
     const inpGh = $('panel-gh-token-input');
     if (btnSaveGh && inpGh) {
@@ -2894,23 +2743,14 @@
         btnSaveGh.disabled = true;
         btnSaveGh.textContent = p.btn_saving_secret;
         try {
-          const r1 = await fetch('/secrets/github_token', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ value: val }),
-          });
-          if (!r1.ok) throw new Error(p.msg_gh_save_err);
-          await fetch('/secrets/github_sync_pat', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ value: val }),
-          }).catch(() => {});
+          const pairRes = await shared.saveSecretPair('github_token', 'github_sync_pat', val, { isZh: isZh() });
+          await refreshSecrets();
+          if (!pairRes.ok) throw new Error(pairRes.error || p.msg_gh_save_err);
           inpGh.value = '';
           rotatingToken = false;
           discoveryCache.github = null;
           selectedAttachSlug = '';
           wizardModeUserChosen = false;
-          await refreshSecrets();
           showNotice(p.msg_gh_saved, 'ok');
           await discoverAccountRepos({ backend: 'github' });
         } catch (err) {
@@ -2935,8 +2775,45 @@
     });
     $('init-vault-mode')?.addEventListener('change', renderStep1And2);
     $('init-profile')?.addEventListener('input', renderStep1And2);
+    $('attach-profile-id')?.addEventListener('input', syncWizardVaultScopeDefault);
+    $('attach-ai-override-mode')?.addEventListener('change', syncAttachAiOverrideUi);
     $('init-vault-scope')?.addEventListener('input', () => {
       vaultScopeManuallyEdited = true;
+    });
+
+    // Direct paste full owner/repo lookup (supports sub-orgs like team/sub/my-desktop)
+    $('btn-attach-manual-lookup')?.addEventListener('click', async () => {
+      const inp = $('attach-manual-repo-input');
+      const slug = String(inp?.value || '').trim().replace(/^\/+|\/+$/g, '');
+      if (!slug || !slug.includes('/')) {
+        showNotice(isZh() ? '请输入完整的私有仓路径（如 team/sub/my-desktop）' : 'Enter full private repo path (e.g. team/sub/my-desktop)', 'warn');
+        inp?.focus();
+        return;
+      }
+      const lastSlash = slug.lastIndexOf('/');
+      const owner = slug.slice(0, lastSlash);
+      const name = slug.slice(lastSlash + 1);
+      if (!discoveryCache[wizardBackend]) {
+        discoveryCache[wizardBackend] = { ok: true, backend: wizardBackend, owners: owner ? [owner] : [], repos: [] };
+      }
+      const list = discoveryCache[wizardBackend].repos;
+      let existing = list.find((r) => r.slug.toLowerCase() === slug.toLowerCase());
+      if (!existing) {
+        existing = {
+          slug,
+          owner,
+          name,
+          branch: 'main',
+          private: true,
+          isCloudDive: false,
+          probeState: 'unprobed',
+          probeError: '',
+          alreadyBoundProfileId: (kvState.profiles || []).find((pr) => (pr.backend || 'cnb') === wizardBackend && String(pr.repo || '').toLowerCase() === slug.toLowerCase())?.id || '',
+          detected: null,
+        };
+        list.unshift(existing);
+      }
+      selectAttachRepo(existing);
     });
 
     const btnDiscoverIso = $('btn-discover-iso-repos');
@@ -3030,26 +2907,48 @@
           return;
         }
 
-        const adoptionMode = repo.isCloudDive ? String($('attach-adoption-mode')?.value || 'auto') : 'auto';
+        const effProbeState =
+          selectedInspectResult && selectedInspectResult.repo === repo.slug && selectedInspectResult.probeState
+            ? selectedInspectResult.probeState
+            : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+        if (effProbeState !== 'confirmed_clouddive' && effProbeState !== 'confirmed_empty') {
+          showNotice(isZh() ? '请等待仓库模板探测确认后再接入，严禁把探测失败当作空仓初始化。' : 'Wait for template probe confirmation before attaching.', 'warn');
+          return;
+        }
+        const isConfirmedCd = effProbeState === 'confirmed_clouddive';
+        const adoptionMode = isConfirmedCd ? String($('attach-adoption-mode')?.value || 'auto') : 'auto';
         const userTokEl = $('attach-user-token');
         const userApiToken = adoptionMode === 'user-supplied-token' ? String(userTokEl?.value || '').trim() : '';
-        if (repo.isCloudDive && adoptionMode === 'user-supplied-token' && userApiToken.length < 16) {
+        if (isConfirmedCd && adoptionMode === 'user-supplied-token' && userApiToken.length < 16) {
           showNotice(p.msg_need_user_api_tok, 'warn');
           userTokEl?.focus();
           return;
         }
 
+        const aiOvMode = String($('attach-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
+        const attachAiOverride =
+          aiOvMode === 'disabled'
+            ? { mode: 'disabled' }
+            : isIso && aiOvMode === 'isolated-custom'
+              ? {
+                  mode: 'isolated-custom',
+                  provider: String($('attach-ai-provider')?.value || 'qwen'),
+                  model: String($('attach-ai-model')?.value || '').trim(),
+                  baseUrl: String($('attach-ai-base-url')?.value || '').trim(),
+                  injectOnBoot: true,
+                }
+              : isIso && aiOvMode === 'inherit-global'
+                ? { mode: 'inherit-global', allowGlobalInherit: true }
+                : { mode: 'inherit-global' };
+        const attachAiApiKey = isIso && aiOvMode === 'isolated-custom' ? String($('attach-ai-api-key')?.value || '').trim() : '';
+
         attachSubmit.disabled = true;
         attachSubmit.textContent = p.btn_attaching;
         try {
-          if (!repo.isCloudDive) {
-            if (!isIso) await ensureInitSecretsReady();
-          } else if (adoptionMode === 'user-supplied-token' && !isIso) {
-            // Write directly to same-origin /secrets (never pass plaintext through /kv or RPC!)
-            const ok = await saveGlobalGatewayToken(userApiToken);
-            if (!ok) throw new Error(p.msg_need_user_api_tok);
-            await refreshSecrets();
-          } else if (adoptionMode === 'sync-api-token-only' && !isIso) {
+          // NEVER overwrite global /secrets/clouddive_api_token BEFORE ui/attach_existing_repo validates and succeeds!
+          if (!isConfirmedCd && !isIso) {
+            await ensureInitSecretsReady({ apiTokenOnly: true });
+          } else if (isConfirmedCd && adoptionMode === 'sync-api-token-only' && !isIso) {
             await ensureInitSecretsReady({ apiTokenOnly: true });
           }
 
@@ -3059,7 +2958,9 @@
             branch: repo.branch || 'main',
             profileId,
             setDefault: true,
-            ...(repo.isCloudDive
+            aiOverride: attachAiOverride,
+            ...(attachAiApiKey ? { aiOverrideApiKey: attachAiApiKey } : {}),
+            ...(isConfirmedCd
               ? {
                   secretAdoptionMode: adoptionMode,
                   ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
@@ -3083,8 +2984,15 @@
           };
 
           const res = await rpcCall('ui/attach_existing_repo', payload, 90000);
+          // Only update global gateway token AFTER backend validation & profile binding succeeded!
+          if (isConfirmedCd && adoptionMode === 'user-supplied-token' && !isIso && res?.vaultMode !== 'isolated') {
+            await saveGlobalGatewayToken(userApiToken);
+            await refreshSecrets();
+          }
           if (userTokEl) userTokEl.value = '';
           if (vaultTokenEl) vaultTokenEl.value = '';
+          const aiKeyEl = $('attach-ai-api-key');
+          if (aiKeyEl) aiKeyEl.value = '';
           const isoToggle = $('init-vault-isolated');
           if (isoToggle) isoToggle.checked = false;
           vaultScopeManuallyEdited = false;
@@ -3093,16 +3001,25 @@
           selectedProfileId = res?.profileId || profileId;
           await refreshAll();
           setTab('workbench');
-          showNotice(
-            p.msg_attach_done(
-              res?.backend || wizardBackend,
-              res?.repo || repo.slug,
-              selectedProfileId,
-              res?.vaultMode === 'isolated' ? res.vaultScope : '',
-              res?.strategy || adoptionMode,
-            ),
-            'ok',
-          );
+          if (res?.needsManualSecrets) {
+            showNotice(
+              isZh()
+                ? `已建档（${selectedProfileId}），但本机缺少 gh CLI 或密钥同步失败，密钥待手动同步/未验证：${res.secretsUrl || ''}`
+                : `Profile (${selectedProfileId}) created, but secrets require manual sync (unverified): ${res.secretsUrl || ''}`,
+              'warn',
+            );
+          } else {
+            showNotice(
+              p.msg_attach_done(
+                res?.backend || wizardBackend,
+                res?.repo || repo.slug,
+                selectedProfileId,
+                res?.vaultMode === 'isolated' ? res.vaultScope : '',
+                res?.strategy || adoptionMode,
+              ),
+              'ok',
+            );
+          }
         } catch (err) {
           showNotice(err instanceof Error ? err.message : String(err), 'err');
         } finally {
@@ -3426,85 +3343,32 @@
       }
     });
 
-    // Universal Visual Guide Lightbox Modal (CNB token / CNB owner / GitHub PAT / Vault / Secret adoption / Hybrid workflow)
-    document.querySelectorAll('[data-open-cnb-guide], [data-open-guide]').forEach((btn) => {
-      btn.addEventListener('click', (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        const key = btn.dataset.openGuide || 'cnb-token';
-        openGuideModal(key, btn);
-      });
-    });
-    $('btn-close-cnb-guide')?.addEventListener('click', closeCnbGuideModal);
-    $('btn-close-cnb-guide-foot')?.addEventListener('click', closeCnbGuideModal);
-    $('cnb-guide-modal')?.addEventListener('click', (ev) => {
-      if (ev.target === $('cnb-guide-modal')) closeCnbGuideModal();
-    });
-    const toggleZoom = () => {
-      guideZoomed = !guideZoomed;
-      syncCnbGuideZoomUi();
-    };
-    $('cnb-guide-img')?.addEventListener('click', toggleZoom);
-    $('btn-toggle-cnb-zoom')?.addEventListener('click', toggleZoom);
-    $('cnb-guide-scroll')?.addEventListener(
-      'scroll',
-      () => {
-        const sc = $('cnb-guide-scroll');
-        if (!sc) return;
-        sc.classList.add('is-scrolling');
-        if (guideScrollTimer) clearTimeout(guideScrollTimer);
-        guideScrollTimer = setTimeout(() => {
-          sc.classList.remove('is-scrolling');
-        }, 2000);
-      },
-      { passive: true },
-    );
-    document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape' && $('cnb-guide-modal') && !$('cnb-guide-modal').hidden) {
-        ev.preventDefault();
-        closeCnbGuideModal();
-      }
-    });
+    // Universal Visual Guide Lightbox Modal via shared.js (CNB token + collapsed min-scopes / CNB owner / GitHub PAT / Vault / Secret adoption / Hybrid workflow)
+    guideModalCtrl.bindDomEvents();
 
     window.addEventListener('pagehide', () => {
       if (toastTimer) clearTimeout(toastTimer);
       if (scrollTimer) clearTimeout(scrollTimer);
-      if (guideScrollTimer) clearTimeout(guideScrollTimer);
       try {
         bc?.close();
       } catch {}
     });
   }
 
-  if (bc) {
-    bc.onmessage = (ev) => {
-      const data = ev?.data;
-      if (!data || typeof data !== 'object') return;
-      if (data.type === 'rpc-ack' && data.reqId && pendingRpc.has(data.reqId)) {
-        pendingRpc.get(data.reqId).ack?.();
-        return;
-      }
-      if (data.type === 'rpc-reply' && data.reqId && pendingRpc.has(data.reqId)) {
-        const h = pendingRpc.get(data.reqId);
-        pendingRpc.delete(data.reqId);
-        if (data.ok) h.resolve(data.result);
-        else h.reject(new Error(data.error || 'RPC failed'));
-        return;
-      }
-      if (data.type === 'locale-changed' && data.context) {
-        locale = data.context.uiLocale || data.context.locale || locale;
-        applyI18n();
-        return;
-      }
-      if (data.type === 'vault-scopes-changed') {
-        void refreshPluginHome();
-        return;
-      }
-      if (data.type === 'settings-changed') {
-        if (pendingPrefWrites > 0) return;
-        void Promise.all([loadKv(), refreshSecrets()]).then(() => Promise.all([refreshStatuses(), refreshPluginHome(), refreshGlobalAiStatus()]));
-      }
-    };
+  function handleChannelBroadcast(data) {
+    if (data.type === 'locale-changed' && data.context) {
+      locale = data.context.uiLocale || data.context.locale || locale;
+      applyI18n();
+      return;
+    }
+    if (data.type === 'vault-scopes-changed') {
+      void refreshPluginHome();
+      return;
+    }
+    if (data.type === 'settings-changed') {
+      if (pendingPrefWrites > 0) return;
+      void Promise.all([loadKv(), refreshSecrets()]).then(() => Promise.all([refreshStatuses(), refreshPluginHome(), refreshGlobalAiStatus()]));
+    }
   }
 
   bindEvents();

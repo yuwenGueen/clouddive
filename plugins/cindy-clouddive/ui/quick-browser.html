@@ -349,6 +349,7 @@
     let busy = false;
     let loadSeq = 0;
     let selectedProfileId = '';
+    let activeWorkspaceSn = '';
     let lastState = null;
     let locale = 'zh-CN';
 
@@ -444,6 +445,7 @@
 
       const ap = data.activeProfile || data.profiles[0];
       selectedProfileId = ap.id;
+      activeWorkspaceSn = String(ap.sn || '').trim();
       const isRunning = Boolean(data.running);
 
       dotEl.className = `dot ${isRunning ? (ap.restoreFailed ? 'warn' : 'on') : ''}`;
@@ -582,7 +584,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.5.2' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.5.3' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -652,7 +654,12 @@
     });
     downBtn.addEventListener('click', () => {
       const s = tr();
-      void runAction({ action: 'down', profile: selectedProfileId }, s.downing, s.doneDown, 180_000);
+      void runAction(
+        { action: 'down', profile: selectedProfileId, ...(activeWorkspaceSn ? { sn: activeWorkspaceSn } : {}) },
+        s.downing,
+        s.doneDown,
+        180_000,
+      );
     });
 
     applyLocaleCopy();

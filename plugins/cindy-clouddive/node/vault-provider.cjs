@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.2)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.3)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -447,7 +447,7 @@ function sanitizeProfileEntry(raw) {
   return out;
 }
 
-function initPluginHome({ pluginHome, pluginVersion = '0.5.2' } = {}) {
+function initPluginHome({ pluginHome, pluginVersion = '0.5.3' } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   ensureDirStrict(homePath, 0o700);
   const homeReal = fs.realpathSync(homePath);
@@ -509,7 +509,7 @@ function initPluginHome({ pluginHome, pluginVersion = '0.5.2' } = {}) {
   const manifestDoc = {
     schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
     pluginId: PLUGIN_ID,
-    pluginVersion: String(pluginVersion || '0.5.2'),
+    pluginVersion: String(pluginVersion || '0.5.3'),
     defaultVaultScope: DEFAULT_VAULT_SCOPE,
     activeVaultProvider: activeProvider,
     layout: {
@@ -541,7 +541,7 @@ function initPluginHome({ pluginHome, pluginVersion = '0.5.2' } = {}) {
   };
 }
 
-function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '0.5.2' } = {}) {
+function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '0.5.3' } = {}) {
   const initRes = initPluginHome({ pluginHome, pluginVersion });
   const homeReal = initRes.path;
   const sanitized = [];
@@ -1470,10 +1470,14 @@ async function initVaultScope({
   passphraseEnv = '',
   passphrase = '',
   initialSecrets = null,
-  pluginVersion = '0.5.2',
+  ownerProfileId = '',
+  createOnly = false,
+  allowOverwrite = false,
+  pluginVersion = '0.5.3',
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const cleanMode = String(mode || 'file-encrypted').trim();
+  const cleanOwner = String(ownerProfileId || '').trim().slice(0, 64);
   if (cleanMode !== 'file-encrypted' && cleanMode !== 'local-http') {
     throw makeError('VAULT_INVALID_MODE', `Isolated vault scope creation supports 'file-encrypted' or 'local-http' (got '${cleanMode}').`);
   }
@@ -1487,6 +1491,45 @@ async function initVaultScope({
   const providerRel = path.join(scopeSub, 'provider.json');
   const { candidate: providerFile } = resolveConfinedPluginPath(homeReal, providerRel, { allowedSubdir: scopeSub });
 
+  // Atomic ownership guard: refuse to silently overwrite an existing scope belonging to another profile
+  if (fs.existsSync(providerFile)) {
+    let existingDoc = null;
+    try {
+      existingDoc = JSON.parse(fs.readFileSync(providerFile, 'utf8'));
+    } catch {}
+    const existingOwner = typeof existingDoc?.ownerProfileId === 'string' ? existingDoc.ownerProfileId.trim() : '';
+    if (createOnly) {
+      throw makeError(
+        'VAULT_SCOPE_IN_USE',
+        `Isolated vault scope '${cleanScope}' is already in use${existingOwner ? ` by profile '${existingOwner}'` : ''}; refusing to overwrite existing provider or secrets.`,
+      );
+    }
+    if (existingOwner && cleanOwner && existingOwner !== cleanOwner) {
+      throw makeError(
+        'VAULT_SCOPE_IN_USE',
+        `Isolated vault scope '${cleanScope}' is already owned by profile '${existingOwner}'; refusing access from '${cleanOwner}'.`,
+      );
+    }
+    if (existingOwner && !cleanOwner && !allowOverwrite) {
+      throw makeError(
+        'VAULT_SCOPE_IN_USE',
+        `Isolated vault scope '${cleanScope}' is already owned by profile '${existingOwner}'; refusing to overwrite provider.`,
+      );
+    }
+    if (!existingOwner && cleanOwner && !allowOverwrite) {
+      throw makeError(
+        'VAULT_SCOPE_IN_USE',
+        `Isolated vault scope '${cleanScope}' already exists; refusing to claim or overwrite existing provider for '${cleanOwner}'.`,
+      );
+    }
+    if (existingDoc && typeof existingDoc === 'object' && existingDoc.mode && existingDoc.mode !== cleanMode && !allowOverwrite) {
+      throw makeError(
+        'VAULT_SCOPE_IN_USE',
+        `Isolated vault scope '${cleanScope}' already exists with mode '${existingDoc.mode}'; refusing to switch provider mode to '${cleanMode}'.`,
+      );
+    }
+  }
+
   let providerDoc;
   if (cleanMode === 'file-encrypted') {
     const cleanPassEnv = String(passphraseEnv || '').trim();
@@ -1497,6 +1540,7 @@ async function initVaultScope({
     providerDoc = {
       schemaVersion: VAULT_SCHEMA_VERSION,
       scope: cleanScope,
+      ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
       provider: 'local-vault',
       mode: 'file-encrypted',
       file: secretsRel,
@@ -1528,6 +1572,7 @@ async function initVaultScope({
     providerDoc = {
       schemaVersion: VAULT_SCHEMA_VERSION,
       scope: cleanScope,
+      ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
       provider: 'local-vault',
       mode: 'local-http',
       endpoint: String(endpoint).trim(),
@@ -1554,7 +1599,8 @@ async function initVaultScope({
   }
 
   const st = await prov.status();
-  return redactVaultSummary(st, cleanScope);
+  const summary = redactVaultSummary(st, cleanScope);
+  return cleanOwner ? { ...summary, ownerProfileId: cleanOwner } : summary;
 }
 
 async function setScopeSecret({ pluginHome, scope, key, value, passphrase } = {}) {
@@ -1689,7 +1735,7 @@ async function listVaultScopes({ pluginHome, hostSecrets = null, passphrase } = 
   return results;
 }
 
-async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '0.5.2', hostSecrets = null, passphrase } = {}) {
+async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '0.5.3', hostSecrets = null, passphrase } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   if (ensureInit) {
     initPluginHome({ pluginHome: homePath, pluginVersion });
@@ -1795,7 +1841,7 @@ function resolveChatKeyVaultProvider({
   scope = DEFAULT_VAULT_SCOPE,
   passphrase = '',
   autoInitMasterKey = false,
-  pluginVersion = '0.5.2',
+  pluginVersion = '0.5.3',
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const homePath = resolvePluginHomePath(pluginHome);
@@ -1882,7 +1928,7 @@ function resolveChatKeyVaultProvider({
   };
 }
 
-async function setChatApiKey({ pluginHome, scope = DEFAULT_VAULT_SCOPE, apiKey, passphrase, pluginVersion = '0.5.2' } = {}) {
+async function setChatApiKey({ pluginHome, scope = DEFAULT_VAULT_SCOPE, apiKey, passphrase, pluginVersion = '0.5.3' } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const val = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!val || /[\r\n\0]/.test(val) || val.length > 512) {

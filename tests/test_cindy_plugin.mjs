@@ -29,28 +29,29 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.2 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.3 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.2');
+  assert.equal(manifest.version, '0.5.3');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.2 and contain zero stale 0.5.0 / 0.5.1 / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.3 and contain zero stale 0.5.0 / 0.5.1 / 0.5.2 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
     'node/vault-provider.cjs',
     'ui/quick-browser.html',
+    'ui/shared.js',
     'ui/panel.js',
     'ui/workspace.js',
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.2/, `${rel} should reference version 0.5.2`);
-    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1|1\.4\.0/, `${rel} must not contain stale version 0.5.0, 0.5.1, or 1.4.0`);
+    assert.match(src, /0\.5\.3/, `${rel} should reference version 0.5.3`);
+    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1|0\.5\.2|1\.4\.0/, `${rel} must not contain stale version 0.5.0, 0.5.1, 0.5.2, or 1.4.0`);
   }
 
   // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
@@ -232,7 +233,15 @@ test('UI pages obey Cindy sandbox CSP, MCP Apps protocol, theming, locale, and s
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${htmlRel} must not contain inline <script>`);
     assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${htmlRel} must not contain inline event handlers`);
     assert.doesNotMatch(html, /target\s*=\s*["']_blank["']/i, `${htmlRel} must not use target="_blank"`);
+    assert.ok(html.includes('<script src="/ui/shared.js"></script>'), `${htmlRel} must load shared UI runtime /ui/shared.js`);
   }
+
+  const sharedJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8');
+  assert.doesNotMatch(sharedJs, /navigator\.language/i, 'ui/shared.js must not read navigator.language');
+  assert.doesNotMatch(sharedJs, /window\.open\s*\(/i, 'ui/shared.js must not call window.open');
+  assert.doesNotMatch(sharedJs, /\binnerHTML\b/i, 'ui/shared.js must avoid innerHTML');
+  assert.match(sharedJs, /fetch\(\s*['"]\/wake['"]\s*\)/, 'ui/shared.js must wake brain via /wake');
+  assert.match(sharedJs, /BroadcastChannel\(\s*channelName\s*\)/, 'ui/shared.js must use BroadcastChannel');
 
   for (const jsRel of ['ui/settings.js', 'ui/workspace.js', 'ui/panel.js']) {
     const js = fs.readFileSync(path.join(PLUGIN_DIR, jsRel), 'utf8');
@@ -240,8 +249,8 @@ test('UI pages obey Cindy sandbox CSP, MCP Apps protocol, theming, locale, and s
     assert.doesNotMatch(js, /window\.open\s*\(/i, `${jsRel} must not call window.open`);
     assert.doesNotMatch(js, /innerHTML\s*=/i, `${jsRel} must avoid innerHTML assignment`);
     assert.match(js, /fetch\(\s*['"]\/app-context['"]\s*\)/, `${jsRel} must load locale from /app-context`);
-    assert.match(js, /fetch\(\s*['"]\/wake['"]\s*\)/, `${jsRel} must wake brain via /wake`);
-    assert.match(js, /BroadcastChannel\(\s*CHANNEL_NAME\s*\)/, `${jsRel} must use BroadcastChannel`);
+    assert.match(js, /CloudDiveUiShared/, `${jsRel} must reuse shared UI runtime`);
+    assert.match(js, /createRpcClient/, `${jsRel} must create RPC client via ui/shared.js`);
   }
 
   const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.css'), 'utf8');
@@ -476,12 +485,13 @@ test('node/worker.cjs speaks JSON-RPC 2.0 over stdio', async () => {
   assert.equal(replies[1].error.code, -32601);
 });
 
-function createBrainHarness({ kvInitial = {}, secretsInitial = null, fetchHandler, nodeHandler, previewHandler } = {}) {
+function createBrainHarness({ kvInitial = {}, secretsInitial = null, kvFetchOverride = null, sessionContext = null, fetchHandler, nodeHandler, previewHandler } = {}) {
   let kvStore = structuredClone(kvInitial);
   let hostListener = null;
   const sentMessages = [];
   const previewCalls = [];
   const uiUpdates = [];
+  const kvRequests = [];
   const bcChannels = new Map();
 
   class FakeBroadcastChannel {
@@ -512,6 +522,11 @@ function createBrainHarness({ kvInitial = {}, secretsInitial = null, fetchHandle
     BroadcastChannel: FakeBroadcastChannel,
     fetch: async (url, init = {}) => {
       if (url === '/kv') {
+        kvRequests.push({ method: init.method || 'GET', body: init.body });
+        if (typeof kvFetchOverride === 'function') {
+          const custom = await kvFetchOverride(init, () => kvStore, (next) => { kvStore = next; });
+          if (custom) return custom;
+        }
         if (init.method === 'PUT' || init.method === 'POST') {
           kvStore = JSON.parse(init.body);
           return { ok: true, status: 204, json: async () => ({}) };
@@ -531,6 +546,7 @@ function createBrainHarness({ kvInitial = {}, secretsInitial = null, fetchHandle
       ping: async () => ({ ok: true }),
       request: async (req) => {
         if (req.kind === 'app-context') return { ok: true, context: { uiLocale: 'zh-CN', locale: 'zh-CN' } };
+        if (req.kind === 'session-context' && sessionContext) return { ok: true, context: sessionContext };
         return { ok: false };
       },
       send: async (msg) => { sentMessages.push(msg); },
@@ -567,6 +583,7 @@ function createBrainHarness({ kvInitial = {}, secretsInitial = null, fetchHandle
     callTool,
     previewCalls,
     uiUpdates,
+    kvRequests,
     getKv: () => kvStore,
     FakeBroadcastChannel,
     emitHost: (msg) => hostListener(msg),
@@ -1345,13 +1362,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.2 hybrid AI + visual guides
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.3
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.2/);
+  assert.match(pluginReadme, /v0\.5\.3/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.2/);
+  assert.match(pluginsRootReadme, /v0\.5\.3/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -1990,12 +2007,14 @@ test('v0.5.0 UI regression assertions cover 3-step consumer onboarding, symmetri
   assert.match(panelCss, /\.cd-select-compact\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0[^}]*box-sizing:\s*border-box/s);
 
   // Bug 2: #pill-home-state & #pill-vault-state never default to static "..." and never silently swallow errors
+  const sharedJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'shared.js'), 'utf8');
   assert.doesNotMatch(panelHtml, /id="pill-home-state">\.\.\.</);
   assert.doesNotMatch(panelHtml, /id="pill-vault-state">\.\.\.</);
   assert.match(panelHtml, /id="home-error-note"/);
-  assert.match(panelJs, /rpc-ack/);
+  assert.match(sharedJs, /rpc-ack/);
+  assert.match(panelJs, /createRpcClient/);
   assert.match(panelJs, /pluginHomeStatus\s*=\s*['"]error['"]/);
-  assert.match(setJs, /rpc-ack/);
+  assert.match(setJs, /createRpcClient/);
   assert.match(setJs, /lastPluginHomeError/);
 
   // Bug 3: Hero subtitle allows multi-line wrapping (no single-line ellipsis clipping)
@@ -2023,10 +2042,8 @@ test('v0.5.0 UI regression assertions cover 3-step consumer onboarding, symmetri
   assert.ok(panelHtml.includes('id="panel-gh-token-box"'));
   assert.ok(panelHtml.includes('id="panel-gh-token-input"'));
   assert.ok(panelHtml.includes('id="btn-save-gh-token"'));
-  assert.match(panelJs, /\/secrets\/cnb_token/);
-  assert.match(panelJs, /\/secrets\/cnb_git_token/);
-  assert.match(panelJs, /\/secrets\/github_token/);
-  assert.match(panelJs, /\/secrets\/github_sync_pat/);
+  assert.match(panelJs, /saveSecretPair\(\s*['"]cnb_token['"],\s*['"]cnb_git_token['"]/);
+  assert.match(panelJs, /saveSecretPair\(\s*['"]github_token['"],\s*['"]github_sync_pat['"]/);
   assert.match(panelJs, /ui\/discover_account_repos/);
   assert.match(panelJs, /ui\/inspect_existing_repo/);
   assert.match(panelJs, /ui\/attach_existing_repo/);
@@ -2099,14 +2116,16 @@ test('v0.5.1 CNB token visual guide modal, ? help buttons, and plain-language hi
     assert.doesNotMatch(html, /target\s*=\s*["']_blank["']/i, `${s.html} must not use target="_blank"`);
     assert.doesNotMatch(js, /innerHTML\s*=/i, `${s.js} must not assign innerHTML`);
 
-    // Plain-language bilingual CNB hint & modal interactive logic
+    // Plain-language bilingual CNB hint & modal interactive logic (shared via ui/shared.js)
+    const sharedJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'shared.js'), 'utf8');
     assert.match(js, /最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「\?」看完整示意图）。仅写入 Cindy 加密保险库。/);
     assert.match(js, /Easiest setup: choose "All" resources and select the rightmost option on every permission row \(click "\?" for the visual guide\)\. Saved only to Cindy encrypted vault\./);
     assert.match(js, /guide_modal_title/);
     assert.match(js, /guide_modal_tip/);
-    assert.match(js, /Escape/);
-    assert.match(js, /is-zoomed/);
-    assert.match(js, /is-scrolling/);
+    assert.match(js, /createGuideModalController/);
+    assert.match(sharedJs, /Escape/);
+    assert.match(sharedJs, /is-zoomed/);
+    assert.match(sharedJs, /is-scrolling/);
 
     // CSS styling & dark/light compatibility
     assert.match(css, /\.cd-help-btn\b/);
@@ -2116,17 +2135,14 @@ test('v0.5.1 CNB token visual guide modal, ? help buttons, and plain-language hi
     assert.doesNotMatch(css, /color-scheme\s*:/i, `${s.css} must not hardcode color-scheme`);
   }
 
-  // Ensure stale 0.5.0 / 0.5.1 .cindy artifacts are removed
-  assert.equal(
-    fs.existsSync(path.join(PLUGIN_DIR, 'clouddive-0.5.0.cindy')),
-    false,
-    'Old clouddive-0.5.0.cindy package must be cleaned up',
-  );
-  assert.equal(
-    fs.existsSync(path.join(PLUGIN_DIR, 'clouddive-0.5.1.cindy')),
-    false,
-    'Old clouddive-0.5.1.cindy package must be cleaned up',
-  );
+  // Ensure stale 0.5.0 / 0.5.1 / 0.5.2 .cindy artifacts are removed
+  for (const oldVer of ['0.5.0', '0.5.1', '0.5.2']) {
+    assert.equal(
+      fs.existsSync(path.join(PLUGIN_DIR, `clouddive-${oldVer}.cindy`)),
+      false,
+      `Old clouddive-${oldVer}.cindy package must be cleaned up`,
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -2836,9 +2852,10 @@ test('v0.5.2 Worker vault/set_chat_api_key + vault/push_chat_config enforce allo
           capturedInherit = req;
           return {
             status: 200,
-            headers: {},
+            headers: { 'content-type': 'application/json; charset=utf-8' },
             body: JSON.stringify({
               ok: true,
+              persistence: { mode: 'memory', persisted: false },
               config: { provider: 'deepseek', model: 'deepseek-chat', source: 'memory', echoLeak: `${globalKey} ${viewerTicket}` },
             }),
           };
@@ -2879,8 +2896,12 @@ test('v0.5.2 Worker vault/set_chat_api_key + vault/push_chat_config enforce allo
           capturedIso = req;
           return {
             status: 200,
-            headers: {},
-            body: JSON.stringify({ ok: true, config: { provider: 'qwen', model: 'qwen-plus', source: 'memory' } }),
+            headers: { 'content-type': 'application/json; charset=utf-8' },
+            body: JSON.stringify({
+              ok: true,
+              persistence: { mode: 'memory', persisted: false },
+              config: { provider: 'qwen', model: 'qwen-plus', source: 'memory' },
+            }),
           };
         },
       },
@@ -3069,5 +3090,808 @@ test('v0.5.2 ships all 4+ local SVG guides (<= 8KB each, zero external URLs) and
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${surface.html} must not have inline scripts`);
     assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${surface.html} must not have inline handlers`);
     assert.doesNotMatch(js, /innerHTML\s*=/i, `${surface.js} must not assign innerHTML`);
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// v0.5.3 Comprehensive P0-1 ~ P0-9 + P1 Regression Suite
+// ---------------------------------------------------------------------------
+
+test('v0.5.3 P0-1: exact single-instance shutdown, multi-instance refusal without sn, SAVE_REQUIRED_BEFORE_DOWN, and truthful CNB delete errors', async () => {
+  const deletedSns = [];
+  const savedHosts = [];
+  let wsList = [
+    { sn: 'sn-alpha', slug: 'acme/desk', branch: 'main', status: 'running', business_id: 'biz-a' },
+    { sn: 'sn-beta', slug: 'acme/desk', branch: 'main', status: 'running', business_id: 'biz-b' },
+  ];
+  let failSaveHost = '';
+  let failDeleteSn = '';
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'desk',
+      profiles: [{ id: 'desk', label: 'Desk', backend: 'cnb', repo: 'acme/desk', branch: 'main', port: '18866' }],
+    },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.cnb.cool/acme/desk') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/workspace/list')) {
+        return { ok: true, status: 200, body: JSON.stringify({ list: wsList }) };
+      }
+      if (req.url === 'https://api.cnb.cool/workspace/stop' && req.method === 'POST') {
+        const b = JSON.parse(req.body);
+        wsList = wsList.map((w) => (w.sn === b.sn ? { ...w, status: 'stopped' } : w));
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+      }
+      if (req.url === 'https://api.cnb.cool/workspace/delete' && req.method === 'POST') {
+        const b = JSON.parse(req.body);
+        if (failDeleteSn && b.sn === failDeleteSn) {
+          return { ok: false, status: 500, body: JSON.stringify({ message: 'delete boom' }) };
+        }
+        deletedSns.push(b.sn);
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+      }
+      if (req.url.endsWith('/health')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, restoreFailed: false }) };
+      }
+      if (req.url.endsWith('/save') && req.method === 'POST') {
+        const host = new URL(req.url).host;
+        if (failSaveHost && host === failSaveHost) {
+          return { ok: false, status: 500, body: JSON.stringify({ ok: false, error: 'archive failed' }) };
+        }
+        savedHosts.push(host);
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, saved: true }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  // 1. Two running instances without sn or all -> refuse MULTIPLE_RUNNING_INSTANCES, zero deletes
+  const multiRes = await harness.callTool('clouddive_manage', { operation: 'down', profile: 'desk' });
+  assert.equal(multiRes.resMsg.ok, false);
+  assert.equal(multiRes.resMsg.errorCode, 'MULTIPLE_RUNNING_INSTANCES');
+  assert.equal(deletedSns.length, 0);
+
+  // 2. Exact sn via UI RPC -> saves and deletes ONLY sn-beta
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p01-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const exactRes = await rpc('ui/down', { profile: 'desk', sn: 'sn-beta' });
+  assert.equal(exactRes.ok, true);
+  assert.deepEqual(savedHosts, ['biz-b-18866.cnb.run']);
+  assert.deepEqual(deletedSns, ['sn-beta']);
+
+  // 3. Missing baseUrl (no business_id) with !noSave -> abort SAVE_REQUIRED_BEFORE_DOWN, zero deletes
+  deletedSns.length = 0;
+  wsList = [{ sn: 'sn-nobase', slug: 'acme/desk', branch: 'main', status: 'running', business_id: '' }];
+  const noBaseRes = await harness.callTool('clouddive_manage', { operation: 'down', profile: 'desk' });
+  assert.equal(noBaseRes.resMsg.ok, false);
+  assert.equal(noBaseRes.resMsg.errorCode, 'SAVE_REQUIRED_BEFORE_DOWN');
+  assert.equal(deletedSns.length, 0);
+
+  // 4. Failed /save with !noSave -> abort SAVE_REQUIRED_BEFORE_DOWN, zero deletes
+  wsList = [{ sn: 'sn-savefail', slug: 'acme/desk', branch: 'main', status: 'running', business_id: 'biz-fail' }];
+  failSaveHost = 'biz-fail-18866.cnb.run';
+  const saveFailRes = await harness.callTool('clouddive_manage', { operation: 'down', profile: 'desk' });
+  assert.equal(saveFailRes.resMsg.ok, false);
+  assert.equal(saveFailRes.resMsg.errorCode, 'SAVE_REQUIRED_BEFORE_DOWN');
+  assert.equal(deletedSns.length, 0);
+  failSaveHost = '';
+
+  // 5. CNB /workspace/delete failure must NOT be swallowed silently
+  wsList = [{ sn: 'sn-delfail', slug: 'acme/desk', branch: 'main', status: 'running', business_id: 'biz-df' }];
+  failDeleteSn = 'sn-delfail';
+  const delFailRes = await harness.callTool('clouddive_manage', { operation: 'down', profile: 'desk', noSave: true });
+  assert.equal(delFailRes.resMsg.ok, true);
+  assert.equal(delFailRes.resMsg.result.ok, false);
+  assert.equal(delFailRes.resMsg.result.deleteErrors.length, 1);
+  assert.equal(delFailRes.resMsg.result.deleteErrors[0].sn, 'sn-delfail');
+
+  // 6. All 3 UIs & quick-browser forward sn on shutdown
+  for (const rel of ['ui/panel.js', 'ui/workspace.js', 'ui/quick-browser.html']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
+    assert.match(src, /sn:\s*[a-zA-Z0-9_?.]+/, `${rel} must pass sn on shutdown`);
+  }
+});
+
+test('v0.5.3 P0-2: strict target profile resolution refuses PROFILE_NOT_FOUND, TARGET_CONFLICT, and TARGET_AMBIGUOUS without falling back to default', async () => {
+  const cindyFetchCalls = [];
+  const proxyFetchCalls = [];
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'global-def',
+      profiles: [
+        { id: 'global-def', label: 'Global', backend: 'cnb', repo: 'acme/global', branch: 'main', vaultMode: 'inherit', vaultScope: 'default' },
+        { id: 'iso-a', label: 'Work A', backend: 'cnb', repo: 'corp/work-a', branch: 'main', vaultMode: 'isolated', vaultScope: 'corp-scope' },
+        { id: 'dup-1', label: 'Dup 1', backend: 'cnb', repo: 'acme/shared', branch: 'main', vaultMode: 'inherit', vaultScope: 'default' },
+        { id: 'dup-2', label: 'Dup 2', backend: 'cnb', repo: 'acme/shared', branch: 'dev', vaultMode: 'isolated', vaultScope: 'dup-iso' },
+      ],
+    },
+    nodeHandler: async (req) => {
+      if (req.method === 'vault/proxy_fetch') {
+        proxyFetchCalls.push(req.params);
+        if (req.params.url === 'https://api.cnb.cool/corp/work-a') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) } };
+        }
+        if (req.params.url.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ list: [] }) } };
+        }
+      }
+      if (req.method === 'plugin/home_status') {
+        return { ok: true, result: { initialized: true, activeVaultProvider: 'cindy-vault', vaultHealthy: true, scopes: [] } };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      cindyFetchCalls.push(req.url);
+      return { ok: true, status: 200, body: JSON.stringify({ list: [] }) };
+    },
+  });
+
+  // 1. Deleted / missing explicit profile -> PROFILE_NOT_FOUND (never falls back to global-def!)
+  const missing = await harness.callTool('clouddive_status', { profile: 'deleted-iso' });
+  assert.equal(missing.resMsg.ok, false);
+  assert.equal(missing.resMsg.errorCode, 'PROFILE_NOT_FOUND');
+  assert.equal(cindyFetchCalls.length, 0);
+
+  // 2. Conflicting explicit profile + repo -> TARGET_CONFLICT
+  const conflictRepo = await harness.callTool('clouddive_status', { profile: 'iso-a', repo: 'acme/global' });
+  assert.equal(conflictRepo.resMsg.ok, false);
+  assert.equal(conflictRepo.resMsg.errorCode, 'TARGET_CONFLICT');
+
+  // 3. Conflicting explicit profile + backend -> TARGET_CONFLICT
+  const conflictBackend = await harness.callTool('clouddive_status', { profile: 'iso-a', backend: 'github' });
+  assert.equal(conflictBackend.resMsg.ok, false);
+  assert.equal(conflictBackend.resMsg.errorCode, 'TARGET_CONFLICT');
+
+  // 4. Repo-only pointing to isolated profile MUST preserve isolated Vault scope (zero cindy.fetch)
+  const byRepo = await harness.callTool('clouddive_status', { repo: 'corp/work-a' });
+  assert.equal(byRepo.resMsg.ok, true);
+  assert.equal(byRepo.resMsg.result.profile, 'iso-a');
+  assert.equal(byRepo.resMsg.result.vaultMode, 'isolated');
+  assert.equal(byRepo.resMsg.result.vaultScope, 'corp-scope');
+  assert.equal(cindyFetchCalls.length, 0, 'Isolated repo lookup must NEVER leak to cindy.fetch');
+  assert.ok(proxyFetchCalls.some((c) => c.vaultScope === 'corp-scope'));
+
+  // 5. Repo-only matching 2 profiles -> TARGET_AMBIGUOUS
+  const ambig = await harness.callTool('clouddive_status', { repo: 'acme/shared' });
+  assert.equal(ambig.resMsg.ok, false);
+  assert.equal(ambig.resMsg.errorCode, 'TARGET_AMBIGUOUS');
+});
+
+test('v0.5.3 P0-3: isolated Vault enforces one-profile-one-scope VAULT_SCOPE_IN_USE, attach derives scope from attach profileId, and manual token guards shared global Vault', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-p03-vault-'));
+  try {
+    // 1. vault-provider.cjs atomic scope ownership check
+    const init1 = await vaultMod.initVaultScope({
+      pluginHome: tmpHome,
+      scope: 'team-alpha',
+      mode: 'file-encrypted',
+      ownerProfileId: 'prof-1',
+      createOnly: true,
+      initialSecrets: { cnb_token: 'tok-prof-1-secret' },
+    });
+    assert.equal(init1.ok, true);
+    assert.equal(init1.ownerProfileId, 'prof-1');
+
+    // Second profile attempting to claim same scope -> VAULT_SCOPE_IN_USE, secret untouched!
+    await assert.rejects(
+      () =>
+        vaultMod.initVaultScope({
+          pluginHome: tmpHome,
+          scope: 'team-alpha',
+          mode: 'file-encrypted',
+          ownerProfileId: 'prof-2',
+          createOnly: true,
+          initialSecrets: { cnb_token: 'tok-prof-2-evil' },
+        }),
+      (err) => err && err.code === 'VAULT_SCOPE_IN_USE',
+    );
+    const prov = vaultMod.createVaultProvider({ pluginHome: tmpHome, scope: 'team-alpha' });
+    assert.equal(await prov.getSecret('cnb_token'), 'tok-prof-1-secret', 'Original scope secret must stay intact');
+
+    // 2. main.js rejects second profile reusing occupied isolated scope & guards global token overwrite
+    const harness = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'global-1',
+        profiles: [
+          { id: 'global-1', backend: 'cnb', repo: 'acme/g1', branch: 'main', vaultMode: 'inherit', vaultScope: 'default' },
+          { id: 'iso-1', backend: 'cnb', repo: 'corp/iso1', branch: 'main', vaultMode: 'isolated', vaultScope: 'team-alpha' },
+        ],
+      },
+      fetchHandler: async (req) => {
+        if (req.url === 'https://api.cnb.cool/acme/existing-cd') {
+          return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+        }
+        if (req.url.startsWith('https://api.cnb.cool/acme/existing-cd/-/git/contents/.cnb.yml')) {
+          const yml = '$:\n  vscode:\n    - stages:\n        - script: /opt/clouddive/boot-clouddive.sh\n';
+          return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(yml).toString('base64') }) };
+        }
+        return { ok: true, status: 404, body: '{}' };
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'cnb/sync_secrets' && req.params.action === 'inspect') {
+          return { ok: true, result: { ok: true, exists: true, hasApiToken: true, hasArchiveKey: true, matchesLocalGatewayToken: false } };
+        }
+        return { ok: true, result: { ok: true } };
+      },
+    });
+
+    const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+    const rpc = (method, params) =>
+      new Promise((resolve) => {
+        const reqId = `p03-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        uiChan.onmessage = (ev) => {
+          if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+        };
+        uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+      });
+
+    const dupScope = await rpc('ui/init_repo', {
+      backend: 'cnb',
+      owner: 'corp',
+      repoName: 'iso2',
+      profileId: 'iso-2',
+      vaultMode: 'isolated',
+      vaultScope: 'team-alpha',
+      vaultProviderMode: 'file-encrypted',
+      vaultPlatformToken: 'tok-2',
+    });
+    assert.equal(dupScope.ok, false);
+    assert.match(String(dupScope.error || ''), /VAULT_SCOPE_IN_USE|已被档案|occupied/i);
+
+    const overwriteGlobal = await rpc('ui/attach_existing_repo', {
+      backend: 'cnb',
+      repo: 'acme/existing-cd',
+      branch: 'main',
+      profileId: 'existing-2',
+      secretAdoptionMode: 'user-supplied-token',
+      vaultMode: 'inherit',
+    });
+    assert.equal(overwriteGlobal.ok, false);
+    assert.match(String(overwriteGlobal.error || ''), /GLOBAL_TOKEN_OVERWRITE_RISK|共享全局|污染其他档案/i);
+
+    // 3. UI static check: attach mode derives scope from attach profileId and never saves global token before attach succeeds
+    for (const [rel, attachIdEl] of [
+      ['ui/panel.js', 'attach-profile-id'],
+      ['ui/workspace.js', 'ws-attach-profile-id'],
+      ['ui/settings.js', 'set-attach-profile-id'],
+    ]) {
+      const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
+      assert.ok(src.includes(attachIdEl), `${rel} must derive vault scope from ${attachIdEl} in attach mode`);
+      const attachIdx = src.indexOf("'ui/attach_existing_repo'");
+      const beforeAttach = src.slice(Math.max(0, attachIdx - 900), attachIdx);
+      assert.doesNotMatch(beforeAttach, /saveGlobalGatewayToken|saveSecret\(\s*['"]clouddive_api_token['"]/, `${rel} must NOT overwrite global token before ui/attach_existing_repo succeeds`);
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.3 P0-4: 4-state probe blocks probe_failed/unprobed init, existing repo attach never writes CLOUDDIVE_ARCHIVE_KEY, and GitHub missing gh reports pending_manual_sync', async () => {
+  const syncCalls = [];
+  const harness = createBrainHarness({
+    kvInitial: { default_backend: 'github', profiles: [] },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.github.com/repos/octo/flaky-repo') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/octo/flaky-repo/contents/.devcontainer/devcontainer.json')) {
+        return { ok: true, status: 503, body: JSON.stringify({ message: 'service unavailable' }) };
+      }
+      if (req.url === 'https://api.github.com/repos/octo/empty-priv') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/octo/empty-priv/contents/.devcontainer/devcontainer.json') && req.method === 'GET') {
+        return { ok: true, status: 404, body: JSON.stringify({ message: 'Not Found' }) };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/octo/empty-priv/contents/')) {
+        if (req.method === 'PUT') return { ok: true, status: 201, body: JSON.stringify({ content: { path: 'ok' } }) };
+        return { ok: true, status: 404, body: '{}' };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+    nodeHandler: async (req) => {
+      if (req.method === 'github/sync_secrets' || req.method === 'cnb/sync_secrets') {
+        syncCalls.push(req);
+        return { ok: true, result: { ok: false, reason: 'gh CLI not installed', secretsUrl: 'https://github.com/octo/empty-priv/settings/secrets/codespaces' } };
+      }
+      return { ok: true, result: { ok: true } };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p04-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. 503 during template probe -> probeState='probe_failed', attach refuses REPO_PROBE_FAILED!
+  const inspFlaky = await rpc('ui/inspect_existing_repo', { backend: 'github', repo: 'octo/flaky-repo', branch: 'main' });
+  assert.equal(inspFlaky.ok, true);
+  assert.equal(inspFlaky.result.probeState, 'probe_failed');
+
+  const attachFlaky = await rpc('ui/attach_existing_repo', {
+    backend: 'github',
+    repo: 'octo/flaky-repo',
+    branch: 'main',
+    profileId: 'gh-flaky',
+    confirmInitEmpty: true,
+  });
+  assert.equal(attachFlaky.ok, false);
+  assert.match(String(attachFlaky.error || ''), /REPO_PROBE_FAILED|探测失败|无法确认私有仓|防止覆盖/);
+
+  // 2. Confirmed 404 empty existing repo -> passes apiTokenOnly:true (NEVER overwrites CLOUDDIVE_ARCHIVE_KEY) + honest pending_manual_sync when gh missing
+  const attachEmpty = await rpc('ui/attach_existing_repo', {
+    backend: 'github',
+    repo: 'octo/empty-priv',
+    branch: 'main',
+    profileId: 'gh-empty',
+    confirmInitEmpty: true,
+  });
+  assert.equal(attachEmpty.ok, true);
+  assert.equal(attachEmpty.result.needsManualSecrets, true);
+  assert.equal(attachEmpty.result.secretsStatus, 'pending_manual_sync');
+  assert.equal(syncCalls.length, 1);
+  assert.equal(syncCalls[0].params.apiTokenOnly, true, 'Existing repo attach MUST set apiTokenOnly: true and never touch CLOUDDIVE_ARCHIVE_KEY');
+
+  // 3. guide-secret-adoption.svg calibrated wording (no false promise of immediate control of running old instances)
+  const svg = fs.readFileSync(path.join(PLUGIN_DIR, 'assets', 'guide-secret-adoption.svg'), 'utf8');
+  assert.match(svg, /下次冷启|不中断运行中实例/);
+  assert.doesNotMatch(svg, /立即控制旧实例/);
+});
+
+test('v0.5.3 P0-6: hybrid memory-only gate rejects 404 legacy image & 200 HTML fake success, blocks isolated global-AI cross-read, and revokes running keys before lifting lock', async () => {
+  // 1. Worker opVaultPushChatConfig rejects 200 text/html, empty body, and non-memory persistence
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-p06-worker-'));
+  try {
+    await workerMod.handleRpcMethod('vault/set_chat_api_key', { _testPluginHome: tmpHome, scope: 'default', apiKey: 'sk-p06-test-key-123456' });
+    const htmlRes = await workerMod.opVaultPushChatConfig(
+      { baseUrl: 'https://desk-18866.cnb.run', viewerTicket: 'v1.9999999999999.tk', provider: 'qwen', model: 'qwen-plus' },
+      { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, headers: { 'content-type': 'text/html' }, body: '<html>Login</html>' }) },
+    );
+    assert.equal(htmlRes.ok, false);
+    assert.match(String(htmlRes.error || ''), /non-JSON|Content-Type/i);
+
+    const emptyRes = await workerMod.opVaultPushChatConfig(
+      { baseUrl: 'https://desk-18866.cnb.run', viewerTicket: 'v1.9999999999999.tk', provider: 'qwen', model: 'qwen-plus' },
+      { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '' }) },
+    );
+    assert.equal(emptyRes.ok, false);
+    assert.match(String(emptyRes.error || ''), /ok:\s*true|JSON/i);
+
+    const nonMemRes = await workerMod.opVaultPushChatConfig(
+      { baseUrl: 'https://desk-18866.cnb.run', viewerTicket: 'v1.9999999999999.tk', provider: 'qwen', model: 'qwen-plus' },
+      { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: true, persistence: { mode: 'independent' } }) }) },
+    );
+    assert.equal(nonMemRes.ok, false);
+    assert.match(String(nonMemRes.error || ''), /persistence\.mode/i);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 2. Legacy 404 /runtime/mode -> opens desktop normally, NEVER calls vault/push_chat_config!
+  const callOrder = [];
+  let runtimeModeStatus = 404;
+  let pushChatCalls = 0;
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      hybrid_mode_enabled: true,
+      global_ai: { enabled: true, provider: 'qwen', model: 'qwen-plus', injectOnBoot: true },
+      defaultProfileId: 'p-run',
+      profiles: [
+        { id: 'p-run', backend: 'cnb', repo: 'acme/p-run', branch: 'main', port: '18866', vaultMode: 'inherit', vaultScope: 'default' },
+        { id: 'p-offline', backend: 'cnb', repo: 'acme/p-off', branch: 'main', port: '18866', vaultMode: 'inherit', vaultScope: 'default' },
+        { id: 'p-iso', backend: 'cnb', repo: 'corp/p-iso', branch: 'main', port: '18866', vaultMode: 'isolated', vaultScope: 'iso-s', aiOverride: { mode: 'inherit-global' } },
+      ],
+    },
+    nodeHandler: async (req) => {
+      if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true } };
+      if (req.method === 'vault/clear_chat_api_key') return { ok: true, result: { ok: true, configured: false } };
+      if (req.method === 'vault/push_chat_config') {
+        pushChatCalls += 1;
+        return { ok: true, result: { ok: true, persisted: false } };
+      }
+      if (req.method === 'vault/proxy_fetch') {
+        if (req.params.url === 'https://api.cnb.cool/corp/p-iso') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) } };
+        }
+        if (req.params.url.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-iso', slug: 'corp/p-iso', branch: 'main', status: 'running', business_id: 'biz-iso' }] }) } };
+        }
+        if (req.params.url.endsWith('/health')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, resolution: '1920x1080' }) } };
+        }
+        if (req.params.url.endsWith('/runtime/mode')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only' } }) } };
+        }
+        if (req.params.url.endsWith('/viewer-ticket')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=v1.9999999999999.iso' }) } };
+        }
+        return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true }) } };
+      }
+      return { ok: true, result: { ok: true } };
+    },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.cnb.cool/acme/p-run' || req.url === 'https://api.cnb.cool/acme/p-off') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/workspace/list')) {
+        if (req.url.includes('acme%2Fp-run') || req.url.includes('acme/p-run')) {
+          return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-run', slug: 'acme/p-run', branch: 'main', status: 'running', business_id: 'biz-run' }] }) };
+        }
+        return { ok: true, status: 200, body: JSON.stringify({ list: [] }) };
+      }
+      if (req.url.endsWith('/health')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, resolution: '1920x1080' }) };
+      }
+      if (req.url.endsWith('/runtime/mode')) {
+        callOrder.push(`mode:${JSON.parse(req.body).hostMode}`);
+        if (runtimeModeStatus === 404) return { ok: false, status: 404, body: 'Not Found' };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: JSON.parse(req.body) }) };
+      }
+      if (req.url.endsWith('/chat/config') && req.method === 'POST') {
+        const b = JSON.parse(req.body);
+        callOrder.push(`chat_clear:${Boolean(b.clearHostManaged)}`);
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, persistence: { mode: 'memory', persisted: false } }) };
+      }
+      if (req.url.endsWith('/viewer-ticket')) {
+        return { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=v1.9999999999999.run' }) };
+      }
+      return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+    },
+  });
+
+  // Legacy 404 -> desktop wakes OK, push_chat_config NEVER called
+  const upLegacy = await harness.callTool('clouddive_up', { profile: 'p-run', openViewer: false });
+  assert.equal(upLegacy.resMsg.ok, true);
+  assert.equal(upLegacy.resMsg.result.aiConfigInjected, false);
+  assert.equal(pushChatCalls, 0, 'Legacy 404 container MUST NOT receive chat API key');
+
+  // Isolated profile without allowGlobalInherit:true -> NEVER silently cross-reads default global AI key
+  const upIso = await harness.callTool('clouddive_up', { profile: 'p-iso', openViewer: false });
+  assert.equal(upIso.resMsg.ok, true);
+  assert.equal(upIso.resMsg.result.aiConfigInjected, false);
+  assert.equal(pushChatCalls, 0, 'Isolated profile must NOT silently inherit global AI key');
+
+  // Disabling hybrid mode -> revokes running instance key BEFORE lifting mode to cloud, and reports offline profile
+  runtimeModeStatus = 200;
+  callOrder.length = 0;
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p06-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const offHybrid = await rpc('ui/update_preferences', { hybrid_mode_enabled: false });
+  assert.equal(offHybrid.ok, true);
+  assert.equal(callOrder[0], 'chat_clear:true', 'Must revoke host-managed key BEFORE lifting hybrid lock');
+  assert.equal(callOrder[1], 'mode:cloud');
+  assert.ok(offHybrid.result.revocation.revokedInstances.some((x) => x.profile === 'p-run'));
+  assert.ok(offHybrid.result.revocation.unrevokedOffline.some((x) => x.profile === 'p-offline'));
+
+  // Clearing global AI key also revokes running instances and reports unrevokedOffline
+  callOrder.length = 0;
+  const clrKey = await rpc('ui/save_ai_config', { clearApiKey: true });
+  assert.equal(clrKey.ok, true);
+  assert.equal(callOrder[0], 'chat_clear:true');
+  assert.ok(clrKey.result.revocation.revokedInstances.some((x) => x.profile === 'p-run'));
+  assert.ok(clrKey.result.revocation.unrevokedOffline.some((x) => x.profile === 'p-offline'));
+});
+
+test('v0.5.3 P0-7: /kv read failure refuses to overwrite config with empty object, and settings single-RPC ui/update_preferences syncs 2/2 running instances truthfully', async () => {
+  // 1. /kv GET 500 -> KV_READ_FAILED and ZERO PUTs
+  const failingHarness = createBrainHarness({
+    kvInitial: { default_backend: 'cnb', profiles: [{ id: 'keep-me', backend: 'cnb', repo: 'acme/keep', branch: 'main' }] },
+    kvFetchOverride: async (init) => {
+      if (!init.method || init.method === 'GET') {
+        return { ok: false, status: 500, json: async () => ({ error: 'disk busy' }) };
+      }
+      return null;
+    },
+    fetchHandler: async () => ({ ok: true, status: 200, body: '{}' }),
+  });
+  const failChan = new failingHarness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const failRpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p07f-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      failChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      failChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const failUpd = await failRpc('ui/update_preferences', { auto_overlay: false });
+  assert.equal(failUpd.ok, false);
+  assert.match(String(failUpd.error || ''), /KV_READ_FAILED|读取本地配置失败|防止覆盖/);
+  assert.equal(failingHarness.kvRequests.filter((r) => r.method === 'PUT').length, 0, 'Must NEVER overwrite /kv when GET failed');
+  assert.equal(failingHarness.getKv().profiles.length, 1);
+
+  // 2. Single RPC ui/update_preferences syncs 2/2 running instances truthfully
+  const prefPosts = [];
+  const okHarness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      auto_overlay: true,
+      defaultProfileId: 'd1',
+      profiles: [
+        { id: 'd1', backend: 'cnb', repo: 'acme/d1', branch: 'main', port: '18866' },
+        { id: 'd2', backend: 'cnb', repo: 'acme/d2', branch: 'main', port: '18866' },
+      ],
+    },
+    fetchHandler: async (req) => {
+      if (req.url.startsWith('https://api.cnb.cool/workspace/list')) {
+        if (req.url.includes('d1')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-1', slug: 'acme/d1', branch: 'main', status: 'running', business_id: 'biz-1' }] }) };
+        if (req.url.includes('d2')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-2', slug: 'acme/d2', branch: 'main', status: 'running', business_id: 'biz-2' }] }) };
+      }
+      if (req.url.endsWith('/viewer/preferences')) {
+        prefPosts.push({ url: req.url, body: JSON.parse(req.body) });
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+      }
+      return { ok: true, status: 200, body: '{}' };
+    },
+  });
+  const okChan = new okHarness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const okRpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p07ok-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      okChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      okChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const syncRes = await okRpc('ui/update_preferences', { auto_overlay: false });
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.result.localSaved, true);
+  assert.equal(syncRes.result.syncedInstances.length, 2);
+  assert.equal(syncRes.result.failedInstances.length, 0);
+  assert.equal(prefPosts.length, 2);
+
+  // 3. ui/settings.js must NOT double-write persistKv(true) before ui/update_preferences
+  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.js'), 'utf8');
+  assert.doesNotMatch(setJs, /await persistKv\(true\);[\s\S]{0,400}ui\/update_preferences/, 'settings.js must not double-write persistKv(true) before ui/update_preferences');
+});
+
+test('v0.5.3 P0-8 & P0-9: Fail-Closed private visibility, worker action whitelist & stdio _test* block, repo symlink rejection, and 513 KiB truncated download refuses overwrite', async () => {
+  // 1. Empty visibility_level rejected with REPO_VISIBILITY_UNKNOWN on clouddive_up
+  const visHarness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'unk',
+      profiles: [{ id: 'unk', backend: 'cnb', repo: 'acme/unknown-vis', branch: 'main', port: '18866' }],
+    },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.cnb.cool/acme/unknown-vis') {
+        return { ok: true, status: 200, body: JSON.stringify({ path: 'acme/unknown-vis', visibility_level: '' }) };
+      }
+      return { ok: true, status: 200, body: '{}' };
+    },
+  });
+  const visRes = await visHarness.callTool('clouddive_up', { profile: 'unk', openViewer: false });
+  assert.equal(visRes.resMsg.ok, false);
+  assert.equal(visRes.resMsg.errorCode, 'REPO_VISIBILITY_UNKNOWN');
+
+  // 2. Worker cnb/sync_secrets unknown action rejected with INVALID_ACTION
+  await assert.rejects(
+    () => workerMod.handleRpcMethod('cnb/sync_secrets', { secretsRepo: 'acme/secrets', action: 'drop_all' }),
+    (err) => err && err.code === 'INVALID_ACTION',
+  );
+
+  // 3. Stdio production Worker rejects _test* overrides with TEST_OVERRIDE_FORBIDDEN
+  const child = spawn(process.execPath, [path.join(PLUGIN_DIR, 'node', 'worker.cjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, CLOUDDIVE_WORKER_ALLOW_TEST_OVERRIDES: '' },
+  });
+  let out = '';
+  const replies = [];
+  child.stdout.on('data', (chunk) => {
+    out += chunk.toString('utf8');
+    const lines = out.split('\n');
+    out = lines.pop() || '';
+    for (const line of lines) {
+      if (line.trim()) replies.push(JSON.parse(line));
+    }
+  });
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'plugin/home_status', params: { _testPluginHome: '/tmp/evil' } })}\n`);
+  child.stdin.end();
+  await new Promise((resolve) => child.on('close', resolve));
+  assert.equal(replies.length, 1);
+  assert.ok(replies[0].error, 'Stdio worker must reject _test* parameters');
+  assert.match(String(replies[0].error.message || ''), /TEST_OVERRIDE_FORBIDDEN|forbidden/i);
+
+  // 4. Repo symlink rejection (resolveConfinedRepoFile) & 513 KiB truncated download preserves existing local file
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-p09-'));
+  try {
+    const repoDir = path.join(tmpDir, 'repo');
+    const outsideSecret = path.join(tmpDir, 'host-secret.yml');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(outsideSecret, 'TOP_SECRET=1\n');
+    fs.symlinkSync(outsideSecret, path.join(repoDir, '.cnb.yml'));
+    assert.throws(
+      () => workerMod.resolveConfinedRepoFile(repoDir, '.cnb.yml'),
+      (err) => err && err.code === 'SYMLINK_FORBIDDEN',
+    );
+
+    const wdDir = path.join(tmpDir, 'workdir');
+    fs.mkdirSync(wdDir, { recursive: true });
+    const existingPath = path.join(wdDir, 'important.txt');
+    fs.writeFileSync(existingPath, 'ORIGINAL_GOOD_CONTENT\n', 'utf8');
+
+    // Direct worker writeWorkdirTextFile rejects truncated:true and keeps original file intact
+    assert.throws(
+      () =>
+        workerMod.writeWorkdirTextFile({
+          workdir: wdDir,
+          localPath: 'important.txt',
+          content: 'X'.repeat(513 * 1024),
+          truncated: true,
+        }),
+      (err) => err && err.code === 'DOWNLOAD_TRUNCATED',
+    );
+    assert.equal(fs.readFileSync(existingPath, 'utf8'), 'ORIGINAL_GOOD_CONTENT\n');
+
+    // main.js files/download rejects truncated:true from host fetch and NEVER calls local/write_workdir_file
+    let writeCalled = false;
+    const dlHarness = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'dl',
+        profiles: [{ id: 'dl', backend: 'cnb', repo: 'acme/dl', branch: 'main', port: '18866' }],
+      },
+      sessionContext: { workdir: wdDir, workdir_is_local: true, session_id: 's-dl-1' },
+      nodeHandler: async (req) => {
+        if (req.method === 'local/write_workdir_file') writeCalled = true;
+        return { ok: true, result: { ok: true } };
+      },
+      fetchHandler: async (req) => {
+        if (req.url === 'https://api.cnb.cool/acme/dl') {
+          return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        }
+        if (req.url.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-dl', slug: 'acme/dl', branch: 'main', status: 'running', business_id: 'biz-dl' }] }) };
+        }
+        if (req.url.includes('/file?path=')) {
+          return {
+            ok: true,
+            status: 200,
+            truncated: true,
+            headers: { 'content-length': String(513 * 1024) },
+            body: 'A'.repeat(256 * 1024),
+          };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const dlRes = await dlHarness.callTool('clouddive_manage', {
+      operation: 'files',
+      profile: 'dl',
+      fileAction: 'download',
+      remotePath: '/workspace/big.txt',
+      localPath: 'important.txt',
+      session_context: { workdir: wdDir, workdir_is_local: true, session_id: 's-dl-1' },
+    });
+    assert.equal(dlRes.resMsg.ok, false);
+    assert.equal(dlRes.resMsg.errorCode, 'DOWNLOAD_TRUNCATED');
+    assert.equal(writeCalled, false, 'Truncated download MUST NOT write/overwrite local file');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves sub-org full_path, ui/shared.js blocks silent token rotation & renders collapsed minimal scopes', async () => {
+  // 1. CNB zero-org & sub-org full_path
+  let groupsReply = [];
+  const harness = createBrainHarness({
+    kvInitial: { default_backend: 'cnb', profiles: [] },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.cnb.cool/user') {
+        return { ok: true, status: 200, body: JSON.stringify({ username: 'solo-user', nickname: 'Solo' }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/user/groups')) {
+        return { ok: true, status: 200, body: JSON.stringify(groupsReply) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/user/repos') || req.url.includes('/-/repos')) {
+        return { ok: true, status: 200, body: JSON.stringify([]) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p1-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const zeroOrg = await rpc('ui/discover_account_repos', { backend: 'cnb' });
+  assert.equal(zeroOrg.ok, true);
+  assert.deepEqual(zeroOrg.result.owners, [], 'Empty CNB /user/groups must return owners: [] without injecting personal login');
+  assert.equal(zeroOrg.result.needsOrgCreation, true);
+
+  groupsReply = [{ path: 'sub', full_path: 'team/sub' }];
+  const subOrg = await rpc('ui/discover_account_repos', { backend: 'cnb' });
+  assert.equal(subOrg.ok, true);
+  assert.deepEqual(subOrg.result.owners, ['team/sub'], 'Must preserve full_path for CNB sub-organizations');
+  assert.equal(subOrg.result.needsOrgCreation, false);
+
+  // 2. Execute ui/shared.js in sandbox to test saveSecretPair partial failure & ensureInitSecretsReady no-silent-rotation & collapsed CNB min-scopes
+  let mockSecrets = [
+    { key: 'clouddive_api_token', saved: true },
+    { key: 'gateway_sync_token', saved: false },
+  ];
+  let failPutKey = '';
+  const putKeys = [];
+  const win = {};
+  const sharedSandbox = {
+    window: win,
+    document: { getElementById: () => null, querySelectorAll: () => [], addEventListener: () => {} },
+    crypto: { getRandomValues: (arr) => arr.fill(7) },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    fetch: async (url, init = {}) => {
+      if (url === '/secrets') return { ok: true, status: 200, json: async () => mockSecrets };
+      if (url.startsWith('/secrets/') && init.method === 'PUT') {
+        const k = decodeURIComponent(url.slice('/secrets/'.length));
+        putKeys.push(k);
+        if (k === failPutKey) return { ok: false, status: 500 };
+        return { ok: true, status: 204 };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
+  const shared = win.CloudDiveUiShared;
+  assert.ok(shared);
+  assert.equal(shared.PLUGIN_VERSION, '0.5.3');
+  assert.ok(Array.isArray(shared.CNB_MINIMAL_SCOPES) && shared.CNB_MINIMAL_SCOPES.length >= 6);
+
+  // Partial write failure is caught truthfully
+  failPutKey = 'cnb_git_token';
+  const partial = await shared.saveSecretPair('cnb_token', 'cnb_git_token', 'tok-value-123', { isZh: true });
+  assert.equal(partial.ok, false);
+  assert.equal(partial.partialFailure, true);
+  assert.equal(partial.missingKey, 'cnb_git_token');
+
+  // Missing mirror MUST NOT silently rotate existing clouddive_api_token
+  putKeys.length = 0;
+  failPutKey = '';
+  await assert.rejects(
+    () => shared.ensureInitSecretsReady({ apiTokenOnly: false, isZh: true }),
+    /静默轮换|gateway_sync_token/,
+  );
+  assert.equal(putKeys.length, 0, 'Must NOT rotate clouddive_api_token when only mirror is missing');
+
+  // 3. All 3 surfaces reuse /ui/shared.js and compile cleanly via strict vm.Script
+  for (const rel of ['ui/shared.js', 'ui/panel.js', 'ui/workspace.js', 'ui/settings.js']) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
+    new vm.Script(src, { filename: rel });
+    assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${rel} must never reference innerHTML`);
   }
 });

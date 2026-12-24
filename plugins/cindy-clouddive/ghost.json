@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "0.5.2",
-  "releaseNotes": "v0.5.2（开发预览版，严格 < 1.0.0，零新增权限）上线宿主半云（Hybrid）联动、全局 AI 模型纯内存热注入与全场景 `?` 可视化图文引导：\n1. 宿主半云（Hybrid）动态联动：唤醒就绪后自动向云桌面下发半云运行模式（默认锁定 chatPersistPolicy=memory-only 禁止往云端写模型密钥、隐藏云端内置聊天框防侧栏对话套娃、启用精简顶栏保留地址栏/标签/分辨率/接管交还），在偏好页与设置页切换半云开关可实时推送至运行中云桌面免重启生效，随时可一键切回纯云模式。\n2. 全局 AI 模型网关 + 开机纯内存热注入：全局模型非敏感配置存于 /kv（严禁存 apiKey），模型 API Key 仅加密保存在本机 ~/.clouddive-plugin/vaults/default/secrets.enc（0600 + AES-256-GCM + 域绑定 AAD），独立 Vault 档案支持专属模型覆盖彻底物理隔离；由 Worker 校验白名单并经 X-CloudDive-Ticket 或独立域 Bearer 直推 persistMode=memory，明文永不离开 Worker、云端私有仓彻底零模型密钥。支持一键「立即同步到运行中云桌面」。\n3. 全套 4+1 张自适应深浅主题内置 SVG 图文引导：升级 `?` 帮助弹窗覆盖 CNB 组织（Owner）获取指南（含 0 组织醒目建组织引导条）、GitHub Classic PAT 创建要点、全局 vs 局部独立 Vault 对比图、已有仓密钥安全续接对照图（标明 CLOUDDIVE_ARCHIVE_KEY 永不覆写）以及半云/多任务策略/扫码交接流程总图。\n本次更新严格保持全部网络域名、凭证、Node 绑定、预览域名、MCP Apps 与 9 个 AI 工具签名与 v0.5.1 100% 一致，零新增权限，可直接原位无缝升级。",
+  "version": "0.5.3",
+  "releaseNotes": "v0.5.3（开发预览版，严格 < 1.0.0，零新增权限）完成 P0 安全与数据防损全量排雷、半云精简顶栏补全工具入口与三端 UI 最小共享收敛：\n1. 运行时权限与密钥防泄漏加固：POST /viewer/preferences 严禁修改 runtimeMode / chatPersistPolicy 等管理面字段（返回 403 RUNTIME_MODE_BEARER_ONLY），仅 Bearer POST /runtime/mode 可切换；宿主注入内存密钥永久标记 managedByHost 禁止转存 CNB、更换 baseUrl 禁止复用旧 Key，并支持精准撤销清理与严格 JSON 回执；半云精简顶栏补充音频/快捷键/全屏/工具抽屉快捷入口，切回纯云模式自动刷新真实持久化能力。\n2. 精确单台关机与防丢数据防错域：关机默认精确针对单台 sn（同仓多实例不传 sn 拒绝误删），缺网关地址或存档未明确成功时默认中止销毁（SAVE_REQUIRED_BEFORE_DOWN），如实回报删除失败；显式不存在或冲突的 profile/repo 严格报错（PROFILE_NOT_FOUND / TARGET_CONFLICT），严禁静默回退 default 逃逸隔离域。\n3. 独立 Vault 一档一域原子校验与已有仓无损保护：新建/接入独立 Vault 强制原子检查 VAULT_SCOPE_IN_USE，接入模式按实际档案 ID 派生域，手填网关口令先验后绑不污染全局共享令牌；私有仓模板探测严格区分四态（probe_failed/unprobed 严禁当空仓覆盖），已有仓接入默认禁止覆写 CLOUDDIVE_ARCHIVE_KEY。\n4. 半云安全热推闭环与设置页防丢档：仅在远端确认 memory-only 后才推送模型密钥（拒绝 404 老镜像与 200 HTML 伪成功），关半云/禁 AI/清密钥先向运行中实例下发撤销清理并如实回报离线未撤销列表；/kv 串行队列防并发丢档且读失败拒写空对象，设置页改为单次增量 RPC 并如实回报每台实例热同步结果；私有性 Fail-Closed、Worker action 白名单、仓内防软链逃逸与下载防截断覆盖全面生效。\n5. 三端共享收敛与易用性修复：抽出 ui/shared.js 统一三端 RPC、双写凭证校验与 `?` 帮助弹窗（CNB 权限弹层底部追加默认折叠的最小权限清单）；修复 CNB 0 组织引导条、保留子组织 full_path 并支持直接输入完整路径直查。\n本次更新严格保持全部网络域名、凭证、Node 绑定、预览域名、MCP Apps 与 9 个 AI 工具签名与 v0.5.2 100% 一致，零新增权限，可直接原位无缝升级。",
   "description": "无需安装 CLI，3 步引导在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 已有私有仓无损接入、一键建仓与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
@@ -701,6 +701,7 @@
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "后端覆盖", "description": "可选：临时覆盖后端。" },
           "url": { "type": "string", "title": "目标网址", "description": "action=browse 时导航的目标网址。" },
           "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 时目标分辨率。" },
+          "sn": { "type": "string", "title": "实例标识", "description": "可选：action=down 时精确指定要关闭的实例 SN。" },
           "sessionId": { "type": "string", "title": "会话 ID", "description": "用于右侧栏定位或会话绑定。" }
         },
         "required": ["action"],

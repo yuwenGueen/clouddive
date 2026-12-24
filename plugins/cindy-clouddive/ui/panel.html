@@ -325,6 +325,10 @@
           <div class="cd-filter-row" id="attach-owner-filter-wrap" hidden>
             <select class="cd-select" id="attach-owner-filter" aria-label="按组织筛选"></select>
           </div>
+          <div class="cd-inline-input cd-manual-lookup-row">
+            <input type="text" class="cd-input" id="attach-manual-repo-input" autocomplete="off" spellcheck="false" placeholder="直查完整路径，如 team/sub/my-desktop">
+            <button type="button" class="cd-btn cd-btn-secondary cd-btn-compact" id="btn-attach-manual-lookup">直查</button>
+          </div>
 
           <div class="cd-repo-list" id="attach-repo-list"></div>
 
@@ -394,6 +398,46 @@
                     </select>
                   </label>
                 </div>
+              </div>
+
+              <!-- Attach AI Model Policy -->
+              <label class="cd-field">
+                <span class="cd-field-label" data-i18n="f_ai_override_mode">该档案 AI 模型策略</span>
+                <select class="cd-select" id="attach-ai-override-mode">
+                  <option value="inherit-global" data-i18n="opt_ai_inherit">沿用插件全局 AI 模型（推荐）</option>
+                  <option value="disabled" data-i18n="opt_ai_disabled">禁用云端自动注入</option>
+                  <option value="isolated-custom" data-i18n="opt_ai_iso_custom">独立 Vault 专属模型与密钥</option>
+                </select>
+              </label>
+              <div class="cd-subfields" id="attach-ai-override-custom" hidden>
+                <div class="cd-field-pair">
+                  <label class="cd-field">
+                    <span class="cd-field-label" data-i18n="f_ai_provider">模型供应商</span>
+                    <select class="cd-select" id="attach-ai-provider">
+                      <option value="qwen">通义千问 (Qwen)</option>
+                      <option value="deepseek">DeepSeek</option>
+                      <option value="ark">火山方舟 (Ark)</option>
+                      <option value="zhipu">智谱 GLM</option>
+                      <option value="openai">OpenAI</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="openrouter">OpenRouter</option>
+                      <option value="cnb">CNB 内置 AI</option>
+                      <option value="custom">自定义 OpenAI 兼容</option>
+                    </select>
+                  </label>
+                  <label class="cd-field">
+                    <span class="cd-field-label" data-i18n="f_ai_model">模型名称</span>
+                    <input type="text" class="cd-input" id="attach-ai-model" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
+                  </label>
+                </div>
+                <label class="cd-field">
+                  <span class="cd-field-label" data-i18n="f_ai_base_url">Base URL（可选）</span>
+                  <input type="text" class="cd-input" id="attach-ai-base-url" autocomplete="off" spellcheck="false" placeholder="留空使用默认接口">
+                </label>
+                <label class="cd-field">
+                  <span class="cd-field-label" data-i18n="f_ai_api_key">独立域模型 API Key</span>
+                  <input type="password" class="cd-input" id="attach-ai-api-key" autocomplete="off" spellcheck="false" placeholder="仅加密写入该独立 Vault 域">
+                </label>
               </div>
 
               <button type="submit" class="cd-btn cd-btn-primary cd-btn-block" id="btn-attach-submit" data-i18n="btn_attach_submit">一键安全接入</button>
@@ -762,6 +806,7 @@
       </div>
     </div>
   </div>
+  <script src="/ui/shared.js"></script>
   <script src="/ui/panel.js"></script>
 </body>
 </html>

@@ -990,3 +990,38 @@ html, body {
 [hidden] {
   display: none !important;
 }
+
+.cd-manual-lookup-row {
+  margin-bottom: 8px;
+}
+
+.cd-guide-min-scopes {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.28));
+  background: var(--surface-alt, rgba(128, 128, 128, 0.06));
+  font-size: 12px;
+}
+
+.cd-guide-min-scopes summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+}
+
+.cd-guide-min-scopes-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cd-guide-min-scopes-list code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.14);
+}
