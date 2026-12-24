@@ -1,12 +1,12 @@
-# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v0.5.0)
+# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v0.5.1)
 
-Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.5.0` strictly `< 1.0.0`) designed from the ground up for **zero-CLI consumer onboarding** and **multi-scope isolated workspaces**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB (recommended)** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and **multi-scope isolated `VaultProvider` domains (`vaults/<scope>/`)**.
+Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.5.1` strictly `< 1.0.0`) designed from the ground up for **zero-CLI consumer onboarding** and **multi-scope isolated workspaces**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB (recommended)** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and **multi-scope isolated `VaultProvider` domains (`vaults/<scope>/`)**.
 
 ## Architecture
 
 - **3-Step Consumer Onboarding (0-Profile Auto-Entry)**:
   1. **Step 1 — Cloud Backend**: Two-card selector defaulting to **CNB (Recommended)** (direct CN access, free compute) with **GitHub Codespaces** side by side.
-  2. **Step 2 — Connect Once, Reuse by Default**: Symmetric CNB & GitHub in-place credential onboarding (write-only to Cindy encrypted vault; GitHub automatically detects local `gh` CLI login to skip PAT entry). Once connected, collapses cleanly into a status strip with one-click token rotation and auto-reuses credentials for every future profile.
+  2. **Step 2 — Connect Once, Reuse by Default**: Symmetric CNB & GitHub in-place credential onboarding (write-only to Cindy encrypted vault; CNB inputs include a circular **`?`** help button launching a built-in visual token permission guide modal backed by `assets/cnb-token-guide.jpg`; GitHub automatically detects local `gh` CLI login to skip PAT entry). Once connected, collapses cleanly into a status strip with one-click token rotation and auto-reuses credentials for every future profile.
   3. **Step 3 — Auto-Discover Orgs & Private Repos (`ui/discover_account_repos`)**: Lists only **Private** repositories (public repos strictly filtered), lightly probes `.cnb.yml` / `.devcontainer/devcontainer.json` with bounded concurrency, pins unbound existing CloudDive repos at the top, and offers dual-mode **Attach Existing Repo** (`ui/attach_existing_repo`) vs **Create New Private Repo** (`ui/init_repo`).
 - **Lossless Existing Repo Attachment & Secret Adoption**:
   - Never overwrites existing `.cnb.yml`, `.devcontainer/devcontainer.json`, or remote `CLOUDDIVE_ARCHIVE_KEY`; re-verifies `Private` visibility (`PUBLIC_REPO_REFUSED` on public repos).
@@ -28,4 +28,4 @@ Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.5.0` strictly `< 
    ```
 2. **Forge preflight & packaging** (in Cindy):
    - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive", intent: "check" })`
-   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-0.5.0.cindy`
+   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-0.5.1.cindy`

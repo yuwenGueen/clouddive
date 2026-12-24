@@ -735,6 +735,223 @@ html, body {
   font-size: 11.5px;
 }
 
+/* Circular ? Help Button & CNB Token Guide Lightbox Modal */
+.cd-label-with-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cd-help-btn {
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(25, 73, 231, 0.42);
+  background: rgba(25, 73, 231, 0.11);
+  color: #3b82f6;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.cd-help-btn:hover {
+  background: #1949E7;
+  border-color: #1949E7;
+  color: #ffffff;
+}
+
+.cd-help-btn:focus-visible {
+  outline: 2px solid rgba(25, 73, 231, 0.48);
+  outline-offset: 1px;
+}
+
+.cd-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cd-modal-dialog {
+  width: 100%;
+  max-width: 720px;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.3));
+  background: var(--panel-bg, var(--surface, Canvas));
+  color: var(--text-primary, CanvasText);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.36);
+  overflow: hidden;
+}
+
+.cd-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.cd-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cd-modal-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(25, 73, 231, 0.16);
+  color: #3b82f6;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.cd-modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.cd-modal-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.28));
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.cd-modal-close:hover {
+  background: rgba(128, 128, 128, 0.15);
+}
+
+.cd-modal-tip {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(25, 73, 231, 0.36);
+  background: rgba(25, 73, 231, 0.09);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cd-modal-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cd-modal-zoom-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.cd-modal-body {
+  flex: 1 1 auto;
+  min-height: 200px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.24));
+  background: rgba(128, 128, 128, 0.08);
+  padding: 8px;
+}
+
+.cd-modal-body::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.cd-modal-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cd-modal-body::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  transition: background-color 0.2s ease;
+}
+
+.cd-modal-body.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--msg-scrollbar, rgba(128, 128, 128, 0.38));
+}
+
+.cd-modal-body.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: var(--msg-scrollbar-hover, rgba(128, 128, 128, 0.58));
+}
+
+.cd-guide-img-stage {
+  display: inline-block;
+  min-width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid rgba(128, 128, 128, 0.2);
+}
+
+.cd-guide-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: zoom-in;
+  user-select: none;
+}
+
+.cd-guide-img.is-zoomed {
+  width: max(717px, 135%);
+  max-width: none;
+  cursor: zoom-out;
+}
+
+.cd-modal-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.cd-modal-link {
+  text-decoration: none;
+}
+
 [hidden] {
   display: none !important;
 }

@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.0).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.1).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.0';
+const PLUGIN_VERSION_DEFAULT = '0.5.1';
 const ALLOWED_PROXY_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const PROXY_CNB_RUN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cnb\.run$/i;
 const PROXY_GH_DEV_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.github\.dev$/i;

@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.0 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.1 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.0');
+  assert.equal(manifest.version, '0.5.1');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.0 and contain zero stale 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.1 and contain zero stale 0.5.0 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -49,9 +49,15 @@ test('manifest v0.5.0 (< 1.0.0), zero permission expansion, assets, templates, p
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.0/, `${rel} should reference version 0.5.0`);
-    assert.doesNotMatch(src, /1\.4\.0/, `${rel} must not contain stale version 1.4.0`);
+    assert.match(src, /0\.5\.1/, `${rel} should reference version 0.5.1`);
+    assert.doesNotMatch(src, /0\.5\.0|1\.4\.0/, `${rel} must not contain stale version 0.5.0 or 1.4.0`);
   }
+
+  // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
+  const cnbSecret = (manifest.network?.secrets || []).find((s) => s.key === 'cnb_token');
+  assert.ok(cnbSecret && typeof cnbSecret.hint === 'string');
+  assert.ok(cnbSecret.hint.length <= 200, `ghost.json cnb_token.hint exceeds 200 chars: ${cnbSecret.hint.length}`);
+  assert.match(cnbSecret.hint, /最右边一列/);
 
   // Zero permission expansion: exact frozen network hosts, secrets, preview hosts, and node.secretBindings
   assert.deepEqual(manifest.network?.hosts, ['api.cnb.cool', 'api.github.com', '*.cnb.run', '*.app.github.dev']);
@@ -132,6 +138,7 @@ test('manifest v0.5.0 (< 1.0.0), zero permission expansion, assets, templates, p
   const expectedFiles = [
     manifest.entry,
     manifest.icon,
+    'assets/cnb-token-guide.jpg',
     manifest.settingsHtml,
     manifest.panel.html,
     'ui/panel.css',
@@ -155,9 +162,14 @@ test('manifest v0.5.0 (< 1.0.0), zero permission expansion, assets, templates, p
     assert.ok(fs.existsSync(abs), `Missing declared plugin file: ${rel}`);
   }
 
-  // Brand icon <= 180 KiB
+  // Brand icon <= 180 KiB & CNB token visual guide JPEG <= 120 KiB
   const iconBytes = fs.statSync(path.join(PLUGIN_DIR, manifest.icon)).size;
   assert.ok(iconBytes > 0 && iconBytes <= 180 * 1024, `icon size out of bounds: ${iconBytes}`);
+  const guideImgBuf = fs.readFileSync(path.join(PLUGIN_DIR, 'assets', 'cnb-token-guide.jpg'));
+  assert.ok(guideImgBuf.length >= 10 * 1024 && guideImgBuf.length <= 120 * 1024, `cnb-token-guide.jpg size out of bounds: ${guideImgBuf.length}`);
+  assert.equal(guideImgBuf[0], 0xff, 'cnb-token-guide.jpg must be a valid JPEG');
+  assert.equal(guideImgBuf[1], 0xd8, 'cnb-token-guide.jpg must be a valid JPEG');
+  assert.equal(guideImgBuf[2], 0xff, 'cnb-token-guide.jpg must be a valid JPEG');
 
   // Dual-theme nav SVG hygiene
   const navSvg = fs.readFileSync(path.join(PLUGIN_DIR, manifest.mainView.navIcon), 'utf8');
@@ -198,6 +210,10 @@ test('manifest v0.5.0 (< 1.0.0), zero permission expansion, assets, templates, p
     }
     for (const sk of Object.keys(loc.network?.secrets || {})) {
       assert.ok(networkSecretKeys.has(sk), `Unknown network secret '${sk}' in ${locFile}`);
+      const h = loc.network.secrets[sk]?.hint;
+      if (typeof h === 'string') {
+        assert.ok(h.length <= 200, `${locFile} secret '${sk}' hint exceeds 200 chars: ${h.length}`);
+      }
     }
     for (const bk of Object.keys(loc.node?.secretBindings || {})) {
       assert.ok(bindingKeys.has(bk), `Unknown node.secretBindings key '${bk}' in ${locFile}`);
@@ -940,7 +956,7 @@ test('independent plugin home initializes with 0700/0600 permissions, respects C
     assert.equal(beforeStatus.activeVaultProvider, 'cindy-vault');
     assert.equal(beforeStatus.envOverrideActive, true);
 
-    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '0.5.0' });
+    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '0.5.1' });
     assert.equal(initStatus.ok, true);
     assert.equal(initStatus.initialized, true);
     assert.equal(initStatus.permissionsOk, true);
@@ -1324,13 +1340,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.0 3-step onboarding
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.1 3-step onboarding + CNB guide
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.0/);
+  assert.match(pluginReadme, /v0\.5\.1/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.0/);
+  assert.match(pluginsRootReadme, /v0\.5\.1/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -1518,7 +1534,7 @@ test('multi-scope isolated Vaults enforce physical/cryptographic isolation, lega
     }
 
     // 3. Initialize v2 plugin home + two independent isolated scopes: work & sandbox
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.0' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.1' });
     const workInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
     const sandInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'sandbox', mode: 'file-encrypted' });
     assert.equal(workInit.scope, 'work');
@@ -1613,7 +1629,7 @@ test('worker vault/proxy_fetch enforces 4-host allowlist, header hygiene, redire
   process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
 
   try {
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.0' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.1' });
     await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
     await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token', value: 'cnb-iso-work-tok-99998888' });
     await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'github_token', value: 'ghp-iso-work-tok-77776666' });
@@ -2044,6 +2060,65 @@ test('v0.5.0 UI regression assertions cover 3-step consumer onboarding, symmetri
   assert.ok(setHtml.includes('id="settings-vault-scopes"'), 'settings must display Vault scopes overview');
 });
 
+test('v0.5.1 CNB token visual guide modal, ? help buttons, and plain-language hints exist across panel, workspace, and settings', () => {
+  const guideImgPath = path.join(PLUGIN_DIR, 'assets', 'cnb-token-guide.jpg');
+  assert.ok(fs.existsSync(guideImgPath), 'assets/cnb-token-guide.jpg must exist');
+  const guideSize = fs.statSync(guideImgPath).size;
+  assert.ok(guideSize > 10 * 1024 && guideSize <= 120 * 1024, `assets/cnb-token-guide.jpg size ${guideSize} out of expected range`);
+
+  const surfaces = [
+    { name: 'panel', html: 'ui/panel.html', css: 'ui/panel.css', js: 'ui/panel.js', minButtons: 2 },
+    { name: 'workspace', html: 'ui/workspace.html', css: 'ui/workspace.css', js: 'ui/workspace.js', minButtons: 2 },
+    { name: 'settings', html: 'ui/settings.html', css: 'ui/settings.css', js: 'ui/settings.js', minButtons: 2 },
+  ];
+
+  for (const s of surfaces) {
+    const html = fs.readFileSync(path.join(PLUGIN_DIR, s.html), 'utf8');
+    const css = fs.readFileSync(path.join(PLUGIN_DIR, s.css), 'utf8');
+    const js = fs.readFileSync(path.join(PLUGIN_DIR, s.js), 'utf8');
+
+    const helpBtnMatches = html.match(/class="cd-help-btn"[^>]*data-open-cnb-guide/g) || [];
+    assert.ok(
+      helpBtnMatches.length >= s.minButtons,
+      `${s.html} must render at least ${s.minButtons} circular ? help buttons (found ${helpBtnMatches.length})`,
+    );
+    assert.ok(html.includes('aria-label="查看 CNB 令牌权限勾选示例"'), `${s.html} must include accessible aria-label on ? button`);
+    assert.ok(html.includes('id="cnb-guide-modal"'), `${s.html} must include #cnb-guide-modal dialog`);
+    assert.ok(html.includes('role="dialog"') && html.includes('aria-modal="true"'), `${s.html} modal must declare dialog/aria-modal`);
+    assert.ok(html.includes('src="/assets/cnb-token-guide.jpg"'), `${s.html} modal must reference /assets/cnb-token-guide.jpg`);
+    assert.ok(html.includes('href="https://cnb.cool/profile/token"'), `${s.html} modal footer must link to CNB token console`);
+
+    // Zero inline scripts / handlers / innerHTML / target="_blank"
+    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${s.html} must not have inline <script>`);
+    assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${s.html} must not have inline event handlers`);
+    assert.doesNotMatch(html, /target\s*=\s*["']_blank["']/i, `${s.html} must not use target="_blank"`);
+    assert.doesNotMatch(js, /innerHTML\s*=/i, `${s.js} must not assign innerHTML`);
+
+    // Plain-language bilingual CNB hint & modal interactive logic
+    assert.match(js, /最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「\?」看完整示意图）。仅写入 Cindy 加密保险库。/);
+    assert.match(js, /Easiest setup: choose "All" resources and select the rightmost option on every permission row \(click "\?" for the visual guide\)\. Saved only to Cindy encrypted vault\./);
+    assert.match(js, /guide_modal_title/);
+    assert.match(js, /guide_modal_tip/);
+    assert.match(js, /Escape/);
+    assert.match(js, /is-zoomed/);
+    assert.match(js, /is-scrolling/);
+
+    // CSS styling & dark/light compatibility
+    assert.match(css, /\.cd-help-btn\b/);
+    assert.match(css, /\.cd-modal-backdrop\b/);
+    assert.match(css, /\.cd-guide-img\.is-zoomed\b/);
+    assert.match(css, /\.cd-modal-body\.is-scrolling::-webkit-scrollbar-thumb/);
+    assert.doesNotMatch(css, /color-scheme\s*:/i, `${s.css} must not hardcode color-scheme`);
+  }
+
+  // Ensure stale 0.5.0 .cindy artifact is removed
+  assert.equal(
+    fs.existsSync(path.join(PLUGIN_DIR, 'clouddive-0.5.0.cindy')),
+    false,
+    'Old clouddive-0.5.0.cindy package must be cleaned up',
+  );
+});
+
 // ---------------------------------------------------------------------------
 // v0.5.0 Tests: Account & Private Repo Discovery + Lossless Existing Repo Attach
 // ---------------------------------------------------------------------------
@@ -2280,7 +2355,7 @@ test('v0.5.0 worker inspects remote CNB secrets without plaintext leakage, lossl
   process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
 
   try {
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.0' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.1' });
     const secretsBare = path.join(tmpBase, 'acme', 'secrets.git');
     fs.mkdirSync(secretsBare, { recursive: true });
     execFileSync('git', ['init', '--bare', secretsBare]);

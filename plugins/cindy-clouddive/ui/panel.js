@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.0 — 3-Step Consumer Onboarding & Workbench
+// CloudDive Cindy Plugin Panel v0.5.1 — 3-Step Consumer Onboarding & Workbench
 (function () {
   const CHANNEL_NAME = 'clouddive-plugin-v1';
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
@@ -92,8 +92,18 @@
         `已连接 GitHub${login ? `（@${login} · PAT）` : '（PAT）'} · 以后新建默认复用`,
       step2_iso_note: '当前已开启「独立账号 / 局部独立 Vault」：下方填写的专属令牌将用于拉取与建档，绝不读取或覆盖全局默认令牌。',
       inline_cnb_title: '连接 CNB 访问令牌',
-      inline_cnb_hint: '勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；新建仓再勾选 group-resource:rw。仅写入 Cindy 加密保险库。',
+      inline_cnb_hint: '最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「?」看完整示意图）。仅写入 Cindy 加密保险库。',
       inline_cnb_git_hint: '检测到旧版 CNB 令牌，在此再保存一次即可同步启用 Git 建仓与密钥读取绑定。',
+      guide_help_aria: '查看 CNB 令牌权限勾选示例',
+      guide_modal_title: 'CNB 令牌权限勾选参考',
+      guide_modal_tip: 'CNB 权限项可能随时调整，最省心做法：到期时间选永久有效、资源范围选「全部」，下方每一行授权范围直接把最右边一列全点满即可（介意删除权限可跳过 *-delete 项）。',
+      guide_zoom_hint_fit: '点击图片可切换 100% 放大查看',
+      guide_zoom_hint_zoomed: '当前 100% 原图（可上下左右拖动查看，点击还原）',
+      guide_zoom_in: '放大 100%',
+      guide_zoom_out: '适应宽度',
+      guide_open_cnb: '前往 CNB 控制台创建 ↗',
+      guide_img_alt: 'CNB 访问令牌权限勾选参考示意图',
+      btn_close: '关闭',
       ph_cnb_token: '粘贴 CNB_TOKEN',
       btn_connect_cnb: '保存并连接 CNB',
       inline_gh_title: '连接 GitHub 访问令牌 (PAT)',
@@ -328,8 +338,18 @@
         `Connected GitHub${login ? ` (@${login} · PAT)` : ' (PAT)'} · Reused by default`,
       step2_iso_note: 'Isolated account / local Vault enabled: the dedicated token below will be used for discovery & setup without reading or modifying the global default token.',
       inline_cnb_title: 'Connect CNB Access Token',
-      inline_cnb_hint: 'Select repo-basic-info:r, repo-code/release/cnb-trigger:rw, repo-cnb-detail/history:r, account-engage:rw; add group-resource:rw to create new repos. Saved only in Cindy Vault.',
+      inline_cnb_hint: 'Easiest setup: choose "All" resources and select the rightmost option on every permission row (click "?" for the visual guide). Saved only to Cindy encrypted vault.',
       inline_cnb_git_hint: 'Legacy CNB token found; save once here to enable Git bootstrap & remote secret inspection.',
+      guide_help_aria: 'View CNB token permission guide',
+      guide_modal_title: 'CNB Token Permission Guide',
+      guide_modal_tip: 'CNB permission items may change anytime. Easiest setup: set expiration to never expire, choose "All" resources, and select the rightmost option on every permission row below (skip *-delete rows if you prefer no delete scopes).',
+      guide_zoom_hint_fit: 'Click the image to zoom to 100%',
+      guide_zoom_hint_zoomed: '100% original size (scroll to pan, click to fit)',
+      guide_zoom_in: 'Zoom 100%',
+      guide_zoom_out: 'Fit Width',
+      guide_open_cnb: 'Open CNB Token Console ↗',
+      guide_img_alt: 'CNB access token permission checklist reference screenshot',
+      btn_close: 'Close',
       ph_cnb_token: 'Paste CNB_TOKEN',
       btn_connect_cnb: 'Save & Connect CNB',
       inline_gh_title: 'Connect GitHub PAT',
@@ -491,6 +511,9 @@
   let pendingPrefWrites = 0;
   let toastTimer = null;
   let scrollTimer = null;
+  let guideScrollTimer = null;
+  let guideZoomed = false;
+  let guideReturnFocusEl = null;
   let vaultScopeManuallyEdited = false;
 
   // 3-step onboarding state
@@ -877,7 +900,56 @@
       refreshBtn.title = p.refresh_title;
       refreshBtn.setAttribute('aria-label', p.refresh_title);
     }
+    document.querySelectorAll('[data-open-cnb-guide]').forEach((btn) => {
+      btn.setAttribute('aria-label', p.guide_help_aria);
+      btn.setAttribute('title', p.guide_help_aria);
+    });
+    const closeGuideBtn = $('btn-close-cnb-guide');
+    if (closeGuideBtn) {
+      closeGuideBtn.setAttribute('aria-label', p.btn_close);
+      closeGuideBtn.setAttribute('title', p.btn_close);
+    }
+    const guideImg = $('cnb-guide-img');
+    if (guideImg) guideImg.setAttribute('alt', p.guide_img_alt);
+    syncCnbGuideZoomUi();
     renderAll();
+  }
+
+  function syncCnbGuideZoomUi() {
+    const p = pack();
+    const img = $('cnb-guide-img');
+    const hint = $('cnb-guide-zoom-hint');
+    const btn = $('btn-toggle-cnb-zoom');
+    if (img) img.classList.toggle('is-zoomed', guideZoomed);
+    if (hint) hint.textContent = guideZoomed ? p.guide_zoom_hint_zoomed : p.guide_zoom_hint_fit;
+    if (btn) btn.textContent = guideZoomed ? p.guide_zoom_out : p.guide_zoom_in;
+  }
+
+  function openCnbGuideModal(triggerEl) {
+    const modal = $('cnb-guide-modal');
+    if (!modal) return;
+    guideReturnFocusEl = triggerEl || document.activeElement;
+    guideZoomed = false;
+    syncCnbGuideZoomUi();
+    modal.hidden = false;
+    const scroller = $('cnb-guide-scroll');
+    if (scroller) {
+      scroller.scrollTop = 0;
+      scroller.scrollLeft = 0;
+    }
+    $('btn-close-cnb-guide')?.focus();
+  }
+
+  function closeCnbGuideModal() {
+    const modal = $('cnb-guide-modal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    guideZoomed = false;
+    syncCnbGuideZoomUi();
+    if (guideReturnFocusEl && typeof guideReturnFocusEl.focus === 'function') {
+      try { guideReturnFocusEl.focus(); } catch {}
+    }
+    guideReturnFocusEl = null;
   }
 
   function renderHero() {
@@ -1214,10 +1286,12 @@
     if (isoBox) isoBox.hidden = !isIso;
     const tokWrap = $('init-vault-token-wrap');
     const tokLabel = $('init-vault-token-label');
+    const isoGuideBtn = $('btn-cnb-guide-iso');
     const httpWrap = $('init-vault-http-wrap');
     if (tokWrap) tokWrap.hidden = vMode !== 'file-encrypted';
     if (httpWrap) httpWrap.hidden = vMode !== 'local-http';
     if (tokLabel) tokLabel.textContent = b === 'github' ? p.f_vault_token_gh : p.f_vault_token_cnb;
+    if (isoGuideBtn) isoGuideBtn.hidden = b === 'github';
 
     const profVal = String($('init-profile')?.value || '').trim();
     const scopeInput = $('init-vault-scope');
@@ -2925,9 +2999,45 @@
       }
     });
 
+    // CNB Token Visual Guide Lightbox Modal
+    document.querySelectorAll('[data-open-cnb-guide]').forEach((btn) => {
+      btn.addEventListener('click', () => openCnbGuideModal(btn));
+    });
+    $('btn-close-cnb-guide')?.addEventListener('click', closeCnbGuideModal);
+    $('btn-close-cnb-guide-foot')?.addEventListener('click', closeCnbGuideModal);
+    $('cnb-guide-modal')?.addEventListener('click', (ev) => {
+      if (ev.target === $('cnb-guide-modal')) closeCnbGuideModal();
+    });
+    const toggleZoom = () => {
+      guideZoomed = !guideZoomed;
+      syncCnbGuideZoomUi();
+    };
+    $('cnb-guide-img')?.addEventListener('click', toggleZoom);
+    $('btn-toggle-cnb-zoom')?.addEventListener('click', toggleZoom);
+    $('cnb-guide-scroll')?.addEventListener(
+      'scroll',
+      () => {
+        const sc = $('cnb-guide-scroll');
+        if (!sc) return;
+        sc.classList.add('is-scrolling');
+        if (guideScrollTimer) clearTimeout(guideScrollTimer);
+        guideScrollTimer = setTimeout(() => {
+          sc.classList.remove('is-scrolling');
+        }, 2000);
+      },
+      { passive: true },
+    );
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && $('cnb-guide-modal') && !$('cnb-guide-modal').hidden) {
+        ev.preventDefault();
+        closeCnbGuideModal();
+      }
+    });
+
     window.addEventListener('pagehide', () => {
       if (toastTimer) clearTimeout(toastTimer);
       if (scrollTimer) clearTimeout(scrollTimer);
+      if (guideScrollTimer) clearTimeout(guideScrollTimer);
       try {
         bc?.close();
       } catch {}

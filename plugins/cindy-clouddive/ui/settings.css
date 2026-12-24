@@ -318,15 +318,29 @@ html, body {
 
 .cd-link-row {
   margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
-.cd-link {
+.cd-link,
+.cd-link-btn {
   font-size: 12px;
-  color: #2563eb;
+  color: #3b82f6;
   text-decoration: none;
 }
 
-.cd-link:hover {
+.cd-link-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.cd-link:hover,
+.cd-link-btn:hover {
   text-decoration: underline;
 }
 
@@ -652,6 +666,227 @@ html, body {
   border-radius: 9px;
   border: 1px solid rgba(25, 73, 231, 0.34);
   background: rgba(25, 73, 231, 0.05);
+}
+
+/* Circular ? Help Button & CNB Token Guide Lightbox Modal (auto-resize iframe safe) */
+.cd-label-with-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cd-help-btn {
+  width: 19px;
+  height: 19px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(25, 73, 231, 0.42);
+  background: rgba(25, 73, 231, 0.11);
+  color: #3b82f6;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.cd-help-btn:hover {
+  background: #1949E7;
+  border-color: #1949E7;
+  color: #ffffff;
+}
+
+.cd-help-btn:focus-visible {
+  outline: 2px solid rgba(25, 73, 231, 0.48);
+  outline-offset: 1px;
+}
+
+.cd-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cd-modal-backdrop.is-anchored {
+  align-items: flex-start;
+}
+
+.cd-modal-dialog {
+  width: 100%;
+  max-width: 680px;
+  max-height: min(calc(100% - 16px), 740px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.3));
+  background: var(--panel-bg, var(--surface, Canvas));
+  color: var(--text-primary, CanvasText);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.cd-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex: 0 0 auto;
+}
+
+.cd-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cd-modal-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(25, 73, 231, 0.16);
+  color: #3b82f6;
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.cd-modal-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+}
+
+.cd-modal-close {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.28));
+  background: transparent;
+  color: inherit;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.cd-modal-close:hover {
+  background: rgba(128, 128, 128, 0.15);
+}
+
+.cd-modal-tip {
+  flex: 0 0 auto;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(25, 73, 231, 0.35);
+  background: rgba(25, 73, 231, 0.09);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.cd-modal-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cd-modal-zoom-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.cd-modal-body {
+  flex: 1 1 auto;
+  min-height: 180px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.24));
+  background: rgba(128, 128, 128, 0.08);
+  padding: 8px;
+}
+
+.cd-modal-body::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.cd-modal-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cd-modal-body::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  transition: background-color 0.2s ease;
+}
+
+.cd-modal-body.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--msg-scrollbar, rgba(128, 128, 128, 0.38));
+}
+
+.cd-modal-body.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: var(--msg-scrollbar-hover, rgba(128, 128, 128, 0.58));
+}
+
+.cd-guide-img-stage {
+  display: inline-block;
+  min-width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid rgba(128, 128, 128, 0.2);
+}
+
+.cd-guide-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: zoom-in;
+  user-select: none;
+}
+
+.cd-guide-img.is-zoomed {
+  width: max(717px, 135%);
+  max-width: none;
+  cursor: zoom-out;
+}
+
+.cd-modal-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.cd-modal-link {
+  text-decoration: none;
 }
 
 [hidden] {

@@ -1,6 +1,6 @@
-# CloudDive Cindy 插件上手与配置指南 (v0.5.0 预览版 · 纯新用户零 CLI 3 步引导)
+# CloudDive Cindy 插件上手与配置指南 (v0.5.1 预览版 · 纯新用户零 CLI 3 步引导)
 
-CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.5.0`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
+CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.5.1`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
 
 ## 1. 强约束：配置 CNB 严禁调用 `connect_account`
 
@@ -18,7 +18,7 @@ CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，�
 1. **第 1 步：选择云端后端（默认推荐 CNB）**
    - 默认选中 **CNB（推荐）**（国内直连、免费算力），也可随时切换为 **GitHub Codespaces**（海外网络）；切换时第 2 步与第 3 步立即同步更新。
 2. **第 2 步：连接一次默认账号令牌（自动长期复用）**
-   - **CNB**：原地点击 `https://cnb.cool/profile/token` 创建令牌（勾选 `repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`；一键自动建私有仓再勾选 `group-resource:rw`），粘贴并点 **「保存并连接 CNB」**（只写进入 Cindy 加密保险库并同步 `cnb_git_token`）。连接后自动折叠为清爽的 **「已连接 CNB（@user · N 个组织）· 以后新建默认复用」** 状态条。
+   - **CNB**：原地点击 `https://cnb.cool/profile/token` 创建令牌——最省心做法是**到期时间选永久有效、资源范围选「全部」，下方每一行授权范围直接把最右边一列全点满**（介意删除权限可跳过 `*-delete` 项；也可点击界面 CNB 令牌旁的 **`?`** 问号按钮打开内置完整勾选示意图弹窗核对，最小权限参考为 `repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`，一键建私有仓另需 `group-resource:rw`）。粘贴并点 **「保存并连接 CNB」**（只写进入 Cindy 加密保险库并同步 `cnb_git_token`）。连接后自动折叠为清爽的 **「已连接 CNB（@user · N 个组织）· 以后新建默认复用」** 状态条。
    - **GitHub（对称体验）**：若本机 `gh` CLI 已登录，直接显示 **「已通过本机 gh 连接 GitHub（@login）· 默认复用」** 并跳过填框；否则原地给出 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive` 链接与密码框 **「保存并连接 GitHub」**，连接后同样自动折叠复用。
 3. **第 3 步：自动拉取「我的组织与私有仓库」，一键接入已有仓或新建私有仓**
    - 插件自动拉取账号名下组织与私有仓（**严格过滤公开仓**），并轻量探测已有 CloudDive 特征（`.cnb.yml` 核数/分辨率/密钥路径或 `.devcontainer/devcontainer.json`），将未绑定的已有 CloudDive 仓置顶高亮并优先展示 **「接入已有仓库」**；若暂无则默认落到 **「新建私有仓」**（组织下拉框自动预填）。

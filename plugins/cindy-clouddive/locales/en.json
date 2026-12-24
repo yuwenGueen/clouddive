@@ -12,7 +12,7 @@
     "secrets": {
       "cnb_token": {
         "label": "CNB Access Token (CNB_TOKEN)",
-        "hint": "Create at cnb.cool/profile/token with repo-basic-info:r, repo-code/release/cnb-trigger:rw, repo-cnb-detail/history:r, account-engage:rw; add group-resource:rw for auto repo setup."
+        "hint": "Create at cnb.cool/profile/token: choose never expire, \"All\" resources, and select the rightmost option on every permission row (skip *-delete if preferred)."
       },
       "github_token": {
         "label": "GitHub Credentials (GitHub backend only; prefers local gh CLI)",

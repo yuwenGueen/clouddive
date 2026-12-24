@@ -1,5 +1,5 @@
-/* global BroadcastChannel, fetch, crypto, navigator, document */
-// CloudDive Cindy Plugin Settings v0.5.0
+/* global BroadcastChannel, fetch, crypto, navigator, document, window */
+// CloudDive Cindy Plugin Settings v0.5.1
 (function () {
   const CHANNEL_NAME = 'clouddive-plugin-v1';
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -60,8 +60,19 @@
       btn_doctor: '运行体检',
       btn_doctor_running: '正在体检…',
       secret_cnb_label: 'CNB 访问令牌 (CNB_TOKEN)',
-      secret_cnb_hint: '勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；一键建仓请加选 group-resource:rw。',
+      secret_cnb_hint: '最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「?」看完整示意图）。仅写入 Cindy 加密保险库。',
       secret_cnb_git_upgrade: '已保留旧版令牌；如需一键建仓、读取远端密钥或自动更新 .cnb.yml 核数，请在此重新粘贴保存一次以启用 Git 同步绑定。',
+      guide_help_aria: '查看 CNB 令牌权限勾选示例',
+      guide_link_trigger: '查看权限勾选示意图',
+      guide_modal_title: 'CNB 令牌权限勾选参考',
+      guide_modal_tip: 'CNB 权限项可能随时调整，最省心做法：到期时间选永久有效、资源范围选「全部」，下方每一行授权范围直接把最右边一列全点满即可（介意删除权限可跳过 *-delete 项）。',
+      guide_zoom_hint_fit: '点击图片可切换放大查看完整细节',
+      guide_zoom_hint_zoomed: '当前已放大查看（可滚动平移，点击还原适应宽度）',
+      guide_zoom_in: '放大查看',
+      guide_zoom_out: '适应宽度',
+      guide_open_cnb: '前往 CNB 控制台创建 ↗',
+      guide_img_alt: 'CNB 访问令牌权限勾选参考示意图',
+      btn_close: '关闭',
       ph_secret_token: '粘贴令牌后点击保存',
       btn_save: '保存',
       btn_clear: '清除',
@@ -207,8 +218,19 @@
       btn_doctor: 'Run Doctor',
       btn_doctor_running: 'Checking…',
       secret_cnb_label: 'CNB Token (CNB_TOKEN)',
-      secret_cnb_hint: 'Select repo-basic-info:r, repo-code:rw, repo-release:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r, account-engage:rw; add group-resource:rw for auto repo creation.',
+      secret_cnb_hint: 'Easiest setup: choose "All" resources and select the rightmost option on every permission row (click "?" for the visual guide). Saved only to Cindy encrypted vault.',
       secret_cnb_git_upgrade: 'Legacy token retained. Re-save once here to enable zero-CLI Git bootstrap, remote secret inspection, and automatic .cnb.yml CPU patching.',
+      guide_help_aria: 'View CNB token permission guide',
+      guide_link_trigger: 'View permission guide',
+      guide_modal_title: 'CNB Token Permission Guide',
+      guide_modal_tip: 'CNB permission items may change anytime. Easiest setup: set expiration to never expire, choose "All" resources, and select the rightmost option on every permission row below (skip *-delete rows if you prefer no delete scopes).',
+      guide_zoom_hint_fit: 'Click the image to zoom in for full detail',
+      guide_zoom_hint_zoomed: 'Zoomed in (scroll to pan, click to fit width)',
+      guide_zoom_in: 'Zoom In',
+      guide_zoom_out: 'Fit Width',
+      guide_open_cnb: 'Open CNB Token Console ↗',
+      guide_img_alt: 'CNB access token permission checklist reference screenshot',
+      btn_close: 'Close',
       ph_secret_token: 'Paste token and click Save',
       btn_save: 'Save',
       btn_clear: 'Clear',
@@ -326,6 +348,9 @@
     profiles: [],
   };
   let toastTimer = null;
+  let guideZoomed = false;
+  let guideScrollTimer = null;
+  let guideReturnFocusEl = null;
 
   function langPack() {
     return /^zh\b/i.test(locale) ? STRINGS['zh-CN'] : STRINGS.en;
@@ -342,9 +367,75 @@
       const k = el.getAttribute('data-i18n-placeholder');
       if (typeof pack[k] === 'string') el.setAttribute('placeholder', pack[k]);
     });
+    document.querySelectorAll('.cd-help-btn[data-open-cnb-guide]').forEach((btn) => {
+      btn.setAttribute('aria-label', pack.guide_help_aria);
+      btn.setAttribute('title', pack.guide_help_aria);
+    });
+    const closeGuideBtn = document.getElementById('btn-close-cnb-guide');
+    if (closeGuideBtn) {
+      closeGuideBtn.setAttribute('aria-label', pack.btn_close);
+      closeGuideBtn.setAttribute('title', pack.btn_close);
+    }
+    const guideImg = document.getElementById('cnb-guide-img');
+    if (guideImg) guideImg.setAttribute('alt', pack.guide_img_alt);
+    syncSetGuideZoomUi();
     renderBackendSummary();
     renderProfiles();
     if (typeof renderPluginHomeState === 'function') renderPluginHomeState();
+  }
+
+  function syncSetGuideZoomUi() {
+    const pack = langPack();
+    const img = document.getElementById('cnb-guide-img');
+    const hint = document.getElementById('cnb-guide-zoom-hint');
+    const btn = document.getElementById('btn-toggle-cnb-zoom');
+    if (img) img.classList.toggle('is-zoomed', guideZoomed);
+    if (hint) hint.textContent = guideZoomed ? pack.guide_zoom_hint_zoomed : pack.guide_zoom_hint_fit;
+    if (btn) btn.textContent = guideZoomed ? pack.guide_zoom_out : pack.guide_zoom_in;
+  }
+
+  function openSetGuideModal(triggerEl) {
+    const modal = document.getElementById('cnb-guide-modal');
+    const dialog = document.getElementById('cnb-guide-dialog');
+    if (!modal) return;
+    guideReturnFocusEl = triggerEl || document.activeElement;
+    guideZoomed = false;
+    syncSetGuideZoomUi();
+
+    // Auto-resized settings iframe support: anchor dialog near the clicked trigger when iframe height matches full doc
+    const docH = document.documentElement.scrollHeight || 0;
+    const winH = window.innerHeight || 0;
+    if (winH >= docH - 4 && winH > 840 && triggerEl && typeof triggerEl.getBoundingClientRect === 'function') {
+      const rect = triggerEl.getBoundingClientRect();
+      const topPad = Math.max(16, Math.min(Math.round(rect.top) - 100, Math.max(16, winH - 760)));
+      modal.classList.add('is-anchored');
+      modal.style.paddingTop = `${topPad}px`;
+    } else {
+      modal.classList.remove('is-anchored');
+      modal.style.paddingTop = '';
+    }
+
+    modal.hidden = false;
+    const sc = document.getElementById('cnb-guide-scroll');
+    if (sc) { sc.scrollTop = 0; sc.scrollLeft = 0; }
+    if (dialog && typeof dialog.scrollIntoView === 'function') {
+      try { dialog.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+    }
+    document.getElementById('btn-close-cnb-guide')?.focus();
+  }
+
+  function closeSetGuideModal() {
+    const modal = document.getElementById('cnb-guide-modal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    modal.classList.remove('is-anchored');
+    modal.style.paddingTop = '';
+    guideZoomed = false;
+    syncSetGuideZoomUi();
+    if (guideReturnFocusEl && typeof guideReturnFocusEl.focus === 'function') {
+      try { guideReturnFocusEl.focus(); } catch {}
+    }
+    guideReturnFocusEl = null;
   }
 
   async function initLocale() {
@@ -696,12 +787,14 @@
 
     const tokWrap = document.getElementById('init-vault-token-wrap');
     const tokLabel = document.getElementById('init-vault-token-label');
+    const isoGuideBtn = document.getElementById('btn-cnb-guide-iso');
     const epWrap = document.getElementById('init-vault-endpoint-wrap');
     const envWrap = document.getElementById('init-vault-token-env-wrap');
     if (tokWrap) tokWrap.hidden = vMode !== 'file-encrypted';
     if (epWrap) epWrap.hidden = vMode !== 'local-http';
     if (envWrap) envWrap.hidden = vMode !== 'local-http';
     if (tokLabel) tokLabel.textContent = isGh ? pack.f_vault_token_gh : pack.f_vault_token_cnb;
+    if (isoGuideBtn) isoGuideBtn.hidden = isGh;
 
     const profVal = String(document.getElementById('init-profile-id')?.value || '').trim();
     const scopeEl = document.getElementById('init-vault-scope');
@@ -1920,6 +2013,39 @@
         }
       });
     }
+    // CNB Token Visual Guide Lightbox Modal
+    document.querySelectorAll('[data-open-cnb-guide]').forEach((btn) => {
+      btn.addEventListener('click', () => openSetGuideModal(btn));
+    });
+    document.getElementById('btn-close-cnb-guide')?.addEventListener('click', closeSetGuideModal);
+    document.getElementById('btn-close-cnb-guide-foot')?.addEventListener('click', closeSetGuideModal);
+    document.getElementById('cnb-guide-modal')?.addEventListener('click', (ev) => {
+      if (ev.target === document.getElementById('cnb-guide-modal')) closeSetGuideModal();
+    });
+    const toggleSetGuideZoom = () => {
+      guideZoomed = !guideZoomed;
+      syncSetGuideZoomUi();
+    };
+    document.getElementById('cnb-guide-img')?.addEventListener('click', toggleSetGuideZoom);
+    document.getElementById('btn-toggle-cnb-zoom')?.addEventListener('click', toggleSetGuideZoom);
+    document.getElementById('cnb-guide-scroll')?.addEventListener(
+      'scroll',
+      () => {
+        const sc = document.getElementById('cnb-guide-scroll');
+        if (!sc) return;
+        sc.classList.add('is-scrolling');
+        if (guideScrollTimer) clearTimeout(guideScrollTimer);
+        guideScrollTimer = setTimeout(() => { sc.classList.remove('is-scrolling'); }, 2000);
+      },
+      { passive: true },
+    );
+    document.addEventListener('keydown', (ev) => {
+      const modal = document.getElementById('cnb-guide-modal');
+      if (ev.key === 'Escape' && modal && !modal.hidden) {
+        ev.preventDefault();
+        closeSetGuideModal();
+      }
+    });
   }
 
   bindEvents();

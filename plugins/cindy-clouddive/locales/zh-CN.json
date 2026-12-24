@@ -12,7 +12,7 @@
     "secrets": {
       "cnb_token": {
         "label": "CNB 访问令牌 (CNB_TOKEN)",
-        "hint": "在 cnb.cool/profile/token 创建，勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；如需一键自动建私有仓再勾选 group-resource:rw。"
+        "hint": "在 cnb.cool/profile/token 创建：到期选永久有效、资源范围选「全部」，下方授权范围每行把最右边一列点满即可（介意删除可跳过 *-delete 项）。"
       },
       "github_token": {
         "label": "GitHub 凭证（仅 GitHub 后端使用，优先复用本机 gh）",

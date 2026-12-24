@@ -84,7 +84,10 @@
               </select>
             </label>
             <div class="cd-field cd-field-wide" id="init-vault-token-wrap">
-              <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+              <span class="cd-label-with-help">
+                <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+                <button type="button" class="cd-help-btn" id="btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
+              </span>
               <div class="cd-inline-row">
                 <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
                 <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
@@ -222,10 +225,13 @@
         <!-- CNB Token -->
         <div class="cd-secret-item" data-secret-key="cnb_token">
           <div class="cd-secret-top">
-            <span class="cd-secret-name" data-i18n="secret_cnb_label">CNB 访问令牌 (CNB_TOKEN)</span>
+            <span class="cd-label-with-help">
+              <span class="cd-secret-name" data-i18n="secret_cnb_label">CNB 访问令牌 (CNB_TOKEN)</span>
+              <button type="button" class="cd-help-btn" id="btn-cnb-guide-secret" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
+            </span>
             <span class="cd-pill" id="pill-cnb_token">…</span>
           </div>
-          <p class="cd-hint" id="hint-cnb-git" data-i18n="secret_cnb_hint">勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；一键建仓请加选 group-resource:rw。</p>
+          <p class="cd-hint" id="hint-cnb-git" data-i18n="secret_cnb_hint">最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「?」看完整示意图）。仅写入 Cindy 加密保险库。</p>
           <div class="cd-secret-row">
             <input type="password" class="cd-input" id="input-cnb_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_secret_token" placeholder="粘贴令牌后点击保存">
             <button type="button" class="cd-btn cd-btn-primary" data-save-secret="cnb_token" data-i18n="btn_save">保存</button>
@@ -233,6 +239,7 @@
           </div>
           <div class="cd-link-row">
             <a class="cd-link" href="https://cnb.cool/profile/token" data-i18n="link_cnb_token">前往 CNB 控制台创建令牌 ↗</a>
+            <button type="button" class="cd-link-btn" id="btn-cnb-guide-link" data-open-cnb-guide aria-haspopup="dialog" data-i18n="guide_link_trigger">查看权限勾选示意图</button>
           </div>
         </div>
 
@@ -501,6 +508,37 @@
       </details>
     </section>
   </main>
+
+  <!-- CNB Token Permission Visual Guide Modal -->
+  <div class="cd-modal-backdrop" id="cnb-guide-modal" role="dialog" aria-modal="true" aria-labelledby="cnb-guide-title" hidden>
+    <div class="cd-modal-dialog" id="cnb-guide-dialog">
+      <div class="cd-modal-head">
+        <div class="cd-modal-title-row">
+          <span class="cd-modal-badge" aria-hidden="true">?</span>
+          <h2 class="cd-modal-title" id="cnb-guide-title" data-i18n="guide_modal_title">CNB 令牌权限勾选参考</h2>
+        </div>
+        <button type="button" class="cd-modal-close" id="btn-close-cnb-guide" aria-label="关闭" title="关闭">×</button>
+      </div>
+
+      <div class="cd-modal-tip" id="cnb-guide-tip" data-i18n="guide_modal_tip">CNB 权限项可能随时调整，最省心做法：到期时间选永久有效、资源范围选「全部」，下方每一行授权范围直接把最右边一列全点满即可（介意删除权限可跳过 *-delete 项）。</div>
+
+      <div class="cd-modal-toolbar">
+        <span class="cd-modal-zoom-hint" id="cnb-guide-zoom-hint" data-i18n="guide_zoom_hint_fit">点击图片可切换放大查看完整细节</span>
+        <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-toggle-cnb-zoom" data-i18n="guide_zoom_in">放大查看</button>
+      </div>
+
+      <div class="cd-modal-body" id="cnb-guide-scroll">
+        <div class="cd-guide-img-stage">
+          <img class="cd-guide-img" id="cnb-guide-img" src="/assets/cnb-token-guide.jpg" alt="CNB 访问令牌权限勾选参考示意图" decoding="async">
+        </div>
+      </div>
+
+      <div class="cd-modal-foot">
+        <a class="cd-btn cd-btn-primary cd-modal-link" href="https://cnb.cool/profile/token" data-i18n="guide_open_cnb">前往 CNB 控制台创建 ↗</a>
+        <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-cnb-guide-foot" data-i18n="btn_close">关闭</button>
+      </div>
+    </div>
+  </div>
   <script src="/ui/settings.js"></script>
 </body>
 </html>
