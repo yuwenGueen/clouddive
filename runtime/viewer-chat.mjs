@@ -916,6 +916,7 @@ export function createChatController({
   const stopBtn = document.getElementById("chatStopBtn");
 
   let configState = null;
+  let hostRuntimeMode = "cloud";
   let hostPersistPolicy = "default";
   let configOpen = false;
   let modelPickerOpen = false;
@@ -2090,6 +2091,10 @@ export function createChatController({
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok) {
         configState = data;
+        const serverPolicy = data.persistenceCapabilities?.persistPolicy;
+        if (serverPolicy === "memory-only" || serverPolicy === "default") {
+          hostPersistPolicy = serverPolicy;
+        }
         syncConfigUi();
         if (openIfUnconfigured && !configState.configured) {
           setConfigOpen(true);
@@ -2948,8 +2953,16 @@ export function createChatController({
 
   function setRuntimeMode(nextMode) {
     if (!nextMode || typeof nextMode !== "object") return;
+    const prevHostMode = hostRuntimeMode;
+    const prevPolicy = hostPersistPolicy;
+    const nextHostMode = nextMode.hostMode === "hybrid" ? "hybrid" : "cloud";
     const nextPolicy = nextMode.chatPersistPolicy === "memory-only" ? "memory-only" : "default";
-    if (nextPolicy === hostPersistPolicy && !configState) return;
+    const wasRestricted =
+      prevHostMode === "hybrid" ||
+      prevPolicy === "memory-only" ||
+      configState?.persistenceCapabilities?.persistPolicy === "memory-only" ||
+      configState?.persistenceCapabilities?.managedByHost === true;
+    hostRuntimeMode = nextHostMode;
     hostPersistPolicy = nextPolicy;
     if (configState) {
       const prevCaps = configState.persistenceCapabilities || {};
@@ -2964,11 +2977,18 @@ export function createChatController({
       };
       syncConfigUi({ saved: false });
     }
+    if (wasRestricted && nextPolicy === "default") {
+      void loadConfig({ openIfUnconfigured: false });
+    }
   }
 
   function applyPublicConfig(nextConfig) {
     if (!nextConfig || typeof nextConfig !== "object") return;
     configState = nextConfig;
+    const serverPolicy = nextConfig.persistenceCapabilities?.persistPolicy;
+    if (serverPolicy === "memory-only" || serverPolicy === "default") {
+      hostPersistPolicy = serverPolicy;
+    }
     modelsState.loaded = false;
     syncConfigUi({ saved: false });
   }

@@ -1559,6 +1559,10 @@ export function createChatSecretsManager({
     };
   }
 
+  function normalizeBaseUrlForCompare(raw) {
+    return String(raw || "").trim().replace(/\/+$/, "").toLowerCase();
+  }
+
   function getResolvedConfig() {
     if (memoryOverride?.provider === "cnb") return resolveCnbPipeline("memory", memoryOverride);
     const envResolved = resolveFromEnvOnly();
@@ -1588,9 +1592,16 @@ export function createChatSecretsManager({
       keySource = "none";
       sourceDetail = "memory";
     } else if (memoryOverride.apiKey) {
-      apiKey = memoryOverride.apiKey;
-      keySource = "memory";
-      sourceDetail = "memory";
+      const boundMatches =
+        !memoryOverride.managedByHost ||
+        ((!memoryOverride.boundProvider || memoryOverride.boundProvider === providerId) &&
+          (!memoryOverride.boundBaseUrl ||
+            normalizeBaseUrlForCompare(memoryOverride.boundBaseUrl) === normalizeBaseUrlForCompare(baseUrl)));
+      if (boundMatches) {
+        apiKey = memoryOverride.apiKey;
+        keySource = "memory";
+        sourceDetail = "memory";
+      }
     } else if (envResolved.provider === providerId && envResolved.apiKey) {
       apiKey = envResolved.apiKey;
       keySource = envResolved.keySource;
@@ -1623,6 +1634,7 @@ export function createChatSecretsManager({
       keySource,
       sourceDetail,
       hasMemoryOverride: true,
+      managedByHost: Boolean(memoryOverride.managedByHost),
     };
   }
 
@@ -1796,6 +1808,7 @@ export function createChatSecretsManager({
       keySource: resolved.keySource,
       sourceDetail: resolved.sourceDetail,
       hasMemoryOverride: resolved.hasMemoryOverride,
+      managedByHost: Boolean(memoryOverride?.managedByHost),
       providers,
       persistenceCapabilities: getPersistenceCapabilities(),
     };
@@ -1983,9 +1996,23 @@ export function createChatSecretsManager({
     };
   }
 
-  async function updateConfig(body = {}) {
+  async function updateConfig(body = {}, options = {}) {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new ChatSecretError("Request body must be a JSON object.", 400, "INVALID_BODY");
+    }
+
+    // Host revocation path: remove ONLY a host-managed memory override without touching container env or user-local overrides.
+    if (body.clearHostManaged === true) {
+      const hadHostManaged = Boolean(memoryOverride?.managedByHost);
+      if (hadHostManaged) {
+        memoryOverride = null;
+      }
+      return {
+        ok: true,
+        cleared: hadHostManaged,
+        config: getPublicConfig(),
+        persistence: { mode: "memory", persisted: false, cleared: hadHostManaged },
+      };
     }
 
     const current = getResolvedConfig();
@@ -2063,18 +2090,53 @@ export function createChatSecretsManager({
     const clearApiKey =
       body.clearApiKey === true || (sameProviderAsCurrent && !rawApiKey && Boolean(memoryOverride?.clearApiKey));
 
+    const nextBaseNorm = normalizeBaseUrlForCompare(baseUrl);
+    const hasMemoryKeyForProvider = Boolean(
+      !spec.pipelineManaged && !clearApiKey && memoryOverride && memoryOverride.provider === rawProvider && memoryOverride.apiKey,
+    );
+
+    // Anti-exfiltration: refuse to silently forward an existing memory (or current) API key to a different baseUrl.
+    if (!spec.pipelineManaged && !clearApiKey && !rawApiKey && body.baseUrl !== undefined) {
+      if (hasMemoryKeyForProvider) {
+        const prevMemBaseNorm = normalizeBaseUrlForCompare(
+          memoryOverride.boundBaseUrl || memoryOverride.baseUrl || current.baseUrl,
+        );
+        if (prevMemBaseNorm && nextBaseNorm && prevMemBaseNorm !== nextBaseNorm) {
+          throw new ChatSecretError(
+            "Changing baseUrl cannot reuse an existing in-memory API key; please provide a new apiKey explicitly.",
+            400,
+            "BASE_URL_CHANGE_REQUIRES_API_KEY",
+          );
+        }
+      } else if (sameProviderAsCurrent && current.apiKey) {
+        const prevCurBaseNorm = normalizeBaseUrlForCompare(current.baseUrl);
+        if (prevCurBaseNorm && nextBaseNorm && prevCurBaseNorm !== nextBaseNorm) {
+          throw new ChatSecretError(
+            "Changing baseUrl cannot reuse an existing API key; please provide a new apiKey explicitly.",
+            400,
+            "BASE_URL_CHANGE_REQUIRES_API_KEY",
+          );
+        }
+      }
+    }
+
     // Determine effective key (without leaking keys across unrelated providers)
     let effectiveKey = "";
     let storedMemKey = "";
+    let reusedHostManagedKey = false;
     if (spec.pipelineManaged || clearApiKey) {
       effectiveKey = "";
       storedMemKey = "";
     } else if (rawApiKey) {
       effectiveKey = rawApiKey;
       storedMemKey = rawApiKey;
-    } else if (memoryOverride && memoryOverride.provider === rawProvider && memoryOverride.apiKey) {
+      if (memoryOverride?.managedByHost && memoryOverride.apiKey && rawApiKey === memoryOverride.apiKey) {
+        reusedHostManagedKey = true;
+      }
+    } else if (hasMemoryKeyForProvider) {
       effectiveKey = memoryOverride.apiKey;
       storedMemKey = memoryOverride.apiKey;
+      reusedHostManagedKey = Boolean(memoryOverride.managedByHost);
     } else {
       const envOnly = resolveFromEnvOnly();
       if (envOnly.provider === rawProvider && envOnly.apiKey) {
@@ -2096,6 +2158,24 @@ export function createChatSecretsManager({
       );
     }
 
+    const nextManagedByHost = Boolean(
+      options?.managedByHost === true ||
+        body.managedByHost === true ||
+        resolvePersistPolicy() === "memory-only" ||
+        reusedHostManagedKey,
+    );
+
+    if (
+      (persistMode === "independent" || persistMode === "shared") &&
+      (reusedHostManagedKey || options?.managedByHost === true || body.managedByHost === true)
+    ) {
+      throw new ChatSecretError(
+        "Host-managed memory API keys are permanently forbidden from persisting to remote CNB repositories.",
+        403,
+        "HOST_KEY_PERSIST_FORBIDDEN",
+      );
+    }
+
     let persistence = { mode: "memory", persisted: false };
     if (persistMode === "independent" || persistMode === "shared") {
       persistence = await persistToCnb({
@@ -2113,8 +2193,26 @@ export function createChatSecretsManager({
     }
 
     memoryOverride = spec.pipelineManaged
-      ? { provider: rawProvider, model, visionModel }
-      : { provider: rawProvider, baseUrl, baseUrlRedacted, model, visionModel, apiKey: storedMemKey, clearApiKey };
+      ? {
+          provider: rawProvider,
+          model,
+          visionModel,
+          managedByHost: nextManagedByHost,
+          boundProvider: rawProvider,
+          boundBaseUrl: normalizeBaseUrlForCompare(baseUrl),
+        }
+      : {
+          provider: rawProvider,
+          baseUrl,
+          baseUrlRedacted,
+          model,
+          visionModel,
+          apiKey: storedMemKey,
+          clearApiKey,
+          managedByHost: nextManagedByHost,
+          boundProvider: rawProvider,
+          boundBaseUrl: nextBaseNorm,
+        };
 
     return {
       ok: true,

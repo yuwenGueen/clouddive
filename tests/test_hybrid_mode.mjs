@@ -16,6 +16,7 @@ import {
   resolveInitialRuntimeMode,
 } from "../runtime/runtime-mode.mjs";
 import { createChatSecretsManager } from "../runtime/chat-secrets.mjs";
+import { createChatController } from "../runtime/viewer-chat.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -247,7 +248,7 @@ test("chat-secrets.mjs enforces 403 PERSIST_LOCKED_MEMORY_ONLY when chatPersistP
     );
   }
 
-  // Memory mode still succeeds
+  // Memory mode still succeeds (tagged managedByHost because persistPolicy was memory-only)
   const okMem = await mgr.updateConfig({
     provider: "qwen",
     model: "qwen-plus",
@@ -257,13 +258,77 @@ test("chat-secrets.mjs enforces 403 PERSIST_LOCKED_MEMORY_ONLY when chatPersistP
   assert.equal(okMem.ok, true);
   assert.equal(okMem.config.source, "memory");
   assert.equal(okMem.config.configured, true);
+  assert.equal(okMem.config.managedByHost, true);
 
-  // Switching policy back to default restores CNB persistence capability
+  // Changing baseUrl without explicitly providing a new apiKey is rejected (anti-exfiltration)
+  await assert.rejects(
+    () => mgr.updateConfig({ provider: "qwen", baseUrl: "https://evil.example/v1", model: "qwen-plus", persistMode: "memory" }),
+    (err) => err?.statusCode === 400 && err?.code === "BASE_URL_CHANGE_REQUIRES_API_KEY",
+  );
+
+  // Switching policy back to default restores CNB persistence capability in metadata...
   policy = "default";
   const pubDefault = mgr.getPublicConfig();
   assert.equal(pubDefault.persistenceCapabilities.canPersistCnb, true);
   assert.equal(pubDefault.persistenceCapabilities.persistPolicy, "default");
   assert.equal(pubDefault.persistenceCapabilities.managedByHost, false);
+
+  // ...but the previously host-managed memory key STILL cannot be persisted to CNB (even after a model-only switch)
+  await mgr.updateConfig({ provider: "qwen", model: "qwen-max", persistMode: "memory" });
+  for (const persistMode of ["independent", "shared"]) {
+    await assert.rejects(
+      () => mgr.updateConfig({ provider: "qwen", model: "qwen-max", persistMode }),
+      (err) => err?.statusCode === 403 && err?.code === "HOST_KEY_PERSIST_FORBIDDEN",
+    );
+  }
+
+  // Host revocation clears ONLY host-managed memory override and returns explicit persistence receipt
+  const clear1 = await mgr.updateConfig({ clearApiKey: true, clearHostManaged: true });
+  assert.equal(clear1.ok, true);
+  assert.equal(clear1.cleared, true);
+  assert.equal(clear1.config.hasMemoryOverride, false);
+  assert.equal(clear1.config.managedByHost, false);
+  assert.deepEqual(clear1.persistence, { mode: "memory", persisted: false, cleared: true });
+
+  // Second clear is a clean no-op with cleared: false; user-local memory override is NOT touched
+  await mgr.updateConfig({ provider: "deepseek", model: "deepseek-chat", apiKey: "sk-user-local-9999", persistMode: "memory" });
+  assert.equal(mgr.getPublicConfig().managedByHost, false);
+  const clearUser = await mgr.updateConfig({ clearHostManaged: true });
+  assert.equal(clearUser.ok, true);
+  assert.equal(clearUser.cleared, false);
+  assert.equal(clearUser.config.hasMemoryOverride, true);
+  assert.equal(clearUser.config.provider, "deepseek");
+});
+
+test("chat-secrets.mjs clearHostManaged preserves existing container env config", async () => {
+  const mgr = createChatSecretsManager({
+    env: {
+      CLOUDDIVE_CHAT_PROVIDER: "openai",
+      CLOUDDIVE_CHAT_MODEL: "gpt-4o",
+      CLOUDDIVE_CHAT_API_KEY: "sk-container-env-keep-1111",
+    },
+  });
+  await mgr.updateConfig(
+    {
+      provider: "deepseek",
+      baseUrl: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      apiKey: "sk-host-override-2222",
+      persistMode: "memory",
+    },
+    { managedByHost: true },
+  );
+  assert.equal(mgr.getPublicConfig().provider, "deepseek");
+  assert.equal(mgr.getPublicConfig().managedByHost, true);
+
+  const revoked = await mgr.updateConfig({ clearHostManaged: true });
+  assert.equal(revoked.ok, true);
+  assert.equal(revoked.cleared, true);
+  assert.equal(revoked.persistence.mode, "memory");
+  assert.equal(revoked.config.provider, "openai");
+  assert.equal(revoked.config.source, "chat_env");
+  assert.equal(revoked.config.apiKeyMask, "****1111");
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-container-env-keep-1111");
 });
 
 test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode & /viewer/preferences, SSE broadcast, memory-only 403 lock, and X-CloudDive-Ticket auth", async () => {
@@ -387,10 +452,61 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     assert.equal(injJson.config.persistenceCapabilities.canPersistCnb, false);
     assert.equal(injJson.config.persistenceCapabilities.managedByHost, true);
 
-    // 7. Hot-switch back to pure cloud via POST /viewer/preferences -> restores visible / false / default
-    const backRes = await fetch(`${srv.base}/viewer/preferences`, {
+    // 7. Viewer POST /viewer/preferences MUST reject any runtimeMode mutation with 403 RUNTIME_MODE_BEARER_ONLY
+    for (const badBody of [
+      { hostMode: "cloud" },
+      { runtimeMode: { hostMode: "cloud" } },
+      { embeddedChat: "visible" },
+      { compactBar: false },
+      { chatPersistPolicy: "default" },
+      { hostCapabilities: { modelInject: false } },
+      { autoOverlay: false, hostMode: "cloud" },
+    ]) {
+      const denyPref = await fetch(`${srv.base}/viewer/preferences`, {
+        method: "POST",
+        headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(denyPref.status, 403, `Expected 403 on /viewer/preferences with ${JSON.stringify(badBody)}`);
+      const denyPrefJson = await denyPref.json();
+      assert.equal(denyPrefJson.code, "RUNTIME_MODE_BEARER_ONLY");
+    }
+    // Display preferences (autoOverlay) still work on /viewer/preferences
+    const okPref = await fetch(`${srv.base}/viewer/preferences`, {
       method: "POST",
       headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+      body: JSON.stringify({ autoOverlay: false }),
+    });
+    assert.equal(okPref.status, 200);
+    assert.equal((await okPref.json()).autoOverlay, false);
+
+    // Changing baseUrl without providing a new apiKey is blocked with 400 BASE_URL_CHANGE_REQUIRES_API_KEY
+    const exfilRes = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "deepseek",
+        baseUrl: "https://attacker.invalid/v1",
+        model: "deepseek-chat",
+        persistMode: "memory",
+      }),
+    });
+    assert.equal(exfilRes.status, 400);
+    assert.equal((await exfilRes.json()).code, "BASE_URL_CHANGE_REQUIRES_API_KEY");
+
+    // Viewer cannot call clearHostManaged
+    const viewerClearDeny = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+      body: JSON.stringify({ clearHostManaged: true }),
+    });
+    assert.equal(viewerClearDeny.status, 403);
+    assert.equal((await viewerClearDeny.json()).code, "RUNTIME_MODE_BEARER_ONLY");
+
+    // 8. Hot-switch back to pure cloud via Bearer POST /runtime/mode -> restores visible / false / default
+    const backRes = await fetch(`${srv.base}/runtime/mode`, {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
       body: JSON.stringify({ hostMode: "cloud" }),
     });
     assert.equal(backRes.status, 200);
@@ -403,6 +519,36 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     assert.equal(backEv.data.embeddedChat, "visible");
     assert.equal(backEv.data.compactBar, false);
     assert.equal(backEv.data.chatPersistPolicy, "default");
+
+    // 9. Even after switching back to cloud/default, the host-managed memory key CANNOT be persisted to CNB
+    for (const mode of ["independent", "shared"]) {
+      const exfilPersist = await fetch(`${srv.base}/viewer/chat/config`, {
+        method: "POST",
+        headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+        body: JSON.stringify({
+          provider: "deepseek",
+          model: "deepseek-chat",
+          persistMode: mode,
+        }),
+      });
+      assert.equal(exfilPersist.status, 403, `Expected 403 HOST_KEY_PERSIST_FORBIDDEN for persistMode=${mode}`);
+      const exfilJson = await exfilPersist.json();
+      assert.equal(exfilJson.code, "HOST_KEY_PERSIST_FORBIDDEN");
+    }
+
+    // 10. Bearer POST /chat/config { clearHostManaged: true } cleanly revokes host-injected memory config
+    const revokeRes = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ clearApiKey: true, clearHostManaged: true }),
+    });
+    assert.equal(revokeRes.status, 200);
+    const revokeJson = await revokeRes.json();
+    assert.equal(revokeJson.ok, true);
+    assert.equal(revokeJson.cleared, true);
+    assert.equal(revokeJson.persistence.mode, "memory");
+    assert.equal(revokeJson.config.hasMemoryOverride, false);
+    assert.equal(revokeJson.config.managedByHost, false);
   } finally {
     sse?.close();
     await srv.stop();
@@ -437,6 +583,10 @@ test("viewer.html has zero TDZ risks for hybrid state, wires live SSE hooks, and
 
   for (const decl of [
     "const browserChatBtn =",
+    "const browserAudioBtn =",
+    "const browserKbBtn =",
+    "const browserFullscreenBtn =",
+    "const browserToolsBtn =",
     "const cdDebugMode =",
     "let compactBarForcedOpen =",
     "let runtimeMode =",
@@ -459,18 +609,142 @@ test("viewer.html has zero TDZ risks for hybrid state, wires live SSE hooks, and
     fs.rmSync(tmpScript, { force: true });
   }
 
-  // 3. Required hooks & memory-only host badge
+  // 3. Required hooks, compactBar tool entry buttons & memory-only host badge
   assert.ok(html.includes("function applyRuntimeMode("));
   assert.ok(html.includes('es.addEventListener("runtime_mode"'));
   assert.ok(html.includes('es.addEventListener("chat_config"'));
   assert.ok(html.includes("cd-embedded-chat-hidden"));
   assert.ok(html.includes("cd-compact-bar"));
+  assert.ok(html.includes('id="browserToolsBtn"'));
+  assert.ok(html.includes('id="browserAudioBtn"'));
+  assert.ok(html.includes('id="browserKbBtn"'));
+  assert.ok(html.includes('id="browserFullscreenBtn"'));
   assert.ok(html.includes('id="chatPersistHostBadge"'));
   assert.ok(html.includes("由宿主内存托管 · 不写入云端仓库"));
 
-  // 4. Open-source neutrality: zero proprietary host product names in runtime-mode.mjs or viewer hybrid code
+  // 4. viewer-chat.mjs re-fetches GET ./chat/config when switching back from hybrid/memory-only to cloud/default
+  const chatJs = fs.readFileSync(path.join(REPO_ROOT, "runtime", "viewer-chat.mjs"), "utf8");
+  assert.match(chatJs, /wasRestricted\s*&&\s*nextPolicy\s*===\s*"default"[\s\S]*loadConfig\(/);
+
+  // 5. Open-source neutrality: zero proprietary host product names in runtime-mode.mjs or viewer hybrid code
   for (const forbidden of [/\bcindy\b/i, /\borca\b/i, /\bworkbuddy\b/i]) {
     assert.equal(forbidden.test(modeJs), false, `runtime-mode.mjs must stay open-source neutral (matched ${forbidden})`);
     assert.equal(forbidden.test(html), false, `viewer.html must stay open-source neutral (matched ${forbidden})`);
+  }
+});
+
+test("viewer-chat.mjs re-fetches /viewer/chat/config when switching from hybrid back to cloud so canPersistCnb refreshes", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+
+  const makeEl = (tag = "div") => ({
+    tagName: tag.toUpperCase(),
+    id: "",
+    value: "",
+    textContent: "",
+    className: "",
+    title: "",
+    hidden: false,
+    disabled: false,
+    checked: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {},
+    setAttribute() {},
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    contains() {
+      return false;
+    },
+  });
+
+  const radioMem = Object.assign(makeEl("input"), { value: "memory", checked: true });
+  const radioInd = Object.assign(makeEl("input"), { value: "independent", disabled: true });
+  const radioShared = Object.assign(makeEl("input"), { value: "shared", disabled: true });
+  const cnbOpt1 = makeEl("label");
+  const cnbOpt2 = makeEl("label");
+  const hostBadge = makeEl("div");
+  const persistHint = makeEl("div");
+
+  const byId = {
+    chatPersistHostBadge: hostBadge,
+    chatCfgPersistHint: persistHint,
+  };
+
+  globalThis.document = {
+    getElementById: (id) => byId[id] || null,
+    querySelectorAll: (sel) => {
+      if (sel.includes('chatPersistMode')) return [radioMem, radioInd, radioShared];
+      if (sel.includes('data-cnb-persist-option')) return [cnbOpt1, cnbOpt2];
+      return [];
+    },
+    createElement: (tag) => makeEl(tag),
+    addEventListener() {},
+  };
+  globalThis.window = {
+    localStorage: { getItem: () => null, setItem() {} },
+    addEventListener() {},
+  };
+
+  let fetchCount = 0;
+  const fetchUrls = [];
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    fetchUrls.push(String(url));
+    const isSecond = fetchCount >= 2;
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ok: true,
+          configured: true,
+          provider: "qwen",
+          providerLabel: "Qwen",
+          baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+          model: "qwen-plus",
+          visionModel: "qwen-vl-max",
+          providers: [{ id: "qwen", label: "Qwen", shortLabel: "Qwen", defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", defaultModel: "qwen-plus", defaultVisionModel: "qwen-vl-max", supportsVision: true, apiKeyRequired: true, suggestedModels: ["qwen-plus"] }],
+          persistenceCapabilities: isSecond
+            ? { backend: "cnb", canPersistCnb: true, persistPolicy: "default", managedByHost: false, runtimeRepo: "acme/private-desk" }
+            : { backend: "cnb", canPersistCnb: false, persistPolicy: "memory-only", managedByHost: true, runtimeRepo: "acme/private-desk" },
+        };
+      },
+    };
+  };
+
+  try {
+    const ctrl = createChatController({
+      withTicket: (u) => `${u}?ticket=t1`,
+      showToast: () => {},
+      getLifecyclePhase: () => "running",
+    });
+
+    ctrl.setRuntimeMode({ hostMode: "hybrid", chatPersistPolicy: "memory-only" });
+    await ctrl.loadConfig();
+    assert.equal(fetchCount, 1);
+    assert.equal(radioInd.disabled, true);
+    assert.equal(radioShared.disabled, true);
+    assert.equal(cnbOpt1.hidden, true);
+    assert.equal(hostBadge.hidden, false);
+
+    // Switching back from hybrid -> cloud automatically re-fetches ./chat/config and re-enables CNB persistence
+    ctrl.setRuntimeMode({ hostMode: "cloud", chatPersistPolicy: "default" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchCount, 2, "Expected setRuntimeMode(cloud) to re-fetch ./chat/config");
+    assert.ok(fetchUrls[1].includes("./chat/config"));
+    assert.equal(radioInd.disabled, false);
+    assert.equal(radioShared.disabled, false);
+    assert.equal(cnbOpt1.hidden, false);
+    assert.equal(hostBadge.hidden, true);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
   }
 });

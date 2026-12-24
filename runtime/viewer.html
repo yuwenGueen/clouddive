@@ -90,6 +90,11 @@
     background: rgba(255, 255, 255, 0.11);
     color: #f8fafc;
   }
+  .bb-btn.active {
+    background: rgba(56, 189, 248, 0.24);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
   .bb-btn:disabled { opacity: 0.42; cursor: not-allowed; }
   .bb-btn.bb-control {
     background: rgba(37, 99, 235, 0.26);
@@ -176,7 +181,7 @@
     #browserTabSelect { max-width: 104px; }
   }
   @media (max-width: 460px) {
-    #browserNewTabBtn, #browserTabSelect { display: none; }
+    #browserNewTabBtn, #browserTabSelect, #browserAudioBtn, #browserKbBtn, #browserFullscreenBtn { display: none; }
     #browserBar { gap: 3px; padding: 4px 5px; }
   }
   #dockResizer {
@@ -1680,6 +1685,10 @@
     <option value="2560x1440">2560×1440</option>
   </select>
   <button id="browserChatBtn" type="button" class="bb-btn" title="打开/收起云端内置 AI 对话" aria-label="AI 对话" hidden>对话</button>
+  <button id="browserAudioBtn" type="button" class="bb-btn" title="开启或静音云桌面声音回传（默认静音，按需采集）" aria-label="桌面音频" hidden>🔇</button>
+  <button id="browserKbBtn" type="button" class="bb-btn" title="快捷键面板：发送远程组合键而不误关本机标签页" aria-label="快捷键面板" hidden>⌨</button>
+  <button id="browserFullscreenBtn" type="button" class="bb-btn" title="切换全屏显示" aria-label="全屏" hidden>⛶</button>
+  <button id="browserToolsBtn" type="button" class="bb-btn" title="打开/收起工具抽屉（文件管理 / 剪贴板 / 终端 / 设置）" aria-label="工具抽屉" hidden>工具</button>
   <button id="browserControlBtn" type="button" class="bb-btn bb-control" title="接管或交还云桌面控制权">接管</button>
   <button id="browserBarCloseBtn" type="button" class="bb-btn" title="收起远程浏览器地址栏" aria-label="收起地址栏">▴</button>
 </div>
@@ -2667,6 +2676,10 @@ const browserTabSelect = document.getElementById("browserTabSelect");
 const browserBackendBadge = document.getElementById("browserBackendBadge");
 const browserResSelect = document.getElementById("browserResSelect");
 const browserChatBtn = document.getElementById("browserChatBtn");
+const browserAudioBtn = document.getElementById("browserAudioBtn");
+const browserKbBtn = document.getElementById("browserKbBtn");
+const browserFullscreenBtn = document.getElementById("browserFullscreenBtn");
+const browserToolsBtn = document.getElementById("browserToolsBtn");
 const browserControlBtn = document.getElementById("browserControlBtn");
 const desktopBox = document.getElementById("desktopBox");
 const videoCanvas = document.getElementById("videoCanvas");
@@ -3558,6 +3571,38 @@ function updateHud() {
     browserChatBtn.disabled = controlsDisabled;
     const chatOpen = Boolean(toolDrawerOpen && toolDrawerCtrl?.getActiveTab?.() === "chat");
     browserChatBtn.classList.toggle("active", chatOpen);
+  }
+  if (browserAudioBtn) {
+    const audioOn = desktopAudio.isEnabled();
+    const audioAvail = desktopAudio.isAvailable();
+    const audioConn = desktopAudio.isConnected();
+    const voiceMute = desktopAudio.isMutedByVoice();
+    browserAudioBtn.hidden = !(runtimeMode.compactBar && audioAvail);
+    browserAudioBtn.disabled = controlsDisabled || !audioAvail;
+    browserAudioBtn.textContent = audioOn ? "🔊" : "🔇";
+    browserAudioBtn.classList.toggle("active", audioOn);
+    browserAudioBtn.title = voiceMute
+      ? "实时语音副驾运行中：为防回声啸叫已自动静音桌面音频"
+      : audioOn
+        ? (audioConn ? "点击静音云桌面音频回传" : "云桌面音频连接中…")
+        : "点击开启云桌面音频回传（默认静音，按需采集）";
+  }
+  if (browserKbBtn) {
+    browserKbBtn.hidden = !runtimeMode.compactBar;
+    browserKbBtn.disabled = controlsDisabled;
+    browserKbBtn.classList.toggle("active", Boolean(mobileBarOpen));
+  }
+  if (browserFullscreenBtn) {
+    const fsOn = nativeFs ? isFullscreenActive() : false;
+    browserFullscreenBtn.hidden = !(runtimeMode.compactBar && nativeFs);
+    browserFullscreenBtn.disabled = controlsDisabled;
+    browserFullscreenBtn.classList.toggle("active", fsOn);
+    browserFullscreenBtn.title = fsOn ? "退出全屏" : "进入全屏显示";
+  }
+  if (browserToolsBtn) {
+    browserToolsBtn.hidden = !runtimeMode.compactBar;
+    browserToolsBtn.disabled = controlsDisabled;
+    browserToolsBtn.classList.toggle("active", Boolean(toolDrawerOpen));
   }
   toolsBtn.className = toolDrawerOpen ? "feature-on" : "secondary";
   if (resBadgeEl) {
@@ -6208,6 +6253,25 @@ browserChatBtn?.addEventListener("click", () => {
   } else {
     toolDrawerCtrl.setOpen(true, { tab: "chat" });
   }
+});
+
+browserAudioBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  desktopAudio.toggle();
+});
+
+browserKbBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  setMobileBarOpen(!mobileBarOpen);
+  if (mobileBarOpen && (control || directTakeover)) focusDesktopInput();
+  else releaseDesktopInput();
+});
+
+browserFullscreenBtn?.addEventListener("click", () => void toggleFullscreen());
+
+browserToolsBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  toolDrawerCtrl.setOpen(!toolDrawerCtrl.isOpen());
 });
 
 toolsBtn.addEventListener("click", () => {

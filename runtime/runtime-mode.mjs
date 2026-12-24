@@ -74,7 +74,7 @@ export function resolveInitialRuntimeMode(env = process.env) {
 
 export function hasRuntimeModeFields(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  if (body.runtimeMode && typeof body.runtimeMode === "object" && !Array.isArray(body.runtimeMode)) {
+  if (Object.prototype.hasOwnProperty.call(body, "runtimeMode")) {
     return true;
   }
   return RUNTIME_MODE_KEYS.some((k) => Object.prototype.hasOwnProperty.call(body, k));

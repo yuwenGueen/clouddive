@@ -3084,7 +3084,7 @@ function proxyHeaders(req) {
   return headers;
 }
 
-async function handleChatConfigRequest(req, res) {
+async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {}) {
   if (req.method === "GET") {
     return json(res, 200, { ok: true, ...chatSecrets.getPublicConfig() });
   }
@@ -3095,11 +3095,18 @@ async function handleChatConfigRequest(req, res) {
     } catch (err) {
       return json(res, 400, { ok: false, error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()) });
     }
+    if (!isBearerRoute && body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "clearHostManaged")) {
+      return json(res, 403, {
+        ok: false,
+        code: "RUNTIME_MODE_BEARER_ONLY",
+        error: "clearHostManaged requires Bearer management authentication on POST /chat/config.",
+      });
+    }
     try {
       const prev = chatSecrets.getResolvedConfig();
-      const out = await chatSecrets.updateConfig(body);
+      const out = await chatSecrets.updateConfig(body, { managedByHost: isBearerRoute });
       const next = chatSecrets.getResolvedConfig();
-      if (prev.provider !== next.provider || prev.baseUrl !== next.baseUrl || prev.apiKey !== next.apiKey) {
+      if (out?.cleared || prev.provider !== next.provider || prev.baseUrl !== next.baseUrl || prev.apiKey !== next.apiKey) {
         chatModelsCache.clear();
       }
       controlHub.touchActivity();
@@ -3716,7 +3723,7 @@ async function handle(req, res) {
   // Built-in AI Chat Drawer routes (protected by viewerAuthorized; never returns plaintext keys)
   if (url.pathname === "/viewer/chat/config") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
-    return handleChatConfigRequest(req, res);
+    return handleChatConfigRequest(req, res, { isBearerRoute: false });
   }
 
   if (req.method === "POST" && url.pathname === "/viewer/chat/probe") {
@@ -4158,7 +4165,7 @@ async function handle(req, res) {
     }
   }
 
-  // Viewer preferences (read/toggle server-side autoOverlay, idle autoReturnMs, and runtimeMode under viewerAuthorized)
+  // Viewer preferences (read/toggle server-side display preferences only; runtimeMode mutations are Bearer-only on POST /runtime/mode)
   if (url.pathname === "/viewer/preferences") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     if (req.method === "GET") {
@@ -4178,14 +4185,20 @@ async function handle(req, res) {
       } catch (err) {
         return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
+      if (hasRuntimeModeFields(body)) {
+        return json(res, 403, {
+          ok: false,
+          code: "RUNTIME_MODE_BEARER_ONLY",
+          error: "Modifying runtimeMode requires Bearer management authentication on POST /runtime/mode.",
+        });
+      }
       const hasAutoOverlay = body && Object.prototype.hasOwnProperty.call(body, "autoOverlay");
       const hasAutoReturnMs = body && Object.prototype.hasOwnProperty.call(body, "autoReturnMs");
       const hasAutoReturnEnabled = body && Object.prototype.hasOwnProperty.call(body, "autoReturnEnabled");
-      const hasModeFields = hasRuntimeModeFields(body);
-      if (!hasAutoOverlay && !hasAutoReturnMs && !hasAutoReturnEnabled && !hasModeFields) {
+      if (!hasAutoOverlay && !hasAutoReturnMs && !hasAutoReturnEnabled) {
         return json(res, 400, {
           ok: false,
-          error: "Pass autoOverlay, autoReturnEnabled, autoReturnMs, or runtimeMode fields.",
+          error: "Pass autoOverlay, autoReturnEnabled, or autoReturnMs.",
         });
       }
 
@@ -4224,15 +4237,6 @@ async function handle(req, res) {
         }
       }
 
-      let nextRuntimeMode = null;
-      if (hasModeFields) {
-        const modeRes = applyRuntimeModePatch(runtimeMode, body);
-        if (!modeRes.ok) {
-          return json(res, 400, { ok: false, error: modeRes.error });
-        }
-        nextRuntimeMode = modeRes.runtimeMode;
-      }
-
       let clearedAutoOverlays = 0;
       if (hasAutoOverlay) {
         autoOverlayEnabled = nextAutoOverlay;
@@ -4247,9 +4251,6 @@ async function handle(req, res) {
           return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
         }
       }
-      if (nextRuntimeMode) {
-        runtimeMode = nextRuntimeMode;
-      }
 
       const autoReturnMs = controlHub.getAutoReturnMs();
       const autoReturnEnabled = autoReturnMs > 0;
@@ -4260,9 +4261,6 @@ async function handle(req, res) {
         autoReturnEnabled,
         runtimeMode: modeSnapshot,
       });
-      if (nextRuntimeMode) {
-        broadcastViewerEvent("runtime_mode", modeSnapshot);
-      }
       return json(res, 200, {
         ok: true,
         autoOverlay: autoOverlayEnabled,
@@ -4377,7 +4375,7 @@ async function handle(req, res) {
   }
 
   if (url.pathname === "/chat/config") {
-    return handleChatConfigRequest(req, res);
+    return handleChatConfigRequest(req, res, { isBearerRoute: true });
   }
 
   if (req.method === "GET" && url.pathname === "/chat/history") {
