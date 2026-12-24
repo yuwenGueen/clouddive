@@ -302,6 +302,7 @@ try {
     "shell-runner.mjs",
     "env-policy.mjs",
     "desktop-env.mjs",
+    "runtime-mode.mjs",
     "viewer-tools.mjs",
     "viewer-browser.mjs",
     "resolution.mjs",

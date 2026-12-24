@@ -60,6 +60,12 @@ import {
   isValidResolution,
   parseResolutionSpec,
 } from "./resolution.mjs";
+import {
+  applyRuntimeModePatch,
+  cloneRuntimeMode,
+  hasRuntimeModeFields,
+  resolveInitialRuntimeMode,
+} from "./runtime-mode.mjs";
 import { executeShellCommand } from "./shell-runner.mjs";
 import { createStreamHub } from "./stream.mjs";
 import {
@@ -343,6 +349,16 @@ const AUDIO_ENABLED = desktopEnv.audioEnabled;
 const PULSE_SOCK_PATH = join(RUN_DIR, "pulse", "native");
 const PULSE_SERVER_ADDR = (process.env.PULSE_SERVER || "").trim() || `unix:${PULSE_SOCK_PATH}`;
 const PULSE_SINK_NAME = (process.env.PULSE_SINK || "").trim() || DEFAULT_PULSE_SINK;
+const initialRuntimeMode = resolveInitialRuntimeMode(process.env);
+if (initialRuntimeMode.warning) {
+  console.warn(`[clouddive] warning: ${initialRuntimeMode.warning}`);
+}
+let runtimeMode = initialRuntimeMode.runtimeMode;
+
+function getRuntimeModeSnapshot() {
+  return cloneRuntimeMode(runtimeMode);
+}
+
 let autoOverlayEnabled = desktopEnv.autoOverlay;
 
 function desktopEnvPublicMeta() {
@@ -468,8 +484,16 @@ function parseCookies(req) {
   return map;
 }
 
+function readHeaderTicket(req) {
+  const raw = req.headers?.["x-clouddive-ticket"];
+  if (Array.isArray(raw)) return String(raw[0] || "").trim();
+  return String(raw || "").trim();
+}
+
 function viewerAuthorized(req) {
   if (bearerAuthorized(req)) return true;
+  const headerTicket = readHeaderTicket(req);
+  if (headerTicket && verifyTicket(headerTicket)) return true;
   const cookies = parseCookies(req);
   if (verifyTicket(cookies.clouddive_viewer)) return true;
   try {
@@ -1478,6 +1502,7 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/state" ||
     pathname === "/viewer/events" ||
     pathname === "/viewer/preferences" ||
+    pathname === "/runtime/mode" ||
     pathname === "/viewer/browser/state" ||
     pathname === "/viewer/live/providers" ||
     pathname === "/viewer/chat/config" ||
@@ -2977,6 +3002,7 @@ async function executeLiveTool(name, rawArgs, { signal = null, onProgress = null
 const chatSecrets = createChatSecretsManager({
   env: process.env,
   runDir: RUN_DIR,
+  getChatPersistPolicy: () => runtimeMode.chatPersistPolicy,
 });
 
 const feedbackCtrl = createFeedbackController({
@@ -3054,6 +3080,7 @@ function proxyHeaders(req) {
   delete headers.host;
   delete headers.authorization;
   delete headers.cookie;
+  delete headers["x-clouddive-ticket"];
   return headers;
 }
 
@@ -3076,6 +3103,9 @@ async function handleChatConfigRequest(req, res) {
         chatModelsCache.clear();
       }
       controlHub.touchActivity();
+      if (out?.config) {
+        broadcastViewerEvent("chat_config", out.config);
+      }
       return json(res, 200, out);
     } catch (err) {
       const status = err instanceof ChatSecretError ? err.statusCode : 400;
@@ -3091,6 +3121,9 @@ async function handleChatConfigRequest(req, res) {
     const out = chatSecrets.clearMemoryOverride();
     chatModelsCache.clear();
     controlHub.touchActivity();
+    if (out?.config) {
+      broadcastViewerEvent("chat_config", out.config);
+    }
     return json(res, 200, out);
   }
   return json(res, 405, { ok: false, error: "Method not allowed" });
@@ -3962,6 +3995,7 @@ async function handle(req, res) {
         const c = chatSecrets.getPublicConfig();
         return { configured: c.configured, provider: c.provider, model: c.model, source: c.source };
       })(),
+      runtimeMode: getRuntimeModeSnapshot(),
       lifecycle: lc.phase,
       lifecycleDetail: lc,
       demoClaimArmed,
@@ -4124,7 +4158,7 @@ async function handle(req, res) {
     }
   }
 
-  // Viewer preferences (read/toggle server-side autoOverlay and idle autoReturnMs safely under viewerAuthorized)
+  // Viewer preferences (read/toggle server-side autoOverlay, idle autoReturnMs, and runtimeMode under viewerAuthorized)
   if (url.pathname === "/viewer/preferences") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     if (req.method === "GET") {
@@ -4134,6 +4168,7 @@ async function handle(req, res) {
         autoOverlay: autoOverlayEnabled,
         autoReturnMs,
         autoReturnEnabled: autoReturnMs > 0,
+        runtimeMode: getRuntimeModeSnapshot(),
       });
     }
     if (req.method === "POST") {
@@ -4146,8 +4181,12 @@ async function handle(req, res) {
       const hasAutoOverlay = body && Object.prototype.hasOwnProperty.call(body, "autoOverlay");
       const hasAutoReturnMs = body && Object.prototype.hasOwnProperty.call(body, "autoReturnMs");
       const hasAutoReturnEnabled = body && Object.prototype.hasOwnProperty.call(body, "autoReturnEnabled");
-      if (!hasAutoOverlay && !hasAutoReturnMs && !hasAutoReturnEnabled) {
-        return json(res, 400, { ok: false, error: "Pass autoOverlay, autoReturnEnabled, or autoReturnMs." });
+      const hasModeFields = hasRuntimeModeFields(body);
+      if (!hasAutoOverlay && !hasAutoReturnMs && !hasAutoReturnEnabled && !hasModeFields) {
+        return json(res, 400, {
+          ok: false,
+          error: "Pass autoOverlay, autoReturnEnabled, autoReturnMs, or runtimeMode fields.",
+        });
       }
 
       let nextAutoOverlay = autoOverlayEnabled;
@@ -4185,6 +4224,15 @@ async function handle(req, res) {
         }
       }
 
+      let nextRuntimeMode = null;
+      if (hasModeFields) {
+        const modeRes = applyRuntimeModePatch(runtimeMode, body);
+        if (!modeRes.ok) {
+          return json(res, 400, { ok: false, error: modeRes.error });
+        }
+        nextRuntimeMode = modeRes.runtimeMode;
+      }
+
       let clearedAutoOverlays = 0;
       if (hasAutoOverlay) {
         autoOverlayEnabled = nextAutoOverlay;
@@ -4199,20 +4247,29 @@ async function handle(req, res) {
           return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
         }
       }
+      if (nextRuntimeMode) {
+        runtimeMode = nextRuntimeMode;
+      }
 
       const autoReturnMs = controlHub.getAutoReturnMs();
       const autoReturnEnabled = autoReturnMs > 0;
+      const modeSnapshot = getRuntimeModeSnapshot();
       broadcastViewerEvent("preferences", {
         autoOverlay: autoOverlayEnabled,
         autoReturnMs,
         autoReturnEnabled,
+        runtimeMode: modeSnapshot,
       });
+      if (nextRuntimeMode) {
+        broadcastViewerEvent("runtime_mode", modeSnapshot);
+      }
       return json(res, 200, {
         ok: true,
         autoOverlay: autoOverlayEnabled,
         autoReturnMs,
         autoReturnEnabled,
         clearedAutoOverlays,
+        runtimeMode: modeSnapshot,
       });
     }
     return json(res, 405, { error: "Method not allowed" });
@@ -4233,6 +4290,7 @@ async function handle(req, res) {
     viewerEventClients.add(res);
     clipboardWatcher.setActive(true);
     const curAutoReturnMs = controlHub.getAutoReturnMs();
+    const curModeSnapshot = getRuntimeModeSnapshot();
     res.write(`event: control\ndata: ${JSON.stringify(controlHub.getFullSnapshot())}\n\n`);
     res.write(`event: overlay_sync\ndata: ${JSON.stringify({ items: currentOverlays() })}\n\n`);
     res.write(`event: lifecycle\ndata: ${JSON.stringify(controlHub.getLifecycle())}\n\n`);
@@ -4241,8 +4299,10 @@ async function handle(req, res) {
         autoOverlay: autoOverlayEnabled,
         autoReturnMs: curAutoReturnMs,
         autoReturnEnabled: curAutoReturnMs > 0,
+        runtimeMode: curModeSnapshot,
       })}\n\n`,
     );
+    res.write(`event: runtime_mode\ndata: ${JSON.stringify(curModeSnapshot)}\n\n`);
     res.on("close", () => {
       viewerEventClients.delete(res);
       if (viewerEventClients.size === 0) {
@@ -4285,6 +4345,36 @@ async function handle(req, res) {
 
   // All remaining API routes require Bearer token.
   if (!bearerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+
+  if (url.pathname === "/runtime/mode") {
+    if (req.method === "GET") {
+      return json(res, 200, { ok: true, runtimeMode: getRuntimeModeSnapshot() });
+    }
+    if (req.method === "POST") {
+      let body;
+      try {
+        body = await readJson(req, 16 * 1024);
+      } catch (err) {
+        return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      const modeRes = applyRuntimeModePatch(runtimeMode, body);
+      if (!modeRes.ok) {
+        return json(res, 400, { ok: false, error: modeRes.error });
+      }
+      runtimeMode = modeRes.runtimeMode;
+      const modeSnapshot = getRuntimeModeSnapshot();
+      const curAutoReturnMs = controlHub.getAutoReturnMs();
+      broadcastViewerEvent("runtime_mode", modeSnapshot);
+      broadcastViewerEvent("preferences", {
+        autoOverlay: autoOverlayEnabled,
+        autoReturnMs: curAutoReturnMs,
+        autoReturnEnabled: curAutoReturnMs > 0,
+        runtimeMode: modeSnapshot,
+      });
+      return json(res, 200, { ok: true, runtimeMode: modeSnapshot });
+    }
+    return json(res, 405, { ok: false, error: "Method not allowed" });
+  }
 
   if (url.pathname === "/chat/config") {
     return handleChatConfigRequest(req, res);
@@ -4371,6 +4461,7 @@ async function handle(req, res) {
         const c = chatSecrets.getPublicConfig();
         return { configured: c.configured, provider: c.provider, model: c.model, source: c.source };
       })(),
+      runtimeMode: getRuntimeModeSnapshot(),
       lifecycle: lc.phase,
       lifecycleDetail: lc,
       demoClaimArmed,

@@ -1349,10 +1349,19 @@ export function createChatSecretsManager({
   runDir = undefined,
   fetchImpl = globalThis.fetch,
   cnbGitBaseUrl = "",
+  getChatPersistPolicy = () => "default",
 } = {}) {
   let memoryOverride = null;
 
   const getEnv = (key) => String(env?.[key] ?? "").trim();
+  const resolvePersistPolicy = () => {
+    try {
+      const raw = String(getChatPersistPolicy?.() ?? "default").trim().toLowerCase();
+      return raw === "memory-only" ? "memory-only" : "default";
+    } catch {
+      return "default";
+    }
+  };
 
   function containsPipelineToken(value) {
     const token = getEnv("CNB_TOKEN");
@@ -1620,6 +1629,7 @@ export function createChatSecretsManager({
   function getPersistenceCapabilities() {
     const backend = detectRuntimeBackend(env);
     const ephemeral = parseEphemeralFlag(env?.CLOUDDIVE_EPHEMERAL);
+    const persistPolicy = resolvePersistPolicy();
     const cnbToken = getEnv("CLOUDDIVE_CNB_TOKEN") || getEnv("CNB_TOKEN");
     const runtimeRepo = (getEnv("CLOUDDIVE_REPO") || getEnv("CNB_REPO_SLUG") || getEnv("GITHUB_REPOSITORY")).replace(
       /^\/+|\/+$/g,
@@ -1645,11 +1655,31 @@ export function createChatSecretsManager({
     const defaultSharedFile =
       parsedSharedBlob?.file || (rawSharedSecretsFile && !rawSharedSecretsFile.includes("://") ? rawSharedSecretsFile.replace(/^\/+/, "") : "clouddive.yml");
 
+    if (persistPolicy === "memory-only") {
+      return {
+        backend,
+        ephemeral,
+        canPersistCnb: false,
+        persistPolicy: "memory-only",
+        managedByHost: true,
+        reason: "由宿主内存托管 · 不写入云端仓库（memory-only 策略已禁止向远端写模型密钥）。",
+        hint: "由宿主内存托管 · 不写入云端仓库",
+        runtimeRepo,
+        runtimeBranch,
+        defaultIndependentRepo: "",
+        defaultIndependentFile: "",
+        defaultSharedRepo: "",
+        defaultSharedFile: "",
+      };
+    }
+
     if (backend === "github") {
       return {
         backend: "github",
         ephemeral,
         canPersistCnb: false,
+        persistPolicy: "default",
+        managedByHost: false,
         reason:
           "GitHub Codespaces 不支持在容器内直写远端 Secret 仓；可先选「仅本次内存生效」，并在本机运行 `clouddive chat setup` 写入 Codespaces Secrets。",
         hint: "clouddive chat setup",
@@ -1667,6 +1697,8 @@ export function createChatSecretsManager({
         backend,
         ephemeral: true,
         canPersistCnb: false,
+        persistPolicy: "default",
+        managedByHost: false,
         reason:
           "当前为临时模式 (CLOUDDIVE_EPHEMERAL=1)，已禁用远端 Secret 仓写入；仅支持本次内存生效，本地 Docker 请写入 .env 文件。",
         hint: ".env",
@@ -1684,6 +1716,8 @@ export function createChatSecretsManager({
         backend,
         ephemeral: false,
         canPersistCnb: false,
+        persistPolicy: "default",
+        managedByHost: false,
         reason:
           "当前环境缺少可写的 CNB Secret 仓凭据（CNB_TOKEN / CNB_REPO_SLUG）；仅支持本次内存生效，本地 Docker 请写入 .env 文件。",
         hint: ".env",
@@ -1700,6 +1734,8 @@ export function createChatSecretsManager({
       backend: "cnb",
       ephemeral: false,
       canPersistCnb: true,
+      persistPolicy: "default",
+      managedByHost: false,
       reason: "",
       hint: "",
       runtimeRepo,
@@ -2051,6 +2087,13 @@ export function createChatSecretsManager({
     const persistMode = String(body.persistMode || "memory").trim().toLowerCase();
     if (!["memory", "independent", "shared"].includes(persistMode)) {
       throw new ChatSecretError("persistMode must be one of: memory, independent, shared.", 400, "INVALID_PERSIST_MODE");
+    }
+    if (resolvePersistPolicy() === "memory-only" && (persistMode === "independent" || persistMode === "shared")) {
+      throw new ChatSecretError(
+        "Remote secret persistence is locked by host memory-only policy; only persistMode 'memory' is allowed.",
+        403,
+        "PERSIST_LOCKED_MEMORY_ONLY",
+      );
     }
 
     let persistence = { mode: "memory", persisted: false };

@@ -883,6 +883,8 @@ export function createChatController({
   const cfgApiKeyEl = document.getElementById("chatCfgApiKey");
   const cfgKeyStatusEl = document.getElementById("chatCfgKeyStatus");
   const cfgPersistRadios = Array.from(document.querySelectorAll('input[name="chatPersistMode"]'));
+  const cfgCnbPersistOptions = Array.from(document.querySelectorAll('[data-cnb-persist-option="1"]'));
+  const cfgPersistHostBadge = document.getElementById("chatPersistHostBadge");
   const cfgSecretTargets = document.getElementById("chatCfgSecretTargets");
   const cfgSecretsRepoEl = document.getElementById("chatCfgSecretsRepo");
   const cfgSecretsFileEl = document.getElementById("chatCfgSecretsFile");
@@ -914,6 +916,7 @@ export function createChatController({
   const stopBtn = document.getElementById("chatStopBtn");
 
   let configState = null;
+  let hostPersistPolicy = "default";
   let configOpen = false;
   let modelPickerOpen = false;
   let modelsLoading = false;
@@ -1011,8 +1014,9 @@ export function createChatController({
   function syncSecretTargetInputs() {
     const mode = getSelectedPersistMode();
     const caps = configState?.persistenceCapabilities || {};
+    const memoryOnly = Boolean(caps.persistPolicy === "memory-only" || caps.managedByHost || hostPersistPolicy === "memory-only");
     if (cfgSecretTargets) {
-      cfgSecretTargets.hidden = mode === "memory" || !caps.canPersistCnb;
+      cfgSecretTargets.hidden = mode === "memory" || !caps.canPersistCnb || memoryOnly;
     }
     if (mode === "independent" && caps.canPersistCnb) {
       if (cfgSecretsRepoEl && !cfgSecretsRepoEl.dataset.userEdited) {
@@ -1349,7 +1353,14 @@ export function createChatController({
     }
 
     const caps = configState.persistenceCapabilities || {};
-    const canCnb = Boolean(caps.canPersistCnb);
+    const memoryOnly = Boolean(caps.persistPolicy === "memory-only" || caps.managedByHost || hostPersistPolicy === "memory-only");
+    const canCnb = Boolean(caps.canPersistCnb) && !memoryOnly;
+    for (const optEl of cfgCnbPersistOptions) {
+      optEl.hidden = memoryOnly;
+    }
+    if (cfgPersistHostBadge) {
+      cfgPersistHostBadge.hidden = !memoryOnly;
+    }
     for (const r of cfgPersistRadios) {
       if (r.value === "independent" || r.value === "shared") {
         r.disabled = !canCnb;
@@ -1363,7 +1374,10 @@ export function createChatController({
     syncSecretTargetInputs();
 
     if (cfgPersistHintEl) {
-      if (canCnb) {
+      if (memoryOnly) {
+        cfgPersistHintEl.textContent = "由宿主内存托管 · 当前模型配置仅在运行内存中生效，不会写入任何云端仓库。";
+        cfgPersistHintEl.className = "drawer-hint";
+      } else if (canCnb) {
         cfgPersistHintEl.textContent =
           `CNB 持久化就绪（运行仓 ${caps.runtimeRepo}）：写入前强制校验目标仓为 private，绝不写入公开仓或 Release。`;
         cfgPersistHintEl.className = "drawer-hint";
@@ -2932,9 +2946,38 @@ export function createChatController({
   syncChatComposerLayout();
   syncBusyUi();
 
+  function setRuntimeMode(nextMode) {
+    if (!nextMode || typeof nextMode !== "object") return;
+    const nextPolicy = nextMode.chatPersistPolicy === "memory-only" ? "memory-only" : "default";
+    if (nextPolicy === hostPersistPolicy && !configState) return;
+    hostPersistPolicy = nextPolicy;
+    if (configState) {
+      const prevCaps = configState.persistenceCapabilities || {};
+      configState = {
+        ...configState,
+        persistenceCapabilities: {
+          ...prevCaps,
+          persistPolicy: nextPolicy,
+          managedByHost: nextPolicy === "memory-only",
+          canPersistCnb: nextPolicy === "memory-only" ? false : prevCaps.canPersistCnb,
+        },
+      };
+      syncConfigUi({ saved: false });
+    }
+  }
+
+  function applyPublicConfig(nextConfig) {
+    if (!nextConfig || typeof nextConfig !== "object") return;
+    configState = nextConfig;
+    modelsState.loaded = false;
+    syncConfigUi({ saved: false });
+  }
+
   return {
     refresh,
     loadConfig,
+    setRuntimeMode,
+    applyPublicConfig,
     handleControlEvent,
     addPendingFiles,
     getPendingAttachments: () => pendingAttachments.map(({ id, name, size, mime, kind }) => ({ id, name, size, mime, kind })),

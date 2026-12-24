@@ -1555,6 +1555,25 @@
     display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: #cbd5e1; cursor: pointer;
   }
   .chat-attach-label input { accent-color: #38bdf8; cursor: pointer; }
+  .chat-host-persist-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 9px; border-radius: 8px; font-size: 11px; font-weight: 550;
+    color: #7dd3fc; background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.36); margin-bottom: 4px;
+  }
+  .chat-host-persist-badge[hidden] { display: none; }
+  .chat-radio-item[hidden] { display: none !important; }
+  body.cd-embedded-chat-hidden #chatBtn,
+  body.cd-embedded-chat-hidden #browserChatBtn,
+  body.cd-embedded-chat-hidden #drawerTabs button[data-tab="chat"],
+  body.cd-embedded-chat-hidden #drawerPaneChat {
+    display: none !important;
+  }
+  body.cd-compact-bar #browserBackendBadge,
+  body.cd-compact-bar #browserBarCloseBtn,
+  body.cd-compact-bar #hud:not(.has-session-expired) {
+    display: none !important;
+  }
   @media (max-width: 768px) {
     #toolDrawer {
       left: calc(8px + var(--cd-sal));
@@ -1592,6 +1611,7 @@
     <option value="1920x1200">1920×1200</option>
     <option value="2560x1440">2560×1440</option>
   </select>
+  <button id="browserChatBtn" type="button" class="bb-btn" title="打开/收起云端内置 AI 对话" aria-label="AI 对话" hidden>对话</button>
   <button id="browserControlBtn" type="button" class="bb-btn bb-control" title="接管或交还云桌面控制权">接管</button>
   <button id="browserBarCloseBtn" type="button" class="bb-btn" title="收起远程浏览器地址栏" aria-label="收起地址栏">▴</button>
 </div>
@@ -1740,16 +1760,17 @@
       </div>
       <div class="chat-cfg-field">
         <label>保存去向</label>
+        <div id="chatPersistHostBadge" class="chat-host-persist-badge" hidden>由宿主内存托管 · 不写入云端仓库</div>
         <div class="chat-radio-group">
           <label class="chat-radio-item">
             <input type="radio" name="chatPersistMode" value="memory" checked>
             <span>仅本次内存生效（重启自动销毁，不写仓/不落盘）</span>
           </label>
-          <label class="chat-radio-item">
+          <label class="chat-radio-item" data-cnb-persist-option="1">
             <input type="radio" name="chatPersistMode" value="independent">
             <span>存到独立私有 Secret（强校验 private 仓 + 自动补 .cnb.yml）</span>
           </label>
-          <label class="chat-radio-item">
+          <label class="chat-radio-item" data-cnb-persist-option="1">
             <input type="radio" name="chatPersistMode" value="shared">
             <span>存到公共私有 Secret 文件（无损保留其他 Key）</span>
           </label>
@@ -2266,6 +2287,7 @@ const browserUrlInput = document.getElementById("browserUrlInput");
 const browserTabSelect = document.getElementById("browserTabSelect");
 const browserBackendBadge = document.getElementById("browserBackendBadge");
 const browserResSelect = document.getElementById("browserResSelect");
+const browserChatBtn = document.getElementById("browserChatBtn");
 const browserControlBtn = document.getElementById("browserControlBtn");
 const desktopBox = document.getElementById("desktopBox");
 const videoCanvas = document.getElementById("videoCanvas");
@@ -2299,6 +2321,17 @@ let browserBarOpen = false;
 let browserBarBusy = false;
 let browserBarPollTimer = null;
 let browserBarLastTabs = [];
+
+// Hidden hybrid host-mode state (must be initialized before updateHud / createToolDrawerController to avoid TDZ ReferenceError)
+const cdDebugMode = params.get("cd_debug_mode") === "1";
+let compactBarForcedOpen = false;
+let runtimeMode = {
+  hostMode: "cloud",
+  embeddedChat: "visible",
+  compactBar: false,
+  chatPersistPolicy: "default",
+  hostCapabilities: { modelInject: false, nativeNotify: false },
+};
 
 // Built-in Voice Copilot state
 let liveInfo = { available: false, defaultProvider: null, providers: [] };
@@ -3051,8 +3084,17 @@ function updateHud() {
 
   kbBtn.className = mobileBarOpen ? "feature-on" : "secondary";
   if (chatBtn) {
-    const chatOpen = Boolean(toolDrawerOpen && toolDrawerCtrl?.getActiveTab?.() === "chat");
+    const chatHidden = runtimeMode.embeddedChat === "hidden";
+    chatBtn.hidden = chatHidden;
+    const chatOpen = Boolean(!chatHidden && toolDrawerOpen && toolDrawerCtrl?.getActiveTab?.() === "chat");
     chatBtn.className = chatOpen ? "feature-on" : "secondary";
+  }
+  if (browserChatBtn) {
+    const showCompactChat = Boolean(runtimeMode.compactBar && runtimeMode.embeddedChat !== "hidden");
+    browserChatBtn.hidden = !showCompactChat;
+    browserChatBtn.disabled = controlsDisabled;
+    const chatOpen = Boolean(toolDrawerOpen && toolDrawerCtrl?.getActiveTab?.() === "chat");
+    browserChatBtn.classList.toggle("active", chatOpen);
   }
   toolsBtn.className = toolDrawerOpen ? "feature-on" : "secondary";
   if (resBadgeEl) {
@@ -3064,6 +3106,7 @@ function updateHud() {
   if (sessionUnlockBtn) {
     sessionUnlockBtn.hidden = !sessionExpired;
   }
+  hudEl.classList.toggle("has-session-expired", Boolean(sessionExpired));
 
   if (typeof syncKeyboardLock === "function") syncKeyboardLock();
   if (typeof updateShortcutGuardUi === "function") updateShortcutGuardUi();
@@ -3697,6 +3740,25 @@ function connectEvents() {
       }
       if (typeof d.autoReturnMs === "number") {
         toolDrawerCtrl?.setAutoReturnMs?.(d.autoReturnMs);
+      }
+      if (d.runtimeMode && typeof d.runtimeMode === "object") {
+        applyRuntimeMode(d.runtimeMode);
+      }
+    } catch {}
+  });
+  es.addEventListener("runtime_mode", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d && typeof d === "object") {
+        applyRuntimeMode(d);
+      }
+    } catch {}
+  });
+  es.addEventListener("chat_config", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d && typeof d === "object") {
+        chatCtrl?.applyPublicConfig?.(d);
       }
     } catch {}
   });
@@ -5650,7 +5712,16 @@ toolDrawerCtrl = createToolDrawerController({
 });
 
 chatBtn?.addEventListener("click", () => {
-  if (lifecyclePhase !== "running") return;
+  if (lifecyclePhase !== "running" || runtimeMode.embeddedChat === "hidden") return;
+  if (toolDrawerCtrl.isOpen() && toolDrawerCtrl.getActiveTab() === "chat") {
+    toolDrawerCtrl.setOpen(false);
+  } else {
+    toolDrawerCtrl.setOpen(true, { tab: "chat" });
+  }
+});
+
+browserChatBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running" || runtimeMode.embeddedChat === "hidden") return;
   if (toolDrawerCtrl.isOpen() && toolDrawerCtrl.getActiveTab() === "chat") {
     toolDrawerCtrl.setOpen(false);
   } else {
@@ -6169,7 +6240,68 @@ browserControlBtn?.addEventListener("click", () => {
   void setBrowserControl(!control);
 });
 
+function applyRuntimeMode(nextMode) {
+  if (!nextMode || typeof nextMode !== "object") return;
+  const prevCompact = Boolean(runtimeMode.compactBar);
+  const nextHostMode = nextMode.hostMode === "hybrid" ? "hybrid" : (nextMode.hostMode === "cloud" ? "cloud" : runtimeMode.hostMode);
+  const nextEmbeddedChat =
+    nextMode.embeddedChat === "hidden" ? "hidden" : (nextMode.embeddedChat === "visible" ? "visible" : runtimeMode.embeddedChat);
+  const nextCompactBar = typeof nextMode.compactBar === "boolean" ? nextMode.compactBar : runtimeMode.compactBar;
+  const nextPersistPolicy =
+    nextMode.chatPersistPolicy === "memory-only"
+      ? "memory-only"
+      : (nextMode.chatPersistPolicy === "default" ? "default" : runtimeMode.chatPersistPolicy);
+  const rawCaps = nextMode.hostCapabilities && typeof nextMode.hostCapabilities === "object" ? nextMode.hostCapabilities : null;
+  runtimeMode = {
+    hostMode: nextHostMode,
+    embeddedChat: nextEmbeddedChat,
+    compactBar: Boolean(nextCompactBar),
+    chatPersistPolicy: nextPersistPolicy,
+    hostCapabilities: {
+      modelInject: rawCaps && typeof rawCaps.modelInject === "boolean" ? rawCaps.modelInject : runtimeMode.hostCapabilities.modelInject,
+      nativeNotify: rawCaps && typeof rawCaps.nativeNotify === "boolean" ? rawCaps.nativeNotify : runtimeMode.hostCapabilities.nativeNotify,
+    },
+  };
+
+  document.body?.classList?.toggle("cd-host-hybrid", runtimeMode.hostMode === "hybrid");
+  document.body?.classList?.toggle("cd-embedded-chat-hidden", runtimeMode.embeddedChat === "hidden");
+  document.body?.classList?.toggle("cd-compact-bar", runtimeMode.compactBar);
+
+  toolDrawerCtrl?.setEmbeddedChatHidden?.(runtimeMode.embeddedChat === "hidden");
+  chatCtrl?.setRuntimeMode?.(runtimeMode);
+
+  if (runtimeMode.compactBar && !prevCompact && !isEmbed && !isWebView) {
+    if (!browserBarOpen) {
+      compactBarForcedOpen = true;
+      setBrowserBarOpen(true, { persist: false });
+    }
+  } else if (!runtimeMode.compactBar && prevCompact && compactBarForcedOpen) {
+    compactBarForcedOpen = false;
+    setBrowserBarOpen(detectInitialBrowserBarOpen(), { persist: false });
+  }
+
+  fitCanvas();
+  hudDragCtrl?.reflow?.();
+  voiceStripDragCtrl?.reflow?.();
+  updateHud();
+  report("runtime_mode", runtimeMode);
+}
+
 setBrowserBarOpen(detectInitialBrowserBarOpen(), { persist: false });
+if (cdDebugMode) {
+  const dbgHostMode = params.get("hostMode");
+  const dbgEmbeddedChat = params.get("embeddedChat");
+  const dbgCompactBar = params.get("compactBar");
+  const dbgPersist = params.get("chatPersistPolicy");
+  if (dbgHostMode || dbgEmbeddedChat || dbgCompactBar || dbgPersist) {
+    applyRuntimeMode({
+      ...(dbgHostMode === "hybrid" || dbgHostMode === "cloud" ? { hostMode: dbgHostMode } : {}),
+      ...(dbgEmbeddedChat === "hidden" || dbgEmbeddedChat === "visible" ? { embeddedChat: dbgEmbeddedChat } : {}),
+      ...(dbgCompactBar === "1" || dbgCompactBar === "true" ? { compactBar: true } : dbgCompactBar === "0" || dbgCompactBar === "false" ? { compactBar: false } : {}),
+      ...(dbgPersist === "memory-only" || dbgPersist === "default" ? { chatPersistPolicy: dbgPersist } : {}),
+    });
+  }
+}
 fitCanvas();
 updateHud();
 hudDragCtrl.reflow();
@@ -6194,6 +6326,9 @@ void probeGatewayState().then((probe) => {
     }
     if (typeof probe.data.audioAvailable === "boolean") {
       desktopAudio.setAvailable(probe.data.audioAvailable);
+    }
+    if (probe.data.runtimeMode && typeof probe.data.runtimeMode === "object") {
+      applyRuntimeMode(probe.data.runtimeMode);
     }
     updateHud();
     toolDrawerCtrl.applyGatewayStateMeta(probe.data);

@@ -147,7 +147,19 @@ try {
     assert.equal(vs.autoReturnMs, 60000);
     assert.equal(vs.autoReturnEnabled, true);
     const pr = await fetch(`${base}/viewer/preferences`, { headers: auth }).then((r) => r.json());
-    assert.deepEqual(pr, { ok: true, autoOverlay: false, autoReturnMs: 60000, autoReturnEnabled: true });
+    assert.deepEqual(pr, {
+      ok: true,
+      autoOverlay: false,
+      autoReturnMs: 60000,
+      autoReturnEnabled: true,
+      runtimeMode: {
+        hostMode: "cloud",
+        embeddedChat: "visible",
+        compactBar: false,
+        chatPersistPolicy: "default",
+        hostCapabilities: { modelInject: false, nativeNotify: false },
+      },
+    });
 
     // 3. Browser & desktop actions emit ZERO auto overlays when CLOUDDIVE_AUTO_OVERLAY=0
     const b1 = await fetch(`${base}/browser`, {

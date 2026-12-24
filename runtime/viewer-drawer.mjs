@@ -1939,9 +1939,13 @@ export function createToolDrawerController({
   // Drawer Open / Close / Tab Switching
   // -------------------------------------------------------------------------
   const VALID_TABS = ["chat", "files", "clipboard", "terminal", "settings"];
+  let embeddedChatHidden = false;
 
   function setTab(tabName, { skipLoad = false } = {}) {
     if (!VALID_TABS.includes(tabName)) return;
+    if (tabName === "chat" && embeddedChatHidden) {
+      tabName = "files";
+    }
     activeDrawerTab = tabName;
     for (const btn of drawerTabs.querySelectorAll("button[data-tab]")) {
       const active = btn.dataset.tab === tabName;
@@ -1971,7 +1975,14 @@ export function createToolDrawerController({
   function setOpen(open, { tab = null, skipLoad = false } = {}) {
     const next = Boolean(open);
     if (tab && VALID_TABS.includes(tab)) {
-      activeDrawerTab = tab;
+      if (tab === "chat" && embeddedChatHidden) {
+        if (!next) return;
+        activeDrawerTab = "files";
+      } else {
+        activeDrawerTab = tab;
+      }
+    } else if (next && embeddedChatHidden && activeDrawerTab === "chat") {
+      activeDrawerTab = "files";
     }
     if (next === toolDrawerOpen) {
       if (next && tab) setTab(tab, { skipLoad });
@@ -2353,9 +2364,35 @@ export function createToolDrawerController({
   syncSettingsUi();
   syncDockLayout();
 
+  function setEmbeddedChatHidden(hidden) {
+    const nextHidden = Boolean(hidden);
+    if (nextHidden === embeddedChatHidden) return;
+    embeddedChatHidden = nextHidden;
+    const chatTabBtn = drawerTabs?.querySelector?.('button[data-tab="chat"]');
+    const chatPane = toolDrawer?.querySelector?.('.drawer-pane[data-pane="chat"]');
+    if (chatTabBtn) chatTabBtn.hidden = embeddedChatHidden;
+    if (chatPane) chatPane.hidden = embeddedChatHidden;
+    if (embeddedChatHidden && activeDrawerTab === "chat") {
+      if (toolDrawerOpen) {
+        setOpen(false);
+      }
+      activeDrawerTab = "files";
+      for (const btn of drawerTabs?.querySelectorAll?.("button[data-tab]") || []) {
+        const active = btn.dataset.tab === activeDrawerTab;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      }
+      for (const pane of toolDrawer?.querySelectorAll?.(".drawer-pane") || []) {
+        pane.classList.toggle("active", pane.dataset.pane === activeDrawerTab);
+      }
+    }
+    syncDockLayout();
+  }
+
   return {
     isOpen: () => toolDrawerOpen,
     getActiveTab: () => activeDrawerTab,
+    setEmbeddedChatHidden,
     getDockMode: () => requestedDockMode,
     getEffectiveDockMode: () => effectiveDockMode,
     isDocked: () => effectiveDockMode === "left" || effectiveDockMode === "right",

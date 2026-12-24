@@ -208,6 +208,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/shell-runner.mjs \
                 /opt/clouddive/runtime/env-policy.mjs \
                 /opt/clouddive/runtime/desktop-env.mjs \
+                /opt/clouddive/runtime/runtime-mode.mjs \
                 /opt/clouddive/runtime/resolution.mjs \
                 /opt/clouddive/runtime/automation-client.mjs \
                 /opt/clouddive/runtime/stream.mjs \
@@ -251,6 +252,7 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/shell-runner.mjs \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
     && node --check /opt/clouddive/runtime/desktop-env.mjs \
+    && node --check /opt/clouddive/runtime/runtime-mode.mjs \
     && node --check /opt/clouddive/runtime/viewer-tools.mjs \
     && node --check /opt/clouddive/runtime/viewer-browser.mjs \
     && node --check /opt/clouddive/runtime/viewer-math.mjs \
