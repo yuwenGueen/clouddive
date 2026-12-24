@@ -2292,6 +2292,14 @@ let inputFailed = false;
 let rendered = false;
 let lastEscAt = -Infinity;
 
+// Built-in Remote Browser Chrome Bar state (must be initialized before updateHud / createToolDrawerController to avoid TDZ ReferenceError)
+const BROWSER_BAR_STORAGE_KEY = "clouddive_viewer_browser_bar";
+let runtimeBackend = "cnb";
+let browserBarOpen = false;
+let browserBarBusy = false;
+let browserBarPollTimer = null;
+let browserBarLastTabs = [];
+
 // Built-in Voice Copilot state
 let liveInfo = { available: false, defaultProvider: null, providers: [] };
 let selectedVoiceProvider = "";
@@ -5921,13 +5929,6 @@ if (stageWrap && typeof ResizeObserver === "function") {
 // ---------------------------------------------------------------------------
 // Built-in Remote Browser Chrome Bar (URL bar, Back/Forward/Reload/NewTab, Tab switcher, Backend & Live Resolution)
 // ---------------------------------------------------------------------------
-const BROWSER_BAR_STORAGE_KEY = "clouddive_viewer_browser_bar";
-let runtimeBackend = "cnb";
-let browserBarOpen = false;
-let browserBarBusy = false;
-let browserBarPollTimer = null;
-let browserBarLastTabs = [];
-
 function detectInitialBrowserBarOpen() {
   if (isEmbed || isWebView) return false;
   const barParam = params.get("bar");

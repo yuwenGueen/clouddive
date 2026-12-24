@@ -319,4 +319,21 @@ test("viewer.html ships built-in remote browser bar with full controls and respo
   assert.ok(html.includes("./browser/nav"), "viewer.html must post to ./browser/nav");
   assert.ok(html.includes('es.addEventListener("browser_state"'), "viewer.html must listen for SSE browser_state");
   assert.ok(html.includes("#stageWrap.browser-bar-open #stage"), "viewer.html must offset #stage when browser bar is open");
+
+  // Regression guard: browser bar state variables must be declared BEFORE updateHud() / createToolDrawerController()
+  // so synchronous syncDockLayout() -> updateHud() -> syncBrowserBarHud() never hits TDZ ReferenceError (black screen).
+  const idxUpdateHud = html.indexOf("function updateHud(");
+  const idxDrawerInit = html.indexOf("createToolDrawerController(");
+  assert.ok(idxUpdateHud > 0 && idxDrawerInit > idxUpdateHud, "expected updateHud before createToolDrawerController");
+  for (const decl of [
+    "const BROWSER_BAR_STORAGE_KEY =",
+    "let runtimeBackend =",
+    "let browserBarOpen =",
+    "let browserBarBusy =",
+    "let browserBarPollTimer =",
+    "let browserBarLastTabs =",
+  ]) {
+    const pos = html.indexOf(decl);
+    assert.ok(pos > 0 && pos < idxUpdateHud, `${decl} must be declared before updateHud() to avoid TDZ black screen`);
+  }
 });
