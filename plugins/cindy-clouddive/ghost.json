@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "1.2.0",
-  "releaseNotes": "v1.2.0 面向纯新用户（零 CLI）重构首次配置体验并建立独立插件目录与本地 Vault 接入底座：\n1. 修复新手引导 Bug：明确禁止配置 CNB 时调用 connect_account（消除误弹 GitHub 登录窗问题）；clouddive_status 与 doctor 即使在空档案下也返回完整脱敏的双后端凭证就绪态、独立插件目录状态与精准零 CLI 下一步指引。\n2. 纯新用户零 CLI 视角重塑：移除工作台顶栏、空态卡片和状态栏弹层中的 CLI 导入前置引导，旧版 ~/.config/clouddive 迁移下沉至设置页底部折叠区「高级与迁移（可选）」。\n3. 建立独立插件本机目录（默认 ~/.clouddive-plugin，支持 CLOUDDIVE_PLUGIN_HOME 覆盖，严格 0700/0600 权限）与可插拔 VaultProvider 抽象层（默认沿用 Cindy 内置加密保险库，支持后续接入本地 AES-256-GCM 加密文件、回环 HTTP Vault 或白名单 exec-bridge）。\n本次更新未新增任何权限声明。",
+  "version": "1.3.0",
+  "releaseNotes": "v1.3.0 新增 Cindy 插件页「使用」快捷工作台面板（panel / position: tab），在插件列表页直接点击「使用」即可在右侧滑出紧凑一体化工作台：\n1. 顶部英雄状态卡按未配置/已休眠/运行中动态切换双主操作按钮，支持 CNB 待重启规格提醒条；在插件页无台前任务时优雅展示一次性签发的安全预览入口与操作指引。\n2. 内置多档案横向胶囊切换条与「工作台 / 新建 / 偏好」三段式轻量 Tab：覆盖远程浏览器网址直达、6 档 2×3 快捷分辨率热切、加密存档/快照历史/体检/刷新 2×2 常用操作、双后端凭证就绪徽章与零 CLI 一键建仓，以及核心动态偏好实时同步和独立插件目录/Vault 状态。\n3. 保留原有左侧主视图、状态栏快捷浏览器弹层、设置页与全部 9 个 AI 工具。\n本次更新新增插件页「使用」面板（panel），未新增网络、文件系统或后台权限。",
   "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
@@ -23,6 +23,11 @@
   "launch": "on-demand",
   "showTaskPreferences": false,
   "settingsHtml": "ui/settings.html",
+  "panel": {
+    "title": "CloudDive 云桌面",
+    "html": "ui/panel.html",
+    "position": "tab"
+  },
   "mainView": {
     "title": "CloudDive",
     "icon": "globe",

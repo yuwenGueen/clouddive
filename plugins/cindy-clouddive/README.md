@@ -1,4 +1,4 @@
-# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v1.2.0)
+# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v1.3.0)
 
 Native **Cindy v3** plugin (`id: "clouddive"`) designed from the ground up for **zero-CLI new users**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and a **pluggable `VaultProvider` abstraction**.
 
@@ -16,6 +16,7 @@ Native **Cindy v3** plugin (`id: "clouddive"`) designed from the ground up for *
   - Pluggable `VaultProvider` interface defaulting to **`cindy-vault`** (Cindy Host safeStorage), with standardized **`local-vault`** adapters (`file-encrypted` AES-256-GCM, loopback-only `local-http`, and off-by-default allowlisted `exec-bridge`). See [`docs/LOCAL_VAULT_CONTRACT.md`](./docs/LOCAL_VAULT_CONTRACT.md).
   - Method-scoped `node.secretBindings` (`cnb_git_token`, `gateway_sync_token`, `archive_key`, `github_sync_pat`) for zero-CLI CNB/GitHub private repo init and lossless `.cnb.yml` patching.
 - **Native UI surfaces**:
+  - **Plugin-Page "Use" Quick Workbench Panel (`panel` with `position: "tab"` → `ui/panel.html`)**: click **Use / 使用** directly on the CloudDive card in Cindy's Plugins page to slide open a compact all-in-one right workbench (hero status card with state-aware actions & graceful `HOST_NOT_READY` signed preview handoff, CNB pending-spec restart strip, multi-profile quick switcher chips, and 3 lightweight tabs: *Workbench* with URL direct bar / 2×3 live resolution grid / 2×2 quick actions & inline archive history, *New* with dual-backend credential badges & zero-CLI private repo init, and *Prefs* with live-synced preferences & independent `~/.clouddive-plugin` / Vault status).
   - **Statusbar Quick Remote Browser (`statusbar.trailing` popover → `ui/quick-browser.html`)**: native MCP Apps popover (`@modelcontextprotocol/ext-apps`) with URL go bar, CNB/GitHub profile switcher, live resolution chips, and one-click Sidebar Open / Save / Shut Down / Restart.
   - **Left-Nav Workspace Console (`mainView` → `ui/workspace.html`)**: zero-CLI onboarding empty state, top Remote Browser URL Go Bar, "+ New / Init Cloud Desktop" panel, multi-profile status grid, live resolution & CPU tuning, non-destructive restart prompt, and archive history viewer.
   - **Settings (`ui/settings.html` + `mcpApps.host.settings[]`)**: dual-backend overview, One-Click Private Repo Init wizard, credential vault, profiles & dynamic preferences, plus a collapsed *Advanced & Migration (Optional)* panel exposing Independent Plugin Home, VaultProvider status check, and optional legacy CLI migration.
@@ -28,4 +29,4 @@ Native **Cindy v3** plugin (`id: "clouddive"`) designed from the ground up for *
    ```
 2. **Forge preflight & packaging** (in Cindy):
    - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive", intent: "check" })`
-   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-1.2.0.cindy`
+   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-1.3.0.cindy`

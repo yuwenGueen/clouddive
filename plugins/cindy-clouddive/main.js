@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v1.2.0
+// CloudDive Cindy Plugin Brain v1.3.0
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch, cindy.preview, cindy.node, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '1.2.0';
+const PLUGIN_VERSION = '1.3.0';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const CNB_API_BASE = 'https://api.cnb.cool';
 const GITHUB_API_BASE = 'https://api.github.com';
@@ -3157,7 +3157,7 @@ async function handleCardAction(msg) {
 }
 
 // ---------------------------------------------------------------------------
-// BroadcastChannel RPC Bridge for ui/settings.html & ui/workspace.html
+// BroadcastChannel RPC Bridge for ui/panel.html, ui/settings.html & ui/workspace.html
 // ---------------------------------------------------------------------------
 
 const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -3228,6 +3228,121 @@ async function handleUiRpc(msg) {
         } catch {}
       }
       reply(true, { ok: true, autoOverlay: wantOverlay, syncedProfiles });
+      return;
+    }
+
+    if (method === 'ui/update_preferences') {
+      const input = params && typeof params === 'object' ? params : {};
+      const nextCfg = { ...cfg };
+      const changedKeys = [];
+
+      if (input.default_backend === 'cnb' || input.default_backend === 'github') {
+        if (nextCfg.default_backend !== input.default_backend) changedKeys.push('default_backend');
+        nextCfg.default_backend = input.default_backend;
+      }
+      if (input.default_resolution !== undefined) {
+        const normRes = normalizeResolution(input.default_resolution);
+        if (normRes) {
+          if (nextCfg.default_resolution !== normRes) changedKeys.push('default_resolution');
+          nextCfg.default_resolution = normRes;
+        }
+      }
+      if (input.default_cpus !== undefined) {
+        const normCpus = normalizeCpus(input.default_cpus, cfg.default_cpus || 4);
+        if (nextCfg.default_cpus !== normCpus) changedKeys.push('default_cpus');
+        nextCfg.default_cpus = normCpus;
+      }
+      if (input.viewer_open_mode === 'sidebar' || input.viewer_open_mode === 'card') {
+        if (nextCfg.viewer_open_mode !== input.viewer_open_mode) changedKeys.push('viewer_open_mode');
+        nextCfg.viewer_open_mode = input.viewer_open_mode;
+      }
+      if (input.profile_strategy === 'default' || input.profile_strategy === 'by-workdir' || input.profile_strategy === 'by-session') {
+        if (nextCfg.profile_strategy !== input.profile_strategy) changedKeys.push('profile_strategy');
+        nextCfg.profile_strategy = input.profile_strategy;
+      }
+      if (typeof input.auto_open_on_handoff === 'boolean') {
+        if (nextCfg.auto_open_on_handoff !== input.auto_open_on_handoff) changedKeys.push('auto_open_on_handoff');
+        nextCfg.auto_open_on_handoff = input.auto_open_on_handoff;
+      }
+      if (typeof input.auto_overlay === 'boolean') {
+        if (nextCfg.auto_overlay !== input.auto_overlay) changedKeys.push('auto_overlay');
+        nextCfg.auto_overlay = input.auto_overlay;
+      }
+      if (typeof input.defaultProfileId === 'string' && input.defaultProfileId.trim()) {
+        const reqPid = input.defaultProfileId.trim();
+        const found = (Array.isArray(nextCfg.profiles) ? nextCfg.profiles : []).find((p) => p.id === reqPid);
+        if (found) {
+          if (nextCfg.defaultProfileId !== found.id) changedKeys.push('defaultProfileId');
+          nextCfg.defaultProfileId = found.id;
+        }
+      }
+
+      await writeKvConfig(nextCfg);
+      bc?.postMessage({ type: 'settings-changed' });
+
+      const syncedProfiles = [];
+      if (changedKeys.includes('auto_overlay')) {
+        const wantOverlay = nextCfg.auto_overlay !== false;
+        const list = Array.isArray(nextCfg.profiles) ? nextCfg.profiles : [];
+        for (const p of list.slice(0, 6)) {
+          try {
+            const target = resolveTargetProfile(nextCfg, { profile: p.id });
+            const { running } = await listRunningWorkspaces(target);
+            if (running.length > 0 && running[0].baseUrl) {
+              const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined);
+              if (res.synced) syncedProfiles.push(p.id);
+            }
+          } catch {}
+        }
+      }
+
+      let specSync = null;
+      if (input.syncSpec !== false && (changedKeys.includes('default_cpus') || changedKeys.includes('default_resolution'))) {
+        const list = Array.isArray(nextCfg.profiles) ? nextCfg.profiles : [];
+        const targetId = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : nextCfg.defaultProfileId;
+        const targetProf = list.find((p) => p.id === targetId) || list[0];
+        if (targetProf) {
+          const specArgs = { profile: targetProf.id };
+          if (changedKeys.includes('default_cpus') && !targetProf.cpus) specArgs.cpus = nextCfg.default_cpus;
+          if (changedKeys.includes('default_resolution') && !targetProf.resolution) specArgs.resolution = nextCfg.default_resolution;
+          if (specArgs.cpus !== undefined || specArgs.resolution !== undefined) {
+            try {
+              const sp = await opUpdateSpec(nextCfg, specArgs, {});
+              specSync = {
+                profile: targetProf.id,
+                ok: true,
+                restartRequired: Boolean(sp?.restartRequired),
+                liveResized: Boolean(sp?.liveResized),
+                cpus: sp?.cpus,
+                resolution: sp?.resolution,
+              };
+            } catch (err) {
+              specSync = {
+                profile: targetProf.id,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+        }
+      }
+
+      reply(true, {
+        ok: true,
+        changedKeys,
+        preferences: {
+          default_backend: nextCfg.default_backend || 'cnb',
+          default_resolution: nextCfg.default_resolution || DEFAULT_RESOLUTION,
+          default_cpus: normalizeCpus(nextCfg.default_cpus || 4, 4),
+          viewer_open_mode: nextCfg.viewer_open_mode || 'sidebar',
+          profile_strategy: nextCfg.profile_strategy || 'default',
+          auto_open_on_handoff: nextCfg.auto_open_on_handoff !== false,
+          auto_overlay: nextCfg.auto_overlay !== false,
+          defaultProfileId: nextCfg.defaultProfileId || '',
+        },
+        syncedProfiles,
+        specSync,
+      });
       return;
     }
 

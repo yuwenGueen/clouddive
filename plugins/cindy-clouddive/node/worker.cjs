@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.2.0).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.3.0).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -1341,24 +1341,24 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
     case 'plugin/init_home':
       vaultProvider.initPluginHome({
         pluginHome: params?.pluginHome,
-        pluginVersion: params?.pluginVersion || '1.2.0',
+        pluginVersion: params?.pluginVersion || '1.3.0',
       });
       return vaultProvider.getPluginHomeStatus({
         pluginHome: params?.pluginHome,
-        pluginVersion: params?.pluginVersion || '1.2.0',
+        pluginVersion: params?.pluginVersion || '1.3.0',
       });
     case 'plugin/home_status':
       return vaultProvider.getPluginHomeStatus({
         pluginHome: params?.pluginHome,
         ensureInit: Boolean(params?.ensureInit),
-        pluginVersion: params?.pluginVersion || '1.2.0',
+        pluginVersion: params?.pluginVersion || '1.3.0',
       });
     case 'plugin/sync_profiles':
       return vaultProvider.syncPluginProfiles({
         pluginHome: params?.pluginHome,
         profiles: params?.profiles,
         defaultProfileId: params?.defaultProfileId,
-        pluginVersion: params?.pluginVersion || '1.2.0',
+        pluginVersion: params?.pluginVersion || '1.3.0',
       });
     case 'vault/status':
     case 'vault/health_check': {

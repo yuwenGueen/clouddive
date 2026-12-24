@@ -1,4 +1,4 @@
-# CloudDive Cindy 插件上手与配置指南 (v1.2 · 纯新用户零 CLI 视角)
+# CloudDive Cindy 插件上手与配置指南 (v1.3 · 纯新用户零 CLI 视角)
 
 CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。所有凭证默认托管于 Cindy 加密保险库，本机元数据保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
 
@@ -13,7 +13,7 @@ CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，�
 
 ## 2. 纯新用户 2 步完成零 CLI 开机
 
-打开「插件 → CloudDive 云桌面」设置页（或左侧 **CloudDive** 工作台）：
+打开「插件 → CloudDive 云桌面」点击 **「使用」** 唤出快捷工作台（或进入设置页 / 左侧 **CloudDive** 主视图）：
 
 1. **第 1 步：保存平台凭证（Cindy 加密保险库）**
    - **CNB（国内免费直连，推荐默认）**：前往 `https://cnb.cool/profile/token` 创建令牌，勾选 `repo-basic-info:r`、`repo-code:rw`、`repo-release:rw`、`repo-cnb-trigger:rw`、`repo-cnb-detail:r`、`repo-cnb-history:r`、`account-engage:rw`；如需插件一键自动建私有仓再勾选 `group-resource:rw`。在插件设置页粘贴保存即可（自动同步方法级 `cnb_git_token` 绑定）。

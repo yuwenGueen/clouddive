@@ -29,15 +29,21 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v1.2.0, assets, templates, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v1.3.0, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '1.2.0');
+  assert.equal(manifest.version, '1.3.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
   assert.equal(manifest.entry, 'main.js');
   assert.equal(manifest.settingsHtml, 'ui/settings.html');
+  assert.equal(manifest.panel?.html, 'ui/panel.html');
+  assert.equal(manifest.panel?.position, 'tab');
+  assert.ok(typeof manifest.panel?.title === 'string' && manifest.panel.title.length > 0);
+  assert.equal('minWidth' in (manifest.panel || {}), false, 'position:"tab" panel must NOT declare minWidth');
+  assert.equal('defaultFraction' in (manifest.panel || {}), false, 'position:"tab" panel must NOT declare defaultFraction');
+  assert.equal('systemButtons' in (manifest.panel || {}), false, 'position:"tab" panel must NOT declare systemButtons');
   assert.equal(manifest.mainView?.html, 'ui/workspace.html');
   assert.equal(manifest.mainView?.navIcon, 'assets/nav.svg');
   assert.equal(manifest.node?.entry, 'node/worker.cjs');
@@ -94,6 +100,9 @@ test('manifest v1.2.0, assets, templates, mcpApps, secretBindings, manuals, and 
     manifest.entry,
     manifest.icon,
     manifest.settingsHtml,
+    manifest.panel.html,
+    'ui/panel.css',
+    'ui/panel.js',
     manifest.mainView.html,
     manifest.mainView.navIcon,
     manifest.node.entry,
@@ -145,6 +154,7 @@ test('manifest v1.2.0, assets, templates, mcpApps, secretBindings, manuals, and 
   for (const locFile of Object.values(manifest.locales)) {
     const loc = readJson(locFile);
     assert.equal('releaseNotes' in loc, false, `${locFile} must not contain releaseNotes`);
+    assert.ok(typeof loc.panel?.title === 'string' && loc.panel.title.trim().length > 0, `${locFile} must include panel.title`);
     for (const [toolName, tLoc] of Object.entries(loc.tools || {})) {
       const baseTool = toolMap.get(toolName);
       assert.ok(baseTool, `Unknown tool '${toolName}' in ${locFile}`);
@@ -163,20 +173,27 @@ test('manifest v1.2.0, assets, templates, mcpApps, secretBindings, manuals, and 
 });
 
 test('UI pages obey Cindy sandbox CSP, MCP Apps protocol, theming, locale, and secret rules', () => {
-  for (const htmlRel of ['ui/settings.html', 'ui/workspace.html']) {
+  for (const htmlRel of ['ui/settings.html', 'ui/workspace.html', 'ui/panel.html']) {
     const html = fs.readFileSync(path.join(PLUGIN_DIR, htmlRel), 'utf8');
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${htmlRel} must not contain inline <script>`);
     assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${htmlRel} must not contain inline event handlers`);
     assert.doesNotMatch(html, /target\s*=\s*["']_blank["']/i, `${htmlRel} must not use target="_blank"`);
   }
 
-  for (const jsRel of ['ui/settings.js', 'ui/workspace.js']) {
+  for (const jsRel of ['ui/settings.js', 'ui/workspace.js', 'ui/panel.js']) {
     const js = fs.readFileSync(path.join(PLUGIN_DIR, jsRel), 'utf8');
     assert.doesNotMatch(js, /navigator\.language/i, `${jsRel} must not read navigator.language`);
     assert.doesNotMatch(js, /window\.open\s*\(/i, `${jsRel} must not call window.open`);
+    assert.doesNotMatch(js, /innerHTML\s*=/i, `${jsRel} must avoid innerHTML assignment`);
     assert.match(js, /fetch\(\s*['"]\/app-context['"]\s*\)/, `${jsRel} must load locale from /app-context`);
     assert.match(js, /fetch\(\s*['"]\/wake['"]\s*\)/, `${jsRel} must wake brain via /wake`);
+    assert.match(js, /BroadcastChannel\(\s*CHANNEL_NAME\s*\)/, `${jsRel} must use BroadcastChannel`);
   }
+
+  const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.css'), 'utf8');
+  assert.doesNotMatch(panelCss, /color-scheme\s*:/i, 'panel.css must not hardcode color-scheme');
+  assert.match(panelCss, /var\(--panel-bg/, 'panel.css must use Cindy --panel-bg variable');
+  assert.match(panelCss, /\.is-scrolling/, 'panel.css should follow Cindy §5 scrollbar contract');
 
   // Statusbar popover MCP Apps contract
   const popHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/quick-browser.html'), 'utf8');
@@ -890,7 +907,7 @@ test('independent plugin home initializes with 0700/0600 permissions, respects C
     assert.equal(beforeStatus.activeVaultProvider, 'cindy-vault');
     assert.equal(beforeStatus.envOverrideActive, true);
 
-    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '1.2.0' });
+    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '1.3.0' });
     assert.equal(initStatus.ok, true);
     assert.equal(initStatus.initialized, true);
     assert.equal(initStatus.permissionsOk, true);
@@ -1251,18 +1268,33 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
   assert.match(statusTool.description, /connect_account/);
   assert.match(manageTool.description, /connect_account/);
 
-  // Main workspace & statusbar quick-browser must NOT force ~/.config/clouddive or CLI import
+  // Main workspace, panel & statusbar quick-browser must NOT force ~/.config/clouddive or CLI import
   const wsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workspace.html'), 'utf8');
   const wsJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workspace.js'), 'utf8');
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+  const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.css'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
   const quickHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'quick-browser.html'), 'utf8');
   for (const [name, content] of [
     ['ui/workspace.html', wsHtml],
     ['ui/workspace.js', wsJs],
+    ['ui/panel.html', panelHtml],
+    ['ui/panel.css', panelCss],
+    ['ui/panel.js', panelJs],
     ['ui/quick-browser.html', quickHtml],
   ]) {
     assert.doesNotMatch(content, /\.config\/clouddive/, `${name} must not mention ~/.config/clouddive`);
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
+
+  // READMEs document plugin-page "Use / 使用" quick workbench panel
+  const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
+  const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
+  assert.match(pluginReadme, /v1\.3\.0/);
+  assert.match(pluginReadme, /ui\/panel\.html/);
+  assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
+  assert.match(pluginsRootReadme, /v1\.3\.0/);
+  assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
   const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
@@ -1273,4 +1305,126 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
   assert.match(setHtml, /id="btn-init-plugin-home"/);
   assert.match(setHtml, /id="btn-check-vault"/);
   assert.doesNotMatch(setHtml.slice(0, advStart), /\.config\/clouddive/, 'Main settings sections must not mention ~/.config/clouddive');
+});
+
+// ---------------------------------------------------------------------------
+// v1.3.0 Tests: Plugin-Page "Use" Workbench Panel & ui/update_preferences RPC
+// ---------------------------------------------------------------------------
+
+test('panel workbench exposes required sections and main.js ui/update_preferences persists /kv, broadcasts settings-changed, and syncs live state', async () => {
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
+
+  // Verify core workbench elements & 3 tabs exist cleanly
+  for (const id of [
+    'hero-card', 'btn-refresh', 'hero-restart-strip', 'btn-hero-primary', 'btn-hero-secondary',
+    'preview-box', 'profile-strip', 'tab-workbench', 'tab-create', 'tab-prefs',
+    'panel-url-form', 'panel-res-grid', 'btn-act-save', 'btn-act-archives', 'btn-act-doctor', 'btn-act-sync',
+    'archives-drawer', 'cred-badge-cnb', 'cred-badge-gh', 'panel-init-form',
+    'pref-backend', 'pref-resolution', 'pref-cpus', 'pref-viewer-mode', 'pref-strategy',
+    'pref-auto-handoff', 'pref-auto-overlay', 'home-dir-path', 'home-vault-provider', 'btn-init-home',
+  ]) {
+    assert.ok(panelHtml.includes(`id="${id}"`), `ui/panel.html missing expected element #${id}`);
+  }
+  assert.match(panelJs, /clouddive-plugin-v1/);
+  assert.match(panelJs, /settings-changed/);
+  assert.match(panelJs, /ui\/update_preferences/);
+  assert.match(panelJs, /1920x1080.*1280x800.*1440x900.*1600x900.*1920x1200.*2560x1440/);
+
+  const overlayPosts = [];
+  const nodeCalls = [];
+  const settingsChangedEvents = [];
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      default_resolution: '1920x1080',
+      default_cpus: 4,
+      viewer_open_mode: 'sidebar',
+      auto_open_on_handoff: true,
+      profile_strategy: 'default',
+      auto_overlay: true,
+      defaultProfileId: 'cnb-main',
+      profiles: [
+        { id: 'cnb-main', label: 'CNB Main', backend: 'cnb', repo: 'acme/cnb-main', branch: 'main', port: '18866' },
+      ],
+    },
+    nodeHandler: async (req) => {
+      nodeCalls.push(req);
+      if (req.method === 'cnb/patch_spec') {
+        return { ok: true, result: { ok: true, updated: true, changes: ['cpus'], file: '.cnb.yml' } };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.cnb.cool/acme/cnb-main') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/workspace/list')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            list: [{ sn: 'cnb-pnl-1', slug: 'acme/cnb-main', branch: 'main', status: 'running', business_id: 'biz-pnl' }],
+          }),
+        };
+      }
+      if (req.url === 'https://biz-pnl-18866.cnb.run/viewer/preferences') {
+        const body = JSON.parse(req.body);
+        overlayPosts.push(body);
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, autoOverlay: body.autoOverlay }) };
+      }
+      if (req.url === 'https://biz-pnl-18866.cnb.run/health') {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, resolution: '1920x1080', resolutionSwitchable: true }),
+        };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const panelChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const listenerChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  listenerChan.onmessage = (ev) => {
+    if (ev.data?.type === 'settings-changed') settingsChangedEvents.push(ev.data);
+  };
+
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `pnl-test-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      panelChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      panelChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // Update preferences via ui/update_preferences (including unknown/secret field ignored cleanly)
+  const upd = await rpc('ui/update_preferences', {
+    default_cpus: 8,
+    viewer_open_mode: 'card',
+    profile_strategy: 'by-workdir',
+    auto_open_on_handoff: false,
+    auto_overlay: false,
+    cnb_token: 'SHOULD_NEVER_ENTER_KV',
+  });
+  assert.equal(upd.ok, true);
+  assert.equal(upd.result.preferences.default_cpus, 8);
+  assert.equal(upd.result.preferences.viewer_open_mode, 'card');
+  assert.equal(upd.result.preferences.profile_strategy, 'by-workdir');
+  assert.equal(upd.result.preferences.auto_open_on_handoff, false);
+  assert.equal(upd.result.preferences.auto_overlay, false);
+  assert.deepEqual(upd.result.syncedProfiles, ['cnb-main']);
+  assert.equal(upd.result.specSync.ok, true);
+  assert.equal(upd.result.specSync.restartRequired, true);
+  assert.equal(overlayPosts.length, 1);
+  assert.equal(overlayPosts[0].autoOverlay, false);
+  assert.ok(nodeCalls.some((c) => c.method === 'cnb/patch_spec' && c.params.cpus === 8));
+  assert.ok(settingsChangedEvents.length >= 1, 'Expected settings-changed broadcast');
+
+  const kvNow = harness.getKv();
+  assert.equal(kvNow.default_cpus, 8);
+  assert.equal(kvNow.auto_overlay, false);
+  assert.equal('cnb_token' in kvNow, false, 'ui/update_preferences must never write arbitrary/secret keys into /kv');
 });

@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudDive</title>
+  <link rel="stylesheet" href="/ui/panel.css">
+</head>
+<body>
+  <main class="cd-panel" id="panel-root">
+    <!-- 1. Top Hero Status Card (no duplicate outer titlebar; Cindy host renders panel header) -->
+    <section class="cd-card cd-hero" id="hero-card" aria-live="polite">
+      <div class="cd-hero-top">
+        <div class="cd-hero-id">
+          <img class="cd-hero-icon" src="/assets/icon.png" alt="CloudDive">
+          <div class="cd-hero-text">
+            <div class="cd-hero-title-row">
+              <span class="cd-hero-name" id="hero-name" data-i18n="loading_name">正在连接…</span>
+              <span class="cd-badge" id="hero-backend-badge" hidden>CNB</span>
+              <button type="button" class="cd-mini-link" id="btn-set-default" hidden data-i18n="btn_set_default">设为默认</button>
+            </div>
+            <div class="cd-hero-status-row">
+              <span class="cd-status-capsule" id="hero-status-capsule">
+                <span class="cd-dot" id="hero-dot"></span>
+                <span id="hero-status-text" data-i18n="loading_status">同步状态中…</span>
+              </span>
+              <span class="cd-badge cd-badge-warn" id="hero-restore-warn" hidden data-i18n="pill_restore_warn">恢复异常</span>
+            </div>
+            <div class="cd-hero-sub" id="hero-sub" hidden></div>
+          </div>
+        </div>
+        <button type="button" class="cd-icon-btn" id="btn-refresh" title="刷新状态" aria-label="刷新状态">↻</button>
+      </div>
+
+      <!-- Pending CNB Spec Restart Strip -->
+      <div class="cd-restart-strip" id="hero-restart-strip" hidden>
+        <span class="cd-restart-text" id="hero-restart-text" data-i18n="restart_strip_text">CNB 新规格已写入，重启后生效</span>
+        <button type="button" class="cd-btn cd-btn-warn cd-btn-xs" id="btn-restart-spec" data-i18n="btn_restart_spec">按新规格重启</button>
+      </div>
+
+      <!-- State-Aware Dual Primary Actions -->
+      <div class="cd-hero-actions" id="hero-actions">
+        <button type="button" class="cd-btn cd-btn-primary" id="btn-hero-primary" data-i18n="btn_init_now">立即初始化</button>
+        <button type="button" class="cd-btn cd-btn-secondary" id="btn-hero-secondary" data-i18n="btn_check_creds">检查凭证状态</button>
+      </div>
+
+      <!-- Graceful Preview Handoff Box (e.g. HOST_NOT_READY on Plugins page) -->
+      <div class="cd-preview-box" id="preview-box" hidden>
+        <div class="cd-preview-head">
+          <span class="cd-preview-title" id="preview-box-title" data-i18n="preview_ready_title">云桌面已就绪</span>
+          <button type="button" class="cd-close-x" id="btn-close-preview" aria-label="关闭">×</button>
+        </div>
+        <p class="cd-preview-desc" id="preview-box-desc"></p>
+        <a class="cd-preview-link" id="preview-box-link" href="#">打开一次性安全预览入口 ↗</a>
+      </div>
+    </section>
+
+    <!-- 2. Multi-Profile Quick Switcher Strip (shown when >= 1 profile exists) -->
+    <nav class="cd-profile-strip" id="profile-strip" aria-label="云桌面档案切换" hidden></nav>
+
+    <!-- Inline Global Feedback Notice -->
+    <div class="cd-notice" id="panel-notice" hidden>
+      <div class="cd-notice-body" id="panel-notice-text"></div>
+      <button type="button" class="cd-close-x" id="btn-close-notice" aria-label="关闭">×</button>
+    </div>
+
+    <!-- 3. Lightweight 3-Segment Tabs -->
+    <div class="cd-tabs" role="tablist" aria-label="CloudDive 工作台标签">
+      <button type="button" class="cd-tab is-active" role="tab" id="tab-workbench" data-tab="workbench" aria-selected="true" aria-controls="pane-workbench" data-i18n="tab_workbench">工作台</button>
+      <button type="button" class="cd-tab" role="tab" id="tab-create" data-tab="create" aria-selected="false" aria-controls="pane-create" data-i18n="tab_create">新建</button>
+      <button type="button" class="cd-tab" role="tab" id="tab-prefs" data-tab="prefs" aria-selected="false" aria-controls="pane-prefs" data-i18n="tab_prefs">偏好</button>
+    </div>
+
+    <!-- Tab 1: Workbench (Default) -->
+    <section class="cd-pane" id="pane-workbench" role="tabpanel" aria-labelledby="tab-workbench">
+      <!-- Remote Browser URL Direct Bar -->
+      <div class="cd-card cd-block">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_url_bar">远程浏览器网址直达</span>
+          <span class="cd-block-hint" id="url-bar-hint" data-i18n="url_bar_hint">休眠时自动唤醒</span>
+        </div>
+        <form class="cd-url-form" id="panel-url-form" autocomplete="off">
+          <input type="text" class="cd-input" id="panel-url-input" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_url" placeholder="输入网址回车直达（如 github.com）">
+          <button type="submit" class="cd-btn cd-btn-primary cd-btn-compact" id="panel-url-go" data-i18n="btn_go">直达</button>
+        </form>
+      </div>
+
+      <!-- Quick Resolution 2x3 Grid -->
+      <div class="cd-card cd-block">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_resolution">快捷分辨率</span>
+          <span class="cd-block-hint" id="res-mode-hint" data-i18n="res_hint_live">运行中无重启热切</span>
+        </div>
+        <div class="cd-res-grid" id="panel-res-grid"></div>
+      </div>
+
+      <!-- Common Actions 2x2 Grid -->
+      <div class="cd-card cd-block">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_actions">常用操作</span>
+        </div>
+        <div class="cd-action-grid">
+          <button type="button" class="cd-tile-btn" id="btn-act-save">
+            <span class="cd-tile-title" data-i18n="act_save">立即加密存档</span>
+            <span class="cd-tile-sub" data-i18n="act_save_sub">推送当前桌面快照</span>
+          </button>
+          <button type="button" class="cd-tile-btn" id="btn-act-archives" aria-expanded="false">
+            <span class="cd-tile-title" data-i18n="act_archives">存档快照历史</span>
+            <span class="cd-tile-sub" data-i18n="act_archives_sub">展开查看远端快照</span>
+          </button>
+          <button type="button" class="cd-tile-btn" id="btn-act-doctor">
+            <span class="cd-tile-title" data-i18n="act_doctor">运行体检</span>
+            <span class="cd-tile-sub" data-i18n="act_doctor_sub">检查凭证与实例</span>
+          </button>
+          <button type="button" class="cd-tile-btn" id="btn-act-sync">
+            <span class="cd-tile-title" data-i18n="act_sync">同步配置刷新</span>
+            <span class="cd-tile-sub" data-i18n="act_sync_sub">重载档案与状态</span>
+          </button>
+        </div>
+
+        <!-- Inline Collapsible Archive History Drawer -->
+        <div class="cd-inline-drawer" id="archives-drawer" hidden>
+          <div class="cd-drawer-head">
+            <span class="cd-drawer-title" id="archives-drawer-title" data-i18n="archives_title">远端加密快照</span>
+            <button type="button" class="cd-close-x" id="btn-close-archives" aria-label="收起">×</button>
+          </div>
+          <div class="cd-archive-list" id="archives-list"></div>
+        </div>
+
+        <!-- Inline Doctor Results Drawer -->
+        <div class="cd-inline-drawer" id="doctor-drawer" hidden>
+          <div class="cd-drawer-head">
+            <span class="cd-drawer-title" id="doctor-drawer-title" data-i18n="doctor_title">体检报告</span>
+            <button type="button" class="cd-close-x" id="btn-close-doctor" aria-label="收起">×</button>
+          </div>
+          <div class="cd-doctor-list" id="doctor-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: New / Zero-CLI One-Click Private Repo Init -->
+    <section class="cd-pane" id="pane-create" role="tabpanel" aria-labelledby="tab-create" hidden>
+      <!-- Dual-Backend Credential Readiness Badges -->
+      <div class="cd-card cd-block">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_cred_status">双后端凭证就绪态</span>
+          <button type="button" class="cd-mini-link" id="btn-recheck-creds" data-i18n="btn_recheck">重新检测</button>
+        </div>
+        <div class="cd-cred-row">
+          <span class="cd-cred-badge" id="cred-badge-cnb">CNB 令牌 …</span>
+          <span class="cd-cred-badge" id="cred-badge-gh">GitHub gh/PAT …</span>
+        </div>
+        <p class="cd-cred-tip" id="cred-missing-tip" hidden></p>
+      </div>
+
+      <!-- Compact Vertical One-Click Init Form -->
+      <form class="cd-card cd-block cd-create-form" id="panel-init-form">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_init_form">零 CLI 一键建仓</span>
+          <span class="cd-block-hint" data-i18n="init_form_hint">自动生成并同步密钥</span>
+        </div>
+
+        <label class="cd-field">
+          <span class="cd-field-label" data-i18n="f_backend">云端后端</span>
+          <select class="cd-select" id="init-backend">
+            <option value="cnb" data-i18n="opt_backend_cnb">CNB（国内直连）</option>
+            <option value="github" data-i18n="opt_backend_gh">GitHub Codespaces（海外）</option>
+          </select>
+        </label>
+
+        <label class="cd-field">
+          <span class="cd-field-label" data-i18n="f_owner">组织 / 用户名 (Owner)</span>
+          <div class="cd-inline-input">
+            <input type="text" class="cd-input" id="init-owner" required autocomplete="off" spellcheck="false" placeholder="your-org">
+            <button type="button" class="cd-btn cd-btn-secondary cd-btn-compact" id="btn-discover-owner" data-i18n="btn_discover">自动识别</button>
+          </div>
+        </label>
+
+        <label class="cd-field">
+          <span class="cd-field-label" data-i18n="f_repo">私有仓名称</span>
+          <input type="text" class="cd-input" id="init-repo" required autocomplete="off" spellcheck="false" value="clouddive-desktop">
+        </label>
+
+        <label class="cd-field">
+          <span class="cd-field-label" data-i18n="f_profile">档案 ID</span>
+          <input type="text" class="cd-input" id="init-profile" required autocomplete="off" spellcheck="false" value="cindy-desktop">
+        </label>
+
+        <div class="cd-field-pair">
+          <label class="cd-field">
+            <span class="cd-field-label" data-i18n="f_cpus">CPU 核数</span>
+            <select class="cd-select" id="init-cpus">
+              <option value="2" data-i18n="opt_cpu_2">2 核</option>
+              <option value="4" selected data-i18n="opt_cpu_4">4 核</option>
+              <option value="8" data-i18n="opt_cpu_8">8 核</option>
+              <option value="16" data-i18n="opt_cpu_16">16 核</option>
+            </select>
+          </label>
+          <label class="cd-field">
+            <span class="cd-field-label" data-i18n="f_resolution">默认分辨率</span>
+            <select class="cd-select" id="init-resolution">
+              <option value="1920x1080" selected>1920×1080</option>
+              <option value="1280x800">1280×800</option>
+              <option value="1440x900">1440×900</option>
+              <option value="1600x900">1600×900</option>
+              <option value="1920x1200">1920×1200</option>
+              <option value="2560x1440">2560×1440</option>
+              <option value="auto">auto</option>
+            </select>
+          </label>
+        </div>
+
+        <button type="submit" class="cd-btn cd-btn-primary cd-btn-block" id="btn-init-submit" data-i18n="btn_init_submit">一键创建并初始化私有仓</button>
+      </form>
+    </section>
+
+    <!-- Tab 3: Core Dynamic Preferences & Independent Plugin Home / Vault -->
+    <section class="cd-pane" id="pane-prefs" role="tabpanel" aria-labelledby="tab-prefs" hidden>
+      <div class="cd-card cd-block">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_prefs">核心动态偏好</span>
+          <span class="cd-sync-toast" id="prefs-toast" aria-live="polite"></span>
+        </div>
+
+        <div class="cd-pref-list">
+          <label class="cd-pref-row">
+            <span class="cd-pref-label" data-i18n="pref_backend">默认后端</span>
+            <select class="cd-select cd-select-compact" id="pref-backend">
+              <option value="cnb">CNB</option>
+              <option value="github">GitHub</option>
+            </select>
+          </label>
+
+          <label class="cd-pref-row">
+            <span class="cd-pref-label" data-i18n="pref_resolution">默认分辨率</span>
+            <select class="cd-select cd-select-compact" id="pref-resolution">
+              <option value="1920x1080">1920×1080</option>
+              <option value="1280x800">1280×800</option>
+              <option value="1440x900">1440×900</option>
+              <option value="1600x900">1600×900</option>
+              <option value="1920x1200">1920×1200</option>
+              <option value="2560x1440">2560×1440</option>
+              <option value="auto">auto</option>
+            </select>
+          </label>
+
+          <label class="cd-pref-row">
+            <span class="cd-pref-label" data-i18n="pref_cpus">默认 CPU 核数</span>
+            <select class="cd-select cd-select-compact" id="pref-cpus">
+              <option value="2" data-i18n="opt_cpu_2">2 核</option>
+              <option value="4" data-i18n="opt_cpu_4">4 核</option>
+              <option value="8" data-i18n="opt_cpu_8">8 核</option>
+              <option value="16" data-i18n="opt_cpu_16">16 核</option>
+            </select>
+          </label>
+
+          <label class="cd-pref-row">
+            <span class="cd-pref-label" data-i18n="pref_viewer_mode">画面打开方式</span>
+            <select class="cd-select cd-select-compact" id="pref-viewer-mode">
+              <option value="sidebar" data-i18n="opt_sidebar">右侧栏内嵌</option>
+              <option value="card" data-i18n="opt_card">仅对话卡片</option>
+            </select>
+          </label>
+
+          <label class="cd-pref-row">
+            <span class="cd-pref-label" data-i18n="pref_strategy">多任务策略</span>
+            <select class="cd-select cd-select-compact" id="pref-strategy">
+              <option value="default" data-i18n="opt_strat_default">默认档案</option>
+              <option value="by-workdir" data-i18n="opt_strat_workdir">按目录匹配</option>
+              <option value="by-session" data-i18n="opt_strat_session">按会话匹配</option>
+            </select>
+          </label>
+
+          <label class="cd-toggle-row">
+            <span class="cd-toggle-text">
+              <span class="cd-pref-label" data-i18n="pref_handoff">登录交接自动展栏</span>
+              <span class="cd-pref-sub" data-i18n="pref_handoff_sub">扫码或验证码时自动展开右侧栏</span>
+            </span>
+            <input type="checkbox" class="cd-switch" id="pref-auto-handoff" checked>
+          </label>
+
+          <label class="cd-toggle-row">
+            <span class="cd-toggle-text">
+              <span class="cd-pref-label" data-i18n="pref_overlay">AI 光标标注</span>
+              <span class="cd-pref-sub" data-i18n="pref_overlay_sub">操控桌面时显示滑行光标并实时同步</span>
+            </span>
+            <input type="checkbox" class="cd-switch" id="pref-auto-overlay" checked>
+          </label>
+        </div>
+      </div>
+
+      <!-- Compact Independent Plugin Directory & Vault Provider Status -->
+      <div class="cd-card cd-block cd-home-card">
+        <div class="cd-block-head">
+          <span class="cd-block-label" data-i18n="sec_plugin_home">独立插件目录与 Vault</span>
+          <span class="cd-badge" id="pill-home-state">…</span>
+        </div>
+        <div class="cd-home-meta">
+          <div class="cd-home-line">
+            <span class="cd-home-k" data-i18n="home_dir_label">目录</span>
+            <code class="cd-code" id="home-dir-path">~/.clouddive-plugin</code>
+          </div>
+          <div class="cd-home-line">
+            <span class="cd-home-k" data-i18n="home_vault_label">Vault</span>
+            <span class="cd-home-v">
+              <span id="home-vault-provider">cindy-vault</span>
+              <span class="cd-badge" id="pill-vault-state">…</span>
+            </span>
+          </div>
+        </div>
+        <div class="cd-home-actions">
+          <button type="button" class="cd-btn cd-btn-secondary cd-btn-compact" id="btn-init-home" data-i18n="btn_init_home">一键初始化目录</button>
+          <button type="button" class="cd-btn cd-btn-ghost cd-btn-compact" id="btn-check-vault" data-i18n="btn_check_vault">检查 Vault</button>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script src="/ui/panel.js"></script>
+</body>
+</html>

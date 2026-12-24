@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Pluggable VaultProvider Abstraction (v1.2.0)
+// Independent CloudDive Cindy Plugin Home & Pluggable VaultProvider Abstraction (v1.3.0)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -291,7 +291,7 @@ function sanitizeProfileEntry(raw) {
   return out;
 }
 
-function initPluginHome({ pluginHome, pluginVersion = '1.2.0' } = {}) {
+function initPluginHome({ pluginHome, pluginVersion = '1.3.0' } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   ensureDirStrict(homePath, 0o700);
   const homeReal = fs.realpathSync(homePath);
@@ -331,7 +331,7 @@ function initPluginHome({ pluginHome, pluginVersion = '1.2.0' } = {}) {
   const manifestDoc = {
     schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
     pluginId: PLUGIN_ID,
-    pluginVersion: String(pluginVersion || '1.2.0'),
+    pluginVersion: String(pluginVersion || '1.3.0'),
     activeVaultProvider: activeProvider,
     layout: {
       profiles: 'profiles',
@@ -361,7 +361,7 @@ function initPluginHome({ pluginHome, pluginVersion = '1.2.0' } = {}) {
   };
 }
 
-function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '1.2.0' } = {}) {
+function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '1.3.0' } = {}) {
   const initRes = initPluginHome({ pluginHome, pluginVersion });
   const homeReal = initRes.path;
   const sanitized = [];
@@ -1139,7 +1139,7 @@ function redactVaultSummary(raw) {
   };
 }
 
-async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '1.2.0', hostSecrets = null, passphrase } = {}) {
+async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '1.3.0', hostSecrets = null, passphrase } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   if (ensureInit) {
     initPluginHome({ pluginHome: homePath, pluginVersion });
