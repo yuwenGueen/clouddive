@@ -1,4 +1,4 @@
-# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v1.4.0)
+# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.0)
 
 # CloudDive 插件独立本机目录与多隔离 Vault 域接入契约
 
@@ -17,7 +17,7 @@ This document specifies the standalone local filesystem layout of the **CloudDiv
   - Directories (`<pluginHome>`, `profiles/`, `vaults/`, `vaults/<scope>/`, `state/`): **`0700`**
   - Sensitive metadata, keyfiles & encrypted files (`manifest.json`, `profiles/index.json`, `vaults/<scope>/provider.json`, `vaults/<scope>/.master.key`, `vaults/<scope>/secrets.enc`): **`0600`**
 - **Confinement / 路径防逃逸**：Every path resolved by `node/vault-provider.cjs` is checked via `fs.realpathSync` + per-segment symlink verification. Path traversal (`..`) and symlinks escaping `<pluginHome>` or a scope's own `vaults/<scope>/` directory are unconditionally rejected.
-- **v1 Backward Compatibility / v1 平滑兼容**：If a v1.2/v1.3 home contains `vault/provider.json` without `vaults/default/provider.json`, it is automatically read as the `default` scope (and preserved when upgrading to schema v2 via `plugin/init_home`).
+- **v1 Backward Compatibility / v1 平滑兼容**：If a legacy home contains `vault/provider.json` without `vaults/default/provider.json`, it is automatically read as the `default` scope (and preserved when upgrading to schema v2 via `plugin/init_home`).
 
 ```text
 ~/.clouddive-plugin/                # 0700 (or $CLOUDDIVE_PLUGIN_HOME)
@@ -40,7 +40,7 @@ This document specifies the standalone local filesystem layout of the **CloudDiv
 {
   "schemaVersion": 2,
   "pluginId": "clouddive",
-  "pluginVersion": "1.4.0",
+  "pluginVersion": "0.5.0",
   "defaultVaultScope": "default",
   "activeVaultProvider": "cindy-vault",
   "layout": {
@@ -155,7 +155,7 @@ The global `default` scope **always defaults to `cindy-vault`**. Isolated scopes
 
 ### Mode D: `local-vault` → `exec-bridge` (Allowlisted Local Adapter Binary, Off by Default)
 
-Same allowlist & `shell: false` contract as v1.2, now passing `scope` in both JSON stdin payload and `CLOUDDIVE_VAULT_SCOPE` env var.
+Same allowlist & `shell: false` contract, passing `scope` in both JSON stdin payload and `CLOUDDIVE_VAULT_SCOPE` env var.
 
 ---
 
@@ -164,4 +164,4 @@ Same allowlist & `shell: false` contract as v1.2, now passing `scope` in both JS
 1. **Hardcoded HTTPS Host Allowlist**: `vault/proxy_fetch` permits ONLY the exact same 4 hosts declared in `ghost.json` (`https://api.cnb.cool`, `https://api.github.com`, `https://*.cnb.run`, `https://*.app.github.dev`). Plain `http://`, arbitrary external hosts, non-443 ports, and embedded URL credentials are refused with `PROXY_HOST_FORBIDDEN`.
 2. **No Host/Auth Header Spoofing & No Redirects**: Custom `Host` (`PROXY_HOST_HEADER_FORBIDDEN`), caller-supplied `Authorization` (`PROXY_AUTH_HEADER_FORBIDDEN`), and all `3xx` HTTP redirects (`PROXY_REDIRECT_FORBIDDEN`) are unconditionally rejected.
 3. **Zero Plaintext Leakage**: Credentials are read and injected strictly inside `node/worker.cjs` and scrubbed via `sanitizeSecretText` from response bodies, headers, and errors. Plaintext tokens NEVER return to `main.js`, `/kv`, UI state, AI tool outputs, or stdout/stderr.
-4. **Zero Permission Expansion**: Multi-scope isolated Vaults require zero new manifest permissions compared to v1.3.0.
+4. **Zero Permission Expansion**: Multi-scope isolated Vaults, account repo discovery, and lossless remote secret adoption require zero new manifest permissions.

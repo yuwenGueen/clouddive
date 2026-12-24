@@ -1,4 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, navigator, document */
+// CloudDive Cindy Plugin Settings v0.5.0
 (function () {
   const CHANNEL_NAME = 'clouddive-plugin-v1';
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -11,8 +12,18 @@
       btn_switch_cnb: '切换默认到 CNB',
       btn_switch_github: '切换默认到 GitHub',
       btn_active_backend: '当前默认后端',
-      sec_init: '一键初始化私有运行仓',
-      sec_init_desc: '无需安装任何命令行工具：2 步完成开机——先保存 CNB 令牌（或 GitHub 凭证），再一键创建或复用私有仓并自动同步网关口令与存档密钥。',
+      sec_init: '3 步接入已有私有仓或新建私有仓',
+      sec_init_desc: '无需安装任何命令行工具：选 CNB（推荐）或 GitHub → 连一次默认令牌自动复用 → 自动拉取我的组织与私有仓，一键无损接入或新建私有仓。',
+      btn_refresh_repos: '拉取我的组织与私有仓',
+      mode_attach: '接入已有仓库',
+      mode_create: '新建私有仓',
+      btn_discover_iso: '用该独立令牌拉取仓库',
+      f_secret_adoption: '密钥续接方式',
+      f_user_api_token: '粘贴该仓原有 CLOUDDIVE_API_TOKEN',
+      ph_user_api_token: '至少 16 位；仅写入本地保险库，不改远端',
+      btn_attach_submit: '一键安全接入',
+      btn_attach_init_submit: '初始化模板并接入',
+      btn_attaching: '正在安全接入…',
       f_owner: '组织 / 用户名 (Owner)',
       btn_discover: '自动识别',
       btn_discovering: '识别中…',
@@ -50,7 +61,7 @@
       btn_doctor_running: '正在体检…',
       secret_cnb_label: 'CNB 访问令牌 (CNB_TOKEN)',
       secret_cnb_hint: '勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；一键建仓请加选 group-resource:rw。',
-      secret_cnb_git_upgrade: '已保留 v1.0 令牌；如需一键建仓或自动更新 .cnb.yml 核数，请在此重新粘贴保存一次以启用 Git 同步绑定。',
+      secret_cnb_git_upgrade: '已保留旧版令牌；如需一键建仓、读取远端密钥或自动更新 .cnb.yml 核数，请在此重新粘贴保存一次以启用 Git 同步绑定。',
       ph_secret_token: '粘贴令牌后点击保存',
       btn_save: '保存',
       btn_clear: '清除',
@@ -148,8 +159,18 @@
       btn_switch_cnb: 'Use CNB as Default',
       btn_switch_github: 'Use GitHub as Default',
       btn_active_backend: 'Active Default',
-      sec_init: 'One-Click Private Runner Setup',
-      sec_init_desc: 'No CLI installation needed: 2 quick steps — save your CNB token (or GitHub credentials), then create/verify a Private repo and sync gateway & archive secrets automatically.',
+      sec_init: '3-Step Attach Existing or Create Private Repo',
+      sec_init_desc: 'Zero CLI required: choose CNB (recommended) or GitHub → connect token once (reused by default) → auto-discover your orgs & private repos to attach safely or create a new one.',
+      btn_refresh_repos: 'Fetch Orgs & Private Repos',
+      mode_attach: 'Attach Existing',
+      mode_create: 'Create New Private',
+      btn_discover_iso: 'Fetch Repos w/ Token',
+      f_secret_adoption: 'Secret Adoption Mode',
+      f_user_api_token: 'Paste existing CLOUDDIVE_API_TOKEN',
+      ph_user_api_token: '>= 16 chars; stored locally only, remote untouched',
+      btn_attach_submit: 'Attach Safely',
+      btn_attach_init_submit: 'Initialize & Attach',
+      btn_attaching: 'Attaching…',
       f_owner: 'Owner / Org',
       btn_discover: 'Auto-Detect',
       btn_discovering: 'Detecting…',
@@ -187,7 +208,7 @@
       btn_doctor_running: 'Checking…',
       secret_cnb_label: 'CNB Token (CNB_TOKEN)',
       secret_cnb_hint: 'Select repo-basic-info:r, repo-code:rw, repo-release:rw, repo-cnb-trigger:rw, repo-cnb-detail:r, repo-cnb-history:r, account-engage:rw; add group-resource:rw for auto repo creation.',
-      secret_cnb_git_upgrade: 'v1.0 token retained. Re-save once here to enable zero-CLI Git bootstrap and automatic .cnb.yml CPU patching.',
+      secret_cnb_git_upgrade: 'Legacy token retained. Re-save once here to enable zero-CLI Git bootstrap, remote secret inspection, and automatic .cnb.yml CPU patching.',
       ph_secret_token: 'Paste token and click Save',
       btn_save: 'Save',
       btn_clear: 'Clear',
@@ -287,6 +308,12 @@
   let lastPluginHomeInfo = null;
   let lastPluginHomeError = '';
   let initScopeManuallyEdited = false;
+  let setWizardMode = 'create';
+  let setDiscoveryCache = { cnb: null, github: null };
+  let setSelectedAttachSlug = '';
+  let setSelectedInspect = null;
+  let setDiscoverSeq = 0;
+  let setInspectSeq = 0;
   let kvState = {
     default_backend: 'cnb',
     default_resolution: '1920x1080',
@@ -1060,14 +1087,335 @@
     }
   }
 
+  function setSettingsMode(nextMode) {
+    setWizardMode = nextMode === 'attach' ? 'attach' : 'create';
+    const tabA = document.getElementById('set-mode-attach');
+    const tabC = document.getElementById('set-mode-create');
+    const paneA = document.getElementById('set-attach-pane');
+    const formC = document.getElementById('init-form');
+    if (tabA) {
+      tabA.classList.toggle('is-active', setWizardMode === 'attach');
+      tabA.setAttribute('aria-selected', setWizardMode === 'attach' ? 'true' : 'false');
+    }
+    if (tabC) {
+      tabC.classList.toggle('is-active', setWizardMode === 'create');
+      tabC.setAttribute('aria-selected', setWizardMode === 'create' ? 'true' : 'false');
+    }
+    if (paneA) paneA.hidden = setWizardMode !== 'attach';
+    if (formC) formC.hidden = setWizardMode !== 'create';
+  }
+
+  function renderSettingsAttachConfirm() {
+    const form = document.getElementById('set-attach-form');
+    if (!form) return;
+    const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+    const cached = setDiscoveryCache[backend];
+    const repo = (cached?.repos || []).find((r) => r.slug === setSelectedAttachSlug);
+    if (!repo || repo.alreadyBoundProfileId) {
+      form.hidden = true;
+      return;
+    }
+    form.hidden = false;
+    const pack = langPack();
+    const zh = /^zh\b/i.test(locale);
+    const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
+    const slugEl = document.getElementById('set-attach-slug');
+    if (slugEl) slugEl.textContent = repo.slug;
+
+    const adoptWrap = document.getElementById('set-attach-adopt-wrap');
+    const modeSel = document.getElementById('set-attach-adoption-mode');
+    const tokWrap = document.getElementById('set-attach-user-tok-wrap');
+    const hintEl = document.getElementById('set-attach-hint');
+    const btn = document.getElementById('btn-set-attach-submit');
+
+    if (!repo.isCloudDive) {
+      if (adoptWrap) adoptWrap.hidden = true;
+      if (tokWrap) tokWrap.hidden = true;
+      if (hintEl) hintEl.textContent = zh ? '该私有仓尚未初始化 CloudDive 模板，接入时将写入启动配置并同步密钥。' : 'Private repo has no CloudDive templates yet; attaching will bootstrap templates & sync secrets.';
+      if (btn) btn.textContent = pack.btn_attach_init_submit;
+      return;
+    }
+
+    if (adoptWrap) adoptWrap.hidden = false;
+    if (btn) btn.textContent = pack.btn_attach_submit;
+    if (!modeSel) return;
+
+    const prev = modeSel.value;
+    modeSel.textContent = '';
+    const opts = [];
+    if (backend === 'cnb') {
+      const sec = setSelectedInspect?.secretsInspect;
+      const matched = Boolean(!isIso && sec?.exists && sec?.hasApiToken && sec?.matchesLocalGatewayToken);
+      if (matched) opts.push(['inherit-global', zh ? '沿用全局 Vault 无损绑定（指纹一致 · 推荐）' : 'Bind w/ Global Vault (Matched · Recommended)']);
+      opts.push(['adopt-isolated', zh ? '独立 Vault 无损承接原密钥（推荐 · 不改远端）' : 'Adopt into Isolated Vault (Recommended · Zero Remote Edits)']);
+      if (!isIso) opts.push(['sync-api-token-only', zh ? '仅同步本地全局网关口令（保留存档密钥不动）' : 'Sync API Token Only (Keep Remote Archive Key)']);
+      opts.push(['user-supplied-token', zh ? '手动粘贴该仓原有 CLOUDDIVE_API_TOKEN' : 'Paste Existing CLOUDDIVE_API_TOKEN']);
+      for (const [v, lbl] of opts) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = lbl;
+        modeSel.appendChild(o);
+      }
+      modeSel.value = prev && opts.some(([v]) => v === prev) ? prev : matched ? 'inherit-global' : 'adopt-isolated';
+    } else {
+      const hasGw = Boolean(secretsStatus.clouddive_api_token?.saved);
+      if (!isIso && hasGw) opts.push(['reuse-local', zh ? '沿用本地网关口令直接绑定（不改远端）' : 'Reuse Local Gateway Token (Remote Untouched)']);
+      opts.push(['user-supplied-token', zh ? '粘贴该仓原有 CLOUDDIVE_API_TOKEN（不改远端）' : 'Paste Existing CLOUDDIVE_API_TOKEN']);
+      opts.push(['sync-api-token-only', zh ? '仅同步新 CLOUDDIVE_API_TOKEN（不动存档密钥）' : 'Sync CLOUDDIVE_API_TOKEN Only (Keep Archive Key)']);
+      for (const [v, lbl] of opts) {
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = lbl;
+        modeSel.appendChild(o);
+      }
+      modeSel.value = prev && opts.some(([v]) => v === prev) ? prev : !isIso && hasGw ? 'reuse-local' : 'user-supplied-token';
+    }
+    if (tokWrap) tokWrap.hidden = modeSel.value !== 'user-supplied-token';
+    if (hintEl) {
+      hintEl.textContent = zh
+        ? '接入已有仓绝不覆盖 .cnb.yml / devcontainer.json，也绝不覆写远端 CLOUDDIVE_ARCHIVE_KEY。'
+        : 'Attaching never overwrites .cnb.yml / devcontainer.json or remote CLOUDDIVE_ARCHIVE_KEY.';
+    }
+  }
+
+  function renderSettingsDiscovery() {
+    const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+    const cached = setDiscoveryCache[backend];
+    const wrap = document.getElementById('set-discover-wrap');
+    const statusEl = document.getElementById('set-discover-status');
+    const countEl = document.getElementById('set-attach-count');
+    const listEl = document.getElementById('set-attach-repo-list');
+    if (!wrap) return;
+    if (!cached) {
+      wrap.hidden = true;
+      setSettingsMode('create');
+      return;
+    }
+    wrap.hidden = false;
+    const zh = /^zh\b/i.test(locale);
+    const repos = Array.isArray(cached.repos) ? cached.repos : [];
+    const unboundCd = repos.filter((r) => r.isCloudDive && !r.alreadyBoundProfileId).length;
+    if (countEl) {
+      countEl.hidden = repos.length === 0;
+      countEl.textContent = String(repos.length);
+    }
+    if (statusEl) {
+      const login = cached.account?.login ? `@${cached.account.login} · ` : '';
+      statusEl.textContent = zh
+        ? `${login}已发现 ${repos.length} 个私有仓${unboundCd > 0 ? `（含 ${unboundCd} 个未绑定 CloudDive 仓）` : ''}`
+        : `${login}Found ${repos.length} private repo(s)${unboundCd > 0 ? ` (${unboundCd} unbound CloudDive)` : ''}`;
+    }
+    const ownerInput = document.getElementById('init-owner');
+    if (ownerInput && !ownerInput.value.trim() && cached.suggestedOwner) {
+      ownerInput.value = cached.suggestedOwner;
+    }
+    if (listEl) {
+      listEl.textContent = '';
+      for (const r of repos) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `cd-repo-item ${setSelectedAttachSlug === r.slug ? 'is-selected' : ''}`;
+        const top = document.createElement('div');
+        top.className = 'cd-secret-top';
+        top.style.width = '100%';
+        const slugEl = document.createElement('strong');
+        slugEl.textContent = r.slug;
+        top.appendChild(slugEl);
+        const pill = document.createElement('span');
+        pill.className = `cd-pill ${r.alreadyBoundProfileId ? 'cd-pill-ok' : r.isCloudDive ? 'cd-pill-brand' : ''}`;
+        pill.textContent = r.alreadyBoundProfileId ? (zh ? `已绑定 · ${r.alreadyBoundProfileId}` : `Bound · ${r.alreadyBoundProfileId}`) : r.isCloudDive ? 'CloudDive' : 'Private';
+        top.appendChild(pill);
+        btn.appendChild(top);
+        const sub = document.createElement('div');
+        sub.className = 'cd-hint cd-hint-tight';
+        sub.textContent = [r.detected?.cpus ? `${r.detected.cpus}c` : '', r.detected?.resolution || '', r.detected?.secretsFile || ''].filter(Boolean).join(' · ');
+        if (sub.textContent) btn.appendChild(sub);
+        btn.addEventListener('click', () => {
+          setSelectedAttachSlug = r.slug;
+          setSelectedInspect = null;
+          const pidEl = document.getElementById('set-attach-profile-id');
+          if (pidEl) pidEl.value = `${backend}-${r.name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48);
+          renderSettingsDiscovery();
+          if (r.isCloudDive && !r.alreadyBoundProfileId) void inspectSettingsRepo(r);
+        });
+        listEl.appendChild(btn);
+      }
+    }
+    setSettingsMode(setWizardMode);
+    renderSettingsAttachConfirm();
+  }
+
+  async function inspectSettingsRepo(repo) {
+    const seq = ++setInspectSeq;
+    const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+    const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
+    const isoTok = isIso ? String(document.getElementById('init-vault-token')?.value || '').trim() : '';
+    try {
+      const res = await rpcCall(
+        'ui/inspect_existing_repo',
+        {
+          backend,
+          repo: repo.slug,
+          branch: repo.branch || 'main',
+          ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
+          ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
+          ...(isoTok ? { ephemeralToken: isoTok } : {}),
+        },
+        35000,
+      );
+      if (seq !== setInspectSeq) return;
+      setSelectedInspect = res;
+      renderSettingsAttachConfirm();
+    } catch {}
+  }
+
+  async function discoverSettingsAccountRepos({ ephemeralToken = '' } = {}) {
+    const seq = ++setDiscoverSeq;
+    const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+    const initOutput = document.getElementById('init-output');
+    try {
+      const res = await rpcCall('ui/discover_account_repos', { backend, ...(ephemeralToken ? { ephemeralToken } : {}) }, 35000);
+      if (seq !== setDiscoverSeq) return;
+      setDiscoveryCache[backend] = res;
+      const firstCd = (res?.repos || []).find((r) => r.isCloudDive && !r.alreadyBoundProfileId);
+      setWizardMode = firstCd ? 'attach' : 'create';
+      if (firstCd) {
+        setSelectedAttachSlug = firstCd.slug;
+        const pidEl = document.getElementById('set-attach-profile-id');
+        if (pidEl) pidEl.value = `${backend}-${firstCd.name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48);
+        void inspectSettingsRepo(firstCd);
+      }
+      renderSettingsDiscovery();
+    } catch (err) {
+      if (seq !== setDiscoverSeq) return;
+      if (initOutput) {
+        initOutput.hidden = false;
+        initOutput.className = 'cd-banner cd-banner-err';
+        initOutput.textContent = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+
   function bindEvents() {
     document.getElementById('btn-use-cnb')?.addEventListener('click', () => switchDefaultBackend('cnb'));
     document.getElementById('btn-use-github')?.addEventListener('click', () => switchDefaultBackend('github'));
-    document.getElementById('init-backend')?.addEventListener('change', syncInitBackendVisibility);
+    document.getElementById('init-backend')?.addEventListener('change', () => {
+      syncInitBackendVisibility();
+      setSelectedAttachSlug = '';
+      setSelectedInspect = null;
+      renderSettingsDiscovery();
+    });
     document.getElementById('init-vault-isolated')?.addEventListener('change', syncInitBackendVisibility);
     document.getElementById('init-vault-mode')?.addEventListener('change', syncInitBackendVisibility);
     document.getElementById('init-profile-id')?.addEventListener('input', syncInitBackendVisibility);
     document.getElementById('init-vault-scope')?.addEventListener('input', () => { initScopeManuallyEdited = true; });
+    document.getElementById('set-mode-attach')?.addEventListener('click', () => setSettingsMode('attach'));
+    document.getElementById('set-mode-create')?.addEventListener('click', () => setSettingsMode('create'));
+    document.getElementById('set-attach-adoption-mode')?.addEventListener('change', () => {
+      const wrap = document.getElementById('set-attach-user-tok-wrap');
+      if (wrap) wrap.hidden = document.getElementById('set-attach-adoption-mode')?.value !== 'user-supplied-token';
+    });
+    document.getElementById('btn-discover-repos')?.addEventListener('click', () => {
+      const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
+      const tok = isIso ? String(document.getElementById('init-vault-token')?.value || '').trim() : '';
+      if (isIso && !tok) {
+        const out = document.getElementById('init-output');
+        if (out) { out.hidden = false; out.className = 'cd-banner cd-banner-warn'; out.textContent = langPack().msg_need_iso_token; }
+        return;
+      }
+      void discoverSettingsAccountRepos({ ephemeralToken: tok });
+    });
+    document.getElementById('btn-discover-iso')?.addEventListener('click', () => {
+      const tok = String(document.getElementById('init-vault-token')?.value || '').trim();
+      if (!tok) {
+        const out = document.getElementById('init-output');
+        if (out) { out.hidden = false; out.className = 'cd-banner cd-banner-warn'; out.textContent = langPack().msg_need_iso_token; }
+        return;
+      }
+      void discoverSettingsAccountRepos({ ephemeralToken: tok });
+    });
+    document.getElementById('set-attach-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+      const cached = setDiscoveryCache[backend];
+      const repo = (cached?.repos || []).find((r) => r.slug === setSelectedAttachSlug);
+      if (!repo || repo.alreadyBoundProfileId) return;
+      const pack = langPack();
+      const initOutput = document.getElementById('init-output');
+      const btn = document.getElementById('btn-set-attach-submit');
+      const profileId = String(document.getElementById('set-attach-profile-id')?.value || '').trim();
+      if (!profileId) return;
+      const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
+      const vaultProviderMode = document.getElementById('init-vault-mode')?.value === 'local-http' ? 'local-http' : 'file-encrypted';
+      const vaultScope = isIso ? String(document.getElementById('init-vault-scope')?.value || '').trim() || deriveScopeSlug(profileId) : '';
+      const tokEl = document.getElementById('init-vault-token');
+      const vaultPlatformToken = isIso && vaultProviderMode === 'file-encrypted' ? String(tokEl?.value || '').trim() : '';
+      const vaultEndpoint = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('init-vault-endpoint')?.value || '').trim() : '';
+      const vaultTokenEnv = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('init-vault-token-env')?.value || '').trim() : '';
+      const adoptionMode = repo.isCloudDive ? String(document.getElementById('set-attach-adoption-mode')?.value || 'auto') : 'auto';
+      const userTokEl = document.getElementById('set-attach-user-token');
+      const userApiToken = adoptionMode === 'user-supplied-token' ? String(userTokEl?.value || '').trim() : '';
+
+      if (btn) { btn.disabled = true; btn.textContent = pack.btn_attaching; }
+      try {
+        if (repo.isCloudDive && adoptionMode === 'user-supplied-token' && !isIso) {
+          if (userApiToken.length < 16) throw new Error('CLOUDDIVE_API_TOKEN >= 16 chars required');
+          await saveSecret('clouddive_api_token', userApiToken);
+        } else if (repo.isCloudDive && adoptionMode === 'sync-api-token-only' && !isIso) {
+          await refreshSecrets();
+          if (!secretsStatus.clouddive_api_token?.saved || !secretsStatus.gateway_sync_token?.saved) {
+            await saveSecret('clouddive_api_token', generateStrongToken(24));
+          }
+        }
+        const res = await rpcCall(
+          'ui/attach_existing_repo',
+          {
+            backend,
+            repo: repo.slug,
+            branch: repo.branch || 'main',
+            profileId,
+            setDefault: true,
+            ...(repo.isCloudDive
+              ? {
+                  secretAdoptionMode: adoptionMode,
+                  ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
+                  ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
+                  ...(isIso && userApiToken ? { userApiToken } : {}),
+                }
+              : { confirmInitEmpty: true, cpus: 4, resolution: '1920x1080' }),
+            ...(isIso
+              ? {
+                  vaultMode: 'isolated',
+                  vaultScope,
+                  vaultProviderMode,
+                  ...(vaultPlatformToken ? { vaultPlatformToken } : {}),
+                  ...(vaultEndpoint ? { vaultEndpoint, vaultTokenEnv } : {}),
+                }
+              : {}),
+          },
+          90000,
+        );
+        if (userTokEl) userTokEl.value = '';
+        if (tokEl) tokEl.value = '';
+        await Promise.all([loadKv(), refreshPluginHome()]);
+        if (initOutput) {
+          initOutput.hidden = false;
+          initOutput.className = 'cd-banner cd-banner-ok';
+          const zh = /^zh\b/i.test(locale);
+          initOutput.textContent = zh
+            ? `✓ 已安全接入 ${res.backend.toUpperCase()} 私有仓 ${res.repo}（档案 ${res.profileId}${res.vaultMode === 'isolated' ? ` · 独立 Vault: ${res.vaultScope}` : ''} · ${res.strategy}）`
+            : `✓ Safely attached ${res.backend.toUpperCase()} private repo ${res.repo} (profile ${res.profileId}${res.vaultMode === 'isolated' ? ` · Isolated Vault: ${res.vaultScope}` : ''} · ${res.strategy})`;
+        }
+      } catch (err) {
+        if (initOutput) {
+          initOutput.hidden = false;
+          initOutput.className = 'cd-banner cd-banner-err';
+          initOutput.textContent = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = pack.btn_attach_submit; }
+      }
+    });
 
     const btnDiscover = document.getElementById('btn-discover-owner');
     const ownerInput = document.getElementById('init-owner');
@@ -1251,7 +1599,13 @@
         if (!inp || !inp.value.trim()) return;
         btn.disabled = true;
         try {
-          await saveSecret(key, inp.value);
+          const ok = await saveSecret(key, inp.value);
+          if (ok && (key === 'cnb_token' || key === 'github_token')) {
+            const curBackend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+            if ((key === 'cnb_token' && curBackend === 'cnb') || (key === 'github_token' && curBackend === 'github')) {
+              void discoverSettingsAccountRepos();
+            }
+          }
         } finally {
           btn.disabled = false;
         }

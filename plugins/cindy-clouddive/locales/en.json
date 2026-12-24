@@ -1,6 +1,6 @@
 {
   "name": "CloudDive Desktop",
-  "description": "Zero-CLI persistent Linux cloud desktop and built-in remote browser in Cindy's sidebar with one-click CNB/GitHub private repo setup, 20fps HD streaming, and QR login handoff.",
+  "description": "Zero-CLI 3-step setup for a persistent Linux cloud desktop and remote browser in Cindy's sidebar with lossless CNB/GitHub private repo attach, one-click creation, and QR login handoff.",
   "whenToUse": "When the user wants a cloud browser to visit or sign into websites, drive Linux desktop apps, run isolated cloud shell commands, complete human QR/CAPTCHA handoffs, or manage CloudDive desktop instances.",
   "panel": {
     "title": "CloudDive Desktop"

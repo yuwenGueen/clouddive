@@ -547,6 +547,113 @@ html, body {
   font-weight: 500;
 }
 
+.cd-discover-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.22));
+  background: rgba(128, 128, 128, 0.045);
+}
+
+.cd-discover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cd-discover-status {
+  font-size: 12px;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.92));
+}
+
+.cd-mode-tabs {
+  display: inline-grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 4px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.22));
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.cd-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.cd-mode-tab.is-active {
+  background: var(--surface, rgba(255, 255, 255, 0.9));
+  border-color: var(--border-default, rgba(128, 128, 128, 0.2));
+  font-weight: 600;
+}
+
+.cd-mode-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(25, 73, 231, 0.14);
+  color: #2563eb;
+}
+
+.cd-attach-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cd-repo-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 7px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.cd-repo-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.24));
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cd-repo-item.is-selected {
+  border-color: #1949E7;
+  background: rgba(25, 73, 231, 0.09);
+}
+
+.cd-attach-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(25, 73, 231, 0.34);
+  background: rgba(25, 73, 231, 0.05);
+}
+
 [hidden] {
   display: none !important;
 }

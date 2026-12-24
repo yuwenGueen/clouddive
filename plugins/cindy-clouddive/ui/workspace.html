@@ -13,11 +13,11 @@
         <img class="cd-logo" src="/assets/icon.png" alt="CloudDive">
         <div>
           <h1 class="cd-h1" data-i18n="title">CloudDive 云桌面控制台</h1>
-          <p class="cd-subtitle" data-i18n="subtitle">Cindy 内置远程浏览器与 CNB / GitHub Codespaces 持久化 Linux 桌面总控台。</p>
+          <p class="cd-subtitle" data-i18n="subtitle">无需安装 CLI，3 步完成接入或建仓：选 CNB（推荐）→ 连一次令牌默认复用 → 自动发现组织与私有仓。</p>
         </div>
       </div>
       <div class="cd-header-actions">
-        <button type="button" class="cd-btn cd-btn-primary" id="btn-toggle-init" data-i18n="btn_init_toggle">+ 新建 / 初始化云桌面</button>
+        <button type="button" class="cd-btn cd-btn-primary" id="btn-toggle-init" data-i18n="btn_init_toggle">+ 接入 / 新建云桌面</button>
         <button type="button" class="cd-btn cd-btn-ghost" id="btn-refresh" data-i18n="btn_refresh">刷新状态</button>
       </div>
     </header>
@@ -32,111 +32,226 @@
       <div class="cd-backend-strip" id="backend-strip"></div>
     </section>
 
-    <!-- Inline One-Click Init Panel -->
+    <!-- 3-Step Consumer Onboarding Panel (reuses ui/discover_account_repos & ui/attach_existing_repo) -->
     <section class="cd-card cd-init-panel" id="ws-init-panel" hidden>
       <div class="cd-card-head">
-        <h2 class="cd-h2" data-i18n="init_panel_title">新建 / 初始化云桌面私有运行仓</h2>
+        <h2 class="cd-h2" data-i18n="init_panel_title">3 步接入或新建云桌面私有运行仓</h2>
         <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-init" data-i18n="btn_close">关闭</button>
       </div>
-      <form class="cd-form-grid" id="ws-init-form">
-        <label class="cd-field">
-          <span data-i18n="f_backend">云端后端</span>
-          <select class="cd-select" id="ws-init-backend">
-            <option value="cnb">CNB（国内直连）</option>
-            <option value="github">GitHub Codespaces（海外）</option>
-          </select>
-        </label>
-        <label class="cd-field">
-          <span data-i18n="f_owner">组织 / 用户名 (Owner)</span>
+
+      <input type="hidden" id="ws-init-backend" value="cnb">
+
+      <!-- Step 1: Choose Cloud Backend (CNB Recommended) -->
+      <div class="cd-step-block">
+        <div class="cd-step-head">
+          <span class="cd-step-num is-done">1</span>
+          <strong data-i18n="step1_title">选择云端后端</strong>
+        </div>
+        <div class="cd-backend-picker" role="radiogroup" aria-label="选择云端后端">
+          <button type="button" class="cd-backend-card is-selected" id="ws-pick-cnb" role="radio" aria-checked="true">
+            <div class="cd-backend-card-top">
+              <strong>CNB</strong>
+              <span class="cd-rec-pill" data-i18n="badge_recommended">推荐</span>
+            </div>
+            <span class="cd-check-sub" data-i18n="backend_cnb_sub">国内直连 · 免费算力</span>
+          </button>
+          <button type="button" class="cd-backend-card" id="ws-pick-github" role="radio" aria-checked="false">
+            <div class="cd-backend-card-top">
+              <strong>GitHub Codespaces</strong>
+            </div>
+            <span class="cd-check-sub" data-i18n="backend_gh_sub">海外网络 · 免费额度</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Step 2: Connect Account Token Once (Default Reuse, Symmetric CNB & GitHub) -->
+      <div class="cd-step-block">
+        <div class="cd-step-head">
+          <span class="cd-step-num" id="ws-step2-num">2</span>
+          <strong data-i18n="step2_title">连接账号令牌（保存一次 · 默认复用）</strong>
+        </div>
+        <div class="cd-connected-strip" id="ws-step2-connected" hidden>
+          <div class="cd-connected-main">
+            <span class="cd-dot cd-dot-on"></span>
+            <span id="ws-step2-connected-text"></span>
+          </div>
+          <div class="cd-connected-acts">
+            <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="ws-btn-rotate-tok" data-i18n="btn_rotate_token">更换令牌</button>
+            <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="ws-btn-recheck-tok" data-i18n="btn_recheck">重新检测</button>
+          </div>
+        </div>
+        <div class="cd-inline-token-box" id="ws-cnb-token-box" hidden>
+          <div class="cd-inline-row-between">
+            <strong data-i18n="inline_cnb_title">连接 CNB 访问令牌</strong>
+            <a class="cd-link-inline" href="https://cnb.cool/profile/token" data-i18n="link_cnb_token">前往 CNB 创建令牌 ↗</a>
+          </div>
+          <div class="cd-check-sub" data-i18n="inline_cnb_hint">勾选 repo-basic-info:r、repo-code:rw、repo-release:rw、repo-cnb-trigger:rw、repo-cnb-detail:r、repo-cnb-history:r、account-engage:rw；新建仓再勾选 group-resource:rw。</div>
           <div class="cd-inline-row">
-            <input type="text" class="cd-input" id="ws-init-owner" required placeholder="your-org">
-            <button type="button" class="cd-btn cd-btn-ghost" id="ws-btn-discover" data-i18n="btn_discover">自动识别</button>
+            <input type="password" class="cd-input" id="ws-cnb-token-input" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_cnb_token" placeholder="粘贴 CNB_TOKEN">
+            <button type="button" class="cd-btn cd-btn-primary" id="ws-btn-save-cnb" data-i18n="btn_connect_cnb">保存并连接 CNB</button>
+            <button type="button" class="cd-btn cd-btn-ghost" id="ws-btn-cancel-cnb" hidden data-i18n="btn_cancel">取消</button>
           </div>
-        </label>
-        <label class="cd-field">
-          <span data-i18n="f_repo_name">私有仓名称</span>
-          <input type="text" class="cd-input" id="ws-init-repo" required value="clouddive-desktop">
-        </label>
-        <label class="cd-field">
-          <span data-i18n="f_profile_id">档案标识 (ID)</span>
-          <input type="text" class="cd-input" id="ws-init-profile" required value="cindy-desktop">
-        </label>
-        <label class="cd-field">
-          <span data-i18n="f_cpus">CPU 核数</span>
-          <select class="cd-select" id="ws-init-cpus">
-            <option value="2">2 核</option>
-            <option value="4" selected>4 核（默认）</option>
-            <option value="8">8 核</option>
-            <option value="16">16 核</option>
-          </select>
-        </label>
-        <label class="cd-field">
-          <span data-i18n="f_resolution">默认分辨率</span>
-          <select class="cd-select" id="ws-init-res">
-            <option value="1920x1080" selected>1920×1080</option>
-            <option value="1280x800">1280×800</option>
-            <option value="1440x900">1440×900</option>
-            <option value="1600x900">1600×900</option>
-            <option value="1920x1200">1920×1200</option>
-            <option value="2560x1440">2560×1440</option>
-            <option value="auto">auto</option>
-          </select>
-        </label>
+        </div>
+        <div class="cd-inline-token-box" id="ws-gh-token-box" hidden>
+          <div class="cd-inline-row-between">
+            <strong data-i18n="inline_gh_title">连接 GitHub 访问令牌 (PAT)</strong>
+            <a class="cd-link-inline" href="https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive" data-i18n="link_gh_token">前往 GitHub 创建 PAT ↗</a>
+          </div>
+          <div class="cd-check-sub" data-i18n="inline_gh_hint">未检测到本机 gh 登录。勾选 repo 与 codespace 权限粘贴后自动拉取仓库（或先运行 gh auth login 后点重新检测）。</div>
+          <div class="cd-inline-row">
+            <input type="password" class="cd-input" id="ws-gh-token-input" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_gh_token" placeholder="粘贴 ghp_... 或 github_pat_...">
+            <button type="button" class="cd-btn cd-btn-primary" id="ws-btn-save-gh" data-i18n="btn_connect_gh">保存并连接 GitHub</button>
+            <button type="button" class="cd-btn cd-btn-ghost" id="ws-btn-cancel-gh" hidden data-i18n="btn_cancel">取消</button>
+          </div>
+        </div>
+      </div>
 
-        <!-- Game-Save Vault Isolation Switch (ONLY on New Profile Creation) -->
-        <div class="cd-vault-toggle-card cd-field-wide">
-          <label class="cd-check-row">
-            <input type="checkbox" id="ws-init-vault-isolated">
-            <span class="cd-check-text">
-              <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault</strong>
-              <span class="cd-check-sub" data-i18n="vault_iso_sub">关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离</span>
-            </span>
+      <!-- Optional Multi-Account / Isolated Local Vault Switch (New / Attach Profile ONLY) -->
+      <div class="cd-vault-toggle-card">
+        <label class="cd-check-row">
+          <input type="checkbox" id="ws-init-vault-isolated">
+          <span class="cd-check-text">
+            <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
+            <span class="cd-check-sub" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
+          </span>
+        </label>
+        <div class="cd-form-grid cd-vault-iso-grid" id="ws-init-vault-config" hidden>
+          <label class="cd-field">
+            <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
+            <input type="text" class="cd-input" id="ws-init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
           </label>
-          <div class="cd-form-grid cd-vault-iso-grid" id="ws-init-vault-config" hidden>
-            <label class="cd-field">
-              <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
-              <input type="text" class="cd-input" id="ws-init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
-            </label>
-            <label class="cd-field">
-              <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
-              <select class="cd-select" id="ws-init-vault-mode">
-                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
-                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
-              </select>
-            </label>
-            <label class="cd-field cd-field-wide" id="ws-init-vault-token-wrap">
-              <span id="ws-init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
-              <input type="password" class="cd-input" id="ws-init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
-            </label>
-            <label class="cd-field" id="ws-init-vault-endpoint-wrap" hidden>
-              <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
-              <input type="text" class="cd-input" id="ws-init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
-            </label>
-            <label class="cd-field" id="ws-init-vault-token-env-wrap" hidden>
-              <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
-              <input type="text" class="cd-input" id="ws-init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
-            </label>
+          <label class="cd-field">
+            <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
+            <select class="cd-select" id="ws-init-vault-mode">
+              <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+              <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+            </select>
+          </label>
+          <div class="cd-field cd-field-wide" id="ws-init-vault-token-wrap">
+            <span id="ws-init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+            <div class="cd-inline-row">
+              <input type="password" class="cd-input" id="ws-init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局">
+              <button type="button" class="cd-btn cd-btn-secondary" id="ws-btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+            </div>
           </div>
+          <label class="cd-field" id="ws-init-vault-endpoint-wrap" hidden>
+            <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+            <input type="text" class="cd-input" id="ws-init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+          </label>
+          <label class="cd-field" id="ws-init-vault-token-env-wrap" hidden>
+            <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+            <input type="text" class="cd-input" id="ws-init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+          </label>
+        </div>
+      </div>
+
+      <!-- Step 3: Auto-Discovered Orgs & Private Repos -> Attach Existing OR Create New -->
+      <div class="cd-step-block">
+        <div class="cd-inline-row-between">
+          <div class="cd-step-head">
+            <span class="cd-step-num" id="ws-step3-num">3</span>
+            <strong data-i18n="step3_title">选择或新建私有仓</strong>
+          </div>
+          <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="ws-btn-discover-repos" data-i18n="btn_refresh_repos">刷新我的仓库</button>
+        </div>
+        <div class="cd-discover-bar" id="ws-discover-bar" hidden></div>
+
+        <div class="cd-mode-tabs" role="tablist">
+          <button type="button" class="cd-mode-tab" role="tab" id="ws-mode-attach" aria-selected="false">
+            <span data-i18n="mode_attach">接入已有仓库</span>
+            <span class="cd-mode-count" id="ws-attach-count" hidden>0</span>
+          </button>
+          <button type="button" class="cd-mode-tab is-active" role="tab" id="ws-mode-create" aria-selected="true" data-i18n="mode_create">新建私有仓</button>
         </div>
 
-        <details class="cd-details cd-field-wide" id="ws-init-cnb-secrets-details">
-          <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>
-          <div class="cd-form-grid" style="margin-top:8px">
-            <label class="cd-field">
-              <span data-i18n="f_secrets_repo">CNB 私有密钥仓</span>
-              <input type="text" class="cd-input" id="ws-init-secrets-repo" autocomplete="off" spellcheck="false" placeholder="留空默认 <owner>/secrets">
-            </label>
-            <label class="cd-field">
-              <span data-i18n="f_secrets_file">CNB 独立密钥文件名</span>
-              <input type="text" class="cd-input" id="ws-init-secrets-file" autocomplete="off" spellcheck="false" placeholder="clouddive-cindy-desktop.yml">
-            </label>
-          </div>
-        </details>
-
-        <div class="cd-form-actions cd-field-wide">
-          <button type="submit" class="cd-btn cd-btn-primary" id="ws-init-submit" data-i18n="btn_init_submit">一键创建并初始化</button>
+        <!-- Mode A: Attach Existing Private Repo -->
+        <div class="cd-step-subpane" id="ws-attach-pane" hidden>
+          <div class="cd-repo-list" id="ws-attach-repo-list"></div>
+          <form class="cd-attach-confirm" id="ws-attach-form" autocomplete="off" hidden>
+            <div class="cd-inline-row-between">
+              <strong id="ws-attach-slug"></strong>
+              <span class="cd-pill cd-pill-ok">Private</span>
+            </div>
+            <div class="cd-form-grid">
+              <label class="cd-field">
+                <span data-i18n="f_profile_id">档案标识 (ID)</span>
+                <input type="text" class="cd-input" id="ws-attach-profile-id" required autocomplete="off" spellcheck="false">
+              </label>
+              <label class="cd-field" id="ws-attach-adopt-wrap">
+                <span data-i18n="f_secret_adoption">密钥续接方式</span>
+                <select class="cd-select" id="ws-attach-adoption-mode"></select>
+              </label>
+              <label class="cd-field cd-field-wide" id="ws-attach-user-tok-wrap" hidden>
+                <span data-i18n="f_user_api_token">粘贴该仓原有 CLOUDDIVE_API_TOKEN</span>
+                <input type="password" class="cd-input" id="ws-attach-user-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_user_api_token" placeholder="至少 16 位；仅写入本地保险库，不改远端">
+              </label>
+            </div>
+            <div class="cd-check-sub" id="ws-attach-hint"></div>
+            <div class="cd-form-actions">
+              <button type="submit" class="cd-btn cd-btn-primary" id="ws-attach-submit" data-i18n="btn_attach_submit">一键安全接入</button>
+            </div>
+          </form>
         </div>
-      </form>
+
+        <!-- Mode B: Create New Private Repo -->
+        <form class="cd-form-grid" id="ws-init-form">
+          <label class="cd-field">
+            <span data-i18n="f_owner">组织 / 用户名 (Owner)</span>
+            <select class="cd-select" id="ws-init-owner-select" hidden aria-label="选择组织或用户名"></select>
+            <div class="cd-inline-row" id="ws-init-owner-manual-wrap">
+              <input type="text" class="cd-input" id="ws-init-owner" required placeholder="your-org">
+              <button type="button" class="cd-btn cd-btn-ghost" id="ws-btn-discover" data-i18n="btn_discover">自动识别</button>
+            </div>
+          </label>
+          <label class="cd-field">
+            <span data-i18n="f_repo_name">私有仓名称</span>
+            <input type="text" class="cd-input" id="ws-init-repo" required value="clouddive-desktop">
+          </label>
+          <label class="cd-field">
+            <span data-i18n="f_profile_id">档案标识 (ID)</span>
+            <input type="text" class="cd-input" id="ws-init-profile" required value="cindy-desktop">
+          </label>
+          <label class="cd-field">
+            <span data-i18n="f_cpus">CPU 核数</span>
+            <select class="cd-select" id="ws-init-cpus">
+              <option value="2">2 核</option>
+              <option value="4" selected>4 核（默认）</option>
+              <option value="8">8 核</option>
+              <option value="16">16 核</option>
+            </select>
+          </label>
+          <label class="cd-field">
+            <span data-i18n="f_resolution">默认分辨率</span>
+            <select class="cd-select" id="ws-init-res">
+              <option value="1920x1080" selected>1920×1080</option>
+              <option value="1280x800">1280×800</option>
+              <option value="1440x900">1440×900</option>
+              <option value="1600x900">1600×900</option>
+              <option value="1920x1200">1920×1200</option>
+              <option value="2560x1440">2560×1440</option>
+              <option value="auto">auto</option>
+            </select>
+          </label>
+
+          <details class="cd-details cd-field-wide" id="ws-init-cnb-secrets-details">
+            <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>
+            <div class="cd-form-grid cd-details-grid">
+              <label class="cd-field">
+                <span data-i18n="f_secrets_repo">CNB 私有密钥仓</span>
+                <input type="text" class="cd-input" id="ws-init-secrets-repo" autocomplete="off" spellcheck="false" placeholder="留空默认 <owner>/secrets">
+              </label>
+              <label class="cd-field">
+                <span data-i18n="f_secrets_file">CNB 独立密钥文件名</span>
+                <input type="text" class="cd-input" id="ws-init-secrets-file" autocomplete="off" spellcheck="false" placeholder="clouddive-cindy-desktop.yml">
+              </label>
+            </div>
+          </details>
+
+          <div class="cd-form-actions cd-field-wide">
+            <button type="submit" class="cd-btn cd-btn-primary" id="ws-init-submit" data-i18n="btn_init_submit">一键创建并初始化私有仓</button>
+          </div>
+        </form>
+      </div>
     </section>
 
     <div class="cd-banner" id="global-banner" hidden>

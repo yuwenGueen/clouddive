@@ -3,9 +3,9 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "1.4.0",
-  "releaseNotes": "v1.4.0 修复工作台面板实机体验并上线游戏建档式多隔离 Vault 域（零新增权限）：\n1. 修复「使用」工作台 4 项界面与交互问题：「偏好」页窄栏改为竖排全宽控件消除挤字溢出；修复独立插件目录与 Vault 状态胶囊冷加载停留在「...」的问题并完整呈现真实状态/报错；修复顶部英雄卡副标题截断；在「新建」页支持原地写入 CNB 访问令牌（直写 Cindy 加密保险库）并修正设置入口文案。\n2. 上线新建档 Vault 隔离开关与多隔离 Vault 域（~/.clouddive-plugin/vaults/<scope>/）：新建档案时可按需开启「局部独立 Vault」（本地 AES-256-GCM 独立目录与密钥或本地回环 HTTP Vault），建好后只读展示归属并提供安全的单域令牌更新入口，严守物理/密码学隔离与 Fail-Closed 不串读规则（独立受限代理通道仅放行既有白名单域名）。\n3. 新建 CNB 档案默认派生独立密钥文件名（clouddive-<id>.yml），同时完全向后兼容既有 default 档案与 clouddive.yml。\n本次更新与 v1.3.0 权限集完全一致，未新增任何网络、文件系统或后台权限。",
-  "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与内置远程浏览器，支持 CNB/GitHub 一键建仓、20fps 高清画面与扫码交接。",
+  "version": "0.5.0",
+  "releaseNotes": "v0.5.0（开发预览版，正式发版前版本号统一收回到 < 1.0.0）重构新手初始化与建档体验，上线 3 步消费级引导流与已有私有仓无损接入（零新增权限）：\n1. 0 档案直入 3 步引导流：在插件页点击「使用」打开工作台，无档案时自动进入 3 步引导——第 1 步选云端后端（默认推荐国内直连 CNB，可选 GitHub Codespaces）；第 2 步连接一次账号令牌即全局默认复用（CNB 与 GitHub 对称支持原地保存，已登录本机 gh 自动识别跳过填框，保存后自动折叠为清爽状态条）；第 3 步自动拉取「我的组织与私有仓库」，支持一键接入已有仓或新建私有仓，完成后自动切回工作台立即可唤醒。\n2. 账号与私有仓自动发现：新增私有仓自动发现能力，严格仅保留私有仓并轻量探测已有 CloudDive 特征与配置（核数、分辨率、CNB 密钥仓路径），将未绑定的已有 CloudDive 仓置顶高亮并自动优先展示「接入已有仓库」；多账号局部独立 Vault 开关自然融合，支持用独立令牌拉取对应账号的组织与私有仓，绝不与全局串号。\n3. 已有私有仓无损安全接入与密钥续接：接入已有 CloudDive 仓时绝不覆盖 .cnb.yml / devcontainer.json，也绝不覆写远端 CLOUDDIVE_ARCHIVE_KEY。CNB 支持只读指纹比对与独立 Vault 无损承接原密钥（明文全程不离 Worker，不影响 CLI、其他设备或运行中实例），亦可选仅同步网关口令或粘贴原口令；GitHub 支持沿用本地口令、粘贴原口令或仅同步 CLOUDDIVE_API_TOKEN。\n本次更新严格保持全部网络域名、凭证、Node 绑定、预览域名、MCP Apps 与 9 个 AI 工具签名不变，零新增权限，可直接原位无缝升级。",
+  "description": "无需安装 CLI，3 步引导在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 已有私有仓无损接入、一键建仓与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
   "readme": {
@@ -152,7 +152,7 @@
       {
         "dir": "manual/getting-started",
         "name": "getting-started",
-        "description": "零 CLI 纯新用户 2 步上手、CNB 配置严禁调用 connect_account 规则、独立插件目录与本地 Vault 接入底座及规格调优。"
+        "description": "零 CLI 纯新用户 3 步引导上手（CNB 推荐、默认令牌复用、已有仓安全接入与新建私有仓）、CNB 严禁调用 connect_account 规则、独立插件目录与本地 Vault 及规格调优。"
       },
       {
         "dir": "manual/automation",

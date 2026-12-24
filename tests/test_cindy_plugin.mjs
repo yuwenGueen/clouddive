@@ -29,13 +29,46 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v1.4.0, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.0 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '1.4.0');
+  assert.equal(manifest.version, '0.5.0');
+  assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
+
+  // Verify all plugin JS/HTML/CJS files use 0.5.0 and contain zero stale 1.4.0 references
+  for (const rel of [
+    'main.js',
+    'node/worker.cjs',
+    'node/vault-provider.cjs',
+    'ui/quick-browser.html',
+    'ui/panel.js',
+    'ui/workspace.js',
+    'ui/settings.js',
+  ]) {
+    const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
+    assert.match(src, /0\.5\.0/, `${rel} should reference version 0.5.0`);
+    assert.doesNotMatch(src, /1\.4\.0/, `${rel} must not contain stale version 1.4.0`);
+  }
+
+  // Zero permission expansion: exact frozen network hosts, secrets, preview hosts, and node.secretBindings
+  assert.deepEqual(manifest.network?.hosts, ['api.cnb.cool', 'api.github.com', '*.cnb.run', '*.app.github.dev']);
+  assert.deepEqual(
+    (manifest.network?.secrets || []).map((s) => s.key),
+    ['cnb_token', 'github_token', 'clouddive_api_token'],
+  );
+  assert.deepEqual(manifest.preview?.hosts, ['*.cnb.run', '*.app.github.dev', 'localhost']);
+  assert.deepEqual(
+    (manifest.node?.secretBindings || []).map((b) => ({ key: b.key, methods: b.methods })),
+    [
+      { key: 'cnb_git_token', methods: ['cnb/bootstrap_repo', 'cnb/sync_secrets', 'cnb/patch_spec'] },
+      { key: 'gateway_sync_token', methods: ['cnb/sync_secrets', 'github/sync_secrets'] },
+      { key: 'archive_key', methods: ['cnb/sync_secrets', 'github/sync_secrets'] },
+      { key: 'github_sync_pat', methods: ['github/sync_secrets'] },
+    ],
+  );
   assert.equal(manifest.entry, 'main.js');
   assert.equal(manifest.settingsHtml, 'ui/settings.html');
   assert.equal(manifest.panel?.html, 'ui/panel.html');
@@ -907,7 +940,7 @@ test('independent plugin home initializes with 0700/0600 permissions, respects C
     assert.equal(beforeStatus.activeVaultProvider, 'cindy-vault');
     assert.equal(beforeStatus.envOverrideActive, true);
 
-    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '1.4.0' });
+    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '0.5.0' });
     assert.equal(initStatus.ok, true);
     assert.equal(initStatus.initialized, true);
     assert.equal(initStatus.permissionsOk, true);
@@ -1291,13 +1324,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v1.4.0 upgrades
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.0 3-step onboarding
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v1\.4\.0/);
+  assert.match(pluginReadme, /v0\.5\.0/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v1\.4\.0/);
+  assert.match(pluginsRootReadme, /v0\.5\.0/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -1319,12 +1352,14 @@ test('panel workbench exposes required sections and main.js ui/update_preference
   const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
   const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
 
-  // Verify core workbench elements & 3 tabs exist cleanly
+  // Verify core workbench elements & 3-step onboarding elements exist cleanly
   for (const id of [
     'hero-card', 'btn-refresh', 'hero-restart-strip', 'btn-hero-primary', 'btn-hero-secondary',
     'preview-box', 'profile-strip', 'tab-workbench', 'tab-create', 'tab-prefs',
     'panel-url-form', 'panel-res-grid', 'btn-act-save', 'btn-act-archives', 'btn-act-doctor', 'btn-act-sync',
-    'archives-drawer', 'cred-badge-cnb', 'cred-badge-gh', 'panel-init-form',
+    'archives-drawer', 'btn-pick-cnb', 'btn-pick-github', 'step2-connected-strip',
+    'panel-cnb-token-box', 'panel-gh-token-box', 'mode-tab-attach', 'mode-tab-create',
+    'panel-attach-form', 'panel-init-form',
     'pref-backend', 'pref-resolution', 'pref-cpus', 'pref-viewer-mode', 'pref-strategy',
     'pref-auto-handoff', 'pref-auto-overlay', 'home-dir-path', 'home-vault-provider', 'btn-init-home',
   ]) {
@@ -1434,10 +1469,10 @@ test('panel workbench exposes required sections and main.js ui/update_preference
 });
 
 // ---------------------------------------------------------------------------
-// v1.4.0 Tests: Multi-Scope Isolated Vaults, Fail-Closed Proxy & 4 UI Fixes
+// Multi-Scope Isolated Vaults & Fail-Closed Proxy Tests
 // ---------------------------------------------------------------------------
 
-test('v1.4.0 multi-scope isolated Vaults enforce physical/cryptographic isolation, legacy v1 compatibility, and zero cross-scope impact', async () => {
+test('multi-scope isolated Vaults enforce physical/cryptographic isolation, legacy v1 compatibility, and zero cross-scope impact', async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-vault-v2-test-'));
   const homeDir = path.join(tmpBase, 'plugin-home');
   const legacyHome = path.join(tmpBase, 'legacy-v1-home');
@@ -1483,7 +1518,7 @@ test('v1.4.0 multi-scope isolated Vaults enforce physical/cryptographic isolatio
     }
 
     // 3. Initialize v2 plugin home + two independent isolated scopes: work & sandbox
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '1.4.0' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.0' });
     const workInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
     const sandInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'sandbox', mode: 'file-encrypted' });
     assert.equal(workInit.scope, 'work');
@@ -1571,14 +1606,14 @@ test('v1.4.0 multi-scope isolated Vaults enforce physical/cryptographic isolatio
   }
 });
 
-test('v1.4.0 worker vault/proxy_fetch enforces 4-host allowlist, header hygiene, redirect refusal, secret scrubbing, and Fail-Closed scoped git sync', async () => {
+test('worker vault/proxy_fetch enforces 4-host allowlist, header hygiene, redirect refusal, secret scrubbing, and Fail-Closed scoped git sync', async () => {
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-proxy-test-'));
   const homeDir = path.join(tmpBase, 'plugin-home');
   const prevEnv = process.env.CLOUDDIVE_PLUGIN_HOME;
   process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
 
   try {
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '1.4.0' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.0' });
     await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
     await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token', value: 'cnb-iso-work-tok-99998888' });
     await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'github_token', value: 'ghp-iso-work-tok-77776666' });
@@ -1735,7 +1770,7 @@ test('v1.4.0 worker vault/proxy_fetch enforces 4-host allowlist, header hygiene,
   }
 });
 
-test('v1.4.0 main.js derives independent CNB secretsFile per new profile, routes isolated profiles Fail-Closed without cindy.fetch, and enforces PROFILE_VAULT_IMMUTABLE', async () => {
+test('main.js derives independent CNB secretsFile per new profile, routes isolated profiles Fail-Closed without cindy.fetch, and enforces PROFILE_VAULT_IMMUTABLE', async () => {
   const cindyFetchUrls = [];
   const proxyFetchCalls = [];
   const nodeCalls = [];
@@ -1919,7 +1954,7 @@ test('v1.4.0 main.js derives independent CNB secretsFile per new profile, routes
   assert.match(String(mutateAttempt2.error || ''), /不支持原地切换|switching Vault ownership/i);
 });
 
-test('v1.4.0 UI regression assertions cover all 4 panel fixes and New-Profile-only Vault isolation toggle', () => {
+test('v0.5.0 UI regression assertions cover 3-step consumer onboarding, symmetric CNB/GitHub connect, panel polish, and New-Profile-only Vault toggle', () => {
   const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.css'), 'utf8');
   const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
   const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
@@ -1947,17 +1982,38 @@ test('v1.4.0 UI regression assertions cover all 4 panel fixes and New-Profile-on
   assert.match(heroSubRule, /white-space:\s*normal/);
   assert.doesNotMatch(heroSubRule, /text-overflow:\s*ellipsis/);
   assert.doesNotMatch(heroSubRule, /white-space:\s*nowrap/);
-  assert.match(panelJs, /零 CLI 2 步开机 · 选 CNB 或 GitHub 建档/);
+  assert.match(panelJs, /3 步快速开始 · 选 CNB（推荐）→ 连一次令牌 → 接入或新建私有仓/);
 
-  // Bug 4: In-place write-only CNB_TOKEN save in panel New tab + exact ghost.json token URL + fixed settings copy
+  // 0-profile auto-entry into onboarding tab + default recommended CNB
+  assert.match(panelJs, /kvState\.profiles\.length === 0 && !userSelectedTabManually/);
+  assert.match(panelHtml, /class="cd-backend-card is-selected" id="btn-pick-cnb"/);
+  assert.match(panelHtml, /data-i18n="badge_recommended"/);
+
+  // Symmetric in-place write-only CNB & GitHub token save matching exact ghost.json URLs
   const manifestCnbUrl = manifest.network.secrets.find((s) => s.key === 'cnb_token')?.url;
+  const manifestGhUrl = manifest.network.secrets.find((s) => s.key === 'github_token')?.url;
   assert.equal(manifestCnbUrl, 'https://cnb.cool/profile/token');
+  assert.equal(manifestGhUrl, 'https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive');
   assert.ok(panelHtml.includes(`href="${manifestCnbUrl}"`), 'Panel CNB link must match ghost.json url verbatim');
+  assert.ok(panelHtml.includes(`href="${manifestGhUrl}"`), 'Panel GitHub link must match ghost.json url verbatim');
   assert.ok(panelHtml.includes('id="panel-cnb-token-box"'));
   assert.ok(panelHtml.includes('id="panel-cnb-token-input"'));
   assert.ok(panelHtml.includes('id="btn-save-cnb-token"'));
+  assert.ok(panelHtml.includes('id="panel-gh-token-box"'));
+  assert.ok(panelHtml.includes('id="panel-gh-token-input"'));
+  assert.ok(panelHtml.includes('id="btn-save-gh-token"'));
   assert.match(panelJs, /\/secrets\/cnb_token/);
   assert.match(panelJs, /\/secrets\/cnb_git_token/);
+  assert.match(panelJs, /\/secrets\/github_token/);
+  assert.match(panelJs, /\/secrets\/github_sync_pat/);
+  assert.match(panelJs, /ui\/discover_account_repos/);
+  assert.match(panelJs, /ui\/inspect_existing_repo/);
+  assert.match(panelJs, /ui\/attach_existing_repo/);
+  assert.match(wsJs, /ui\/discover_account_repos/);
+  assert.match(wsJs, /ui\/attach_existing_repo/);
+  assert.match(setJs, /ui\/discover_account_repos/);
+  assert.match(setJs, /ui\/attach_existing_repo/);
+
   for (const [name, txt] of [
     ['ui/panel.html', panelHtml],
     ['ui/panel.js', panelJs],
@@ -1969,19 +2025,608 @@ test('v1.4.0 UI regression assertions cover all 4 panel fixes and New-Profile-on
     assert.doesNotMatch(txt, /右上角齿轮|top-right gear/i, `${name} must not use outdated gear icon copy`);
   }
 
-  // Game-save Vault isolation toggle appears ONLY in New Profile creation forms, NEVER in existing profile editor
-  const panelInitForm = panelHtml.slice(panelHtml.indexOf('id="panel-init-form"'), panelHtml.indexOf('</form>', panelHtml.indexOf('id="panel-init-form"')));
-  assert.ok(panelInitForm.includes('id="init-vault-isolated"'), 'panel New form must contain Vault isolation switch');
+  // Game-save Vault isolation toggle appears ONLY in New/Attach onboarding areas, NEVER in existing profile editor
+  const panelCreatePane = panelHtml.slice(panelHtml.indexOf('id="pane-create"'), panelHtml.indexOf('id="pane-prefs"'));
+  assert.ok(panelCreatePane.includes('id="init-vault-isolated"'), 'panel New/Attach onboarding must contain Vault isolation switch');
+  assert.ok(panelCreatePane.includes('id="btn-discover-iso-repos"'), 'panel onboarding must support isolated-token repo discovery');
   assert.ok(panelHtml.includes('id="hero-vault-badge"'), 'panel Hero must display read-only Vault badge');
   assert.ok(panelHtml.includes('id="workbench-isolated-vault-card"'), 'panel Workbench must expose single-scope token updater');
   assert.ok(panelHtml.includes('id="panel-vault-scopes"'), 'panel Prefs must display Vault scopes overview');
 
-  const wsInitForm = wsHtml.slice(wsHtml.indexOf('id="ws-init-form"'), wsHtml.indexOf('</form>', wsHtml.indexOf('id="ws-init-form"')));
-  assert.ok(wsInitForm.includes('id="ws-init-vault-isolated"'), 'workspace New form must contain Vault isolation switch');
+  const wsInitPanel = wsHtml.slice(wsHtml.indexOf('id="ws-init-panel"'), wsHtml.indexOf('</section>', wsHtml.indexOf('id="ws-init-panel"')));
+  assert.ok(wsInitPanel.includes('id="ws-init-vault-isolated"'), 'workspace onboarding must contain Vault isolation switch');
+  assert.ok(wsInitPanel.includes('id="ws-btn-discover-iso"'), 'workspace onboarding must support isolated-token repo discovery');
 
-  const setInitForm = setHtml.slice(setHtml.indexOf('id="init-form"'), setHtml.indexOf('</form>', setHtml.indexOf('id="init-form"')));
+  const setTop = setHtml.slice(setHtml.indexOf('id="set-onboarding-top"'), setHtml.indexOf('id="set-discover-wrap"'));
   const setEditForm = setHtml.slice(setHtml.indexOf('id="profile-form"'), setHtml.indexOf('</form>', setHtml.indexOf('id="profile-form"')));
-  assert.ok(setInitForm.includes('id="init-vault-isolated"'), 'settings New form must contain Vault isolation switch');
+  assert.ok(setTop.includes('id="init-vault-isolated"'), 'settings onboarding must contain Vault isolation switch');
   assert.equal(setEditForm.includes('vault-isolated'), false, 'settings existing profile edit form must NOT allow switching Vault mode');
   assert.ok(setHtml.includes('id="settings-vault-scopes"'), 'settings must display Vault scopes overview');
+});
+
+// ---------------------------------------------------------------------------
+// v0.5.0 Tests: Account & Private Repo Discovery + Lossless Existing Repo Attach
+// ---------------------------------------------------------------------------
+
+test('v0.5.0 ui/discover_account_repos filters public repos, parses .cnb.yml & devcontainer.json, sorts unbound CloudDive first, and supports ephemeral isolated discovery', async () => {
+  const cindyFetchUrls = [];
+  const proxyFetchCalls = [];
+
+  const cnbYmlMain = [
+    '$:',
+    '  vscode:',
+    '    - runner:',
+    '        cpus: 8',
+    '      imports:',
+    '        - https://cnb.cool/my-org/secrets/-/blob/main/clouddive-work.yml',
+    '      env:',
+    '        CLOUDDIVE_RESOLUTION: "2560x1440"',
+    '        CLOUDDIVE_STATE_TAG: "state-v2"',
+    '      stages:',
+    '        - name: boot',
+    '          script: /opt/clouddive/boot-clouddive.sh',
+  ].join('\n');
+
+  const cnbYmlBound = [
+    '$:',
+    '  vscode:',
+    '    - runner:',
+    '        cpus: 4',
+    '      imports:',
+    '        - https://cnb.cool/my-org/secrets/-/blob/main/clouddive.yml',
+    '      stages:',
+    '        - script: /opt/clouddive/boot-clouddive.sh',
+  ].join('\n');
+
+  const dcJson = JSON.stringify({
+    name: 'CloudDive Desktop',
+    image: 'ghcr.io/example/clouddive:latest',
+    hostRequirements: { cpus: 8 },
+    containerEnv: {
+      CLOUDDIVE_BACKEND: 'github',
+      CLOUDDIVE_RESOLUTION: '1920x1200',
+      CLOUDDIVE_GITHUB_MACHINE: 'premiumLinux',
+    },
+  });
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      profiles: [
+        { id: 'bound-cnb', backend: 'cnb', repo: 'my-org/bound-desktop', branch: 'main' },
+        { id: 'bound-gh', backend: 'github', repo: 'octo/gh-bound-desk', branch: 'main' },
+      ],
+    },
+    nodeHandler: async (req) => {
+      if (req.method === 'vault/proxy_fetch') {
+        proxyFetchCalls.push(req.params);
+        if (req.params.url === 'https://api.cnb.cool/user') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ username: 'iso-alice', nickname: 'Iso Alice' }) } };
+        }
+        if (req.params.url.startsWith('https://api.cnb.cool/user/groups')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify([{ path: 'iso-team' }]) } };
+        }
+        if (req.params.url.startsWith('https://api.cnb.cool/user/repos')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify([]) } };
+        }
+        if (req.params.url.startsWith('https://api.cnb.cool/iso-team/-/repos')) {
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              status: 200,
+              body: JSON.stringify([
+                { path: 'iso-team/public-noise', visibility_level: 'Public', default_branch: 'main', updated_at: '2026-12-20T00:00:00Z' },
+                { path: 'iso-team/iso-clouddive', visibility_level: 'Private', default_branch: 'main', updated_at: '2026-12-21T00:00:00Z' },
+              ]),
+            },
+          };
+        }
+        if (req.params.url.startsWith('https://api.cnb.cool/iso-team/iso-clouddive/-/git/contents/.cnb.yml')) {
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({ encoding: 'base64', content: Buffer.from(cnbYmlMain, 'utf8').toString('base64') }),
+            },
+          };
+        }
+        return { ok: true, result: { ok: true, status: 404, body: '{}' } };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      cindyFetchUrls.push(req.url);
+      // CNB global account
+      if (req.url === 'https://api.cnb.cool/user') {
+        return { ok: true, status: 200, body: JSON.stringify({ username: 'alice', nickname: 'Alice' }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/user/groups')) {
+        return { ok: true, status: 200, body: JSON.stringify([{ path: 'my-org' }, { path: 'side-org' }]) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/user/repos')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify([
+            { path: 'my-org/public-site', visibility_level: 'Public', default_branch: 'main', updated_at: '2026-12-24T00:00:00Z' },
+            { path: 'my-org/plain-notes', visibility_level: 'Private', default_branch: 'main', updated_at: '2026-12-23T00:00:00Z' },
+          ]),
+        };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/my-org/-/repos')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify([
+            { path: 'my-org/bound-desktop', visibility_level: 'Private', default_branch: 'main', updated_at: '2026-12-24T01:00:00Z' },
+            { path: 'my-org/work-clouddive', visibility_level: 'Private', default_branch: 'main', updated_at: '2026-12-20T00:00:00Z' },
+            { path: 'my-org/public-site', visibility_level: 'Public', default_branch: 'main', updated_at: '2026-12-24T00:00:00Z' },
+          ]),
+        };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/side-org/-/repos')) {
+        return { ok: true, status: 200, body: JSON.stringify([]) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/my-org/work-clouddive/-/git/contents/.cnb.yml')) {
+        return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(cnbYmlMain, 'utf8').toString('base64') }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/my-org/bound-desktop/-/git/contents/.cnb.yml')) {
+        return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(cnbYmlBound, 'utf8').toString('base64') }) };
+      }
+
+      // GitHub global account
+      if (req.url === 'https://api.github.com/user') {
+        return { ok: true, status: 200, body: JSON.stringify({ login: 'octo', name: 'Octocat' }) };
+      }
+      if (req.url.startsWith('https://api.github.com/user/orgs')) {
+        return { ok: true, status: 200, body: JSON.stringify([{ login: 'octo-org' }]) };
+      }
+      if (req.url.startsWith('https://api.github.com/user/repos')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify([
+            { full_name: 'octo/public-demo', private: false, default_branch: 'main', updated_at: '2026-12-24T02:00:00Z' },
+            { full_name: 'octo/gh-bound-desk', private: true, default_branch: 'main', updated_at: '2026-12-24T01:00:00Z' },
+            { full_name: 'octo-org/clouddive-dev', private: true, default_branch: 'main', updated_at: '2026-12-19T00:00:00Z' },
+            { full_name: 'octo/scratch-private', private: true, default_branch: 'main', updated_at: '2026-12-23T00:00:00Z' },
+          ]),
+        };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/octo-org/clouddive-dev/contents/.devcontainer/devcontainer.json')) {
+        return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(dcJson, 'utf8').toString('base64') }) };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/octo/gh-bound-desk/contents/.devcontainer/devcontainer.json')) {
+        return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(dcJson, 'utf8').toString('base64') }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `disc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. CNB discovery: public filtered, unbound CloudDive pinned #1, .cnb.yml metadata parsed
+  const cnbDisc = await rpc('ui/discover_account_repos', { backend: 'cnb' });
+  assert.equal(cnbDisc.ok, true);
+  assert.equal(cnbDisc.result.account.login, 'alice');
+  assert.deepEqual(cnbDisc.result.owners, ['my-org', 'side-org']);
+  assert.equal(cnbDisc.result.unboundCloudDiveCount, 1);
+  assert.deepEqual(
+    cnbDisc.result.repos.map((r) => r.slug),
+    ['my-org/work-clouddive', 'my-org/bound-desktop', 'my-org/plain-notes'],
+  );
+  assert.equal(cnbDisc.result.repos[0].isCloudDive, true);
+  assert.equal(cnbDisc.result.repos[0].alreadyBoundProfileId, '');
+  assert.equal(cnbDisc.result.repos[0].detected.cpus, 8);
+  assert.equal(cnbDisc.result.repos[0].detected.resolution, '2560x1440');
+  assert.equal(cnbDisc.result.repos[0].detected.stateTag, 'state-v2');
+  assert.equal(cnbDisc.result.repos[0].detected.secretsRepo, 'my-org/secrets');
+  assert.equal(cnbDisc.result.repos[0].detected.secretsFile, 'clouddive-work.yml');
+  assert.equal(cnbDisc.result.repos[1].alreadyBoundProfileId, 'bound-cnb');
+
+  // 2. GitHub discovery: public filtered, unbound CloudDive pinned #1, devcontainer.json parsed
+  const ghDisc = await rpc('ui/discover_account_repos', { backend: 'github' });
+  assert.equal(ghDisc.ok, true);
+  assert.equal(ghDisc.result.account.login, 'octo');
+  assert.deepEqual(ghDisc.result.owners, ['octo', 'octo-org']);
+  assert.equal(ghDisc.result.unboundCloudDiveCount, 1);
+  assert.deepEqual(
+    ghDisc.result.repos.map((r) => r.slug),
+    ['octo-org/clouddive-dev', 'octo/gh-bound-desk', 'octo/scratch-private'],
+  );
+  assert.equal(ghDisc.result.repos[0].detected.cpus, 8);
+  assert.equal(ghDisc.result.repos[0].detected.machine, 'premiumLinux');
+  assert.equal(ghDisc.result.repos[0].detected.resolution, '1920x1200');
+  assert.equal(ghDisc.result.repos[1].alreadyBoundProfileId, 'bound-gh');
+
+  // 3. Ephemeral isolated-account discovery: routes 100% through vault/proxy_fetch (0 global cindy.fetch calls)
+  cindyFetchUrls.length = 0;
+  proxyFetchCalls.length = 0;
+  const isoDisc = await rpc('ui/discover_account_repos', {
+    backend: 'cnb',
+    ephemeralToken: 'EPHEMERAL_ISO_CNB_TOKEN_9999',
+  });
+  assert.equal(isoDisc.ok, true);
+  assert.equal(cindyFetchUrls.length, 0, 'Ephemeral isolated discovery must NEVER call global cindy.fetch');
+  assert.ok(proxyFetchCalls.length >= 4);
+  assert.equal(isoDisc.result.account.login, 'iso-alice');
+  assert.deepEqual(isoDisc.result.repos.map((r) => r.slug), ['iso-team/iso-clouddive']);
+
+  // 4. Worker ephemeralToken proxy strictly forbids non-GET and non-API hosts
+  await assert.rejects(
+    () => workerMod.opVaultProxyFetch({ ephemeralToken: 'tok-123', url: 'https://api.cnb.cool/user', method: 'POST' }),
+    { code: 'PROXY_EPHEMERAL_RESTRICTED' },
+  );
+  await assert.rejects(
+    () => workerMod.opVaultProxyFetch({ ephemeralToken: 'tok-123', url: 'https://biz-18866.cnb.run/health', method: 'GET' }),
+    { code: 'PROXY_EPHEMERAL_RESTRICTED' },
+  );
+});
+
+test('v0.5.0 worker inspects remote CNB secrets without plaintext leakage, losslessly adopts to isolated Vault, and supports apiTokenOnly without touching archive key', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-v05-worker-'));
+  const homeDir = path.join(tmpBase, 'plugin-home');
+  const prevEnv = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
+
+  try {
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.0' });
+    const secretsBare = path.join(tmpBase, 'acme', 'secrets.git');
+    fs.mkdirSync(secretsBare, { recursive: true });
+    execFileSync('git', ['init', '--bare', secretsBare]);
+    const fileBase = `file://${tmpBase}`;
+
+    const origApiTok = 'orig-remote-api-token-abcdef0123456789';
+    const origArchiveKey = 'orig-remote-archive-key-9876543210fedcba';
+    const cnbTok = 'cnb-valid-git-token-xyz987654';
+
+    // Seed remote CNB secrets repo
+    const seedRes = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      {
+        secretsRepo: 'acme/secrets',
+        secretsFile: 'clouddive.yml',
+        allowSlugs: ['acme/existing-desk'],
+        _testGitBaseUrl: fileBase,
+        _testSkipAnonymousCheck: true,
+      },
+      { secrets: { cnb_git_token: cnbTok, gateway_sync_token: origApiTok, archive_key: origArchiveKey } },
+    );
+    assert.equal(seedRes.synced, true);
+    const headBefore = execFileSync('git', ['--git-dir', secretsBare, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // 1. Inspect via multiplexed cnb/sync_secrets (action='inspect'): matched vs mismatched fingerprint, ZERO plaintext!
+    const inspMatch = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      {
+        action: 'inspect',
+        repo: 'acme/existing-desk',
+        secretsRepo: 'acme/secrets',
+        secretsFile: 'clouddive.yml',
+        _testGitBaseUrl: fileBase,
+        _testSkipAnonymousCheck: true,
+      },
+      { secrets: { cnb_git_token: cnbTok, gateway_sync_token: origApiTok, archive_key: origArchiveKey } },
+    );
+    assert.equal(inspMatch.ok, true);
+    assert.equal(inspMatch.exists, true);
+    assert.equal(inspMatch.hasApiToken, true);
+    assert.equal(inspMatch.hasArchiveKey, true);
+    assert.equal(inspMatch.matchesLocalGatewayToken, true);
+    assert.equal(inspMatch.matchesLocalArchiveKey, true);
+    assert.equal(inspMatch.repoAllowed, true);
+    assert.equal(inspMatch.apiTokenFingerprint, workerMod.sha256Fingerprint8(origApiTok));
+    assert.match(inspMatch.apiTokenFingerprint, /^[0-9a-f]{8}$/);
+    assert.doesNotMatch(JSON.stringify(inspMatch), new RegExp(`${origApiTok}|${origArchiveKey}|${cnbTok}`));
+
+    const inspMismatch = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      {
+        action: 'inspect',
+        repo: 'acme/existing-desk',
+        secretsRepo: 'acme/secrets',
+        secretsFile: 'clouddive.yml',
+        _testGitBaseUrl: fileBase,
+        _testSkipAnonymousCheck: true,
+      },
+      { secrets: { cnb_git_token: cnbTok, gateway_sync_token: 'different-local-gw-token-000000', archive_key: 'different-local-ak-000000' } },
+    );
+    assert.equal(inspMismatch.matchesLocalGatewayToken, false);
+    assert.equal(inspMismatch.matchesLocalArchiveKey, false);
+
+    // 2. Adopt into isolated Vault via multiplexed cnb/sync_secrets (action='adopt_to_scope'):
+    //    plaintext never leaves Worker, bare secrets repo HEAD untouched, isolated Vault gets exact original secrets!
+    const adoptRes = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      {
+        action: 'adopt_to_scope',
+        targetScope: 'adopted-desk',
+        secretsRepo: 'acme/secrets',
+        secretsFile: 'clouddive.yml',
+        _testGitBaseUrl: fileBase,
+        _testSkipAnonymousCheck: true,
+      },
+      { secrets: { cnb_git_token: cnbTok, gateway_sync_token: 'different-local-gw-token-000000' } },
+    );
+    assert.equal(adoptRes.ok, true);
+    assert.equal(adoptRes.adopted, true);
+    assert.equal(adoptRes.scope, 'adopted-desk');
+    assert.equal(adoptRes.hasCnbToken, true);
+    assert.equal(adoptRes.hasApiToken, true);
+    assert.equal(adoptRes.hasArchiveKey, true);
+    assert.equal(adoptRes.apiTokenFingerprint, workerMod.sha256Fingerprint8(origApiTok));
+    assert.doesNotMatch(JSON.stringify(adoptRes), new RegExp(`${origApiTok}|${origArchiveKey}|${cnbTok}`));
+
+    const headAfterAdopt = execFileSync('git', ['--git-dir', secretsBare, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    assert.equal(headAfterAdopt, headBefore, 'Lossless adopt MUST NOT modify remote CNB secrets repo');
+
+    const adoptedProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'adopted-desk' });
+    assert.equal(await adoptedProv.getSecret('cnb_token'), cnbTok);
+    assert.equal(await adoptedProv.getSecret('clouddive_api_token'), origApiTok);
+    assert.equal(await adoptedProv.getSecret('archive_key'), origArchiveKey);
+
+    // 3. apiTokenOnly: true updates ONLY CLOUDDIVE_API_TOKEN and keeps remote CLOUDDIVE_ARCHIVE_KEY untouched
+    const newApiTok = 'rotated-new-api-token-1122334455667788';
+    const apiOnlyRes = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      {
+        secretsRepo: 'acme/secrets',
+        secretsFile: 'clouddive.yml',
+        allowSlugs: ['acme/existing-desk'],
+        apiTokenOnly: true,
+        _testGitBaseUrl: fileBase,
+        _testSkipAnonymousCheck: true,
+      },
+      { secrets: { cnb_git_token: cnbTok, gateway_sync_token: newApiTok, archive_key: 'COMPLETELY_DIFFERENT_LOCAL_ARCHIVE_KEY_SHOULD_NOT_WRITE' } },
+    );
+    assert.equal(apiOnlyRes.synced, true);
+    assert.equal(apiOnlyRes.apiTokenOnly, true);
+    assert.equal(apiOnlyRes.touchedArchiveKey, false);
+
+    const updatedYml = execFileSync('git', ['--git-dir', secretsBare, 'show', 'main:clouddive.yml'], { encoding: 'utf8' });
+    assert.match(updatedYml, new RegExp(newApiTok));
+    assert.match(updatedYml, new RegExp(origArchiveKey), 'Remote CLOUDDIVE_ARCHIVE_KEY MUST stay untouched under apiTokenOnly');
+    assert.doesNotMatch(updatedYml, /COMPLETELY_DIFFERENT_LOCAL_ARCHIVE_KEY/);
+
+    // 4. GitHub github/sync_secrets with apiTokenOnly: true syncs ONLY CLOUDDIVE_API_TOKEN (never touches CLOUDDIVE_ARCHIVE_KEY)
+    const fakeGh = path.join(tmpBase, 'fake-gh.sh');
+    const ghLog = path.join(tmpBase, 'gh-api-only.log');
+    fs.writeFileSync(
+      fakeGh,
+      `#!/bin/sh\nVAL=$(cat)\necho "ARGS=$* LEN=\${#VAL}" >> "${ghLog}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const ghApiOnly = await workerMod.handleRpcMethod(
+      'github/sync_secrets',
+      { repo: 'octo/existing-gh', apiTokenOnly: true, _testGhBin: fakeGh },
+      { secrets: { gateway_sync_token: newApiTok, archive_key: 'SHOULD_NOT_BE_SYNCED_ARCHIVE_KEY' } },
+    );
+    assert.equal(ghApiOnly.synced, true);
+    assert.equal(ghApiOnly.apiTokenOnly, true);
+    assert.equal(ghApiOnly.touchedArchiveKey, false);
+    assert.deepEqual(ghApiOnly.syncedNames, ['CLOUDDIVE_API_TOKEN']);
+    const ghLogTxt = fs.readFileSync(ghLog, 'utf8');
+    assert.match(ghLogTxt, /CLOUDDIVE_API_TOKEN/);
+    assert.doesNotMatch(ghLogTxt, /CLOUDDIVE_ARCHIVE_KEY/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevEnv;
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0 ui/attach_existing_repo refuses public repos, preserves .cnb.yml & devcontainer.json & archive keys, and supports lossless CNB/GitHub secret adoption', async () => {
+  const nodeCalls = [];
+  const devcontainerPuts = [];
+  let mockMatchesLocal = false;
+
+  const sampleCnbYml = [
+    '$:',
+    '  vscode:',
+    '    - runner:',
+    '        cpus: 8',
+    '      imports:',
+    '        - https://cnb.cool/acme/secrets/-/blob/main/clouddive-existing.yml',
+    '      env:',
+    '        CLOUDDIVE_RESOLUTION: "1920x1200"',
+    '      stages:',
+    '        - script: /opt/clouddive/boot-clouddive.sh',
+  ].join('\n');
+
+  const sampleDcJson = JSON.stringify({
+    name: 'CloudDive Existing',
+    image: 'ghcr.io/example/clouddive:latest',
+    hostRequirements: { cpus: 4 },
+    containerEnv: { CLOUDDIVE_BACKEND: 'github', CLOUDDIVE_RESOLUTION: '1600x900' },
+  });
+
+  const harness = createBrainHarness({
+    kvInitial: { default_backend: 'cnb', profiles: [] },
+    secretsInitial: [
+      { key: 'cnb_token', saved: true },
+      { key: 'cnb_git_token', saved: true },
+      { key: 'clouddive_api_token', saved: true },
+      { key: 'gateway_sync_token', saved: true },
+      { key: 'github_token', saved: true },
+    ],
+    nodeHandler: async (req) => {
+      nodeCalls.push(req);
+      if (req.method === 'cnb/sync_secrets' && req.params.action === 'inspect') {
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            exists: true,
+            hasApiToken: true,
+            hasArchiveKey: true,
+            apiTokenFingerprint: 'a1b2c3d4',
+            archiveKeyFingerprint: 'e5f60718',
+            matchesLocalGatewayToken: mockMatchesLocal,
+            matchesLocalArchiveKey: mockMatchesLocal,
+            allowSlugs: ['acme/existing-desk'],
+            repoAllowed: true,
+          },
+        };
+      }
+      if (req.method === 'cnb/sync_secrets' && req.params.action === 'adopt_to_scope') {
+        return {
+          ok: true,
+          result: {
+            ok: true,
+            adopted: true,
+            targetScope: req.params.targetScope,
+            apiTokenFingerprint: 'a1b2c3d4',
+            hasArchiveKey: true,
+            touchedRemote: false,
+          },
+        };
+      }
+      if (req.method === 'cnb/sync_secrets' && req.params.apiTokenOnly === true) {
+        return {
+          ok: true,
+          result: { ok: true, synced: true, updated: true, apiTokenOnly: true, touchedArchiveKey: false },
+        };
+      }
+      if (req.method === 'github/sync_secrets' && req.params.apiTokenOnly === true) {
+        return {
+          ok: true,
+          result: { ok: true, synced: true, apiTokenOnly: true, touchedArchiveKey: false, syncedNames: ['CLOUDDIVE_API_TOKEN'] },
+        };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      if (req.url === 'https://api.cnb.cool/acme/public-desk') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Public' }) };
+      }
+      if (req.url === 'https://api.cnb.cool/acme/empty-priv') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (req.url === 'https://api.cnb.cool/acme/existing-desk') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (req.url.startsWith('https://api.cnb.cool/acme/existing-desk/-/git/contents/.cnb.yml')) {
+        return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(sampleCnbYml, 'utf8').toString('base64') }) };
+      }
+      if (req.url === 'https://api.github.com/repos/octo/public-gh') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: false, default_branch: 'main' }) };
+      }
+      if (req.url === 'https://api.github.com/repos/octo/existing-gh') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+      }
+      if (req.url.startsWith('https://api.github.com/repos/octo/existing-gh/contents/.devcontainer/devcontainer.json')) {
+        if (req.method === 'PUT') {
+          devcontainerPuts.push(req);
+          return { ok: true, status: 200, body: '{}' };
+        }
+        return { ok: true, status: 200, body: JSON.stringify({ encoding: 'base64', content: Buffer.from(sampleDcJson, 'utf8').toString('base64') }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. Public repos refused on both CNB and GitHub
+  const pubCnb = await rpc('ui/attach_existing_repo', { backend: 'cnb', repo: 'acme/public-desk', profileId: 'pub1' });
+  assert.equal(pubCnb.ok, false);
+  assert.match(String(pubCnb.error || ''), /不是私有|非私有|not private|PUBLIC_REPO_REFUSED/i);
+
+  const pubGh = await rpc('ui/attach_existing_repo', { backend: 'github', repo: 'octo/public-gh', profileId: 'pub2' });
+  assert.equal(pubGh.ok, false);
+  assert.match(String(pubGh.error || ''), /公开仓库|public repository/i);
+
+  // 2. Empty non-CloudDive private repo requires explicit confirmInitEmpty before writing anything
+  const emptyRes = await rpc('ui/attach_existing_repo', { backend: 'cnb', repo: 'acme/empty-priv', profileId: 'empty1' });
+  assert.equal(emptyRes.ok, true);
+  assert.equal(emptyRes.result.ok, false);
+  assert.equal(emptyRes.result.needsInitConfirm, true);
+  assert.equal(nodeCalls.some((c) => c.method === 'cnb/bootstrap_repo'), false);
+
+  // 3. CNB existing CloudDive repo with MISMATCHED local token -> defaults to lossless adopt-isolated, ZERO .cnb.yml / remote writes
+  mockMatchesLocal = false;
+  nodeCalls.length = 0;
+  const cnbAdopt = await rpc('ui/attach_existing_repo', {
+    backend: 'cnb',
+    repo: 'acme/existing-desk',
+    profileId: 'desk-adopted',
+    secretAdoptionMode: 'auto',
+  });
+  assert.equal(cnbAdopt.ok, true);
+  assert.equal(cnbAdopt.result.strategy, 'adopt-isolated');
+  assert.equal(cnbAdopt.result.vaultMode, 'isolated');
+  assert.equal(cnbAdopt.result.vaultScope, 'desk-adopted');
+  assert.equal(cnbAdopt.result.touchedRunnerRepo, false);
+  assert.equal(cnbAdopt.result.touchedSecretsRepo, false);
+  assert.equal(cnbAdopt.result.touchedArchiveKey, false);
+  assert.equal(cnbAdopt.result.cpus, 8);
+  assert.equal(cnbAdopt.result.resolution, '1920x1200');
+  assert.equal(cnbAdopt.result.secretsFile, 'clouddive-existing.yml');
+  assert.equal(nodeCalls.some((c) => c.method === 'cnb/bootstrap_repo' || c.method === 'cnb/patch_spec'), false);
+  assert.ok(nodeCalls.some((c) => c.method === 'cnb/sync_secrets' && c.params.action === 'adopt_to_scope' && c.params.targetScope === 'desk-adopted'));
+
+  // 4. CNB existing CloudDive repo with MATCHED local token -> binds directly to global Vault with ZERO remote writes
+  mockMatchesLocal = true;
+  nodeCalls.length = 0;
+  const cnbMatch = await rpc('ui/attach_existing_repo', {
+    backend: 'cnb',
+    repo: 'acme/existing-desk',
+    profileId: 'desk-matched',
+    secretAdoptionMode: 'auto',
+  });
+  assert.equal(cnbMatch.ok, true);
+  assert.equal(cnbMatch.result.strategy, 'matched-global');
+  assert.equal(cnbMatch.result.vaultMode, 'inherit');
+  assert.equal(cnbMatch.result.touchedRunnerRepo, false);
+  assert.equal(cnbMatch.result.touchedSecretsRepo, false);
+  assert.equal(cnbMatch.result.touchedArchiveKey, false);
+
+  // 5. CNB sync-api-token-only updates API token only, keeping remote archive key untouched
+  nodeCalls.length = 0;
+  const cnbApiOnly = await rpc('ui/attach_existing_repo', {
+    backend: 'cnb',
+    repo: 'acme/existing-desk',
+    profileId: 'desk-sync-api',
+    secretAdoptionMode: 'sync-api-token-only',
+  });
+  assert.equal(cnbApiOnly.ok, true);
+  assert.equal(cnbApiOnly.result.strategy, 'sync-api-token-only');
+  assert.equal(cnbApiOnly.result.touchedRunnerRepo, false);
+  assert.equal(cnbApiOnly.result.touchedArchiveKey, false);
+  assert.ok(nodeCalls.some((c) => c.method === 'cnb/sync_secrets' && c.params.apiTokenOnly === true));
+
+  // 6. GitHub existing CloudDive repo with sync-api-token-only never overwrites devcontainer.json or CLOUDDIVE_ARCHIVE_KEY
+  nodeCalls.length = 0;
+  devcontainerPuts.length = 0;
+  const ghAttach = await rpc('ui/attach_existing_repo', {
+    backend: 'github',
+    repo: 'octo/existing-gh',
+    profileId: 'gh-attached',
+    secretAdoptionMode: 'sync-api-token-only',
+  });
+  assert.equal(ghAttach.ok, true);
+  assert.equal(ghAttach.result.strategy, 'sync-api-token-only');
+  assert.equal(ghAttach.result.touchedRunnerRepo, false);
+  assert.equal(ghAttach.result.touchedArchiveKey, false);
+  assert.equal(ghAttach.result.resolution, '1600x900');
+  assert.equal(devcontainerPuts.length, 0, 'Attaching existing GitHub repo MUST NOT overwrite .devcontainer/devcontainer.json');
+  assert.ok(nodeCalls.some((c) => c.method === 'github/sync_secrets' && c.params.apiTokenOnly === true));
 });

@@ -42,24 +42,109 @@
       <div class="cd-banner" id="doctor-output" hidden></div>
     </section>
 
-    <!-- Zero-CLI One-Click Private Repo Init Wizard -->
+    <!-- 3-Step Consumer Onboarding: Pick Backend -> Connect Once -> Discover & Attach / Create -->
     <section class="cd-card cd-card-accent">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_init">一键初始化私有运行仓</h2>
-          <p class="cd-desc" data-i18n="sec_init_desc">无需安装任何命令行工具：2 步完成开机——先在下方保存 CNB 令牌（或 GitHub 凭证），再点此一键创建或复用私有仓并自动同步网关口令与存档密钥。</p>
+          <h2 class="cd-title" data-i18n="sec_init">3 步接入已有私有仓或新建私有仓</h2>
+          <p class="cd-desc" data-i18n="sec_init_desc">无需安装任何命令行工具：选 CNB（推荐）或 GitHub → 连一次默认令牌自动复用 → 自动拉取我的组织与私有仓，一键无损接入或新建私有仓。</p>
         </div>
+        <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-discover-repos" data-i18n="btn_refresh_repos">拉取我的组织与私有仓</button>
       </div>
 
-      <form class="cd-form-grid" id="init-form">
+      <!-- Shared Backend & Optional Multi-Account Isolated Vault Controls (New / Attach Profile ONLY) -->
+      <div class="cd-form-grid" id="set-onboarding-top">
         <label class="cd-field">
           <span data-i18n="f_backend">云端后端</span>
           <select class="cd-select" id="init-backend">
-            <option value="cnb">CNB（国内直连）</option>
+            <option value="cnb">CNB（推荐 · 国内直连）</option>
             <option value="github">GitHub Codespaces（海外）</option>
           </select>
         </label>
 
+        <!-- Game-Save Vault Isolation Switch (ONLY on New / Attach Profile Creation) -->
+        <div class="cd-vault-toggle-card cd-field-wide">
+          <label class="cd-check">
+            <input type="checkbox" id="init-vault-isolated">
+            <span class="cd-check-stack">
+              <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
+              <span class="cd-hint cd-hint-tight" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
+            </span>
+          </label>
+          <div class="cd-form-grid cd-vault-iso-grid" id="init-vault-config" hidden>
+            <label class="cd-field">
+              <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
+              <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
+            </label>
+            <label class="cd-field">
+              <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
+              <select class="cd-select" id="init-vault-mode">
+                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+              </select>
+            </label>
+            <div class="cd-field cd-field-wide" id="init-vault-token-wrap">
+              <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+              <div class="cd-inline-row">
+                <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
+                <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+              </div>
+            </div>
+            <label class="cd-field" id="init-vault-endpoint-wrap" hidden>
+              <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+              <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+            </label>
+            <label class="cd-field" id="init-vault-token-env-wrap" hidden>
+              <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+              <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- Discovered Private Repos Quick Attach Drawer (auto-populated via ui/discover_account_repos) -->
+      <div class="cd-discover-wrap" id="set-discover-wrap" hidden>
+        <div class="cd-discover-head">
+          <span class="cd-discover-status" id="set-discover-status"></span>
+          <div class="cd-mode-tabs" role="tablist">
+            <button type="button" class="cd-mode-tab" role="tab" id="set-mode-attach" aria-selected="false">
+              <span data-i18n="mode_attach">接入已有仓库</span>
+              <span class="cd-mode-count" id="set-attach-count" hidden>0</span>
+            </button>
+            <button type="button" class="cd-mode-tab is-active" role="tab" id="set-mode-create" aria-selected="true" data-i18n="mode_create">新建私有仓</button>
+          </div>
+        </div>
+
+        <div class="cd-attach-pane" id="set-attach-pane" hidden>
+          <div class="cd-repo-list" id="set-attach-repo-list"></div>
+          <form class="cd-attach-confirm" id="set-attach-form" autocomplete="off" hidden>
+            <div class="cd-secret-top">
+              <strong id="set-attach-slug"></strong>
+              <span class="cd-pill cd-pill-ok">Private</span>
+            </div>
+            <div class="cd-form-grid">
+              <label class="cd-field">
+                <span data-i18n="f_profile_id">档案标识 (ID)</span>
+                <input type="text" class="cd-input" id="set-attach-profile-id" required autocomplete="off" spellcheck="false">
+              </label>
+              <label class="cd-field" id="set-attach-adopt-wrap">
+                <span data-i18n="f_secret_adoption">密钥续接方式</span>
+                <select class="cd-select" id="set-attach-adoption-mode"></select>
+              </label>
+              <label class="cd-field cd-field-wide" id="set-attach-user-tok-wrap" hidden>
+                <span data-i18n="f_user_api_token">粘贴该仓原有 CLOUDDIVE_API_TOKEN</span>
+                <input type="password" class="cd-input" id="set-attach-user-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_user_api_token" placeholder="至少 16 位；仅写入本地保险库，不改远端">
+              </label>
+            </div>
+            <div class="cd-hint cd-hint-tight" id="set-attach-hint"></div>
+            <div class="cd-form-actions">
+              <button type="submit" class="cd-btn cd-btn-primary" id="btn-set-attach-submit" data-i18n="btn_attach_submit">一键安全接入</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <form class="cd-form-grid" id="init-form">
         <label class="cd-field">
           <span data-i18n="f_owner">组织 / 用户名 (Owner)</span>
           <div class="cd-inline-row">
@@ -100,42 +185,6 @@
             <option value="auto">auto（按核数自适应）</option>
           </select>
         </label>
-
-        <!-- Game-Save Vault Isolation Switch (ONLY on New Profile Creation) -->
-        <div class="cd-vault-toggle-card cd-field-wide">
-          <label class="cd-check">
-            <input type="checkbox" id="init-vault-isolated">
-            <span class="cd-check-stack">
-              <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault</strong>
-              <span class="cd-hint cd-hint-tight" data-i18n="vault_iso_sub">关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离</span>
-            </span>
-          </label>
-          <div class="cd-form-grid cd-vault-iso-grid" id="init-vault-config" hidden>
-            <label class="cd-field">
-              <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
-              <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
-            </label>
-            <label class="cd-field">
-              <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
-              <select class="cd-select" id="init-vault-mode">
-                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
-                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
-              </select>
-            </label>
-            <label class="cd-field cd-field-wide" id="init-vault-token-wrap">
-              <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
-              <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
-            </label>
-            <label class="cd-field" id="init-vault-endpoint-wrap" hidden>
-              <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
-              <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
-            </label>
-            <label class="cd-field" id="init-vault-token-env-wrap" hidden>
-              <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
-              <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
-            </label>
-          </div>
-        </div>
 
         <details class="cd-details cd-field-wide" id="init-cnb-secrets-details">
           <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>

@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v1.4.0)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.0)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -415,7 +415,7 @@ function sanitizeProfileEntry(raw) {
   return out;
 }
 
-function initPluginHome({ pluginHome, pluginVersion = '1.4.0' } = {}) {
+function initPluginHome({ pluginHome, pluginVersion = '0.5.0' } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   ensureDirStrict(homePath, 0o700);
   const homeReal = fs.realpathSync(homePath);
@@ -477,7 +477,7 @@ function initPluginHome({ pluginHome, pluginVersion = '1.4.0' } = {}) {
   const manifestDoc = {
     schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
     pluginId: PLUGIN_ID,
-    pluginVersion: String(pluginVersion || '1.4.0'),
+    pluginVersion: String(pluginVersion || '0.5.0'),
     defaultVaultScope: DEFAULT_VAULT_SCOPE,
     activeVaultProvider: activeProvider,
     layout: {
@@ -509,7 +509,7 @@ function initPluginHome({ pluginHome, pluginVersion = '1.4.0' } = {}) {
   };
 }
 
-function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '1.4.0' } = {}) {
+function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '0.5.0' } = {}) {
   const initRes = initPluginHome({ pluginHome, pluginVersion });
   const homeReal = initRes.path;
   const sanitized = [];
@@ -1438,7 +1438,7 @@ async function initVaultScope({
   passphraseEnv = '',
   passphrase = '',
   initialSecrets = null,
-  pluginVersion = '1.4.0',
+  pluginVersion = '0.5.0',
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const cleanMode = String(mode || 'file-encrypted').trim();
@@ -1657,7 +1657,7 @@ async function listVaultScopes({ pluginHome, hostSecrets = null, passphrase } = 
   return results;
 }
 
-async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '1.4.0', hostSecrets = null, passphrase } = {}) {
+async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '0.5.0', hostSecrets = null, passphrase } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   if (ensureInit) {
     initPluginHome({ pluginHome: homePath, pluginVersion });

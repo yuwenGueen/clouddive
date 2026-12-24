@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.4.0).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.0).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '1.4.0';
+const PLUGIN_VERSION_DEFAULT = '0.5.0';
 const ALLOWED_PROXY_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const PROXY_CNB_RUN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cnb\.run$/i;
 const PROXY_GH_DEV_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.github\.dev$/i;
@@ -827,10 +827,290 @@ function opCnbBootstrapRepo(params, secrets) {
   });
 }
 
+function sha256Fingerprint8(val) {
+  const s = String(val ?? '').trim();
+  if (!s) return '';
+  return crypto.createHash('sha256').update(s, 'utf8').digest('hex').slice(0, 8);
+}
+
+function constantTimeEqualSecrets(a, b) {
+  const sa = String(a ?? '').trim();
+  const sb = String(b ?? '').trim();
+  if (!sa || !sb) return false;
+  const da = crypto.createHash('sha256').update(sa, 'utf8').digest();
+  const db = crypto.createHash('sha256').update(sb, 'utf8').digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
+function stripInlineYamlComment(rawVal) {
+  const s = String(rawVal ?? '').trim();
+  if (!s) return '';
+  if (s.startsWith('"')) {
+    let escaped = false;
+    for (let i = 1; i < s.length; i += 1) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (s[i] === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (s[i] === '"') return s.slice(0, i + 1);
+    }
+    return s;
+  }
+  if (s.startsWith("'")) {
+    for (let i = 1; i < s.length; i += 1) {
+      if (s[i] === "'") {
+        if (s[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        return s.slice(0, i + 1);
+      }
+    }
+    return s;
+  }
+  return s.replace(/\s+#.*$/, '').trim();
+}
+
+function parseCnbSecretsYaml(rawYaml = '') {
+  const raw = String(rawYaml || '');
+  const lines = splitLinesKeepEnds(raw);
+  let apiToken = '';
+  let archiveKey = '';
+  const allowSlugs = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const [body] = yamlSplitEol(lines[i]);
+    if (yamlBlankOrComment(body) || body.startsWith(' ') || body.startsWith('\t')) continue;
+
+    const mTok = /^CLOUDDIVE_API_TOKEN[ \t]*:(.*)$/.exec(body);
+    if (mTok && !apiToken) {
+      const parsed = unquoteYamlScalar(stripInlineYamlComment(mTok[1]));
+      if (parsed && !/^<[^>]+>$/.test(parsed)) apiToken = parsed;
+      continue;
+    }
+    const mAk = /^CLOUDDIVE_ARCHIVE_KEY[ \t]*:(.*)$/.exec(body);
+    if (mAk && !archiveKey) {
+      const parsed = unquoteYamlScalar(stripInlineYamlComment(mAk[1]));
+      if (parsed && !/^<[^>]+>$/.test(parsed)) archiveKey = parsed;
+      continue;
+    }
+    const mAllow = /^allow_slugs[ \t]*:(.*)$/.exec(body);
+    if (mAllow) {
+      const rest = mAllow[1].trim();
+      const flowM = /^\[(.*)\](?:\s*#.*)?$/.exec(rest);
+      if (flowM) {
+        for (const item of flowM[1].split(',')) {
+          const slug = unquoteYamlScalar(item.trim());
+          if (slug && !allowSlugs.includes(slug)) allowSlugs.push(slug);
+        }
+      } else if (!rest || rest.startsWith('#')) {
+        const endIdx = yamlBlockEnd(lines, i + 1, 0, { allowSameIndentSeq: true });
+        for (let j = i + 1; j < endIdx; j += 1) {
+          const [subBody] = yamlSplitEol(lines[j]);
+          if (yamlBlankOrComment(subBody)) continue;
+          const im = /^\s*-\s+(.*)$/.exec(subBody);
+          if (im) {
+            const slug = unquoteYamlScalar(stripInlineYamlComment(im[1]));
+            if (slug && !allowSlugs.includes(slug)) allowSlugs.push(slug);
+          }
+        }
+      } else {
+        const single = unquoteYamlScalar(stripInlineYamlComment(rest));
+        if (single && !allowSlugs.includes(single)) allowSlugs.push(single);
+      }
+    }
+  }
+
+  return { apiToken, archiveKey, allowSlugs };
+}
+
+async function readCnbRemoteSecretsFile({
+  cnbToken,
+  secretsRepo,
+  secretsFile,
+  branch = DEFAULT_BRANCH,
+  _testGitBaseUrl = '',
+  _testApiEndpoint = 'https://api.cnb.cool',
+  _testSkipAnonymousCheck = false,
+} = {}) {
+  const cleanRepo = validateRepoSlug(secretsRepo, 'secretsRepo');
+  const cleanFile = validateSecretsFilename(secretsFile || 'clouddive.yml');
+  const cleanBranch = validateBranch(branch || DEFAULT_BRANCH);
+  const remoteUrl = buildCnbRemoteUrl(cleanRepo, _testGitBaseUrl || '');
+
+  if (!_testSkipAnonymousCheck) {
+    await verifyCnbAnonymousDenied(cleanRepo, { apiEndpoint: _testApiEndpoint || 'https://api.cnb.cool' });
+  }
+
+  return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
+    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, cleanBranch], { check: false });
+    if (lsProc.status !== 0) {
+      const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken]);
+      throw new Error(`Failed to inspect CNB secrets repo '${cleanRepo}': ${detail}`);
+    }
+    const hasRemoteBranch = Boolean(String(lsProc.stdout || '').trim());
+    if (!hasRemoteBranch) {
+      return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
+    }
+    const workDir = path.join(tmpRoot, 'secrets-ro');
+    runGit(['clone', '--depth', '1', '--branch', cleanBranch, '--single-branch', remoteUrl, workDir]);
+    const targetPath = path.resolve(workDir, cleanFile);
+    if (!targetPath.startsWith(`${path.resolve(workDir)}${path.sep}`)) {
+      throw new Error(`Unsafe secrets file path '${cleanFile}'.`);
+    }
+    if (!fs.existsSync(targetPath)) {
+      return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
+    }
+    const raw = fs.readFileSync(targetPath, 'utf8');
+    const parsed = parseCnbSecretsYaml(raw);
+    return {
+      exists: true,
+      apiToken: parsed.apiToken,
+      archiveKey: parsed.archiveKey,
+      allowSlugs: parsed.allowSlugs,
+      secretsRepo: cleanRepo,
+      secretsFile: cleanFile,
+      branch: cleanBranch,
+    };
+  });
+}
+
+async function opCnbInspectRemoteSecrets(params, secrets) {
+  const cnbToken = String(secrets?.cnb_git_token || params?.ephemeralToken || '').trim();
+  if (!cnbToken) {
+    const err = makeCodedError(
+      'CNB_TOKEN_MISSING',
+      'CNB Git token (cnb_git_token) is missing. Save your CNB Token first.',
+      -32010,
+    );
+    throw err;
+  }
+  const localGatewayToken = String(secrets?.gateway_sync_token || '').trim();
+  const localArchiveKey = String(secrets?.archive_key || '').trim();
+  const runnerRepo = params?.repo ? validateRepoSlug(params.repo, 'repo') : '';
+
+  const info = await readCnbRemoteSecretsFile({
+    cnbToken,
+    secretsRepo: params?.secretsRepo,
+    secretsFile: params?.secretsFile || 'clouddive.yml',
+    branch: params?.branch || DEFAULT_BRANCH,
+    _testGitBaseUrl: params?._testGitBaseUrl || '',
+    _testApiEndpoint: params?._testApiEndpoint || 'https://api.cnb.cool',
+    _testSkipAnonymousCheck: Boolean(params?._testSkipAnonymousCheck),
+  });
+
+  const hasApiToken = Boolean(info.apiToken && info.apiToken.length >= 16);
+  const hasArchiveKey = Boolean(info.archiveKey && info.archiveKey.length >= 16);
+  const repoAllowed = runnerRepo
+    ? info.allowSlugs.length === 0 || info.allowSlugs.some((pat) => globMatchesSlug(pat, runnerRepo))
+    : true;
+
+  // Strictly redacted return: ONLY booleans, 8-char SHA-256 hex fingerprints, and non-secret metadata.
+  return {
+    ok: true,
+    exists: info.exists,
+    secretsRepo: info.secretsRepo,
+    secretsFile: info.secretsFile,
+    branch: info.branch,
+    hasApiToken,
+    hasArchiveKey,
+    apiTokenFingerprint: hasApiToken ? sha256Fingerprint8(info.apiToken) : '',
+    archiveKeyFingerprint: hasArchiveKey ? sha256Fingerprint8(info.archiveKey) : '',
+    localGatewayTokenPresent: Boolean(localGatewayToken && localGatewayToken.length >= 16),
+    matchesLocalGatewayToken: Boolean(hasApiToken && localGatewayToken && constantTimeEqualSecrets(info.apiToken, localGatewayToken)),
+    localArchiveKeyPresent: Boolean(localArchiveKey && localArchiveKey.length >= 16),
+    matchesLocalArchiveKey: Boolean(hasArchiveKey && localArchiveKey && constantTimeEqualSecrets(info.archiveKey, localArchiveKey)),
+    allowSlugs: info.allowSlugs,
+    repoAllowed,
+  };
+}
+
+async function opCnbAdoptRemoteSecretsToScope(params, secrets) {
+  const cnbToken = String(secrets?.cnb_git_token || params?.ephemeralToken || '').trim();
+  if (!cnbToken) {
+    throw makeCodedError(
+      'CNB_TOKEN_MISSING',
+      'CNB Git token (cnb_git_token) is missing. Save your CNB Token first.',
+      -32010,
+    );
+  }
+  const targetScope = vaultProvider.validateVaultScope(params?.targetScope || params?.scope, { allowDefault: false });
+  const mode = params?.mode === 'local-http' ? 'local-http' : 'file-encrypted';
+
+  const info = await readCnbRemoteSecretsFile({
+    cnbToken,
+    secretsRepo: params?.secretsRepo,
+    secretsFile: params?.secretsFile || 'clouddive.yml',
+    branch: params?.branch || DEFAULT_BRANCH,
+    _testGitBaseUrl: params?._testGitBaseUrl || '',
+    _testApiEndpoint: params?._testApiEndpoint || 'https://api.cnb.cool',
+    _testSkipAnonymousCheck: Boolean(params?._testSkipAnonymousCheck),
+  });
+
+  if (!info.exists) {
+    throw makeCodedError(
+      'REMOTE_SECRETS_NOT_FOUND',
+      `Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' does not exist.`,
+    );
+  }
+  if (!info.apiToken || info.apiToken.length < 16) {
+    throw makeCodedError(
+      'REMOTE_API_TOKEN_MISSING',
+      `Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' does not contain a valid CLOUDDIVE_API_TOKEN (>=16 chars).`,
+    );
+  }
+
+  const hasArchiveKey = Boolean(info.archiveKey && info.archiveKey.length >= 16);
+  const initialSecrets = {
+    cnb_token: cnbToken,
+    clouddive_api_token: info.apiToken,
+    ...(hasArchiveKey ? { archive_key: info.archiveKey } : {}),
+  };
+
+  try {
+    await vaultProvider.initVaultScope({
+      pluginHome: params?._testPluginHome || params?.pluginHome,
+      scope: targetScope,
+      mode,
+      endpoint: params?.endpoint || '',
+      tokenEnv: params?.tokenEnv || '',
+      tokenHeader: params?.tokenHeader || 'X-Vault-Token',
+      passphraseEnv: params?.passphraseEnv || '',
+      initialSecrets,
+      pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+    });
+  } catch (err) {
+    const safeMsg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [cnbToken, info.apiToken, info.archiveKey]);
+    throw makeCodedError(err?.code || 'VAULT_INIT_FAILED', safeMsg);
+  }
+
+  // Plaintext secrets stay strictly inside Worker & encrypted vault file; return redacted summary only.
+  return {
+    ok: true,
+    adopted: true,
+    scope: targetScope,
+    provider: 'local-vault',
+    mode,
+    secretsRepo: info.secretsRepo,
+    secretsFile: info.secretsFile,
+    branch: info.branch,
+    hasCnbToken: true,
+    hasApiToken: true,
+    hasArchiveKey,
+    apiTokenFingerprint: sha256Fingerprint8(info.apiToken),
+    archiveKeyFingerprint: hasArchiveKey ? sha256Fingerprint8(info.archiveKey) : '',
+  };
+}
+
 async function opCnbSyncSecrets(params, secrets) {
   const cnbToken = String(secrets?.cnb_git_token || '').trim();
   const apiToken = String(secrets?.gateway_sync_token || '').trim();
-  const archiveKey = String(secrets?.archive_key || '').trim();
+  const apiTokenOnly = Boolean(params?.apiTokenOnly);
+  const archiveKey = apiTokenOnly ? '' : String(secrets?.archive_key || '').trim();
 
   if (!cnbToken) {
     throw new Error('CNB Git token (cnb_git_token) is missing. Re-save CNB Token in Settings.');
@@ -838,7 +1118,7 @@ async function opCnbSyncSecrets(params, secrets) {
   if (!apiToken || apiToken.length < 16) {
     throw new Error('CloudDive gateway token (gateway_sync_token) is missing or shorter than 16 chars.');
   }
-  if (!archiveKey || archiveKey.length < 16) {
+  if (!apiTokenOnly && (!archiveKey || archiveKey.length < 16)) {
     throw new Error('CloudDive archive key (archive_key) is missing or shorter than 16 chars.');
   }
 
@@ -856,12 +1136,12 @@ async function opCnbSyncSecrets(params, secrets) {
     await verifyCnbAnonymousDenied(secretsRepo, { apiEndpoint: params?._testApiEndpoint || 'https://api.cnb.cool' });
   }
 
-  const updates = {
-    CLOUDDIVE_API_TOKEN: apiToken,
-    CLOUDDIVE_ARCHIVE_KEY: archiveKey,
-  };
+  // When apiTokenOnly is true, NEVER touch CLOUDDIVE_ARCHIVE_KEY so existing encrypted archives remain readable.
+  const updates = apiTokenOnly
+    ? { CLOUDDIVE_API_TOKEN: apiToken }
+    : { CLOUDDIVE_API_TOKEN: apiToken, CLOUDDIVE_ARCHIVE_KEY: archiveKey };
 
-  return withCnbGitSession({ cnbToken, secretValues: [apiToken, archiveKey] }, ({ tmpRoot, runGit }) => {
+  return withCnbGitSession({ cnbToken, secretValues: [apiToken, archiveKey].filter(Boolean) }, ({ tmpRoot, runGit }) => {
     const lsProc = runGit(['ls-remote', '--heads', remoteUrl, branch], { check: false });
     if (lsProc.status !== 0) {
       const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken, apiToken, archiveKey]);
@@ -895,6 +1175,8 @@ async function opCnbSyncSecrets(params, secrets) {
         synced: true,
         updated: false,
         created: false,
+        apiTokenOnly,
+        touchedArchiveKey: false,
         secretsRepo,
         secretsFile,
         secretsFileUrl: `https://cnb.cool/${secretsRepo}/-/blob/${branch}/${secretsFile}`,
@@ -910,7 +1192,7 @@ async function opCnbSyncSecrets(params, secrets) {
         '-c', 'core.autocrlf=false',
         '-c', 'user.name=CloudDive',
         '-c', 'user.email=clouddive@noreply.local',
-        'commit', '-m', 'chore: sync CloudDive desktop secrets',
+        'commit', '-m', apiTokenOnly ? 'chore: sync CloudDive API token only' : 'chore: sync CloudDive desktop secrets',
       ],
       { cwd: workDir },
     );
@@ -924,6 +1206,8 @@ async function opCnbSyncSecrets(params, secrets) {
       synced: true,
       updated: true,
       created: !existed,
+      apiTokenOnly,
+      touchedArchiveKey: !apiTokenOnly,
       secretsRepo,
       secretsFile,
       secretsFileUrl: `https://cnb.cool/${secretsRepo}/-/blob/${branch}/${secretsFile}`,
@@ -983,8 +1267,9 @@ function opCnbPatchSpec(params, secrets) {
 
 function opGithubSyncSecrets(params, secrets) {
   const repo = validateRepoSlug(params?.repo, 'repo');
+  const apiTokenOnly = Boolean(params?.apiTokenOnly);
   const apiToken = String(secrets?.gateway_sync_token || '').trim();
-  const archiveKey = String(secrets?.archive_key || '').trim();
+  const archiveKey = apiTokenOnly ? '' : String(secrets?.archive_key || '').trim();
   const ghPat = String(secrets?.github_sync_pat || '').trim();
   const isolatedScope =
     params?.vaultScope && String(params.vaultScope).trim() && String(params.vaultScope).trim() !== vaultProvider.DEFAULT_VAULT_SCOPE
@@ -999,7 +1284,7 @@ function opGithubSyncSecrets(params, secrets) {
         : 'CloudDive gateway token (gateway_sync_token) is missing or shorter than 16 chars.',
     );
   }
-  if (!archiveKey || archiveKey.length < 16) {
+  if (!apiTokenOnly && (!archiveKey || archiveKey.length < 16)) {
     throw new Error(
       isolatedScope
         ? `Isolated vault scope '${isolatedScope}' is missing valid archive_key (>=16 chars).`
@@ -1019,6 +1304,8 @@ function opGithubSyncSecrets(params, secrets) {
     return {
       ok: true,
       synced: false,
+      apiTokenOnly,
+      touchedArchiveKey: false,
       needsManualSecrets: true,
       secretsUrl,
       reason: 'gh CLI not found on PATH',
@@ -1040,12 +1327,16 @@ function opGithubSyncSecrets(params, secrets) {
   }
   const allSecrets = [apiToken, archiveKey, ghPat].filter(Boolean);
   const syncedNames = [];
+  // When apiTokenOnly is true, NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!
+  const pairs = apiTokenOnly
+    ? [['CLOUDDIVE_API_TOKEN', apiToken]]
+    : [
+        ['CLOUDDIVE_API_TOKEN', apiToken],
+        ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
+      ];
 
   try {
-    for (const [name, value] of [
-      ['CLOUDDIVE_API_TOKEN', apiToken],
-      ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
-    ]) {
+    for (const [name, value] of pairs) {
       const res = spawnSync(
         ghBin,
         ['secret', 'set', name, '--app', 'codespaces', '-R', repo],
@@ -1061,6 +1352,8 @@ function opGithubSyncSecrets(params, secrets) {
         return {
           ok: true,
           synced: false,
+          apiTokenOnly,
+          touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
           needsManualSecrets: true,
           secretsUrl,
           syncedNames,
@@ -1073,6 +1366,8 @@ function opGithubSyncSecrets(params, secrets) {
     return {
       ok: true,
       synced: true,
+      apiTokenOnly,
+      touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
       needsManualSecrets: false,
       secretsUrl,
       syncedNames,
@@ -1492,7 +1787,8 @@ function defaultHttpsProxyTransport({ url, method, headers, body, timeoutMs }) {
 }
 
 async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = undefined } = {}) {
-  const vaultScope = vaultProvider.validateVaultScope(params?.vaultScope, { allowDefault: false });
+  const rawEphemeral = typeof params?.ephemeralToken === 'string' ? params.ephemeralToken.trim() : '';
+  const hasScope = Boolean(params?.vaultScope && String(params.vaultScope).trim());
   const { parsed, host, secretKey } = assertAllowedProxyUrl(params?.url);
   const method = String(params?.method || 'GET').trim().toUpperCase();
   if (!ALLOWED_PROXY_METHODS.has(method)) {
@@ -1507,16 +1803,29 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
         ? params.body
         : JSON.stringify(params.body);
 
-  // Strict Fail-Closed lookup: ONLY reads from vaults/<vaultScope>/, NEVER falls back to default or Host vault!
-  const pluginHome = _pluginHome !== undefined ? _pluginHome : params?._testPluginHome;
-  const provider = vaultProvider.createVaultProvider({ pluginHome, scope: vaultScope });
-  const token = await provider.getSecret(secretKey);
-  if (!token) {
-    throw makeCodedError(
-      'VAULT_SECRET_MISSING',
-      `Isolated vault scope '${vaultScope}' is missing required credential '${secretKey}' for ${host}. Refusing to fall back to global default vault.`,
-      -32011,
-    );
+  let token = '';
+  if (!hasScope && rawEphemeral) {
+    // Ephemeral discovery-only path for unpersisted isolated accounts: strictly GET on api.cnb.cool / api.github.com!
+    if (method !== 'GET' || (host !== 'api.cnb.cool' && host !== 'api.github.com')) {
+      throw makeCodedError(
+        'PROXY_EPHEMERAL_RESTRICTED',
+        `SECURITY REFUSAL: Ephemeral token discovery only allows read-only GET on api.cnb.cool or api.github.com (refused ${method} ${host}).`,
+      );
+    }
+    token = rawEphemeral;
+  } else {
+    const vaultScope = vaultProvider.validateVaultScope(params?.vaultScope, { allowDefault: false });
+    // Strict Fail-Closed lookup: ONLY reads from vaults/<vaultScope>/, NEVER falls back to default or Host vault!
+    const pluginHome = _pluginHome !== undefined ? _pluginHome : params?._testPluginHome;
+    const provider = vaultProvider.createVaultProvider({ pluginHome, scope: vaultScope });
+    token = await provider.getSecret(secretKey);
+    if (!token) {
+      throw makeCodedError(
+        'VAULT_SECRET_MISSING',
+        `Isolated vault scope '${vaultScope}' is missing required credential '${secretKey}' for ${host}. Refusing to fall back to global default vault.`,
+        -32011,
+      );
+    }
   }
 
   const reqHeaders = {
@@ -1570,6 +1879,7 @@ async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
   const pluginHomeOverride = options.pluginHome;
   const rawScope = String(options.vaultScope || '').trim();
   const autoGenerate = Boolean(options.autoGenerate);
+  const optionalSet = new Set(Array.isArray(options.optionalKeys) ? options.optionalKeys : []);
 
   // Isolated scope path — STRICT FAIL-CLOSED: completely ignores hostSecrets & default scope!
   if (rawScope && rawScope !== vaultProvider.DEFAULT_VAULT_SCOPE) {
@@ -1604,7 +1914,7 @@ async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
       }
       if (val) {
         out[k] = val;
-      } else {
+      } else if (!optionalSet.has(k)) {
         const canonicalName = candidates[0];
         throw makeCodedError(
           'VAULT_SECRET_MISSING',
@@ -1616,7 +1926,7 @@ async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
     return out;
   }
 
-  // Default global-inherit path (100% backward compatible with v1.3.0)
+  // Default global-inherit path (100% backward compatible)
   const merged = {};
   for (const k of keys) {
     const val = hostSecrets && typeof hostSecrets[k] === 'string' ? hostSecrets[k].trim() : '';
@@ -1740,8 +2050,50 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
       });
       return opCnbBootstrapRepo(params || {}, eff);
     }
+    case 'cnb/inspect_remote_secrets': {
+      const hasEphemeral = Boolean(typeof params?.ephemeralToken === 'string' && params.ephemeralToken.trim());
+      const eff = hasEphemeral && !params?.vaultScope
+        ? { cnb_git_token: params.ephemeralToken.trim() }
+        : await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
+            pluginHome: params?._testPluginHome,
+            vaultScope: params?.vaultScope,
+            optionalKeys: ['gateway_sync_token', 'archive_key'],
+          });
+      return opCnbInspectRemoteSecrets(params || {}, eff);
+    }
+    case 'cnb/adopt_remote_secrets_to_scope': {
+      const srcScope = params?.sourceVaultScope || params?.vaultScope || '';
+      const hasEphemeral = Boolean(typeof params?.ephemeralToken === 'string' && params.ephemeralToken.trim());
+      const eff = hasEphemeral && !srcScope
+        ? { cnb_git_token: params.ephemeralToken.trim() }
+        : await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+            pluginHome: params?._testPluginHome,
+            vaultScope: srcScope,
+          });
+      return opCnbAdoptRemoteSecretsToScope(params || {}, eff);
+    }
     case 'cnb/sync_secrets': {
-      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
+      // Action multiplexing preserves zero permission expansion on ghost.json node.secretBindings
+      if (params?.action === 'inspect') {
+        const eff = await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
+          pluginHome: params?._testPluginHome,
+          vaultScope: params?.vaultScope,
+          optionalKeys: ['gateway_sync_token', 'archive_key'],
+        });
+        return opCnbInspectRemoteSecrets(params || {}, eff);
+      }
+      if (params?.action === 'adopt_to_scope') {
+        const srcScope = params?.sourceVaultScope || params?.vaultScope || '';
+        const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+          pluginHome: params?._testPluginHome,
+          vaultScope: srcScope,
+        });
+        return opCnbAdoptRemoteSecretsToScope(params || {}, eff);
+      }
+      const needKeys = params?.apiTokenOnly
+        ? ['cnb_git_token', 'gateway_sync_token']
+        : ['cnb_git_token', 'gateway_sync_token', 'archive_key'];
+      const eff = await resolveOperationSecrets(secrets, needKeys, {
         pluginHome: params?._testPluginHome,
         vaultScope: params?.vaultScope,
         autoGenerate: Boolean(params?.autoGenerateSecrets),
@@ -1756,7 +2108,10 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
       return opCnbPatchSpec(params || {}, eff);
     }
     case 'github/sync_secrets': {
-      const eff = await resolveOperationSecrets(secrets, ['gateway_sync_token', 'archive_key', 'github_sync_pat'], {
+      const needKeys = params?.apiTokenOnly
+        ? ['gateway_sync_token', 'github_sync_pat']
+        : ['gateway_sync_token', 'archive_key', 'github_sync_pat'];
+      const eff = await resolveOperationSecrets(secrets, needKeys, {
         pluginHome: params?._testPluginHome,
         vaultScope: params?.vaultScope,
         autoGenerate: Boolean(params?.autoGenerateSecrets),
@@ -1817,6 +2172,11 @@ function startServer() {
         if (typeof req?.params?.value === 'string' && req.params.value.length >= 6) {
           scrubList.push(req.params.value);
         }
+        for (const extraKey of ['ephemeralToken', 'vaultPlatformToken', 'userApiToken']) {
+          if (typeof req?.params?.[extraKey] === 'string' && req.params[extraKey].length >= 6) {
+            scrubList.push(req.params[extraKey]);
+          }
+        }
         if (req?.params?.initialSecrets && typeof req.params.initialSecrets === 'object') {
           for (const v of Object.values(req.params.initialSecrets)) {
             if (typeof v === 'string' && v.length >= 6) scrubList.push(v);
@@ -1852,10 +2212,14 @@ module.exports = {
   readWorkdirTextFile,
   writeWorkdirTextFile,
   patchCnbYamlSpec,
+  parseCnbSecretsYaml,
+  sha256Fingerprint8,
   mergeCnbSecretsYaml,
   renderCnbBootstrapFiles,
   renderGithubDevcontainerJson,
   opCnbBootstrapRepo,
+  opCnbInspectRemoteSecrets,
+  opCnbAdoptRemoteSecretsToScope,
   opCnbSyncSecrets,
   opCnbPatchSpec,
   opGithubSyncSecrets,
