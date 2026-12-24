@@ -925,6 +925,41 @@ html, body {
   border: 1px solid rgba(128, 128, 128, 0.2);
 }
 
+.cd-guide-img-stage.is-svg {
+  background: transparent;
+  border-color: var(--cd-border, rgba(128, 128, 128, 0.22));
+}
+
+.cd-zero-org-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cd-zero-org-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cd-ai-inherit-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--cd-border, rgba(128, 128, 128, 0.2));
+  background: var(--cd-surface-soft, rgba(128, 128, 128, 0.06));
+  font-size: 12px;
+  color: var(--cd-muted, #64748b);
+  line-height: 1.45;
+}
+
 .cd-guide-img {
   display: block;
   width: 100%;

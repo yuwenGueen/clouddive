@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" width="760" height="360" role="img" aria-label="CNB 组织 (Owner) 获取指南">
+  <style>
+    :root {
+      --bg: #f8fafc; --card: #ffffff; --panel: #f1f5f9; --border: #cbd5e1;
+      --text: #0f172a; --muted: #475569; --accent: #2563eb; --accent-soft: #dbeafe;
+      --ok: #059669; --ok-soft: #d1fae5; --warn: #d97706; --warn-soft: #fef3c7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220; --card: #111c2e; --panel: #18263d; --border: #334155;
+        --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent-soft: #0c4a6e;
+        --ok: #34d399; --ok-soft: #064e3b; --warn: #fbbf24; --warn-soft: #451a03;
+      }
+    }
+    .bg { fill: var(--bg); }
+    .card { fill: var(--card); stroke: var(--border); stroke-width: 1.5; }
+    .panel { fill: var(--panel); stroke: var(--border); stroke-width: 1; }
+    .t { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; fill: var(--text); }
+    .m { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; fill: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--accent); }
+    .badge { fill: var(--accent-soft); }
+    .badge-ok { fill: var(--ok-soft); }
+    .badge-warn { fill: var(--warn-soft); }
+    .arrow { stroke: var(--accent); stroke-width: 2.2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect class="bg" width="760" height="360" rx="16"/>
+  <text class="t" x="28" y="38" font-size="17" font-weight="700">CNB 组织（Owner）3 步获取示意图</text>
+  <text class="m" x="28" y="59" font-size="12">CNB 仓库必须归属在免费组织名下（类似 GitHub Org），个人注册后 10 秒即可建一个专属组织</text>
+
+  <!-- Step 1 -->
+  <rect class="card" x="28" y="80" width="214" height="208" rx="12"/>
+  <rect class="badge" x="42" y="94" width="54" height="22" rx="11"/>
+  <text class="t" x="69" y="109" text-anchor="middle" font-size="11" font-weight="700" fill="var(--accent)">STEP 1</text>
+  <text class="t" x="104" y="109" font-size="13" font-weight="700">新建免费组织</text>
+  <!-- Mock CNB Topbar -->
+  <rect class="panel" x="42" y="126" width="186" height="44" rx="8"/>
+  <circle cx="62" cy="148" r="10" fill="var(--accent)"/>
+  <text x="62" y="152" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">+</text>
+  <text class="t" x="80" y="145" font-size="11" font-weight="600">cnb.cool 左上角「+」</text>
+  <text class="m" x="80" y="160" font-size="10">点击 → 创建组织</text>
+  <rect class="panel" x="42" y="180" width="186" height="46" rx="8"/>
+  <text class="m" x="52" y="198" font-size="10.5">组织标识（英文/数字/短横线）</text>
+  <text class="mono" x="52" y="216" font-size="12" font-weight="700">my-desk-org</text>
+  <text class="m" x="42" y="248" font-size="11">• 免费组织即可，无需认证</text>
+  <text class="m" x="42" y="268" font-size="11">• 建议直接用个人英文名做标识</text>
+
+  <!-- Arrow 1->2 -->
+  <path class="arrow" d="M248 184 H268 M262 178 L269 184 L262 190"/>
+
+  <!-- Step 2 -->
+  <rect class="card" x="274" y="80" width="214" height="208" rx="12"/>
+  <rect class="badge" x="288" y="94" width="54" height="22" rx="11"/>
+  <text class="t" x="315" y="109" text-anchor="middle" font-size="11" font-weight="700" fill="var(--accent)">STEP 2</text>
+  <text class="t" x="350" y="109" font-size="13" font-weight="700">看地址栏即 Owner</text>
+  <!-- Mock Address Bar -->
+  <rect class="panel" x="288" y="126" width="186" height="54" rx="8"/>
+  <text class="m" x="298" y="143" font-size="10">浏览器地址栏</text>
+  <rect x="296" y="150" width="170" height="22" rx="6" fill="var(--card)" stroke="var(--accent)" stroke-width="1.2"/>
+  <text class="m" x="303" y="165" font-size="11">cnb.cool/</text>
+  <text class="mono" x="355" y="165" font-size="11.5" font-weight="700">my-desk-org</text>
+  <!-- Highlight pill -->
+  <rect class="badge-ok" x="288" y="192" width="186" height="36" rx="8"/>
+  <text class="t" x="381" y="208" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ok)">↑ 这段就是 Owner 名称</text>
+  <text class="m" x="381" y="222" text-anchor="middle" font-size="10">支持子组织，如 team/sub</text>
+  <text class="m" x="288" y="248" font-size="11">• 不要带域名前缀，只填组织名</text>
+  <text class="m" x="288" y="268" font-size="11">• 也不要填 @用户名</text>
+
+  <!-- Arrow 2->3 -->
+  <path class="arrow" d="M494 184 H514 M508 178 L515 184 L508 190"/>
+
+  <!-- Step 3 -->
+  <rect class="card" x="520" y="80" width="212" height="208" rx="12"/>
+  <rect class="badge-ok" x="534" y="94" width="54" height="22" rx="11"/>
+  <text class="t" x="561" y="109" text-anchor="middle" font-size="11" font-weight="700" fill="var(--ok)">STEP 3</text>
+  <text class="t" x="596" y="109" font-size="13" font-weight="700">回插件一键刷新</text>
+  <rect class="panel" x="534" y="126" width="184" height="58" rx="8"/>
+  <text class="t" x="546" y="146" font-size="11.5" font-weight="600">Step 3 · 选择或新建私有仓</text>
+  <rect x="546" y="154" width="112" height="22" rx="6" fill="var(--accent)"/>
+  <text x="602" y="169" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">↻ 刷新列表 / 识别</text>
+  <rect class="panel" x="534" y="194" width="184" height="36" rx="8"/>
+  <text class="mono" x="546" y="216" font-size="11.5" font-weight="700">✓ 自动拉出 my-desk-org</text>
+  <text class="m" x="534" y="248" font-size="11">• 自动创建私有运行仓 + 密钥仓</text>
+  <text class="m" x="534" y="268" font-size="11">• 100% 私有，绝不公开你的桌面</text>
+
+  <!-- Footer tip -->
+  <rect class="badge-warn" x="28" y="304" width="704" height="36" rx="10"/>
+  <text class="t" x="44" y="326" font-size="11.5" font-weight="600" fill="var(--warn)">💡 提示：若刷新后仍提示 0 个组织，请确认刚创建的 CNB 令牌已勾选「资源范围：全部」与 group-resource:rw。</text>
+</svg>

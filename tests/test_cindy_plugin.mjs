@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.1 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.2 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.1');
+  assert.equal(manifest.version, '0.5.2');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.1 and contain zero stale 0.5.0 / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.2 and contain zero stale 0.5.0 / 0.5.1 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -49,8 +49,8 @@ test('manifest v0.5.1 (< 1.0.0), zero permission expansion, assets, templates, p
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.1/, `${rel} should reference version 0.5.1`);
-    assert.doesNotMatch(src, /0\.5\.0|1\.4\.0/, `${rel} must not contain stale version 0.5.0 or 1.4.0`);
+    assert.match(src, /0\.5\.2/, `${rel} should reference version 0.5.2`);
+    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1|1\.4\.0/, `${rel} must not contain stale version 0.5.0, 0.5.1, or 1.4.0`);
   }
 
   // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
@@ -139,6 +139,11 @@ test('manifest v0.5.1 (< 1.0.0), zero permission expansion, assets, templates, p
     manifest.entry,
     manifest.icon,
     'assets/cnb-token-guide.jpg',
+    'assets/guide-cnb-owner.svg',
+    'assets/guide-github-pat.svg',
+    'assets/guide-vault-isolation.svg',
+    'assets/guide-secret-adoption.svg',
+    'assets/guide-hybrid-workflow.svg',
     manifest.settingsHtml,
     manifest.panel.html,
     'ui/panel.css',
@@ -956,7 +961,7 @@ test('independent plugin home initializes with 0700/0600 permissions, respects C
     assert.equal(beforeStatus.activeVaultProvider, 'cindy-vault');
     assert.equal(beforeStatus.envOverrideActive, true);
 
-    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '0.5.1' });
+    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '0.5.2' });
     assert.equal(initStatus.ok, true);
     assert.equal(initStatus.initialized, true);
     assert.equal(initStatus.permissionsOk, true);
@@ -1340,13 +1345,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.1 3-step onboarding + CNB guide
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.2 hybrid AI + visual guides
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.1/);
+  assert.match(pluginReadme, /v0\.5\.2/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.1/);
+  assert.match(pluginsRootReadme, /v0\.5\.2/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -1534,7 +1539,7 @@ test('multi-scope isolated Vaults enforce physical/cryptographic isolation, lega
     }
 
     // 3. Initialize v2 plugin home + two independent isolated scopes: work & sandbox
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.1' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.2' });
     const workInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
     const sandInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'sandbox', mode: 'file-encrypted' });
     assert.equal(workInit.scope, 'work');
@@ -1629,7 +1634,7 @@ test('worker vault/proxy_fetch enforces 4-host allowlist, header hygiene, redire
   process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
 
   try {
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.1' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.2' });
     await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
     await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token', value: 'cnb-iso-work-tok-99998888' });
     await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'github_token', value: 'ghp-iso-work-tok-77776666' });
@@ -2111,11 +2116,16 @@ test('v0.5.1 CNB token visual guide modal, ? help buttons, and plain-language hi
     assert.doesNotMatch(css, /color-scheme\s*:/i, `${s.css} must not hardcode color-scheme`);
   }
 
-  // Ensure stale 0.5.0 .cindy artifact is removed
+  // Ensure stale 0.5.0 / 0.5.1 .cindy artifacts are removed
   assert.equal(
     fs.existsSync(path.join(PLUGIN_DIR, 'clouddive-0.5.0.cindy')),
     false,
     'Old clouddive-0.5.0.cindy package must be cleaned up',
+  );
+  assert.equal(
+    fs.existsSync(path.join(PLUGIN_DIR, 'clouddive-0.5.1.cindy')),
+    false,
+    'Old clouddive-0.5.1.cindy package must be cleaned up',
   );
 });
 
@@ -2355,7 +2365,7 @@ test('v0.5.0 worker inspects remote CNB secrets without plaintext leakage, lossl
   process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
 
   try {
-    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.1' });
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '0.5.2' });
     const secretsBare = path.join(tmpBase, 'acme', 'secrets.git');
     fs.mkdirSync(secretsBare, { recursive: true });
     execFileSync('git', ['init', '--bare', secretsBare]);
@@ -2704,4 +2714,360 @@ test('v0.5.0 ui/attach_existing_repo refuses public repos, preserves .cnb.yml & 
   assert.equal(ghAttach.result.resolution, '1600x900');
   assert.equal(devcontainerPuts.length, 0, 'Attaching existing GitHub repo MUST NOT overwrite .devcontainer/devcontainer.json');
   assert.ok(nodeCalls.some((c) => c.method === 'github/sync_secrets' && c.params.apiTokenOnly === true));
+});
+
+// ---------------------------------------------------------------------------
+// v0.5.2 Tests: Global AI Encrypted Vault, Worker Push Guard, Hybrid Sync, & 4+ SVG Guides
+// ---------------------------------------------------------------------------
+
+test('v0.5.2 Worker vault/set_chat_api_key + vault/push_chat_config enforce allowlist, no-redirect, memory-only, redaction, and strict scope isolation', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v052-chatkey-'));
+  try {
+    const globalKey = 'sk-global-super-secret-key-9876543210';
+    const isoKey = 'sk-isolated-work-secret-key-1122334455';
+    const isoGwToken = 'cd-iso-gateway-token-abcdef1234567890';
+    const viewerTicket = 'v1.9999999999999.fakeTicketSignature123';
+
+    // 1. Initially unconfigured in default scope
+    const st0 = await workerMod.handleRpcMethod('vault/chat_key_status', { _testPluginHome: tmpHome });
+    assert.deepEqual(st0, { ok: true, scope: 'default', configured: false });
+
+    // 2. Save global chat_api_key -> stored in vaults/default/secrets.enc (0600, encrypted, never plaintext on disk)
+    const setRes = await workerMod.handleRpcMethod('vault/set_chat_api_key', {
+      _testPluginHome: tmpHome,
+      scope: 'default',
+      apiKey: globalKey,
+    });
+    assert.deepEqual(setRes, { ok: true, scope: 'default', configured: true });
+    assert.equal(JSON.stringify(setRes).includes(globalKey), false);
+
+    const encFile = path.join(tmpHome, 'vaults', 'default', 'secrets.enc');
+    assert.ok(fs.existsSync(encFile), 'default chat_api_key must be stored in vaults/default/secrets.enc');
+    assert.equal(fs.statSync(encFile).mode & 0o777, 0o600, 'secrets.enc must be mode 0600');
+    const diskRaw = fs.readFileSync(encFile, 'utf8');
+    assert.equal(diskRaw.includes(globalKey), false, 'secrets.enc must never store plaintext API key');
+
+    const st1 = await workerMod.handleRpcMethod('vault/chat_key_status', { _testPluginHome: tmpHome });
+    assert.deepEqual(st1, { ok: true, scope: 'default', configured: true });
+
+    // 3. Provision isolated scope WITHOUT chat_api_key -> MUST NOT fall back to global default key!
+    await vaultMod.initVaultScope({
+      pluginHome: tmpHome,
+      scope: 'corp-a',
+      mode: 'file-encrypted',
+      initialSecrets: { clouddive_api_token: isoGwToken },
+      pluginVersion: '0.5.2',
+    });
+    const isoStatusEmpty = await workerMod.handleRpcMethod('vault/chat_key_status', {
+      _testPluginHome: tmpHome,
+      scope: 'corp-a',
+    });
+    assert.deepEqual(isoStatusEmpty, { ok: true, scope: 'corp-a', configured: false });
+
+    await assert.rejects(
+      () =>
+        workerMod.opVaultPushChatConfig(
+          {
+            baseUrl: 'https://demo-18866.cnb.run',
+            vaultScope: 'corp-a',
+            provider: 'qwen',
+            model: 'qwen-plus',
+            persistMode: 'memory',
+          },
+          { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, headers: {}, body: '{"ok":true}' }) },
+        ),
+      (err) => err?.code === 'CHAT_API_KEY_MISSING',
+    );
+
+    // 4. Reject non-gateway hosts, non-HTTPS, and non-memory persistMode
+    for (const badUrl of [
+      'https://api.cnb.cool/foo',
+      'https://api.github.com/user',
+      'https://evil.example.com/steal',
+      'http://demo-18866.cnb.run',
+      'https://demo-18866.cnb.run:8443',
+    ]) {
+      await assert.rejects(
+        () =>
+          workerMod.opVaultPushChatConfig(
+            { baseUrl: badUrl, viewerTicket, provider: 'qwen', model: 'qwen-plus', persistMode: 'memory' },
+            { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, headers: {}, body: '{"ok":true}' }) },
+          ),
+        (err) => err?.code === 'PROXY_HOST_FORBIDDEN',
+        `Expected PROXY_HOST_FORBIDDEN for ${badUrl}`,
+      );
+    }
+
+    for (const badPersist of ['independent', 'shared']) {
+      await assert.rejects(
+        () =>
+          workerMod.opVaultPushChatConfig(
+            { baseUrl: 'https://demo-18866.cnb.run', viewerTicket, provider: 'qwen', model: 'qwen-plus', persistMode: badPersist },
+            { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, headers: {}, body: '{"ok":true}' }) },
+          ),
+        (err) => err?.code === 'CHAT_PERSIST_MEMORY_ONLY',
+      );
+    }
+
+    // 5. Refuse 3xx redirects
+    await assert.rejects(
+      () =>
+        workerMod.opVaultPushChatConfig(
+          { baseUrl: 'https://demo-18866.cnb.run', viewerTicket, provider: 'qwen', model: 'qwen-plus', persistMode: 'memory' },
+          { _pluginHome: tmpHome, _transportFn: async () => ({ status: 302, headers: { location: 'https://evil.test' }, body: '' }) },
+        ),
+      (err) => err?.code === 'PROXY_REDIRECT_FORBIDDEN',
+    );
+
+    // 6. Inherit mode: X-CloudDive-Ticket header -> POST /viewer/chat/config with persistMode="memory" + redaction
+    let capturedInherit = null;
+    const inhRes = await workerMod.opVaultPushChatConfig(
+      {
+        baseUrl: 'https://demo-18866.cnb.run',
+        viewerTicket,
+        provider: 'deepseek',
+        modelBaseUrl: 'https://api.deepseek.com/v1',
+        model: 'deepseek-chat',
+        persistMode: 'memory',
+      },
+      {
+        _pluginHome: tmpHome,
+        _transportFn: async (req) => {
+          capturedInherit = req;
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({
+              ok: true,
+              config: { provider: 'deepseek', model: 'deepseek-chat', source: 'memory', echoLeak: `${globalKey} ${viewerTicket}` },
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(inhRes.ok, true);
+    assert.equal(inhRes.endpoint, '/viewer/chat/config');
+    assert.equal(inhRes.gatewayAuthMode, 'viewer-ticket');
+    assert.equal(inhRes.persistMode, 'memory');
+    assert.equal(capturedInherit.url.href, 'https://demo-18866.cnb.run/viewer/chat/config');
+    assert.equal(capturedInherit.headers['X-CloudDive-Ticket'], viewerTicket);
+    assert.equal(capturedInherit.headers.Authorization, undefined);
+    const sentInhBody = JSON.parse(capturedInherit.body);
+    assert.equal(sentInhBody.persistMode, 'memory');
+    assert.equal(sentInhBody.apiKey, globalKey);
+    assert.equal(JSON.stringify(inhRes).includes(globalKey), false, 'Response must scrub chat_api_key');
+    assert.equal(JSON.stringify(inhRes).includes(viewerTicket), false, 'Response must scrub viewerTicket');
+
+    // 7. Isolated mode: save corp-a chat_api_key -> uses Bearer <isoGwToken> -> POST /chat/config with isoKey ONLY
+    await workerMod.handleRpcMethod('vault/set_chat_api_key', {
+      _testPluginHome: tmpHome,
+      scope: 'corp-a',
+      apiKey: isoKey,
+    });
+    let capturedIso = null;
+    const isoRes = await workerMod.opVaultPushChatConfig(
+      {
+        baseUrl: 'https://corp-desk-18866.app.github.dev',
+        vaultScope: 'corp-a',
+        provider: 'qwen',
+        model: 'qwen-plus',
+        persistMode: 'memory',
+      },
+      {
+        _pluginHome: tmpHome,
+        _transportFn: async (req) => {
+          capturedIso = req;
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ ok: true, config: { provider: 'qwen', model: 'qwen-plus', source: 'memory' } }),
+          };
+        },
+      },
+    );
+    assert.equal(isoRes.ok, true);
+    assert.equal(isoRes.endpoint, '/chat/config');
+    assert.equal(isoRes.gatewayAuthMode, 'isolated-bearer');
+    assert.equal(capturedIso.url.href, 'https://corp-desk-18866.app.github.dev/chat/config');
+    assert.equal(capturedIso.headers.Authorization, `Bearer ${isoGwToken}`);
+    const sentIsoBody = JSON.parse(capturedIso.body);
+    assert.equal(sentIsoBody.persistMode, 'memory');
+    assert.equal(sentIsoBody.apiKey, isoKey);
+    assert.notEqual(sentIsoBody.apiKey, globalKey);
+
+    // 8. Clear default key
+    const clrRes = await workerMod.handleRpcMethod('vault/clear_chat_api_key', { _testPluginHome: tmpHome, scope: 'default' });
+    assert.deepEqual(clrRes, { ok: true, scope: 'default', configured: false });
+    const st2 = await workerMod.handleRpcMethod('vault/chat_key_status', { _testPluginHome: tmpHome, scope: 'default' });
+    assert.deepEqual(st2, { ok: true, scope: 'default', configured: false });
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.2 main.js saves global AI without apiKey in /kv, hot-syncs hybrid mode & memory AI on clouddive_up, and supports live hybrid toggle', async () => {
+  const gatewayPosts = [];
+  const nodeCalls = [];
+  let chatKeyConfigured = false;
+  const testSecret = 'sk-never-write-to-kv-secret-123456';
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      default_resolution: '1920x1080',
+      default_cpus: 4,
+      auto_overlay: true,
+      defaultProfileId: 'desk1',
+      profiles: [{ id: 'desk1', label: 'Desk 1', backend: 'cnb', repo: 'acme/desk-priv', branch: 'main', port: '18866' }],
+    },
+    nodeHandler: async ({ method, params }) => {
+      nodeCalls.push({ method, params });
+      if (method === 'vault/set_chat_api_key') {
+        chatKeyConfigured = true;
+        return { ok: true, result: { ok: true, scope: params.scope || 'default', configured: true } };
+      }
+      if (method === 'vault/chat_key_status') {
+        return { ok: true, result: { ok: true, scope: params.scope || 'default', configured: chatKeyConfigured } };
+      }
+      if (method === 'vault/push_chat_config') {
+        return {
+          ok: true,
+          result: { ok: true, endpoint: '/viewer/chat/config', persistMode: 'memory', provider: params.provider, model: params.model },
+        };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      const u = String(req?.url || '');
+      const method = String(req?.method || 'GET').toUpperCase();
+      if (u.includes('api.cnb.cool') && u.endsWith('/acme/desk-priv')) {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            list: [{ sn: 'sn-live-01', slug: 'acme/desk-priv', branch: 'main', status: 'running', business_id: 'biz-live-01' }],
+          }),
+        };
+      }
+      if (u === 'https://biz-live-01-18866.cnb.run/health') {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true, resolution: '1920x1080', cpus: 4 }),
+        };
+      }
+      if (u === 'https://biz-live-01-18866.cnb.run/status') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, autoOverlay: true, cpus: 4, resolution: '1920x1080' }) };
+      }
+      if (u === 'https://biz-live-01-18866.cnb.run/runtime/mode' && method === 'POST') {
+        const body = JSON.parse(req.body || '{}');
+        gatewayPosts.push({ path: '/runtime/mode', body });
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: body }) };
+      }
+      if (u === 'https://biz-live-01-18866.cnb.run/viewer-ticket' && method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.mintedTicket', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.mintedTicket' }),
+        };
+      }
+      return { ok: true, status: 200, body: '{}' };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `v052-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. Save global AI config with apiKey -> /kv MUST NOT contain apiKey anywhere; Worker receives vault/set_chat_api_key
+  const saveRes = await rpc('ui/save_ai_config', {
+    global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1', injectOnBoot: true, apiKey: testSecret },
+    apiKey: testSecret,
+  });
+  assert.equal(saveRes.ok, true);
+  assert.equal(saveRes.result.keyConfigured, true);
+  const kvObj = harness.getKv();
+  const kvRaw = JSON.stringify(kvObj);
+  assert.equal(kvRaw.includes(testSecret), false, '/kv MUST NEVER store plaintext apiKey');
+  assert.equal(Object.prototype.hasOwnProperty.call(kvObj.global_ai || {}, 'apiKey'), false);
+  assert.ok(nodeCalls.some((c) => c.method === 'vault/set_chat_api_key' && c.params.scope === 'default'));
+
+  // 2. Wake desktop -> automatically pushes hybrid mode + memory-only AI config via Worker
+  const { resMsg: upRes } = await harness.callTool('clouddive_up', { profile: 'desk1', openViewer: false });
+  assert.equal(upRes.ok, true);
+  assert.equal(upRes.result.runtimeModeSynced, true);
+  assert.equal(upRes.result.aiConfigInjected, true);
+  assert.equal(upRes.result.aiProvider, 'deepseek');
+
+  const modeCall = gatewayPosts.find((p) => p.path === '/runtime/mode');
+  assert.ok(modeCall, 'clouddive_up must push /runtime/mode');
+  assert.equal(modeCall.body.hostMode, 'hybrid');
+  assert.equal(modeCall.body.embeddedChat, 'hidden');
+  assert.equal(modeCall.body.compactBar, true);
+  assert.equal(modeCall.body.chatPersistPolicy, 'memory-only');
+
+  const pushCall = nodeCalls.find((c) => c.method === 'vault/push_chat_config');
+  assert.ok(pushCall, 'clouddive_up must invoke Worker vault/push_chat_config');
+  assert.equal(pushCall.params.persistMode, 'memory');
+  assert.equal(pushCall.params.viewerTicket, 'v1.9999999999999.mintedTicket');
+  assert.equal(pushCall.params.aiKeyScope, 'default');
+  assert.equal(Object.prototype.hasOwnProperty.call(pushCall.params, 'apiKey'), false, 'main.js never holds or sends plaintext chat_api_key');
+
+  // 3. Toggle hybrid_mode_enabled -> false in preferences immediately pushes cloud mode to running desktop
+  gatewayPosts.length = 0;
+  const prefRes = await rpc('ui/update_preferences', { hybrid_mode_enabled: false });
+  assert.equal(prefRes.ok, true);
+  assert.deepEqual(prefRes.result.syncedModeProfiles, ['desk1']);
+  assert.equal(gatewayPosts[0].path, '/runtime/mode');
+  assert.equal(gatewayPosts[0].body.hostMode, 'cloud');
+  assert.equal(gatewayPosts[0].body.embeddedChat, 'visible');
+  assert.equal(gatewayPosts[0].body.compactBar, false);
+  assert.equal(gatewayPosts[0].body.chatPersistPolicy, 'default');
+});
+
+test('v0.5.2 ships all 4+ local SVG guides (<= 8KB each, zero external URLs) and wires ? help modals cleanly across panel, workspace, and settings', () => {
+  const expectedSvgs = [
+    'guide-cnb-owner.svg',
+    'guide-github-pat.svg',
+    'guide-vault-isolation.svg',
+    'guide-secret-adoption.svg',
+    'guide-hybrid-workflow.svg',
+  ];
+  for (const name of expectedSvgs) {
+    const full = path.join(PLUGIN_DIR, 'assets', name);
+    assert.ok(fs.existsSync(full), `Missing SVG visual guide: assets/${name}`);
+    const stat = fs.statSync(full);
+    assert.ok(stat.size > 500 && stat.size <= 8 * 1024, `assets/${name} must be <= 8 KB (got ${stat.size} B)`);
+    const svg = fs.readFileSync(full, 'utf8');
+    assert.ok(svg.includes('<svg') && svg.includes('prefers-color-scheme'), `assets/${name} must be adaptive light/dark SVG`);
+    const svgWithoutXmlns = svg.replace(/xmlns="http:\/\/www\.w3\.org\/2000\/svg"/g, '');
+    assert.doesNotMatch(svgWithoutXmlns, /https?:\/\//i, `assets/${name} must have zero external requests`);
+    assert.doesNotMatch(svg, /<script/i, `assets/${name} must not contain <script>`);
+  }
+
+  for (const surface of [
+    { html: 'ui/panel.html', js: 'ui/panel.js', requiredGuides: ['cnb-owner', 'github-pat', 'vault-isolation', 'secret-adoption', 'hybrid-workflow'] },
+    { html: 'ui/workspace.html', js: 'ui/workspace.js', requiredGuides: ['cnb-owner', 'github-pat', 'vault-isolation', 'secret-adoption', 'hybrid-workflow'] },
+    { html: 'ui/settings.html', js: 'ui/settings.js', requiredGuides: ['cnb-owner', 'github-pat', 'vault-isolation', 'secret-adoption', 'hybrid-workflow'] },
+  ]) {
+    const html = fs.readFileSync(path.join(PLUGIN_DIR, surface.html), 'utf8');
+    const js = fs.readFileSync(path.join(PLUGIN_DIR, surface.js), 'utf8');
+    for (const g of surface.requiredGuides) {
+      assert.ok(html.includes(`data-open-guide="${g}"`), `${surface.html} must wire ? button for guide '${g}'`);
+    }
+    assert.ok(html.includes('cnb-zero-org-banner'), `${surface.html} must include CNB zero-org creation guidance banner`);
+    assert.ok(html.includes('create_ai_inherit_note'), `${surface.html} create form must keep minimal AI inheritance note`);
+    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${surface.html} must not have inline scripts`);
+    assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${surface.html} must not have inline handlers`);
+    assert.doesNotMatch(js, /innerHTML\s*=/i, `${surface.js} must not assign innerHTML`);
+  }
 });

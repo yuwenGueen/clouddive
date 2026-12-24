@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.1
+// CloudDive Cindy Plugin Settings v0.5.2
 (function () {
   const CHANNEL_NAME = 'clouddive-plugin-v1';
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
@@ -72,6 +72,49 @@
       guide_zoom_out: '适应宽度',
       guide_open_cnb: '前往 CNB 控制台创建 ↗',
       guide_img_alt: 'CNB 访问令牌权限勾选参考示意图',
+      guide_gh_link_trigger: '查看 PAT 创建示意图',
+      guide_cnb_owner_title: 'CNB 组织（Owner）获取指南',
+      guide_cnb_owner_tip: 'CNB 仓库必须归属在免费组织名下：注册 CNB 后点左上角「+」新建免费组织，浏览器地址栏 cnb.cool/<组织名> 即为 Owner，回到插件点刷新即可自动拉出。',
+      guide_cnb_owner_link: '前往 cnb.cool 创建组织 ↗',
+      guide_gh_pat_title: 'GitHub Classic PAT 创建要点',
+      guide_gh_pat_tip: '直达链接会自动预选 Classic Token 并勾选 repo 与 codespace；选好有效期后点底部 Generate token，立刻复制仅显示一次的 ghp_... 贴回插件。',
+      guide_gh_pat_link: '前往 GitHub 创建 Classic PAT ↗',
+      guide_vault_iso_title: '全局 Vault vs 局部独立 Vault',
+      guide_vault_iso_tip: '像游戏建档一样：单账号保持关闭复用全局令牌最省心；多账号或团队隔离再开启独立 Vault，密钥分目录域绑定加密，绝不串号。',
+      guide_secret_adopt_title: '已有私有仓安全续接对照',
+      guide_secret_adopt_tip: '安全铁律：CLOUDDIVE_ARCHIVE_KEY 永不覆写！接入已有仓不会改写 .cnb.yml / devcontainer.json，历史加密存档绝对安全。',
+      guide_hybrid_title: '半云模式 · 多任务策略 · 扫码交接',
+      guide_hybrid_tip: '全局配置与模型 API Key 仅留本机，开机按需内存热注入云端；遇扫码自动展右侧栏，扫完一键交还 AI 继续。',
+      cnb_zero_org_tip: '未检测到 CNB 组织：请先前往 cnb.cool 点左上角「+」新建免费组织，再点刷新。',
+      link_cnb_create_org: '前往 cnb.cool 创建免费组织 ↗',
+      create_ai_inherit_note: '默认继承插件全局 AI 模型配置（开机内存热注入，不写入云端仓库）。',
+      sec_ai_override_adv: '可选：为该档案覆盖或关闭 AI 模型注入',
+      f_ai_override_mode: '该档案 AI 模型策略',
+      opt_ai_inherit: '继承插件全局 AI 模型（推荐）',
+      opt_ai_disabled: '该档案不自动注入 AI 模型',
+      opt_ai_iso_custom: '独立 Vault 专属模型与密钥（需开启上方独立 Vault）',
+      f_ai_provider: '模型供应商 (Provider)',
+      f_ai_model: '模型名称 (Model)',
+      f_ai_base_url: 'Base URL（可选）',
+      f_ai_vision_model: '视觉模型（可选）',
+      f_ai_api_key: '模型 API Key（仅加密存本机 default Vault，绝不写入 /kv 或云仓）',
+      f_ai_iso_key: '专属模型 API Key（仅存该独立 Vault）',
+      ph_ai_api_key: '输入新 Key（留空保留已存密钥）',
+      sec_hybrid_ai: '宿主半云模式（Hybrid）与全局 AI 模型网关',
+      sec_hybrid_ai_desc: '全局模型 API Key 仅加密保存在本机 ~/.clouddive-plugin/vaults/default/secrets.enc（0600 + AES-256-GCM），开机自动以纯内存模式热注入容器，云端私有仓彻底零模型密钥。',
+      pill_ai_key_set: '已存本机密钥',
+      pill_ai_key_unset: '未设密钥',
+      pill_ai_key_cnb: 'CNB 内置免密',
+      pref_hybrid_mode: '启用宿主半云模式（Hybrid · 锁定云端纯内存托管，不写云端密钥仓；关闭可切回纯云模式）',
+      pref_hybrid_hide_chat: '隐藏云端内置聊天抽屉（防侧栏对话套娃，释放 100% 画布；取消勾选可随时呼出）',
+      pref_hybrid_compact_bar: '启用精简云端顶栏（保留地址栏、标签、分辨率与交还按钮，隐藏冗余外层控件）',
+      pref_global_ai_enabled: '开启全局 AI 模型配置（开机自动以纯内存模式热注入运行中云桌面）',
+      pref_ai_inject_boot: '每次云桌面唤醒就绪后自动内存注入（injectOnBoot）',
+      btn_save_ai: '保存全局模型配置',
+      btn_saving_ai: '保存中…',
+      btn_sync_running: '立即同步到运行中云桌面',
+      btn_syncing_running: '同步中…',
+      btn_clear_key: '清除已存密钥',
       btn_close: '关闭',
       ph_secret_token: '粘贴令牌后点击保存',
       btn_save: '保存',
@@ -230,6 +273,49 @@
       guide_zoom_out: 'Fit Width',
       guide_open_cnb: 'Open CNB Token Console ↗',
       guide_img_alt: 'CNB access token permission checklist reference screenshot',
+      guide_gh_link_trigger: 'View PAT Visual Guide',
+      guide_cnb_owner_title: 'How to Get Your CNB Organization (Owner)',
+      guide_cnb_owner_tip: 'CNB repos live under a free organization: click "+" at top-left on cnb.cool to create one; the URL cnb.cool/<org> is your Owner. Then click Refresh here.',
+      guide_cnb_owner_link: 'Open cnb.cool to Create Org ↗',
+      guide_gh_pat_title: 'GitHub Classic PAT Quick Guide',
+      guide_gh_pat_tip: 'The direct link pre-selects Classic Token with repo + codespace scopes. Pick an expiration, click Generate token at the bottom, and copy ghp_... right back here.',
+      guide_gh_pat_link: 'Open GitHub Classic PAT Console ↗',
+      guide_vault_iso_title: 'Global Vault vs Isolated Local Vault',
+      guide_vault_iso_tip: 'Single-account users should keep this off to reuse global tokens. Turn it on for separate work/personal accounts—secrets stay physically isolated with scope-bound AES-256-GCM.',
+      guide_secret_adopt_title: 'Lossless Secret Adoption Safety Guide',
+      guide_secret_adopt_tip: 'Hard guarantee: CLOUDDIVE_ARCHIVE_KEY is NEVER overwritten and existing .cnb.yml / devcontainer.json files stay untouched.',
+      guide_hybrid_title: 'Hybrid Mode · Multi-Task Strategy · Login Handoff',
+      guide_hybrid_tip: 'Global AI config & keys stay local and hot-inject into container RAM on wake. QR/CAPTCHA handoffs auto-open the sidebar and resume once you return control.',
+      cnb_zero_org_tip: 'No CNB organization found: click "+" at top-left on cnb.cool to create a free org, then refresh.',
+      link_cnb_create_org: 'Open cnb.cool to Create Free Org ↗',
+      create_ai_inherit_note: 'Inherits global plugin AI model config by default (memory-only hot injection on boot; never written to cloud repos).',
+      sec_ai_override_adv: 'Optional: Override or disable AI model injection for this profile',
+      f_ai_override_mode: 'Profile AI Model Policy',
+      opt_ai_inherit: 'Inherit global AI model (recommended)',
+      opt_ai_disabled: 'Disable auto AI injection for this profile',
+      opt_ai_iso_custom: 'Isolated Vault custom model & key (requires Isolated Vault)',
+      f_ai_provider: 'AI Provider',
+      f_ai_model: 'Model ID',
+      f_ai_base_url: 'Base URL (optional)',
+      f_ai_vision_model: 'Vision Model (optional)',
+      f_ai_api_key: 'Model API Key (encrypted in local default Vault; never in /kv or cloud repos)',
+      f_ai_iso_key: 'Dedicated API Key (stored only in isolated Vault)',
+      ph_ai_api_key: 'Paste new key (leave blank to keep existing)',
+      sec_hybrid_ai: 'Host Hybrid Mode & Global AI Model Gateway',
+      sec_hybrid_ai_desc: 'Global AI API key stays encrypted locally in ~/.clouddive-plugin/vaults/default/secrets.enc (0600 + AES-256-GCM) and hot-injects into container RAM on boot—zero model keys in cloud repos.',
+      pill_ai_key_set: 'Local Key Saved',
+      pill_ai_key_unset: 'No Key',
+      pill_ai_key_cnb: 'CNB Built-in',
+      pref_hybrid_mode: 'Enable Host Hybrid Mode (lock memory-only chat policy; turn off for pure cloud mode)',
+      pref_hybrid_hide_chat: 'Hide cloud built-in chat drawer (avoid nested chat; uncheck anytime to show)',
+      pref_hybrid_compact_bar: 'Compact cloud top bar (keep URL, tabs, resolution & handoff; hide redundant outer chrome)',
+      pref_global_ai_enabled: 'Enable Global AI Model (auto memory-only hot injection on desktop wake)',
+      pref_ai_inject_boot: 'Inject automatically whenever desktop wakes (injectOnBoot)',
+      btn_save_ai: 'Save Global AI Config',
+      btn_saving_ai: 'Saving…',
+      btn_sync_running: 'Sync Running Desktops Now',
+      btn_syncing_running: 'Syncing…',
+      btn_clear_key: 'Clear Saved Key',
       btn_close: 'Close',
       ph_secret_token: 'Paste token and click Save',
       btn_save: 'Save',
@@ -344,6 +430,10 @@
     auto_open_on_handoff: true,
     profile_strategy: 'default',
     auto_overlay: true,
+    hybrid_mode_enabled: true,
+    hybrid_embedded_chat: 'hidden',
+    hybrid_compact_bar: true,
+    global_ai: { enabled: false, provider: 'qwen', baseUrl: '', model: 'qwen-plus', visionModel: '', injectOnBoot: true },
     defaultProfileId: '',
     profiles: [],
   };
@@ -351,6 +441,19 @@
   let guideZoomed = false;
   let guideScrollTimer = null;
   let guideReturnFocusEl = null;
+  let activeGuideKey = 'cnb-token';
+  let setAiKeyConfigured = false;
+  const AI_PROVIDER_DEFAULTS = {
+    qwen: { model: 'qwen-plus', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+    deepseek: { model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' },
+    ark: { model: '', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3' },
+    zhipu: { model: 'glm-4.5', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
+    openai: { model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1' },
+    gemini: { model: 'gemini-2.5-flash', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+    openrouter: { model: 'anthropic/claude-3.5-sonnet', baseUrl: 'https://openrouter.ai/api/v1' },
+    cnb: { model: 'hunyuan-a13b', baseUrl: '' },
+    custom: { model: '', baseUrl: '' },
+  };
 
   function langPack() {
     return /^zh\b/i.test(locale) ? STRINGS['zh-CN'] : STRINGS.en;
@@ -378,10 +481,105 @@
     }
     const guideImg = document.getElementById('cnb-guide-img');
     if (guideImg) guideImg.setAttribute('alt', pack.guide_img_alt);
+    applySetGuideContent(activeGuideKey);
     syncSetGuideZoomUi();
+    syncSetGlobalAiUi();
     renderBackendSummary();
     renderProfiles();
     if (typeof renderPluginHomeState === 'function') renderPluginHomeState();
+  }
+
+  function getSetGuideSpec(guideKey) {
+    const pack = langPack();
+    switch (guideKey) {
+      case 'cnb-owner':
+        return {
+          title: pack.guide_cnb_owner_title,
+          tip: pack.guide_cnb_owner_tip,
+          imgSrc: '/assets/guide-cnb-owner.svg',
+          imgAlt: pack.guide_cnb_owner_title,
+          isSvg: true,
+          linkHref: 'https://cnb.cool',
+          linkText: pack.guide_cnb_owner_link,
+        };
+      case 'github-pat':
+        return {
+          title: pack.guide_gh_pat_title,
+          tip: pack.guide_gh_pat_tip,
+          imgSrc: '/assets/guide-github-pat.svg',
+          imgAlt: pack.guide_gh_pat_title,
+          isSvg: true,
+          linkHref: 'https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive',
+          linkText: pack.guide_gh_pat_link,
+        };
+      case 'vault-isolation':
+        return {
+          title: pack.guide_vault_iso_title,
+          tip: pack.guide_vault_iso_tip,
+          imgSrc: '/assets/guide-vault-isolation.svg',
+          imgAlt: pack.guide_vault_iso_title,
+          isSvg: true,
+          linkHref: '',
+          linkText: '',
+        };
+      case 'secret-adoption':
+        return {
+          title: pack.guide_secret_adopt_title,
+          tip: pack.guide_secret_adopt_tip,
+          imgSrc: '/assets/guide-secret-adoption.svg',
+          imgAlt: pack.guide_secret_adopt_title,
+          isSvg: true,
+          linkHref: '',
+          linkText: '',
+        };
+      case 'hybrid-workflow':
+        return {
+          title: pack.guide_hybrid_title,
+          tip: pack.guide_hybrid_tip,
+          imgSrc: '/assets/guide-hybrid-workflow.svg',
+          imgAlt: pack.guide_hybrid_title,
+          isSvg: true,
+          linkHref: '',
+          linkText: '',
+        };
+      case 'cnb-token':
+      default:
+        return {
+          title: pack.guide_modal_title,
+          tip: pack.guide_modal_tip,
+          imgSrc: '/assets/cnb-token-guide.jpg',
+          imgAlt: pack.guide_img_alt,
+          isSvg: false,
+          linkHref: 'https://cnb.cool/profile/token',
+          linkText: pack.guide_open_cnb,
+        };
+    }
+  }
+
+  function applySetGuideContent(guideKey) {
+    activeGuideKey = guideKey || 'cnb-token';
+    const spec = getSetGuideSpec(activeGuideKey);
+    const titleEl = document.getElementById('cnb-guide-title');
+    const tipEl = document.getElementById('cnb-guide-tip');
+    const imgEl = document.getElementById('cnb-guide-img');
+    const stageEl = document.getElementById('cnb-guide-stage');
+    const linkEl = document.getElementById('cnb-guide-link');
+    if (titleEl) titleEl.textContent = spec.title;
+    if (tipEl) tipEl.textContent = spec.tip;
+    if (imgEl) {
+      imgEl.setAttribute('src', spec.imgSrc);
+      imgEl.setAttribute('alt', spec.imgAlt);
+    }
+    if (stageEl) stageEl.classList.toggle('is-svg', Boolean(spec.isSvg));
+    if (linkEl) {
+      if (spec.linkHref) {
+        linkEl.hidden = false;
+        linkEl.setAttribute('href', spec.linkHref);
+        linkEl.textContent = spec.linkText;
+      } else {
+        linkEl.hidden = true;
+      }
+    }
   }
 
   function syncSetGuideZoomUi() {
@@ -394,12 +592,13 @@
     if (btn) btn.textContent = guideZoomed ? pack.guide_zoom_out : pack.guide_zoom_in;
   }
 
-  function openSetGuideModal(triggerEl) {
+  function openSetGuideModal(triggerEl, guideKey = 'cnb-token') {
     const modal = document.getElementById('cnb-guide-modal');
     const dialog = document.getElementById('cnb-guide-dialog');
     if (!modal) return;
     guideReturnFocusEl = triggerEl || document.activeElement;
     guideZoomed = false;
+    applySetGuideContent(guideKey || 'cnb-token');
     syncSetGuideZoomUi();
 
     // Auto-resized settings iframe support: anchor dialog near the clicked trigger when iframe height matches full doc
@@ -529,7 +728,7 @@
         return;
       }
       if (data.type === 'settings-changed') {
-        void loadKv();
+        void Promise.all([loadKv(), refreshSetAiStatus()]);
       }
     };
   }
@@ -734,6 +933,57 @@
     }
   }
 
+  function syncSetGlobalAiUi() {
+    const pack = langPack();
+    const ai = kvState.global_ai && typeof kvState.global_ai === 'object' ? kvState.global_ai : {};
+    const prov = String(ai.provider || 'qwen');
+    const enEl = document.getElementById('set-ai-enabled');
+    const provEl = document.getElementById('set-ai-provider');
+    const modEl = document.getElementById('set-ai-model');
+    const baseEl = document.getElementById('set-ai-base-url');
+    const visEl = document.getElementById('set-ai-vision-model');
+    const bootEl = document.getElementById('set-ai-inject-boot');
+    const keyWrap = document.getElementById('set-ai-key-wrap');
+    const pill = document.getElementById('pill-set-ai-key');
+    const clearBtn = document.getElementById('btn-set-clear-ai-key');
+    if (enEl) enEl.checked = Boolean(ai.enabled);
+    if (provEl) provEl.value = prov;
+    if (modEl && document.activeElement !== modEl) {
+      modEl.value = ai.model || '';
+      modEl.placeholder = AI_PROVIDER_DEFAULTS[prov]?.model || 'model-id';
+    }
+    if (baseEl && document.activeElement !== baseEl) {
+      baseEl.value = ai.baseUrl || '';
+      baseEl.placeholder = AI_PROVIDER_DEFAULTS[prov]?.baseUrl || 'https://...';
+    }
+    if (visEl && document.activeElement !== visEl) visEl.value = ai.visionModel || '';
+    if (bootEl) bootEl.checked = ai.injectOnBoot !== false;
+    if (keyWrap) keyWrap.hidden = prov === 'cnb';
+    if (pill) {
+      if (prov === 'cnb') {
+        pill.className = 'cd-pill cd-pill-ok';
+        pill.textContent = pack.pill_ai_key_cnb;
+      } else {
+        pill.className = `cd-pill ${setAiKeyConfigured ? 'cd-pill-ok' : ''}`;
+        pill.textContent = setAiKeyConfigured ? pack.pill_ai_key_set : pack.pill_ai_key_unset;
+      }
+    }
+    if (clearBtn) clearBtn.hidden = !setAiKeyConfigured;
+  }
+
+  async function refreshSetAiStatus() {
+    try {
+      const res = await rpcCall('ui/get_ai_config', {}, 15000);
+      if (res && res.ok) {
+        setAiKeyConfigured = Boolean(res.keyConfigured);
+        if (res.global_ai && typeof res.global_ai === 'object') {
+          kvState.global_ai = res.global_ai;
+        }
+        syncSetGlobalAiUi();
+      }
+    } catch {}
+  }
+
   function syncPrefsForm() {
     const setVal = (id, v) => {
       const el = document.getElementById(id);
@@ -748,6 +998,20 @@
     if (h) h.checked = kvState.auto_open_on_handoff !== false;
     const o = document.getElementById('pref-autoOverlay');
     if (o) o.checked = kvState.auto_overlay !== false;
+    const hm = document.getElementById('pref-hybridMode');
+    const hybridOn = kvState.hybrid_mode_enabled !== false;
+    if (hm) hm.checked = hybridOn;
+    const hc = document.getElementById('pref-hybridHideChat');
+    if (hc) {
+      hc.checked = kvState.hybrid_embedded_chat !== 'visible';
+      hc.disabled = !hybridOn;
+    }
+    const hb = document.getElementById('pref-hybridCompactBar');
+    if (hb) {
+      hb.checked = kvState.hybrid_compact_bar !== false;
+      hb.disabled = !hybridOn;
+    }
+    syncSetGlobalAiUi();
   }
 
   function deriveScopeSlug(raw) {
@@ -794,7 +1058,21 @@
     if (epWrap) epWrap.hidden = vMode !== 'local-http';
     if (envWrap) envWrap.hidden = vMode !== 'local-http';
     if (tokLabel) tokLabel.textContent = isGh ? pack.f_vault_token_gh : pack.f_vault_token_cnb;
-    if (isoGuideBtn) isoGuideBtn.hidden = isGh;
+    if (isoGuideBtn) {
+      isoGuideBtn.hidden = false;
+      isoGuideBtn.dataset.openGuide = isGh ? 'github-pat' : 'cnb-token';
+    }
+    const ownerGuideBtn = document.getElementById('btn-set-cnb-owner-guide');
+    if (ownerGuideBtn) ownerGuideBtn.hidden = isGh;
+
+    const aiModeEl = document.getElementById('set-init-ai-override-mode');
+    const aiCustomBox = document.getElementById('set-init-ai-override-custom');
+    if (aiModeEl && aiCustomBox) {
+      const isoOpt = aiModeEl.querySelector('option[value="isolated-custom"]');
+      if (isoOpt) isoOpt.disabled = !isIso;
+      if (!isIso && aiModeEl.value === 'isolated-custom') aiModeEl.value = 'inherit-global';
+      aiCustomBox.hidden = !(isIso && aiModeEl.value === 'isolated-custom');
+    }
 
     const profVal = String(document.getElementById('init-profile-id')?.value || '').trim();
     const scopeEl = document.getElementById('init-vault-scope');
@@ -1279,6 +1557,11 @@
     const countEl = document.getElementById('set-attach-count');
     const listEl = document.getElementById('set-attach-repo-list');
     if (!wrap) return;
+    const zeroOrgBanner = document.getElementById('set-cnb-zero-org-banner');
+    if (zeroOrgBanner) {
+      const owners = Array.isArray(cached?.owners) ? cached.owners : [];
+      zeroOrgBanner.hidden = !(backend === 'cnb' && Boolean(cached) && owners.length === 0);
+    }
     if (!cached) {
       wrap.hidden = true;
       setSettingsMode('create');
@@ -1620,6 +1903,22 @@
             }
           }
 
+          const aiOvMode = String(document.getElementById('set-init-ai-override-mode')?.value || 'inherit-global');
+          const aiOverride =
+            aiOvMode === 'disabled'
+              ? { mode: 'disabled' }
+              : isIso && aiOvMode === 'isolated-custom'
+                ? {
+                    mode: 'isolated-custom',
+                    provider: String(document.getElementById('set-init-ai-provider')?.value || 'qwen'),
+                    model: String(document.getElementById('set-init-ai-model')?.value || '').trim(),
+                    baseUrl: String(document.getElementById('set-init-ai-base-url')?.value || '').trim(),
+                    injectOnBoot: true,
+                  }
+                : { mode: 'inherit-global' };
+          const aiOverrideApiKey =
+            isIso && aiOvMode === 'isolated-custom' ? String(document.getElementById('set-init-ai-api-key')?.value || '').trim() : '';
+
           const res = await rpcCall(
             'ui/init_repo',
             {
@@ -1630,6 +1929,8 @@
               cpus,
               resolution,
               vaultMode: isIso ? 'isolated' : 'inherit',
+              aiOverride,
+              ...(aiOverrideApiKey ? { aiOverrideApiKey } : {}),
               ...(isIso
                 ? {
                     vaultScope,
@@ -1644,6 +1945,8 @@
             90000,
           );
           if (tokEl) tokEl.value = '';
+          const setAiKeyEl = document.getElementById('set-init-ai-api-key');
+          if (setAiKeyEl) setAiKeyEl.value = '';
           const isoCb = document.getElementById('init-vault-isolated');
           if (isoCb) isoCb.checked = false;
           initScopeManuallyEdited = false;
@@ -1968,6 +2271,8 @@
       });
     }
 
+    document.getElementById('set-init-ai-override-mode')?.addEventListener('change', syncInitBackendVisibility);
+
     const prefIds = [
       ['pref-defaultBackend', 'default_backend', 'str'],
       ['pref-defaultResolution', 'default_resolution', 'str'],
@@ -1976,6 +2281,8 @@
       ['pref-profileStrategy', 'profile_strategy', 'str'],
       ['pref-autoOpenOnHandoff', 'auto_open_on_handoff', 'bool'],
       ['pref-autoOverlay', 'auto_overlay', 'bool'],
+      ['pref-hybridMode', 'hybrid_mode_enabled', 'bool'],
+      ['pref-hybridCompactBar', 'hybrid_compact_bar', 'bool'],
     ];
     for (const [elId, key, kind] of prefIds) {
       const el = document.getElementById(elId);
@@ -1984,6 +2291,7 @@
         if (kind === 'bool') kvState[key] = Boolean(el.checked);
         else if (kind === 'num') kvState[key] = Number(el.value) || 4;
         else kvState[key] = el.value;
+        if (key === 'hybrid_mode_enabled') syncPrefsForm();
         await persistKv(true);
         renderBackendSummary();
         renderProfiles();
@@ -1991,6 +2299,10 @@
         // Dynamically sync preferences to running gateways & default profile repos
         if (key === 'auto_overlay') {
           void rpcCall('ui/sync_preferences', { autoOverlay: kvState.auto_overlay }, 20000)
+            .then(() => showToast(langPack().synced_toast))
+            .catch(() => {});
+        } else if (key === 'hybrid_mode_enabled' || key === 'hybrid_compact_bar') {
+          void rpcCall('ui/update_preferences', { [key]: kvState[key] }, 25000)
             .then(() => showToast(langPack().synced_toast))
             .catch(() => {});
         } else if (key === 'default_cpus' || key === 'default_resolution') {
@@ -2013,9 +2325,149 @@
         }
       });
     }
-    // CNB Token Visual Guide Lightbox Modal
-    document.querySelectorAll('[data-open-cnb-guide]').forEach((btn) => {
-      btn.addEventListener('click', () => openSetGuideModal(btn));
+
+    document.getElementById('pref-hybridHideChat')?.addEventListener('change', async (ev) => {
+      const val = ev.target.checked ? 'hidden' : 'visible';
+      kvState.hybrid_embedded_chat = val;
+      await persistKv(true);
+      void rpcCall('ui/update_preferences', { hybrid_embedded_chat: val }, 25000)
+        .then(() => showToast(langPack().synced_toast))
+        .catch(() => {});
+    });
+
+    document.getElementById('set-ai-provider')?.addEventListener('change', (ev) => {
+      const prov = String(ev.target.value || 'qwen');
+      const def = AI_PROVIDER_DEFAULTS[prov] || {};
+      const modEl = document.getElementById('set-ai-model');
+      const baseEl = document.getElementById('set-ai-base-url');
+      if (modEl) {
+        modEl.placeholder = def.model || 'model-id';
+        if (!modEl.value.trim() || Object.values(AI_PROVIDER_DEFAULTS).some((d) => d.model && d.model === modEl.value.trim())) {
+          modEl.value = def.model || '';
+        }
+      }
+      if (baseEl) baseEl.placeholder = def.baseUrl || 'https://...';
+      const keyWrap = document.getElementById('set-ai-key-wrap');
+      if (keyWrap) keyWrap.hidden = prov === 'cnb';
+    });
+
+    document.getElementById('set-global-ai-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('btn-set-save-ai');
+      const keyInp = document.getElementById('set-ai-api-key');
+      const outEl = document.getElementById('set-ai-output');
+      const pack = langPack();
+      if (!btn) return;
+      btn.disabled = true;
+      btn.textContent = pack.btn_saving_ai;
+      try {
+        const apiKey = String(keyInp?.value || '').trim();
+        const res = await rpcCall(
+          'ui/save_ai_config',
+          {
+            global_ai: {
+              enabled: Boolean(document.getElementById('set-ai-enabled')?.checked),
+              provider: String(document.getElementById('set-ai-provider')?.value || 'qwen'),
+              model: String(document.getElementById('set-ai-model')?.value || '').trim(),
+              baseUrl: String(document.getElementById('set-ai-base-url')?.value || '').trim(),
+              visionModel: String(document.getElementById('set-ai-vision-model')?.value || '').trim(),
+              injectOnBoot: document.getElementById('set-ai-inject-boot')?.checked !== false,
+            },
+            ...(apiKey ? { apiKey } : {}),
+          },
+          25000,
+        );
+        if (keyInp) keyInp.value = '';
+        if (res?.global_ai) kvState.global_ai = res.global_ai;
+        setAiKeyConfigured = Boolean(res?.keyConfigured);
+        syncSetGlobalAiUi();
+        if (outEl) {
+          outEl.hidden = false;
+          outEl.className = 'cd-banner cd-banner-ok';
+          const zh = /^zh\b/i.test(locale);
+          outEl.textContent = zh
+            ? `✓ 全局 AI 模型配置已保存${apiKey ? '（密钥已加密存入本机 vaults/default/secrets.enc，绝不写云端仓库）' : ''}。`
+            : `✓ Global AI config saved${apiKey ? ' (API key encrypted in local vaults/default/secrets.enc; never written to cloud repos)' : ''}.`;
+        }
+      } catch (err) {
+        if (outEl) {
+          outEl.hidden = false;
+          outEl.className = 'cd-banner cd-banner-err';
+          outEl.textContent = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = pack.btn_save_ai;
+      }
+    });
+
+    document.getElementById('btn-set-sync-ai')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-set-sync-ai');
+      const outEl = document.getElementById('set-ai-output');
+      const pack = langPack();
+      if (!btn) return;
+      btn.disabled = true;
+      btn.textContent = pack.btn_syncing_running;
+      try {
+        const res = await rpcCall('ui/sync_hybrid_and_ai', { syncMode: true, syncAi: true, forceAi: true }, 45000);
+        const rc = Number(res?.runningCount || 0);
+        const mc = Array.isArray(res?.syncedModeProfiles) ? res.syncedModeProfiles.length : 0;
+        const ac = Array.isArray(res?.syncedAiProfiles) ? res.syncedAiProfiles.length : 0;
+        const zh = /^zh\b/i.test(locale);
+        if (outEl) {
+          outEl.hidden = false;
+          outEl.className = `cd-banner ${res?.errors?.length ? 'cd-banner-warn' : 'cd-banner-ok'}`;
+          outEl.textContent =
+            rc === 0
+              ? zh
+                ? '当前暂无运行中的云桌面；配置已保存，下次唤醒时自动生效。'
+                : 'No running desktops right now; settings will apply on next wake.'
+              : zh
+                ? `✓ 已即时同步 ${rc} 台运行中云桌面（半云模式 ${mc} 台 · AI 内存注入 ${ac} 台），无需重启容器。`
+                : `✓ Synced ${rc} running desktop(s) (mode: ${mc}, AI memory inject: ${ac}) with zero restart.`;
+        }
+      } catch (err) {
+        if (outEl) {
+          outEl.hidden = false;
+          outEl.className = 'cd-banner cd-banner-err';
+          outEl.textContent = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = pack.btn_sync_running;
+      }
+    });
+
+    document.getElementById('btn-set-clear-ai-key')?.addEventListener('click', async () => {
+      const outEl = document.getElementById('set-ai-output');
+      try {
+        await rpcCall('ui/save_ai_config', { clearApiKey: true }, 20000);
+        setAiKeyConfigured = false;
+        syncSetGlobalAiUi();
+        if (outEl) {
+          outEl.hidden = false;
+          outEl.className = 'cd-banner cd-banner-ok';
+          outEl.textContent = /^zh\b/i.test(locale)
+            ? '已清除本机默认 Vault 中的全局 AI 模型密钥。'
+            : 'Cleared global AI API key from default local Vault.';
+        }
+      } catch (err) {
+        if (outEl) {
+          outEl.hidden = false;
+          outEl.className = 'cd-banner cd-banner-err';
+          outEl.textContent = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+
+    // Universal Visual Guide Lightbox Modal
+    document.querySelectorAll('[data-open-cnb-guide], [data-open-guide]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const key = btn.dataset.openGuide || 'cnb-token';
+        openSetGuideModal(btn, key);
+      });
     });
     document.getElementById('btn-close-cnb-guide')?.addEventListener('click', closeSetGuideModal);
     document.getElementById('btn-close-cnb-guide-foot')?.addEventListener('click', closeSetGuideModal);
@@ -2050,5 +2502,5 @@
 
   bindEvents();
   syncInitBackendVisibility();
-  void initLocale().then(() => Promise.all([refreshSecrets(), loadKv(), refreshPluginHome()]));
+  void initLocale().then(() => Promise.all([refreshSecrets(), loadKv(), refreshPluginHome(), refreshSetAiStatus()]));
 })();

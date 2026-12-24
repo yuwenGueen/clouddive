@@ -17,6 +17,7 @@
         </div>
       </div>
       <div class="cd-header-actions">
+        <button type="button" class="cd-help-btn" id="ws-btn-hybrid-guide" data-open-guide="hybrid-workflow" aria-haspopup="dialog" aria-label="查看半云模式、多任务策略与登录交接图解" title="查看半云模式、多任务策略与登录交接图解">?</button>
         <button type="button" class="cd-btn cd-btn-primary" id="btn-toggle-init" data-i18n="btn_init_toggle">+ 接入 / 新建云桌面</button>
         <button type="button" class="cd-btn cd-btn-ghost" id="btn-refresh" data-i18n="btn_refresh">刷新状态</button>
       </div>
@@ -97,7 +98,10 @@
         </div>
         <div class="cd-inline-token-box" id="ws-gh-token-box" hidden>
           <div class="cd-inline-row-between">
-            <strong data-i18n="inline_gh_title">连接 GitHub 访问令牌 (PAT)</strong>
+            <span class="cd-label-with-help">
+              <strong data-i18n="inline_gh_title">连接 GitHub 访问令牌 (PAT)</strong>
+              <button type="button" class="cd-help-btn" id="ws-btn-gh-guide-step2" data-open-guide="github-pat" aria-haspopup="dialog" aria-label="查看 GitHub Classic PAT 创建要点" title="查看 GitHub Classic PAT 创建要点">?</button>
+            </span>
             <a class="cd-link-inline" href="https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive" data-i18n="link_gh_token">前往 GitHub 创建 PAT ↗</a>
           </div>
           <div class="cd-check-sub" data-i18n="inline_gh_hint">未检测到本机 gh 登录。勾选 repo 与 codespace 权限粘贴后自动拉取仓库（或先运行 gh auth login 后点重新检测）。</div>
@@ -111,13 +115,16 @@
 
       <!-- Optional Multi-Account / Isolated Local Vault Switch (New / Attach Profile ONLY) -->
       <div class="cd-vault-toggle-card">
-        <label class="cd-check-row">
+        <div class="cd-check-row">
           <input type="checkbox" id="ws-init-vault-isolated">
-          <span class="cd-check-text">
-            <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
+          <label class="cd-check-text" for="ws-init-vault-isolated">
+            <span class="cd-label-with-help">
+              <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
+              <button type="button" class="cd-help-btn" id="ws-btn-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
+            </span>
             <span class="cd-check-sub" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
-          </span>
-        </label>
+          </label>
+        </div>
         <div class="cd-form-grid cd-vault-iso-grid" id="ws-init-vault-config" hidden>
           <label class="cd-field">
             <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
@@ -183,10 +190,13 @@
                 <span data-i18n="f_profile_id">档案标识 (ID)</span>
                 <input type="text" class="cd-input" id="ws-attach-profile-id" required autocomplete="off" spellcheck="false">
               </label>
-              <label class="cd-field" id="ws-attach-adopt-wrap">
-                <span data-i18n="f_secret_adoption">密钥续接方式</span>
+              <div class="cd-field" id="ws-attach-adopt-wrap">
+                <span class="cd-label-with-help">
+                  <label for="ws-attach-adoption-mode" data-i18n="f_secret_adoption">密钥续接方式</label>
+                  <button type="button" class="cd-help-btn" id="ws-btn-secret-adopt-guide" data-open-guide="secret-adoption" aria-haspopup="dialog" aria-label="查看已有仓密钥安全续接对照图" title="查看已有仓密钥安全续接对照图">?</button>
+                </span>
                 <select class="cd-select" id="ws-attach-adoption-mode"></select>
-              </label>
+              </div>
               <label class="cd-field cd-field-wide" id="ws-attach-user-tok-wrap" hidden>
                 <span data-i18n="f_user_api_token">粘贴该仓原有 CLOUDDIVE_API_TOKEN</span>
                 <input type="password" class="cd-input" id="ws-attach-user-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_user_api_token" placeholder="至少 16 位；仅写入本地保险库，不改远端">
@@ -200,15 +210,26 @@
         </div>
 
         <!-- Mode B: Create New Private Repo -->
+        <div class="cd-zero-org-banner" id="ws-cnb-zero-org-banner" hidden>
+          <div class="cd-zero-org-row">
+            <span data-i18n="cnb_zero_org_tip">未检测到 CNB 组织：请先前往 cnb.cool 点左上角「+」新建免费组织，再点刷新。</span>
+            <button type="button" class="cd-help-btn" id="ws-btn-cnb-owner-guide-zero" data-open-guide="cnb-owner" aria-haspopup="dialog" aria-label="查看 CNB 组织获取示意图" title="查看 CNB 组织获取示意图">?</button>
+          </div>
+          <a class="cd-link-inline" href="https://cnb.cool" data-i18n="link_cnb_create_org">前往 cnb.cool 创建免费组织 ↗</a>
+        </div>
+
         <form class="cd-form-grid" id="ws-init-form">
-          <label class="cd-field">
-            <span data-i18n="f_owner">组织 / 用户名 (Owner)</span>
+          <div class="cd-field">
+            <span class="cd-label-with-help">
+              <label for="ws-init-owner" data-i18n="f_owner">组织 / 用户名 (Owner)</label>
+              <button type="button" class="cd-help-btn" id="ws-btn-cnb-owner-guide" data-open-guide="cnb-owner" aria-haspopup="dialog" aria-label="查看 CNB 组织获取示意图" title="查看 CNB 组织获取示意图">?</button>
+            </span>
             <select class="cd-select" id="ws-init-owner-select" hidden aria-label="选择组织或用户名"></select>
             <div class="cd-inline-row" id="ws-init-owner-manual-wrap">
               <input type="text" class="cd-input" id="ws-init-owner" required placeholder="your-org">
               <button type="button" class="cd-btn cd-btn-ghost" id="ws-btn-discover" data-i18n="btn_discover">自动识别</button>
             </div>
-          </label>
+          </div>
           <label class="cd-field">
             <span data-i18n="f_repo_name">私有仓名称</span>
             <input type="text" class="cd-input" id="ws-init-repo" required value="clouddive-desktop">
@@ -250,6 +271,50 @@
                 <span data-i18n="f_secrets_file">CNB 独立密钥文件名</span>
                 <input type="text" class="cd-input" id="ws-init-secrets-file" autocomplete="off" spellcheck="false" placeholder="clouddive-cindy-desktop.yml">
               </label>
+            </div>
+          </details>
+
+          <div class="cd-ai-inherit-note cd-field-wide" data-i18n="create_ai_inherit_note">默认继承插件全局 AI 模型配置（开机内存热注入，不写入云端仓库）。</div>
+
+          <details class="cd-details cd-field-wide" id="ws-init-ai-override-details">
+            <summary class="cd-summary" data-i18n="sec_ai_override_adv">可选：为该档案覆盖或关闭 AI 模型注入</summary>
+            <div class="cd-form-grid cd-details-grid">
+              <label class="cd-field cd-field-wide">
+                <span data-i18n="f_ai_override_mode">该档案 AI 模型策略</span>
+                <select class="cd-select" id="ws-init-ai-override-mode">
+                  <option value="inherit-global" data-i18n="opt_ai_inherit">继承插件全局 AI 模型（推荐）</option>
+                  <option value="disabled" data-i18n="opt_ai_disabled">该档案不自动注入 AI 模型</option>
+                  <option value="isolated-custom" data-i18n="opt_ai_iso_custom">独立 Vault 专属模型与密钥（需开启上方独立 Vault）</option>
+                </select>
+              </label>
+              <div class="cd-form-grid cd-field-wide" id="ws-init-ai-override-custom" hidden>
+                <label class="cd-field">
+                  <span data-i18n="f_ai_provider">模型供应商</span>
+                  <select class="cd-select" id="ws-init-ai-provider">
+                    <option value="qwen">通义千问 (Qwen)</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="ark">火山方舟 (Ark)</option>
+                    <option value="zhipu">智谱 GLM</option>
+                    <option value="openai">OpenAI</option>
+                    <option value="gemini">Google Gemini</option>
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="cnb">CNB 内置 AI</option>
+                    <option value="custom">自定义 OpenAI 兼容</option>
+                  </select>
+                </label>
+                <label class="cd-field">
+                  <span data-i18n="f_ai_model">模型名称</span>
+                  <input type="text" class="cd-input" id="ws-init-ai-model" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
+                </label>
+                <label class="cd-field">
+                  <span data-i18n="f_ai_base_url">Base URL（可选）</span>
+                  <input type="text" class="cd-input" id="ws-init-ai-base-url" autocomplete="off" spellcheck="false" placeholder="留空使用默认接口">
+                </label>
+                <label class="cd-field">
+                  <span data-i18n="f_ai_iso_key">专属模型 API Key（仅存该独立 Vault）</span>
+                  <input type="password" class="cd-input" id="ws-init-ai-api-key" autocomplete="off" spellcheck="false" placeholder="仅加密存入 vaults/<scope>/secrets.enc">
+                </label>
+              </div>
             </div>
           </details>
 
@@ -295,13 +360,13 @@
       </div>
 
       <div class="cd-modal-body" id="cnb-guide-scroll">
-        <div class="cd-guide-img-stage">
+        <div class="cd-guide-img-stage" id="cnb-guide-stage">
           <img class="cd-guide-img" id="cnb-guide-img" src="/assets/cnb-token-guide.jpg" alt="CNB 访问令牌权限勾选参考示意图" decoding="async">
         </div>
       </div>
 
       <div class="cd-modal-foot">
-        <a class="cd-btn cd-btn-primary cd-modal-link" href="https://cnb.cool/profile/token" data-i18n="guide_open_cnb">前往 CNB 控制台创建 ↗</a>
+        <a class="cd-btn cd-btn-primary cd-modal-link" id="cnb-guide-link" href="https://cnb.cool/profile/token" data-i18n="guide_open_cnb">前往 CNB 控制台创建 ↗</a>
         <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-cnb-guide-foot" data-i18n="btn_close">关闭</button>
       </div>
     </div>

@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.1
+// CloudDive Cindy Plugin Brain v0.5.2
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.1';
+const PLUGIN_VERSION = '0.5.2';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -31,6 +31,16 @@ const RESOLUTION_RE = /^(\d{3,4})x(\d{3,4})$/i;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 const GATEWAY_URL_RE = /^https:\/\/[a-z0-9-]+(?:\.cnb\.run|\.app\.github\.dev)$/i;
 const VALID_TASK_KINDS = new Set(['chat', 'im', 'scheduler', 'companion', 'orca_lead', 'orca_worker', 'plugin_task', 'learn']);
+const ALLOWED_AI_PROVIDERS = new Set(['qwen', 'deepseek', 'ark', 'zhipu', 'openai', 'gemini', 'openrouter', 'cnb', 'custom']);
+const ALLOWED_AI_OVERRIDE_MODES = new Set(['inherit-global', 'isolated-custom', 'disabled']);
+const DEFAULT_GLOBAL_AI = Object.freeze({
+  enabled: false,
+  provider: 'qwen',
+  baseUrl: '',
+  model: 'qwen-plus',
+  visionModel: '',
+  injectOnBoot: true,
+});
 
 const DEFAULT_SETTINGS = {
   default_backend: 'cnb',
@@ -40,6 +50,10 @@ const DEFAULT_SETTINGS = {
   auto_open_on_handoff: true,
   profile_strategy: 'default',
   auto_overlay: true,
+  hybrid_mode_enabled: true,
+  hybrid_embedded_chat: 'hidden',
+  hybrid_compact_bar: true,
+  global_ai: { ...DEFAULT_GLOBAL_AI },
   defaultProfileId: '',
   profiles: [],
 };
@@ -392,6 +406,59 @@ function renderDefaultDevcontainerJson({ port = DEFAULT_PORT, stateTag = DEFAULT
 // KV Config & Profile Resolution (supports default, by-workdir, by-session)
 // ---------------------------------------------------------------------------
 
+function sanitizeSingleLineText(raw, maxLen = 256) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || /[\r\n\0]/.test(s)) return '';
+  return s.slice(0, maxLen);
+}
+
+function sanitizeGlobalAiConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const prov = String(src.provider || DEFAULT_GLOBAL_AI.provider).trim().toLowerCase();
+  const provider = ALLOWED_AI_PROVIDERS.has(prov) ? prov : DEFAULT_GLOBAL_AI.provider;
+  return {
+    enabled: Boolean(src.enabled),
+    provider,
+    baseUrl: sanitizeSingleLineText(src.baseUrl, 256),
+    model: sanitizeSingleLineText(src.model, 160),
+    visionModel: sanitizeSingleLineText(src.visionModel, 160),
+    injectOnBoot: src.injectOnBoot !== false,
+  };
+}
+
+function sanitizeProfileAiOverride(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rawMode = String(raw.mode || 'inherit-global').trim();
+  if (!ALLOWED_AI_OVERRIDE_MODES.has(rawMode)) return undefined;
+  if (rawMode === 'inherit-global') return { mode: 'inherit-global' };
+  if (rawMode === 'disabled') return { mode: 'disabled' };
+  const prov = String(raw.provider || DEFAULT_GLOBAL_AI.provider).trim().toLowerCase();
+  return {
+    mode: 'isolated-custom',
+    provider: ALLOWED_AI_PROVIDERS.has(prov) ? prov : DEFAULT_GLOBAL_AI.provider,
+    baseUrl: sanitizeSingleLineText(raw.baseUrl, 256),
+    model: sanitizeSingleLineText(raw.model, 160),
+    visionModel: sanitizeSingleLineText(raw.visionModel, 160),
+    injectOnBoot: raw.injectOnBoot !== false,
+  };
+}
+
+function sanitizeProfileForKv(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const copy = { ...raw };
+  // Never persist any secret key field on a profile object in /kv
+  delete copy.apiKey;
+  delete copy.chat_api_key;
+  delete copy.aiOverrideApiKey;
+  if (copy.aiOverride !== undefined) {
+    const cleanAi = sanitizeProfileAiOverride(copy.aiOverride);
+    if (cleanAi) copy.aiOverride = cleanAi;
+    else delete copy.aiOverride;
+  }
+  return copy;
+}
+
 async function readKvConfig() {
   try {
     const resp = await fetch('/kv');
@@ -400,17 +467,32 @@ async function readKvConfig() {
     return {
       ...DEFAULT_SETTINGS,
       ...obj,
-      profiles: Array.isArray(obj.profiles) ? obj.profiles : [],
+      hybrid_mode_enabled: obj.hybrid_mode_enabled !== false,
+      hybrid_embedded_chat: obj.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+      hybrid_compact_bar: obj.hybrid_compact_bar !== false,
+      global_ai: sanitizeGlobalAiConfig(obj.global_ai),
+      profiles: Array.isArray(obj.profiles) ? obj.profiles.map(sanitizeProfileForKv) : [],
     };
   } catch {
-    return { ...DEFAULT_SETTINGS, profiles: [] };
+    return { ...DEFAULT_SETTINGS, global_ai: { ...DEFAULT_GLOBAL_AI }, profiles: [] };
   }
 }
 
 async function writeKvConfig(nextCfg) {
+  const safeCfg = {
+    ...DEFAULT_SETTINGS,
+    ...(nextCfg && typeof nextCfg === 'object' ? nextCfg : {}),
+    hybrid_mode_enabled: nextCfg?.hybrid_mode_enabled !== false,
+    hybrid_embedded_chat: nextCfg?.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+    hybrid_compact_bar: nextCfg?.hybrid_compact_bar !== false,
+    global_ai: sanitizeGlobalAiConfig(nextCfg?.global_ai),
+    profiles: Array.isArray(nextCfg?.profiles) ? nextCfg.profiles.map(sanitizeProfileForKv) : [],
+  };
+  delete safeCfg.apiKey;
+  delete safeCfg.chat_api_key;
   const resp = await fetch('/kv', {
     method: 'PUT',
-    body: JSON.stringify(nextCfg),
+    body: JSON.stringify(safeCfg),
   });
   if (!resp.ok) {
     throw new PluginError('KV_WRITE_FAILED', t(`保存配置失败（HTTP ${resp.status}）`, `Failed to save settings (HTTP ${resp.status})`));
@@ -422,8 +504,8 @@ async function writeKvConfig(nextCfg) {
         .request({
           method: 'plugin/sync_profiles',
           params: {
-            profiles: Array.isArray(nextCfg?.profiles) ? nextCfg.profiles : [],
-            defaultProfileId: nextCfg?.defaultProfileId || '',
+            profiles: Array.isArray(safeCfg?.profiles) ? safeCfg.profiles : [],
+            defaultProfileId: safeCfg?.defaultProfileId || '',
             pluginVersion: PLUGIN_VERSION,
           },
           timeoutMs: 8000,
@@ -844,6 +926,7 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     vaultMode,
     vaultScope,
     vaultProviderMode: String(chosen?.vaultProviderMode || '').trim(),
+    aiOverride: sanitizeProfileAiOverride(chosen?.aiOverride),
     matchedBy,
   };
 }
@@ -1219,6 +1302,196 @@ async function syncAutoOverlayToGateway(baseUrl, desiredAutoOverlay, currentValu
   } catch (err) {
     return { synced: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+function buildDesiredRuntimeMode(cfg) {
+  if (cfg?.hybrid_mode_enabled === false) {
+    return {
+      hostMode: 'cloud',
+      embeddedChat: 'visible',
+      compactBar: false,
+      chatPersistPolicy: 'default',
+      hostCapabilities: { modelInject: false, nativeNotify: false },
+    };
+  }
+  return {
+    hostMode: 'hybrid',
+    embeddedChat: cfg?.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+    compactBar: cfg?.hybrid_compact_bar !== false,
+    chatPersistPolicy: 'memory-only',
+    hostCapabilities: { modelInject: true, nativeNotify: true },
+  };
+}
+
+async function syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope = '' } = {}) {
+  const desired = buildDesiredRuntimeMode(cfg);
+  try {
+    const res = await gatewayApi(baseUrl, 'POST', '/runtime/mode', {
+      body: desired,
+      timeoutMs: 12000,
+      callId,
+      vaultScope,
+    });
+    if (res.status === 200 && res.data?.ok) {
+      return { synced: true, runtimeMode: res.data.runtimeMode || desired };
+    }
+    return { synced: false, status: res.status, error: res.data?.error || `HTTP ${res.status}` };
+  } catch (err) {
+    return { synced: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function resolveEffectiveAiConfig(cfg, target) {
+  const override = sanitizeProfileAiOverride(target?.aiOverride);
+  if (override?.mode === 'disabled') {
+    return { active: false, reason: 'profile-disabled' };
+  }
+  if (override?.mode === 'isolated-custom' && target?.vaultMode === 'isolated' && target?.vaultScope) {
+    return {
+      active: true,
+      source: 'isolated-custom',
+      provider: override.provider || DEFAULT_GLOBAL_AI.provider,
+      baseUrl: override.baseUrl || '',
+      model: override.model || '',
+      visionModel: override.visionModel || '',
+      injectOnBoot: override.injectOnBoot !== false,
+      aiKeyScope: target.vaultScope,
+    };
+  }
+  const globalAi = sanitizeGlobalAiConfig(cfg?.global_ai);
+  if (!globalAi.enabled) {
+    return { active: false, reason: 'global-disabled' };
+  }
+  return {
+    active: true,
+    source: 'global',
+    provider: globalAi.provider,
+    baseUrl: globalAi.baseUrl,
+    model: globalAi.model,
+    visionModel: globalAi.visionModel,
+    injectOnBoot: globalAi.injectOnBoot !== false,
+    aiKeyScope: DEFAULT_VAULT_SCOPE,
+  };
+}
+
+function extractTicketFromViewerResult(ticketRes) {
+  if (!ticketRes || typeof ticketRes !== 'object') return '';
+  if (typeof ticketRes.ticket === 'string' && ticketRes.ticket.trim()) return ticketRes.ticket.trim();
+  const vp = String(ticketRes.viewerPath || ticketRes.viewerUrl || '');
+  const m = vp.match(/[?&]ticket=([^&#]+)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = '', force = false } = {}) {
+  const eff = resolveEffectiveAiConfig(cfg, target);
+  if (!eff.active) {
+    return { injected: false, skipped: true, reason: eff.reason };
+  }
+  if (!force && !eff.injectOnBoot) {
+    return { injected: false, skipped: true, reason: 'inject-on-boot-disabled' };
+  }
+  if (!cindy.node || typeof cindy.node.request !== 'function') {
+    return { injected: false, skipped: true, reason: 'node-worker-unavailable' };
+  }
+
+  try {
+    if (eff.provider !== 'cnb' && eff.provider !== 'custom') {
+      const keyStatus = await cindy.node.request({
+        method: 'vault/chat_key_status',
+        params: { scope: eff.aiKeyScope },
+        timeoutMs: 10000,
+      });
+      if (!keyStatus?.ok || !keyStatus.result?.configured) {
+        return { injected: false, skipped: true, reason: 'api-key-not-configured', keyScope: eff.aiKeyScope };
+      }
+    }
+
+    const vaultScope = getIsolatedVaultScope(target);
+    let viewerTicket = '';
+    if (!vaultScope) {
+      viewerTicket = String(ticket || '').trim();
+      if (!viewerTicket) {
+        const minted = await mintViewerTicket(baseUrl, { callId });
+        viewerTicket = extractTicketFromViewerResult(minted);
+      }
+      if (!viewerTicket) {
+        return { injected: false, skipped: false, error: 'Failed to obtain viewerTicket for memory chat injection.' };
+      }
+    }
+
+    const res = await cindy.node.request({
+      method: 'vault/push_chat_config',
+      params: {
+        baseUrl,
+        ...(vaultScope ? { vaultScope } : { viewerTicket }),
+        aiKeyScope: eff.aiKeyScope,
+        provider: eff.provider,
+        modelBaseUrl: eff.baseUrl,
+        model: eff.model,
+        visionModel: eff.visionModel,
+        persistMode: 'memory',
+      },
+      timeoutMs: 20000,
+    });
+    if (!res?.ok || !res.result?.ok) {
+      return {
+        injected: false,
+        skipped: false,
+        provider: eff.provider,
+        model: eff.model,
+        error: res?.result?.error || res?.message || 'Chat config memory injection failed.',
+      };
+    }
+    return {
+      injected: true,
+      provider: res.result.provider || eff.provider,
+      model: res.result.model || eff.model,
+      keyScope: res.result.keyScope || eff.aiKeyScope,
+      persistMode: 'memory',
+    };
+  } catch (err) {
+    return {
+      injected: false,
+      skipped: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = true, syncAi = false, forceAi = false } = {}) {
+  const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+  const targets = profile ? list.filter((p) => p.id === profile) : list.slice(0, 6);
+  const syncedModeProfiles = [];
+  const syncedAiProfiles = [];
+  const skippedAiProfiles = [];
+  const errors = [];
+  let runningCount = 0;
+
+  for (const p of targets) {
+    try {
+      const target = resolveTargetProfile(cfg, { profile: p.id });
+      const vaultScope = getIsolatedVaultScope(target);
+      const { running } = await listRunningWorkspaces(target);
+      if (running.length === 0 || !running[0].baseUrl) continue;
+      runningCount += 1;
+      const baseUrl = running[0].baseUrl;
+
+      if (syncMode) {
+        const mRes = await syncRuntimeModeToGateway(baseUrl, cfg, { vaultScope });
+        if (mRes.synced) syncedModeProfiles.push(p.id);
+        else if (mRes.error) errors.push(`${p.id} (mode): ${mRes.error}`);
+      }
+      if (syncAi) {
+        const aRes = await pushChatConfigToGateway(baseUrl, cfg, target, { force: forceAi });
+        if (aRes.injected) syncedAiProfiles.push(p.id);
+        else if (aRes.skipped) skippedAiProfiles.push({ id: p.id, reason: aRes.reason });
+        else if (aRes.error) errors.push(`${p.id} (ai): ${aRes.error}`);
+      }
+    } catch (err) {
+      errors.push(`${p.id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { ok: true, runningCount, syncedModeProfiles, syncedAiProfiles, skippedAiProfiles, errors };
 }
 
 // ---------------------------------------------------------------------------
@@ -2660,6 +2933,14 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     }
 
     // 4. Persist non-secret profile metadata into /kv (zero secrets stored in /kv)
+    const aiOverride = sanitizeProfileAiOverride(params.aiOverride);
+    if (isIsolated && aiOverride?.mode === 'isolated-custom' && typeof params.aiOverrideApiKey === 'string' && params.aiOverrideApiKey.trim()) {
+      await cindy.node.request({
+        method: 'vault/set_chat_api_key',
+        params: { scope: vaultScope, apiKey: params.aiOverrideApiKey.trim(), pluginVersion: PLUGIN_VERSION },
+        timeoutMs: 15000,
+      });
+    }
     const nextProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
     const entry = {
       id: profileId,
@@ -2676,6 +2957,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       vaultMode,
       vaultScope,
       vaultProviderMode,
+      ...(aiOverride ? { aiOverride } : {}),
       workdirBinding: String(params.workdirBinding || '').trim(),
       sessionBinding: String(params.sessionBinding || '').trim(),
       taskKindBinding: String(params.taskKindBinding || '').trim(),
@@ -2812,6 +3094,14 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   }
 
   const mappedMachine = (await resolveGithubMachineForCpus(fullRepo, cpus, { location: params.location || '', callId, vaultScope: effectiveScope })).machine;
+  const ghAiOverride = sanitizeProfileAiOverride(params.aiOverride);
+  if (isIsolated && ghAiOverride?.mode === 'isolated-custom' && typeof params.aiOverrideApiKey === 'string' && params.aiOverrideApiKey.trim()) {
+    await cindy.node.request({
+      method: 'vault/set_chat_api_key',
+      params: { scope: vaultScope, apiKey: params.aiOverrideApiKey.trim(), pluginVersion: PLUGIN_VERSION },
+      timeoutMs: 15000,
+    });
+  }
   const nextProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
   const entry = {
     id: profileId,
@@ -2828,6 +3118,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     vaultMode,
     vaultScope,
     vaultProviderMode,
+    ...(ghAiOverride ? { aiOverride: ghAiOverride } : {}),
     workdirBinding: String(params.workdirBinding || '').trim(),
     sessionBinding: String(params.sessionBinding || '').trim(),
     taskKindBinding: String(params.taskKindBinding || '').trim(),
@@ -3246,7 +3537,18 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     vaultScope,
   );
 
+  // Non-blocking hybrid runtime mode sync (degrades gracefully on older images)
+  const runtimeModeSync = await syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope });
+
   const ticket = await mintViewerTicket(baseUrl, { callId, vaultScope });
+
+  // Non-blocking memory-only AI model hot-injection via Worker (chat_api_key plaintext never leaves Worker)
+  const aiInject = await pushChatConfigToGateway(baseUrl, cfg, target, {
+    callId,
+    ticket: extractTicketFromViewerResult(ticket),
+    force: false,
+  });
+
   let previewResult = null;
   if (shouldOpen) {
     previewResult = await openSidebarPreview(ticket.viewerUrl, sessionId);
@@ -3309,6 +3611,9 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     liveResized,
     targetResolution: desiredResolution,
     autoOverlaySynced: Boolean(overlaySync.synced || overlaySync.alreadyMatched),
+    runtimeModeSynced: Boolean(runtimeModeSync?.synced),
+    aiConfigInjected: Boolean(aiInject?.injected),
+    ...(aiInject?.injected ? { aiProvider: aiInject.provider, aiModel: aiInject.model } : {}),
     ...(chosenMachine ? { machine: chosenMachine } : {}),
     ...(specSyncNote ? { specSyncNote } : {}),
     health,
@@ -4624,6 +4929,23 @@ async function handleUiRpc(msg) {
         if (nextCfg.auto_overlay !== input.auto_overlay) changedKeys.push('auto_overlay');
         nextCfg.auto_overlay = input.auto_overlay;
       }
+      if (typeof input.hybrid_mode_enabled === 'boolean') {
+        if ((nextCfg.hybrid_mode_enabled !== false) !== input.hybrid_mode_enabled) changedKeys.push('hybrid_mode_enabled');
+        nextCfg.hybrid_mode_enabled = input.hybrid_mode_enabled;
+      }
+      if (input.hybrid_embedded_chat === 'hidden' || input.hybrid_embedded_chat === 'visible') {
+        if ((nextCfg.hybrid_embedded_chat || 'hidden') !== input.hybrid_embedded_chat) changedKeys.push('hybrid_embedded_chat');
+        nextCfg.hybrid_embedded_chat = input.hybrid_embedded_chat;
+      }
+      if (typeof input.hybrid_compact_bar === 'boolean') {
+        if ((nextCfg.hybrid_compact_bar !== false) !== input.hybrid_compact_bar) changedKeys.push('hybrid_compact_bar');
+        nextCfg.hybrid_compact_bar = input.hybrid_compact_bar;
+      }
+      if (input.global_ai && typeof input.global_ai === 'object' && !Array.isArray(input.global_ai)) {
+        const cleanAi = sanitizeGlobalAiConfig({ ...(nextCfg.global_ai || DEFAULT_GLOBAL_AI), ...input.global_ai });
+        if (JSON.stringify(nextCfg.global_ai || DEFAULT_GLOBAL_AI) !== JSON.stringify(cleanAi)) changedKeys.push('global_ai');
+        nextCfg.global_ai = cleanAi;
+      }
       if (typeof input.defaultProfileId === 'string' && input.defaultProfileId.trim()) {
         const reqPid = input.defaultProfileId.trim();
         const found = (Array.isArray(nextCfg.profiles) ? nextCfg.profiles : []).find((p) => p.id === reqPid);
@@ -4637,7 +4959,12 @@ async function handleUiRpc(msg) {
       bc?.postMessage({ type: 'settings-changed' });
 
       const syncedProfiles = [];
-      if (changedKeys.includes('auto_overlay')) {
+      const syncedModeProfiles = [];
+      const hybridChanged =
+        changedKeys.includes('hybrid_mode_enabled') ||
+        changedKeys.includes('hybrid_embedded_chat') ||
+        changedKeys.includes('hybrid_compact_bar');
+      if (changedKeys.includes('auto_overlay') || hybridChanged) {
         const wantOverlay = nextCfg.auto_overlay !== false;
         const list = Array.isArray(nextCfg.profiles) ? nextCfg.profiles : [];
         for (const p of list.slice(0, 6)) {
@@ -4646,8 +4973,14 @@ async function handleUiRpc(msg) {
             const vaultScope = getIsolatedVaultScope(target);
             const { running } = await listRunningWorkspaces(target);
             if (running.length > 0 && running[0].baseUrl) {
-              const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined, undefined, vaultScope);
-              if (res.synced) syncedProfiles.push(p.id);
+              if (changedKeys.includes('auto_overlay')) {
+                const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined, undefined, vaultScope);
+                if (res.synced) syncedProfiles.push(p.id);
+              }
+              if (hybridChanged) {
+                const mRes = await syncRuntimeModeToGateway(running[0].baseUrl, nextCfg, { vaultScope });
+                if (mRes.synced) syncedModeProfiles.push(p.id);
+              }
             }
           } catch {}
         }
@@ -4695,11 +5028,149 @@ async function handleUiRpc(msg) {
           profile_strategy: nextCfg.profile_strategy || 'default',
           auto_open_on_handoff: nextCfg.auto_open_on_handoff !== false,
           auto_overlay: nextCfg.auto_overlay !== false,
+          hybrid_mode_enabled: nextCfg.hybrid_mode_enabled !== false,
+          hybrid_embedded_chat: nextCfg.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+          hybrid_compact_bar: nextCfg.hybrid_compact_bar !== false,
+          global_ai: sanitizeGlobalAiConfig(nextCfg.global_ai),
           defaultProfileId: nextCfg.defaultProfileId || '',
         },
         syncedProfiles,
+        syncedModeProfiles,
         specSync,
       });
+      return;
+    }
+
+    if (method === 'ui/get_ai_config') {
+      const reqScope = String(params?.scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+      let keyConfigured = false;
+      try {
+        const st = await cindy.node.request({
+          method: 'vault/chat_key_status',
+          params: { scope: reqScope },
+          timeoutMs: 10000,
+        });
+        keyConfigured = Boolean(st?.ok && st.result?.configured);
+      } catch {}
+      reply(true, {
+        ok: true,
+        scope: reqScope,
+        keyConfigured,
+        hybrid_mode_enabled: cfg.hybrid_mode_enabled !== false,
+        hybrid_embedded_chat: cfg.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+        hybrid_compact_bar: cfg.hybrid_compact_bar !== false,
+        global_ai: sanitizeGlobalAiConfig(cfg.global_ai),
+      });
+      return;
+    }
+
+    if (method === 'ui/save_ai_config') {
+      const input = params && typeof params === 'object' ? params : {};
+      const nextGlobalAi = sanitizeGlobalAiConfig({
+        ...(cfg.global_ai || DEFAULT_GLOBAL_AI),
+        ...(input.global_ai && typeof input.global_ai === 'object' ? input.global_ai : input),
+      });
+      const nextCfg = {
+        ...cfg,
+        global_ai: nextGlobalAi,
+      };
+      await writeKvConfig(nextCfg);
+
+      let keyConfigured = false;
+      if (input.clearApiKey === true) {
+        const clr = await cindy.node.request({
+          method: 'vault/clear_chat_api_key',
+          params: { scope: DEFAULT_VAULT_SCOPE },
+          timeoutMs: 15000,
+        });
+        if (!clr?.ok) throw new PluginError('VAULT_WRITE_ERROR', clr?.message || t('清除 AI 模型密钥失败。', 'Failed to clear AI API key.'));
+        keyConfigured = false;
+      } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+        const setRes = await cindy.node.request({
+          method: 'vault/set_chat_api_key',
+          params: { scope: DEFAULT_VAULT_SCOPE, apiKey: input.apiKey.trim(), pluginVersion: PLUGIN_VERSION },
+          timeoutMs: 15000,
+        });
+        if (!setRes?.ok) throw new PluginError('VAULT_WRITE_ERROR', setRes?.message || t('保存 AI 模型密钥失败。', 'Failed to save AI API key.'));
+        keyConfigured = Boolean(setRes.result?.configured);
+      } else {
+        const st = await cindy.node.request({
+          method: 'vault/chat_key_status',
+          params: { scope: DEFAULT_VAULT_SCOPE },
+          timeoutMs: 10000,
+        }).catch(() => null);
+        keyConfigured = Boolean(st?.ok && st.result?.configured);
+      }
+
+      bc?.postMessage({ type: 'settings-changed' });
+
+      let syncResult = null;
+      if (input.syncRunning === true) {
+        syncResult = await syncRunningProfilesHybridAndAi(nextCfg, {
+          profile: typeof input.profile === 'string' ? input.profile.trim() : '',
+          syncMode: true,
+          syncAi: true,
+          forceAi: true,
+        });
+      }
+
+      reply(true, {
+        ok: true,
+        global_ai: nextGlobalAi,
+        keyConfigured,
+        ...(syncResult ? { sync: syncResult } : {}),
+      });
+      return;
+    }
+
+    if (method === 'ui/sync_hybrid_and_ai') {
+      const res = await syncRunningProfilesHybridAndAi(cfg, {
+        profile: typeof params?.profile === 'string' ? params.profile.trim() : '',
+        syncMode: params?.syncMode !== false,
+        syncAi: params?.syncAi !== false,
+        forceAi: params?.forceAi !== false,
+      });
+      reply(true, res);
+      return;
+    }
+
+    if (method === 'ui/set_scope_chat_api_key') {
+      const scope = validateIsolatedVaultScope(params?.scope);
+      const apiKey = typeof params?.apiKey === 'string' ? params.apiKey.trim() : '';
+      if (!apiKey) throw new PluginError('VAULT_INVALID_VALUE', t('请输入非空模型 API Key。', 'AI API key must be non-empty.'));
+      const res = await cindy.node.request({
+        method: 'vault/set_chat_api_key',
+        params: { scope, apiKey, pluginVersion: PLUGIN_VERSION },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t('写入独立域模型密钥失败。', 'Failed to save isolated AI API key.'));
+      bc?.postMessage({ type: 'vault-scopes-changed', scope });
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/clear_scope_chat_api_key') {
+      const scope = validateIsolatedVaultScope(params?.scope);
+      const res = await cindy.node.request({
+        method: 'vault/clear_chat_api_key',
+        params: { scope },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t('清除独立域模型密钥失败。', 'Failed to clear isolated AI API key.'));
+      bc?.postMessage({ type: 'vault-scopes-changed', scope });
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/scope_chat_key_status') {
+      const scope = String(params?.scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+      const res = await cindy.node.request({
+        method: 'vault/chat_key_status',
+        params: { scope },
+        timeoutMs: 10000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_STATUS_ERROR', res?.message || t('读取模型密钥状态失败。', 'Failed to check AI API key status.'));
+      reply(true, res.result);
       return;
     }
 

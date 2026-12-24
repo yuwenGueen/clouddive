@@ -1745,6 +1745,57 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   border: 1px solid rgba(128, 128, 128, 0.2);
 }
 
+.cd-guide-img-stage.is-svg {
+  background: transparent;
+  border-color: var(--cd-border, rgba(128, 128, 128, 0.22));
+}
+
+.cd-zero-org-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.cd-zero-org-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cd-zero-org-text {
+  flex: 1 1 auto;
+}
+
+.cd-ai-inherit-note {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--cd-border, rgba(128, 128, 128, 0.2));
+  background: var(--cd-surface-soft, rgba(128, 128, 128, 0.06));
+  font-size: 11px;
+  color: var(--cd-muted, #64748b);
+  line-height: 1.45;
+}
+
+.cd-ai-divider {
+  height: 1px;
+  background: var(--cd-border, rgba(128, 128, 128, 0.18));
+  margin: 10px 0;
+}
+
+.cd-ai-form,
+.cd-ai-override-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .cd-guide-img {
   display: block;
   width: 100%;

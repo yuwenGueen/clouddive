@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 360" width="760" height="360" role="img" aria-label="GitHub Classic PAT 创建要点">
+  <style>
+    :root {
+      --bg: #f8fafc; --card: #ffffff; --panel: #f1f5f9; --border: #cbd5e1;
+      --text: #0f172a; --muted: #475569; --accent: #2563eb; --accent-soft: #dbeafe;
+      --ok: #059669; --ok-soft: #d1fae5; --warn: #d97706; --warn-soft: #fef3c7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220; --card: #111c2e; --panel: #18263d; --border: #334155;
+        --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent-soft: #0c4a6e;
+        --ok: #34d399; --ok-soft: #064e3b; --warn: #fbbf24; --warn-soft: #451a03;
+      }
+    }
+    .bg { fill: var(--bg); }
+    .card { fill: var(--card); stroke: var(--border); stroke-width: 1.5; }
+    .panel { fill: var(--panel); stroke: var(--border); stroke-width: 1; }
+    .t { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; fill: var(--text); }
+    .m { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; fill: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--accent); }
+    .oktxt { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; fill: var(--ok); }
+    .arrow { stroke: var(--accent); stroke-width: 2.2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect class="bg" width="760" height="360" rx="16"/>
+  <text class="t" x="28" y="38" font-size="17" font-weight="700">GitHub Classic PAT 创建要点（仅 GitHub Codespaces 后端需要）</text>
+  <text class="m" x="28" y="59" font-size="12">若本机已运行 gh auth login 会自动免填复用；未登录 gh 时按以下 4 步生成 Classic PAT</text>
+
+  <!-- Step 1 -->
+  <rect class="card" x="24" y="80" width="168" height="206" rx="12"/>
+  <rect x="36" y="94" width="46" height="20" rx="10" fill="var(--accent-soft)"/>
+  <text class="t" x="59" y="108" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">1. 直达</text>
+  <text class="t" x="36" y="132" font-size="12.5" font-weight="700">预选 Classic Token</text>
+  <rect class="panel" x="36" y="144" width="144" height="58" rx="8"/>
+  <text class="m" x="45" y="162" font-size="10">点击插件直达链接自动打开：</text>
+  <text class="mono" x="45" y="180" font-size="10.5" font-weight="700">Tokens (classic)</text>
+  <text class="m" x="45" y="195" font-size="9.5">Note: CloudDive</text>
+  <text class="m" x="36" y="222" font-size="10.5">• 勿选 Fine-grained</text>
+  <text class="m" x="36" y="240" font-size="10.5">  （Codespaces API</text>
+  <text class="m" x="36" y="256" font-size="10.5">  需 Classic 作用域）</text>
+
+  <path class="arrow" d="M196 184 H210 M205 179 L211 184 L205 189"/>
+
+  <!-- Step 2 -->
+  <rect class="card" x="214" y="80" width="174" height="206" rx="12"/>
+  <rect x="226" y="94" width="46" height="20" rx="10" fill="var(--accent-soft)"/>
+  <text class="t" x="249" y="108" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">2. 权限</text>
+  <text class="t" x="226" y="132" font-size="12.5" font-weight="700">确认勾选 2 项 Scope</text>
+  <rect class="panel" x="226" y="144" width="150" height="36" rx="7"/>
+  <rect x="234" y="154" width="16" height="16" rx="4" fill="var(--ok)"/>
+  <text x="242" y="166" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">✓</text>
+  <text class="mono" x="258" y="166" font-size="12" font-weight="700">repo</text>
+  <text class="m" x="294" y="166" font-size="10">读写私有仓</text>
+  <rect class="panel" x="226" y="188" width="150" height="36" rx="7"/>
+  <rect x="234" y="198" width="16" height="16" rx="4" fill="var(--ok)"/>
+  <text x="242" y="210" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">✓</text>
+  <text class="mono" x="258" y="210" font-size="12" font-weight="700">codespace</text>
+  <text class="m" x="330" y="210" font-size="9.5">启停云桌面</text>
+  <text class="m" x="226" y="246" font-size="10.5">• 直达链接已自动预勾</text>
+  <text class="m" x="226" y="264" font-size="10.5">• Expiration 选 90 天或永久</text>
+
+  <path class="arrow" d="M392 184 H406 M401 179 L407 184 L401 189"/>
+
+  <!-- Step 3 -->
+  <rect class="card" x="410" y="80" width="158" height="206" rx="12"/>
+  <rect x="422" y="94" width="46" height="20" rx="10" fill="var(--accent-soft)"/>
+  <text class="t" x="445" y="108" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--accent)">3. 生成</text>
+  <text class="t" x="422" y="132" font-size="12.5" font-weight="700">点底部绿色按钮</text>
+  <rect class="panel" x="422" y="144" width="134" height="74" rx="8"/>
+  <text class="m" x="432" y="166" font-size="10.5">拉到页面最底部：</text>
+  <rect x="432" y="178" width="114" height="28" rx="7" fill="var(--ok)"/>
+  <text x="489" y="196" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">Generate token</text>
+  <text class="m" x="422" y="242" font-size="10.5">• 生成后页面顶部出现</text>
+  <text class="m" x="422" y="260" font-size="10.5">  绿底令牌卡片</text>
+
+  <path class="arrow" d="M572 184 H586 M581 179 L587 184 L581 189"/>
+
+  <!-- Step 4 -->
+  <rect class="card" x="590" y="80" width="146" height="206" rx="12"/>
+  <rect x="602" y="94" width="46" height="20" rx="10" fill="var(--ok-soft)"/>
+  <text class="oktxt" x="625" y="108" text-anchor="middle" font-size="10.5" font-weight="700">4. 贴回</text>
+  <text class="t" x="602" y="132" font-size="12.5" font-weight="700">立刻复制 ghp_…</text>
+  <rect class="panel" x="602" y="144" width="122" height="54" rx="8"/>
+  <text class="mono" x="610" y="166" font-size="11.5" font-weight="700">ghp_9xK2...7Qp</text>
+  <text class="m" x="610" y="186" font-size="9.5">仅显示这一次！</text>
+  <rect x="602" y="208" width="122" height="26" rx="6" fill="var(--accent)"/>
+  <text x="663" y="225" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff">保存并连接 GitHub</text>
+  <text class="m" x="602" y="256" font-size="10">仅存本机加密保险库</text>
+
+  <rect x="24" y="304" width="712" height="36" rx="10" fill="var(--warn-soft)"/>
+  <text class="t" x="40" y="326" font-size="11.5" font-weight="600" fill="var(--warn)">💡 提示：若使用国内直连 CNB 后端，完全不需要配置 GitHub PAT；仅当切换至 GitHub Codespaces 时才需填写。</text>
+</svg>

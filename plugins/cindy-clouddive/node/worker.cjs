@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.1).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.2).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,18 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.1';
+const PLUGIN_VERSION_DEFAULT = '0.5.2';
+const ALLOWED_CHAT_PROVIDERS = new Set([
+  'qwen',
+  'deepseek',
+  'ark',
+  'zhipu',
+  'openai',
+  'gemini',
+  'openrouter',
+  'cnb',
+  'custom',
+]);
 const ALLOWED_PROXY_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const PROXY_CNB_RUN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cnb\.run$/i;
 const PROXY_GH_DEV_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.github\.dev$/i;
@@ -1866,6 +1877,155 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
   }
 }
 
+async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome = undefined } = {}) {
+  const gatewayRaw = String(params?.baseUrl || params?.gatewayUrl || params?.url || '').trim();
+  const { parsed, host, backend } = assertAllowedProxyUrl(gatewayRaw);
+  if (backend !== 'gateway') {
+    throw makeCodedError(
+      'PROXY_HOST_FORBIDDEN',
+      `SECURITY REFUSAL: vault/push_chat_config only allows CloudDive gateway hosts (*.cnb.run, *.app.github.dev); refused '${host}'.`,
+    );
+  }
+
+  const rawPersist = String(params?.persistMode ?? 'memory').trim().toLowerCase();
+  if (rawPersist && rawPersist !== 'memory') {
+    throw makeCodedError(
+      'CHAT_PERSIST_MEMORY_ONLY',
+      `SECURITY REFUSAL: vault/push_chat_config strictly enforces persistMode='memory' (refused '${rawPersist}').`,
+    );
+  }
+
+  const provider = String(params?.provider || '').trim().toLowerCase();
+  if (!ALLOWED_CHAT_PROVIDERS.has(provider)) {
+    throw makeCodedError('CHAT_INVALID_PROVIDER', `Unsupported AI provider '${provider}'.`);
+  }
+
+  const modelBaseUrl =
+    params?.modelBaseUrl !== undefined
+      ? validateSingleLine(params.modelBaseUrl, 'modelBaseUrl')
+      : params?.aiBaseUrl !== undefined
+        ? validateSingleLine(params.aiBaseUrl, 'aiBaseUrl')
+        : '';
+  const model = params?.model !== undefined ? validateSingleLine(params.model, 'model') : '';
+  const visionModel = params?.visionModel !== undefined ? validateSingleLine(params.visionModel, 'visionModel') : '';
+
+  const pluginHome = _pluginHome !== undefined ? _pluginHome : params?._testPluginHome;
+  const rawGatewayScope = String(params?.vaultScope || '').trim();
+  const isIsolatedGateway = Boolean(rawGatewayScope && rawGatewayScope !== vaultProvider.DEFAULT_VAULT_SCOPE);
+  const gatewayScope = isIsolatedGateway
+    ? vaultProvider.validateVaultScope(rawGatewayScope, { allowDefault: false })
+    : vaultProvider.DEFAULT_VAULT_SCOPE;
+
+  // Determine which Vault scope holds chat_api_key.
+  // Default: isolated gateway defaults to its own isolated scope (NEVER falls back to default!);
+  // inherit gateway defaults to 'default'. Caller may explicitly specify aiKeyScope.
+  const rawAiKeyScope = String(params?.aiKeyScope || '').trim();
+  const aiKeyScope = rawAiKeyScope
+    ? vaultProvider.validateVaultScope(rawAiKeyScope, { allowDefault: true })
+    : gatewayScope;
+
+  let gatewayToken = '';
+  let viewerTicket = '';
+  let endpointPath = '/viewer/chat/config';
+  const authHeaders = {};
+
+  if (isIsolatedGateway) {
+    const gwProv = vaultProvider.createVaultProvider({ pluginHome, scope: gatewayScope });
+    gatewayToken = (await gwProv.getSecret('clouddive_api_token')) || '';
+    if (!gatewayToken) {
+      throw makeCodedError(
+        'VAULT_SECRET_MISSING',
+        `Isolated vault scope '${gatewayScope}' is missing required credential 'clouddive_api_token' for ${host}. Refusing to fall back to global default vault.`,
+        -32011,
+      );
+    }
+    endpointPath = '/chat/config';
+    authHeaders.Authorization = `Bearer ${gatewayToken}`;
+  } else {
+    viewerTicket = String(params?.viewerTicket || '').trim();
+    if (!viewerTicket || /[\r\n\0\s]/.test(viewerTicket)) {
+      throw makeCodedError(
+        'VIEWER_TICKET_REQUIRED',
+        'Missing or invalid viewerTicket for inherit-mode chat config injection.',
+      );
+    }
+    endpointPath = '/viewer/chat/config';
+    authHeaders['X-CloudDive-Ticket'] = viewerTicket;
+  }
+
+  let chatApiKey = '';
+  if (provider !== 'cnb') {
+    chatApiKey = await vaultProvider.readChatApiKeyInternal({ pluginHome, scope: aiKeyScope });
+    if (!chatApiKey && provider !== 'custom') {
+      throw makeCodedError(
+        'CHAT_API_KEY_MISSING',
+        `No AI chat API key saved in vault scope '${aiKeyScope}' for provider '${provider}'.`,
+        -32012,
+      );
+    }
+  }
+
+  const targetUrl = new URL(endpointPath, `${parsed.protocol}//${parsed.host}`);
+  const payload = {
+    provider,
+    ...(modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
+    ...(model ? { model } : {}),
+    ...(visionModel ? { visionModel } : {}),
+    ...(chatApiKey ? { apiKey: chatApiKey } : {}),
+    persistMode: 'memory',
+  };
+  const bodyStr = JSON.stringify(payload);
+  const timeoutMs = Math.max(1000, Math.min(30000, Number(params?.timeoutMs) || 15000));
+  const secretsToRedact = [chatApiKey, gatewayToken, viewerTicket].filter(Boolean);
+
+  const reqHeaders = {
+    'User-Agent': `CloudDive-Cindy-Plugin/${PLUGIN_VERSION_DEFAULT}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'Content-Length': String(Buffer.byteLength(bodyStr, 'utf8')),
+    ...authHeaders,
+  };
+
+  const transport = typeof _transportFn === 'function' ? _transportFn : defaultHttpsProxyTransport;
+  try {
+    const res = await transport({
+      url: targetUrl,
+      method: 'POST',
+      headers: reqHeaders,
+      body: bodyStr,
+      timeoutMs,
+    });
+    const status = Number(res?.status || 0);
+    if (status >= 300 && status < 400) {
+      throw makeCodedError(
+        'PROXY_REDIRECT_FORBIDDEN',
+        `SECURITY REFUSAL: vault/push_chat_config refused HTTP redirect (${status}) to prevent credential exfiltration.`,
+      );
+    }
+    const cleanBody = sanitizeSecretText(String(res?.body || ''), secretsToRedact);
+    let parsedResp = null;
+    try {
+      parsedResp = cleanBody ? JSON.parse(cleanBody) : null;
+    } catch {}
+    const ok = status >= 200 && status < 300 && parsedResp?.ok !== false;
+    return {
+      ok,
+      status,
+      endpoint: endpointPath,
+      persistMode: 'memory',
+      provider,
+      model: parsedResp?.config?.model || model,
+      keyScope: aiKeyScope,
+      gatewayAuthMode: isIsolatedGateway ? 'isolated-bearer' : 'viewer-ticket',
+      ...(parsedResp?.config ? { config: parsedResp.config } : {}),
+      ...(!ok ? { error: sanitizeSecretText(String(parsedResp?.error || `HTTP ${status}`), secretsToRedact) } : {}),
+    };
+  } catch (err) {
+    const safeMsg = sanitizeSecretText(err instanceof Error ? err.message : String(err), secretsToRedact);
+    throw makeCodedError(err?.code || 'PROXY_NETWORK_ERROR', safeMsg, err?.rpcCode || -32000);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 Dispatcher
 // ---------------------------------------------------------------------------
@@ -2035,6 +2195,28 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
         scope: params?.scope,
       });
     }
+    case 'vault/set_chat_api_key': {
+      return vaultProvider.setChatApiKey({
+        pluginHome: params?.pluginHome ?? params?._testPluginHome,
+        scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
+        apiKey: params?.apiKey ?? params?.value,
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+      });
+    }
+    case 'vault/clear_chat_api_key': {
+      return vaultProvider.clearChatApiKey({
+        pluginHome: params?.pluginHome ?? params?._testPluginHome,
+        scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
+      });
+    }
+    case 'vault/chat_key_status': {
+      return vaultProvider.getChatApiKeyStatus({
+        pluginHome: params?.pluginHome ?? params?._testPluginHome,
+        scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
+      });
+    }
+    case 'vault/push_chat_config':
+      return opVaultPushChatConfig(params || {});
     case 'vault/proxy_fetch':
       return opVaultProxyFetch(params || {});
     case 'local/scan_clouddive_home':
@@ -2172,7 +2354,7 @@ function startServer() {
         if (typeof req?.params?.value === 'string' && req.params.value.length >= 6) {
           scrubList.push(req.params.value);
         }
-        for (const extraKey of ['ephemeralToken', 'vaultPlatformToken', 'userApiToken']) {
+        for (const extraKey of ['ephemeralToken', 'vaultPlatformToken', 'userApiToken', 'apiKey', 'viewerTicket']) {
           if (typeof req?.params?.[extraKey] === 'string' && req.params[extraKey].length >= 6) {
             scrubList.push(req.params[extraKey]);
           }
@@ -2207,6 +2389,7 @@ module.exports = {
   assertAllowedProxyUrl,
   sanitizeProxyRequestHeaders,
   opVaultProxyFetch,
+  opVaultPushChatConfig,
   parseSafeEnvFile,
   scanCloudDiveHome,
   readWorkdirTextFile,
