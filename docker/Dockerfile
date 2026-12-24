@@ -252,6 +252,7 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/env-policy.mjs \
     && node --check /opt/clouddive/runtime/desktop-env.mjs \
     && node --check /opt/clouddive/runtime/viewer-tools.mjs \
+    && node --check /opt/clouddive/runtime/viewer-browser.mjs \
     && node --check /opt/clouddive/runtime/viewer-math.mjs \
     && node --check /opt/clouddive/runtime/viewer-overlay.mjs \
     && node --check /opt/clouddive/runtime/viewer-drawer.mjs \

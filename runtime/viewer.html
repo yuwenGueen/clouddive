@@ -37,6 +37,147 @@
   #stageWrap {
     position: relative; flex: 1 1 auto; min-width: 0; height: 100%;
     overflow: hidden; order: 2;
+    --cd-browser-bar-h: 0px;
+  }
+  #stageWrap.browser-bar-open {
+    --cd-browser-bar-h: 38px;
+  }
+  #browserBar {
+    position: absolute;
+    top: var(--cd-sat);
+    left: var(--cd-sal);
+    right: var(--cd-sar);
+    height: 38px;
+    z-index: 31;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    box-sizing: border-box;
+    background: rgba(11, 16, 26, 0.94);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #e2e8f0;
+    font-size: 12px;
+  }
+  #browserBar[hidden] { display: none; }
+  .bb-nav-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .bb-btn {
+    border: 1px solid transparent;
+    border-radius: 7px;
+    min-width: 26px;
+    height: 26px;
+    padding: 0 6px;
+    background: transparent;
+    color: #cbd5e1;
+    font-size: 12.5px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+  }
+  .bb-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.11);
+    color: #f8fafc;
+  }
+  .bb-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .bb-btn.bb-control {
+    background: rgba(37, 99, 235, 0.26);
+    border-color: rgba(96, 165, 250, 0.42);
+    color: #dbeafe;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 0 9px;
+  }
+  .bb-btn.bb-control.active {
+    background: rgba(220, 38, 38, 0.28);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #fecaca;
+  }
+  .bb-btn.bb-control.waiting-pulse {
+    background: linear-gradient(135deg, #059669, #10b981);
+    border-color: transparent;
+    color: #fff;
+  }
+  #browserUrlForm {
+    flex: 1 1 160px;
+    min-width: 90px;
+    display: flex;
+    align-items: center;
+    height: 26px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.24);
+    background: rgba(15, 23, 42, 0.88);
+    padding: 0 4px 0 10px;
+    gap: 4px;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  #browserUrlForm:focus-within {
+    border-color: rgba(56, 189, 248, 0.72);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+  }
+  #browserUrlInput {
+    flex: 1 1 auto;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: #f1f5f9;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  #browserUrlInput::placeholder { color: rgba(148, 163, 184, 0.7); font-family: inherit; }
+  .bb-select {
+    height: 26px;
+    max-width: 155px;
+    min-width: 68px;
+    border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(15, 23, 42, 0.88);
+    color: #cbd5e1;
+    padding: 0 6px;
+    font-size: 11.5px;
+    outline: none;
+    flex-shrink: 1;
+  }
+  .bb-select:focus { border-color: rgba(56, 189, 248, 0.65); }
+  #browserResSelect { max-width: 102px; min-width: 82px; font-variant-numeric: tabular-nums; }
+  .bb-badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .bb-badge.github {
+    background: rgba(168, 85, 247, 0.16);
+    color: #d8b4fe;
+    border-color: rgba(168, 85, 247, 0.36);
+  }
+  @media (max-width: 660px) {
+    #browserForwardBtn, #browserBackendBadge, #browserResSelect { display: none; }
+    #browserTabSelect { max-width: 104px; }
+  }
+  @media (max-width: 460px) {
+    #browserNewTabBtn, #browserTabSelect { display: none; }
+    #browserBar { gap: 3px; padding: 4px 5px; }
   }
   #dockResizer {
     display: none; flex: 0 0 5px; width: 5px; cursor: col-resize;
@@ -58,6 +199,10 @@
   #stage {
     position: absolute; inset: 0; overflow: hidden;
     background: radial-gradient(circle at 50% 45%, #111622 0%, #090b10 72%);
+  }
+  #stageWrap.browser-bar-open #stage,
+  #stageWrap.browser-bar-open #touch {
+    top: calc(var(--cd-sat) + 38px);
   }
   #desktopBox {
     position: absolute; left: 0; top: 0; width: var(--cd-desk-w); height: var(--cd-desk-h);
@@ -204,7 +349,7 @@
   /* Collapsible HUD capsule (minimal on mobile, full bar on desktop, centered above canvas in docked split; freely draggable) */
   #hud {
     position: absolute;
-    top: calc(8px + var(--cd-sat));
+    top: calc(8px + var(--cd-sat) + var(--cd-browser-bar-h, 0px));
     right: calc(10px + var(--cd-sar));
     z-index: 30;
     display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end;
@@ -317,7 +462,7 @@
   /* Built-in Voice Copilot lightweight collapsible strip (top-left on desktop, below HUD on mobile/docked; never collides with bottom dock/handoff) */
   #voiceStrip {
     position: absolute;
-    top: calc(8px + var(--cd-sat));
+    top: calc(8px + var(--cd-sat) + var(--cd-browser-bar-h, 0px));
     left: calc(10px + var(--cd-sal));
     z-index: 29;
     display: none; flex-direction: column; gap: 6px;
@@ -1425,6 +1570,31 @@
 <div id="safeAreaProbe" aria-hidden="true"></div>
 <div id="appShell">
 <div id="stageWrap">
+<div id="browserBar" role="region" aria-label="远程浏览器地址栏" hidden>
+  <div class="bb-nav-group">
+    <button id="browserBackBtn" type="button" class="bb-btn" title="后退" aria-label="后退">←</button>
+    <button id="browserForwardBtn" type="button" class="bb-btn" title="前进" aria-label="前进">→</button>
+    <button id="browserReloadBtn" type="button" class="bb-btn" title="刷新当前页面" aria-label="刷新">↻</button>
+    <button id="browserNewTabBtn" type="button" class="bb-btn" title="新建标签页" aria-label="新建标签页">+</button>
+  </div>
+  <form id="browserUrlForm" autocomplete="off">
+    <input id="browserUrlInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="输入网址回车导航（如 github.com）" aria-label="云端浏览器网址">
+  </form>
+  <select id="browserTabSelect" class="bb-select" title="切换云端 Chrome 标签页" aria-label="切换标签页">
+    <option value="">标签页…</option>
+  </select>
+  <span id="browserBackendBadge" class="bb-badge" title="当前云桌面运行后端">CNB</span>
+  <select id="browserResSelect" class="bb-select" title="无重启热切分辨率" aria-label="分辨率" hidden>
+    <option value="1280x800">1280×800</option>
+    <option value="1440x900">1440×900</option>
+    <option value="1600x900">1600×900</option>
+    <option value="1920x1080">1920×1080</option>
+    <option value="1920x1200">1920×1200</option>
+    <option value="2560x1440">2560×1440</option>
+  </select>
+  <button id="browserControlBtn" type="button" class="bb-btn bb-control" title="接管或交还云桌面控制权">接管</button>
+  <button id="browserBarCloseBtn" type="button" class="bb-btn" title="收起远程浏览器地址栏" aria-label="收起地址栏">▴</button>
+</div>
 <div id="stage">
   <div id="desktopBox">
     <canvas id="videoCanvas" width="1920" height="1080"></canvas>
@@ -1489,6 +1659,7 @@
   <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
   <button id="kbdLockBadge" type="button" data-remote-key="1" hidden title="全屏按键直通或粘滞修饰键状态"></button>
   <button id="sessionUnlockBtn" type="button" class="session-expired-btn" title="访问会话已过期，点击前往解锁页重新解锁" hidden>重新解锁</button>
+  <button id="browserBarToggleBtn" type="button" class="secondary" title="展开/收起远程浏览器地址栏">🌐 地址栏</button>
   <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
   <div id="hudExtras">
     <span id="statusText">Connecting...</span>
@@ -2082,6 +2253,20 @@ const lifecycleDesc = document.getElementById("lifecycleDesc");
 const lifecycleMeta = document.getElementById("lifecycleMeta");
 const retryConnBtn = document.getElementById("retryConnBtn");
 const stageWrap = document.getElementById("stageWrap");
+const stageEl = document.getElementById("stage");
+const browserBar = document.getElementById("browserBar");
+const browserBarToggleBtn = document.getElementById("browserBarToggleBtn");
+const browserBarCloseBtn = document.getElementById("browserBarCloseBtn");
+const browserBackBtn = document.getElementById("browserBackBtn");
+const browserForwardBtn = document.getElementById("browserForwardBtn");
+const browserReloadBtn = document.getElementById("browserReloadBtn");
+const browserNewTabBtn = document.getElementById("browserNewTabBtn");
+const browserUrlForm = document.getElementById("browserUrlForm");
+const browserUrlInput = document.getElementById("browserUrlInput");
+const browserTabSelect = document.getElementById("browserTabSelect");
+const browserBackendBadge = document.getElementById("browserBackendBadge");
+const browserResSelect = document.getElementById("browserResSelect");
+const browserControlBtn = document.getElementById("browserControlBtn");
 const desktopBox = document.getElementById("desktopBox");
 const videoCanvas = document.getElementById("videoCanvas");
 const videoCtx = videoCanvas.getContext("2d");
@@ -2257,7 +2442,7 @@ let stateProbeInFlight = false;
 
 function getStageMetrics() {
   const { vw, vh } = getViewportSize();
-  const r = stageWrap?.getBoundingClientRect?.();
+  const r = stageEl?.getBoundingClientRect?.() || stageWrap?.getBoundingClientRect?.();
   if (r && r.width > 1 && r.height > 1) {
     return { left: r.left, top: r.top, width: r.width, height: r.height, vw, vh };
   }
@@ -2866,6 +3051,7 @@ function updateHud() {
     resBadgeEl.disabled = controlsDisabled;
     resBadgeEl.classList.toggle("switchable", Boolean(resolutionSwitchable));
   }
+  if (typeof syncBrowserBarHud === "function") syncBrowserBarHud(controlsDisabled);
 
   if (sessionUnlockBtn) {
     sessionUnlockBtn.hidden = !sessionExpired;
@@ -3525,6 +3711,13 @@ function connectEvents() {
         applyDesktopResolution(d.width, d.height);
       }
       toolDrawerCtrl?.applyResolutionMeta?.(d);
+      if (typeof syncBrowserBarHud === "function") syncBrowserBarHud(isLifecycleInactive() || lifecyclePhase === "saving");
+    } catch {}
+  });
+  es.addEventListener("browser_state", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (typeof applyBrowserBarState === "function") applyBrowserBarState(d);
     } catch {}
   });
 }
@@ -5725,12 +5918,264 @@ if (stageWrap && typeof ResizeObserver === "function") {
   // The IME composer can change the dock height without resizing the stage.
   stageResizeObserver.observe(mobileDock);
 }
+// ---------------------------------------------------------------------------
+// Built-in Remote Browser Chrome Bar (URL bar, Back/Forward/Reload/NewTab, Tab switcher, Backend & Live Resolution)
+// ---------------------------------------------------------------------------
+const BROWSER_BAR_STORAGE_KEY = "clouddive_viewer_browser_bar";
+let runtimeBackend = "cnb";
+let browserBarOpen = false;
+let browserBarBusy = false;
+let browserBarPollTimer = null;
+let browserBarLastTabs = [];
+
+function detectInitialBrowserBarOpen() {
+  if (isEmbed || isWebView) return false;
+  const barParam = params.get("bar");
+  if (barParam === "1" || barParam === "true") return true;
+  if (barParam === "0" || barParam === "false") return false;
+  try {
+    const saved = window.localStorage?.getItem(BROWSER_BAR_STORAGE_KEY);
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+  } catch {}
+  const { vw, vh } = getViewportSize();
+  return vw >= 420 && vh >= 400;
+}
+
+function updateBrowserBackendBadge(backend) {
+  if (!backend) return;
+  runtimeBackend = String(backend).toLowerCase() === "github" ? "github" : "cnb";
+  if (!browserBackendBadge) return;
+  const isGh = runtimeBackend === "github";
+  browserBackendBadge.textContent = isGh ? "GitHub" : "CNB";
+  browserBackendBadge.classList.toggle("github", isGh);
+  browserBackendBadge.title = isGh ? "当前运行在 GitHub Codespaces 后端" : "当前运行在 CNB 后端";
+}
+
+function applyBrowserBarState(data) {
+  if (!data || typeof data !== "object") return;
+  if (data.backend) updateBrowserBackendBadge(data.backend);
+  if (browserUrlInput && document.activeElement !== browserUrlInput) {
+    const nextUrl = typeof data.url === "string" ? data.url : "";
+    if (nextUrl || !browserUrlInput.value) {
+      browserUrlInput.value = nextUrl;
+    }
+  }
+  if (browserTabSelect && Array.isArray(data.tabs)) {
+    browserBarLastTabs = data.tabs;
+    const prevVal = browserTabSelect.value;
+    browserTabSelect.textContent = "";
+    if (data.tabs.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = data.available === false ? "Chrome 未启动" : "无打开标签";
+      browserTabSelect.appendChild(opt);
+    } else {
+      data.tabs.forEach((tab, idx) => {
+        const opt = document.createElement("option");
+        opt.value = tab.id || String(idx);
+        const labelTitle = (tab.title || tab.url || `标签 ${idx + 1}`).replace(/\s+/g, " ").trim();
+        opt.textContent = `${idx + 1}/${data.tabs.length} · ${labelTitle.slice(0, 34)}`;
+        opt.title = tab.url || labelTitle;
+        if (tab.active || (data.activeId && tab.id === data.activeId)) {
+          opt.selected = true;
+        }
+        browserTabSelect.appendChild(opt);
+      });
+      if (!data.activeId && prevVal && data.tabs.some((t) => t.id === prevVal)) {
+        browserTabSelect.value = prevVal;
+      }
+    }
+  }
+}
+
+function syncBrowserBarHud(controlsDisabled) {
+  const barDisabled = Boolean(controlsDisabled || browserBarBusy);
+  if (browserBarToggleBtn) {
+    browserBarToggleBtn.style.display = isEmbed || isWebView ? "none" : "";
+    browserBarToggleBtn.className = browserBarOpen ? "feature-on" : "secondary";
+    browserBarToggleBtn.disabled = Boolean(controlsDisabled);
+  }
+  for (const btn of [browserBackBtn, browserForwardBtn, browserReloadBtn, browserNewTabBtn, browserTabSelect]) {
+    if (btn) btn.disabled = barDisabled;
+  }
+  if (browserUrlInput) browserUrlInput.disabled = Boolean(controlsDisabled);
+  if (browserResSelect) {
+    const showRes = Boolean(resolutionSwitchable);
+    browserResSelect.hidden = !showRes;
+    browserResSelect.disabled = barDisabled || !showRes;
+    const curSpec = `${DESK_W}x${DESK_H}`;
+    if (showRes) {
+      let matched = false;
+      for (const opt of browserResSelect.options) {
+        if (opt.value === curSpec) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        const customOpt = document.createElement("option");
+        customOpt.value = curSpec;
+        customOpt.textContent = `${DESK_W}×${DESK_H}`;
+        browserResSelect.appendChild(customOpt);
+      }
+      browserResSelect.value = curSpec;
+    }
+  }
+  if (browserControlBtn) {
+    const anyBotWaiting = waitingCount > 0 || interactiveWaitingCount > 0;
+    const botWaitingUser = control && anyBotWaiting;
+    browserControlBtn.disabled = Boolean(controlsDisabled);
+    browserControlBtn.textContent = botWaitingUser ? "✓ 交还" : (control ? "交还" : "接管");
+    browserControlBtn.className = botWaitingUser
+      ? "bb-btn bb-control waiting-pulse"
+      : (control ? "bb-btn bb-control active" : "bb-btn bb-control");
+    browserControlBtn.title = botWaitingUser
+      ? "已完成操作，交还控制权给 AI"
+      : (control ? "点击交还控制权给 AI (Alt+Shift+R)" : "点击接管云端鼠标和键盘");
+  }
+}
+
+async function fetchBrowserBarState() {
+  if (!browserBarOpen || isLifecycleInactive() || sessionExpired) return;
+  if (document.visibilityState === "hidden") return;
+  try {
+    const resp = await fetch(withTicket("./browser/state"), { cache: "no-store" });
+    if (resp.status === 401) return;
+    if (!resp.ok) return;
+    const data = await resp.json();
+    applyBrowserBarState(data);
+  } catch {}
+}
+
+function scheduleBrowserBarPoll() {
+  clearInterval(browserBarPollTimer);
+  browserBarPollTimer = null;
+  if (!browserBarOpen || isEmbed || isWebView) return;
+  browserBarPollTimer = setInterval(() => {
+    if (browserBarOpen && document.visibilityState !== "hidden" && !browserBarBusy && lifecyclePhase === "running") {
+      void fetchBrowserBarState();
+    }
+  }, 5000);
+}
+
+function setBrowserBarOpen(nextOpen, { persist = true } = {}) {
+  const open = Boolean(nextOpen && !isEmbed && !isWebView);
+  browserBarOpen = open;
+  if (browserBar) browserBar.hidden = !open;
+  stageWrap?.classList.toggle("browser-bar-open", open);
+  if (persist) {
+    try { window.localStorage?.setItem(BROWSER_BAR_STORAGE_KEY, open ? "1" : "0"); } catch {}
+  }
+  fitCanvas();
+  hudDragCtrl?.reflow?.();
+  voiceStripDragCtrl?.reflow?.();
+  updateHud();
+  scheduleBrowserBarPoll();
+  if (open) void fetchBrowserBarState();
+}
+
+async function runBrowserBarNav(payload) {
+  if (browserBarBusy || isLifecycleInactive()) return;
+  browserBarBusy = true;
+  syncBrowserBarHud(false);
+  try {
+    const resp = await fetch(withTicket("./browser/nav"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (resp.status === 401) {
+      handleViewerSessionExpired({ showCard: true });
+      return;
+    }
+    if (!resp.ok || data.ok === false) {
+      showToast(`浏览器操作失败：${data.error || `HTTP ${resp.status}`}`, 2600);
+      return;
+    }
+    if (data.browserState) {
+      applyBrowserBarState(data.browserState);
+    } else if (data.url && browserUrlInput && document.activeElement !== browserUrlInput) {
+      browserUrlInput.value = data.url;
+    }
+  } catch (err) {
+    showToast(`浏览器操作失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+  } finally {
+    browserBarBusy = false;
+    syncBrowserBarHud(isLifecycleInactive() || lifecyclePhase === "saving");
+  }
+}
+
+if (browserBar) {
+  for (const evName of ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "wheel", "contextmenu", "touchstart", "touchend", "keydown", "keyup"]) {
+    browserBar.addEventListener(evName, (evt) => {
+      evt.stopPropagation();
+    });
+  }
+}
+browserBarToggleBtn?.addEventListener("click", () => setBrowserBarOpen(!browserBarOpen));
+browserBarCloseBtn?.addEventListener("click", () => setBrowserBarOpen(false));
+browserBackBtn?.addEventListener("click", () => void runBrowserBarNav({ action: "back" }));
+browserForwardBtn?.addEventListener("click", () => void runBrowserBarNav({ action: "forward" }));
+browserReloadBtn?.addEventListener("click", () => void runBrowserBarNav({ action: "reload" }));
+browserNewTabBtn?.addEventListener("click", () => void runBrowserBarNav({ action: "new_tab" }));
+browserUrlForm?.addEventListener("submit", (evt) => {
+  evt.preventDefault();
+  const raw = String(browserUrlInput?.value || "").trim();
+  if (!raw) return;
+  browserUrlInput?.blur();
+  void runBrowserBarNav({ action: "goto", url: raw });
+});
+browserUrlInput?.addEventListener("focus", () => {
+  releaseDesktopInput();
+  try { browserUrlInput.select(); } catch {}
+});
+browserTabSelect?.addEventListener("change", () => {
+  const val = String(browserTabSelect.value || "").trim();
+  if (!val) return;
+  const tab = browserBarLastTabs.find((t) => t.id === val);
+  void runBrowserBarNav({
+    action: "switch_tab",
+    id: tab?.id || val,
+    ...(tab ? { index: tab.index, url: tab.url } : {}),
+  });
+});
+browserResSelect?.addEventListener("change", async () => {
+  const spec = String(browserResSelect.value || "").trim();
+  if (!spec || !resolutionSwitchable || isLifecycleInactive()) return;
+  try {
+    const resp = await fetch(withTicket("./resolution"), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ resolution: spec }),
+    });
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (!resp.ok || data.ok === false) {
+      showToast(`切换分辨率失败：${data.error || `HTTP ${resp.status}`}`, 2600);
+      syncBrowserBarHud(false);
+      return;
+    }
+    if (data.width && data.height) applyDesktopResolution(data.width, data.height);
+    toolDrawerCtrl?.applyResolutionMeta?.(data);
+    showToast(`分辨率已热切为 ${data.width}×${data.height}`, 1800);
+  } catch (err) {
+    showToast(`切换分辨率失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+  }
+});
+browserControlBtn?.addEventListener("click", () => {
+  if (lifecyclePhase !== "running") return;
+  void setBrowserControl(!control);
+});
+
+setBrowserBarOpen(detectInitialBrowserBarOpen(), { persist: false });
 fitCanvas();
 updateHud();
 hudDragCtrl.reflow();
 voiceStripDragCtrl.reflow();
 void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {
+    if (probe.data.backend) updateBrowserBackendBadge(probe.data.backend);
     if (typeof probe.data.userControl === "boolean") control = probe.data.userControl;
     if (typeof probe.data.revision === "number") revision = probe.data.revision;
     if (typeof probe.data.waitingCount === "number") waitingCount = probe.data.waitingCount;
@@ -5751,6 +6196,7 @@ void probeGatewayState().then((probe) => {
     }
     updateHud();
     toolDrawerCtrl.applyGatewayStateMeta(probe.data);
+    if (browserBarOpen) void fetchBrowserBarState();
   }
 });
 void fetchLiveProviders();

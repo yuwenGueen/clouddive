@@ -303,6 +303,7 @@ try {
     "env-policy.mjs",
     "desktop-env.mjs",
     "viewer-tools.mjs",
+    "viewer-browser.mjs",
     "resolution.mjs",
     "automation-client.mjs",
     "stream.mjs",

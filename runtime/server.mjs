@@ -45,6 +45,12 @@ import { redactText } from "./live-debug.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
 import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
+import {
+  activateCdpTab,
+  closeCdpTab,
+  fetchCdpBrowserState,
+  parseViewerBrowserNavRequest,
+} from "./viewer-browser.mjs";
 import { webSearch } from "./web-search.mjs";
 import {
   PRESET_RESOLUTIONS,
@@ -1472,6 +1478,7 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/state" ||
     pathname === "/viewer/events" ||
     pathname === "/viewer/preferences" ||
+    pathname === "/viewer/browser/state" ||
     pathname === "/viewer/live/providers" ||
     pathname === "/viewer/chat/config" ||
     pathname === "/viewer/chat/models" ||
@@ -1608,16 +1615,31 @@ function normalizeViewerBrowserUrl(rawUrl) {
   return { ok: true, url: parsed.href };
 }
 
-async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
-  const checked = normalizeViewerBrowserUrl(rawUrl);
-  if (!checked.ok) {
-    return { status: 400, body: { ok: false, error: checked.error } };
-  }
-  if (controlHub.getLifecycle().phase !== "running") {
-    return { status: 503, body: { ok: false, error: "Cloud desktop is not running." } };
-  }
-  const action = newTab === false ? "open" : "new_tab";
-  const args = { action, url: checked.url, include_context: false };
+let browserStateBroadcastTimer = null;
+
+async function getViewerBrowserStateSnapshot() {
+  const snap = await fetchCdpBrowserState({ cdpPort: CDP_PORT, timeoutMs: 1500 });
+  return {
+    ...snap,
+    backend: detectRuntimeBackend(process.env),
+  };
+}
+
+function broadcastBrowserStateSoon(delayMs = 220) {
+  if (viewerEventClients.size === 0) return;
+  if (browserStateBroadcastTimer) return;
+  browserStateBroadcastTimer = setTimeout(async () => {
+    browserStateBroadcastTimer = null;
+    if (viewerEventClients.size === 0) return;
+    try {
+      const snap = await getViewerBrowserStateSnapshot();
+      broadcastViewerEvent("browser_state", snap);
+    } catch {}
+  }, Math.max(50, Number(delayMs) || 220));
+  browserStateBroadcastTimer.unref?.();
+}
+
+async function runViewerBrowserRpc(args, { timeoutMs = 45_000 } = {}) {
   markDirty();
   streamHub.notifyActivity();
   browserInflightCount += 1;
@@ -1627,16 +1649,16 @@ async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
     if (!(await automationClient.ping(600))) {
       await ensureDesktopServices();
     }
-    const callViewerOpen = () =>
+    const callViewerBrowser = () =>
       automationClient.call(
         "browser.execute",
         { revision: null, userInitiated: true, args },
-        { timeoutMs: 45_000 },
+        { timeoutMs },
       );
 
     let out;
     try {
-      out = await callViewerOpen();
+      out = await callViewerBrowser();
     } catch (err) {
       if (!CDP_DISCONNECTED.test(err instanceof Error ? err.message : String(err))) throw err;
       out = { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } };
@@ -1647,9 +1669,31 @@ async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
     if (failed && CDP_DISCONNECTED.test(detail)) {
       const ready = await ensureChromeReadyForViewer().catch(() => false);
       if (ready) {
-        out = await callViewerOpen();
+        out = await callViewerBrowser();
       }
     }
+    return out;
+  } finally {
+    browserInflightCount = Math.max(0, browserInflightCount - 1);
+    lastBrowserActionAt = Date.now();
+    if (controlHub.isUserControl() && browserInflightCount === 0) {
+      scheduleBrowserDetach("takeover");
+    }
+  }
+}
+
+async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
+  const checked = normalizeViewerBrowserUrl(rawUrl);
+  if (!checked.ok) {
+    return { status: 400, body: { ok: false, error: checked.error } };
+  }
+  if (controlHub.getLifecycle().phase !== "running") {
+    return { status: 503, body: { ok: false, error: "Cloud desktop is not running." } };
+  }
+  const action = newTab === false ? "open" : "new_tab";
+  const args = { action, url: checked.url, include_context: false };
+  try {
+    const out = await runViewerBrowserRpc(args, { timeoutMs: 45_000 });
     const finalInner = out?.result && typeof out.result === "object" ? out.result : {};
     if (out?.exitCode !== 0 || out?.ok === false || finalInner.ok === false) {
       return {
@@ -1660,6 +1704,7 @@ async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
         },
       };
     }
+    broadcastBrowserStateSoon(180);
     return {
       status: 200,
       body: {
@@ -1677,12 +1722,108 @@ async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
         error: err instanceof Error ? err.message : String(err),
       },
     };
-  } finally {
-    browserInflightCount = Math.max(0, browserInflightCount - 1);
-    lastBrowserActionAt = Date.now();
-    if (controlHub.isUserControl() && browserInflightCount === 0) {
-      scheduleBrowserDetach("takeover");
+  }
+}
+
+async function dispatchViewerBrowserNav(rawBody) {
+  const parsed = parseViewerBrowserNavRequest(rawBody);
+  if (!parsed.ok) {
+    return { status: 400, body: { ok: false, error: parsed.error } };
+  }
+  if (controlHub.getLifecycle().phase !== "running") {
+    return { status: 503, body: { ok: false, error: "Cloud desktop is not running." } };
+  }
+
+  try {
+    // Fast CDP activation when switching tabs by targetId (zero Playwright attach overhead;
+    // also notifies Playwright best-effort if daemon is reachable so Agent stays on the same tab).
+    if (parsed.action === "switch_tab" && parsed.targetId) {
+      const before = await getViewerBrowserStateSnapshot();
+      const targetTab = (before.tabs || []).find((tab) => tab.id === parsed.targetId);
+      const activated = await activateCdpTab({ cdpPort: CDP_PORT, targetId: parsed.targetId });
+      if (activated) {
+        markDirty();
+        streamHub.notifyActivity();
+        if (targetTab?.url && (await automationClient.ping(300).catch(() => false))) {
+          await runViewerBrowserRpc(
+            { action: "switch_tab", url: targetTab.url, include_context: false },
+            { timeoutMs: 8_000 },
+          ).catch(() => {});
+        }
+        const state = await getViewerBrowserStateSnapshot();
+        broadcastViewerEvent("browser_state", state);
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            action: "switch_tab",
+            url: state.url || targetTab?.url || "",
+            title: state.title || targetTab?.title || "",
+            browserState: state,
+          },
+        };
+      }
     }
+
+    if (parsed.action === "close_tab" && parsed.targetId) {
+      const before = await getViewerBrowserStateSnapshot();
+      if ((before.tabs || []).length > 1) {
+        const closed = await closeCdpTab({ cdpPort: CDP_PORT, targetId: parsed.targetId });
+        if (closed) {
+          markDirty();
+          streamHub.notifyActivity();
+          const state = await getViewerBrowserStateSnapshot();
+          broadcastViewerEvent("browser_state", state);
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              action: "close_tab",
+              url: state.url || "",
+              title: state.title || "",
+              browserState: state,
+            },
+          };
+        }
+      }
+    }
+
+    const args = { action: parsed.action, include_context: false };
+    if (parsed.url) args.url = parsed.url;
+    if (parsed.index !== null && parsed.index !== undefined) args.index = parsed.index;
+    const out = await runViewerBrowserRpc(args, { timeoutMs: 45_000 });
+    const finalInner = out?.result && typeof out.result === "object" ? out.result : {};
+    if (out?.exitCode !== 0 || out?.ok === false || finalInner.ok === false) {
+      return {
+        status: 502,
+        body: {
+          ok: false,
+          error: finalInner.error || out?.error || `Browser ${parsed.action} failed.`,
+        },
+      };
+    }
+    const state = await getViewerBrowserStateSnapshot();
+    if (viewerEventClients.size > 0) {
+      broadcastViewerEvent("browser_state", state);
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        action: parsed.action,
+        url: finalInner.url || state.url || parsed.url || "",
+        title: String(finalInner.title || state.title || ""),
+        browserState: state,
+      },
+    };
+  } catch (err) {
+    return {
+      status: 502,
+      body: {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      },
+    };
   }
 }
 
@@ -3504,6 +3645,26 @@ async function handle(req, res) {
     return json(res, out.status, out.body);
   }
 
+  // Lightweight remote browser chrome state (CDP /json/list over loopback; read-only, zero Playwright overhead)
+  if (req.method === "GET" && url.pathname === "/viewer/browser/state") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    const snap = await getViewerBrowserStateSnapshot();
+    return json(res, 200, snap);
+  }
+
+  // Human-initiated remote browser bar navigation (goto/back/forward/reload/new_tab/switch_tab/close_tab)
+  if (req.method === "POST" && url.pathname === "/viewer/browser/nav") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    let body;
+    try {
+      body = await readJson(req, 32 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    const out = await dispatchViewerBrowserNav(body);
+    return json(res, out.status, out.body);
+  }
+
   if (req.method === "GET" && url.pathname === "/viewer/live/providers") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     const slidingCookie = maybeBuildSlidingViewerCookie(req);
@@ -3788,6 +3949,7 @@ async function handle(req, res) {
       version: BUILD_INFO.version,
       imageSha: BUILD_INFO.imageSha,
       builtAt: BUILD_INFO.builtAt,
+      backend: detectRuntimeBackend(process.env),
       ...controlHub.getFullSnapshot(),
       autoReturnEnabled: controlHub.getAutoReturnMs() > 0,
       overlays: currentOverlays(),
@@ -4296,6 +4458,7 @@ async function handle(req, res) {
     res.once("close", onDisconnect);
     try {
       const out = await dispatchBrowserRpc(args, rev, { quiet, signal: ac.signal });
+      if (out.status === 200) broadcastBrowserStateSoon(220);
       if (!res.writableEnded && !res.destroyed) {
         return json(res, out.status, out.body);
       }
