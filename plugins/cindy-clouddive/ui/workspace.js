@@ -1,5 +1,5 @@
 /* global fetch, document, window */
-// CloudDive Cindy Plugin Workspace Console v0.5.3
+// CloudDive Cindy Plugin Workspace Console v0.5.4
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
@@ -61,7 +61,9 @@
       f_ai_provider: '模型供应商',
       f_ai_model: '模型名称',
       f_ai_base_url: 'Base URL（可选）',
+      f_ai_api_key: '独立域模型 API Key（仅加密存该独立 Vault）',
       f_ai_iso_key: '专属模型 API Key（仅存该独立 Vault）',
+      confirm_iso_inherit_global: '确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥',
       ph_cnb_token: '粘贴 CNB_TOKEN',
       btn_connect_cnb: '保存并连接 CNB',
       link_cnb_token: '前往 CNB 创建令牌 ↗',
@@ -201,7 +203,9 @@
       f_ai_provider: 'Provider',
       f_ai_model: 'Model ID',
       f_ai_base_url: 'Base URL (optional)',
+      f_ai_api_key: 'Isolated Scope Model API Key (encrypted in this scope only)',
       f_ai_iso_key: 'Dedicated API Key (stored only in isolated Vault)',
+      confirm_iso_inherit_global: 'Confirm allowing this isolated profile to read the global default Vault AI key',
       ph_cnb_token: 'Paste CNB_TOKEN',
       btn_connect_cnb: 'Save & Connect CNB',
       link_cnb_token: 'Create CNB Token ↗',
@@ -810,7 +814,11 @@
             btnRestart.disabled = true;
             btnRestart.textContent = p.btn_restarting;
             try {
-              const res = await rpcCall('ui/restart_with_spec', { profile: item.id, openViewer: true }, 240000);
+              const res = await rpcCall(
+                'ui/restart_with_spec',
+                { profile: item.id, ...(ws?.sn ? { sn: ws.sn } : {}), openViewer: true },
+                240000,
+              );
               handlePreviewFeedback(res, item.id);
               await refreshStatuses();
             } catch (err) {
@@ -851,7 +859,12 @@
           btnDown.disabled = true;
           btnDown.textContent = p.btn_downing;
           try {
-            await rpcCall('ui/down', { profile: item.id, ...(ws?.sn ? { sn: ws.sn } : {}) }, 180000);
+            const downRes = await rpcCall('ui/down', { profile: item.id, ...(ws?.sn ? { sn: ws.sn } : {}) }, 180000);
+            if (downRes && downRes.ok === false) {
+              showBanner(downRes.error || (isZh() ? '关机销毁未完全成功' : 'Shutdown/destroy failed'), 'err');
+              await refreshStatuses();
+              return;
+            }
             showBanner(p.banner_down(item.id), 'ok');
             await refreshStatuses();
           } catch (err) {
@@ -1024,13 +1037,13 @@
 
   function syncWsAttachAiOverrideUi() {
     const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
-    const modeEl = document.getElementById('ws-attach-ai-override-mode');
-    const customBox = document.getElementById('ws-attach-ai-override-custom');
-    if (!modeEl || !customBox) return;
-    const isoOpt = modeEl.querySelector('option[value="isolated-custom"]');
-    if (isoOpt) isoOpt.disabled = !isIso;
-    if (!isIso && modeEl.value === 'isolated-custom') modeEl.value = 'inherit-global';
-    customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
+    shared.syncIsolatedAiPolicyControl({
+      isIso,
+      modeEl: document.getElementById('ws-attach-ai-override-mode'),
+      customBox: document.getElementById('ws-attach-ai-override-custom'),
+      confirmWrap: document.getElementById('ws-attach-allow-global-inherit-wrap'),
+      confirmCheckbox: document.getElementById('ws-attach-allow-global-inherit'),
+    });
   }
 
   function renderWsAttachConfirm() {
@@ -1176,9 +1189,12 @@
       const cached = wsDiscoveryCache[b];
       const login = cached?.account?.login || '';
       const orgN = Array.isArray(cached?.owners) ? cached.owners.length : 0;
+      const orgSummary = cached?.ownersUnknown
+        ? (isZh() ? ' · 组织列表暂不可用' : ' · orgs unavailable')
+        : ` · ${orgN}${isZh() ? ' 个组织' : ' orgs'}`;
       if (connStrip) connStrip.hidden = false;
       if (connText) {
-        if (b === 'cnb') connText.textContent = isZh() ? `已连接 CNB${login ? `（@${login} · ${orgN} 个组织）` : ''} · 以后新建默认复用` : `Connected CNB${login ? ` (@${login} · ${orgN} orgs)` : ''} · Reused by default`;
+        if (b === 'cnb') connText.textContent = isZh() ? `已连接 CNB${login ? `（@${login}${orgSummary}）` : ''} · 以后新建默认复用` : `Connected CNB${login ? ` (@${login}${orgSummary})` : ''} · Reused by default`;
         else if (ghCli) connText.textContent = isZh() ? `已通过本机 gh 连接 GitHub${login ? `（@${login}）` : ''} · 默认复用` : `Connected GitHub via gh${login ? ` (@${login})` : ''} · Reused`;
         else connText.textContent = isZh() ? `已连接 GitHub${login ? `（@${login} · PAT）` : '（PAT）'} · 以后新建默认复用` : `Connected GitHub${login ? ` (@${login} · PAT)` : ' (PAT)'} · Reused`;
       }
@@ -1211,14 +1227,13 @@
     const ownerGuideBtn = document.getElementById('ws-btn-cnb-owner-guide');
     if (ownerGuideBtn) ownerGuideBtn.hidden = b !== 'cnb';
 
-    const wsAiModeEl = document.getElementById('ws-init-ai-override-mode');
-    const wsAiCustomBox = document.getElementById('ws-init-ai-override-custom');
-    if (wsAiModeEl && wsAiCustomBox) {
-      const isoOpt = wsAiModeEl.querySelector('option[value="isolated-custom"]');
-      if (isoOpt) isoOpt.disabled = !isIso;
-      if (!isIso && wsAiModeEl.value === 'isolated-custom') wsAiModeEl.value = 'inherit-global';
-      wsAiCustomBox.hidden = !(isIso && wsAiModeEl.value === 'isolated-custom');
-    }
+    shared.syncIsolatedAiPolicyControl({
+      isIso,
+      modeEl: document.getElementById('ws-init-ai-override-mode'),
+      customBox: document.getElementById('ws-init-ai-override-custom'),
+      confirmWrap: document.getElementById('ws-init-allow-global-inherit-wrap'),
+      confirmCheckbox: document.getElementById('ws-init-allow-global-inherit'),
+    });
 
     const profVal =
       wsWizardMode === 'attach'
@@ -1270,7 +1285,14 @@
     const ownerInp = document.getElementById('ws-init-owner');
     const wsZeroOrgBanner = document.getElementById('ws-cnb-zero-org-banner');
     if (wsZeroOrgBanner) {
-      wsZeroOrgBanner.hidden = !(b === 'cnb' && !wsDiscoveryLoading && !wsDiscoveryError && Boolean(cached) && owners.length === 0);
+      wsZeroOrgBanner.hidden = !(
+        b === 'cnb' &&
+        !wsDiscoveryLoading &&
+        !wsDiscoveryError &&
+        Boolean(cached) &&
+        cached.ownersUnknown !== true &&
+        owners.length === 0
+      );
     }
     if (ownerSel && ownerManual && ownerInp) {
       if (owners.length > 0) {
@@ -1371,7 +1393,7 @@
         {
           backend: wsWizardBackend,
           repo: repo.slug,
-          branch: repo.branch || 'main',
+          ...(repo.branch ? { branch: repo.branch } : {}),
           ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
           ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
           ...(isoTok ? { ephemeralToken: isoTok } : {}),
@@ -1381,6 +1403,7 @@
       if (!wsInspectGuard.isCurrent(token)) return;
       wsSelectedInspect = res;
       if (res) {
+        if (res.branch) repo.branch = res.branch;
         repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
         repo.isCloudDive = repo.probeState === 'confirmed_clouddive';
         repo.probeError = res.probeError || '';
@@ -1506,7 +1529,7 @@
         slug,
         name: parts[parts.length - 1],
         owner: parts.slice(0, -1).join('/'),
-        branch: 'main',
+        branch: '',
         isCloudDive: false,
         probeState: 'unprobed',
         alreadyBoundProfileId: '',
@@ -1584,20 +1607,14 @@
       return;
     }
     const aiOvMode = String(document.getElementById('ws-attach-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
-    const attachAiOverride =
-      aiOvMode === 'disabled'
-        ? { mode: 'disabled' }
-        : isIso && aiOvMode === 'isolated-custom'
-          ? {
-              mode: 'isolated-custom',
-              provider: String(document.getElementById('ws-attach-ai-provider')?.value || 'qwen'),
-              model: String(document.getElementById('ws-attach-ai-model')?.value || '').trim(),
-              baseUrl: String(document.getElementById('ws-attach-ai-base-url')?.value || '').trim(),
-              injectOnBoot: true,
-            }
-          : isIso && aiOvMode === 'inherit-global'
-            ? { mode: 'inherit-global', allowGlobalInherit: true }
-            : { mode: 'inherit-global' };
+    const attachAiOverride = shared.buildProfileAiOverride({
+      isIso,
+      mode: aiOvMode,
+      allowGlobalInheritConfirmed: Boolean(document.getElementById('ws-attach-allow-global-inherit')?.checked),
+      provider: String(document.getElementById('ws-attach-ai-provider')?.value || 'qwen'),
+      model: String(document.getElementById('ws-attach-ai-model')?.value || '').trim(),
+      baseUrl: String(document.getElementById('ws-attach-ai-base-url')?.value || '').trim(),
+    });
     const attachAiApiKey = isIso && aiOvMode === 'isolated-custom' ? String(document.getElementById('ws-attach-ai-api-key')?.value || '').trim() : '';
 
     const btn = document.getElementById('ws-attach-submit');
@@ -1613,7 +1630,7 @@
         {
           backend: wsWizardBackend,
           repo: repo.slug,
-          branch: repo.branch || 'main',
+          ...(repo.branch ? { branch: repo.branch } : {}),
           profileId,
           setDefault: true,
           aiOverride: attachAiOverride,
@@ -1638,10 +1655,15 @@
         },
         90000,
       );
-      if (isConfirmedCd && adoptionMode === 'user-supplied-token' && !isIso && res?.vaultMode !== 'isolated') {
-        await saveGlobalGatewayToken(userApiToken);
-        await refreshWsSecrets();
-      }
+      const tokRes = await shared.finalizeAttachManualToken(res, {
+        isConfirmedCd,
+        adoptionMode,
+        isIso,
+        userApiToken,
+        saveTokenFn: (tok) => saveGlobalGatewayToken(tok),
+        isZh: isZh(),
+      });
+      if (tokRes.wroteGlobalToken) await refreshWsSecrets();
       if (userTokEl) userTokEl.value = '';
       if (tokEl) tokEl.value = '';
       const aiKeyEl = document.getElementById('ws-attach-ai-api-key');
@@ -1763,19 +1785,15 @@
       wsInitSubmit.textContent = p.btn_init_running;
       try {
         if (!isIso) await ensureInitSecretsReady();
-        const aiOvMode = String(document.getElementById('ws-init-ai-override-mode')?.value || 'inherit-global');
-        const aiOverride =
-          aiOvMode === 'disabled'
-            ? { mode: 'disabled' }
-            : isIso && aiOvMode === 'isolated-custom'
-              ? {
-                  mode: 'isolated-custom',
-                  provider: String(document.getElementById('ws-init-ai-provider')?.value || 'qwen'),
-                  model: String(document.getElementById('ws-init-ai-model')?.value || '').trim(),
-                  baseUrl: String(document.getElementById('ws-init-ai-base-url')?.value || '').trim(),
-                  injectOnBoot: true,
-                }
-              : { mode: 'inherit-global' };
+        const aiOvMode = String(document.getElementById('ws-init-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
+        const aiOverride = shared.buildProfileAiOverride({
+          isIso,
+          mode: aiOvMode,
+          allowGlobalInheritConfirmed: Boolean(document.getElementById('ws-init-allow-global-inherit')?.checked),
+          provider: String(document.getElementById('ws-init-ai-provider')?.value || 'qwen'),
+          model: String(document.getElementById('ws-init-ai-model')?.value || '').trim(),
+          baseUrl: String(document.getElementById('ws-init-ai-base-url')?.value || '').trim(),
+        });
         const aiOverrideApiKey =
           isIso && aiOvMode === 'isolated-custom' ? String(document.getElementById('ws-init-ai-api-key')?.value || '').trim() : '';
 

@@ -213,6 +213,10 @@
                   <option value="isolated-custom" data-i18n="opt_ai_iso_custom">独立 Vault 专属模型与密钥</option>
                 </select>
               </label>
+              <label class="cd-check cd-field-wide" id="ws-attach-allow-global-inherit-wrap" hidden>
+                <input type="checkbox" id="ws-attach-allow-global-inherit">
+                <span data-i18n="confirm_iso_inherit_global">确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥</span>
+              </label>
               <div class="cd-form-grid cd-field-wide" id="ws-attach-ai-override-custom" hidden>
                 <label class="cd-field">
                   <span data-i18n="f_ai_provider">模型供应商</span>
@@ -326,6 +330,10 @@
                   <option value="disabled" data-i18n="opt_ai_disabled">该档案不自动注入 AI 模型</option>
                   <option value="isolated-custom" data-i18n="opt_ai_iso_custom">独立 Vault 专属模型与密钥（需开启上方独立 Vault）</option>
                 </select>
+              </label>
+              <label class="cd-check cd-field-wide" id="ws-init-allow-global-inherit-wrap" hidden>
+                <input type="checkbox" id="ws-init-allow-global-inherit">
+                <span data-i18n="confirm_iso_inherit_global">确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥</span>
               </label>
               <div class="cd-form-grid cd-field-wide" id="ws-init-ai-override-custom" hidden>
                 <label class="cd-field">

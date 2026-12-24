@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Shared UI Runtime v0.5.3
+// CloudDive Cindy Plugin Shared UI Runtime v0.5.4
 // Minimal 3-surface shared convergence for ui/panel.html, ui/workspace.html, and ui/settings.html:
 //   - BroadcastChannel RPC handshake/retry + request generation guard
 //   - Dual-write credential verification & safe init-secret guard (never silently rotates existing gateway token)
@@ -10,7 +10,7 @@
   'use strict';
 
   const CHANNEL_NAME = 'clouddive-plugin-v1';
-  const PLUGIN_VERSION = '0.5.3';
+  const PLUGIN_VERSION = '0.5.4';
 
   const CNB_MINIMAL_SCOPES = Object.freeze([
     { scope: 'account-profile:r', zh: '读取账号基本信息', en: 'Read basic account profile' },
@@ -49,6 +49,125 @@
       .replace(/^-+|-+$/g, '')
       .slice(0, 40);
     return slug ? `clouddive-${slug}.yml` : 'clouddive.yml';
+  }
+
+  function deriveRepoProfileId(backend, slugOrLeaf, existingIds = []) {
+    const b = backend === 'github' ? 'github' : 'cnb';
+    const raw = String(slugOrLeaf || 'desktop').trim().replace(/^\/+|\/+$/g, '');
+    const cleanSlug = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 40) || 'desktop';
+    const base = (cleanSlug.startsWith(`${b}-`) ? cleanSlug : `${b}-${cleanSlug}`).slice(0, 48);
+    const existing = new Set(Array.isArray(existingIds) ? existingIds : []);
+    if (!existing.has(base)) return base;
+    for (let i = 2; i <= 99; i += 1) {
+      const suffix = `-${i}`;
+      const cand = `${base.slice(0, Math.max(1, 48 - suffix.length))}${suffix}`;
+      if (!existing.has(cand)) return cand;
+    }
+    return base;
+  }
+
+  function buildProfileAiOverride({
+    isIso = false,
+    mode = '',
+    allowGlobalInheritConfirmed = false,
+    provider = 'qwen',
+    model = '',
+    baseUrl = '',
+  } = {}) {
+    const cleanMode = String(mode || (isIso ? 'disabled' : 'inherit-global')).trim();
+    if (cleanMode === 'disabled') {
+      return { mode: 'disabled' };
+    }
+    if (isIso && cleanMode === 'isolated-custom') {
+      return {
+        mode: 'isolated-custom',
+        provider: String(provider || 'qwen').trim() || 'qwen',
+        model: String(model || '').trim(),
+        baseUrl: String(baseUrl || '').trim(),
+        injectOnBoot: true,
+      };
+    }
+    if (isIso && cleanMode === 'inherit-global') {
+      return {
+        mode: 'inherit-global',
+        allowGlobalInherit: allowGlobalInheritConfirmed === true,
+      };
+    }
+    return { mode: 'inherit-global' };
+  }
+
+  function syncIsolatedAiPolicyControl({
+    isIso = false,
+    modeEl = null,
+    customBox = null,
+    confirmWrap = null,
+    confirmCheckbox = null,
+  } = {}) {
+    if (!modeEl) return;
+    const prevIso = modeEl.dataset?.prevIso === '1';
+    const isoOpt = modeEl.querySelector?.('option[value="isolated-custom"]');
+    if (isoOpt) isoOpt.disabled = !isIso;
+    if (isIso && !prevIso) {
+      // Switching INTO isolated Vault: default to NOT cross-reading global AI Vault!
+      if (modeEl.value === 'inherit-global') {
+        modeEl.value = 'disabled';
+      }
+      if (confirmCheckbox) confirmCheckbox.checked = false;
+    } else if (!isIso && prevIso) {
+      if (modeEl.value === 'isolated-custom') {
+        modeEl.value = 'inherit-global';
+      }
+      if (confirmCheckbox) confirmCheckbox.checked = false;
+    } else if (!isIso && modeEl.value === 'isolated-custom') {
+      modeEl.value = 'inherit-global';
+    }
+    if (modeEl.dataset) modeEl.dataset.prevIso = isIso ? '1' : '0';
+    if (customBox) customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
+    if (confirmWrap) {
+      const showConfirm = Boolean(isIso && modeEl.value === 'inherit-global');
+      confirmWrap.hidden = !showConfirm;
+      if (!showConfirm && confirmCheckbox) confirmCheckbox.checked = false;
+    }
+  }
+
+  async function finalizeAttachManualToken(
+    res,
+    {
+      isConfirmedCd = false,
+      adoptionMode = '',
+      isIso = false,
+      userApiToken = '',
+      saveTokenFn = null,
+      isZh = true,
+    } = {},
+  ) {
+    if (!res || res.ok !== true) {
+      throw new Error(
+        res?.message ||
+          res?.error ||
+          (isZh ? '接入私有仓未成功，已拒绝写入全局网关口令' : 'Repo attach did not succeed; refusing to write global gateway token'),
+      );
+    }
+    if (isConfirmedCd && adoptionMode === 'user-supplied-token' && !isIso && res.vaultMode !== 'isolated') {
+      if (typeof saveTokenFn !== 'function') {
+        throw new Error(isZh ? '缺少全局网关口令保存处理器' : 'Missing global gateway token save handler');
+      }
+      const saveResult = await saveTokenFn(userApiToken);
+      const savedOk = saveResult === true || (saveResult && typeof saveResult === 'object' && saveResult.ok === true);
+      if (!savedOk) {
+        throw new Error(
+          (saveResult && typeof saveResult === 'object' && saveResult.error) ||
+            (isZh ? '保存全局 CLOUDDIVE_API_TOKEN 失败，请重试' : 'Failed to save global CLOUDDIVE_API_TOKEN'),
+        );
+      }
+      return { ok: true, wroteGlobalToken: true };
+    }
+    return { ok: true, wroteGlobalToken: false };
   }
 
   function createRequestGuard() {
@@ -258,12 +377,14 @@
           : 'gateway_sync_token exists while primary clouddive_api_token is missing. Re-save your token in Settings to restore consistency.',
       );
     }
+    const generated = [];
     if (!hasMain && !hasMirror) {
       const tok = generateStrongToken(24);
       const pairRes = await saveSecretPair('clouddive_api_token', 'gateway_sync_token', tok, { isZh });
       if (!pairRes.ok) {
         throw new Error(pairRes.error || (isZh ? '生成并保存全局网关口令失败' : 'Failed to save generated gateway token'));
       }
+      generated.push(`CLOUDDIVE_API_TOKEN=${tok}`);
     }
     if (!apiTokenOnly && !map.archive_key?.saved) {
       const ak = generateStrongToken(24);
@@ -271,40 +392,51 @@
       if (!akRes.ok) {
         throw new Error(isZh ? `生成并保存加密存档密钥失败（${akRes.error || ''}）` : `Failed to save archive key (${akRes.error || ''})`);
       }
+      generated.push(`CLOUDDIVE_ARCHIVE_KEY=${ak}`);
     }
-    return true;
+    return { ok: true, generated };
   }
 
   function formatPreferenceSyncMessage(res, { isZh = true } = {}) {
     const synced = Array.isArray(res?.syncedInstances) ? res.syncedInstances.length : 0;
-    const failed = Array.isArray(res?.failedInstances) ? res.failedInstances.length : 0;
+    const failedList = Array.isArray(res?.failedInstances) ? res.failedInstances : [];
     const revOk = Array.isArray(res?.revocation?.revokedInstances) ? res.revocation.revokedInstances.length : 0;
+    const revFail = Array.isArray(res?.revocation?.failedRevocations) ? res.revocation.failedRevocations.length : 0;
     const revOff = Array.isArray(res?.revocation?.unrevokedOffline) ? res.revocation.unrevokedOffline.length : 0;
+    // Count failedInstances excluding kind='revoke' duplicates when computing non-revoke sync failures, while always counting revFail in total failures!
+    const failedNonRevoke = failedList.filter((f) => f?.kind !== 'revoke').length;
+    const failedTotal = Math.max(failedList.length, failedNonRevoke + revFail);
     const parts = [];
     if (isZh) {
       parts.push('本地已保存');
-      if (synced > 0 || failed > 0) {
-        parts.push(`热同步成功 ${synced} 台${failed > 0 ? ` / 失败 ${failed} 台` : ''}`);
-      } else {
+      if (synced > 0 || failedTotal > 0) {
+        parts.push(`热同步成功 ${synced} 台${failedTotal > 0 ? ` / 失败 ${failedTotal} 台` : ''}`);
+      } else if (revOk === 0 && revFail === 0 && revOff === 0) {
         parts.push('当前无运行中实例，下次唤醒自动生效');
       }
-      if (revOk > 0 || revOff > 0) {
-        parts.push(`撤销内存密钥 ${revOk} 台${revOff > 0 ? `（${revOff} 台离线未撤销）` : ''}`);
+      if (revOk > 0 || revFail > 0 || revOff > 0) {
+        parts.push(
+          `撤销内存密钥 ${revOk} 台${revFail > 0 ? ` / 撤销失败 ${revFail} 台（已保持 memory-only 锁定）` : ''}${revOff > 0 ? `（${revOff} 台离线未撤销）` : ''}`,
+        );
       }
     } else {
       parts.push('Saved locally');
-      if (synced > 0 || failed > 0) {
-        parts.push(`synced ${synced} running${failed > 0 ? ` / ${failed} failed` : ''}`);
-      } else {
+      if (synced > 0 || failedTotal > 0) {
+        parts.push(`synced ${synced} running${failedTotal > 0 ? ` / ${failedTotal} failed` : ''}`);
+      } else if (revOk === 0 && revFail === 0 && revOff === 0) {
         parts.push('no running instances (applies on next wake)');
       }
-      if (revOk > 0 || revOff > 0) {
-        parts.push(`revoked ${revOk}${revOff > 0 ? ` (${revOff} offline unrevoked)` : ''}`);
+      if (revOk > 0 || revFail > 0 || revOff > 0) {
+        parts.push(
+          `revoked ${revOk}${revFail > 0 ? ` / ${revFail} revoke failed (kept memory-only locked)` : ''}${revOff > 0 ? ` (${revOff} offline unrevoked)` : ''}`,
+        );
       }
     }
     return {
       text: parts.join(' · '),
-      kind: failed > 0 ? 'warn' : 'ok',
+      kind: failedTotal > 0 || revFail > 0 ? 'warn' : 'ok',
+      failedCount: failedTotal,
+      failedRevocations: revFail,
     };
   }
 
@@ -585,6 +717,10 @@
     generateStrongToken,
     deriveScopeSlug,
     deriveSecretsFilePlaceholder,
+    deriveRepoProfileId,
+    buildProfileAiOverride,
+    syncIsolatedAiPolicyControl,
+    finalizeAttachManualToken,
     createRequestGuard,
     createRpcClient,
     fetchSecretsStatus,

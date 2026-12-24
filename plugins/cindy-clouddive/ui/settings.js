@@ -1,5 +1,5 @@
 /* global fetch, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.3
+// CloudDive Cindy Plugin Settings v0.5.4
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const deriveScopeSlug = shared.deriveScopeSlug;
@@ -100,6 +100,7 @@
       f_ai_vision_model: '视觉模型（可选）',
       f_ai_api_key: '模型 API Key（仅加密存本机 default Vault，绝不写入 /kv 或云仓）',
       f_ai_iso_key: '专属模型 API Key（仅存该独立 Vault）',
+      confirm_iso_inherit_global: '确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥',
       ph_ai_api_key: '输入新 Key（留空保留已存密钥）',
       sec_hybrid_ai: '宿主半云模式（Hybrid）与全局 AI 模型网关',
       sec_hybrid_ai_desc: '全局模型 API Key 仅加密保存在本机 ~/.clouddive-plugin/vaults/default/secrets.enc（0600 + AES-256-GCM），开机自动以纯内存模式热注入容器，云端私有仓彻底零模型密钥。',
@@ -301,6 +302,7 @@
       f_ai_vision_model: 'Vision Model (optional)',
       f_ai_api_key: 'Model API Key (encrypted in local default Vault; never in /kv or cloud repos)',
       f_ai_iso_key: 'Dedicated API Key (stored only in isolated Vault)',
+      confirm_iso_inherit_global: 'Confirm allowing this isolated profile to read the global default Vault AI key',
       ph_ai_api_key: 'Paste new key (leave blank to keep existing)',
       sec_hybrid_ai: 'Host Hybrid Mode & Global AI Model Gateway',
       sec_hybrid_ai_desc: 'Global AI API key stays encrypted locally in ~/.clouddive-plugin/vaults/default/secrets.enc (0600 + AES-256-GCM) and hot-injects into container RAM on boot—zero model keys in cloud repos.',
@@ -611,9 +613,9 @@
     const pack = langPack();
     try {
       const resp = await fetch('/secrets');
-      if (!resp.ok) return;
+      if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
       const list = await resp.json();
-      if (!Array.isArray(list)) return;
+      if (!Array.isArray(list)) return { ok: false, error: 'Invalid /secrets payload' };
       secretsStatus = {};
       for (const item of list) {
         secretsStatus[item.key] = item;
@@ -669,7 +671,10 @@
             : pack.secret_cnb_hint;
       }
       renderBackendSummary();
-    } catch {}
+      return { ok: true, map: secretsStatus };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   // Mirrors network secret into method-scoped Node secretBinding so zero-CLI init & spec patch work seamlessly
@@ -727,19 +732,24 @@
     if (typeof renderPluginHomeState === 'function') renderPluginHomeState();
   }
 
-  async function persistKv(notifyToast) {
-    const resp = await fetch('/kv', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(kvState),
-    });
-    if (resp.ok) {
-      rpcClient.postMessage({ type: 'settings-changed' });
-      if (notifyToast) showToast(langPack().saved_toast);
-      return true;
+  async function applyProfileMutation(payload, { notifyToast = true } = {}) {
+    const res = await rpcCall('ui/mutate_profiles', payload, 25000);
+    if (!res || res.ok !== true) {
+      throw new Error(res?.error || (isZh() ? '保存档案变更失败' : 'Failed to mutate profiles'));
     }
-    showToast(isZh() ? `保存失败（HTTP ${resp.status}）` : `Save failed (HTTP ${resp.status})`);
-    return false;
+    if (Array.isArray(res.profiles)) kvState.profiles = res.profiles;
+    if (typeof res.defaultProfileId === 'string') kvState.defaultProfileId = res.defaultProfileId;
+    if (res.default_backend === 'cnb' || res.default_backend === 'github') kvState.default_backend = res.default_backend;
+    if (notifyToast) showToast(langPack().saved_toast);
+    return res;
+  }
+
+  function deriveSettingsProfileId(backend, slugOrLeaf) {
+    return shared.deriveRepoProfileId(
+      backend,
+      slugOrLeaf,
+      (Array.isArray(kvState.profiles) ? kvState.profiles : []).map((x) => x.id),
+    );
   }
 
   function syncSetGlobalAiUi() {
@@ -825,13 +835,13 @@
 
   function syncSetAttachAiOverrideUi() {
     const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
-    const modeEl = document.getElementById('set-attach-ai-override-mode');
-    const customBox = document.getElementById('set-attach-ai-override-custom');
-    if (!modeEl || !customBox) return;
-    const isoOpt = modeEl.querySelector('option[value="isolated-custom"]');
-    if (isoOpt) isoOpt.disabled = !isIso;
-    if (!isIso && modeEl.value === 'isolated-custom') modeEl.value = 'inherit-global';
-    customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
+    shared.syncIsolatedAiPolicyControl({
+      isIso,
+      modeEl: document.getElementById('set-attach-ai-override-mode'),
+      customBox: document.getElementById('set-attach-ai-override-custom'),
+      confirmWrap: document.getElementById('set-attach-allow-global-inherit-wrap'),
+      confirmCheckbox: document.getElementById('set-attach-allow-global-inherit'),
+    });
   }
 
   function syncInitBackendVisibility() {
@@ -862,14 +872,13 @@
     const ownerGuideBtn = document.getElementById('btn-set-cnb-owner-guide');
     if (ownerGuideBtn) ownerGuideBtn.hidden = isGh;
 
-    const aiModeEl = document.getElementById('set-init-ai-override-mode');
-    const aiCustomBox = document.getElementById('set-init-ai-override-custom');
-    if (aiModeEl && aiCustomBox) {
-      const isoOpt = aiModeEl.querySelector('option[value="isolated-custom"]');
-      if (isoOpt) isoOpt.disabled = !isIso;
-      if (!isIso && aiModeEl.value === 'isolated-custom') aiModeEl.value = 'inherit-global';
-      aiCustomBox.hidden = !(isIso && aiModeEl.value === 'isolated-custom');
-    }
+    shared.syncIsolatedAiPolicyControl({
+      isIso,
+      modeEl: document.getElementById('set-init-ai-override-mode'),
+      customBox: document.getElementById('set-init-ai-override-custom'),
+      confirmWrap: document.getElementById('set-init-allow-global-inherit-wrap'),
+      confirmCheckbox: document.getElementById('set-init-allow-global-inherit'),
+    });
     syncSetAttachAiOverrideUi();
 
     const activeProfVal =
@@ -999,12 +1008,17 @@
         btnDef.className = 'cd-btn cd-btn-ghost cd-btn-sm';
         btnDef.textContent = pack.btn_set_default;
         btnDef.addEventListener('click', async () => {
-          kvState.defaultProfileId = p.id;
-          kvState.default_backend = p.backend === 'github' ? 'github' : 'cnb';
-          await persistKv(true);
-          syncPrefsForm();
-          renderBackendSummary();
-          renderProfiles();
+          btnDef.disabled = true;
+          try {
+            await applyProfileMutation({ action: 'set_default', profileId: p.id });
+            syncPrefsForm();
+            renderBackendSummary();
+            renderProfiles();
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            btnDef.disabled = false;
+          }
         });
         acts.appendChild(btnDef);
       }
@@ -1085,13 +1099,16 @@
       btnDel.className = 'cd-btn cd-btn-danger cd-btn-sm';
       btnDel.textContent = pack.btn_delete;
       btnDel.addEventListener('click', async () => {
-        kvState.profiles = kvState.profiles.filter((x) => x.id !== p.id);
-        if (kvState.defaultProfileId === p.id) {
-          kvState.defaultProfileId = kvState.profiles[0]?.id || '';
+        btnDel.disabled = true;
+        try {
+          await applyProfileMutation({ action: 'delete', profileId: p.id });
+          renderBackendSummary();
+          renderProfiles();
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+        } finally {
+          btnDel.disabled = false;
         }
-        await persistKv(true);
-        renderBackendSummary();
-        renderProfiles();
       });
       acts.appendChild(btnDel);
 
@@ -1104,14 +1121,15 @@
 
   function switchDefaultBackend(nextBackend) {
     const b = nextBackend === 'github' ? 'github' : 'cnb';
-    kvState.default_backend = b;
-    const match = (kvState.profiles || []).find((p) => (p.backend || 'cnb') === b);
-    if (match) kvState.defaultProfileId = match.id;
-    void persistKv(true).then(() => {
-      syncPrefsForm();
-      renderBackendSummary();
-      renderProfiles();
-    });
+    void applyProfileMutation({ action: 'switch_default_backend', backend: b })
+      .then(() => {
+        syncPrefsForm();
+        renderBackendSummary();
+        renderProfiles();
+      })
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : String(err));
+      });
   }
 
   function renderSettingsVaultScopes(scopes) {
@@ -1397,7 +1415,7 @@
     const zeroOrgBanner = document.getElementById('set-cnb-zero-org-banner');
     if (zeroOrgBanner) {
       const owners = Array.isArray(cached?.owners) ? cached.owners : [];
-      zeroOrgBanner.hidden = !(backend === 'cnb' && Boolean(cached) && owners.length === 0);
+      zeroOrgBanner.hidden = !(backend === 'cnb' && Boolean(cached) && cached.ownersUnknown !== true && owners.length === 0);
     }
     if (!cached) {
       wrap.hidden = true;
@@ -1464,7 +1482,7 @@
           setSelectedAttachSlug = r.slug;
           setSelectedInspect = null;
           const pidEl = document.getElementById('set-attach-profile-id');
-          if (pidEl) pidEl.value = `${backend}-${r.name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48);
+          if (pidEl) pidEl.value = deriveSettingsProfileId(backend, r.slug);
           renderSettingsDiscovery();
           syncInitBackendVisibility();
           if (!r.alreadyBoundProfileId) void inspectSettingsRepo(r);
@@ -1489,7 +1507,7 @@
         {
           backend,
           repo: repo.slug,
-          branch: repo.branch || 'main',
+          ...(repo.branch ? { branch: repo.branch } : {}),
           ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
           ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
           ...(isoTok ? { ephemeralToken: isoTok } : {}),
@@ -1499,6 +1517,7 @@
       if (!setInspectGuard.isCurrent(token)) return;
       setSelectedInspect = res;
       if (res) {
+        if (res.branch) repo.branch = res.branch;
         repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
         repo.isCloudDive = repo.probeState === 'confirmed_clouddive';
         repo.probeError = res.probeError || '';
@@ -1530,7 +1549,7 @@
       if (firstCd) {
         setSelectedAttachSlug = firstCd.slug;
         const pidEl = document.getElementById('set-attach-profile-id');
-        if (pidEl) pidEl.value = `${backend}-${firstCd.name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48);
+        if (pidEl) pidEl.value = deriveSettingsProfileId(backend, firstCd.slug);
         void inspectSettingsRepo(firstCd);
       }
       renderSettingsDiscovery();
@@ -1585,7 +1604,7 @@
           slug,
           name: parts[parts.length - 1],
           owner: parts.slice(0, -1).join('/'),
-          branch: 'main',
+          branch: '',
           isCloudDive: false,
           probeState: 'unprobed',
           alreadyBoundProfileId: '',
@@ -1595,7 +1614,7 @@
       setSelectedAttachSlug = slug;
       setSelectedInspect = null;
       const pidEl = document.getElementById('set-attach-profile-id');
-      if (pidEl) pidEl.value = `${backend}-${entry.name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 48);
+      if (pidEl) pidEl.value = deriveSettingsProfileId(backend, entry.slug);
       setWizardMode = 'attach';
       renderSettingsDiscovery();
       syncInitBackendVisibility();
@@ -1670,20 +1689,14 @@
         return;
       }
       const aiOvMode = String(document.getElementById('set-attach-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
-      const attachAiOverride =
-        aiOvMode === 'disabled'
-          ? { mode: 'disabled' }
-          : isIso && aiOvMode === 'isolated-custom'
-            ? {
-                mode: 'isolated-custom',
-                provider: String(document.getElementById('set-attach-ai-provider')?.value || 'qwen'),
-                model: String(document.getElementById('set-attach-ai-model')?.value || '').trim(),
-                baseUrl: String(document.getElementById('set-attach-ai-base-url')?.value || '').trim(),
-                injectOnBoot: true,
-              }
-            : isIso && aiOvMode === 'inherit-global'
-              ? { mode: 'inherit-global', allowGlobalInherit: true }
-              : { mode: 'inherit-global' };
+      const attachAiOverride = shared.buildProfileAiOverride({
+        isIso,
+        mode: aiOvMode,
+        allowGlobalInheritConfirmed: Boolean(document.getElementById('set-attach-allow-global-inherit')?.checked),
+        provider: String(document.getElementById('set-attach-ai-provider')?.value || 'qwen'),
+        model: String(document.getElementById('set-attach-ai-model')?.value || '').trim(),
+        baseUrl: String(document.getElementById('set-attach-ai-base-url')?.value || '').trim(),
+      });
       const attachAiApiKey = isIso && aiOvMode === 'isolated-custom' ? String(document.getElementById('set-attach-ai-api-key')?.value || '').trim() : '';
 
       if (btn) { btn.disabled = true; btn.textContent = pack.btn_attaching; }
@@ -1699,7 +1712,7 @@
           {
             backend,
             repo: repo.slug,
-            branch: repo.branch || 'main',
+            ...(repo.branch ? { branch: repo.branch } : {}),
             profileId,
             setDefault: true,
             aiOverride: attachAiOverride,
@@ -1724,9 +1737,14 @@
           },
           90000,
         );
-        if (isConfirmedCd && adoptionMode === 'user-supplied-token' && !isIso && res?.vaultMode !== 'isolated') {
-          await saveSecret('clouddive_api_token', userApiToken);
-        }
+        await shared.finalizeAttachManualToken(res, {
+          isConfirmedCd,
+          adoptionMode,
+          isIso,
+          userApiToken,
+          saveTokenFn: (tok) => saveSecret('clouddive_api_token', tok),
+          isZh: isZh(),
+        });
         if (userTokEl) userTokEl.value = '';
         if (tokEl) tokEl.value = '';
         const aiKeyEl = document.getElementById('set-attach-ai-api-key');
@@ -1846,29 +1864,11 @@
         initOutput.hidden = true;
         try {
           if (!isIso) {
+            // Strictly read /secrets via shared.ensureInitSecretsReady: if /secrets fails or mirrors mismatch,
+            // abort immediately and NEVER silently rotate existing gateway token or archive key!
+            const initSec = await shared.ensureInitSecretsReady({ apiTokenOnly: false, isZh: isZh() });
             await refreshSecrets();
-            const hasMainGw = Boolean(secretsStatus.clouddive_api_token?.saved);
-            const hasMirrorGw = Boolean(secretsStatus.gateway_sync_token?.saved);
-            if (hasMainGw !== hasMirrorGw) {
-              throw new Error(
-                isZh()
-                  ? '检测到网关口令主副本不一致，为避免静默轮换破坏现有云桌面，请在下方凭证区重新保存原 CLOUDDIVE_API_TOKEN 补齐副本。'
-                  : 'Gateway token and its sync copy are out of sync. Re-save your original CLOUDDIVE_API_TOKEN below instead of rotating it.',
-              );
-            }
-            const generatedNotices = [];
-            if (!hasMainGw && !hasMirrorGw) {
-              const tok = generateStrongToken(24);
-              const okTok = await saveSecret('clouddive_api_token', tok);
-              if (!okTok) throw new Error(isZh() ? '保存生成的网关口令失败' : 'Failed to save generated gateway token');
-              generatedNotices.push(`CLOUDDIVE_API_TOKEN=${tok}`);
-            }
-            if (!secretsStatus.archive_key?.saved) {
-              const ak = generateStrongToken(24);
-              const okAk = await saveSecret('archive_key', ak);
-              if (!okAk) throw new Error(isZh() ? '保存生成的存档密钥失败' : 'Failed to save generated archive key');
-              generatedNotices.push(`CLOUDDIVE_ARCHIVE_KEY=${ak}`);
-            }
+            const generatedNotices = Array.isArray(initSec?.generated) ? initSec.generated : [];
             if (generatedNotices.length > 0) {
               const genBox = document.getElementById('gen-token-box');
               const genVal = document.getElementById('gen-token-val');
@@ -1879,19 +1879,15 @@
             }
           }
 
-          const aiOvMode = String(document.getElementById('set-init-ai-override-mode')?.value || 'inherit-global');
-          const aiOverride =
-            aiOvMode === 'disabled'
-              ? { mode: 'disabled' }
-              : isIso && aiOvMode === 'isolated-custom'
-                ? {
-                    mode: 'isolated-custom',
-                    provider: String(document.getElementById('set-init-ai-provider')?.value || 'qwen'),
-                    model: String(document.getElementById('set-init-ai-model')?.value || '').trim(),
-                    baseUrl: String(document.getElementById('set-init-ai-base-url')?.value || '').trim(),
-                    injectOnBoot: true,
-                  }
-                : { mode: 'inherit-global' };
+          const aiOvMode = String(document.getElementById('set-init-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
+          const aiOverride = shared.buildProfileAiOverride({
+            isIso,
+            mode: aiOvMode,
+            allowGlobalInheritConfirmed: Boolean(document.getElementById('set-init-allow-global-inherit')?.checked),
+            provider: String(document.getElementById('set-init-ai-provider')?.value || 'qwen'),
+            model: String(document.getElementById('set-init-ai-model')?.value || '').trim(),
+            baseUrl: String(document.getElementById('set-init-ai-base-url')?.value || '').trim(),
+          });
           const aiOverrideApiKey =
             isIso && aiOvMode === 'isolated-custom' ? String(document.getElementById('set-init-ai-api-key')?.value || '').trim() : '';
 
@@ -2230,20 +2226,22 @@
           taskKindBinding,
           workdirBinding,
         };
-        const idx = kvState.profiles.findIndex((x) => x.id === id);
-        if (idx >= 0) {
-          // Preserve existing Vault ownership read-only (never flip inherit <-> isolated on existing profile)
-          kvState.profiles[idx] = { ...kvState.profiles[idx], ...next };
-        } else {
-          kvState.profiles.push({ ...next, vaultMode: 'inherit', vaultScope: 'default' });
+        try {
+          await applyProfileMutation({ action: 'upsert_profile', profile: next });
+          renderBackendSummary();
+          renderProfiles();
+          form.reset();
+          const br = document.getElementById('pf-branch');
+          if (br) br.value = 'main';
+        } catch (err) {
+          const banner = document.getElementById('profile-banner');
+          if (banner) {
+            banner.hidden = false;
+            banner.className = 'cd-banner cd-banner-err';
+            banner.textContent = err instanceof Error ? err.message : String(err);
+          }
+          showToast(err instanceof Error ? err.message : String(err));
         }
-        if (!kvState.defaultProfileId) kvState.defaultProfileId = id;
-        await persistKv(true);
-        renderBackendSummary();
-        renderProfiles();
-        form.reset();
-        const br = document.getElementById('pf-branch');
-        if (br) br.value = 'main';
       });
     }
 
@@ -2273,8 +2271,9 @@
       renderProfiles();
       const summary = shared.formatPreferenceSyncMessage(res, { isZh: isZh() });
       showToast(summary.text);
-      if (res?.specSync?.restartRequired && res?.specSync?.profileId) {
-        showRestartBanner(res.specSync.profileId, res.specSync.cpus || kvState.default_cpus);
+      const restartPid = res?.specSync?.profile || res?.specSync?.profileId;
+      if (res?.specSync?.restartRequired && restartPid) {
+        showRestartBanner(restartPid, res.specSync.cpus || kvState.default_cpus);
       }
       return res;
     }

@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.3).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.4).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.3';
+const PLUGIN_VERSION_DEFAULT = '0.5.4';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 
 function isTestOverridesAllowed(rpcContext) {
@@ -1183,10 +1183,18 @@ async function opCnbAdoptRemoteSecretsToScope(params, secrets, rpcContext = null
   };
 }
 
+function resolveSyncApiTokenOnly(params) {
+  // Fail-Safe default: NEVER write CLOUDDIVE_ARCHIVE_KEY unless caller explicitly passes
+  // allowArchiveKeyWrite: true AND does not request apiTokenOnly: true.
+  if (params?.apiTokenOnly === true) return true;
+  if (params?.allowArchiveKeyWrite === true) return false;
+  return true;
+}
+
 async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
   const cnbToken = String(secrets?.cnb_git_token || '').trim();
   const apiToken = String(secrets?.gateway_sync_token || '').trim();
-  const apiTokenOnly = Boolean(params?.apiTokenOnly);
+  const apiTokenOnly = resolveSyncApiTokenOnly(params);
   const archiveKey = apiTokenOnly ? '' : String(secrets?.archive_key || '').trim();
 
   if (!cnbToken) {
@@ -1343,7 +1351,7 @@ function opCnbPatchSpec(params, secrets, rpcContext = null) {
 
 function opGithubSyncSecrets(params, secrets, rpcContext = null) {
   const repo = validateRepoSlug(params?.repo, 'repo');
-  const apiTokenOnly = Boolean(params?.apiTokenOnly);
+  const apiTokenOnly = resolveSyncApiTokenOnly(params);
   const apiToken = String(secrets?.gateway_sync_token || '').trim();
   const archiveKey = apiTokenOnly ? '' : String(secrets?.archive_key || '').trim();
   const ghPat = String(secrets?.github_sync_pat || '').trim();
@@ -2005,14 +2013,22 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     throw makeCodedError('CHAT_INVALID_PROVIDER', `Unsupported AI provider '${provider}'.`);
   }
 
-  const modelBaseUrl =
-    params?.modelBaseUrl !== undefined
-      ? validateSingleLine(params.modelBaseUrl, 'modelBaseUrl')
-      : params?.aiBaseUrl !== undefined
-        ? validateSingleLine(params.aiBaseUrl, 'aiBaseUrl')
+  // Treat empty string for optional fields as omitted; when non-empty still enforce strict single-line validation.
+  // When modelBaseUrl is omitted for a built-in provider, explicitly resolve its trusted official default URL
+  // so the container never retains an unknown previous baseUrl.
+  const rawModelBaseUrl =
+    params?.modelBaseUrl !== undefined && params?.modelBaseUrl !== null
+      ? String(params.modelBaseUrl).trim()
+      : params?.aiBaseUrl !== undefined && params?.aiBaseUrl !== null
+        ? String(params.aiBaseUrl).trim()
         : '';
-  const model = params?.model !== undefined ? validateSingleLine(params.model, 'model') : '';
-  const visionModel = params?.visionModel !== undefined ? validateSingleLine(params.visionModel, 'visionModel') : '';
+  const modelBaseUrl = rawModelBaseUrl
+    ? validateSingleLine(rawModelBaseUrl, 'modelBaseUrl')
+    : vaultProvider.resolveDefaultProviderBaseUrl(provider);
+  const rawModel = params?.model !== undefined && params?.model !== null ? String(params.model).trim() : '';
+  const model = rawModel ? validateSingleLine(rawModel, 'model') : '';
+  const rawVisionModel = params?.visionModel !== undefined && params?.visionModel !== null ? String(params.visionModel).trim() : '';
+  const visionModel = rawVisionModel ? validateSingleLine(rawVisionModel, 'visionModel') : '';
 
   const pluginHome = _pluginHome !== undefined ? _pluginHome : readTestOverride(params, '_testPluginHome', undefined, _rpcContext);
   const rawGatewayScope = String(params?.vaultScope || '').trim();
@@ -2060,13 +2076,37 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
 
   let chatApiKey = '';
   if (provider !== 'cnb') {
-    chatApiKey = await vaultProvider.readChatApiKeyInternal({ pluginHome, scope: aiKeyScope });
+    const keyRec = await vaultProvider.readChatApiKeyWithOriginInternal({ pluginHome, scope: aiKeyScope });
+    chatApiKey = keyRec.apiKey;
     if (!chatApiKey && provider !== 'custom') {
       throw makeCodedError(
         'CHAT_API_KEY_MISSING',
         `No AI chat API key saved in vault scope '${aiKeyScope}' for provider '${provider}'.`,
         -32012,
       );
+    }
+    // Anti-exfiltration: refuse to reuse a saved Vault chat_api_key if provider or baseUrl changed!
+    if (chatApiKey && keyRec.origin) {
+      const originProv = String(keyRec.origin.provider || '').trim().toLowerCase();
+      const originBaseNorm = vaultProvider.normalizeOriginBaseUrl(
+        keyRec.origin.baseUrl || vaultProvider.resolveDefaultProviderBaseUrl(originProv),
+      );
+      const targetBaseNorm = vaultProvider.normalizeOriginBaseUrl(
+        modelBaseUrl || vaultProvider.resolveDefaultProviderBaseUrl(provider),
+      );
+      const providerChanged = Boolean(originProv && originProv !== provider);
+      const baseChanged = Boolean(
+        (originBaseNorm && targetBaseNorm && originBaseNorm !== targetBaseNorm) ||
+          (originBaseNorm && !targetBaseNorm) ||
+          (!originBaseNorm && targetBaseNorm && originProv === 'custom'),
+      );
+      if (providerChanged || baseChanged) {
+        throw makeCodedError(
+          'CHAT_KEY_ORIGIN_MISMATCH',
+          `SECURITY REFUSAL: Saved chat_api_key in vault scope '${aiKeyScope}' is bound to a different provider/baseUrl (${originProv || 'unknown'}${originBaseNorm ? ` · ${originBaseNorm}` : ''}); save a new apiKey before pushing to '${provider}'${targetBaseNorm ? ` (${targetBaseNorm})` : ''}.`,
+          -32013,
+        );
+      }
     }
   }
 
@@ -2342,6 +2382,8 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
         apiKey: params?.apiKey ?? params?.value,
+        provider: params?.provider || '',
+        baseUrl: params?.baseUrl ?? params?.modelBaseUrl ?? '',
         pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
     }
@@ -2425,7 +2467,8 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         });
         return opCnbAdoptRemoteSecretsToScope(params || {}, eff, rpcContext);
       }
-      const needKeys = params?.apiTokenOnly
+      const apiTokenOnly = resolveSyncApiTokenOnly(params);
+      const needKeys = apiTokenOnly
         ? ['cnb_git_token', 'gateway_sync_token']
         : ['cnb_git_token', 'gateway_sync_token', 'archive_key'];
       const eff = await resolveOperationSecrets(secrets, needKeys, {
@@ -2443,7 +2486,8 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       return opCnbPatchSpec(params || {}, eff, rpcContext);
     }
     case 'github/sync_secrets': {
-      const needKeys = params?.apiTokenOnly
+      const apiTokenOnly = resolveSyncApiTokenOnly(params);
+      const needKeys = apiTokenOnly
         ? ['gateway_sync_token', 'github_sync_pat']
         : ['gateway_sync_token', 'archive_key', 'github_sync_pat'];
       const eff = await resolveOperationSecrets(secrets, needKeys, {

@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.3 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
+// CloudDive Cindy Plugin Panel v0.5.4 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const CHANNEL_NAME = shared.CHANNEL_NAME || 'clouddive-plugin-v1';
@@ -135,6 +135,7 @@
       f_ai_vision_model: '视觉模型（可选）',
       f_ai_api_key: '模型 API Key（加密存本机 Vault）',
       f_ai_iso_key: '专属模型 API Key（仅存该独立 Vault）',
+      confirm_iso_inherit_global: '确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥',
       ph_ai_api_key: '输入新 Key（留空保留已存密钥）',
       sec_hybrid_ai: '半云模式与全局 AI 模型',
       pill_ai_key_set: '已存本机密钥',
@@ -433,6 +434,7 @@
       f_ai_vision_model: 'Vision Model (optional)',
       f_ai_api_key: 'Model API Key (encrypted local Vault)',
       f_ai_iso_key: 'Dedicated API Key (stored only in isolated Vault)',
+      confirm_iso_inherit_global: 'Confirm allowing this isolated profile to read the global default Vault AI key',
       ph_ai_api_key: 'Paste new key (leave blank to keep existing)',
       sec_hybrid_ai: 'Hybrid Mode & Global AI Model',
       pill_ai_key_set: 'Local Key Saved',
@@ -1321,15 +1323,13 @@
 
   function syncAttachAiOverrideUi() {
     const isIso = Boolean($('init-vault-isolated')?.checked);
-    const modeEl = $('attach-ai-override-mode');
-    const customBox = $('attach-ai-override-custom');
-    if (!modeEl || !customBox) return;
-    const isoOpt = modeEl.querySelector('option[value="isolated-custom"]');
-    if (isoOpt) isoOpt.disabled = !isIso;
-    if (!isIso && modeEl.value === 'isolated-custom') {
-      modeEl.value = 'inherit-global';
-    }
-    customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
+    shared.syncIsolatedAiPolicyControl({
+      isIso,
+      modeEl: $('attach-ai-override-mode'),
+      customBox: $('attach-ai-override-custom'),
+      confirmWrap: $('attach-allow-global-inherit-wrap'),
+      confirmCheckbox: $('attach-allow-global-inherit'),
+    });
   }
 
   function renderOwnerControls(owners) {
@@ -1636,10 +1636,17 @@
     // Populate Create New owner select too
     renderOwnerControls(owners);
 
-    // Show bright CNB zero-org creation guidance banner when CNB discovery completed with 0 orgs
+    // Show bright CNB zero-org creation guidance banner ONLY when CNB discovery confirmed 0 orgs (not on API failure!)
     const zeroOrgBanner = $('cnb-zero-org-banner');
     if (zeroOrgBanner) {
-      zeroOrgBanner.hidden = !(b === 'cnb' && !discoveryLoading && !discoveryError && Boolean(cached) && owners.length === 0);
+      zeroOrgBanner.hidden = !(
+        b === 'cnb' &&
+        !discoveryLoading &&
+        !discoveryError &&
+        Boolean(cached) &&
+        cached.ownersUnknown !== true &&
+        owners.length === 0
+      );
     }
 
     // Render private repo cards in Attach pane
@@ -1773,7 +1780,7 @@
         {
           backend: wizardBackend,
           repo: repo.slug,
-          branch: repo.branch || 'main',
+          ...(repo.branch ? { branch: repo.branch } : {}),
           ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
           ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
           ...(isoTok ? { ephemeralToken: isoTok } : {}),
@@ -1783,6 +1790,7 @@
       if (!inspectGuard.isCurrent(seq)) return;
       selectedInspectResult = res;
       if (res && res.ok) {
+        if (res.branch) repo.branch = res.branch;
         repo.isCloudDive = Boolean(res.isCloudDive);
         repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
         repo.probeError = res.probeError || '';
@@ -1855,15 +1863,13 @@
 
   function syncInitAiOverrideUi() {
     const isIso = Boolean($('init-vault-isolated')?.checked);
-    const modeEl = $('init-ai-override-mode');
-    const customBox = $('init-ai-override-custom');
-    if (!modeEl || !customBox) return;
-    const isoOpt = modeEl.querySelector('option[value="isolated-custom"]');
-    if (isoOpt) isoOpt.disabled = !isIso;
-    if (!isIso && modeEl.value === 'isolated-custom') {
-      modeEl.value = 'inherit-global';
-    }
-    customBox.hidden = !(isIso && modeEl.value === 'isolated-custom');
+    shared.syncIsolatedAiPolicyControl({
+      isIso,
+      modeEl: $('init-ai-override-mode'),
+      customBox: $('init-ai-override-custom'),
+      confirmWrap: $('init-allow-global-inherit-wrap'),
+      confirmCheckbox: $('init-allow-global-inherit'),
+    });
   }
 
   function syncGlobalAiUi() {
@@ -2454,10 +2460,15 @@
       const btn = $('btn-restart-spec');
       if (!prof || !btn) return;
       const p = pack();
+      const activeWs = Array.isArray(prof.workspaces) && prof.workspaces.length > 0 ? prof.workspaces[0] : null;
       btn.disabled = true;
       btn.textContent = p.btn_restarting;
       try {
-        const res = await rpcCall('ui/restart_with_spec', { profile: prof.id, openViewer: true }, 240000);
+        const res = await rpcCall(
+          'ui/restart_with_spec',
+          { profile: prof.id, ...(activeWs?.sn ? { sn: activeWs.sn } : {}), openViewer: true },
+          240000,
+        );
         handlePreviewOutcome(res, prof.label || prof.id);
         showNotice(p.msg_restarted(prof.label || prof.id), 'ok');
         await refreshStatuses();
@@ -2803,7 +2814,7 @@
           slug,
           owner,
           name,
-          branch: 'main',
+          branch: '',
           private: true,
           isCloudDive: false,
           probeState: 'unprobed',
@@ -2926,20 +2937,14 @@
         }
 
         const aiOvMode = String($('attach-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
-        const attachAiOverride =
-          aiOvMode === 'disabled'
-            ? { mode: 'disabled' }
-            : isIso && aiOvMode === 'isolated-custom'
-              ? {
-                  mode: 'isolated-custom',
-                  provider: String($('attach-ai-provider')?.value || 'qwen'),
-                  model: String($('attach-ai-model')?.value || '').trim(),
-                  baseUrl: String($('attach-ai-base-url')?.value || '').trim(),
-                  injectOnBoot: true,
-                }
-              : isIso && aiOvMode === 'inherit-global'
-                ? { mode: 'inherit-global', allowGlobalInherit: true }
-                : { mode: 'inherit-global' };
+        const attachAiOverride = shared.buildProfileAiOverride({
+          isIso,
+          mode: aiOvMode,
+          allowGlobalInheritConfirmed: Boolean($('attach-allow-global-inherit')?.checked),
+          provider: String($('attach-ai-provider')?.value || 'qwen'),
+          model: String($('attach-ai-model')?.value || '').trim(),
+          baseUrl: String($('attach-ai-base-url')?.value || '').trim(),
+        });
         const attachAiApiKey = isIso && aiOvMode === 'isolated-custom' ? String($('attach-ai-api-key')?.value || '').trim() : '';
 
         attachSubmit.disabled = true;
@@ -2955,7 +2960,7 @@
           const payload = {
             backend: wizardBackend,
             repo: repo.slug,
-            branch: repo.branch || 'main',
+            ...(repo.branch ? { branch: repo.branch } : {}),
             profileId,
             setDefault: true,
             aiOverride: attachAiOverride,
@@ -2984,11 +2989,16 @@
           };
 
           const res = await rpcCall('ui/attach_existing_repo', payload, 90000);
-          // Only update global gateway token AFTER backend validation & profile binding succeeded!
-          if (isConfirmedCd && adoptionMode === 'user-supplied-token' && !isIso && res?.vaultMode !== 'isolated') {
-            await saveGlobalGatewayToken(userApiToken);
-            await refreshSecrets();
-          }
+          // Only update global gateway token AFTER backend validation & res.ok === true!
+          const tokRes = await shared.finalizeAttachManualToken(res, {
+            isConfirmedCd,
+            adoptionMode,
+            isIso,
+            userApiToken,
+            saveTokenFn: (tok) => saveGlobalGatewayToken(tok),
+            isZh: isZh(),
+          });
+          if (tokRes.wroteGlobalToken) await refreshSecrets();
           if (userTokEl) userTokEl.value = '';
           if (vaultTokenEl) vaultTokenEl.value = '';
           const aiKeyEl = $('attach-ai-api-key');
@@ -3108,19 +3118,15 @@
           if (!isIsolated) {
             await ensureInitSecretsReady();
           }
-          const aiOvMode = String($('init-ai-override-mode')?.value || 'inherit-global');
-          const aiOverride =
-            aiOvMode === 'disabled'
-              ? { mode: 'disabled' }
-              : isIsolated && aiOvMode === 'isolated-custom'
-                ? {
-                    mode: 'isolated-custom',
-                    provider: String($('init-ai-provider')?.value || 'qwen'),
-                    model: String($('init-ai-model')?.value || '').trim(),
-                    baseUrl: String($('init-ai-base-url')?.value || '').trim(),
-                    injectOnBoot: true,
-                  }
-                : { mode: 'inherit-global' };
+          const aiOvMode = String($('init-ai-override-mode')?.value || (isIsolated ? 'disabled' : 'inherit-global'));
+          const aiOverride = shared.buildProfileAiOverride({
+            isIso: isIsolated,
+            mode: aiOvMode,
+            allowGlobalInheritConfirmed: Boolean($('init-allow-global-inherit')?.checked),
+            provider: String($('init-ai-provider')?.value || 'qwen'),
+            model: String($('init-ai-model')?.value || '').trim(),
+            baseUrl: String($('init-ai-base-url')?.value || '').trim(),
+          });
           const aiOverrideApiKey =
             isIsolated && aiOvMode === 'isolated-custom' ? String($('init-ai-api-key')?.value || '').trim() : '';
 

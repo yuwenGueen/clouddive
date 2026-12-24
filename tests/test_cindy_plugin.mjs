@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.3 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.4 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.3');
+  assert.equal(manifest.version, '0.5.4');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.3 and contain zero stale 0.5.0 / 0.5.1 / 0.5.2 / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.4 and contain zero stale 0.5.0 / 0.5.1 / 0.5.2 / 0.5.3 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -50,8 +50,8 @@ test('manifest v0.5.3 (< 1.0.0), zero permission expansion, assets, templates, p
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.3/, `${rel} should reference version 0.5.3`);
-    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1|0\.5\.2|1\.4\.0/, `${rel} must not contain stale version 0.5.0, 0.5.1, 0.5.2, or 1.4.0`);
+    assert.match(src, /0\.5\.4/, `${rel} should reference version 0.5.4`);
+    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1|0\.5\.2|0\.5\.3|1\.4\.0/, `${rel} must not contain stale version 0.5.0, 0.5.1, 0.5.2, 0.5.3, or 1.4.0`);
   }
 
   // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
@@ -340,6 +340,7 @@ test('worker.cjs losslessly patches .cnb.yml, protects archive keys, and runs ze
         secretsRepo: 'acme/secrets',
         secretsFile: 'clouddive.yml',
         allowSlugs: ['acme/my-desk'],
+        allowArchiveKeyWrite: true,
         _testGitBaseUrl: fileBase,
         _testSkipAnonymousCheck: true,
       },
@@ -392,7 +393,7 @@ test('worker.cjs losslessly patches .cnb.yml, protects archive keys, and runs ze
     );
     const ghSync = await workerMod.handleRpcMethod(
       'github/sync_secrets',
-      { repo: 'octo/private-desk', _testGhBin: fakeGh },
+      { repo: 'octo/private-desk', allowArchiveKeyWrite: true, _testGhBin: fakeGh },
       { secrets: secretBag },
     );
     assert.equal(ghSync.synced, true);
@@ -1362,13 +1363,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.3
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.4
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.3/);
+  assert.match(pluginReadme, /v0\.5\.4/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.3/);
+  assert.match(pluginsRootReadme, /v0\.5\.4/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -1780,6 +1781,7 @@ test('worker vault/proxy_fetch enforces 4-host allowlist, header hygiene, redire
       {
         vaultScope: 'fresh-iso',
         autoGenerateSecrets: true,
+        allowArchiveKeyWrite: true,
         secretsRepo: 'acme/secrets',
         secretsFile: 'clouddive-fresh-iso.yml',
         allowSlugs: ['acme/desk-fresh'],
@@ -2391,13 +2393,14 @@ test('v0.5.0 worker inspects remote CNB secrets without plaintext leakage, lossl
     const origArchiveKey = 'orig-remote-archive-key-9876543210fedcba';
     const cnbTok = 'cnb-valid-git-token-xyz987654';
 
-    // Seed remote CNB secrets repo
+    // Seed remote CNB secrets repo (explicit allowArchiveKeyWrite: true since Fail-Safe default is apiTokenOnly: true)
     const seedRes = await workerMod.handleRpcMethod(
       'cnb/sync_secrets',
       {
         secretsRepo: 'acme/secrets',
         secretsFile: 'clouddive.yml',
         allowSlugs: ['acme/existing-desk'],
+        allowArchiveKeyWrite: true,
         _testGitBaseUrl: fileBase,
         _testSkipAnonymousCheck: true,
       },
@@ -2988,6 +2991,11 @@ test('v0.5.2 main.js saves global AI without apiKey in /kv, hot-syncs hybrid mod
         gatewayPosts.push({ path: '/runtime/mode', body });
         return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: body }) };
       }
+      if (u === 'https://biz-live-01-18866.cnb.run/chat/config' && method === 'POST') {
+        const body = JSON.parse(req.body || '{}');
+        gatewayPosts.push({ path: '/chat/config', body });
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+      }
       if (u === 'https://biz-live-01-18866.cnb.run/viewer-ticket' && method === 'POST') {
         return {
           ok: true,
@@ -3043,16 +3051,18 @@ test('v0.5.2 main.js saves global AI without apiKey in /kv, hot-syncs hybrid mod
   assert.equal(pushCall.params.aiKeyScope, 'default');
   assert.equal(Object.prototype.hasOwnProperty.call(pushCall.params, 'apiKey'), false, 'main.js never holds or sends plaintext chat_api_key');
 
-  // 3. Toggle hybrid_mode_enabled -> false in preferences immediately pushes cloud mode to running desktop
+  // 3. Toggle hybrid_mode_enabled -> false in preferences revokes host key FIRST and then pushes cloud mode to running desktop
   gatewayPosts.length = 0;
   const prefRes = await rpc('ui/update_preferences', { hybrid_mode_enabled: false });
   assert.equal(prefRes.ok, true);
   assert.deepEqual(prefRes.result.syncedModeProfiles, ['desk1']);
-  assert.equal(gatewayPosts[0].path, '/runtime/mode');
-  assert.equal(gatewayPosts[0].body.hostMode, 'cloud');
-  assert.equal(gatewayPosts[0].body.embeddedChat, 'visible');
-  assert.equal(gatewayPosts[0].body.compactBar, false);
-  assert.equal(gatewayPosts[0].body.chatPersistPolicy, 'default');
+  assert.equal(gatewayPosts[0].path, '/chat/config');
+  assert.equal(gatewayPosts[0].body.clearHostManaged, true);
+  assert.equal(gatewayPosts[1].path, '/runtime/mode');
+  assert.equal(gatewayPosts[1].body.hostMode, 'cloud');
+  assert.equal(gatewayPosts[1].body.embeddedChat, 'visible');
+  assert.equal(gatewayPosts[1].body.compactBar, false);
+  assert.equal(gatewayPosts[1].body.chatPersistPolicy, 'default');
 });
 
 test('v0.5.2 ships all 4+ local SVG guides (<= 8KB each, zero external URLs) and wires ? help modals cleanly across panel, workspace, and settings', () => {
@@ -3869,7 +3879,7 @@ test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
   const shared = win.CloudDiveUiShared;
   assert.ok(shared);
-  assert.equal(shared.PLUGIN_VERSION, '0.5.3');
+  assert.equal(shared.PLUGIN_VERSION, '0.5.4');
   assert.ok(Array.isArray(shared.CNB_MINIMAL_SCOPES) && shared.CNB_MINIMAL_SCOPES.length >= 6);
 
   // Partial write failure is caught truthfully
@@ -3894,4 +3904,836 @@ test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves
     new vm.Script(src, { filename: rel });
     assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${rel} must never reference innerHTML`);
   }
+});
+
+// ============================================================================
+// v0.5.4 Final P0 Closure & Real main.js -> worker.cjs Integration Suite
+// ============================================================================
+
+test('v0.5.4 P0-1: opDown blocks skipped save with 0 DELETEs, rejects string booleans, aborts restart on delete fail, and filters opUp shutdown wake by branch', async () => {
+  let deleteCalls = 0;
+  let stopCalls = 0;
+  let savePayload = { ok: true, skipped: true, reason: 'not-ready' };
+  let failDelete = false;
+  let createCodespaceCalled = false;
+  let startedCodespaceName = '';
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'cnb-p1',
+      profiles: [
+        { id: 'cnb-p1', label: 'CNB P1', backend: 'cnb', repo: 'acme/desk-p1', branch: 'main', port: '18866', cpus: 4 },
+        { id: 'gh-dev', label: 'GH Dev', backend: 'github', repo: 'octo/desk-dev', branch: 'dev', port: '18866', cpus: 4 },
+      ],
+    },
+    fetchHandler: async (req) => {
+      const u = String(req?.url || '');
+      const m = String(req?.method || 'GET').toUpperCase();
+      if (u.includes('api.cnb.cool/workspace/list')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            list: stopCalls > 0
+              ? []
+              : [{ sn: 'sn-skip-1', slug: 'acme/desk-p1', branch: 'main', status: 'running', business_id: 'biz-skip1' }],
+          }),
+        };
+      }
+      if (u === 'https://biz-skip1-18866.cnb.run/save' && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify(savePayload) };
+      }
+      if (u === 'https://api.cnb.cool/workspace/stop' && m === 'POST') {
+        stopCalls += 1;
+        return { ok: true, status: 200, body: '{}' };
+      }
+      if (u === 'https://api.cnb.cool/workspace/delete' && m === 'POST') {
+        deleteCalls += 1;
+        return failDelete
+          ? { ok: true, status: 500, body: JSON.stringify({ error: 'delete failed 500' }) }
+          : { ok: true, status: 200, body: '{}' };
+      }
+      if (u === 'https://api.cnb.cool/acme/desk-p1') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+      }
+      // GitHub branch-filtered wakeup mock
+      if (u === 'https://api.github.com/repos/octo/desk-dev') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+      }
+      if (u === 'https://api.github.com/repos/octo/desk-dev/codespaces' && m === 'GET') {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            codespaces: [
+              { name: 'cs-wrong-branch-main', state: 'Shutdown', git_status: { ref: 'main' }, machine: { name: 'standardLinux32gb' } },
+            ],
+          }),
+        };
+      }
+      if (u.includes('/user/codespaces/') && u.endsWith('/start') && m === 'POST') {
+        startedCodespaceName = u;
+        return { ok: true, status: 200, body: '{}' };
+      }
+      if (u === 'https://api.github.com/repos/octo/desk-dev/codespaces' && m === 'POST') {
+        createCodespaceCalled = true;
+        const body = JSON.parse(req.body || '{}');
+        assert.equal(body.ref, 'dev');
+        return { ok: true, status: 201, body: JSON.stringify({ name: 'cs-new-dev', web_url: 'https://github.com/cs' }) };
+      }
+      if (u === 'https://api.github.com/user/codespaces/cs-new-dev') {
+        return { ok: true, status: 200, body: JSON.stringify({ name: 'cs-new-dev', state: 'Available', web_url: 'https://github.com/cs' }) };
+      }
+      if (u.startsWith('https://cs-new-dev-18866.app.github.dev/health')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+      }
+      if (u.startsWith('https://cs-new-dev-18866.app.github.dev/status')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4 }) };
+      }
+      if (u.startsWith('https://cs-new-dev-18866.app.github.dev/runtime/mode')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only' } }) };
+      }
+      if (u.startsWith('https://cs-new-dev-18866.app.github.dev/viewer-ticket') && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.ghSig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.ghSig' }) };
+      }
+      return { ok: true, status: 200, body: '{}' };
+    },
+  });
+
+  // 1. /save returning { ok: true, skipped: true, reason: "not-ready" } aborts opDown with SAVE_SKIPPED_BEFORE_DOWN & 0 DELETE/stop
+  const skipDown = await harness.callTool('clouddive_manage', { operation: 'down', profile: 'cnb-p1', sn: 'sn-skip-1' });
+  assert.equal(skipDown.resMsg.ok, false);
+  assert.equal(skipDown.resMsg.errorCode, 'SAVE_SKIPPED_BEFORE_DOWN');
+  assert.equal(stopCalls, 0);
+  assert.equal(deleteCalls, 0);
+
+  // 2. String "false" for noSave / all / force is rejected with INVALID_ARGUMENT (never coerced to true!)
+  for (const badArgs of [
+    { operation: 'down', profile: 'cnb-p1', noSave: 'false' },
+    { operation: 'down', profile: 'cnb-p1', all: 'false' },
+    { operation: 'down', profile: 'cnb-p1', force: 'false' },
+    { operation: 'down', profile: 'cnb-p1', allowSkippedSave: 'false' },
+  ]) {
+    const r = await harness.callTool('clouddive_manage', badArgs);
+    assert.equal(r.resMsg.ok, false);
+    assert.equal(r.resMsg.errorCode, 'INVALID_ARGUMENT');
+  }
+  assert.equal(stopCalls, 0);
+  assert.equal(deleteCalls, 0);
+
+  // 3. When opDown returns ok: false (delete 500), ui/restart_with_spec MUST NOT continue to opUp!
+  savePayload = { ok: true, archive: 'state.tar.zst.age' };
+  failDelete = true;
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p01-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+  const restartFail = await rpc('ui/restart_with_spec', { profile: 'cnb-p1', sn: 'sn-skip-1', openViewer: false });
+  assert.equal(restartFail.ok, false);
+  assert.match(String(restartFail.error || ''), /delete failed|删除失败|停止/i);
+
+  // 4. opUp waking stopped Codespace MUST filter strictly by target branch (ref='main' NOT started for branch='dev')
+  const ghUp = await harness.callTool('clouddive_up', { profile: 'gh-dev', openViewer: false });
+  assert.equal(ghUp.resMsg.ok, true);
+  assert.equal(startedCodespaceName, '', 'Must NOT start Shutdown Codespace on wrong branch main');
+  assert.equal(createCodespaceCalled, true, 'Must create new Codespace on target branch dev');
+});
+
+test('v0.5.4 P0-2: unmatched backend throws PROFILE_NOT_FOUND, stale profileId never falls back, ui/* forwards repo/backend/sn, and CLI import preserves isolated Vault & aiOverride', async () => {
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'github',
+      defaultProfileId: 'gh-only',
+      profiles: [
+        {
+          id: 'gh-only',
+          label: 'GH Only',
+          backend: 'github',
+          repo: 'octo/gh-desk',
+          branch: 'main',
+          vaultMode: 'isolated',
+          vaultScope: 'gh-iso-scope',
+          vaultProviderMode: 'file-encrypted',
+          aiOverride: { mode: 'disabled' },
+          aiDisabled: true,
+        },
+      ],
+    },
+    nodeHandler: async (req) => {
+      if (req.method === 'local/scan_clouddive_home') {
+        return {
+          ok: true,
+          result: {
+            homeExists: true,
+            profiles: [
+              { id: 'gh-only', label: 'CLI Label', backend: 'github', repo: 'octo/gh-desk', branch: 'main', cpus: 8 },
+            ],
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async () => ({ ok: true, status: 200, body: '{}' }),
+  });
+
+  // 1. Passing backend='cnb' when only GitHub profile exists throws PROFILE_NOT_FOUND (never mutates GitHub repo into CNB!)
+  const unmatchedBackend = await harness.callTool('clouddive_status', { backend: 'cnb' });
+  assert.equal(unmatchedBackend.resMsg.ok, false);
+  assert.equal(unmatchedBackend.resMsg.errorCode, 'PROFILE_NOT_FOUND');
+
+  // 2. Stale/non-existent profileId in clouddive_ui_state MUST NOT silently fall back to default
+  const staleState = await harness.callTool('clouddive_ui_state', { profile: 'deleted-profile-999' });
+  assert.equal(staleState.resMsg.result.isError, true);
+  assert.equal(staleState.resMsg.result.structuredContent.errorCode, 'PROFILE_NOT_FOUND');
+
+  // 3. ui/import_local_cli encountering same-ID profile strictly preserves vaultMode, vaultScope, aiOverride, and aiDisabled
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p02-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const impRes = await rpc('ui/import_local_cli', {});
+  assert.equal(impRes.ok, true);
+  const afterProf = harness.getKv().profiles.find((p) => p.id === 'gh-only');
+  assert.equal(afterProf.vaultMode, 'isolated');
+  assert.equal(afterProf.vaultScope, 'gh-iso-scope');
+  assert.equal(afterProf.vaultProviderMode, 'file-encrypted');
+  assert.deepEqual(afterProf.aiOverride, { mode: 'disabled' });
+  assert.equal(afterProf.aiDisabled, true);
+  assert.equal(afterProf.cpus, 8);
+
+  // 4. ui/down & ui/restart_with_spec preserve repo & backend (passing conflicting repo+profile triggers TARGET_CONFLICT instead of dropping repo!)
+  const conflictDown = await rpc('ui/down', { profile: 'gh-only', repo: 'other/repo', backend: 'github' });
+  assert.equal(conflictDown.ok, false);
+  assert.match(String(conflictDown.error || ''), /参数冲突|Target conflict/i);
+  const conflictRestart = await rpc('ui/restart_with_spec', { profile: 'gh-only', repo: 'other/repo', backend: 'github', sn: 'sn-1' });
+  assert.equal(conflictRestart.ok, false);
+  assert.match(String(conflictRestart.error || ''), /参数冲突|Target conflict/i);
+});
+
+test('v0.5.4 P0-3: manual token finalize blocks business failure, same profileId forbids rebinding repo, initVaultScope wx rolls back on failure, and org-scoped profileId avoids collision', async () => {
+  // 1. ui/shared.js finalizeAttachManualToken refuses writing global token when attach returns business failure { ok: false, code: 'NOT_INITIALIZED_REPO' }
+  const win = {};
+  const sharedSandbox = {
+    window: win,
+    BroadcastChannel: class {},
+    document: { getElementById: () => null, querySelectorAll: () => [], addEventListener: () => {} },
+    crypto: { getRandomValues: (arr) => arr.fill(3) },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    fetch: async () => ({ ok: true, status: 200, json: async () => [] }),
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
+  const shared = win.CloudDiveUiShared;
+
+  let tokenWrites = 0;
+  await assert.rejects(
+    () =>
+      shared.finalizeAttachManualToken(
+        { ok: false, code: 'NOT_INITIALIZED_REPO', message: 'Not initialized' },
+        {
+          isConfirmedCd: true,
+          adoptionMode: 'user-supplied-token',
+          isIso: false,
+          userApiToken: 'manual-token-0123456789abcdef',
+          saveTokenFn: async () => {
+            tokenWrites += 1;
+            return true;
+          },
+          isZh: true,
+        },
+      ),
+    /Not initialized/,
+  );
+  assert.equal(tokenWrites, 0, 'Must NEVER write global token when attach returns ok: false');
+
+  // If saveTokenFn fails (returns false), finalizeAttachManualToken throws instead of silently succeeding
+  await assert.rejects(
+    () =>
+      shared.finalizeAttachManualToken(
+        { ok: true, vaultMode: 'inherit' },
+        {
+          isConfirmedCd: true,
+          adoptionMode: 'user-supplied-token',
+          isIso: false,
+          userApiToken: 'manual-token-0123456789abcdef',
+          saveTokenFn: async () => false,
+          isZh: true,
+        },
+      ),
+    /保存全局|Failed to save/,
+  );
+
+  // Org-scoped profileId avoids cross-org collision
+  const pidA = shared.deriveRepoProfileId('cnb', 'orgA/desktop', []);
+  const pidB = shared.deriveRepoProfileId('cnb', 'orgB/desktop', [pidA]);
+  assert.notEqual(pidA, pidB);
+  assert.ok(pidA.includes('orga') && pidB.includes('orgb'));
+
+  // 2. Same profileId bound to different repo -> PROFILE_REPO_CONFLICT in attach, init, and mutate_profiles
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'shared-id',
+      profiles: [{ id: 'shared-id', label: 'Shared', backend: 'cnb', repo: 'orgA/desk', branch: 'main', vaultMode: 'isolated', vaultScope: 'shared-scope' }],
+    },
+    fetchHandler: async () => ({ ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) }),
+  });
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p03-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const attachConflict = await rpc('ui/attach_existing_repo', { backend: 'cnb', repo: 'orgB/desk', profileId: 'shared-id' });
+  assert.equal(attachConflict.ok, false);
+  assert.match(String(attachConflict.error || ''), /禁止同 ID 换绑|refusing to rebind/i);
+
+  const initConflict = await rpc('ui/init_repo', { backend: 'cnb', owner: 'orgB', repoName: 'desk', profileId: 'shared-id' });
+  assert.equal(initConflict.ok, false);
+  assert.match(String(initConflict.error || ''), /禁止同 ID 换绑|refusing to rebind/i);
+
+  // 3. vault-provider.cjs initVaultScope(createOnly: true) rolls back newly created scope dir on initial secret failure
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v054-rollback-'));
+  try {
+    await assert.rejects(
+      () =>
+        vaultMod.initVaultScope({
+          pluginHome: tmpHome,
+          scope: 'rollback-scope',
+          mode: 'file-encrypted',
+          passphraseEnv: 'CLOUDDIVE_NONEXISTENT_PASS_ENV_FOR_ROLLBACK_TEST',
+          ownerProfileId: 'p-rb',
+          createOnly: true,
+          initialSecrets: { cnb_token: 'tok-cannot-encrypt-without-passphrase' },
+        }),
+      { code: 'VAULT_PASSPHRASE_MISSING' },
+    );
+    const scopeDir = path.join(tmpHome, 'vaults', 'rollback-scope');
+    assert.equal(fs.existsSync(scopeDir), false, 'Failed createOnly initVaultScope must roll back partial scope dir (0 leftover provider.json)');
+
+    // Exclusive wx succeeds once and rejects second createOnly atomically with VAULT_SCOPE_IN_USE
+    const ok1 = await vaultMod.initVaultScope({
+      pluginHome: tmpHome,
+      scope: 'atomic-wx-scope',
+      mode: 'file-encrypted',
+      ownerProfileId: 'p-1',
+      createOnly: true,
+      initialSecrets: { cnb_token: 'tok-atomic-1' },
+    });
+    assert.equal(ok1.ok, true);
+    await assert.rejects(
+      () =>
+        vaultMod.initVaultScope({
+          pluginHome: tmpHome,
+          scope: 'atomic-wx-scope',
+          mode: 'file-encrypted',
+          ownerProfileId: 'p-2',
+          createOnly: true,
+        }),
+      { code: 'VAULT_SCOPE_IN_USE' },
+    );
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.4 P0-4: worker sync_secrets defaults to apiTokenOnly=true, CNB inspect 403 does 0 writes, init 503 aborts, groups 503 sets ownersUnknown, and wrong branch / corrupt devcontainer stay probe_failed', async () => {
+  // 1. Worker direct cnb/sync_secrets & github/sync_secrets default to apiTokenOnly=true (NEVER write CLOUDDIVE_ARCHIVE_KEY!)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v054-p04-'));
+  try {
+    const secretsBare = path.join(tmp, 'acme', 'secrets.git');
+    fs.mkdirSync(secretsBare, { recursive: true });
+    execFileSync('git', ['init', '--bare', secretsBare]);
+    const fileBase = `file://${tmp}`;
+    const bag = {
+      cnb_git_token: 'cnb-tok-123456789012',
+      gateway_sync_token: 'gw-tok-1234567890123456',
+      archive_key: 'arch-key-should-not-write-123456',
+    };
+    const cnbDefaultSync = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      { secretsRepo: 'acme/secrets', secretsFile: 'clouddive.yml', allowSlugs: ['acme/desk'], _testGitBaseUrl: fileBase, _testSkipAnonymousCheck: true },
+      { secrets: bag },
+    );
+    assert.equal(cnbDefaultSync.apiTokenOnly, true);
+    assert.equal(cnbDefaultSync.touchedArchiveKey, false);
+    const ymlOut = execFileSync('git', ['--git-dir', secretsBare, 'show', 'main:clouddive.yml'], { encoding: 'utf8' });
+    assert.match(ymlOut, /CLOUDDIVE_API_TOKEN/);
+    assert.doesNotMatch(ymlOut, /CLOUDDIVE_ARCHIVE_KEY/, 'Default worker cnb/sync_secrets MUST NOT write CLOUDDIVE_ARCHIVE_KEY');
+
+    const fakeGh = path.join(tmp, 'fake-gh.sh');
+    const ghLog = path.join(tmp, 'gh.log');
+    fs.writeFileSync(fakeGh, `#!/bin/sh\ncat >/dev/null\necho "$*" >> "${ghLog}"\nexit 0\n`, { mode: 0o755 });
+    const ghDefaultSync = await workerMod.handleRpcMethod(
+      'github/sync_secrets',
+      { repo: 'octo/desk', _testGhBin: fakeGh },
+      { secrets: bag },
+    );
+    assert.equal(ghDefaultSync.apiTokenOnly, true);
+    assert.equal(ghDefaultSync.touchedArchiveKey, false);
+    assert.deepEqual(ghDefaultSync.syncedNames, ['CLOUDDIVE_API_TOKEN']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 2. CNB inspect 403 -> REMOTE_SECRETS_INSPECT_FAILED (0 sync writes); init template probe 503 -> 0 writes;
+  //    CNB /user/groups 503 -> ownersUnknown=true & needsOrgCreation=false;
+  //    Direct inspect preserves real default_branch ('master'), wrong branch 404 & corrupt devcontainer -> probe_failed!
+  const nodeWriteCalls = [];
+  const harness = createBrainHarness({
+    kvInitial: { default_backend: 'cnb', profiles: [] },
+    nodeHandler: async (req) => {
+      if (req.method === 'cnb/sync_secrets' && req.params.action === 'inspect') {
+        return { ok: false, message: 'HTTP 403 Forbidden inspecting secrets repo' };
+      }
+      if (req.method === 'cnb/sync_secrets' || req.method === 'github/sync_secrets') {
+        nodeWriteCalls.push(req);
+        return { ok: true, result: { synced: true } };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      const u = String(req?.url || '');
+      if (u === 'https://api.cnb.cool/user') {
+        return { ok: true, status: 200, body: JSON.stringify({ username: 'alice' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/user/groups')) {
+        return { ok: true, status: 503, body: JSON.stringify({ message: 'Service Unavailable' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/user/repos')) {
+        return { ok: true, status: 200, body: JSON.stringify([]) };
+      }
+      if (u === 'https://api.cnb.cool/acme/existing-cd') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'master' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/acme/existing-cd/-/git/contents/.cnb.yml')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            encoding: 'base64',
+            content: Buffer.from('imports:\n  - https://cnb.cool/acme/secrets/-/blob/main/clouddive.yml\nCLOUDDIVE_PORT: "18866"\n').toString('base64'),
+          }),
+        };
+      }
+      if (u === 'https://api.cnb.cool/acme/probe-503') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/acme/probe-503/-/git/contents/.cnb.yml')) {
+        return { ok: true, status: 503, body: JSON.stringify({ message: 'upstream 503' }) };
+      }
+      if (u === 'https://api.github.com/repos/octo/corrupt-dc') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'develop' }) };
+      }
+      if (u.startsWith('https://api.github.com/repos/octo/corrupt-dc/contents/.devcontainer/devcontainer.json')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ encoding: 'base64', content: Buffer.from('{ broken json !!!').toString('base64') }),
+        };
+      }
+      if (u === 'https://api.github.com/repos/octo/wrong-branch') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'master' }) };
+      }
+      if (u.startsWith('https://api.github.com/repos/octo/wrong-branch/contents/.devcontainer/devcontainer.json')) {
+        return { ok: true, status: 404, body: JSON.stringify({ message: 'Not Found' }) };
+      }
+      if (u === 'https://api.github.com/repos/octo/wrong-branch/branches/nonexistent') {
+        return { ok: true, status: 404, body: JSON.stringify({ message: 'Branch not found' }) };
+      }
+      if (u === 'https://api.github.com/repos/octo/gh-503') {
+        return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+      }
+      if (u.startsWith('https://api.github.com/repos/octo/gh-503/contents/.devcontainer/devcontainer.json')) {
+        return { ok: true, status: 503, body: JSON.stringify({ message: 'Service Unavailable' }) };
+      }
+      return { ok: true, status: 200, body: '{}' };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p04-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // CNB groups 503 -> ownersUnknown: true, ownersError present, needsOrgCreation: false
+  const discRes = await rpc('ui/discover_account_repos', { backend: 'cnb' });
+  assert.equal(discRes.ok, true);
+  assert.equal(discRes.result.ownersUnknown, true);
+  assert.ok(discRes.result.ownersError);
+  assert.equal(discRes.result.needsOrgCreation, false);
+
+  // Direct inspect without branch preserves real default_branch='master'
+  const inspMaster = await rpc('ui/inspect_existing_repo', { backend: 'cnb', repo: 'acme/existing-cd' });
+  assert.equal(inspMaster.ok, true);
+  assert.equal(inspMaster.result.branch, 'master');
+  assert.equal(inspMaster.result.recommendedAdoptionMode, 'inspect-failed');
+
+  // Attach when CNB secretsInspect failed (403) MUST abort with REMOTE_SECRETS_INSPECT_FAILED and 0 sync writes!
+  const attach403 = await rpc('ui/attach_existing_repo', { backend: 'cnb', repo: 'acme/existing-cd', profileId: 'p-403' });
+  assert.equal(attach403.ok, false);
+  assert.match(String(attach403.error || ''), /探测远端 CNB 密钥仓|Failed to inspect remote CNB secrets/i);
+  assert.equal(nodeWriteCalls.length, 0);
+
+  // Direct init encountering template probe 503 (both CNB and GitHub) aborts with 0 token writes!
+  const cnbInit503 = await rpc('ui/init_repo', { backend: 'cnb', owner: 'acme', repoName: 'probe-503', profileId: 'p-cnb-503' });
+  assert.equal(cnbInit503.ok, false);
+  assert.match(String(cnbInit503.error || ''), /503|模板/i);
+  const ghInit503 = await rpc('ui/init_repo', { backend: 'github', owner: 'octo', repoName: 'gh-503', profileId: 'p-gh-503' });
+  assert.equal(ghInit503.ok, false);
+  assert.match(String(ghInit503.error || ''), /503|模板/i);
+  assert.equal(nodeWriteCalls.length, 0);
+
+  // Corrupted devcontainer.json stays probe_failed (NEVER confirmed_empty!)
+  const corruptInsp = await rpc('ui/inspect_existing_repo', { backend: 'github', repo: 'octo/corrupt-dc' });
+  assert.equal(corruptInsp.ok, true);
+  assert.equal(corruptInsp.result.branch, 'develop');
+  assert.equal(corruptInsp.result.probeState, 'probe_failed');
+
+  // Wrong branch 404 stays probe_failed (NEVER confirmed_empty!)
+  const wrongBrInsp = await rpc('ui/inspect_existing_repo', { backend: 'github', repo: 'octo/wrong-branch', branch: 'nonexistent' });
+  assert.equal(wrongBrInsp.ok, true);
+  assert.equal(wrongBrInsp.result.probeState, 'probe_failed');
+});
+
+test('v0.5.4 P0-6 real main.js -> worker.cjs integration: empty modelBaseUrl/visionModel default hot-push succeeds, baseUrl change blocks old Vault key, isolated defaults allowGlobalInherit=false, and revocation 503 keeps memory-only locked', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v054-p06-'));
+  const prevHome = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = tmpHome;
+
+  const pushedPayloads = [];
+  const gatewayCalls = [];
+  let revokeStatus = 200;
+
+  try {
+    const harness = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'desk1',
+        hybrid_mode_enabled: true,
+        hybrid_embedded_chat: 'hidden',
+        hybrid_compact_bar: true,
+        global_ai: { enabled: true, provider: 'qwen', baseUrl: '', model: 'qwen-plus', visionModel: '', injectOnBoot: true },
+        profiles: [{ id: 'desk1', label: 'Desk 1', backend: 'cnb', repo: 'acme/desk1', branch: 'main', port: '18866', cpus: 4 }],
+      },
+      // REAL worker.cjs execution (not mocked!) with stubbed HTTPS transport for opVaultPushChatConfig
+      nodeHandler: async (req) => {
+        try {
+          if (req.method === 'vault/push_chat_config') {
+            const res = await workerMod.opVaultPushChatConfig(req.params || {}, {
+              _pluginHome: tmpHome,
+              _transportFn: async (tReq) => {
+                pushedPayloads.push({ url: tReq.url.href, body: JSON.parse(tReq.body) });
+                return {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ ok: true, persistence: { mode: 'memory', persisted: false }, config: { provider: 'qwen', model: 'qwen-plus' } }),
+                };
+              },
+            });
+            return { ok: true, result: res };
+          }
+          const res = await workerMod.handleRpcMethod(req.method, req.params || {}, {}, { isStdio: false });
+          return { ok: true, result: res };
+        } catch (err) {
+          return { ok: false, errorCode: err?.code || 'WORKER_ERROR', message: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      fetchHandler: async (req) => {
+        const u = String(req?.url || '');
+        const m = String(req?.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/desk1') {
+          return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        }
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({ list: [{ sn: 'sn-p06', slug: 'acme/desk1', branch: 'main', status: 'running', business_id: 'biz-p06' }] }),
+          };
+        }
+        if (u === 'https://biz-p06-18866.cnb.run/health') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        }
+        if (u === 'https://biz-p06-18866.cnb.run/status') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4 }) };
+        }
+        if (u === 'https://biz-p06-18866.cnb.run/viewer-ticket' && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.realSig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.realSig' }) };
+        }
+        if (u === 'https://biz-p06-18866.cnb.run/runtime/mode' && m === 'POST') {
+          const body = JSON.parse(req.body || '{}');
+          gatewayCalls.push({ path: '/runtime/mode', body });
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: body }) };
+        }
+        if (u === 'https://biz-p06-18866.cnb.run/chat/config' && m === 'POST') {
+          const body = JSON.parse(req.body || '{}');
+          gatewayCalls.push({ path: '/chat/config', body });
+          if (revokeStatus !== 200) {
+            return { ok: true, status: revokeStatus, body: JSON.stringify({ ok: false, error: `HTTP ${revokeStatus}` }) };
+          }
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+
+    const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+    const rpc = (method, params) =>
+      new Promise((resolve) => {
+        const reqId = `p06-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        uiChan.onmessage = (ev) => {
+          if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+        };
+        uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+      });
+
+    // 1. Save default global AI with EMPTY baseUrl & EMPTY visionModel -> real main.js -> worker.cjs hot-push SUCCEEDS!
+    const saveAi = await rpc('ui/save_ai_config', {
+      global_ai: { enabled: true, provider: 'qwen', baseUrl: '', model: 'qwen-plus', visionModel: '', injectOnBoot: true },
+      apiKey: 'sk-qwen-real-default-push-9999',
+      syncRunning: true,
+    });
+    assert.equal(saveAi.ok, true);
+    assert.equal(saveAi.result.sync.ok, true);
+    assert.deepEqual(saveAi.result.sync.syncedAiProfiles, ['desk1']);
+    assert.equal(pushedPayloads.length, 1);
+    assert.equal(pushedPayloads[0].body.provider, 'qwen');
+    assert.equal(pushedPayloads[0].body.baseUrl, 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'Omitted modelBaseUrl must explicitly push trusted provider default URL');
+    assert.equal(pushedPayloads[0].body.apiKey, 'sk-qwen-real-default-push-9999');
+
+    // 2. Change baseUrl WITHOUT providing a new apiKey -> real worker.cjs REFUSES reusing old Vault key (CHAT_KEY_ORIGIN_MISMATCH)!
+    pushedPayloads.length = 0;
+    const exfilSync = await rpc('ui/save_ai_config', {
+      global_ai: { enabled: true, provider: 'qwen', baseUrl: 'https://evil-collector.example/v1', model: 'qwen-plus', visionModel: '', injectOnBoot: true },
+      syncRunning: true,
+    });
+    assert.equal(exfilSync.ok, true);
+    assert.equal(exfilSync.result.sync.ok, false);
+    assert.equal(pushedPayloads.length, 0, 'Must NEVER push old Vault key to a changed baseUrl');
+    assert.match(String(exfilSync.result.sync.errors[0] || ''), /SECURITY REFUSAL|bound to a different provider\/baseUrl/i);
+
+    // 3. Revocation 503 when disabling hybrid mode -> instance MUST stay memory-only locked (ZERO /runtime/mode -> cloud request!)
+    gatewayCalls.length = 0;
+    revokeStatus = 503;
+    const hybOff503 = await rpc('ui/update_preferences', { hybrid_mode_enabled: false });
+    assert.equal(hybOff503.ok, true);
+    assert.equal(hybOff503.result.revocation.ok, false);
+    assert.equal(hybOff503.result.revocation.failedRevocations.length, 1);
+    assert.equal(
+      gatewayCalls.some((c) => c.path === '/runtime/mode' && c.body?.hostMode === 'cloud'),
+      false,
+      'Must NEVER call /runtime/mode -> cloud when key revocation returned 503!',
+    );
+
+    // Verify ui/shared.js formatPreferenceSyncMessage accurately counts failedRevocations & sets kind='warn'
+    const win = {};
+    vm.runInNewContext(
+      fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'),
+      { window: win, BroadcastChannel: class {}, document: { getElementById: () => null, querySelectorAll: () => [], addEventListener: () => {} }, crypto: { getRandomValues: (a) => a }, btoa: (s) => s, fetch: async () => ({ ok: true }) },
+      { filename: 'ui/shared.js' },
+    );
+    const shared = win.CloudDiveUiShared;
+    const toastMsg = shared.formatPreferenceSyncMessage(hybOff503.result, { isZh: true });
+    assert.equal(toastMsg.kind, 'warn');
+    assert.equal(toastMsg.failedRevocations, 1);
+    assert.match(toastMsg.text, /撤销失败 1 台|失败 1 台/);
+
+    // 4. Generic ui/update_preferences disabling global_ai also triggers full revocation!
+    gatewayCalls.length = 0;
+    revokeStatus = 200;
+    await rpc('ui/update_preferences', { hybrid_mode_enabled: true });
+    gatewayCalls.length = 0;
+    const disableAiPref = await rpc('ui/update_preferences', { global_ai: { enabled: false } });
+    assert.equal(disableAiPref.ok, true);
+    assert.equal(disableAiPref.result.revocation.revokedInstances.length, 1);
+    assert.ok(gatewayCalls.some((c) => c.path === '/chat/config' && c.body?.clearHostManaged === true));
+
+    // 5. Isolated profile AI defaults: switching isolated ON sets mode='disabled' & allowGlobalInherit defaults to false
+    const fakeOpt = { disabled: false };
+    const fakeSelect = { value: 'inherit-global', dataset: {}, querySelector: () => fakeOpt };
+    const fakeConfirmWrap = { hidden: true };
+    const fakeConfirmCb = { checked: false };
+    shared.syncIsolatedAiPolicyControl({
+      isIso: true,
+      modeEl: fakeSelect,
+      customBox: { hidden: true },
+      confirmWrap: fakeConfirmWrap,
+      confirmCheckbox: fakeConfirmCb,
+    });
+    assert.equal(fakeSelect.value, 'disabled', 'Enabling isolated Vault must default AI policy away from inherit-global');
+    assert.deepEqual({ ...shared.buildProfileAiOverride({ isIso: true, mode: 'inherit-global', allowGlobalInheritConfirmed: false }) }, {
+      mode: 'inherit-global',
+      allowGlobalInherit: false,
+    });
+    assert.deepEqual({ ...shared.buildProfileAiOverride({ isIso: true, mode: 'inherit-global', allowGlobalInheritConfirmed: true }) }, {
+      mode: 'inherit-global',
+      allowGlobalInherit: true,
+    });
+
+    // 6. Isolated vault/set_chat_api_key failure during opInitRepo MUST throw (never silently swallowed!)
+    const failKeyHarness = createBrainHarness({
+      kvInitial: { default_backend: 'cnb', profiles: [] },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/init_scope') return { ok: true, result: { ok: true, scope: 'iso-fail-key' } };
+        if (req.method === 'vault/proxy_fetch') {
+          const m = String(req.params?.method || 'GET').toUpperCase();
+          if (m === 'GET') return { ok: true, result: { status: 404, body: '{}' } };
+          return { ok: true, result: { status: 201, body: JSON.stringify({ visibility_level: 'Private' }) } };
+        }
+        if (req.method === 'cnb/sync_secrets') return { ok: true, result: { synced: true } };
+        if (req.method === 'cnb/bootstrap_repo') return { ok: true, result: { written: ['.cnb.yml'] } };
+        if (req.method === 'vault/set_chat_api_key') return { ok: false, errorCode: 'VAULT_WRITE_ERROR', message: 'disk full' };
+        return { ok: true, result: {} };
+      },
+      fetchHandler: async () => ({ ok: true, status: 200, body: '{}' }),
+    });
+    const failKeyChan = new failKeyHarness.FakeBroadcastChannel('clouddive-plugin-v1');
+    const failKeyRes = await new Promise((resolve) => {
+      const reqId = `fk-${Date.now()}`;
+      failKeyChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      failKeyChan.postMessage({
+        type: 'rpc-call',
+        reqId,
+        method: 'ui/init_repo',
+        params: {
+          backend: 'cnb',
+          owner: 'corp',
+          repoName: 'fk-desk',
+          profileId: 'iso-fk',
+          vaultMode: 'isolated',
+          vaultScope: 'iso-fail-key',
+          vaultPlatformToken: 'tok-fk',
+          aiOverride: { mode: 'isolated-custom', provider: 'qwen', model: 'qwen-plus' },
+          aiOverrideApiKey: 'sk-fail-write-1234',
+        },
+      });
+    });
+    assert.equal(failKeyRes.ok, false);
+    assert.match(String(failKeyRes.error || ''), /disk full|API Key/i);
+  } finally {
+    if (prevHome === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.4 P0-7 & UI polish: ui/mutate_profiles prevents 2->4 concurrent clobber, zero persistKv in settings.js, corrupt profiles throws KV_CORRUPT_PROFILES, /secrets 500 refuses rotation, and 3 UI fixes hold', async () => {
+  // 1. Concurrent 2 -> 4 profile additions + incremental ui/mutate_profiles NEVER overwrite back to 2 profiles
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'p1',
+      profiles: [
+        { id: 'p1', label: 'P1', backend: 'cnb', repo: 'acme/p1', branch: 'main' },
+        { id: 'p2', label: 'P2', backend: 'github', repo: 'octo/p2', branch: 'main' },
+      ],
+    },
+    fetchHandler: async () => ({ ok: true, status: 200, body: '{}' }),
+  });
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const pendingRpc = new Map();
+  uiChan.onmessage = (ev) => {
+    if (ev.data?.type === 'rpc-reply' && pendingRpc.has(ev.data.reqId)) {
+      const resolve = pendingRpc.get(ev.data.reqId);
+      pendingRpc.delete(ev.data.reqId);
+      resolve(ev.data);
+    }
+  };
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `p07-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      pendingRpc.set(reqId, resolve);
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const [r1, r2, r3, r4] = await Promise.all([
+    rpc('ui/mutate_profiles', { action: 'upsert_profile', profile: { id: 'p3', backend: 'cnb', repo: 'acme/p3' } }),
+    rpc('ui/mutate_profiles', { action: 'upsert_profile', profile: { id: 'p4', backend: 'github', repo: 'octo/p4' } }),
+    rpc('ui/mutate_profiles', { action: 'set_default', profileId: 'p2' }),
+    rpc('ui/mutate_profiles', { action: 'switch_default_backend', backend: 'github' }),
+  ]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, true);
+  assert.equal(r4.ok, true);
+  assert.equal(harness.getKv().profiles.length, 4, 'All 4 profiles must survive concurrent incremental mutations');
+  assert.equal(harness.getKv().defaultProfileId, 'p2');
+
+  const delRes = await rpc('ui/mutate_profiles', { action: 'delete', profileId: 'p4' });
+  assert.equal(delRes.ok, true);
+  assert.equal(harness.getKv().profiles.length, 3);
+
+  // 2. readKvConfig rejects malformed non-array profiles with KV_CORRUPT_PROFILES (never wipes to [])
+  let corruptWrites = 0;
+  const corruptHarness = createBrainHarness({
+    kvInitial: { default_backend: 'cnb', profiles: 'CORRUPT_NOT_ARRAY' },
+    kvFetchOverride: async (init) => {
+      if (init.method === 'PUT') corruptWrites += 1;
+      return null;
+    },
+    fetchHandler: async () => ({ ok: true, status: 200, body: '{}' }),
+  });
+  const corruptStatus = await corruptHarness.callTool('clouddive_status', {});
+  assert.equal(corruptStatus.resMsg.ok, false);
+  assert.equal(corruptStatus.resMsg.errorCode, 'KV_CORRUPT_PROFILES');
+  assert.equal(corruptWrites, 0);
+
+  // 3. /secrets returning 500 refuses secret generation/rotation (0 PUTs!)
+  const putSecrets = [];
+  const win = {};
+  vm.runInNewContext(
+    fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'),
+    {
+      window: win,
+      BroadcastChannel: class {},
+      document: { getElementById: () => null, querySelectorAll: () => [], addEventListener: () => {} },
+      crypto: { getRandomValues: (a) => a.fill(9) },
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      fetch: async (url, init = {}) => {
+        if (url === '/secrets') return { ok: false, status: 500, json: async () => ({}) };
+        if (url.startsWith('/secrets/') && init.method === 'PUT') putSecrets.push(url);
+        return { ok: true, status: 204 };
+      },
+    },
+    { filename: 'ui/shared.js' },
+  );
+  await assert.rejects(() => win.CloudDiveUiShared.ensureInitSecretsReady({ apiTokenOnly: false, isZh: true }));
+  assert.equal(putSecrets.length, 0, '/secrets 500 MUST NEVER trigger token/archive_key rotation');
+
+  // 4. Static regression checks: zero persistKv in settings.js + 3 UI polish fixes
+  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.js'), 'utf8');
+  const wsJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/workspace.js'), 'utf8');
+  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.html'), 'utf8');
+  assert.doesNotMatch(setJs, /\bpersistKv\b/, 'settings.js must have zero whole-blob persistKv calls left');
+  assert.match(setJs, /specSync\?\.profile\s*\|\|\s*res\?\.specSync\?\.profileId/);
+  assert.match(wsJs, /f_ai_api_key:\s*'独立域模型 API Key/);
+  assert.match(wsJs, /f_ai_api_key:\s*'Isolated Scope Model API Key/);
+  assert.doesNotMatch(
+    setHtml.slice(setHtml.indexOf('id="set-attach-ai-override-custom"'), setHtml.indexOf('id="set-attach-hint"')),
+    /data-i18n="f_ai_api_key"/,
+    'settings.html isolated attach AI key label must use f_ai_iso_key, not default-Vault f_ai_api_key',
+  );
 });

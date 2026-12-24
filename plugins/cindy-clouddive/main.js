@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.3
+// CloudDive Cindy Plugin Brain v0.5.4
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.3';
+const PLUGIN_VERSION = '0.5.4';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -463,6 +463,19 @@ function sanitizeProfileForKv(raw) {
 
 let kvWriteQueue = Promise.resolve();
 
+function parseStrictBoolean(value, name, defaultValue = false) {
+  if (value === undefined || value === null) return defaultValue;
+  if (typeof value === 'boolean') return value;
+  throw new PluginError(
+    'INVALID_ARGUMENT',
+    t(
+      `参数 ${name} 必须为严格布尔值（true/false），禁止传入 ${typeof value}（如 "${String(value)}"）。`,
+      `Argument '${name}' must be a strict boolean (true/false); received ${typeof value}.`,
+    ),
+    { argument: name, receivedType: typeof value },
+  );
+}
+
 function runKvSerialized(fn) {
   const next = kvWriteQueue.then(fn, fn);
   kvWriteQueue = next.then(() => {}, () => {});
@@ -512,6 +525,15 @@ async function readKvConfig() {
     );
   }
   const obj = raw && typeof raw === 'object' ? raw : {};
+  if (obj.profiles !== undefined && obj.profiles !== null && !Array.isArray(obj.profiles)) {
+    throw new PluginError(
+      'KV_CORRUPT_PROFILES',
+      t(
+        '本地配置中的 profiles 字段格式异常（非数组），已拒绝覆盖以防清空现有档案。',
+        'Malformed /kv profiles field (expected array); refusing to fall back to empty list.',
+      ),
+    );
+  }
   return {
     ...DEFAULT_SETTINGS,
     ...obj,
@@ -1006,7 +1028,8 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     if (chosen) matchedBy = 'workdir';
   }
   if (!chosen && !reqRepoNorm && reqBackend) {
-    // When caller requests a specific backend without naming a profile, prefer default if matching, else first profile on that backend
+    // When caller requests a specific backend without naming a profile, prefer default if matching, else first profile on that backend.
+    // If NO profile exists on that backend, fail with PROFILE_NOT_FOUND — NEVER borrow and mutate a profile from another backend!
     const defProf = profiles.find((p) => p.id === cfg.defaultProfileId);
     if (defProf && defProf.backend === reqBackend) {
       chosen = defProf;
@@ -1014,6 +1037,16 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     } else {
       chosen = profiles.find((p) => p.backend === reqBackend) || null;
       if (chosen) matchedBy = 'backend-switch';
+    }
+    if (!chosen) {
+      throw new PluginError(
+        'PROFILE_NOT_FOUND',
+        t(
+          `当前账号下没有后端为 ${reqBackend.toUpperCase()} 的已配置档案，拒绝借用其他后端档案或跨后端改写目标。`,
+          `No configured profile found for backend '${reqBackend}'; refusing to reuse or rewrite a profile from another backend.`,
+        ),
+        { backend: reqBackend },
+      );
     }
   }
   if (!chosen && !reqRepoNorm && cfg.defaultProfileId) {
@@ -1712,9 +1745,9 @@ async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = 
         ...(vaultScope ? { vaultScope } : { viewerTicket }),
         aiKeyScope: eff.aiKeyScope,
         provider: eff.provider,
-        modelBaseUrl: eff.baseUrl,
-        model: eff.model,
-        visionModel: eff.visionModel,
+        ...(eff.baseUrl ? { modelBaseUrl: eff.baseUrl } : {}),
+        ...(eff.model ? { model: eff.model } : {}),
+        ...(eff.visionModel ? { visionModel: eff.visionModel } : {}),
         persistMode: 'memory',
       },
       timeoutMs: 20000,
@@ -1725,6 +1758,7 @@ async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = 
         skipped: false,
         provider: eff.provider,
         model: eff.model,
+        ...(res?.errorCode ? { errorCode: res.errorCode } : {}),
         error: res?.result?.error || res?.message || 'Chat config memory injection failed.',
       };
     }
@@ -1746,13 +1780,24 @@ async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = 
 
 async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = true, syncAi = false, forceAi = false } = {}) {
   const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
-  const targets = profile ? list.filter((p) => p.id === profile) : list;
+  const reqProfile = String(profile || '').trim();
+  const targets = reqProfile ? list.filter((p) => p.id === reqProfile) : list;
+  if (reqProfile && targets.length === 0) {
+    throw new PluginError(
+      'PROFILE_NOT_FOUND',
+      t(`未找到档案「${reqProfile}」，已拒绝静默回退。`, `Profile '${reqProfile}' not found; refusing silent fallback.`),
+      { profile: reqProfile },
+    );
+  }
   const syncedModeProfiles = [];
   const syncedAiProfiles = [];
   const skippedAiProfiles = [];
   const syncedInstances = [];
   const failedInstances = [];
   const skippedInstances = [];
+  const revokedInstances = [];
+  const failedRevocations = [];
+  const unrevokedOffline = [];
   const errors = [];
   let runningCount = 0;
 
@@ -1763,11 +1808,17 @@ async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = tr
       const { running } = await listRunningWorkspaces(target);
       if (running.length === 0) {
         skippedInstances.push({ profile: p.id, reason: 'offline' });
+        if (syncMode && cfg.hybrid_mode_enabled === false) {
+          unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+        }
         continue;
       }
       for (const w of running) {
         if (!w.baseUrl) {
           failedInstances.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+          if (syncMode && cfg.hybrid_mode_enabled === false) {
+            failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+          }
           continue;
         }
         runningCount += 1;
@@ -1775,16 +1826,29 @@ async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = tr
 
         let modeRes = null;
         if (syncMode) {
+          let revokeFailed = false;
           if (cfg.hybrid_mode_enabled === false) {
-            await revokeHostManagedChatOnGateway(baseUrl, { vaultScope });
+            const rv = await revokeHostManagedChatOnGateway(baseUrl, { vaultScope });
+            if (rv.ok) {
+              revokedInstances.push({ profile: p.id, sn: w.sn, cleared: rv.cleared });
+            } else {
+              // NEVER lift memory-only lock (switch to cloud) on an instance whose host-managed key revocation failed!
+              revokeFailed = true;
+              const revErr = rv.error || 'Revocation failed';
+              failedRevocations.push({ profile: p.id, sn: w.sn, error: revErr });
+              errors.push(`${p.id} (revoke): ${revErr}`);
+              failedInstances.push({ profile: p.id, sn: w.sn, kind: 'revoke', error: revErr });
+            }
           }
-          modeRes = await syncRuntimeModeToGateway(baseUrl, cfg, { vaultScope });
-          if (modeRes.synced) {
-            if (!syncedModeProfiles.includes(p.id)) syncedModeProfiles.push(p.id);
-            syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode' });
-          } else if (modeRes.error) {
-            errors.push(`${p.id} (mode): ${modeRes.error}`);
-            failedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode', error: modeRes.error });
+          if (!revokeFailed) {
+            modeRes = await syncRuntimeModeToGateway(baseUrl, cfg, { vaultScope });
+            if (modeRes.synced) {
+              if (!syncedModeProfiles.includes(p.id)) syncedModeProfiles.push(p.id);
+              syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode' });
+            } else if (modeRes.error) {
+              errors.push(`${p.id} (mode): ${modeRes.error}`);
+              failedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode', error: modeRes.error });
+            }
           }
         }
         if (syncAi) {
@@ -1807,7 +1871,7 @@ async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = tr
     }
   }
   return {
-    ok: failedInstances.length === 0,
+    ok: failedInstances.length === 0 && failedRevocations.length === 0,
     runningCount,
     syncedInstances,
     failedInstances,
@@ -1815,6 +1879,16 @@ async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = tr
     syncedModeProfiles,
     syncedAiProfiles,
     skippedAiProfiles,
+    ...(syncMode && cfg.hybrid_mode_enabled === false
+      ? {
+          revocation: {
+            ok: failedRevocations.length === 0,
+            revokedInstances,
+            failedRevocations,
+            unrevokedOffline,
+          },
+        }
+      : {}),
     errors,
   };
 }
@@ -2104,7 +2178,15 @@ function parseCnbYmlMetadata(rawYml) {
 function parseDevcontainerMetadata(rawJson) {
   const data = safeJsonParse(rawJson);
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return { isCloudDive: false, cpus: null, machine: '', resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT };
+    return {
+      parseError: true,
+      isCloudDive: false,
+      cpus: null,
+      machine: '',
+      resolution: DEFAULT_RESOLUTION,
+      stateTag: DEFAULT_STATE_TAG,
+      port: DEFAULT_PORT,
+    };
   }
   const cenv = data.containerEnv && typeof data.containerEnv === 'object' ? data.containerEnv : {};
   const imageStr = String(data.image || '');
@@ -2300,12 +2382,26 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
             ? base64ToUtf8(dcRes.data.content)
             : String(dcRes.data.content);
           const meta = parseDevcontainerMetadata(raw);
-          item.isCloudDive = meta.isCloudDive;
-          item.probeState = meta.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
-          item.detected = meta;
+          if (meta.parseError) {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = 'Invalid or corrupted .devcontainer/devcontainer.json';
+            item.detected = null;
+          } else {
+            item.isCloudDive = meta.isCloudDive;
+            item.probeState = meta.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
+            item.detected = meta;
+          }
         } else if (dcRes.status === 404) {
-          item.isCloudDive = false;
-          item.probeState = 'confirmed_empty';
+          const msgLower = String(dcRes.data?.message || '').toLowerCase();
+          if (msgLower.includes('no commit found for the ref') || msgLower.includes('branch not found')) {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = String(dcRes.data?.message || 'Branch/ref not found');
+          } else {
+            item.isCloudDive = false;
+            item.probeState = 'confirmed_empty';
+          }
         } else {
           item.isCloudDive = false;
           item.probeState = 'probe_failed';
@@ -2333,7 +2429,11 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   // CNB account, groups & private repos discovery
   const [userRes, groupsRes] = await Promise.all([
     cnbApi('GET', '/user', apiOpts),
-    cnbApi('GET', '/user/groups?page=1&page_size=50', apiOpts).catch(() => ({ status: 0, data: [] })),
+    cnbApi('GET', '/user/groups?page=1&page_size=50', apiOpts).catch((err) => ({
+      status: 0,
+      data: [],
+      error: err instanceof Error ? err.message : String(err),
+    })),
   ]);
 
   if (userRes.status === 401 || userRes.status === 403) {
@@ -2352,12 +2452,17 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   const displayName = String(userRes.data?.nickname || userRes.data?.name || login).trim();
 
   const owners = [];
+  let ownersUnknown = false;
+  let ownersError = '';
   if (groupsRes.status === 200) {
     for (const g of extractCnbArray(groupsRes.data)) {
       // Prefer full_path so nested sub-organizations (team/sub) preserve full path
       const slug = String(g?.full_path || g?.path || g?.name || '').trim().replace(/^\/+|\/+$/g, '');
       if (slug && !owners.includes(slug)) owners.push(slug);
     }
+  } else {
+    ownersUnknown = true;
+    ownersError = groupsRes.error || groupsRes.data?.message || `HTTP ${groupsRes.status || 0}`;
   }
   // Do NOT stuff personal login into CNB owners when /user/groups is empty so 0-org creation guidance triggers accurately!
 
@@ -2456,7 +2561,9 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
     account: { login, name: displayName },
     suggestedOwner: owners[0] || '',
     owners,
-    needsOrgCreation: owners.length === 0,
+    ownersUnknown,
+    ...(ownersError ? { ownersError } : {}),
+    needsOrgCreation: !ownersUnknown && owners.length === 0,
     repos: sortedRepos,
     unboundCloudDiveCount: sortedRepos.filter((r) => r.isCloudDive && !r.alreadyBoundProfileId).length,
   };
@@ -2488,7 +2595,9 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
     if (repoRes.data.private !== true) {
       throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：${fullRepo} 是公开仓库，严禁接入或写入 CloudDive！`, `SECURITY REFUSAL: ${fullRepo} is a public repository.`));
     }
-    branch = String(params.branch || repoRes.data?.default_branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+    const repoDefaultBranch = String(repoRes.data?.default_branch || '').trim();
+    const explicitBranch = String(params.branch || '').trim();
+    branch = explicitBranch || repoDefaultBranch || DEFAULT_BRANCH;
 
     let detected = { isCloudDive: false, cpus: null, machine: '', resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT };
     let probeState = 'probe_failed';
@@ -2498,9 +2607,28 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
       if (dcRes.status === 200 && dcRes.data?.content) {
         const raw = String(dcRes.data.encoding || 'base64').toLowerCase() === 'base64' ? base64ToUtf8(dcRes.data.content) : String(dcRes.data.content);
         detected = parseDevcontainerMetadata(raw);
-        probeState = detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
+        if (detected.parseError) {
+          probeState = 'probe_failed';
+          probeError = t('检测到 .devcontainer/devcontainer.json 存在但 JSON 已损坏，拒绝当作空仓覆盖。', 'Existing .devcontainer/devcontainer.json is corrupted/invalid JSON; refusing to treat as empty.');
+        } else {
+          probeState = detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
+        }
       } else if (dcRes.status === 404) {
-        probeState = 'confirmed_empty';
+        const msgLower = String(dcRes.data?.message || '').toLowerCase();
+        if (msgLower.includes('no commit found for the ref') || msgLower.includes('branch not found')) {
+          probeState = 'probe_failed';
+          probeError = String(dcRes.data?.message || `Branch '${branch}' not found`);
+        } else if (explicitBranch && repoDefaultBranch && explicitBranch !== repoDefaultBranch) {
+          const brRes = await githubApi('GET', `/repos/${oEnc}/${nEnc}/branches/${encodeURIComponent(branch)}`, apiOpts).catch(() => ({ status: 0 }));
+          if (brRes.status === 200) {
+            probeState = 'confirmed_empty';
+          } else {
+            probeState = 'probe_failed';
+            probeError = t(`目标分支「${branch}」不存在或不可访问（HTTP ${brRes.status || 0}），拒绝将 404 误判为空仓。`, `Target branch '${branch}' not found or inaccessible (HTTP ${brRes.status || 0}); refusing to treat 404 as empty repo.`);
+          }
+        } else {
+          probeState = 'confirmed_empty';
+        }
       } else {
         probeState = 'probe_failed';
         probeError = `HTTP ${dcRes.status}`;
@@ -2547,7 +2675,9 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
   if (vis !== 'private') {
     throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：${fullRepo} 不是私有仓库（visibility=${vis}），严禁接入！`, `SECURITY REFUSAL: ${fullRepo} is not private (visibility=${vis}).`));
   }
-  branch = String(params.branch || repoRes.data?.default_branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  const repoDefaultBranch = String(repoRes.data?.default_branch || repoRes.data?.head_ref || '').trim();
+  const explicitBranch = String(params.branch || '').trim();
+  branch = explicitBranch || repoDefaultBranch || DEFAULT_BRANCH;
 
   let detected = { isCloudDive: false, cpus: null, resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT, secretsRepo: '', secretsBranch: DEFAULT_BRANCH, secretsFile: '' };
   let probeState = 'probe_failed';
@@ -2559,7 +2689,21 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
       detected = parseCnbYmlMetadata(raw);
       probeState = detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
     } else if (ymlRes.status === 404) {
-      probeState = 'confirmed_empty';
+      const msgLower = String(ymlRes.data?.message || ymlRes.data?.errmsg || '').toLowerCase();
+      if (msgLower.includes('branch') || msgLower.includes('reference') || msgLower.includes('revision') || msgLower.includes('ref not found')) {
+        probeState = 'probe_failed';
+        probeError = String(ymlRes.data?.message || ymlRes.data?.errmsg || `Branch '${branch}' not found`);
+      } else if (explicitBranch && repoDefaultBranch && explicitBranch !== repoDefaultBranch) {
+        const brRes = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}/-/git/branches/${encodeURIComponent(branch)}`, apiOpts).catch(() => ({ status: 0 }));
+        if (brRes.status === 200) {
+          probeState = 'confirmed_empty';
+        } else {
+          probeState = 'probe_failed';
+          probeError = t(`目标分支「${branch}」不存在或不可访问（HTTP ${brRes.status || 0}），拒绝将 404 误判为空仓。`, `Target branch '${branch}' not found or inaccessible (HTTP ${brRes.status || 0}); refusing to treat 404 as empty repo.`);
+        }
+      } else {
+        probeState = 'confirmed_empty';
+      }
     } else {
       probeState = 'probe_failed';
       probeError = `HTTP ${ymlRes.status}`;
@@ -2601,7 +2745,9 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
 
   let recommendedAdoptionMode = probeState === 'probe_failed' ? 'probe-failed' : 'init-empty';
   if (probeState === 'confirmed_clouddive') {
-    if (secretsInspect?.exists && secretsInspect?.hasApiToken) {
+    if (secretsInspectError) {
+      recommendedAdoptionMode = 'inspect-failed';
+    } else if (secretsInspect?.exists && secretsInspect?.hasApiToken) {
       recommendedAdoptionMode = !vaultScope && !ephemeralToken && secretsInspect.matchesLocalGatewayToken
         ? 'inherit-global'
         : 'adopt-isolated';
@@ -2640,8 +2786,24 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
   const userApiToken = typeof params.userApiToken === 'string' ? params.userApiToken.trim() : '';
   const adoptionMode = String(params.secretAdoptionMode || 'auto').trim();
 
-  // Check existing profile Vault immutability upfront
+  // Check existing profile repo binding & Vault immutability upfront: forbid reusing same profileId for a different repo/backend!
   const existingProfile = (Array.isArray(cfg.profiles) ? cfg.profiles : []).find((p) => p.id === profileId);
+  const assertProfileRepoNotConflicting = (prevProf) => {
+    if (!prevProf) return;
+    const prevRepoNorm = prevProf.repo ? normalizeRepoSlug(prevProf.repo).toLowerCase() : '';
+    const prevBackend = prevProf.backend || 'cnb';
+    if ((prevRepoNorm && prevRepoNorm !== fullRepo.toLowerCase()) || prevBackend !== backend) {
+      throw new PluginError(
+        'PROFILE_REPO_CONFLICT',
+        t(
+          `档案标识「${profileId}」已绑定 ${prevBackend.toUpperCase()} 仓库 ${prevProf.repo}，禁止同 ID 换绑到 ${backend.toUpperCase()} 仓库 ${fullRepo}（防止复用旧 Vault 域与存档密钥）；请使用新的档案 ID。`,
+          `Profile ID '${profileId}' is already bound to ${prevBackend} repo '${prevProf.repo}'; refusing to rebind to ${backend} repo '${fullRepo}'. Use a distinct profile ID.`,
+        ),
+        { profileId, existingRepo: prevProf.repo, existingBackend: prevBackend, repo: fullRepo, backend },
+      );
+    }
+  };
+  assertProfileRepoNotConflicting(existingProfile);
 
   // Inspect repo privacy + existing CloudDive template WITHOUT writing anything to runner repo!
   const rawScopeParam = String(params.vaultScope || '').trim();
@@ -2953,7 +3115,18 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       hasArchiveKey = Boolean(adoptRes.result.hasArchiveKey);
       touchedSecretsRepo = false;
     } else {
-      // Existing CloudDive repo without readable remote secrets: sync API token ONLY by default (NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!)
+      // NEVER treat a CNB remote secrets inspect error (403/500/network) as "missing secrets" and overwrite remote gateway token!
+      if (inspected.secretsInspectError || !secInsp) {
+        throw new PluginError(
+          'REMOTE_SECRETS_INSPECT_FAILED',
+          t(
+            `探测远端 CNB 密钥仓 ${secretsRepo}/${secretsFile} 失败（${inspected.secretsInspectError || '无法确认远端密钥状态'}），为防止误判缺密钥并覆写远端网关口令，已中止接入；请检查令牌权限后重试。`,
+            `Failed to inspect remote CNB secrets repo '${secretsRepo}/${secretsFile}' (${inspected.secretsInspectError || 'unknown status'}); refusing to bootstrap or overwrite remote gateway token.`,
+          ),
+          { secretsRepo, secretsFile, detail: inspected.secretsInspectError || '' },
+        );
+      }
+      // Existing CloudDive repo with confirmed-missing remote secrets: sync API token ONLY by default (NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!)
       strategy = 'bootstrap-missing-secrets';
       assertVaultImmutable(finalVaultMode, finalVaultScope);
       if (wantIsolated) {
@@ -2987,6 +3160,7 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
           branch: secretsBranch,
           allowSlugs: [fullRepo],
           apiTokenOnly: !allowArchiveInit,
+          ...(allowArchiveInit ? { allowArchiveKeyWrite: true } : {}),
           ...(finalVaultMode === 'isolated' ? { vaultScope: finalVaultScope, autoGenerateSecrets: true } : {}),
         },
         timeoutMs: 60000,
@@ -2998,11 +3172,23 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
     }
 
     if (finalVaultMode === 'isolated' && attachAiOverride?.mode === 'isolated-custom' && attachAiOverrideApiKey) {
-      await cindy.node.request({
+      const setKeyRes = await cindy.node.request({
         method: 'vault/set_chat_api_key',
-        params: { scope: finalVaultScope, apiKey: attachAiOverrideApiKey, pluginVersion: PLUGIN_VERSION },
+        params: {
+          scope: finalVaultScope,
+          apiKey: attachAiOverrideApiKey,
+          provider: attachAiOverride.provider || '',
+          baseUrl: attachAiOverride.baseUrl || '',
+          pluginVersion: PLUGIN_VERSION,
+        },
         timeoutMs: 15000,
       });
+      if (!setKeyRes?.ok) {
+        throw new PluginError(
+          setKeyRes?.errorCode || 'VAULT_WRITE_ERROR',
+          setKeyRes?.message || t(`写入独立 Vault「${finalVaultScope}」模型 API Key 失败。`, `Failed to save AI API key to isolated Vault '${finalVaultScope}'.`),
+        );
+      }
     }
 
     const entry = {
@@ -3028,6 +3214,8 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
 
     let nextDefault = profileId;
     await mutateKvConfig((latestCfg) => {
+      const latestPrev = (Array.isArray(latestCfg.profiles) ? latestCfg.profiles : []).find((p) => p.id === profileId);
+      assertProfileRepoNotConflicting(latestPrev);
       if (finalVaultMode === 'isolated') {
         assertVaultScopeNotInUse(latestCfg, finalVaultScope, profileId);
       }
@@ -3140,11 +3328,23 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
   }
 
   if (finalVaultMode === 'isolated' && attachAiOverride?.mode === 'isolated-custom' && attachAiOverrideApiKey) {
-    await cindy.node.request({
+    const setKeyRes = await cindy.node.request({
       method: 'vault/set_chat_api_key',
-      params: { scope: finalVaultScope, apiKey: attachAiOverrideApiKey, pluginVersion: PLUGIN_VERSION },
+      params: {
+        scope: finalVaultScope,
+        apiKey: attachAiOverrideApiKey,
+        provider: attachAiOverride.provider || '',
+        baseUrl: attachAiOverride.baseUrl || '',
+        pluginVersion: PLUGIN_VERSION,
+      },
       timeoutMs: 15000,
     });
+    if (!setKeyRes?.ok) {
+      throw new PluginError(
+        setKeyRes?.errorCode || 'VAULT_WRITE_ERROR',
+        setKeyRes?.message || t(`写入独立 Vault「${finalVaultScope}」模型 API Key 失败。`, `Failed to save AI API key to isolated Vault '${finalVaultScope}'.`),
+      );
+    }
   }
 
   const entry = {
@@ -3170,6 +3370,8 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
 
   let nextDefault = profileId;
   await mutateKvConfig((latestCfg) => {
+    const latestPrev = (Array.isArray(latestCfg.profiles) ? latestCfg.profiles : []).find((p) => p.id === profileId);
+    assertProfileRepoNotConflicting(latestPrev);
     if (finalVaultMode === 'isolated') {
       assertVaultScopeNotInUse(latestCfg, finalVaultScope, profileId);
     }
@@ -3256,12 +3458,15 @@ async function opDiscoverOwner(backend, { callId, vaultScope = '' } = {}) {
   } catch (err) {
     groupsError = err instanceof Error ? err.message : String(err);
   }
+  const ownersUnknown = Boolean(groupsError);
   return {
     ok: true,
     backend: 'cnb',
     suggestedOwner: owners[0] || '',
     owners,
-    needsOrgCreation: owners.length === 0,
+    ownersUnknown,
+    ...(groupsError ? { ownersError: groupsError } : {}),
+    needsOrgCreation: !ownersUnknown && owners.length === 0,
     ...(groupsError && owners.length === 0 ? { note: groupsError } : {}),
   };
 }
@@ -3337,6 +3542,22 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     : 'host-safe-storage';
 
   const existingProfile = (Array.isArray(cfg.profiles) ? cfg.profiles : []).find((p) => p.id === profileId);
+  const assertInitProfileRepoNotConflicting = (prevProf) => {
+    if (!prevProf) return;
+    const prevRepoNorm = prevProf.repo ? normalizeRepoSlug(prevProf.repo).toLowerCase() : '';
+    const prevBackend = prevProf.backend || 'cnb';
+    if ((prevRepoNorm && prevRepoNorm !== fullRepo.toLowerCase()) || prevBackend !== backend) {
+      throw new PluginError(
+        'PROFILE_REPO_CONFLICT',
+        t(
+          `档案标识「${profileId}」已绑定 ${prevBackend.toUpperCase()} 仓库 ${prevProf.repo}，禁止同 ID 换绑到 ${backend.toUpperCase()} 仓库 ${fullRepo}（防止复用旧 Vault 域与存档密钥）；请使用新的档案 ID。`,
+          `Profile ID '${profileId}' is already bound to ${prevBackend} repo '${prevProf.repo}'; refusing to rebind to ${backend} repo '${fullRepo}'. Use a distinct profile ID.`,
+        ),
+        { profileId, existingRepo: prevProf.repo, existingBackend: prevBackend, repo: fullRepo, backend },
+      );
+    }
+  };
+  assertInitProfileRepoNotConflicting(existingProfile);
   if (existingProfile) {
     const prevMode = existingProfile.vaultMode === 'isolated' ? 'isolated' : 'inherit';
     const prevScope = prevMode === 'isolated' ? existingProfile.vaultScope : DEFAULT_VAULT_SCOPE;
@@ -3405,6 +3626,24 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       `CloudDive private desktop runner (${profileId})`,
       { callId, vaultScope: effectiveScope },
     );
+    // If runner repo already existed, probe .cnb.yml BEFORE touching any secrets; abort on 503/500/403!
+    if (!runnerRepoRes.created) {
+      const ymlProbe = await cnbApi(
+        'GET',
+        `/${encodeSlugPath(fullRepo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(branch)}`,
+        { callId, vaultScope: effectiveScope },
+      );
+      if (ymlProbe.status !== 200 && ymlProbe.status !== 404) {
+        throw new PluginError(
+          'REPO_PROBE_FAILED',
+          t(
+            `探测 CNB 仓库 ${fullRepo} 模板（.cnb.yml）失败（HTTP ${ymlProbe.status}），为防止覆写已有仓库密钥已中止初始化。`,
+            `Failed to probe .cnb.yml in '${fullRepo}' (HTTP ${ymlProbe.status}); aborting init before writing tokens.`,
+          ),
+          { repo: fullRepo, status: ymlProbe.status },
+        );
+      }
+    }
     const secretsRepoRes = await ensureCnbPrivateRepoExists(
       secretsRepo,
       'CloudDive private secrets repository',
@@ -3422,7 +3661,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         branch: 'main',
         allowSlugs: [fullRepo],
         force: Boolean(params.force),
-        ...(protectExistingArchiveKey ? { apiTokenOnly: true } : {}),
+        apiTokenOnly: protectExistingArchiveKey,
+        ...(!protectExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
         ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: true } : {}),
       },
       timeoutMs: 60000,
@@ -3454,11 +3694,23 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     // 4. Persist non-secret profile metadata into /kv with serialized incremental merge (zero secrets stored in /kv)
     const aiOverride = sanitizeProfileAiOverride(params.aiOverride);
     if (isIsolated && aiOverride?.mode === 'isolated-custom' && typeof params.aiOverrideApiKey === 'string' && params.aiOverrideApiKey.trim()) {
-      await cindy.node.request({
+      const setKeyRes = await cindy.node.request({
         method: 'vault/set_chat_api_key',
-        params: { scope: vaultScope, apiKey: params.aiOverrideApiKey.trim(), pluginVersion: PLUGIN_VERSION },
+        params: {
+          scope: vaultScope,
+          apiKey: params.aiOverrideApiKey.trim(),
+          provider: aiOverride.provider || '',
+          baseUrl: aiOverride.baseUrl || '',
+          pluginVersion: PLUGIN_VERSION,
+        },
         timeoutMs: 15000,
       });
+      if (!setKeyRes?.ok) {
+        throw new PluginError(
+          setKeyRes?.errorCode || 'VAULT_WRITE_ERROR',
+          setKeyRes?.message || t(`写入独立 Vault「${vaultScope}」模型 API Key 失败。`, `Failed to save AI API key to isolated Vault '${vaultScope}'.`),
+        );
+      }
     }
     const entry = {
       id: profileId,
@@ -3482,6 +3734,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     };
     let nextDefault = profileId;
     await mutateKvConfig((latestCfg) => {
+      const latestPrev = (Array.isArray(latestCfg.profiles) ? latestCfg.profiles : []).find((p) => p.id === profileId);
+      assertInitProfileRepoNotConflicting(latestPrev);
       if (isIsolated) assertVaultScopeNotInUse(latestCfg, vaultScope, profileId);
       const nextProfiles = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
       const idx = nextProfiles.findIndex((p) => p.id === profileId);
@@ -3600,6 +3854,15 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   } else if (dcCheck.status === 200) {
     const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, { callId, vaultScope: effectiveScope });
     devcontainerWritten = Boolean(upd.updated);
+  } else {
+    throw new PluginError(
+      'REPO_PROBE_FAILED',
+      t(
+        `探测 GitHub 仓库 ${fullRepo} 模板（.devcontainer/devcontainer.json）失败（HTTP ${dcCheck.status}），为防止覆写已有仓库密钥已中止初始化。`,
+        `Failed to probe .devcontainer/devcontainer.json in '${fullRepo}' (HTTP ${dcCheck.status}); aborting init before writing tokens.`,
+      ),
+      { repo: fullRepo, status: dcCheck.status },
+    );
   }
 
   // Sync secrets to GitHub Codespaces Secrets; NEVER overwrite CLOUDDIVE_ARCHIVE_KEY on pre-existing repos unless explicitly authorized!
@@ -3610,7 +3873,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       method: 'github/sync_secrets',
       params: {
         repo: fullRepo,
-        ...(protectGhExistingArchiveKey ? { apiTokenOnly: true } : {}),
+        apiTokenOnly: protectGhExistingArchiveKey,
+        ...(!protectGhExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
         ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: true } : {}),
       },
       timeoutMs: 45000,
@@ -3627,11 +3891,23 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   const mappedMachine = (await resolveGithubMachineForCpus(fullRepo, cpus, { location: params.location || '', callId, vaultScope: effectiveScope })).machine;
   const ghAiOverride = sanitizeProfileAiOverride(params.aiOverride);
   if (isIsolated && ghAiOverride?.mode === 'isolated-custom' && typeof params.aiOverrideApiKey === 'string' && params.aiOverrideApiKey.trim()) {
-    await cindy.node.request({
+    const setKeyRes = await cindy.node.request({
       method: 'vault/set_chat_api_key',
-      params: { scope: vaultScope, apiKey: params.aiOverrideApiKey.trim(), pluginVersion: PLUGIN_VERSION },
+      params: {
+        scope: vaultScope,
+        apiKey: params.aiOverrideApiKey.trim(),
+        provider: ghAiOverride.provider || '',
+        baseUrl: ghAiOverride.baseUrl || '',
+        pluginVersion: PLUGIN_VERSION,
+      },
       timeoutMs: 15000,
     });
+    if (!setKeyRes?.ok) {
+      throw new PluginError(
+        setKeyRes?.errorCode || 'VAULT_WRITE_ERROR',
+        setKeyRes?.message || t(`写入独立 Vault「${vaultScope}」模型 API Key 失败。`, `Failed to save AI API key to isolated Vault '${vaultScope}'.`),
+      );
+    }
   }
   const entry = {
     id: profileId,
@@ -3655,6 +3931,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   };
   let nextDefault = profileId;
   await mutateKvConfig((latestCfg) => {
+    const latestPrev = (Array.isArray(latestCfg.profiles) ? latestCfg.profiles : []).find((p) => p.id === profileId);
+    assertInitProfileRepoNotConflicting(latestPrev);
     if (isIsolated) assertVaultScopeNotInUse(latestCfg, vaultScope, profileId);
     const nextProfiles = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
     const idx = nextProfiles.findIndex((p) => p.id === profileId);
@@ -3868,7 +4146,12 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       : (await resolveGithubMachineForCpus(target.repo, target.cpus, { location: target.location, callId, vaultScope })).machine;
     chosenMachine = desiredMachine;
 
-    const stopped = all.find((c) => c.state === 'Shutdown');
+    const wantBranch = String(target.branch || '').trim();
+    const stopped = all.find((c) => {
+      if (c.state !== 'Shutdown') return false;
+      const ref = String(c.git_status?.ref || '').trim();
+      return !wantBranch || (Boolean(ref) && ref === wantBranch);
+    });
     const stoppedMatchesMachine = Boolean(stopped && (!desiredMachine || !stopped.machine?.name || stopped.machine.name === desiredMachine));
     if (stopped && stopped.name && stoppedMatchesMachine) {
       sn = stopped.name;
@@ -4736,10 +5019,14 @@ async function opSave(target, active, { force = false, restartChrome = true, wil
   return res.data;
 }
 
-async function opDown(target, { noSave = false, force = false, sn = '', all = false, callId } = {}) {
+async function opDown(target, { noSave = false, force = false, sn = '', all = false, allowSkippedSave = false, callId } = {}) {
+  const cleanNoSave = parseStrictBoolean(noSave, 'noSave', false);
+  const cleanForce = parseStrictBoolean(force, 'force', false);
+  const cleanAll = parseStrictBoolean(all, 'all', false);
+  const cleanAllowSkippedSave = parseStrictBoolean(allowSkippedSave, 'allowSkippedSave', false);
   const vaultScope = getIsolatedVaultScope(target);
   const reqSn = String(sn || '').trim();
-  const stopAll = Boolean(all);
+  const stopAll = cleanAll;
   const { running } = await listRunningWorkspaces(target, callId);
   if (running.length === 0) {
     restartRequiredProfiles.delete(target.id);
@@ -4780,7 +5067,7 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
   const deleted = [];
   const deleteErrors = [];
   for (const w of toStop) {
-    if (!noSave) {
+    if (!cleanNoSave) {
       if (!w.baseUrl) {
         throw new PluginError(
           'SAVE_REQUIRED_BEFORE_DOWN',
@@ -4794,7 +5081,7 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       sendProgress(callId, 1, 2, t(`正在为 ${w.sn} 执行加密存档…`, `Encrypt-saving ${w.sn} before teardown…`));
       let saveRes;
       try {
-        saveRes = await opSave(target, w, { force, restartChrome: false, willShutdown: true, reason: 'down', callId });
+        saveRes = await opSave(target, w, { force: cleanForce, restartChrome: false, willShutdown: true, reason: 'down', callId });
       } catch (err) {
         throw new PluginError(
           'SAVE_REQUIRED_BEFORE_DOWN',
@@ -4810,6 +5097,16 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
           'SAVE_REQUIRED_BEFORE_DOWN',
           t(`安全拦截：实例 ${w.sn} 加密存档未返回明确 ok: true 回执，已中止销毁。`, `SAFETY REFUSAL: Encrypted save for ${w.sn} did not confirm ok: true; aborting destroy.`),
           { sn: w.sn, saveRes },
+        );
+      }
+      if (saveRes.skipped === true && !cleanAllowSkippedSave) {
+        throw new PluginError(
+          'SAVE_SKIPPED_BEFORE_DOWN',
+          t(
+            `安全拦截：实例 ${w.sn} 关机前加密存档被跳过（reason=${saveRes.reason || 'skipped'}），尚未落盘，已中止销毁以防数据丢失。如需强制继续请显式传 allowSkippedSave: true 或 noSave: true。`,
+            `SAFETY REFUSAL: Encrypted save for ${w.sn} was skipped (reason=${saveRes.reason || 'skipped'}) before teardown; aborting destroy. Pass allowSkippedSave: true or noSave: true explicitly to override.`,
+          ),
+          { sn: w.sn, reason: saveRes.reason || 'skipped', saveRes },
         );
       }
     }
@@ -4877,8 +5174,23 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
 
 async function opRestartWithSpec(cfg, args = {}, ctx = {}) {
   const target = resolveTargetProfile(cfg, args, ctx.sessionCtx);
-  await opDown(target, { noSave: false, force: false, sn: args.sn || '', all: Boolean(args.all), callId: ctx.callId });
-  return opUp(cfg, { ...args, profile: target.id }, ctx);
+  const downRes = await opDown(target, {
+    noSave: parseStrictBoolean(args.noSave, 'noSave', false),
+    force: parseStrictBoolean(args.force, 'force', false),
+    allowSkippedSave: parseStrictBoolean(args.allowSkippedSave, 'allowSkippedSave', false),
+    sn: typeof args.sn === 'string' ? args.sn : '',
+    all: parseStrictBoolean(args.all, 'all', false),
+    callId: ctx.callId,
+  });
+  if (!downRes || downRes.ok !== true) {
+    throw new PluginError(
+      'DOWN_FAILED',
+      downRes?.error || t('旧实例停止/销毁阶段未完全成功，已中止重新拉起以免残留孤儿实例。', 'Teardown failed during restart; aborting new launch.'),
+      { downRes },
+    );
+  }
+  const hasNamedProfile = (Array.isArray(cfg.profiles) ? cfg.profiles : []).some((p) => p.id === target.id);
+  return opUp(cfg, hasNamedProfile ? { ...args, profile: target.id } : { ...args, repo: target.repo, backend: target.backend }, ctx);
 }
 
 async function opArchives(target, { callId } = {}) {
@@ -5060,17 +5372,18 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   if (op === 'archives') return opArchives(target, { callId });
   if (op === 'down') {
     return opDown(target, {
-      noSave: Boolean(args.noSave),
-      force: Boolean(args.force),
+      noSave: parseStrictBoolean(args.noSave, 'noSave', false),
+      force: parseStrictBoolean(args.force, 'force', false),
+      allowSkippedSave: parseStrictBoolean(args.allowSkippedSave, 'allowSkippedSave', false),
       sn: typeof args.sn === 'string' ? args.sn : '',
-      all: Boolean(args.all),
+      all: parseStrictBoolean(args.all, 'all', false),
       callId,
     });
   }
 
   const active = await resolveActiveWorkspace(target, callId);
   if (op === 'save') {
-    return opSave(target, active, { force: Boolean(args.force), restartChrome: true, willShutdown: false, reason: 'manual', callId });
+    return opSave(target, active, { force: parseStrictBoolean(args.force, 'force', false), restartChrome: true, willShutdown: false, reason: 'manual', callId });
   }
   if (op === 'set_resolution') {
     const cleanSpec = normalizeResolution(args.resolution);
@@ -5244,8 +5557,16 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
     };
   }
 
-  const safeUiProfile = args.profile && (cfg.profiles || []).some((p) => p.id === args.profile) ? args.profile : '';
-  const target = resolveTargetProfile(cfg, { profile: safeUiProfile }, effectiveCtx);
+  // NEVER silently discard a stale/non-existent explicit profileId; resolveTargetProfile throws PROFILE_NOT_FOUND!
+  const target = resolveTargetProfile(
+    cfg,
+    {
+      ...(args.profile !== undefined ? { profile: args.profile } : {}),
+      ...(args.repo !== undefined ? { repo: args.repo } : {}),
+      ...(args.backend !== undefined ? { backend: args.backend } : {}),
+    },
+    effectiveCtx,
+  );
   const vaultScope = getIsolatedVaultScope(target);
   let ws = null;
   let health = null;
@@ -5306,25 +5627,55 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx } = {}
   const ctx = { callId, sessionId: effSessionId, sessionCtx };
 
   if (act === 'browse') {
-    return opBrowseUrl(cfg, { profile: args.profile, backend: args.backend, url: args.url }, ctx);
+    return opBrowseUrl(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, url: args.url }, ctx);
   }
   if (act === 'up') {
-    return opUp(cfg, { profile: args.profile, backend: args.backend, openViewer: true }, ctx);
+    return opUp(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openViewer: true }, ctx);
   }
   if (act === 'open_viewer') {
-    return opOpenViewer(cfg, { profile: args.profile, backend: args.backend, openInSidebar: true }, ctx);
+    return opOpenViewer(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openInSidebar: true }, ctx);
   }
   if (act === 'set_resolution') {
-    return opManage(cfg, { operation: 'set_resolution', profile: args.profile, backend: args.backend, resolution: args.resolution }, ctx);
+    return opManage(cfg, { operation: 'set_resolution', profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, resolution: args.resolution }, ctx);
   }
   if (act === 'save') {
-    return opManage(cfg, { operation: 'save', profile: args.profile, backend: args.backend }, ctx);
+    return opManage(cfg, { operation: 'save', profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, force: args.force }, ctx);
   }
   if (act === 'down') {
-    return opManage(cfg, { operation: 'down', profile: args.profile, backend: args.backend, sn: args.sn }, ctx);
+    return opManage(
+      cfg,
+      {
+        operation: 'down',
+        profile: args.profile,
+        repo: args.repo,
+        backend: args.backend,
+        branch: args.branch,
+        sn: args.sn,
+        all: args.all,
+        noSave: args.noSave,
+        force: args.force,
+        allowSkippedSave: args.allowSkippedSave,
+      },
+      ctx,
+    );
   }
   if (act === 'restart_with_spec') {
-    return opRestartWithSpec(cfg, { profile: args.profile, backend: args.backend, sn: args.sn, openViewer: true }, ctx);
+    return opRestartWithSpec(
+      cfg,
+      {
+        profile: args.profile,
+        repo: args.repo,
+        backend: args.backend,
+        branch: args.branch,
+        sn: args.sn,
+        all: args.all,
+        noSave: args.noSave,
+        force: args.force,
+        allowSkippedSave: args.allowSkippedSave,
+        openViewer: true,
+      },
+      ctx,
+    );
   }
   if (act === 'set_default') {
     const pid = String(args.profile || '').trim();
@@ -5449,7 +5800,11 @@ async function handleCardAction(msg) {
     }
 
     if (action === 'down') {
-      await opDown(target, { noSave: false, force: false, sn: cardCtx.sn || '' });
+      const downRes = await opDown(target, { noSave: false, force: false, sn: cardCtx.sn || '' });
+      if (!downRes || downRes.ok !== true) {
+        ack('rejected', (downRes?.error || t('实例已停止但销毁失败，请稍后重试。', 'Workspace stopped but destroy failed.')).slice(0, 180));
+        return;
+      }
       updateCard(
         msg.callId,
         renderDesktopCard({
@@ -5546,14 +5901,151 @@ async function handleUiRpc(msg) {
     }
 
     if (method === 'ui/restart_with_spec') {
-      const result = await opRestartWithSpec(cfg, { profile: params?.profile, openViewer: params?.openViewer !== false }, {});
+      const result = await opRestartWithSpec(
+        cfg,
+        {
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+          sn: params?.sn,
+          all: params?.all,
+          noSave: params?.noSave,
+          force: params?.force,
+          allowSkippedSave: params?.allowSkippedSave,
+          openViewer: params?.openViewer !== false,
+        },
+        {},
+      );
       reply(true, result);
       return;
     }
 
     if (method === 'ui/browse') {
-      const result = await opBrowseUrl(cfg, { profile: params?.profile, backend: params?.backend, url: params?.url }, {});
+      const result = await opBrowseUrl(
+        cfg,
+        {
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+          url: params?.url,
+        },
+        {},
+      );
       reply(true, result);
+      return;
+    }
+
+    if (method === 'ui/mutate_profiles') {
+      const input = params && typeof params === 'object' ? params : {};
+      const action = String(input.action || '').trim();
+      const allowedActions = new Set(['set_default', 'delete', 'switch_default_backend', 'upsert_profile']);
+      if (!allowedActions.has(action)) {
+        throw new PluginError('INVALID_ARGUMENT', t(`不支持的档案变更操作：${action}`, `Unsupported profile mutation action: ${action}`));
+      }
+
+      const nextCfg = await mutateKvConfig((latestCfg) => {
+        const list = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
+        if (action === 'set_default') {
+          const pid = String(input.profileId || input.profile || '').trim();
+          const found = list.find((p) => p.id === pid);
+          if (!found) {
+            throw new PluginError('PROFILE_NOT_FOUND', t(`未找到档案「${pid}」。`, `Profile '${pid}' not found.`), { profile: pid });
+          }
+          return {
+            ...latestCfg,
+            defaultProfileId: found.id,
+            default_backend: found.backend === 'github' ? 'github' : 'cnb',
+          };
+        }
+        if (action === 'delete') {
+          const pid = String(input.profileId || input.profile || '').trim();
+          const nextProfiles = list.filter((p) => p.id !== pid);
+          const nextDefault = latestCfg.defaultProfileId === pid ? (nextProfiles[0]?.id || '') : latestCfg.defaultProfileId;
+          return {
+            ...latestCfg,
+            profiles: nextProfiles,
+            defaultProfileId: nextDefault,
+          };
+        }
+        if (action === 'switch_default_backend') {
+          const nextBackend = input.backend === 'github' ? 'github' : 'cnb';
+          const curDef = list.find((p) => p.id === latestCfg.defaultProfileId);
+          const match = curDef && (curDef.backend || 'cnb') === nextBackend
+            ? curDef
+            : list.find((p) => (p.backend || 'cnb') === nextBackend);
+          return {
+            ...latestCfg,
+            default_backend: nextBackend,
+            ...(match ? { defaultProfileId: match.id } : {}),
+          };
+        }
+        // upsert_profile
+        const rawProf = input.profile && typeof input.profile === 'object' ? input.profile : {};
+        const pid = String(rawProf.id || '').trim().slice(0, 64);
+        const fullRepo = normalizeRepoSlug(rawProf.repo);
+        const backend = rawProf.backend === 'github' ? 'github' : 'cnb';
+        if (!pid) {
+          throw new PluginError('INVALID_ARGUMENT', t('档案 ID 不能为空。', 'Profile ID is required.'));
+        }
+        const branch = String(rawProf.branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+        const cpus = rawProf.cpus !== undefined && rawProf.cpus !== null && String(rawProf.cpus).trim() !== ''
+          ? normalizeCpus(rawProf.cpus, latestCfg.default_cpus || 4)
+          : null;
+        const resolution = rawProf.resolution ? (normalizeResolution(rawProf.resolution) || '') : '';
+        const idx = list.findIndex((p) => p.id === pid);
+        const prev = idx >= 0 ? list[idx] : null;
+        if (prev) {
+          const prevRepoNorm = prev.repo ? normalizeRepoSlug(prev.repo).toLowerCase() : '';
+          const prevBackend = prev.backend || 'cnb';
+          if ((prevRepoNorm && prevRepoNorm !== fullRepo.toLowerCase()) || prevBackend !== backend) {
+            throw new PluginError(
+              'PROFILE_REPO_CONFLICT',
+              t(
+                `档案标识「${pid}」已绑定 ${prevBackend.toUpperCase()} 仓库 ${prev.repo}，禁止同 ID 换绑到 ${backend.toUpperCase()} 仓库 ${fullRepo}；请改用新档案 ID。`,
+                `Profile ID '${pid}' is already bound to ${prevBackend} repo '${prev.repo}'; refusing to rebind to ${backend} repo '${fullRepo}'.`,
+              ),
+              { profileId: pid, existingRepo: prev.repo, existingBackend: prevBackend, repo: fullRepo, backend },
+            );
+          }
+        }
+        const cleanEntry = sanitizeProfileForKv({
+          ...(prev || {}),
+          id: pid,
+          label: String(rawProf.label || prev?.label || pid).trim() || pid,
+          backend,
+          repo: fullRepo,
+          branch,
+          port: String(rawProf.port || prev?.port || DEFAULT_PORT).trim() || DEFAULT_PORT,
+          stateTag: String(rawProf.stateTag || prev?.stateTag || DEFAULT_STATE_TAG).trim() || DEFAULT_STATE_TAG,
+          cpus,
+          resolution,
+          machine: String(rawProf.machine ?? prev?.machine ?? '').trim(),
+          location: String(rawProf.location ?? prev?.location ?? '').trim(),
+          taskKindBinding: String(rawProf.taskKindBinding ?? prev?.taskKindBinding ?? '').trim(),
+          workdirBinding: String(rawProf.workdirBinding ?? prev?.workdirBinding ?? '').trim(),
+          vaultMode: prev ? (prev.vaultMode === 'isolated' ? 'isolated' : 'inherit') : 'inherit',
+          vaultScope: prev ? (prev.vaultMode === 'isolated' ? prev.vaultScope : DEFAULT_VAULT_SCOPE) : DEFAULT_VAULT_SCOPE,
+        });
+        if (idx >= 0) list[idx] = cleanEntry;
+        else list.push(cleanEntry);
+        const nextDefault = latestCfg.defaultProfileId || pid;
+        return {
+          ...latestCfg,
+          profiles: list,
+          defaultProfileId: nextDefault,
+        };
+      });
+
+      bc?.postMessage({ type: 'settings-changed' });
+      reply(true, {
+        ok: true,
+        action,
+        defaultProfileId: nextCfg.defaultProfileId || '',
+        default_backend: nextCfg.default_backend || 'cnb',
+        profiles: nextCfg.profiles || [],
+      });
       return;
     }
 
@@ -5580,9 +6072,11 @@ async function handleUiRpc(msg) {
       const input = params && typeof params === 'object' ? params : {};
       const changedKeys = [];
       let prevHybridEnabled = cfg.hybrid_mode_enabled !== false;
+      let prevGlobalAiEnabled = Boolean(cfg.global_ai?.enabled);
 
       const nextCfg = await mutateKvConfig((latestCfg) => {
         prevHybridEnabled = latestCfg.hybrid_mode_enabled !== false;
+        prevGlobalAiEnabled = Boolean(latestCfg.global_ai?.enabled);
         const draft = { ...latestCfg };
 
         if (input.default_backend === 'cnb' || input.default_backend === 'github') {
@@ -5637,10 +6131,11 @@ async function handleUiRpc(msg) {
         if (typeof input.defaultProfileId === 'string' && input.defaultProfileId.trim()) {
           const reqPid = input.defaultProfileId.trim();
           const found = (Array.isArray(draft.profiles) ? draft.profiles : []).find((p) => p.id === reqPid);
-          if (found) {
-            if (draft.defaultProfileId !== found.id) changedKeys.push('defaultProfileId');
-            draft.defaultProfileId = found.id;
+          if (!found) {
+            throw new PluginError('PROFILE_NOT_FOUND', t(`未找到档案「${reqPid}」。`, `Profile '${reqPid}' not found.`), { profile: reqPid });
           }
+          if (draft.defaultProfileId !== found.id) changedKeys.push('defaultProfileId');
+          draft.defaultProfileId = found.id;
         }
         return draft;
       });
@@ -5661,11 +6156,34 @@ async function handleUiRpc(msg) {
         changedKeys.includes('hybrid_embedded_chat') ||
         changedKeys.includes('hybrid_compact_bar');
       const turningHybridOff = prevHybridEnabled && nextCfg.hybrid_mode_enabled === false;
+      const turningGlobalAiOff = prevGlobalAiEnabled && !nextCfg.global_ai?.enabled;
       let revocation = null;
+      const failedRevokeKeys = new Set();
 
-      // When disabling hybrid mode (switching back to pure cloud), revoke host-managed memory keys FIRST before lifting memory-only lock!
+      // When disabling hybrid mode (switching back to pure cloud), revoke host-managed memory keys FIRST.
+      // Any running instance where revocation FAILS MUST stay locked in memory-only (NEVER call /runtime/mode -> cloud)!
       if (turningHybridOff) {
         revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {});
+        for (const f of revocation.failedRevocations || []) {
+          failedRevokeKeys.add(`${f.profile || ''}::${f.sn || ''}`);
+          failedInstances.push({
+            profile: f.profile,
+            ...(f.sn ? { sn: f.sn } : {}),
+            kind: 'revoke',
+            error: f.error || 'Revocation failed (kept memory-only locked)',
+          });
+        }
+      } else if (turningGlobalAiOff) {
+        // Disabling global_ai through ui/update_preferences must also run full global-scope revocation!
+        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, { onlyScope: DEFAULT_VAULT_SCOPE });
+        for (const f of revocation.failedRevocations || []) {
+          failedInstances.push({
+            profile: f.profile,
+            ...(f.sn ? { sn: f.sn } : {}),
+            kind: 'revoke',
+            error: f.error || 'Revocation failed',
+          });
+        }
       }
 
       if (overlayTouched || hybridTouched) {
@@ -5695,6 +6213,13 @@ async function handleUiRpc(msg) {
                 }
               }
               if (hybridTouched) {
+                // Hard gate: if turningHybridOff and revocation failed for this instance (or profile), DO NOT lift memory-only lock!
+                if (
+                  turningHybridOff &&
+                  (failedRevokeKeys.has(`${p.id}::${w.sn}`) || failedRevokeKeys.has(`${p.id}::`))
+                ) {
+                  continue;
+                }
                 const mRes = await syncRuntimeModeToGateway(w.baseUrl, nextCfg, { vaultScope });
                 if (mRes.synced) {
                   if (!syncedModeProfiles.includes(p.id)) syncedModeProfiles.push(p.id);
@@ -5713,8 +6238,10 @@ async function handleUiRpc(msg) {
       let specSync = null;
       if (input.syncSpec !== false && (changedKeys.includes('default_cpus') || changedKeys.includes('default_resolution'))) {
         const list = Array.isArray(nextCfg.profiles) ? nextCfg.profiles : [];
-        const targetId = typeof input.profile === 'string' && input.profile.trim() ? input.profile.trim() : nextCfg.defaultProfileId;
-        const targetProf = list.find((p) => p.id === targetId) || list[0];
+        const reqTargetId = typeof input.profile === 'string' ? input.profile.trim() : '';
+        const targetProf = reqTargetId
+          ? list.find((p) => p.id === reqTargetId)
+          : (list.find((p) => p.id === nextCfg.defaultProfileId) || list[0]);
         if (targetProf) {
           const specArgs = { profile: targetProf.id };
           if (changedKeys.includes('default_cpus') && !targetProf.cpus) specArgs.cpus = nextCfg.default_cpus;
@@ -5724,6 +6251,7 @@ async function handleUiRpc(msg) {
               const sp = await opUpdateSpec(nextCfg, specArgs, {});
               specSync = {
                 profile: targetProf.id,
+                profileId: targetProf.id,
                 ok: true,
                 restartRequired: Boolean(sp?.restartRequired),
                 liveResized: Boolean(sp?.liveResized),
@@ -5733,6 +6261,7 @@ async function handleUiRpc(msg) {
             } catch (err) {
               specSync = {
                 profile: targetProf.id,
+                profileId: targetProf.id,
                 ok: false,
                 error: err instanceof Error ? err.message : String(err),
               };
@@ -5821,7 +6350,13 @@ async function handleUiRpc(msg) {
       } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
         const setRes = await cindy.node.request({
           method: 'vault/set_chat_api_key',
-          params: { scope: DEFAULT_VAULT_SCOPE, apiKey: input.apiKey.trim(), pluginVersion: PLUGIN_VERSION },
+          params: {
+            scope: DEFAULT_VAULT_SCOPE,
+            apiKey: input.apiKey.trim(),
+            provider: nextGlobalAi.provider || '',
+            baseUrl: nextGlobalAi.baseUrl || '',
+            pluginVersion: PLUGIN_VERSION,
+          },
           timeoutMs: 15000,
         });
         if (!setRes?.ok) throw new PluginError('VAULT_WRITE_ERROR', setRes?.message || t('保存 AI 模型密钥失败。', 'Failed to save AI API key.'));
@@ -5883,7 +6418,13 @@ async function handleUiRpc(msg) {
       if (!apiKey) throw new PluginError('VAULT_INVALID_VALUE', t('请输入非空模型 API Key。', 'AI API key must be non-empty.'));
       const res = await cindy.node.request({
         method: 'vault/set_chat_api_key',
-        params: { scope, apiKey, pluginVersion: PLUGIN_VERSION },
+        params: {
+          scope,
+          apiKey,
+          ...(params?.provider ? { provider: String(params.provider).trim() } : {}),
+          ...(params?.baseUrl ? { baseUrl: String(params.baseUrl).trim() } : {}),
+          pluginVersion: PLUGIN_VERSION,
+        },
         timeoutMs: 15000,
       });
       if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t('写入独立域模型密钥失败。', 'Failed to save isolated AI API key.'));
@@ -5933,14 +6474,16 @@ async function handleUiRpc(msg) {
         updated = 0;
         for (const p of found) {
           const prev = byId.get(p.id);
+          // Strictly preserve existing profile's Vault ownership, AI override, disabled-AI flags, and secrets metadata!
           const merged = {
+            ...(prev || {}),
             id: p.id,
-            label: p.label || p.id,
+            label: prev?.label || p.label || p.id,
             backend: p.backend,
             repo: p.repo,
-            branch: p.branch || DEFAULT_BRANCH,
-            port: p.port || DEFAULT_PORT,
-            stateTag: p.stateTag || DEFAULT_STATE_TAG,
+            branch: p.branch || prev?.branch || DEFAULT_BRANCH,
+            port: p.port || prev?.port || DEFAULT_PORT,
+            stateTag: p.stateTag || prev?.stateTag || DEFAULT_STATE_TAG,
             resolution: p.resolution || prev?.resolution || '',
             cpus: p.cpus || prev?.cpus || null,
             machine: p.machine || prev?.machine || '',
@@ -5948,6 +6491,13 @@ async function handleUiRpc(msg) {
             workdirBinding: prev?.workdirBinding || '',
             sessionBinding: prev?.sessionBinding || '',
             taskKindBinding: prev?.taskKindBinding || '',
+            ...(prev?.vaultMode ? { vaultMode: prev.vaultMode } : {}),
+            ...(prev?.vaultScope ? { vaultScope: prev.vaultScope } : {}),
+            ...(prev?.vaultProviderMode ? { vaultProviderMode: prev.vaultProviderMode } : {}),
+            ...(prev?.aiOverride ? { aiOverride: sanitizeProfileAiOverride(prev.aiOverride) } : {}),
+            ...(prev?.aiDisabled !== undefined ? { aiDisabled: Boolean(prev.aiDisabled) } : {}),
+            ...(prev?.secretsRepo ? { secretsRepo: prev.secretsRepo } : {}),
+            ...(prev?.secretsFile ? { secretsFile: prev.secretsFile } : {}),
           };
           if (prev) updated += 1;
           else added += 1;
@@ -6074,7 +6624,7 @@ async function handleUiRpc(msg) {
     }
 
     if (method === 'ui/doctor') {
-      const result = await opDoctor(cfg, { profile: params?.profile, repo: params?.repo, backend: params?.backend }, {});
+      const result = await opDoctor(cfg, { profile: params?.profile, repo: params?.repo, backend: params?.backend, branch: params?.branch }, {});
       reply(true, result);
       return;
     }
@@ -6137,25 +6687,72 @@ async function handleUiRpc(msg) {
     }
 
     if (method === 'ui/up') {
-      const result = await opUp(cfg, { profile: params?.profile, resolution: params?.resolution, cpus: params?.cpus, openViewer: params?.openViewer !== false }, {});
+      const result = await opUp(
+        cfg,
+        {
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+          resolution: params?.resolution,
+          cpus: params?.cpus,
+          machine: params?.machine,
+          location: params?.location,
+          waitSeconds: params?.waitSeconds,
+          openViewer: params?.openViewer !== false,
+        },
+        {},
+      );
       reply(true, result);
       return;
     }
 
     if (method === 'ui/open_viewer') {
-      const result = await opOpenViewer(cfg, { profile: params?.profile, openInSidebar: true }, {});
+      const result = await opOpenViewer(
+        cfg,
+        {
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+          openInSidebar: true,
+        },
+        {},
+      );
       reply(true, result);
       return;
     }
 
     if (method === 'ui/set_resolution') {
-      const result = await opManage(cfg, { operation: 'set_resolution', profile: params?.profile, resolution: params?.resolution }, {});
+      const result = await opManage(
+        cfg,
+        {
+          operation: 'set_resolution',
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+          resolution: params?.resolution,
+        },
+        {},
+      );
       reply(true, result);
       return;
     }
 
     if (method === 'ui/save') {
-      const result = await opManage(cfg, { operation: 'save', profile: params?.profile }, {});
+      const result = await opManage(
+        cfg,
+        {
+          operation: 'save',
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+          force: params?.force,
+        },
+        {},
+      );
       reply(true, result);
       return;
     }
@@ -6166,10 +6763,14 @@ async function handleUiRpc(msg) {
         {
           operation: 'down',
           profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
           sn: typeof params?.sn === 'string' ? params.sn : '',
-          all: Boolean(params?.all),
-          noSave: Boolean(params?.noSave),
-          force: Boolean(params?.force),
+          all: params?.all,
+          noSave: params?.noSave,
+          force: params?.force,
+          allowSkippedSave: params?.allowSkippedSave,
         },
         {},
       );
@@ -6178,7 +6779,17 @@ async function handleUiRpc(msg) {
     }
 
     if (method === 'ui/archives') {
-      const result = await opManage(cfg, { operation: 'archives', profile: params?.profile }, {});
+      const result = await opManage(
+        cfg,
+        {
+          operation: 'archives',
+          profile: params?.profile,
+          repo: params?.repo,
+          backend: params?.backend,
+          branch: params?.branch,
+        },
+        {},
+      );
       reply(true, result);
       return;
     }
