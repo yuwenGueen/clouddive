@@ -1,45 +1,51 @@
-# CloudDive Cindy Plugin — Local Directory & VaultProvider Contract (v1.2.0)
+# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v1.4.0)
 
-# CloudDive 插件独立本机目录与本地 Vault 接入契约
+# CloudDive 插件独立本机目录与多隔离 Vault 域接入契约
 
-This document specifies the standalone local filesystem layout of the **CloudDive Cindy Plugin (`id: "clouddive"`)** and the pluggable **`VaultProvider`** contract for integrating external or local Vault systems without any dependency on `clouddive` CLI (`~/.config/clouddive`).
+This document specifies the standalone local filesystem layout of the **CloudDive Cindy Plugin (`id: "clouddive"`)**, the **multi-scope isolated Vault architecture (`vaults/<scope>/`)**, the pluggable **`VaultProvider`** contract, and the **Fail-Closed isolated proxy channel** without any dependency on `clouddive` CLI (`~/.config/clouddive`).
 
-本文档定义 CloudDive Cindy 插件的**独立本机目录规范**与**可插拔本地 Vault 接入契约**。该目录完全独立于 CloudDive CLI（`~/.config/clouddive`），面向从未安装过 CLI 的纯新用户与企业/本地密钥管理生态。
+本文档定义 CloudDive Cindy 插件的**独立本机目录规范（v2）**、**多隔离 Vault 域（`vaults/<scope>/`）**、**可插拔本地 `VaultProvider` 契约**及**隔离域受限代发通道**。该目录完全独立于 CloudDive CLI（`~/.config/clouddive`），面向纯新用户与多账号/多项目严格隔离场景。
 
 ---
 
-## 1. Independent Plugin Directory Layout / 独立插件目录规范
+## 1. Independent Plugin Directory Layout (Schema v2) / 独立插件目录规范
 
 - **Default path / 默认路径**：`~/.clouddive-plugin`
 - **Environment override / 环境变量覆盖**：`CLOUDDIVE_PLUGIN_HOME=/abs/path/to/plugin-home`
 - **Decoupling / 完全解耦**：NEVER reads or writes `~/.config/clouddive` during normal operation.
 - **Strict Unix permissions / 严格权限**：
-  - Directories (`<pluginHome>`, `profiles/`, `vault/`, `state/`): **`0700`**
-  - Sensitive metadata & encrypted files (`manifest.json`, `profiles/index.json`, `vault/provider.json`, `vault/secrets.enc`): **`0600`**
-- **Confinement / 路径防逃逸**：Every path resolved by `node/vault-provider.cjs` is checked via `fs.realpathSync` + per-segment symlink verification. Path traversal (`..`) and symlinks escaping `<pluginHome>` (or `<pluginHome>/vault/`) are unconditionally rejected.
+  - Directories (`<pluginHome>`, `profiles/`, `vaults/`, `vaults/<scope>/`, `state/`): **`0700`**
+  - Sensitive metadata, keyfiles & encrypted files (`manifest.json`, `profiles/index.json`, `vaults/<scope>/provider.json`, `vaults/<scope>/.master.key`, `vaults/<scope>/secrets.enc`): **`0600`**
+- **Confinement / 路径防逃逸**：Every path resolved by `node/vault-provider.cjs` is checked via `fs.realpathSync` + per-segment symlink verification. Path traversal (`..`) and symlinks escaping `<pluginHome>` or a scope's own `vaults/<scope>/` directory are unconditionally rejected.
+- **v1 Backward Compatibility / v1 平滑兼容**：If a v1.2/v1.3 home contains `vault/provider.json` without `vaults/default/provider.json`, it is automatically read as the `default` scope (and preserved when upgrading to schema v2 via `plugin/init_home`).
 
 ```text
 ~/.clouddive-plugin/                # 0700 (or $CLOUDDIVE_PLUGIN_HOME)
-├── manifest.json                   # 0600 — schemaVersion, pluginId, activeVaultProvider
+├── manifest.json                   # 0600 — schemaVersion: 2, defaultVaultScope: "default"
 ├── profiles/                       # 0700 — non-secret profile metadata registry (synced from /kv)
-│   └── index.json                  # 0600 — zero secrets; safe for external tooling discovery
-├── vault/                          # 0700 — local Vault integration root
-│   ├── provider.json               # 0600 — active VaultProvider descriptor (default: cindy-vault)
-│   └── secrets.enc                 # 0600 — optional AES-256-GCM store (only when file-encrypted enabled)
+│   └── index.json                  # 0600 — zero secrets (includes vaultMode, vaultScope, secretsRepo, secretsFile)
+├── vaults/                         # 0700 — multi-scope Vault root
+│   ├── default/                    # 0700 — global default scope (default: cindy-vault)
+│   │   └── provider.json           # 0600
+│   └── <isolated-scope>/           # 0700 — isolated local Vault scope (slug: ^[a-z0-9][a-z0-9_-]{0,47}$)
+│       ├── provider.json           # 0600 — mode: file-encrypted | local-http | exec-bridge
+│       ├── .master.key             # 0600 — optional per-scope 32-byte random master key (when passphraseEnv unset)
+│       └── secrets.enc             # 0600 — AES-256-GCM + scrypt + scope-bound AAD
 └── state/                          # 0700 — lightweight local cache & runtime metadata
 ```
 
-### `manifest.json` Schema
+### `manifest.json` Schema (v2)
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "pluginId": "clouddive",
-  "pluginVersion": "1.2.0",
+  "pluginVersion": "1.4.0",
+  "defaultVaultScope": "default",
   "activeVaultProvider": "cindy-vault",
   "layout": {
     "profiles": "profiles",
-    "vault": "vault",
+    "vaults": "vaults",
     "state": "state"
   },
   "createdAt": "2026-12-24T00:00:00.000Z",
@@ -49,35 +55,60 @@ This document specifies the standalone local filesystem layout of the **CloudDiv
 
 ### `profiles/index.json` Schema (Non-Secret Only)
 
-Synced automatically from Cindy `/kv` whenever profiles are created or updated. Strictly whitelists non-secret fields (`id`, `label`, `backend`, `repo`, `branch`, `port`, `stateTag`, `cpus`, `resolution`, `machine`, `location`, `secretsRepo`, `secretsFile`, `workdirBinding`, `sessionBinding`, `taskKindBinding`). **Tokens and keys are never written here.**
+Synced automatically from Cindy `/kv` whenever profiles are created or updated. Strictly whitelists non-secret fields (`id`, `label`, `backend`, `repo`, `branch`, `port`, `stateTag`, `cpus`, `resolution`, `machine`, `location`, `secretsRepo`, `secretsFile`, `vaultMode`, `vaultScope`, `vaultProviderMode`, `workdirBinding`, `sessionBinding`, `taskKindBinding`). **Tokens and keys are never written here.**
 
 ---
 
-## 2. Standard Secret Key Catalog / 标准凭证键清单
+## 2. Game-Save Vault Isolation Model & Three-Layer Fail-Closed Rules / 游戏建档式隔离与三层铁律
+
+A profile's Vault ownership (`vaultMode: "inherit"` vs `vaultMode: "isolated"`) is chosen **only when creating a new profile** and becomes **read-only** afterward (preventing archive key mismatch or cross-account leakage).
+
+1. **Physical & Cryptographic Isolation / 物理与密码学隔离**：
+   - Scope names MUST match `^[a-z0-9][a-z0-9_-]{0,47}$` and are forbidden from being `default`, `..`, `/`, or `\`.
+   - Every isolated scope `<scope>` is strictly confined to `vaults/<scope>/` (`file` and `keyFile` outside `vaults/<scope>/` are refused with `VAULT_PATH_ESCAPE`).
+   - `file-encrypted` uses AES-256-GCM + `scrypt` (`N=16384, r=8, p=1`), per-write random 16-byte salt & 12-byte IV, a unique per-scope master key, and **scope-bound AAD** (`"clouddive-plugin-vault-v2:scope:<scope>"`) plus `envelope.scope === scope` validation. Ciphertext copied from scope A to scope B cannot be decrypted even if both used the same passphrase.
+   - Deleting or updating scope A has zero effect on `default` or scope B.
+2. **Strict No-Fallback (Fail-Closed) / 严格不串读**：
+   - When a profile has `vaultMode: "isolated"`, all status checks, repo creation, secret syncs, workspace boots, and gateway calls read **exclusively** from `vaults/<scope>/`.
+   - If the scope or a required key (`cnb_token`, `github_token`, `clouddive_api_token`, `archive_key`) is missing, the plugin fails closed with `VAULT_SCOPE_NOT_FOUND` or `VAULT_SECRET_MISSING` naming `<scope>` and **never falls back** to the global `default` Cindy Vault or host `gh` CLI login.
+   - Isolated profiles route CNB / GitHub / Gateway HTTPS requests through the Node Worker's restricted `vault/proxy_fetch` method instead of `cindy.fetch`.
+3. **Independent Remote Secret Mapping / 独立远端密钥映射**：
+   - Newly created CNB profiles automatically derive a per-profile secrets filename (`clouddive-<safe-profile-id>.yml`) inside `<owner>/secrets` (customizable in the optional collapsed form section) so multiple profiles do not collide on `clouddive.yml`.
+   - Legacy profiles retain their existing `secretsRepo` / `secretsFile` (defaulting to `clouddive.yml`) for full backward compatibility.
+
+### Local Master Key Security Boundary / 本地主密钥保护边界
+
+When creating an isolated `file-encrypted` scope without setting `passphraseEnv`, the plugin auto-generates a unique 32-byte CSPRNG `.master.key` (`0600`) inside `vaults/<scope>/.master.key`:
+
+- **What it guarantees**: Zero-friction UX inside Cindy without repeated password prompts, full cross-scope cryptographic & physical separation, strict POSIX `0700`/`0600` isolation against other OS accounts, and zero exposure to `/kv`, browser sandbox (`main.js`/UI), AI tools, or logs.
+- **Threat-model boundary**: Because `.master.key` resides on disk alongside `secrets.enc` under the same OS user (`0600`), another process running as the **same OS user** with filesystem read access could read both files. Users requiring off-disk master key protection or enterprise KMS/HSM custody should configure either `passphraseEnv` (passphrase held outside disk) or `local-http` (external loopback Vault daemon such as HashiCorp Vault Agent).
+
+---
+
+## 3. Standard Secret Key Catalog / 标准凭证键清单
 
 | Key | Purpose |
 | --- | --- |
-| `cnb_token` | CNB API access token (`api.cnb.cool`) |
-| `github_token` | GitHub fallback PAT (`api.github.com`, when local `gh` CLI is unavailable) |
+| `cnb_token` | CNB API & Git access token (`api.cnb.cool` / `cnb.cool`) |
+| `github_token` | GitHub PAT (`api.github.com` / Codespaces secrets) |
 | `clouddive_api_token` | CloudDive gateway bearer token (`CLOUDDIVE_API_TOKEN`) |
 | `archive_key` | Encrypted desktop snapshot key (`CLOUDDIVE_ARCHIVE_KEY`) |
-| `cnb_git_token` | Method-scoped CNB Git sync token (private repo bootstrap & `.cnb.yml` patching) |
-| `gateway_sync_token` | Method-scoped copy of `CLOUDDIVE_API_TOKEN` for remote secret sync |
-| `github_sync_pat` | Method-scoped GitHub PAT copy for Codespaces secret sync |
+| `cnb_git_token` | Method-scoped CNB Git sync token (global `cindy-vault` only) |
+| `gateway_sync_token` | Method-scoped copy of `CLOUDDIVE_API_TOKEN` (global `cindy-vault` only) |
+| `github_sync_pat` | Method-scoped GitHub PAT copy (global `cindy-vault` only) |
 
 ---
 
-## 3. `vault/provider.json` Modes & Schemas / 可插拔 Vault 提供方模式
+## 4. `provider.json` Modes & Schemas / 可插拔 Vault 提供方模式
 
-The plugin **always defaults to `cindy-vault`**. Switch to `local-vault` only when explicitly integrating a local Vault system.
+The global `default` scope **always defaults to `cindy-vault`**. Isolated scopes (`vaults/<scope>/provider.json`) MUST use `provider: "local-vault"` (`cindy-vault` is rejected inside isolated scopes).
 
-### Mode A: `cindy-vault` (Default / 默认推荐)
-
-Delegates all secrets to Cindy Host's native encrypted vault (`network.secrets` + `node.secretBindings`). Zero extra setup, zero plaintext on disk.
+### Mode A: `cindy-vault` (`default` scope only / 全局默认推荐)
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "scope": "default",
   "provider": "cindy-vault",
   "mode": "host-safe-storage"
 }
@@ -85,35 +116,33 @@ Delegates all secrets to Cindy Host's native encrypted vault (`network.secrets` 
 
 ### Mode B: `local-vault` → `file-encrypted` (Local AES-256-GCM File)
 
-Stores an authenticated AES-256-GCM encrypted file inside `<pluginHome>/vault/` using per-write random 16-byte salt (`scrypt`, `N=16384, r=8, p=1`), random 12-byte IV, and AAD `"clouddive-plugin-vault-v1"`.
-
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "scope": "work",
   "provider": "local-vault",
   "mode": "file-encrypted",
-  "file": "vault/secrets.enc",
-  "passphraseEnv": "CLOUDDIVE_VAULT_PASSPHRASE",
+  "file": "vaults/work/secrets.enc",
+  "keyFile": "vaults/work/.master.key",
   "kdf": "scrypt"
 }
 ```
 
-- `file` MUST be a relative path confined strictly inside `<pluginHome>/vault/` (no `..`, no symlinks).
-- Passphrase MUST be provided via `passphraseEnv` (or an optional `0600`-enforced `keyFile` inside `vault/`). **Never store passphrases in `provider.json` or `/kv`.**
+- For isolated scopes, `file` and `keyFile` MUST stay strictly inside `vaults/<scope>/` (no `..`, no symlinks, no cross-scope paths).
+- Optionally replace `keyFile` with `"passphraseEnv": "MY_SCOPE_VAULT_PASS"` to keep the passphrase off disk. Isolated scopes do **not** inherit the global `CLOUDDIVE_VAULT_PASSPHRASE` env var unless explicitly configured.
 
 ### Mode C: `local-vault` → `local-http` (Loopback HTTP Vault Gateway)
 
-Connects to a local Vault service (e.g., HashiCorp Vault dev/agent proxy or a custom local Vault HTTP daemon) bound strictly to loopback.
-
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "scope": "corp",
   "provider": "local-vault",
   "mode": "local-http",
   "endpoint": "http://127.0.0.1:8200",
   "healthPath": "/v1/sys/health",
   "statusPath": "",
-  "secretPathTemplate": "/v1/secret/data/clouddive/{key}",
+  "secretPathTemplate": "/v1/secret/data/clouddive/corp/{key}",
   "valueJsonPath": "data.data.value",
   "tokenEnv": "CLOUDDIVE_LOCAL_VAULT_TOKEN",
   "tokenHeader": "X-Vault-Token",
@@ -121,39 +150,18 @@ Connects to a local Vault service (e.g., HashiCorp Vault dev/agent proxy or a cu
 }
 ```
 
-- **Loopback-only enforcement**: `endpoint` hostname MUST be `127.0.0.1`, `localhost`, or `[::1]`. Any external, LAN, metadata (`169.254.169.254`), or wildcard (`0.0.0.0`) address is refused with `VAULT_LOOPBACK_REQUIRED`.
-- **Redirects forbidden**: Any `3xx` response fails closed (`VAULT_REDIRECT_FORBIDDEN`) so loopback requests cannot be bounced externally.
-- **No token in JSON**: Auth tokens are read exclusively from `process.env[tokenEnv]`.
+- **Loopback-only enforcement**: `endpoint` hostname MUST be `127.0.0.1`, `localhost`, or `[::1]` (`VAULT_LOOPBACK_REQUIRED`).
+- **Redirects forbidden**: Any `3xx` response fails closed (`VAULT_REDIRECT_FORBIDDEN`).
 
 ### Mode D: `local-vault` → `exec-bridge` (Allowlisted Local Adapter Binary, Off by Default)
 
-Integrates a local Vault CLI adapter over JSON stdin/stdout. Disabled unless `"enabled": true` is explicitly set.
-
-```json
-{
-  "schemaVersion": 1,
-  "provider": "local-vault",
-  "mode": "exec-bridge",
-  "enabled": true,
-  "command": "/abs/path/to/clouddive-vault-bridge",
-  "allowedCommands": ["/abs/path/to/clouddive-vault-bridge"],
-  "timeoutMs": 5000
-}
-```
-
-- Invoked with `spawnSync(realCmd, [], { shell: false })`. Direct shells (`sh`, `bash`, `zsh`, `cmd`, `pwsh`) are rejected.
-- `command` MUST be an absolute path whose `realpathSync` appears in `allowedCommands`.
-- **JSON stdin/stdout protocol**:
-  - Health: stdin `{"op":"health"}` → stdout `{"ok":true,"healthy":true,"detail":"..."}`
-  - Status: stdin `{"op":"status","keys":["cnb_token",...]}` → stdout `{"ok":true,"healthy":true,"keys":{"cnb_token":true,...}}`
-  - Get: stdin `{"op":"get","key":"cnb_token"}` → stdout `{"ok":true,"value":"..."}`
-  - Set: stdin `{"op":"set","key":"cnb_token","value":"..."}` → stdout `{"ok":true}`
-  - Delete: stdin `{"op":"delete","key":"cnb_token"}` → stdout `{"ok":true}`
+Same allowlist & `shell: false` contract as v1.2, now passing `scope` in both JSON stdin payload and `CLOUDDIVE_VAULT_SCOPE` env var.
 
 ---
 
-## 4. Security Redlines / 安全红线
+## 5. Restricted Isolated Proxy (`vault/proxy_fetch`) & Security Redlines / 受限代发与安全红线
 
-1. **Zero plaintext leakage**：All RPCs (`plugin/home_status`, `plugin/init_home`, `vault/status`, `vault/health_check`), `clouddive_status`, `clouddive_manage({ operation: "doctor" })`, `/kv`, UI state, and logs NEVER return plaintext secret values, passphrases, or key tails — only `{ ok, provider, mode, healthy, keys: { <k>: boolean } }`.
-2. **Default unchanged**：Without user modification to `<pluginHome>/vault/provider.json`, the plugin always uses `cindy-vault` (Cindy Host safeStorage).
-3. **No network boundary expansion**：The plugin manifest `network.hosts` does not expand to arbitrary external Vault hosts; local HTTP Vault adapters are strictly restricted to loopback (`127.0.0.1` / `localhost` / `[::1]`).
+1. **Hardcoded HTTPS Host Allowlist**: `vault/proxy_fetch` permits ONLY the exact same 4 hosts declared in `ghost.json` (`https://api.cnb.cool`, `https://api.github.com`, `https://*.cnb.run`, `https://*.app.github.dev`). Plain `http://`, arbitrary external hosts, non-443 ports, and embedded URL credentials are refused with `PROXY_HOST_FORBIDDEN`.
+2. **No Host/Auth Header Spoofing & No Redirects**: Custom `Host` (`PROXY_HOST_HEADER_FORBIDDEN`), caller-supplied `Authorization` (`PROXY_AUTH_HEADER_FORBIDDEN`), and all `3xx` HTTP redirects (`PROXY_REDIRECT_FORBIDDEN`) are unconditionally rejected.
+3. **Zero Plaintext Leakage**: Credentials are read and injected strictly inside `node/worker.cjs` and scrubbed via `sanitizeSecretText` from response bodies, headers, and errors. Plaintext tokens NEVER return to `main.js`, `/kv`, UI state, AI tool outputs, or stdout/stderr.
+4. **Zero Permission Expansion**: Multi-scope isolated Vaults require zero new manifest permissions compared to v1.3.0.

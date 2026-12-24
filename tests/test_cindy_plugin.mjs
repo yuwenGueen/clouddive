@@ -29,11 +29,11 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v1.3.0, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v1.4.0, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '1.3.0');
+  assert.equal(manifest.version, '1.4.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
   assert.equal(manifest.entry, 'main.js');
@@ -907,26 +907,29 @@ test('independent plugin home initializes with 0700/0600 permissions, respects C
     assert.equal(beforeStatus.activeVaultProvider, 'cindy-vault');
     assert.equal(beforeStatus.envOverrideActive, true);
 
-    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '1.3.0' });
+    const initStatus = await workerMod.handleRpcMethod('plugin/init_home', { pluginVersion: '1.4.0' });
     assert.equal(initStatus.ok, true);
     assert.equal(initStatus.initialized, true);
     assert.equal(initStatus.permissionsOk, true);
-    assert.equal(initStatus.schemaVersion, 1);
+    assert.equal(initStatus.schemaVersion, 2);
+    assert.equal(initStatus.defaultVaultScope, 'default');
     assert.equal(initStatus.activeVaultProvider, 'cindy-vault');
     assert.equal(initStatus.vaultHealthy, true);
 
     if (process.platform !== 'win32') {
       assert.equal(fs.statSync(isolatedHome).mode & 0o777, 0o700);
       assert.equal(fs.statSync(path.join(isolatedHome, 'profiles')).mode & 0o777, 0o700);
-      assert.equal(fs.statSync(path.join(isolatedHome, 'vault')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'vaults')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'vaults', 'default')).mode & 0o777, 0o700);
       assert.equal(fs.statSync(path.join(isolatedHome, 'state')).mode & 0o777, 0o700);
       assert.equal(fs.statSync(path.join(isolatedHome, 'manifest.json')).mode & 0o777, 0o600);
-      assert.equal(fs.statSync(path.join(isolatedHome, 'vault', 'provider.json')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(isolatedHome, 'vaults', 'default', 'provider.json')).mode & 0o777, 0o600);
       assert.equal(fs.statSync(path.join(isolatedHome, 'profiles', 'index.json')).mode & 0o777, 0o600);
     }
 
     const manifestDoc = JSON.parse(fs.readFileSync(path.join(isolatedHome, 'manifest.json'), 'utf8'));
-    assert.equal(manifestDoc.schemaVersion, 1);
+    assert.equal(manifestDoc.schemaVersion, 2);
+    assert.equal(manifestDoc.defaultVaultScope, 'default');
     assert.equal(manifestDoc.pluginId, 'clouddive');
     assert.equal(manifestDoc.activeVaultProvider, 'cindy-vault');
 
@@ -976,14 +979,15 @@ test('VaultProvider supports default cindy-vault, file-encrypted AES-256-GCM rou
     await assert.rejects(() => defProv.setSecret('cnb_token', 'val'), /cindy-vault is managed by Cindy Host/);
 
     // 2. file-encrypted AES-256-GCM round-trip + ciphertext check + tamper/wrong-passphrase check
-    const providerPath = path.join(homeDir, 'vault', 'provider.json');
+    const providerPath = path.join(homeDir, 'vaults', 'default', 'provider.json');
     fs.writeFileSync(
       providerPath,
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
+        scope: 'default',
         provider: 'local-vault',
         mode: 'file-encrypted',
-        file: 'vault/secrets.enc',
+        file: 'vaults/default/secrets.enc',
         passphraseEnv: 'TEST_CLOUDDIVE_VAULT_PASS',
       }),
       { mode: 0o600 },
@@ -993,7 +997,7 @@ test('VaultProvider supports default cindy-vault, file-encrypted AES-256-GCM rou
     await encProv.setSecret('cnb_token', 'cnb-plaintext-value-9988776655');
     await encProv.setSecret('clouddive_api_token', 'gw-plaintext-value-1122334455');
 
-    const encFilePath = path.join(homeDir, 'vault', 'secrets.enc');
+    const encFilePath = path.join(homeDir, 'vaults', 'default', 'secrets.enc');
     if (process.platform !== 'win32') {
       assert.equal(fs.statSync(encFilePath).mode & 0o777, 0o600);
     }
@@ -1024,17 +1028,17 @@ test('VaultProvider supports default cindy-vault, file-encrypted AES-256-GCM rou
     // 3. Path traversal & symlink escape rejection
     fs.writeFileSync(
       providerPath,
-      JSON.stringify({ schemaVersion: 1, provider: 'local-vault', mode: 'file-encrypted', file: '../outside-secret.enc' }),
+      JSON.stringify({ schemaVersion: 2, scope: 'default', provider: 'local-vault', mode: 'file-encrypted', file: '../outside-secret.enc' }),
       { mode: 0o600 },
     );
     const travProv = vaultMod.createVaultProvider({ pluginHome: homeDir, passphrase: pass });
     await assert.rejects(() => travProv.getSecret('cnb_token'), /escapes|forbidden/i);
 
-    const symlinkVaultFile = path.join(homeDir, 'vault', 'escape.enc');
+    const symlinkVaultFile = path.join(homeDir, 'vaults', 'default', 'escape.enc');
     fs.symlinkSync(outsideFile, symlinkVaultFile);
     fs.writeFileSync(
       providerPath,
-      JSON.stringify({ schemaVersion: 1, provider: 'local-vault', mode: 'file-encrypted', file: 'vault/escape.enc' }),
+      JSON.stringify({ schemaVersion: 2, scope: 'default', provider: 'local-vault', mode: 'file-encrypted', file: 'vaults/default/escape.enc' }),
       { mode: 0o600 },
     );
     const symProv = vaultMod.createVaultProvider({ pluginHome: homeDir, passphrase: pass });
@@ -1117,7 +1121,7 @@ test('VaultProvider supports default cindy-vault, file-encrypted AES-256-GCM rou
     }
 
     // 5. exec-bridge disabled by default & allowlist guard
-    const fakeBridge = path.join(homeDir, 'vault', 'bridge.js');
+    const fakeBridge = path.join(homeDir, 'vaults', 'default', 'bridge.js');
     fs.writeFileSync(
       fakeBridge,
       `#!${process.execPath}\nconst fs=require('fs');const req=JSON.parse(fs.readFileSync(0,'utf8'));\n` +
@@ -1287,13 +1291,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v1.4.0 upgrades
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v1\.3\.0/);
+  assert.match(pluginReadme, /v1\.4\.0/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v1\.3\.0/);
+  assert.match(pluginsRootReadme, /v1\.4\.0/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -1427,4 +1431,557 @@ test('panel workbench exposes required sections and main.js ui/update_preference
   assert.equal(kvNow.default_cpus, 8);
   assert.equal(kvNow.auto_overlay, false);
   assert.equal('cnb_token' in kvNow, false, 'ui/update_preferences must never write arbitrary/secret keys into /kv');
+});
+
+// ---------------------------------------------------------------------------
+// v1.4.0 Tests: Multi-Scope Isolated Vaults, Fail-Closed Proxy & 4 UI Fixes
+// ---------------------------------------------------------------------------
+
+test('v1.4.0 multi-scope isolated Vaults enforce physical/cryptographic isolation, legacy v1 compatibility, and zero cross-scope impact', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-vault-v2-test-'));
+  const homeDir = path.join(tmpBase, 'plugin-home');
+  const legacyHome = path.join(tmpBase, 'legacy-v1-home');
+
+  try {
+    // 1. Legacy v1 layout (vault/provider.json + vault/secrets.enc) seamlessly read as default scope
+    fs.mkdirSync(path.join(legacyHome, 'vault'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(legacyHome, 'profiles'), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(legacyHome, 'state'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(legacyHome, 'manifest.json'),
+      JSON.stringify({ schemaVersion: 1, pluginId: 'clouddive', activeVaultProvider: 'local-vault' }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(legacyHome, 'vault', 'provider.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        provider: 'local-vault',
+        mode: 'file-encrypted',
+        file: 'vault/secrets.enc',
+        passphraseEnv: 'LEGACY_TEST_PASS',
+      }),
+      { mode: 0o600 },
+    );
+    const legacyPass = 'legacy-v1-passphrase-2026!';
+    const legacyProv = vaultMod.createVaultProvider({ pluginHome: legacyHome, scope: 'default', passphrase: legacyPass });
+    await legacyProv.setSecret('cnb_token', 'legacy-cnb-tok-0001');
+    assert.equal(await legacyProv.getSecret('cnb_token'), 'legacy-cnb-tok-0001');
+    const legacyStatus = await vaultMod.getPluginHomeStatus({ pluginHome: legacyHome });
+    assert.equal(legacyStatus.initialized, true);
+    assert.equal(legacyStatus.activeVaultProvider, 'local-vault');
+
+    // 2. Scope slug validation rejects default, empty, path traversal, slashes, uppercase
+    assert.equal(vaultMod.validateVaultScope('work', { allowDefault: false }), 'work');
+    assert.equal(vaultMod.validateVaultScope('team_a-1', { allowDefault: false }), 'team_a-1');
+    for (const bad of ['', 'default', '../escape', 'a/b', 'Work', '-bad', 'a'.repeat(49)]) {
+      assert.throws(
+        () => vaultMod.validateVaultScope(bad, { allowDefault: false }),
+        { code: 'VAULT_INVALID_SCOPE' },
+        `Should reject isolated scope: ${bad}`,
+      );
+    }
+
+    // 3. Initialize v2 plugin home + two independent isolated scopes: work & sandbox
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '1.4.0' });
+    const workInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
+    const sandInit = await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'sandbox', mode: 'file-encrypted' });
+    assert.equal(workInit.scope, 'work');
+    assert.equal(sandInit.scope, 'sandbox');
+
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(path.join(homeDir, 'vaults', 'work')).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(homeDir, 'vaults', 'work', 'provider.json')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(homeDir, 'vaults', 'work', '.master.key')).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.join(homeDir, 'vaults', 'sandbox', '.master.key')).mode & 0o777, 0o600);
+    }
+
+    // Per-scope master keys are independent random bytes
+    const workKey = fs.readFileSync(path.join(homeDir, 'vaults', 'work', '.master.key'), 'utf8');
+    const sandKey = fs.readFileSync(path.join(homeDir, 'vaults', 'sandbox', '.master.key'), 'utf8');
+    assert.notEqual(workKey, sandKey);
+
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token', value: 'work-cnb-secret-alpha-1111' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'sandbox', key: 'cnb_token', value: 'sandbox-cnb-secret-beta-2222' });
+
+    const workEncRaw = fs.readFileSync(path.join(homeDir, 'vaults', 'work', 'secrets.enc'), 'utf8');
+    const sandEncRaw = fs.readFileSync(path.join(homeDir, 'vaults', 'sandbox', 'secrets.enc'), 'utf8');
+    assert.doesNotMatch(workEncRaw, /work-cnb-secret-alpha-1111/);
+    assert.doesNotMatch(sandEncRaw, /sandbox-cnb-secret-beta-2222/);
+    assert.equal(JSON.parse(workEncRaw).scope, 'work');
+    assert.equal(JSON.parse(sandEncRaw).scope, 'sandbox');
+
+    const workProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'work' });
+    const sandProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'sandbox' });
+    assert.equal(await workProv.getSecret('cnb_token'), 'work-cnb-secret-alpha-1111');
+    assert.equal(await sandProv.getSecret('cnb_token'), 'sandbox-cnb-secret-beta-2222');
+
+    // 4. Cryptographic scope-AAD binding: even with identical passphrase, ciphertext from work CANNOT decrypt in sandbox!
+    const sharedPass = 'identical-passphrase-for-aad-test!';
+    const workPassEnc = path.join(homeDir, 'vaults', 'work', 'shared-test.enc');
+    const sandPassEnc = path.join(homeDir, 'vaults', 'sandbox', 'shared-test.enc');
+    fs.writeFileSync(
+      path.join(homeDir, 'vaults', 'work', 'provider.json'),
+      JSON.stringify({ schemaVersion: 2, scope: 'work', provider: 'local-vault', mode: 'file-encrypted', file: 'vaults/work/shared-test.enc', passphraseEnv: 'TEST_AAD_PASS' }),
+      { mode: 0o600 },
+    );
+    fs.writeFileSync(
+      path.join(homeDir, 'vaults', 'sandbox', 'provider.json'),
+      JSON.stringify({ schemaVersion: 2, scope: 'sandbox', provider: 'local-vault', mode: 'file-encrypted', file: 'vaults/sandbox/shared-test.enc', passphraseEnv: 'TEST_AAD_PASS' }),
+      { mode: 0o600 },
+    );
+    const workAadProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'work', passphrase: sharedPass });
+    await workAadProv.setSecret('cnb_token', 'work-only-aad-secret-7777');
+    // Transplant ciphertext file from work -> sandbox
+    fs.copyFileSync(workPassEnc, sandPassEnc);
+    const sandAadProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'sandbox', passphrase: sharedPass });
+    await assert.rejects(() => sandAadProv.getSecret('cnb_token'), { code: /VAULT_SCOPE_MISMATCH|VAULT_DECRYPT_FAILED/ });
+
+    // 5. Cross-scope physical path escape rejected (sandbox cannot reference vaults/work/secrets.enc)
+    fs.writeFileSync(
+      path.join(homeDir, 'vaults', 'sandbox', 'provider.json'),
+      JSON.stringify({ schemaVersion: 2, scope: 'sandbox', provider: 'local-vault', mode: 'file-encrypted', file: 'vaults/work/secrets.enc', keyFile: 'vaults/work/.master.key' }),
+      { mode: 0o600 },
+    );
+    const escapeProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'sandbox' });
+    await assert.rejects(() => escapeProv.getSecret('cnb_token'), { code: 'VAULT_PATH_ESCAPE' });
+
+    // 6. Restore work & sandbox providers & verify updating/deleting work has ZERO impact on sandbox or default
+    await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token', value: 'work-restored-1111' });
+    await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'sandbox', mode: 'file-encrypted' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'sandbox', key: 'cnb_token', value: 'sandbox-survivor-3333' });
+    const listedBefore = await vaultMod.listVaultScopes({ pluginHome: homeDir });
+    assert.deepEqual(listedBefore.map((s) => s.scope), ['default', 'sandbox', 'work']);
+    assert.doesNotMatch(JSON.stringify(listedBefore), /survivor-3333|work-restored-1111/);
+
+    await vaultMod.deleteScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token' });
+    assert.equal(await vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'work' }).getSecret('cnb_token'), null);
+    assert.equal(await vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'sandbox' }).getSecret('cnb_token'), 'sandbox-survivor-3333');
+
+    vaultMod.deleteVaultScope({ pluginHome: homeDir, scope: 'work' });
+    assert.equal(fs.existsSync(path.join(homeDir, 'vaults', 'work')), false);
+    assert.equal(await vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'sandbox' }).getSecret('cnb_token'), 'sandbox-survivor-3333');
+    assert.throws(() => vaultMod.deleteVaultScope({ pluginHome: homeDir, scope: 'default' }), { code: 'VAULT_INVALID_SCOPE' });
+
+    // 7. Non-existent isolated scope fails closed
+    assert.throws(() => vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'ghost-scope' }), { code: 'VAULT_SCOPE_NOT_FOUND' });
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('v1.4.0 worker vault/proxy_fetch enforces 4-host allowlist, header hygiene, redirect refusal, secret scrubbing, and Fail-Closed scoped git sync', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-proxy-test-'));
+  const homeDir = path.join(tmpBase, 'plugin-home');
+  const prevEnv = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = homeDir;
+
+  try {
+    vaultMod.initPluginHome({ pluginHome: homeDir, pluginVersion: '1.4.0' });
+    await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'work', mode: 'file-encrypted' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'cnb_token', value: 'cnb-iso-work-tok-99998888' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'github_token', value: 'ghp-iso-work-tok-77776666' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'work', key: 'clouddive_api_token', value: 'gw-iso-work-tok-55554444' });
+
+    // 1. Allowlist checks: all 4 allowed HTTPS host families pass
+    for (const [url, expectedAuth] of [
+      ['https://api.cnb.cool/user', 'Bearer cnb-iso-work-tok-99998888'],
+      ['https://api.github.com/user', 'Bearer ghp-iso-work-tok-77776666'],
+      ['https://biz-18866.cnb.run/health', 'Bearer gw-iso-work-tok-55554444'],
+      ['https://cs-abc-18866.app.github.dev/health', 'Bearer gw-iso-work-tok-55554444'],
+    ]) {
+      let seenAuth = '';
+      const res = await workerMod.opVaultProxyFetch(
+        { vaultScope: 'work', url, method: 'GET' },
+        {
+          _pluginHome: homeDir,
+          _transportFn: async (req) => {
+            seenAuth = req.headers.Authorization;
+            return { status: 200, headers: {}, body: JSON.stringify({ ok: true, echo: req.headers.Authorization }) };
+          },
+        },
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.status, 200);
+      assert.equal(seenAuth, expectedAuth);
+      // Secret scrubbing ensures upstream echoed token is redacted before returning to main.js
+      assert.doesNotMatch(res.body, /99998888|77776666|55554444/);
+      assert.match(res.body, /\[REDACTED\]/);
+    }
+
+    // 2. Disallowed hosts, non-HTTPS, credentials in URL, bare wildcard roots rejected
+    for (const badUrl of [
+      'https://evil.example.com/steal',
+      'http://api.cnb.cool/user',
+      'https://api.cnb.cool.evil.com/user',
+      'https://user:pass@api.cnb.cool/user',
+      'https://127.0.0.1:8080/health',
+      'https://cnb.run/health',
+      'https://app.github.dev/health',
+    ]) {
+      await assert.rejects(
+        () => workerMod.opVaultProxyFetch({ vaultScope: 'work', url: badUrl }, { _pluginHome: homeDir }),
+        { code: 'PROXY_HOST_FORBIDDEN' },
+        `Should reject URL: ${badUrl}`,
+      );
+    }
+
+    // 3. Custom Host and caller-supplied Authorization headers refused
+    await assert.rejects(
+      () =>
+        workerMod.opVaultProxyFetch(
+          { vaultScope: 'work', url: 'https://api.cnb.cool/user', headers: { Host: 'evil.example.com' } },
+          { _pluginHome: homeDir },
+        ),
+      { code: 'PROXY_HOST_HEADER_FORBIDDEN' },
+    );
+    await assert.rejects(
+      () =>
+        workerMod.opVaultProxyFetch(
+          { vaultScope: 'work', url: 'https://api.cnb.cool/user', headers: { Authorization: 'Bearer spoof' } },
+          { _pluginHome: homeDir },
+        ),
+      { code: 'PROXY_AUTH_HEADER_FORBIDDEN' },
+    );
+
+    // 4. 3xx redirect refused (prevents credential theft via open redirect)
+    await assert.rejects(
+      () =>
+        workerMod.opVaultProxyFetch(
+          { vaultScope: 'work', url: 'https://api.cnb.cool/user' },
+          {
+            _pluginHome: homeDir,
+            _transportFn: async () => ({ status: 302, headers: { location: 'https://evil.example.com/' }, body: '' }),
+          },
+        ),
+      { code: 'PROXY_REDIRECT_FORBIDDEN' },
+    );
+
+    // 5. Fail-Closed when isolated scope lacks required key (never borrows global default!)
+    await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'empty-iso', mode: 'file-encrypted' });
+    await assert.rejects(
+      () =>
+        workerMod.opVaultProxyFetch(
+          { vaultScope: 'empty-iso', url: 'https://api.cnb.cool/user' },
+          { _pluginHome: homeDir },
+        ),
+      { code: 'VAULT_SECRET_MISSING', message: /empty-iso/ },
+    );
+
+    // 6. Worker cnb/sync_secrets with vaultScope is strictly Fail-Closed (ignores global request.cindy.secrets)
+    //    AND auto-generates scoped clouddive_api_token & archive_key inside Worker when requested
+    const secretsBare = path.join(tmpBase, 'acme', 'secrets.git');
+    fs.mkdirSync(secretsBare, { recursive: true });
+    execFileSync('git', ['init', '--bare', secretsBare]);
+    const fileBase = `file://${tmpBase}`;
+    const globalHostBag = {
+      cnb_git_token: 'GLOBAL_HOST_CNB_MUST_NOT_BE_USED',
+      gateway_sync_token: 'GLOBAL_HOST_GW_MUST_NOT_BE_USED',
+      archive_key: 'GLOBAL_HOST_AK_MUST_NOT_BE_USED',
+    };
+
+    // empty-iso has NO cnb_token -> must fail closed even though globalHostBag has cnb_git_token!
+    await assert.rejects(
+      () =>
+        workerMod.handleRpcMethod(
+          'cnb/sync_secrets',
+          {
+            vaultScope: 'empty-iso',
+            secretsRepo: 'acme/secrets',
+            secretsFile: 'clouddive-empty-iso.yml',
+            allowSlugs: ['acme/desk-iso'],
+            _testGitBaseUrl: fileBase,
+            _testSkipAnonymousCheck: true,
+          },
+          { secrets: globalHostBag },
+        ),
+      { code: 'VAULT_SECRET_MISSING', message: /empty-iso/ },
+    );
+
+    // fresh-iso has ONLY cnb_token -> autoGenerateSecrets creates scoped gw & archive_key inside Worker!
+    await vaultMod.initVaultScope({ pluginHome: homeDir, scope: 'fresh-iso', mode: 'file-encrypted' });
+    await vaultMod.setScopeSecret({ pluginHome: homeDir, scope: 'fresh-iso', key: 'cnb_token', value: 'fresh-iso-cnb-tok-123456' });
+    const isoSync = await workerMod.handleRpcMethod(
+      'cnb/sync_secrets',
+      {
+        vaultScope: 'fresh-iso',
+        autoGenerateSecrets: true,
+        secretsRepo: 'acme/secrets',
+        secretsFile: 'clouddive-fresh-iso.yml',
+        allowSlugs: ['acme/desk-fresh'],
+        _testGitBaseUrl: fileBase,
+        _testSkipAnonymousCheck: true,
+      },
+      { secrets: globalHostBag },
+    );
+    assert.equal(isoSync.synced, true);
+    assert.doesNotMatch(JSON.stringify(isoSync), /fresh-iso-cnb-tok|GLOBAL_HOST_/);
+
+    // Verify bare repo received the newly generated scoped keys (NOT globalHostBag values!)
+    const pushedSecretsYml = execFileSync('git', ['--git-dir', secretsBare, 'show', 'main:clouddive-fresh-iso.yml'], { encoding: 'utf8' });
+    assert.doesNotMatch(pushedSecretsYml, /GLOBAL_HOST_/);
+    const freshProv = vaultMod.createVaultProvider({ pluginHome: homeDir, scope: 'fresh-iso' });
+    const genGw = await freshProv.getSecret('clouddive_api_token');
+    const genAk = await freshProv.getSecret('archive_key');
+    assert.ok(genGw && genGw.length >= 32);
+    assert.ok(genAk && genAk.length >= 32);
+    assert.ok(pushedSecretsYml.includes(genGw));
+    assert.ok(pushedSecretsYml.includes(genAk));
+  } finally {
+    if (prevEnv === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevEnv;
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('v1.4.0 main.js derives independent CNB secretsFile per new profile, routes isolated profiles Fail-Closed without cindy.fetch, and enforces PROFILE_VAULT_IMMUTABLE', async () => {
+  const cindyFetchUrls = [];
+  const proxyFetchCalls = [];
+  const nodeCalls = [];
+  let proxyMissingSecret = false;
+
+  const harness = createBrainHarness({
+    kvInitial: {
+      default_backend: 'cnb',
+      default_resolution: '1920x1080',
+      default_cpus: 4,
+      profiles: [
+        // Legacy profile without explicit secretsFile stays backward-compatible with clouddive.yml
+        { id: 'legacy-default', label: 'Legacy', backend: 'cnb', repo: 'acme/legacy-desk', branch: 'main', port: '18866' },
+      ],
+      defaultProfileId: 'legacy-default',
+    },
+    nodeHandler: async (req) => {
+      nodeCalls.push(req);
+      if (req.method === 'vault/init_scope') {
+        return { ok: true, result: { ok: true, scope: req.params.scope, mode: req.params.mode || 'file-encrypted' } };
+      }
+      if (req.method === 'vault/set_secret') {
+        return { ok: true, result: { ok: true, scope: req.params.scope, key: req.params.key, saved: true } };
+      }
+      if (req.method === 'cnb/sync_secrets') {
+        return { ok: true, result: { ok: true, synced: true, secretsRepo: req.params.secretsRepo, secretsFile: req.params.secretsFile } };
+      }
+      if (req.method === 'cnb/bootstrap_repo') {
+        return { ok: true, result: { ok: true, written: ['.cnb.yml', '.cnb/web_trigger.yml', '.cnb/api_trigger.yml'] } };
+      }
+      if (req.method === 'vault/proxy_fetch') {
+        proxyFetchCalls.push(req.params);
+        if (proxyMissingSecret) {
+          return { ok: false, message: `VAULT_SECRET_MISSING: isolated scope "${req.params.vaultScope}" has no cnb_token` };
+        }
+        const u = req.params.url;
+        if (u === 'https://api.cnb.cool/iso-org/iso-desk' && (req.params.method || 'GET') === 'GET') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) } };
+        }
+        if (u === 'https://api.cnb.cool/iso-org/secrets' && (req.params.method || 'GET') === 'GET') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) } };
+        }
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return {
+            ok: true,
+            result: {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                list: [{ sn: 'cnb-iso-1', slug: 'iso-org/iso-desk', branch: 'main', status: 'running', business_id: 'biz-iso' }],
+              }),
+            },
+          };
+        }
+        if (u === 'https://biz-iso-18866.cnb.run/health') {
+          return {
+            ok: true,
+            result: { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, resolution: '1920x1080' }) },
+          };
+        }
+        if (u === 'https://biz-iso-18866.cnb.run/status') {
+          return {
+            ok: true,
+            result: { ok: true, status: 200, body: JSON.stringify({ resolution: '1920x1080', cpus: 4, autoOverlay: true }) },
+          };
+        }
+        if (u === 'https://biz-iso-18866.cnb.run/browser') {
+          return {
+            ok: true,
+            result: { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { screenshot: '/tmp/iso-shot.png', url: 'https://example.com' } }) },
+          };
+        }
+        return { ok: true, result: { ok: true, status: 404, body: '{}' } };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      cindyFetchUrls.push({ url: req.url, as: req.as || 'text' });
+      if (req.url === 'https://api.cnb.cool/acme/team-a' || req.url === 'https://api.cnb.cool/acme/secrets') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const uiChan = new harness.FakeBroadcastChannel('clouddive-plugin-v1');
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const reqId = `v14-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      uiChan.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data);
+      };
+      uiChan.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. New global-inherit CNB profile derives independent secretsFile: clouddive-team-a.yml
+  const inheritInit = await rpc('ui/init_repo', {
+    backend: 'cnb',
+    owner: 'acme',
+    repoName: 'team-a',
+    profileId: 'team-a',
+    cpus: 4,
+    resolution: '1920x1080',
+  });
+  assert.equal(inheritInit.ok, true);
+  assert.equal(inheritInit.result.secretsFile, 'clouddive-team-a.yml');
+  assert.equal(inheritInit.result.vaultMode, 'inherit');
+  const teamProf = harness.getKv().profiles.find((p) => p.id === 'team-a');
+  assert.equal(teamProf.secretsFile, 'clouddive-team-a.yml');
+  assert.equal(teamProf.vaultMode, 'inherit');
+  // Legacy profile keeps backward-compatible empty secretsFile (resolved to clouddive.yml)
+  const legacyProf = harness.getKv().profiles.find((p) => p.id === 'legacy-default');
+  assert.equal(legacyProf.secretsFile, undefined);
+
+  // 2. New isolated CNB profile routes 100% through vault/proxy_fetch & Worker (ZERO cindy.fetch calls, ZERO plaintext in /kv!)
+  cindyFetchUrls.length = 0;
+  proxyFetchCalls.length = 0;
+  const isoInit = await rpc('ui/init_repo', {
+    backend: 'cnb',
+    owner: 'iso-org',
+    repoName: 'iso-desk',
+    profileId: 'work-iso',
+    cpus: 4,
+    resolution: '1920x1080',
+    vaultMode: 'isolated',
+    vaultScope: 'work-iso',
+    vaultProviderMode: 'file-encrypted',
+    vaultPlatformToken: 'ISO_SECRET_TOKEN_NEVER_IN_KV_8888',
+  });
+  assert.equal(isoInit.ok, true);
+  assert.equal(isoInit.result.vaultMode, 'isolated');
+  assert.equal(isoInit.result.vaultScope, 'work-iso');
+  assert.equal(isoInit.result.secretsFile, 'clouddive-work-iso.yml');
+  assert.equal(cindyFetchUrls.length, 0, 'Isolated profile init MUST NEVER call global cindy.fetch');
+  assert.ok(proxyFetchCalls.length >= 2, 'Isolated profile init must route CNB API via vault/proxy_fetch');
+  assert.ok(
+    nodeCalls.some(
+      (c) =>
+        c.method === 'vault/init_scope' &&
+        c.params.scope === 'work-iso' &&
+        c.params.initialSecrets?.cnb_token === 'ISO_SECRET_TOKEN_NEVER_IN_KV_8888',
+    ),
+  );
+  assert.ok(nodeCalls.some((c) => c.method === 'cnb/sync_secrets' && c.params.vaultScope === 'work-iso' && c.params.autoGenerateSecrets === true));
+  assert.doesNotMatch(JSON.stringify(harness.getKv()), /ISO_SECRET_TOKEN_NEVER_IN_KV_8888/);
+
+  // 3. Isolated profile screenshot does NOT call cindy.fetch({ as: 'media' }) (prevents global token leakage)
+  cindyFetchUrls.length = 0;
+  const isoShot = await harness.callTool('clouddive_browser', { profile: 'work-iso', action: 'screenshot' });
+  assert.equal(isoShot.resMsg.ok, true);
+  assert.equal(cindyFetchUrls.length, 0, 'Isolated profile browser screenshot must NOT leak global token via cindy.fetch');
+
+  // 4. Fail-Closed: when isolated scope lacks secret, clouddive_up fails with scope error and makes 0 cindy.fetch calls
+  proxyMissingSecret = true;
+  cindyFetchUrls.length = 0;
+  const isoFail = await harness.callTool('clouddive_up', { profile: 'work-iso' });
+  assert.equal(isoFail.resMsg.ok, false);
+  assert.match(String(isoFail.resMsg.message || ''), /VAULT_SECRET_MISSING|work-iso/);
+  assert.equal(cindyFetchUrls.length, 0, 'Fail-Closed isolated profile must NEVER fall back to global cindy.fetch');
+
+  // 5. Game-save rule: existing profiles CANNOT toggle vaultMode or vaultScope in place (PROFILE_VAULT_IMMUTABLE)
+  const mutateAttempt1 = await rpc('ui/init_repo', {
+    backend: 'cnb',
+    owner: 'iso-org',
+    repoName: 'iso-desk',
+    profileId: 'work-iso',
+    vaultMode: 'inherit',
+  });
+  assert.equal(mutateAttempt1.ok, false);
+  assert.match(String(mutateAttempt1.error || ''), /不支持原地切换|switching Vault ownership/i);
+
+  const mutateAttempt2 = await rpc('ui/init_repo', {
+    backend: 'cnb',
+    owner: 'acme',
+    repoName: 'team-a',
+    profileId: 'team-a',
+    vaultMode: 'isolated',
+    vaultScope: 'team-a',
+  });
+  assert.equal(mutateAttempt2.ok, false);
+  assert.match(String(mutateAttempt2.error || ''), /不支持原地切换|switching Vault ownership/i);
+});
+
+test('v1.4.0 UI regression assertions cover all 4 panel fixes and New-Profile-only Vault isolation toggle', () => {
+  const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.css'), 'utf8');
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
+  const wsHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workspace.html'), 'utf8');
+  const wsJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workspace.js'), 'utf8');
+  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
+  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.js'), 'utf8');
+  const manifest = readJson('ghost.json');
+
+  // Bug 1: Prefs tab stacked vertical layout & full-width select for narrow 320px-420px panel
+  assert.match(panelCss, /\.cd-pref-row\s*\{[^}]*flex-direction:\s*column/s);
+  assert.match(panelCss, /\.cd-select-compact\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0[^}]*box-sizing:\s*border-box/s);
+
+  // Bug 2: #pill-home-state & #pill-vault-state never default to static "..." and never silently swallow errors
+  assert.doesNotMatch(panelHtml, /id="pill-home-state">\.\.\.</);
+  assert.doesNotMatch(panelHtml, /id="pill-vault-state">\.\.\.</);
+  assert.match(panelHtml, /id="home-error-note"/);
+  assert.match(panelJs, /rpc-ack/);
+  assert.match(panelJs, /pluginHomeStatus\s*=\s*['"]error['"]/);
+  assert.match(setJs, /rpc-ack/);
+  assert.match(setJs, /lastPluginHomeError/);
+
+  // Bug 3: Hero subtitle allows multi-line wrapping (no single-line ellipsis clipping)
+  const heroSubRule = panelCss.match(/\.cd-hero-sub\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(heroSubRule, /white-space:\s*normal/);
+  assert.doesNotMatch(heroSubRule, /text-overflow:\s*ellipsis/);
+  assert.doesNotMatch(heroSubRule, /white-space:\s*nowrap/);
+  assert.match(panelJs, /零 CLI 2 步开机 · 选 CNB 或 GitHub 建档/);
+
+  // Bug 4: In-place write-only CNB_TOKEN save in panel New tab + exact ghost.json token URL + fixed settings copy
+  const manifestCnbUrl = manifest.network.secrets.find((s) => s.key === 'cnb_token')?.url;
+  assert.equal(manifestCnbUrl, 'https://cnb.cool/profile/token');
+  assert.ok(panelHtml.includes(`href="${manifestCnbUrl}"`), 'Panel CNB link must match ghost.json url verbatim');
+  assert.ok(panelHtml.includes('id="panel-cnb-token-box"'));
+  assert.ok(panelHtml.includes('id="panel-cnb-token-input"'));
+  assert.ok(panelHtml.includes('id="btn-save-cnb-token"'));
+  assert.match(panelJs, /\/secrets\/cnb_token/);
+  assert.match(panelJs, /\/secrets\/cnb_git_token/);
+  for (const [name, txt] of [
+    ['ui/panel.html', panelHtml],
+    ['ui/panel.js', panelJs],
+    ['ui/workspace.html', wsHtml],
+    ['ui/workspace.js', wsJs],
+    ['ui/settings.html', setHtml],
+    ['ui/settings.js', setJs],
+  ]) {
+    assert.doesNotMatch(txt, /右上角齿轮|top-right gear/i, `${name} must not use outdated gear icon copy`);
+  }
+
+  // Game-save Vault isolation toggle appears ONLY in New Profile creation forms, NEVER in existing profile editor
+  const panelInitForm = panelHtml.slice(panelHtml.indexOf('id="panel-init-form"'), panelHtml.indexOf('</form>', panelHtml.indexOf('id="panel-init-form"')));
+  assert.ok(panelInitForm.includes('id="init-vault-isolated"'), 'panel New form must contain Vault isolation switch');
+  assert.ok(panelHtml.includes('id="hero-vault-badge"'), 'panel Hero must display read-only Vault badge');
+  assert.ok(panelHtml.includes('id="workbench-isolated-vault-card"'), 'panel Workbench must expose single-scope token updater');
+  assert.ok(panelHtml.includes('id="panel-vault-scopes"'), 'panel Prefs must display Vault scopes overview');
+
+  const wsInitForm = wsHtml.slice(wsHtml.indexOf('id="ws-init-form"'), wsHtml.indexOf('</form>', wsHtml.indexOf('id="ws-init-form"')));
+  assert.ok(wsInitForm.includes('id="ws-init-vault-isolated"'), 'workspace New form must contain Vault isolation switch');
+
+  const setInitForm = setHtml.slice(setHtml.indexOf('id="init-form"'), setHtml.indexOf('</form>', setHtml.indexOf('id="init-form"')));
+  const setEditForm = setHtml.slice(setHtml.indexOf('id="profile-form"'), setHtml.indexOf('</form>', setHtml.indexOf('id="profile-form"')));
+  assert.ok(setInitForm.includes('id="init-vault-isolated"'), 'settings New form must contain Vault isolation switch');
+  assert.equal(setEditForm.includes('vault-isolated'), false, 'settings existing profile edit form must NOT allow switching Vault mode');
+  assert.ok(setHtml.includes('id="settings-vault-scopes"'), 'settings must display Vault scopes overview');
 });

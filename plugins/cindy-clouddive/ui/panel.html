@@ -17,6 +17,7 @@
             <div class="cd-hero-title-row">
               <span class="cd-hero-name" id="hero-name" data-i18n="loading_name">正在连接…</span>
               <span class="cd-badge" id="hero-backend-badge" hidden>CNB</span>
+              <span class="cd-badge cd-badge-vault" id="hero-vault-badge" hidden>全局 Vault</span>
               <button type="button" class="cd-mini-link" id="btn-set-default" hidden data-i18n="btn_set_default">设为默认</button>
             </div>
             <div class="cd-hero-status-row">
@@ -136,11 +137,32 @@
           <div class="cd-doctor-list" id="doctor-list"></div>
         </div>
       </div>
+
+      <!-- Read-Only Isolated Vault Quick Update Card (visible ONLY when active profile uses isolated Vault) -->
+      <div class="cd-card cd-block" id="workbench-isolated-vault-card" hidden>
+        <div class="cd-block-head">
+          <span class="cd-block-label" id="wb-iso-vault-title">局部独立 Vault 凭证</span>
+          <span class="cd-badge cd-badge-iso" id="wb-iso-vault-scope"></span>
+        </div>
+        <p class="cd-field-hint" data-i18n="iso_vault_readonly_hint">该档案建档时已绑定独立 Vault 域，只读展示归属；更新令牌仅覆盖该域，绝不影响全局或其他档案。</p>
+        <form class="cd-iso-update-form" id="wb-iso-token-form" autocomplete="off">
+          <select class="cd-select" id="wb-iso-token-key" aria-label="选择要更新的凭证键">
+            <option value="cnb_token">CNB 访问令牌 (cnb_token)</option>
+            <option value="github_token">GitHub PAT (github_token)</option>
+            <option value="clouddive_api_token">网关口令 (clouddive_api_token)</option>
+            <option value="archive_key">加密存档密钥 (archive_key)</option>
+          </select>
+          <div class="cd-inline-input">
+            <input type="password" class="cd-input" id="wb-iso-token-val" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_iso_token_update" placeholder="输入新令牌覆盖该隔离域">
+            <button type="submit" class="cd-btn cd-btn-primary cd-btn-compact" id="btn-wb-iso-save" data-i18n="btn_update_token">更新令牌</button>
+          </div>
+        </form>
+      </div>
     </section>
 
     <!-- Tab 2: New / Zero-CLI One-Click Private Repo Init -->
     <section class="cd-pane" id="pane-create" role="tabpanel" aria-labelledby="tab-create" hidden>
-      <!-- Dual-Backend Credential Readiness Badges -->
+      <!-- Dual-Backend Credential Readiness Badges + In-Place CNB Token Save -->
       <div class="cd-card cd-block">
         <div class="cd-block-head">
           <span class="cd-block-label" data-i18n="sec_cred_status">双后端凭证就绪态</span>
@@ -150,11 +172,28 @@
           <span class="cd-cred-badge" id="cred-badge-cnb">CNB 令牌 …</span>
           <span class="cd-cred-badge" id="cred-badge-gh">GitHub gh/PAT …</span>
         </div>
-        <p class="cd-cred-tip" id="cred-missing-tip" hidden></p>
+
+        <!-- In-place write-only CNB_TOKEN save (same-origin PUT /secrets/cnb_token + cnb_git_token) -->
+        <div class="cd-inline-token-box" id="panel-cnb-token-box" hidden>
+          <div class="cd-inline-token-head">
+            <span class="cd-field-label" data-i18n="inline_cnb_title">原地保存 CNB 访问令牌（免跳设置页）</span>
+            <a class="cd-inline-link" href="https://cnb.cool/profile/token" data-i18n="link_cnb_token">前往 CNB 控制台创建 ↗</a>
+          </div>
+          <p class="cd-field-hint" id="inline-cnb-hint" data-i18n="inline_cnb_hint">仅写入 Cindy 加密保险库（自动同步 Git 建仓绑定），绝不写入 /kv 或日志。</p>
+          <div class="cd-inline-input">
+            <input type="password" class="cd-input" id="panel-cnb-token-input" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_cnb_token" placeholder="粘贴 CNB_TOKEN 后点保存">
+            <button type="button" class="cd-btn cd-btn-primary cd-btn-compact" id="btn-save-cnb-token" data-i18n="btn_save">保存</button>
+          </div>
+        </div>
+
+        <div class="cd-cred-tip" id="cred-missing-tip" hidden>
+          <span id="cred-missing-tip-text"></span>
+          <a class="cd-inline-link" id="cred-gh-link" href="https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive" hidden data-i18n="link_gh_token">前往 GitHub 创建 Classic PAT ↗</a>
+        </div>
       </div>
 
       <!-- Compact Vertical One-Click Init Form -->
-      <form class="cd-card cd-block cd-create-form" id="panel-init-form">
+      <form class="cd-card cd-block cd-create-form" id="panel-init-form" autocomplete="off">
         <div class="cd-block-head">
           <span class="cd-block-label" data-i18n="sec_init_form">零 CLI 一键建仓</span>
           <span class="cd-block-hint" data-i18n="init_form_hint">自动生成并同步密钥</span>
@@ -209,6 +248,63 @@
             </select>
           </label>
         </div>
+
+        <!-- Game-Save Vault Isolation Switch (ONLY on New Profile Creation) -->
+        <div class="cd-vault-toggle-card">
+          <label class="cd-toggle-row cd-toggle-row-flush">
+            <span class="cd-toggle-text">
+              <span class="cd-pref-label" data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault</span>
+              <span class="cd-pref-sub" data-i18n="vault_iso_sub">关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离</span>
+            </span>
+            <input type="checkbox" class="cd-switch" id="init-vault-isolated">
+          </label>
+
+          <div class="cd-vault-iso-box" id="init-vault-config" hidden>
+            <label class="cd-field">
+              <span class="cd-field-label" data-i18n="f_vault_scope">局部 Vault 域名称</span>
+              <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
+            </label>
+
+            <label class="cd-field">
+              <span class="cd-field-label" data-i18n="f_vault_provider">独立 Vault 提供方</span>
+              <select class="cd-select" id="init-vault-mode">
+                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+              </select>
+            </label>
+
+            <label class="cd-field" id="init-vault-token-wrap">
+              <span class="cd-field-label" id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+              <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
+            </label>
+
+            <div class="cd-vault-http-fields" id="init-vault-http-wrap" hidden>
+              <label class="cd-field">
+                <span class="cd-field-label" data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+                <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+              </label>
+              <label class="cd-field">
+                <span class="cd-field-label" data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+                <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optional Collapsible CNB Secrets Repo & Independent Secrets Filename -->
+        <details class="cd-details" id="init-cnb-secrets-details">
+          <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名</summary>
+          <div class="cd-details-body">
+            <label class="cd-field">
+              <span class="cd-field-label" data-i18n="f_secrets_repo">CNB 私有密钥仓</span>
+              <input type="text" class="cd-input" id="init-secrets-repo" autocomplete="off" spellcheck="false" placeholder="留空默认 <owner>/secrets">
+            </label>
+            <label class="cd-field">
+              <span class="cd-field-label" data-i18n="f_secrets_file">CNB 独立密钥文件名</span>
+              <input type="text" class="cd-input" id="init-secrets-file" autocomplete="off" spellcheck="false" placeholder="clouddive-cindy-desktop.yml">
+            </label>
+          </div>
+        </details>
 
         <button type="submit" class="cd-btn cd-btn-primary cd-btn-block" id="btn-init-submit" data-i18n="btn_init_submit">一键创建并初始化私有仓</button>
       </form>
@@ -289,11 +385,11 @@
         </div>
       </div>
 
-      <!-- Compact Independent Plugin Directory & Vault Provider Status -->
+      <!-- Compact Independent Plugin Directory & Multi-Scope Vault Status -->
       <div class="cd-card cd-block cd-home-card">
         <div class="cd-block-head">
           <span class="cd-block-label" data-i18n="sec_plugin_home">独立插件目录与 Vault</span>
-          <span class="cd-badge" id="pill-home-state">…</span>
+          <span class="cd-badge" id="pill-home-state">检测中…</span>
         </div>
         <div class="cd-home-meta">
           <div class="cd-home-line">
@@ -301,13 +397,15 @@
             <code class="cd-code" id="home-dir-path">~/.clouddive-plugin</code>
           </div>
           <div class="cd-home-line">
-            <span class="cd-home-k" data-i18n="home_vault_label">Vault</span>
+            <span class="cd-home-k" data-i18n="home_vault_label">默认 Vault</span>
             <span class="cd-home-v">
-              <span id="home-vault-provider">cindy-vault</span>
-              <span class="cd-badge" id="pill-vault-state">…</span>
+              <span class="cd-home-provider-text" id="home-vault-provider">default</span>
+              <span class="cd-badge" id="pill-vault-state">检测中…</span>
             </span>
           </div>
         </div>
+        <div class="cd-home-error" id="home-error-note" hidden></div>
+        <div class="cd-vault-scopes-list" id="panel-vault-scopes" hidden></div>
         <div class="cd-home-actions">
           <button type="button" class="cd-btn cd-btn-secondary cd-btn-compact" id="btn-init-home" data-i18n="btn_init_home">一键初始化目录</button>
           <button type="button" class="cd-btn cd-btn-ghost cd-btn-compact" id="btn-check-vault" data-i18n="btn_check_vault">检查 Vault</button>

@@ -474,6 +474,7 @@
         metaRow.appendChild(sp);
       };
       addMeta(ap.repo);
+      if (ap.vaultMode === 'isolated' && ap.vaultScope) addMeta(`· Vault:${ap.vaultScope}`);
       if (ap.resolution) addMeta(`· ${ap.resolution}`);
       if (ap.cpus) addMeta(`· ${ap.cpus}c`);
       if (ap.idleText) addMeta(`· ${ap.idleText}`);
@@ -581,7 +582,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '1.3.0' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '1.4.0' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };

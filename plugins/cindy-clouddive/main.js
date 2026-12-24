@@ -1,9 +1,11 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v1.3.0
-// Browser sandbox — zero direct Node/network/fs; uses cindy.fetch, cindy.preview, cindy.node, cindy.ui, /kv, /secrets.
+// CloudDive Cindy Plugin Brain v1.4.0
+// Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '1.3.0';
+const PLUGIN_VERSION = '1.4.0';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
+const DEFAULT_VAULT_SCOPE = 'default';
+const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const CNB_API_BASE = 'https://api.cnb.cool';
 const GITHUB_API_BASE = 'https://api.github.com';
 const DEFAULT_PORT = '18866';
@@ -274,6 +276,58 @@ function assertValidGatewayUrl(url) {
   return clean;
 }
 
+function validateIsolatedVaultScope(rawScope) {
+  const s = String(rawScope ?? '').trim();
+  if (!s || s === DEFAULT_VAULT_SCOPE || s.includes('..') || s.includes('/') || s.includes('\\') || !ISOLATED_SCOPE_RE.test(s)) {
+    throw new PluginError(
+      'VAULT_INVALID_SCOPE',
+      t(
+        `无效的局部 Vault 域名称「${rawScope}」：须为小写字母/数字开头，仅含 a-z、0-9、-、_，长度 1–48，且不能为 default。`,
+        `Invalid isolated Vault scope '${rawScope}'. Expected lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,47}$ and not 'default'.`,
+      ),
+    );
+  }
+  return s;
+}
+
+function deriveVaultScopeSlug(raw) {
+  let slug = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  if (!slug || slug === DEFAULT_VAULT_SCOPE || !ISOLATED_SCOPE_RE.test(slug)) {
+    slug = slug === DEFAULT_VAULT_SCOPE ? 'profile-isolated' : 'isolated-vault';
+  }
+  return slug;
+}
+
+function deriveCnbSecretsFilename(profileId) {
+  const safe = String(profileId ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  if (!safe) return 'clouddive.yml';
+  return `clouddive-${safe}.yml`;
+}
+
+function getIsolatedVaultScope(target) {
+  if (!target || target.vaultMode !== 'isolated') return '';
+  const scope = String(target.vaultScope || '').trim();
+  if (!scope || scope === DEFAULT_VAULT_SCOPE) {
+    throw new PluginError(
+      'VAULT_INVALID_SCOPE',
+      t(`档案「${target.id || ''}」标记为局部独立 Vault 但缺少有效域名称。`, `Profile '${target.id || ''}' is marked isolated but lacks a valid vaultScope.`),
+    );
+  }
+  return validateIsolatedVaultScope(scope);
+}
+
 function mergeDevcontainerResolution(rawText, resolution) {
   const cleanRes = normalizeResolution(resolution);
   let data;
@@ -432,11 +486,14 @@ async function readPluginHomeSummary({ ensureInit = false } = {}) {
     path: '~/.clouddive-plugin',
     initialized: false,
     permissionsOk: false,
-    schemaVersion: 1,
+    schemaVersion: 2,
+    defaultVaultScope: DEFAULT_VAULT_SCOPE,
     activeVaultProvider: 'cindy-vault',
     vaultMode: 'host-safe-storage',
     vaultHealthy: true,
     vaultKeys: null,
+    scopes: [],
+    isolatedScopeCount: 0,
   };
   try {
     if (!cindy.node || typeof cindy.node.request !== 'function') return fallback;
@@ -451,11 +508,14 @@ async function readPluginHomeSummary({ ensureInit = false } = {}) {
       path: typeof r.path === 'string' && r.path ? r.path : fallback.path,
       initialized: Boolean(r.initialized),
       permissionsOk: Boolean(r.permissionsOk),
-      schemaVersion: Number(r.schemaVersion) || 1,
+      schemaVersion: Number(r.schemaVersion) || 2,
+      defaultVaultScope: String(r.defaultVaultScope || DEFAULT_VAULT_SCOPE),
       activeVaultProvider: String(r.activeVaultProvider || 'cindy-vault'),
       vaultMode: String(r.vaultMode || 'host-safe-storage'),
       vaultHealthy: Boolean(r.vaultHealthy),
       vaultKeys: r.vault && typeof r.vault.keys === 'object' ? r.vault.keys : null,
+      scopes: Array.isArray(r.scopes) ? r.scopes : [],
+      isolatedScopeCount: Number(r.isolatedScopeCount) || 0,
       ...(typeof r.vault?.detail === 'string' && r.vault.detail ? { vaultDetail: r.vault.detail } : {}),
     };
   } catch {
@@ -635,9 +695,12 @@ async function buildReadinessDiagnostics(cfg, args = {}) {
     initialized: Boolean(homeRaw.initialized),
     permissionsOk: Boolean(homeRaw.permissionsOk),
     schemaVersion: homeRaw.schemaVersion,
+    defaultVaultScope: homeRaw.defaultVaultScope || DEFAULT_VAULT_SCOPE,
     activeVaultProvider: homeRaw.activeVaultProvider,
     vaultMode: homeRaw.vaultMode,
     vaultHealthy: Boolean(homeRaw.vaultHealthy),
+    scopes: Array.isArray(homeRaw.scopes) ? homeRaw.scopes : [],
+    isolatedScopeCount: Number(homeRaw.isolatedScopeCount) || 0,
     ...(homeRaw.vaultDetail ? { vaultDetail: homeRaw.vaultDetail } : {}),
   };
 
@@ -755,6 +818,11 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
   const staticMapped = resolveGithubMachineStatic(effectiveCpus);
   const resolutionSpec = normalizeResolution(args.resolution || chosen?.resolution || cfg.default_resolution || DEFAULT_RESOLUTION) || DEFAULT_RESOLUTION;
 
+  const vaultMode = chosen?.vaultMode === 'isolated' ? 'isolated' : 'inherit';
+  const vaultScope = vaultMode === 'isolated'
+    ? validateIsolatedVaultScope(chosen?.vaultScope)
+    : DEFAULT_VAULT_SCOPE;
+
   return {
     id: chosen?.id || reqProfile || repo,
     label: chosen?.label || chosen?.id || repo,
@@ -771,12 +839,17 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     machineExplicit: explicitMachine,
     machine: explicitMachine || staticMapped.machine,
     location: String(args.location !== undefined ? args.location : chosen?.location || '').trim(),
+    secretsRepo: String(chosen?.secretsRepo || '').trim(),
+    secretsFile: String(chosen?.secretsFile || 'clouddive.yml').trim() || 'clouddive.yml',
+    vaultMode,
+    vaultScope,
+    vaultProviderMode: String(chosen?.vaultProviderMode || '').trim(),
     matchedBy,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Host Fetch & Backend APIs
+// Host Fetch & Isolated-Vault Scoped Proxy Channel
 // ---------------------------------------------------------------------------
 
 function classifyFetchFailure(res, backendHint) {
@@ -793,7 +866,50 @@ function classifyFetchFailure(res, backendHint) {
   return new PluginError(res?.errorCode || 'NETWORK_ERROR', msg || t('网络请求失败', 'Network request failed'));
 }
 
-async function hostFetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 30000, callId, backendHint = 'cnb' } = {}) {
+async function hostFetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 30000, callId, backendHint = 'cnb', vaultScope = '' } = {}) {
+  const cleanScope = String(vaultScope || '').trim();
+
+  // Isolated Vault scope: strictly route through Node Worker vault/proxy_fetch; NEVER fall back to global cindy.fetch!
+  if (cleanScope && cleanScope !== DEFAULT_VAULT_SCOPE) {
+    validateIsolatedVaultScope(cleanScope);
+    if (!cindy.node || typeof cindy.node.request !== 'function') {
+      throw new PluginError(
+        'VAULT_PROXY_UNAVAILABLE',
+        t(`隔离 Vault 域「${cleanScope}」需要 Node Worker 通道，当前不可用，拒绝回退到全局 Vault。`, `Isolated Vault scope '${cleanScope}' requires Node Worker proxy; refusing fallback to global Vault.`),
+      );
+    }
+    const clampedProxyMs = Math.max(1000, Math.min(115000, Number(timeoutMs) || 30000));
+    const res = await cindy.node.request({
+      method: 'vault/proxy_fetch',
+      params: {
+        vaultScope: cleanScope,
+        url,
+        method,
+        headers,
+        ...(body !== undefined ? { body: typeof body === 'string' ? body : JSON.stringify(body) } : {}),
+        timeoutMs: clampedProxyMs,
+      },
+      timeoutMs: Math.min(120000, Math.max(clampedProxyMs + 5000, 30000)),
+    });
+    if (!res || !res.ok || !res.result) {
+      const errMsg = String(res?.message || t(`隔离 Vault 域「${cleanScope}」请求失败`, `Isolated Vault scope '${cleanScope}' request failed`));
+      const isMissing = /missing required|VAULT_SECRET_MISSING|VAULT_SCOPE_NOT_FOUND|does not exist/i.test(errMsg);
+      throw new PluginError(
+        isMissing ? 'VAULT_SECRET_MISSING' : res?.errorCode || 'VAULT_PROXY_ERROR',
+        errMsg,
+      );
+    }
+    const rawBody = String(res.result.body || '');
+    const parsed = safeJsonParse(rawBody);
+    return {
+      status: Number(res.result.status || 0),
+      headers: res.result.headers || {},
+      data: parsed !== null ? parsed : { raw: rawBody.slice(0, 600) },
+      rawBody,
+    };
+  }
+
+  // Global inherit scope: identical to v1.3.0 cindy.fetch path
   const req = { url, method, headers, timeoutMs };
   if (body !== undefined) {
     req.body = typeof body === 'string' ? body : JSON.stringify(body);
@@ -812,7 +928,7 @@ async function hostFetchJson(url, { method = 'GET', headers = {}, body, timeoutM
   };
 }
 
-async function cnbApi(method, apiPath, { body, timeoutMs = 30000, callId } = {}) {
+async function cnbApi(method, apiPath, { body, timeoutMs = 30000, callId, vaultScope = '' } = {}) {
   const headers = { Accept: 'application/vnd.cnb.api+json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   return hostFetchJson(`${CNB_API_BASE}${apiPath}`, {
@@ -822,10 +938,11 @@ async function cnbApi(method, apiPath, { body, timeoutMs = 30000, callId } = {})
     timeoutMs,
     callId,
     backendHint: 'cnb',
+    vaultScope,
   });
 }
 
-async function githubApi(method, apiPath, { body, timeoutMs = 30000, callId } = {}) {
+async function githubApi(method, apiPath, { body, timeoutMs = 30000, callId, vaultScope = '' } = {}) {
   const headers = {
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
@@ -838,10 +955,11 @@ async function githubApi(method, apiPath, { body, timeoutMs = 30000, callId } = 
     timeoutMs,
     callId,
     backendHint: 'github',
+    vaultScope,
   });
 }
 
-async function gatewayApi(baseUrl, method, apiPath, { body, headers = {}, timeoutMs = 30000, callId } = {}) {
+async function gatewayApi(baseUrl, method, apiPath, { body, headers = {}, timeoutMs = 30000, callId, vaultScope = '' } = {}) {
   const cleanBase = assertValidGatewayUrl(baseUrl);
   const reqHeaders = { ...headers };
   if (body !== undefined && !reqHeaders['Content-Type']) {
@@ -854,6 +972,7 @@ async function gatewayApi(baseUrl, method, apiPath, { body, headers = {}, timeou
     timeoutMs,
     callId,
     backendHint: 'gateway',
+    vaultScope,
   });
 }
 
@@ -902,14 +1021,14 @@ function splitGithubRepo(repo) {
   return [encodeURIComponent(parts[0]), encodeURIComponent(parts[1])];
 }
 
-async function resolveGithubMachineForCpus(repo, targetCpus, { location = '', callId } = {}) {
+async function resolveGithubMachineForCpus(repo, targetCpus, { location = '', callId, vaultScope = '' } = {}) {
   const want = normalizeCpus(targetCpus, 4);
   try {
     const [owner, name] = splitGithubRepo(repo);
     const basePath = `/repos/${owner}/${name}/codespaces/machines`;
     const paths = location ? [`${basePath}?location=${encodeURIComponent(location)}`, basePath] : [basePath];
     for (const p of paths) {
-      const res = await githubApi('GET', p, { timeoutMs: 12000, callId });
+      const res = await githubApi('GET', p, { timeoutMs: 12000, callId, vaultScope });
       if (res.status !== 200 || !Array.isArray(res.data?.machines) || res.data.machines.length === 0) continue;
       const candidates = res.data.machines
         .filter((m) => m && typeof m.name === 'string' && Number.isInteger(m.cpus) && m.cpus >= want)
@@ -927,12 +1046,12 @@ async function resolveGithubMachineForCpus(repo, targetCpus, { location = '', ca
   return resolveGithubMachineStatic(want);
 }
 
-async function updateGithubDevcontainerResolution(repo, branch, resolution, { callId } = {}) {
+async function updateGithubDevcontainerResolution(repo, branch, resolution, { callId, vaultScope = '' } = {}) {
   const cleanRes = normalizeResolution(resolution);
   const [owner, name] = splitGithubRepo(repo);
   const ref = String(branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
   const contentPath = `/repos/${owner}/${name}/contents/.devcontainer/devcontainer.json`;
-  const getRes = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(ref)}`, { callId });
+  const getRes = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(ref)}`, { callId, vaultScope });
   if (getRes.status !== 200 || !getRes.data?.content || !getRes.data?.sha) {
     return { updated: false, skipped: true, reason: `HTTP ${getRes.status}` };
   }
@@ -949,6 +1068,7 @@ async function updateGithubDevcontainerResolution(repo, branch, resolution, { ca
       branch: ref,
     },
     callId,
+    vaultScope,
   });
   if (![200, 201].includes(putRes.status)) {
     throw new PluginError('DEVCONTAINER_UPDATE_FAILED', t(`更新 .devcontainer/devcontainer.json 失败（HTTP ${putRes.status}）。`, `Failed to update .devcontainer/devcontainer.json (HTTP ${putRes.status}).`));
@@ -957,13 +1077,14 @@ async function updateGithubDevcontainerResolution(repo, branch, resolution, { ca
 }
 
 async function verifyPrivateRepo(target, callId) {
+  const vaultScope = getIsolatedVaultScope(target);
   if (target.backend === 'github') {
     const [owner, name] = splitGithubRepo(target.repo);
-    const res = await githubApi('GET', `/repos/${owner}/${name}`, { callId });
+    const res = await githubApi('GET', `/repos/${owner}/${name}`, { callId, vaultScope });
     if (res.status === 401 || res.status === 403) {
       throw new PluginError(
         'GITHUB_AUTH_FAILED',
-        t(`GitHub 鉴权失败（HTTP ${res.status}），请确认 gh CLI 已授 repo/codespace 权限或在插件设置填入有效 PAT。`, `GitHub auth failed (HTTP ${res.status}). Ensure gh CLI has repo & codespace scopes or configure a PAT in Settings.`),
+        t(`GitHub 鉴权失败（HTTP ${res.status}），请确认${vaultScope ? `隔离 Vault「${vaultScope}」中的 GitHub PAT` : ' gh CLI 已授 repo/codespace 权限或在插件设置填入有效 PAT'}。`, `GitHub auth failed (HTTP ${res.status}). Verify ${vaultScope ? `GitHub PAT in isolated Vault '${vaultScope}'` : 'gh CLI scopes or PAT in Settings'}.`),
       );
     }
     if (res.status !== 200) {
@@ -978,11 +1099,11 @@ async function verifyPrivateRepo(target, callId) {
     return { private: true, visibility: 'private', defaultBranch: res.data?.default_branch || 'main' };
   }
 
-  const res = await cnbApi('GET', `/${encodeSlugPath(target.repo)}`, { callId });
+  const res = await cnbApi('GET', `/${encodeSlugPath(target.repo)}`, { callId, vaultScope });
   if (res.status === 401 || res.status === 403) {
     throw new PluginError(
       'CNB_AUTH_FAILED',
-      t(`CNB 鉴权失败（HTTP ${res.status}），请检查插件设置中的 CNB_TOKEN 是否有效且包含所需权限。`, `CNB auth failed (HTTP ${res.status}). Verify cnb_token and its scopes in Settings.`),
+      t(`CNB 鉴权失败（HTTP ${res.status}），请检查${vaultScope ? `隔离 Vault「${vaultScope}」中的 CNB_TOKEN` : '插件设置中的 CNB_TOKEN'}是否有效且包含所需权限。`, `CNB auth failed (HTTP ${res.status}). Verify cnb_token ${vaultScope ? `in isolated Vault '${vaultScope}'` : 'in Settings'}.`),
     );
   }
   if (res.status !== 200) {
@@ -999,13 +1120,14 @@ async function verifyPrivateRepo(target, callId) {
 }
 
 async function listRunningWorkspaces(target, callId) {
+  const vaultScope = getIsolatedVaultScope(target);
   if (target.backend === 'github') {
     const [owner, name] = splitGithubRepo(target.repo);
-    const res = await githubApi('GET', `/repos/${owner}/${name}/codespaces`, { callId });
+    const res = await githubApi('GET', `/repos/${owner}/${name}/codespaces`, { callId, vaultScope });
     if (res.status === 401 || res.status === 403) {
       throw new PluginError(
         'GITHUB_AUTH_FAILED',
-        t(`GitHub Codespaces 鉴权失败（HTTP ${res.status}），请执行 gh auth refresh -s codespace 或更新 PAT。`, `GitHub Codespaces auth failed (HTTP ${res.status}). Run gh auth refresh -s codespace or update PAT.`),
+        t(`GitHub Codespaces 鉴权失败（HTTP ${res.status}），请${vaultScope ? `更新隔离 Vault「${vaultScope}」中的 PAT` : '执行 gh auth refresh -s codespace 或更新 PAT'}。`, `GitHub Codespaces auth failed (HTTP ${res.status}).`),
       );
     }
     if (res.status !== 200) {
@@ -1032,11 +1154,11 @@ async function listRunningWorkspaces(target, callId) {
   }
 
   const slugQ = encodeURIComponent(target.repo);
-  const res = await cnbApi('GET', `/workspace/list?slug=${slugQ}&status=running&page_size=20`, { callId });
+  const res = await cnbApi('GET', `/workspace/list?slug=${slugQ}&status=running&page_size=20`, { callId, vaultScope });
   if (res.status === 401 || res.status === 403) {
     throw new PluginError(
       'CNB_AUTH_FAILED',
-      t(`CNB 鉴权失败（HTTP ${res.status}），请确认插件设置中的 CNB_TOKEN 含 account-engage:rw 权限。`, `CNB auth failed (HTTP ${res.status}). Ensure cnb_token includes account-engage:rw.`),
+      t(`CNB 鉴权失败（HTTP ${res.status}），请确认${vaultScope ? `隔离 Vault「${vaultScope}」中的` : '插件设置中的'} CNB_TOKEN 含 account-engage:rw 权限。`, `CNB auth failed (HTTP ${res.status}). Ensure cnb_token includes account-engage:rw.`),
     );
   }
   if (res.status !== 200) {
@@ -1073,7 +1195,7 @@ async function resolveActiveWorkspace(target, callId) {
   return active;
 }
 
-async function syncAutoOverlayToGateway(baseUrl, desiredAutoOverlay, currentValue, callId) {
+async function syncAutoOverlayToGateway(baseUrl, desiredAutoOverlay, currentValue, callId, vaultScope = '') {
   const want = desiredAutoOverlay !== false;
   if (typeof currentValue === 'boolean' && currentValue === want) {
     return { synced: false, alreadyMatched: true, autoOverlay: want };
@@ -1083,6 +1205,7 @@ async function syncAutoOverlayToGateway(baseUrl, desiredAutoOverlay, currentValu
       body: { autoOverlay: want },
       timeoutMs: 10000,
       callId,
+      vaultScope,
     });
     if (res.status === 200 && res.data?.ok) {
       return { synced: true, autoOverlay: Boolean(res.data.autoOverlay) };
@@ -1252,8 +1375,8 @@ function renderHandoffCard({ callId, label, title, message, url, viewerUrl, stat
 </div>`;
 }
 
-async function mintViewerTicket(baseUrl, { mode, callId } = {}) {
-  const res = await gatewayApi(baseUrl, 'POST', '/viewer-ticket', { body: {}, timeoutMs: 25000, callId });
+async function mintViewerTicket(baseUrl, { mode, callId, vaultScope = '' } = {}) {
+  const res = await gatewayApi(baseUrl, 'POST', '/viewer-ticket', { body: {}, timeoutMs: 25000, callId, vaultScope });
   if (res.status !== 200 || !res.data?.viewerPath) {
     throw new PluginError('VIEWER_TICKET_FAILED', t(`签发 Viewer 票据失败（HTTP ${res.status}）。`, `Failed to mint viewer ticket (HTTP ${res.status}).`));
   }
@@ -1299,17 +1422,17 @@ async function openSidebarPreview(viewerUrl, sessionId) {
 // Zero-CLI Owner Discovery, Private Repo Init & Dynamic Spec Sync
 // ---------------------------------------------------------------------------
 
-async function opDiscoverOwner(backend, { callId } = {}) {
+async function opDiscoverOwner(backend, { callId, vaultScope = '' } = {}) {
   const b = backend === 'github' ? 'github' : 'cnb';
   if (b === 'github') {
-    const userRes = await githubApi('GET', '/user', { callId });
+    const userRes = await githubApi('GET', '/user', { callId, vaultScope });
     if (userRes.status !== 200 || !userRes.data?.login) {
       throw new PluginError('GITHUB_AUTH_FAILED', t(`无法读取 GitHub 账号信息（HTTP ${userRes.status}）。请先登录 gh CLI 或保存备用 PAT。`, `Failed to query GitHub user (HTTP ${userRes.status}).`));
     }
     const login = String(userRes.data.login).trim();
     const owners = [login];
     try {
-      const orgsRes = await githubApi('GET', '/user/orgs?per_page=30', { callId });
+      const orgsRes = await githubApi('GET', '/user/orgs?per_page=30', { callId, vaultScope });
       if (orgsRes.status === 200 && Array.isArray(orgsRes.data)) {
         for (const o of orgsRes.data) {
           const l = String(o?.login || '').trim();
@@ -1323,7 +1446,7 @@ async function opDiscoverOwner(backend, { callId } = {}) {
   const owners = [];
   let groupsError = '';
   try {
-    const gRes = await cnbApi('GET', '/user/groups?page=1&page_size=50', { callId });
+    const gRes = await cnbApi('GET', '/user/groups?page=1&page_size=50', { callId, vaultScope });
     if (gRes.status === 200) {
       const arr = Array.isArray(gRes.data) ? gRes.data : Array.isArray(gRes.data?.list) ? gRes.data.list : Array.isArray(gRes.data?.data) ? gRes.data.data : [];
       for (const g of arr) {
@@ -1338,7 +1461,7 @@ async function opDiscoverOwner(backend, { callId } = {}) {
   }
   if (owners.length === 0) {
     try {
-      const uRes = await cnbApi('GET', '/user', { callId });
+      const uRes = await cnbApi('GET', '/user', { callId, vaultScope });
       const uname = String(uRes.data?.username || uRes.data?.nickname || '').trim();
       if (uname) owners.push(uname);
     } catch {}
@@ -1352,12 +1475,12 @@ async function opDiscoverOwner(backend, { callId } = {}) {
   };
 }
 
-async function ensureCnbPrivateRepoExists(repoSlug, description, { callId } = {}) {
+async function ensureCnbPrivateRepoExists(repoSlug, description, { callId, vaultScope = '' } = {}) {
   const clean = normalizeRepoSlug(repoSlug);
   const lastSlash = clean.lastIndexOf('/');
   const owner = clean.slice(0, lastSlash);
   const name = clean.slice(lastSlash + 1);
-  const getRes = await cnbApi('GET', `/${encodeSlugPath(clean)}`, { callId });
+  const getRes = await cnbApi('GET', `/${encodeSlugPath(clean)}`, { callId, vaultScope });
   if (getRes.status === 200) {
     const vis = String(getRes.data?.visibility_level || getRes.data?.visibility || '').toLowerCase();
     if (vis !== 'private') {
@@ -1374,6 +1497,7 @@ async function ensureCnbPrivateRepoExists(repoSlug, description, { callId } = {}
   const createRes = await cnbApi('POST', `/${encodeSlugPath(owner)}/-/repos`, {
     body: { name, visibility: 'private', description: description || `CloudDive private repository (${name})` },
     callId,
+    vaultScope,
   });
   if (![200, 201].includes(createRes.status)) {
     throw new PluginError(
@@ -1402,24 +1526,87 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   const profileId = String(params.profileId || `${backend}-${repoLeaf}`).trim().slice(0, 64);
   const setDefault = params.setDefault !== false;
 
+  // Game-save Vault isolation rule: chosen ONLY on profile creation; never flipped on existing profiles!
+  const isIsolated = params.vaultMode === 'isolated' || params.isolateVault === true;
+  const vaultMode = isIsolated ? 'isolated' : 'inherit';
+  const vaultScope = isIsolated
+    ? validateIsolatedVaultScope(params.vaultScope || deriveVaultScopeSlug(profileId))
+    : DEFAULT_VAULT_SCOPE;
+  const vaultProviderMode = isIsolated
+    ? (params.vaultProviderMode === 'local-http' ? 'local-http' : 'file-encrypted')
+    : 'host-safe-storage';
+
+  const existingProfile = (Array.isArray(cfg.profiles) ? cfg.profiles : []).find((p) => p.id === profileId);
+  if (existingProfile) {
+    const prevMode = existingProfile.vaultMode === 'isolated' ? 'isolated' : 'inherit';
+    const prevScope = prevMode === 'isolated' ? existingProfile.vaultScope : DEFAULT_VAULT_SCOPE;
+    if (prevMode !== vaultMode || prevScope !== vaultScope) {
+      throw new PluginError(
+        'PROFILE_VAULT_IMMUTABLE',
+        t(
+          `档案「${profileId}」已绑定 ${prevMode === 'isolated' ? `独立 Vault (${prevScope})` : '全局 Vault'}，为防止存档密钥失配，不支持原地切换 Vault 归属；请改用新档案 ID 建档。`,
+          `Profile '${profileId}' is already bound to ${prevMode === 'isolated' ? `isolated Vault (${prevScope})` : 'global Vault'}. Create a new profile ID instead of switching Vault ownership in place.`,
+        ),
+      );
+    }
+  }
+
+  // Provision isolated local Vault scope strictly inside Node Worker (zero secrets in /kv or logs)
+  const effectiveScope = isIsolated ? vaultScope : '';
+  if (isIsolated) {
+    const initialSecrets = {};
+    const scopedToken = typeof params.vaultPlatformToken === 'string' ? params.vaultPlatformToken.trim() : '';
+    if (scopedToken) {
+      initialSecrets[backend === 'github' ? 'github_token' : 'cnb_token'] = scopedToken;
+    }
+    const initVaultRes = await cindy.node.request({
+      method: 'vault/init_scope',
+      params: {
+        scope: vaultScope,
+        mode: vaultProviderMode,
+        ...(vaultProviderMode === 'local-http'
+          ? {
+              endpoint: String(params.vaultEndpoint || '').trim(),
+              tokenEnv: String(params.vaultTokenEnv || '').trim(),
+              tokenHeader: String(params.vaultTokenHeader || 'X-Vault-Token').trim(),
+            }
+          : {
+              passphraseEnv: String(params.vaultPassphraseEnv || '').trim(),
+            }),
+        ...(Object.keys(initialSecrets).length > 0 ? { initialSecrets } : {}),
+        pluginVersion: PLUGIN_VERSION,
+      },
+      timeoutMs: 25000,
+    });
+    if (!initVaultRes?.ok) {
+      throw new PluginError(
+        'VAULT_INIT_FAILED',
+        initVaultRes?.message || t(`初始化局部独立 Vault 域「${vaultScope}」失败。`, `Failed to initialize isolated Vault scope '${vaultScope}'.`),
+      );
+    }
+  }
+
   if (backend === 'cnb') {
     const secretsRepo = normalizeRepoSlug(params.secretsRepo || `${owner}/secrets`);
-    const secretsFile = String(params.secretsFile || 'clouddive.yml').trim().replace(/^\/+/, '') || 'clouddive.yml';
+    const explicitFile = String(params.secretsFile || '').trim().replace(/^\/+/, '');
+    // Derive independent per-profile CNB secrets filename by default (e.g. clouddive-<id>.yml)
+    const secretsFile = explicitFile || deriveCnbSecretsFilename(profileId);
     const secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/main/${secretsFile}`;
 
     // 1. Verify or create private runner repo + private secrets repo
     const runnerRepoRes = await ensureCnbPrivateRepoExists(
       fullRepo,
       `CloudDive private desktop runner (${profileId})`,
-      { callId },
+      { callId, vaultScope: effectiveScope },
     );
     const secretsRepoRes = await ensureCnbPrivateRepoExists(
       secretsRepo,
       'CloudDive private secrets repository',
-      { callId },
+      { callId, vaultScope: effectiveScope },
     );
 
-    // 2. Sync CLOUDDIVE_API_TOKEN + CLOUDDIVE_ARCHIVE_KEY to private CNB secrets repo (Host injects secrets)
+    // 2. Sync CLOUDDIVE_API_TOKEN + CLOUDDIVE_ARCHIVE_KEY to private CNB secrets repo
+    //    For isolated scopes, Worker auto-generates & persists them inside vaults/<scope>/secrets.enc (plaintext never leaves Worker!)
     const syncRes = await cindy.node.request({
       method: 'cnb/sync_secrets',
       params: {
@@ -1428,6 +1615,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         branch: 'main',
         allowSlugs: [fullRepo],
         force: Boolean(params.force),
+        ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: true } : {}),
       },
       timeoutMs: 60000,
     });
@@ -1447,6 +1635,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         port: DEFAULT_PORT,
         stateTag: DEFAULT_STATE_TAG,
         image: DEFAULT_CNB_IMAGE,
+        ...(effectiveScope ? { vaultScope: effectiveScope } : {}),
       },
       timeoutMs: 60000,
     });
@@ -1454,7 +1643,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       throw new PluginError('CNB_BOOTSTRAP_FAILED', bootRes?.message || t('写入 CNB 私有仓启动模板失败。', 'Failed to bootstrap CNB runner repository files.'));
     }
 
-    // 4. Persist profile into /kv (zero secrets stored in /kv)
+    // 4. Persist non-secret profile metadata into /kv (zero secrets stored in /kv)
     const nextProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
     const entry = {
       id: profileId,
@@ -1468,6 +1657,9 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       resolution,
       secretsRepo,
       secretsFile,
+      vaultMode,
+      vaultScope,
+      vaultProviderMode,
       workdirBinding: String(params.workdirBinding || '').trim(),
       sessionBinding: String(params.sessionBinding || '').trim(),
       taskKindBinding: String(params.taskKindBinding || '').trim(),
@@ -1499,6 +1691,9 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       bootstrapFiles: bootRes.result?.written || [],
       cpus,
       resolution,
+      vaultMode,
+      vaultScope,
+      vaultProviderMode,
       defaultProfileId: nextDefault,
     };
   }
@@ -1507,7 +1702,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   const [ownerQ, nameQ] = splitGithubRepo(fullRepo);
   let repoCreated = false;
   let actualBranch = branch;
-  const checkRes = await githubApi('GET', `/repos/${ownerQ}/${nameQ}`, { callId });
+  const checkRes = await githubApi('GET', `/repos/${ownerQ}/${nameQ}`, { callId, vaultScope: effectiveScope });
   if (checkRes.status === 200) {
     if (checkRes.data?.private !== true) {
       throw new PluginError(
@@ -1517,7 +1712,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     }
     actualBranch = String(params.branch || checkRes.data?.default_branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
   } else if (checkRes.status === 404) {
-    const uRes = await githubApi('GET', '/user', { callId });
+    const uRes = await githubApi('GET', '/user', { callId, vaultScope: effectiveScope });
     if (uRes.status !== 200 || !uRes.data?.login) {
       throw new PluginError('GITHUB_AUTH_FAILED', t(`无法验证 GitHub 身份（HTTP ${uRes.status}）。请先登录 gh CLI 或保存备用 PAT。`, `Failed to authenticate with GitHub (HTTP ${uRes.status}).`));
     }
@@ -1531,6 +1726,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         description: `CloudDive isolated private desktop (${profileId})`,
       },
       callId,
+      vaultScope: effectiveScope,
     });
     if (![200, 201].includes(cRes.status)) {
       throw new PluginError(
@@ -1549,7 +1745,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
 
   // Write or update .devcontainer/devcontainer.json via GitHub Contents API
   const contentPath = `/repos/${ownerQ}/${nameQ}/contents/.devcontainer/devcontainer.json`;
-  const dcCheck = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(actualBranch)}`, { callId });
+  const dcCheck = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(actualBranch)}`, { callId, vaultScope: effectiveScope });
   let devcontainerWritten = false;
   if (dcCheck.status === 404) {
     const devText = renderDefaultDevcontainerJson({ port: DEFAULT_PORT, stateTag: DEFAULT_STATE_TAG, resolution });
@@ -1561,7 +1757,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     const attempts = repoCreated ? 3 : 1;
     let lastStatus = 0;
     for (let i = 0; i < attempts; i += 1) {
-      const pRes = await githubApi('PUT', contentPath, { body: putPayload, callId });
+      const pRes = await githubApi('PUT', contentPath, { body: putPayload, callId, vaultScope: effectiveScope });
       lastStatus = pRes.status;
       if ([200, 201].includes(pRes.status)) {
         devcontainerWritten = true;
@@ -1575,7 +1771,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       throw new PluginError('DEVCONTAINER_WRITE_FAILED', t(`写入 .devcontainer/devcontainer.json 失败（HTTP ${lastStatus}）。`, `Failed to write .devcontainer/devcontainer.json (HTTP ${lastStatus}).`));
     }
   } else if (dcCheck.status === 200) {
-    const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, { callId });
+    const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, { callId, vaultScope: effectiveScope });
     devcontainerWritten = Boolean(upd.updated);
   }
 
@@ -1584,7 +1780,10 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   try {
     const sRes = await cindy.node.request({
       method: 'github/sync_secrets',
-      params: { repo: fullRepo },
+      params: {
+        repo: fullRepo,
+        ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: true } : {}),
+      },
       timeoutMs: 45000,
     });
     if (sRes?.ok && sRes.result) {
@@ -1596,7 +1795,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     secretsSync.reason = err instanceof Error ? err.message : String(err);
   }
 
-  const mappedMachine = (await resolveGithubMachineForCpus(fullRepo, cpus, { location: params.location || '', callId })).machine;
+  const mappedMachine = (await resolveGithubMachineForCpus(fullRepo, cpus, { location: params.location || '', callId, vaultScope: effectiveScope })).machine;
   const nextProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
   const entry = {
     id: profileId,
@@ -1610,6 +1809,9 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     resolution,
     machine: String(params.machine || '').trim(),
     location: String(params.location || '').trim(),
+    vaultMode,
+    vaultScope,
+    vaultProviderMode,
     workdirBinding: String(params.workdirBinding || '').trim(),
     sessionBinding: String(params.sessionBinding || '').trim(),
     taskKindBinding: String(params.taskKindBinding || '').trim(),
@@ -1642,12 +1844,16 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     cpus,
     mappedMachine,
     resolution,
+    vaultMode,
+    vaultScope,
+    vaultProviderMode,
     defaultProfileId: nextDefault,
   };
 }
 
 async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const hasCpus = args.cpus !== undefined && args.cpus !== null && args.cpus !== '';
   const hasRes = args.resolution !== undefined && args.resolution !== null && String(args.resolution).trim() !== '';
   const hasMachine = args.machine !== undefined;
@@ -1656,7 +1862,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
   const nextRes = hasRes ? normalizeResolution(args.resolution) : target.resolutionSpec;
   const nextMachineExplicit = hasMachine ? String(args.machine || '').trim() : target.machineExplicit;
 
-  // Update profile in /kv if present
+  // Update profile in /kv if present (never mutates vaultMode / vaultScope)
   const profiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
   const pIdx = profiles.findIndex((p) => p.id === target.id);
   if (pIdx >= 0) {
@@ -1689,6 +1895,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
           branch: target.branch,
           ...(hasCpus ? { cpus: nextCpus } : {}),
           ...(hasRes ? { resolution: nextRes } : {}),
+          ...(vaultScope ? { vaultScope } : {}),
         },
         timeoutMs: 60000,
       });
@@ -1699,10 +1906,10 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
       repoChanges = Array.isArray(patchRes.result?.changes) ? patchRes.result.changes : [];
     }
   } else {
-    mappedMachine = nextMachineExplicit || (await resolveGithubMachineForCpus(target.repo, nextCpus, { location: target.location, callId })).machine;
+    mappedMachine = nextMachineExplicit || (await resolveGithubMachineForCpus(target.repo, nextCpus, { location: target.location, callId, vaultScope })).machine;
     if (hasRes) {
       try {
-        const dcRes = await updateGithubDevcontainerResolution(target.repo, target.branch, nextRes, { callId });
+        const dcRes = await updateGithubDevcontainerResolution(target.repo, target.branch, nextRes, { callId, vaultScope });
         repoFileUpdated = Boolean(dcRes.updated);
         if (repoFileUpdated) repoChanges.push('resolution');
       } catch (err) {
@@ -1714,7 +1921,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
   // If currently running and resolution changed, live-resize immediately under Xtigervnc!
   if (active && active.baseUrl && hasRes) {
     try {
-      const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId });
+      const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
       const health = hRes.status === 200 ? hRes.data || {} : {};
       const concreteRes = resolveConcreteResolution(nextRes, active.cpus || nextCpus);
       if (health.resolutionSwitchable && health.resolution !== concreteRes) {
@@ -1722,6 +1929,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
           body: { resolution: concreteRes },
           timeoutMs: 15000,
           callId,
+          vaultScope,
         });
         if (sw.status === 200 && sw.data?.ok) {
           liveResized = true;
@@ -1765,6 +1973,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
 
 async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const waitSec = Math.max(15, Math.min(300, Number(args.waitSeconds) || 180));
   const shouldOpen = args.openViewer !== undefined ? Boolean(args.openViewer) : cfg.viewer_open_mode !== 'card';
 
@@ -1803,18 +2012,18 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     const [owner, name] = splitGithubRepo(target.repo);
     // Sync non-default resolution into .devcontainer/devcontainer.json before cold boot if possible
     if (target.resolutionSpec) {
-      await updateGithubDevcontainerResolution(target.repo, target.branch, target.resolutionSpec, { callId }).catch(() => {});
+      await updateGithubDevcontainerResolution(target.repo, target.branch, target.resolutionSpec, { callId, vaultScope }).catch(() => {});
     }
     const desiredMachine = target.machineExplicit
       ? target.machineExplicit
-      : (await resolveGithubMachineForCpus(target.repo, target.cpus, { location: target.location, callId })).machine;
+      : (await resolveGithubMachineForCpus(target.repo, target.cpus, { location: target.location, callId, vaultScope })).machine;
     chosenMachine = desiredMachine;
 
     const stopped = all.find((c) => c.state === 'Shutdown');
     const stoppedMatchesMachine = Boolean(stopped && (!desiredMachine || !stopped.machine?.name || stopped.machine.name === desiredMachine));
     if (stopped && stopped.name && stoppedMatchesMachine) {
       sn = stopped.name;
-      const startRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(sn)}/start`, { callId, timeoutMs: 45000 });
+      const startRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(sn)}/start`, { callId, timeoutMs: 45000, vaultScope });
       if (![200, 201, 202].includes(startRes.status)) {
         throw new PluginError('UP_FAILED', t(`恢复 Codespace ${sn} 失败（HTTP ${startRes.status}）。`, `Failed to start Codespace ${sn} (HTTP ${startRes.status}).`));
       }
@@ -1827,7 +2036,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
         retention_period_minutes: 1440,
       };
       if (target.location) payload.location = target.location;
-      const createRes = await githubApi('POST', `/repos/${owner}/${name}/codespaces`, { body: payload, callId, timeoutMs: 45000 });
+      const createRes = await githubApi('POST', `/repos/${owner}/${name}/codespaces`, { body: payload, callId, timeoutMs: 45000, vaultScope });
       if (![200, 201, 202].includes(createRes.status) || !createRes.data?.name) {
         throw new PluginError('UP_FAILED', t(`创建 GitHub Codespace 失败（HTTP ${createRes.status}）。`, `Failed to create Codespace (HTTP ${createRes.status}).`));
       }
@@ -1838,7 +2047,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   } else {
     // Cold-starting CNB: best-effort sync .cnb.yml runner.cpus / CLOUDDIVE_RESOLUTION if differs from desired config
     try {
-      const fst = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(target.branch)}`, { callId });
+      const fst = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(target.branch)}`, { callId, vaultScope });
       let needsPatch = false;
       if (fst.status === 200 && fst.data?.content) {
         const rawYml = String(fst.data.encoding || 'base64').toLowerCase() === 'base64'
@@ -1854,7 +2063,13 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       if (needsPatch) {
         const pRes = await cindy.node.request({
           method: 'cnb/patch_spec',
-          params: { repo: target.repo, branch: target.branch, cpus: target.cpus, resolution: target.resolutionSpec },
+          params: {
+            repo: target.repo,
+            branch: target.branch,
+            cpus: target.cpus,
+            resolution: target.resolutionSpec,
+            ...(vaultScope ? { vaultScope } : {}),
+          },
           timeoutMs: 45000,
         });
         if (!pRes?.ok && pRes?.message) {
@@ -1867,6 +2082,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       body: { branch: target.branch },
       callId,
       timeoutMs: 45000,
+      vaultScope,
     });
     if (![200, 201].includes(startRes.status) || !startRes.data?.sn) {
       throw new PluginError('UP_FAILED', t(`启动 CNB 云桌面失败（HTTP ${startRes.status}）。`, `Failed to start CNB workspace (HTTP ${startRes.status}).`));
@@ -1900,7 +2116,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
         lastProgressAt = Date.now();
       }
       if (target.backend === 'github') {
-        const info = await githubApi('GET', `/user/codespaces/${encodeURIComponent(sn)}`, { callId });
+        const info = await githubApi('GET', `/user/codespaces/${encodeURIComponent(sn)}`, { callId, vaultScope });
         if (info.status === 200 && info.data) {
           const st = String(info.data.state || '');
           if (st === 'Available') {
@@ -1920,7 +2136,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
           baseUrl = hit.baseUrl;
           break;
         }
-        const binfo = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/build/status/${encodeURIComponent(sn)}`, { callId });
+        const binfo = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/build/status/${encodeURIComponent(sn)}`, { callId, vaultScope });
         if (binfo.status === 200 && ['error', 'failed', 'cancel'].includes(String(binfo.data?.status || ''))) {
           throw new PluginError('BOOT_FAILED', t(`CNB 构建 ${sn} 异常结束（status=${binfo.data?.status}）。`, `CNB build ${sn} failed (status=${binfo.data?.status}).`));
         }
@@ -1957,7 +2173,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       lastProgressAt = Date.now();
     }
     try {
-      const hRes = await gatewayApi(baseUrl, 'GET', '/health', { timeoutMs: 8000, callId });
+      const hRes = await gatewayApi(baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
       if (hRes.status === 200 && hRes.data?.ok && hRes.data?.ready) {
         health = hRes.data;
         if (health.chrome && health.viewer && (health.runtime === undefined || health.runtime)) {
@@ -1978,7 +2194,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
 
   let statusData = {};
   try {
-    const sRes = await gatewayApi(baseUrl, 'GET', '/status', { timeoutMs: 15000, callId });
+    const sRes = await gatewayApi(baseUrl, 'GET', '/status', { timeoutMs: 15000, callId, vaultScope });
     if (sRes.status === 200 && sRes.data && typeof sRes.data === 'object') {
       statusData = sRes.data;
     }
@@ -1994,6 +2210,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
         body: { resolution: desiredResolution },
         timeoutMs: 15000,
         callId,
+        vaultScope,
       });
       if (sw.status === 200 && sw.data?.ok) {
         health.resolution = sw.data.resolution || desiredResolution;
@@ -2010,9 +2227,10 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     cfg.auto_overlay !== false,
     statusData.autoOverlay,
     callId,
+    vaultScope,
   );
 
-  const ticket = await mintViewerTicket(baseUrl, { callId });
+  const ticket = await mintViewerTicket(baseUrl, { callId, vaultScope });
   let previewResult = null;
   if (shouldOpen) {
     previewResult = await openSidebarPreview(ticket.viewerUrl, sessionId);
@@ -2027,6 +2245,8 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     repo: target.repo,
     branch: target.branch,
     port: target.port,
+    vaultMode: target.vaultMode,
+    vaultScope: target.vaultScope,
     sn,
     baseUrl,
     viewerUrl: ticket.viewerUrl,
@@ -2061,6 +2281,8 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     profile: target.id,
     backend: target.backend,
     repo: target.repo,
+    vaultMode: target.vaultMode,
+    vaultScope: target.vaultScope,
     startedNew,
     sn,
     baseUrl,
@@ -2085,6 +2307,7 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
   const diag = await buildReadinessDiagnostics(cfg, args);
   const profileSummaries = (cfg.profiles || []).map((p) => {
     const effCpus = normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4);
+    const vMode = p.vaultMode === 'isolated' ? 'isolated' : 'inherit';
     return {
       id: p.id,
       label: p.label || p.id,
@@ -2094,6 +2317,11 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
       resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
       cpus: effCpus,
       machine: p.machine || (p.backend === 'github' ? resolveGithubMachineStatic(effCpus).machine : ''),
+      secretsRepo: p.secretsRepo || '',
+      secretsFile: p.secretsFile || 'clouddive.yml',
+      vaultMode: vMode,
+      vaultScope: vMode === 'isolated' ? (p.vaultScope || '') : DEFAULT_VAULT_SCOPE,
+      vaultProviderMode: p.vaultProviderMode || (vMode === 'isolated' ? 'file-encrypted' : 'host-safe-storage'),
       workdirBinding: p.workdirBinding || '',
       sessionBinding: p.sessionBinding || '',
       taskKindBinding: p.taskKindBinding || '',
@@ -2123,6 +2351,7 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
     throw err;
   }
 
+  const vaultScope = getIsolatedVaultScope(target);
   const { running } = await listRunningWorkspaces(target, callId);
   const workspaces = [];
   for (const w of running) {
@@ -2136,13 +2365,13 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
     };
     if (w.baseUrl) {
       try {
-        const hRes = await gatewayApi(w.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId });
+        const hRes = await gatewayApi(w.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
         if (hRes.status === 200) entry.health = hRes.data;
       } catch (err) {
         entry.healthError = err instanceof Error ? err.message : String(err);
       }
       try {
-        const sRes = await gatewayApi(w.baseUrl, 'GET', '/status', { timeoutMs: 10000, callId });
+        const sRes = await gatewayApi(w.baseUrl, 'GET', '/status', { timeoutMs: 10000, callId, vaultScope });
         if (sRes.status === 200) entry.gatewayStatus = sRes.data;
       } catch (err) {
         entry.statusError = err instanceof Error ? err.message : String(err);
@@ -2165,6 +2394,11 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
     profile: target.id,
     backend: target.backend,
     repo: target.repo,
+    vaultMode: target.vaultMode,
+    vaultScope: target.vaultScope,
+    vaultProviderMode: target.vaultProviderMode || (target.vaultMode === 'isolated' ? 'file-encrypted' : 'host-safe-storage'),
+    secretsRepo: target.secretsRepo || '',
+    secretsFile: target.secretsFile || 'clouddive.yml',
     cpus: target.cpus,
     machine: target.backend === 'github' ? target.machine : '',
     defaultResolution: target.resolution || DEFAULT_RESOLUTION,
@@ -2181,14 +2415,15 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
 
 async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const active = await resolveActiveWorkspace(target, callId);
-  const ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId });
+  const ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId, vaultScope });
   const openInSidebar = args.openInSidebar !== false;
   const preview = openInSidebar ? await openSidebarPreview(ticket.viewerUrl, sessionId) : null;
 
   let health = {};
   try {
-    const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId });
+    const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
     if (hRes.status === 200) health = hRes.data || {};
   } catch {}
 
@@ -2200,6 +2435,8 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = 
       repo: target.repo,
       branch: target.branch,
       port: target.port,
+      vaultMode: target.vaultMode,
+      vaultScope: target.vaultScope,
       sn: active.sn,
       baseUrl: active.baseUrl,
       viewerUrl: ticket.viewerUrl,
@@ -2241,6 +2478,7 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = 
 async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   const url = normalizeBrowseUrl(args.url);
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   let active = null;
   let startedNew = false;
 
@@ -2265,6 +2503,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
       body: { action: 'goto', url },
       timeoutMs: 45000,
       callId,
+      vaultScope,
     });
     if (navRes.status === 200 && navRes.data?.ok) {
       navOk = true;
@@ -2279,6 +2518,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
         body: { url, newTab: false },
         timeoutMs: 45000,
         callId,
+        vaultScope,
       });
       if (openRes.status === 200 && openRes.data?.ok) {
         navOk = true;
@@ -2293,6 +2533,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
       body: { args: { action: 'open', url, include_context: false } },
       timeoutMs: 45000,
       callId,
+      vaultScope,
     });
     if (bRes.status === 200 && bRes.data?.ok !== false) {
       navOk = true;
@@ -2301,7 +2542,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
     }
   }
 
-  const ticket = await mintViewerTicket(active.baseUrl, { callId });
+  const ticket = await mintViewerTicket(active.baseUrl, { callId, vaultScope });
   const preview = await openSidebarPreview(ticket.viewerUrl, sessionId);
   void publishStatusbarContribution({ running: true, backend: target.backend, label: target.label });
 
@@ -2323,6 +2564,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
 
 async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   let active;
   let startedNew = false;
   try {
@@ -2343,13 +2585,15 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
       body: { args: { action: 'open', url: targetUrl } },
       timeoutMs: 60000,
       callId,
+      vaultScope,
     });
     if (nav.status === 409) {
-      await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: 'agent' }, callId });
+      await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: 'agent' }, callId, vaultScope });
       await gatewayApi(active.baseUrl, 'POST', '/browser', {
         body: { args: { action: 'open', url: targetUrl } },
         timeoutMs: 60000,
         callId,
+        vaultScope,
       });
     }
   }
@@ -2363,9 +2607,10 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
   await gatewayApi(active.baseUrl, 'POST', '/overlay', {
     body: { type: 'callout', id: handoffId, tone: 'warning', position: 'top', title, text: message, ttlMs: 0 },
     callId,
+    vaultScope,
   });
-  const ctrlRes = await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: 'user' }, callId });
-  const ticket = await mintViewerTicket(active.baseUrl, { callId });
+  const ctrlRes = await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: 'user' }, callId, vaultScope });
+  const ticket = await mintViewerTicket(active.baseUrl, { callId, vaultScope });
 
   const openSidebar = cfg.auto_open_on_handoff !== false;
   const preview = openSidebar ? await openSidebarPreview(ticket.viewerUrl, sessionId) : null;
@@ -2382,6 +2627,8 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
       repo: target.repo,
       branch: target.branch,
       port: target.port,
+      vaultMode: target.vaultMode,
+      vaultScope: target.vaultScope,
       sn: active.sn,
       baseUrl: active.baseUrl,
       viewerUrl: ticket.viewerUrl,
@@ -2425,7 +2672,7 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
         active.baseUrl,
         'GET',
         `/control/wait?until=agent&timeoutMs=${sliceMs}`,
-        { timeoutMs: sliceMs + 10000, callId },
+        { timeoutMs: sliceMs + 10000, callId, vaultScope },
       );
       if (waitRes.status === 200 && waitRes.data) {
         lastControl = waitRes.data;
@@ -2441,13 +2688,14 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
 
   if (matched) {
     try {
-      await gatewayApi(active.baseUrl, 'DELETE', `/overlay?id=${encodeURIComponent(handoffId)}`, { callId });
+      await gatewayApi(active.baseUrl, 'DELETE', `/overlay?id=${encodeURIComponent(handoffId)}`, { callId, vaultScope });
     } catch {}
     try {
       const ev = await gatewayApi(active.baseUrl, 'POST', '/browser', {
         body: { args: { action: 'evaluate', script: 'null', observe_current: true } },
         timeoutMs: 12000,
         callId,
+        vaultScope,
       });
       if (ev.status === 200 && ev.data?.result) {
         pageInfo = { url: ev.data.result.url || '', title: ev.data.result.title || '' };
@@ -2490,11 +2738,12 @@ async function opWebSearch(cfg, args = {}, { callId, sessionCtx } = {}) {
   const query = String(args.query || '').trim();
   if (!query) throw new PluginError('INVALID_ARGS', t('请提供非空搜索关键词 query。', 'query must be non-empty.'));
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const active = await resolveActiveWorkspace(target, callId);
   const limit = Math.max(1, Math.min(10, Number(args.limit) || 6));
   const body = { query, limit };
   if (args.quiet || cfg.auto_overlay === false) body.quiet = true;
-  const res = await gatewayApi(active.baseUrl, 'POST', '/web-search', { body, timeoutMs: 30000, callId });
+  const res = await gatewayApi(active.baseUrl, 'POST', '/web-search', { body, timeoutMs: 30000, callId, vaultScope });
   if (res.status !== 200) {
     throw new PluginError('SEARCH_FAILED', t(`网关搜索失败（HTTP ${res.status}）。`, `Gateway web search failed (HTTP ${res.status}).`));
   }
@@ -2503,6 +2752,7 @@ async function opWebSearch(cfg, args = {}, { callId, sessionCtx } = {}) {
 
 async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const active = await resolveActiveWorkspace(target, callId);
   const payload = { ...args };
   delete payload.profile;
@@ -2513,8 +2763,9 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   }
   const res = await gatewayApi(active.baseUrl, 'POST', '/browser', {
     body: { args: payload },
-    timeoutMs: 180000,
+    timeoutMs: vaultScope ? 115000 : 180000,
     callId,
+    vaultScope,
   });
   if (res.status === 409) {
     throw new PluginError(
@@ -2528,7 +2779,8 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   }
   const out = res.data || {};
   const resultObj = out.result && typeof out.result === 'object' ? out.result : out;
-  if (resultObj.screenshot) {
+  // Never call cindy.fetch({ as: 'media' }) for isolated Vault scopes (would inject global Cindy vault token!)
+  if (resultObj.screenshot && !vaultScope) {
     const media = await fetchGatewayScreenshotAsMedia(active.baseUrl, resultObj.screenshot, {
       callId,
       label: `CloudDive browser ${payload.action || 'screenshot'}`,
@@ -2542,6 +2794,7 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
 
 async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const active = await resolveActiveWorkspace(target, callId);
   const payload = { ...args };
   delete payload.profile;
@@ -2552,8 +2805,9 @@ async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
   }
   const res = await gatewayApi(active.baseUrl, 'POST', '/desktop', {
     body: { args: payload },
-    timeoutMs: 180000,
+    timeoutMs: vaultScope ? 115000 : 180000,
     callId,
+    vaultScope,
   });
   if (res.status === 409) {
     throw new PluginError(
@@ -2567,7 +2821,7 @@ async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
   }
   const out = res.data || {};
   const resultObj = out.result && typeof out.result === 'object' ? out.result : out;
-  if (resultObj.screenshot) {
+  if (resultObj.screenshot && !vaultScope) {
     const media = await fetchGatewayScreenshotAsMedia(active.baseUrl, resultObj.screenshot, {
       callId,
       label: `CloudDive desktop ${payload.action || 'screenshot'}`,
@@ -2583,12 +2837,14 @@ async function opExec(cfg, args = {}, { callId, sessionCtx } = {}) {
   const command = String(args.command || '').trim();
   if (!command) throw new PluginError('INVALID_ARGS', t('请提供要执行的非空 command。', 'command must be non-empty.'));
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   const active = await resolveActiveWorkspace(target, callId);
   const timeoutSec = Math.max(1, Math.min(300, Number(args.timeoutSeconds) || 120));
   const res = await gatewayApi(active.baseUrl, 'POST', '/exec', {
     body: { command, cwd: args.cwd || '/workspace', timeoutMs: timeoutSec * 1000 },
-    timeoutMs: Math.min(320000, (timeoutSec + 20) * 1000),
+    timeoutMs: vaultScope ? Math.min(115000, (timeoutSec + 10) * 1000) : Math.min(320000, (timeoutSec + 20) * 1000),
     callId,
+    vaultScope,
   });
   if (res.status !== 200) {
     throw new PluginError('EXEC_FAILED', t(`容器命令执行失败（HTTP ${res.status}）。`, `Container exec failed (HTTP ${res.status}).`));
@@ -2597,10 +2853,12 @@ async function opExec(cfg, args = {}, { callId, sessionCtx } = {}) {
 }
 
 async function opSave(target, active, { force = false, restartChrome = true, willShutdown = false, reason = 'manual', callId } = {}) {
+  const vaultScope = getIsolatedVaultScope(target);
   const res = await gatewayApi(active.baseUrl, 'POST', '/save', {
     body: { reason, force: Boolean(force), restartChrome: Boolean(restartChrome), willShutdown: Boolean(willShutdown) },
-    timeoutMs: 180000,
+    timeoutMs: vaultScope ? 115000 : 180000,
     callId,
+    vaultScope,
   });
   if (res.status !== 200 || !res.data?.ok) {
     throw new PluginError(
@@ -2613,6 +2871,7 @@ async function opSave(target, active, { force = false, restartChrome = true, wil
 }
 
 async function opDown(target, { noSave = false, force = false, callId } = {}) {
+  const vaultScope = getIsolatedVaultScope(target);
   const { running } = await listRunningWorkspaces(target, callId);
   if (running.length === 0) {
     restartRequiredProfiles.delete(target.id);
@@ -2626,16 +2885,16 @@ async function opDown(target, { noSave = false, force = false, callId } = {}) {
     }
     sendProgress(callId, 2, 2, t(`正在停止并销毁 ${w.sn}…`, `Stopping and destroying ${w.sn}…`));
     if (target.backend === 'github') {
-      const delRes = await githubApi('DELETE', `/user/codespaces/${encodeURIComponent(w.sn)}`, { callId });
+      const delRes = await githubApi('DELETE', `/user/codespaces/${encodeURIComponent(w.sn)}`, { callId, vaultScope });
       if (![200, 202, 204].includes(delRes.status)) {
-        const stopRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(w.sn)}/stop`, { callId });
+        const stopRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(w.sn)}/stop`, { callId, vaultScope });
         if (![200, 202, 204].includes(stopRes.status)) {
           throw new PluginError('DOWN_FAILED', t(`销毁 Codespace ${w.sn} 失败（HTTP ${delRes.status}/${stopRes.status}）。`, `Failed to destroy Codespace ${w.sn}.`));
         }
       }
       stopped.push(w.sn);
     } else {
-      const stopRes = await cnbApi('POST', '/workspace/stop', { body: { sn: w.sn }, callId });
+      const stopRes = await cnbApi('POST', '/workspace/stop', { body: { sn: w.sn }, callId, vaultScope });
       if (![200, 204].includes(stopRes.status)) {
         throw new PluginError('DOWN_FAILED', t(`停止 CNB 实例 ${w.sn} 失败（HTTP ${stopRes.status}）。`, `Failed to stop CNB workspace ${w.sn}.`));
       }
@@ -2644,7 +2903,7 @@ async function opDown(target, { noSave = false, force = false, callId } = {}) {
         if (!cur.running.some((x) => x.sn === w.sn)) break;
         await sleep(1000);
       }
-      await cnbApi('POST', '/workspace/delete', { body: { sn: w.sn }, callId }).catch(() => {});
+      await cnbApi('POST', '/workspace/delete', { body: { sn: w.sn }, callId, vaultScope }).catch(() => {});
       stopped.push(w.sn);
     }
   }
@@ -2660,9 +2919,10 @@ async function opRestartWithSpec(cfg, args = {}, ctx = {}) {
 }
 
 async function opArchives(target, { callId } = {}) {
+  const vaultScope = getIsolatedVaultScope(target);
   if (target.backend === 'github') {
     const [owner, name] = splitGithubRepo(target.repo);
-    const res = await githubApi('GET', `/repos/${owner}/${name}/releases/tags/${encodeURIComponent(target.stateTag)}`, { callId });
+    const res = await githubApi('GET', `/repos/${owner}/${name}/releases/tags/${encodeURIComponent(target.stateTag)}`, { callId, vaultScope });
     if (res.status === 404) {
       return { ok: true, backend: 'github', repo: target.repo, tag: target.stateTag, archives: [] };
     }
@@ -2679,7 +2939,7 @@ async function opArchives(target, { callId } = {}) {
     };
   }
 
-  const res = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/releases?page=1&page_size=20`, { callId });
+  const res = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/releases?page=1&page_size=20`, { callId, vaultScope });
   if (res.status !== 200) {
     throw new PluginError('ARCHIVES_FAILED', t(`读取 CNB Release 存档失败（HTTP ${res.status}）。`, `Failed to read CNB archives (HTTP ${res.status}).`));
   }
@@ -2717,15 +2977,16 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
     id: 'plugin_home',
     ok: Boolean(diag.pluginHome.vaultHealthy),
     detail: t(
-      `目录 ${diag.pluginHome.path}（${diag.pluginHome.initialized ? '已初始化' : '待初始化'}）· Vault=${diag.pluginHome.activeVaultProvider}/${diag.pluginHome.vaultMode}（${diag.pluginHome.vaultHealthy ? '健康' : '异常'}）`,
-      `Home ${diag.pluginHome.path} (${diag.pluginHome.initialized ? 'initialized' : 'not initialized'}) · Vault=${diag.pluginHome.activeVaultProvider}/${diag.pluginHome.vaultMode} (${diag.pluginHome.vaultHealthy ? 'healthy' : 'unhealthy'})`,
+      `目录 ${diag.pluginHome.path}（${diag.pluginHome.initialized ? '已初始化' : '待初始化'}）· Vault=${diag.pluginHome.activeVaultProvider}/${diag.pluginHome.vaultMode}（${diag.pluginHome.vaultHealthy ? '健康' : '异常'}）${diag.pluginHome.isolatedScopeCount ? ` · 隔离域 ${diag.pluginHome.isolatedScopeCount} 个` : ''}`,
+      `Home ${diag.pluginHome.path} (${diag.pluginHome.initialized ? 'initialized' : 'not initialized'}) · Vault=${diag.pluginHome.activeVaultProvider}/${diag.pluginHome.vaultMode} (${diag.pluginHome.vaultHealthy ? 'healthy' : 'unhealthy'})${diag.pluginHome.isolatedScopeCount ? ` · ${diag.pluginHome.isolatedScopeCount} isolated scope(s)` : ''}`,
     ),
   });
 
   let target = null;
   try {
     target = resolveTargetProfile(cfg, args, sessionCtx);
-    checks.push({ id: 'profile', ok: true, detail: `${target.label} (${target.backend} · ${target.repo} · ${target.cpus}c · ${target.resolution})` });
+    const vTag = target.vaultMode === 'isolated' ? `isolated:${target.vaultScope}` : 'global';
+    checks.push({ id: 'profile', ok: true, detail: `${target.label} (${target.backend} · ${target.repo} · ${target.cpus}c · ${target.resolution} · vault=${vTag})` });
   } catch (err) {
     checks.push({ id: 'profile', ok: false, code: err.code || 'PROFILE_NOT_CONFIGURED', detail: diag.nextStep.summary });
     return {
@@ -2741,6 +3002,41 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
     };
   }
 
+  const vaultScope = getIsolatedVaultScope(target);
+  if (vaultScope) {
+    try {
+      const scRes = await cindy.node.request({
+        method: 'vault/scope_status',
+        params: { scope: vaultScope },
+        timeoutMs: 12000,
+      });
+      if (!scRes?.ok || !scRes.result) {
+        checks.push({
+          id: 'vault_scope',
+          ok: false,
+          code: 'VAULT_SCOPE_NOT_FOUND',
+          detail: scRes?.message || t(`隔离 Vault 域「${vaultScope}」不可用。`, `Isolated Vault scope '${vaultScope}' unavailable.`),
+        });
+      } else {
+        const sr = scRes.result;
+        const needKey = target.backend === 'github' ? 'github_token' : 'cnb_token';
+        const hasPlatform = Boolean(sr.keys?.[needKey]);
+        const hasGw = Boolean(sr.keys?.clouddive_api_token);
+        const scopeOk = Boolean(sr.healthy && hasPlatform && hasGw);
+        checks.push({
+          id: 'vault_scope',
+          ok: scopeOk,
+          detail: t(
+            `独立 Vault 域「${vaultScope}」（${sr.mode} · ${sr.healthy ? '健康' : '异常'}）· ${needKey}=${hasPlatform ? '✓' : '✗'} · 网关口令=${hasGw ? '✓' : '✗'} · 存档密钥=${sr.keys?.archive_key ? '✓' : '✗'}`,
+            `Isolated Vault '${vaultScope}' (${sr.mode} · ${sr.healthy ? 'healthy' : 'unhealthy'}) · ${needKey}=${hasPlatform ? 'ok' : 'missing'} · gateway=${hasGw ? 'ok' : 'missing'} · archiveKey=${sr.keys?.archive_key ? 'ok' : 'missing'}`,
+          ),
+        });
+      }
+    } catch (err) {
+      checks.push({ id: 'vault_scope', ok: false, code: err.code || 'VAULT_ERROR', detail: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   try {
     const priv = await verifyPrivateRepo(target, callId);
     checks.push({ id: 'repo_privacy', ok: true, detail: `${target.repo} (${priv.visibility})` });
@@ -2754,8 +3050,8 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
       checks.push({ id: 'workspace', ok: true, status: 'idle', detail: t('当前无运行中实例（按需唤醒）', 'No running workspace (on-demand)') });
     } else {
       const w = running[0];
-      const hRes = await gatewayApi(w.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId });
-      const sRes = await gatewayApi(w.baseUrl, 'GET', '/status', { timeoutMs: 8000, callId });
+      const hRes = await gatewayApi(w.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
+      const sRes = await gatewayApi(w.baseUrl, 'GET', '/status', { timeoutMs: 8000, callId, vaultScope });
       const gwOk = hRes.status === 200 && sRes.status === 200;
       checks.push({
         id: 'workspace',
@@ -2780,6 +3076,8 @@ async function opDoctor(cfg, args = {}, { callId, sessionCtx } = {}) {
     profile: target.id,
     backend: target.backend,
     repo: target.repo,
+    vaultMode: target.vaultMode,
+    vaultScope: target.vaultScope,
     pluginVersion: PLUGIN_VERSION,
     backends: diag.backends,
     secrets: diag.secrets,
@@ -2795,6 +3093,7 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   if (op === 'update_spec') return opUpdateSpec(cfg, args, { callId, sessionCtx });
 
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   if (op === 'archives') return opArchives(target, { callId });
   if (op === 'down') return opDown(target, { noSave: Boolean(args.noSave), force: Boolean(args.force), callId });
 
@@ -2806,7 +3105,7 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
     const cleanSpec = normalizeResolution(args.resolution);
     if (!cleanSpec) throw new PluginError('INVALID_ARGS', t('请提供目标分辨率 resolution（如 1920x1080）。', 'Provide target resolution (e.g. 1920x1080).'));
     const concreteRes = resolveConcreteResolution(cleanSpec, active.cpus || target.cpus);
-    const res = await gatewayApi(active.baseUrl, 'POST', '/resolution', { body: { resolution: concreteRes }, timeoutMs: 20000, callId });
+    const res = await gatewayApi(active.baseUrl, 'POST', '/resolution', { body: { resolution: concreteRes }, timeoutMs: 20000, callId, vaultScope });
     if (res.status === 501) {
       throw new PluginError('RESTART_REQUIRED', res.data?.error || t('当前 Xvfb 后端不支持热切，请调整设置后重启实例。', 'Live resize unavailable on Xvfb; restart required.'), res.data);
     }
@@ -2817,30 +3116,30 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   }
   if (op === 'control') {
     const owner = String(args.owner || 'status').trim().toLowerCase();
-    if (owner === 'status') return (await gatewayApi(active.baseUrl, 'GET', '/control', { callId })).data;
+    if (owner === 'status') return (await gatewayApi(active.baseUrl, 'GET', '/control', { callId, vaultScope })).data;
     if (owner !== 'user' && owner !== 'agent') {
       throw new PluginError('INVALID_ARGS', t('owner 只能为 status / user / agent。', 'owner must be status, user, or agent.'));
     }
-    return (await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: owner }, callId })).data;
+    return (await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: owner }, callId, vaultScope })).data;
   }
   if (op === 'overlay') {
     const ov = args.overlay && typeof args.overlay === 'object' ? args.overlay : { type: 'list' };
     const ovType = String(ov.type || 'list').toLowerCase();
-    if (ovType === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/overlay', { callId })).data;
+    if (ovType === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/overlay', { callId, vaultScope })).data;
     if (ovType === 'clear') {
       const q = ov.id ? `?id=${encodeURIComponent(ov.id)}` : '';
-      return (await gatewayApi(active.baseUrl, 'DELETE', `/overlay${q}`, { callId })).data;
+      return (await gatewayApi(active.baseUrl, 'DELETE', `/overlay${q}`, { callId, vaultScope })).data;
     }
-    return (await gatewayApi(active.baseUrl, 'POST', '/overlay', { body: ov, callId })).data;
+    return (await gatewayApi(active.baseUrl, 'POST', '/overlay', { body: ov, callId, vaultScope })).data;
   }
   if (op === 'packages') {
     const pAct = String(args.packageAction || 'list').toLowerCase();
-    if (pAct === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/packages', { callId })).data;
-    if (pAct === 'sync') return (await gatewayApi(active.baseUrl, 'POST', '/packages/sync', { body: {}, timeoutMs: 180000, callId })).data;
+    if (pAct === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/packages', { callId, vaultScope })).data;
+    if (pAct === 'sync') return (await gatewayApi(active.baseUrl, 'POST', '/packages/sync', { body: {}, timeoutMs: vaultScope ? 115000 : 180000, callId, vaultScope })).data;
     const specs = Array.isArray(args.specs) ? args.specs.map((s) => String(s).trim()).filter(Boolean) : [];
     if (specs.length === 0) throw new PluginError('INVALID_ARGS', t('请提供至少一个软件包 spec（如 apt:htop）。', 'Provide at least one package spec (e.g. apt:htop).'));
-    if (pAct === 'install') return (await gatewayApi(active.baseUrl, 'POST', '/packages/install', { body: { specs, persist: true }, timeoutMs: 180000, callId })).data;
-    if (pAct === 'remove') return (await gatewayApi(active.baseUrl, 'POST', '/packages/remove', { body: { specs, uninstall: false }, timeoutMs: 120000, callId })).data;
+    if (pAct === 'install') return (await gatewayApi(active.baseUrl, 'POST', '/packages/install', { body: { specs, persist: true }, timeoutMs: vaultScope ? 115000 : 180000, callId, vaultScope })).data;
+    if (pAct === 'remove') return (await gatewayApi(active.baseUrl, 'POST', '/packages/remove', { body: { specs, uninstall: false }, timeoutMs: vaultScope ? 115000 : 120000, callId, vaultScope })).data;
     throw new PluginError('INVALID_ARGS', `Unknown packageAction: ${pAct}`);
   }
   if (op === 'files') {
@@ -2866,6 +3165,7 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
         headers: { 'Content-Type': 'application/octet-stream' },
         timeoutMs: 60000,
         callId,
+        vaultScope,
       });
       if (putRes.status < 200 || putRes.status >= 300) {
         throw new PluginError('UPLOAD_FAILED', t(`上传失败（HTTP ${putRes.status}）。`, `Upload failed (HTTP ${putRes.status}).`));
@@ -2879,6 +3179,7 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
       const dlRes = await gatewayApi(active.baseUrl, 'GET', `/file?path=${encodeURIComponent(remotePath)}`, {
         timeoutMs: 60000,
         callId,
+        vaultScope,
       });
       if (dlRes.status !== 200) {
         throw new PluginError('DOWNLOAD_FAILED', t(`下载失败（HTTP ${dlRes.status}）。`, `Download failed (HTTP ${dlRes.status}).`));
@@ -2915,17 +3216,22 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
     session_id: args.sessionId || '',
     workdir: args.workingDir || '',
   };
-  const profiles = (cfg.profiles || []).map((p) => ({
-    id: p.id,
-    label: p.label || p.id,
-    backend: p.backend || 'cnb',
-    repo: p.repo,
-    cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
-    resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
-    isDefault: p.id === cfg.defaultProfileId,
-    restartRequired: restartRequiredProfiles.has(p.id),
-    sessionBinding: p.sessionBinding || '',
-  }));
+  const profiles = (cfg.profiles || []).map((p) => {
+    const vMode = p.vaultMode === 'isolated' ? 'isolated' : 'inherit';
+    return {
+      id: p.id,
+      label: p.label || p.id,
+      backend: p.backend || 'cnb',
+      repo: p.repo,
+      cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+      resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
+      vaultMode: vMode,
+      vaultScope: vMode === 'isolated' ? (p.vaultScope || '') : DEFAULT_VAULT_SCOPE,
+      isDefault: p.id === cfg.defaultProfileId,
+      restartRequired: restartRequiredProfiles.has(p.id),
+      sessionBinding: p.sessionBinding || '',
+    };
+  });
 
   if (profiles.length === 0) {
     return {
@@ -2940,6 +3246,7 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   }
 
   const target = resolveTargetProfile(cfg, { profile: args.profile }, effectiveCtx);
+  const vaultScope = getIsolatedVaultScope(target);
   let ws = null;
   let health = null;
   let gatewayStatus = null;
@@ -2950,8 +3257,8 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
       ws = running[0];
       if (ws.baseUrl) {
         const [hRes, sRes] = await Promise.all([
-          gatewayApi(ws.baseUrl, 'GET', '/health', { timeoutMs: 6000, callId }).catch(() => null),
-          gatewayApi(ws.baseUrl, 'GET', '/status', { timeoutMs: 6000, callId }).catch(() => null),
+          gatewayApi(ws.baseUrl, 'GET', '/health', { timeoutMs: 6000, callId, vaultScope }).catch(() => null),
+          gatewayApi(ws.baseUrl, 'GET', '/status', { timeoutMs: 6000, callId, vaultScope }).catch(() => null),
         ]);
         if (hRes?.status === 200) health = hRes.data;
         if (sRes?.status === 200) gatewayStatus = sRes.data;
@@ -2976,6 +3283,8 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
       label: target.label,
       backend: target.backend,
       repo: target.repo,
+      vaultMode: target.vaultMode,
+      vaultScope: target.vaultScope,
       cpus: Number(gatewayStatus?.cpus || target.cpus || 4),
       resolution: health?.resolution || gatewayStatus?.resolution || target.resolution,
       resolutionSwitchable: Boolean(health?.resolutionSwitchable),
@@ -3073,11 +3382,14 @@ async function handleCardAction(msg) {
     branch: cardCtx.branch || DEFAULT_BRANCH,
     port: cardCtx.port || DEFAULT_PORT,
     stateTag: DEFAULT_STATE_TAG,
+    vaultMode: cardCtx.vaultMode === 'isolated' ? 'isolated' : 'inherit',
+    vaultScope: cardCtx.vaultMode === 'isolated' ? cardCtx.vaultScope : DEFAULT_VAULT_SCOPE,
   };
+  const vaultScope = getIsolatedVaultScope(target);
 
   try {
     if (action === 'open_viewer') {
-      const ticket = await mintViewerTicket(cardCtx.baseUrl);
+      const ticket = await mintViewerTicket(cardCtx.baseUrl, { vaultScope });
       cardCtx.viewerUrl = ticket.viewerUrl;
       const prev = await openSidebarPreview(ticket.viewerUrl, msg.sessionId || cardCtx.sessionId);
       if (!prev?.ok) {
@@ -3089,8 +3401,8 @@ async function handleCardAction(msg) {
     }
 
     if (action === 'return_control') {
-      await gatewayApi(cardCtx.baseUrl, 'POST', '/control', { body: { control: 'agent' } });
-      await gatewayApi(cardCtx.baseUrl, 'DELETE', '/overlay?id=handoff-callout').catch(() => {});
+      await gatewayApi(cardCtx.baseUrl, 'POST', '/control', { body: { control: 'agent' }, vaultScope });
+      await gatewayApi(cardCtx.baseUrl, 'DELETE', '/overlay?id=handoff-callout', { vaultScope }).catch(() => {});
       updateCard(
         msg.callId,
         renderHandoffCard({
@@ -3109,7 +3421,7 @@ async function handleCardAction(msg) {
 
     if (action === 'save') {
       const saved = await opSave(target, { sn: cardCtx.sn, baseUrl: cardCtx.baseUrl }, { reason: 'card-save' });
-      const hRes = await gatewayApi(cardCtx.baseUrl, 'GET', '/health', { timeoutMs: 8000 }).catch(() => ({ data: {} }));
+      const hRes = await gatewayApi(cardCtx.baseUrl, 'GET', '/health', { timeoutMs: 8000, vaultScope }).catch(() => ({ data: {} }));
       updateCard(
         msg.callId,
         renderDesktopCard({
@@ -3164,12 +3476,19 @@ const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL
 
 async function handleUiRpc(msg) {
   const { reqId, method, params } = msg;
-  if (!reqId || recentRpcIds.has(reqId)) return;
+  if (!reqId) return;
+  if (recentRpcIds.has(reqId)) {
+    // Re-ack duplicate retries so callers stop retrying while long operations run
+    bc?.postMessage({ type: 'rpc-ack', reqId });
+    return;
+  }
   recentRpcIds.add(reqId);
   if (recentRpcIds.size > 200) {
     const first = recentRpcIds.values().next().value;
     recentRpcIds.delete(first);
   }
+  // Immediate ack tells panel/settings/workspace that brain is awake and accepted this reqId
+  bc?.postMessage({ type: 'rpc-ack', reqId });
 
   const reply = (ok, payload) => {
     bc?.postMessage({
@@ -3184,7 +3503,9 @@ async function handleUiRpc(msg) {
     const cfg = await readKvConfig();
 
     if (method === 'ui/discover_owner') {
-      const result = await opDiscoverOwner(params?.backend, {});
+      const rawScope = String(params?.vaultScope || '').trim();
+      const vScope = rawScope && rawScope !== DEFAULT_VAULT_SCOPE ? validateIsolatedVaultScope(rawScope) : '';
+      const result = await opDiscoverOwner(params?.backend, { vaultScope: vScope });
       reply(true, result);
       return;
     }
@@ -3220,9 +3541,10 @@ async function handleUiRpc(msg) {
       for (const p of list.slice(0, 6)) {
         try {
           const target = resolveTargetProfile(cfg, { profile: p.id });
+          const vaultScope = getIsolatedVaultScope(target);
           const { running } = await listRunningWorkspaces(target);
           if (running.length > 0 && running[0].baseUrl) {
-            const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined);
+            const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined, undefined, vaultScope);
             if (res.synced) syncedProfiles.push(p.id);
           }
         } catch {}
@@ -3287,9 +3609,10 @@ async function handleUiRpc(msg) {
         for (const p of list.slice(0, 6)) {
           try {
             const target = resolveTargetProfile(nextCfg, { profile: p.id });
+            const vaultScope = getIsolatedVaultScope(target);
             const { running } = await listRunningWorkspaces(target);
             if (running.length > 0 && running[0].baseUrl) {
-              const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined);
+              const res = await syncAutoOverlayToGateway(running[0].baseUrl, wantOverlay, undefined, undefined, vaultScope);
               if (res.synced) syncedProfiles.push(p.id);
             }
           } catch {}
@@ -3432,12 +3755,66 @@ async function handleUiRpc(msg) {
     }
 
     if (method === 'ui/vault_status') {
+      const scope = params?.scope ? String(params.scope).trim() : DEFAULT_VAULT_SCOPE;
       const res = await cindy.node.request({
         method: 'vault/status',
-        params: {},
+        params: { scope },
         timeoutMs: 15000,
       });
       if (!res?.ok) throw new PluginError('VAULT_STATUS_ERROR', res?.message || 'Failed to check Vault status');
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/vault_list_scopes') {
+      const res = await cindy.node.request({
+        method: 'vault/list_scopes',
+        params: {},
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_STATUS_ERROR', res?.message || 'Failed to list Vault scopes');
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/vault_scope_status') {
+      const scope = String(params?.scope || DEFAULT_VAULT_SCOPE).trim();
+      const res = await cindy.node.request({
+        method: 'vault/scope_status',
+        params: { scope },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_STATUS_ERROR', res?.message || 'Failed to inspect Vault scope');
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/vault_set_secret') {
+      const scope = validateIsolatedVaultScope(params?.scope);
+      const key = String(params?.key || '').trim();
+      const value = typeof params?.value === 'string' ? params.value.trim() : '';
+      if (!value) throw new PluginError('VAULT_INVALID_VALUE', t('请输入非空令牌值。', 'Token value must be non-empty.'));
+      // Write strictly to isolated scope in Node Worker; NEVER store in /kv or return plaintext!
+      const res = await cindy.node.request({
+        method: 'vault/set_secret',
+        params: { scope, key, value },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t(`更新隔离 Vault 域「${scope}」令牌失败。`, `Failed to update secret in isolated Vault '${scope}'.`));
+      bc?.postMessage({ type: 'vault-scopes-changed', scope });
+      reply(true, res.result);
+      return;
+    }
+
+    if (method === 'ui/vault_delete_scope') {
+      const scope = validateIsolatedVaultScope(params?.scope);
+      const res = await cindy.node.request({
+        method: 'vault/delete_scope',
+        params: { scope },
+        timeoutMs: 15000,
+      });
+      if (!res?.ok) throw new PluginError('VAULT_DELETE_ERROR', res?.message || t(`删除隔离 Vault 域「${scope}」失败。`, `Failed to delete isolated Vault '${scope}'.`));
+      bc?.postMessage({ type: 'vault-scopes-changed', scope });
       reply(true, res.result);
       return;
     }
@@ -3450,38 +3827,58 @@ async function handleUiRpc(msg) {
 
     if (method === 'ui/list_statuses') {
       const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
-      const results = await Promise.all(
-        list.slice(0, 12).map(async (p) => {
-          try {
-            const st = await opStatus(cfg, { profile: p.id }, {});
-            return {
-              id: p.id,
-              label: p.label || p.id,
-              backend: p.backend,
-              repo: p.repo,
-              cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
-              machine: p.machine || (p.backend === 'github' ? resolveGithubMachineStatic(p.cpus ?? cfg.default_cpus ?? 4).machine : ''),
-              ok: true,
-              ...st,
-            };
-          } catch (err) {
-            return {
-              id: p.id,
-              label: p.label || p.id,
-              backend: p.backend,
-              repo: p.repo,
-              cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
-              ok: false,
-              errorCode: err?.code || 'ERROR',
-              error: err instanceof Error ? err.message : String(err),
-              restartRequired: restartRequiredProfiles.has(p.id),
-              runningCount: 0,
-              workspaces: [],
-            };
-          }
-        }),
-      );
-      reply(true, { profiles: results, defaultProfileId: cfg.defaultProfileId, defaultBackend: cfg.default_backend || 'cnb' });
+      const [results, homeSummary] = await Promise.all([
+        Promise.all(
+          list.slice(0, 12).map(async (p) => {
+            const vMode = p.vaultMode === 'isolated' ? 'isolated' : 'inherit';
+            const vScope = vMode === 'isolated' ? (p.vaultScope || '') : DEFAULT_VAULT_SCOPE;
+            try {
+              const st = await opStatus(cfg, { profile: p.id }, {});
+              return {
+                id: p.id,
+                label: p.label || p.id,
+                backend: p.backend,
+                repo: p.repo,
+                vaultMode: vMode,
+                vaultScope: vScope,
+                vaultProviderMode: p.vaultProviderMode || (vMode === 'isolated' ? 'file-encrypted' : 'host-safe-storage'),
+                secretsRepo: p.secretsRepo || '',
+                secretsFile: p.secretsFile || 'clouddive.yml',
+                cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+                machine: p.machine || (p.backend === 'github' ? resolveGithubMachineStatic(p.cpus ?? cfg.default_cpus ?? 4).machine : ''),
+                ok: true,
+                ...st,
+              };
+            } catch (err) {
+              return {
+                id: p.id,
+                label: p.label || p.id,
+                backend: p.backend,
+                repo: p.repo,
+                vaultMode: vMode,
+                vaultScope: vScope,
+                vaultProviderMode: p.vaultProviderMode || (vMode === 'isolated' ? 'file-encrypted' : 'host-safe-storage'),
+                secretsRepo: p.secretsRepo || '',
+                secretsFile: p.secretsFile || 'clouddive.yml',
+                cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+                ok: false,
+                errorCode: err?.code || 'ERROR',
+                error: err instanceof Error ? err.message : String(err),
+                restartRequired: restartRequiredProfiles.has(p.id),
+                runningCount: 0,
+                workspaces: [],
+              };
+            }
+          }),
+        ),
+        readPluginHomeSummary({ ensureInit: false }).catch(() => null),
+      ]);
+      reply(true, {
+        profiles: results,
+        defaultProfileId: cfg.defaultProfileId,
+        defaultBackend: cfg.default_backend || 'cnb',
+        ...(homeSummary ? { pluginHome: homeSummary } : {}),
+      });
       return;
     }
 

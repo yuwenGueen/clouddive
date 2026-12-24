@@ -1,13 +1,17 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.3.0).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v1.4.0).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
-//     at 0700/0600 and decoupled from ~/.config/clouddive.
-//   - Only consumes Host-injected `request.cindy.secrets` on manifest-allowlisted methods
-//     (with optional fallback to explicitly configured local-vault via vault-provider.cjs);
-//     never accepts secret values from `params`, never caches/logs/returns secret values.
+//     at 0700/0600 and decoupled from ~/.config/clouddive, supporting multi-scope vaults/<scope>/.
+//   - Global-inherit operations consume Host-injected `request.cindy.secrets` on manifest-allowlisted
+//     methods (with optional fallback to explicitly configured default local-vault).
+//   - Isolated-Vault operations (`vaultScope` !== "default") strictly ignore Host `request.cindy.secrets`,
+//     read ONLY from vaults/<scope>/, and fail closed if the scoped secret is missing.
+//   - `vault/proxy_fetch` enforces a hardcoded HTTPS host allowlist matching ghost.json (api.cnb.cool,
+//     api.github.com, *.cnb.run, *.app.github.dev), rejects custom Host/Authorization headers and all
+//     3xx redirects, injects Bearer credentials strictly inside Worker, and scrubs secrets from responses/errors.
 //   - All CNB Git pushes use an isolated 0700 temp dir + 0700 GIT_ASKPASS script,
 //     always cleaned up in finally, with token scrubbing on all diagnostics.
 //   - CNB secret sync fails closed unless anonymous GET to the CNB API returns 401/403/404,
@@ -16,6 +20,7 @@
 //   - Only newline-delimited JSON-RPC 2.0 messages (< 950 KiB) are written to stdout; logs go to stderr.
 
 const { spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
@@ -23,6 +28,12 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
+
+const PLUGIN_VERSION_DEFAULT = '1.4.0';
+const ALLOWED_PROXY_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
+const PROXY_CNB_RUN_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.cnb\.run$/i;
+const PROXY_GH_DEV_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.app\.github\.dev$/i;
+const MAX_PROXY_RESPONSE_BYTES = 512 * 1024;
 
 const ALLOWED_CONFIG_KEYS = new Set([
   'CLOUDDIVE_BACKEND',
@@ -975,13 +986,32 @@ function opGithubSyncSecrets(params, secrets) {
   const apiToken = String(secrets?.gateway_sync_token || '').trim();
   const archiveKey = String(secrets?.archive_key || '').trim();
   const ghPat = String(secrets?.github_sync_pat || '').trim();
+  const isolatedScope =
+    params?.vaultScope && String(params.vaultScope).trim() && String(params.vaultScope).trim() !== vaultProvider.DEFAULT_VAULT_SCOPE
+      ? vaultProvider.validateVaultScope(params.vaultScope, { allowDefault: false })
+      : '';
   const secretsUrl = `https://github.com/${repo}/settings/secrets/codespaces`;
 
   if (!apiToken || apiToken.length < 16) {
-    throw new Error('CloudDive gateway token (gateway_sync_token) is missing or shorter than 16 chars.');
+    throw new Error(
+      isolatedScope
+        ? `Isolated vault scope '${isolatedScope}' is missing valid clouddive_api_token (>=16 chars).`
+        : 'CloudDive gateway token (gateway_sync_token) is missing or shorter than 16 chars.',
+    );
   }
   if (!archiveKey || archiveKey.length < 16) {
-    throw new Error('CloudDive archive key (archive_key) is missing or shorter than 16 chars.');
+    throw new Error(
+      isolatedScope
+        ? `Isolated vault scope '${isolatedScope}' is missing valid archive_key (>=16 chars).`
+        : 'CloudDive archive key (archive_key) is missing or shorter than 16 chars.',
+    );
+  }
+  if (isolatedScope && !ghPat) {
+    const err = new Error(
+      `Isolated vault scope '${isolatedScope}' is missing 'github_token'. Refusing to fall back to global gh CLI credentials.`,
+    );
+    err.code = 'VAULT_SECRET_MISSING';
+    throw err;
   }
 
   const ghBin = params?._testGhBin || findExecutableOnPath('gh');
@@ -996,6 +1026,14 @@ function opGithubSyncSecrets(params, secrets) {
   }
 
   const childEnv = { ...process.env };
+  let isoGhCfgDir = '';
+  if (isolatedScope) {
+    // Isolate GH_CONFIG_DIR so gh CLI can never fall back to host ~/.config/gh credentials
+    isoGhCfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-iso-gh-'));
+    try { fs.chmodSync(isoGhCfgDir, 0o700); } catch {}
+    childEnv.GH_CONFIG_DIR = isoGhCfgDir;
+    delete childEnv.GH_ENTERPRISE_TOKEN;
+  }
   if (ghPat) {
     childEnv.GH_TOKEN = ghPat;
     childEnv.GITHUB_TOKEN = ghPat;
@@ -1003,41 +1041,47 @@ function opGithubSyncSecrets(params, secrets) {
   const allSecrets = [apiToken, archiveKey, ghPat].filter(Boolean);
   const syncedNames = [];
 
-  for (const [name, value] of [
-    ['CLOUDDIVE_API_TOKEN', apiToken],
-    ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
-  ]) {
-    const res = spawnSync(
-      ghBin,
-      ['secret', 'set', name, '--app', 'codespaces', '-R', repo],
-      {
-        input: value,
-        env: childEnv,
-        encoding: 'utf8',
-        timeout: 30000,
-      },
-    );
-    if (res.error || res.status !== 0) {
-      const rawErr = res.error ? res.error.message : String(res.stderr || res.stdout || `exit code ${res.status}`);
-      return {
-        ok: true,
-        synced: false,
-        needsManualSecrets: true,
-        secretsUrl,
-        syncedNames,
-        reason: `gh secret set ${name} failed: ${sanitizeSecretText(rawErr.trim().slice(0, 200), allSecrets)}`,
-      };
+  try {
+    for (const [name, value] of [
+      ['CLOUDDIVE_API_TOKEN', apiToken],
+      ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
+    ]) {
+      const res = spawnSync(
+        ghBin,
+        ['secret', 'set', name, '--app', 'codespaces', '-R', repo],
+        {
+          input: value,
+          env: childEnv,
+          encoding: 'utf8',
+          timeout: 30000,
+        },
+      );
+      if (res.error || res.status !== 0) {
+        const rawErr = res.error ? res.error.message : String(res.stderr || res.stdout || `exit code ${res.status}`);
+        return {
+          ok: true,
+          synced: false,
+          needsManualSecrets: true,
+          secretsUrl,
+          syncedNames,
+          reason: `gh secret set ${name} failed: ${sanitizeSecretText(rawErr.trim().slice(0, 200), allSecrets)}`,
+        };
+      }
+      syncedNames.push(name);
     }
-    syncedNames.push(name);
-  }
 
-  return {
-    ok: true,
-    synced: true,
-    needsManualSecrets: false,
-    secretsUrl,
-    syncedNames,
-  };
+    return {
+      ok: true,
+      synced: true,
+      needsManualSecrets: false,
+      secretsUrl,
+      syncedNames,
+    };
+  } finally {
+    if (isoGhCfgDir) {
+      try { fs.rmSync(isoGhCfgDir, { recursive: true, force: true }); } catch {}
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1302,10 +1346,277 @@ function writeWorkdirTextFile({ workdir, localPath, content } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Scoped Isolated-Vault HTTPS Proxy (Hardcoded Allowlist matching ghost.json)
+// ---------------------------------------------------------------------------
+
+function makeCodedError(code, message, rpcCode = -32000) {
+  const err = new Error(message);
+  err.code = code;
+  err.rpcCode = rpcCode;
+  return err;
+}
+
+function assertAllowedProxyUrl(rawUrl) {
+  const raw = String(rawUrl || '').trim();
+  if (!raw || /[\r\n\0\s]/.test(raw)) {
+    throw makeCodedError('PROXY_HOST_FORBIDDEN', 'Invalid proxy target URL.');
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw makeCodedError('PROXY_HOST_FORBIDDEN', `Cannot parse proxy target URL: ${raw.slice(0, 120)}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw makeCodedError(
+      'PROXY_HOST_FORBIDDEN',
+      `SECURITY REFUSAL: vault/proxy_fetch only allows https:// requests (refused ${parsed.protocol}).`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw makeCodedError('PROXY_HOST_FORBIDDEN', 'SECURITY REFUSAL: URL must not embed credentials.');
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw makeCodedError('PROXY_HOST_FORBIDDEN', `SECURITY REFUSAL: non-standard port '${parsed.port}' is forbidden.`);
+  }
+  const host = String(parsed.hostname || '').toLowerCase();
+  if (host === 'api.cnb.cool') {
+    return { parsed, host, secretKey: 'cnb_token', backend: 'cnb' };
+  }
+  if (host === 'api.github.com') {
+    return { parsed, host, secretKey: 'github_token', backend: 'github' };
+  }
+  if (PROXY_CNB_RUN_HOST_RE.test(host)) {
+    return { parsed, host, secretKey: 'clouddive_api_token', backend: 'gateway' };
+  }
+  if (PROXY_GH_DEV_HOST_RE.test(host)) {
+    return { parsed, host, secretKey: 'clouddive_api_token', backend: 'gateway' };
+  }
+  throw makeCodedError(
+    'PROXY_HOST_FORBIDDEN',
+    `SECURITY REFUSAL: Host '${host}' is outside the hardcoded CloudDive allowlist (api.cnb.cool, api.github.com, *.cnb.run, *.app.github.dev).`,
+  );
+}
+
+function sanitizeProxyRequestHeaders(rawHeaders) {
+  const out = {};
+  if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) return out;
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const name = String(k || '').trim();
+    if (!name || /[\r\n\0:]/.test(name)) {
+      throw makeCodedError('PROXY_INVALID_HEADER', `Unsafe request header name '${name}'.`);
+    }
+    const lower = name.toLowerCase();
+    if (lower === 'host') {
+      throw makeCodedError('PROXY_HOST_HEADER_FORBIDDEN', 'SECURITY REFUSAL: Custom Host header is forbidden in vault/proxy_fetch.');
+    }
+    if (lower === 'authorization' || lower === 'proxy-authorization') {
+      throw makeCodedError('PROXY_AUTH_HEADER_FORBIDDEN', 'SECURITY REFUSAL: Caller-supplied Authorization header is forbidden; credentials are injected strictly by Worker.');
+    }
+    if (lower === 'cookie' || lower === 'connection' || lower === 'transfer-encoding' || lower === 'content-length') {
+      continue;
+    }
+    const val = String(v ?? '');
+    if (/[\r\n\0]/.test(val)) {
+      throw makeCodedError('PROXY_INVALID_HEADER', `Unsafe request header value for '${name}'.`);
+    }
+    out[name] = val;
+  }
+  return out;
+}
+
+function sanitizeProxyResponseHeaders(rawHeaders, secrets = []) {
+  const out = {};
+  if (!rawHeaders || typeof rawHeaders !== 'object') return out;
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = String(k || '').toLowerCase();
+    if (lower === 'set-cookie' || lower === 'authorization' || lower === 'proxy-authenticate') continue;
+    const rawVal = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+    out[lower] = sanitizeSecretText(rawVal, secrets);
+  }
+  return out;
+}
+
+function defaultHttpsProxyTransport({ url, method, headers, body, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      url,
+      {
+        method,
+        headers,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = Number(res.statusCode || 0);
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(makeCodedError('PROXY_REDIRECT_FORBIDDEN', `SECURITY REFUSAL: vault/proxy_fetch refused HTTP redirect (${status}) to prevent credential exfiltration.`));
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        let truncated = false;
+        res.on('data', (chunk) => {
+          if (total + chunk.length <= MAX_PROXY_RESPONSE_BYTES) {
+            chunks.push(chunk);
+            total += chunk.length;
+          } else if (total < MAX_PROXY_RESPONSE_BYTES) {
+            chunks.push(chunk.subarray(0, MAX_PROXY_RESPONSE_BYTES - total));
+            total = MAX_PROXY_RESPONSE_BYTES;
+            truncated = true;
+          } else {
+            truncated = true;
+          }
+        });
+        res.on('end', () => {
+          resolve({
+            status,
+            headers: res.headers || {},
+            body: Buffer.concat(chunks).toString('utf8'),
+            truncated,
+          });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(makeCodedError('PROXY_TIMEOUT', `Isolated vault proxy request timed out after ${timeoutMs}ms.`));
+    });
+    req.on('error', (err) => {
+      reject(makeCodedError(err.code || 'PROXY_NETWORK_ERROR', `Isolated vault proxy request failed: ${err.message}`));
+    });
+    if (body !== null && body !== undefined) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = undefined } = {}) {
+  const vaultScope = vaultProvider.validateVaultScope(params?.vaultScope, { allowDefault: false });
+  const { parsed, host, secretKey } = assertAllowedProxyUrl(params?.url);
+  const method = String(params?.method || 'GET').trim().toUpperCase();
+  if (!ALLOWED_PROXY_METHODS.has(method)) {
+    throw makeCodedError('PROXY_INVALID_METHOD', `Unsupported HTTP method '${method}'.`);
+  }
+  const cleanHeaders = sanitizeProxyRequestHeaders(params?.headers);
+  const timeoutMs = Math.max(1000, Math.min(115000, Number(params?.timeoutMs) || 30000));
+  const bodyStr =
+    params?.body === undefined || params?.body === null
+      ? null
+      : typeof params.body === 'string'
+        ? params.body
+        : JSON.stringify(params.body);
+
+  // Strict Fail-Closed lookup: ONLY reads from vaults/<vaultScope>/, NEVER falls back to default or Host vault!
+  const pluginHome = _pluginHome !== undefined ? _pluginHome : params?._testPluginHome;
+  const provider = vaultProvider.createVaultProvider({ pluginHome, scope: vaultScope });
+  const token = await provider.getSecret(secretKey);
+  if (!token) {
+    throw makeCodedError(
+      'VAULT_SECRET_MISSING',
+      `Isolated vault scope '${vaultScope}' is missing required credential '${secretKey}' for ${host}. Refusing to fall back to global default vault.`,
+      -32011,
+    );
+  }
+
+  const reqHeaders = {
+    'User-Agent': `CloudDive-Cindy-Plugin/${PLUGIN_VERSION_DEFAULT}`,
+    ...cleanHeaders,
+    Authorization: `Bearer ${token}`,
+  };
+  if (bodyStr !== null) {
+    reqHeaders['Content-Length'] = String(Buffer.byteLength(bodyStr, 'utf8'));
+  }
+
+  const transport = typeof _transportFn === 'function' ? _transportFn : defaultHttpsProxyTransport;
+  try {
+    const res = await transport({
+      url: parsed,
+      method,
+      headers: reqHeaders,
+      body: bodyStr,
+      timeoutMs,
+    });
+    const status = Number(res?.status || 0);
+    if (status >= 300 && status < 400) {
+      throw makeCodedError(
+        'PROXY_REDIRECT_FORBIDDEN',
+        `SECURITY REFUSAL: vault/proxy_fetch refused HTTP redirect (${status}) to prevent credential exfiltration.`,
+      );
+    }
+    return {
+      ok: true,
+      status,
+      headers: sanitizeProxyResponseHeaders(res?.headers, [token]),
+      body: sanitizeSecretText(String(res?.body || ''), [token]),
+      ...(res?.truncated ? { truncated: true } : {}),
+    };
+  } catch (err) {
+    const safeMsg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [token]);
+    throw makeCodedError(err?.code || 'PROXY_NETWORK_ERROR', safeMsg, err?.rpcCode || -32000);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // JSON-RPC 2.0 Dispatcher
 // ---------------------------------------------------------------------------
 
-async function resolveOperationSecrets(hostSecrets, keys, pluginHomeOverride) {
+function generateStrongSecret(numBytes = 24) {
+  return crypto.randomBytes(numBytes).toString('base64url');
+}
+
+async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
+  const options = typeof opts === 'string' ? { pluginHome: opts } : opts || {};
+  const pluginHomeOverride = options.pluginHome;
+  const rawScope = String(options.vaultScope || '').trim();
+  const autoGenerate = Boolean(options.autoGenerate);
+
+  // Isolated scope path — STRICT FAIL-CLOSED: completely ignores hostSecrets & default scope!
+  if (rawScope && rawScope !== vaultProvider.DEFAULT_VAULT_SCOPE) {
+    const cleanScope = vaultProvider.validateVaultScope(rawScope, { allowDefault: false });
+    const provider = vaultProvider.createVaultProvider({ pluginHome: pluginHomeOverride, scope: cleanScope });
+    const out = {};
+
+    // Map method-scoped aliases to canonical keys stored inside vaults/<scope>/
+    const aliasCandidates = {
+      cnb_git_token: ['cnb_token', 'cnb_git_token'],
+      gateway_sync_token: ['clouddive_api_token', 'gateway_sync_token'],
+      archive_key: ['archive_key'],
+      github_sync_pat: ['github_token', 'github_sync_pat'],
+    };
+
+    for (const k of keys) {
+      const candidates = aliasCandidates[k] || [k];
+      let val = null;
+      for (const cand of candidates) {
+        val = await provider.getSecret(cand);
+        if (typeof val === 'string' && val.trim()) {
+          val = val.trim();
+          break;
+        }
+        val = null;
+      }
+      // During isolated repo creation, auto-generate clouddive_api_token / archive_key strictly inside Worker!
+      if (!val && autoGenerate && (k === 'gateway_sync_token' || k === 'archive_key')) {
+        const canonicalKey = k === 'gateway_sync_token' ? 'clouddive_api_token' : 'archive_key';
+        val = generateStrongSecret(24);
+        await provider.setSecret(canonicalKey, val);
+      }
+      if (val) {
+        out[k] = val;
+      } else {
+        const canonicalName = candidates[0];
+        throw makeCodedError(
+          'VAULT_SECRET_MISSING',
+          `Isolated vault scope '${cleanScope}' is missing required secret '${canonicalName}'. Refusing to fall back to global default vault.`,
+          -32011,
+        );
+      }
+    }
+    return out;
+  }
+
+  // Default global-inherit path (100% backward compatible with v1.3.0)
   const merged = {};
   for (const k of keys) {
     const val = hostSecrets && typeof hostSecrets[k] === 'string' ? hostSecrets[k].trim() : '';
@@ -1314,7 +1625,7 @@ async function resolveOperationSecrets(hostSecrets, keys, pluginHomeOverride) {
   const missing = keys.filter((k) => !merged[k]);
   if (missing.length === 0) return merged;
   try {
-    const provider = vaultProvider.createVaultProvider({ pluginHome: pluginHomeOverride });
+    const provider = vaultProvider.createVaultProvider({ pluginHome: pluginHomeOverride, scope: vaultProvider.DEFAULT_VAULT_SCOPE });
     if (provider.provider === 'local-vault') {
       for (const k of missing) {
         try {
@@ -1341,31 +1652,81 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
     case 'plugin/init_home':
       vaultProvider.initPluginHome({
         pluginHome: params?.pluginHome,
-        pluginVersion: params?.pluginVersion || '1.3.0',
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
       return vaultProvider.getPluginHomeStatus({
         pluginHome: params?.pluginHome,
-        pluginVersion: params?.pluginVersion || '1.3.0',
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
     case 'plugin/home_status':
       return vaultProvider.getPluginHomeStatus({
         pluginHome: params?.pluginHome,
         ensureInit: Boolean(params?.ensureInit),
-        pluginVersion: params?.pluginVersion || '1.3.0',
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
     case 'plugin/sync_profiles':
       return vaultProvider.syncPluginProfiles({
         pluginHome: params?.pluginHome,
         profiles: params?.profiles,
         defaultProfileId: params?.defaultProfileId,
-        pluginVersion: params?.pluginVersion || '1.3.0',
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
     case 'vault/status':
     case 'vault/health_check': {
-      const provider = vaultProvider.createVaultProvider({ pluginHome: params?.pluginHome });
+      const scope = params?.scope ? vaultProvider.validateVaultScope(params.scope, { allowDefault: true }) : vaultProvider.DEFAULT_VAULT_SCOPE;
+      const provider = vaultProvider.createVaultProvider({ pluginHome: params?.pluginHome, scope });
       const status = await provider.status();
-      return vaultProvider.redactVaultSummary(status);
+      return vaultProvider.redactVaultSummary(status, scope);
     }
+    case 'vault/list_scopes': {
+      const scopes = await vaultProvider.listVaultScopes({ pluginHome: params?.pluginHome });
+      return { ok: true, scopes };
+    }
+    case 'vault/scope_status': {
+      const scope = vaultProvider.validateVaultScope(params?.scope, { allowDefault: true });
+      const provider = vaultProvider.createVaultProvider({ pluginHome: params?.pluginHome, scope });
+      return vaultProvider.redactVaultSummary(await provider.status(), scope);
+    }
+    case 'vault/init_scope': {
+      return vaultProvider.initVaultScope({
+        pluginHome: params?.pluginHome,
+        scope: params?.scope,
+        mode: params?.mode || 'file-encrypted',
+        endpoint: params?.endpoint || '',
+        healthPath: params?.healthPath || '/v1/sys/health',
+        statusPath: params?.statusPath || '',
+        secretPathTemplate: params?.secretPathTemplate || '',
+        valueJsonPath: params?.valueJsonPath || 'data.data.value',
+        tokenEnv: params?.tokenEnv || '',
+        tokenHeader: params?.tokenHeader || 'X-Vault-Token',
+        passphraseEnv: params?.passphraseEnv || '',
+        initialSecrets: params?.initialSecrets || null,
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+      });
+    }
+    case 'vault/set_secret': {
+      return vaultProvider.setScopeSecret({
+        pluginHome: params?.pluginHome,
+        scope: params?.scope,
+        key: params?.key,
+        value: params?.value,
+      });
+    }
+    case 'vault/delete_secret': {
+      return vaultProvider.deleteScopeSecret({
+        pluginHome: params?.pluginHome,
+        scope: params?.scope,
+        key: params?.key,
+      });
+    }
+    case 'vault/delete_scope': {
+      return vaultProvider.deleteVaultScope({
+        pluginHome: params?.pluginHome,
+        scope: params?.scope,
+      });
+    }
+    case 'vault/proxy_fetch':
+      return opVaultProxyFetch(params || {});
     case 'local/scan_clouddive_home':
       return scanCloudDiveHome(params?.homeDir);
     case 'local/read_workdir_file':
@@ -1373,19 +1734,33 @@ async function handleRpcMethod(method, params, cindyMeta = null) {
     case 'local/write_workdir_file':
       return writeWorkdirTextFile(params || {});
     case 'cnb/bootstrap_repo': {
-      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], params?._testPluginHome);
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+        pluginHome: params?._testPluginHome,
+        vaultScope: params?.vaultScope,
+      });
       return opCnbBootstrapRepo(params || {}, eff);
     }
     case 'cnb/sync_secrets': {
-      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], params?._testPluginHome);
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
+        pluginHome: params?._testPluginHome,
+        vaultScope: params?.vaultScope,
+        autoGenerate: Boolean(params?.autoGenerateSecrets),
+      });
       return opCnbSyncSecrets(params || {}, eff);
     }
     case 'cnb/patch_spec': {
-      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], params?._testPluginHome);
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+        pluginHome: params?._testPluginHome,
+        vaultScope: params?.vaultScope,
+      });
       return opCnbPatchSpec(params || {}, eff);
     }
     case 'github/sync_secrets': {
-      const eff = await resolveOperationSecrets(secrets, ['gateway_sync_token', 'archive_key', 'github_sync_pat'], params?._testPluginHome);
+      const eff = await resolveOperationSecrets(secrets, ['gateway_sync_token', 'archive_key', 'github_sync_pat'], {
+        pluginHome: params?._testPluginHome,
+        vaultScope: params?.vaultScope,
+        autoGenerate: Boolean(params?.autoGenerateSecrets),
+      });
       return opGithubSyncSecrets(params || {}, eff);
     }
     case 'templates/render_devcontainer':
@@ -1433,12 +1808,28 @@ function startServer() {
       }
     } catch (err) {
       if (id !== null) {
+        const scrubList = [];
+        if (req?.cindy?.secrets && typeof req.cindy.secrets === 'object') {
+          for (const v of Object.values(req.cindy.secrets)) {
+            if (typeof v === 'string' && v.length >= 6) scrubList.push(v);
+          }
+        }
+        if (typeof req?.params?.value === 'string' && req.params.value.length >= 6) {
+          scrubList.push(req.params.value);
+        }
+        if (req?.params?.initialSecrets && typeof req.params.initialSecrets === 'object') {
+          for (const v of Object.values(req.params.initialSecrets)) {
+            if (typeof v === 'string' && v.length >= 6) scrubList.push(v);
+          }
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
         sendJsonLine({
           jsonrpc: '2.0',
           id,
           error: {
             code: typeof err?.rpcCode === 'number' ? err.rpcCode : -32000,
-            message: err instanceof Error ? err.message : String(err),
+            message: sanitizeSecretText(rawMsg, scrubList),
+            ...(typeof err?.code === 'string' && err.code ? { data: { code: err.code } } : {}),
           },
         });
       }
@@ -1452,6 +1843,10 @@ if (require.main === module) {
 
 module.exports = {
   ALLOWED_CONFIG_KEYS,
+  sanitizeSecretText,
+  assertAllowedProxyUrl,
+  sanitizeProxyRequestHeaders,
+  opVaultProxyFetch,
   parseSafeEnvFile,
   scanCloudDiveHome,
   readWorkdirTextFile,
@@ -1464,6 +1859,7 @@ module.exports = {
   opCnbSyncSecrets,
   opCnbPatchSpec,
   opGithubSyncSecrets,
+  resolveOperationSecrets,
   handleRpcMethod,
   vaultProvider,
 };

@@ -20,7 +20,28 @@
       f_cpus: 'CPU 核数',
       f_init_res: '默认分辨率',
       f_secrets_repo: 'CNB 私有密钥仓（默认 <owner>/secrets）',
-      f_secrets_file: 'CNB 密钥文件名',
+      f_secrets_file: 'CNB 独立密钥文件名',
+      sec_cnb_secrets_adv: '可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-<id>.yml）',
+      vault_iso_toggle: '为该档案新开局部独立 Vault',
+      vault_iso_sub: '关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离',
+      f_vault_scope: '局部 Vault 域名称',
+      f_vault_provider: '独立 Vault 提供方',
+      opt_vault_enc: '本地独立加密 Vault（AES-256-GCM，推荐）',
+      opt_vault_http: '本地回环 HTTP Vault 服务（如自建/企业 Vault）',
+      f_vault_token_cnb: '该隔离域专属 CNB_TOKEN',
+      f_vault_token_gh: '该隔离域专属 GitHub PAT',
+      ph_vault_token: '仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库',
+      f_vault_endpoint: '回环 Vault 服务地址',
+      f_vault_token_env: '鉴权令牌环境变量名（可选）',
+      vault_badge_global: '全局 Vault',
+      vault_badge_isolated: (s) => `独立 Vault · ${s}`,
+      btn_update_iso_token: '更新局部令牌',
+      ph_iso_token: '输入新令牌覆盖该隔离域',
+      msg_iso_token_updated: (scope, key) => `✓ 已更新局部独立 Vault「${scope}」中的 ${key}（未影响全局与其他档案）。`,
+      msg_need_iso_token: '开启本地独立加密 Vault 时，请填写该隔离域专属平台令牌（绝不借用全局保险库）。',
+      msg_need_iso_endpoint: '选择本地回环 HTTP Vault 时，请填写回环服务地址（如 http://127.0.0.1:8200）。',
+      pill_home_err: '读取失败',
+      scope_default_tag: '全局默认域',
       btn_init_repo: '一键创建并初始化私有仓',
       btn_initializing: '正在建仓并同步密钥…',
       sec_credentials: '云端凭证与加密密钥保险库',
@@ -136,7 +157,28 @@
       f_cpus: 'CPU Cores',
       f_init_res: 'Default Resolution',
       f_secrets_repo: 'CNB Secrets Repo (default <owner>/secrets)',
-      f_secrets_file: 'CNB Secrets File',
+      f_secrets_file: 'CNB Independent Secrets File',
+      sec_cnb_secrets_adv: 'Optional: Custom CNB Secrets Repo & Filename (default clouddive-<id>.yml)',
+      vault_iso_toggle: 'Create isolated local Vault for this profile',
+      vault_iso_sub: 'Off = inherit global Vault (easy); On = isolated directory & keys, separated from global and other profiles',
+      f_vault_scope: 'Isolated Vault Scope',
+      f_vault_provider: 'Isolated Vault Provider',
+      opt_vault_enc: 'Local Encrypted Vault (AES-256-GCM, Recommended)',
+      opt_vault_http: 'Local Loopback HTTP Vault Service',
+      f_vault_token_cnb: 'Scoped CNB_TOKEN for this Vault',
+      f_vault_token_gh: 'Scoped GitHub PAT for this Vault',
+      ph_vault_token: 'Encrypted into vaults/<scope>/secrets.enc; never touches global Vault',
+      f_vault_endpoint: 'Loopback Vault Endpoint',
+      f_vault_token_env: 'Auth Token Env Var (Optional)',
+      vault_badge_global: 'Global Vault',
+      vault_badge_isolated: (s) => `Isolated Vault · ${s}`,
+      btn_update_iso_token: 'Update Scoped Token',
+      ph_iso_token: 'Enter new token for this isolated scope',
+      msg_iso_token_updated: (scope, key) => `✓ Updated ${key} in isolated Vault '${scope}' (global & other scopes untouched).`,
+      msg_need_iso_token: 'Please enter the dedicated platform token for this isolated encrypted Vault (global Vault is never borrowed).',
+      msg_need_iso_endpoint: 'Please enter a loopback HTTP Vault endpoint (e.g. http://127.0.0.1:8200).',
+      pill_home_err: 'Read Error',
+      scope_default_tag: 'Global Default',
       btn_init_repo: 'One-Click Create & Initialize Private Repo',
       btn_initializing: 'Provisioning & syncing secrets…',
       sec_credentials: 'Cloud Credentials & Encryption Vault',
@@ -243,6 +285,8 @@
   let secretsStatus = {};
   let pendingRestartProfileId = '';
   let lastPluginHomeInfo = null;
+  let lastPluginHomeError = '';
+  let initScopeManuallyEdited = false;
   let kvState = {
     default_backend: 'cnb',
     default_resolution: '1920x1080',
@@ -315,23 +359,25 @@
     const reqId = `set-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     return new Promise((resolve, reject) => {
       let attempts = 0;
+      let acked = false;
       const sendOnce = () => {
         attempts += 1;
         bc.postMessage({ type: 'rpc-call', reqId, method, params: params || {} });
       };
       const retryTimer = setInterval(() => {
-        if (!pendingRpc.has(reqId) || attempts >= 6) {
+        if (!pendingRpc.has(reqId) || acked || attempts >= 18) {
           clearInterval(retryTimer);
           return;
         }
         sendOnce();
-      }, 500);
+      }, 350);
       const timer = setTimeout(() => {
         clearInterval(retryTimer);
         pendingRpc.delete(reqId);
         reject(new Error('Request timed out'));
       }, timeoutMs || 65000);
       pendingRpc.set(reqId, {
+        ack: () => { acked = true; clearInterval(retryTimer); },
         resolve: (val) => { clearInterval(retryTimer); clearTimeout(timer); resolve(val); },
         reject: (err) => { clearInterval(retryTimer); clearTimeout(timer); reject(err); },
       });
@@ -343,6 +389,10 @@
     bc.onmessage = (ev) => {
       const data = ev?.data;
       if (!data || typeof data !== 'object') return;
+      if (data.type === 'rpc-ack' && data.reqId && pendingRpc.has(data.reqId)) {
+        pendingRpc.get(data.reqId).ack?.();
+        return;
+      }
       if (data.type === 'rpc-reply' && data.reqId && pendingRpc.has(data.reqId)) {
         const h = pendingRpc.get(data.reqId);
         pendingRpc.delete(data.reqId);
@@ -354,6 +404,10 @@
         locale = data.context.uiLocale || data.context.locale || locale;
         applyI18n();
         void refreshSecrets();
+        return;
+      }
+      if (data.type === 'vault-scopes-changed') {
+        void refreshPluginHome();
         return;
       }
       if (data.type === 'settings-changed') {
@@ -578,12 +632,57 @@
     if (o) o.checked = kvState.auto_overlay !== false;
   }
 
+  function deriveScopeSlug(raw) {
+    let s = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 48);
+    if (!s || s === 'default') s = s === 'default' ? 'profile-isolated' : 'isolated-vault';
+    return s;
+  }
+
+  function deriveSecretsFilePlaceholder(profileId) {
+    const safe = String(profileId || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 48);
+    return safe ? `clouddive-${safe}.yml` : 'clouddive.yml';
+  }
+
   function syncInitBackendVisibility() {
+    const pack = langPack();
     const isGh = document.getElementById('init-backend')?.value === 'github';
-    const srWrap = document.getElementById('init-secrets-repo-wrap');
-    const sfWrap = document.getElementById('init-secrets-file-wrap');
-    if (srWrap) srWrap.hidden = isGh;
-    if (sfWrap) sfWrap.hidden = isGh;
+    const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
+    const vMode = document.getElementById('init-vault-mode')?.value === 'local-http' ? 'local-http' : 'file-encrypted';
+
+    const cnbDetails = document.getElementById('init-cnb-secrets-details');
+    if (cnbDetails) cnbDetails.hidden = isGh;
+
+    const isoBox = document.getElementById('init-vault-config');
+    if (isoBox) isoBox.hidden = !isIso;
+
+    const tokWrap = document.getElementById('init-vault-token-wrap');
+    const tokLabel = document.getElementById('init-vault-token-label');
+    const epWrap = document.getElementById('init-vault-endpoint-wrap');
+    const envWrap = document.getElementById('init-vault-token-env-wrap');
+    if (tokWrap) tokWrap.hidden = vMode !== 'file-encrypted';
+    if (epWrap) epWrap.hidden = vMode !== 'local-http';
+    if (envWrap) envWrap.hidden = vMode !== 'local-http';
+    if (tokLabel) tokLabel.textContent = isGh ? pack.f_vault_token_gh : pack.f_vault_token_cnb;
+
+    const profVal = String(document.getElementById('init-profile-id')?.value || '').trim();
+    const scopeEl = document.getElementById('init-vault-scope');
+    if (scopeEl && !initScopeManuallyEdited) {
+      scopeEl.value = deriveScopeSlug(profVal || 'cindy-desktop');
+    }
+    const sfEl = document.getElementById('init-secrets-file');
+    if (sfEl) sfEl.placeholder = deriveSecretsFilePlaceholder(profVal || 'cindy-desktop');
   }
 
   function mapGithubSkuLabel(cpus) {
@@ -627,6 +726,12 @@
       backendPill.textContent = isGh ? 'GITHUB' : 'CNB';
       title.appendChild(backendPill);
 
+      const isIso = p.vaultMode === 'isolated' && Boolean(p.vaultScope);
+      const vaultPill = document.createElement('span');
+      vaultPill.className = `cd-pill ${isIso ? 'cd-pill-iso' : ''}`;
+      vaultPill.textContent = isIso ? pack.vault_badge_isolated(p.vaultScope) : pack.vault_badge_global;
+      title.appendChild(vaultPill);
+
       if (p.id === kvState.defaultProfileId) {
         const defPill = document.createElement('span');
         defPill.className = 'cd-pill cd-pill-ok';
@@ -642,6 +747,7 @@
         p.branch && p.branch !== 'main' ? `@${p.branch}` : '',
         `${effCpus}c${isGh ? ` (${p.machine || mapGithubSkuLabel(effCpus)})` : ''}`,
         p.resolution || kvState.default_resolution || '1920x1080',
+        !isGh && p.secretsFile ? `secrets: ${p.secretsFile}` : '',
       ];
       if (p.workdirBinding) parts.push(`dir: ${p.workdirBinding}`);
       if (p.taskKindBinding) parts.push(`kind: ${p.taskKindBinding}`);
@@ -704,6 +810,77 @@
         acts.appendChild(btnDef);
       }
 
+      let isoFormEl = null;
+      if (isIso) {
+        const btnIsoTok = document.createElement('button');
+        btnIsoTok.type = 'button';
+        btnIsoTok.className = 'cd-btn cd-btn-ghost cd-btn-sm';
+        btnIsoTok.textContent = pack.btn_update_iso_token;
+        acts.appendChild(btnIsoTok);
+
+        isoFormEl = document.createElement('form');
+        isoFormEl.className = 'cd-iso-inline-form';
+        isoFormEl.hidden = true;
+        isoFormEl.autocomplete = 'off';
+
+        const keySel = document.createElement('select');
+        keySel.className = 'cd-select cd-select-mini';
+        for (const k of ['cnb_token', 'github_token', 'clouddive_api_token', 'archive_key']) {
+          const opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = k;
+          if ((isGh && k === 'github_token') || (!isGh && k === 'cnb_token')) opt.selected = true;
+          keySel.appendChild(opt);
+        }
+        const inp = document.createElement('input');
+        inp.type = 'password';
+        inp.className = 'cd-input';
+        inp.autocomplete = 'off';
+        inp.spellcheck = false;
+        inp.placeholder = pack.ph_iso_token;
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'submit';
+        saveBtn.className = 'cd-btn cd-btn-primary cd-btn-sm';
+        saveBtn.textContent = pack.btn_save;
+
+        isoFormEl.appendChild(keySel);
+        isoFormEl.appendChild(inp);
+        isoFormEl.appendChild(saveBtn);
+
+        btnIsoTok.addEventListener('click', () => {
+          isoFormEl.hidden = !isoFormEl.hidden;
+          if (!isoFormEl.hidden) inp.focus();
+        });
+        isoFormEl.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          const val = String(inp.value || '').trim();
+          if (!val) return;
+          saveBtn.disabled = true;
+          try {
+            await rpcCall('ui/vault_set_secret', { scope: p.vaultScope, key: keySel.value, value: val }, 20000);
+            inp.value = '';
+            isoFormEl.hidden = true;
+            const banner = document.getElementById('profile-banner');
+            if (banner) {
+              banner.hidden = false;
+              banner.className = 'cd-banner cd-banner-ok';
+              banner.textContent = pack.msg_iso_token_updated(p.vaultScope, keySel.value);
+            }
+            void refreshPluginHome();
+          } catch (err) {
+            const banner = document.getElementById('profile-banner');
+            if (banner) {
+              banner.hidden = false;
+              banner.className = 'cd-banner cd-banner-err';
+              banner.textContent = err instanceof Error ? err.message : String(err);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+      }
+
       const btnDel = document.createElement('button');
       btnDel.type = 'button';
       btnDel.className = 'cd-btn cd-btn-danger cd-btn-sm';
@@ -721,6 +898,7 @@
 
       row.appendChild(meta);
       row.appendChild(acts);
+      if (isoFormEl) row.appendChild(isoFormEl);
       box.appendChild(row);
     }
   }
@@ -737,8 +915,110 @@
     });
   }
 
+  function renderSettingsVaultScopes(scopes) {
+    const box = document.getElementById('settings-vault-scopes');
+    if (!box) return;
+    const pack = langPack();
+    box.textContent = '';
+    const list = Array.isArray(scopes) ? scopes : [];
+    if (list.length === 0) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    for (const sc of list) {
+      const item = document.createElement('div');
+      item.className = 'cd-scope-item';
+
+      const head = document.createElement('div');
+      head.className = 'cd-scope-head';
+      const name = document.createElement('span');
+      name.className = 'cd-scope-name';
+      name.textContent = sc.isDefault ? `default (${pack.scope_default_tag})` : sc.scope;
+      const pill = document.createElement('span');
+      pill.className = `cd-pill ${sc.healthy ? 'cd-pill-ok' : 'cd-pill-warn'}`;
+      pill.textContent = `${sc.provider || 'local-vault'} · ${sc.healthy ? pack.pill_vault_ok : pack.pill_vault_err}`;
+      head.appendChild(name);
+      head.appendChild(pill);
+      item.appendChild(head);
+
+      const meta = document.createElement('div');
+      meta.className = 'cd-scope-meta';
+      const flags = sc.keys
+        ? ['cnb_token', 'github_token', 'clouddive_api_token', 'archive_key']
+            .map((k) => `${k}=${sc.keys[k] ? '✓' : '✗'}`)
+            .join(' · ')
+        : '';
+      meta.textContent = [sc.mode || '', sc.isDefault ? sc.detail || '' : flags, !sc.isDefault && !sc.healthy ? sc.detail || '' : '']
+        .filter(Boolean)
+        .join(' · ');
+      item.appendChild(meta);
+
+      if (!sc.isDefault) {
+        const editForm = document.createElement('form');
+        editForm.className = 'cd-iso-inline-form';
+        editForm.autocomplete = 'off';
+
+        const keySel = document.createElement('select');
+        keySel.className = 'cd-select cd-select-mini';
+        for (const k of ['cnb_token', 'github_token', 'clouddive_api_token', 'archive_key']) {
+          const opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = k;
+          keySel.appendChild(opt);
+        }
+        const inp = document.createElement('input');
+        inp.type = 'password';
+        inp.className = 'cd-input';
+        inp.autocomplete = 'off';
+        inp.spellcheck = false;
+        inp.placeholder = pack.ph_iso_token;
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'submit';
+        saveBtn.className = 'cd-btn cd-btn-primary cd-btn-sm';
+        saveBtn.textContent = pack.btn_update_iso_token;
+
+        editForm.appendChild(keySel);
+        editForm.appendChild(inp);
+        editForm.appendChild(saveBtn);
+        editForm.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          const val = String(inp.value || '').trim();
+          if (!val) return;
+          saveBtn.disabled = true;
+          try {
+            await rpcCall('ui/vault_set_secret', { scope: sc.scope, key: keySel.value, value: val }, 20000);
+            inp.value = '';
+            const out = document.getElementById('vault-status-output');
+            if (out) {
+              out.hidden = false;
+              out.className = 'cd-banner cd-banner-ok';
+              out.textContent = pack.msg_iso_token_updated(sc.scope, keySel.value);
+            }
+            await refreshPluginHome();
+          } catch (err) {
+            const out = document.getElementById('vault-status-output');
+            if (out) {
+              out.hidden = false;
+              out.className = 'cd-banner cd-banner-err';
+              out.textContent = err instanceof Error ? err.message : String(err);
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+        item.appendChild(editForm);
+      }
+
+      box.appendChild(item);
+    }
+  }
+
   function renderPluginHomeState(info) {
-    if (info) lastPluginHomeInfo = info;
+    if (info) {
+      lastPluginHomeInfo = info;
+      lastPluginHomeError = '';
+    }
     const cur = lastPluginHomeInfo;
     const pack = langPack();
     const pathEl = document.getElementById('plugin-home-path');
@@ -747,8 +1027,13 @@
     const provName = document.getElementById('vault-provider-name');
     if (pathEl && cur?.path) pathEl.textContent = cur.path;
     if (homePill) {
-      homePill.className = `cd-pill ${cur?.initialized ? 'cd-pill-ok' : 'cd-pill-warn'}`;
-      homePill.textContent = cur?.initialized ? pack.pill_home_ready : pack.pill_home_uninit;
+      if (!cur && lastPluginHomeError) {
+        homePill.className = 'cd-pill cd-pill-warn';
+        homePill.textContent = pack.pill_home_err;
+      } else {
+        homePill.className = `cd-pill ${cur?.initialized ? 'cd-pill-ok' : 'cd-pill-warn'}`;
+        homePill.textContent = cur?.initialized ? pack.pill_home_ready : pack.pill_home_uninit;
+      }
     }
     if (vaultPill) {
       vaultPill.className = `cd-pill ${cur?.vaultHealthy ? 'cd-pill-ok' : 'cd-pill-warn'}`;
@@ -758,19 +1043,31 @@
       const active = cur?.activeVaultProvider || 'cindy-vault';
       provName.textContent = active === 'local-vault' ? pack.vault_local_label(cur?.vaultMode || 'file-encrypted') : pack.vault_cindy_label;
     }
+    renderSettingsVaultScopes(cur?.scopes || []);
   }
 
-  async function refreshPluginHome() {
+  async function refreshPluginHome(attempt = 1) {
     try {
-      const res = await rpcCall('ui/plugin_home_status', {}, 15000);
+      const res = await rpcCall('ui/plugin_home_status', {}, 20000);
       renderPluginHomeState(res);
-    } catch {}
+    } catch (err) {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 600));
+        return refreshPluginHome(attempt + 1);
+      }
+      lastPluginHomeError = err instanceof Error ? err.message : String(err);
+      renderPluginHomeState();
+    }
   }
 
   function bindEvents() {
     document.getElementById('btn-use-cnb')?.addEventListener('click', () => switchDefaultBackend('cnb'));
     document.getElementById('btn-use-github')?.addEventListener('click', () => switchDefaultBackend('github'));
     document.getElementById('init-backend')?.addEventListener('change', syncInitBackendVisibility);
+    document.getElementById('init-vault-isolated')?.addEventListener('change', syncInitBackendVisibility);
+    document.getElementById('init-vault-mode')?.addEventListener('change', syncInitBackendVisibility);
+    document.getElementById('init-profile-id')?.addEventListener('input', syncInitBackendVisibility);
+    document.getElementById('init-vault-scope')?.addEventListener('input', () => { initScopeManuallyEdited = true; });
 
     const btnDiscover = document.getElementById('btn-discover-owner');
     const ownerInput = document.getElementById('init-owner');
@@ -779,6 +1076,17 @@
       btnDiscover.addEventListener('click', async () => {
         const pack = langPack();
         const backend = document.getElementById('init-backend')?.value || 'cnb';
+        if (document.getElementById('init-vault-isolated')?.checked) {
+          if (initOutput) {
+            initOutput.hidden = false;
+            initOutput.className = 'cd-banner cd-banner-warn';
+            initOutput.textContent = /^zh\b/i.test(locale)
+              ? '已开启局部独立 Vault：请直接填写目标 Owner，建档时绝不借用全局保险库。'
+              : 'Isolated Vault is enabled: enter your target Owner directly (global Vault is never borrowed).';
+          }
+          ownerInput.focus();
+          return;
+        }
         btnDiscover.disabled = true;
         btnDiscover.textContent = pack.btn_discovering;
         try {
@@ -819,31 +1127,55 @@
         const cpus = Number(document.getElementById('init-cpus')?.value || 4);
         const resolution = String(document.getElementById('init-resolution')?.value || '1920x1080');
         const secretsRepo = String(document.getElementById('init-secrets-repo')?.value || '').trim();
-        const secretsFile = String(document.getElementById('init-secrets-file')?.value || 'clouddive.yml').trim();
+        const secretsFile = String(document.getElementById('init-secrets-file')?.value || '').trim();
+        const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
+        const vaultScope = isIso ? String(document.getElementById('init-vault-scope')?.value || '').trim() || deriveScopeSlug(profileId) : 'default';
+        const vaultProviderMode = document.getElementById('init-vault-mode')?.value === 'local-http' ? 'local-http' : 'file-encrypted';
+        const tokEl = document.getElementById('init-vault-token');
+        const vaultPlatformToken = isIso && vaultProviderMode === 'file-encrypted' ? String(tokEl?.value || '').trim() : '';
+        const vaultEndpoint = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('init-vault-endpoint')?.value || '').trim() : '';
+        const vaultTokenEnv = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('init-vault-token-env')?.value || '').trim() : '';
         if (!owner || !repoName || !profileId) return;
+
+        if (isIso && vaultProviderMode === 'file-encrypted' && !vaultPlatformToken) {
+          initOutput.hidden = false;
+          initOutput.className = 'cd-banner cd-banner-warn';
+          initOutput.textContent = pack.msg_need_iso_token;
+          tokEl?.focus();
+          return;
+        }
+        if (isIso && vaultProviderMode === 'local-http' && !vaultEndpoint) {
+          initOutput.hidden = false;
+          initOutput.className = 'cd-banner cd-banner-warn';
+          initOutput.textContent = pack.msg_need_iso_endpoint;
+          document.getElementById('init-vault-endpoint')?.focus();
+          return;
+        }
 
         initBtn.disabled = true;
         initBtn.textContent = pack.btn_initializing;
         initOutput.hidden = true;
         try {
-          await refreshSecrets();
-          const generatedNotices = [];
-          if (!secretsStatus.clouddive_api_token?.saved || !secretsStatus.gateway_sync_token?.saved) {
-            const tok = generateStrongToken(24);
-            await saveSecret('clouddive_api_token', tok);
-            generatedNotices.push(`CLOUDDIVE_API_TOKEN=${tok}`);
-          }
-          if (!secretsStatus.archive_key?.saved) {
-            const ak = generateStrongToken(24);
-            await saveSecret('archive_key', ak);
-            generatedNotices.push(`CLOUDDIVE_ARCHIVE_KEY=${ak}`);
-          }
-          if (generatedNotices.length > 0) {
-            const genBox = document.getElementById('gen-token-box');
-            const genVal = document.getElementById('gen-token-val');
-            if (genBox && genVal) {
-              genVal.textContent = generatedNotices.join('\n');
-              genBox.hidden = false;
+          if (!isIso) {
+            await refreshSecrets();
+            const generatedNotices = [];
+            if (!secretsStatus.clouddive_api_token?.saved || !secretsStatus.gateway_sync_token?.saved) {
+              const tok = generateStrongToken(24);
+              await saveSecret('clouddive_api_token', tok);
+              generatedNotices.push(`CLOUDDIVE_API_TOKEN=${tok}`);
+            }
+            if (!secretsStatus.archive_key?.saved) {
+              const ak = generateStrongToken(24);
+              await saveSecret('archive_key', ak);
+              generatedNotices.push(`CLOUDDIVE_ARCHIVE_KEY=${ak}`);
+            }
+            if (generatedNotices.length > 0) {
+              const genBox = document.getElementById('gen-token-box');
+              const genVal = document.getElementById('gen-token-val');
+              if (genBox && genVal) {
+                genVal.textContent = generatedNotices.join('\n');
+                genBox.hidden = false;
+              }
             }
           }
 
@@ -856,30 +1188,45 @@
               profileId,
               cpus,
               resolution,
-              ...(backend === 'cnb' ? { secretsRepo: secretsRepo || `${owner}/secrets`, secretsFile } : {}),
+              vaultMode: isIso ? 'isolated' : 'inherit',
+              ...(isIso
+                ? {
+                    vaultScope,
+                    vaultProviderMode,
+                    ...(vaultPlatformToken ? { vaultPlatformToken } : {}),
+                    ...(vaultEndpoint ? { vaultEndpoint, vaultTokenEnv } : {}),
+                  }
+                : {}),
+              ...(backend === 'cnb' ? { secretsRepo: secretsRepo || `${owner}/secrets`, ...(secretsFile ? { secretsFile } : {}) } : {}),
               setDefault: true,
             },
             90000,
           );
-          await loadKv();
+          if (tokEl) tokEl.value = '';
+          const isoCb = document.getElementById('init-vault-isolated');
+          if (isoCb) isoCb.checked = false;
+          initScopeManuallyEdited = false;
+          syncInitBackendVisibility();
+          await Promise.all([loadKv(), refreshPluginHome()]);
           const zh = /^zh\b/i.test(locale);
+          const vSuffix = res.vaultMode === 'isolated' ? (zh ? ` · 独立 Vault: ${res.vaultScope}` : ` · Isolated Vault: ${res.vaultScope}`) : '';
           const lines = [];
           if (backend === 'cnb') {
             lines.push(zh
-              ? `✓ CNB 私有运行仓 ${res.repo} 初始化完成（${res.repoCreated ? '新建私有仓' : '已校验私有仓'} · ${res.cpus}c · ${res.resolution}）`
-              : `✓ CNB private runner ${res.repo} ready (${res.repoCreated ? 'created' : 'verified'} · ${res.cpus}c · ${res.resolution})`);
+              ? `✓ CNB 私有运行仓 ${res.repo} 初始化完成（${res.repoCreated ? '新建私有仓' : '已校验私有仓'} · ${res.cpus}c · ${res.resolution}${vSuffix}）`
+              : `✓ CNB private runner ${res.repo} ready (${res.repoCreated ? 'created' : 'verified'} · ${res.cpus}c · ${res.resolution}${vSuffix})`);
             lines.push(zh
               ? `✓ 密钥已同步至 ${res.secretsRepo}/${res.secretsFile}；写入模板：${(res.bootstrapFiles || []).join(', ') || '已存在'}`
               : `✓ Secrets synced to ${res.secretsRepo}/${res.secretsFile}; templates: ${(res.bootstrapFiles || []).join(', ') || 'already present'}`);
           } else {
             lines.push(zh
-              ? `✓ GitHub 私有运行仓 ${res.repo} 初始化完成（${res.repoCreated ? '新建私有仓' : '已校验私有仓'} · ${res.cpus}c → ${res.mappedMachine} · ${res.resolution}）`
-              : `✓ GitHub private runner ${res.repo} ready (${res.repoCreated ? 'created' : 'verified'} · ${res.cpus}c → ${res.mappedMachine} · ${res.resolution})`);
+              ? `✓ GitHub 私有运行仓 ${res.repo} 初始化完成（${res.repoCreated ? '新建私有仓' : '已校验私有仓'} · ${res.cpus}c → ${res.mappedMachine} · ${res.resolution}${vSuffix}）`
+              : `✓ GitHub private runner ${res.repo} ready (${res.repoCreated ? 'created' : 'verified'} · ${res.cpus}c → ${res.mappedMachine} · ${res.resolution}${vSuffix})`);
             if (res.secretsSynced) {
               lines.push(zh ? '✓ CLOUDDIVE_API_TOKEN 与 CLOUDDIVE_ARCHIVE_KEY 已写入 Codespaces Secrets。' : '✓ Codespaces Secrets synced automatically.');
             } else {
               lines.push(zh
-                ? `⚠ 未自动写入 Codespaces Secrets（${res.secretsSyncReason || '需本机 gh CLI'}），请前往 ${res.secretsUrl} 填入上方生成的密钥。`
+                ? `⚠ 未自动写入 Codespaces Secrets（${res.secretsSyncReason || '需本机 gh CLI'}），请前往 ${res.secretsUrl} 填入密钥。`
                 : `⚠ Could not auto-sync Codespaces Secrets (${res.secretsSyncReason || 'gh CLI unavailable'}). Add them at ${res.secretsUrl}.`);
             }
           }
@@ -1158,8 +1505,12 @@
           workdirBinding,
         };
         const idx = kvState.profiles.findIndex((x) => x.id === id);
-        if (idx >= 0) kvState.profiles[idx] = { ...kvState.profiles[idx], ...next };
-        else kvState.profiles.push(next);
+        if (idx >= 0) {
+          // Preserve existing Vault ownership read-only (never flip inherit <-> isolated on existing profile)
+          kvState.profiles[idx] = { ...kvState.profiles[idx], ...next };
+        } else {
+          kvState.profiles.push({ ...next, vaultMode: 'inherit', vaultScope: 'default' });
+        }
         if (!kvState.defaultProfileId) kvState.defaultProfileId = id;
         await persistKv(true);
         renderBackendSummary();

@@ -1,15 +1,43 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Pluggable VaultProvider Abstraction (v1.3.0)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v1.4.0)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
 //   - Plugin home defaults to ~/.clouddive-plugin (overridable via CLOUDDIVE_PLUGIN_HOME),
 //     completely decoupled from ~/.config/clouddive.
-//   - Directories are enforced at mode 0700; sensitive metadata and encrypted vault files at 0600.
-//   - All paths inside plugin home are strictly confined via realpathSync with symlink-escape blocking.
-//   - Default VaultProvider is always `cindy-vault` (Cindy Host safeStorage).
-//   - `local-http` strictly allows loopback endpoints only (127.0.0.1 / localhost / [::1]) with redirects blocked.
+//   - Directories are enforced at mode 0700; sensitive metadata, keyfiles, and encrypted vault
+//     files are enforced at mode 0600.
+//   - All paths inside plugin home are strictly confined via realpathSync with per-segment
+//     symlink-escape blocking.
+//   - Multi-scope directory layout:
+//       ~/.clouddive-plugin/
+//       ├── manifest.json                 # schemaVersion: 2, defaultVaultScope: "default"
+//       ├── profiles/index.json           # non-secret profile metadata (includes vaultMode/vaultScope)
+//       ├── vaults/
+//       │   ├── default/provider.json     # global default scope (default: cindy-vault)
+//       │   └── <isolated-scope>/         # strictly isolated local Vault scope
+//       │       ├── provider.json         # mode: file-encrypted | local-http | exec-bridge
+//       │       ├── .master.key           # 0600 per-scope 32-byte CSPRNG key (when passphraseEnv unset)
+//       │       └── secrets.enc           # 0600 AES-256-GCM + scrypt + scope-bound AAD
+//       └── state/
+//   - Backward compatibility: a legacy v1 home with vault/provider.json (and no vaults/default/)
+//     is automatically read as the "default" scope without data loss.
+//   - Three-layer Fail-Closed isolation for isolated scopes (<scope> !== "default"):
+//     1) Physical confinement: file/keyFile paths MUST reside inside vaults/<scope>/.
+//     2) Cryptographic isolation: unique per-scope random .master.key (or custom passphraseEnv) +
+//        per-write random salt/IV + scope-bound GCM AAD ("clouddive-plugin-vault-v2:scope:<scope>").
+//        Ciphertext copied from scope A cannot be decrypted by scope B even with the same passphrase.
+//     3) Strict no-fallback: missing scope or missing secret fails closed with VAULT_SCOPE_NOT_FOUND
+//        or VAULT_SECRET_MISSING and NEVER falls back to global default / Cindy Host vault.
+//   - Security boundary of per-scope .master.key (0600):
+//       Provides zero-friction UX inside Cindy and full cross-scope + cross-OS-user isolation.
+//       Because .master.key sits beside secrets.enc under the same OS user (0600), another process
+//       running as the *same* OS user with disk access could read both files. Users requiring
+//       off-disk master key protection or enterprise KMS backing should configure `passphraseEnv`
+//       or `local-http` (loopback Vault daemon).
+//   - `local-http` strictly allows loopback endpoints only (127.0.0.1 / localhost / [::1]) with
+//     redirects blocked.
 //   - `exec-bridge` is disabled by default, requires explicit opt-in + absolute allowlist + shell:false.
 //   - Public status/health summaries NEVER emit plaintext secret values, tails, passphrases, or tokens.
 
@@ -22,11 +50,12 @@ const os = require('node:os');
 const path = require('node:path');
 
 const PLUGIN_ID = 'clouddive';
-const PLUGIN_HOME_SCHEMA_VERSION = 1;
-const VAULT_SCHEMA_VERSION = 1;
+const PLUGIN_HOME_SCHEMA_VERSION = 2;
+const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
-const VAULT_FILE_AAD = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
+const DEFAULT_VAULT_SCOPE = 'default';
+const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 
 const KNOWN_SECRET_KEYS = [
   'cnb_token',
@@ -39,9 +68,20 @@ const KNOWN_SECRET_KEYS = [
 ];
 
 const SECRET_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-const FORBIDDEN_EXEC_BASENAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'cmd.exe', 'powershell', 'pwsh']);
+const FORBIDDEN_EXEC_BASENAMES = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'cmd', 'cmd.exe', 'powershell', 'pwsh',
+]);
+
+const ALLOWED_VAULT_PROVIDER_MODES = new Set([
+  'host-safe-storage',
+  'file-encrypted',
+  'local-http',
+  'exec-bridge',
+]);
 
 const ALLOWED_PROFILE_FIELDS = [
   'id',
@@ -57,6 +97,9 @@ const ALLOWED_PROFILE_FIELDS = [
   'location',
   'secretsRepo',
   'secretsFile',
+  'vaultMode',
+  'vaultScope',
+  'vaultProviderMode',
   'workdirBinding',
   'sessionBinding',
   'taskKindBinding',
@@ -98,6 +141,66 @@ function validateSecretKey(key) {
     throw makeError('VAULT_INVALID_KEY', `Invalid vault secret key '${key}'.`);
   }
   return k;
+}
+
+function validateVaultScope(rawScope, { allowDefault = true } = {}) {
+  const s = String(rawScope ?? '').trim();
+  if (!s) {
+    if (allowDefault) return DEFAULT_VAULT_SCOPE;
+    throw makeError('VAULT_INVALID_SCOPE', 'Isolated vault scope must be a non-empty slug.');
+  }
+  if (
+    FORBIDDEN_KEYS.has(s) ||
+    s.includes('..') ||
+    s.includes('/') ||
+    s.includes('\\') ||
+    s.includes('\0')
+  ) {
+    throw makeError('VAULT_INVALID_SCOPE', `Unsafe vault scope '${rawScope}'.`);
+  }
+  if (s === DEFAULT_VAULT_SCOPE) {
+    if (allowDefault) return DEFAULT_VAULT_SCOPE;
+    throw makeError('VAULT_INVALID_SCOPE', `Isolated vault scope cannot be '${DEFAULT_VAULT_SCOPE}'.`);
+  }
+  if (!ISOLATED_SCOPE_RE.test(s)) {
+    throw makeError(
+      'VAULT_INVALID_SCOPE',
+      `Invalid vault scope '${rawScope}'. Expected lowercase slug matching ^[a-z0-9][a-z0-9_-]{0,47}$.`,
+    );
+  }
+  return s;
+}
+
+function deriveVaultScopeSlug(raw) {
+  let slug = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  if (!slug || slug === DEFAULT_VAULT_SCOPE || !ISOLATED_SCOPE_RE.test(slug)) {
+    slug = slug === DEFAULT_VAULT_SCOPE ? 'profile-isolated' : 'isolated-vault';
+  }
+  return slug;
+}
+
+function deriveCnbSecretsFilename(profileId) {
+  const safe = String(profileId ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '')
+    .slice(0, 48);
+  if (!safe) return 'clouddive.yml';
+  return `clouddive-${safe}.yml`;
+}
+
+function makeScopeAad(scope) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  if (cleanScope === DEFAULT_VAULT_SCOPE) return VAULT_FILE_AAD_V1;
+  return Buffer.from(`clouddive-plugin-vault-v2:scope:${cleanScope}`, 'utf8');
 }
 
 function expandHomePrefix(rawPath) {
@@ -279,6 +382,18 @@ function sanitizeProfileEntry(raw) {
     if (field === 'cpus') {
       const n = Number(val);
       if (Number.isInteger(n) && n >= 1 && n <= 128) out.cpus = n;
+    } else if (field === 'vaultMode') {
+      out.vaultMode = val === 'isolated' ? 'isolated' : 'inherit';
+    } else if (field === 'vaultScope') {
+      const clean = String(val || '').trim();
+      if (clean) {
+        try {
+          out.vaultScope = validateVaultScope(clean, { allowDefault: true });
+        } catch {}
+      }
+    } else if (field === 'vaultProviderMode') {
+      const clean = String(val || '').trim();
+      if (ALLOWED_VAULT_PROVIDER_MODES.has(clean)) out.vaultProviderMode = clean;
     } else if (typeof val === 'string') {
       const clean = val.trim();
       if (clean && !/[\r\n\0]/.test(clean) && clean.length <= 256) {
@@ -288,33 +403,64 @@ function sanitizeProfileEntry(raw) {
   }
   if (!out.id || !out.repo) return null;
   out.backend = out.backend === 'github' ? 'github' : 'cnb';
+  if (out.vaultMode === 'isolated') {
+    if (!out.vaultScope || out.vaultScope === DEFAULT_VAULT_SCOPE) {
+      out.vaultMode = 'inherit';
+      out.vaultScope = DEFAULT_VAULT_SCOPE;
+    }
+  } else {
+    out.vaultMode = 'inherit';
+    out.vaultScope = DEFAULT_VAULT_SCOPE;
+  }
   return out;
 }
 
-function initPluginHome({ pluginHome, pluginVersion = '1.3.0' } = {}) {
+function initPluginHome({ pluginHome, pluginVersion = '1.4.0' } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   ensureDirStrict(homePath, 0o700);
   const homeReal = fs.realpathSync(homePath);
 
-  for (const sub of ['profiles', 'vault', 'state']) {
+  for (const sub of ['profiles', 'vaults', path.join('vaults', DEFAULT_VAULT_SCOPE), 'state']) {
     const { candidate } = resolveConfinedPluginPath(homeReal, sub);
     ensureDirStrict(candidate, 0o700);
   }
 
   const now = new Date().toISOString();
-  const providerFile = resolveConfinedPluginPath(homeReal, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' }).candidate;
+  const defaultRel = path.join('vaults', DEFAULT_VAULT_SCOPE, 'provider.json');
+  const defaultSub = path.join('vaults', DEFAULT_VAULT_SCOPE);
+  const defaultProviderFile = resolveConfinedPluginPath(homeReal, defaultRel, { allowedSubdir: defaultSub }).candidate;
+
   let activeProvider = DEFAULT_VAULT_PROVIDER;
-  if (!fs.existsSync(providerFile)) {
-    const defaultProviderDoc = {
+  if (!fs.existsSync(defaultProviderFile)) {
+    // Smooth migration: if a legacy v1 vault/provider.json exists, preserve its config in vaults/default/provider.json
+    let migratedDoc = null;
+    try {
+      const legacyRel = path.join('vault', 'provider.json');
+      const legacyPath = resolveConfinedPluginPath(homeReal, legacyRel, { allowedSubdir: 'vault' }).candidate;
+      if (fs.existsSync(legacyPath)) {
+        const legacyDoc = readJsonConfined(homeReal, legacyRel, { allowedSubdir: 'vault' });
+        if (legacyDoc && typeof legacyDoc === 'object' && typeof legacyDoc.provider === 'string') {
+          migratedDoc = {
+            ...legacyDoc,
+            schemaVersion: VAULT_SCHEMA_VERSION,
+            scope: DEFAULT_VAULT_SCOPE,
+          };
+        }
+      }
+    } catch {}
+
+    const providerDoc = migratedDoc || {
       schemaVersion: VAULT_SCHEMA_VERSION,
+      scope: DEFAULT_VAULT_SCOPE,
       provider: DEFAULT_VAULT_PROVIDER,
       mode: 'host-safe-storage',
       description: 'Default Cindy Host encrypted vault (network.secrets + node.secretBindings).',
     };
-    writeFileAtomicStrict(providerFile, `${JSON.stringify(defaultProviderDoc, null, 2)}\n`, 0o600);
+    activeProvider = String(providerDoc.provider || DEFAULT_VAULT_PROVIDER);
+    writeFileAtomicStrict(defaultProviderFile, `${JSON.stringify(providerDoc, null, 2)}\n`, 0o600);
   } else {
     try {
-      const existingProv = readJsonConfined(homeReal, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' });
+      const existingProv = readJsonConfined(homeReal, defaultRel, { allowedSubdir: defaultSub });
       if (existingProv && typeof existingProv.provider === 'string') {
         activeProvider = existingProv.provider;
       }
@@ -331,11 +477,12 @@ function initPluginHome({ pluginHome, pluginVersion = '1.3.0' } = {}) {
   const manifestDoc = {
     schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
     pluginId: PLUGIN_ID,
-    pluginVersion: String(pluginVersion || '1.3.0'),
+    pluginVersion: String(pluginVersion || '1.4.0'),
+    defaultVaultScope: DEFAULT_VAULT_SCOPE,
     activeVaultProvider: activeProvider,
     layout: {
       profiles: 'profiles',
-      vault: 'vault',
+      vaults: 'vaults',
       state: 'state',
     },
     createdAt: existingManifest?.createdAt || now,
@@ -347,7 +494,7 @@ function initPluginHome({ pluginHome, pluginVersion = '1.3.0' } = {}) {
   if (!fs.existsSync(profilesIndex)) {
     writeFileAtomicStrict(
       profilesIndex,
-      `${JSON.stringify({ schemaVersion: 1, defaultProfileId: '', profiles: [], updatedAt: now }, null, 2)}\n`,
+      `${JSON.stringify({ schemaVersion: 2, defaultProfileId: '', profiles: [], updatedAt: now }, null, 2)}\n`,
       0o600,
     );
   }
@@ -357,11 +504,12 @@ function initPluginHome({ pluginHome, pluginVersion = '1.3.0' } = {}) {
     path: homeReal,
     initialized: true,
     schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
+    defaultVaultScope: DEFAULT_VAULT_SCOPE,
     activeVaultProvider: activeProvider,
   };
 }
 
-function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '1.3.0' } = {}) {
+function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '1.4.0' } = {}) {
   const initRes = initPluginHome({ pluginHome, pluginVersion });
   const homeReal = initRes.path;
   const sanitized = [];
@@ -373,7 +521,7 @@ function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', 
   }
   const defId = typeof defaultProfileId === 'string' ? defaultProfileId.trim().slice(0, 128) : '';
   const doc = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     defaultProfileId: defId,
     profiles: sanitized,
     updatedAt: new Date().toISOString(),
@@ -493,14 +641,21 @@ function loopbackHttpJson(baseUrl, reqPath, { method = 'GET', headers = {}, body
 
 function createCindyVaultProvider() {
   return {
+    scope: DEFAULT_VAULT_SCOPE,
     provider: 'cindy-vault',
     mode: 'host-safe-storage',
     getDescriptor() {
-      return { provider: 'cindy-vault', mode: 'host-safe-storage', label: 'Cindy Built-in Encrypted Vault' };
+      return {
+        scope: DEFAULT_VAULT_SCOPE,
+        provider: 'cindy-vault',
+        mode: 'host-safe-storage',
+        label: 'Cindy Built-in Encrypted Vault',
+      };
     },
     async checkHealth() {
       return {
         ok: true,
+        scope: DEFAULT_VAULT_SCOPE,
         provider: 'cindy-vault',
         mode: 'host-safe-storage',
         healthy: true,
@@ -517,6 +672,7 @@ function createCindyVaultProvider() {
       }
       return {
         ok: true,
+        scope: DEFAULT_VAULT_SCOPE,
         provider: 'cindy-vault',
         mode: 'host-safe-storage',
         healthy: true,
@@ -540,19 +696,22 @@ function createCindyVaultProvider() {
   };
 }
 
-function encryptVaultMap(secretMap, passphrase) {
+function encryptVaultMap(secretMap, passphrase, { scope = DEFAULT_VAULT_SCOPE } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const pass = String(passphrase || '');
   if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', 'Passphrase is required for file-encrypted vault.');
   const salt = crypto.randomBytes(16);
   const iv = crypto.randomBytes(12);
   const key = crypto.scryptSync(pass, salt, 32, { N: 16384, r: 8, p: 1 });
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  cipher.setAAD(VAULT_FILE_AAD);
+  cipher.setAAD(makeScopeAad(cleanScope));
   const plaintext = Buffer.from(JSON.stringify(secretMap), 'utf8');
   const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   const tag = cipher.getAuthTag();
+  const isIsolated = cleanScope !== DEFAULT_VAULT_SCOPE;
   return {
-    version: 1,
+    version: isIsolated ? 2 : 1,
+    ...(isIsolated ? { scope: cleanScope } : {}),
     cipher: 'aes-256-gcm',
     kdf: 'scrypt',
     salt: salt.toString('base64'),
@@ -564,11 +723,23 @@ function encryptVaultMap(secretMap, passphrase) {
   };
 }
 
-function decryptVaultEnvelope(envelope, passphrase) {
+function decryptVaultEnvelope(envelope, passphrase, { scope = DEFAULT_VAULT_SCOPE } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const isIsolated = cleanScope !== DEFAULT_VAULT_SCOPE;
   const pass = String(passphrase || '');
   if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', 'Passphrase is required to decrypt local vault file.');
-  if (!envelope || envelope.version !== 1 || envelope.cipher !== 'aes-256-gcm') {
+  if (!envelope || envelope.cipher !== 'aes-256-gcm') {
     throw makeError('VAULT_CORRUPT', 'Unsupported or corrupt encrypted vault envelope.');
+  }
+  if (isIsolated) {
+    if (envelope.version !== 2 || envelope.scope !== cleanScope) {
+      throw makeError(
+        'VAULT_SCOPE_MISMATCH',
+        `SECURITY REFUSAL: Encrypted vault file scope mismatch (expected '${cleanScope}', got '${envelope.scope || 'v1/default'}').`,
+      );
+    }
+  } else if (envelope.version !== 1 && !(envelope.version === 2 && (!envelope.scope || envelope.scope === DEFAULT_VAULT_SCOPE))) {
+    throw makeError('VAULT_CORRUPT', 'Unsupported or corrupt encrypted vault envelope version.');
   }
   const salt = Buffer.from(String(envelope.salt || ''), 'base64');
   const iv = Buffer.from(String(envelope.iv || ''), 'base64');
@@ -579,7 +750,7 @@ function decryptVaultEnvelope(envelope, passphrase) {
   }
   const key = crypto.scryptSync(pass, salt, 32, { N: 16384, r: 8, p: 1 });
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAAD(VAULT_FILE_AAD);
+  decipher.setAAD(makeScopeAad(cleanScope));
   decipher.setAuthTag(tag);
   try {
     const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
@@ -589,16 +760,33 @@ function decryptVaultEnvelope(envelope, passphrase) {
     }
     return parsed;
   } catch {
-    throw makeError('VAULT_DECRYPT_FAILED', 'Failed to decrypt local encrypted vault (wrong passphrase or tampered file).');
+    throw makeError(
+      'VAULT_DECRYPT_FAILED',
+      `Failed to decrypt local encrypted vault for scope '${cleanScope}' (wrong key/passphrase, cross-scope file, or tampered data).`,
+    );
   }
 }
 
 function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
-  const relFile = String(cfg?.file || 'vault/secrets.enc').trim();
-  const passphraseEnv = String(cfg?.passphraseEnv || 'CLOUDDIVE_VAULT_PASSPHRASE').trim();
+  const scope = validateVaultScope(options.scope || cfg?.scope || DEFAULT_VAULT_SCOPE, { allowDefault: true });
+  const isDefault = scope === DEFAULT_VAULT_SCOPE;
+  const scopeSubdir = path.join('vaults', scope);
+  const relFile = String(cfg?.file || path.join(scopeSubdir, 'secrets.enc')).trim();
   const keyFileRel = String(cfg?.keyFile || '').trim();
+  // Isolated scopes NEVER silently inherit global CLOUDDIVE_VAULT_PASSPHRASE unless explicitly set in their provider.json.
+  const passphraseEnv = isDefault
+    ? String(cfg?.passphraseEnv || (keyFileRel ? '' : 'CLOUDDIVE_VAULT_PASSPHRASE')).trim()
+    : String(cfg?.passphraseEnv || '').trim();
 
-  const resolveVaultFile = () => resolveConfinedPluginPath(homePath, relFile, { allowedSubdir: 'vault' }).candidate;
+  const pickAllowedSubdir = (rel) => {
+    if (!isDefault) return scopeSubdir;
+    const norm = String(rel || '').replace(/\\/g, '/');
+    if (norm.startsWith('vault/')) return 'vault';
+    return scopeSubdir;
+  };
+
+  const resolveVaultFile = () =>
+    resolveConfinedPluginPath(homePath, relFile, { allowedSubdir: pickAllowedSubdir(relFile) }).candidate;
 
   const resolvePassphrase = () => {
     if (typeof options.passphrase === 'string' && options.passphrase.length > 0) {
@@ -608,7 +796,9 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
       return process.env[passphraseEnv];
     }
     if (keyFileRel) {
-      const kf = resolveConfinedPluginPath(homePath, keyFileRel, { allowedSubdir: 'vault' }).candidate;
+      const kf = resolveConfinedPluginPath(homePath, keyFileRel, {
+        allowedSubdir: pickAllowedSubdir(keyFileRel),
+      }).candidate;
       if (fs.existsSync(kf)) {
         if (!checkPosixMode(kf, 0o600)) {
           throw makeError('VAULT_INSECURE_PERMISSIONS', `Vault keyFile must have 0600 permissions: ${keyFileRel}`);
@@ -633,14 +823,27 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
     const env = readEnvelope();
     if (!env) return {};
     const pass = resolvePassphrase();
-    return decryptVaultEnvelope(env, pass);
+    return decryptVaultEnvelope(env, pass, { scope });
   };
 
+  const missingKeyDetail = () =>
+    passphraseEnv
+      ? `Passphrase unavailable (set env ${passphraseEnv})`
+      : keyFileRel
+        ? `Scope keyFile missing (${keyFileRel})`
+        : `No master key configured for scope '${scope}'`;
+
   return {
+    scope,
     provider: 'local-vault',
     mode: 'file-encrypted',
     getDescriptor() {
-      return { provider: 'local-vault', mode: 'file-encrypted', label: 'Local Encrypted Vault File (AES-256-GCM)' };
+      return {
+        scope,
+        provider: 'local-vault',
+        mode: 'file-encrypted',
+        label: 'Local Encrypted Vault File (AES-256-GCM)',
+      };
     },
     async checkHealth() {
       try {
@@ -649,35 +852,37 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
         if (!fs.existsSync(target)) {
           return {
             ok: true,
+            scope,
             provider: 'local-vault',
             mode: 'file-encrypted',
             healthy: Boolean(pass),
-            detail: pass
-              ? 'Encrypted vault file ready (no secrets stored yet)'
-              : `Passphrase unavailable (set env ${passphraseEnv})`,
+            detail: pass ? `Encrypted vault ready for scope '${scope}' (empty)` : missingKeyDetail(),
           };
         }
         const env = readEnvelope();
         if (!pass) {
           return {
             ok: true,
+            scope,
             provider: 'local-vault',
             mode: 'file-encrypted',
             healthy: false,
-            detail: `Encrypted vault file present, but passphrase env ${passphraseEnv} is unset`,
+            detail: missingKeyDetail(),
           };
         }
-        decryptVaultEnvelope(env, pass);
+        decryptVaultEnvelope(env, pass, { scope });
         return {
           ok: true,
+          scope,
           provider: 'local-vault',
           mode: 'file-encrypted',
           healthy: true,
-          detail: 'AES-256-GCM local vault verified',
+          detail: `AES-256-GCM local vault verified (scope: ${scope})`,
         };
       } catch (err) {
         return {
           ok: true,
+          scope,
           provider: 'local-vault',
           mode: 'file-encrypted',
           healthy: false,
@@ -693,40 +898,44 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
         if (!fs.existsSync(target)) {
           return {
             ok: true,
+            scope,
             provider: 'local-vault',
             mode: 'file-encrypted',
             healthy: Boolean(pass),
             keys,
-            detail: pass ? 'Encrypted vault ready (empty)' : `Passphrase env ${passphraseEnv} is unset`,
+            detail: pass ? `Encrypted vault ready for scope '${scope}' (empty)` : missingKeyDetail(),
           };
         }
         const env = readEnvelope();
         if (pass) {
-          const map = decryptVaultEnvelope(env, pass);
+          const map = decryptVaultEnvelope(env, pass, { scope });
           for (const k of KNOWN_SECRET_KEYS) {
             keys[k] = typeof map[k] === 'string' && map[k].trim().length > 0;
           }
           return {
             ok: true,
+            scope,
             provider: 'local-vault',
             mode: 'file-encrypted',
             healthy: true,
             keys,
-            detail: 'AES-256-GCM local vault verified',
+            detail: `AES-256-GCM local vault verified (scope: ${scope})`,
           };
         }
         const hintKeys = normalizeBooleanKeysMap(env.keys);
         return {
           ok: true,
+          scope,
           provider: 'local-vault',
           mode: 'file-encrypted',
           healthy: false,
           keys: hintKeys,
-          detail: `Passphrase env ${passphraseEnv} is unset`,
+          detail: missingKeyDetail(),
         };
       } catch (err) {
         return {
           ok: true,
+          scope,
           provider: 'local-vault',
           mode: 'file-encrypted',
           healthy: false,
@@ -745,34 +954,39 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
       const val = String(value ?? '').trim();
       if (!val) throw makeError('VAULT_INVALID_VALUE', 'Secret value must be non-empty.');
       const pass = resolvePassphrase();
-      if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', `Passphrase env ${passphraseEnv} is unset.`);
+      if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', missingKeyDetail());
       const target = resolveVaultFile();
       const map = fs.existsSync(target) ? readDecryptedMap() : {};
       map[k] = val;
-      const envelope = encryptVaultMap(map, pass);
+      const envelope = encryptVaultMap(map, pass, { scope });
       writeFileAtomicStrict(target, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
-      return { ok: true, key: k };
+      return { ok: true, scope, key: k };
     },
     async deleteSecret(key) {
       const k = validateSecretKey(key);
       const pass = resolvePassphrase();
-      if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', `Passphrase env ${passphraseEnv} is unset.`);
+      if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', missingKeyDetail());
       const target = resolveVaultFile();
-      if (!fs.existsSync(target)) return { ok: true, key: k };
+      if (!fs.existsSync(target)) return { ok: true, scope, key: k };
       const map = readDecryptedMap();
       delete map[k];
-      const envelope = encryptVaultMap(map, pass);
+      const envelope = encryptVaultMap(map, pass, { scope });
       writeFileAtomicStrict(target, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
-      return { ok: true, key: k };
+      return { ok: true, scope, key: k };
     },
   };
 }
 
-function createLocalHttpVaultProvider(cfg) {
+function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {}) {
+  const cleanScope = validateVaultScope(scope || cfg?.scope || DEFAULT_VAULT_SCOPE, { allowDefault: true });
   const endpointRaw = String(cfg?.endpoint || '').trim();
   const healthPath = String(cfg?.healthPath || '/v1/sys/health').trim();
   const statusPath = String(cfg?.statusPath || '').trim();
-  const secretPathTemplate = String(cfg?.secretPathTemplate || '/v1/secret/data/clouddive/{key}').trim();
+  const defaultTemplate =
+    cleanScope === DEFAULT_VAULT_SCOPE
+      ? '/v1/secret/data/clouddive/{key}'
+      : `/v1/secret/data/clouddive/${cleanScope}/{key}`;
+  const secretPathTemplate = String(cfg?.secretPathTemplate || defaultTemplate).trim();
   const valueJsonPath = String(cfg?.valueJsonPath || 'data.data.value').trim();
   const tokenEnv = String(cfg?.tokenEnv || 'CLOUDDIVE_LOCAL_VAULT_TOKEN').trim();
   const tokenHeader = String(cfg?.tokenHeader || 'X-Vault-Token').trim();
@@ -812,10 +1026,11 @@ function createLocalHttpVaultProvider(cfg) {
   };
 
   return {
+    scope: cleanScope,
     provider: 'local-vault',
     mode: 'local-http',
     getDescriptor() {
-      return { provider: 'local-vault', mode: 'local-http', label: 'Local Loopback HTTP Vault' };
+      return { scope: cleanScope, provider: 'local-vault', mode: 'local-http', label: 'Local Loopback HTTP Vault' };
     },
     async checkHealth() {
       try {
@@ -828,6 +1043,7 @@ function createLocalHttpVaultProvider(cfg) {
         const ok = res.status >= 200 && res.status < 300;
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'local-http',
           healthy: ok,
@@ -836,6 +1052,7 @@ function createLocalHttpVaultProvider(cfg) {
       } catch (err) {
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'local-http',
           healthy: false,
@@ -864,7 +1081,6 @@ function createLocalHttpVaultProvider(cfg) {
             };
           }
         }
-        // Fallback: probe known keys and immediately discard values, returning only booleans
         for (const k of KNOWN_SECRET_KEYS) {
           try {
             const val = await readSecretDirect(k);
@@ -877,6 +1093,7 @@ function createLocalHttpVaultProvider(cfg) {
       } catch (err) {
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'local-http',
           healthy: false,
@@ -903,7 +1120,7 @@ function createLocalHttpVaultProvider(cfg) {
       if (res.status < 200 || res.status >= 300) {
         throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault write failed (HTTP ${res.status}).`);
       }
-      return { ok: true, key: validateSecretKey(key) };
+      return { ok: true, scope: cleanScope, key: validateSecretKey(key) };
     },
     async deleteSecret(key) {
       assertLoopbackVaultEndpoint(endpointRaw);
@@ -916,12 +1133,13 @@ function createLocalHttpVaultProvider(cfg) {
       if (res.status !== 404 && (res.status < 200 || res.status >= 300)) {
         throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault delete failed (HTTP ${res.status}).`);
       }
-      return { ok: true, key: validateSecretKey(key) };
+      return { ok: true, scope: cleanScope, key: validateSecretKey(key) };
     },
   };
 }
 
-function createExecBridgeVaultProvider(homePath, cfg) {
+function createExecBridgeVaultProvider(homePath, cfg, { scope = DEFAULT_VAULT_SCOPE } = {}) {
+  const cleanScope = validateVaultScope(scope || cfg?.scope || DEFAULT_VAULT_SCOPE, { allowDefault: true });
   const enabled = cfg?.enabled === true;
   const cmdRaw = String(cfg?.command || '').trim();
   const allowedList = Array.isArray(cfg?.allowedCommands)
@@ -974,7 +1192,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
     const realCmd = resolveAllowedExec();
     const res = spawnSync(realCmd, [], {
       shell: false,
-      input: JSON.stringify(payload),
+      input: JSON.stringify({ scope: cleanScope, ...payload }),
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 256 * 1024,
@@ -982,6 +1200,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
         PATH: process.env.PATH || '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin',
         HOME: process.env.HOME || os.homedir(),
         CLOUDDIVE_PLUGIN_HOME: resolvePluginHomePath(homePath),
+        CLOUDDIVE_VAULT_SCOPE: cleanScope,
       },
     });
     if (res.error) {
@@ -1003,15 +1222,17 @@ function createExecBridgeVaultProvider(homePath, cfg) {
   };
 
   return {
+    scope: cleanScope,
     provider: 'local-vault',
     mode: 'exec-bridge',
     getDescriptor() {
-      return { provider: 'local-vault', mode: 'exec-bridge', label: 'Local Exec-Bridge Vault Adapter' };
+      return { scope: cleanScope, provider: 'local-vault', mode: 'exec-bridge', label: 'Local Exec-Bridge Vault Adapter' };
     },
     async checkHealth() {
       if (!enabled) {
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'exec-bridge',
           healthy: false,
@@ -1022,6 +1243,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
         const res = invokeBridge({ op: 'health' });
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'exec-bridge',
           healthy: Boolean(res.ok && res.healthy !== false),
@@ -1030,6 +1252,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
       } catch (err) {
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'exec-bridge',
           healthy: false,
@@ -1042,6 +1265,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
       if (!enabled) {
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'exec-bridge',
           healthy: false,
@@ -1053,6 +1277,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
         const res = invokeBridge({ op: 'status', keys: KNOWN_SECRET_KEYS });
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'exec-bridge',
           healthy: Boolean(res.ok && res.healthy !== false),
@@ -1062,6 +1287,7 @@ function createExecBridgeVaultProvider(homePath, cfg) {
       } catch (err) {
         return {
           ok: true,
+          scope: cleanScope,
           provider: 'local-vault',
           mode: 'exec-bridge',
           healthy: false,
@@ -1082,55 +1308,114 @@ function createExecBridgeVaultProvider(homePath, cfg) {
       if (!val) throw makeError('VAULT_INVALID_VALUE', 'Secret value must be non-empty.');
       const res = invokeBridge({ op: 'set', key: k, value: val });
       if (!res.ok) throw makeError('VAULT_EXEC_ERROR', 'exec-bridge failed to store secret.');
-      return { ok: true, key: k };
+      return { ok: true, scope: cleanScope, key: k };
     },
     async deleteSecret(key) {
       const k = validateSecretKey(key);
       const res = invokeBridge({ op: 'delete', key: k });
       if (!res.ok) throw makeError('VAULT_EXEC_ERROR', 'exec-bridge failed to delete secret.');
-      return { ok: true, key: k };
+      return { ok: true, scope: cleanScope, key: k };
     },
   };
 }
 
-function loadProviderDescriptor(pluginHomePath) {
+// ---------------------------------------------------------------------------
+// Multi-Scope Descriptor Resolution & Lifecycle
+// ---------------------------------------------------------------------------
+
+function loadProviderDescriptor(pluginHomePath, scope = DEFAULT_VAULT_SCOPE) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const homePath = resolvePluginHomePath(pluginHomePath);
+
+  if (cleanScope === DEFAULT_VAULT_SCOPE) {
+    if (!fs.existsSync(homePath)) {
+      return {
+        schemaVersion: VAULT_SCHEMA_VERSION,
+        scope: DEFAULT_VAULT_SCOPE,
+        provider: DEFAULT_VAULT_PROVIDER,
+        mode: 'host-safe-storage',
+      };
+    }
+    // v2 default scope path first, then seamless fallback to legacy v1 vault/provider.json
+    const v2Sub = path.join('vaults', DEFAULT_VAULT_SCOPE);
+    const v2Rel = path.join(v2Sub, 'provider.json');
+    let doc = readJsonConfined(homePath, v2Rel, { allowedSubdir: v2Sub });
+    if (!doc) {
+      doc = readJsonConfined(homePath, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' });
+    }
+    if (!doc || typeof doc !== 'object') {
+      return {
+        schemaVersion: VAULT_SCHEMA_VERSION,
+        scope: DEFAULT_VAULT_SCOPE,
+        provider: DEFAULT_VAULT_PROVIDER,
+        mode: 'host-safe-storage',
+      };
+    }
+    const provider = String(doc.provider || DEFAULT_VAULT_PROVIDER).trim();
+    if (provider !== 'cindy-vault' && provider !== 'local-vault') {
+      throw makeError('VAULT_INVALID_PROVIDER', `Unsupported vault provider '${provider}'.`);
+    }
+    return { ...doc, scope: DEFAULT_VAULT_SCOPE, provider };
+  }
+
+  // Isolated scope — STRICT FAIL-CLOSED: never fall back to default or cindy-vault!
   if (!fs.existsSync(homePath)) {
-    return { schemaVersion: VAULT_SCHEMA_VERSION, provider: DEFAULT_VAULT_PROVIDER, mode: 'host-safe-storage' };
+    throw makeError('VAULT_SCOPE_NOT_FOUND', `Isolated vault scope '${cleanScope}' not found (plugin home uninitialized).`);
   }
-  const doc = readJsonConfined(homePath, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' });
+  const isoSub = path.join('vaults', cleanScope);
+  const isoRel = path.join(isoSub, 'provider.json');
+  const doc = readJsonConfined(homePath, isoRel, { allowedSubdir: isoSub });
   if (!doc || typeof doc !== 'object') {
-    return { schemaVersion: VAULT_SCHEMA_VERSION, provider: DEFAULT_VAULT_PROVIDER, mode: 'host-safe-storage' };
+    throw makeError(
+      'VAULT_SCOPE_NOT_FOUND',
+      `Isolated vault scope '${cleanScope}' does not exist under vaults/${cleanScope}/. Refusing to fall back to global default vault.`,
+    );
   }
-  const provider = String(doc.provider || DEFAULT_VAULT_PROVIDER).trim();
-  if (provider !== 'cindy-vault' && provider !== 'local-vault') {
-    throw makeError('VAULT_INVALID_PROVIDER', `Unsupported vault provider '${provider}'.`);
+  const provider = String(doc.provider || '').trim();
+  if (provider === 'cindy-vault') {
+    throw makeError(
+      'VAULT_ISOLATED_NO_HOST_FALLBACK',
+      `Isolated vault scope '${cleanScope}' cannot use global cindy-vault.`,
+    );
   }
-  return { ...doc, provider };
+  if (provider !== 'local-vault') {
+    throw makeError('VAULT_INVALID_PROVIDER', `Unsupported isolated vault provider '${provider}' for scope '${cleanScope}'.`);
+  }
+  return { ...doc, scope: cleanScope, provider: 'local-vault' };
 }
 
-function createVaultProvider({ pluginHome, passphrase } = {}) {
+function createVaultProvider({ pluginHome, scope = DEFAULT_VAULT_SCOPE, passphrase } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const homePath = resolvePluginHomePath(pluginHome);
-  const cfg = loadProviderDescriptor(homePath);
+  const cfg = loadProviderDescriptor(homePath, cleanScope);
   if (cfg.provider === 'cindy-vault') {
+    if (cleanScope !== DEFAULT_VAULT_SCOPE) {
+      throw makeError(
+        'VAULT_ISOLATED_NO_HOST_FALLBACK',
+        `Isolated vault scope '${cleanScope}' cannot delegate to global cindy-vault.`,
+      );
+    }
     return createCindyVaultProvider();
   }
   const mode = String(cfg.mode || 'file-encrypted').trim();
   if (mode === 'file-encrypted') {
-    return createFileEncryptedVaultProvider(homePath, cfg, { passphrase });
+    return createFileEncryptedVaultProvider(homePath, cfg, { scope: cleanScope, passphrase });
   }
   if (mode === 'local-http') {
-    return createLocalHttpVaultProvider(cfg);
+    return createLocalHttpVaultProvider(cfg, { scope: cleanScope });
   }
   if (mode === 'exec-bridge') {
-    return createExecBridgeVaultProvider(homePath, cfg);
+    return createExecBridgeVaultProvider(homePath, cfg, { scope: cleanScope });
   }
-  throw makeError('VAULT_INVALID_MODE', `Unsupported local-vault mode '${mode}'.`);
+  throw makeError('VAULT_INVALID_MODE', `Unsupported local-vault mode '${mode}' for scope '${cleanScope}'.`);
 }
 
-function redactVaultSummary(raw) {
+function redactVaultSummary(raw, scopeFallback = DEFAULT_VAULT_SCOPE) {
+  const scope = String(raw?.scope || scopeFallback || DEFAULT_VAULT_SCOPE);
   return {
     ok: Boolean(raw?.ok),
+    scope,
+    isDefault: scope === DEFAULT_VAULT_SCOPE,
     provider: String(raw?.provider || DEFAULT_VAULT_PROVIDER),
     mode: String(raw?.mode || 'host-safe-storage'),
     healthy: Boolean(raw?.healthy),
@@ -1139,7 +1424,240 @@ function redactVaultSummary(raw) {
   };
 }
 
-async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '1.3.0', hostSecrets = null, passphrase } = {}) {
+async function initVaultScope({
+  pluginHome,
+  scope,
+  mode = 'file-encrypted',
+  endpoint = '',
+  healthPath = '/v1/sys/health',
+  statusPath = '',
+  secretPathTemplate = '',
+  valueJsonPath = 'data.data.value',
+  tokenEnv = '',
+  tokenHeader = 'X-Vault-Token',
+  passphraseEnv = '',
+  passphrase = '',
+  initialSecrets = null,
+  pluginVersion = '1.4.0',
+} = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const cleanMode = String(mode || 'file-encrypted').trim();
+  if (cleanMode !== 'file-encrypted' && cleanMode !== 'local-http') {
+    throw makeError('VAULT_INVALID_MODE', `Isolated vault scope creation supports 'file-encrypted' or 'local-http' (got '${cleanMode}').`);
+  }
+
+  const initRes = initPluginHome({ pluginHome, pluginVersion });
+  const homeReal = initRes.path;
+  const scopeSub = path.join('vaults', cleanScope);
+  const { candidate: scopeDir } = resolveConfinedPluginPath(homeReal, scopeSub, { allowedSubdir: 'vaults' });
+  ensureDirStrict(scopeDir, 0o700);
+
+  const providerRel = path.join(scopeSub, 'provider.json');
+  const { candidate: providerFile } = resolveConfinedPluginPath(homeReal, providerRel, { allowedSubdir: scopeSub });
+
+  let providerDoc;
+  if (cleanMode === 'file-encrypted') {
+    const cleanPassEnv = String(passphraseEnv || '').trim();
+    if (cleanPassEnv && !ENV_VAR_NAME_RE.test(cleanPassEnv)) {
+      throw makeError('VAULT_INVALID_CONFIG', `Invalid passphraseEnv name '${cleanPassEnv}'.`);
+    }
+    const secretsRel = path.join(scopeSub, 'secrets.enc').replace(/\\/g, '/');
+    providerDoc = {
+      schemaVersion: VAULT_SCHEMA_VERSION,
+      scope: cleanScope,
+      provider: 'local-vault',
+      mode: 'file-encrypted',
+      file: secretsRel,
+      kdf: 'scrypt',
+    };
+    if (cleanPassEnv) {
+      providerDoc.passphraseEnv = cleanPassEnv;
+    } else if (!passphrase) {
+      const keyRel = path.join(scopeSub, '.master.key').replace(/\\/g, '/');
+      const { candidate: keyFilePath } = resolveConfinedPluginPath(homeReal, keyRel, { allowedSubdir: scopeSub });
+      if (!fs.existsSync(keyFilePath)) {
+        const randomMasterKey = crypto.randomBytes(32).toString('base64url');
+        writeFileAtomicStrict(keyFilePath, `${randomMasterKey}\n`, 0o600);
+      } else if (!checkPosixMode(keyFilePath, 0o600)) {
+        fs.chmodSync(keyFilePath, 0o600);
+      }
+      providerDoc.keyFile = keyRel;
+    }
+  } else {
+    assertLoopbackVaultEndpoint(endpoint);
+    const cleanTokenEnv = String(tokenEnv || 'CLOUDDIVE_LOCAL_VAULT_TOKEN').trim();
+    if (cleanTokenEnv && !ENV_VAR_NAME_RE.test(cleanTokenEnv)) {
+      throw makeError('VAULT_INVALID_CONFIG', `Invalid tokenEnv name '${cleanTokenEnv}'.`);
+    }
+    const cleanHeader = String(tokenHeader || 'X-Vault-Token').trim();
+    if (!cleanHeader || /[\r\n\0]/.test(cleanHeader)) {
+      throw makeError('VAULT_INVALID_CONFIG', 'Invalid tokenHeader.');
+    }
+    providerDoc = {
+      schemaVersion: VAULT_SCHEMA_VERSION,
+      scope: cleanScope,
+      provider: 'local-vault',
+      mode: 'local-http',
+      endpoint: String(endpoint).trim(),
+      healthPath: String(healthPath || '/v1/sys/health').trim(),
+      statusPath: String(statusPath || '').trim(),
+      secretPathTemplate: String(secretPathTemplate || `/v1/secret/data/clouddive/${cleanScope}/{key}`).trim(),
+      valueJsonPath: String(valueJsonPath || 'data.data.value').trim(),
+      tokenEnv: cleanTokenEnv,
+      tokenHeader: cleanHeader,
+      timeoutMs: 5000,
+    };
+  }
+
+  writeFileAtomicStrict(providerFile, `${JSON.stringify(providerDoc, null, 2)}\n`, 0o600);
+
+  const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+  if (initialSecrets && typeof initialSecrets === 'object' && !Array.isArray(initialSecrets)) {
+    for (const [k, v] of Object.entries(initialSecrets)) {
+      const cleanVal = typeof v === 'string' ? v.trim() : '';
+      if (!cleanVal) continue;
+      if (!KNOWN_SECRET_KEYS.includes(k)) continue;
+      await prov.setSecret(k, cleanVal);
+    }
+  }
+
+  const st = await prov.status();
+  return redactVaultSummary(st, cleanScope);
+}
+
+async function setScopeSecret({ pluginHome, scope, key, value, passphrase } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const cleanKey = validateSecretKey(key);
+  if (!KNOWN_SECRET_KEYS.includes(cleanKey)) {
+    throw makeError('VAULT_INVALID_KEY', `Unsupported vault secret key '${cleanKey}'.`);
+  }
+  const prov = createVaultProvider({ pluginHome, scope: cleanScope, passphrase });
+  await prov.setSecret(cleanKey, value);
+  const st = await prov.status();
+  return {
+    ...redactVaultSummary(st, cleanScope),
+    updatedKey: cleanKey,
+  };
+}
+
+async function deleteScopeSecret({ pluginHome, scope, key, passphrase } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const cleanKey = validateSecretKey(key);
+  if (!KNOWN_SECRET_KEYS.includes(cleanKey)) {
+    throw makeError('VAULT_INVALID_KEY', `Unsupported vault secret key '${cleanKey}'.`);
+  }
+  const prov = createVaultProvider({ pluginHome, scope: cleanScope, passphrase });
+  await prov.deleteSecret(cleanKey);
+  const st = await prov.status();
+  return {
+    ...redactVaultSummary(st, cleanScope),
+    deletedKey: cleanKey,
+  };
+}
+
+function deleteVaultScope({ pluginHome, scope } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) {
+    return { ok: true, scope: cleanScope, deleted: false };
+  }
+  const scopeSub = path.join('vaults', cleanScope);
+  const { candidate: scopeDir } = resolveConfinedPluginPath(homePath, scopeSub, { allowedSubdir: 'vaults' });
+  if (!fs.existsSync(scopeDir)) {
+    return { ok: true, scope: cleanScope, deleted: false };
+  }
+  fs.rmSync(scopeDir, { recursive: true, force: true });
+  return { ok: true, scope: cleanScope, deleted: true };
+}
+
+async function listVaultScopes({ pluginHome, hostSecrets = null, passphrase } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  const results = [];
+
+  // 1. Default global scope first
+  try {
+    const defProv = createVaultProvider({ pluginHome: homePath, scope: DEFAULT_VAULT_SCOPE, passphrase });
+    results.push(redactVaultSummary(await defProv.status(hostSecrets), DEFAULT_VAULT_SCOPE));
+  } catch (err) {
+    results.push(
+      redactVaultSummary(
+        {
+          ok: false,
+          scope: DEFAULT_VAULT_SCOPE,
+          provider: 'local-vault',
+          mode: 'invalid',
+          healthy: false,
+          keys: emptyKeysMap(false),
+          detail: err instanceof Error ? err.message : String(err),
+        },
+        DEFAULT_VAULT_SCOPE,
+      ),
+    );
+  }
+
+  // 2. Enumerate isolated scopes under vaults/
+  try {
+    if (fs.existsSync(homePath)) {
+      const homeLstat = fs.lstatSync(homePath);
+      if (!homeLstat.isSymbolicLink() && homeLstat.isDirectory()) {
+        const homeReal = fs.realpathSync(homePath);
+        const vaultsDir = path.join(homeReal, 'vaults');
+        if (fs.existsSync(vaultsDir) && !fs.lstatSync(vaultsDir).isSymbolicLink() && fs.lstatSync(vaultsDir).isDirectory()) {
+          const entries = fs
+            .readdirSync(vaultsDir, { withFileTypes: true })
+            .filter((d) => !d.name.startsWith('.') && d.name !== DEFAULT_VAULT_SCOPE)
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+          for (const entry of entries) {
+            const name = entry.name;
+            if (!ISOLATED_SCOPE_RE.test(name)) continue;
+            if (entry.isSymbolicLink()) {
+              results.push(
+                redactVaultSummary(
+                  {
+                    ok: false,
+                    scope: name,
+                    provider: 'local-vault',
+                    mode: 'invalid',
+                    healthy: false,
+                    keys: emptyKeysMap(false),
+                    detail: 'Symlink vault scope directory is forbidden',
+                  },
+                  name,
+                ),
+              );
+              continue;
+            }
+            if (!entry.isDirectory()) continue;
+            try {
+              const isoProv = createVaultProvider({ pluginHome: homeReal, scope: name });
+              results.push(redactVaultSummary(await isoProv.status(), name));
+            } catch (err) {
+              results.push(
+                redactVaultSummary(
+                  {
+                    ok: false,
+                    scope: name,
+                    provider: 'local-vault',
+                    mode: 'invalid',
+                    healthy: false,
+                    keys: emptyKeysMap(false),
+                    detail: err instanceof Error ? err.message : String(err),
+                  },
+                  name,
+                ),
+              );
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+
+  return results;
+}
+
+async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '1.4.0', hostSecrets = null, passphrase } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   if (ensureInit) {
     initPluginHome({ pluginHome: homePath, pluginVersion });
@@ -1161,25 +1679,44 @@ async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersi
       resolvedPath = fs.realpathSync(homePath);
       const manifestPath = resolveConfinedPluginPath(resolvedPath, 'manifest.json').candidate;
       const profilesDir = resolveConfinedPluginPath(resolvedPath, 'profiles').candidate;
-      const vaultDir = resolveConfinedPluginPath(resolvedPath, 'vault').candidate;
       const stateDir = resolveConfinedPluginPath(resolvedPath, 'state').candidate;
-      const providerPath = resolveConfinedPluginPath(resolvedPath, path.join('vault', 'provider.json'), { allowedSubdir: 'vault' }).candidate;
+
+      const vaultsDir = resolveConfinedPluginPath(resolvedPath, 'vaults').candidate;
+      const defaultScopeDir = resolveConfinedPluginPath(resolvedPath, path.join('vaults', DEFAULT_VAULT_SCOPE)).candidate;
+      const v2ProviderPath = resolveConfinedPluginPath(
+        resolvedPath,
+        path.join('vaults', DEFAULT_VAULT_SCOPE, 'provider.json'),
+        { allowedSubdir: path.join('vaults', DEFAULT_VAULT_SCOPE) },
+      ).candidate;
+
+      const legacyVaultDir = resolveConfinedPluginPath(resolvedPath, 'vault').candidate;
+      const legacyProviderPath = resolveConfinedPluginPath(
+        resolvedPath,
+        path.join('vault', 'provider.json'),
+        { allowedSubdir: 'vault' },
+      ).candidate;
+
+      const hasV2Layout = fs.existsSync(vaultsDir) && fs.existsSync(defaultScopeDir) && fs.existsSync(v2ProviderPath);
+      const hasV1Layout = fs.existsSync(legacyVaultDir) && fs.existsSync(legacyProviderPath);
 
       initialized =
         fs.existsSync(manifestPath) &&
         fs.existsSync(profilesDir) &&
-        fs.existsSync(vaultDir) &&
         fs.existsSync(stateDir) &&
-        fs.existsSync(providerPath);
+        (hasV2Layout || hasV1Layout);
 
       if (initialized) {
-        permissionsOk =
+        const basePerms =
           checkPosixMode(resolvedPath, 0o700) &&
           checkPosixMode(profilesDir, 0o700) &&
-          checkPosixMode(vaultDir, 0o700) &&
           checkPosixMode(stateDir, 0o700) &&
-          checkPosixMode(manifestPath, 0o600) &&
-          checkPosixMode(providerPath, 0o600);
+          checkPosixMode(manifestPath, 0o600);
+        const vaultPerms = hasV2Layout
+          ? checkPosixMode(vaultsDir, 0o700) &&
+            checkPosixMode(defaultScopeDir, 0o700) &&
+            checkPosixMode(v2ProviderPath, 0o600)
+          : checkPosixMode(legacyVaultDir, 0o700) && checkPosixMode(legacyProviderPath, 0o600);
+        permissionsOk = basePerms && vaultPerms;
 
         const mDoc = readJsonConfined(resolvedPath, 'manifest.json');
         if (Number.isInteger(mDoc?.schemaVersion)) schemaVersion = mDoc.schemaVersion;
@@ -1192,20 +1729,8 @@ async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersi
     initError = err instanceof Error ? err.message : String(err);
   }
 
-  let vaultSummary;
-  try {
-    const provider = createVaultProvider({ pluginHome: resolvedPath, passphrase });
-    vaultSummary = redactVaultSummary(await provider.status(hostSecrets));
-  } catch (err) {
-    vaultSummary = redactVaultSummary({
-      ok: false,
-      provider: 'local-vault',
-      mode: 'invalid',
-      healthy: false,
-      keys: emptyKeysMap(false),
-      detail: err instanceof Error ? err.message : String(err),
-    });
-  }
+  const scopes = await listVaultScopes({ pluginHome: resolvedPath, hostSecrets, passphrase });
+  const defaultVault = scopes[0] || redactVaultSummary({ ok: false, healthy: false }, DEFAULT_VAULT_SCOPE);
 
   return {
     ok: !initError,
@@ -1214,11 +1739,14 @@ async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersi
     initialized,
     permissionsOk,
     schemaVersion,
+    defaultVaultScope: DEFAULT_VAULT_SCOPE,
     profileCount,
-    activeVaultProvider: vaultSummary.provider,
-    vaultMode: vaultSummary.mode,
-    vaultHealthy: vaultSummary.healthy,
-    vault: vaultSummary,
+    activeVaultProvider: defaultVault.provider,
+    vaultMode: defaultVault.mode,
+    vaultHealthy: defaultVault.healthy,
+    vault: defaultVault,
+    scopes,
+    isolatedScopeCount: scopes.filter((s) => !s.isDefault).length,
     ...(initError ? { error: initError } : {}),
   };
 }
@@ -1229,7 +1757,14 @@ module.exports = {
   VAULT_SCHEMA_VERSION,
   DEFAULT_PLUGIN_HOME_DIRNAME,
   DEFAULT_VAULT_PROVIDER,
+  DEFAULT_VAULT_SCOPE,
   KNOWN_SECRET_KEYS,
+  ISOLATED_SCOPE_RE,
+  validateSecretKey,
+  validateVaultScope,
+  deriveVaultScopeSlug,
+  deriveCnbSecretsFilename,
+  makeScopeAad,
   resolvePluginHomePath,
   resolveConfinedPluginPath,
   assertLoopbackVaultEndpoint,
@@ -1237,6 +1772,11 @@ module.exports = {
   syncPluginProfiles,
   loadProviderDescriptor,
   createVaultProvider,
+  initVaultScope,
+  setScopeSecret,
+  deleteScopeSecret,
+  deleteVaultScope,
+  listVaultScopes,
   encryptVaultMap,
   decryptVaultEnvelope,
   redactVaultSummary,

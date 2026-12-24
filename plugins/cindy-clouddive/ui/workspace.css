@@ -291,6 +291,78 @@ html, body {
   color: #9333ea;
 }
 
+.cd-pill-iso {
+  background: rgba(14, 165, 233, 0.16);
+  color: #0284c7;
+}
+
+.cd-vault-toggle-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.24));
+  background: rgba(128, 128, 128, 0.045);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cd-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.cd-check-row input {
+  margin-top: 3px;
+  accent-color: #1949E7;
+}
+
+.cd-check-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+
+.cd-check-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.cd-vault-iso-grid {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-default, rgba(128, 128, 128, 0.18));
+}
+
+.cd-details {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.2));
+}
+
+.cd-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary, inherit);
+}
+
+.cd-iso-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-default, rgba(128, 128, 128, 0.28));
+  background: rgba(14, 165, 233, 0.05);
+}
+
+.cd-iso-inline-form .cd-input {
+  flex: 1 1 160px;
+}
+
 .cd-res-bar {
   display: flex;
   flex-wrap: wrap;

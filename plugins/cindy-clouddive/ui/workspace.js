@@ -24,6 +24,28 @@
       f_profile_id: '档案标识 (ID)',
       f_cpus: 'CPU 核数',
       f_resolution: '默认分辨率',
+      vault_iso_toggle: '为该档案新开局部独立 Vault',
+      vault_iso_sub: '关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离',
+      f_vault_scope: '局部 Vault 域名称',
+      f_vault_provider: '独立 Vault 提供方',
+      opt_vault_enc: '本地独立加密 Vault（AES-256-GCM，推荐）',
+      opt_vault_http: '本地回环 HTTP Vault 服务（如自建/企业 Vault）',
+      f_vault_token_cnb: '该隔离域专属 CNB_TOKEN',
+      f_vault_token_gh: '该隔离域专属 GitHub PAT',
+      ph_vault_token: '仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库',
+      f_vault_endpoint: '回环 Vault 服务地址',
+      f_vault_token_env: '鉴权令牌环境变量名（可选）',
+      sec_cnb_secrets_adv: '可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-<id>.yml）',
+      f_secrets_repo: 'CNB 私有密钥仓',
+      f_secrets_file: 'CNB 独立密钥文件名',
+      vault_badge_global: '全局 Vault',
+      vault_badge_isolated: (s) => `独立 Vault · ${s}`,
+      btn_update_iso_token: '更新局部令牌',
+      btn_save_token: '保存',
+      ph_iso_token: '输入新令牌覆盖该隔离域',
+      banner_iso_token_updated: (scope, key) => `✓ 已更新局部独立 Vault「${scope}」中的 ${key}（不影响全局与其他档案）。`,
+      msg_need_iso_token: '开启本地独立加密 Vault 时，请填写该隔离域专属平台令牌（绝不借用全局保险库）。',
+      msg_need_iso_endpoint: '选择本地回环 HTTP Vault 时，请填写回环服务地址（如 http://127.0.0.1:8200）。',
       btn_init_submit: '一键创建并初始化',
       btn_init_running: '初始化中…',
       status_running: '运行中',
@@ -79,6 +101,28 @@
       f_profile_id: 'Profile ID',
       f_cpus: 'CPU Cores',
       f_resolution: 'Default Resolution',
+      vault_iso_toggle: 'Create isolated local Vault for this profile',
+      vault_iso_sub: 'Off = inherit global Vault (easy); On = isolated directory & keys, separated from global and other profiles',
+      f_vault_scope: 'Isolated Vault Scope',
+      f_vault_provider: 'Isolated Vault Provider',
+      opt_vault_enc: 'Local Encrypted Vault (AES-256-GCM, Recommended)',
+      opt_vault_http: 'Local Loopback HTTP Vault Service',
+      f_vault_token_cnb: 'Scoped CNB_TOKEN for this Vault',
+      f_vault_token_gh: 'Scoped GitHub PAT for this Vault',
+      ph_vault_token: 'Encrypted into vaults/<scope>/secrets.enc; never touches global Vault',
+      f_vault_endpoint: 'Loopback Vault Endpoint',
+      f_vault_token_env: 'Auth Token Env Var (Optional)',
+      sec_cnb_secrets_adv: 'Optional: Custom CNB Secrets Repo & Filename (default clouddive-<id>.yml)',
+      f_secrets_repo: 'CNB Private Secrets Repo',
+      f_secrets_file: 'CNB Secrets Filename',
+      vault_badge_global: 'Global Vault',
+      vault_badge_isolated: (s) => `Isolated Vault · ${s}`,
+      btn_update_iso_token: 'Update Scoped Token',
+      btn_save_token: 'Save',
+      ph_iso_token: 'Enter new token for this isolated scope',
+      banner_iso_token_updated: (scope, key) => `✓ Updated ${key} in isolated Vault '${scope}' (global & other scopes untouched).`,
+      msg_need_iso_token: 'Please enter the dedicated platform token for this isolated encrypted Vault (global Vault is never borrowed).',
+      msg_need_iso_endpoint: 'Please enter a loopback HTTP Vault endpoint (e.g. http://127.0.0.1:8200).',
       btn_init_submit: 'Create & Initialize',
       btn_init_running: 'Initializing…',
       status_running: 'Running',
@@ -119,7 +163,31 @@
   };
 
   let locale = 'zh-CN';
+  let wsScopeManuallyEdited = false;
   let state = { profiles: [], defaultProfileId: '', defaultBackend: 'cnb', loaded: false };
+
+  function deriveScopeSlug(raw) {
+    let s = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 48);
+    if (!s || s === 'default') s = s === 'default' ? 'profile-isolated' : 'isolated-vault';
+    return s;
+  }
+
+  function deriveSecretsFilePlaceholder(profileId) {
+    const safe = String(profileId || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-{2,}/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 48);
+    return safe ? `clouddive-${safe}.yml` : 'clouddive.yml';
+  }
 
   function pack() {
     return /^zh\b/i.test(locale) ? STRINGS['zh-CN'] : STRINGS.en;
@@ -202,23 +270,25 @@
     const reqId = `ws-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     return new Promise((resolve, reject) => {
       let attempts = 0;
+      let acked = false;
       const sendOnce = () => {
         attempts += 1;
         bc.postMessage({ type: 'rpc-call', reqId, method, params: params || {} });
       };
       const retryTimer = setInterval(() => {
-        if (!pendingRpc.has(reqId) || attempts >= 6) {
+        if (!pendingRpc.has(reqId) || acked || attempts >= 18) {
           clearInterval(retryTimer);
           return;
         }
         sendOnce();
-      }, 500);
+      }, 350);
       const timer = setTimeout(() => {
         clearInterval(retryTimer);
         pendingRpc.delete(reqId);
         reject(new Error('Request timed out'));
       }, timeoutMs || 65000);
       pendingRpc.set(reqId, {
+        ack: () => { acked = true; clearInterval(retryTimer); },
         resolve: (val) => { clearInterval(retryTimer); clearTimeout(timer); resolve(val); },
         reject: (err) => { clearInterval(retryTimer); clearTimeout(timer); reject(err); },
       });
@@ -230,6 +300,10 @@
     bc.onmessage = (ev) => {
       const data = ev?.data;
       if (!data || typeof data !== 'object') return;
+      if (data.type === 'rpc-ack' && data.reqId && pendingRpc.has(data.reqId)) {
+        pendingRpc.get(data.reqId).ack?.();
+        return;
+      }
       if (data.type === 'rpc-reply' && data.reqId && pendingRpc.has(data.reqId)) {
         const h = pendingRpc.get(data.reqId);
         pendingRpc.delete(data.reqId);
@@ -449,6 +523,12 @@
       bPill.className = `cd-pill ${isGh ? 'cd-pill-gh' : 'cd-pill-brand'}`;
       bPill.textContent = isGh ? 'GITHUB' : 'CNB';
       titleWrap.appendChild(bPill);
+
+      const isIso = item.vaultMode === 'isolated' && Boolean(item.vaultScope);
+      const vPill = document.createElement('span');
+      vPill.className = `cd-pill ${isIso ? 'cd-pill-iso' : ''}`;
+      vPill.textContent = isIso ? p.vault_badge_isolated(item.vaultScope) : p.vault_badge_global;
+      titleWrap.appendChild(vPill);
 
       if (item.id === state.defaultProfileId) {
         const def = document.createElement('span');
@@ -701,10 +781,108 @@
       });
       actions.appendChild(btnDoc);
 
+      // Safe read-only per-scope token update for isolated Vault profiles (no inherit <-> isolated switch!)
+      let isoFormEl = null;
+      if (isIso) {
+        const btnIsoTok = document.createElement('button');
+        btnIsoTok.type = 'button';
+        btnIsoTok.className = 'cd-btn cd-btn-ghost';
+        btnIsoTok.textContent = p.btn_update_iso_token;
+        actions.appendChild(btnIsoTok);
+
+        isoFormEl = document.createElement('form');
+        isoFormEl.className = 'cd-iso-inline-form';
+        isoFormEl.hidden = true;
+        isoFormEl.autocomplete = 'off';
+
+        const keySel = document.createElement('select');
+        keySel.className = 'cd-select cd-select-mini';
+        for (const k of ['cnb_token', 'github_token', 'clouddive_api_token', 'archive_key']) {
+          const opt = document.createElement('option');
+          opt.value = k;
+          opt.textContent = k;
+          if ((isGh && k === 'github_token') || (!isGh && k === 'cnb_token')) opt.selected = true;
+          keySel.appendChild(opt);
+        }
+        const inp = document.createElement('input');
+        inp.type = 'password';
+        inp.className = 'cd-input';
+        inp.autocomplete = 'off';
+        inp.spellcheck = false;
+        inp.placeholder = p.ph_iso_token;
+
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'submit';
+        saveBtn.className = 'cd-btn cd-btn-primary';
+        saveBtn.textContent = p.btn_save_token;
+
+        isoFormEl.appendChild(keySel);
+        isoFormEl.appendChild(inp);
+        isoFormEl.appendChild(saveBtn);
+
+        btnIsoTok.addEventListener('click', () => {
+          isoFormEl.hidden = !isoFormEl.hidden;
+          if (!isoFormEl.hidden) inp.focus();
+        });
+        isoFormEl.addEventListener('submit', async (ev) => {
+          ev.preventDefault();
+          const val = String(inp.value || '').trim();
+          if (!val) return;
+          saveBtn.disabled = true;
+          try {
+            await rpcCall('ui/vault_set_secret', { scope: item.vaultScope, key: keySel.value, value: val }, 20000);
+            inp.value = '';
+            isoFormEl.hidden = true;
+            showBanner(p.banner_iso_token_updated(item.vaultScope, keySel.value), 'ok');
+            await refreshStatuses();
+          } catch (err) {
+            showBanner(err instanceof Error ? err.message : String(err), 'err');
+          } finally {
+            saveBtn.disabled = false;
+          }
+        });
+      }
+
       card.appendChild(actions);
+      if (isoFormEl) card.appendChild(isoFormEl);
       grid.appendChild(card);
     }
   }
+
+  function syncWsInitFormUi() {
+    const p = pack();
+    const backend = document.getElementById('ws-init-backend')?.value === 'github' ? 'github' : 'cnb';
+    const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
+    const vMode = document.getElementById('ws-init-vault-mode')?.value === 'local-http' ? 'local-http' : 'file-encrypted';
+
+    const isoBox = document.getElementById('ws-init-vault-config');
+    if (isoBox) isoBox.hidden = !isIso;
+
+    const tokWrap = document.getElementById('ws-init-vault-token-wrap');
+    const tokLabel = document.getElementById('ws-init-vault-token-label');
+    const epWrap = document.getElementById('ws-init-vault-endpoint-wrap');
+    const envWrap = document.getElementById('ws-init-vault-token-env-wrap');
+    if (tokWrap) tokWrap.hidden = vMode !== 'file-encrypted';
+    if (epWrap) epWrap.hidden = vMode !== 'local-http';
+    if (envWrap) envWrap.hidden = vMode !== 'local-http';
+    if (tokLabel) tokLabel.textContent = backend === 'github' ? p.f_vault_token_gh : p.f_vault_token_cnb;
+
+    const profVal = String(document.getElementById('ws-init-profile')?.value || '').trim();
+    const scEl = document.getElementById('ws-init-vault-scope');
+    if (scEl && !wsScopeManuallyEdited) {
+      scEl.value = deriveScopeSlug(profVal || 'cindy-desktop');
+    }
+    const cnbAdv = document.getElementById('ws-init-cnb-secrets-details');
+    if (cnbAdv) cnbAdv.hidden = backend !== 'cnb';
+    const sfEl = document.getElementById('ws-init-secrets-file');
+    if (sfEl) sfEl.placeholder = deriveSecretsFilePlaceholder(profVal || 'cindy-desktop');
+  }
+
+  document.getElementById('ws-init-backend')?.addEventListener('change', syncWsInitFormUi);
+  document.getElementById('ws-init-vault-isolated')?.addEventListener('change', syncWsInitFormUi);
+  document.getElementById('ws-init-vault-mode')?.addEventListener('change', syncWsInitFormUi);
+  document.getElementById('ws-init-profile')?.addEventListener('input', syncWsInitFormUi);
+  document.getElementById('ws-init-vault-scope')?.addEventListener('input', () => { wsScopeManuallyEdited = true; });
 
   // Bind top-level controls
   document.getElementById('btn-refresh')?.addEventListener('click', () => { void refreshStatuses(); });
@@ -714,7 +892,10 @@
   });
   document.getElementById('btn-toggle-init')?.addEventListener('click', () => {
     const panel = document.getElementById('ws-init-panel');
-    if (panel) panel.hidden = !panel.hidden;
+    if (panel) {
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) syncWsInitFormUi();
+    }
   });
   document.getElementById('btn-close-init')?.addEventListener('click', () => {
     const panel = document.getElementById('ws-init-panel');
@@ -750,6 +931,11 @@
   document.getElementById('ws-btn-discover')?.addEventListener('click', async () => {
     const backend = document.getElementById('ws-init-backend')?.value || 'cnb';
     const ownerEl = document.getElementById('ws-init-owner');
+    if (document.getElementById('ws-init-vault-isolated')?.checked) {
+      showBanner(/^zh\b/i.test(locale) ? '已开启局部独立 Vault：请直接填写目标 Owner。' : 'Isolated Vault enabled: enter your target Owner directly.', 'warn');
+      ownerEl?.focus();
+      return;
+    }
     try {
       const res = await rpcCall('ui/discover_owner', { backend }, 25000);
       if (ownerEl && res?.suggestedOwner) ownerEl.value = res.suggestedOwner;
@@ -773,22 +959,64 @@
       const profileId = String(document.getElementById('ws-init-profile')?.value || '').trim();
       const cpus = Number(document.getElementById('ws-init-cpus')?.value || 4);
       const resolution = String(document.getElementById('ws-init-res')?.value || '1920x1080');
+      const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
+      const vaultScope = isIso ? String(document.getElementById('ws-init-vault-scope')?.value || '').trim() || deriveScopeSlug(profileId) : 'default';
+      const vaultProviderMode = document.getElementById('ws-init-vault-mode')?.value === 'local-http' ? 'local-http' : 'file-encrypted';
+      const tokEl = document.getElementById('ws-init-vault-token');
+      const vaultPlatformToken = isIso && vaultProviderMode === 'file-encrypted' ? String(tokEl?.value || '').trim() : '';
+      const vaultEndpoint = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('ws-init-vault-endpoint')?.value || '').trim() : '';
+      const vaultTokenEnv = isIso && vaultProviderMode === 'local-http' ? String(document.getElementById('ws-init-vault-token-env')?.value || '').trim() : '';
+      const secretsRepo = backend === 'cnb' ? String(document.getElementById('ws-init-secrets-repo')?.value || '').trim() : '';
+      const secretsFile = backend === 'cnb' ? String(document.getElementById('ws-init-secrets-file')?.value || '').trim() : '';
       if (!owner || !repoName || !profileId) return;
+      if (isIso && vaultProviderMode === 'file-encrypted' && !vaultPlatformToken) {
+        showBanner(p.msg_need_iso_token, 'warn');
+        tokEl?.focus();
+        return;
+      }
+      if (isIso && vaultProviderMode === 'local-http' && !vaultEndpoint) {
+        showBanner(p.msg_need_iso_endpoint, 'warn');
+        document.getElementById('ws-init-vault-endpoint')?.focus();
+        return;
+      }
       wsInitSubmit.disabled = true;
       wsInitSubmit.textContent = p.btn_init_running;
       try {
-        await ensureInitSecretsReady();
+        if (!isIso) await ensureInitSecretsReady();
         const res = await rpcCall(
           'ui/init_repo',
-          { backend, owner, repoName, profileId, cpus, resolution, setDefault: true },
+          {
+            backend,
+            owner,
+            repoName,
+            profileId,
+            cpus,
+            resolution,
+            setDefault: true,
+            vaultMode: isIso ? 'isolated' : 'inherit',
+            ...(isIso
+              ? {
+                  vaultScope,
+                  vaultProviderMode,
+                  ...(vaultPlatformToken ? { vaultPlatformToken } : {}),
+                  ...(vaultEndpoint ? { vaultEndpoint, vaultTokenEnv } : {}),
+                }
+              : {}),
+            ...(backend === 'cnb' && secretsRepo ? { secretsRepo } : {}),
+            ...(backend === 'cnb' && secretsFile ? { secretsFile } : {}),
+          },
           90000,
         );
+        if (tokEl) tokEl.value = '';
+        const isoBox = document.getElementById('ws-init-vault-isolated');
+        if (isoBox) isoBox.checked = false;
+        wsScopeManuallyEdited = false;
         const panel = document.getElementById('ws-init-panel');
         if (panel) panel.hidden = true;
         showBanner(
           /^zh\b/i.test(locale)
-            ? `✓ 已初始化 ${res.backend.toUpperCase()} 私有运行仓 ${res.repo}（档案 ${res.profileId} · ${res.cpus}c · ${res.resolution}）`
-            : `✓ Initialized ${res.backend.toUpperCase()} private repo ${res.repo} (profile ${res.profileId} · ${res.cpus}c · ${res.resolution})`,
+            ? `✓ 已初始化 ${res.backend.toUpperCase()} 私有运行仓 ${res.repo}（档案 ${res.profileId} · ${res.cpus}c · ${res.resolution}${res.vaultMode === 'isolated' ? ` · 独立 Vault: ${res.vaultScope}` : ''}）`
+            : `✓ Initialized ${res.backend.toUpperCase()} private repo ${res.repo} (profile ${res.profileId} · ${res.cpus}c · ${res.resolution}${res.vaultMode === 'isolated' ? ` · Isolated Vault: ${res.vaultScope}` : ''})`,
           'ok',
         );
         await refreshStatuses();
@@ -801,5 +1029,6 @@
     });
   }
 
+  syncWsInitFormUi();
   void initLocale().then(() => refreshStatuses());
 })();

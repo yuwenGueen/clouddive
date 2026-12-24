@@ -62,6 +62,7 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   background: var(--surface-elevated, rgba(128, 128, 128, 0.055));
   padding: 12px;
   min-width: 0;
+  max-width: 100%;
 }
 
 /* 1. Top Hero Status Card */
@@ -112,7 +113,7 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
 .cd-hero-title-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
   min-width: 0;
 }
@@ -173,12 +174,14 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   background: #f59e0b;
 }
 
+/* Bug 3 fix: allow clean multi-line wrapping instead of single-line ellipsis truncation */
 .cd-hero-sub {
-  font-size: 11px;
+  font-size: 11.5px;
+  line-height: 1.4;
   color: var(--text-secondary, rgba(128, 128, 128, 0.9));
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .cd-icon-btn {
@@ -339,6 +342,15 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   opacity: 0.72;
 }
 
+.cd-profile-chip-iso {
+  font-size: 9.5px;
+  font-weight: 650;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(14, 165, 233, 0.16);
+  color: #0284c7;
+}
+
 .cd-profile-add {
   width: 27px;
   padding: 0;
@@ -458,6 +470,7 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .cd-block-label {
@@ -649,7 +662,15 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   color: var(--text-secondary, rgba(128, 128, 128, 0.9));
 }
 
-/* Tab 2: Credentials Readiness & Create Form */
+/* Workbench Read-Only Isolated Vault Update Form */
+.cd-iso-update-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* Tab 2: Credentials Readiness, In-Place CNB Token & Create Form */
 .cd-cred-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -681,7 +702,40 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   color: #d97706;
 }
 
+.cd-inline-token-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(25, 73, 231, 0.34);
+  background: rgba(25, 73, 231, 0.06);
+  min-width: 0;
+}
+
+.cd-inline-token-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cd-inline-link {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #2563eb;
+  text-decoration: none;
+}
+
+.cd-inline-link:hover {
+  text-decoration: underline;
+}
+
 .cd-cred-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
   margin: 0;
   font-size: 11.5px;
   color: var(--text-secondary, rgba(128, 128, 128, 0.92));
@@ -701,12 +755,20 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+  width: 100%;
 }
 
 .cd-field-label {
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary, inherit);
+}
+
+.cd-field-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.9));
 }
 
 .cd-field-pair {
@@ -719,63 +781,129 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .cd-inline-input .cd-input {
   flex: 1 1 auto;
 }
 
-/* Tab 3: Preferences & Independent Plugin Home */
-.cd-pref-list {
+/* New-Profile Isolated Vault Toggle Card */
+.cd-vault-toggle-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.24));
+  background: rgba(128, 128, 128, 0.045);
+  min-width: 0;
+}
+
+.cd-vault-iso-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-default, rgba(128, 128, 128, 0.18));
+  min-width: 0;
+}
+
+.cd-vault-http-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cd-details {
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.2));
+  border-radius: 9px;
+  padding: 7px 9px;
+  min-width: 0;
+}
+
+.cd-summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary, inherit);
+  user-select: none;
+}
+
+.cd-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+/* Tab 3: Preferences — Bug 1 Fix: Stacked vertical layout for 320px–420px narrow panels */
+.cd-pref-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
 }
 
 .cd-pref-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  min-height: 30px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+  width: 100%;
 }
 
 .cd-pref-label {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--text-primary, inherit);
+  line-height: 1.35;
 }
 
 .cd-pref-sub {
   font-size: 10.5px;
+  line-height: 1.38;
   color: var(--text-secondary, rgba(128, 128, 128, 0.88));
 }
 
 .cd-select-compact {
-  width: 144px;
-  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .cd-toggle-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--border-default, rgba(128, 128, 128, 0.16));
   cursor: pointer;
+  min-width: 0;
+}
+
+.cd-toggle-row-flush {
+  padding-top: 0;
+  border-top: none;
 }
 
 .cd-toggle-text {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .cd-switch {
   width: 16px;
   height: 16px;
+  margin-top: 2px;
   accent-color: #1949E7;
   cursor: pointer;
   flex: 0 0 auto;
@@ -790,15 +918,18 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
 .cd-home-meta {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .cd-home-line {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  flex-wrap: wrap;
   font-size: 11.5px;
+  min-width: 0;
 }
 
 .cd-home-k {
@@ -811,6 +942,23 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   align-items: center;
   gap: 5px;
   min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cd-home-provider-text {
+  font-size: 11px;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.88));
+}
+
+.cd-home-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: #dc2626;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  word-break: break-word;
 }
 
 .cd-code {
@@ -822,7 +970,58 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 240px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+/* Vault Scopes Overview List */
+.cd-vault-scopes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-default, rgba(128, 128, 128, 0.16));
+  min-width: 0;
+}
+
+.cd-scope-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, rgba(128, 128, 128, 0.2));
+  background: rgba(128, 128, 128, 0.04);
+  min-width: 0;
+}
+
+.cd-scope-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cd-scope-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.cd-scope-meta {
+  font-size: 10.5px;
+  color: var(--text-secondary, rgba(128, 128, 128, 0.88));
+  word-break: break-word;
+}
+
+.cd-scope-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-default, rgba(128, 128, 128, 0.22));
 }
 
 .cd-home-actions {
@@ -836,6 +1035,8 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
 .cd-select {
   width: 100%;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   height: 31px;
   padding: 0 9px;
   border-radius: 8px;
@@ -867,6 +1068,7 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 128, 128, 0.15);
   color: var(--text-secondary, inherit);
   white-space: nowrap;
+  max-width: 100%;
 }
 
 .cd-badge-cnb {
@@ -877,6 +1079,16 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
 .cd-badge-gh {
   background: rgba(147, 51, 234, 0.16);
   color: #a855f7;
+}
+
+.cd-badge-vault {
+  background: rgba(128, 128, 128, 0.14);
+  color: var(--text-secondary, inherit);
+}
+
+.cd-badge-iso {
+  background: rgba(14, 165, 233, 0.16);
+  color: #0284c7;
 }
 
 .cd-badge-ok {

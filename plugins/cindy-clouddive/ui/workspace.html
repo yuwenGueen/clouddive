@@ -82,6 +82,57 @@
             <option value="auto">auto</option>
           </select>
         </label>
+
+        <!-- Game-Save Vault Isolation Switch (ONLY on New Profile Creation) -->
+        <div class="cd-vault-toggle-card cd-field-wide">
+          <label class="cd-check-row">
+            <input type="checkbox" id="ws-init-vault-isolated">
+            <span class="cd-check-text">
+              <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault</strong>
+              <span class="cd-check-sub" data-i18n="vault_iso_sub">关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离</span>
+            </span>
+          </label>
+          <div class="cd-form-grid cd-vault-iso-grid" id="ws-init-vault-config" hidden>
+            <label class="cd-field">
+              <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
+              <input type="text" class="cd-input" id="ws-init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
+            </label>
+            <label class="cd-field">
+              <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
+              <select class="cd-select" id="ws-init-vault-mode">
+                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+              </select>
+            </label>
+            <label class="cd-field cd-field-wide" id="ws-init-vault-token-wrap">
+              <span id="ws-init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+              <input type="password" class="cd-input" id="ws-init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
+            </label>
+            <label class="cd-field" id="ws-init-vault-endpoint-wrap" hidden>
+              <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+              <input type="text" class="cd-input" id="ws-init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+            </label>
+            <label class="cd-field" id="ws-init-vault-token-env-wrap" hidden>
+              <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+              <input type="text" class="cd-input" id="ws-init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+            </label>
+          </div>
+        </div>
+
+        <details class="cd-details cd-field-wide" id="ws-init-cnb-secrets-details">
+          <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>
+          <div class="cd-form-grid" style="margin-top:8px">
+            <label class="cd-field">
+              <span data-i18n="f_secrets_repo">CNB 私有密钥仓</span>
+              <input type="text" class="cd-input" id="ws-init-secrets-repo" autocomplete="off" spellcheck="false" placeholder="留空默认 <owner>/secrets">
+            </label>
+            <label class="cd-field">
+              <span data-i18n="f_secrets_file">CNB 独立密钥文件名</span>
+              <input type="text" class="cd-input" id="ws-init-secrets-file" autocomplete="off" spellcheck="false" placeholder="clouddive-cindy-desktop.yml">
+            </label>
+          </div>
+        </details>
+
         <div class="cd-form-actions cd-field-wide">
           <button type="submit" class="cd-btn cd-btn-primary" id="ws-init-submit" data-i18n="btn_init_submit">一键创建并初始化</button>
         </div>
