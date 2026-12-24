@@ -61,7 +61,9 @@
     color: #e2e8f0;
     font-size: 12px;
   }
-  #browserBar[hidden] { display: none; }
+  #browserBar[hidden] { display: none !important; }
+  #browserBar [hidden],
+  .bb-btn[hidden] { display: none !important; }
   .bb-nav-group {
     display: inline-flex;
     align-items: center;

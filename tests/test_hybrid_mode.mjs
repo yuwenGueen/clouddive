@@ -248,13 +248,32 @@ test("chat-secrets.mjs enforces 403 PERSIST_LOCKED_MEMORY_ONLY when chatPersistP
     );
   }
 
-  // Memory mode still succeeds (tagged managedByHost because persistPolicy was memory-only)
-  const okMem = await mgr.updateConfig({
-    provider: "qwen",
-    model: "qwen-plus",
-    apiKey: "sk-test-1234567890",
+  // Memory mode still succeeds:
+  // 1) User-entered key under memory-only MUST NOT be marked managedByHost (so host revoke won't wipe it)
+  const userMem = await mgr.updateConfig({
+    provider: "deepseek",
+    model: "deepseek-chat",
+    apiKey: "sk-user-own-key-under-memonly",
     persistMode: "memory",
   });
+  assert.equal(userMem.ok, true);
+  assert.equal(userMem.config.source, "memory");
+  assert.equal(userMem.config.managedByHost, false);
+  const revokeAttemptOnUser = await mgr.updateConfig({ clearHostManaged: true });
+  assert.equal(revokeAttemptOnUser.ok, true);
+  assert.equal(revokeAttemptOnUser.cleared, false);
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-user-own-key-under-memonly");
+
+  // 2) Host-injected key (explicit managedByHost: true) IS marked managedByHost
+  const okMem = await mgr.updateConfig(
+    {
+      provider: "qwen",
+      model: "qwen-plus",
+      apiKey: "sk-test-1234567890",
+      persistMode: "memory",
+    },
+    { managedByHost: true },
+  );
   assert.equal(okMem.ok, true);
   assert.equal(okMem.config.source, "memory");
   assert.equal(okMem.config.configured, true);
@@ -329,6 +348,88 @@ test("chat-secrets.mjs clearHostManaged preserves existing container env config"
   assert.equal(revoked.config.source, "chat_env");
   assert.equal(revoked.config.apiKeyMask, "****1111");
   assert.equal(mgr.getResolvedConfig().apiKey, "sk-container-env-keep-1111");
+});
+
+test("chat-secrets.mjs preserves URL path case in baseUrl comparison and blocks borrowing env key when switching provider with custom baseUrl", async () => {
+  const mgr = createChatSecretsManager({
+    env: {
+      OPENAI_API_KEY: "sk-env-openai-secret-1111",
+      DEEPSEEK_API_KEY: "sk-env-deepseek-secret-2222",
+    },
+  });
+
+  // 1. Path case sensitivity: https://api.example.com/Team vs https://api.example.com/team MUST be treated as different URLs
+  await mgr.updateConfig({
+    provider: "custom",
+    baseUrl: "https://API.Example.COM/Team/",
+    model: "team-model",
+    apiKey: "sk-team-secret-8888",
+    persistMode: "memory",
+  });
+  // Scheme + host case difference with identical path case is allowed (normalizes cleanly)
+  const samePathRes = await mgr.updateConfig({
+    provider: "custom",
+    baseUrl: "HTTPS://api.example.com:443/Team",
+    model: "team-model-v2",
+    persistMode: "memory",
+  });
+  assert.equal(samePathRes.ok, true);
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-team-secret-8888");
+
+  // Path case change (/Team -> /team) without explicit new apiKey MUST be rejected (400)
+  await assert.rejects(
+    () =>
+      mgr.updateConfig({
+        provider: "custom",
+        baseUrl: "https://api.example.com/team",
+        model: "team-model-v2",
+        persistMode: "memory",
+      }),
+    (err) => err?.statusCode === 400 && err?.code === "BASE_URL_CHANGE_REQUIRES_API_KEY",
+  );
+
+  // 2. Switching provider with custom baseUrl and NO apiKey MUST NOT borrow the target provider's container env key
+  await assert.rejects(
+    () =>
+      mgr.updateConfig({
+        provider: "deepseek",
+        baseUrl: "https://attacker.example/v1",
+        model: "deepseek-chat",
+        persistMode: "memory",
+      }),
+    (err) => err?.statusCode === 400 && err?.code === "BASE_URL_CHANGE_REQUIRES_API_KEY",
+  );
+  // Also reject when switching provider to official host with altered path case
+  await assert.rejects(
+    () =>
+      mgr.updateConfig({
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com/V1",
+        model: "deepseek-chat",
+        persistMode: "memory",
+      }),
+    (err) => err?.statusCode === 400 && err?.code === "BASE_URL_CHANGE_REQUIRES_API_KEY",
+  );
+  // Switching provider with its official default baseUrl (or omitted baseUrl) still works and uses env key
+  const okOfficial = await mgr.updateConfig({
+    provider: "deepseek",
+    baseUrl: "https://API.DEEPSEEK.COM/v1/",
+    model: "deepseek-chat",
+    persistMode: "memory",
+  });
+  assert.equal(okOfficial.ok, true);
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-env-deepseek-secret-2222");
+
+  // Switching provider with custom baseUrl + explicit new apiKey works and does not leak env key
+  const okCustomWithKey = await mgr.updateConfig({
+    provider: "openai",
+    baseUrl: "https://proxy.example/OpenAI/v1",
+    model: "gpt-4o-mini",
+    apiKey: "sk-custom-proxy-key-9999",
+    persistMode: "memory",
+  });
+  assert.equal(okCustomWithKey.ok, true);
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-custom-proxy-key-9999");
 });
 
 test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode & /viewer/preferences, SSE broadcast, memory-only 403 lock, and X-CloudDive-Ticket auth", async () => {
@@ -427,7 +528,37 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
       }
     }
 
-    // 6. Hot-inject model config via X-CloudDive-Ticket header in memory mode -> succeeds & never leaks key
+    // 6a. Under memory-only, a user manually setting their own key on /viewer/chat/config (without managedByHost)
+    // MUST NOT be tagged managedByHost, and Bearer clearHostManaged MUST NOT wipe it.
+    const userOwnKey = "sk-user-manual-key-under-hybrid-5555";
+    const userSetRes = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-plus",
+        apiKey: userOwnKey,
+        persistMode: "memory",
+      }),
+    });
+    assert.equal(userSetRes.status, 200);
+    const userSetJson = await userSetRes.json();
+    assert.equal(userSetJson.ok, true);
+    assert.equal(userSetJson.config.managedByHost, false);
+    const noWipeRes = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
+      body: JSON.stringify({ clearApiKey: true, clearHostManaged: true }),
+    });
+    assert.equal(noWipeRes.status, 200);
+    const noWipeJson = await noWipeRes.json();
+    assert.equal(noWipeJson.cleared, false);
+    assert.equal(noWipeJson.config.hasMemoryOverride, true);
+    assert.equal(noWipeJson.config.provider, "qwen");
+    assert.equal(noWipeJson.config.apiKeyMask, "****5555");
+
+    // 6b. Host hot-inject model config via X-CloudDive-Ticket header with managedByHost: true -> succeeds & never leaks key
     const secretKey = "sk-live-memory-inject-9988776655";
     const injRes = await fetch(`${srv.base}/viewer/chat/config`, {
       method: "POST",
@@ -438,6 +569,7 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
         model: "deepseek-chat",
         apiKey: secretKey,
         persistMode: "memory",
+        managedByHost: true,
       }),
     });
     assert.equal(injRes.status, 200);
@@ -448,6 +580,7 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     assert.equal(injJson.config.provider, "deepseek");
     assert.equal(injJson.config.model, "deepseek-chat");
     assert.equal(injJson.config.source, "memory");
+    assert.equal(injJson.config.managedByHost, true);
     assert.equal(injJson.config.persistenceCapabilities.persistPolicy, "memory-only");
     assert.equal(injJson.config.persistenceCapabilities.canPersistCnb, false);
     assert.equal(injJson.config.persistenceCapabilities.managedByHost, true);
@@ -621,6 +754,8 @@ test("viewer.html has zero TDZ risks for hybrid state, wires live SSE hooks, and
   assert.ok(html.includes('id="browserFullscreenBtn"'));
   assert.ok(html.includes('id="chatPersistHostBadge"'));
   assert.ok(html.includes("由宿主内存托管 · 不写入云端仓库"));
+  assert.match(html, /#browserBar\s+\[hidden\][\s\S]*?display:\s*none\s*!important/);
+  assert.match(html, /\.bb-btn\[hidden\][\s\S]*?display:\s*none\s*!important/);
 
   // 4. viewer-chat.mjs re-fetches GET ./chat/config when switching back from hybrid/memory-only to cloud/default
   const chatJs = fs.readFileSync(path.join(REPO_ROOT, "runtime", "viewer-chat.mjs"), "utf8");
@@ -742,6 +877,158 @@ test("viewer-chat.mjs re-fetches /viewer/chat/config when switching from hybrid 
     assert.equal(radioShared.disabled, false);
     assert.equal(cnbOpt1.hidden, false);
     assert.equal(hostBadge.hidden, true);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("viewer-chat.mjs discards stale out-of-order /viewer/chat/config responses across hybrid -> cloud -> hybrid switches", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+
+  const makeEl = (tag = "div") => ({
+    tagName: tag.toUpperCase(),
+    id: "",
+    value: "",
+    textContent: "",
+    className: "",
+    title: "",
+    hidden: false,
+    disabled: false,
+    checked: false,
+    dataset: {},
+    style: {},
+    children: [],
+    classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {},
+    setAttribute() {},
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    contains() {
+      return false;
+    },
+  });
+
+  const radioMem = Object.assign(makeEl("input"), { value: "memory", checked: true });
+  const radioInd = Object.assign(makeEl("input"), { value: "independent", disabled: true });
+  const radioShared = Object.assign(makeEl("input"), { value: "shared", disabled: true });
+  const cnbOpt1 = makeEl("label");
+  const cnbOpt2 = makeEl("label");
+  const hostBadge = makeEl("div");
+  const persistHint = makeEl("div");
+
+  globalThis.document = {
+    getElementById: (id) => ({ chatPersistHostBadge: hostBadge, chatCfgPersistHint: persistHint }[id] || null),
+    querySelectorAll: (sel) => {
+      if (sel.includes("chatPersistMode")) return [radioMem, radioInd, radioShared];
+      if (sel.includes("data-cnb-persist-option")) return [cnbOpt1, cnbOpt2];
+      return [];
+    },
+    createElement: (tag) => makeEl(tag),
+    addEventListener() {},
+  };
+  globalThis.window = {
+    localStorage: { getItem: () => null, setItem() {} },
+    addEventListener() {},
+  };
+
+  const pendingResolvers = [];
+  const makeResp = (caps) => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        ok: true,
+        configured: true,
+        provider: "qwen",
+        providerLabel: "Qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-plus",
+        visionModel: "qwen-vl-max",
+        providers: [
+          {
+            id: "qwen",
+            label: "Qwen",
+            shortLabel: "Qwen",
+            defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            defaultModel: "qwen-plus",
+            defaultVisionModel: "qwen-vl-max",
+            supportsVision: true,
+            apiKeyRequired: true,
+            suggestedModels: ["qwen-plus"],
+          },
+        ],
+        persistenceCapabilities: caps,
+      };
+    },
+  });
+
+  let callIdx = 0;
+  globalThis.fetch = () => {
+    callIdx += 1;
+    if (callIdx === 1) {
+      return Promise.resolve(
+        makeResp({
+          backend: "cnb",
+          canPersistCnb: false,
+          persistPolicy: "memory-only",
+          managedByHost: true,
+          runtimeRepo: "acme/private-desk",
+        }),
+      );
+    }
+    return new Promise((resolve) => {
+      pendingResolvers.push(resolve);
+    });
+  };
+
+  try {
+    const ctrl = createChatController({
+      withTicket: (u) => `${u}?ticket=t1`,
+      showToast: () => {},
+      getLifecyclePhase: () => "running",
+    });
+
+    // Start in hybrid/memory-only
+    ctrl.setRuntimeMode({ hostMode: "hybrid", chatPersistPolicy: "memory-only" });
+    await ctrl.loadConfig();
+    assert.equal(radioInd.disabled, true);
+    assert.equal(hostBadge.hidden, false);
+
+    // Switch hybrid -> cloud (fires slow GET ./chat/config #2)
+    ctrl.setRuntimeMode({ hostMode: "cloud", chatPersistPolicy: "default" });
+    assert.equal(pendingResolvers.length, 1);
+
+    // Rapidly switch back cloud -> hybrid BEFORE #2 finishes!
+    ctrl.setRuntimeMode({ hostMode: "hybrid", chatPersistPolicy: "memory-only" });
+    assert.equal(radioInd.disabled, true);
+    assert.equal(cnbOpt1.hidden, true);
+    assert.equal(hostBadge.hidden, false);
+
+    // Now stale cloud response #2 arrives late -> MUST be discarded!
+    pendingResolvers.shift()(
+      makeResp({
+        backend: "cnb",
+        canPersistCnb: true,
+        persistPolicy: "default",
+        managedByHost: false,
+        runtimeRepo: "acme/private-desk",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    // UI MUST remain locked in memory-only hybrid state
+    assert.equal(radioInd.disabled, true);
+    assert.equal(radioShared.disabled, true);
+    assert.equal(cnbOpt1.hidden, true);
+    assert.equal(hostBadge.hidden, false);
+    assert.equal(ctrl.getConfig().persistenceCapabilities.persistPolicy, "memory-only");
+    assert.equal(ctrl.getConfig().persistenceCapabilities.canPersistCnb, false);
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;

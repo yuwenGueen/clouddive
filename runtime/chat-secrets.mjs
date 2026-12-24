@@ -1432,6 +1432,18 @@ export function createChatSecretsManager({
     };
   }
 
+  function normalizeBaseUrlForCompare(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    try {
+      const u = new URL(s);
+      const pathname = u.pathname && u.pathname !== "/" ? u.pathname.replace(/\/+$/, "") : "";
+      return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${pathname}${u.search}${u.hash}`;
+    } catch {
+      return s.replace(/\/+$/, "");
+    }
+  }
+
   function resolveFromEnvOnly() {
     const rawChatProvider = getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase();
     const chatProviderRaw = rawChatProvider === "auto" ? "" : rawChatProvider;
@@ -1449,11 +1461,11 @@ export function createChatSecretsManager({
       let providerId = CHAT_PROVIDERS[chatProviderRaw] ? chatProviderRaw : "";
       if (!providerId) {
         if (chatBaseUrlRaw) {
-          const normBase = chatBaseUrlRaw.replace(/\/+$/, "").toLowerCase();
+          const normBase = normalizeBaseUrlForCompare(chatBaseUrlRaw);
           const matchedByUrl = CHAT_PROVIDER_ORDER.find((id) => {
             if (id === "custom" || CHAT_PROVIDERS[id].pipelineManaged) return false;
             const defUrl = getProviderDefaultBaseInfo(id).baseUrl;
-            return Boolean(defUrl && defUrl.toLowerCase() === normBase);
+            return Boolean(defUrl && normalizeBaseUrlForCompare(defUrl) === normBase);
           });
           providerId = matchedByUrl || "custom";
         } else {
@@ -1559,10 +1571,6 @@ export function createChatSecretsManager({
     };
   }
 
-  function normalizeBaseUrlForCompare(raw) {
-    return String(raw || "").trim().replace(/\/+$/, "").toLowerCase();
-  }
-
   function getResolvedConfig() {
     if (memoryOverride?.provider === "cnb") return resolveCnbPipeline("memory", memoryOverride);
     const envResolved = resolveFromEnvOnly();
@@ -1586,6 +1594,7 @@ export function createChatSecretsManager({
     let apiKey = "";
     let keySource = "none";
     let sourceDetail = "memory";
+    const resolvedBaseNorm = normalizeBaseUrlForCompare(baseUrl);
 
     if (memoryOverride.clearApiKey) {
       apiKey = "";
@@ -1596,17 +1605,24 @@ export function createChatSecretsManager({
         !memoryOverride.managedByHost ||
         ((!memoryOverride.boundProvider || memoryOverride.boundProvider === providerId) &&
           (!memoryOverride.boundBaseUrl ||
-            normalizeBaseUrlForCompare(memoryOverride.boundBaseUrl) === normalizeBaseUrlForCompare(baseUrl)));
+            normalizeBaseUrlForCompare(memoryOverride.boundBaseUrl) === resolvedBaseNorm));
       if (boundMatches) {
         apiKey = memoryOverride.apiKey;
         keySource = "memory";
         sourceDetail = "memory";
       }
-    } else if (envResolved.provider === providerId && envResolved.apiKey) {
+    } else if (
+      envResolved.provider === providerId &&
+      envResolved.apiKey &&
+      normalizeBaseUrlForCompare(envResolved.baseUrl) === resolvedBaseNorm
+    ) {
       apiKey = envResolved.apiKey;
       keySource = envResolved.keySource;
       sourceDetail = envResolved.sourceDetail;
-    } else {
+    } else if (
+      defaultBaseInfo.baseUrl &&
+      normalizeBaseUrlForCompare(defaultBaseInfo.baseUrl) === resolvedBaseNorm
+    ) {
       const generic = detectProviderEnvKey(providerId);
       if (generic.apiKey) {
         apiKey = generic.apiKey;
@@ -2095,7 +2111,19 @@ export function createChatSecretsManager({
       !spec.pipelineManaged && !clearApiKey && memoryOverride && memoryOverride.provider === rawProvider && memoryOverride.apiKey,
     );
 
-    // Anti-exfiltration: refuse to silently forward an existing memory (or current) API key to a different baseUrl.
+    const envOnly = resolveFromEnvOnly();
+    const envTargetForProvider = (() => {
+      if (envOnly.provider === rawProvider && envOnly.apiKey) {
+        return { apiKey: envOnly.apiKey, baseUrl: envOnly.baseUrl };
+      }
+      const generic = detectProviderEnvKey(rawProvider);
+      if (generic.apiKey) {
+        return { apiKey: generic.apiKey, baseUrl: defaultBaseInfo.baseUrl };
+      }
+      return null;
+    })();
+
+    // Anti-exfiltration: refuse to silently forward an existing memory, current, or env API key to a different baseUrl.
     if (!spec.pipelineManaged && !clearApiKey && !rawApiKey && body.baseUrl !== undefined) {
       if (hasMemoryKeyForProvider) {
         const prevMemBaseNorm = normalizeBaseUrlForCompare(
@@ -2117,10 +2145,19 @@ export function createChatSecretsManager({
             "BASE_URL_CHANGE_REQUIRES_API_KEY",
           );
         }
+      } else if (envTargetForProvider) {
+        const trustedEnvBaseNorm = normalizeBaseUrlForCompare(envTargetForProvider.baseUrl);
+        if (!trustedEnvBaseNorm || (nextBaseNorm && trustedEnvBaseNorm !== nextBaseNorm)) {
+          throw new ChatSecretError(
+            "Switching provider with a custom baseUrl cannot reuse an environment API key; please provide a new apiKey explicitly.",
+            400,
+            "BASE_URL_CHANGE_REQUIRES_API_KEY",
+          );
+        }
       }
     }
 
-    // Determine effective key (without leaking keys across unrelated providers)
+    // Determine effective key (without leaking keys across unrelated providers or custom baseUrls)
     let effectiveKey = "";
     let storedMemKey = "";
     let reusedHostManagedKey = false;
@@ -2137,12 +2174,10 @@ export function createChatSecretsManager({
       effectiveKey = memoryOverride.apiKey;
       storedMemKey = memoryOverride.apiKey;
       reusedHostManagedKey = Boolean(memoryOverride.managedByHost);
-    } else {
-      const envOnly = resolveFromEnvOnly();
-      if (envOnly.provider === rawProvider && envOnly.apiKey) {
-        effectiveKey = envOnly.apiKey;
-      } else {
-        effectiveKey = detectProviderEnvKey(rawProvider).apiKey;
+    } else if (envTargetForProvider) {
+      const trustedEnvBaseNorm = normalizeBaseUrlForCompare(envTargetForProvider.baseUrl);
+      if (trustedEnvBaseNorm && trustedEnvBaseNorm === nextBaseNorm) {
+        effectiveKey = envTargetForProvider.apiKey;
       }
     }
 
@@ -2158,10 +2193,12 @@ export function createChatSecretsManager({
       );
     }
 
+    // Distinguish key origin from persistence policy: only host management injections
+    // (Bearer /chat/config or explicit managedByHost: true) or keys reusing an existing
+    // host-managed key are marked managedByHost. User-entered keys under memory-only stay user-owned.
     const nextManagedByHost = Boolean(
       options?.managedByHost === true ||
         body.managedByHost === true ||
-        resolvePersistPolicy() === "memory-only" ||
         reusedHostManagedKey,
     );
 
@@ -2248,16 +2285,25 @@ export function createChatSecretsManager({
       effectiveBaseUrl = defaultBaseInfo.baseUrl;
     }
 
+    const effBaseNorm = normalizeBaseUrlForCompare(effectiveBaseUrl);
     let effectiveApiKey = "";
     if (sameProvider) {
-      effectiveApiKey = current.apiKey;
+      if (current.apiKey && normalizeBaseUrlForCompare(current.baseUrl) === effBaseNorm) {
+        effectiveApiKey = current.apiKey;
+      }
     } else if (memoryOverride && memoryOverride.provider === targetProvider && memoryOverride.apiKey) {
-      effectiveApiKey = memoryOverride.apiKey;
+      if (normalizeBaseUrlForCompare(memoryOverride.boundBaseUrl || memoryOverride.baseUrl) === effBaseNorm) {
+        effectiveApiKey = memoryOverride.apiKey;
+      }
     } else {
       const envOnly = resolveFromEnvOnly();
-      if (envOnly.provider === targetProvider && envOnly.apiKey) {
+      if (
+        envOnly.provider === targetProvider &&
+        envOnly.apiKey &&
+        normalizeBaseUrlForCompare(envOnly.baseUrl) === effBaseNorm
+      ) {
         effectiveApiKey = envOnly.apiKey;
-      } else {
+      } else if (defaultBaseInfo.baseUrl && normalizeBaseUrlForCompare(defaultBaseInfo.baseUrl) === effBaseNorm) {
         effectiveApiKey = detectProviderEnvKey(targetProvider).apiKey;
       }
     }
@@ -2288,8 +2334,8 @@ export function createChatSecretsManager({
     const { provider, apiKey, baseUrl } = getResolvedConfig();
     if (!apiKey || containsPipelineToken(apiKey) || !["qwen", "zhipu", "openai", "gemini"].includes(provider)) return {};
     const spec = CHAT_PROVIDERS[provider];
-    const officialBase = String(spec.defaultBaseUrl || "").replace(/\/+$/, "").toLowerCase();
-    const activeBase = String(baseUrl || "").replace(/\/+$/, "").toLowerCase();
+    const officialBase = normalizeBaseUrlForCompare(spec.defaultBaseUrl);
+    const activeBase = normalizeBaseUrlForCompare(baseUrl);
     if (officialBase && activeBase && activeBase !== officialBase) return {};
     return { [spec.envKeys[0]]: apiKey };
   }

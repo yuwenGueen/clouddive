@@ -918,6 +918,7 @@ export function createChatController({
   let configState = null;
   let hostRuntimeMode = "cloud";
   let hostPersistPolicy = "default";
+  let configRefreshSeq = 0;
   let configOpen = false;
   let modelPickerOpen = false;
   let modelsLoading = false;
@@ -1226,6 +1227,7 @@ export function createChatController({
         showToast?.(`切换模型失败：${data?.error || `HTTP ${res.status}`}`, 2400);
         return;
       }
+      configRefreshSeq += 1;
       configState = data.config;
       if (!modelsState.live) modelsState.loaded = false;
       syncConfigUi({ saved: true });
@@ -2085,10 +2087,15 @@ export function createChatController({
     }
   }
 
-  async function loadConfig({ openIfUnconfigured = false } = {}) {
+  async function loadConfig({ openIfUnconfigured = false, expectedHostMode = null, expectedPolicy = null } = {}) {
+    const reqSeq = ++configRefreshSeq;
+    const modeAtStart = expectedHostMode ?? hostRuntimeMode;
+    const policyAtStart = expectedPolicy ?? hostPersistPolicy;
     try {
       const res = await fetch(withTicket("./chat/config"), { cache: "no-store" });
       const data = await res.json().catch(() => null);
+      if (reqSeq !== configRefreshSeq) return;
+      if (hostRuntimeMode !== modeAtStart || hostPersistPolicy !== policyAtStart) return;
       if (res.ok && data?.ok) {
         configState = data;
         const serverPolicy = data.persistenceCapabilities?.persistPolicy;
@@ -2212,6 +2219,7 @@ export function createChatController({
         showToast?.(`保存失败：${errMsg}`, 2800);
         return;
       }
+      configRefreshSeq += 1;
       configState = data.config;
       modelsState.loaded = false;
       syncConfigUi({ saved: true });
@@ -2253,6 +2261,7 @@ export function createChatController({
         showToast?.(`清除失败：${data.error || `HTTP ${res.status}`}`, 2200);
         return;
       }
+      configRefreshSeq += 1;
       configState = data.config;
       modelsState.loaded = false;
       syncConfigUi({ saved: true });
@@ -2760,6 +2769,7 @@ export function createChatController({
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok) {
+        configRefreshSeq += 1;
         configState = data.config;
         syncConfigUi({ saved: true });
         showToast?.(`已切换对话模型为 ${configState.providerLabel} (${configState.model})`, 1800);
@@ -2957,11 +2967,15 @@ export function createChatController({
     const prevPolicy = hostPersistPolicy;
     const nextHostMode = nextMode.hostMode === "hybrid" ? "hybrid" : "cloud";
     const nextPolicy = nextMode.chatPersistPolicy === "memory-only" ? "memory-only" : "default";
+    const modeChanged = prevHostMode !== nextHostMode || prevPolicy !== nextPolicy;
     const wasRestricted =
       prevHostMode === "hybrid" ||
       prevPolicy === "memory-only" ||
       configState?.persistenceCapabilities?.persistPolicy === "memory-only" ||
       configState?.persistenceCapabilities?.managedByHost === true;
+    if (modeChanged) {
+      configRefreshSeq += 1;
+    }
     hostRuntimeMode = nextHostMode;
     hostPersistPolicy = nextPolicy;
     if (configState) {
@@ -2978,12 +2992,17 @@ export function createChatController({
       syncConfigUi({ saved: false });
     }
     if (wasRestricted && nextPolicy === "default") {
-      void loadConfig({ openIfUnconfigured: false });
+      void loadConfig({
+        openIfUnconfigured: false,
+        expectedHostMode: nextHostMode,
+        expectedPolicy: nextPolicy,
+      });
     }
   }
 
   function applyPublicConfig(nextConfig) {
     if (!nextConfig || typeof nextConfig !== "object") return;
+    configRefreshSeq += 1;
     configState = nextConfig;
     const serverPolicy = nextConfig.persistenceCapabilities?.persistPolicy;
     if (serverPolicy === "memory-only" || serverPolicy === "default") {
