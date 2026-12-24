@@ -68,7 +68,9 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_LATEST="${{ steps.meta.outputs.image_latest }}"
-          docker run --rm --entrypoint /bin/bash "$IMAGE_LATEST" -euo pipefail -c '
+          docker run --rm \
+            -v "$PWD/tests/verify_viewer_smoke.py:/tmp/verify_viewer_smoke.py:ro" \
+            --entrypoint /bin/bash "$IMAGE_LATEST" -euo pipefail -c '
             node -v
             python3 --version
             python3 -c "import playwright, websockify, PIL"
@@ -77,7 +79,7 @@ jobs:
             ffmpeg -hide_banner -formats | grep x11grab >/dev/null
             ffmpeg -hide_banner -formats | grep pulse >/dev/null
             ffmpeg -hide_banner -h demuxer=pulse | grep -q fragment_size
-            command -v Xtigervnc Xvfb xrandr openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd setpriv runuser
+            command -v Xtigervnc Xvfb xrandr xsetroot openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd setpriv runuser
             id -u clouddive | grep -qx 1000
             runuser -u clouddive -- test -r /opt/clouddive/runtime/build-info.json
 
@@ -118,13 +120,14 @@ jobs:
             test ! -e /opt/clouddive/runtime/runtime.py
 
             # Verify runtime modules & viewer assets
-            for f in boot.sh desktop-session.sh endstage-save.sh server.mjs build-info.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs automation-client.mjs stream.mjs audio-stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
+            for f in boot.sh desktop-session.sh endstage-save.sh server.mjs build-info.mjs control-hub.mjs x11-input.mjs shell-runner.mjs env-policy.mjs desktop-env.mjs runtime-mode.mjs resolution.mjs automation-client.mjs stream.mjs audio-stream.mjs live-providers.mjs live-engine.mjs packages.py state.py; do
               test -x "/opt/clouddive/runtime/$f"
             done
             test -f /opt/clouddive/runtime/build-info.json
             test -x /usr/local/bin/clouddive-boot
             test -x /usr/local/bin/clouddive-chrome
             test -f /opt/clouddive/runtime/viewer-tools.mjs
+            test -f /opt/clouddive/runtime/viewer-browser.mjs
             test -f /opt/clouddive/runtime/chat-secrets.mjs
             test -f /opt/clouddive/runtime/chat-agent.mjs
             test -f /opt/clouddive/runtime/feedback.mjs
@@ -137,7 +140,7 @@ jobs:
             test -f /opt/clouddive/runtime/viewer/viewer-chat.mjs
             test -f /opt/clouddive/runtime/viewer/viewer-audio.mjs
             test -f /opt/clouddive/runtime/viewer/live-audio.mjs
-            for m in /opt/clouddive/runtime/viewer-*.mjs /opt/clouddive/runtime/audio-stream.mjs /opt/clouddive/runtime/chat-secrets.mjs /opt/clouddive/runtime/chat-agent.mjs /opt/clouddive/runtime/feedback.mjs /opt/clouddive/runtime/web-search.mjs; do node --check "$m"; done
+            for m in /opt/clouddive/runtime/viewer-*.mjs /opt/clouddive/runtime/runtime-mode.mjs /opt/clouddive/runtime/audio-stream.mjs /opt/clouddive/runtime/chat-secrets.mjs /opt/clouddive/runtime/chat-agent.mjs /opt/clouddive/runtime/feedback.mjs /opt/clouddive/runtime/web-search.mjs; do node --check "$m"; done
             test -f /opt/clouddive/runtime/viewer/core/rfb.js
             test -f /opt/clouddive/desktop-defaults/tint2/tint2rc
             test -f /opt/clouddive/desktop-defaults/openbox/rc.xml
@@ -189,6 +192,8 @@ jobs:
               hub.close();
             "
             python3 -B -c "import os, sys; sys.path.insert(0, \"/opt/clouddive/runtime\"); from automation.daemon import AutomationDaemon; from automation.browser_engine import BrowserEngine, BROWSER_FETCH_JS, FRAME_LOCAL_RECT_JS, REF_VISIBILITY_CHECK_JS, _validate_fetch_url; from automation.desktop_engine import DesktopEngine; import state; assert \"authAndNetwork\" in state.CHROME_ALLOWLIST_MANIFEST; assert hasattr(BrowserEngine(), \"_frame_ref_maps\"); assert \"setAttribute\" not in FRAME_LOCAL_RECT_JS and \"setAttribute\" not in BROWSER_FETCH_JS and \"setAttribute\" not in REF_VISIBILITY_CHECK_JS; assert _validate_fetch_url(\"/api/me\") == \"/api/me\"; os.environ[\"CODESPACES\"]=\"true\"; assert state.detect_backend()==\"github\"; print(\"python dual-backend modules ok\")"
+            # Real-Chrome + Playwright anti-black-screen viewer smoke gate (mounted read-only, never baked into image)
+            python3 -B /tmp/verify_viewer_smoke.py
             echo "CloudDive GHCR image runtime self-check passed."
           '
 

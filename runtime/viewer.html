@@ -671,7 +671,7 @@
   #lifecycleBadge {
     display: inline-flex; align-items: center; gap: 7px;
     padding: 4px 12px; border-radius: 999px; font-size: 11px; font-weight: 600;
-    letter-spacing: 0.03em; text-transform: uppercase;
+    letter-spacing: 0.02em;
     background: rgba(56, 189, 248, 0.16); color: #7dd3fc;
     border: 1px solid rgba(56, 189, 248, 0.35);
   }
@@ -686,9 +686,12 @@
   #lifecycleTitle { margin: 2px 0 0; font-size: 18px; font-weight: 650; color: #f8fafc; }
   #lifecycleDesc { margin: 0; font-size: 13px; line-height: 1.6; color: #cbd5e1; }
   #lifecycleMeta {
-    font-size: 11.5px; color: #94a3b8; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    background: rgba(255, 255, 255, 0.05); padding: 4px 10px; border-radius: 8px;
-    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 11.5px; line-height: 1.5; color: #94a3b8;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: rgba(255, 255, 255, 0.06); padding: 7px 12px; border-radius: 10px;
+    max-width: 100%; box-sizing: border-box;
+    white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+    text-align: center;
     display: none;
   }
   #retryConnBtn {
@@ -1583,6 +1586,71 @@
       width: auto;
     }
   }
+  #cdBootGuard {
+    position: fixed; inset: 0; z-index: 9999;
+    display: flex; align-items: center; justify-content: center;
+    padding: max(16px, var(--cd-sat)) max(16px, var(--cd-sar)) max(16px, var(--cd-sab)) max(16px, var(--cd-sal));
+    background: rgba(9, 11, 16, 0.78);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    box-sizing: border-box;
+  }
+  #cdBootGuard[hidden] { display: none !important; }
+  .cd-boot-guard-card {
+    width: min(460px, 100%);
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 14px;
+    padding: 18px 20px;
+    box-shadow: 0 20px 54px rgba(0, 0, 0, 0.56);
+    color: #e2e8f0;
+    box-sizing: border-box;
+  }
+  .cd-boot-guard-card[data-kind="error"] { border-color: rgba(248, 113, 113, 0.48); }
+  .cd-boot-guard-card[data-kind="timeout"] { border-color: rgba(251, 191, 36, 0.45); }
+  .cd-boot-guard-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 8px;
+  }
+  .cd-boot-guard-title {
+    font-size: 15px; font-weight: 650; color: #f8fafc; line-height: 1.35;
+  }
+  .cd-boot-guard-badge {
+    font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px;
+    background: rgba(248, 113, 113, 0.18); color: #fecaca; white-space: nowrap;
+  }
+  .cd-boot-guard-card[data-kind="timeout"] .cd-boot-guard-badge {
+    background: rgba(251, 191, 36, 0.18); color: #fde68a;
+  }
+  .cd-boot-guard-desc {
+    font-size: 12.5px; color: #cbd5e1; line-height: 1.55; margin: 0 0 10px 0;
+  }
+  .cd-boot-guard-detail {
+    margin: 0 0 14px 0; padding: 9px 11px; border-radius: 8px;
+    background: rgba(2, 6, 23, 0.72); border: 1px solid rgba(148, 163, 184, 0.2);
+    color: #fca5a5; font-size: 11.5px; line-height: 1.45;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    white-space: pre-wrap; word-break: break-word;
+    user-select: text; -webkit-user-select: text;
+  }
+  .cd-boot-guard-detail[hidden] { display: none; }
+  .cd-boot-guard-actions {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  }
+  .cd-boot-guard-btn {
+    border: 1px solid rgba(148, 163, 184, 0.32); border-radius: 8px;
+    background: rgba(30, 41, 59, 0.92); color: #e2e8f0;
+    padding: 7px 12px; font-size: 12.5px; font-weight: 550; cursor: pointer;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .cd-boot-guard-btn:hover { background: rgba(51, 65, 85, 0.96); border-color: rgba(148, 163, 184, 0.55); }
+  .cd-boot-guard-btn.primary {
+    background: #2563eb; border-color: rgba(96, 165, 250, 0.65); color: #ffffff;
+  }
+  .cd-boot-guard-btn.primary:hover { background: #1d4ed8; }
+  .cd-boot-guard-btn.ghost {
+    margin-left: auto; background: transparent; border-color: transparent; color: #94a3b8;
+  }
+  .cd-boot-guard-btn.ghost:hover { background: rgba(148, 163, 184, 0.14); color: #f1f5f9; }
 </style>
 </head>
 <body>
@@ -2049,11 +2117,11 @@
 </div>
 <div id="lifecycleBackdrop" role="status" aria-live="polite">
   <div id="lifecycleCard">
-    <div id="lifecycleBadge">Saving</div>
-    <h2 id="lifecycleTitle">Saving Encrypted Snapshot...</h2>
+    <div id="lifecycleBadge">存档中</div>
+    <h2 id="lifecycleTitle">正在保存加密存档…</h2>
     <p id="lifecycleDesc"></p>
     <div id="lifecycleMeta"></div>
-    <button id="retryConnBtn" type="button">Retry Connection</button>
+    <button id="retryConnBtn" type="button">重新连接</button>
   </div>
 </div>
 <div id="drawerPreviewBackdrop" role="dialog" aria-modal="true" aria-label="安全只读文件预览" tabindex="-1">
@@ -2124,6 +2192,317 @@
   <button id="clipSyncCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭提示">✕</button>
 </div>
 <input id="mobileInput" type="text" tabindex="-1" aria-label="Cloud desktop keyboard" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+<script>
+(function () {
+  "use strict";
+  var NO_FRAME_TIMEOUT_MS = 12000;
+  var MAX_SUMMARY_LEN = 240;
+  var SAFE_QUERY_KEYS = {
+    embed: 1,
+    quality: 1,
+    overlay: 1,
+    debug: 1,
+    hostMode: 1,
+    embeddedChat: 1,
+    compactBar: 1,
+    chatPersistPolicy: 1,
+  };
+
+  window.__cdViewerBooted = false;
+  window.__cdViewerFirstFrame = false;
+  window.__cdViewerGuardSuppressed = false;
+
+  var guardRoot = null;
+  var guardCard = null;
+  var guardTitle = null;
+  var guardBadge = null;
+  var guardDesc = null;
+  var guardDetail = null;
+  var watchdogTimer = null;
+  var shownFatal = false;
+  var dismissed = false;
+
+  function sanitizeErrorSummary(raw) {
+    var text = String(raw == null ? "" : raw).replace(/\s+/g, " ").trim();
+    if (!text) return "";
+    text = text.replace(
+      /([?&;\s,"'(]|^)(ticket|token|api[_-]?key|access[_-]?token|secret|password|passwd|pwd|authorization|auth|cookie|session[_-]?id)(\s*[=:]\s*)([^\s&;,"')\]}]+)/gi,
+      "$1$2$3[REDACTED]"
+    );
+    text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi, "$1 [REDACTED]");
+    text = text.replace(/\bv1\.\d{10,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_TICKET]");
+    text = text.replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{16,})\b/g, "[REDACTED_KEY]");
+    if (text.length > MAX_SUMMARY_LEN) {
+      text = text.slice(0, MAX_SUMMARY_LEN - 3) + "...";
+    }
+    return text;
+  }
+
+  function buildJpegCompatUrl() {
+    try {
+      var u = new URL(window.location.href);
+      var nextParams = new URLSearchParams();
+      u.searchParams.forEach(function (val, key) {
+        if (Object.prototype.hasOwnProperty.call(SAFE_QUERY_KEYS, key)) {
+          nextParams.set(key, val);
+        }
+      });
+      nextParams.set("mode", "jpeg");
+      var hashPart = nextParams.get("embed") === "1" && u.hash ? u.hash : "";
+      return u.pathname + "?" + nextParams.toString() + hashPart;
+    } catch (_e) {
+      return (window.location.pathname || "/viewer/index.html") + "?mode=jpeg";
+    }
+  }
+
+  function isLifecycleUiVisible() {
+    try {
+      var el = document.getElementById("lifecycleBackdrop");
+      return Boolean(el && el.style && el.style.display && el.style.display !== "none");
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function isSuppressed() {
+    return Boolean(window.__cdViewerGuardSuppressed || isLifecycleUiVisible());
+  }
+
+  function clearWatchdog() {
+    if (watchdogTimer !== null) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  }
+
+  function hideCard() {
+    if (guardRoot) {
+      guardRoot.hidden = true;
+    }
+  }
+
+  function ensureGuardDom() {
+    if (guardRoot) return guardRoot;
+    var root = document.createElement("div");
+    root.id = "cdBootGuard";
+    root.setAttribute("role", "alert");
+    root.setAttribute("aria-live", "assertive");
+    root.hidden = true;
+
+    var card = document.createElement("div");
+    card.className = "cd-boot-guard-card";
+
+    var head = document.createElement("div");
+    head.className = "cd-boot-guard-head";
+
+    var title = document.createElement("div");
+    title.className = "cd-boot-guard-title";
+
+    var badge = document.createElement("span");
+    badge.className = "cd-boot-guard-badge";
+
+    head.appendChild(title);
+    head.appendChild(badge);
+
+    var desc = document.createElement("p");
+    desc.className = "cd-boot-guard-desc";
+
+    var detail = document.createElement("div");
+    detail.className = "cd-boot-guard-detail";
+    detail.hidden = true;
+
+    var actions = document.createElement("div");
+    actions.className = "cd-boot-guard-actions";
+
+    var reloadBtn = document.createElement("button");
+    reloadBtn.id = "cdBootGuardReloadBtn";
+    reloadBtn.type = "button";
+    reloadBtn.className = "cd-boot-guard-btn primary";
+    reloadBtn.textContent = "刷新重试";
+    reloadBtn.addEventListener("click", function () {
+      window.location.reload();
+    });
+
+    var jpegBtn = document.createElement("button");
+    jpegBtn.id = "cdBootGuardJpegBtn";
+    jpegBtn.type = "button";
+    jpegBtn.className = "cd-boot-guard-btn";
+    jpegBtn.textContent = "切换 JPEG 兼容模式";
+    jpegBtn.addEventListener("click", function () {
+      window.location.assign(buildJpegCompatUrl());
+    });
+
+    var closeBtn = document.createElement("button");
+    closeBtn.id = "cdBootGuardCloseBtn";
+    closeBtn.type = "button";
+    closeBtn.className = "cd-boot-guard-btn ghost";
+    closeBtn.textContent = "关闭";
+    closeBtn.addEventListener("click", function () {
+      dismissed = true;
+      hideCard();
+    });
+
+    actions.appendChild(reloadBtn);
+    actions.appendChild(jpegBtn);
+    actions.appendChild(closeBtn);
+
+    card.appendChild(head);
+    card.appendChild(desc);
+    card.appendChild(detail);
+    card.appendChild(actions);
+    root.appendChild(card);
+
+    function stopCanvasEvent(e) {
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+    }
+    root.addEventListener("pointerdown", stopCanvasEvent);
+    root.addEventListener("mousedown", stopCanvasEvent);
+    root.addEventListener("keydown", stopCanvasEvent);
+
+    var host = document.body || document.documentElement;
+    if (host) host.appendChild(root);
+
+    guardRoot = root;
+    guardCard = card;
+    guardTitle = title;
+    guardBadge = badge;
+    guardDesc = desc;
+    guardDetail = detail;
+    return root;
+  }
+
+  function showGuard(opts) {
+    ensureGuardDom();
+    if (!guardRoot || !guardCard) return;
+    var kind = opts && opts.kind === "timeout" ? "timeout" : "error";
+    guardRoot.setAttribute("data-kind", kind);
+    guardCard.setAttribute("data-kind", kind);
+    guardTitle.textContent = (opts && opts.title) || "云桌面加载异常";
+    guardBadge.textContent = (opts && opts.badge) || (kind === "timeout" ? "等待首帧" : "启动异常");
+    guardDesc.textContent = (opts && opts.desc) || "可点击下方按钮刷新重试或切换 JPEG 兼容模式。";
+    var safeDetail = sanitizeErrorSummary(opts && opts.detail);
+    if (safeDetail) {
+      guardDetail.textContent = safeDetail;
+      guardDetail.hidden = false;
+    } else {
+      guardDetail.textContent = "";
+      guardDetail.hidden = true;
+    }
+    guardRoot.hidden = false;
+  }
+
+  function formatRuntimeError(ev) {
+    if (!ev) return "";
+    if (ev.error) {
+      var name = ev.error.name ? String(ev.error.name) : "";
+      var msg = ev.error.message ? String(ev.error.message) : String(ev.error);
+      if (name && msg && msg.indexOf(name) !== 0) return name + ": " + msg;
+      return msg || name;
+    }
+    if (ev.message) {
+      var loc = ev.lineno ? " (line " + ev.lineno + ")" : "";
+      return String(ev.message) + loc;
+    }
+    if (ev.target && ev.target.tagName === "SCRIPT") {
+      var src = ev.target.getAttribute ? (ev.target.getAttribute("src") || "") : "";
+      return src ? "脚本模块加载失败: " + src : "脚本模块加载失败";
+    }
+    return "";
+  }
+
+  function formatRejectionReason(reason) {
+    if (reason == null) return "未处理的异步异常";
+    if (typeof reason === "string") return reason;
+    if (typeof reason === "object") {
+      var n = reason.name ? String(reason.name) : "";
+      var m = reason.message ? String(reason.message) : "";
+      if (n && m && m.indexOf(n) !== 0) return n + ": " + m;
+      if (m) return m;
+    }
+    return String(reason);
+  }
+
+  function handleFatal(summary) {
+    var booted = Boolean(window.__cdViewerBooted);
+    if (booted && (window.__cdViewerFirstFrame || isSuppressed())) return;
+    shownFatal = true;
+    clearWatchdog();
+    showGuard({
+      kind: "error",
+      badge: booted ? "运行异常" : "启动异常",
+      title: booted ? "云桌面画面加载异常" : "云桌面页面启动失败",
+      desc: booted
+        ? "页面在收到首帧画面前发生未捕获异常，可刷新重试或切换 JPEG 兼容模式。"
+        : "检测到未捕获的前端启动异常，已拦截静默黑屏。可点击刷新重试或切换 JPEG 兼容模式。",
+      detail: summary || "未知前端启动异常（详情已在控制台记录）",
+    });
+  }
+
+  window.addEventListener("error", function (ev) {
+    var isJsErr = Boolean(ev && (ev.error || ev.message));
+    var isScriptLoadErr = Boolean(ev && ev.target && ev.target.tagName === "SCRIPT");
+    if (!isJsErr && !isScriptLoadErr) return;
+    handleFatal(formatRuntimeError(ev));
+  }, true);
+
+  window.addEventListener("unhandledrejection", function (ev) {
+    handleFatal(formatRejectionReason(ev ? ev.reason : null));
+  });
+
+  function onWatchdogTimeout() {
+    watchdogTimer = null;
+    if (window.__cdViewerFirstFrame || shownFatal || dismissed || isSuppressed()) return;
+    if (document.visibilityState === "hidden") return;
+    showGuard({
+      kind: "timeout",
+      badge: "等待首帧",
+      title: "桌面画面加载较慢",
+      desc: "超过 12 秒尚未收到首帧画面，可能是当前浏览器 WebCodecs 编解码兼容问题、网络受阻或实例仍在初始化。可刷新重试或切换 JPEG 兼容模式。",
+      detail: window.__cdViewerBooted ? "" : "主界面脚本尚未完成初始化，建议点击「刷新重试」。",
+    });
+  }
+
+  function armWatchdog() {
+    clearWatchdog();
+    if (window.__cdViewerFirstFrame || shownFatal || dismissed || isSuppressed()) return;
+    if (document.visibilityState === "hidden") return;
+    watchdogTimer = setTimeout(onWatchdogTimeout, NO_FRAME_TIMEOUT_MS);
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") {
+      clearWatchdog();
+    } else if (!window.__cdViewerFirstFrame && !shownFatal && !dismissed && !isSuppressed() && watchdogTimer === null) {
+      armWatchdog();
+    }
+  });
+
+  window.__cdBootGuard = {
+    sanitizeErrorSummary: sanitizeErrorSummary,
+    buildJpegCompatUrl: buildJpegCompatUrl,
+    markBooted: function () {
+      window.__cdViewerBooted = true;
+    },
+    markFirstFrame: function () {
+      window.__cdViewerFirstFrame = true;
+      clearWatchdog();
+      hideCard();
+    },
+    setSuppressed: function (flag) {
+      window.__cdViewerGuardSuppressed = Boolean(flag);
+      if (window.__cdViewerGuardSuppressed) {
+        clearWatchdog();
+        if (!shownFatal) hideCard();
+      } else if (!window.__cdViewerFirstFrame && !shownFatal && !dismissed) {
+        armWatchdog();
+      }
+    },
+    hide: hideCard,
+  };
+
+  armWatchdog();
+})();
+</script>
 <script type="module">
 import {
   createVoiceReconnectController,
@@ -2533,13 +2912,92 @@ function isLifecycleInactive() {
   );
 }
 
+function markViewerFirstFrame() {
+  if (typeof window === "undefined") return;
+  if (window.__cdViewerFirstFrame) return;
+  window.__cdViewerFirstFrame = true;
+  window.__cdBootGuard?.markFirstFrame?.();
+}
+
+function syncBootGuardSuppression() {
+  if (typeof window === "undefined") return;
+  const suppressed = Boolean(
+    sessionExpired ||
+    isLifecycleInactive() ||
+    lifecyclePhase === "saving" ||
+    lifecyclePhase === "shutting_down" ||
+    lifecyclePhase === "offline"
+  );
+  window.__cdViewerGuardSuppressed = suppressed;
+  window.__cdBootGuard?.setSuppressed?.(suppressed);
+}
+
 function requestCrispStill() {
   if (streamWs && streamWs.readyState === WebSocket.OPEN) {
     try { streamWs.send(JSON.stringify({ type: "still" })); } catch {}
   }
 }
 
-function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", showRetry = false }) {
+function parseOfflineHttpStatus(status, reason) {
+  const direct = Number(status);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  const m = /probe_http_(\d{3})\b/i.exec(String(reason || ""));
+  return m ? Number(m[1]) : 0;
+}
+
+function buildLifecycleOfflineView({ status = 0, reason = "", retried = false, hostMode = "cloud" } = {}) {
+  const httpStatus = parseOfflineHttpStatus(status, reason);
+  const isHybrid = hostMode === "hybrid";
+  const isDefiniteRecycled = httpStatus === 500 || httpStatus === 404;
+  const isTransientGateway = httpStatus === 502 || httpStatus === 503;
+
+  if (isDefiniteRecycled || isTransientGateway) {
+    const desc = isHybrid
+      ? "当前实例已运行结束并自动回收（原预览链接已失效，您的进度会在关机前自动加密存档）。请回到宿主工作台点击「唤醒并打开」拉起新实例。"
+      : "当前实例可能已休眠或到达运行时长上限被回收（原链接已失效）。可关闭此标签页，并在控制台或 CLI 重新唤醒新实例。";
+    const meta = isDefiniteRecycled
+      ? `原临时访问入口已失效（网关状态 ${httpStatus}），旧链接不可复用，请重新唤醒新实例`
+      : `网关暂时无法连接原实例（状态 ${httpStatus}），可能正在重启或已休眠回收`;
+    if (isDefiniteRecycled) {
+      return {
+        badgeText: "已休眠 / 已回收",
+        badgeClass: "offline",
+        title: "云桌面已自动休眠或到期回收",
+        desc,
+        meta,
+        showRetry: !retried,
+        retryLabel: "再次检测",
+      };
+    }
+    return {
+      badgeText: "已休眠 / 已回收",
+      badgeClass: "offline",
+      title: "云桌面已自动休眠或到期回收",
+      desc,
+      meta,
+      showRetry: true,
+      retryLabel: retried ? "再次检测" : "重新连接",
+    };
+  }
+
+  return {
+    badgeText: "连接中断",
+    badgeClass: "offline",
+    title: "云桌面连接已断开",
+    desc: isHybrid
+      ? "暂时无法连接到云桌面网关，可能是本地网络波动或实例已休眠。可先点击下方「重新连接」，或回到宿主工作台重新唤醒。"
+      : "暂时无法连接到云桌面网关，可能是网络波动或实例已停止。可点击下方「重新连接」，或关闭此标签页后重新唤醒新实例。",
+    meta: retried
+      ? (httpStatus > 0
+          ? `仍无法连接云桌面网关（状态 ${httpStatus}），请检查网络或重新唤醒新实例`
+          : "仍无法连接云桌面网关，请检查网络状态或重新唤醒新实例")
+      : "",
+    showRetry: true,
+    retryLabel: "重新连接",
+  };
+}
+
+function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", showRetry = false, retryLabel = "重新连接" }) {
   lifecycleBadge.textContent = badgeText;
   lifecycleBadge.className = badgeClass || "";
   lifecycleTitle.textContent = title;
@@ -2553,7 +3011,7 @@ function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", show
   }
   retryConnBtn.style.display = showRetry ? "inline-flex" : "none";
   retryConnBtn.disabled = false;
-  retryConnBtn.textContent = "Retry Connection";
+  retryConnBtn.textContent = retryLabel || "重新连接";
   lifecycleBackdrop.style.display = "flex";
 }
 
@@ -2608,6 +3066,7 @@ function applyLifecycle(payload = {}) {
   if (phase !== "running") releaseDesktopInput();
   lifecycleWillShutdown = willShutdown;
   if (archive) lifecycleArchive = archive;
+  syncBootGuardSuppression();
 
   report("lifecycle", {
     phase,
@@ -2623,17 +3082,17 @@ function applyLifecycle(payload = {}) {
     if (willShutdown) {
       stopConnectionsForInactive({ keepEventSource: true });
       showLifecycleCard({
-        badgeText: "Powering Off",
+        badgeText: "正在关机",
         badgeClass: "",
-        title: "Saving & Powering Off...",
+        title: "正在保存并关机…",
         desc: "正在加密存档云桌面状态并准备关机，请稍候…",
         showRetry: false,
       });
     } else {
       showLifecycleCard({
-        badgeText: "Saving",
+        badgeText: "存档中",
         badgeClass: "",
-        title: "Saving Encrypted Snapshot...",
+        title: "正在保存加密存档…",
         desc: "状态正在加密存档，完成后将自动恢复实时画面。",
         showRetry: false,
       });
@@ -2645,12 +3104,15 @@ function applyLifecycle(payload = {}) {
   if (phase === "shutting_down") {
     frameFrozen = true;
     stopConnectionsForInactive({ keepEventSource: false });
+    const isHybrid = runtimeMode?.hostMode === "hybrid";
     showLifecycleCard({
-      badgeText: "Saved · Powered Off",
+      badgeText: "已存档 · 已关机",
       badgeClass: "saved",
-      title: "Cloud Desktop Powered Off",
-      desc: "状态已加密存档，可关闭此标签页，或让 AI 重新执行 clouddive up 唤醒。",
-      meta: lifecycleArchive ? `Archive: ${lifecycleArchive}` : "",
+      title: "云桌面已关机",
+      desc: isHybrid
+        ? "状态已加密存档并安全关机。请回到宿主工作台点击「唤醒并打开」拉起新实例。"
+        : "状态已加密存档，可关闭此标签页，并在控制台或 CLI 重新唤醒新实例。",
+      meta: lifecycleArchive ? `存档文件：${lifecycleArchive}` : "",
       showRetry: false,
     });
     updateHud();
@@ -2660,13 +3122,14 @@ function applyLifecycle(payload = {}) {
   if (phase === "offline") {
     frameFrozen = true;
     stopConnectionsForInactive({ keepEventSource: false });
-    showLifecycleCard({
-      badgeText: "Offline",
-      badgeClass: "offline",
-      title: "Cloud Desktop Offline",
-      desc: "无法连接到云桌面网关，实例可能已关机、超时回收或网络中断。可关闭此标签页、点击下方重试，或让 AI 执行 clouddive up 唤醒。",
-      showRetry: true,
-    });
+    showLifecycleCard(
+      buildLifecycleOfflineView({
+        status: payload.status,
+        reason: payload.reason,
+        retried: Boolean(payload.retried),
+        hostMode: runtimeMode?.hostMode || "cloud",
+      }),
+    );
     updateHud();
     return;
   }
@@ -2743,7 +3206,7 @@ async function handleTransportDisconnect({ fromNoVnc = false } = {}) {
 
     stateProbeFailCount++;
     if (stateProbeFailCount >= 2) {
-      applyLifecycle({ phase: "offline", willShutdown: true, reason: `probe_http_${probe.status}` });
+      applyLifecycle({ phase: "offline", willShutdown: true, status: probe.status, reason: `probe_http_${probe.status}` });
       return;
     }
     streamReconnectTimer = setTimeout(() => {
@@ -3339,6 +3802,7 @@ function paintImageBlob(uint8, isStill = false, existingTicket = null) {
         report("frame");
         if (inputTransport.isReady()) report("ready");
       }
+      markViewerFirstFrame();
     })
     .catch(() => {})
     .finally(() => {
@@ -3401,6 +3865,7 @@ function ensureH264Decoder(avcCodec, { forceRecreate = false } = {}) {
         report("frame");
         if (inputTransport.isReady()) report("ready");
       }
+      if (typeof markViewerFirstFrame === "function") markViewerFirstFrame();
     },
     error: () => {
       if (decoder !== createdDecoder) return;
@@ -3539,12 +4004,14 @@ async function startNoVnc() {
     reconnectBanner.style.display = "none";
     updateHud();
     syncOverlayRect();
+    markViewerFirstFrame();
     report("transport", { codec: "novnc" });
   });
   novncRfb.addEventListener("desktopresize", (evt) => {
     const dw = evt?.detail?.width;
     const dh = evt?.detail?.height;
     if (dw && dh) applyDesktopResolution(dw, dh);
+    markViewerFirstFrame();
   });
   novncRfb.addEventListener("disconnect", () => {
     connected = false;
@@ -4978,7 +5445,7 @@ retryConnBtn.addEventListener("click", async () => {
     return;
   }
   retryConnBtn.disabled = true;
-  retryConnBtn.textContent = "Checking connection...";
+  retryConnBtn.textContent = "正在重连…";
   const probe = await probeGatewayState();
   if (probe.reachable && probe.data) {
     const srvPhase = probe.data.lifecycle || "running";
@@ -4991,10 +5458,18 @@ retryConnBtn.addEventListener("click", async () => {
     applyLifecycle(probe.data.lifecycleDetail || { phase: srvPhase, willShutdown: srvPhase === "shutting_down" });
     return;
   }
-  lifecycleMeta.textContent = `Still unreachable (HTTP ${probe.status || "ERR"}) — run clouddive up to wake a new desktop.`;
-  lifecycleMeta.style.display = "block";
-  retryConnBtn.disabled = false;
-  retryConnBtn.textContent = "Retry Connection";
+  if (probe.status === 401) {
+    handleViewerSessionExpired({ showCard: true });
+    return;
+  }
+  showLifecycleCard(
+    buildLifecycleOfflineView({
+      status: probe.status,
+      reason: `probe_http_${probe.status || 0}`,
+      retried: true,
+      hostMode: runtimeMode?.hostMode || "cloud",
+    }),
+  );
 });
 
 // postMessage & window.CloudDiveViewer bridge for ?embed=1 hosts
@@ -5194,6 +5669,10 @@ function startVoiceVisionTimer() {
 }
 
 function goToUnlockPage() {
+  if (typeof window !== "undefined") {
+    window.__cdViewerGuardSuppressed = true;
+    window.__cdBootGuard?.setSuppressed?.(true);
+  }
   try {
     window.location.assign("/");
   } catch {
@@ -5204,6 +5683,7 @@ function goToUnlockPage() {
 function handleViewerSessionExpired({ fromVoice = false, showCard = false } = {}) {
   const wasVoiceOpen = voiceActive || voiceStrip.style.display === "flex" || fromVoice;
   sessionExpired = true;
+  syncBootGuardSuppression();
   voiceUserStopped = true;
   voiceConnectSeq += 1;
   voiceReconnect.markSessionExpired();
@@ -5235,13 +5715,13 @@ function handleViewerSessionExpired({ fromVoice = false, showCard = false } = {}
     frameFrozen = true;
     reconnectBanner.style.display = "none";
     showLifecycleCard({
-      badgeText: "Session Expired",
+      badgeText: "会话已过期",
       badgeClass: "offline",
       title: "访问会话已过期",
       desc: SESSION_EXPIRED_MESSAGE,
       showRetry: true,
+      retryLabel: "重新解锁",
     });
-    retryConnBtn.textContent = "重新解锁";
   }
   showToast(SESSION_EXPIRED_MESSAGE, 5000);
   updateHud();
@@ -5279,6 +5759,7 @@ async function refreshViewerSession({ force = false, source = "auto" } = {}) {
         lastSessionRefreshAt = Date.now();
         if (sessionExpired) {
           sessionExpired = false;
+          syncBootGuardSuppression();
           updateHud();
         }
         return { ok: true, expired: false, status: res.status, data };
@@ -6337,6 +6818,8 @@ void probeGatewayState().then((probe) => {
 });
 void fetchLiveProviders();
 void startStream(requestedMode);
+window.__cdViewerBooted = true;
+window.__cdBootGuard?.markBooted?.();
 report("loaded");
 </script>
 </body>

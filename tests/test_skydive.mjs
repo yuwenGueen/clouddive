@@ -1306,10 +1306,10 @@ try {
   const viewerHtml = readFileSync(join(ROOT, "runtime", "viewer.html"), "utf8");
   assert.ok(viewerHtml.includes('es.addEventListener("lifecycle"'), "viewer.html must listen to SSE lifecycle");
   assert.ok(viewerHtml.includes('report("lifecycle"'), "viewer.html must forward lifecycle via postMessage bridge");
-  assert.ok(viewerHtml.includes("Cloud Desktop Powered Off"), "viewer.html missing Powered Off frosted card");
-  assert.ok(viewerHtml.includes("Cloud Desktop Offline"), "viewer.html missing Offline frosted card");
+  assert.ok(viewerHtml.includes("云桌面已关机"), "viewer.html missing localized Powered Off frosted card");
+  assert.ok(viewerHtml.includes("云桌面连接已断开") && viewerHtml.includes("云桌面已自动休眠或到期回收"), "viewer.html missing localized Offline / Recycled frosted card");
   assert.ok(viewerHtml.includes("Offline · Saved"), "viewer.html missing Offline · Saved HUD state");
-  assert.ok(viewerHtml.includes("Retry Connection"), "viewer.html missing Retry Connection button");
+  assert.ok(viewerHtml.includes("重新连接"), "viewer.html missing localized reconnect button");
   assert.ok(viewerHtml.includes("handoffBar"), "viewer.html missing floating handoffBar");
   assert.ok(viewerHtml.includes("handoffReturnBtn"), "viewer.html missing clickable handoffReturnBtn");
   assert.ok(viewerHtml.includes("✓ Done · Return to Agent"), "viewer.html missing prominent Done · Return to Agent copy");
