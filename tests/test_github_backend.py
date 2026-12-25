@@ -1751,6 +1751,367 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
             gh_srv.shutdown()
             gh_srv.server_close()
 
+    def test_github_new_repo_gitignore_order_conflict_unknown_error_existing_skip_and_interrupted_resume(self):
+        state = {
+            "repos": {
+                "alice/existing-priv": {"full_name": "alice/existing-priv", "private": True, "default_branch": "main"},
+            },
+            "files": {},
+            "put_order": [],
+            "put_payloads": [],
+            "gi_get_override": None,
+            "gi_put_override": None,
+            "fail_dc_once": False,
+        }
+
+        class MockGhGiHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p == "/user":
+                    self._send(200, {"login": "alice"})
+                    return
+                if p.startswith("/repos/") and "/contents/" in p:
+                    repo_part, fpath = p[len("/repos/"):].split("/contents/", 1)
+                    key = f"{repo_part.lower()}:{fpath}"
+                    if fpath == ".gitignore" and state["gi_get_override"] is not None:
+                        code, payload = state["gi_get_override"](key)
+                        if code is not None:
+                            self._send(code, payload)
+                            return
+                    if key in state["files"]:
+                        self._send(200, {"path": fpath, "sha": "sha-exist"})
+                    else:
+                        self._send(404, {"message": "Not Found"})
+                    return
+                if p.startswith("/repos/"):
+                    slug = p[len("/repos/"):].lower()
+                    if slug in state["repos"]:
+                        self._send(200, state["repos"][slug])
+                    else:
+                        self._send(404, {"message": "Not Found"})
+                    return
+                self._send(404, {"message": p})
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path == "/user/repos":
+                    slug = f"alice/{body['name']}".lower()
+                    rec = {"full_name": f"alice/{body['name']}", "private": True, "default_branch": "main"}
+                    state["repos"][slug] = rec
+                    self._send(201, rec)
+                    return
+                self._send(404, {"message": self.path})
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.startswith("/repos/") and "/contents/" in self.path:
+                    repo_part, fpath = self.path[len("/repos/"):].split("/contents/", 1)
+                    key = f"{repo_part.lower()}:{fpath}"
+                    state["put_order"].append(f"{repo_part.lower()}:{fpath}")
+                    state["put_payloads"].append((key, body))
+                    if fpath == ".gitignore" and state["gi_put_override"] is not None:
+                        code, payload = state["gi_put_override"](key, body)
+                        if code is not None:
+                            self._send(code, payload)
+                            return
+                    if fpath == ".devcontainer/devcontainer.json" and state["fail_dc_once"]:
+                        state["fail_dc_once"] = False
+                        self._send(500, {"message": "transient devcontainer failure"})
+                        return
+                    state["files"][key] = base64.b64decode(body["content"]).decode("utf-8")
+                    self._send(201, {"content": {"path": fpath}})
+                    return
+                self._send(404, {"message": self.path})
+
+        srv, base = start_mock_server(MockGhGiHandler)
+        try:
+            # 1. Newly created repo: create-only (no sha) .gitignore BEFORE .devcontainer/devcontainer.json
+            p_new = self.cli.provision_github_private_repo(
+                api_endpoint=base,
+                github_token="ghp_gi_test",
+                repo_slug="alice/fresh-desk",
+                branch="main",
+                image="ghcr.io/alice/clouddive:latest",
+            )
+            self.assertTrue(p_new["repoCreated"])
+            self.assertTrue(p_new["gitignoreWritten"])
+            self.assertEqual(p_new["gitignoreStatus"], "created")
+            self.assertTrue(p_new["bootstrapFileWritten"])
+            self.assertEqual(
+                state["put_order"],
+                ["alice/fresh-desk:.gitignore", "alice/fresh-desk:.devcontainer/devcontainer.json"],
+            )
+            gi_body = state["put_payloads"][0][1]
+            self.assertNotIn("sha", gi_body, ".gitignore PUT must be create-only without sha")
+            self.assertIn("/.clouddive/", state["files"]["alice/fresh-desk:.gitignore"].splitlines())
+            self.assertNotIn(".clouddive/", [l.strip() for l in state["files"]["alice/fresh-desk:.gitignore"].splitlines()])
+
+            # 2. Existing private repo (not newly created): safely skip .gitignore & report, NEVER PUT .gitignore
+            state["put_order"].clear()
+            p_ex = self.cli.provision_github_private_repo(
+                api_endpoint=base,
+                github_token="ghp_gi_test",
+                repo_slug="alice/existing-priv",
+                branch="main",
+                image="ghcr.io/alice/clouddive:latest",
+            )
+            self.assertFalse(p_ex["repoCreated"])
+            self.assertFalse(p_ex["gitignoreWritten"])
+            self.assertEqual(p_ex["gitignoreStatus"], "skipped_existing_repo")
+            self.assertTrue(p_ex["bootstrapFileWritten"])
+            self.assertEqual(state["put_order"], ["alice/existing-priv:.devcontainer/devcontainer.json"])
+            self.assertNotIn("alice/existing-priv:.gitignore", state["files"])
+
+            # 3. Conflict (422) on .gitignore PUT -> re-check GET 200 reports exists without overwriting
+            state["put_order"].clear()
+            def _conflict_then_exists(key, _body):
+                state["files"][key] = "# user custom\n"
+                return 422, {"message": "sha wasn't supplied"}
+            state["gi_put_override"] = _conflict_then_exists
+            p_conf = self.cli.provision_github_private_repo(
+                api_endpoint=base,
+                github_token="ghp_gi_test",
+                repo_slug="alice/conflict-desk",
+                branch="main",
+                image="ghcr.io/alice/clouddive:latest",
+            )
+            state["gi_put_override"] = None
+            self.assertTrue(p_conf["repoCreated"])
+            self.assertFalse(p_conf["gitignoreWritten"])
+            self.assertEqual(p_conf["gitignoreStatus"], "exists")
+            self.assertEqual(state["files"]["alice/conflict-desk:.gitignore"], "# user custom\n")
+            self.assertTrue(p_conf["bootstrapFileWritten"])
+
+            # 4. Unknown GET error (500) on .gitignore -> MUST NOT PUT .gitignore!
+            state["put_order"].clear()
+            state["gi_get_override"] = lambda _k: (500, {"message": "server error"})
+            p_unk = self.cli.provision_github_private_repo(
+                api_endpoint=base,
+                github_token="ghp_gi_test",
+                repo_slug="alice/err-desk",
+                branch="main",
+                image="ghcr.io/alice/clouddive:latest",
+            )
+            state["gi_get_override"] = None
+            self.assertTrue(p_unk["repoCreated"])
+            self.assertFalse(p_unk["gitignoreWritten"])
+            self.assertEqual(p_unk["gitignoreStatus"], "skipped_error")
+            self.assertEqual(state["put_order"], ["alice/err-desk:.devcontainer/devcontainer.json"])
+
+            # 5. Interrupted bootstrap & resumed run: Run 1 writes .gitignore FIRST then fails on devcontainer.json;
+            #    Run 2 sees existing repo -> preserves .gitignore from Run 1, skips .gitignore PUT, finishes devcontainer.json!
+            state["put_order"].clear()
+            state["fail_dc_once"] = True
+            with self.assertRaises(self.cli.CloudDiveError):
+                self.cli.provision_github_private_repo(
+                    api_endpoint=base,
+                    github_token="ghp_gi_test",
+                    repo_slug="alice/resume-desk",
+                    branch="main",
+                    image="ghcr.io/alice/clouddive:latest",
+                )
+            self.assertIn("alice/resume-desk:.gitignore", state["files"])
+            self.assertNotIn("alice/resume-desk:.devcontainer/devcontainer.json", state["files"])
+
+            state["put_order"].clear()
+            p_resumed = self.cli.provision_github_private_repo(
+                api_endpoint=base,
+                github_token="ghp_gi_test",
+                repo_slug="alice/resume-desk",
+                branch="main",
+                image="ghcr.io/alice/clouddive:latest",
+            )
+            self.assertFalse(p_resumed["repoCreated"])
+            self.assertFalse(p_resumed["gitignoreWritten"])
+            self.assertEqual(p_resumed["gitignoreStatus"], "skipped_existing_repo")
+            self.assertTrue(p_resumed["bootstrapFileWritten"])
+            self.assertEqual(state["put_order"], ["alice/resume-desk:.devcontainer/devcontainer.json"])
+            self.assertIn("/.clouddive/", state["files"]["alice/resume-desk:.gitignore"].splitlines())
+
+            # 6. P0-11: Conflict aborts ALL template writes (0 PUTs for BOTH .gitignore AND .devcontainer/devcontainer.json!
+            #    NO pre-seeded devcontainer.json on conflict repos!), strict protocol/host/path validation,
+            #    and incomplete/leaf-only responses skip .gitignore!
+            p111_create_map = {
+                "empty-obj": (201, {}),
+                "wrong-ident": (201, {"full_name": "alice/other-repo", "private": True, "default_branch": "main"}),
+                "desk": (201, {"owner": {"login": "bob"}, "name": "desk", "private": True, "default_branch": "main"}),
+                "bad-ssh": (201, {"git_url": "ssh://other.example/alice/bad-ssh.git", "private": True, "default_branch": "main"}),
+                "bad-ssh-url-only": (201, {"full_name": "alice/bad-ssh-url-only", "ssh_url": "git@other.example:alice/bad-ssh-url-only.git", "private": True, "default_branch": "main"}),
+                "bad-file": (201, {"clone_url": "file:///other/alice/bad-file.git", "private": True, "default_branch": "main"}),
+                "leaf-only": (201, {"name": "leaf-only", "private": True, "default_branch": "main"}),
+                "owner-name-ok": (201, {"owner": {"login": "alice"}, "name": "owner-name-ok", "private": True, "default_branch": "main"}),
+                "vis-public": (201, {"full_name": "alice/vis-public", "private": True, "visibility": "public", "default_branch": "main"}),
+            }
+            p111_post_seen = set()
+            p111_get_after_post = {}
+            p111_puts = []
+
+            class MockP111GhHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+                def _send(self, code, obj):
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                def do_GET(self):
+                    p = self.path.split("?", 1)[0]
+                    if p == "/user":
+                        self._send(200, {"login": "alice"})
+                        return
+                    # Deliberately DO NOT pre-seed devcontainer.json for conflict repos (desk/wrong-ident/bad-ssh/bad-file)
+                    # so we prove conflict aborts ALL writes (.gitignore AND devcontainer.json -> 0 PUTs total)!
+                    if p.endswith("/contents/.devcontainer/devcontainer.json") and any(
+                        f"/repos/alice/{n}/" in p for n in ("empty-obj", "leaf-only", "owner-name-ok")
+                    ):
+                        self._send(200, {"path": ".devcontainer/devcontainer.json", "sha": "s1"})
+                        return
+                    if p.startswith("/repos/alice/") and "/contents/" not in p:
+                        rname = p[len("/repos/alice/"):]
+                        if rname in p111_post_seen:
+                            p111_get_after_post[rname] = p111_get_after_post.get(rname, 0) + 1
+                            # Even if GET WOULD return valid private alice/desk, explicit POST conflict must NOT call GET!
+                            if rname in ("desk", "wrong-ident", "bad-ssh", "bad-file"):
+                                self._send(200, {"full_name": f"alice/{rname}", "private": True, "default_branch": "main"})
+                                return
+                    self._send(404, {"message": "Not Found"})
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                    if self.path == "/user/repos":
+                        p111_post_seen.add(body["name"])
+                        code, obj = p111_create_map[body["name"]]
+                        self._send(code, obj)
+                        return
+                    self._send(404, {"message": self.path})
+                def do_PUT(self):
+                    p111_puts.append(self.path)
+                    self._send(201, {"content": {"path": self.path}})
+
+            srv2, base2 = start_mock_server(MockP111GhHandler)
+            try:
+                # Incomplete / leaf-only without conflict -> skip .gitignore (0 PUTs for .gitignore)
+                for slug_name in ("empty-obj", "leaf-only"):
+                    p111_puts.clear()
+                    res_unv = self.cli.provision_github_private_repo(
+                        api_endpoint=base2,
+                        github_token="ghp_gi_test",
+                        repo_slug=f"alice/{slug_name}",
+                        branch="main",
+                        image="ghcr.io/alice/clouddive:latest",
+                    )
+                    self.assertTrue(res_unv["repoCreated"])
+                    self.assertFalse(res_unv["gitignoreWritten"])
+                    self.assertEqual(res_unv["gitignoreStatus"], "skipped_unverified_private")
+                    self.assertEqual(p111_puts, [], f"{slug_name} must NOT PUT .gitignore")
+
+                # Explicit identity / untrusted URL conflicts (NO pre-seeded devcontainer.json!) ->
+                # MUST raise SECURITY REFUSAL immediately with 0 follow-up GETs and 0 PUTs (neither .gitignore nor devcontainer.json)!
+                for conflict_slug in ("wrong-ident", "desk", "bad-ssh", "bad-ssh-url-only", "bad-file", "vis-public"):
+                    p111_puts.clear()
+                    with self.assertRaises(self.cli.CloudDiveError) as ctx_conf:
+                        self.cli.provision_github_private_repo(
+                            api_endpoint=base2,
+                            github_token="ghp_gi_test",
+                            repo_slug=f"alice/{conflict_slug}",
+                            branch="main",
+                            image="ghcr.io/alice/clouddive:latest",
+                        )
+                    self.assertIn("SECURITY REFUSAL", str(ctx_conf.exception))
+                    self.assertEqual(p111_puts, [], f"{conflict_slug} must block ALL template PUTs (0 PUTs total)")
+                    self.assertEqual(
+                        p111_get_after_post.get(conflict_slug, 0),
+                        0,
+                        f"{conflict_slug} must NOT whitewash via follow-up GET",
+                    )
+
+                # Protocol downgrade, foreign ssh_url, foreign git://, and foreign file:// check against HTTPS GitHub API endpoint
+                for bad_field, bad_gh_url in (
+                    ("html_url", "http://github.com/alice/desk"),
+                    ("git_url", "ssh://other.example/alice/desk.git"),
+                    ("ssh_url", "git@other.example:alice/desk.git"),
+                    ("git_url", "git://evil.example/alice/desk.git"),
+                    ("clone_url", "file:///other/alice/desk.git"),
+                ):
+                    _, is_c, is_v, _ = self.cli._verify_github_private_repo_meta(
+                        {"private": True, "full_name": "alice/desk", bad_field: bad_gh_url},
+                        "alice/desk",
+                        api_endpoint="https://api.github.com",
+                        env={},
+                    )
+                    self.assertTrue(is_c, f"GitHub meta must reject {bad_field}={bad_gh_url}")
+                    self.assertFalse(is_v)
+
+                # Legitimate full GitHub response containing read-only `git_url: "git://github.com/alice/desk.git"`
+                # MUST pass metadata verification, while write protocol allowlist strictly forbids `git://`!
+                is_np, is_c_ok, is_v_ok, reason_ok = self.cli._verify_github_private_repo_meta(
+                    {
+                        "full_name": "alice/desk",
+                        "owner": {"login": "alice"},
+                        "name": "desk",
+                        "private": True,
+                        "html_url": "https://github.com/alice/desk",
+                        "clone_url": "https://github.com/alice/desk.git",
+                        "git_url": "git://github.com/alice/desk.git",
+                        "ssh_url": "git@github.com:alice/desk.git",
+                    },
+                    "alice/desk",
+                    api_endpoint="https://api.github.com",
+                    env={},
+                )
+                self.assertFalse(is_np)
+                self.assertFalse(is_c_ok)
+                self.assertTrue(is_v_ok, f"Legitimate GitHub payload with git:// must verify: {reason_ok}")
+                self.assertFalse(
+                    self.cli._repo_url_matches_trusted_source(
+                        "git://github.com/alice/desk.git",
+                        "alice/desk",
+                        api_endpoint="https://api.github.com",
+                        env={},
+                        purpose="write",
+                    ),
+                    "Write remote allowlist must NEVER accept plaintext git://",
+                )
+                self.assertTrue(
+                    self.cli._repo_url_matches_trusted_source(
+                        "https://github.com/alice/desk.git",
+                        "alice/desk",
+                        api_endpoint="https://api.github.com",
+                        env={},
+                        purpose="write",
+                    )
+                )
+
+                # Matching owner.login=alice + name=owner-name-ok + private=True DOES write .gitignore ONCE to exact path!
+                p111_puts.clear()
+                res_ok = self.cli.provision_github_private_repo(
+                    api_endpoint=base2,
+                    github_token="ghp_gi_test",
+                    repo_slug="alice/owner-name-ok",
+                    branch="main",
+                    image="ghcr.io/alice/clouddive:latest",
+                )
+                self.assertTrue(res_ok["gitignoreWritten"])
+                self.assertEqual(res_ok["gitignoreStatus"], "created")
+                self.assertEqual(p111_puts, ["/repos/alice/owner-name-ok/contents/.gitignore"])
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

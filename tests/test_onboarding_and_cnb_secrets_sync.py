@@ -186,7 +186,7 @@ class Onboarding(unittest.TestCase):
                 if self.path != "/org/-/repos" or case.create_status != 201:
                     return self.reply(case.create_status, {})
                 case.command("git", "init", "--bare", case.git / "org" / (data["name"] + ".git"))
-                self.reply(201, {"visibility_level": "Private"})
+                self.reply(201, {"visibility_level": "Private", "path": f"org/{data['name']}"})
 
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.server_close)
