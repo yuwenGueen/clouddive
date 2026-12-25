@@ -1,4 +1,4 @@
-# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.6)
+# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.7)
 
 # CloudDive 插件独立本机目录与多隔离 Vault 域接入契约
 
@@ -40,7 +40,7 @@ This document specifies the standalone local filesystem layout of the **CloudDiv
 {
   "schemaVersion": 2,
   "pluginId": "clouddive",
-  "pluginVersion": "0.5.6",
+  "pluginVersion": "0.5.7",
   "defaultVaultScope": "default",
   "activeVaultProvider": "cindy-vault",
   "layout": {
@@ -152,7 +152,8 @@ The global `default` scope **always defaults to `cindy-vault`**. Isolated scopes
 
 - **Loopback-only enforcement**: `endpoint` hostname MUST be `127.0.0.1`, `localhost`, or `[::1]` (`VAULT_LOOPBACK_REQUIRED`).
 - **Redirects forbidden**: Any `3xx` response fails closed (`VAULT_REDIRECT_FORBIDDEN`).
-- **Single-key atomic replacement contract (v0.5.6+)**: `local-http` and `exec-bridge` backends store AI model credentials as a single atomic JSON key **`chat_api_key_bundle`** (`{"v":2,"keyGen":<int>,"apiKey":"...","provider":"...","baseUrl":"..."}`) and MUST provide atomic single-key full-value replacement semantics. Before writing or clearing `chat_api_key_bundle`, `vault-provider.cjs` persists an unverified state in `vaults/<scope>/.chat-key-state.json` (`0600`, non-secret) and clears it ONLY after exact readback verification matches; failed/timed-out writes or readback mismatches fail closed with `VAULT_WRITE_UNVERIFIED` and block outbound pushes across restarts. Cross-Worker scope serialization locks and active initialization leases reside under `vaults/.locks/` (`<scope>.lock` and `<scope>.init-lease.json`, `0600`).
+- **Single-key atomic replacement & clearSeq fencing contract (v0.5.7+)**: `local-http` and `exec-bridge` backends store AI model credentials as a single atomic JSON key **`chat_api_key_bundle`** (`{"v":2,"keyGen":<int>,"apiKey":"...","provider":"...","baseUrl":"..."}`) and MUST provide atomic single-key full-value replacement semantics. Both `/kv` (`ai_key_push_gates[scope]`) and `vaults/<scope>/.chat-key-state.json` (`0600`, non-secret) track monotonically increasing `clearSeq`, `minKeyGen`, `blocked`, `lastVerifiedSaveOpId`, `lastVerifiedKeyGen`, `pendingOpId`, and `unverifiedWrite`. Worker rejects stale saves (`CHAT_KEY_STALE_SAVE_REJECTED`) inside the scope lock BEFORE touching any backend; non-file `DELETE` enforces post-delete readback verification (`VAULT_CLEAR_UNVERIFIED` if still present); `local-http` HTTP 404 only counts as missing under explicit missing protocols (`VAULT_HTTP_ERROR` on HTML/permission/route 404). Cross-Worker scope locks (`<scope>.lock`) and active initialization leases (`<scope>.init-lease.json`, tracking `activeOps` & `lastUnknownOp`) reside under `vaults/.locks/` (`0600`).
+- **POSIX Node.js atomic file boundary**: `provider.json` updates use checked `wx` temp + `fstatSync` + self-inode `ownedFiles` sync + `renameSync` (never in-place `O_TRUNC`), and `secrets.enc` records its `fstatSync(tmpFd)` identity only after `linkSync` succeeds. Because standard Node.js `fs` lacks `unlinkat`/`renameat2` directory-fd primitives, an uncooperative external process outside the scope lock racing between `lstatSync` and `renameSync`/`unlinkSync` cannot be prevented atomically in pure JS; within the scope lock, this implementation strictly verifies `(dev, ino)` identity and aborts destructive writes/rollbacks on any detected mismatch (`VAULT_IDENTITY_MISMATCH` / `VAULT_ROLLBACK_IDENTITY_MISMATCH`).
 
 ### Mode D: `local-vault` → `exec-bridge` (Allowlisted Local Adapter Binary, Off by Default)
 

@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.6)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.7)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.6';
+const DEFAULT_PLUGIN_VERSION = '0.5.7';
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
 const PROTECTED_CHAT_SECRET_KEYS = new Set([
@@ -157,7 +157,14 @@ function validateStrictAiBaseUrl(raw, { allowEmpty = false, emptyErrorCode = 'IN
     throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not contain query (?) or hash (#).');
   }
   const pathname = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
-  return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+  const normalized = `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+  if (normalized.length > MAX_AI_BASE_URL_LENGTH) {
+    throw makeError(
+      'INVALID_AI_BASE_URL',
+      `Normalized AI baseUrl exceeds maximum length (${MAX_AI_BASE_URL_LENGTH} chars after URL encoding); refusing silent truncation.`,
+    );
+  }
+  return normalized;
 }
 
 function isValidHttpBaseUrl(raw) {
@@ -783,7 +790,13 @@ function loopbackHttpJson(baseUrl, reqPath, { method = 'GET', headers = {}, body
               parseError = true;
             }
           }
-          resolve({ status, data, parseError, rawText: text });
+          resolve({
+            status,
+            data,
+            parseError,
+            rawText: text,
+            contentType: String(res.headers?.['content-type'] || ''),
+          });
         });
       },
     );
@@ -1226,6 +1239,62 @@ function assertLocalHttpBodyNoError(res, action = 'read') {
   }
 }
 
+const EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES = new Set([
+  'not_found',
+  'secret_not_found',
+  'key_not_found',
+]);
+const LOCAL_HTTP_FORBIDDEN_404_RE = /permission|denied|forbidden|unauthoriz|invalid\s+route|no\s+route|unsupported\s+path|sealed|invalid\s+token|bad\s+token|auth/i;
+
+function isExplicitLocalHttpNotFound(res) {
+  if (!res || res.status !== 404) return false;
+  const raw = typeof res.rawText === 'string' ? res.rawText.trim() : '';
+  const ct = String(res.contentType || '').toLowerCase();
+  if (!raw) {
+    // Empty 404 body is only treated as missing when Content-Type is not HTML
+    return !ct.includes('text/html');
+  }
+  if (ct.includes('text/html') || /^</.test(raw)) return false;
+  if (res.parseError) return false;
+  const d = res.data;
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
+
+  // Reject any error/permission/route/auth diagnostic payloads even on HTTP 404!
+  if (d.found === true) return false;
+  if (Array.isArray(d.errors) && d.errors.length > 0) return false;
+  if (typeof d.message === 'string' && LOCAL_HTTP_FORBIDDEN_404_RE.test(d.message)) return false;
+  if (typeof d.detail === 'string' && LOCAL_HTTP_FORBIDDEN_404_RE.test(d.detail)) return false;
+
+  let explicitErrorCodeMatch = false;
+  if (typeof d.error === 'string' && d.error.trim()) {
+    const errNorm = d.error.trim().toLowerCase();
+    if (!EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES.has(errNorm)) return false;
+    explicitErrorCodeMatch = true;
+  } else if (d.error && typeof d.error === 'object') {
+    const codeNorm = typeof d.error.code === 'string' ? d.error.code.trim().toLowerCase() : '';
+    const msgStr = typeof d.error.message === 'string' ? d.error.message : '';
+    if (!EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES.has(codeNorm) || LOCAL_HTTP_FORBIDDEN_404_RE.test(msgStr)) {
+      return false;
+    }
+    explicitErrorCodeMatch = true;
+  }
+  if (typeof d.code === 'string' && d.code.trim()) {
+    const cNorm = d.code.trim().toLowerCase();
+    if (!EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES.has(cNorm)) return false;
+    explicitErrorCodeMatch = true;
+  } else if (typeof d.code === 'number' && d.code !== 404) {
+    return false;
+  }
+
+  // Require positive explicit missing protocol: { errors: [] }, { data: null }, { found: false }, or explicit not_found code
+  return Boolean(
+    (Array.isArray(d.errors) && d.errors.length === 0) ||
+      d.found === false ||
+      (Object.prototype.hasOwnProperty.call(d, 'data') && d.data === null) ||
+      explicitErrorCodeMatch,
+  );
+}
+
 function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {}) {
   const cleanScope = validateVaultScope(scope || cfg?.scope || DEFAULT_VAULT_SCOPE, { allowDefault: true });
   const endpointRaw = String(cfg?.endpoint || '').trim();
@@ -1267,7 +1336,13 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
       headers: buildHeaders(),
       timeoutMs,
     });
-    if (res.status === 404) return { state: 'missing' };
+    if (res.status === 404) {
+      if (isExplicitLocalHttpNotFound(res)) return { state: 'missing' };
+      throw makeError(
+        'VAULT_HTTP_ERROR',
+        `Local HTTP Vault returned non-missing HTTP 404 response (HTML, permission/route error, or unrecognized 404 payload).`,
+      );
+    }
     if (res.status < 200 || res.status >= 300) {
       throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault returned HTTP ${res.status}.`);
     }
@@ -1410,12 +1485,19 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
         headers: buildHeaders(),
         timeoutMs,
       });
-      if (res.status !== 404 && (res.status < 200 || res.status >= 300)) {
+      if (res.status === 404) {
+        if (!isExplicitLocalHttpNotFound(res)) {
+          throw makeError(
+            'VAULT_HTTP_ERROR',
+            'Local HTTP Vault delete returned non-missing HTTP 404 response (HTML, permission/route error, or unrecognized 404 payload).',
+          );
+        }
+        return { ok: true, scope: cleanScope, key: validateSecretKey(key) };
+      }
+      if (res.status < 200 || res.status >= 300) {
         throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault delete failed (HTTP ${res.status}).`);
       }
-      if (res.status !== 404) {
-        assertLocalHttpBodyNoError(res, 'delete');
-      }
+      assertLocalHttpBodyNoError(res, 'delete');
       return { ok: true, scope: cleanScope, key: validateSecretKey(key) };
     },
   };
@@ -1511,8 +1593,21 @@ function createExecBridgeVaultProvider(homePath, cfg, { scope = DEFAULT_VAULT_SC
     if (res.ok !== true) {
       throw makeError('VAULT_EXEC_ERROR', typeof res.error === 'string' && res.error ? res.error : `exec-bridge get('${k}') returned ok:false.`);
     }
-    if (res.found === false || res.value === null) {
+    if (res.found === false) {
       return { state: 'missing' };
+    }
+    if (res.found === true && (res.value === null || res.value === undefined)) {
+      throw makeError(
+        'VAULT_CORRUPT_SECRET',
+        `exec-bridge get('${k}') returned contradictory payload (found: true with null/missing value).`,
+      );
+    }
+    if (res.value === null || res.value === undefined) {
+      if (res.found === undefined) return { state: 'missing' };
+      throw makeError(
+        'VAULT_CORRUPT_SECRET',
+        `exec-bridge get('${k}') returned null/missing value with found=${String(res.found)}.`,
+      );
     }
     if (typeof res.value !== 'string') {
       throw makeError('VAULT_INVALID_VALUE', `exec-bridge get('${k}') returned non-string value.`);
@@ -1761,7 +1856,50 @@ function resolveLocksDir(homeReal) {
   return candidate;
 }
 
-function acquireScopeLockSync({ homeReal, scope, opId = '', waitMs = 1500 } = {}) {
+// POSIX Node.js boundary note:
+// Standard Node.js `fs` does not expose `unlinkat` or `renameat2` directory-fd primitives,
+// so an uncooperative external process outside the cross-Worker scope lock racing between
+// `lstatSync` and `renameSync`/`unlinkSync` cannot be prevented atomically in pure JS.
+// Within the cross-Worker scope lock (`vaults/.locks/<scope>.lock`), this implementation
+// strictly verifies exact `(dev, ino)` identity before and after staging, never uses in-place
+// `O_TRUNC` on provider metadata, cleans up half-written temp/lock/lease files by `(dev, ino)`,
+// and refuses destructive operations whenever any identity mismatch is detected.
+
+function writeAllSync(fd, content, { _testHooks = null, context = null } = {}) {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  if (typeof _testHooks?.writeSync === 'function') {
+    const written = _testHooks.writeSync(fd, buf, context);
+    if (written !== buf.length) {
+      throw makeError('VAULT_SHORT_WRITE', `Short write detected (wrote ${written} of ${buf.length} bytes).`);
+    }
+    return written;
+  }
+  let offset = 0;
+  while (offset < buf.length) {
+    const n = fs.writeSync(fd, buf, offset, buf.length - offset);
+    if (!Number.isInteger(n) || n <= 0) {
+      throw makeError('VAULT_SHORT_WRITE', `Short write detected at offset ${offset}/${buf.length}.`);
+    }
+    offset += n;
+  }
+  if (offset !== buf.length) {
+    throw makeError('VAULT_SHORT_WRITE', `Incomplete write (${offset}/${buf.length} bytes).`);
+  }
+  return offset;
+}
+
+function unlinkCheckedByIdentity(filePath, dev, ino) {
+  try {
+    const cur = fs.lstatSync(filePath);
+    if (!cur.isSymbolicLink() && Number(cur.dev) === Number(dev) && Number(cur.ino) === Number(ino)) {
+      fs.unlinkSync(filePath);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function acquireScopeLockSync({ homeReal, scope, opId = '', waitMs = 1500, _testHooks = null } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   resolveLocksDir(homeReal);
   const lockRel = path.join(LOCKS_SUBDIR, `${cleanScope}.lock`);
@@ -1770,36 +1908,39 @@ function acquireScopeLockSync({ homeReal, scope, opId = '', waitMs = 1500 } = {}
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
 
   while (true) {
+    let fd = -1;
+    let st = null;
     try {
-      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-      try {
-        const st = fs.fstatSync(fd);
-        const payload = `${JSON.stringify({ scope: cleanScope, pid: process.pid, opId: myOpId, ts: Date.now() })}\n`;
-        fs.writeSync(fd, payload, 0, 'utf8');
-        if (process.platform !== 'win32') {
-          try { fs.fchmodSync(fd, 0o600); } catch {}
-        }
-        return {
-          lockPath,
-          dev: st.dev,
-          ino: st.ino,
-          opId: myOpId,
-          release() {
-            try {
-              const cur = fs.lstatSync(lockPath);
-              if (!cur.isSymbolicLink() && cur.dev === st.dev && cur.ino === st.ino) {
-                fs.unlinkSync(lockPath);
-              }
-            } catch {}
-          },
-        };
-      } catch (writeErr) {
-        try { fs.closeSync(fd); } catch {}
-        throw writeErr;
-      } finally {
+      fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      st = fs.fstatSync(fd);
+      const payload = `${JSON.stringify({ scope: cleanScope, pid: process.pid, opId: myOpId, ts: Date.now() })}\n`;
+      writeAllSync(fd, payload, { _testHooks: _testHooks?.lockWrite || _testHooks, context: { lockPath, scope: cleanScope } });
+      try { fs.fsyncSync(fd); } catch {}
+      if (process.platform !== 'win32') {
+        try { fs.fchmodSync(fd, 0o600); } catch {}
+      }
+      fs.closeSync(fd);
+      fd = -1;
+      const lockDev = Number(st.dev);
+      const lockIno = Number(st.ino);
+      return {
+        lockPath,
+        dev: lockDev,
+        ino: lockIno,
+        opId: myOpId,
+        release() {
+          unlinkCheckedByIdentity(lockPath, lockDev, lockIno);
+        },
+      };
+    } catch (err) {
+      if (fd >= 0) {
         try { fs.closeSync(fd); } catch {}
       }
-    } catch (err) {
+      if (st) {
+        // Write/short-write failed AFTER creating the wx lock file: immediately clean up our exact (dev, ino)
+        // so we NEVER leave a 0-byte empty lock file causing permanent VAULT_SCOPE_BUSY!
+        unlinkCheckedByIdentity(lockPath, st.dev, st.ino);
+      }
       if (!err || err.code !== 'EEXIST') throw err;
       // Check if lock holder PID is confirmed dead (ESRCH ONLY — never steal from a live process!)
       let reclaimed = false;
@@ -1809,7 +1950,7 @@ function acquireScopeLockSync({ homeReal, scope, opId = '', waitMs = 1500 } = {}
           const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
           if (existing && Number.isInteger(existing.pid) && existing.pid !== process.pid && isPidDead(existing.pid)) {
             const verifySt = fs.lstatSync(lockPath);
-            if (verifySt.dev === lst.dev && verifySt.ino === lst.ino) {
+            if (!verifySt.isSymbolicLink() && verifySt.dev === lst.dev && verifySt.ino === lst.ino) {
               fs.unlinkSync(lockPath);
               reclaimed = true;
             }
@@ -1828,7 +1969,7 @@ function acquireScopeLockSync({ homeReal, scope, opId = '', waitMs = 1500 } = {}
   }
 }
 
-async function withVaultScopeLock({ pluginHome, scope, opId = '', waitMs = 1500, ensureHome = true } = {}, fn) {
+async function withVaultScopeLock({ pluginHome, scope, opId = '', waitMs = 1500, ensureHome = true, _testHooks = null } = {}, fn) {
   const homePath = resolvePluginHomePath(pluginHome);
   let homeReal;
   if (ensureHome || !fs.existsSync(homePath)) {
@@ -1836,7 +1977,7 @@ async function withVaultScopeLock({ pluginHome, scope, opId = '', waitMs = 1500,
   } else {
     homeReal = fs.realpathSync(homePath);
   }
-  const handle = acquireScopeLockSync({ homeReal, scope, opId, waitMs });
+  const handle = acquireScopeLockSync({ homeReal, scope, opId, waitMs, _testHooks });
   try {
     return await fn({ homeReal, lockHandle: handle });
   } finally {
@@ -1851,6 +1992,11 @@ function getInitLeasePath(homeReal, scope) {
   return resolveConfinedPluginPath(homeReal, rel, { allowedSubdir: LOCKS_SUBDIR }).candidate;
 }
 
+function getAliveActiveOps(leaseDoc) {
+  const ops = Array.isArray(leaseDoc?.activeOps) ? leaseDoc.activeOps : [];
+  return ops.filter((op) => op && typeof op === 'object' && typeof op.opToken === 'string' && op.opToken && !isPidDead(op.pid));
+}
+
 function readInitLeaseUnlocked(homeReal, scope) {
   const leasePath = getInitLeasePath(homeReal, scope);
   if (!fs.existsSync(leasePath)) return null;
@@ -1859,28 +2005,95 @@ function readInitLeaseUnlocked(homeReal, scope) {
     throw makeError('VAULT_SYMLINK_FORBIDDEN', `Invalid init lease file for scope '${scope}'.`);
   }
   const doc = JSON.parse(fs.readFileSync(leasePath, 'utf8'));
-  return { leasePath, dev: lst.dev, ino: lst.ino, doc };
+  return { leasePath, dev: Number(lst.dev), ino: Number(lst.ino), doc };
 }
 
-function acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, ownerPid = process.pid } = {}) {
+function persistInitLeaseAtomicUnlocked(leasePath, expectedIdentity, nextDoc, { _testHooks = null } = {}) {
+  const cur1 = fs.lstatSync(leasePath);
+  if (
+    cur1.isSymbolicLink() ||
+    !cur1.isFile() ||
+    Number(cur1.dev) !== Number(expectedIdentity.dev) ||
+    Number(cur1.ino) !== Number(expectedIdentity.ino)
+  ) {
+    throw makeError('VAULT_IDENTITY_MISMATCH', `Init lease file identity changed unexpectedly: ${path.basename(leasePath)}`);
+  }
+  const parent = path.dirname(leasePath);
+  const tmpPath = path.join(parent, `${path.basename(leasePath)}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
+  let fd = -1;
+  let tmpStat = null;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    tmpStat = fs.fstatSync(fd);
+    const serialized = `${JSON.stringify(nextDoc, null, 2)}\n`;
+    writeAllSync(fd, serialized, { _testHooks: _testHooks?.leaseWrite, context: { leasePath, tmpPath } });
+    try { fs.fsyncSync(fd); } catch {}
+    if (process.platform !== 'win32') {
+      try { fs.fchmodSync(fd, 0o600); } catch {}
+    }
+    fs.closeSync(fd);
+    fd = -1;
+
+    const cur2 = fs.lstatSync(leasePath);
+    if (
+      cur2.isSymbolicLink() ||
+      !cur2.isFile() ||
+      Number(cur2.dev) !== Number(expectedIdentity.dev) ||
+      Number(cur2.ino) !== Number(expectedIdentity.ino)
+    ) {
+      throw makeError('VAULT_IDENTITY_MISMATCH', `Init lease file identity changed during staging: ${path.basename(leasePath)}`);
+    }
+    fs.renameSync(tmpPath, leasePath);
+    const nextId = { dev: Number(tmpStat.dev), ino: Number(tmpStat.ino) };
+    tmpStat = null;
+    return nextId;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (tmpStat) {
+      unlinkCheckedByIdentity(tmpPath, tmpStat.dev, tmpStat.ino);
+    }
+  }
+}
+
+function acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, ownerPid = process.pid, _testHooks = null } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const leasePath = getInitLeasePath(homeReal, cleanScope);
   const leaseToken = crypto.randomBytes(18).toString('base64url');
   const pidNum = Number.isInteger(Number(ownerPid)) && Number(ownerPid) > 0 ? Number(ownerPid) : process.pid;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let reclaimedUnknownOp = null;
     const existing = readInitLeaseUnlocked(homeReal, cleanScope);
     if (existing) {
       const holderPid = existing.doc?.ownerPid;
+      const aliveOps = getAliveActiveOps(existing.doc);
+      if (aliveOps.length > 0) {
+        throw makeError(
+          'VAULT_INIT_IN_PROGRESS',
+          `Initialization for vault scope '${cleanScope}' still has ${aliveOps.length} active operation(s) running (${aliveOps.map((o) => `${o.kind}@pid=${o.pid}`).join(', ')}); refusing concurrent takeover.`,
+        );
+      }
       if (!isPidDead(holderPid)) {
         throw makeError(
           'VAULT_INIT_IN_PROGRESS',
           `Initialization for vault scope '${cleanScope}' is currently active (pid=${holderPid}, initOpId=${existing.doc?.initOpId || 'unknown'}); refusing concurrent takeover.`,
         );
       }
-      // Confirmed ESRCH dead process — safely verify (dev, ino) and reclaim stale lease
+      const staleOps = Array.isArray(existing.doc?.activeOps) ? existing.doc.activeOps : [];
+      if (staleOps.length > 0) {
+        reclaimedUnknownOp = {
+          ...staleOps[staleOps.length - 1],
+          outcome: 'owner_pid_dead',
+          reclaimedAt: Date.now(),
+        };
+      } else if (existing.doc?.lastUnknownOp) {
+        reclaimedUnknownOp = existing.doc.lastUnknownOp;
+      }
+      // Confirmed ESRCH dead process AND 0 alive activeOps — safely verify (dev, ino) and reclaim stale lease
       const curSt = fs.lstatSync(leasePath);
-      if (curSt.dev === existing.dev && curSt.ino === existing.ino) {
+      if (!curSt.isSymbolicLink() && Number(curSt.dev) === existing.dev && Number(curSt.ino) === existing.ino) {
         fs.unlinkSync(leasePath);
       }
     }
@@ -1893,21 +2106,35 @@ function acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, owner
       ownerPid: pidNum,
       leaseToken,
       acquiredAt: Date.now(),
+      activeOps: [],
+      lastUnknownOp: reclaimedUnknownOp,
     };
     let fd = -1;
+    let st = null;
     try {
       fd = fs.openSync(leasePath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-      fs.writeSync(fd, `${JSON.stringify(leaseDoc, null, 2)}\n`, 0, 'utf8');
+      st = fs.fstatSync(fd);
+      writeAllSync(fd, `${JSON.stringify(leaseDoc, null, 2)}\n`, {
+        _testHooks: _testHooks?.leaseWrite || _testHooks,
+        context: { leasePath, scope: cleanScope },
+      });
+      try { fs.fsyncSync(fd); } catch {}
       if (process.platform !== 'win32') {
         try { fs.fchmodSync(fd, 0o600); } catch {}
       }
-      const st = fs.fstatSync(fd);
       fs.closeSync(fd);
       fd = -1;
-      return { ...leaseDoc, leasePath, dev: st.dev, ino: st.ino };
+      const leaseDev = Number(st.dev);
+      const leaseIno = Number(st.ino);
+      st = null;
+      return { ...leaseDoc, leasePath, dev: leaseDev, ino: leaseIno };
     } catch (err) {
       if (fd >= 0) {
         try { fs.closeSync(fd); } catch {}
+      }
+      if (st) {
+        // Immediately clean up half-written/0-byte lease file by exact (dev, ino)!
+        unlinkCheckedByIdentity(leasePath, st.dev, st.ino);
       }
       if (err && err.code === 'EEXIST' && attempt === 0) continue;
       if (err && err.code === 'EEXIST') {
@@ -1925,26 +2152,160 @@ function releaseInitLeaseUnlocked({ homeReal, scope, initOpId, generation, lease
   if (!existing) return { released: false };
   const doc = existing.doc || {};
   if (
-    (initOpId && doc.initOpId !== initOpId) ||
-    (generation !== undefined && Number(doc.generation) !== Number(generation)) ||
-    (leaseToken && doc.leaseToken !== leaseToken)
+    !initOpId ||
+    !leaseToken ||
+    !Number.isSafeInteger(Number(generation)) ||
+    doc.initOpId !== initOpId ||
+    Number(doc.generation) !== Number(generation) ||
+    doc.leaseToken !== leaseToken
   ) {
     throw makeError(
       'INIT_OWNERSHIP_CONFLICT',
       `Refusing to release init lease for scope '${cleanScope}': ownership mismatch.`,
     );
   }
+  const aliveOps = getAliveActiveOps(doc);
+  if (aliveOps.length > 0) {
+    throw makeError(
+      'VAULT_LEASE_OPERATION_STILL_ACTIVE',
+      `Refusing to release init lease for scope '${cleanScope}': ${aliveOps.length} active operation(s) still running (${aliveOps.map((o) => o.kind).join(', ')}).`,
+    );
+  }
   const curSt = fs.lstatSync(existing.leasePath);
-  if (!curSt.isSymbolicLink() && curSt.dev === existing.dev && curSt.ino === existing.ino) {
+  if (!curSt.isSymbolicLink() && Number(curSt.dev) === existing.dev && Number(curSt.ino) === existing.ino) {
     fs.unlinkSync(existing.leasePath);
     return { released: true };
   }
   return { released: false };
 }
 
-async function acquireInitLease({ pluginHome, scope, initOpId, generation = 1, ownerPid = process.pid } = {}) {
-  return withVaultScopeLock({ pluginHome, scope }, async ({ homeReal }) =>
-    acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, ownerPid }),
+async function beginInitOp({
+  pluginHome,
+  scope,
+  initOpId,
+  generation,
+  leaseToken,
+  kind = 'init_op',
+  opToken = '',
+  pid = process.pid,
+} = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { activeLease } = assertPendingScopeOwnershipUnlocked({
+      homeReal,
+      scope: cleanScope,
+      initOpId,
+      generation,
+      leaseToken,
+      allowReady: false,
+    });
+    const token = String(opToken || '').trim() || crypto.randomBytes(16).toString('base64url');
+    const cleanKind = String(kind || 'init_op').trim().slice(0, 64) || 'init_op';
+    const opPid = Number.isInteger(Number(pid)) && Number(pid) > 0 ? Number(pid) : process.pid;
+    const prevOps = Array.isArray(activeLease.doc?.activeOps) ? activeLease.doc.activeOps : [];
+    const alivePrev = [];
+    let lastUnknownOp = activeLease.doc?.lastUnknownOp || null;
+    for (const op of prevOps) {
+      if (!op || typeof op !== 'object' || !op.opToken) continue;
+      if (isPidDead(op.pid)) {
+        lastUnknownOp = { ...op, outcome: 'pid_dead', detectedAt: Date.now() };
+      } else if (op.opToken !== token) {
+        alivePrev.push(op);
+      }
+    }
+    const entry = { opToken: token, kind: cleanKind, pid: opPid, startedAt: Date.now() };
+    const nextOps = [...alivePrev, entry];
+    const nextDoc = {
+      ...activeLease.doc,
+      activeOps: nextOps,
+      lastUnknownOp,
+    };
+    persistInitLeaseAtomicUnlocked(activeLease.leasePath, activeLease, nextDoc);
+    return {
+      ok: true,
+      scope: cleanScope,
+      initOpId: activeLease.doc.initOpId,
+      generation: activeLease.doc.generation,
+      opToken: token,
+      kind: cleanKind,
+      activeOpCount: nextOps.length,
+    };
+  });
+}
+
+async function endInitOp({
+  pluginHome,
+  scope,
+  initOpId,
+  generation,
+  leaseToken,
+  opToken,
+  outcome = 'completed',
+} = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const cleanToken = String(opToken || '').trim();
+  if (!cleanToken) {
+    throw makeError('INVALID_ARGUMENT', 'endInitOp requires a non-empty opToken.');
+  }
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return { ok: true, ended: false, activeOpCount: 0 };
+  return withVaultScopeLock({ pluginHome: homePath, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const activeLease = readInitLeaseUnlocked(homeReal, cleanScope);
+    if (!activeLease) {
+      return { ok: true, scope: cleanScope, ended: false, activeOpCount: 0 };
+    }
+    const doc = activeLease.doc || {};
+    if (
+      !initOpId ||
+      !leaseToken ||
+      !Number.isSafeInteger(Number(generation)) ||
+      doc.initOpId !== initOpId ||
+      Number(doc.generation) !== Number(generation) ||
+      doc.leaseToken !== leaseToken
+    ) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Refusing to end active init op for scope '${cleanScope}': lease ownership mismatch.`,
+      );
+    }
+    const prevOps = Array.isArray(doc.activeOps) ? doc.activeOps : [];
+    let removed = null;
+    const remaining = [];
+    let lastUnknownOp = doc.lastUnknownOp || null;
+    for (const op of prevOps) {
+      if (!op || typeof op !== 'object' || !op.opToken) continue;
+      if (op.opToken === cleanToken) {
+        removed = op;
+        continue;
+      }
+      if (isPidDead(op.pid)) {
+        lastUnknownOp = { ...op, outcome: 'pid_dead', detectedAt: Date.now() };
+      } else {
+        remaining.push(op);
+      }
+    }
+    if (removed && (outcome === 'unknown' || outcome === 'timeout')) {
+      lastUnknownOp = { ...removed, outcome, endedAt: Date.now() };
+    }
+    const nextDoc = {
+      ...doc,
+      activeOps: remaining,
+      lastUnknownOp,
+    };
+    persistInitLeaseAtomicUnlocked(activeLease.leasePath, activeLease, nextDoc);
+    return {
+      ok: true,
+      scope: cleanScope,
+      ended: Boolean(removed),
+      opToken: cleanToken,
+      activeOpCount: remaining.length,
+    };
+  });
+}
+
+async function acquireInitLease({ pluginHome, scope, initOpId, generation = 1, ownerPid = process.pid, _testHooks = null } = {}) {
+  return withVaultScopeLock({ pluginHome, scope, _testHooks }, async ({ homeReal }) =>
+    acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, ownerPid, _testHooks }),
   );
 }
 
@@ -2035,11 +2396,12 @@ function writeExclusiveTracked(targetPath, relPath, content, ownedFiles, { mode 
     if (typeof _testHooks?.beforeWriteFd === 'function') {
       _testHooks.beforeWriteFd({ targetPath, relPath, fd });
     }
-    fs.writeSync(fd, content, 0, 'utf8');
+    writeAllSync(fd, content, { _testHooks, context: { targetPath, relPath } });
+    try { fs.fsyncSync(fd); } catch {}
     if (process.platform !== 'win32') {
       try { fs.fchmodSync(fd, mode); } catch {}
     }
-    return st;
+    return { dev: Number(st.dev), ino: Number(st.ino) };
   } finally {
     try { fs.closeSync(fd); } catch {}
   }
@@ -2058,7 +2420,8 @@ function writeExclusiveViaTempLinkTracked(targetPath, relPath, content, ownedFil
     if (typeof _testHooks?.beforeWriteTemp === 'function') {
       _testHooks.beforeWriteTemp({ targetPath, tmpPath, relPath, fd });
     }
-    fs.writeSync(fd, content, 0, 'utf8');
+    writeAllSync(fd, content, { _testHooks, context: { targetPath, tmpPath, relPath } });
+    try { fs.fsyncSync(fd); } catch {}
     if (process.platform !== 'win32') {
       try { fs.fchmodSync(fd, mode); } catch {}
     }
@@ -2068,21 +2431,21 @@ function writeExclusiveViaTempLinkTracked(targetPath, relPath, content, ownedFil
     if (typeof _testHooks?.beforeLinkTarget === 'function') {
       _testHooks.beforeLinkTarget({ targetPath, tmpPath, relPath });
     }
+    // Capture exact (dev, ino) from fstatSync(tmpFd) BEFORE linking; NEVER call lstatSync(targetPath) after linkSync!
+    // Only if linkSync succeeds do we register our exact tmpIdentity (dev, ino) into ownedFiles (EEXIST registers nothing).
     fs.linkSync(tmpPath, targetPath);
-    const linkedSt = fs.lstatSync(targetPath);
-    recordOwnedFileEntry(ownedFiles, targetPath, relPath, linkedSt);
-    return linkedSt;
+    const linkedIdentity = { dev: tmpIdentity.dev, ino: tmpIdentity.ino };
+    recordOwnedFileEntry(ownedFiles, targetPath, relPath, linkedIdentity);
+    if (typeof _testHooks?.afterLinkTarget === 'function') {
+      _testHooks.afterLinkTarget({ targetPath, tmpPath, relPath, ownedFiles, identity: linkedIdentity });
+    }
+    return linkedIdentity;
   } finally {
     if (fd >= 0) {
       try { fs.closeSync(fd); } catch {}
     }
     if (tmpIdentity) {
-      try {
-        const cur = fs.lstatSync(tmpIdentity.path);
-        if (!cur.isSymbolicLink() && Number(cur.dev) === tmpIdentity.dev && Number(cur.ino) === tmpIdentity.ino) {
-          fs.unlinkSync(tmpIdentity.path);
-        }
-      } catch {}
+      unlinkCheckedByIdentity(tmpIdentity.path, tmpIdentity.dev, tmpIdentity.ino);
     }
   }
 }
@@ -2176,7 +2539,10 @@ function buildPublicJournalSnapshot(doc) {
     repoStableId: doc.repoStableId || '',
     initState: doc.initState || '',
     initOpId: doc.initOpId || '',
+    lastCompletedInitOpId: doc.lastCompletedInitOpId || '',
     generation: Number.isSafeInteger(doc.generation) ? doc.generation : 0,
+    runnerRepoCreateState: doc.runnerRepoCreateState || '',
+    remoteSideEffectOccurred: Boolean(doc.remoteSideEffectOccurred),
     createdRunnerRepo: Boolean(doc.createdRunnerRepo),
     allowArchiveKeyInit: Boolean(doc.allowArchiveKeyInit),
     targetBranch: doc.targetBranch || '',
@@ -2193,6 +2559,7 @@ function buildPublicJournalSnapshot(doc) {
       secretsRepo: Boolean(doc.steps?.secretsRepo),
       secretsPrepared: Boolean(doc.steps?.secretsPrepared),
       secretsSynced: Boolean(doc.steps?.secretsSynced),
+      secretsManualRequired: Boolean(doc.steps?.secretsManualRequired),
       bootstrapped: Boolean(doc.steps?.bootstrapped),
       kvCommitted: Boolean(doc.steps?.kvCommitted),
     },
@@ -2205,6 +2572,28 @@ function normLowerTrim(v) {
 
 function assertResumeJournalMatches(existingDoc, requested) {
   const req = requested || {};
+  // 1. Refuse granting archive/create authority if previous create attempt outcome was unknown and repo now exists
+  if (existingDoc.runnerRepoCreateState === 'attempted_unknown' && req.repoExistsNow === true) {
+    throw makeError(
+      'REPO_CREATE_OUTCOME_UNKNOWN',
+      `Refusing to resume pending vault scope '${existingDoc.scope}': prior repository creation outcome was unknown ('attempted_unknown') and '${existingDoc.boundRepo}' now exists without confirmed ownership/stable ID.`,
+    );
+  }
+  // 2. Refuse same-name different-repo substitution whenever repoStableId changed or disappeared
+  const existingStable = String(existingDoc.repoStableId || '').trim();
+  const reqStable = String(req.repoStableId || '').trim();
+  if (existingStable && reqStable && existingStable !== reqStable) {
+    throw makeError(
+      'REPO_STABLE_ID_MISMATCH',
+      `Refusing to resume pending vault scope '${existingDoc.scope}': remote repository stable ID changed (expected '${existingStable}', got '${reqStable}').`,
+    );
+  }
+  if (existingDoc.runnerRepoCreateState === 'confirmed_created' && existingStable && req.repoExistsNow === true && !reqStable) {
+    throw makeError(
+      'REPO_STABLE_ID_MISMATCH',
+      `Refusing to resume pending vault scope '${existingDoc.scope}': remote repository '${existingDoc.boundRepo}' did not return expected stable ID '${existingStable}'.`,
+    );
+  }
   const mismatches = [];
   const checkEq = (label, a, b, ci = false) => {
     const sa = ci ? normLowerTrim(a) : String(a ?? '').trim();
@@ -2214,9 +2603,6 @@ function assertResumeJournalMatches(existingDoc, requested) {
   checkEq('ownerProfileId', existingDoc.ownerProfileId, req.ownerProfileId);
   checkEq('boundBackend', existingDoc.boundBackend, req.boundBackend, true);
   checkEq('boundRepo', existingDoc.boundRepo, req.boundRepo, true);
-  if (existingDoc.repoStableId && req.repoStableId) {
-    checkEq('repoStableId', existingDoc.repoStableId, req.repoStableId);
-  }
   checkEq('targetBranch', existingDoc.targetBranch, req.targetBranch);
   if (existingDoc.boundBackend === 'cnb') {
     checkEq('secretsRepo', existingDoc.secretsRepo, req.secretsRepo, true);
@@ -2241,22 +2627,44 @@ async function inspectInitScope({ pluginHome, scope } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const homePath = resolvePluginHomePath(pluginHome);
   if (!fs.existsSync(homePath)) {
-    return { ok: true, scope: cleanScope, exists: false, initState: '', journal: null, activeLease: null, keys: emptyKeysMap(false) };
+    return {
+      ok: true,
+      scope: cleanScope,
+      exists: false,
+      initState: '',
+      lastCompletedInitOpId: '',
+      journal: null,
+      activeLease: null,
+      keys: emptyKeysMap(false),
+    };
   }
   const homeReal = fs.realpathSync(homePath);
   const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
   if (!doc) {
-    return { ok: true, scope: cleanScope, exists: false, initState: '', journal: null, activeLease: null, keys: emptyKeysMap(false) };
+    return {
+      ok: true,
+      scope: cleanScope,
+      exists: false,
+      initState: '',
+      lastCompletedInitOpId: '',
+      journal: null,
+      activeLease: null,
+      keys: emptyKeysMap(false),
+    };
   }
   let activeLease = null;
   try {
     const lease = readInitLeaseUnlocked(homeReal, cleanScope);
     if (lease && lease.doc) {
+      const aliveOps = getAliveActiveOps(lease.doc);
       activeLease = {
         initOpId: lease.doc.initOpId,
         generation: lease.doc.generation,
         ownerPid: lease.doc.ownerPid,
-        alive: !isPidDead(lease.doc.ownerPid),
+        alive: !isPidDead(lease.doc.ownerPid) || aliveOps.length > 0,
+        activeOpsCount: aliveOps.length,
+        activeOps: aliveOps.map((o) => ({ kind: o.kind, pid: o.pid, startedAt: o.startedAt })),
+        lastUnknownOp: lease.doc.lastUnknownOp || null,
         acquiredAt: lease.doc.acquiredAt,
       };
     }
@@ -2273,6 +2681,7 @@ async function inspectInitScope({ pluginHome, scope } = {}) {
     exists: true,
     ownerProfileId: doc.ownerProfileId || '',
     initState: doc.initState || 'legacy',
+    lastCompletedInitOpId: doc.lastCompletedInitOpId || '',
     journal: doc.initState ? buildPublicJournalSnapshot(doc) : null,
     activeLease,
     keys,
@@ -2359,6 +2768,7 @@ async function initVaultScope({
           boundBackend: initJournal.boundBackend,
           boundRepo: initJournal.boundRepo,
           repoStableId: initJournal.repoStableId,
+          repoExistsNow: initJournal.repoExistsNow,
           targetBranch: initJournal.targetBranch,
           secretsRepo: initJournal.secretsRepo,
           secretsBranch: initJournal.secretsBranch,
@@ -2378,7 +2788,7 @@ async function initVaultScope({
           generation: nextGen,
           updatedAt: new Date().toISOString(),
         };
-        persistProviderDocPreservingInode(providerFile, updatedDoc);
+        persistProviderDocChecked(providerFile, updatedDoc, null, null, { _testHooks });
         const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
         if (Object.keys(cleanInitialEntries).length > 0) {
           // Ensure platform token is present if caller supplied it on resume, without overwriting already-prepared generated keys
@@ -2442,7 +2852,9 @@ async function initVaultScope({
           ...(existingOwner ? { ownerProfileId: existingOwner } : {}),
           created: false,
           resumed: false,
+          initState: 'ready',
           initOpId: existingDoc.initOpId || '',
+          lastCompletedInitOpId: existingDoc.lastCompletedInitOpId || existingDoc.initOpId || '',
           generation: existingDoc.generation || 0,
           leaseToken: '',
           journal: buildPublicJournalSnapshot(existingDoc),
@@ -2538,7 +2950,10 @@ async function initVaultScope({
         repoStableId: String(initJournal.repoStableId || '').trim(),
         initState: 'pending',
         initOpId,
+        lastCompletedInitOpId: '',
         generation,
+        runnerRepoCreateState: String(initJournal.runnerRepoCreateState || (initJournal.createdRunnerRepo ? 'confirmed_created' : 'not_needed')),
+        remoteSideEffectOccurred: Boolean(initJournal.remoteSideEffectOccurred),
         createdRunnerRepo: Boolean(initJournal.createdRunnerRepo),
         allowArchiveKeyInit: Boolean(initJournal.allowArchiveKeyInit),
         targetBranch: String(initJournal.targetBranch || 'main').trim() || 'main',
@@ -2555,6 +2970,7 @@ async function initVaultScope({
           secretsRepo: Boolean(initJournal.steps?.secretsRepo),
           secretsPrepared: false,
           secretsSynced: false,
+          secretsManualRequired: false,
           bootstrapped: false,
           kvCommitted: false,
         },
@@ -2567,13 +2983,14 @@ async function initVaultScope({
 
     let createdScopeDir = false;
     const ownedFiles = [];
+    let providerIdentity = null;
     let externalSecretsWritten = false;
     const secretsExistedBefore = fs.existsSync(secretsPath);
 
     // Outermost try/catch protects EVERY dir/file creation with exact (dev, ino) rollback!
     try {
       if (useJournal) {
-        lease = acquireInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation });
+        lease = acquireInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation, _testHooks });
       }
 
       if (!scopeDirExistedBefore) {
@@ -2605,7 +3022,7 @@ async function initVaultScope({
       const serializedProvider = `${JSON.stringify(providerDoc, null, 2)}\n`;
       if (createOnly || !fs.existsSync(providerFile)) {
         try {
-          writeExclusiveTracked(providerFile, providerRel, serializedProvider, ownedFiles, {
+          providerIdentity = writeExclusiveTracked(providerFile, providerRel, serializedProvider, ownedFiles, {
             mode: 0o600,
             _testHooks: _testHooks?.providerFile || null,
           });
@@ -2625,6 +3042,8 @@ async function initVaultScope({
         }
       } else {
         writeFileAtomicStrict(providerFile, serializedProvider, 0o600);
+        const pSt = fs.lstatSync(providerFile);
+        providerIdentity = { dev: Number(pSt.dev), ino: Number(pSt.ino) };
       }
 
       if (typeof _testHooks?.afterCreateProvider === 'function') {
@@ -2696,7 +3115,7 @@ async function initVaultScope({
           if (useJournal) {
             providerDoc.externalSecretsWritten = true;
             providerDoc.ownedFiles = ownedFiles.map((f) => ({ relPath: f.relPath, dev: f.dev, ino: f.ino }));
-            persistProviderDocPreservingInode(providerFile, providerDoc);
+            persistProviderDocChecked(providerFile, providerDoc, providerIdentity, ownedFiles, { _testHooks });
           }
           for (const [k, v] of Object.entries(cleanInitialEntries)) {
             await prov.setSecret(k, v);
@@ -2711,7 +3130,7 @@ async function initVaultScope({
       if (useJournal) {
         providerDoc.externalSecretsWritten = externalSecretsWritten;
         providerDoc.ownedFiles = ownedFiles.map((f) => ({ relPath: f.relPath, dev: f.dev, ino: f.ino }));
-        persistProviderDocPreservingInode(providerFile, providerDoc);
+        persistProviderDocChecked(providerFile, providerDoc, providerIdentity, ownedFiles, { _testHooks });
       }
 
       const st = await prov.status();
@@ -2744,6 +3163,12 @@ async function initVaultScope({
           rollbackErr = rbErr;
         }
         if (rollbackErr) {
+          // If the primary failure was already VAULT_IDENTITY_MISMATCH (refusing to overwrite a foreign provider.json),
+          // preserve VAULT_IDENTITY_MISMATCH as the thrown error while still having cleaned up our other owned files!
+          if (err && err.code === 'VAULT_IDENTITY_MISMATCH') {
+            err.rollbackWarning = rollbackErr.message;
+            throw err;
+          }
           // Preserve rollback safety error (e.g. VAULT_ROLLBACK_IDENTITY_MISMATCH or VAULT_ROLLBACK_FOREIGN_FILES_PRESENT)
           rollbackErr.cause = err;
           throw rollbackErr;
@@ -2761,25 +3186,128 @@ async function initVaultScope({
   });
 }
 
-function persistProviderDocPreservingInode(providerFile, doc) {
-  const serialized = `${JSON.stringify(doc, null, 2)}\n`;
-  if (fs.existsSync(providerFile)) {
-    const lst = fs.lstatSync(providerFile);
-    if (lst.isSymbolicLink()) {
-      throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing to overwrite symlink provider.json: ${providerFile}`);
-    }
-    const fd = fs.openSync(providerFile, fs.constants.O_WRONLY | fs.constants.O_TRUNC, 0o600);
-    try {
-      fs.writeSync(fd, serialized, 0, 'utf8');
-      if (process.platform !== 'win32') {
-        try { fs.fchmodSync(fd, 0o600); } catch {}
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-    return;
+// Atomic checked persistence for provider.json (replaces in-place O_TRUNC):
+//   1. Runs strictly inside withVaultScopeLock.
+//   2. Verifies current provider.json is non-symlink and matches expectedIdentity (dev, ino); mismatch -> VAULT_IDENTITY_MISMATCH.
+//   3. Opens wx temp file provider.json.tmp.<pid>.<rand> (0600) and captures new (dev, ino) via fstatSync(tmpFd).
+//   4. Updates provider.json's { relPath, dev: newDev, ino: newIno } inside doc.ownedFiles BEFORE serializing to tmpFd.
+//   5. Validates full write (bytesWritten === buf.length), fsyncs & closes tmpFd.
+//   6. Re-verifies lstatSync(providerFile) still matches old expectedIdentity, then atomically renames tmp -> providerFile.
+//   7. Syncs memory expectedIdentity & ownedFiles ONLY after rename succeeds; on ENOSPC/short-write unlinks tmp by (newDev, newIno)
+//      leaving the original provider.json 100% intact.
+function persistProviderDocChecked(providerFile, doc, expectedIdentity = null, ownedFiles = null, { _testHooks = null } = {}) {
+  const cur1 = fs.lstatSync(providerFile);
+  if (cur1.isSymbolicLink() || !cur1.isFile()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing to overwrite symlink or non-file provider.json: ${providerFile}`);
   }
-  writeFileAtomicStrict(providerFile, serialized, 0o600);
+  const docOwned = Array.isArray(doc?.ownedFiles) ? doc.ownedFiles : [];
+  const docProviderEntry = docOwned.find(
+    (f) => f && typeof f === 'object' && (String(f.relPath || '').endsWith('/provider.json') || f.relPath === 'provider.json'),
+  );
+  const memProviderEntry = Array.isArray(ownedFiles)
+    ? ownedFiles.find((f) => f && typeof f === 'object' && (f.path === providerFile || String(f.relPath || '').endsWith('/provider.json')))
+    : null;
+  const resolvedExpected =
+    expectedIdentity && Number.isFinite(Number(expectedIdentity.dev)) && Number.isFinite(Number(expectedIdentity.ino))
+      ? { dev: Number(expectedIdentity.dev), ino: Number(expectedIdentity.ino) }
+      : memProviderEntry
+        ? { dev: Number(memProviderEntry.dev), ino: Number(memProviderEntry.ino) }
+        : docProviderEntry
+          ? { dev: Number(docProviderEntry.dev), ino: Number(docProviderEntry.ino) }
+          : { dev: Number(cur1.dev), ino: Number(cur1.ino) };
+
+  if (Number(cur1.dev) !== resolvedExpected.dev || Number(cur1.ino) !== resolvedExpected.ino) {
+    throw makeError(
+      'VAULT_IDENTITY_MISMATCH',
+      `Refusing to overwrite provider.json: file identity changed (expected dev=${resolvedExpected.dev}/ino=${resolvedExpected.ino}, got dev=${cur1.dev}/ino=${cur1.ino}).`,
+    );
+  }
+
+  const parent = path.dirname(providerFile);
+  const tmpPath = path.join(parent, `provider.json.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
+  let fd = -1;
+  let tmpIdentity = null;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    const tmpStat = fs.fstatSync(fd);
+    const newDev = Number(tmpStat.dev);
+    const newIno = Number(tmpStat.ino);
+    tmpIdentity = { dev: newDev, ino: newIno };
+
+    // Update provider.json's own new (dev, ino) inside docToWrite.ownedFiles BEFORE serializing!
+    const docToWrite = { ...doc };
+    if (Array.isArray(doc.ownedFiles) && doc.ownedFiles.length > 0) {
+      let updatedSelf = false;
+      docToWrite.ownedFiles = doc.ownedFiles.map((f) => {
+        if (f && typeof f === 'object' && (String(f.relPath || '').endsWith('/provider.json') || f.relPath === 'provider.json')) {
+          updatedSelf = true;
+          return { relPath: f.relPath, dev: newDev, ino: newIno };
+        }
+        return { relPath: f.relPath, dev: f.dev, ino: f.ino };
+      });
+      if (!updatedSelf && memProviderEntry?.relPath) {
+        docToWrite.ownedFiles.push({ relPath: memProviderEntry.relPath, dev: newDev, ino: newIno });
+      }
+    }
+
+    const serialized = `${JSON.stringify(docToWrite, null, 2)}\n`;
+    writeAllSync(fd, serialized, {
+      _testHooks: _testHooks?.providerPersist || _testHooks?.providerWrite || null,
+      context: { providerFile, tmpPath, newDev, newIno },
+    });
+    try { fs.fsyncSync(fd); } catch {}
+    if (process.platform !== 'win32') {
+      try { fs.fchmodSync(fd, 0o600); } catch {}
+    }
+    fs.closeSync(fd);
+    fd = -1;
+
+    if (typeof _testHooks?.beforeRenameProvider === 'function') {
+      _testHooks.beforeRenameProvider({ providerFile, tmpPath, oldIdentity: resolvedExpected, newIdentity: tmpIdentity });
+    }
+
+    // Re-check provider.json still matches the old expectedIdentity right before renameSync!
+    const cur2 = fs.lstatSync(providerFile);
+    if (
+      cur2.isSymbolicLink() ||
+      !cur2.isFile() ||
+      Number(cur2.dev) !== resolvedExpected.dev ||
+      Number(cur2.ino) !== resolvedExpected.ino
+    ) {
+      throw makeError(
+        'VAULT_IDENTITY_MISMATCH',
+        `Refusing atomic rename over provider.json: file identity changed during staging (expected dev=${resolvedExpected.dev}/ino=${resolvedExpected.ino}, got dev=${cur2.dev}/ino=${cur2.ino}).`,
+      );
+    }
+
+    fs.renameSync(tmpPath, providerFile);
+    tmpIdentity = null; // rename succeeded; do not unlink!
+
+    // Synchronize in-memory expectedIdentity, ownedFiles, and doc.ownedFiles ONLY after rename succeeds
+    if (expectedIdentity && typeof expectedIdentity === 'object') {
+      expectedIdentity.dev = newDev;
+      expectedIdentity.ino = newIno;
+    }
+    if (Array.isArray(ownedFiles)) {
+      for (let i = 0; i < ownedFiles.length; i += 1) {
+        const entry = ownedFiles[i];
+        if (entry && (entry.path === providerFile || String(entry.relPath || '').endsWith('/provider.json'))) {
+          ownedFiles[i] = { ...entry, dev: newDev, ino: newIno };
+        }
+      }
+    }
+    if (docToWrite.ownedFiles) {
+      doc.ownedFiles = docToWrite.ownedFiles;
+    }
+    return { dev: newDev, ino: newIno };
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (tmpIdentity) {
+      unlinkCheckedByIdentity(tmpPath, tmpIdentity.dev, tmpIdentity.ino);
+    }
+  }
 }
 
 // Fixed GPT Pre-Review Fix 2 First-Sync Sequence:
@@ -2861,7 +3389,7 @@ async function prepareInitSecrets({
       if (doc.mode === 'local-http' && !doc.externalSecretsWritten) {
         doc.externalSecretsWritten = true;
         doc.updatedAt = new Date().toISOString();
-        persistProviderDocPreservingInode(providerFile, doc);
+        persistProviderDocChecked(providerFile, doc);
       }
       if (typeof prov.setSecrets === 'function') {
         await prov.setSecrets(toWrite);
@@ -2885,9 +3413,10 @@ async function prepareInitSecrets({
 
     // Step 3: Persist remoteSecretsAttempted: true AFTER local secrets are durably written & verified!
     doc.remoteSecretsAttempted = true;
+    doc.remoteSideEffectOccurred = true;
     doc.steps = { ...(doc.steps || {}), secretsPrepared: true };
     doc.updatedAt = new Date().toISOString();
-    persistProviderDocPreservingInode(providerFile, doc);
+    persistProviderDocChecked(providerFile, doc);
 
     return {
       ok: true,
@@ -2902,7 +3431,7 @@ async function prepareInitSecrets({
   });
 }
 
-async function updateInitJournal({ pluginHome, scope, initOpId, generation, leaseToken, patch = {} } = {}) {
+async function updateInitJournal({ pluginHome, scope, initOpId, generation, leaseToken, patch = {}, _testHooks = null } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
     const { providerFile, doc } = assertPendingScopeOwnershipUnlocked({
@@ -2914,6 +3443,15 @@ async function updateInitJournal({ pluginHome, scope, initOpId, generation, leas
       allowReady: false,
     });
     if (patch && typeof patch === 'object') {
+      if (
+        typeof patch.runnerRepoCreateState === 'string' &&
+        ['not_needed', 'pending_create', 'attempted_unknown', 'confirmed_created'].includes(patch.runnerRepoCreateState)
+      ) {
+        doc.runnerRepoCreateState = patch.runnerRepoCreateState;
+      }
+      if (patch.remoteSideEffectOccurred === true) {
+        doc.remoteSideEffectOccurred = true;
+      }
       if (typeof patch.createdRunnerRepo === 'boolean') doc.createdRunnerRepo = patch.createdRunnerRepo;
       if (typeof patch.repoStableId === 'string' && patch.repoStableId.trim()) doc.repoStableId = patch.repoStableId.trim();
       if (typeof patch.emptyRepoConfirmed === 'boolean') doc.emptyRepoConfirmed = patch.emptyRepoConfirmed;
@@ -2940,7 +3478,7 @@ async function updateInitJournal({ pluginHome, scope, initOpId, generation, leas
       }
     }
     doc.updatedAt = new Date().toISOString();
-    persistProviderDocPreservingInode(providerFile, doc);
+    persistProviderDocChecked(providerFile, doc, null, null, { _testHooks });
     return { ok: true, scope: cleanScope, journal: buildPublicJournalSnapshot(doc) };
   });
 }
@@ -2973,11 +3511,18 @@ async function markScopeReady({ pluginHome, scope, ownerProfileId, initOpId, gen
       );
     }
     doc.initState = 'ready';
+    doc.lastCompletedInitOpId = doc.initOpId;
     doc.readyAt = new Date().toISOString();
     doc.updatedAt = doc.readyAt;
-    persistProviderDocPreservingInode(providerFile, doc);
+    persistProviderDocChecked(providerFile, doc);
     releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken });
-    return { ok: true, scope: cleanScope, initState: 'ready', journal: buildPublicJournalSnapshot(doc) };
+    return {
+      ok: true,
+      scope: cleanScope,
+      initState: 'ready',
+      lastCompletedInitOpId: doc.lastCompletedInitOpId,
+      journal: buildPublicJournalSnapshot(doc),
+    };
   });
 }
 
@@ -3004,7 +3549,26 @@ async function rollbackVaultScope({ pluginHome, scope, ownerProfileId, initOpId,
         `Refusing rollback of scope '${cleanScope}': ownerProfileId mismatch.`,
       );
     }
-    assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+    const { activeLease } = assertPendingScopeOwnershipUnlocked({
+      homeReal,
+      scope: cleanScope,
+      initOpId,
+      generation,
+      leaseToken,
+      allowReady: false,
+    });
+    if (activeLease && getAliveActiveOps(activeLease.doc).length > 0) {
+      throw makeError(
+        'VAULT_LEASE_OPERATION_STILL_ACTIVE',
+        `Refusing rollback of scope '${cleanScope}' while active operations are still running.`,
+      );
+    }
+    if (doc.remoteSideEffectOccurred === true) {
+      throw makeError(
+        'VAULT_ROLLBACK_REMOTE_TOUCHED',
+        `Refusing automatic rollback of scope '${cleanScope}' after remoteSideEffectOccurred=true.`,
+      );
+    }
     if (doc.remoteSecretsAttempted === true) {
       throw makeError(
         'VAULT_ROLLBACK_REMOTE_TOUCHED',
@@ -3333,11 +3897,16 @@ function parseAndValidateChatBundle(raw) {
 
 function defaultChatKeyState() {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    clearSeq: 0,
     lastKeyGen: 0,
     minKeyGen: 0,
     blocked: false,
     blockedReason: '',
+    lastVerifiedSaveOpId: '',
+    lastVerifiedKeyGen: 0,
+    pendingOpId: '',
+    unverifiedWrite: false,
     unverified: false,
     unverifiedOp: '',
     unverifiedErrorCode: '',
@@ -3373,12 +3942,17 @@ function readChatKeyState({ pluginHome, scope = DEFAULT_VAULT_SCOPE } = {}) {
       };
     }
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
+      clearSeq: Number.isSafeInteger(doc.clearSeq) && doc.clearSeq >= 0 ? doc.clearSeq : 0,
       lastKeyGen: Number.isSafeInteger(doc.lastKeyGen) && doc.lastKeyGen >= 0 ? doc.lastKeyGen : 0,
       minKeyGen: Number.isSafeInteger(doc.minKeyGen) && doc.minKeyGen >= 0 ? doc.minKeyGen : 0,
       blocked: Boolean(doc.blocked),
       blockedReason: typeof doc.blockedReason === 'string' ? doc.blockedReason : '',
-      unverified: Boolean(doc.unverified),
+      lastVerifiedSaveOpId: typeof doc.lastVerifiedSaveOpId === 'string' ? doc.lastVerifiedSaveOpId : '',
+      lastVerifiedKeyGen: Number.isSafeInteger(doc.lastVerifiedKeyGen) && doc.lastVerifiedKeyGen >= 0 ? doc.lastVerifiedKeyGen : 0,
+      pendingOpId: typeof doc.pendingOpId === 'string' ? doc.pendingOpId : '',
+      unverifiedWrite: Boolean(doc.unverifiedWrite),
+      unverified: Boolean(doc.unverified || doc.unverifiedWrite),
       unverifiedOp: typeof doc.unverifiedOp === 'string' ? doc.unverifiedOp : '',
       unverifiedErrorCode: typeof doc.unverifiedErrorCode === 'string' ? doc.unverifiedErrorCode : '',
       unverifiedError: typeof doc.unverifiedError === 'string' ? doc.unverifiedError : '',
@@ -3399,12 +3973,17 @@ function writeChatKeyStateUnlocked(homeReal, scope, state) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const statePath = resolveChatKeyStatePath(homeReal, cleanScope);
   const doc = {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    clearSeq: Number.isSafeInteger(state.clearSeq) && state.clearSeq >= 0 ? state.clearSeq : 0,
     lastKeyGen: Number.isSafeInteger(state.lastKeyGen) && state.lastKeyGen >= 0 ? state.lastKeyGen : 0,
     minKeyGen: Number.isSafeInteger(state.minKeyGen) && state.minKeyGen >= 0 ? state.minKeyGen : 0,
     blocked: Boolean(state.blocked),
     blockedReason: String(state.blockedReason || '').slice(0, 128),
-    unverified: Boolean(state.unverified),
+    lastVerifiedSaveOpId: String(state.lastVerifiedSaveOpId || '').slice(0, 128),
+    lastVerifiedKeyGen: Number.isSafeInteger(state.lastVerifiedKeyGen) && state.lastVerifiedKeyGen >= 0 ? state.lastVerifiedKeyGen : 0,
+    pendingOpId: String(state.pendingOpId || '').slice(0, 128),
+    unverifiedWrite: Boolean(state.unverifiedWrite),
+    unverified: Boolean(state.unverified || state.unverifiedWrite),
     unverifiedOp: String(state.unverifiedOp || '').slice(0, 32),
     unverifiedErrorCode: String(state.unverifiedErrorCode || '').slice(0, 64),
     unverifiedError: String(state.unverifiedError || '').slice(0, 200),
@@ -3513,6 +4092,9 @@ async function setChatApiKey({
   provider: originProvider = '',
   baseUrl: originBaseUrl = '',
   minKeyGen = 0,
+  expectedClearSeq = undefined,
+  saveOpId = '',
+  keyGen = undefined,
   passphrase,
   pluginVersion = DEFAULT_PLUGIN_VERSION,
   initOpId,
@@ -3548,6 +4130,18 @@ async function setChatApiKey({
     resolvedBase = validateStrictAiBaseUrl(resolveDefaultProviderBaseUrl(cleanProvider), { allowEmpty: false });
   }
 
+  const hasExpectedClearSeq = expectedClearSeq !== undefined && expectedClearSeq !== null;
+  const reqExpectedClearSeq = hasExpectedClearSeq ? Number(expectedClearSeq) : 0;
+  if (hasExpectedClearSeq && (!Number.isSafeInteger(reqExpectedClearSeq) || reqExpectedClearSeq < 0)) {
+    throw makeError('VAULT_INVALID_VALUE', 'expectedClearSeq must be a non-negative integer.');
+  }
+  const hasExplicitKeyGen = keyGen !== undefined && keyGen !== null;
+  const reqKeyGen = hasExplicitKeyGen ? Number(keyGen) : 0;
+  if (hasExplicitKeyGen && (!Number.isSafeInteger(reqKeyGen) || reqKeyGen < 1)) {
+    throw makeError('VAULT_INVALID_VALUE', 'keyGen must be a positive integer.');
+  }
+  const effectiveSaveOpId = String(saveOpId || '').trim().slice(0, 128) || crypto.randomUUID();
+
   return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: true }, async ({ homeReal }) => {
     if (cleanScope !== DEFAULT_VAULT_SCOPE) {
       const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
@@ -3566,7 +4160,66 @@ async function setChatApiKey({
     const prevState = readChatKeyState({ pluginHome: homeReal, scope: cleanScope });
     const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
     const effectiveMin = Math.max(prevState.minKeyGen || 0, callerMin);
-    const nextKeyGen = Math.max(prevState.lastKeyGen || 0, effectiveMin) + 1;
+
+    // Source-level Worker fencing BEFORE touching ANY backend:
+    // Reject late/stale saves whose expectedClearSeq < state.clearSeq, keyGen < state.minKeyGen,
+    // or superseded by a newer verified save (lastVerifiedKeyGen >= keyGen)!
+    if (hasExpectedClearSeq && reqExpectedClearSeq < (prevState.clearSeq || 0)) {
+      throw makeError(
+        'CHAT_KEY_STALE_SAVE_REJECTED',
+        `Stale AI key save rejected in scope '${cleanScope}': expectedClearSeq (${reqExpectedClearSeq}) < current clearSeq (${prevState.clearSeq}).`,
+      );
+    }
+    if (hasExplicitKeyGen) {
+      if (reqKeyGen < effectiveMin) {
+        throw makeError(
+          'CHAT_KEY_STALE_SAVE_REJECTED',
+          `Stale AI key save rejected in scope '${cleanScope}': keyGen (${reqKeyGen}) < required minKeyGen (${effectiveMin}).`,
+        );
+      }
+      if ((prevState.lastVerifiedKeyGen || 0) >= reqKeyGen) {
+        throw makeError(
+          'CHAT_KEY_STALE_SAVE_REJECTED',
+          `Stale AI key save rejected in scope '${cleanScope}': newer verified save already committed (lastVerifiedKeyGen=${prevState.lastVerifiedKeyGen} >= keyGen=${reqKeyGen}).`,
+        );
+      }
+    }
+
+    let nextKeyGen = hasExplicitKeyGen
+      ? reqKeyGen
+      : Math.max(prevState.lastKeyGen || 0, prevState.lastVerifiedKeyGen || 0, effectiveMin) + 1;
+
+    // If a prior external backend write left unverifiedWrite=true, read back BEFORE handoff so we never
+    // overwrite a newer committed bundle from an unknown-outcome prior write!
+    if (provider.mode !== 'file-encrypted' && prevState.unverifiedWrite) {
+      let preCheck;
+      try {
+        preCheck = await provider.readSecretStrict(CHAT_KEY_BUNDLE_KEY);
+      } catch (preErr) {
+        const msg = preErr instanceof Error ? preErr.message : String(preErr);
+        throw makeError('VAULT_WRITE_UNVERIFIED', `External vault pre-write reconciliation failed: ${msg}`);
+      }
+      if (preCheck.state === 'found') {
+        const existingBundle = parseAndValidateChatBundle(preCheck.value);
+        if (hasExplicitKeyGen) {
+          if (existingBundle.keyGen >= nextKeyGen) {
+            writeChatKeyStateUnlocked(homeReal, cleanScope, {
+              ...prevState,
+              lastKeyGen: Math.max(prevState.lastKeyGen || 0, existingBundle.keyGen),
+              lastVerifiedKeyGen: Math.max(prevState.lastVerifiedKeyGen || 0, existingBundle.keyGen),
+            });
+            throw makeError(
+              'CHAT_KEY_STALE_SAVE_REJECTED',
+              `Stale AI key save rejected after unverifiedWrite reconciliation: backend already holds newer keyGen (${existingBundle.keyGen} >= ${nextKeyGen}).`,
+            );
+          }
+        } else if (existingBundle.keyGen >= nextKeyGen) {
+          // Fresh unfenced call after an unverified prior write: advance nextKeyGen past backend value so
+          // post-write readback strictly verifies the new write (and detects tampered readbacks as VAULT_WRITE_UNVERIFIED).
+          nextKeyGen = existingBundle.keyGen + 1;
+        }
+      }
+    }
 
     const bundleObj = {
       v: 2,
@@ -3599,10 +4252,14 @@ async function setChatApiKey({
       }
       writeChatKeyStateUnlocked(homeReal, cleanScope, {
         ...prevState,
-        lastKeyGen: nextKeyGen,
+        lastKeyGen: Math.max(prevState.lastKeyGen || 0, nextKeyGen),
         minKeyGen: effectiveMin,
         blocked: false,
         blockedReason: '',
+        lastVerifiedSaveOpId: effectiveSaveOpId,
+        lastVerifiedKeyGen: nextKeyGen,
+        pendingOpId: '',
+        unverifiedWrite: false,
         unverified: false,
         unverifiedOp: '',
         unverifiedErrorCode: '',
@@ -3610,12 +4267,14 @@ async function setChatApiKey({
       });
     } else {
       // Non-file backends (local-http / exec-bridge):
-      // 1. Persist unverified write intent locally BEFORE writing to external backend
+      // 1. Persist unverifiedWrite=true + pendingOpId locally BEFORE writing to external backend
       writeChatKeyStateUnlocked(homeReal, cleanScope, {
         ...prevState,
-        lastKeyGen: nextKeyGen,
+        lastKeyGen: Math.max(prevState.lastKeyGen || 0, nextKeyGen),
         minKeyGen: effectiveMin,
         blocked: prevState.blocked,
+        pendingOpId: effectiveSaveOpId,
+        unverifiedWrite: true,
         unverified: true,
         unverifiedOp: 'write',
         unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
@@ -3629,9 +4288,11 @@ async function setChatApiKey({
         const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
         writeChatKeyStateUnlocked(homeReal, cleanScope, {
           ...prevState,
-          lastKeyGen: nextKeyGen,
+          lastKeyGen: Math.max(prevState.lastKeyGen || 0, nextKeyGen),
           minKeyGen: effectiveMin,
           blocked: prevState.blocked,
+          pendingOpId: effectiveSaveOpId,
+          unverifiedWrite: true,
           unverified: true,
           unverifiedOp: 'write',
           unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
@@ -3652,9 +4313,11 @@ async function setChatApiKey({
         const msg = readErr instanceof Error ? readErr.message : String(readErr);
         writeChatKeyStateUnlocked(homeReal, cleanScope, {
           ...prevState,
-          lastKeyGen: nextKeyGen,
+          lastKeyGen: Math.max(prevState.lastKeyGen || 0, nextKeyGen),
           minKeyGen: effectiveMin,
           blocked: prevState.blocked,
+          pendingOpId: effectiveSaveOpId,
+          unverifiedWrite: true,
           unverified: true,
           unverifiedOp: 'write',
           unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
@@ -3671,9 +4334,11 @@ async function setChatApiKey({
       ) {
         writeChatKeyStateUnlocked(homeReal, cleanScope, {
           ...prevState,
-          lastKeyGen: nextKeyGen,
+          lastKeyGen: Math.max(prevState.lastKeyGen || 0, nextKeyGen),
           minKeyGen: effectiveMin,
           blocked: prevState.blocked,
+          pendingOpId: effectiveSaveOpId,
+          unverifiedWrite: true,
           unverified: true,
           unverifiedOp: 'write',
           unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
@@ -3688,10 +4353,14 @@ async function setChatApiKey({
       // 4. Verified! Clear unverified flag and unblock push gate for this scope.
       writeChatKeyStateUnlocked(homeReal, cleanScope, {
         ...prevState,
-        lastKeyGen: nextKeyGen,
+        lastKeyGen: Math.max(prevState.lastKeyGen || 0, nextKeyGen),
         minKeyGen: effectiveMin,
         blocked: false,
         blockedReason: '',
+        lastVerifiedSaveOpId: effectiveSaveOpId,
+        lastVerifiedKeyGen: nextKeyGen,
+        pendingOpId: '',
+        unverifiedWrite: false,
         unverified: false,
         unverifiedOp: '',
         unverifiedErrorCode: '',
@@ -3710,6 +4379,9 @@ async function setChatApiKey({
       exists: true,
       pushable: true,
       needsResave: false,
+      verifiedReadback: true,
+      saveOpId: effectiveSaveOpId,
+      clearSeq: prevState.clearSeq || 0,
       keyGen: nextKeyGen,
       keyOrigin: { provider: cleanProvider, baseUrl: resolvedBase },
     };
@@ -3720,6 +4392,7 @@ async function clearChatApiKey({
   pluginHome,
   scope = DEFAULT_VAULT_SCOPE,
   minKeyGen = 0,
+  clearSeq = undefined,
   reason = 'key-cleared',
   passphrase,
   initOpId,
@@ -3736,18 +4409,26 @@ async function clearChatApiKey({
     }
 
     const prevState = readChatKeyState({ pluginHome: homeReal, scope: cleanScope });
+    const hasReqClearSeq = clearSeq !== undefined && clearSeq !== null && Number.isSafeInteger(Number(clearSeq)) && Number(clearSeq) > 0;
+    const reqClearSeq = hasReqClearSeq ? Number(clearSeq) : 0;
+    const nextClearSeq = hasReqClearSeq
+      ? Math.max(prevState.clearSeq || 0, reqClearSeq)
+      : (prevState.clearSeq || 0) + 1;
     const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
-    const nextMinKeyGen = Math.max(prevState.lastKeyGen || 0, prevState.minKeyGen || 0, callerMin) + 1;
+    const nextMinKeyGen = Math.max(prevState.lastKeyGen || 0, prevState.lastVerifiedKeyGen || 0, prevState.minKeyGen || 0, callerMin) + 1;
 
-    // Step 1: Persist blocked=true + bumped minKeyGen + unverified clear state BEFORE calling backend!
-    // Even if the process crashes right now or DELETE returns 503, old bundles remain permanently blocked on restart.
+    // Step 1: Persist clearSeq + blocked=true + bumped minKeyGen + unverified clear state BEFORE calling backend!
+    // Even if the process crashes right now or DELETE returns 503, old bundles and late saves remain permanently blocked.
     const scopeDirPath = resolveConfinedPluginPath(homeReal, path.join('vaults', cleanScope), { allowedSubdir: 'vaults' }).candidate;
     if (cleanScope === DEFAULT_VAULT_SCOPE || fs.existsSync(scopeDirPath)) {
       writeChatKeyStateUnlocked(homeReal, cleanScope, {
         ...prevState,
+        clearSeq: nextClearSeq,
         minKeyGen: nextMinKeyGen,
         blocked: true,
         blockedReason: reason || 'key-cleared',
+        pendingOpId: '',
+        unverifiedWrite: false,
         unverified: true,
         unverifiedOp: 'clear',
         unverifiedErrorCode: 'VAULT_CLEAR_UNVERIFIED',
@@ -3774,9 +4455,12 @@ async function clearChatApiKey({
           const code = err?.code || 'VAULT_CLEAR_FAILED';
           writeChatKeyStateUnlocked(homeReal, cleanScope, {
             ...prevState,
+            clearSeq: nextClearSeq,
             minKeyGen: nextMinKeyGen,
             blocked: true,
             blockedReason: reason || 'key-cleared',
+            pendingOpId: '',
+            unverifiedWrite: false,
             unverified: true,
             unverifiedOp: 'clear',
             unverifiedErrorCode: code,
@@ -3785,7 +4469,46 @@ async function clearChatApiKey({
           throw makeError(code, `Failed to delete ${CHAT_KEY_BUNDLE_KEY}: ${msg}`);
         }
 
-        // Next best-effort delete legacy chat_api_key & chat_api_key_origin; retain unverified error state if any fail!
+        // Mandatory post-DELETE readback verification for local-http / exec-bridge (catches fake 204 deletes!)
+        let afterBundle;
+        try {
+          afterBundle = await provider.readSecretStrict(CHAT_KEY_BUNDLE_KEY);
+        } catch (rbErr) {
+          const msg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+          writeChatKeyStateUnlocked(homeReal, cleanScope, {
+            ...prevState,
+            clearSeq: nextClearSeq,
+            minKeyGen: nextMinKeyGen,
+            blocked: true,
+            blockedReason: reason || 'key-cleared',
+            pendingOpId: '',
+            unverifiedWrite: false,
+            unverified: true,
+            unverifiedOp: 'clear',
+            unverifiedErrorCode: 'VAULT_CLEAR_UNVERIFIED',
+            unverifiedError: `Post-delete readback of ${CHAT_KEY_BUNDLE_KEY} failed: ${msg}`,
+          });
+          throw makeError('VAULT_CLEAR_UNVERIFIED', `Post-delete readback of ${CHAT_KEY_BUNDLE_KEY} failed: ${msg}`);
+        }
+        if (afterBundle.state !== 'missing') {
+          const detail = `Post-delete readback confirmed ${CHAT_KEY_BUNDLE_KEY} still exists after DELETE; refusing to mark cleared.`;
+          writeChatKeyStateUnlocked(homeReal, cleanScope, {
+            ...prevState,
+            clearSeq: nextClearSeq,
+            minKeyGen: nextMinKeyGen,
+            blocked: true,
+            blockedReason: reason || 'key-cleared',
+            pendingOpId: '',
+            unverifiedWrite: false,
+            unverified: true,
+            unverifiedOp: 'clear',
+            unverifiedErrorCode: 'VAULT_CLEAR_UNVERIFIED',
+            unverifiedError: detail,
+          });
+          throw makeError('VAULT_CLEAR_UNVERIFIED', detail);
+        }
+
+        // Next delete legacy chat_api_key & chat_api_key_origin and read back chat_api_key to verify missing
         const legacyErrors = [];
         for (const legacyKey of ['chat_api_key', 'chat_api_key_origin']) {
           try {
@@ -3794,30 +4517,49 @@ async function clearChatApiKey({
             legacyErrors.push(`${legacyKey}: ${err instanceof Error ? err.message : String(err)}`);
           }
         }
+        if (legacyErrors.length === 0) {
+          try {
+            const afterLegacy = await provider.readSecretStrict('chat_api_key');
+            if (afterLegacy.state !== 'missing') {
+              legacyErrors.push('chat_api_key still present after DELETE');
+            }
+          } catch (rbErr) {
+            legacyErrors.push(`chat_api_key readback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+          }
+        }
         if (legacyErrors.length > 0) {
-          const detail = `Deleted ${CHAT_KEY_BUNDLE_KEY} but failed to remove legacy key(s): ${legacyErrors.join('; ')}`;
+          const detail = `Deleted ${CHAT_KEY_BUNDLE_KEY} but failed to remove/verify legacy key(s): ${legacyErrors.join('; ')}`;
+          const errCode = legacyErrors.some((e) => e.includes('still present') || e.includes('readback failed'))
+            ? 'VAULT_CLEAR_UNVERIFIED'
+            : 'VAULT_CLEAR_INCOMPLETE';
           writeChatKeyStateUnlocked(homeReal, cleanScope, {
             ...prevState,
+            clearSeq: nextClearSeq,
             minKeyGen: nextMinKeyGen,
             blocked: true,
             blockedReason: reason || 'key-cleared',
+            pendingOpId: '',
+            unverifiedWrite: false,
             unverified: true,
             unverifiedOp: 'clear',
-            unverifiedErrorCode: 'VAULT_CLEAR_INCOMPLETE',
+            unverifiedErrorCode: errCode,
             unverifiedError: detail,
           });
-          throw makeError('VAULT_CLEAR_INCOMPLETE', detail);
+          throw makeError(errCode, detail);
         }
       }
     }
 
-    // Confirmed clear succeeded: clear unverified flag while KEEPING blocked=true & minKeyGen bumped!
+    // Confirmed clear succeeded: clear unverified flag while KEEPING clearSeq, blocked=true & minKeyGen bumped!
     if (cleanScope === DEFAULT_VAULT_SCOPE || fs.existsSync(scopeDirPath)) {
       writeChatKeyStateUnlocked(homeReal, cleanScope, {
         ...prevState,
+        clearSeq: nextClearSeq,
         minKeyGen: nextMinKeyGen,
         blocked: true,
         blockedReason: reason || 'key-cleared',
+        pendingOpId: '',
+        unverifiedWrite: false,
         unverified: false,
         unverifiedOp: '',
         unverifiedErrorCode: '',
@@ -3832,6 +4574,7 @@ async function clearChatApiKey({
       exists: false,
       pushable: false,
       blocked: true,
+      clearSeq: nextClearSeq,
       minKeyGen: nextMinKeyGen,
     };
   });
@@ -3933,6 +4676,7 @@ async function getChatApiKeyStatus({ pluginHome, scope = DEFAULT_VAULT_SCOPE, mi
         pushable: false,
         needsResave: true,
         unverified: true,
+        ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
         keyGen: bundle.keyGen,
         errorCode: keyState.unverifiedErrorCode || 'VAULT_WRITE_UNVERIFIED',
         error: keyState.unverifiedError || 'Vault write/clear state is unverified.',
@@ -4125,8 +4869,13 @@ module.exports = {
   assertLoopbackVaultEndpoint,
   isPidDead,
   withVaultScopeLock,
+  acquireScopeLockSync,
+  writeAllSync,
+  persistProviderDocChecked,
   acquireInitLease,
   releaseInitLease,
+  beginInitOp,
+  endInitOp,
   assertPendingScopeOwnership,
   inspectInitScope,
   initPluginHome,

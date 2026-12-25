@@ -1,5 +1,5 @@
 /* global fetch, document, window */
-// CloudDive Cindy Plugin Workspace Console v0.5.6
+// CloudDive Cindy Plugin Workspace Console v0.5.7
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];

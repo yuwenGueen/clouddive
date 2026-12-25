@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.6).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.7).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.6';
+const PLUGIN_VERSION_DEFAULT = '0.5.7';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 
 function isTestOverridesAllowed(rpcContext) {
@@ -831,6 +831,23 @@ function buildCnbRemoteUrl(repoSlug, overrideBaseUrl = '') {
   return `https://cnb.cool/${cleanRepo}.git`;
 }
 
+function findExactRemoteHeadOid(lsRemoteStdout, branch) {
+  const targetRef = `refs/heads/${branch}`;
+  const oidRe = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+  for (const rawLine of String(lsRemoteStdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const oid = line.slice(0, tabIdx).trim();
+    const ref = line.slice(tabIdx + 1).trim();
+    if (ref === targetRef && oidRe.test(oid)) {
+      return oid.toLowerCase();
+    }
+  }
+  return '';
+}
+
 function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
   const cnbToken = String(secrets?.cnb_git_token || '').trim();
   if (!cnbToken) {
@@ -851,19 +868,34 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
   const image = validateSingleLine(params?.image || DEFAULT_CNB_IMAGE, 'image');
   const allowCreateBranch = params?.allowCreateBranch === true;
   const remoteUrl = buildCnbRemoteUrl(repo, readTestOverride(params, '_testGitBaseUrl', '', rpcContext));
+  const beforePushHook = readTestOverride(params, '_testBeforePush', null, rpcContext);
 
   const files = renderCnbBootstrapFiles({ image, secretsFileUrl, port, stateTag, cpus, resolution });
 
   return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
-    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, branch], { check: false });
+    const exactRef = `refs/heads/${branch}`;
+    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
     if (lsProc.status !== 0) {
       const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken]);
       throw new Error(`Failed to inspect CNB git remote for '${repo}': ${detail}`);
     }
     const workDir = path.join(tmpRoot, 'repo');
-    const hasRemoteBranch = Boolean(String(lsProc.stdout || '').trim());
+    const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, branch);
+    const hasRemoteBranch = Boolean(expectedOldOid);
     if (hasRemoteBranch) {
-      runGit(['clone', '--depth', '1', '--branch', branch, '--single-branch', remoteUrl, workDir]);
+      // Exact branch fetch + OID verification: physically prevents cloning a same-named tag or suffix branch!
+      fs.mkdirSync(workDir, { recursive: true });
+      runGit(['init'], { cwd: workDir });
+      runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+      runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${branch}`], { cwd: workDir });
+      const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
+      if (fetchedOid !== expectedOldOid) {
+        throw makeCodedError(
+          'BRANCH_OID_MISMATCH',
+          `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting bootstrap.`,
+        );
+      }
+      runGit(['checkout', '-B', branch, expectedOldOid], { cwd: workDir });
     } else if (allowCreateBranch) {
       fs.mkdirSync(workDir, { recursive: true });
       runGit(['init'], { cwd: workDir });
@@ -901,10 +933,17 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
       ],
       { cwd: workDir },
     );
+
+    if (typeof beforePushHook === 'function') {
+      beforePushHook({ repo, branch, exactRef, expectedOldOid, hasRemoteBranch, workDir });
+    }
+
     if (hasRemoteBranch) {
-      runGit(['push', 'origin', `HEAD:${branch}`], { cwd: workDir });
+      // CAS push: refuses to recreate a deleted branch or overwrite concurrent commits!
+      runGit(['push', `--force-with-lease=${exactRef}:${expectedOldOid}`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
     } else {
-      runGit(['push', '-u', 'origin', branch], { cwd: workDir });
+      // CAS create-only push: succeeds ONLY if target branch still does not exist on remote!
+      runGit(['push', `--force-with-lease=${exactRef}:`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
     }
     return { ok: true, repo, branch, written, skippedExisting: false };
   });
@@ -1030,17 +1069,23 @@ async function readCnbRemoteSecretsFile({
   }
 
   return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
-    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, cleanBranch], { check: false });
+    const exactRef = `refs/heads/${cleanBranch}`;
+    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
     if (lsProc.status !== 0) {
       const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken]);
       throw new Error(`Failed to inspect CNB secrets repo '${cleanRepo}': ${detail}`);
     }
-    const hasRemoteBranch = Boolean(String(lsProc.stdout || '').trim());
+    const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, cleanBranch);
+    const hasRemoteBranch = Boolean(expectedOldOid);
     if (!hasRemoteBranch) {
       return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
     }
     const workDir = path.join(tmpRoot, 'secrets-ro');
-    runGit(['clone', '--depth', '1', '--branch', cleanBranch, '--single-branch', remoteUrl, workDir]);
+    fs.mkdirSync(workDir, { recursive: true });
+    runGit(['init'], { cwd: workDir });
+    runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+    runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${cleanBranch}`], { cwd: workDir });
+    runGit(['checkout', '-B', cleanBranch, expectedOldOid], { cwd: workDir });
     const { targetPath } = resolveConfinedRepoFile(workDir, cleanFile);
     if (!fs.existsSync(targetPath)) {
       return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
@@ -1233,15 +1278,21 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
     : { CLOUDDIVE_API_TOKEN: apiToken, CLOUDDIVE_ARCHIVE_KEY: archiveKey };
 
   return withCnbGitSession({ cnbToken, secretValues: [apiToken, archiveKey].filter(Boolean) }, ({ tmpRoot, runGit }) => {
-    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, branch], { check: false });
+    const exactRef = `refs/heads/${branch}`;
+    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
     if (lsProc.status !== 0) {
       const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken, apiToken, archiveKey]);
       throw new Error(`Failed to inspect CNB secrets repo '${secretsRepo}': ${detail}`);
     }
     const workDir = path.join(tmpRoot, 'secrets');
-    const hasRemoteBranch = Boolean(String(lsProc.stdout || '').trim());
+    const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, branch);
+    const hasRemoteBranch = Boolean(expectedOldOid);
     if (hasRemoteBranch) {
-      runGit(['clone', '--depth', '1', '--branch', branch, '--single-branch', remoteUrl, workDir]);
+      fs.mkdirSync(workDir, { recursive: true });
+      runGit(['init'], { cwd: workDir });
+      runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+      runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${branch}`], { cwd: workDir });
+      runGit(['checkout', '-B', branch, expectedOldOid], { cwd: workDir });
     } else {
       fs.mkdirSync(workDir, { recursive: true });
       runGit(['init'], { cwd: workDir });
@@ -1923,6 +1974,53 @@ function defaultHttpsProxyTransport({ url, method, headers, body, timeoutMs }) {
   });
 }
 
+async function withTrackedPendingInitOp({ pluginHome, scope, initOpId, generation, leaseToken, kind = 'init_op', requireIfPending = false } = {}, fn) {
+  const rawScope = String(scope || '').trim();
+  if (!rawScope || rawScope === vaultProvider.DEFAULT_VAULT_SCOPE) {
+    return fn();
+  }
+  const cleanScope = vaultProvider.validateVaultScope(rawScope, { allowDefault: false });
+  const hasExplicitLease = Boolean(initOpId && leaseToken && Number.isSafeInteger(Number(generation)));
+  let isPending = false;
+  try {
+    const inspected = await vaultProvider.inspectInitScope({ pluginHome, scope: cleanScope });
+    isPending = Boolean(inspected?.exists && inspected.initState === 'pending');
+  } catch {}
+  if (!isPending && !hasExplicitLease) {
+    return fn();
+  }
+  if (isPending && !requireIfPending && !hasExplicitLease) {
+    return fn();
+  }
+  const started = await vaultProvider.beginInitOp({
+    pluginHome,
+    scope: cleanScope,
+    initOpId,
+    generation,
+    leaseToken,
+    kind,
+  });
+  let outcome = 'completed';
+  try {
+    return await fn();
+  } catch (err) {
+    outcome = err?.code === 'PROXY_TIMEOUT' || /timed? ?out/i.test(String(err?.message || '')) ? 'timeout' : 'failed';
+    throw err;
+  } finally {
+    try {
+      await vaultProvider.endInitOp({
+        pluginHome,
+        scope: cleanScope,
+        initOpId,
+        generation,
+        leaseToken,
+        opToken: started.opToken,
+        outcome,
+      });
+    } catch {}
+  }
+}
+
 async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = undefined, _rpcContext = null } = {}) {
   const rawEphemeral = typeof params?.ephemeralToken === 'string' ? params.ephemeralToken.trim() : '';
   const hasScope = Boolean(params?.vaultScope && String(params.vaultScope).trim());
@@ -1941,6 +2039,13 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
         : JSON.stringify(params.body);
 
   let token = '';
+  let resolvedScope = '';
+  let resolvedPluginHome = undefined;
+  const initLeaseObj = params?.initLease && typeof params.initLease === 'object' ? params.initLease : null;
+  const leaseInitOpId = initLeaseObj?.initOpId ?? params?.initOpId;
+  const leaseGeneration = initLeaseObj?.generation ?? params?.generation;
+  const leaseToken = initLeaseObj?.leaseToken ?? params?.leaseToken;
+
   if (!hasScope && rawEphemeral) {
     // Ephemeral discovery-only path for unpersisted isolated accounts: strictly GET on api.cnb.cool / api.github.com!
     if (method !== 'GET' || (host !== 'api.cnb.cool' && host !== 'api.github.com')) {
@@ -1951,15 +2056,15 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
     }
     token = rawEphemeral;
   } else {
-    const vaultScope = vaultProvider.validateVaultScope(params?.vaultScope, { allowDefault: false });
+    resolvedScope = vaultProvider.validateVaultScope(params?.vaultScope, { allowDefault: false });
     // Strict Fail-Closed lookup: ONLY reads from vaults/<vaultScope>/, NEVER falls back to default or Host vault!
-    const pluginHome = _pluginHome !== undefined ? _pluginHome : readTestOverride(params, '_testPluginHome', undefined, _rpcContext);
-    const provider = vaultProvider.createVaultProvider({ pluginHome, scope: vaultScope });
+    resolvedPluginHome = _pluginHome !== undefined ? _pluginHome : readTestOverride(params, '_testPluginHome', undefined, _rpcContext);
+    const provider = vaultProvider.createVaultProvider({ pluginHome: resolvedPluginHome, scope: resolvedScope });
     token = await provider.getSecret(secretKey);
     if (!token) {
       throw makeCodedError(
         'VAULT_SECRET_MISSING',
-        `Isolated vault scope '${vaultScope}' is missing required credential '${secretKey}' for ${host}. Refusing to fall back to global default vault.`,
+        `Isolated vault scope '${resolvedScope}' is missing required credential '${secretKey}' for ${host}. Refusing to fall back to global default vault.`,
         -32011,
       );
     }
@@ -1975,7 +2080,8 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
   }
 
   const transport = typeof _transportFn === 'function' ? _transportFn : defaultHttpsProxyTransport;
-  try {
+  const isMutatingMethod = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+  const execTransport = async () => {
     const res = await transport({
       url: parsed,
       method,
@@ -2012,6 +2118,24 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
       ...(expectedBytes !== null ? { expectedBytes } : {}),
       receivedBytes,
     };
+  };
+
+  try {
+    if (resolvedScope && (isMutatingMethod || Boolean(leaseInitOpId && leaseToken))) {
+      return await withTrackedPendingInitOp(
+        {
+          pluginHome: resolvedPluginHome,
+          scope: resolvedScope,
+          initOpId: leaseInitOpId,
+          generation: leaseGeneration,
+          leaseToken,
+          kind: `proxy_fetch:${method}`,
+          requireIfPending: isMutatingMethod,
+        },
+        execTransport,
+      );
+    }
+    return await execTransport();
   } catch (err) {
     const safeMsg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [token]);
     throw makeCodedError(err?.code || 'PROXY_NETWORK_ERROR', safeMsg, err?.rpcCode || -32000);
@@ -2154,7 +2278,17 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
 
   const targetUrl = new URL(endpointPath, `${parsed.protocol}//${parsed.host}`);
   const expectedBootId = typeof params?.expectedBootId === 'string' ? params.expectedBootId.trim() : '';
+  const hasValidExpectedBootId =
+    expectedBootId.length > 0 && expectedBootId.length <= 128 && !/[\r\n\x00-\x1f\x7f\s]/.test(expectedBootId);
   const hasExpectedEpoch = typeof params?.expectedModeEpoch === 'number' && Number.isSafeInteger(params.expectedModeEpoch) && params.expectedModeEpoch >= 0;
+  if (!hasValidExpectedBootId || !hasExpectedEpoch) {
+    throw makeCodedError(
+      'MODE_VERSION_REQUIRED',
+      'SECURITY REFUSAL: vault/push_chat_config requires valid expectedBootId and expectedModeEpoch preconditions.',
+      -32015,
+    );
+  }
+  const expectedModeEpoch = params.expectedModeEpoch;
   const expectedHostMode = typeof params?.expectedHostMode === 'string' ? params.expectedHostMode.trim() : '';
   const payload = {
     provider,
@@ -2164,8 +2298,8 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     ...(chatApiKey ? { apiKey: chatApiKey } : {}),
     persistMode: 'memory',
     managedByHost: true,
-    ...(expectedBootId ? { expectedBootId } : {}),
-    ...(hasExpectedEpoch ? { expectedModeEpoch: params.expectedModeEpoch } : {}),
+    expectedBootId,
+    expectedModeEpoch,
     ...(expectedHostMode ? { expectedHostMode } : {}),
   };
   const bodyStr = JSON.stringify(payload);
@@ -2209,23 +2343,45 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     }
     const persistenceMode = String(parsedResp?.persistence?.mode || '').trim().toLowerCase();
     const persistenceNotPersisted = parsedResp?.persistence?.persisted === false;
+    const respBootId =
+      typeof parsedResp?.modeBootId === 'string'
+        ? parsedResp.modeBootId.trim()
+        : typeof parsedResp?.runtimeMode?.modeBootId === 'string'
+          ? parsedResp.runtimeMode.modeBootId.trim()
+          : '';
+    const respEpoch =
+      typeof parsedResp?.modeEpoch === 'number' && Number.isSafeInteger(parsedResp.modeEpoch)
+        ? parsedResp.modeEpoch
+        : typeof parsedResp?.runtimeMode?.modeEpoch === 'number' && Number.isSafeInteger(parsedResp.runtimeMode.modeEpoch)
+          ? parsedResp.runtimeMode.modeEpoch
+          : null;
+    const versionReceiptMatches = respBootId === expectedBootId && respEpoch === expectedModeEpoch;
     const ok =
       status >= 200 &&
       status < 300 &&
       isJsonContentType &&
       Boolean(parsedResp && typeof parsedResp === 'object' && parsedResp.ok === true) &&
       persistenceMode === 'memory' &&
-      persistenceNotPersisted;
+      persistenceNotPersisted &&
+      versionReceiptMatches;
     let failureReason = '';
+    let failureCode = parsedResp?.code || '';
     if (!ok) {
       if (status < 200 || status >= 300) {
         failureReason = String(parsedResp?.error || `HTTP ${status}`);
+        if (!failureCode && status === 409) failureCode = 'MODE_EPOCH_CONFLICT';
       } else if (!isJsonContentType) {
         failureReason = `Unexpected non-JSON Content-Type '${contentType || 'missing'}' (HTTP ${status})`;
+        if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
       } else if (!parsedResp || parsedResp.ok !== true) {
         failureReason = String(parsedResp?.error || `Gateway did not return JSON { ok: true } (HTTP ${status})`);
-      } else {
+        if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
+      } else if (persistenceMode !== 'memory' || !persistenceNotPersisted) {
         failureReason = `Gateway did not confirm persistence.mode='memory' and persisted=false (got mode='${persistenceMode || 'missing'}', persisted=${String(parsedResp?.persistence?.persisted)})`;
+        if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
+      } else {
+        failureReason = `Gateway injection receipt version mismatch or missing (expected ${expectedBootId}@${expectedModeEpoch}, got ${respBootId || '<missing>'}@${respEpoch === null ? '<missing>' : respEpoch})`;
+        if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
       }
     }
     return {
@@ -2237,8 +2393,10 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       model: parsedResp?.config?.model || model,
       keyScope: aiKeyScope,
       ...(bundleKeyGen ? { keyGen: bundleKeyGen } : {}),
+      ...(respBootId ? { modeBootId: respBootId } : {}),
+      ...(respEpoch !== null ? { modeEpoch: respEpoch } : {}),
       gatewayAuthMode: isIsolatedGateway ? 'isolated-bearer' : 'viewer-ticket',
-      ...(parsedResp?.code ? { code: parsedResp.code } : status === 409 ? { code: 'MODE_EPOCH_CONFLICT' } : {}),
+      ...(failureCode ? { code: failureCode } : {}),
       ...(parsedResp?.runtimeMode ? { runtimeMode: parsedResp.runtimeMode } : {}),
       ...(parsedResp?.persistence ? { persistence: parsedResp.persistence } : {}),
       ...(parsedResp?.config ? { config: parsedResp.config } : {}),
@@ -2443,13 +2601,48 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       });
     }
     case 'vault/prepare_init_secrets': {
-      return vaultProvider.prepareInitSecrets({
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: params?.scope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'vault/prepare_init_secrets',
+          requireIfPending: true,
+        },
+        () =>
+          vaultProvider.prepareInitSecrets({
+            pluginHome: targetHome,
+            scope: params?.scope,
+            initOpId: params?.initOpId,
+            generation: params?.generation,
+            leaseToken: params?.leaseToken,
+            userApiToken: params?.userApiToken || '',
+          }),
+      );
+    }
+    case 'vault/begin_init_op': {
+      return vaultProvider.beginInitOp({
         pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope,
         initOpId: params?.initOpId,
         generation: params?.generation,
         leaseToken: params?.leaseToken,
-        userApiToken: params?.userApiToken || '',
+        kind: params?.kind || 'init_op',
+        opToken: params?.opToken || '',
+      });
+    }
+    case 'vault/end_init_op': {
+      return vaultProvider.endInitOp({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+        opToken: params?.opToken || '',
+        outcome: params?.outcome || 'completed',
       });
     }
     case 'vault/update_init_journal': {
@@ -2521,24 +2714,42 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       });
     }
     case 'vault/set_chat_api_key': {
-      return vaultProvider.setChatApiKey({
-        pluginHome: params?.pluginHome ?? testPluginHome,
-        scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
-        apiKey: params?.apiKey ?? params?.value,
-        provider: params?.provider || '',
-        baseUrl: params?.baseUrl ?? params?.modelBaseUrl ?? '',
-        minKeyGen: params?.minKeyGen,
-        initOpId: params?.initOpId,
-        generation: params?.generation,
-        leaseToken: params?.leaseToken,
-        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
-      });
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      const targetScope = params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: targetScope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'vault/set_chat_api_key',
+          requireIfPending: targetScope !== vaultProvider.DEFAULT_VAULT_SCOPE,
+        },
+        () =>
+          vaultProvider.setChatApiKey({
+            pluginHome: targetHome,
+            scope: targetScope,
+            apiKey: params?.apiKey ?? params?.value,
+            provider: params?.provider || '',
+            baseUrl: params?.baseUrl ?? params?.modelBaseUrl ?? '',
+            minKeyGen: params?.minKeyGen,
+            expectedClearSeq: params?.expectedClearSeq,
+            saveOpId: params?.saveOpId,
+            keyGen: params?.keyGen,
+            initOpId: params?.initOpId,
+            generation: params?.generation,
+            leaseToken: params?.leaseToken,
+            pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+          }),
+      );
     }
     case 'vault/clear_chat_api_key': {
       return vaultProvider.clearChatApiKey({
         pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
         minKeyGen: params?.minKeyGen,
+        clearSeq: params?.clearSeq,
         reason: params?.reason,
         initOpId: params?.initOpId,
         generation: params?.generation,
@@ -2563,15 +2774,29 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
     case 'local/write_workdir_file':
       return writeWorkdirTextFile(params || {});
     case 'cnb/bootstrap_repo': {
-      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
-        pluginHome: testPluginHome,
-        vaultScope: params?.vaultScope,
-        requireOwnershipIfPending: true,
-        initOpId: params?.initOpId,
-        generation: params?.generation,
-        leaseToken: params?.leaseToken,
-      });
-      return opCnbBootstrapRepo(params || {}, eff, rpcContext);
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: params?.vaultScope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'cnb/bootstrap_repo',
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+            pluginHome: targetHome,
+            vaultScope: params?.vaultScope,
+            requireOwnershipIfPending: true,
+            initOpId: params?.initOpId,
+            generation: params?.generation,
+            leaseToken: params?.leaseToken,
+          });
+          return opCnbBootstrapRepo(params || {}, eff, rpcContext);
+        },
+      );
     }
     case 'cnb/inspect_remote_secrets': {
       const hasEphemeral = Boolean(typeof params?.ephemeralToken === 'string' && params.ephemeralToken.trim());
@@ -2628,20 +2853,34 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       const needKeys = apiTokenOnly
         ? ['cnb_git_token', 'gateway_sync_token']
         : ['cnb_git_token', 'gateway_sync_token', 'archive_key'];
-      const eff = await resolveOperationSecrets(secrets, needKeys, {
-        pluginHome: testPluginHome,
-        vaultScope: params?.vaultScope,
-        autoGenerate: Boolean(params?.autoGenerateSecrets),
-        requireOwnershipIfPending: true,
-        initOpId: params?.initOpId,
-        generation: params?.generation,
-        leaseToken: params?.leaseToken,
-      });
-      return opCnbSyncSecrets(params || {}, eff, rpcContext);
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: params?.vaultScope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'cnb/sync_secrets',
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets(secrets, needKeys, {
+            pluginHome: targetHome,
+            vaultScope: params?.vaultScope,
+            autoGenerate: Boolean(params?.autoGenerateSecrets),
+            requireOwnershipIfPending: true,
+            initOpId: params?.initOpId,
+            generation: params?.generation,
+            leaseToken: params?.leaseToken,
+          });
+          return opCnbSyncSecrets(params || {}, eff, rpcContext);
+        },
+      );
     }
     case 'cnb/patch_spec': {
       const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
-        pluginHome: testPluginHome,
+        pluginHome: params?.pluginHome ?? testPluginHome,
         vaultScope: params?.vaultScope,
       });
       return opCnbPatchSpec(params || {}, eff, rpcContext);
@@ -2651,16 +2890,30 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       const needKeys = apiTokenOnly
         ? ['gateway_sync_token', 'github_sync_pat']
         : ['gateway_sync_token', 'archive_key', 'github_sync_pat'];
-      const eff = await resolveOperationSecrets(secrets, needKeys, {
-        pluginHome: testPluginHome,
-        vaultScope: params?.vaultScope,
-        autoGenerate: Boolean(params?.autoGenerateSecrets),
-        requireOwnershipIfPending: true,
-        initOpId: params?.initOpId,
-        generation: params?.generation,
-        leaseToken: params?.leaseToken,
-      });
-      return opGithubSyncSecrets(params || {}, eff, rpcContext);
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: params?.vaultScope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'github/sync_secrets',
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets(secrets, needKeys, {
+            pluginHome: targetHome,
+            vaultScope: params?.vaultScope,
+            autoGenerate: Boolean(params?.autoGenerateSecrets),
+            requireOwnershipIfPending: true,
+            initOpId: params?.initOpId,
+            generation: params?.generation,
+            leaseToken: params?.leaseToken,
+          });
+          return opGithubSyncSecrets(params || {}, eff, rpcContext);
+        },
+      );
     }
     case 'templates/render_devcontainer':
       return { ok: true, content: renderGithubDevcontainerJson(params || {}) };
