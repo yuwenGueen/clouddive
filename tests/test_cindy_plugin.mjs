@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.11 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.12 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.11');
+  assert.equal(manifest.version, '0.5.12');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.11 and contain zero stale 0.5.0..0.5.10 / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.12 and contain zero stale 0.5.0..0.5.11 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -50,8 +50,8 @@ test('manifest v0.5.11 (< 1.0.0), zero permission expansion, assets, templates, 
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.11/, `${rel} should reference version 0.5.11`);
-    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1(?!1)|0\.5\.2|0\.5\.3|0\.5\.4|0\.5\.5|0\.5\.6|0\.5\.7|0\.5\.8|0\.5\.9|0\.5\.10|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.10 or 1.4.0`);
+    assert.match(src, /0\.5\.12/, `${rel} should reference version 0.5.12`);
+    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1(?!2)|0\.5\.2|0\.5\.3|0\.5\.4|0\.5\.5|0\.5\.6|0\.5\.7|0\.5\.8|0\.5\.9|0\.5\.10|0\.5\.11|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.11 or 1.4.0`);
   }
 
   // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
@@ -1538,13 +1538,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.11
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.12
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.11/);
+  assert.match(pluginReadme, /v0\.5\.12/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.11/);
+  assert.match(pluginsRootReadme, /v0\.5\.12/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -4189,7 +4189,7 @@ test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
   const shared = win.CloudDiveUiShared;
   assert.ok(shared);
-  assert.equal(shared.PLUGIN_VERSION, '0.5.11');
+  assert.equal(shared.PLUGIN_VERSION, '0.5.12');
   assert.ok(Array.isArray(shared.CNB_MINIMAL_SCOPES) && shared.CNB_MINIMAL_SCOPES.length >= 6);
 
   // Partial write failure is caught truthfully
@@ -14545,15 +14545,18 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
       ch.postMessage({ type: 'rpc-call', reqId, method, params });
     });
 
-  // ---- 1a (P0-1): Both normal sync (ui/sync_hybrid_and_ai) AND preference sync (ui/update_preferences):
-  //     A lists only [sn-X]; BEFORE list returns, B launches sn-Y & creates a brand-new allInstances obligation!
-  //     A revokes sn-X -> sn-X enters clearedSns, yet A's stale list MUST NEVER finalize/delete the new obligation! ----
+  // ---- 1a (P0-1 + v0.5.12 P2 two-round proof): Concurrent B creates & injects sn-Y and persists allInstances ob-after-list
+  //     mid-list while A is listing. Round 1 stale list only sees sn-X -> revokes sn-X and MUST retain ob-after-list;
+  //     Round 2 fresh list discovers sn-Y -> skips already-cleared sn-X, revokes sn-Y, and ONLY THEN settles ob-after-list! ----
   for (const [syncKind, rpcMethod, rpcParams] of [
     ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-p01', syncMode: true, syncAi: false }],
     ['pref-sync', 'ui/update_preferences', { auto_overlay: false }],
   ]) {
-    let injectedNewObMidList = false;
+    let listRound = 0;
+    let yCreatedAndInjected = false;
+    let yHasHostKey = false;
     let xRevokes = 0;
+    let yRevokes = 0;
     let hP01 = null;
     hP01 = createBrainHarness({
       kvInitial: {
@@ -14561,6 +14564,7 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         defaultProfileId: 'p-p01',
         hybrid_mode_enabled: true,
         auto_overlay: true,
+        host_inject_seq: 1,
         pending_ai_revocations_seq: 1,
         pending_ai_revocations: {},
         profiles: [{ id: 'p-p01', label: 'P01', backend: 'cnb', repo: 'acme/p01', branch: 'main', port: 18866 }],
@@ -14569,10 +14573,13 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         const u = String(req.url || '');
         const m = String(req.method || 'GET').toUpperCase();
         if (u.startsWith('https://api.cnb.cool/workspace/list')) {
-          // Mid-list concurrent B injects sn-Y and persists a NEW allInstances obligation ob-after-list (gen=2)!
-          if (!injectedNewObMidList) {
-            injectedNewObMidList = true;
+          listRound += 1;
+          // Round 1: Mid-list concurrent B creates & host-injects sn-Y (seq=2) and persists allInstances ob-after-list (gen=2)!
+          if (listRound === 1) {
+            yCreatedAndInjected = true;
+            yHasHostKey = true;
             const liveKv = hP01.getKv();
+            liveKv.host_inject_seq = 2;
             liveKv.pending_ai_revocations_seq = 2;
             liveKv.pending_ai_revocations = liveKv.pending_ai_revocations || {};
             liveKv.pending_ai_revocations['p-p01'] = {
@@ -14592,39 +14599,70 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
                 },
               ],
             };
+            // A's stale Round 1 list response only contains sn-X (missing B's newly launched & injected sn-Y)!
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                list: [{ sn: 'sn-X', slug: 'acme/p01', branch: 'main', status: 'running', business_id: 'biz-x' }],
+                total: 1,
+                has_more: false,
+              }),
+            };
           }
-          // A's stale list response only contains sn-X (missing B's newly launched sn-Y)!
+          // Round 2: Fresh list now observes BOTH sn-X and sn-Y!
           return {
             ok: true,
             status: 200,
             body: JSON.stringify({
-              list: [{ sn: 'sn-X', slug: 'acme/p01', branch: 'main', status: 'running', business_id: 'biz-x' }],
-              total: 1,
+              list: [
+                { sn: 'sn-X', slug: 'acme/p01', branch: 'main', status: 'running', business_id: 'biz-x' },
+                { sn: 'sn-Y', slug: 'acme/p01', branch: 'main', status: 'running', business_id: 'biz-y' },
+              ],
+              total: 2,
               has_more: false,
             }),
           };
         }
         if (u.endsWith('/preferences') && m === 'POST') return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
         if (u.endsWith('/runtime/mode') && m === 'GET') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01', modeEpoch: 1 } }) };
+          const isY = u.includes('biz-y');
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: isY ? 'b-p01-y' : 'b-p01-x', modeEpoch: 1 } }) };
         }
         if (u.endsWith('/runtime/mode') && m === 'POST') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01', modeEpoch: 3 } }) };
+          const isY = u.includes('biz-y');
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: isY ? 'b-p01-y' : 'b-p01-x', modeEpoch: 3 } }) };
         }
         if (u.endsWith('/chat/config') && m === 'POST') {
+          if (u.includes('biz-y')) {
+            yRevokes += 1;
+            yHasHostKey = false;
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-p01-y', modeEpoch: 2, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01-y', modeEpoch: 2 }, persistence: { mode: 'memory', persisted: false } }) };
+          }
           xRevokes += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-p01', modeEpoch: 2, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01', modeEpoch: 2 }, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-p01-x', modeEpoch: 2, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01-x', modeEpoch: 2 }, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
     });
-    const resP01 = await rpcOf(hP01, rpcMethod, rpcParams);
-    assert.equal(resP01.ok, true, `[${syncKind}] RPC should succeed`);
-    assert.equal(xRevokes, 1, `[${syncKind}] A still revokes sn-X for the newly discovered obligation`);
-    const obsAfter = hP01.getKv().pending_ai_revocations['p-p01']?.obligations || [];
-    assert.equal(obsAfter.length, 1, `[${syncKind}] Stale list MUST NEVER finalize/delete allInstances obligation created after list started!`);
-    assert.equal(obsAfter[0].id, 'ob-after-list');
-    assert.deepEqual(obsAfter[0].clearedSns, ['sn-X'], `[${syncKind}] Only sn-X enters clearedSns while obligation stays pending for sn-Y`);
+    const resP01Round1 = await rpcOf(hP01, rpcMethod, rpcParams);
+    assert.equal(resP01Round1.ok, true, `[${syncKind}] Round 1 RPC should succeed`);
+    assert.equal(yCreatedAndInjected, true);
+    assert.equal(xRevokes, 1, `[${syncKind}] Round 1 revokes sn-X for the newly discovered obligation`);
+    assert.equal(yRevokes, 0, `[${syncKind}] Round 1 stale list did not yet observe sn-Y`);
+    assert.equal(yHasHostKey, true, `[${syncKind}] sn-Y still holds host key after stale Round 1`);
+    const obsAfterR1 = hP01.getKv().pending_ai_revocations['p-p01']?.obligations || [];
+    assert.equal(obsAfterR1.length, 1, `[${syncKind}] Stale list MUST NEVER finalize/delete allInstances obligation created after list started!`);
+    assert.equal(obsAfterR1[0].id, 'ob-after-list');
+    assert.deepEqual(obsAfterR1[0].clearedSns, ['sn-X'], `[${syncKind}] Only sn-X enters clearedSns while obligation stays pending for sn-Y`);
+
+    // Round 2: Fresh list observes [sn-X, sn-Y] -> skips already-cleared sn-X, revokes sn-Y, and finally removes ob-after-list!
+    const resP01Round2 = await rpcOf(hP01, rpcMethod, syncKind === 'pref-sync' ? { auto_overlay: true } : rpcParams);
+    assert.equal(resP01Round2.ok, true, `[${syncKind}] Round 2 RPC should succeed`);
+    assert.equal(xRevokes, 1, `[${syncKind}] Round 2 MUST NOT re-revoke already-cleared sn-X`);
+    assert.equal(yRevokes, 1, `[${syncKind}] Round 2 MUST discover and revoke newly created/injected sn-Y`);
+    assert.equal(yHasHostKey, false, `[${syncKind}] sn-Y host key MUST be cleared in Round 2`);
+    assert.equal(hP01.getKv().pending_ai_revocations['p-p01'], undefined, `[${syncKind}] Obligation MUST finally settle only after Round 2 fresh list revokes sn-Y`);
   }
 
   // ---- 1b (P0-7): Ordinary hybrid ui/sync_hybrid_and_ai receiving cross-source staleRevokeIgnored
@@ -14683,6 +14721,9 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         ],
       },
       nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') {
+          return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+        }
         if (req.method === 'vault/push_chat_config') {
           aiInjects += 1;
           return { ok: true, result: { ok: true, injected: true } };
@@ -14694,6 +14735,9 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         const m = String(req.method || 'GET').toUpperCase();
         if (u.startsWith('https://api.cnb.cool/workspace/list')) {
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-p07', slug: 'acme/p07', branch: 'main', status: 'running', business_id: 'biz-p07' }], total: 1, has_more: false }) };
+        }
+        if (u.endsWith('/viewer-ticket') && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.p07sig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.p07sig' }) };
         }
         if (u.endsWith('/runtime/mode') && m === 'GET') {
           return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p07', modeEpoch: 5 } }) };
@@ -14783,14 +14827,20 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         profiles: [{ id: 'p-p07s', label: 'P07S', backend: 'cnb', repo: 'acme/p07s', branch: 'main', port: 18866 }],
       },
       nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') {
+          return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+        }
         if (req.method === 'vault/push_chat_config') singleAiInjects += 1;
-        return { ok: true, result: {} };
+        return { ok: true, result: { ok: true } };
       },
       fetchHandler: async (req) => {
         const u = String(req.url || '');
         const m = String(req.method || 'GET').toUpperCase();
         if (u.startsWith('https://api.cnb.cool/workspace/list')) {
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-p07s', slug: 'acme/p07s', branch: 'main', status: 'running', business_id: 'biz-p07s' }], total: 1, has_more: false }) };
+        }
+        if (u.endsWith('/viewer-ticket') && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.p07ssig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.p07ssig' }) };
         }
         if (u.endsWith('/runtime/mode') && m === 'GET') {
           return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p07s', modeEpoch: 2 } }) };
@@ -14814,11 +14864,87 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
     assert.equal(rP07s.ok, true);
     assert.equal(singleModePosts, 0, 'Single staleRevokeIgnored MUST block mode write in ordinary hybrid sync');
     assert.equal(singleAiInjects, 0, 'Single staleRevokeIgnored MUST block AI inject in ordinary hybrid sync');
+
+    // Positive non-stale control on the exact same harness (chat_key_status configured: true) ->
+    // MUST genuinely execute 1 POST /runtime/mode AND 1 vault/push_chat_config!
+    let ctrlModePosts = 0;
+    let ctrlAiInjects = 0;
+    const hP07Control = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-p07c',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: {
+          'p-p07c': {
+            obligations: [
+              {
+                id: 'ob-c1',
+                gen: 1,
+                kind: 'key-clear',
+                scope: 'default',
+                allInstances: false,
+                targetSns: ['sn-p07c'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 },
+                reason: 'normal-non-stale',
+                createdAt: Date.now(),
+              },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-p07c', label: 'P07C', backend: 'cnb', repo: 'acme/p07c', branch: 'main', port: 18866 }],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') {
+          return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+        }
+        if (req.method === 'vault/push_chat_config') {
+          ctrlAiInjects += 1;
+          return { ok: true, result: { ok: true, injected: true } };
+        }
+        return { ok: true, result: { ok: true } };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-p07c', slug: 'acme/p07c', branch: 'main', status: 'running', business_id: 'biz-p07c' }], total: 1, has_more: false }) };
+        }
+        if (u.endsWith('/viewer-ticket') && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.p07csig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.p07csig' }) };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p07c', modeEpoch: 2 } }) };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') {
+          ctrlModePosts += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p07c', modeEpoch: 4 } }) };
+        }
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          const body = JSON.parse(String(req.body || '{}'));
+          if (body.clearHostManaged) {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, staleRevokeIgnored: false, watermarkRecorded: true, modeBootId: 'b-p07c', modeEpoch: 3, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p07c', modeEpoch: 3 }, persistence: { mode: 'memory', persisted: false } }) };
+          }
+          return { ok: true, status: 200, body: '{}' };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const rP07Ctrl = await rpcOf(hP07Control, 'ui/sync_hybrid_and_ai', { profile: 'p-p07c', syncMode: true, syncAi: true, forceAi: true });
+    assert.equal(rP07Ctrl.ok, true);
+    assert.equal(rP07Ctrl.result.ok, true);
+    assert.equal(ctrlModePosts, 1, 'Non-stale positive control MUST execute 1 POST /runtime/mode');
+    assert.equal(ctrlAiInjects, 1, 'Non-stale positive control MUST execute 1 vault/push_chat_config');
   }
 
-  // ---- 1c (P1-A): CNB missing business_id on sn-B MUST NOT add unrelated sn-B into targeted targetSns=['sn-A']
+  // ---- 1c (P1-A + v0.5.12 P2 assertions): CNB missing business_id on sn-B MUST NOT add unrelated sn-B into targeted targetSns=['sn-A']
   //     and MUST NOT erase sn-B from already-cleared clearedSns on another obligation! ----
   {
+    let listCalls1a = 0;
+    let snARevokeReqs1a = 0;
+    let snBRevokeReqs1a = 0;
     const hP1a = createBrainHarness({
       kvInitial: {
         default_backend: 'cnb',
@@ -14858,9 +14984,16 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         },
         profiles: [{ id: 'p-p1a', label: 'P1A', backend: 'cnb', repo: 'acme/p1a', branch: 'main', port: 18866 }],
       },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') {
+          return { ok: true, result: { ok: true, configured: false, pushable: false, exists: false, blocked: false } };
+        }
+        return { ok: true, result: { ok: true } };
+      },
       fetchHandler: async (req) => {
         const u = String(req.url || '');
         if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          listCalls1a += 1;
           return {
             ok: true,
             status: 200,
@@ -14877,13 +15010,22 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-1a', modeEpoch: 1 } }) };
         // sn-A fails 503 so both obligations remain in KV for strict inspection!
         if (u.includes('biz-a') && u.endsWith('/chat/config') && req.method === 'POST') {
+          snARevokeReqs1a += 1;
           return { ok: false, status: 503, body: JSON.stringify({ ok: false, error: 'gw 503' }) };
+        }
+        if (u.includes('sn-B') && u.endsWith('/chat/config') && req.method === 'POST') {
+          snBRevokeReqs1a += 1;
         }
         return { ok: true, status: 200, body: '{}' };
       },
     });
     // Trigger repeat-disable sweep (calls revokeHostManagedChatOnRunningProfiles)
-    await rpcOf(hP1a, 'ui/save_ai_config', { global_ai: { enabled: false } });
+    const resP1a = await rpcOf(hP1a, 'ui/save_ai_config', { global_ai: { enabled: false } });
+    assert.equal(resP1a.ok, true, 'P1-A repeat-disable RPC should return ok:true with revocation summary');
+    assert.equal(listCalls1a, 1, 'P1-A MUST have queried workspace/list exactly once');
+    assert.equal(snARevokeReqs1a, 2, 'P1-A MUST have issued 2 actual revocation requests against sn-A (for both applicable obligations)');
+    assert.equal(snBRevokeReqs1a, 0, 'P1-A MUST issue 0 gateway requests to sn-B missing business_id');
+    assert.equal(resP1a.result?.revocation?.failedRevocations?.length, 2, 'P1-A MUST report exact 2 failed revocations for sn-A only');
     const obs1a = hP1a.getKv().pending_ai_revocations['p-p1a']?.obligations || [];
     const obTargeted = obs1a.find((o) => o.id === 'ob-targeted-a');
     const obAll = obs1a.find((o) => o.id === 'ob-all-cleared-b');
@@ -15181,6 +15323,18 @@ test('v0.5.11 Group 2 (P0-2 + P2 listing conflicts): GitHub conflicted Shutdown+
       'octo/target',
       { total_count: 1, codespaces: [{ name: 'cs-c', state: 'Available', git_status: { ref: 'dev' }, repository: { full_name: 'octo/target' } }, { name: 'cs-c', state: 'Available', git_status: { ref: 'main' }, repository: { full_name: 'octo/target' } }] },
     ],
+    [
+      'gh-same-name-diff-repo-fwd',
+      'github',
+      'octo/target',
+      { total_count: 1, codespaces: [{ name: 'cs-c', state: 'Available', git_status: { ref: 'main' }, repository: { full_name: 'octo/target' } }, { name: 'cs-c', state: 'Available', git_status: { ref: 'main' }, repository: { full_name: 'octo/other' } }] },
+    ],
+    [
+      'gh-same-name-diff-repo-rev',
+      'github',
+      'octo/target',
+      { total_count: 1, codespaces: [{ name: 'cs-c', state: 'Available', git_status: { ref: 'main' }, repository: { full_name: 'octo/other' } }, { name: 'cs-c', state: 'Available', git_status: { ref: 'main' }, repository: { full_name: 'octo/target' } }] },
+    ],
   ];
   for (const [label, backend, repo, payload] of conflictVectors) {
     let gwRevokes = 0;
@@ -15343,11 +15497,12 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
       }
     }
 
-    // Branch 3: PUT returns 503 while GET /kv has (r+1, DIFFERENT writeId) + also verify HTTP 202 and 400 quarantine!
-    for (const [stLabel, putStatus, mutateDiffWriteId] of [
-      ['503-diff-writeId', 503, true],
-      ['202-accepted-unknown', 202, false],
-      ['400-unknown', 400, false],
+    // Branch 3: PUT returns 503 while GET /kv has (r+1, DIFFERENT writeId) OR (WRONG rev, SAME writeId) + also verify HTTP 202 and 400 quarantine!
+    for (const [stLabel, putStatus, mutateMode] of [
+      ['503-diff-writeId', 503, 'diff-writeId'],
+      ['503-same-writeId-wrong-rev', 503, 'same-writeId-wrong-rev'],
+      ['202-accepted-unknown', 202, 'none'],
+      ['400-unknown', 400, 'none'],
     ]) {
       const homeSub = fs.mkdtempSync(path.join(os.tmpdir(), `cd-v511-${stLabel}-`));
       try {
@@ -15359,8 +15514,12 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
             const m = String(init.method || 'GET').toUpperCase();
             if (m === 'GET') return { ok: true, status: 200, json: async () => structuredClone(kvStore) };
             if (m === 'PUT') {
-              if (mutateDiffWriteId) {
+              const sent = JSON.parse(String(init.body || '{}'));
+              if (mutateMode === 'diff-writeId') {
                 kvStore = { ...kvStore, _kvRev: 8, _kvWriteId: 'other-writer-id' };
+              } else if (mutateMode === 'same-writeId-wrong-rev') {
+                // Independent anti-example: SAME writeId paired with WRONG _kvRev (9 instead of expected 8) -> MUST STILL quarantine!
+                kvStore = { ...kvStore, _kvRev: 9, _kvWriteId: sent._kvWriteId };
               }
               return { ok: putStatus === 202, status: putStatus, json: async () => ({}) };
             }
@@ -15381,6 +15540,20 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
         const insp = await vaultMod.inspectKvLock({ pluginHome: homeSub });
         assert.equal(insp.locked, true, `[${stLabel}] Lock MUST stay quarantined`);
         assert.equal(insp.quarantined, true);
+        if (mutateMode === 'same-writeId-wrong-rev') {
+          await assert.rejects(
+            () => vaultMod.reconcileKvQuarantine({
+              pluginHome: homeSub,
+              lockId: r.details.lockId,
+              writeId: r.details.writeId,
+              observedRev: 9,
+              observedWriteId: r.details.writeId,
+            }),
+            (err) => err?.code === 'KV_QUARANTINE_RECONCILE_MISMATCH',
+            'Same writeId paired with wrong rev MUST also reject reconcileKvQuarantine and keep lock quarantined',
+          );
+          assert.equal((await vaultMod.inspectKvLock({ pluginHome: homeSub })).quarantined, true);
+        }
       } finally {
         fs.rmSync(homeSub, { recursive: true, force: true });
       }
@@ -15529,13 +15702,15 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
       }
     }
 
-    // ---- 3d (P2): TWO independent Node child processes truly verifying cross-process disk cancel file effectiveness! ----
+    // ---- 3d (P2): TWO independent Node child processes truly verifying cross-process disk cancel file effectiveness
+    //     with deterministic READY_WAITING sync handshake (zero fixed sleep races)! ----
     {
       const home3d = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v511-3d-xproc-'));
       const vaultProvPath = path.join(PLUGIN_DIR, 'node', 'vault-provider.cjs');
       const targetLockId = 'xproc-cancel-lock-99';
       const targetNotAfter = Date.now() + 10_000;
       const readySignalFile = path.join(home3d, 'holder-ready');
+      const contenderWaitingFile = path.join(home3d, 'contender-waiting');
       const releaseSignalFile = path.join(home3d, 'holder-release');
       try {
         // Child Process 1: acquires _kv.lock, signals ready, waits for release file, writes cross-process cancel for targetLockId, then releases lock!
@@ -15556,15 +15731,31 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
           })().catch((e) => { process.stderr.write(String(e && e.stack || e)); process.exit(1); });
         `;
         // Child Process 2: completely separate OS process attempting acquireKvLock(targetLockId) while Child 1 holds lock ->
-        // MUST detect Child 1's disk cancel file during retry and exit with KV_LOCK_CANCELLED!
+        // emits explicit READY_WAITING handshake upon entering retry-wait loop, then MUST detect Child 1's disk cancel file and exit with KV_LOCK_CANCELLED!
         const contenderScript = `
+          const fs = require('node:fs');
           const vp = require(${JSON.stringify(vaultProvPath)});
           (async () => {
+            let signalled = false;
             try {
-              await vp.acquireKvLock({ pluginHome: ${JSON.stringify(home3d)}, lockId: ${JSON.stringify(targetLockId)}, waitMs: 8000, notAfter: ${targetNotAfter} });
-              process.stdout.write(JSON.stringify({ ok: true, acquired: true, contenderPid: process.pid }));
+              await vp.acquireKvLock({
+                pluginHome: ${JSON.stringify(home3d)},
+                lockId: ${JSON.stringify(targetLockId)},
+                waitMs: 8000,
+                notAfter: ${targetNotAfter},
+                _testHooks: {
+                  onRetryWait: () => {
+                    if (!signalled) {
+                      signalled = true;
+                      fs.writeFileSync(${JSON.stringify(contenderWaitingFile)}, 'READY_WAITING');
+                      process.stdout.write('READY_WAITING\\n');
+                    }
+                  },
+                },
+              });
+              process.stdout.write(JSON.stringify({ ok: true, acquired: true, contenderPid: process.pid }) + '\\n');
             } catch (err) {
-              process.stdout.write(JSON.stringify({ ok: false, code: err && err.code || 'ERR', contenderPid: process.pid }));
+              process.stdout.write(JSON.stringify({ ok: false, code: err && err.code || 'ERR', contenderPid: process.pid }) + '\\n');
             }
           })();
         `;
@@ -15578,17 +15769,29 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
         // Wait until Child Process 1 holds _kv.lock
         const waitStart = Date.now();
         while (!fs.existsSync(readySignalFile) && Date.now() - waitStart < 5000) {
-          await new Promise((r) => setTimeout(r, 20));
+          await new Promise((r) => setTimeout(r, 15));
         }
         assert.ok(fs.existsSync(readySignalFile), `Child Process 1 must acquire lock (stderr=${p1Err})`);
 
         // Launch Child Process 2 (independent OS process!) to contend on _kv.lock
         const p2 = spawn(process.execPath, ['-e', contenderScript], { stdio: ['ignore', 'pipe', 'pipe'] });
         let p2Out = '';
-        p2.stdout.on('data', (d) => { p2Out += d.toString('utf8'); });
+        let resolveReadyWaiting;
+        const readyWaitingPromise = new Promise((resolve) => { resolveReadyWaiting = resolve; });
+        p2.stdout.on('data', (d) => {
+          p2Out += d.toString('utf8');
+          if (p2Out.includes('READY_WAITING')) resolveReadyWaiting(true);
+        });
 
-        await new Promise((r) => setTimeout(r, 100));
-        // Trigger Child Process 1 to write disk cancel file for Child 2's lockId and release _kv.lock
+        // Deterministic handshake: wait until Child Process 2 explicitly signals READY_WAITING from its retry-wait loop!
+        const handshakeOk = await Promise.race([
+          readyWaitingPromise,
+          new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+        ]);
+        assert.equal(handshakeOk, true, 'Child Process 2 MUST emit READY_WAITING from acquireKvLock retry-wait loop');
+        assert.ok(fs.existsSync(contenderWaitingFile), 'Contender READY_WAITING file handshake must exist');
+
+        // ONLY AFTER deterministic READY_WAITING handshake, trigger Child Process 1 to write disk cancel file & release lock!
         fs.writeFileSync(releaseSignalFile, 'go');
 
         const [code1, code2] = await Promise.all([
@@ -15598,7 +15801,8 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
         assert.equal(code1, 0, `Child Process 1 failed: ${p1Err}`);
         assert.equal(code2, 0);
         const res1 = JSON.parse(p1Out.trim());
-        const res2 = JSON.parse(p2Out.trim());
+        const p2JsonLine = p2Out.trim().split('\n').filter((l) => l.trim() && l.trim() !== 'READY_WAITING').pop();
+        const res2 = JSON.parse(p2JsonLine);
         assert.notEqual(res1.holderPid, res2.contenderPid, 'Must be two distinct OS child processes');
         assert.equal(res2.ok, false);
         assert.equal(res2.code, 'KV_LOCK_CANCELLED', 'Child Process 2 MUST detect cross-process disk cancel file and exit with KV_LOCK_CANCELLED');
@@ -15805,5 +16009,845 @@ test('v0.5.11 Group 4 (P0-5 + P1-C duplicate-id conflict quarantine): gate.clear
     assert.equal(recDg2.ok, true);
     assert.equal(recDg2.result.remainingCount, 0);
     assert.equal(hDiffGen.getKv().pending_ai_revocations['p-dupdg'], undefined);
+  }
+});
+
+// ===========================================================================
+// v0.5.12 Final Seal Regression Suites (2 P0 + 4 P1/P2 + 5 Implementation Boundaries)
+// ===========================================================================
+
+test('v0.5.12 Group 1 (P0-2 GitHub opUp full-status integrity pre-check): missing git_status.ref (Shutdown & Available), filtered:true empty list, and mixed valid Available + anomalous entry ALL abort with 6 zero side effects; normal other-branch control cold-creates on main', async () => {
+  // Cases (a)-(d): all configured with WORKING create/start/devcontainer/gateway stubs -> MUST abort WORKSPACE_LIST_INTEGRITY_ERROR with 6 zero side effects!
+  const abortCases = [
+    [
+      '(a)-shutdown-missing-ref',
+      {
+        total_count: 1,
+        codespaces: [
+          { name: 'cs-shut-noref', state: 'Shutdown', repository: { full_name: 'octo/gh512' }, machine: { name: 'standardLinux32gb' } },
+        ],
+      },
+    ],
+    [
+      '(b)-available-missing-ref',
+      {
+        total_count: 1,
+        codespaces: [
+          { name: 'cs-avail-noref', state: 'Available', repository: { full_name: 'octo/gh512' }, git_status: {}, machine: { name: 'standardLinux32gb' } },
+        ],
+      },
+    ],
+    [
+      '(c)-filtered-true-empty',
+      {
+        filtered: true,
+        total_count: 0,
+        codespaces: [],
+      },
+    ],
+    [
+      '(d)-mixed-valid-available-plus-missing-ref',
+      {
+        total_count: 2,
+        codespaces: [
+          { name: 'cs-valid-main', state: 'Available', repository: { full_name: 'octo/gh512' }, git_status: { ref: 'main' }, machine: { name: 'standardLinux32gb' } },
+          { name: 'cs-bad-noref', state: 'Shutdown', repository: { full_name: 'octo/gh512' }, machine: { name: 'standardLinux32gb' } },
+        ],
+      },
+    ],
+  ];
+
+  for (const [label, listPayload] of abortCases) {
+    let startCalls = 0;
+    let createCalls = 0;
+    let devcontainerPuts = 0;
+    let revokeCalls = 0;
+    let kvPuts = 0;
+    let injectCalls = 0;
+    const h = createBrainHarness({
+      kvInitial: {
+        default_backend: 'github',
+        defaultProfileId: 'p-gh512',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: {
+          'p-gh512': {
+            obligations: [
+              { id: 'ob-512', gen: 1, kind: 'disable-seq', scope: 'all', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 }, reason: 't', createdAt: Date.now() },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-gh512', label: 'GH512', backend: 'github', repo: 'octo/gh512', branch: 'main', resolution: '1920x1080', port: 18866 }],
+      },
+      kvFetchOverride: async (init) => {
+        if (init.method === 'PUT') kvPuts += 1;
+        return null;
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+        if (req.method === 'vault/push_chat_config') { injectCalls += 1; return { ok: true, result: { ok: true, injected: true } }; }
+        return { ok: true, result: { ok: true } };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.github.com/repos/octo/gh512' && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+        }
+        if (u.startsWith('https://api.github.com/repos/octo/gh512/codespaces?')) {
+          return { ok: true, status: 200, body: JSON.stringify(listPayload) };
+        }
+        if (u.includes('/codespaces/machines')) {
+          return { ok: true, status: 200, body: JSON.stringify({ machines: [{ name: 'standardLinux32gb', cpus: 4 }] }) };
+        }
+        if (u.includes('/contents/.devcontainer/devcontainer.json') && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify({ sha: 'sha-512', content: Buffer.from('{"containerEnv":{"CLOUDDIVE_RESOLUTION":"1280x800"}}').toString('base64') }) };
+        }
+        if (u.includes('/contents/.devcontainer/devcontainer.json') && m === 'PUT') {
+          devcontainerPuts += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ content: { path: '.devcontainer/devcontainer.json' } }) };
+        }
+        if (u.includes('/user/codespaces/') && u.endsWith('/start') && m === 'POST') {
+          startCalls += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ name: 'cs-shut-noref', state: 'Available', repository: { full_name: 'octo/gh512' }, git_status: { ref: 'main' } }) };
+        }
+        if (u === 'https://api.github.com/repos/octo/gh512/codespaces' && m === 'POST') {
+          createCalls += 1;
+          return { ok: true, status: 201, body: JSON.stringify({ name: 'cs-created-should-not', web_url: 'https://github.com/cs' }) };
+        }
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          const b = JSON.parse(String(req.body || '{}'));
+          if (b.clearHostManaged) revokeCalls += 1;
+          else injectCalls += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const upRes = await h.callTool('clouddive_up', { profile: 'p-gh512', openViewer: false });
+    assert.equal(upRes.resMsg.ok, false, `[${label}] opUp MUST abort fail-closed`);
+    assert.equal(upRes.resMsg.errorCode, 'WORKSPACE_LIST_INTEGRITY_ERROR', `[${label}] MUST return WORKSPACE_LIST_INTEGRITY_ERROR`);
+    assert.equal(startCalls, 0, `[${label}] 0 start calls`);
+    assert.equal(createCalls, 0, `[${label}] 0 create calls`);
+    assert.equal(devcontainerPuts, 0, `[${label}] 0 devcontainer PUT calls`);
+    assert.equal(revokeCalls, 0, `[${label}] 0 revoke calls`);
+    assert.equal(kvPuts, 0, `[${label}] 0 KV bookkeeping PUT calls`);
+    assert.equal(injectCalls, 0, `[${label}] 0 AI inject calls`);
+  }
+
+  // Case (e): Normal multi-branch control -> single valid item on 'other-branch' (no filter, no conflict) ->
+  // MUST assert start === 0, create === 1, and created branch ref === 'main'!
+  {
+    let startCalls = 0;
+    let createCalls = 0;
+    let createdRef = '';
+    const hCtrl = createBrainHarness({
+      kvInitial: {
+        default_backend: 'github',
+        defaultProfileId: 'p-gh-mb',
+        hybrid_mode_enabled: true,
+        profiles: [{ id: 'p-gh-mb', label: 'GHMB', backend: 'github', repo: 'octo/gh512', branch: 'main', resolution: '1920x1080', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.github.com/repos/octo/gh512' && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify({ private: true, default_branch: 'main' }) };
+        }
+        if (u.startsWith('https://api.github.com/repos/octo/gh512/codespaces?')) {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              total_count: 1,
+              codespaces: [
+                { name: 'cs-other-br', state: 'Shutdown', repository: { full_name: 'octo/gh512' }, git_status: { ref: 'other-branch' }, machine: { name: 'standardLinux32gb' } },
+              ],
+            }),
+          };
+        }
+        if (u.includes('/codespaces/machines')) {
+          return { ok: true, status: 200, body: JSON.stringify({ machines: [{ name: 'standardLinux32gb', cpus: 4 }] }) };
+        }
+        if (u.includes('/user/codespaces/') && u.endsWith('/start') && m === 'POST') {
+          startCalls += 1;
+          return { ok: true, status: 200, body: '{}' };
+        }
+        if (u === 'https://api.github.com/repos/octo/gh512/codespaces' && m === 'POST') {
+          createCalls += 1;
+          createdRef = JSON.parse(String(req.body || '{}')).ref || '';
+          return { ok: true, status: 201, body: JSON.stringify({ name: 'cs-new-main', web_url: 'https://github.com/cs-new-main' }) };
+        }
+        if (u === 'https://api.github.com/user/codespaces/cs-new-main' && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify({ name: 'cs-new-main', state: 'Available', repository: { full_name: 'octo/gh512' }, git_status: { ref: 'main' }, web_url: 'https://github.com/cs-new-main' }) };
+        }
+        if (u.includes('cs-new-main-18866.app.github.dev/health')) {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        }
+        if (u.includes('cs-new-main-18866.app.github.dev/status')) {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-mb', modeEpoch: 1 } }) };
+        }
+        if (u.includes('cs-new-main-18866.app.github.dev/runtime/mode')) {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-mb', modeEpoch: 1 } }) };
+        }
+        if (u.includes('cs-new-main-18866.app.github.dev/viewer-ticket') && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.mbsig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.mbsig' }) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const rCtrl = await hCtrl.callTool('clouddive_up', { profile: 'p-gh-mb', openViewer: false });
+    assert.equal(rCtrl.resMsg.ok, true, `(e) normal multi-branch control MUST succeed: ${rCtrl.resMsg.message || ''}`);
+    assert.equal(startCalls, 0, '(e) MUST NOT resume other-branch Shutdown instance');
+    assert.equal(createCalls, 1, '(e) MUST cold-create exactly 1 new Codespace');
+    assert.equal(createdRef, 'main', '(e) Created Codespace branch MUST be target branch main');
+  }
+});
+
+test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation): 409 conflict lets 2nd obligation revoke & settle independently while keeping 1st + 0 mode/inject; 503 quarantine still fires 2nd remote revoke, preserves quarantine & unsettled state, propagates settlementErrors across BOTH normal & preference sync, with 0 mode/inject', async () => {
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v512-g2-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // ---- Combination 1 (409): ob-1 stale source-mismatch -> PUT /kv returns 409 -> releases lock ->
+  //     ob-2 STILL fires real remote revoke clearing active key AND settles independently in KV!
+  //     ob-1 remains in KV, settlementErrors propagated, 0 POST /runtime/mode, 0 AI inject! ----
+  for (const [syncKind, rpcMethod, rpcParams, failOnPutIndex] of [
+    ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-409', syncMode: true, syncAi: true, forceAi: true }, 1],
+    ['pref-sync', 'ui/update_preferences', { hybrid_compact_bar: false }, 2],
+  ]) {
+    const home409 = fs.mkdtempSync(path.join(os.tmpdir(), `cd-v512-409-${syncKind}-`));
+    try {
+      let kvStore = {
+        _kvRev: 5,
+        _kvWriteId: 'w-init-5',
+        default_backend: 'cnb',
+        defaultProfileId: 'p-409',
+        hybrid_mode_enabled: true,
+        hybrid_compact_bar: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: {
+          'p-409': {
+            obligations: [
+              {
+                id: 'ob-stale-409',
+                gen: 1,
+                kind: 'key-clear',
+                scope: 'default',
+                allInstances: false,
+                targetSns: ['sn-409'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 },
+                reason: 'stale-first',
+                createdAt: Date.now(),
+              },
+              {
+                id: 'ob-active-409',
+                gen: 2,
+                kind: 'key-clear',
+                scope: 'iso-active',
+                allInstances: false,
+                targetSns: ['sn-409'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:iso-active', maxHostKeyGen: 1, maxSourceInjectSeq: 3 },
+                reason: 'active-second',
+                createdAt: Date.now(),
+              },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-409', label: 'P409', backend: 'cnb', repo: 'acme/p409', branch: 'main', port: 18866 }],
+      };
+      let putSeq = 0;
+      let modePosts = 0;
+      let aiInjects = 0;
+      let activeKeyCleared = false;
+      const revokeSources = [];
+
+      const h = createBrainHarness({
+        strictKvLock: true,
+        kvInitial: kvStore,
+        kvFetchOverride: async (init) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'GET') return { ok: true, status: 200, json: async () => structuredClone(kvStore) };
+          if (m === 'PUT') {
+            putSeq += 1;
+            if (putSeq === failOnPutIndex) {
+              return { ok: false, status: 409, json: async () => ({ error: 'cas conflict' }) };
+            }
+            kvStore = JSON.parse(String(init.body || '{}'));
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/chat_key_status') {
+            return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+          }
+          if (req.method === 'vault/push_chat_config') {
+            aiInjects += 1;
+            return { ok: true, result: { ok: true, injected: true } };
+          }
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: home409 }, {}, { fromStdio: false });
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          const m = String(req.method || 'GET').toUpperCase();
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-409', slug: 'acme/p409', branch: 'main', status: 'running', business_id: 'biz-409' }], total: 1, has_more: false }) };
+          }
+          if (u.endsWith('/viewer-ticket') && m === 'POST') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.s409', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.s409' }) };
+          }
+          if (u.endsWith('/runtime/mode') && m === 'GET') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-409', modeEpoch: 4 } }) };
+          }
+          if (u.endsWith('/runtime/mode') && m === 'POST') {
+            modePosts += 1;
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+          }
+          if (u.endsWith('/chat/config') && m === 'POST') {
+            const body = JSON.parse(String(req.body || '{}'));
+            if (body.clearHostManaged) {
+              revokeSources.push(body.hostKeySource);
+              if (body.hostKeySource === 'scope:default') {
+                return {
+                  ok: true,
+                  status: 200,
+                  body: JSON.stringify({
+                    ok: true,
+                    cleared: false,
+                    staleRevokeIgnored: true,
+                    reason: 'source-mismatch',
+                    watermarkRecorded: true,
+                    modeBootId: 'b-409',
+                    modeEpoch: 4,
+                    runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-409', modeEpoch: 4 },
+                    persistence: { mode: 'memory', persisted: false },
+                  }),
+                };
+              }
+              activeKeyCleared = true;
+              return {
+                ok: true,
+                status: 200,
+                body: JSON.stringify({
+                  ok: true,
+                  cleared: true,
+                  staleRevokeIgnored: false,
+                  watermarkRecorded: true,
+                  modeBootId: 'b-409',
+                  modeEpoch: 5,
+                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-409', modeEpoch: 5 },
+                  persistence: { mode: 'memory', persisted: false },
+                }),
+              };
+            }
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+
+      const r = await rpcOf(h, rpcMethod, rpcParams);
+      assert.deepEqual(revokeSources, ['scope:default', 'scope:iso-active'], `[${syncKind} 409] 2nd valid obligation MUST still fire remote revoke after 1st 409`);
+      assert.equal(activeKeyCleared, true, `[${syncKind} 409] 2nd obligation MUST genuinely clear active key`);
+      assert.equal(modePosts, 0, `[${syncKind} 409] 0 POST /runtime/mode`);
+      assert.equal(aiInjects, 0, `[${syncKind} 409] 0 AI injections`);
+      const remObs = kvStore.pending_ai_revocations?.['p-409']?.obligations || [];
+      assert.equal(remObs.length, 1, `[${syncKind} 409] 2nd obligation settled independently while 1st stays in KV`);
+      assert.equal(remObs[0].id, 'ob-stale-409', `[${syncKind} 409] 1st obligation MUST remain unsettled in KV`);
+      assert.equal((await vaultMod.inspectKvLock({ pluginHome: home409 })).locked, false, `[${syncKind} 409] Lock released after 409 & 2nd settlement`);
+      if (syncKind === 'normal-sync') {
+        assert.equal(r.ok, true);
+        assert.equal(r.result.ok, false);
+        assert.ok(r.result.settlementErrors?.some((e) => e.code === 'KV_WRITE_CONFLICT' && e.obligationId === 'ob-stale-409'), '[normal-sync 409] Must propagate KV_WRITE_CONFLICT in settlementErrors');
+      } else {
+        assert.equal(r.ok, false);
+        assert.equal(r.errorCode, 'KV_WRITE_CONFLICT');
+        assert.ok(r.details?.settlementErrors?.some((e) => e.code === 'KV_WRITE_CONFLICT' && e.obligationId === 'ob-stale-409'), '[pref-sync 409] Must propagate KV_WRITE_CONFLICT in details.settlementErrors');
+      }
+    } finally {
+      fs.rmSync(home409, { recursive: true, force: true });
+    }
+  }
+
+  // ---- Combination 2 (503 quarantine): ob-1 stale source-mismatch -> PUT /kv returns 503 & GET /kv shows old rev ->
+  //     quarantines _kv.lock -> ob-2 STILL fires real remote revoke clearing active key, KV stays quarantined & BOTH obligations
+  //     remain unsettled, settlementErrors propagated across BOTH normal sync & preference sync, 0 mode write, 0 AI inject! ----
+  for (const [syncKind, rpcMethod, rpcParams, failOnPutIndex] of [
+    ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-503', syncMode: true, syncAi: true, forceAi: true }, 1],
+    ['pref-sync', 'ui/update_preferences', { hybrid_compact_bar: false }, 2],
+  ]) {
+    const home503 = fs.mkdtempSync(path.join(os.tmpdir(), `cd-v512-503-${syncKind}-`));
+    try {
+      let kvStore = {
+        _kvRev: 8,
+        _kvWriteId: 'w-init-8',
+        default_backend: 'cnb',
+        defaultProfileId: 'p-503',
+        hybrid_mode_enabled: true,
+        hybrid_compact_bar: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: {
+          'p-503': {
+            obligations: [
+              {
+                id: 'ob-stale-503',
+                gen: 1,
+                kind: 'key-clear',
+                scope: 'default',
+                allInstances: false,
+                targetSns: ['sn-503'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 },
+                reason: 'stale-first',
+                createdAt: Date.now(),
+              },
+              {
+                id: 'ob-active-503',
+                gen: 2,
+                kind: 'key-clear',
+                scope: 'iso-active',
+                allInstances: false,
+                targetSns: ['sn-503'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:iso-active', maxHostKeyGen: 1, maxSourceInjectSeq: 3 },
+                reason: 'active-second',
+                createdAt: Date.now(),
+              },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-503', label: 'P503', backend: 'cnb', repo: 'acme/p503', branch: 'main', port: 18866 }],
+      };
+      let putSeq = 0;
+      let modePosts = 0;
+      let aiInjects = 0;
+      let activeKeyCleared = false;
+      const revokeSources = [];
+
+      const h = createBrainHarness({
+        strictKvLock: true,
+        kvInitial: kvStore,
+        kvFetchOverride: async (init) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'GET') return { ok: true, status: 200, json: async () => structuredClone(kvStore) };
+          if (m === 'PUT') {
+            putSeq += 1;
+            if (putSeq === failOnPutIndex) {
+              // Return 503 WITHOUT advancing kvStore -> GET /kv observes old rev -> triggers quarantine!
+              return { ok: false, status: 503, json: async () => ({ error: 'service unavailable' }) };
+            }
+            kvStore = JSON.parse(String(init.body || '{}'));
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/chat_key_status') {
+            return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+          }
+          if (req.method === 'vault/push_chat_config') {
+            aiInjects += 1;
+            return { ok: true, result: { ok: true, injected: true } };
+          }
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: home503 }, {}, { fromStdio: false });
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          const m = String(req.method || 'GET').toUpperCase();
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-503', slug: 'acme/p503', branch: 'main', status: 'running', business_id: 'biz-503' }], total: 1, has_more: false }) };
+          }
+          if (u.endsWith('/viewer-ticket') && m === 'POST') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.s503', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.s503' }) };
+          }
+          if (u.endsWith('/runtime/mode') && m === 'GET') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 4 } }) };
+          }
+          if (u.endsWith('/runtime/mode') && m === 'POST') {
+            modePosts += 1;
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+          }
+          if (u.endsWith('/chat/config') && m === 'POST') {
+            const body = JSON.parse(String(req.body || '{}'));
+            if (body.clearHostManaged) {
+              revokeSources.push(body.hostKeySource);
+              if (body.hostKeySource === 'scope:default') {
+                return {
+                  ok: true,
+                  status: 200,
+                  body: JSON.stringify({
+                    ok: true,
+                    cleared: false,
+                    staleRevokeIgnored: true,
+                    reason: 'source-mismatch',
+                    watermarkRecorded: true,
+                    modeBootId: 'b-503',
+                    modeEpoch: 4,
+                    runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 4 },
+                    persistence: { mode: 'memory', persisted: false },
+                  }),
+                };
+              }
+              activeKeyCleared = true;
+              return {
+                ok: true,
+                status: 200,
+                body: JSON.stringify({
+                  ok: true,
+                  cleared: true,
+                  staleRevokeIgnored: false,
+                  watermarkRecorded: true,
+                  modeBootId: 'b-503',
+                  modeEpoch: 5,
+                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 5 },
+                  persistence: { mode: 'memory', persisted: false },
+                }),
+              };
+            }
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+
+      const r = await rpcOf(h, rpcMethod, rpcParams);
+      assert.deepEqual(revokeSources, ['scope:default', 'scope:iso-active'], `[${syncKind} 503] 2nd valid obligation MUST STILL fire remote revoke even after 1st triggers KV quarantine`);
+      assert.equal(activeKeyCleared, true, `[${syncKind} 503] 2nd obligation MUST genuinely clear active key remotely`);
+      assert.equal(modePosts, 0, `[${syncKind} 503] 0 POST /runtime/mode`);
+      assert.equal(aiInjects, 0, `[${syncKind} 503] 0 AI injections`);
+      const insp = await vaultMod.inspectKvLock({ pluginHome: home503 });
+      assert.equal(insp.locked, true, `[${syncKind} 503] KV lock MUST remain quarantined`);
+      assert.equal(insp.quarantined, true, `[${syncKind} 503] KV lock quarantined flag MUST remain true`);
+      const remObs = kvStore.pending_ai_revocations?.['p-503']?.obligations || [];
+      assert.equal(remObs.length, 2, `[${syncKind} 503] Both obligations MUST remain unsettled in KV while quarantined`);
+      const errs = syncKind === 'normal-sync' ? r.result?.settlementErrors : r.details?.settlementErrors;
+      if (syncKind === 'normal-sync') {
+        assert.equal(r.ok, true);
+        assert.equal(r.result.ok, false);
+      } else {
+        assert.equal(r.ok, false);
+        assert.equal(r.errorCode, 'KV_WRITE_OUTCOME_UNKNOWN');
+      }
+      assert.ok(Array.isArray(errs) && errs.length >= 2, `[${syncKind} 503] settlementErrors MUST propagate both KV failures`);
+      assert.ok(errs.some((e) => e.code === 'KV_WRITE_OUTCOME_UNKNOWN' && e.obligationId === 'ob-stale-503'), `[${syncKind} 503] Must report KV_WRITE_OUTCOME_UNKNOWN for ob-1`);
+      assert.ok(errs.some((e) => e.code === 'KV_LOCK_QUARANTINED_PUT_UNKNOWN' && e.obligationId === 'ob-active-503'), `[${syncKind} 503] Must report KV_LOCK_QUARANTINED_PUT_UNKNOWN for ob-2`);
+    } finally {
+      fs.rmSync(home503, { recursive: true, force: true });
+    }
+  }
+});
+
+test('v0.5.12 Group 3 (P1-1 targeted deleted-B settlement & contract doc alignment): single-target B settles under complete list for BOTH (online A + deleted B) AND (only deleted B, running.length === 0) across normal & preference sync while respecting preListEligibleObs and vetoing filtered:true', async () => {
+  // Verify LOCAL_VAULT_CONTRACT.md explicitly aligns all 3 equivalent targeted settlement credentials
+  const contractDoc = fs.readFileSync(path.join(PLUGIN_DIR, 'docs', 'LOCAL_VAULT_CONTRACT.md'), 'utf8');
+  assert.match(contractDoc, /three equivalent settlement credentials/i);
+  assert.match(contractDoc, /watermarkRecorded === true/);
+  assert.match(contractDoc, /HTTP `200`\/`204`/);
+  assert.match(contractDoc, /`deleted`\/`removed`/);
+  assert.match(contractDoc, /running\.length === 0/);
+
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v512-g3-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  for (const [syncKind, rpcMethod, rpcParams] of [
+    ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-p11', syncMode: false, syncAi: false }],
+    ['pref-sync', 'ui/update_preferences', { auto_overlay: false }],
+  ]) {
+    for (const [caseLabel, listItems, isFiltered, shouldSettle] of [
+      [
+        'online-A-plus-deleted-B-complete',
+        [
+          { sn: 'sn-A', slug: 'acme/p11', branch: 'main', status: 'running', business_id: 'biz-a' },
+          { sn: 'sn-B', slug: 'acme/p11', branch: 'main', status: 'deleted', business_id: '' },
+        ],
+        false,
+        true,
+      ],
+      [
+        'only-deleted-B-no-online-A-complete',
+        [
+          { sn: 'sn-B', slug: 'acme/p11', branch: 'main', status: 'deleted', business_id: '' },
+        ],
+        false,
+        true,
+      ],
+      [
+        'online-A-plus-deleted-B-filtered',
+        [
+          { sn: 'sn-A', slug: 'acme/p11', branch: 'main', status: 'running', business_id: 'biz-a' },
+          { sn: 'sn-B', slug: 'acme/p11', branch: 'main', status: 'deleted', business_id: '' },
+        ],
+        true,
+        false,
+      ],
+      [
+        'only-deleted-B-filtered',
+        [
+          { sn: 'sn-B', slug: 'acme/p11', branch: 'main', status: 'deleted', business_id: '' },
+        ],
+        true,
+        false,
+      ],
+    ]) {
+      let h = null;
+      let injectedLateOb = false;
+      h = createBrainHarness({
+        kvInitial: {
+          default_backend: 'cnb',
+          defaultProfileId: 'p-p11',
+          hybrid_mode_enabled: true,
+          auto_overlay: true,
+          pending_ai_revocations_seq: 1,
+          pending_ai_revocations: {
+            'p-p11': {
+              obligations: [
+                {
+                  id: 'ob-tgt-b',
+                  gen: 1,
+                  kind: 'disable-seq',
+                  scope: 'all',
+                  allInstances: false,
+                  targetSns: ['sn-B'],
+                  clearedSns: [],
+                  revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 },
+                  reason: 'tgt-b',
+                  createdAt: Date.now(),
+                },
+              ],
+            },
+          },
+          profiles: [{ id: 'p-p11', label: 'P11', backend: 'cnb', repo: 'acme/p11', branch: 'main', port: 18866 }],
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            // For the running.length===0 complete case, ALSO inject a post-list obligation mid-list to prove preListEligibleObs still holds!
+            if (caseLabel === 'only-deleted-B-no-online-A-complete' && !injectedLateOb) {
+              injectedLateOb = true;
+              const liveKv = h.getKv();
+              liveKv.pending_ai_revocations_seq = 2;
+              liveKv.pending_ai_revocations['p-p11'].obligations.push({
+                id: 'ob-late-after-list',
+                gen: 2,
+                kind: 'disable-seq',
+                scope: 'all',
+                allInstances: false,
+                targetSns: ['sn-B'],
+                clearedSns: [],
+                revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 2 },
+                reason: 'late-mid-list',
+                createdAt: Date.now(),
+              });
+            }
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                list: listItems,
+                total: listItems.length,
+                has_more: false,
+                ...(isFiltered ? { filtered: true } : {}),
+              }),
+            };
+          }
+          if (u.endsWith('/preferences')) return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+          if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p11', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+      const r = await rpcOf(h, rpcMethod, rpcParams);
+      assert.equal(r.ok, true, `[${syncKind} ${caseLabel}] RPC should succeed`);
+      const remObs = h.getKv().pending_ai_revocations['p-p11']?.obligations || [];
+      if (shouldSettle) {
+        assert.equal(remObs.some((o) => o.id === 'ob-tgt-b'), false, `[${syncKind} ${caseLabel}] Pre-list targeted ob-tgt-b MUST settle when sn-B is terminal deleted under coverageComplete:true`);
+        if (caseLabel === 'only-deleted-B-no-online-A-complete') {
+          assert.equal(remObs.some((o) => o.id === 'ob-late-after-list'), true, `[${syncKind} ${caseLabel}] Post-list ob-late-after-list MUST NOT be settled by stale list even when running.length===0`);
+        }
+      } else {
+        assert.equal(remObs.some((o) => o.id === 'ob-tgt-b'), true, `[${syncKind} ${caseLabel}] filtered:true MUST veto settlement of targeted ob-tgt-b`);
+      }
+    }
+  }
+});
+
+test('v0.5.12 Group 4 (P1-3 MAX_SAFE_INTEGER counter overflow protection): gate (clearSeq/minKeyGen/nextIssuedKeyGen), pending_ai_revocations_seq (normal & [object Object] migration), hybrid_intent_gen, _kvRev, and host_inject_seq all fail closed with COUNTER_OVERFLOW and 0 KV writes', async () => {
+  const MAX = Number.MAX_SAFE_INTEGER;
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v512-g4-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1-7: RPC-level boundary tests verifying errorCode === 'COUNTER_OVERFLOW' and 0 PUT /kv writes!
+  const overflowCases = [
+    [
+      'gate-clearSeq-overflow',
+      {
+        default_backend: 'cnb',
+        ai_key_push_gates: { default: { clearSeq: MAX, minKeyGen: 1, nextIssuedKeyGen: 1, lastVerifiedKeyGen: 1, blocked: false, pendingClear: null } },
+        profiles: [],
+      },
+      'ui/clear_ai_key',
+      { scope: 'default' },
+    ],
+    [
+      'gate-minKeyGen-overflow',
+      {
+        default_backend: 'cnb',
+        ai_key_push_gates: { default: { clearSeq: 1, minKeyGen: MAX, nextIssuedKeyGen: MAX, lastVerifiedKeyGen: 1, blocked: false, pendingClear: null } },
+        profiles: [],
+      },
+      'ui/clear_ai_key',
+      { scope: 'default' },
+    ],
+    [
+      'gate-nextIssuedKeyGen-overflow',
+      {
+        default_backend: 'cnb',
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        ai_key_push_gates: { default: { clearSeq: 1, minKeyGen: 1, nextIssuedKeyGen: MAX, lastVerifiedKeyGen: 1, blocked: false, pendingClear: null } },
+        profiles: [],
+      },
+      'ui/save_ai_config',
+      { global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat' }, apiKey: 'sk-overflow-test' },
+    ],
+    [
+      'obligation-seq-normal-overflow',
+      {
+        default_backend: 'cnb',
+        hybrid_mode_enabled: true,
+        pending_ai_revocations_seq: MAX,
+        pending_ai_revocations: {},
+        profiles: [{ id: 'p-ovf', label: 'Ovf', backend: 'cnb', repo: 'acme/ovf', branch: 'main', port: 18866 }],
+      },
+      'ui/update_preferences',
+      { hybrid_mode_enabled: false },
+    ],
+    [
+      'obligation-seq-legacy-object-key-overflow',
+      {
+        default_backend: 'cnb',
+        pending_ai_revocations_seq: MAX,
+        pending_ai_revocations: { '[object Object]': { scope: 'all', reason: 'legacy-bad' } },
+        profiles: [{ id: 'p-ovf-leg', label: 'OvfLeg', backend: 'cnb', repo: 'acme/ovf', branch: 'main', port: 18866 }],
+      },
+      'ui/update_preferences',
+      { auto_overlay: false },
+    ],
+    [
+      'hybrid-intent-gen-overflow',
+      {
+        default_backend: 'cnb',
+        hybrid_mode_enabled: true,
+        hybrid_intent_gen: MAX,
+        profiles: [],
+      },
+      'ui/update_preferences',
+      { hybrid_mode_enabled: false },
+    ],
+    [
+      'kv-rev-overflow',
+      {
+        _kvRev: MAX,
+        default_backend: 'cnb',
+        auto_overlay: true,
+        profiles: [],
+      },
+      'ui/update_preferences',
+      { auto_overlay: false },
+    ],
+  ];
+
+  for (const [label, kvInitial, method, params] of overflowCases) {
+    let kvPuts = 0;
+    let workerKeyOps = 0;
+    const h = createBrainHarness({
+      kvInitial,
+      kvFetchOverride: async (init) => {
+        if (init.method === 'PUT') kvPuts += 1;
+        return null;
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/clear_chat_api_key' || req.method === 'vault/set_chat_api_key') {
+          workerKeyOps += 1;
+        }
+        return { ok: true, result: { ok: true } };
+      },
+    });
+    const r = await rpcOf(h, method, params);
+    assert.equal(r.ok, false, `[${label}] MUST reject at MAX_SAFE_INTEGER`);
+    assert.equal(r.errorCode, 'COUNTER_OVERFLOW', `[${label}] MUST reject with COUNTER_OVERFLOW`);
+    assert.equal(kvPuts, 0, `[${label}] MUST perform 0 PUT /kv writes`);
+    assert.equal(workerKeyOps, 0, `[${label}] MUST perform 0 Worker clear/set calls`);
+  }
+
+  // 8: host_inject_seq at MAX_SAFE_INTEGER during AI injection -> rejects COUNTER_OVERFLOW with 0 KV writes & 0 push_chat_config!
+  {
+    let kvPuts = 0;
+    let pushCalls = 0;
+    const hInj = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-hinj',
+        hybrid_mode_enabled: true,
+        host_inject_seq: MAX,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        profiles: [{ id: 'p-hinj', label: 'HInj', backend: 'cnb', repo: 'acme/hinj', branch: 'main', port: 18866 }],
+      },
+      kvFetchOverride: async (init) => {
+        if (init.method === 'PUT') kvPuts += 1;
+        return null;
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+        if (req.method === 'vault/push_chat_config') { pushCalls += 1; return { ok: true, result: { ok: true, injected: true } }; }
+        return { ok: true, result: { ok: true } };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-hinj', slug: 'acme/hinj', branch: 'main', status: 'running', business_id: 'biz-hinj' }], total: 1, has_more: false }) };
+        }
+        if (u.endsWith('/viewer-ticket') && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.hinj', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.hinj' }) };
+        }
+        if (u.endsWith('/runtime/mode')) {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-hinj', modeEpoch: 1 } }) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const rInj = await rpcOf(hInj, 'ui/sync_hybrid_and_ai', { profile: 'p-hinj', syncMode: false, syncAi: true, forceAi: true });
+    assert.equal(rInj.ok, true);
+    assert.equal(rInj.result.ok, false);
+    assert.equal(rInj.result.failedInstances.some((f) => (f.errorCode || f.code) === 'COUNTER_OVERFLOW'), true, 'host_inject_seq overflow MUST report COUNTER_OVERFLOW');
+    assert.equal(kvPuts, 0, 'host_inject_seq overflow MUST perform 0 PUT /kv writes');
+    assert.equal(pushCalls, 0, 'host_inject_seq overflow MUST perform 0 vault/push_chat_config calls');
   }
 });

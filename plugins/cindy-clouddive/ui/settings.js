@@ -1,5 +1,5 @@
 /* global fetch, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.11
+// CloudDive Cindy Plugin Settings v0.5.12
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const deriveScopeSlug = shared.deriveScopeSlug;

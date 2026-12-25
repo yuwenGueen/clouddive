@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.11
+// CloudDive Cindy Plugin Brain v0.5.12
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.11';
+const PLUGIN_VERSION = '0.5.12';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -628,8 +628,25 @@ function sanitizeProfileForKv(raw) {
 }
 
 function normalizeNonNegInt(raw, fallback = 0) {
+  if (typeof raw === 'number' && (raw >= Number.MAX_SAFE_INTEGER || raw === Infinity)) {
+    return raw;
+  }
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+}
+
+function safeIncrementCounter(cur, name = 'counter') {
+  if (typeof cur !== 'number' || !Number.isSafeInteger(cur) || cur < 0 || cur >= Number.MAX_SAFE_INTEGER) {
+    throw new PluginError(
+      'COUNTER_OVERFLOW',
+      t(
+        `计数器 ${name} 已达安全整数上限或非法（value=${String(cur)}），按 Fail-Closed 策略拒绝递增。`,
+        `Counter '${name}' reached MAX_SAFE_INTEGER or is invalid (value=${String(cur)}); refusing increment fail-closed.`,
+      ),
+      { counter: name, value: cur, maxSafeInteger: Number.MAX_SAFE_INTEGER },
+    );
+  }
+  return cur + 1;
 }
 
 function isStrictPosSafeInt(raw) {
@@ -1009,7 +1026,7 @@ function sanitizePendingAiRevocations(raw, profiles = null, seqRef = null) {
     for (const p of matched) {
       const pid = String(p?.id || '').trim().slice(0, 64);
       if (isInvalidPendingProfileId(pid)) continue;
-      localSeq.seq += 1;
+      localSeq.seq = safeIncrementCounter(localSeq.seq, 'pending_ai_revocations_seq');
       const migOb = normalizeSingleObligation(
         {
           id: `legacy-migrated-${pid}-g${localSeq.seq}`,
@@ -1468,7 +1485,7 @@ function applyPendingRevocationsOnDraft(
 
     const existingObs = Array.isArray(nextMap[pid]?.obligations) ? [...nextMap[pid].obligations] : [];
     const maxProfileGen = existingObs.reduce((acc, ob) => Math.max(acc, ob.gen || 0), 0);
-    seq = Math.max(seq, maxProfileGen) + 1;
+    seq = safeIncrementCounter(Math.max(seq, maxProfileGen), 'pending_ai_revocations_seq');
     const obKind =
       sanitizeSingleLineText((isObj && rawItem.kind) || kind || '', 64) ||
       (parsedFence.revokeFence.mode === 'source-key-gen' ? 'key-clear' : 'disable-seq');
@@ -1508,8 +1525,9 @@ function applyKeyPushGateBlockOnDraft(draft, aiScope, reason = 'key-cleared') {
   const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
   // Intercept corrupt gate fields or corrupt/mismatched pendingClear BEFORE any clearSeq increment or KV write!
   assertGateAndPendingClearHealthy(prev, cleanScope, 'clear-increment');
-  const nextClearSeq = (prev.clearSeq || 0) + 1;
-  const nextMinKeyGen = Math.max(prev.minKeyGen || 0, prev.nextIssuedKeyGen || 0, prev.lastVerifiedKeyGen || 0) + 1;
+  const nextClearSeq = safeIncrementCounter(prev.clearSeq || 0, `ai_key_push_gates[${cleanScope}].clearSeq`);
+  const baseKeyGen = Math.max(prev.minKeyGen || 0, prev.nextIssuedKeyGen || 0, prev.lastVerifiedKeyGen || 0);
+  const nextMinKeyGen = safeIncrementCounter(baseKeyGen, `ai_key_push_gates[${cleanScope}].minKeyGen`);
   gates[cleanScope] = {
     clearSeq: nextClearSeq,
     minKeyGen: nextMinKeyGen,
@@ -1673,7 +1691,8 @@ async function saveChatApiKeyWithFence({
     startClearSeq = latestPrev.clearSeq || 0;
     startMinKeyGen = latestPrev.minKeyGen || 0;
     pendingClearToReplay = draftPcCheck.state === 'valid' ? { ...draftPcCheck.value } : null;
-    issuedKeyGen = Math.max(latestPrev.nextIssuedKeyGen || 0, latestPrev.lastVerifiedKeyGen || 0, latestPrev.minKeyGen || 0) + 1;
+    const baseIssuedGen = Math.max(latestPrev.nextIssuedKeyGen || 0, latestPrev.lastVerifiedKeyGen || 0, latestPrev.minKeyGen || 0);
+    issuedKeyGen = safeIncrementCounter(baseIssuedGen, `ai_key_push_gates[${cleanScope}].nextIssuedKeyGen`);
     draftGates[cleanScope] = {
       ...latestPrev,
       nextIssuedKeyGen: issuedKeyGen,
@@ -2403,7 +2422,18 @@ async function writeKvConfigUnlocked(nextCfg, { expectedRev = undefined, lockHan
   //   - `expectedRev` (param) / `prevRev`: previous revision `r` (sent in X-CloudDive-Expected-Rev & stored as pendingPut.previousRev)
   //   - `nextRev`: target new revision `r + 1` (written to safeCfg._kvRev & stored as pendingPut.expectedRev)
   //   - Read-only GET /kv reconciliation ALWAYS strictly verifies `GET._kvRev === nextRev && GET._kvWriteId === writeId`!
-  const nextRev = normalizeNonNegInt(nextCfg?._kvRev, 0);
+  const rawNextRev = nextCfg?._kvRev;
+  if (rawNextRev !== undefined && (typeof rawNextRev !== 'number' || !Number.isSafeInteger(rawNextRev) || rawNextRev < 0)) {
+    throw new PluginError(
+      'COUNTER_OVERFLOW',
+      t(
+        `KV 版本号 _kvRev 超出安全整数范围或非法（value=${String(rawNextRev)}），已拒绝写入。`,
+        `KV revision _kvRev exceeds MAX_SAFE_INTEGER or is invalid (value=${String(rawNextRev)}); refusing write.`,
+      ),
+      { counter: '_kvRev', value: rawNextRev, maxSafeInteger: Number.MAX_SAFE_INTEGER },
+    );
+  }
+  const nextRev = rawNextRev === undefined ? 0 : rawNextRev;
   const prevRev = typeof expectedRev === 'number' && Number.isSafeInteger(expectedRev) && expectedRev >= 0 ? expectedRev : nextRev;
   const writeId = generateKvWriteId();
   const safeCfg = {
@@ -2868,7 +2898,7 @@ async function writeKvConfig(nextCfg) {
   return runKvSerialized(() =>
     withCrossVmKvLock((lockHandle) => {
       const prevRev = normalizeNonNegInt(nextCfg?._kvRev, 0);
-      const nextRev = prevRev + 1;
+      const nextRev = safeIncrementCounter(prevRev, '_kvRev');
       return writeKvConfigUnlocked({ ...nextCfg, _kvRev: nextRev }, { expectedRev: prevRev, lockHandle });
     }),
   );
@@ -2881,7 +2911,8 @@ async function mutateKvConfig(mutatorFn) {
       const readRev = normalizeNonNegInt(latest._kvRev, 0);
       const next = await mutatorFn(latest);
       if (next === null || next === undefined) return latest;
-      const nextRev = Math.max(readRev, normalizeNonNegInt(next._kvRev, 0)) + 1;
+      const baseRev = Math.max(readRev, normalizeNonNegInt(next._kvRev, 0));
+      const nextRev = safeIncrementCounter(baseRev, '_kvRev');
       return writeKvConfigUnlocked({ ...next, _kvRev: nextRev }, { expectedRev: readRev, lockHandle });
     }),
   );
@@ -3865,6 +3896,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
   let prevPagePromisedNext = false;
   let statusCoverageIncomplete = false;
   let statusCoverageReason = '';
+  let filtered = false;
 
   const isBusinessErrorPayload = (d) => {
     if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
@@ -4034,10 +4066,11 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
       break;
     }
 
-    // Detect if backend response explicitly indicates filtered/partial status despite includeAllStatuses=true
-    if (wantAllStatuses && res.data && typeof res.data === 'object') {
+    // Detect if backend response explicitly indicates filtered/partial status
+    if (res.data && typeof res.data === 'object') {
       const respFilter = String(res.data.status_filter ?? res.data.statusFilter ?? '').trim().toLowerCase();
-      if (res.data.filtered === true || (respFilter && respFilter !== 'all')) {
+      if (res.data.filtered === true || ((wantAllStatuses || isGithub) && respFilter && respFilter !== 'all')) {
+        filtered = true;
         statusCoverageIncomplete = true;
         statusCoverageReason = statusCoverageReason || `backend-filtered-status:${respFilter || 'filtered'}`;
       }
@@ -4175,6 +4208,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
   const unknownStatusSns = [];
   const conflictedSns = [];
   const ownershipInvalidSns = [];
+  const unclassifiable = [];
 
   for (const rec of recordsById.values()) {
     if (rec.conflicted) {
@@ -4186,15 +4220,26 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
     }
     if (rec.ownershipInvalid) {
       ownershipInvalidSns.push(rec.id);
+      unclassifiable.push(rec.id);
       statusCoverageIncomplete = true;
       statusCoverageReason = statusCoverageReason || rec.ownershipReason || `missing-ownership:${rec.id}`;
       // NEVER put ownership-invalid SN into `all`, `resumableOffline`, or `running`!
       continue;
     }
     if (!rec.belongsToTargetRepo) continue;
-    if (wantBranch && rec.rawBranch && rec.rawBranch !== wantBranch) continue;
-    if (wantAllStatuses && wantBranch && !rec.rawBranch) {
+    // GitHub P0-2: ANY entry lacking a valid non-empty git_status.ref (whether Available or Shutdown)
+    // is unclassifiable (sets coverageComplete = false) and MUST NEVER enter all/running/resumableOffline!
+    if (isGithub && !rec.rawBranch) {
       ownershipInvalidSns.push(rec.id);
+      unclassifiable.push(rec.id);
+      statusCoverageIncomplete = true;
+      statusCoverageReason = statusCoverageReason || `missing-branch:${rec.id}`;
+      continue;
+    }
+    if (wantBranch && rec.rawBranch && rec.rawBranch !== wantBranch) continue;
+    if (!isGithub && wantAllStatuses && wantBranch && !rec.rawBranch) {
+      ownershipInvalidSns.push(rec.id);
+      unclassifiable.push(rec.id);
       statusCoverageIncomplete = true;
       statusCoverageReason = statusCoverageReason || `missing-branch:${rec.id}`;
       continue;
@@ -4202,6 +4247,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
 
     if (rec.statusBucket === 'unknown') {
       unknownStatusSns.push(rec.id);
+      unclassifiable.push(rec.id);
       statusCoverageIncomplete = true;
       statusCoverageReason = statusCoverageReason || `unknown-instance-status:${rec.id}`;
       continue;
@@ -4226,7 +4272,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
       running.push({
         sn: rec.id,
         state: typeof item.state === 'string' ? item.state.trim() : '',
-        branch: rec.rawBranch || target.branch,
+        branch: rec.rawBranch,
         machine: item.machine?.name || '',
         cpus: item.machine?.cpus || null,
         location: item.location || '',
@@ -4250,7 +4296,12 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
   }
 
   const hasCoverageAnomalies =
-    unknownStatusSns.length > 0 || conflictedSns.length > 0 || ownershipInvalidSns.length > 0 || statusCoverageIncomplete;
+    filtered ||
+    unknownStatusSns.length > 0 ||
+    conflictedSns.length > 0 ||
+    ownershipInvalidSns.length > 0 ||
+    unclassifiable.length > 0 ||
+    statusCoverageIncomplete;
   const coverageComplete = Boolean(
     paginationComplete === true &&
       wantAllStatuses === true &&
@@ -4270,7 +4321,10 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
     deletedSns,
     unknownStatusSns,
     conflictedSns,
+    conflicts: conflictedSns,
     ownershipInvalidSns,
+    unclassifiable,
+    filtered,
     hasOfflineUnrevoked,
     paginationComplete,
     coverageComplete,
@@ -4751,6 +4805,7 @@ async function revokeHostManagedChatOnRunningProfiles(
         // If all targets of a targeted obligation reached terminal deleted/removed and coverageComplete === true, allow finalization!
         if (paginationComplete === true && coverageComplete === true && deletedSns.length > 0) {
           for (const ob of matchingListObs) {
+            if (!preListEligibleObs.has(`${p.id}:${ob.id}:${ob.gen}`)) continue;
             if (ob.fenceInvalid || ob.legacyPartialMissingSourceInjectSeq) continue;
             try {
               await finalizeObligationInKv(p.id, ob.id, ob.gen, {
@@ -5271,7 +5326,7 @@ async function pushChatConfigToGateway(
         };
         return null;
       }
-      allocatedInjectSeq = normalizeNonNegInt(latestCfg.host_inject_seq, 0) + 1;
+      allocatedInjectSeq = safeIncrementCounter(normalizeNonNegInt(latestCfg.host_inject_seq, 0), 'host_inject_seq');
       return { ...latestCfg, host_inject_seq: allocatedInjectSeq };
     });
     if (injectGateAborted) {
@@ -5440,6 +5495,26 @@ async function executeLockedInstanceSync(
       return isObligationPendingForSn(ob, w.sn);
     });
 
+    const obligationResults = [];
+    const settlementErrors = [];
+    let revocationRes = null;
+    let revokeFailed = false;
+    let anyRevokeAttempted = false;
+
+    const recordInstanceSettlementError = (ob, err) => {
+      const code = err instanceof PluginError ? err.code : (err?.code || 'KV_WRITE_FAILED');
+      const msg = err instanceof Error ? err.message : String(err);
+      settlementErrors.push({
+        profile: freshTarget.id,
+        sn: w.sn,
+        ...(ob?.id ? { obligationId: ob.id } : {}),
+        ...(ob?.gen !== undefined ? { gen: ob.gen } : {}),
+        code,
+        error: msg,
+      });
+      return { code, msg };
+    };
+
     // Cloud mode without an applicable pending/already-cleared disable-seq obligation:
     // inside cross-VM KV lock verify still cloud, freeze current host_inject_seq, and create a targeted disable-seq obligation!
     if (wantCloud && (syncMode || applicableObs.length === 0)) {
@@ -5451,31 +5526,33 @@ async function executeLockedInstanceSync(
           isObligationApplicableToSn(ob, w.sn),
       );
       if (!hasApplicableDisableSeq) {
-        const ensured = await ensureCloudDisableObligationInKv(freshTarget.id, w.sn, { reason: 'cloud-converge' });
-        if (ensured.abortedNotCloud) {
-          latestCfg = await readKvConfig();
-          wantCloud = latestCfg.hybrid_mode_enabled === false;
-          allObs = getProfileObligations(latestCfg, freshTarget.id);
-          applicableObs = allObs.filter((ob) => isObligationPendingForSn(ob, w.sn));
-        } else if (ensured.created) {
-          applicableObs = [...applicableObs, ensured.created].sort((a, b) => a.gen - b.gen);
-        } else if (ensured.existing && !ensured.skipAlreadyCleared && !applicableObs.some((o) => o.id === ensured.existing.id && o.gen === ensured.existing.gen)) {
-          applicableObs = [...applicableObs, ensured.existing].sort((a, b) => a.gen - b.gen);
+        try {
+          const ensured = await ensureCloudDisableObligationInKv(freshTarget.id, w.sn, { reason: 'cloud-converge' });
+          if (ensured.abortedNotCloud) {
+            latestCfg = await readKvConfig();
+            wantCloud = latestCfg.hybrid_mode_enabled === false;
+            allObs = getProfileObligations(latestCfg, freshTarget.id);
+            applicableObs = allObs.filter((ob) => isObligationPendingForSn(ob, w.sn));
+          } else if (ensured.created) {
+            applicableObs = [...applicableObs, ensured.created].sort((a, b) => a.gen - b.gen);
+          } else if (ensured.existing && !ensured.skipAlreadyCleared && !applicableObs.some((o) => o.id === ensured.existing.id && o.gen === ensured.existing.gen)) {
+            applicableObs = [...applicableObs, ensured.existing].sort((a, b) => a.gen - b.gen);
+          }
+        } catch (kvErr) {
+          const { code, msg } = recordInstanceSettlementError(null, kvErr);
+          revokeFailed = true;
+          latchBlock(code, msg, { revokeFailedFlag: true });
         }
       }
     }
 
-    const obligationResults = [];
-    let revocationRes = null;
-    let revokeFailed = false;
-    let anyRevokeAttempted = false;
-
-    // 2. Execute ALL applicable obligations sequentially (invalid/partial/failed obligations latch block,
-    //    yet remaining valid obligations STILL execute without being swallowed!).
+    // 2. Execute ALL applicable obligations sequentially (invalid/partial/failed/settlement-error obligations latch block
+    //    SYNCHRONOUSLY before any KV await and isolate KV errors per obligation, so remaining valid obligations STILL execute!).
     for (const ob of applicableObs) {
       if (ob.fenceInvalid === true) {
         revokeFailed = true;
         const errMsg = `Pending obligation '${ob.id}' (gen=${ob.gen}) has invalid/missing revokeFence (${ob.fenceInvalidReason || 'invalid'}); refusing unfenced clear.`;
+        latchBlock('REVOKE_FENCE_INVALID', errMsg, { revokeFailedFlag: true });
         obligationResults.push({
           obligationId: ob.id,
           gen: ob.gen,
@@ -5484,12 +5561,11 @@ async function executeLockedInstanceSync(
           code: 'REVOKE_FENCE_INVALID',
           error: errMsg,
         });
-        latchBlock('REVOKE_FENCE_INVALID', errMsg, { revokeFailedFlag: true });
         continue;
       }
 
       if (ob.legacyPartialMissingSourceInjectSeq === true) {
-        // Latch block immediately because the keyless half is unprovable and requires explicit operator recovery!
+        // Latch block synchronously BEFORE any await because the keyless half is unprovable and requires explicit operator recovery!
         const partialMsg = `Legacy obligation '${ob.id}' (gen=${ob.gen}) lacks maxSourceInjectSeq; keyless portion retained pending explicit recovery.`;
         latchBlock('LEGACY_PARTIAL_FENCE_REQUIRES_RECOVERY', partialMsg, { revokeFailedFlag: true });
         revokeFailed = true;
@@ -5515,7 +5591,12 @@ async function executeLockedInstanceSync(
             };
           }
           if (partialRv.ok && partialRv.keyedWatermarkRecorded === true) {
-            await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn, { keyedOnly: true });
+            try {
+              await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn, { keyedOnly: true });
+            } catch (kvErr) {
+              const { code, msg } = recordInstanceSettlementError(ob, kvErr);
+              latchBlock(code, msg, { revokeFailedFlag: true });
+            }
           }
         }
         obligationResults.push({
@@ -5557,6 +5638,13 @@ async function executeLockedInstanceSync(
         revokeFailed = true;
         const failCode = rv.code === 'GATEWAY_FENCE_UNSUPPORTED' ? 'GATEWAY_FENCE_UNSUPPORTED' : 'REVOCATION_FAILED';
         const failErr = rv.error || failCode;
+        latchBlock(failCode, failErr, { revokeFailedFlag: true });
+        try {
+          await recordObligationFailureInKv([{ profile: freshTarget.id, obligationId: ob.id, expectedGen: ob.gen, sn: w.sn }]);
+        } catch (kvErr) {
+          const { code, msg } = recordInstanceSettlementError(ob, kvErr);
+          latchBlock(code, msg, { revokeFailedFlag: true });
+        }
         obligationResults.push({
           obligationId: ob.id,
           gen: ob.gen,
@@ -5566,15 +5654,20 @@ async function executeLockedInstanceSync(
           error: failErr,
           weakReceipt: Boolean(rv.weakReceipt),
         });
-        latchBlock(failCode, failErr, { revokeFailedFlag: true });
-        await recordObligationFailureInKv([{ profile: freshTarget.id, obligationId: ob.id, expectedGen: ob.gen, sn: w.sn }]);
         continue;
       }
 
       if (rv.watermarkRecorded !== true) {
-        // Hard credential: missing or false watermarkRecorded -> DO NOT settle obligation, LATCH block!
+        // Hard credential: missing or false watermarkRecorded -> synchronously LATCH block before KV await, DO NOT settle!
         revokeFailed = true;
         const wmErr = `Revocation for obligation '${ob.id}' (gen=${ob.gen}) missing watermarkRecorded=true; refusing to settle.`;
+        latchBlock('WATERMARK_NOT_RECORDED', wmErr, { revokeFailedFlag: true });
+        try {
+          await recordObligationFailureInKv([{ profile: freshTarget.id, obligationId: ob.id, expectedGen: ob.gen, sn: w.sn }]);
+        } catch (kvErr) {
+          const { code, msg } = recordInstanceSettlementError(ob, kvErr);
+          latchBlock(code, msg, { revokeFailedFlag: true });
+        }
         obligationResults.push({
           obligationId: ob.id,
           gen: ob.gen,
@@ -5584,38 +5677,65 @@ async function executeLockedInstanceSync(
           code: 'WATERMARK_NOT_RECORDED',
           error: wmErr,
         });
-        latchBlock('WATERMARK_NOT_RECORDED', wmErr, { revokeFailedFlag: true });
-        await recordObligationFailureInKv([{ profile: freshTarget.id, obligationId: ob.id, expectedGen: ob.gen, sn: w.sn }]);
         continue;
       }
 
-      // rv.ok === true && rv.watermarkRecorded === true -> settle THIS obligation for w.sn in KV!
-      await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn, { verifiedWatermarkReceipt: true });
-
       if (rv.staleRevokeIgnored === true) {
-        // P0-7: settle THIS obligation individually, DO NOT advance expectedEpoch, and UNCONDITIONALLY LATCH block
-        // for this round (across ALL sync modes, including ordinary hybrid sync) while continuing remaining valid obligations!
-        obligationResults.push({
-          obligationId: ob.id,
-          gen: ob.gen,
-          ok: true,
-          settled: true,
-          cleared: false,
-          staleRevokeIgnored: true,
-          watermarkRecorded: true,
-          ...(rv.reason ? { reason: rv.reason } : {}),
-          modeBootId: rv.modeBootId,
-          modeEpoch: rv.modeEpoch,
-        });
+        // P0-7: SYNCHRONOUSLY LATCH block BEFORE awaiting KV settlement, isolate KV errors per obligation,
+        // never count failed KV write as settled, and NEVER abort the loop so later valid obligations still execute!
         latchBlock(
           'MODE_EPOCH_DRIFT_DURING_REVOKE',
           `Revocation returned staleRevokeIgnored=true (reason=${rv.reason || 'stale'}); refusing to proceed with mode write or host injection.`,
           { conflict: true },
         );
+        let settledInKv = false;
+        let kvSettlementErr = null;
+        try {
+          await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn, { verifiedWatermarkReceipt: true });
+          settledInKv = true;
+        } catch (kvErr) {
+          kvSettlementErr = recordInstanceSettlementError(ob, kvErr);
+          revokeFailed = true;
+          latchBlock(kvSettlementErr.code, kvSettlementErr.msg, { revokeFailedFlag: true });
+        }
+        if (settledInKv) {
+          obligationResults.push({
+            obligationId: ob.id,
+            gen: ob.gen,
+            ok: true,
+            settled: true,
+            cleared: false,
+            staleRevokeIgnored: true,
+            watermarkRecorded: true,
+            ...(rv.reason ? { reason: rv.reason } : {}),
+            modeBootId: rv.modeBootId,
+            modeEpoch: rv.modeEpoch,
+          });
+        } else {
+          obligationResults.push({
+            obligationId: ob.id,
+            gen: ob.gen,
+            ok: false,
+            settled: false,
+            cleared: false,
+            staleRevokeIgnored: true,
+            watermarkRecorded: true,
+            settlementError: true,
+            code: kvSettlementErr.code,
+            error: kvSettlementErr.msg,
+            ...(rv.reason ? { reason: rv.reason } : {}),
+            modeBootId: rv.modeBootId,
+            modeEpoch: rv.modeEpoch,
+          });
+        }
         continue;
       }
 
-      // Non-stale with watermarkRecorded === true (covers both cleared: true AND effective no-op cleared: false!)
+      // Non-stale with watermarkRecorded === true (covers both cleared: true AND effective no-op cleared: false!):
+      // Check baseline epoch continuity & latch synchronously BEFORE awaiting KV settlement!
+      let stepAdvancedFence = false;
+      let nextFenceBootId = '';
+      let nextFenceModeEpoch = undefined;
       if (immutableBaseline) {
         const exactNextStep =
           expectedEpoch !== null &&
@@ -5628,31 +5748,61 @@ async function executeLockedInstanceSync(
             { conflict: true },
           );
         } else {
-          // Exact continuous step E -> E+1 -> E+2!
           expectedEpoch += 1;
-          if (!writeAndInjectBlocked) {
-            fenceBootId = rv.modeBootId;
-            fenceModeEpoch = expectedEpoch;
-            fenceHostMode = '';
-          }
+          stepAdvancedFence = true;
+          nextFenceBootId = rv.modeBootId;
+          nextFenceModeEpoch = expectedEpoch;
         }
-      } else if (!writeAndInjectBlocked) {
-        fenceBootId = rv.modeBootId;
-        fenceModeEpoch = rv.modeEpoch;
-        fenceHostMode = '';
+      } else {
+        stepAdvancedFence = true;
+        nextFenceBootId = rv.modeBootId;
+        nextFenceModeEpoch = rv.modeEpoch;
       }
 
-      obligationResults.push({
-        obligationId: ob.id,
-        gen: ob.gen,
-        ok: true,
-        settled: true,
-        cleared: rv.cleared,
-        staleRevokeIgnored: false,
-        watermarkRecorded: true,
-        modeBootId: rv.modeBootId,
-        modeEpoch: rv.modeEpoch,
-      });
+      let settledInKv = false;
+      let kvSettlementErr = null;
+      try {
+        await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn, { verifiedWatermarkReceipt: true });
+        settledInKv = true;
+      } catch (kvErr) {
+        kvSettlementErr = recordInstanceSettlementError(ob, kvErr);
+        revokeFailed = true;
+        latchBlock(kvSettlementErr.code, kvSettlementErr.msg, { revokeFailedFlag: true });
+      }
+
+      if (settledInKv) {
+        if (stepAdvancedFence && !writeAndInjectBlocked) {
+          fenceBootId = nextFenceBootId;
+          fenceModeEpoch = nextFenceModeEpoch;
+          fenceHostMode = '';
+        }
+        obligationResults.push({
+          obligationId: ob.id,
+          gen: ob.gen,
+          ok: true,
+          settled: true,
+          cleared: rv.cleared,
+          staleRevokeIgnored: false,
+          watermarkRecorded: true,
+          modeBootId: rv.modeBootId,
+          modeEpoch: rv.modeEpoch,
+        });
+      } else {
+        obligationResults.push({
+          obligationId: ob.id,
+          gen: ob.gen,
+          ok: false,
+          settled: false,
+          cleared: rv.cleared,
+          staleRevokeIgnored: false,
+          watermarkRecorded: true,
+          settlementError: true,
+          code: kvSettlementErr.code,
+          error: kvSettlementErr.msg,
+          modeBootId: rv.modeBootId,
+          modeEpoch: rv.modeEpoch,
+        });
+      }
     }
 
     if (obligationResults.length > 0) {
@@ -5969,6 +6119,7 @@ async function executeLockedInstanceSync(
       overlayRes,
       revocationRes,
       obligationResults,
+      settlementErrors,
       revokeFailed,
       writeAndInjectBlocked,
       modeRes,
@@ -6076,6 +6227,33 @@ async function syncRunningProfilesHybridAndAi(
             }
           }
         }
+        // P1-1: Even when running.length === 0 (e.g. only deleted B, no online A), settle pre-list eligible obligations
+        // under coverageComplete === true via finalizeObligationInKv without relaxing preListEligibleObs!
+        if (paginationComplete === true && coverageComplete === true && deletedSns.length > 0) {
+          for (const ob of startObs) {
+            if (!preListEligibleObs.has(`${p.id}:${ob.id}:${ob.gen}`)) continue;
+            if (ob.fenceInvalid || ob.legacyPartialMissingSourceInjectSeq) continue;
+            try {
+              await finalizeObligationInKv(p.id, ob.id, ob.gen, {
+                hasOfflineUnrevoked,
+                paginationComplete: true,
+                coverageComplete: true,
+                runningSns: [],
+                succeededSns: [],
+                offlineSns,
+                deletedSns,
+                failedCount: 0,
+              });
+            } catch (kvErr) {
+              const msg = kvErr instanceof Error ? kvErr.message : String(kvErr);
+              const code = kvErr instanceof PluginError ? kvErr.code : 'KV_WRITE_FAILED';
+              settlementErrors.push({ profile: p.id, code, error: msg });
+              errors.push(`${p.id} (settlement): ${msg}`);
+              failedInstances.push({ profile: p.id, kind: 'settlement', code, error: msg });
+              failedRevocations.push({ profile: p.id, code, error: msg });
+            }
+          }
+        }
         continue;
       }
       if (offlineSns.length > 0 && syncMode && freshInitCfg.hybrid_mode_enabled === false) {
@@ -6129,6 +6307,7 @@ async function syncRunningProfilesHybridAndAi(
           startHybridIntentGen,
           explicitHybridEnable,
         });
+        const seenSettlementObKeys = new Set();
         for (const obRes of step.obligationResults || []) {
           const k = obligationKey(obRes.obligationId, obRes.gen);
           if (!touchedObs.has(k)) {
@@ -6149,6 +6328,7 @@ async function syncRunningProfilesHybridAndAi(
             });
           } else {
             perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
+            if (obRes.settlementError) seenSettlementObKeys.add(k);
             const revErr = obRes.error || 'Revocation failed';
             failedRevocations.push({
               profile: p.id,
@@ -6158,13 +6338,35 @@ async function syncRunningProfilesHybridAndAi(
               ...(obRes.code ? { code: obRes.code } : {}),
               error: revErr,
             });
-            errors.push(`${p.id} (revoke): ${revErr}`);
+            errors.push(`${p.id} (${obRes.settlementError ? 'settlement' : 'revoke'}): ${revErr}`);
             failedInstances.push({
               profile: p.id,
               sn: w.sn,
-              kind: 'revoke',
+              kind: obRes.settlementError ? 'settlement' : 'revoke',
               ...(obRes.code ? { code: obRes.code } : {}),
               error: revErr,
+            });
+          }
+        }
+        for (const se of step.settlementErrors || []) {
+          settlementErrors.push(se);
+          const seKey = se.obligationId && se.gen !== undefined ? obligationKey(se.obligationId, se.gen) : '';
+          if (!seKey || !seenSettlementObKeys.has(seKey)) {
+            errors.push(`${p.id} (settlement): ${se.error}`);
+            failedInstances.push({
+              profile: p.id,
+              ...(se.sn ? { sn: se.sn } : {}),
+              kind: 'settlement',
+              code: se.code,
+              error: se.error,
+            });
+            failedRevocations.push({
+              profile: p.id,
+              ...(se.sn ? { sn: se.sn } : {}),
+              ...(se.obligationId ? { obligationId: se.obligationId } : {}),
+              ...(se.gen !== undefined ? { gen: se.gen } : {}),
+              code: se.code,
+              error: se.error,
             });
           }
         }
@@ -10265,13 +10467,17 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     running,
     resumableOffline = [],
     conflictedSns = [],
+    conflicts = [],
     ownershipInvalidSns = [],
     unknownStatusSns = [],
+    unclassifiable = [],
+    filtered = false,
     paginationComplete,
+    coverageComplete,
     paginationReason,
     paginationError,
     coverageReason,
-  } = await listRunningWorkspaces(target, callId);
+  } = await listRunningWorkspaces(target, callId, target.backend === 'github' ? { includeAllStatuses: true } : {});
 
   const assertGithubCodespaceDetailMatches = (detail, expectedSn, targetRepo, targetBranch, { stage = 'detail', requireFields = true } = {}) => {
     if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
@@ -10331,6 +10537,44 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   let webideUrl = '';
   let chosenMachine = '';
   let specSyncNote = '';
+
+  // P0-2 (GitHub only): mandatory full-status integrity pre-check BEFORE selecting running, resumableOffline, or cold-creating!
+  // Strictly scoped to GitHub so CNB default non-all-status listing (coverageComplete === false) is never falsely rejected.
+  if (
+    target.backend === 'github' &&
+    !(coverageComplete === true && !filtered && conflicts.length === 0 && unclassifiable.length === 0)
+  ) {
+    const detailReason =
+      coverageReason ||
+      paginationError ||
+      paginationReason ||
+      (filtered
+        ? 'filtered-response'
+        : conflicts.length > 0
+          ? `conflicted=${conflicts.join(',')}`
+          : unclassifiable.length > 0
+            ? `unclassifiable=${unclassifiable.join(',')}`
+            : 'coverage-incomplete');
+    throw new PluginError(
+      'WORKSPACE_LIST_INTEGRITY_ERROR',
+      t(
+        `安全拦截：GitHub 全状态实例清单存在过滤、缺分支、冲突、归属不符或分页异常（${detailReason}），已中止复用/恢复/冷启建机以避免误操作。`,
+        `SAFETY REFUSAL: GitHub full-status workspace list failed integrity pre-check (${detailReason}); aborting before selecting running/offline or cold-creating.`,
+      ),
+      {
+        conflictedSns,
+        conflicts,
+        ownershipInvalidSns,
+        unknownStatusSns,
+        unclassifiable,
+        filtered,
+        paginationComplete,
+        coverageComplete,
+        paginationReason,
+        coverageReason,
+      },
+    );
+  }
 
   const hasListIntegrityProblem = Boolean(
     paginationComplete !== true ||
@@ -12512,7 +12756,7 @@ async function handleUiRpc(msg) {
         if (typeof input.hybrid_mode_enabled === 'boolean') {
           if ((draft.hybrid_mode_enabled !== false) !== input.hybrid_mode_enabled) {
             changedKeys.push('hybrid_mode_enabled');
-            draft.hybrid_intent_gen = normalizeNonNegInt(draft.hybrid_intent_gen, 0) + 1;
+            draft.hybrid_intent_gen = safeIncrementCounter(normalizeNonNegInt(draft.hybrid_intent_gen, 0), 'hybrid_intent_gen');
           }
           draft.hybrid_mode_enabled = input.hybrid_mode_enabled;
         }
@@ -12628,9 +12872,7 @@ async function handleUiRpc(msg) {
             const preListCfg = await readKvConfig();
             const preListObsForP = getProfileObligations(preListCfg, p.id);
             const preListEligibleObs = new Set(preListObsForP.map((ob) => `${p.id}:${ob.id}:${ob.gen}`));
-            if (createdForP.length === 0) {
-              startObsForP = preListObsForP.map((o) => ({ id: o.id, gen: o.gen }));
-            }
+            startObsForP = preListObsForP.map((o) => ({ id: o.id, gen: o.gen }));
             const target = resolveTargetProfile(preListCfg, { profile: p.id });
             const {
               running,
@@ -12677,6 +12919,34 @@ async function handleUiRpc(msg) {
                     }
                   } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
                     ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+                  }
+                }
+              }
+              // P1-1: Even when running.length === 0 (e.g. only deleted B, no online A), settle pre-list eligible obligations
+              // under coverageComplete === true via finalizeObligationInKv without relaxing preListEligibleObs!
+              if (paginationComplete === true && coverageComplete === true && deletedSns.length > 0) {
+                for (const ob of preListObsForP) {
+                  if (!preListEligibleObs.has(`${p.id}:${ob.id}:${ob.gen}`)) continue;
+                  if (ob.fenceInvalid || ob.legacyPartialMissingSourceInjectSeq) continue;
+                  try {
+                    await finalizeObligationInKv(p.id, ob.id, ob.gen, {
+                      hasOfflineUnrevoked,
+                      paginationComplete: true,
+                      coverageComplete: true,
+                      runningSns: [],
+                      succeededSns: [],
+                      offlineSns,
+                      deletedSns,
+                      failedCount: 0,
+                    });
+                  } catch (kvErr) {
+                    const msg = kvErr instanceof Error ? kvErr.message : String(kvErr);
+                    const code = kvErr instanceof PluginError ? kvErr.code : 'KV_WRITE_FAILED';
+                    settlementErrors.push({ profile: p.id, code, error: msg });
+                    failedInstances.push({ profile: p.id, kind: 'settlement', code, error: msg });
+                    const revObj = ensureRevocationTracker();
+                    revObj.ok = false;
+                    revObj.failedRevocations.push({ profile: p.id, code, error: msg });
                   }
                 }
               }
@@ -12747,6 +13017,7 @@ async function handleUiRpc(msg) {
                   });
                 }
               }
+              const seenSettlementObKeys = new Set();
               for (const obRes of step.obligationResults || []) {
                 const k = obligationKey(obRes.obligationId, obRes.gen);
                 if (!touchedObs.has(k)) {
@@ -12768,6 +13039,7 @@ async function handleUiRpc(msg) {
                   });
                 } else {
                   perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
+                  if (obRes.settlementError) seenSettlementObKeys.add(k);
                   const revErr = obRes.error || 'Revocation failed (kept memory-only locked)';
                   revObj.ok = false;
                   revObj.failedRevocations.push({
@@ -12781,9 +13053,32 @@ async function handleUiRpc(msg) {
                   failedInstances.push({
                     profile: p.id,
                     sn: w.sn,
-                    kind: 'revoke',
+                    kind: obRes.settlementError ? 'settlement' : 'revoke',
                     ...(obRes.code ? { code: obRes.code } : {}),
                     error: revErr,
+                  });
+                }
+              }
+              for (const se of step.settlementErrors || []) {
+                settlementErrors.push(se);
+                const seKey = se.obligationId && se.gen !== undefined ? obligationKey(se.obligationId, se.gen) : '';
+                if (!seKey || !seenSettlementObKeys.has(seKey)) {
+                  failedInstances.push({
+                    profile: p.id,
+                    ...(se.sn ? { sn: se.sn } : {}),
+                    kind: 'settlement',
+                    code: se.code,
+                    error: se.error,
+                  });
+                  const revObj = ensureRevocationTracker();
+                  revObj.ok = false;
+                  revObj.failedRevocations.push({
+                    profile: p.id,
+                    ...(se.sn ? { sn: se.sn } : {}),
+                    ...(se.obligationId ? { obligationId: se.obligationId } : {}),
+                    ...(se.gen !== undefined ? { gen: se.gen } : {}),
+                    code: se.code,
+                    error: se.error,
                   });
                 }
               }
@@ -12887,6 +13182,10 @@ async function handleUiRpc(msg) {
           }
         }
         if (settlementErrors.length > 0) {
+          if (revocation) {
+            revocation.ok = false;
+            revocation.settlementErrors = settlementErrors;
+          }
           throw new PluginError(
             settlementErrors[0].code || 'KV_WRITE_FAILED',
             settlementErrors[0].error || 'Settlement KV write failed',

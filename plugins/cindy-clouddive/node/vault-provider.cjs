@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.11)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.12)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.11';
+const DEFAULT_PLUGIN_VERSION = '0.5.12';
 const FSYNC_UNSUPPORTED_CODES = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
@@ -2428,6 +2428,9 @@ async function acquireKvLock({
         throw makeError('VAULT_KV_LOCK_BUSY', 'Cross-VM KV mutex lock timed out while waiting for active holder; retry shortly.');
       }
       const delayMs = Math.min(35, 5 + attempt * 2, Math.max(1, notAfter - nowMs));
+      if (typeof _testHooks?.onRetryWait === 'function') {
+        _testHooks.onRetryWait({ attempt, lockId: myLockId, delayMs });
+      }
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
