@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.5
+// CloudDive Cindy Plugin Brain v0.5.6
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.5';
+const PLUGIN_VERSION = '0.5.6';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -33,6 +33,8 @@ const GATEWAY_URL_RE = /^https:\/\/[a-z0-9-]+(?:\.cnb\.run|\.app\.github\.dev)$/
 const VALID_TASK_KINDS = new Set(['chat', 'im', 'scheduler', 'companion', 'orca_lead', 'orca_worker', 'plugin_task', 'learn']);
 const ALLOWED_AI_PROVIDERS = new Set(['qwen', 'deepseek', 'ark', 'zhipu', 'openai', 'gemini', 'openrouter', 'cnb', 'custom']);
 const ALLOWED_AI_OVERRIDE_MODES = new Set(['inherit-global', 'isolated-custom', 'disabled']);
+const PROTECTED_CHAT_SECRET_KEYS = new Set(['chat_api_key', 'chat_api_key_origin', 'chat_api_key_bundle']);
+const MAX_AI_BASE_URL_LENGTH = 512;
 const DEFAULT_GLOBAL_AI = Object.freeze({
   enabled: false,
   provider: 'qwen',
@@ -55,16 +57,154 @@ const DEFAULT_SETTINGS = {
   hybrid_compact_bar: true,
   global_ai: { ...DEFAULT_GLOBAL_AI },
   pending_ai_revocations: {},
+  ai_key_push_gates: {},
   defaultProfileId: '',
   profiles: [],
 };
 
-// In-memory card, RPC & statusbar state
+// In-memory card, RPC, per-instance mutex, active init lock & statusbar state
 const cardContexts = new Map();
 const recentRpcIds = new Set();
 const restartRequiredProfiles = new Set(); // profileId -> true when CPU/machine spec updated while running
+const instanceOperationLocks = new Map(); // canonical instance key -> Promise chain tail
+const activeInitOps = new Set(); // isolated vaultScope currently running opInitRepo
 let currentLocale = 'zh-CN';
 let lastStatusbarSummary = { running: false, backend: '', label: '' };
+
+function isValidModeBootId(raw) {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  return s.length > 0 && s.length <= 128 && !/[\r\n\x00-\x1f\x7f\s]/.test(s);
+}
+
+function isValidModeEpoch(raw) {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0;
+}
+
+function buildInstanceLockKey(target, sn = '', baseUrl = '') {
+  const backend = target?.backend === 'github' ? 'github' : 'cnb';
+  const normRepo = String(target?.repo || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+  const cleanSn = String(sn || '').trim();
+  const normBase = String(baseUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+  return `${backend}::${normRepo}::${cleanSn || normBase || 'default'}`;
+}
+
+function withInstanceLock(lockKey, fn) {
+  const key = String(lockKey || 'default');
+  const prev = instanceOperationLocks.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => {
+      if (instanceOperationLocks.get(key) === cleanup) instanceOperationLocks.delete(key);
+    },
+    () => {
+      if (instanceOperationLocks.get(key) === cleanup) instanceOperationLocks.delete(key);
+    },
+  );
+  instanceOperationLocks.set(key, cleanup);
+  return next;
+}
+
+function assertNotProtectedChatKey(rawKey) {
+  const k = String(rawKey ?? '').trim().toLowerCase();
+  if (PROTECTED_CHAT_SECRET_KEYS.has(k)) {
+    throw new PluginError(
+      'VAULT_PROTECTED_KEY_USE_DEDICATED_API',
+      t(
+        `键名「${k}」为受保护的 AI 模型密钥，请使用专用的模型密钥保存/清除接口，禁止通过通用 Vault 键写入或删除。`,
+        `Key '${k}' is a protected AI chat secret; use the dedicated chat API key endpoints instead of generic Vault secret operations.`,
+      ),
+    );
+  }
+  return k;
+}
+
+function validateStrictAiBaseUrl(raw, { allowEmpty = false, emptyErrorCode = 'INVALID_AI_BASE_URL' } = {}) {
+  if (raw === undefined || raw === null) {
+    if (allowEmpty) return '';
+    throw new PluginError(emptyErrorCode, t('AI 接口地址（baseUrl）不能为空。', 'AI baseUrl is required.'));
+  }
+  if (typeof raw !== 'string') {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址（baseUrl）必须为字符串。', 'AI baseUrl must be a string.'));
+  }
+  if (raw.length === 0) {
+    if (allowEmpty) return '';
+    throw new PluginError(emptyErrorCode, t('AI 接口地址（baseUrl）不能为空。', 'AI baseUrl must be a non-empty http:// or https:// URL.'));
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址包含非法控制字符。', 'AI baseUrl must not contain control characters.'));
+  }
+  if (/\s/.test(raw)) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址不能包含空白字符。', 'AI baseUrl must not contain whitespace.'));
+  }
+  if (raw.length > MAX_AI_BASE_URL_LENGTH) {
+    throw new PluginError(
+      'INVALID_AI_BASE_URL',
+      t(`AI 接口地址长度超过上限（${MAX_AI_BASE_URL_LENGTH} 字符），拒绝静默截断。`, `AI baseUrl exceeds maximum length (${MAX_AI_BASE_URL_LENGTH} chars); refusing silent truncation.`),
+    );
+  }
+  if (raw.includes('?') || raw.includes('#')) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址不能包含查询参数（?）或锚点（#）。', 'AI baseUrl must not contain query (?) or hash (#) components.'));
+  }
+  if (/^https?:\/\/[^/]*@/i.test(raw)) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址禁止嵌入账密凭据（user:pass@）。', 'AI baseUrl must not embed credentials (user:pass@).'));
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址格式无效，须为 http:// 或 https:// 地址。', 'Invalid AI baseUrl format; expected http:// or https:// URL.'));
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new PluginError('INVALID_AI_BASE_URL', t(`AI 接口地址仅允许 http:// 或 https://（收到 ${parsed.protocol}）。`, `AI baseUrl must use http:// or https:// (got ${parsed.protocol}).`));
+  }
+  if (!parsed.hostname) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址缺少主机名。', 'AI baseUrl must include a hostname.'));
+  }
+  if (parsed.username || parsed.password) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址禁止嵌入凭据。', 'AI baseUrl must not embed credentials.'));
+  }
+  if (parsed.search || parsed.hash) {
+    throw new PluginError('INVALID_AI_BASE_URL', t('AI 接口地址不能包含 query 或 hash。', 'AI baseUrl must not contain query or hash.'));
+  }
+  const pathname = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
+  return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+}
+
+function validateMergedAiConfig(aiCfg, { apiKey = '', allowClearKeyBypass = false } = {}) {
+  if (allowClearKeyBypass) return { normalizedBaseUrl: undefined };
+  if (!aiCfg || typeof aiCfg !== 'object') return { normalizedBaseUrl: undefined };
+  if (aiCfg.mode === 'disabled' || aiCfg.mode === 'inherit-global') {
+    return { normalizedBaseUrl: undefined };
+  }
+  const provider = String(aiCfg.provider || '').trim().toLowerCase();
+  if (provider && !ALLOWED_AI_PROVIDERS.has(provider)) {
+    throw new PluginError('INVALID_ARGUMENT', t(`不支持的 AI 供应商「${provider}」。`, `Unsupported AI provider '${provider}'.`));
+  }
+  const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
+  if (provider === 'cnb' && cleanKey) {
+    throw new PluginError(
+      'CHAT_PROVIDER_NO_MANUAL_KEY',
+      t('CNB 内置 AI 使用流水线免费 Credits 自动鉴权，禁止保存手填 API Key。', "Provider 'cnb' uses built-in pipeline AI Credits and forbids saving a manual API key."),
+    );
+  }
+  const rawBase = aiCfg.baseUrl === undefined || aiCfg.baseUrl === null ? '' : aiCfg.baseUrl;
+  if (provider === 'custom') {
+    const normalizedBaseUrl = validateStrictAiBaseUrl(rawBase, {
+      allowEmpty: false,
+      emptyErrorCode: 'CUSTOM_BASE_URL_REQUIRED',
+    });
+    return { normalizedBaseUrl };
+  }
+  if (provider !== 'cnb' && typeof rawBase === 'string' && rawBase.length > 0) {
+    const normalizedBaseUrl = validateStrictAiBaseUrl(rawBase, { allowEmpty: false });
+    return { normalizedBaseUrl };
+  }
+  if (typeof rawBase !== 'string' && rawBase !== '') {
+    validateStrictAiBaseUrl(rawBase, { allowEmpty: false });
+  }
+  return { normalizedBaseUrl: '' };
+}
 
 function isEnglish() {
   return !/^zh\b/i.test(String(currentLocale || 'zh-CN'));
@@ -421,7 +561,7 @@ function sanitizeGlobalAiConfig(raw) {
   return {
     enabled: Boolean(src.enabled),
     provider,
-    baseUrl: sanitizeSingleLineText(src.baseUrl, 256),
+    baseUrl: sanitizeSingleLineText(src.baseUrl, MAX_AI_BASE_URL_LENGTH),
     model: sanitizeSingleLineText(src.model, 160),
     visionModel: sanitizeSingleLineText(src.visionModel, 160),
     injectOnBoot: src.injectOnBoot !== false,
@@ -440,7 +580,7 @@ function sanitizeProfileAiOverride(raw) {
   return {
     mode: 'isolated-custom',
     provider: ALLOWED_AI_PROVIDERS.has(prov) ? prov : DEFAULT_GLOBAL_AI.provider,
-    baseUrl: sanitizeSingleLineText(raw.baseUrl, 256),
+    baseUrl: sanitizeSingleLineText(raw.baseUrl, MAX_AI_BASE_URL_LENGTH),
     model: sanitizeSingleLineText(raw.model, 160),
     visionModel: sanitizeSingleLineText(raw.visionModel, 160),
     injectOnBoot: raw.injectOnBoot !== false,
@@ -469,21 +609,76 @@ function sanitizePendingAiRevocations(raw) {
     const pid = String(rawPid || '').trim().slice(0, 64);
     if (!pid || !val) continue;
     if (val === true) {
-      out[pid] = { scope: 'all', reason: 'revoke-pending', sns: [], updatedAt: Date.now() };
+      out[pid] = {
+        gen: 1,
+        scope: 'all',
+        allInstances: true,
+        targetSns: [],
+        clearedSns: [],
+        reason: 'revoke-pending',
+        updatedAt: Date.now(),
+      };
       continue;
     }
     if (typeof val !== 'object' || Array.isArray(val)) continue;
-    const sns = Array.isArray(val.sns)
-      ? [...new Set(val.sns.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 32)
+    // Support both v0.5.6 structured format (allInstances/targetSns/clearedSns/gen) and legacy prior format ({ sns }) without ANY 32-item truncation!
+    const hasNewFields =
+      Object.prototype.hasOwnProperty.call(val, 'allInstances') ||
+      Object.prototype.hasOwnProperty.call(val, 'targetSns') ||
+      Object.prototype.hasOwnProperty.call(val, 'clearedSns');
+    const rawTargets = Array.isArray(val.targetSns)
+      ? val.targetSns
+      : Array.isArray(val.sns)
+        ? val.sns
+        : [];
+    const targetSns = [...new Set(rawTargets.map((s) => String(s || '').trim()).filter(Boolean))];
+    const clearedSns = Array.isArray(val.clearedSns)
+      ? [...new Set(val.clearedSns.map((s) => String(s || '').trim()).filter(Boolean))]
       : [];
+    const allInstances = hasNewFields ? Boolean(val.allInstances) : targetSns.length === 0;
+    const gen = Number.isSafeInteger(Number(val.gen)) && Number(val.gen) >= 1 ? Number(val.gen) : 1;
     out[pid] = {
+      gen,
       scope: sanitizeSingleLineText(val.scope || 'all', 64) || 'all',
+      allInstances,
+      targetSns: allInstances ? [] : targetSns,
+      clearedSns,
       reason: sanitizeSingleLineText(val.reason || 'revoke-pending', 64) || 'revoke-pending',
-      sns,
       updatedAt: Number.isFinite(Number(val.updatedAt)) ? Number(val.updatedAt) : Date.now(),
     };
   }
   return out;
+}
+
+function sanitizeAiKeyPushGates(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [rawScope, val] of Object.entries(raw)) {
+    const scope = String(rawScope || '').trim().slice(0, 64);
+    if (!scope || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const minKeyGen = Number.isSafeInteger(Number(val.minKeyGen)) && Number(val.minKeyGen) >= 0 ? Number(val.minKeyGen) : 0;
+    out[scope] = {
+      blocked: Boolean(val.blocked),
+      minKeyGen,
+      reason: sanitizeSingleLineText(val.reason || '', 64),
+      updatedAt: Number.isFinite(Number(val.updatedAt)) ? Number(val.updatedAt) : Date.now(),
+    };
+  }
+  return out;
+}
+
+function getAiKeyPushGate(cfg, scope) {
+  const cleanScope = String(scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+  const map = cfg?.ai_key_push_gates;
+  if (!map || typeof map !== 'object' || !map[cleanScope]) {
+    return { blocked: false, minKeyGen: 0, reason: '' };
+  }
+  const g = map[cleanScope];
+  return {
+    blocked: Boolean(g.blocked),
+    minKeyGen: Number.isSafeInteger(Number(g.minKeyGen)) && Number(g.minKeyGen) >= 0 ? Number(g.minKeyGen) : 0,
+    reason: typeof g.reason === 'string' ? g.reason : '',
+  };
 }
 
 function hasPendingAiRevocation(cfg, profileId, sn = '') {
@@ -494,72 +689,189 @@ function hasPendingAiRevocation(cfg, profileId, sn = '') {
   const entry = map[pid];
   if (!entry) return false;
   const cleanSn = String(sn || '').trim();
-  if (!cleanSn || !Array.isArray(entry.sns) || entry.sns.length === 0) return true;
-  return entry.sns.includes(cleanSn);
+  const cleared = Array.isArray(entry.clearedSns) ? entry.clearedSns : [];
+  if (entry.allInstances === true) {
+    if (!cleanSn) return true;
+    return !cleared.includes(cleanSn);
+  }
+  const targets = Array.isArray(entry.targetSns) ? entry.targetSns : [];
+  if (!cleanSn) return targets.some((s) => !cleared.includes(s));
+  return targets.includes(cleanSn) && !cleared.includes(cleanSn);
+}
+
+function getProfilesUsingAiScope(cfg, { profile = '', onlyScope = '' } = {}) {
+  const list = Array.isArray(cfg?.profiles) ? cfg.profiles : [];
+  return list.filter((p) => {
+    if (profile && p.id !== profile) return false;
+    if (onlyScope) {
+      if (onlyScope === DEFAULT_VAULT_SCOPE) {
+        if (p.vaultMode === 'isolated') {
+          return p.aiOverride?.mode === 'inherit-global' && p.aiOverride?.allowGlobalInherit === true;
+        }
+        return p.aiOverride?.mode !== 'disabled';
+      }
+      return p.vaultMode === 'isolated' && p.vaultScope === onlyScope;
+    }
+    return true;
+  });
+}
+
+function applyPendingRevocationsOnDraft(draft, items = [], { scope = 'all', reason = 'revoke-pending', sn = '' } = {}) {
+  const nextMap = sanitizePendingAiRevocations(draft.pending_ai_revocations);
+  const defaultSn = String(sn || '').trim();
+  const now = Date.now();
+  const gens = {};
+  for (const rawItem of items) {
+    const isObj = rawItem && typeof rawItem === 'object';
+    const pid = String(isObj ? (rawItem.profile || rawItem.id || '') : (rawItem || '')).trim().slice(0, 64);
+    if (!pid) continue;
+    const itemScope = sanitizeSingleLineText((isObj && rawItem.scope) || scope || 'all', 64) || 'all';
+    const itemReason = sanitizeSingleLineText((isObj && rawItem.reason) || reason || 'revoke-pending', 64) || 'revoke-pending';
+    const itemSn = isObj ? (rawItem.allInstances === true ? '' : String(rawItem.sn || '').trim()) : defaultSn;
+    const prev = nextMap[pid];
+    if (!itemSn) {
+      const nextGen = (prev?.gen || 0) + 1;
+      nextMap[pid] = {
+        gen: nextGen,
+        scope: itemScope,
+        allInstances: true,
+        targetSns: [],
+        clearedSns: [],
+        reason: itemReason,
+        updatedAt: now,
+      };
+      gens[pid] = nextGen;
+    } else if (prev && prev.allInstances === true) {
+      // Keep profile-wide allInstances=true and remove failed sn from clearedSns so it stays pending!
+      nextMap[pid] = {
+        ...prev,
+        clearedSns: (prev.clearedSns || []).filter((s) => s !== itemSn),
+        updatedAt: now,
+      };
+      gens[pid] = prev.gen;
+    } else {
+      const nextTargets = [...new Set([...(prev?.targetSns || []), itemSn])];
+      const nextCleared = (prev?.clearedSns || []).filter((s) => s !== itemSn);
+      const nextGen = prev?.gen || 1;
+      nextMap[pid] = {
+        gen: nextGen,
+        scope: sanitizeSingleLineText(itemScope || prev?.scope || 'all', 64) || 'all',
+        allInstances: false,
+        targetSns: nextTargets,
+        clearedSns: nextCleared,
+        reason: sanitizeSingleLineText(itemReason || prev?.reason || 'revoke-pending', 64) || 'revoke-pending',
+        updatedAt: now,
+      };
+      gens[pid] = nextGen;
+    }
+  }
+  draft.pending_ai_revocations = nextMap;
+  return gens;
+}
+
+function applyKeyPushGateBlockOnDraft(draft, aiScope, reason = 'key-cleared') {
+  const cleanScope = String(aiScope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+  const gates = sanitizeAiKeyPushGates(draft.ai_key_push_gates);
+  const prev = gates[cleanScope];
+  const nextMinKeyGen = (prev?.minKeyGen || 0) + 1;
+  gates[cleanScope] = {
+    blocked: true,
+    minKeyGen: nextMinKeyGen,
+    reason: sanitizeSingleLineText(reason || 'key-cleared', 64) || 'key-cleared',
+    updatedAt: Date.now(),
+  };
+  draft.ai_key_push_gates = gates;
+  return gates[cleanScope];
+}
+
+function applyKeyPushGateUnblockOnDraft(draft, aiScope, verifiedKeyGen) {
+  const cleanScope = String(aiScope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+  const gates = sanitizeAiKeyPushGates(draft.ai_key_push_gates);
+  const prev = gates[cleanScope];
+  const minGen = Math.max(prev?.minKeyGen || 0, Number.isSafeInteger(verifiedKeyGen) ? verifiedKeyGen : 0);
+  gates[cleanScope] = {
+    blocked: false,
+    minKeyGen: minGen,
+    reason: 'verified-save',
+    updatedAt: Date.now(),
+  };
+  draft.ai_key_push_gates = gates;
+  return gates[cleanScope];
 }
 
 async function recordPendingAiRevocationsInKv(entries = []) {
   const list = Array.isArray(entries) ? entries.filter((e) => e && typeof e.profile === 'string' && e.profile.trim()) : [];
   if (list.length === 0) return;
   await mutateKvConfig((latestCfg) => {
-    const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations);
+    const draft = { ...latestCfg };
     for (const item of list) {
-      const pid = item.profile.trim().slice(0, 64);
-      const sn = String(item.sn || '').trim();
-      const prev = nextMap[pid];
-      let nextSns;
-      if (!sn) {
-        // Profile-level revocation failure applies to all instances of this profile
-        nextSns = [];
-      } else if (prev && prev.sns.length === 0) {
-        nextSns = [];
-      } else {
-        nextSns = [...new Set([...(prev?.sns || []), sn])].slice(0, 32);
-      }
+      applyPendingRevocationsOnDraft(draft, [item.profile], {
+        scope: item.scope || 'all',
+        reason: item.reason || 'revoke-pending',
+        sn: item.sn || '',
+      });
+    }
+    return draft;
+  });
+}
+
+// Single-instance settlement: ONLY records sn in clearedSns (or removes sn from targetSns).
+// NEVER clears an allInstances=true profile-wide pending entry on a single sn receipt, and NEVER touches ai_key_push_gates!
+async function markSingleSnRevocationClearedInKv(profileId, sn, { expectedGen = undefined } = {}) {
+  const pid = String(profileId || '').trim().slice(0, 64);
+  const cleanSn = String(sn || '').trim();
+  if (!pid || !cleanSn) return;
+  await mutateKvConfig((latestCfg) => {
+    const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations);
+    const prev = nextMap[pid];
+    if (!prev) return null;
+    if (expectedGen !== undefined && prev.gen !== expectedGen) return null;
+    if (prev.allInstances === true) {
+      if (prev.clearedSns.includes(cleanSn)) return null;
       nextMap[pid] = {
-        scope: sanitizeSingleLineText(item.scope || prev?.scope || 'all', 64) || 'all',
-        reason: sanitizeSingleLineText(item.reason || prev?.reason || 'revoke-pending', 64) || 'revoke-pending',
-        sns: nextSns,
+        ...prev,
+        clearedSns: [...prev.clearedSns, cleanSn],
+        updatedAt: Date.now(),
+      };
+      return { ...latestCfg, pending_ai_revocations: nextMap };
+    }
+    const remainingTargets = prev.targetSns.filter((s) => s !== cleanSn);
+    if (remainingTargets.length === prev.targetSns.length) return null;
+    if (remainingTargets.length === 0) {
+      delete nextMap[pid];
+    } else {
+      nextMap[pid] = {
+        ...prev,
+        targetSns: remainingTargets,
         updatedAt: Date.now(),
       };
     }
-    return {
-      ...latestCfg,
-      pending_ai_revocations: nextMap,
-    };
+    return { ...latestCfg, pending_ai_revocations: nextMap };
+  });
+}
+
+// Full-profile settlement: ONLY deletes an allInstances=true entry when ALL running instances under this exact gen succeeded AND no offline unrevoked instances remain!
+// NEVER touches ai_key_push_gates!
+async function finalizeProfileRevocationGenInKv(profileId, expectedGen, { allRunningCleared = false, hasOfflineUnrevoked = true } = {}) {
+  const pid = String(profileId || '').trim().slice(0, 64);
+  if (!pid || !allRunningCleared || hasOfflineUnrevoked) return;
+  await mutateKvConfig((latestCfg) => {
+    const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations);
+    const prev = nextMap[pid];
+    if (!prev) return null;
+    if (expectedGen !== undefined && prev.gen !== expectedGen) return null;
+    delete nextMap[pid];
+    return { ...latestCfg, pending_ai_revocations: nextMap };
   });
 }
 
 async function clearPendingAiRevocationsInKv(entries = []) {
   const list = Array.isArray(entries) ? entries.filter((e) => e && typeof e.profile === 'string' && e.profile.trim()) : [];
-  if (list.length === 0) return;
-  await mutateKvConfig((latestCfg) => {
-    const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations);
-    let changed = false;
-    for (const item of list) {
-      const pid = item.profile.trim().slice(0, 64);
-      const prev = nextMap[pid];
-      if (!prev) continue;
-      const sn = String(item.sn || '').trim();
-      if (!sn || prev.sns.length === 0) {
-        delete nextMap[pid];
-        changed = true;
-      } else if (prev.sns.includes(sn)) {
-        const remaining = prev.sns.filter((s) => s !== sn);
-        if (remaining.length === 0) {
-          delete nextMap[pid];
-        } else {
-          nextMap[pid] = { ...prev, sns: remaining, updatedAt: Date.now() };
-        }
-        changed = true;
-      }
+  for (const item of list) {
+    if (item.sn) {
+      await markSingleSnRevocationClearedInKv(item.profile, item.sn, { expectedGen: item.expectedGen });
     }
-    if (!changed) return latestCfg;
-    return {
-      ...latestCfg,
-      pending_ai_revocations: nextMap,
-    };
-  });
+  }
 }
 
 function deriveRepoProfileId(backend, slugOrLeaf, existingIds = []) {
@@ -678,6 +990,7 @@ async function readKvConfig() {
     hybrid_compact_bar: obj.hybrid_compact_bar !== false,
     global_ai: sanitizeGlobalAiConfig(obj.global_ai),
     pending_ai_revocations: sanitizePendingAiRevocations(obj.pending_ai_revocations),
+    ai_key_push_gates: sanitizeAiKeyPushGates(obj.ai_key_push_gates),
     profiles: Array.isArray(obj.profiles) ? obj.profiles.map(sanitizeProfileForKv) : [],
   };
 }
@@ -691,6 +1004,7 @@ async function writeKvConfigUnlocked(nextCfg) {
     hybrid_compact_bar: nextCfg?.hybrid_compact_bar !== false,
     global_ai: sanitizeGlobalAiConfig(nextCfg?.global_ai),
     pending_ai_revocations: sanitizePendingAiRevocations(nextCfg?.pending_ai_revocations),
+    ai_key_push_gates: sanitizeAiKeyPushGates(nextCfg?.ai_key_push_gates),
     profiles: Array.isArray(nextCfg?.profiles) ? nextCfg.profiles.map(sanitizeProfileForKv) : [],
   };
   delete safeCfg.apiKey;
@@ -1705,31 +2019,76 @@ function buildDesiredRuntimeMode(cfg) {
   };
 }
 
-async function syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope = '' } = {}) {
+async function syncRuntimeModeToGateway(
+  baseUrl,
+  cfg,
+  { callId, vaultScope = '', expectedBootId = '', expectedModeEpoch = undefined, expectedHostMode = '' } = {},
+) {
   const desired = buildDesiredRuntimeMode(cfg);
+  const body = {
+    ...desired,
+    ...(isValidModeBootId(expectedBootId) ? { expectedBootId: expectedBootId.trim() } : {}),
+    ...(isValidModeEpoch(expectedModeEpoch) ? { expectedModeEpoch } : {}),
+    ...(expectedHostMode === 'cloud' || expectedHostMode === 'hybrid' ? { expectedHostMode } : {}),
+  };
   try {
     const res = await gatewayApi(baseUrl, 'POST', '/runtime/mode', {
-      body: desired,
+      body,
       timeoutMs: 12000,
       callId,
       vaultScope,
     });
-    if (res.status === 200 && res.data && typeof res.data === 'object' && res.data.ok === true && res.data.runtimeMode && typeof res.data.runtimeMode === 'object') {
+    if (res.status === 409) {
+      const rm = res.data?.runtimeMode && typeof res.data.runtimeMode === 'object' ? res.data.runtimeMode : null;
+      return {
+        synced: false,
+        conflict: true,
+        code: res.data?.code || 'MODE_EPOCH_CONFLICT',
+        runtimeMode: rm,
+        memoryOnlyLocked: rm?.chatPersistPolicy === 'memory-only',
+        canInjectHostKey: false,
+        status: 409,
+        error: res.data?.error || 'MODE_EPOCH_CONFLICT',
+      };
+    }
+    if (
+      res.status === 200 &&
+      res.data &&
+      typeof res.data === 'object' &&
+      res.data.ok === true &&
+      res.data.runtimeMode &&
+      typeof res.data.runtimeMode === 'object'
+    ) {
+      const rm = res.data.runtimeMode;
+      const hasVersion = isValidModeBootId(rm.modeBootId) && isValidModeEpoch(rm.modeEpoch);
+      const isHybridMemOnly = rm.hostMode === 'hybrid' && rm.chatPersistPolicy === 'memory-only';
       return {
         synced: true,
-        runtimeMode: res.data.runtimeMode,
-        memoryOnlyLocked: res.data.runtimeMode.chatPersistPolicy === 'memory-only',
+        runtimeMode: rm,
+        modeBootId: hasVersion ? rm.modeBootId.trim() : '',
+        modeEpoch: hasVersion ? rm.modeEpoch : null,
+        legacyUnversionedMode: !hasVersion,
+        clearedHostManaged: Boolean(res.data.clearedHostManaged),
+        memoryOnlyLocked: rm.chatPersistPolicy === 'memory-only',
+        // Legacy gateways missing modeBootId/modeEpoch can still open desktop, but MUST NOT receive host-managed AI keys!
+        canInjectHostKey: Boolean(hasVersion && isHybridMemOnly),
       };
     }
     return {
       synced: false,
       unsupportedImage: res.status === 404,
       memoryOnlyLocked: false,
+      canInjectHostKey: false,
       status: res.status,
       error: res.data?.error || `HTTP ${res.status}`,
     };
   } catch (err) {
-    return { synced: false, memoryOnlyLocked: false, error: err instanceof Error ? err.message : String(err) };
+    return {
+      synced: false,
+      memoryOnlyLocked: false,
+      canInjectHostKey: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -1741,79 +2100,122 @@ async function revokeHostManagedChatOnGateway(baseUrl, { callId, vaultScope = ''
       callId,
       vaultScope,
     });
-    const ok = res.status === 200 && res.data && typeof res.data === 'object' && res.data.ok === true && res.data.persistence?.mode === 'memory';
-    if (ok) {
-      return { ok: true, cleared: Boolean(res.data.cleared), persistence: res.data.persistence };
+    const d = res.data;
+    const strongReceipt = Boolean(
+      res.status === 200 &&
+        d &&
+        typeof d === 'object' &&
+        d.ok === true &&
+        typeof d.cleared === 'boolean' &&
+        d.persistence?.mode === 'memory' &&
+        d.persistence?.persisted === false &&
+        isValidModeBootId(d.modeBootId) &&
+        isValidModeEpoch(d.modeEpoch),
+    );
+    if (strongReceipt) {
+      return {
+        ok: true,
+        cleared: d.cleared,
+        modeBootId: d.modeBootId.trim(),
+        modeEpoch: d.modeEpoch,
+        runtimeMode: d.runtimeMode && typeof d.runtimeMode === 'object' ? d.runtimeMode : null,
+        persistence: d.persistence,
+      };
     }
+    const reason =
+      res.status === 200
+        ? 'Weak revocation receipt: missing ok/cleared/persistence.persisted=false/modeBootId/modeEpoch.'
+        : d?.error || `HTTP ${res.status}`;
     return {
       ok: false,
+      weakReceipt: res.status === 200,
       status: res.status,
-      error: res.data?.error || `HTTP ${res.status}`,
+      error: reason,
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
-async function revokeHostManagedChatOnRunningProfiles(cfg, { profile = '', onlyScope = '', reason = 'revoke-pending' } = {}) {
-  const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
-  const targets = list.filter((p) => {
-    if (profile && p.id !== profile) return false;
-    if (onlyScope) {
-      if (onlyScope === DEFAULT_VAULT_SCOPE) {
-        if (p.vaultMode === 'isolated') {
-          return p.aiOverride?.mode === 'inherit-global' && p.aiOverride?.allowGlobalInherit === true;
-        }
-        return p.aiOverride?.mode !== 'disabled';
-      }
-      return p.vaultMode === 'isolated' && p.vaultScope === onlyScope;
-    }
-    return true;
-  });
+async function revokeHostManagedChatOnRunningProfiles(
+  cfg,
+  { profile = '', onlyScope = '', reason = 'revoke-pending', expectedGens = null, alreadyPersistedPending = false } = {},
+) {
+  const targets = getProfilesUsingAiScope(cfg, { profile, onlyScope });
+  let activeGens = expectedGens && typeof expectedGens === 'object' ? { ...expectedGens } : {};
+
+  // Ensure pending_ai_revocations is durably persisted BEFORE attempting network revocation; propagate KV_WRITE_FAILED!
+  if (!alreadyPersistedPending && targets.length > 0) {
+    await mutateKvConfig((latestCfg) => {
+      const draft = { ...latestCfg };
+      activeGens = applyPendingRevocationsOnDraft(
+        draft,
+        targets.map((p) => p.id),
+        { scope: onlyScope || 'all', reason },
+      );
+      return draft;
+    });
+  }
 
   const revokedInstances = [];
   const failedRevocations = [];
   const unrevokedOffline = [];
 
   for (const p of targets) {
+    const pExpectedGen = activeGens[p.id];
     try {
-      const target = resolveTargetProfile(cfg, { profile: p.id });
+      const latestForList = await readKvConfig();
+      const target = resolveTargetProfile(latestForList, { profile: p.id });
       const vaultScope = getIsolatedVaultScope(target);
       const { running } = await listRunningWorkspaces(target);
       if (running.length === 0) {
         unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
         continue;
       }
+      let profSuccessCount = 0;
+      let profFailCount = 0;
       for (const w of running) {
         if (!w.baseUrl) {
+          profFailCount += 1;
           failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+          await recordPendingAiRevocationsInKv([{ profile: p.id, sn: w.sn, scope: onlyScope || 'all', reason }]);
           continue;
         }
-        const rv = await revokeHostManagedChatOnGateway(w.baseUrl, { vaultScope });
-        if (rv.ok) {
-          revokedInstances.push({ profile: p.id, sn: w.sn, cleared: rv.cleared });
-        } else {
-          failedRevocations.push({ profile: p.id, sn: w.sn, error: rv.error || 'Revocation failed' });
-        }
+        const lockKey = buildInstanceLockKey(target, w.sn, w.baseUrl);
+        await withInstanceLock(lockKey, async () => {
+          const curCfg = await readKvConfig();
+          const curGen = pExpectedGen !== undefined ? pExpectedGen : curCfg.pending_ai_revocations?.[p.id]?.gen;
+          const rv = await revokeHostManagedChatOnGateway(w.baseUrl, { vaultScope });
+          if (rv.ok) {
+            profSuccessCount += 1;
+            revokedInstances.push({
+              profile: p.id,
+              sn: w.sn,
+              cleared: rv.cleared,
+              modeBootId: rv.modeBootId,
+              modeEpoch: rv.modeEpoch,
+            });
+            // Single sn receipt ONLY marks sn in clearedSns (NEVER wipes allInstances=true or ai_key_push_gates!)
+            await markSingleSnRevocationClearedInKv(p.id, w.sn, { expectedGen: curGen });
+          } else {
+            profFailCount += 1;
+            failedRevocations.push({ profile: p.id, sn: w.sn, error: rv.error || 'Revocation failed' });
+            await recordPendingAiRevocationsInKv([{ profile: p.id, sn: w.sn, scope: onlyScope || 'all', reason }]);
+          }
+        });
+      }
+      // Only finalize full-profile pending entry if ALL running instances under this exact gen succeeded AND 0 failed AND no offline instances exist
+      if (profFailCount === 0 && profSuccessCount === running.length && running.length > 0 && pExpectedGen !== undefined) {
+        await finalizeProfileRevocationGenInKv(p.id, pExpectedGen, {
+          allRunningCleared: true,
+          hasOfflineUnrevoked: false,
+        });
       }
     } catch (err) {
+      if (err instanceof PluginError && err.code === 'KV_WRITE_FAILED') throw err;
       failedRevocations.push({ profile: p.id, error: err instanceof Error ? err.message : String(err) });
+      await recordPendingAiRevocationsInKv([{ profile: p.id, sn: '', scope: onlyScope || 'all', reason }]);
     }
-  }
-
-  // Persist pending revocations for failed instances & clear succeeded instances so retries or clouddive_up NEVER lift memory-only lock prematurely!
-  if (revokedInstances.length > 0) {
-    await clearPendingAiRevocationsInKv(revokedInstances).catch(() => {});
-  }
-  if (failedRevocations.length > 0) {
-    await recordPendingAiRevocationsInKv(
-      failedRevocations.map((f) => ({
-        profile: f.profile,
-        sn: f.sn || '',
-        scope: onlyScope || 'all',
-        reason,
-      })),
-    ).catch(() => {});
   }
 
   return {
@@ -1871,10 +2273,25 @@ function extractTicketFromViewerResult(ticketRes) {
   return m ? decodeURIComponent(m[1]) : '';
 }
 
-async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = '', force = false, runtimeModeSync = null } = {}) {
-  // Hard security gate: only inject local AI model keys when hybrid mode is enabled AND gateway confirmed chatPersistPolicy='memory-only'
+async function pushChatConfigToGateway(
+  baseUrl,
+  cfg,
+  target,
+  { callId, sn = '', ticket = '', force = false, runtimeModeSync = null } = {},
+) {
+  // Hard security gate 1: hybrid mode must be enabled
   if (cfg?.hybrid_mode_enabled === false) {
     return { injected: false, skipped: true, reason: 'hybrid-mode-disabled' };
+  }
+  // Hard security gate 2: NEVER push when this profile/sn still has an unsettled pending revocation!
+  if (hasPendingAiRevocation(cfg, target?.id, sn)) {
+    return {
+      injected: false,
+      skipped: true,
+      refused: true,
+      errorCode: 'PENDING_REVOCATION_ACTIVE',
+      reason: 'pending-revocation-active',
+    };
   }
   const eff = resolveEffectiveAiConfig(cfg, target);
   if (!eff.active) {
@@ -1883,30 +2300,101 @@ async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = 
   if (!force && !eff.injectOnBoot) {
     return { injected: false, skipped: true, reason: 'inject-on-boot-disabled' };
   }
+
+  // Hard security gate 3 (GPT Fix 1): check persisted ai_key_push_gates[aiKeyScope] BEFORE any outbound call!
+  const gate = getAiKeyPushGate(cfg, eff.aiKeyScope);
+  if (eff.provider !== 'cnb' && gate.blocked) {
+    return {
+      injected: false,
+      skipped: true,
+      refused: true,
+      errorCode: 'CHAT_KEY_PUSH_BLOCKED',
+      reason: 'chat-key-push-blocked',
+      keyScope: eff.aiKeyScope,
+      minKeyGen: gate.minKeyGen,
+    };
+  }
+
   if (!cindy.node || typeof cindy.node.request !== 'function') {
     return { injected: false, skipped: true, reason: 'node-worker-unavailable' };
   }
 
   const vaultScope = getIsolatedVaultScope(target);
   const modeCheck = runtimeModeSync || (await syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope }));
-  if (!modeCheck?.synced || modeCheck?.runtimeMode?.chatPersistPolicy !== 'memory-only') {
+  if (modeCheck?.conflict) {
+    return {
+      injected: false,
+      skipped: false,
+      refused: true,
+      conflict: true,
+      errorCode: modeCheck.code || 'MODE_EPOCH_CONFLICT',
+      reason: 'mode-epoch-conflict',
+      error: modeCheck.error || 'MODE_EPOCH_CONFLICT',
+    };
+  }
+  if (!modeCheck?.synced || !modeCheck?.canInjectHostKey || modeCheck?.runtimeMode?.chatPersistPolicy !== 'memory-only') {
     return {
       injected: false,
       skipped: true,
       refused: true,
-      reason: modeCheck?.unsupportedImage ? 'legacy-image-no-memory-only-lock' : 'runtime-mode-not-memory-only',
+      reason: modeCheck?.unsupportedImage
+        ? 'legacy-image-no-memory-only-lock'
+        : modeCheck?.legacyUnversionedMode
+          ? 'legacy-image-no-mode-version'
+          : 'runtime-mode-not-memory-only',
       ...(modeCheck?.error ? { detail: modeCheck.error } : {}),
     };
   }
 
   try {
-    if (eff.provider !== 'cnb' && eff.provider !== 'custom') {
+    if (eff.provider !== 'cnb') {
       const keyStatus = await cindy.node.request({
         method: 'vault/chat_key_status',
-        params: { scope: eff.aiKeyScope },
+        params: { scope: eff.aiKeyScope, minKeyGen: gate.minKeyGen },
         timeoutMs: 10000,
       });
-      if (!keyStatus?.ok || !keyStatus.result?.configured) {
+      if (!keyStatus?.ok) {
+        return {
+          injected: false,
+          skipped: false,
+          refused: true,
+          errorCode: keyStatus?.errorCode || 'VAULT_READ_ERROR',
+          error: keyStatus?.message || 'Failed to read Vault chat key status.',
+          keyScope: eff.aiKeyScope,
+        };
+      }
+      const ks = keyStatus.result || {};
+      if (ks.ok === false || ks.unverified === true) {
+        return {
+          injected: false,
+          skipped: false,
+          refused: true,
+          errorCode: ks.errorCode || 'VAULT_WRITE_UNVERIFIED',
+          error: ks.error || 'Vault AI key state is unverified or corrupt.',
+          keyScope: eff.aiKeyScope,
+        };
+      }
+      if (ks.blocked === true || ks.errorCode === 'CHAT_KEY_PUSH_BLOCKED') {
+        return {
+          injected: false,
+          skipped: true,
+          refused: true,
+          errorCode: 'CHAT_KEY_PUSH_BLOCKED',
+          reason: 'chat-key-push-blocked',
+          keyScope: eff.aiKeyScope,
+        };
+      }
+      if (ks.exists === true && ks.pushable === false) {
+        return {
+          injected: false,
+          skipped: false,
+          refused: true,
+          errorCode: ks.errorCode || 'CHAT_KEY_ORIGIN_UNVERIFIED',
+          error: ks.error || 'Saved AI key requires re-save upgrade before pushing.',
+          keyScope: eff.aiKeyScope,
+        };
+      }
+      if (!ks.configured && eff.provider !== 'custom') {
         return { injected: false, skipped: true, reason: 'api-key-not-configured', keyScope: eff.aiKeyScope };
       }
     }
@@ -1929,21 +2417,27 @@ async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = 
         baseUrl,
         ...(vaultScope ? { vaultScope } : { viewerTicket }),
         aiKeyScope: eff.aiKeyScope,
+        minKeyGen: gate.minKeyGen,
         provider: eff.provider,
         ...(eff.baseUrl ? { modelBaseUrl: eff.baseUrl } : {}),
         ...(eff.model ? { model: eff.model } : {}),
         ...(eff.visionModel ? { visionModel: eff.visionModel } : {}),
         persistMode: 'memory',
+        expectedBootId: modeCheck.modeBootId,
+        expectedModeEpoch: modeCheck.modeEpoch,
+        expectedHostMode: 'hybrid',
       },
       timeoutMs: 20000,
     });
     if (!res?.ok || !res.result?.ok) {
+      const errCode = res?.result?.code || res?.errorCode || '';
       return {
         injected: false,
         skipped: false,
+        ...(errCode === 'MODE_EPOCH_CONFLICT' ? { conflict: true } : {}),
         provider: eff.provider,
         model: eff.model,
-        ...(res?.errorCode ? { errorCode: res.errorCode } : {}),
+        ...(errCode ? { errorCode: errCode } : {}),
         error: res?.result?.error || res?.message || 'Chat config memory injection failed.',
       };
     }
@@ -1952,19 +2446,160 @@ async function pushChatConfigToGateway(baseUrl, cfg, target, { callId, ticket = 
       provider: res.result.provider || eff.provider,
       model: res.result.model || eff.model,
       keyScope: res.result.keyScope || eff.aiKeyScope,
+      ...(res.result.keyGen ? { keyGen: res.result.keyGen } : {}),
       persistMode: 'memory',
     };
   } catch (err) {
     return {
       injected: false,
       skipped: false,
+      ...(err?.code ? { errorCode: err.code } : {}),
       error: err instanceof Error ? err.message : String(err),
     };
   }
 }
 
+// Unified per-instance mutex-serialized pipeline:
+// Re-reads latest /kv inside lock -> checks pending & key push gates -> revokes -> syncs mode (with version fence) -> injects AI!
+// NEVER reuses pre-lock cfg or pre-lock modeRes, and NEVER retries a stale intent after 409 MODE_EPOCH_CONFLICT!
+async function executeLockedInstanceSync(
+  target,
+  w,
+  {
+    syncMode = true,
+    syncAi = false,
+    forceAi = false,
+    callId = undefined,
+    ticket = '',
+    expectedGen = undefined,
+    expectedBootId = '',
+    expectedModeEpoch = undefined,
+    expectedHostMode = '',
+    overlayTarget = undefined,
+  } = {},
+) {
+  const vaultScope = getIsolatedVaultScope(target);
+  const lockKey = buildInstanceLockKey(target, w.sn, w.baseUrl);
+
+  return withInstanceLock(lockKey, async () => {
+    // 1. Always re-read freshest /kv inside the per-instance lock!
+    const latestCfg = await readKvConfig();
+    const freshTarget = (latestCfg.profiles || []).some((p) => p.id === target.id)
+      ? resolveTargetProfile(latestCfg, { profile: target.id })
+      : target;
+
+    let overlayRes = null;
+    if (overlayTarget !== undefined) {
+      overlayRes = await syncAutoOverlayToGateway(w.baseUrl, latestCfg.auto_overlay !== false, overlayTarget, callId, vaultScope);
+    }
+
+    const wantCloud = latestCfg.hybrid_mode_enabled === false;
+    const pendingEntry = latestCfg.pending_ai_revocations?.[freshTarget.id];
+    const hasPending = hasPendingAiRevocation(latestCfg, freshTarget.id, w.sn);
+    const curGen = expectedGen !== undefined ? expectedGen : pendingEntry?.gen;
+
+    let revocationRes = null;
+    let revokeFailed = false;
+    let fenceBootId = expectedBootId;
+    let fenceModeEpoch = expectedModeEpoch;
+    let fenceHostMode = expectedHostMode;
+
+    // 2. Execute revocation whenever switching to cloud OR any pending revocation applies to this profile/sn
+    //    (even when syncMode === false, so syncAi NEVER bypasses pending revocations!).
+    if (wantCloud || hasPending) {
+      const rv = await revokeHostManagedChatOnGateway(w.baseUrl, { callId, vaultScope });
+      if (rv.ok) {
+        revocationRes = { ok: true, cleared: rv.cleared, modeBootId: rv.modeBootId, modeEpoch: rv.modeEpoch };
+        fenceBootId = rv.modeBootId;
+        fenceModeEpoch = rv.modeEpoch;
+        fenceHostMode = '';
+        if (hasPending) {
+          await markSingleSnRevocationClearedInKv(freshTarget.id, w.sn, { expectedGen: curGen });
+        }
+      } else {
+        revokeFailed = true;
+        revocationRes = { ok: false, error: rv.error || 'Revocation failed', weakReceipt: Boolean(rv.weakReceipt) };
+        await recordPendingAiRevocationsInKv([
+          {
+            profile: freshTarget.id,
+            sn: w.sn,
+            scope: wantCloud ? 'all' : (pendingEntry?.scope || 'all'),
+            reason: wantCloud ? 'hybrid-off' : (pendingEntry?.reason || 'revoke-pending'),
+          },
+        ]);
+      }
+    }
+
+    // 3. Mode sync (NEVER lift memory-only lock to cloud if revocation failed!)
+    let modeRes = null;
+    if (syncMode) {
+      if (revokeFailed && wantCloud) {
+        modeRes = {
+          synced: false,
+          revocationFailed: true,
+          memoryOnlyLocked: true,
+          canInjectHostKey: false,
+          error: revocationRes?.error || 'Revocation failed (kept memory-only locked)',
+        };
+      } else {
+        modeRes = await syncRuntimeModeToGateway(w.baseUrl, latestCfg, {
+          callId,
+          vaultScope,
+          expectedBootId: fenceBootId,
+          expectedModeEpoch: fenceModeEpoch,
+          expectedHostMode: fenceHostMode,
+        });
+      }
+    }
+
+    // 4. AI injection (re-reads latest /kv inside lock after revocation/mode; aborts on pending, blocked gate, or 409 conflict!)
+    let aiRes = null;
+    if (syncAi) {
+      if (revokeFailed) {
+        aiRes = {
+          injected: false,
+          skipped: true,
+          refused: true,
+          errorCode: 'PENDING_REVOCATION_ACTIVE',
+          reason: 'pending-revocation-active',
+        };
+      } else if (modeRes?.conflict) {
+        aiRes = {
+          injected: false,
+          skipped: false,
+          refused: true,
+          conflict: true,
+          errorCode: modeRes.code || 'MODE_EPOCH_CONFLICT',
+          reason: 'mode-epoch-conflict',
+          error: modeRes.error || 'MODE_EPOCH_CONFLICT',
+        };
+      } else {
+        const postCfg = await readKvConfig();
+        aiRes = await pushChatConfigToGateway(w.baseUrl, postCfg, freshTarget, {
+          callId,
+          sn: w.sn,
+          ticket,
+          force: forceAi,
+          runtimeModeSync: modeRes,
+        });
+      }
+    }
+
+    return {
+      latestCfg,
+      wantCloud,
+      overlayRes,
+      revocationRes,
+      revokeFailed,
+      modeRes,
+      aiRes,
+    };
+  });
+}
+
 async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = true, syncAi = false, forceAi = false } = {}) {
-  const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+  const freshInitCfg = await readKvConfig();
+  const list = Array.isArray(freshInitCfg.profiles) ? freshInitCfg.profiles : [];
   const reqProfile = String(profile || '').trim();
   const targets = reqProfile ? list.filter((p) => p.id === reqProfile) : list;
   if (reqProfile && targets.length === 0) {
@@ -1988,76 +2623,92 @@ async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = tr
 
   for (const p of targets) {
     try {
-      const target = resolveTargetProfile(cfg, { profile: p.id });
-      const vaultScope = getIsolatedVaultScope(target);
+      const target = resolveTargetProfile(freshInitCfg, { profile: p.id });
       const { running } = await listRunningWorkspaces(target);
       if (running.length === 0) {
         skippedInstances.push({ profile: p.id, reason: 'offline' });
-        if (syncMode && cfg.hybrid_mode_enabled === false) {
+        if (syncMode && freshInitCfg.hybrid_mode_enabled === false) {
           unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
         }
         continue;
       }
+      const startPendingGen = freshInitCfg.pending_ai_revocations?.[p.id]?.gen;
+      let profRevokeOk = 0;
+      let profRevokeFail = 0;
       for (const w of running) {
         if (!w.baseUrl) {
           failedInstances.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
-          if (syncMode && cfg.hybrid_mode_enabled === false) {
+          if (syncMode && freshInitCfg.hybrid_mode_enabled === false) {
+            profRevokeFail += 1;
             failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
           }
           continue;
         }
         runningCount += 1;
-        const baseUrl = w.baseUrl;
-
-        let modeRes = null;
-        if (syncMode) {
-          let revokeFailed = false;
-          const wantCloud = cfg.hybrid_mode_enabled === false;
-          const pendingRev = hasPendingAiRevocation(cfg, p.id, w.sn);
-          if (wantCloud || pendingRev) {
-            const rv = await revokeHostManagedChatOnGateway(baseUrl, { vaultScope });
-            if (rv.ok) {
-              revokedInstances.push({ profile: p.id, sn: w.sn, cleared: rv.cleared });
-              if (pendingRev) {
-                await clearPendingAiRevocationsInKv([{ profile: p.id, sn: w.sn }]).catch(() => {});
-              }
-            } else {
-              // NEVER lift memory-only lock (switch to cloud) on an instance whose host-managed key revocation failed!
-              revokeFailed = true;
-              await recordPendingAiRevocationsInKv([
-                { profile: p.id, sn: w.sn, scope: wantCloud ? 'all' : (cfg.pending_ai_revocations?.[p.id]?.scope || 'all'), reason: wantCloud ? 'hybrid-off' : 'revoke-pending' },
-              ]).catch(() => {});
-              const revErr = rv.error || 'Revocation failed';
-              failedRevocations.push({ profile: p.id, sn: w.sn, error: revErr });
-              errors.push(`${p.id} (revoke): ${revErr}`);
-              failedInstances.push({ profile: p.id, sn: w.sn, kind: 'revoke', error: revErr });
-            }
-          }
-          if (!(revokeFailed && wantCloud)) {
-            modeRes = await syncRuntimeModeToGateway(baseUrl, cfg, { vaultScope });
-            if (modeRes.synced) {
-              if (!syncedModeProfiles.includes(p.id)) syncedModeProfiles.push(p.id);
-              syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode' });
-            } else if (modeRes.error) {
-              errors.push(`${p.id} (mode): ${modeRes.error}`);
-              failedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode', error: modeRes.error });
-            }
+        const step = await executeLockedInstanceSync(target, w, {
+          syncMode,
+          syncAi,
+          forceAi,
+          expectedGen: startPendingGen,
+        });
+        if (step.revocationRes) {
+          if (step.revocationRes.ok) {
+            profRevokeOk += 1;
+            revokedInstances.push({ profile: p.id, sn: w.sn, cleared: step.revocationRes.cleared });
+          } else {
+            profRevokeFail += 1;
+            const revErr = step.revocationRes.error || 'Revocation failed';
+            failedRevocations.push({ profile: p.id, sn: w.sn, error: revErr });
+            errors.push(`${p.id} (revoke): ${revErr}`);
+            failedInstances.push({ profile: p.id, sn: w.sn, kind: 'revoke', error: revErr });
           }
         }
-        if (syncAi) {
-          const aRes = await pushChatConfigToGateway(baseUrl, cfg, target, { force: forceAi, runtimeModeSync: modeRes });
-          if (aRes.injected) {
+        if (syncMode && step.modeRes && !step.modeRes.revocationFailed) {
+          if (step.modeRes.synced) {
+            if (!syncedModeProfiles.includes(p.id)) syncedModeProfiles.push(p.id);
+            syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'mode' });
+          } else if (step.modeRes.error) {
+            errors.push(`${p.id} (mode): ${step.modeRes.error}`);
+            failedInstances.push({
+              profile: p.id,
+              sn: w.sn,
+              kind: 'mode',
+              ...(step.modeRes.code ? { code: step.modeRes.code } : {}),
+              error: step.modeRes.error,
+            });
+          }
+        }
+        if (syncAi && step.aiRes) {
+          if (step.aiRes.injected) {
             if (!syncedAiProfiles.includes(p.id)) syncedAiProfiles.push(p.id);
             syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'ai' });
-          } else if (aRes.skipped) {
-            skippedAiProfiles.push({ id: p.id, sn: w.sn, reason: aRes.reason });
-          } else if (aRes.error) {
-            errors.push(`${p.id} (ai): ${aRes.error}`);
-            failedInstances.push({ profile: p.id, sn: w.sn, kind: 'ai', error: aRes.error });
+          } else if (step.aiRes.skipped) {
+            skippedAiProfiles.push({
+              id: p.id,
+              sn: w.sn,
+              reason: step.aiRes.reason,
+              ...(step.aiRes.errorCode ? { errorCode: step.aiRes.errorCode } : {}),
+            });
+          } else if (step.aiRes.error) {
+            errors.push(`${p.id} (ai): ${step.aiRes.error}`);
+            failedInstances.push({
+              profile: p.id,
+              sn: w.sn,
+              kind: 'ai',
+              ...(step.aiRes.errorCode ? { errorCode: step.aiRes.errorCode } : {}),
+              error: step.aiRes.error,
+            });
           }
         }
       }
+      if (startPendingGen !== undefined && profRevokeFail === 0 && profRevokeOk === running.length && running.length > 0) {
+        await finalizeProfileRevocationGenInKv(p.id, startPendingGen, {
+          allRunningCleared: true,
+          hasOfflineUnrevoked: false,
+        });
+      }
     } catch (err) {
+      if (err instanceof PluginError && err.code === 'KV_WRITE_FAILED') throw err;
       const msg = err instanceof Error ? err.message : String(err);
       errors.push(`${p.id}: ${msg}`);
       failedInstances.push({ profile: p.id, error: msg });
@@ -2072,7 +2723,7 @@ async function syncRunningProfilesHybridAndAi(cfg, { profile = '', syncMode = tr
     syncedModeProfiles,
     syncedAiProfiles,
     skippedAiProfiles,
-    ...(syncMode && cfg.hybrid_mode_enabled === false
+    ...(syncMode && freshInitCfg.hybrid_mode_enabled === false
       ? {
           revocation: {
             ok: failedRevocations.length === 0,
@@ -2762,6 +3413,489 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   };
 }
 
+function extractRepoStableId(backend, repoMeta) {
+  if (!repoMeta || typeof repoMeta !== 'object') return '';
+  if (backend === 'github') {
+    return repoMeta.id !== undefined && repoMeta.id !== null ? String(repoMeta.id).trim() : '';
+  }
+  const id = repoMeta.id ?? repoMeta.repo_id ?? repoMeta.repoId ?? '';
+  return id !== undefined && id !== null ? String(id).trim() : '';
+}
+
+function isBranchesResponsePaginatedOrTruncated(res, arr, pageLimit = 100) {
+  if (!res || res.truncated === true) return true;
+  const headers = res.headers && typeof res.headers === 'object' ? res.headers : {};
+  const headerVal = (name) => {
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (String(k).toLowerCase() === lower) return String(v ?? '').trim();
+    }
+    return '';
+  };
+  const link = headerVal('link');
+  if (link && /rel=["']?next["']?/i.test(link)) return true;
+  const nextPage = headerVal('x-next-page');
+  if (nextPage && nextPage !== '0' && nextPage !== 'false') return true;
+  for (const hName of ['x-total', 'x-total-count', 'x-page-total']) {
+    const raw = headerVal(hName);
+    if (/^\d+$/.test(raw) && Number(raw) > arr.length) return true;
+  }
+  if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+    const d = res.data;
+    if (d.has_more === true || d.hasMore === true || (d.next_page && String(d.next_page) !== '0')) return true;
+    const total = Number(d.total ?? d.total_count ?? d.totalCount);
+    if (Number.isFinite(total) && total > arr.length) return true;
+  }
+  if (arr.length >= pageLimit) return true;
+  return false;
+}
+
+async function inspectBranchesList({ backend, fullRepo, apiOpts }) {
+  const PAGE_LIMIT = 100;
+  try {
+    let res;
+    if (backend === 'github') {
+      const [oEnc, nEnc] = splitGithubRepo(fullRepo);
+      res = await githubApi('GET', `/repos/${oEnc}/${nEnc}/branches?per_page=${PAGE_LIMIT}`, apiOpts);
+    } else {
+      res = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}/-/git/branches?page=1&page_size=${PAGE_LIMIT}`, apiOpts);
+    }
+    if (res.status !== 200) {
+      return { trusted: false, names: [], status: res.status, error: `Branches list HTTP ${res.status}` };
+    }
+    if (res.truncated) {
+      return { trusted: false, names: [], status: 200, error: 'Branches list response was truncated' };
+    }
+    let arr = null;
+    if (backend === 'github') {
+      if (Array.isArray(res.data)) arr = res.data;
+    } else if (Array.isArray(res.data)) {
+      arr = res.data;
+    } else if (res.data && typeof res.data === 'object') {
+      const d = res.data;
+      const hasErr =
+        d.ok === false ||
+        Boolean(d.error) ||
+        Boolean(d.errmsg) ||
+        (d.errcode !== undefined && d.errcode !== null && d.errcode !== 0 && d.errcode !== '0');
+      if (!hasErr) {
+        if (Array.isArray(d.list)) arr = d.list;
+        else if (Array.isArray(d.data)) arr = d.data;
+        else if (Array.isArray(d.branches)) arr = d.branches;
+      }
+    }
+    if (!Array.isArray(arr)) {
+      return { trusted: false, names: [], status: 200, error: 'Invalid branches list payload (expected array)' };
+    }
+    const names = [];
+    for (const item of arr) {
+      const n = typeof item === 'string' ? item.trim() : typeof item?.name === 'string' ? item.name.trim() : '';
+      if (!n) {
+        return { trusted: false, names: [], status: 200, error: 'Malformed branch entry in branches list' };
+      }
+      if (!names.includes(n)) names.push(n);
+    }
+    const paginatedTruncated = isBranchesResponsePaginatedOrTruncated(res, arr, PAGE_LIMIT);
+    if (paginatedTruncated) {
+      return {
+        trusted: false,
+        paginatedTruncated: true,
+        names,
+        status: 200,
+        error: 'Branches list is paginated or truncated; refusing to infer repository emptiness or sole branch.',
+      };
+    }
+    return { trusted: true, paginatedTruncated: false, names, status: 200 };
+  } catch (err) {
+    return {
+      trusted: false,
+      names: [],
+      status: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function verifyExactBranch({ backend, fullRepo, branch, apiOpts }) {
+  const cleanBranch = String(branch || '').trim();
+  if (!cleanBranch) {
+    return { verified: false, exists: false, status: 0, error: 'Empty branch name' };
+  }
+  try {
+    let res;
+    if (backend === 'github') {
+      const [oEnc, nEnc] = splitGithubRepo(fullRepo);
+      res = await githubApi('GET', `/repos/${oEnc}/${nEnc}/branches/${encodeURIComponent(cleanBranch)}`, apiOpts);
+    } else {
+      res = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}/-/git/branches/${encodeURIComponent(cleanBranch)}`, apiOpts);
+    }
+    if (res.status === 404) {
+      return { verified: true, exists: false, status: 404 };
+    }
+    if (res.status !== 200 || res.truncated) {
+      return {
+        verified: false,
+        exists: false,
+        status: res.status || 0,
+        error: res.truncated ? `Branch '${cleanBranch}' response truncated` : `Branch '${cleanBranch}' lookup HTTP ${res.status || 0}`,
+      };
+    }
+    const returnedName = typeof res.data?.name === 'string' ? res.data.name.trim() : '';
+    if (returnedName !== cleanBranch) {
+      return {
+        verified: false,
+        exists: false,
+        status: 200,
+        error: `Exact branch verification failed: expected '${cleanBranch}', got '${returnedName || '<missing>'}'`,
+      };
+    }
+    return { verified: true, exists: true, status: 200, data: res.data };
+  } catch (err) {
+    return {
+      verified: false,
+      exists: false,
+      status: 0,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+// Unified branch resolution & template probe shared by opInspectExistingRepo, opAttachExistingRepo, and opInitRepo:
+// - Keeps explicitBranch unset until resolution finishes
+// - Validates branches list structure + pagination completeness before trusting 0 or 1 branch
+// - Always calls exact branch endpoint verifying name === branch (defeating tag/commit SHA impersonation on 200 and ambiguous 404)
+// - Validates non-empty valid template content (and strict JSON for GitHub)
+async function resolveBranchAndProbeTemplate({ backend, fullRepo, explicitBranch = '', repoMeta = {}, apiOpts }) {
+  const cleanExplicit = String(explicitBranch || '').trim();
+  const repoDefaultBranch = backend === 'github'
+    ? String(repoMeta?.default_branch || '').trim()
+    : String(repoMeta?.default_branch || repoMeta?.head_ref || '').trim();
+  const repoStableId = extractRepoStableId(backend, repoMeta);
+  const emptyDetected = backend === 'github'
+    ? { isCloudDive: false, cpus: null, machine: '', resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT }
+    : { isCloudDive: false, cpus: null, resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT, secretsRepo: '', secretsBranch: DEFAULT_BRANCH, secretsFile: '' };
+
+  let targetBranch = cleanExplicit || repoDefaultBranch;
+  let emptyRepoConfirmed = false;
+  let branchListCache = null;
+
+  const getBranchesList = async () => {
+    if (!branchListCache) {
+      branchListCache = await inspectBranchesList({ backend, fullRepo, apiOpts });
+    }
+    return branchListCache;
+  };
+
+  if (!targetBranch) {
+    const list = await getBranchesList();
+    if (!list.trusted) {
+      return {
+        branch: '',
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: false,
+        branchVerified: false,
+        probeState: 'probe_failed',
+        probeError: t(
+          `仓库 ${fullRepo} 未配置默认分支且分支列表不可信（${list.error || '分页/截断或异常'}），拒绝盲目默认 main。`,
+          `Repo ${fullRepo} has no default branch and branches list is untrusted (${list.error || 'truncated/error'}); refusing to guess branch.`,
+        ),
+        detected: emptyDetected,
+        templateRes: null,
+      };
+    }
+    if (list.names.length === 0) {
+      return {
+        branch: DEFAULT_BRANCH,
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: true,
+        branchVerified: false,
+        probeState: 'confirmed_empty',
+        probeError: '',
+        detected: emptyDetected,
+        templateRes: null,
+      };
+    }
+    if (list.names.length > 1) {
+      return {
+        branch: '',
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: false,
+        branchVerified: false,
+        probeState: 'probe_failed',
+        errorCode: 'AMBIGUOUS_BRANCH',
+        branches: list.names,
+        probeError: t(
+          `仓库 ${fullRepo} 无默认分支且存在多个分支（${list.names.slice(0, 6).join(', ')}），请显式指定目标分支。`,
+          `Repo ${fullRepo} has no default branch and multiple branches (${list.names.slice(0, 6).join(', ')}); specify branch explicitly.`,
+        ),
+        detected: emptyDetected,
+        templateRes: null,
+      };
+    }
+    targetBranch = list.names[0];
+  }
+
+  // Always call exact branch verification (defeats tag/commit SHA impersonating 200 and ambiguous 404!)
+  const exact = await verifyExactBranch({ backend, fullRepo, branch: targetBranch, apiOpts });
+  if (!exact.verified) {
+    return {
+      branch: targetBranch,
+      repoDefaultBranch,
+      repoStableId,
+      emptyRepoConfirmed: false,
+      branchVerified: false,
+      probeState: 'probe_failed',
+      probeError: t(
+        `精确核验分支「${targetBranch}」失败（${exact.error || `HTTP ${exact.status || 0}`}），已拒绝继续探测。`,
+        `Exact branch verification failed for '${targetBranch}' (${exact.error || `HTTP ${exact.status || 0}`}).`,
+      ),
+      detected: emptyDetected,
+      templateRes: null,
+    };
+  }
+  if (!exact.exists) {
+    // Only a trusted, non-truncated 0-branch repository may be treated as confirmed empty!
+    const list = await getBranchesList();
+    if (list.trusted && list.names.length === 0) {
+      emptyRepoConfirmed = true;
+      return {
+        branch: targetBranch,
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: true,
+        branchVerified: false,
+        probeState: 'confirmed_empty',
+        probeError: '',
+        detected: emptyDetected,
+        templateRes: null,
+      };
+    }
+    return {
+      branch: targetBranch,
+      repoDefaultBranch,
+      repoStableId,
+      emptyRepoConfirmed: false,
+      branchVerified: false,
+      probeState: 'probe_failed',
+      probeError: t(
+        `目标分支「${targetBranch}」不存在于 ${fullRepo}（精确分支接口返回 404${!list.trusted ? `；分支列表校验失败：${list.error || 'untrusted'}` : `；仓库已有分支：${list.names.slice(0, 6).join(', ')}`}），拒绝当作空仓或接受同名 tag/SHA。`,
+        `Target branch '${targetBranch}' does not exist in ${fullRepo} (exact branch 404${!list.trusted ? `; branches list untrusted: ${list.error || 'untrusted'}` : `; existing branches: ${list.names.slice(0, 6).join(', ')}`}); refusing to treat as empty or accept tag/SHA.`,
+      ),
+      detected: emptyDetected,
+      templateRes: null,
+    };
+  }
+
+  // Branch is strictly verified to exist (name === targetBranch); now probe template file on that exact branch.
+  try {
+    if (backend === 'github') {
+      const [oEnc, nEnc] = splitGithubRepo(fullRepo);
+      const dcRes = await githubApi(
+        'GET',
+        `/repos/${oEnc}/${nEnc}/contents/.devcontainer/devcontainer.json?ref=${encodeURIComponent(targetBranch)}`,
+        apiOpts,
+      );
+      if (dcRes.status === 200) {
+        if (dcRes.truncated || typeof dcRes.data?.content !== 'string') {
+          return {
+            branch: targetBranch,
+            repoDefaultBranch,
+            repoStableId,
+            emptyRepoConfirmed: false,
+            branchVerified: true,
+            probeState: 'probe_failed',
+            probeError: t('读取 .devcontainer/devcontainer.json 内容缺失或响应被截断。', '.devcontainer/devcontainer.json content missing or truncated.'),
+            detected: emptyDetected,
+            templateRes: dcRes,
+          };
+        }
+        const raw = String(dcRes.data.encoding || 'base64').toLowerCase() === 'base64'
+          ? base64ToUtf8(dcRes.data.content)
+          : String(dcRes.data.content);
+        if (!raw.trim()) {
+          return {
+            branch: targetBranch,
+            repoDefaultBranch,
+            repoStableId,
+            emptyRepoConfirmed: false,
+            branchVerified: true,
+            probeState: 'probe_failed',
+            probeError: t('检测到 .devcontainer/devcontainer.json 为空内容，拒绝当作空仓覆盖。', '.devcontainer/devcontainer.json is empty; refusing to treat as empty repo.'),
+            detected: emptyDetected,
+            templateRes: dcRes,
+          };
+        }
+        const detected = parseDevcontainerMetadata(raw);
+        if (detected.parseError) {
+          return {
+            branch: targetBranch,
+            repoDefaultBranch,
+            repoStableId,
+            emptyRepoConfirmed: false,
+            branchVerified: true,
+            probeState: 'probe_failed',
+            probeError: t('检测到 .devcontainer/devcontainer.json 存在但 JSON 已损坏，拒绝当作空仓覆盖。', 'Existing .devcontainer/devcontainer.json is corrupted/invalid JSON; refusing to treat as empty.'),
+            detected,
+            templateRes: dcRes,
+          };
+        }
+        return {
+          branch: targetBranch,
+          repoDefaultBranch,
+          repoStableId,
+          emptyRepoConfirmed: false,
+          branchVerified: true,
+          probeState: detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty',
+          probeError: '',
+          detected,
+          templateRes: dcRes,
+        };
+      }
+      if (dcRes.status === 404) {
+        const msgLower = String(dcRes.data?.message || '').toLowerCase();
+        if (msgLower.includes('no commit found for the ref') || msgLower.includes('branch not found') || msgLower.includes('ref not found')) {
+          return {
+            branch: targetBranch,
+            repoDefaultBranch,
+            repoStableId,
+            emptyRepoConfirmed: false,
+            branchVerified: false,
+            probeState: 'probe_failed',
+            probeError: String(dcRes.data?.message || `Branch '${targetBranch}' not found`),
+            detected: emptyDetected,
+            templateRes: dcRes,
+          };
+        }
+        return {
+          branch: targetBranch,
+          repoDefaultBranch,
+          repoStableId,
+          emptyRepoConfirmed: false,
+          branchVerified: true,
+          probeState: 'confirmed_empty',
+          probeError: '',
+          detected: emptyDetected,
+          templateRes: dcRes,
+        };
+      }
+      return {
+        branch: targetBranch,
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: false,
+        branchVerified: true,
+        probeState: 'probe_failed',
+        probeError: `HTTP ${dcRes.status}`,
+        detected: emptyDetected,
+        templateRes: dcRes,
+      };
+    }
+
+    // CNB .cnb.yml probe
+    const ymlRes = await cnbApi(
+      'GET',
+      `/${encodeSlugPath(fullRepo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(targetBranch)}`,
+      apiOpts,
+    );
+    if (ymlRes.status === 200) {
+      if (ymlRes.truncated || typeof ymlRes.data?.content !== 'string') {
+        return {
+          branch: targetBranch,
+          repoDefaultBranch,
+          repoStableId,
+          emptyRepoConfirmed: false,
+          branchVerified: true,
+          probeState: 'probe_failed',
+          probeError: t('读取 .cnb.yml 内容缺失或响应被截断。', '.cnb.yml content missing or truncated.'),
+          detected: emptyDetected,
+          templateRes: ymlRes,
+        };
+      }
+      const raw = String(ymlRes.data.encoding || 'base64').toLowerCase() === 'base64'
+        ? base64ToUtf8(ymlRes.data.content)
+        : String(ymlRes.data.content);
+      if (!raw.trim()) {
+        return {
+          branch: targetBranch,
+          repoDefaultBranch,
+          repoStableId,
+          emptyRepoConfirmed: false,
+          branchVerified: true,
+          probeState: 'probe_failed',
+          probeError: t('检测到 .cnb.yml 为空内容，拒绝当作空仓覆盖。', '.cnb.yml is empty; refusing to treat as empty repo.'),
+          detected: emptyDetected,
+          templateRes: ymlRes,
+        };
+      }
+      const detected = parseCnbYmlMetadata(raw);
+      return {
+        branch: targetBranch,
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: false,
+        branchVerified: true,
+        probeState: detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty',
+        probeError: '',
+        detected,
+        templateRes: ymlRes,
+      };
+    }
+    if (ymlRes.status === 404) {
+      const msgLower = String(ymlRes.data?.message || ymlRes.data?.errmsg || '').toLowerCase();
+      if (msgLower.includes('branch') || msgLower.includes('reference') || msgLower.includes('revision') || msgLower.includes('ref not found')) {
+        return {
+          branch: targetBranch,
+          repoDefaultBranch,
+          repoStableId,
+          emptyRepoConfirmed: false,
+          branchVerified: false,
+          probeState: 'probe_failed',
+          probeError: String(ymlRes.data?.message || ymlRes.data?.errmsg || `Branch '${targetBranch}' not found`),
+          detected: emptyDetected,
+          templateRes: ymlRes,
+        };
+      }
+      return {
+        branch: targetBranch,
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: false,
+        branchVerified: true,
+        probeState: 'confirmed_empty',
+        probeError: '',
+        detected: emptyDetected,
+        templateRes: ymlRes,
+      };
+    }
+    return {
+      branch: targetBranch,
+      repoDefaultBranch,
+      repoStableId,
+      emptyRepoConfirmed: false,
+      branchVerified: true,
+      probeState: 'probe_failed',
+      probeError: `HTTP ${ymlRes.status}`,
+      detected: emptyDetected,
+      templateRes: ymlRes,
+    };
+  } catch (err) {
+    return {
+      branch: targetBranch,
+      repoDefaultBranch,
+      repoStableId,
+      emptyRepoConfirmed: false,
+      branchVerified: true,
+      probeState: 'probe_failed',
+      probeError: err instanceof Error ? err.message : String(err),
+      detected: emptyDetected,
+      templateRes: null,
+    };
+  }
+}
+
 async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
   const backend = params.backend === 'github' ? 'github' : 'cnb';
   const fullRepo = normalizeRepoSlug(params.repo);
@@ -2771,8 +3905,8 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
   const vaultScope = rawScope && rawScope !== DEFAULT_VAULT_SCOPE ? validateIsolatedVaultScope(rawScope) : '';
   const ephemeralToken = !vaultScope && typeof params.ephemeralToken === 'string' ? params.ephemeralToken.trim() : '';
   const apiOpts = { callId, vaultScope, ephemeralToken, timeoutMs: 15000 };
+  const explicitBranch = String(params.branch || '').trim();
 
-  let branch = String(params.branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
   if (backend === 'github') {
     const [oEnc, nEnc] = splitGithubRepo(fullRepo);
     const repoRes = await githubApi('GET', `/repos/${oEnc}/${nEnc}`, apiOpts);
@@ -2788,48 +3922,14 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
     if (repoRes.data.private !== true) {
       throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：${fullRepo} 是公开仓库，严禁接入或写入 CloudDive！`, `SECURITY REFUSAL: ${fullRepo} is a public repository.`));
     }
-    const repoDefaultBranch = String(repoRes.data?.default_branch || '').trim();
-    const explicitBranch = String(params.branch || '').trim();
-    branch = explicitBranch || repoDefaultBranch || DEFAULT_BRANCH;
 
-    let detected = { isCloudDive: false, cpus: null, machine: '', resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT };
-    let probeState = 'probe_failed';
-    let probeError = '';
-    try {
-      const dcRes = await githubApi('GET', `/repos/${oEnc}/${nEnc}/contents/.devcontainer/devcontainer.json?ref=${encodeURIComponent(branch)}`, apiOpts);
-      if (dcRes.status === 200 && dcRes.data?.content) {
-        const raw = String(dcRes.data.encoding || 'base64').toLowerCase() === 'base64' ? base64ToUtf8(dcRes.data.content) : String(dcRes.data.content);
-        detected = parseDevcontainerMetadata(raw);
-        if (detected.parseError) {
-          probeState = 'probe_failed';
-          probeError = t('检测到 .devcontainer/devcontainer.json 存在但 JSON 已损坏，拒绝当作空仓覆盖。', 'Existing .devcontainer/devcontainer.json is corrupted/invalid JSON; refusing to treat as empty.');
-        } else {
-          probeState = detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
-        }
-      } else if (dcRes.status === 404) {
-        const msgLower = String(dcRes.data?.message || '').toLowerCase();
-        if (msgLower.includes('no commit found for the ref') || msgLower.includes('branch not found')) {
-          probeState = 'probe_failed';
-          probeError = String(dcRes.data?.message || `Branch '${branch}' not found`);
-        } else if (explicitBranch && repoDefaultBranch && explicitBranch !== repoDefaultBranch) {
-          const brRes = await githubApi('GET', `/repos/${oEnc}/${nEnc}/branches/${encodeURIComponent(branch)}`, apiOpts).catch(() => ({ status: 0 }));
-          if (brRes.status === 200) {
-            probeState = 'confirmed_empty';
-          } else {
-            probeState = 'probe_failed';
-            probeError = t(`目标分支「${branch}」不存在或不可访问（HTTP ${brRes.status || 0}），拒绝将 404 误判为空仓。`, `Target branch '${branch}' not found or inaccessible (HTTP ${brRes.status || 0}); refusing to treat 404 as empty repo.`);
-          }
-        } else {
-          probeState = 'confirmed_empty';
-        }
-      } else {
-        probeState = 'probe_failed';
-        probeError = `HTTP ${dcRes.status}`;
-      }
-    } catch (err) {
-      probeState = 'probe_failed';
-      probeError = err instanceof Error ? err.message : String(err);
-    }
+    const probe = await resolveBranchAndProbeTemplate({
+      backend: 'github',
+      fullRepo,
+      explicitBranch,
+      repoMeta: repoRes.data,
+      apiOpts,
+    });
 
     const secReady = await readSecretsReadiness();
     const localGatewayTokenPresent = Boolean(secReady.secrets.clouddive_api_token);
@@ -2837,23 +3937,27 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
       ok: true,
       backend: 'github',
       repo: fullRepo,
-      branch,
+      repoStableId: probe.repoStableId,
+      branch: probe.branch,
+      emptyRepoConfirmed: probe.emptyRepoConfirmed,
       private: true,
-      isCloudDive: probeState === 'confirmed_clouddive',
-      probeState,
-      ...(probeError ? { probeError } : {}),
-      detected,
+      isCloudDive: probe.probeState === 'confirmed_clouddive',
+      probeState: probe.probeState,
+      ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
+      ...(probe.branches ? { branches: probe.branches } : {}),
+      ...(probe.probeError ? { probeError: probe.probeError } : {}),
+      detected: probe.detected,
       localGatewayTokenPresent,
       recommendedAdoptionMode:
-        probeState === 'probe_failed'
+        probe.probeState === 'probe_failed'
           ? 'probe-failed'
-          : probeState === 'confirmed_clouddive'
+          : probe.probeState === 'confirmed_clouddive'
             ? (localGatewayTokenPresent && !vaultScope && !ephemeralToken ? 'reuse-local' : 'user-supplied-token')
             : 'init-empty',
     };
   }
 
-  // CNB private check + .cnb.yml inspection + Worker read-only remote secrets inspection
+  // CNB private check + unified branch & .cnb.yml probe + Worker read-only remote secrets inspection
   const repoRes = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}`, apiOpts);
   if (repoRes.status === 401 || repoRes.status === 403) {
     throw new PluginError('CNB_AUTH_FAILED', t(`CNB 鉴权失败（HTTP ${repoRes.status}）。`, `CNB auth failed (HTTP ${repoRes.status}).`));
@@ -2868,51 +3972,23 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
   if (vis !== 'private') {
     throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：${fullRepo} 不是私有仓库（visibility=${vis}），严禁接入！`, `SECURITY REFUSAL: ${fullRepo} is not private (visibility=${vis}).`));
   }
-  const repoDefaultBranch = String(repoRes.data?.default_branch || repoRes.data?.head_ref || '').trim();
-  const explicitBranch = String(params.branch || '').trim();
-  branch = explicitBranch || repoDefaultBranch || DEFAULT_BRANCH;
 
-  let detected = { isCloudDive: false, cpus: null, resolution: DEFAULT_RESOLUTION, stateTag: DEFAULT_STATE_TAG, port: DEFAULT_PORT, secretsRepo: '', secretsBranch: DEFAULT_BRANCH, secretsFile: '' };
-  let probeState = 'probe_failed';
-  let probeError = '';
-  try {
-    const ymlRes = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(branch)}`, apiOpts);
-    if (ymlRes.status === 200 && ymlRes.data?.content) {
-      const raw = String(ymlRes.data.encoding || 'base64').toLowerCase() === 'base64' ? base64ToUtf8(ymlRes.data.content) : String(ymlRes.data.content);
-      detected = parseCnbYmlMetadata(raw);
-      probeState = detected.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
-    } else if (ymlRes.status === 404) {
-      const msgLower = String(ymlRes.data?.message || ymlRes.data?.errmsg || '').toLowerCase();
-      if (msgLower.includes('branch') || msgLower.includes('reference') || msgLower.includes('revision') || msgLower.includes('ref not found')) {
-        probeState = 'probe_failed';
-        probeError = String(ymlRes.data?.message || ymlRes.data?.errmsg || `Branch '${branch}' not found`);
-      } else if (explicitBranch && repoDefaultBranch && explicitBranch !== repoDefaultBranch) {
-        const brRes = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}/-/git/branches/${encodeURIComponent(branch)}`, apiOpts).catch(() => ({ status: 0 }));
-        if (brRes.status === 200) {
-          probeState = 'confirmed_empty';
-        } else {
-          probeState = 'probe_failed';
-          probeError = t(`目标分支「${branch}」不存在或不可访问（HTTP ${brRes.status || 0}），拒绝将 404 误判为空仓。`, `Target branch '${branch}' not found or inaccessible (HTTP ${brRes.status || 0}); refusing to treat 404 as empty repo.`);
-        }
-      } else {
-        probeState = 'confirmed_empty';
-      }
-    } else {
-      probeState = 'probe_failed';
-      probeError = `HTTP ${ymlRes.status}`;
-    }
-  } catch (err) {
-    probeState = 'probe_failed';
-    probeError = err instanceof Error ? err.message : String(err);
-  }
+  const probe = await resolveBranchAndProbeTemplate({
+    backend: 'cnb',
+    fullRepo,
+    explicitBranch,
+    repoMeta: repoRes.data,
+    apiOpts,
+  });
 
   let secretsInspect = null;
   let secretsInspectError = '';
+  const detected = probe.detected;
   const secretsRepo = String(params.secretsRepo || detected.secretsRepo || `${owner}/secrets`).trim();
   const secretsFile = String(params.secretsFile || detected.secretsFile || 'clouddive.yml').trim();
   const secretsBranch = String(detected.secretsBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
 
-  if (probeState === 'confirmed_clouddive' && cindy.node && typeof cindy.node.request === 'function') {
+  if (probe.probeState === 'confirmed_clouddive' && cindy.node && typeof cindy.node.request === 'function') {
     try {
       // Global Vault uses action-multiplexed cnb/sync_secrets (zero ghost.json permission changes); isolated uses cnb/inspect_remote_secrets
       const nodeMethod = vaultScope || ephemeralToken ? 'cnb/inspect_remote_secrets' : 'cnb/sync_secrets';
@@ -2936,8 +4012,8 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
     }
   }
 
-  let recommendedAdoptionMode = probeState === 'probe_failed' ? 'probe-failed' : 'init-empty';
-  if (probeState === 'confirmed_clouddive') {
+  let recommendedAdoptionMode = probe.probeState === 'probe_failed' ? 'probe-failed' : 'init-empty';
+  if (probe.probeState === 'confirmed_clouddive') {
     if (secretsInspectError) {
       recommendedAdoptionMode = 'inspect-failed';
     } else if (secretsInspect?.exists && secretsInspect?.hasApiToken) {
@@ -2953,11 +4029,15 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
     ok: true,
     backend: 'cnb',
     repo: fullRepo,
-    branch,
+    repoStableId: probe.repoStableId,
+    branch: probe.branch,
+    emptyRepoConfirmed: probe.emptyRepoConfirmed,
     private: true,
-    isCloudDive: probeState === 'confirmed_clouddive',
-    probeState,
-    ...(probeError ? { probeError } : {}),
+    isCloudDive: probe.probeState === 'confirmed_clouddive',
+    probeState: probe.probeState,
+    ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
+    ...(probe.branches ? { branches: probe.branches } : {}),
+    ...(probe.probeError ? { probeError: probe.probeError } : {}),
     detected: { ...detected, secretsRepo, secretsFile, secretsBranch },
     secretsInspect,
     ...(secretsInspectError ? { secretsInspectError } : {}),
@@ -3005,6 +4085,23 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
     }
   };
   assertProfileRepoNotConflicting(existingProfile);
+
+  // Upfront strict validation of merged AI override (especially custom baseUrl & cnb no manual key) BEFORE any local/remote side effects!
+  const attachAiOverrideApiKey = typeof params.aiOverrideApiKey === 'string' ? params.aiOverrideApiKey.trim() : '';
+  let attachAiOverride;
+  if (params.aiOverride && typeof params.aiOverride === 'object' && !Array.isArray(params.aiOverride)) {
+    const rawMergedAiOverride = {
+      ...(existingProfile?.aiOverride && typeof existingProfile.aiOverride === 'object' ? existingProfile.aiOverride : {}),
+      ...params.aiOverride,
+    };
+    const aiVal = validateMergedAiConfig(rawMergedAiOverride, { apiKey: attachAiOverrideApiKey });
+    attachAiOverride = sanitizeProfileAiOverride({
+      ...rawMergedAiOverride,
+      ...(aiVal.normalizedBaseUrl !== undefined ? { baseUrl: aiVal.normalizedBaseUrl } : {}),
+    });
+  } else if (attachAiOverrideApiKey && existingProfile?.aiOverride) {
+    validateMergedAiConfig(existingProfile.aiOverride, { apiKey: attachAiOverrideApiKey });
+  }
 
   // Inspect repo privacy + existing CloudDive template WITHOUT writing anything to runner repo!
   const rawScopeParam = String(params.vaultScope || '').trim();
@@ -3079,8 +4176,6 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
   const effectiveBranch = inspected.branch || DEFAULT_BRANCH;
   const effectivePort = String(detected.port || DEFAULT_PORT);
   const effectiveStateTag = String(detected.stateTag || DEFAULT_STATE_TAG);
-  const attachAiOverride = sanitizeProfileAiOverride(params.aiOverride);
-  const attachAiOverrideApiKey = typeof params.aiOverrideApiKey === 'string' ? params.aiOverrideApiKey.trim() : '';
 
   const assertVaultImmutable = (finalMode, finalScope) => {
     if (finalMode === 'isolated') {
@@ -3521,17 +4616,31 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       timeoutMs: 45000,
     });
     if (sRes?.ok && sRes.result) {
+      if (sRes.result.status === 'retryable_sync_failed' || (sRes.result.ok === false && sRes.result.status !== 'manual_sync_required')) {
+        throw new PluginError(
+          'GITHUB_SECRETS_SYNC_FAILED',
+          sRes.result.reason || t('同步 GitHub Codespaces 密钥失败（可重试），已中止接入。', 'Failed to sync GitHub Codespaces secrets (retryable).'),
+          { secretsSync: sRes.result },
+        );
+      }
       secretsSync = sRes.result;
       touchedSecretsRepo = Boolean(sRes.result.synced);
-    } else {
+    } else if (sRes?.errorCode === 'GH_NOT_INSTALLED') {
       secretsSync = {
         synced: false,
+        status: 'manual_sync_required',
         apiTokenOnly: true,
         touchedArchiveKey: false,
         needsManualSecrets: true,
         secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`,
-        reason: sRes?.message || 'Failed to sync CLOUDDIVE_API_TOKEN',
+        reason: sRes?.message || 'gh CLI not installed',
       };
+    } else {
+      throw new PluginError(
+        sRes?.errorCode || 'GITHUB_SECRETS_SYNC_FAILED',
+        sRes?.message || t('同步 GitHub Codespaces 密钥失败。', 'Failed to sync GitHub Codespaces secrets.'),
+        { result: sRes?.result || null },
+      );
     }
   }
 
@@ -3697,10 +4806,11 @@ async function probeCnbPrivateRepo(repoSlug, { callId, vaultScope = '', ephemera
       );
     }
     const defaultBranch = String(getRes.data?.default_branch || getRes.data?.head_ref || '').trim();
-    return { repo: clean, exists: true, visibility: 'Private', defaultBranch };
+    const repoStableId = extractRepoStableId('cnb', getRes.data);
+    return { repo: clean, exists: true, visibility: 'Private', defaultBranch, repoStableId, repoMeta: getRes.data };
   }
   if (getRes.status === 404) {
-    return { repo: clean, exists: false, visibility: '', defaultBranch: '' };
+    return { repo: clean, exists: false, visibility: '', defaultBranch: '', repoStableId: '', repoMeta: null };
   }
   throw new PluginError('CNB_API_ERROR', t(`检查 CNB 仓库 ${clean} 失败（HTTP ${getRes.status}）。请核对 CNB_TOKEN 权限。`, `Failed to inspect CNB repo ${clean} (HTTP ${getRes.status}).`));
 }
@@ -3729,7 +4839,14 @@ async function createCnbPrivateRepo(repoSlug, description, { callId, vaultScope 
   if (vis !== 'private') {
     throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建 CNB 仓库 ${clean} 未确认为私有（visibility=${vis}）。`, `SECURITY REFUSAL: Created CNB repo ${clean} did not confirm Private visibility.`));
   }
-  return { repo: clean, created: true, visibility: 'Private' };
+  return {
+    repo: clean,
+    created: true,
+    visibility: 'Private',
+    defaultBranch: String(createRes.data?.default_branch || createRes.data?.head_ref || '').trim(),
+    repoStableId: extractRepoStableId('cnb', createRes.data),
+    repoMeta: createRes.data,
+  };
 }
 
 async function ensureCnbPrivateRepoExists(repoSlug, description, { callId, vaultScope = '', ephemeralToken = '' } = {}) {
@@ -3748,8 +4865,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   const lastSlash = fullRepo.lastIndexOf('/');
   const owner = fullRepo.slice(0, lastSlash);
   const repoLeaf = fullRepo.slice(lastSlash + 1);
+  // Keep explicitBranch unset until unified branch resolution finishes (Contract 4)
   const explicitBranch = String(params.branch || '').trim();
-  const branch = explicitBranch || DEFAULT_BRANCH;
   const cpus = normalizeCpus(params.cpus ?? cfg.default_cpus ?? 4, 4);
   const resolution = normalizeResolution(params.resolution || cfg.default_resolution || DEFAULT_RESOLUTION) || DEFAULT_RESOLUTION;
   const otherProfileIds = (Array.isArray(cfg.profiles) ? cfg.profiles : [])
@@ -3808,194 +4925,489 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     assertVaultScopeNotInUse(cfg, vaultScope, profileId);
   }
 
-  const effectiveScope = isIsolated ? vaultScope : '';
-  const scopedToken = typeof params.vaultPlatformToken === 'string' ? params.vaultPlatformToken.trim() : '';
-  let isolatedScopeReady = false;
-  let createdIsolatedScopeInThisCall = false;
-  let remoteSecretsTouched = false;
-
-  const ensureIsolatedScopeReady = async () => {
-    if (!isIsolated || isolatedScopeReady) return;
-    const initialSecrets = {};
-    if (scopedToken) {
-      initialSecrets[backend === 'github' ? 'github_token' : 'cnb_token'] = scopedToken;
-    }
-    const initVaultRes = await cindy.node.request({
-      method: 'vault/init_scope',
-      params: {
-        scope: vaultScope,
-        mode: vaultProviderMode,
-        ownerProfileId: profileId,
-        createOnly: !existingProfile,
-        ...(vaultProviderMode === 'local-http'
-          ? {
-              endpoint: String(params.vaultEndpoint || '').trim(),
-              tokenEnv: String(params.vaultTokenEnv || '').trim(),
-              tokenHeader: String(params.vaultTokenHeader || 'X-Vault-Token').trim(),
-            }
-          : {
-              passphraseEnv: String(params.vaultPassphraseEnv || '').trim(),
-            }),
-        ...(Object.keys(initialSecrets).length > 0 ? { initialSecrets } : {}),
-        pluginVersion: PLUGIN_VERSION,
-      },
-      timeoutMs: 25000,
+  // Upfront strict validation of merged AI override (custom baseUrl & cnb no manual key) BEFORE any local/remote side effects!
+  const initAiOverrideApiKey = typeof params.aiOverrideApiKey === 'string' ? params.aiOverrideApiKey.trim() : '';
+  let validatedAiOverride;
+  if (params.aiOverride && typeof params.aiOverride === 'object' && !Array.isArray(params.aiOverride)) {
+    const rawMergedAiOverride = {
+      ...(existingProfile?.aiOverride && typeof existingProfile.aiOverride === 'object' ? existingProfile.aiOverride : {}),
+      ...params.aiOverride,
+    };
+    const aiVal = validateMergedAiConfig(rawMergedAiOverride, { apiKey: initAiOverrideApiKey });
+    validatedAiOverride = sanitizeProfileAiOverride({
+      ...rawMergedAiOverride,
+      ...(aiVal.normalizedBaseUrl !== undefined ? { baseUrl: aiVal.normalizedBaseUrl } : {}),
     });
-    if (!initVaultRes?.ok) {
-      throw new PluginError(
-        initVaultRes?.errorCode || 'VAULT_INIT_FAILED',
-        initVaultRes?.message || t(`初始化局部独立 Vault 域「${vaultScope}」失败。`, `Failed to initialize isolated Vault scope '${vaultScope}'.`),
-      );
-    }
-    isolatedScopeReady = true;
-    if (!existingProfile) createdIsolatedScopeInThisCall = true;
-  };
-
-  const rollbackCreatedScopeIfSafe = async () => {
-    if (createdIsolatedScopeInThisCall && !remoteSecretsTouched) {
-      createdIsolatedScopeInThisCall = false;
-      try {
-        await cindy.node.request({
-          method: 'vault/delete_scope',
-          params: { scope: vaultScope },
-          timeoutMs: 15000,
-        });
-      } catch {}
-    }
-  };
-
-  // For isolated profiles with a platform token, run ALL remote privacy & template/branch probes via ephemeralToken
-  // BEFORE creating or writing any local Vault scope so remote 503/errors leave ZERO local residual files!
-  let preflightApiOpts;
-  if (isIsolated && scopedToken && !existingProfile) {
-    preflightApiOpts = { callId, ephemeralToken: scopedToken };
-  } else if (isIsolated && !existingProfile) {
-    await ensureIsolatedScopeReady();
-    preflightApiOpts = { callId, vaultScope: effectiveScope };
-  } else {
-    preflightApiOpts = { callId, vaultScope: effectiveScope };
+  } else if (initAiOverrideApiKey && existingProfile?.aiOverride) {
+    validateMergedAiConfig(existingProfile.aiOverride, { apiKey: initAiOverrideApiKey });
   }
 
-  try {
-    if (backend === 'cnb') {
-      const secretsRepo = normalizeRepoSlug(params.secretsRepo || `${owner}/secrets`);
-      const explicitFile = String(params.secretsFile || '').trim().replace(/^\/+/, '');
-      // Derive independent per-profile CNB secrets filename by default (e.g. clouddive-<id>.yml)
-      const secretsFile = explicitFile || deriveCnbSecretsFilename(profileId);
-      const secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/main/${secretsFile}`;
+  const effectiveScope = isIsolated ? vaultScope : '';
+  const scopedToken = typeof params.vaultPlatformToken === 'string' ? params.vaultPlatformToken.trim() : '';
+  const userApiToken = typeof params.userApiToken === 'string' ? params.userApiToken.trim() : '';
 
-      // 1. Remote preflight BEFORE creating local isolated Vault: verify private visibility + probe .cnb.yml & branch!
-      const runnerProbe = await probeCnbPrivateRepo(fullRepo, preflightApiOpts);
-      if (runnerProbe.exists) {
-        const ymlProbe = await cnbApi(
-          'GET',
-          `/${encodeSlugPath(fullRepo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(branch)}`,
-          preflightApiOpts,
+  // In-process active-actor exclusivity guard (paired with cross-process .init-lease.json in Worker)
+  if (isIsolated && activeInitOps.has(vaultScope)) {
+    throw new PluginError(
+      'VAULT_INIT_IN_PROGRESS',
+      t(
+        `隔离 Vault 域「${vaultScope}」当前有活动初始化正在执行，拒绝并发接管。`,
+        `Isolated Vault scope '${vaultScope}' has an active initialization in progress; refusing concurrent takeover.`,
+      ),
+      { scope: vaultScope },
+    );
+  }
+  if (isIsolated) activeInitOps.add(vaultScope);
+
+  let isolatedScopeReady = false;
+  let createdIsolatedScopeInThisCall = false;
+  let remoteSecretsAttempted = false;
+  let externalSecretsWritten = false;
+  let initOpId = '';
+  let initGeneration = 0;
+  let initLeaseToken = '';
+  let initLeaseActive = false;
+  let activeJournal = null;
+
+  const getLeaseFields = () => (
+    isIsolated && initOpId
+      ? { initOpId, generation: initGeneration, leaseToken: initLeaseToken, ownerProfileId: profileId }
+      : {}
+  );
+
+  const patchJournal = async (patch) => {
+    if (!isIsolated || !initOpId) return;
+    const upd = await cindy.node.request({
+      method: 'vault/update_init_journal',
+      params: {
+        scope: vaultScope,
+        initOpId,
+        generation: initGeneration,
+        leaseToken: initLeaseToken,
+        patch,
+      },
+      timeoutMs: 15000,
+    });
+    if (!upd?.ok) {
+      throw new PluginError(
+        upd?.errorCode || 'INIT_JOURNAL_UPDATE_FAILED',
+        upd?.message || t(`更新初始化操作日志失败（${vaultScope}）。`, `Failed to update init journal for '${vaultScope}'.`),
+      );
+    }
+    if (upd.result?.journal) activeJournal = upd.result.journal;
+  };
+
+  try {
+    // Inspect existing isolated scope read-only BEFORE any dir creation or remote write
+    let inspectedScope = null;
+    if (isIsolated && cindy.node && typeof cindy.node.request === 'function') {
+      const inspRes = await cindy.node.request({
+        method: 'vault/inspect_init_scope',
+        params: { scope: vaultScope },
+        timeoutMs: 15000,
+      });
+      if (inspRes?.ok && inspRes.result) {
+        inspectedScope = inspRes.result;
+      }
+      if (inspectedScope?.exists && inspectedScope.activeLease?.alive) {
+        throw new PluginError(
+          'VAULT_INIT_IN_PROGRESS',
+          t(
+            `隔离 Vault 域「${vaultScope}」正由进程 PID=${inspectedScope.activeLease.ownerPid} 执行初始化，拒绝抢占接管。`,
+            `Isolated Vault scope '${vaultScope}' is actively owned by PID=${inspectedScope.activeLease.ownerPid}; refusing takeover.`,
+          ),
+          { scope: vaultScope, activeLease: inspectedScope.activeLease },
         );
-        if (ymlProbe.status === 404) {
-          const msgLower = String(ymlProbe.data?.message || ymlProbe.data?.errmsg || '').toLowerCase();
-          if (msgLower.includes('branch') || msgLower.includes('reference') || msgLower.includes('revision') || msgLower.includes('ref not found')) {
-            throw new PluginError(
-              'REPO_PROBE_FAILED',
-              t(
-                `探测 CNB 仓库 ${fullRepo} 分支「${branch}」失败（${ymlProbe.data?.message || ymlProbe.data?.errmsg || 'branch not found'}），已中止初始化（零密钥写入）。`,
-                `Target branch '${branch}' in '${fullRepo}' was not found (${ymlProbe.data?.message || ymlProbe.data?.errmsg || 'HTTP 404'}); aborting init before writing tokens.`,
-              ),
-              { repo: fullRepo, branch, status: 404 },
-            );
-          }
-          if (explicitBranch && runnerProbe.defaultBranch && explicitBranch !== runnerProbe.defaultBranch) {
-            const brRes = await cnbApi(
-              'GET',
-              `/${encodeSlugPath(fullRepo)}/-/git/branches/${encodeURIComponent(branch)}`,
-              preflightApiOpts,
-            ).catch(() => ({ status: 0 }));
-            if (brRes.status !== 200) {
-              throw new PluginError(
-                'REPO_PROBE_FAILED',
-                t(
-                  `目标分支「${branch}」在仓库 ${fullRepo} 中不存在或不可访问（HTTP ${brRes.status || 0}），拒绝误判为空仓并已中止初始化。`,
-                  `Target branch '${branch}' in '${fullRepo}' not found or inaccessible (HTTP ${brRes.status || 0}); aborting init.`,
-                ),
-                { repo: fullRepo, branch, status: brRes.status || 0 },
-              );
-            }
-          }
-        } else if (ymlProbe.status !== 200) {
+      }
+      // Tokenless isolated init: ONLY allowed when reading an existing same-target bound scope that already has the platform token!
+      if (!scopedToken) {
+        const tokenKey = backend === 'github' ? 'github_token' : 'cnb_token';
+        const hasStoredPlatformToken = Boolean(inspectedScope?.exists && inspectedScope.keys?.[tokenKey]);
+        const matchesExistingTarget = Boolean(
+          existingProfile &&
+          existingProfile.vaultMode === 'isolated' &&
+          existingProfile.vaultScope === vaultScope,
+        );
+        const matchesPendingTarget = Boolean(
+          inspectedScope?.exists &&
+          inspectedScope.initState === 'pending' &&
+          inspectedScope.journal &&
+          inspectedScope.journal.ownerProfileId === profileId &&
+          inspectedScope.journal.boundBackend === backend &&
+          normalizeRepoSlug(inspectedScope.journal.boundRepo || '').toLowerCase() === fullRepo.toLowerCase(),
+        );
+        if (!hasStoredPlatformToken || (!matchesExistingTarget && !matchesPendingTarget)) {
           throw new PluginError(
-            'REPO_PROBE_FAILED',
+            'VAULT_TOKEN_REQUIRED',
             t(
-              `探测 CNB 仓库 ${fullRepo} 模板（.cnb.yml）失败（HTTP ${ymlProbe.status}），为防止覆写已有仓库密钥已中止初始化。`,
-              `Failed to probe .cnb.yml in '${fullRepo}' (HTTP ${ymlProbe.status}); aborting init before writing tokens.`,
+              `初始化隔离 Vault 域「${vaultScope}」缺少平台令牌（vaultPlatformToken），且不存在同目标已绑定令牌域，已前置拦截（0 建域 / 0 远写）。`,
+              `Isolated Vault init for '${vaultScope}' requires vaultPlatformToken (or an existing bound scope for the same target); aborted upfront with 0 side effects.`,
             ),
-            { repo: fullRepo, status: ymlProbe.status },
+            { scope: vaultScope, backend, repo: fullRepo },
           );
         }
       }
+    }
+
+    const isPendingResume = Boolean(isIsolated && inspectedScope?.exists && inspectedScope.initState === 'pending');
+
+    const ensureIsolatedScopeReady = async (journalMeta) => {
+      if (!isIsolated || isolatedScopeReady) return { created: false, resumed: false, journal: activeJournal };
+      const initialSecrets = {};
+      if (scopedToken) {
+        initialSecrets[backend === 'github' ? 'github_token' : 'cnb_token'] = scopedToken;
+      }
+      const initVaultRes = await cindy.node.request({
+        method: 'vault/init_scope',
+        params: {
+          scope: vaultScope,
+          mode: vaultProviderMode,
+          ownerProfileId: profileId,
+          createOnly: !existingProfile && !isPendingResume,
+          resumeInit: isPendingResume,
+          initJournal: {
+            ownerProfileId: profileId,
+            boundBackend: backend,
+            boundRepo: fullRepo,
+            repoStableId: journalMeta.repoStableId || '',
+            createdRunnerRepo: Boolean(journalMeta.createdRunnerRepo),
+            allowArchiveKeyInit: Boolean(journalMeta.allowArchiveKeyInit),
+            ...(typeof params.allowArchiveKeyInit === 'boolean'
+              ? { explicitAllowArchiveKeyInit: params.allowArchiveKeyInit }
+              : {}),
+            targetBranch: journalMeta.targetBranch || DEFAULT_BRANCH,
+            emptyRepoConfirmed: Boolean(journalMeta.emptyRepoConfirmed),
+            secretsRepo: journalMeta.secretsRepo || '',
+            secretsBranch: journalMeta.secretsBranch || '',
+            secretsFile: journalMeta.secretsFile || '',
+          },
+          ...(vaultProviderMode === 'local-http'
+            ? {
+                endpoint: String(params.vaultEndpoint || '').trim(),
+                tokenEnv: String(params.vaultTokenEnv || '').trim(),
+                tokenHeader: String(params.vaultTokenHeader || 'X-Vault-Token').trim(),
+              }
+            : {
+                passphraseEnv: String(params.vaultPassphraseEnv || '').trim(),
+              }),
+          ...(Object.keys(initialSecrets).length > 0 ? { initialSecrets } : {}),
+          pluginVersion: PLUGIN_VERSION,
+        },
+        timeoutMs: 25000,
+      });
+      if (!initVaultRes?.ok) {
+        throw new PluginError(
+          initVaultRes?.errorCode || 'VAULT_INIT_FAILED',
+          initVaultRes?.message || t(`初始化局部独立 Vault 域「${vaultScope}」失败。`, `Failed to initialize isolated Vault scope '${vaultScope}'.`),
+        );
+      }
+      const r = initVaultRes.result || {};
+      isolatedScopeReady = true;
+      // Trust explicit Worker return values (NEVER infer from !existingProfile!)
+      createdIsolatedScopeInThisCall = Boolean(r.created);
+      initOpId = String(r.initOpId || '');
+      initGeneration = Number.isSafeInteger(r.generation) ? r.generation : 0;
+      initLeaseToken = String(r.leaseToken || '');
+      initLeaseActive = Boolean(initOpId && initLeaseToken);
+      activeJournal = r.journal || null;
+      if (activeJournal?.remoteSecretsAttempted) remoteSecretsAttempted = true;
+      if (activeJournal?.externalSecretsWritten) externalSecretsWritten = true;
+      return {
+        created: Boolean(r.created),
+        resumed: Boolean(r.resumed),
+        journal: activeJournal,
+      };
+    };
+
+    // Idempotent recovery: if KV already committed THIS EXACT initOpId AND secrets+bootstrap steps are done,
+    // finish ONLY mark_scope_ready without re-pushing secrets or re-bootstrapping!
+    const tryIdempotentMarkReadyOnly = async (resumedFlag) => {
+      if (!isIsolated || !resumedFlag || !initOpId || !activeJournal) return null;
+      const steps = activeJournal.steps || {};
+      const secretsDone = Boolean(steps.secretsSynced || steps.secretsManualRequired);
+      if (!secretsDone || !steps.bootstrapped) return null;
+      const latestCfg = await readKvConfig();
+      const committedProf = (Array.isArray(latestCfg.profiles) ? latestCfg.profiles : []).find((p) => p.id === profileId);
+      if (!committedProf || committedProf.initOpId !== initOpId) return null;
+      if (!steps.kvCommitted) {
+        await patchJournal({ steps: { kvCommitted: true } });
+      }
+      const readyRes = await cindy.node.request({
+        method: 'vault/mark_scope_ready',
+        params: {
+          scope: vaultScope,
+          ownerProfileId: profileId,
+          initOpId,
+          generation: initGeneration,
+          leaseToken: initLeaseToken,
+          kvInitOpId: committedProf.initOpId,
+        },
+        timeoutMs: 15000,
+      });
+      if (!readyRes?.ok) {
+        throw new PluginError(
+          readyRes?.errorCode || 'VAULT_MARK_READY_FAILED',
+          readyRes?.message || t(`标记隔离 Vault 域「${vaultScope}」为 ready 失败。`, `Failed to mark isolated Vault scope '${vaultScope}' ready.`),
+        );
+      }
+      initLeaseActive = false;
+      bc?.postMessage({ type: 'settings-changed' });
+      return {
+        ok: true,
+        resumedMarkReadyOnly: true,
+        backend,
+        profileId,
+        repo: fullRepo,
+        branch: committedProf.branch || activeJournal.targetBranch || DEFAULT_BRANCH,
+        repoCreated: Boolean(activeJournal.createdRunnerRepo),
+        secretsSynced: Boolean(steps.secretsSynced),
+        ...(steps.secretsManualRequired ? { needsManualSecrets: true, secretsStatus: 'pending_manual_sync' } : {}),
+        touchedArchiveKey: Boolean(activeJournal.allowArchiveKeyInit),
+        cpus: committedProf.cpus || cpus,
+        resolution: committedProf.resolution || resolution,
+        vaultMode,
+        vaultScope,
+        vaultProviderMode,
+        initOpId,
+        defaultProfileId: latestCfg.defaultProfileId || profileId,
+      };
+    };
+
+    // Preflight API options: use ephemeralToken when isolated+token so remote failures leave ZERO local files!
+    const preflightApiOpts = isIsolated && scopedToken
+      ? { callId, ephemeralToken: scopedToken }
+      : { callId, vaultScope: effectiveScope };
+
+    if (backend === 'cnb') {
+      const secretsRepo = normalizeRepoSlug(params.secretsRepo || `${owner}/secrets`);
+      const explicitFile = String(params.secretsFile || '').trim().replace(/^\/+/, '');
+      const secretsFile = explicitFile || deriveCnbSecretsFilename(profileId);
+      const secretsBranch = 'main';
+      const secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/${secretsBranch}/${secretsFile}`;
+
+      // 1. Unified remote preflight BEFORE creating local isolated Vault
+      const runnerProbe = await probeCnbPrivateRepo(fullRepo, preflightApiOpts);
+      let resolvedBranch = explicitBranch || DEFAULT_BRANCH;
+      let emptyRepoConfirmed = !runnerProbe.exists;
+      let repoStableId = runnerProbe.repoStableId || '';
+
+      if (runnerProbe.exists) {
+        const branchProbe = await resolveBranchAndProbeTemplate({
+          backend: 'cnb',
+          fullRepo,
+          explicitBranch,
+          repoMeta: runnerProbe.repoMeta,
+          apiOpts: preflightApiOpts,
+        });
+        if (branchProbe.probeState === 'probe_failed') {
+          throw new PluginError(
+            branchProbe.errorCode || 'REPO_PROBE_FAILED',
+            branchProbe.probeError || t(`探测 CNB 仓库 ${fullRepo} 失败，已中止初始化。`, `Failed to probe CNB repo '${fullRepo}'; aborting init.`),
+            { repo: fullRepo, branch: branchProbe.branch, ...(branchProbe.branches ? { branches: branchProbe.branches } : {}) },
+          );
+        }
+        resolvedBranch = branchProbe.branch || resolvedBranch;
+        emptyRepoConfirmed = Boolean(branchProbe.emptyRepoConfirmed);
+        repoStableId = branchProbe.repoStableId || repoStableId;
+      }
       const secretsProbe = await probeCnbPrivateRepo(secretsRepo, preflightApiOpts);
 
-      // 2. Remote preflight passed — NOW provision local isolated Vault scope (if isolated)
-      await ensureIsolatedScopeReady();
+      const willCreateRunnerRepo = !runnerProbe.exists;
+      const requestedAllowArchiveKeyInit = Boolean(willCreateRunnerRepo || params.allowArchiveKeyInit === true || params.force === true);
+
+      // 2. Provision or resume isolated Vault scope + operation journal
+      const scopeInit = await ensureIsolatedScopeReady({
+        repoStableId,
+        createdRunnerRepo: willCreateRunnerRepo,
+        allowArchiveKeyInit: requestedAllowArchiveKeyInit,
+        targetBranch: resolvedBranch,
+        emptyRepoConfirmed,
+        secretsRepo,
+        secretsBranch,
+        secretsFile,
+      });
+
+      const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
+      if (idempotentDone) return idempotentDone;
+
+      // Journal's createdRunnerRepo / allowArchiveKeyInit / emptyRepoConfirmed are authoritative across resumes!
+      const effectiveCreatedRunnerRepo = activeJournal ? Boolean(activeJournal.createdRunnerRepo) : willCreateRunnerRepo;
+      const effectiveAllowArchiveKeyInit = activeJournal ? Boolean(activeJournal.allowArchiveKeyInit) : requestedAllowArchiveKeyInit;
+      let effectiveEmptyRepoConfirmed = activeJournal ? Boolean(activeJournal.emptyRepoConfirmed) : emptyRepoConfirmed;
 
       const runnerRepoRes = runnerProbe.exists
-        ? { repo: runnerProbe.repo, created: false, visibility: 'Private' }
+        ? { repo: runnerProbe.repo, created: effectiveCreatedRunnerRepo, visibility: 'Private', repoStableId }
         : await createCnbPrivateRepo(fullRepo, `CloudDive private desktop runner (${profileId})`, { callId, vaultScope: effectiveScope });
+      if (!runnerProbe.exists) {
+        effectiveEmptyRepoConfirmed = true;
+        repoStableId = runnerRepoRes.repoStableId || repoStableId;
+        await patchJournal({
+          createdRunnerRepo: true,
+          emptyRepoConfirmed: true,
+          ...(repoStableId ? { repoStableId } : {}),
+          steps: { runnerRepo: true },
+        });
+      } else if (isIsolated && !activeJournal?.steps?.runnerRepo) {
+        await patchJournal({
+          ...(repoStableId ? { repoStableId } : {}),
+          steps: { runnerRepo: true },
+        });
+      }
+
       const secretsRepoRes = secretsProbe.exists
         ? { repo: secretsProbe.repo, created: false, visibility: 'Private' }
         : await createCnbPrivateRepo(secretsRepo, 'CloudDive private secrets repository', { callId, vaultScope: effectiveScope });
-
-      // 3. Sync secrets to private CNB secrets repo; NEVER write/overwrite CLOUDDIVE_ARCHIVE_KEY on pre-existing repos unless explicitly authorized!
-      const protectExistingArchiveKey = !runnerRepoRes.created && params.allowArchiveKeyInit !== true && params.force !== true;
-      remoteSecretsTouched = true;
-      const syncRes = await cindy.node.request({
-        method: 'cnb/sync_secrets',
-        params: {
-          action: 'sync',
-          secretsRepo,
-          secretsFile,
-          branch: 'main',
-          allowSlugs: [fullRepo],
-          force: Boolean(params.force),
-          apiTokenOnly: protectExistingArchiveKey,
-          ...(!protectExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
-          ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: true } : {}),
-        },
-        timeoutMs: 60000,
-      });
-      if (!syncRes?.ok) {
-        throw new PluginError('CNB_SECRETS_SYNC_FAILED', syncRes?.message || t('同步 CNB 私有密钥仓失败。', 'Failed to sync CNB private secrets repository.'));
+      if (isIsolated && !activeJournal?.steps?.secretsRepo) {
+        await patchJournal({ steps: { secretsRepo: true } });
       }
 
-      // 4. Bootstrap .cnb.yml, .cnb/web_trigger.yml, .cnb/api_trigger.yml into private runner repo
-      const bootRes = await cindy.node.request({
-        method: 'cnb/bootstrap_repo',
-        params: {
-          repo: fullRepo,
-          branch,
-          secretsFileUrl,
-          cpus,
-          resolution,
-          port: DEFAULT_PORT,
-          stateTag: DEFAULT_STATE_TAG,
-          image: DEFAULT_CNB_IMAGE,
-          ...(effectiveScope ? { vaultScope: effectiveScope } : {}),
-        },
-        timeoutMs: 60000,
-      });
-      if (!bootRes?.ok) {
-        throw new PluginError('CNB_BOOTSTRAP_FAILED', bootRes?.message || t('写入 CNB 私有仓启动模板失败。', 'Failed to bootstrap CNB runner repository files.'));
+      // 3. GPT Fix 2 Fixed First-Sync Sequence:
+      //    (a) vault/prepare_init_secrets writes & verifies local keys + marks remoteSecretsAttempted: true
+      //    (b) read-only remote reconciliation if resuming from unknown/attempted state
+      //    (c) cnb/sync_secrets with autoGenerateSecrets: false!
+      const protectExistingArchiveKey = !effectiveAllowArchiveKeyInit;
+      let syncResult = { synced: true, touchedArchiveKey: effectiveAllowArchiveKeyInit };
+      if (!activeJournal?.steps?.secretsSynced) {
+        if (isIsolated) {
+          const prepRes = await cindy.node.request({
+            method: 'vault/prepare_init_secrets',
+            params: {
+              scope: vaultScope,
+              initOpId,
+              generation: initGeneration,
+              leaseToken: initLeaseToken,
+              ...(userApiToken ? { userApiToken } : {}),
+            },
+            timeoutMs: 25000,
+          });
+          if (!prepRes?.ok) {
+            throw new PluginError(
+              prepRes?.errorCode || 'VAULT_PREPARE_SECRETS_FAILED',
+              prepRes?.message || t('准备并核验本地初始化密钥失败。', 'Failed to prepare and verify local init secrets.'),
+            );
+          }
+          remoteSecretsAttempted = true;
+          if (prepRes.result?.journal) activeJournal = prepRes.result.journal;
+        } else {
+          remoteSecretsAttempted = true;
+        }
+
+        let alreadySyncedRemotely = false;
+        if (
+          isIsolated &&
+          scopeInit.resumed &&
+          (activeJournal?.remoteSecretsSyncUnknown || (activeJournal?.remoteSecretsAttempted && !activeJournal?.steps?.secretsSynced))
+        ) {
+          const reconRes = await cindy.node.request({
+            method: 'cnb/inspect_remote_secrets',
+            params: {
+              repo: fullRepo,
+              secretsRepo,
+              secretsFile,
+              branch: secretsBranch,
+              vaultScope: effectiveScope,
+            },
+            timeoutMs: 35000,
+          });
+          if (!reconRes?.ok || !reconRes.result) {
+            throw new PluginError(
+              'REMOTE_SECRETS_RECONCILE_FAILED',
+              t(
+                `续作前只读核对远端 CNB 密钥仓 ${secretsRepo}/${secretsFile} 失败（${reconRes?.message || '未知状态'}），拒绝盲目覆写或报成功。`,
+                `Read-only reconciliation of remote CNB secrets '${secretsRepo}/${secretsFile}' failed (${reconRes?.message || 'unknown'}); refusing blind overwrite.`,
+              ),
+            );
+          }
+          const ri = reconRes.result;
+          if (ri.exists && ri.hasApiToken && !ri.matchesLocalGatewayToken) {
+            throw new PluginError(
+              'REMOTE_SECRETS_CONFLICT',
+              t(
+                `远端 CNB 密钥文件 ${secretsRepo}/${secretsFile} 存在与本域准备密钥不一致的 CLOUDDIVE_API_TOKEN，拒绝盲目覆写。`,
+                `Remote CNB secrets file '${secretsRepo}/${secretsFile}' contains a different CLOUDDIVE_API_TOKEN; refusing blind overwrite.`,
+              ),
+            );
+          }
+          if (ri.exists && ri.hasApiToken && ri.matchesLocalGatewayToken && (!effectiveAllowArchiveKeyInit || ri.hasArchiveKey)) {
+            alreadySyncedRemotely = true;
+            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsSynced: true } });
+          }
+        }
+
+        if (!alreadySyncedRemotely) {
+          if (isIsolated) {
+            await patchJournal({ remoteSecretsSyncUnknown: true });
+          }
+          const syncRes = await cindy.node.request({
+            method: 'cnb/sync_secrets',
+            params: {
+              action: 'sync',
+              secretsRepo,
+              secretsFile,
+              branch: secretsBranch,
+              allowSlugs: [fullRepo],
+              force: Boolean(params.force),
+              apiTokenOnly: protectExistingArchiveKey,
+              ...(!protectExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
+              ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: false, ...getLeaseFields() } : {}),
+            },
+            timeoutMs: 60000,
+          });
+          if (!syncRes?.ok) {
+            throw new PluginError(
+              syncRes?.errorCode || 'CNB_SECRETS_SYNC_FAILED',
+              syncRes?.message || t('同步 CNB 私有密钥仓失败。', 'Failed to sync CNB private secrets repository.'),
+            );
+          }
+          syncResult = syncRes.result || syncResult;
+          if (isIsolated) {
+            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsSynced: true } });
+          }
+        }
       }
 
-      // 5. Persist non-secret profile metadata into /kv with serialized incremental merge (zero secrets stored in /kv)
-      const aiOverride = sanitizeProfileAiOverride(params.aiOverride);
-      if (isIsolated && aiOverride?.mode === 'isolated-custom' && typeof params.aiOverrideApiKey === 'string' && params.aiOverrideApiKey.trim()) {
+      // 4. Bootstrap .cnb.yml, .cnb/web_trigger.yml, .cnb/api_trigger.yml (with explicit allowCreateBranch!)
+      let bootstrapFiles = [];
+      if (!activeJournal?.steps?.bootstrapped) {
+        const allowCreateBranch = Boolean(effectiveCreatedRunnerRepo || effectiveEmptyRepoConfirmed);
+        const bootRes = await cindy.node.request({
+          method: 'cnb/bootstrap_repo',
+          params: {
+            repo: fullRepo,
+            branch: resolvedBranch,
+            allowCreateBranch,
+            secretsFileUrl,
+            cpus,
+            resolution,
+            port: DEFAULT_PORT,
+            stateTag: DEFAULT_STATE_TAG,
+            image: DEFAULT_CNB_IMAGE,
+            ...(effectiveScope ? { vaultScope: effectiveScope, ...getLeaseFields() } : {}),
+          },
+          timeoutMs: 60000,
+        });
+        if (!bootRes?.ok) {
+          throw new PluginError(
+            bootRes?.errorCode || 'CNB_BOOTSTRAP_FAILED',
+            bootRes?.message || t('写入 CNB 私有仓启动模板失败。', 'Failed to bootstrap CNB runner repository files.'),
+          );
+        }
+        bootstrapFiles = bootRes.result?.written || [];
+        if (isIsolated) {
+          await patchJournal({ steps: { bootstrapped: true } });
+        }
+      }
+
+      // 5. Optional isolated AI override API key (authorized via active init lease)
+      if (isIsolated && validatedAiOverride?.mode === 'isolated-custom' && initAiOverrideApiKey) {
         const setKeyRes = await cindy.node.request({
           method: 'vault/set_chat_api_key',
           params: {
             scope: vaultScope,
-            apiKey: params.aiOverrideApiKey.trim(),
-            provider: aiOverride.provider || '',
-            baseUrl: aiOverride.baseUrl || '',
+            apiKey: initAiOverrideApiKey,
+            provider: validatedAiOverride.provider || '',
+            baseUrl: validatedAiOverride.baseUrl || '',
+            ...getLeaseFields(),
             pluginVersion: PLUGIN_VERSION,
           },
           timeoutMs: 15000,
@@ -4007,12 +5419,14 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           );
         }
       }
+
+      // 6. Commit non-secret profile metadata into /kv with initOpId, then mark isolated scope ready
       const entry = {
         id: profileId,
         label: String(params.label || profileId).trim() || profileId,
         backend: 'cnb',
         repo: fullRepo,
-        branch,
+        branch: resolvedBranch,
         port: DEFAULT_PORT,
         stateTag: DEFAULT_STATE_TAG,
         cpus,
@@ -4022,7 +5436,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         vaultMode,
         vaultScope,
         vaultProviderMode,
-        ...(aiOverride ? { aiOverride } : {}),
+        ...(initOpId ? { initOpId } : {}),
+        ...(validatedAiOverride ? { aiOverride: validatedAiOverride } : {}),
         workdirBinding: String(params.workdirBinding || '').trim(),
         sessionBinding: String(params.sessionBinding || '').trim(),
         taskKindBinding: String(params.taskKindBinding || '').trim(),
@@ -4044,6 +5459,30 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           profiles: nextProfiles,
         };
       });
+
+      if (isIsolated && initOpId) {
+        await patchJournal({ steps: { kvCommitted: true } });
+        const readyRes = await cindy.node.request({
+          method: 'vault/mark_scope_ready',
+          params: {
+            scope: vaultScope,
+            ownerProfileId: profileId,
+            initOpId,
+            generation: initGeneration,
+            leaseToken: initLeaseToken,
+            kvInitOpId: initOpId,
+          },
+          timeoutMs: 15000,
+        });
+        if (!readyRes?.ok) {
+          throw new PluginError(
+            readyRes?.errorCode || 'VAULT_MARK_READY_FAILED',
+            readyRes?.message || t(`标记隔离 Vault 域「${vaultScope}」为 ready 失败。`, `Failed to mark isolated Vault scope '${vaultScope}' ready.`),
+          );
+        }
+        initLeaseActive = false;
+      }
+
       bc?.postMessage({ type: 'settings-changed' });
 
       return {
@@ -4051,29 +5490,31 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         backend: 'cnb',
         profileId,
         repo: fullRepo,
-        repoCreated: runnerRepoRes.created,
+        branch: resolvedBranch,
+        repoCreated: effectiveCreatedRunnerRepo,
         secretsRepo,
         secretsRepoCreated: secretsRepoRes.created,
         secretsFile,
         secretsFileUrl,
-        secretsSynced: Boolean(syncRes.result?.synced),
-        touchedArchiveKey: !protectExistingArchiveKey && syncRes.result?.touchedArchiveKey !== false,
-        bootstrapFiles: bootRes.result?.written || [],
+        secretsSynced: Boolean(syncResult?.synced !== false),
+        touchedArchiveKey: !protectExistingArchiveKey && syncResult?.touchedArchiveKey !== false,
+        bootstrapFiles,
         cpus,
         resolution,
         vaultMode,
         vaultScope,
         vaultProviderMode,
+        ...(initOpId ? { initOpId } : {}),
         defaultProfileId: nextDefault,
       };
     }
 
-    // GitHub Codespaces zero-CLI private repo init — remote preflight BEFORE creating local isolated Vault!
+    // GitHub Codespaces zero-CLI private repo init — unified remote preflight BEFORE creating local isolated Vault!
     const [ownerQ, nameQ] = splitGithubRepo(fullRepo);
     const contentPath = `/repos/${ownerQ}/${nameQ}/contents/.devcontainer/devcontainer.json`;
-    let repoCreated = false;
-    let actualBranch = branch;
-    let repoDefaultBranch = '';
+    let actualBranch = explicitBranch || DEFAULT_BRANCH;
+    let emptyRepoConfirmed = false;
+    let repoStableId = '';
     let ghAuthLogin = '';
     let preflightDcCheck = null;
 
@@ -4088,79 +5529,55 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           t(`安全拦截：GitHub 仓库 ${fullRepo} 是公开仓库，严禁写入 CloudDive 配置或密钥！`, `SECURITY REFUSAL: GitHub repo ${fullRepo} is public.`),
         );
       }
-      repoDefaultBranch = String(checkRes.data?.default_branch || '').trim();
-      actualBranch = explicitBranch || repoDefaultBranch || DEFAULT_BRANCH;
-
-      preflightDcCheck = await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(actualBranch)}`, preflightApiOpts);
-      if (preflightDcCheck.status === 404) {
-        const msgLower = String(preflightDcCheck.data?.message || '').toLowerCase();
-        if (
-          msgLower.includes('no commit found for the ref') ||
-          msgLower.includes('branch not found') ||
-          msgLower.includes('reference') ||
-          msgLower.includes('ref not found')
-        ) {
-          throw new PluginError(
-            'REPO_PROBE_FAILED',
-            t(
-              `探测 GitHub 仓库 ${fullRepo} 分支「${actualBranch}」失败（${preflightDcCheck.data?.message || 'branch not found'}），已中止初始化（零密钥写入）。`,
-              `Target branch '${actualBranch}' in '${fullRepo}' was not found (${preflightDcCheck.data?.message || 'HTTP 404'}); aborting init before writing tokens.`,
-            ),
-            { repo: fullRepo, branch: actualBranch, status: 404 },
-          );
-        }
-        if (explicitBranch && repoDefaultBranch && explicitBranch !== repoDefaultBranch) {
-          const brRes = await githubApi('GET', `/repos/${ownerQ}/${nameQ}/branches/${encodeURIComponent(actualBranch)}`, preflightApiOpts).catch(() => ({ status: 0 }));
-          if (brRes.status !== 200) {
-            throw new PluginError(
-              'REPO_PROBE_FAILED',
-              t(
-                `目标分支「${actualBranch}」在 GitHub 仓库 ${fullRepo} 中不存在或不可访问（HTTP ${brRes.status || 0}），已中止初始化。`,
-                `Target branch '${actualBranch}' in '${fullRepo}' not found or inaccessible (HTTP ${brRes.status || 0}); aborting init.`,
-              ),
-              { repo: fullRepo, branch: actualBranch, status: brRes.status || 0 },
-            );
-          }
-        }
-      } else if (preflightDcCheck.status === 200) {
-        if (preflightDcCheck.data?.content) {
-          const rawDc = String(preflightDcCheck.data.encoding || 'base64').toLowerCase() === 'base64'
-            ? base64ToUtf8(preflightDcCheck.data.content)
-            : String(preflightDcCheck.data.content);
-          const parsedDc = parseDevcontainerMetadata(rawDc);
-          if (parsedDc.parseError) {
-            throw new PluginError(
-              'REPO_PROBE_FAILED',
-              t(
-                `GitHub 仓库 ${fullRepo} 的 .devcontainer/devcontainer.json 已损坏（JSON 解析失败），拒绝当作空仓覆盖并已中止初始化。`,
-                `Existing .devcontainer/devcontainer.json in '${fullRepo}' is corrupted JSON; aborting init.`,
-              ),
-              { repo: fullRepo, status: 200 },
-            );
-          }
-        }
-      } else {
+      const branchProbe = await resolveBranchAndProbeTemplate({
+        backend: 'github',
+        fullRepo,
+        explicitBranch,
+        repoMeta: checkRes.data,
+        apiOpts: preflightApiOpts,
+      });
+      if (branchProbe.probeState === 'probe_failed') {
         throw new PluginError(
-          'REPO_PROBE_FAILED',
-          t(
-            `探测 GitHub 仓库 ${fullRepo} 模板（.devcontainer/devcontainer.json）失败（HTTP ${preflightDcCheck.status}），为防止覆写已有仓库密钥已中止初始化。`,
-            `Failed to probe .devcontainer/devcontainer.json in '${fullRepo}' (HTTP ${preflightDcCheck.status}); aborting init before writing tokens.`,
-          ),
-          { repo: fullRepo, status: preflightDcCheck.status },
+          branchProbe.errorCode || 'REPO_PROBE_FAILED',
+          branchProbe.probeError || t(`探测 GitHub 仓库 ${fullRepo} 失败，已中止初始化。`, `Failed to probe GitHub repo '${fullRepo}'; aborting init.`),
+          { repo: fullRepo, branch: branchProbe.branch, ...(branchProbe.branches ? { branches: branchProbe.branches } : {}) },
         );
       }
+      actualBranch = branchProbe.branch || actualBranch;
+      emptyRepoConfirmed = Boolean(branchProbe.emptyRepoConfirmed);
+      repoStableId = branchProbe.repoStableId || '';
+      preflightDcCheck = branchProbe.templateRes;
     } else if (checkRes.status === 404) {
       const uRes = await githubApi('GET', '/user', preflightApiOpts);
       if (uRes.status !== 200 || !uRes.data?.login) {
         throw new PluginError('GITHUB_AUTH_FAILED', t(`无法验证 GitHub 身份（HTTP ${uRes.status}）。请先登录 gh CLI 或保存备用 PAT。`, `Failed to authenticate with GitHub (HTTP ${uRes.status}).`));
       }
       ghAuthLogin = String(uRes.data.login).trim();
+      emptyRepoConfirmed = true;
     } else {
       throw new PluginError('GITHUB_API_ERROR', t(`检查 GitHub 仓库 ${fullRepo} 失败（HTTP ${checkRes.status}）。`, `Failed to inspect GitHub repo ${fullRepo} (HTTP ${checkRes.status}).`));
     }
 
-    // Remote preflight passed — NOW provision local isolated Vault scope (if isolated)
-    await ensureIsolatedScopeReady();
+    const willCreateGhRepo = checkRes.status === 404;
+    const requestedGhAllowArchive = Boolean(willCreateGhRepo || params.allowArchiveKeyInit === true || params.force === true);
+
+    // Provision or resume isolated Vault scope + journal
+    const scopeInit = await ensureIsolatedScopeReady({
+      repoStableId,
+      createdRunnerRepo: willCreateGhRepo,
+      allowArchiveKeyInit: requestedGhAllowArchive,
+      targetBranch: actualBranch,
+      emptyRepoConfirmed,
+      secretsRepo: '',
+      secretsBranch: '',
+      secretsFile: '',
+    });
+
+    const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
+    if (idempotentDone) return idempotentDone;
+
+    let effectiveGhCreated = activeJournal ? Boolean(activeJournal.createdRunnerRepo) : willCreateGhRepo;
+    const effectiveGhAllowArchive = activeJournal ? Boolean(activeJournal.allowArchiveKeyInit) : requestedGhAllowArchive;
 
     if (checkRes.status === 404) {
       const createPath = ghAuthLogin.toLowerCase() === owner.toLowerCase() ? '/user/repos' : `/orgs/${ownerQ}/repos`;
@@ -4186,84 +5603,191 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       if (cRes.data.private !== true) {
         throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建仓库 ${fullRepo} 未确认为私有。`, `SECURITY REFUSAL: Created repo ${fullRepo} did not confirm private=true.`));
       }
-      repoCreated = true;
-      actualBranch = String(cRes.data?.default_branch || branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+      effectiveGhCreated = true;
+      actualBranch = String(cRes.data?.default_branch || actualBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+      repoStableId = extractRepoStableId('github', cRes.data) || repoStableId;
+      await patchJournal({
+        createdRunnerRepo: true,
+        targetBranch: actualBranch,
+        ...(repoStableId ? { repoStableId } : {}),
+        steps: { runnerRepo: true },
+      });
+    } else if (isIsolated && !activeJournal?.steps?.runnerRepo) {
+      await patchJournal({
+        ...(repoStableId ? { repoStableId } : {}),
+        steps: { runnerRepo: true },
+      });
     }
 
-    // Write or update .devcontainer/devcontainer.json via GitHub Contents API
-    const dcCheck = preflightDcCheck || (await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(actualBranch)}`, { callId, vaultScope: effectiveScope }));
-    let devcontainerWritten = false;
-    if (dcCheck.status === 404) {
-      const devText = renderDefaultDevcontainerJson({ port: DEFAULT_PORT, stateTag: DEFAULT_STATE_TAG, resolution });
-      const putPayload = {
-        message: 'chore: bootstrap CloudDive .devcontainer/devcontainer.json',
-        content: utf8ToBase64(devText),
-        branch: actualBranch,
-      };
-      const attempts = repoCreated ? 3 : 1;
-      let lastStatus = 0;
-      for (let i = 0; i < attempts; i += 1) {
-        const pRes = await githubApi('PUT', contentPath, { body: putPayload, callId, vaultScope: effectiveScope });
-        lastStatus = pRes.status;
-        if ([200, 201].includes(pRes.status)) {
-          devcontainerWritten = true;
-          break;
+    // Write or update .devcontainer/devcontainer.json via GitHub Contents API (skip if already bootstrapped in journal)
+    let devcontainerWritten = Boolean(activeJournal?.steps?.bootstrapped);
+    if (!activeJournal?.steps?.bootstrapped) {
+      const dcCheck = preflightDcCheck || (await githubApi('GET', `${contentPath}?ref=${encodeURIComponent(actualBranch)}`, { callId, vaultScope: effectiveScope }));
+      if (dcCheck.status === 404) {
+        const devText = renderDefaultDevcontainerJson({ port: DEFAULT_PORT, stateTag: DEFAULT_STATE_TAG, resolution });
+        const putPayload = {
+          message: 'chore: bootstrap CloudDive .devcontainer/devcontainer.json',
+          content: utf8ToBase64(devText),
+          branch: actualBranch,
+        };
+        const attempts = effectiveGhCreated ? 3 : 1;
+        let lastStatus = 0;
+        for (let i = 0; i < attempts; i += 1) {
+          const pRes = await githubApi('PUT', contentPath, { body: putPayload, callId, vaultScope: effectiveScope });
+          lastStatus = pRes.status;
+          if ([200, 201].includes(pRes.status)) {
+            devcontainerWritten = true;
+            break;
+          }
+          if (i + 1 < attempts && [404, 409, 422].includes(pRes.status)) {
+            await sleep(800);
+          }
         }
-        if (i + 1 < attempts && [404, 409, 422].includes(pRes.status)) {
-          await sleep(800);
+        if (!devcontainerWritten) {
+          throw new PluginError('DEVCONTAINER_WRITE_FAILED', t(`写入 .devcontainer/devcontainer.json 失败（HTTP ${lastStatus}）。`, `Failed to write .devcontainer/devcontainer.json (HTTP ${lastStatus}).`));
         }
+      } else if (dcCheck.status === 200) {
+        const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, { callId, vaultScope: effectiveScope });
+        devcontainerWritten = Boolean(upd.updated);
+      } else {
+        throw new PluginError(
+          'REPO_PROBE_FAILED',
+          t(
+            `探测 GitHub 仓库 ${fullRepo} 模板（.devcontainer/devcontainer.json）失败（HTTP ${dcCheck.status}），为防止覆写已有仓库密钥已中止初始化。`,
+            `Failed to probe .devcontainer/devcontainer.json in '${fullRepo}' (HTTP ${dcCheck.status}); aborting init before writing tokens.`,
+          ),
+          { repo: fullRepo, status: dcCheck.status },
+        );
       }
-      if (!devcontainerWritten) {
-        throw new PluginError('DEVCONTAINER_WRITE_FAILED', t(`写入 .devcontainer/devcontainer.json 失败（HTTP ${lastStatus}）。`, `Failed to write .devcontainer/devcontainer.json (HTTP ${lastStatus}).`));
+      if (isIsolated) {
+        await patchJournal({ steps: { bootstrapped: true } });
       }
-    } else if (dcCheck.status === 200) {
-      const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, { callId, vaultScope: effectiveScope });
-      devcontainerWritten = Boolean(upd.updated);
-    } else {
-      throw new PluginError(
-        'REPO_PROBE_FAILED',
-        t(
-          `探测 GitHub 仓库 ${fullRepo} 模板（.devcontainer/devcontainer.json）失败（HTTP ${dcCheck.status}），为防止覆写已有仓库密钥已中止初始化。`,
-          `Failed to probe .devcontainer/devcontainer.json in '${fullRepo}' (HTTP ${dcCheck.status}); aborting init before writing tokens.`,
-        ),
-        { repo: fullRepo, status: dcCheck.status },
-      );
     }
 
-    // Sync secrets to GitHub Codespaces Secrets; NEVER overwrite CLOUDDIVE_ARCHIVE_KEY on pre-existing repos unless explicitly authorized!
-    const protectGhExistingArchiveKey = !repoCreated && params.allowArchiveKeyInit !== true && params.force !== true;
-    remoteSecretsTouched = true;
-    let secretsSync = { synced: false, needsManualSecrets: true, touchedArchiveKey: false, secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`, reason: '' };
-    try {
+    // GPT Fix 2 Fixed First-Sync Sequence for GitHub Codespaces Secrets + strict manual_sync_required vs retryable_sync_failed split!
+    const protectGhExistingArchiveKey = !effectiveGhAllowArchive;
+    let secretsSync = {
+      synced: Boolean(activeJournal?.steps?.secretsSynced),
+      status: activeJournal?.steps?.secretsManualRequired ? 'manual_sync_required' : 'synced',
+      needsManualSecrets: Boolean(activeJournal?.steps?.secretsManualRequired),
+      touchedArchiveKey: effectiveGhAllowArchive,
+      secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`,
+      reason: '',
+    };
+
+    if (!activeJournal?.steps?.secretsSynced && !activeJournal?.steps?.secretsManualRequired) {
+      if (isIsolated) {
+        const prepRes = await cindy.node.request({
+          method: 'vault/prepare_init_secrets',
+          params: {
+            scope: vaultScope,
+            initOpId,
+            generation: initGeneration,
+            leaseToken: initLeaseToken,
+            ...(userApiToken ? { userApiToken } : {}),
+          },
+          timeoutMs: 25000,
+        });
+        if (!prepRes?.ok) {
+          throw new PluginError(
+            prepRes?.errorCode || 'VAULT_PREPARE_SECRETS_FAILED',
+            prepRes?.message || t('准备并核验本地初始化密钥失败。', 'Failed to prepare and verify local init secrets.'),
+          );
+        }
+        remoteSecretsAttempted = true;
+        if (prepRes.result?.journal) activeJournal = prepRes.result.journal;
+      } else {
+        remoteSecretsAttempted = true;
+      }
+
+      if (
+        isIsolated &&
+        scopeInit.resumed &&
+        (activeJournal?.remoteSecretsSyncUnknown || (activeJournal?.remoteSecretsAttempted && !activeJournal?.steps?.secretsSynced))
+      ) {
+        const listRes = await githubApi('GET', `/repos/${ownerQ}/${nameQ}/codespaces/secrets`, { callId, vaultScope: effectiveScope });
+        if (listRes.status !== 200 || !Array.isArray(listRes.data?.secrets)) {
+          throw new PluginError(
+            'REMOTE_SECRETS_RECONCILE_FAILED',
+            t(
+              `续作前只读核对 GitHub Codespaces Secrets 列表失败（HTTP ${listRes.status}），拒绝盲目覆写或报成功。`,
+              `Read-only reconciliation of GitHub Codespaces secrets failed (HTTP ${listRes.status}); refusing blind overwrite.`,
+            ),
+          );
+        }
+        const existingNames = new Set(listRes.data.secrets.map((s) => String(s?.name || '').trim()));
+        if (!effectiveGhCreated && existingNames.has('CLOUDDIVE_API_TOKEN')) {
+          throw new PluginError(
+            'REMOTE_SECRETS_CONFLICT',
+            t(
+              `已有仓库 ${fullRepo} 远端已存在 CLOUDDIVE_API_TOKEN 且前次同步结果未知，拒绝盲目覆写。`,
+              `Existing repo '${fullRepo}' already has CLOUDDIVE_API_TOKEN with unknown prior sync state; refusing blind overwrite.`,
+            ),
+          );
+        }
+      }
+
+      if (isIsolated) {
+        await patchJournal({ remoteSecretsSyncUnknown: true });
+      }
       const sRes = await cindy.node.request({
         method: 'github/sync_secrets',
         params: {
           repo: fullRepo,
           apiTokenOnly: protectGhExistingArchiveKey,
           ...(!protectGhExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
-          ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: true } : {}),
+          ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: false, ...getLeaseFields() } : {}),
         },
         timeoutMs: 45000,
       });
+
       if (sRes?.ok && sRes.result) {
+        if (sRes.result.status === 'retryable_sync_failed' || (sRes.result.ok === false && sRes.result.status !== 'manual_sync_required')) {
+          throw new PluginError(
+            'GITHUB_SECRETS_SYNC_FAILED',
+            sRes.result.reason || t('同步 GitHub Codespaces 密钥失败（可重试），已中止初始化。', 'Failed to sync GitHub Codespaces secrets (retryable).'),
+            { secretsSync: sRes.result },
+          );
+        }
         secretsSync = sRes.result;
-      } else if (sRes?.message) {
-        secretsSync.reason = sRes.message;
+        if (isIsolated) {
+          if (secretsSync.status === 'manual_sync_required' || (!secretsSync.synced && secretsSync.needsManualSecrets)) {
+            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsManualRequired: true } });
+          } else {
+            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsSynced: true } });
+          }
+        }
+      } else if (sRes?.errorCode === 'GH_NOT_INSTALLED') {
+        secretsSync = {
+          synced: false,
+          status: 'manual_sync_required',
+          needsManualSecrets: true,
+          touchedArchiveKey: false,
+          secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`,
+          reason: sRes?.message || 'gh CLI not installed',
+        };
+        if (isIsolated) {
+          await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsManualRequired: true } });
+        }
+      } else {
+        throw new PluginError(
+          sRes?.errorCode || 'GITHUB_SECRETS_SYNC_FAILED',
+          sRes?.message || t('同步 GitHub Codespaces 密钥失败。', 'Failed to sync GitHub Codespaces secrets.'),
+          { result: sRes?.result || null },
+        );
       }
-    } catch (err) {
-      secretsSync.reason = err instanceof Error ? err.message : String(err);
     }
 
     const mappedMachine = (await resolveGithubMachineForCpus(fullRepo, cpus, { location: params.location || '', callId, vaultScope: effectiveScope })).machine;
-    const ghAiOverride = sanitizeProfileAiOverride(params.aiOverride);
-    if (isIsolated && ghAiOverride?.mode === 'isolated-custom' && typeof params.aiOverrideApiKey === 'string' && params.aiOverrideApiKey.trim()) {
+    if (isIsolated && validatedAiOverride?.mode === 'isolated-custom' && initAiOverrideApiKey) {
       const setKeyRes = await cindy.node.request({
         method: 'vault/set_chat_api_key',
         params: {
           scope: vaultScope,
-          apiKey: params.aiOverrideApiKey.trim(),
-          provider: ghAiOverride.provider || '',
-          baseUrl: ghAiOverride.baseUrl || '',
+          apiKey: initAiOverrideApiKey,
+          provider: validatedAiOverride.provider || '',
+          baseUrl: validatedAiOverride.baseUrl || '',
+          ...getLeaseFields(),
           pluginVersion: PLUGIN_VERSION,
         },
         timeoutMs: 15000,
@@ -4275,6 +5799,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         );
       }
     }
+
     const entry = {
       id: profileId,
       label: String(params.label || profileId).trim() || profileId,
@@ -4290,7 +5815,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       vaultMode,
       vaultScope,
       vaultProviderMode,
-      ...(ghAiOverride ? { aiOverride: ghAiOverride } : {}),
+      ...(initOpId ? { initOpId } : {}),
+      ...(validatedAiOverride ? { aiOverride: validatedAiOverride } : {}),
       workdirBinding: String(params.workdirBinding || '').trim(),
       sessionBinding: String(params.sessionBinding || '').trim(),
       taskKindBinding: String(params.taskKindBinding || '').trim(),
@@ -4312,6 +5838,30 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         profiles: nextProfiles,
       };
     });
+
+    if (isIsolated && initOpId) {
+      await patchJournal({ steps: { kvCommitted: true } });
+      const readyRes = await cindy.node.request({
+        method: 'vault/mark_scope_ready',
+        params: {
+          scope: vaultScope,
+          ownerProfileId: profileId,
+          initOpId,
+          generation: initGeneration,
+          leaseToken: initLeaseToken,
+          kvInitOpId: initOpId,
+        },
+        timeoutMs: 15000,
+      });
+      if (!readyRes?.ok) {
+        throw new PluginError(
+          readyRes?.errorCode || 'VAULT_MARK_READY_FAILED',
+          readyRes?.message || t(`标记隔离 Vault 域「${vaultScope}」为 ready 失败。`, `Failed to mark isolated Vault scope '${vaultScope}' ready.`),
+        );
+      }
+      initLeaseActive = false;
+    }
+
     bc?.postMessage({ type: 'settings-changed' });
 
     const ghPendingManual = !secretsSync.synced || Boolean(secretsSync.needsManualSecrets);
@@ -4321,7 +5871,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       profileId,
       repo: fullRepo,
       branch: actualBranch,
-      repoCreated,
+      repoCreated: effectiveGhCreated,
       devcontainerWritten,
       secretsSynced: Boolean(secretsSync.synced),
       needsManualSecrets: ghPendingManual,
@@ -4335,11 +5885,63 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       vaultMode,
       vaultScope,
       vaultProviderMode,
+      ...(initOpId ? { initOpId } : {}),
       defaultProfileId: nextDefault,
     };
   } catch (err) {
-    await rollbackCreatedScopeIfSafe();
+    // Strictly verify rollback RPC receipt (NEVER silently swallow rollback errors!);
+    // if remote secrets or external vault already touched, release active init lease cleanly for safe resume!
+    if (isIsolated && createdIsolatedScopeInThisCall && !remoteSecretsAttempted && !externalSecretsWritten && initOpId) {
+      createdIsolatedScopeInThisCall = false;
+      let rbRes;
+      try {
+        rbRes = await cindy.node.request({
+          method: 'vault/rollback_scope',
+          params: {
+            scope: vaultScope,
+            ownerProfileId: profileId,
+            initOpId,
+            generation: initGeneration,
+            leaseToken: initLeaseToken,
+          },
+          timeoutMs: 15000,
+        });
+      } catch (rbErr) {
+        initLeaseActive = false;
+        const origMsg = err instanceof Error ? err.message : String(err);
+        const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+        throw new PluginError(
+          'VAULT_ROLLBACK_FAILED',
+          `${origMsg} (rollback failed: ${rbMsg})`,
+          { causeCode: err?.code || 'ERROR', rollbackError: rbMsg },
+        );
+      }
+      if (!rbRes?.ok) {
+        const origMsg = err instanceof Error ? err.message : String(err);
+        const rbMsg = rbRes?.message || 'Rollback returned ok=false';
+        throw new PluginError(
+          rbRes?.errorCode || 'VAULT_ROLLBACK_FAILED',
+          `${origMsg} (rollback failed: ${rbMsg})`,
+          { causeCode: err?.code || 'ERROR', rollbackErrorCode: rbRes?.errorCode || 'VAULT_ROLLBACK_FAILED', rollbackError: rbMsg },
+        );
+      }
+      initLeaseActive = false;
+    } else if (isIsolated && initLeaseActive && initOpId) {
+      initLeaseActive = false;
+      await cindy.node.request({
+        method: 'vault/release_init_lease',
+        params: {
+          scope: vaultScope,
+          initOpId,
+          generation: initGeneration,
+          leaseToken: initLeaseToken,
+        },
+        timeoutMs: 10000,
+      }).catch(() => {});
+    }
     throw err;
+  } finally {
+    if (isIsolated) activeInitOps.delete(vaultScope);
   }
 }
 
@@ -4724,61 +6326,26 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     } catch {}
   }
 
-  // Sync auto_overlay preference to running gateway
-  const overlaySync = await syncAutoOverlayToGateway(
-    baseUrl,
-    cfg.auto_overlay !== false,
-    statusData.autoOverlay,
-    callId,
-    vaultScope,
-  );
-
-  // Hybrid / pure-cloud runtime mode sync with strict persisted-revocation gate:
-  // Whenever target profile has a pending revocation OR we are about to push hostMode='cloud',
-  // MUST obtain clearHostManaged=true receipt FIRST before lifting memory-only lock!
-  const wantCloudMode = cfg.hybrid_mode_enabled === false;
-  const hasPendingRevoke = hasPendingAiRevocation(cfg, target.id, sn);
-  let runtimeModeSync;
-  if (wantCloudMode || hasPendingRevoke) {
-    const rv = await revokeHostManagedChatOnGateway(baseUrl, { callId, vaultScope });
-    if (!rv.ok) {
-      await recordPendingAiRevocationsInKv([
-        {
-          profile: target.id,
-          sn,
-          scope: wantCloudMode ? 'all' : (cfg.pending_ai_revocations?.[target.id]?.scope || 'all'),
-          reason: wantCloudMode ? 'hybrid-off' : 'revoke-pending',
-        },
-      ]).catch(() => {});
-      if (wantCloudMode) {
-        runtimeModeSync = {
-          synced: false,
-          revocationFailed: true,
-          memoryOnlyLocked: true,
-          error: rv.error || 'Revocation failed (kept memory-only locked)',
-        };
-      } else {
-        runtimeModeSync = await syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope });
-      }
-    } else {
-      if (hasPendingRevoke) {
-        await clearPendingAiRevocationsInKv([{ profile: target.id, sn }]).catch(() => {});
-      }
-      runtimeModeSync = await syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope });
-    }
-  } else {
-    runtimeModeSync = await syncRuntimeModeToGateway(baseUrl, cfg, { callId, vaultScope });
-  }
-
   const ticket = await mintViewerTicket(baseUrl, { callId, vaultScope });
 
-  // Strict security-gated memory-only AI model hot-injection via Worker (ONLY when hybrid enabled AND gateway confirmed memory-only!)
-  const aiInject = await pushChatConfigToGateway(baseUrl, cfg, target, {
-    callId,
-    ticket: extractTicketFromViewerResult(ticket),
-    force: false,
-    runtimeModeSync,
-  });
+  // Unified per-instance mutex-serialized pipeline:
+  // Re-reads latest /kv inside lock -> syncs overlay -> revokes pending/cloud -> syncs runtime mode -> pushes memory-only AI config.
+  // Defeats stale opUp vs cloud switch, dual-route injection races, weak receipts, and blocked key gates!
+  const lockedSync = await executeLockedInstanceSync(
+    target,
+    { sn, baseUrl },
+    {
+      syncMode: true,
+      syncAi: true,
+      forceAi: false,
+      callId,
+      ticket: extractTicketFromViewerResult(ticket),
+      overlayTarget: statusData.autoOverlay,
+    },
+  );
+  const overlaySync = lockedSync.overlayRes || { synced: false, alreadyMatched: false };
+  const runtimeModeSync = lockedSync.modeRes || { synced: false };
+  const aiInject = lockedSync.aiRes || { injected: false, skipped: true };
 
   let previewResult = null;
   if (shouldOpen) {
@@ -5527,6 +7094,7 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       } else {
         stopped.push(w.sn);
         deleted.push(w.sn);
+        await markSingleSnRevocationClearedInKv(target.id, w.sn).catch(() => {});
       }
     } else {
       const stopRes = await cnbApi('POST', '/workspace/stop', { body: { sn: w.sn }, callId, vaultScope });
@@ -5575,7 +7143,7 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       stopped.push(w.sn);
       if (deleteOk) {
         deleted.push(w.sn);
-        await clearPendingAiRevocationsInKv([{ profile: target.id, sn: w.sn }]).catch(() => {});
+        await markSingleSnRevocationClearedInKv(target.id, w.sn).catch(() => {});
       } else {
         deleteErrors.push({ sn: w.sn, error: deleteErr });
       }
@@ -6281,12 +7849,18 @@ async function handleUiRpc(msg) {
   // Immediate ack tells panel/settings/workspace that brain is awake and accepted this reqId
   bc?.postMessage({ type: 'rpc-ack', reqId });
 
-  const reply = (ok, payload) => {
+  const reply = (ok, payload, meta = null) => {
     bc?.postMessage({
       type: 'rpc-reply',
       reqId,
       ok,
-      ...(ok ? { result: payload } : { error: payload }),
+      ...(ok
+        ? { result: payload }
+        : {
+            error: payload,
+            ...(meta?.errorCode ? { errorCode: meta.errorCode } : {}),
+            ...(meta?.details !== undefined ? { details: meta.details } : {}),
+          }),
     });
   };
 
@@ -6376,6 +7950,8 @@ async function handleUiRpc(msg) {
         throw new PluginError('INVALID_ARGUMENT', t(`不支持的档案变更操作：${action}`, `Unsupported profile mutation action: ${action}`));
       }
 
+      let disabledAiProfileId = '';
+      let disabledAiExpectedGen = undefined;
       const nextCfg = await mutateKvConfig((latestCfg) => {
         const list = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
         if (action === 'set_default') {
@@ -6444,6 +8020,18 @@ async function handleUiRpc(msg) {
             );
           }
         }
+        let nextAiOverride = prev?.aiOverride;
+        if (rawProf.aiOverride && typeof rawProf.aiOverride === 'object' && !Array.isArray(rawProf.aiOverride)) {
+          const mergedOverride = {
+            ...(prev?.aiOverride && typeof prev.aiOverride === 'object' ? prev.aiOverride : {}),
+            ...rawProf.aiOverride,
+          };
+          const ovVal = validateMergedAiConfig(mergedOverride);
+          nextAiOverride = sanitizeProfileAiOverride({
+            ...mergedOverride,
+            ...(ovVal.normalizedBaseUrl !== undefined ? { baseUrl: ovVal.normalizedBaseUrl } : {}),
+          });
+        }
         const cleanEntry = sanitizeProfileForKv({
           ...(prev || {}),
           id: pid,
@@ -6459,18 +8047,38 @@ async function handleUiRpc(msg) {
           location: String(rawProf.location ?? prev?.location ?? '').trim(),
           taskKindBinding: String(rawProf.taskKindBinding ?? prev?.taskKindBinding ?? '').trim(),
           workdirBinding: String(rawProf.workdirBinding ?? prev?.workdirBinding ?? '').trim(),
+          ...(nextAiOverride ? { aiOverride: nextAiOverride } : {}),
           vaultMode: prev ? (prev.vaultMode === 'isolated' ? 'isolated' : 'inherit') : 'inherit',
           vaultScope: prev ? (prev.vaultMode === 'isolated' ? prev.vaultScope : DEFAULT_VAULT_SCOPE) : DEFAULT_VAULT_SCOPE,
         });
         if (idx >= 0) list[idx] = cleanEntry;
         else list.push(cleanEntry);
         const nextDefault = latestCfg.defaultProfileId || pid;
-        return {
+        const draft = {
           ...latestCfg,
           profiles: list,
           defaultProfileId: nextDefault,
         };
+        if (nextAiOverride?.mode === 'disabled' && prev?.aiOverride?.mode !== 'disabled') {
+          applyPendingRevocationsOnDraft(draft, [
+            { profile: pid, allInstances: true, scope: 'all', reason: 'profile-ai-disabled' },
+          ]);
+          disabledAiProfileId = pid;
+          disabledAiExpectedGen = draft.pending_ai_revocations?.[pid]?.gen;
+        }
+        return draft;
       });
+
+      let revocation = null;
+      if (disabledAiProfileId) {
+        const expMap = new Map();
+        if (disabledAiExpectedGen !== undefined) expMap.set(disabledAiProfileId, disabledAiExpectedGen);
+        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+          profile: disabledAiProfileId,
+          reason: 'profile-ai-disabled',
+          expectedGenMap: expMap,
+        });
+      }
 
       bc?.postMessage({ type: 'settings-changed' });
       reply(true, {
@@ -6479,6 +8087,7 @@ async function handleUiRpc(msg) {
         defaultProfileId: nextCfg.defaultProfileId || '',
         default_backend: nextCfg.default_backend || 'cnb',
         profiles: nextCfg.profiles || [],
+        ...(revocation ? { revocation } : {}),
       });
       return;
     }
@@ -6507,7 +8116,10 @@ async function handleUiRpc(msg) {
       const changedKeys = [];
       let prevHybridEnabled = cfg.hybrid_mode_enabled !== false;
       let prevGlobalAiEnabled = Boolean(cfg.global_ai?.enabled);
+      const pendingGenMap = new Map();
 
+      // Single atomic mutateKvConfig: validates merged global_ai BEFORE write AND atomically persists
+      // turning-off intent + pending_ai_revocations together (KV write failure propagates KV_WRITE_FAILED and blocks cloud switch!).
       const nextCfg = await mutateKvConfig((latestCfg) => {
         prevHybridEnabled = latestCfg.hybrid_mode_enabled !== false;
         prevGlobalAiEnabled = Boolean(latestCfg.global_ai?.enabled);
@@ -6558,7 +8170,16 @@ async function handleUiRpc(msg) {
           draft.hybrid_compact_bar = input.hybrid_compact_bar;
         }
         if (input.global_ai && typeof input.global_ai === 'object' && !Array.isArray(input.global_ai)) {
-          const cleanAi = sanitizeGlobalAiConfig({ ...(draft.global_ai || DEFAULT_GLOBAL_AI), ...input.global_ai });
+          const rawMergedAi = { ...(draft.global_ai || DEFAULT_GLOBAL_AI), ...input.global_ai };
+          const disablingOnly =
+            rawMergedAi.enabled === false &&
+            input.global_ai.provider === undefined &&
+            input.global_ai.baseUrl === undefined;
+          const aiVal = disablingOnly ? { normalizedBaseUrl: undefined } : validateMergedAiConfig(rawMergedAi);
+          const cleanAi = sanitizeGlobalAiConfig({
+            ...rawMergedAi,
+            ...(aiVal.normalizedBaseUrl !== undefined ? { baseUrl: aiVal.normalizedBaseUrl } : {}),
+          });
           if (JSON.stringify(draft.global_ai || DEFAULT_GLOBAL_AI) !== JSON.stringify(cleanAi)) changedKeys.push('global_ai');
           draft.global_ai = cleanAi;
         }
@@ -6570,6 +8191,34 @@ async function handleUiRpc(msg) {
           }
           if (draft.defaultProfileId !== found.id) changedKeys.push('defaultProfileId');
           draft.defaultProfileId = found.id;
+        }
+
+        const turningOffHybridHere = prevHybridEnabled && draft.hybrid_mode_enabled === false;
+        const turningOffAiHere = prevGlobalAiEnabled && !draft.global_ai?.enabled;
+        const allProfs = Array.isArray(draft.profiles) ? draft.profiles : [];
+        if (turningOffHybridHere && allProfs.length > 0) {
+          applyPendingRevocationsOnDraft(
+            draft,
+            allProfs.map((p) => ({ profile: p.id, allInstances: true, scope: 'all', reason: 'hybrid-off' })),
+          );
+          for (const p of allProfs) {
+            if (draft.pending_ai_revocations?.[p.id]?.gen) {
+              pendingGenMap.set(p.id, draft.pending_ai_revocations[p.id].gen);
+            }
+          }
+        } else if (turningOffAiHere) {
+          const affected = getProfilesUsingAiScope(draft, DEFAULT_VAULT_SCOPE);
+          if (affected.length > 0) {
+            applyPendingRevocationsOnDraft(
+              draft,
+              affected.map((pid) => ({ profile: pid, allInstances: true, scope: DEFAULT_VAULT_SCOPE, reason: 'ai-disabled' })),
+            );
+            for (const pid of affected) {
+              if (draft.pending_ai_revocations?.[pid]?.gen) {
+                pendingGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
+              }
+            }
+          }
         }
         return draft;
       });
@@ -6591,40 +8240,8 @@ async function handleUiRpc(msg) {
         changedKeys.includes('hybrid_compact_bar');
       const turningHybridOff = prevHybridEnabled && nextCfg.hybrid_mode_enabled === false;
       const turningGlobalAiOff = prevGlobalAiEnabled && !nextCfg.global_ai?.enabled;
-      let revocation = null;
-      const failedRevokeKeys = new Set();
-      const revokedInThisCall = new Set();
-
-      // When disabling hybrid mode (switching back to pure cloud), revoke host-managed memory keys FIRST.
-      // Any running instance where revocation FAILS persists pending_ai_revocations and stays locked in memory-only (NEVER call /runtime/mode -> cloud)!
-      if (turningHybridOff) {
-        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, { reason: 'hybrid-off' });
-        for (const r of revocation.revokedInstances || []) {
-          revokedInThisCall.add(`${r.profile || ''}::${r.sn || ''}`);
-        }
-        for (const f of revocation.failedRevocations || []) {
-          failedRevokeKeys.add(`${f.profile || ''}::${f.sn || ''}`);
-          failedInstances.push({
-            profile: f.profile,
-            ...(f.sn ? { sn: f.sn } : {}),
-            kind: 'revoke',
-            error: f.error || 'Revocation failed (kept memory-only locked)',
-          });
-        }
-      } else if (turningGlobalAiOff) {
-        // Disabling global_ai through ui/update_preferences must also run full global-scope revocation!
-        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, { onlyScope: DEFAULT_VAULT_SCOPE, reason: 'ai-disabled' });
-        for (const f of revocation.failedRevocations || []) {
-          failedInstances.push({
-            profile: f.profile,
-            ...(f.sn ? { sn: f.sn } : {}),
-            kind: 'revoke',
-            error: f.error || 'Revocation failed',
-          });
-        }
-      }
-
       const wantCloudMode = nextCfg.hybrid_mode_enabled === false;
+      let revocation = null;
       const ensureRevocationTracker = () => {
         if (!revocation) {
           revocation = { ok: true, revokedInstances: [], failedRevocations: [], unrevokedOffline: [] };
@@ -6633,70 +8250,84 @@ async function handleUiRpc(msg) {
       };
 
       if (overlayTouched || hybridTouched) {
-        const wantOverlay = nextCfg.auto_overlay !== false;
         const list = Array.isArray(nextCfg.profiles) ? nextCfg.profiles : [];
         for (const p of list) {
+          const expGen = pendingGenMap.get(p.id) ?? nextCfg.pending_ai_revocations?.[p.id]?.gen;
           try {
             const target = resolveTargetProfile(nextCfg, { profile: p.id });
-            const vaultScope = getIsolatedVaultScope(target);
             const { running } = await listRunningWorkspaces(target);
             if (running.length === 0) {
               skippedInstances.push({ profile: p.id, reason: 'offline' });
+              if (turningHybridOff || (hybridTouched && wantCloudMode)) {
+                ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+              }
               continue;
             }
+            let profRevokeOk = 0;
+            let profRevokeFail = 0;
             for (const w of running) {
               if (!w.baseUrl) {
                 failedInstances.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+                if (turningHybridOff || (hybridTouched && wantCloudMode)) {
+                  profRevokeFail += 1;
+                  const revObj = ensureRevocationTracker();
+                  revObj.ok = false;
+                  revObj.failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+                }
                 continue;
               }
-              if (overlayTouched) {
-                const res = await syncAutoOverlayToGateway(w.baseUrl, wantOverlay, undefined, undefined, vaultScope);
-                if (res.synced) {
+              const step = await executeLockedInstanceSync(target, w, {
+                syncMode: hybridTouched,
+                syncAi: false,
+                expectedGen: expGen,
+                overlayTarget: overlayTouched ? null : undefined,
+              });
+              if (overlayTouched && step.overlayRes) {
+                if (step.overlayRes.synced) {
                   if (!syncedProfiles.includes(p.id)) syncedProfiles.push(p.id);
                   syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'auto_overlay' });
-                } else if (!res.alreadyMatched) {
-                  failedInstances.push({ profile: p.id, sn: w.sn, kind: 'auto_overlay', error: res.error || `HTTP ${res.status || 0}` });
+                } else if (!step.overlayRes.alreadyMatched) {
+                  failedInstances.push({
+                    profile: p.id,
+                    sn: w.sn,
+                    kind: 'auto_overlay',
+                    error: step.overlayRes.error || `HTTP ${step.overlayRes.status || 0}`,
+                  });
                 }
               }
-              if (hybridTouched) {
-                const instKey = `${p.id}::${w.sn}`;
-                const profKey = `${p.id}::`;
-                // Hard gate: if revocation already failed in this call, DO NOT lift memory-only lock!
-                if (wantCloudMode && (failedRevokeKeys.has(instKey) || failedRevokeKeys.has(profKey))) {
-                  continue;
+              if (step.revocationRes) {
+                const revObj = ensureRevocationTracker();
+                if (step.revocationRes.ok) {
+                  profRevokeOk += 1;
+                  revObj.revokedInstances.push({ profile: p.id, sn: w.sn, cleared: step.revocationRes.cleared });
+                } else {
+                  profRevokeFail += 1;
+                  const revErr = step.revocationRes.error || 'Revocation failed (kept memory-only locked)';
+                  revObj.ok = false;
+                  revObj.failedRevocations.push({ profile: p.id, sn: w.sn, error: revErr });
+                  failedInstances.push({ profile: p.id, sn: w.sn, kind: 'revoke', error: revErr });
                 }
-                // Retry / persisted pending-revocation gate: whenever switching/re-syncing to cloud (or pending revocation exists)
-                // and this instance has NOT yet returned a clearHostManaged=true receipt in this call, revoke FIRST!
-                const needRevokeNow = (wantCloudMode || hasPendingAiRevocation(nextCfg, p.id, w.sn)) && !revokedInThisCall.has(instKey);
-                if (needRevokeNow) {
-                  const rv = await revokeHostManagedChatOnGateway(w.baseUrl, { vaultScope });
-                  const revObj = ensureRevocationTracker();
-                  if (rv.ok) {
-                    revokedInThisCall.add(instKey);
-                    revObj.revokedInstances.push({ profile: p.id, sn: w.sn, cleared: rv.cleared });
-                    await clearPendingAiRevocationsInKv([{ profile: p.id, sn: w.sn }]).catch(() => {});
-                  } else {
-                    const revErr = rv.error || 'Revocation failed (kept memory-only locked)';
-                    failedRevokeKeys.add(instKey);
-                    revObj.ok = false;
-                    revObj.failedRevocations.push({ profile: p.id, sn: w.sn, error: revErr });
-                    failedInstances.push({ profile: p.id, sn: w.sn, kind: 'revoke', error: revErr });
-                    await recordPendingAiRevocationsInKv([
-                      { profile: p.id, sn: w.sn, scope: wantCloudMode ? 'all' : (nextCfg.pending_ai_revocations?.[p.id]?.scope || 'all'), reason: wantCloudMode ? 'hybrid-off' : 'revoke-pending' },
-                    ]).catch(() => {});
-                    if (wantCloudMode) {
-                      continue;
-                    }
-                  }
-                }
-                const mRes = await syncRuntimeModeToGateway(w.baseUrl, nextCfg, { vaultScope });
-                if (mRes.synced) {
+              }
+              if (hybridTouched && step.modeRes && !step.modeRes.revocationFailed) {
+                if (step.modeRes.synced) {
                   if (!syncedModeProfiles.includes(p.id)) syncedModeProfiles.push(p.id);
                   syncedInstances.push({ profile: p.id, sn: w.sn, kind: 'runtime_mode' });
                 } else {
-                  failedInstances.push({ profile: p.id, sn: w.sn, kind: 'runtime_mode', error: mRes.error || `HTTP ${mRes.status || 0}` });
+                  failedInstances.push({
+                    profile: p.id,
+                    sn: w.sn,
+                    kind: 'runtime_mode',
+                    ...(step.modeRes.code ? { code: step.modeRes.code } : {}),
+                    error: step.modeRes.error || `HTTP ${step.modeRes.status || 0}`,
+                  });
                 }
               }
+            }
+            if (profRevokeFail === 0 && profRevokeOk === running.length && expGen !== undefined) {
+              await finalizeProfileRevocationGenInKv(p.id, expGen, {
+                allRunningCleared: true,
+                hasOfflineUnrevoked: false,
+              });
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -6705,9 +8336,23 @@ async function handleUiRpc(msg) {
               const revObj = ensureRevocationTracker();
               revObj.ok = false;
               revObj.failedRevocations.push({ profile: p.id, error: msg });
-              await recordPendingAiRevocationsInKv([{ profile: p.id, sn: '', scope: 'all', reason: 'hybrid-off' }]).catch(() => {});
+              await recordPendingAiRevocationsInKv([{ profile: p.id, allInstances: true, scope: 'all', reason: 'hybrid-off' }]).catch(() => {});
             }
           }
+        }
+      } else if (turningGlobalAiOff) {
+        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+          onlyScope: DEFAULT_VAULT_SCOPE,
+          reason: 'ai-disabled',
+          expectedGenMap: pendingGenMap,
+        });
+        for (const f of revocation.failedRevocations || []) {
+          failedInstances.push({
+            profile: f.profile,
+            ...(f.sn ? { sn: f.sn } : {}),
+            kind: 'revoke',
+            error: f.error || 'Revocation failed',
+          });
         }
       }
 
@@ -6777,19 +8422,52 @@ async function handleUiRpc(msg) {
 
     if (method === 'ui/get_ai_config') {
       const reqScope = String(params?.scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+      const gate = getAiKeyPushGate(cfg, reqScope);
       let keyConfigured = false;
+      let keyExists = false;
+      let keyPushable = false;
+      let needsResave = false;
+      let unverified = false;
+      let blocked = Boolean(gate.blocked);
+      let keyErrorCode = '';
+      let keyError = '';
       try {
         const st = await cindy.node.request({
           method: 'vault/chat_key_status',
-          params: { scope: reqScope },
+          params: { scope: reqScope, minKeyGen: gate.minKeyGen },
           timeoutMs: 10000,
         });
-        keyConfigured = Boolean(st?.ok && st.result?.configured);
-      } catch {}
+        if (!st?.ok) {
+          unverified = true;
+          keyErrorCode = st?.errorCode || 'VAULT_READ_ERROR';
+          keyError = st?.message || 'Failed to read AI API key status from Vault.';
+        } else {
+          const ks = st.result || {};
+          keyConfigured = Boolean(ks.configured);
+          keyExists = Boolean(ks.exists);
+          keyPushable = Boolean(ks.pushable) && !gate.blocked;
+          needsResave = Boolean(ks.needsResave);
+          unverified = Boolean(ks.unverified || ks.ok === false);
+          blocked = Boolean(gate.blocked || ks.blocked);
+          keyErrorCode = ks.errorCode || (gate.blocked ? 'CHAT_KEY_PUSH_BLOCKED' : '');
+          keyError = ks.error || '';
+        }
+      } catch (err) {
+        unverified = true;
+        keyErrorCode = err?.code || 'VAULT_READ_ERROR';
+        keyError = err instanceof Error ? err.message : String(err);
+      }
       reply(true, {
         ok: true,
         scope: reqScope,
         keyConfigured,
+        exists: keyExists,
+        pushable: keyPushable,
+        needsResave,
+        unverified,
+        blocked,
+        ...(keyErrorCode ? { errorCode: keyErrorCode } : {}),
+        ...(keyError ? { error: keyError } : {}),
         hybrid_mode_enabled: cfg.hybrid_mode_enabled !== false,
         hybrid_embedded_chat: cfg.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
         hybrid_compact_bar: cfg.hybrid_compact_bar !== false,
@@ -6798,49 +8476,209 @@ async function handleUiRpc(msg) {
       return;
     }
 
+    if (method === 'ui/clear_ai_key') {
+      const reqScope = String(params?.scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+      const targetScope = reqScope === DEFAULT_VAULT_SCOPE ? DEFAULT_VAULT_SCOPE : validateIsolatedVaultScope(reqScope);
+      let nextMinKeyGen = 0;
+      const clearGenMap = new Map();
+      const nextCfg = await mutateKvConfig((latestCfg) => {
+        const draft = { ...latestCfg };
+        const gateEntry = applyKeyPushGateBlockOnDraft(draft, targetScope, 'key-cleared');
+        nextMinKeyGen = gateEntry.minKeyGen;
+        const affected = getProfilesUsingAiScope(draft, targetScope);
+        if (affected.length > 0) {
+          applyPendingRevocationsOnDraft(
+            draft,
+            affected.map((pid) => ({ profile: pid, allInstances: true, scope: targetScope, reason: 'key-cleared' })),
+          );
+          for (const pid of affected) {
+            if (draft.pending_ai_revocations?.[pid]?.gen) {
+              clearGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
+            }
+          }
+        }
+        return draft;
+      });
+      let clearErr = null;
+      let clearResult = null;
+      try {
+        const clr = await cindy.node.request({
+          method: 'vault/clear_chat_api_key',
+          params: { scope: targetScope, minKeyGen: nextMinKeyGen },
+          timeoutMs: 15000,
+        });
+        if (!clr?.ok) {
+          clearErr = {
+            code: clr?.errorCode || 'VAULT_CLEAR_INCOMPLETE',
+            message: clr?.message || t('清除 AI 模型密钥失败。', 'Failed to clear AI API key.'),
+            result: clr?.result || null,
+          };
+        } else {
+          clearResult = clr.result || { ok: true, scope: targetScope, configured: false };
+        }
+      } catch (err) {
+        clearErr = {
+          code: err?.code || 'VAULT_CLEAR_INCOMPLETE',
+          message: err instanceof Error ? err.message : String(err),
+          result: null,
+        };
+      }
+      // ALWAYS revoke running instances even when Vault clear failed!
+      const revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+        onlyScope: targetScope,
+        reason: 'key-cleared',
+        expectedGenMap: clearGenMap,
+      });
+      bc?.postMessage({ type: targetScope === DEFAULT_VAULT_SCOPE ? 'settings-changed' : 'vault-scopes-changed', scope: targetScope });
+      if (clearErr) {
+        throw new PluginError(clearErr.code, clearErr.message, { revocation, vaultResult: clearErr.result });
+      }
+      reply(true, {
+        ok: true,
+        scope: targetScope,
+        configured: false,
+        minKeyGen: nextMinKeyGen,
+        ...(clearResult || {}),
+        revocation,
+      });
+      return;
+    }
+
     if (method === 'ui/save_ai_config') {
       const input = params && typeof params === 'object' ? params : {};
+      const isClearKey = input.clearApiKey === true;
+      const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      const aiPatch = input.global_ai && typeof input.global_ai === 'object' && !Array.isArray(input.global_ai)
+        ? input.global_ai
+        : input;
+      const aiPatchFields = {};
+      for (const k of ['enabled', 'provider', 'baseUrl', 'model', 'visionModel', 'injectOnBoot']) {
+        if (Object.prototype.hasOwnProperty.call(aiPatch, k) && aiPatch[k] !== undefined) {
+          aiPatchFields[k] = aiPatch[k];
+        }
+      }
+
       let nextGlobalAi = null;
       let prevAiEnabled = Boolean(cfg.global_ai?.enabled);
-      const nextCfg = await mutateKvConfig((latestCfg) => {
+      let nextMinKeyGen = 0;
+      const revokeGenMap = new Map();
+
+      // Atomic KV mutation:
+      // 1. Validates RAW merged global_ai (custom baseUrl & cnb no manual key) BEFORE any KV write (bypassed ONLY on clearApiKey=true)
+      // 2. When clearing key: atomically blocks ai_key_push_gates['default'] (minKeyGen++) AND writes pending_ai_revocations BEFORE Vault clear!
+      // 3. When disabling AI: atomically writes pending_ai_revocations together with enabled=false!
+      let nextCfg = await mutateKvConfig((latestCfg) => {
         prevAiEnabled = Boolean(latestCfg.global_ai?.enabled);
+        const rawMergedAi = { ...(latestCfg.global_ai || DEFAULT_GLOBAL_AI), ...aiPatchFields };
+        const disablingOnly =
+          !isClearKey &&
+          !apiKey &&
+          rawMergedAi.enabled === false &&
+          aiPatchFields.provider === undefined &&
+          aiPatchFields.baseUrl === undefined;
+        const aiVal = isClearKey || disablingOnly
+          ? { normalizedBaseUrl: undefined }
+          : validateMergedAiConfig(rawMergedAi, { apiKey });
         nextGlobalAi = sanitizeGlobalAiConfig({
-          ...(latestCfg.global_ai || DEFAULT_GLOBAL_AI),
-          ...(input.global_ai && typeof input.global_ai === 'object' ? input.global_ai : input),
+          ...rawMergedAi,
+          ...(aiVal.normalizedBaseUrl !== undefined ? { baseUrl: aiVal.normalizedBaseUrl } : {}),
         });
-        return {
+        const draft = {
           ...latestCfg,
           global_ai: nextGlobalAi,
         };
+        const turningAiOff = prevAiEnabled && !nextGlobalAi.enabled;
+        if (isClearKey) {
+          const gateEntry = applyKeyPushGateBlockOnDraft(draft, DEFAULT_VAULT_SCOPE, 'key-cleared');
+          nextMinKeyGen = gateEntry.minKeyGen;
+          const affected = getProfilesUsingAiScope(draft, DEFAULT_VAULT_SCOPE);
+          if (affected.length > 0) {
+            applyPendingRevocationsOnDraft(
+              draft,
+              affected.map((pid) => ({ profile: pid, allInstances: true, scope: DEFAULT_VAULT_SCOPE, reason: 'key-cleared' })),
+            );
+            for (const pid of affected) {
+              if (draft.pending_ai_revocations?.[pid]?.gen) {
+                revokeGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
+              }
+            }
+          }
+        } else if (turningAiOff) {
+          const affected = getProfilesUsingAiScope(draft, DEFAULT_VAULT_SCOPE);
+          if (affected.length > 0) {
+            applyPendingRevocationsOnDraft(
+              draft,
+              affected.map((pid) => ({ profile: pid, allInstances: true, scope: DEFAULT_VAULT_SCOPE, reason: 'ai-disabled' })),
+            );
+            for (const pid of affected) {
+              if (draft.pending_ai_revocations?.[pid]?.gen) {
+                revokeGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
+              }
+            }
+          }
+        }
+        return draft;
       });
 
       let keyConfigured = false;
-      if (input.clearApiKey === true) {
-        const clr = await cindy.node.request({
-          method: 'vault/clear_chat_api_key',
-          params: { scope: DEFAULT_VAULT_SCOPE },
-          timeoutMs: 15000,
-        });
-        if (!clr?.ok) throw new PluginError('VAULT_WRITE_ERROR', clr?.message || t('清除 AI 模型密钥失败。', 'Failed to clear AI API key.'));
+      let clearErr = null;
+      if (isClearKey) {
+        try {
+          const clr = await cindy.node.request({
+            method: 'vault/clear_chat_api_key',
+            params: { scope: DEFAULT_VAULT_SCOPE, minKeyGen: nextMinKeyGen },
+            timeoutMs: 15000,
+          });
+          if (!clr?.ok) {
+            clearErr = {
+              code: clr?.errorCode || 'VAULT_CLEAR_INCOMPLETE',
+              message: clr?.message || t('清除 AI 模型密钥失败。', 'Failed to clear AI API key.'),
+              result: clr?.result || null,
+            };
+          }
+        } catch (err) {
+          clearErr = {
+            code: err?.code || 'VAULT_CLEAR_INCOMPLETE',
+            message: err instanceof Error ? err.message : String(err),
+            result: null,
+          };
+        }
         keyConfigured = false;
-      } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+      } else if (apiKey) {
+        const curGate = getAiKeyPushGate(nextCfg, DEFAULT_VAULT_SCOPE);
         const setRes = await cindy.node.request({
           method: 'vault/set_chat_api_key',
           params: {
             scope: DEFAULT_VAULT_SCOPE,
-            apiKey: input.apiKey.trim(),
+            apiKey,
             provider: nextGlobalAi.provider || '',
             baseUrl: nextGlobalAi.baseUrl || '',
+            minKeyGen: curGate.minKeyGen,
             pluginVersion: PLUGIN_VERSION,
           },
           timeoutMs: 15000,
         });
-        if (!setRes?.ok) throw new PluginError('VAULT_WRITE_ERROR', setRes?.message || t('保存 AI 模型密钥失败。', 'Failed to save AI API key.'));
+        if (!setRes?.ok) {
+          throw new PluginError(
+            setRes?.errorCode || 'VAULT_WRITE_ERROR',
+            setRes?.message || t('保存 AI 模型密钥失败。', 'Failed to save AI API key.'),
+          );
+        }
         keyConfigured = Boolean(setRes.result?.configured);
+        // Unblock ai_key_push_gates['default'] ONLY after a verified new set_chat_api_key succeeds!
+        if (keyConfigured && setRes.result?.pushable !== false) {
+          const savedGen = Number.isSafeInteger(setRes.result?.keyGen) ? setRes.result.keyGen : curGate.minKeyGen;
+          nextCfg = await mutateKvConfig((latest) => {
+            const d = { ...latest };
+            applyKeyPushGateUnblockOnDraft(d, DEFAULT_VAULT_SCOPE, savedGen);
+            return d;
+          });
+        }
       } else {
+        const curGate = getAiKeyPushGate(nextCfg, DEFAULT_VAULT_SCOPE);
         const st = await cindy.node.request({
           method: 'vault/chat_key_status',
-          params: { scope: DEFAULT_VAULT_SCOPE },
+          params: { scope: DEFAULT_VAULT_SCOPE, minKeyGen: curGate.minKeyGen },
           timeoutMs: 10000,
         }).catch(() => null);
         keyConfigured = Boolean(st?.ok && st.result?.configured);
@@ -6848,16 +8686,22 @@ async function handleUiRpc(msg) {
 
       bc?.postMessage({ type: 'settings-changed' });
 
-      // Revoke host-injected memory keys on running instances immediately when clearing API key or disabling global AI!
+      // ALWAYS revoke running instances when clearing key (even if Vault clear failed!) or disabling global AI!
       let revocation = null;
-      if (input.clearApiKey === true || (prevAiEnabled && !nextGlobalAi.enabled) || !nextGlobalAi.enabled) {
-        if (input.clearApiKey === true || prevAiEnabled) {
-          revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, { onlyScope: DEFAULT_VAULT_SCOPE });
-        }
+      if (isClearKey || (prevAiEnabled && !nextGlobalAi.enabled)) {
+        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+          onlyScope: DEFAULT_VAULT_SCOPE,
+          reason: isClearKey ? 'key-cleared' : 'ai-disabled',
+          expectedGenMap: revokeGenMap,
+        });
+      }
+
+      if (clearErr) {
+        throw new PluginError(clearErr.code, clearErr.message, { revocation, vaultResult: clearErr.result });
       }
 
       let syncResult = null;
-      if (input.syncRunning === true && nextGlobalAi.enabled && input.clearApiKey !== true) {
+      if (input.syncRunning === true && nextGlobalAi.enabled && !isClearKey) {
         syncResult = await syncRunningProfilesHybridAndAi(nextCfg, {
           profile: typeof input.profile === 'string' ? input.profile.trim() : '',
           syncMode: true,
@@ -6895,8 +8739,11 @@ async function handleUiRpc(msg) {
       const ownerProf = (Array.isArray(cfg.profiles) ? cfg.profiles : []).find(
         (p) => p.vaultMode === 'isolated' && p.vaultScope === scope,
       );
-      const effProv = String(params?.provider || ownerProf?.aiOverride?.provider || '').trim();
-      const effBase = String(params?.baseUrl ?? ownerProf?.aiOverride?.baseUrl ?? '').trim();
+      const effProv = String(params?.provider || ownerProf?.aiOverride?.provider || '').trim().toLowerCase();
+      const rawEffBase = params?.baseUrl !== undefined ? params.baseUrl : (ownerProf?.aiOverride?.baseUrl ?? '');
+      const aiVal = validateMergedAiConfig({ provider: effProv, baseUrl: rawEffBase }, { apiKey });
+      const effBase = aiVal.normalizedBaseUrl !== undefined ? aiVal.normalizedBaseUrl : String(rawEffBase || '').trim();
+      const curGate = getAiKeyPushGate(cfg, scope);
       const res = await cindy.node.request({
         method: 'vault/set_chat_api_key',
         params: {
@@ -6904,11 +8751,25 @@ async function handleUiRpc(msg) {
           apiKey,
           ...(effProv ? { provider: effProv } : {}),
           ...(effBase ? { baseUrl: effBase } : {}),
+          minKeyGen: curGate.minKeyGen,
           pluginVersion: PLUGIN_VERSION,
         },
         timeoutMs: 15000,
       });
-      if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t('写入独立域模型密钥失败。', 'Failed to save isolated AI API key.'));
+      if (!res?.ok) {
+        throw new PluginError(
+          res?.errorCode || 'VAULT_WRITE_ERROR',
+          res?.message || t('写入独立域模型密钥失败。', 'Failed to save isolated AI API key.'),
+        );
+      }
+      if (res.result?.configured && res.result?.pushable !== false) {
+        const savedGen = Number.isSafeInteger(res.result?.keyGen) ? res.result.keyGen : curGate.minKeyGen;
+        await mutateKvConfig((latest) => {
+          const d = { ...latest };
+          applyKeyPushGateUnblockOnDraft(d, scope, savedGen);
+          return d;
+        });
+      }
       bc?.postMessage({ type: 'vault-scopes-changed', scope });
       reply(true, res.result);
       return;
@@ -6916,27 +8777,85 @@ async function handleUiRpc(msg) {
 
     if (method === 'ui/clear_scope_chat_api_key') {
       const scope = validateIsolatedVaultScope(params?.scope);
-      const res = await cindy.node.request({
-        method: 'vault/clear_chat_api_key',
-        params: { scope },
-        timeoutMs: 15000,
+      let nextMinKeyGen = 0;
+      const clearGenMap = new Map();
+      const nextCfg = await mutateKvConfig((latestCfg) => {
+        const draft = { ...latestCfg };
+        const gateEntry = applyKeyPushGateBlockOnDraft(draft, scope, 'key-cleared');
+        nextMinKeyGen = gateEntry.minKeyGen;
+        const affected = getProfilesUsingAiScope(draft, scope);
+        if (affected.length > 0) {
+          applyPendingRevocationsOnDraft(
+            draft,
+            affected.map((pid) => ({ profile: pid, allInstances: true, scope, reason: 'key-cleared' })),
+          );
+          for (const pid of affected) {
+            if (draft.pending_ai_revocations?.[pid]?.gen) {
+              clearGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
+            }
+          }
+        }
+        return draft;
       });
-      if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t('清除独立域模型密钥失败。', 'Failed to clear isolated AI API key.'));
-      const revocation = await revokeHostManagedChatOnRunningProfiles(cfg, { onlyScope: scope });
+      let clearErr = null;
+      let clearResult = null;
+      try {
+        const res = await cindy.node.request({
+          method: 'vault/clear_chat_api_key',
+          params: { scope, minKeyGen: nextMinKeyGen },
+          timeoutMs: 15000,
+        });
+        if (!res?.ok) {
+          clearErr = {
+            code: res?.errorCode || 'VAULT_CLEAR_INCOMPLETE',
+            message: res?.message || t('清除独立域模型密钥失败。', 'Failed to clear isolated AI API key.'),
+            result: res?.result || null,
+          };
+        } else {
+          clearResult = res.result || { ok: true, scope, configured: false };
+        }
+      } catch (err) {
+        clearErr = {
+          code: err?.code || 'VAULT_CLEAR_INCOMPLETE',
+          message: err instanceof Error ? err.message : String(err),
+          result: null,
+        };
+      }
+      const revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+        onlyScope: scope,
+        reason: 'key-cleared',
+        expectedGenMap: clearGenMap,
+      });
       bc?.postMessage({ type: 'vault-scopes-changed', scope });
-      reply(true, { ...res.result, revocation });
+      if (clearErr) {
+        throw new PluginError(clearErr.code, clearErr.message, { revocation, vaultResult: clearErr.result });
+      }
+      reply(true, { ...(clearResult || {}), revocation });
       return;
     }
 
     if (method === 'ui/scope_chat_key_status') {
       const scope = String(params?.scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+      const gate = getAiKeyPushGate(cfg, scope);
       const res = await cindy.node.request({
         method: 'vault/chat_key_status',
-        params: { scope },
+        params: { scope, minKeyGen: gate.minKeyGen },
         timeoutMs: 10000,
       });
-      if (!res?.ok) throw new PluginError('VAULT_STATUS_ERROR', res?.message || t('读取模型密钥状态失败。', 'Failed to check AI API key status.'));
-      reply(true, res.result);
+      if (!res?.ok) {
+        throw new PluginError(
+          res?.errorCode || 'VAULT_STATUS_ERROR',
+          res?.message || t('读取模型密钥状态失败。', 'Failed to check AI API key status.'),
+        );
+      }
+      const ks = res.result || {};
+      reply(true, {
+        ...ks,
+        gateBlocked: Boolean(gate.blocked),
+        blocked: Boolean(gate.blocked || ks.blocked),
+        pushable: Boolean(ks.pushable) && !gate.blocked,
+        ...(gate.blocked && !ks.errorCode ? { errorCode: 'CHAT_KEY_PUSH_BLOCKED' } : {}),
+      });
       return;
     }
 
@@ -7110,7 +9029,7 @@ async function handleUiRpc(msg) {
 
     if (method === 'ui/vault_set_secret') {
       const scope = validateIsolatedVaultScope(params?.scope);
-      const key = String(params?.key || '').trim();
+      const key = assertNotProtectedChatKey(params?.key);
       const value = typeof params?.value === 'string' ? params.value.trim() : '';
       if (!value) throw new PluginError('VAULT_INVALID_VALUE', t('请输入非空令牌值。', 'Token value must be non-empty.'));
       // Write strictly to isolated scope in Node Worker; NEVER store in /kv or return plaintext!
@@ -7119,7 +9038,12 @@ async function handleUiRpc(msg) {
         params: { scope, key, value },
         timeoutMs: 15000,
       });
-      if (!res?.ok) throw new PluginError('VAULT_WRITE_ERROR', res?.message || t(`更新隔离 Vault 域「${scope}」令牌失败。`, `Failed to update secret in isolated Vault '${scope}'.`));
+      if (!res?.ok) {
+        throw new PluginError(
+          res?.errorCode || 'VAULT_WRITE_ERROR',
+          res?.message || t(`更新隔离 Vault 域「${scope}」令牌失败。`, `Failed to update secret in isolated Vault '${scope}'.`),
+        );
+      }
       bc?.postMessage({ type: 'vault-scopes-changed', scope });
       reply(true, res.result);
       return;
@@ -7128,11 +9052,16 @@ async function handleUiRpc(msg) {
     if (method === 'ui/vault_delete_scope') {
       const scope = validateIsolatedVaultScope(params?.scope);
       const res = await cindy.node.request({
-        method: 'vault/delete_scope',
+        method: 'vault/delete_scope_manual',
         params: { scope },
         timeoutMs: 15000,
       });
-      if (!res?.ok) throw new PluginError('VAULT_DELETE_ERROR', res?.message || t(`删除隔离 Vault 域「${scope}」失败。`, `Failed to delete isolated Vault '${scope}'.`));
+      if (!res?.ok) {
+        throw new PluginError(
+          res?.errorCode || 'VAULT_DELETE_ERROR',
+          res?.message || t(`删除隔离 Vault 域「${scope}」失败。`, `Failed to delete isolated Vault '${scope}'.`),
+        );
+      }
       bc?.postMessage({ type: 'vault-scopes-changed', scope });
       reply(true, res.result);
       return;
@@ -7310,9 +9239,11 @@ async function handleUiRpc(msg) {
       return;
     }
 
-    reply(false, `Unknown UI RPC method: ${method}`);
+    reply(false, `Unknown UI RPC method: ${method}`, { errorCode: 'UNKNOWN_METHOD' });
   } catch (err) {
-    reply(false, err instanceof Error ? err.message : String(err));
+    const errorCode = err instanceof PluginError ? err.code : (typeof err?.code === 'string' ? err.code : '');
+    const details = err instanceof PluginError ? err.details : undefined;
+    reply(false, err instanceof Error ? err.message : String(err), { errorCode, details });
   }
 }
 

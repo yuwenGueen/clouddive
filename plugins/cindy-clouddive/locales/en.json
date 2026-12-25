@@ -61,7 +61,7 @@
       "description": "Run fast zero-browser web search through the CloudDive gateway (POST /web-search)."
     },
     "clouddive_browser": {
-      "description": "Drive the persistent headed Chrome browser inside CloudDive via Playwright/CDP, including 40-step batch actions, dialog/fetch primitives, and Cindy media screenshots. Prefer action='close_tab' when closing web tabs; NEVER kill the Chrome process via clouddive_exec, which breaks the CDP 9222 automation channel."
+      "description": "Drive the persistent headed Chrome browser inside CloudDive via Playwright/CDP, including 40-step batch actions and dialog/fetch primitives. Prefer action='close_tab' when closing web tabs; NEVER kill the Chrome process via clouddive_exec, which breaks the CDP 9222 automation channel. Screenshots are auto-deposited into Cindy media preview for all globally-inherited profiles (non-isolated Vault, including default and non-default global-inherit profiles); isolated Vault scopes skip host auto-deposit per isolation boundary."
     },
     "clouddive_desktop": {
       "description": "Drive the full Linux X11 desktop GUI (default 1920x1080) with grid screenshots, mouse/keyboard input, window focus, and app launching."
@@ -70,7 +70,7 @@
       "description": "Run a bash command inside the running CloudDive Linux container (default cwd /workspace)."
     },
     "clouddive_manage": {
-      "description": "Manage CloudDive lifecycle and environment: save (supports optional sn), down (supports optional sn/all/branch), archives, live set_resolution, update_spec (CPU/resolution sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor (always returns redacted backend/secret readiness, pluginHome/Vault status, and zero-CLI nextStep even when profiles are empty; NEVER call connect_account for CNB)."
+      "description": "Manage CloudDive lifecycle and environment: save (supports optional sn), down (supports optional sn/all/branch and allowSkippedSave, default false: only allows skipped save branch while still aborting real save failures), archives, live set_resolution, update_spec (CPU/resolution sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor (always returns redacted backend/secret readiness, pluginHome/Vault status, and zero-CLI nextStep even when profiles are empty; NEVER call connect_account for CNB)."
     },
     "clouddive_ui_state": {
       "description": "UI-only read tool for the statusbar quick-browser popover."

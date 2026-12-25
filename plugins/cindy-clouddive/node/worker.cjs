@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.5).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.6).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.5';
+const PLUGIN_VERSION_DEFAULT = '0.5.6';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 
 function isTestOverridesAllowed(rpcContext) {
@@ -849,6 +849,7 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
   const port = validateSingleLine(params?.port || DEFAULT_PORT, 'port');
   const stateTag = validateSingleLine(params?.stateTag || DEFAULT_STATE_TAG, 'stateTag');
   const image = validateSingleLine(params?.image || DEFAULT_CNB_IMAGE, 'image');
+  const allowCreateBranch = params?.allowCreateBranch === true;
   const remoteUrl = buildCnbRemoteUrl(repo, readTestOverride(params, '_testGitBaseUrl', '', rpcContext));
 
   const files = renderCnbBootstrapFiles({ image, secretsFileUrl, port, stateTag, cpus, resolution });
@@ -863,11 +864,16 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
     const hasRemoteBranch = Boolean(String(lsProc.stdout || '').trim());
     if (hasRemoteBranch) {
       runGit(['clone', '--depth', '1', '--branch', branch, '--single-branch', remoteUrl, workDir]);
-    } else {
+    } else if (allowCreateBranch) {
       fs.mkdirSync(workDir, { recursive: true });
       runGit(['init'], { cwd: workDir });
       runGit(['checkout', '-B', branch], { cwd: workDir });
       runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+    } else {
+      throw makeCodedError(
+        'BRANCH_NOT_FOUND_AT_BOOTSTRAP',
+        `Target branch '${branch}' does not exist on '${repo}' and allowCreateBranch is false; refusing to create a new branch.`,
+      );
     }
 
     const written = [];
@@ -1383,15 +1389,29 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
     throw err;
   }
 
-  const ghBin = readTestOverride(params, '_testGhBin', '', rpcContext) || findExecutableOnPath('gh');
+  const rawTestGhBin = readTestOverride(params, '_testGhBin', undefined, rpcContext);
+  const ghBin = rawTestGhBin === null || rawTestGhBin === '__NONE__'
+    ? ''
+    : (rawTestGhBin || findExecutableOnPath('gh'));
+  // When apiTokenOnly is true, NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!
+  const pairs = apiTokenOnly
+    ? [['CLOUDDIVE_API_TOKEN', apiToken]]
+    : [
+        ['CLOUDDIVE_API_TOKEN', apiToken],
+        ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
+      ];
+
   if (!ghBin) {
     return {
       ok: true,
       synced: false,
+      status: 'manual_sync_required',
       apiTokenOnly,
       touchedArchiveKey: false,
       needsManualSecrets: true,
       secretsUrl,
+      syncedNames: [],
+      results: pairs.map(([name]) => ({ name, synced: false, status: 'manual_sync_required' })),
       reason: 'gh CLI not found on PATH',
     };
   }
@@ -1411,13 +1431,8 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
   }
   const allSecrets = [apiToken, archiveKey, ghPat].filter(Boolean);
   const syncedNames = [];
-  // When apiTokenOnly is true, NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!
-  const pairs = apiTokenOnly
-    ? [['CLOUDDIVE_API_TOKEN', apiToken]]
-    : [
-        ['CLOUDDIVE_API_TOKEN', apiToken],
-        ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
-      ];
+  const results = [];
+  const failureReasons = [];
 
   try {
     for (const [name, value] of pairs) {
@@ -1433,28 +1448,41 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
       );
       if (res.error || res.status !== 0) {
         const rawErr = res.error ? res.error.message : String(res.stderr || res.stdout || `exit code ${res.status}`);
-        return {
-          ok: true,
-          synced: false,
-          apiTokenOnly,
-          touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
-          needsManualSecrets: true,
-          secretsUrl,
-          syncedNames,
-          reason: `gh secret set ${name} failed: ${sanitizeSecretText(rawErr.trim().slice(0, 200), allSecrets)}`,
-        };
+        const cleanErr = sanitizeSecretText(rawErr.trim().slice(0, 200), allSecrets);
+        results.push({ name, synced: false, status: 'retryable_sync_failed', error: cleanErr });
+        failureReasons.push(`gh secret set ${name} failed: ${cleanErr}`);
+        continue;
       }
       syncedNames.push(name);
+      results.push({ name, synced: true, status: 'synced' });
+    }
+
+    if (failureReasons.length > 0) {
+      // Any secret write failure MUST return ok: false + status: 'retryable_sync_failed' + per-item results!
+      return {
+        ok: false,
+        synced: false,
+        status: 'retryable_sync_failed',
+        apiTokenOnly,
+        touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
+        needsManualSecrets: true,
+        secretsUrl,
+        syncedNames,
+        results,
+        reason: failureReasons.join('; '),
+      };
     }
 
     return {
       ok: true,
       synced: true,
+      status: 'synced',
       apiTokenOnly,
       touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
       needsManualSecrets: false,
       secretsUrl,
       syncedNames,
+      results,
     };
   } finally {
     if (isoGhCfgDir) {
@@ -2013,24 +2041,26 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     throw makeCodedError('CHAT_INVALID_PROVIDER', `Unsupported AI provider '${provider}'.`);
   }
 
-  // Treat empty string for optional fields as omitted; when non-empty still enforce strict single-line validation.
-  // When modelBaseUrl is omitted for a built-in provider, explicitly resolve its trusted official default URL
-  // so the container never retains an unknown previous baseUrl.
+  // Strict baseUrl validation: custom requires non-empty valid URL (CUSTOM_BASE_URL_REQUIRED / INVALID_AI_BASE_URL),
+  // built-in providers normalize supplied URL or fall back to trusted official default URL.
   const rawModelBaseUrl =
     params?.modelBaseUrl !== undefined && params?.modelBaseUrl !== null
-      ? String(params.modelBaseUrl).trim()
+      ? params.modelBaseUrl
       : params?.aiBaseUrl !== undefined && params?.aiBaseUrl !== null
-        ? String(params.aiBaseUrl).trim()
+        ? params.aiBaseUrl
         : '';
-  const modelBaseUrl = rawModelBaseUrl
-    ? validateSingleLine(rawModelBaseUrl, 'modelBaseUrl')
-    : vaultProvider.resolveDefaultProviderBaseUrl(provider);
-  if (provider === 'custom' && !vaultProvider.isValidHttpBaseUrl(modelBaseUrl)) {
-    throw makeCodedError(
-      'CUSTOM_BASE_URL_REQUIRED',
-      "Provider 'custom' requires a non-empty valid http(s) modelBaseUrl; refusing to omit baseUrl and reuse an unknown container address.",
-      -32014,
-    );
+  let modelBaseUrl = '';
+  if (provider === 'custom') {
+    modelBaseUrl = vaultProvider.validateStrictAiBaseUrl(rawModelBaseUrl, {
+      allowEmpty: false,
+      emptyErrorCode: 'CUSTOM_BASE_URL_REQUIRED',
+    });
+  } else if (provider !== 'cnb') {
+    if (typeof rawModelBaseUrl === 'string' && rawModelBaseUrl.length > 0) {
+      modelBaseUrl = vaultProvider.validateStrictAiBaseUrl(rawModelBaseUrl, { allowEmpty: false });
+    } else {
+      modelBaseUrl = vaultProvider.resolveDefaultProviderBaseUrl(provider);
+    }
   }
   const rawModel = params?.model !== undefined && params?.model !== null ? String(params.model).trim() : '';
   const model = rawModel ? validateSingleLine(rawModel, 'model') : '';
@@ -2044,13 +2074,14 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     ? vaultProvider.validateVaultScope(rawGatewayScope, { allowDefault: false })
     : vaultProvider.DEFAULT_VAULT_SCOPE;
 
-  // Determine which Vault scope holds chat_api_key.
+  // Determine which Vault scope holds chat_api_key_bundle.
   // Default: isolated gateway defaults to its own isolated scope (NEVER falls back to default!);
   // inherit gateway defaults to 'default'. Caller may explicitly specify aiKeyScope.
   const rawAiKeyScope = String(params?.aiKeyScope || '').trim();
   const aiKeyScope = rawAiKeyScope
     ? vaultProvider.validateVaultScope(rawAiKeyScope, { allowDefault: true })
     : gatewayScope;
+  const minKeyGen = Number.isSafeInteger(Number(params?.minKeyGen)) && Number(params?.minKeyGen) > 0 ? Number(params.minKeyGen) : 0;
 
   let gatewayToken = '';
   let viewerTicket = '';
@@ -2082,9 +2113,11 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
   }
 
   let chatApiKey = '';
+  let bundleKeyGen = 0;
   if (provider !== 'cnb') {
-    const keyRec = await vaultProvider.readChatApiKeyWithOriginInternal({ pluginHome, scope: aiKeyScope });
+    const keyRec = await vaultProvider.readChatApiKeyWithOriginInternal({ pluginHome, scope: aiKeyScope, minKeyGen });
     chatApiKey = keyRec.apiKey;
+    bundleKeyGen = keyRec.keyGen || 0;
     if (!chatApiKey && provider !== 'custom') {
       throw makeCodedError(
         'CHAT_API_KEY_MISSING',
@@ -2092,8 +2125,6 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
         -32012,
       );
     }
-    // Anti-exfiltration: legacy keys missing verified origin metadata MUST be re-saved,
-    // and verified keys MUST strictly match target provider & baseUrl before pushing!
     if (chatApiKey) {
       const originProv = String(keyRec.origin?.provider || '').trim().toLowerCase();
       const originBaseNorm = vaultProvider.normalizeOriginBaseUrl(
@@ -2102,7 +2133,7 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       if (!keyRec.origin || !originProv || !vaultProvider.isValidHttpBaseUrl(originBaseNorm)) {
         throw makeCodedError(
           'CHAT_KEY_ORIGIN_UNVERIFIED',
-          `SECURITY REFUSAL: Saved chat_api_key in vault scope '${aiKeyScope}' is missing verified provider/baseUrl origin metadata; re-save the API key once to confirm its destination before pushing.`,
+          `SECURITY REFUSAL: Saved AI key in vault scope '${aiKeyScope}' is missing verified provider/baseUrl origin metadata; re-save the API key once to confirm its destination before pushing.`,
           -32014,
         );
       }
@@ -2114,7 +2145,7 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       if (providerChanged || baseChanged) {
         throw makeCodedError(
           'CHAT_KEY_ORIGIN_MISMATCH',
-          `SECURITY REFUSAL: Saved chat_api_key in vault scope '${aiKeyScope}' is bound to a different provider/baseUrl (${originProv}${originBaseNorm ? ` · ${originBaseNorm}` : ''}); save a new apiKey before pushing to '${provider}'${targetBaseNorm ? ` (${targetBaseNorm})` : ''}.`,
+          `SECURITY REFUSAL: Saved AI key in vault scope '${aiKeyScope}' is bound to a different provider/baseUrl (${originProv}${originBaseNorm ? ` · ${originBaseNorm}` : ''}); save a new apiKey before pushing to '${provider}'${targetBaseNorm ? ` (${targetBaseNorm})` : ''}.`,
           -32013,
         );
       }
@@ -2122,6 +2153,9 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
   }
 
   const targetUrl = new URL(endpointPath, `${parsed.protocol}//${parsed.host}`);
+  const expectedBootId = typeof params?.expectedBootId === 'string' ? params.expectedBootId.trim() : '';
+  const hasExpectedEpoch = typeof params?.expectedModeEpoch === 'number' && Number.isSafeInteger(params.expectedModeEpoch) && params.expectedModeEpoch >= 0;
+  const expectedHostMode = typeof params?.expectedHostMode === 'string' ? params.expectedHostMode.trim() : '';
   const payload = {
     provider,
     ...(modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
@@ -2130,6 +2164,9 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     ...(chatApiKey ? { apiKey: chatApiKey } : {}),
     persistMode: 'memory',
     managedByHost: true,
+    ...(expectedBootId ? { expectedBootId } : {}),
+    ...(hasExpectedEpoch ? { expectedModeEpoch: params.expectedModeEpoch } : {}),
+    ...(expectedHostMode ? { expectedHostMode } : {}),
   };
   const bodyStr = JSON.stringify(payload);
   const timeoutMs = Math.max(1000, Math.min(30000, Number(params?.timeoutMs) || 15000));
@@ -2171,12 +2208,14 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       } catch {}
     }
     const persistenceMode = String(parsedResp?.persistence?.mode || '').trim().toLowerCase();
+    const persistenceNotPersisted = parsedResp?.persistence?.persisted === false;
     const ok =
       status >= 200 &&
       status < 300 &&
       isJsonContentType &&
       Boolean(parsedResp && typeof parsedResp === 'object' && parsedResp.ok === true) &&
-      persistenceMode === 'memory';
+      persistenceMode === 'memory' &&
+      persistenceNotPersisted;
     let failureReason = '';
     if (!ok) {
       if (status < 200 || status >= 300) {
@@ -2186,7 +2225,7 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       } else if (!parsedResp || parsedResp.ok !== true) {
         failureReason = String(parsedResp?.error || `Gateway did not return JSON { ok: true } (HTTP ${status})`);
       } else {
-        failureReason = `Gateway did not confirm persistence.mode='memory' (got '${persistenceMode || 'missing'}')`;
+        failureReason = `Gateway did not confirm persistence.mode='memory' and persisted=false (got mode='${persistenceMode || 'missing'}', persisted=${String(parsedResp?.persistence?.persisted)})`;
       }
     }
     return {
@@ -2197,7 +2236,10 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       provider,
       model: parsedResp?.config?.model || model,
       keyScope: aiKeyScope,
+      ...(bundleKeyGen ? { keyGen: bundleKeyGen } : {}),
       gatewayAuthMode: isIsolatedGateway ? 'isolated-bearer' : 'viewer-ticket',
+      ...(parsedResp?.code ? { code: parsedResp.code } : status === 409 ? { code: 'MODE_EPOCH_CONFLICT' } : {}),
+      ...(parsedResp?.runtimeMode ? { runtimeMode: parsedResp.runtimeMode } : {}),
       ...(parsedResp?.persistence ? { persistence: parsedResp.persistence } : {}),
       ...(parsedResp?.config ? { config: parsedResp.config } : {}),
       ...(!ok ? { error: sanitizeSecretText(failureReason, secretsToRedact) } : {}),
@@ -2226,6 +2268,25 @@ async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
   // Isolated scope path — STRICT FAIL-CLOSED: completely ignores hostSecrets & default scope!
   if (rawScope && rawScope !== vaultProvider.DEFAULT_VAULT_SCOPE) {
     const cleanScope = vaultProvider.validateVaultScope(rawScope, { allowDefault: false });
+    let scopeDoc = null;
+    if (options.requireOwnershipIfPending) {
+      const checked = await vaultProvider.assertPendingScopeOwnership({
+        pluginHome: pluginHomeOverride,
+        scope: cleanScope,
+        initOpId: options.initOpId,
+        generation: options.generation,
+        leaseToken: options.leaseToken,
+        allowReady: true,
+      });
+      scopeDoc = checked.doc;
+    } else {
+      try {
+        scopeDoc = vaultProvider.loadProviderDescriptor(pluginHomeOverride, cleanScope);
+      } catch {}
+    }
+
+    const remoteAttempted = Boolean(scopeDoc?.remoteSecretsAttempted === true);
+    const effectiveAutoGenerate = remoteAttempted ? false : autoGenerate;
     const provider = vaultProvider.createVaultProvider({ pluginHome: pluginHomeOverride, scope: cleanScope });
     const out = {};
 
@@ -2248,8 +2309,7 @@ async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
         }
         val = null;
       }
-      // During isolated repo creation, auto-generate clouddive_api_token / archive_key strictly inside Worker!
-      if (!val && autoGenerate && (k === 'gateway_sync_token' || k === 'archive_key')) {
+      if (!val && effectiveAutoGenerate && (k === 'gateway_sync_token' || k === 'archive_key')) {
         const canonicalKey = k === 'gateway_sync_token' ? 'clouddive_api_token' : 'archive_key';
         val = generateStrongSecret(24);
         await provider.setSecret(canonicalKey, val);
@@ -2258,6 +2318,13 @@ async function resolveOperationSecrets(hostSecrets, keys, opts = {}) {
         out[k] = val;
       } else if (!optionalSet.has(k)) {
         const canonicalName = candidates[0];
+        if (remoteAttempted && (k === 'gateway_sync_token' || k === 'archive_key')) {
+          throw makeCodedError(
+            'VAULT_SECRET_MISSING_AFTER_ATTEMPT',
+            `Isolated vault scope '${cleanScope}' is missing required secret '${canonicalName}' after remoteSecretsAttempted=true; refusing silent key regeneration.`,
+            -32011,
+          );
+        }
         throw makeCodedError(
           'VAULT_SECRET_MISSING',
           `Isolated vault scope '${cleanScope}' is missing required secret '${canonicalName}'. Refusing to fall back to global default vault.`,
@@ -2347,9 +2414,15 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       const provider = vaultProvider.createVaultProvider({ pluginHome: params?.pluginHome, scope });
       return vaultProvider.redactVaultSummary(await provider.status(), scope);
     }
+    case 'vault/inspect_init_scope': {
+      return vaultProvider.inspectInitScope({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+      });
+    }
     case 'vault/init_scope': {
       return vaultProvider.initVaultScope({
-        pluginHome: params?.pluginHome,
+        pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope,
         mode: params?.mode || 'file-encrypted',
         endpoint: params?.endpoint || '',
@@ -2364,27 +2437,86 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         ownerProfileId: params?.ownerProfileId || '',
         createOnly: Boolean(params?.createOnly),
         allowOverwrite: Boolean(params?.allowOverwrite),
+        resumeInit: Boolean(params?.resumeInit),
+        initJournal: params?.initJournal || null,
         pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+      });
+    }
+    case 'vault/prepare_init_secrets': {
+      return vaultProvider.prepareInitSecrets({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+        userApiToken: params?.userApiToken || '',
+      });
+    }
+    case 'vault/update_init_journal': {
+      return vaultProvider.updateInitJournal({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+        patch: params?.patch || {},
+      });
+    }
+    case 'vault/mark_scope_ready': {
+      return vaultProvider.markScopeReady({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        ownerProfileId: params?.ownerProfileId || '',
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+        kvInitOpId: params?.kvInitOpId,
+      });
+    }
+    case 'vault/rollback_scope': {
+      return vaultProvider.rollbackVaultScope({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        ownerProfileId: params?.ownerProfileId || '',
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+      });
+    }
+    case 'vault/release_init_lease': {
+      return vaultProvider.releaseInitLease({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
     }
     case 'vault/set_secret': {
       return vaultProvider.setScopeSecret({
-        pluginHome: params?.pluginHome,
+        pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope,
         key: params?.key,
         value: params?.value,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
     }
     case 'vault/delete_secret': {
       return vaultProvider.deleteScopeSecret({
-        pluginHome: params?.pluginHome,
+        pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope,
         key: params?.key,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
     }
+    case 'vault/delete_scope_manual':
     case 'vault/delete_scope': {
-      return vaultProvider.deleteVaultScope({
-        pluginHome: params?.pluginHome,
+      return vaultProvider.deleteVaultScopeManual({
+        pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope,
       });
     }
@@ -2395,6 +2527,10 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         apiKey: params?.apiKey ?? params?.value,
         provider: params?.provider || '',
         baseUrl: params?.baseUrl ?? params?.modelBaseUrl ?? '',
+        minKeyGen: params?.minKeyGen,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
         pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
     }
@@ -2402,12 +2538,18 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       return vaultProvider.clearChatApiKey({
         pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
+        minKeyGen: params?.minKeyGen,
+        reason: params?.reason,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
     }
     case 'vault/chat_key_status': {
       return vaultProvider.getChatApiKeyStatus({
         pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
+        minKeyGen: params?.minKeyGen,
       });
     }
     case 'vault/push_chat_config':
@@ -2424,6 +2566,10 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
         pluginHome: testPluginHome,
         vaultScope: params?.vaultScope,
+        requireOwnershipIfPending: true,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
       return opCnbBootstrapRepo(params || {}, eff, rpcContext);
     }
@@ -2486,6 +2632,10 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         pluginHome: testPluginHome,
         vaultScope: params?.vaultScope,
         autoGenerate: Boolean(params?.autoGenerateSecrets),
+        requireOwnershipIfPending: true,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
       return opCnbSyncSecrets(params || {}, eff, rpcContext);
     }
@@ -2505,6 +2655,10 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         pluginHome: testPluginHome,
         vaultScope: params?.vaultScope,
         autoGenerate: Boolean(params?.autoGenerateSecrets),
+        requireOwnershipIfPending: true,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
       });
       return opGithubSyncSecrets(params || {}, eff, rpcContext);
     }
@@ -2591,19 +2745,38 @@ function startServer() {
   });
 }
 
-const rawCindyGhostId = String(process.env.CINDY_GHOST_ID || '').trim();
-const isPluginGhostEnv = Boolean(rawCindyGhostId && !rawCindyGhostId.startsWith('_root__'));
-const shouldAutoStart =
-  process.env.CLOUDDIVE_WORKER_NO_AUTOSTART !== '1' &&
-  (require.main === module ||
-    Boolean(globalThis.__CINDY_NODE__) ||
-    isPluginGhostEnv);
-if (shouldAutoStart) {
+function isCloudDiveGhostId(rawId) {
+  const id = String(rawId || '').trim();
+  if (!id) return false;
+  return id === 'clouddive' || id.endsWith(':clouddive');
+}
+
+function evaluateWorkerAutoStart({
+  env = process.env,
+  isMain = require.main === module,
+  hasGlobalCindyNode = Boolean(globalThis.__CINDY_NODE__),
+} = {}) {
+  const noAutostart = String(env?.CLOUDDIVE_WORKER_NO_AUTOSTART || '') === '1';
+  const rawCindyGhostId = String(env?.CINDY_GHOST_ID || '').trim();
+  const isRootGhost = rawCindyGhostId.startsWith('_root__');
+  const isCloudDiveGhostEnv = isCloudDiveGhostId(rawCindyGhostId);
+  const isOtherGhost = Boolean(rawCindyGhostId && !isCloudDiveGhostEnv);
+  // Veto rules strictly override BOTH require.main === module AND globalThis.__CINDY_NODE__!
+  if (noAutostart || isRootGhost || isOtherGhost) {
+    return false;
+  }
+  return Boolean(isMain || hasGlobalCindyNode || isCloudDiveGhostEnv);
+}
+
+if (evaluateWorkerAutoStart()) {
   startServer();
 }
 
 module.exports = {
   ALLOWED_CONFIG_KEYS,
+  isCloudDiveGhostId,
+  evaluateWorkerAutoStart,
+  startServer,
   sanitizeSecretText,
   assertAllowedProxyUrl,
   sanitizeProxyRequestHeaders,

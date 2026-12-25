@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.5)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.6)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -15,14 +15,20 @@
 //       ├── manifest.json                 # schemaVersion: 2, defaultVaultScope: "default"
 //       ├── profiles/index.json           # non-secret profile metadata (includes vaultMode/vaultScope)
 //       ├── vaults/
+//       │   ├── .locks/                   # cross-worker scope locks & active-actor init leases
 //       │   ├── default/provider.json     # global default scope (default: cindy-vault)
 //       │   └── <isolated-scope>/         # strictly isolated local Vault scope
-//       │       ├── provider.json         # mode: file-encrypted | local-http | exec-bridge
+//       │       ├── provider.json         # mode: file-encrypted | local-http | exec-bridge + init journal
 //       │       ├── .master.key           # 0600 per-scope 32-byte CSPRNG key (when passphraseEnv unset)
+//       │       ├── .chat-key-state.json  # 0600 non-secret keyGen/blocked/unverified write gate state
 //       │       └── secrets.enc           # 0600 AES-256-GCM + scrypt + scope-bound AAD
 //       └── state/
+//   - AI chat keys are stored exclusively in a single atomic v2 JSON bundle (`chat_api_key_bundle`).
+//     Non-file backends (`local-http`, `exec-bridge`) require backend single-key atomic whole-value
+//     replacement for `chat_api_key_bundle` and perform persisted write-intent + readback verification.
 //   - Backward compatibility: a legacy v1 home with vault/provider.json (and no vaults/default/)
-//     is automatically read as the "default" scope without data loss.
+//     is automatically read as the "default" scope without data loss. Legacy split `chat_api_key`
+//     without a valid v2 `chat_api_key_bundle` is NEVER pushed (requires re-save upgrade).
 //   - Three-layer Fail-Closed isolation for isolated scopes (<scope> !== "default"):
 //     1) Physical confinement: file/keyFile paths MUST reside inside vaults/<scope>/.
 //     2) Cryptographic isolation: unique per-scope random .master.key (or custom passphraseEnv) +
@@ -55,7 +61,17 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
+const DEFAULT_PLUGIN_VERSION = '0.5.6';
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
+const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
+const PROTECTED_CHAT_SECRET_KEYS = new Set([
+  'chat_api_key',
+  'chat_api_key_origin',
+  'chat_api_key_bundle',
+]);
+const CHAT_KEY_STATE_FILENAME = '.chat-key-state.json';
+const LOCKS_SUBDIR = path.join('vaults', '.locks');
+const MAX_AI_BASE_URL_LENGTH = 512;
 
 const KNOWN_SECRET_KEYS = [
   'cnb_token',
@@ -92,12 +108,61 @@ const CHAT_PROVIDER_DEFAULT_BASE_URLS = Object.freeze({
   custom: '',
 });
 
-function isValidHttpBaseUrl(raw) {
-  const s = String(raw ?? '').trim();
-  if (!s || /[\r\n\0\s]/.test(s)) return false;
+function validateStrictAiBaseUrl(raw, { allowEmpty = false, emptyErrorCode = 'INVALID_AI_BASE_URL' } = {}) {
+  if (raw === undefined || raw === null) {
+    if (allowEmpty) return '';
+    throw makeError(emptyErrorCode, 'AI baseUrl is required.');
+  }
+  if (typeof raw !== 'string') {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must be a string.');
+  }
+  if (raw.length === 0) {
+    if (allowEmpty) return '';
+    throw makeError(emptyErrorCode, 'AI baseUrl must be a non-empty http:// or https:// URL.');
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not contain control characters.');
+  }
+  if (/\s/.test(raw)) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not contain whitespace.');
+  }
+  if (raw.length > MAX_AI_BASE_URL_LENGTH) {
+    throw makeError(
+      'INVALID_AI_BASE_URL',
+      `AI baseUrl exceeds maximum length (${MAX_AI_BASE_URL_LENGTH} chars); refusing silent truncation.`,
+    );
+  }
+  if (raw.includes('?') || raw.includes('#')) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not contain query (?) or hash (#) components.');
+  }
+  if (/^https?:\/\/[^/]*@/i.test(raw)) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not embed credentials (user:pass@).');
+  }
+  let parsed;
   try {
-    const u = new URL(s);
-    return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname);
+    parsed = new URL(raw);
+  } catch {
+    throw makeError('INVALID_AI_BASE_URL', 'Invalid AI baseUrl format; expected http:// or https:// URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw makeError('INVALID_AI_BASE_URL', `AI baseUrl must use http:// or https:// (got ${parsed.protocol}).`);
+  }
+  if (!parsed.hostname) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must include a hostname.');
+  }
+  if (parsed.username || parsed.password) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not embed credentials.');
+  }
+  if (parsed.search || parsed.hash) {
+    throw makeError('INVALID_AI_BASE_URL', 'AI baseUrl must not contain query (?) or hash (#).');
+  }
+  const pathname = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname.replace(/\/+$/, '') : '';
+  return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+}
+
+function isValidHttpBaseUrl(raw) {
+  try {
+    return Boolean(validateStrictAiBaseUrl(raw, { allowEmpty: false }));
   } catch {
     return false;
   }
@@ -107,11 +172,9 @@ function normalizeOriginBaseUrl(raw) {
   const s = String(raw ?? '').trim();
   if (!s) return '';
   try {
-    const u = new URL(s);
-    const pathname = u.pathname && u.pathname !== '/' ? u.pathname.replace(/\/+$/, '') : '';
-    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${pathname}${u.search}${u.hash}`;
+    return validateStrictAiBaseUrl(s, { allowEmpty: true });
   } catch {
-    return s.replace(/\/+$/, '');
+    return '';
   }
 }
 
@@ -187,6 +250,25 @@ function normalizeBooleanKeysMap(raw) {
     }
   }
   return map;
+}
+
+function normalizeSecretKey(key) {
+  const k = String(key ?? '').trim().toLowerCase();
+  if (!k || FORBIDDEN_KEYS.has(k) || !SECRET_KEY_RE.test(k)) {
+    throw makeError('VAULT_INVALID_KEY', `Invalid vault secret key '${key}'.`);
+  }
+  return k;
+}
+
+function assertNotProtectedChatKey(key) {
+  const k = normalizeSecretKey(key);
+  if (PROTECTED_CHAT_SECRET_KEYS.has(k)) {
+    throw makeError(
+      'VAULT_PROTECTED_KEY_USE_DEDICATED_API',
+      `Key '${k}' is a protected AI chat secret; use dedicated vault/set_chat_api_key or vault/clear_chat_api_key APIs.`,
+    );
+  }
+  return k;
 }
 
 function validateSecretKey(key) {
@@ -458,7 +540,8 @@ function sanitizeProfileEntry(raw) {
           for (const k of ['baseUrl', 'model', 'visionModel']) {
             if (typeof val[k] === 'string') {
               const s = val[k].trim();
-              if (s && !/[\r\n\0]/.test(s) && s.length <= 256) cleanAi[k] = s;
+              const maxLen = k === 'baseUrl' ? MAX_AI_BASE_URL_LENGTH : 256;
+              if (s && !/[\r\n\0]/.test(s) && s.length <= maxLen) cleanAi[k] = s;
             }
           }
           if (typeof val.injectOnBoot === 'boolean') cleanAi.injectOnBoot = val.injectOnBoot;
@@ -486,12 +569,12 @@ function sanitizeProfileEntry(raw) {
   return out;
 }
 
-function initPluginHome({ pluginHome, pluginVersion = '0.5.5' } = {}) {
+function initPluginHome({ pluginHome, pluginVersion = DEFAULT_PLUGIN_VERSION } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   ensureDirStrict(homePath, 0o700);
   const homeReal = fs.realpathSync(homePath);
 
-  for (const sub of ['profiles', 'vaults', path.join('vaults', DEFAULT_VAULT_SCOPE), 'state']) {
+  for (const sub of ['profiles', 'vaults', LOCKS_SUBDIR, path.join('vaults', DEFAULT_VAULT_SCOPE), 'state']) {
     const { candidate } = resolveConfinedPluginPath(homeReal, sub);
     ensureDirStrict(candidate, 0o700);
   }
@@ -548,7 +631,7 @@ function initPluginHome({ pluginHome, pluginVersion = '0.5.5' } = {}) {
   const manifestDoc = {
     schemaVersion: PLUGIN_HOME_SCHEMA_VERSION,
     pluginId: PLUGIN_ID,
-    pluginVersion: String(pluginVersion || '0.5.5'),
+    pluginVersion: String(pluginVersion || DEFAULT_PLUGIN_VERSION),
     defaultVaultScope: DEFAULT_VAULT_SCOPE,
     activeVaultProvider: activeProvider,
     layout: {
@@ -580,7 +663,7 @@ function initPluginHome({ pluginHome, pluginVersion = '0.5.5' } = {}) {
   };
 }
 
-function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = '0.5.5' } = {}) {
+function syncPluginProfiles({ pluginHome, profiles = [], defaultProfileId = '', pluginVersion = DEFAULT_PLUGIN_VERSION } = {}) {
   const initRes = initPluginHome({ pluginHome, pluginVersion });
   const homeReal = initRes.path;
   const sanitized = [];
@@ -692,10 +775,15 @@ function loopbackHttpJson(baseUrl, reqPath, { method = 'GET', headers = {}, body
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           let data = null;
-          try {
-            data = text.trim() ? JSON.parse(text) : null;
-          } catch {}
-          resolve({ status, data });
+          let parseError = false;
+          if (text.trim()) {
+            try {
+              data = JSON.parse(text);
+            } catch {
+              parseError = true;
+            }
+          }
+          resolve({ status, data, parseError, rawText: text });
         });
       },
     );
@@ -887,14 +975,40 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
     if (!checkPosixMode(target, 0o600)) {
       throw makeError('VAULT_INSECURE_PERMISSIONS', `Encrypted vault file must have 0600 permissions: ${relFile}`);
     }
-    return JSON.parse(fs.readFileSync(target, 'utf8'));
+    try {
+      const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw makeError('VAULT_CORRUPT', `Encrypted vault file is not a valid JSON object: ${relFile}`);
+      }
+      return parsed;
+    } catch (err) {
+      if (err && err.code) throw err;
+      throw makeError('VAULT_CORRUPT', `Corrupt JSON in encrypted vault file: ${relFile}`);
+    }
   };
 
   const readDecryptedMap = () => {
     const env = readEnvelope();
-    if (!env) return {};
+    if (!env) return null;
     const pass = resolvePassphrase();
     return decryptVaultEnvelope(env, pass, { scope });
+  };
+
+  const readSecretStrict = (key) => {
+    const k = validateSecretKey(key);
+    const map = readDecryptedMap();
+    if (!map || !Object.prototype.hasOwnProperty.call(map, k)) {
+      return { state: 'missing' };
+    }
+    const raw = map[k];
+    if (typeof raw !== 'string') {
+      throw makeError('VAULT_INVALID_VALUE', `Stored secret '${k}' in scope '${scope}' is not a string.`);
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw makeError('VAULT_EMPTY_VALUE', `Stored secret '${k}' in scope '${scope}' is empty.`);
+    }
+    return { state: 'found', value: trimmed };
   };
 
   const missingKeyDetail = () =>
@@ -981,7 +1095,14 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
         if (pass) {
           const map = decryptVaultEnvelope(env, pass, { scope });
           for (const k of KNOWN_SECRET_KEYS) {
-            keys[k] = typeof map[k] === 'string' && map[k].trim().length > 0;
+            if (k === 'chat_api_key') {
+              keys[k] = Boolean(
+                (typeof map[CHAT_KEY_BUNDLE_KEY] === 'string' && map[CHAT_KEY_BUNDLE_KEY].trim().length > 0) ||
+                  (typeof map.chat_api_key === 'string' && map.chat_api_key.trim().length > 0),
+              );
+            } else {
+              keys[k] = typeof map[k] === 'string' && map[k].trim().length > 0;
+            }
           }
           return {
             ok: true,
@@ -1015,14 +1136,16 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
         };
       }
     },
+    async readSecretStrict(key) {
+      return readSecretStrict(key);
+    },
     async getSecret(key) {
-      const k = validateSecretKey(key);
-      const map = readDecryptedMap();
-      return typeof map[k] === 'string' && map[k].trim() ? map[k].trim() : null;
+      const res = readSecretStrict(key);
+      return res.state === 'found' ? res.value : null;
     },
     async getSecrets(keys = []) {
       const validKeys = (Array.isArray(keys) ? keys : []).map((k) => validateSecretKey(k));
-      const map = readDecryptedMap();
+      const map = readDecryptedMap() || {};
       const out = {};
       for (const k of validKeys) {
         out[k] = typeof map[k] === 'string' && map[k].trim() ? map[k].trim() : null;
@@ -1036,7 +1159,7 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
       const pass = resolvePassphrase();
       if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', missingKeyDetail());
       const target = resolveVaultFile();
-      const map = fs.existsSync(target) ? readDecryptedMap() : {};
+      const map = fs.existsSync(target) ? (readDecryptedMap() || {}) : {};
       map[k] = val;
       const envelope = encryptVaultMap(map, pass, { scope });
       writeFileAtomicStrict(target, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
@@ -1061,7 +1184,7 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
       if (!hasExisting && normalizedEntries.length === 0) {
         return { ok: true, scope, keys: [], deletedKeys: normalizedDeletes };
       }
-      const map = hasExisting ? readDecryptedMap() : {};
+      const map = hasExisting ? (readDecryptedMap() || {}) : {};
       for (const dk of normalizedDeletes) delete map[dk];
       for (const [k, val] of normalizedEntries) map[k] = val;
       const envelope = encryptVaultMap(map, pass, { scope });
@@ -1074,13 +1197,33 @@ function createFileEncryptedVaultProvider(homePath, cfg, options = {}) {
       if (!pass) throw makeError('VAULT_PASSPHRASE_MISSING', missingKeyDetail());
       const target = resolveVaultFile();
       if (!fs.existsSync(target)) return { ok: true, scope, key: k };
-      const map = readDecryptedMap();
+      const map = readDecryptedMap() || {};
       delete map[k];
       const envelope = encryptVaultMap(map, pass, { scope });
       writeFileAtomicStrict(target, `${JSON.stringify(envelope, null, 2)}\n`, 0o600);
       return { ok: true, scope, key: k };
     },
   };
+}
+
+function assertLocalHttpBodyNoError(res, action = 'read') {
+  if (res.parseError) {
+    throw makeError('VAULT_INVALID_RESPONSE', `Local HTTP Vault ${action} returned invalid JSON.`);
+  }
+  if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
+    if (res.data.ok === false) {
+      throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault ${action} returned ok:false (${res.data.error || 'unknown error'}).`);
+    }
+    if (typeof res.data.error === 'string' && res.data.error.trim()) {
+      throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault ${action} error: ${res.data.error.trim()}`);
+    }
+    if (res.data.error && typeof res.data.error === 'object') {
+      throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault ${action} returned error payload.`);
+    }
+    if (Array.isArray(res.data.errors) && res.data.errors.length > 0) {
+      throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault ${action} errors: ${String(res.data.errors[0]).slice(0, 160)}`);
+    }
+  }
 }
 
 function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {}) {
@@ -1115,7 +1258,8 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
     return secretPathTemplate.replace('{key}', encodeURIComponent(k));
   };
 
-  const readSecretDirect = async (key) => {
+  // NOTE: `local-http` requires single-key atomic whole-value replacement for `chat_api_key_bundle`.
+  const readSecretStrict = async (key) => {
     assertLoopbackVaultEndpoint(endpointRaw);
     const reqPath = resolveKeyPath(key);
     const res = await loopbackHttpJson(endpointRaw, reqPath, {
@@ -1123,12 +1267,27 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
       headers: buildHeaders(),
       timeoutMs,
     });
-    if (res.status === 404) return null;
+    if (res.status === 404) return { state: 'missing' };
     if (res.status < 200 || res.status >= 300) {
       throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault returned HTTP ${res.status}.`);
     }
-    const val = getDotPath(res.data, valueJsonPath) ?? getDotPath(res.data, 'value');
-    return typeof val === 'string' && val.trim() ? val.trim() : null;
+    assertLocalHttpBodyNoError(res, 'read');
+    if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+      throw makeError('VAULT_INVALID_RESPONSE', 'Local HTTP Vault returned empty or non-object JSON payload.');
+    }
+    const primaryVal = getDotPath(res.data, valueJsonPath);
+    const val = primaryVal !== undefined ? primaryVal : getDotPath(res.data, 'value');
+    if (val === undefined || val === null) {
+      throw makeError('VAULT_INVALID_RESPONSE', `Local HTTP Vault response missing secret value at '${valueJsonPath}'.`);
+    }
+    if (typeof val !== 'string') {
+      throw makeError('VAULT_INVALID_VALUE', 'Local HTTP Vault returned non-string secret value.');
+    }
+    const trimmed = val.trim();
+    if (!trimmed) {
+      throw makeError('VAULT_EMPTY_VALUE', 'Local HTTP Vault returned empty string secret value.');
+    }
+    return { state: 'found', value: trimmed };
   };
 
   return {
@@ -1189,8 +1348,18 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
         }
         for (const k of KNOWN_SECRET_KEYS) {
           try {
-            const val = await readSecretDirect(k);
-            keys[k] = Boolean(val);
+            if (k === 'chat_api_key') {
+              const bRes = await readSecretStrict(CHAT_KEY_BUNDLE_KEY).catch(() => ({ state: 'missing' }));
+              if (bRes.state === 'found') {
+                keys[k] = true;
+              } else {
+                const lRes = await readSecretStrict('chat_api_key');
+                keys[k] = lRes.state === 'found';
+              }
+            } else {
+              const r = await readSecretStrict(k);
+              keys[k] = r.state === 'found';
+            }
           } catch {
             keys[k] = false;
           }
@@ -1208,8 +1377,12 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
         };
       }
     },
+    async readSecretStrict(key) {
+      return readSecretStrict(key);
+    },
     async getSecret(key) {
-      return readSecretDirect(key);
+      const r = await readSecretStrict(key);
+      return r.state === 'found' ? r.value : null;
     },
     async setSecret(key, value) {
       assertLoopbackVaultEndpoint(endpointRaw);
@@ -1226,6 +1399,7 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
       if (res.status < 200 || res.status >= 300) {
         throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault write failed (HTTP ${res.status}).`);
       }
+      assertLocalHttpBodyNoError(res, 'write');
       return { ok: true, scope: cleanScope, key: validateSecretKey(key) };
     },
     async deleteSecret(key) {
@@ -1238,6 +1412,9 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
       });
       if (res.status !== 404 && (res.status < 200 || res.status >= 300)) {
         throw makeError('VAULT_HTTP_ERROR', `Local HTTP Vault delete failed (HTTP ${res.status}).`);
+      }
+      if (res.status !== 404) {
+        assertLocalHttpBodyNoError(res, 'delete');
       }
       return { ok: true, scope: cleanScope, key: validateSecretKey(key) };
     },
@@ -1321,10 +1498,30 @@ function createExecBridgeVaultProvider(homePath, cfg, { scope = DEFAULT_VAULT_SC
     } catch {
       throw makeError('VAULT_EXEC_INVALID_JSON', 'exec-bridge did not return valid JSON.');
     }
-    if (!parsed || typeof parsed !== 'object') {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw makeError('VAULT_EXEC_INVALID_JSON', 'exec-bridge response must be a JSON object.');
     }
     return parsed;
+  };
+
+  // NOTE: `exec-bridge` requires single-key atomic whole-value replacement for `chat_api_key_bundle`.
+  const readSecretStrict = (key) => {
+    const k = validateSecretKey(key);
+    const res = invokeBridge({ op: 'get', key: k });
+    if (res.ok !== true) {
+      throw makeError('VAULT_EXEC_ERROR', typeof res.error === 'string' && res.error ? res.error : `exec-bridge get('${k}') returned ok:false.`);
+    }
+    if (res.found === false || res.value === null) {
+      return { state: 'missing' };
+    }
+    if (typeof res.value !== 'string') {
+      throw makeError('VAULT_INVALID_VALUE', `exec-bridge get('${k}') returned non-string value.`);
+    }
+    const trimmed = res.value.trim();
+    if (!trimmed) {
+      throw makeError('VAULT_EMPTY_VALUE', `exec-bridge get('${k}') returned empty string value.`);
+    }
+    return { state: 'found', value: trimmed };
   };
 
   return {
@@ -1402,24 +1599,29 @@ function createExecBridgeVaultProvider(homePath, cfg, { scope = DEFAULT_VAULT_SC
         };
       }
     },
+    async readSecretStrict(key) {
+      return readSecretStrict(key);
+    },
     async getSecret(key) {
-      const k = validateSecretKey(key);
-      const res = invokeBridge({ op: 'get', key: k });
-      if (!res.ok) return null;
-      return typeof res.value === 'string' && res.value.trim() ? res.value.trim() : null;
+      const r = readSecretStrict(key);
+      return r.state === 'found' ? r.value : null;
     },
     async setSecret(key, value) {
       const k = validateSecretKey(key);
       const val = String(value ?? '').trim();
       if (!val) throw makeError('VAULT_INVALID_VALUE', 'Secret value must be non-empty.');
       const res = invokeBridge({ op: 'set', key: k, value: val });
-      if (!res.ok) throw makeError('VAULT_EXEC_ERROR', 'exec-bridge failed to store secret.');
+      if (res.ok !== true) {
+        throw makeError('VAULT_EXEC_ERROR', typeof res.error === 'string' && res.error ? res.error : 'exec-bridge failed to store secret.');
+      }
       return { ok: true, scope: cleanScope, key: k };
     },
     async deleteSecret(key) {
       const k = validateSecretKey(key);
       const res = invokeBridge({ op: 'delete', key: k });
-      if (!res.ok) throw makeError('VAULT_EXEC_ERROR', 'exec-bridge failed to delete secret.');
+      if (res.ok !== true) {
+        throw makeError('VAULT_EXEC_ERROR', typeof res.error === 'string' && res.error ? res.error : 'exec-bridge failed to delete secret.');
+      }
       return { ok: true, scope: cleanScope, key: k };
     },
   };
@@ -1530,6 +1732,553 @@ function redactVaultSummary(raw, scopeFallback = DEFAULT_VAULT_SCOPE) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Cross-Worker Scope Locks, Active-Actor Init Leases & Exact (dev, ino) Helpers
+// ---------------------------------------------------------------------------
+
+function sleepSyncMs(ms) {
+  const clamped = Math.max(1, Math.min(200, Number(ms) || 10));
+  const arr = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(arr, 0, 0, clamped);
+}
+
+function isPidDead(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return true;
+  if (n === process.pid) return false;
+  try {
+    process.kill(n, 0);
+    return false;
+  } catch (err) {
+    return err?.code === 'ESRCH';
+  }
+}
+
+function resolveLocksDir(homeReal) {
+  const { candidate } = resolveConfinedPluginPath(homeReal, LOCKS_SUBDIR, { allowedSubdir: 'vaults' });
+  ensureDirStrict(path.join(homeReal, 'vaults'), 0o700);
+  ensureDirStrict(candidate, 0o700);
+  return candidate;
+}
+
+function acquireScopeLockSync({ homeReal, scope, opId = '', waitMs = 1500 } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  resolveLocksDir(homeReal);
+  const lockRel = path.join(LOCKS_SUBDIR, `${cleanScope}.lock`);
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+  const myOpId = String(opId || crypto.randomUUID());
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      try {
+        const st = fs.fstatSync(fd);
+        const payload = `${JSON.stringify({ scope: cleanScope, pid: process.pid, opId: myOpId, ts: Date.now() })}\n`;
+        fs.writeSync(fd, payload, 0, 'utf8');
+        if (process.platform !== 'win32') {
+          try { fs.fchmodSync(fd, 0o600); } catch {}
+        }
+        return {
+          lockPath,
+          dev: st.dev,
+          ino: st.ino,
+          opId: myOpId,
+          release() {
+            try {
+              const cur = fs.lstatSync(lockPath);
+              if (!cur.isSymbolicLink() && cur.dev === st.dev && cur.ino === st.ino) {
+                fs.unlinkSync(lockPath);
+              }
+            } catch {}
+          },
+        };
+      } catch (writeErr) {
+        try { fs.closeSync(fd); } catch {}
+        throw writeErr;
+      } finally {
+        try { fs.closeSync(fd); } catch {}
+      }
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      // Check if lock holder PID is confirmed dead (ESRCH ONLY — never steal from a live process!)
+      let reclaimed = false;
+      try {
+        const lst = fs.lstatSync(lockPath);
+        if (!lst.isSymbolicLink() && lst.isFile()) {
+          const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (existing && Number.isInteger(existing.pid) && existing.pid !== process.pid && isPidDead(existing.pid)) {
+            const verifySt = fs.lstatSync(lockPath);
+            if (verifySt.dev === lst.dev && verifySt.ino === lst.ino) {
+              fs.unlinkSync(lockPath);
+              reclaimed = true;
+            }
+          }
+        }
+      } catch {}
+      if (reclaimed) continue;
+      if (Date.now() >= deadline) {
+        throw makeError(
+          'VAULT_SCOPE_BUSY',
+          `Vault scope '${cleanScope}' is currently locked by another active operation; retry shortly.`,
+        );
+      }
+      sleepSyncMs(25);
+    }
+  }
+}
+
+async function withVaultScopeLock({ pluginHome, scope, opId = '', waitMs = 1500, ensureHome = true } = {}, fn) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  let homeReal;
+  if (ensureHome || !fs.existsSync(homePath)) {
+    homeReal = initPluginHome({ pluginHome: homePath, pluginVersion: DEFAULT_PLUGIN_VERSION }).path;
+  } else {
+    homeReal = fs.realpathSync(homePath);
+  }
+  const handle = acquireScopeLockSync({ homeReal, scope, opId, waitMs });
+  try {
+    return await fn({ homeReal, lockHandle: handle });
+  } finally {
+    handle.release();
+  }
+}
+
+function getInitLeasePath(homeReal, scope) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  resolveLocksDir(homeReal);
+  const rel = path.join(LOCKS_SUBDIR, `${cleanScope}.init-lease.json`);
+  return resolveConfinedPluginPath(homeReal, rel, { allowedSubdir: LOCKS_SUBDIR }).candidate;
+}
+
+function readInitLeaseUnlocked(homeReal, scope) {
+  const leasePath = getInitLeasePath(homeReal, scope);
+  if (!fs.existsSync(leasePath)) return null;
+  const lst = fs.lstatSync(leasePath);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Invalid init lease file for scope '${scope}'.`);
+  }
+  const doc = JSON.parse(fs.readFileSync(leasePath, 'utf8'));
+  return { leasePath, dev: lst.dev, ino: lst.ino, doc };
+}
+
+function acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, ownerPid = process.pid } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const leasePath = getInitLeasePath(homeReal, cleanScope);
+  const leaseToken = crypto.randomBytes(18).toString('base64url');
+  const pidNum = Number.isInteger(Number(ownerPid)) && Number(ownerPid) > 0 ? Number(ownerPid) : process.pid;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const existing = readInitLeaseUnlocked(homeReal, cleanScope);
+    if (existing) {
+      const holderPid = existing.doc?.ownerPid;
+      if (!isPidDead(holderPid)) {
+        throw makeError(
+          'VAULT_INIT_IN_PROGRESS',
+          `Initialization for vault scope '${cleanScope}' is currently active (pid=${holderPid}, initOpId=${existing.doc?.initOpId || 'unknown'}); refusing concurrent takeover.`,
+        );
+      }
+      // Confirmed ESRCH dead process — safely verify (dev, ino) and reclaim stale lease
+      const curSt = fs.lstatSync(leasePath);
+      if (curSt.dev === existing.dev && curSt.ino === existing.ino) {
+        fs.unlinkSync(leasePath);
+      }
+    }
+
+    const nextGen = Number.isSafeInteger(Number(generation)) && Number(generation) >= 1 ? Number(generation) : 1;
+    const leaseDoc = {
+      scope: cleanScope,
+      initOpId: String(initOpId),
+      generation: nextGen,
+      ownerPid: pidNum,
+      leaseToken,
+      acquiredAt: Date.now(),
+    };
+    let fd = -1;
+    try {
+      fd = fs.openSync(leasePath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      fs.writeSync(fd, `${JSON.stringify(leaseDoc, null, 2)}\n`, 0, 'utf8');
+      if (process.platform !== 'win32') {
+        try { fs.fchmodSync(fd, 0o600); } catch {}
+      }
+      const st = fs.fstatSync(fd);
+      fs.closeSync(fd);
+      fd = -1;
+      return { ...leaseDoc, leasePath, dev: st.dev, ino: st.ino };
+    } catch (err) {
+      if (fd >= 0) {
+        try { fs.closeSync(fd); } catch {}
+      }
+      if (err && err.code === 'EEXIST' && attempt === 0) continue;
+      if (err && err.code === 'EEXIST') {
+        throw makeError('VAULT_INIT_IN_PROGRESS', `Initialization lease race on vault scope '${cleanScope}'.`);
+      }
+      throw err;
+    }
+  }
+  throw makeError('VAULT_INIT_IN_PROGRESS', `Could not acquire init lease for scope '${cleanScope}'.`);
+}
+
+function releaseInitLeaseUnlocked({ homeReal, scope, initOpId, generation, leaseToken } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const existing = readInitLeaseUnlocked(homeReal, cleanScope);
+  if (!existing) return { released: false };
+  const doc = existing.doc || {};
+  if (
+    (initOpId && doc.initOpId !== initOpId) ||
+    (generation !== undefined && Number(doc.generation) !== Number(generation)) ||
+    (leaseToken && doc.leaseToken !== leaseToken)
+  ) {
+    throw makeError(
+      'INIT_OWNERSHIP_CONFLICT',
+      `Refusing to release init lease for scope '${cleanScope}': ownership mismatch.`,
+    );
+  }
+  const curSt = fs.lstatSync(existing.leasePath);
+  if (!curSt.isSymbolicLink() && curSt.dev === existing.dev && curSt.ino === existing.ino) {
+    fs.unlinkSync(existing.leasePath);
+    return { released: true };
+  }
+  return { released: false };
+}
+
+async function acquireInitLease({ pluginHome, scope, initOpId, generation = 1, ownerPid = process.pid } = {}) {
+  return withVaultScopeLock({ pluginHome, scope }, async ({ homeReal }) =>
+    acquireInitLeaseUnlocked({ homeReal, scope, initOpId, generation, ownerPid }),
+  );
+}
+
+async function releaseInitLease({ pluginHome, scope, initOpId, generation, leaseToken } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return { ok: true, released: false };
+  return withVaultScopeLock({ pluginHome: homePath, scope, ensureHome: false }, async ({ homeReal }) => ({
+    ok: true,
+    ...releaseInitLeaseUnlocked({ homeReal, scope, initOpId, generation, leaseToken }),
+  }));
+}
+
+function readScopeProviderDocRaw(homeReal, scope) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const scopeSub = path.join('vaults', cleanScope);
+  const providerRel = path.join(scopeSub, 'provider.json');
+  const { candidate: providerFile } = resolveConfinedPluginPath(homeReal, providerRel, { allowedSubdir: scopeSub });
+  if (!fs.existsSync(providerFile)) return { providerFile, doc: null };
+  const doc = readJsonConfined(homeReal, providerRel, { allowedSubdir: scopeSub });
+  return { providerFile, doc };
+}
+
+function assertPendingScopeOwnershipUnlocked({ homeReal, scope, initOpId, generation, leaseToken, allowReady = false } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const { providerFile, doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+  if (!doc || typeof doc !== 'object') {
+    throw makeError('VAULT_SCOPE_NOT_FOUND', `Isolated vault scope '${cleanScope}' not found.`);
+  }
+  if (doc.initState === 'pending') {
+    if (!initOpId || !leaseToken || !Number.isSafeInteger(Number(generation))) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Vault scope '${cleanScope}' is in pending initialization state; valid (initOpId, generation, leaseToken) ownership is required.`,
+      );
+    }
+    if (doc.initOpId !== initOpId || Number(doc.generation) !== Number(generation)) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Vault scope '${cleanScope}' ownership conflict: expected initOpId=${doc.initOpId}/gen=${doc.generation}, got initOpId=${initOpId}/gen=${generation}.`,
+      );
+    }
+    const activeLease = readInitLeaseUnlocked(homeReal, cleanScope);
+    if (
+      !activeLease ||
+      activeLease.doc?.initOpId !== initOpId ||
+      Number(activeLease.doc?.generation) !== Number(generation) ||
+      activeLease.doc?.leaseToken !== leaseToken
+    ) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Vault scope '${cleanScope}' active init lease mismatch or expired; refusing operation.`,
+      );
+    }
+    return { providerFile, doc, activeLease };
+  }
+  if (!allowReady) {
+    throw makeError(
+      'VAULT_SCOPE_ALREADY_READY',
+      `Vault scope '${cleanScope}' is not in pending state (initState='${doc.initState || 'legacy'}').`,
+    );
+  }
+  return { providerFile, doc, activeLease: null };
+}
+
+async function assertPendingScopeOwnership({ pluginHome, scope, initOpId, generation, leaseToken, allowReady = false } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) {
+    throw makeError('VAULT_SCOPE_NOT_FOUND', `Isolated vault scope '${scope}' not found.`);
+  }
+  const homeReal = fs.realpathSync(homePath);
+  return assertPendingScopeOwnershipUnlocked({ homeReal, scope, initOpId, generation, leaseToken, allowReady });
+}
+
+function recordOwnedFileEntry(ownedFiles, targetPath, relPath, st) {
+  const normRel = String(relPath || '').replace(/\\/g, '/');
+  const existingIdx = ownedFiles.findIndex((f) => f.path === targetPath);
+  const entry = { path: targetPath, relPath: normRel, dev: Number(st.dev), ino: Number(st.ino) };
+  if (existingIdx >= 0) ownedFiles[existingIdx] = entry;
+  else ownedFiles.push(entry);
+  return entry;
+}
+
+function writeExclusiveTracked(targetPath, relPath, content, ownedFiles, { mode = 0o600, _testHooks = null } = {}) {
+  const fd = fs.openSync(targetPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, mode);
+  try {
+    const st = fs.fstatSync(fd);
+    recordOwnedFileEntry(ownedFiles, targetPath, relPath, st);
+    if (typeof _testHooks?.beforeWriteFd === 'function') {
+      _testHooks.beforeWriteFd({ targetPath, relPath, fd });
+    }
+    fs.writeSync(fd, content, 0, 'utf8');
+    if (process.platform !== 'win32') {
+      try { fs.fchmodSync(fd, mode); } catch {}
+    }
+    return st;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
+function writeExclusiveViaTempLinkTracked(targetPath, relPath, content, ownedFiles, { mode = 0o600, _testHooks = null } = {}) {
+  const parent = path.dirname(targetPath);
+  const tmpName = `.tmp-wx-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+  const tmpPath = path.join(parent, tmpName);
+  let tmpIdentity = null;
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, mode);
+    const st = fs.fstatSync(fd);
+    tmpIdentity = { path: tmpPath, dev: Number(st.dev), ino: Number(st.ino) };
+    if (typeof _testHooks?.beforeWriteTemp === 'function') {
+      _testHooks.beforeWriteTemp({ targetPath, tmpPath, relPath, fd });
+    }
+    fs.writeSync(fd, content, 0, 'utf8');
+    if (process.platform !== 'win32') {
+      try { fs.fchmodSync(fd, mode); } catch {}
+    }
+    fs.closeSync(fd);
+    fd = -1;
+
+    if (typeof _testHooks?.beforeLinkTarget === 'function') {
+      _testHooks.beforeLinkTarget({ targetPath, tmpPath, relPath });
+    }
+    fs.linkSync(tmpPath, targetPath);
+    const linkedSt = fs.lstatSync(targetPath);
+    recordOwnedFileEntry(ownedFiles, targetPath, relPath, linkedSt);
+    return linkedSt;
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (tmpIdentity) {
+      try {
+        const cur = fs.lstatSync(tmpIdentity.path);
+        if (!cur.isSymbolicLink() && Number(cur.dev) === tmpIdentity.dev && Number(cur.ino) === tmpIdentity.ino) {
+          fs.unlinkSync(tmpIdentity.path);
+        }
+      } catch {}
+    }
+  }
+}
+
+function rollbackOwnedFiles(scopeDir, ownedFiles = [], { createdScopeDir = false, homeReal = '' } = {}) {
+  const identityErrors = [];
+  const list = Array.isArray(ownedFiles) ? ownedFiles : [];
+
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i];
+    if (!item || typeof item !== 'object') continue;
+    const filePath =
+      item.path && path.isAbsolute(item.path)
+        ? item.path
+        : homeReal && item.relPath
+          ? resolveConfinedPluginPath(homeReal, item.relPath, { allowedSubdir: 'vaults' }).candidate
+          : '';
+    if (!filePath) continue;
+    let st;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      identityErrors.push(`stat failed for ${path.basename(filePath)}: ${err.message}`);
+      continue;
+    }
+    if (st.isSymbolicLink() || Number(st.dev) !== Number(item.dev) || Number(st.ino) !== Number(item.ino)) {
+      identityErrors.push(
+        `Refusing to unlink '${path.basename(filePath)}': file identity changed (expected dev=${item.dev}/ino=${item.ino}, got dev=${st.dev}/ino=${st.ino}).`,
+      );
+      continue;
+    }
+    fs.unlinkSync(filePath);
+  }
+
+  let foreignFiles = [];
+  if (createdScopeDir && fs.existsSync(scopeDir)) {
+    const dirSt = fs.lstatSync(scopeDir);
+    if (!dirSt.isSymbolicLink() && dirSt.isDirectory()) {
+      const remaining = fs.readdirSync(scopeDir);
+      if (remaining.length === 0) {
+        fs.rmdirSync(scopeDir);
+      } else {
+        foreignFiles = remaining;
+      }
+    }
+  }
+
+  if (identityErrors.length > 0) {
+    throw makeError('VAULT_ROLLBACK_IDENTITY_MISMATCH', identityErrors.join('; '));
+  }
+  if (foreignFiles.length > 0) {
+    throw makeError(
+      'VAULT_ROLLBACK_FOREIGN_FILES_PRESENT',
+      `Rollback preserved scope directory '${path.basename(scopeDir)}' because unexpected foreign file(s) exist: ${foreignFiles.slice(0, 5).join(', ')}.`,
+    );
+  }
+  return { ok: true, removedCount: list.length };
+}
+
+function validateInitialSecretsBatch(initialSecrets) {
+  const cleanInitialEntries = {};
+  if (initialSecrets === null || initialSecrets === undefined) return cleanInitialEntries;
+  if (typeof initialSecrets !== 'object' || Array.isArray(initialSecrets)) {
+    throw makeError('VAULT_INVALID_VALUE', 'initialSecrets must be a plain object.');
+  }
+  for (const [rawKey, rawVal] of Object.entries(initialSecrets)) {
+    const k = assertNotProtectedChatKey(rawKey);
+    if (!KNOWN_SECRET_KEYS.includes(k)) {
+      throw makeError('VAULT_INVALID_KEY', `Unsupported initial vault secret key '${rawKey}'.`);
+    }
+    if (typeof rawVal !== 'string') {
+      throw makeError('VAULT_INVALID_VALUE', `Initial secret value for '${k}' must be a non-empty string.`);
+    }
+    const cleanVal = rawVal.trim();
+    if (!cleanVal || /[\r\n\0]/.test(cleanVal)) {
+      throw makeError('VAULT_INVALID_VALUE', `Initial secret value for '${k}' must be a non-empty single-line string.`);
+    }
+    cleanInitialEntries[k] = cleanVal;
+  }
+  return cleanInitialEntries;
+}
+
+function buildPublicJournalSnapshot(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  return {
+    scope: doc.scope || '',
+    ownerProfileId: doc.ownerProfileId || '',
+    boundBackend: doc.boundBackend || '',
+    boundRepo: doc.boundRepo || '',
+    repoStableId: doc.repoStableId || '',
+    initState: doc.initState || '',
+    initOpId: doc.initOpId || '',
+    generation: Number.isSafeInteger(doc.generation) ? doc.generation : 0,
+    createdRunnerRepo: Boolean(doc.createdRunnerRepo),
+    allowArchiveKeyInit: Boolean(doc.allowArchiveKeyInit),
+    targetBranch: doc.targetBranch || '',
+    emptyRepoConfirmed: Boolean(doc.emptyRepoConfirmed),
+    secretsRepo: doc.secretsRepo || '',
+    secretsBranch: doc.secretsBranch || '',
+    secretsFile: doc.secretsFile || '',
+    vaultProviderMode: doc.vaultProviderMode || doc.mode || '',
+    remoteSecretsAttempted: Boolean(doc.remoteSecretsAttempted),
+    externalSecretsWritten: Boolean(doc.externalSecretsWritten),
+    remoteSecretsSyncUnknown: Boolean(doc.remoteSecretsSyncUnknown),
+    steps: {
+      runnerRepo: Boolean(doc.steps?.runnerRepo),
+      secretsRepo: Boolean(doc.steps?.secretsRepo),
+      secretsPrepared: Boolean(doc.steps?.secretsPrepared),
+      secretsSynced: Boolean(doc.steps?.secretsSynced),
+      bootstrapped: Boolean(doc.steps?.bootstrapped),
+      kvCommitted: Boolean(doc.steps?.kvCommitted),
+    },
+  };
+}
+
+function normLowerTrim(v) {
+  return String(v ?? '').trim().toLowerCase();
+}
+
+function assertResumeJournalMatches(existingDoc, requested) {
+  const req = requested || {};
+  const mismatches = [];
+  const checkEq = (label, a, b, ci = false) => {
+    const sa = ci ? normLowerTrim(a) : String(a ?? '').trim();
+    const sb = ci ? normLowerTrim(b) : String(b ?? '').trim();
+    if (sa !== sb) mismatches.push(`${label} (existing='${a}', requested='${b}')`);
+  };
+  checkEq('ownerProfileId', existingDoc.ownerProfileId, req.ownerProfileId);
+  checkEq('boundBackend', existingDoc.boundBackend, req.boundBackend, true);
+  checkEq('boundRepo', existingDoc.boundRepo, req.boundRepo, true);
+  if (existingDoc.repoStableId && req.repoStableId) {
+    checkEq('repoStableId', existingDoc.repoStableId, req.repoStableId);
+  }
+  checkEq('targetBranch', existingDoc.targetBranch, req.targetBranch);
+  if (existingDoc.boundBackend === 'cnb') {
+    checkEq('secretsRepo', existingDoc.secretsRepo, req.secretsRepo, true);
+    checkEq('secretsBranch', existingDoc.secretsBranch, req.secretsBranch);
+    checkEq('secretsFile', existingDoc.secretsFile, req.secretsFile);
+  }
+  checkEq('vaultProviderMode', existingDoc.vaultProviderMode || existingDoc.mode, req.vaultProviderMode || req.mode);
+  if (typeof req.explicitAllowArchiveKeyInit === 'boolean' && req.explicitAllowArchiveKeyInit !== Boolean(existingDoc.allowArchiveKeyInit)) {
+    mismatches.push(
+      `allowArchiveKeyInit (existing=${Boolean(existingDoc.allowArchiveKeyInit)}, requested=${req.explicitAllowArchiveKeyInit})`,
+    );
+  }
+  if (mismatches.length > 0) {
+    throw makeError(
+      'INIT_RESUME_MISMATCH',
+      `Refusing to resume pending vault scope '${existingDoc.scope}': target/authorization mismatch on ${mismatches.join(', ')}.`,
+    );
+  }
+}
+
+async function inspectInitScope({ pluginHome, scope } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) {
+    return { ok: true, scope: cleanScope, exists: false, initState: '', journal: null, activeLease: null, keys: emptyKeysMap(false) };
+  }
+  const homeReal = fs.realpathSync(homePath);
+  const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+  if (!doc) {
+    return { ok: true, scope: cleanScope, exists: false, initState: '', journal: null, activeLease: null, keys: emptyKeysMap(false) };
+  }
+  let activeLease = null;
+  try {
+    const lease = readInitLeaseUnlocked(homeReal, cleanScope);
+    if (lease && lease.doc) {
+      activeLease = {
+        initOpId: lease.doc.initOpId,
+        generation: lease.doc.generation,
+        ownerPid: lease.doc.ownerPid,
+        alive: !isPidDead(lease.doc.ownerPid),
+        acquiredAt: lease.doc.acquiredAt,
+      };
+    }
+  } catch {}
+  let keys = emptyKeysMap(false);
+  try {
+    const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope });
+    const st = await prov.status();
+    keys = normalizeBooleanKeysMap(st.keys);
+  } catch {}
+  return {
+    ok: true,
+    scope: cleanScope,
+    exists: true,
+    ownerProfileId: doc.ownerProfileId || '',
+    initState: doc.initState || 'legacy',
+    journal: doc.initState ? buildPublicJournalSnapshot(doc) : null,
+    activeLease,
+    keys,
+  };
+}
+
 async function initVaultScope({
   pluginHome,
   scope,
@@ -1547,102 +2296,22 @@ async function initVaultScope({
   ownerProfileId = '',
   createOnly = false,
   allowOverwrite = false,
-  pluginVersion = '0.5.5',
+  resumeInit = false,
+  initJournal = null,
+  pluginVersion = DEFAULT_PLUGIN_VERSION,
+  _testHooks = null,
 } = {}) {
+  // 1. Validate ALL arguments and ENTIRE initialSecrets batch BEFORE calling initPluginHome or creating ANY dir/file!
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const cleanMode = String(mode || 'file-encrypted').trim();
   const cleanOwner = String(ownerProfileId || '').trim().slice(0, 64);
   if (cleanMode !== 'file-encrypted' && cleanMode !== 'local-http') {
     throw makeError('VAULT_INVALID_MODE', `Isolated vault scope creation supports 'file-encrypted' or 'local-http' (got '${cleanMode}').`);
   }
-
-  const initRes = initPluginHome({ pluginHome, pluginVersion });
-  const homeReal = initRes.path;
-  const scopeSub = path.join('vaults', cleanScope);
-  const { candidate: scopeDir } = resolveConfinedPluginPath(homeReal, scopeSub, { allowedSubdir: 'vaults' });
-  const scopeDirExistedBefore = fs.existsSync(scopeDir);
-  const providerRel = path.join(scopeSub, 'provider.json');
-  const { candidate: providerFile } = resolveConfinedPluginPath(homeReal, providerRel, { allowedSubdir: scopeSub });
-  const secretsPath = resolveConfinedPluginPath(homeReal, path.join(scopeSub, 'secrets.enc'), { allowedSubdir: scopeSub }).candidate;
-
-  // Strict createOnly residual-file guard: NEVER write into or wipe an existing scope directory containing ANY residual artifacts!
-  if (createOnly && scopeDirExistedBefore) {
-    const lst = fs.lstatSync(scopeDir);
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      throw makeError('VAULT_SYMLINK_FORBIDDEN', `Isolated vault scope path '${cleanScope}' must be a real directory.`);
-    }
-    const existingEntries = fs.readdirSync(scopeDir);
-    if (existingEntries.length > 0) {
-      let existingOwner = '';
-      if (fs.existsSync(providerFile)) {
-        try {
-          const existingDoc = JSON.parse(fs.readFileSync(providerFile, 'utf8'));
-          existingOwner = typeof existingDoc?.ownerProfileId === 'string' ? existingDoc.ownerProfileId.trim() : '';
-        } catch {}
-      }
-      throw makeError(
-        'VAULT_SCOPE_IN_USE',
-        `Isolated vault scope '${cleanScope}' is already in use${existingOwner ? ` by profile '${existingOwner}'` : ''} (existing files: ${existingEntries.slice(0, 5).join(', ')}); refusing to overwrite or clear pre-existing vault artifacts.`,
-      );
-    }
-  }
-
-  // Atomic ownership guard: refuse to silently overwrite an existing scope belonging to another profile
-  if (!createOnly && fs.existsSync(providerFile)) {
-    let existingDoc = null;
-    try {
-      existingDoc = JSON.parse(fs.readFileSync(providerFile, 'utf8'));
-    } catch {}
-    const existingOwner = typeof existingDoc?.ownerProfileId === 'string' ? existingDoc.ownerProfileId.trim() : '';
-    if (existingOwner && cleanOwner && existingOwner !== cleanOwner) {
-      throw makeError(
-        'VAULT_SCOPE_IN_USE',
-        `Isolated vault scope '${cleanScope}' is already owned by profile '${existingOwner}'; refusing access from '${cleanOwner}'.`,
-      );
-    }
-    if (existingOwner && !cleanOwner && !allowOverwrite) {
-      throw makeError(
-        'VAULT_SCOPE_IN_USE',
-        `Isolated vault scope '${cleanScope}' is already owned by profile '${existingOwner}'; refusing to overwrite provider.`,
-      );
-    }
-    if (!existingOwner && cleanOwner && !allowOverwrite) {
-      throw makeError(
-        'VAULT_SCOPE_IN_USE',
-        `Isolated vault scope '${cleanScope}' already exists; refusing to claim or overwrite existing provider for '${cleanOwner}'.`,
-      );
-    }
-    if (existingDoc && typeof existingDoc === 'object' && existingDoc.mode && existingDoc.mode !== cleanMode && !allowOverwrite) {
-      throw makeError(
-        'VAULT_SCOPE_IN_USE',
-        `Isolated vault scope '${cleanScope}' already exists with mode '${existingDoc.mode}'; refusing to switch provider mode to '${cleanMode}'.`,
-      );
-    }
-  }
-
-  let providerDoc;
-  let keyFilePathToEnsure = '';
   if (cleanMode === 'file-encrypted') {
     const cleanPassEnv = String(passphraseEnv || '').trim();
     if (cleanPassEnv && !ENV_VAR_NAME_RE.test(cleanPassEnv)) {
       throw makeError('VAULT_INVALID_CONFIG', `Invalid passphraseEnv name '${cleanPassEnv}'.`);
-    }
-    const secretsRel = path.join(scopeSub, 'secrets.enc').replace(/\\/g, '/');
-    providerDoc = {
-      schemaVersion: VAULT_SCHEMA_VERSION,
-      scope: cleanScope,
-      ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
-      provider: 'local-vault',
-      mode: 'file-encrypted',
-      file: secretsRel,
-      kdf: 'scrypt',
-    };
-    if (cleanPassEnv) {
-      providerDoc.passphraseEnv = cleanPassEnv;
-    } else if (!passphrase) {
-      const keyRel = path.join(scopeSub, '.master.key').replace(/\\/g, '/');
-      keyFilePathToEnsure = resolveConfinedPluginPath(homeReal, keyRel, { allowedSubdir: scopeSub }).candidate;
-      providerDoc.keyFile = keyRel;
     }
   } else {
     assertLoopbackVaultEndpoint(endpoint);
@@ -1654,199 +2323,778 @@ async function initVaultScope({
     if (!cleanHeader || /[\r\n\0]/.test(cleanHeader)) {
       throw makeError('VAULT_INVALID_CONFIG', 'Invalid tokenHeader.');
     }
-    providerDoc = {
-      schemaVersion: VAULT_SCHEMA_VERSION,
-      scope: cleanScope,
-      ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
-      provider: 'local-vault',
-      mode: 'local-http',
-      endpoint: String(endpoint).trim(),
-      healthPath: String(healthPath || '/v1/sys/health').trim(),
-      statusPath: String(statusPath || '').trim(),
-      secretPathTemplate: String(secretPathTemplate || `/v1/secret/data/clouddive/${cleanScope}/{key}`).trim(),
-      valueJsonPath: String(valueJsonPath || 'data.data.value').trim(),
-      tokenEnv: cleanTokenEnv,
-      tokenHeader: cleanHeader,
-      timeoutMs: 5000,
-    };
   }
+  const cleanInitialEntries = validateInitialSecretsBatch(initialSecrets);
 
-  let createdScopeDir = false;
-  const createdFiles = [];
-  if (createOnly && !scopeDirExistedBefore) {
-    ensureDirStrict(path.dirname(scopeDir), 0o700);
-    try {
-      fs.mkdirSync(scopeDir, { mode: 0o700 });
-      try { fs.chmodSync(scopeDir, 0o700); } catch {}
-      createdScopeDir = true;
-    } catch (err) {
-      if (err && err.code === 'EEXIST') {
-        const racedEntries = fs.existsSync(scopeDir) && fs.lstatSync(scopeDir).isDirectory() ? fs.readdirSync(scopeDir) : ['<non-dir>'];
-        if (racedEntries.length > 0) {
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: true }, async ({ homeReal }) => {
+    const scopeSub = path.join('vaults', cleanScope);
+    const { candidate: scopeDir } = resolveConfinedPluginPath(homeReal, scopeSub, { allowedSubdir: 'vaults' });
+    const scopeDirExistedBefore = fs.existsSync(scopeDir);
+    const providerRel = path.join(scopeSub, 'provider.json');
+    const { candidate: providerFile } = resolveConfinedPluginPath(homeReal, providerRel, { allowedSubdir: scopeSub });
+    const secretsRel = path.join(scopeSub, 'secrets.enc').replace(/\\/g, '/');
+    const secretsPath = resolveConfinedPluginPath(homeReal, secretsRel, { allowedSubdir: scopeSub }).candidate;
+
+    // 2. Inspect existing scope state cleanly — distinguish ready, legacy (no initState), and pending!
+    if (fs.existsSync(providerFile)) {
+      let existingDoc = null;
+      try {
+        existingDoc = readJsonConfined(homeReal, providerRel, { allowedSubdir: scopeSub });
+      } catch {
+        throw makeError('VAULT_CORRUPT', `Existing provider.json for scope '${cleanScope}' is unreadable/corrupt.`);
+      }
+      const existingState = typeof existingDoc?.initState === 'string' ? existingDoc.initState : '';
+      const existingOwner = typeof existingDoc?.ownerProfileId === 'string' ? existingDoc.ownerProfileId.trim() : '';
+
+      // Resumable pending init path
+      if (existingState === 'pending') {
+        if (!resumeInit || !initJournal) {
           throw makeError(
             'VAULT_SCOPE_IN_USE',
-            `Isolated vault scope '${cleanScope}' is already in use (existing files: ${racedEntries.slice(0, 5).join(', ')}); refusing to overwrite.`,
+            `Isolated vault scope '${cleanScope}' has an unfinished pending initialization${existingOwner ? ` for profile '${existingOwner}'` : ''}; refusing non-resumable creation.`,
           );
         }
-      } else {
-        throw err;
+        assertResumeJournalMatches(existingDoc, {
+          ownerProfileId: cleanOwner || initJournal.ownerProfileId,
+          boundBackend: initJournal.boundBackend,
+          boundRepo: initJournal.boundRepo,
+          repoStableId: initJournal.repoStableId,
+          targetBranch: initJournal.targetBranch,
+          secretsRepo: initJournal.secretsRepo,
+          secretsBranch: initJournal.secretsBranch,
+          secretsFile: initJournal.secretsFile,
+          vaultProviderMode: cleanMode,
+          explicitAllowArchiveKeyInit: initJournal.explicitAllowArchiveKeyInit,
+        });
+        const nextGen = (Number.isSafeInteger(existingDoc.generation) ? existingDoc.generation : 0) + 1;
+        const lease = acquireInitLeaseUnlocked({
+          homeReal,
+          scope: cleanScope,
+          initOpId: existingDoc.initOpId,
+          generation: nextGen,
+        });
+        const updatedDoc = {
+          ...existingDoc,
+          generation: nextGen,
+          updatedAt: new Date().toISOString(),
+        };
+        persistProviderDocPreservingInode(providerFile, updatedDoc);
+        const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+        if (Object.keys(cleanInitialEntries).length > 0) {
+          // Ensure platform token is present if caller supplied it on resume, without overwriting already-prepared generated keys
+          for (const [k, v] of Object.entries(cleanInitialEntries)) {
+            const cur = await prov.readSecretStrict(k).catch(() => ({ state: 'missing' }));
+            if (cur.state !== 'found') {
+              await prov.setSecret(k, v);
+            }
+          }
+        }
+        const st = await prov.status();
+        return {
+          ...redactVaultSummary(st, cleanScope),
+          ...(existingOwner ? { ownerProfileId: existingOwner } : {}),
+          created: false,
+          resumed: true,
+          initOpId: updatedDoc.initOpId,
+          generation: nextGen,
+          leaseToken: lease.leaseToken,
+          journal: buildPublicJournalSnapshot(updatedDoc),
+        };
       }
-    }
-  } else {
-    ensureDirStrict(scopeDir, 0o700);
-  }
-  const serializedProvider = `${JSON.stringify(providerDoc, null, 2)}\n`;
-  const secretsExistedBefore = fs.existsSync(secretsPath);
 
-  if (createOnly) {
-    try {
-      // Atomic O_CREAT|O_EXCL write guarantees concurrent createOnly calls can never both claim the same scope
-      fs.writeFileSync(providerFile, serializedProvider, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      try { fs.chmodSync(providerFile, 0o600); } catch {}
-      createdFiles.push(providerFile);
-    } catch (err) {
-      if (createdScopeDir) {
-        try { fs.rmdirSync(scopeDir); } catch {}
-      }
-      if (err && err.code === 'EEXIST') {
-        let existingOwner = '';
-        try {
-          const existingDoc = JSON.parse(fs.readFileSync(providerFile, 'utf8'));
-          existingOwner = typeof existingDoc?.ownerProfileId === 'string' ? existingDoc.ownerProfileId.trim() : '';
-        } catch {}
+      // Existing ready or legacy scope: NEVER allow createOnly=false to overwrite binding or wipe operation journal!
+      if (createOnly) {
         throw makeError(
           'VAULT_SCOPE_IN_USE',
           `Isolated vault scope '${cleanScope}' is already in use${existingOwner ? ` by profile '${existingOwner}'` : ''}; refusing to overwrite existing provider or secrets.`,
         );
       }
-      throw err;
+      if (existingOwner && cleanOwner && existingOwner !== cleanOwner) {
+        throw makeError(
+          'VAULT_SCOPE_IN_USE',
+          `Isolated vault scope '${cleanScope}' is already owned by profile '${existingOwner}'; refusing access from '${cleanOwner}'.`,
+        );
+      }
+      if (existingOwner && !cleanOwner && !allowOverwrite) {
+        throw makeError(
+          'VAULT_SCOPE_IN_USE',
+          `Isolated vault scope '${cleanScope}' is already owned by profile '${existingOwner}'; refusing to overwrite provider.`,
+        );
+      }
+      if (!existingOwner && cleanOwner && !allowOverwrite) {
+        throw makeError(
+          'VAULT_SCOPE_IN_USE',
+          `Isolated vault scope '${cleanScope}' already exists; refusing to claim or overwrite existing provider for '${cleanOwner}'.`,
+        );
+      }
+      if (existingDoc?.mode && existingDoc.mode !== cleanMode && !allowOverwrite) {
+        throw makeError(
+          'VAULT_SCOPE_IN_USE',
+          `Isolated vault scope '${cleanScope}' already exists with mode '${existingDoc.mode}'; refusing to switch provider mode to '${cleanMode}'.`,
+        );
+      }
+      if (initJournal && existingState === 'ready') {
+        // Already ready scope: preserve existing binding/journal untouched, return non-created existing scope info
+        const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+        const st = await prov.status();
+        return {
+          ...redactVaultSummary(st, cleanScope),
+          ...(existingOwner ? { ownerProfileId: existingOwner } : {}),
+          created: false,
+          resumed: false,
+          initOpId: existingDoc.initOpId || '',
+          generation: existingDoc.generation || 0,
+          leaseToken: '',
+          journal: buildPublicJournalSnapshot(existingDoc),
+        };
+      }
+      if (!allowOverwrite && existingDoc) {
+        // Existing ready/legacy scope with matching owner & mode: preserve provider.json binding/journal, only apply initialSecrets if given!
+        const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+        if (Object.keys(cleanInitialEntries).length > 0) {
+          if (typeof prov.setSecrets === 'function') await prov.setSecrets(cleanInitialEntries);
+          else {
+            for (const [k, v] of Object.entries(cleanInitialEntries)) await prov.setSecret(k, v);
+          }
+        }
+        const st = await prov.status();
+        return {
+          ...redactVaultSummary(st, cleanScope),
+          ...(existingOwner ? { ownerProfileId: existingOwner } : {}),
+          created: false,
+          resumed: false,
+          ...(existingDoc.initState ? { journal: buildPublicJournalSnapshot(existingDoc) } : {}),
+        };
+      }
     }
-  } else {
-    writeFileAtomicStrict(providerFile, serializedProvider, 0o600);
-  }
 
-  try {
-    if (keyFilePathToEnsure) {
-      if (createOnly) {
-        const randomMasterKey = crypto.randomBytes(32).toString('base64url');
+    // Strict createOnly residual-file guard when scopeDir already exists with any file
+    if (createOnly && scopeDirExistedBefore) {
+      const lst = fs.lstatSync(scopeDir);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) {
+        throw makeError('VAULT_SYMLINK_FORBIDDEN', `Isolated vault scope path '${cleanScope}' must be a real directory.`);
+      }
+      const existingEntries = fs.readdirSync(scopeDir);
+      if (existingEntries.length > 0) {
+        throw makeError(
+          'VAULT_SCOPE_IN_USE',
+          `Isolated vault scope '${cleanScope}' is already in use (existing files: ${existingEntries.slice(0, 5).join(', ')}); refusing to overwrite or clear pre-existing vault artifacts.`,
+        );
+      }
+    }
+
+    const useJournal = Boolean(initJournal && typeof initJournal === 'object');
+    const initOpId = useJournal ? String(initJournal.initOpId || crypto.randomUUID()) : '';
+    const generation = useJournal ? 1 : 0;
+    let lease = null;
+
+    let keyRel = '';
+    let keyFilePathToEnsure = '';
+    let providerDoc;
+    if (cleanMode === 'file-encrypted') {
+      const cleanPassEnv = String(passphraseEnv || '').trim();
+      providerDoc = {
+        schemaVersion: VAULT_SCHEMA_VERSION,
+        scope: cleanScope,
+        ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
+        provider: 'local-vault',
+        mode: 'file-encrypted',
+        file: secretsRel,
+        kdf: 'scrypt',
+      };
+      if (cleanPassEnv) {
+        providerDoc.passphraseEnv = cleanPassEnv;
+      } else if (!passphrase) {
+        keyRel = path.join(scopeSub, '.master.key').replace(/\\/g, '/');
+        keyFilePathToEnsure = resolveConfinedPluginPath(homeReal, keyRel, { allowedSubdir: scopeSub }).candidate;
+        providerDoc.keyFile = keyRel;
+      }
+    } else {
+      const cleanTokenEnv = String(tokenEnv || 'CLOUDDIVE_LOCAL_VAULT_TOKEN').trim();
+      const cleanHeader = String(tokenHeader || 'X-Vault-Token').trim();
+      providerDoc = {
+        schemaVersion: VAULT_SCHEMA_VERSION,
+        scope: cleanScope,
+        ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
+        provider: 'local-vault',
+        mode: 'local-http',
+        endpoint: String(endpoint).trim(),
+        healthPath: String(healthPath || '/v1/sys/health').trim(),
+        statusPath: String(statusPath || '').trim(),
+        secretPathTemplate: String(secretPathTemplate || `/v1/secret/data/clouddive/${cleanScope}/{key}`).trim(),
+        valueJsonPath: String(valueJsonPath || 'data.data.value').trim(),
+        tokenEnv: cleanTokenEnv,
+        tokenHeader: cleanHeader,
+        timeoutMs: 5000,
+      };
+    }
+
+    if (useJournal) {
+      providerDoc = {
+        ...providerDoc,
+        ownerProfileId: cleanOwner || String(initJournal.ownerProfileId || '').trim().slice(0, 64),
+        boundBackend: initJournal.boundBackend === 'github' ? 'github' : 'cnb',
+        boundRepo: String(initJournal.boundRepo || '').trim(),
+        repoStableId: String(initJournal.repoStableId || '').trim(),
+        initState: 'pending',
+        initOpId,
+        generation,
+        createdRunnerRepo: Boolean(initJournal.createdRunnerRepo),
+        allowArchiveKeyInit: Boolean(initJournal.allowArchiveKeyInit),
+        targetBranch: String(initJournal.targetBranch || 'main').trim() || 'main',
+        emptyRepoConfirmed: Boolean(initJournal.emptyRepoConfirmed),
+        secretsRepo: String(initJournal.secretsRepo || '').trim(),
+        secretsBranch: String(initJournal.secretsBranch || 'main').trim() || 'main',
+        secretsFile: String(initJournal.secretsFile || '').trim(),
+        vaultProviderMode: cleanMode,
+        remoteSecretsAttempted: false,
+        externalSecretsWritten: false,
+        remoteSecretsSyncUnknown: false,
+        steps: {
+          runnerRepo: Boolean(initJournal.steps?.runnerRepo),
+          secretsRepo: Boolean(initJournal.steps?.secretsRepo),
+          secretsPrepared: false,
+          secretsSynced: false,
+          bootstrapped: false,
+          kvCommitted: false,
+        },
+        createdScopeDir: false,
+        ownedFiles: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    let createdScopeDir = false;
+    const ownedFiles = [];
+    let externalSecretsWritten = false;
+    const secretsExistedBefore = fs.existsSync(secretsPath);
+
+    // Outermost try/catch protects EVERY dir/file creation with exact (dev, ino) rollback!
+    try {
+      if (useJournal) {
+        lease = acquireInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation });
+      }
+
+      if (!scopeDirExistedBefore) {
+        ensureDirStrict(path.dirname(scopeDir), 0o700);
         try {
-          fs.writeFileSync(keyFilePathToEnsure, `${randomMasterKey}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-          try { fs.chmodSync(keyFilePathToEnsure, 0o600); } catch {}
-          createdFiles.push(keyFilePathToEnsure);
+          fs.mkdirSync(scopeDir, { mode: 0o700 });
+          if (process.platform !== 'win32') {
+            try { fs.chmodSync(scopeDir, 0o700); } catch {}
+          }
+          createdScopeDir = true;
+          if (useJournal) providerDoc.createdScopeDir = true;
         } catch (err) {
           if (err && err.code === 'EEXIST') {
+            const racedEntries = fs.existsSync(scopeDir) && fs.lstatSync(scopeDir).isDirectory() ? fs.readdirSync(scopeDir) : ['<non-dir>'];
+            if (createOnly && racedEntries.length > 0) {
+              throw makeError(
+                'VAULT_SCOPE_IN_USE',
+                `Isolated vault scope '${cleanScope}' is already in use (existing files: ${racedEntries.slice(0, 5).join(', ')}); refusing to overwrite.`,
+              );
+            }
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        ensureDirStrict(scopeDir, 0o700);
+      }
+
+      const serializedProvider = `${JSON.stringify(providerDoc, null, 2)}\n`;
+      if (createOnly || !fs.existsSync(providerFile)) {
+        try {
+          writeExclusiveTracked(providerFile, providerRel, serializedProvider, ownedFiles, {
+            mode: 0o600,
+            _testHooks: _testHooks?.providerFile || null,
+          });
+        } catch (err) {
+          if (err && err.code === 'EEXIST') {
+            let existingOwner = '';
+            try {
+              const existingDoc = JSON.parse(fs.readFileSync(providerFile, 'utf8'));
+              existingOwner = typeof existingDoc?.ownerProfileId === 'string' ? existingDoc.ownerProfileId.trim() : '';
+            } catch {}
             throw makeError(
               'VAULT_SCOPE_IN_USE',
-              `Isolated vault scope '${cleanScope}' already contains a pre-existing master key file; refusing to overwrite.`,
+              `Isolated vault scope '${cleanScope}' is already in use${existingOwner ? ` by profile '${existingOwner}'` : ''}; refusing to overwrite existing provider or secrets.`,
             );
           }
           throw err;
         }
-      } else if (!fs.existsSync(keyFilePathToEnsure)) {
-        const randomMasterKey = crypto.randomBytes(32).toString('base64url');
-        writeFileAtomicStrict(keyFilePathToEnsure, `${randomMasterKey}\n`, 0o600);
-      } else if (!checkPosixMode(keyFilePathToEnsure, 0o600)) {
-        fs.chmodSync(keyFilePathToEnsure, 0o600);
+      } else {
+        writeFileAtomicStrict(providerFile, serializedProvider, 0o600);
       }
-    }
 
-    const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
-    if (initialSecrets && typeof initialSecrets === 'object' && !Array.isArray(initialSecrets)) {
-      const cleanInitialEntries = {};
-      for (const [k, v] of Object.entries(initialSecrets)) {
-        if (!KNOWN_SECRET_KEYS.includes(k)) {
-          throw makeError('VAULT_INVALID_KEY', `Unsupported initial vault secret key '${k}'.`);
-        }
-        const cleanVal = typeof v === 'string' ? v.trim() : '';
-        if (!cleanVal) continue;
-        cleanInitialEntries[k] = cleanVal;
+      if (typeof _testHooks?.afterCreateProvider === 'function') {
+        await _testHooks.afterCreateProvider({ scopeDir, providerFile, ownedFiles });
       }
-      if (Object.keys(cleanInitialEntries).length > 0) {
-        if (createOnly && secretsExistedBefore) {
-          throw makeError(
-            'VAULT_SCOPE_IN_USE',
-            `Isolated vault scope '${cleanScope}' already contains pre-existing secrets.enc; refusing to overwrite.`,
-          );
+
+      if (keyFilePathToEnsure) {
+        if (createOnly || !fs.existsSync(keyFilePathToEnsure)) {
+          const randomMasterKey = crypto.randomBytes(32).toString('base64url');
+          try {
+            writeExclusiveTracked(keyFilePathToEnsure, keyRel, `${randomMasterKey}\n`, ownedFiles, {
+              mode: 0o600,
+              _testHooks: _testHooks?.masterKey || null,
+            });
+          } catch (err) {
+            if (err && err.code === 'EEXIST') {
+              throw makeError(
+                'VAULT_SCOPE_IN_USE',
+                `Isolated vault scope '${cleanScope}' already contains a pre-existing master key file; refusing to overwrite.`,
+              );
+            }
+            throw err;
+          }
+        } else if (!checkPosixMode(keyFilePathToEnsure, 0o600)) {
+          fs.chmodSync(keyFilePathToEnsure, 0o600);
         }
-        if (typeof prov.setSecrets === 'function') {
-          await prov.setSecrets(cleanInitialEntries);
+      }
+
+      if (typeof _testHooks?.afterCreateMasterKey === 'function') {
+        await _testHooks.afterCreateMasterKey({ scopeDir, providerFile, keyFilePathToEnsure, ownedFiles });
+      }
+
+      const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+      if (Object.keys(cleanInitialEntries).length > 0) {
+        if (cleanMode === 'file-encrypted') {
+          if (createOnly && secretsExistedBefore) {
+            throw makeError(
+              'VAULT_SCOPE_IN_USE',
+              `Isolated vault scope '${cleanScope}' already contains pre-existing secrets.enc; refusing to overwrite.`,
+            );
+          }
+          // Encrypt & write secrets.enc atomically via wx temp + linkSync so EEXIST never overwrites an existing file!
+          const passToUse =
+            (typeof passphrase === 'string' && passphrase) ||
+            (providerDoc.passphraseEnv ? String(process.env[providerDoc.passphraseEnv] || '') : '') ||
+            (keyFilePathToEnsure ? fs.readFileSync(keyFilePathToEnsure, 'utf8').trim() : '');
+          if (!passToUse) {
+            throw makeError('VAULT_PASSPHRASE_MISSING', `Missing master key/passphrase for scope '${cleanScope}'.`);
+          }
+          const envelope = encryptVaultMap(cleanInitialEntries, passToUse, { scope: cleanScope });
+          const serializedEnc = `${JSON.stringify(envelope, null, 2)}\n`;
+          try {
+            writeExclusiveViaTempLinkTracked(secretsPath, secretsRel, serializedEnc, ownedFiles, {
+              mode: 0o600,
+              _testHooks: _testHooks?.secretsFile || null,
+            });
+          } catch (err) {
+            if (err && err.code === 'EEXIST') {
+              throw makeError(
+                'VAULT_SCOPE_IN_USE',
+                `Isolated vault scope '${cleanScope}' already contains pre-existing secrets.enc; refusing to overwrite.`,
+              );
+            }
+            throw err;
+          }
         } else {
+          // local-http: persist externalSecretsWritten=true BEFORE writing external secrets so local descriptor is never blindly deleted!
+          externalSecretsWritten = true;
+          if (useJournal) {
+            providerDoc.externalSecretsWritten = true;
+            providerDoc.ownedFiles = ownedFiles.map((f) => ({ relPath: f.relPath, dev: f.dev, ino: f.ino }));
+            persistProviderDocPreservingInode(providerFile, providerDoc);
+          }
           for (const [k, v] of Object.entries(cleanInitialEntries)) {
             await prov.setSecret(k, v);
           }
         }
-        if (!secretsExistedBefore && fs.existsSync(secretsPath)) {
-          createdFiles.push(secretsPath);
+      }
+
+      if (typeof _testHooks?.afterInitialSecrets === 'function') {
+        await _testHooks.afterInitialSecrets({ scopeDir, providerFile, secretsPath, ownedFiles });
+      }
+
+      if (useJournal) {
+        providerDoc.externalSecretsWritten = externalSecretsWritten;
+        providerDoc.ownedFiles = ownedFiles.map((f) => ({ relPath: f.relPath, dev: f.dev, ino: f.ino }));
+        persistProviderDocPreservingInode(providerFile, providerDoc);
+      }
+
+      const st = await prov.status();
+      const summary = redactVaultSummary(st, cleanScope);
+      return {
+        ...summary,
+        ...(cleanOwner ? { ownerProfileId: cleanOwner } : {}),
+        created: true,
+        resumed: false,
+        ...(useJournal
+          ? {
+              initOpId,
+              generation,
+              leaseToken: lease.leaseToken,
+              journal: buildPublicJournalSnapshot(providerDoc),
+            }
+          : {}),
+      };
+    } catch (err) {
+      if (lease) {
+        try {
+          releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken: lease.leaseToken });
+        } catch {}
+      }
+      if (createOnly && !externalSecretsWritten) {
+        let rollbackErr = null;
+        try {
+          rollbackOwnedFiles(scopeDir, ownedFiles, { createdScopeDir, homeReal });
+        } catch (rbErr) {
+          rollbackErr = rbErr;
+        }
+        if (rollbackErr) {
+          // Preserve rollback safety error (e.g. VAULT_ROLLBACK_IDENTITY_MISMATCH or VAULT_ROLLBACK_FOREIGN_FILES_PRESENT)
+          rollbackErr.cause = err;
+          throw rollbackErr;
+        }
+      } else if (createOnly && externalSecretsWritten) {
+        const extErr = makeError(
+          'VAULT_ROLLBACK_EXTERNAL_WRITTEN',
+          `Init failed after writing external secrets to local-http vault scope '${cleanScope}'; refusing local descriptor rollback (${err instanceof Error ? err.message : String(err)}).`,
+        );
+        extErr.cause = err;
+        throw extErr;
+      }
+      throw err;
+    }
+  });
+}
+
+function persistProviderDocPreservingInode(providerFile, doc) {
+  const serialized = `${JSON.stringify(doc, null, 2)}\n`;
+  if (fs.existsSync(providerFile)) {
+    const lst = fs.lstatSync(providerFile);
+    if (lst.isSymbolicLink()) {
+      throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing to overwrite symlink provider.json: ${providerFile}`);
+    }
+    const fd = fs.openSync(providerFile, fs.constants.O_WRONLY | fs.constants.O_TRUNC, 0o600);
+    try {
+      fs.writeSync(fd, serialized, 0, 'utf8');
+      if (process.platform !== 'win32') {
+        try { fs.fchmodSync(fd, 0o600); } catch {}
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return;
+  }
+  writeFileAtomicStrict(providerFile, serialized, 0o600);
+}
+
+// Fixed GPT Pre-Review Fix 2 First-Sync Sequence:
+//   1. Persist required local secrets (clouddive_api_token; archive_key ONLY when allowArchiveKeyInit === true)
+//   2. Immediately read back & decrypt-verify all required secrets are readable
+//   3. Mark remoteSecretsAttempted: true & steps.secretsPrepared: true in provider.json
+//   4. Caller then runs sync_secrets with autoGenerateSecrets: false!
+async function prepareInitSecrets({
+  pluginHome,
+  scope,
+  initOpId,
+  generation,
+  leaseToken,
+  userApiToken = '',
+  passphrase = '',
+} = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { providerFile, doc } = assertPendingScopeOwnershipUnlocked({
+      homeReal,
+      scope: cleanScope,
+      initOpId,
+      generation,
+      leaseToken,
+      allowReady: false,
+    });
+    const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+    const needArchiveKey = Boolean(doc.allowArchiveKeyInit);
+    const requiredKeys = needArchiveKey ? ['clouddive_api_token', 'archive_key'] : ['clouddive_api_token'];
+
+    const verifyReadable = async () => {
+      for (const k of requiredKeys) {
+        const r = await prov.readSecretStrict(k);
+        if (r.state !== 'found' || !r.value || r.value.length < 16) {
+          throw makeError(
+            doc.remoteSecretsAttempted ? 'VAULT_SECRET_MISSING_AFTER_ATTEMPT' : 'VAULT_SECRET_VERIFY_FAILED',
+            `Required secret '${k}' in vault scope '${cleanScope}' failed readback verification.`,
+          );
+        }
+      }
+    };
+
+    // If remoteSecretsAttempted was ALREADY marked true, NEVER regenerate missing keys!
+    if (doc.remoteSecretsAttempted === true) {
+      await verifyReadable();
+      return {
+        ok: true,
+        scope: cleanScope,
+        alreadyAttempted: true,
+        prepared: false,
+        remoteSecretsAttempted: true,
+        hasApiToken: true,
+        hasArchiveKey: needArchiveKey,
+        journal: buildPublicJournalSnapshot(doc),
+      };
+    }
+
+    const scopeSub = path.join('vaults', cleanScope);
+    const secretsRel = path.join(scopeSub, 'secrets.enc').replace(/\\/g, '/');
+    const secretsPath = resolveConfinedPluginPath(homeReal, secretsRel, { allowedSubdir: scopeSub }).candidate;
+    const secretsExistedBefore = fs.existsSync(secretsPath);
+
+    const toWrite = {};
+    for (const k of requiredKeys) {
+      const cur = await prov.readSecretStrict(k).catch((err) => {
+        if (err?.code === 'VAULT_SECRET_MISSING') return { state: 'missing' };
+        throw err;
+      });
+      if (cur.state !== 'found') {
+        if (k === 'clouddive_api_token' && typeof userApiToken === 'string' && userApiToken.trim().length >= 16) {
+          toWrite[k] = userApiToken.trim();
+        } else {
+          toWrite[k] = crypto.randomBytes(24).toString('base64url');
         }
       }
     }
 
-    const st = await prov.status();
-    const summary = redactVaultSummary(st, cleanScope);
-    return cleanOwner ? { ...summary, ownerProfileId: cleanOwner } : summary;
-  } catch (err) {
-    // Precise rollback: remove ONLY files/directory created during THIS invocation; NEVER touch pre-existing files!
-    if (createOnly) {
-      try {
-        if (!secretsExistedBefore && fs.existsSync(secretsPath) && !createdFiles.includes(secretsPath)) {
-          createdFiles.push(secretsPath);
+    if (Object.keys(toWrite).length > 0) {
+      if (doc.mode === 'local-http' && !doc.externalSecretsWritten) {
+        doc.externalSecretsWritten = true;
+        doc.updatedAt = new Date().toISOString();
+        persistProviderDocPreservingInode(providerFile, doc);
+      }
+      if (typeof prov.setSecrets === 'function') {
+        await prov.setSecrets(toWrite);
+      } else {
+        for (const [k, v] of Object.entries(toWrite)) {
+          await prov.setSecret(k, v);
         }
-        for (let i = createdFiles.length - 1; i >= 0; i -= 1) {
-          try { fs.rmSync(createdFiles[i], { force: true }); } catch {}
+      }
+      if (!secretsExistedBefore && fs.existsSync(secretsPath)) {
+        const sSt = fs.lstatSync(secretsPath);
+        const ownedFiles = Array.isArray(doc.ownedFiles) ? [...doc.ownedFiles] : [];
+        if (!ownedFiles.some((f) => f.relPath === secretsRel)) {
+          ownedFiles.push({ relPath: secretsRel, dev: Number(sSt.dev), ino: Number(sSt.ino) });
         }
-        if (createdScopeDir) {
-          // rmdirSync only succeeds when empty — physically cannot remove pre-existing or external files
-          try { fs.rmdirSync(scopeDir); } catch {}
-        }
-      } catch {}
+        doc.ownedFiles = ownedFiles;
+      }
     }
-    throw err;
-  }
+
+    // Step 2: Immediately read back & decrypt-verify every required secret!
+    await verifyReadable();
+
+    // Step 3: Persist remoteSecretsAttempted: true AFTER local secrets are durably written & verified!
+    doc.remoteSecretsAttempted = true;
+    doc.steps = { ...(doc.steps || {}), secretsPrepared: true };
+    doc.updatedAt = new Date().toISOString();
+    persistProviderDocPreservingInode(providerFile, doc);
+
+    return {
+      ok: true,
+      scope: cleanScope,
+      alreadyAttempted: false,
+      prepared: true,
+      remoteSecretsAttempted: true,
+      hasApiToken: true,
+      hasArchiveKey: needArchiveKey,
+      journal: buildPublicJournalSnapshot(doc),
+    };
+  });
 }
 
-async function setScopeSecret({ pluginHome, scope, key, value, passphrase } = {}) {
+async function updateInitJournal({ pluginHome, scope, initOpId, generation, leaseToken, patch = {} } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
-  const cleanKey = validateSecretKey(key);
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { providerFile, doc } = assertPendingScopeOwnershipUnlocked({
+      homeReal,
+      scope: cleanScope,
+      initOpId,
+      generation,
+      leaseToken,
+      allowReady: false,
+    });
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.createdRunnerRepo === 'boolean') doc.createdRunnerRepo = patch.createdRunnerRepo;
+      if (typeof patch.repoStableId === 'string' && patch.repoStableId.trim()) doc.repoStableId = patch.repoStableId.trim();
+      if (typeof patch.emptyRepoConfirmed === 'boolean') doc.emptyRepoConfirmed = patch.emptyRepoConfirmed;
+      if (typeof patch.targetBranch === 'string' && patch.targetBranch.trim()) doc.targetBranch = patch.targetBranch.trim();
+      if (typeof patch.remoteSecretsSyncUnknown === 'boolean') doc.remoteSecretsSyncUnknown = patch.remoteSecretsSyncUnknown;
+      if (typeof patch.allowArchiveKeyInit === 'boolean' && !doc.remoteSecretsAttempted) {
+        doc.allowArchiveKeyInit = patch.allowArchiveKeyInit;
+      }
+      if (patch.steps && typeof patch.steps === 'object') {
+        doc.steps = { ...(doc.steps || {}) };
+        for (const stepKey of [
+          'runnerRepo',
+          'secretsRepo',
+          'secretsPrepared',
+          'secretsSynced',
+          'secretsManualRequired',
+          'bootstrapped',
+          'kvCommitted',
+        ]) {
+          if (typeof patch.steps[stepKey] === 'boolean') {
+            doc.steps[stepKey] = patch.steps[stepKey];
+          }
+        }
+      }
+    }
+    doc.updatedAt = new Date().toISOString();
+    persistProviderDocPreservingInode(providerFile, doc);
+    return { ok: true, scope: cleanScope, journal: buildPublicJournalSnapshot(doc) };
+  });
+}
+
+async function markScopeReady({ pluginHome, scope, ownerProfileId, initOpId, generation, leaseToken, kvInitOpId } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { providerFile, doc } = assertPendingScopeOwnershipUnlocked({
+      homeReal,
+      scope: cleanScope,
+      initOpId,
+      generation,
+      leaseToken,
+      allowReady: false,
+    });
+    if (ownerProfileId && doc.ownerProfileId && doc.ownerProfileId !== ownerProfileId) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Owner profile mismatch on mark_scope_ready for '${cleanScope}'.`);
+    }
+    if (!kvInitOpId || kvInitOpId !== doc.initOpId) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Cannot mark scope '${cleanScope}' ready without matching committed KV initOpId.`,
+      );
+    }
+    const secretsCompleted = Boolean(doc.steps?.secretsSynced || doc.steps?.secretsManualRequired);
+    if (!secretsCompleted || !doc.steps?.bootstrapped || !doc.steps?.kvCommitted) {
+      throw makeError(
+        'INIT_INCOMPLETE_STEPS',
+        `Cannot mark scope '${cleanScope}' ready before secretsSynced (or manual_sync_required), bootstrapped, and kvCommitted are all true.`,
+      );
+    }
+    doc.initState = 'ready';
+    doc.readyAt = new Date().toISOString();
+    doc.updatedAt = doc.readyAt;
+    persistProviderDocPreservingInode(providerFile, doc);
+    releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken });
+    return { ok: true, scope: cleanScope, initState: 'ready', journal: buildPublicJournalSnapshot(doc) };
+  });
+}
+
+async function rollbackVaultScope({ pluginHome, scope, ownerProfileId, initOpId, generation, leaseToken } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) {
+    return { ok: true, scope: cleanScope, rolledBack: false };
+  }
+  return withVaultScopeLock({ pluginHome: homePath, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+    if (!doc) {
+      return { ok: true, scope: cleanScope, rolledBack: false };
+    }
+    if (doc.initState !== 'pending') {
+      throw makeError(
+        'VAULT_ROLLBACK_FORBIDDEN_READY',
+        `Refusing automatic rollback of non-pending vault scope '${cleanScope}' (initState='${doc.initState || 'legacy'}').`,
+      );
+    }
+    if (ownerProfileId && doc.ownerProfileId && doc.ownerProfileId !== ownerProfileId) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Refusing rollback of scope '${cleanScope}': ownerProfileId mismatch.`,
+      );
+    }
+    assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+    if (doc.remoteSecretsAttempted === true) {
+      throw makeError(
+        'VAULT_ROLLBACK_REMOTE_TOUCHED',
+        `Refusing automatic rollback of scope '${cleanScope}' after remoteSecretsAttempted=true.`,
+      );
+    }
+    if (doc.externalSecretsWritten === true) {
+      throw makeError(
+        'VAULT_ROLLBACK_EXTERNAL_WRITTEN',
+        `Refusing automatic rollback of scope '${cleanScope}' after externalSecretsWritten=true.`,
+      );
+    }
+    const scopeSub = path.join('vaults', cleanScope);
+    const { candidate: scopeDir } = resolveConfinedPluginPath(homeReal, scopeSub, { allowedSubdir: 'vaults' });
+    const ownedFiles = Array.isArray(doc.ownedFiles) ? doc.ownedFiles : [];
+    const rbRes = rollbackOwnedFiles(scopeDir, ownedFiles, {
+      createdScopeDir: Boolean(doc.createdScopeDir),
+      homeReal,
+    });
+    try {
+      releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken });
+    } catch {}
+    return { ok: true, scope: cleanScope, rolledBack: true, removedCount: rbRes.removedCount };
+  });
+}
+
+async function setScopeSecret({ pluginHome, scope, key, value, passphrase, initOpId, generation, leaseToken } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const cleanKey = assertNotProtectedChatKey(key);
   if (!KNOWN_SECRET_KEYS.includes(cleanKey)) {
     throw makeError('VAULT_INVALID_KEY', `Unsupported vault secret key '${cleanKey}'.`);
   }
-  const prov = createVaultProvider({ pluginHome, scope: cleanScope, passphrase });
-  await prov.setSecret(cleanKey, value);
-  const st = await prov.status();
-  return {
-    ...redactVaultSummary(st, cleanScope),
-    updatedKey: cleanKey,
-  };
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+    if (doc && doc.initState === 'pending') {
+      assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+    }
+    const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+    await prov.setSecret(cleanKey, value);
+    const st = await prov.status();
+    return {
+      ...redactVaultSummary(st, cleanScope),
+      updatedKey: cleanKey,
+    };
+  });
 }
 
-async function deleteScopeSecret({ pluginHome, scope, key, passphrase } = {}) {
+async function deleteScopeSecret({ pluginHome, scope, key, passphrase, initOpId, generation, leaseToken } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
-  const cleanKey = validateSecretKey(key);
+  const cleanKey = assertNotProtectedChatKey(key);
   if (!KNOWN_SECRET_KEYS.includes(cleanKey)) {
     throw makeError('VAULT_INVALID_KEY', `Unsupported vault secret key '${cleanKey}'.`);
   }
-  const prov = createVaultProvider({ pluginHome, scope: cleanScope, passphrase });
-  await prov.deleteSecret(cleanKey);
-  const st = await prov.status();
-  return {
-    ...redactVaultSummary(st, cleanScope),
-    deletedKey: cleanKey,
-  };
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+    if (doc && doc.initState === 'pending') {
+      assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+    }
+    const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
+    await prov.deleteSecret(cleanKey);
+    const st = await prov.status();
+    return {
+      ...redactVaultSummary(st, cleanScope),
+      deletedKey: cleanKey,
+    };
+  });
 }
 
-function deleteVaultScope({ pluginHome, scope } = {}) {
+function deleteVaultScopeManual({ pluginHome, scope } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const homePath = resolvePluginHomePath(pluginHome);
   if (!fs.existsSync(homePath)) {
     return { ok: true, scope: cleanScope, deleted: false };
   }
+  const homeReal = fs.realpathSync(homePath);
   const scopeSub = path.join('vaults', cleanScope);
-  const { candidate: scopeDir } = resolveConfinedPluginPath(homePath, scopeSub, { allowedSubdir: 'vaults' });
+  const { candidate: scopeDir } = resolveConfinedPluginPath(homeReal, scopeSub, { allowedSubdir: 'vaults' });
   if (!fs.existsSync(scopeDir)) {
     return { ok: true, scope: cleanScope, deleted: false };
   }
   fs.rmSync(scopeDir, { recursive: true, force: true });
-  return { ok: true, scope: cleanScope, deleted: true };
+  try {
+    const leasePath = getInitLeasePath(homeReal, cleanScope);
+    if (fs.existsSync(leasePath)) fs.unlinkSync(leasePath);
+  } catch {}
+  return { ok: true, scope: cleanScope, deleted: true, manual: true };
+}
+
+function deleteVaultScope({ pluginHome, scope } = {}) {
+  return deleteVaultScopeManual({ pluginHome, scope });
 }
 
 async function listVaultScopes({ pluginHome, hostSecrets = null, passphrase } = {}) {
@@ -1936,7 +3184,7 @@ async function listVaultScopes({ pluginHome, hostSecrets = null, passphrase } = 
   return results;
 }
 
-async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = '0.5.5', hostSecrets = null, passphrase } = {}) {
+async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersion = DEFAULT_PLUGIN_VERSION, hostSecrets = null, passphrase } = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   if (ensureInit) {
     initPluginHome({ pluginHome: homePath, pluginVersion });
@@ -2031,18 +3279,147 @@ async function getPluginHomeStatus({ pluginHome, ensureInit = false, pluginVersi
 }
 
 // ---------------------------------------------------------------------------
-// Dedicated Encrypted Local Vault Helpers for AI Chat API Keys
-// (Default scope stores chat_api_key inside vaults/default/secrets.enc with 0600 + AES-256-GCM + scope AAD,
-//  without touching Cindy Host network.secrets or adding plugin permissions.
-//  Isolated scopes read/write strictly inside vaults/<scope>/secrets.enc and NEVER fall back to default.)
+// Dedicated Atomic Single-Key v2 AI Chat Key Bundle & Per-Scope Push Gate State
+// Format: chat_api_key_bundle = {"v":2,"keyGen":<int>,"apiKey":"<key>","provider":"<provider>","baseUrl":"<strictUrl>"}
+// Non-file backends (local-http / exec-bridge) rely on backend single-key atomic whole-value replacement
+// and enforce persisted write-intent (.chat-key-state.json) + readback verification.
+// Legacy split chat_api_key without a valid v2 bundle is NEVER pushed (CHAT_KEY_ORIGIN_UNVERIFIED).
 // ---------------------------------------------------------------------------
+
+function parseAndValidateChatBundle(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', 'AI chat key bundle is empty or not a string.');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw makeError('VAULT_CORRUPT_BUNDLE', 'AI chat key bundle is not valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', 'AI chat key bundle must be a JSON object.');
+  }
+  if (parsed.v !== 2) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', `Unsupported AI chat key bundle version '${String(parsed.v)}'.`);
+  }
+  if (!Number.isSafeInteger(parsed.keyGen) || parsed.keyGen < 1) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', 'AI chat key bundle is missing a valid positive integer keyGen.');
+  }
+  const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+  if (!apiKey || /[\r\n\0]/.test(apiKey) || apiKey.length > 512) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', 'AI chat key bundle contains an invalid apiKey.');
+  }
+  const provider = typeof parsed.provider === 'string' ? parsed.provider.trim().toLowerCase() : '';
+  if (!ALLOWED_AI_PROVIDERS.has(provider) || provider === 'cnb') {
+    throw makeError('VAULT_CORRUPT_BUNDLE', `AI chat key bundle contains unsupported provider '${provider}'.`);
+  }
+  let normalizedBaseUrl;
+  try {
+    normalizedBaseUrl = validateStrictAiBaseUrl(parsed.baseUrl, { allowEmpty: false });
+  } catch (err) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', `AI chat key bundle contains invalid baseUrl: ${err.message}`);
+  }
+  if (normalizedBaseUrl !== parsed.baseUrl) {
+    throw makeError('VAULT_CORRUPT_BUNDLE', 'AI chat key bundle baseUrl is not strictly normalized.');
+  }
+  return {
+    v: 2,
+    keyGen: parsed.keyGen,
+    apiKey,
+    provider,
+    baseUrl: normalizedBaseUrl,
+  };
+}
+
+function defaultChatKeyState() {
+  return {
+    schemaVersion: 1,
+    lastKeyGen: 0,
+    minKeyGen: 0,
+    blocked: false,
+    blockedReason: '',
+    unverified: false,
+    unverifiedOp: '',
+    unverifiedErrorCode: '',
+    unverifiedError: '',
+    updatedAt: 0,
+  };
+}
+
+function resolveChatKeyStatePath(homeReal, scope) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const scopeSub = path.join('vaults', cleanScope);
+  const rel = path.join(scopeSub, CHAT_KEY_STATE_FILENAME);
+  return resolveConfinedPluginPath(homeReal, rel, { allowedSubdir: scopeSub }).candidate;
+}
+
+function readChatKeyState({ pluginHome, scope = DEFAULT_VAULT_SCOPE } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return defaultChatKeyState();
+  const homeReal = fs.realpathSync(homePath);
+  const statePath = resolveChatKeyStatePath(homeReal, cleanScope);
+  if (!fs.existsSync(statePath)) return defaultChatKeyState();
+  try {
+    const scopeSub = path.join('vaults', cleanScope);
+    const doc = readJsonConfined(homeReal, path.join(scopeSub, CHAT_KEY_STATE_FILENAME), { allowedSubdir: scopeSub });
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      return {
+        ...defaultChatKeyState(),
+        unverified: true,
+        unverifiedOp: 'state',
+        unverifiedErrorCode: 'VAULT_CORRUPT_STATE',
+        unverifiedError: 'Corrupt chat key state metadata.',
+      };
+    }
+    return {
+      schemaVersion: 1,
+      lastKeyGen: Number.isSafeInteger(doc.lastKeyGen) && doc.lastKeyGen >= 0 ? doc.lastKeyGen : 0,
+      minKeyGen: Number.isSafeInteger(doc.minKeyGen) && doc.minKeyGen >= 0 ? doc.minKeyGen : 0,
+      blocked: Boolean(doc.blocked),
+      blockedReason: typeof doc.blockedReason === 'string' ? doc.blockedReason : '',
+      unverified: Boolean(doc.unverified),
+      unverifiedOp: typeof doc.unverifiedOp === 'string' ? doc.unverifiedOp : '',
+      unverifiedErrorCode: typeof doc.unverifiedErrorCode === 'string' ? doc.unverifiedErrorCode : '',
+      unverifiedError: typeof doc.unverifiedError === 'string' ? doc.unverifiedError : '',
+      updatedAt: Number.isFinite(Number(doc.updatedAt)) ? Number(doc.updatedAt) : 0,
+    };
+  } catch (err) {
+    return {
+      ...defaultChatKeyState(),
+      unverified: true,
+      unverifiedOp: 'state',
+      unverifiedErrorCode: 'VAULT_CORRUPT_STATE',
+      unverifiedError: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function writeChatKeyStateUnlocked(homeReal, scope, state) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const statePath = resolveChatKeyStatePath(homeReal, cleanScope);
+  const doc = {
+    schemaVersion: 1,
+    lastKeyGen: Number.isSafeInteger(state.lastKeyGen) && state.lastKeyGen >= 0 ? state.lastKeyGen : 0,
+    minKeyGen: Number.isSafeInteger(state.minKeyGen) && state.minKeyGen >= 0 ? state.minKeyGen : 0,
+    blocked: Boolean(state.blocked),
+    blockedReason: String(state.blockedReason || '').slice(0, 128),
+    unverified: Boolean(state.unverified),
+    unverifiedOp: String(state.unverifiedOp || '').slice(0, 32),
+    unverifiedErrorCode: String(state.unverifiedErrorCode || '').slice(0, 64),
+    unverifiedError: String(state.unverifiedError || '').slice(0, 200),
+    updatedAt: Date.now(),
+  };
+  writeFileAtomicStrict(statePath, `${JSON.stringify(doc, null, 2)}\n`, 0o600);
+  return doc;
+}
 
 function resolveChatKeyVaultProvider({
   pluginHome,
   scope = DEFAULT_VAULT_SCOPE,
   passphrase = '',
   autoInitMasterKey = false,
-  pluginVersion = '0.5.5',
+  pluginVersion = DEFAULT_PLUGIN_VERSION,
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const homePath = resolvePluginHomePath(pluginHome);
@@ -2129,146 +3506,593 @@ function resolveChatKeyVaultProvider({
   };
 }
 
-function parseChatKeyOrigin(raw) {
-  if (!raw || typeof raw !== 'string') return null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const provider = typeof parsed.provider === 'string' ? parsed.provider.trim().toLowerCase() : '';
-    const baseUrl = typeof parsed.baseUrl === 'string' ? normalizeOriginBaseUrl(parsed.baseUrl) : '';
-    if (!provider && !baseUrl) return null;
-    return { provider, baseUrl };
-  } catch {
-    return null;
-  }
-}
-
 async function setChatApiKey({
   pluginHome,
   scope = DEFAULT_VAULT_SCOPE,
   apiKey,
   provider: originProvider = '',
   baseUrl: originBaseUrl = '',
+  minKeyGen = 0,
   passphrase,
-  pluginVersion = '0.5.5',
+  pluginVersion = DEFAULT_PLUGIN_VERSION,
+  initOpId,
+  generation,
+  leaseToken,
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const cleanProvider = String(originProvider ?? '').trim().toLowerCase();
+  if (!cleanProvider || !ALLOWED_AI_PROVIDERS.has(cleanProvider)) {
+    throw makeError('VAULT_INVALID_VALUE', `Unsupported or missing AI provider '${cleanProvider}'.`);
+  }
+  if (cleanProvider === 'cnb') {
+    throw makeError(
+      'CHAT_PROVIDER_NO_MANUAL_KEY',
+      "Provider 'cnb' uses pipeline built-in AI Credits and forbids saving a manual API key.",
+    );
+  }
   const val = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!val || /[\r\n\0]/.test(val) || val.length > 512) {
     throw makeError('VAULT_INVALID_VALUE', 'AI API key must be a non-empty single-line string (<= 512 chars).');
   }
-  const cleanProvider = String(originProvider ?? '').trim().toLowerCase();
-  if (cleanProvider && !ALLOWED_AI_PROVIDERS.has(cleanProvider)) {
-    throw makeError('VAULT_INVALID_VALUE', `Unsupported AI provider '${cleanProvider}'.`);
-  }
-  const rawBase = String(originBaseUrl ?? '').trim();
-  const resolvedBase = rawBase ? normalizeOriginBaseUrl(rawBase) : resolveDefaultProviderBaseUrl(cleanProvider);
-  if (cleanProvider === 'custom' && !isValidHttpBaseUrl(resolvedBase)) {
-    throw makeError('CUSTOM_BASE_URL_REQUIRED', "Provider 'custom' requires a non-empty valid http(s) baseUrl.");
-  }
-  const { provider } = resolveChatKeyVaultProvider({
-    pluginHome,
-    scope: cleanScope,
-    passphrase,
-    autoInitMasterKey: true,
-    pluginVersion,
-  });
-  const keyOrigin = cleanProvider || resolvedBase ? { provider: cleanProvider, baseUrl: resolvedBase } : null;
-  if (typeof provider.setSecrets === 'function') {
-    // Single atomic encrypted secrets.enc write: chat_api_key + chat_api_key_origin ALWAYS commit together!
-    const nextEntries = {
-      chat_api_key: val,
-      ...(keyOrigin ? { chat_api_key_origin: JSON.stringify(keyOrigin) } : {}),
-    };
-    await provider.setSecrets(nextEntries, { deleteKeys: keyOrigin ? [] : ['chat_api_key_origin'] });
+
+  const rawBase = originBaseUrl === undefined || originBaseUrl === null ? '' : originBaseUrl;
+  let resolvedBase;
+  if (cleanProvider === 'custom') {
+    resolvedBase = validateStrictAiBaseUrl(rawBase, {
+      allowEmpty: false,
+      emptyErrorCode: 'CUSTOM_BASE_URL_REQUIRED',
+    });
+  } else if (typeof rawBase === 'string' && rawBase.length > 0) {
+    resolvedBase = validateStrictAiBaseUrl(rawBase, { allowEmpty: false });
   } else {
-    // Non-file providers without batch API: update origin first so a partial failure never leaves new key with stale origin
-    if (keyOrigin) {
-      await provider.setSecret('chat_api_key_origin', JSON.stringify(keyOrigin));
+    resolvedBase = validateStrictAiBaseUrl(resolveDefaultProviderBaseUrl(cleanProvider), { allowEmpty: false });
+  }
+
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: true }, async ({ homeReal }) => {
+    if (cleanScope !== DEFAULT_VAULT_SCOPE) {
+      const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+      if (doc && doc.initState === 'pending') {
+        assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+      }
+    }
+
+    const { provider } = resolveChatKeyVaultProvider({
+      pluginHome: homeReal,
+      scope: cleanScope,
+      passphrase,
+      autoInitMasterKey: true,
+      pluginVersion,
+    });
+    const prevState = readChatKeyState({ pluginHome: homeReal, scope: cleanScope });
+    const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
+    const effectiveMin = Math.max(prevState.minKeyGen || 0, callerMin);
+    const nextKeyGen = Math.max(prevState.lastKeyGen || 0, effectiveMin) + 1;
+
+    const bundleObj = {
+      v: 2,
+      keyGen: nextKeyGen,
+      apiKey: val,
+      provider: cleanProvider,
+      baseUrl: resolvedBase,
+    };
+    const bundleJson = JSON.stringify(bundleObj);
+
+    if (provider.mode === 'file-encrypted' && typeof provider.setSecrets === 'function') {
+      // Single atomic encrypted secrets.enc write: write v2 bundle & purge legacy split keys together!
+      await provider.setSecrets(
+        { [CHAT_KEY_BUNDLE_KEY]: bundleJson },
+        { deleteKeys: ['chat_api_key', 'chat_api_key_origin'] },
+      );
+      // Read back and verify decrypted bundle matches
+      const verify = await provider.readSecretStrict(CHAT_KEY_BUNDLE_KEY);
+      if (verify.state !== 'found') {
+        throw makeError('VAULT_WRITE_UNVERIFIED', 'Encrypted vault readback failed after writing chat_api_key_bundle.');
+      }
+      const parsedBack = parseAndValidateChatBundle(verify.value);
+      if (
+        parsedBack.keyGen !== nextKeyGen ||
+        parsedBack.apiKey !== val ||
+        parsedBack.provider !== cleanProvider ||
+        parsedBack.baseUrl !== resolvedBase
+      ) {
+        throw makeError('VAULT_WRITE_UNVERIFIED', 'Encrypted vault readback mismatch after writing chat_api_key_bundle.');
+      }
+      writeChatKeyStateUnlocked(homeReal, cleanScope, {
+        ...prevState,
+        lastKeyGen: nextKeyGen,
+        minKeyGen: effectiveMin,
+        blocked: false,
+        blockedReason: '',
+        unverified: false,
+        unverifiedOp: '',
+        unverifiedErrorCode: '',
+        unverifiedError: '',
+      });
     } else {
+      // Non-file backends (local-http / exec-bridge):
+      // 1. Persist unverified write intent locally BEFORE writing to external backend
+      writeChatKeyStateUnlocked(homeReal, cleanScope, {
+        ...prevState,
+        lastKeyGen: nextKeyGen,
+        minKeyGen: effectiveMin,
+        blocked: prevState.blocked,
+        unverified: true,
+        unverifiedOp: 'write',
+        unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
+        unverifiedError: 'External vault bundle write not yet verified by readback.',
+      });
+
+      // 2. Write single atomic v2 bundle key
+      try {
+        await provider.setSecret(CHAT_KEY_BUNDLE_KEY, bundleJson);
+      } catch (writeErr) {
+        const msg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+        writeChatKeyStateUnlocked(homeReal, cleanScope, {
+          ...prevState,
+          lastKeyGen: nextKeyGen,
+          minKeyGen: effectiveMin,
+          blocked: prevState.blocked,
+          unverified: true,
+          unverifiedOp: 'write',
+          unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
+          unverifiedError: `External vault write failed/unverified: ${msg}`,
+        });
+        throw makeError('VAULT_WRITE_UNVERIFIED', `External vault bundle write unverified: ${msg}`);
+      }
+
+      // 3. Read back from external backend and verify byte-exact field equality before clearing unverified!
+      let parsedBack = null;
+      try {
+        const readBack = await provider.readSecretStrict(CHAT_KEY_BUNDLE_KEY);
+        if (readBack.state !== 'found') {
+          throw makeError('VAULT_WRITE_UNVERIFIED', 'External vault readback returned missing after write.');
+        }
+        parsedBack = parseAndValidateChatBundle(readBack.value);
+      } catch (readErr) {
+        const msg = readErr instanceof Error ? readErr.message : String(readErr);
+        writeChatKeyStateUnlocked(homeReal, cleanScope, {
+          ...prevState,
+          lastKeyGen: nextKeyGen,
+          minKeyGen: effectiveMin,
+          blocked: prevState.blocked,
+          unverified: true,
+          unverifiedOp: 'write',
+          unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
+          unverifiedError: `External vault readback failed: ${msg}`,
+        });
+        throw makeError('VAULT_WRITE_UNVERIFIED', `External vault readback failed: ${msg}`);
+      }
+
+      if (
+        parsedBack.keyGen !== nextKeyGen ||
+        parsedBack.apiKey !== val ||
+        parsedBack.provider !== cleanProvider ||
+        parsedBack.baseUrl !== resolvedBase
+      ) {
+        writeChatKeyStateUnlocked(homeReal, cleanScope, {
+          ...prevState,
+          lastKeyGen: nextKeyGen,
+          minKeyGen: effectiveMin,
+          blocked: prevState.blocked,
+          unverified: true,
+          unverifiedOp: 'write',
+          unverifiedErrorCode: 'VAULT_WRITE_UNVERIFIED',
+          unverifiedError: 'External vault readback did not match written chat_api_key_bundle.',
+        });
+        throw makeError(
+          'VAULT_WRITE_UNVERIFIED',
+          'External vault readback did not match written chat_api_key_bundle; push remains blocked.',
+        );
+      }
+
+      // 4. Verified! Clear unverified flag and unblock push gate for this scope.
+      writeChatKeyStateUnlocked(homeReal, cleanScope, {
+        ...prevState,
+        lastKeyGen: nextKeyGen,
+        minKeyGen: effectiveMin,
+        blocked: false,
+        blockedReason: '',
+        unverified: false,
+        unverifiedOp: '',
+        unverifiedErrorCode: '',
+        unverifiedError: '',
+      });
+
+      // 5. Best-effort cleanup of legacy split keys (does not compromise verified v2 bundle)
+      try { await provider.deleteSecret('chat_api_key'); } catch {}
       try { await provider.deleteSecret('chat_api_key_origin'); } catch {}
     }
-    await provider.setSecret('chat_api_key', val);
-  }
-  return { ok: true, scope: cleanScope, configured: true, ...(keyOrigin ? { keyOrigin } : {}) };
-}
 
-async function clearChatApiKey({ pluginHome, scope = DEFAULT_VAULT_SCOPE, passphrase } = {}) {
-  const cleanScope = validateVaultScope(scope, { allowDefault: true });
-  const { provider, exists } = resolveChatKeyVaultProvider({
-    pluginHome,
-    scope: cleanScope,
-    passphrase,
-    autoInitMasterKey: false,
+    return {
+      ok: true,
+      scope: cleanScope,
+      configured: true,
+      exists: true,
+      pushable: true,
+      needsResave: false,
+      keyGen: nextKeyGen,
+      keyOrigin: { provider: cleanProvider, baseUrl: resolvedBase },
+    };
   });
-  if (exists && provider) {
-    if (typeof provider.setSecrets === 'function') {
-      await provider.setSecrets({}, { deleteKeys: ['chat_api_key', 'chat_api_key_origin'] });
-    } else {
-      await provider.deleteSecret('chat_api_key');
-      try { await provider.deleteSecret('chat_api_key_origin'); } catch {}
-    }
-  }
-  return { ok: true, scope: cleanScope, configured: false };
 }
 
-async function getChatApiKeyStatus({ pluginHome, scope = DEFAULT_VAULT_SCOPE, passphrase } = {}) {
+async function clearChatApiKey({
+  pluginHome,
+  scope = DEFAULT_VAULT_SCOPE,
+  minKeyGen = 0,
+  reason = 'key-cleared',
+  passphrase,
+  initOpId,
+  generation,
+  leaseToken,
+} = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
-  try {
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: true }, async ({ homeReal }) => {
+    if (cleanScope !== DEFAULT_VAULT_SCOPE) {
+      const { doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+      if (doc && doc.initState === 'pending') {
+        assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+      }
+    }
+
+    const prevState = readChatKeyState({ pluginHome: homeReal, scope: cleanScope });
+    const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
+    const nextMinKeyGen = Math.max(prevState.lastKeyGen || 0, prevState.minKeyGen || 0, callerMin) + 1;
+
+    // Step 1: Persist blocked=true + bumped minKeyGen + unverified clear state BEFORE calling backend!
+    // Even if the process crashes right now or DELETE returns 503, old bundles remain permanently blocked on restart.
+    const scopeDirPath = resolveConfinedPluginPath(homeReal, path.join('vaults', cleanScope), { allowedSubdir: 'vaults' }).candidate;
+    if (cleanScope === DEFAULT_VAULT_SCOPE || fs.existsSync(scopeDirPath)) {
+      writeChatKeyStateUnlocked(homeReal, cleanScope, {
+        ...prevState,
+        minKeyGen: nextMinKeyGen,
+        blocked: true,
+        blockedReason: reason || 'key-cleared',
+        unverified: true,
+        unverifiedOp: 'clear',
+        unverifiedErrorCode: 'VAULT_CLEAR_UNVERIFIED',
+        unverifiedError: 'AI key clear in progress or unverified.',
+      });
+    }
+
     const { provider, exists } = resolveChatKeyVaultProvider({
+      pluginHome: homeReal,
+      scope: cleanScope,
+      passphrase,
+      autoInitMasterKey: false,
+    });
+
+    if (exists && provider) {
+      if (provider.mode === 'file-encrypted' && typeof provider.setSecrets === 'function') {
+        await provider.setSecrets({}, { deleteKeys: [CHAT_KEY_BUNDLE_KEY, 'chat_api_key', 'chat_api_key_origin'] });
+      } else {
+        // Delete v2 bundle FIRST
+        try {
+          await provider.deleteSecret(CHAT_KEY_BUNDLE_KEY);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const code = err?.code || 'VAULT_CLEAR_FAILED';
+          writeChatKeyStateUnlocked(homeReal, cleanScope, {
+            ...prevState,
+            minKeyGen: nextMinKeyGen,
+            blocked: true,
+            blockedReason: reason || 'key-cleared',
+            unverified: true,
+            unverifiedOp: 'clear',
+            unverifiedErrorCode: code,
+            unverifiedError: `Failed to delete ${CHAT_KEY_BUNDLE_KEY}: ${msg}`,
+          });
+          throw makeError(code, `Failed to delete ${CHAT_KEY_BUNDLE_KEY}: ${msg}`);
+        }
+
+        // Next best-effort delete legacy chat_api_key & chat_api_key_origin; retain unverified error state if any fail!
+        const legacyErrors = [];
+        for (const legacyKey of ['chat_api_key', 'chat_api_key_origin']) {
+          try {
+            await provider.deleteSecret(legacyKey);
+          } catch (err) {
+            legacyErrors.push(`${legacyKey}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (legacyErrors.length > 0) {
+          const detail = `Deleted ${CHAT_KEY_BUNDLE_KEY} but failed to remove legacy key(s): ${legacyErrors.join('; ')}`;
+          writeChatKeyStateUnlocked(homeReal, cleanScope, {
+            ...prevState,
+            minKeyGen: nextMinKeyGen,
+            blocked: true,
+            blockedReason: reason || 'key-cleared',
+            unverified: true,
+            unverifiedOp: 'clear',
+            unverifiedErrorCode: 'VAULT_CLEAR_INCOMPLETE',
+            unverifiedError: detail,
+          });
+          throw makeError('VAULT_CLEAR_INCOMPLETE', detail);
+        }
+      }
+    }
+
+    // Confirmed clear succeeded: clear unverified flag while KEEPING blocked=true & minKeyGen bumped!
+    if (cleanScope === DEFAULT_VAULT_SCOPE || fs.existsSync(scopeDirPath)) {
+      writeChatKeyStateUnlocked(homeReal, cleanScope, {
+        ...prevState,
+        minKeyGen: nextMinKeyGen,
+        blocked: true,
+        blockedReason: reason || 'key-cleared',
+        unverified: false,
+        unverifiedOp: '',
+        unverifiedErrorCode: '',
+        unverifiedError: '',
+      });
+    }
+
+    return {
+      ok: true,
+      scope: cleanScope,
+      configured: false,
+      exists: false,
+      pushable: false,
+      blocked: true,
+      minKeyGen: nextMinKeyGen,
+    };
+  });
+}
+
+async function getChatApiKeyStatus({ pluginHome, scope = DEFAULT_VAULT_SCOPE, minKeyGen = 0, passphrase } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const keyState = readChatKeyState({ pluginHome, scope: cleanScope });
+  const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
+  const effectiveMin = Math.max(keyState.minKeyGen || 0, callerMin);
+
+  let resolved;
+  try {
+    resolved = resolveChatKeyVaultProvider({
       pluginHome,
       scope: cleanScope,
       passphrase,
       autoInitMasterKey: false,
     });
-    if (!exists || !provider) {
-      return { ok: true, scope: cleanScope, configured: false };
-    }
-    let val = null;
-    let rawOrigin = null;
-    if (typeof provider.getSecrets === 'function') {
-      const pair = await provider.getSecrets(['chat_api_key', 'chat_api_key_origin']);
-      val = pair.chat_api_key;
-      rawOrigin = pair.chat_api_key_origin;
-    } else {
-      val = await provider.getSecret('chat_api_key');
-      rawOrigin = val ? await provider.getSecret('chat_api_key_origin').catch(() => null) : null;
-    }
-    const configured = Boolean(typeof val === 'string' && val.trim().length > 0);
-    const keyOrigin = configured ? parseChatKeyOrigin(rawOrigin) : null;
-    return { ok: true, scope: cleanScope, configured, ...(keyOrigin ? { keyOrigin } : {}) };
   } catch (err) {
-    if (cleanScope !== DEFAULT_VAULT_SCOPE) throw err;
-    return { ok: true, scope: cleanScope, configured: false };
+    // NEVER collapse read/config errors into configured: false!
+    return {
+      ok: false,
+      scope: cleanScope,
+      exists: null,
+      pushable: false,
+      needsResave: false,
+      errorCode: err?.code || 'VAULT_READ_ERROR',
+      error: err instanceof Error ? err.message : String(err),
+      ...(keyState.unverified ? { unverified: true } : {}),
+      ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
+    };
   }
+
+  const { provider, exists } = resolved;
+  if (!exists || !provider) {
+    if (keyState.unverified) {
+      return {
+        ok: false,
+        scope: cleanScope,
+        exists: false,
+        pushable: false,
+        needsResave: true,
+        unverified: true,
+        errorCode: keyState.unverifiedErrorCode || 'VAULT_WRITE_UNVERIFIED',
+        error: keyState.unverifiedError || 'Vault write/clear state is unverified.',
+      };
+    }
+    return {
+      ok: true,
+      scope: cleanScope,
+      configured: false,
+      exists: false,
+      pushable: false,
+      needsResave: false,
+      ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
+    };
+  }
+
+  // 1. Read v2 single-key bundle strictly first
+  let bundleRead;
+  try {
+    bundleRead = await provider.readSecretStrict(CHAT_KEY_BUNDLE_KEY);
+  } catch (err) {
+    // Real read/backend/decrypt error: NEVER fall back to legacy chat_api_key and NEVER collapse to configured: false!
+    return {
+      ok: false,
+      scope: cleanScope,
+      exists: null,
+      pushable: false,
+      needsResave: false,
+      errorCode: err?.code || 'VAULT_READ_ERROR',
+      error: err instanceof Error ? err.message : String(err),
+      ...(keyState.unverified ? { unverified: true } : {}),
+      ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
+    };
+  }
+
+  if (bundleRead.state === 'found') {
+    let bundle;
+    try {
+      bundle = parseAndValidateChatBundle(bundleRead.value);
+    } catch (err) {
+      return {
+        ok: false,
+        scope: cleanScope,
+        exists: true,
+        pushable: false,
+        needsResave: true,
+        errorCode: err?.code || 'VAULT_CORRUPT_BUNDLE',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    if (keyState.unverified) {
+      return {
+        ok: false,
+        scope: cleanScope,
+        exists: true,
+        pushable: false,
+        needsResave: true,
+        unverified: true,
+        keyGen: bundle.keyGen,
+        errorCode: keyState.unverifiedErrorCode || 'VAULT_WRITE_UNVERIFIED',
+        error: keyState.unverifiedError || 'Vault write/clear state is unverified.',
+      };
+    }
+    if (keyState.blocked || bundle.keyGen < effectiveMin) {
+      return {
+        ok: true,
+        scope: cleanScope,
+        configured: false,
+        exists: true,
+        pushable: false,
+        needsResave: true,
+        blocked: true,
+        keyGen: bundle.keyGen,
+        minKeyGen: effectiveMin,
+        errorCode: 'CHAT_KEY_PUSH_BLOCKED',
+      };
+    }
+    return {
+      ok: true,
+      scope: cleanScope,
+      configured: true,
+      exists: true,
+      pushable: true,
+      needsResave: false,
+      keyGen: bundle.keyGen,
+      keyOrigin: { provider: bundle.provider, baseUrl: bundle.baseUrl },
+    };
+  }
+
+  // 2. ONLY when chat_api_key_bundle is explicitly 'missing' do we inspect legacy chat_api_key!
+  let legacyRead;
+  try {
+    legacyRead = await provider.readSecretStrict('chat_api_key');
+  } catch (err) {
+    return {
+      ok: false,
+      scope: cleanScope,
+      exists: null,
+      pushable: false,
+      needsResave: false,
+      errorCode: err?.code || 'VAULT_READ_ERROR',
+      error: err instanceof Error ? err.message : String(err),
+      ...(keyState.unverified ? { unverified: true } : {}),
+    };
+  }
+
+  if (legacyRead.state === 'found') {
+    if (keyState.unverified) {
+      return {
+        ok: false,
+        scope: cleanScope,
+        configured: false,
+        exists: true,
+        pushable: false,
+        needsResave: true,
+        unverified: true,
+        errorCode: keyState.unverifiedErrorCode || 'VAULT_WRITE_UNVERIFIED',
+        error: keyState.unverifiedError || 'Vault write/clear state is unverified.',
+        ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
+      };
+    }
+    // Legacy split chat_api_key without v2 bundle is NEVER pushable — require re-save upgrade!
+    return {
+      ok: true,
+      scope: cleanScope,
+      configured: true,
+      exists: true,
+      pushable: false,
+      needsResave: true,
+      errorCode: 'CHAT_KEY_ORIGIN_UNVERIFIED',
+      ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
+    };
+  }
+
+  if (keyState.unverified) {
+    return {
+      ok: false,
+      scope: cleanScope,
+      exists: false,
+      pushable: false,
+      needsResave: true,
+      unverified: true,
+      errorCode: keyState.unverifiedErrorCode || 'VAULT_WRITE_UNVERIFIED',
+      error: keyState.unverifiedError || 'Vault write/clear state is unverified.',
+    };
+  }
+
+  return {
+    ok: true,
+    scope: cleanScope,
+    configured: false,
+    exists: false,
+    pushable: false,
+    needsResave: false,
+    ...(keyState.blocked ? { blocked: true, minKeyGen: effectiveMin } : {}),
+  };
 }
 
-async function readChatApiKeyWithOriginInternal({ pluginHome, scope = DEFAULT_VAULT_SCOPE, passphrase } = {}) {
+async function readChatApiKeyWithOriginInternal({ pluginHome, scope = DEFAULT_VAULT_SCOPE, minKeyGen = 0, passphrase } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  const keyState = readChatKeyState({ pluginHome, scope: cleanScope });
+  const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
+  const effectiveMin = Math.max(keyState.minKeyGen || 0, callerMin);
+
+  if (keyState.unverified) {
+    throw makeError(
+      keyState.unverifiedErrorCode || 'VAULT_WRITE_UNVERIFIED',
+      keyState.unverifiedError || `Vault chat key state for scope '${cleanScope}' is unverified; refusing push.`,
+    );
+  }
+  if (keyState.blocked) {
+    throw makeError(
+      'CHAT_KEY_PUSH_BLOCKED',
+      `AI key push gate is blocked for scope '${cleanScope}' (${keyState.blockedReason || 'key-cleared'}); save a verified new key to re-enable.`,
+    );
+  }
+
   const { provider, exists } = resolveChatKeyVaultProvider({
     pluginHome,
     scope: cleanScope,
     passphrase,
     autoInitMasterKey: false,
   });
-  if (!exists || !provider) return { apiKey: '', origin: null };
-  let val = null;
-  let rawOrigin = null;
-  if (typeof provider.getSecrets === 'function') {
-    const pair = await provider.getSecrets(['chat_api_key', 'chat_api_key_origin']);
-    val = pair.chat_api_key;
-    rawOrigin = pair.chat_api_key_origin;
-  } else {
-    val = await provider.getSecret('chat_api_key');
-    rawOrigin = val ? await provider.getSecret('chat_api_key_origin').catch(() => null) : null;
+  if (!exists || !provider) {
+    return { apiKey: '', origin: null, keyGen: 0, state: 'missing' };
   }
-  const apiKey = typeof val === 'string' && val.trim() ? val.trim() : '';
-  if (!apiKey) return { apiKey: '', origin: null };
-  return { apiKey, origin: parseChatKeyOrigin(rawOrigin) };
+
+  // Strictly read v2 single-key bundle first; real backend/decrypt errors propagate untouched!
+  const bundleRead = await provider.readSecretStrict(CHAT_KEY_BUNDLE_KEY);
+  if (bundleRead.state === 'found') {
+    const bundle = parseAndValidateChatBundle(bundleRead.value);
+    if (bundle.keyGen < effectiveMin) {
+      throw makeError(
+        'CHAT_KEY_PUSH_BLOCKED',
+        `Saved chat_api_key_bundle keyGen (${bundle.keyGen}) is older than required minKeyGen (${effectiveMin}) in scope '${cleanScope}'; refusing stale key push.`,
+      );
+    }
+    return {
+      apiKey: bundle.apiKey,
+      origin: { provider: bundle.provider, baseUrl: bundle.baseUrl },
+      keyGen: bundle.keyGen,
+      state: 'found',
+    };
+  }
+
+  // ONLY when v2 bundle is explicitly missing: check legacy chat_api_key and unconditionally refuse push!
+  const legacyRead = await provider.readSecretStrict('chat_api_key');
+  if (legacyRead.state === 'found') {
+    throw makeError(
+      'CHAT_KEY_ORIGIN_UNVERIFIED',
+      `SECURITY REFUSAL: Vault scope '${cleanScope}' contains a legacy split chat_api_key without a v2 chat_api_key_bundle; re-save the API key once to upgrade before pushing.`,
+    );
+  }
+  return { apiKey: '', origin: null, keyGen: 0, state: 'missing' };
 }
 
-async function readChatApiKeyInternal({ pluginHome, scope = DEFAULT_VAULT_SCOPE, passphrase } = {}) {
-  const { apiKey } = await readChatApiKeyWithOriginInternal({ pluginHome, scope, passphrase });
+async function readChatApiKeyInternal({ pluginHome, scope = DEFAULT_VAULT_SCOPE, minKeyGen = 0, passphrase } = {}) {
+  const { apiKey } = await readChatApiKeyWithOriginInternal({ pluginHome, scope, minKeyGen, passphrase });
   return apiKey;
 }
 
@@ -2279,12 +4103,18 @@ module.exports = {
   DEFAULT_PLUGIN_HOME_DIRNAME,
   DEFAULT_VAULT_PROVIDER,
   DEFAULT_VAULT_SCOPE,
+  DEFAULT_PLUGIN_VERSION,
+  CHAT_KEY_BUNDLE_KEY,
+  PROTECTED_CHAT_SECRET_KEYS,
   KNOWN_SECRET_KEYS,
   ISOLATED_SCOPE_RE,
   CHAT_PROVIDER_DEFAULT_BASE_URLS,
+  validateStrictAiBaseUrl,
   isValidHttpBaseUrl,
   normalizeOriginBaseUrl,
   resolveDefaultProviderBaseUrl,
+  normalizeSecretKey,
+  assertNotProtectedChatKey,
   validateSecretKey,
   validateVaultScope,
   deriveVaultScopeSlug,
@@ -2293,19 +4123,32 @@ module.exports = {
   resolvePluginHomePath,
   resolveConfinedPluginPath,
   assertLoopbackVaultEndpoint,
+  isPidDead,
+  withVaultScopeLock,
+  acquireInitLease,
+  releaseInitLease,
+  assertPendingScopeOwnership,
+  inspectInitScope,
   initPluginHome,
   syncPluginProfiles,
   loadProviderDescriptor,
   createVaultProvider,
   initVaultScope,
+  prepareInitSecrets,
+  updateInitJournal,
+  markScopeReady,
+  rollbackVaultScope,
   setScopeSecret,
   deleteScopeSecret,
   deleteVaultScope,
+  deleteVaultScopeManual,
   listVaultScopes,
   encryptVaultMap,
   decryptVaultEnvelope,
   redactVaultSummary,
   getPluginHomeStatus,
+  parseAndValidateChatBundle,
+  readChatKeyState,
   setChatApiKey,
   clearChatApiKey,
   getChatApiKeyStatus,

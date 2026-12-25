@@ -52,7 +52,10 @@
       "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。"
     },
     "clouddive_browser": {
-      "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。关闭网页标签页优先使用 action='close_tab'，严禁用 clouddive_exec 强杀整个 Chrome 进程以免破坏 CDP 9222 自动化通道。截图会自动入库供 Cindy 原生预览。"
+      "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。关闭网页标签页优先使用 action='close_tab'，严禁用 clouddive_exec 强杀整个 Chrome 进程以免破坏 CDP 9222 自动化通道。全局继承档案（非隔离 Vault，含默认档与继承全局的非默认档）的截图会自动入库供 Cindy 原生预览；隔离 Vault 域按安全隔离边界跳过宿主自动入库。"
+    },
+    "clouddive_manage": {
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档，支持指定 sn）、down（存档并销毁实例，支持 sn/all/branch 与 allowSkippedSave，默认 false 仅放行 skipped 保存分支、真实保存失败仍中止）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。"
     }
   }
 }

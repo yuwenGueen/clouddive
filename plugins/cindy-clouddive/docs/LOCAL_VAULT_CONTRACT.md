@@ -1,4 +1,4 @@
-# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.5)
+# CloudDive Cindy Plugin — Local Directory & Multi-Scope VaultProvider Contract (v0.5.6)
 
 # CloudDive 插件独立本机目录与多隔离 Vault 域接入契约
 
@@ -40,7 +40,7 @@ This document specifies the standalone local filesystem layout of the **CloudDiv
 {
   "schemaVersion": 2,
   "pluginId": "clouddive",
-  "pluginVersion": "0.5.5",
+  "pluginVersion": "0.5.6",
   "defaultVaultScope": "default",
   "activeVaultProvider": "cindy-vault",
   "layout": {
@@ -152,6 +152,7 @@ The global `default` scope **always defaults to `cindy-vault`**. Isolated scopes
 
 - **Loopback-only enforcement**: `endpoint` hostname MUST be `127.0.0.1`, `localhost`, or `[::1]` (`VAULT_LOOPBACK_REQUIRED`).
 - **Redirects forbidden**: Any `3xx` response fails closed (`VAULT_REDIRECT_FORBIDDEN`).
+- **Single-key atomic replacement contract (v0.5.6+)**: `local-http` and `exec-bridge` backends store AI model credentials as a single atomic JSON key **`chat_api_key_bundle`** (`{"v":2,"keyGen":<int>,"apiKey":"...","provider":"...","baseUrl":"..."}`) and MUST provide atomic single-key full-value replacement semantics. Before writing or clearing `chat_api_key_bundle`, `vault-provider.cjs` persists an unverified state in `vaults/<scope>/.chat-key-state.json` (`0600`, non-secret) and clears it ONLY after exact readback verification matches; failed/timed-out writes or readback mismatches fail closed with `VAULT_WRITE_UNVERIFIED` and block outbound pushes across restarts. Cross-Worker scope serialization locks and active initialization leases reside under `vaults/.locks/` (`<scope>.lock` and `<scope>.init-lease.json`, `0600`).
 
 ### Mode D: `local-vault` → `exec-bridge` (Allowlisted Local Adapter Binary, Off by Default)
 

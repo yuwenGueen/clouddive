@@ -1,5 +1,5 @@
 /* global fetch, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.5
+// CloudDive Cindy Plugin Settings v0.5.6
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const deriveScopeSlug = shared.deriveScopeSlug;
@@ -443,6 +443,7 @@
   };
   let toastTimer = null;
   let setAiKeyConfigured = false;
+  let setAiKeyMeta = { exists: false, pushable: false, needsResave: false, unverified: false, blocked: false, errorCode: '', error: '' };
   const AI_PROVIDER_DEFAULTS = {
     qwen: { model: 'qwen-plus', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
     deepseek: { model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' },
@@ -782,12 +783,17 @@
       if (prov === 'cnb') {
         pill.className = 'cd-pill cd-pill-ok';
         pill.textContent = pack.pill_ai_key_cnb;
+      } else if (setAiKeyMeta.errorCode && (setAiKeyMeta.unverified || setAiKeyMeta.needsResave || setAiKeyMeta.blocked || !setAiKeyMeta.pushable)) {
+        pill.className = 'cd-pill cd-pill-warn';
+        pill.textContent = isZh()
+          ? `需重新保存 (${setAiKeyMeta.errorCode})`
+          : `Re-save required (${setAiKeyMeta.errorCode})`;
       } else {
         pill.className = `cd-pill ${setAiKeyConfigured ? 'cd-pill-ok' : ''}`;
         pill.textContent = setAiKeyConfigured ? pack.pill_ai_key_set : pack.pill_ai_key_unset;
       }
     }
-    if (clearBtn) clearBtn.hidden = !setAiKeyConfigured;
+    if (clearBtn) clearBtn.hidden = !(setAiKeyConfigured || setAiKeyMeta.exists || setAiKeyMeta.unverified);
   }
 
   async function refreshSetAiStatus() {
@@ -795,6 +801,15 @@
       const res = await rpcCall('ui/get_ai_config', {}, 15000);
       if (res && res.ok) {
         setAiKeyConfigured = Boolean(res.keyConfigured);
+        setAiKeyMeta = {
+          exists: Boolean(res.exists),
+          pushable: Boolean(res.pushable),
+          needsResave: Boolean(res.needsResave),
+          unverified: Boolean(res.unverified),
+          blocked: Boolean(res.blocked),
+          errorCode: String(res.errorCode || ''),
+          error: String(res.error || ''),
+        };
         if (res.global_ai && typeof res.global_ai === 'object') {
           kvState.global_ai = res.global_ai;
         }

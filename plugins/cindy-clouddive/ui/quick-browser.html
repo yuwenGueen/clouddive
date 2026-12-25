@@ -584,7 +584,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.5.5' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.5.6' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -650,7 +650,12 @@
     });
     saveBtn.addEventListener('click', () => {
       const s = tr();
-      void runAction({ action: 'save', profile: selectedProfileId }, s.saving, s.doneSaved, 180_000);
+      void runAction(
+        { action: 'save', profile: selectedProfileId, ...(activeWorkspaceSn ? { sn: activeWorkspaceSn } : {}) },
+        s.saving,
+        s.doneSaved,
+        180_000,
+      );
     });
     downBtn.addEventListener('click', () => {
       const s = tr();

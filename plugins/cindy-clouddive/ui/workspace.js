@@ -1,5 +1,5 @@
 /* global fetch, document, window */
-// CloudDive Cindy Plugin Workspace Console v0.5.5
+// CloudDive Cindy Plugin Workspace Console v0.5.6
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
@@ -830,7 +830,7 @@
           btnSave.disabled = true;
           btnSave.textContent = p.btn_saving;
           try {
-            await rpcCall('ui/save', { profile: item.id }, 180000);
+            await rpcCall('ui/save', { profile: item.id, ...(ws?.sn ? { sn: ws.sn } : {}) }, 180000);
             showBanner(p.banner_saved(item.id), 'ok');
             await refreshStatuses();
           } catch (err) {

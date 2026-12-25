@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.5 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
+// CloudDive Cindy Plugin Panel v0.5.6 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const CHANNEL_NAME = shared.CHANNEL_NAME || 'clouddive-plugin-v1';
@@ -625,6 +625,7 @@
   let scrollTimer = null;
   let vaultScopeManuallyEdited = false;
   let globalAiKeyConfigured = false;
+  let globalAiKeyMeta = { exists: false, pushable: false, needsResave: false, unverified: false, blocked: false, errorCode: '', error: '' };
   const discoveryGuard = shared.createRequestGuard();
   const inspectGuard = shared.createRequestGuard();
   const AI_PROVIDER_DEFAULTS = {
@@ -1892,12 +1893,17 @@
       if (prov === 'cnb') {
         pill.className = 'cd-badge cd-badge-ok';
         pill.textContent = p.pill_ai_key_cnb;
+      } else if (globalAiKeyMeta.errorCode && (globalAiKeyMeta.unverified || globalAiKeyMeta.needsResave || globalAiKeyMeta.blocked || !globalAiKeyMeta.pushable)) {
+        pill.className = 'cd-badge cd-badge-warn';
+        pill.textContent = isZh()
+          ? `需重新保存 (${globalAiKeyMeta.errorCode})`
+          : `Re-save required (${globalAiKeyMeta.errorCode})`;
       } else {
         pill.className = `cd-badge ${globalAiKeyConfigured ? 'cd-badge-ok' : ''}`;
         pill.textContent = globalAiKeyConfigured ? p.pill_ai_key_set : p.pill_ai_key_unset;
       }
     }
-    if (clearBtn) clearBtn.hidden = !globalAiKeyConfigured;
+    if (clearBtn) clearBtn.hidden = !(globalAiKeyConfigured || globalAiKeyMeta.exists || globalAiKeyMeta.unverified);
   }
 
   function syncPrefsForm() {
@@ -2236,6 +2242,15 @@
       const res = await rpcCall('ui/get_ai_config', {}, 15000);
       if (res && res.ok) {
         globalAiKeyConfigured = Boolean(res.keyConfigured);
+        globalAiKeyMeta = {
+          exists: Boolean(res.exists),
+          pushable: Boolean(res.pushable),
+          needsResave: Boolean(res.needsResave),
+          unverified: Boolean(res.unverified),
+          blocked: Boolean(res.blocked),
+          errorCode: String(res.errorCode || ''),
+          error: String(res.error || ''),
+        };
         if (res.global_ai && typeof res.global_ai === 'object') {
           kvState.global_ai = res.global_ai;
         }
@@ -2595,12 +2610,13 @@
       const prof = getActiveProfile();
       const btn = $('btn-act-save');
       if (!prof || !btn) return;
+      const activeWs = Array.isArray(prof.workspaces) && prof.workspaces.length > 0 ? prof.workspaces[0] : null;
       const p = pack();
       const titleEl = btn.querySelector('.cd-tile-title');
       btn.disabled = true;
       if (titleEl) titleEl.textContent = p.act_saving;
       try {
-        await rpcCall('ui/save', { profile: prof.id }, 180000);
+        await rpcCall('ui/save', { profile: prof.id, ...(activeWs?.sn ? { sn: activeWs.sn } : {}) }, 180000);
         showNotice(p.msg_saved(prof.label || prof.id), 'ok');
         await refreshStatuses();
       } catch (err) {
