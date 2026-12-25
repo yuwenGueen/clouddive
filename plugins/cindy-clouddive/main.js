@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.12
+// CloudDive Cindy Plugin Brain v0.5.13
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.12';
+const PLUGIN_VERSION = '0.5.13';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -4565,7 +4565,7 @@ function hasFullHostFenceCapabilities(rm) {
 
 async function revokeHostManagedChatOnGateway(
   baseUrl,
-  { callId, vaultScope = '', revokeFence = null, knownRuntimeMode = null } = {},
+  { callId, vaultScope = '', revokeFence = null, knownRuntimeMode = null, precheckedModeSnap = null } = {},
 ) {
   // HARD RULE: Automatic/sync revocation paths MUST NEVER send unfenced { clearHostManaged: true }!
   const parsedFence = parseAndNormalizeRevokeFence(revokeFence);
@@ -4581,14 +4581,22 @@ async function revokeHostManagedChatOnGateway(
   const cleanFence = parsedFence.revokeFence;
 
   // Dual capability pre-check: gateway MUST declare BOTH scopedHostKeyFence=true AND monotonicRevokeWatermarks=true!
+  // Reuse caller-supplied precheckedModeSnap (from executeLockedInstanceSync's single GET /runtime/mode) when provided so
+  // capability pre-check and baseline establishment NEVER issue duplicate GET /runtime/mode requests.
   let supported = hasFullHostFenceCapabilities(knownRuntimeMode);
   let capStatus = 0;
   let checkedRuntimeMode = knownRuntimeMode;
   if (!supported) {
-    const snap = await readRuntimeModeSnapshotFromGateway(baseUrl, { callId, vaultScope });
-    capStatus = snap?.status || 0;
-    checkedRuntimeMode = snap?.runtimeMode || null;
-    supported = hasFullHostFenceCapabilities(checkedRuntimeMode);
+    if (precheckedModeSnap && typeof precheckedModeSnap === 'object') {
+      capStatus = precheckedModeSnap.status || 0;
+      checkedRuntimeMode = precheckedModeSnap.runtimeMode || null;
+      supported = hasFullHostFenceCapabilities(checkedRuntimeMode);
+    } else {
+      const snap = await readRuntimeModeSnapshotFromGateway(baseUrl, { callId, vaultScope });
+      capStatus = snap?.status || 0;
+      checkedRuntimeMode = snap?.runtimeMode || null;
+      supported = hasFullHostFenceCapabilities(checkedRuntimeMode);
+    }
   }
   if (!supported) {
     return {
@@ -4793,20 +4801,14 @@ async function revokeHostManagedChatOnRunningProfiles(
         unrevokedOffline.push({ profile: p.id, sn: anomSn, repo: p.repo, reason: 'coverage-anomaly' });
       }
       if (running.length === 0) {
-        if (paginationComplete === true) {
-          if (offlineSns.length > 0) {
-            for (const offSn of offlineSns) {
-              unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
-            }
-          } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
-            unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
-          }
-        }
-        // If all targets of a targeted obligation reached terminal deleted/removed and coverageComplete === true, allow finalization!
+        // First settle eligible obligations under coverageComplete === true, then summarize unrevokedOffline strictly
+        // from actually unsettled obligations / offline instances!
+        let attemptedEmptyRunningSettle = false;
         if (paginationComplete === true && coverageComplete === true && deletedSns.length > 0) {
           for (const ob of matchingListObs) {
             if (!preListEligibleObs.has(`${p.id}:${ob.id}:${ob.gen}`)) continue;
             if (ob.fenceInvalid || ob.legacyPartialMissingSourceInjectSeq) continue;
+            attemptedEmptyRunningSettle = true;
             try {
               await finalizeObligationInKv(p.id, ob.id, ob.gen, {
                 hasOfflineUnrevoked,
@@ -4820,6 +4822,35 @@ async function revokeHostManagedChatOnRunningProfiles(
               });
             } catch (kvErr) {
               recordSettlementError(p.id, '', kvErr);
+            }
+          }
+        }
+        if (paginationComplete === true) {
+          let remainingObsAfterSettle = matchingListObs;
+          if (attemptedEmptyRunningSettle) {
+            try {
+              const postSettleCfg = await readKvConfig();
+              const postObs = getProfileObligations(postSettleCfg, p.id);
+              remainingObsAfterSettle = expectedList
+                ? postObs.filter((ob) => expectedList.some((e) => e.id === ob.id && e.gen === ob.gen))
+                : postObs.filter((ob) => !onlyScope || onlyScope === 'all' || ob.scope === onlyScope);
+            } catch (kvErr) {
+              recordSettlementError(p.id, '', kvErr);
+            }
+          }
+          if (offlineSns.length > 0) {
+            for (const offSn of offlineSns) {
+              const stillUnrevoked =
+                matchingListObs.length === 0 || remainingObsAfterSettle.some((ob) => isObligationPendingForSn(ob, offSn));
+              if (stillUnrevoked) {
+                unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+              }
+            }
+          } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
+            const hasUnsettledObligations = remainingObsAfterSettle.length > 0;
+            const noTerminalDeletedObserved = matchingListObs.length === 0 && deletedSns.length === 0;
+            if (hasUnsettledObligations || noTerminalDeletedObserved) {
+              unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
             }
           }
         }
@@ -5011,6 +5042,7 @@ async function revokeHostManagedChatOnRunningProfiles(
       if (
         err instanceof PluginError &&
         (err.code === 'KV_WRITE_FAILED' ||
+          err.code === 'KV_READ_FAILED' ||
           err.code === 'KV_LOCK_FAILED' ||
           err.code === 'KV_WRITE_CONFLICT' ||
           err.code === 'KV_WRITE_OUTCOME_UNKNOWN' ||
@@ -5418,23 +5450,23 @@ async function executeLockedInstanceSync(
   const vaultScope = getIsolatedVaultScope(target);
   const lockKey = buildInstanceLockKey(target, w.sn, w.baseUrl);
 
-  const rawBaseline =
+  const callerRawBaseline =
     baselineMode && typeof baselineMode === 'object'
       ? baselineMode
       : initialModeSnap && typeof initialModeSnap === 'object'
         ? initialModeSnap
         : null;
-  const immutableBaseline =
-    rawBaseline &&
-    rawBaseline.ok === true &&
-    isValidModeBootId(rawBaseline.modeBootId) &&
-    isValidModeEpoch(rawBaseline.modeEpoch)
+  const buildImmutableBaseline = (snap) =>
+    snap &&
+    snap.ok === true &&
+    isValidModeBootId(snap.modeBootId) &&
+    isValidModeEpoch(snap.modeEpoch)
       ? Object.freeze({
-          modeBootId: rawBaseline.modeBootId.trim(),
-          modeEpoch: rawBaseline.modeEpoch,
-          hostMode: rawBaseline.hostMode === 'hybrid' ? 'hybrid' : 'cloud',
-          chatPersistPolicy: rawBaseline.chatPersistPolicy === 'memory-only' ? 'memory-only' : 'default',
-          runtimeMode: rawBaseline.runtimeMode ? { ...rawBaseline.runtimeMode } : null,
+          modeBootId: snap.modeBootId.trim(),
+          modeEpoch: snap.modeEpoch,
+          hostMode: snap.hostMode === 'hybrid' ? 'hybrid' : 'cloud',
+          chatPersistPolicy: snap.chatPersistPolicy === 'memory-only' ? 'memory-only' : 'default',
+          runtimeMode: snap.runtimeMode ? { ...snap.runtimeMode } : null,
         })
       : null;
 
@@ -5450,9 +5482,10 @@ async function executeLockedInstanceSync(
       overlayRes = await syncAutoOverlayToGateway(w.baseUrl, latestCfg.auto_overlay !== false, overlayTarget, callId, vaultScope);
     }
 
-    let expectedEpoch = immutableBaseline
-      ? immutableBaseline.modeEpoch
-      : (isValidModeEpoch(expectedModeEpoch) ? expectedModeEpoch : null);
+    let rawBaseline = callerRawBaseline;
+    let immutableBaseline = buildImmutableBaseline(rawBaseline);
+    const baselineEstablishedFromCaller = Boolean(callerRawBaseline);
+    let expectedEpoch = immutableBaseline ? immutableBaseline.modeEpoch : null;
     let writeAndInjectBlocked = false;
     let blockCode = '';
     let blockError = '';
@@ -5473,8 +5506,8 @@ async function executeLockedInstanceSync(
       }
     };
 
-    const baselineMissing = Boolean(requireBaseline && !immutableBaseline);
-    if (baselineMissing) {
+    const baselineMissingFromCaller = Boolean((requireBaseline || baselineEstablishedFromCaller) && !immutableBaseline);
+    if (baselineMissingFromCaller) {
       latchBlock(
         'BASELINE_MODE_MISSING',
         rawBaseline?.error || 'BASELINE_MODE_MISSING: Pre-ticket runtimeMode baseline unavailable; aborting mode write and host injection.',
@@ -5485,6 +5518,10 @@ async function executeLockedInstanceSync(
     let fenceModeEpoch = isValidModeEpoch(expectedModeEpoch) ? expectedModeEpoch : undefined;
     let fenceHostMode = expectedHostMode;
     let observedModeSnap = rawBaseline;
+    let precheckedModeSnap = null;
+    let knownCapabilityRuntimeMode = hasFullHostFenceCapabilities(observedModeSnap?.runtimeMode)
+      ? observedModeSnap.runtimeMode
+      : null;
 
     let wantCloud = latestCfg.hybrid_mode_enabled === false;
     let allObs = getProfileObligations(latestCfg, freshTarget.id);
@@ -5546,6 +5583,31 @@ async function executeLockedInstanceSync(
       }
     }
 
+    // 1b. Establish immutableBaseline ONCE before first revocation or mode/AI write for entries that did not pass
+    //     a pre-ticket baselineMode (normal sync & preference sync), reusing the exact same GET /runtime/mode response
+    //     for dual capability pre-check with zero duplicate requests!
+    //     Missing/invalid modeBootId or modeEpoch immediately latches writeAndInjectBlocked = true (BASELINE_MODE_MISSING)
+    //     while still permitting independent fenced revocations and independent KV settlement!
+    if (!baselineEstablishedFromCaller && !immutableBaseline && (applicableObs.length > 0 || syncMode || syncAi)) {
+      const fetchedBaseline = await readRuntimeModeSnapshotFromGateway(w.baseUrl, { callId, vaultScope });
+      rawBaseline = fetchedBaseline;
+      observedModeSnap = fetchedBaseline;
+      precheckedModeSnap = fetchedBaseline;
+      if (hasFullHostFenceCapabilities(fetchedBaseline?.runtimeMode)) {
+        knownCapabilityRuntimeMode = fetchedBaseline.runtimeMode;
+      }
+      const frozen = buildImmutableBaseline(fetchedBaseline);
+      if (frozen) {
+        immutableBaseline = frozen;
+        expectedEpoch = immutableBaseline.modeEpoch;
+      } else {
+        latchBlock(
+          'BASELINE_MODE_MISSING',
+          fetchedBaseline?.error || 'BASELINE_MODE_MISSING: Runtime mode baseline unavailable; aborting mode write and host injection.',
+        );
+      }
+    }
+
     // 2. Execute ALL applicable obligations sequentially (invalid/partial/failed/settlement-error obligations latch block
     //    SYNCHRONOUSLY before any KV await and isolate KV errors per obligation, so remaining valid obligations STILL execute!).
     for (const ob of applicableObs) {
@@ -5577,8 +5639,12 @@ async function executeLockedInstanceSync(
             callId,
             vaultScope,
             revokeFence: ob.revokeFence,
-            knownRuntimeMode: observedModeSnap?.runtimeMode || null,
+            knownRuntimeMode: knownCapabilityRuntimeMode || observedModeSnap?.runtimeMode || null,
+            ...(precheckedModeSnap ? { precheckedModeSnap } : {}),
           });
+          if (hasFullHostFenceCapabilities(partialRv.runtimeMode)) {
+            knownCapabilityRuntimeMode = partialRv.runtimeMode;
+          }
           if (partialRv.runtimeMode && isValidModeBootId(partialRv.runtimeMode.modeBootId) && isValidModeEpoch(partialRv.runtimeMode.modeEpoch)) {
             observedModeSnap = {
               ok: true,
@@ -5619,9 +5685,13 @@ async function executeLockedInstanceSync(
         callId,
         vaultScope,
         revokeFence: ob.revokeFence,
-        knownRuntimeMode: observedModeSnap?.runtimeMode || null,
+        knownRuntimeMode: knownCapabilityRuntimeMode || observedModeSnap?.runtimeMode || null,
+        ...(precheckedModeSnap ? { precheckedModeSnap } : {}),
       });
 
+      if (hasFullHostFenceCapabilities(rv.runtimeMode)) {
+        knownCapabilityRuntimeMode = rv.runtimeMode;
+      }
       if (rv.runtimeMode && isValidModeBootId(rv.runtimeMode.modeBootId) && isValidModeEpoch(rv.runtimeMode.modeEpoch)) {
         observedModeSnap = {
           ok: true,
@@ -5732,31 +5802,36 @@ async function executeLockedInstanceSync(
       }
 
       // Non-stale with watermarkRecorded === true (covers both cleared: true AND effective no-op cleared: false!):
-      // Check baseline epoch continuity & latch synchronously BEFORE awaiting KV settlement!
+      // Unconditionally enforce strict continuous +1 continuity against immutableBaseline across ALL entries
+      // (opUp, normal sync, preference sync) BEFORE awaiting KV settlement!
       let stepAdvancedFence = false;
       let nextFenceBootId = '';
       let nextFenceModeEpoch = undefined;
-      if (immutableBaseline) {
-        const exactNextStep =
+      const exactNextStep = Boolean(
+        immutableBaseline !== null &&
           expectedEpoch !== null &&
+          expectedEpoch < Number.MAX_SAFE_INTEGER &&
           rv.modeBootId === immutableBaseline.modeBootId &&
-          rv.modeEpoch === expectedEpoch + 1;
-        if (!exactNextStep) {
+          rv.modeEpoch === expectedEpoch + 1,
+      );
+      if (!exactNextStep) {
+        if (!immutableBaseline) {
+          latchBlock(
+            'BASELINE_MODE_MISSING',
+            rawBaseline?.error || 'BASELINE_MODE_MISSING: Runtime mode baseline unavailable; aborting mode write and host injection.',
+          );
+        } else {
           latchBlock(
             'MODE_EPOCH_DRIFT_DURING_REVOKE',
             `Runtime mode drifted during revocation (baseline ${immutableBaseline.modeBootId}@${immutableBaseline.modeEpoch}, expected ${immutableBaseline.modeBootId}@${expectedEpoch !== null ? expectedEpoch + 1 : '?'}, got ${rv.modeBootId}@${rv.modeEpoch}).`,
             { conflict: true },
           );
-        } else {
-          expectedEpoch += 1;
-          stepAdvancedFence = true;
-          nextFenceBootId = rv.modeBootId;
-          nextFenceModeEpoch = expectedEpoch;
         }
       } else {
+        expectedEpoch += 1;
         stepAdvancedFence = true;
         nextFenceBootId = rv.modeBootId;
-        nextFenceModeEpoch = rv.modeEpoch;
+        nextFenceModeEpoch = expectedEpoch;
       }
 
       let settledInKv = false;
@@ -5836,14 +5911,27 @@ async function executeLockedInstanceSync(
 
     // Re-read latest /kv AFTER all obligations and BEFORE any mode write or host injection!
     // Re-verify zero applicable pending obligations remain in KV!
-    const postRevokeCfg = await readKvConfig();
-    const remainingPendingForSn = getApplicablePendingObligations(postRevokeCfg, freshTarget.id, w.sn);
-    if (remainingPendingForSn.length > 0) {
-      latchBlock(
-        'PENDING_REVOCATION_ACTIVE',
-        `Applicable pending revocation obligations (${remainingPendingForSn.map((o) => `${o.id}@${o.gen}`).join(', ')}) still remain in KV before mode write/injection.`,
-        { revokeFailedFlag: revokeFailed },
-      );
+    // P1-1: Wrap in try/catch so final GET /kv failure synchronously latches writeAndInjectBlocked=true,
+    // preserves all previously accumulated per-obligation settlementErrors, appends KV_READ_FAILED, and returns cleanly!
+    let postRevokeCfg = latestCfg;
+    try {
+      postRevokeCfg = await readKvConfig();
+      const remainingPendingForSn = getApplicablePendingObligations(postRevokeCfg, freshTarget.id, w.sn);
+      if (remainingPendingForSn.length > 0) {
+        latchBlock(
+          'PENDING_REVOCATION_ACTIVE',
+          `Applicable pending revocation obligations (${remainingPendingForSn.map((o) => `${o.id}@${o.gen}`).join(', ')}) still remain in KV before mode write/injection.`,
+          { revokeFailedFlag: revokeFailed },
+        );
+      }
+    } catch (kvReadErr) {
+      const readErrObj =
+        kvReadErr instanceof PluginError && kvReadErr.code
+          ? kvReadErr
+          : new PluginError('KV_READ_FAILED', kvReadErr instanceof Error ? kvReadErr.message : String(kvReadErr));
+      const { code, msg } = recordInstanceSettlementError(null, readErrObj);
+      revokeFailed = true;
+      latchBlock(code, msg, { revokeFailedFlag: true });
     }
 
     const effectiveWantCloud = postRevokeCfg.hybrid_mode_enabled === false;
@@ -5856,27 +5944,35 @@ async function executeLockedInstanceSync(
     let modeDriftBeforeWrite = false;
     let modeDriftBeforeWriteError = '';
 
-    // Non-revocation path with immutableBaseline: verify live GET /runtime/mode has NOT drifted since baselineMode!
+    // Non-revocation path with immutableBaseline:
+    //   - When caller supplied a pre-ticket baseline (opUp), re-verify live GET /runtime/mode has NOT drifted.
+    //   - When baseline was just established inside this lock (normal/preference sync), reuse it directly with 0 extra GETs.
     if (!anyRevokeAttempted && immutableBaseline && !writeAndInjectBlocked) {
-      const liveModeSnap = await readRuntimeModeSnapshotFromGateway(w.baseUrl, { callId, vaultScope });
-      if (!liveModeSnap?.ok) {
-        observedModeSnap = liveModeSnap;
-        modeDriftBeforeWrite = true;
-        modeDriftBeforeWriteError = liveModeSnap?.error || 'Failed to verify live runtime mode against initial baseline.';
-      } else if (
-        liveModeSnap.modeBootId !== immutableBaseline.modeBootId ||
-        liveModeSnap.modeEpoch !== immutableBaseline.modeEpoch
-      ) {
-        observedModeSnap = liveModeSnap;
-        modeDriftBeforeWrite = true;
-        modeDriftBeforeWriteError = `Runtime mode drifted before write (baseline ${immutableBaseline.modeBootId}@${immutableBaseline.modeEpoch}, current ${liveModeSnap.modeBootId}@${liveModeSnap.modeEpoch}).`;
+      if (baselineEstablishedFromCaller) {
+        const liveModeSnap = await readRuntimeModeSnapshotFromGateway(w.baseUrl, { callId, vaultScope });
+        if (!liveModeSnap?.ok) {
+          observedModeSnap = liveModeSnap;
+          modeDriftBeforeWrite = true;
+          modeDriftBeforeWriteError = liveModeSnap?.error || 'Failed to verify live runtime mode against initial baseline.';
+        } else if (
+          liveModeSnap.modeBootId !== immutableBaseline.modeBootId ||
+          liveModeSnap.modeEpoch !== immutableBaseline.modeEpoch
+        ) {
+          observedModeSnap = liveModeSnap;
+          modeDriftBeforeWrite = true;
+          modeDriftBeforeWriteError = `Runtime mode drifted before write (baseline ${immutableBaseline.modeBootId}@${immutableBaseline.modeEpoch}, current ${liveModeSnap.modeBootId}@${liveModeSnap.modeEpoch}).`;
+        } else {
+          observedModeSnap = liveModeSnap;
+          if (!isValidModeBootId(fenceBootId)) fenceBootId = immutableBaseline.modeBootId;
+          if (!isValidModeEpoch(fenceModeEpoch)) fenceModeEpoch = immutableBaseline.modeEpoch;
+        }
       } else {
-        observedModeSnap = liveModeSnap;
         if (!isValidModeBootId(fenceBootId)) fenceBootId = immutableBaseline.modeBootId;
         if (!isValidModeEpoch(fenceModeEpoch)) fenceModeEpoch = immutableBaseline.modeEpoch;
       }
     } else if (
       !writeAndInjectBlocked &&
+      (syncMode || syncAi) &&
       !observedModeSnap &&
       (!effectiveWantCloud || !isValidModeBootId(fenceBootId) || !isValidModeEpoch(fenceModeEpoch))
     ) {
@@ -5899,14 +5995,16 @@ async function executeLockedInstanceSync(
         observedModeSnap.modeEpoch > 0,
     );
 
+    const isLegacyMissingBaseline =
+      blockCode === 'BASELINE_MODE_MISSING' &&
+      Boolean(rawBaseline?.unsupportedImage || (rawBaseline?.legacyUnversionedMode && !hasFullHostFenceCapabilities(rawBaseline?.runtimeMode)));
+
     // 3. Mode sync:
     //   - NEVER send POST /runtime/mode if writeAndInjectBlocked is latched!
     //   - ALWAYS carry expectedBootId + expectedModeEpoch!
     let modeRes = null;
     if (syncMode) {
       if (writeAndInjectBlocked) {
-        const isLegacyMissingBaseline =
-          blockCode === 'BASELINE_MODE_MISSING' && Boolean(rawBaseline?.unsupportedImage || rawBaseline?.legacyUnversionedMode);
         modeRes = {
           synced: false,
           refused: !isLegacyMissingBaseline,
@@ -5975,8 +6073,6 @@ async function executeLockedInstanceSync(
       }
     } else if (syncAi) {
       if (writeAndInjectBlocked) {
-        const isLegacyMissingBaseline =
-          blockCode === 'BASELINE_MODE_MISSING' && Boolean(rawBaseline?.unsupportedImage || rawBaseline?.legacyUnversionedMode);
         modeRes = {
           synced: false,
           refused: !isLegacyMissingBaseline,
@@ -6047,8 +6143,6 @@ async function executeLockedInstanceSync(
     let aiRes = null;
     if (syncAi) {
       if (writeAndInjectBlocked) {
-        const isLegacyMissingBaseline =
-          blockCode === 'BASELINE_MODE_MISSING' && Boolean(rawBaseline?.unsupportedImage || rawBaseline?.legacyUnversionedMode);
         if (isLegacyMissingBaseline) {
           aiRes = {
             injected: false,
@@ -6217,22 +6311,16 @@ async function syncRunningProfilesHybridAndAi(
       if (running.length === 0) {
         if (paginationComplete === true) {
           skippedInstances.push({ profile: p.id, reason: 'offline' });
-          if (syncMode && freshInitCfg.hybrid_mode_enabled === false) {
-            if (offlineSns.length > 0) {
-              for (const offSn of offlineSns) {
-                unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
-              }
-            } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
-              unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
-            }
-          }
         }
-        // P1-1: Even when running.length === 0 (e.g. only deleted B, no online A), settle pre-list eligible obligations
-        // under coverageComplete === true via finalizeObligationInKv without relaxing preListEligibleObs!
+        // P1-1 / P1-2: First settle pre-list eligible obligations under coverageComplete === true via finalizeObligationInKv
+        // (even when running.length === 0, e.g. only deleted B), THEN summarize unrevokedOffline strictly from actually
+        // unsettled obligations / offline instances so fully settled cloud-mode deleted-B profiles never emit SN-less placeholders!
+        let attemptedEmptyRunningSettle = false;
         if (paginationComplete === true && coverageComplete === true && deletedSns.length > 0) {
           for (const ob of startObs) {
             if (!preListEligibleObs.has(`${p.id}:${ob.id}:${ob.gen}`)) continue;
             if (ob.fenceInvalid || ob.legacyPartialMissingSourceInjectSeq) continue;
+            attemptedEmptyRunningSettle = true;
             try {
               await finalizeObligationInKv(p.id, ob.id, ob.gen, {
                 hasOfflineUnrevoked,
@@ -6251,6 +6339,37 @@ async function syncRunningProfilesHybridAndAi(
               errors.push(`${p.id} (settlement): ${msg}`);
               failedInstances.push({ profile: p.id, kind: 'settlement', code, error: msg });
               failedRevocations.push({ profile: p.id, code, error: msg });
+            }
+          }
+        }
+        if (paginationComplete === true && syncMode && freshInitCfg.hybrid_mode_enabled === false) {
+          let remainingObsAfterSettle = startObs;
+          if (attemptedEmptyRunningSettle) {
+            try {
+              const postSettleCfg = await readKvConfig();
+              remainingObsAfterSettle = getProfileObligations(postSettleCfg, p.id);
+            } catch (kvErr) {
+              const msg = kvErr instanceof Error ? kvErr.message : String(kvErr);
+              const code = kvErr instanceof PluginError ? kvErr.code : 'KV_READ_FAILED';
+              settlementErrors.push({ profile: p.id, code, error: msg });
+              errors.push(`${p.id} (settlement): ${msg}`);
+              failedInstances.push({ profile: p.id, kind: 'settlement', code, error: msg });
+              failedRevocations.push({ profile: p.id, code, error: msg });
+            }
+          }
+          if (offlineSns.length > 0) {
+            for (const offSn of offlineSns) {
+              const stillUnrevoked =
+                startObs.length === 0 || remainingObsAfterSettle.some((ob) => isObligationPendingForSn(ob, offSn));
+              if (stillUnrevoked) {
+                unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+              }
+            }
+          } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
+            const hasUnsettledObligations = remainingObsAfterSettle.length > 0;
+            const noTerminalDeletedObserved = startObs.length === 0 && deletedSns.length === 0;
+            if (hasUnsettledObligations || noTerminalDeletedObserved) {
+              unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
             }
           }
         }
@@ -6441,6 +6560,7 @@ async function syncRunningProfilesHybridAndAi(
       if (
         err instanceof PluginError &&
         (err.code === 'KV_WRITE_FAILED' ||
+          err.code === 'KV_READ_FAILED' ||
           err.code === 'KV_LOCK_FAILED' ||
           err.code === 'KV_WRITE_CONFLICT' ||
           err.code === 'KV_WRITE_OUTCOME_UNKNOWN' ||
@@ -12912,22 +13032,16 @@ async function handleUiRpc(msg) {
             if (running.length === 0) {
               if (paginationComplete === true) {
                 skippedInstances.push({ profile: p.id, reason: 'offline' });
-                if (needCloudRevoke) {
-                  if (offlineSns.length > 0) {
-                    for (const offSn of offlineSns) {
-                      ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
-                    }
-                  } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
-                    ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
-                  }
-                }
               }
-              // P1-1: Even when running.length === 0 (e.g. only deleted B, no online A), settle pre-list eligible obligations
-              // under coverageComplete === true via finalizeObligationInKv without relaxing preListEligibleObs!
+              // P1-1 / P1-2: First settle pre-list eligible obligations under coverageComplete === true via finalizeObligationInKv
+              // (even when running.length === 0, e.g. only deleted B), THEN summarize unrevokedOffline strictly from actually
+              // unsettled obligations / offline instances so fully settled cloud-mode deleted-B profiles never emit SN-less placeholders!
+              let attemptedEmptyRunningSettle = false;
               if (paginationComplete === true && coverageComplete === true && deletedSns.length > 0) {
                 for (const ob of preListObsForP) {
                   if (!preListEligibleObs.has(`${p.id}:${ob.id}:${ob.gen}`)) continue;
                   if (ob.fenceInvalid || ob.legacyPartialMissingSourceInjectSeq) continue;
+                  attemptedEmptyRunningSettle = true;
                   try {
                     await finalizeObligationInKv(p.id, ob.id, ob.gen, {
                       hasOfflineUnrevoked,
@@ -12947,6 +13061,38 @@ async function handleUiRpc(msg) {
                     const revObj = ensureRevocationTracker();
                     revObj.ok = false;
                     revObj.failedRevocations.push({ profile: p.id, code, error: msg });
+                  }
+                }
+              }
+              if (paginationComplete === true && needCloudRevoke) {
+                const revObj = ensureRevocationTracker();
+                let remainingObsAfterSettle = preListObsForP;
+                if (attemptedEmptyRunningSettle) {
+                  try {
+                    const postSettleCfg = await readKvConfig();
+                    remainingObsAfterSettle = getProfileObligations(postSettleCfg, p.id);
+                  } catch (kvErr) {
+                    const msg = kvErr instanceof Error ? kvErr.message : String(kvErr);
+                    const code = kvErr instanceof PluginError ? kvErr.code : 'KV_READ_FAILED';
+                    settlementErrors.push({ profile: p.id, code, error: msg });
+                    failedInstances.push({ profile: p.id, kind: 'settlement', code, error: msg });
+                    revObj.ok = false;
+                    revObj.failedRevocations.push({ profile: p.id, code, error: msg });
+                  }
+                }
+                if (offlineSns.length > 0) {
+                  for (const offSn of offlineSns) {
+                    const stillUnrevoked =
+                      preListObsForP.length === 0 || remainingObsAfterSettle.some((ob) => isObligationPendingForSn(ob, offSn));
+                    if (stillUnrevoked) {
+                      revObj.unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+                    }
+                  }
+                } else if (unknownStatusSns.length === 0 && conflictedSns.length === 0 && ownershipInvalidSns.length === 0) {
+                  const hasUnsettledObligations = remainingObsAfterSettle.length > 0;
+                  const noTerminalDeletedObserved = preListObsForP.length === 0 && deletedSns.length === 0;
+                  if (hasUnsettledObligations || noTerminalDeletedObserved) {
+                    revObj.unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
                   }
                 }
               }
@@ -13131,6 +13277,7 @@ async function handleUiRpc(msg) {
             if (
               err instanceof PluginError &&
               (err.code === 'KV_WRITE_FAILED' ||
+                err.code === 'KV_READ_FAILED' ||
                 err.code === 'KV_LOCK_FAILED' ||
                 err.code === 'KV_WRITE_CONFLICT' ||
                 err.code === 'KV_WRITE_OUTCOME_UNKNOWN' ||

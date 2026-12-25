@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.12 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.13 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.12');
+  assert.equal(manifest.version, '0.5.13');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.12 and contain zero stale 0.5.0..0.5.11 / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.13 and contain zero stale 0.5.0..0.5.12 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -50,8 +50,8 @@ test('manifest v0.5.12 (< 1.0.0), zero permission expansion, assets, templates, 
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.12/, `${rel} should reference version 0.5.12`);
-    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1(?!2)|0\.5\.2|0\.5\.3|0\.5\.4|0\.5\.5|0\.5\.6|0\.5\.7|0\.5\.8|0\.5\.9|0\.5\.10|0\.5\.11|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.11 or 1.4.0`);
+    assert.match(src, /0\.5\.13/, `${rel} should reference version 0.5.13`);
+    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1(?!3)|0\.5\.2|0\.5\.3|0\.5\.4|0\.5\.5|0\.5\.6|0\.5\.7|0\.5\.8|0\.5\.9|0\.5\.10|0\.5\.11|0\.5\.12|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.12 or 1.4.0`);
   }
 
   // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
@@ -1538,13 +1538,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.12
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.13
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.12/);
+  assert.match(pluginReadme, /v0\.5\.13/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.12/);
+  assert.match(pluginsRootReadme, /v0\.5\.13/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -4189,7 +4189,7 @@ test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
   const shared = win.CloudDiveUiShared;
   assert.ok(shared);
-  assert.equal(shared.PLUGIN_VERSION, '0.5.12');
+  assert.equal(shared.PLUGIN_VERSION, '0.5.13');
   assert.ok(Array.isArray(shared.CNB_MINIMAL_SCOPES) && shared.CNB_MINIMAL_SCOPES.length >= 6);
 
   // Partial write failure is caught truthfully
@@ -6167,7 +6167,8 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
         return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-fleet', modeEpoch: 2, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-fleet', modeEpoch: 3 } }) };
+        const isGet = String(req.method || 'GET').toUpperCase() === 'GET';
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: isGet ? 'hybrid' : 'cloud', chatPersistPolicy: isGet ? 'memory-only' : 'default', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-fleet', modeEpoch: isGet ? 1 : 3 } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -14545,18 +14546,36 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
       ch.postMessage({ type: 'rpc-call', reqId, method, params });
     });
 
-  // ---- 1a (P0-1 + v0.5.12 P2 two-round proof): Concurrent B creates & injects sn-Y and persists allInstances ob-after-list
+  // ---- 1a (P0-1 + v0.5.12 P2 + v0.5.13 P2-1 stateful mock gateway): Concurrent B creates & injects sn-Y and persists allInstances ob-after-list
   //     mid-list while A is listing. Round 1 stale list only sees sn-X -> revokes sn-X and MUST retain ob-after-list;
-  //     Round 2 fresh list discovers sn-Y -> skips already-cleared sn-X, revokes sn-Y, and ONLY THEN settles ob-after-list! ----
+  //     Round 2 fresh list discovers sn-Y -> skips already-cleared sn-X, revokes sn-Y, and ONLY THEN settles ob-after-list!
+  //     Mock gateway maintains real per-instance key state (hostKeySource, hostKeyGen, hostInjectSeq) and validates fenced request body! ----
   for (const [syncKind, rpcMethod, rpcParams] of [
     ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-p01', syncMode: true, syncAi: false }],
     ['pref-sync', 'ui/update_preferences', { auto_overlay: false }],
   ]) {
     let listRound = 0;
     let yCreatedAndInjected = false;
-    let yHasHostKey = false;
-    let xRevokes = 0;
-    let yRevokes = 0;
+    const instStates = {
+      'sn-X': {
+        hasKey: true,
+        hostKeySource: 'scope:default',
+        hostKeyGen: 1,
+        hostInjectSeq: 1,
+        modeBootId: 'b-p01-x',
+        modeEpoch: 1,
+        revokes: [],
+      },
+      'sn-Y': {
+        hasKey: false,
+        hostKeySource: '',
+        hostKeyGen: 0,
+        hostInjectSeq: 0,
+        modeBootId: 'b-p01-y',
+        modeEpoch: 1,
+        revokes: [],
+      },
+    };
     let hP01 = null;
     hP01 = createBrainHarness({
       kvInitial: {
@@ -14574,10 +14593,13 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
         const m = String(req.method || 'GET').toUpperCase();
         if (u.startsWith('https://api.cnb.cool/workspace/list')) {
           listRound += 1;
-          // Round 1: Mid-list concurrent B creates & host-injects sn-Y (seq=2) and persists allInstances ob-after-list (gen=2)!
+          // Round 1: Mid-list concurrent B creates & host-injects sn-Y (source=scope:default, gen=1, seq=2) and persists allInstances ob-after-list (gen=2)!
           if (listRound === 1) {
             yCreatedAndInjected = true;
-            yHasHostKey = true;
+            instStates['sn-Y'].hasKey = true;
+            instStates['sn-Y'].hostKeySource = 'scope:default';
+            instStates['sn-Y'].hostKeyGen = 1;
+            instStates['sn-Y'].hostInjectSeq = 2;
             const liveKv = hP01.getKv();
             liveKv.host_inject_seq = 2;
             liveKv.pending_ai_revocations_seq = 2;
@@ -14625,22 +14647,47 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
           };
         }
         if (u.endsWith('/preferences') && m === 'POST') return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+        const inst = u.includes('biz-y') ? instStates['sn-Y'] : instStates['sn-X'];
         if (u.endsWith('/runtime/mode') && m === 'GET') {
-          const isY = u.includes('biz-y');
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: isY ? 'b-p01-y' : 'b-p01-x', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: inst.modeBootId, modeEpoch: inst.modeEpoch } }) };
         }
         if (u.endsWith('/runtime/mode') && m === 'POST') {
-          const isY = u.includes('biz-y');
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: isY ? 'b-p01-y' : 'b-p01-x', modeEpoch: 3 } }) };
+          const body = JSON.parse(String(req.body || '{}'));
+          assert.equal(body.expectedBootId, inst.modeBootId, `[${syncKind}] POST /runtime/mode expectedBootId must match instance bootId`);
+          assert.equal(body.expectedModeEpoch, inst.modeEpoch, `[${syncKind}] POST /runtime/mode expectedModeEpoch must match current epoch`);
+          inst.modeEpoch += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: inst.modeBootId, modeEpoch: inst.modeEpoch } }) };
         }
         if (u.endsWith('/chat/config') && m === 'POST') {
-          if (u.includes('biz-y')) {
-            yRevokes += 1;
-            yHasHostKey = false;
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-p01-y', modeEpoch: 2, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01-y', modeEpoch: 2 }, persistence: { mode: 'memory', persisted: false } }) };
+          const body = JSON.parse(String(req.body || '{}'));
+          assert.equal(body.clearHostManaged, true, `[${syncKind}] Revocation payload MUST set clearHostManaged:true`);
+          assert.equal(body.hostKeySource, 'scope:default', `[${syncKind}] Revocation payload MUST carry exact hostKeySource`);
+          assert.equal(body.maxHostKeyGen, 1, `[${syncKind}] Revocation payload MUST carry exact maxHostKeyGen`);
+          assert.equal(body.maxSourceInjectSeq, 2, `[${syncKind}] Revocation payload MUST carry exact maxSourceInjectSeq`);
+          inst.revokes.push(body);
+          const sourceMatches = inst.hasKey && body.hostKeySource === inst.hostKeySource;
+          const genCovered = Number.isSafeInteger(body.maxHostKeyGen) && inst.hostKeyGen <= body.maxHostKeyGen;
+          const seqCovered = Number.isSafeInteger(body.maxSourceInjectSeq) && inst.hostInjectSeq <= body.maxSourceInjectSeq;
+          const shouldClear = Boolean(sourceMatches && genCovered && seqCovered);
+          if (shouldClear) {
+            inst.hasKey = false;
+            inst.hostKeySource = '';
+            inst.hostKeyGen = 0;
           }
-          xRevokes += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-p01-x', modeEpoch: 2, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-p01-x', modeEpoch: 2 }, persistence: { mode: 'memory', persisted: false } }) };
+          inst.modeEpoch += 1;
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              ok: true,
+              cleared: shouldClear,
+              watermarkRecorded: true,
+              modeBootId: inst.modeBootId,
+              modeEpoch: inst.modeEpoch,
+              runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: inst.modeBootId, modeEpoch: inst.modeEpoch },
+              persistence: { mode: 'memory', persisted: false },
+            }),
+          };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -14648,9 +14695,10 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
     const resP01Round1 = await rpcOf(hP01, rpcMethod, rpcParams);
     assert.equal(resP01Round1.ok, true, `[${syncKind}] Round 1 RPC should succeed`);
     assert.equal(yCreatedAndInjected, true);
-    assert.equal(xRevokes, 1, `[${syncKind}] Round 1 revokes sn-X for the newly discovered obligation`);
-    assert.equal(yRevokes, 0, `[${syncKind}] Round 1 stale list did not yet observe sn-Y`);
-    assert.equal(yHasHostKey, true, `[${syncKind}] sn-Y still holds host key after stale Round 1`);
+    assert.equal(instStates['sn-X'].revokes.length, 1, `[${syncKind}] Round 1 revokes sn-X for the newly discovered obligation`);
+    assert.equal(instStates['sn-X'].hasKey, false, `[${syncKind}] Round 1 MUST clear sn-X simulated key via fence match`);
+    assert.equal(instStates['sn-Y'].revokes.length, 0, `[${syncKind}] Round 1 stale list did not yet observe sn-Y`);
+    assert.equal(instStates['sn-Y'].hasKey, true, `[${syncKind}] sn-Y still holds host key after stale Round 1`);
     const obsAfterR1 = hP01.getKv().pending_ai_revocations['p-p01']?.obligations || [];
     assert.equal(obsAfterR1.length, 1, `[${syncKind}] Stale list MUST NEVER finalize/delete allInstances obligation created after list started!`);
     assert.equal(obsAfterR1[0].id, 'ob-after-list');
@@ -14659,9 +14707,13 @@ test('v0.5.11 Group 1 (P0-1 + P0-7 + P1-A + P1-B filtered targeted): preListElig
     // Round 2: Fresh list observes [sn-X, sn-Y] -> skips already-cleared sn-X, revokes sn-Y, and finally removes ob-after-list!
     const resP01Round2 = await rpcOf(hP01, rpcMethod, syncKind === 'pref-sync' ? { auto_overlay: true } : rpcParams);
     assert.equal(resP01Round2.ok, true, `[${syncKind}] Round 2 RPC should succeed`);
-    assert.equal(xRevokes, 1, `[${syncKind}] Round 2 MUST NOT re-revoke already-cleared sn-X`);
-    assert.equal(yRevokes, 1, `[${syncKind}] Round 2 MUST discover and revoke newly created/injected sn-Y`);
-    assert.equal(yHasHostKey, false, `[${syncKind}] sn-Y host key MUST be cleared in Round 2`);
+    assert.equal(instStates['sn-X'].revokes.length, 1, `[${syncKind}] Round 2 MUST NOT re-revoke already-cleared sn-X`);
+    assert.equal(instStates['sn-Y'].revokes.length, 1, `[${syncKind}] Round 2 MUST discover and revoke newly created/injected sn-Y`);
+    assert.equal(instStates['sn-Y'].hasKey, false, `[${syncKind}] sn-Y simulated host key MUST be cleared in Round 2 via fence match`);
+    assert.equal(instStates['sn-Y'].revokes[0].clearHostManaged, true);
+    assert.equal(instStates['sn-Y'].revokes[0].hostKeySource, 'scope:default');
+    assert.equal(instStates['sn-Y'].revokes[0].maxHostKeyGen, 1);
+    assert.equal(instStates['sn-Y'].revokes[0].maxSourceInjectSeq, 2);
     assert.equal(hP01.getKv().pending_ai_revocations['p-p01'], undefined, `[${syncKind}] Obligation MUST finally settle only after Round 2 fresh list revokes sn-Y`);
   }
 
@@ -15697,13 +15749,33 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
         const cancelFilesAfterTimeout = fs.existsSync(cancelDir3c) ? fs.readdirSync(cancelDir3c) : [];
         assert.equal(cancelFilesAfterTimeout.length, 1, 'Uncertain ETIMEDOUT acquire MUST still persist disk cancel tombstone via real Worker');
       } finally {
-        workerChild.kill();
+        if (workerChild && workerChild.exitCode === null && workerChild.signalCode === null) {
+          const exitP = new Promise((resolve) => {
+            if (workerChild.exitCode !== null || workerChild.signalCode !== null) return resolve();
+            workerChild.once('close', () => resolve());
+            workerChild.once('exit', () => resolve());
+          });
+          try { workerChild.kill('SIGTERM'); } catch {}
+          let tmr = null;
+          try {
+            const done = await Promise.race([
+              exitP.then(() => true),
+              new Promise((resolve) => { tmr = setTimeout(() => resolve(false), 1000); }),
+            ]);
+            if (!done && workerChild.exitCode === null && workerChild.signalCode === null) {
+              try { workerChild.kill('SIGKILL'); } catch {}
+              await exitP;
+            }
+          } finally {
+            if (tmr) clearTimeout(tmr);
+          }
+        }
         fs.rmSync(home3c, { recursive: true, force: true });
       }
     }
 
-    // ---- 3d (P2): TWO independent Node child processes truly verifying cross-process disk cancel file effectiveness
-    //     with deterministic READY_WAITING sync handshake (zero fixed sleep races)! ----
+    // ---- 3d (P2 + v0.5.13 P2-2 bounded child termination & reaping in finally): TWO independent Node child processes
+    //     truly verifying cross-process disk cancel file effectiveness with deterministic READY_WAITING sync handshake! ----
     {
       const home3d = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v511-3d-xproc-'));
       const vaultProvPath = path.join(PLUGIN_DIR, 'node', 'vault-provider.cjs');
@@ -15712,6 +15784,31 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
       const readySignalFile = path.join(home3d, 'holder-ready');
       const contenderWaitingFile = path.join(home3d, 'contender-waiting');
       const releaseSignalFile = path.join(home3d, 'holder-release');
+      const spawnedChildren = [];
+      const terminateAndReapChild = async (child, graceMs = 1000) => {
+        if (!child || child.exitCode !== null || child.signalCode !== null) return;
+        const exitPromise = new Promise((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) return resolve();
+          child.once('close', () => resolve());
+          child.once('exit', () => resolve());
+        });
+        try { child.kill('SIGTERM'); } catch {}
+        let killTimer = null;
+        try {
+          const exitedGracefully = await Promise.race([
+            exitPromise.then(() => true),
+            new Promise((resolve) => {
+              killTimer = setTimeout(() => resolve(false), graceMs);
+            }),
+          ]);
+          if (!exitedGracefully && child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch {}
+            await exitPromise;
+          }
+        } finally {
+          if (killTimer) clearTimeout(killTimer);
+        }
+      };
       try {
         // Child Process 1: acquires _kv.lock, signals ready, waits for release file, writes cross-process cancel for targetLockId, then releases lock!
         const holderScript = `
@@ -15761,6 +15858,7 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
         `;
 
         const p1 = spawn(process.execPath, ['-e', holderScript], { stdio: ['ignore', 'pipe', 'pipe'] });
+        spawnedChildren.push(p1);
         let p1Out = '';
         let p1Err = '';
         p1.stdout.on('data', (d) => { p1Out += d.toString('utf8'); });
@@ -15775,6 +15873,7 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
 
         // Launch Child Process 2 (independent OS process!) to contend on _kv.lock
         const p2 = spawn(process.execPath, ['-e', contenderScript], { stdio: ['ignore', 'pipe', 'pipe'] });
+        spawnedChildren.push(p2);
         let p2Out = '';
         let resolveReadyWaiting;
         const readyWaitingPromise = new Promise((resolve) => { resolveReadyWaiting = resolve; });
@@ -15808,6 +15907,9 @@ test('v0.5.11 Group 3 (P0-3 + P0-4 + P1-C real Worker + P2 cross-process cancel)
         assert.equal(res2.code, 'KV_LOCK_CANCELLED', 'Child Process 2 MUST detect cross-process disk cancel file and exit with KV_LOCK_CANCELLED');
         assert.equal((await vaultMod.inspectKvLock({ pluginHome: home3d })).locked, false, 'Zero leftover _kv.lock after cross-process cancellation');
       } finally {
+        for (const child of spawnedChildren) {
+          await terminateAndReapChild(child, 1000);
+        }
         fs.rmSync(home3d, { recursive: true, force: true });
       }
     }
@@ -16267,8 +16369,15 @@ test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation)
       let putSeq = 0;
       let modePosts = 0;
       let aiInjects = 0;
-      let activeKeyCleared = false;
-      const revokeSources = [];
+      const instState = {
+        hasKey: true,
+        hostKeySource: 'scope:iso-active',
+        hostKeyGen: 1,
+        hostInjectSeq: 3,
+        modeBootId: 'b-409',
+        modeEpoch: 4,
+      };
+      const revokePayloads = [];
 
       const h = createBrainHarness({
         strictKvLock: true,
@@ -16311,7 +16420,7 @@ test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation)
             return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.s409', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.s409' }) };
           }
           if (u.endsWith('/runtime/mode') && m === 'GET') {
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-409', modeEpoch: 4 } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch } }) };
           }
           if (u.endsWith('/runtime/mode') && m === 'POST') {
             modePosts += 1;
@@ -16319,49 +16428,75 @@ test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation)
           }
           if (u.endsWith('/chat/config') && m === 'POST') {
             const body = JSON.parse(String(req.body || '{}'));
-            if (body.clearHostManaged) {
-              revokeSources.push(body.hostKeySource);
-              if (body.hostKeySource === 'scope:default') {
-                return {
-                  ok: true,
-                  status: 200,
-                  body: JSON.stringify({
-                    ok: true,
-                    cleared: false,
-                    staleRevokeIgnored: true,
-                    reason: 'source-mismatch',
-                    watermarkRecorded: true,
-                    modeBootId: 'b-409',
-                    modeEpoch: 4,
-                    runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-409', modeEpoch: 4 },
-                    persistence: { mode: 'memory', persisted: false },
-                  }),
-                };
-              }
-              activeKeyCleared = true;
+            assert.equal(body.clearHostManaged, true, `[${syncKind} 409] Must send clearHostManaged:true`);
+            assert.equal(typeof body.hostKeySource, 'string', `[${syncKind} 409] Must send hostKeySource`);
+            assert.equal(Number.isSafeInteger(body.maxHostKeyGen) && body.maxHostKeyGen >= 0, true, `[${syncKind} 409] Must send valid maxHostKeyGen`);
+            assert.equal(Number.isSafeInteger(body.maxSourceInjectSeq) && body.maxSourceInjectSeq >= 0, true, `[${syncKind} 409] Must send valid maxSourceInjectSeq`);
+            revokePayloads.push(body);
+            if (instState.hasKey && body.hostKeySource !== instState.hostKeySource) {
               return {
                 ok: true,
                 status: 200,
                 body: JSON.stringify({
                   ok: true,
-                  cleared: true,
-                  staleRevokeIgnored: false,
+                  cleared: false,
+                  staleRevokeIgnored: true,
+                  reason: 'source-mismatch',
                   watermarkRecorded: true,
-                  modeBootId: 'b-409',
-                  modeEpoch: 5,
-                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-409', modeEpoch: 5 },
+                  modeBootId: instState.modeBootId,
+                  modeEpoch: instState.modeEpoch,
+                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch },
                   persistence: { mode: 'memory', persisted: false },
                 }),
               };
             }
+            const shouldClear = Boolean(
+              instState.hasKey &&
+                body.hostKeySource === instState.hostKeySource &&
+                instState.hostKeyGen <= body.maxHostKeyGen &&
+                instState.hostInjectSeq <= body.maxSourceInjectSeq,
+            );
+            if (shouldClear) {
+              instState.hasKey = false;
+              instState.hostKeySource = '';
+              instState.hostKeyGen = 0;
+            }
+            instState.modeEpoch += 1;
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                ok: true,
+                cleared: shouldClear,
+                staleRevokeIgnored: false,
+                watermarkRecorded: true,
+                modeBootId: instState.modeBootId,
+                modeEpoch: instState.modeEpoch,
+                runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch },
+                persistence: { mode: 'memory', persisted: false },
+              }),
+            };
           }
           return { ok: true, status: 200, body: '{}' };
         },
       });
 
       const r = await rpcOf(h, rpcMethod, rpcParams);
-      assert.deepEqual(revokeSources, ['scope:default', 'scope:iso-active'], `[${syncKind} 409] 2nd valid obligation MUST still fire remote revoke after 1st 409`);
-      assert.equal(activeKeyCleared, true, `[${syncKind} 409] 2nd obligation MUST genuinely clear active key`);
+      assert.equal(revokePayloads.length, 2, `[${syncKind} 409] 2nd valid obligation MUST still fire remote revoke after 1st 409`);
+      assert.deepEqual(
+        revokePayloads.map((b) => ({
+          clearHostManaged: b.clearHostManaged,
+          hostKeySource: b.hostKeySource,
+          maxHostKeyGen: b.maxHostKeyGen,
+          maxSourceInjectSeq: b.maxSourceInjectSeq,
+        })),
+        [
+          { clearHostManaged: true, hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 },
+          { clearHostManaged: true, hostKeySource: 'scope:iso-active', maxHostKeyGen: 1, maxSourceInjectSeq: 3 },
+        ],
+        `[${syncKind} 409] Both fenced revocation payloads must carry exact fence bounds`,
+      );
+      assert.equal(instState.hasKey, false, `[${syncKind} 409] 2nd obligation MUST genuinely clear active simulated key`);
       assert.equal(modePosts, 0, `[${syncKind} 409] 0 POST /runtime/mode`);
       assert.equal(aiInjects, 0, `[${syncKind} 409] 0 AI injections`);
       const remObs = kvStore.pending_ai_revocations?.['p-409']?.obligations || [];
@@ -16435,8 +16570,15 @@ test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation)
       let putSeq = 0;
       let modePosts = 0;
       let aiInjects = 0;
-      let activeKeyCleared = false;
-      const revokeSources = [];
+      const instState = {
+        hasKey: true,
+        hostKeySource: 'scope:iso-active',
+        hostKeyGen: 1,
+        hostInjectSeq: 3,
+        modeBootId: 'b-503',
+        modeEpoch: 4,
+      };
+      const revokePayloads = [];
 
       const h = createBrainHarness({
         strictKvLock: true,
@@ -16480,7 +16622,7 @@ test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation)
             return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.s503', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.s503' }) };
           }
           if (u.endsWith('/runtime/mode') && m === 'GET') {
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 4 } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch } }) };
           }
           if (u.endsWith('/runtime/mode') && m === 'POST') {
             modePosts += 1;
@@ -16488,49 +16630,75 @@ test('v0.5.12 Group 2 (P0-7 latch-first + per-obligation KV try/catch isolation)
           }
           if (u.endsWith('/chat/config') && m === 'POST') {
             const body = JSON.parse(String(req.body || '{}'));
-            if (body.clearHostManaged) {
-              revokeSources.push(body.hostKeySource);
-              if (body.hostKeySource === 'scope:default') {
-                return {
-                  ok: true,
-                  status: 200,
-                  body: JSON.stringify({
-                    ok: true,
-                    cleared: false,
-                    staleRevokeIgnored: true,
-                    reason: 'source-mismatch',
-                    watermarkRecorded: true,
-                    modeBootId: 'b-503',
-                    modeEpoch: 4,
-                    runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 4 },
-                    persistence: { mode: 'memory', persisted: false },
-                  }),
-                };
-              }
-              activeKeyCleared = true;
+            assert.equal(body.clearHostManaged, true, `[${syncKind} 503] Must send clearHostManaged:true`);
+            assert.equal(typeof body.hostKeySource, 'string', `[${syncKind} 503] Must send hostKeySource`);
+            assert.equal(Number.isSafeInteger(body.maxHostKeyGen) && body.maxHostKeyGen >= 0, true, `[${syncKind} 503] Must send valid maxHostKeyGen`);
+            assert.equal(Number.isSafeInteger(body.maxSourceInjectSeq) && body.maxSourceInjectSeq >= 0, true, `[${syncKind} 503] Must send valid maxSourceInjectSeq`);
+            revokePayloads.push(body);
+            if (instState.hasKey && body.hostKeySource !== instState.hostKeySource) {
               return {
                 ok: true,
                 status: 200,
                 body: JSON.stringify({
                   ok: true,
-                  cleared: true,
-                  staleRevokeIgnored: false,
+                  cleared: false,
+                  staleRevokeIgnored: true,
+                  reason: 'source-mismatch',
                   watermarkRecorded: true,
-                  modeBootId: 'b-503',
-                  modeEpoch: 5,
-                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 5 },
+                  modeBootId: instState.modeBootId,
+                  modeEpoch: instState.modeEpoch,
+                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch },
                   persistence: { mode: 'memory', persisted: false },
                 }),
               };
             }
+            const shouldClear = Boolean(
+              instState.hasKey &&
+                body.hostKeySource === instState.hostKeySource &&
+                instState.hostKeyGen <= body.maxHostKeyGen &&
+                instState.hostInjectSeq <= body.maxSourceInjectSeq,
+            );
+            if (shouldClear) {
+              instState.hasKey = false;
+              instState.hostKeySource = '';
+              instState.hostKeyGen = 0;
+            }
+            instState.modeEpoch += 1;
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                ok: true,
+                cleared: shouldClear,
+                staleRevokeIgnored: false,
+                watermarkRecorded: true,
+                modeBootId: instState.modeBootId,
+                modeEpoch: instState.modeEpoch,
+                runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch },
+                persistence: { mode: 'memory', persisted: false },
+              }),
+            };
           }
           return { ok: true, status: 200, body: '{}' };
         },
       });
 
       const r = await rpcOf(h, rpcMethod, rpcParams);
-      assert.deepEqual(revokeSources, ['scope:default', 'scope:iso-active'], `[${syncKind} 503] 2nd valid obligation MUST STILL fire remote revoke even after 1st triggers KV quarantine`);
-      assert.equal(activeKeyCleared, true, `[${syncKind} 503] 2nd obligation MUST genuinely clear active key remotely`);
+      assert.equal(revokePayloads.length, 2, `[${syncKind} 503] 2nd valid obligation MUST STILL fire remote revoke even after 1st triggers KV quarantine`);
+      assert.deepEqual(
+        revokePayloads.map((b) => ({
+          clearHostManaged: b.clearHostManaged,
+          hostKeySource: b.hostKeySource,
+          maxHostKeyGen: b.maxHostKeyGen,
+          maxSourceInjectSeq: b.maxSourceInjectSeq,
+        })),
+        [
+          { clearHostManaged: true, hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 },
+          { clearHostManaged: true, hostKeySource: 'scope:iso-active', maxHostKeyGen: 1, maxSourceInjectSeq: 3 },
+        ],
+        `[${syncKind} 503] Both fenced revocation payloads must carry exact fence bounds`,
+      );
+      assert.equal(instState.hasKey, false, `[${syncKind} 503] 2nd obligation MUST genuinely clear active simulated key remotely`);
       assert.equal(modePosts, 0, `[${syncKind} 503] 0 POST /runtime/mode`);
       assert.equal(aiInjects, 0, `[${syncKind} 503] 0 AI injections`);
       const insp = await vaultMod.inspectKvLock({ pluginHome: home503 });
@@ -16849,5 +17017,701 @@ test('v0.5.12 Group 4 (P1-3 MAX_SAFE_INTEGER counter overflow protection): gate 
     assert.equal(rInj.result.failedInstances.some((f) => (f.errorCode || f.code) === 'COUNTER_OVERFLOW'), true, 'host_inject_seq overflow MUST report COUNTER_OVERFLOW');
     assert.equal(kvPuts, 0, 'host_inject_seq overflow MUST perform 0 PUT /kv writes');
     assert.equal(pushCalls, 0, 'host_inject_seq overflow MUST perform 0 vault/push_chat_config calls');
+  }
+});
+
+// ============================================================================
+// v0.5.13 Final Seal Regression Suites (Unique P0 + P1-1 + P1-2)
+// ============================================================================
+
+test('v0.5.13 Group 1 (Unique P0 baseline reuse + unconditional +1 continuity across normal sync & preference sync): positive E->E+1->E+2 control writes mode/injects with 1 GET /runtime/mode; anti-examples (a) first jump E->E+2, (b) inter-revoke jump E+1->E+3, (c) boot change boot-A->boot-B (epoch 5 & epoch 1), and (d) missing baseline (missing modeBootId & missing modeEpoch) ALL perform 0 mode write, 0 AI inject, 1 GET /runtime/mode, and still execute & settle all valid fenced revocations independently', async () => {
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v513-g1-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const makeEntryCases = () => [
+    ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-v513-p0', syncMode: true, syncAi: true, forceAi: true }],
+    ['pref-sync', 'ui/update_preferences', { hybrid_compact_bar: false }],
+  ];
+
+  const makeTwoObligations = () => ({
+    'p-v513-p0': {
+      obligations: [
+        {
+          id: 'ob-v513-1',
+          gen: 1,
+          kind: 'key-clear',
+          scope: 'default',
+          allInstances: false,
+          targetSns: ['sn-v513'],
+          clearedSns: [],
+          revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 3 },
+          reason: 'clear-1',
+          createdAt: Date.now(),
+        },
+        {
+          id: 'ob-v513-2',
+          gen: 2,
+          kind: 'key-clear',
+          scope: 'iso-second',
+          allInstances: false,
+          targetSns: ['sn-v513'],
+          clearedSns: [],
+          revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:iso-second', maxHostKeyGen: 1, maxSourceInjectSeq: 4 },
+          reason: 'clear-2',
+          createdAt: Date.now(),
+        },
+      ],
+    },
+  });
+
+  const runScenario = async ({
+    scenarioLabel,
+    syncKind,
+    rpcMethod,
+    rpcParams,
+    getModeResponse,
+    revokeResponses,
+  }) => {
+    let getModeCalls = 0;
+    const modePostBodies = [];
+    let aiInjects = 0;
+    const revokeBodies = [];
+    let revokeIdx = 0;
+
+    const h = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-v513-p0',
+        hybrid_mode_enabled: true,
+        hybrid_compact_bar: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: makeTwoObligations(),
+        profiles: [{ id: 'p-v513-p0', label: 'V513P0', backend: 'cnb', repo: 'acme/v513p0', branch: 'main', port: 18866 }],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') {
+          return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+        }
+        if (req.method === 'vault/push_chat_config') {
+          aiInjects += 1;
+          return { ok: true, result: { ok: true, injected: true } };
+        }
+        return { ok: true, result: { ok: true } };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              list: [{ sn: 'sn-v513', slug: 'acme/v513p0', branch: 'main', status: 'running', business_id: 'biz-v513' }],
+              total: 1,
+              has_more: false,
+            }),
+          };
+        }
+        if (u.endsWith('/viewer-ticket') && m === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.v513sig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.v513sig' }),
+          };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'GET') {
+          getModeCalls += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: getModeResponse }) };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') {
+          const body = JSON.parse(String(req.body || '{}'));
+          modePostBodies.push(body);
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              ok: true,
+              runtimeMode: {
+                hostMode: body.hostMode || 'hybrid',
+                chatPersistPolicy: body.chatPersistPolicy || 'memory-only',
+                scopedHostKeyFence: true,
+                monotonicRevokeWatermarks: true,
+                modeBootId: body.expectedBootId,
+                modeEpoch: Number(body.expectedModeEpoch) + 1,
+              },
+            }),
+          };
+        }
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          const body = JSON.parse(String(req.body || '{}'));
+          assert.equal(body.clearHostManaged, true, `[${scenarioLabel} ${syncKind}] Must send fenced clearHostManaged:true`);
+          revokeBodies.push(body);
+          const respSpec = revokeResponses[revokeIdx] || revokeResponses[revokeResponses.length - 1];
+          revokeIdx += 1;
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              ok: true,
+              cleared: respSpec.cleared,
+              staleRevokeIgnored: false,
+              watermarkRecorded: true,
+              modeBootId: respSpec.modeBootId,
+              modeEpoch: respSpec.modeEpoch,
+              runtimeMode: {
+                hostMode: 'hybrid',
+                chatPersistPolicy: 'memory-only',
+                scopedHostKeyFence: true,
+                monotonicRevokeWatermarks: true,
+                modeBootId: respSpec.modeBootId,
+                modeEpoch: respSpec.modeEpoch,
+              },
+              persistence: { mode: 'memory', persisted: false },
+            }),
+          };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+
+    const r = await rpcOf(h, rpcMethod, rpcParams);
+    return { h, r, getModeCalls, modePostBodies, aiInjects, revokeBodies };
+  };
+
+  // Positive control: continuous E(4) -> E+1(5, cleared:true) -> E+2(6, effective no-op cleared:false) -> writes mode & injects AI!
+  for (const [syncKind, rpcMethod, rpcParams] of makeEntryCases()) {
+    const out = await runScenario({
+      scenarioLabel: 'positive-continuous-4-5-6',
+      syncKind,
+      rpcMethod,
+      rpcParams,
+      getModeResponse: {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeBootId: 'boot-A',
+        modeEpoch: 4,
+      },
+      revokeResponses: [
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 5 },
+        { cleared: false, modeBootId: 'boot-A', modeEpoch: 6 },
+      ],
+    });
+    assert.equal(out.r.ok, true, `[positive ${syncKind}] RPC should succeed`);
+    assert.equal(out.getModeCalls, 1, `[positive ${syncKind}] MUST reuse single GET /runtime/mode for baseline & capability pre-check`);
+    assert.equal(out.revokeBodies.length, 2, `[positive ${syncKind}] Both obligations revoked`);
+    assert.equal(out.h.getKv().pending_ai_revocations['p-v513-p0'], undefined, `[positive ${syncKind}] Both obligations settled`);
+    assert.equal(out.modePostBodies.length, 1, `[positive ${syncKind}] Continuous E->E+1->E+2 MUST permit POST /runtime/mode`);
+    assert.equal(out.modePostBodies[0].expectedBootId, 'boot-A');
+    assert.equal(out.modePostBodies[0].expectedModeEpoch, 6);
+    if (syncKind === 'normal-sync') {
+      assert.equal(out.r.result.ok, true);
+      assert.equal(out.aiInjects, 1, '[positive normal-sync] Continuous E->E+1->E+2 MUST permit AI injection');
+    } else {
+      assert.equal(out.r.result.failedInstances.length, 0);
+      assert.equal(out.aiInjects, 0);
+    }
+  }
+
+  // Anti-examples (a), (b), (c-5), (c-1), (d-no-bootId), (d-no-epoch) across BOTH normal sync & preference sync!
+  const antiCases = [
+    [
+      'a-first-jump-E-to-E+2',
+      {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeBootId: 'boot-A',
+        modeEpoch: 4,
+      },
+      [
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 6 }, // Viewer DELETE bumped 4->5, revoke returned 6!
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 7 },
+      ],
+      'MODE_EPOCH_DRIFT_DURING_REVOKE',
+    ],
+    [
+      'b-inter-revoke-jump-E+1-to-E+3',
+      {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeBootId: 'boot-A',
+        modeEpoch: 4,
+      },
+      [
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 5 }, // 1st valid +1
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 7 }, // external drift 5->6, 2nd revoke returned 7!
+      ],
+      'MODE_EPOCH_DRIFT_DURING_REVOKE',
+    ],
+    [
+      'c-boot-change-same-step-5',
+      {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeBootId: 'boot-A',
+        modeEpoch: 4,
+      },
+      [
+        { cleared: true, modeBootId: 'boot-B', modeEpoch: 5 },
+        { cleared: true, modeBootId: 'boot-B', modeEpoch: 6 },
+      ],
+      'MODE_EPOCH_DRIFT_DURING_REVOKE',
+    ],
+    [
+      'c-boot-change-reset-epoch-1',
+      {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeBootId: 'boot-A',
+        modeEpoch: 4,
+      },
+      [
+        { cleared: true, modeBootId: 'boot-B', modeEpoch: 1 },
+        { cleared: true, modeBootId: 'boot-B', modeEpoch: 2 },
+      ],
+      'MODE_EPOCH_DRIFT_DURING_REVOKE',
+    ],
+    [
+      'd-missing-baseline-no-modeBootId',
+      {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeEpoch: 4,
+      },
+      [
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 5 },
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 6 },
+      ],
+      'BASELINE_MODE_MISSING',
+    ],
+    [
+      'd-missing-baseline-no-modeEpoch',
+      {
+        hostMode: 'hybrid',
+        chatPersistPolicy: 'memory-only',
+        scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
+        modeBootId: 'boot-A',
+      },
+      [
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 5 },
+        { cleared: true, modeBootId: 'boot-A', modeEpoch: 6 },
+      ],
+      'BASELINE_MODE_MISSING',
+    ],
+  ];
+
+  for (const [scenarioLabel, getModeResponse, revokeResponses, expectedCode] of antiCases) {
+    for (const [syncKind, rpcMethod, rpcParams] of makeEntryCases()) {
+      const out = await runScenario({
+        scenarioLabel,
+        syncKind,
+        rpcMethod,
+        rpcParams,
+        getModeResponse,
+        revokeResponses,
+      });
+      assert.equal(out.r.ok, true, `[${scenarioLabel} ${syncKind}] RPC returns structured result`);
+      assert.equal(out.getModeCalls, 1, `[${scenarioLabel} ${syncKind}] MUST reuse single GET /runtime/mode with 0 duplicate calls`);
+      assert.equal(out.modePostBodies.length, 0, `[${scenarioLabel} ${syncKind}] MUST perform 0 POST /runtime/mode writes`);
+      assert.equal(out.aiInjects, 0, `[${scenarioLabel} ${syncKind}] MUST perform 0 AI injections`);
+      assert.equal(out.revokeBodies.length, 2, `[${scenarioLabel} ${syncKind}] ALL valid obligations MUST still send fenced revocations`);
+      assert.deepEqual(
+        out.revokeBodies.map((b) => ({
+          clearHostManaged: b.clearHostManaged,
+          hostKeySource: b.hostKeySource,
+          maxHostKeyGen: b.maxHostKeyGen,
+          maxSourceInjectSeq: b.maxSourceInjectSeq,
+        })),
+        [
+          { clearHostManaged: true, hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 3 },
+          { clearHostManaged: true, hostKeySource: 'scope:iso-second', maxHostKeyGen: 1, maxSourceInjectSeq: 4 },
+        ],
+      );
+      assert.equal(out.h.getKv().pending_ai_revocations['p-v513-p0'], undefined, `[${scenarioLabel} ${syncKind}] Both valid obligations MUST still settle independently in KV`);
+      const failed = out.r.result?.failedInstances || [];
+      assert.equal(
+        failed.some((f) => f.code === expectedCode),
+        true,
+        `[${scenarioLabel} ${syncKind}] failedInstances must report ${expectedCode}, got ${JSON.stringify(failed)}`,
+      );
+      if (syncKind === 'normal-sync') {
+        assert.equal(out.r.result.ok, false, `[${scenarioLabel} normal-sync] result.ok must be false`);
+      }
+    }
+  }
+});
+
+test('v0.5.13 Group 2 (P1-1 final GET /kv failure preserves prior per-obligation errors + appends KV_READ_FAILED): after 503 quarantine on ob-1 & quarantined block on ob-2, final GET /kv 500 retains KV_WRITE_OUTCOME_UNKNOWN + KV_LOCK_QUARANTINED_PUT_UNKNOWN AND appends KV_READ_FAILED in outer settlementErrors across BOTH normal sync & preference sync with 0 mode write and 0 AI inject', async () => {
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v513-g2-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  for (const [syncKind, rpcMethod, rpcParams, failOnPutIndex] of [
+    ['normal-sync', 'ui/sync_hybrid_and_ai', { profile: 'p-kvread', syncMode: true, syncAi: true, forceAi: true }, 1],
+    ['pref-sync', 'ui/update_preferences', { hybrid_compact_bar: false }, 2],
+  ]) {
+    const homeKvRead = fs.mkdtempSync(path.join(os.tmpdir(), `cd-v513-p11-${syncKind}-`));
+    try {
+      let kvStore = {
+        _kvRev: 10,
+        _kvWriteId: 'w-init-10',
+        default_backend: 'cnb',
+        defaultProfileId: 'p-kvread',
+        hybrid_mode_enabled: true,
+        hybrid_compact_bar: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: {
+          'p-kvread': {
+            obligations: [
+              {
+                id: 'ob-p11-1',
+                gen: 1,
+                kind: 'key-clear',
+                scope: 'default',
+                allInstances: false,
+                targetSns: ['sn-p11'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 },
+                reason: 'first-503',
+                createdAt: Date.now(),
+              },
+              {
+                id: 'ob-p11-2',
+                gen: 2,
+                kind: 'key-clear',
+                scope: 'iso-active',
+                allInstances: false,
+                targetSns: ['sn-p11'],
+                clearedSns: [],
+                revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:iso-active', maxHostKeyGen: 1, maxSourceInjectSeq: 3 },
+                reason: 'second-quarantined',
+                createdAt: Date.now(),
+              },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-kvread', label: 'KvRead', backend: 'cnb', repo: 'acme/kvread', branch: 'main', port: 18866 }],
+      };
+      let putSeq = 0;
+      let modePosts = 0;
+      let aiInjects = 0;
+      let revokesFired = 0;
+      const instState = {
+        hasKey: true,
+        hostKeySource: 'scope:iso-active',
+        hostKeyGen: 1,
+        hostInjectSeq: 3,
+        modeBootId: 'b-p11',
+        modeEpoch: 4,
+      };
+
+      const h = createBrainHarness({
+        strictKvLock: true,
+        kvInitial: kvStore,
+        kvFetchOverride: async (init) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'GET') {
+            // Once both revocations have fired (ob-1 quarantined on 503 PUT, ob-2 blocked by quarantine),
+            // fail the final post-obligation GET /kv with HTTP 500!
+            if (revokesFired >= 2) {
+              return { ok: false, status: 500, json: async () => ({ error: 'final kv read failed' }) };
+            }
+            return { ok: true, status: 200, json: async () => structuredClone(kvStore) };
+          }
+          if (m === 'PUT') {
+            putSeq += 1;
+            if (putSeq === failOnPutIndex) {
+              return { ok: false, status: 503, json: async () => ({ error: 'service unavailable' }) };
+            }
+            kvStore = JSON.parse(String(init.body || '{}'));
+            return { ok: true, status: 200, json: async () => ({}) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/chat_key_status') {
+            return { ok: true, result: { ok: true, configured: true, pushable: true, exists: true, blocked: false } };
+          }
+          if (req.method === 'vault/push_chat_config') {
+            aiInjects += 1;
+            return { ok: true, result: { ok: true, injected: true } };
+          }
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: homeKvRead }, {}, { fromStdio: false });
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          const m = String(req.method || 'GET').toUpperCase();
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-p11', slug: 'acme/kvread', branch: 'main', status: 'running', business_id: 'biz-p11' }], total: 1, has_more: false }) };
+          }
+          if (u.endsWith('/viewer-ticket') && m === 'POST') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.p11', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.p11' }) };
+          }
+          if (u.endsWith('/runtime/mode') && m === 'GET') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch } }) };
+          }
+          if (u.endsWith('/runtime/mode') && m === 'POST') {
+            modePosts += 1;
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+          }
+          if (u.endsWith('/chat/config') && m === 'POST') {
+            const body = JSON.parse(String(req.body || '{}'));
+            assert.equal(body.clearHostManaged, true);
+            revokesFired += 1;
+            if (instState.hasKey && body.hostKeySource !== instState.hostKeySource) {
+              return {
+                ok: true,
+                status: 200,
+                body: JSON.stringify({
+                  ok: true,
+                  cleared: false,
+                  staleRevokeIgnored: true,
+                  reason: 'source-mismatch',
+                  watermarkRecorded: true,
+                  modeBootId: instState.modeBootId,
+                  modeEpoch: instState.modeEpoch,
+                  runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch },
+                  persistence: { mode: 'memory', persisted: false },
+                }),
+              };
+            }
+            const shouldClear = Boolean(
+              instState.hasKey &&
+                body.hostKeySource === instState.hostKeySource &&
+                instState.hostKeyGen <= body.maxHostKeyGen &&
+                instState.hostInjectSeq <= body.maxSourceInjectSeq,
+            );
+            if (shouldClear) {
+              instState.hasKey = false;
+              instState.hostKeySource = '';
+              instState.hostKeyGen = 0;
+            }
+            instState.modeEpoch += 1;
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                ok: true,
+                cleared: shouldClear,
+                staleRevokeIgnored: false,
+                watermarkRecorded: true,
+                modeBootId: instState.modeBootId,
+                modeEpoch: instState.modeEpoch,
+                runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: instState.modeBootId, modeEpoch: instState.modeEpoch },
+                persistence: { mode: 'memory', persisted: false },
+              }),
+            };
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+
+      const r = await rpcOf(h, rpcMethod, rpcParams);
+      assert.equal(revokesFired, 2, `[${syncKind}] Both obligations must fire remote revokes`);
+      assert.equal(instState.hasKey, false, `[${syncKind}] Active simulated key must be cleared remotely`);
+      assert.equal(modePosts, 0, `[${syncKind}] 0 POST /runtime/mode`);
+      assert.equal(aiInjects, 0, `[${syncKind}] 0 AI injections`);
+      const errs = syncKind === 'normal-sync' ? r.result?.settlementErrors : r.details?.settlementErrors;
+      if (syncKind === 'normal-sync') {
+        assert.equal(r.ok, true);
+        assert.equal(r.result.ok, false);
+      } else {
+        assert.equal(r.ok, false);
+        assert.equal(r.errorCode, 'KV_WRITE_OUTCOME_UNKNOWN');
+      }
+      assert.ok(Array.isArray(errs) && errs.length >= 3, `[${syncKind}] settlementErrors MUST preserve all prior errors AND append KV_READ_FAILED, got ${JSON.stringify(errs)}`);
+      assert.equal(errs.some((e) => e.code === 'KV_WRITE_OUTCOME_UNKNOWN' && e.obligationId === 'ob-p11-1'), true, `[${syncKind}] Must retain ob-1 KV_WRITE_OUTCOME_UNKNOWN`);
+      assert.equal(errs.some((e) => e.code === 'KV_LOCK_QUARANTINED_PUT_UNKNOWN' && e.obligationId === 'ob-p11-2'), true, `[${syncKind}] Must retain ob-2 KV_LOCK_QUARANTINED_PUT_UNKNOWN`);
+      assert.equal(errs.some((e) => e.code === 'KV_READ_FAILED'), true, `[${syncKind}] Must append final KV_READ_FAILED`);
+      const insp = await vaultMod.inspectKvLock({ pluginHome: homeKvRead });
+      assert.equal(insp.locked, true, `[${syncKind}] KV lock must remain quarantined`);
+      assert.equal(insp.quarantined, true, `[${syncKind}] KV lock quarantined flag must remain true`);
+    } finally {
+      fs.rmSync(homeKvRead, { recursive: true, force: true });
+    }
+  }
+});
+
+test('v0.5.13 Group 3 (P1-2 cloud-mode only deleted-B settlement leaves unrevokedOffline empty): across normal sync & preference sync (both pre-existing targeted ob-tgt-B in cloud mode and turning hybrid off with allInstances ob), settling against terminal deleted B produces unrevokedOffline=[] and formatPreferenceSyncMessage reports zero offline unrevoked warnings; empty list or filtered:true still accurately reports unrevokedOffline', async () => {
+  const win = {};
+  const sharedSandbox = { window: win, document: {}, navigator: {}, crypto: globalThis.crypto, BroadcastChannel: class {}, fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }) };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
+  const shared = win.CloudDiveUiShared;
+
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v513-g3-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. Settled cloud-mode only deleted B -> unrevokedOffline MUST be empty across normal sync & preference sync!
+  for (const [label, hybridInit, initObs, rpcMethod, rpcParams] of [
+    [
+      'normal-sync-cloud-targeted-deleted-B',
+      false,
+      {
+        'p-p12': {
+          obligations: [
+            {
+              id: 'ob-p12-b',
+              gen: 1,
+              kind: 'disable-seq',
+              scope: 'all',
+              allInstances: false,
+              targetSns: ['sn-B'],
+              clearedSns: [],
+              revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 },
+              reason: 'cloud-tgt-b',
+              createdAt: Date.now(),
+            },
+          ],
+        },
+      },
+      'ui/sync_hybrid_and_ai',
+      { profile: 'p-p12', syncMode: true, syncAi: false },
+    ],
+    [
+      'pref-sync-cloud-targeted-deleted-B',
+      false,
+      {
+        'p-p12': {
+          obligations: [
+            {
+              id: 'ob-p12-b',
+              gen: 1,
+              kind: 'disable-seq',
+              scope: 'all',
+              allInstances: false,
+              targetSns: ['sn-B'],
+              clearedSns: [],
+              revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 },
+              reason: 'cloud-tgt-b',
+              createdAt: Date.now(),
+            },
+          ],
+        },
+      },
+      'ui/update_preferences',
+      { hybrid_compact_bar: false },
+    ],
+    [
+      'pref-sync-turn-hybrid-off-only-deleted-B',
+      true,
+      {},
+      'ui/update_preferences',
+      { hybrid_mode_enabled: false },
+    ],
+  ]) {
+    const h = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-p12',
+        hybrid_mode_enabled: hybridInit,
+        hybrid_compact_bar: true,
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: initObs,
+        profiles: [{ id: 'p-p12', label: 'P12', backend: 'cnb', repo: 'acme/p12', branch: 'main', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              list: [{ sn: 'sn-B', slug: 'acme/p12', branch: 'main', status: 'deleted', business_id: '' }],
+              total: 1,
+              has_more: false,
+            }),
+          };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const r = await rpcOf(h, rpcMethod, rpcParams);
+    assert.equal(r.ok, true, `[${label}] RPC should succeed`);
+    assert.equal(h.getKv().pending_ai_revocations['p-p12'], undefined, `[${label}] Obligation MUST be fully settled against terminal deleted B`);
+    const unrev = r.result?.revocation?.unrevokedOffline || [];
+    assert.deepEqual(unrev, [], `[${label}] Fully settled cloud-mode deleted-B MUST NOT emit SN-less unrevokedOffline placeholder`);
+    const zhMsg = shared.formatPreferenceSyncMessage(r.result, { isZh: true });
+    const enMsg = shared.formatPreferenceSyncMessage(r.result, { isZh: false });
+    assert.doesNotMatch(zhMsg.text, /离线未撤销/, `[${label}] Zh UI summary MUST NOT falsely claim offline unrevoked: ${zhMsg.text}`);
+    assert.doesNotMatch(enMsg.text, /offline unrevoked/i, `[${label}] En UI summary MUST NOT falsely claim offline unrevoked: ${enMsg.text}`);
+  }
+
+  // 2. Negative controls: unsettled empty list OR filtered:true MUST still report unrevokedOffline accurately!
+  for (const [negLabel, listPayload] of [
+    ['empty-list-unsettled', { list: [], total: 0, has_more: false }],
+    ['filtered-deleted-B-unsettled', { list: [{ sn: 'sn-B', slug: 'acme/p12', branch: 'main', status: 'deleted', business_id: '' }], total: 1, has_more: false, filtered: true }],
+  ]) {
+    const hNeg = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-p12',
+        hybrid_mode_enabled: false,
+        hybrid_compact_bar: true,
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: {
+          'p-p12': {
+            obligations: [
+              {
+                id: 'ob-p12-neg',
+                gen: 1,
+                kind: 'disable-seq',
+                scope: 'all',
+                allInstances: false,
+                targetSns: ['sn-B'],
+                clearedSns: [],
+                revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 },
+                reason: 'cloud-neg',
+                createdAt: Date.now(),
+              },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-p12', label: 'P12', backend: 'cnb', repo: 'acme/p12', branch: 'main', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, status: 200, body: JSON.stringify(listPayload) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const rNeg = await rpcOf(hNeg, 'ui/sync_hybrid_and_ai', { profile: 'p-p12', syncMode: true, syncAi: false });
+    assert.equal(rNeg.ok, true);
+    assert.ok(hNeg.getKv().pending_ai_revocations['p-p12'], `[${negLabel}] Obligation MUST stay unsettled`);
+    assert.equal(rNeg.result.revocation.unrevokedOffline.some((x) => x.profile === 'p-p12'), true, `[${negLabel}] Unsettled obligation MUST still report unrevokedOffline`);
   }
 });
