@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.8).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.9).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.8';
+const PLUGIN_VERSION_DEFAULT = '0.5.9';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 const WORKER_INSTANCE_ID = crypto.randomUUID();
 const liveInMemoryOpTokens = new Set();
@@ -1998,7 +1998,14 @@ function defaultHttpsProxyTransport({ url, method, headers, body, timeoutMs }) {
 
 async function withTrackedPendingInitOp({ pluginHome, scope, initOpId, generation, leaseToken, kind = 'init_op', requireIfPending = false } = {}, fn) {
   const rawScope = String(scope || '').trim();
+  const hasAnyExplicitLease = Boolean(
+    (initOpId !== undefined && initOpId !== null && String(initOpId).trim() !== '') ||
+      (leaseToken !== undefined && leaseToken !== null && String(leaseToken).trim() !== ''),
+  );
   if (!rawScope || rawScope === vaultProvider.DEFAULT_VAULT_SCOPE) {
+    if (hasAnyExplicitLease) {
+      throw makeCodedError('INIT_OWNERSHIP_CONFLICT', `Stale initOpId/leaseToken cannot be passed for '${kind}' on default scope.`);
+    }
     return fn();
   }
   const cleanScope = vaultProvider.validateVaultScope(rawScope, { allowDefault: false });
@@ -2008,6 +2015,12 @@ async function withTrackedPendingInitOp({ pluginHome, scope, initOpId, generatio
     const inspected = await vaultProvider.inspectInitScope({ pluginHome, scope: cleanScope });
     isPending = Boolean(inspected?.exists && inspected.initState === 'pending');
   } catch {}
+  if (!isPending && hasAnyExplicitLease) {
+    throw makeCodedError(
+      'INIT_OWNERSHIP_CONFLICT',
+      `Refusing '${kind}' on scope '${cleanScope}': stale initOpId/leaseToken cannot be used after scope is ready.`,
+    );
+  }
   if (!isPending && !hasExplicitLease) {
     return fn();
   }
@@ -2315,6 +2328,23 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
   }
   const expectedModeEpoch = params.expectedModeEpoch;
   const expectedHostMode = typeof params?.expectedHostMode === 'string' ? params.expectedHostMode.trim() : '';
+  const canonicalHostKeySource = `scope:${aiKeyScope}`;
+  if (params?.hostKeySource !== undefined && params?.hostKeySource !== null) {
+    if (typeof params.hostKeySource !== 'string' || params.hostKeySource.trim() !== canonicalHostKeySource) {
+      throw makeCodedError(
+        'INVALID_ARGUMENT',
+        `vault/push_chat_config hostKeySource mismatch (expected '${canonicalHostKeySource}').`,
+      );
+    }
+  }
+  let hostInjectSeq;
+  if (params?.hostInjectSeq !== undefined && params?.hostInjectSeq !== null) {
+    if (typeof params.hostInjectSeq !== 'number' || !Number.isSafeInteger(params.hostInjectSeq) || params.hostInjectSeq < 1) {
+      throw makeCodedError('INVALID_ARGUMENT', 'vault/push_chat_config hostInjectSeq must be a positive safe integer.');
+    }
+    hostInjectSeq = params.hostInjectSeq;
+  }
+  const hostKeyGen = provider === 'cnb' ? 0 : (Number.isSafeInteger(bundleKeyGen) && bundleKeyGen >= 0 ? bundleKeyGen : 0);
   const payload = {
     provider,
     ...(modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
@@ -2323,6 +2353,9 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     ...(chatApiKey ? { apiKey: chatApiKey } : {}),
     persistMode: 'memory',
     managedByHost: true,
+    hostKeySource: canonicalHostKeySource,
+    hostKeyGen,
+    ...(hostInjectSeq !== undefined ? { hostInjectSeq } : {}),
     expectedBootId,
     expectedModeEpoch,
     ...(expectedHostMode ? { expectedHostMode } : {}),
@@ -2453,6 +2486,9 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       provider,
       model: parsedResp?.config?.model || model,
       keyScope: aiKeyScope,
+      hostKeySource: canonicalHostKeySource,
+      hostKeyGen,
+      ...(hostInjectSeq !== undefined ? { hostInjectSeq } : {}),
       ...(bundleKeyGen ? { keyGen: bundleKeyGen } : {}),
       ...(respBootId ? { modeBootId: respBootId } : {}),
       ...(respEpoch !== null ? { modeEpoch: respEpoch } : {}),
@@ -2643,7 +2679,22 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       return vaultProvider.acquireKvLock({
         pluginHome: params?.pluginHome ?? testPluginHome,
         waitMs: params?.waitMs,
-        ttlMs: params?.ttlMs,
+        lockId: params?.lockId || '',
+        clientId: params?.clientId || '',
+        casSupported: params?.casSupported === true,
+      });
+    }
+    case 'vault/verify_kv_lock': {
+      return vaultProvider.verifyKvLock({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
+        dev: params?.dev,
+        ino: params?.ino,
+      });
+    }
+    case 'vault/inspect_kv_lock': {
+      return vaultProvider.inspectKvLock({
+        pluginHome: params?.pluginHome ?? testPluginHome,
         lockId: params?.lockId || '',
       });
     }
@@ -2653,6 +2704,13 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         lockId: params?.lockId || '',
         dev: params?.dev,
         ino: params?.ino,
+      });
+    }
+    case 'vault/force_recover_kv_lock': {
+      return vaultProvider.forceRecoverOrphanedKvLock({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        expectedLockId: params?.expectedLockId || '',
+        expectedPid: params?.expectedPid,
       });
     }
     case 'vault/init_scope': {
@@ -2674,6 +2732,8 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         allowOverwrite: Boolean(params?.allowOverwrite),
         resumeInit: Boolean(params?.resumeInit),
         allowIdleHandover: Boolean(params?.allowIdleHandover),
+        expectedInitOpId: params?.expectedInitOpId || '',
+        expectedGeneration: params?.expectedGeneration,
         initJournal: params?.initJournal || null,
         pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
@@ -2816,6 +2876,18 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       });
     }
     case 'vault/set_chat_api_key': {
+      if (typeof params?.expectedClearSeq !== 'number' || !Number.isSafeInteger(params.expectedClearSeq) || params.expectedClearSeq < 0) {
+        throw makeCodedError('INVALID_ARGUMENT', 'vault/set_chat_api_key requires non-negative safe integer expectedClearSeq.');
+      }
+      if (typeof params?.minKeyGen !== 'number' || !Number.isSafeInteger(params.minKeyGen) || params.minKeyGen < 0) {
+        throw makeCodedError('INVALID_ARGUMENT', 'vault/set_chat_api_key requires non-negative safe integer minKeyGen.');
+      }
+      if (typeof params?.keyGen !== 'number' || !Number.isSafeInteger(params.keyGen) || params.keyGen < 1) {
+        throw makeCodedError('INVALID_ARGUMENT', 'vault/set_chat_api_key requires positive safe integer keyGen (> 0).');
+      }
+      if (typeof params?.saveOpId !== 'string' || !params.saveOpId.trim() || params.saveOpId.trim().length > 128 || /[\r\n\0]/.test(params.saveOpId)) {
+        throw makeCodedError('INVALID_ARGUMENT', 'vault/set_chat_api_key requires non-empty single-line string saveOpId.');
+      }
       const targetHome = params?.pluginHome ?? testPluginHome;
       const targetScope = params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE;
       return withTrackedPendingInitOp(
@@ -2835,10 +2907,10 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
             apiKey: params?.apiKey ?? params?.value,
             provider: params?.provider || '',
             baseUrl: params?.baseUrl ?? params?.modelBaseUrl ?? '',
-            minKeyGen: params?.minKeyGen,
-            expectedClearSeq: params?.expectedClearSeq,
-            saveOpId: params?.saveOpId,
-            keyGen: params?.keyGen,
+            minKeyGen: params.minKeyGen,
+            expectedClearSeq: params.expectedClearSeq,
+            saveOpId: params.saveOpId,
+            keyGen: params.keyGen,
             initOpId: params?.initOpId,
             generation: params?.generation,
             leaseToken: params?.leaseToken,
@@ -2847,11 +2919,17 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       );
     }
     case 'vault/clear_chat_api_key': {
+      if (typeof params?.clearSeq !== 'number' || !Number.isSafeInteger(params.clearSeq) || params.clearSeq <= 0) {
+        throw makeCodedError('INVALID_ARGUMENT', 'vault/clear_chat_api_key requires positive safe integer clearSeq (> 0).');
+      }
+      if (typeof params?.minKeyGen !== 'number' || !Number.isSafeInteger(params.minKeyGen) || params.minKeyGen <= 0) {
+        throw makeCodedError('INVALID_ARGUMENT', 'vault/clear_chat_api_key requires positive safe integer minKeyGen (> 0).');
+      }
       return vaultProvider.clearChatApiKey({
         pluginHome: params?.pluginHome ?? testPluginHome,
         scope: params?.scope || vaultProvider.DEFAULT_VAULT_SCOPE,
-        minKeyGen: params?.minKeyGen,
-        clearSeq: params?.clearSeq,
+        minKeyGen: params.minKeyGen,
+        clearSeq: params.clearSeq,
         reason: params?.reason,
         initOpId: params?.initOpId,
         generation: params?.generation,

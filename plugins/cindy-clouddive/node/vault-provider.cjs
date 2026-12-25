@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.8)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.9)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.8';
+const DEFAULT_PLUGIN_VERSION = '0.5.9';
 const FSYNC_UNSUPPORTED_CODES = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
@@ -1276,7 +1276,26 @@ const EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES = new Set([
 ]);
 const LOCAL_HTTP_FORBIDDEN_404_RE = /permission|denied|forbidden|unauthoriz|invalid\s+route|no\s+route|unsupported\s+path|sealed|invalid\s+token|bad\s+token|auth/i;
 
-function isExplicitLocalHttpNotFound(res) {
+function hasNonEmptyContradictorySecretValue(v) {
+  if (v === undefined || v === null) return false;
+  if (typeof v === 'string') return v.trim().length > 0;
+  return true;
+}
+
+function assertNoContradictoryNotFoundValue(data, valueJsonPath = 'data.data.value') {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  if (data.found !== false) return;
+  const pathVal = valueJsonPath ? getDotPath(data, valueJsonPath) : undefined;
+  const topVal = Object.prototype.hasOwnProperty.call(data, 'value') ? data.value : undefined;
+  if (hasNonEmptyContradictorySecretValue(pathVal) || hasNonEmptyContradictorySecretValue(topVal)) {
+    throw makeError(
+      'VAULT_CORRUPT_SECRET',
+      `Local HTTP Vault returned contradictory payload: found=false with non-empty secret value at '${valueJsonPath}' or top-level 'value'.`,
+    );
+  }
+}
+
+function isExplicitLocalHttpNotFound(res, valueJsonPath = 'data.data.value') {
   if (!res || res.status !== 404) return false;
   const raw = typeof res.rawText === 'string' ? res.rawText.trim() : '';
   const ct = String(res.contentType || '').toLowerCase();
@@ -1291,6 +1310,13 @@ function isExplicitLocalHttpNotFound(res) {
 
   // Reject any error/permission/route/auth diagnostic payloads even on HTTP 404!
   if (d.found === true) return false;
+  if (d.found === false) {
+    const pathVal = valueJsonPath ? getDotPath(d, valueJsonPath) : undefined;
+    const topVal = Object.prototype.hasOwnProperty.call(d, 'value') ? d.value : undefined;
+    if (hasNonEmptyContradictorySecretValue(pathVal) || hasNonEmptyContradictorySecretValue(topVal)) {
+      return false;
+    }
+  }
   if (Array.isArray(d.errors) && d.errors.length > 0) return false;
   if (typeof d.message === 'string' && LOCAL_HTTP_FORBIDDEN_404_RE.test(d.message)) return false;
   if (typeof d.detail === 'string' && LOCAL_HTTP_FORBIDDEN_404_RE.test(d.detail)) return false;
@@ -1367,7 +1393,8 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
       timeoutMs,
     });
     if (res.status === 404) {
-      if (isExplicitLocalHttpNotFound(res)) return { state: 'missing' };
+      assertNoContradictoryNotFoundValue(res.data, valueJsonPath);
+      if (isExplicitLocalHttpNotFound(res, valueJsonPath)) return { state: 'missing' };
       throw makeError(
         'VAULT_HTTP_ERROR',
         `Local HTTP Vault returned non-missing HTTP 404 response (HTML, permission/route error, or unrecognized 404 payload).`,
@@ -1380,6 +1407,7 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
     if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
       throw makeError('VAULT_INVALID_RESPONSE', 'Local HTTP Vault returned empty or non-object JSON payload.');
     }
+    assertNoContradictoryNotFoundValue(res.data, valueJsonPath);
     const primaryVal = getDotPath(res.data, valueJsonPath);
     const val = primaryVal !== undefined ? primaryVal : getDotPath(res.data, 'value');
     if (val === undefined || val === null) {
@@ -1516,7 +1544,8 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
         timeoutMs,
       });
       if (res.status === 404) {
-        if (!isExplicitLocalHttpNotFound(res)) {
+        assertNoContradictoryNotFoundValue(res.data, valueJsonPath);
+        if (!isExplicitLocalHttpNotFound(res, valueJsonPath)) {
           throw makeError(
             'VAULT_HTTP_ERROR',
             'Local HTTP Vault delete returned non-missing HTTP 404 response (HTML, permission/route error, or unrecognized 404 payload).',
@@ -1889,6 +1918,12 @@ function isPidDead(pid) {
   }
 }
 
+function isPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  return !isPidDead(n);
+}
+
 function resolveLocksDir(homeReal) {
   const { candidate } = resolveConfinedPluginPath(homeReal, LOCKS_SUBDIR, { allowedSubdir: 'vaults' });
   ensureDirStrict(path.join(homeReal, 'vaults'), 0o700);
@@ -2025,7 +2060,14 @@ async function withVaultScopeLock({ pluginHome, scope, opId = '', waitMs = 1500,
   }
 }
 
-async function acquireKvLock({ pluginHome, waitMs = 5000, ttlMs = 30000, lockId = '', _testHooks = null } = {}) {
+async function acquireKvLock({
+  pluginHome,
+  waitMs = 5000,
+  lockId = '',
+  clientId = '',
+  casSupported = false,
+  _testHooks = null,
+} = {}) {
   const homePath = resolvePluginHomePath(pluginHome);
   const homeReal = fs.existsSync(homePath)
     ? fs.realpathSync(homePath)
@@ -2034,7 +2076,7 @@ async function acquireKvLock({ pluginHome, waitMs = 5000, ttlMs = 30000, lockId 
   const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
   const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
   const myLockId = String(lockId || '').trim().slice(0, 128) || crypto.randomUUID();
-  const safeTtlMs = Math.max(1000, Math.min(120000, Number(ttlMs) || 30000));
+  const myClientId = String(clientId || '').trim().slice(0, 128);
   const deadline = Date.now() + Math.max(0, Number(waitMs) || 5000);
   let attempt = 0;
 
@@ -2046,7 +2088,13 @@ async function acquireKvLock({ pluginHome, waitMs = 5000, ttlMs = 30000, lockId 
       fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
       st = fs.fstatSync(fd);
       const now = Date.now();
-      const payload = `${JSON.stringify({ scope: '_kv', lockId: myLockId, pid: process.pid, ts: now, expiresAt: now + safeTtlMs })}\n`;
+      const payload = `${JSON.stringify({
+        scope: '_kv',
+        lockId: myLockId,
+        ...(myClientId ? { clientId: myClientId } : {}),
+        pid: process.pid,
+        acquiredAt: now,
+      })}\n`;
       writeAllSync(fd, payload, { _testHooks: _testHooks?.kvLockWrite || _testHooks, context: { lockPath } });
       fsyncStrict(fd, { _testHooks: _testHooks?.kvLockWrite || _testHooks, context: { lockPath } });
       if (process.platform !== 'win32') {
@@ -2057,7 +2105,7 @@ async function acquireKvLock({ pluginHome, waitMs = 5000, ttlMs = 30000, lockId 
       const dev = Number(st.dev);
       const ino = Number(st.ino);
       st = null;
-      return { ok: true, lockId: myLockId, dev, ino, lockPath };
+      return { ok: true, lockId: myLockId, ...(myClientId ? { clientId: myClientId } : {}), pid: process.pid, acquiredAt: now, dev, ino, lockPath };
     } catch (err) {
       if (fd >= 0) {
         try { fs.closeSync(fd); } catch {}
@@ -2067,29 +2115,200 @@ async function acquireKvLock({ pluginHome, waitMs = 5000, ttlMs = 30000, lockId 
       }
       if (!err || err.code !== 'EEXIST') throw err;
       let reclaimed = false;
+      let orphanedDeadHolder = null;
+      let lst = null;
       try {
-        const lst = fs.lstatSync(lockPath);
-        if (!lst.isSymbolicLink() && lst.isFile()) {
-          const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          const deadOtherPid = existing && Number.isInteger(existing.pid) && existing.pid !== process.pid && isPidDead(existing.pid);
-          const expired = existing && Number.isFinite(Number(existing.expiresAt)) && Date.now() > Number(existing.expiresAt);
-          if (deadOtherPid || expired) {
+        lst = fs.lstatSync(lockPath);
+      } catch (statErr) {
+        if (statErr && statErr.code === 'ENOENT') continue;
+        throw statErr;
+      }
+      if (lst.isSymbolicLink()) {
+        throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV lock file: ${lockPath}`);
+      }
+      if (lst.isFile()) {
+        let existing = null;
+        try {
+          existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        } catch {}
+        // NEVER steal a live holder lock based on wall-clock TTL/age!
+        // Only examine reclamation if the recorded holder PID is confirmed dead (ESRCH).
+        const deadOtherPid = Boolean(
+          existing && Number.isInteger(existing.pid) && existing.pid !== process.pid && isPidDead(existing.pid),
+        );
+        if (deadOtherPid) {
+          if (casSupported === true) {
             const verifySt = fs.lstatSync(lockPath);
             if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(lst.dev) && Number(verifySt.ino) === Number(lst.ino)) {
               fs.unlinkSync(lockPath);
               reclaimed = true;
             }
+          } else {
+            // Without server-side CAS protection on PUT /kv, an old VM whose Worker exited may still have
+            // an in-flight PUT /kv. Fail closed and require explicit forceRecoverOrphanedKvLock!
+            orphanedDeadHolder = {
+              pid: existing.pid,
+              lockId: existing.lockId || '',
+              clientId: existing.clientId || '',
+              acquiredAt: existing.acquiredAt || 0,
+            };
           }
         }
-      } catch {}
+      }
+      if (orphanedDeadHolder) {
+        throw makeError(
+          'KV_LOCK_ORPHANED_REQUIRES_RECOVERY',
+          `Cross-VM KV lock is orphaned by exited Worker (pid=${orphanedDeadHolder.pid}, lockId=${orphanedDeadHolder.lockId || 'unknown'}) without server-side CAS protection; an old VM PUT /kv may still be in flight. Explicitly call forceRecoverOrphanedKvLock after confirming no writers are active.`,
+          { orphanedLock: orphanedDeadHolder },
+        );
+      }
       if (reclaimed) continue;
       if (Date.now() >= deadline) {
-        throw makeError('VAULT_KV_LOCK_BUSY', 'Cross-VM KV mutex lock timed out while waiting for another writer; retry shortly.');
+        throw makeError('VAULT_KV_LOCK_BUSY', 'Cross-VM KV mutex lock timed out while waiting for active holder; retry shortly.');
       }
       const delayMs = Math.min(35, 5 + attempt * 2);
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
+}
+
+async function verifyKvLock({ pluginHome, lockId = '', dev = undefined, ino = undefined } = {}) {
+  const cleanLockId = String(lockId || '').trim();
+  if (!cleanLockId) return { ok: true, valid: false, reason: 'missing-lock-id' };
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return { ok: true, valid: false, reason: 'missing' };
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+  let cur;
+  try {
+    cur = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: true, valid: false, reason: 'missing' };
+    throw err;
+  }
+  if (cur.isSymbolicLink()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV lock file: ${lockPath}`);
+  }
+  if (!cur.isFile()) return { ok: true, valid: false, reason: 'not-file' };
+  if (dev !== undefined && ino !== undefined) {
+    if (Number(cur.dev) !== Number(dev) || Number(cur.ino) !== Number(ino)) {
+      return { ok: true, valid: false, reason: 'identity-mismatch' };
+    }
+  }
+  let existing;
+  try {
+    existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    return { ok: true, valid: false, reason: 'corrupt' };
+  }
+  if (!existing || existing.lockId !== cleanLockId) {
+    return { ok: true, valid: false, reason: 'lock-id-mismatch' };
+  }
+  if (existing.pid !== process.pid) {
+    return { ok: true, valid: false, reason: 'pid-mismatch' };
+  }
+  return {
+    ok: true,
+    valid: true,
+    lockId: existing.lockId,
+    clientId: existing.clientId || '',
+    pid: existing.pid,
+    acquiredAt: existing.acquiredAt || 0,
+    dev: Number(cur.dev),
+    ino: Number(cur.ino),
+  };
+}
+
+async function inspectKvLock({ pluginHome, lockId = '' } = {}) {
+  const cleanLockId = String(lockId || '').trim();
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return { ok: true, locked: false };
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+  let cur;
+  try {
+    cur = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: true, locked: false };
+    throw err;
+  }
+  if (cur.isSymbolicLink()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV lock file: ${lockPath}`);
+  }
+  if (!cur.isFile()) return { ok: true, locked: false };
+  let existing = null;
+  try {
+    existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    return { ok: true, locked: true, corrupt: true, dev: Number(cur.dev), ino: Number(cur.ino) };
+  }
+  return {
+    ok: true,
+    locked: true,
+    matchesLockId: Boolean(cleanLockId && existing?.lockId === cleanLockId),
+    lockId: existing?.lockId || '',
+    clientId: existing?.clientId || '',
+    pid: existing?.pid ?? null,
+    pidAlive: existing && Number.isInteger(existing.pid) ? isPidAlive(existing.pid) : false,
+    acquiredAt: existing?.acquiredAt || 0,
+    dev: Number(cur.dev),
+    ino: Number(cur.ino),
+  };
+}
+
+async function forceRecoverOrphanedKvLock({ pluginHome, expectedLockId = '', expectedPid = undefined } = {}) {
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return { ok: true, recovered: false };
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+  let cur;
+  try {
+    cur = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: true, recovered: false };
+    throw err;
+  }
+  if (cur.isSymbolicLink()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV lock file: ${lockPath}`);
+  }
+  if (!cur.isFile()) return { ok: true, recovered: false };
+  let existing = null;
+  try {
+    existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {}
+  if (existing && Number.isInteger(existing.pid) && isPidAlive(existing.pid)) {
+    throw makeError(
+      'KV_LOCK_HOLDER_ALIVE',
+      `Refusing to force-recover KV lock: holder process pid=${existing.pid} is still alive.`,
+    );
+  }
+  const wantLockId = String(expectedLockId || '').trim();
+  if (wantLockId && existing?.lockId !== wantLockId) {
+    throw makeError('KV_LOCK_MISMATCH', `KV lockId mismatch during recovery (expected '${wantLockId}', got '${existing?.lockId || ''}').`);
+  }
+  if (expectedPid !== undefined && expectedPid !== null && Number(existing?.pid) !== Number(expectedPid)) {
+    throw makeError('KV_LOCK_MISMATCH', `KV lock pid mismatch during recovery (expected ${expectedPid}, got ${existing?.pid}).`);
+  }
+  const verifySt = fs.lstatSync(lockPath);
+  if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(cur.dev) && Number(verifySt.ino) === Number(cur.ino)) {
+    fs.unlinkSync(lockPath);
+    return {
+      ok: true,
+      recovered: true,
+      previousLock: existing
+        ? {
+            pid: existing.pid,
+            lockId: existing.lockId || '',
+            clientId: existing.clientId || '',
+            acquiredAt: existing.acquiredAt || 0,
+          }
+        : null,
+    };
+  }
+  return { ok: true, recovered: false };
 }
 
 async function releaseKvLock({ pluginHome, lockId = '', dev = undefined, ino = undefined } = {}) {
@@ -2138,7 +2357,7 @@ function getInitLeasePath(homeReal, scope) {
 
 function getAliveActiveOps(leaseDoc) {
   const ops = Array.isArray(leaseDoc?.activeOps) ? leaseDoc.activeOps : [];
-  return ops.filter((op) => op && typeof op === 'object' && typeof op.opToken === 'string' && op.opToken && !isPidDead(op.pid));
+  return ops.filter((op) => op && typeof op === 'object' && typeof op.opToken === 'string' && op.opToken && isPidAlive(op.pid));
 }
 
 function readInitLeaseUnlocked(homeReal, scope) {
@@ -2208,6 +2427,8 @@ function acquireInitLeaseUnlocked({
   generation,
   ownerPid = process.pid,
   allowIdleHandover = false,
+  expectedInitOpId = '',
+  expectedGeneration = undefined,
   _testHooks = null,
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
@@ -2222,6 +2443,7 @@ function acquireInitLeaseUnlocked({
     if (existing) {
       const holderPid = existing.doc?.ownerPid;
       const aliveOps = getAliveActiveOps(existing.doc);
+      // Even if ownerPid is dead (ESRCH), refuse takeover if ANY activeOp belongs to another live Worker (isPidAlive(op.pid))!
       if (aliveOps.length > 0) {
         throw makeError(
           'VAULT_INIT_IN_PROGRESS',
@@ -2229,12 +2451,30 @@ function acquireInitLeaseUnlocked({
         );
       }
       const holderDead = isPidDead(holderPid);
-      const canIdleHandover = Boolean(existing.doc?.draining === true || allowIdleHandover === true);
-      if (!holderDead && !canIdleHandover) {
-        throw makeError(
-          'VAULT_INIT_IN_PROGRESS',
-          `Initialization for vault scope '${cleanScope}' is currently active (pid=${holderPid}, initOpId=${existing.doc?.initOpId || 'unknown'}); refusing concurrent takeover.`,
-        );
+      if (!holderDead) {
+        // Live lease holder: NEVER allow stale allowIdleHandover flag to override a non-draining lease!
+        // Require draining === true AND activeOps.length === 0 AND exact expectedInitOpId + expectedGeneration match!
+        if (existing.doc?.draining !== true) {
+          throw makeError(
+            'VAULT_INIT_IN_PROGRESS',
+            `Initialization for vault scope '${cleanScope}' is currently active and non-draining (pid=${holderPid}, initOpId=${existing.doc?.initOpId || 'unknown'}); refusing concurrent takeover.`,
+          );
+        }
+        const cleanExpInitOpId = typeof expectedInitOpId === 'string' ? expectedInitOpId.trim() : '';
+        const hasValidExpGen =
+          typeof expectedGeneration === 'number' && Number.isSafeInteger(expectedGeneration) && expectedGeneration >= 1;
+        if (
+          allowIdleHandover !== true ||
+          !cleanExpInitOpId ||
+          !hasValidExpGen ||
+          existing.doc?.initOpId !== cleanExpInitOpId ||
+          Number(existing.doc?.generation) !== expectedGeneration
+        ) {
+          throw makeError(
+            'INIT_OWNERSHIP_CONFLICT',
+            `Refusing idle handover for draining vault scope '${cleanScope}': expected (initOpId=${existing.doc?.initOpId || ''}, generation=${existing.doc?.generation}), got (expectedInitOpId=${cleanExpInitOpId || '<missing>'}, expectedGeneration=${String(expectedGeneration)}).`,
+          );
+        }
       }
       const staleOps = Array.isArray(existing.doc?.activeOps) ? existing.doc.activeOps : [];
       if (staleOps.length > 0) {
@@ -2247,7 +2487,7 @@ function acquireInitLeaseUnlocked({
         reclaimedUnknownOp = existing.doc.lastUnknownOp;
       }
 
-      if (!holderDead && canIdleHandover) {
+      if (!holderDead) {
         // Atomic verifiable idle handover inside scope lock: bump generation & rotate leaseToken in place via atomic rename!
         const handedGen = Math.max(nextGen, (Number.isSafeInteger(Number(existing.doc?.generation)) ? Number(existing.doc.generation) : 0) + 1);
         const handoverDoc = {
@@ -2535,8 +2775,7 @@ async function reconcileInitOp({
       }
       const matchesTarget =
         (cleanClientReqId && op.clientRequestId === cleanClientReqId) ||
-        (cleanOpToken && op.opToken === cleanOpToken) ||
-        (!cleanClientReqId && !cleanOpToken && cleanWorkerId && op.workerInstanceId && op.workerInstanceId !== cleanWorkerId);
+        (cleanOpToken && op.opToken === cleanOpToken);
       if (!matchesTarget) {
         remaining.push(op);
         continue;
@@ -2546,14 +2785,13 @@ async function reconcileInitOp({
         remaining.push(op);
         continue;
       }
+      // ONLY clean an operation with an alive PID if it belongs to THIS exact Worker instance
+      // (op.workerInstanceId === WORKER_INSTANCE_ID) and is confirmed NOT in this process's live memory!
+      // NEVER treat a different live workerInstanceId as restarted (could be another concurrent live Worker)!
       const sameWorkerConfirmedNotInMem = Boolean(
         cleanWorkerId && op.workerInstanceId && op.workerInstanceId === cleanWorkerId && !liveMemSet.has(op.opToken),
       );
-      const differentRestartedWorker = Boolean(
-        cleanWorkerId && op.workerInstanceId && op.workerInstanceId !== cleanWorkerId,
-      );
-      const legacyNoWorkerIdNotInMem = Boolean(!op.workerInstanceId && !liveMemSet.has(op.opToken));
-      if (sameWorkerConfirmedNotInMem || differentRestartedWorker || legacyNoWorkerIdNotInMem) {
+      if (sameWorkerConfirmedNotInMem) {
         cleaned.push(op.opToken);
         lastUnknownOp = { ...op, outcome: 'reconciled_dropped_receipt', reconciledAt: Date.now() };
         changed = true;
@@ -3077,6 +3315,8 @@ async function initVaultScope({
   allowOverwrite = false,
   resumeInit = false,
   allowIdleHandover = false,
+  expectedInitOpId = '',
+  expectedGeneration = undefined,
   initJournal = null,
   pluginVersion = DEFAULT_PLUGIN_VERSION,
   _testHooks = null,
@@ -3154,6 +3394,8 @@ async function initVaultScope({
           initOpId: existingDoc.initOpId,
           generation: nextGen,
           allowIdleHandover: Boolean(allowIdleHandover),
+          expectedInitOpId,
+          expectedGeneration,
           _testHooks,
         });
         const effectiveGen = Number.isSafeInteger(lease.generation) ? lease.generation : nextGen;
@@ -4016,6 +4258,13 @@ async function rollbackVaultScope({ pluginHome, scope, ownerProfileId, initOpId,
   });
 }
 
+function hasExplicitInitLeaseParams({ initOpId, leaseToken } = {}) {
+  return Boolean(
+    (initOpId !== undefined && initOpId !== null && String(initOpId).trim() !== '') ||
+      (leaseToken !== undefined && leaseToken !== null && String(leaseToken).trim() !== ''),
+  );
+}
+
 async function setScopeSecret({ pluginHome, scope, key, value, passphrase, initOpId, generation, leaseToken } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const cleanKey = assertNotProtectedChatKey(key);
@@ -4026,6 +4275,11 @@ async function setScopeSecret({ pluginHome, scope, key, value, passphrase, initO
     const { providerFile, doc } = readScopeProviderDocRaw(homeReal, cleanScope);
     if (doc && doc.initState === 'pending') {
       assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+    } else if (hasExplicitInitLeaseParams({ initOpId, leaseToken })) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Refusing vault/set_secret on scope '${cleanScope}': stale initOpId/leaseToken cannot be used after scope is '${doc?.initState || 'ready'}'.`,
+      );
     }
     const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
     const wRes = await prov.setSecret(cleanKey, value);
@@ -4054,6 +4308,11 @@ async function deleteScopeSecret({ pluginHome, scope, key, passphrase, initOpId,
     const { providerFile, doc } = readScopeProviderDocRaw(homeReal, cleanScope);
     if (doc && doc.initState === 'pending') {
       assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
+    } else if (hasExplicitInitLeaseParams({ initOpId, leaseToken })) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Refusing vault/delete_secret on scope '${cleanScope}': stale initOpId/leaseToken cannot be used after scope is '${doc?.initState || 'ready'}'.`,
+      );
     }
     const prov = createVaultProvider({ pluginHome: homeReal, scope: cleanScope, passphrase });
     const dRes = await prov.deleteSecret(cleanKey);
@@ -4573,17 +4832,22 @@ async function setChatApiKey({
     resolvedBase = validateStrictAiBaseUrl(resolveDefaultProviderBaseUrl(cleanProvider), { allowEmpty: false });
   }
 
-  const hasExpectedClearSeq = expectedClearSeq !== undefined && expectedClearSeq !== null;
-  const reqExpectedClearSeq = hasExpectedClearSeq ? Number(expectedClearSeq) : 0;
-  if (hasExpectedClearSeq && (!Number.isSafeInteger(reqExpectedClearSeq) || reqExpectedClearSeq < 0)) {
-    throw makeError('VAULT_INVALID_VALUE', 'expectedClearSeq must be a non-negative integer.');
+  if (typeof expectedClearSeq !== 'number' || !Number.isSafeInteger(expectedClearSeq) || expectedClearSeq < 0) {
+    throw makeError('INVALID_ARGUMENT', 'setChatApiKey requires non-negative safe integer expectedClearSeq.');
   }
-  const hasExplicitKeyGen = keyGen !== undefined && keyGen !== null;
-  const reqKeyGen = hasExplicitKeyGen ? Number(keyGen) : 0;
-  if (hasExplicitKeyGen && (!Number.isSafeInteger(reqKeyGen) || reqKeyGen < 1)) {
-    throw makeError('VAULT_INVALID_VALUE', 'keyGen must be a positive integer.');
+  if (typeof minKeyGen !== 'number' || !Number.isSafeInteger(minKeyGen) || minKeyGen < 0) {
+    throw makeError('INVALID_ARGUMENT', 'setChatApiKey requires non-negative safe integer minKeyGen.');
   }
-  const effectiveSaveOpId = String(saveOpId || '').trim().slice(0, 128) || crypto.randomUUID();
+  if (typeof keyGen !== 'number' || !Number.isSafeInteger(keyGen) || keyGen < 1) {
+    throw makeError('INVALID_ARGUMENT', 'setChatApiKey requires positive safe integer keyGen (> 0).');
+  }
+  if (typeof saveOpId !== 'string' || !saveOpId.trim() || saveOpId.trim().length > 128 || /[\r\n\0]/.test(saveOpId)) {
+    throw makeError('INVALID_ARGUMENT', 'setChatApiKey requires non-empty single-line string saveOpId.');
+  }
+  const reqExpectedClearSeq = expectedClearSeq;
+  const callerMin = minKeyGen;
+  const reqKeyGen = keyGen;
+  const effectiveSaveOpId = saveOpId.trim();
 
   return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: true }, async ({ homeReal }) => {
     let pendingProviderCtx = null;
@@ -4592,7 +4856,17 @@ async function setChatApiKey({
       if (doc && doc.initState === 'pending') {
         assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
         pendingProviderCtx = { providerFile, doc };
+      } else if (hasExplicitInitLeaseParams({ initOpId, leaseToken })) {
+        throw makeError(
+          'INIT_OWNERSHIP_CONFLICT',
+          `Refusing vault/set_chat_api_key on scope '${cleanScope}': stale initOpId/leaseToken cannot be used after scope is '${doc?.initState || 'ready'}'.`,
+        );
       }
+    } else if (hasExplicitInitLeaseParams({ initOpId, leaseToken })) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Refusing vault/set_chat_api_key on default scope with stale initOpId/leaseToken.`,
+      );
     }
 
     const { provider } = resolveChatKeyVaultProvider({
@@ -4603,27 +4877,24 @@ async function setChatApiKey({
       pluginVersion,
     });
     const prevState = readChatKeyState({ pluginHome: homeReal, scope: cleanScope });
-    const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
     const effectiveMin = Math.max(prevState.minKeyGen || 0, callerMin);
 
     // Source-level Worker fencing BEFORE touching ANY backend:
     // Strictly require expectedClearSeq === state.clearSeq (neither behind nor ahead),
     // require prior clear to be verified complete (clearVerified !== false),
     // and reject stale keyGen < effectiveMin or superseded by newer verified save!
-    if (hasExpectedClearSeq) {
-      const curClearSeq = prevState.clearSeq || 0;
-      if (reqExpectedClearSeq < curClearSeq) {
-        throw makeError(
-          'CHAT_KEY_STALE_SAVE_REJECTED',
-          `Stale AI key save rejected in scope '${cleanScope}': expectedClearSeq (${reqExpectedClearSeq}) < current clearSeq (${curClearSeq}).`,
-        );
-      }
-      if (reqExpectedClearSeq > curClearSeq) {
-        throw makeError(
-          'CHAT_KEY_CLEAR_PENDING_REPLAY',
-          `AI key save rejected in scope '${cleanScope}': expectedClearSeq (${reqExpectedClearSeq}) > Worker clearSeq (${curClearSeq}); replay pending clear first.`,
-        );
-      }
+    const curClearSeq = prevState.clearSeq || 0;
+    if (reqExpectedClearSeq < curClearSeq) {
+      throw makeError(
+        'CHAT_KEY_STALE_SAVE_REJECTED',
+        `Stale AI key save rejected in scope '${cleanScope}': expectedClearSeq (${reqExpectedClearSeq}) < current clearSeq (${curClearSeq}).`,
+      );
+    }
+    if (reqExpectedClearSeq > curClearSeq) {
+      throw makeError(
+        'CHAT_KEY_CLEAR_PENDING_REPLAY',
+        `AI key save rejected in scope '${cleanScope}': expectedClearSeq (${reqExpectedClearSeq}) > Worker clearSeq (${curClearSeq}); replay pending clear first.`,
+      );
     }
     if ((prevState.clearSeq || 0) > 0 && prevState.clearVerified === false) {
       throw makeError(
@@ -4631,24 +4902,20 @@ async function setChatApiKey({
         `AI key save rejected in scope '${cleanScope}': prior clear (clearSeq=${prevState.clearSeq}) is not yet verified complete; replay clear first.`,
       );
     }
-    if (hasExplicitKeyGen) {
-      if (reqKeyGen < effectiveMin) {
-        throw makeError(
-          'CHAT_KEY_STALE_SAVE_REJECTED',
-          `Stale AI key save rejected in scope '${cleanScope}': keyGen (${reqKeyGen}) < required minKeyGen (${effectiveMin}).`,
-        );
-      }
-      if ((prevState.lastVerifiedKeyGen || 0) >= reqKeyGen) {
-        throw makeError(
-          'CHAT_KEY_STALE_SAVE_REJECTED',
-          `Stale AI key save rejected in scope '${cleanScope}': newer verified save already committed (lastVerifiedKeyGen=${prevState.lastVerifiedKeyGen} >= keyGen=${reqKeyGen}).`,
-        );
-      }
+    if (reqKeyGen < effectiveMin) {
+      throw makeError(
+        'CHAT_KEY_STALE_SAVE_REJECTED',
+        `Stale AI key save rejected in scope '${cleanScope}': keyGen (${reqKeyGen}) < required minKeyGen (${effectiveMin}).`,
+      );
+    }
+    if ((prevState.lastVerifiedKeyGen || 0) >= reqKeyGen) {
+      throw makeError(
+        'CHAT_KEY_STALE_SAVE_REJECTED',
+        `Stale AI key save rejected in scope '${cleanScope}': newer verified save already committed (lastVerifiedKeyGen=${prevState.lastVerifiedKeyGen} >= keyGen=${reqKeyGen}).`,
+      );
     }
 
-    let nextKeyGen = hasExplicitKeyGen
-      ? reqKeyGen
-      : Math.max(prevState.lastKeyGen || 0, prevState.lastVerifiedKeyGen || 0, effectiveMin) + 1;
+    const nextKeyGen = reqKeyGen;
 
     // If a prior external backend write left unverifiedWrite=true, read back BEFORE handoff so we never
     // overwrite a newer committed bundle from an unknown-outcome prior write!
@@ -4662,22 +4929,16 @@ async function setChatApiKey({
       }
       if (preCheck.state === 'found') {
         const existingBundle = parseAndValidateChatBundle(preCheck.value);
-        if (hasExplicitKeyGen) {
-          if (existingBundle.keyGen >= nextKeyGen) {
-            writeChatKeyStateUnlocked(homeReal, cleanScope, {
-              ...prevState,
-              lastKeyGen: Math.max(prevState.lastKeyGen || 0, existingBundle.keyGen),
-              lastVerifiedKeyGen: Math.max(prevState.lastVerifiedKeyGen || 0, existingBundle.keyGen),
-            });
-            throw makeError(
-              'CHAT_KEY_STALE_SAVE_REJECTED',
-              `Stale AI key save rejected after unverifiedWrite reconciliation: backend already holds newer keyGen (${existingBundle.keyGen} >= ${nextKeyGen}).`,
-            );
-          }
-        } else if (existingBundle.keyGen >= nextKeyGen) {
-          // Fresh unfenced call after an unverified prior write: advance nextKeyGen past backend value so
-          // post-write readback strictly verifies the new write (and detects tampered readbacks as VAULT_WRITE_UNVERIFIED).
-          nextKeyGen = existingBundle.keyGen + 1;
+        if (existingBundle.keyGen >= nextKeyGen) {
+          writeChatKeyStateUnlocked(homeReal, cleanScope, {
+            ...prevState,
+            lastKeyGen: Math.max(prevState.lastKeyGen || 0, existingBundle.keyGen),
+            lastVerifiedKeyGen: Math.max(prevState.lastVerifiedKeyGen || 0, existingBundle.keyGen),
+          });
+          throw makeError(
+            'CHAT_KEY_STALE_SAVE_REJECTED',
+            `Stale AI key save rejected after unverifiedWrite reconciliation: backend already holds newer keyGen (${existingBundle.keyGen} >= ${nextKeyGen}).`,
+          );
         }
       }
     }
@@ -4861,7 +5122,7 @@ async function setChatApiKey({
 async function clearChatApiKey({
   pluginHome,
   scope = DEFAULT_VAULT_SCOPE,
-  minKeyGen = 0,
+  minKeyGen = undefined,
   clearSeq = undefined,
   reason = 'key-cleared',
   passphrase,
@@ -4870,6 +5131,14 @@ async function clearChatApiKey({
   leaseToken,
 } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
+  if (typeof clearSeq !== 'number' || !Number.isSafeInteger(clearSeq) || clearSeq <= 0) {
+    throw makeError('INVALID_ARGUMENT', 'clearChatApiKey requires positive safe integer clearSeq (> 0).');
+  }
+  if (typeof minKeyGen !== 'number' || !Number.isSafeInteger(minKeyGen) || minKeyGen <= 0) {
+    throw makeError('INVALID_ARGUMENT', 'clearChatApiKey requires positive safe integer minKeyGen (> 0).');
+  }
+  const reqClearSeq = clearSeq;
+  const callerMin = minKeyGen;
   return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: true }, async ({ homeReal }) => {
     let pendingProviderCtx = null;
     if (cleanScope !== DEFAULT_VAULT_SCOPE) {
@@ -4877,13 +5146,20 @@ async function clearChatApiKey({
       if (doc && doc.initState === 'pending') {
         assertPendingScopeOwnershipUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken, allowReady: false });
         pendingProviderCtx = { providerFile, doc };
+      } else if (hasExplicitInitLeaseParams({ initOpId, leaseToken })) {
+        throw makeError(
+          'INIT_OWNERSHIP_CONFLICT',
+          `Refusing vault/clear_chat_api_key on scope '${cleanScope}': stale initOpId/leaseToken cannot be used after scope is '${doc?.initState || 'ready'}'.`,
+        );
       }
+    } else if (hasExplicitInitLeaseParams({ initOpId, leaseToken })) {
+      throw makeError(
+        'INIT_OWNERSHIP_CONFLICT',
+        `Refusing vault/clear_chat_api_key on default scope with stale initOpId/leaseToken.`,
+      );
     }
 
     const prevState = readChatKeyState({ pluginHome: homeReal, scope: cleanScope });
-    const hasReqClearSeq = clearSeq !== undefined && clearSeq !== null && Number.isSafeInteger(Number(clearSeq)) && Number(clearSeq) > 0;
-    const reqClearSeq = hasReqClearSeq ? Number(clearSeq) : (prevState.clearSeq || 0) + 1;
-    const callerMin = Number.isSafeInteger(Number(minKeyGen)) && Number(minKeyGen) > 0 ? Number(minKeyGen) : 0;
     const curClearSeq = prevState.clearSeq || 0;
 
     // Guard 1: Stale clear with older clearSeq -> STRICT NO-OP (never delete newer key or mutate state)!
@@ -4899,13 +5175,14 @@ async function clearChatApiKey({
       };
     }
 
-    // Guard 2: Stale clear at same clearSeq AFTER a newer verified save (K2) already unblocked -> STRICT NO-OP!
-    const effectiveFloor = Math.max(prevState.minKeyGen || 0, callerMin);
+    // Guard 2: Absolute protection for same-clearSeq verified new save (K2):
+    // Whenever reqClearSeq === state.clearSeq && state.blocked === false && lastVerifiedKeyGen > 0,
+    // treat as stale clear with ZERO side effects REGARDLESS of how high callerMin is!
     if (
       reqClearSeq === curClearSeq &&
       prevState.blocked === false &&
-      (prevState.lastVerifiedKeyGen || 0) > 0 &&
-      (prevState.lastVerifiedKeyGen || 0) >= effectiveFloor
+      Number.isSafeInteger(prevState.lastVerifiedKeyGen) &&
+      prevState.lastVerifiedKeyGen > 0
     ) {
       return {
         ok: true,
@@ -4935,14 +5212,9 @@ async function clearChatApiKey({
       };
     }
 
-    // NEVER double-bump KV's already-incremented minKeyGen:
-    // When caller passes minKeyGen (>0 from KV gate), take Math.max(prevState.minKeyGen, callerMin) so replays are 100% idempotent!
-    // Only auto-bump +1 when direct Worker caller omitted minKeyGen (callerMin === 0).
+    // NEVER double-bump KV's already-incremented minKeyGen: take Math.max(prevState.minKeyGen, callerMin) for 100% idempotent replays!
     const nextClearSeq = reqClearSeq;
-    const nextMinKeyGen =
-      callerMin > 0
-        ? Math.max(prevState.minKeyGen || 0, callerMin)
-        : Math.max(prevState.lastKeyGen || 0, prevState.lastVerifiedKeyGen || 0, prevState.minKeyGen || 0) + 1;
+    const nextMinKeyGen = Math.max(prevState.minKeyGen || 0, callerMin);
 
     // Step 1: Persist clearSeq + clearVerified=false + blocked=true + minKeyGen BEFORE calling backend!
     // Even if the process crashes right now or DELETE returns 503, old bundles and late saves remain blocked until clear verifies.
@@ -5411,11 +5683,15 @@ module.exports = {
   resolveConfinedPluginPath,
   assertLoopbackVaultEndpoint,
   isPidDead,
+  isPidAlive,
   fsyncStrict,
   withVaultScopeLock,
   acquireScopeLockSync,
   acquireKvLock,
+  verifyKvLock,
+  inspectKvLock,
   releaseKvLock,
+  forceRecoverOrphanedKvLock,
   writeAllSync,
   persistProviderDocChecked,
   acquireInitLease,
