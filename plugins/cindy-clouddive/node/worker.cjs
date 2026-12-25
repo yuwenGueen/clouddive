@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.4).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.5).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.4';
+const PLUGIN_VERSION_DEFAULT = '0.5.5';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 
 function isTestOverridesAllowed(rpcContext) {
@@ -2025,6 +2025,13 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
   const modelBaseUrl = rawModelBaseUrl
     ? validateSingleLine(rawModelBaseUrl, 'modelBaseUrl')
     : vaultProvider.resolveDefaultProviderBaseUrl(provider);
+  if (provider === 'custom' && !vaultProvider.isValidHttpBaseUrl(modelBaseUrl)) {
+    throw makeCodedError(
+      'CUSTOM_BASE_URL_REQUIRED',
+      "Provider 'custom' requires a non-empty valid http(s) modelBaseUrl; refusing to omit baseUrl and reuse an unknown container address.",
+      -32014,
+    );
+  }
   const rawModel = params?.model !== undefined && params?.model !== null ? String(params.model).trim() : '';
   const model = rawModel ? validateSingleLine(rawModel, 'model') : '';
   const rawVisionModel = params?.visionModel !== undefined && params?.visionModel !== null ? String(params.visionModel).trim() : '';
@@ -2085,25 +2092,29 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
         -32012,
       );
     }
-    // Anti-exfiltration: refuse to reuse a saved Vault chat_api_key if provider or baseUrl changed!
-    if (chatApiKey && keyRec.origin) {
-      const originProv = String(keyRec.origin.provider || '').trim().toLowerCase();
+    // Anti-exfiltration: legacy keys missing verified origin metadata MUST be re-saved,
+    // and verified keys MUST strictly match target provider & baseUrl before pushing!
+    if (chatApiKey) {
+      const originProv = String(keyRec.origin?.provider || '').trim().toLowerCase();
       const originBaseNorm = vaultProvider.normalizeOriginBaseUrl(
-        keyRec.origin.baseUrl || vaultProvider.resolveDefaultProviderBaseUrl(originProv),
+        keyRec.origin?.baseUrl || vaultProvider.resolveDefaultProviderBaseUrl(originProv),
       );
+      if (!keyRec.origin || !originProv || !vaultProvider.isValidHttpBaseUrl(originBaseNorm)) {
+        throw makeCodedError(
+          'CHAT_KEY_ORIGIN_UNVERIFIED',
+          `SECURITY REFUSAL: Saved chat_api_key in vault scope '${aiKeyScope}' is missing verified provider/baseUrl origin metadata; re-save the API key once to confirm its destination before pushing.`,
+          -32014,
+        );
+      }
       const targetBaseNorm = vaultProvider.normalizeOriginBaseUrl(
         modelBaseUrl || vaultProvider.resolveDefaultProviderBaseUrl(provider),
       );
-      const providerChanged = Boolean(originProv && originProv !== provider);
-      const baseChanged = Boolean(
-        (originBaseNorm && targetBaseNorm && originBaseNorm !== targetBaseNorm) ||
-          (originBaseNorm && !targetBaseNorm) ||
-          (!originBaseNorm && targetBaseNorm && originProv === 'custom'),
-      );
+      const providerChanged = originProv !== provider;
+      const baseChanged = !targetBaseNorm || originBaseNorm !== targetBaseNorm;
       if (providerChanged || baseChanged) {
         throw makeCodedError(
           'CHAT_KEY_ORIGIN_MISMATCH',
-          `SECURITY REFUSAL: Saved chat_api_key in vault scope '${aiKeyScope}' is bound to a different provider/baseUrl (${originProv || 'unknown'}${originBaseNorm ? ` · ${originBaseNorm}` : ''}); save a new apiKey before pushing to '${provider}'${targetBaseNorm ? ` (${targetBaseNorm})` : ''}.`,
+          `SECURITY REFUSAL: Saved chat_api_key in vault scope '${aiKeyScope}' is bound to a different provider/baseUrl (${originProv}${originBaseNorm ? ` · ${originBaseNorm}` : ''}); save a new apiKey before pushing to '${provider}'${targetBaseNorm ? ` (${targetBaseNorm})` : ''}.`,
           -32013,
         );
       }
@@ -2521,7 +2532,11 @@ function sendJsonLine(obj) {
   process.stdout.write(line);
 }
 
+let _stdioServerStarted = false;
+
 function startServer() {
+  if (_stdioServerStarted) return;
+  _stdioServerStarted = true;
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', async (line) => {
     const trimmed = String(line || '').trim();
@@ -2576,7 +2591,14 @@ function startServer() {
   });
 }
 
-if (require.main === module) {
+const rawCindyGhostId = String(process.env.CINDY_GHOST_ID || '').trim();
+const isPluginGhostEnv = Boolean(rawCindyGhostId && !rawCindyGhostId.startsWith('_root__'));
+const shouldAutoStart =
+  process.env.CLOUDDIVE_WORKER_NO_AUTOSTART !== '1' &&
+  (require.main === module ||
+    Boolean(globalThis.__CINDY_NODE__) ||
+    isPluginGhostEnv);
+if (shouldAutoStart) {
   startServer();
 }
 

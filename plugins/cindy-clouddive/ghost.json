@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "0.5.4",
-  "releaseNotes": "v0.5.4（开发预览版，严格 < 1.0.0，零新增权限）完成全部 9 项 P0 彻底销账、默认热注入空字段修复与设置页剩余整包覆写清零：\n1. 运行时安全与细节收口：严格区分宿主管理面密钥来源与 memory-only 持久化策略（用户在 Viewer 自填 Key 不被标为 managedByHost、不被 clearHostManaged 误清）；URL 换址比对保留路径大小写（/Team ≠ /team）；切 provider 带自定义地址严禁借用容器 env Key（400 拦截）；viewer-chat 切纯云刷新加入单调递增请求代次（configRefreshSeq）防乱序状态覆盖；#browserBar 紧凑按钮补齐 [hidden]{display:none!important}。\n2. P0-1/P0-2/P0-3/P0-4 彻底销账：opDown 拦截存档 skipped（SAVE_SKIPPED_BEFORE_DOWN）与非严格布尔参数（INVALID_ARGUMENT），销毁失败绝不假报成功或继续重启，唤醒已停实例严格按 branch 过滤；resolveTargetProfile 仅指定无匹配 backend 报错 PROFILE_NOT_FOUND、过期 profileId 不回退 default、ui/* 不丢弃 repo/backend/sn，CLI 同名导入完整保留 vaultMode/vaultScope/aiOverride；手填口令严验 res.ok===true 且检查保存成功、同 ID 禁换仓（PROFILE_REPO_CONFLICT）、initVaultScope 独占 wx 原子建域失败自动回滚；Worker sync_secrets 默认 Fail-Safe apiTokenOnly=true、CNB inspect 异常零写入（REMOTE_SECRETS_INSPECT_FAILED）、直接 init 遇 503 中止、组织接口异常标 ownersUnknown、直查保留真实默认分支、错分支 404/损坏 devcontainer.json 保持 probe_failed。\n3. P0-6 与默认热注入闭环：修复空 modelBaseUrl/visionModel 导致默认热注入必败 Bug，本地 Vault chat_api_key 绑定 {provider, baseUrl} 来源元数据改址未换 Key 拒推、校验写独立 Key 返回 ok；隔离档案默认不跨域继承全局 AI（allowGlobalInherit 默认 false，需显式勾选确认）；撤销失败绝不解锁 memory-only，ui/update_preferences 禁全局 AI 同样走完整撤销且 shared.js 准确计入 failedRevocations。\n4. P0-7 与 UI 细节清零：新增 ui/mutate_profiles 增量串行 RPC 消灭 settings.js 最后 4 处整包 persistKv；readKvConfig 遇畸形 profiles 抛 KV_CORRUPT_PROFILES；settings.js 读 /secrets 失败拒轮换；修复重启横幅字段读取、workspace.js f_ai_api_key 双语词典与 settings.html 独立域 Key 提示文案。\n本次更新严格保持 ghost.json 权限集与 v0.5.3 100% 一致，零新增权限，可直接原位无缝升级。",
+  "version": "0.5.5",
+  "releaseNotes": "v0.5.5（开发预览版，严格 < 1.0.0，零新增权限）根治 Cindy 真机 Node Worker 未自启导致的全部 RPC 10 秒超时问题，优化工具路由实现一步直达云电脑，并完成全部 6 项深水 P0 与 5 项 P1 终极收口：\n1. 真机 Worker 核弹修复与一步直达提速：修复 node/worker.cjs 在 Cindy Electron UtilityProcess bootstrap 加载（require.main !== module）下未自动启动 stdio 监听的致命问题，plugin/home_status、一键建仓、独立 Vault 与热注入恢复毫秒级响应；明确 clouddive_up 为「打开/启动/连接/查看云电脑」唯一首选一步直达入口、严禁仅打开云电脑时误调 clouddive_handoff；补充 clouddive_browser 关闭标签页优先使用 close_tab 避免强杀 Chrome 破坏 CDP 9222 通道；补齐 clouddive_manage 的 sn/all/branch 参数声明。\n2. 运行时与 6 项深水 P0 全清零：runtime/chat-secrets.mjs 宿主同址无 Key 热推严格保留用户自填 Key 的 managedByHost=false 归属不被 clearHostManaged 误清；/kv 持久化 pending_ai_revocations 并在全部切回纯云入口（含重试与 clouddive_up）强制先取得 clearHostManaged=true 成功回执，撤销 503 时保持 memory-only 锁定绝不切云；Vault 实现 chat_api_key 与 chat_api_key_origin 单次原子加密读写，旧 Key 缺来源报 CHAT_KEY_ORIGIN_UNVERIFIED，custom 空 baseUrl 报 CUSTOM_BASE_URL_REQUIRED；resolveTargetProfile 全策略统一校验显式 backend 杜绝 by-session/by-workdir 跨后端错选；CLI 同名异仓导入报 PROFILE_REPO_CONFLICT 跳过绝不继承旧 Vault；initVaultScope(createOnly) 遇残留文件拒绝且回滚仅删本次新建条目；CNB 显式 sync-api-token-only 遇 inspect 异常零写入、opInitRepo 遇错分支 404 中止，隔离 init 远端私有性与模板/分支探测前置到本地 Vault 创建之前。\n3. 5 项 P1 全清零：CNB /workspace/delete 识别 HTTP 200 错误体（ok:false/errcode/error/code!==0）判失败；ui/save 与 opSave 严格按传入 sn 选中目标实例；readKvConfig 严检 profiles 为 null 或含非法项一律抛 KV_CORRUPT_PROFILES；panel.js/workspace.js/main.js 默认档案 ID 派生全面统一纳入组织名。\n本次更新严格保持 ghost.json 权限集与 v0.5.4 100% 一致，零新增权限，可直接原位无缝升级。",
   "description": "无需安装 CLI，3 步引导在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 已有私有仓无损接入、一键建仓与扫码交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
@@ -290,7 +290,7 @@
   "tools": [
     {
       "name": "clouddive_up",
-      "description": "按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。",
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -420,7 +420,7 @@
     },
     {
       "name": "clouddive_handoff",
-      "description": "一步完成人工登录/扫码/验证码交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。",
+      "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -504,7 +504,7 @@
     },
     {
       "name": "clouddive_browser",
-      "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。截图会自动入库供 Cindy 原生预览。",
+      "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。关闭网页标签页优先使用 action='close_tab'，严禁用 clouddive_exec 强杀整个 Chrome 进程以免破坏 CDP 9222 自动化通道。截图会自动入库供 Cindy 原生预览。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -655,6 +655,9 @@
           "remotePath": { "type": "string", "title": "云端绝对路径", "description": "files 使用：云端容器绝对路径（如 /workspace/report.md）。" },
           "noSave": { "type": "boolean", "title": "关机不存档", "description": "down 使用：为 true 时跳过加密存档直接销毁，慎用。" },
           "force": { "type": "boolean", "title": "强制存档", "description": "save/down 使用：仅在确认无恢复失败风险时使用，restoreFailed=true 时切勿强制覆盖。" },
+          "sn": { "type": "string", "title": "实例标识", "description": "可选：save/down 等操作精确指定要操作的运行中云桌面实例 SN。" },
+          "all": { "type": "boolean", "title": "操作全部实例", "description": "可选：down 使用，为 true 时停止并销毁当前档案名下全部运行中实例。" },
+          "branch": { "type": "string", "title": "分支", "description": "可选：覆盖目标运行仓分支（默认使用档案分支或 main）。" },
           "profile": { "type": "string", "title": "档案标识", "description": "可选：指定档案标识。" },
           "repo": { "type": "string", "title": "私有运行仓", "description": "可选：临时指定私有仓库 slug。" },
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "云端后端", "description": "可选：覆盖默认后端。" }
@@ -701,7 +704,7 @@
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "后端覆盖", "description": "可选：临时覆盖后端。" },
           "url": { "type": "string", "title": "目标网址", "description": "action=browse 时导航的目标网址。" },
           "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 时目标分辨率。" },
-          "sn": { "type": "string", "title": "实例标识", "description": "可选：action=down 时精确指定要关闭的实例 SN。" },
+          "sn": { "type": "string", "title": "实例标识", "description": "可选：action=save/down 时精确指定目标实例 SN。" },
           "sessionId": { "type": "string", "title": "会话 ID", "description": "用于右侧栏定位或会话绑定。" }
         },
         "required": ["action"],

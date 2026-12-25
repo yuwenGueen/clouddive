@@ -1,5 +1,5 @@
 /* global fetch, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.4
+// CloudDive Cindy Plugin Settings v0.5.5
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const deriveScopeSlug = shared.deriveScopeSlug;
@@ -2150,6 +2150,9 @@
           if (!res.found) {
             importBanner.className = 'cd-banner';
             importBanner.textContent = pack.import_empty;
+          } else if (res.skippedConflicts > 0) {
+            importBanner.className = 'cd-banner cd-banner-warn';
+            importBanner.textContent = `${pack.import_done(res.found, res.added, res.updated)} ${isZh() ? `（已拦截 ${res.skippedConflicts} 个同名异仓冲突，保留原有 Vault 档案）` : `(${res.skippedConflicts} same-ID repo conflict(s) skipped to protect existing Vaults)`}`;
           } else {
             importBanner.className = 'cd-banner cd-banner-ok';
             importBanner.textContent = pack.import_done(res.found, res.added, res.updated);

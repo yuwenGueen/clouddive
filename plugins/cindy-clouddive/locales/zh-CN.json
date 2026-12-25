@@ -43,5 +43,16 @@
         "hint": "仅在未使用本机 gh 登录且保存了备用 PAT 时，用于向 GitHub Codespaces 写入密钥。"
       }
     }
+  },
+  "tools": {
+    "clouddive_up": {
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。"
+    },
+    "clouddive_handoff": {
+      "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。"
+    },
+    "clouddive_browser": {
+      "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。关闭网页标签页优先使用 action='close_tab'，严禁用 clouddive_exec 强杀整个 Chrome 进程以免破坏 CDP 9222 自动化通道。截图会自动入库供 Cindy 原生预览。"
+    }
   }
 }

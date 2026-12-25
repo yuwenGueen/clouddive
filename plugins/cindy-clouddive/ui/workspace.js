@@ -1,5 +1,5 @@
 /* global fetch, document, window */
-// CloudDive Cindy Plugin Workspace Console v0.5.4
+// CloudDive Cindy Plugin Workspace Console v0.5.5
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
@@ -325,21 +325,12 @@
     anchorToTrigger: false,
   });
 
-  function deriveUniqueProfileId(backend, leaf) {
-    const cleanLeaf = String(leaf || 'desktop')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^[-_]+|[-_]+$/g, '')
-      .slice(0, 42) || 'desktop';
-    const base = cleanLeaf.startsWith(`${backend}-`) ? cleanLeaf : `${backend}-${cleanLeaf}`;
-    const used = new Set((state.profiles || []).map((x) => x.id));
-    if (!used.has(base)) return base;
-    for (let i = 2; i <= 99; i += 1) {
-      if (!used.has(`${base}-${i}`)) return `${base}-${i}`;
-    }
-    return base;
+  function deriveUniqueProfileId(backend, slugOrLeaf) {
+    return shared.deriveRepoProfileId(
+      backend,
+      slugOrLeaf,
+      (Array.isArray(state.profiles) ? state.profiles : []).map((x) => x.id),
+    );
   }
 
   function isCredReady(backend) {
@@ -1369,7 +1360,7 @@
           wsSelectedAttachSlug = r.slug;
           wsSelectedInspect = null;
           const pidEl = document.getElementById('ws-attach-profile-id');
-          if (pidEl) pidEl.value = deriveUniqueProfileId(b, r.name);
+          if (pidEl) pidEl.value = deriveUniqueProfileId(b, r.slug || r.name);
           syncWsInitFormUi();
           if (!r.alreadyBoundProfileId) void wsInspectSelectedRepo(r);
         });
@@ -1436,7 +1427,7 @@
       if (firstCd && !wsSelectedAttachSlug) {
         wsSelectedAttachSlug = firstCd.slug;
         const pidEl = document.getElementById('ws-attach-profile-id');
-        if (pidEl) pidEl.value = deriveUniqueProfileId(backend, firstCd.name);
+        if (pidEl) pidEl.value = deriveUniqueProfileId(backend, firstCd.slug || firstCd.name);
         void wsInspectSelectedRepo(firstCd);
       }
     } catch (err) {
@@ -1539,7 +1530,7 @@
     wsSelectedAttachSlug = slug;
     wsSelectedInspect = null;
     const pidEl = document.getElementById('ws-attach-profile-id');
-    if (pidEl) pidEl.value = deriveUniqueProfileId(wsWizardBackend, entry.name);
+    if (pidEl) pidEl.value = deriveUniqueProfileId(wsWizardBackend, entry.slug || entry.name);
     setWsMode('attach', { user: true });
     syncWsInitFormUi();
     await wsInspectSelectedRepo(entry);

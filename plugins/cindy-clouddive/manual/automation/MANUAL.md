@@ -7,14 +7,15 @@
 
 ## 2. 工具分工原则
 
+- **打开 / 启动 / 连接 / 查看云电脑**：直接一步调用 `clouddive_up`（唯一首选入口，无需先调用 `clouddive_status`，严禁误调 `clouddive_handoff`）。
 - **查资料 / 找命令 / 查文档**：优先调用 `clouddive_web_search`，零浏览器开销直接拿真实标题、链接和摘要。
-- **网页交互 / 登录 / 填表**：使用 `clouddive_browser`（同页多步确定性操作合并为 `action: "batch"`，最多 40 步）。
+- **网页交互 / 登录 / 填表 / 关标签页**：使用 `clouddive_browser`（同页多步确定性操作合并为 `action: "batch"`，最多 40 步；关闭网页标签页优先使用 `action: "close_tab"`，严禁用 `clouddive_exec` 强杀整个 Chrome 进程以免破坏 CDP 9222 自动化通道）。
 - **原生 Linux 桌面软件**：仅对非浏览器 GUI 使用 `clouddive_desktop`，定位困难时传 `action: "screenshot", grid: true`。
-- **命令行 / 文件传输 / 规格调优**：容器命令用 `clouddive_exec`；动态调核数或分辨率用 `clouddive_manage({ operation: "update_spec", cpus, resolution })`（运行中改核数返回 `restartRequired: true`，绝不强杀）；本机工作目录文本文件互传用 `clouddive_manage({ operation: "files", ... })`。
+- **命令行 / 文件传输 / 规格调优**：容器命令用 `clouddive_exec`；动态调核数或分辨率用 `clouddive_manage({ operation: "update_spec", cpus, resolution })`（运行中改核数返回 `restartRequired: true`，绝不强杀）；本机工作目录文本文件互传用 `clouddive_manage({ operation: "files", ... })`；精确存档/销毁指定实例可传 `sn`（批量销毁传 `all: true`）。
 
 ## 3. 一步登录 / 扫码 / 验证码交接
 
-遇到任何需要人类登录、扫码、短信验证码或图形验证码的页面，直接一步调用 `clouddive_handoff({ url, message, wait: true, timeoutSeconds: 300 })`：自动确保云桌面在线、打开目标网址、推送顶部警告指引条、移交控制权并在右侧栏展开画面，收到交还后返回最新 URL 与标题。
+**仅在自动化执行中**遇到需要人类登录、扫码、短信验证码或图形验证码的页面，需要暂停自动化移交控制权并等待交还时，调用 `clouddive_handoff({ url, message, wait: true, timeoutSeconds: 300 })`（若用户只是说「帮我打开云电脑」，严禁调用 `clouddive_handoff`，直接调用 `clouddive_up`）：自动确保云桌面在线、打开目标网址、推送顶部警告指引条、移交控制权并在右侧栏展开画面，收到交还后返回最新 URL 与标题。
 
 ## 4. 人工抢权（HTTP 409）与错误处理
 

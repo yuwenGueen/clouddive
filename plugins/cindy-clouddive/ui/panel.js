@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.4 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
+// CloudDive Cindy Plugin Panel v0.5.5 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const CHANNEL_NAME = shared.CHANNEL_NAME || 'clouddive-plugin-v1';
@@ -696,22 +696,12 @@
     return `${num} B`;
   }
 
-  function deriveUniqueProfileId(backend, repoLeaf) {
-    const cleanLeaf = String(repoLeaf || 'desktop')
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-{2,}/g, '-')
-      .replace(/^[-_]+|[-_]+$/g, '')
-      .slice(0, 42) || 'desktop';
-    const base = cleanLeaf.startsWith(`${backend}-`) ? cleanLeaf : `${backend}-${cleanLeaf}`;
-    const existing = new Set((kvState.profiles || []).map((x) => x.id));
-    if (!existing.has(base)) return base;
-    for (let i = 2; i <= 99; i += 1) {
-      const cand = `${base}-${i}`;
-      if (!existing.has(cand)) return cand;
-    }
-    return base;
+  function deriveUniqueProfileId(backend, slugOrLeaf) {
+    return shared.deriveRepoProfileId(
+      backend,
+      slugOrLeaf,
+      (Array.isArray(kvState.profiles) ? kvState.profiles : []).map((x) => x.id),
+    );
   }
 
   const generateStrongToken = shared.generateStrongToken;
@@ -1752,7 +1742,7 @@
     selectedInspectResult = null;
     const pidEl = $('attach-profile-id');
     if (pidEl) {
-      pidEl.value = deriveUniqueProfileId(wizardBackend, repo.name);
+      pidEl.value = deriveUniqueProfileId(wizardBackend, repo.slug || repo.name);
     }
     syncWizardVaultScopeDefault();
     const modeSel = $('attach-adoption-mode');
@@ -1836,7 +1826,7 @@
       if (firstUnboundCd && !selectedAttachSlug) {
         selectedAttachSlug = firstUnboundCd.slug;
         const pidEl = $('attach-profile-id');
-        if (pidEl) pidEl.value = deriveUniqueProfileId(backend, firstUnboundCd.name);
+        if (pidEl) pidEl.value = deriveUniqueProfileId(backend, firstUnboundCd.slug || firstUnboundCd.name);
         syncWizardVaultScopeDefault();
         void inspectSelectedRepo(firstUnboundCd);
       }

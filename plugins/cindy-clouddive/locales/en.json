@@ -46,7 +46,7 @@
   },
   "tools": {
     "clouddive_up": {
-      "description": "Wake or reuse a private CloudDive Linux cloud desktop on CNB or GitHub Codespaces, auto-align resolution and autoOverlay preference, and open the 20fps HD stream in Cindy's sidebar. If unconfigured or missing CNB credentials, NEVER call connect_account (which opens a GitHub login dialog); direct the user to CloudDive Settings via get_settings_link(page='ghosts', query='CloudDive')."
+      "description": "Primary one-step entry point for opening, starting, connecting to, or viewing the cloud desktop (call directly without calling clouddive_status or clouddive_handoff first). Wakes or reuses a private CloudDive Linux cloud desktop on CNB or GitHub Codespaces, auto-aligns resolution and autoOverlay preference, and opens the 20fps HD stream in Cindy's sidebar. If unconfigured or missing CNB credentials, NEVER call connect_account (which opens a GitHub login dialog); direct the user to CloudDive Settings via get_settings_link(page='ghosts', query='CloudDive')."
     },
     "clouddive_status": {
       "description": "Inspect running CloudDive workspaces, health, resolution, CPU, idle countdown, control owner, version drift, and saved profiles. Even with zero profiles configured, always returns redacted dual-backend & secret readiness (backends, secrets), independent pluginHome/Vault status, and zero-CLI nextStep guidance. NEVER call connect_account when configuring CNB."
@@ -55,13 +55,13 @@
       "description": "Mint a 30-minute signed Viewer URL and open the live 20fps H.264 CloudDive desktop in Cindy's right-sidebar browser tab."
     },
     "clouddive_handoff": {
-      "description": "One-shot human login/QR/CAPTCHA handoff: ensure desktop is running, open target URL, show callout, hand control to user, open sidebar Viewer with an interactive return card, and optionally wait."
+      "description": "Use ONLY when mid-automation encounters human login, QR scan, or CAPTCHA requiring pausing automation to transfer control and wait for the user to return control. NEVER call this when the user simply asks to open or view the cloud desktop — call clouddive_up directly instead. Ensures desktop is running, opens target URL, shows callout, hands control to user, opens sidebar Viewer with an interactive return card, and optionally waits."
     },
     "clouddive_web_search": {
       "description": "Run fast zero-browser web search through the CloudDive gateway (POST /web-search)."
     },
     "clouddive_browser": {
-      "description": "Drive the persistent headed Chrome browser inside CloudDive via Playwright/CDP, including 40-step batch actions, dialog/fetch primitives, and Cindy media screenshots."
+      "description": "Drive the persistent headed Chrome browser inside CloudDive via Playwright/CDP, including 40-step batch actions, dialog/fetch primitives, and Cindy media screenshots. Prefer action='close_tab' when closing web tabs; NEVER kill the Chrome process via clouddive_exec, which breaks the CDP 9222 automation channel."
     },
     "clouddive_desktop": {
       "description": "Drive the full Linux X11 desktop GUI (default 1920x1080) with grid screenshots, mouse/keyboard input, window focus, and app launching."
@@ -70,7 +70,7 @@
       "description": "Run a bash command inside the running CloudDive Linux container (default cwd /workspace)."
     },
     "clouddive_manage": {
-      "description": "Manage CloudDive lifecycle and environment: save, down, archives, live set_resolution, update_spec (CPU/resolution sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor (always returns redacted backend/secret readiness, pluginHome/Vault status, and zero-CLI nextStep even when profiles are empty; NEVER call connect_account for CNB)."
+      "description": "Manage CloudDive lifecycle and environment: save (supports optional sn), down (supports optional sn/all/branch), archives, live set_resolution, update_spec (CPU/resolution sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor (always returns redacted backend/secret readiness, pluginHome/Vault status, and zero-CLI nextStep even when profiles are empty; NEVER call connect_account for CNB)."
     },
     "clouddive_ui_state": {
       "description": "UI-only read tool for the statusbar quick-browser popover."
