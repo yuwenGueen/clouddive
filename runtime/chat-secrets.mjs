@@ -164,11 +164,15 @@ export function isCnbPipelineAiAvailable(env = process.env) {
 }
 
 export class ChatSecretError extends Error {
-  constructor(message, statusCode = 400, code = "CHAT_CONFIG_ERROR") {
+  constructor(message, statusCode = 400, code = "CHAT_CONFIG_ERROR", details = null) {
     super(message);
     this.name = "ChatSecretError";
     this.statusCode = statusCode;
     this.code = code;
+    if (details && typeof details === "object") {
+      if (typeof details.reason === "string" && details.reason) this.reason = details.reason;
+      this.details = details;
+    }
   }
 }
 
@@ -1352,6 +1356,13 @@ export function createChatSecretsManager({
   getChatPersistPolicy = () => "default",
 } = {}) {
   let memoryOverride = null;
+  // Monotonic per-boot revocation watermarks (same lifetime as modeBootId):
+  //   - revokedSourceKeyGenWatermarks: keyed host injections (non-empty apiKey or hostKeyGen > 0)
+  //   - revokedSourceInjectSeqWatermarks: keyless host injections under a source (no apiKey & hostKeyGen === 0)
+  //   - revokedInjectSeqWatermark: global disable-seq watermark across all host injections (-1 = unset)
+  const revokedSourceKeyGenWatermarks = new Map();
+  const revokedSourceInjectSeqWatermarks = new Map();
+  let revokedInjectSeqWatermark = -1;
 
   const getEnv = (key) => String(env?.[key] ?? "").trim();
   const resolvePersistPolicy = () => {
@@ -2053,18 +2064,40 @@ export function createChatSecretsManager({
     const req = fence && typeof fence === "object" && !Array.isArray(fence) ? fence : {};
     const hasMaxKeyGen = Object.prototype.hasOwnProperty.call(req, "maxHostKeyGen") && req.maxHostKeyGen !== undefined;
     const hasKeySource = Object.prototype.hasOwnProperty.call(req, "hostKeySource") && req.hostKeySource !== undefined;
+    const hasMaxSourceInjectSeq =
+      Object.prototype.hasOwnProperty.call(req, "maxSourceInjectSeq") && req.maxSourceInjectSeq !== undefined;
     const hasMaxInjectSeq = Object.prototype.hasOwnProperty.call(req, "maxHostInjectSeq") && req.maxHostInjectSeq !== undefined;
+
+    const hasBranchA = hasMaxKeyGen || hasKeySource || hasMaxSourceInjectSeq;
+    if (hasBranchA && hasMaxInjectSeq) {
+      throw new ChatSecretError(
+        "Branch A (hostKeySource/maxHostKeyGen/maxSourceInjectSeq) cannot be combined with Branch B (maxHostInjectSeq).",
+        400,
+        "INVALID_ARGUMENT",
+      );
+    }
 
     let cleanHostKeySource = "";
     let cleanMaxHostKeyGen = null;
+    let cleanMaxSourceInjectSeq = null;
     let cleanMaxHostInjectSeq = null;
 
+    if (hasMaxSourceInjectSeq && (!hasMaxKeyGen || !hasKeySource)) {
+      throw new ChatSecretError(
+        "maxSourceInjectSeq requires both hostKeySource and maxHostKeyGen when clearing host-managed config.",
+        400,
+        "INVALID_ARGUMENT",
+      );
+    }
     if (hasMaxKeyGen) {
       cleanMaxHostKeyGen = parseNonNegSafeIntField(req.maxHostKeyGen, "maxHostKeyGen");
       if (!hasKeySource) {
         throw new ChatSecretError("maxHostKeyGen requires a non-empty hostKeySource.", 400, "INVALID_ARGUMENT");
       }
       cleanHostKeySource = parseHostKeySourceField(req.hostKeySource, "hostKeySource");
+      if (hasMaxSourceInjectSeq) {
+        cleanMaxSourceInjectSeq = parseNonNegSafeIntField(req.maxSourceInjectSeq, "maxSourceInjectSeq");
+      }
     } else if (hasKeySource) {
       throw new ChatSecretError("hostKeySource requires maxHostKeyGen when clearing host-managed config.", 400, "INVALID_ARGUMENT");
     }
@@ -2073,18 +2106,59 @@ export function createChatSecretsManager({
       cleanMaxHostInjectSeq = parseNonNegSafeIntField(req.maxHostInjectSeq, "maxHostInjectSeq");
     }
 
+    // ALWAYS record monotonic watermarks FIRST for every valid fenced revocation
+    // (including no-host-override early returns and staleRevokeIgnored outcomes!).
+    let keyedWatermarkRecorded = false;
+    let keylessWatermarkRecorded = false;
+    let injectSeqWatermarkRecorded = false;
+    let watermarkRecorded = false;
+    let partialLegacyFence = false;
+
+    if (cleanMaxHostKeyGen !== null) {
+      const prevKeyGenWm = revokedSourceKeyGenWatermarks.has(cleanHostKeySource)
+        ? revokedSourceKeyGenWatermarks.get(cleanHostKeySource)
+        : -1;
+      revokedSourceKeyGenWatermarks.set(cleanHostKeySource, Math.max(prevKeyGenWm, cleanMaxHostKeyGen));
+      keyedWatermarkRecorded = true;
+      if (cleanMaxSourceInjectSeq !== null) {
+        const prevSrcSeqWm = revokedSourceInjectSeqWatermarks.has(cleanHostKeySource)
+          ? revokedSourceInjectSeqWatermarks.get(cleanHostKeySource)
+          : -1;
+        revokedSourceInjectSeqWatermarks.set(cleanHostKeySource, Math.max(prevSrcSeqWm, cleanMaxSourceInjectSeq));
+        keylessWatermarkRecorded = true;
+        watermarkRecorded = true;
+      } else {
+        // Legacy v0.5.9 fence missing maxSourceInjectSeq: NEVER guess 0 and NEVER record keyless watermark!
+        keylessWatermarkRecorded = false;
+        watermarkRecorded = false;
+        partialLegacyFence = true;
+      }
+    } else if (cleanMaxHostInjectSeq !== null) {
+      revokedInjectSeqWatermark = Math.max(revokedInjectSeqWatermark, cleanMaxHostInjectSeq);
+      injectSeqWatermarkRecorded = true;
+      watermarkRecorded = true;
+    }
+
+    const watermarkMeta = {
+      watermarkRecorded,
+      ...(cleanMaxHostKeyGen !== null ? { keyedWatermarkRecorded, keylessWatermarkRecorded } : {}),
+      ...(cleanMaxHostInjectSeq !== null ? { injectSeqWatermarkRecorded } : {}),
+      ...(partialLegacyFence ? { partialLegacyFence: true } : {}),
+    };
+
     const hadHostManaged = Boolean(memoryOverride?.managedByHost);
     if (!hadHostManaged) {
       return {
         ok: true,
         cleared: false,
         staleRevokeIgnored: false,
+        ...watermarkMeta,
         config: getPublicConfig(),
         persistence: { mode: "memory", persisted: false, cleared: false },
       };
     }
 
-    // Branch A: scoped key-clear fence (hostKeySource + maxHostKeyGen, including 0)
+    // Branch A: scoped key-clear fence (hostKeySource + maxHostKeyGen + optional/v0.5.10 maxSourceInjectSeq)
     if (cleanMaxHostKeyGen !== null) {
       const curSource = typeof memoryOverride.hostKeySource === "string" ? memoryOverride.hostKeySource : "";
       if (curSource && curSource !== cleanHostKeySource) {
@@ -2093,16 +2167,45 @@ export function createChatSecretsManager({
           cleared: false,
           staleRevokeIgnored: true,
           reason: "source-mismatch",
+          ...watermarkMeta,
           config: getPublicConfig(),
           persistence: { mode: "memory", persisted: false, cleared: false },
         };
       }
-      if (Number.isSafeInteger(memoryOverride.hostKeyGen) && memoryOverride.hostKeyGen > cleanMaxHostKeyGen) {
+      const isCurrentKeyless = Boolean(!memoryOverride.apiKey && memoryOverride.hostKeyGen === 0);
+      if (isCurrentKeyless) {
+        const curSeq = Number.isSafeInteger(memoryOverride.hostInjectSeq) ? memoryOverride.hostInjectSeq : 0;
+        if (cleanMaxSourceInjectSeq !== null) {
+          if (curSeq > cleanMaxSourceInjectSeq) {
+            return {
+              ok: true,
+              cleared: false,
+              staleRevokeIgnored: true,
+              reason: "newer-inject-seq",
+              ...watermarkMeta,
+              config: getPublicConfig(),
+              persistence: { mode: "memory", persisted: false, cleared: false },
+            };
+          }
+        } else if (curSeq > 0) {
+          // Legacy v0.5.9 fence without maxSourceInjectSeq MUST NOT wipe a keyless override with hostInjectSeq > 0!
+          return {
+            ok: true,
+            cleared: false,
+            staleRevokeIgnored: true,
+            reason: "missing-max-source-inject-seq",
+            ...watermarkMeta,
+            config: getPublicConfig(),
+            persistence: { mode: "memory", persisted: false, cleared: false },
+          };
+        }
+      } else if (Number.isSafeInteger(memoryOverride.hostKeyGen) && memoryOverride.hostKeyGen > cleanMaxHostKeyGen) {
         return {
           ok: true,
           cleared: false,
           staleRevokeIgnored: true,
           reason: "newer-key-gen",
+          ...watermarkMeta,
           config: getPublicConfig(),
           persistence: { mode: "memory", persisted: false, cleared: false },
         };
@@ -2117,6 +2220,7 @@ export function createChatSecretsManager({
           cleared: false,
           staleRevokeIgnored: true,
           reason: "newer-inject-seq",
+          ...watermarkMeta,
           config: getPublicConfig(),
           persistence: { mode: "memory", persisted: false, cleared: false },
         };
@@ -2129,6 +2233,7 @@ export function createChatSecretsManager({
       ok: true,
       cleared: true,
       staleRevokeIgnored: false,
+      ...watermarkMeta,
       config: getPublicConfig(),
       persistence: { mode: "memory", persisted: false, cleared: true },
     };
@@ -2146,10 +2251,11 @@ export function createChatSecretsManager({
 
     if (
       (Object.prototype.hasOwnProperty.call(body, "maxHostKeyGen") && body.maxHostKeyGen !== undefined) ||
+      (Object.prototype.hasOwnProperty.call(body, "maxSourceInjectSeq") && body.maxSourceInjectSeq !== undefined) ||
       (Object.prototype.hasOwnProperty.call(body, "maxHostInjectSeq") && body.maxHostInjectSeq !== undefined)
     ) {
       throw new ChatSecretError(
-        "maxHostKeyGen and maxHostInjectSeq are only valid when clearHostManaged is true.",
+        "maxHostKeyGen, maxSourceInjectSeq, and maxHostInjectSeq are only valid when clearHostManaged is true.",
         400,
         "INVALID_ARGUMENT",
       );
@@ -2326,9 +2432,96 @@ export function createChatSecretsManager({
       );
     }
 
+    // Pre-commit monotonic watermark interception on explicit host injections (isExplicitHostInject === true).
+    // User-owned writes and Viewer model-only tweaks on an existing host override (isExplicitHostInject === false)
+    // are NOT external host injections and are never intercepted by host revocation watermarks.
+    const isExplicitHostInject = Boolean(
+      options?.isExplicitHostInject === true ||
+        options?.managedByHost === true ||
+        body.managedByHost === true ||
+        hasHostKeySource ||
+        hasHostKeyGen ||
+        hasHostInjectSeq,
+    );
+    if (isExplicitHostInject) {
+      const incomingInjectSeq = parsedHostInjectSeq !== undefined ? parsedHostInjectSeq : 0;
+      if (revokedInjectSeqWatermark >= 0 && incomingInjectSeq <= revokedInjectSeqWatermark) {
+        throw new ChatSecretError(
+          `Host injection rejected: hostInjectSeq (${incomingInjectSeq}) <= revokedInjectSeqWatermark (${revokedInjectSeqWatermark}).`,
+          409,
+          "STALE_HOST_INJECT_REJECTED",
+          { reason: "revoked-inject-seq-watermark", hostInjectSeq: incomingInjectSeq, watermark: revokedInjectSeqWatermark },
+        );
+      }
+      const isKeyedHostInject = Boolean(
+        (!spec.pipelineManaged && rawApiKey) || (parsedHostKeyGen !== undefined && parsedHostKeyGen > 0),
+      );
+      if (isKeyedHostInject) {
+        if (revokedSourceKeyGenWatermarks.size > 0 && !parsedHostKeySource) {
+          throw new ChatSecretError(
+            "Host injection rejected: missing hostKeySource while keyed source revocation watermarks are active.",
+            409,
+            "STALE_HOST_INJECT_REJECTED",
+            { reason: "missing-host-key-source" },
+          );
+        }
+        if (parsedHostKeySource && revokedSourceKeyGenWatermarks.has(parsedHostKeySource)) {
+          const wm = revokedSourceKeyGenWatermarks.get(parsedHostKeySource);
+          const incomingKeyGen = parsedHostKeyGen !== undefined ? parsedHostKeyGen : 0;
+          if (incomingKeyGen <= wm) {
+            throw new ChatSecretError(
+              `Host injection rejected: hostKeyGen (${incomingKeyGen}) <= revoked watermark (${wm}) for '${parsedHostKeySource}'.`,
+              409,
+              "STALE_HOST_INJECT_REJECTED",
+              { reason: "revoked-source-key-gen-watermark", hostKeySource: parsedHostKeySource, hostKeyGen: incomingKeyGen, watermark: wm },
+            );
+          }
+        }
+      } else {
+        if (revokedSourceInjectSeqWatermarks.size > 0 && !parsedHostKeySource) {
+          throw new ChatSecretError(
+            "Host injection rejected: missing hostKeySource while keyless source revocation watermarks are active.",
+            409,
+            "STALE_HOST_INJECT_REJECTED",
+            { reason: "missing-host-key-source" },
+          );
+        }
+        if (parsedHostKeySource && revokedSourceInjectSeqWatermarks.has(parsedHostKeySource)) {
+          const wm = revokedSourceInjectSeqWatermarks.get(parsedHostKeySource);
+          if (incomingInjectSeq <= wm) {
+            throw new ChatSecretError(
+              `Host injection rejected: hostInjectSeq (${incomingInjectSeq}) <= revoked keyless watermark (${wm}) for '${parsedHostKeySource}'.`,
+              409,
+              "STALE_HOST_INJECT_REJECTED",
+              { reason: "revoked-source-inject-seq-watermark", hostKeySource: parsedHostKeySource, hostInjectSeq: incomingInjectSeq, watermark: wm },
+            );
+          }
+        }
+      }
+    }
+
+    const prevHostManaged = Boolean(memoryOverride?.managedByHost);
+    const prevBoundBase = normalizeBaseUrlForCompare(
+      memoryOverride?.boundBaseUrl || memoryOverride?.baseUrl || current.baseUrl,
+    );
+    const sameProviderAndBase = Boolean(
+      prevHostManaged &&
+        sameProviderAsCurrent &&
+        (!prevBoundBase || !nextBaseNorm || prevBoundBase === nextBaseNorm),
+    );
+    // Preserve host-managed state when ordinary Viewer changes only model/visionModel on an existing
+    // keyless host override (e.g. CNB built-in AI) without submitting a new user-owned apiKey.
+    const reusedHostManagedKeyless = Boolean(
+      sameProviderAndBase &&
+        !rawApiKey &&
+        !clearApiKey &&
+        body.managedByHost !== false &&
+        (spec.pipelineManaged || !memoryOverride?.apiKey),
+    );
+
     // Distinguish key origin from persistence policy: only host management injections
-    // (Bearer /chat/config or explicit managedByHost: true) or keys reusing an existing
-    // host-managed key are marked managedByHost. User-entered keys under memory-only stay user-owned;
+    // (Bearer /chat/config or explicit managedByHost: true) or updates reusing an existing
+    // host-managed override are marked managedByHost. User-entered keys under memory-only stay user-owned;
     // when a host pushes a same-provider/same-baseUrl update without supplying a new apiKey, preserve
     // the existing user-owned key's managedByHost: false attribution so clearHostManaged cannot wipe it.
     const nextManagedByHost = reusedUserOwnedMemoryKey
@@ -2336,12 +2529,13 @@ export function createChatSecretsManager({
       : Boolean(
           options?.managedByHost === true ||
             body.managedByHost === true ||
-            reusedHostManagedKey,
+            reusedHostManagedKey ||
+            reusedHostManagedKeyless,
         );
 
     if (
       (persistMode === "independent" || persistMode === "shared") &&
-      (reusedHostManagedKey || options?.managedByHost === true || body.managedByHost === true)
+      (reusedHostManagedKey || reusedHostManagedKeyless || options?.managedByHost === true || body.managedByHost === true)
     ) {
       throw new ChatSecretError(
         "Host-managed memory API keys are permanently forbidden from persisting to remote CNB repositories.",
@@ -2367,22 +2561,13 @@ export function createChatSecretsManager({
     }
 
     // Preserve host source & dual-generation metadata when reusing an existing host-managed key
-    // or updating only model/visionModel on the same host-managed provider/baseUrl.
+    // or updating only model/visionModel on the same host-managed provider/baseUrl (including keyless CNB).
     // User-owned overrides (nextManagedByHost === false) MUST NEVER inherit host metadata!
     let nextHostMeta = {};
     if (nextManagedByHost) {
-      const prevHostManaged = Boolean(memoryOverride?.managedByHost);
-      const prevBoundBase = normalizeBaseUrlForCompare(
-        memoryOverride?.boundBaseUrl || memoryOverride?.baseUrl || current.baseUrl,
-      );
-      const sameProviderAndBase = Boolean(
-        prevHostManaged &&
-          sameProviderAsCurrent &&
-          (!prevBoundBase || !nextBaseNorm || prevBoundBase === nextBaseNorm),
-      );
       const canPreservePriorHostMeta = Boolean(
         prevHostManaged &&
-          (reusedHostManagedKey || (sameProviderAndBase && !rawApiKey && !clearApiKey)),
+          (reusedHostManagedKey || reusedHostManagedKeyless || (sameProviderAndBase && !rawApiKey && !clearApiKey)),
       );
       const resolvedHostKeySource = hasHostKeySource
         ? parsedHostKeySource

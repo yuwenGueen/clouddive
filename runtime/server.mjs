@@ -3097,6 +3097,7 @@ function hasNestedPreconditionFields(body) {
     "hostKeyGen",
     "hostInjectSeq",
     "maxHostKeyGen",
+    "maxSourceInjectSeq",
     "maxHostInjectSeq",
     "clearHostManaged",
   ]);
@@ -3137,6 +3138,15 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return json(res, 400, { ok: false, code: "INVALID_BODY", error: "Request body must be a JSON object." });
     }
+    // Reject misplaced/nested precondition & fence fields BEFORE the clearHostManaged branch
+    // (including hostKeySource/maxHostKeyGen/maxSourceInjectSeq/maxHostInjectSeq nested under runtimeMode/chatConfig/etc.)
+    if (hasNestedPreconditionFields(body)) {
+      return json(res, 400, {
+        ok: false,
+        code: "INVALID_NESTED_PRECONDITION",
+        error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode), managedByHost, and revocation fence fields must be top-level fields.",
+      });
+    }
     const hasClearHostManaged = Object.prototype.hasOwnProperty.call(body, "clearHostManaged");
     if (!isBearerRoute && hasClearHostManaged) {
       return json(res, 403, {
@@ -3152,10 +3162,9 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
       if (body.clearHostManaged === true) {
         // Boundary: Bearer POST /chat/config { clearHostManaged: true } clears ONLY host-managed
         // memory overrides (preserving user-owned keys) and is NEVER blocked by expectedModeEpoch/expectedBootId.
-        // Optional scoped fences (hostKeySource + maxHostKeyGen, and/or maxHostInjectSeq) reject stale revocations
-        // with { ok: true, cleared: false, staleRevokeIgnored: true, reason } WITHOUT bumping modeEpoch.
-        // In contrast, DELETE /chat/config and DELETE /viewer/chat/config clear ANY in-memory override.
-        // Effective clears synchronously bump modeEpoch, flush chatModelsCache, and broadcast SSE in identical order.
+        // Optional scoped fences (Branch A: hostKeySource + maxHostKeyGen + maxSourceInjectSeq; Branch B: maxHostInjectSeq)
+        // ALWAYS record monotonic per-boot watermarks first; stale revocations return staleRevokeIgnored: true WITHOUT bumping modeEpoch.
+        // Effective non-stale revocations (including valid no-op clears) synchronously bump modeEpoch, flush chatModelsCache, and broadcast SSE.
         let out;
         try {
           out = chatSecrets.clearHostManagedMemoryOverride(body);
@@ -3168,6 +3177,13 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
             error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()),
           });
         }
+        const wmFields = {
+          ...(typeof out.watermarkRecorded === "boolean" ? { watermarkRecorded: out.watermarkRecorded } : {}),
+          ...(typeof out.keyedWatermarkRecorded === "boolean" ? { keyedWatermarkRecorded: out.keyedWatermarkRecorded } : {}),
+          ...(typeof out.keylessWatermarkRecorded === "boolean" ? { keylessWatermarkRecorded: out.keylessWatermarkRecorded } : {}),
+          ...(typeof out.injectSeqWatermarkRecorded === "boolean" ? { injectSeqWatermarkRecorded: out.injectSeqWatermarkRecorded } : {}),
+          ...(out.partialLegacyFence === true ? { partialLegacyFence: true } : {}),
+        };
         if (out.staleRevokeIgnored === true) {
           const modeSnapshot = getRuntimeModeSnapshot();
           const pubConfig = out.config || chatSecrets.getPublicConfig();
@@ -3176,6 +3192,7 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
             cleared: false,
             staleRevokeIgnored: true,
             ...(out.reason ? { reason: out.reason } : {}),
+            ...wmFields,
             modeBootId: modeSnapshot.modeBootId,
             modeEpoch: modeSnapshot.modeEpoch,
             runtimeMode: modeSnapshot,
@@ -3200,6 +3217,8 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
         return json(res, 200, {
           ok: true,
           cleared: Boolean(out.cleared),
+          staleRevokeIgnored: false,
+          ...wmFields,
           modeBootId: modeSnapshot.modeBootId,
           modeEpoch: modeSnapshot.modeEpoch,
           runtimeMode: modeSnapshot,
@@ -3209,15 +3228,6 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
       }
     }
 
-    // Reject nested expected* / managedByHost preconditions (e.g. under runtimeMode or expected) with 400
-    // so they can NEVER bypass version fencing and silently fall through as user-owned writes.
-    if (hasNestedPreconditionFields(body)) {
-      return json(res, 400, {
-        ok: false,
-        code: "INVALID_NESTED_PRECONDITION",
-        error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode) and managedByHost must be top-level fields.",
-      });
-    }
     if (Object.prototype.hasOwnProperty.call(body, "managedByHost") && typeof body.managedByHost !== "boolean") {
       return json(res, 400, { ok: false, code: "INVALID_ARGUMENT", error: "managedByHost must be a boolean." });
     }
@@ -3260,7 +3270,10 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
 
     try {
       const prev = chatSecrets.getResolvedConfig();
-      const out = await chatSecrets.updateConfig(body, { managedByHost: isExplicitHostInject });
+      const out = await chatSecrets.updateConfig(body, {
+        managedByHost: isExplicitHostInject,
+        isExplicitHostInject,
+      });
       const next = chatSecrets.getResolvedConfig();
       if (out?.cleared || prev.provider !== next.provider || prev.baseUrl !== next.baseUrl || prev.apiKey !== next.apiKey) {
         chatModelsCache.clear();
@@ -3279,9 +3292,12 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
     } catch (err) {
       const status = err instanceof ChatSecretError ? err.statusCode : 400;
       const code = err instanceof ChatSecretError ? err.code : "CHAT_CONFIG_ERROR";
+      const reason = err instanceof ChatSecretError && err.reason ? err.reason : undefined;
       return json(res, status, {
         ok: false,
         code,
+        ...(reason ? { reason } : {}),
+        ...(status === 409 ? { runtimeMode: getRuntimeModeSnapshot() } : {}),
         error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()),
       });
     }

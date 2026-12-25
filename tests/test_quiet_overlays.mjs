@@ -162,6 +162,7 @@ try {
         chatPersistPolicy: "default",
         hostCapabilities: { modelInject: false, nativeNotify: false },
         scopedHostKeyFence: true,
+        monotonicRevokeWatermarks: true,
         modeBootId: pr.runtimeMode.modeBootId,
         modeEpoch: 0,
       },

@@ -6809,6 +6809,7 @@ function applyRuntimeMode(nextMode) {
       nativeNotify: rawCaps && typeof rawCaps.nativeNotify === "boolean" ? rawCaps.nativeNotify : runtimeMode.hostCapabilities.nativeNotify,
     },
     ...(typeof nextMode.scopedHostKeyFence === "boolean" ? { scopedHostKeyFence: nextMode.scopedHostKeyFence } : (typeof runtimeMode.scopedHostKeyFence === "boolean" ? { scopedHostKeyFence: runtimeMode.scopedHostKeyFence } : {})),
+    ...(typeof nextMode.monotonicRevokeWatermarks === "boolean" ? { monotonicRevokeWatermarks: nextMode.monotonicRevokeWatermarks } : (typeof runtimeMode.monotonicRevokeWatermarks === "boolean" ? { monotonicRevokeWatermarks: runtimeMode.monotonicRevokeWatermarks } : {})),
     ...(typeof nextMode.modeBootId === "string" && nextMode.modeBootId ? { modeBootId: nextMode.modeBootId } : (runtimeMode.modeBootId ? { modeBootId: runtimeMode.modeBootId } : {})),
     ...(typeof nextMode.modeEpoch === "number" && Number.isSafeInteger(nextMode.modeEpoch) && nextMode.modeEpoch >= 0 ? { modeEpoch: nextMode.modeEpoch } : (typeof runtimeMode.modeEpoch === "number" ? { modeEpoch: runtimeMode.modeEpoch } : {})),
   };
