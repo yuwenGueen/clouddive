@@ -3088,7 +3088,18 @@ function proxyHeaders(req) {
 
 function hasNestedPreconditionFields(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
-  const fencedKeys = new Set(["expectedBootId", "expectedModeEpoch", "expectedHostMode", "managedByHost"]);
+  const fencedKeys = new Set([
+    "expectedBootId",
+    "expectedModeEpoch",
+    "expectedHostMode",
+    "managedByHost",
+    "hostKeySource",
+    "hostKeyGen",
+    "hostInjectSeq",
+    "maxHostKeyGen",
+    "maxHostInjectSeq",
+    "clearHostManaged",
+  ]);
   const expectedAliasKeys = new Set(["bootId", "modeBootId", "modeEpoch", "epoch", "hostMode"]);
   const seen = new Set();
   const walk = (obj, depth, insideExpected) => {
@@ -3141,9 +3152,37 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
       if (body.clearHostManaged === true) {
         // Boundary: Bearer POST /chat/config { clearHostManaged: true } clears ONLY host-managed
         // memory overrides (preserving user-owned keys) and is NEVER blocked by expectedModeEpoch/expectedBootId.
+        // Optional scoped fences (hostKeySource + maxHostKeyGen, and/or maxHostInjectSeq) reject stale revocations
+        // with { ok: true, cleared: false, staleRevokeIgnored: true, reason } WITHOUT bumping modeEpoch.
         // In contrast, DELETE /chat/config and DELETE /viewer/chat/config clear ANY in-memory override.
-        // Both paths synchronously bump modeEpoch, flush chatModelsCache, and broadcast SSE in identical order.
-        const out = chatSecrets.clearHostManagedMemoryOverride();
+        // Effective clears synchronously bump modeEpoch, flush chatModelsCache, and broadcast SSE in identical order.
+        let out;
+        try {
+          out = chatSecrets.clearHostManagedMemoryOverride(body);
+        } catch (err) {
+          const status = err instanceof ChatSecretError ? err.statusCode : 400;
+          const code = err instanceof ChatSecretError ? err.code : "INVALID_ARGUMENT";
+          return json(res, status, {
+            ok: false,
+            code,
+            error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()),
+          });
+        }
+        if (out.staleRevokeIgnored === true) {
+          const modeSnapshot = getRuntimeModeSnapshot();
+          const pubConfig = out.config || chatSecrets.getPublicConfig();
+          return json(res, 200, {
+            ok: true,
+            cleared: false,
+            staleRevokeIgnored: true,
+            ...(out.reason ? { reason: out.reason } : {}),
+            modeBootId: modeSnapshot.modeBootId,
+            modeEpoch: modeSnapshot.modeEpoch,
+            runtimeMode: modeSnapshot,
+            config: pubConfig,
+            persistence: { mode: "memory", persisted: false, cleared: false },
+          });
+        }
         runtimeMode = bumpRuntimeModeEpoch(runtimeMode);
         chatModelsCache.clear();
         controlHub.touchActivity();
@@ -3191,14 +3230,18 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
       Object.prototype.hasOwnProperty.call(body, "expectedBootId") ||
       Object.prototype.hasOwnProperty.call(body, "expectedModeEpoch") ||
       Object.prototype.hasOwnProperty.call(body, "expectedHostMode");
-    if (body.managedByHost === false && hasTopExpected) {
+    const hasTopHostFence =
+      (Object.prototype.hasOwnProperty.call(body, "hostKeySource") && body.hostKeySource !== undefined) ||
+      (Object.prototype.hasOwnProperty.call(body, "hostKeyGen") && body.hostKeyGen !== undefined) ||
+      (Object.prototype.hasOwnProperty.call(body, "hostInjectSeq") && body.hostInjectSeq !== undefined);
+    if (body.managedByHost === false && (hasTopExpected || hasTopHostFence)) {
       return json(res, 400, {
         ok: false,
         code: "INVALID_ARGUMENT",
-        error: "expectedBootId/expectedModeEpoch/expectedHostMode cannot be combined with managedByHost: false.",
+        error: "expectedBootId/expectedModeEpoch/expectedHostMode and hostKeySource/hostKeyGen/hostInjectSeq cannot be combined with managedByHost: false.",
       });
     }
-    const isExplicitHostInject = body.managedByHost === true || hasTopExpected;
+    const isExplicitHostInject = body.managedByHost === true || hasTopExpected || hasTopHostFence;
 
     if (isExplicitHostInject) {
       const pre = checkRuntimeModePreconditions(runtimeMode, body, {

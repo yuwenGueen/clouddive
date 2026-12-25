@@ -1825,6 +1825,15 @@ export function createChatSecretsManager({
       sourceDetail: resolved.sourceDetail,
       hasMemoryOverride: resolved.hasMemoryOverride,
       managedByHost: Boolean(memoryOverride?.managedByHost),
+      ...(memoryOverride?.managedByHost && typeof memoryOverride.hostKeySource === "string" && memoryOverride.hostKeySource
+        ? { hostKeySource: memoryOverride.hostKeySource }
+        : {}),
+      ...(memoryOverride?.managedByHost && Number.isSafeInteger(memoryOverride.hostKeyGen) && memoryOverride.hostKeyGen >= 0
+        ? { hostKeyGen: memoryOverride.hostKeyGen }
+        : {}),
+      ...(memoryOverride?.managedByHost && Number.isSafeInteger(memoryOverride.hostInjectSeq) && memoryOverride.hostInjectSeq >= 1
+        ? { hostInjectSeq: memoryOverride.hostInjectSeq }
+        : {}),
       providers,
       persistenceCapabilities: getPersistenceCapabilities(),
     };
@@ -2012,16 +2021,116 @@ export function createChatSecretsManager({
     };
   }
 
-  function clearHostManagedMemoryOverride() {
-    const hadHostManaged = Boolean(memoryOverride?.managedByHost);
-    if (hadHostManaged) {
-      memoryOverride = null;
+  function parseHostKeySourceField(raw, fieldName = "hostKeySource") {
+    if (typeof raw !== "string") {
+      throw new ChatSecretError(`${fieldName} must be a non-empty single-line string.`, 400, "INVALID_ARGUMENT");
     }
+    const s = raw.trim();
+    if (!s || s.length > 128 || /[\r\n\x00-\x1f\x7f]/.test(s)) {
+      throw new ChatSecretError(`${fieldName} must be a non-empty single-line string (<= 128 chars).`, 400, "INVALID_ARGUMENT");
+    }
+    if (containsPipelineToken(s)) {
+      throw new ChatSecretError(`Invalid ${fieldName} value.`, 400, "INVALID_ARGUMENT");
+    }
+    return s;
+  }
+
+  function parseNonNegSafeIntField(raw, fieldName) {
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+      throw new ChatSecretError(`${fieldName} must be a non-negative safe integer.`, 400, "INVALID_ARGUMENT");
+    }
+    return raw;
+  }
+
+  function parsePosSafeIntField(raw, fieldName) {
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+      throw new ChatSecretError(`${fieldName} must be a positive safe integer.`, 400, "INVALID_ARGUMENT");
+    }
+    return raw;
+  }
+
+  function clearHostManagedMemoryOverride(fence = null) {
+    const req = fence && typeof fence === "object" && !Array.isArray(fence) ? fence : {};
+    const hasMaxKeyGen = Object.prototype.hasOwnProperty.call(req, "maxHostKeyGen") && req.maxHostKeyGen !== undefined;
+    const hasKeySource = Object.prototype.hasOwnProperty.call(req, "hostKeySource") && req.hostKeySource !== undefined;
+    const hasMaxInjectSeq = Object.prototype.hasOwnProperty.call(req, "maxHostInjectSeq") && req.maxHostInjectSeq !== undefined;
+
+    let cleanHostKeySource = "";
+    let cleanMaxHostKeyGen = null;
+    let cleanMaxHostInjectSeq = null;
+
+    if (hasMaxKeyGen) {
+      cleanMaxHostKeyGen = parseNonNegSafeIntField(req.maxHostKeyGen, "maxHostKeyGen");
+      if (!hasKeySource) {
+        throw new ChatSecretError("maxHostKeyGen requires a non-empty hostKeySource.", 400, "INVALID_ARGUMENT");
+      }
+      cleanHostKeySource = parseHostKeySourceField(req.hostKeySource, "hostKeySource");
+    } else if (hasKeySource) {
+      throw new ChatSecretError("hostKeySource requires maxHostKeyGen when clearing host-managed config.", 400, "INVALID_ARGUMENT");
+    }
+
+    if (hasMaxInjectSeq) {
+      cleanMaxHostInjectSeq = parseNonNegSafeIntField(req.maxHostInjectSeq, "maxHostInjectSeq");
+    }
+
+    const hadHostManaged = Boolean(memoryOverride?.managedByHost);
+    if (!hadHostManaged) {
+      return {
+        ok: true,
+        cleared: false,
+        staleRevokeIgnored: false,
+        config: getPublicConfig(),
+        persistence: { mode: "memory", persisted: false, cleared: false },
+      };
+    }
+
+    // Branch A: scoped key-clear fence (hostKeySource + maxHostKeyGen, including 0)
+    if (cleanMaxHostKeyGen !== null) {
+      const curSource = typeof memoryOverride.hostKeySource === "string" ? memoryOverride.hostKeySource : "";
+      if (curSource && curSource !== cleanHostKeySource) {
+        return {
+          ok: true,
+          cleared: false,
+          staleRevokeIgnored: true,
+          reason: "source-mismatch",
+          config: getPublicConfig(),
+          persistence: { mode: "memory", persisted: false, cleared: false },
+        };
+      }
+      if (Number.isSafeInteger(memoryOverride.hostKeyGen) && memoryOverride.hostKeyGen > cleanMaxHostKeyGen) {
+        return {
+          ok: true,
+          cleared: false,
+          staleRevokeIgnored: true,
+          reason: "newer-key-gen",
+          config: getPublicConfig(),
+          persistence: { mode: "memory", persisted: false, cleared: false },
+        };
+      }
+    }
+
+    // Branch B: monotonic global disable fence (maxHostInjectSeq, including 0)
+    if (cleanMaxHostInjectSeq !== null) {
+      if (Number.isSafeInteger(memoryOverride.hostInjectSeq) && memoryOverride.hostInjectSeq > cleanMaxHostInjectSeq) {
+        return {
+          ok: true,
+          cleared: false,
+          staleRevokeIgnored: true,
+          reason: "newer-inject-seq",
+          config: getPublicConfig(),
+          persistence: { mode: "memory", persisted: false, cleared: false },
+        };
+      }
+    }
+
+    // Branch A/B passed OR Branch C (explicit unconditional clear): clear host-managed override
+    memoryOverride = null;
     return {
       ok: true,
-      cleared: hadHostManaged,
+      cleared: true,
+      staleRevokeIgnored: false,
       config: getPublicConfig(),
-      persistence: { mode: "memory", persisted: false, cleared: hadHostManaged },
+      persistence: { mode: "memory", persisted: false, cleared: true },
     };
   }
 
@@ -2032,8 +2141,26 @@ export function createChatSecretsManager({
 
     // Host revocation path: remove ONLY a host-managed memory override without touching container env or user-local overrides.
     if (body.clearHostManaged === true) {
-      return clearHostManagedMemoryOverride();
+      return clearHostManagedMemoryOverride(body);
     }
+
+    if (
+      (Object.prototype.hasOwnProperty.call(body, "maxHostKeyGen") && body.maxHostKeyGen !== undefined) ||
+      (Object.prototype.hasOwnProperty.call(body, "maxHostInjectSeq") && body.maxHostInjectSeq !== undefined)
+    ) {
+      throw new ChatSecretError(
+        "maxHostKeyGen and maxHostInjectSeq are only valid when clearHostManaged is true.",
+        400,
+        "INVALID_ARGUMENT",
+      );
+    }
+
+    const hasHostKeySource = Object.prototype.hasOwnProperty.call(body, "hostKeySource") && body.hostKeySource !== undefined;
+    const hasHostKeyGen = Object.prototype.hasOwnProperty.call(body, "hostKeyGen") && body.hostKeyGen !== undefined;
+    const hasHostInjectSeq = Object.prototype.hasOwnProperty.call(body, "hostInjectSeq") && body.hostInjectSeq !== undefined;
+    const parsedHostKeySource = hasHostKeySource ? parseHostKeySourceField(body.hostKeySource, "hostKeySource") : undefined;
+    const parsedHostKeyGen = hasHostKeyGen ? parseNonNegSafeIntField(body.hostKeyGen, "hostKeyGen") : undefined;
+    const parsedHostInjectSeq = hasHostInjectSeq ? parsePosSafeIntField(body.hostInjectSeq, "hostInjectSeq") : undefined;
 
     const current = getResolvedConfig();
     const rawProvider = body.provider !== undefined ? String(body.provider).trim().toLowerCase() : current.provider;
@@ -2239,12 +2366,62 @@ export function createChatSecretsManager({
       });
     }
 
+    // Preserve host source & dual-generation metadata when reusing an existing host-managed key
+    // or updating only model/visionModel on the same host-managed provider/baseUrl.
+    // User-owned overrides (nextManagedByHost === false) MUST NEVER inherit host metadata!
+    let nextHostMeta = {};
+    if (nextManagedByHost) {
+      const prevHostManaged = Boolean(memoryOverride?.managedByHost);
+      const prevBoundBase = normalizeBaseUrlForCompare(
+        memoryOverride?.boundBaseUrl || memoryOverride?.baseUrl || current.baseUrl,
+      );
+      const sameProviderAndBase = Boolean(
+        prevHostManaged &&
+          sameProviderAsCurrent &&
+          (!prevBoundBase || !nextBaseNorm || prevBoundBase === nextBaseNorm),
+      );
+      const canPreservePriorHostMeta = Boolean(
+        prevHostManaged &&
+          (reusedHostManagedKey || (sameProviderAndBase && !rawApiKey && !clearApiKey)),
+      );
+      const resolvedHostKeySource = hasHostKeySource
+        ? parsedHostKeySource
+        : canPreservePriorHostMeta && typeof memoryOverride.hostKeySource === "string" && memoryOverride.hostKeySource
+          ? memoryOverride.hostKeySource
+          : undefined;
+      const sameSourceAsPrev =
+        !hasHostKeySource ||
+        (typeof memoryOverride?.hostKeySource === "string" && memoryOverride.hostKeySource === parsedHostKeySource);
+      const resolvedHostKeyGen = hasHostKeyGen
+        ? parsedHostKeyGen
+        : canPreservePriorHostMeta &&
+            sameSourceAsPrev &&
+            Number.isSafeInteger(memoryOverride.hostKeyGen) &&
+            memoryOverride.hostKeyGen >= 0
+          ? memoryOverride.hostKeyGen
+          : undefined;
+      const resolvedHostInjectSeq = hasHostInjectSeq
+        ? parsedHostInjectSeq
+        : canPreservePriorHostMeta &&
+            sameSourceAsPrev &&
+            Number.isSafeInteger(memoryOverride.hostInjectSeq) &&
+            memoryOverride.hostInjectSeq >= 1
+          ? memoryOverride.hostInjectSeq
+          : undefined;
+      nextHostMeta = {
+        ...(resolvedHostKeySource !== undefined ? { hostKeySource: resolvedHostKeySource } : {}),
+        ...(resolvedHostKeyGen !== undefined ? { hostKeyGen: resolvedHostKeyGen } : {}),
+        ...(resolvedHostInjectSeq !== undefined ? { hostInjectSeq: resolvedHostInjectSeq } : {}),
+      };
+    }
+
     memoryOverride = spec.pipelineManaged
       ? {
           provider: rawProvider,
           model,
           visionModel,
           managedByHost: nextManagedByHost,
+          ...nextHostMeta,
           boundProvider: rawProvider,
           boundBaseUrl: normalizeBaseUrlForCompare(baseUrl),
         }
@@ -2257,6 +2434,7 @@ export function createChatSecretsManager({
           apiKey: storedMemKey,
           clearApiKey,
           managedByHost: nextManagedByHost,
+          ...nextHostMeta,
           boundProvider: rawProvider,
           boundBaseUrl: nextBaseNorm,
         };

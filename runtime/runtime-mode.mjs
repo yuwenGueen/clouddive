@@ -14,6 +14,7 @@ const RUNTIME_MODE_KEYS = Object.freeze([
   "compactBar",
   "chatPersistPolicy",
   "hostCapabilities",
+  "scopedHostKeyFence",
   "modeBootId",
   "modeEpoch",
   "expectedBootId",
@@ -21,7 +22,7 @@ const RUNTIME_MODE_KEYS = Object.freeze([
   "expectedHostMode",
 ]);
 
-const VERSION_READONLY_KEYS = Object.freeze(["modeBootId", "modeEpoch"]);
+const VERSION_READONLY_KEYS = Object.freeze(["modeBootId", "modeEpoch", "scopedHostKeyFence"]);
 
 function hasOwn(obj, key) {
   return Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key));
@@ -82,6 +83,7 @@ export function buildDefaultRuntimeMode(hostMode = "cloud", { modeBootId = "", m
       modelInject: false,
       nativeNotify: false,
     },
+    scopedHostKeyFence: true,
     modeBootId: resolvedBootId,
     modeEpoch: resolvedEpoch,
   };
@@ -101,6 +103,7 @@ export function cloneRuntimeMode(state) {
       modelInject: Boolean(caps.modelInject),
       nativeNotify: Boolean(caps.nativeNotify),
     },
+    scopedHostKeyFence: true,
     modeBootId,
     modeEpoch,
   };
@@ -333,6 +336,14 @@ export function applyRuntimeModePatch(current, rawBody) {
     const caps = patch.hostCapabilities;
     if (!caps || typeof caps !== "object" || Array.isArray(caps)) {
       return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "hostCapabilities must be a JSON object." };
+    }
+    if (Object.prototype.hasOwnProperty.call(caps, "scopedHostKeyFence")) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "MODE_VERSION_READONLY",
+        error: "Field 'scopedHostKeyFence' is server-managed and cannot be specified by clients.",
+      };
     }
     const mergedCaps = { ...next.hostCapabilities };
     if (Object.prototype.hasOwnProperty.call(caps, "modelInject")) {

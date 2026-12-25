@@ -161,6 +161,7 @@ try {
         compactBar: false,
         chatPersistPolicy: "default",
         hostCapabilities: { modelInject: false, nativeNotify: false },
+        scopedHostKeyFence: true,
         modeBootId: pr.runtimeMode.modeBootId,
         modeEpoch: 0,
       },
