@@ -2172,12 +2172,7 @@ export function createChatSecretsManager({
           persistence: { mode: "memory", persisted: false, cleared: false },
         };
       }
-      const isCurrentKeyless = Boolean(
-        !memoryOverride.apiKey &&
-          (memoryOverride.hostKeyGen === 0 ||
-            (memoryOverride.hostKeyGen == null &&
-              (memoryOverride.hostKeySource != null || memoryOverride.hostInjectSeq != null))),
-      );
+      const isCurrentKeyless = Boolean(!memoryOverride.apiKey);
       if (isCurrentKeyless) {
         const curSeq = Number.isSafeInteger(memoryOverride.hostInjectSeq) ? memoryOverride.hostInjectSeq : 0;
         if (cleanMaxSourceInjectSeq !== null) {
@@ -2479,6 +2474,51 @@ export function createChatSecretsManager({
       }
     }
 
+    const prevHostManaged = Boolean(memoryOverride?.managedByHost);
+    const prevBoundBase = normalizeBaseUrlForCompare(
+      memoryOverride?.boundBaseUrl || memoryOverride?.baseUrl || current.baseUrl,
+    );
+    const sameProviderAndBase = Boolean(
+      prevHostManaged &&
+        sameProviderAsCurrent &&
+        (!prevBoundBase || !nextBaseNorm || prevBoundBase === nextBaseNorm),
+    );
+    // Preserve host-managed state when ordinary Viewer changes only model/visionModel on an existing
+    // keyless host override (e.g. CNB built-in AI) without submitting a new user-owned apiKey.
+    const reusedHostManagedKeyless = Boolean(
+      sameProviderAndBase &&
+        !rawApiKey &&
+        !clearApiKey &&
+        body.managedByHost !== false &&
+        (spec.pipelineManaged || !memoryOverride?.apiKey),
+    );
+
+    // Distinguish key origin from persistence policy: only host management injections
+    // (Bearer /chat/config or explicit managedByHost: true) or updates reusing an existing
+    // host-managed override are marked managedByHost. User-entered keys under memory-only stay user-owned;
+    // when a host pushes a same-provider/same-baseUrl update without supplying a new apiKey, preserve
+    // the existing user-owned key's managedByHost: false attribution so clearHostManaged cannot wipe it.
+    const nextManagedByHost = reusedUserOwnedMemoryKey
+      ? false
+      : Boolean(
+          options?.managedByHost === true ||
+            body.managedByHost === true ||
+            reusedHostManagedKey ||
+            reusedHostManagedKeyless,
+        );
+    const persistedHostApiKey = spec.pipelineManaged ? "" : storedMemKey;
+    const isFinalKeylessHostOverride = Boolean(!persistedHostApiKey && !reusedHostManagedKey);
+
+    // Strictly reject positive hostKeyGen (> 0) ONLY on final keyless host-managed overrides
+    // (preserves user-owned key reuse where nextManagedByHost === false).
+    if (nextManagedByHost && isFinalKeylessHostOverride && hasHostKeyGen && parsedHostKeyGen > 0) {
+      throw new ChatSecretError(
+        `Keyless host-managed override cannot specify positive hostKeyGen (${parsedHostKeyGen} > 0).`,
+        400,
+        "INVALID_HOST_KEY_METADATA",
+      );
+    }
+
     // Pre-commit monotonic watermark interception on explicit host injections (isExplicitHostInject === true).
     // User-owned writes and Viewer model-only tweaks on an existing host override (isExplicitHostInject === false)
     // are NOT external host injections and are never intercepted by host revocation watermarks.
@@ -2502,7 +2542,7 @@ export function createChatSecretsManager({
       }
       const isKeyedHostInject = Boolean(
         (!spec.pipelineManaged && (rawApiKey || reusedHostManagedKey)) ||
-          (parsedHostKeyGen !== undefined && parsedHostKeyGen > 0),
+          (!nextManagedByHost && parsedHostKeyGen !== undefined && parsedHostKeyGen > 0),
       );
       if (isKeyedHostInject) {
         const wmSource =
@@ -2558,39 +2598,6 @@ export function createChatSecretsManager({
       }
     }
 
-    const prevHostManaged = Boolean(memoryOverride?.managedByHost);
-    const prevBoundBase = normalizeBaseUrlForCompare(
-      memoryOverride?.boundBaseUrl || memoryOverride?.baseUrl || current.baseUrl,
-    );
-    const sameProviderAndBase = Boolean(
-      prevHostManaged &&
-        sameProviderAsCurrent &&
-        (!prevBoundBase || !nextBaseNorm || prevBoundBase === nextBaseNorm),
-    );
-    // Preserve host-managed state when ordinary Viewer changes only model/visionModel on an existing
-    // keyless host override (e.g. CNB built-in AI) without submitting a new user-owned apiKey.
-    const reusedHostManagedKeyless = Boolean(
-      sameProviderAndBase &&
-        !rawApiKey &&
-        !clearApiKey &&
-        body.managedByHost !== false &&
-        (spec.pipelineManaged || !memoryOverride?.apiKey),
-    );
-
-    // Distinguish key origin from persistence policy: only host management injections
-    // (Bearer /chat/config or explicit managedByHost: true) or updates reusing an existing
-    // host-managed override are marked managedByHost. User-entered keys under memory-only stay user-owned;
-    // when a host pushes a same-provider/same-baseUrl update without supplying a new apiKey, preserve
-    // the existing user-owned key's managedByHost: false attribution so clearHostManaged cannot wipe it.
-    const nextManagedByHost = reusedUserOwnedMemoryKey
-      ? false
-      : Boolean(
-          options?.managedByHost === true ||
-            body.managedByHost === true ||
-            reusedHostManagedKey ||
-            reusedHostManagedKeyless,
-        );
-
     if (
       (persistMode === "independent" || persistMode === "shared") &&
       (reusedHostManagedKey || reusedHostManagedKeyless || options?.managedByHost === true || body.managedByHost === true)
@@ -2635,24 +2642,16 @@ export function createChatSecretsManager({
       const sameSourceAsPrev =
         !hasHostKeySource ||
         (typeof memoryOverride?.hostKeySource === "string" && memoryOverride.hostKeySource === parsedHostKeySource);
-      const persistedHostApiKey = spec.pipelineManaged ? "" : storedMemKey;
-      const isFinalKeylessHostOverride = Boolean(!persistedHostApiKey && !reusedHostManagedKey);
-      let resolvedHostKeyGen = hasHostKeyGen
-        ? parsedHostKeyGen
-        : canPreservePriorHostMeta &&
-            sameSourceAsPrev &&
-            Number.isSafeInteger(memoryOverride.hostKeyGen) &&
-            memoryOverride.hostKeyGen >= 0
-          ? memoryOverride.hostKeyGen
-          : undefined;
-      if (
-        resolvedHostKeyGen === undefined &&
-        isExplicitHostInject &&
-        isFinalKeylessHostOverride &&
-        (resolvedHostKeySource !== undefined || hasHostInjectSeq)
-      ) {
-        resolvedHostKeyGen = 0;
-      }
+      const resolvedHostKeyGen = isFinalKeylessHostOverride
+        ? 0
+        : hasHostKeyGen
+          ? parsedHostKeyGen
+          : canPreservePriorHostMeta &&
+              sameSourceAsPrev &&
+              Number.isSafeInteger(memoryOverride.hostKeyGen) &&
+              memoryOverride.hostKeyGen >= 0
+            ? memoryOverride.hostKeyGen
+            : undefined;
       const resolvedHostInjectSeq = hasHostInjectSeq
         ? parsedHostInjectSeq
         : canPreservePriorHostMeta &&

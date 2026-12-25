@@ -2889,3 +2889,201 @@ test("v0.5.11 (runtime): P0-6 omitted hostKeyGen normalized to 0 ONLY on keyless
     await srvB.stop();
   }
 });
+
+test("v0.5.12 (runtime): P1-2 rejects positive hostKeyGen (> 0) on final keyless host-managed overrides (400 INVALID_HOST_KEY_METADATA), always persists hostKeyGen=0 on keyless overrides without inheriting positive gen, routes revocation via maxSourceInjectSeq, and preserves user-owned key reuse", async () => {
+  const srv = await startRuntimeServer({
+    CLOUDDIVE_HOST_MODE: "hybrid",
+    CNB_TOKEN: "cnb-test-tok-v0512-p12",
+    CNB_API_ENDPOINT: "https://api.cnb.cool",
+    CNB_REPO_SLUG: "acme/v0512-p12",
+    CNB_BUILD_ID: "5121",
+  });
+  try {
+    const authHeaders = { authorization: `Bearer ${srv.apiToken}` };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+    const { ticket } = await (await fetch(`${srv.base}/viewer-ticket`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: "{}",
+    })).json();
+    const viewerHeaders = { "x-clouddive-ticket": ticket, "content-type": "application/json" };
+
+    const rm0 = (await (await fetch(`${srv.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const bootId = rm0.modeBootId;
+    let epoch = rm0.modeEpoch;
+
+    // 1. Keyless CNB override passing positive hostKeyGen: 1 -> MUST reject 400 INVALID_HOST_KEY_METADATA
+    const badCnbPosGen = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "cnb",
+        model: "hunyuan-a13b",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostKeyGen: 1,
+        hostInjectSeq: 1,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    });
+    assert.equal(badCnbPosGen.status, 400, "Keyless CNB host override with hostKeyGen=1 MUST return 400");
+    assert.equal((await badCnbPosGen.json()).code, "INVALID_HOST_KEY_METADATA");
+
+    // 2. Keyless non-CNB override (no apiKey, no prior memory key) passing hostKeyGen: 1 -> MUST reject 400 INVALID_HOST_KEY_METADATA
+    const badCustomPosGen = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "custom",
+        baseUrl: "https://llm.example.com/v1",
+        model: "local-model",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostKeyGen: 1,
+        hostInjectSeq: 1,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    });
+    assert.equal(badCustomPosGen.status, 400, "Keyless custom host override with hostKeyGen=1 MUST return 400");
+    assert.equal((await badCustomPosGen.json()).code, "INVALID_HOST_KEY_METADATA");
+
+    // 3. Seed keyed K3 (hostKeyGen=3), then clearApiKey=true with hostKeyGen=1 -> rejected 400;
+    //    then clearApiKey=true omitting hostKeyGen -> persists hostKeyGen=0 (NEVER inherits 3!),
+    //    and revocation MUST follow keyless maxSourceInjectSeq branch (NOT wiped by maxHostKeyGen=5, maxSourceInjectSeq=1)!
+    const seedK3 = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        apiKey: "sk-host-k3-3333",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostKeyGen: 3,
+        hostInjectSeq: 2,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(seedK3.ok, true);
+    assert.equal(seedK3.config.hostKeyGen, 3);
+
+    const badClearPosGen = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        clearApiKey: true,
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostKeyGen: 1,
+        hostInjectSeq: 3,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    });
+    assert.equal(badClearPosGen.status, 400, "Keyless clearApiKey=true host override with hostKeyGen=1 MUST return 400");
+    assert.equal((await badClearPosGen.json()).code, "INVALID_HOST_KEY_METADATA");
+
+    // Switching from keyed K3 to keyless CNB (seq=4, omitting hostKeyGen) MUST persist hostKeyGen: 0 (never inherit 3)
+    const switchKeyless = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "cnb",
+        model: "hunyuan-a13b",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostInjectSeq: 4,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(switchKeyless.ok, true);
+    assert.equal(switchKeyless.config.managedByHost, true);
+    assert.equal(switchKeyless.config.hostKeyGen, 0, "Final keyless host override MUST persist hostKeyGen: 0");
+    assert.equal(switchKeyless.config.hostInjectSeq, 4);
+
+    // Revoke with huge maxHostKeyGen=99 but stale maxSourceInjectSeq=2 (< 4) -> MUST NOT wipe keyless override!
+    const staleRev = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        clearApiKey: true,
+        clearHostManaged: true,
+        hostKeySource: "scope:default",
+        maxHostKeyGen: 99,
+        maxSourceInjectSeq: 2,
+      }),
+    })).json();
+    assert.equal(staleRev.ok, true);
+    assert.equal(staleRev.cleared, false, "Stale maxSourceInjectSeq=2 MUST NOT wipe keyless override with hostInjectSeq=4 even when maxHostKeyGen=99");
+    assert.equal(staleRev.staleRevokeIgnored, true);
+    assert.equal(staleRev.reason, "newer-inject-seq");
+    assert.equal(staleRev.modeEpoch, epoch);
+
+    // Matching maxSourceInjectSeq=4 cleanly clears keyless override and bumps epoch
+    const validRev = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        clearApiKey: true,
+        clearHostManaged: true,
+        hostKeySource: "scope:default",
+        maxHostKeyGen: 0,
+        maxSourceInjectSeq: 4,
+      }),
+    })).json();
+    assert.equal(validRev.ok, true);
+    assert.equal(validRev.cleared, true);
+    assert.equal(validRev.staleRevokeIgnored, false);
+    assert.equal(validRev.modeEpoch, epoch + 1);
+    epoch = validRev.modeEpoch;
+
+    // 4. User-owned key reuse with host pushing positive hostKeyGen=120 MUST still succeed (nextManagedByHost===false, 0 host metadata)
+    const userOwn = await (await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        apiKey: "sk-user-p12-8888",
+        persistMode: "memory",
+      }),
+    })).json();
+    assert.equal(userOwn.ok, true);
+    assert.equal(userOwn.config.managedByHost, false);
+
+    const hostOnUser = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-reasoner",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostKeyGen: 120,
+        hostInjectSeq: 10,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(hostOnUser.ok, true);
+    assert.equal(hostOnUser.config.managedByHost, false);
+    assert.equal(hostOnUser.config.hostKeySource, undefined);
+    assert.equal(hostOnUser.config.hostKeyGen, undefined);
+    assert.equal(hostOnUser.config.hostInjectSeq, undefined);
+    assert.equal(hostOnUser.config.apiKeyMask, "****8888");
+  } finally {
+    await srv.stop();
+  }
+});
