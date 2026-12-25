@@ -1537,3 +1537,210 @@ test("v0.5.6 Group 2 (runtime): CLI unmarked Bearer call stays managedByHost=fal
     await srv.stop();
   }
 });
+
+test("v0.5.7 P0-1 (runtime): shared DELETE on /chat/config & /viewer/chat/config bumps modeEpoch + flushes cache + ordered SSE, and nested expected* payloads return 400 with 0 writes", async () => {
+  const srv = await startRuntimeServer({ CLOUDDIVE_HOST_MODE: "hybrid" });
+  let sse = null;
+  try {
+    const authHeaders = { authorization: `Bearer ${srv.apiToken}` };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+    const { ticket } = await (await fetch(`${srv.base}/viewer-ticket`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: "{}",
+    })).json();
+    const viewerHeaders = { "x-clouddive-ticket": ticket, "content-type": "application/json" };
+
+    sse = openSseCollector(`${srv.base}/viewer/events`, { "x-clouddive-ticket": ticket });
+    await sse.ready;
+
+    const m0 = (await (await fetch(`${srv.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const bootId = m0.modeBootId;
+    assert.equal(m0.modeEpoch, 0);
+
+    // 1. Host injects key at epoch=0, then Bearer DELETE /chat/config clears it, bumps epoch 0 -> 1, and emits ordered SSE
+    const inj1 = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-plus",
+        apiKey: "sk-host-del-1111",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: bootId,
+        expectedModeEpoch: 0,
+      }),
+    });
+    assert.equal(inj1.status, 200);
+
+    const preDel1 = sse.events.length;
+    const del1Res = await fetch(`${srv.base}/chat/config`, {
+      method: "DELETE",
+      headers: authHeaders,
+    });
+    assert.equal(del1Res.status, 200);
+    const del1 = await del1Res.json();
+    assert.equal(del1.ok, true);
+    assert.equal(del1.cleared, true);
+    assert.equal(del1.modeBootId, bootId);
+    assert.equal(del1.modeEpoch, 1);
+    assert.equal(del1.runtimeMode?.modeEpoch, 1);
+    assert.equal(del1.config?.hasMemoryOverride, false);
+
+    await sse.waitFor((e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 1);
+    const tail1 = sse.events.slice(preDel1);
+    const iChat1 = tail1.findIndex((e) => e.event === "chat_config" && e.data?.hasMemoryOverride === false);
+    const iMode1 = tail1.findIndex((e) => e.event === "runtime_mode" && e.data?.modeEpoch === 1);
+    const iPref1 = tail1.findIndex((e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 1);
+    assert.ok(iChat1 >= 0 && iMode1 > iChat1 && iPref1 > iMode1, "DELETE /chat/config must emit chat_config -> runtime_mode -> preferences");
+
+    // Stale host injection at epoch=0 MUST now 409 MODE_EPOCH_CONFLICT!
+    const staleAfterDel1 = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-stale-after-del1",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: bootId,
+        expectedModeEpoch: 0,
+      }),
+    });
+    assert.equal(staleAfterDel1.status, 409);
+    assert.equal((await staleAfterDel1.json()).code, "MODE_EPOCH_CONFLICT");
+
+    // 2. User sets own key (managedByHost=false) -> Viewer DELETE /viewer/chat/config clears ANY override (including user-owned), bumps epoch 1 -> 2, emits ordered SSE
+    const userSet = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-plus",
+        apiKey: "sk-user-del-2222",
+        persistMode: "memory",
+      }),
+    });
+    assert.equal(userSet.status, 200);
+    assert.equal((await userSet.json()).config.managedByHost, false);
+
+    const preDel2 = sse.events.length;
+    const del2Res = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "DELETE",
+      headers: { "x-clouddive-ticket": ticket },
+    });
+    assert.equal(del2Res.status, 200);
+    const del2 = await del2Res.json();
+    assert.equal(del2.ok, true);
+    assert.equal(del2.cleared, true);
+    assert.equal(del2.modeBootId, bootId);
+    assert.equal(del2.modeEpoch, 2);
+    assert.equal(del2.runtimeMode?.modeEpoch, 2);
+    assert.equal(del2.config?.hasMemoryOverride, false);
+
+    await sse.waitFor((e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 2);
+    const tail2 = sse.events.slice(preDel2);
+    const iChat2 = tail2.findIndex((e) => e.event === "chat_config" && e.data?.hasMemoryOverride === false);
+    const iMode2 = tail2.findIndex((e) => e.event === "runtime_mode" && e.data?.modeEpoch === 2);
+    const iPref2 = tail2.findIndex((e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 2);
+    assert.ok(iChat2 >= 0 && iMode2 > iChat2 && iPref2 > iMode2, "DELETE /viewer/chat/config must emit chat_config -> runtime_mode -> preferences");
+
+    // Stale host injection at epoch=1 MUST now 409 MODE_EPOCH_CONFLICT!
+    const staleAfterDel2 = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-stale-after-del2",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: bootId,
+        expectedModeEpoch: 1,
+      }),
+    });
+    assert.equal(staleAfterDel2.status, 409);
+    assert.equal((await staleAfterDel2.json()).code, "MODE_EPOCH_CONFLICT");
+
+    // 3. Nested expected* / managedByHost payloads on BOTH routes MUST return 400 (NEVER bypass version fencing as user write!)
+    const bypassBodies = [
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-bypass-nested-rm",
+        persistMode: "memory",
+        runtimeMode: { expectedBootId: "wrong-boot", expectedModeEpoch: 0 },
+      },
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-bypass-nested-expected",
+        persistMode: "memory",
+        expected: { expectedBootId: bootId, expectedModeEpoch: 0 },
+      },
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-bypass-expected-alias",
+        persistMode: "memory",
+        expected: { bootId, modeEpoch: 0 },
+      },
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-bypass-deep-nested",
+        persistMode: "memory",
+        meta: { expectedHostMode: "hybrid" },
+      },
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-bypass-managed-false-with-expected",
+        persistMode: "memory",
+        managedByHost: false,
+        expectedBootId: bootId,
+        expectedModeEpoch: 0,
+      },
+    ];
+
+    for (const [ep, hdrs] of [["/chat/config", bearerJsonHeaders], ["/viewer/chat/config", viewerHeaders]]) {
+      for (const payload of bypassBodies) {
+        const resp = await fetch(`${srv.base}${ep}`, {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify(payload),
+        });
+        assert.equal(resp.status, 400, `Expected 400 for nested/conflicting precondition on ${ep}: ${JSON.stringify(payload)}`);
+        const bodyJson = await resp.json();
+        assert.equal(bodyJson.ok, false);
+        assert.ok(
+          bodyJson.code === "INVALID_NESTED_PRECONDITION" || bodyJson.code === "INVALID_ARGUMENT",
+          `Unexpected error code: ${bodyJson.code}`,
+        );
+      }
+    }
+
+    // POST /runtime/mode MUST also reject nested expected wrapper with 400
+    const badModeRes = await fetch(`${srv.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ hostMode: "cloud", expected: { expectedBootId: "bad", expectedModeEpoch: 99 } }),
+    });
+    assert.equal(badModeRes.status, 400);
+    assert.equal((await badModeRes.json()).code, "INVALID_NESTED_PRECONDITION");
+
+    // Verify 0 keys were written by any of the bypass payloads and mode remained hybrid at epoch=2
+    const checkCfg = await (await fetch(`${srv.base}/chat/config`, { headers: authHeaders })).json();
+    assert.equal(checkCfg.hasMemoryOverride, false);
+    assert.equal(checkCfg.managedByHost, false);
+    assert.equal(checkCfg.runtimeMode.hostMode, "hybrid");
+    assert.equal(checkCfg.runtimeMode.modeEpoch, 2);
+  } finally {
+    sse?.close();
+    await srv.stop();
+  }
+});

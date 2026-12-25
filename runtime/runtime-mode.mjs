@@ -205,6 +205,14 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "Request body must be a JSON object." };
   }
+  if (hasOwn(rawBody, "expected") && rawBody.expected && typeof rawBody.expected === "object") {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "INVALID_NESTED_PRECONDITION",
+      error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode) must be top-level fields, not nested under 'expected'.",
+    };
+  }
   const nested =
     rawBody.runtimeMode && typeof rawBody.runtimeMode === "object" && !Array.isArray(rawBody.runtimeMode)
       ? rawBody.runtimeMode

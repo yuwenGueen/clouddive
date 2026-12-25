@@ -3086,6 +3086,29 @@ function proxyHeaders(req) {
   return headers;
 }
 
+function hasNestedPreconditionFields(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const fencedKeys = new Set(["expectedBootId", "expectedModeEpoch", "expectedHostMode", "managedByHost"]);
+  const expectedAliasKeys = new Set(["bootId", "modeBootId", "modeEpoch", "epoch", "hostMode"]);
+  const seen = new Set();
+  const walk = (obj, depth, insideExpected) => {
+    if (!obj || typeof obj !== "object" || depth > 8 || seen.has(obj)) return false;
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      return obj.some((item) => walk(item, depth + 1, insideExpected));
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (depth > 0 && fencedKeys.has(k)) return true;
+      if (insideExpected && expectedAliasKeys.has(k)) return true;
+      if (v && typeof v === "object") {
+        if (walk(v, depth + 1, insideExpected || k === "expected")) return true;
+      }
+    }
+    return false;
+  };
+  return walk(body, 0, false);
+}
+
 async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {}) {
   if (req.method === "GET") {
     return json(res, 200, { ok: true, ...chatSecrets.getPublicConfig(), runtimeMode: getRuntimeModeSnapshot() });
@@ -3113,7 +3136,10 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
         return json(res, 400, { ok: false, code: "INVALID_ARGUMENT", error: "clearHostManaged must be a boolean." });
       }
       if (body.clearHostManaged === true) {
-        // Bearer revocation is NEVER blocked by expectedModeEpoch/expectedBootId; always advances modeEpoch synchronously.
+        // Boundary: Bearer POST /chat/config { clearHostManaged: true } clears ONLY host-managed
+        // memory overrides (preserving user-owned keys) and is NEVER blocked by expectedModeEpoch/expectedBootId.
+        // In contrast, DELETE /chat/config and DELETE /viewer/chat/config clear ANY in-memory override.
+        // Both paths synchronously bump modeEpoch, flush chatModelsCache, and broadcast SSE in identical order.
         const out = chatSecrets.clearHostManagedMemoryOverride();
         runtimeMode = bumpRuntimeModeEpoch(runtimeMode);
         chatModelsCache.clear();
@@ -3141,15 +3167,35 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
       }
     }
 
+    // Reject nested expected* / managedByHost preconditions (e.g. under runtimeMode or expected) with 400
+    // so they can NEVER bypass version fencing and silently fall through as user-owned writes.
+    if (hasNestedPreconditionFields(body)) {
+      return json(res, 400, {
+        ok: false,
+        code: "INVALID_NESTED_PRECONDITION",
+        error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode) and managedByHost must be top-level fields.",
+      });
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "managedByHost") && typeof body.managedByHost !== "boolean") {
+      return json(res, 400, { ok: false, code: "INVALID_ARGUMENT", error: "managedByHost must be a boolean." });
+    }
+
     // Unified host-injection fence across both Bearer /chat/config and Viewer /viewer/chat/config.
     // Boundary note: An unmarked Bearer POST /chat/config (such as open-source cli/clouddive:6455)
     // is indistinguishable from a generic Bearer client, so it stays user-owned (managedByHost: false)
     // while preserving reusedHostManagedKey attribution, HOST_KEY_PERSIST_FORBIDDEN, and memory-only lock.
-    const isExplicitHostInject =
-      body.managedByHost === true ||
+    const hasTopExpected =
       Object.prototype.hasOwnProperty.call(body, "expectedBootId") ||
       Object.prototype.hasOwnProperty.call(body, "expectedModeEpoch") ||
       Object.prototype.hasOwnProperty.call(body, "expectedHostMode");
+    if (body.managedByHost === false && hasTopExpected) {
+      return json(res, 400, {
+        ok: false,
+        code: "INVALID_ARGUMENT",
+        error: "expectedBootId/expectedModeEpoch/expectedHostMode cannot be combined with managedByHost: false.",
+      });
+    }
+    const isExplicitHostInject = body.managedByHost === true || hasTopExpected;
 
     if (isExplicitHostInject) {
       const pre = checkRuntimeModePreconditions(runtimeMode, body, {
@@ -3195,13 +3241,36 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
     }
   }
   if (req.method === "DELETE") {
+    // Shared DELETE handler for both Bearer /chat/config and Viewer /viewer/chat/config.
+    // Boundary: DELETE clears ANY in-memory override (both user-owned and host-managed),
+    // whereas Bearer POST /chat/config { clearHostManaged: true } clears ONLY host-managed overrides.
+    // Both synchronously advance modeEpoch, flush chatModelsCache, and broadcast SSE in fixed order:
+    // chat_config -> runtime_mode -> preferences.
     const out = chatSecrets.clearMemoryOverride();
+    runtimeMode = bumpRuntimeModeEpoch(runtimeMode);
     chatModelsCache.clear();
     controlHub.touchActivity();
-    if (out?.config) {
-      broadcastViewerEvent("chat_config", out.config);
-    }
-    return json(res, 200, out);
+    const modeSnapshot = getRuntimeModeSnapshot();
+    const curAutoReturnMs = controlHub.getAutoReturnMs();
+    const pubConfig = out?.config || chatSecrets.getPublicConfig();
+    broadcastViewerEvent("chat_config", pubConfig);
+    broadcastViewerEvent("runtime_mode", modeSnapshot);
+    broadcastViewerEvent("preferences", {
+      autoOverlay: autoOverlayEnabled,
+      autoReturnMs: curAutoReturnMs,
+      autoReturnEnabled: curAutoReturnMs > 0,
+      runtimeMode: modeSnapshot,
+    });
+    return json(res, 200, {
+      ...out,
+      ok: true,
+      cleared: Boolean(out?.cleared),
+      modeBootId: modeSnapshot.modeBootId,
+      modeEpoch: modeSnapshot.modeEpoch,
+      runtimeMode: modeSnapshot,
+      config: pubConfig,
+      persistence: out?.persistence || { mode: "memory", persisted: false, cleared: Boolean(out?.cleared) },
+    });
   }
   return json(res, 405, { ok: false, error: "Method not allowed" });
 }

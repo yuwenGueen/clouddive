@@ -2331,9 +2331,11 @@ export function createChatSecretsManager({
   }
 
   function clearMemoryOverride() {
+    const hadOverride = Boolean(memoryOverride);
     memoryOverride = null;
     return {
       ok: true,
+      cleared: hadOverride,
       config: getPublicConfig(),
     };
   }
