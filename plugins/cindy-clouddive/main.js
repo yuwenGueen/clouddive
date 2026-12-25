@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.7
+// CloudDive Cindy Plugin Brain v0.5.8
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.7';
+const PLUGIN_VERSION = '0.5.8';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -45,6 +45,7 @@ const DEFAULT_GLOBAL_AI = Object.freeze({
 });
 
 const DEFAULT_SETTINGS = {
+  _kvRev: 0,
   default_backend: 'cnb',
   default_resolution: DEFAULT_RESOLUTION,
   default_cpus: 4,
@@ -741,6 +742,18 @@ function sanitizeAiKeyPushGates(raw) {
     const minKeyGen = normalizeNonNegInt(val.minKeyGen, 0);
     const nextIssuedKeyGen = Math.max(normalizeNonNegInt(val.nextIssuedKeyGen, 0), minKeyGen);
     const lastVerifiedKeyGen = normalizeNonNegInt(val.lastVerifiedKeyGen, 0);
+    let pendingClear = null;
+    if (val.pendingClear && typeof val.pendingClear === 'object' && !Array.isArray(val.pendingClear)) {
+      const pcSeq = normalizeNonNegInt(val.pendingClear.clearSeq, 0);
+      const pcMin = normalizeNonNegInt(val.pendingClear.minKeyGen, 0);
+      if (pcSeq > 0) {
+        pendingClear = {
+          clearSeq: pcSeq,
+          minKeyGen: pcMin,
+          reason: sanitizeSingleLineText(val.pendingClear.reason || 'key-cleared', 64) || 'key-cleared',
+        };
+      }
+    }
     out[scope] = {
       clearSeq,
       minKeyGen,
@@ -749,6 +762,7 @@ function sanitizeAiKeyPushGates(raw) {
       lastVerifiedSaveOpId: sanitizeSingleLineText(val.lastVerifiedSaveOpId || '', 128),
       lastVerifiedKeyGen,
       pendingOpId: sanitizeSingleLineText(val.pendingOpId || '', 128),
+      pendingClear,
       unverifiedWrite: Boolean(val.unverifiedWrite),
       reason: sanitizeSingleLineText(val.reason || '', 64),
       updatedAt: Number.isFinite(Number(val.updatedAt)) ? Number(val.updatedAt) : Date.now(),
@@ -769,6 +783,7 @@ function getAiKeyPushGate(cfg, scope) {
       lastVerifiedSaveOpId: '',
       lastVerifiedKeyGen: 0,
       pendingOpId: '',
+      pendingClear: null,
       unverifiedWrite: false,
       reason: '',
     };
@@ -777,6 +792,18 @@ function getAiKeyPushGate(cfg, scope) {
   const minKeyGen = normalizeNonNegInt(g.minKeyGen, 0);
   const lastVerifiedKeyGen = normalizeNonNegInt(g.lastVerifiedKeyGen, 0);
   const nextIssuedKeyGen = Math.max(normalizeNonNegInt(g.nextIssuedKeyGen, 0), minKeyGen, lastVerifiedKeyGen);
+  let pendingClear = null;
+  if (g.pendingClear && typeof g.pendingClear === 'object' && !Array.isArray(g.pendingClear)) {
+    const pcSeq = normalizeNonNegInt(g.pendingClear.clearSeq, 0);
+    const pcMin = normalizeNonNegInt(g.pendingClear.minKeyGen, 0);
+    if (pcSeq > 0) {
+      pendingClear = {
+        clearSeq: pcSeq,
+        minKeyGen: pcMin,
+        reason: typeof g.pendingClear.reason === 'string' && g.pendingClear.reason ? g.pendingClear.reason : 'key-cleared',
+      };
+    }
+  }
   return {
     clearSeq: normalizeNonNegInt(g.clearSeq, 0),
     minKeyGen,
@@ -785,9 +812,32 @@ function getAiKeyPushGate(cfg, scope) {
     lastVerifiedSaveOpId: typeof g.lastVerifiedSaveOpId === 'string' ? g.lastVerifiedSaveOpId : '',
     lastVerifiedKeyGen,
     pendingOpId: typeof g.pendingOpId === 'string' ? g.pendingOpId : '',
+    pendingClear,
     unverifiedWrite: Boolean(g.unverifiedWrite),
     reason: typeof g.reason === 'string' ? g.reason : '',
   };
+}
+
+function getPendingProfilesForScope(cfg, targetScope = DEFAULT_VAULT_SCOPE) {
+  const cleanScope = String(targetScope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+  const map = cfg?.pending_ai_revocations;
+  if (!map || typeof map !== 'object') return { profileIds: [], expectedGens: {} };
+  const allowedIds = new Set(getProfileIdsUsingAiScope(cfg, { onlyScope: cleanScope }));
+  const profileIds = [];
+  const expectedGens = {};
+  for (const [pid, entry] of Object.entries(map)) {
+    if (!entry || !allowedIds.has(pid)) continue;
+    if (!hasPendingAiRevocation(cfg, pid)) continue;
+    const entryScope = String(entry.scope || 'all').trim();
+    if (entryScope !== cleanScope) continue;
+    profileIds.push(pid);
+    if (Number.isSafeInteger(entry.gen)) expectedGens[pid] = entry.gen;
+  }
+  return { profileIds, expectedGens };
+}
+
+function hasPendingForScope(cfg, targetScope = DEFAULT_VAULT_SCOPE) {
+  return getPendingProfilesForScope(cfg, targetScope).profileIds.length > 0;
 }
 
 function hasPendingAiRevocation(cfg, profileId, sn = '') {
@@ -904,6 +954,7 @@ function applyPendingRevocationsOnDraft(draft, items = [], { scope = 'all', reas
 
 function applyKeyPushGateBlockOnDraft(draft, aiScope, reason = 'key-cleared') {
   const cleanScope = String(aiScope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+  const cleanReason = sanitizeSingleLineText(reason || 'key-cleared', 64) || 'key-cleared';
   const gates = sanitizeAiKeyPushGates(draft.ai_key_push_gates);
   const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
   const nextClearSeq = (prev.clearSeq || 0) + 1;
@@ -916,12 +967,34 @@ function applyKeyPushGateBlockOnDraft(draft, aiScope, reason = 'key-cleared') {
     lastVerifiedSaveOpId: prev.lastVerifiedSaveOpId || '',
     lastVerifiedKeyGen: prev.lastVerifiedKeyGen || 0,
     pendingOpId: '',
+    pendingClear: {
+      clearSeq: nextClearSeq,
+      minKeyGen: nextMinKeyGen,
+      reason: cleanReason,
+    },
     unverifiedWrite: false,
-    reason: sanitizeSingleLineText(reason || 'key-cleared', 64) || 'key-cleared',
+    reason: cleanReason,
     updatedAt: Date.now(),
   };
   draft.ai_key_push_gates = gates;
   return gates[cleanScope];
+}
+
+async function clearPendingClearOnKv(scope, expectedClearSeq) {
+  const cleanScope = String(scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
+  if (!Number.isSafeInteger(expectedClearSeq) || expectedClearSeq <= 0) return;
+  await mutateKvConfig((latestCfg) => {
+    const gates = sanitizeAiKeyPushGates(latestCfg.ai_key_push_gates);
+    const prev = gates[cleanScope];
+    if (!prev || !prev.pendingClear) return null;
+    if (prev.clearSeq !== expectedClearSeq || prev.pendingClear.clearSeq !== expectedClearSeq) return null;
+    gates[cleanScope] = {
+      ...prev,
+      pendingClear: null,
+      updatedAt: Date.now(),
+    };
+    return { ...latestCfg, ai_key_push_gates: gates };
+  });
 }
 
 function generateSaveOpId() {
@@ -929,54 +1002,135 @@ function generateSaveOpId() {
 }
 
 // Unified fenced AI key save across ALL save entry points (global, isolated scope, opInitRepo, opAttachExistingRepo):
-//   1. Atomically reserves (startClearSeq, saveOpId, issuedKeyGen) in /kv before calling Worker
-//   2. Passes expectedClearSeq + saveOpId + keyGen to Worker (Worker rejects stale writes BEFORE touching backend!)
+//   1. Single atomic mutateKvConfig (under cross-VM KV mutex) applies optional config draftMutator AND reserves
+//      (startClearSeq, saveOpId, issuedKeyGen) together — rejecting immediately with CHAT_KEY_SAVE_SUPERSEDED_BY_CLEAR
+//      if expectedEntryClearSeq changed (NEVER auto-rebinding an old save intent to a newer clearSeq!)
+//   2. Replays any unconfirmed KV pendingClear (with exact original clearSeq/minKeyGen, never double-bumping)
+//      BEFORE writing the new key, and rejects ahead/behind clearSeq at Worker
 //   3. Commits receipt in /kv ONLY when clearSeq === startClearSeq, verifiedReadback === true, saveOpId matches,
-//      no newer verified save exists, and savedKeyGen >= latestGate.minKeyGen; discards late receipts cleanly!
+//      exact res.clearSeq === startClearSeq, exact Number.isSafeInteger(res.keyGen) && res.keyGen === issuedKeyGen,
+//      no newer verified save exists, and res.keyGen >= latestGate.minKeyGen; discards late/incomplete receipts cleanly!
 async function saveChatApiKeyWithFence({
   scope = DEFAULT_VAULT_SCOPE,
   apiKey,
   provider = '',
   baseUrl = '',
+  getOrigin = null,
   leaseFields = null,
+  expectedEntryClearSeq = undefined,
+  draftMutator = null,
+  preReserved = null,
 } = {}) {
   const cleanScope = String(scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
-  const saveOpId = generateSaveOpId();
-  let startClearSeq = 0;
-  let startMinKeyGen = 0;
-  let issuedKeyGen = 1;
+  let saveOpId = preReserved?.saveOpId || generateSaveOpId();
+  let startClearSeq = preReserved?.startClearSeq ?? 0;
+  let startMinKeyGen = preReserved?.startMinKeyGen ?? 0;
+  let issuedKeyGen = preReserved?.issuedKeyGen ?? 1;
+  let pendingClearToReplay = preReserved?.pendingClearToReplay || null;
+  let reservedCfg = preReserved?.reservedCfg || null;
 
-  await mutateKvConfig((latestCfg) => {
-    const gates = sanitizeAiKeyPushGates(latestCfg.ai_key_push_gates);
-    const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
-    startClearSeq = prev.clearSeq || 0;
-    startMinKeyGen = prev.minKeyGen || 0;
-    issuedKeyGen = Math.max(prev.nextIssuedKeyGen || 0, prev.lastVerifiedKeyGen || 0, prev.minKeyGen || 0) + 1;
-    gates[cleanScope] = {
-      ...prev,
-      nextIssuedKeyGen: issuedKeyGen,
-      pendingOpId: saveOpId,
-      updatedAt: Date.now(),
-    };
-    return { ...latestCfg, ai_key_push_gates: gates };
-  });
+  if (!preReserved) {
+    reservedCfg = await mutateKvConfig((latestCfg) => {
+      const gates = sanitizeAiKeyPushGates(latestCfg.ai_key_push_gates);
+      const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
+      if (expectedEntryClearSeq !== undefined && (prev.clearSeq || 0) !== expectedEntryClearSeq) {
+        throw new PluginError(
+          'CHAT_KEY_SAVE_SUPERSEDED_BY_CLEAR',
+          t(
+            `保存模型密钥前已被新的清除操作取代（clearSeq ${expectedEntryClearSeq} -> ${prev.clearSeq || 0}），已中止旧保存意图。`,
+            `AI key save intent superseded by newer clear before reservation (clearSeq ${expectedEntryClearSeq} -> ${prev.clearSeq || 0}); refusing to rebind.`,
+          ),
+          { scope: cleanScope, expectedEntryClearSeq, currentClearSeq: prev.clearSeq || 0 },
+        );
+      }
+      const baseDraft = typeof draftMutator === 'function' ? draftMutator(latestCfg) : latestCfg;
+      if (!baseDraft || typeof baseDraft !== 'object') {
+        throw new PluginError('INVALID_STATE', 'Save draftMutator must return an updated config object.');
+      }
+      const draftGates = sanitizeAiKeyPushGates(baseDraft.ai_key_push_gates || latestCfg.ai_key_push_gates);
+      const latestPrev = draftGates[cleanScope] || prev;
+      startClearSeq = latestPrev.clearSeq || 0;
+      startMinKeyGen = latestPrev.minKeyGen || 0;
+      pendingClearToReplay = latestPrev.pendingClear ? { ...latestPrev.pendingClear } : null;
+      issuedKeyGen = Math.max(latestPrev.nextIssuedKeyGen || 0, latestPrev.lastVerifiedKeyGen || 0, latestPrev.minKeyGen || 0) + 1;
+      draftGates[cleanScope] = {
+        ...latestPrev,
+        nextIssuedKeyGen: issuedKeyGen,
+        pendingOpId: saveOpId,
+        updatedAt: Date.now(),
+      };
+      return { ...baseDraft, ai_key_push_gates: draftGates };
+    });
+  }
 
-  const setRes = await cindy.node.request({
-    method: 'vault/set_chat_api_key',
-    params: {
-      scope: cleanScope,
-      apiKey,
-      ...(provider ? { provider } : {}),
-      ...(baseUrl ? { baseUrl } : {}),
-      minKeyGen: startMinKeyGen,
-      expectedClearSeq: startClearSeq,
-      saveOpId,
-      keyGen: issuedKeyGen,
-      ...(leaseFields && typeof leaseFields === 'object' ? leaseFields : {}),
-      pluginVersion: PLUGIN_VERSION,
-    },
-    timeoutMs: 15000,
-  });
+  const replayPendingClear = async (pcSeq, pcMin, pcReason) => {
+    const clr = await cindy.node.request({
+      method: 'vault/clear_chat_api_key',
+      params: {
+        scope: cleanScope,
+        clearSeq: pcSeq,
+        minKeyGen: pcMin,
+        reason: pcReason || 'recover-pending-clear',
+        ...(leaseFields && typeof leaseFields === 'object' ? leaseFields : {}),
+      },
+      timeoutMs: 15000,
+    });
+    if (!clr?.ok) {
+      throw new PluginError(
+        clr?.errorCode || 'VAULT_CLEAR_UNVERIFIED',
+        clr?.message || t('补放待确认清除失败，已中止新密钥保存。', 'Pending clear recovery failed; refusing new key save until clear verifies.'),
+      );
+    }
+    const cr = clr.result || {};
+    if (cr.staleClearIgnored === true) {
+      throw new PluginError(
+        'CHAT_KEY_SAVE_SUPERSEDED_BY_CLEAR',
+        t('补放清除时检测到更新代次已生效，已中止旧密钥保存。', 'Detected newer key/clear generation during pending clear recovery; aborting stale save.'),
+        { scope: cleanScope, startClearSeq, saveOpId },
+      );
+    }
+    await clearPendingClearOnKv(cleanScope, pcSeq);
+  };
+
+  if (pendingClearToReplay && pendingClearToReplay.clearSeq > 0) {
+    await replayPendingClear(
+      pendingClearToReplay.clearSeq,
+      pendingClearToReplay.minKeyGen || startMinKeyGen,
+      pendingClearToReplay.reason,
+    );
+  }
+
+  const resolvedOrigin = typeof getOrigin === 'function' ? (getOrigin() || {}) : {};
+  const effProvider = String(resolvedOrigin.provider ?? provider ?? '').trim();
+  const effBaseUrl = String(resolvedOrigin.baseUrl ?? baseUrl ?? '').trim();
+
+  const invokeSetKey = () =>
+    cindy.node.request({
+      method: 'vault/set_chat_api_key',
+      params: {
+        scope: cleanScope,
+        apiKey,
+        ...(effProvider ? { provider: effProvider } : {}),
+        ...(effBaseUrl ? { baseUrl: effBaseUrl } : {}),
+        minKeyGen: startMinKeyGen,
+        expectedClearSeq: startClearSeq,
+        saveOpId,
+        keyGen: issuedKeyGen,
+        ...(leaseFields && typeof leaseFields === 'object' ? leaseFields : {}),
+        pluginVersion: PLUGIN_VERSION,
+      },
+      timeoutMs: 15000,
+    });
+
+  let setRes = await invokeSetKey();
+  if (
+    !setRes?.ok &&
+    startClearSeq > 0 &&
+    (setRes?.errorCode === 'CHAT_KEY_CLEAR_PENDING_REPLAY' || setRes?.errorCode === 'CHAT_KEY_CLEAR_UNVERIFIED')
+  ) {
+    await replayPendingClear(startClearSeq, startMinKeyGen, 'recover-clear-sync');
+    setRes = await invokeSetKey();
+  }
 
   if (!setRes?.ok) {
     throw new PluginError(
@@ -986,7 +1140,8 @@ async function saveChatApiKeyWithFence({
   }
 
   const r = setRes.result || {};
-  const savedKeyGen = Number.isSafeInteger(r.keyGen) ? r.keyGen : issuedKeyGen;
+  const receiptKeyGen = r.keyGen;
+  const receiptClearSeq = r.clearSeq;
   let superseded = false;
   let supersededReason = '';
   let nextCfg = null;
@@ -994,16 +1149,21 @@ async function saveChatApiKeyWithFence({
   nextCfg = await mutateKvConfig((latestCfg) => {
     const latestGate = getAiKeyPushGate(latestCfg, cleanScope);
     const clearSeqChanged = latestGate.clearSeq !== startClearSeq;
+    const exactKeyGenMatch = Number.isSafeInteger(receiptKeyGen) && receiptKeyGen === issuedKeyGen;
+    const exactClearSeqMatch = Number.isSafeInteger(receiptClearSeq) && receiptClearSeq === startClearSeq;
     const newerSaveExists =
       Boolean(latestGate.lastVerifiedSaveOpId) &&
       latestGate.lastVerifiedSaveOpId !== saveOpId &&
-      latestGate.lastVerifiedKeyGen >= savedKeyGen;
+      exactKeyGenMatch &&
+      latestGate.lastVerifiedKeyGen >= receiptKeyGen;
     const receiptVerified =
       r.verifiedReadback === true &&
       r.saveOpId === saveOpId &&
       Boolean(r.configured) &&
       r.pushable !== false &&
-      savedKeyGen >= latestGate.minKeyGen;
+      exactClearSeqMatch &&
+      exactKeyGenMatch &&
+      receiptKeyGen >= latestGate.minKeyGen;
 
     if (clearSeqChanged || newerSaveExists || !receiptVerified) {
       superseded = true;
@@ -1011,7 +1171,11 @@ async function saveChatApiKeyWithFence({
         ? `clearSeq advanced (${startClearSeq} -> ${latestGate.clearSeq})`
         : newerSaveExists
           ? `superseded by newer verified save (${latestGate.lastVerifiedSaveOpId}@gen=${latestGate.lastVerifiedKeyGen})`
-          : 'unverified or stale save receipt';
+          : !exactClearSeqMatch
+            ? `receipt clearSeq mismatch (expected ${startClearSeq}, got ${String(receiptClearSeq)})`
+            : !exactKeyGenMatch
+              ? `receipt keyGen missing or mismatch (expected ${issuedKeyGen}, got ${String(receiptKeyGen)})`
+              : 'unverified or stale save receipt';
       // NEVER unblock, NEVER re-block, NEVER trigger compensatory clear, NEVER overwrite newer save!
       return null;
     }
@@ -1021,12 +1185,13 @@ async function saveChatApiKeyWithFence({
     gates[cleanScope] = {
       ...prev,
       clearSeq: latestGate.clearSeq,
-      minKeyGen: Math.max(latestGate.minKeyGen, savedKeyGen),
-      nextIssuedKeyGen: Math.max(prev.nextIssuedKeyGen || 0, savedKeyGen),
+      minKeyGen: Math.max(latestGate.minKeyGen, receiptKeyGen),
+      nextIssuedKeyGen: Math.max(prev.nextIssuedKeyGen || 0, receiptKeyGen),
       blocked: false,
       lastVerifiedSaveOpId: saveOpId,
-      lastVerifiedKeyGen: savedKeyGen,
+      lastVerifiedKeyGen: receiptKeyGen,
       pendingOpId: prev.pendingOpId === saveOpId ? '' : (prev.pendingOpId || ''),
+      pendingClear: null,
       unverifiedWrite: false,
       reason: 'verified-save',
       updatedAt: Date.now(),
@@ -1041,15 +1206,16 @@ async function saveChatApiKeyWithFence({
         `旧的模型密钥保存回执已被更新的清除或保存操作取代（${supersededReason}），已丢弃旧回执且保持当前状态不变。`,
         `Stale AI key save receipt discarded (${supersededReason}); current gate/key state preserved untouched.`,
       ),
-      { scope: cleanScope, saveOpId, startClearSeq, savedKeyGen },
+      { scope: cleanScope, saveOpId, startClearSeq, savedKeyGen: receiptKeyGen },
     );
   }
 
   return {
     result: r,
     nextCfg,
+    reservedCfg,
     saveOpId,
-    keyGen: savedKeyGen,
+    keyGen: receiptKeyGen,
     clearSeq: startClearSeq,
   };
 }
@@ -1106,16 +1272,27 @@ async function markSingleSnRevocationClearedInKv(profileId, sn, { expectedGen = 
   });
 }
 
-// Full-profile settlement: ONLY deletes an allInstances=true entry when paginationComplete === true AND
-// ALL running instances under this exact gen succeeded AND no offline unrevoked instances remain!
-// NEVER deletes unseen targetSns and NEVER touches ai_key_push_gates!
+// Full-profile settlement: ONLY deletes an allInstances=true entry when paginationComplete === true,
+// failedCount === 0, ALL running instances under this exact gen are covered by (prev.clearedSns ∪ succeededSns),
+// AND no unrevoked offline instances remain! NEVER deletes unseen targetSns and NEVER touches ai_key_push_gates!
 async function finalizeProfileRevocationGenInKv(
   profileId,
   expectedGen,
-  { allRunningCleared = false, hasOfflineUnrevoked = true, paginationComplete = false } = {},
+  {
+    allRunningCleared = false,
+    hasOfflineUnrevoked = true,
+    paginationComplete = false,
+    runningSns = null,
+    succeededSns = null,
+    offlineSns = null,
+    failedCount = 0,
+  } = {},
 ) {
   const pid = String(profileId || '').trim().slice(0, 64);
-  if (isInvalidPendingProfileId(pid) || !allRunningCleared || hasOfflineUnrevoked || paginationComplete !== true) return;
+  if (isInvalidPendingProfileId(pid) || paginationComplete !== true || failedCount > 0) return;
+  if (!Array.isArray(runningSns)) {
+    if (!allRunningCleared || hasOfflineUnrevoked) return;
+  }
   await mutateKvConfig((latestCfg) => {
     const seqRef = { seq: normalizeNonNegInt(latestCfg.pending_ai_revocations_seq, 0) };
     const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations, latestCfg.profiles, seqRef);
@@ -1125,6 +1302,20 @@ async function finalizeProfileRevocationGenInKv(
     // If this entry is targeted (allInstances === false), NEVER wipe remaining unseen targetSns!
     if (prev.allInstances !== true && Array.isArray(prev.targetSns) && prev.targetSns.length > 0) {
       return null;
+    }
+    if (Array.isArray(runningSns)) {
+      const coveredSns = new Set([
+        ...(Array.isArray(prev.clearedSns) ? prev.clearedSns : []),
+        ...(Array.isArray(succeededSns) ? succeededSns : []),
+      ]);
+      const cleanRunning = runningSns.map((s) => String(s || '').trim()).filter(Boolean);
+      const cleanOffline = Array.isArray(offlineSns) ? offlineSns.map((s) => String(s || '').trim()).filter(Boolean) : [];
+      const unrevokedOffline = cleanOffline.filter((s) => !coveredSns.has(s));
+      const effectiveOfflineUnrevoked =
+        cleanOffline.length > 0 ? unrevokedOffline.length > 0 : Boolean(hasOfflineUnrevoked);
+      if (effectiveOfflineUnrevoked) return null;
+      if (cleanRunning.length === 0 && cleanOffline.length === 0) return null;
+      if (!cleanRunning.every((s) => coveredSns.has(s))) return null;
     }
     delete nextMap[pid];
     return { ...latestCfg, pending_ai_revocations: nextMap, pending_ai_revocations_seq: seqRef.seq };
@@ -1254,6 +1445,7 @@ async function readKvConfig() {
   return {
     ...DEFAULT_SETTINGS,
     ...obj,
+    _kvRev: normalizeNonNegInt(obj._kvRev, 0),
     hybrid_mode_enabled: obj.hybrid_mode_enabled !== false,
     hybrid_intent_gen: normalizeNonNegInt(obj.hybrid_intent_gen, 0),
     hybrid_embedded_chat: obj.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
@@ -1273,6 +1465,7 @@ async function writeKvConfigUnlocked(nextCfg) {
   const safeCfg = {
     ...DEFAULT_SETTINGS,
     ...(nextCfg && typeof nextCfg === 'object' ? nextCfg : {}),
+    _kvRev: normalizeNonNegInt(nextCfg?._kvRev, 0),
     hybrid_mode_enabled: nextCfg?.hybrid_mode_enabled !== false,
     hybrid_intent_gen: normalizeNonNegInt(nextCfg?.hybrid_intent_gen, 0),
     hybrid_embedded_chat: nextCfg?.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
@@ -1325,17 +1518,65 @@ async function writeKvConfigUnlocked(nextCfg) {
   return safeCfg;
 }
 
+async function withCrossVmKvLock(fn) {
+  let lockHandle = null;
+  if (cindy.node && typeof cindy.node.request === 'function') {
+    let lk = null;
+    try {
+      lk = await cindy.node.request({
+        method: 'vault/acquire_kv_lock',
+        params: { waitMs: 5000 },
+        timeoutMs: 8000,
+      });
+    } catch (err) {
+      const errCode = String(err?.code || '');
+      if (errCode === 'VAULT_KV_LOCK_BUSY' || errCode === 'VAULT_LOCK_TIMEOUT' || errCode === 'VAULT_SYMLINK_FORBIDDEN') {
+        throw new PluginError(errCode, err instanceof Error ? err.message : String(err));
+      }
+      lk = null;
+    }
+    if (lk?.ok && lk.result?.lockId) {
+      lockHandle = lk.result;
+    } else if (
+      lk?.ok === false &&
+      (lk.errorCode === 'VAULT_KV_LOCK_BUSY' || lk.errorCode === 'VAULT_LOCK_TIMEOUT' || lk.errorCode === 'VAULT_SYMLINK_FORBIDDEN')
+    ) {
+      throw new PluginError(lk.errorCode, lk.message || 'Cross-VM KV mutex lock busy.');
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    if (lockHandle && cindy.node && typeof cindy.node.request === 'function') {
+      await cindy.node
+        .request({
+          method: 'vault/release_kv_lock',
+          params: {
+            lockId: lockHandle.lockId,
+            dev: lockHandle.dev,
+            ino: lockHandle.ino,
+          },
+          timeoutMs: 5000,
+        })
+        .catch(() => {});
+    }
+  }
+}
+
 async function writeKvConfig(nextCfg) {
-  return runKvSerialized(() => writeKvConfigUnlocked(nextCfg));
+  return runKvSerialized(() => withCrossVmKvLock(() => writeKvConfigUnlocked(nextCfg)));
 }
 
 async function mutateKvConfig(mutatorFn) {
-  return runKvSerialized(async () => {
-    const latest = await readKvConfig();
-    const next = await mutatorFn(latest);
-    if (next === null || next === undefined) return latest;
-    return writeKvConfigUnlocked(next);
-  });
+  return runKvSerialized(() =>
+    withCrossVmKvLock(async () => {
+      const latest = await readKvConfig();
+      const next = await mutatorFn(latest);
+      if (next === null || next === undefined) return latest;
+      const nextRev = Math.max(normalizeNonNegInt(latest._kvRev, 0), normalizeNonNegInt(next._kvRev, 0)) + 1;
+      return writeKvConfigUnlocked({ ...next, _kvRev: nextRev });
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2211,6 +2452,23 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50 } = {}) {
   let paginationReason = '';
   let paginationError = '';
   let reportedTotal = null;
+  let prevPagePromisedNext = false;
+
+  const isBusinessErrorPayload = (d) => {
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
+    const hasNonZeroErrCode =
+      d.errcode !== undefined && d.errcode !== null && d.errcode !== 0 && d.errcode !== '0';
+    const hasNonZeroCode =
+      d.code !== undefined && d.code !== null && d.code !== 0 && d.code !== '0';
+    return Boolean(
+      d.ok === false ||
+        d.success === false ||
+        hasNonZeroErrCode ||
+        hasNonZeroCode ||
+        Boolean(d.error) ||
+        Boolean(d.errmsg),
+    );
+  };
 
   const [ghOwner, ghName] = isGithub ? splitGithubRepo(target.repo) : ['', ''];
   const slugQ = isGithub ? '' : encodeURIComponent(target.repo);
@@ -2260,6 +2518,22 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50 } = {}) {
       paginationComplete = false;
       paginationReason = 'truncated-body';
       paginationError = `Page ${page} response body was truncated`;
+      break;
+    }
+
+    // Verify business status on EVERY page (rejects HTTP 200 { ok: false, list: [] } / errcode / error / non-zero code!)
+    if (isBusinessErrorPayload(res.data)) {
+      paginationComplete = false;
+      paginationReason = 'business-error';
+      const errDetail = String(
+        res.data?.error ||
+          res.data?.errmsg ||
+          res.data?.message ||
+          (res.data?.errcode !== undefined && res.data?.errcode !== 0 ? `errcode=${res.data.errcode}` : '') ||
+          (res.data?.code !== undefined && res.data?.code !== 0 ? `code=${res.data.code}` : '') ||
+          'ok:false',
+      );
+      paginationError = `Page ${page} returned HTTP 200 business error payload (${errDetail})`;
       break;
     }
 
@@ -2323,6 +2597,14 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50 } = {}) {
       }
     }
 
+    // If previous page promised continuation (has_more/X-Next-Page/Link: rel="next") and this page yielded 0 valid new records -> incomplete!
+    if (prevPagePromisedNext && newIdsThisPage === 0) {
+      paginationComplete = false;
+      paginationReason = items.length === 0 ? 'promised-next-empty' : 'duplicate-page';
+      paginationError = `Page ${page} returned 0 new valid records after previous page declared continuation`;
+      break;
+    }
+
     if (items.length > 0 && newIdsThisPage === 0) {
       paginationComplete = false;
       paginationReason = 'duplicate-page';
@@ -2352,6 +2634,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50 } = {}) {
       paginationError = `Reached max pagination limit (${pageCap} pages) with additional pages remaining`;
       break;
     }
+    prevPagePromisedNext = explicitNext;
   }
 
   // Verify deduplicated total BEFORE branch filtering!
@@ -2366,6 +2649,27 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50 } = {}) {
       paginationError = paginationError || `Deduplicated count (${seenIds.size}) exceeds reported total (${reportedTotal})`;
     }
   }
+
+  // Count non-Available (GitHub) / non-running (CNB) same-repo/same-branch offline instances so revocation never falsely settles!
+  const offlineList = isGithub
+    ? allUnique.filter((c) => {
+        const st = String(c.state || '');
+        if (st === 'Available' || st === 'Deleted') return false;
+        const ref = String(c.git_status?.ref || '').trim();
+        return !wantBranch || !ref || ref === wantBranch;
+      })
+    : allUnique.filter((w) => {
+        if (w.slug !== target.repo) return false;
+        const st = String(w.status || '').toLowerCase();
+        if (st === 'running' || st === 'deleted' || st === 'removed') return false;
+        const wBranch = String(w.branch || '').trim();
+        return !wantBranch || !wBranch || wBranch === wantBranch;
+      });
+  const offlineSns = offlineList
+    .map((item) => (isGithub ? String(item?.name || '').trim() : String(item?.sn || '').trim()))
+    .filter(Boolean);
+  const offlineCount = offlineSns.length;
+  const hasOfflineUnrevoked = offlineCount > 0;
 
   // Now filter deduplicated records by repo/state/branch
   const running = isGithub
@@ -2407,6 +2711,9 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50 } = {}) {
   return {
     all: allUnique,
     running,
+    offlineCount,
+    offlineSns,
+    hasOfflineUnrevoked,
     paginationComplete,
     uniqueCount: seenIds.size,
     ...(reportedTotal !== null ? { totalCount: reportedTotal } : {}),
@@ -2483,6 +2790,26 @@ function buildDesiredRuntimeMode(cfg) {
     compactBar: cfg?.hybrid_compact_bar !== false,
     chatPersistPolicy: 'memory-only',
     hostCapabilities: { modelInject: true, nativeNotify: true },
+  };
+}
+
+function extractModeSnapshotFromPayload(payload) {
+  const rm = payload?.runtimeMode && typeof payload.runtimeMode === 'object' && !Array.isArray(payload.runtimeMode)
+    ? payload.runtimeMode
+    : null;
+  if (!rm || !isValidModeBootId(rm.modeBootId) || !isValidModeEpoch(rm.modeEpoch)) {
+    return null;
+  }
+  const bootId = rm.modeBootId.trim();
+  const epoch = rm.modeEpoch;
+  return {
+    ok: true,
+    modeBootId: bootId,
+    modeEpoch: epoch,
+    hostMode: rm.hostMode === 'hybrid' ? 'hybrid' : 'cloud',
+    chatPersistPolicy: rm.chatPersistPolicy === 'memory-only' ? 'memory-only' : 'default',
+    runtimeMode: { ...rm, modeBootId: bootId, modeEpoch: epoch },
+    status: 200,
   };
 }
 
@@ -2624,6 +2951,14 @@ async function revokeHostManagedChatOnGateway(baseUrl, { callId, vaultScope = ''
       vaultScope,
     });
     const d = res.data;
+    const rmObj = d?.runtimeMode && typeof d.runtimeMode === 'object' && !Array.isArray(d.runtimeMode) ? d.runtimeMode : null;
+    const rmConflictsTop = Boolean(
+      rmObj &&
+        ((rmObj.modeBootId !== undefined &&
+          (!isValidModeBootId(rmObj.modeBootId) || (isValidModeBootId(d?.modeBootId) && rmObj.modeBootId.trim() !== d.modeBootId.trim()))) ||
+          (rmObj.modeEpoch !== undefined &&
+            (!isValidModeEpoch(rmObj.modeEpoch) || (isValidModeEpoch(d?.modeEpoch) && rmObj.modeEpoch !== d.modeEpoch)))),
+    );
     const strongReceipt = Boolean(
       res.status === 200 &&
         d &&
@@ -2633,7 +2968,8 @@ async function revokeHostManagedChatOnGateway(baseUrl, { callId, vaultScope = ''
         d.persistence?.mode === 'memory' &&
         d.persistence?.persisted === false &&
         isValidModeBootId(d.modeBootId) &&
-        isValidModeEpoch(d.modeEpoch),
+        isValidModeEpoch(d.modeEpoch) &&
+        !rmConflictsTop,
     );
     if (strongReceipt) {
       return {
@@ -2674,9 +3010,13 @@ function normalizeExpectedGensMap(raw) {
 
 async function revokeHostManagedChatOnRunningProfiles(
   cfg,
-  { profile = '', onlyScope = '', reason = 'revoke-pending', expectedGens = null, alreadyPersistedPending = false } = {},
+  { profile = '', onlyScope = '', onlyProfileIds = null, reason = 'revoke-pending', expectedGens = null, alreadyPersistedPending = false } = {},
 ) {
-  const targets = getProfilesUsingAiScope(cfg, { profile, onlyScope });
+  let targets = getProfilesUsingAiScope(cfg, { profile, onlyScope });
+  if (Array.isArray(onlyProfileIds)) {
+    const idSet = new Set(onlyProfileIds.map((s) => String(s || '').trim()).filter(Boolean));
+    targets = targets.filter((p) => idSet.has(p.id));
+  }
   let activeGens = normalizeExpectedGensMap(expectedGens);
 
   // Ensure pending_ai_revocations is durably persisted BEFORE attempting network revocation; propagate KV_WRITE_FAILED!
@@ -2695,14 +3035,30 @@ async function revokeHostManagedChatOnRunningProfiles(
   const revokedInstances = [];
   const failedRevocations = [];
   const unrevokedOffline = [];
+  const skippedStaleInstances = [];
 
   for (const p of targets) {
     const pExpectedGen = activeGens[p.id];
     try {
       const latestForList = await readKvConfig();
+      // Gateway-side stale-clear guard before listing: if this gen was already settled or superseded by a newer gen, skip!
+      if (pExpectedGen !== undefined) {
+        const curListEntry = latestForList.pending_ai_revocations?.[p.id];
+        if (!curListEntry || curListEntry.gen !== pExpectedGen) {
+          skippedStaleInstances.push({ profile: p.id, reason: 'stale-gen-superseded' });
+          continue;
+        }
+      }
       const target = resolveTargetProfile(latestForList, { profile: p.id });
       const vaultScope = getIsolatedVaultScope(target);
-      const { running, paginationComplete, paginationReason, paginationError } = await listRunningWorkspaces(target);
+      const {
+        running,
+        offlineSns = [],
+        hasOfflineUnrevoked = false,
+        paginationComplete,
+        paginationReason,
+        paginationError,
+      } = await listRunningWorkspaces(target);
       if (paginationComplete !== true) {
         failedRevocations.push({
           profile: p.id,
@@ -2711,12 +3067,32 @@ async function revokeHostManagedChatOnRunningProfiles(
       }
       if (running.length === 0) {
         if (paginationComplete === true) {
-          unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+          if (offlineSns.length > 0) {
+            for (const offSn of offlineSns) {
+              unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+            }
+          } else {
+            unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+          }
         }
         continue;
       }
-      let profSuccessCount = 0;
+      if (offlineSns.length > 0) {
+        const curSnapEntry = latestForList.pending_ai_revocations?.[p.id];
+        const alreadyClearedSet = new Set(
+          curSnapEntry && (pExpectedGen === undefined || curSnapEntry.gen === pExpectedGen) && Array.isArray(curSnapEntry.clearedSns)
+            ? curSnapEntry.clearedSns
+            : [],
+        );
+        for (const offSn of offlineSns) {
+          if (!alreadyClearedSet.has(offSn)) {
+            unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+          }
+        }
+      }
+      const profSucceededSns = [];
       let profFailCount = 0;
+      let profileGenSuperseded = false;
       for (const w of running) {
         if (!w.baseUrl) {
           profFailCount += 1;
@@ -2727,10 +3103,23 @@ async function revokeHostManagedChatOnRunningProfiles(
         const lockKey = buildInstanceLockKey(target, w.sn, w.baseUrl);
         await withInstanceLock(lockKey, async () => {
           const curCfg = await readKvConfig();
-          const curGen = pExpectedGen !== undefined ? pExpectedGen : curCfg.pending_ai_revocations?.[p.id]?.gen;
+          const curEntry = curCfg.pending_ai_revocations?.[p.id];
+          // Gateway-side stale-clear guard INSIDE instance lock:
+          // If this pending gen was superseded/settled OR this sn is no longer pending (e.g. K2 saved & pushed),
+          // IMMEDIATELY skip gateway revocation so we NEVER wipe a freshly injected K2!
+          if (pExpectedGen !== undefined && (!curEntry || curEntry.gen !== pExpectedGen)) {
+            profileGenSuperseded = true;
+            skippedStaleInstances.push({ profile: p.id, sn: w.sn, reason: 'stale-gen-superseded' });
+            return;
+          }
+          if (!hasPendingAiRevocation(curCfg, p.id, w.sn)) {
+            skippedStaleInstances.push({ profile: p.id, sn: w.sn, reason: 'already-cleared-or-superseded' });
+            return;
+          }
+          const curGen = pExpectedGen !== undefined ? pExpectedGen : curEntry?.gen;
           const rv = await revokeHostManagedChatOnGateway(w.baseUrl, { vaultScope });
           if (rv.ok) {
-            profSuccessCount += 1;
+            profSucceededSns.push(w.sn);
             revokedInstances.push({
               profile: p.id,
               sn: w.sn,
@@ -2747,18 +3136,23 @@ async function revokeHostManagedChatOnRunningProfiles(
           }
         });
       }
-      // Strictly gate full-profile settlement on paginationComplete === true AND all running instances cleared!
+      // Strictly gate full-profile settlement on paginationComplete === true, failedCount === 0,
+      // cross-round union (prev.clearedSns ∪ profSucceededSns) covering all runningSns, AND no unrevoked offline instances!
       if (
+        !profileGenSuperseded &&
         paginationComplete === true &&
         profFailCount === 0 &&
-        profSuccessCount === running.length &&
         running.length > 0 &&
         pExpectedGen !== undefined
       ) {
         await finalizeProfileRevocationGenInKv(p.id, pExpectedGen, {
           allRunningCleared: true,
-          hasOfflineUnrevoked: false,
+          hasOfflineUnrevoked,
           paginationComplete: true,
+          runningSns: running.map((w) => w.sn).filter(Boolean),
+          succeededSns: profSucceededSns,
+          offlineSns,
+          failedCount: profFailCount,
         });
       }
     } catch (err) {
@@ -2773,6 +3167,7 @@ async function revokeHostManagedChatOnRunningProfiles(
     revokedInstances,
     failedRevocations,
     unrevokedOffline,
+    ...(skippedStaleInstances.length > 0 ? { skippedStaleInstances } : {}),
   };
 }
 
@@ -3065,11 +3460,32 @@ async function executeLockedInstanceSync(
     startHybridIntentGen = undefined,
     explicitHybridEnable = false,
     initialModeSnap = null,
+    baselineMode = null,
     overlayTarget = undefined,
   } = {},
 ) {
   const vaultScope = getIsolatedVaultScope(target);
   const lockKey = buildInstanceLockKey(target, w.sn, w.baseUrl);
+
+  const rawBaseline =
+    baselineMode && typeof baselineMode === 'object'
+      ? baselineMode
+      : initialModeSnap && typeof initialModeSnap === 'object'
+        ? initialModeSnap
+        : null;
+  const immutableBaseline =
+    rawBaseline &&
+    rawBaseline.ok === true &&
+    isValidModeBootId(rawBaseline.modeBootId) &&
+    isValidModeEpoch(rawBaseline.modeEpoch)
+      ? Object.freeze({
+          modeBootId: rawBaseline.modeBootId.trim(),
+          modeEpoch: rawBaseline.modeEpoch,
+          hostMode: rawBaseline.hostMode === 'hybrid' ? 'hybrid' : 'cloud',
+          chatPersistPolicy: rawBaseline.chatPersistPolicy === 'memory-only' ? 'memory-only' : 'default',
+          runtimeMode: rawBaseline.runtimeMode ? { ...rawBaseline.runtimeMode } : null,
+        })
+      : null;
 
   return withInstanceLock(lockKey, async () => {
     // 1. Always re-read freshest /kv inside the per-instance lock!
@@ -3090,20 +3506,41 @@ async function executeLockedInstanceSync(
 
     let revocationRes = null;
     let revokeFailed = false;
+    let modeDriftDuringRevoke = false;
+    let modeDriftDuringRevokeError = '';
+    let modeDriftBeforeWrite = false;
+    let modeDriftBeforeWriteError = '';
     let fenceBootId = isValidModeBootId(expectedBootId) ? expectedBootId.trim() : '';
     let fenceModeEpoch = isValidModeEpoch(expectedModeEpoch) ? expectedModeEpoch : undefined;
     let fenceHostMode = expectedHostMode;
-    let observedModeSnap = initialModeSnap && typeof initialModeSnap === 'object' ? initialModeSnap : null;
+    let observedModeSnap = rawBaseline;
 
     // 2. Execute revocation whenever switching to cloud OR any pending revocation applies to this profile/sn
-    //    (even when syncMode === false, so syncAi NEVER bypasses pending revocations!).
+    //    (active clearHostManaged: true revocation is NEVER blocked by old version / baselineMode — safety first!).
     if (wantCloud || hasPending) {
       const rv = await revokeHostManagedChatOnGateway(w.baseUrl, { callId, vaultScope });
       if (rv.ok) {
         revocationRes = { ok: true, cleared: rv.cleared, modeBootId: rv.modeBootId, modeEpoch: rv.modeEpoch };
-        fenceBootId = rv.modeBootId;
-        fenceModeEpoch = rv.modeEpoch;
-        fenceHostMode = '';
+        if (hasPending) {
+          await markSingleSnRevocationClearedInKv(freshTarget.id, w.sn, { expectedGen: curGen });
+        }
+        // Pre-review Constraint 4: when an immutable baselineMode was established (e.g. opUp),
+        // subsequent mode write & AI injection are ONLY permitted if revoke advanced the exact same bootId by strictly +1!
+        // If another DELETE/switch/reboot intervened (rvBoot !== baseline.modeBootId or rvEpoch !== baseline.modeEpoch + 1),
+        // keep the revocation receipt recorded above, but ABORT subsequent mode write & injection!
+        if (immutableBaseline) {
+          const exactSingleRevokeStep =
+            rv.modeBootId === immutableBaseline.modeBootId && rv.modeEpoch === immutableBaseline.modeEpoch + 1;
+          if (!exactSingleRevokeStep) {
+            modeDriftDuringRevoke = true;
+            modeDriftDuringRevokeError = `Runtime mode drifted during revocation (baseline ${immutableBaseline.modeBootId}@${immutableBaseline.modeEpoch}, expected ${immutableBaseline.modeBootId}@${immutableBaseline.modeEpoch + 1}, got ${rv.modeBootId}@${rv.modeEpoch}).`;
+          }
+        }
+        if (!modeDriftDuringRevoke) {
+          fenceBootId = rv.modeBootId;
+          fenceModeEpoch = rv.modeEpoch;
+          fenceHostMode = '';
+        }
         if (rv.runtimeMode && isValidModeBootId(rv.runtimeMode.modeBootId) && isValidModeEpoch(rv.runtimeMode.modeEpoch)) {
           observedModeSnap = {
             ok: true,
@@ -3114,9 +3551,6 @@ async function executeLockedInstanceSync(
             runtimeMode: rv.runtimeMode,
             status: 200,
           };
-        }
-        if (hasPending) {
-          await markSingleSnRevocationClearedInKv(freshTarget.id, w.sn, { expectedGen: curGen });
         }
       } else {
         revokeFailed = true;
@@ -3141,19 +3575,42 @@ async function executeLockedInstanceSync(
       startHybridIntentGen !== undefined &&
       normalizeNonNegInt(startHybridIntentGen, 0) !== latestIntentGen;
 
-    // Bind earliest visible GET /runtime/mode snapshot if we don't already have one (skip if cloud switch already failed revocation!)
-    if (
+    // Non-revocation path with immutableBaseline: verify live GET /runtime/mode has NOT drifted since baselineMode
+    // (catches same-mode hybrid@E -> hybrid@(E+1) bumped by DELETE or reboot during viewer-ticket minting!).
+    if (!revocationRes && immutableBaseline) {
+      const liveModeSnap = await readRuntimeModeSnapshotFromGateway(w.baseUrl, { callId, vaultScope });
+      if (!liveModeSnap?.ok) {
+        observedModeSnap = liveModeSnap;
+        modeDriftBeforeWrite = true;
+        modeDriftBeforeWriteError = liveModeSnap?.error || 'Failed to verify live runtime mode against initial baseline.';
+      } else if (
+        liveModeSnap.modeBootId !== immutableBaseline.modeBootId ||
+        liveModeSnap.modeEpoch !== immutableBaseline.modeEpoch
+      ) {
+        observedModeSnap = liveModeSnap;
+        modeDriftBeforeWrite = true;
+        modeDriftBeforeWriteError = `Runtime mode drifted before write (baseline ${immutableBaseline.modeBootId}@${immutableBaseline.modeEpoch}, current ${liveModeSnap.modeBootId}@${liveModeSnap.modeEpoch}).`;
+      } else {
+        observedModeSnap = liveModeSnap;
+        if (!isValidModeBootId(fenceBootId)) fenceBootId = immutableBaseline.modeBootId;
+        if (!isValidModeEpoch(fenceModeEpoch)) fenceModeEpoch = immutableBaseline.modeEpoch;
+      }
+    } else if (
       !observedModeSnap &&
       !(revokeFailed && effectiveWantCloud) &&
+      !modeDriftDuringRevoke &&
       (!effectiveWantCloud || !isValidModeBootId(fenceBootId) || !isValidModeEpoch(fenceModeEpoch))
     ) {
+      // Bind earliest visible GET /runtime/mode snapshot if we don't already have one (skip if cloud switch already failed revocation!)
       observedModeSnap = await readRuntimeModeSnapshotFromGateway(w.baseUrl, { callId, vaultScope });
     }
-    if (!isValidModeBootId(fenceBootId) && observedModeSnap?.ok) {
-      fenceBootId = observedModeSnap.modeBootId;
-    }
-    if (!isValidModeEpoch(fenceModeEpoch) && observedModeSnap?.ok) {
-      fenceModeEpoch = observedModeSnap.modeEpoch;
+    if (!modeDriftDuringRevoke && !modeDriftBeforeWrite) {
+      if (!isValidModeBootId(fenceBootId) && observedModeSnap?.ok) {
+        fenceBootId = observedModeSnap.modeBootId;
+      }
+      if (!isValidModeEpoch(fenceModeEpoch) && observedModeSnap?.ok) {
+        fenceModeEpoch = observedModeSnap.modeEpoch;
+      }
     }
 
     // Detect if another management endpoint already switched this running container to cloud during this boot
@@ -3176,6 +3633,28 @@ async function executeLockedInstanceSync(
           memoryOnlyLocked: true,
           canInjectHostKey: false,
           error: revocationRes?.error || 'Revocation failed (kept memory-only locked)',
+        };
+      } else if (modeDriftDuringRevoke) {
+        modeRes = {
+          synced: false,
+          conflict: true,
+          refused: true,
+          code: 'MODE_EPOCH_DRIFT_DURING_REVOKE',
+          runtimeMode: observedModeSnap?.runtimeMode || null,
+          memoryOnlyLocked: observedModeSnap?.chatPersistPolicy === 'memory-only',
+          canInjectHostKey: false,
+          error: modeDriftDuringRevokeError || 'MODE_EPOCH_DRIFT_DURING_REVOKE',
+        };
+      } else if (modeDriftBeforeWrite) {
+        modeRes = {
+          synced: false,
+          conflict: true,
+          refused: true,
+          code: 'MODE_EPOCH_DRIFT',
+          runtimeMode: observedModeSnap?.runtimeMode || null,
+          memoryOnlyLocked: observedModeSnap?.chatPersistPolicy === 'memory-only',
+          canInjectHostKey: false,
+          error: modeDriftBeforeWriteError || 'MODE_EPOCH_DRIFT',
         };
       } else if (hybridIntentStale) {
         modeRes = {
@@ -3216,7 +3695,25 @@ async function executeLockedInstanceSync(
       }
     } else if (syncAi) {
       // syncAi-only (syncMode === false): NEVER mutate mode via POST /runtime/mode; verify live mode & version read-only!
-      if (hybridIntentStale) {
+      if (modeDriftDuringRevoke) {
+        modeRes = {
+          synced: false,
+          conflict: true,
+          refused: true,
+          code: 'MODE_EPOCH_DRIFT_DURING_REVOKE',
+          canInjectHostKey: false,
+          error: modeDriftDuringRevokeError || 'MODE_EPOCH_DRIFT_DURING_REVOKE',
+        };
+      } else if (modeDriftBeforeWrite) {
+        modeRes = {
+          synced: false,
+          conflict: true,
+          refused: true,
+          code: 'MODE_EPOCH_DRIFT',
+          canInjectHostKey: false,
+          error: modeDriftBeforeWriteError || 'MODE_EPOCH_DRIFT',
+        };
+      } else if (hybridIntentStale) {
         modeRes = {
           synced: false,
           refused: true,
@@ -3342,7 +3839,14 @@ async function syncRunningProfilesHybridAndAi(
   for (const p of targets) {
     try {
       const target = resolveTargetProfile(freshInitCfg, { profile: p.id });
-      const { running, paginationComplete, paginationReason, paginationError } = await listRunningWorkspaces(target);
+      const {
+        running,
+        offlineSns = [],
+        hasOfflineUnrevoked = false,
+        paginationComplete,
+        paginationReason,
+        paginationError,
+      } = await listRunningWorkspaces(target);
       if (paginationComplete !== true) {
         const pErr = paginationError || `Incomplete workspace list pagination (${paginationReason || 'incomplete'})`;
         errors.push(`${p.id} (pagination): ${pErr}`);
@@ -3353,13 +3857,31 @@ async function syncRunningProfilesHybridAndAi(
         if (paginationComplete === true) {
           skippedInstances.push({ profile: p.id, reason: 'offline' });
           if (syncMode && freshInitCfg.hybrid_mode_enabled === false) {
-            unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+            if (offlineSns.length > 0) {
+              for (const offSn of offlineSns) {
+                unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+              }
+            } else {
+              unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+            }
           }
         }
         continue;
       }
       const startPendingGen = freshInitCfg.pending_ai_revocations?.[p.id]?.gen;
-      let profRevokeOk = 0;
+      if (offlineSns.length > 0 && syncMode && freshInitCfg.hybrid_mode_enabled === false) {
+        const curClearedSet = new Set(
+          Array.isArray(freshInitCfg.pending_ai_revocations?.[p.id]?.clearedSns)
+            ? freshInitCfg.pending_ai_revocations[p.id].clearedSns
+            : [],
+        );
+        for (const offSn of offlineSns) {
+          if (!curClearedSet.has(offSn)) {
+            unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+          }
+        }
+      }
+      const profRevokeSucceededSns = [];
       let profRevokeFail = 0;
       for (const w of running) {
         if (!w.baseUrl) {
@@ -3381,7 +3903,7 @@ async function syncRunningProfilesHybridAndAi(
         });
         if (step.revocationRes) {
           if (step.revocationRes.ok) {
-            profRevokeOk += 1;
+            profRevokeSucceededSns.push(w.sn);
             revokedInstances.push({ profile: p.id, sn: w.sn, cleared: step.revocationRes.cleared });
           } else {
             profRevokeFail += 1;
@@ -3433,13 +3955,16 @@ async function syncRunningProfilesHybridAndAi(
         paginationComplete === true &&
         startPendingGen !== undefined &&
         profRevokeFail === 0 &&
-        profRevokeOk === running.length &&
         running.length > 0
       ) {
         await finalizeProfileRevocationGenInKv(p.id, startPendingGen, {
           allRunningCleared: true,
-          hasOfflineUnrevoked: false,
+          hasOfflineUnrevoked,
           paginationComplete: true,
+          runningSns: running.map((w) => w.sn).filter(Boolean),
+          succeededSns: profRevokeSucceededSns,
+          offlineSns,
+          failedCount: profRevokeFail,
         });
       }
     } catch (err) {
@@ -4148,13 +4673,42 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   };
 }
 
-function extractRepoStableId(backend, repoMeta) {
-  if (!repoMeta || typeof repoMeta !== 'object') return '';
-  if (backend === 'github') {
-    return repoMeta.id !== undefined && repoMeta.id !== null ? String(repoMeta.id).trim() : '';
+function extractScalarRepoId(raw) {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? String(raw) : '';
   }
-  const id = repoMeta.id ?? repoMeta.repo_id ?? repoMeta.repoId ?? '';
-  return id !== undefined && id !== null ? String(id).trim() : '';
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : '';
+  }
+  return '';
+}
+
+function extractRepoStableId(backend, repoMeta) {
+  if (!repoMeta || typeof repoMeta !== 'object' || Array.isArray(repoMeta)) return '';
+  if (backend === 'github') {
+    return extractScalarRepoId(repoMeta.id);
+  }
+  return (
+    extractScalarRepoId(repoMeta.id) ||
+    extractScalarRepoId(repoMeta.repo_id) ||
+    extractScalarRepoId(repoMeta.repoId)
+  );
+}
+
+function extractRepoSlugFromMeta(backend, repoMeta) {
+  if (!repoMeta || typeof repoMeta !== 'object' || Array.isArray(repoMeta)) return '';
+  const candidates =
+    backend === 'github'
+      ? [repoMeta.full_name]
+      : [repoMeta.full_path, repoMeta.path, repoMeta.slug];
+  for (const raw of candidates) {
+    if (typeof raw === 'string') {
+      const cleaned = raw.trim().replace(/^\/+|\/+$/g, '');
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
 }
 
 function isBranchesResponsePaginatedOrTruncated(res, arr, pageLimit = 100) {
@@ -5239,6 +5793,7 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
         apiKey: attachAiOverrideApiKey,
         provider: attachAiOverride.provider || '',
         baseUrl: attachAiOverride.baseUrl || '',
+        expectedEntryClearSeq: getAiKeyPushGate(cfg, finalVaultScope).clearSeq,
       });
     }
 
@@ -5398,6 +5953,7 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       apiKey: attachAiOverrideApiKey,
       provider: attachAiOverride.provider || '',
       baseUrl: attachAiOverride.baseUrl || '',
+      expectedEntryClearSeq: getAiKeyPushGate(cfg, finalVaultScope).clearSeq,
     });
   }
 
@@ -5544,12 +6100,160 @@ async function probeCnbPrivateRepo(repoSlug, { callId, vaultScope = '', ephemera
     }
     const defaultBranch = String(getRes.data?.default_branch || getRes.data?.head_ref || '').trim();
     const repoStableId = extractRepoStableId('cnb', getRes.data);
-    return { repo: clean, exists: true, visibility: 'Private', defaultBranch, repoStableId, repoMeta: getRes.data };
+    const returnedSlug = extractRepoSlugFromMeta('cnb', getRes.data);
+    return { repo: clean, exists: true, visibility: 'Private', defaultBranch, repoStableId, returnedSlug, repoMeta: getRes.data };
   }
   if (getRes.status === 404) {
-    return { repo: clean, exists: false, visibility: '', defaultBranch: '', repoStableId: '', repoMeta: null };
+    return { repo: clean, exists: false, visibility: '', defaultBranch: '', repoStableId: '', returnedSlug: '', repoMeta: null };
   }
   throw new PluginError('CNB_API_ERROR', t(`检查 CNB 仓库 ${clean} 失败（HTTP ${getRes.status}）。请核对 CNB_TOKEN 权限。`, `Failed to inspect CNB repo ${clean} (HTTP ${getRes.status}).`));
+}
+
+async function probeGithubPrivateRepo(repoSlug, { callId, vaultScope = '', ephemeralToken = '' } = {}) {
+  const clean = normalizeRepoSlug(repoSlug);
+  const [ownerQ, nameQ] = splitGithubRepo(clean);
+  const getRes = await githubApi('GET', `/repos/${ownerQ}/${nameQ}`, { callId, vaultScope, ephemeralToken });
+  if (getRes.status === 200) {
+    if (typeof getRes.data?.private !== 'boolean') {
+      throw new PluginError(
+        'REPO_VISIBILITY_UNKNOWN',
+        t(`安全拦截：GitHub 仓库 ${clean} 未返回明确 private 可见性，拒绝操作！`, `SECURITY REFUSAL: GitHub repo ${clean} did not return explicit private visibility.`),
+      );
+    }
+    if (getRes.data.private !== true) {
+      throw new PluginError(
+        'PUBLIC_REPO_REFUSED',
+        t(`安全拦截：GitHub 仓库 ${clean} 是公开仓库，严禁写入 CloudDive 配置或密钥！`, `SECURITY REFUSAL: GitHub repo ${clean} is public.`),
+      );
+    }
+    const defaultBranch = String(getRes.data?.default_branch || '').trim();
+    const repoStableId = extractRepoStableId('github', getRes.data);
+    const returnedSlug = extractRepoSlugFromMeta('github', getRes.data);
+    return { repo: clean, exists: true, visibility: 'Private', defaultBranch, repoStableId, returnedSlug, repoMeta: getRes.data };
+  }
+  if (getRes.status === 404) {
+    return { repo: clean, exists: false, visibility: '', defaultBranch: '', repoStableId: '', returnedSlug: '', repoMeta: null };
+  }
+  throw new PluginError('GITHUB_API_ERROR', t(`检查 GitHub 仓库 ${clean} 失败（HTTP ${getRes.status}）。`, `Failed to inspect GitHub repo ${clean} (HTTP ${getRes.status}).`));
+}
+
+// Unified 201 identity continuity proof (CNB & GitHub, global & isolated):
+//   - 201 with matching slug === fullRepo AND valid scalar createdId -> confirmed_created
+//   - 201 with valid scalar createdId but missing slug -> ONE read-only probePrivateRepo(fullRepo),
+//     requiring readback.exists && readback.visibility === 'Private' && readback.returnedSlug === fullRepo && readback.repoStableId === createdId;
+//     any mismatch / non-private / missing field -> REPO_IDENTITY_MISMATCH (stays attempted_unknown!)
+//   - 201 missing valid scalar createdId -> NEVER substitute same-name GET readback; throw REPO_IDENTITY_UNVERIFIED!
+async function verifyCreatedPrivateRepoIdentity({ backend, fullRepo, createRes, probeFn }) {
+  const clean = normalizeRepoSlug(fullRepo);
+  const repoLeaf = clean.slice(clean.lastIndexOf('/') + 1);
+  if (createRes.status !== 201) {
+    throw new PluginError(
+      'REPO_CREATE_OUTCOME_UNKNOWN',
+      t(
+        `创建私有 ${backend.toUpperCase()} 仓库 ${clean} 未返回 HTTP 201（收到 HTTP ${createRes.status}），无法确认新建归属，拒绝授予归档写权限。`,
+        `${backend.toUpperCase()} repo create for '${clean}' returned HTTP ${createRes.status} (expected 201); refusing to grant archive key write.`,
+      ),
+    );
+  }
+  if (backend === 'github') {
+    if (typeof createRes.data?.private !== 'boolean') {
+      throw new PluginError('REPO_VISIBILITY_UNKNOWN', t(`安全拦截：新建仓库 ${clean} 未返回明确 private 可见性。`, `SECURITY REFUSAL: Created repo ${clean} did not return explicit private visibility.`));
+    }
+    if (createRes.data.private !== true) {
+      throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建仓库 ${clean} 未确认为私有。`, `SECURITY REFUSAL: Created repo ${clean} did not confirm private=true.`));
+    }
+  } else {
+    const vis = String(createRes.data?.visibility_level || createRes.data?.visibility || '').trim().toLowerCase();
+    if (!vis) {
+      throw new PluginError('REPO_VISIBILITY_UNKNOWN', t(`安全拦截：新建 CNB 仓库 ${clean} 未返回明确可见性字段。`, `SECURITY REFUSAL: Created CNB repo ${clean} returned empty visibility.`));
+    }
+    if (vis !== 'private') {
+      throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建 CNB 仓库 ${clean} 未确认为私有（visibility=${vis}）。`, `SECURITY REFUSAL: Created CNB repo ${clean} did not confirm Private visibility.`));
+    }
+  }
+  const retName = typeof createRes.data?.name === 'string' ? createRes.data.name.trim() : '';
+  if (retName && retName.toLowerCase() !== repoLeaf.toLowerCase()) {
+    throw new PluginError(
+      'REPO_IDENTITY_MISMATCH',
+      t(`安全拦截：新建仓库返回名称 (${retName}) 与目标 (${repoLeaf}) 不一致，拒绝授予归档写权限。`, `SECURITY REFUSAL: Created repo name '${retName}' does not match requested '${repoLeaf}'.`),
+    );
+  }
+
+  const createdId = extractRepoStableId(backend, createRes.data);
+  if (!createdId) {
+    throw new PluginError(
+      'REPO_IDENTITY_UNVERIFIED',
+      t(
+        `安全拦截：新建私有仓库 ${clean} 虽返回 HTTP 201 但缺少有效标量 ID（严禁凭同名 GET 回查替代创建凭据），已保持 attempted_unknown 并拒绝授予归档写权限。`,
+        `SECURITY REFUSAL: Created repo '${clean}' returned 201 without a valid scalar repoStableId; refusing GET-readback substitution and archive key write.`,
+      ),
+    );
+  }
+
+  const retSlug = extractRepoSlugFromMeta(backend, createRes.data);
+  if (retSlug) {
+    if (retSlug.toLowerCase() !== clean.toLowerCase()) {
+      throw new PluginError(
+        'REPO_IDENTITY_MISMATCH',
+        t(`安全拦截：新建仓库返回 slug (${retSlug}) 与目标 (${clean}) 不一致，拒绝授予归档写权限。`, `SECURITY REFUSAL: Created repo slug '${retSlug}' does not match requested '${clean}'.`),
+      );
+    }
+    return {
+      repo: clean,
+      created: true,
+      status: 201,
+      visibility: 'Private',
+      defaultBranch: String(createRes.data?.default_branch || createRes.data?.head_ref || '').trim(),
+      repoStableId: createdId,
+      returnedSlug: retSlug,
+      repoMeta: createRes.data,
+    };
+  }
+
+  // 201 carried valid scalar createdId but omitted slug: perform ONE read-only probe verifying exact ID + slug + Private continuity!
+  let readback;
+  try {
+    readback = await probeFn(clean);
+  } catch (err) {
+    if (err instanceof PluginError && (err.code === 'PUBLIC_REPO_REFUSED' || err.code === 'REPO_VISIBILITY_UNKNOWN')) {
+      throw new PluginError('REPO_IDENTITY_MISMATCH', err.message, { cause: err.code });
+    }
+    throw new PluginError(
+      'REPO_IDENTITY_MISMATCH',
+      t(
+        `安全拦截：新建仓库 ${clean}（ID=${createdId}）缺少 slug 且只读回查失败（${err instanceof Error ? err.message : String(err)}），拒绝授予归档写权限。`,
+        `SECURITY REFUSAL: Created repo '${clean}' (id=${createdId}) omitted slug and read-only verification failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
+  }
+  const rbSlug = String(readback?.returnedSlug || '').trim();
+  const rbId = String(readback?.repoStableId || '').trim();
+  if (
+    !readback?.exists ||
+    readback.visibility !== 'Private' ||
+    !rbSlug ||
+    rbSlug.toLowerCase() !== clean.toLowerCase() ||
+    !rbId ||
+    rbId !== createdId
+  ) {
+    throw new PluginError(
+      'REPO_IDENTITY_MISMATCH',
+      t(
+        `安全拦截：新建仓库 ${clean}（201 ID=${createdId}）回查身份不连续（readback id=${rbId || '<missing>'}, slug=${rbSlug || '<missing>'}, visibility=${readback?.visibility || '<missing>'}），拒绝授予归档写权限。`,
+        `SECURITY REFUSAL: Created repo '${clean}' (201 id=${createdId}) failed readback identity continuity (got id='${rbId || '<missing>'}', slug='${rbSlug || '<missing>'}', visibility='${readback?.visibility || '<missing>'}').`,
+      ),
+    );
+  }
+  return {
+    repo: clean,
+    created: true,
+    status: 201,
+    visibility: 'Private',
+    defaultBranch: String(createRes.data?.default_branch || createRes.data?.head_ref || readback.defaultBranch || '').trim(),
+    repoStableId: createdId,
+    returnedSlug: rbSlug,
+    repoMeta: createRes.data,
+  };
 }
 
 async function createCnbPrivateRepo(repoSlug, description, { callId, vaultScope = '', ephemeralToken = '', initLease = null } = {}) {
@@ -5570,36 +6274,12 @@ async function createCnbPrivateRepo(repoSlug, description, { callId, vaultScope 
       t(`自动创建私有 CNB 仓库 ${clean} 失败（HTTP ${createRes.status}）。请确认 CNB_TOKEN 已勾选 group-resource:rw 权限，或先在 CNB 手动建好私有仓再点初始化。`, `Failed to create private CNB repo ${clean} (HTTP ${createRes.status}). Grant group-resource:rw or create the private repo first.`),
     );
   }
-  const vis = String(createRes.data?.visibility_level || createRes.data?.visibility || '').trim().toLowerCase();
-  if (!vis) {
-    throw new PluginError('REPO_VISIBILITY_UNKNOWN', t(`安全拦截：新建 CNB 仓库 ${clean} 未返回明确可见性字段。`, `SECURITY REFUSAL: Created CNB repo ${clean} returned empty visibility.`));
-  }
-  if (vis !== 'private') {
-    throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建 CNB 仓库 ${clean} 未确认为私有（visibility=${vis}）。`, `SECURITY REFUSAL: Created CNB repo ${clean} did not confirm Private visibility.`));
-  }
-  const retSlug = String(createRes.data?.full_path || createRes.data?.path || createRes.data?.slug || '').trim().replace(/^\/+|\/+$/g, '');
-  if (retSlug && retSlug.toLowerCase() !== clean.toLowerCase()) {
-    throw new PluginError(
-      'REPO_CREATE_OUTCOME_UNKNOWN',
-      t(`安全拦截：新建 CNB 仓库返回 slug (${retSlug}) 与目标 (${clean}) 不一致。`, `SECURITY REFUSAL: Created CNB repo slug '${retSlug}' does not match requested '${clean}'.`),
-    );
-  }
-  const retName = String(createRes.data?.name || '').trim();
-  if (retName && retName.toLowerCase() !== name.toLowerCase()) {
-    throw new PluginError(
-      'REPO_CREATE_OUTCOME_UNKNOWN',
-      t(`安全拦截：新建 CNB 仓库返回名称 (${retName}) 与目标 (${name}) 不一致。`, `SECURITY REFUSAL: Created CNB repo name '${retName}' does not match requested '${name}'.`),
-    );
-  }
-  return {
-    repo: clean,
-    created: createRes.status === 201,
-    status: createRes.status,
-    visibility: 'Private',
-    defaultBranch: String(createRes.data?.default_branch || createRes.data?.head_ref || '').trim(),
-    repoStableId: extractRepoStableId('cnb', createRes.data),
-    repoMeta: createRes.data,
-  };
+  return verifyCreatedPrivateRepoIdentity({
+    backend: 'cnb',
+    fullRepo: clean,
+    createRes,
+    probeFn: (slug) => probeCnbPrivateRepo(slug, { callId, vaultScope, ephemeralToken }),
+  });
 }
 
 async function ensureCnbPrivateRepoExists(repoSlug, description, { callId, vaultScope = '', ephemeralToken = '' } = {}) {
@@ -5782,18 +6462,52 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     if (!isIsolated || !initOpId || !initLeaseToken) {
       return mutateKvConfig(mutatorFn);
     }
-    const beg = await cindy.node.request({
-      method: 'vault/begin_init_op',
-      params: {
-        scope: vaultScope,
-        initOpId,
-        generation: initGeneration,
-        leaseToken: initLeaseToken,
-        kind: 'kv_commit',
-      },
-      timeoutMs: 15000,
-    });
+    const clientRequestId = `kv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    let beg;
+    try {
+      beg = await cindy.node.request({
+        method: 'vault/begin_init_op',
+        params: {
+          scope: vaultScope,
+          initOpId,
+          generation: initGeneration,
+          leaseToken: initLeaseToken,
+          kind: 'kv_commit',
+          clientRequestId,
+        },
+        timeoutMs: 15000,
+      });
+    } catch (begErr) {
+      // Dropped begin_init_op receipt recovery: idempotently clean orphaned clientRequestId not running in Worker memory!
+      await cindy.node
+        .request({
+          method: 'vault/reconcile_init_op',
+          params: {
+            scope: vaultScope,
+            initOpId,
+            generation: initGeneration,
+            leaseToken: initLeaseToken,
+            clientRequestId,
+          },
+          timeoutMs: 10000,
+        })
+        .catch(() => {});
+      throw begErr;
+    }
     if (!beg?.ok || !beg.result?.opToken) {
+      await cindy.node
+        .request({
+          method: 'vault/reconcile_init_op',
+          params: {
+            scope: vaultScope,
+            initOpId,
+            generation: initGeneration,
+            leaseToken: initLeaseToken,
+            clientRequestId,
+          },
+          timeoutMs: 10000,
+        })
+        .catch(() => {});
       throw new PluginError(
         beg?.errorCode || 'INIT_OWNERSHIP_CONFLICT',
         beg?.message || t(`登记初始化 KV 提交租约失败（${vaultScope}）。`, `Failed to register active KV commit op for '${vaultScope}'.`),
@@ -5912,7 +6626,12 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       if (inspRes?.ok && inspRes.result) {
         inspectedScope = inspRes.result;
       }
-      if (inspectedScope?.exists && (inspectedScope.activeLease?.alive || (inspectedScope.activeLease?.activeOpsCount || 0) > 0)) {
+      if (
+        inspectedScope?.exists &&
+        inspectedScope.activeLease &&
+        ((inspectedScope.activeLease.activeOpsCount || 0) > 0 ||
+          (inspectedScope.activeLease.alive && !inspectedScope.activeLease.idleHandoverReady))
+      ) {
         throw new PluginError(
           'VAULT_INIT_IN_PROGRESS',
           t(
@@ -5958,6 +6677,12 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     }
 
     const isPendingResume = Boolean(isIsolated && inspectedScope?.exists && inspectedScope.initState === 'pending');
+    const canIdleHandover = Boolean(
+      isPendingResume &&
+        inspectedScope?.activeLease &&
+        (inspectedScope.activeLease.activeOpsCount || 0) === 0 &&
+        inspectedScope.activeLease.idleHandoverReady === true,
+    );
 
     const ensureIsolatedScopeReady = async (journalMeta) => {
       if (!isIsolated || isolatedScopeReady) return { created: false, resumed: false, initState: activeJournal?.initState || '', journal: activeJournal };
@@ -5973,6 +6698,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           ownerProfileId: profileId,
           createOnly: !existingProfile && !isPendingResume,
           resumeInit: isPendingResume,
+          allowIdleHandover: canIdleHandover,
           initJournal: {
             ownerProfileId: profileId,
             boundBackend: backend,
@@ -6150,10 +6876,22 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       const alreadyCompletedDone = await tryAlreadyCompletedSameOpShortCircuit(scopeInit.initState, activeJournal);
       if (alreadyCompletedDone) return alreadyCompletedDone;
 
-      const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
-      if (idempotentDone) return idempotentDone;
-
-      // Guard against resumed 'attempted_unknown' or same-name repoStableId drift before touching anything remote!
+      // Guard BEFORE ready short-circuit & BEFORE any remote write:
+      // Reject vanished bound repo (404), 200 missing valid scalar repoStableId, stableId drift, or attempted_unknown!
+      const cnbHadBoundRepo = Boolean(
+        activeJournal?.repoStableId ||
+          activeJournal?.steps?.runnerRepo === true ||
+          activeJournal?.runnerRepoCreateState === 'confirmed_created',
+      );
+      if (cnbHadBoundRepo && !runnerProbe.exists) {
+        throw new PluginError(
+          'BOUND_REPO_VANISHED',
+          t(
+            `已绑定的 CNB 原仓库 ${fullRepo}（ID=${activeJournal?.repoStableId || 'unknown'}）已消失（HTTP 404），拒绝重建或沿用旧状态标 ready。`,
+            `Bound CNB repo '${fullRepo}' (id=${activeJournal?.repoStableId || 'unknown'}) vanished (HTTP 404); refusing recreate or ready short-circuit.`,
+          ),
+        );
+      }
       if (activeJournal?.runnerRepoCreateState === 'attempted_unknown' && runnerProbe.exists) {
         throw new PluginError(
           'REPO_CREATE_OUTCOME_UNKNOWN',
@@ -6163,15 +6901,27 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           ),
         );
       }
-      if (activeJournal?.repoStableId && runnerProbe.exists && (!repoStableId || repoStableId !== activeJournal.repoStableId)) {
+      if (activeJournal?.repoStableId && runnerProbe.exists && !repoStableId) {
         throw new PluginError(
-          'REPO_STABLE_ID_MISMATCH',
+          'REPO_IDENTITY_UNVERIFIED',
           t(
-            `远端仓库 ${fullRepo} 的稳定 ID 已变更（预期 ${activeJournal.repoStableId}，实际 ${repoStableId || '<missing>'}），疑似同名异仓替换，拒绝续作。`,
-            `Remote repo '${fullRepo}' stable ID changed (expected '${activeJournal.repoStableId}', got '${repoStableId || '<missing>'}'); refusing resume.`,
+            `远端仓库 ${fullRepo} 返回 200 但缺少有效标量稳定 ID（预期 ${activeJournal.repoStableId}），拒绝续作或标 ready。`,
+            `Remote repo '${fullRepo}' returned 200 without a valid scalar repoStableId (expected '${activeJournal.repoStableId}'); refusing resume.`,
           ),
         );
       }
+      if (activeJournal?.repoStableId && runnerProbe.exists && repoStableId !== activeJournal.repoStableId) {
+        throw new PluginError(
+          'REPO_STABLE_ID_MISMATCH',
+          t(
+            `远端仓库 ${fullRepo} 的稳定 ID 已变更（预期 ${activeJournal.repoStableId}，实际 ${repoStableId}），疑似同名异仓替换，拒绝续作。`,
+            `Remote repo '${fullRepo}' stable ID changed (expected '${activeJournal.repoStableId}', got '${repoStableId}'); refusing resume.`,
+          ),
+        );
+      }
+
+      const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
+      if (idempotentDone) return idempotentDone;
 
       // Journal's createdRunnerRepo / allowArchiveKeyInit / emptyRepoConfirmed are authoritative across resumes!
       let effectiveCreatedRunnerRepo = activeJournal ? Boolean(activeJournal.createdRunnerRepo) : false;
@@ -6194,25 +6944,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           vaultScope: effectiveScope,
           initLease: isIsolated ? getLeaseFields() : null,
         });
-        if (runnerRepoRes.status !== 201) {
-          throw new PluginError(
-            'REPO_CREATE_OUTCOME_UNKNOWN',
-            t(
-              `创建私有 CNB 仓库 ${fullRepo} 未返回 HTTP 201（收到 HTTP ${runnerRepoRes.status}），无法确认新建归属，拒绝授予归档写权限。`,
-              `CNB repo create for '${fullRepo}' returned HTTP ${runnerRepoRes.status} (expected 201); refusing to confirm creation or grant archive key write.`,
-            ),
-          );
-        }
         const createdStableId = String(runnerRepoRes.repoStableId || '').trim();
-        if (isIsolated && !createdStableId) {
-          throw new PluginError(
-            'REPO_CREATE_OUTCOME_UNKNOWN',
-            t(
-              `新建私有 CNB 仓库 ${fullRepo} 虽返回 201 但缺少稳定 repoStableId，无法防同名异仓替换，拒绝授予归档写权限。`,
-              `Created CNB repo '${fullRepo}' returned 201 without a stable repoStableId; refusing to grant archive key write.`,
-            ),
-          );
-        }
         effectiveCreatedRunnerRepo = true;
         effectiveAllowArchiveKeyInit = true;
         effectiveEmptyRepoConfirmed = true;
@@ -6416,6 +7148,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           provider: validatedAiOverride.provider || '',
           baseUrl: validatedAiOverride.baseUrl || '',
           leaseFields: getLeaseFields(),
+          expectedEntryClearSeq: getAiKeyPushGate(cfg, vaultScope).clearSeq,
         });
       }
 
@@ -6578,9 +7311,22 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     const alreadyCompletedGhDone = await tryAlreadyCompletedSameOpShortCircuit(scopeInit.initState, activeJournal);
     if (alreadyCompletedGhDone) return alreadyCompletedGhDone;
 
-    const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
-    if (idempotentDone) return idempotentDone;
-
+    // Guard BEFORE ready short-circuit & BEFORE any remote create/write:
+    // Reject vanished bound repo (404), 200 missing valid scalar repoStableId, stableId drift, or attempted_unknown!
+    const ghHadBoundRepo = Boolean(
+      activeJournal?.repoStableId ||
+        activeJournal?.steps?.runnerRepo === true ||
+        activeJournal?.runnerRepoCreateState === 'confirmed_created',
+    );
+    if (ghHadBoundRepo && willCreateGhRepo) {
+      throw new PluginError(
+        'BOUND_REPO_VANISHED',
+        t(
+          `已绑定的 GitHub 原仓库 ${fullRepo}（ID=${activeJournal?.repoStableId || 'unknown'}）已消失（HTTP 404），拒绝重建新仓或沿用旧状态标 ready。`,
+          `Bound GitHub repo '${fullRepo}' (id=${activeJournal?.repoStableId || 'unknown'}) vanished (HTTP 404); refusing recreate or ready short-circuit.`,
+        ),
+      );
+    }
     if (activeJournal?.runnerRepoCreateState === 'attempted_unknown' && !willCreateGhRepo) {
       throw new PluginError(
         'REPO_CREATE_OUTCOME_UNKNOWN',
@@ -6590,15 +7336,27 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         ),
       );
     }
-    if (activeJournal?.repoStableId && !willCreateGhRepo && (!repoStableId || repoStableId !== activeJournal.repoStableId)) {
+    if (activeJournal?.repoStableId && !willCreateGhRepo && !repoStableId) {
       throw new PluginError(
-        'REPO_STABLE_ID_MISMATCH',
+        'REPO_IDENTITY_UNVERIFIED',
         t(
-          `GitHub 仓库 ${fullRepo} 的稳定 ID 已变更（预期 ${activeJournal.repoStableId}，实际 ${repoStableId || '<missing>'}），拒绝续作。`,
-          `GitHub repo '${fullRepo}' stable ID changed (expected '${activeJournal.repoStableId}', got '${repoStableId || '<missing>'}'); refusing resume.`,
+          `GitHub 仓库 ${fullRepo} 返回 200 但缺少有效标量稳定 ID（预期 ${activeJournal.repoStableId}），拒绝续作或标 ready。`,
+          `GitHub repo '${fullRepo}' returned 200 without a valid scalar repoStableId (expected '${activeJournal.repoStableId}'); refusing resume.`,
         ),
       );
     }
+    if (activeJournal?.repoStableId && !willCreateGhRepo && repoStableId !== activeJournal.repoStableId) {
+      throw new PluginError(
+        'REPO_STABLE_ID_MISMATCH',
+        t(
+          `GitHub 仓库 ${fullRepo} 的稳定 ID 已变更（预期 ${activeJournal.repoStableId}，实际 ${repoStableId}），拒绝续作。`,
+          `GitHub repo '${fullRepo}' stable ID changed (expected '${activeJournal.repoStableId}', got '${repoStableId}'); refusing resume.`,
+        ),
+      );
+    }
+
+    const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
+    if (idempotentDone) return idempotentDone;
 
     let effectiveGhCreated = activeJournal ? Boolean(activeJournal.createdRunnerRepo) : false;
     let effectiveGhAllowArchive = activeJournal ? Boolean(activeJournal.allowArchiveKeyInit) : explicitGhAllowArchiveOnExisting;
@@ -6631,30 +7389,16 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           t(`创建 GitHub 私有仓 ${fullRepo} 失败（HTTP ${cRes.status}）。请确认具备 repo 与 codespace 权限。`, `Failed to create private GitHub repo ${fullRepo} (HTTP ${cRes.status}).`),
         );
       }
-      if (cRes.status !== 201) {
-        throw new PluginError(
-          'REPO_CREATE_OUTCOME_UNKNOWN',
-          t(`创建 GitHub 私有仓 ${fullRepo} 未返回 HTTP 201（收到 HTTP ${cRes.status}），拒绝授予归档写权限。`, `GitHub repo create returned HTTP ${cRes.status} (expected 201).`),
-        );
-      }
-      if (typeof cRes.data?.private !== 'boolean') {
-        throw new PluginError('REPO_VISIBILITY_UNKNOWN', t(`安全拦截：新建仓库 ${fullRepo} 未返回明确 private 可见性。`, `SECURITY REFUSAL: Created repo ${fullRepo} did not return explicit private visibility.`));
-      }
-      if (cRes.data.private !== true) {
-        throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：新建仓库 ${fullRepo} 未确认为私有。`, `SECURITY REFUSAL: Created repo ${fullRepo} did not confirm private=true.`));
-      }
-      const retFull = String(cRes.data?.full_name || '').trim();
-      if (retFull && retFull.toLowerCase() !== fullRepo.toLowerCase()) {
-        throw new PluginError('REPO_CREATE_OUTCOME_UNKNOWN', `Created GitHub repo full_name '${retFull}' does not match '${fullRepo}'.`);
-      }
-      const createdGhStableId = extractRepoStableId('github', cRes.data);
-      if (isIsolated && !createdGhStableId) {
-        throw new PluginError('REPO_CREATE_OUTCOME_UNKNOWN', `Created GitHub repo '${fullRepo}' returned 201 without stable id.`);
-      }
+      const verifiedGh = await verifyCreatedPrivateRepoIdentity({
+        backend: 'github',
+        fullRepo,
+        createRes: cRes,
+        probeFn: (slug) => probeGithubPrivateRepo(slug, { callId, vaultScope: effectiveScope }),
+      });
       effectiveGhCreated = true;
       effectiveGhAllowArchive = true;
-      actualBranch = String(cRes.data?.default_branch || actualBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
-      repoStableId = createdGhStableId || repoStableId;
+      actualBranch = String(verifiedGh.defaultBranch || actualBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+      repoStableId = verifiedGh.repoStableId || repoStableId;
       await patchJournal({
         runnerRepoCreateState: 'confirmed_created',
         remoteSideEffectOccurred: true,
@@ -6847,6 +7591,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         provider: validatedAiOverride.provider || '',
         baseUrl: validatedAiOverride.baseUrl || '',
         leaseFields: getLeaseFields(),
+        expectedEntryClearSeq: getAiKeyPushGate(cfg, vaultScope).clearSeq,
       });
     }
 
@@ -6941,10 +7686,23 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
   } catch (err) {
     const timedOut = isRpcTimeoutError(err);
     // On outer RPC timeout: DO NOT clear local activeInitOps placeholder and DO NOT force-release lease!
-    // Leave placeholder in 'draining' state until underlying Worker op calls end_init_op and releases (or owner PID exits ESRCH).
+    // Mark lease draining on disk so once activeOps drains to 0, an independent VM on the same host
+    // can safely perform an atomic generation-bump handover (invalidating the old leaseToken)!
     if (isIsolated && initLeaseActive && initOpId && timedOut) {
       myActiveOpRecord.status = 'draining';
       keepDrainingOnExit = true;
+      await cindy.node
+        .request({
+          method: 'vault/mark_init_lease_draining',
+          params: {
+            scope: vaultScope,
+            initOpId,
+            generation: initGeneration,
+            leaseToken: initLeaseToken,
+          },
+          timeoutMs: 5000,
+        })
+        .catch(() => {});
       throw err;
     }
     // Strictly verify rollback RPC receipt (NEVER silently swallow rollback errors!);
@@ -7400,15 +8158,19 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     } catch {}
   }
 
+  // Establish immutable baselineMode directly from /status (or via GET /runtime/mode BEFORE minting viewer ticket!)
+  // so any epoch drift / DELETE / reboot occurring during viewer-ticket minting or revocation is caught reliably!
+  let baselineMode = extractModeSnapshotFromPayload(statusData);
+  if (!baselineMode) {
+    baselineMode = await readRuntimeModeSnapshotFromGateway(baseUrl, { callId, vaultScope });
+  }
+
   const ticket = await mintViewerTicket(baseUrl, { callId, vaultScope });
 
-  // Capture earliest readable GET /runtime/mode snapshot as soon as gateway is healthy so
-  // stale opUp intents NEVER re-open hybrid after another management endpoint switched to cloud!
-  const initialModeSnap = await readRuntimeModeSnapshotFromGateway(baseUrl, { callId, vaultScope });
-
   // Unified per-instance mutex-serialized pipeline:
-  // Re-reads latest /kv inside lock -> verifies hybrid_intent_gen & MODE_ALREADY_SWITCHED_TO_CLOUD ->
-  // syncs overlay -> revokes pending/cloud -> syncs runtime mode with mandatory expectedBootId/expectedModeEpoch -> pushes memory-only AI config.
+  // Re-reads latest /kv inside lock -> verifies baselineMode drift, hybrid_intent_gen & MODE_ALREADY_SWITCHED_TO_CLOUD ->
+  // syncs overlay -> revokes pending/cloud (strictly validating exact +1 step against baselineMode before writing) ->
+  // syncs runtime mode with mandatory expectedBootId/expectedModeEpoch -> pushes memory-only AI config.
   const lockedSync = await executeLockedInstanceSync(
     target,
     { sn, baseUrl },
@@ -7420,7 +8182,8 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       ticket: extractTicketFromViewerResult(ticket),
       startHybridIntentGen,
       explicitHybridEnable: false,
-      initialModeSnap,
+      initialModeSnap: baselineMode,
+      baselineMode,
       overlayTarget: statusData.autoOverlay,
     },
   );
@@ -7492,6 +8255,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     autoOverlaySynced: Boolean(overlaySync.synced || overlaySync.alreadyMatched),
     runtimeModeSynced: Boolean(runtimeModeSync?.synced),
     ...(runtimeModeSync?.code ? { runtimeModeCode: runtimeModeSync.code } : {}),
+    ...(lockedSync.revocationRes ? { revocation: lockedSync.revocationRes } : {}),
     aiConfigInjected: Boolean(aiInject?.injected),
     ...(aiInject?.injected ? { aiProvider: aiInject.provider, aiModel: aiInject.model } : {}),
     ...(!aiInject?.injected && aiInject?.reason ? { aiInjectReason: aiInject.reason } : {}),
@@ -8117,10 +8881,23 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
     toStop = stopAll ? running : [running[0]];
   }
 
+  // Capture pre-delete pending revocation gen per target instance BEFORE teardown so we:
+  //   1. ONLY settle an existing pre-teardown pending gen (passing exact expectedGen)
+  //   2. NEVER call settlement with expectedGen=undefined when no pending existed at start (would wipe a concurrent new gen!)
+  //   3. Propagate KV_WRITE_FAILED without swallowing it!
+  const preDeleteCfg = await readKvConfig();
+  const preDeleteEntry = preDeleteCfg.pending_ai_revocations?.[target.id];
+
   const stopped = [];
   const deleted = [];
   const deleteErrors = [];
   for (const w of toStop) {
+    const preDeletePendingGen =
+      preDeleteEntry &&
+      Number.isSafeInteger(preDeleteEntry.gen) &&
+      hasPendingAiRevocation(preDeleteCfg, target.id, w.sn)
+        ? preDeleteEntry.gen
+        : null;
     if (!cleanNoSave) {
       if (!w.baseUrl) {
         throw new PluginError(
@@ -8177,7 +8954,9 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       } else {
         stopped.push(w.sn);
         deleted.push(w.sn);
-        await markSingleSnRevocationClearedInKv(target.id, w.sn).catch(() => {});
+        if (Number.isSafeInteger(preDeletePendingGen)) {
+          await markSingleSnRevocationClearedInKv(target.id, w.sn, { expectedGen: preDeletePendingGen });
+        }
       }
     } else {
       const stopRes = await cnbApi('POST', '/workspace/stop', { body: { sn: w.sn }, callId, vaultScope });
@@ -8226,7 +9005,9 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       stopped.push(w.sn);
       if (deleteOk) {
         deleted.push(w.sn);
-        await markSingleSnRevocationClearedInKv(target.id, w.sn).catch(() => {});
+        if (Number.isSafeInteger(preDeletePendingGen)) {
+          await markSingleSnRevocationClearedInKv(target.id, w.sn, { expectedGen: preDeletePendingGen });
+        }
       } else {
         deleteErrors.push({ sn: w.sn, error: deleteErr });
       }
@@ -9348,7 +10129,14 @@ async function handleUiRpc(msg) {
           const expGen = pendingGenMap.get(p.id) ?? nextCfg.pending_ai_revocations?.[p.id]?.gen;
           try {
             const target = resolveTargetProfile(nextCfg, { profile: p.id });
-            const { running, paginationComplete, paginationReason, paginationError } = await listRunningWorkspaces(target);
+            const {
+              running,
+              offlineSns = [],
+              hasOfflineUnrevoked = false,
+              paginationComplete,
+              paginationReason,
+              paginationError,
+            } = await listRunningWorkspaces(target);
             if (paginationComplete !== true) {
               const pErr = paginationError || `Incomplete workspace list pagination (${paginationReason || 'incomplete'})`;
               failedInstances.push({ profile: p.id, kind: 'pagination', error: pErr });
@@ -9362,12 +10150,30 @@ async function handleUiRpc(msg) {
               if (paginationComplete === true) {
                 skippedInstances.push({ profile: p.id, reason: 'offline' });
                 if (turningHybridOff || (hybridTouched && wantCloudMode)) {
-                  ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+                  if (offlineSns.length > 0) {
+                    for (const offSn of offlineSns) {
+                      ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+                    }
+                  } else {
+                    ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, repo: p.repo, reason: 'offline' });
+                  }
                 }
               }
               continue;
             }
-            let profRevokeOk = 0;
+            if (offlineSns.length > 0 && (turningHybridOff || (hybridTouched && wantCloudMode))) {
+              const curClearedSet = new Set(
+                Array.isArray(nextCfg.pending_ai_revocations?.[p.id]?.clearedSns)
+                  ? nextCfg.pending_ai_revocations[p.id].clearedSns
+                  : [],
+              );
+              for (const offSn of offlineSns) {
+                if (!curClearedSet.has(offSn)) {
+                  ensureRevocationTracker().unrevokedOffline.push({ profile: p.id, sn: offSn, repo: p.repo, reason: 'offline' });
+                }
+              }
+            }
+            const profRevokeSucceededSns = [];
             let profRevokeFail = 0;
             for (const w of running) {
               if (!w.baseUrl) {
@@ -9404,7 +10210,7 @@ async function handleUiRpc(msg) {
               if (step.revocationRes) {
                 const revObj = ensureRevocationTracker();
                 if (step.revocationRes.ok) {
-                  profRevokeOk += 1;
+                  profRevokeSucceededSns.push(w.sn);
                   revObj.revokedInstances.push({ profile: p.id, sn: w.sn, cleared: step.revocationRes.cleared });
                 } else {
                   profRevokeFail += 1;
@@ -9432,14 +10238,17 @@ async function handleUiRpc(msg) {
             if (
               paginationComplete === true &&
               profRevokeFail === 0 &&
-              profRevokeOk === running.length &&
               running.length > 0 &&
               expGen !== undefined
             ) {
               await finalizeProfileRevocationGenInKv(p.id, expGen, {
                 allRunningCleared: true,
-                hasOfflineUnrevoked: false,
+                hasOfflineUnrevoked,
                 paginationComplete: true,
+                runningSns: running.map((w) => w.sn).filter(Boolean),
+                succeededSns: profRevokeSucceededSns,
+                offlineSns,
+                failedCount: profRevokeFail,
               });
             }
           } catch (err) {
@@ -9640,13 +10449,20 @@ async function handleUiRpc(msg) {
           result: null,
         };
       }
-      // ALWAYS revoke running instances even when Vault clear failed!
-      const revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
-        onlyScope: targetScope,
-        reason: 'key-cleared',
-        expectedGens: Object.fromEntries(clearGenMap),
-        alreadyPersistedPending: true,
-      });
+      if (!clearErr && clearResult?.staleClearIgnored !== true) {
+        await clearPendingClearOnKv(targetScope, nextClearSeq);
+      }
+      // Gateway-side stale-clear guard: if Worker reported staleClearIgnored=true (e.g. K2 already saved),
+      // SKIP remote gateway revocation; otherwise ALWAYS revoke (even if Vault clear failed!)
+      const revocation =
+        clearResult?.staleClearIgnored === true
+          ? { ok: true, skippedStale: true, revokedInstances: [], failedRevocations: [], unrevokedOffline: [] }
+          : await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+              onlyScope: targetScope,
+              reason: 'key-cleared',
+              expectedGens: Object.fromEntries(clearGenMap),
+              alreadyPersistedPending: true,
+            });
       bc?.postMessage({ type: targetScope === DEFAULT_VAULT_SCOPE ? 'settings-changed' : 'vault-scopes-changed', scope: targetScope });
       if (clearErr) {
         throw new PluginError(clearErr.code, clearErr.message, { revocation, vaultResult: clearErr.result });
@@ -9677,40 +10493,23 @@ async function handleUiRpc(msg) {
         }
       }
       const hasGlobalModeProp = Object.prototype.hasOwnProperty.call(aiPatch, 'mode') && aiPatch.mode !== undefined;
+      const entryClearSeq = getAiKeyPushGate(cfg, DEFAULT_VAULT_SCOPE).clearSeq;
 
       let nextGlobalAi = null;
       let prevAiEnabled = Boolean(cfg.global_ai?.enabled);
+      let turningAiOff = false;
       let nextClearSeq = 0;
       let nextMinKeyGen = 0;
       const revokeGenMap = new Map();
+      let nextCfg = cfg;
+      let keyConfigured = false;
+      let clearErr = null;
+      let clearResult = null;
+      let localErr = null;
+      let kvCommittedForSave = false;
 
-      // Atomic KV mutation:
-      // 1. When clearApiKey === true: IGNORE ALL attached config patches (provider/baseUrl/model/visionModel/enabled/mode),
-      //    atomically bump ai_key_push_gates['default'] (clearSeq++, minKeyGen++, blocked=true) + pending_ai_revocations!
-      // 2. Otherwise: strictly validate merged global_ai ({ isGlobalAi: true }) BEFORE any KV write!
-      let nextCfg = await mutateKvConfig((latestCfg) => {
+      const buildGlobalAiDraft = (latestCfg) => {
         prevAiEnabled = Boolean(latestCfg.global_ai?.enabled);
-        if (isClearKey) {
-          nextGlobalAi = sanitizeGlobalAiConfig(latestCfg.global_ai);
-          const draft = { ...latestCfg, global_ai: nextGlobalAi };
-          const gateEntry = applyKeyPushGateBlockOnDraft(draft, DEFAULT_VAULT_SCOPE, 'key-cleared');
-          nextClearSeq = gateEntry.clearSeq;
-          nextMinKeyGen = gateEntry.minKeyGen;
-          const affectedIds = getProfileIdsUsingAiScope(draft, { onlyScope: DEFAULT_VAULT_SCOPE });
-          if (affectedIds.length > 0) {
-            applyPendingRevocationsOnDraft(
-              draft,
-              affectedIds.map((pid) => ({ profile: pid, allInstances: true, scope: DEFAULT_VAULT_SCOPE, reason: 'key-cleared' })),
-            );
-            for (const pid of affectedIds) {
-              if (draft.pending_ai_revocations?.[pid]?.gen) {
-                revokeGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
-              }
-            }
-          }
-          return draft;
-        }
-
         const rawMergedAi = {
           ...(latestCfg.global_ai || DEFAULT_GLOBAL_AI),
           ...aiPatchFields,
@@ -9733,7 +10532,8 @@ async function handleUiRpc(msg) {
           ...latestCfg,
           global_ai: nextGlobalAi,
         };
-        const turningAiOff = prevAiEnabled && !nextGlobalAi.enabled;
+        turningAiOff = prevAiEnabled && !nextGlobalAi.enabled;
+        revokeGenMap.clear();
         if (turningAiOff) {
           const affectedIds = getProfileIdsUsingAiScope(draft, { onlyScope: DEFAULT_VAULT_SCOPE });
           if (affectedIds.length > 0) {
@@ -9749,11 +10549,31 @@ async function handleUiRpc(msg) {
           }
         }
         return draft;
-      });
+      };
 
-      let keyConfigured = false;
-      let clearErr = null;
       if (isClearKey) {
+        // When clearApiKey === true: IGNORE ALL attached config patches, atomically bump gate + pending_ai_revocations!
+        nextCfg = await mutateKvConfig((latestCfg) => {
+          prevAiEnabled = Boolean(latestCfg.global_ai?.enabled);
+          nextGlobalAi = sanitizeGlobalAiConfig(latestCfg.global_ai);
+          const draft = { ...latestCfg, global_ai: nextGlobalAi };
+          const gateEntry = applyKeyPushGateBlockOnDraft(draft, DEFAULT_VAULT_SCOPE, 'key-cleared');
+          nextClearSeq = gateEntry.clearSeq;
+          nextMinKeyGen = gateEntry.minKeyGen;
+          const affectedIds = getProfileIdsUsingAiScope(draft, { onlyScope: DEFAULT_VAULT_SCOPE });
+          if (affectedIds.length > 0) {
+            applyPendingRevocationsOnDraft(
+              draft,
+              affectedIds.map((pid) => ({ profile: pid, allInstances: true, scope: DEFAULT_VAULT_SCOPE, reason: 'key-cleared' })),
+            );
+            for (const pid of affectedIds) {
+              if (draft.pending_ai_revocations?.[pid]?.gen) {
+                revokeGenMap.set(pid, draft.pending_ai_revocations[pid].gen);
+              }
+            }
+          }
+          return draft;
+        });
         try {
           const clr = await cindy.node.request({
             method: 'vault/clear_chat_api_key',
@@ -9766,6 +10586,8 @@ async function handleUiRpc(msg) {
               message: clr?.message || t('清除 AI 模型密钥失败。', 'Failed to clear AI API key.'),
               result: clr?.result || null,
             };
+          } else {
+            clearResult = clr.result || { ok: true, scope: DEFAULT_VAULT_SCOPE, configured: false };
           }
         } catch (err) {
           clearErr = {
@@ -9774,47 +10596,121 @@ async function handleUiRpc(msg) {
             result: null,
           };
         }
+        if (!clearErr && clearResult?.staleClearIgnored !== true) {
+          await clearPendingClearOnKv(DEFAULT_VAULT_SCOPE, nextClearSeq);
+        }
         keyConfigured = false;
       } else if (apiKey) {
-        const saved = await saveChatApiKeyWithFence({
-          scope: DEFAULT_VAULT_SCOPE,
-          apiKey,
-          provider: nextGlobalAi.provider || '',
-          baseUrl: nextGlobalAi.baseUrl || '',
-        });
-        keyConfigured = Boolean(saved.result?.configured);
-        nextCfg = saved.nextCfg;
-      } else {
-        const curGate = getAiKeyPushGate(nextCfg, DEFAULT_VAULT_SCOPE);
-        const st = await cindy.node.request({
-          method: 'vault/chat_key_status',
-          params: { scope: DEFAULT_VAULT_SCOPE, minKeyGen: curGate.minKeyGen },
-          timeoutMs: 10000,
-        });
-        if (!st?.ok || st.result?.ok === false) {
-          throw new PluginError(
-            st?.result?.errorCode || st?.errorCode || 'VAULT_CORRUPT',
-            st?.result?.error || st?.message || t('默认 Vault 域状态损坏或不可读，拒绝报告保存成功。', 'Default Vault scope is corrupt or unreadable.'),
-          );
+        // Single atomic KV write: updates global_ai (+ pending_ai_revocations if turningAiOff) AND reserves save fence together!
+        // Rejects immediately if clearSeq advanced since RPC entry (never auto-rebinds old save intent!).
+        try {
+          const saved = await saveChatApiKeyWithFence({
+            scope: DEFAULT_VAULT_SCOPE,
+            apiKey,
+            getOrigin: () => ({
+              provider: nextGlobalAi?.provider || '',
+              baseUrl: nextGlobalAi?.baseUrl || '',
+            }),
+            expectedEntryClearSeq: entryClearSeq,
+            draftMutator: (latestCfg) => {
+              const draft = buildGlobalAiDraft(latestCfg);
+              kvCommittedForSave = true;
+              return draft;
+            },
+          });
+          keyConfigured = Boolean(saved.result?.configured);
+          nextCfg = saved.nextCfg;
+        } catch (err) {
+          localErr = err;
+          if (kvCommittedForSave) {
+            try {
+              nextCfg = await readKvConfig();
+            } catch {}
+          }
         }
-        keyConfigured = Boolean(st.result?.configured);
+      } else {
+        nextCfg = await mutateKvConfig((latestCfg) => {
+          const draft = buildGlobalAiDraft(latestCfg);
+          kvCommittedForSave = true;
+          return draft;
+        });
+        try {
+          const curGate = getAiKeyPushGate(nextCfg, DEFAULT_VAULT_SCOPE);
+          const st = await cindy.node.request({
+            method: 'vault/chat_key_status',
+            params: { scope: DEFAULT_VAULT_SCOPE, minKeyGen: curGate.minKeyGen },
+            timeoutMs: 10000,
+          });
+          if (!st?.ok || st.result?.ok === false) {
+            localErr = new PluginError(
+              st?.result?.errorCode || st?.errorCode || 'VAULT_CORRUPT',
+              st?.result?.error || st?.message || t('默认 Vault 域状态损坏或不可读，拒绝报告保存成功。', 'Default Vault scope is corrupt or unreadable.'),
+            );
+          } else {
+            keyConfigured = Boolean(st.result?.configured);
+          }
+        } catch (err) {
+          localErr =
+            err instanceof PluginError
+              ? err
+              : new PluginError(err?.code || 'VAULT_CORRUPT', err instanceof Error ? err.message : String(err));
+        }
       }
 
       bc?.postMessage({ type: 'settings-changed' });
 
-      // ALWAYS revoke running instances when clearing key (even if Vault clear failed!) or disabling global AI!
+      // Independently execute remote revocation BEFORE throwing any clearErr or localErr:
+      //   - Clear key (unless Worker reported staleClearIgnored=true)
+      //   - Turning AI off (even if Vault status check or new-key save failed!)
+      //   - Repeat disable (global_ai.enabled === false) with existing scope-matching pending revocations (carrying original gens!)
       let revocation = null;
-      if (isClearKey || (prevAiEnabled && !nextGlobalAi.enabled)) {
-        revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
-          onlyScope: DEFAULT_VAULT_SCOPE,
-          reason: isClearKey ? 'key-cleared' : 'ai-disabled',
-          expectedGens: Object.fromEntries(revokeGenMap),
-          alreadyPersistedPending: true,
-        });
+      if (isClearKey) {
+        revocation =
+          clearResult?.staleClearIgnored === true
+            ? { ok: true, skippedStale: true, revokedInstances: [], failedRevocations: [], unrevokedOffline: [] }
+            : await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+                onlyScope: DEFAULT_VAULT_SCOPE,
+                reason: 'key-cleared',
+                expectedGens: Object.fromEntries(revokeGenMap),
+                alreadyPersistedPending: true,
+              });
+      } else if (kvCommittedForSave) {
+        if (turningAiOff) {
+          revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+            onlyScope: DEFAULT_VAULT_SCOPE,
+            reason: 'ai-disabled',
+            expectedGens: Object.fromEntries(revokeGenMap),
+            alreadyPersistedPending: true,
+          });
+        } else if (nextGlobalAi && nextGlobalAi.enabled === false && hasPendingForScope(nextCfg, DEFAULT_VAULT_SCOPE)) {
+          const repeatPending = getPendingProfilesForScope(nextCfg, DEFAULT_VAULT_SCOPE);
+          revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+            onlyScope: DEFAULT_VAULT_SCOPE,
+            onlyProfileIds: repeatPending.profileIds,
+            reason: 'ai-disabled',
+            expectedGens: repeatPending.expectedGens,
+            alreadyPersistedPending: true,
+          });
+        }
       }
 
       if (clearErr) {
         throw new PluginError(clearErr.code, clearErr.message, { revocation, vaultResult: clearErr.result });
+      }
+      if (localErr) {
+        const origCode =
+          localErr instanceof PluginError
+            ? localErr.code
+            : (typeof localErr?.code === 'string' && localErr.code ? localErr.code : 'VAULT_ERROR');
+        const origMsg = localErr instanceof Error ? localErr.message : String(localErr);
+        const origDetails =
+          localErr instanceof PluginError && localErr.details && typeof localErr.details === 'object'
+            ? localErr.details
+            : {};
+        throw new PluginError(origCode, origMsg, {
+          ...origDetails,
+          ...(revocation ? { revocation } : {}),
+        });
       }
 
       let syncResult = null;
@@ -9832,6 +10728,7 @@ async function handleUiRpc(msg) {
         localSaved: true,
         global_ai: nextGlobalAi,
         keyConfigured,
+        ...(clearResult?.staleClearIgnored ? { staleClearIgnored: true } : {}),
         ...(revocation ? { revocation } : {}),
         ...(syncResult ? { sync: syncResult } : {}),
       });
@@ -9861,11 +10758,13 @@ async function handleUiRpc(msg) {
       const rawEffBase = params?.baseUrl !== undefined ? params.baseUrl : (ownerProf?.aiOverride?.baseUrl ?? '');
       const aiVal = validateMergedAiConfig({ provider: effProv, baseUrl: rawEffBase }, { apiKey });
       const effBase = aiVal.normalizedBaseUrl !== undefined ? aiVal.normalizedBaseUrl : String(rawEffBase || '').trim();
+      const entryClearSeq = getAiKeyPushGate(cfg, scope).clearSeq;
       const saved = await saveChatApiKeyWithFence({
         scope,
         apiKey,
         provider: effProv,
         baseUrl: effBase,
+        expectedEntryClearSeq: entryClearSeq,
       });
       bc?.postMessage({ type: 'vault-scopes-changed', scope });
       reply(true, saved.result);
@@ -9920,12 +10819,18 @@ async function handleUiRpc(msg) {
           result: null,
         };
       }
-      const revocation = await revokeHostManagedChatOnRunningProfiles(nextCfg, {
-        onlyScope: scope,
-        reason: 'key-cleared',
-        expectedGens: Object.fromEntries(clearGenMap),
-        alreadyPersistedPending: true,
-      });
+      if (!clearErr && clearResult?.staleClearIgnored !== true) {
+        await clearPendingClearOnKv(scope, nextClearSeq);
+      }
+      const revocation =
+        clearResult?.staleClearIgnored === true
+          ? { ok: true, skippedStale: true, revokedInstances: [], failedRevocations: [], unrevokedOffline: [] }
+          : await revokeHostManagedChatOnRunningProfiles(nextCfg, {
+              onlyScope: scope,
+              reason: 'key-cleared',
+              expectedGens: Object.fromEntries(clearGenMap),
+              alreadyPersistedPending: true,
+            });
       bc?.postMessage({ type: 'vault-scopes-changed', scope });
       if (clearErr) {
         throw new PluginError(clearErr.code, clearErr.message, { revocation, vaultResult: clearErr.result });

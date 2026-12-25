@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.7).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.8).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,8 +29,10 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.7';
+const PLUGIN_VERSION_DEFAULT = '0.5.8';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
+const WORKER_INSTANCE_ID = crypto.randomUUID();
+const liveInMemoryOpTokens = new Set();
 
 function isTestOverridesAllowed(rpcContext) {
   if (rpcContext?.fromStdio === true) {
@@ -1085,6 +1087,13 @@ async function readCnbRemoteSecretsFile({
     runGit(['init'], { cwd: workDir });
     runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
     runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${cleanBranch}`], { cwd: workDir });
+    const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
+    if (fetchedOid !== expectedOldOid) {
+      throw makeCodedError(
+        'BRANCH_OID_MISMATCH',
+        `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting secrets read.`,
+      );
+    }
     runGit(['checkout', '-B', cleanBranch, expectedOldOid], { cwd: workDir });
     const { targetPath } = resolveConfinedRepoFile(workDir, cleanFile);
     if (!fs.existsSync(targetPath)) {
@@ -1266,6 +1275,7 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
     : [];
   const force = Boolean(params?.force);
   const skipAnon = Boolean(readTestOverride(params, '_testSkipAnonymousCheck', false, rpcContext));
+  const beforePushHook = readTestOverride(params, '_testBeforePush', null, rpcContext);
   const remoteUrl = buildCnbRemoteUrl(secretsRepo, readTestOverride(params, '_testGitBaseUrl', '', rpcContext));
 
   if (!skipAnon) {
@@ -1292,6 +1302,13 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
       runGit(['init'], { cwd: workDir });
       runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
       runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${branch}`], { cwd: workDir });
+      const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
+      if (fetchedOid !== expectedOldOid) {
+        throw makeCodedError(
+          'BRANCH_OID_MISMATCH',
+          `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting secrets sync.`,
+        );
+      }
       runGit(['checkout', '-B', branch, expectedOldOid], { cwd: workDir });
     } else {
       fs.mkdirSync(workDir, { recursive: true });
@@ -1336,10 +1353,15 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
       ],
       { cwd: workDir },
     );
+    if (typeof beforePushHook === 'function') {
+      beforePushHook({ secretsRepo, secretsFile, branch, exactRef, expectedOldOid, hasRemoteBranch, workDir });
+    }
     if (hasRemoteBranch) {
-      runGit(['push', 'origin', `HEAD:${branch}`], { cwd: workDir });
+      // CAS push: refuses to recreate a deleted branch or overwrite concurrent commits!
+      runGit(['push', `--force-with-lease=${exactRef}:${expectedOldOid}`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
     } else {
-      runGit(['push', '-u', 'origin', branch], { cwd: workDir });
+      // CAS create-only push: succeeds ONLY if target branch still does not exist on remote!
+      runGit(['push', `--force-with-lease=${exactRef}:`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
     }
     return {
       ok: true,
@@ -1999,7 +2021,9 @@ async function withTrackedPendingInitOp({ pluginHome, scope, initOpId, generatio
     generation,
     leaseToken,
     kind,
+    workerInstanceId: WORKER_INSTANCE_ID,
   });
+  liveInMemoryOpTokens.add(started.opToken);
   let outcome = 'completed';
   try {
     return await fn();
@@ -2007,6 +2031,7 @@ async function withTrackedPendingInitOp({ pluginHome, scope, initOpId, generatio
     outcome = err?.code === 'PROXY_TIMEOUT' || /timed? ?out/i.test(String(err?.message || '')) ? 'timeout' : 'failed';
     throw err;
   } finally {
+    liveInMemoryOpTokens.delete(started.opToken);
     try {
       await vaultProvider.endInitOp({
         pluginHome,
@@ -2343,19 +2368,52 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
     }
     const persistenceMode = String(parsedResp?.persistence?.mode || '').trim().toLowerCase();
     const persistenceNotPersisted = parsedResp?.persistence?.persisted === false;
-    const respBootId =
-      typeof parsedResp?.modeBootId === 'string'
-        ? parsedResp.modeBootId.trim()
-        : typeof parsedResp?.runtimeMode?.modeBootId === 'string'
-          ? parsedResp.runtimeMode.modeBootId.trim()
-          : '';
-    const respEpoch =
-      typeof parsedResp?.modeEpoch === 'number' && Number.isSafeInteger(parsedResp.modeEpoch)
-        ? parsedResp.modeEpoch
-        : typeof parsedResp?.runtimeMode?.modeEpoch === 'number' && Number.isSafeInteger(parsedResp.runtimeMode.modeEpoch)
-          ? parsedResp.runtimeMode.modeEpoch
-          : null;
-    const versionReceiptMatches = respBootId === expectedBootId && respEpoch === expectedModeEpoch;
+    const topHasBoot = Boolean(
+      parsedResp && typeof parsedResp === 'object' && Object.prototype.hasOwnProperty.call(parsedResp, 'modeBootId') && parsedResp.modeBootId !== undefined,
+    );
+    const topHasEpoch = Boolean(
+      parsedResp && typeof parsedResp === 'object' && Object.prototype.hasOwnProperty.call(parsedResp, 'modeEpoch') && parsedResp.modeEpoch !== undefined,
+    );
+    const rmObj =
+      parsedResp?.runtimeMode && typeof parsedResp.runtimeMode === 'object' && !Array.isArray(parsedResp.runtimeMode)
+        ? parsedResp.runtimeMode
+        : null;
+    const rmHasBoot = Boolean(rmObj && Object.prototype.hasOwnProperty.call(rmObj, 'modeBootId') && rmObj.modeBootId !== undefined);
+    const rmHasEpoch = Boolean(rmObj && Object.prototype.hasOwnProperty.call(rmObj, 'modeEpoch') && rmObj.modeEpoch !== undefined);
+
+    const topBootValid = topHasBoot && typeof parsedResp.modeBootId === 'string' && parsedResp.modeBootId.trim().length > 0;
+    const topEpochValid =
+      topHasEpoch && typeof parsedResp.modeEpoch === 'number' && Number.isSafeInteger(parsedResp.modeEpoch) && parsedResp.modeEpoch >= 0;
+    const rmBootValid = rmHasBoot && typeof rmObj.modeBootId === 'string' && rmObj.modeBootId.trim().length > 0;
+    const rmEpochValid =
+      rmHasEpoch && typeof rmObj.modeEpoch === 'number' && Number.isSafeInteger(rmObj.modeEpoch) && rmObj.modeEpoch >= 0;
+
+    const topComplete = topBootValid && topEpochValid;
+    const rmComplete = rmBootValid && rmEpochValid;
+    const topPartial = (topHasBoot || topHasEpoch) && !topComplete;
+    const rmPartial = (rmHasBoot || rmHasEpoch) && !rmComplete;
+    const versionLayerConflict =
+      (topBootValid && rmBootValid && parsedResp.modeBootId.trim() !== rmObj.modeBootId.trim()) ||
+      (topEpochValid && rmEpochValid && parsedResp.modeEpoch !== rmObj.modeEpoch) ||
+      (topHasBoot && !topBootValid) ||
+      (topHasEpoch && !topEpochValid) ||
+      (rmHasBoot && !rmBootValid) ||
+      (rmHasEpoch && !rmEpochValid) ||
+      topPartial ||
+      rmPartial;
+
+    let respBootId = '';
+    let respEpoch = null;
+    if (!versionLayerConflict) {
+      if (topComplete) {
+        respBootId = parsedResp.modeBootId.trim();
+        respEpoch = parsedResp.modeEpoch;
+      } else if (rmComplete) {
+        respBootId = rmObj.modeBootId.trim();
+        respEpoch = rmObj.modeEpoch;
+      }
+    }
+    const versionReceiptMatches = !versionLayerConflict && respBootId === expectedBootId && respEpoch === expectedModeEpoch;
     const ok =
       status >= 200 &&
       status < 300 &&
@@ -2378,6 +2436,9 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
         if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
       } else if (persistenceMode !== 'memory' || !persistenceNotPersisted) {
         failureReason = `Gateway did not confirm persistence.mode='memory' and persisted=false (got mode='${persistenceMode || 'missing'}', persisted=${String(parsedResp?.persistence?.persisted)})`;
+        if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
+      } else if (versionLayerConflict) {
+        failureReason = `Gateway injection receipt has conflicting or partial modeBootId/modeEpoch across top-level and runtimeMode layers`;
         if (!failureCode) failureCode = 'WEAK_INJECTION_RECEIPT';
       } else {
         failureReason = `Gateway injection receipt version mismatch or missing (expected ${expectedBootId}@${expectedModeEpoch}, got ${respBootId || '<missing>'}@${respEpoch === null ? '<missing>' : respEpoch})`;
@@ -2578,6 +2639,22 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         scope: params?.scope,
       });
     }
+    case 'vault/acquire_kv_lock': {
+      return vaultProvider.acquireKvLock({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        waitMs: params?.waitMs,
+        ttlMs: params?.ttlMs,
+        lockId: params?.lockId || '',
+      });
+    }
+    case 'vault/release_kv_lock': {
+      return vaultProvider.releaseKvLock({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
+        dev: params?.dev,
+        ino: params?.ino,
+      });
+    }
     case 'vault/init_scope': {
       return vaultProvider.initVaultScope({
         pluginHome: params?.pluginHome ?? testPluginHome,
@@ -2596,6 +2673,7 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         createOnly: Boolean(params?.createOnly),
         allowOverwrite: Boolean(params?.allowOverwrite),
         resumeInit: Boolean(params?.resumeInit),
+        allowIdleHandover: Boolean(params?.allowIdleHandover),
         initJournal: params?.initJournal || null,
         pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
       });
@@ -2632,6 +2710,8 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         leaseToken: params?.leaseToken,
         kind: params?.kind || 'init_op',
         opToken: params?.opToken || '',
+        workerInstanceId: WORKER_INSTANCE_ID,
+        clientRequestId: params?.clientRequestId || '',
       });
     }
     case 'vault/end_init_op': {
@@ -2643,6 +2723,28 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         leaseToken: params?.leaseToken,
         opToken: params?.opToken || '',
         outcome: params?.outcome || 'completed',
+      });
+    }
+    case 'vault/mark_init_lease_draining': {
+      return vaultProvider.markInitLeaseDraining({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+      });
+    }
+    case 'vault/reconcile_init_op': {
+      return vaultProvider.reconcileInitOp({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+        clientRequestId: params?.clientRequestId || '',
+        opToken: params?.opToken || '',
+        workerInstanceId: WORKER_INSTANCE_ID,
+        activeInMemoryOpTokens: [...liveInMemoryOpTokens],
       });
     }
     case 'vault/update_init_journal': {
@@ -3027,6 +3129,8 @@ if (evaluateWorkerAutoStart()) {
 
 module.exports = {
   ALLOWED_CONFIG_KEYS,
+  WORKER_INSTANCE_ID,
+  liveInMemoryOpTokens,
   isCloudDiveGhostId,
   evaluateWorkerAutoStart,
   startServer,

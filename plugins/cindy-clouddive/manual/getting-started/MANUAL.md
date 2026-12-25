@@ -1,6 +1,6 @@
-# CloudDive Cindy 插件上手与配置指南 (v0.5.7 预览版 · 纯新用户零 CLI 3 步引导)
+# CloudDive Cindy 插件上手与配置指南 (v0.5.8 预览版 · 纯新用户零 CLI 3 步引导)
 
-CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.5.7`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据、全局 AI 模型密钥与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
+CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.5.8`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据、全局 AI 模型密钥与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
 
 ## 1. 强约束：一步直达云电脑与 CNB 严禁调用 `connect_account`
 
