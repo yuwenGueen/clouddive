@@ -21,18 +21,25 @@ sys.path.insert(0, str(RUNTIME_DIR))
 
 from automation import HandoffInterrupted
 from automation.browser_engine import (
+    BROWSER_FETCH_JS,
     BrowserEngine,
     ELEMENT_OVERLAY_PROBE_JS,
+    POINTER_INTERCEPT_DIAG_JS,
+    POINTER_POINT_DIAG_JS,
     SNAPSHOT_COLLECTOR_JS,
     WINDOW_METRICS_JS,
+    _JS_URL_SCRUBBER_HELPERS,
+    _compute_internal_page_key,
     _format_snapshot_lines,
     _is_page_crashed_error,
     _map_viewport_point_to_desktop,
     _map_viewport_rect_to_desktop,
     _normalize_url,
+    _sanitize_value_urls,
     _score_tab_match,
+    sanitize_urls_in_text,
 )
-from automation.daemon import AutomationDaemon
+from automation.daemon import AutomationDaemon, ReadOnlyControlClient
 from automation.desktop_engine import (
     DesktopEngine,
     draw_coordinate_grid,
@@ -2231,6 +2238,2051 @@ class TestAutomationUdsAndEngines(unittest.TestCase):
             self.assertEqual(len(engine._pending_dialogs), 0)
             self.assertEqual(len(engine._dialog_listener_pages), 0)
             self.assertEqual(len(engine._dialog_paused_tasks), 0)
+
+        asyncio.run(scenario())
+
+    def test_pointer_interception_classifier_js_and_inner_diag_before_dispose(self):
+        # 1. Execute POINTER_INTERCEPT_DIAG_JS & POINTER_POINT_DIAG_JS on simulated DOM trees in Node.js
+        node_script = (
+            "const diag = " + POINTER_INTERCEPT_DIAG_JS + ";\n"
+            "const pointDiag = " + POINTER_POINT_DIAG_JS + ";\n"
+            r"""
+function makeEl(tag, { attrs = {}, className = "", style = {}, rect = { left: 0, top: 0, right: 100, bottom: 40, width: 100, height: 40 }, parent = null, doc = null } = {}) {
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    className,
+    parentElement: parent,
+    isConnected: true,
+    ownerDocument: doc,
+    _style: { position: "static", zIndex: "auto", overflow: "visible", overflowX: "visible", overflowY: "visible", ...style },
+    _attrs: { ...attrs },
+    _rect: rect,
+    _children: [],
+    _rootNode: doc,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getBoundingClientRect() { return this._rect; },
+    getRootNode() { return this._rootNode || this.ownerDocument; },
+    querySelector() { return null; },
+    contains(other) {
+      let cur = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+      return false;
+    },
+  };
+  if (parent && Array.isArray(parent._children)) parent._children.push(el);
+  return el;
+}
+function makeEnv(hitRef, activeModals = []) {
+  const doc = {
+    documentElement: { nodeType: 1, tagName: "HTML" },
+    body: { nodeType: 1, tagName: "BODY" },
+    elementFromPoint: () => hitRef.current,
+    querySelectorAll: () => activeModals,
+  };
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: (n) => n._style || { position: "static", zIndex: "auto", overflow: "visible" },
+  };
+  doc.defaultView = win;
+  return { doc, win };
+}
+
+// Case A: Pure semantic modal dialog (NO full-screen fixed style, NO class-name heuristics)
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const target = makeEl("button", { doc, parent: doc.body });
+  const modal = makeEl("div", {
+    doc, parent: doc.body,
+    attrs: { role: "dialog", "aria-modal": "true", id: "secret_modal_999" },
+    style: { position: "absolute", zIndex: "2" },
+    rect: { left: 200, top: 100, right: 500, bottom: 300, width: 300, height: 200 },
+  });
+  hit.current = modal;
+  const r = diag(target);
+  if (r.category !== "pointer_intercepted_modal" || r.blockerTag !== "div" || r.blockerRole !== "dialog") {
+    throw new Error("Case A failed: " + JSON.stringify(r));
+  }
+}
+// Case B: Pure semantic non-modal container (overflow: hidden inside non-modal <main>, ZERO library class names)
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const mainArea = makeEl("main", { doc, parent: doc.body, style: { position: "relative" } });
+  const ov = makeEl("div", { doc, parent: mainArea, style: { position: "relative", overflow: "hidden", zIndex: "2" } });
+  const target = makeEl("button", { doc, parent: ov });
+  hit.current = ov;
+  const r = diag(target);
+  if (r.category !== "pointer_intercepted_non_modal" || r.blockerTag !== "div") {
+    throw new Error("Case B failed: " + JSON.stringify(r));
+  }
+}
+// Case B2 (P1-5): Explicit modal ancestor (aria-modal="true") > intermediate overflow:hidden > pointer-events:none target
+// Explicit modal evidence MUST win over intermediate non-modal container (NEVER return pointer_intercepted_non_modal!).
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const modalOuter = makeEl("div", { doc, parent: doc.body, attrs: { "aria-modal": "true", role: "dialog" }, style: { position: "fixed", zIndex: "100" } });
+  const innerOverflow = makeEl("div", { doc, parent: modalOuter, style: { position: "relative", overflow: "hidden", zIndex: "2" } });
+  const target = makeEl("button", { doc, parent: innerOverflow, style: { pointerEvents: "none" } });
+  hit.current = innerOverflow;
+  const r = diag(target);
+  if (r.category === "pointer_intercepted_non_modal" || r.category !== "pointer_intercepted_modal") {
+    throw new Error("Case B2 nested explicit modal failed: " + JSON.stringify(r));
+  }
+}
+// Case C: Nested interactive child control inside wrapper
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const target = makeEl("div", { doc, parent: doc.body, attrs: { role: "button" } });
+  const childBtn = makeEl("button", { doc, parent: target });
+  hit.current = childBtn;
+  const r = diag(target);
+  if (r.category !== "pointer_intercepted_non_modal" || r.blockerTag !== "button") {
+    throw new Error("Case C failed: " + JSON.stringify(r));
+  }
+}
+// Case D: Unlabeled floating absolute box -> unknown
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const target = makeEl("button", { doc, parent: doc.body });
+  const floating = makeEl("div", {
+    doc, parent: doc.body,
+    style: { position: "absolute", zIndex: "25" },
+    rect: { left: 0, top: 0, right: 180, bottom: 80, width: 180, height: 80 },
+  });
+  hit.current = floating;
+  const r = diag(target);
+  if (r.category !== "pointer_intercepted_unknown") {
+    throw new Error("Case D failed: " + JSON.stringify(r));
+  }
+}
+// Case E: Iframe target locally unblocked (hitSelf: true) -> top-level pointDiag detects <dialog open>
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const target = makeEl("button", { doc, parent: doc.body });
+  hit.current = target;
+  const r = diag(target);
+  if (!r.hitSelf || r.category !== "pointer_intercepted_unknown") {
+    throw new Error("Case E local failed: " + JSON.stringify(r));
+  }
+  const topHit = { current: null };
+  const topEnv = makeEnv(topHit);
+  const topDialog = makeEl("dialog", {
+    doc: topEnv.doc, parent: topEnv.doc.body,
+    attrs: { open: "" },
+    style: { position: "fixed", zIndex: "100" },
+    rect: { left: 100, top: 100, right: 500, bottom: 400, width: 400, height: 300 },
+  });
+  topHit.current = topDialog;
+  globalThis.document = topEnv.doc;
+  globalThis.window = topEnv.win;
+  const pr = pointDiag({ x: 50, y: 20 });
+  if (pr.category !== "pointer_intercepted_modal" || pr.blockerTag !== "dialog") {
+    throw new Error("Case E top failed: " + JSON.stringify(pr));
+  }
+}
+// Case F (P1-5): Shadow DOM cross-host modal (blocker inside shadow root whose host has aria-modal="true")
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const target = makeEl("button", { doc, parent: doc.body });
+  const modalHost = makeEl("my-dialog-host", {
+    doc, parent: doc.body,
+    attrs: { role: "dialog", "aria-modal": "true" },
+    style: { position: "fixed", zIndex: "20" },
+  });
+  const shadowRoot = { host: modalHost, elementFromPoint: () => innerPanel };
+  modalHost.shadowRoot = shadowRoot;
+  const innerPanel = makeEl("div", {
+    doc, parent: null,
+    style: { position: "relative" },
+  });
+  innerPanel._rootNode = shadowRoot;
+  hit.current = modalHost;
+  const r = diag(target);
+  if (r.category !== "pointer_intercepted_modal") {
+    throw new Error("Case F Shadow DOM cross-host modal failed: " + JSON.stringify(r));
+  }
+}
+// Case G (P1-5): aria-modal="true" ancestor directly blocking pointer-events:none child MUST classify as modal (NOT non_modal!)
+{
+  const hit = { current: null };
+  const { doc } = makeEnv(hit);
+  const modalAnc = makeEl("div", {
+    doc, parent: doc.body,
+    attrs: { "aria-modal": "true" },
+    style: { position: "fixed", zIndex: "50" },
+  });
+  const target = makeEl("button", { doc, parent: modalAnc });
+  hit.current = modalAnc;
+  const r = diag(target);
+  if (r.category !== "pointer_intercepted_modal") {
+    throw new Error("Case G aria-modal ancestor failed: " + JSON.stringify(r));
+  }
+}
+// Case H (P1-5): Permanent role=menu, inline combobox/listbox/tooltip, and large fixed workspace MUST NOT misclassify as modal
+{
+  for (const [label, opts] of [
+    ["permanent role=menu", { attrs: { role: "menu" }, style: { position: "fixed", zIndex: "30" } }],
+    ["inline combobox", { attrs: { role: "combobox" }, style: { position: "relative" } }],
+    ["inline listbox", { attrs: { role: "listbox" }, style: { position: "absolute", zIndex: "10" } }],
+    ["inline tooltip", { attrs: { role: "tooltip" }, style: { position: "absolute", zIndex: "50" } }],
+    ["large fixed workspace", { style: { position: "fixed", zIndex: "20" }, rect: { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 } }],
+    ["old class popcitylist without modal role", { className: "popcitylist", style: { position: "fixed", zIndex: "20" }, rect: { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 } }],
+  ]) {
+    const hit = { current: null };
+    const { doc } = makeEnv(hit, []); // NO active modal in doc
+    const target = makeEl("button", { doc, parent: doc.body });
+    const blocker = makeEl("div", { doc, parent: doc.body, ...opts });
+    hit.current = blocker;
+    const r = diag(target);
+    if (r.category === "pointer_intercepted_modal") {
+      throw new Error("Case H false modal for " + label + ": " + JSON.stringify(r));
+    }
+  }
+}
+console.log("DIAG_OK");
+"""
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("DIAG_OK", proc.stdout)
+
+        # 2. Verify inner diagnosis runs BEFORE finally disposes elem, zero auto-retry clicks,
+        #    iframe parent-frame fallback, and safe structured output (no raw DOM text / sensitive id).
+        async def scenario():
+            for diag_payload, expect_cat, expect_in, expect_not_in, is_iframe in [
+                (
+                    {"category": "pointer_intercepted_modal", "blockerTag": "div", "blockerRole": "dialog", "hitSelf": False, "localPoint": {"x": 50, "y": 20}},
+                    "pointer_intercepted_modal",
+                    "Escape",
+                    "secret_id_123",
+                    False,
+                ),
+                (
+                    {"category": "pointer_intercepted_non_modal", "blockerTag": "div", "blockerRole": "", "hitSelf": False, "localPoint": {"x": 50, "y": 20}},
+                    "pointer_intercepted_non_modal",
+                    "未发现弹窗",
+                    "Press Escape",
+                    False,
+                ),
+                (
+                    {"category": "pointer_intercepted_unknown", "blockerTag": "", "blockerRole": "", "hitSelf": False, "localPoint": {"x": 50, "y": 20}},
+                    "pointer_intercepted_unknown",
+                    "暂无法确认遮挡来源",
+                    "Press Escape",
+                    False,
+                ),
+                (
+                    {"category": "pointer_intercepted_unknown", "blockerTag": "", "blockerRole": "", "hitSelf": True, "localPoint": {"x": 30, "y": 15}},
+                    "pointer_intercepted_modal",
+                    "Escape",
+                    "secret_id_123",
+                    True,
+                ),
+            ]:
+                call_order = []
+                click_count = [0]
+
+                class _FakeElem:
+                    async def scroll_into_view_if_needed(self, timeout=4000):
+                        return None
+
+                    async def evaluate(self, script, *_a):
+                        if "POINTER_INTERCEPT" in script or "classifyBlocker" in script:
+                            call_order.append("diag_evaluate")
+                            return diag_payload
+                        return ""
+
+                    async def click(self, button="left", timeout=4000):
+                        click_count[0] += 1
+                        call_order.append("click")
+                        raise TimeoutError(
+                            'ElementHandle.click: Timeout 1680ms exceeded.\n'
+                            '<div id="secret_id_123">Private DOM Text</div> intercepts pointer events'
+                        )
+
+                    async def dispose(self):
+                        call_order.append("dispose")
+
+                class _FakeFrame:
+                    def is_detached(self):
+                        return False
+
+                    async def frame_element(self):
+                        class _FE:
+                            async def evaluate(self, *_a):
+                                return {"x": 100, "y": 200, "width": 400, "height": 300}
+                            async def dispose(self):
+                                return None
+                        return _FE()
+
+                class _FakePage:
+                    url = "https://dev.example.test:8443/app#/board?token=secret-q"
+                    main_frame = object()
+
+                    def is_closed(self):
+                        return False
+
+                    async def evaluate(self, script, arg=None):
+                        if "classifyBlocker" in script and isinstance(arg, dict):
+                            call_order.append("top_point_diag")
+                            return {"category": "pointer_intercepted_modal", "blockerTag": "div", "blockerRole": "dialog"}
+                        return None
+
+                class _FakeCtx:
+                    def __init__(self, p):
+                        self.pages = [p]
+
+                class _FakeBrowser:
+                    def is_connected(self):
+                        return True
+
+                page = _FakePage()
+                child_frame = _FakeFrame() if is_iframe else page.main_frame
+                engine = BrowserEngine()
+                engine._browser = _FakeBrowser()
+                engine._context = _FakeCtx(page)
+                engine._active_page = page
+
+                async def _fake_resolve(_page, _args, deadline=None):
+                    return _FakeElem(), "ref:7", child_frame
+
+                engine._resolve_element_handle = _fake_resolve
+                res = await engine.dispatch({"action": "click", "ref": 7, "timeout_ms": 1800})
+                self.assertEqual(res["exitCode"], 1)
+                self.assertEqual(click_count[0], 1, "Zero auto-retry click must be enforced")
+                self.assertEqual(call_order[0], "click")
+                self.assertEqual(call_order[1], "diag_evaluate", "Diagnosis must run BEFORE finally disposes elem")
+                self.assertEqual(call_order[-1], "dispose", "finally must still dispose elem")
+                if is_iframe:
+                    self.assertIn("top_point_diag", call_order)
+                    self.assertLess(call_order.index("top_point_diag"), call_order.index("dispose"))
+                r = res["result"]
+                self.assertEqual(r.get("errorCategory"), expect_cat)
+                self.assertIsNotNone(r.get("timeoutMs"))
+                self.assertGreaterEqual(r.get("timeoutMs"), 100)
+                self.assertLessEqual(r.get("timeoutMs"), 1800)
+                self.assertEqual(r.get("clickStrategy"), "standard")
+                self.assertTrue(str(r.get("pageKey", "")).startswith("pk_"))
+                self.assertNotIn("secret-q", r.get("pageKey", ""))
+                self.assertIn(expect_in, r["error"])
+                self.assertNotIn(expect_not_in, r["error"])
+                self.assertNotIn("Private DOM Text", r["error"])
+
+        asyncio.run(scenario())
+
+        # 3. Internal pageKey distinguishes dev/test, port, SPA route, tab; strips query params
+        k_dev = _compute_internal_page_key("t1", "https://dev.example.test:8443/app#/inbox?token=aaa")
+        k_dev_q2 = _compute_internal_page_key("t1", "https://dev.example.test:8443/app#/inbox?token=bbb")
+        k_test = _compute_internal_page_key("t1", "https://test.example.test:8443/app#/inbox?token=aaa")
+        k_port = _compute_internal_page_key("t1", "https://dev.example.test:9443/app#/inbox?token=aaa")
+        k_spa = _compute_internal_page_key("t1", "https://dev.example.test:8443/app#/settings?token=aaa")
+        k_tab2 = _compute_internal_page_key("t2", "https://dev.example.test:8443/app#/inbox?token=aaa")
+        self.assertEqual(k_dev, k_dev_q2)
+        self.assertEqual(len({k_dev, k_test, k_port, k_spa, k_tab2}), 5)
+        for key in (k_dev, k_test, k_port, k_spa, k_tab2):
+            self.assertTrue(key.startswith("pk_"))
+            self.assertNotIn("example.test", key)
+            self.assertNotIn("token", key)
+
+    def test_dispatch_lock_wait_takeover_and_fail_closed_control_verification(self):
+        async def scenario():
+            # A. Real BrowserEngine.dispatch lock-wait takeover MUST map to 125/409 (never escape uncaught!)
+            engine = BrowserEngine()
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _hold_lock():
+                async with engine._lock:
+                    entered.set()
+                    await release.wait()
+
+            holder = asyncio.create_task(_hold_lock())
+            await entered.wait()
+
+            async def _takeover_check(_rev):
+                raise HandoffInterrupted("Human took over while waiting for lock.")
+
+            waiter = asyncio.create_task(engine.dispatch({"action": "url"}, control_check=_takeover_check, revision=0))
+            await asyncio.sleep(0.03)
+            release.set()
+            await holder
+            resp = await waiter
+            self.assertEqual(resp["exitCode"], 125)
+            self.assertTrue(resp["handoff"])
+            self.assertTrue(resp["result"]["handoff"])
+
+            # B. AutomationDaemon.dispatch_rpc MUST explicitly map HandoffInterrupted to 125/409 (never -32000!)
+            class _RaisingEngine:
+                connected = True
+                display = ":99"
+
+                async def detach(self):
+                    return {"ok": True}
+
+                async def dispatch(self, args, control_check=None, revision=None):
+                    raise HandoffInterrupted("Direct HandoffInterrupted escape")
+
+            with tempfile.TemporaryDirectory(prefix="cd-ctrl-fc-") as tmp:
+                run_dir = Path(tmp)
+                auto_sock = run_dir / "automation.sock"
+                missing_ctrl_sock = run_dir / "missing-control.sock"
+                daemon_raise = AutomationDaemon(
+                    auto_sock,
+                    control_sock_path=missing_ctrl_sock,
+                    browser_engine=_RaisingEngine(),
+                    desktop_engine=_RaisingEngine(),
+                )
+                rpc_out = await daemon_raise.dispatch_rpc(
+                    {"jsonrpc": "2.0", "id": 7, "method": "browser.execute", "params": {"revision": 0, "args": {"action": "url"}}}
+                )
+                self.assertNotIn("error", rpc_out, "HandoffInterrupted must never map to JSON-RPC -32000")
+                self.assertEqual(rpc_out["result"]["exitCode"], 125)
+                self.assertTrue(rpc_out["result"]["handoff"])
+
+                # C. ReadOnlyControlClient fail-closed checks: missing/invalid revision, missing/EOF/refused socket, stale rev
+                client_missing = ReadOnlyControlClient(missing_ctrl_sock)
+                for bad_rev in (None, "", "null", -1, True, "abc"):
+                    with self.assertRaises(HandoffInterrupted):
+                        await client_missing.verify(bad_rev)
+                # Valid rev=0 but missing socket -> MUST fail-closed with HandoffInterrupted!
+                with self.assertRaises(HandoffInterrupted):
+                    await client_missing.verify(0)
+
+                # Socket that accepts and immediately closes (empty response) -> MUST fail-closed!
+                eof_sock = run_dir / "eof-control.sock"
+
+                async def _eof_handler(_r, w):
+                    w.close()
+                    await w.wait_closed()
+
+                eof_srv = await asyncio.start_unix_server(_eof_handler, path=str(eof_sock))
+                try:
+                    with self.assertRaises(HandoffInterrupted):
+                        await ReadOnlyControlClient(eof_sock).verify(0)
+                finally:
+                    eof_srv.close()
+                    await eof_srv.wait_closed()
+
+                # Socket returning valid JSON with revision mismatch -> MUST fail-closed!
+                stale_sock = run_dir / "stale-control.sock"
+
+                async def _stale_handler(r, w):
+                    await r.readline()
+                    w.write((json.dumps({"allowed": True, "userControl": False, "revision": 2}) + "\n").encode("utf-8"))
+                    await w.drain()
+                    w.close()
+                    await w.wait_closed()
+
+                stale_srv = await asyncio.start_unix_server(_stale_handler, path=str(stale_sock))
+                try:
+                    with self.assertRaises(HandoffInterrupted):
+                        await ReadOnlyControlClient(stale_sock).verify(0)
+                    # Exact match rev=2 succeeds
+                    await ReadOnlyControlClient(stale_sock).verify(2)
+                finally:
+                    stale_srv.close()
+                    await stale_srv.wait_closed()
+
+                # Daemon end-to-end with real BrowserEngine when revision is missing/None -> returns 125, never -32000
+                good_sock = run_dir / "good-control.sock"
+
+                async def _good_handler(r, w):
+                    line = (await r.readline()).decode("utf-8").strip()
+                    rev_tok = line[6:].strip() if line.startswith("CHECK ") else ""
+                    ok = rev_tok == "0"
+                    w.write((json.dumps({"allowed": ok, "userControl": False, "revision": 0}) + "\n").encode("utf-8"))
+                    await w.drain()
+                    w.close()
+                    await w.wait_closed()
+
+                good_srv = await asyncio.start_unix_server(_good_handler, path=str(good_sock))
+                daemon_real = AutomationDaemon(
+                    run_dir / "auto2.sock",
+                    control_sock_path=good_sock,
+                    browser_engine=BrowserEngine(run_dir=run_dir),
+                    desktop_engine=DesktopEngine(run_dir=run_dir),
+                )
+                try:
+                    no_rev_rpc = await daemon_real.dispatch_rpc(
+                        {"jsonrpc": "2.0", "id": 9, "method": "browser.execute", "params": {"args": {"action": "url"}}}
+                    )
+                    self.assertNotIn("error", no_rev_rpc)
+                    self.assertEqual(no_rev_rpc["result"]["exitCode"], 125)
+                    self.assertTrue(no_rev_rpc["result"]["handoff"])
+                finally:
+                    good_srv.close()
+                    await good_srv.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_p0_p1_p2_review_fixes_dual_tab_deadline_crash_timeout_and_daemon(self):
+        async def scenario():
+            from runtime.automation.browser_engine import _is_page_crashed_error
+            from runtime.automation.daemon import _parse_required_revision
+
+            # 1. P0-1: Real dual-tab BrowserEngine read-only foreground probe NEVER mutates _active_page,
+            #    NEVER creates/wakes pages, NEVER dismisses Tab 1's pending dialog, and checks single-tab focus.
+            class _DualTabPage:
+                def __init__(self, url: str, title: str, *, visible: bool = False, focused: bool = False):
+                    self.url = url
+                    self._title = title
+                    self.visible = visible
+                    self.focused = focused
+                    self.front_calls = 0
+                    self.eval_calls = 0
+                    self.close_calls = 0
+                    self.goto_calls = []
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return self._title
+
+                async def bring_to_front(self):
+                    self.front_calls += 1
+
+                async def close(self):
+                    self.close_calls += 1
+
+                async def goto(self, url, **_kw):
+                    self.goto_calls.append(url)
+                    self.url = url
+
+                async def evaluate(self, script, *args):
+                    self.eval_calls += 1
+                    if "visibilityState" in str(script):
+                        return {"visible": self.visible, "focused": self.visible and self.focused}
+                    return None
+
+            class _FakeDialog:
+                def __init__(self):
+                    self.dismissed = False
+                    self.accepted = False
+
+                async def dismiss(self):
+                    self.dismissed = True
+
+                async def accept(self, *_a):
+                    self.accepted = True
+
+            tab0 = _DualTabPage("https://app.example.test/work", "Work App", visible=False, focused=False)
+            tab1 = _DualTabPage("https://docs.example.test/draft-unsaved", "Unsaved Draft", visible=True, focused=True)
+            new_page_calls = [0]
+
+            class _FakeCtx:
+                def __init__(self, pages):
+                    self.pages = pages
+
+                async def new_page(self):
+                    new_page_calls[0] += 1
+                    return _DualTabPage("about:blank", "")
+
+            class _FakeBrowser:
+                def __init__(self, ok=True):
+                    self._ok = ok
+
+                def is_connected(self):
+                    return self._ok
+
+            eng = BrowserEngine()
+            eng._browser = _FakeBrowser(True)
+            eng._context = _FakeCtx([tab0, tab1])
+            eng._active_page = tab0
+            x11_win = {"title": "Unsaved Draft - Google Chrome"}
+
+            async def _fake_x11():
+                return x11_win["title"]
+
+            eng._get_x11_active_window_title = _fake_x11  # type: ignore[method-assign]
+
+            # (a) Tab 1 focused while _active_page is Tab 0 -> probe reports Tab 1 tabId, NEVER mutates _active_page!
+            p_res = await eng.dispatch({"action": "url", "observe_current": True, "foreground_probe": True})
+            self.assertEqual(p_res["exitCode"], 0)
+            pr = p_res["result"]
+            self.assertIs(eng._active_page, tab0, "Read-only foreground probe must NEVER mutate _active_page")
+            self.assertEqual(new_page_calls[0], 0)
+            self.assertEqual(tab0.front_calls, 0)
+            self.assertEqual(tab1.front_calls, 0)
+            self.assertEqual(tab1.url, "https://docs.example.test/draft-unsaved")
+            self.assertTrue(pr["foregroundKnown"])
+            self.assertTrue(pr["browserFocused"])
+            self.assertNotEqual(pr["tabId"], pr["activeTabId"])
+            self.assertEqual(pr["url"], "https://docs.example.test/draft-unsaved")
+
+            # (b) Tab 1 has a pending JS dialog -> probe MUST NOT evaluate Tab 1 or dismiss dialog, returns pendingDialogTabIds!
+            dlg = _FakeDialog()
+            eng._pending_dialogs[tab1] = {"dialog": dlg, "type": "confirm", "message": "Leave unsaved draft?", "defaultValue": ""}
+            tab1_evals_before = tab1.eval_calls
+            p_dlg = await eng.dispatch({"action": "url", "observe_current": True, "foreground_probe": True})
+            self.assertEqual(p_dlg["exitCode"], 0)
+            self.assertFalse(p_dlg["result"]["foregroundKnown"])
+            self.assertFalse(p_dlg["result"]["browserFocused"])
+            self.assertEqual(p_dlg["result"]["foregroundReason"], "pending_dialog")
+            self.assertEqual(p_dlg["result"]["pendingDialogTabIds"], [eng._get_page_tab_id(tab1)])
+            self.assertFalse(dlg.dismissed)
+            self.assertEqual(tab1.eval_calls, tab1_evals_before, "Must NOT evaluate a dialog-blocked tab")
+            self.assertIs(eng._active_page, tab0)
+            eng._pending_dialogs.clear()
+
+            # (c) Single tab unfocused -> MUST NOT assume 1 tab == focused!
+            single_tab = _DualTabPage("https://app.example.test/solo", "Solo", visible=True, focused=False)
+            eng._context = _FakeCtx([single_tab])
+            eng._active_page = single_tab
+            x11_win["title"] = ""
+            p_solo = await eng.dispatch({"action": "url", "observe_current": True, "foreground_probe": True})
+            self.assertFalse(p_solo["result"]["foregroundKnown"])
+            self.assertFalse(p_solo["result"]["browserFocused"])
+            self.assertEqual(p_solo["result"]["foregroundReason"], "no_focused_tab")
+
+            # (d) Terminal window in front -> non_browser_window
+            single_tab.focused = True
+            x11_win["title"] = "Terminal - /workspace"
+            p_term = await eng.dispatch({"action": "url", "observe_current": True, "foreground_probe": True})
+            self.assertFalse(p_term["result"]["foregroundKnown"])
+            self.assertFalse(p_term["result"]["browserFocused"])
+            self.assertEqual(p_term["result"]["foregroundReason"], "non_browser_window")
+
+            # (e) Disconnected browser -> NEVER connects or creates pages on foreground_probe!
+            connect_calls = [0]
+            eng_disc = BrowserEngine()
+
+            async def _forbid_connect():
+                connect_calls[0] += 1
+                raise AssertionError("foreground_probe must not wake/connect browser")
+
+            eng_disc._ensure_connected = _forbid_connect  # type: ignore[method-assign]
+            p_disc = await eng_disc.dispatch({"action": "url", "observe_current": True, "foreground_probe": True})
+            self.assertEqual(connect_calls[0], 0)
+            self.assertFalse(p_disc["result"]["foregroundKnown"])
+            self.assertEqual(p_disc["result"]["foregroundReason"], "browser_disconnected")
+
+            # (f) P0-1: Two focused tabs both titled "Work" (same title, tied score) -> MUST return foregroundKnown: False!
+            amb_tab0 = _DualTabPage("https://app.example.test/work-a", "Work", visible=True, focused=True)
+            amb_tab1 = _DualTabPage("https://app.example.test/work-b", "Work", visible=True, focused=True)
+            eng_amb = BrowserEngine()
+            eng_amb._browser = _FakeBrowser(True)
+            eng_amb._context = _FakeCtx([amb_tab0, amb_tab1])
+            eng_amb._active_page = amb_tab0
+
+            async def _amb_x11():
+                return "Work - Google Chrome"
+
+            eng_amb._get_x11_active_window_title = _amb_x11  # type: ignore[method-assign]
+            p_amb = await eng_amb.dispatch({"action": "url", "observe_current": True, "foreground_probe": True})
+            self.assertEqual(p_amb["exitCode"], 0)
+            self.assertFalse(p_amb["result"]["foregroundKnown"])
+            self.assertFalse(p_amb["result"]["browserFocused"])
+            self.assertEqual(p_amb["result"]["foregroundReason"], "ambiguous_focus")
+
+            # (g) P0-1: Atomic protected `open` (`expectedTabId` + `requireSafeNavigation`) rejects post-probe
+            #     tab switch OR confirm dialog with ZERO navigation (`goto_calls == []`) and ZERO dialog dismiss!
+            prot_tab0 = _DualTabPage("https://app.example.test/work", "Work", visible=False, focused=False)
+            prot_tab1 = _DualTabPage("https://docs.example.test/unsaved", "Unsaved", visible=True, focused=True)
+            eng_prot = BrowserEngine()
+            eng_prot._browser = _FakeBrowser(True)
+            eng_prot._context = _FakeCtx([prot_tab0, prot_tab1])
+            eng_prot._active_page = prot_tab0
+            prot_tab0_id = eng_prot._get_page_tab_id(prot_tab0)
+            prot_x11 = {"title": "Unsaved - Google Chrome"}
+
+            async def _prot_x11():
+                return prot_x11["title"]
+
+            eng_prot._get_x11_active_window_title = _prot_x11  # type: ignore[method-assign]
+            # Tab switched to prot_tab1 after probe -> ZERO goto, ZERO dismiss!
+            res_sw = await eng_prot.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": prot_tab0_id,
+                "requireSafeNavigation": True,
+            })
+            self.assertEqual(res_sw["exitCode"], 1)
+            self.assertEqual(res_sw["result"]["errorCategory"], "cross_tab_guard")
+            self.assertEqual(prot_tab0.goto_calls, [])
+            self.assertEqual(prot_tab1.goto_calls, [])
+
+            # Confirm dialog appears on prot_tab0 -> ZERO goto, ZERO dialog dismiss!
+            prot_tab0.visible, prot_tab0.focused = True, True
+            prot_tab1.visible, prot_tab1.focused = False, False
+            prot_x11["title"] = "Work - Google Chrome"
+            prot_dlg = _FakeDialog()
+            eng_prot._pending_dialogs[prot_tab0] = {
+                "dialog": prot_dlg, "type": "confirm", "message": "Unsaved changes?", "defaultValue": "",
+            }
+            res_dlg = await eng_prot.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": prot_tab0_id,
+                "requireSafeNavigation": True,
+            })
+            self.assertEqual(res_dlg["exitCode"], 1)
+            self.assertEqual(res_dlg["result"]["errorCategory"], "cross_tab_guard")
+            self.assertEqual(prot_tab0.goto_calls, [])
+            self.assertEqual(prot_tab0.front_calls, 0)
+            self.assertFalse(prot_dlg.dismissed, "Protected open must NEVER dismiss pending confirm dialog")
+            eng_prot._pending_dialogs.clear()
+
+            # (g2) P0-1: User switches focus to tab1 DURING title() read in protected open ->
+            #      post-title live re-verification on bound target_page rejects with 0 goto / 0 bring_to_front / 0 dismiss!
+            class _SwitchDuringTitlePage(_DualTabPage):
+                def __init__(self, url, title, peer_ref, **kw):
+                    super().__init__(url, title, **kw)
+                    self._peer_ref = peer_ref
+
+                async def title(self):
+                    # Simulate user switching focus to tab1 right while title() is awaited!
+                    self.focused = False
+                    self._peer_ref[0].focused = True
+                    return self._title
+
+            peer_holder: list[Any] = [None]
+            race_tab0 = _SwitchDuringTitlePage("https://app.example.test/work", "Work", peer_holder, visible=True, focused=True)
+            race_tab1 = _DualTabPage("https://docs.example.test/unsaved", "Other", visible=True, focused=True)
+            peer_holder[0] = race_tab1
+            eng_race = BrowserEngine()
+            eng_race._browser = _FakeBrowser(True)
+            eng_race._context = _FakeCtx([race_tab0, race_tab1])
+            eng_race._active_page = race_tab0
+            race_tab0_id = eng_race._get_page_tab_id(race_tab0)
+
+            async def _race_x11():
+                return "Work - Google Chrome"
+
+            eng_race._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            res_race = await eng_race.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": race_tab0_id,
+                "requireSafeNavigation": True,
+            })
+            self.assertEqual(res_race["exitCode"], 1)
+            self.assertIn(res_race["result"]["errorCategory"], ("cross_tab_guard", "foreground_uncertain"))
+            self.assertEqual(race_tab0.goto_calls, [])
+            self.assertEqual(race_tab1.goto_calls, [])
+            self.assertEqual(race_tab0.front_calls, 0)
+            self.assertEqual(race_tab1.front_calls, 0)
+
+            # (g3) P0-1: Protected open hitting Target closed MUST NOT create a new tab / retry!
+            class _ClosedGotoPage(_DualTabPage):
+                async def goto(self, url, **_kw):
+                    self.goto_calls.append(url)
+                    raise RuntimeError("Target closed")
+
+            tc_tab = _ClosedGotoPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            tc_new_pages = [0]
+
+            class _TcCtx(_FakeCtx):
+                async def new_page(self):
+                    tc_new_pages[0] += 1
+                    return _DualTabPage("about:blank", "")
+
+            eng_tc = BrowserEngine()
+            eng_tc._browser = _FakeBrowser(True)
+            eng_tc._context = _TcCtx([tc_tab])
+            eng_tc._active_page = tc_tab
+            tc_tab_id = eng_tc._get_page_tab_id(tc_tab)
+            eng_tc._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            res_tc = await eng_tc.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": tc_tab_id,
+                "requireSafeNavigation": True,
+            })
+            self.assertEqual(res_tc["exitCode"], 1)
+            self.assertEqual(len(tc_tab.goto_calls), 1, "Protected open must attempt goto on original tab exactly once (0 replay)")
+            self.assertIn("Target closed", str(res_tc["result"].get("error") or ""), "Must preserve literal Target closed error")
+            self.assertEqual(tc_new_pages[0], 0, "Protected open hitting Target closed must NEVER create a new tab")
+            self.assertEqual(tc_tab.front_calls, 0)
+
+            # (g4) P0-1: `tabs` with foreground_probe when browser has 0 pages (or disconnected) -> ZERO new_page / ZERO connect!
+            empty_new_pages = [0]
+
+            class _EmptyCtx(_FakeCtx):
+                async def new_page(self):
+                    empty_new_pages[0] += 1
+                    return _DualTabPage("about:blank", "")
+
+            eng_empty_tabs = BrowserEngine()
+            eng_empty_tabs._browser = _FakeBrowser(True)
+            eng_empty_tabs._context = _EmptyCtx([])
+            res_empty_tabs = await eng_empty_tabs.dispatch({"action": "tabs", "foreground_probe": True})
+            self.assertEqual(res_empty_tabs["exitCode"], 0)
+            self.assertEqual(empty_new_pages[0], 0, "tabs with foreground_probe must NEVER create pages when 0 pages exist")
+            self.assertEqual(res_empty_tabs["result"]["tabs"], [])
+            self.assertFalse(res_empty_tabs["result"]["foregroundKnown"])
+
+            # (g5) P0-1: Non-target pages probed FIRST, target_page LAST -> focus switch to t2 while waiting on slow t3
+            #      MUST be caught by final t1 probe (0 goto, 0 dismiss)!
+            class _SlowPeerPage(_DualTabPage):
+                def __init__(self, url, title, on_probe, **kw):
+                    super().__init__(url, title, **kw)
+                    self._on_probe = on_probe
+
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        await asyncio.sleep(0.02)
+                        self._on_probe()
+                    return await super().evaluate(script, *args)
+
+            sw_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            sw_t2 = _DualTabPage("https://docs.example.test/other", "Other", visible=False, focused=False)
+
+            def _switch_during_t3():
+                sw_t1.focused = False
+                sw_t2.focused = True
+                sw_t2.visible = True
+
+            sw_t3 = _SlowPeerPage("https://bg.example.test/slow", "Slow", _switch_during_t3, visible=False, focused=False)
+            eng_slow_peer = BrowserEngine()
+            eng_slow_peer._browser = _FakeBrowser(True)
+            eng_slow_peer._context = _FakeCtx([sw_t1, sw_t2, sw_t3])
+            eng_slow_peer._active_page = sw_t1
+            sw_t1_id = eng_slow_peer._get_page_tab_id(sw_t1)
+            eng_slow_peer._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            res_slow_peer = await eng_slow_peer.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": sw_t1_id,
+                "requireSafeNavigation": True,
+            })
+            self.assertEqual(res_slow_peer["exitCode"], 1)
+            self.assertIn(res_slow_peer["result"]["errorCategory"], ("cross_tab_guard", "foreground_uncertain"))
+            self.assertEqual(sw_t1.goto_calls, [])
+            self.assertEqual(sw_t2.goto_calls, [])
+
+            # (g7) P0-1: Focus switch `t1 -> t2` AND newly spawned focused `t3` DURING the 2nd `control_check` wait
+            #      (while `control_check` still returns authorized!) MUST BOTH be rejected by post-control_check live scan
+            #      against original `initial_page_ids` baseline -> 0 goto, 0 dismiss, 0 bring_to_front!
+            cc_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            cc_t2 = _DualTabPage("https://docs.example.test/other", "Other", visible=False, focused=False)
+            eng_cc_sw = BrowserEngine()
+            eng_cc_sw._browser = _FakeBrowser(True)
+            eng_cc_sw._context = _FakeCtx([cc_t1, cc_t2])
+            eng_cc_sw._active_page = cc_t1
+            cc_t1_id = eng_cc_sw._get_page_tab_id(cc_t1)
+            eng_cc_sw._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            cc_calls_sw = [0]
+
+            async def _cc_switch_on_second(_rev):
+                cc_calls_sw[0] += 1
+                if cc_calls_sw[0] == 2:
+                    await asyncio.sleep(0.01)
+                    # Focus switches t1 -> t2 during 2nd control_check, while control_check still returns authorized!
+                    cc_t1.focused = False
+                    cc_t2.focused = True
+                    cc_t2.visible = True
+
+            res_cc_sw = await eng_cc_sw.dispatch(
+                {
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": cc_t1_id,
+                    "requireSafeNavigation": True,
+                },
+                control_check=_cc_switch_on_second,
+                revision=7,
+            )
+            self.assertEqual(cc_calls_sw[0], 2)
+            self.assertEqual(res_cc_sw["exitCode"], 1)
+            self.assertIn(res_cc_sw["result"]["errorCategory"], ("cross_tab_guard", "foreground_uncertain"))
+            self.assertEqual(cc_t1.goto_calls, [])
+            self.assertEqual(cc_t2.goto_calls, [])
+            self.assertEqual(cc_t1.front_calls, 0)
+            self.assertEqual(cc_t2.front_calls, 0)
+
+            # Second negative case: a newly spawned focused `t3` (with NO dialog!) appears DURING 2nd `control_check` wait
+            # (while `control_check` returns authorized!) — must NOT be absorbed into verified baseline -> 0 goto, 0 bring_to_front!
+            cc2_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            cc2_t2 = _DualTabPage("https://docs.example.test/other", "Other", visible=False, focused=False)
+            cc2_t3 = _DualTabPage("https://bank.example.test/pay", "Pay", visible=True, focused=True)
+            cc2_ctx = _FakeCtx([cc2_t1, cc2_t2])
+            eng_cc_t3 = BrowserEngine()
+            eng_cc_t3._browser = _FakeBrowser(True)
+            eng_cc_t3._context = cc2_ctx
+            eng_cc_t3._active_page = cc2_t1
+            cc2_t1_id = eng_cc_t3._get_page_tab_id(cc2_t1)
+            eng_cc_t3._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            cc_calls_t3 = [0]
+
+            async def _cc_spawn_t3_on_second(_rev):
+                cc_calls_t3[0] += 1
+                if cc_calls_t3[0] == 2:
+                    await asyncio.sleep(0.01)
+                    # Pure new focused t3 (NO dialog!) appears during 2nd control_check, while control_check still returns authorized!
+                    cc2_ctx.pages.append(cc2_t3)
+
+            res_cc_t3 = await eng_cc_t3.dispatch(
+                {
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": cc2_t1_id,
+                    "requireSafeNavigation": True,
+                },
+                control_check=_cc_spawn_t3_on_second,
+                revision=8,
+            )
+            self.assertEqual(cc_calls_t3[0], 2)
+            self.assertEqual(res_cc_t3["exitCode"], 1)
+            self.assertEqual(res_cc_t3["result"]["errorCategory"], "cross_tab_guard")
+            self.assertEqual(cc2_t1.goto_calls, [])
+            self.assertEqual(cc2_t2.goto_calls, [])
+            self.assertEqual(cc2_t3.goto_calls, [])
+            self.assertEqual(cc2_t1.front_calls, 0)
+            self.assertEqual(cc2_t3.front_calls, 0)
+
+            # Third negative case: confirm dialog pops on peer tab DURING 2nd `control_check` wait -> 0 goto, 0 dismiss, 0 bring_to_front!
+            cc3_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            cc3_t2 = _DualTabPage("https://docs.example.test/other", "Other", visible=False, focused=False)
+            cc3_dlg = _FakeDialog()
+            eng_cc_dlg = BrowserEngine()
+            eng_cc_dlg._browser = _FakeBrowser(True)
+            eng_cc_dlg._context = _FakeCtx([cc3_t1, cc3_t2])
+            eng_cc_dlg._active_page = cc3_t1
+            cc3_t1_id = eng_cc_dlg._get_page_tab_id(cc3_t1)
+            eng_cc_dlg._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            cc_calls_dlg = [0]
+
+            async def _cc_pop_dialog_on_second(_rev):
+                cc_calls_dlg[0] += 1
+                if cc_calls_dlg[0] == 2:
+                    await asyncio.sleep(0.01)
+                    eng_cc_dlg._pending_dialogs[cc3_t2] = {"dialog": cc3_dlg, "type": "confirm", "message": "Keep?"}
+
+            res_cc_dlg = await eng_cc_dlg.dispatch(
+                {
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": cc3_t1_id,
+                    "requireSafeNavigation": True,
+                },
+                control_check=_cc_pop_dialog_on_second,
+                revision=9,
+            )
+            self.assertEqual(cc_calls_dlg[0], 2)
+            self.assertEqual(res_cc_dlg["exitCode"], 1)
+            self.assertEqual(res_cc_dlg["result"]["errorCategory"], "cross_tab_guard")
+            self.assertEqual(cc3_t1.goto_calls, [])
+            self.assertEqual(cc3_t2.goto_calls, [])
+            self.assertEqual(cc3_dlg.dismissed, 0)
+            self.assertEqual(cc3_t1.front_calls, 0)
+            self.assertEqual(cc3_t2.front_calls, 0)
+
+            # (g8) P0-1 Python 3.11 fallback (no asyncio.Task eager_start):
+            # Force asyncio.Task(..., eager_start=True) to raise TypeError just like Python 3.11,
+            # and schedule an external event-loop callback right before `create_task` switches focus `t1 -> t2`
+            # (WITHOUT changing `_active_page` or page set). Final scan inside `_protected_goto_coro` catches it!
+            py311_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            py311_t2 = _DualTabPage("https://docs.example.test/other", "Other", visible=False, focused=False)
+            eng_py311 = BrowserEngine()
+            eng_py311._browser = _FakeBrowser(True)
+            eng_py311._context = _FakeCtx([py311_t1, py311_t2])
+            eng_py311._active_page = py311_t1
+            py311_t1_id = eng_py311._get_page_tab_id(py311_t1)
+            eng_py311._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            orig_task_cls = asyncio.Task
+            py311_fallback_hit = [0]
+
+            def _py311_task_stub(*t_args, **t_kwargs):
+                if "eager_start" in t_kwargs:
+                    py311_fallback_hit[0] += 1
+
+                    def _ext_switch():
+                        py311_t1.focused = False
+                        py311_t2.focused = True
+                        py311_t2.visible = True
+
+                    asyncio.get_running_loop().call_soon(_ext_switch)
+                    raise TypeError("Task.__init__() got an unexpected keyword argument 'eager_start'")
+                return orig_task_cls(*t_args, **t_kwargs)
+
+            asyncio.Task = _py311_task_stub  # type: ignore[misc]
+            try:
+                res_py311 = await eng_py311.dispatch({
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": py311_t1_id,
+                    "requireSafeNavigation": True,
+                })
+            finally:
+                asyncio.Task = orig_task_cls  # type: ignore[misc]
+            self.assertEqual(py311_fallback_hit[0], 1, "Must exercise Python 3.11 no-eager_start fallback path")
+            self.assertEqual(res_py311["exitCode"], 1)
+            self.assertIn(res_py311["result"]["errorCategory"], ("cross_tab_guard", "foreground_uncertain"))
+            self.assertEqual(py311_t1.goto_calls, [])
+            self.assertEqual(py311_t2.goto_calls, [])
+            self.assertEqual(py311_t1.front_calls, 0)
+            self.assertEqual(py311_t2.front_calls, 0)
+
+            # (g9) P0-1: Slow peer probe takeover (focus UNCHANGED on t1, server delays detach!) ->
+            #      BOTH (a) control_check re-verification after slow peer probe AND (b) immediate push revocation
+            #      (`notify_control_state("user", rev)`) mid-await MUST return exitCode=125 / handoff=True with 0 goto!
+            tk_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            tk_taken_over = [False]
+
+            def _trigger_takeover_no_detach():
+                tk_taken_over[0] = True
+
+            tk_t2 = _SlowPeerPage(
+                "https://bg.example.test/slow",
+                "Slow",
+                _trigger_takeover_no_detach,
+                visible=False,
+                focused=False,
+            )
+            eng_tk = BrowserEngine()
+            eng_tk._browser = _FakeBrowser(True)
+            eng_tk._context = _FakeCtx([tk_t1, tk_t2])
+            eng_tk._active_page = tk_t1
+            tk_t1_id = eng_tk._get_page_tab_id(tk_t1)
+            eng_tk._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            tk_cc_calls = [0]
+
+            async def _tk_control_check(_rev):
+                tk_cc_calls[0] += 1
+                if tk_taken_over[0]:
+                    raise HandoffInterrupted("Desktop is currently under human control.")
+
+            res_tk = await eng_tk.dispatch(
+                {
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": tk_t1_id,
+                    "requireSafeNavigation": True,
+                },
+                control_check=_tk_control_check,
+                revision=10,
+            )
+            self.assertEqual(tk_cc_calls[0], 2, "Must re-verify control_check after slow peer probe")
+            self.assertEqual(res_tk["exitCode"], 125)
+            self.assertTrue(res_tk.get("handoff"))
+            self.assertEqual(tk_t1.goto_calls, [])
+            self.assertEqual(tk_t2.goto_calls, [])
+            self.assertEqual(tk_t1.front_calls, 0)
+
+            class _HangingPeerPage(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        await asyncio.sleep(5.0)
+                    return await super().evaluate(script, *args)
+
+            push_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            push_t2 = _HangingPeerPage("https://bg.example.test/hang", "Hang", visible=False, focused=False)
+            eng_push = BrowserEngine()
+            eng_push._browser = _FakeBrowser(True)
+            eng_push._context = _FakeCtx([push_t1, push_t2])
+            eng_push._active_page = push_t1
+            push_t1_id = eng_push._get_page_tab_id(push_t1)
+            eng_push._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+
+            async def _allow_cc(_rev):
+                return None
+
+            async def _push_revoke_soon():
+                await asyncio.sleep(0.03)
+                eng_push.notify_control_state("user", 12)
+
+            t0_push = time.monotonic()
+            revoke_driver = asyncio.create_task(_push_revoke_soon())
+            res_push = await eng_push.dispatch(
+                {
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": push_t1_id,
+                    "requireSafeNavigation": True,
+                },
+                control_check=_allow_cc,
+                revision=11,
+            )
+            await revoke_driver
+            self.assertLess(time.monotonic() - t0_push, 1.0, "Push revocation must abort hanging probe immediately")
+            self.assertEqual(res_push["exitCode"], 125)
+            self.assertTrue(res_push.get("handoff"))
+            self.assertEqual(push_t1.goto_calls, [])
+            self.assertEqual(push_t1.front_calls, 0)
+
+            # (g10) P0-1 REAL `AutomationDaemon.dispatch_rpc` concurrent test:
+            #       `browser.execute` holds `browser._lock` during a slow peer probe while `control.sync`
+            #       bypasses `browser._lock` and immediately revokes the in-flight revision -> exitCode=125, handoff=True, 0 goto!
+            #       (Deleting `control.sync` in daemon.py MUST cause this test to fail!)
+            rpc_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            rpc_peer_entered = asyncio.Event()
+
+            class _RpcSlowPeer(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        rpc_peer_entered.set()
+                        await asyncio.sleep(5.0)
+                    return await super().evaluate(script, *args)
+
+            rpc_t2 = _RpcSlowPeer("https://bg.example.test/rpc-hang", "Hang", visible=False, focused=False)
+            rpc_eng = BrowserEngine()
+            rpc_eng._browser = _FakeBrowser(True)
+            rpc_eng._context = _FakeCtx([rpc_t1, rpc_t2])
+            rpc_eng._active_page = rpc_t1
+            rpc_t1_id = rpc_eng._get_page_tab_id(rpc_t1)
+            rpc_eng._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+
+            class _AllowControlClient:
+                async def verify(self, _rev=None):
+                    return None
+
+            with tempfile.TemporaryDirectory() as rpc_td:
+                daemon_inst = AutomationDaemon(
+                    socket_path=Path(rpc_td) / "a.sock",
+                    control_sock_path=Path(rpc_td) / "c.sock",
+                )
+                daemon_inst.browser = rpc_eng
+                daemon_inst.control_client = _AllowControlClient()  # type: ignore[assignment]
+                exec_rpc_task = asyncio.create_task(
+                    daemon_inst.dispatch_rpc({
+                        "jsonrpc": "2.0",
+                        "id": 101,
+                        "method": "browser.execute",
+                        "params": {
+                            "revision": 20,
+                            "args": {
+                                "action": "open",
+                                "url": "https://app.example.test/work",
+                                "expectedTabId": rpc_t1_id,
+                                "requireSafeNavigation": True,
+                            },
+                        },
+                    })
+                )
+                await asyncio.wait_for(rpc_peer_entered.wait(), timeout=1.0)
+                self.assertTrue(rpc_eng._lock.locked(), "browser._lock must be held during slow peer probe")
+                sync_rpc_resp = await asyncio.wait_for(
+                    daemon_inst.dispatch_rpc({
+                        "jsonrpc": "2.0",
+                        "id": 102,
+                        "method": "control.sync",
+                        "params": {"control": "user", "revision": 21},
+                    }),
+                    timeout=1.0,
+                )
+                self.assertEqual(sync_rpc_resp["result"], {"ok": True})
+                exec_rpc_resp = await asyncio.wait_for(exec_rpc_task, timeout=1.0)
+                self.assertEqual(exec_rpc_resp["result"]["exitCode"], 125)
+                self.assertTrue(exec_rpc_resp["result"].get("handoff"))
+                self.assertEqual(rpc_t1.goto_calls, [])
+                self.assertEqual(rpc_t1.front_calls, 0)
+
+            # (g11) P0-1 Pre-goto real `dialog` event on target page during slow peer probe ->
+            #       MUST cancel & drain verification cleanly, return cross_tab_guard (NEVER open.ok=True!),
+            #       NEVER leave a paused task, AND dismissing the dialog right after STILL performs ZERO goto!
+            dlg_events_t1: dict[str, Any] = {}
+
+            class _DialogEmitterPage(_DualTabPage):
+                def on(self, event_name, fn):
+                    dlg_events_t1[event_name] = fn
+
+            pre_dlg_obj = _FakeDialog()
+            pre_dlg_t1 = _DialogEmitterPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            pre_dlg_peer_started = asyncio.Event()
+
+            class _PreDlgSlowPeer(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        pre_dlg_peer_started.set()
+                        await asyncio.sleep(2.0)
+                    return await super().evaluate(script, *args)
+
+            pre_dlg_t2 = _PreDlgSlowPeer("https://bg.example.test/peer", "Peer", visible=False, focused=False)
+            eng_predlg = BrowserEngine()
+            eng_predlg._browser = _FakeBrowser(True)
+            eng_predlg._context = _FakeCtx([pre_dlg_t1, pre_dlg_t2])
+            eng_predlg._active_page = pre_dlg_t1
+            pre_dlg_t1_id = eng_predlg._get_page_tab_id(pre_dlg_t1)
+            eng_predlg._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+
+            async def _fire_real_dialog_during_scan():
+                await asyncio.wait_for(pre_dlg_peer_started.wait(), timeout=1.0)
+                # Fire real `dialog` listener on target page while pre-goto verification is awaiting slow peer!
+                dlg_events_t1["dialog"](pre_dlg_obj)
+
+            dlg_driver = asyncio.create_task(_fire_real_dialog_during_scan())
+            res_predlg = await eng_predlg.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": pre_dlg_t1_id,
+                "requireSafeNavigation": True,
+            })
+            await dlg_driver
+            self.assertEqual(res_predlg["exitCode"], 1, f"Pre-goto dialog must NOT return open.ok=true: {res_predlg}")
+            self.assertEqual(res_predlg["result"]["errorCategory"], "cross_tab_guard")
+            self.assertEqual(eng_predlg._dialog_paused_tasks.get(pre_dlg_t1, []), [], "Pre-goto dialog must NEVER track paused nav task")
+            self.assertEqual(pre_dlg_t1.goto_calls, [])
+            self.assertEqual(pre_dlg_obj.dismissed, 0)
+            # Now handle/dismiss the pending dialog -> MUST still keep 0 goto!
+            res_dismiss = await eng_predlg.dispatch({"action": "dialog", "accept": False})
+            self.assertEqual(res_dismiss["exitCode"], 0)
+            self.assertEqual(pre_dlg_obj.dismissed, 1)
+            self.assertEqual(pre_dlg_t1.goto_calls, [], "Dismissing dialog after aborted pre-goto must still perform 0 goto!")
+
+            # (g12) P0-1 Revocation priority over dialog in the SAME tick:
+            #       when BOTH dialog AND takeover revocation fire together, MUST return exitCode=125 (handoff=True), NEVER swallowed!
+            race_dlg_handlers: dict[str, Any] = {}
+
+            class _SameTickDlgPage(_DualTabPage):
+                def on(self, event_name, fn):
+                    race_dlg_handlers[event_name] = fn
+
+            st_t1 = _SameTickDlgPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            st_peer_started = asyncio.Event()
+
+            class _StSlowPeer(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        st_peer_started.set()
+                        await asyncio.sleep(2.0)
+                    return await super().evaluate(script, *args)
+
+            st_t2 = _StSlowPeer("https://bg.example.test/peer", "Peer", visible=False, focused=False)
+            eng_st = BrowserEngine()
+            eng_st._browser = _FakeBrowser(True)
+            eng_st._context = _FakeCtx([st_t1, st_t2])
+            eng_st._active_page = st_t1
+            st_t1_id = eng_st._get_page_tab_id(st_t1)
+            eng_st._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+
+            async def _fire_dialog_and_revoke_same_tick():
+                await asyncio.wait_for(st_peer_started.wait(), timeout=1.0)
+                race_dlg_handlers["dialog"](_FakeDialog())
+                eng_st.notify_control_state("user", 31)
+
+            st_driver = asyncio.create_task(_fire_dialog_and_revoke_same_tick())
+            res_st = await eng_st.dispatch(
+                {
+                    "action": "open",
+                    "url": "https://app.example.test/work",
+                    "expectedTabId": st_t1_id,
+                    "requireSafeNavigation": True,
+                },
+                control_check=_allow_cc,
+                revision=30,
+            )
+            await st_driver
+            self.assertEqual(res_st["exitCode"], 125, f"Revocation MUST take precedence over same-tick dialog: {res_st}")
+            self.assertTrue(res_st.get("handoff"))
+            self.assertEqual(st_t1.goto_calls, [])
+
+            # (g6) P0-1: Multi-focus read-title branch where another tab pops a confirm dialog DURING final focus await ->
+            #      post-await synchronous pending_dialog check rejects with cross_tab_guard (0 goto, 0 dismiss)!
+            post_dlg = _FakeDialog()
+            mf_t1 = _DualTabPage("https://app.example.test/work", "Work", visible=True, focused=True)
+            mf_t2_probe_calls = [0]
+
+            class _DialogOnSecondProbePage(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "visibilityState" in str(script):
+                        mf_t2_probe_calls[0] += 1
+                        if mf_t2_probe_calls[0] >= 2:
+                            self.focused = False
+                            eng_mf._pending_dialogs[self] = {
+                                "dialog": post_dlg, "type": "confirm", "message": "Save?", "defaultValue": "",
+                            }
+                    return await super().evaluate(script, *args)
+
+            mf_t2 = _DialogOnSecondProbePage("https://docs.example.test/draft", "Draft", visible=True, focused=True)
+            eng_mf = BrowserEngine()
+            eng_mf._browser = _FakeBrowser(True)
+            eng_mf._context = _FakeCtx([mf_t1, mf_t2])
+            eng_mf._active_page = mf_t1
+            mf_t1_id = eng_mf._get_page_tab_id(mf_t1)
+            eng_mf._get_x11_active_window_title = _race_x11  # type: ignore[method-assign]
+            res_mf = await eng_mf.dispatch({
+                "action": "open",
+                "url": "https://app.example.test/work",
+                "expectedTabId": mf_t1_id,
+                "requireSafeNavigation": True,
+            })
+            self.assertEqual(res_mf["exitCode"], 1)
+            self.assertEqual(res_mf["result"]["errorCategory"], "cross_tab_guard")
+            self.assertEqual(mf_t1.goto_calls, [])
+            self.assertFalse(post_dlg.dismissed)
+
+            # (g7) P0-1: Strict boolean probe flags in Python (matching Node === true):
+            #      non-bool "true"/"false" MUST NOT enter _probe_foreground_readonly!
+            connect_str_calls = [0]
+            eng_bool_chk = BrowserEngine()
+
+            async def _mark_connect_called():
+                connect_str_calls[0] += 1
+                raise RuntimeError("not connected")
+
+            eng_bool_chk._ensure_connected = _mark_connect_called  # type: ignore[method-assign]
+            for non_bool_args in (
+                {"action": "url", "foreground_probe": "true"},
+                {"action": "url", "observe_current": "true"},
+                {"action": "url", "observe_current": "false"},
+            ):
+                connect_str_calls[0] = 0
+                r_nb = await eng_bool_chk.dispatch(non_bool_args)
+                self.assertEqual(r_nb["exitCode"], 1)
+                self.assertEqual(connect_str_calls[0], 1, f"Non-bool {non_bool_args} must NOT be treated as pure read-only probe")
+
+            # (h) P0-9: Real BrowserEngine snapshot line 1, elements[].href, excerpt, read text, AND mixed #code=PRIVATE?x=1!
+            class _SnapPage(_DualTabPage):
+                def __init__(self):
+                    super().__init__(
+                        "https://u:p@example.test/callback?code=PRIVATE&ok=1#code=FRAGPRIV?x=1",
+                        "Callback",
+                        visible=True,
+                        focused=True,
+                    )
+                    self.main_frame = self
+                    self.frames = [self]
+
+                def is_detached(self):
+                    return False
+
+                async def evaluate(self, script, *args):
+                    if "documentId" in str(script) or "querySelectorAll" in str(script):
+                        return {
+                            "epoch": 1,
+                            "documentId": "doc_snap_1",
+                            "viewport": {"width": 1280, "height": 800},
+                            "elements": [
+                                {
+                                    "ref": 1,
+                                    "tag": "a",
+                                    "role": "link",
+                                    "name": "Continue https://u:p@example.test/n#code=NAMEPRIV?x=1",
+                                    "href": "https://a:b@example.test/" + ("p" * 130) + "/next?secret=LSEC&ok=2#code=HREFPRIV?y=1",
+                                }
+                            ],
+                            "excerpt": "Visit https://u:p@example.test/cb#code=EXCERPTPRIV?x=1&ok=3 now",
+                        }
+                    if "innerText" in str(script):
+                        return "Body URL: https://u:p@example.test/body#code=BODYPRIV?x=1&ok=4"
+                    return await super().evaluate(script, *args)
+
+            snap_page = _SnapPage()
+            eng_snap = BrowserEngine()
+            eng_snap._browser = _FakeBrowser(True)
+            eng_snap._context = _FakeCtx([snap_page])
+            eng_snap._active_page = snap_page
+            snap_res = await eng_snap.dispatch({"action": "snapshot"})
+            self.assertEqual(snap_res["exitCode"], 0)
+            snap_text = snap_res["result"]["snapshot"]
+            first_line = snap_text.splitlines()[0]
+            self.assertIn("https://example.test/callback?code=REDACTED&ok=1#code=REDACTED?x=1", first_line)
+            snap_json = json.dumps(snap_res["result"], ensure_ascii=False)
+            for leaked in ("u:p", "a:b", "PRIVATE", "FRAGPRIV", "NAMEPRIV", "LSEC", "HREFPRIV", "EXCERPTPRIV"):
+                self.assertNotIn(leaked, snap_json, f"snapshot output leaked {leaked}")
+            self.assertIn("ok=3", snap_res["result"]["excerpt"])
+
+            read_res = await eng_snap.dispatch({"action": "read"})
+            self.assertEqual(read_res["exitCode"], 0)
+            self.assertIn("https://example.test/body#code=REDACTED?x=1&ok=4", read_res["result"]["text"])
+            self.assertNotIn("BODYPRIV", read_res["result"]["text"])
+            self.assertNotIn("u:p", read_res["result"]["text"])
+
+            # (h2) P0-9: Sanitize-before-truncate boundary (`read(max_chars=500)` with 479 'x' + ' ' + https://AlphaValue42@example.test/)
+            #      (where raw[:500] WOULD contain literal "AlphaValue42" if truncation ran before sanitization!),
+            #      ultra-long unclosed boundary URL (>6644 chars) -> "[url_truncated]",
+            #      AND malformed port (`https://example.test:bad/x`) NEVER throws ValueError!
+            class _BoundaryReadPage(_DualTabPage):
+                def __init__(self, text_body: str):
+                    super().__init__("https://example.test/page", "Boundary", visible=True, focused=True)
+                    self._text_body = text_body
+
+                async def evaluate(self, script, *args):
+                    if "innerText" in str(script):
+                        limit = int(args[0]) if args else 24_000
+                        return self._text_body[:limit]
+                    return await super().evaluate(script, *args)
+
+            eng_br = BrowserEngine()
+            eng_br._browser = _FakeBrowser(True)
+            boundary_page = _BoundaryReadPage(("x" * 479) + " https://AlphaValue42@example.test/path?code=BOUNDPRIV")
+            eng_br._context = _FakeCtx([boundary_page])
+            eng_br._active_page = boundary_page
+            br_res = await eng_br.dispatch({"action": "read", "max_chars": 500})
+            self.assertEqual(br_res["exitCode"], 0)
+            self.assertEqual(
+                br_res["result"]["text"],
+                ("x" * 479) + " https://example.test",
+                "Expected exact sanitized 500-char prefix after stripping AlphaValue42@ BEFORE slicing",
+            )
+            self.assertNotIn("AlphaValue", br_res["result"]["text"], "Boundary URL must NOT leak AlphaValue prefix")
+            self.assertNotIn("BOUNDPRIV", br_res["result"]["text"])
+
+            # Ultra-long unclosed boundary URL exceeding raw_limit + lookahead -> replaced with [url_truncated], 0 AlphaValue leak!
+            unclosed_page = _BoundaryReadPage(
+                ("x" * 479) + " https://" + ("AlphaValue42" * 600) + "@example.test/path?code=UNCLOSEDPRIV"
+            )
+            eng_br._context = _FakeCtx([unclosed_page])
+            eng_br._active_page = unclosed_page
+            unc_res = await eng_br.dispatch({"action": "read", "max_chars": 500})
+            self.assertEqual(unc_res["exitCode"], 0)
+            self.assertLessEqual(len(unc_res["result"]["text"]), 500)
+            self.assertEqual(unc_res["result"]["text"], ("x" * 479) + " [url_truncated]")
+            self.assertNotIn("AlphaValue", unc_res["result"]["text"])
+
+            # SNAPSHOT_COLLECTOR_JS must scrub href BEFORE slicing to 2048!
+            self.assertIn("scrubOneUrl(String(node.href).trim()).slice(0, 2048)", SNAPSHOT_COLLECTOR_JS)
+
+            # evaluate.value deep depth-7 nested object + non-scheme URL field + single-quote userinfo
+            # + malformed port + depth-35 truncation + cycle + 10,001-string unified node budget -> 0 leaks!
+            class _DeepEvalPage(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "DEEP_EVAL" in str(script) or any("DEEP_EVAL" in str(a) for a in args):
+                        return {
+                            "url": "See https://u:p@example.test/top?code=TOPURLPRIV",
+                            "quoteUser": "Contact https://o'neil:p@example.test/cb?code=QUOTPRIV and 'https://o'neil:p@example.test/q?code=WRAPPEDPRIV'",
+                            "a": {"b": {"c": {"d": {"e": {"f": {
+                                "url": "See https://u:p@example.test/deep7?code=DEEP7PRIV&ok=1",
+                                "badPort": "https://u:p@example.test:bad/x?code=BADPORTDEEP",
+                            }}}}}}
+                        }
+                    return await super().evaluate(script, *args)
+
+            deep_eval_page = _DeepEvalPage("https://example.test/", "Deep", visible=True, focused=True)
+            eng_br._context = _FakeCtx([deep_eval_page])
+            eng_br._active_page = deep_eval_page
+            de_res = await eng_br.dispatch({"action": "evaluate", "script": "DEEP_EVAL"})
+            self.assertEqual(de_res["exitCode"], 0)
+            self.assertEqual(de_res["result"]["value"]["url"], "See https://example.test/top?code=REDACTED")
+            self.assertEqual(
+                de_res["result"]["value"]["quoteUser"],
+                "Contact https://example.test/cb?code=REDACTED and 'https://example.test/q?code=REDACTED'",
+            )
+            deep_leaf = de_res["result"]["value"]["a"]["b"]["c"]["d"]["e"]["f"]
+            self.assertEqual(deep_leaf["url"], "See https://example.test/deep7?code=REDACTED&ok=1")
+            self.assertEqual(deep_leaf["badPort"], "https://example.test:bad/x?code=REDACTED")
+            de_json = json.dumps(de_res["result"], ensure_ascii=False)
+            for leaked in ("u:p", "o'neil", "TOPURLPRIV", "QUOTPRIV", "WRAPPEDPRIV", "DEEP7PRIV", "BADPORTDEEP"):
+                self.assertNotIn(leaked, de_json)
+            # Over-deep (>32), cyclic, 10,001-string array, AND nested 9,999 sub-arrays (slot pre-deduction invariant:
+            # total materialized nodes across the ENTIRE output tree <= 10,000, NEVER 19,998!):
+            def _count_tree_nodes(obj) -> int:
+                if isinstance(obj, list):
+                    return 1 + sum(_count_tree_nodes(it) for it in obj)
+                if isinstance(obj, dict):
+                    return 1 + sum(_count_tree_nodes(v) for v in obj.values())
+                return 1
+
+            wide_10001 = [f"item-{i}" for i in range(10_001)]
+            clean_wide = _sanitize_value_urls(wide_10001)
+            self.assertLess(len(clean_wide), 10_001, "10,001-string array MUST be truncated within unified 10,000 node budget")
+            self.assertLessEqual(_count_tree_nodes(clean_wide), 10_000)
+            self.assertEqual(clean_wide[-1], "[truncated]")
+
+            # 9,999 sub-arrays: first contains 9,998 scalars, remaining 9,998 are non-empty OR empty!
+            nested_nonempty = [["a"] * 9_998] + [["b"] for _ in range(9_998)]
+            clean_nested_ne = _sanitize_value_urls(nested_nonempty)
+            self.assertLessEqual(
+                _count_tree_nodes(clean_nested_ne),
+                10_000,
+                f"Nested 9,999 non-empty sub-arrays exceeded 10,000 nodes: {_count_tree_nodes(clean_nested_ne)}",
+            )
+            self.assertIn("[truncated]", clean_nested_ne)
+
+            nested_mixed_empty = [["a"] * 9_998] + [[] for _ in range(9_998)]
+            clean_nested_me = _sanitize_value_urls(nested_mixed_empty)
+            self.assertLessEqual(_count_tree_nodes(clean_nested_me), 10_000)
+            self.assertEqual(clean_nested_me[0], "[truncated]")
+            self.assertEqual(clean_nested_me[1], [])
+
+            nested_two = [["a"] * 9_998, ["b"]]
+            clean_nested_two = _sanitize_value_urls(nested_two)
+            self.assertLessEqual(_count_tree_nodes(clean_nested_two), 10_000)
+            self.assertEqual(clean_nested_two[1], "[truncated]")
+
+            # P0-9: Unified URL sanitizer — Counterexample A (comma-adjacent URL inside url/href/matchedUrl key),
+            #       Counterexample B (sensitive query/hash value IS a URL + non-sensitive param with nested URL),
+            #       plus single-quoted adjacent spaceless URLs — verified in Python AND JS `_JS_URL_SCRUBBER_HELPERS`!
+            adj_raw = "'https://a.test/','https://o'neil:p@example.test/cb?code=PRIVATE'"
+            self.assertEqual(
+                sanitize_urls_in_text(adj_raw),
+                "'https://a.test/','https://example.test/cb?code=REDACTED'",
+            )
+            ce_a_raw = "https://a.test/,https://o'neil:p@example.test/cb?code=PRIVATE"
+            ce_a_eval = _sanitize_value_urls({"url": ce_a_raw, "href": ce_a_raw, "matchedUrl": ce_a_raw})
+            for k in ("url", "href", "matchedUrl"):
+                self.assertEqual(ce_a_eval[k], "https://a.test/,https://example.test/cb?code=REDACTED")
+                self.assertNotIn("o'neil", ce_a_eval[k])
+                self.assertNotIn("PRIVATE", ce_a_eval[k])
+
+            # Counterexample B + Round 9 micro-corners (mixed/full encoded nested URLs, paren in sensitive param,
+            # and URL recursion depth 4 vs depth 5 fail-closed contrast)!
+            depth4_url = (
+                "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next="
+                "https://a.test/3?next=https://u:p@leaf.test/x?code=LEAF4PRIV"
+            )
+            depth4_expected = (
+                "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next="
+                "https://a.test/3?next=https://leaf.test/x?code=REDACTED"
+            )
+            depth5_url = (
+                "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next="
+                "https://a.test/3?next=https://a.test/4?next=https://u:p@leaf.test/x?code=LEAF5PRIV"
+            )
+            depth5_expected = (
+                "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next="
+                "https://a.test/3?next=https://a.test/4?next=[url_redacted]"
+            )
+            ce_b_cases = [
+                ("https://a.test/cb?token=https://files.test/PRIVATE", "https://a.test/cb?token=REDACTED"),
+                ("https://a.test/cb#token=https://files.test/PRIVATE", "https://a.test/cb#token=REDACTED"),
+                ("https://a.test/cb?token=https://files.test/PRIVATE&ok=1", "https://a.test/cb?token=REDACTED&ok=1"),
+                ("https://a.test/cb?token=(https://files.test/PRIVATE)&ok=1", "https://a.test/cb?token=REDACTED&ok=1"),
+                ('https://a.test/cb?token="https://files.test/PRIVATE"&ok=1', "https://a.test/cb?token=REDACTED&ok=1"),
+                ('{"a":"https://a.test/cb?token=\\"https://files.test/PRIVATE\\"&ok=1","b":"https://b.test/"}', '{"a":"https://a.test/cb?token=REDACTED&ok=1","b":"https://b.test/"}'),
+                ('{"a":"https:\\/\\/a.test\\/?token=PRIVATE"}', '{"a":"https://a.test/?token=REDACTED"}'),
+                ('{"a":"see https://a.test/?token=\\"PRIVATE\\""', '{"a":"see https://a.test/?token=REDACTED"'),
+                ('{"a":"see https://a.test/?token=\\"PRIVATE', '{"a":"see https://a.test/?token=REDACTED'),
+                ('{"a":"see https://a.test/?token=\\\\","b":"https://b.test/"', '{"a":"see https://a.test/?token=REDACTED","b":"https://b.test/"'),
+                ('{"n":1e400,"a":"https://a.test/?code=PRIVATE"}', '{"n":null,"a":"https://a.test/?code=REDACTED"}'),
+                ('{"n":1e400,"a":"https://a.test/"}', '{"n":null,"a":"https://a.test/"}'),
+                ('{"a":"https://a.test/cb?token=SECRET","b":"https://b.test/"}', '{"a":"https://a.test/cb?token=REDACTED","b":"https://b.test/"}'),
+                ('{"a":"https://a.test/cb?token=","b":"https://b.test/"}', '{"a":"https://a.test/cb?token=REDACTED","b":"https://b.test/"}'),
+                ('{"truncated":"https://a.test/cb?token=\\"https://files.test/PRIVATE\\"&ok=1","b":"https://b.test/"', '{"truncated":"https://a.test/cb?token=REDACTED&ok=1","b":"https://b.test/"'),
+                ("https://a.test/x%3Ftoken%3Dhttps%3A%2F%2Fb.test%2FPRIVATE", "https://a.test/x%3Ftoken%3DREDACTED"),
+                ("https://a.test/x%3Fhttps%3A%2F%2Fu%3Ap%40b.test%2F", "https://a.test/x%3Fhttps%3A%2F%2Fb.test%2F"),
+                ("https://a.test/?https://u:p@b.test/x?code=PRIVATE", "https://a.test/?https://b.test/x?code=REDACTED"),
+                ("https://a.test/?https://u:p@b.test/=1", "https://a.test/?https://b.test/=1"),
+                ("https://a.test/?https://u:p@b.test/=sk-demo", "https://a.test/?https://b.test/=REDACTED"),
+                ("https://a.test/?https%3A%2F%2Fu%3Ap%40b.test%2Fx%3Fcode%3DPRIVATE=sk-demo", "https://a.test/?https%3A%2F%2Fb.test%2Fx%3Fcode%3DREDACTED=REDACTED"),
+                (r"https:\/\/a.test\/x\u0020?code\u003dPRIVATE", "[url_redacted]"),
+                ("https://a.test/x%3Fnext%3Dhttps%3A%2F%2Fu%3Ap%40b.test%2F%3Fcode%3DPRIVATE", "https://a.test/x%3Fnext%3Dhttps%3A%2F%2Fb.test%2F%3Fcode%3DREDACTED"),
+                ("https://a.test/cb?next=https://u:p@files.test/x?code=PRIVATE", "https://a.test/cb?next=https://files.test/x?code=REDACTED"),
+                ("https://a.test/cb?next=https://u:p@files.test/x?code=PRIVATE&ok=1", "https://a.test/cb?next=https://files.test/x?code=REDACTED&ok=1"),
+                ("https://a.test/cb?next=https://files.test/x%3Fcode%3DPRIVATE", "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%3Fcode%3DREDACTED"),
+                ("https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%253Fcode%253DPRIVATE", "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%253Fcode%253DREDACTED"),
+                ("https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DPRIVATE", "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DREDACTED"),
+                ("https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%253Fcode%253DPRIVATE", "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%253Fcode%253DREDACTED"),
+                ("https://a.test/https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DPRIVATE", "https://a.test/https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DREDACTED"),
+                ("https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%25253Fcode%25253DPRIVATE", "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%5Burl_redacted%5D"),
+                ("https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%253Fcode%25253DPRIVATE", "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%5Burl_redacted%5D"),
+                ("https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%20file%3Fcode%3DPRIVATE", "https://a.test/cb?next=[url_redacted]"),
+                ("https://a.test/https%3A%2F%2Ffiles.test%2Fmy%20file%3Fcode%3DPRIVATE", "https://a.test/[url_redacted]"),
+                ("https://a.test/cb?next=https%253A%252F%252Ffiles.test%252Fmy%252520file%253Fcode%253DPRIVATE", "https://a.test/cb?next=https%253A%252F%252Ffiles.test%252Fmy%252520file%253Fcode%253DREDACTED"),
+                ("https://a.test/https%3A%2F%2Fu%3Ap%40files.test%2Fx%3Fcode%3DPRIVATE", "https://a.test/https%3A%2F%2Ffiles.test%2Fx%3Fcode%3DREDACTED"),
+                ("https://a.test/proxy/https%3A%2F%2Fu%3Ap%40files.test%2Fx%3Fcode%3DPRIVATE/tail", "https://a.test/proxy/https%3A%2F%2Ffiles.test%2Fx%3Fcode%3DREDACTED/tail"),
+                ("https://a.test/cb?next=https%25253A%25252F%25252Fu%25253Ap%252540files.test%25252Fx%25253Fcode%25253DPRIVATE", "https://a.test/cb?next=[url_redacted]"),
+                ("https://a.test/cb?next=ftp://u:p@files.test/x?code=PRIVATE", "https://a.test/cb?next=ftp://files.test/x?code=REDACTED"),
+                ("(https://a.test/cb?token=PRIVATE),(https://u:p@b.test/?code=PRIVATE)", "(https://a.test/cb?token=REDACTED),(https://b.test/?code=REDACTED)"),
+                ("https://a.test/https://u:p@files.test/x?code=PRIVATE", "https://a.test/https://files.test/x?code=REDACTED"),
+                (depth4_url, depth4_expected),
+                (depth5_url, depth5_expected),
+            ]
+            for raw_in, expected_out in ce_b_cases:
+                got_py = sanitize_urls_in_text(raw_in)
+                self.assertEqual(got_py, expected_out, f"Python sanitize_urls_in_text mismatch for {raw_in!r}")
+                self.assertEqual(sanitize_urls_in_text(got_py), got_py, f"Python sanitize_urls_in_text not idempotent for {raw_in!r}")
+                self.assertNotIn("PRIVATE", got_py)
+                self.assertNotIn("LEAF4PRIV", got_py)
+                self.assertNotIn("LEAF5PRIV", got_py)
+                self.assertNotIn("u:p", got_py)
+                self.assertNotIn("sk-demo", got_py)
+                got_obj = _sanitize_value_urls({"url": raw_in})
+                self.assertEqual(got_obj["url"], expected_out, f"Python url-key mismatch for {raw_in!r}")
+
+            # Verify `_JS_URL_SCRUBBER_HELPERS` produces 100% identical results for Counterexamples A & B
+            # plus over-limit JSON (270 KiB UTF-8 bytes & 10,000 scalar+container total nodes, including all mixed slash orders & \u0020)!
+            pad_90k = "界" * 90000
+            over_utf8_in = '{"u": "https:\\/\\/a.test\\/?code\\u003dPRIVATE", "pad": "' + pad_90k + '"}'
+            over_utf8_exp = '{"u": "https://a.test/?code=REDACTED", "pad": "' + pad_90k + '"}'
+            over_utf8_m1_in = '{"u": "https:/\\u002fa.test/?code\\u003dPRIVATE", "pad": "' + pad_90k + '"}'
+            over_utf8_m2_in = '{"u": "https:\\u002f/a.test/?code\\u003dPRIVATE", "pad": "' + pad_90k + '"}'
+            over_utf8_m3_in = '{"u": "https:/\\/a.test/?code\\u003dPRIVATE", "pad": "' + pad_90k + '"}'
+            over_utf8_u20_in = '{"u": "https:\\/\\/a.test\\/x\\u0020?code\\u003dPRIVATE", "pad": "' + pad_90k + '"}'
+            over_utf8_u20_exp = '{"u": "[url_redacted]", "pad": "' + pad_90k + '"}'
+            over_nodes_in = '["https:\\/\\/b.test\\/?code\\u003dPRIVATE", ' + ", ".join(["0"] * 10000) + "]"
+            over_nodes_exp = '["https://b.test/?code=REDACTED", ' + ", ".join(["0"] * 10000) + "]"
+            for label_ol, raw_ol, exp_ol in [
+                ("over_256k_utf8", over_utf8_in, over_utf8_exp),
+                ("over_256k_utf8_mixed_slash_1", over_utf8_m1_in, over_utf8_exp),
+                ("over_256k_utf8_mixed_slash_2", over_utf8_m2_in, over_utf8_exp),
+                ("over_256k_utf8_mixed_slash_3", over_utf8_m3_in, over_utf8_exp),
+                ("over_256k_utf8_u0020", over_utf8_u20_in, over_utf8_u20_exp),
+                ("over_10k_nodes", over_nodes_in, over_nodes_exp),
+            ]:
+                got_ol = sanitize_urls_in_text(raw_ol)
+                self.assertEqual(got_ol, exp_ol, f"Python {label_ol} mismatch")
+                self.assertEqual(sanitize_urls_in_text(got_ol), got_ol, f"Python {label_ol} not idempotent")
+                self.assertNotIn("PRIVATE", got_ol)
+            js_cases = [
+                (adj_raw, "'https://a.test/','https://example.test/cb?code=REDACTED'"),
+                (ce_a_raw, "https://a.test/,https://example.test/cb?code=REDACTED"),
+                *ce_b_cases,
+                (over_utf8_in, over_utf8_exp),
+                (over_utf8_m1_in, over_utf8_exp),
+                (over_utf8_m2_in, over_utf8_exp),
+                (over_utf8_m3_in, over_utf8_exp),
+                (over_utf8_u20_in, over_utf8_u20_exp),
+                (over_nodes_in, over_nodes_exp),
+            ]
+            js_parity_script = (
+                "const fs = require('node:fs');\n"
+                "const run = (cases) => {\n"
+                + _JS_URL_SCRUBBER_HELPERS
+                + "\n  return cases.map(([inp]) => { const s1 = scrubUrls(inp); return [s1, scrubUrls(s1), scrubOneUrl(inp)]; });\n};\n"
+                + "const cases = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+                + "process.stdout.write(JSON.stringify(run(cases)));\n"
+            )
+            js_p = subprocess.run(
+                ["node", "-e", js_parity_script],
+                input=json.dumps(js_cases),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            for (raw_in, expected_out), (got_text, got_text2, got_one) in zip(js_cases, json.loads(js_p.stdout)):
+                self.assertEqual(got_text, expected_out, f"JS scrubUrls mismatch for {raw_in[:80]!r}")
+                self.assertEqual(got_text2, got_text, f"JS scrubUrls not idempotent for {raw_in[:80]!r}")
+                self.assertEqual(got_one, expected_out, f"JS scrubOneUrl mismatch for {raw_in[:80]!r}")
+            # Explicit JSON.parse structural checks for escaped-quote, escaped-slash, and 1e400 JSON texts!
+            esc_json_in = '{"a":"https://a.test/cb?token=\\"https://files.test/PRIVATE\\"&ok=1","b":"https://b.test/"}'
+            esc_json_py = json.loads(sanitize_urls_in_text(esc_json_in))
+            self.assertEqual(esc_json_py, {"a": "https://a.test/cb?token=REDACTED&ok=1", "b": "https://b.test/"})
+            slash_json_py = json.loads(sanitize_urls_in_text('{"a":"https:\\/\\/a.test\\/?token=PRIVATE"}'))
+            self.assertEqual(slash_json_py, {"a": "https://a.test/?token=REDACTED"})
+            inf_json_py = json.loads(sanitize_urls_in_text('{"n":1e400,"a":"https://a.test/?code=PRIVATE"}'))
+            self.assertEqual(inf_json_py, {"n": None, "a": "https://a.test/?code=REDACTED"})
+            inf_benign_py = json.loads(sanitize_urls_in_text('{"n":1e400,"a":"https://a.test/"}'))
+            self.assertEqual(inf_benign_py, {"n": None, "a": "https://a.test/"})
+
+            # P0-9: `fetch` 24,000-char boundary (`23,979 * 'x' + ' https://AlphaValue42@example.test/'`)
+            # tested BOTH by running actual `BROWSER_FETCH_JS` in Node AND through `BrowserEngine.dispatch(fetch)`
+            # with exact non-empty prefix + `[url_truncated]` suffix equality assertions!
+            fetch_boundary_body = ("x" * 23_979) + " https://AlphaValue42@example.test/path?code=FETCHPRIV"
+            expected_fetch_clean = ("x" * 23_979) + " [url_truncated]"
+            node_fetch_script = (
+                "const fn = " + BROWSER_FETCH_JS + ";\n"
+                "globalThis.window = { fetch: async () => ({ ok: true, status: 200, statusText: 'OK', "
+                "url: 'https://u:p@example.test/api?token=URLTOK', "
+                "headers: { get: () => 'text/plain' }, "
+                "text: async () => " + json.dumps(fetch_boundary_body) + " }) };\n"
+                "fn({ url: 'https://example.test/api', method: 'GET', maxChars: 24000 }).then((r) => {"
+                "process.stdout.write(JSON.stringify(r)); });\n"
+            )
+            nf = subprocess.run(["node", "-e", node_fetch_script], capture_output=True, text=True, check=True)
+            nf_res = json.loads(nf.stdout)
+            self.assertTrue(nf_res["ok"])
+            self.assertTrue(nf_res["truncated"])
+            self.assertEqual(
+                nf_res["body"],
+                expected_fetch_clean,
+                f"BROWSER_FETCH_JS must preserve exact 23,979-char 'x' prefix + '[url_truncated]' (got len={len(nf_res['body'])}, tail={nf_res['body'][-40:]!r})",
+            )
+            self.assertNotIn("AlphaValue", nf_res["body"])
+            self.assertNotIn("FETCHPRIV", nf_res["body"])
+            self.assertEqual(nf_res["url"], "https://example.test/api?token=REDACTED")
+
+            # Also verify Python-side defensive guard in `action == 'fetch'` even if a raw stub truncates at 24,000!
+            class _RawTruncFetchPage(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    if "window.fetch" in str(script):
+                        return {
+                            "ok": True,
+                            "status": 200,
+                            "statusText": "OK",
+                            "url": "https://u:p@example.test/api?code=PYFETCHURL",
+                            "contentType": "text/plain",
+                            "binary": False,
+                            "bytes": len(fetch_boundary_body),
+                            "body": fetch_boundary_body[:24_000],
+                            "truncated": True,
+                        }
+                    return await super().evaluate(script, *args)
+
+            raw_fetch_page = _RawTruncFetchPage("https://example.test/", "Fetch", visible=True, focused=True)
+            eng_br._context = _FakeCtx([raw_fetch_page])
+            eng_br._active_page = raw_fetch_page
+            py_fetch_res = await eng_br.dispatch({"action": "fetch", "url": "https://example.test/api"})
+            self.assertEqual(py_fetch_res["exitCode"], 0)
+            self.assertEqual(py_fetch_res["result"]["body"], expected_fetch_clean)
+            self.assertNotIn("AlphaValue", py_fetch_res["result"]["body"])
+            self.assertEqual(py_fetch_res["result"]["url"], "https://example.test/api?code=REDACTED")
+            deep35 = {"url": "https://u:p@example.test/?code=OVERDEEP35"}
+            for _ in range(35):
+                deep35 = {"next": deep35}
+            clean35 = _sanitize_value_urls(deep35)
+            self.assertNotIn("OVERDEEP35", json.dumps(clean35))
+            self.assertIn("[truncated]", json.dumps(clean35))
+            cyc = {"url": "https://u:p@example.test/?code=CYCPRIV"}
+            cyc["self"] = cyc
+            clean_cyc = _sanitize_value_urls(cyc)
+            self.assertEqual(clean_cyc["url"], "https://example.test/?code=REDACTED")
+            self.assertEqual(clean_cyc["self"], "[circular]")
+
+            bad_port_page = _BoundaryReadPage(
+                "Malformed port https://example.test:bad/x and https://u:p@example.test:bad/y?code=BADPORTPRIV"
+            )
+            eng_br._context = _FakeCtx([bad_port_page])
+            eng_br._active_page = bad_port_page
+            bp_res = await eng_br.dispatch({"action": "read"})
+            self.assertEqual(bp_res["exitCode"], 0, f"Malformed port must NOT crash read: {bp_res}")
+            self.assertIn("https://example.test:bad/x", bp_res["result"]["text"])
+            self.assertNotIn("u:p", bp_res["result"]["text"])
+            self.assertNotIn("BADPORTPRIV", bp_res["result"]["text"])
+
+            # (h3) P0-9: click.target (button aria-label URL), dialog.message/defaultValue, and non-sensitive error URLs sanitized!
+            class _AriaUrlElem:
+                async def evaluate(self, script, *_a):
+                    return "<button> Open https://u:p@example.test/btn?code=BTNPRIV#token=BTNHASH"
+
+            target_clean = await BrowserEngine._describe_target(_AriaUrlElem(), "ref:1")
+            self.assertNotIn("u:p", target_clean)
+            self.assertNotIn("BTNPRIV", target_clean)
+            self.assertNotIn("BTNHASH", target_clean)
+            eng_br._pending_dialogs[bad_port_page] = {
+                "dialog": _FakeDialog(),
+                "type": "prompt",
+                "message": "Confirm https://u:p@example.test/d?code=DLGPRIV",
+                "defaultValue": "https://a:b@example.test/def?ticket=DEFPRIV",
+            }
+            dlg_payload = eng_br._pending_dialog_payload(bad_port_page)
+            self.assertNotIn("u:p", dlg_payload["message"])
+            self.assertNotIn("DLGPRIV", dlg_payload["message"])
+            self.assertNotIn("a:b", dlg_payload["defaultValue"])
+            self.assertNotIn("DEFPRIV", dlg_payload["defaultValue"])
+            eng_br._pending_dialogs.clear()
+
+            # Non-sensitive error containing a URL with userinfo -> sanitized in result.error!
+            class _ErrUrlPage(_DualTabPage):
+                async def evaluate(self, script, *args):
+                    raise RuntimeError("Failed reaching https://AlphaValue42@example.test/fail?ok=1")
+
+            err_url_page = _ErrUrlPage("https://example.test/", "Err", visible=True, focused=True)
+            eng_br._context = _FakeCtx([err_url_page])
+            eng_br._active_page = err_url_page
+            eu_res = await eng_br.dispatch({"action": "read"})
+            self.assertEqual(eu_res["exitCode"], 1)
+            self.assertNotIn("AlphaValue42", eu_res["result"]["error"])
+            self.assertIn("https://example.test/fail?ok=1", eu_res["result"]["error"])
+
+            # 2. P0-3: Explicit coordinate click re-verifies revision AFTER async probes and BEFORE page.mouse.click!
+            mouse_clicks = [0]
+
+            class _FakeMouse:
+                async def click(self, x, y, button="left"):
+                    mouse_clicks[0] += 1
+
+                async def dblclick(self, x, y, button="left"):
+                    mouse_clicks[0] += 1
+
+            coord_page = _DualTabPage("https://app.example.test/canvas", "Canvas", visible=True, focused=True)
+            coord_page.mouse = _FakeMouse()
+            eng_coord = BrowserEngine()
+            eng_coord._browser = _FakeBrowser(True)
+            eng_coord._context = _FakeCtx([coord_page])
+            eng_coord._active_page = coord_page
+            check_calls = [0]
+
+            async def _takeover_before_mouse(rev):
+                check_calls[0] += 1
+                if check_calls[0] >= 2:
+                    raise HandoffInterrupted("Human took over before mouse click")
+
+            coord_res = await eng_coord.dispatch(
+                {"action": "click", "x": 120, "y": 240},
+                control_check=_takeover_before_mouse,
+                revision=3,
+            )
+            self.assertEqual(coord_res["exitCode"], 125)
+            self.assertTrue(coord_res["handoff"])
+            self.assertEqual(mouse_clicks[0], 0, "Explicit coord click must dispatch 0 clicks on takeover")
+
+            # 3. P1-4: Unified 350ms single monotonic deadline across scroll + click + diagnosis (never passes timeout=0!)
+            passed_timeouts = []
+            diag_evals = [0]
+
+            class _SlowBudgetElem:
+                async def scroll_into_view_if_needed(self, timeout=4000):
+                    passed_timeouts.append(("scroll", timeout))
+                    await asyncio.sleep(0.08)
+
+                async def evaluate(self, script, *_a):
+                    if "classifyBlocker" in str(script):
+                        diag_evals[0] += 1
+                        await asyncio.sleep(0.6)  # Would overrun if not bounded by shared deadline!
+                        return {"category": "pointer_intercepted_modal", "blockerTag": "div", "blockerRole": "dialog"}
+                    return ""
+
+                async def click(self, button="left", timeout=4000):
+                    passed_timeouts.append(("click", timeout))
+                    await asyncio.sleep(min(0.28, timeout / 1000.0))
+                    raise TimeoutError("ElementHandle.click: Timeout exceeded. <div> intercepts pointer events")
+
+                async def dispose(self):
+                    return None
+
+            eng_dl = BrowserEngine()
+            eng_dl._browser = _FakeBrowser(True)
+            eng_dl._context = _FakeCtx([coord_page])
+            eng_dl._active_page = coord_page
+
+            async def _resolve_dl(_page, _args, deadline=None):
+                return _SlowBudgetElem(), "ref:1", coord_page
+
+            eng_dl._resolve_element_handle = _resolve_dl  # type: ignore[method-assign]
+            t0 = time.monotonic()
+            dl_res = await eng_dl.dispatch({"action": "click", "ref": 1, "timeout_ms": 350})
+            elapsed = time.monotonic() - t0
+            self.assertEqual(dl_res["exitCode"], 1)
+            self.assertLess(elapsed, 0.65, f"350ms unified click deadline must not expand to 1.5s, got {elapsed:.3f}s")
+            for stage, to_val in passed_timeouts:
+                self.assertGreater(to_val, 0, f"Stage {stage} must never pass timeout=0 to Playwright")
+                self.assertLessEqual(to_val, 350)
+            self.assertEqual(dl_res["result"]["errorCategory"], "pointer_intercepted_unknown")
+
+            # 3b. P1-4: 350ms coordinate click shares one deadline across probes + pre-dispatch control_check ->
+            #     0 mouse clicks & strictly bounded (<0.55s)!
+            mouse_clicks[0] = 0
+            coord_chk_calls = [0]
+
+            async def _slow_control_check(_rev):
+                coord_chk_calls[0] += 1
+                if coord_chk_calls[0] >= 2:
+                    await asyncio.sleep(0.45)
+
+            t_coord0 = time.monotonic()
+            coord_to_res = await eng_coord.dispatch(
+                {"action": "click", "x": 120, "y": 240, "timeout_ms": 350},
+                control_check=_slow_control_check,
+                revision=3,
+            )
+            coord_elapsed = time.monotonic() - t_coord0
+            self.assertEqual(coord_to_res["exitCode"], 1)
+            self.assertLess(coord_elapsed, 0.55, f"350ms coord click overran: {coord_elapsed:.3f}s")
+            self.assertEqual(mouse_clicks[0], 0, "Timed-out coordinate click must dispatch 0 mouse clicks")
+
+            # 3c. P1-4: _resolve_element_handle sub-stage timeout reports actual remaining stage budget (~150ms, NOT 350ms!)
+            class _SlowLocator:
+                async def element_handle(self, timeout=4000):
+                    raise TimeoutError(f"Locator.element_handle: Timeout {timeout}ms exceeded")
+
+            eng_sub = BrowserEngine()
+            eng_sub._browser = _FakeBrowser(True)
+            eng_sub._context = _FakeCtx([coord_page])
+            eng_sub._active_page = coord_page
+
+            async def _slow_wait_loc(page, *, make_locator, desc, state="visible", timeout_ms=4000):
+                await asyncio.sleep(0.20)  # Consumes ~200ms of 350ms -> ~150ms left for element_handle!
+                return _SlowLocator(), coord_page
+
+            eng_sub._wait_for_locator_state = _slow_wait_loc  # type: ignore[method-assign]
+            sub_res = await eng_sub.dispatch({"action": "click", "selector": "#btn", "timeout_ms": 350})
+            self.assertEqual(sub_res["exitCode"], 1)
+            sub_to = sub_res["result"].get("timeoutMs")
+            self.assertIsNotNone(sub_to)
+            self.assertLess(sub_to, 260, f"Sub-stage timeout must report remaining budget (~150ms), not 350ms; got {sub_to}")
+            self.assertGreaterEqual(sub_to, 50)
+
+            # 3d. P0-8: Pure keyword-less secret ("AlphaValue42", NO secret/token/key/password words!) past char 600
+            #     before pointer-template rewrite is forwarded via _rawErrorForSecretGate; >65536B sets _rawErrorTruncated
+            #     and suppresses timeoutMs; Python crash log NEVER prints raw exception text ("Page crashed AlphaValue42")!
+            class _RawSecretElem:
+                def __init__(self, mode="normal"):
+                    self.mode = mode
+
+                async def scroll_into_view_if_needed(self, timeout=4000):
+                    return None
+
+                async def evaluate(self, script, *_a):
+                    if "classifyBlocker" in str(script):
+                        return {"category": "pointer_intercepted_non_modal", "blockerTag": "div", "blockerRole": ""}
+                    return ""
+
+                async def click(self, button="left", timeout=4000):
+                    if self.mode == "huge":
+                        raise TimeoutError("ElementHandle.click: Timeout 300ms exceeded. " + ("q" * 70_000) + " AlphaValue42")
+                    raise TimeoutError(
+                        "ElementHandle.click: Timeout 300ms exceeded. "
+                        + ("a" * 650)
+                        + " <div>AlphaValue42</div> intercepts pointer events"
+                    )
+
+                async def dispose(self):
+                    return None
+
+            eng_rs = BrowserEngine()
+            eng_rs._browser = _FakeBrowser(True)
+            eng_rs._context = _FakeCtx([coord_page])
+            eng_rs._active_page = coord_page
+
+            async def _resolve_rs(_page, _args, deadline=None):
+                return _RawSecretElem("normal"), "ref:8", coord_page
+
+            eng_rs._resolve_element_handle = _resolve_rs  # type: ignore[method-assign]
+            rs_res = await eng_rs.dispatch({"action": "click", "ref": 8, "timeout_ms": 350})
+            self.assertEqual(rs_res["exitCode"], 1)
+            self.assertNotIn("AlphaValue42", rs_res["result"]["error"])
+            self.assertIn("AlphaValue42", rs_res.get("_rawErrorForSecretGate", ""))
+
+            # >65536B raw error -> _rawErrorTruncated: True & conservative errorSensitive + timeoutMs suppressed!
+            async def _resolve_huge(_page, _args, deadline=None):
+                return _RawSecretElem("huge"), "ref:9", coord_page
+
+            eng_rs._resolve_element_handle = _resolve_huge  # type: ignore[method-assign]
+            huge_res = await eng_rs.dispatch({"action": "click", "ref": 9, "timeout_ms": 350})
+            self.assertEqual(huge_res["exitCode"], 1)
+            self.assertTrue(huge_res.get("_rawErrorTruncated"))
+            self.assertTrue(huge_res["result"].get("errorSensitive"))
+            self.assertNotIn("timeoutMs", huge_res["result"])
+
+            # >65536 UTF-8 bytes raw error (22,000 × "界" = 66,000 bytes, ONLY 22,000 chars!) ->
+            # MUST set _rawErrorTruncated: True, errorSensitive: True, and suppress timeoutMs!
+            class _Utf8HugeElem(_RawSecretElem):
+                async def click(self, button="left", timeout=4000):
+                    raise TimeoutError("ElementHandle.click: Timeout 300ms exceeded. " + ("界" * 22_000) + " AlphaValue42")
+
+            async def _resolve_utf8_huge(_page, _args, deadline=None):
+                return _Utf8HugeElem("huge"), "ref:10", coord_page
+
+            eng_rs._resolve_element_handle = _resolve_utf8_huge  # type: ignore[method-assign]
+            utf8_res = await eng_rs.dispatch({"action": "click", "ref": 10, "timeout_ms": 350})
+            self.assertEqual(utf8_res["exitCode"], 1)
+            self.assertTrue(utf8_res.get("_rawErrorTruncated"), "22,000 CJK chars (66,000 UTF-8 bytes) must trigger _rawErrorTruncated")
+            self.assertTrue(utf8_res["result"].get("errorSensitive"))
+            self.assertNotIn("timeoutMs", utf8_res["result"])
+            self.assertLessEqual(len(utf8_res.get("_rawErrorForSecretGate", "").encode("utf-8")), 65_536)
+
+            # Python crash log prints ONLY fixed category code (NEVER raw exception text "Page crashed AlphaValue42")!
+            crash_stderr = io.StringIO()
+            old_se = sys.stderr
+            sys.stderr = crash_stderr
+            try:
+                eng_rs._log_crash_event("dispatch:click", RuntimeError("Page crashed AlphaValue42"))
+            finally:
+                sys.stderr = old_se
+            self.assertIn("page_crashed", crash_stderr.getvalue())
+            self.assertNotIn("AlphaValue42", crash_stderr.getvalue())
+
+            # 4. P1-5: Pointer interception error containing class="crashed" MUST NOT trigger crash detection or close page!
+            self.assertFalse(_is_page_crashed_error('ElementHandle.click: <div class="crashed"> intercepts pointer events'))
+            crash_page = _DualTabPage("https://app.example.test/page", "Page", visible=True, focused=True)
+
+            class _CrashClassElem:
+                async def scroll_into_view_if_needed(self, timeout=4000):
+                    return None
+
+                async def evaluate(self, script, *_a):
+                    if "classifyBlocker" in str(script):
+                        return {"category": "pointer_intercepted_non_modal", "blockerTag": "div", "blockerRole": ""}
+                    return ""
+
+                async def click(self, button="left", timeout=4000):
+                    raise TimeoutError('ElementHandle.click: Timeout 300ms exceeded. <div class="crashed"> intercepts pointer events')
+
+                async def dispose(self):
+                    return None
+
+            eng_cr = BrowserEngine()
+            eng_cr._browser = _FakeBrowser(True)
+            eng_cr._context = _FakeCtx([crash_page])
+            eng_cr._active_page = crash_page
+
+            async def _resolve_cr(_page, _args, deadline=None):
+                return _CrashClassElem(), "ref:2", crash_page
+
+            eng_cr._resolve_element_handle = _resolve_cr  # type: ignore[method-assign]
+            cr_res = await eng_cr.dispatch({"action": "click", "ref": 2, "timeout_ms": 350})
+            self.assertEqual(cr_res["exitCode"], 1)
+            self.assertEqual(cr_res["result"]["errorCategory"], "pointer_intercepted_non_modal")
+            self.assertEqual(crash_page.close_calls, 0, "Pointer interception with class='crashed' must NEVER close page")
+            self.assertIs(eng_cr._active_page, crash_page)
+
+            # 5. P1-8: wait(condition) throwing non-timeout script error with "timeout" word -> NO timeoutMs;
+            #    multi-stage wait timeout -> actual remaining budget; sensitive text past 600 chars -> errorSensitive & NO timeoutMs!
+            class _WaitPage(_DualTabPage):
+                def __init__(self):
+                    super().__init__("https://app.example.test/step1", "Wait", visible=True, focused=True)
+                    self.mode = "script_err"
+
+                async def wait_for_function(self, cond, timeout=8000):
+                    if self.mode == "script_err":
+                        raise RuntimeError("Page.wait_for_function: script threw custom timeout message")
+                    if self.mode == "sensitive_tail":
+                        raise TimeoutError("Page.wait_for_function: Timeout exceeded " + ("x" * 700) + " password=hidden-tail-secret")
+                    raise TimeoutError(f"Page.wait_for_function: Timeout {timeout}ms exceeded")
+
+            wpage = _WaitPage()
+            eng_w = BrowserEngine()
+            eng_w._browser = _FakeBrowser(True)
+            eng_w._context = _FakeCtx([wpage])
+            eng_w._active_page = wpage
+
+            # (a) Non-timeout exception containing "timeout" word MUST NOT emit timeoutMs
+            w1 = await eng_w.dispatch({"action": "wait", "condition": "() => false", "timeout_ms": 1000})
+            self.assertEqual(w1["exitCode"], 1)
+            self.assertNotIn("timeoutMs", w1["result"])
+
+            # (b) Sensitive text past 600 chars MUST set errorSensitive=True and suppress timeoutMs BEFORE truncation!
+            wpage.mode = "sensitive_tail"
+            w2 = await eng_w.dispatch({"action": "wait", "condition": "() => false", "timeout_ms": 1000})
+            self.assertEqual(w2["exitCode"], 1)
+            self.assertTrue(w2["result"].get("errorSensitive"))
+            self.assertNotIn("timeoutMs", w2["result"])
+
+            # (c) Multi-stage wait (url takes ~180ms, then condition times out) reports remaining stage budget (< 920ms), NOT full 1000ms!
+            wpage.mode = "stage_timeout"
+
+            async def _slow_url_match(_p, _u, _s, _c, _r):
+                await asyncio.sleep(0.18)
+
+            eng_w._wait_for_url = _slow_url_match  # type: ignore[method-assign]
+            w3 = await eng_w.dispatch({"action": "wait", "url": "/done", "condition": "() => false", "timeout_ms": 1000})
+            self.assertEqual(w3["exitCode"], 1)
+            self.assertIn("timeoutMs", w3["result"])
+            self.assertLess(w3["result"]["timeoutMs"], 920)
+            self.assertGreaterEqual(w3["result"]["timeoutMs"], 100)
+
+            # 6. P2-12: daemon.py ASCII-only revision parser rejects "²" & huge ints; oversized UDS line maps to 125!
+            self.assertIsNone(_parse_required_revision("²"))
+            self.assertIsNone(_parse_required_revision("٢"))
+            self.assertIsNone(_parse_required_revision(10**18))
+            self.assertEqual(_parse_required_revision("0"), 0)
+            self.assertEqual(_parse_required_revision("42"), 42)
+
+            with tempfile.TemporaryDirectory(prefix="cd-p212-") as tmp:
+                run_dir = Path(tmp)
+                huge_sock = run_dir / "huge-control.sock"
+
+                async def _huge_handler(r, w):
+                    await r.readline()
+                    # Send > 64KB with NO newline -> triggers LimitOverrunError/ValueError!
+                    w.write(b"{" + (b"a" * 80_000))
+                    await w.drain()
+                    w.close()
+                    await w.wait_closed()
+
+                huge_srv = await asyncio.start_unix_server(_huge_handler, path=str(huge_sock))
+                try:
+                    with self.assertRaises(HandoffInterrupted):
+                        await ReadOnlyControlClient(huge_sock).verify("²")
+                    with self.assertRaises(HandoffInterrupted):
+                        await ReadOnlyControlClient(huge_sock).verify(0)
+
+                    daemon_huge = AutomationDaemon(
+                        run_dir / "auto-huge.sock",
+                        control_sock_path=huge_sock,
+                        browser_engine=BrowserEngine(run_dir=run_dir),
+                        desktop_engine=DesktopEngine(run_dir=run_dir),
+                    )
+                    rpc_huge = await daemon_huge.dispatch_rpc(
+                        {"jsonrpc": "2.0", "id": 11, "method": "browser.execute", "params": {"revision": 0, "args": {"action": "url"}}}
+                    )
+                    self.assertNotIn("error", rpc_huge)
+                    self.assertEqual(rpc_huge["result"]["exitCode"], 125)
+                    self.assertTrue(rpc_huge["result"]["handoff"])
+                finally:
+                    huge_srv.close()
+                    await huge_srv.wait_closed()
 
         asyncio.run(scenario())
 

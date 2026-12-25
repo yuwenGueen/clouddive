@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sys
 import time
@@ -31,37 +32,65 @@ else:
 
 
 MAX_LINE_BYTES = 16 * 1024 * 1024
+MAX_CONTROL_LINE_BYTES = 64 * 1024
+_MAX_SAFE_REVISION = 9_007_199_254_740_991
+_ASCII_REVISION_RE = re.compile(r"^(?:0|[1-9][0-9]{0,15})$")
+
+
+def _parse_required_revision(raw: Any) -> int | None:
+    """Strictly validate a non-negative ASCII integer revision (`0` is valid; None/bool/empty/invalid rejected)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= _MAX_SAFE_REVISION else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if _ASCII_REVISION_RE.fullmatch(text):
+            val = int(text)
+            return val if 0 <= val <= _MAX_SAFE_REVISION else None
+    return None
 
 
 class ReadOnlyControlClient:
-    """Queries the Node gateway's read-only control UDS socket (no disk marker files)."""
+    """Queries the Node gateway's read-only control UDS socket (fail-closed re-verification)."""
 
     def __init__(self, control_sock_path: str | Path | None):
         self.socket_path = str(control_sock_path) if control_sock_path else ""
 
-    async def verify(self, expected_revision: int | None = None) -> None:
+    async def verify(self, expected_revision: Any = None) -> None:
+        rev = _parse_required_revision(expected_revision)
+        if rev is None:
+            raise HandoffInterrupted("Control revision is required for execution re-verification.")
         if not self.socket_path or not os.path.exists(self.socket_path):
-            return
+            raise HandoffInterrupted("Control verification socket is unavailable.")
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(self.socket_path),
+                asyncio.open_unix_connection(self.socket_path, limit=MAX_CONTROL_LINE_BYTES),
                 timeout=1.0,
             )
-        except OSError:
-            return
+        except (OSError, asyncio.TimeoutError, ValueError):
+            raise HandoffInterrupted("Control verification socket connection failed.")
         try:
-            rev_token = "null" if expected_revision is None else str(int(expected_revision))
-            writer.write(f"CHECK {rev_token}\n".encode("utf-8"))
+            writer.write(f"CHECK {rev}\n".encode("utf-8"))
             await writer.drain()
             raw = await asyncio.wait_for(reader.readline(), timeout=1.0)
-            if not raw:
-                return
-            state = json.loads(raw.decode("utf-8"))
-            if state.get("allowed") is False or state.get("userControl") is True:
+            if not raw or len(raw) > MAX_CONTROL_LINE_BYTES or not raw.endswith(b"\n"):
+                raise HandoffInterrupted("Control verification returned an invalid or oversized response.")
+            try:
+                state = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise HandoffInterrupted("Control verification returned an invalid response.")
+            if not isinstance(state, dict):
+                raise HandoffInterrupted("Control verification returned an invalid response.")
+            resp_rev = state.get("revision")
+            rev_mismatch = isinstance(resp_rev, bool) or resp_rev != rev
+            if state.get("allowed") is not True or state.get("userControl") is True or rev_mismatch:
                 raise HandoffInterrupted(
                     state.get("error") or "Desktop is currently under human control.",
                     state=state,
                 )
+        except (OSError, asyncio.TimeoutError, asyncio.LimitOverrunError, ValueError):
+            raise HandoffInterrupted("Control verification request failed, overflowed, or timed out.")
         finally:
             writer.close()
             try:
@@ -130,6 +159,11 @@ class AutomationDaemon:
                 result = {"ok": True, "stopping": True}
             elif method == "browser.detach":
                 result = await self.browser.detach()
+            elif method == "control.sync":
+                # Non-blocking immediate takeover revocation signal (never waits for browser._lock or delayed detach).
+                if hasattr(self.browser, "notify_control_state"):
+                    self.browser.notify_control_state(params.get("control"), params.get("revision"))
+                result = {"ok": True}
             elif method == "browser.execute":
                 args = params.get("args") if isinstance(params.get("args"), dict) else params
                 rev = params.get("revision")
@@ -169,6 +203,18 @@ class AutomationDaemon:
             if req_id is None:
                 return None
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        except HandoffInterrupted as hi:
+            if req_id is None:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "exitCode": HandoffInterrupted.exit_code,
+                    "handoff": True,
+                    "result": {"ok": False, "handoff": True, "error": str(hi)},
+                },
+            }
         except Exception as err:
             if req_id is None:
                 return None

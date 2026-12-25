@@ -167,6 +167,20 @@ class TestPackagesAndPersistence(unittest.TestCase):
             self.assertNotIn(excluded, members, f"Non-allowlisted junk should not be in members: {excluded}")
         self.assertEqual(len(summary["chromeAllowlist"]["skippedOversizedIdb"]), 1)
 
+    def test_state_archive_preserves_business_nested_clouddive_dir_and_root_exclude_compat(self):
+        # Root /.clouddive/ local exclude must not swallow business sub/.clouddive/ files in workspace archive
+        (self.ws / ".clouddive" / "local" / "bin").mkdir(parents=True)
+        (self.ws / ".clouddive" / "local" / "bin" / "tool").write_text("#!/bin/sh\n", "utf-8")
+        (self.ws / ".git" / "info").mkdir(parents=True)
+        (self.ws / ".git" / "info" / "exclude").write_text("/.clouddive/\n", "utf-8")
+        (self.ws / "sub" / ".clouddive").mkdir(parents=True)
+        (self.ws / "sub" / ".clouddive" / "app.txt").write_text("business\n", "utf-8")
+
+        members, summary, _ = self.state.collect_archive_members()
+        self.assertIn(".clouddive/local", members)
+        self.assertIn("sub", members)
+        self.assertIn("sub", summary["workspaceEntries"])
+
 
 if __name__ == "__main__":
     unittest.main()

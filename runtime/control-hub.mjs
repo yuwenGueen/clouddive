@@ -235,7 +235,18 @@ export function createControlHub({
     };
   }
 
-  function checkAgentAccess(expectedRevision = undefined) {
+  function parseStrictRevision(raw) {
+    if (typeof raw === "number") {
+      return Number.isInteger(raw) && raw >= 0 ? raw : null;
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (/^(?:0|[1-9]\d*)$/.test(trimmed)) return Number(trimmed);
+    }
+    return null;
+  }
+
+  function checkAgentAccess(expectedRevision = undefined, { requireRevision = false } = {}) {
     const snap = getState();
     if (snap.userControl) {
       return {
@@ -247,12 +258,34 @@ export function createControlHub({
         ...snap,
       };
     }
-    if (
-      expectedRevision !== undefined &&
-      expectedRevision !== null &&
-      Number.isFinite(Number(expectedRevision)) &&
-      Number(expectedRevision) !== snap.revision
-    ) {
+    if (expectedRevision === undefined || expectedRevision === null) {
+      if (requireRevision) {
+        return {
+          allowed: false,
+          status: HANDOFF_HTTP_STATUS,
+          exitCode: HANDOFF_EXIT_CODE,
+          handoff: true,
+          error: "Control revision is required for re-verification.",
+          ...snap,
+        };
+      }
+      return {
+        allowed: true,
+        ...snap,
+      };
+    }
+    const parsedRev = parseStrictRevision(expectedRevision);
+    if (parsedRev === null) {
+      return {
+        allowed: false,
+        status: HANDOFF_HTTP_STATUS,
+        exitCode: HANDOFF_EXIT_CODE,
+        handoff: true,
+        error: "Invalid control revision for re-verification.",
+        ...snap,
+      };
+    }
+    if (parsedRev !== snap.revision) {
       return {
         allowed: false,
         status: HANDOFF_HTTP_STATUS,
@@ -431,10 +464,9 @@ export function createControlHub({
           buf = buf.slice(nl + 1);
           if (!line) continue;
           let response;
-          if (line.startsWith("CHECK ")) {
-            const revRaw = line.slice(6).trim();
-            const expected = revRaw === "" || revRaw === "null" ? undefined : Number(revRaw);
-            response = checkAgentAccess(expected);
+          if (line === "CHECK" || line.startsWith("CHECK ")) {
+            const revRaw = line.length > 5 ? line.slice(5).trim() : "";
+            response = checkAgentAccess(revRaw === "" ? undefined : revRaw, { requireRevision: true });
           } else {
             response = { ok: true, ...getFullSnapshot() };
           }

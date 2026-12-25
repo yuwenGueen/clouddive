@@ -320,14 +320,30 @@ export function createX11InputBridge({
     return { ok: true, action: "type", length: text.length, submitted: Boolean(payload.submit) };
   };
 
-  function performAction(payload) {
-    const task = serialQueue.then(() => executeUnlocked(payload));
+  function runBeforeExecute(beforeExecute) {
+    if (typeof beforeExecute !== "function") return;
+    const gate = beforeExecute();
+    if (gate && gate.allowed === false) {
+      const err = new Error(gate.error || "Desktop action interrupted by human takeover.");
+      err.handoff = true;
+      err.exitCode = gate.exitCode || 125;
+      err.httpStatus = gate.status || 409;
+      throw err;
+    }
+  }
+
+  function performAction(payload, { beforeExecute = null } = {}) {
+    const task = serialQueue.then(() => {
+      runBeforeExecute(beforeExecute);
+      return executeUnlocked(payload);
+    });
     serialQueue = task.catch(() => {});
     return task;
   }
 
-  function pasteFromClipboard() {
+  function pasteFromClipboard({ beforeExecute = null } = {}) {
     const task = serialQueue.then(async () => {
+      runBeforeExecute(beforeExecute);
       const isTerm = await detectTerminalFocus();
       const pasteChord = isTerm ? "ctrl+shift+v" : "ctrl+v";
       await runXdotool(["key", "--clearmodifiers", pasteChord]);

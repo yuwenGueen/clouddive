@@ -12,8 +12,9 @@
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1425,6 +1426,714 @@ try {
   } finally {
     child.kill("SIGKILL");
     mockLlmServer.close();
+  }
+
+  // -------------------------------------------------------------------------
+  // 6b. Real server.mjs E2E: structured timeoutMs in server.log + private chat batch gate vs unaffected HTTP /browser batch
+  // -------------------------------------------------------------------------
+  {
+    const bStateDir = join(tmpRoot, "batch-gate-state");
+    const bRunDir = mkdtempSync("/tmp/cd-bg-");
+    const bWorkDir = join(tmpRoot, "batch-gate-work");
+    mkdirSync(bStateDir, { recursive: true });
+    mkdirSync(bWorkDir, { recursive: true });
+    writeFileSync(join(bStateDir, "ready"), "");
+    const bAutoSock = join(bRunDir, "automation.sock");
+    const bApiToken = "chat-batch-gate-token-0123456789abcdef";
+    // Pure keyword-less secret (zero 'secret'/'token'/'key'/'password'/'sk-' words!) + unregistered control
+    const bChatSecret = "AlphaValue42";
+    const bUnregPlain = "UnregPlain99";
+
+    const daemonCalls = [];
+    const seenLlmBodies = [];
+    let failMode = "non_modal";
+    const mockUds = createNetServer((conn) => {
+      let buf = "";
+      conn.setEncoding("utf8");
+      conn.on("data", (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const raw = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!raw) continue;
+          const req = JSON.parse(raw);
+          let result = { ok: true };
+          if (req.method === "system.ping") {
+            result = { ok: true, pid: process.pid, chromeConnected: true, display: ":99" };
+          } else if (req.method === "browser.execute") {
+            const bArgs = req.params?.args || {};
+            daemonCalls.push(bArgs);
+            if (failMode === "cdp_disconnect") {
+              result = {
+                exitCode: 1,
+                result: {
+                  ok: false,
+                  action: bArgs.action,
+                  error: "Target closed: browser has been closed",
+                },
+              };
+            } else if (failMode === "raw_gate_secret") {
+              // P0-8: Pure keyword-less registered secret (AlphaValue42) ONLY in _rawErrorForSecretGate past char 600
+              // before pointer-intercepted template rewrite (zero password=/token=/secret keywords!).
+              result = {
+                exitCode: 1,
+                _rawErrorForSecretGate: `ElementHandle.click: Timeout 4000ms exceeded. ${"q".repeat(650)} <div>${bChatSecret}</div> intercepts pointer events`,
+                result: {
+                  ok: false,
+                  action: "click",
+                  errorCategory: "pointer_intercepted_non_modal",
+                  timeoutMs: 4000,
+                  error: "ElementHandle.click: Timeout 4000ms exceeded. Blocked by non-modal container <div>.",
+                },
+              };
+            } else if (failMode === "raw_gate_unregistered") {
+              // Dual control: unregistered plain string past char 600 MUST NOT falsely suppress timeoutMs!
+              result = {
+                exitCode: 1,
+                _rawErrorForSecretGate: `ElementHandle.click: Timeout 4000ms exceeded. ${"q".repeat(650)} <div>${bUnregPlain}</div> intercepts pointer events`,
+                result: {
+                  ok: false,
+                  action: "click",
+                  errorCategory: "pointer_intercepted_non_modal",
+                  timeoutMs: 4000,
+                  error: "ElementHandle.click: Timeout 4000ms exceeded. Blocked by non-modal container <div>.",
+                },
+              };
+            } else if (failMode === "raw_gate_truncated") {
+              // >65536B truncated raw error -> conservative suppression of timeoutMs + masked error!
+              result = {
+                exitCode: 1,
+                _rawErrorForSecretGate: "ElementHandle.click: Timeout 4000ms exceeded.",
+                _rawErrorTruncated: true,
+                result: {
+                  ok: false,
+                  action: "click",
+                  timeoutMs: 4000,
+                  error: "ElementHandle.click: Timeout 4000ms exceeded.",
+                },
+              };
+            } else if (failMode === "viewer_nav_secret") {
+              result = {
+                exitCode: 1,
+                _rawErrorForSecretGate: `Page.goto failed with ${bChatSecret}`,
+                result: {
+                  ok: false,
+                  action: bArgs.action,
+                  error: `Page.goto failed with ${bChatSecret}`,
+                },
+              };
+            } else if (failMode === "coe_batch_raw_secret") {
+              if (bArgs.action === "click") {
+                result = {
+                  exitCode: 1,
+                  _rawErrorForSecretGate: `ElementHandle.click failed near ${bChatSecret}`,
+                  result: {
+                    ok: false,
+                    action: "click",
+                    timeoutMs: 4000,
+                    error: "ElementHandle.click failed.",
+                  },
+                };
+              } else {
+                result = { exitCode: 0, result: { ok: true, action: bArgs.action, url: "https://app.example.test/ok" } };
+              }
+            } else if (failMode === "sensitive") {
+              result = {
+                exitCode: 1,
+                result: {
+                  ok: false,
+                  action: "click",
+                  timeoutMs: 4000,
+                  errorSensitive: true,
+                  error: `ElementHandle.click: Timeout 4000ms exceeded. ${"x".repeat(650)} password=mysecret ${bChatSecret}`,
+                },
+              };
+            } else {
+              result = {
+                exitCode: 1,
+                result: {
+                  ok: false,
+                  action: "click",
+                  errorCategory: "pointer_intercepted_non_modal",
+                  timeoutMs: 4000,
+                  clickStrategy: "standard",
+                  pageKey: "pk_e2e_batch_gate_0001",
+                  error: "ElementHandle.click: Timeout 4000ms exceeded. Blocked by non-modal container <div> (intercepts pointer events).",
+                },
+              };
+            }
+          }
+          conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+        }
+      });
+    });
+    await new Promise((r) => mockUds.listen(bAutoSock, r));
+
+    let llmStep = 0;
+    const mockGateLlm = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      seenLlmBodies.push(body);
+      const lastUser = [...(body.messages || [])].reverse().find((m) => m.role === "user")?.content || "";
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      llmStep += 1;
+      if (lastUser.includes("RUN_SENSITIVE_TIMEOUT")) {
+        if (llmStep === 1) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "sens_1", type: "function", function: { name: "browser", arguments: JSON.stringify({ action: "click", ref: 1 }) } }] } }] })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: "done" } }] })}\n\n`);
+        }
+      } else {
+        res.write(`data: ${JSON.stringify({
+          choices: [{
+            delta: {
+              tool_calls: [{
+                index: 0,
+                id: "bg_1",
+                type: "function",
+                function: {
+                  name: "browser",
+                  arguments: JSON.stringify({
+                    action: "batch",
+                    continue_on_error: true,
+                    steps: [
+                      { action: "click", ref: 1 },
+                      { action: "click", ref: 2 },
+                      { action: "click", ref: 3 },
+                      { action: "click", ref: 4 },
+                      { action: "click", ref: 5 },
+                    ],
+                  }),
+                },
+              }],
+            },
+          }],
+        })}\n\n`);
+      }
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+    await new Promise((r) => mockGateLlm.listen(0, "127.0.0.1", r));
+    const bLlmPort = mockGateLlm.address().port;
+    const bProbe = createServer();
+    await new Promise((r) => bProbe.listen(0, "127.0.0.1", r));
+    const bGwPort = bProbe.address().port;
+    await new Promise((r) => bProbe.close(r));
+    const bWakeMarker = join(tmpRoot, "b-session-wake-must-not-run");
+    const bFakeSession = join(tmpRoot, "fake-b-session.sh");
+    writeFileSync(bFakeSession, `#!/usr/bin/env bash\ntouch ${JSON.stringify(bWakeMarker)}\nexit 0\n`);
+    chmodSync(bFakeSession, 0o755);
+    const bChild = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(bGwPort),
+        CLOUDDIVE_STATE_DIR: bStateDir,
+        CLOUDDIVE_RUN_DIR: bRunDir,
+        CLOUDDIVE_CWD: bWorkDir,
+        CLOUDDIVE_SESSION_SCRIPT: bFakeSession,
+        CLOUDDIVE_API_TOKEN: bApiToken,
+        CLOUDDIVE_EPHEMERAL: "1",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let bLogs = "";
+    bChild.stdout.on("data", (d) => (bLogs += d.toString()));
+    bChild.stderr.on("data", (d) => (bLogs += d.toString()));
+    const bBase = `http://127.0.0.1:${bGwPort}`;
+    const bBearer = { authorization: `Bearer ${bApiToken}`, "content-type": "application/json" };
+
+    try {
+      for (let i = 0; i < 40; i++) {
+        try { if ((await fetch(`${bBase}/health`)).status === 200) break; } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      await fetch(`${bBase}/chat/config`, {
+        method: "POST",
+        headers: bBearer,
+        body: JSON.stringify({
+          provider: "custom",
+          baseUrl: `http://127.0.0.1:${bLlmPort}/v1`,
+          model: "mock-gate-model",
+          apiKey: bChatSecret,
+          persistMode: "memory",
+        }),
+      });
+      const bTicket = await fetch(`${bBase}/viewer-ticket`, { method: "POST", headers: bBearer }).then((r) => r.json());
+      const bRedir = await fetch(`${bBase}/viewer?ticket=${encodeURIComponent(bTicket.ticket)}`, { redirect: "manual" });
+      const bViewer = { cookie: (bRedir.headers.get("set-cookie") || "").split(";")[0], "content-type": "application/json" };
+
+      // 1) Chat batch with continue_on_error: true MUST stop at step 4 (step 5 never sent to UDS!) and log structured timeoutMs=4000
+      const r1 = await fetch(`${bBase}/viewer/chat/send`, {
+        method: "POST",
+        headers: bViewer,
+        body: JSON.stringify({ message: "RUN_BATCH_GATE" }),
+      });
+      assert.equal(r1.status, 200);
+      await r1.text();
+      assert.deepEqual(daemonCalls.map((c) => c.ref), [1, 2, 3, 4], "Chat private batch gate must stop before step 5");
+      assert.match(bLogs, /\[clouddive-chat\] tool_error name=browser action=batch ms=\d+ timeoutMs=4000(?: exit=\d+)? err=/, `Expected structured timeoutMs=4000 in server.log, got:\n${bLogs}`);
+
+      // 2) External HTTP POST /browser batch with continue_on_error: true MUST remain unaffected (all 5 steps execute!)
+      daemonCalls.length = 0;
+      const extResp = await fetch(`${bBase}/browser`, {
+        method: "POST",
+        headers: bBearer,
+        body: JSON.stringify({
+          action: "batch",
+          continue_on_error: true,
+          steps: [
+            { action: "click", ref: 1 },
+            { action: "click", ref: 2 },
+            { action: "click", ref: 3 },
+            { action: "click", ref: 4 },
+            { action: "click", ref: 5 },
+          ],
+        }),
+      });
+      assert.equal(extResp.status, 200);
+      assert.deepEqual(daemonCalls.map((c) => c.ref), [1, 2, 3, 4, 5], "External /browser API must not be affected by chat private gate");
+
+      // 3) Sensitive + secret mixed timeout error past 600 chars -> server.log AND model toolReceipt MUST both suppress timeoutMs and mask secrets!
+      const logStart = bLogs.length;
+      seenLlmBodies.length = 0;
+      failMode = "sensitive";
+      llmStep = 0;
+      const r2 = await fetch(`${bBase}/viewer/chat/send`, {
+        method: "POST",
+        headers: bViewer,
+        body: JSON.stringify({ message: "RUN_SENSITIVE_TIMEOUT" }),
+      });
+      assert.equal(r2.status, 200);
+      await r2.text();
+      const sensLogSlice = bLogs.slice(logStart);
+      assert.match(sensLogSlice, /\[clouddive-chat\] tool_error name=browser action=click ms=\d+(?: exit=\d+)? err=\[已隐藏\]/);
+      assert.doesNotMatch(sensLogSlice, /timeoutMs=/, "Sensitive error log must suppress timeoutMs");
+      assert.equal(sensLogSlice.includes("mysecret"), false);
+      assert.equal(sensLogSlice.includes(bChatSecret), false);
+      const secondLlmMsgs = seenLlmBodies[1]?.messages || [];
+      const modelToolMsg = [...secondLlmMsgs].reverse().find((m) => m.role === "tool");
+      assert.ok(modelToolMsg, "Expected tool message sent back to model");
+      const parsedModelTool = JSON.parse(modelToolMsg.content);
+      assert.equal(parsedModelTool.timeoutMs, undefined, "Model toolReceipt must suppress timeoutMs when errorSensitive");
+      assert.equal(parsedModelTool.errorSensitive, undefined, "Model toolReceipt must not leak errorSensitive");
+      assert.doesNotMatch(modelToolMsg.content, /mysecret|password=/);
+
+      // 3b) P0-8: Keyword-less known secret past char 600 / before pointer-template rewrite caught via _rawErrorForSecretGate
+      //     in server.mjs: private field is immediately deleted, timeoutMs suppressed in BOTH server.log and model receipt!
+      {
+        const logStartRaw = bLogs.length;
+        seenLlmBodies.length = 0;
+        failMode = "raw_gate_secret";
+        llmStep = 0;
+        const rRaw = await fetch(`${bBase}/viewer/chat/send`, {
+          method: "POST",
+          headers: bViewer,
+          body: JSON.stringify({ message: "RUN_SENSITIVE_TIMEOUT" }),
+        });
+        assert.equal(rRaw.status, 200);
+        const sseText = await rRaw.text();
+        assert.equal(sseText.includes("_rawErrorForSecretGate"), false);
+        assert.equal(sseText.includes(bChatSecret), false);
+        const rawLogSlice = bLogs.slice(logStartRaw);
+        assert.match(rawLogSlice, /\[clouddive-chat\] tool_error name=browser action=click ms=\d+(?: exit=\d+)? err=\[已隐藏\]/);
+        assert.doesNotMatch(rawLogSlice, /timeoutMs=/);
+        assert.equal(rawLogSlice.includes(bChatSecret), false);
+        assert.equal(rawLogSlice.includes("_rawErrorForSecretGate"), false);
+        const mTool = [...(seenLlmBodies[1]?.messages || [])].reverse().find((m) => m.role === "tool");
+        assert.ok(mTool);
+        const parsedMTool = JSON.parse(mTool.content);
+        assert.equal(parsedMTool.timeoutMs, undefined);
+        assert.equal(parsedMTool.error, "[已隐藏]");
+        assert.equal(parsedMTool._rawErrorForSecretGate, undefined);
+        assert.equal(mTool.content.includes(bChatSecret), false);
+
+        // 3b-control) Dual control: unregistered plain value (UnregPlain99) in _rawErrorForSecretGate MUST NOT falsely mask or drop timeoutMs!
+        const logStartUnreg = bLogs.length;
+        seenLlmBodies.length = 0;
+        failMode = "raw_gate_unregistered";
+        llmStep = 0;
+        const rUnreg = await fetch(`${bBase}/viewer/chat/send`, {
+          method: "POST",
+          headers: bViewer,
+          body: JSON.stringify({ message: "RUN_SENSITIVE_TIMEOUT" }),
+        });
+        assert.equal(rUnreg.status, 200);
+        await rUnreg.text();
+        assert.match(bLogs.slice(logStartUnreg), /\[clouddive-chat\] tool_error name=browser action=click ms=\d+ timeoutMs=4000/);
+
+        // 3b-trunc) _rawErrorTruncated: true (>65536B) MUST conservatively suppress timeoutMs & mask error!
+        const logStartTrunc = bLogs.length;
+        seenLlmBodies.length = 0;
+        failMode = "raw_gate_truncated";
+        llmStep = 0;
+        const rTrunc = await fetch(`${bBase}/viewer/chat/send`, {
+          method: "POST",
+          headers: bViewer,
+          body: JSON.stringify({ message: "RUN_SENSITIVE_TIMEOUT" }),
+        });
+        assert.equal(rTrunc.status, 200);
+        await rTrunc.text();
+        assert.match(bLogs.slice(logStartTrunc), /err=\[已隐藏\]/);
+        assert.doesNotMatch(bLogs.slice(logStartTrunc), /timeoutMs=/);
+        const truncTool = JSON.parse([...(seenLlmBodies[1]?.messages || [])].reverse().find((m) => m.role === "tool").content);
+        assert.equal(truncTool.timeoutMs, undefined);
+        assert.equal(truncTool.error, "[已隐藏]");
+
+        // 3c) P0-8: continue_on_error: true batch (outer ok===true) with failed sub-step carrying pure keyword-less secret
+        //     via _rawErrorForSecretGate -> step 1 error="[已隐藏]", timeoutMs deleted, zero secret, ZERO errorSensitive in HTTP JSON!
+        failMode = "coe_batch_raw_secret";
+        const coeResp = await fetch(`${bBase}/browser`, {
+          method: "POST",
+          headers: bBearer,
+          body: JSON.stringify({
+            action: "batch",
+            continue_on_error: true,
+            steps: [{ action: "click", ref: 1 }, { action: "url" }],
+          }),
+        });
+        assert.equal(coeResp.status, 200);
+        const coeBody = await coeResp.json();
+        const coeJson = JSON.stringify(coeBody);
+        assert.equal(coeBody.result.ok, true);
+        assert.equal(coeBody.result.results[0].error, "[已隐藏]");
+        assert.equal(coeBody.result.results[0].timeoutMs, undefined);
+        assert.equal(coeBody.result.results[0].errorSensitive, undefined, "HTTP /browser batch must strip errorSensitive");
+        assert.equal(coeJson.includes("errorSensitive"), false, "HTTP /browser response must never expose errorSensitive");
+        assert.equal(coeJson.includes(bChatSecret), false);
+        assert.equal(coeJson.includes("_rawErrorForSecretGate"), false);
+
+        // 3d) P0-8: Viewer nav (`POST /viewer/browser/open` & `POST /viewer/browser/nav`) shares the exact same UDS secret gate!
+        //     Keyword-less registered secret AlphaValue42 MUST NOT leak in HTTP 502 error response!
+        failMode = "viewer_nav_secret";
+        for (const [ep, payload] of [
+          ["/viewer/browser/open", { url: "https://example.test", newTab: false }],
+          ["/viewer/browser/nav", { action: "open", url: "https://example.test" }],
+        ]) {
+          const vNav = await fetch(`${bBase}${ep}`, {
+            method: "POST",
+            headers: bViewer,
+            body: JSON.stringify(payload),
+          });
+          assert.equal(vNav.status, 502);
+          const vNavText = await vNav.text();
+          assert.equal(vNavText.includes(bChatSecret), false, `${ep} 502 response leaked registered secret!`);
+          assert.equal(vNavText.includes("_rawErrorForSecretGate"), false);
+          assert.equal(JSON.parse(vNavText).error, "[已隐藏]");
+        }
+      }
+
+      // 4) P0-3 & P0-1: Implicit-click / mutating browser actions (click, type, upload) AND protected open
+      //    (expectedTabId / requireSafeNavigation) MUST NOT replay or invoke real recovery script on literal `Target closed`!
+      rmSync(bWakeMarker, { force: true });
+      failMode = "cdp_disconnect";
+      for (const actBody of [
+        { action: "click", ref: 1 },
+        { action: "type", ref: 2, value: "hello" },
+        { action: "upload", ref: 3, files: ["/tmp/demo.txt"] },
+        { action: "open", url: "https://app.example.test/work", expectedTabId: "t1", requireSafeNavigation: true },
+      ]) {
+        daemonCalls.length = 0;
+        const resp = await fetch(`${bBase}/browser`, {
+          method: "POST",
+          headers: bBearer,
+          body: JSON.stringify(actBody),
+        });
+        assert.equal(resp.status, 200);
+        const respJson = await resp.json();
+        assert.match(String(respJson?.result?.error || ""), /Target closed/, `Action ${actBody.action} must see literal Target closed`);
+        assert.equal(daemonCalls.length, 1, `Action ${actBody.action} must NOT replay whole-step on Target closed`);
+        assert.equal(existsSync(bWakeMarker), false, `Action ${actBody.action} must NOT invoke ensureChromeReady / session recovery script`);
+      }
+    } finally {
+      bChild.kill("SIGKILL");
+      mockGateLlm.close();
+      mockUds.close();
+      rmSync(bRunDir, { recursive: true, force: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 6c. P0-1 Real server.mjs E2E: offline daemon pure read-only probes
+  //     (single `observe_current: true` AND pure probe `batch`) NEVER wake services or markDirty!
+  // -------------------------------------------------------------------------
+  {
+    const pStateDir = join(tmpRoot, "probe-offline-state");
+    const pRunDir = mkdtempSync("/tmp/cd-po-");
+    const pWorkDir = join(tmpRoot, "probe-offline-work");
+    mkdirSync(pStateDir, { recursive: true });
+    mkdirSync(pWorkDir, { recursive: true });
+    writeFileSync(join(pStateDir, "ready"), "");
+    const savedCleanPath = join(pStateDir, "saved-clean");
+    writeFileSync(savedCleanPath, "clean\n");
+    const wakeMarker = join(tmpRoot, "session-wake-must-not-run");
+    const fakeSession = join(tmpRoot, "fake-probe-session.sh");
+    writeFileSync(fakeSession, `#!/usr/bin/env bash\ntouch ${JSON.stringify(wakeMarker)}\nexit 0\n`);
+    chmodSync(fakeSession, 0o755);
+
+    const pProbe = createServer();
+    await new Promise((r) => pProbe.listen(0, "127.0.0.1", r));
+    const pPort = pProbe.address().port;
+    await new Promise((r) => pProbe.close(r));
+    const pToken = "probe-offline-token-0123456789abcdef";
+    const pChild = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(pPort),
+        CLOUDDIVE_STATE_DIR: pStateDir,
+        CLOUDDIVE_RUN_DIR: pRunDir,
+        CLOUDDIVE_CWD: pWorkDir,
+        CLOUDDIVE_SESSION_SCRIPT: fakeSession,
+        CLOUDDIVE_API_TOKEN: pToken,
+        CLOUDDIVE_EPHEMERAL: "1",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const pBase = `http://127.0.0.1:${pPort}`;
+    const pHeaders = { authorization: `Bearer ${pToken}`, "content-type": "application/json" };
+    try {
+      for (let i = 0; i < 40; i++) {
+        try { if ((await fetch(`${pBase}/health`)).status === 200) break; } catch {}
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      // Single `url` with `observe_current: true` (WITHOUT `foreground_probe`) -> 0 wake, 0 markDirty!
+      const obsSingle = await fetch(`${pBase}/browser`, {
+        method: "POST",
+        headers: pHeaders,
+        body: JSON.stringify({ action: "url", observe_current: true }),
+      });
+      assert.equal(obsSingle.status, 200);
+      const obsSingleJson = await obsSingle.json();
+      assert.equal(obsSingleJson.result.foregroundKnown, false);
+      assert.equal(obsSingleJson.result.foregroundReason, "daemon_unavailable");
+      assert.equal(existsSync(wakeMarker), false, "observe_current:true probe must NOT wake desktop services");
+      assert.equal(existsSync(savedCleanPath), true, "observe_current:true probe must NOT markDirty");
+
+      // Pure read-only probe batch (`[{ action: "url", observe_current: true }]`) -> 0 wake, 0 markDirty!
+      const obsBatch = await fetch(`${pBase}/browser`, {
+        method: "POST",
+        headers: pHeaders,
+        body: JSON.stringify({ action: "batch", steps: [{ action: "url", observe_current: true }] }),
+      });
+      assert.equal(obsBatch.status, 200);
+      const obsBatchJson = await obsBatch.json();
+      assert.equal(obsBatchJson.result.ok, true);
+      assert.equal(obsBatchJson.result.results[0].foregroundKnown, false);
+      assert.equal(obsBatchJson.result.results[0].foregroundReason, "daemon_unavailable");
+      assert.equal(existsSync(wakeMarker), false, "Pure read-only probe batch must NOT wake desktop services");
+      assert.equal(existsSync(savedCleanPath), true, "Pure read-only probe batch must NOT markDirty");
+
+      // P0-1: Daemon ONLINE while Chrome is OFFLINE -> `batch([{ action: "title", observe_current: true }])`
+      // MUST NOT invoke ensureChromeReady / session script and MUST NOT markDirty!
+      const pAutoSock = join(pRunDir, "automation.sock");
+      const titleProbeCalls = [];
+      const controlSyncEvents = [];
+      const detachEvents = [];
+      let pendingHoldReply = null;
+      let onHoldEntered = null;
+      let pUdsMode = "chrome_offline";
+      const pOnlineUds = createNetServer((conn) => {
+        conn.on("error", () => {});
+        let buf = "";
+        conn.setEncoding("utf8");
+        conn.on("data", (chunk) => {
+          buf += chunk;
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const raw = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!raw) continue;
+            const req = JSON.parse(raw);
+            let result = { ok: true };
+            if (req.method === "system.ping") {
+              result = { ok: true, pid: process.pid, chromeConnected: pUdsMode === "online_ok" || pUdsMode === "hold_until_takeover_sync", display: ":99" };
+            } else if (req.method === "control.sync") {
+              controlSyncEvents.push({ params: req.params, whileInflight: Boolean(pendingHoldReply) });
+              conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true } })}\n`);
+              if (pendingHoldReply && req.params?.control === "user") {
+                const finish = pendingHoldReply;
+                pendingHoldReply = null;
+                finish({
+                  exitCode: 125,
+                  handoff: true,
+                  result: { ok: false, handoff: true, error: "Desktop is currently under human control (revision revoked)." },
+                });
+              }
+              continue;
+            } else if (req.method === "browser.detach") {
+              detachEvents.push(Date.now());
+              result = { ok: true };
+            } else if (req.method === "browser.execute") {
+              const reqArgs = req.params?.args || {};
+              titleProbeCalls.push(reqArgs);
+              if (pUdsMode === "hold_until_takeover_sync") {
+                const reqId = req.id;
+                pendingHoldReply = (resObj) => {
+                  try {
+                    conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: reqId, result: resObj })}\n`);
+                  } catch {}
+                };
+                if (onHoldEntered) {
+                  const cb = onHoldEntered;
+                  onHoldEntered = null;
+                  cb();
+                }
+                continue;
+              } else if (pUdsMode === "target_closed") {
+                result = {
+                  exitCode: 1,
+                  result: { ok: false, action: reqArgs.action || "open", error: "Target closed: browser has been closed" },
+                };
+              } else if (pUdsMode === "online_ok") {
+                // Mirror Python strict boolean semantics (`args.get(...) is True`)!
+                const pyStrictProbe = reqArgs.foreground_probe === true || reqArgs.observe_current === true;
+                result = {
+                  exitCode: 0,
+                  result: {
+                    ok: true,
+                    action: reqArgs.action || "url",
+                    url: "https://app.example.test/online",
+                    pyStrictProbe,
+                  },
+                };
+              } else {
+                // Simulate Chrome offline / CDP disconnected error!
+                result = {
+                  exitCode: 1,
+                  result: { ok: false, action: reqArgs.action || "title", error: "connect_over_cdp ECONNREFUSED 127.0.0.1:9222" },
+                };
+              }
+            }
+            conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+          }
+        });
+      });
+      await new Promise((r) => pOnlineUds.listen(pAutoSock, r));
+      try {
+        pUdsMode = "chrome_offline";
+        rmSync(wakeMarker, { force: true });
+        writeFileSync(savedCleanPath, "clean\n");
+        titleProbeCalls.length = 0;
+        const titleBatchResp = await fetch(`${pBase}/browser`, {
+          method: "POST",
+          headers: pHeaders,
+          body: JSON.stringify({ action: "batch", steps: [{ action: "title", observe_current: true }] }),
+        });
+        assert.equal(titleBatchResp.status, 200);
+        assert.equal(titleProbeCalls.length, 1, "Pure read-only title probe batch must NOT retry after ensureChromeReady");
+        assert.equal(existsSync(wakeMarker), false, "Pure read-only title probe batch must NOT trigger ensureChromeReady / session script");
+        assert.equal(existsSync(savedCleanPath), true, "Pure read-only title probe batch must NOT markDirty");
+
+        // P0-1 through real Node server.mjs: protected `open` returning literal `Target closed` ->
+        // UDS calls === 1 AND real recovery script wakeMarker === false!
+        pUdsMode = "target_closed";
+        rmSync(wakeMarker, { force: true });
+        titleProbeCalls.length = 0;
+        const protOpenResp = await fetch(`${pBase}/browser`, {
+          method: "POST",
+          headers: pHeaders,
+          body: JSON.stringify({
+            action: "open",
+            url: "https://app.example.test/work",
+            expectedTabId: "t1",
+            requireSafeNavigation: true,
+          }),
+        });
+        assert.equal(protOpenResp.status, 200);
+        const protOpenJson = await protOpenResp.json();
+        assert.match(String(protOpenJson?.result?.error || ""), /Target closed/);
+        assert.equal(titleProbeCalls.length, 1, "Protected open must execute UDS exactly ONCE on literal Target closed (0 replay)");
+        assert.equal(existsSync(wakeMarker), false, "Protected open must NOT invoke ensureChromeReady / session script");
+
+        // P0-1 strict boolean semantics in Node server.mjs (matching Python `is True`) using ONLINE mock UDS
+        // returning normal ok:true responses (NEVER ECONNREFUSED) with per-case state reset!
+        pUdsMode = "online_ok";
+        // Positive control: boolean `observe_current: true` stays on pure read-only probe path (0 markDirty, 0 wake)
+        rmSync(wakeMarker, { force: true });
+        writeFileSync(savedCleanPath, "clean\n");
+        titleProbeCalls.length = 0;
+        const boolProbeResp = await fetch(`${pBase}/browser`, {
+          method: "POST",
+          headers: pHeaders,
+          body: JSON.stringify({ action: "url", observe_current: true }),
+        });
+        assert.equal(boolProbeResp.status, 200);
+        const boolProbeJson = await boolProbeResp.json();
+        assert.equal(boolProbeJson.result.ok, true);
+        assert.equal(boolProbeJson.result.pyStrictProbe, true);
+        assert.equal(titleProbeCalls.length, 1);
+        assert.equal(existsSync(wakeMarker), false);
+        assert.equal(existsSync(savedCleanPath), true, "Boolean observe_current:true MUST NOT markDirty");
+
+        // Negative cases: non-boolean `"true"` / `"false"` MUST NOT take pure read-only probe path on EITHER Node or Python!
+        for (const nbPayload of [
+          { action: "url", foreground_probe: "true" },
+          { action: "url", observe_current: "true" },
+          { action: "url", observe_current: "false" },
+        ]) {
+          rmSync(wakeMarker, { force: true });
+          writeFileSync(savedCleanPath, "clean\n");
+          titleProbeCalls.length = 0;
+          const nbResp = await fetch(`${pBase}/browser`, {
+            method: "POST",
+            headers: pHeaders,
+            body: JSON.stringify(nbPayload),
+          });
+          assert.equal(nbResp.status, 200);
+          const nbJson = await nbResp.json();
+          assert.equal(nbJson.result.ok, true, `Online mock must return normal ok:true for ${JSON.stringify(nbPayload)}`);
+          assert.equal(nbJson.result.foregroundReason, undefined);
+          assert.equal(nbJson.result.pyStrictProbe, false, `Python strict-bool parity for ${JSON.stringify(nbPayload)}`);
+          assert.equal(titleProbeCalls.length, 1);
+          assert.equal(existsSync(wakeMarker), false, "Online UDS must not invoke wake script");
+          assert.equal(existsSync(savedCleanPath), false, `Non-boolean ${JSON.stringify(nbPayload)} must take non-probe path (markDirty removes saved-clean)`);
+        }
+
+        // P0-1 E2E through real Node server.mjs: human takeover while protected `open` is in-flight
+        // (delayed detach) IMMEDIATELY pushes `control.sync { control: "user", revision >= 1 }` to daemon
+        // while `browser.execute` is still in-flight, and returns HTTP 409 + handoff=true!
+        pUdsMode = "hold_until_takeover_sync";
+        controlSyncEvents.length = 0;
+        detachEvents.length = 0;
+        const holdEntered = new Promise((r) => { onHoldEntered = r; });
+        const inflightOpenPromise = fetch(`${pBase}/browser`, {
+          method: "POST",
+          headers: pHeaders,
+          body: JSON.stringify({
+            action: "open",
+            url: "https://app.example.test/work",
+            expectedTabId: "t1",
+            requireSafeNavigation: true,
+          }),
+        });
+        await holdEntered;
+        // Trigger human takeover while protected open is in-flight (server delays browser.detach!):
+        const ctrlResp = await fetch(`${pBase}/control`, {
+          method: "POST",
+          headers: pHeaders,
+          body: JSON.stringify({ control: "user" }),
+        });
+        assert.equal(ctrlResp.status, 200);
+        const inflightOpenResp = await inflightOpenPromise;
+        assert.equal(inflightOpenResp.status, 409, "Revoked in-flight protected open must return HTTP 409");
+        const inflightOpenJson = await inflightOpenResp.json();
+        assert.equal(inflightOpenJson.handoff, true);
+        assert.ok(
+          controlSyncEvents.some((e) => e.params?.control === "user" && e.whileInflight === true && Number(e.params?.revision) >= 1),
+          `server.mjs must push control.sync(user) IMMEDIATELY while browser.execute is in-flight: ${JSON.stringify(controlSyncEvents)}`,
+        );
+      } finally {
+        pOnlineUds.close();
+      }
+    } finally {
+      pChild.kill("SIGKILL");
+      rmSync(pRunDir, { recursive: true, force: true });
+    }
   }
 
   // -------------------------------------------------------------------------

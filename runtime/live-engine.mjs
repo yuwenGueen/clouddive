@@ -16,6 +16,7 @@ import {
   isSecretEnvKey,
   connectUpstreamWebSocket,
   resolveLiveProviderConfig,
+  sanitizeOutboundToolReceipt,
 } from "./live-providers.mjs";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -141,11 +142,23 @@ export function createLiveEngine({
     Number.isFinite(Number(recoveryStableWindowMs)) ? Number(recoveryStableWindowMs) : DEFAULT_RECOVERY_STABLE_WINDOW_MS,
   );
   const activeSessions = new Set();
+  const baseEnvSecrets = Object.entries(env)
+    .filter(([key, value]) => value && isSecretEnvKey(key) && /key|token|secret|password|credential|cookie/i.test(key))
+    .map(([, value]) => value);
+  const getLiveSecrets = (extraKey = "") => {
+    const out = new Set(baseEnvSecrets);
+    const extra = getExtraEnv?.();
+    if (extra && typeof extra === "object") {
+      for (const val of Object.values(extra)) {
+        if (typeof val === "string" && val.trim()) out.add(val.trim());
+      }
+    }
+    if (typeof extraKey === "string" && extraKey.trim()) out.add(extraKey.trim());
+    return [...out];
+  };
   const debug = createLiveDebug({
     defaultEnabled: parseLiveDebugEnabled(env?.CLOUDDIVE_LIVE_DEBUG, true),
-    secrets: Object.entries(env)
-      .filter(([key, value]) => value && isSecretEnvKey(key) && /key|token|secret|password|credential|cookie/i.test(key))
-      .map(([, value]) => value),
+    secrets: baseEnvSecrets,
   });
 
   function getConfig() {
@@ -531,6 +544,7 @@ export function createLiveEngine({
       let continuation = null;
       const current = () => upstream === peer && !closed;
       tasks = createLiveTasks({
+        getSecrets: () => getLiveSecrets(cred.apiKey),
         executeTool: async (name, args, opts) => {
           const out = await executeTool(name, args, opts);
           if (name === "control" && args?.action === "user" && out?.ok !== false) {
@@ -566,7 +580,8 @@ export function createLiveEngine({
             clearTimeout(timer);
           }
           if (!valid()) return;
-          for (const msg of adapter.buildToolResponseMessages(ev.id, ev.name, output)) {
+          const cleanOutput = sanitizeOutboundToolReceipt(output);
+          for (const msg of adapter.buildToolResponseMessages(ev.id, ev.name, cleanOutput)) {
             if (msg.type === "response.create") {
               if (!last) continue;
               if (responseActive) {

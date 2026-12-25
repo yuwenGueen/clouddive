@@ -404,9 +404,9 @@ class DesktopEngine:
 
         action = str(args.get("action") or "screenshot").strip().lower()
         async with self._lock:
-            if control_check is not None:
-                await control_check(revision)
             try:
+                if control_check is not None:
+                    await control_check(revision)
                 res = await self._execute(action, args, control_check, revision)
                 return {"exitCode": 0, "result": res}
             except HandoffInterrupted as hi:

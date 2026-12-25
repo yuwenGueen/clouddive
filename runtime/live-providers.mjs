@@ -441,11 +441,1063 @@ export function buildRealtimeTextMessage(text) {
   };
 }
 
+const SENSITIVE_QUERY_KEY_RE =
+  /^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|oauth[_-]?token|token|code|auth[_-]?code|secret|client[_-]?secret|api[_-]?key|apikey|key|sig|signature|ticket|password|passwd|pwd|passcode|auth|authorization|session|session[_-]?id|sid|cookie|jwt|bearer|credential|credentials|nonce|otp|pin|private[_-]?key|x-amz-signature|x-amz-security-token|x-amz-credential)$/i;
+const SENSITIVE_QUERY_VAL_RE = /^(?:sk-|gh[pousr]_|github_pat_|AKIA|Bearer\s+)/i;
+const INTERNAL_RECEIPT_KEYS = new Set([
+  "pageKey",
+  "errorSensitive",
+  "tabId",
+  "activeTabId",
+  "tabCount",
+  "foregroundKnown",
+  "browserFocused",
+  "foregroundReason",
+  "pendingDialogTabIds",
+  "_rawErrorForSecretGate",
+  "_rawErrorTruncated",
+]);
+
+const URL_SPLIT_SEP_CHARS = ",;')]}|([{";
+const INTERNAL_PROTO_RE = /(?:https?|wss?|ftp):\/\//i;
+const PROTO_OR_ESCAPED_RE_TEST = /(?:https?|wss?|ftp)(?::|\\u003a)(?:\/|\\\/|\\u002f){2}/i;
+const ENCODED_PROTO_RE = /(?:https?|wss?|ftp)(?::|%(?:25)*3a)(?:\/|%(?:25)*2f){2}/i;
+const ENCODED_STRUCT_RE = /%(?:25)*(?:3a|2f|3f|23|26|3d|40)/i;
+const HIDDEN_PATH_QH_RE = /%(?:25)*(?:3f|23)/i;
+const OVER_ENCODED_QH_RE = /%(?:25)+(?:3f|23|3d|26)/i;
+const UNSAFE_NESTED_URL_CHAR_RE = /[\s"<>\x00-\x1f\x7f]/;
+
+function mayContainUrl(s) {
+  if (!s) return false;
+  if (s.includes("://") || PROTO_OR_ESCAPED_RE_TEST.test(s)) return true;
+  const t = s.trim();
+  if (((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) && /(?:https?|wss?|ftp)(?::|\\u003a)/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeJsonEscapesInChunk(rawChunk) {
+  if (!rawChunk.includes("\\/") && !rawChunk.includes("\\u00")) {
+    return { ok: true, value: rawChunk, escaped: false };
+  }
+  let out = rawChunk.replace(/(\\+)\//g, (m, bs) => (bs.length % 2 === 1 ? `${bs.slice(1)}/` : m));
+  let unsafe = false;
+  out = out.replace(/(\\+)u00([0-9a-fA-F]{2})/g, (m, bs, hex) => {
+    if (bs.length % 2 === 0) return m;
+    const code = parseInt(hex, 16);
+    if (code <= 0x20 || code === 0x3c || code === 0x3e || code === 0x7f) {
+      unsafe = true;
+      return "";
+    }
+    return `${bs.slice(1)}${String.fromCharCode(code)}`;
+  });
+  if (unsafe) return { ok: false, value: "[url_redacted]", escaped: true };
+  return { ok: true, value: out, escaped: true };
+}
+
+function firstProtoOffset(s) {
+  const m1 = INTERNAL_PROTO_RE.exec(s);
+  const m2 = ENCODED_PROTO_RE.exec(s);
+  if (m1 && m2) return Math.min(m1.index, m2.index);
+  return m1 ? m1.index : m2 ? m2.index : -1;
+}
+
+function safeDecodePercent(s) {
+  if (!s || !s.includes("%")) return s;
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+      try { return decodeURIComponent(seq); } catch { return seq; }
+    });
+  }
+}
+
+function decodeConverge(s, maxLayers = 2) {
+  let cur = s;
+  for (let i = 0; i < maxLayers; i += 1) {
+    if (!cur || !cur.includes("%")) break;
+    const next = safeDecodePercent(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+function encodeLayers(s, layers) {
+  let cur = s;
+  for (let i = 0; i < layers; i += 1) {
+    cur = encodeURIComponent(cur);
+  }
+  return cur;
+}
+
+function decodeForNestedUrl(s, maxLayers = 2) {
+  let cur = s;
+  let layers = 0;
+  for (let i = 0; i < maxLayers; i += 1) {
+    if (!cur || !cur.includes("%")) break;
+    const next = safeDecodePercent(cur);
+    if (next === cur) break;
+    cur = next;
+    layers += 1;
+    if (INTERNAL_PROTO_RE.test(cur)) {
+      return { decoded: cur, layers, hasProto: true, overEncoded: false };
+    }
+  }
+  return { decoded: cur, layers, hasProto: false, overEncoded: ENCODED_PROTO_RE.test(cur) };
+}
+
+function scrubNestedEncodedComponent(raw, depth) {
+  const d = decodeForNestedUrl(raw, 2);
+  if (d.hasProto) {
+    if (depth >= 4 || UNSAFE_NESTED_URL_CHAR_RE.test(d.decoded)) {
+      return { handled: true, changed: true, value: "[url_redacted]" };
+    }
+    const cleanDec = sanitizeSnapshotText(d.decoded, depth + 1);
+    if (cleanDec !== d.decoded) {
+      return { handled: true, changed: true, value: encodeLayers(cleanDec, d.layers) };
+    }
+    return { handled: true, changed: false, value: raw };
+  }
+  if (d.overEncoded) {
+    return { handled: true, changed: true, value: "[url_redacted]" };
+  }
+  return { handled: false, changed: false, value: raw };
+}
+
+function splitQueryPairs(rawQuery) {
+  const rawParts = rawQuery.split("&");
+  const merged = [];
+  for (let i = 0; i < rawParts.length; i += 1) {
+    let cur = rawParts[i];
+    const eqIdx = cur.indexOf("=");
+    if (eqIdx > 0) {
+      const decKey = safeDecodePercent(cur.slice(0, eqIdx)).trim();
+      const rawVal = cur.slice(eqIdx + 1);
+      if (SENSITIVE_QUERY_KEY_RE.test(decKey)) {
+        const openTok = rawVal.startsWith('\\"')
+          ? '\\"'
+          : rawVal.startsWith("\\%22")
+            ? "\\%22"
+            : rawVal.startsWith('"')
+              ? '"'
+              : rawVal.startsWith("%22")
+                ? "%22"
+                : "";
+        if (openTok && (rawVal.length === openTok.length || !rawVal.endsWith(openTok))) {
+          let j = i + 1;
+          while (j < rawParts.length && !rawParts[j].endsWith(openTok)) j += 1;
+          if (j < rawParts.length) {
+            cur = rawParts.slice(i, j + 1).join("&");
+            i = j;
+          }
+        }
+      }
+    }
+    merged.push(cur);
+  }
+  return merged;
+}
+
+function scrubNestedUrlField(rawField, depth) {
+  if (!rawField) return { changed: false, value: rawField };
+  if (rawField.includes("%")) {
+    if (!rawField.includes("://") || ENCODED_STRUCT_RE.test(rawField)) {
+      const res = scrubNestedEncodedComponent(rawField, depth);
+      if (res.handled) {
+        if (res.changed) return { changed: true, value: res.value };
+        if (!rawField.includes("://")) return { changed: false, value: rawField };
+      }
+    }
+    if (rawField.includes("://")) {
+      if (depth >= 4) return { changed: true, value: "[url_redacted]" };
+      const cleanVal = sanitizeSnapshotText(rawField, depth + 1);
+      if (cleanVal !== rawField) return { changed: true, value: cleanVal };
+    }
+  } else if (rawField.includes("://")) {
+    if (depth >= 4) return { changed: true, value: "[url_redacted]" };
+    const cleanVal = sanitizeSnapshotText(rawField, depth + 1);
+    if (cleanVal !== rawField) return { changed: true, value: cleanVal };
+  }
+  return { changed: false, value: rawField };
+}
+
+function sanitizeQueryString(rawQuery, depth = 0) {
+  if (!rawQuery) return { changed: false, value: rawQuery };
+  let changed = false;
+  const parts = splitQueryPairs(rawQuery).map((pair) => {
+    if (!pair) return pair;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx === -1) {
+      const valCheck = decodeConverge(pair, 2);
+      if (SENSITIVE_QUERY_VAL_RE.test(valCheck.trim())) {
+        changed = true;
+        return "REDACTED";
+      }
+      const res = scrubNestedUrlField(pair, depth);
+      if (res.changed) changed = true;
+      return res.value;
+    }
+    if (eqIdx === 0) {
+      const rawVal = pair.slice(1);
+      const valCheck = decodeConverge(rawVal, 2);
+      if (SENSITIVE_QUERY_VAL_RE.test(valCheck.trim())) {
+        changed = true;
+        return "=REDACTED";
+      }
+      const rv = scrubNestedUrlField(rawVal, depth);
+      if (rv.changed) {
+        changed = true;
+        return `=${rv.value}`;
+      }
+      return pair;
+    }
+    const rawKey = pair.slice(0, eqIdx);
+    const rawVal = pair.slice(eqIdx + 1);
+    const decKey = safeDecodePercent(rawKey);
+    const valCheck = decodeConverge(rawVal, 2);
+    if (SENSITIVE_QUERY_KEY_RE.test(decKey.trim()) || SENSITIVE_QUERY_VAL_RE.test(valCheck.trim())) {
+      const rk = (rawKey.includes("://") || rawKey.includes("%"))
+        ? scrubNestedUrlField(rawKey, depth)
+        : { changed: false, value: rawKey };
+      changed = true;
+      return `${rk.value}=REDACTED`;
+    }
+    const encRawKNeedsFull = (() => {
+      if (!rawKey.includes("%") || !ENCODED_PROTO_RE.test(rawKey) || !HIDDEN_PATH_QH_RE.test(rawKey)) return false;
+      const dec = decodeConverge(rawKey, 2);
+      const sep = Math.max(dec.lastIndexOf("?"), dec.lastIndexOf("#"), dec.lastIndexOf("&"));
+      return sep >= 0 && !dec.slice(sep + 1).includes("=");
+    })();
+    if ((rawKey.includes("://") && (rawKey.includes("?") || rawKey.includes("#"))) || encRawKNeedsFull) {
+      const fullRes = scrubNestedUrlField(pair, depth);
+      if (fullRes.changed) {
+        changed = true;
+        return fullRes.value;
+      }
+    }
+    const rk = (rawKey.includes("://") || rawKey.includes("%"))
+      ? scrubNestedUrlField(rawKey, depth)
+      : { changed: false, value: rawKey };
+    const rv = scrubNestedUrlField(rawVal, depth);
+    if (rk.changed || rv.changed) {
+      changed = true;
+      return `${rk.value}=${rv.value}`;
+    }
+    return pair;
+  });
+  return { changed, value: parts.join("&") };
+}
+
+function isSensitiveUrlPrefix(prefix) {
+  const amp = prefix.lastIndexOf("&");
+  const lastPart = amp >= 0 ? prefix.slice(amp + 1) : prefix;
+  const eq = lastPart.indexOf("=");
+  if (eq <= 0) return false;
+  const k = safeDecodePercent(lastPart.slice(0, eq));
+  const v = lastPart.slice(eq + 1);
+  return v.includes("://") && SENSITIVE_QUERY_KEY_RE.test(k.trim());
+}
+
+function sanitizeHashBody(body, depth = 0) {
+  if (!body) return { changed: false, value: body };
+  const qPos = body.indexOf("?");
+  if (qPos >= 0) {
+    const prefix = body.slice(0, qPos);
+    if (isSensitiveUrlPrefix(prefix)) {
+      return sanitizeQueryString(body, depth);
+    }
+    let pf = { changed: false, value: prefix };
+    if (prefix.includes("=")) {
+      pf = sanitizeQueryString(prefix, depth);
+    } else if (prefix.includes("%")) {
+      let handled = false;
+      if (!prefix.includes("://") || ENCODED_STRUCT_RE.test(prefix)) {
+        const res = scrubNestedEncodedComponent(prefix, depth);
+        if (res.handled) {
+          handled = true;
+          if (res.changed) pf = { changed: true, value: res.value };
+        }
+      }
+      if ((!handled || !pf.changed) && prefix.includes("://")) {
+        const cleanPf = depth >= 4 ? "[url_redacted]" : sanitizeSnapshotText(prefix, depth + 1);
+        pf = { changed: cleanPf !== prefix, value: cleanPf };
+      }
+    } else if (prefix.includes("://")) {
+      const cleanPf = depth >= 4 ? "[url_redacted]" : sanitizeSnapshotText(prefix, depth + 1);
+      pf = { changed: cleanPf !== prefix, value: cleanPf };
+    }
+    const hq = sanitizeQueryString(body.slice(qPos + 1), depth);
+    return { changed: pf.changed || hq.changed, value: `${pf.value}?${hq.value}` };
+  }
+  if (body.includes("=")) {
+    return sanitizeQueryString(body, depth);
+  }
+  if (body.includes("%")) {
+    if (!body.includes("://") || ENCODED_STRUCT_RE.test(body)) {
+      const res = scrubNestedEncodedComponent(body, depth);
+      if (res.handled) {
+        if (res.changed) return { changed: true, value: res.value };
+        if (!body.includes("://")) return { changed: false, value: body };
+      }
+    }
+  }
+  if (body.includes("://")) {
+    const cleanBody = depth >= 4 ? "[url_redacted]" : sanitizeSnapshotText(body, depth + 1);
+    return { changed: cleanBody !== body, value: cleanBody };
+  }
+  return { changed: false, value: body };
+}
+
+function scrubHiddenPathSuffix(suffix, depth) {
+  if (depth >= 4 || OVER_ENCODED_QH_RE.test(suffix)) return "[url_redacted]";
+  const decSuffix = safeDecodePercent(suffix);
+  if (UNSAFE_NESTED_URL_CHAR_RE.test(decSuffix)) return "[url_redacted]";
+  if (decSuffix.startsWith("?")) {
+    const hPos = decSuffix.indexOf("#");
+    let cleanDec;
+    if (hPos >= 0) {
+      const qv = sanitizeQueryString(decSuffix.slice(1, hPos), depth + 1).value;
+      const hv = sanitizeHashBody(decSuffix.slice(hPos + 1), depth + 1).value;
+      cleanDec = `?${qv}#${hv}`;
+    } else {
+      cleanDec = `?${sanitizeQueryString(decSuffix.slice(1), depth + 1).value}`;
+    }
+    if (cleanDec !== decSuffix) return encodeLayers(cleanDec, 1);
+  } else if (decSuffix.startsWith("#")) {
+    const cleanDec = `#${sanitizeHashBody(decSuffix.slice(1), depth + 1).value}`;
+    if (cleanDec !== decSuffix) return encodeLayers(cleanDec, 1);
+  }
+  return suffix;
+}
+
+function scrubCrossSegmentEncodedPath(p, handledSegs, depth) {
+  if (!p.includes("%")) return p;
+  const checkPath = handledSegs.size > 0
+    ? p.split("/").map((s, idx) => (handledSegs.has(idx) ? "[seg_ok]" : s)).join("/")
+    : p;
+  if (!checkPath.includes("%")) return p;
+  const dCheck = decodeForNestedUrl(checkPath, 2);
+  if (dCheck.hasProto) {
+    if (depth >= 4 || UNSAFE_NESTED_URL_CHAR_RE.test(dCheck.decoded)) return "/[url_redacted]";
+    const dOrig = decodeForNestedUrl(p, 2);
+    if (!dOrig.hasProto || UNSAFE_NESTED_URL_CHAR_RE.test(dOrig.decoded)) return "/[url_redacted]";
+    const cleanWhole = sanitizeSnapshotText(dOrig.decoded, depth + 1);
+    if (cleanWhole !== dOrig.decoded) return cleanWhole.replace(/\?/g, "%3F").replace(/#/g, "%23");
+  } else if (dCheck.overEncoded) {
+    return "/[url_redacted]";
+  }
+  return p;
+}
+
+function sanitizeEmbeddedPathUrls(pathPart, depth = 0) {
+  if (!pathPart || (!pathPart.includes("://") && !pathPart.includes("%"))) {
+    return { changed: false, value: pathPart };
+  }
+  let outPath = pathPart;
+  const handledSegs = new Set();
+  let earlyHiddenSplit = -1;
+  if (outPath.includes("%")) {
+    const segs = outPath.split("/");
+    let segChanged = false;
+    let charOff = 0;
+    for (let i = 0; i < segs.length; i += 1) {
+      const seg = segs[i];
+      if (seg && seg.includes("%")) {
+        const hm = HIDDEN_PATH_QH_RE.exec(seg);
+        const pOff = firstProtoOffset(seg);
+        if (hm && (pOff < 0 || hm.index < pOff)) {
+          earlyHiddenSplit = charOff + hm.index;
+          break;
+        }
+        const res = scrubNestedEncodedComponent(seg, depth);
+        if (res.handled) {
+          handledSegs.add(i);
+          if (res.changed) {
+            segs[i] = res.value;
+            segChanged = true;
+          }
+        }
+      }
+      charOff += segs[i].length + 1;
+    }
+    if (segChanged) outPath = segs.join("/");
+  }
+  const litM = INTERNAL_PROTO_RE.exec(outPath);
+  const litProtoOff = litM ? litM.index : -1;
+  if (earlyHiddenSplit >= 0 && (litProtoOff < 0 || earlyHiddenSplit < litProtoOff)) {
+    const prefix = scrubCrossSegmentEncodedPath(outPath.slice(0, earlyHiddenSplit), handledSegs, depth);
+    const cleanSuffix = scrubHiddenPathSuffix(outPath.slice(earlyHiddenSplit), depth);
+    const rebuilt = `${prefix}${cleanSuffix}`;
+    return { changed: rebuilt !== pathPart, value: rebuilt };
+  }
+  if (outPath.includes("://")) {
+    if (depth >= 4) {
+      outPath = outPath.replace(/(?:https?|wss?|ftp):\/\/.*$/i, "[url_redacted]");
+    } else {
+      if (outPath.includes("%") && ENCODED_STRUCT_RE.test(outPath)) {
+        const d = decodeForNestedUrl(outPath, 2);
+        if (d.hasProto) {
+          if (UNSAFE_NESTED_URL_CHAR_RE.test(d.decoded)) {
+            outPath = outPath.replace(/(?:https?|wss?|ftp):\/\/.*$/i, "[url_redacted]");
+          } else {
+            const cleanWhole = sanitizeSnapshotText(d.decoded, depth + 1);
+            if (cleanWhole !== d.decoded) {
+              outPath = cleanWhole.replace(/\?/g, "%3F").replace(/#/g, "%23");
+            } else {
+              outPath = sanitizeSnapshotText(outPath, depth + 1);
+            }
+          }
+        } else {
+          outPath = sanitizeSnapshotText(outPath, depth + 1);
+        }
+      } else {
+        outPath = sanitizeSnapshotText(outPath, depth + 1);
+      }
+      if (/(?:https?|wss?|ftp):\/\/[^\s"<>/?#]*@/i.test(outPath)) {
+        outPath = outPath.replace(/(?:https?|wss?|ftp):\/\/.*$/i, "[url_redacted]");
+      }
+    }
+  } else if (outPath.includes("%")) {
+    outPath = scrubCrossSegmentEncodedPath(outPath, handledSegs, depth);
+  }
+  if (outPath.includes("%")) {
+    const segs = outPath.split("/");
+    let charOff = 0;
+    let splitIdx = -1;
+    for (let i = 0; i < segs.length; i += 1) {
+      if (!handledSegs.has(i) && segs[i].includes("%")) {
+        const hm = HIDDEN_PATH_QH_RE.exec(segs[i]);
+        if (hm) {
+          splitIdx = charOff + hm.index;
+          break;
+        }
+      }
+      charOff += segs[i].length + 1;
+    }
+    if (splitIdx >= 0) {
+      outPath = `${outPath.slice(0, splitIdx)}${scrubHiddenPathSuffix(outPath.slice(splitIdx), depth)}`;
+    }
+  }
+  return { changed: outPath !== pathPart, value: outPath };
+}
+
+function sanitizeMalformedUrlFallback(trimmed, depth = 0) {
+  const m = /^((?:https?|wss?|ftp):\/\/)([^/?#]+)(.*)$/i.exec(trimmed);
+  if (!m) return "[url_redacted]";
+  const schemePrefix = m[1];
+  let authority = m[2];
+  const rest = m[3] || "";
+  const atIdx = authority.lastIndexOf("@");
+  if (atIdx >= 0) {
+    authority = authority.slice(atIdx + 1);
+  }
+  if (!authority || authority.startsWith(":")) {
+    return "[url_redacted]";
+  }
+  const hPos = rest.indexOf("#");
+  const beforeHash = hPos >= 0 ? rest.slice(0, hPos) : rest;
+  let hashPart = hPos >= 0 ? rest.slice(hPos + 1) : "";
+  const qPos = beforeHash.indexOf("?");
+  const rawPath = qPos >= 0 ? beforeHash.slice(0, qPos) : beforeHash;
+  const cleanPath = sanitizeEmbeddedPathUrls(rawPath, depth).value;
+  const querySuffix = qPos >= 0 ? `?${sanitizeQueryString(beforeHash.slice(qPos + 1), depth).value}` : "";
+  if (hashPart) {
+    hashPart = sanitizeHashBody(hashPart, depth).value;
+  }
+  return `${schemePrefix}${authority}${cleanPath}${querySuffix}${hPos >= 0 ? `#${hashPart}` : ""}`;
+}
+
+function sanitizeSingleUrl(rawUrl, depth = 0) {
+  if (typeof rawUrl !== "string") return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || !/^(?:https?|wss?|ftp):\/\//i.test(trimmed)) return rawUrl;
+  try {
+    const parsed = new URL(trimmed);
+    let changed = false;
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      changed = true;
+    }
+    const cleanPathObj = sanitizeEmbeddedPathUrls(parsed.pathname || "", depth);
+    if (cleanPathObj.changed) changed = true;
+    let cleanSearch = parsed.search;
+    if (parsed.search && parsed.search.length > 1) {
+      const sq = sanitizeQueryString(parsed.search.slice(1), depth);
+      if (sq.changed) {
+        cleanSearch = `?${sq.value}`;
+        changed = true;
+      }
+    }
+    let cleanHash = parsed.hash;
+    if (parsed.hash && parsed.hash.length > 1) {
+      const sh = sanitizeHashBody(parsed.hash.slice(1), depth);
+      if (sh.changed) {
+        cleanHash = `#${sh.value}`;
+        changed = true;
+      }
+    }
+    if (!changed) return rawUrl;
+    const base = `${parsed.protocol}//${parsed.host}${cleanPathObj.value}`;
+    return `${base}${cleanSearch}${cleanHash}`;
+  } catch {
+    return sanitizeMalformedUrlFallback(trimmed, depth);
+  }
+}
+
+function peelWrapperTrail(seg, leadCh) {
+  if (!seg) return { url: seg, trail: "" };
+  let re = null;
+  if (leadCh === "'") re = /'[,.;:!?\])}]*$/;
+  else if (leadCh === "(") re = /\)[,.;:!?\]]*$/;
+  else if (leadCh === "[") re = /\][,.;:!?)]*$/;
+  else if (leadCh === "{") re = /\}[,.;:!?)\]]*$/;
+  if (!re) return { url: seg, trail: "" };
+  const tm = re.exec(seg);
+  return tm ? { url: seg.slice(0, tm.index), trail: tm[0] } : { url: seg, trail: "" };
+}
+
+function isBlockedSplitInParamValue(chunk, segStart, splitPos, leadCh) {
+  const prefix = chunk.slice(segStart, splitPos);
+  if (!prefix.includes("?") && !prefix.includes("#")) return false;
+  const pStart = Math.max(prefix.lastIndexOf("?"), prefix.lastIndexOf("#"), prefix.lastIndexOf("&"));
+  const activeParam = prefix.slice(pStart + 1);
+  const eqIdx = activeParam.indexOf("=");
+  if (eqIdx <= 0) return false;
+  const valPrefix = activeParam.slice(eqIdx + 1);
+  const prevCh = chunk[splitPos - 1];
+  if (leadCh === "'" && /'[,;|]*'$/.test(valPrefix)) return false;
+  const outerClose = leadCh === "(" ? ")" : leadCh === "[" ? "]" : leadCh === "{" ? "}" : "";
+  let depthB = 0;
+  for (let i = 0; i < valPrefix.length; i += 1) {
+    const c = valPrefix[i];
+    if (c === "(" || c === "[" || c === "{") depthB += 1;
+    else if (c === ")" || c === "]" || c === "}") {
+      if (depthB > 0) depthB -= 1;
+      else if (outerClose && c === outerClose) return false;
+    }
+  }
+  if (prevCh === "(" || prevCh === "[" || prevCh === "{" || prevCh === "'" || prevCh === '"') return true;
+  if (leadCh !== "'" && valPrefix.startsWith("'")) {
+    let sq = 0;
+    for (let i = 0; i < valPrefix.length; i += 1) {
+      if (valPrefix[i] === "'") sq += 1;
+    }
+    if (sq % 2 === 1) return true;
+  }
+  if (leadCh !== '"' && valPrefix.startsWith('"')) {
+    let dq = 0;
+    for (let i = 0; i < valPrefix.length; i += 1) {
+      if (valPrefix[i] === '"') dq += 1;
+    }
+    if (dq % 2 === 1) return true;
+  }
+  if (valPrefix.startsWith('\\"')) {
+    let edq = 0;
+    for (let i = 0; i < valPrefix.length - 1; i += 1) {
+      if (valPrefix[i] === "\\" && valPrefix[i + 1] === '"') {
+        edq += 1;
+        i += 1;
+      }
+    }
+    if (edq % 2 === 1) return true;
+  }
+  return depthB > 0;
+}
+
+function endsWithSensitiveParamEq(prefix) {
+  let p = prefix;
+  if (p.includes("\\u00")) {
+    const norm = normalizeJsonEscapesInChunk(p);
+    if (!norm.ok) return false;
+    p = norm.value;
+  }
+  if (!p.endsWith("=")) return false;
+  if (!p.includes("?") && !p.includes("#")) return false;
+  const pStart = Math.max(p.lastIndexOf("?"), p.lastIndexOf("#"), p.lastIndexOf("&"));
+  const rawKey = p.slice(pStart + 1, -1);
+  return Boolean(rawKey) && SENSITIVE_QUERY_KEY_RE.test(safeDecodePercent(rawKey).trim());
+}
+
+function isEscapedAt(raw, pos) {
+  let bs = 0;
+  for (let i = pos - 1; i >= 0 && raw[i] === "\\"; i -= 1) bs += 1;
+  return bs % 2 === 1;
+}
+
+function scanUnclosedSensitiveQuoteEnd(raw, startPos, outerClose) {
+  const n = raw.length;
+  let k = startPos;
+  while (k < n) {
+    const c = raw[k];
+    if (/[\s<>&\#,}\]]/.test(c)) break;
+    if (outerClose && c === outerClose) break;
+    if (c === '"' && !isEscapedAt(raw, k)) break;
+    k += 1;
+  }
+  return k;
+}
+
+function scanUrlChunkEnd(raw, start, leadCh) {
+  const n = raw.length;
+  let pos = start;
+  while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+  const outerClose = leadCh === "(" ? ")" : leadCh === "[" ? "]" : leadCh === "{" ? "}" : leadCh === "'" ? "'" : "";
+  while (pos < n && raw[pos] === '"') {
+    if (isEscapedAt(raw, pos)) {
+      if (leadCh === '"') {
+        pos += 1;
+        while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+        continue;
+      }
+      if (!endsWithSensitiveParamEq(raw.slice(start, pos - 1))) break;
+      const closePos = raw.indexOf('"', pos + 1);
+      if (closePos >= 0 && !isEscapedAt(raw, closePos)) {
+        const innerUnesc = raw.slice(pos + 1, closePos);
+        if (!/[\s<>]/.test(innerUnesc)) {
+          pos = closePos;
+        } else {
+          const unclosedEnd = scanUnclosedSensitiveQuoteEnd(raw, pos + 1, outerClose);
+          if (unclosedEnd > pos + 1) pos = unclosedEnd;
+        }
+        break;
+      }
+      let pairedOk = false;
+      if (closePos >= 0) {
+        const inner = raw.slice(pos + 1, closePos - 1);
+        const afterCh = closePos + 1 < n ? raw[closePos + 1] : "";
+        const validAfter =
+          afterCh === "" ||
+          afterCh === "&" ||
+          afterCh === "#" ||
+          afterCh === '"' ||
+          /\s/.test(afterCh) ||
+          (outerClose !== "" && afterCh === outerClose);
+        if (!/[\s<>]/.test(inner) && validAfter) {
+          pairedOk = true;
+          pos = closePos + 1;
+          while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+        }
+      }
+      if (pairedOk) continue;
+      const unclosedEnd = scanUnclosedSensitiveQuoteEnd(raw, pos + 1, outerClose);
+      if (unclosedEnd > pos + 1) {
+        pos = unclosedEnd;
+        if (pos < n && (raw[pos] === "&" || raw[pos] === "#")) {
+          while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+          continue;
+        }
+      }
+      break;
+    }
+    if (leadCh === '"') break;
+    if (!endsWithSensitiveParamEq(raw.slice(start, pos))) break;
+    const closePos = raw.indexOf('"', pos + 1);
+    let pairedOk = false;
+    if (closePos >= 0) {
+      const inner = raw.slice(pos + 1, closePos);
+      const afterCh = closePos + 1 < n ? raw[closePos + 1] : "";
+      const validAfter =
+        afterCh === "" ||
+        afterCh === "&" ||
+        afterCh === "#" ||
+        /\s/.test(afterCh) ||
+        (outerClose !== "" && afterCh === outerClose);
+      if (!/[\s<>]/.test(inner) && validAfter) {
+        pairedOk = true;
+        pos = closePos + 1;
+        while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+      }
+    }
+    if (pairedOk) continue;
+    const unclosedEnd = scanUnclosedSensitiveQuoteEnd(raw, pos + 1, outerClose);
+    if (unclosedEnd > pos + 1) {
+      pos = unclosedEnd;
+      if (pos < n && (raw[pos] === "&" || raw[pos] === "#")) {
+        while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return pos;
+}
+
+function trySanitizeJsonText(raw, depth, jsonDepth) {
+  if (jsonDepth >= 2 || Buffer.byteLength(raw, "utf8") > 262144) return null;
+  const trimmed = raw.trim();
+  const isObj = trimmed.startsWith("{") && trimmed.endsWith("}");
+  const isArr = trimmed.startsWith("[") && trimmed.endsWith("]");
+  if (!isObj && !isArr) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  let changed = false;
+  let visited = 1;
+  const stack = [[parsed, 0]];
+  while (stack.length > 0) {
+    const [node, d] = stack.pop();
+    if (d > 32) return null;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        visited += 1;
+        if (visited > 10000) return null;
+        const item = node[i];
+        if (typeof item === "string") {
+          if (mayContainUrl(item)) {
+            const clean = sanitizeSnapshotText(item, depth, jsonDepth + 1);
+            if (clean !== item) {
+              node[i] = clean;
+              changed = true;
+            }
+          }
+        } else if (typeof item === "number" && !Number.isFinite(item)) {
+          node[i] = null;
+          changed = true;
+        } else if (item && typeof item === "object") {
+          if (d + 1 > 32) return null;
+          stack.push([item, d + 1]);
+        }
+      }
+    } else {
+      const keys = Object.keys(node);
+      let keyRenamed = false;
+      const rebuiltEntries = [];
+      for (let i = 0; i < keys.length; i += 1) {
+        visited += 1;
+        if (visited > 10000) return null;
+        const k = keys[i];
+        let nk = k;
+        if (mayContainUrl(k)) {
+          const ck = sanitizeSnapshotText(k, depth, jsonDepth + 1);
+          if (ck !== k) {
+            nk = ck;
+            keyRenamed = true;
+            changed = true;
+          }
+        }
+        let val = node[k];
+        if (typeof val === "string") {
+          if (mayContainUrl(val)) {
+            const cv = sanitizeSnapshotText(val, depth, jsonDepth + 1);
+            if (cv !== val) {
+              val = cv;
+              changed = true;
+            }
+          }
+        } else if (typeof val === "number" && !Number.isFinite(val)) {
+          val = null;
+          changed = true;
+        } else if (val && typeof val === "object") {
+          if (d + 1 > 32) return null;
+          stack.push([val, d + 1]);
+        }
+        rebuiltEntries.push([nk, val]);
+      }
+      if (keyRenamed) {
+        for (let i = 0; i < keys.length; i += 1) delete node[keys[i]];
+        for (let i = 0; i < rebuiltEntries.length; i += 1) {
+          const [nk, val] = rebuiltEntries[i];
+          Object.defineProperty(node, nk, { value: val, enumerable: true, writable: true, configurable: true });
+        }
+      } else {
+        for (let i = 0; i < rebuiltEntries.length; i += 1) {
+          const [nk, val] = rebuiltEntries[i];
+          if (node[nk] !== val) {
+            Object.defineProperty(node, nk, { value: val, enumerable: true, writable: true, configurable: true });
+          }
+        }
+      }
+    }
+  }
+  if (!changed) return raw;
+  try {
+    const serialized = JSON.stringify(parsed);
+    const leadWs = raw.slice(0, raw.indexOf(trimmed[0]));
+    const trailStart = raw.lastIndexOf(trimmed[trimmed.length - 1]) + 1;
+    const trailWs = raw.slice(trailStart);
+    return `${leadWs}${serialized}${trailWs}`;
+  } catch {
+    return null;
+  }
+}
+
+function scrubUrlChunk(chunk, leadBeforeChunk, depth = 0) {
+  // Split adjacent spaceless URLs ONLY when a subsequent protocol immediately follows an explicit
+  // separator outside an active parameter value's brackets/quotes (so `?token=(https://files.test/PRIVATE)&ok=1`
+  // stays intact -> `?token=REDACTED&ok=1` while `https://a.test/,https://o'neil:p@...` still splits cleanly!).
+  const splits = [];
+  const protoRe = /(?:https?|wss?|ftp):\/\//gi;
+  let pm;
+  let curSegStart = 0;
+  let curLeadCh = leadBeforeChunk;
+  while ((pm = protoRe.exec(chunk)) !== null) {
+    if (
+      pm.index > 0 &&
+      URL_SPLIT_SEP_CHARS.includes(chunk[pm.index - 1]) &&
+      !isBlockedSplitInParamValue(chunk, curSegStart, pm.index, curLeadCh)
+    ) {
+      splits.push(pm.index);
+      curSegStart = pm.index;
+      curLeadCh = chunk[pm.index - 1];
+    }
+  }
+  if (splits.length === 0) {
+    const p = peelWrapperTrail(chunk, leadBeforeChunk);
+    return sanitizeSingleUrl(p.url, depth) + p.trail;
+  }
+  let out = "";
+  let segStart = 0;
+  let leadCh = leadBeforeChunk;
+  for (let i = 0; i <= splits.length; i += 1) {
+    const rawEnd = i < splits.length ? splits[i] : chunk.length;
+    let segEnd = rawEnd;
+    let sep = "";
+    if (i < splits.length) {
+      let cut = rawEnd;
+      const minEnd = segStart + 8;
+      while (cut > minEnd && /[,.;:!?\])}'([{|}]$/.test(chunk[cut - 1])) cut -= 1;
+      segEnd = cut;
+      sep = chunk.slice(cut, rawEnd);
+    }
+    const seg = chunk.slice(segStart, segEnd);
+    const p = peelWrapperTrail(seg, leadCh);
+    out += sanitizeSingleUrl(p.url, depth) + p.trail + sep;
+    segStart = rawEnd;
+    leadCh = rawEnd > 0 ? chunk[rawEnd - 1] : "";
+  }
+  return out;
+}
+
+export function sanitizeSnapshotText(rawSnapshot, depth = 0, jsonDepth = 0) {
+  if (typeof rawSnapshot !== "string" || !mayContainUrl(rawSnapshot)) return rawSnapshot;
+  const jsonOut = trySanitizeJsonText(rawSnapshot, depth, jsonDepth);
+  if (jsonOut !== null) return jsonOut;
+  const protoRe = new RegExp(PROTO_OR_ESCAPED_RE_TEST.source, "gi");
+  let out = "";
+  let cursor = 0;
+  let m;
+  while ((m = protoRe.exec(rawSnapshot)) !== null) {
+    const start = m.index;
+    if (start < cursor) continue;
+    const leadCh = start > 0 ? rawSnapshot[start - 1] : "";
+    const end = scanUrlChunkEnd(rawSnapshot, start, leadCh);
+    const rawChunk = rawSnapshot.slice(start, end);
+    const norm = normalizeJsonEscapesInChunk(rawChunk);
+    let scrubbed = norm.ok ? scrubUrlChunk(norm.value, leadCh, depth) : "[url_redacted]";
+    if (norm.escaped && leadCh === '"' && /(?:^|[^\\])(?:\\\\)*"/.test(scrubbed)) {
+      scrubbed = "[url_redacted]";
+    }
+    out += rawSnapshot.slice(cursor, start) + scrubbed;
+    cursor = end;
+    protoRe.lastIndex = end;
+  }
+  return cursor === 0 ? rawSnapshot : out + rawSnapshot.slice(cursor);
+}
+
+export function sanitizeSensitiveUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return rawUrl;
+  return sanitizeSnapshotText(rawUrl, 0);
+}
+
+export function truncateUrlSafe(text, maxChars, { ellipsis = "…" } = {}) {
+  if (typeof text !== "string" || text.length <= maxChars) return text;
+  // Inspect token spanning the truncation boundary `maxChars`.
+  // Do NOT break on single quotes inside URLs (e.g. `https://o'neil:p@...`).
+  let tokenStart = maxChars;
+  while (tokenStart > 0 && !/[\s"<>]/.test(text[tokenStart - 1])) {
+    tokenStart -= 1;
+  }
+  let tokenEnd = maxChars;
+  while (tokenEnd < text.length && !/[\s"<>]/.test(text[tokenEnd])) {
+    tokenEnd += 1;
+  }
+  const spanning = text.slice(tokenStart, tokenEnd);
+  const urlIdx = spanning.search(/(?:https?|wss?|ftp):\/\//i);
+  if (tokenEnd > maxChars && urlIdx >= 0) {
+    const cutAt = tokenStart + urlIdx;
+    const prefix = text.slice(0, cutAt);
+    const marker = "[url_truncated]";
+    if (prefix.length + marker.length <= maxChars) {
+      return `${prefix}${marker}`;
+    }
+    return `${prefix.slice(0, Math.max(0, maxChars - marker.length))}${marker}`;
+  }
+  return ellipsis ? `${text.slice(0, maxChars)}${ellipsis}` : text.slice(0, maxChars);
+}
+
+const MAX_SANITIZE_DEPTH = 32;
+const MAX_SANITIZE_NODES = 10_000;
+
+export function sanitizeOutboundToolReceipt(payload) {
+  if (typeof payload === "string") return sanitizeSnapshotText(payload);
+  if (!payload || typeof payload !== "object") return payload;
+
+  // Hard tree-wide node budget invariant via slot pre-deduction: total materialized nodes across the
+  // entire returned tree (root + all containers + all scalars + all "[truncated]"/"[circular]") is
+  // ALWAYS strictly <= MAX_SANITIZE_NODES (10,000).
+  const ancestors = new WeakSet();
+  const rootHolder = { value: null };
+  let remaining = MAX_SANITIZE_NODES - 1; // pre-deduct root slot
+  const stack = [{ kind: "enter", src: payload, parent: rootHolder, prop: "value", depth: 0 }];
+
+  while (stack.length > 0) {
+    const frame = stack.pop();
+    if (frame.kind === "exit") {
+      ancestors.delete(frame.src);
+      continue;
+    }
+    const { src, parent, prop, depth } = frame;
+    // `parent[prop]` is already pre-paid in `remaining`; replacing it in-place adds 0 nodes.
+    if (typeof src === "string") {
+      parent[prop] = sanitizeSnapshotText(src);
+      continue;
+    }
+    if (!src || typeof src !== "object") {
+      parent[prop] = src;
+      continue;
+    }
+    if (ancestors.has(src)) {
+      parent[prop] = "[circular]";
+      continue;
+    }
+    if (depth >= MAX_SANITIZE_DEPTH) {
+      parent[prop] = "[truncated]";
+      continue;
+    }
+
+    if (Array.isArray(src)) {
+      const n = src.length;
+      if (n === 0) {
+        parent[prop] = [];
+        continue;
+      }
+      if (remaining <= 0) {
+        // Replace pre-paid placeholder slot in-place with "[truncated]" (0 new nodes!).
+        parent[prop] = "[truncated]";
+        continue;
+      }
+      ancestors.add(src);
+      stack.push({ kind: "exit", src });
+      const truncated = n > remaining;
+      const take = truncated ? Math.max(0, remaining - 1) : n;
+      const slots = take + (truncated ? 1 : 0);
+      remaining -= slots;
+      const arrOut = new Array(slots);
+      parent[prop] = arrOut;
+      const childFrames = [];
+      for (let i = 0; i < take; i += 1) {
+        const item = src[i];
+        if (typeof item === "string") {
+          arrOut[i] = sanitizeSnapshotText(item);
+        } else if (item && typeof item === "object") {
+          arrOut[i] = null;
+          childFrames.push({ kind: "enter", src: item, parent: arrOut, prop: i, depth: depth + 1 });
+        } else {
+          arrOut[i] = item;
+        }
+      }
+      if (truncated) {
+        arrOut[take] = "[truncated]";
+      }
+      for (let i = childFrames.length - 1; i >= 0; i -= 1) {
+        stack.push(childFrames[i]);
+      }
+      continue;
+    }
+
+    const isSensitive = Boolean(src.errorSensitive);
+    let firstExportableKey = null;
+    for (const key in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+      if (INTERNAL_RECEIPT_KEYS.has(key)) continue;
+      if (isSensitive && key === "timeoutMs") continue;
+      firstExportableKey = key;
+      break;
+    }
+    if (firstExportableKey === null) {
+      parent[prop] = {};
+      continue;
+    }
+    if (remaining <= 0) {
+      // Replace pre-paid placeholder slot in-place with "[truncated]" (0 new nodes!).
+      parent[prop] = "[truncated]";
+      continue;
+    }
+    ancestors.add(src);
+    stack.push({ kind: "exit", src });
+    const objOut = {};
+    parent[prop] = objOut;
+    const childFrames = [];
+
+    const commitKey = (key) => {
+      const val = src[key];
+      const cleanKey = sanitizeSnapshotText(key);
+      if (isSensitive && (key === "error" || key === "stderr" || key === "stdout") && typeof val === "string") {
+        objOut[cleanKey] = "[已隐藏]";
+      } else if ((key === "url" || key === "matchedUrl" || key === "href") && typeof val === "string") {
+        objOut[cleanKey] = sanitizeSensitiveUrl(val);
+      } else if (typeof val === "string") {
+        objOut[cleanKey] = sanitizeSnapshotText(val);
+      } else if (val && typeof val === "object") {
+        objOut[cleanKey] = null;
+        childFrames.push({ kind: "enter", src: val, parent: objOut, prop: cleanKey, depth: depth + 1 });
+      } else {
+        objOut[cleanKey] = val;
+      }
+    };
+
+    let pendingKey = null;
+    for (const key in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+      if (INTERNAL_RECEIPT_KEYS.has(key)) continue;
+      if (isSensitive && key === "timeoutMs") continue;
+      if (pendingKey === null) {
+        pendingKey = key;
+        continue;
+      }
+      if (remaining <= 1) {
+        objOut.__truncated__ = "[truncated]";
+        remaining -= 1;
+        pendingKey = null;
+        break;
+      }
+      remaining -= 1;
+      commitKey(pendingKey);
+      pendingKey = key;
+    }
+    if (pendingKey !== null) {
+      if (remaining >= 1) {
+        remaining -= 1;
+        commitKey(pendingKey);
+      } else {
+        parent[prop] = "[truncated]";
+        childFrames.length = 0;
+      }
+    }
+    for (let i = childFrames.length - 1; i >= 0; i -= 1) {
+      stack.push(childFrames[i]);
+    }
+  }
+  return rootHolder.value;
+}
+
 export function buildToolResponseMessage(id, name, response, scheduling = "WHEN_IDLE") {
+  const cleanResponse =
+    typeof response === "object" && response !== null
+      ? sanitizeOutboundToolReceipt(response)
+      : { result: response };
   const item = {
     id,
     name,
-    response: typeof response === "object" && response !== null ? response : { result: response },
+    response: cleanResponse,
   };
   if (scheduling) {
     item.scheduling = scheduling;
@@ -1324,6 +2376,7 @@ export const PROVIDER_ADAPTERS = {
       ];
     },
     buildToolResponseMessages(callId, _name, payload) {
+      const cleanPayload = typeof payload === "string" ? sanitizeSnapshotText(payload) : JSON.stringify(sanitizeOutboundToolReceipt(payload));
       return [
         {
           event_id: nextEventId(),
@@ -1331,7 +2384,7 @@ export const PROVIDER_ADAPTERS = {
           item: {
             type: "function_call_output",
             call_id: callId,
-            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+            output: cleanPayload,
           },
         },
         { event_id: nextEventId(), type: "response.create" },
@@ -1421,6 +2474,7 @@ export const PROVIDER_ADAPTERS = {
       ];
     },
     buildToolResponseMessages(callId, _name, payload) {
+      const cleanPayload = typeof payload === "string" ? sanitizeSnapshotText(payload) : JSON.stringify(sanitizeOutboundToolReceipt(payload));
       return [
         {
           event_id: nextEventId(),
@@ -1428,7 +2482,7 @@ export const PROVIDER_ADAPTERS = {
           item: {
             type: "function_call_output",
             call_id: callId,
-            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+            output: cleanPayload,
           },
         },
         { event_id: nextEventId(), type: "response.create" },
@@ -1527,13 +2581,14 @@ export const PROVIDER_ADAPTERS = {
       ];
     },
     buildToolResponseMessages(callId, _name, payload) {
+      const cleanPayload = typeof payload === "string" ? sanitizeSnapshotText(payload) : JSON.stringify(sanitizeOutboundToolReceipt(payload));
       return [
         {
           type: "conversation.item.create",
           item: {
             type: "function_call_output",
             call_id: callId,
-            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+            output: cleanPayload,
           },
         },
         { type: "response.create" },
@@ -1614,13 +2669,14 @@ export const PROVIDER_ADAPTERS = {
       ];
     },
     buildToolResponseMessages(callId, _name, payload) {
+      const cleanPayload = typeof payload === "string" ? sanitizeSnapshotText(payload) : JSON.stringify(sanitizeOutboundToolReceipt(payload));
       return [
         {
           type: "conversation.item.create",
           item: {
             type: "function_call_output",
             call_id: callId,
-            output: typeof payload === "string" ? payload : JSON.stringify(payload),
+            output: cleanPayload,
           },
         },
         { type: "response.create" },

@@ -41,10 +41,11 @@ import {
 } from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
 import { createFeedbackController } from "./feedback.mjs";
-import { redactText } from "./live-debug.mjs";
+import { containsSensitiveOrSecret, formatChatToolErrorLog, normalizeTrustedTimeoutMs, redactText } from "./live-debug.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
+import { runBatchGuardHook } from "./live-tasks.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
-import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
+import { isSecretEnvKey, mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
 import {
   activateCdpTab,
   closeCdpTab,
@@ -950,10 +951,23 @@ function scheduleBrowserDetach(reason = "idle") {
     });
 }
 
+let lastDaemonControlSyncWasUser = false;
+function syncControlToDaemon(payload) {
+  if (shuttingDown || !payload) return;
+  const isUser = payload.control === "user";
+  if (!isUser && !lastDaemonControlSyncWasUser) return;
+  if (isUser && browserInflightCount <= 0 && !browserCdpActive) return;
+  lastDaemonControlSyncWasUser = isUser;
+  automationClient
+    .call("control.sync", { control: payload.control, revision: payload.revision }, { timeoutMs: 500 })
+    .catch(() => {});
+}
+
 let lastControl = controlHub.getState().control;
 controlHub.on("control", (payload) => {
   const returned = lastControl === "user" && payload.control === "agent";
   lastControl = payload.control;
+  if (returned) syncControlToDaemon(payload);
   broadcastViewerEvent("control", payload);
   if (!returned) return;
 
@@ -967,8 +981,9 @@ controlHub.on("control", (payload) => {
   }
   if (removed) broadcastViewerEvent("overlay_sync", { items: currentOverlays() });
 });
-controlHub.on("takeover", () => {
+controlHub.on("takeover", (payload) => {
   clearAutoTakeoverOverlays();
+  syncControlToDaemon(payload || controlHub.getState());
   scheduleBrowserDetach("takeover");
 });
 controlHub.on("lifecycle", (payload) => broadcastViewerEvent("lifecycle", payload));
@@ -1666,6 +1681,31 @@ function broadcastBrowserStateSoon(delayMs = 220) {
   browserStateBroadcastTimer.unref?.();
 }
 
+async function callBrowserExecuteRpc(params, { timeoutMs = 45_000, signal = null, actionName = "" } = {}) {
+  const out = await automationClient.call("browser.execute", params, { timeoutMs, signal });
+  applyBrowserRawErrorSecretGate(out, actionName || normalizeBrowserAction(params?.args?.action));
+  return out;
+}
+
+function sanitizeHttpErrorMessage(rawMessage, fallback = "Browser operation failed.") {
+  const text = String(rawMessage || "").trim();
+  if (!text) return fallback;
+  return containsSensitiveOrSecret(text, getAllRuntimeSecrets()) ? "[已隐藏]" : text;
+}
+
+function stripInternalReceiptFieldsForHttp(obj, depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > 5) return obj;
+  if (Array.isArray(obj)) {
+    return obj.map((item) => stripInternalReceiptFieldsForHttp(item, depth + 1));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "errorSensitive" || k === "_rawErrorForSecretGate" || k === "_rawErrorTruncated") continue;
+    out[k] = stripInternalReceiptFieldsForHttp(v, depth + 1);
+  }
+  return out;
+}
+
 async function runViewerBrowserRpc(args, { timeoutMs = 45_000 } = {}) {
   markDirty();
   streamHub.notifyActivity();
@@ -1676,19 +1716,20 @@ async function runViewerBrowserRpc(args, { timeoutMs = 45_000 } = {}) {
     if (!(await automationClient.ping(600))) {
       await ensureDesktopServices();
     }
+    const actionName = normalizeBrowserAction(args?.action);
     const callViewerBrowser = () =>
-      automationClient.call(
-        "browser.execute",
+      callBrowserExecuteRpc(
         { revision: null, userInitiated: true, args },
-        { timeoutMs },
+        { timeoutMs, actionName },
       );
 
     let out;
     try {
       out = await callViewerBrowser();
     } catch (err) {
-      if (!CDP_DISCONNECTED.test(err instanceof Error ? err.message : String(err))) throw err;
-      out = { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } };
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!CDP_DISCONNECTED.test(errMsg)) throw err;
+      out = { exitCode: 1, result: { ok: false, error: sanitizeHttpErrorMessage(errMsg) } };
     }
     const inner = out?.result;
     const failed = out?.exitCode !== 0 || out?.ok === false || inner?.ok === false;
@@ -1727,7 +1768,7 @@ async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
         status: 502,
         body: {
           ok: false,
-          error: finalInner.error || out?.error || "Failed to open URL in cloud Chrome.",
+          error: sanitizeHttpErrorMessage(finalInner.error || out?.error, "Failed to open URL in cloud Chrome."),
         },
       };
     }
@@ -1746,7 +1787,7 @@ async function dispatchViewerBrowserOpen({ url: rawUrl, newTab = true } = {}) {
       status: 502,
       body: {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeHttpErrorMessage(err instanceof Error ? err.message : String(err), "Failed to open URL in cloud Chrome."),
       },
     };
   }
@@ -1825,7 +1866,7 @@ async function dispatchViewerBrowserNav(rawBody) {
         status: 502,
         body: {
           ok: false,
-          error: finalInner.error || out?.error || `Browser ${parsed.action} failed.`,
+          error: sanitizeHttpErrorMessage(finalInner.error || out?.error, `Browser ${parsed.action} failed.`),
         },
       };
     }
@@ -1848,24 +1889,112 @@ async function dispatchViewerBrowserNav(rawBody) {
       status: 502,
       body: {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: sanitizeHttpErrorMessage(err instanceof Error ? err.message : String(err), "Browser navigation failed."),
       },
     };
   }
 }
 
 const CDP_DISCONNECTED = /ECONNREFUSED|connect[_ ]?over[_ ]?cdp|127\.0\.0\.1:9222|target page, context or browser has been closed|target closed|browser has been closed|chrome (?:is )?not running/i;
+// Actions that mutate state or perform explicit/implicit clicks (e.g. type/upload focus clicks)
+// MUST NEVER be replayed whole-step after a CDP disconnect with uncertain outcome.
+const NON_REPLAYABLE_BROWSER_ACTIONS = new Set([
+  "click",
+  "type",
+  "fill",
+  "upload",
+  "press",
+  "select",
+  "dialog",
+  "fetch",
+  "evaluate",
+]);
 
-// A batch is executed as individual RPCs. Never replay completed steps.
+const PURE_READONLY_PROBE_ACTIONS = new Set(["url", "title", "tabs"]);
+
+function isPureReadOnlyBrowserProbe(action, args) {
+  if (!args || typeof args !== "object") return false;
+  // Strict boolean semantics matching Python browser_engine.py (`is True`):
+  // non-boolean strings like "true"/"false" are strictly treated as false on both sides.
+  return (
+    PURE_READONLY_PROBE_ACTIONS.has(action) &&
+    (args.foreground_probe === true || args.observe_current === true)
+  );
+}
+
+function isPureReadOnlyProbeBatch(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return false;
+  return steps.every((st) => st && typeof st === "object" && isPureReadOnlyBrowserProbe(st.action, st.args));
+}
+
+function getAllRuntimeSecrets() {
+  const out = new Set();
+  if (API_TOKEN && API_TOKEN.length >= 4) out.add(API_TOKEN);
+  try {
+    if (typeof chatSecrets?.getSecretValues === "function") {
+      for (const s of chatSecrets.getSecretValues() || []) {
+        if (typeof s === "string" && s.length >= 4) out.add(s);
+      }
+    }
+  } catch {}
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === "string" && v.length >= 6 && isSecretEnvKey(k) && /key|token|secret|password|credential|cookie/i.test(k)) {
+      out.add(v);
+    }
+  }
+  return [...out];
+}
+
+// Immediately evaluate raw UDS error text against known runtime secrets + sensitive keywords,
+// then delete the private UDS-only fields so raw secrets never leave server.mjs.
+function applyBrowserRawErrorSecretGate(out, actionName) {
+  if (!out || typeof out !== "object") return out;
+  const rawGateText = typeof out._rawErrorForSecretGate === "string" ? out._rawErrorForSecretGate : "";
+  const rawTruncated = out._rawErrorTruncated === true;
+  if ("_rawErrorForSecretGate" in out) delete out._rawErrorForSecretGate;
+  if ("_rawErrorTruncated" in out) delete out._rawErrorTruncated;
+
+  const inner = out.result && typeof out.result === "object" ? out.result : null;
+  if (!inner || inner.ok !== false || inner.handoff) return out;
+
+  const secrets = getAllRuntimeSecrets();
+  const hitSensitive =
+    Boolean(inner.errorSensitive) ||
+    rawTruncated ||
+    (rawGateText && containsSensitiveOrSecret(rawGateText, secrets)) ||
+    containsSensitiveOrSecret(inner.error || "", secrets) ||
+    containsSensitiveOrSecret(inner.stderr || "", secrets);
+
+  if (hitSensitive) {
+    inner.errorSensitive = true;
+    delete inner.timeoutMs;
+    inner.error = "[已隐藏]";
+    if (typeof inner.stderr === "string" && containsSensitiveOrSecret(inner.stderr, secrets)) {
+      inner.stderr = "[已隐藏]";
+    }
+  } else if (actionName === "evaluate") {
+    delete inner.timeoutMs;
+  }
+  return out;
+}
+
+// A batch is executed as individual RPCs. Never replay completed steps or uncertain-outcome mutating actions.
 async function executeBrowserStep(args, revision, signal, deadline = Date.now() + 120_000) {
-  const gate = () => controlHub.checkAgentAccess(revision);
+  const gate = () => controlHub.checkAgentAccess(revision, { requireRevision: true });
+  const normalizedAction = normalizeBrowserAction(args?.action);
+  const isForegroundProbe = isPureReadOnlyBrowserProbe(normalizedAction, args);
+  const isProtectedOpen =
+    normalizedAction === "open" &&
+    (args?.requireSafeNavigation === true ||
+      (typeof args?.expectedTabId === "string" && args.expectedTabId.trim().length > 0));
   const call = async () => {
     const access = gate();
     if (!access.allowed) return access;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("Browser action timed out.");
-    const out = await automationClient.call(
-      "browser.execute", { revision, args }, { timeoutMs: Math.min(remaining, 120_000), signal },
+    const out = await callBrowserExecuteRpc(
+      { revision, args },
+      { timeoutMs: Math.min(remaining, 120_000), signal, actionName: normalizedAction },
     );
     if (out?.result?.handoff || out?.result?.exitCode === 125) {
       return { ...out, handoff: true, exitCode: 125 };
@@ -1884,7 +2013,17 @@ async function executeBrowserStep(args, revision, signal, deadline = Date.now() 
   if (out?.handoff || out?.exitCode === 125) return out;
   const failed = out?.exitCode !== 0 || out?.ok === false || inner?.ok === false;
   const detail = [inner?.error, out?.error, inner?.stderr, out?.stderr].join(" ");
-  if (!failed || !CDP_DISCONNECTED.test(detail) || signal?.aborted || Date.now() >= deadline) return out;
+  if (
+    !failed ||
+    isForegroundProbe ||
+    isProtectedOpen ||
+    NON_REPLAYABLE_BROWSER_ACTIONS.has(normalizedAction) ||
+    !CDP_DISCONNECTED.test(detail) ||
+    signal?.aborted ||
+    Date.now() >= deadline
+  ) {
+    return out;
+  }
   const access = gate();
   if (!access.allowed) return access;
   // Do not expose session script stderr (which can include private desktop settings).
@@ -2392,7 +2531,11 @@ function validateBrowserBatchSteps(rawSteps) {
   return { ok: true, steps: normalized };
 }
 
-async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = false, signal = null, onProgress = null } = {}) {
+async function dispatchBrowserBatch(
+  cleanArgs,
+  requestedRevision,
+  { quiet = false, signal = null, onProgress = null, beforeBatchStep = null, onBatchStepDecision = null } = {},
+) {
   const validated = validateBrowserBatchSteps(cleanArgs.steps);
   if (!validated.ok) {
     return { status: 400, body: { ok: false, exitCode: 1, error: validated.error } };
@@ -2425,11 +2568,54 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
     };
   }
   const expectedRev = gate.revision;
+  const isReadOnlyProbeBatch = isPureReadOnlyProbeBatch(steps);
+  if (isReadOnlyProbeBatch) {
+    // Strictly read-only probe batch: NEVER wakes desktop services/Chrome, NEVER marks dirty or emits overlays.
+    const daemonUp = await automationClient.ping(300);
+    if (!daemonUp) {
+      const offlineResults = steps.map((st, idx) => ({
+        step: idx + 1,
+        action: st.action,
+        ok: true,
+        ms: 0,
+        url: "",
+        title: "",
+        tabId: "",
+        activeTabId: "",
+        tabCount: 0,
+        foregroundKnown: false,
+        browserFocused: false,
+        foregroundReason: "daemon_unavailable",
+        pendingDialogTabIds: [],
+      }));
+      return {
+        status: 200,
+        body: {
+          exitCode: 0,
+          result: {
+            ok: true,
+            action: "batch",
+            completedSteps: offlineResults.length,
+            totalSteps,
+            succeededSteps: offlineResults.length,
+            failedSteps: 0,
+            durationMs: 0,
+            results: offlineResults,
+            foregroundKnown: false,
+            browserFocused: false,
+            foregroundReason: "daemon_unavailable",
+          },
+        },
+      };
+    }
+  }
   browserInflightCount += 1;
-  browserCdpActive = true;
-  lastBrowserActionAt = Date.now();
+  if (!isReadOnlyProbeBatch) {
+    browserCdpActive = true;
+    lastBrowserActionAt = Date.now();
+  }
   try {
-    if (!(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision).allowed) {
+    if (!isReadOnlyProbeBatch && !(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
       await ensureDesktopServices();
     }
 
@@ -2441,6 +2627,8 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
     let failedSteps = 0;
     let failedStep = null;
     let failedError = null;
+    let lastFailedMeta = null;
+    let stoppedByGuard = null;
     let aborted = false;
     let timedOut = false;
     let lastMeta = {};
@@ -2453,6 +2641,20 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
       } catch {}
     };
 
+    const runStepDecision = async (stepIndex, stepArgs, stepSummary) =>
+      runBatchGuardHook(
+        onBatchStepDecision,
+        { stepIndex, totalSteps, stepArgs, stepResult: stepSummary },
+        `after step ${stepIndex}`,
+      );
+
+    const runBeforeStep = async (stepIndex, stepArgs) =>
+      runBatchGuardHook(
+        beforeBatchStep,
+        { stepIndex, totalSteps, stepArgs },
+        `before step ${stepIndex}`,
+      );
+
     for (let i = 0; i < totalSteps; i += 1) {
       if (signal?.aborted) {
         aborted = true;
@@ -2464,7 +2666,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         break;
       }
 
-      const stepGate = controlHub.checkAgentAccess(expectedRev);
+      const stepGate = controlHub.checkAgentAccess(expectedRev, { requireRevision: true });
       if (!stepGate.allowed) {
         return {
           status: stepGate.status,
@@ -2507,14 +2709,60 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         stepArgs.include_context = true;
       }
 
-      lastBrowserActionAt = Date.now();
-      browserCdpActive = true;
-      controlHub.touchActivity();
-      markDirty();
-      if (BROWSER_OVERLAY_ACTIONS.has(item.action)) {
-        streamHub.notifyActivity();
+      const preDecision = await runBeforeStep(i + 1, stepArgs);
+      if (preDecision?.handoff === true) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            handoff: true,
+            exitCode: 125,
+            action: "batch",
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            results,
+            ...lastMeta,
+            error: preDecision.error || "Browser batch interrupted by human takeover.",
+            ...controlHub.getState(),
+          },
+        };
       }
-      emitAutoActionOverlay("browser", stepArgs, { quiet: stepQuiet });
+      if (preDecision?.stop === true) {
+        const guardReason = String(preDecision.reason || preDecision.errorCategory || "safety_guard");
+        const guardCat = String(preDecision.errorCategory || guardReason);
+        const guardErr = String(preDecision.error || "Browser batch step blocked by safety guard.");
+        stoppedByGuard = {
+          step: i + 1,
+          reason: guardReason,
+          ...(preDecision.notice ? { notice: String(preDecision.notice) } : {}),
+        };
+        failedStep = i + 1;
+        failedError = guardErr;
+        lastFailedMeta = {
+          step: i + 1,
+          action: item.action,
+          ok: false,
+          errorCategory: guardCat,
+          error: guardErr,
+        };
+        break;
+      }
+      if (preDecision?.patchArgs && typeof preDecision.patchArgs === "object") {
+        Object.assign(stepArgs, preDecision.patchArgs);
+      }
+
+      if (!isReadOnlyProbeBatch && !isPureReadOnlyBrowserProbe(item.action, stepArgs)) {
+        lastBrowserActionAt = Date.now();
+        browserCdpActive = true;
+        controlHub.touchActivity();
+        markDirty();
+        if (BROWSER_OVERLAY_ACTIONS.has(item.action)) {
+          streamHub.notifyActivity();
+        }
+        emitAutoActionOverlay("browser", stepArgs, { quiet: stepQuiet });
+      }
       const stepLabel = extractOverlayLabel(stepArgs) || formatCompactCursorLabel(item.action, stepArgs);
       emitProgress({
         stepIndex: i + 1,
@@ -2537,15 +2785,37 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
           timedOut = true;
           break;
         }
-        const errMsg = err instanceof Error ? err.message : String(err);
+        const rawErrMsg = err instanceof Error ? err.message : String(err);
+        const errSensitive = containsSensitiveOrSecret(rawErrMsg, getAllRuntimeSecrets());
+        const errMsg = errSensitive ? "[已隐藏]" : rawErrMsg;
         const stepMs = Date.now() - stepStartedAt;
         completedSteps += 1;
         failedSteps += 1;
-        results.push({ step: i + 1, action: item.action, ok: false, ms: stepMs, error: errMsg });
+        const errSummary = {
+          step: i + 1,
+          action: item.action,
+          ok: false,
+          ms: stepMs,
+          ...(errSensitive ? { errorSensitive: true } : {}),
+          error: errMsg,
+        };
+        results.push(errSummary);
         emitProgress({ stepIndex: i + 1, totalSteps, action: item.action, status: "error", ok: false, ms: stepMs });
+        const errDecision = await runStepDecision(i + 1, stepArgs, errSummary);
+        if (errDecision?.stop === true) {
+          const guardReason = String(errDecision.reason || "repeated_failure");
+          stoppedByGuard = { step: i + 1, reason: guardReason };
+          failedStep = i + 1;
+          failedError = guardReason === "guard_error" && errDecision.error ? String(errDecision.error) : errMsg;
+          lastFailedMeta = guardReason === "guard_error"
+            ? { ...errSummary, errorCategory: "guard_error", error: failedError }
+            : errSummary;
+          break;
+        }
         if (!continueOnError) {
           failedStep = i + 1;
           failedError = errMsg;
+          lastFailedMeta = errSummary;
           break;
         }
         continue;
@@ -2580,7 +2850,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
       const stepRes = out?.result && typeof out.result === "object" ? out.result : {};
       const stepOk = out?.exitCode === 0 && stepRes.ok !== false;
 
-      if (stepOk && overlayHint && controlHub.checkAgentAccess(expectedRev).allowed) {
+      if (stepOk && overlayHint && controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
         emitBrowserResultOverlay(stepArgs, overlayHint, { quiet: stepQuiet });
       }
 
@@ -2588,7 +2858,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
       if (stepOk) {
         succeededSteps += 1;
         const metaUpdate = {};
-        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex", "tabsSummary", "download"]) {
+        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex", "tabId", "tabsSummary", "download", "pageKey"]) {
           if (stepRes[k] !== undefined) metaUpdate[k] = stepRes[k];
         }
         if (Array.isArray(stepRes.popups)) metaUpdate.popups = [...(lastMeta.popups || []), ...stepRes.popups];
@@ -2604,6 +2874,13 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         failedSteps += 1;
       }
 
+      const runtimeSecrets = getAllRuntimeSecrets();
+      const stepRawError = !stepOk ? (stepRes.error || out?.error || `Step ${i + 1} (${item.action}) failed.`) : "";
+      const stepSensitive =
+        Boolean(stepRes.errorSensitive) ||
+        (!stepOk && containsSensitiveOrSecret(stepRawError, runtimeSecrets));
+      const stepTrustedTimeout =
+        item.action !== "evaluate" && !stepSensitive ? normalizeTrustedTimeoutMs(stepRes.timeoutMs) : undefined;
       const stepSummary = {
         step: i + 1,
         action: item.action,
@@ -2612,6 +2889,12 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         ...(stepRes.url ? { url: stepRes.url } : {}),
         ...(stepRes.title ? { title: stepRes.title } : {}),
         ...(stepRes.target ? { target: stepRes.target } : {}),
+        ...(typeof stepRes.tabId === "string" && stepRes.tabId ? { tabId: stepRes.tabId } : {}),
+        ...(typeof stepRes.pageKey === "string" && stepRes.pageKey ? { pageKey: stepRes.pageKey } : {}),
+        ...(typeof stepRes.errorCategory === "string" && stepRes.errorCategory ? { errorCategory: stepRes.errorCategory } : {}),
+        ...(stepSensitive ? { errorSensitive: true } : {}),
+        ...(stepTrustedTimeout !== undefined ? { timeoutMs: stepTrustedTimeout } : {}),
+        ...(typeof stepRes.clickStrategy === "string" && stepRes.clickStrategy ? { clickStrategy: stepRes.clickStrategy } : {}),
         ...(stepRes.value !== undefined ? { value: stepRes.value } : {}),
         ...(stepRes.text !== undefined ? { text: stepRes.text } : {}),
         ...(stepRes.snapshot !== undefined ? { snapshot: stepRes.snapshot } : {}),
@@ -2629,7 +2912,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         ...(stepRes.bytes !== undefined ? { bytes: stepRes.bytes } : {}),
         ...(stepRes.truncated !== undefined ? { truncated: Boolean(stepRes.truncated) } : {}),
         ...(typeof stepRes.body === "string" && stepRes.body ? { body: stepRes.body } : {}),
-        ...(!stepOk ? { error: stepRes.error || out?.error || `Step ${i + 1} (${item.action}) failed.` } : {}),
+        ...(!stepOk ? { error: stepSensitive ? "[已隐藏]" : stepRawError } : {}),
       };
       results.push(stepSummary);
       emitProgress({
@@ -2642,9 +2925,33 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         ms: stepMs,
       });
 
+      const decision = await runStepDecision(i + 1, stepArgs, stepSummary);
+      if (decision?.stop === true) {
+        const guardReason = String(decision.reason || "repeated_failure");
+        stoppedByGuard = {
+          step: i + 1,
+          reason: guardReason,
+        };
+        if (guardReason === "guard_error") {
+          failedStep = i + 1;
+          failedError = String(decision.error || `Batch safety guard failed after step ${i + 1}.`);
+          lastFailedMeta = {
+            ...stepSummary,
+            errorCategory: "guard_error",
+            error: failedError,
+          };
+        } else if (!stepOk) {
+          failedStep = i + 1;
+          failedError = stepSummary.error;
+          lastFailedMeta = stepSummary;
+        }
+        break;
+      }
+
       if (!stepOk && !continueOnError) {
         failedStep = i + 1;
         failedError = stepSummary.error;
+        lastFailedMeta = stepSummary;
         break;
       }
     }
@@ -2695,6 +3002,37 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
         },
       };
     }
+    const failedStructured = {
+      ...(lastFailedMeta?.errorCategory ? { errorCategory: lastFailedMeta.errorCategory } : {}),
+      ...(lastFailedMeta?.errorSensitive ? { errorSensitive: true } : {}),
+      ...(!lastFailedMeta?.errorSensitive && lastFailedMeta?.timeoutMs !== undefined ? { timeoutMs: lastFailedMeta.timeoutMs } : {}),
+      ...(lastFailedMeta?.clickStrategy ? { clickStrategy: lastFailedMeta.clickStrategy } : {}),
+      ...(lastFailedMeta?.pageKey ? { pageKey: lastFailedMeta.pageKey } : {}),
+    };
+    if (stoppedByGuard) {
+      return {
+        status: 200,
+        body: {
+          exitCode: 1,
+          result: {
+            ok: false,
+            action: "batch",
+            stoppedByGuard,
+            completedSteps,
+            totalSteps,
+            succeededSteps,
+            failedSteps,
+            ...(failedStep !== null ? { failedStep } : {}),
+            durationMs,
+            results,
+            ...lastMeta,
+            ...lastContext,
+            ...failedStructured,
+            error: failedError || "Browser batch stopped by safety guard.",
+          },
+        },
+      };
+    }
     if (!continueOnError && failedError) {
       return {
         status: 200,
@@ -2712,6 +3050,7 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
             results,
             ...lastMeta,
             ...lastContext,
+            ...failedStructured,
             error: failedError,
           },
         },
@@ -2745,16 +3084,74 @@ async function dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet = fals
   }
 }
 
-async function dispatchBrowserRpc(args, requestedRevision, { quiet = false, signal = null, onProgress = null } = {}) {
+async function dispatchBrowserRpc(
+  args,
+  requestedRevision,
+  { quiet = false, signal = null, onProgress = null, beforeBatchStep = null, onBatchStepDecision = null } = {},
+) {
   const effectiveQuiet = Boolean(quiet) || isQuietFlagSet(args);
   const cleanArgs = stripOverlayControlArgs(args);
   const normalizedAction = normalizeBrowserAction(cleanArgs?.action);
   if (normalizedAction === "batch") {
-    return dispatchBrowserBatch(cleanArgs, requestedRevision, { quiet: effectiveQuiet, signal, onProgress });
+    return dispatchBrowserBatch(cleanArgs, requestedRevision, {
+      quiet: effectiveQuiet,
+      signal,
+      onProgress,
+      beforeBatchStep,
+      onBatchStepDecision,
+    });
   }
   const gate = controlHub.checkAgentAccess(requestedRevision);
   if (!gate.allowed) {
     return { status: gate.status, body: { ok: false, handoff: true, exitCode: gate.exitCode, error: gate.error, ...controlHub.getState() } };
+  }
+  const isReadOnlyForegroundProbe = isPureReadOnlyBrowserProbe(normalizedAction, cleanArgs);
+  if (isReadOnlyForegroundProbe) {
+    // Strictly read-only foreground probe (`url`/`title`/`tabs` with `foreground_probe: true` OR `observe_current: true`):
+    // NEVER wakes desktop services, starts Chrome, emits overlays, or mutates dirty/active state.
+    try {
+      if (!(await automationClient.ping(300))) {
+        return {
+          status: 200,
+          body: {
+            exitCode: 0,
+            result: {
+              ok: true,
+              action: normalizedAction,
+              url: "",
+              title: "",
+              tabId: "",
+              activeTabId: "",
+              tabCount: 0,
+              ...(normalizedAction === "tabs" ? { tabs: [], tabDetails: [], activeIndex: -1 } : {}),
+              foregroundKnown: false,
+              browserFocused: false,
+              foregroundReason: "daemon_unavailable",
+              pendingDialogTabIds: [],
+            },
+          },
+        };
+      }
+      const out = await executeBrowserStep(cleanArgs, gate.revision, signal);
+      if (out?.exitCode === 125 || out?.handoff) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            handoff: true,
+            exitCode: 125,
+            error: out?.result?.error || "Browser action interrupted by human takeover.",
+            ...controlHub.getState(),
+          },
+        };
+      }
+      return { status: 200, body: out };
+    } catch (err) {
+      return {
+        status: 502,
+        body: { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } },
+      };
+    }
   }
   emitAutoActionOverlay("browser", cleanArgs, { quiet: effectiveQuiet });
   markDirty();
@@ -2765,7 +3162,7 @@ async function dispatchBrowserRpc(args, requestedRevision, { quiet = false, sign
   browserCdpActive = true;
   lastBrowserActionAt = Date.now();
   try {
-    if (!(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision).allowed) {
+    if (!(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed) {
       await ensureDesktopServices();
     }
     const out = await executeBrowserStep(cleanArgs, gate.revision, signal);
@@ -2789,7 +3186,7 @@ async function dispatchBrowserRpc(args, requestedRevision, { quiet = false, sign
       overlayHint &&
       out?.exitCode === 0 &&
       out?.result?.ok !== false &&
-      controlHub.checkAgentAccess(gate.revision).allowed
+      controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed
     ) {
       emitBrowserResultOverlay(cleanArgs, overlayHint, { quiet: effectiveQuiet });
     }
@@ -2832,8 +3229,10 @@ async function dispatchDesktopAction(args, requestedRevision, { quiet = false } 
   const useDirectX11 = X11_INPUT_ACTIONS.has(action) && process.env.CLOUDDIVE_DESKTOP_INPUT_VIA_DAEMON !== "1";
   if (useDirectX11) {
     try {
-      const res = await x11Bridge.performAction(cleanArgs);
-      const postGate = controlHub.checkAgentAccess(gate.revision);
+      const res = await x11Bridge.performAction(cleanArgs, {
+        beforeExecute: () => controlHub.checkAgentAccess(gate.revision, { requireRevision: true }),
+      });
+      const postGate = controlHub.checkAgentAccess(gate.revision, { requireRevision: true });
       if (!postGate.allowed) {
         return {
           status: 409,
@@ -2848,6 +3247,18 @@ async function dispatchDesktopAction(args, requestedRevision, { quiet = false } 
       }
       return { status: 200, body: { exitCode: 0, result: { ...res, width: desktopWidth, height: desktopHeight } } };
     } catch (err) {
+      if (err?.handoff || err?.exitCode === 125 || err?.httpStatus === 409) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            handoff: true,
+            exitCode: 125,
+            error: err instanceof Error ? err.message : "Desktop action interrupted by human takeover.",
+            ...controlHub.getState(),
+          },
+        };
+      }
       return {
         status: 200,
         body: { exitCode: 1, result: { ok: false, action, error: err instanceof Error ? err.message : String(err) } },
@@ -2927,11 +3338,20 @@ async function captureLiveFrameBase64() {
   }
 }
 
-async function executeLiveTool(name, rawArgs, { signal = null, onProgress = null } = {}) {
+async function executeLiveTool(
+  name,
+  rawArgs,
+  { signal = null, onProgress = null, beforeBatchStep = null, onBatchStepDecision = null } = {},
+) {
   const spec = mapCopilotToolToGatewayRequest(name, rawArgs);
   controlHub.touchActivity();
   if (spec.path === "/browser") {
-    const out = await dispatchBrowserRpc(spec.body?.args || {}, undefined, { signal, onProgress });
+    const out = await dispatchBrowserRpc(spec.body?.args || {}, undefined, {
+      signal,
+      onProgress,
+      beforeBatchStep,
+      onBatchStepDecision,
+    });
     return { httpStatus: out.status, ...(out.body || {}) };
   }
   if (spec.path === "/desktop") {
@@ -3367,6 +3787,7 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
       return json(res, status, { ok: false, error: msg });
     }
     const wantPaste = body?.paste === true;
+    let pasteGateRevision = null;
     if (isBearerRoute && wantPaste) {
       const rev = typeof body?.revision === "number" ? body.revision : undefined;
       const gate = controlHub.checkAgentAccess(rev);
@@ -3379,6 +3800,7 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
           ...controlHub.getState(),
         });
       }
+      pasteGateRevision = gate.revision;
     }
     try {
       const textToWrite =
@@ -3406,7 +3828,11 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
       let pasted = false;
       let pasteChord;
       if (wantPaste) {
-        const pasteRes = await x11Bridge.pasteFromClipboard();
+        const pasteRes = await x11Bridge.pasteFromClipboard(
+          pasteGateRevision !== null
+            ? { beforeExecute: () => controlHub.checkAgentAccess(pasteGateRevision, { requireRevision: true }) }
+            : {},
+        );
         pasted = Boolean(pasteRes?.ok);
         pasteChord = pasteRes?.pasteChord;
       }
@@ -3417,6 +3843,15 @@ async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) 
         ...(pasteChord ? { pasteChord } : {}),
       });
     } catch (err) {
+      if (err?.handoff || err?.exitCode === 125 || err?.httpStatus === 409) {
+        return json(res, 409, {
+          ok: false,
+          handoff: true,
+          exitCode: 125,
+          error: err instanceof Error ? err.message : "Clipboard paste interrupted by human takeover.",
+          ...controlHub.getState(),
+        });
+      }
       const code = err instanceof ViewerToolError ? err.statusCode : 503;
       return json(res, code, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
@@ -4077,19 +4512,18 @@ async function handle(req, res) {
         .trim()
         .slice(0, 180);
 
-    const writeSse = (eventName, payload) => {
+    const writeSse = (eventName, payload, meta = null) => {
       if (eventName === "error") {
         console.error(`[clouddive-chat] error: ${sanitizeChatLog(payload?.message || "unknown")}`);
       } else if (eventName === "tool_result" && payload && !payload.ok && !payload.handoff) {
-        const parts = [
-          `name=${String(payload.name || "unknown")}`,
-          `action=${String(payload.action || "unknown")}`,
-          `ms=${Number(payload.ms) || 0}`,
-        ];
-        if (Number.isInteger(payload.exitCode)) parts.push(`exit=${payload.exitCode}`);
-        if (payload.timedOut) parts.push("timedOut=true");
-        if (payload.error) parts.push(`err=${sanitizeChatLog(payload.error)}`);
-        console.error(`[clouddive-chat] tool_error ${parts.join(" ")}`);
+        const secrets = getAllRuntimeSecrets();
+        console.error(
+          formatChatToolErrorLog(payload, {
+            secrets,
+            redactExtra: (raw) => redactChatSecrets(raw, secrets),
+            errorSensitive: Boolean(meta?.errorSensitive),
+          }),
+        );
       }
       if (res.writableEnded || res.destroyed) return;
       try {
@@ -4766,7 +5200,7 @@ async function handle(req, res) {
       const out = await dispatchBrowserRpc(args, rev, { quiet, signal: ac.signal });
       if (out.status === 200) broadcastBrowserStateSoon(220);
       if (!res.writableEnded && !res.destroyed) {
-        return json(res, out.status, out.body);
+        return json(res, out.status, stripInternalReceiptFieldsForHttp(out.body));
       }
       return;
     } finally {

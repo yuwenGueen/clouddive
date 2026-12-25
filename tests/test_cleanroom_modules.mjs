@@ -269,6 +269,41 @@ try {
   const qFresh = await queryControlSock("CHECK 1");
   assert.equal(qFresh.allowed, true);
 
+  // Strict separation: initial no-arg admission still works, while subsequent re-verification & UDS CHECK reject missing/invalid revisions
+  assert.equal(hub.checkAgentAccess().allowed, true);
+  assert.equal(hub.checkAgentAccess(undefined, { requireRevision: true }).allowed, false);
+  assert.equal(hub.checkAgentAccess(null, { requireRevision: true }).allowed, false);
+  assert.equal(hub.checkAgentAccess("abc").allowed, false);
+  assert.equal(hub.checkAgentAccess(-1).allowed, false);
+  for (const badLine of ["CHECK", "CHECK ", "CHECK null", "CHECK undefined", "CHECK abc", "CHECK -1", "CHECK 1.5"]) {
+    const qBad = await queryControlSock(badLine);
+    assert.equal(qBad.allowed, false, `Expected UDS reject for ${JSON.stringify(badLine)}`);
+    assert.equal(qBad.exitCode, 125);
+    assert.equal(qBad.handoff, true);
+  }
+  // Revision 0 is explicitly valid when current revision is 0
+  const zeroHub = createControlHub({ idleCheckIntervalMs: 0 });
+  const zeroSock = join(tmpRoot, "control-zero.sock");
+  await zeroHub.startQuerySocket(zeroSock);
+  try {
+    const qz0 = await new Promise((resolve, reject) => {
+      const s = createConnection({ path: zeroSock });
+      let buf = "";
+      s.setEncoding("utf8");
+      s.once("error", reject);
+      s.once("connect", () => s.write("CHECK 0\n"));
+      s.on("data", (d) => {
+        buf += d;
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) { s.destroy(); resolve(JSON.parse(buf.slice(0, nl))); }
+      });
+    });
+    assert.equal(qz0.allowed, true);
+    assert.equal(qz0.revision, 0);
+  } finally {
+    zeroHub.close();
+  }
+
   hub.setLifecycle("saving", { reason: "test", willShutdown: false });
   assert.equal(lcEvents[lcEvents.length - 1].phase, "saving");
 
@@ -339,6 +374,55 @@ try {
   assert.equal(clipWrites.pop(), "终端中文");
   assert.deepEqual(xCalls.pop(), ["key", "--clearmodifiers", "Return"]);
   assert.deepEqual(xCalls.pop(), ["key", "--clearmodifiers", "ctrl+shift+v"]);
+
+  // P0-3: X11 serialQueue dequeue MUST re-verify gate.revision BEFORE dispatching X11 input (0 inputs on takeover!)
+  {
+    const qHub = createControlHub({ idleCheckIntervalMs: 0 });
+    const qCalls = [];
+    let releaseFirst;
+    const firstEntered = new Promise((res) => { releaseFirst = res; });
+    let holdResolve;
+    const holdPromise = new Promise((res) => { holdResolve = res; });
+    const qBridge = createX11InputBridge({
+      display: ":99",
+      env: scrubbed,
+      controlHub: qHub,
+      execRunner: async (_bin, args) => {
+        qCalls.push(args);
+        if (qCalls.length === 1) {
+          releaseFirst();
+          await holdPromise;
+        }
+        return "";
+      },
+    });
+
+    const gate1 = qHub.checkAgentAccess();
+    assert.equal(gate1.allowed, true);
+    const pFirst = qBridge.performAction(
+      { action: "click", x: 10, y: 10 },
+      { beforeExecute: () => qHub.checkAgentAccess(gate1.revision, { requireRevision: true }) },
+    );
+    await firstEntered;
+
+    // Queue #2 and #3 while #1 is in-flight; human takes over BEFORE #2/#3 dequeue!
+    const gate2 = qHub.checkAgentAccess();
+    const pSecond = qBridge.performAction(
+      { action: "click", x: 50, y: 60 },
+      { beforeExecute: () => qHub.checkAgentAccess(gate2.revision, { requireRevision: true }) },
+    );
+    const pThird = qBridge.pasteFromClipboard({
+      beforeExecute: () => qHub.checkAgentAccess(gate2.revision, { requireRevision: true }),
+    });
+    qHub.setOwner("user");
+    holdResolve();
+
+    await pFirst;
+    await assert.rejects(pSecond, (err) => err?.handoff === true && err?.exitCode === 125 && err?.httpStatus === 409);
+    await assert.rejects(pThird, (err) => err?.handoff === true && err?.exitCode === 125 && err?.httpStatus === 409);
+    assert.equal(qCalls.length, 1, "Queued X11 actions after human takeover must dispatch 0 underlying X11 inputs");
+    qHub.close();
+  }
 
   // WSS /viewer/input live handshake + control ownership gate + ACK
   const wsSrv = createServer();

@@ -298,6 +298,21 @@ sleep 0.2
       assert.equal((await browser(open)).status, 409);
       assert.equal(gw.browserCalls.length, 12);
 
+      // Uncertain-outcome click MUST NEVER be replayed after CDP disconnect (zero replay).
+      await post("/control", { control: "agent" });
+      const callsBeforeClick = gw.browserCalls.length;
+      const startsBeforeClick = starts();
+      replies.push(failed("Target closed"), ok);
+      const clickResp = await browser({ action: "click", ref: 7 });
+      assert.equal(clickResp.status, 200);
+      const clickJson = await clickResp.json();
+      assert.equal(clickJson.exitCode, 1);
+      assert.equal(gw.browserCalls.length, callsBeforeClick + 1, "Uncertain-outcome click must NEVER be replayed");
+      assert.equal(starts(), startsBeforeClick, "Click disconnect must not trigger replay recovery");
+      // Drain leftover ok reply and restore user control for the idle auto-return check below
+      replies.length = 0;
+      await post("/control", { control: "user" });
+
       const warning = await post("/overlay", { type: "callout", id: "custom", title: "Action Needed", tone: "warning", ttlMs: 0 });
       assert.ok((await warning.json()).items.some((item) => item.id === "custom"));
       // Idle auto-return uses the same control event as an explicit return.
