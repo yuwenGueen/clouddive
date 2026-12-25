@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.5.9 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.5.10 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.5.9');
+  assert.equal(manifest.version, '0.5.10');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.5.9 and contain zero stale 0.5.0..0.5.8 / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.5.10 and contain zero stale 0.5.0..0.5.9 / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -50,8 +50,8 @@ test('manifest v0.5.9 (< 1.0.0), zero permission expansion, assets, templates, p
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.5\.9/, `${rel} should reference version 0.5.9`);
-    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1|0\.5\.2|0\.5\.3|0\.5\.4|0\.5\.5|0\.5\.6|0\.5\.7|0\.5\.8|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.8 or 1.4.0`);
+    assert.match(src, /0\.5\.10/, `${rel} should reference version 0.5.10`);
+    assert.doesNotMatch(src, /0\.5\.0|0\.5\.1(?!0)|0\.5\.2|0\.5\.3|0\.5\.4|0\.5\.5|0\.5\.6|0\.5\.7|0\.5\.8|0\.5\.9|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.9 or 1.4.0`);
   }
 
   // Verify cnb_token.hint stays within Cindy Forge 200-char limit in manifest & locales
@@ -501,10 +501,13 @@ function createBrainHarness({
   previewHandler,
   strictKvLock = false,
   enableKvCas = false,
+  disableNodeWorker = false,
+  kvCapabilities = null,
 } = {}) {
   let kvStore = structuredClone(kvInitial);
   let hostListener = null;
   let activeMockKvLock = null;
+  let mockKvLockIno = 1;
   const sentMessages = [];
   const previewCalls = [];
   const uiUpdates = [];
@@ -515,8 +518,46 @@ function createBrainHarness({
     const p = req?.params || {};
     if (req.method === 'vault/acquire_kv_lock') {
       const lid = String(p.lockId || '').trim() || `mock-lock-${Date.now()}`;
-      activeMockKvLock = { lockId: lid, clientId: String(p.clientId || ''), dev: 1, ino: 1, acquiredAt: Date.now() };
-      return { ok: true, result: { ok: true, lockId: lid, clientId: activeMockKvLock.clientId, dev: 1, ino: 1 } };
+      mockKvLockIno += 1;
+      activeMockKvLock = {
+        lockId: lid,
+        clientId: String(p.clientId || ''),
+        dev: 1,
+        ino: mockKvLockIno,
+        acquiredAt: Date.now(),
+        notAfter: p.notAfter,
+        pendingPut: null,
+        quarantined: false,
+      };
+      return { ok: true, result: { ok: true, lockId: lid, clientId: activeMockKvLock.clientId, dev: 1, ino: mockKvLockIno } };
+    }
+    if (req.method === 'vault/begin_kv_put') {
+      if (!activeMockKvLock || activeMockKvLock.lockId !== p.lockId) {
+        return { ok: false, errorCode: 'KV_LOCK_MISMATCH', message: 'mock begin_kv_put lock mismatch' };
+      }
+      mockKvLockIno += 1;
+      activeMockKvLock.ino = mockKvLockIno;
+      activeMockKvLock.pendingPut = { writeId: p.writeId, expectedRev: p.expectedRev, previousRev: p.previousRev };
+      return { ok: true, result: { ok: true, lockId: p.lockId, writeId: p.writeId, expectedRev: p.expectedRev, previousRev: p.previousRev, dev: 1, ino: mockKvLockIno } };
+    }
+    if (req.method === 'vault/commit_kv_put') {
+      if (!activeMockKvLock || activeMockKvLock.lockId !== p.lockId) {
+        return { ok: false, errorCode: 'KV_LOCK_MISMATCH', message: 'mock commit_kv_put lock mismatch' };
+      }
+      mockKvLockIno += 1;
+      activeMockKvLock.ino = mockKvLockIno;
+      activeMockKvLock.pendingPut = null;
+      activeMockKvLock.quarantined = false;
+      return { ok: true, result: { ok: true, committed: true, lockId: p.lockId, writeId: p.writeId, expectedRev: p.expectedRev, dev: 1, ino: mockKvLockIno } };
+    }
+    if (req.method === 'vault/quarantine_kv_put') {
+      if (!activeMockKvLock || activeMockKvLock.lockId !== p.lockId) {
+        return { ok: false, errorCode: 'KV_LOCK_MISMATCH', message: 'mock quarantine_kv_put lock mismatch' };
+      }
+      mockKvLockIno += 1;
+      activeMockKvLock.ino = mockKvLockIno;
+      activeMockKvLock.quarantined = true;
+      return { ok: true, result: { ok: true, quarantined: true, lockId: p.lockId, writeId: p.writeId, dev: 1, ino: mockKvLockIno } };
     }
     if (req.method === 'vault/verify_kv_lock') {
       const valid = Boolean(activeMockKvLock && activeMockKvLock.lockId === p.lockId);
@@ -532,16 +573,31 @@ function createBrainHarness({
           matchesLockId: Boolean(p.lockId && activeMockKvLock.lockId === p.lockId),
           lockId: activeMockKvLock.lockId,
           clientId: activeMockKvLock.clientId,
+          pendingPut: activeMockKvLock.pendingPut,
+          quarantined: activeMockKvLock.quarantined,
           pidAlive: true,
         },
       };
     }
     if (req.method === 'vault/release_kv_lock') {
+      const isCancel = p.cancelPending === true;
+      let released = false;
       if (activeMockKvLock && activeMockKvLock.lockId === p.lockId) {
+        if (activeMockKvLock.pendingPut || activeMockKvLock.quarantined) {
+          return { ok: false, errorCode: 'KV_LOCK_HAS_PENDING_PUT', message: 'mock lock has pendingPut' };
+        }
         activeMockKvLock = null;
-        return { ok: true, result: { ok: true, released: true } };
+        released = true;
       }
-      return { ok: true, result: { ok: true, released: false } };
+      return {
+        ok: true,
+        result: {
+          ok: true,
+          released,
+          ...(isCancel ? { cancelled: true, cancelFileWritten: true } : { cancelFileWritten: false }),
+          lockHeldBySelfAfterCheck: Boolean(activeMockKvLock && activeMockKvLock.lockId === p.lockId),
+        },
+      };
     }
     return null;
   };
@@ -621,38 +677,52 @@ function createBrainHarness({
           return { ok: true, observed: true };
         },
       },
-      node: {
-        request: async (req) => {
-          const isKvLockMethod =
-            req?.method === 'vault/acquire_kv_lock' ||
-            req?.method === 'vault/verify_kv_lock' ||
-            req?.method === 'vault/inspect_kv_lock' ||
-            req?.method === 'vault/release_kv_lock';
-          if (nodeHandler) {
-            const res = await nodeHandler(req);
-            if (!strictKvLock && isKvLockMethod) {
-              const r = res?.result;
-              const isGenericPlaceholder =
-                (res?.ok === false && (res.message === 'unhandled' || res.message === 'not mocked') && !res.errorCode) ||
-                (res?.ok === true &&
-                  r &&
-                  typeof r === 'object' &&
-                  !('lockId' in r) &&
-                  !('valid' in r) &&
-                  !('released' in r) &&
-                  !('locked' in r));
-              if (isGenericPlaceholder) {
-                return handleDefaultMockKvLock(req);
-              }
-            }
-            return res;
-          }
-          if (!strictKvLock && isKvLockMethod) {
-            return handleDefaultMockKvLock(req);
-          }
-          return { ok: false, message: 'not mocked' };
-        },
-      },
+      ...(kvCapabilities ? { kvCapabilities } : {}),
+      ...(disableNodeWorker
+        ? {}
+        : {
+            node: {
+              request: async (req) => {
+                const isKvLockMethod =
+                  req?.method === 'vault/acquire_kv_lock' ||
+                  req?.method === 'vault/begin_kv_put' ||
+                  req?.method === 'vault/commit_kv_put' ||
+                  req?.method === 'vault/quarantine_kv_put' ||
+                  req?.method === 'vault/reconcile_kv_quarantine' ||
+                  req?.method === 'vault/verify_kv_lock' ||
+                  req?.method === 'vault/inspect_kv_lock' ||
+                  req?.method === 'vault/release_kv_lock' ||
+                  req?.method === 'vault/force_recover_kv_lock';
+                if (nodeHandler) {
+                  const res = await nodeHandler(req);
+                  if (!strictKvLock && isKvLockMethod) {
+                    const r = res?.result;
+                    const isGenericPlaceholder =
+                      (res?.ok === false && (res.message === 'unhandled' || res.message === 'not mocked') && !res.errorCode) ||
+                      (res?.ok === true &&
+                        r &&
+                        typeof r === 'object' &&
+                        !('lockId' in r) &&
+                        !('valid' in r) &&
+                        !('released' in r) &&
+                        !('locked' in r) &&
+                        !('committed' in r) &&
+                        !('quarantined' in r) &&
+                        !('reconciled' in r) &&
+                        !('recovered' in r));
+                    if (isGenericPlaceholder) {
+                      return handleDefaultMockKvLock(req);
+                    }
+                  }
+                  return res;
+                }
+                if (!strictKvLock && isKvLockMethod) {
+                  return handleDefaultMockKvLock(req);
+                }
+                return { ok: false, message: 'not mocked' };
+              },
+            },
+          }),
     },
   };
 
@@ -1450,13 +1520,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.9
+  // READMEs document plugin-page "Use / 使用" quick workbench panel and v0.5.10
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.5\.9/);
+  assert.match(pluginReadme, /v0\.5\.10/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /position:\s*"tab"|Use \/ 使用|使用/);
-  assert.match(pluginsRootReadme, /v0\.5\.9/);
+  assert.match(pluginsRootReadme, /v0\.5\.10/);
   assert.match(pluginsRootReadme, /position:\s*"tab"|Use \/ 使用|使用/);
 
   // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
@@ -3173,17 +3243,17 @@ test('v0.5.2 main.js saves global AI without apiKey in /kv, hot-syncs hybrid mod
         return { ok: true, status: 200, body: JSON.stringify({ ok: true, autoOverlay: true, cpus: 4, resolution: '1920x1080' }) };
       }
       if (u === 'https://biz-live-01-18866.cnb.run/runtime/mode' && method === 'GET') {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, modeBootId: 'boot-v052', modeEpoch: 0 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-v052', modeEpoch: 0 } }) };
       }
       if (u === 'https://biz-live-01-18866.cnb.run/runtime/mode' && method === 'POST') {
         const body = JSON.parse(req.body || '{}');
         gatewayPosts.push({ path: '/runtime/mode', body });
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...body, modeBootId: 'boot-v052', modeEpoch: gatewayPosts.length } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...body, scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-v052', modeEpoch: gatewayPosts.length } }) };
       }
       if (u === 'https://biz-live-01-18866.cnb.run/chat/config' && method === 'POST') {
         const body = JSON.parse(req.body || '{}');
         gatewayPosts.push({ path: '/chat/config', body });
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-v052', modeEpoch: gatewayPosts.length, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-v052', modeEpoch: gatewayPosts.length, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
       }
       if (u === 'https://biz-live-01-18866.cnb.run/viewer-ticket' && method === 'POST') {
         return {
@@ -3773,15 +3843,15 @@ test('v0.5.3 P0-6: hybrid memory-only gate rejects 404 legacy image & 200 HTML f
       if (req.url.endsWith('/runtime/mode')) {
         if (runtimeModeStatus === 404) return { ok: false, status: 404, body: 'Not Found' };
         if (String(req.method || 'GET').toUpperCase() === 'GET') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-p06', modeEpoch: callOrder.length } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-p06', modeEpoch: callOrder.length } }) };
         }
         callOrder.push(`mode:${JSON.parse(req.body).hostMode}`);
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...JSON.parse(req.body), scopedHostKeyFence: true, modeBootId: 'boot-p06', modeEpoch: callOrder.length } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...JSON.parse(req.body), scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-p06', modeEpoch: callOrder.length } }) };
       }
       if (req.url.endsWith('/chat/config') && req.method === 'POST') {
         const b = JSON.parse(req.body);
         callOrder.push(`chat_clear:${Boolean(b.clearHostManaged)}`);
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-p06', modeEpoch: callOrder.length, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-p06', modeEpoch: callOrder.length, persistence: { mode: 'memory', persisted: false } }) };
       }
       if (req.url.endsWith('/viewer-ticket')) {
         return { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=v1.9999999999999.run' }) };
@@ -4101,7 +4171,7 @@ test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
   const shared = win.CloudDiveUiShared;
   assert.ok(shared);
-  assert.equal(shared.PLUGIN_VERSION, '0.5.9');
+  assert.equal(shared.PLUGIN_VERSION, '0.5.10');
   assert.ok(Array.isArray(shared.CNB_MINIMAL_SCOPES) && shared.CNB_MINIMAL_SCOPES.length >= 6);
 
   // Partial write failure is caught truthfully
@@ -4723,12 +4793,12 @@ test('v0.5.4 P0-6 real main.js -> worker.cjs integration: empty modelBaseUrl/vis
           return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.realSig', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.realSig' }) };
         }
         if (u === 'https://biz-p06-18866.cnb.run/runtime/mode' && m === 'GET') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-v054-p06', modeEpoch: gatewayCalls.length } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-v054-p06', modeEpoch: gatewayCalls.length } }) };
         }
         if (u === 'https://biz-p06-18866.cnb.run/runtime/mode' && m === 'POST') {
           const body = JSON.parse(req.body || '{}');
           gatewayCalls.push({ path: '/runtime/mode', body });
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...body, modeBootId: 'boot-v054-p06', modeEpoch: gatewayCalls.length } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...body, scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-v054-p06', modeEpoch: gatewayCalls.length } }) };
         }
         if (u === 'https://biz-p06-18866.cnb.run/chat/config' && m === 'POST') {
           const body = JSON.parse(req.body || '{}');
@@ -4736,7 +4806,7 @@ test('v0.5.4 P0-6 real main.js -> worker.cjs integration: empty modelBaseUrl/vis
           if (revokeStatus !== 200) {
             return { ok: true, status: revokeStatus, body: JSON.stringify({ ok: false, error: `HTTP ${revokeStatus}` }) };
           }
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-v054-p06', modeEpoch: gatewayCalls.length, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-v054-p06', modeEpoch: gatewayCalls.length, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -5163,15 +5233,15 @@ test('v0.5.5 P0-1: persisted pending_ai_revocations keeps memory-only locked acr
         const body = JSON.parse(req.body || '{}');
         gatewayCalls.push({ path: '/chat/config', body, status: revokeStatus });
         if (revokeStatus !== 200) return { ok: false, status: revokeStatus, body: JSON.stringify({ ok: false, error: 'temporary 503' }) };
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-v055-p01', modeEpoch: gatewayCalls.length, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-v055-p01', modeEpoch: gatewayCalls.length, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
       }
       if (u === 'https://biz-p01-18866.cnb.run/runtime/mode' && m === 'GET') {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-v055-p01', modeEpoch: gatewayCalls.length } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-v055-p01', modeEpoch: gatewayCalls.length } }) };
       }
       if (u === 'https://biz-p01-18866.cnb.run/runtime/mode' && m === 'POST') {
         const body = JSON.parse(req.body || '{}');
         gatewayCalls.push({ path: '/runtime/mode', body });
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...body, scopedHostKeyFence: true, modeBootId: 'boot-v055-p01', modeEpoch: gatewayCalls.length } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...body, scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-v055-p01', modeEpoch: gatewayCalls.length } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -5232,7 +5302,7 @@ test('v0.5.5 P0-1: persisted pending_ai_revocations keeps memory-only locked acr
   assert.equal(gatewayCalls[1]?.path, '/runtime/mode');
   assert.equal(gatewayCalls[1]?.body?.hostMode, 'cloud');
   const pendAfterUp = harness.getKv().pending_ai_revocations?.p1;
-  assert.ok(pendAfterUp?.clearedSns?.includes('ws-p01'), 'Single-sn clouddive_up revoke must record ws-p01 in clearedSns without wiping allInstances');
+  assert.ok(pendAfterUp?.obligations?.[0]?.clearedSns?.includes('ws-p01'), 'Single-sn clouddive_up revoke must record ws-p01 in clearedSns without wiping allInstances');
   // Full-profile sync settles the gen once all running instances under p1 are revoked
   const settleRes = await rpc('ui/sync_hybrid_and_ai', { profile: 'p1', syncMode: true, syncAi: false });
   assert.equal(settleRes.ok, true);
@@ -5840,10 +5910,10 @@ test('v0.5.6 Group 1: per-instance mutex serializes stale opUp vs cloud switch, 
       if (u === 'https://biz-g1-18866.cnb.run/chat/config' && m === 'POST') {
         curEpoch += 1;
         events.push(`revoke:e${curEpoch}`);
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: bootId, modeEpoch: curEpoch, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: bootId, modeEpoch: curEpoch, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
       }
       if (u === 'https://biz-g1-18866.cnb.run/runtime/mode' && m === 'GET') {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: bootId, modeEpoch: curEpoch } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: bootId, modeEpoch: curEpoch } }) };
       }
       if (u === 'https://biz-g1-18866.cnb.run/runtime/mode' && m === 'POST') {
         modeCalls += 1;
@@ -5939,7 +6009,7 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
   // 2b. Weak revocation receipts (missing cleared, persisted !== false, missing modeBootId/modeEpoch) are ALL rejected!
   for (const [label, badBody] of [
     ['missing-cleared', { ok: true, modeBootId: 'b1', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }],
-    ['persisted-true', { ok: true, cleared: true, modeBootId: 'b1', modeEpoch: 2, persistence: { mode: 'memory', persisted: true } }],
+    ['persisted-true', { ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b1', modeEpoch: 2, persistence: { mode: 'memory', persisted: true } }],
     ['missing-version', { ok: true, cleared: true, persistence: { mode: 'memory', persisted: false } }],
   ]) {
     let cloudModePosted = 0;
@@ -5958,10 +6028,10 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
         if (u.endsWith('/chat/config')) return { ok: true, status: 200, body: JSON.stringify(badBody) };
         if (u.endsWith('/runtime/mode')) {
           if (String(req.method || 'GET').toUpperCase() === 'GET') {
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b1', modeEpoch: 1 } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b1', modeEpoch: 1 } }) };
           }
           cloudModePosted += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', scopedHostKeyFence: true, modeBootId: 'b1', modeEpoch: 3 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b1', modeEpoch: 3 } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -6018,7 +6088,7 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
       defaultProfileId: 'po',
       hybrid_mode_enabled: true,
       global_ai: { enabled: true, provider: 'qwen', baseUrl: '', model: 'qwen-plus', injectOnBoot: true },
-      pending_ai_revocations: { po: { gen: 1, scope: 'all', allInstances: true, targetSns: [], clearedSns: [], reason: 'key-cleared', updatedAt: Date.now() } },
+      pending_ai_revocations: { po: { gen: 1, scope: 'all', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() } },
       profiles: [{ id: 'po', backend: 'cnb', repo: 'acme/po', branch: 'main', port: '18866' }],
     },
     nodeHandler: async (req) => {
@@ -6034,6 +6104,7 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
       if (u.startsWith('https://api.cnb.cool/workspace/list')) {
         return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-po', slug: 'acme/po', branch: 'main', status: 'running', business_id: 'biz-po' }] }) };
       }
+      if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-po', modeEpoch: 1 } }) };
       if (u.endsWith('/chat/config')) return { ok: false, status: 503, body: JSON.stringify({ ok: false, error: '503' }) };
       return { ok: true, status: 200, body: '{}' };
     },
@@ -6075,10 +6146,10 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
         return { ok: false, status: 503, body: JSON.stringify({ ok: false, error: 'sn-33 unavailable' }) };
       }
       if (u.endsWith('/chat/config')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-fleet', modeEpoch: 2, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-fleet', modeEpoch: 2, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, modeBootId: 'boot-fleet', modeEpoch: 3 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-fleet', modeEpoch: 3 } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -6100,9 +6171,9 @@ test('v0.5.6 Group 2: legacy unversioned image, weak revocation receipt, KV_WRIT
   assert.equal(fleetOff.result.revocation.failedRevocations[0].sn, 'sn-33');
   const pendFleet = hFleet.getKv().pending_ai_revocations?.fleet;
   assert.ok(pendFleet, 'Single/partial clears MUST NOT wipe allInstances pending entry');
-  assert.equal(pendFleet.allInstances, true);
-  assert.equal(pendFleet.clearedSns.length, 32, 'Must record all 32 cleared SNs without truncation');
-  assert.equal(pendFleet.clearedSns.includes('sn-33'), false);
+  assert.equal(pendFleet.obligations?.[0]?.allInstances, true);
+  assert.equal(pendFleet.obligations?.[0]?.clearedSns?.length, 32, 'Must record all 32 cleared SNs without truncation');
+  assert.equal(pendFleet.obligations?.[0]?.clearedSns?.includes('sn-33'), false);
 
   // Recover sn-33 -> completes 33rd instance and settles pending entry cleanly!
   failSn33 = false;
@@ -6192,14 +6263,14 @@ test('v0.5.6 Group 3 (GPT Fix 1): key push gate separation survives crash/DELETE
           if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.g3', viewerPath: '/viewer?ticket=v1.9999999999999.g3' }) };
           if (u.endsWith('/chat/config')) {
             modeEpoch += 1;
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-g3', modeEpoch, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-g3', modeEpoch, persistence: { mode: 'memory', persisted: false, cleared: true } }) };
           }
           if (u.endsWith('/runtime/mode')) {
             if (String(req.method || 'GET').toUpperCase() === 'GET') {
-              return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-g3', modeEpoch } }) };
+              return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-g3', modeEpoch } }) };
             }
             modeEpoch += 1;
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...JSON.parse(req.body || '{}'), modeBootId: 'boot-g3', modeEpoch } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...JSON.parse(req.body || '{}'), scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-g3', modeEpoch } }) };
           }
           return { ok: true, status: 200, body: '{}' };
         },
@@ -6539,11 +6610,11 @@ process.stdin.on('end', () => {
             return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-ih', slug: 'acme/iso-http', branch: 'main', status: 'running', business_id: 'biz-ih' }] }) } };
           }
           if (u.endsWith('/runtime/mode')) {
-            return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-ih', modeEpoch: 1 } }) } };
+            return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-ih', modeEpoch: 1 } }) } };
           }
           if (u.endsWith('/chat/config')) {
             isoRevoked += 1;
-            return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-ih', modeEpoch: 2, persistence: { mode: 'memory', persisted: false, cleared: true } }) } };
+            return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-ih', modeEpoch: 2, persistence: { mode: 'memory', persisted: false, cleared: true } }) } };
           }
           return { ok: true, result: { ok: true, status: 200, body: '{}' } };
         }
@@ -7438,7 +7509,7 @@ test('v0.5.6 Group 9: schema allowSkippedSave & bilingual clouddive_browser alig
       default_backend: 'github',
       defaultProfileId: 'gh-main',
       pending_ai_revocations: {
-        'gh-main': { gen: 2, scope: 'all', allInstances: false, targetSns: ['cs-1'], clearedSns: [], reason: 'hybrid-off', updatedAt: Date.now() },
+        'gh-main': { gen: 2, scope: 'all', allInstances: false, targetSns: ['cs-1'], clearedSns: [], revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 }, reason: 'hybrid-off', updatedAt: Date.now() },
       },
       profiles: [
         { id: 'gh-main', backend: 'github', repo: 'octo/gh-main', branch: 'main', port: '18866', vaultMode: 'inherit', vaultScope: 'default' },
@@ -7554,6 +7625,8 @@ test('v0.5.7 Group 1 (P0-1 + Supplement 1): paused opUp sees cloud switch -> 0 h
       embeddedChat: 'hidden',
       compactBar: true,
       chatPersistPolicy: 'memory-only',
+      scopedHostKeyFence: true,
+      monotonicRevokeWatermarks: true,
       modeBootId: 'boot-g1-aaa',
       modeEpoch: 1,
     };
@@ -7646,7 +7719,7 @@ test('v0.5.7 Group 1 (P0-1 + Supplement 1): paused opUp sees cloud switch -> 0 h
             status: 200,
             body: JSON.stringify({
               ok: true,
-              cleared: true,
+              cleared: true, watermarkRecorded: true,
               modeBootId: containerMode.modeBootId,
               modeEpoch: containerMode.modeEpoch,
               runtimeMode: { ...containerMode },
@@ -7718,7 +7791,7 @@ test('v0.5.7 Group 1 (P0-1 + Supplement 1): paused opUp sees cloud switch -> 0 h
         global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
         pending_ai_revocations_seq: 1,
         pending_ai_revocations: {
-          'p-syncai': { gen: 1, scope: 'default', allInstances: true, targetSns: [], clearedSns: [], reason: 'key-cleared', updatedAt: Date.now() },
+          'p-syncai': { gen: 1, scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() },
         },
         profiles: [{ id: 'p-syncai', label: 'SyncAI', backend: 'cnb', repo: 'acme/syncai', branch: 'main', port: 18866 }],
       },
@@ -7755,10 +7828,10 @@ test('v0.5.7 Group 1 (P0-1 + Supplement 1): paused opUp sees cloud switch -> 0 h
             status: 200,
             body: JSON.stringify({
               ok: true,
-              cleared: true,
+              cleared: true, watermarkRecorded: true,
               modeBootId: 'boot-sa',
               modeEpoch: 5,
-              runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-sa', modeEpoch: 5 },
+              runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-sa', modeEpoch: 5 },
               persistence: { mode: 'memory', persisted: false },
             }),
           };
@@ -7771,7 +7844,7 @@ test('v0.5.7 Group 1 (P0-1 + Supplement 1): paused opUp sees cloud switch -> 0 h
           return {
             ok: true,
             status: 200,
-            body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-sa', modeEpoch: 5 } }),
+            body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-sa', modeEpoch: 5 } }),
           };
         }
         return { ok: true, status: 200, body: '{}' };
@@ -7906,14 +7979,14 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
         return { ok: true, status: 200, body: JSON.stringify({ list: page2Items, total: 33, page: 2, has_more: false }) };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-big', modeEpoch: 1 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-big', modeEpoch: 1 } }) };
       }
       if (u.endsWith('/chat/config') && req.method === 'POST') {
         revokedUrls.add(u);
         return {
           ok: true,
           status: 200,
-          body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'boot-big', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }),
+          body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-big', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }),
         };
       }
       return { ok: true, status: 200, body: '{}' };
@@ -7954,7 +8027,7 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
         return { ok: true, status: 200, body: JSON.stringify({ list: [page1Items[0]], total: 1, page: 1, has_more: false }) };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-mono', modeEpoch: 1 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-mono', modeEpoch: 1 } }) };
       }
       if (u.endsWith('/chat/config') && req.method === 'POST') {
         return { ok: false, status: 503, body: '{}' };
@@ -7965,7 +8038,8 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
   await rpcOf(hMonotonic, 'ui/clear_ai_key', { scope: 'default' });
   const secondPending = hMonotonic.getKv().pending_ai_revocations?.['p-big'];
   assert.ok(secondPending, 'Failed second clear must persist pending entry');
-  assert.ok(secondPending.gen > seqAfterFirst, `Second clear gen (${secondPending.gen}) MUST exceed previous seq (${seqAfterFirst}) and NEVER reuse gen=1`);
+  const secondObGen = secondPending.obligations?.[0]?.gen;
+  assert.ok(secondObGen > seqAfterFirst, `Second clear gen (${secondObGen}) MUST exceed previous seq (${seqAfterFirst}) and NEVER reuse gen=1`);
 
   // 2b: Incomplete pagination matrix (duplicate page, missing ID, page 2 HTTP 500, total underflow)
   // MUST set paginationComplete=false, refuse to settle allInstances:true, AND NEVER delete unseen targetSns!
@@ -7977,7 +8051,7 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
         hybrid_mode_enabled: true,
         pending_ai_revocations_seq: 5,
         pending_ai_revocations: {
-          'p-bp': { gen: 5, scope: 'default', allInstances: false, targetSns: ['sn-seen-1', 'sn-unseen-99'], clearedSns: [], reason: 'key-cleared', updatedAt: Date.now() },
+          'p-bp': { gen: 5, scope: 'default', allInstances: false, targetSns: ['sn-seen-1', 'sn-unseen-99'], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() },
         },
         profiles: [{ id: 'p-bp', label: 'BP', backend: 'cnb', repo: 'acme/bp', branch: 'main', port: 18866 }],
       },
@@ -8037,10 +8111,10 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
           };
         }
         if (u.endsWith('/chat/config') && req.method === 'POST') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         if (u.endsWith('/runtime/mode')) {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'b', modeEpoch: 2 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b', modeEpoch: 2 } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -8049,11 +8123,11 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
     await rpcOf(hBadPage, 'ui/sync_hybrid_and_ai', { profile: 'p-bp', syncMode: false, syncAi: true });
     const entryAfterSync = hBadPage.getKv().pending_ai_revocations?.['p-bp'];
     assert.ok(entryAfterSync, `[${badCase}] MUST NOT settle pending revocation when paginationComplete=false`);
-    assert.ok(entryAfterSync.targetSns.includes('sn-unseen-99'), `[${badCase}] MUST preserve unseen sn-unseen-99 in targetSns`);
+    assert.ok(entryAfterSync.obligations?.[0]?.targetSns?.includes('sn-unseen-99'), `[${badCase}] MUST preserve unseen sn-unseen-99 in targetSns`);
 
     await rpcOf(hBadPage, 'ui/update_preferences', { hybrid_mode_enabled: false });
     const entryAfterPref = hBadPage.getKv().pending_ai_revocations?.['p-bp'];
-    assert.ok(entryAfterPref && entryAfterPref.allInstances === true, `[${badCase}] MUST keep allInstances=true unsettled when paginationComplete=false`);
+    assert.ok(entryAfterPref && entryAfterPref.obligations?.some((o) => o.allInstances === true), `[${badCase}] MUST keep allInstances=true unsettled when paginationComplete=false`);
   }
 
   // 2d: Historical "[object Object]" upgrade migration conservatively rebuilds real matching profiles AND revokes them once online!
@@ -8066,7 +8140,7 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
       hybrid_mode_enabled: true,
       global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
       pending_ai_revocations: {
-        '[object Object]': { gen: 1, scope: 'default', allInstances: true, targetSns: [], clearedSns: [], reason: 'key-cleared', updatedAt: Date.now() },
+        '[object Object]': { gen: 1, scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() },
       },
       profiles: [
         { id: 'p-inh', label: 'Inh', backend: 'cnb', repo: 'acme/inh', branch: 'main', port: 18866 },
@@ -8096,10 +8170,10 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
       }
       if (u === 'https://biz-inh-18866.cnb.run/chat/config' && req.method === 'POST') {
         migRevoked += 1;
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-mig', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-mig', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
       }
       if (u === 'https://biz-inh-18866.cnb.run/runtime/mode') {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'b-mig', modeEpoch: 2 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-mig', modeEpoch: 2 } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -8107,10 +8181,10 @@ test('v0.5.7 Group 2 (P0-2 + P0-3 + Supplement 2): 33-instance real pagination, 
   await rpcOf(hMig, 'ui/update_preferences', { auto_overlay: false });
   const migMap = hMig.getKv().pending_ai_revocations || {};
   assert.equal(migMap['[object Object]'], undefined, 'Legacy [object Object] bad key MUST be removed on migration');
-  assert.ok(migMap['p-inh'] && migMap['p-inh'].allInstances === true, 'Matching default-scope profile p-inh MUST inherit rebuilt pending revocation');
-  assert.ok(migMap['p-iso-allow'] && migMap['p-iso-allow'].allInstances === true, 'Matching allowGlobalInherit profile MUST inherit rebuilt pending revocation');
+  assert.ok(migMap['p-inh'] && migMap['p-inh'].obligations?.[0]?.allInstances === true, 'Matching default-scope profile p-inh MUST inherit rebuilt pending revocation');
+  assert.ok(migMap['p-iso-allow'] && migMap['p-iso-allow'].obligations?.[0]?.allInstances === true, 'Matching allowGlobalInherit profile MUST inherit rebuilt pending revocation');
   assert.equal(migMap['p-iso-dis'], undefined, 'Disabled isolated profile MUST NOT receive unrelated default-scope pending revocation');
-  assert.ok(migMap['p-inh'].gen >= 2 && migMap['p-iso-allow'].gen > migMap['p-inh'].gen, 'Rebuilt entries MUST get fresh monotonic gens');
+  assert.ok(migMap['p-inh'].obligations?.[0]?.gen >= 2 && migMap['p-iso-allow'].obligations?.[0]?.gen > migMap['p-inh'].obligations?.[0]?.gen, 'Rebuilt entries MUST get fresh monotonic gens');
   // Now bring p-inh online -> migrated pending entry triggers actual revocation!
   migOnline = true;
   await rpcOf(hMig, 'ui/sync_hybrid_and_ai', { profile: 'p-inh', syncMode: false, syncAi: true });
@@ -8202,10 +8276,10 @@ test('v0.5.7 Group 3 (P0-4 + Supplement 3): source-level Worker + KV clearSeq/sa
           if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true }) };
           if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-3a', viewerPath: '/viewer?ticket=tk-3a' }) };
           if (u.endsWith('/runtime/mode')) {
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b3a', modeEpoch: 1 } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b3a', modeEpoch: 1 } }) };
           }
           if (u.endsWith('/chat/config') && req.method === 'POST') {
-            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b3a', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b3a', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
           }
           return { ok: true, status: 200, body: '{}' };
         },
@@ -9375,10 +9449,10 @@ test('v0.5.7 Group 7 (P1专项): local-http HTML/permission 404 -> VAULT_HTTP_ER
           };
         }
         if (u === 'https://biz-p7-18866.cnb.run/chat/config' && req.method === 'POST') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b7', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b7', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         if (u === 'https://biz-p7-18866.cnb.run/runtime/mode') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, modeBootId: 'b7', modeEpoch: 3 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b7', modeEpoch: 3 } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -9434,12 +9508,8 @@ test('v0.5.7 Group 7 (P1专项): local-http HTML/permission 404 -> VAULT_HTTP_ER
     assert.equal(ghBadBranch.ok, true);
     assert.equal(ghBadBranch.result.probeState, 'probe_failed', 'GitHub branch HTTP 200 error body MUST NOT verify');
 
-    // 7h: PUT /kv fetch throw AND secondary bookkeeping PUT /kv 503 BOTH propagate KV_WRITE_FAILED, while business errors keep their own code!
-    kvPutBehavior = 'throw';
-    const kvThrowRes = await rpc7('ui/update_preferences', { auto_overlay: false });
-    assert.equal(kvThrowRes.ok, false);
-    assert.equal(kvThrowRes.errorCode, 'KV_WRITE_FAILED', 'PUT /kv fetch throw MUST propagate KV_WRITE_FAILED');
-
+    // 7h: Business errors keep their own code, secondary bookkeeping PUT /kv 503 propagates KV_WRITE_FAILED,
+    //     and PUT /kv network throw with unchanged GET /kv triggers WAL quarantine (KV_WRITE_OUTCOME_UNKNOWN)!
     const bizErrRes = await rpc7('ui/update_preferences', { global_ai: { enabled: true, provider: 'custom', baseUrl: 'https://bad?x=1' } });
     assert.equal(bizErrRes.ok, false);
     assert.equal(bizErrRes.errorCode, 'INVALID_AI_BASE_URL', 'Business validation errors MUST NOT be misclassified as KV_WRITE_FAILED');
@@ -9449,6 +9519,11 @@ test('v0.5.7 Group 7 (P1专项): local-http HTML/permission 404 -> VAULT_HTTP_ER
     const bookkeepRes = await rpc7('ui/update_preferences', { hybrid_mode_enabled: false });
     assert.equal(bookkeepRes.ok, false);
     assert.equal(bookkeepRes.errorCode, 'KV_WRITE_FAILED', 'Secondary bookkeeping PUT /kv 503 MUST propagate KV_WRITE_FAILED');
+
+    kvPutBehavior = 'throw';
+    const kvThrowRes = await rpc7('ui/update_preferences', { auto_overlay: false });
+    assert.equal(kvThrowRes.ok, false);
+    assert.equal(kvThrowRes.errorCode, 'KV_WRITE_OUTCOME_UNKNOWN', 'PUT /kv fetch throw with unconfirmed outcome MUST quarantine and propagate KV_WRITE_OUTCOME_UNKNOWN');
   } finally {
     srv.close();
     if (prevTokEnv === undefined) delete process.env.CD_G7_VTOK;
@@ -9592,7 +9667,7 @@ test('v0.5.8 Group 1 (P0-1 + Constraint 4 + P1-4 receipt conflict): /status base
           global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
           pending_ai_revocations_seq: 1,
           pending_ai_revocations: {
-            'p-1c': { gen: 1, scope: 'default', allInstances: true, targetSns: [], clearedSns: [], reason: 'key-cleared', updatedAt: Date.now() },
+            'p-1c': { gen: 1, scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() },
           },
           profiles: [{ id: 'p-1c', label: 'P1C', backend: 'cnb', repo: 'acme/p1c', branch: 'main', port: 18866 }],
         },
@@ -9615,7 +9690,7 @@ test('v0.5.8 Group 1 (P0-1 + Constraint 4 + P1-4 receipt conflict): /status base
             return {
               ok: true,
               status: 200,
-              body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-base', modeEpoch: 1 } }),
+              body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-base', modeEpoch: 1 } }),
             };
           }
           if (u === 'https://biz-1c-18866.cnb.run/viewer-ticket') {
@@ -9630,10 +9705,10 @@ test('v0.5.8 Group 1 (P0-1 + Constraint 4 + P1-4 receipt conflict): /status base
               status: 200,
               body: JSON.stringify({
                 ok: true,
-                cleared: true,
+                cleared: true, watermarkRecorded: true,
                 modeBootId: retBoot,
                 modeEpoch: retEpoch,
-                runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: retBoot, modeEpoch: retEpoch },
+                runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: retBoot, modeEpoch: retEpoch },
                 persistence: { mode: 'memory', persisted: false },
               }),
             };
@@ -9649,7 +9724,7 @@ test('v0.5.8 Group 1 (P0-1 + Constraint 4 + P1-4 receipt conflict): /status base
       assert.equal(up1c.resMsg.ok, true);
       assert.equal(revokeCalls, 1, `Active revoke MUST still run on ${driftKind}`);
       assert.equal(up1c.resMsg.result.revocation?.ok, true, `Revocation receipt MUST be recorded on ${driftKind}`);
-      assert.ok(h1c.getKv().pending_ai_revocations['p-1c'].clearedSns.includes('sn-1c'), `Single-sn revocation receipt MUST be persisted on ${driftKind}`);
+      assert.ok(h1c.getKv().pending_ai_revocations['p-1c']?.obligations?.[0]?.clearedSns?.includes('sn-1c'), `Single-sn revocation receipt MUST be persisted on ${driftKind}`);
       assert.equal(postMode1c, 0, `POST /runtime/mode MUST be aborted on ${driftKind}`);
       assert.equal(pushAi1c, 0, `AI push MUST be aborted on ${driftKind}`);
       assert.equal(up1c.resMsg.result.runtimeModeCode, 'MODE_EPOCH_DRIFT_DURING_REVOKE');
@@ -9968,11 +10043,11 @@ test('v0.5.8 Group 2 (P0-2 + Constraints 1 & 2): cross-VM _kv.lock serializes co
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: `sn-${entryCase.biz}`, slug: entryCase.repo, branch: 'main', status: 'running', business_id: entryCase.biz }], total: 1, has_more: false }) };
         }
         if (u.includes(`/${entryCase.biz}-18866.cnb.run/runtime/mode`) || u.endsWith('/runtime/mode')) {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b-g2', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-g2', modeEpoch: 1 } }) };
         }
         if (u.includes(`/${entryCase.biz}-18866.cnb.run/chat/config`) || u.endsWith('/chat/config')) {
           gwRevokeCount += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-g2', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-g2', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       };
@@ -10032,7 +10107,7 @@ test('v0.5.8 Group 2 (P0-2 + Constraints 1 & 2): cross-VM _kv.lock serializes co
         }
         if (u.endsWith('/chat/config')) {
           gwRevokeCount += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-g2', modeEpoch: 5, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-g2', modeEpoch: 5, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       };
@@ -10100,10 +10175,10 @@ test('v0.5.8 Group 3 (P0-3): CNB per-page 200 ok:false & promised-next empty pag
           return { ok: true, status: 200, body: JSON.stringify(page2Body) };
         }
         if (u.endsWith('/runtime/mode')) {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b3a', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b3a', modeEpoch: 1 } }) };
         }
         if (u.endsWith('/chat/config') && req.method === 'POST') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b3a', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b3a', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -10116,7 +10191,7 @@ test('v0.5.8 Group 3 (P0-3): CNB per-page 200 ok:false & promised-next empty pag
     assert.equal(res3a.ok, true);
     assert.equal(res3a.result.revocation.ok, false, `Page 2 ${JSON.stringify(page2Body)} MUST mark revocation incomplete`);
     assert.ok(h3a.getKv().pending_ai_revocations['p-3a'], `Page 2 ${JSON.stringify(page2Body)} MUST NOT settle pending`);
-    assert.deepEqual(h3a.getKv().pending_ai_revocations['p-3a'].clearedSns, ['sn-3a-1']);
+    assert.deepEqual(h3a.getKv().pending_ai_revocations['p-3a']?.obligations?.[0]?.clearedSns, ['sn-3a-1']);
   }
 
   // 3c & 3d: GitHub multi-page pagination + Available/Shutdown mixed state + 3-round (fail -> offline -> recover) union settlement!
@@ -10161,17 +10236,17 @@ test('v0.5.8 Group 3 (P0-3): CNB per-page 200 ok:false & promised-next empty pag
       }
       if (u.startsWith('https://cs-a-18866.app.github.dev/chat/config') && req.method === 'POST') {
         csARevokes += 1;
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-csa', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-csa', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
       }
       if (u.startsWith('https://cs-b-18866.app.github.dev/chat/config') && req.method === 'POST') {
         csBRevokes += 1;
         if (round === 1) {
           return { ok: false, status: 503, body: JSON.stringify({ error: 'cs-b temporarily unavailable' }) };
         }
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-csb', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-csb', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, modeBootId: 'b-cs', modeEpoch: 3 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'cloud', chatPersistPolicy: 'default', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-cs', modeEpoch: 3 } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -10192,7 +10267,7 @@ test('v0.5.8 Group 3 (P0-3): CNB per-page 200 ok:false & promised-next empty pag
   assert.equal(csARevokes, 1, `Expected csARevokes=1, r1=${JSON.stringify(r1)}`);
   assert.equal(csBRevokes, 1);
   assert.ok(h3gh.getKv().pending_ai_revocations['p-3gh'], 'Round 1 (cs-b failed) MUST keep pending');
-  assert.deepEqual(h3gh.getKv().pending_ai_revocations['p-3gh'].clearedSns, ['cs-a']);
+  assert.deepEqual(h3gh.getKv().pending_ai_revocations['p-3gh']?.obligations?.[0]?.clearedSns, ['cs-a']);
 
   // Round 2: cs-a running (already cleared), cs-b Shutdown -> hasOfflineUnrevoked=true -> pending MUST NOT settle!
   round = 2;
@@ -10555,7 +10630,7 @@ test('v0.5.8 Group 5 (P0-5): disabling AI when default Vault is corrupt (first A
         global_ai: { enabled: true, provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', injectOnBoot: true },
         pending_ai_revocations_seq: 5,
         pending_ai_revocations: {
-          'p-iso': { gen: 5, scope: 'iso-other', allInstances: true, targetSns: [], clearedSns: [], reason: 'key-cleared', updatedAt: Date.now() },
+          'p-iso': { gen: 5, scope: 'iso-other', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:iso-other', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() },
         },
         profiles: [
           { id: 'p-def', label: 'Def', backend: 'cnb', repo: 'acme/def', branch: 'main', port: 18866 },
@@ -10580,7 +10655,7 @@ test('v0.5.8 Group 5 (P0-5): disabling AI when default Vault is corrupt (first A
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-def', slug: 'acme/def', branch: 'main', status: 'running', business_id: 'biz-def' }], total: 1, has_more: false }) };
         }
         if (u === 'https://biz-def-18866.cnb.run/runtime/mode') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b5', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b5', modeEpoch: 1 } }) };
         }
         if (u === 'https://biz-def-18866.cnb.run/chat/config' && req.method === 'POST') {
           defRevokeCalls += 1;
@@ -10588,7 +10663,7 @@ test('v0.5.8 Group 5 (P0-5): disabling AI when default Vault is corrupt (first A
             failFirstDefRevoke = false;
             return { ok: false, status: 503, body: JSON.stringify({ error: 'gw busy' }) };
           }
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b5', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b5', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -10609,7 +10684,7 @@ test('v0.5.8 Group 5 (P0-5): disabling AI when default Vault is corrupt (first A
     assert.equal(defRevokeCalls, 1, 'First disable MUST attempt remote revoke despite corrupt default Vault');
     assert.equal(isoRevokeCalls, 0, 'Must NOT touch unrelated isolated scope');
     assert.equal(dis1.details?.revocation?.ok, false);
-    const origDefGen = h5.getKv().pending_ai_revocations['p-def']?.gen;
+    const origDefGen = h5.getKv().pending_ai_revocations['p-def']?.obligations?.[0]?.gen;
     assert.ok(Number.isSafeInteger(origDefGen) && origDefGen > 5);
 
     // 5a-2: Repeat disable while default Vault is STILL corrupt -> retries ONLY matching 'default' scope pending with original gen, settles p-def, leaves p-iso untouched, AND preserves VAULT_CORRUPT + revocation receipt!
@@ -10621,7 +10696,7 @@ test('v0.5.8 Group 5 (P0-5): disabling AI when default Vault is corrupt (first A
     assert.equal(dis2.details?.revocation?.ok, true);
     assert.equal(dis2.details?.revocation?.revokedInstances?.length, 1);
     assert.equal(h5.getKv().pending_ai_revocations['p-def'], undefined, 'Matching default pending MUST be settled');
-    assert.equal(h5.getKv().pending_ai_revocations['p-iso']?.gen, 5, 'Unrelated iso-other pending MUST remain intact');
+    assert.equal(h5.getKv().pending_ai_revocations['p-iso']?.obligations?.[0]?.gen, 5, 'Unrelated iso-other pending MUST remain intact');
 
     // 5b: Disabling AI while ALSO providing a new apiKey whose Vault save fails -> STILL executes remote revocation and preserves original save error + details.revocation!
     let rev5b = 0;
@@ -10645,11 +10720,11 @@ test('v0.5.8 Group 5 (P0-5): disabling AI when default Vault is corrupt (first A
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-5b', slug: 'acme/p5b', branch: 'main', status: 'running', business_id: 'biz-5b' }], total: 1, has_more: false }) };
         }
         if (u === 'https://biz-5b-18866.cnb.run/runtime/mode') {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b5b', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b5b', modeEpoch: 1 } }) };
         }
         if (u === 'https://biz-5b-18866.cnb.run/chat/config' && req.method === 'POST') {
           rev5b += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b5b', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b5b', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -10719,11 +10794,11 @@ test('v0.5.8 Group 6 (P1-1..P1-4专项): opDown expectedGen & KV_WRITE_FAILED pr
             if (u.endsWith('/workspace/delete')) {
               if (createConcurrentPendingOnDelete) {
                 downKvRef.pending_ai_revocations_seq = 1;
-                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { gen: 1, scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], reason: 'concurrent', updatedAt: Date.now() };
+                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { obligations: [{ id: 'ob-dn-1', gen: 1, kind: 'source-key-gen', scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'concurrent', createdAt: Date.now() }] };
               }
               if (bumpPendingGenOnDelete) {
                 downKvRef.pending_ai_revocations_seq = 2;
-                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { gen: 2, scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], reason: 'bumped', updatedAt: Date.now() };
+                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { obligations: [{ id: 'ob-dn-2', gen: 2, kind: 'source-key-gen', scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'bumped', createdAt: Date.now() }] };
               }
               return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
             }
@@ -10734,11 +10809,11 @@ test('v0.5.8 Group 6 (P1-1..P1-4专项): opDown expectedGen & KV_WRITE_FAILED pr
             if (m === 'DELETE' && u.includes('/user/codespaces/sn-dn')) {
               if (createConcurrentPendingOnDelete) {
                 downKvRef.pending_ai_revocations_seq = 1;
-                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { gen: 1, scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], reason: 'concurrent', updatedAt: Date.now() };
+                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { obligations: [{ id: 'ob-dn-1', gen: 1, kind: 'source-key-gen', scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'concurrent', createdAt: Date.now() }] };
               }
               if (bumpPendingGenOnDelete) {
                 downKvRef.pending_ai_revocations_seq = 2;
-                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { gen: 2, scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], reason: 'bumped', updatedAt: Date.now() };
+                downKvRef.pending_ai_revocations[`p-dn-${backend}`] = { obligations: [{ id: 'ob-dn-2', gen: 2, kind: 'source-key-gen', scope: 'default', allInstances: false, targetSns: ['sn-dn'], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'bumped', createdAt: Date.now() }] };
               }
               return { ok: true, status: 202, body: '{}' };
             }
@@ -10753,7 +10828,7 @@ test('v0.5.8 Group 6 (P1-1..P1-4专项): opDown expectedGen & KV_WRITE_FAILED pr
       createConcurrentPendingOnDelete = true;
       const dn1 = await hDown.callTool('clouddive_manage', { operation: 'down', profile: `p-dn-${backend}`, sn: 'sn-dn', noSave: true });
       assert.equal(dn1.resMsg.ok, true);
-      assert.equal(downKvRef.pending_ai_revocations[`p-dn-${backend}`]?.gen, 1, `${backend} opDown starting without pending MUST NOT clear concurrent new gen`);
+      assert.equal(downKvRef.pending_ai_revocations[`p-dn-${backend}`]?.obligations?.[0]?.gen, 1, `${backend} opDown starting without pending MUST NOT clear concurrent new gen`);
 
       // Case ii: Started with gen=1, bumped to gen=2 mid-delete -> expectedGen=1 MUST NOT clear gen=2!
       cnbStopped = false;
@@ -10761,7 +10836,7 @@ test('v0.5.8 Group 6 (P1-1..P1-4专项): opDown expectedGen & KV_WRITE_FAILED pr
       bumpPendingGenOnDelete = true;
       const dn2 = await hDown.callTool('clouddive_manage', { operation: 'down', profile: `p-dn-${backend}`, sn: 'sn-dn', noSave: true });
       assert.equal(dn2.resMsg.ok, true);
-      assert.equal(downKvRef.pending_ai_revocations[`p-dn-${backend}`]?.gen, 2, `${backend} opDown with expectedGen=1 MUST NOT clear bumped gen=2`);
+      assert.equal(downKvRef.pending_ai_revocations[`p-dn-${backend}`]?.obligations?.[0]?.gen, 2, `${backend} opDown with expectedGen=1 MUST NOT clear bumped gen=2`);
 
       // Case iii: Started with gen=2, PUT /kv fails 503 during settlement -> MUST propagate KV_WRITE_FAILED!
       cnbStopped = false;
@@ -11326,6 +11401,7 @@ test('v0.5.9 Group 1 (P0-1): opUp requireBaseline blocks POST /runtime/mode & AI
     let revokeCalls = 0;
     let postModeCalls = 0;
     let pushAiCalls = 0;
+    let getModeCalls = 0;
     const h = createBrainHarness({
       kvInitial: {
         default_backend: 'cnb',
@@ -11340,6 +11416,9 @@ test('v0.5.9 Group 1 (P0-1): opUp requireBaseline blocks POST /runtime/mode & AI
             allInstances: true,
             targetSns: [],
             clearedSns: [],
+            revokeFence: hybridEnabled
+              ? { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }
+              : { mode: 'disable-seq', maxHostInjectSeq: 0 },
             reason: 'key-cleared',
             updatedAt: Date.now(),
           },
@@ -11371,14 +11450,17 @@ test('v0.5.9 Group 1 (P0-1): opUp requireBaseline blocks POST /runtime/mode & AI
               cpus: 4,
               autoOverlay: true,
               ...(statusHasMode
-                ? { runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-59-1', modeEpoch: 3 } }
+                ? { runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-59-1', modeEpoch: 3 } }
                 : {}),
             }),
           };
         }
         if (u.endsWith('/runtime/mode') && m === 'GET') {
-          if (getModeFails) return { ok: false, status: 503, body: JSON.stringify({ error: 'transient 503' }) };
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-59-1', modeEpoch: 3 } }) };
+          getModeCalls += 1;
+          if (getModeFails === true || (getModeFails === 'first' && getModeCalls === 1)) {
+            return { ok: false, status: 503, body: JSON.stringify({ error: 'transient 503' }) };
+          }
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-59-1', modeEpoch: 3 } }) };
         }
         if (u.endsWith('/viewer-ticket')) {
           return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-59-1', viewerPath: '/viewer?ticket=tk-59-1' }) };
@@ -11404,14 +11486,14 @@ test('v0.5.9 Group 1 (P0-1): opUp requireBaseline blocks POST /runtime/mode & AI
     const { h, counts } = mkPendingUpHarness({
       hybridEnabled,
       statusHasMode: false,
-      getModeFails: true,
+      getModeFails: 'first',
       revokeStatus: 200,
       revokeBody: {
         ok: true,
-        cleared: true,
+        cleared: true, watermarkRecorded: true,
         modeBootId: 'boot-59-1',
         modeEpoch: 4,
-        runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-59-1', modeEpoch: 4 },
+        runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-59-1', modeEpoch: 4 },
         persistence: { mode: 'memory', persisted: false },
       },
     });
@@ -11424,6 +11506,16 @@ test('v0.5.9 Group 1 (P0-1): opUp requireBaseline blocks POST /runtime/mode & AI
     assert.equal(res.resMsg.result.runtimeModeCode, 'BASELINE_MODE_MISSING');
     assert.equal(res.resMsg.result.aiConfigInjected, false);
     assert.equal(res.resMsg.result.aiInjectErrorCode, 'BASELINE_MODE_MISSING');
+  }
+  // 1a-ii: When GET /runtime/mode persistently fails 503 -> dual capability check fails closed (0 /chat/config, 0 /runtime/mode, 0 AI push)
+  {
+    const { h, counts } = mkPendingUpHarness({ hybridEnabled: true, statusHasMode: false, getModeFails: true });
+    const res = await h.callTool('clouddive_up', { profile: 'p-v059-1', openViewer: false });
+    assert.equal(res.resMsg.ok, true);
+    assert.equal(counts().revokeCalls, 0);
+    assert.equal(counts().postModeCalls, 0);
+    assert.equal(counts().pushAiCalls, 0);
+    assert.equal(res.resMsg.result.runtimeModeCode, 'BASELINE_MODE_MISSING');
   }
 
   // 1b: Target mode = hybrid + active revocation fails 503 -> 0 POST /runtime/mode, 0 AI push (REVOCATION_FAILED)!
@@ -11452,12 +11544,12 @@ test('v0.5.9 Group 1 (P0-1): opUp requireBaseline blocks POST /runtime/mode & AI
       revokeStatus: 200,
       revokeBody: {
         ok: true,
-        cleared: false,
+        cleared: false, watermarkRecorded: true,
         staleRevokeIgnored: true,
         reason: 'source-mismatch',
         modeBootId: 'boot-59-1',
         modeEpoch: 4, // coincidentally baseline(3) + 1 due to another actor's DELETE!
-        runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-59-1', modeEpoch: 4 },
+        runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-59-1', modeEpoch: 4 },
         persistence: { mode: 'memory', persisted: false },
       },
     });
@@ -11514,13 +11606,13 @@ test('v0.5.9 Group 2 (P0-2 + Constraint 1): KV lock Fail-Closed on timeout/EIO/m
     }
 
     // 2b: Live holder lock older than 30s (e.g., 120s old!) is NEVER stolen!
-    const lkLive = await vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'live-old-lock', clientId: 'vm-live' });
+    const lkLive = await vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'live-old-lock', clientId: 'vm-live', notAfter: Date.now() + 5000 });
     assert.equal(lkLive.ok, true);
     const oldDoc = JSON.parse(fs.readFileSync(lkLive.lockPath, 'utf8'));
     oldDoc.acquiredAt = Date.now() - 120_000;
     fs.writeFileSync(lkLive.lockPath, `${JSON.stringify(oldDoc)}\n`, { mode: 0o600 });
     await assert.rejects(
-      () => vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'stealer-lock', waitMs: 80 }),
+      () => vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'stealer-lock', waitMs: 80, notAfter: Date.now() + 5000 }),
       (err) => err?.code === 'VAULT_KV_LOCK_BUSY',
       'Live holder lock older than 30s MUST NEVER be stolen!',
     );
@@ -11536,7 +11628,7 @@ test('v0.5.9 Group 2 (P0-2 + Constraint 1): KV lock Fail-Closed on timeout/EIO/m
     const lockPath = path.join(tmpHome, 'vaults', '.locks', '_kv.lock');
     fs.writeFileSync(lockPath, `${JSON.stringify({ scope: '_kv', lockId: 'dead-orphan-1', clientId: 'vm-dead', pid: 99999999, acquiredAt: Date.now() - 5000 })}\n`, { mode: 0o600 });
     await assert.rejects(
-      () => vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'new-writer', waitMs: 50, casSupported: false }),
+      () => vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'new-writer', waitMs: 50, casSupported: false, notAfter: Date.now() + 5000 }),
       (err) => err?.code === 'KV_LOCK_ORPHANED_REQUIRES_RECOVERY',
       'Dead holder without server CAS MUST throw KV_LOCK_ORPHANED_REQUIRES_RECOVERY',
     );
@@ -11545,7 +11637,7 @@ test('v0.5.9 Group 2 (P0-2 + Constraint 1): KV lock Fail-Closed on timeout/EIO/m
     assert.equal(rec.recovered, true);
     // Now with casSupported: true, a dead-PID lock CAN auto-reclaim
     fs.writeFileSync(lockPath, `${JSON.stringify({ scope: '_kv', lockId: 'dead-cas-1', clientId: 'vm-dead', pid: 99999999, acquiredAt: Date.now() - 5000 })}\n`, { mode: 0o600 });
-    const reclaimed = await vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'cas-writer', waitMs: 50, casSupported: true });
+    const reclaimed = await vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'cas-writer', waitMs: 50, casSupported: true, notAfter: Date.now() + 5000 });
     assert.equal(reclaimed.ok, true);
     assert.equal(reclaimed.lockId, 'cas-writer');
     await vaultMod.releaseKvLock({ pluginHome: tmpHome, lockId: 'cas-writer', dev: reclaimed.dev, ino: reclaimed.ino });
@@ -11839,11 +11931,11 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
           };
         }
         if (u.endsWith('/runtime/mode')) {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b-4a', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-4a', modeEpoch: 1 } }) };
         }
         if (u.endsWith('/chat/config') && req.method === 'POST') {
           sentRevokeBodies4a.push(JSON.parse(req.body || '{}'));
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-4a', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-4a', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -11851,11 +11943,12 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
     const clrZero = await rpcOf(h4a, 'ui/clear_ai_key', { scope: 'default' });
     assert.equal(clrZero.ok, true);
     assert.equal(clrZero.result.minKeyGen, 1);
-    assert.deepEqual(h4a.getKv().pending_ai_revocations['p-4a']?.revokeFence, {
-      kind: 'key-clear',
+    assert.deepEqual(h4a.getKv().pending_ai_revocations['p-4a']?.obligations?.[0]?.revokeFence, {
+      mode: 'source-key-gen',
       hostKeySource: 'scope:default',
       maxHostKeyGen: 0,
-    }, 'First clear MUST persist maxHostKeyGen=0 without omitting zero');
+      maxSourceInjectSeq: 0,
+    }, 'First clear MUST persist maxHostKeyGen=0 and maxSourceInjectSeq=0 without omitting zero');
     // Come online and retry via ui/sync_hybrid_and_ai -> MUST send persisted { hostKeySource: 'scope:default', maxHostKeyGen: 0 }!
     online4a = true;
     await rpcOf(h4a, 'ui/sync_hybrid_and_ai', { profile: 'p-4a', syncMode: false, syncAi: true });
@@ -11950,6 +12043,7 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
             const payload = {
               ok: true,
               cleared: Boolean(out.cleared),
+              watermarkRecorded: out.watermarkRecorded === true,
               ...(out.staleRevokeIgnored ? { staleRevokeIgnored: true, reason: out.reason } : {}),
               modeBootId: gwMode4b.modeBootId,
               modeEpoch: gwMode4b.modeEpoch,
@@ -12006,7 +12100,7 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
     assert.equal(gwMode4b.modeEpoch, epochBeforeLateA, 'staleRevokeIgnored MUST NOT bump modeEpoch');
     assert.equal(gwSecrets4b.getResolvedConfig().apiKey, 'sk-same-k1-re-enable', 'Re-injected K1 (hostInjectSeq=2) MUST survive A delayed revoke!');
 
-    // 4c: Legacy gateway lacking scopedHostKeyFence: true -> 0 POST /chat/config, preserves pending, reports GATEWAY_FENCE_UNSUPPORTED!
+    // 4c: Legacy gateway lacking scopedHostKeyFence: true, monotonicRevokeWatermarks: true -> 0 POST /chat/config, preserves pending, reports GATEWAY_FENCE_UNSUPPORTED!
     let legacyChatPosts = 0;
     const hOldGw = createBrainHarness({
       kvInitial: {
@@ -12028,12 +12122,12 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-old', slug: 'acme/oldgw', branch: 'main', status: 'running', business_id: 'biz-old' }], total: 1, has_more: false }) };
         }
         if (u.endsWith('/runtime/mode')) {
-          // Legacy gateway WITHOUT scopedHostKeyFence: true!
+          // Legacy gateway WITHOUT scopedHostKeyFence: true, monotonicRevokeWatermarks: true!
           return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'b-old', modeEpoch: 1 } }) };
         }
         if (u.endsWith('/chat/config') && req.method === 'POST') {
           legacyChatPosts += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-old', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-old', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -12059,11 +12153,11 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: `sn-${biz}`, slug: repo, branch: 'main', status: 'running', business_id: biz }], total: 1, has_more: false }) };
         }
         if (u.endsWith('/runtime/mode')) {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b-bk', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-bk', modeEpoch: 1 } }) };
         }
         if (u.endsWith('/chat/config') && req.method === 'POST') {
           gwRevoked += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-bk', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-bk', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       };
@@ -12142,7 +12236,7 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
             reason: 'clear-ai-key',
             scope: 'default',
             allInstances: true,
-            revokeFence: { kind: 'key-clear', hostKeySource: 'scope:default', maxHostKeyGen: 9 },
+            revokeFence: { kind: 'key-clear', hostKeySource: 'scope:default', maxHostKeyGen: 9, maxSourceInjectSeq: 1 },
             clearedSns: [],
             updatedAt: Date.now(),
           },
@@ -12177,6 +12271,7 @@ test('v0.5.9 Group 4 (P0-4 + Constraints 3 & 4): real runtime+plugin cross-scope
             const payload = {
               ok: true,
               cleared: Boolean(out.cleared),
+              watermarkRecorded: out.watermarkRecorded === true,
               ...(out.staleRevokeIgnored ? { staleRevokeIgnored: true, reason: out.reason } : {}),
               modeBootId: gwMode4e.modeBootId,
               modeEpoch: gwMode4e.modeEpoch,
@@ -12247,15 +12342,15 @@ test('v0.5.9 Group 5 (P0-5 + Constraint 5): CNB full-status listing (no status=r
         return { ok: true, status: 200, body: JSON.stringify({ list, total: 2, has_more: false }) };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b-5u', modeEpoch: 1 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-5u', modeEpoch: 1 } }) };
       }
       if (u.includes('biz-a') && u.endsWith('/chat/config') && req.method === 'POST') {
         revokesA += 1;
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-5u', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-5u', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
       }
       if (u.includes('biz-b') && u.endsWith('/chat/config') && req.method === 'POST') {
         revokesB += 1;
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-5u', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-5u', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -12268,7 +12363,7 @@ test('v0.5.9 Group 5 (P0-5 + Constraint 5): CNB full-status listing (no status=r
   assert.equal(revokesA, 1);
   assert.equal(revokesB, 0);
   assert.ok(h5.getKv().pending_ai_revocations['p-5u'], 'Mixed running A + offline B MUST NOT settle');
-  assert.deepEqual(h5.getKv().pending_ai_revocations['p-5u'].clearedSns, ['sn-A']);
+  assert.deepEqual(h5.getKv().pending_ai_revocations['p-5u']?.obligations?.[0]?.clearedSns, ['sn-A']);
 
   // Round 2: B comes online while A is still running -> ONLY B is requested to revoke (revokesA stays 1!),
   //          and clearedSns(['sn-A']) ∪ round2Succeeded(['sn-B']) cleanly settles pending!
@@ -12288,7 +12383,7 @@ test('v0.5.9 Group 5 (P0-5 + Constraint 5): CNB full-status listing (no status=r
       hybrid_mode_enabled: true,
       pending_ai_revocations_seq: 3,
       pending_ai_revocations: {
-        'p-unk': { gen: 3, scope: 'default', allInstances: true, targetSns: [], clearedSns: ['sn-B'], reason: 'key-cleared', updatedAt: Date.now() },
+        'p-unk': { gen: 3, scope: 'default', allInstances: true, targetSns: [], clearedSns: ['sn-B'], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', updatedAt: Date.now() },
       },
       profiles: [{ id: 'p-unk', label: 'PUnk', backend: 'cnb', repo: 'acme/punk', branch: 'main', port: 18866 }],
     },
@@ -12311,10 +12406,10 @@ test('v0.5.9 Group 5 (P0-5 + Constraint 5): CNB full-status listing (no status=r
         };
       }
       if (u.endsWith('/runtime/mode')) {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b-unk', modeEpoch: 1 } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-unk', modeEpoch: 1 } }) };
       }
       if (u.endsWith('/chat/config') && req.method === 'POST') {
-        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-unk', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-unk', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
       }
       return { ok: true, status: 200, body: '{}' };
     },
@@ -12396,15 +12491,15 @@ test('v0.5.9 Group 6 (P1-1..P1-3 + P2专项): settlement KV_WRITE_FAILED isolati
           };
         }
         if (u.endsWith('/runtime/mode')) {
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'b-s', modeEpoch: 1 } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-s', modeEpoch: 1 } }) };
         }
         if (u.includes('biz-s1') && u.endsWith('/chat/config') && req.method === 'POST') {
           p1Revoked += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-s', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-s', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         if (u.includes('biz-s2') && u.endsWith('/chat/config') && req.method === 'POST') {
           p2Revoked += 1;
-          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, modeBootId: 'b-s', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-s', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
         }
         return { ok: true, status: 200, body: '{}' };
       },
@@ -12427,7 +12522,7 @@ test('v0.5.9 Group 6 (P1-1..P1-3 + P2专项): settlement KV_WRITE_FAILED isolati
         global_ai: { enabled: false, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
         pending_ai_revocations_seq: 4,
         pending_ai_revocations: {
-          'p-lk': { gen: 4, scope: 'default', allInstances: true, targetSns: [], clearedSns: ['sn-already-done'], reason: 'ai-disabled', updatedAt: Date.now() },
+          'p-lk': { gen: 4, scope: 'default', allInstances: true, targetSns: [], clearedSns: ['sn-already-done'], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'ai-disabled', updatedAt: Date.now() },
         },
         profiles: [{ id: 'p-lk', label: 'LK', backend: 'cnb', repo: 'acme/lk', branch: 'main', port: 18866 }],
       },
@@ -12448,12 +12543,13 @@ test('v0.5.9 Group 6 (P1-1..P1-3 + P2专项): settlement KV_WRITE_FAILED isolati
     });
     // Repeat disable hits list 500 -> MUST keep gen=4 AND clearedSns=['sn-already-done'] untouched!
     await rpcOf(hListKeep, 'ui/save_ai_config', { global_ai: { enabled: false } });
-    assert.equal(hListKeep.getKv().pending_ai_revocations['p-lk']?.gen, 4, 'List exception MUST NOT rebuild a new gen');
-    assert.deepEqual(hListKeep.getKv().pending_ai_revocations['p-lk']?.clearedSns, ['sn-already-done'], 'List exception MUST NOT wipe clearedSns progress');
+    assert.equal(hListKeep.getKv().pending_ai_revocations['p-lk']?.obligations?.[0]?.gen, 4, 'List exception MUST NOT rebuild a new gen');
+    assert.deepEqual(hListKeep.getKv().pending_ai_revocations['p-lk']?.obligations?.[0]?.clearedSns, ['sn-already-done'], 'List exception MUST NOT wipe clearedSns progress');
     // True NEW key-clear (even same scope='default') MUST bump gen > 4 AND reset clearedSns: []!
     await rpcOf(hListKeep, 'ui/clear_ai_key', { scope: 'default' });
-    assert.equal(hListKeep.getKv().pending_ai_revocations['p-lk']?.gen, 5, 'True new clear MUST create fresh gen via ++pending_ai_revocations_seq');
-    assert.deepEqual(hListKeep.getKv().pending_ai_revocations['p-lk']?.clearedSns, [], 'True new clear MUST reset clearedSns: []');
+    const lkClearOb = hListKeep.getKv().pending_ai_revocations['p-lk']?.obligations?.find((o) => o.revokeFence?.mode === 'source-key-gen');
+    assert.equal(lkClearOb?.gen, 5, 'True new clear MUST create fresh gen via ++pending_ai_revocations_seq');
+    assert.deepEqual(lkClearOb?.clearedSns, [], 'True new clear MUST reset clearedSns: []');
 
     // ---- 6c (P1-1): opDown snapshots preDeletePendingGen BEFORE listRunningWorkspaces so pending added DURING list is NEVER settled ----
     let dnListKvRef = null;
@@ -12472,13 +12568,20 @@ test('v0.5.9 Group 6 (P1-1..P1-3 + P2专项): settlement KV_WRITE_FAILED isolati
           if (!dnListKvRef.pending_ai_revocations['p-dn-pre']) {
             dnListKvRef.pending_ai_revocations_seq = 1;
             dnListKvRef.pending_ai_revocations['p-dn-pre'] = {
-              gen: 1,
-              scope: 'default',
-              allInstances: false,
-              targetSns: ['sn-pre'],
-              clearedSns: [],
-              reason: 'mid-list-concurrent',
-              updatedAt: Date.now(),
+              obligations: [
+                {
+                  id: 'ob-pre-1',
+                  gen: 1,
+                  kind: 'source-key-gen',
+                  scope: 'default',
+                  allInstances: false,
+                  targetSns: ['sn-pre'],
+                  clearedSns: [],
+                  revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 },
+                  reason: 'mid-list-concurrent',
+                  createdAt: Date.now(),
+                },
+              ],
             };
           }
           return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-pre', slug: 'acme/dnpre', branch: 'main', status: 'running', business_id: 'biz-pre' }], total: 1, has_more: false }) };
@@ -12492,7 +12595,10 @@ test('v0.5.9 Group 6 (P1-1..P1-3 + P2专项): settlement KV_WRITE_FAILED isolati
     dnListKvRef = hDnPreList.getKv();
     const dnPreRes = await hDnPreList.callTool('clouddive_manage', { operation: 'down', profile: 'p-dn-pre', sn: 'sn-pre', noSave: true });
     assert.equal(dnPreRes.resMsg.ok, true);
-    assert.equal(dnListKvRef.pending_ai_revocations['p-dn-pre']?.gen, 1, 'Pending added DURING listRunningWorkspaces MUST NOT be wiped by opDown');
+    const liveDnKv = hDnPreList.getKv();
+    assert.equal(liveDnKv.pending_ai_revocations['p-dn-pre']?.obligations?.length, 1, 'Pending added DURING listRunningWorkspaces MUST NOT be wiped by opDown');
+    assert.equal(liveDnKv.pending_ai_revocations['p-dn-pre']?.obligations?.[0]?.gen, 1);
+    assert.deepEqual(liveDnKv.pending_ai_revocations['p-dn-pre']?.obligations?.[0]?.targetSns, ['sn-pre'], 'Live KV re-read MUST preserve target SN sn-pre');
 
     // ---- 6d (P1-2): Lease handover strict checks, dead owner + live other Worker activeOps, reconcileInitOp different live workerInstanceId, ready rejects old tokens ----
     const scLease = 'g6-p12-lease';
@@ -12697,6 +12803,1631 @@ test('v0.5.9 Group 6 (P1-1..P1-3 + P2专项): settlement KV_WRITE_FAILED isolati
       const inspBadVis = await rpcOf(hBadVis, 'ui/inspect_existing_repo', { backend: 'cnb', repo: 'acme/bvis' });
       assert.equal(inspBadVis.ok, false);
       assert.equal(inspBadVis.errorCode, 'REPO_VISIBILITY_UNKNOWN');
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// v0.5.10 Regression Suites (Final 4 P0 + 4 P1/P2 + All Pre-Review Contracts)
+// ============================================================================
+
+test('v0.5.10 Group 1: dual-VM settled cloud sync vs hybrid re-enable same key K1, isolated inherit default K1 + global disable disable-seq + isolated clear source-key-gen cross-source coexistence, and paused old inject vs cross-source stale revoke -> 409 STALE_HOST_INJECT_REJECTED', async () => {
+  const { createChatSecretsManager } = await import('../runtime/chat-secrets.mjs');
+  const { buildDefaultRuntimeMode, bumpRuntimeModeEpoch } = await import('../runtime/runtime-mode.mjs');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v0510-g1-'));
+  const prevHome = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = tmpHome;
+
+  try {
+    const rpcOf = (h, method, params) =>
+      new Promise((resolve) => {
+        const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+        const reqId = `v510-g1-${Date.now()}-${Math.random()}`;
+        ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+        ch.postMessage({ type: 'rpc-call', reqId, method, params });
+      });
+
+    // ---- 1a: Already-settled cloud sync (zero pending) freezes disable-seq inside KV lock -> delayed revoke vs VM B hybrid re-enable same K1 ----
+    let sharedKv1a = {
+      _kvRev: 0,
+      host_inject_seq: 0,
+      default_backend: 'cnb',
+      defaultProfileId: 'p-1a',
+      hybrid_mode_enabled: true,
+      global_ai: { enabled: true, provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', injectOnBoot: true },
+      profiles: [{ id: 'p-1a', label: 'P1A', backend: 'cnb', repo: 'acme/p1a', branch: 'main', port: 18866 }],
+    };
+    let gwMode1a = buildDefaultRuntimeMode('hybrid', { modeBootId: 'boot-1a', modeEpoch: 1 });
+    const gwSecrets1a = createChatSecretsManager({ env: {}, getChatPersistPolicy: () => gwMode1a.chatPersistPolicy });
+    let pauseRepeatCloudRevoke = false;
+    let enteredRepeatPauseResolve = null;
+    let releaseRepeatPause = null;
+    const enteredRepeatPause = new Promise((r) => { enteredRepeatPauseResolve = r; });
+    const seenClearBodies1a = [];
+    const seenClearResps1a = [];
+
+    const mkH1a = () =>
+      createBrainHarness({
+        kvInitial: sharedKv1a,
+        kvFetchOverride: async (init) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'GET') return { ok: true, status: 200, json: async () => structuredClone(sharedKv1a) };
+          if (m === 'PUT') {
+            sharedKv1a = JSON.parse(String(init.body || '{}'));
+            return { ok: true, status: 204, json: async () => ({}) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/push_chat_config') {
+            const res = await workerMod.opVaultPushChatConfig(req.params || {}, {
+              _pluginHome: tmpHome,
+              _transportFn: async (tReq) => {
+                const body = JSON.parse(tReq.body);
+                const out = await gwSecrets1a.updateConfig(body, { managedByHost: true });
+                return {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ ...out, modeBootId: gwMode1a.modeBootId, modeEpoch: gwMode1a.modeEpoch, runtimeMode: gwMode1a }),
+                };
+              },
+            });
+            return { ok: true, result: res };
+          }
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: tmpHome }, {}, { fromStdio: false });
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          const m = String(req.method || 'GET').toUpperCase();
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-1a', slug: 'acme/p1a', branch: 'main', status: 'running', business_id: 'biz-1a' }], total: 1, has_more: false }) };
+          }
+          if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-1a', viewerPath: '/viewer?ticket=tk-1a' }) };
+          if (u.endsWith('/runtime/mode') && m === 'GET') return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...gwMode1a } }) };
+          if (u.endsWith('/runtime/mode') && m === 'POST') {
+            const body = JSON.parse(req.body || '{}');
+            gwMode1a = {
+              ...gwMode1a,
+              hostMode: body.hostMode || gwMode1a.hostMode,
+              chatPersistPolicy: body.chatPersistPolicy || (body.hostMode === 'hybrid' ? 'memory-only' : 'default'),
+              modeEpoch: gwMode1a.modeEpoch + 1,
+            };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...gwMode1a } }) };
+          }
+          if (u.endsWith('/chat/config') && m === 'POST') {
+            const body = JSON.parse(req.body || '{}');
+            seenClearBodies1a.push(body);
+            if (pauseRepeatCloudRevoke) {
+              pauseRepeatCloudRevoke = false;
+              enteredRepeatPauseResolve?.();
+              await new Promise((r) => { releaseRepeatPause = r; });
+            }
+            const out = gwSecrets1a.clearHostManagedMemoryOverride(body);
+            if (!out.staleRevokeIgnored) gwMode1a = bumpRuntimeModeEpoch(gwMode1a);
+            const payload = {
+              ok: true,
+              cleared: Boolean(out.cleared),
+              watermarkRecorded: out.watermarkRecorded === true,
+              ...(out.staleRevokeIgnored ? { staleRevokeIgnored: true, reason: out.reason } : {}),
+              modeBootId: gwMode1a.modeBootId,
+              modeEpoch: gwMode1a.modeEpoch,
+              runtimeMode: { ...gwMode1a },
+              persistence: { mode: 'memory', persisted: false, cleared: Boolean(out.cleared) },
+            };
+            seenClearResps1a.push(payload);
+            return { ok: true, status: 200, body: JSON.stringify(payload) };
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+
+    const vmA1 = mkH1a();
+    const vmB1 = mkH1a();
+    // Initial save K1 -> hostInjectSeq = 1
+    const s1a = await rpcOf(vmA1, 'ui/save_ai_config', {
+      global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat' },
+      apiKey: 'sk-1a-same-key-k1',
+      syncRunning: true,
+    });
+    assert.equal(s1a.ok, true);
+    assert.equal(sharedKv1a.host_inject_seq, 1);
+    assert.equal(gwSecrets1a.getResolvedConfig().apiKey, 'sk-1a-same-key-k1');
+
+    // Switch to cloud & fully settle pending_ai_revocations
+    const off1a = await rpcOf(vmA1, 'ui/update_preferences', { hybrid_mode_enabled: false });
+    assert.equal(off1a.ok, true);
+    assert.equal(sharedKv1a.pending_ai_revocations?.['p-1a'], undefined, 'Cloud switch settled cleanly');
+    assert.equal(gwSecrets1a.getPublicConfig().hasMemoryOverride, false);
+
+    // VM A starts a repeat cloud sync when pending_ai_revocations is EMPTY -> MUST freeze disable-seq(1) in KV lock & NEVER send unfenced clear!
+    pauseRepeatCloudRevoke = true;
+    const repeatCloudPromise = rpcOf(vmA1, 'ui/sync_hybrid_and_ai', { profile: 'p-1a', syncMode: true, syncAi: false });
+    await enteredRepeatPause;
+
+    // Meanwhile VM B re-enables hybrid and re-injects the SAME key K1 -> hostInjectSeq = 2!
+    // Clear the transient cloud-converge obligation by settling or let VM B complete cloud-converge -> hybrid re-enable!
+    // Wait: VM A created a cloud-converge disable-seq(1) obligation; VM B settles it (watermark=1, effective no-op) then enables hybrid & injects seq=2!
+    const bSettle = await rpcOf(vmB1, 'ui/sync_hybrid_and_ai', { profile: 'p-1a', syncMode: true, syncAi: false });
+    assert.equal(bSettle.ok, true);
+    const bReOn = await rpcOf(vmB1, 'ui/update_preferences', { hybrid_mode_enabled: true });
+    assert.equal(bReOn.ok, true);
+    const bPush = await rpcOf(vmB1, 'ui/sync_hybrid_and_ai', { profile: 'p-1a', syncMode: true, syncAi: true, forceAi: true, explicitHybridEnable: true });
+    assert.equal(bPush.ok, true);
+    assert.equal(sharedKv1a.host_inject_seq, 2);
+    assert.equal(gwSecrets1a.getResolvedConfig().apiKey, 'sk-1a-same-key-k1');
+    const epochBeforeDelayed = gwMode1a.modeEpoch;
+
+    // Release VM A's delayed fenced revoke (maxHostInjectSeq=1) -> staleRevokeIgnored, K1 intact, ZERO unfenced clears!
+    releaseRepeatPause();
+    await repeatCloudPromise;
+    assert.ok(seenClearBodies1a.every((b) => typeof b.maxHostInjectSeq === 'number' || typeof b.hostKeySource === 'string'), 'ZERO unfenced clearHostManaged requests allowed');
+    assert.ok(seenClearResps1a.some((r) => r.staleRevokeIgnored === true && r.reason === 'newer-inject-seq'), 'Delayed repeat cloud revoke MUST get staleRevokeIgnored');
+    assert.equal(gwMode1a.modeEpoch, epochBeforeDelayed, 'Delayed staleRevokeIgnored MUST NOT bump modeEpoch');
+    assert.equal(gwSecrets1a.getResolvedConfig().apiKey, 'sk-1a-same-key-k1', 'Re-enabled same K1 (hostInjectSeq=2) MUST remain intact');
+
+    // ---- 1b: Isolated profile inheriting default K1 -> global disable leaves disable-seq + isolated clear appends source-key-gen (coexistence!) ----
+    let online1b = true;
+    let gwMode1b = buildDefaultRuntimeMode('hybrid', { modeBootId: 'boot-1b', modeEpoch: 1 });
+    const gwSecrets1b = createChatSecretsManager({ env: {}, getChatPersistPolicy: () => gwMode1b.chatPersistPolicy });
+    const reqBodies1b = [];
+    await vaultMod.initVaultScope({ pluginHome: tmpHome, scope: 'iso-1b', mode: 'file-encrypted', ownerProfileId: 'p-iso-1b', createOnly: true });
+    await vaultMod.setChatApiKey({ pluginHome: tmpHome, scope: 'iso-1b', provider: 'deepseek', apiKey: 'sk-iso-1b-key', expectedClearSeq: 0, minKeyGen: 0, keyGen: 1, saveOpId: 'iso-1b-init' });
+    await gwSecrets1b.updateConfig(
+      { provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', apiKey: 'sk-default-k1-inherited', hostKeySource: 'scope:default', hostKeyGen: 1, hostInjectSeq: 1 },
+      { managedByHost: true },
+    );
+
+    const h1b = createBrainHarness({
+      kvInitial: {
+        _kvRev: 1,
+        host_inject_seq: 1,
+        default_backend: 'cnb',
+        defaultProfileId: 'p-iso-1b',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', injectOnBoot: true },
+        profiles: [
+          {
+            id: 'p-iso-1b',
+            label: 'Iso1B',
+            backend: 'cnb',
+            repo: 'acme/iso1b',
+            branch: 'main',
+            port: 18866,
+            vaultMode: 'isolated',
+            vaultScope: 'iso-1b',
+            aiOverride: { mode: 'inherit-global', allowGlobalInherit: true },
+          },
+        ],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/proxy_fetch') {
+          const u = String(req.params?.url || '');
+          const m = String(req.params?.method || 'GET').toUpperCase();
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            return {
+              ok: true,
+              result: {
+                ok: true,
+                status: 200,
+                body: JSON.stringify({
+                  list: [{ sn: 'sn-1b', slug: 'acme/iso1b', branch: 'main', status: online1b ? 'running' : 'closed', business_id: 'biz-1b' }],
+                  total: 1,
+                  has_more: false,
+                }),
+              },
+            };
+          }
+          if (u.endsWith('/runtime/mode')) return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { ...gwMode1b } }) } };
+          if (u.endsWith('/chat/config') && m === 'POST') {
+            const body = JSON.parse(req.params?.body || '{}');
+            reqBodies1b.push(body);
+            const out = gwSecrets1b.clearHostManagedMemoryOverride(body);
+            if (!out.staleRevokeIgnored) gwMode1b = bumpRuntimeModeEpoch(gwMode1b);
+            return {
+              ok: true,
+              result: {
+                ok: true,
+                status: 200,
+                body: JSON.stringify({
+                  ok: true,
+                  cleared: Boolean(out.cleared),
+                  watermarkRecorded: out.watermarkRecorded === true,
+                  ...(out.staleRevokeIgnored ? { staleRevokeIgnored: true, reason: out.reason } : {}),
+                  modeBootId: gwMode1b.modeBootId,
+                  modeEpoch: gwMode1b.modeEpoch,
+                  runtimeMode: { ...gwMode1b },
+                  persistence: { mode: 'memory', persisted: false, cleared: Boolean(out.cleared) },
+                }),
+              },
+            };
+          }
+          return { ok: true, result: { ok: true, status: 200, body: '{}' } };
+        }
+        try {
+          const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: tmpHome }, {}, { fromStdio: false });
+          return { ok: true, result: r };
+        } catch (err) {
+          return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+        }
+      },
+    });
+
+    // Instance goes offline -> global disable leaves disable-seq(maxHostInjectSeq=1) on p-iso-1b
+    online1b = false;
+    await rpcOf(h1b, 'ui/save_ai_config', { global_ai: { enabled: false } });
+    // Now switch profile to isolated-custom & clear isolated scope iso-1b -> appends source-key-gen WITHOUT overwriting disable-seq!
+    h1b.getKv().profiles[0].aiOverride = { mode: 'isolated-custom', provider: 'deepseek', model: 'deepseek-chat' };
+    await rpcOf(h1b, 'ui/clear_scope_chat_api_key', { scope: 'iso-1b' });
+
+    const obs1b = h1b.getKv().pending_ai_revocations['p-iso-1b']?.obligations || [];
+    assert.equal(obs1b.length, 2, 'Cross-source disable-seq and source-key-gen obligations MUST coexist without overwriting each other');
+    assert.deepEqual(obs1b.map((o) => o.revokeFence.mode).sort(), ['disable-seq', 'source-key-gen']);
+    assert.equal(obs1b.find((o) => o.revokeFence.mode === 'disable-seq').revokeFence.maxHostInjectSeq, 1);
+    assert.deepEqual(obs1b.find((o) => o.revokeFence.mode === 'source-key-gen').revokeFence, {
+      mode: 'source-key-gen',
+      hostKeySource: 'scope:iso-1b',
+      maxHostKeyGen: 0,
+      maxSourceInjectSeq: 1,
+    });
+
+    // Instance comes online -> sync executes BOTH fenced revocations in order, clears inherited default K1, and settles KV cleanly!
+    online1b = true;
+    const sync1b = await rpcOf(h1b, 'ui/sync_hybrid_and_ai', { profile: 'p-iso-1b', syncMode: false, syncAi: false });
+    assert.equal(sync1b.ok, true);
+    assert.equal(reqBodies1b.length, 2, 'Both coexisting obligations MUST be executed');
+    assert.equal(reqBodies1b[0].maxHostInjectSeq, 1);
+    assert.equal(reqBodies1b[1].hostKeySource, 'scope:iso-1b');
+    assert.equal(reqBodies1b[1].maxSourceInjectSeq, 1);
+    assert.equal(gwSecrets1b.getPublicConfig().hasMemoryOverride, false, 'Inherited default K1 MUST be cleared by disable-seq');
+    assert.equal(h1b.getKv().pending_ai_revocations['p-iso-1b'], undefined, 'Both obligations settle cleanly in KV');
+
+    // ---- 1c: Paused old injection -> cross-source stale revoke (0 epoch bump + watermark) -> resumed old injection gets 409 STALE_HOST_INJECT_REJECTED ----
+    const tmpHome1c = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v0510-g1c-'));
+    try {
+      let gwMode1c = buildDefaultRuntimeMode('hybrid', { modeBootId: 'boot-1c', modeEpoch: 5 });
+      const gwSecrets1c = createChatSecretsManager({ env: {}, getChatPersistPolicy: () => gwMode1c.chatPersistPolicy });
+      await gwSecrets1c.updateConfig(
+        { provider: 'deepseek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', apiKey: 'sk-iso-live-untouched', hostKeySource: 'scope:iso-live', hostKeyGen: 1, hostInjectSeq: 2 },
+        { managedByHost: true },
+      );
+      await vaultMod.setChatApiKey({ pluginHome: tmpHome1c, scope: 'default', provider: 'deepseek', apiKey: 'sk-default-old-paused', expectedClearSeq: 0, minKeyGen: 0, keyGen: 1, saveOpId: 'g1c-def-1' });
+      let pausedInjectEnteredResolve = null;
+      let releaseOldInject = null;
+      const pausedInjectEntered = new Promise((r) => { pausedInjectEnteredResolve = r; });
+
+      const oldInjectPromise = workerMod.opVaultPushChatConfig(
+        {
+          baseUrl: 'https://biz-1c-18866.cnb.run',
+          viewerTicket: 'tk-1c',
+          aiKeyScope: 'default',
+          hostKeySource: 'scope:default',
+          hostInjectSeq: 1,
+          minKeyGen: 0,
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          persistMode: 'memory',
+          expectedBootId: 'boot-1c',
+          expectedModeEpoch: 5,
+        },
+        {
+          _pluginHome: tmpHome1c,
+          _transportFn: async (tReq) => {
+            pausedInjectEnteredResolve?.();
+            await new Promise((r) => { releaseOldInject = r; });
+            const body = JSON.parse(tReq.body);
+            try {
+              const out = await gwSecrets1c.updateConfig(body, { managedByHost: true });
+              return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...out, modeBootId: gwMode1c.modeBootId, modeEpoch: gwMode1c.modeEpoch }) };
+            } catch (err) {
+              return {
+                status: err.statusCode || 409,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ ok: false, code: err.code, reason: err.details?.reason || '', error: err.message, runtimeMode: gwMode1c }),
+              };
+            }
+          },
+        },
+      );
+      await pausedInjectEntered;
+
+      // Cross-source stale revoke for scope:default@1 hits gateway holding scope:iso-live@1 -> 0 epoch bump + watermark recorded!
+      const staleRev = gwSecrets1c.clearHostManagedMemoryOverride({
+        clearHostManaged: true,
+        hostKeySource: 'scope:default',
+        maxHostKeyGen: 1,
+        maxSourceInjectSeq: 1,
+      });
+      assert.equal(staleRev.staleRevokeIgnored, true);
+      assert.equal(staleRev.reason, 'source-mismatch');
+      assert.equal(staleRev.watermarkRecorded, true);
+      assert.equal(gwMode1c.modeEpoch, 5, 'Cross-source stale revoke MUST NOT bump modeEpoch');
+
+      // Release paused old default@1 injection -> rejected 409 STALE_HOST_INJECT_REJECTED, iso-live untouched!
+      releaseOldInject();
+      const oldInjectRes = await oldInjectPromise;
+      assert.equal(oldInjectRes.ok, false);
+      assert.equal(oldInjectRes.code, 'STALE_HOST_INJECT_REJECTED');
+      assert.equal(oldInjectRes.reason, 'revoked-source-key-gen-watermark');
+      assert.equal(gwSecrets1c.getResolvedConfig().apiKey, 'sk-iso-live-untouched', 'Current scope:iso-live key MUST remain intact');
+      assert.equal(gwMode1c.modeEpoch, 5);
+    } finally {
+      fs.rmSync(tmpHome1c, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.10 Group 2: multi-obligation order swap (E->E+1->E+2 vs fail/stale one-way latch), missing watermarkRecorded, cross-gen receipt isolation, targeted legacy migration, legacy partial missing maxSourceInjectSeq & fenceInvalid explicit recovery, dual capability check (missing monotonicRevokeWatermarks), and P1-1 expectedGen:null', async () => {
+  const { createChatSecretsManager } = await import('../runtime/chat-secrets.mjs');
+  const { buildDefaultRuntimeMode, bumpRuntimeModeEpoch } = await import('../runtime/runtime-mode.mjs');
+
+  const rpcOf = (h, method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v510-g2-${Date.now()}-${Math.random()}`;
+      ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // ---- 2a-i: Double obligations: real clear (E->E+1) THEN valid no-op (E+1->E+2) -> POST /runtime/mode at E+2 & AI push succeed! ----
+  {
+    let postModeBody = null;
+    let pushCalls = 0;
+    let chatCallIdx = 0;
+    const h2a1 = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2a1',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: {
+          'p-2a1': {
+            obligations: [
+              { id: 'ob-1', gen: 1, kind: 'disable-seq', scope: 'all', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 }, reason: 'hybrid-off', createdAt: Date.now() },
+              { id: 'ob-2', gen: 2, kind: 'key-clear', scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 1, maxSourceInjectSeq: 1 }, reason: 'key-cleared', createdAt: Date.now() },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-2a1', label: 'P2A1', backend: 'cnb', repo: 'acme/p2a1', branch: 'main', port: 18866 }],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true, exists: true, pushable: true, keyGen: 2 } };
+        if (req.method === 'vault/push_chat_config') {
+          pushCalls += 1;
+          return { ok: true, result: { ok: true, provider: 'deepseek', model: 'deepseek-chat' } };
+        }
+        return { ok: true, result: {} };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/p2a1') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-2a1', slug: 'acme/p2a1', branch: 'main', status: 'running', business_id: 'biz-2a1' }], total: 1, has_more: false }) };
+        if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-2a1', modeEpoch: 1 } }) };
+        if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-2a1', viewerPath: '/viewer?ticket=tk-2a1' }) };
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          chatCallIdx += 1;
+          if (chatCallIdx === 1) {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-2a1', modeEpoch: 2, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-2a1', modeEpoch: 2 }, persistence: { mode: 'memory', persisted: false } }) };
+          }
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: false, staleRevokeIgnored: false, watermarkRecorded: true, modeBootId: 'boot-2a1', modeEpoch: 3, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-2a1', modeEpoch: 3 }, persistence: { mode: 'memory', persisted: false } }) };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') {
+          postModeBody = JSON.parse(req.body || '{}');
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-2a1', modeEpoch: 4 } }) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const up2a1 = await h2a1.callTool('clouddive_up', { profile: 'p-2a1', openViewer: false });
+    assert.equal(up2a1.resMsg.ok, true);
+    assert.equal(chatCallIdx, 2, 'Both obligations MUST execute');
+    assert.equal(postModeBody?.expectedModeEpoch, 3, 'Valid real clear (1->2) + valid no-op (2->3) MUST advance expectedEpoch continuously to 3');
+    assert.equal(up2a1.resMsg.result.runtimeModeSynced, true);
+    assert.equal(pushCalls, 1);
+    assert.deepEqual(h2a1.getKv().pending_ai_revocations['p-2a1'].obligations.map((o) => o.clearedSns), [['sn-2a1'], ['sn-2a1']]);
+  }
+
+  // ---- 2a-ii & 2a-iii: First fails (503) OR returns staleRevokeIgnored, second succeeds -> second STILL runs, YET one-way latch prevents mode write & AI push! ----
+  for (const firstKind of ['fail-503', 'stale']) {
+    let chatCalls = 0;
+    let postModeCalls = 0;
+    let pushCalls = 0;
+    const hLatch = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-latch',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: {
+          'p-latch': {
+            obligations: [
+              { id: 'ob-first', gen: 1, kind: 'disable-seq', scope: 'all', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 }, reason: 'hybrid-off', createdAt: Date.now() },
+              { id: 'ob-second', gen: 2, kind: 'key-clear', scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 1, maxSourceInjectSeq: 1 }, reason: 'key-cleared', createdAt: Date.now() },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-latch', label: 'PLatch', backend: 'cnb', repo: 'acme/platch', branch: 'main', port: 18866 }],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true, exists: true, pushable: true, keyGen: 2 } };
+        if (req.method === 'vault/push_chat_config') { pushCalls += 1; return { ok: true, result: { ok: true } }; }
+        return { ok: true, result: {} };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/platch') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-latch', slug: 'acme/platch', branch: 'main', status: 'running', business_id: 'biz-latch' }], total: 1, has_more: false }) };
+        if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-l', modeEpoch: 1 } }) };
+        if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-l', viewerPath: '/viewer?ticket=tk-l' }) };
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          chatCalls += 1;
+          if (chatCalls === 1) {
+            if (firstKind === 'fail-503') return { ok: false, status: 503, body: JSON.stringify({ ok: false, error: 'first 503' }) };
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: false, staleRevokeIgnored: true, reason: 'source-mismatch', watermarkRecorded: true, modeBootId: 'boot-l', modeEpoch: 1, persistence: { mode: 'memory', persisted: false } }) };
+          }
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-l', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') { postModeCalls += 1; return { ok: true, status: 200, body: JSON.stringify({ ok: true }) }; }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const resL = await hLatch.callTool('clouddive_up', { profile: 'p-latch', openViewer: false });
+    assert.equal(resL.resMsg.ok, true);
+    assert.equal(chatCalls, 2, `[${firstKind}] Second valid obligation MUST still execute`);
+    assert.equal(postModeCalls, 0, `[${firstKind}] One-way latch MUST prevent POST /runtime/mode even though second succeeded`);
+    assert.equal(pushCalls, 0, `[${firstKind}] One-way latch MUST prevent AI push even though second succeeded`);
+    const obsAfter = hLatch.getKv().pending_ai_revocations['p-latch'].obligations;
+    assert.deepEqual(obsAfter.find((o) => o.id === 'ob-second').clearedSns, ['sn-latch'], `[${firstKind}] Second obligation MUST record clearedSns`);
+    if (firstKind === 'fail-503') {
+      assert.deepEqual(obsAfter.find((o) => o.id === 'ob-first').clearedSns, []);
+    } else {
+      assert.deepEqual(obsAfter.find((o) => o.id === 'ob-first').clearedSns, ['sn-latch'], 'stale with watermarkRecorded=true settles its own obligation');
+    }
+  }
+
+  // ---- 2b: Missing watermarkRecorded (omitted or false) preserves obligation AND latches block ----
+  for (const wmVal of [undefined, false]) {
+    let postModeWm = 0;
+    let pushWm = 0;
+    const hWm = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-wm',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: {
+          'p-wm': { obligations: [{ id: 'ob-wm', gen: 1, kind: 'key-clear', scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', createdAt: Date.now() }] },
+        },
+        profiles: [{ id: 'p-wm', label: 'PWm', backend: 'cnb', repo: 'acme/pwm', branch: 'main', port: 18866 }],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true, exists: true, pushable: true, keyGen: 1 } };
+        if (req.method === 'vault/push_chat_config') { pushWm += 1; return { ok: true, result: { ok: true } }; }
+        return { ok: true, result: {} };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/pwm') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-wm', slug: 'acme/pwm', branch: 'main', status: 'running', business_id: 'biz-wm' }], total: 1, has_more: false }) };
+        if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-wm', modeEpoch: 1 } }) };
+        if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-wm', viewerPath: '/viewer?ticket=tk-wm' }) };
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              ok: true,
+              cleared: true,
+              ...(wmVal !== undefined ? { watermarkRecorded: wmVal } : {}),
+              modeBootId: 'boot-wm',
+              modeEpoch: 2,
+              persistence: { mode: 'memory', persisted: false },
+            }),
+          };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') { postModeWm += 1; return { ok: true, status: 200, body: JSON.stringify({ ok: true }) }; }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    const resWm = await hWm.callTool('clouddive_up', { profile: 'p-wm', openViewer: false });
+    assert.equal(resWm.resMsg.ok, true);
+    assert.equal(postModeWm, 0, `watermarkRecorded=${wmVal} MUST latch block on POST /runtime/mode`);
+    assert.equal(pushWm, 0, `watermarkRecorded=${wmVal} MUST latch block on AI push`);
+    assert.equal(resWm.resMsg.result.runtimeModeCode, 'WATERMARK_NOT_RECORDED');
+    assert.deepEqual(hWm.getKv().pending_ai_revocations['p-wm'].obligations[0].clearedSns, [], `watermarkRecorded=${wmVal} MUST NOT record sn in clearedSns`);
+  }
+
+  // ---- 2c: Stale receipt across generation change MUST NOT write into newer generation's clearedSns ----
+  {
+    let kv2cRef = null;
+    const h2c = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2c',
+        hybrid_mode_enabled: true,
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: {
+          'p-2c': { obligations: [{ id: 'ob-same-id', gen: 1, kind: 'key-clear', scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 0, maxSourceInjectSeq: 0 }, reason: 'key-cleared', createdAt: Date.now() }] },
+        },
+        profiles: [{ id: 'p-2c', label: 'P2C', backend: 'cnb', repo: 'acme/p2c', branch: 'main', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-2c', slug: 'acme/p2c', branch: 'main', status: 'running', business_id: 'biz-2c' }], total: 1, has_more: false }) };
+        if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-2c', modeEpoch: 1 } }) };
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          // Concurrent new generation replaces gen=1 with gen=2 mid-revoke!
+          kv2cRef.pending_ai_revocations_seq = 2;
+          kv2cRef.pending_ai_revocations['p-2c'] = {
+            obligations: [{ id: 'ob-same-id', gen: 2, kind: 'key-clear', scope: 'default', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 1, maxSourceInjectSeq: 1 }, reason: 'newer-gen', createdAt: Date.now() }],
+          };
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-2c', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    kv2cRef = h2c.getKv();
+    await rpcOf(h2c, 'ui/sync_hybrid_and_ai', { profile: 'p-2c', syncMode: false, syncAi: false });
+    const ob2c = h2c.getKv().pending_ai_revocations['p-2c']?.obligations?.[0];
+    assert.equal(ob2c?.gen, 2);
+    assert.deepEqual(ob2c?.clearedSns, [], 'Stale gen=1 receipt MUST NEVER write into newer gen=2 clearedSns');
+  }
+
+  // ---- 2d: Targeted legacy single-object migration preserves kind, scope, allInstances:false, targetSns, clearedSns, gen ----
+  {
+    const h2d = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2d',
+        pending_ai_revocations_seq: 7,
+        pending_ai_revocations: {
+          'p-2d': {
+            gen: 7,
+            kind: 'key-clear',
+            scope: 'default',
+            allInstances: false,
+            targetSns: ['sn-target-1'],
+            clearedSns: ['sn-prev-done'],
+            revokeFence: { kind: 'key-clear', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 3 },
+            reason: 'legacy-targeted',
+            updatedAt: Date.now(),
+          },
+        },
+        profiles: [{ id: 'p-2d', label: 'P2D', backend: 'cnb', repo: 'acme/p2d', branch: 'main', port: 18866 }],
+      },
+    });
+    await rpcOf(h2d, 'ui/update_preferences', { auto_overlay: false });
+    const mig2d = h2d.getKv().pending_ai_revocations['p-2d']?.obligations?.[0];
+    assert.ok(mig2d);
+    assert.equal(mig2d.gen, 7);
+    assert.equal(mig2d.kind, 'key-clear');
+    assert.equal(mig2d.scope, 'default');
+    assert.equal(mig2d.allInstances, false);
+    assert.deepEqual(mig2d.targetSns, ['sn-target-1']);
+    assert.deepEqual(mig2d.clearedSns, ['sn-prev-done']);
+    assert.equal(mig2d.fenceInvalid, false);
+    assert.deepEqual(mig2d.revokeFence, { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 3 });
+  }
+
+  // ---- 2e: Legacy v0.5.9 missing maxSourceInjectSeq -> keyed part runs, keyless NEVER auto-settled, explicit recovery required ----
+  {
+    let gwMode2e = buildDefaultRuntimeMode('hybrid', { modeBootId: 'boot-2e', modeEpoch: 1 });
+    const gwSecrets2e = createChatSecretsManager({
+      env: { CNB_TOKEN: 'cnb-tok-2e', CNB_API_ENDPOINT: 'https://api.cnb.cool', CNB_REPO_SLUG: 'acme/p2e', CNB_BUILD_ID: '201' },
+      getChatPersistPolicy: () => gwMode2e.chatPersistPolicy,
+    });
+    await gwSecrets2e.updateConfig({ provider: 'cnb', model: 'hunyuan', hostKeySource: 'scope:default', hostKeyGen: 0, hostInjectSeq: 2 }, { managedByHost: true });
+    let postMode2e = 0;
+    const h2e = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2e',
+        hybrid_mode_enabled: true,
+        pending_ai_revocations_seq: 3,
+        pending_ai_revocations: {
+          'p-2e': {
+            gen: 3,
+            scope: 'default',
+            allInstances: true,
+            clearedSns: [],
+            revokeFence: { kind: 'key-clear', hostKeySource: 'scope:default', maxHostKeyGen: 4 },
+            reason: 'v059-legacy-clear',
+            updatedAt: Date.now(),
+          },
+        },
+        profiles: [{ id: 'p-2e', label: 'P2E', backend: 'cnb', repo: 'acme/p2e', branch: 'main', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/p2e') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-2e', slug: 'acme/p2e', branch: 'main', status: 'running', business_id: 'biz-2e' }], total: 1, has_more: false }) };
+        if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { ...gwMode2e } }) };
+        if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-2e', viewerPath: '/viewer?ticket=tk-2e' }) };
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          const body = JSON.parse(req.body || '{}');
+          assert.equal(Object.prototype.hasOwnProperty.call(body, 'maxSourceInjectSeq'), false, 'Legacy partial MUST NOT guess maxSourceInjectSeq: 0');
+          const out = gwSecrets2e.clearHostManagedMemoryOverride(body);
+          if (!out.staleRevokeIgnored) gwMode2e = bumpRuntimeModeEpoch(gwMode2e);
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              ok: true,
+              cleared: Boolean(out.cleared),
+              keyedWatermarkRecorded: out.keyedWatermarkRecorded === true,
+              keylessWatermarkRecorded: out.keylessWatermarkRecorded === true,
+              watermarkRecorded: out.watermarkRecorded === true,
+              partialLegacyFence: out.partialLegacyFence === true,
+              ...(out.staleRevokeIgnored ? { staleRevokeIgnored: true, reason: out.reason } : {}),
+              modeBootId: gwMode2e.modeBootId,
+              modeEpoch: gwMode2e.modeEpoch,
+              runtimeMode: { ...gwMode2e },
+              persistence: { mode: 'memory', persisted: false },
+            }),
+          };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') { postMode2e += 1; return { ok: true, status: 200, body: JSON.stringify({ ok: true }) }; }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    await h2e.callTool('clouddive_up', { profile: 'p-2e', openViewer: false });
+    assert.equal(postMode2e, 0, 'Legacy partial obligation MUST latch block on POST /runtime/mode');
+    const ob2e = h2e.getKv().pending_ai_revocations['p-2e']?.obligations?.[0];
+    assert.ok(ob2e, 'Legacy partial obligation MUST NOT auto-settle');
+    assert.equal(ob2e.legacyPartialMissingSourceInjectSeq, true);
+    assert.deepEqual(ob2e.keyedClearedSns, ['sn-2e'], 'Keyed portion MUST be recorded in keyedClearedSns');
+    assert.equal(gwSecrets2e.getPublicConfig().hasMemoryOverride, true, 'CNB keyless seq=2 MUST NOT be blindly wiped');
+
+    // Explicit recovery requires exact (profile, obligationId, gen) + acknowledgeLegacyPartialFence: true
+    const recNoAck = await rpcOf(h2e, 'ui/recover_pending_revocation_obligation', { profile: 'p-2e', obligationId: ob2e.id, gen: ob2e.gen });
+    assert.equal(recNoAck.ok, false);
+    const recWrongGen = await rpcOf(h2e, 'ui/recover_pending_revocation_obligation', { profile: 'p-2e', obligationId: ob2e.id, gen: ob2e.gen + 1, acknowledgeLegacyPartialFence: true });
+    assert.equal(recWrongGen.ok, false);
+    const recOk = await rpcOf(h2e, 'ui/recover_pending_revocation_obligation', { profile: 'p-2e', obligationId: ob2e.id, gen: ob2e.gen, acknowledgeLegacyPartialFence: true });
+    assert.equal(recOk.ok, true);
+    assert.equal(h2e.getKv().pending_ai_revocations['p-2e'], undefined);
+  }
+
+  // ---- 2f: fenceInvalid + coexisting valid obligation (valid STILL runs; fenceInvalid emits 0 unfenced requests & recovers explicitly) ----
+  {
+    const sent2f = [];
+    let postMode2f = 0;
+    const h2f = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2f',
+        hybrid_mode_enabled: true,
+        pending_ai_revocations_seq: 2,
+        pending_ai_revocations: {
+          'p-2f': {
+            obligations: [
+              { id: 'ob-inv', gen: 1, kind: 'legacy', scope: 'all', allInstances: true, targetSns: [], clearedSns: [], reason: 'missing-fence', createdAt: Date.now() },
+              { id: 'ob-val', gen: 2, kind: 'disable-seq', scope: 'all', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 }, reason: 'valid-ob', createdAt: Date.now() },
+            ],
+          },
+        },
+        profiles: [{ id: 'p-2f', label: 'P2F', backend: 'cnb', repo: 'acme/p2f', branch: 'main', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/p2f') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-2f', slug: 'acme/p2f', branch: 'main', status: 'running', business_id: 'biz-2f' }], total: 1, has_more: false }) };
+        if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'boot-2f', modeEpoch: 1 } }) };
+        if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-2f', viewerPath: '/viewer?ticket=tk-2f' }) };
+        if (u.endsWith('/chat/config') && m === 'POST') {
+          sent2f.push(JSON.parse(req.body || '{}'));
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'boot-2f', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+        }
+        if (u.endsWith('/runtime/mode') && m === 'POST') { postMode2f += 1; return { ok: true, status: 200, body: JSON.stringify({ ok: true }) }; }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    await h2f.callTool('clouddive_up', { profile: 'p-2f', openViewer: false });
+    assert.equal(sent2f.length, 1, 'ONLY valid obligation sends fenced revoke (0 unfenced requests for ob-inv)');
+    assert.equal(sent2f[0].maxHostInjectSeq, 1);
+    assert.equal(postMode2f, 0, 'fenceInvalid MUST latch block');
+    assert.deepEqual(h2f.getKv().pending_ai_revocations['p-2f'].obligations.find((o) => o.id === 'ob-val').clearedSns, ['sn-2f']);
+
+    // Cannot recover valid obligation; cannot recover fenceInvalid without acknowledgeInvalidFence: true
+    const recValid = await rpcOf(h2f, 'ui/recover_pending_revocation_obligation', { profile: 'p-2f', obligationId: 'ob-val', gen: 2, acknowledgeInvalidFence: true });
+    assert.equal(recValid.ok, false);
+    const recInvNoAck = await rpcOf(h2f, 'ui/recover_pending_revocation_obligation', { profile: 'p-2f', obligationId: 'ob-inv', gen: 1 });
+    assert.equal(recInvNoAck.ok, false);
+    const recInvOk = await rpcOf(h2f, 'ui/recover_pending_revocation_obligation', { profile: 'p-2f', obligationId: 'ob-inv', gen: 1, acknowledgeInvalidFence: true });
+    assert.equal(recInvOk.ok, true);
+    assert.deepEqual(h2f.getKv().pending_ai_revocations['p-2f'].obligations.map((o) => o.id), ['ob-val'], 'Recovery removes ONLY specified invalid obligation');
+  }
+
+  // ---- 2g: Gateway with scopedHostKeyFence:true ONLY (missing monotonicRevokeWatermarks:true) rejects BOTH revoke AND new host injection! ----
+  {
+    let chatPosts2g = 0;
+    let pushPosts2g = 0;
+    const h2g = createBrainHarness({
+      kvInitial: {
+        host_inject_seq: 0,
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2g',
+        hybrid_mode_enabled: true,
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+        profiles: [{ id: 'p-2g', label: 'P2G', backend: 'cnb', repo: 'acme/p2g', branch: 'main', port: 18866 }],
+      },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/chat_key_status') return { ok: true, result: { ok: true, configured: true, exists: true, pushable: true, keyGen: 1 } };
+        if (req.method === 'vault/clear_chat_api_key') return { ok: true, result: { ok: true, scope: 'default', clearVerified: true, clearSeq: req.params.clearSeq, minKeyGen: req.params.minKeyGen } };
+        if (req.method === 'vault/push_chat_config') { pushPosts2g += 1; return { ok: true, result: { ok: true } }; }
+        return { ok: true, result: {} };
+      },
+      fetchHandler: async (req) => {
+        const u = String(req.url || '');
+        const m = String(req.method || 'GET').toUpperCase();
+        if (u === 'https://api.cnb.cool/acme/p2g') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-2g', slug: 'acme/p2g', branch: 'main', status: 'running', business_id: 'biz-2g' }], total: 1, has_more: false }) };
+        if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-2g', modeEpoch: 1 } }) };
+        if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-2g', viewerPath: '/viewer?ticket=tk-2g' }) };
+        if (u.endsWith('/runtime/mode') && m === 'GET') return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-2g', modeEpoch: 1 } }) };
+        if (u.endsWith('/runtime/mode') && m === 'POST') return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, modeBootId: 'boot-2g', modeEpoch: 2 } }) };
+        if (u.endsWith('/chat/config') && m === 'POST') { chatPosts2g += 1; return { ok: true, status: 200, body: '{}' }; }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    // Injection blocked with GATEWAY_FENCE_UNSUPPORTED (0 vault/push_chat_config, 0 host_inject_seq bump!)
+    const up2g = await h2g.callTool('clouddive_up', { profile: 'p-2g', openViewer: false });
+    assert.equal(up2g.resMsg.ok, true);
+    assert.equal(up2g.resMsg.result.aiConfigInjected, false);
+    assert.equal(up2g.resMsg.result.aiInjectErrorCode, 'GATEWAY_FENCE_UNSUPPORTED');
+    assert.equal(pushPosts2g, 0);
+    assert.equal(h2g.getKv().host_inject_seq, 0, 'GATEWAY_FENCE_UNSUPPORTED MUST NOT increment host_inject_seq');
+
+    // Revocation also blocked with GATEWAY_FENCE_UNSUPPORTED (0 POST /chat/config, pending preserved!)
+    const clr2g = await rpcOf(h2g, 'ui/clear_ai_key', { scope: 'default' });
+    assert.equal(clr2g.ok, true);
+    assert.equal(chatPosts2g, 0);
+    assert.equal(clr2g.result.revocation.failedRevocations[0].code, 'GATEWAY_FENCE_UNSUPPORTED');
+    assert.ok(h2g.getKv().pending_ai_revocations['p-2g']);
+  }
+
+  // ---- 2h (P1-1): Repeat cloud sync with NO pending hitting list 500 (expectedGen: null) MUST NOT overwrite concurrent newer obligation! ----
+  {
+    let kv2hRef = null;
+    const h2h = createBrainHarness({
+      kvInitial: {
+        default_backend: 'cnb',
+        defaultProfileId: 'p-2h',
+        hybrid_mode_enabled: false,
+        pending_ai_revocations_seq: 1,
+        pending_ai_revocations: {},
+        profiles: [{ id: 'p-2h', label: 'P2H', backend: 'cnb', repo: 'acme/p2h', branch: 'main', port: 18866 }],
+      },
+      fetchHandler: async (req) => {
+        if (String(req.url || '').startsWith('https://api.cnb.cool/workspace/list')) {
+          // Concurrent writer creates newer obligation gen=2 while cloud sync list fails 500!
+          kv2hRef.pending_ai_revocations_seq = 2;
+          kv2hRef.pending_ai_revocations['p-2h'] = {
+            obligations: [{ id: 'ob-concurrent-2', gen: 2, kind: 'key-clear', scope: 'default', allInstances: true, targetSns: [], clearedSns: ['sn-keep'], revokeFence: { mode: 'source-key-gen', hostKeySource: 'scope:default', maxHostKeyGen: 2, maxSourceInjectSeq: 2 }, reason: 'concurrent-new', createdAt: Date.now() }],
+          };
+          return { ok: false, status: 500, body: '{}' };
+        }
+        return { ok: true, status: 200, body: '{}' };
+      },
+    });
+    kv2hRef = h2h.getKv();
+    const res2h = await rpcOf(h2h, 'ui/sync_hybrid_and_ai', { profile: 'p-2h', syncMode: true, syncAi: false });
+    assert.equal(res2h.ok, true);
+    assert.equal(res2h.result.ok, false);
+    const obs2h = h2h.getKv().pending_ai_revocations['p-2h']?.obligations || [];
+    assert.equal(obs2h.length, 1, 'expectedGen: null MUST skip when KV already has concurrent obligation');
+    assert.equal(obs2h[0].id, 'ob-concurrent-2');
+    assert.equal(obs2h[0].gen, 2);
+    assert.deepEqual(obs2h[0].clearedSns, ['sn-keep']);
+  }
+});
+
+test('v0.5.10 Group 3: Write-Ahead pendingPut normal in-flight wait vs timeout quarantine & reconcile, force_recover_kv_lock strict guards, no-node-no-CAS refusal on all whole-object PUTs, cross-Worker persistent cancel + 55 normal releases + expired cancel prune & late notAfter expiry, released:false error, and ETIMEDOUT/missing-lockId pre-generated cancel cleanup', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v0510-g3-'));
+  const prevHome = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = tmpHome;
+
+  try {
+    const rpcOf = (h, method, params) =>
+      new Promise((resolve) => {
+        const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+        const reqId = `v510-g3-${Date.now()}-${Math.random()}`;
+        ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+        ch.postMessage({ type: 'rpc-call', reqId, method, params });
+      });
+
+    // ---- 3a: Writer A paused mid-normal-PUT -> Writer B waits with bounded backoff (NOT quarantined/stolen) -> A commits (inode refresh!) & releases -> B re-reads A's write & succeeds! ----
+    let sharedKv3a = { _kvRev: 0, default_backend: 'cnb', auto_overlay: true, default_resolution: '1920x1080', profiles: [] };
+    let pauseFirstPutA = true;
+    let enteredPutAResolve = null;
+    let releasePutA = null;
+    const enteredPutA = new Promise((r) => { enteredPutAResolve = r; });
+    const observedInodes3a = [];
+
+    const mkH3a = (isA) =>
+      createBrainHarness({
+        strictKvLock: true,
+        kvInitial: sharedKv3a,
+        kvFetchOverride: async (init) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'GET') return { ok: true, status: 200, json: async () => structuredClone(sharedKv3a) };
+          if (m === 'PUT') {
+            if (isA && pauseFirstPutA) {
+              pauseFirstPutA = false;
+              enteredPutAResolve?.();
+              await new Promise((r) => { releasePutA = r; });
+            }
+            sharedKv3a = JSON.parse(String(init.body || '{}'));
+            return { ok: true, status: 204, json: async () => ({}) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: tmpHome }, {}, { fromStdio: false });
+            if (req.method === 'vault/acquire_kv_lock' || req.method === 'vault/begin_kv_put' || req.method === 'vault/commit_kv_put') {
+              observedInodes3a.push({ method: req.method, ino: r?.ino, isA });
+            }
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+      });
+
+    const vmA3 = mkH3a(true);
+    const vmB3 = mkH3a(false);
+    const pA3 = rpcOf(vmA3, 'ui/update_preferences', { auto_overlay: false });
+    await enteredPutA;
+
+    // While A is mid-normal-PUT, _kv.lock has pendingPut with quarantined=false and live PID -> B MUST wait (NOT error!)
+    const midInspect = await vaultMod.inspectKvLock({ pluginHome: tmpHome });
+    assert.equal(midInspect.locked, true);
+    assert.equal(Boolean(midInspect.pendingPut), true);
+    assert.equal(midInspect.quarantined, false);
+
+    const pB3 = rpcOf(vmB3, 'ui/update_preferences', { default_resolution: '1280x720' });
+    await new Promise((r) => setTimeout(r, 80));
+    // Release A -> A completes PUT, commit_kv_put refreshes (dev, ino), normal release succeeds -> B acquires, re-reads auto_overlay=false, commits default_resolution!
+    releasePutA();
+    const [resA3, resB3] = await Promise.all([pA3, pB3]);
+    assert.equal(resA3.ok, true, `A failed: ${JSON.stringify(resA3)}`);
+    assert.equal(resB3.ok, true, `B failed: ${JSON.stringify(resB3)}`);
+    assert.equal(sharedKv3a.auto_overlay, false, 'A update MUST be preserved after B reads latest KV');
+    assert.equal(sharedKv3a.default_resolution, '1280x720', 'B update MUST succeed after bounded wait');
+    assert.equal(sharedKv3a._kvRev, 2);
+    const aBeginIno = observedInodes3a.find((x) => x.isA && x.method === 'vault/begin_kv_put')?.ino;
+    const aCommitIno = observedInodes3a.find((x) => x.isA && x.method === 'vault/commit_kv_put')?.ino;
+    assert.ok(typeof aBeginIno === 'number' && typeof aCommitIno === 'number' && aBeginIno !== aCommitIno, 'begin_kv_put & commit_kv_put MUST atomically rename and refresh inode');
+
+    // ---- 3b: Writer A PUT times out with old GET /kv -> quarantine_kv_put persists -> B rejected KV_LOCK_QUARANTINED_PUT_UNKNOWN -> A delayed PUT lands -> reconcile_kv_quarantine recovers! ----
+    let sharedKv3b = { _kvRev: 5, _kvWriteId: 'prev-w5', default_backend: 'cnb', auto_overlay: true, profiles: [] };
+    let capturedDelayedPutBody = null;
+    let failPutATimeout = true;
+    let bPutCalls = 0;
+
+    const mkH3b = (isA) =>
+      createBrainHarness({
+        strictKvLock: true,
+        kvInitial: sharedKv3b,
+        kvFetchOverride: async (init) => {
+          const m = String(init.method || 'GET').toUpperCase();
+          if (m === 'GET') return { ok: true, status: 200, json: async () => structuredClone(sharedKv3b) };
+          if (m === 'PUT') {
+            if (isA && failPutATimeout) {
+              failPutATimeout = false;
+              capturedDelayedPutBody = JSON.parse(String(init.body || '{}'));
+              const err = new Error('PUT /kv network timeout');
+              err.code = 'ETIMEDOUT';
+              throw err;
+            }
+            if (!isA) bPutCalls += 1;
+            sharedKv3b = JSON.parse(String(init.body || '{}'));
+            return { ok: true, status: 204, json: async () => ({}) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: tmpHome }, {}, { fromStdio: false });
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+      });
+
+    const vmA3b = mkH3b(true);
+    const vmB3b = mkH3b(false);
+    const resUnknown = await rpcOf(vmA3b, 'ui/update_preferences', { auto_overlay: false });
+    assert.equal(resUnknown.ok, false);
+    assert.equal(resUnknown.errorCode, 'KV_WRITE_OUTCOME_UNKNOWN');
+    const qLockId = resUnknown.details?.lockId;
+    const qWriteId = resUnknown.details?.writeId;
+    assert.ok(qLockId && qWriteId);
+
+    // Normal release & cancelPending MUST refuse while pendingPut/quarantined is present!
+    await assert.rejects(
+      () => vaultMod.releaseKvLock({ pluginHome: tmpHome, lockId: qLockId, cancelPending: false }),
+      (err) => err?.code === 'KV_LOCK_HAS_PENDING_PUT',
+    );
+    await assert.rejects(
+      () => vaultMod.releaseKvLock({ pluginHome: tmpHome, lockId: qLockId, cancelPending: true, notAfter: Date.now() + 5000 }),
+      (err) => err?.code === 'KV_LOCK_HAS_PENDING_PUT',
+    );
+
+    // Writer B MUST be immediately rejected with KV_LOCK_QUARANTINED_PUT_UNKNOWN and 0 PUTs!
+    const resBQuaran = await rpcOf(vmB3b, 'ui/update_preferences', { default_resolution: '1440x900' });
+    assert.equal(resBQuaran.ok, false);
+    assert.equal(resBQuaran.errorCode, 'KV_LOCK_QUARANTINED_PUT_UNKNOWN');
+    assert.equal(bPutCalls, 0);
+
+    // Now A's delayed PUT actually lands on KV store!
+    assert.ok(capturedDelayedPutBody && capturedDelayedPutBody._kvRev === 6 && capturedDelayedPutBody._kvWriteId === qWriteId);
+    sharedKv3b = capturedDelayedPutBody;
+
+    // Wrong observedWriteId rejected; exact (lockId, writeId, observedRev, observedWriteId) reconciles cleanly!
+    await assert.rejects(
+      () => workerMod.handleRpcMethod('vault/reconcile_kv_quarantine', { pluginHome: tmpHome, lockId: qLockId, writeId: qWriteId, observedRev: 6, observedWriteId: 'wrong-wid' }, {}, { fromStdio: false }),
+      (err) => err?.code === 'KV_QUARANTINE_RECONCILE_MISMATCH',
+    );
+    const recQ = await workerMod.handleRpcMethod('vault/reconcile_kv_quarantine', { pluginHome: tmpHome, lockId: qLockId, writeId: qWriteId, observedRev: 6, observedWriteId: qWriteId }, {}, { fromStdio: false });
+    assert.equal(recQ.ok, true);
+    assert.equal(recQ.reconciled, true);
+
+    // Writer B now succeeds cleanly!
+    const resBAfterRec = await rpcOf(vmB3b, 'ui/update_preferences', { default_resolution: '1440x900' });
+    assert.equal(resBAfterRec.ok, true);
+    assert.equal(sharedKv3b.auto_overlay, false);
+    assert.equal(sharedKv3b.default_resolution, '1440x900');
+
+    // ---- 3c: force_recover_kv_lock rejects bare force:true / missing reason / mismatched lockId|writeId, accepts exact tuple + confirmInFlightPutExcluded:true + reason ----
+    const lk3c = await vaultMod.acquireKvLock({ pluginHome: tmpHome, lockId: 'lk-3c-q', notAfter: Date.now() + 5000 });
+    const beg3c = await vaultMod.beginKvPut({ pluginHome: tmpHome, lockId: 'lk-3c-q', writeId: 'wid-3c-q', expectedRev: 2, previousRev: 1, dev: lk3c.dev, ino: lk3c.ino });
+    await vaultMod.quarantineKvPut({ pluginHome: tmpHome, lockId: 'lk-3c-q', writeId: 'wid-3c-q', expectedRev: 2, previousRev: 1, dev: beg3c.dev, ino: beg3c.ino, reason: 'timeout' });
+
+    await assert.rejects(
+      () => workerMod.handleRpcMethod('vault/force_recover_kv_lock', { pluginHome: tmpHome, force: true }, {}, { fromStdio: false }),
+      (err) => err?.code === 'KV_RECOVERY_CONFIRMATION_REQUIRED',
+      'Bare force:true MUST be rejected',
+    );
+    await assert.rejects(
+      () => workerMod.handleRpcMethod('vault/force_recover_kv_lock', { pluginHome: tmpHome, lockId: 'lk-3c-q', writeId: 'wid-3c-q', confirmInFlightPutExcluded: true, reason: '   ' }, {}, { fromStdio: false }),
+      (err) => err?.code === 'KV_RECOVERY_REASON_REQUIRED',
+    );
+    await assert.rejects(
+      () => workerMod.handleRpcMethod('vault/force_recover_kv_lock', { pluginHome: tmpHome, lockId: 'lk-3c-q', writeId: 'wrong-wid', confirmInFlightPutExcluded: true, reason: 'verified dropped' }, {}, { fromStdio: false }),
+      (err) => err?.code === 'KV_LOCK_MISMATCH',
+    );
+    const forceRecOk = await workerMod.handleRpcMethod(
+      'vault/force_recover_kv_lock',
+      { pluginHome: tmpHome, lockId: 'lk-3c-q', writeId: 'wid-3c-q', confirmInFlightPutExcluded: true, reason: 'confirmed storage server dropped PUT' },
+      {},
+      { fromStdio: false },
+    );
+    assert.equal(forceRecOk.ok, true);
+    assert.equal(forceRecOk.recovered, true);
+
+    // ---- 3d: Missing cindy.node?.request AND no server CAS refuses ALL whole-object PUT /kv (including ordinary preferences!) ----
+    let noNodePuts = 0;
+    const hNoNode = createBrainHarness({
+      disableNodeWorker: true,
+      kvCapabilities: { cas: false },
+      kvInitial: { default_backend: 'cnb', auto_overlay: true, profiles: [] },
+      kvFetchOverride: async (init) => {
+        if (init.method === 'PUT') noNodePuts += 1;
+        return null;
+      },
+    });
+    const noNodeRes = await rpcOf(hNoNode, 'ui/update_preferences', { auto_overlay: false });
+    assert.equal(noNodeRes.ok, false);
+    assert.equal(noNodeRes.errorCode, 'KV_CROSS_VM_LOCK_UNAVAILABLE');
+    assert.equal(noNodePuts, 0, 'Missing node.request without CAS MUST emit 0 PUT /kv even for ordinary preferences');
+
+    // ---- 3e: Cross-Worker persistent cancel + 55 normal acquire/release cycles (0 tombstones, 0 evictions) + expired prune -> late notAfter rejected KV_LOCK_REQUEST_EXPIRED ----
+    const tmpHome3e = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v0510-g3e-'));
+    try {
+      const cancelDir = path.join(tmpHome3e, 'vaults', '.locks', '_kv_cancel');
+      const activeCancelNotAfter = Date.now() + 20_000;
+      const cancelRes1 = await vaultMod.releaseKvLock({ pluginHome: tmpHome3e, lockId: 'xworker-cancel-1', cancelPending: true, notAfter: activeCancelNotAfter });
+      assert.equal(cancelRes1.ok, true);
+      assert.equal(cancelRes1.cancelled, true);
+      assert.equal(cancelRes1.cancelFileWritten, true);
+      assert.equal(cancelRes1.lockHeldBySelfAfterCheck, false);
+      const filesAfter1Cancel = fs.readdirSync(cancelDir);
+      assert.equal(filesAfter1Cancel.length, 1);
+
+      // Another Worker trying to acquire the cancelled lockId hits disk cancel file -> KV_LOCK_CANCELLED & 0 leftover lock!
+      await assert.rejects(
+        () => vaultMod.acquireKvLock({ pluginHome: tmpHome3e, lockId: 'xworker-cancel-1', notAfter: activeCancelNotAfter }),
+        (err) => err?.code === 'KV_LOCK_CANCELLED',
+      );
+      assert.equal((await vaultMod.inspectKvLock({ pluginHome: tmpHome3e })).locked, false);
+
+      // 55 normal acquire/release cycles MUST create 0 cancel files and evict 0 active cancel files!
+      for (let i = 0; i < 55; i += 1) {
+        const id = `norm-cycle-${i}`;
+        const lk = await vaultMod.acquireKvLock({ pluginHome: tmpHome3e, lockId: id, notAfter: Date.now() + 5000 });
+        const rl = await vaultMod.releaseKvLock({ pluginHome: tmpHome3e, lockId: id, dev: lk.dev, ino: lk.ino, cancelPending: false });
+        assert.equal(rl.released, true);
+      }
+      assert.deepEqual(fs.readdirSync(cancelDir), filesAfter1Cancel, '55 normal releases MUST create 0 cancel files and NEVER evict active cancel files');
+
+      // Short-lived cancel file expires past notAfter + clockSkewSafetyMs -> pruned -> late delivery of original acquire with original notAfter rejected KV_LOCK_REQUEST_EXPIRED & 0 leftover lock!
+      const shortNotAfter = Date.now() + 30;
+      await vaultMod.releaseKvLock({ pluginHome: tmpHome3e, lockId: 'xworker-exp-1', cancelPending: true, notAfter: shortNotAfter, clockSkewSafetyMs: 20 });
+      await new Promise((r) => setTimeout(r, 80));
+      // Trigger lazy GC via another cancel
+      await vaultMod.releaseKvLock({ pluginHome: tmpHome3e, lockId: 'xworker-gc-trigger', cancelPending: true, notAfter: Date.now() + 20_000 });
+      assert.equal(fs.readdirSync(cancelDir).some((f) => f.includes('xworker-exp-1')), false, 'Expired cancel file MUST be pruned past notAfter + clockSkewSafetyMs');
+      await assert.rejects(
+        () => vaultMod.acquireKvLock({ pluginHome: tmpHome3e, lockId: 'xworker-exp-1', notAfter: shortNotAfter }),
+        (err) => err?.code === 'KV_LOCK_REQUEST_EXPIRED',
+        'Late delivery carrying original notAfter after cancel GC MUST fail KV_LOCK_REQUEST_EXPIRED',
+      );
+      assert.equal((await vaultMod.inspectKvLock({ pluginHome: tmpHome3e })).locked, false, 'Zero residual lock after KV_LOCK_REQUEST_EXPIRED');
+    } finally {
+      fs.rmSync(tmpHome3e, { recursive: true, force: true });
+    }
+
+    // ---- 3f: Normal release returning released:false throws KV_LOCK_RELEASE_NOT_EFFECTIVE; ETIMEDOUT & missing-lockId trigger cancelPending cleanup ----
+    const hRelFalse = createBrainHarness({
+      strictKvLock: true,
+      kvInitial: { default_backend: 'cnb', auto_overlay: true, profiles: [] },
+      nodeHandler: async (req) => {
+        if (req.method === 'vault/acquire_kv_lock') return { ok: true, result: { ok: true, lockId: req.params.lockId, dev: 1, ino: 100 } };
+        if (req.method === 'vault/begin_kv_put') return { ok: true, result: { ok: true, dev: 1, ino: 101 } };
+        if (req.method === 'vault/commit_kv_put') return { ok: true, result: { ok: true, committed: true, dev: 1, ino: 102 } };
+        if (req.method === 'vault/release_kv_lock') return { ok: true, result: { ok: true, released: false } };
+        return { ok: true, result: {} };
+      },
+    });
+    const relFalseRes = await rpcOf(hRelFalse, 'ui/update_preferences', { auto_overlay: false });
+    assert.equal(relFalseRes.ok, false);
+    assert.equal(relFalseRes.errorCode, 'KV_LOCK_RELEASE_NOT_EFFECTIVE', 'Normal release released:false MUST NOT be swallowed');
+
+    for (const acqMode of ['ETIMEDOUT', 'missing-lockId']) {
+      const cancelCalls = [];
+      const hUncertain = createBrainHarness({
+        strictKvLock: true,
+        kvInitial: { default_backend: 'cnb', auto_overlay: true, profiles: [] },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/acquire_kv_lock') {
+            if (acqMode === 'ETIMEDOUT') {
+              const e = new Error('acquire ETIMEDOUT');
+              e.code = 'ETIMEDOUT';
+              throw e;
+            }
+            return { ok: true, result: { ok: true } };
+          }
+          if (req.method === 'vault/release_kv_lock') {
+            cancelCalls.push(req.params);
+            return { ok: true, result: { ok: true, released: false, cancelled: false, cancelFileWritten: false, lockHeldBySelfAfterCheck: true } };
+          }
+          return { ok: true, result: {} };
+        },
+      });
+      const rUnc = await rpcOf(hUncertain, 'ui/update_preferences', { auto_overlay: false });
+      assert.equal(rUnc.ok, false);
+      assert.equal(rUnc.errorCode, 'KV_LOCK_FAILED');
+      assert.equal(cancelCalls.length, 1, `[${acqMode}] MUST invoke release_kv_lock with pre-generated lockId`);
+      assert.equal(cancelCalls[0].cancelPending, true);
+      assert.equal(typeof cancelCalls[0].lockId, 'string');
+      assert.equal(typeof cancelCalls[0].notAfter, 'number');
+      assert.ok(rUnc.details?.lockReleaseError, `[${acqMode}] Failed double-layer cancel check MUST attach lockReleaseError`);
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;
+    else process.env.CLOUDDIVE_PLUGIN_HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.10 Group 4: listing validation-before-dedup (Running/spaces, missing slug, duplicate SN conflict, GitHub Archived vs Deleted, filtered:true veto), dual-layer mixed-param rejection, two-layer strict pendingClear vs gate validation, errors:[] contradictory values, and P2 (cloud 503 dual-count, 412 CAS conflict, 3 clear entries + pendingClear replay incomplete receipt)', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v0510-g4-'));
+  const prevHome = process.env.CLOUDDIVE_PLUGIN_HOME;
+  process.env.CLOUDDIVE_PLUGIN_HOME = tmpHome;
+
+  try {
+    const rpcOf = (h, method, params) =>
+      new Promise((resolve) => {
+        const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+        const reqId = `v510-g4-${Date.now()}-${Math.random()}`;
+        ch.onmessage = (ev) => { if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) resolve(ev.data); };
+        ch.postMessage({ type: 'rpc-call', reqId, method, params });
+      });
+
+    // ---- 4a-i (P0-5): "Running" & " running " enter online running group and get revoked cleanly! ----
+    {
+      const revokedBiz = [];
+      const hCase = createBrainHarness({
+        kvInitial: {
+          default_backend: 'cnb',
+          defaultProfileId: 'p-case',
+          hybrid_mode_enabled: true,
+          pending_ai_revocations_seq: 1,
+          pending_ai_revocations: {
+            'p-case': { obligations: [{ id: 'ob-case', gen: 1, kind: 'disable-seq', scope: 'all', allInstances: true, targetSns: [], clearedSns: [], revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 }, reason: 'test', createdAt: Date.now() }] },
+          },
+          profiles: [{ id: 'p-case', label: 'PCase', backend: 'cnb', repo: 'acme/pcase', branch: 'main', port: 18866 }],
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                list: [
+                  { sn: 'sn-cap', slug: 'acme/pcase', branch: 'main', status: 'Running', business_id: 'biz-cap' },
+                  { sn: 'sn-pad', slug: 'acme/pcase', branch: 'main', status: ' running ', business_id: 'biz-pad' },
+                ],
+                total: 2,
+                has_more: false,
+              }),
+            };
+          }
+          if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-c', modeEpoch: 1 } }) };
+          if (u.endsWith('/chat/config') && req.method === 'POST') {
+            revokedBiz.push(u);
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-c', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+      const rCase = await rpcOf(hCase, 'ui/sync_hybrid_and_ai', { profile: 'p-case', syncMode: false, syncAi: false });
+      assert.equal(rCase.ok, true);
+      assert.equal(revokedBiz.length, 2, '"Running" and " running " MUST both enter online running group');
+      assert.equal(hCase.getKv().pending_ai_revocations['p-case'], undefined, 'Both online instances cleared -> settles');
+    }
+
+    // ---- 4a-ii (P0-5): Missing slug, duplicate SN conflict (NO revoke, NOT in clearedSns, vetoes coverageComplete), and filtered:true with already-cleared C ----
+    for (const [label, listResp] of [
+      [
+        'missing-slug',
+        {
+          list: [
+            { sn: 'sn-ok', slug: 'acme/pveto', branch: 'main', status: 'running', business_id: 'biz-ok' },
+            { sn: 'sn-noslug', slug: '', branch: 'main', status: 'closed', business_id: 'biz-noslug' },
+          ],
+          total: 2,
+          has_more: false,
+        },
+      ],
+      [
+        'duplicate-sn-conflict',
+        {
+          list: [
+            { sn: 'sn-ok', slug: 'acme/pveto', branch: 'main', status: 'running', business_id: 'biz-ok' },
+            { sn: 'sn-dup', slug: 'acme/pveto', branch: 'main', status: 'running', business_id: 'biz-dup' },
+            { sn: 'sn-dup', slug: 'acme/pveto', branch: 'main', status: 'closed', business_id: 'biz-dup' },
+          ],
+          total: 3,
+          has_more: false,
+        },
+      ],
+      [
+        'filtered-true-with-cleared-c',
+        {
+          list: [{ sn: 'sn-C', slug: 'acme/pveto', branch: 'main', status: 'running', business_id: 'biz-c' }],
+          total: 1,
+          has_more: false,
+          filtered: true,
+        },
+      ],
+    ]) {
+      const revokedSns = [];
+      const hVeto = createBrainHarness({
+        kvInitial: {
+          default_backend: 'cnb',
+          defaultProfileId: 'p-veto',
+          hybrid_mode_enabled: true,
+          pending_ai_revocations_seq: 1,
+          pending_ai_revocations: {
+            'p-veto': {
+              obligations: [
+                {
+                  id: 'ob-veto',
+                  gen: 1,
+                  kind: 'disable-seq',
+                  scope: 'all',
+                  allInstances: true,
+                  targetSns: [],
+                  clearedSns: label === 'filtered-true-with-cleared-c' ? ['sn-C'] : [],
+                  revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 },
+                  reason: 'test',
+                  createdAt: Date.now(),
+                },
+              ],
+            },
+          },
+          profiles: [{ id: 'p-veto', label: 'PVeto', backend: 'cnb', repo: 'acme/pveto', branch: 'main', port: 18866 }],
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify(listResp) };
+          if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-v', modeEpoch: 1 } }) };
+          if (u.endsWith('/chat/config') && req.method === 'POST') {
+            revokedSns.push(u);
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-v', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+      const rV = await rpcOf(hVeto, 'ui/sync_hybrid_and_ai', { profile: 'p-veto', syncMode: false, syncAi: false });
+      assert.equal(rV.ok, true);
+      assert.equal(rV.result.ok, false, `[${label}] MUST fail coverageComplete`);
+      assert.ok(hVeto.getKv().pending_ai_revocations['p-veto'], `[${label}] MUST veto settlement and keep pending`);
+      if (label === 'duplicate-sn-conflict') {
+        assert.equal(revokedSns.some((u) => u.includes('biz-dup')), false, 'Conflicting duplicate SN MUST NOT be revoked');
+        assert.equal(hVeto.getKv().pending_ai_revocations['p-veto'].obligations[0].clearedSns.includes('sn-dup'), false, 'Conflicting duplicate SN MUST NOT enter clearedSns');
+      }
+    }
+
+    // ---- 4a-iii (P0-5): GitHub Archived stays offline (vetoes settlement!), Deleted is terminal (allows settlement!) ----
+    for (const [ghState, shouldSettle] of [
+      ['Archived', false],
+      ['Deleted', true],
+    ]) {
+      const hGhState = createBrainHarness({
+        kvInitial: {
+          default_backend: 'github',
+          defaultProfileId: 'p-ghst',
+          hybrid_mode_enabled: true,
+          pending_ai_revocations_seq: 1,
+          pending_ai_revocations: {
+            'p-ghst': {
+              obligations: [
+                {
+                  id: 'ob-ghst',
+                  gen: 1,
+                  kind: 'disable-seq',
+                  scope: 'all',
+                  allInstances: true,
+                  targetSns: [],
+                  clearedSns: [],
+                  revokeFence: { mode: 'disable-seq', maxHostInjectSeq: 1 },
+                  reason: 'test',
+                  createdAt: Date.now(),
+                },
+              ],
+            },
+          },
+          profiles: [{ id: 'p-ghst', label: 'PGhSt', backend: 'github', repo: 'octo/ghst', branch: 'main', port: 18866 }],
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          if (u.startsWith('https://api.github.com/repos/octo/ghst/codespaces')) {
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                total_count: 2,
+                codespaces: [
+                  { name: 'cs-live', state: 'Available', git_status: { ref: 'main' }, repository: { full_name: 'octo/ghst' } },
+                  { name: 'cs-other', state: ghState, git_status: { ref: 'main' }, repository: { full_name: 'octo/ghst' } },
+                ],
+              }),
+            };
+          }
+          if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-gh', modeEpoch: 1 } }) };
+          if (u.endsWith('/chat/config') && req.method === 'POST') {
+            return { ok: true, status: 200, body: JSON.stringify({ ok: true, cleared: true, watermarkRecorded: true, modeBootId: 'b-gh', modeEpoch: 2, persistence: { mode: 'memory', persisted: false } }) };
+          }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+      await rpcOf(hGhState, 'ui/sync_hybrid_and_ai', { profile: 'p-ghst', syncMode: false, syncAi: false });
+      if (shouldSettle) {
+        assert.equal(hGhState.getKv().pending_ai_revocations['p-ghst'], undefined, `GitHub ${ghState} is terminal and MUST allow settlement`);
+      } else {
+        assert.ok(hGhState.getKv().pending_ai_revocations['p-ghst'], `GitHub ${ghState} MUST stay offline and veto settlement`);
+      }
+    }
+
+    // ---- 4b (P0-3): Dual-layer mixed-param rejection (worker.cjs AND vault-provider.cjs) with 0 writes ----
+    await vaultMod.setChatApiKey({ pluginHome: tmpHome, scope: 'default', provider: 'deepseek', apiKey: 'sk-intact-mixed-param-guard', expectedClearSeq: 0, minKeyGen: 0, keyGen: 1, saveOpId: 'mix-init-1' });
+    for (const [k, v] of [
+      ['expectedClearSeq', 0],
+      ['keyGen', 1],
+      ['saveOpId', 's-1'],
+      ['apiKey', 'sk-bad'],
+      ['value', 'sk-bad'],
+      ['secret', 'sk-bad'],
+      ['provider', 'deepseek'],
+      ['baseUrl', 'https://api.deepseek.com/v1'],
+      ['model', 'deepseek-chat'],
+      ['chatConfig', {}],
+    ]) {
+      const badClear = { pluginHome: tmpHome, scope: 'default', clearSeq: 1, minKeyGen: 1, [k]: v };
+      await assert.rejects(
+        () => workerMod.handleRpcMethod('vault/clear_chat_api_key', badClear, {}, { fromStdio: false }),
+        (err) => err?.code === 'INVALID_CHAT_KEY_PARAMS',
+        `worker clear_chat_api_key MUST reject mixed param ${k}`,
+      );
+      await assert.rejects(
+        () => vaultMod.clearChatApiKey(badClear),
+        (err) => err?.code === 'INVALID_CHAT_KEY_PARAMS',
+        `vault-provider clearChatApiKey MUST reject mixed param ${k}`,
+      );
+    }
+    for (const badSet of [
+      { pluginHome: tmpHome, scope: 'default', provider: 'deepseek', apiKey: 'sk-bad-set', expectedClearSeq: 0, minKeyGen: 0, keyGen: 2, saveOpId: 'mix-set-1', clearSeq: 1 },
+      { pluginHome: tmpHome, scope: 'default', provider: 'deepseek', apiKey: 'sk-bad-set', expectedClearSeq: 0, minKeyGen: 0, keyGen: 2, saveOpId: 'mix-set-2', clearSeq: undefined },
+    ]) {
+      await assert.rejects(
+        () => workerMod.handleRpcMethod('vault/set_chat_api_key', badSet, {}, { fromStdio: false }),
+        (err) => err?.code === 'INVALID_CHAT_KEY_PARAMS',
+        'worker set_chat_api_key MUST reject own-property clearSeq',
+      );
+      await assert.rejects(
+        () => vaultMod.setChatApiKey(badSet),
+        (err) => err?.code === 'INVALID_CHAT_KEY_PARAMS',
+        'vault-provider setChatApiKey MUST reject own-property clearSeq',
+      );
+    }
+    const statusAfterMix = await vaultMod.getChatApiKeyStatus({ pluginHome: tmpHome, scope: 'default' });
+    assert.equal(statusAfterMix.configured, true, 'Mixed-param rejections MUST execute 0 writes and leave existing key intact');
+    assert.equal(statusAfterMix.keyGen, 1);
+
+    // ---- 4c (P0-3): Corrupt pendingClear (0, "1", ahead of gate, mismatched minKeyGen) rejected at BOTH layers with 0 KV writes, 0 Worker calls, raw value preserved verbatim ----
+    for (const [label, rawPc] of [
+      ['zero-clearSeq', { clearSeq: 0, minKeyGen: 2 }],
+      ['string-clearSeq', { clearSeq: '1', minKeyGen: 2 }],
+      ['ahead-clearSeq', { clearSeq: 5, minKeyGen: 5 }],
+      ['mismatched-minKeyGen', { clearSeq: 1, minKeyGen: 9 }],
+    ]) {
+      let kvPutsPc = 0;
+      let workerCallsPc = 0;
+      const hPc = createBrainHarness({
+        kvInitial: {
+          default_backend: 'cnb',
+          defaultProfileId: 'p-pc',
+          global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+          ai_key_push_gates: {
+            default: {
+              clearSeq: 1,
+              minKeyGen: 2,
+              nextIssuedKeyGen: 2,
+              lastVerifiedKeyGen: 1,
+              blocked: true,
+              pendingClear: structuredClone(rawPc),
+            },
+          },
+          profiles: [],
+        },
+        kvFetchOverride: async (init) => {
+          if (init.method === 'PUT') kvPutsPc += 1;
+          return null;
+        },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/clear_chat_api_key' || req.method === 'vault/set_chat_api_key') {
+            workerCallsPc += 1;
+          }
+          return { ok: true, result: { ok: true } };
+        },
+      });
+      const rPc = await rpcOf(hPc, 'ui/save_ai_config', {
+        global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat' },
+        apiKey: 'sk-should-not-write-pc-corrupt',
+      });
+      assert.equal(rPc.ok, false, `[${label}] MUST fail`);
+      assert.equal(rPc.errorCode, 'PENDING_CLEAR_CORRUPT', `[${label}] MUST reject with PENDING_CLEAR_CORRUPT`);
+      assert.equal(kvPutsPc, 0, `[${label}] MUST execute 0 PUT /kv`);
+      assert.equal(workerCallsPc, 0, `[${label}] MUST execute 0 Worker clear/set calls`);
+      assert.deepEqual(hPc.getKv().ai_key_push_gates.default.pendingClear, rawPc, `[${label}] MUST preserve raw pendingClear verbatim`);
+    }
+
+    // ---- 4d (P1-3): errors:[] + non-empty value at valueJsonPath or top-level throws VAULT_CORRUPT_SECRET (local-http & exec-bridge) ----
+    let http4dStatus = 404;
+    let http4dBody = {};
+    const srv4d = http.createServer((req, res) => {
+      res.writeHead(http4dStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(http4dBody));
+    });
+    await new Promise((r) => srv4d.listen(0, '127.0.0.1', r));
+    const port4d = srv4d.address().port;
+    const prevTok4d = process.env.CD_V510_4D_TOK;
+    process.env.CD_V510_4D_TOK = 'tok-4d';
+    try {
+      await vaultMod.initVaultScope({
+        pluginHome: tmpHome,
+        scope: 'g4d-http',
+        mode: 'local-http',
+        endpoint: `http://127.0.0.1:${port4d}`,
+        valueJsonPath: 'nested.secret.val',
+        tokenEnv: 'CD_V510_4D_TOK',
+        createOnly: true,
+      });
+      const prov4d = vaultMod.createVaultProvider({ pluginHome: tmpHome, scope: 'g4d-http' });
+      for (const [st, payload] of [
+        [404, { errors: [], nested: { secret: { val: 'sk-404-path' } } }],
+        [404, { errors: [], value: 'sk-404-top' }],
+        [200, { errors: [], found: false, nested: { secret: { val: 'sk-200-path' } } }],
+        [200, { errors: [], found: false, value: 'sk-200-top' }],
+      ]) {
+        http4dStatus = st;
+        http4dBody = payload;
+        await assert.rejects(
+          () => prov4d.readSecretStrict('chat_api_key_bundle'),
+          (err) => err?.code === 'VAULT_CORRUPT_SECRET',
+          `local-http HTTP ${st} errors:[] with non-empty value MUST throw VAULT_CORRUPT_SECRET`,
+        );
+      }
+
+      // exec-bridge errors:[] + non-empty value -> VAULT_CORRUPT_SECRET
+      const eb4dScript = path.join(tmpHome, 'eb-4d.js');
+      fs.writeFileSync(
+        eb4dScript,
+        `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ ok: true, found: false, errors: [], value: "sk-eb-contradict" }));\n`,
+        { mode: 0o700 },
+      );
+      const eb4dDir = path.join(tmpHome, 'vaults', 'g4d-eb');
+      fs.mkdirSync(eb4dDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        path.join(eb4dDir, 'provider.json'),
+        JSON.stringify({ schemaVersion: 1, scope: 'g4d-eb', provider: 'local-vault', mode: 'exec-bridge', enabled: true, allowedCommands: [eb4dScript], command: eb4dScript }),
+        { mode: 0o600 },
+      );
+      const eb4dProv = vaultMod.createVaultProvider({ pluginHome: tmpHome, scope: 'g4d-eb' });
+      await assert.rejects(
+        () => eb4dProv.readSecretStrict('chat_api_key_bundle'),
+        (err) => err?.code === 'VAULT_CORRUPT_SECRET',
+        'exec-bridge found:false + errors:[] + non-empty value MUST throw VAULT_CORRUPT_SECRET',
+      );
+    } finally {
+      srv4d.close();
+      if (prevTok4d === undefined) delete process.env.CD_V510_4D_TOK;
+      else process.env.CD_V510_4D_TOK = prevTok4d;
+    }
+
+    // ---- 4e (P2): cloud 503 dual-count, 412 CAS conflict, all 3 clear entries & pendingClear replay incomplete receipt ----
+    // 4e-i: cloud 503 dual-count (failedRevocations AND failedInstances) + opUp cloud revoke 503 (0 /runtime/mode -> cloud)
+    {
+      let cloudModePosts = 0;
+      const h503 = createBrainHarness({
+        kvInitial: {
+          default_backend: 'cnb',
+          defaultProfileId: 'p-503',
+          hybrid_mode_enabled: true,
+          profiles: [{ id: 'p-503', label: 'P503', backend: 'cnb', repo: 'acme/p503', branch: 'main', port: 18866 }],
+        },
+        fetchHandler: async (req) => {
+          const u = String(req.url || '');
+          const m = String(req.method || 'GET').toUpperCase();
+          if (u === 'https://api.cnb.cool/acme/p503') return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private' }) };
+          if (u.startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-503', slug: 'acme/p503', branch: 'main', status: 'running', business_id: 'biz-503' }], total: 1, has_more: false }) };
+          if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+          if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 1 } }) };
+          if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'tk-503', viewerPath: '/viewer?ticket=tk-503' }) };
+          if (u.endsWith('/runtime/mode') && m === 'GET') return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', scopedHostKeyFence: true, monotonicRevokeWatermarks: true, modeBootId: 'b-503', modeEpoch: 1 } }) };
+          if (u.endsWith('/chat/config') && m === 'POST') return { ok: false, status: 503, body: JSON.stringify({ ok: false, error: 'gw 503' }) };
+          if (u.endsWith('/runtime/mode') && m === 'POST') { cloudModePosts += 1; return { ok: true, status: 200, body: '{}' }; }
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+      const r503Pref = await rpcOf(h503, 'ui/update_preferences', { hybrid_mode_enabled: false });
+      assert.equal(r503Pref.ok, true);
+      assert.equal(r503Pref.result.revocation.ok, false);
+      assert.equal(r503Pref.result.revocation.failedRevocations.length, 1, 'cloud 503 MUST record failedRevocations');
+      assert.equal(r503Pref.result.failedInstances.length, 1, 'cloud 503 MUST dual-count in failedInstances');
+      assert.equal(cloudModePosts, 0);
+      const r503Up = await h503.callTool('clouddive_up', { profile: 'p-503', openViewer: false });
+      assert.equal(r503Up.resMsg.ok, true);
+      assert.equal(r503Up.resMsg.result.runtimeModeSynced, false);
+      assert.equal(r503Up.resMsg.result.runtimeModeCode, 'REVOCATION_FAILED');
+      assert.equal(cloudModePosts, 0, 'opUp cloud revoke 503 MUST keep memory-only locked with 0 POST /runtime/mode -> cloud');
+    }
+
+    // 4e-ii: HTTP 412 CAS conflict -> KV_WRITE_CONFLICT & cleanly commits/releases KV lock (next write succeeds!)
+    {
+      let return412 = true;
+      const h412 = createBrainHarness({
+        strictKvLock: true,
+        kvInitial: { _kvRev: 2, default_backend: 'cnb', auto_overlay: true, profiles: [] },
+        kvFetchOverride: async (init) => {
+          if (init.method === 'PUT' && return412) {
+            return412 = false;
+            return { ok: false, status: 412, json: async () => ({ error: 'precondition failed' }) };
+          }
+          return null;
+        },
+        nodeHandler: async (req) => {
+          try {
+            const r = await workerMod.handleRpcMethod(req.method, { ...(req.params || {}), pluginHome: tmpHome }, {}, { fromStdio: false });
+            return { ok: true, result: r };
+          } catch (err) {
+            return { ok: false, errorCode: err?.code || 'ERR', message: err.message };
+          }
+        },
+      });
+      const r412 = await rpcOf(h412, 'ui/update_preferences', { auto_overlay: false });
+      assert.equal(r412.ok, false);
+      assert.equal(r412.errorCode, 'KV_WRITE_CONFLICT');
+      assert.equal((await vaultMod.inspectKvLock({ pluginHome: tmpHome })).locked, false, '412 conflict MUST commit pendingPut and release KV lock cleanly');
+      const r412Next = await rpcOf(h412, 'ui/update_preferences', { auto_overlay: false });
+      assert.equal(r412Next.ok, true, 'Subsequent write after 412 MUST succeed');
+    }
+
+    // 4e-iii: All 3 clear entries reject incomplete Worker receipt AND pendingClear replay rejects incomplete receipt without unblocking!
+    for (const [label, method, params, scope, isIso] of [
+      ['ui/clear_ai_key', 'ui/clear_ai_key', { scope: 'default' }, 'default', false],
+      ['ui/save_ai_config(clearApiKey)', 'ui/save_ai_config', { clearApiKey: true }, 'default', false],
+      ['ui/clear_scope_chat_api_key', 'ui/clear_scope_chat_api_key', { scope: 'iso-inc' }, 'iso-inc', true],
+    ]) {
+      const hInc = createBrainHarness({
+        kvInitial: {
+          default_backend: 'cnb',
+          defaultProfileId: 'p-inc',
+          hybrid_mode_enabled: true,
+          global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat', injectOnBoot: true },
+          profiles: [
+            isIso
+              ? { id: 'p-inc', label: 'PInc', backend: 'cnb', repo: 'acme/pinc', branch: 'main', port: 18866, vaultMode: 'isolated', vaultScope: scope, aiOverride: { mode: 'isolated-custom', provider: 'deepseek', model: 'deepseek-chat' } }
+              : { id: 'p-inc', label: 'PInc', backend: 'cnb', repo: 'acme/pinc', branch: 'main', port: 18866 },
+          ],
+        },
+        nodeHandler: async (req) => {
+          if (req.method === 'vault/clear_chat_api_key') {
+            // Incomplete receipt: clearVerified=false / wrong minKeyGen!
+            return { ok: true, result: { ok: true, scope, clearVerified: false, clearSeq: req.params.clearSeq, minKeyGen: 999 } };
+          }
+          if (req.method === 'vault/proxy_fetch') {
+            return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ list: [], total: 0, has_more: false }) } };
+          }
+          return { ok: true, result: { ok: true } };
+        },
+        fetchHandler: async (req) => {
+          if (String(req.url || '').startsWith('https://api.cnb.cool/workspace/list')) return { ok: true, status: 200, body: JSON.stringify({ list: [], total: 0, has_more: false }) };
+          return { ok: true, status: 200, body: '{}' };
+        },
+      });
+      const rInc = await rpcOf(hInc, method, params);
+      assert.equal(rInc.ok, false, `[${label}] incomplete clear receipt MUST fail`);
+      assert.equal(rInc.errorCode, 'VAULT_CLEAR_UNVERIFIED');
+      const gateAfter = hInc.getKv().ai_key_push_gates[scope];
+      assert.equal(gateAfter.blocked, true, `[${label}] gate MUST remain blocked`);
+      assert.ok(gateAfter.pendingClear && gateAfter.pendingClear.clearSeq === gateAfter.clearSeq, `[${label}] pendingClear MUST remain persisted`);
+
+      // Replay via new save when Worker STILL returns incomplete clear receipt -> MUST reject VAULT_CLEAR_UNVERIFIED, keep pendingClear & blocked=true!
+      const replaySave = await rpcOf(
+        hInc,
+        isIso ? 'ui/set_scope_chat_api_key' : 'ui/save_ai_config',
+        isIso
+          ? { scope, provider: 'deepseek', apiKey: 'sk-replay-blocked' }
+          : { global_ai: { enabled: true, provider: 'deepseek', model: 'deepseek-chat' }, apiKey: 'sk-replay-blocked' },
+      );
+      assert.equal(replaySave.ok, false, `[${label}] replay with incomplete receipt MUST fail`);
+      assert.equal(replaySave.errorCode, 'VAULT_CLEAR_UNVERIFIED');
+      assert.equal(hInc.getKv().ai_key_push_gates[scope].blocked, true);
+      assert.ok(hInc.getKv().ai_key_push_gates[scope].pendingClear, `[${label}] replay incomplete receipt MUST preserve pendingClear`);
     }
   } finally {
     if (prevHome === undefined) delete process.env.CLOUDDIVE_PLUGIN_HOME;

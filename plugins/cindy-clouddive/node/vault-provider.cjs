@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.9)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.10)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.9';
+const DEFAULT_PLUGIN_VERSION = '0.5.10';
 const FSYNC_UNSUPPORTED_CODES = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
@@ -1282,15 +1282,27 @@ function hasNonEmptyContradictorySecretValue(v) {
   return true;
 }
 
-function assertNoContradictoryNotFoundValue(data, valueJsonPath = 'data.data.value') {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-  if (data.found !== false) return;
+function hasContradictorySecretValue(data, valueJsonPath = 'data.data.value') {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const pathVal = valueJsonPath ? getDotPath(data, valueJsonPath) : undefined;
   const topVal = Object.prototype.hasOwnProperty.call(data, 'value') ? data.value : undefined;
-  if (hasNonEmptyContradictorySecretValue(pathVal) || hasNonEmptyContradictorySecretValue(topVal)) {
+  return hasNonEmptyContradictorySecretValue(pathVal) || hasNonEmptyContradictorySecretValue(topVal);
+}
+
+function assertNoContradictoryNotFoundValue(data, valueJsonPath = 'data.data.value', { isHttp404 = false } = {}) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const isEmptyErrors = Array.isArray(data.errors) && data.errors.length === 0;
+  const isNullData = Object.prototype.hasOwnProperty.call(data, 'data') && data.data === null;
+  const isNotFoundErrStr =
+    typeof data.error === 'string' && EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES.has(data.error.trim().toLowerCase());
+  const isNotFoundCodeStr =
+    typeof data.code === 'string' && EXPLICIT_LOCAL_HTTP_NOT_FOUND_CODES.has(data.code.trim().toLowerCase());
+  const claimsMissing = isHttp404 || data.found === false || isEmptyErrors || isNullData || isNotFoundErrStr || isNotFoundCodeStr;
+  if (!claimsMissing) return;
+  if (hasContradictorySecretValue(data, valueJsonPath)) {
     throw makeError(
       'VAULT_CORRUPT_SECRET',
-      `Local HTTP Vault returned contradictory payload: found=false with non-empty secret value at '${valueJsonPath}' or top-level 'value'.`,
+      `Local HTTP Vault returned contradictory missing/empty payload with non-empty secret value at '${valueJsonPath}' or top-level 'value'.`,
     );
   }
 }
@@ -1308,15 +1320,9 @@ function isExplicitLocalHttpNotFound(res, valueJsonPath = 'data.data.value') {
   const d = res.data;
   if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
 
-  // Reject any error/permission/route/auth diagnostic payloads even on HTTP 404!
+  // Reject any error/permission/route/auth diagnostic or contradictory value payloads even on HTTP 404!
   if (d.found === true) return false;
-  if (d.found === false) {
-    const pathVal = valueJsonPath ? getDotPath(d, valueJsonPath) : undefined;
-    const topVal = Object.prototype.hasOwnProperty.call(d, 'value') ? d.value : undefined;
-    if (hasNonEmptyContradictorySecretValue(pathVal) || hasNonEmptyContradictorySecretValue(topVal)) {
-      return false;
-    }
-  }
+  if (hasContradictorySecretValue(d, valueJsonPath)) return false;
   if (Array.isArray(d.errors) && d.errors.length > 0) return false;
   if (typeof d.message === 'string' && LOCAL_HTTP_FORBIDDEN_404_RE.test(d.message)) return false;
   if (typeof d.detail === 'string' && LOCAL_HTTP_FORBIDDEN_404_RE.test(d.detail)) return false;
@@ -1393,7 +1399,7 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
       timeoutMs,
     });
     if (res.status === 404) {
-      assertNoContradictoryNotFoundValue(res.data, valueJsonPath);
+      assertNoContradictoryNotFoundValue(res.data, valueJsonPath, { isHttp404: true });
       if (isExplicitLocalHttpNotFound(res, valueJsonPath)) return { state: 'missing' };
       throw makeError(
         'VAULT_HTTP_ERROR',
@@ -1544,7 +1550,7 @@ function createLocalHttpVaultProvider(cfg, { scope = DEFAULT_VAULT_SCOPE } = {})
         timeoutMs,
       });
       if (res.status === 404) {
-        assertNoContradictoryNotFoundValue(res.data, valueJsonPath);
+        assertNoContradictoryNotFoundValue(res.data, valueJsonPath, { isHttp404: true });
         if (!isExplicitLocalHttpNotFound(res, valueJsonPath)) {
           throw makeError(
             'VAULT_HTTP_ERROR',
@@ -1652,18 +1658,14 @@ function createExecBridgeVaultProvider(homePath, cfg, { scope = DEFAULT_VAULT_SC
     if (res.ok !== true) {
       throw makeError('VAULT_EXEC_ERROR', typeof res.error === 'string' && res.error ? res.error : `exec-bridge get('${k}') returned ok:false.`);
     }
-    if (res.found === false) {
-      const hasNonEmptyValue =
-        res.value !== undefined &&
-        res.value !== null &&
-        (typeof res.value !== 'string' || res.value.trim().length > 0);
-      if (hasNonEmptyValue) {
+    if (res.found === false || (Array.isArray(res.errors) && res.errors.length === 0)) {
+      if (hasContradictorySecretValue(res, cfg?.valueJsonPath || 'data.data.value')) {
         throw makeError(
           'VAULT_CORRUPT_SECRET',
-          `exec-bridge get('${k}') returned contradictory payload (found: false with non-empty value).`,
+          `exec-bridge get('${k}') returned contradictory missing/empty payload with non-empty value.`,
         );
       }
-      return { state: 'missing' };
+      if (res.found === false) return { state: 'missing' };
     }
     if (res.found === true && (res.value === null || res.value === undefined)) {
       throw makeError(
@@ -1672,6 +1674,12 @@ function createExecBridgeVaultProvider(homePath, cfg, { scope = DEFAULT_VAULT_SC
       );
     }
     if (res.value === null || res.value === undefined) {
+      if (hasContradictorySecretValue(res, cfg?.valueJsonPath || 'data.data.value')) {
+        throw makeError(
+          'VAULT_CORRUPT_SECRET',
+          `exec-bridge get('${k}') returned contradictory null top-level value with non-empty valueJsonPath.`,
+        );
+      }
       if (res.found === undefined) return { state: 'missing' };
       throw makeError(
         'VAULT_CORRUPT_SECRET',
@@ -2060,14 +2068,190 @@ async function withVaultScopeLock({ pluginHome, scope, opId = '', waitMs = 1500,
   }
 }
 
+const KV_CANCEL_SUBDIR = path.join(LOCKS_SUBDIR, '_kv_cancel');
+const KV_LOCK_MAX_ACQUIRE_MS = 15000;
+const KV_CANCEL_CLOCK_SKEW_SAFETY_MS = 5000;
+
+function resolveKvCancelDir(homeReal) {
+  resolveLocksDir(homeReal);
+  const { candidate } = resolveConfinedPluginPath(homeReal, KV_CANCEL_SUBDIR, { allowedSubdir: LOCKS_SUBDIR });
+  ensureDirStrict(candidate, 0o700);
+  return candidate;
+}
+
+function getKvCancelFilePath(homeReal, lockId) {
+  const cleanLockId = String(lockId || '').trim();
+  if (!cleanLockId) {
+    throw makeError('INVALID_ARGUMENT', 'lockId must be a non-empty string.');
+  }
+  const safePrefix = cleanLockId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'lock';
+  const digest = crypto.createHash('sha256').update(cleanLockId).digest('hex').slice(0, 16);
+  const rel = path.join(KV_CANCEL_SUBDIR, `${safePrefix}-${digest}.json`);
+  return resolveConfinedPluginPath(homeReal, rel, { allowedSubdir: LOCKS_SUBDIR }).candidate;
+}
+
+function isKvLockCancelledOnDisk(homeReal, lockId) {
+  const cleanLockId = String(lockId || '').trim();
+  if (!cleanLockId) return false;
+  const cancelPath = getKvCancelFilePath(homeReal, cleanLockId);
+  let lst;
+  try {
+    lst = fs.lstatSync(cancelPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV cancel file: ${cancelPath}`);
+  }
+  if (!lst.isFile()) return false;
+  try {
+    const doc = JSON.parse(fs.readFileSync(cancelPath, 'utf8'));
+    return Boolean(doc && doc.lockId === cleanLockId);
+  } catch {
+    // Fail-closed: corrupt cancel marker for this exact lockId is treated as cancelled
+    return true;
+  }
+}
+
+function pruneExpiredKvCancelFiles(pluginHomeOrReal, { now = Date.now() } = {}) {
+  const homePath = resolvePluginHomePath(pluginHomeOrReal);
+  if (!fs.existsSync(homePath)) return { ok: true, pruned: 0 };
+  const homeReal = fs.realpathSync(homePath);
+  const { candidate: cancelDir } = resolveConfinedPluginPath(homeReal, KV_CANCEL_SUBDIR, { allowedSubdir: LOCKS_SUBDIR });
+  if (!fs.existsSync(cancelDir)) return { ok: true, pruned: 0 };
+  const dirLst = fs.lstatSync(cancelDir);
+  if (dirLst.isSymbolicLink() || !dirLst.isDirectory()) return { ok: true, pruned: 0 };
+  let pruned = 0;
+  for (const name of fs.readdirSync(cancelDir)) {
+    if (!name.endsWith('.json')) continue;
+    const fp = path.join(cancelDir, name);
+    let lst;
+    try {
+      lst = fs.lstatSync(fp);
+    } catch {
+      continue;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) continue;
+    try {
+      const doc = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      // Only lazily prune files strictly past notAfter + clockSkewSafetyMs!
+      if (doc && typeof doc.expiresAt === 'number' && Number.isSafeInteger(doc.expiresAt) && doc.expiresAt < now) {
+        unlinkCheckedByIdentity(fp, lst.dev, lst.ino);
+        pruned += 1;
+      }
+    } catch {}
+  }
+  return { ok: true, pruned };
+}
+
+function writeKvCancelFileAtomic(homeReal, lockId, notAfter, { clockSkewSafetyMs = KV_CANCEL_CLOCK_SKEW_SAFETY_MS } = {}) {
+  resolveKvCancelDir(homeReal);
+  const cancelPath = getKvCancelFilePath(homeReal, lockId);
+  const skewMs =
+    typeof clockSkewSafetyMs === 'number' && Number.isSafeInteger(clockSkewSafetyMs) && clockSkewSafetyMs >= 0
+      ? clockSkewSafetyMs
+      : KV_CANCEL_CLOCK_SKEW_SAFETY_MS;
+  const expiresAt = notAfter + skewMs;
+  const doc = {
+    lockId,
+    notAfter,
+    clockSkewSafetyMs: skewMs,
+    expiresAt,
+    cancelledAt: Date.now(),
+    pid: process.pid,
+  };
+  writeFileAtomicStrict(cancelPath, `${JSON.stringify(doc, null, 2)}\n`, 0o600);
+  try {
+    pruneExpiredKvCancelFiles(homeReal);
+  } catch {}
+  return { cancelPath, expiresAt };
+}
+
+function atomicUpdateKvLockFile(lockPath, { lockId, dev = undefined, ino = undefined, _testHooks = null } = {}, mutateFn) {
+  let cur1;
+  try {
+    cur1 = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw makeError('KV_LOCK_MISSING', `KV lock file missing during atomic update: ${path.basename(lockPath)}`);
+    }
+    throw err;
+  }
+  if (cur1.isSymbolicLink()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV lock file: ${lockPath}`);
+  }
+  if (!cur1.isFile()) {
+    throw makeError('KV_LOCK_INVALID', `KV lock path is not a regular file: ${path.basename(lockPath)}`);
+  }
+  if (dev !== undefined && ino !== undefined) {
+    if (Number(cur1.dev) !== Number(dev) || Number(cur1.ino) !== Number(ino)) {
+      throw makeError('KV_LOCK_IDENTITY_MISMATCH', 'KV lock file identity (dev/ino) changed before update.');
+    }
+  }
+  let existing;
+  try {
+    existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    throw makeError('KV_LOCK_CORRUPT', 'KV lock file JSON is corrupt.');
+  }
+  if (!existing || existing.lockId !== lockId) {
+    throw makeError('KV_LOCK_MISMATCH', `KV lockId mismatch (expected '${lockId}', got '${existing?.lockId || ''}').`);
+  }
+  if (existing.pid !== process.pid) {
+    throw makeError('KV_LOCK_PID_MISMATCH', `KV lock pid mismatch (expected ${process.pid}, got ${existing.pid}).`);
+  }
+  const nextDoc = mutateFn(existing);
+  const parent = path.dirname(lockPath);
+  const tmpPath = path.join(parent, `_kv.lock.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
+  let fd = -1;
+  let tmpStat = null;
+  try {
+    fd = fs.openSync(tmpPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    tmpStat = fs.fstatSync(fd);
+    writeAllSync(fd, `${JSON.stringify(nextDoc)}\n`, { _testHooks: _testHooks?.kvLockWrite || _testHooks, context: { lockPath, tmpPath } });
+    fsyncStrict(fd, { _testHooks: _testHooks?.kvLockWrite || _testHooks, context: { lockPath, tmpPath } });
+    if (process.platform !== 'win32') {
+      try { fs.fchmodSync(fd, 0o600); } catch {}
+    }
+    fs.closeSync(fd);
+    fd = -1;
+
+    const cur2 = fs.lstatSync(lockPath);
+    if (
+      cur2.isSymbolicLink() ||
+      !cur2.isFile() ||
+      Number(cur2.dev) !== Number(cur1.dev) ||
+      Number(cur2.ino) !== Number(cur1.ino)
+    ) {
+      throw makeError('KV_LOCK_IDENTITY_MISMATCH', 'KV lock file identity changed concurrently during atomic update.');
+    }
+    fs.renameSync(tmpPath, lockPath);
+    tmpStat = fs.lstatSync(lockPath);
+    return { doc: nextDoc, dev: Number(tmpStat.dev), ino: Number(tmpStat.ino) };
+  } catch (err) {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (tmpStat && fs.existsSync(tmpPath)) {
+      unlinkCheckedByIdentity(tmpPath, tmpStat.dev, tmpStat.ino);
+    }
+    throw err;
+  }
+}
+
 async function acquireKvLock({
   pluginHome,
   waitMs = 5000,
   lockId = '',
   clientId = '',
+  notAfter = undefined,
   casSupported = false,
   _testHooks = null,
 } = {}) {
+  if (typeof notAfter !== 'number' || !Number.isSafeInteger(notAfter) || notAfter <= 0) {
+    throw makeError('INVALID_ARGUMENT', 'acquireKvLock requires a positive safe integer notAfter deadline timestamp.');
+  }
   const homePath = resolvePluginHomePath(pluginHome);
   const homeReal = fs.existsSync(homePath)
     ? fs.realpathSync(homePath)
@@ -2077,10 +2261,28 @@ async function acquireKvLock({
   const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
   const myLockId = String(lockId || '').trim().slice(0, 128) || crypto.randomUUID();
   const myClientId = String(clientId || '').trim().slice(0, 128);
-  const deadline = Date.now() + Math.max(0, Number(waitMs) || 5000);
+  const boundedWaitMs = Math.max(0, Math.min(KV_LOCK_MAX_ACQUIRE_MS, Number(waitMs) || 5000));
+  const softDeadline = Math.min(notAfter, Date.now() + boundedWaitMs);
+
+  // Entry gate: check absolute notAfter deadline & cross-Worker disk cancel file BEFORE any attempt!
+  if (Date.now() > notAfter) {
+    throw makeError('KV_LOCK_REQUEST_EXPIRED', `KV lock acquire request '${myLockId}' expired past notAfter (${notAfter}).`);
+  }
+  if (isKvLockCancelledOnDisk(homeReal, myLockId)) {
+    throw makeError('KV_LOCK_CANCELLED', `KV lock acquire request '${myLockId}' was cancelled on disk.`);
+  }
+
   let attempt = 0;
 
   while (true) {
+    // Per-retry gate: check absolute notAfter & cross-Worker disk cancel file BEFORE attempting lock creation!
+    if (Date.now() > notAfter) {
+      throw makeError('KV_LOCK_REQUEST_EXPIRED', `KV lock acquire request '${myLockId}' expired past notAfter (${notAfter}).`);
+    }
+    if (isKvLockCancelledOnDisk(homeReal, myLockId)) {
+      throw makeError('KV_LOCK_CANCELLED', `KV lock acquire request '${myLockId}' was cancelled on disk.`);
+    }
+
     attempt += 1;
     let fd = -1;
     let st = null;
@@ -2094,6 +2296,9 @@ async function acquireKvLock({
         ...(myClientId ? { clientId: myClientId } : {}),
         pid: process.pid,
         acquiredAt: now,
+        notAfter,
+        pendingPut: null,
+        quarantined: false,
       })}\n`;
       writeAllSync(fd, payload, { _testHooks: _testHooks?.kvLockWrite || _testHooks, context: { lockPath } });
       fsyncStrict(fd, { _testHooks: _testHooks?.kvLockWrite || _testHooks, context: { lockPath } });
@@ -2105,7 +2310,33 @@ async function acquireKvLock({
       const dev = Number(st.dev);
       const ino = Number(st.ino);
       st = null;
-      return { ok: true, lockId: myLockId, ...(myClientId ? { clientId: myClientId } : {}), pid: process.pid, acquiredAt: now, dev, ino, lockPath };
+
+      if (typeof _testHooks?.afterLockCreated === 'function') {
+        await _testHooks.afterLockCreated({ lockPath, lockId: myLockId, dev, ino });
+      }
+
+      // Post-create gate BEFORE returning: if notAfter expired or cancel file landed right as we created the lock,
+      // immediately self-unlink by verified (dev, ino) and reject!
+      if (Date.now() > notAfter) {
+        unlinkCheckedByIdentity(lockPath, dev, ino);
+        throw makeError('KV_LOCK_REQUEST_EXPIRED', `KV lock acquire request '${myLockId}' expired before return; self-released.`);
+      }
+      if (isKvLockCancelledOnDisk(homeReal, myLockId)) {
+        unlinkCheckedByIdentity(lockPath, dev, ino);
+        throw makeError('KV_LOCK_CANCELLED', `KV lock acquire request '${myLockId}' was cancelled on disk; self-released.`);
+      }
+
+      return {
+        ok: true,
+        lockId: myLockId,
+        ...(myClientId ? { clientId: myClientId } : {}),
+        pid: process.pid,
+        acquiredAt: now,
+        notAfter,
+        dev,
+        ino,
+        lockPath,
+      };
     } catch (err) {
       if (fd >= 0) {
         try { fs.closeSync(fd); } catch {}
@@ -2116,6 +2347,7 @@ async function acquireKvLock({
       if (!err || err.code !== 'EEXIST') throw err;
       let reclaimed = false;
       let orphanedDeadHolder = null;
+      let quarantinedHolder = null;
       let lst = null;
       try {
         lst = fs.lstatSync(lockPath);
@@ -2131,12 +2363,26 @@ async function acquireKvLock({
         try {
           existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
         } catch {}
-        // NEVER steal a live holder lock based on wall-clock TTL/age!
-        // Only examine reclamation if the recorded holder PID is confirmed dead (ESRCH).
         const deadOtherPid = Boolean(
           existing && Number.isInteger(existing.pid) && existing.pid !== process.pid && isPidDead(existing.pid),
         );
-        if (deadOtherPid) {
+        // Strictly distinguish normal in-flight PUT (pendingPut && pid alive && !quarantined) vs quarantined/dead-mid-PUT:
+        //   - quarantined === true OR (pendingPut && holder PID dead) -> IMMEDIATELY fail KV_LOCK_QUARANTINED_PUT_UNKNOWN!
+        //   - pendingPut && holder PID alive && quarantined !== true -> NORMAL IN-FLIGHT PUT -> bounded backoff wait (NEVER steal/quarantine)!
+        if (existing && (existing.quarantined === true || (existing.pendingPut && deadOtherPid))) {
+          quarantinedHolder = {
+            pid: existing.pid,
+            lockId: existing.lockId || '',
+            clientId: existing.clientId || '',
+            writeId: existing.pendingPut?.writeId || '',
+            expectedRev: existing.pendingPut?.expectedRev,
+            previousRev: existing.pendingPut?.previousRev,
+            quarantined: Boolean(existing.quarantined),
+            deadHolder: deadOtherPid,
+          };
+        } else if (existing?.pendingPut) {
+          // Normal in-flight PUT with live holder PID: fall through to bounded backoff wait until release or notAfter!
+        } else if (deadOtherPid) {
           if (casSupported === true) {
             const verifySt = fs.lstatSync(lockPath);
             if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(lst.dev) && Number(verifySt.ino) === Number(lst.ino)) {
@@ -2155,6 +2401,13 @@ async function acquireKvLock({
           }
         }
       }
+      if (quarantinedHolder) {
+        throw makeError(
+          'KV_LOCK_QUARANTINED_PUT_UNKNOWN',
+          `Cross-VM KV lock is quarantined due to an unknown PUT /kv outcome (lockId=${quarantinedHolder.lockId || 'unknown'}, writeId=${quarantinedHolder.writeId || 'unknown'}, pid=${quarantinedHolder.pid}); reconcile via vault/reconcile_kv_quarantine or explicit vault/force_recover_kv_lock.`,
+          { quarantinedLock: quarantinedHolder },
+        );
+      }
       if (orphanedDeadHolder) {
         throw makeError(
           'KV_LOCK_ORPHANED_REQUIRES_RECOVERY',
@@ -2163,13 +2416,235 @@ async function acquireKvLock({
         );
       }
       if (reclaimed) continue;
-      if (Date.now() >= deadline) {
+      const nowMs = Date.now();
+      if (nowMs > notAfter) {
+        throw makeError('KV_LOCK_REQUEST_EXPIRED', `KV lock acquire request '${myLockId}' expired past notAfter (${notAfter}) while waiting for active holder.`);
+      }
+      if (nowMs >= softDeadline) {
         throw makeError('VAULT_KV_LOCK_BUSY', 'Cross-VM KV mutex lock timed out while waiting for active holder; retry shortly.');
       }
-      const delayMs = Math.min(35, 5 + attempt * 2);
+      const delayMs = Math.min(35, 5 + attempt * 2, Math.max(1, notAfter - nowMs));
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
+}
+
+async function beginKvPut({
+  pluginHome,
+  lockId = '',
+  writeId = '',
+  expectedRev = undefined,
+  previousRev = undefined,
+  dev = undefined,
+  ino = undefined,
+  _testHooks = null,
+} = {}) {
+  const cleanLockId = String(lockId || '').trim();
+  const cleanWriteId = String(writeId || '').trim();
+  if (!cleanLockId || !cleanWriteId) {
+    throw makeError('INVALID_ARGUMENT', 'beginKvPut requires non-empty lockId and writeId.');
+  }
+  if (typeof expectedRev !== 'number' || !Number.isSafeInteger(expectedRev) || expectedRev < 0) {
+    throw makeError('INVALID_ARGUMENT', 'beginKvPut requires non-negative safe integer expectedRev.');
+  }
+  if (typeof previousRev !== 'number' || !Number.isSafeInteger(previousRev) || previousRev < 0) {
+    throw makeError('INVALID_ARGUMENT', 'beginKvPut requires non-negative safe integer previousRev.');
+  }
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) throw makeError('KV_LOCK_MISSING', 'Plugin home missing for beginKvPut.');
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+
+  const updated = atomicUpdateKvLockFile(lockPath, { lockId: cleanLockId, dev, ino, _testHooks }, (existing) => {
+    if (existing.quarantined === true) {
+      throw makeError('KV_LOCK_QUARANTINED_PUT_UNKNOWN', 'Cannot begin PUT on a quarantined KV lock.');
+    }
+    if (existing.pendingPut) {
+      throw makeError('KV_LOCK_HAS_PENDING_PUT', `KV lock already has an uncleared pendingPut (writeId=${existing.pendingPut.writeId || 'unknown'}).`);
+    }
+    return {
+      ...existing,
+      quarantined: false,
+      pendingPut: {
+        writeId: cleanWriteId,
+        expectedRev,
+        previousRev,
+        startedAt: Date.now(),
+        quarantined: false,
+      },
+    };
+  });
+  return {
+    ok: true,
+    lockId: cleanLockId,
+    writeId: cleanWriteId,
+    expectedRev,
+    previousRev,
+    dev: updated.dev,
+    ino: updated.ino,
+  };
+}
+
+async function commitKvPut({
+  pluginHome,
+  lockId = '',
+  writeId = '',
+  expectedRev = undefined,
+  dev = undefined,
+  ino = undefined,
+  _testHooks = null,
+} = {}) {
+  const cleanLockId = String(lockId || '').trim();
+  const cleanWriteId = String(writeId || '').trim();
+  if (!cleanLockId || !cleanWriteId) {
+    throw makeError('INVALID_ARGUMENT', 'commitKvPut requires non-empty lockId and writeId.');
+  }
+  if (typeof expectedRev !== 'number' || !Number.isSafeInteger(expectedRev) || expectedRev < 0) {
+    throw makeError('INVALID_ARGUMENT', 'commitKvPut requires non-negative safe integer expectedRev.');
+  }
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) throw makeError('KV_LOCK_MISSING', 'Plugin home missing for commitKvPut.');
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+
+  const updated = atomicUpdateKvLockFile(lockPath, { lockId: cleanLockId, dev, ino, _testHooks }, (existing) => {
+    if (!existing.pendingPut || existing.pendingPut.writeId !== cleanWriteId || existing.pendingPut.expectedRev !== expectedRev) {
+      throw makeError(
+        'KV_PENDING_PUT_MISMATCH',
+        `commitKvPut mismatch (expected writeId=${cleanWriteId}@rev=${expectedRev}, got ${existing.pendingPut?.writeId || 'none'}@${existing.pendingPut?.expectedRev}).`,
+      );
+    }
+    return {
+      ...existing,
+      pendingPut: null,
+      quarantined: false,
+    };
+  });
+  return {
+    ok: true,
+    committed: true,
+    lockId: cleanLockId,
+    writeId: cleanWriteId,
+    expectedRev,
+    dev: updated.dev,
+    ino: updated.ino,
+  };
+}
+
+async function quarantineKvPut({
+  pluginHome,
+  lockId = '',
+  writeId = '',
+  expectedRev = undefined,
+  previousRev = undefined,
+  dev = undefined,
+  ino = undefined,
+  reason = 'put-outcome-unknown',
+  _testHooks = null,
+} = {}) {
+  const cleanLockId = String(lockId || '').trim();
+  const cleanWriteId = String(writeId || '').trim();
+  if (!cleanLockId || !cleanWriteId) {
+    throw makeError('INVALID_ARGUMENT', 'quarantineKvPut requires non-empty lockId and writeId.');
+  }
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) throw makeError('KV_LOCK_MISSING', 'Plugin home missing for quarantineKvPut.');
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+
+  const updated = atomicUpdateKvLockFile(lockPath, { lockId: cleanLockId, dev, ino, _testHooks }, (existing) => {
+    if (existing.pendingPut && existing.pendingPut.writeId !== cleanWriteId) {
+      throw makeError('KV_PENDING_PUT_MISMATCH', `quarantineKvPut writeId mismatch (expected '${cleanWriteId}', got '${existing.pendingPut.writeId}').`);
+    }
+    const now = Date.now();
+    const prevPending = existing.pendingPut || {
+      writeId: cleanWriteId,
+      expectedRev: Number.isSafeInteger(expectedRev) ? expectedRev : 0,
+      previousRev: Number.isSafeInteger(previousRev) ? previousRev : 0,
+      startedAt: now,
+    };
+    return {
+      ...existing,
+      quarantined: true,
+      quarantinedAt: now,
+      pendingPut: {
+        ...prevPending,
+        writeId: cleanWriteId,
+        quarantined: true,
+        quarantinedAt: now,
+        reason: String(reason || 'put-outcome-unknown').slice(0, 160),
+      },
+    };
+  });
+  return {
+    ok: true,
+    quarantined: true,
+    lockId: cleanLockId,
+    writeId: cleanWriteId,
+    dev: updated.dev,
+    ino: updated.ino,
+  };
+}
+
+async function reconcileKvQuarantine({
+  pluginHome,
+  lockId = '',
+  writeId = '',
+  observedRev = undefined,
+  observedWriteId = '',
+} = {}) {
+  const cleanLockId = String(lockId || '').trim();
+  const cleanWriteId = String(writeId || '').trim();
+  const cleanObsWriteId = String(observedWriteId || '').trim();
+  if (!cleanLockId || !cleanWriteId || !cleanObsWriteId) {
+    throw makeError('INVALID_ARGUMENT', 'reconcileKvQuarantine requires non-empty lockId, writeId, and observedWriteId.');
+  }
+  if (typeof observedRev !== 'number' || !Number.isSafeInteger(observedRev) || observedRev < 0) {
+    throw makeError('INVALID_ARGUMENT', 'reconcileKvQuarantine requires non-negative safe integer observedRev.');
+  }
+  const homePath = resolvePluginHomePath(pluginHome);
+  if (!fs.existsSync(homePath)) return { ok: true, reconciled: false, released: false };
+  const homeReal = fs.realpathSync(homePath);
+  const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
+  const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
+  let cur;
+  try {
+    cur = fs.lstatSync(lockPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { ok: true, reconciled: false, released: false };
+    throw err;
+  }
+  if (cur.isSymbolicLink()) {
+    throw makeError('VAULT_SYMLINK_FORBIDDEN', `Refusing symlink KV lock file: ${lockPath}`);
+  }
+  if (!cur.isFile()) return { ok: true, reconciled: false, released: false };
+  let existing = null;
+  try {
+    existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    throw makeError('KV_LOCK_CORRUPT', 'Cannot reconcile corrupt KV lock file.');
+  }
+  if (!existing || existing.lockId !== cleanLockId) {
+    throw makeError('KV_QUARANTINE_RECONCILE_MISMATCH', `KV lockId mismatch during quarantine reconcile (expected '${cleanLockId}', got '${existing?.lockId || ''}').`);
+  }
+  if (!existing.pendingPut || existing.pendingPut.writeId !== cleanWriteId) {
+    throw makeError('KV_QUARANTINE_RECONCILE_MISMATCH', `KV pendingPut writeId mismatch during quarantine reconcile (expected '${cleanWriteId}', got '${existing.pendingPut?.writeId || ''}').`);
+  }
+  if (cleanObsWriteId !== cleanWriteId || observedRev !== existing.pendingPut.expectedRev) {
+    throw makeError(
+      'KV_QUARANTINE_RECONCILE_MISMATCH',
+      `Observed KV state (_kvRev=${observedRev}, _kvWriteId=${cleanObsWriteId}) does not match pendingPut (${existing.pendingPut.expectedRev}, ${cleanWriteId}); refusing to clear quarantine.`,
+    );
+  }
+  const verifySt = fs.lstatSync(lockPath);
+  if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(cur.dev) && Number(verifySt.ino) === Number(cur.ino)) {
+    fs.unlinkSync(lockPath);
+    return { ok: true, reconciled: true, released: true, lockId: cleanLockId, writeId: cleanWriteId, observedRev };
+  }
+  return { ok: true, reconciled: false, released: false };
 }
 
 async function verifyKvLock({ pluginHome, lockId = '', dev = undefined, ino = undefined } = {}) {
@@ -2215,6 +2690,8 @@ async function verifyKvLock({ pluginHome, lockId = '', dev = undefined, ino = un
     clientId: existing.clientId || '',
     pid: existing.pid,
     acquiredAt: existing.acquiredAt || 0,
+    pendingPut: existing.pendingPut || null,
+    quarantined: Boolean(existing.quarantined),
     dev: Number(cur.dev),
     ino: Number(cur.ino),
   };
@@ -2253,12 +2730,29 @@ async function inspectKvLock({ pluginHome, lockId = '' } = {}) {
     pid: existing?.pid ?? null,
     pidAlive: existing && Number.isInteger(existing.pid) ? isPidAlive(existing.pid) : false,
     acquiredAt: existing?.acquiredAt || 0,
+    pendingPut: existing?.pendingPut || null,
+    quarantined: Boolean(existing?.quarantined),
     dev: Number(cur.dev),
     ino: Number(cur.ino),
   };
 }
 
-async function forceRecoverOrphanedKvLock({ pluginHome, expectedLockId = '', expectedPid = undefined } = {}) {
+async function forceRecoverOrphanedKvLock({
+  pluginHome,
+  lockId = '',
+  expectedLockId = '',
+  writeId = '',
+  confirmInFlightPutExcluded = false,
+  reason = '',
+  expectedPid = undefined,
+  force = undefined,
+} = {}) {
+  if (force === true && confirmInFlightPutExcluded !== true) {
+    throw makeError(
+      'KV_RECOVERY_CONFIRMATION_REQUIRED',
+      'Passing force: true alone is forbidden; explicitly pass confirmInFlightPutExcluded: true, matching lockId/writeId, and a non-empty reason.',
+    );
+  }
   const homePath = resolvePluginHomePath(pluginHome);
   if (!fs.existsSync(homePath)) return { ok: true, recovered: false };
   const homeReal = fs.realpathSync(homePath);
@@ -2279,18 +2773,56 @@ async function forceRecoverOrphanedKvLock({ pluginHome, expectedLockId = '', exp
   try {
     existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
   } catch {}
-  if (existing && Number.isInteger(existing.pid) && isPidAlive(existing.pid)) {
-    throw makeError(
-      'KV_LOCK_HOLDER_ALIVE',
-      `Refusing to force-recover KV lock: holder process pid=${existing.pid} is still alive.`,
-    );
-  }
-  const wantLockId = String(expectedLockId || '').trim();
-  if (wantLockId && existing?.lockId !== wantLockId) {
-    throw makeError('KV_LOCK_MISMATCH', `KV lockId mismatch during recovery (expected '${wantLockId}', got '${existing?.lockId || ''}').`);
-  }
-  if (expectedPid !== undefined && expectedPid !== null && Number(existing?.pid) !== Number(expectedPid)) {
-    throw makeError('KV_LOCK_MISMATCH', `KV lock pid mismatch during recovery (expected ${expectedPid}, got ${existing?.pid}).`);
+  const wantLockId = String(lockId || expectedLockId || '').trim();
+  const wantWriteId = String(writeId || '').trim();
+  const cleanReason = typeof reason === 'string' ? reason.trim() : '';
+  const hasPendingOrQuarantined = Boolean(existing && (existing.pendingPut || existing.quarantined === true));
+
+  if (hasPendingOrQuarantined) {
+    if (existing.quarantined !== true && Number.isInteger(existing.pid) && isPidAlive(existing.pid)) {
+      throw makeError(
+        'KV_LOCK_HOLDER_ALIVE',
+        `Refusing to force-recover active in-flight PUT KV lock: holder process pid=${existing.pid} is still alive and not quarantined.`,
+      );
+    }
+    if (confirmInFlightPutExcluded !== true) {
+      throw makeError(
+        'KV_RECOVERY_CONFIRMATION_REQUIRED',
+        'Force-recovering a quarantined or pendingPut KV lock requires confirmInFlightPutExcluded: true.',
+      );
+    }
+    if (!cleanReason) {
+      throw makeError(
+        'KV_RECOVERY_REASON_REQUIRED',
+        'Force-recovering a quarantined or pendingPut KV lock requires a non-empty reason string.',
+      );
+    }
+    if (!wantLockId || existing.lockId !== wantLockId) {
+      throw makeError(
+        'KV_LOCK_MISMATCH',
+        `KV lockId mismatch during force recovery (expected '${wantLockId}', got '${existing.lockId || ''}').`,
+      );
+    }
+    const curWriteId = existing.pendingPut?.writeId || '';
+    if (!wantWriteId || curWriteId !== wantWriteId) {
+      throw makeError(
+        'KV_LOCK_MISMATCH',
+        `KV writeId mismatch during force recovery (expected '${wantWriteId}', got '${curWriteId}').`,
+      );
+    }
+  } else {
+    if (existing && Number.isInteger(existing.pid) && isPidAlive(existing.pid)) {
+      throw makeError(
+        'KV_LOCK_HOLDER_ALIVE',
+        `Refusing to force-recover KV lock: holder process pid=${existing.pid} is still alive.`,
+      );
+    }
+    if (wantLockId && existing?.lockId !== wantLockId) {
+      throw makeError('KV_LOCK_MISMATCH', `KV lockId mismatch during recovery (expected '${wantLockId}', got '${existing?.lockId || ''}').`);
+    }
+    if (expectedPid !== undefined && expectedPid !== null && Number(existing?.pid) !== Number(expectedPid)) {
+      throw makeError('KV_LOCK_MISMATCH', `KV lock pid mismatch during recovery (expected ${expectedPid}, got ${existing?.pid}).`);
+    }
   }
   const verifySt = fs.lstatSync(lockPath);
   if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(cur.dev) && Number(verifySt.ino) === Number(cur.ino)) {
@@ -2298,12 +2830,15 @@ async function forceRecoverOrphanedKvLock({ pluginHome, expectedLockId = '', exp
     return {
       ok: true,
       recovered: true,
+      ...(cleanReason ? { reason: cleanReason } : {}),
       previousLock: existing
         ? {
             pid: existing.pid,
             lockId: existing.lockId || '',
             clientId: existing.clientId || '',
             acquiredAt: existing.acquiredAt || 0,
+            ...(existing.pendingPut ? { pendingPut: existing.pendingPut } : {}),
+            ...(existing.quarantined ? { quarantined: true } : {}),
           }
         : null,
     };
@@ -2311,41 +2846,92 @@ async function forceRecoverOrphanedKvLock({ pluginHome, expectedLockId = '', exp
   return { ok: true, recovered: false };
 }
 
-async function releaseKvLock({ pluginHome, lockId = '', dev = undefined, ino = undefined } = {}) {
+async function releaseKvLock({
+  pluginHome,
+  lockId = '',
+  dev = undefined,
+  ino = undefined,
+  cancelPending = false,
+  notAfter = undefined,
+  clockSkewSafetyMs = KV_CANCEL_CLOCK_SKEW_SAFETY_MS,
+} = {}) {
   const cleanLockId = String(lockId || '').trim();
-  if (!cleanLockId) return { ok: true, released: false };
+  if (!cleanLockId) return { ok: true, released: false, cancelFileWritten: false };
   const homePath = resolvePluginHomePath(pluginHome);
-  if (!fs.existsSync(homePath)) return { ok: true, released: false };
-  const homeReal = fs.realpathSync(homePath);
+  const homeReal = fs.existsSync(homePath)
+    ? fs.realpathSync(homePath)
+    : cancelPending === true
+      ? initPluginHome({ pluginHome: homePath, pluginVersion: DEFAULT_PLUGIN_VERSION }).path
+      : '';
+  if (!homeReal) return { ok: true, released: false, cancelFileWritten: false };
+
+  let cancelFileWritten = false;
+  if (cancelPending === true) {
+    if (typeof notAfter !== 'number' || !Number.isSafeInteger(notAfter) || notAfter <= 0) {
+      throw makeError('INVALID_ARGUMENT', 'releaseKvLock with cancelPending: true requires positive safe integer notAfter.');
+    }
+    writeKvCancelFileAtomic(homeReal, cleanLockId, notAfter, { clockSkewSafetyMs });
+    cancelFileWritten = true;
+  }
+
   const lockRel = path.join(LOCKS_SUBDIR, '_kv.lock');
   const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
-  let cur;
+
+  let released = false;
+  let identityMismatch = false;
+  let lockIdMismatch = false;
+  let cur = null;
   try {
     cur = fs.lstatSync(lockPath);
   } catch (err) {
-    if (err && err.code === 'ENOENT') return { ok: true, released: false };
-    throw err;
+    if (!err || err.code !== 'ENOENT') throw err;
   }
-  if (cur.isSymbolicLink() || !cur.isFile()) return { ok: true, released: false };
-  if (dev !== undefined && ino !== undefined) {
-    if (Number(cur.dev) !== Number(dev) || Number(cur.ino) !== Number(ino)) {
-      return { ok: true, released: false, identityMismatch: true };
+
+  if (cur && !cur.isSymbolicLink() && cur.isFile()) {
+    let existing = null;
+    try {
+      existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    } catch {}
+    if (existing && existing.lockId === cleanLockId) {
+      // NEVER clear a lock that still carries an uncleared pendingPut or quarantined flag!
+      if (existing.pendingPut || existing.quarantined === true) {
+        throw makeError(
+          'KV_LOCK_HAS_PENDING_PUT',
+          `Refusing to release KV lock '${cleanLockId}': uncleared pendingPut or quarantine active.`,
+        );
+      }
+      if (dev !== undefined && ino !== undefined && (Number(cur.dev) !== Number(dev) || Number(cur.ino) !== Number(ino))) {
+        identityMismatch = true;
+      } else {
+        const verifySt = fs.lstatSync(lockPath);
+        if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(cur.dev) && Number(verifySt.ino) === Number(cur.ino)) {
+          fs.unlinkSync(lockPath);
+          released = true;
+        }
+      }
+    } else if (existing) {
+      lockIdMismatch = true;
     }
   }
+
+  let lockHeldBySelfAfterCheck = false;
   try {
-    const existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-    if (!existing || existing.lockId !== cleanLockId) {
-      return { ok: true, released: false, lockIdMismatch: true };
+    const afterSt = fs.lstatSync(lockPath);
+    if (!afterSt.isSymbolicLink() && afterSt.isFile()) {
+      const afterDoc = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      lockHeldBySelfAfterCheck = Boolean(afterDoc && afterDoc.lockId === cleanLockId);
     }
-  } catch {
-    return { ok: true, released: false };
-  }
-  const verifySt = fs.lstatSync(lockPath);
-  if (!verifySt.isSymbolicLink() && Number(verifySt.dev) === Number(cur.dev) && Number(verifySt.ino) === Number(cur.ino)) {
-    fs.unlinkSync(lockPath);
-    return { ok: true, released: true };
-  }
-  return { ok: true, released: false };
+  } catch {}
+
+  return {
+    ok: true,
+    released,
+    ...(cancelPending === true ? { cancelled: true } : {}),
+    cancelFileWritten,
+    lockHeldBySelfAfterCheck,
+    ...(identityMismatch ? { identityMismatch: true } : {}),
+    ...(lockIdMismatch ? { lockIdMismatch: true } : {}),
+  };
 }
 
 function getInitLeasePath(homeReal, scope) {
@@ -4787,22 +5373,53 @@ function resolveChatKeyVaultProvider({
   };
 }
 
-async function setChatApiKey({
-  pluginHome,
-  scope = DEFAULT_VAULT_SCOPE,
-  apiKey,
-  provider: originProvider = '',
-  baseUrl: originBaseUrl = '',
-  minKeyGen = 0,
-  expectedClearSeq = undefined,
-  saveOpId = '',
-  keyGen = undefined,
-  passphrase,
-  pluginVersion = DEFAULT_PLUGIN_VERSION,
-  initOpId,
-  generation,
-  leaseToken,
-} = {}) {
+const FORBIDDEN_SET_CHAT_KEY_PARAMS = Object.freeze(['clearSeq']);
+const FORBIDDEN_CLEAR_CHAT_KEY_PARAMS = Object.freeze([
+  'expectedClearSeq',
+  'keyGen',
+  'saveOpId',
+  'apiKey',
+  'value',
+  'secret',
+  'provider',
+  'baseUrl',
+  'modelBaseUrl',
+  'aiBaseUrl',
+  'model',
+  'visionModel',
+  'chatConfig',
+]);
+
+function assertNoForbiddenChatKeyParams(rawParams, forbiddenKeys, opName) {
+  if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) return;
+  for (const k of forbiddenKeys) {
+    if (Object.prototype.hasOwnProperty.call(rawParams, k)) {
+      throw makeError(
+        'INVALID_CHAT_KEY_PARAMS',
+        `${opName} forbids mixed/disallowed parameter '${k}'.`,
+      );
+    }
+  }
+}
+
+async function setChatApiKey(rawParams = {}) {
+  assertNoForbiddenChatKeyParams(rawParams, FORBIDDEN_SET_CHAT_KEY_PARAMS, 'setChatApiKey');
+  const {
+    pluginHome,
+    scope = DEFAULT_VAULT_SCOPE,
+    apiKey,
+    provider: originProvider = '',
+    baseUrl: originBaseUrl = '',
+    minKeyGen = 0,
+    expectedClearSeq = undefined,
+    saveOpId = '',
+    keyGen = undefined,
+    passphrase,
+    pluginVersion = DEFAULT_PLUGIN_VERSION,
+    initOpId,
+    generation,
+    leaseToken,
+  } = rawParams && typeof rawParams === 'object' ? rawParams : {};
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   const cleanProvider = String(originProvider ?? '').trim().toLowerCase();
   if (!cleanProvider || !ALLOWED_AI_PROVIDERS.has(cleanProvider)) {
@@ -5119,17 +5736,19 @@ async function setChatApiKey({
   });
 }
 
-async function clearChatApiKey({
-  pluginHome,
-  scope = DEFAULT_VAULT_SCOPE,
-  minKeyGen = undefined,
-  clearSeq = undefined,
-  reason = 'key-cleared',
-  passphrase,
-  initOpId,
-  generation,
-  leaseToken,
-} = {}) {
+async function clearChatApiKey(rawParams = {}) {
+  assertNoForbiddenChatKeyParams(rawParams, FORBIDDEN_CLEAR_CHAT_KEY_PARAMS, 'clearChatApiKey');
+  const {
+    pluginHome,
+    scope = DEFAULT_VAULT_SCOPE,
+    minKeyGen = undefined,
+    clearSeq = undefined,
+    reason = 'key-cleared',
+    passphrase,
+    initOpId,
+    generation,
+    leaseToken,
+  } = rawParams && typeof rawParams === 'object' ? rawParams : {};
   const cleanScope = validateVaultScope(scope, { allowDefault: true });
   if (typeof clearSeq !== 'number' || !Number.isSafeInteger(clearSeq) || clearSeq <= 0) {
     throw makeError('INVALID_ARGUMENT', 'clearChatApiKey requires positive safe integer clearSeq (> 0).');
@@ -5688,10 +6307,18 @@ module.exports = {
   withVaultScopeLock,
   acquireScopeLockSync,
   acquireKvLock,
+  beginKvPut,
+  commitKvPut,
+  quarantineKvPut,
+  reconcileKvQuarantine,
   verifyKvLock,
   inspectKvLock,
   releaseKvLock,
   forceRecoverOrphanedKvLock,
+  pruneExpiredKvCancelFiles,
+  FORBIDDEN_SET_CHAT_KEY_PARAMS,
+  FORBIDDEN_CLEAR_CHAT_KEY_PARAMS,
+  assertNoForbiddenChatKeyParams,
   writeAllSync,
   persistProviderDocChecked,
   acquireInitLease,

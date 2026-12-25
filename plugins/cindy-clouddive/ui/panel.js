@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.9 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
+// CloudDive Cindy Plugin Panel v0.5.10 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const CHANNEL_NAME = shared.CHANNEL_NAME || 'clouddive-plugin-v1';

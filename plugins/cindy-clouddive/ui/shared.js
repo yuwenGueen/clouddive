@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Shared UI Runtime v0.5.9
+// CloudDive Cindy Plugin Shared UI Runtime v0.5.10
 // Minimal 3-surface shared convergence for ui/panel.html, ui/workspace.html, and ui/settings.html:
 //   - BroadcastChannel RPC handshake/retry + request generation guard
 //   - Dual-write credential verification & safe init-secret guard (never silently rotates existing gateway token)
@@ -10,7 +10,7 @@
   'use strict';
 
   const CHANNEL_NAME = 'clouddive-plugin-v1';
-  const PLUGIN_VERSION = '0.5.9';
+  const PLUGIN_VERSION = '0.5.10';
 
   const CNB_MINIMAL_SCOPES = Object.freeze([
     { scope: 'account-profile:r', zh: '读取账号基本信息', en: 'Read basic account profile' },

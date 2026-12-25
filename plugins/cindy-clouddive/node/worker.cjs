@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.9).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.10).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.9';
+const PLUGIN_VERSION_DEFAULT = '0.5.10';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 const WORKER_INSTANCE_ID = crypto.randomUUID();
 const liveInMemoryOpTokens = new Set();
@@ -2494,6 +2494,7 @@ async function opVaultPushChatConfig(params, { _transportFn = null, _pluginHome 
       ...(respEpoch !== null ? { modeEpoch: respEpoch } : {}),
       gatewayAuthMode: isIsolatedGateway ? 'isolated-bearer' : 'viewer-ticket',
       ...(failureCode ? { code: failureCode } : {}),
+      ...(typeof parsedResp?.reason === 'string' && parsedResp.reason ? { reason: parsedResp.reason } : {}),
       ...(parsedResp?.runtimeMode ? { runtimeMode: parsedResp.runtimeMode } : {}),
       ...(parsedResp?.persistence ? { persistence: parsedResp.persistence } : {}),
       ...(parsedResp?.config ? { config: parsedResp.config } : {}),
@@ -2681,7 +2682,50 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         waitMs: params?.waitMs,
         lockId: params?.lockId || '',
         clientId: params?.clientId || '',
+        notAfter: params?.notAfter,
         casSupported: params?.casSupported === true,
+      });
+    }
+    case 'vault/begin_kv_put': {
+      return vaultProvider.beginKvPut({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
+        writeId: params?.writeId || '',
+        expectedRev: params?.expectedRev,
+        previousRev: params?.previousRev,
+        dev: params?.dev,
+        ino: params?.ino,
+      });
+    }
+    case 'vault/commit_kv_put': {
+      return vaultProvider.commitKvPut({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
+        writeId: params?.writeId || '',
+        expectedRev: params?.expectedRev,
+        dev: params?.dev,
+        ino: params?.ino,
+      });
+    }
+    case 'vault/quarantine_kv_put': {
+      return vaultProvider.quarantineKvPut({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
+        writeId: params?.writeId || '',
+        expectedRev: params?.expectedRev,
+        previousRev: params?.previousRev,
+        dev: params?.dev,
+        ino: params?.ino,
+        reason: params?.reason,
+      });
+    }
+    case 'vault/reconcile_kv_quarantine': {
+      return vaultProvider.reconcileKvQuarantine({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
+        writeId: params?.writeId || '',
+        observedRev: params?.observedRev,
+        observedWriteId: params?.observedWriteId || '',
       });
     }
     case 'vault/verify_kv_lock': {
@@ -2704,13 +2748,21 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         lockId: params?.lockId || '',
         dev: params?.dev,
         ino: params?.ino,
+        cancelPending: params?.cancelPending === true,
+        notAfter: params?.notAfter,
+        clockSkewSafetyMs: params?.clockSkewSafetyMs,
       });
     }
     case 'vault/force_recover_kv_lock': {
       return vaultProvider.forceRecoverOrphanedKvLock({
         pluginHome: params?.pluginHome ?? testPluginHome,
+        lockId: params?.lockId || '',
         expectedLockId: params?.expectedLockId || '',
+        writeId: params?.writeId || '',
+        confirmInFlightPutExcluded: params?.confirmInFlightPutExcluded === true,
+        reason: params?.reason || '',
         expectedPid: params?.expectedPid,
+        force: params?.force,
       });
     }
     case 'vault/init_scope': {
@@ -2876,6 +2928,12 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       });
     }
     case 'vault/set_chat_api_key': {
+      // Pre-projection mixed-param rejection via Object.prototype.hasOwnProperty!
+      vaultProvider.assertNoForbiddenChatKeyParams(
+        params,
+        vaultProvider.FORBIDDEN_SET_CHAT_KEY_PARAMS,
+        'vault/set_chat_api_key',
+      );
       if (typeof params?.expectedClearSeq !== 'number' || !Number.isSafeInteger(params.expectedClearSeq) || params.expectedClearSeq < 0) {
         throw makeCodedError('INVALID_ARGUMENT', 'vault/set_chat_api_key requires non-negative safe integer expectedClearSeq.');
       }
@@ -2919,6 +2977,12 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       );
     }
     case 'vault/clear_chat_api_key': {
+      // Pre-projection mixed-param rejection via Object.prototype.hasOwnProperty!
+      vaultProvider.assertNoForbiddenChatKeyParams(
+        params,
+        vaultProvider.FORBIDDEN_CLEAR_CHAT_KEY_PARAMS,
+        'vault/clear_chat_api_key',
+      );
       if (typeof params?.clearSeq !== 'number' || !Number.isSafeInteger(params.clearSeq) || params.clearSeq <= 0) {
         throw makeCodedError('INVALID_ARGUMENT', 'vault/clear_chat_api_key requires positive safe integer clearSeq (> 0).');
       }
