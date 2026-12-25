@@ -2172,7 +2172,12 @@ export function createChatSecretsManager({
           persistence: { mode: "memory", persisted: false, cleared: false },
         };
       }
-      const isCurrentKeyless = Boolean(!memoryOverride.apiKey && memoryOverride.hostKeyGen === 0);
+      const isCurrentKeyless = Boolean(
+        !memoryOverride.apiKey &&
+          (memoryOverride.hostKeyGen === 0 ||
+            (memoryOverride.hostKeyGen == null &&
+              (memoryOverride.hostKeySource != null || memoryOverride.hostInjectSeq != null))),
+      );
       if (isCurrentKeyless) {
         const curSeq = Number.isSafeInteger(memoryOverride.hostInjectSeq) ? memoryOverride.hostInjectSeq : 0;
         if (cleanMaxSourceInjectSeq !== null) {
@@ -2432,6 +2437,48 @@ export function createChatSecretsManager({
       );
     }
 
+    if (!spec.pipelineManaged && rawApiKey && hasHostKeyGen && parsedHostKeyGen === 0) {
+      throw new ChatSecretError(
+        "Keyed host injection cannot specify hostKeyGen=0.",
+        400,
+        "INVALID_ARGUMENT",
+      );
+    }
+    if (!rawApiKey && reusedHostManagedKey) {
+      if (
+        hasHostKeySource &&
+        typeof memoryOverride?.hostKeySource === "string" &&
+        memoryOverride.hostKeySource &&
+        parsedHostKeySource !== memoryOverride.hostKeySource
+      ) {
+        throw new ChatSecretError(
+          `Conflicting hostKeySource ('${parsedHostKeySource}' != '${memoryOverride.hostKeySource}') while reusing an existing host-managed API key without supplying a new apiKey.`,
+          400,
+          "INVALID_ARGUMENT",
+        );
+      }
+      if (hasHostKeyGen) {
+        if (parsedHostKeyGen === 0) {
+          throw new ChatSecretError(
+            "Cannot set hostKeyGen=0 while reusing an existing host-managed API key.",
+            400,
+            "INVALID_ARGUMENT",
+          );
+        }
+        if (
+          Number.isSafeInteger(memoryOverride?.hostKeyGen) &&
+          memoryOverride.hostKeyGen > 0 &&
+          parsedHostKeyGen !== memoryOverride.hostKeyGen
+        ) {
+          throw new ChatSecretError(
+            `Conflicting hostKeyGen (${parsedHostKeyGen} != ${memoryOverride.hostKeyGen}) while reusing an existing host-managed API key without supplying a new apiKey.`,
+            400,
+            "INVALID_ARGUMENT",
+          );
+        }
+      }
+    }
+
     // Pre-commit monotonic watermark interception on explicit host injections (isExplicitHostInject === true).
     // User-owned writes and Viewer model-only tweaks on an existing host override (isExplicitHostInject === false)
     // are NOT external host injections and are never intercepted by host revocation watermarks.
@@ -2454,10 +2501,16 @@ export function createChatSecretsManager({
         );
       }
       const isKeyedHostInject = Boolean(
-        (!spec.pipelineManaged && rawApiKey) || (parsedHostKeyGen !== undefined && parsedHostKeyGen > 0),
+        (!spec.pipelineManaged && (rawApiKey || reusedHostManagedKey)) ||
+          (parsedHostKeyGen !== undefined && parsedHostKeyGen > 0),
       );
       if (isKeyedHostInject) {
-        if (revokedSourceKeyGenWatermarks.size > 0 && !parsedHostKeySource) {
+        const wmSource =
+          parsedHostKeySource ||
+          (!rawApiKey && reusedHostManagedKey && typeof memoryOverride?.hostKeySource === "string" && memoryOverride.hostKeySource
+            ? memoryOverride.hostKeySource
+            : undefined);
+        if (revokedSourceKeyGenWatermarks.size > 0 && !wmSource) {
           throw new ChatSecretError(
             "Host injection rejected: missing hostKeySource while keyed source revocation watermarks are active.",
             409,
@@ -2465,15 +2518,20 @@ export function createChatSecretsManager({
             { reason: "missing-host-key-source" },
           );
         }
-        if (parsedHostKeySource && revokedSourceKeyGenWatermarks.has(parsedHostKeySource)) {
-          const wm = revokedSourceKeyGenWatermarks.get(parsedHostKeySource);
-          const incomingKeyGen = parsedHostKeyGen !== undefined ? parsedHostKeyGen : 0;
+        if (wmSource && revokedSourceKeyGenWatermarks.has(wmSource)) {
+          const wm = revokedSourceKeyGenWatermarks.get(wmSource);
+          const incomingKeyGen =
+            parsedHostKeyGen !== undefined
+              ? parsedHostKeyGen
+              : !rawApiKey && reusedHostManagedKey && Number.isSafeInteger(memoryOverride?.hostKeyGen)
+                ? memoryOverride.hostKeyGen
+                : 0;
           if (incomingKeyGen <= wm) {
             throw new ChatSecretError(
-              `Host injection rejected: hostKeyGen (${incomingKeyGen}) <= revoked watermark (${wm}) for '${parsedHostKeySource}'.`,
+              `Host injection rejected: hostKeyGen (${incomingKeyGen}) <= revoked watermark (${wm}) for '${wmSource}'.`,
               409,
               "STALE_HOST_INJECT_REJECTED",
-              { reason: "revoked-source-key-gen-watermark", hostKeySource: parsedHostKeySource, hostKeyGen: incomingKeyGen, watermark: wm },
+              { reason: "revoked-source-key-gen-watermark", hostKeySource: wmSource, hostKeyGen: incomingKeyGen, watermark: wm },
             );
           }
         }
@@ -2577,7 +2635,9 @@ export function createChatSecretsManager({
       const sameSourceAsPrev =
         !hasHostKeySource ||
         (typeof memoryOverride?.hostKeySource === "string" && memoryOverride.hostKeySource === parsedHostKeySource);
-      const resolvedHostKeyGen = hasHostKeyGen
+      const persistedHostApiKey = spec.pipelineManaged ? "" : storedMemKey;
+      const isFinalKeylessHostOverride = Boolean(!persistedHostApiKey && !reusedHostManagedKey);
+      let resolvedHostKeyGen = hasHostKeyGen
         ? parsedHostKeyGen
         : canPreservePriorHostMeta &&
             sameSourceAsPrev &&
@@ -2585,6 +2645,14 @@ export function createChatSecretsManager({
             memoryOverride.hostKeyGen >= 0
           ? memoryOverride.hostKeyGen
           : undefined;
+      if (
+        resolvedHostKeyGen === undefined &&
+        isExplicitHostInject &&
+        isFinalKeylessHostOverride &&
+        (resolvedHostKeySource !== undefined || hasHostInjectSeq)
+      ) {
+        resolvedHostKeyGen = 0;
+      }
       const resolvedHostInjectSeq = hasHostInjectSeq
         ? parsedHostInjectSeq
         : canPreservePriorHostMeta &&

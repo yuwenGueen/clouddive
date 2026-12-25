@@ -2616,3 +2616,276 @@ test("v0.5.10 (runtime): monotonicRevokeWatermarks readonly capability, reverse-
     await srv2.stop();
   }
 });
+
+test("v0.5.11 (runtime): P0-6 omitted hostKeyGen normalized to 0 ONLY on keyless host overrides while reusing keyed K2 preserves gen=2 & rejects contradictory metadata + P2 pre-merge recursive hostCapabilities forgery guard", async () => {
+  // 1. P2: Pre-merge recursive inspection of hostCapabilities forgery in runtime-mode.mjs
+  const baseMode = buildDefaultRuntimeMode("hybrid", { modeBootId: "boot-p2-caps", modeEpoch: 1 });
+  for (const forgedPayload of [
+    { hostMode: "hybrid", hostCapabilities: {}, runtimeMode: { hostCapabilities: { scopedHostKeyFence: false } } },
+    { hostMode: "hybrid", hostCapabilities: {}, runtimeMode: { hostCapabilities: { monotonicRevokeWatermarks: false } } },
+    { hostMode: "hybrid", hostCapabilities: { modelInject: true }, runtimeMode: { hostCapabilities: { scopedHostKeyFence: true } } },
+    { hostMode: "hybrid", hostCapabilities: { nested: { monotonicRevokeWatermarks: false } } },
+    { hostMode: "hybrid", runtimeMode: { hostCapabilities: { modeEpoch: 99 } }, hostCapabilities: {} },
+  ]) {
+    const out = applyRuntimeModePatch(baseMode, forgedPayload);
+    assert.equal(out.ok, false, `Forged payload MUST be rejected before merge: ${JSON.stringify(forgedPayload)}`);
+    assert.equal(out.statusCode, 400);
+    assert.equal(out.code, "MODE_VERSION_READONLY");
+  }
+  const badNestedCaps = applyRuntimeModePatch(baseMode, {
+    hostMode: "hybrid",
+    hostCapabilities: {},
+    runtimeMode: { hostCapabilities: "invalid" },
+  });
+  assert.equal(badNestedCaps.ok, false);
+  assert.equal(badNestedCaps.statusCode, 400);
+  assert.equal(badNestedCaps.code, "INVALID_ARGUMENT");
+
+  // 2. P0-6 Part A: Fresh boot, first CNB keyless host inject with seq=2 OMITTING hostKeyGen ->
+  //    normalizes hostKeyGen=0; legacy fence (missing maxSourceInjectSeq) & explicit maxSourceInjectSeq=0
+  //    BOTH return staleRevokeIgnored=true (NOT wiped); explicit maxSourceInjectSeq=2 clears it!
+  const srvA = await startRuntimeServer({
+    CLOUDDIVE_HOST_MODE: "hybrid",
+    CNB_TOKEN: "cnb-test-tok-v0511-a",
+    CNB_API_ENDPOINT: "https://api.cnb.cool",
+    CNB_REPO_SLUG: "acme/v0511-boot-a",
+    CNB_BUILD_ID: "5111",
+  });
+  try {
+    const authHeaders = { authorization: `Bearer ${srvA.apiToken}` };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+    const rm0 = (await (await fetch(`${srvA.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const bootId = rm0.modeBootId;
+    let epoch = rm0.modeEpoch;
+
+    // Also verify HTTP /runtime/mode rejects outer empty hostCapabilities masking inner forgery with 400
+    const httpForge = await fetch(`${srvA.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        hostMode: "hybrid",
+        hostCapabilities: {},
+        runtimeMode: { hostCapabilities: { scopedHostKeyFence: false } },
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    });
+    assert.equal(httpForge.status, 400);
+    assert.equal((await httpForge.json()).code, "MODE_VERSION_READONLY");
+
+    const cnbOmitGen = await (await fetch(`${srvA.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "cnb",
+        model: "hunyuan-a13b",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostInjectSeq: 2,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(cnbOmitGen.ok, true);
+    assert.equal(cnbOmitGen.config.managedByHost, true);
+    assert.equal(cnbOmitGen.config.hostKeySource, "scope:default");
+    assert.equal(cnbOmitGen.config.hostKeyGen, 0, "Keyless explicit host inject omitting hostKeyGen MUST persist hostKeyGen: 0");
+    assert.equal(cnbOmitGen.config.hostInjectSeq, 2);
+
+    // Legacy fence missing maxSourceInjectSeq -> staleRevokeIgnored: true, NOT wiped!
+    const revLegacyMissing = await (await fetch(`${srvA.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        clearApiKey: true,
+        clearHostManaged: true,
+        hostKeySource: "scope:default",
+        maxHostKeyGen: 0,
+      }),
+    })).json();
+    assert.equal(revLegacyMissing.ok, true);
+    assert.equal(revLegacyMissing.cleared, false);
+    assert.equal(revLegacyMissing.staleRevokeIgnored, true);
+    assert.equal(revLegacyMissing.reason, "missing-max-source-inject-seq");
+    assert.equal(revLegacyMissing.modeEpoch, epoch);
+
+    // Explicit maxSourceInjectSeq: 0 (< 2) -> staleRevokeIgnored: true, NOT wiped!
+    const revSeqZero = await (await fetch(`${srvA.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        clearApiKey: true,
+        clearHostManaged: true,
+        hostKeySource: "scope:default",
+        maxHostKeyGen: 0,
+        maxSourceInjectSeq: 0,
+      }),
+    })).json();
+    assert.equal(revSeqZero.ok, true);
+    assert.equal(revSeqZero.cleared, false);
+    assert.equal(revSeqZero.staleRevokeIgnored, true);
+    assert.equal(revSeqZero.reason, "newer-inject-seq");
+    assert.equal(revSeqZero.modeEpoch, epoch);
+
+    // Explicit maxSourceInjectSeq: 2 -> clears CNB override cleanly!
+    const revSeqTwo = await (await fetch(`${srvA.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        clearApiKey: true,
+        clearHostManaged: true,
+        hostKeySource: "scope:default",
+        maxHostKeyGen: 0,
+        maxSourceInjectSeq: 2,
+      }),
+    })).json();
+    assert.equal(revSeqTwo.ok, true);
+    assert.equal(revSeqTwo.cleared, true);
+    assert.equal(revSeqTwo.staleRevokeIgnored, false);
+    assert.equal(revSeqTwo.watermarkRecorded, true);
+    assert.equal(revSeqTwo.modeEpoch, epoch + 1);
+  } finally {
+    await srvA.stop();
+  }
+
+  // 3. P0-6 Part B: Keyed K2 (gen=2) reused with model-only update (no apiKey, no hostKeyGen) ->
+  //    MUST preserve hostKeyGen=2 (NEVER overwrite to 0!), reject contradictory source/gen with 400,
+  //    ignore stale maxHostKeyGen=1 revoke, AND keep user-owned key isolation intact!
+  const srvB = await startRuntimeServer({ CLOUDDIVE_HOST_MODE: "hybrid" });
+  try {
+    const authHeaders = { authorization: `Bearer ${srvB.apiToken}` };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+    const { ticket } = await (await fetch(`${srvB.base}/viewer-ticket`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: "{}",
+    })).json();
+    const viewerHeaders = { "x-clouddive-ticket": ticket, "content-type": "application/json" };
+
+    const rm0 = (await (await fetch(`${srvB.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const bootId = rm0.modeBootId;
+    let epoch = rm0.modeEpoch;
+
+    // Seed host-managed keyed K2 (scope:default, gen=2, seq=3)
+    const seedK2 = await (await fetch(`${srvB.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        apiKey: "sk-host-k2-secret-2222",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostKeyGen: 2,
+        hostInjectSeq: 3,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(seedK2.ok, true);
+    assert.equal(seedK2.config.hostKeySource, "scope:default");
+    assert.equal(seedK2.config.hostKeyGen, 2);
+    assert.equal(seedK2.config.hostInjectSeq, 3);
+
+    // Explicit host model-only update reusing K2 (no apiKey, no hostKeyGen, same source, seq=4) -> MUST keep hostKeyGen=2!
+    const hostModelOnly = await (await fetch(`${srvB.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-reasoner",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostInjectSeq: 4,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(hostModelOnly.ok, true);
+    assert.equal(hostModelOnly.config.model, "deepseek-reasoner");
+    assert.equal(hostModelOnly.config.managedByHost, true);
+    assert.equal(hostModelOnly.config.hostKeySource, "scope:default");
+    assert.equal(hostModelOnly.config.hostKeyGen, 2, "Reusing keyed K2 without apiKey/hostKeyGen MUST preserve gen=2 and NEVER downgrade to 0");
+    assert.equal(hostModelOnly.config.hostInjectSeq, 4);
+
+    // Contradictory source or contradictory/zero hostKeyGen while reusing K2 without new apiKey -> MUST 400!
+    for (const badReuse of [
+      { provider: "deepseek", model: "deepseek-chat", persistMode: "memory", managedByHost: true, hostKeySource: "scope:other", hostInjectSeq: 5, expectedBootId: bootId, expectedModeEpoch: epoch },
+      { provider: "deepseek", model: "deepseek-chat", persistMode: "memory", managedByHost: true, hostKeySource: "scope:default", hostKeyGen: 0, hostInjectSeq: 5, expectedBootId: bootId, expectedModeEpoch: epoch },
+      { provider: "deepseek", model: "deepseek-chat", persistMode: "memory", managedByHost: true, hostKeySource: "scope:default", hostKeyGen: 1, hostInjectSeq: 5, expectedBootId: bootId, expectedModeEpoch: epoch },
+    ]) {
+      const rBad = await fetch(`${srvB.base}/chat/config`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: JSON.stringify(badReuse),
+      });
+      assert.equal(rBad.status, 400, `Contradictory reuse MUST 400: ${JSON.stringify(badReuse)}`);
+      assert.equal((await rBad.json()).code, "INVALID_ARGUMENT");
+    }
+
+    // Stale revoke maxHostKeyGen=1 MUST return staleRevokeIgnored=true and leave K2 intact!
+    const staleRevK2 = await (await fetch(`${srvB.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        clearApiKey: true,
+        clearHostManaged: true,
+        hostKeySource: "scope:default",
+        maxHostKeyGen: 1,
+        maxSourceInjectSeq: 99,
+      }),
+    })).json();
+    assert.equal(staleRevK2.ok, true);
+    assert.equal(staleRevK2.cleared, false);
+    assert.equal(staleRevK2.staleRevokeIgnored, true);
+    assert.equal(staleRevK2.reason, "newer-key-gen");
+    assert.equal(staleRevK2.modeEpoch, epoch);
+
+    const k2AfterStale = await (await fetch(`${srvB.base}/chat/config`, { headers: authHeaders })).json();
+    assert.equal(k2AfterStale.hasMemoryOverride, true);
+    assert.equal(k2AfterStale.managedByHost, true);
+    assert.equal(k2AfterStale.hostKeyGen, 2);
+    assert.equal(k2AfterStale.apiKeyMask, "****2222");
+
+    // User-owned key isolation still preserved: host model-only update on top of user-owned key NEVER inherits hostKeyGen=0 or managedByHost=true!
+    const userKey = await (await fetch(`${srvB.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        apiKey: "sk-user-own-iso-9999",
+        persistMode: "memory",
+      }),
+    })).json();
+    assert.equal(userKey.ok, true);
+    assert.equal(userKey.config.managedByHost, false);
+    assert.equal(userKey.config.hostKeyGen, undefined);
+
+    const hostPushOnUser = await (await fetch(`${srvB.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-reasoner",
+        persistMode: "memory",
+        managedByHost: true,
+        hostKeySource: "scope:default",
+        hostInjectSeq: 100,
+        expectedBootId: bootId,
+        expectedModeEpoch: epoch,
+      }),
+    })).json();
+    assert.equal(hostPushOnUser.ok, true);
+    assert.equal(hostPushOnUser.config.managedByHost, false);
+    assert.equal(hostPushOnUser.config.hostKeySource, undefined);
+    assert.equal(hostPushOnUser.config.hostKeyGen, undefined);
+    assert.equal(hostPushOnUser.config.hostInjectSeq, undefined);
+    assert.equal(hostPushOnUser.config.apiKeyMask, "****9999");
+  } finally {
+    await srvB.stop();
+  }
+});

@@ -238,6 +238,58 @@ function hasNestedModePreconditionFields(rawBody) {
   return walk(rawBody, 0, false);
 }
 
+function findReadonlyModeVersionField(rawBody) {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) return "";
+  const readonlySet = new Set(VERSION_READONLY_KEYS);
+  const seen = new Set();
+  const walk = (obj, depth) => {
+    if (!obj || typeof obj !== "object") return "";
+    if (depth > 8) return "";
+    if (seen.has(obj)) return "";
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        const hit = walk(item, depth + 1);
+        if (hit) return hit;
+      }
+      return "";
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (readonlySet.has(k)) return k;
+      if (v && typeof v === "object") {
+        const hit = walk(v, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return "";
+  };
+  return walk(rawBody, 0);
+}
+
+function hasInvalidNestedHostCapabilities(rawBody) {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) return false;
+  const seen = new Set();
+  const walk = (obj, depth) => {
+    if (!obj || typeof obj !== "object") return false;
+    if (depth > 8) return false;
+    if (seen.has(obj)) return false;
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      return obj.some((item) => walk(item, depth + 1));
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === "hostCapabilities") {
+        if (!v || typeof v !== "object" || Array.isArray(v)) return true;
+      }
+      if (v && typeof v === "object") {
+        if (walk(v, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+  return walk(rawBody, 0);
+}
+
 export function applyRuntimeModePatch(current, rawBody) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "Request body must be a JSON object." };
@@ -250,21 +302,26 @@ export function applyRuntimeModePatch(current, rawBody) {
       error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode) must be top-level fields, not nested under 'runtimeMode' or 'expected', and nesting depth must not exceed 8.",
     };
   }
+
+  // Recursively inspect ALL levels of rawBody BEFORE merging `{ ...nested, ...rawBody }`
+  // so an outer empty `hostCapabilities: {}` can never mask a forged inner `runtimeMode.hostCapabilities` field.
+  const forgedReadonlyKey = findReadonlyModeVersionField(rawBody);
+  if (forgedReadonlyKey) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "MODE_VERSION_READONLY",
+      error: `Field '${forgedReadonlyKey}' is server-managed and cannot be specified by clients; use expectedBootId/expectedModeEpoch preconditions instead.`,
+    };
+  }
+  if (hasInvalidNestedHostCapabilities(rawBody)) {
+    return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "hostCapabilities must be a JSON object." };
+  }
+
   const nested =
     rawBody.runtimeMode && typeof rawBody.runtimeMode === "object" && !Array.isArray(rawBody.runtimeMode)
       ? rawBody.runtimeMode
       : null;
-
-  for (const key of VERSION_READONLY_KEYS) {
-    if (hasOwn(rawBody, key) || (nested && hasOwn(nested, key))) {
-      return {
-        ok: false,
-        statusCode: 400,
-        code: "MODE_VERSION_READONLY",
-        error: `Field '${key}' is server-managed and cannot be specified by clients; use expectedBootId/expectedModeEpoch preconditions instead.`,
-      };
-    }
-  }
 
   const prev = cloneRuntimeMode(current);
   const preCheck = checkRuntimeModePreconditions(prev, rawBody);
