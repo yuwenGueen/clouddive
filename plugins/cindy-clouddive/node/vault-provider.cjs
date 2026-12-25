@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.10)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.11)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.10';
+const DEFAULT_PLUGIN_VERSION = '0.5.11';
 const FSYNC_UNSUPPORTED_CODES = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
@@ -1914,6 +1914,10 @@ function sleepSyncMs(ms) {
   Atomics.wait(arr, 0, 0, clamped);
 }
 
+function isValidPositivePid(pid) {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0;
+}
+
 function isPidDead(pid) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0) return true;
@@ -1927,9 +1931,8 @@ function isPidDead(pid) {
 }
 
 function isPidAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  return !isPidDead(n);
+  if (!isValidPositivePid(pid)) return false;
+  return !isPidDead(pid);
 }
 
 function resolveLocksDir(homeReal) {
@@ -2363,13 +2366,13 @@ async function acquireKvLock({
         try {
           existing = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
         } catch {}
-        const deadOtherPid = Boolean(
-          existing && Number.isInteger(existing.pid) && existing.pid !== process.pid && isPidDead(existing.pid),
-        );
-        // Strictly distinguish normal in-flight PUT (pendingPut && pid alive && !quarantined) vs quarantined/dead-mid-PUT:
-        //   - quarantined === true OR (pendingPut && holder PID dead) -> IMMEDIATELY fail KV_LOCK_QUARANTINED_PUT_UNKNOWN!
-        //   - pendingPut && holder PID alive && quarantined !== true -> NORMAL IN-FLIGHT PUT -> bounded backoff wait (NEVER steal/quarantine)!
-        if (existing && (existing.quarantined === true || (existing.pendingPut && deadOtherPid))) {
+        const hasValidPid = Boolean(existing && isValidPositivePid(existing.pid));
+        const invalidPidCorrupt = Boolean(existing && !hasValidPid);
+        const deadOtherPid = Boolean(hasValidPid && existing.pid !== process.pid && isPidDead(existing.pid));
+        // Strictly distinguish normal in-flight PUT (pendingPut && valid live pid && !quarantined) vs quarantined/dead-mid-PUT/invalid-PID:
+        //   - invalid/non-positive PID OR quarantined === true OR (pendingPut && dead valid PID) -> IMMEDIATELY fail KV_LOCK_QUARANTINED_PUT_UNKNOWN!
+        //   - pendingPut && live valid holder PID && quarantined !== true -> NORMAL IN-FLIGHT PUT -> bounded backoff wait (NEVER steal/quarantine)!
+        if (existing && (invalidPidCorrupt || existing.quarantined === true || (existing.pendingPut && deadOtherPid))) {
           quarantinedHolder = {
             pid: existing.pid,
             lockId: existing.lockId || '',
@@ -2377,8 +2380,9 @@ async function acquireKvLock({
             writeId: existing.pendingPut?.writeId || '',
             expectedRev: existing.pendingPut?.expectedRev,
             previousRev: existing.pendingPut?.previousRev,
-            quarantined: Boolean(existing.quarantined),
+            quarantined: Boolean(existing.quarantined || invalidPidCorrupt),
             deadHolder: deadOtherPid,
+            ...(invalidPidCorrupt ? { invalidPid: true } : {}),
           };
         } else if (existing?.pendingPut) {
           // Normal in-flight PUT with live holder PID: fall through to bounded backoff wait until release or notAfter!
@@ -2503,6 +2507,15 @@ async function commitKvPut({
   if (typeof expectedRev !== 'number' || !Number.isSafeInteger(expectedRev) || expectedRev < 0) {
     throw makeError('INVALID_ARGUMENT', 'commitKvPut requires non-negative safe integer expectedRev.');
   }
+  if (
+    typeof dev !== 'number' ||
+    !Number.isSafeInteger(dev) ||
+    typeof ino !== 'number' ||
+    !Number.isSafeInteger(ino) ||
+    ino < 0
+  ) {
+    throw makeError('INVALID_ARGUMENT', 'commitKvPut requires explicit numeric (dev, ino) lock identity.');
+  }
   const homePath = resolvePluginHomePath(pluginHome);
   if (!fs.existsSync(homePath)) throw makeError('KV_LOCK_MISSING', 'Plugin home missing for commitKvPut.');
   const homeReal = fs.realpathSync(homePath);
@@ -2510,6 +2523,12 @@ async function commitKvPut({
   const { candidate: lockPath } = resolveConfinedPluginPath(homeReal, lockRel, { allowedSubdir: LOCKS_SUBDIR });
 
   const updated = atomicUpdateKvLockFile(lockPath, { lockId: cleanLockId, dev, ino, _testHooks }, (existing) => {
+    if (existing.quarantined === true || existing.pendingPut?.quarantined === true) {
+      throw makeError(
+        'KV_COMMIT_FORBIDDEN_WHEN_QUARANTINED',
+        `Refusing commitKvPut on quarantined KV lock '${cleanLockId}'; reconcile via vault/reconcile_kv_quarantine or explicit vault/force_recover_kv_lock.`,
+      );
+    }
     if (!existing.pendingPut || existing.pendingPut.writeId !== cleanWriteId || existing.pendingPut.expectedRev !== expectedRev) {
       throw makeError(
         'KV_PENDING_PUT_MISMATCH',
@@ -2633,6 +2652,20 @@ async function reconcileKvQuarantine({
   if (!existing.pendingPut || existing.pendingPut.writeId !== cleanWriteId) {
     throw makeError('KV_QUARANTINE_RECONCILE_MISMATCH', `KV pendingPut writeId mismatch during quarantine reconcile (expected '${cleanWriteId}', got '${existing.pendingPut?.writeId || ''}').`);
   }
+  const isQuarantined = existing.quarantined === true || existing.pendingPut.quarantined === true;
+  if (!isValidPositivePid(existing.pid)) {
+    throw makeError(
+      'KV_LOCK_CORRUPT',
+      `Cannot reconcile KV lock '${cleanLockId}' with invalid/non-positive pid (${String(existing.pid)}); use explicit vault/force_recover_kv_lock.`,
+    );
+  }
+  const isDeadPid = existing.pid !== process.pid && isPidDead(existing.pid);
+  if (!isQuarantined && !isDeadPid) {
+    throw makeError(
+      'KV_LOCK_NOT_QUARANTINED',
+      `Refusing reconcileKvQuarantine on active non-quarantined in-flight pendingPut held by live pid=${existing.pid}.`,
+    );
+  }
   if (cleanObsWriteId !== cleanWriteId || observedRev !== existing.pendingPut.expectedRev) {
     throw makeError(
       'KV_QUARANTINE_RECONCILE_MISMATCH',
@@ -2728,7 +2761,7 @@ async function inspectKvLock({ pluginHome, lockId = '' } = {}) {
     lockId: existing?.lockId || '',
     clientId: existing?.clientId || '',
     pid: existing?.pid ?? null,
-    pidAlive: existing && Number.isInteger(existing.pid) ? isPidAlive(existing.pid) : false,
+    pidAlive: existing && isValidPositivePid(existing.pid) ? isPidAlive(existing.pid) : false,
     acquiredAt: existing?.acquiredAt || 0,
     pendingPut: existing?.pendingPut || null,
     quarantined: Boolean(existing?.quarantined),
@@ -2776,10 +2809,12 @@ async function forceRecoverOrphanedKvLock({
   const wantLockId = String(lockId || expectedLockId || '').trim();
   const wantWriteId = String(writeId || '').trim();
   const cleanReason = typeof reason === 'string' ? reason.trim() : '';
-  const hasPendingOrQuarantined = Boolean(existing && (existing.pendingPut || existing.quarantined === true));
+  const hasValidPid = Boolean(existing && isValidPositivePid(existing.pid));
+  const invalidPidCorrupt = Boolean(existing && !hasValidPid);
+  const hasPendingOrQuarantined = Boolean(existing && (existing.pendingPut || existing.quarantined === true || invalidPidCorrupt));
 
   if (hasPendingOrQuarantined) {
-    if (existing.quarantined !== true && Number.isInteger(existing.pid) && isPidAlive(existing.pid)) {
+    if (hasValidPid && existing.quarantined !== true && isPidAlive(existing.pid)) {
       throw makeError(
         'KV_LOCK_HOLDER_ALIVE',
         `Refusing to force-recover active in-flight PUT KV lock: holder process pid=${existing.pid} is still alive and not quarantined.`,
@@ -2804,14 +2839,14 @@ async function forceRecoverOrphanedKvLock({
       );
     }
     const curWriteId = existing.pendingPut?.writeId || '';
-    if (!wantWriteId || curWriteId !== wantWriteId) {
+    if (existing.pendingPut && (!wantWriteId || curWriteId !== wantWriteId)) {
       throw makeError(
         'KV_LOCK_MISMATCH',
         `KV writeId mismatch during force recovery (expected '${wantWriteId}', got '${curWriteId}').`,
       );
     }
   } else {
-    if (existing && Number.isInteger(existing.pid) && isPidAlive(existing.pid)) {
+    if (existing && hasValidPid && isPidAlive(existing.pid)) {
       throw makeError(
         'KV_LOCK_HOLDER_ALIVE',
         `Refusing to force-recover KV lock: holder process pid=${existing.pid} is still alive.`,

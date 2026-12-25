@@ -1,6 +1,6 @@
-# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v0.5.10)
+# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v0.5.11)
 
-Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.5.10` strictly `< 1.0.0`) designed from the ground up for **zero-CLI consumer onboarding**, **host hybrid mode with memory-only global AI model hot-injection**, and **multi-scope isolated workspaces**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB (recommended)** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and **multi-scope isolated `VaultProvider` domains (`vaults/<scope>/`)**.
+Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.5.11` strictly `< 1.0.0`) designed from the ground up for **zero-CLI consumer onboarding**, **host hybrid mode with memory-only global AI model hot-injection**, and **multi-scope isolated workspaces**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB (recommended)** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and **multi-scope isolated `VaultProvider` domains (`vaults/<scope>/`)**.
 
 ## Architecture
 
@@ -28,4 +28,4 @@ Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.5.10` strictly `<
    ```
 2. **Forge preflight & packaging** (in Cindy):
    - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive", intent: "check" })`
-   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-0.5.10.cindy`
+   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-0.5.11.cindy`

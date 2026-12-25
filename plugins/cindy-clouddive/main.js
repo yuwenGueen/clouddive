@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.10
+// CloudDive Cindy Plugin Brain v0.5.11
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.10';
+const PLUGIN_VERSION = '0.5.11';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -876,6 +876,24 @@ function normalizeSingleObligation(raw, pid, { seqRef = null, idx = 0, isLegacyS
   };
 }
 
+function obligationContentFingerprint(ob) {
+  return JSON.stringify({
+    gen: ob.gen,
+    kind: ob.kind,
+    scope: ob.scope,
+    allInstances: Boolean(ob.allInstances),
+    targetSns: [...(Array.isArray(ob.targetSns) ? ob.targetSns : [])].sort(),
+    clearedSns: [...(Array.isArray(ob.clearedSns) ? ob.clearedSns : [])].sort(),
+    keyedClearedSns: [...(Array.isArray(ob.keyedClearedSns) ? ob.keyedClearedSns : [])].sort(),
+    revokeFence: ob.revokeFence || null,
+    reason: ob.reason || '',
+    fenceInvalid: Boolean(ob.fenceInvalid),
+    fenceInvalidReason: ob.fenceInvalidReason || '',
+    legacyPartialMissingSourceInjectSeq: Boolean(ob.legacyPartialMissingSourceInjectSeq),
+    rawLegacy: ob.rawLegacy || null,
+  });
+}
+
 function sanitizePendingAiRevocations(raw, profiles = null, seqRef = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
@@ -917,13 +935,46 @@ function sanitizePendingAiRevocations(raw, profiles = null, seqRef = null) {
 
     let obligations = [];
     if (Array.isArray(val.obligations)) {
-      const seenObIds = new Set();
+      const groupedById = new Map();
       for (let i = 0; i < val.obligations.length; i += 1) {
-        const norm = normalizeSingleObligation(val.obligations[i], pid, { seqRef: localSeq, idx: i, isLegacySingle: false });
+        const rawEntry = val.obligations[i];
+        const norm = normalizeSingleObligation(rawEntry, pid, { seqRef: localSeq, idx: i, isLegacySingle: false });
         if (!norm) continue;
-        if (seenObIds.has(norm.id)) continue;
-        seenObIds.add(norm.id);
-        obligations.push(norm);
+        if (!groupedById.has(norm.id)) groupedById.set(norm.id, []);
+        groupedById.get(norm.id).push({ norm, rawEntry });
+      }
+      for (const group of groupedById.values()) {
+        if (group.length === 1) {
+          obligations.push(group[0].norm);
+          continue;
+        }
+        const anyAlreadyInvalid = group.some((g) => g.norm.fenceInvalid === true);
+        const fingerprints = new Set(group.map((g) => obligationContentFingerprint(g.norm)));
+        if (!anyAlreadyInvalid && fingerprints.size === 1) {
+          // Exact idempotent duplicate (identical gen, identical valid semantic content) -> safe to collapse
+          obligations.push(group[0].norm);
+          continue;
+        }
+        // Duplicate obligation ID with conflicting gen OR conflicting content ->
+        // quarantine EVERY conflicting copy as fenceInvalid: true (NEVER leave copy #1 executable!).
+        const distinctGens = new Set(group.map((g) => g.norm.gen));
+        const conflictReason =
+          distinctGens.size > 1
+            ? 'duplicate-obligation-id-different-gen'
+            : 'duplicate-obligation-id-content-conflict';
+        for (const { norm, rawEntry } of group) {
+          const quarantinedCopy = {
+            ...norm,
+            revokeFence: null,
+            fenceInvalid: true,
+            fenceInvalidReason: conflictReason,
+            rawLegacy:
+              norm.rawLegacy ||
+              (rawEntry && typeof rawEntry === 'object' && !Array.isArray(rawEntry) ? { ...rawEntry } : null),
+          };
+          delete quarantinedCopy.legacyPartialMissingSourceInjectSeq;
+          obligations.push(quarantinedCopy);
+        }
       }
     } else {
       // Explicit legacy single-object migration: preserves kind, scope, allInstances, targetSns, clearedSns, gen!
@@ -1032,24 +1083,120 @@ function validatePendingClearAgainstGate(rawPendingClear, gateClearSeq, gateMinK
   };
 }
 
+function parseStrictGateNonNegInt(raw, fieldName) {
+  if (raw === undefined) {
+    return { ok: true, present: false, value: 0, reason: '' };
+  }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+    return { ok: true, present: true, value: raw, reason: '' };
+  }
+  return {
+    ok: false,
+    present: true,
+    value: raw,
+    reason: `gate-invalid-${fieldName}(type=${raw === null ? 'null' : typeof raw})`,
+  };
+}
+
+function assertGateAndPendingClearHealthy(gate, scope, stage = 'operation') {
+  if (!gate || typeof gate !== 'object') return { state: 'none', value: null, reason: '' };
+  if (gate.gateCorrupt === true) {
+    const reason = gate.gateCorruptReason || 'gate-fields-corrupt';
+    throw new PluginError(
+      'PENDING_CLEAR_CORRUPT',
+      t(
+        `密钥闸门字段格式异常（${reason}），已拒绝执行（${stage}）并保留原记录。`,
+        `Corrupt ai_key_push_gates fields detected before ${stage} (${reason}); aborting with 0 writes and preserving raw gate.`,
+      ),
+      { scope, stage, reason },
+    );
+  }
+  const clearSeqChk = parseStrictGateNonNegInt(gate.clearSeq, 'clearSeq');
+  const minKeyGenChk = parseStrictGateNonNegInt(gate.minKeyGen, 'minKeyGen');
+  const lastVerifiedChk = parseStrictGateNonNegInt(gate.lastVerifiedKeyGen, 'lastVerifiedKeyGen');
+  const nextIssuedChk = parseStrictGateNonNegInt(gate.nextIssuedKeyGen, 'nextIssuedKeyGen');
+  const bad = [clearSeqChk, minKeyGenChk, lastVerifiedChk, nextIssuedChk].filter((c) => !c.ok);
+  if (bad.length > 0) {
+    const reason = bad.map((c) => c.reason).join(';');
+    throw new PluginError(
+      'PENDING_CLEAR_CORRUPT',
+      t(
+        `密钥闸门字段格式异常（${reason}），已拒绝执行（${stage}）并保留原记录。`,
+        `Corrupt ai_key_push_gates fields detected before ${stage} (${reason}); aborting with 0 writes and preserving raw gate.`,
+      ),
+      { scope, stage, reason },
+    );
+  }
+  const pcCheck = validatePendingClearAgainstGate(gate.pendingClear, clearSeqChk.value, minKeyGenChk.value);
+  if (pcCheck.state === 'corrupt') {
+    throw new PluginError(
+      'PENDING_CLEAR_CORRUPT',
+      t(
+        `待确认清除记录 pendingClear 格式异常或与当前闸门不一致（${pcCheck.reason}），已拒绝执行（${stage}）并保留原记录。`,
+        `Corrupt or mismatched pendingClear detected before ${stage} (${pcCheck.reason}); aborting with 0 writes and preserving raw record.`,
+      ),
+      { scope, stage, reason: pcCheck.reason },
+    );
+  }
+  return pcCheck;
+}
+
 function sanitizeAiKeyPushGates(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out = {};
   for (const [rawScope, val] of Object.entries(raw)) {
     const scope = String(rawScope || '').trim().slice(0, 64);
     if (!scope || !val || typeof val !== 'object' || Array.isArray(val)) continue;
-    const clearSeq = normalizeNonNegInt(val.clearSeq, 0);
-    const minKeyGen = normalizeNonNegInt(val.minKeyGen, 0);
-    const nextIssuedKeyGen = Math.max(normalizeNonNegInt(val.nextIssuedKeyGen, 0), minKeyGen);
-    const lastVerifiedKeyGen = normalizeNonNegInt(val.lastVerifiedKeyGen, 0);
+    // Strict validation WITHOUT Number() washing: preserve valid initial 0 & compatible missing undefined,
+    // while keeping non-safe-integers (e.g. "1"/"2") verbatim with gateCorrupt: true!
+    const clearSeqChk = parseStrictGateNonNegInt(val.clearSeq, 'clearSeq');
+    const minKeyGenChk = parseStrictGateNonNegInt(val.minKeyGen, 'minKeyGen');
+    const lastVerifiedChk = parseStrictGateNonNegInt(val.lastVerifiedKeyGen, 'lastVerifiedKeyGen');
+    const nextIssuedChk = parseStrictGateNonNegInt(val.nextIssuedKeyGen, 'nextIssuedKeyGen');
+    const badChecks = [clearSeqChk, minKeyGenChk, lastVerifiedChk, nextIssuedChk].filter((c) => !c.ok);
+    const gateCorrupt = badChecks.length > 0 || val.gateCorrupt === true;
+    const gateCorruptReason =
+      badChecks.length > 0
+        ? badChecks.map((c) => c.reason).join(';')
+        : (typeof val.gateCorruptReason === 'string' ? val.gateCorruptReason : '');
+
+    if (gateCorrupt) {
+      const pcCheck = validatePendingClearAgainstGate(
+        val.pendingClear,
+        clearSeqChk.ok ? clearSeqChk.value : val.clearSeq,
+        minKeyGenChk.ok ? minKeyGenChk.value : val.minKeyGen,
+      );
+      out[scope] = {
+        clearSeq: clearSeqChk.present ? val.clearSeq : 0,
+        minKeyGen: minKeyGenChk.present ? val.minKeyGen : 0,
+        nextIssuedKeyGen: nextIssuedChk.present ? val.nextIssuedKeyGen : 0,
+        blocked: Boolean(val.blocked),
+        lastVerifiedSaveOpId: sanitizeSingleLineText(val.lastVerifiedSaveOpId || '', 128),
+        lastVerifiedKeyGen: lastVerifiedChk.present ? val.lastVerifiedKeyGen : 0,
+        pendingOpId: sanitizeSingleLineText(val.pendingOpId || '', 128),
+        pendingClear: val.pendingClear === undefined ? null : val.pendingClear,
+        gateCorrupt: true,
+        gateCorruptReason: gateCorruptReason || 'gate-fields-corrupt',
+        ...(pcCheck.state === 'corrupt' ? { pendingClearCorrupt: true, pendingClearCorruptReason: pcCheck.reason } : {}),
+        unverifiedWrite: Boolean(val.unverifiedWrite),
+        reason: sanitizeSingleLineText(val.reason || '', 64),
+        updatedAt: Number.isFinite(Number(val.updatedAt)) ? Number(val.updatedAt) : Date.now(),
+      };
+      continue;
+    }
+
+    const clearSeq = clearSeqChk.value;
+    const minKeyGen = minKeyGenChk.value;
+    const lastVerifiedKeyGen = lastVerifiedChk.value;
+    const nextIssuedKeyGen = Math.max(nextIssuedChk.value, minKeyGen, lastVerifiedKeyGen);
     // Layer 1 (deserialization): strictly validate pendingClear WITHOUT Number() coercion or dropping corrupt values!
-    // Corrupt pendingClear is preserved verbatim so Layer 2 (save/replay) intercepts with PENDING_CLEAR_CORRUPT and 0 writes!
+    // Corrupt pendingClear is preserved verbatim so Layer 2 (save/replay/clear) intercepts with PENDING_CLEAR_CORRUPT and 0 writes!
     const pcCheck = validatePendingClearAgainstGate(val.pendingClear, clearSeq, minKeyGen);
     const pendingClear = pcCheck.state === 'none' ? null : pcCheck.value;
     out[scope] = {
       clearSeq,
       minKeyGen,
-      nextIssuedKeyGen: Math.max(nextIssuedKeyGen, lastVerifiedKeyGen),
+      nextIssuedKeyGen,
       blocked: Boolean(val.blocked),
       lastVerifiedSaveOpId: sanitizeSingleLineText(val.lastVerifiedSaveOpId || '', 128),
       lastVerifiedKeyGen,
@@ -1077,6 +1224,8 @@ function getAiKeyPushGate(cfg, scope) {
       lastVerifiedKeyGen: 0,
       pendingOpId: '',
       pendingClear: null,
+      gateCorrupt: false,
+      gateCorruptReason: '',
       pendingClearCorrupt: false,
       pendingClearCorruptReason: '',
       unverifiedWrite: false,
@@ -1084,10 +1233,45 @@ function getAiKeyPushGate(cfg, scope) {
     };
   }
   const g = map[cleanScope];
-  const clearSeq = normalizeNonNegInt(g.clearSeq, 0);
-  const minKeyGen = normalizeNonNegInt(g.minKeyGen, 0);
-  const lastVerifiedKeyGen = normalizeNonNegInt(g.lastVerifiedKeyGen, 0);
-  const nextIssuedKeyGen = Math.max(normalizeNonNegInt(g.nextIssuedKeyGen, 0), minKeyGen, lastVerifiedKeyGen);
+  const clearSeqChk = parseStrictGateNonNegInt(g.clearSeq, 'clearSeq');
+  const minKeyGenChk = parseStrictGateNonNegInt(g.minKeyGen, 'minKeyGen');
+  const lastVerifiedChk = parseStrictGateNonNegInt(g.lastVerifiedKeyGen, 'lastVerifiedKeyGen');
+  const nextIssuedChk = parseStrictGateNonNegInt(g.nextIssuedKeyGen, 'nextIssuedKeyGen');
+  const badChecks = [clearSeqChk, minKeyGenChk, lastVerifiedChk, nextIssuedChk].filter((c) => !c.ok);
+  const gateCorrupt = badChecks.length > 0 || g.gateCorrupt === true;
+  const gateCorruptReason =
+    badChecks.length > 0
+      ? badChecks.map((c) => c.reason).join(';')
+      : (typeof g.gateCorruptReason === 'string' ? g.gateCorruptReason : '');
+
+  if (gateCorrupt) {
+    const pcCheck = validatePendingClearAgainstGate(
+      g.pendingClear,
+      clearSeqChk.ok ? clearSeqChk.value : g.clearSeq,
+      minKeyGenChk.ok ? minKeyGenChk.value : g.minKeyGen,
+    );
+    return {
+      clearSeq: clearSeqChk.present ? g.clearSeq : 0,
+      minKeyGen: minKeyGenChk.present ? g.minKeyGen : 0,
+      nextIssuedKeyGen: nextIssuedChk.present ? g.nextIssuedKeyGen : 0,
+      blocked: Boolean(g.blocked),
+      lastVerifiedSaveOpId: typeof g.lastVerifiedSaveOpId === 'string' ? g.lastVerifiedSaveOpId : '',
+      lastVerifiedKeyGen: lastVerifiedChk.present ? g.lastVerifiedKeyGen : 0,
+      pendingOpId: typeof g.pendingOpId === 'string' ? g.pendingOpId : '',
+      pendingClear: g.pendingClear === undefined ? null : g.pendingClear,
+      gateCorrupt: true,
+      gateCorruptReason: gateCorruptReason || 'gate-fields-corrupt',
+      pendingClearCorrupt: pcCheck.state === 'corrupt',
+      pendingClearCorruptReason: pcCheck.state === 'corrupt' ? pcCheck.reason : '',
+      unverifiedWrite: Boolean(g.unverifiedWrite),
+      reason: typeof g.reason === 'string' ? g.reason : '',
+    };
+  }
+
+  const clearSeq = clearSeqChk.value;
+  const minKeyGen = minKeyGenChk.value;
+  const lastVerifiedKeyGen = lastVerifiedChk.value;
+  const nextIssuedKeyGen = Math.max(nextIssuedChk.value, minKeyGen, lastVerifiedKeyGen);
   const pcCheck = validatePendingClearAgainstGate(g.pendingClear, clearSeq, minKeyGen);
   return {
     clearSeq,
@@ -1098,6 +1282,8 @@ function getAiKeyPushGate(cfg, scope) {
     lastVerifiedKeyGen,
     pendingOpId: typeof g.pendingOpId === 'string' ? g.pendingOpId : '',
     pendingClear: pcCheck.state === 'none' ? null : pcCheck.value,
+    gateCorrupt: false,
+    gateCorruptReason: '',
     pendingClearCorrupt: pcCheck.state === 'corrupt',
     pendingClearCorruptReason: pcCheck.state === 'corrupt' ? pcCheck.reason : '',
     unverifiedWrite: Boolean(g.unverifiedWrite),
@@ -1320,6 +1506,8 @@ function applyKeyPushGateBlockOnDraft(draft, aiScope, reason = 'key-cleared') {
   const cleanReason = sanitizeSingleLineText(reason || 'key-cleared', 64) || 'key-cleared';
   const gates = sanitizeAiKeyPushGates(draft.ai_key_push_gates);
   const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
+  // Intercept corrupt gate fields or corrupt/mismatched pendingClear BEFORE any clearSeq increment or KV write!
+  assertGateAndPendingClearHealthy(prev, cleanScope, 'clear-increment');
   const nextClearSeq = (prev.clearSeq || 0) + 1;
   const nextMinKeyGen = Math.max(prev.minKeyGen || 0, prev.nextIssuedKeyGen || 0, prev.lastVerifiedKeyGen || 0) + 1;
   gates[cleanScope] = {
@@ -1349,7 +1537,7 @@ async function clearPendingClearOnKv(scope, expectedClearSeq) {
   await mutateKvConfig((latestCfg) => {
     const gates = sanitizeAiKeyPushGates(latestCfg.ai_key_push_gates);
     const prev = gates[cleanScope];
-    if (!prev || !prev.pendingClear) return null;
+    if (!prev || prev.gateCorrupt === true || !prev.pendingClear) return null;
     const pcCheck = validatePendingClearAgainstGate(prev.pendingClear, prev.clearSeq, prev.minKeyGen);
     if (pcCheck.state !== 'valid') return null;
     if (prev.clearSeq !== expectedClearSeq || pcCheck.value.clearSeq !== expectedClearSeq) return null;
@@ -1451,86 +1639,49 @@ async function saveChatApiKeyWithFence({
   leaseFields = null,
   expectedEntryClearSeq = undefined,
   draftMutator = null,
-  preReserved = null,
 } = {}) {
   const cleanScope = String(scope || DEFAULT_VAULT_SCOPE).trim() || DEFAULT_VAULT_SCOPE;
-  let saveOpId = preReserved?.saveOpId || generateSaveOpId();
-  let startClearSeq = preReserved?.startClearSeq ?? 0;
-  let startMinKeyGen = preReserved?.startMinKeyGen ?? 0;
-  let issuedKeyGen = preReserved?.issuedKeyGen ?? 1;
-  let pendingClearToReplay = preReserved?.pendingClearToReplay || null;
-  let reservedCfg = preReserved?.reservedCfg || null;
+  const saveOpId = generateSaveOpId();
+  let startClearSeq = 0;
+  let startMinKeyGen = 0;
+  let issuedKeyGen = 1;
+  let pendingClearToReplay = null;
+  let reservedCfg = null;
 
-  if (!preReserved) {
-    reservedCfg = await mutateKvConfig((latestCfg) => {
-      const gates = sanitizeAiKeyPushGates(latestCfg.ai_key_push_gates);
-      const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
-      // Layer 2a: strictly verify raw pendingClear against owning gate BEFORE any reservation or KV write!
-      const prevPcCheck = validatePendingClearAgainstGate(prev.pendingClear, prev.clearSeq, prev.minKeyGen);
-      if (prevPcCheck.state === 'corrupt') {
-        throw new PluginError(
-          'PENDING_CLEAR_CORRUPT',
-          t(
-            `待确认清除记录 pendingClear 格式异常或与当前闸门不一致（${prevPcCheck.reason}），已拒绝保存与补放并保留原记录。`,
-            `Corrupt or mismatched pendingClear detected before reservation (${prevPcCheck.reason}); aborting save with 0 writes and preserving raw pendingClear.`,
-          ),
-          { scope: cleanScope, reason: prevPcCheck.reason },
-        );
-      }
-      if (expectedEntryClearSeq !== undefined && (prev.clearSeq || 0) !== expectedEntryClearSeq) {
-        throw new PluginError(
-          'CHAT_KEY_SAVE_SUPERSEDED_BY_CLEAR',
-          t(
-            `保存模型密钥前已被新的清除操作取代（clearSeq ${expectedEntryClearSeq} -> ${prev.clearSeq || 0}），已中止旧保存意图。`,
-            `AI key save intent superseded by newer clear before reservation (clearSeq ${expectedEntryClearSeq} -> ${prev.clearSeq || 0}); refusing to rebind.`,
-          ),
-          { scope: cleanScope, expectedEntryClearSeq, currentClearSeq: prev.clearSeq || 0 },
-        );
-      }
-      const baseDraft = typeof draftMutator === 'function' ? draftMutator(latestCfg) : latestCfg;
-      if (!baseDraft || typeof baseDraft !== 'object') {
-        throw new PluginError('INVALID_STATE', 'Save draftMutator must return an updated config object.');
-      }
-      const draftGates = sanitizeAiKeyPushGates(baseDraft.ai_key_push_gates || latestCfg.ai_key_push_gates);
-      const latestPrev = draftGates[cleanScope] || prev;
-      const draftPcCheck = validatePendingClearAgainstGate(latestPrev.pendingClear, latestPrev.clearSeq, latestPrev.minKeyGen);
-      if (draftPcCheck.state === 'corrupt') {
-        throw new PluginError(
-          'PENDING_CLEAR_CORRUPT',
-          t(
-            `待确认清除记录 pendingClear 格式异常或与当前闸门不一致（${draftPcCheck.reason}），已拒绝保存。`,
-            `Corrupt or mismatched pendingClear detected (${draftPcCheck.reason}); aborting save.`,
-          ),
-          { scope: cleanScope, reason: draftPcCheck.reason },
-        );
-      }
-      startClearSeq = latestPrev.clearSeq || 0;
-      startMinKeyGen = latestPrev.minKeyGen || 0;
-      pendingClearToReplay = draftPcCheck.state === 'valid' ? { ...draftPcCheck.value } : null;
-      issuedKeyGen = Math.max(latestPrev.nextIssuedKeyGen || 0, latestPrev.lastVerifiedKeyGen || 0, latestPrev.minKeyGen || 0) + 1;
-      draftGates[cleanScope] = {
-        ...latestPrev,
-        nextIssuedKeyGen: issuedKeyGen,
-        pendingOpId: saveOpId,
-        updatedAt: Date.now(),
-      };
-      return { ...baseDraft, ai_key_push_gates: draftGates };
-    });
-  } else if (pendingClearToReplay !== null && pendingClearToReplay !== undefined) {
-    // Layer 2b for preReserved callers: strictly verify pendingClear against (startClearSeq, startMinKeyGen) without Number() or || fallback!
-    const prePcCheck = validatePendingClearAgainstGate(pendingClearToReplay, startClearSeq, startMinKeyGen);
-    if (prePcCheck.state === 'corrupt') {
+  reservedCfg = await mutateKvConfig((latestCfg) => {
+    const gates = sanitizeAiKeyPushGates(latestCfg.ai_key_push_gates);
+    const prev = gates[cleanScope] || getAiKeyPushGate({}, cleanScope);
+    // Layer 2a: strictly verify raw gate fields & pendingClear BEFORE any reservation, draftMutator, or KV write!
+    assertGateAndPendingClearHealthy(prev, cleanScope, 'reservation');
+    if (expectedEntryClearSeq !== undefined && (prev.clearSeq || 0) !== expectedEntryClearSeq) {
       throw new PluginError(
-        'PENDING_CLEAR_CORRUPT',
+        'CHAT_KEY_SAVE_SUPERSEDED_BY_CLEAR',
         t(
-          `待补放 pendingClear 格式异常或与当前闸门不一致（${prePcCheck.reason}），已拒绝调用 Worker。`,
-          `Corrupt or mismatched preReserved pendingClear (${prePcCheck.reason}); aborting before Worker call.`,
+          `保存模型密钥前已被新的清除操作取代（clearSeq ${expectedEntryClearSeq} -> ${prev.clearSeq || 0}），已中止旧保存意图。`,
+          `AI key save intent superseded by newer clear before reservation (clearSeq ${expectedEntryClearSeq} -> ${prev.clearSeq || 0}); refusing to rebind.`,
         ),
-        { scope: cleanScope, reason: prePcCheck.reason },
+        { scope: cleanScope, expectedEntryClearSeq, currentClearSeq: prev.clearSeq || 0 },
       );
     }
-    pendingClearToReplay = prePcCheck.state === 'valid' ? prePcCheck.value : null;
-  }
+    const baseDraft = typeof draftMutator === 'function' ? draftMutator(latestCfg) : latestCfg;
+    if (!baseDraft || typeof baseDraft !== 'object') {
+      throw new PluginError('INVALID_STATE', 'Save draftMutator must return an updated config object.');
+    }
+    const draftGates = sanitizeAiKeyPushGates(baseDraft.ai_key_push_gates || latestCfg.ai_key_push_gates);
+    const latestPrev = draftGates[cleanScope] || prev;
+    const draftPcCheck = assertGateAndPendingClearHealthy(latestPrev, cleanScope, 'reservation-draft');
+    startClearSeq = latestPrev.clearSeq || 0;
+    startMinKeyGen = latestPrev.minKeyGen || 0;
+    pendingClearToReplay = draftPcCheck.state === 'valid' ? { ...draftPcCheck.value } : null;
+    issuedKeyGen = Math.max(latestPrev.nextIssuedKeyGen || 0, latestPrev.lastVerifiedKeyGen || 0, latestPrev.minKeyGen || 0) + 1;
+    draftGates[cleanScope] = {
+      ...latestPrev,
+      nextIssuedKeyGen: issuedKeyGen,
+      pendingOpId: saveOpId,
+      updatedAt: Date.now(),
+    };
+    return { ...baseDraft, ai_key_push_gates: draftGates };
+  });
 
   const replayPendingClear = async (pcObj, expectedGateSeq, expectedGateMin) => {
     const pcCheck = validatePendingClearAgainstGate(pcObj, expectedGateSeq, expectedGateMin);
@@ -1636,6 +1787,16 @@ async function saveChatApiKeyWithFence({
 
   nextCfg = await mutateKvConfig((latestCfg) => {
     const latestGate = getAiKeyPushGate(latestCfg, cleanScope);
+    if (latestGate.gateCorrupt === true) {
+      throw new PluginError(
+        'PENDING_CLEAR_CORRUPT',
+        t(
+          `提交密钥回执时检测到闸门字段损坏（${latestGate.gateCorruptReason || 'gate-corrupt'}），已拒绝修改闸门。`,
+          `Corrupt gate detected during save receipt commit (${latestGate.gateCorruptReason || 'gate-corrupt'}); refusing mutation.`,
+        ),
+        { scope: cleanScope, reason: latestGate.gateCorruptReason || 'gate-corrupt' },
+      );
+    }
     const clearSeqChanged = latestGate.clearSeq !== startClearSeq;
     const exactKeyGenMatch = Number.isSafeInteger(receiptKeyGen) && receiptKeyGen === issuedKeyGen;
     const exactClearSeqMatch = Number.isSafeInteger(receiptClearSeq) && receiptClearSeq === startClearSeq;
@@ -1749,38 +1910,21 @@ async function recordObligationFailureInKv(entries = []) {
         continue;
       }
       // Exact (pid, obligationId, expectedGen) matching!
+      // P1-A invariant: failure continuation inside KV lock MUST NEVER expand targeted targetSns
+      // with unrelated SNs and MUST NEVER revoke any already-verified SN from clearedSns!
       const obId = String(item.obligationId || '').trim();
       const expGen = item.expectedGen;
       if (!obId || !isStrictPosSafeInt(expGen)) continue;
       const entry = draft.pending_ai_revocations[pid];
       if (!entry || !Array.isArray(entry.obligations)) continue;
-      const idx = entry.obligations.findIndex((o) => o.id === obId && o.gen === expGen);
-      if (idx < 0) continue;
-      const prevOb = entry.obligations[idx];
-      if (itemSn) {
-        if (prevOb.allInstances === true) {
-          const nextCleared = (prevOb.clearedSns || []).filter((s) => s !== itemSn);
-          if (nextCleared.length !== (prevOb.clearedSns || []).length) {
-            const nextObs = [...entry.obligations];
-            nextObs[idx] = { ...prevOb, clearedSns: nextCleared, updatedAt: now };
-            draft.pending_ai_revocations[pid] = { obligations: nextObs };
-            mutated = true;
-          }
-        } else {
-          const nextTargets = [...new Set([...(prevOb.targetSns || []), itemSn])];
-          const nextCleared = (prevOb.clearedSns || []).filter((s) => s !== itemSn);
-          if (
-            nextTargets.length !== (prevOb.targetSns || []).length ||
-            nextCleared.length !== (prevOb.clearedSns || []).length
-          ) {
-            const nextObs = [...entry.obligations];
-            nextObs[idx] = { ...prevOb, targetSns: nextTargets, clearedSns: nextCleared, updatedAt: now };
-            draft.pending_ai_revocations[pid] = { obligations: nextObs };
-            mutated = true;
-          }
-        }
-      }
-      // List failure (itemSn === ''): exact (id, gen) obligation already persists untouched (no gen bump, no clearedSns wipe!)
+      const matched = entry.obligations.filter((o) => o.id === obId && o.gen === expGen);
+      if (matched.length !== 1) continue;
+      const prevOb = matched[0];
+      if (prevOb.fenceInvalid === true) continue;
+      // If itemSn is provided, verify it is actually applicable & still pending for prevOb:
+      //   - For targeted obligations (allInstances === false), unrelated SNs not in targetSns are ignored (never added).
+      //   - Already-cleared SNs in clearedSns are NEVER removed (never revoking verified watermark receipts).
+      //   - Applicable un-cleared SNs already remain pending in KV untouched (no gen bump, no scope expansion).
     }
     return mutated ? draft : null;
   });
@@ -1844,22 +1988,38 @@ async function ensureCloudDisableObligationInKv(profileId, sn, { reason = 'cloud
 }
 
 // Single-obligation single-instance settlement matching exact quadruple (pid, id, gen, sn):
-//   - keyedOnly === true (legacyPartialMissingSourceInjectSeq only): records keyedClearedSns, NEVER clearedSns, NEVER removes obligation!
-//   - Normal valid obligation: records sn in clearedSns; if allInstances === false and all targetSns are covered in clearedSns,
-//     removes ONLY this obligation; deletes pending_ai_revocations[pid] ONLY when obligations.length === 0!
-//   - NEVER touches invalid/partial obligations or any other obligation's clearedSns!
-async function markObligationSnClearedInKv(profileId, obligationId, expectedGen, sn, { keyedOnly = false } = {}) {
+//   - Hard receipt/terminal-delete boundary (P1-B): callers MUST explicitly prove ONE of:
+//       * keyedOnly: true (legacyPartialMissingSourceInjectSeq keyed half only; NEVER settles obligation)
+//       * verifiedWatermarkReceipt: true (genuine gateway revocation receipt with watermarkRecorded === true)
+//       * terminalDeletedConfirmed: true (confirmed HTTP 200/204 terminal instance deletion; NEVER HTTP 202)
+//   - Targeted obligation boundary (allInstances === false): may settle independently EVEN when listing had
+//     filtered: true / coverageComplete: false ONLY once EVERY target in targetSns has individually received
+//     a verified watermarkRecorded === true receipt (or confirmed terminal 200/204 deletion).
+//   - Full-instance obligation (allInstances === true): NEVER removes the obligation here; only appends sn to clearedSns.
+//   - NEVER touches invalid/partial/conflicting-duplicate obligations or any other obligation's clearedSns!
+async function markObligationSnClearedInKv(
+  profileId,
+  obligationId,
+  expectedGen,
+  sn,
+  { keyedOnly = false, verifiedWatermarkReceipt = false, terminalDeletedConfirmed = false } = {},
+) {
   const pid = String(profileId || '').trim().slice(0, 64);
   const obId = String(obligationId || '').trim();
   const cleanSn = String(sn || '').trim();
   if (isInvalidPendingProfileId(pid) || !obId || !isStrictPosSafeInt(expectedGen) || !cleanSn) return;
+  if (keyedOnly !== true && verifiedWatermarkReceipt !== true && terminalDeletedConfirmed !== true) return;
   await mutateKvConfig((latestCfg) => {
     const seqRef = { seq: normalizeNonNegInt(latestCfg.pending_ai_revocations_seq, 0) };
     const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations, latestCfg.profiles, seqRef);
     const entry = nextMap[pid];
     if (!entry || !Array.isArray(entry.obligations)) return null;
-    const idx = entry.obligations.findIndex((o) => o.id === obId && o.gen === expectedGen);
-    if (idx < 0) return null;
+    const matchIndices = [];
+    for (let i = 0; i < entry.obligations.length; i += 1) {
+      if (entry.obligations[i].id === obId && entry.obligations[i].gen === expectedGen) matchIndices.push(i);
+    }
+    if (matchIndices.length !== 1) return null;
+    const idx = matchIndices[0];
     const ob = entry.obligations[idx];
 
     if (keyedOnly === true) {
@@ -1882,10 +2042,12 @@ async function markObligationSnClearedInKv(profileId, obligationId, expectedGen,
       return { ...latestCfg, pending_ai_revocations: nextMap, pending_ai_revocations_seq: seqRef.seq };
     }
 
+    // Targeted obligation (allInstances === false): settle independently ONLY when ALL targetSns
+    // have individually received verified watermarkRecorded === true receipts (or confirmed terminal 200/204 deletes).
     const targets = Array.isArray(ob.targetSns) ? ob.targetSns : [];
     if (!targets.includes(cleanSn)) return null;
     const nextCleared = [...new Set([...(ob.clearedSns || []), cleanSn])];
-    const allTargetsCleared = targets.every((s) => nextCleared.includes(s));
+    const allTargetsCleared = targets.length > 0 && targets.every((s) => nextCleared.includes(s));
     const nextObs = [...entry.obligations];
     if (allTargetsCleared) {
       nextObs.splice(idx, 1);
@@ -1939,8 +2101,12 @@ async function finalizeObligationInKv(
     const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations, latestCfg.profiles, seqRef);
     const entry = nextMap[pid];
     if (!entry || !Array.isArray(entry.obligations)) return null;
-    const idx = entry.obligations.findIndex((o) => o.id === obId && o.gen === expectedGen);
-    if (idx < 0) return null;
+    const matchIndices = [];
+    for (let i = 0; i < entry.obligations.length; i += 1) {
+      if (entry.obligations[i].id === obId && entry.obligations[i].gen === expectedGen) matchIndices.push(i);
+    }
+    if (matchIndices.length !== 1) return null;
+    const idx = matchIndices[0];
     const ob = entry.obligations[idx];
     if (ob.fenceInvalid === true || ob.legacyPartialMissingSourceInjectSeq === true) return null;
 
@@ -1998,15 +2164,16 @@ async function recoverPendingRevocationObligationInKv({
       ),
     );
   }
-  let recoveredOb = null;
+  let recoveredObligations = [];
   let remainingCount = 0;
   await mutateKvConfig((latestCfg) => {
     const seqRef = { seq: normalizeNonNegInt(latestCfg.pending_ai_revocations_seq, 0) };
     const nextMap = sanitizePendingAiRevocations(latestCfg.pending_ai_revocations, latestCfg.profiles, seqRef);
     const entry = nextMap[pid];
     const obs = Array.isArray(entry?.obligations) ? entry.obligations : [];
-    const idx = obs.findIndex((o) => o.id === obId && o.gen === gen);
-    if (idx < 0) {
+    // Match ALL copies sharing (obId, gen) so duplicate-id conflict copies are ALL covered (never mis-picked by findIndex!).
+    const matched = obs.filter((o) => o.id === obId && o.gen === gen);
+    if (matched.length === 0) {
       throw new PluginError(
         'OBLIGATION_NOT_FOUND',
         t(
@@ -2016,42 +2183,42 @@ async function recoverPendingRevocationObligationInKv({
         { profile: pid, obligationId: obId, gen },
       );
     }
-    const targetOb = obs[idx];
-    if (targetOb.fenceInvalid === true) {
-      if (acknowledgeInvalidFence !== true) {
+    for (const targetOb of matched) {
+      if (targetOb.fenceInvalid === true) {
+        if (acknowledgeInvalidFence !== true) {
+          throw new PluginError(
+            'EXPLICIT_RECOVERY_ACK_REQUIRED',
+            t(
+              '清理无效围栏义务必须显式传入 acknowledgeInvalidFence: true。',
+              'Recovering a fenceInvalid obligation requires explicit acknowledgeInvalidFence: true.',
+            ),
+            { profile: pid, obligationId: obId, gen },
+          );
+        }
+      } else if (targetOb.legacyPartialMissingSourceInjectSeq === true) {
+        if (acknowledgeLegacyPartialFence !== true) {
+          throw new PluginError(
+            'EXPLICIT_RECOVERY_ACK_REQUIRED',
+            t(
+              '清理旧版缺 maxSourceInjectSeq 残缺义务必须显式传入 acknowledgeLegacyPartialFence: true。',
+              'Recovering a legacy partial obligation missing maxSourceInjectSeq requires explicit acknowledgeLegacyPartialFence: true.',
+            ),
+            { profile: pid, obligationId: obId, gen },
+          );
+        }
+      } else {
         throw new PluginError(
-          'EXPLICIT_RECOVERY_ACK_REQUIRED',
+          'OBLIGATION_NOT_RECOVERABLE',
           t(
-            '清理无效围栏义务必须显式传入 acknowledgeInvalidFence: true。',
-            'Recovering a fenceInvalid obligation requires explicit acknowledgeInvalidFence: true.',
+            '该义务拥有完整有效围栏，不能通过显式恢复跳过，必须执行正常带围栏撤销结清。',
+            'Obligation has a complete valid fence and cannot be force-cleared; execute normal fenced revocation instead.',
           ),
           { profile: pid, obligationId: obId, gen },
         );
       }
-    } else if (targetOb.legacyPartialMissingSourceInjectSeq === true) {
-      if (acknowledgeLegacyPartialFence !== true) {
-        throw new PluginError(
-          'EXPLICIT_RECOVERY_ACK_REQUIRED',
-          t(
-            '清理旧版缺 maxSourceInjectSeq 残缺义务必须显式传入 acknowledgeLegacyPartialFence: true。',
-            'Recovering a legacy partial obligation missing maxSourceInjectSeq requires explicit acknowledgeLegacyPartialFence: true.',
-          ),
-          { profile: pid, obligationId: obId, gen },
-        );
-      }
-    } else {
-      throw new PluginError(
-        'OBLIGATION_NOT_RECOVERABLE',
-        t(
-          '该义务拥有完整有效围栏，不能通过显式恢复跳过，必须执行正常带围栏撤销结清。',
-          'Obligation has a complete valid fence and cannot be force-cleared; execute normal fenced revocation instead.',
-        ),
-        { profile: pid, obligationId: obId, gen },
-      );
     }
-    recoveredOb = targetOb;
-    const nextObs = [...obs];
-    nextObs.splice(idx, 1);
+    recoveredObligations = matched;
+    const nextObs = obs.filter((o) => !(o.id === obId && o.gen === gen));
     remainingCount = nextObs.length;
     if (nextObs.length === 0) {
       delete nextMap[pid];
@@ -2066,8 +2233,10 @@ async function recoverPendingRevocationObligationInKv({
     profile: pid,
     obligationId: obId,
     gen,
+    recoveredCount: recoveredObligations.length,
     remainingCount,
-    recoveredObligation: recoveredOb,
+    recoveredObligation: recoveredObligations[0] || null,
+    recoveredObligations,
   };
 }
 
@@ -2230,6 +2399,10 @@ async function writeKvConfigUnlocked(nextCfg, { expectedRev = undefined, lockHan
   const cleanProfiles = Array.isArray(nextCfg?.profiles) ? nextCfg.profiles.map(sanitizeProfileForKv) : [];
   const seqRef = { seq: normalizeNonNegInt(nextCfg?.pending_ai_revocations_seq, 0) };
   const cleanPending = sanitizePendingAiRevocations(nextCfg?.pending_ai_revocations, cleanProfiles, seqRef);
+  // Variable semantics (P0-3):
+  //   - `expectedRev` (param) / `prevRev`: previous revision `r` (sent in X-CloudDive-Expected-Rev & stored as pendingPut.previousRev)
+  //   - `nextRev`: target new revision `r + 1` (written to safeCfg._kvRev & stored as pendingPut.expectedRev)
+  //   - Read-only GET /kv reconciliation ALWAYS strictly verifies `GET._kvRev === nextRev && GET._kvWriteId === writeId`!
   const nextRev = normalizeNonNegInt(nextCfg?._kvRev, 0);
   const prevRev = typeof expectedRev === 'number' && Number.isSafeInteger(expectedRev) && expectedRev >= 0 ? expectedRev : nextRev;
   const writeId = generateKvWriteId();
@@ -2409,89 +2582,75 @@ async function writeKvConfigUnlocked(nextCfg, { expectedRev = undefined, lockHan
     putUnknownError = err instanceof Error ? err.message : String(err);
   }
 
-  // Handle unknown PUT outcome (thrown error/timeout, missing response, or 408/504 timeout status):
-  // Read-only GET /kv inside the lock: ONLY if observed _kvRev === nextRev && _kvWriteId === writeId
-  // may we commit_kv_put and return the committed config (never blind retry); otherwise quarantine and throw KV_WRITE_OUTCOME_UNKNOWN!
-  if (putUnknownError !== null || !resp || resp.status === 408 || resp.status === 504) {
-    const unknownReason = putUnknownError || (!resp ? 'empty-response' : `HTTP ${resp.status}`);
-    let observedCommitted = false;
+  const syncProfilesBestEffort = () => {
     try {
-      const checkResp = await fetch('/kv');
-      if (checkResp && checkResp.ok && checkResp.status !== 404) {
-        const checkObj = await checkResp.json();
-        if (
-          checkObj &&
-          typeof checkObj === 'object' &&
-          !Array.isArray(checkObj) &&
-          checkObj._kvRev === nextRev &&
-          checkObj._kvWriteId === writeId
-        ) {
-          observedCommitted = true;
-        }
+      if (hasNodeRequest) {
+        void cindy.node
+          .request({
+            method: 'plugin/sync_profiles',
+            params: {
+              profiles: Array.isArray(safeCfg?.profiles) ? safeCfg.profiles : [],
+              defaultProfileId: safeCfg?.defaultProfileId || '',
+              pluginVersion: PLUGIN_VERSION,
+            },
+            timeoutMs: 8000,
+          })
+          .catch(() => {});
       }
     } catch {}
-    if (observedCommitted) {
-      await commitPendingPutOnLock();
-      // Best-effort profile metadata sync after confirmed commit
-      try {
-        if (hasNodeRequest) {
-          void cindy.node
-            .request({
-              method: 'plugin/sync_profiles',
-              params: {
-                profiles: Array.isArray(safeCfg?.profiles) ? safeCfg.profiles : [],
-                defaultProfileId: safeCfg?.defaultProfileId || '',
-                pluginVersion: PLUGIN_VERSION,
-              },
-              timeoutMs: 8000,
-            })
-            .catch(() => {});
-        }
-      } catch {}
-      return safeCfg;
-    }
-    await quarantineUnknownPutOutcome(unknownReason);
+  };
+
+  // Definite terminal states (P0-3):
+  //   1. Explicit committed success: ONLY HTTP 200 / 201 / 204 (strictly EXCLUDING 202 Accepted!)
+  //   2. Explicit rejected CAS conflict: ONLY HTTP 409 / 412
+  //   3. EVERY OTHER status (202, 400/401/403/404/405/413/422, 408/429/500/502/503/504, thrown error, empty response)
+  //      is treated as UNKNOWN outcome -> read-only GET /kv reconciliation inside the lock!
+  const status = putUnknownError === null && resp && typeof resp.status === 'number' ? resp.status : 0;
+
+  if (putUnknownError === null && (status === 200 || status === 201 || status === 204)) {
+    await commitPendingPutOnLock();
+    syncProfilesBestEffort();
+    return safeCfg;
   }
 
-  if (resp.status === 409 || resp.status === 412) {
+  if (putUnknownError === null && (status === 409 || status === 412)) {
     await commitPendingPutOnLock();
     throw new PluginError(
       'KV_WRITE_CONFLICT',
       t(
-        `本地配置并发写入冲突（HTTP ${resp.status}，期望版本 _kvRev=${expectedRev}），已拒绝覆盖以防旧操作重绑。`,
-        `Concurrent /kv write conflict (HTTP ${resp.status}, expected _kvRev=${expectedRev}); write rejected without auto-rebind.`,
+        `本地配置并发写入冲突（HTTP ${status}，期望版本 _kvRev=${prevRev}），已拒绝覆盖以防旧操作重绑。`,
+        `Concurrent /kv write conflict (HTTP ${status}, expected _kvRev=${prevRev}); write rejected without auto-rebind.`,
       ),
-      { status: resp.status, expectedRev },
-    );
-  }
-  if (!resp.ok) {
-    await commitPendingPutOnLock();
-    throw new PluginError(
-      'KV_WRITE_FAILED',
-      t(`保存配置失败（HTTP ${resp.status || 0}）`, `Failed to save settings (HTTP ${resp.status || 0})`),
+      { status, expectedRev: prevRev },
     );
   }
 
-  // Explicit 2xx PUT confirmed -> commit/clear pendingPut and refresh (dev, ino)!
-  await commitPendingPutOnLock();
-
-  // Best-effort sync of non-secret profile metadata into independent plugin home (~/.clouddive-plugin/profiles/index.json)
+  // Unknown PUT outcome -> read-only GET /kv inside the lock:
+  // ONLY if observed _kvRev === nextRev && _kvWriteId === writeId may we commit_kv_put & unlock;
+  // observing old r, (nextRev, different writeId), 404, or read failure ALWAYS quarantines and throws KV_WRITE_OUTCOME_UNKNOWN!
+  const unknownReason = putUnknownError || (!resp ? 'empty-response' : `HTTP ${status}`);
+  let observedCommitted = false;
   try {
-    if (hasNodeRequest) {
-      void cindy.node
-        .request({
-          method: 'plugin/sync_profiles',
-          params: {
-            profiles: Array.isArray(safeCfg?.profiles) ? safeCfg.profiles : [],
-            defaultProfileId: safeCfg?.defaultProfileId || '',
-            pluginVersion: PLUGIN_VERSION,
-          },
-          timeoutMs: 8000,
-        })
-        .catch(() => {});
+    const checkResp = await fetch('/kv');
+    if (checkResp && checkResp.ok && checkResp.status !== 404) {
+      const checkObj = await checkResp.json();
+      if (
+        checkObj &&
+        typeof checkObj === 'object' &&
+        !Array.isArray(checkObj) &&
+        checkObj._kvRev === nextRev &&
+        checkObj._kvWriteId === writeId
+      ) {
+        observedCommitted = true;
+      }
     }
   } catch {}
-  return safeCfg;
+  if (observedCommitted) {
+    await commitPendingPutOnLock();
+    syncProfilesBestEffort();
+    return safeCfg;
+  }
+  await quarantineUnknownPutOutcome(unknownReason);
 }
 
 async function withCrossVmKvLock(fn) {
@@ -2567,6 +2726,36 @@ async function withCrossVmKvLock(fn) {
         ),
         extraDetails,
       );
+    }
+
+    const definiteNotAcquired = Boolean(
+      lk &&
+        lk.ok === true &&
+        lk.result &&
+        typeof lk.result === 'object' &&
+        lk.result.ok === false &&
+        lk.result.lockNotAcquired === true,
+    );
+    if (definiteNotAcquired) {
+      // Structured definite refusal from worker.cjs before lock acquisition -> ZERO cancel tombstones!
+      const errCode = String(lk.result.errorCode || lk?.errorCode || '');
+      const errMsg = lk.result.message || lk?.message || errCode || 'KV lock was not acquired.';
+      const extraDetails = {
+        cause: errCode || 'LOCK_NOT_ACQUIRED',
+        lockId: reqLockId,
+        notAfter,
+        lockNotAcquired: true,
+        ...(lk.result.details && typeof lk.result.details === 'object' ? lk.result.details : {}),
+      };
+      if (
+        errCode === 'KV_LOCK_QUARANTINED_PUT_UNKNOWN' ||
+        errCode === 'KV_LOCK_ORPHANED_REQUIRES_RECOVERY' ||
+        errCode === 'KV_LOCK_REQUEST_EXPIRED' ||
+        errCode === 'KV_LOCK_CANCELLED'
+      ) {
+        throw new PluginError(errCode, errMsg, extraDetails);
+      }
+      throw new PluginError('KV_LOCK_FAILED', errMsg, extraDetails);
     }
 
     const strictAcquireOk = Boolean(
@@ -2677,9 +2866,11 @@ async function withCrossVmKvLock(fn) {
 
 async function writeKvConfig(nextCfg) {
   return runKvSerialized(() =>
-    withCrossVmKvLock((lockHandle) =>
-      writeKvConfigUnlocked(nextCfg, { expectedRev: normalizeNonNegInt(nextCfg?._kvRev, 0), lockHandle }),
-    ),
+    withCrossVmKvLock((lockHandle) => {
+      const prevRev = normalizeNonNegInt(nextCfg?._kvRev, 0);
+      const nextRev = prevRev + 1;
+      return writeKvConfigUnlocked({ ...nextCfg, _kvRev: nextRev }, { expectedRev: prevRev, lockHandle });
+    }),
   );
 }
 
@@ -3977,6 +4168,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
   }
 
   const allUnique = [];
+  const resumableOffline = [];
   const running = [];
   const offlineSns = [];
   const deletedSns = [];
@@ -3985,18 +4177,18 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
   const ownershipInvalidSns = [];
 
   for (const rec of recordsById.values()) {
-    allUnique.push(rec.item);
     if (rec.conflicted) {
       conflictedSns.push(rec.id);
       statusCoverageIncomplete = true;
       statusCoverageReason = statusCoverageReason || rec.conflictReason || `conflicting-instance:${rec.id}`;
-      // NEVER put conflicted SN into `running` (never revoke, never add to clearedSns)!
+      // NEVER put conflicted SN into `all`, `resumableOffline`, or `running`!
       continue;
     }
     if (rec.ownershipInvalid) {
       ownershipInvalidSns.push(rec.id);
       statusCoverageIncomplete = true;
       statusCoverageReason = statusCoverageReason || rec.ownershipReason || `missing-ownership:${rec.id}`;
+      // NEVER put ownership-invalid SN into `all`, `resumableOffline`, or `running`!
       continue;
     }
     if (!rec.belongsToTargetRepo) continue;
@@ -4020,9 +4212,15 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
     }
     if (rec.statusBucket === 'offline') {
       offlineSns.push(rec.id);
+      allUnique.push(rec.item);
+      // Only verified conflict-free, ownership-matching, branch-matching GitHub Shutdown candidates enter resumableOffline!
+      if (isGithub && rec.normSt === 'shutdown' && (!wantBranch || (Boolean(rec.rawBranch) && rec.rawBranch === wantBranch))) {
+        resumableOffline.push(rec.item);
+      }
       continue;
     }
     // rec.statusBucket === 'running'
+    allUnique.push(rec.item);
     const item = rec.item;
     if (isGithub) {
       running.push({
@@ -4065,6 +4263,7 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
 
   return {
     all: allUnique,
+    resumableOffline,
     running,
     offlineCount,
     offlineSns,
@@ -4505,6 +4704,8 @@ async function revokeHostManagedChatOnRunningProfiles(
         skippedStaleInstances.push({ profile: p.id, reason: 'stale-obligation-superseded' });
         continue;
       }
+      // P0-1: immutable snapshot of obligations that existed BEFORE listRunningWorkspaces!
+      const preListEligibleObs = new Set(matchingListObs.map((ob) => `${p.id}:${ob.id}:${ob.gen}`));
 
       const target = resolveTargetProfile(latestForList, { profile: p.id });
       const vaultScope = getIsolatedVaultScope(target);
@@ -4592,15 +4793,36 @@ async function revokeHostManagedChatOnRunningProfiles(
 
       for (const w of running) {
         if (!w.baseUrl) {
-          failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
-          for (const [k, meta] of touchedObs.entries()) {
-            perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
-            try {
-              await recordObligationFailureInKv([{ profile: p.id, obligationId: meta.id, expectedGen: meta.gen, sn: w.sn }]);
-            } catch (kvErr) {
-              recordSettlementError(p.id, w.sn, kvErr);
+          // P1-A: re-read latest KV inside per-instance lock and ONLY count/record obligations applicable & pending for w.sn!
+          const missingLockKey = buildInstanceLockKey(target, w.sn, '');
+          await withInstanceLock(missingLockKey, async () => {
+            const curCfg = await readKvConfig();
+            const curObs = getProfileObligations(curCfg, p.id);
+            const applicableForMissing = curObs.filter((ob) => {
+              if (expectedList && !expectedList.some((e) => e.id === ob.id && e.gen === ob.gen)) return false;
+              if (!expectedList && onlyScope && onlyScope !== 'all' && ob.scope !== onlyScope) return false;
+              return isObligationPendingForSn(ob, w.sn);
+            });
+            if (applicableForMissing.length === 0) {
+              skippedStaleInstances.push({ profile: p.id, sn: w.sn, reason: 'already-cleared-or-not-applicable' });
+              return;
             }
-          }
+            failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+            for (const ob of applicableForMissing) {
+              const k = obligationKey(ob.id, ob.gen);
+              if (!touchedObs.has(k)) {
+                touchedObs.set(k, { id: ob.id, gen: ob.gen });
+                perObSucceeded.set(k, new Set());
+                perObFailures.set(k, 0);
+              }
+              perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
+              try {
+                await recordObligationFailureInKv([{ profile: p.id, obligationId: ob.id, expectedGen: ob.gen, sn: w.sn }]);
+              } catch (kvErr) {
+                recordSettlementError(p.id, w.sn, kvErr);
+              }
+            }
+          });
           continue;
         }
         const lockKey = buildInstanceLockKey(target, w.sn, w.baseUrl);
@@ -4676,7 +4898,7 @@ async function revokeHostManagedChatOnRunningProfiles(
                 modeEpoch: rv.modeEpoch,
               });
               try {
-                await markObligationSnClearedInKv(p.id, ob.id, ob.gen, w.sn);
+                await markObligationSnClearedInKv(p.id, ob.id, ob.gen, w.sn, { verifiedWatermarkReceipt: true });
               } catch (kvErr) {
                 perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
                 recordSettlementError(p.id, w.sn, kvErr);
@@ -4706,10 +4928,12 @@ async function revokeHostManagedChatOnRunningProfiles(
         });
       }
 
-      // Independently finalize EACH touched obligation matching exact (pid, id, gen) ONLY when coverageComplete === true and per-ob failures === 0!
+      // Independently finalize EACH touched obligation matching exact (pid, id, gen) ONLY when
+      // it existed BEFORE listRunningWorkspaces (preListEligibleObs), coverageComplete === true, and per-ob failures === 0!
       if (paginationComplete === true && coverageComplete === true && running.length > 0) {
         const runningSnList = running.map((w) => w.sn).filter(Boolean);
         for (const [k, meta] of touchedObs.entries()) {
+          if (!preListEligibleObs.has(`${p.id}:${meta.id}:${meta.gen}`)) continue;
           const obFailCount = perObFailures.get(k) || 0;
           if (obFailCount > 0) continue;
           try {
@@ -4841,6 +5065,16 @@ async function pushChatConfigToGateway(
 
   // Hard security gate 3: check persisted ai_key_push_gates[aiKeyScope] BEFORE any outbound call!
   const gate = getAiKeyPushGate(cfg, eff.aiKeyScope);
+  if (gate.gateCorrupt || gate.pendingClearCorrupt) {
+    return {
+      injected: false,
+      skipped: true,
+      refused: true,
+      errorCode: 'PENDING_CLEAR_CORRUPT',
+      reason: 'pending-clear-corrupt',
+      keyScope: eff.aiKeyScope,
+    };
+  }
   if (eff.provider !== 'cnb' && gate.blocked) {
     return {
       injected: false,
@@ -5356,10 +5590,11 @@ async function executeLockedInstanceSync(
       }
 
       // rv.ok === true && rv.watermarkRecorded === true -> settle THIS obligation for w.sn in KV!
-      await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn);
+      await markObligationSnClearedInKv(freshTarget.id, ob.id, ob.gen, w.sn, { verifiedWatermarkReceipt: true });
 
       if (rv.staleRevokeIgnored === true) {
-        // Settle THIS obligation individually, DO NOT advance expectedEpoch, and LATCH block for this round!
+        // P0-7: settle THIS obligation individually, DO NOT advance expectedEpoch, and UNCONDITIONALLY LATCH block
+        // for this round (across ALL sync modes, including ordinary hybrid sync) while continuing remaining valid obligations!
         obligationResults.push({
           obligationId: ob.id,
           gen: ob.gen,
@@ -5372,13 +5607,11 @@ async function executeLockedInstanceSync(
           modeBootId: rv.modeBootId,
           modeEpoch: rv.modeEpoch,
         });
-        if (requireBaseline || immutableBaseline || wantCloud) {
-          latchBlock(
-            'MODE_EPOCH_DRIFT_DURING_REVOKE',
-            `Revocation returned staleRevokeIgnored=true (reason=${rv.reason || 'stale'}); refusing to proceed with mode write or host injection.`,
-            { conflict: true },
-          );
-        }
+        latchBlock(
+          'MODE_EPOCH_DRIFT_DURING_REVOKE',
+          `Revocation returned staleRevokeIgnored=true (reason=${rv.reason || 'stale'}); refusing to proceed with mode write or host injection.`,
+          { conflict: true },
+        );
         continue;
       }
 
@@ -5774,9 +6007,13 @@ async function syncRunningProfilesHybridAndAi(
   let runningCount = 0;
 
   for (const p of targets) {
-    const startObs = getProfileObligations(freshInitCfg, p.id);
+    let startObs = getProfileObligations(freshInitCfg, p.id);
     try {
-      const target = resolveTargetProfile(freshInitCfg, { profile: p.id });
+      // P0-1: snapshot obligations that existed strictly BEFORE listRunningWorkspaces into an immutable Set!
+      const preListCfg = await readKvConfig();
+      startObs = getProfileObligations(preListCfg, p.id);
+      const preListEligibleObs = new Set(startObs.map((ob) => `${p.id}:${ob.id}:${ob.gen}`));
+      const target = resolveTargetProfile(preListCfg, { profile: p.id });
       const {
         running,
         offlineSns = [],
@@ -5864,12 +6101,24 @@ async function syncRunningProfilesHybridAndAi(
       for (const w of running) {
         if (!w.baseUrl) {
           failedInstances.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
-          if (syncMode && freshInitCfg.hybrid_mode_enabled === false) {
-            for (const k of touchedObs.keys()) {
+          // P1-A: inside per-instance lock re-check KV and ONLY count failures for obligations applicable & pending for w.sn!
+          const missingLockKey = buildInstanceLockKey(target, w.sn, '');
+          await withInstanceLock(missingLockKey, async () => {
+            const curCfg = await readKvConfig();
+            const applicableForMissing = getProfileObligations(curCfg, p.id).filter((ob) => isObligationPendingForSn(ob, w.sn));
+            for (const ob of applicableForMissing) {
+              const k = obligationKey(ob.id, ob.gen);
+              if (!touchedObs.has(k)) {
+                touchedObs.set(k, { id: ob.id, gen: ob.gen });
+                perObSucceeded.set(k, new Set());
+                perObFailures.set(k, 0);
+              }
               perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
             }
-            failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
-          }
+            if ((syncMode && curCfg.hybrid_mode_enabled === false) || applicableForMissing.length > 0) {
+              failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+            }
+          });
           continue;
         }
         runningCount += 1;
@@ -5961,6 +6210,8 @@ async function syncRunningProfilesHybridAndAi(
       if (paginationComplete === true && coverageComplete === true && running.length > 0) {
         const runningSnList = running.map((w) => w.sn).filter(Boolean);
         for (const [k, meta] of touchedObs.entries()) {
+          // P0-1: NEVER finalize a newly-created obligation using a stale pre-list workspace inventory!
+          if (!preListEligibleObs.has(`${p.id}:${meta.id}:${meta.gen}`)) continue;
           const obFailCount = perObFailures.get(k) || 0;
           if (obFailCount > 0) continue;
           try {
@@ -10010,13 +10261,83 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   sendProgress(callId, 1, 4, t('检查云桌面状态…', 'Checking workspace state…'));
 
   await verifyPrivateRepo(target, callId);
-  const { all, running } = await listRunningWorkspaces(target, callId);
+  const {
+    running,
+    resumableOffline = [],
+    conflictedSns = [],
+    ownershipInvalidSns = [],
+    unknownStatusSns = [],
+    paginationComplete,
+    paginationReason,
+    paginationError,
+    coverageReason,
+  } = await listRunningWorkspaces(target, callId);
+
+  const assertGithubCodespaceDetailMatches = (detail, expectedSn, targetRepo, targetBranch, { stage = 'detail', requireFields = true } = {}) => {
+    if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
+      throw new PluginError(
+        'WORKSPACE_OWNERSHIP_MISMATCH',
+        t(`Codespace ${expectedSn} 详情响应异常（${stage}），已中止启动。`, `Invalid Codespace detail response for ${expectedSn} (${stage}); aborting.`),
+        { sn: expectedSn, stage },
+      );
+    }
+    const gotName = typeof detail.name === 'string' ? detail.name.trim() : '';
+    if ((requireFields && gotName !== expectedSn) || (gotName && gotName !== expectedSn)) {
+      throw new PluginError(
+        'WORKSPACE_OWNERSHIP_MISMATCH',
+        t(`Codespace 详情 name 不符（期望 ${expectedSn}，实际 ${gotName || '<empty>'}，阶段 ${stage}），已中止启动。`, `Codespace name mismatch (${stage}: expected '${expectedSn}', got '${gotName}'); aborting.`),
+        { sn: expectedSn, gotName, stage },
+      );
+    }
+    const wantRepoLower = String(targetRepo || '').trim().toLowerCase();
+    const hasRepoField =
+      detail.repository !== undefined &&
+      detail.repository !== null &&
+      typeof detail.repository === 'object' &&
+      !Array.isArray(detail.repository) &&
+      typeof detail.repository.full_name === 'string' &&
+      detail.repository.full_name.trim().length > 0;
+    const gotRepoLower = hasRepoField ? detail.repository.full_name.trim().toLowerCase() : '';
+    if (requireFields ? !gotRepoLower || gotRepoLower !== wantRepoLower : gotRepoLower && gotRepoLower !== wantRepoLower) {
+      throw new PluginError(
+        'WORKSPACE_OWNERSHIP_MISMATCH',
+        t(
+          `Codespace ${expectedSn} 归属仓库不符或缺失（期望 ${targetRepo}，实际 ${gotRepoLower || '<missing>'}，阶段 ${stage}），已中止启动。`,
+          `Codespace ${expectedSn} repository mismatch or missing (${stage}: expected '${targetRepo}', got '${gotRepoLower || '<missing>'}'); aborting.`,
+        ),
+        { sn: expectedSn, expectedRepo: targetRepo, gotRepo: gotRepoLower, stage },
+      );
+    }
+    const wantBr = String(targetBranch || '').trim();
+    if (wantBr) {
+      const gotRef = typeof detail.git_status?.ref === 'string' ? detail.git_status.ref.trim() : '';
+      if (requireFields ? !gotRef || gotRef !== wantBr : gotRef && gotRef !== wantBr) {
+        throw new PluginError(
+          'WORKSPACE_OWNERSHIP_MISMATCH',
+          t(
+            `Codespace ${expectedSn} 目标分支不符或缺失（期望 ${wantBr}，实际 ${gotRef || '<missing>'}，阶段 ${stage}），已中止启动。`,
+            `Codespace ${expectedSn} branch mismatch or missing (${stage}: expected '${wantBr}', got '${gotRef || '<missing>'}'); aborting.`,
+          ),
+          { sn: expectedSn, expectedBranch: wantBr, gotBranch: gotRef, stage },
+        );
+      }
+    }
+  };
+
   let startedNew = false;
+  let resumedFromOffline = false;
   let sn = '';
   let baseUrl = '';
   let webideUrl = '';
   let chosenMachine = '';
   let specSyncNote = '';
+
+  const hasListIntegrityProblem = Boolean(
+    paginationComplete !== true ||
+      conflictedSns.length > 0 ||
+      ownershipInvalidSns.length > 0 ||
+      unknownStatusSns.length > 0,
+  );
 
   if (running.length > 0) {
     const active = running.find((w) => w.state === 'Available' || w.businessId) || running[0];
@@ -10024,32 +10345,83 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     baseUrl = active.baseUrl;
     webideUrl = active.webideUrl || '';
     chosenMachine = active.machine || '';
+  } else if (hasListIntegrityProblem) {
+    // P0-2: strictly distinguish truly clean empty list vs list containing conflicts / ownership anomalies / incomplete pages!
+    // Abort BEFORE any .devcontainer/devcontainer.json write, machine query, POST /start, or POST /codespaces cold-create!
+    const detailReason =
+      coverageReason ||
+      paginationError ||
+      paginationReason ||
+      (conflictedSns.length > 0
+        ? `conflicted=${conflictedSns.join(',')}`
+        : ownershipInvalidSns.length > 0
+          ? `ownership-invalid=${ownershipInvalidSns.join(',')}`
+          : `unknown-status=${unknownStatusSns.join(',')}`);
+    throw new PluginError(
+      'WORKSPACE_LIST_INTEGRITY_ERROR',
+      t(
+        `安全拦截：实例列表存在冲突、归属不符或分页异常（${detailReason}），已中止恢复/冷启建机以避免误启动或重复建机。`,
+        `SAFETY REFUSAL: Workspace list has conflicts, ownership anomalies, or incomplete pagination (${detailReason}); aborting resume/cold-create before any side effects.`,
+      ),
+      {
+        conflictedSns,
+        ownershipInvalidSns,
+        unknownStatusSns,
+        paginationComplete,
+        paginationReason,
+        coverageReason,
+      },
+    );
   } else if (target.backend === 'github') {
     const [owner, name] = splitGithubRepo(target.repo);
-    // Sync non-default resolution into .devcontainer/devcontainer.json before cold boot if possible
-    if (target.resolutionSpec) {
-      await updateGithubDevcontainerResolution(target.repo, target.branch, target.resolutionSpec, { callId, vaultScope }).catch(() => {});
-    }
     const desiredMachine = target.machineExplicit
       ? target.machineExplicit
       : (await resolveGithubMachineForCpus(target.repo, target.cpus, { location: target.location, callId, vaultScope })).machine;
     chosenMachine = desiredMachine;
 
     const wantBranch = String(target.branch || '').trim();
-    const stopped = all.find((c) => {
-      if (c.state !== 'Shutdown') return false;
-      const ref = String(c.git_status?.ref || '').trim();
+    // P0-2: ONLY select from verified conflict-free, ownership-matching resumableOffline candidates!
+    const stopped = resumableOffline.find((c) => {
+      const stLower = typeof c?.state === 'string' ? c.state.trim().toLowerCase() : '';
+      if (stLower !== 'shutdown') return false;
+      const ref = typeof c?.git_status?.ref === 'string' ? c.git_status.ref.trim() : '';
       return !wantBranch || (Boolean(ref) && ref === wantBranch);
     });
     const stoppedMatchesMachine = Boolean(stopped && (!desiredMachine || !stopped.machine?.name || stopped.machine.name === desiredMachine));
     if (stopped && stopped.name && stoppedMatchesMachine) {
-      sn = stopped.name;
+      sn = String(stopped.name).trim();
+      // Strict pre-start detail verification (name, repository.full_name, branch, and Shutdown state) BEFORE POST /start!
+      const preStartInfo = await githubApi('GET', `/user/codespaces/${encodeURIComponent(sn)}`, { callId, vaultScope });
+      if (preStartInfo.status !== 200 || !preStartInfo.data) {
+        throw new PluginError(
+          'WORKSPACE_OWNERSHIP_MISMATCH',
+          t(`恢复前核验 Codespace ${sn} 详情失败（HTTP ${preStartInfo.status}），已中止启动。`, `Pre-start verification of Codespace ${sn} failed (HTTP ${preStartInfo.status}); aborting.`),
+          { sn, status: preStartInfo.status, stage: 'pre-start' },
+        );
+      }
+      assertGithubCodespaceDetailMatches(preStartInfo.data, sn, target.repo, wantBranch, { stage: 'pre-start', requireFields: true });
+      const preStLower = typeof preStartInfo.data.state === 'string' ? preStartInfo.data.state.trim().toLowerCase() : '';
+      if (preStLower !== 'shutdown') {
+        throw new PluginError(
+          'WORKSPACE_OWNERSHIP_MISMATCH',
+          t(`Codespace ${sn} 恢复前状态已变更为 ${preStartInfo.data.state || '<empty>'}（非 Shutdown），已中止启动。`, `Codespace ${sn} state changed to '${preStartInfo.data.state || ''}' before start; aborting.`),
+          { sn, state: preStartInfo.data.state, stage: 'pre-start' },
+        );
+      }
       const startRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(sn)}/start`, { callId, timeoutMs: 45000, vaultScope });
       if (![200, 201, 202].includes(startRes.status)) {
         throw new PluginError('UP_FAILED', t(`恢复 Codespace ${sn} 失败（HTTP ${startRes.status}）。`, `Failed to start Codespace ${sn} (HTTP ${startRes.status}).`));
       }
+      if (startRes.data && typeof startRes.data === 'object' && !Array.isArray(startRes.data) && Object.keys(startRes.data).length > 0) {
+        assertGithubCodespaceDetailMatches(startRes.data, sn, target.repo, wantBranch, { stage: 'post-start-response', requireFields: true });
+      }
+      resumedFromOffline = true;
       startedNew = true;
     } else {
+      // Truly clean empty list with no matching offline candidate -> update devcontainer resolution (best-effort) & cold-create!
+      if (target.resolutionSpec) {
+        await updateGithubDevcontainerResolution(target.repo, target.branch, target.resolutionSpec, { callId, vaultScope }).catch(() => {});
+      }
       const payload = {
         ref: target.branch,
         machine: desiredMachine || DEFAULT_GITHUB_MACHINE,
@@ -10139,6 +10511,10 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       if (target.backend === 'github') {
         const info = await githubApi('GET', `/user/codespaces/${encodeURIComponent(sn)}`, { callId, vaultScope });
         if (info.status === 200 && info.data) {
+          assertGithubCodespaceDetailMatches(info.data, sn, target.repo, String(target.branch || '').trim(), {
+            stage: resumedFromOffline ? 'post-start-poll' : 'post-create-poll',
+            requireFields: resumedFromOffline,
+          });
           const st = String(info.data.state || '');
           if (st === 'Available') {
             baseUrl = githubBaseUrl(info.data, target.port);
@@ -10976,6 +11352,7 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
 
   const stopped = [];
   const deleted = [];
+  const deletePending = [];
   const deleteErrors = [];
   for (const w of toStop) {
     const preDeleteApplicableObs = preDeleteObligations
@@ -11027,19 +11404,30 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
     sendProgress(callId, 2, 2, t(`正在停止并销毁 ${w.sn}…`, `Stopping and destroying ${w.sn}…`));
     if (target.backend === 'github') {
       const delRes = await githubApi('DELETE', `/user/codespaces/${encodeURIComponent(w.sn)}`, { callId, vaultScope });
-      if (![200, 202, 204].includes(delRes.status)) {
+      if (delRes.status === 200 || delRes.status === 204) {
+        stopped.push(w.sn);
+        deleted.push(w.sn);
+        for (const obMeta of preDeleteApplicableObs) {
+          await markObligationSnClearedInKv(target.id, obMeta.id, obMeta.gen, w.sn, { terminalDeletedConfirmed: true });
+        }
+      } else if (delRes.status === 202) {
+        // P1-B: HTTP 202 Accepted is NOT confirmed terminal deletion -> do NOT count in deleted, do NOT allow restart,
+        // and do NOT prematurely settle revocation obligations!
+        stopped.push(w.sn);
+        deletePending.push(w.sn);
+        deleteErrors.push({
+          sn: w.sn,
+          code: 'DELETE_ACCEPTED_NOT_CONFIRMED',
+          status: 202,
+          error: 'DELETE returned HTTP 202 Accepted; terminal deletion not yet confirmed',
+        });
+      } else {
         const stopRes = await githubApi('POST', `/user/codespaces/${encodeURIComponent(w.sn)}/stop`, { callId, vaultScope });
         if (![200, 202, 204].includes(stopRes.status)) {
           throw new PluginError('DOWN_FAILED', t(`销毁 Codespace ${w.sn} 失败（HTTP ${delRes.status}/${stopRes.status}）。`, `Failed to destroy Codespace ${w.sn}.`));
         }
         stopped.push(w.sn);
         deleteErrors.push({ sn: w.sn, error: `DELETE HTTP ${delRes.status} (stopped only)` });
-      } else {
-        stopped.push(w.sn);
-        deleted.push(w.sn);
-        for (const obMeta of preDeleteApplicableObs) {
-          await markObligationSnClearedInKv(target.id, obMeta.id, obMeta.gen, w.sn);
-        }
       }
     } else {
       const stopRes = await cnbApi('POST', '/workspace/stop', { body: { sn: w.sn }, callId, vaultScope });
@@ -11053,9 +11441,19 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       }
       let deleteOk = true;
       let deleteErr = '';
+      let deleteErrCode = '';
+      let deleteStatus = 0;
       try {
         const delRes = await cnbApi('POST', '/workspace/delete', { body: { sn: w.sn }, callId, vaultScope });
-        if (![200, 202, 204].includes(delRes.status)) {
+        deleteStatus = delRes.status;
+        if (delRes.status === 202) {
+          // P1-B: HTTP 202 Accepted is NOT confirmed terminal deletion -> do NOT count in deleted, do NOT allow restart,
+          // and do NOT prematurely settle revocation obligations!
+          deleteOk = false;
+          deleteErrCode = 'DELETE_ACCEPTED_NOT_CONFIRMED';
+          deleteErr = 'CNB workspace delete returned HTTP 202 Accepted; terminal deletion not yet confirmed';
+          deletePending.push(w.sn);
+        } else if (delRes.status !== 200 && delRes.status !== 204) {
           deleteOk = false;
           deleteErr = delRes.data?.error || delRes.data?.errmsg || delRes.data?.message || `HTTP ${delRes.status}`;
         } else if (delRes.data && typeof delRes.data === 'object') {
@@ -11089,10 +11487,15 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       if (deleteOk) {
         deleted.push(w.sn);
         for (const obMeta of preDeleteApplicableObs) {
-          await markObligationSnClearedInKv(target.id, obMeta.id, obMeta.gen, w.sn);
+          await markObligationSnClearedInKv(target.id, obMeta.id, obMeta.gen, w.sn, { terminalDeletedConfirmed: true });
         }
       } else {
-        deleteErrors.push({ sn: w.sn, error: deleteErr });
+        deleteErrors.push({
+          sn: w.sn,
+          ...(deleteErrCode ? { code: deleteErrCode } : {}),
+          ...(deleteStatus ? { status: deleteStatus } : {}),
+          error: deleteErr,
+        });
       }
     }
   }
@@ -11105,12 +11508,13 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
     repo: target.repo,
     stopped,
     deleted,
+    ...(deletePending.length > 0 ? { deletePending } : {}),
     ...(deleteErrors.length > 0
       ? {
           deleteErrors,
           error: t(
-            `实例已停止但删除失败：${deleteErrors.map((e) => `${e.sn} (${e.error})`).join(', ')}`,
-            `Workspace stopped but delete failed: ${deleteErrors.map((e) => `${e.sn} (${e.error})`).join(', ')}`,
+            `实例已停止但删除未确认完成：${deleteErrors.map((e) => `${e.sn} (${e.error})`).join(', ')}`,
+            `Workspace stopped but delete not confirmed: ${deleteErrors.map((e) => `${e.sn} (${e.error})`).join(', ')}`,
           ),
         }
       : {}),
@@ -12216,11 +12620,18 @@ async function handleUiRpc(msg) {
         const list = Array.isArray(nextCfg.profiles) ? nextCfg.profiles : [];
         for (const p of list) {
           const createdForP = Array.isArray(createdPendingObsMap[p.id]) ? createdPendingObsMap[p.id] : [];
-          const startObsForP = createdForP.length > 0
+          let startObsForP = createdForP.length > 0
             ? createdForP.map((x) => ({ id: x.id, gen: x.gen }))
             : getProfileObligations(nextCfg, p.id).map((o) => ({ id: o.id, gen: o.gen }));
           try {
-            const target = resolveTargetProfile(nextCfg, { profile: p.id });
+            // P0-1: snapshot obligations existing strictly BEFORE listRunningWorkspaces into an immutable Set!
+            const preListCfg = await readKvConfig();
+            const preListObsForP = getProfileObligations(preListCfg, p.id);
+            const preListEligibleObs = new Set(preListObsForP.map((ob) => `${p.id}:${ob.id}:${ob.gen}`));
+            if (createdForP.length === 0) {
+              startObsForP = preListObsForP.map((o) => ({ id: o.id, gen: o.gen }));
+            }
+            const target = resolveTargetProfile(preListCfg, { profile: p.id });
             const {
               running,
               offlineSns = [],
@@ -12294,14 +12705,26 @@ async function handleUiRpc(msg) {
             for (const w of running) {
               if (!w.baseUrl) {
                 failedInstances.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
-                if (needCloudRevoke) {
-                  for (const k of touchedObs.keys()) {
+                // P1-A: inside per-instance lock re-check KV and ONLY count failures for obligations applicable & pending for w.sn!
+                const missingLockKey = buildInstanceLockKey(target, w.sn, '');
+                await withInstanceLock(missingLockKey, async () => {
+                  const curCfg = await readKvConfig();
+                  const applicableForMissing = getProfileObligations(curCfg, p.id).filter((ob) => isObligationPendingForSn(ob, w.sn));
+                  for (const ob of applicableForMissing) {
+                    const k = obligationKey(ob.id, ob.gen);
+                    if (!touchedObs.has(k)) {
+                      touchedObs.set(k, { id: ob.id, gen: ob.gen });
+                      perObSucceeded.set(k, new Set());
+                      perObFailures.set(k, 0);
+                    }
                     perObFailures.set(k, (perObFailures.get(k) || 0) + 1);
                   }
-                  const revObj = ensureRevocationTracker();
-                  revObj.ok = false;
-                  revObj.failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
-                }
+                  if (needCloudRevoke || applicableForMissing.length > 0) {
+                    const revObj = ensureRevocationTracker();
+                    revObj.ok = false;
+                    revObj.failedRevocations.push({ profile: p.id, sn: w.sn, error: 'Missing gateway baseUrl' });
+                  }
+                });
                 continue;
               }
               const step = await executeLockedInstanceSync(target, w, {
@@ -12383,6 +12806,8 @@ async function handleUiRpc(msg) {
             if (paginationComplete === true && coverageComplete === true && running.length > 0) {
               const runningSnList = running.map((w) => w.sn).filter(Boolean);
               for (const [k, meta] of touchedObs.entries()) {
+                // P0-1: NEVER finalize a newly-created obligation using a stale pre-list workspace inventory!
+                if (!preListEligibleObs.has(`${p.id}:${meta.id}:${meta.gen}`)) continue;
                 const obFailCount = perObFailures.get(k) || 0;
                 if (obFailCount > 0) continue;
                 try {
@@ -12904,9 +13329,10 @@ async function handleUiRpc(msg) {
         });
         try {
           const curGate = getAiKeyPushGate(nextCfg, DEFAULT_VAULT_SCOPE);
+          const safeMinKeyGen = isStrictNonNegSafeInt(curGate.minKeyGen) ? curGate.minKeyGen : 0;
           const st = await cindy.node.request({
             method: 'vault/chat_key_status',
-            params: { scope: DEFAULT_VAULT_SCOPE, minKeyGen: curGate.minKeyGen },
+            params: { scope: DEFAULT_VAULT_SCOPE, minKeyGen: safeMinKeyGen },
             timeoutMs: 10000,
           });
           if (!st?.ok || st.result?.ok === false) {

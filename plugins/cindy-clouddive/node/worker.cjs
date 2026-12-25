@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.10).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.11).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,7 +29,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.10';
+const PLUGIN_VERSION_DEFAULT = '0.5.11';
 const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
 const WORKER_INSTANCE_ID = crypto.randomUUID();
 const liveInMemoryOpTokens = new Set();
@@ -2677,14 +2677,36 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       });
     }
     case 'vault/acquire_kv_lock': {
-      return vaultProvider.acquireKvLock({
-        pluginHome: params?.pluginHome ?? testPluginHome,
-        waitMs: params?.waitMs,
-        lockId: params?.lockId || '',
-        clientId: params?.clientId || '',
-        notAfter: params?.notAfter,
-        casSupported: params?.casSupported === true,
-      });
+      try {
+        return await vaultProvider.acquireKvLock({
+          pluginHome: params?.pluginHome ?? testPluginHome,
+          waitMs: params?.waitMs,
+          lockId: params?.lockId || '',
+          clientId: params?.clientId || '',
+          notAfter: params?.notAfter,
+          casSupported: params?.casSupported === true,
+        });
+      } catch (err) {
+        const code = typeof err?.code === 'string' ? err.code : '';
+        const DEFINITE_NOT_ACQUIRED_CODES = new Set([
+          'KV_LOCK_QUARANTINED_PUT_UNKNOWN',
+          'KV_LOCK_REQUEST_EXPIRED',
+          'KV_LOCK_ORPHANED_REQUIRES_RECOVERY',
+          'KV_LOCK_TIMEOUT',
+          'VAULT_KV_LOCK_BUSY',
+          'KV_LOCK_CANCELLED',
+        ]);
+        if (DEFINITE_NOT_ACQUIRED_CODES.has(code)) {
+          return {
+            ok: false,
+            lockNotAcquired: true,
+            errorCode: code,
+            message: err instanceof Error ? err.message : String(err),
+            ...(err?.details && typeof err.details === 'object' ? { details: err.details } : {}),
+          };
+        }
+        throw err;
+      }
     }
     case 'vault/begin_kv_put': {
       return vaultProvider.beginKvPut({
