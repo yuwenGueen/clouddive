@@ -62,6 +62,8 @@ import {
 } from "./resolution.mjs";
 import {
   applyRuntimeModePatch,
+  bumpRuntimeModeEpoch,
+  checkRuntimeModePreconditions,
   cloneRuntimeMode,
   hasRuntimeModeFields,
   resolveInitialRuntimeMode,
@@ -3086,7 +3088,7 @@ function proxyHeaders(req) {
 
 async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {}) {
   if (req.method === "GET") {
-    return json(res, 200, { ok: true, ...chatSecrets.getPublicConfig() });
+    return json(res, 200, { ok: true, ...chatSecrets.getPublicConfig(), runtimeMode: getRuntimeModeSnapshot() });
   }
   if (req.method === "POST") {
     let body;
@@ -3095,16 +3097,78 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
     } catch (err) {
       return json(res, 400, { ok: false, error: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()) });
     }
-    if (!isBearerRoute && body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "clearHostManaged")) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return json(res, 400, { ok: false, code: "INVALID_BODY", error: "Request body must be a JSON object." });
+    }
+    const hasClearHostManaged = Object.prototype.hasOwnProperty.call(body, "clearHostManaged");
+    if (!isBearerRoute && hasClearHostManaged) {
       return json(res, 403, {
         ok: false,
         code: "RUNTIME_MODE_BEARER_ONLY",
         error: "clearHostManaged requires Bearer management authentication on POST /chat/config.",
       });
     }
+    if (isBearerRoute && hasClearHostManaged) {
+      if (typeof body.clearHostManaged !== "boolean") {
+        return json(res, 400, { ok: false, code: "INVALID_ARGUMENT", error: "clearHostManaged must be a boolean." });
+      }
+      if (body.clearHostManaged === true) {
+        // Bearer revocation is NEVER blocked by expectedModeEpoch/expectedBootId; always advances modeEpoch synchronously.
+        const out = chatSecrets.clearHostManagedMemoryOverride();
+        runtimeMode = bumpRuntimeModeEpoch(runtimeMode);
+        chatModelsCache.clear();
+        controlHub.touchActivity();
+        const modeSnapshot = getRuntimeModeSnapshot();
+        const curAutoReturnMs = controlHub.getAutoReturnMs();
+        const pubConfig = chatSecrets.getPublicConfig();
+        broadcastViewerEvent("chat_config", pubConfig);
+        broadcastViewerEvent("runtime_mode", modeSnapshot);
+        broadcastViewerEvent("preferences", {
+          autoOverlay: autoOverlayEnabled,
+          autoReturnMs: curAutoReturnMs,
+          autoReturnEnabled: curAutoReturnMs > 0,
+          runtimeMode: modeSnapshot,
+        });
+        return json(res, 200, {
+          ok: true,
+          cleared: Boolean(out.cleared),
+          modeBootId: modeSnapshot.modeBootId,
+          modeEpoch: modeSnapshot.modeEpoch,
+          runtimeMode: modeSnapshot,
+          config: pubConfig,
+          persistence: { mode: "memory", persisted: false, cleared: Boolean(out.cleared) },
+        });
+      }
+    }
+
+    // Unified host-injection fence across both Bearer /chat/config and Viewer /viewer/chat/config.
+    // Boundary note: An unmarked Bearer POST /chat/config (such as open-source cli/clouddive:6455)
+    // is indistinguishable from a generic Bearer client, so it stays user-owned (managedByHost: false)
+    // while preserving reusedHostManagedKey attribution, HOST_KEY_PERSIST_FORBIDDEN, and memory-only lock.
+    const isExplicitHostInject =
+      body.managedByHost === true ||
+      Object.prototype.hasOwnProperty.call(body, "expectedBootId") ||
+      Object.prototype.hasOwnProperty.call(body, "expectedModeEpoch") ||
+      Object.prototype.hasOwnProperty.call(body, "expectedHostMode");
+
+    if (isExplicitHostInject) {
+      const pre = checkRuntimeModePreconditions(runtimeMode, body, {
+        requireVersion: true,
+        requireHybridMemoryOnly: true,
+      });
+      if (!pre.ok) {
+        return json(res, 409, {
+          ok: false,
+          code: pre.code,
+          error: pre.error,
+          runtimeMode: pre.runtimeMode,
+        });
+      }
+    }
+
     try {
       const prev = chatSecrets.getResolvedConfig();
-      const out = await chatSecrets.updateConfig(body, { managedByHost: isBearerRoute });
+      const out = await chatSecrets.updateConfig(body, { managedByHost: isExplicitHostInject });
       const next = chatSecrets.getResolvedConfig();
       if (out?.cleared || prev.provider !== next.provider || prev.baseUrl !== next.baseUrl || prev.apiKey !== next.apiKey) {
         chatModelsCache.clear();
@@ -3113,7 +3177,13 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
       if (out?.config) {
         broadcastViewerEvent("chat_config", out.config);
       }
-      return json(res, 200, out);
+      const modeSnapshot = getRuntimeModeSnapshot();
+      return json(res, 200, {
+        ...out,
+        modeBootId: modeSnapshot.modeBootId,
+        modeEpoch: modeSnapshot.modeEpoch,
+        runtimeMode: modeSnapshot,
+      });
     } catch (err) {
       const status = err instanceof ChatSecretError ? err.statusCode : 400;
       const code = err instanceof ChatSecretError ? err.code : "CHAT_CONFIG_ERROR";
@@ -4357,11 +4427,27 @@ async function handle(req, res) {
       }
       const modeRes = applyRuntimeModePatch(runtimeMode, body);
       if (!modeRes.ok) {
-        return json(res, 400, { ok: false, error: modeRes.error });
+        return json(res, modeRes.statusCode || 400, {
+          ok: false,
+          ...(modeRes.code ? { code: modeRes.code } : {}),
+          error: modeRes.error,
+          ...(modeRes.runtimeMode ? { runtimeMode: modeRes.runtimeMode } : {}),
+        });
+      }
+      // Atomic single-tick exit from hybrid + memory-only: clear host-managed override, advance modeEpoch,
+      // clear chatModelsCache, and broadcast SSE in consistent order (chat_config -> runtime_mode -> preferences).
+      let clearedHostManaged = false;
+      if (modeRes.exitedHybridMemoryOnly) {
+        const clr = chatSecrets.clearHostManagedMemoryOverride();
+        clearedHostManaged = Boolean(clr.cleared);
+        chatModelsCache.clear();
       }
       runtimeMode = modeRes.runtimeMode;
       const modeSnapshot = getRuntimeModeSnapshot();
       const curAutoReturnMs = controlHub.getAutoReturnMs();
+      if (modeRes.exitedHybridMemoryOnly) {
+        broadcastViewerEvent("chat_config", chatSecrets.getPublicConfig());
+      }
       broadcastViewerEvent("runtime_mode", modeSnapshot);
       broadcastViewerEvent("preferences", {
         autoOverlay: autoOverlayEnabled,
@@ -4369,7 +4455,7 @@ async function handle(req, res) {
         autoReturnEnabled: curAutoReturnMs > 0,
         runtimeMode: modeSnapshot,
       });
-      return json(res, 200, { ok: true, runtimeMode: modeSnapshot });
+      return json(res, 200, { ok: true, clearedHostManaged, runtimeMode: modeSnapshot });
     }
     return json(res, 405, { ok: false, error: "Method not allowed" });
   }

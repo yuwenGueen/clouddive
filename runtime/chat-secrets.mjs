@@ -2012,6 +2012,19 @@ export function createChatSecretsManager({
     };
   }
 
+  function clearHostManagedMemoryOverride() {
+    const hadHostManaged = Boolean(memoryOverride?.managedByHost);
+    if (hadHostManaged) {
+      memoryOverride = null;
+    }
+    return {
+      ok: true,
+      cleared: hadHostManaged,
+      config: getPublicConfig(),
+      persistence: { mode: "memory", persisted: false, cleared: hadHostManaged },
+    };
+  }
+
   async function updateConfig(body = {}, options = {}) {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new ChatSecretError("Request body must be a JSON object.", 400, "INVALID_BODY");
@@ -2019,16 +2032,7 @@ export function createChatSecretsManager({
 
     // Host revocation path: remove ONLY a host-managed memory override without touching container env or user-local overrides.
     if (body.clearHostManaged === true) {
-      const hadHostManaged = Boolean(memoryOverride?.managedByHost);
-      if (hadHostManaged) {
-        memoryOverride = null;
-      }
-      return {
-        ok: true,
-        cleared: hadHostManaged,
-        config: getPublicConfig(),
-        persistence: { mode: "memory", persisted: false, cleared: hadHostManaged },
-      };
+      return clearHostManagedMemoryOverride();
     }
 
     const current = getResolvedConfig();
@@ -2353,6 +2357,7 @@ export function createChatSecretsManager({
     getPersistenceCapabilities,
     getSecretValues,
     updateConfig,
+    clearHostManagedMemoryOverride,
     clearMemoryOverride,
     fetchAvailableModels: listAvailableModels,
   };

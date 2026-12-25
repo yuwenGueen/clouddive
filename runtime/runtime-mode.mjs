@@ -1,6 +1,8 @@
 // Neutral open-source runtime mode state & validation for CloudDive.
 // Supports pure cloud mode ("cloud", default) and optional host-embedded hybrid mode ("hybrid")
-// with live hot-switching over authenticated APIs and SSE without container restart.
+// with live hot-switching, server-owned version fencing (modeBootId + modeEpoch), and SSE sync.
+
+import { randomUUID } from "node:crypto";
 
 export const VALID_HOST_MODES = Object.freeze(["cloud", "hybrid"]);
 export const VALID_EMBEDDED_CHAT = Object.freeze(["visible", "hidden"]);
@@ -12,7 +14,45 @@ const RUNTIME_MODE_KEYS = Object.freeze([
   "compactBar",
   "chatPersistPolicy",
   "hostCapabilities",
+  "modeBootId",
+  "modeEpoch",
+  "expectedBootId",
+  "expectedModeEpoch",
+  "expectedHostMode",
 ]);
+
+const VERSION_READONLY_KEYS = Object.freeze(["modeBootId", "modeEpoch"]);
+
+function hasOwn(obj, key) {
+  return Boolean(obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+export function isValidModeBootId(raw) {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  return s.length > 0 && s.length <= 128 && !/[\r\n\x00-\x1f\x7f\s]/.test(s);
+}
+
+export function isValidModeEpoch(raw) {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0;
+}
+
+export function isHybridMemoryOnlyMode(state) {
+  return Boolean(state && state.hostMode === "hybrid" && state.chatPersistPolicy === "memory-only");
+}
+
+export function nextRuntimeModeEpoch(currentEpoch) {
+  if (!isValidModeEpoch(currentEpoch) || currentEpoch >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError(`Invalid or overflowing runtime modeEpoch: ${String(currentEpoch)}`);
+  }
+  return currentEpoch + 1;
+}
+
+export function bumpRuntimeModeEpoch(state) {
+  const next = cloneRuntimeMode(state);
+  next.modeEpoch = nextRuntimeModeEpoch(next.modeEpoch);
+  return next;
+}
 
 function parseStrictBool(raw) {
   if (typeof raw === "boolean") return raw;
@@ -29,8 +69,10 @@ function parseStrictBool(raw) {
   return null;
 }
 
-export function buildDefaultRuntimeMode(hostMode = "cloud") {
+export function buildDefaultRuntimeMode(hostMode = "cloud", { modeBootId = "", modeEpoch = 0 } = {}) {
   const mode = hostMode === "hybrid" ? "hybrid" : "cloud";
+  const resolvedBootId = isValidModeBootId(modeBootId) ? modeBootId.trim() : randomUUID();
+  const resolvedEpoch = isValidModeEpoch(modeEpoch) ? modeEpoch : 0;
   return {
     hostMode: mode,
     embeddedChat: "visible",
@@ -40,12 +82,16 @@ export function buildDefaultRuntimeMode(hostMode = "cloud") {
       modelInject: false,
       nativeNotify: false,
     },
+    modeBootId: resolvedBootId,
+    modeEpoch: resolvedEpoch,
   };
 }
 
 export function cloneRuntimeMode(state) {
   const base = state && typeof state === "object" ? state : buildDefaultRuntimeMode("cloud");
   const caps = base.hostCapabilities && typeof base.hostCapabilities === "object" ? base.hostCapabilities : {};
+  const modeBootId = isValidModeBootId(base.modeBootId) ? base.modeBootId.trim() : randomUUID();
+  const modeEpoch = isValidModeEpoch(base.modeEpoch) ? base.modeEpoch : 0;
   return {
     hostMode: base.hostMode === "hybrid" ? "hybrid" : "cloud",
     embeddedChat: base.embeddedChat === "hidden" ? "hidden" : "visible",
@@ -55,19 +101,22 @@ export function cloneRuntimeMode(state) {
       modelInject: Boolean(caps.modelInject),
       nativeNotify: Boolean(caps.nativeNotify),
     },
+    modeBootId,
+    modeEpoch,
   };
 }
 
 export function resolveInitialRuntimeMode(env = process.env) {
   const raw = String(env?.CLOUDDIVE_HOST_MODE ?? "").trim().toLowerCase();
+  const bootOpts = { modeBootId: randomUUID(), modeEpoch: 0 };
   if (!raw) {
-    return { runtimeMode: buildDefaultRuntimeMode("cloud"), warning: "" };
+    return { runtimeMode: buildDefaultRuntimeMode("cloud", bootOpts), warning: "" };
   }
   if (raw === "cloud" || raw === "hybrid") {
-    return { runtimeMode: buildDefaultRuntimeMode(raw), warning: "" };
+    return { runtimeMode: buildDefaultRuntimeMode(raw, bootOpts), warning: "" };
   }
   return {
-    runtimeMode: buildDefaultRuntimeMode("cloud"),
+    runtimeMode: buildDefaultRuntimeMode("cloud", bootOpts),
     warning: `Invalid CLOUDDIVE_HOST_MODE='${raw}'; falling back to 'cloud'. Allowed: cloud, hybrid.`,
   };
 }
@@ -80,18 +129,110 @@ export function hasRuntimeModeFields(body) {
   return RUNTIME_MODE_KEYS.some((k) => Object.prototype.hasOwnProperty.call(body, k));
 }
 
+export function checkRuntimeModePreconditions(
+  current,
+  rawBody,
+  { requireVersion = false, requireHybridMemoryOnly = false } = {},
+) {
+  const cur = cloneRuntimeMode(current);
+  const body = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody) ? rawBody : {};
+  const nested =
+    body.runtimeMode && typeof body.runtimeMode === "object" && !Array.isArray(body.runtimeMode)
+      ? body.runtimeMode
+      : null;
+
+  const conflict = (error) => ({
+    ok: false,
+    statusCode: 409,
+    code: "MODE_EPOCH_CONFLICT",
+    error,
+    runtimeMode: cur,
+  });
+
+  if (requireHybridMemoryOnly && !isHybridMemoryOnlyMode(cur)) {
+    return conflict(
+      `Host-managed config requires hybrid + memory-only mode (current: hostMode=${cur.hostMode}, chatPersistPolicy=${cur.chatPersistPolicy}).`,
+    );
+  }
+
+  const readField = (key) => {
+    const inTop = hasOwn(body, key);
+    const inNested = Boolean(nested && hasOwn(nested, key));
+    if (!inTop && !inNested) return { present: false, value: undefined };
+    if (inTop && inNested && body[key] !== nested[key]) {
+      return { present: true, conflicted: true, value: body[key] };
+    }
+    return { present: true, conflicted: false, value: inTop ? body[key] : nested[key] };
+  };
+
+  const bootField = readField("expectedBootId");
+  const epochField = readField("expectedModeEpoch");
+  const hostField = readField("expectedHostMode");
+
+  if (bootField.conflicted || epochField.conflicted || hostField.conflicted) {
+    return conflict("Conflicting mode precondition values between top-level body and runtimeMode.");
+  }
+
+  if (requireVersion) {
+    if (!bootField.present || !epochField.present) {
+      return conflict("Host-managed config injection requires both expectedBootId and expectedModeEpoch.");
+    }
+  }
+
+  if (bootField.present) {
+    if (!isValidModeBootId(bootField.value) || bootField.value.trim() !== cur.modeBootId) {
+      return conflict(`Runtime modeBootId mismatch (expected '${String(bootField.value ?? "")}', current '${cur.modeBootId}').`);
+    }
+  }
+
+  if (epochField.present) {
+    if (!isValidModeEpoch(epochField.value) || epochField.value !== cur.modeEpoch) {
+      return conflict(`Runtime modeEpoch mismatch (expected ${String(epochField.value)}, current ${cur.modeEpoch}).`);
+    }
+  }
+
+  if (hostField.present) {
+    const wantHost = typeof hostField.value === "string" ? hostField.value.trim().toLowerCase() : "";
+    if (!VALID_HOST_MODES.includes(wantHost) || wantHost !== cur.hostMode) {
+      return conflict(`Runtime hostMode mismatch (expected '${String(hostField.value ?? "")}', current '${cur.hostMode}').`);
+    }
+  }
+
+  return { ok: true, runtimeMode: cur };
+}
+
 export function applyRuntimeModePatch(current, rawBody) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
-    return { ok: false, error: "Request body must be a JSON object." };
+    return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "Request body must be a JSON object." };
   }
   const nested =
     rawBody.runtimeMode && typeof rawBody.runtimeMode === "object" && !Array.isArray(rawBody.runtimeMode)
       ? rawBody.runtimeMode
       : null;
-  const patch = nested ? { ...nested, ...rawBody } : rawBody;
-  delete patch.runtimeMode;
+
+  for (const key of VERSION_READONLY_KEYS) {
+    if (hasOwn(rawBody, key) || (nested && hasOwn(nested, key))) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "MODE_VERSION_READONLY",
+        error: `Field '${key}' is server-managed and cannot be specified by clients; use expectedBootId/expectedModeEpoch preconditions instead.`,
+      };
+    }
+  }
 
   const prev = cloneRuntimeMode(current);
+  const preCheck = checkRuntimeModePreconditions(prev, rawBody);
+  if (!preCheck.ok) {
+    return preCheck;
+  }
+
+  const patch = nested ? { ...nested, ...rawBody } : { ...rawBody };
+  delete patch.runtimeMode;
+  delete patch.expectedBootId;
+  delete patch.expectedModeEpoch;
+  delete patch.expectedHostMode;
+
   let next = cloneRuntimeMode(prev);
 
   const hasHostMode = Object.prototype.hasOwnProperty.call(patch, "hostMode");
@@ -103,6 +244,8 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (!hasHostMode && !hasEmbeddedChat && !hasCompactBar && !hasChatPersistPolicy && !hasHostCapabilities) {
     return {
       ok: false,
+      statusCode: 400,
+      code: "INVALID_ARGUMENT",
       error: "Pass at least one of: hostMode, embeddedChat, compactBar, chatPersistPolicy, hostCapabilities.",
     };
   }
@@ -110,11 +253,11 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (hasHostMode) {
     const val = String(patch.hostMode ?? "").trim().toLowerCase();
     if (!VALID_HOST_MODES.includes(val)) {
-      return { ok: false, error: "hostMode must be 'cloud' or 'hybrid'." };
+      return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "hostMode must be 'cloud' or 'hybrid'." };
     }
     if (val === "cloud") {
-      // Switching back to pure cloud automatically restores visible / false / default.
-      next = buildDefaultRuntimeMode("cloud");
+      // Switching back to pure cloud restores defaults while strictly preserving server modeBootId & modeEpoch.
+      next = buildDefaultRuntimeMode("cloud", { modeBootId: prev.modeBootId, modeEpoch: prev.modeEpoch });
     } else {
       next.hostMode = "hybrid";
       if (!hasChatPersistPolicy) {
@@ -126,7 +269,7 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (hasEmbeddedChat) {
     const val = String(patch.embeddedChat ?? "").trim().toLowerCase();
     if (!VALID_EMBEDDED_CHAT.includes(val)) {
-      return { ok: false, error: "embeddedChat must be 'visible' or 'hidden'." };
+      return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "embeddedChat must be 'visible' or 'hidden'." };
     }
     next.embeddedChat = val;
   }
@@ -134,7 +277,7 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (hasCompactBar) {
     const parsed = parseStrictBool(patch.compactBar);
     if (parsed === null) {
-      return { ok: false, error: "compactBar must be true or false." };
+      return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "compactBar must be true or false." };
     }
     next.compactBar = parsed;
   }
@@ -142,7 +285,12 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (hasChatPersistPolicy) {
     const val = String(patch.chatPersistPolicy ?? "").trim().toLowerCase();
     if (!VALID_CHAT_PERSIST_POLICIES.includes(val)) {
-      return { ok: false, error: "chatPersistPolicy must be 'default' or 'memory-only'." };
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "INVALID_ARGUMENT",
+        error: "chatPersistPolicy must be 'default' or 'memory-only'.",
+      };
     }
     next.chatPersistPolicy = val;
   }
@@ -150,26 +298,40 @@ export function applyRuntimeModePatch(current, rawBody) {
   if (hasHostCapabilities) {
     const caps = patch.hostCapabilities;
     if (!caps || typeof caps !== "object" || Array.isArray(caps)) {
-      return { ok: false, error: "hostCapabilities must be a JSON object." };
+      return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "hostCapabilities must be a JSON object." };
     }
     const mergedCaps = { ...next.hostCapabilities };
     if (Object.prototype.hasOwnProperty.call(caps, "modelInject")) {
       const parsed = parseStrictBool(caps.modelInject);
       if (parsed === null) {
-        return { ok: false, error: "hostCapabilities.modelInject must be true or false." };
+        return {
+          ok: false,
+          statusCode: 400,
+          code: "INVALID_ARGUMENT",
+          error: "hostCapabilities.modelInject must be true or false.",
+        };
       }
       mergedCaps.modelInject = parsed;
     }
     if (Object.prototype.hasOwnProperty.call(caps, "nativeNotify")) {
       const parsed = parseStrictBool(caps.nativeNotify);
       if (parsed === null) {
-        return { ok: false, error: "hostCapabilities.nativeNotify must be true or false." };
+        return {
+          ok: false,
+          statusCode: 400,
+          code: "INVALID_ARGUMENT",
+          error: "hostCapabilities.nativeNotify must be true or false.",
+        };
       }
       mergedCaps.nativeNotify = parsed;
     }
     next.hostCapabilities = mergedCaps;
   }
 
+  const exitedHybridMemoryOnly = isHybridMemoryOnlyMode(prev) && !isHybridMemoryOnlyMode(next);
   const changed = JSON.stringify(prev) !== JSON.stringify(next);
-  return { ok: true, changed, runtimeMode: next };
+  if (changed || exitedHybridMemoryOnly) {
+    next.modeEpoch = nextRuntimeModeEpoch(prev.modeEpoch);
+  }
+  return { ok: true, changed, exitedHybridMemoryOnly, runtimeMode: next };
 }

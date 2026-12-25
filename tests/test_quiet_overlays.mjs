@@ -147,6 +147,9 @@ try {
     assert.equal(vs.autoReturnMs, 60000);
     assert.equal(vs.autoReturnEnabled, true);
     const pr = await fetch(`${base}/viewer/preferences`, { headers: auth }).then((r) => r.json());
+    assert.equal(typeof pr.runtimeMode?.modeBootId, "string");
+    assert.ok(pr.runtimeMode.modeBootId.length > 0);
+    assert.equal(pr.runtimeMode?.modeEpoch, 0);
     assert.deepEqual(pr, {
       ok: true,
       autoOverlay: false,
@@ -158,6 +161,8 @@ try {
         compactBar: false,
         chatPersistPolicy: "default",
         hostCapabilities: { modelInject: false, nativeNotify: false },
+        modeBootId: pr.runtimeMode.modeBootId,
+        modeEpoch: 0,
       },
     });
 

@@ -11,8 +11,13 @@ import { fileURLToPath } from "node:url";
 import {
   applyRuntimeModePatch,
   buildDefaultRuntimeMode,
+  bumpRuntimeModeEpoch,
+  checkRuntimeModePreconditions,
   cloneRuntimeMode,
   hasRuntimeModeFields,
+  isHybridMemoryOnlyMode,
+  isValidModeBootId,
+  isValidModeEpoch,
   resolveInitialRuntimeMode,
 } from "../runtime/runtime-mode.mjs";
 import { createChatSecretsManager } from "../runtime/chat-secrets.mjs";
@@ -170,29 +175,33 @@ async function startRuntimeServer(extraEnv = {}) {
   };
 }
 
-test("runtime-mode.mjs defaults to pure cloud, supports hybrid defaults, and restores cloud defaults cleanly", () => {
+test("runtime-mode.mjs defaults to pure cloud with modeBootId/modeEpoch, supports hybrid defaults, enforces preconditions, and rejects client version overrides", () => {
   const def = resolveInitialRuntimeMode({});
   assert.equal(def.warning, "");
-  assert.deepEqual(def.runtimeMode, {
-    hostMode: "cloud",
-    embeddedChat: "visible",
-    compactBar: false,
-    chatPersistPolicy: "default",
-    hostCapabilities: { modelInject: false, nativeNotify: false },
-  });
+  assert.ok(isValidModeBootId(def.runtimeMode.modeBootId));
+  assert.equal(def.runtimeMode.modeEpoch, 0);
+  assert.equal(def.runtimeMode.hostMode, "cloud");
+  assert.equal(def.runtimeMode.embeddedChat, "visible");
+  assert.equal(def.runtimeMode.compactBar, false);
+  assert.equal(def.runtimeMode.chatPersistPolicy, "default");
+  assert.deepEqual(def.runtimeMode.hostCapabilities, { modelInject: false, nativeNotify: false });
 
   const hyb = resolveInitialRuntimeMode({ CLOUDDIVE_HOST_MODE: "hybrid" });
   assert.equal(hyb.warning, "");
+  assert.ok(isValidModeBootId(hyb.runtimeMode.modeBootId));
+  assert.notEqual(hyb.runtimeMode.modeBootId, def.runtimeMode.modeBootId, "Each boot generates an unpredictable unique modeBootId");
+  assert.equal(hyb.runtimeMode.modeEpoch, 0);
   assert.equal(hyb.runtimeMode.hostMode, "hybrid");
   assert.equal(hyb.runtimeMode.chatPersistPolicy, "memory-only");
   assert.equal(hyb.runtimeMode.embeddedChat, "visible");
   assert.equal(hyb.runtimeMode.compactBar, false);
+  assert.equal(isHybridMemoryOnlyMode(hyb.runtimeMode), true);
 
   const bad = resolveInitialRuntimeMode({ CLOUDDIVE_HOST_MODE: "invalid-mode" });
   assert.equal(bad.runtimeMode.hostMode, "cloud");
   assert.match(bad.warning, /Invalid CLOUDDIVE_HOST_MODE/);
 
-  // Patch cloud -> hybrid automatically defaults chatPersistPolicy to memory-only
+  // Patch cloud -> hybrid automatically defaults chatPersistPolicy to memory-only, preserves modeBootId, increments modeEpoch
   const p1 = applyRuntimeModePatch(def.runtimeMode, {
     hostMode: "hybrid",
     embeddedChat: "hidden",
@@ -201,18 +210,59 @@ test("runtime-mode.mjs defaults to pure cloud, supports hybrid defaults, and res
   });
   assert.equal(p1.ok, true);
   assert.equal(p1.changed, true);
+  assert.equal(p1.exitedHybridMemoryOnly, false);
   assert.deepEqual(p1.runtimeMode, {
     hostMode: "hybrid",
     embeddedChat: "hidden",
     compactBar: true,
     chatPersistPolicy: "memory-only",
     hostCapabilities: { modelInject: true, nativeNotify: true },
+    modeBootId: def.runtimeMode.modeBootId,
+    modeEpoch: 1,
   });
 
-  // Patch hybrid -> cloud automatically restores visible / false / default
+  // Patch hybrid -> cloud restores visible / false / default while preserving modeBootId and advancing modeEpoch
   const p2 = applyRuntimeModePatch(p1.runtimeMode, { hostMode: "cloud" });
   assert.equal(p2.ok, true);
-  assert.deepEqual(p2.runtimeMode, buildDefaultRuntimeMode("cloud"));
+  assert.equal(p2.exitedHybridMemoryOnly, true);
+  assert.deepEqual(p2.runtimeMode, buildDefaultRuntimeMode("cloud", { modeBootId: def.runtimeMode.modeBootId, modeEpoch: 2 }));
+
+  // Nested runtimeMode patch preserves server modeBootId and advances modeEpoch
+  const p3 = applyRuntimeModePatch(p1.runtimeMode, { runtimeMode: { chatPersistPolicy: "default" } });
+  assert.equal(p3.ok, true);
+  assert.equal(p3.exitedHybridMemoryOnly, true);
+  assert.equal(p3.runtimeMode.modeBootId, def.runtimeMode.modeBootId);
+  assert.equal(p3.runtimeMode.modeEpoch, 2);
+
+  // Client-supplied modeBootId / modeEpoch (top-level or nested) MUST be rejected with 400 MODE_VERSION_READONLY
+  for (const badVersionBody of [
+    { hostMode: "hybrid", modeBootId: "attacker-boot" },
+    { hostMode: "hybrid", modeEpoch: 0 },
+    { runtimeMode: { hostMode: "hybrid", modeBootId: "attacker-boot" } },
+    { runtimeMode: { hostMode: "hybrid", modeEpoch: 99 } },
+  ]) {
+    const r = applyRuntimeModePatch(def.runtimeMode, badVersionBody);
+    assert.equal(r.ok, false);
+    assert.equal(r.statusCode, 400);
+    assert.equal(r.code, "MODE_VERSION_READONLY");
+  }
+
+  // Preconditions return 409 MODE_EPOCH_CONFLICT with current runtimeMode on mismatch
+  const c1 = applyRuntimeModePatch(p1.runtimeMode, { hostMode: "cloud", expectedModeEpoch: 0 });
+  assert.equal(c1.ok, false);
+  assert.equal(c1.statusCode, 409);
+  assert.equal(c1.code, "MODE_EPOCH_CONFLICT");
+  assert.equal(c1.runtimeMode.modeEpoch, 1);
+
+  const c2 = applyRuntimeModePatch(p1.runtimeMode, { hostMode: "cloud", expectedBootId: "wrong-boot" });
+  assert.equal(c2.ok, false);
+  assert.equal(c2.statusCode, 409);
+  assert.equal(c2.code, "MODE_EPOCH_CONFLICT");
+
+  const c3 = applyRuntimeModePatch(p1.runtimeMode, { hostMode: "cloud", expectedHostMode: "cloud" });
+  assert.equal(c3.ok, false);
+  assert.equal(c3.statusCode, 409);
+  assert.equal(c3.code, "MODE_EPOCH_CONFLICT");
 
   // Reject invalid inputs cleanly
   assert.equal(applyRuntimeModePatch(def.runtimeMode, { hostMode: "local" }).ok, false);
@@ -222,7 +272,14 @@ test("runtime-mode.mjs defaults to pure cloud, supports hybrid defaults, and res
   assert.equal(applyRuntimeModePatch(def.runtimeMode, { hostCapabilities: "yes" }).ok, false);
   assert.equal(hasRuntimeModeFields({ autoOverlay: true }), false);
   assert.equal(hasRuntimeModeFields({ runtimeMode: { hostMode: "hybrid" } }), true);
+  assert.equal(hasRuntimeModeFields({ modeEpoch: 1 }), true);
+  assert.equal(hasRuntimeModeFields({ expectedBootId: "x" }), true);
   assert.deepEqual(cloneRuntimeMode(p1.runtimeMode), p1.runtimeMode);
+  assert.equal(bumpRuntimeModeEpoch(p1.runtimeMode).modeEpoch, 2);
+  assert.equal(isValidModeEpoch(0), true);
+  assert.equal(isValidModeEpoch(-1), false);
+  assert.equal(isValidModeEpoch("0"), false);
+  assert.equal(checkRuntimeModePreconditions(p1.runtimeMode, { expectedBootId: p1.runtimeMode.modeBootId, expectedModeEpoch: 1 }, { requireVersion: true, requireHybridMemoryOnly: true }).ok, true);
 });
 
 test("chat-secrets.mjs enforces 403 PERSIST_LOCKED_MEMORY_ONLY when chatPersistPolicy is memory-only", async () => {
@@ -438,11 +495,14 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
   try {
     const authHeaders = { authorization: `Bearer ${srv.apiToken}` };
 
-    // 1. Default cloud mode across /status, /runtime/mode, /viewer/state, /viewer/preferences
+    // 1. Default cloud mode across /status, /runtime/mode, /viewer/state, /viewer/preferences (consistent modeBootId + modeEpoch=0)
     const statusRes = await fetch(`${srv.base}/status`, { headers: authHeaders });
     assert.equal(statusRes.status, 200);
     const statusData = await statusRes.json();
-    assert.deepEqual(statusData.runtimeMode, buildDefaultRuntimeMode("cloud"));
+    const bootId = statusData.runtimeMode.modeBootId;
+    assert.ok(isValidModeBootId(bootId));
+    assert.equal(statusData.runtimeMode.modeEpoch, 0);
+    assert.deepEqual(statusData.runtimeMode, buildDefaultRuntimeMode("cloud", { modeBootId: bootId, modeEpoch: 0 }));
 
     const tkRes = await fetch(`${srv.base}/viewer-ticket`, {
       method: "POST",
@@ -466,20 +526,22 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     });
     assert.equal(hdrStateRes.status, 200);
     const hdrState = await hdrStateRes.json();
-    assert.deepEqual(hdrState.runtimeMode, buildDefaultRuntimeMode("cloud"));
+    assert.deepEqual(hdrState.runtimeMode, buildDefaultRuntimeMode("cloud", { modeBootId: bootId, modeEpoch: 0 }));
 
     const hdrPrefsRes = await fetch(`${srv.base}/viewer/preferences`, {
       headers: { "x-clouddive-ticket": ticket },
     });
     assert.equal(hdrPrefsRes.status, 200);
     const hdrPrefs = await hdrPrefsRes.json();
-    assert.deepEqual(hdrPrefs.runtimeMode, buildDefaultRuntimeMode("cloud"));
+    assert.deepEqual(hdrPrefs.runtimeMode, buildDefaultRuntimeMode("cloud", { modeBootId: bootId, modeEpoch: 0 }));
 
     // 3. Connect SSE with X-CloudDive-Ticket header and verify initial runtime_mode event
     sse = openSseCollector(`${srv.base}/viewer/events`, { "x-clouddive-ticket": ticket });
     await sse.ready;
     const initEv = await sse.waitFor((e) => e.event === "runtime_mode" && e.data?.hostMode === "cloud");
     assert.equal(initEv.data.chatPersistPolicy, "default");
+    assert.equal(initEv.data.modeBootId, bootId);
+    assert.equal(initEv.data.modeEpoch, 0);
 
     // 4. Hot-switch to hybrid via Bearer POST /runtime/mode -> SSE broadcasts immediately without restart
     const swRes = await fetch(`${srv.base}/runtime/mode`, {
@@ -490,21 +552,28 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
         embeddedChat: "hidden",
         compactBar: true,
         hostCapabilities: { modelInject: true, nativeNotify: true },
+        expectedBootId: bootId,
+        expectedModeEpoch: 0,
       }),
     });
     assert.equal(swRes.status, 200);
     const swData = await swRes.json();
     assert.equal(swData.ok, true);
+    assert.equal(swData.clearedHostManaged, false);
     assert.equal(swData.runtimeMode.hostMode, "hybrid");
     assert.equal(swData.runtimeMode.embeddedChat, "hidden");
     assert.equal(swData.runtimeMode.compactBar, true);
     assert.equal(swData.runtimeMode.chatPersistPolicy, "memory-only");
+    assert.equal(swData.runtimeMode.modeBootId, bootId);
+    assert.equal(swData.runtimeMode.modeEpoch, 1);
     assert.deepEqual(swData.runtimeMode.hostCapabilities, { modelInject: true, nativeNotify: true });
 
     const hybEv = await sse.waitFor((e) => e.event === "runtime_mode" && e.data?.hostMode === "hybrid");
     assert.equal(hybEv.data.embeddedChat, "hidden");
     assert.equal(hybEv.data.compactBar, true);
     assert.equal(hybEv.data.chatPersistPolicy, "memory-only");
+    assert.equal(hybEv.data.modeBootId, bootId);
+    assert.equal(hybEv.data.modeEpoch, 1);
 
     // 5. Under memory-only policy, independent & shared persistMode return 403 / PERSIST_LOCKED_MEMORY_ONLY
     for (const ep of ["/viewer/chat/config", "/chat/config"]) {
@@ -529,7 +598,7 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     }
 
     // 6a. Under memory-only, a user manually setting their own key on /viewer/chat/config (without managedByHost)
-    // MUST NOT be tagged managedByHost, and Bearer clearHostManaged MUST NOT wipe it.
+    // MUST NOT be tagged managedByHost, and Bearer clearHostManaged MUST NOT wipe it (while still advancing modeEpoch!).
     const userOwnKey = "sk-user-manual-key-under-hybrid-5555";
     const userSetRes = await fetch(`${srv.base}/viewer/chat/config`, {
       method: "POST",
@@ -554,11 +623,31 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     assert.equal(noWipeRes.status, 200);
     const noWipeJson = await noWipeRes.json();
     assert.equal(noWipeJson.cleared, false);
+    assert.equal(noWipeJson.modeBootId, bootId);
+    assert.equal(noWipeJson.modeEpoch, 2);
+    assert.equal(noWipeJson.persistence.mode, "memory");
+    assert.equal(noWipeJson.persistence.persisted, false);
     assert.equal(noWipeJson.config.hasMemoryOverride, true);
     assert.equal(noWipeJson.config.provider, "qwen");
     assert.equal(noWipeJson.config.apiKeyMask, "****5555");
 
-    // 6b. Host hot-inject model config via X-CloudDive-Ticket header with managedByHost: true -> succeeds & never leaks key
+    // 6b. Host hot-inject model config via X-CloudDive-Ticket header with managedByHost: true + version fence -> succeeds & never leaks key
+    // Missing expectedBootId/expectedModeEpoch MUST fail with 409 MODE_EPOCH_CONFLICT!
+    const missingVerRes = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        apiKey: "sk-missing-version-should-fail",
+        persistMode: "memory",
+        managedByHost: true,
+      }),
+    });
+    assert.equal(missingVerRes.status, 409);
+    assert.equal((await missingVerRes.json()).code, "MODE_EPOCH_CONFLICT");
+
     const secretKey = "sk-live-memory-inject-9988776655";
     const injRes = await fetch(`${srv.base}/viewer/chat/config`, {
       method: "POST",
@@ -570,6 +659,8 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
         apiKey: secretKey,
         persistMode: "memory",
         managedByHost: true,
+        expectedBootId: bootId,
+        expectedModeEpoch: 2,
       }),
     });
     assert.equal(injRes.status, 200);
@@ -636,40 +727,38 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     assert.equal(viewerClearDeny.status, 403);
     assert.equal((await viewerClearDeny.json()).code, "RUNTIME_MODE_BEARER_ONLY");
 
-    // 8. Hot-switch back to pure cloud via Bearer POST /runtime/mode -> restores visible / false / default
+    // 8. Hot-switch back to pure cloud via Bearer POST /runtime/mode -> ATOMICALLY clears host-managed key, advances modeEpoch, and restores cloud defaults!
+    const preBackIdx = sse.events.length;
     const backRes = await fetch(`${srv.base}/runtime/mode`, {
       method: "POST",
       headers: { ...authHeaders, "content-type": "application/json" },
-      body: JSON.stringify({ hostMode: "cloud" }),
+      body: JSON.stringify({ hostMode: "cloud", expectedBootId: bootId, expectedModeEpoch: 2 }),
     });
     assert.equal(backRes.status, 200);
     const backJson = await backRes.json();
-    assert.deepEqual(backJson.runtimeMode, buildDefaultRuntimeMode("cloud"));
+    assert.equal(backJson.ok, true);
+    assert.equal(backJson.clearedHostManaged, true);
+    assert.deepEqual(backJson.runtimeMode, buildDefaultRuntimeMode("cloud", { modeBootId: bootId, modeEpoch: 3 }));
 
-    const backEv = await sse.waitFor(
-      (e) => e.event === "runtime_mode" && e.data?.hostMode === "cloud" && sse.events.indexOf(e) > sse.events.indexOf(hybEv),
+    // Verify consistent SSE ordering on exit: chat_config -> runtime_mode -> preferences
+    const backPrefEv = await sse.waitFor(
+      (e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 3,
     );
-    assert.equal(backEv.data.embeddedChat, "visible");
-    assert.equal(backEv.data.compactBar, false);
-    assert.equal(backEv.data.chatPersistPolicy, "default");
+    const tailEvents = sse.events.slice(preBackIdx);
+    const idxChat = tailEvents.findIndex((e) => e.event === "chat_config" && e.data?.managedByHost === false && e.data?.hasMemoryOverride === false);
+    const idxMode = tailEvents.findIndex((e) => e.event === "runtime_mode" && e.data?.modeEpoch === 3);
+    const idxPref = tailEvents.indexOf(backPrefEv);
+    assert.ok(idxChat >= 0 && idxMode > idxChat && idxPref > idxMode, `Expected chat_config -> runtime_mode -> preferences order, got ${tailEvents.map((e) => e.event).join(",")}`);
+    assert.equal(tailEvents[idxMode].data.embeddedChat, "visible");
+    assert.equal(tailEvents[idxMode].data.compactBar, false);
+    assert.equal(tailEvents[idxMode].data.chatPersistPolicy, "default");
 
-    // 9. Even after switching back to cloud/default, the host-managed memory key CANNOT be persisted to CNB
-    for (const mode of ["independent", "shared"]) {
-      const exfilPersist = await fetch(`${srv.base}/viewer/chat/config`, {
-        method: "POST",
-        headers: { "x-clouddive-ticket": ticket, "content-type": "application/json" },
-        body: JSON.stringify({
-          provider: "deepseek",
-          model: "deepseek-chat",
-          persistMode: mode,
-        }),
-      });
-      assert.equal(exfilPersist.status, 403, `Expected 403 HOST_KEY_PERSIST_FORBIDDEN for persistMode=${mode}`);
-      const exfilJson = await exfilPersist.json();
-      assert.equal(exfilJson.code, "HOST_KEY_PERSIST_FORBIDDEN");
-    }
+    // 9. After atomic switch to cloud, host-managed key is ALREADY gone (hasMemoryOverride=false)
+    const afterCloudCfg = await (await fetch(`${srv.base}/chat/config`, { headers: authHeaders })).json();
+    assert.equal(afterCloudCfg.hasMemoryOverride, false);
+    assert.equal(afterCloudCfg.managedByHost, false);
 
-    // 10. Bearer POST /chat/config { clearHostManaged: true } cleanly revokes host-injected memory config
+    // 10. Repeat Bearer POST /chat/config { clearHostManaged: true } cleanly returns cleared: false and advances modeEpoch -> 4
     const revokeRes = await fetch(`${srv.base}/chat/config`, {
       method: "POST",
       headers: { ...authHeaders, "content-type": "application/json" },
@@ -678,8 +767,11 @@ test("server.mjs supports default cloud mode, live hot-switch via /runtime/mode 
     assert.equal(revokeRes.status, 200);
     const revokeJson = await revokeRes.json();
     assert.equal(revokeJson.ok, true);
-    assert.equal(revokeJson.cleared, true);
+    assert.equal(revokeJson.cleared, false);
+    assert.equal(revokeJson.modeBootId, bootId);
+    assert.equal(revokeJson.modeEpoch, 4);
     assert.equal(revokeJson.persistence.mode, "memory");
+    assert.equal(revokeJson.persistence.persisted, false);
     assert.equal(revokeJson.config.hasMemoryOverride, false);
     assert.equal(revokeJson.config.managedByHost, false);
   } finally {
@@ -1105,4 +1197,343 @@ test("v0.5.5 runtime: host keyless push on same provider/baseUrl preserves user-
   assert.equal(revHost.ok, true);
   assert.equal(revHost.cleared, true);
   assert.equal(mgr.getResolvedConfig().apiKey, "");
+});
+
+test("v0.5.6 Group 1 (runtime): dual-route late injection, revoke->reinject->cloud, stale up conflict, container restart modeBootId change, and chatPersistPolicy=default atomic exit", async () => {
+  const srv1 = await startRuntimeServer();
+  let sse = null;
+  try {
+    const authHeaders = { authorization: `Bearer ${srv1.apiToken}` };
+    const tkRes = await fetch(`${srv1.base}/viewer-ticket`, {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
+      body: "{}",
+    });
+    const { ticket } = await tkRes.json();
+    const viewerHeaders = { "x-clouddive-ticket": ticket, "content-type": "application/json" };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+
+    sse = openSseCollector(`${srv1.base}/viewer/events`, { "x-clouddive-ticket": ticket });
+    await sse.ready;
+
+    // 1. Switch cloud -> hybrid (epoch 0 -> 1)
+    const m0 = (await (await fetch(`${srv1.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const boot1 = m0.modeBootId;
+    assert.equal(m0.modeEpoch, 0);
+
+    const toHyb = await (await fetch(`${srv1.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ hostMode: "hybrid", embeddedChat: "hidden", compactBar: true, expectedBootId: boot1, expectedModeEpoch: 0 }),
+    })).json();
+    assert.equal(toHyb.ok, true);
+    assert.equal(toHyb.runtimeMode.modeEpoch, 1);
+
+    // 2. Host injects key at epoch=1, then revokes (epoch 1 -> 2), then dual-route late injections at stale epoch=1 MUST both 409 with 0 writes
+    const inj1 = await fetch(`${srv1.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-plus",
+        apiKey: "sk-host-v1-1111",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: boot1,
+        expectedModeEpoch: 1,
+      }),
+    });
+    assert.equal(inj1.status, 200);
+    assert.equal((await inj1.json()).config.managedByHost, true);
+
+    const rev1 = await (await fetch(`${srv1.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ clearHostManaged: true, expectedModeEpoch: 999 }), // clearHostManaged MUST NOT be blocked by stale expectedModeEpoch!
+    })).json();
+    assert.equal(rev1.ok, true);
+    assert.equal(rev1.cleared, true);
+    assert.equal(rev1.modeBootId, boot1);
+    assert.equal(rev1.modeEpoch, 2);
+
+    // Dual-route late injections (Bearer + Viewer) using stale epoch=1 -> BOTH 409 MODE_EPOCH_CONFLICT, 0 writes
+    const [lateBearer, lateViewer] = await Promise.all([
+      fetch(`${srv1.base}/chat/config`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: JSON.stringify({
+          provider: "qwen",
+          model: "qwen-plus",
+          apiKey: "sk-stale-bearer-9999",
+          persistMode: "memory",
+          managedByHost: true,
+          expectedBootId: boot1,
+          expectedModeEpoch: 1,
+        }),
+      }),
+      fetch(`${srv1.base}/viewer/chat/config`, {
+        method: "POST",
+        headers: viewerHeaders,
+        body: JSON.stringify({
+          provider: "qwen",
+          model: "qwen-plus",
+          apiKey: "sk-stale-viewer-9999",
+          persistMode: "memory",
+          managedByHost: true,
+          expectedBootId: boot1,
+          expectedModeEpoch: 1,
+        }),
+      }),
+    ]);
+    assert.equal(lateBearer.status, 409);
+    assert.equal((await lateBearer.json()).code, "MODE_EPOCH_CONFLICT");
+    assert.equal(lateViewer.status, 409);
+    assert.equal((await lateViewer.json()).code, "MODE_EPOCH_CONFLICT");
+    const afterLate = await (await fetch(`${srv1.base}/chat/config`, { headers: authHeaders })).json();
+    assert.equal(afterLate.hasMemoryOverride, false);
+    assert.equal(afterLate.managedByHost, false);
+
+    // 3. New injection at epoch=2, then relax ONLY chatPersistPolicy -> 'default' (leaving hostMode='hybrid') -> ATOMICALLY clears host key, advances epoch -> 3, broadcasts chat_config -> runtime_mode -> preferences
+    const inj2 = await fetch(`${srv1.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        apiKey: "sk-host-v2-2222",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: boot1,
+        expectedModeEpoch: 2,
+      }),
+    });
+    assert.equal(inj2.status, 200);
+
+    const preRelaxIdx = sse.events.length;
+    const relaxRes = await fetch(`${srv1.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ chatPersistPolicy: "default", expectedBootId: boot1, expectedModeEpoch: 2 }),
+    });
+    assert.equal(relaxRes.status, 200);
+    const relaxJson = await relaxRes.json();
+    assert.equal(relaxJson.ok, true);
+    assert.equal(relaxJson.clearedHostManaged, true);
+    assert.equal(relaxJson.runtimeMode.hostMode, "hybrid");
+    assert.equal(relaxJson.runtimeMode.chatPersistPolicy, "default");
+    assert.equal(relaxJson.runtimeMode.modeEpoch, 3);
+
+    await sse.waitFor((e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 3);
+    const relaxTail = sse.events.slice(preRelaxIdx);
+    const rIdxChat = relaxTail.findIndex((e) => e.event === "chat_config" && e.data?.hasMemoryOverride === false);
+    const rIdxMode = relaxTail.findIndex((e) => e.event === "runtime_mode" && e.data?.modeEpoch === 3);
+    const rIdxPref = relaxTail.findIndex((e) => e.event === "preferences" && e.data?.runtimeMode?.modeEpoch === 3);
+    assert.ok(rIdxChat >= 0 && rIdxMode > rIdxChat && rIdxPref > rIdxMode);
+
+    // Host injection under hybrid + default MUST be rejected 409 MODE_EPOCH_CONFLICT
+    const injUnderDefault = await fetch(`${srv1.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "deepseek",
+        model: "deepseek-chat",
+        apiKey: "sk-must-not-write",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: boot1,
+        expectedModeEpoch: 3,
+      }),
+    });
+    assert.equal(injUnderDefault.status, 409);
+    assert.equal((await injUnderDefault.json()).code, "MODE_EPOCH_CONFLICT");
+
+    // 4. Re-enter hybrid+memory-only (epoch 4), inject key, switch to cloud (epoch 5), then stale `up` tries to re-switch to hybrid with old epoch 3 -> 409 zero-change!
+    const reHyb = await (await fetch(`${srv1.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ hostMode: "hybrid", chatPersistPolicy: "memory-only", expectedBootId: boot1, expectedModeEpoch: 3 }),
+    })).json();
+    assert.equal(reHyb.runtimeMode.modeEpoch, 4);
+
+    assert.equal(
+      (await fetch(`${srv1.base}/chat/config`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: JSON.stringify({
+          provider: "qwen",
+          model: "qwen-plus",
+          apiKey: "sk-host-v3-3333",
+          persistMode: "memory",
+          managedByHost: true,
+          expectedBootId: boot1,
+          expectedModeEpoch: 4,
+        }),
+      })).status,
+      200,
+    );
+
+    const toCloud = await (await fetch(`${srv1.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ hostMode: "cloud", expectedBootId: boot1, expectedModeEpoch: 4 }),
+    })).json();
+    assert.equal(toCloud.ok, true);
+    assert.equal(toCloud.clearedHostManaged, true);
+    assert.equal(toCloud.runtimeMode.modeEpoch, 5);
+
+    const staleUp = await fetch(`${srv1.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ hostMode: "hybrid", expectedBootId: boot1, expectedModeEpoch: 3 }),
+    });
+    assert.equal(staleUp.status, 409);
+    const staleUpJson = await staleUp.json();
+    assert.equal(staleUpJson.code, "MODE_EPOCH_CONFLICT");
+    assert.equal(staleUpJson.runtimeMode.hostMode, "cloud");
+    assert.equal(staleUpJson.runtimeMode.modeEpoch, 5);
+
+    // Verify all GET endpoints agree on modeBootId & modeEpoch=5
+    const [gStatus, gMode, gVState, gVPrefs, gChat, gVChat] = await Promise.all([
+      fetch(`${srv1.base}/status`, { headers: authHeaders }).then((r) => r.json()),
+      fetch(`${srv1.base}/runtime/mode`, { headers: authHeaders }).then((r) => r.json()),
+      fetch(`${srv1.base}/viewer/state`, { headers: { "x-clouddive-ticket": ticket } }).then((r) => r.json()),
+      fetch(`${srv1.base}/viewer/preferences`, { headers: { "x-clouddive-ticket": ticket } }).then((r) => r.json()),
+      fetch(`${srv1.base}/chat/config`, { headers: authHeaders }).then((r) => r.json()),
+      fetch(`${srv1.base}/viewer/chat/config`, { headers: { "x-clouddive-ticket": ticket } }).then((r) => r.json()),
+    ]);
+    for (const snap of [gStatus.runtimeMode, gMode.runtimeMode, gVState.runtimeMode, gVPrefs.runtimeMode, gChat.runtimeMode, gVChat.runtimeMode]) {
+      assert.equal(snap.modeBootId, boot1);
+      assert.equal(snap.modeEpoch, 5);
+      assert.equal(snap.hostMode, "cloud");
+    }
+    assert.equal(gChat.hasMemoryOverride, false);
+    assert.equal(gChat.managedByHost, false);
+  } finally {
+    sse?.close();
+    await srv1.stop();
+  }
+
+  // 5. Simulated container restart: new server starts in hybrid with same modeEpoch=0 but DIFFERENT modeBootId -> old bootId MUST 409!
+  const srv2 = await startRuntimeServer({ CLOUDDIVE_HOST_MODE: "hybrid" });
+  try {
+    const authHeaders = { authorization: `Bearer ${srv2.apiToken}` };
+    const m2 = (await (await fetch(`${srv2.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    assert.equal(m2.modeEpoch, 0);
+    assert.equal(m2.hostMode, "hybrid");
+    assert.equal(m2.chatPersistPolicy, "memory-only");
+
+    const staleBootInject = await fetch(`${srv2.base}/chat/config`, {
+      method: "POST",
+      headers: { ...authHeaders, "content-type": "application/json" },
+      body: JSON.stringify({
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-wrong-boot-id-key",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: "00000000-0000-4000-8000-000000000000",
+        expectedModeEpoch: 0,
+      }),
+    });
+    assert.equal(staleBootInject.status, 409);
+    assert.equal((await staleBootInject.json()).code, "MODE_EPOCH_CONFLICT");
+    assert.equal((await (await fetch(`${srv2.base}/chat/config`, { headers: authHeaders })).json()).hasMemoryOverride, false);
+  } finally {
+    await srv2.stop();
+  }
+});
+
+test("v0.5.6 Group 2 (runtime): CLI unmarked Bearer call stays managedByHost=false, Viewer user-key survives host keyless push & cloud exit, repeat clear=false still bumps epoch", async () => {
+  const srv = await startRuntimeServer({ CLOUDDIVE_HOST_MODE: "hybrid" });
+  try {
+    const authHeaders = { authorization: `Bearer ${srv.apiToken}` };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+    const { ticket } = await (await fetch(`${srv.base}/viewer-ticket`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: "{}",
+    })).json();
+    const viewerHeaders = { "x-clouddive-ticket": ticket, "content-type": "application/json" };
+
+    const m0 = (await (await fetch(`${srv.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const bootId = m0.modeBootId;
+    assert.equal(m0.modeEpoch, 0);
+
+    // 1. CLI unmarked Bearer call (matches cli/clouddive:6455: no managedByHost, no expected*) -> succeeds, managedByHost=false!
+    const cliRes = await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-plus",
+        apiKey: "sk-cli-user-key-7777",
+        persistMode: "memory",
+      }),
+    });
+    assert.equal(cliRes.status, 200);
+    const cliJson = await cliRes.json();
+    assert.equal(cliJson.ok, true);
+    assert.equal(cliJson.config.managedByHost, false);
+    assert.equal(cliJson.config.apiKeyMask, "****7777");
+
+    // 2. Host sends explicit keyless push (same provider/baseUrl + valid bootId/epoch) -> preserves user-owned managedByHost=false!
+    const hostKeyless = await fetch(`${srv.base}/viewer/chat/config`, {
+      method: "POST",
+      headers: viewerHeaders,
+      body: JSON.stringify({
+        provider: "qwen",
+        baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-max",
+        persistMode: "memory",
+        managedByHost: true,
+        expectedBootId: bootId,
+        expectedModeEpoch: 0,
+      }),
+    });
+    assert.equal(hostKeyless.status, 200);
+    const hostKeylessJson = await hostKeyless.json();
+    assert.equal(hostKeylessJson.config.managedByHost, false);
+    assert.equal(hostKeylessJson.config.model, "qwen-max");
+    assert.equal(hostKeylessJson.config.apiKeyMask, "****7777");
+
+    // 3. Repeat clearHostManaged=true returns cleared=false, preserves user key, AND advances modeEpoch (0 -> 1 -> 2)!
+    const clr1 = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ clearHostManaged: true }),
+    })).json();
+    assert.equal(clr1.ok, true);
+    assert.equal(clr1.cleared, false);
+    assert.equal(clr1.modeEpoch, 1);
+    assert.equal(clr1.config.apiKeyMask, "****7777");
+
+    const clr2 = await (await fetch(`${srv.base}/chat/config`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ clearHostManaged: true }),
+    })).json();
+    assert.equal(clr2.ok, true);
+    assert.equal(clr2.cleared, false);
+    assert.equal(clr2.modeEpoch, 2);
+    assert.equal(clr2.config.apiKeyMask, "****7777");
+
+    // 4. Switching hybrid -> cloud atomically preserves user-owned key (clearedHostManaged=false) and advances epoch -> 3!
+    const toCloud = await (await fetch(`${srv.base}/runtime/mode`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: JSON.stringify({ hostMode: "cloud", expectedBootId: bootId, expectedModeEpoch: 2 }),
+    })).json();
+    assert.equal(toCloud.ok, true);
+    assert.equal(toCloud.clearedHostManaged, false);
+    assert.equal(toCloud.runtimeMode.modeEpoch, 3);
+    const finalCfg = await (await fetch(`${srv.base}/chat/config`, { headers: authHeaders })).json();
+    assert.equal(finalCfg.hasMemoryOverride, true);
+    assert.equal(finalCfg.managedByHost, false);
+    assert.equal(finalCfg.apiKeyMask, "****7777");
+  } finally {
+    await srv.stop();
+  }
 });
