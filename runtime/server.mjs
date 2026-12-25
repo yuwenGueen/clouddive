@@ -3092,13 +3092,16 @@ function hasNestedPreconditionFields(body) {
   const expectedAliasKeys = new Set(["bootId", "modeBootId", "modeEpoch", "epoch", "hostMode"]);
   const seen = new Set();
   const walk = (obj, depth, insideExpected) => {
-    if (!obj || typeof obj !== "object" || depth > 8 || seen.has(obj)) return false;
+    if (!obj || typeof obj !== "object") return false;
+    if (depth > 8) return true;
+    if (seen.has(obj)) return false;
     seen.add(obj);
     if (Array.isArray(obj)) {
       return obj.some((item) => walk(item, depth + 1, insideExpected));
     }
     for (const [k, v] of Object.entries(obj)) {
       if (depth > 0 && fencedKeys.has(k)) return true;
+      if (k === "expected" && v && typeof v === "object") return true;
       if (insideExpected && expectedAliasKeys.has(k)) return true;
       if (v && typeof v === "object") {
         if (walk(v, depth + 1, insideExpected || k === "expected")) return true;

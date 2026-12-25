@@ -201,16 +201,42 @@ export function checkRuntimeModePreconditions(
   return { ok: true, runtimeMode: cur };
 }
 
+function hasNestedModePreconditionFields(rawBody) {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) return false;
+  const nestedPreconditionKeys = new Set(["expectedBootId", "expectedModeEpoch", "expectedHostMode", "managedByHost"]);
+  const expectedAliasKeys = new Set(["bootId", "modeBootId", "modeEpoch", "epoch", "hostMode"]);
+  const seen = new Set();
+  const walk = (obj, depth, insideExpected) => {
+    if (!obj || typeof obj !== "object") return false;
+    if (depth > 8) return true;
+    if (seen.has(obj)) return false;
+    seen.add(obj);
+    if (Array.isArray(obj)) {
+      return obj.some((item) => walk(item, depth + 1, insideExpected));
+    }
+    for (const [k, v] of Object.entries(obj)) {
+      if (depth > 0 && nestedPreconditionKeys.has(k)) return true;
+      if (k === "expected" && v && typeof v === "object") return true;
+      if (insideExpected && expectedAliasKeys.has(k)) return true;
+      if (v && typeof v === "object") {
+        if (walk(v, depth + 1, insideExpected || k === "expected")) return true;
+      }
+    }
+    return false;
+  };
+  return walk(rawBody, 0, false);
+}
+
 export function applyRuntimeModePatch(current, rawBody) {
   if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
     return { ok: false, statusCode: 400, code: "INVALID_ARGUMENT", error: "Request body must be a JSON object." };
   }
-  if (hasOwn(rawBody, "expected") && rawBody.expected && typeof rawBody.expected === "object") {
+  if (hasNestedModePreconditionFields(rawBody)) {
     return {
       ok: false,
       statusCode: 400,
       code: "INVALID_NESTED_PRECONDITION",
-      error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode) must be top-level fields, not nested under 'expected'.",
+      error: "Mode preconditions (expectedBootId, expectedModeEpoch, expectedHostMode) must be top-level fields, not nested under 'runtimeMode' or 'expected', and nesting depth must not exceed 8.",
     };
   }
   const nested =

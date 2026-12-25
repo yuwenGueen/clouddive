@@ -1744,3 +1744,104 @@ test("v0.5.7 P0-1 (runtime): shared DELETE on /chat/config & /viewer/chat/config
     await srv.stop();
   }
 });
+
+test("v0.5.8 P1-4 (runtime): depth-exceeded (>8) payloads on /chat/config & /viewer/chat/config AND runtimeMode.expected* wrappers on /runtime/mode return 400 INVALID_NESTED_PRECONDITION with 0 writes", async () => {
+  const srv = await startRuntimeServer({ CLOUDDIVE_HOST_MODE: "hybrid" });
+  try {
+    const authHeaders = { authorization: `Bearer ${srv.apiToken}` };
+    const bearerJsonHeaders = { ...authHeaders, "content-type": "application/json" };
+    const { ticket } = await (await fetch(`${srv.base}/viewer-ticket`, {
+      method: "POST",
+      headers: bearerJsonHeaders,
+      body: "{}",
+    })).json();
+    const viewerHeaders = { "x-clouddive-ticket": ticket, "content-type": "application/json" };
+
+    const m0 = (await (await fetch(`${srv.base}/runtime/mode`, { headers: authHeaders })).json()).runtimeMode;
+    const bootId = m0.modeBootId;
+    assert.equal(m0.modeEpoch, 0);
+
+    // Build depth-10 nested object hiding expectedBootId/expectedModeEpoch past the depth-8 limit
+    const wrapDeep = (inner, levels = 10) => {
+      let cur = inner;
+      for (let i = 0; i < levels; i += 1) {
+        cur = { [`lvl${i}`]: cur };
+      }
+      return cur;
+    };
+
+    const deepPayloads = [
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-deep-bypass-fenced",
+        persistMode: "memory",
+        extra: wrapDeep({ expectedBootId: "wrong-boot", expectedModeEpoch: 0 }, 10),
+      },
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-deep-bypass-plain",
+        persistMode: "memory",
+        extra: wrapDeep({ harmless: true }, 10),
+      },
+      {
+        provider: "qwen",
+        model: "qwen-plus",
+        apiKey: "sk-empty-expected-wrapper",
+        persistMode: "memory",
+        expected: {},
+      },
+    ];
+
+    for (const [ep, hdrs] of [["/chat/config", bearerJsonHeaders], ["/viewer/chat/config", viewerHeaders]]) {
+      for (const payload of deepPayloads) {
+        const resp = await fetch(`${srv.base}${ep}`, {
+          method: "POST",
+          headers: hdrs,
+          body: JSON.stringify(payload),
+        });
+        assert.equal(resp.status, 400, `Depth > 8 or expected wrapper MUST 400 on ${ep}`);
+        const data = await resp.json();
+        assert.equal(data.ok, false);
+        assert.equal(data.code, "INVALID_NESTED_PRECONDITION");
+      }
+    }
+
+    // runtimeMode.expected* wrappers & deep nesting on applyRuntimeModePatch + POST /runtime/mode MUST 400 INVALID_NESTED_PRECONDITION
+    const badModeBodies = [
+      { runtimeMode: { hostMode: "cloud", expected: { expectedBootId: bootId, expectedModeEpoch: 0 } } },
+      { runtimeMode: { hostMode: "cloud", expected: { bootId, modeEpoch: 0 } } },
+      { runtimeMode: { hostMode: "cloud", expected: {} } },
+      { runtimeMode: { hostMode: "cloud", expectedBootId: bootId, expectedModeEpoch: 0 } },
+      { runtimeMode: { hostMode: "cloud", expectedModeEpoch: 0 } },
+      { runtimeMode: { hostMode: "cloud", expectedHostMode: "hybrid" } },
+      { hostMode: "cloud", extra: wrapDeep({ note: "too-deep" }, 10) },
+    ];
+
+    for (const body of badModeBodies) {
+      const unitRes = applyRuntimeModePatch(m0, body);
+      assert.equal(unitRes.ok, false, `applyRuntimeModePatch MUST reject ${JSON.stringify(body)}`);
+      assert.equal(unitRes.statusCode, 400);
+      assert.equal(unitRes.code, "INVALID_NESTED_PRECONDITION");
+
+      const httpRes = await fetch(`${srv.base}/runtime/mode`, {
+        method: "POST",
+        headers: bearerJsonHeaders,
+        body: JSON.stringify(body),
+      });
+      assert.equal(httpRes.status, 400, `POST /runtime/mode MUST 400 for ${JSON.stringify(body)}`);
+      const httpJson = await httpRes.json();
+      assert.equal(httpJson.ok, false);
+      assert.equal(httpJson.code, "INVALID_NESTED_PRECONDITION");
+    }
+
+    // Confirm 0 keys written and runtimeMode stayed hybrid@0
+    const afterCfg = await (await fetch(`${srv.base}/chat/config`, { headers: authHeaders })).json();
+    assert.equal(afterCfg.hasMemoryOverride, false);
+    assert.equal(afterCfg.runtimeMode.hostMode, "hybrid");
+    assert.equal(afterCfg.runtimeMode.modeEpoch, 0);
+  } finally {
+    await srv.stop();
+  }
+});
