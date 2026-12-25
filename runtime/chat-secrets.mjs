@@ -2161,6 +2161,7 @@ export function createChatSecretsManager({
     let effectiveKey = "";
     let storedMemKey = "";
     let reusedHostManagedKey = false;
+    let reusedUserOwnedMemoryKey = false;
     if (spec.pipelineManaged || clearApiKey) {
       effectiveKey = "";
       storedMemKey = "";
@@ -2174,6 +2175,7 @@ export function createChatSecretsManager({
       effectiveKey = memoryOverride.apiKey;
       storedMemKey = memoryOverride.apiKey;
       reusedHostManagedKey = Boolean(memoryOverride.managedByHost);
+      reusedUserOwnedMemoryKey = !memoryOverride.managedByHost;
     } else if (envTargetForProvider) {
       const trustedEnvBaseNorm = normalizeBaseUrlForCompare(envTargetForProvider.baseUrl);
       if (trustedEnvBaseNorm && trustedEnvBaseNorm === nextBaseNorm) {
@@ -2195,12 +2197,16 @@ export function createChatSecretsManager({
 
     // Distinguish key origin from persistence policy: only host management injections
     // (Bearer /chat/config or explicit managedByHost: true) or keys reusing an existing
-    // host-managed key are marked managedByHost. User-entered keys under memory-only stay user-owned.
-    const nextManagedByHost = Boolean(
-      options?.managedByHost === true ||
-        body.managedByHost === true ||
-        reusedHostManagedKey,
-    );
+    // host-managed key are marked managedByHost. User-entered keys under memory-only stay user-owned;
+    // when a host pushes a same-provider/same-baseUrl update without supplying a new apiKey, preserve
+    // the existing user-owned key's managedByHost: false attribution so clearHostManaged cannot wipe it.
+    const nextManagedByHost = reusedUserOwnedMemoryKey
+      ? false
+      : Boolean(
+          options?.managedByHost === true ||
+            body.managedByHost === true ||
+            reusedHostManagedKey,
+        );
 
     if (
       (persistMode === "independent" || persistMode === "shared") &&

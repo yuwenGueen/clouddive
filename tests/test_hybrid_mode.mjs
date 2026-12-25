@@ -1035,3 +1035,74 @@ test("viewer-chat.mjs discards stale out-of-order /viewer/chat/config responses 
     globalThis.fetch = prevFetch;
   }
 });
+
+test("v0.5.5 runtime: host keyless push on same provider/baseUrl preserves user-owned managedByHost=false so clearHostManaged never wipes user key", async () => {
+  const mgr = createChatSecretsManager({
+    env: {},
+    getChatPersistPolicy: () => "memory-only",
+  });
+
+  // 1. User enters their own custom API key in memory-only mode (managedByHost: false)
+  const userSave = await mgr.updateConfig(
+    {
+      provider: "custom",
+      baseUrl: "https://my-private-gateway.example/v1",
+      model: "my-model-a",
+      apiKey: "sk-user-owned-custom-key-998877",
+      persistMode: "memory",
+    },
+    { managedByHost: false },
+  );
+  assert.equal(userSave.ok, true);
+  assert.equal(userSave.config.managedByHost, false);
+  assert.equal(userSave.config.persistenceCapabilities.persistPolicy, "memory-only");
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-user-owned-custom-key-998877");
+
+  // 2. Host sends a same-provider / same-baseUrl config update WITHOUT a new apiKey (both options and body flag managedByHost: true)
+  const hostNoKeyPush = await mgr.updateConfig(
+    {
+      provider: "custom",
+      baseUrl: "https://my-private-gateway.example/v1",
+      model: "my-model-b",
+      persistMode: "memory",
+      managedByHost: true,
+    },
+    { managedByHost: true },
+  );
+  assert.equal(hostNoKeyPush.ok, true);
+  assert.equal(
+    hostNoKeyPush.config.managedByHost,
+    false,
+    "Host keyless update must preserve existing user-owned key attribution (managedByHost: false)",
+  );
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-user-owned-custom-key-998877");
+  assert.equal(mgr.getResolvedConfig().model, "my-model-b");
+
+  // 3. Host revokes host-managed keys via clearHostManaged: true -> user-owned key MUST survive intact!
+  const rev = await mgr.updateConfig({ clearHostManaged: true }, { managedByHost: true });
+  assert.equal(rev.ok, true);
+  assert.equal(rev.cleared, false, "clearHostManaged must NOT clear a user-owned key");
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-user-owned-custom-key-998877");
+  assert.equal(mgr.getPublicConfig().managedByHost, false);
+
+  // 4. Control check: if host explicitly pushes a NEW apiKey, ownership becomes host-managed and clearHostManaged clears it
+  const hostNewKeyPush = await mgr.updateConfig(
+    {
+      provider: "custom",
+      baseUrl: "https://my-private-gateway.example/v1",
+      model: "my-model-c",
+      apiKey: "sk-host-injected-key-112233",
+      persistMode: "memory",
+      managedByHost: true,
+    },
+    { managedByHost: true },
+  );
+  assert.equal(hostNewKeyPush.ok, true);
+  assert.equal(hostNewKeyPush.config.managedByHost, true);
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-host-injected-key-112233");
+
+  const revHost = await mgr.updateConfig({ clearHostManaged: true }, { managedByHost: true });
+  assert.equal(revHost.ok, true);
+  assert.equal(revHost.cleared, true);
+  assert.equal(mgr.getResolvedConfig().apiKey, "");
+});
