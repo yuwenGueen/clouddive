@@ -968,3 +968,10 @@ html, body {
   border-radius: 4px;
   background: rgba(128, 128, 128, 0.14);
 }
+
+.cd-summary-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

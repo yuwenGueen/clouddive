@@ -214,7 +214,10 @@
     </div>
 
     <div id="emptyBox" class="empty-box" hidden>
-      <div id="emptyText">尚未配置云桌面。请先在「插件 → CloudDive 云桌面」点击「使用」完成 3 步引导（选 CNB 推荐 → 连一次令牌 → 一键接入已有私有仓或新建私有仓）。</div>
+      <div id="emptyText">尚未配置云桌面。若已保存 CNB 访问令牌，可直接点下方按钮一键快速启动；或前往「插件 → CloudDive 云桌面」点击「使用」连接令牌。</div>
+      <div class="row" style="margin-top:8px">
+        <button type="button" class="btn primary" id="emptyQuickStartBtn">一键快速启动</button>
+      </div>
     </div>
 
     <div id="contentBox" hidden style="display:flex;flex-direction:column;gap:8px">
@@ -266,7 +269,9 @@
         save: '存档',
         down: '关机',
         retry: '重试',
-        emptyHint: '尚未配置云桌面。请先在「插件 → CloudDive 云桌面」点击「使用」完成 3 步引导（选 CNB 推荐 → 连一次令牌 → 一键接入已有私有仓或新建私有仓）。',
+        emptyQuickStart: '一键快速启动',
+        emptyHint: '尚未配置云桌面。若已保存 CNB 访问令牌，可直接一键快速启动；未保存令牌请前往「插件 → CloudDive 云桌面」点击「使用」连接令牌。',
+        wakingQuickStart: '正在零档案一键引导并启动云桌面…',
         wakingBrowse: '正在唤醒云桌面并打开目标网址…',
         opening: '正在打开右侧栏远程浏览器…',
         saving: '正在执行加密存档…',
@@ -298,7 +303,9 @@
         save: 'Save',
         down: 'Shut Down',
         retry: 'Retry',
-        emptyHint: 'No cloud desktop configured yet. Click "Use" on CloudDive in Plugins to complete the 3-step setup (pick CNB recommended → connect token once → attach or create a private repo).',
+        emptyQuickStart: 'One-Click Quick Start',
+        emptyHint: 'No cloud desktop profile yet. If your CNB token is saved, click One-Click Quick Start below; otherwise click "Use" on CloudDive in Plugins to connect your token.',
+        wakingQuickStart: 'Auto-bootstrapping and starting cloud desktop…',
         wakingBrowse: 'Waking cloud desktop and opening URL…',
         opening: 'Opening remote browser in sidebar…',
         saving: 'Saving encrypted archive…',
@@ -327,6 +334,7 @@
     const retryBtn = $('retryBtn');
     const emptyBox = $('emptyBox');
     const emptyText = $('emptyText');
+    const emptyQuickStartBtn = $('emptyQuickStartBtn');
     const contentBox = $('contentBox');
     const urlForm = $('urlForm');
     const urlInput = $('urlInput');
@@ -372,6 +380,7 @@
       downBtn.textContent = s.down;
       retryBtn.textContent = s.retry;
       emptyText.textContent = s.emptyHint;
+      if (emptyQuickStartBtn) emptyQuickStartBtn.textContent = s.emptyQuickStart;
     }
 
     function setStatus(msg, kind = '') {
@@ -415,7 +424,7 @@
 
     function setBusy(nextBusy) {
       busy = Boolean(nextBusy);
-      for (const el of [refreshBtn, goBtn, urlInput, profileSelect, setDefaultBtn, bindSessionBtn, openBtn, wakeBtn, restartBtn, saveBtn, downBtn]) {
+      for (const el of [refreshBtn, goBtn, urlInput, profileSelect, setDefaultBtn, bindSessionBtn, openBtn, wakeBtn, restartBtn, saveBtn, downBtn, emptyQuickStartBtn]) {
         if (el) el.disabled = busy || !connected;
       }
       for (const chip of resChips.querySelectorAll('button')) {
@@ -430,6 +439,8 @@
       errorBox.hidden = true;
 
       if (!data?.configured || !Array.isArray(data.profiles) || data.profiles.length === 0) {
+        selectedProfileId = '';
+        activeWorkspaceSn = '';
         emptyBox.hidden = false;
         contentBox.hidden = true;
         dotEl.className = 'dot';
@@ -584,7 +595,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.5.13' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.6.0' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -640,9 +651,14 @@
       const s = tr();
       void runAction({ action: 'open_viewer', profile: selectedProfileId }, s.opening, s.doneOpened, 40_000);
     });
+    emptyQuickStartBtn?.addEventListener('click', () => {
+      const s = tr();
+      void runAction({ action: 'up', autoBootstrap: true }, s.wakingQuickStart, s.doneOpened, 240_000);
+    });
     wakeBtn.addEventListener('click', () => {
       const s = tr();
-      void runAction({ action: 'up', profile: selectedProfileId }, s.wakingBrowse, s.doneOpened, 240_000);
+      const upArgs = selectedProfileId ? { action: 'up', profile: selectedProfileId } : { action: 'up', autoBootstrap: true };
+      void runAction(upArgs, selectedProfileId ? s.wakingBrowse : s.wakingQuickStart, s.doneOpened, 240_000);
     });
     restartBtn.addEventListener('click', () => {
       const s = tr();

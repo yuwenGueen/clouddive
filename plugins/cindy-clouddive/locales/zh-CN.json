@@ -46,7 +46,7 @@
   },
   "tools": {
     "clouddive_up": {
-      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。"
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案智能一步启动（autoBootstrap，默认 true）：凭已保存的 CNB 凭证自动扫描可信私有仓并无损接入，或零仓自动建私仓并同轮开机；已有档案时按需唤醒或热复用私有云桌面（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键启动。"
     },
     "clouddive_handoff": {
       "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。"

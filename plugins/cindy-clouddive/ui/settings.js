@@ -1,5 +1,5 @@
 /* global fetch, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.13
+// CloudDive Cindy Plugin Settings v0.6.0
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const deriveScopeSlug = shared.deriveScopeSlug;
@@ -424,6 +424,8 @@
   let setSelectedAttachSlug = '';
   let setSelectedInspect = null;
   let setInspecting = false;
+  let setUserPickedRepo = false;
+  let setUserPickedOwner = false;
   const setDiscoverGuard = shared.createRequestGuard();
   const setInspectGuard = shared.createRequestGuard();
   let kvState = {
@@ -591,6 +593,30 @@
     const ghDesc = document.getElementById('desc-backend-github');
     const ghCard = document.getElementById('backend-card-github');
     const btnUseGh = document.getElementById('btn-use-github');
+    const onboardingDetails = document.getElementById('set-onboarding-details');
+    if (onboardingDetails && !onboardingDetails.dataset.userToggled) {
+      onboardingDetails.open = profiles.length === 0;
+    }
+    const btnQuickStart = document.getElementById('btn-set-quick-start');
+    if (btnQuickStart) {
+      const defB = kvState.default_backend === 'github' ? 'github' : 'cnb';
+      const credsOk = defB === 'github' ? ghCredOk : (cnbTokenOk && cnbGitOk);
+      const qsDecision = typeof shared.computeQuickStartDecision === 'function'
+        ? shared.computeQuickStartDecision({
+            backend: defB,
+            credsReady: credsOk,
+            discovery: setDiscoveryCache[defB] || null,
+            selectedOwner: setUserPickedOwner ? String(document.getElementById('init-owner')?.value || '').trim() : '',
+            selectedRepo: setUserPickedRepo ? (setSelectedAttachSlug || '') : '',
+            userPickedOwner: setUserPickedOwner,
+            userPickedRepo: setUserPickedRepo,
+            isZh: /^zh\b/i.test(locale),
+          })
+        : null;
+      const showQs = profiles.length === 0 && Boolean(qsDecision?.canOneClick);
+      btnQuickStart.hidden = !showQs;
+      if (showQs && qsDecision?.buttonLabel) btnQuickStart.textContent = qsDecision.buttonLabel;
+    }
     if (ghPill) {
       ghPill.className = `cd-pill ${ghReady ? 'cd-pill-ok' : 'cd-pill-warn'}`;
       ghPill.textContent = ghReady ? pack.pill_ready : pack.pill_need_setup;
@@ -713,6 +739,8 @@
     if (resp.ok) await refreshSecrets();
   }
 
+  let pendingOpsInspectItems = null;
+
   async function loadKv() {
     try {
       const resp = await fetch('/kv');
@@ -727,10 +755,194 @@
         }
       }
     } catch {}
+    const hasPendingOps =
+      (kvState._bootstrapPending && Object.keys(kvState._bootstrapPending).length > 0) ||
+      (kvState._launchPending && Object.keys(kvState._launchPending).length > 0);
+    if (hasPendingOps) {
+      try {
+        const insp = await rpcCall('ui/reconcile_pending_op', { action: 'inspect' }, 10000);
+        pendingOpsInspectItems = Array.isArray(insp?.items) ? insp.items : null;
+      } catch {
+        pendingOpsInspectItems = null;
+      }
+    } else {
+      pendingOpsInspectItems = null;
+    }
     syncPrefsForm();
     renderBackendSummary();
+    renderPendingOps();
     renderProfiles();
     if (typeof renderPluginHomeState === 'function') renderPluginHomeState();
+  }
+
+  function renderPendingOps() {
+    const box = document.getElementById('pending-ops-box');
+    if (!box) return;
+    box.textContent = '';
+    const now = Date.now();
+    const stuck = [];
+    if (Array.isArray(pendingOpsInspectItems)) {
+      for (const item of pendingOpsInspectItems) {
+        if (!item || typeof item !== 'object') continue;
+        const needsRec =
+          item.reconcileRequired === true ||
+          item.devcontainerWriteReconcileRequired === true ||
+          (Number(item.expiresAt || 0) <= now && item.postSent === true);
+        if (needsRec) {
+          stuck.push(item);
+        }
+      }
+    } else {
+      for (const field of ['_bootstrapPending', '_launchPending']) {
+        const map = kvState[field] && typeof kvState[field] === 'object' ? kvState[field] : {};
+        for (const [k, item] of Object.entries(map)) {
+          if (!item || typeof item !== 'object') continue;
+          const needsRec = item.reconcileRequired === true || (Number(item.expiresAt || 0) <= now && item.postSent === true);
+          if (needsRec) {
+            stuck.push({ field, lockKey: item.lockKey || k, ...item });
+          }
+        }
+      }
+    }
+    if (stuck.length === 0) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const zh = isZh();
+    for (const op of stuck) {
+      const card = document.createElement('div');
+      card.className = 'cd-banner cd-banner-warn';
+      card.dataset.reconcileLockKey = op.lockKey;
+
+      const isDevcontainerReconcile =
+        op.field === '_bootstrapPending' &&
+        (op.devcontainerWriteReconcileRequired === true ||
+          op.stage === 'devcontainer_reconcile_required' ||
+          op.stage === 'putting_github_devcontainer');
+
+      const msg = document.createElement('div');
+      msg.textContent = isDevcontainerReconcile
+        ? (zh
+          ? `模板写入待对账：${op.repo || op.lockKey}（stage=${op.stage}）。前次写入 .devcontainer/devcontainer.json 回执缺失或结果未知，禁止直接解除锁定；请点击「核验模板并同步对账」验证远端可信模板并同步收敛隔离域与锁定状态。`
+          : `Template write reconcile required: ${op.repo || op.lockKey} (stage=${op.stage}). Plain clear is disabled; run Verify Template & Reconcile to verify remote template SHA and converge both journal and lock.`)
+        : (zh
+          ? `待对账锁定：${op.repo || op.lockKey}（${op.field === '_launchPending' ? '启动' : '建仓/引导'} · stage=${op.stage || 'reconcile_required'}）。请先点「自动核验对账」，若已确认远端无冲突可勾选后解除锁定。`
+          : `Reconcile required: ${op.repo || op.lockKey} (${op.field === '_launchPending' ? 'launch' : 'bootstrap'} · stage=${op.stage || 'reconcile_required'}). Run Reconcile first or confirm and clear.`);
+      card.appendChild(msg);
+
+      const actRow = document.createElement('div');
+      actRow.className = 'cd-banner-actions';
+
+      if (isDevcontainerReconcile) {
+        const btnDcRec = document.createElement('button');
+        btnDcRec.type = 'button';
+        btnDcRec.className = 'cd-btn cd-btn-primary cd-btn-sm';
+        btnDcRec.dataset.reconcileAction = 'reconcile_devcontainer';
+        btnDcRec.textContent = zh ? '核验模板并同步对账' : 'Verify Template & Reconcile';
+        btnDcRec.addEventListener('click', async () => {
+          btnDcRec.disabled = true;
+          try {
+            const res = await rpcCall(
+              'ui/reconcile_pending_op',
+              {
+                action: 'reconcile_devcontainer',
+                field: op.field,
+                lockKey: op.lockKey,
+                opId: op.opId,
+                generation: op.generation,
+                repo: op.repo || '',
+                branch: op.branch || 'main',
+                expectedRepoStableId: op.repoStableId || '',
+                vaultScope: op.vaultScope || '',
+              },
+              25000,
+            );
+            await loadKv();
+            const banner = document.getElementById('profile-banner');
+            if (banner) {
+              banner.hidden = false;
+              banner.className = 'cd-banner cd-banner-ok';
+              banner.textContent = zh
+                ? `✓ 已核验远端模板（SHA ${String(res?.templateSha || '').slice(0, 12)}）并同步收敛锁定，可重新继续初始化。`
+                : `✓ Verified remote template (${String(res?.templateSha || '').slice(0, 12)}) and converged lock; ready to resume init.`;
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            btnDcRec.disabled = false;
+          }
+        });
+        actRow.appendChild(btnDcRec);
+      } else {
+        const btnRec = document.createElement('button');
+        btnRec.type = 'button';
+        btnRec.className = 'cd-btn cd-btn-primary cd-btn-sm';
+        btnRec.textContent = zh ? '自动核验对账' : 'Auto Reconcile';
+        btnRec.addEventListener('click', async () => {
+          btnRec.disabled = true;
+          try {
+            const res = await rpcCall(
+              'ui/reconcile_pending_op',
+              { action: 'reconcile', field: op.field, lockKey: op.lockKey, opId: op.opId, generation: op.generation },
+              25000,
+            );
+            await loadKv();
+            const banner = document.getElementById('profile-banner');
+            if (banner) {
+              banner.hidden = false;
+              banner.className = `cd-banner ${res?.reconciled ? 'cd-banner-ok' : 'cd-banner-warn'}`;
+              banner.textContent = res?.reconciled
+                ? (zh ? `✓ 已自动对账并解除锁定（${res.reason || 'ok'}）。` : `✓ Reconciled and cleared lock (${res.reason || 'ok'}).`)
+                : (zh ? `远端状态仍需人工确认（${res?.reason || 'unconfirmed'}）；请核对平台后手动解除。` : `Remote state still needs manual check (${res?.reason || 'unconfirmed'}).`);
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            btnRec.disabled = false;
+          }
+        });
+        actRow.appendChild(btnRec);
+
+        const cbWrap = document.createElement('label');
+        cbWrap.className = 'cd-check';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        const cbTxt = document.createElement('span');
+        cbTxt.textContent = zh ? '已核对远端无重复实例/仓库' : 'Verified remote platform state';
+        cbWrap.appendChild(cb);
+        cbWrap.appendChild(cbTxt);
+        actRow.appendChild(cbWrap);
+
+        const btnClear = document.createElement('button');
+        btnClear.type = 'button';
+        btnClear.className = 'cd-btn cd-btn-ghost cd-btn-sm';
+        btnClear.disabled = true;
+        btnClear.textContent = zh ? '解除锁定' : 'Clear Lock';
+        cb.addEventListener('change', () => { btnClear.disabled = !cb.checked; });
+        btnClear.addEventListener('click', async () => {
+          if (!cb.checked) return;
+          btnClear.disabled = true;
+          try {
+            await rpcCall(
+              'ui/reconcile_pending_op',
+              { action: 'clear', field: op.field, lockKey: op.lockKey, opId: op.opId, generation: op.generation, confirmCheckedRemote: true },
+              20000,
+            );
+            await loadKv();
+            showToast(zh ? '✓ 已解除待对账锁定' : '✓ Cleared pending lock');
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            btnClear.disabled = !cb.checked;
+          }
+        });
+        actRow.appendChild(btnClear);
+      }
+
+      card.appendChild(actRow);
+      box.appendChild(card);
+    }
   }
 
   async function applyProfileMutation(payload, { notifyToast = true } = {}) {
@@ -962,6 +1174,19 @@
         title.appendChild(defPill);
       }
 
+      const isPendingSecrets = Boolean(p.pendingSecretsSync?.required === true);
+      if (isPendingSecrets) {
+        const pendPill = document.createElement('span');
+        pendPill.className = 'cd-pill cd-pill-warn';
+        pendPill.textContent = isZh() ? '待补齐密钥 · 已锁出站' : 'Secrets Pending · Locked';
+        title.appendChild(pendPill);
+      } else if (p.secretBindingUnverified === true) {
+        const unvPill = document.createElement('span');
+        unvPill.className = 'cd-pill cd-pill-warn';
+        unvPill.textContent = isZh() ? '密钥未核验' : 'Secret Unverified';
+        title.appendChild(unvPill);
+      }
+
       const effCpus = Number(p.cpus || kvState.default_cpus || 4);
       const sub = document.createElement('div');
       sub.className = 'cd-profile-sub';
@@ -1130,6 +1355,114 @@
       row.appendChild(meta);
       row.appendChild(acts);
       if (isoFormEl) row.appendChild(isoFormEl);
+
+      // P0-8: Real interactive pendingSecretsSync unlock card passing exact pendingOpId / pendingGeneration / repoStableId / credentialSource / vaultScope!
+      if (isPendingSecrets) {
+        const ps = p.pendingSecretsSync || {};
+        const zh = isZh();
+        const unlockBox = document.createElement('div');
+        unlockBox.className = 'cd-banner cd-banner-warn cd-pending-unlock-box';
+        unlockBox.dataset.pendingUnlockProfile = p.id;
+
+        const credSrc = ps.credentialSource || (isIso ? 'isolated-vault' : 'global-vault');
+        const vScope = ps.vaultScope || (isIso ? p.vaultScope : 'default');
+        const secretsUrl = ps.secretsUrl || (isGh ? `https://github.com/${p.repo}/settings/secrets/codespaces` : '');
+
+        const intro = document.createElement('div');
+        intro.textContent = zh
+          ? `密钥同步待补齐：目标私有仓 ${p.repo}（凭证源：${credSrc} / Vault 域：${vScope}）。因平台不自动覆写 CLOUDDIVE_ARCHIVE_KEY，请在完成平台密钥配置后勾选下方全部确认项并点击核验解锁。`
+          : `Pending secrets sync for ${p.repo} (credentialSource: ${credSrc} / vaultScope: ${vScope}). Configure secrets on the platform, check all boxes below, and verify to unlock.`;
+        unlockBox.appendChild(intro);
+
+        if (secretsUrl) {
+          const linkRow = document.createElement('div');
+          linkRow.className = 'cd-link-row';
+          const link = document.createElement('a');
+          link.className = 'cd-link';
+          link.href = secretsUrl;
+          link.textContent = zh ? `前往 ${p.repo} 配置 Codespaces Secrets ↗` : `Open Codespaces Secrets for ${p.repo} ↗`;
+          linkRow.appendChild(link);
+          unlockBox.appendChild(linkRow);
+        }
+
+        const checksWrap = document.createElement('div');
+        checksWrap.className = 'cd-pending-checks';
+        const mkCheck = (key, labelText) => {
+          const lbl = document.createElement('label');
+          lbl.className = 'cd-check';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.dataset.pendingCheck = key;
+          cb.dataset.profileId = p.id;
+          const sp = document.createElement('span');
+          sp.textContent = labelText;
+          lbl.appendChild(cb);
+          lbl.appendChild(sp);
+          checksWrap.appendChild(lbl);
+          return cb;
+        };
+        const cbRepo = mkCheck('confirmTargetRepo', zh ? `已确认目标私有仓为 ${p.repo}` : `Confirmed target private repo is ${p.repo}`);
+        const cbApi = mkCheck('confirmApiTokenConfigured', zh ? '已确认 CLOUDDIVE_API_TOKEN 已与本机凭证源一致配置' : 'Confirmed CLOUDDIVE_API_TOKEN matches local credential source');
+        const cbArch = mkCheck('confirmArchiveKeyConfigured', zh ? '已确认 CLOUDDIVE_ARCHIVE_KEY 已在平台配置完成' : 'Confirmed CLOUDDIVE_ARCHIVE_KEY is configured on platform');
+        unlockBox.appendChild(checksWrap);
+
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.className = 'cd-btn cd-btn-primary cd-btn-sm';
+        unlockBtn.dataset.pendingUnlockBtn = p.id;
+        unlockBtn.disabled = true;
+        unlockBtn.textContent = zh ? '确认已完成 GitHub 密钥配置并核验解锁' : 'Confirm Secrets Configured & Verify Unlock';
+
+        const syncUnlockBtn = () => {
+          unlockBtn.disabled = !(cbRepo.checked && cbApi.checked && cbArch.checked);
+        };
+        cbRepo.addEventListener('change', syncUnlockBtn);
+        cbApi.addEventListener('change', syncUnlockBtn);
+        cbArch.addEventListener('change', syncUnlockBtn);
+
+        unlockBtn.addEventListener('click', async () => {
+          if (!(cbRepo.checked && cbApi.checked && cbArch.checked)) return;
+          unlockBtn.disabled = true;
+          try {
+            const res = await rpcCall(
+              'ui/confirm_pending_secrets_sync',
+              {
+                profileId: p.id,
+                expectedPendingOpId: String(ps.pendingOpId || ''),
+                expectedPendingGeneration: Number(ps.pendingGeneration || 1),
+                expectedRepo: String(p.repo || ''),
+                expectedRepoStableId: String(ps.repoStableId || p.repoStableId || ''),
+                expectedCredentialSource: credSrc,
+                expectedVaultScope: vScope,
+                confirmTargetRepo: true,
+                confirmApiTokenConfigured: true,
+                confirmArchiveKeyConfigured: true,
+              },
+              35000,
+            );
+            await loadKv();
+            const banner = document.getElementById('profile-banner');
+            if (banner) {
+              banner.hidden = false;
+              banner.className = 'cd-banner cd-banner-ok';
+              banner.textContent = zh
+                ? `✓ 档案「${res?.profileId || p.id}」密钥配置核验通过并已解锁，可立即启动云桌面。`
+                : `✓ Profile '${res?.profileId || p.id}' verified and unlocked.`;
+            }
+          } catch (err) {
+            const banner = document.getElementById('profile-banner');
+            if (banner) {
+              banner.hidden = false;
+              banner.className = 'cd-banner cd-banner-err';
+              banner.textContent = err instanceof Error ? err.message : String(err);
+            }
+            syncUnlockBtn();
+          }
+        });
+        unlockBox.appendChild(unlockBtn);
+        row.appendChild(unlockBox);
+      }
+
       box.appendChild(row);
     }
   }
@@ -1451,8 +1784,16 @@
         ? `${login}已发现 ${repos.length} 个私有仓${unboundCd > 0 ? `（含 ${unboundCd} 个未绑定 CloudDive 仓）` : ''}`
         : `${login}Found ${repos.length} private repo(s)${unboundCd > 0 ? ` (${unboundCd} unbound CloudDive)` : ''}`;
     }
+    // P0-3: ONLY auto-fill owner input when ownersComplete === true && owners.length === 1 (NEVER on multi-org or incomplete discovery!)
     const ownerInput = document.getElementById('init-owner');
-    if (ownerInput && !ownerInput.value.trim() && cached.suggestedOwner) {
+    const cachedOwners = Array.isArray(cached.owners) ? cached.owners : [];
+    if (
+      ownerInput &&
+      !ownerInput.value.trim() &&
+      cached.ownersComplete === true &&
+      cachedOwners.length === 1 &&
+      cached.suggestedOwner
+    ) {
       ownerInput.value = cached.suggestedOwner;
     }
     if (listEl) {
@@ -1495,10 +1836,12 @@
         if (sub.textContent) btn.appendChild(sub);
         btn.addEventListener('click', () => {
           setSelectedAttachSlug = r.slug;
+          setUserPickedRepo = true;
           setSelectedInspect = null;
           const pidEl = document.getElementById('set-attach-profile-id');
           if (pidEl) pidEl.value = deriveSettingsProfileId(backend, r.slug);
           renderSettingsDiscovery();
+          renderBackendSummary();
           syncInitBackendVisibility();
           if (!r.alreadyBoundProfileId) void inspectSettingsRepo(r);
         });
@@ -1553,21 +1896,40 @@
 
   async function discoverSettingsAccountRepos({ ephemeralToken = '' } = {}) {
     const token = setDiscoverGuard.next();
+    setUserPickedRepo = false;
+    setUserPickedOwner = false;
     const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
     const initOutput = document.getElementById('init-output');
     try {
       const res = await rpcCall('ui/discover_account_repos', { backend, ...(ephemeralToken ? { ephemeralToken } : {}) }, 35000);
       if (!setDiscoverGuard.isCurrent(token)) return;
       setDiscoveryCache[backend] = res;
-      const firstCd = (res?.repos || []).find((r) => r.isCloudDive && !r.alreadyBoundProfileId);
-      setWizardMode = firstCd ? 'attach' : 'create';
-      if (firstCd) {
-        setSelectedAttachSlug = firstCd.slug;
+      const unboundCdList = (res?.repos || []).filter((r) => r.isCloudDive && !r.alreadyBoundProfileId);
+      const suspectCount = Array.isArray(res?.suspectCloudDive) ? res.suspectCloudDive.length : 0;
+      const discoveryClean = Boolean(
+        res?.enumerationComplete === true &&
+          !(Number(res?.unprobedCount) > 0) &&
+          !(Number(res?.probeFailedCount) > 0) &&
+          !(Number(res?.unknownVisibilityCount) > 0),
+      );
+      const singleCleanTrusted =
+        discoveryClean &&
+        unboundCdList.length === 1 &&
+        suspectCount === 0 &&
+        unboundCdList[0].trustedAutoAttach !== false;
+      setWizardMode = unboundCdList.length > 0 ? 'attach' : 'create';
+      if (singleCleanTrusted) {
+        const onlyCd = unboundCdList[0];
+        setSelectedAttachSlug = onlyCd.slug;
         const pidEl = document.getElementById('set-attach-profile-id');
-        if (pidEl) pidEl.value = deriveSettingsProfileId(backend, firstCd.slug);
-        void inspectSettingsRepo(firstCd);
+        if (pidEl) pidEl.value = deriveSettingsProfileId(backend, onlyCd.slug);
+        void inspectSettingsRepo(onlyCd);
+      } else {
+        setSelectedAttachSlug = '';
+        setSelectedInspect = null;
       }
       renderSettingsDiscovery();
+      renderBackendSummary();
     } catch (err) {
       if (!setDiscoverGuard.isCurrent(token)) return;
       if (initOutput) {
@@ -1581,13 +1943,87 @@
   function bindEvents() {
     document.getElementById('btn-use-cnb')?.addEventListener('click', () => switchDefaultBackend('cnb'));
     document.getElementById('btn-use-github')?.addEventListener('click', () => switchDefaultBackend('github'));
+    document.getElementById('set-onboarding-details')?.addEventListener('toggle', (ev) => {
+      if (ev.currentTarget) ev.currentTarget.dataset.userToggled = '1';
+    });
+    document.getElementById('btn-set-quick-start')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      const defB = kvState.default_backend === 'github' ? 'github' : 'cnb';
+      const cnbOk = Boolean(secretsStatus.cnb_token?.saved && secretsStatus.cnb_git_token?.saved);
+      const ghOk = Boolean(secretsStatus.github_token?.hostAvailable || secretsStatus.github_token?.saved);
+      const qsDecision = typeof shared.computeQuickStartDecision === 'function'
+        ? shared.computeQuickStartDecision({
+            backend: defB,
+            credsReady: defB === 'github' ? ghOk : cnbOk,
+            discovery: setDiscoveryCache[defB] || null,
+            selectedOwner: setUserPickedOwner ? String(document.getElementById('init-owner')?.value || '').trim() : '',
+            selectedRepo: setUserPickedRepo ? (setSelectedAttachSlug || '') : '',
+            userPickedOwner: setUserPickedOwner,
+            userPickedRepo: setUserPickedRepo,
+            isZh: isZh(),
+          })
+        : null;
+      if (!qsDecision?.canOneClick || !qsDecision.submitParams) return;
+      const docBox = document.getElementById('doctor-output');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = isZh() ? '正在一键快速启动…' : 'Starting…';
+      }
+      try {
+        const res = await rpcCall('ui/up', qsDecision.submitParams, 240000);
+        await Promise.all([loadKv(), refreshSecrets(), refreshPluginHome()]);
+        if (docBox) {
+          docBox.hidden = false;
+          docBox.className = 'cd-banner cd-banner-ok';
+          docBox.textContent = isZh()
+            ? `✓ 已一键启动云桌面：${res?.repo || res?.profile || ''}`
+            : `✓ Cloud desktop started: ${res?.repo || res?.profile || ''}`;
+        }
+      } catch (err) {
+        if (docBox) {
+          docBox.hidden = false;
+          docBox.className = 'cd-banner cd-banner-warn';
+          docBox.textContent = err instanceof Error ? err.message : String(err);
+        }
+        const onboard = document.getElementById('set-onboarding-details');
+        if (onboard) onboard.open = true;
+      } finally {
+        if (btn) btn.disabled = false;
+        renderBackendSummary();
+      }
+    });
     document.getElementById('init-backend')?.addEventListener('change', () => {
+      setDiscoverGuard.next();
+      setInspectGuard.next();
+      const b = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+      setDiscoveryCache[b] = null;
+      setUserPickedRepo = false;
+      setUserPickedOwner = false;
+      const ownerInp = document.getElementById('init-owner');
+      if (ownerInp) ownerInp.value = '';
       syncInitBackendVisibility();
       setSelectedAttachSlug = '';
       setSelectedInspect = null;
       renderSettingsDiscovery();
+      renderBackendSummary();
     });
-    document.getElementById('init-vault-isolated')?.addEventListener('change', syncInitBackendVisibility);
+    document.getElementById('init-owner')?.addEventListener('input', (ev) => {
+      setUserPickedOwner = Boolean(String(ev.target?.value || '').trim());
+      renderBackendSummary();
+    });
+    document.getElementById('init-vault-isolated')?.addEventListener('change', () => {
+      setDiscoverGuard.next();
+      setInspectGuard.next();
+      const b = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
+      setDiscoveryCache[b] = null;
+      setUserPickedRepo = false;
+      setUserPickedOwner = false;
+      setSelectedAttachSlug = '';
+      setSelectedInspect = null;
+      syncInitBackendVisibility();
+      renderSettingsDiscovery();
+      renderBackendSummary();
+    });
     document.getElementById('init-vault-mode')?.addEventListener('change', syncInitBackendVisibility);
     document.getElementById('init-profile-id')?.addEventListener('input', syncInitBackendVisibility);
     document.getElementById('set-attach-profile-id')?.addEventListener('input', syncInitBackendVisibility);
@@ -1627,6 +2063,7 @@
         repos.unshift(entry);
       }
       setSelectedAttachSlug = slug;
+      setUserPickedRepo = true;
       setSelectedInspect = null;
       const pidEl = document.getElementById('set-attach-profile-id');
       if (pidEl) pidEl.value = deriveSettingsProfileId(backend, entry.slug);
@@ -1716,11 +2153,18 @@
 
       if (btn) { btn.disabled = true; btn.textContent = pack.btn_attaching; }
       try {
-        // NEVER overwrite global /secrets/clouddive_api_token BEFORE ui/attach_existing_repo validates and succeeds!
-        if (!isConfirmedCd && !isIso) {
-          await shared.ensureInitSecretsReady({ apiTokenOnly: true, isZh: isZh() });
-        } else if (isConfirmedCd && adoptionMode === 'sync-api-token-only' && !isIso) {
-          await shared.ensureInitSecretsReady({ apiTokenOnly: true, isZh: isZh() });
+        // P0-7: NEVER mutate global /secrets BEFORE coordination & attach validation!
+        if ((!isConfirmedCd || adoptionMode === 'sync-api-token-only') && !isIso) {
+          const gwSaved = Boolean(secretsStatus.clouddive_api_token?.saved && secretsStatus.gateway_sync_token?.saved);
+          if (!gwSaved) {
+            const advSec = document.getElementById('advanced-gateway-secrets-details');
+            if (advSec) advSec.open = true;
+            throw new Error(
+              isZh()
+                ? '全局保险库尚未配置 CLOUDDIVE_API_TOKEN，请先在下方「高级密钥管理」生成/保存网关口令，或勾选「独立 Vault」。'
+                : 'Global vault lacks CLOUDDIVE_API_TOKEN; generate/save it explicitly in Advanced Secrets below or enable Isolated Vault.',
+            );
+          }
         }
         const res = await rpcCall(
           'ui/attach_existing_repo',
@@ -1757,7 +2201,8 @@
           adoptionMode,
           isIso,
           userApiToken,
-          saveTokenFn: (tok) => saveSecret('clouddive_api_token', tok),
+          saveTokenFn: (tok) => shared.saveSecretPair('clouddive_api_token', 'gateway_sync_token', tok, { isZh: isZh() }),
+          completeAttachFn: (fencePayload) => rpcCall('ui/complete_user_token_attach', fencePayload, 25000),
           isZh: isZh(),
         });
         if (userTokEl) userTokEl.value = '';
@@ -1813,15 +2258,21 @@
         btnDiscover.textContent = pack.btn_discovering;
         try {
           const res = await rpcCall('ui/discover_owner', { backend }, 25000);
-          if (res?.suggestedOwner) {
+          // P0-3: ONLY prefill owner input when ownersComplete === true && owners.length === 1!
+          if (res?.ownersComplete === true && Array.isArray(res?.owners) && res.owners.length === 1 && res?.suggestedOwner) {
             ownerInput.value = res.suggestedOwner;
+            setUserPickedOwner = false;
           }
           if (initOutput && Array.isArray(res?.owners) && res.owners.length > 0) {
             initOutput.hidden = false;
             initOutput.className = 'cd-banner cd-banner-ok';
             initOutput.textContent = /^zh\b/i.test(locale)
-              ? `已识别可用 Owner：${res.owners.join(', ')}`
-              : `Detected owner(s): ${res.owners.join(', ')}`;
+              ? (res.owners.length > 1
+                  ? `已识别 ${res.owners.length} 个可用 Owner（请手动填写目标，绝不自动预选）：${res.owners.join(', ')}`
+                  : `已识别可用 Owner：${res.owners.join(', ')}`)
+              : (res.owners.length > 1
+                  ? `Detected ${res.owners.length} owners (enter one explicitly; never auto-selected): ${res.owners.join(', ')}`
+                  : `Detected owner: ${res.owners.join(', ')}`);
           }
         } catch (err) {
           if (initOutput) {
@@ -1878,19 +2329,20 @@
         initBtn.textContent = pack.btn_initializing;
         initOutput.hidden = true;
         try {
-          if (!isIso) {
-            // Strictly read /secrets via shared.ensureInitSecretsReady: if /secrets fails or mirrors mismatch,
-            // abort immediately and NEVER silently rotate existing gateway token or archive key!
-            const initSec = await shared.ensureInitSecretsReady({ apiTokenOnly: false, isZh: isZh() });
-            await refreshSecrets();
-            const generatedNotices = Array.isArray(initSec?.generated) ? initSec.generated : [];
-            if (generatedNotices.length > 0) {
-              const genBox = document.getElementById('gen-token-box');
-              const genVal = document.getElementById('gen-token-val');
-              if (genBox && genVal) {
-                genVal.textContent = generatedNotices.join('\n');
-                genBox.hidden = false;
-              }
+          // P0-7: NEVER mutate global /secrets BEFORE coordination & confirmation!
+          // Read-only check: for CNB global mode require pre-saved gateway/archive secrets (or recommend Isolated Vault);
+          // for GitHub global mode defer secrets to pendingSecretsSync when local API token is not saved (0 early PUT /secrets!).
+          if (!isIso && backend === 'cnb') {
+            const gwSaved = Boolean(secretsStatus.clouddive_api_token?.saved && secretsStatus.gateway_sync_token?.saved);
+            const archSaved = Boolean(secretsStatus.archive_key?.saved);
+            if (!gwSaved || !archSaved) {
+              const advSec = document.getElementById('advanced-gateway-secrets-details');
+              if (advSec) advSec.open = true;
+              throw new Error(
+                isZh()
+                  ? '全局保险库尚未配置完整的 CLOUDDIVE_API_TOKEN 与 CLOUDDIVE_ARCHIVE_KEY。为避免提前盲写全局密钥，请先在下方「高级密钥管理」明确生成/保存密钥，或勾选「独立 Vault」自动隔离生成。'
+                  : 'Global vault is missing CLOUDDIVE_API_TOKEN or CLOUDDIVE_ARCHIVE_KEY. Generate/save them explicitly in Advanced Secrets below, or enable Isolated Vault.',
+              );
             }
           }
 
@@ -1927,6 +2379,12 @@
                   }
                 : {}),
               ...(backend === 'cnb' ? { secretsRepo: secretsRepo || `${owner}/secrets`, ...(secretsFile ? { secretsFile } : {}) } : {}),
+              ...(backend === 'github'
+                ? {
+                    forbidArchiveKeyWrite: true,
+                    ...(!isIso && !secretsStatus.clouddive_api_token?.saved ? { deferGithubSecretsToPending: true } : {}),
+                  }
+                : {}),
               setDefault: true,
             },
             90000,
@@ -1953,16 +2411,18 @@
             lines.push(zh
               ? `✓ GitHub 私有运行仓 ${res.repo} 初始化完成（${res.repoCreated ? '新建私有仓' : '已校验私有仓'} · ${res.cpus}c → ${res.mappedMachine} · ${res.resolution}${vSuffix}）`
               : `✓ GitHub private runner ${res.repo} ready (${res.repoCreated ? 'created' : 'verified'} · ${res.cpus}c → ${res.mappedMachine} · ${res.resolution}${vSuffix})`);
-            if (res.secretsSynced) {
-              lines.push(zh ? '✓ CLOUDDIVE_API_TOKEN 与 CLOUDDIVE_ARCHIVE_KEY 已写入 Codespaces Secrets。' : '✓ Codespaces Secrets synced automatically.');
+            if (res.needsManualSecrets) {
+              lines.push(zh
+                ? `⚠ 为防非原子覆写，CLOUDDIVE_ARCHIVE_KEY 绝不自动代写。请前往 ${res.secretsUrl} 补齐密钥并在下方档案卡片点击「确认已完成 GitHub 密钥配置并核验解锁」。`
+                : `⚠ CLOUDDIVE_ARCHIVE_KEY is never auto-written to GitHub. Add required secrets at ${res.secretsUrl} and click Confirm & Unlock in the profile card below.`);
             } else {
               lines.push(zh
-                ? `⚠ 未自动写入 Codespaces Secrets（${res.secretsSyncReason || '需本机 gh CLI'}），请前往 ${res.secretsUrl} 填入密钥。`
-                : `⚠ Could not auto-sync Codespaces Secrets (${res.secretsSyncReason || 'gh CLI unavailable'}). Add them at ${res.secretsUrl}.`);
+                ? '✓ 已同步 CLOUDDIVE_API_TOKEN（保留既有 CLOUDDIVE_ARCHIVE_KEY 未动）。'
+                : '✓ Synced CLOUDDIVE_API_TOKEN (existing CLOUDDIVE_ARCHIVE_KEY untouched).');
             }
           }
           initOutput.hidden = false;
-          initOutput.className = `cd-banner ${res.secretsSynced !== false ? 'cd-banner-ok' : 'cd-banner-warn'}`;
+          initOutput.className = `cd-banner ${res.needsManualSecrets ? 'cd-banner-warn' : 'cd-banner-ok'}`;
           initOutput.textContent = lines.join('\n');
         } catch (err) {
           initOutput.hidden = false;
@@ -2203,6 +2663,32 @@
           docBox.className = `cd-banner ${res.ok ? 'cd-banner-ok' : 'cd-banner-err'}`;
           docBox.textContent = lines.join('\n');
           docBox.hidden = false;
+
+          // Targeted auto-expand of the exact relevant credentials/Vault details based on doctor findings
+          if (!res.ok) {
+            const nsCode = String(res.nextStep?.code || '');
+            const missingGatewaySec = Boolean(
+              (nsCode === 'SETUP_MISSING_SECRETS' && res.secrets && res.secrets.clouddive_api_token === false) ||
+                (res.checks || []).some((c) => !c.ok && /CLOUDDIVE_API_TOKEN|CLOUDDIVE_ARCHIVE_KEY/i.test(String(c.detail || ''))),
+            );
+            const missingGhPat = Boolean(
+              nsCode === 'SETUP_GITHUB_CREDENTIALS' ||
+                (nsCode === 'SETUP_MISSING_SECRETS' && res.backend === 'github' && res.backends?.github && !res.backends.github.ghCliAvailable && !res.backends.github.patReady),
+            );
+            const isoScopeFail = Boolean((res.checks || []).some((c) => !c.ok && c.id === 'vault_scope'));
+            if (missingGatewaySec) {
+              const gwDetails = document.getElementById('advanced-gateway-secrets-details');
+              if (gwDetails) gwDetails.open = true;
+            }
+            if (missingGhPat) {
+              const ghDetails = document.getElementById('gh-fallback-details');
+              if (ghDetails) ghDetails.open = true;
+            }
+            if (isoScopeFail) {
+              const advDetails = document.getElementById('advanced-migration-details');
+              if (advDetails) advDetails.open = true;
+            }
+          }
         } catch (err) {
           docBox.className = 'cd-banner cd-banner-err';
           docBox.textContent = err instanceof Error ? err.message : String(err);

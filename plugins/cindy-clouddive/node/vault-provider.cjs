@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.13)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.6.0)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.13';
+const DEFAULT_PLUGIN_VERSION = '0.6.0';
 const FSYNC_UNSUPPORTED_CODES = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
@@ -3760,10 +3760,18 @@ function buildPublicJournalSnapshot(doc) {
     secretsRepo: doc.secretsRepo || '',
     secretsBranch: doc.secretsBranch || '',
     secretsFile: doc.secretsFile || '',
+    ...(typeof doc.gitignoreStatus === 'string' && doc.gitignoreStatus ? { gitignoreStatus: doc.gitignoreStatus } : {}),
+    ...(typeof doc.runnerTemplateCommitOid === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(doc.runnerTemplateCommitOid)
+      ? { runnerTemplateCommitOid: doc.runnerTemplateCommitOid.toLowerCase() }
+      : {}),
+    ...(typeof doc.runnerTemplateSha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(doc.runnerTemplateSha)
+      ? { runnerTemplateSha: doc.runnerTemplateSha.toLowerCase() }
+      : {}),
     vaultProviderMode: doc.vaultProviderMode || doc.mode || '',
     remoteSecretsAttempted: Boolean(doc.remoteSecretsAttempted),
     externalSecretsWritten: Boolean(doc.externalSecretsWritten),
     remoteSecretsSyncUnknown: Boolean(doc.remoteSecretsSyncUnknown),
+    devcontainerWriteReconcileRequired: Boolean(doc.devcontainerWriteReconcileRequired),
     steps: {
       runnerRepo: Boolean(doc.steps?.runnerRepo),
       secretsRepo: Boolean(doc.steps?.secretsRepo),
@@ -4222,10 +4230,22 @@ async function initVaultScope({
         secretsRepo: String(initJournal.secretsRepo || '').trim(),
         secretsBranch: String(initJournal.secretsBranch || 'main').trim() || 'main',
         secretsFile: String(initJournal.secretsFile || '').trim(),
+        ...(typeof initJournal.gitignoreStatus === 'string' && initJournal.gitignoreStatus.trim()
+          ? { gitignoreStatus: initJournal.gitignoreStatus.trim().slice(0, 64) }
+          : {}),
+        ...(typeof initJournal.runnerTemplateCommitOid === 'string' &&
+          /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(initJournal.runnerTemplateCommitOid.trim())
+          ? { runnerTemplateCommitOid: initJournal.runnerTemplateCommitOid.trim().toLowerCase() }
+          : {}),
+        ...(typeof initJournal.runnerTemplateSha === 'string' &&
+          /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(initJournal.runnerTemplateSha.trim())
+          ? { runnerTemplateSha: initJournal.runnerTemplateSha.trim().toLowerCase() }
+          : {}),
         vaultProviderMode: cleanMode,
         remoteSecretsAttempted: false,
         externalSecretsWritten: false,
         remoteSecretsSyncUnknown: false,
+        devcontainerWriteReconcileRequired: Boolean(initJournal.devcontainerWriteReconcileRequired),
         steps: {
           runnerRepo: Boolean(initJournal.steps?.runnerRepo),
           secretsRepo: Boolean(initJournal.steps?.secretsRepo),
@@ -4737,7 +4757,25 @@ async function updateInitJournal({ pluginHome, scope, initOpId, generation, leas
       if (typeof patch.repoStableId === 'string' && patch.repoStableId.trim()) doc.repoStableId = patch.repoStableId.trim();
       if (typeof patch.emptyRepoConfirmed === 'boolean') doc.emptyRepoConfirmed = patch.emptyRepoConfirmed;
       if (typeof patch.targetBranch === 'string' && patch.targetBranch.trim()) doc.targetBranch = patch.targetBranch.trim();
+      if (typeof patch.gitignoreStatus === 'string' && patch.gitignoreStatus.trim()) {
+        doc.gitignoreStatus = patch.gitignoreStatus.trim().slice(0, 64);
+      }
+      if (
+        typeof patch.runnerTemplateCommitOid === 'string' &&
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(patch.runnerTemplateCommitOid.trim())
+      ) {
+        doc.runnerTemplateCommitOid = patch.runnerTemplateCommitOid.trim().toLowerCase();
+      }
+      if (
+        typeof patch.runnerTemplateSha === 'string' &&
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(patch.runnerTemplateSha.trim())
+      ) {
+        doc.runnerTemplateSha = patch.runnerTemplateSha.trim().toLowerCase();
+      }
       if (typeof patch.remoteSecretsSyncUnknown === 'boolean') doc.remoteSecretsSyncUnknown = patch.remoteSecretsSyncUnknown;
+      if (typeof patch.devcontainerWriteReconcileRequired === 'boolean') {
+        doc.devcontainerWriteReconcileRequired = patch.devcontainerWriteReconcileRequired;
+      }
       if (typeof patch.allowArchiveKeyInit === 'boolean' && !doc.remoteSecretsAttempted) {
         doc.allowArchiveKeyInit = patch.allowArchiveKeyInit;
       }
@@ -4761,6 +4799,101 @@ async function updateInitJournal({ pluginHome, scope, initOpId, generation, leas
     doc.updatedAt = new Date().toISOString();
     persistProviderDocChecked(providerFile, doc, null, null, { _testHooks });
     return { ok: true, scope: cleanScope, journal: buildPublicJournalSnapshot(doc) };
+  });
+}
+
+async function reconcileDevcontainerJournal({
+  pluginHome,
+  scope,
+  ownerProfileId,
+  expectedRepo,
+  expectedRepoStableId,
+  expectedBranch,
+  verifiedTemplateSha,
+  expectedInitOpId = '',
+  expectedGeneration = 0,
+} = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  const cleanSha = typeof verifiedTemplateSha === 'string' ? verifiedTemplateSha.trim().toLowerCase() : '';
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(cleanSha)) {
+    throw makeError('DEVCONTAINER_SHA_MISSING', `Invalid verifiedTemplateSha '${cleanSha || '<empty>'}'.`);
+  }
+  const wantOwner = String(ownerProfileId || '').trim();
+  const wantRepoNorm = normLowerTrim(expectedRepo);
+  const wantStableId = String(expectedRepoStableId || '').trim();
+  const wantBranch = String(expectedBranch || 'main').trim() || 'main';
+  if (!wantOwner || !wantRepoNorm || !wantStableId) {
+    throw makeError('INVALID_ARGS', 'ownerProfileId, expectedRepo, and expectedRepoStableId are required for reconcileDevcontainerJournal.');
+  }
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { providerFile, doc } = readScopeProviderDocRaw(homeReal, cleanScope);
+    if (!doc || typeof doc !== 'object') {
+      throw makeError('VAULT_SCOPE_NOT_FOUND', `Isolated vault scope '${cleanScope}' does not exist.`);
+    }
+    if (doc.initState !== 'pending') {
+      throw makeError('VAULT_SCOPE_NOT_PENDING', `Isolated vault scope '${cleanScope}' is not in pending state (initState=${doc.initState || 'unknown'}).`);
+    }
+    const lease = readInitLeaseUnlocked(homeReal, cleanScope);
+    if (lease && lease.doc) {
+      const aliveOps = getAliveActiveOps(lease.doc);
+      const ownerDead = isPidDead(lease.doc.ownerPid);
+      const draining = Boolean(lease.doc.draining);
+      const idleHandoverReady = aliveOps.length === 0 && (ownerDead || draining);
+      const leaseAlive = (!ownerDead && !draining) || aliveOps.length > 0;
+      if (aliveOps.length > 0 || (leaseAlive && !idleHandoverReady)) {
+        throw makeError('VAULT_INIT_IN_PROGRESS', `Isolated vault scope '${cleanScope}' has an active init lease; refusing reconcile.`);
+      }
+    }
+    if (expectedInitOpId && doc.initOpId !== expectedInitOpId) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Journal initOpId mismatch on '${cleanScope}'.`);
+    }
+    if (Number.isSafeInteger(expectedGeneration) && expectedGeneration >= 1 && doc.generation !== expectedGeneration) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Journal generation mismatch on '${cleanScope}'.`);
+    }
+    if (doc.ownerProfileId !== wantOwner) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Owner profile mismatch on '${cleanScope}' (expected '${wantOwner}', got '${doc.ownerProfileId || ''}').`);
+    }
+    if (doc.boundBackend !== 'github') {
+      throw makeError('INVALID_ARGS', `Scope '${cleanScope}' is not a GitHub init journal (backend=${doc.boundBackend || 'unknown'}).`);
+    }
+    if (normLowerTrim(doc.boundRepo) !== wantRepoNorm) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Bound repo mismatch on '${cleanScope}' (expected '${wantRepoNorm}', got '${doc.boundRepo || ''}').`);
+    }
+    if (!doc.repoStableId || String(doc.repoStableId).trim() !== wantStableId) {
+      throw makeError('REPO_STABLE_ID_MISMATCH', `Journal repoStableId mismatch on '${cleanScope}' (expected '${wantStableId}', got '${doc.repoStableId || '<missing>'}').`);
+    }
+    const docBranch = String(doc.targetBranch || 'main').trim() || 'main';
+    if (docBranch !== wantBranch) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Bound branch mismatch on '${cleanScope}' (expected '${wantBranch}', got '${docBranch}').`);
+    }
+    if (doc.devcontainerWriteReconcileRequired !== true) {
+      if (
+        doc.steps?.bootstrapped === true &&
+        String(doc.runnerTemplateSha || '').trim().toLowerCase() === cleanSha
+      ) {
+        return {
+          ok: true,
+          reconciled: true,
+          alreadyConverged: true,
+          scope: cleanScope,
+          runnerTemplateSha: cleanSha,
+          journal: buildPublicJournalSnapshot(doc),
+        };
+      }
+      throw makeError('DEVCONTAINER_NOT_IN_RECONCILE_STATE', `Scope '${cleanScope}' does not have devcontainerWriteReconcileRequired=true.`);
+    }
+    doc.devcontainerWriteReconcileRequired = false;
+    doc.runnerTemplateSha = cleanSha;
+    doc.steps = { ...(doc.steps || {}), bootstrapped: true };
+    doc.updatedAt = new Date().toISOString();
+    persistProviderDocChecked(providerFile, doc);
+    return {
+      ok: true,
+      reconciled: true,
+      scope: cleanScope,
+      runnerTemplateSha: cleanSha,
+      journal: buildPublicJournalSnapshot(doc),
+    };
   });
 }
 
@@ -4788,6 +4921,12 @@ async function markScopeReady({ pluginHome, scope, ownerProfileId, initOpId, gen
       throw makeError(
         'INIT_OWNERSHIP_CONFLICT',
         `Cannot mark scope '${cleanScope}' ready without matching committed KV initOpId.`,
+      );
+    }
+    if (doc.devcontainerWriteReconcileRequired === true) {
+      throw makeError(
+        'DEVCONTAINER_RECONCILE_REQUIRED',
+        `Cannot mark scope '${cleanScope}' ready while devcontainerWriteReconcileRequired is true.`,
       );
     }
     const secretsCompleted = Boolean(doc.steps?.secretsSynced || doc.steps?.secretsManualRequired);
@@ -6374,6 +6513,7 @@ module.exports = {
   initVaultScope,
   prepareInitSecrets,
   updateInitJournal,
+  reconcileDevcontainerJournal,
   markScopeReady,
   rollbackVaultScope,
   setScopeSecret,

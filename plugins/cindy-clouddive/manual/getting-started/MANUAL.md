@@ -1,10 +1,10 @@
-# CloudDive Cindy 插件上手与配置指南 (v0.5.13 预览版 · 纯新用户零 CLI 3 步引导)
+# CloudDive Cindy 插件上手与配置指南 (v0.6.0 预览版 · 极速一步启动与零 CLI 引导)
 
-CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.5.13`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据、全局 AI 模型密钥与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
+CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.6.0`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据、全局 AI 模型密钥与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。
 
 ## 1. 强约束：一步直达云电脑与 CNB 严禁调用 `connect_account`
 
-- **打开 / 启动 / 连接 / 查看云电脑**：直接调用 `clouddive_up`（唯一首选一步直达入口），**无需**先调 `clouddive_status` 探测，更**严禁**误调 `clouddive_handoff`（`clouddive_handoff` 仅限自动化中途遇登录/扫码/验证码需要暂停移交控制权时使用）。
+- **打开 / 启动 / 连接 / 查看云电脑**：直接调用 `clouddive_up`（唯一首选一步直达入口），**无需**先调 `clouddive_status` 探测，更**严禁**误调 `clouddive_handoff`（`clouddive_handoff` 仅限自动化中途遇登录/扫码/验证码需要暂停移交控制权时使用）。`v0.6.0` 起零档案下 `clouddive_up` 默认开启 `autoBootstrap: true`：CNB 凭证就绪时可自动发现唯一可信私有仓并只读无损接入（`adopt-isolated`），或在零仓且唯一组织下安全新建私有仓后同轮无缝开机；存在多组织/多仓/疑似非标准模板或 GitHub 已有仓/新建待配密钥时均安全阻断并返回清晰可执行选项。
 - **先体检再引导**：首次配置或排查问题时，先调用 `clouddive_manage({ operation: "doctor" })` 或 `clouddive_status`。即使插件内尚未配置任何档案，两者也会返回完整脱敏的 `backends`、`secrets`、`pluginHome`（含多域 `scopes`）与 `nextStep`（零明文、零尾号）。
 - **CNB 后端严禁调用 `connect_account`**：
   - 本插件仅对可选的 GitHub Codespaces 后端声明了 `gh-cli` 复用，对未选 GitHub 的用户调用 `connect_account` 会直接弹出 **GitHub 登录窗**，严重打扰想配置 CNB 的用户。

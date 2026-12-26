@@ -1,5 +1,5 @@
 /* global fetch, document, window */
-// CloudDive Cindy Plugin Workspace Console v0.5.13
+// CloudDive Cindy Plugin Workspace Console v0.6.0
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
@@ -304,6 +304,8 @@
   let wsDiscoveryLoading = false;
   let wsDiscoveryError = '';
   let wsSelectedAttachSlug = '';
+  let wsUserPickedRepo = false;
+  let wsUserPickedOwner = false;
   let wsSelectedInspect = null;
   let wsInspecting = false;
   const wsDiscoverGuard = shared.createRequestGuard();
@@ -404,10 +406,10 @@
 
   async function saveGlobalGatewayToken(tok) {
     const clean = String(tok || '').trim();
-    if (clean.length < 16) return false;
+    if (clean.length < 16) return { ok: false, primaryStatus: 0, mirrorStatus: 0, error: 'Token shorter than 16 chars' };
     const res = await shared.saveSecretPair('clouddive_api_token', 'gateway_sync_token', clean, { isZh: isZh() });
     if (!res.ok) throw new Error(res.error || 'Failed to save gateway token pair');
-    return true;
+    return res;
   }
 
   async function refreshWsSecrets() {
@@ -415,6 +417,18 @@
     if (!next) return;
     wsSecretsStatus = next;
     syncWsInitFormUi();
+    const initPanel = document.getElementById('ws-init-panel');
+    const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
+    if (
+      initPanel &&
+      !initPanel.hidden &&
+      !isIso &&
+      isCredReady(wsWizardBackend) &&
+      !wsDiscoveryCache[wsWizardBackend] &&
+      !wsDiscoveryLoading
+    ) {
+      void wsDiscoverAccountRepos({ backend: wsWizardBackend });
+    }
   }
 
   const rpcClient = shared.createRpcClient({
@@ -446,6 +460,7 @@
 
   function renderUrlBar() {
     const sel = document.getElementById('ws-url-profile');
+    const urlInputEl = document.getElementById('ws-url-input');
     const strip = document.getElementById('backend-strip');
     const goBtn = document.getElementById('ws-url-go');
     if (sel) {
@@ -457,9 +472,11 @@
         opt.textContent = isZh() ? '尚未配置档案' : 'No profiles';
         sel.appendChild(opt);
         sel.disabled = true;
+        if (urlInputEl) urlInputEl.disabled = true;
         if (goBtn) goBtn.disabled = true;
       } else {
         sel.disabled = false;
+        if (urlInputEl) urlInputEl.disabled = false;
         if (goBtn) goBtn.disabled = false;
         for (const item of state.profiles) {
           const opt = document.createElement('option');
@@ -593,6 +610,11 @@
     }
 
     if (state.profiles.length === 0) {
+      const initPanelEl = document.getElementById('ws-init-panel');
+      if (initPanelEl && initPanelEl.hidden && !initPanelEl.dataset.userClosed) {
+        initPanelEl.hidden = false;
+        syncWsInitFormUi();
+      }
       const empty = document.createElement('div');
       empty.className = 'cd-empty';
       const h = document.createElement('h2');
@@ -602,13 +624,34 @@
       desc.textContent = p.empty_desc;
       const acts = document.createElement('div');
       acts.className = 'cd-empty-actions';
+      const qsDecision = typeof shared.computeQuickStartDecision === 'function'
+        ? shared.computeQuickStartDecision({
+            backend: wsWizardBackend,
+            credsReady: isCredReady(wsWizardBackend),
+            discovery: wsDiscoveryCache[wsWizardBackend] || null,
+            selectedOwner: wsUserPickedOwner ? String(document.getElementById('ws-init-owner')?.value || '').trim() : '',
+            selectedRepo: wsUserPickedRepo ? (wsSelectedAttachSlug || '') : '',
+            userPickedOwner: wsUserPickedOwner,
+            userPickedRepo: wsUserPickedRepo,
+            isZh: isZh(),
+          })
+        : null;
+      if (qsDecision?.canOneClick && qsDecision.submitParams) {
+        const btnQs = document.createElement('button');
+        btnQs.type = 'button';
+        btnQs.className = 'cd-btn cd-btn-primary';
+        btnQs.textContent = qsDecision.buttonLabel;
+        btnQs.addEventListener('click', () => void runWsQuickStart(btnQs));
+        acts.appendChild(btnQs);
+      }
       const btnInit = document.createElement('button');
       btnInit.type = 'button';
-      btnInit.className = 'cd-btn cd-btn-primary';
+      btnInit.className = qsDecision?.canOneClick ? 'cd-btn cd-btn-ghost' : 'cd-btn cd-btn-primary';
       btnInit.textContent = p.btn_init_toggle;
       btnInit.addEventListener('click', () => {
         const panel = document.getElementById('ws-init-panel');
         if (panel) {
+          delete panel.dataset.userClosed;
           panel.hidden = false;
           syncWsInitFormUi();
         }
@@ -737,7 +780,92 @@
         rr.textContent = p.pill_restart_req;
         meta.appendChild(rr);
       }
+      const isPendingSec = Boolean(item.pendingSecretsSync?.required === true);
+      if (isPendingSec) {
+        const psPill = document.createElement('span');
+        psPill.className = 'cd-pill cd-pill-warn';
+        psPill.textContent = isZh() ? '待补齐密钥 · 已锁出站' : 'Secrets Pending · Locked';
+        meta.appendChild(psPill);
+      }
       card.appendChild(meta);
+
+      if (isPendingSec) {
+        const ps = item.pendingSecretsSync || {};
+        const pendBox = document.createElement('div');
+        pendBox.className = 'cd-card-note cd-pending-unlock-box';
+        pendBox.dataset.pendingUnlockProfile = item.id;
+        const credSrc = ps.credentialSource || (item.vaultMode === 'isolated' ? 'isolated-vault' : 'global-vault');
+        const vScope = ps.vaultScope || (item.vaultMode === 'isolated' && item.vaultScope ? item.vaultScope : 'default');
+        const secUrl = ps.secretsUrl || (isGh ? `https://github.com/${item.repo}/settings/secrets/codespaces` : '');
+        const desc = document.createElement('div');
+        desc.textContent = isZh()
+          ? `待补齐密钥（${item.repo} · ${credSrc}/${vScope}）：请先在平台配置 CLOUDDIVE_API_TOKEN 与 CLOUDDIVE_ARCHIVE_KEY，再勾选全部确认项核验解锁。`
+          : `Pending secrets (${item.repo} · ${credSrc}/${vScope}): configure secrets on platform, check all boxes, then verify unlock.`;
+        pendBox.appendChild(desc);
+        if (secUrl) {
+          const a = document.createElement('a');
+          a.className = 'cd-link-inline';
+          a.href = secUrl;
+          a.textContent = isZh() ? `前往配置 Codespaces Secrets ↗` : `Open Codespaces Secrets ↗`;
+          pendBox.appendChild(a);
+        }
+        const mkCb = (key, labelTxt) => {
+          const lbl = document.createElement('label');
+          lbl.className = 'cd-check';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.dataset.pendingCheck = key;
+          cb.dataset.profileId = item.id;
+          const sp = document.createElement('span');
+          sp.textContent = labelTxt;
+          lbl.appendChild(cb);
+          lbl.appendChild(sp);
+          pendBox.appendChild(lbl);
+          return cb;
+        };
+        const c1 = mkCb('confirmTargetRepo', isZh() ? `已确认目标仓库 ${item.repo}` : `Confirmed repo ${item.repo}`);
+        const c2 = mkCb('confirmApiTokenConfigured', isZh() ? '已确认 CLOUDDIVE_API_TOKEN 一致' : 'Confirmed CLOUDDIVE_API_TOKEN');
+        const c3 = mkCb('confirmArchiveKeyConfigured', isZh() ? '已确认 CLOUDDIVE_ARCHIVE_KEY 已配置' : 'Confirmed CLOUDDIVE_ARCHIVE_KEY');
+        const uBtn = document.createElement('button');
+        uBtn.type = 'button';
+        uBtn.className = 'cd-btn cd-btn-primary cd-btn-sm';
+        uBtn.dataset.pendingUnlockBtn = item.id;
+        uBtn.disabled = true;
+        uBtn.textContent = isZh() ? '确认已完成密钥配置并核验解锁' : 'Confirm Secrets & Unlock';
+        const syncU = () => { uBtn.disabled = !(c1.checked && c2.checked && c3.checked); };
+        c1.addEventListener('change', syncU);
+        c2.addEventListener('change', syncU);
+        c3.addEventListener('change', syncU);
+        uBtn.addEventListener('click', async () => {
+          if (!(c1.checked && c2.checked && c3.checked)) return;
+          uBtn.disabled = true;
+          try {
+            await rpcCall(
+              'ui/confirm_pending_secrets_sync',
+              {
+                profileId: item.id,
+                expectedPendingOpId: String(ps.pendingOpId || ''),
+                expectedPendingGeneration: Number(ps.pendingGeneration || 1),
+                expectedRepo: String(item.repo || ''),
+                expectedRepoStableId: String(ps.repoStableId || item.repoStableId || ''),
+                expectedCredentialSource: credSrc,
+                expectedVaultScope: vScope,
+                confirmTargetRepo: true,
+                confirmApiTokenConfigured: true,
+                confirmArchiveKeyConfigured: true,
+              },
+              35000,
+            );
+            showBanner(isZh() ? `✓ 档案「${item.id}」已核验解锁` : `✓ Profile '${item.id}' unlocked`, 'ok');
+            await refreshStatuses();
+          } catch (err) {
+            showBanner(err instanceof Error ? err.message : String(err), 'err');
+            syncU();
+          }
+        });
+        pendBox.appendChild(uBtn);
+        card.appendChild(pendBox);
+      }
 
       if (!item.ok && item.error) {
         const errEl = document.createElement('div');
@@ -984,13 +1112,58 @@
   // 3-Step Onboarding Panel Logic
   // -------------------------------------------------------------------------
 
+  async function runWsQuickStart(triggerBtn) {
+    const qsDecision = typeof shared.computeQuickStartDecision === 'function'
+      ? shared.computeQuickStartDecision({
+          backend: wsWizardBackend,
+          credsReady: isCredReady(wsWizardBackend),
+          discovery: wsDiscoveryCache[wsWizardBackend] || null,
+          selectedOwner: wsUserPickedOwner ? String(document.getElementById('ws-init-owner')?.value || '').trim() : '',
+          selectedRepo: wsUserPickedRepo ? (wsSelectedAttachSlug || '') : '',
+          userPickedOwner: wsUserPickedOwner,
+          userPickedRepo: wsUserPickedRepo,
+          isZh: isZh(),
+        })
+      : null;
+    if (!qsDecision?.canOneClick || !qsDecision.submitParams) {
+      showBanner(qsDecision?.hint || (isZh() ? '请先在下方完成令牌连接或目标选择。' : 'Complete credentials or explicit selection below.'), 'warn');
+      return;
+    }
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = isZh() ? '正在一键快速启动…' : 'Starting…';
+    }
+    try {
+      const res = await rpcCall('ui/up', qsDecision.submitParams, 240000);
+      handlePreviewFeedback(res, res?.profile || qsDecision.targetRepo || 'CloudDive');
+      const initPanel = document.getElementById('ws-init-panel');
+      if (initPanel) initPanel.hidden = true;
+      await refreshStatuses();
+    } catch (err) {
+      showBanner(err instanceof Error ? err.message : String(err), 'warn');
+      if (isCredReady(wsWizardBackend)) void wsDiscoverAccountRepos({ backend: wsWizardBackend });
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        syncWsInitFormUi();
+      }
+    }
+  }
+
   function setWsBackend(nextBackend, { triggerDiscover = true } = {}) {
     wsWizardBackend = nextBackend === 'github' ? 'github' : 'cnb';
     wsRotatingToken = false;
     wsModeUserChosen = false;
     wsSelectedAttachSlug = '';
+    wsUserPickedRepo = false;
+    wsUserPickedOwner = false;
     wsSelectedInspect = null;
     wsDiscoveryError = '';
+    wsDiscoverGuard.next();
+    wsInspectGuard.next();
+    wsDiscoveryCache[wsWizardBackend] = null;
+    const ownerInp = document.getElementById('ws-init-owner');
+    if (ownerInp) ownerInp.value = '';
     const hiddenEl = document.getElementById('ws-init-backend');
     if (hiddenEl) hiddenEl.value = wsWizardBackend;
     syncWsInitFormUi();
@@ -1285,10 +1458,35 @@
         owners.length === 0
       );
     }
+    const qsHeaderBtn = document.getElementById('ws-btn-quick-start');
+    if (qsHeaderBtn) {
+      const qsDecision = typeof shared.computeQuickStartDecision === 'function'
+        ? shared.computeQuickStartDecision({
+            backend: b,
+            credsReady: isCredReady(b),
+            discovery: cached || null,
+            selectedOwner: wsUserPickedOwner ? String(ownerInp?.value || '').trim() : '',
+            selectedRepo: wsUserPickedRepo ? (wsSelectedAttachSlug || '') : '',
+            userPickedOwner: wsUserPickedOwner,
+            userPickedRepo: wsUserPickedRepo,
+            isZh: isZh(),
+          })
+        : null;
+      const showQs = state.profiles.length === 0 && Boolean(qsDecision?.canOneClick);
+      qsHeaderBtn.hidden = !showQs;
+      if (showQs && qsDecision?.buttonLabel) qsHeaderBtn.textContent = qsDecision.buttonLabel;
+    }
     if (ownerSel && ownerManual && ownerInp) {
+      const ownersComplete = cached?.ownersComplete === true;
       if (owners.length > 0) {
         const prevO = String(ownerInp.value || '').trim();
         ownerSel.textContent = '';
+        if (owners.length > 1 || !ownersComplete) {
+          const ph = document.createElement('option');
+          ph.value = '';
+          ph.textContent = isZh() ? `请选择组织（共 ${owners.length} 个）…` : `Select an org (${owners.length} available)…`;
+          ownerSel.appendChild(ph);
+        }
         for (const o of owners) {
           const opt = document.createElement('option');
           opt.value = o;
@@ -1303,9 +1501,14 @@
         if (prevO && owners.includes(prevO)) {
           ownerSel.value = prevO;
           ownerManual.hidden = true;
-        } else if (!prevO) {
+        } else if (!prevO && ownersComplete && owners.length === 1) {
           ownerSel.value = owners[0];
           ownerInp.value = owners[0];
+          ownerManual.hidden = true;
+        } else if (!prevO) {
+          // NEVER pre-select owners[0] as authorized when multiple orgs exist or ownersComplete is false!
+          ownerSel.value = '';
+          ownerInp.value = '';
           ownerManual.hidden = true;
         } else {
           ownerSel.value = '__custom__';
@@ -1358,6 +1561,7 @@
         if (sub.textContent) btn.appendChild(sub);
         btn.addEventListener('click', () => {
           wsSelectedAttachSlug = r.slug;
+          wsUserPickedRepo = true;
           wsSelectedInspect = null;
           const pidEl = document.getElementById('ws-attach-profile-id');
           if (pidEl) pidEl.value = deriveUniqueProfileId(b, r.slug || r.name);
@@ -1417,18 +1621,38 @@
     const token = wsDiscoverGuard.next();
     wsDiscoveryLoading = true;
     wsDiscoveryError = '';
+    wsUserPickedRepo = false;
+    wsUserPickedOwner = false;
     syncWsInitFormUi();
     try {
       const res = await rpcCall('ui/discover_account_repos', { backend, ...(ephemeralToken ? { ephemeralToken } : {}) }, 35000);
       if (!wsDiscoverGuard.isCurrent(token)) return;
       wsDiscoveryCache[backend] = res;
-      const firstCd = (res?.repos || []).find((r) => r.isCloudDive && !r.alreadyBoundProfileId);
-      if (!wsModeUserChosen) wsWizardMode = firstCd ? 'attach' : 'create';
-      if (firstCd && !wsSelectedAttachSlug) {
+      const unboundCdList = (res?.repos || []).filter((r) => r.isCloudDive && !r.alreadyBoundProfileId);
+      const suspectCount = Array.isArray(res?.suspectCloudDive) ? res.suspectCloudDive.length : 0;
+      const discoveryClean = Boolean(
+        res?.enumerationComplete === true &&
+          !(Number(res?.unprobedCount) > 0) &&
+          !(Number(res?.probeFailedCount) > 0) &&
+          !(Number(res?.unknownVisibilityCount) > 0),
+      );
+      const singleCleanTrusted =
+        discoveryClean &&
+        unboundCdList.length === 1 &&
+        suspectCount === 0 &&
+        unboundCdList[0].trustedAutoAttach !== false;
+      if (!wsModeUserChosen) wsWizardMode = unboundCdList.length > 0 ? 'attach' : 'create';
+      // P0-3: ONLY auto-focus single unambiguous trusted repo when discovery is 100% clean;
+      // NEVER pre-select repos[0] on multi-repo, suspect, or incomplete/unprobed discovery!
+      if (singleCleanTrusted) {
+        const firstCd = unboundCdList[0];
         wsSelectedAttachSlug = firstCd.slug;
         const pidEl = document.getElementById('ws-attach-profile-id');
         if (pidEl) pidEl.value = deriveUniqueProfileId(backend, firstCd.slug || firstCd.name);
         void wsInspectSelectedRepo(firstCd);
+      } else {
+        wsSelectedAttachSlug = '';
+        wsSelectedInspect = null;
       }
     } catch (err) {
       if (!wsDiscoverGuard.isCurrent(token)) return;
@@ -1490,12 +1714,20 @@
   });
 
   document.getElementById('ws-init-vault-isolated')?.addEventListener('change', () => {
+    wsDiscoverGuard.next();
+    wsInspectGuard.next();
     wsDiscoveryCache[wsWizardBackend] = null;
     wsSelectedAttachSlug = '';
+    wsSelectedInspect = null;
+    const ownerInp = document.getElementById('ws-init-owner');
+    if (ownerInp) ownerInp.value = '';
     syncWsInitFormUi();
     if (!document.getElementById('ws-init-vault-isolated')?.checked && isCredReady(wsWizardBackend)) {
       void wsDiscoverAccountRepos({ backend: wsWizardBackend });
     }
+  });
+  document.getElementById('ws-btn-quick-start')?.addEventListener('click', (ev) => {
+    void runWsQuickStart(ev.currentTarget);
   });
   document.getElementById('ws-init-vault-mode')?.addEventListener('change', syncWsInitFormUi);
   document.getElementById('ws-init-profile')?.addEventListener('input', syncWsInitFormUi);
@@ -1528,6 +1760,7 @@
       repos.unshift(entry);
     }
     wsSelectedAttachSlug = slug;
+    wsUserPickedRepo = true;
     wsSelectedInspect = null;
     const pidEl = document.getElementById('ws-attach-profile-id');
     if (pidEl) pidEl.value = deriveUniqueProfileId(wsWizardBackend, entry.slug || entry.name);
@@ -1557,12 +1790,19 @@
     const mWrap = document.getElementById('ws-init-owner-manual-wrap');
     const inp = document.getElementById('ws-init-owner');
     if (v === '__custom__') {
+      wsUserPickedOwner = false;
       if (mWrap) mWrap.hidden = false;
       if (inp) { inp.value = ''; inp.focus(); }
     } else {
+      wsUserPickedOwner = Boolean(v.trim());
       if (mWrap) mWrap.hidden = true;
       if (inp) inp.value = v;
     }
+    syncWsInitFormUi();
+  });
+  document.getElementById('ws-init-owner')?.addEventListener('input', (ev) => {
+    wsUserPickedOwner = Boolean(String(ev.target?.value || '').trim());
+    syncWsInitFormUi();
   });
 
   document.getElementById('ws-attach-form')?.addEventListener('submit', async (ev) => {
@@ -1611,10 +1851,16 @@
     const btn = document.getElementById('ws-attach-submit');
     if (btn) { btn.disabled = true; btn.textContent = p.btn_attaching; }
     try {
-      // NEVER overwrite global /secrets/clouddive_api_token BEFORE ui/attach_existing_repo validates and succeeds!
-      if (!isConfirmedCd && !isIso) await ensureInitSecretsReady({ apiTokenOnly: true });
-      else if (isConfirmedCd && adoptionMode === 'sync-api-token-only' && !isIso) {
-        await ensureInitSecretsReady({ apiTokenOnly: true });
+      // P0-7: NEVER mutate global /secrets BEFORE coordination & attach validation!
+      if ((!isConfirmedCd || adoptionMode === 'sync-api-token-only') && !isIso) {
+        const gwSaved = Boolean(wsSecretsStatus.clouddive_api_token?.saved && wsSecretsStatus.gateway_sync_token?.saved);
+        if (!gwSaved) {
+          throw new Error(
+            isZh()
+              ? '全局保险库尚未配置 CLOUDDIVE_API_TOKEN，请先在设置页「高级密钥管理」生成/保存网关口令，或勾选「独立 Vault」。'
+              : 'Global vault lacks CLOUDDIVE_API_TOKEN; configure it in Settings or enable Isolated Vault.',
+          );
+        }
       }
       const res = await rpcCall(
         'ui/attach_existing_repo',
@@ -1652,6 +1898,7 @@
         isIso,
         userApiToken,
         saveTokenFn: (tok) => saveGlobalGatewayToken(tok),
+        completeAttachFn: (fencePayload) => rpcCall('ui/complete_user_token_attach', fencePayload, 25000),
         isZh: isZh(),
       });
       if (tokRes.wroteGlobalToken) await refreshWsSecrets();
@@ -1704,7 +1951,10 @@
   });
   document.getElementById('btn-close-init')?.addEventListener('click', () => {
     const panel = document.getElementById('ws-init-panel');
-    if (panel) panel.hidden = true;
+    if (panel) {
+      panel.dataset.userClosed = '1';
+      panel.hidden = true;
+    }
   });
 
   const urlForm = document.getElementById('ws-url-form');
@@ -1714,6 +1964,7 @@
   if (urlForm && urlInput && urlGo) {
     urlForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
+      if (!Array.isArray(state.profiles) || state.profiles.length === 0) return;
       const raw = String(urlInput.value || '').trim();
       const pid = String(urlProfile?.value || state.defaultProfileId || '').trim();
       if (!raw || !pid) return;
@@ -1775,7 +2026,18 @@
       wsInitSubmit.disabled = true;
       wsInitSubmit.textContent = p.btn_init_running;
       try {
-        if (!isIso) await ensureInitSecretsReady();
+        // P0-7: NEVER mutate global /secrets BEFORE coordination & confirmation!
+        if (!isIso && backend === 'cnb') {
+          const gwSaved = Boolean(wsSecretsStatus.clouddive_api_token?.saved && wsSecretsStatus.gateway_sync_token?.saved);
+          const archSaved = Boolean(wsSecretsStatus.archive_key?.saved);
+          if (!gwSaved || !archSaved) {
+            throw new Error(
+              isZh()
+                ? '全局保险库尚未配置完整的 CLOUDDIVE_API_TOKEN 与 CLOUDDIVE_ARCHIVE_KEY；请先在设置页「高级密钥管理」生成/保存密钥，或开启「独立 Vault」自动隔离生成。'
+                : 'Global vault lacks CLOUDDIVE_API_TOKEN or CLOUDDIVE_ARCHIVE_KEY; configure them in Settings or enable Isolated Vault.',
+            );
+          }
+        }
         const aiOvMode = String(document.getElementById('ws-init-ai-override-mode')?.value || (isIso ? 'disabled' : 'inherit-global'));
         const aiOverride = shared.buildProfileAiOverride({
           isIso,
@@ -1811,6 +2073,12 @@
               : {}),
             ...(backend === 'cnb' && secretsRepo ? { secretsRepo } : {}),
             ...(backend === 'cnb' && secretsFile ? { secretsFile } : {}),
+            ...(backend === 'github'
+              ? {
+                  forbidArchiveKeyWrite: true,
+                  ...(!isIso && !wsSecretsStatus.clouddive_api_token?.saved ? { deferGithubSecretsToPending: true } : {}),
+                }
+              : {}),
           },
           90000,
         );

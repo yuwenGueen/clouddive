@@ -1,7 +1,8 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Shared UI Runtime v0.5.13
+// CloudDive Cindy Plugin Shared UI Runtime v0.6.0
 // Minimal 3-surface shared convergence for ui/panel.html, ui/workspace.html, and ui/settings.html:
 //   - BroadcastChannel RPC handshake/retry + request generation guard
+//   - Shared zero-profile Quick Start decision engine (computeQuickStartDecision — never treats pre-selection as authorization)
 //   - Dual-write credential verification & safe init-secret guard (never silently rotates existing gateway token)
 //   - Unified `?` visual guide modal controller (including collapsed CNB least-privilege scope list)
 // DOM-only rendering (textContent / createElement), zero inline scripts, adaptive light/dark theme & zh/en localization.
@@ -10,7 +11,7 @@
   'use strict';
 
   const CHANNEL_NAME = 'clouddive-plugin-v1';
-  const PLUGIN_VERSION = '0.5.13';
+  const PLUGIN_VERSION = '0.6.0';
 
   const CNB_MINIMAL_SCOPES = Object.freeze([
     { scope: 'account-profile:r', zh: '读取账号基本信息', en: 'Read basic account profile' },
@@ -143,6 +144,7 @@
       isIso = false,
       userApiToken = '',
       saveTokenFn = null,
+      completeAttachFn = null,
       isZh = true,
     } = {},
   ) {
@@ -165,9 +167,51 @@
             (isZh ? '保存全局 CLOUDDIVE_API_TOKEN 失败，请重试' : 'Failed to save global CLOUDDIVE_API_TOKEN'),
         );
       }
-      return { ok: true, wroteGlobalToken: true };
+      // P0-1: Two-phase fenced promotion AFTER strict dual-204 global secret writes!
+      if (res.pendingTokenSaveOpId) {
+        if (typeof completeAttachFn !== 'function') {
+          throw new Error(
+            isZh
+              ? '缺少全局口令二次核验晋升处理器，档案已保持未验证态（0 出站）。'
+              : 'Missing fenced completeAttachFn handler; profile remains unverified (zero outbound).',
+          );
+        }
+        const primaryStatus = Number(saveResult?.primaryStatus || 0);
+        const mirrorStatus = Number(saveResult?.mirrorStatus || 0);
+        if (primaryStatus !== 204 || mirrorStatus !== 204) {
+          throw new Error(
+            isZh
+              ? `全局口令写入未返回严格双 204（primary=${primaryStatus}, mirror=${mirrorStatus}），拒绝晋升已验证态。`
+              : `Global token write did not return strict dual 204 (primary=${primaryStatus}, mirror=${mirrorStatus}); refusing verified promotion.`,
+          );
+        }
+        const promoRes = await completeAttachFn({
+          profileId: String(res.profileId || ''),
+          pendingTokenSaveOpId: String(res.pendingTokenSaveOpId || ''),
+          pendingTokenSaveGeneration: Number(res.pendingTokenSaveGeneration || 1),
+          repo: String(res.repo || ''),
+          repoStableId: String(res.repoStableId || ''),
+          vaultScope: 'default',
+          saveReceipt: {
+            opId: String(res.pendingTokenSaveOpId || ''),
+            generation: Number(res.pendingTokenSaveGeneration || 1),
+            primaryStatus,
+            mirrorStatus,
+            savedTail: typeof saveResult?.savedTail === 'string' ? saveResult.savedTail.slice(-4) : '',
+          },
+        });
+        if (!promoRes || promoRes.ok !== true || promoRes.verified !== true) {
+          throw new Error(
+            promoRes?.error ||
+              promoRes?.message ||
+              (isZh ? '完成全局口令授信核验失败，档案保持未验证态。' : 'Failed to verify global token attachment; profile remains unverified.'),
+          );
+        }
+        return { ok: true, wroteGlobalToken: true, verified: true };
+      }
+      return { ok: true, wroteGlobalToken: true, verified: false };
     }
-    return { ok: true, wroteGlobalToken: false };
+    return { ok: true, wroteGlobalToken: false, verified: Boolean(res.secretBindingVerified) };
   }
 
   function createRequestGuard() {
@@ -299,10 +343,12 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ value: clean }),
       });
+      // P0-1: Strictly require HTTP 204 (NEVER treat 202 or arbitrary 2xx as durable secret write!)
+      const strictOk = Number(resp?.status) === 204;
       return {
-        ok: Boolean(resp.ok),
-        status: resp.status,
-        ...(!resp.ok ? { error: `HTTP ${resp.status}` } : {}),
+        ok: strictOk,
+        status: Number(resp?.status || 0),
+        ...(!strictOk ? { error: `HTTP ${Number(resp?.status || 0)}` } : {}),
       };
     } catch (err) {
       return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
@@ -316,22 +362,27 @@
         ok: false,
         primaryOk: false,
         mirrorOk: false,
+        primaryStatus: 0,
+        mirrorStatus: 0,
         partialFailure: false,
         error: isZh ? '请输入非空凭证' : 'Credential value cannot be empty',
       };
     }
+    const savedTail = clean.length >= 4 ? clean.slice(-4) : '';
     const r1 = await saveSingleSecret(primaryKey, clean);
     if (!mirrorKey) {
       return {
         ok: r1.ok,
         primaryOk: r1.ok,
         mirrorOk: true,
+        primaryStatus: r1.status,
+        mirrorStatus: 204,
         partialFailure: false,
-        ...(r1.ok ? {} : { error: r1.error || `${primaryKey} write failed` }),
+        ...(r1.ok ? { savedTail } : { error: r1.error || `${primaryKey} write failed` }),
       };
     }
     const r2 = await saveSingleSecret(mirrorKey, clean);
-    const ok = r1.ok && r2.ok;
+    const ok = r1.ok && r2.ok && r1.status === 204 && r2.status === 204;
     const partialFailure = r1.ok !== r2.ok;
     let error = '';
     if (!ok) {
@@ -353,8 +404,11 @@
       ok,
       primaryOk: r1.ok,
       mirrorOk: r2.ok,
+      primaryStatus: r1.status,
+      mirrorStatus: r2.status,
       partialFailure,
       missingKey: r1.ok && !r2.ok ? mirrorKey : !r1.ok && r2.ok ? primaryKey : '',
+      ...(ok ? { savedTail } : {}),
       ...(error ? { error } : {}),
     };
   }
@@ -715,6 +769,324 @@
     };
   }
 
+  function computeQuickStartDecision({
+    backend = 'cnb',
+    credsReady = false,
+    discovery = null,
+    selectedOwner = '',
+    selectedRepo = '',
+    userPickedOwner,
+    userPickedRepo,
+    isZh = true,
+  } = {}) {
+    const b = backend === 'github' ? 'github' : 'cnb';
+    const bLabel = b === 'github' ? 'GitHub' : 'CNB';
+    if (!credsReady) {
+      return {
+        state: 'needs_credentials',
+        backend: b,
+        canOneClick: false,
+        action: 'connect_credentials',
+        targetOwner: '',
+        targetRepo: '',
+        buttonLabel: isZh
+          ? (b === 'github' ? '先连接 GitHub 凭证' : '先连接 CNB 访问令牌')
+          : (b === 'github' ? 'Connect GitHub Credentials First' : 'Connect CNB Token First'),
+        hint: isZh
+          ? (b === 'github' ? '未检测到 GitHub 登录凭证，请先授权或填入备用 PAT。' : '尚未保存 CNB 访问令牌，保存一次即可一键快速启动。')
+          : (b === 'github' ? 'GitHub credentials not ready. Authorize gh or save a PAT first.' : 'Save your CNB token once to enable one-click quick start.'),
+        submitParams: null,
+      };
+    }
+
+    if (!discovery || typeof discovery !== 'object') {
+      return {
+        state: 'ready_auto_bootstrap',
+        backend: b,
+        canOneClick: true,
+        action: 'auto_bootstrap',
+        targetOwner: '',
+        targetRepo: '',
+        buttonLabel: isZh ? `一键快速启动（${bLabel}）` : `One-Click Quick Start (${bLabel})`,
+        hint: isZh
+          ? `将自动扫描 ${bLabel} 私有仓并安全接入或新建私有仓，绝不跨后端静默切换。`
+          : `Will scan private ${bLabel} repos to attach safely or create a new private repo without switching backends.`,
+        submitParams: { backend: b, autoBootstrap: true, openViewer: true },
+      };
+    }
+
+    const trusted = Array.isArray(discovery.trustedCloudDive) ? discovery.trustedCloudDive : [];
+    const suspect = Array.isArray(discovery.suspectCloudDive) ? discovery.suspectCloudDive : [];
+    const owners = Array.isArray(discovery.owners) ? discovery.owners.filter((o) => typeof o === 'string' && o.trim()) : [];
+    const ownersComplete = discovery.ownersComplete === true;
+    const enumComplete = discovery.enumerationComplete === true;
+    const unprobedCount = Number(discovery.unprobedCount) || 0;
+    const probeFailedCount = Number(discovery.probeFailedCount) || 0;
+    const unknownVisibilityCount = Number(discovery.unknownVisibilityCount) || 0;
+    // P0-3: Distinguish auto-displayed focus from explicit user click selection!
+    const cleanRepoSel = userPickedRepo === false ? '' : String(selectedRepo || '').trim();
+    const cleanOwnerSel = userPickedOwner === false ? '' : String(selectedOwner || '').trim();
+
+    // P0-3: Hard Gate 1 MUST run BEFORE explicit selectedRepo handling!
+    if (suspect.length > 0) {
+      return {
+        state: 'needs_manual_confirm_suspect',
+        backend: b,
+        canOneClick: false,
+        action: 'choose_manual',
+        targetOwner: '',
+        targetRepo: '',
+        trustedRepos: trusted,
+        suspectRepos: suspect,
+        buttonLabel: isZh ? `发现 ${suspect.length} 个非标准模板仓 · 请手动确认` : `${suspect.length} Non-Standard Repo(s) · Confirm Manually`,
+        hint: isZh
+          ? '检测到模板偏离标准规范的私有仓，已阻断自动接入与隐式建仓，请逐项核对后手动选择。'
+          : 'Detected non-standard CloudDive template(s); auto-attach and implicit creation are blocked pending manual choice.',
+        submitParams: null,
+      };
+    }
+
+    // P0-3: Hard Gate 2 MUST run BEFORE explicit selectedRepo handling!
+    if (!enumComplete || unprobedCount > 0 || probeFailedCount > 0 || unknownVisibilityCount > 0) {
+      return {
+        state: 'discovery_ambiguous',
+        backend: b,
+        canOneClick: false,
+        action: 'resolve_ambiguous',
+        targetOwner: '',
+        targetRepo: '',
+        counts: { unprobedCount, probeFailedCount, unknownVisibilityCount },
+        enumerationReason: discovery.enumerationReason || 'incomplete',
+        candidates: trusted,
+        buttonLabel: isZh ? '仓库扫描未完整 · 请重试或手动选择' : 'Incomplete Repo Scan · Retry or Choose Manually',
+        hint: isZh
+          ? `未探测=${unprobedCount}、探测失败=${probeFailedCount}、可见性未知=${unknownVisibilityCount}；为防误建重复仓，请刷新或手动指定仓库。`
+          : `unprobed=${unprobedCount}, failed=${probeFailedCount}, unknownVisibility=${unknownVisibilityCount}; refresh or pick explicitly.`,
+        submitParams: null,
+      };
+    }
+
+    // Explicit user click on a discovered trusted repo (only evaluated AFTER Hard Gate 1 & Hard Gate 2 pass!)
+    if (cleanRepoSel) {
+      const explicitTrusted = trusted.find((r) => String(r?.slug || '').toLowerCase() === cleanRepoSel.toLowerCase());
+      if (explicitTrusted) {
+        if (b === 'github') {
+          return {
+            state: 'github_secret_choice_required',
+            backend: 'github',
+            canOneClick: false,
+            action: 'manual_attach_github',
+            targetOwner: '',
+            targetRepo: explicitTrusted.slug,
+            candidates: [explicitTrusted],
+            buttonLabel: isZh ? `确认密钥后接入 ${explicitTrusted.slug}` : `Confirm Secrets & Attach ${explicitTrusted.slug}`,
+            hint: isZh
+              ? 'GitHub Codespaces Secrets 不可回读，请先确认凭据来源后手动接入。'
+              : 'GitHub Codespaces secrets are write-only; confirm credential source before attaching.',
+            submitParams: null,
+          };
+        }
+        return {
+          state: 'ready_attach_cnb',
+          backend: 'cnb',
+          canOneClick: true,
+          action: 'up_attach',
+          targetOwner: '',
+          targetRepo: explicitTrusted.slug,
+          candidates: [explicitTrusted],
+          buttonLabel: isZh ? `一键安全接入 ${explicitTrusted.slug} 并启动` : `Safely Attach ${explicitTrusted.slug} & Start`,
+          hint: isZh
+            ? `已显式选定可信 CNB 私有仓 ${explicitTrusted.slug}（只读无损承接隔离 Vault）。`
+            : `Selected trusted CNB private repo ${explicitTrusted.slug} (lossless read-only isolated Vault attach).`,
+          submitParams: { backend: 'cnb', repo: explicitTrusted.slug, autoBootstrap: true, openViewer: true },
+        };
+      }
+    }
+
+    // Multiple trusted repos: NEVER pre-select trusted[0] as authorized!
+    if (trusted.length >= 2) {
+      return {
+        state: 'choose_existing_repo',
+        backend: b,
+        canOneClick: false,
+        action: 'choose_repo',
+        targetOwner: '',
+        targetRepo: '',
+        candidates: trusted,
+        buttonLabel: isZh ? `请选择要接入的私有仓（共 ${trusted.length} 个）` : `Choose a Private Repo (${trusted.length} Found)`,
+        hint: isZh
+          ? '发现多个已有可信私有仓，请先点击选中目标仓库后再一键启动。'
+          : 'Multiple trusted private repos found. Click one explicitly before starting.',
+        submitParams: null,
+      };
+    }
+
+    // Single trusted repo
+    if (trusted.length === 1) {
+      const only = trusted[0];
+      if (b === 'github') {
+        return {
+          state: 'github_secret_choice_required',
+          backend: 'github',
+          canOneClick: false,
+          action: 'manual_attach_github',
+          targetOwner: '',
+          targetRepo: only.slug,
+          candidates: [only],
+          buttonLabel: isZh ? `确认密钥后接入 ${only.slug}` : `Confirm Secrets & Attach ${only.slug}`,
+          hint: isZh
+            ? '检测到已有 GitHub CloudDive 私有仓，请先在下方确认密钥续接方式。'
+            : 'Existing GitHub CloudDive repo found; confirm secret adoption choice below.',
+          submitParams: null,
+        };
+      }
+      return {
+        state: 'ready_attach_cnb',
+        backend: 'cnb',
+        canOneClick: true,
+        action: 'up_attach',
+        targetOwner: '',
+        targetRepo: only.slug,
+        candidates: [only],
+        buttonLabel: isZh ? `一键安全接入 ${only.slug} 并启动` : `Safely Attach ${only.slug} & Start`,
+        hint: isZh
+          ? `发现唯一可信 CNB 私有仓 ${only.slug}，将只读无损承接密钥至独立 Vault 并直接开机。`
+          : `Single trusted CNB private repo ${only.slug} found; will attach losslessly and launch.`,
+        submitParams: { backend: 'cnb', repo: only.slug, autoBootstrap: true, openViewer: true },
+      };
+    }
+
+    // Zero trusted repos -> safe create decision
+    if (b === 'cnb') {
+      if (!ownersComplete) {
+        return {
+          state: 'owner_discovery_failed',
+          backend: 'cnb',
+          canOneClick: false,
+          action: 'retry_owners',
+          targetOwner: '',
+          targetRepo: '',
+          owners,
+          buttonLabel: isZh ? '组织列表拉取未完成 · 请刷新重试' : 'Org List Incomplete · Retry',
+          hint: isZh ? '未能完整拉取 CNB 组织列表，已拒绝猜测目标组织。' : 'Failed to fully enumerate CNB organizations; refusing to guess owner.',
+          submitParams: null,
+        };
+      }
+      if (owners.length === 0) {
+        return {
+          state: 'cnb_org_required',
+          backend: 'cnb',
+          canOneClick: false,
+          action: 'create_cnb_org',
+          targetOwner: '',
+          targetRepo: '',
+          owners: [],
+          buttonLabel: isZh ? '请先在 cnb.cool 创建组织' : 'Create a CNB Org First',
+          hint: isZh ? '当前 CNB 账号尚未创建任何组织，请先在 cnb.cool 创建免费组织。' : 'No CNB organizations found; create one at cnb.cool first.',
+          submitParams: null,
+        };
+      }
+      if (owners.length > 1) {
+        const matchedOwner = cleanOwnerSel ? owners.find((o) => o.toLowerCase() === cleanOwnerSel.toLowerCase()) : '';
+        if (!matchedOwner) {
+          // NEVER pre-select owners[0] as authorized!
+          return {
+            state: 'choose_owner',
+            backend: 'cnb',
+            canOneClick: false,
+            action: 'choose_owner',
+            targetOwner: '',
+            targetRepo: '',
+            owners,
+            buttonLabel: isZh ? `请选择新建仓所属组织（共 ${owners.length} 个）` : `Select Target Org (${owners.length} Available)`,
+            hint: isZh ? '当前账号属于多个 CNB 组织，请显式点击选择目标组织后再创建。' : 'Multiple CNB orgs found; select target org explicitly before creating.',
+            submitParams: null,
+          };
+        }
+        const targetRepo = `${matchedOwner}/clouddive-desktop`;
+        return {
+          state: 'ready_create_new',
+          backend: 'cnb',
+          canOneClick: true,
+          action: 'up_create_new',
+          targetOwner: matchedOwner,
+          targetRepo,
+          owners,
+          buttonLabel: isZh ? `一键创建 ${targetRepo} 并启动` : `Create ${targetRepo} & Start`,
+          hint: isZh
+            ? `将在已选组织 ${matchedOwner} 下新建私有仓并同轮开机（不写全局 /secrets）。`
+            : `Will create private repo under selected org ${matchedOwner} and boot immediately.`,
+          submitParams: { backend: 'cnb', owner: matchedOwner, createNew: true, autoBootstrap: true, openViewer: true },
+        };
+      }
+      const onlyOwner = owners[0];
+      const targetRepo = `${onlyOwner}/clouddive-desktop`;
+      return {
+        state: 'ready_create_new',
+        backend: 'cnb',
+        canOneClick: true,
+        action: 'up_create_new',
+        targetOwner: onlyOwner,
+        targetRepo,
+        owners,
+        buttonLabel: isZh ? `一键创建 ${targetRepo} 并启动` : `Create ${targetRepo} & Start`,
+        hint: isZh
+          ? `将在唯一组织 ${onlyOwner} 下模板先行新建私有仓、写入独立 Vault 密钥并直接开机。`
+          : `Will create template-first private repo under ${onlyOwner} with isolated Vault and start.`,
+        submitParams: { backend: 'cnb', owner: onlyOwner, createNew: true, autoBootstrap: true, openViewer: true },
+      };
+    }
+
+    // GitHub zero trusted repos -> create new private repo (manual secrets step next, 0 auto gh secret set)
+    const login = String(discovery.account?.login || '').trim();
+    if (!login) {
+      return {
+        state: 'owner_discovery_failed',
+        backend: 'github',
+        canOneClick: false,
+        action: 'retry_owners',
+        targetOwner: '',
+        targetRepo: '',
+        owners,
+        buttonLabel: isZh ? '无法识别 GitHub 账号 · 请重试' : 'GitHub Login Unknown · Retry',
+        hint: isZh ? '未能读取 GitHub 登录用户名，请重试。' : 'Could not identify GitHub login; please retry.',
+        submitParams: null,
+      };
+    }
+    const matchedGhOwner = cleanOwnerSel && owners.some((o) => o.toLowerCase() === cleanOwnerSel.toLowerCase())
+      ? owners.find((o) => o.toLowerCase() === cleanOwnerSel.toLowerCase())
+      : login;
+    if (matchedGhOwner.toLowerCase() !== login.toLowerCase() && !ownersComplete) {
+      return {
+        state: 'owner_discovery_failed',
+        backend: 'github',
+        canOneClick: false,
+        action: 'retry_owners',
+        targetOwner: '',
+        targetRepo: '',
+        owners,
+        buttonLabel: isZh ? '组织列表拉取未完成 · 请重试' : 'Org List Incomplete · Retry',
+        hint: isZh ? '未能完整核对 GitHub 组织列表，已拒绝向未核实组织建仓。' : 'Failed to verify GitHub org list; refusing org repo creation.',
+        submitParams: null,
+      };
+    }
+    const ghTargetRepo = `${matchedGhOwner}/clouddive-desktop`;
+    return {
+      state: 'ready_create_github_pending',
+      backend: 'github',
+      canOneClick: true,
+      action: 'up_create_new',
+      targetOwner: matchedGhOwner,
+      targetRepo: ghTargetRepo,
+      owners,
+      buttonLabel: isZh ? `创建 ${ghTargetRepo}（随后手动配密钥）` : `Create ${ghTargetRepo} (Manual Secrets Next)`,
+      hint: isZh
+        ? `将创建私有仓 ${ghTargetRepo} 并写入模板，随后引导你前往 GitHub 手动配置密钥并核验解锁。`
+        : `Will create private repo ${ghTargetRepo} and template, then guide manual GitHub Secrets setup.`,
+      submitParams: { backend: 'github', owner: matchedGhOwner, autoBootstrap: true, openViewer: true },
+    };
+  }
+
   window.CloudDiveUiShared = Object.freeze({
     CHANNEL_NAME,
     PLUGIN_VERSION,
@@ -726,6 +1098,7 @@
     buildProfileAiOverride,
     syncIsolatedAiPolicyControl,
     finalizeAttachManualToken,
+    computeQuickStartDecision,
     createRequestGuard,
     createRpcClient,
     fetchSecretsStatus,

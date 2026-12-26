@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "0.5.13",
-  "releaseNotes": "v0.5.13（唯一 P0 彻底解封 + 4 条 P1/P2 终极满分封板，严格 < 1.0.0，零新增权限）：\n1. 全入口基线固化与无条件连续 +1 校验：executeLockedInstanceSync 在调用方未提供 baselineMode/initialModeSnap（普通同步 syncRunningProfilesHybridAndAi 与偏好同步 ui/update_preferences）时，于首次撤销或模式写前复用单次 GET /runtime/mode（与双能力预检共用同一份响应、零重复请求）固化本轮不可变 immutableBaseline 与 expectedEpoch；缺 modeBootId 或非法 modeEpoch 立即同步锁存 writeAndInjectBlocked=true（BASELINE_MODE_MISSING）同时允许独立带围栏撤销与独立记账；对 opUp / 普通同步 / 偏好同步全部入口的每条非 stale 且 watermarkRecorded===true 回执无条件严格校验 (immutableBaseline.modeBootId, expectedEpoch + 1)，任意缺基线、首条跳步、两条间跳步、未递增或换 boot 均先同步锁存阻断后续模式写与注入，且继续完成其余有效义务独立带围栏撤销与记账。\n2. 最终 GET /kv 失败保留前序逐条错误：executeLockedInstanceSync 写模式/注入前最终重读 GET /kv 包裹 try/catch，失败时同步锁存 writeAndInjectBlocked=true、完整保留前序逐条记账错误并追加 KV_READ_FAILED，统一透传至外层 settlementErrors。\n3. 云模式仅 deleted B 结算后消除误报无 SN unrevokedOffline：running.length===0 时先完成 finalizeObligationInKv 结算，再按结算后实际剩余未核销义务与离线实例汇总 unrevokedOffline，已完整核销时不再残留空 SN 占位误触发“1 台离线未撤销”。\n4. 测试深度与进程回收强化：两轮核销与 409/503 模拟网关真实维护每台实例的 hostKeySource / hostKeyGen / hostInjectSeq 状态并严格校验撤销围栏请求体；跨进程锁测试 finally 中对已拉起子进程先 SIGTERM 短等再 SIGKILL 并 await 回收。权限集与上一版本完全一致，零新增权限。",
+  "version": "0.6.0",
+  "releaseNotes": "v0.6.0（极速一步启动对齐 Skill + 极简入手与配置瘦身 + 全量安全闭环，严格 < 1.0.0，零新增权限）：\n1. 零档案智能一步启动与安全闭环：clouddive_up / 状态栏弹层 / 工作台零档案默认开启 autoBootstrap，按严格分页发现与三分类模板核验（confirmed_trusted_clouddive / suspect_untrusted_clouddive / confirmed_non_clouddive）安全决策；CNB 单可信仓自动只读无损接入（adopt-isolated + 显式精确 allow_slugs + 认证后验私 + OID 连续性），CNB 零仓通过 prepare_isolated_new 零 PUT /secrets 建域、模板先行建仓再防碰撞同步密钥后无缝同轮开机；GitHub 已有仓强制人工选密、自动新建零自动 gh secret set 并原子提交 pendingSecretsSync。\n2. 统一出站前置门控与跨 VM 原子代次围栏：抽出共享 assertProfileOutboundAllowed 覆盖 opUp / opStatus / opDoctor / opUiState / handleCardAction / 后台偏好与混合同步；严禁在验私前并行列实例、严禁 CNB 缺分支回填、自动开机默认 noTemplateWrite 不改远端模板；跨 VM _bootstrapPending / _launchPending 原子占位释放锁后再出网并严格校对 opId + generation 防止迟到写覆盖。\n3. 热复用与冷启提速：热复用首探并发 GET /health + GET /status（完整就绪谓词 + sn/repo 身份核验），CNB 冷启并发轮询运行态与构建态并带抖动退避与全流程统一预算；透传 opUp settlementErrors，修正离线 A 义务指 B 的未观测汇总。\n4. 三端极简入手与渐进式披露：抽出共享决策引擎 computeQuickStartDecision（绝不把预选当授权、切后端清旧态、作废迟到响应）；panel / workspace / settings / quick-browser 均提供零档案「一键快速启动」，高频核心项置顶、独立 Vault / AI 覆盖 / 高级密钥 / 半云 AI 折叠并保留原 DOM ID 与零 CLI 净土。权限集与上一版本完全一致，零新增权限。",
   "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 私有仓接入、建仓初始化与登录交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
@@ -290,7 +290,7 @@
   "tools": [
     {
       "name": "clouddive_up",
-      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。",
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案智能一步启动（autoBootstrap，默认 true）：凭已保存的 CNB 凭证自动扫描可信私有仓并无损接入，或零仓自动建私仓并同轮开机；已有档案时按需唤醒或热复用私有云桌面（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键启动。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -314,6 +314,21 @@
             "type": "string",
             "title": "分支",
             "description": "可选：启动分支，默认 main。"
+          },
+          "owner": {
+            "type": "string",
+            "title": "新建目标组织/账号",
+            "description": "可选：零档案自动新建私有仓时指定目标 CNB 组织路径（含子组织）或 GitHub 账号/组织（仅用于建仓，不充当发现过滤）。"
+          },
+          "autoBootstrap": {
+            "type": "boolean",
+            "title": "零档案自动引导",
+            "description": "可选：默认 true；在 0 档案且未指定 profile 时自动安全发现可信私有仓无损接入或安全新建私仓。设为 false 时禁用自动引导。"
+          },
+          "createNew": {
+            "type": "boolean",
+            "title": "零档案新建私有仓",
+            "description": "可选：仅在 0 档案下允许设为 true，显式跳过已有仓复用并安全创建全新私有云桌面仓；已有档案时传入将返回冲突错误。"
           },
           "cpus": {
             "type": "integer",
@@ -702,6 +717,11 @@
             "description": "必填：状态栏弹层发起的动作。"
           },
           "profile": { "type": "string", "title": "档案标识", "description": "目标档案标识。" },
+          "repo": { "type": "string", "title": "私有运行仓", "description": "可选：零档案启动或临时指定私有仓库 slug（owner/repo）。" },
+          "branch": { "type": "string", "title": "分支", "description": "可选：目标分支，默认 main。" },
+          "owner": { "type": "string", "title": "新建目标组织/账号", "description": "可选：action=up 零档案新建私有仓时指定目标组织/账号。" },
+          "autoBootstrap": { "type": "boolean", "title": "零档案自动引导", "description": "可选：action=up 时是否启用零档案自动引导（默认 true）。" },
+          "createNew": { "type": "boolean", "title": "零档案新建私有仓", "description": "可选：action=up 零档案下显式创建全新私有仓。" },
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "后端覆盖", "description": "可选：临时覆盖后端。" },
           "url": { "type": "string", "title": "目标网址", "description": "action=browse 时导航的目标网址。" },
           "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 时目标分辨率。" },

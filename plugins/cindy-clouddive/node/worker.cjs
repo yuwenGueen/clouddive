@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.13).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.6.0).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,8 +29,8 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.13';
-const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
+const PLUGIN_VERSION_DEFAULT = '0.6.0';
+const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope', 'prepare_isolated_new']);
 const WORKER_INSTANCE_ID = crypto.randomUUID();
 const liveInMemoryOpTokens = new Set();
 
@@ -450,6 +450,199 @@ function globMatchesSlug(pattern, slug) {
   return new RegExp(`^${escaped}$`, 'i').test(target);
 }
 
+function isExactAllowedSlug(allowSlugs, slug) {
+  const target = String(slug || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!target || !Array.isArray(allowSlugs) || allowSlugs.length === 0) return false;
+  for (const rawPat of allowSlugs) {
+    const pat = String(rawPat || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!pat || pat.includes('*')) continue;
+    if (pat.toLowerCase() === target) return true;
+  }
+  return false;
+}
+
+function extractStrictCnbVisibilityWorker(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, vis: '', raw: '', invalidType: false };
+  }
+  const hasLevel = Object.prototype.hasOwnProperty.call(data, 'visibility_level') && data.visibility_level !== undefined && data.visibility_level !== null;
+  const hasVis = Object.prototype.hasOwnProperty.call(data, 'visibility') && data.visibility !== undefined && data.visibility !== null;
+  if (!hasLevel && !hasVis) {
+    return { ok: false, vis: '', raw: '', invalidType: false };
+  }
+  const raw = hasLevel ? data.visibility_level : data.visibility;
+  if (typeof raw !== 'string') {
+    return { ok: false, vis: '', raw: '', invalidType: true };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, vis: '', raw: '', invalidType: false };
+  return { ok: true, vis: trimmed.toLowerCase(), raw: trimmed, invalidType: false };
+}
+
+function cnbApiJsonDirect(apiPath, cnbToken, { apiEndpoint = 'https://api.cnb.cool', timeoutMs = 10000 } = {}) {
+  const targetUrl = new URL(apiPath, apiEndpoint);
+  const client = targetUrl.protocol === 'http:' ? http : https;
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.cnb.api+json',
+          Authorization: `Bearer ${cnbToken}`,
+          'User-Agent': `CloudDive-Cindy-Plugin/${PLUGIN_VERSION_DEFAULT}`,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = Number(res.statusCode || 0);
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(makeCodedError('CNB_REDIRECT_REFUSED', `SECURITY REFUSAL: CNB API returned redirect (${status}).`));
+          return;
+        }
+        const chunks = [];
+        let total = 0;
+        let truncated = false;
+        res.on('data', (chunk) => {
+          if (total < MAX_PROXY_RESPONSE_BYTES) {
+            const rem = MAX_PROXY_RESPONSE_BYTES - total;
+            if (chunk.length > rem) truncated = true;
+            const slice = chunk.subarray(0, rem);
+            chunks.push(slice);
+            total += slice.length;
+          } else if (chunk.length > 0) {
+            truncated = true;
+          }
+        });
+        res.on('end', () => {
+          const text = sanitizeSecretText(Buffer.concat(chunks).toString('utf8'), [cnbToken]);
+          let data = null;
+          if (!truncated) {
+            try { data = text ? JSON.parse(text) : null; } catch {}
+          }
+          resolve({ status, data, body: text, truncated });
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(makeCodedError('CNB_API_TIMEOUT', 'CNB API verification request timed out.')));
+    req.on('error', (err) => {
+      reject(makeCodedError(err?.code || 'CNB_API_ERROR', sanitizeSecretText(`CNB API verification failed: ${err.message}`, [cnbToken])));
+    });
+    req.end();
+  });
+}
+
+function extractScalarRepoStableIdWorker(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return '';
+  for (const cand of [data.id, data.repo_id, data.repoId]) {
+    if (typeof cand === 'number' && Number.isSafeInteger(cand) && cand > 0) return String(cand);
+    if (typeof cand === 'string' && cand.trim()) return cand.trim();
+  }
+  return '';
+}
+
+function extractScalarExpectedStableIdWorker(val) {
+  if (typeof val === 'number' && Number.isSafeInteger(val) && val > 0) return String(val);
+  if (typeof val === 'string' && val.trim()) return val.trim();
+  return '';
+}
+
+const EXACT_GIT_HEX_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
+
+function isCnbBusinessErrorPayloadWorker(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const hasNonZeroErrCode =
+    data.errcode !== undefined && data.errcode !== null && data.errcode !== 0 && data.errcode !== '0';
+  const hasNonZeroCode =
+    data.code !== undefined && data.code !== null && data.code !== 0 && data.code !== '0';
+  return Boolean(
+    data.ok === false ||
+      data.success === false ||
+      hasNonZeroErrCode ||
+      hasNonZeroCode ||
+      (typeof data.error === 'string' && data.error.trim().length > 0),
+  );
+}
+
+async function verifyCnbTokenAccountLogin(cnbToken, expectedAccountLogin, { apiEndpoint = 'https://api.cnb.cool', timeoutMs = 10000, requireExpectedLogin = false } = {}) {
+  const expected = String(expectedAccountLogin || '').trim();
+  if (!expected) {
+    if (requireExpectedLogin) {
+      throw makeCodedError(
+        'CNB_ACCOUNT_VERIFY_REQUIRED',
+        'SECURITY REFUSAL: expectedAccountLogin is required for CNB account ownership verification.',
+      );
+    }
+    return { verified: false, login: '' };
+  }
+  const res = await cnbApiJsonDirect('/user', cnbToken, { apiEndpoint, timeoutMs });
+  if (res.status === 401 || res.status === 403) {
+    throw makeCodedError('CNB_AUTH_FAILED', `CNB token verification failed (HTTP ${res.status}).`, -32010);
+  }
+  if (res.status !== 200 || res.truncated || !res.data || typeof res.data !== 'object' || isCnbBusinessErrorPayloadWorker(res.data)) {
+    throw makeCodedError('CNB_ACCOUNT_VERIFY_FAILED', `Failed to verify CNB token account ownership (HTTP ${res.status}${res.truncated ? ' truncated' : ''}).`);
+  }
+  const actual = String(res.data.username || res.data.login || '').trim();
+  if (!actual || actual.toLowerCase() !== expected.toLowerCase()) {
+    throw makeCodedError(
+      'CNB_ACCOUNT_MISMATCH',
+      `SECURITY REFUSAL: CNB Git token belongs to '${actual || '<unknown>'}', not expected account '${expected}'.`,
+    );
+  }
+  return { verified: true, login: actual };
+}
+
+async function verifyCnbAuthenticatedPrivateRepo(
+  repoSlug,
+  cnbToken,
+  { apiEndpoint = 'https://api.cnb.cool', timeoutMs = 10000, expectedRepoStableId = '', fieldLabel = 'secretsRepo' } = {},
+) {
+  const cleanRepo = validateRepoSlug(repoSlug, fieldLabel);
+  const encodedPath = `/${cleanRepo.split('/').map(encodeURIComponent).join('/')}`;
+  const res = await cnbApiJsonDirect(encodedPath, cnbToken, { apiEndpoint, timeoutMs });
+  if (res.status === 401 || res.status === 403) {
+    throw makeCodedError('CNB_AUTH_FAILED', `Authenticated privacy check failed for '${cleanRepo}' (HTTP ${res.status}).`, -32010);
+  }
+  if (res.truncated) {
+    throw makeCodedError(
+      'CNB_API_ERROR',
+      `SECURITY REFUSAL: Authenticated privacy check for CNB repo '${cleanRepo}' response was truncated.`,
+    );
+  }
+  if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
+    throw makeCodedError('REPO_NOT_FOUND', `Authenticated privacy check could not inspect '${cleanRepo}' (HTTP ${res.status}).`);
+  }
+  if (isCnbBusinessErrorPayloadWorker(res.data)) {
+    throw makeCodedError(
+      'CNB_API_ERROR',
+      `SECURITY REFUSAL: Authenticated privacy check for CNB repo '${cleanRepo}' returned HTTP 200 business error payload.`,
+    );
+  }
+  const visCheck = extractStrictCnbVisibilityWorker(res.data);
+  if (!visCheck.ok) {
+    throw makeCodedError(
+      'REPO_VISIBILITY_UNKNOWN',
+      `SECURITY REFUSAL: Authenticated check for CNB repo '${cleanRepo}' returned unknown/invalid visibility.`,
+    );
+  }
+  if (visCheck.vis !== 'private') {
+    throw makeCodedError(
+      'PUBLIC_REPO_REFUSED',
+      `SECURITY REFUSAL: Authenticated check confirmed CNB repo '${cleanRepo}' is not Private (visibility=${visCheck.raw}).`,
+    );
+  }
+  const repoStableId = extractScalarRepoStableIdWorker(res.data);
+  const expId = String(expectedRepoStableId || '').trim();
+  if (expId && (!repoStableId || repoStableId !== expId)) {
+    throw makeCodedError(
+      'REPO_STABLE_ID_MISMATCH',
+      `SECURITY REFUSAL: Authenticated check for CNB repo '${cleanRepo}' stable ID mismatch (expected '${expId}', got '${repoStableId || '<missing>'}').`,
+    );
+  }
+  return { private: true, visibility: visCheck.raw, repoStableId };
+}
+
 function mergeCnbSecretsYaml(existingYaml = '', updates = {}, { allowSlugs = [], isNewFile = false, force = false } = {}) {
   const raw = String(existingYaml || '');
   if (/^(?:---|\.\.\.|['"]allow_slugs['"]\s*:)/m.test(raw)) {
@@ -620,6 +813,175 @@ function mergeCnbSecretsYaml(existingYaml = '', updates = {}, { allowSlugs = [],
 
   const text = lines.join('');
   return { text, changed: changed || text !== raw };
+}
+
+function parseStrictYamlSimpleScalar(rawVal, { allowEmptyQuoted = false } = {}) {
+  const s = String(rawVal || '').trim();
+  if (!s) return { ok: false, value: '' };
+  if (s.startsWith('"')) {
+    const m = /^"((?:[^"\\]|\\.)*)"(?:[ \t]+#.*)?$/.exec(s);
+    if (!m) return { ok: false, value: '' };
+    let val;
+    try {
+      val = JSON.parse(`"${m[1]}"`);
+    } catch {
+      return { ok: false, value: '' };
+    }
+    if (typeof val !== 'string' || (!allowEmptyQuoted && !val.trim())) return { ok: false, value: '' };
+    return { ok: true, value: val };
+  }
+  if (s.startsWith("'")) {
+    const m = /^'((?:[^']|'')*)'(?:[ \t]+#.*)?$/.exec(s);
+    if (!m) return { ok: false, value: '' };
+    const val = m[1].replace(/''/g, "'");
+    if (!allowEmptyQuoted && !val.trim()) return { ok: false, value: '' };
+    return { ok: true, value: val };
+  }
+  // Unquoted plain scalar: forbid YAML anchors/aliases/tags/block-scalars/flow/directives/explicit-keys/quotes/nested-map colons!
+  if (/^[&*!{}>|?:%@`\[\],]/.test(s)) return { ok: false, value: '' };
+  const stripped = s.replace(/[ \t]+#.*$/, '').trim();
+  if (!stripped) return { ok: false, value: '' };
+  if (/^[&*!{}>|?:%@`\[\],]/.test(stripped)) return { ok: false, value: '' };
+  if (/(?:^|[ \t])[&*!{}>|?%@`\[\]]/.test(stripped)) return { ok: false, value: '' };
+  if (/:(?:[ \t]|$)/.test(stripped)) return { ok: false, value: '' };
+  if (/["'\t\r\n]/.test(stripped)) return { ok: false, value: '' };
+  return { ok: true, value: stripped };
+}
+
+function assertExistingSecretsAllowSlugsExact(rawYaml, expectedRunnerRepo) {
+  const raw = String(rawYaml || '');
+  const wantNorm = String(expectedRunnerRepo || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (!wantNorm) {
+    throw makeCodedError('REPO_STABLE_ID_MISSING', 'SECURITY REFUSAL: runnerRepo is required to verify existing allow_slugs.');
+  }
+  // Round 10 P0: Strict full-file line-by-line whitelist root mapping validator!
+  // Every non-blank/non-comment line MUST be EITHER:
+  //   1) A unique simple top-level scalar key-value `^[A-Za-z_][A-Za-z0-9_]*:[ \t]*...$`
+  //      (only `allow_slugs` may accept a single-line flow list `[...]` or indented `- slug` block items); OR
+  //   2) An indented simple sequence item `^[ \t]+-[ \t]+<plain-or-quoted-slug>` immediately following `allow_slugs:`.
+  // Rejects `? allow_slugs`, `: ["acme/other"]`, `---`/`...`, `%YAML`, `<<`, `&`/`*`, `!`, `|`/`>`, `{...}`,
+  // duplicate root keys, or ANY unrecognized line or unexpected indentation -> EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN (0 commits)!
+  const lines = splitLinesKeepEnds(raw);
+  const seenRootKeys = new Set();
+  let allowKeyCount = 0;
+  let inAllowSlugsBlock = false;
+  const parsedSlugs = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const [body] = yamlSplitEol(lines[i]);
+    if (yamlBlankOrComment(body)) continue;
+
+    if (body.startsWith(' ') || body.startsWith('\t')) {
+      if (!inAllowSlugsBlock) {
+        throw makeCodedError(
+          'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+          `SECURITY REFUSAL: Existing CNB secrets file has unexpected indented line ${i + 1} outside allow_slugs block; refusing to update secrets (0 commits).`,
+        );
+      }
+      const im = /^[ \t]+-[ \t]+(.*)$/.exec(body);
+      if (!im) {
+        throw makeCodedError(
+          'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+          `SECURITY REFUSAL: Existing CNB secrets file has invalid indented syntax under allow_slugs at line ${i + 1}; refusing to update secrets (0 commits).`,
+        );
+      }
+      const itemParsed = parseStrictYamlSimpleScalar(im[1], { allowEmptyQuoted: false });
+      if (!itemParsed.ok) {
+        throw makeCodedError(
+          'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+          `SECURITY REFUSAL: Existing CNB secrets file has unsupported/empty allow_slugs item at line ${i + 1}; refusing to update secrets (0 commits).`,
+        );
+      }
+      parsedSlugs.push(itemParsed.value);
+      continue;
+    }
+
+    // Column-0 non-blank/non-comment line: close any prior allow_slugs block and enforce strict root key whitelist!
+    inAllowSlugsBlock = false;
+    const mRoot = /^([A-Za-z_][A-Za-z0-9_]*)[ \t]*:(.*)$/.exec(body);
+    if (!mRoot) {
+      throw makeCodedError(
+        'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+        `SECURITY REFUSAL: Existing CNB secrets file contains unsupported YAML syntax at line ${i + 1} (explicit key '? ...', ': ...', directive, doc marker, quoted/merge key, or non-mapping); refusing to update secrets (0 commits).`,
+      );
+    }
+    const key = mRoot[1];
+    const rest = mRoot[2].trim();
+    if (seenRootKeys.has(key) || (key.toLowerCase() === 'allow_slugs' && allowKeyCount > 0)) {
+      throw makeCodedError(
+        'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+        `SECURITY REFUSAL: Existing CNB secrets file contains duplicate root key '${key}' at line ${i + 1}; refusing to update secrets (0 commits).`,
+      );
+    }
+    seenRootKeys.add(key);
+
+    if (key === 'allow_slugs') {
+      allowKeyCount += 1;
+      if (!rest || rest.startsWith('#')) {
+        inAllowSlugsBlock = true;
+      } else if (rest.startsWith('[')) {
+        const flowM = /^\[([^\]\[\{\}\n]*)\](?:[ \t]*#.*)?$/.exec(rest);
+        if (!flowM) {
+          throw makeCodedError(
+            'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+            `SECURITY REFUSAL: Existing CNB secrets file has malformed or unsupported flow allow_slugs at line ${i + 1}; refusing to update secrets (0 commits).`,
+          );
+        }
+        const inner = flowM[1].trim();
+        if (!inner) {
+          throw makeCodedError(
+            'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+            `SECURITY REFUSAL: Existing CNB secrets file has empty allow_slugs: [] at line ${i + 1}; refusing to update secrets (0 commits).`,
+          );
+        }
+        for (const rawItem of inner.split(',')) {
+          const itemParsed = parseStrictYamlSimpleScalar(rawItem, { allowEmptyQuoted: false });
+          if (!itemParsed.ok) {
+            throw makeCodedError(
+              'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+              `SECURITY REFUSAL: Existing CNB secrets file contains invalid/empty allow_slugs entry at line ${i + 1}; refusing to update secrets (0 commits).`,
+            );
+          }
+          parsedSlugs.push(itemParsed.value);
+        }
+      } else {
+        const singleParsed = parseStrictYamlSimpleScalar(rest, { allowEmptyQuoted: false });
+        if (!singleParsed.ok) {
+          throw makeCodedError(
+            'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+            `SECURITY REFUSAL: Existing CNB secrets file uses unsupported YAML value syntax for allow_slugs at line ${i + 1}; refusing to update secrets (0 commits).`,
+          );
+        }
+        parsedSlugs.push(singleParsed.value);
+      }
+      continue;
+    }
+
+    // All non-allow_slugs root keys MUST be simple single-line scalars (reject anchors &, aliases *, tags !, block scalars |/>, flow maps/lists, or empty nested blocks)
+    const valParsed = parseStrictYamlSimpleScalar(rest, { allowEmptyQuoted: true });
+    if (!valParsed.ok) {
+      throw makeCodedError(
+        'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+        `SECURITY REFUSAL: Existing CNB secrets file uses unsupported YAML value syntax for root key '${key}' at line ${i + 1}; refusing to update secrets (0 commits).`,
+      );
+    }
+  }
+
+  if (allowKeyCount !== 1 || parsedSlugs.length === 0) {
+    throw makeCodedError(
+      'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+      'SECURITY REFUSAL: Existing CNB secrets file is missing explicit allow_slugs (empty/unrestricted); refusing to update secrets (0 commits).',
+    );
+  }
+  for (const slug of parsedSlugs) {
+    const clean = String(slug || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!clean || /[*?\s]/.test(clean) || clean.toLowerCase() !== wantNorm) {
+      throw makeCodedError(
+        'EXISTING_BROAD_ALLOW_SLUGS_FORBIDDEN',
+        `SECURITY REFUSAL: Existing CNB secrets file authorizes wildcard or broader target slug '${clean || '<empty>'}' outside verified runnerRepo '${expectedRunnerRepo}'; refusing to modify or update secrets (0 commits).`,
+      );
+    }
+  }
 }
 
 function readBundledTemplate(name) {
@@ -869,10 +1231,14 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
   const stateTag = validateSingleLine(params?.stateTag || DEFAULT_STATE_TAG, 'stateTag');
   const image = validateSingleLine(params?.image || DEFAULT_CNB_IMAGE, 'image');
   const allowCreateBranch = params?.allowCreateBranch === true;
+  const isNewlyCreatedRepo = params?.isNewlyCreatedRepo === true;
   const remoteUrl = buildCnbRemoteUrl(repo, readTestOverride(params, '_testGitBaseUrl', '', rpcContext));
   const beforePushHook = readTestOverride(params, '_testBeforePush', null, rpcContext);
 
   const files = renderCnbBootstrapFiles({ image, secretsFileUrl, port, stateTag, cpus, resolution });
+  if (isNewlyCreatedRepo) {
+    files['.gitignore'] = '/.clouddive/\n';
+  }
 
   return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
     const exactRef = `refs/heads/${branch}`;
@@ -884,6 +1250,12 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
     const workDir = path.join(tmpRoot, 'repo');
     const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, branch);
     const hasRemoteBranch = Boolean(expectedOldOid);
+    if (isNewlyCreatedRepo && hasRemoteBranch) {
+      throw makeCodedError(
+        'UNEXPECTED_EXISTING_TEMPLATE',
+        `SECURITY REFUSAL: Newly created repo '${repo}' unexpectedly already has branch '${branch}' (${expectedOldOid}); aborting bootstrap without skipping or overwriting.`,
+      );
+    }
     if (hasRemoteBranch) {
       // Exact branch fetch + OID verification: physically prevents cloning a same-named tag or suffix branch!
       fs.mkdirSync(workDir, { recursive: true });
@@ -913,7 +1285,15 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
     const written = [];
     for (const [relPath, content] of Object.entries(files)) {
       const { targetPath: target } = resolveConfinedRepoFile(workDir, relPath);
-      if (hasRemoteBranch && fs.existsSync(target)) continue;
+      if (fs.existsSync(target)) {
+        if (isNewlyCreatedRepo) {
+          throw makeCodedError(
+            'UNEXPECTED_EXISTING_TEMPLATE',
+            `SECURITY REFUSAL: Newly created repo '${repo}' unexpectedly already contains '${relPath}'; aborting bootstrap.`,
+          );
+        }
+        if (hasRemoteBranch) continue;
+      }
       fs.mkdirSync(path.dirname(target), { recursive: true });
       resolveConfinedRepoFile(workDir, relPath);
       fs.writeFileSync(target, content, 'utf8');
@@ -921,7 +1301,14 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
     }
 
     if (written.length === 0) {
-      return { ok: true, repo, branch, written: [], skippedExisting: true };
+      return {
+        ok: true,
+        repo,
+        branch,
+        written: [],
+        skippedExisting: true,
+        gitignoreStatus: isNewlyCreatedRepo ? 'skipped_existing' : 'not_applicable',
+      };
     }
 
     runGit(['add', ...written], { cwd: workDir });
@@ -947,7 +1334,19 @@ function opCnbBootstrapRepo(params, secrets, rpcContext = null) {
       // CAS create-only push: succeeds ONLY if target branch still does not exist on remote!
       runGit(['push', `--force-with-lease=${exactRef}:`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
     }
-    return { ok: true, repo, branch, written, skippedExisting: false };
+    const commitOid = String(runGit(['rev-parse', 'HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
+    const tplProc = runGit(['rev-parse', 'HEAD:.cnb.yml'], { cwd: workDir, check: false });
+    const templateSha = tplProc.status === 0 ? String(tplProc.stdout || '').trim().toLowerCase() : '';
+    return {
+      ok: true,
+      repo,
+      branch,
+      written,
+      skippedExisting: false,
+      commitOid,
+      templateSha,
+      gitignoreStatus: written.includes('.gitignore') ? 'created' : (isNewlyCreatedRepo ? 'skipped_existing' : 'not_applicable'),
+    };
   });
 }
 
@@ -1005,10 +1404,18 @@ function parseCnbSecretsYaml(rawYaml = '') {
   let apiToken = '';
   let archiveKey = '';
   const allowSlugs = [];
+  let allowSlugsKeyCount = 0;
+  let duplicateAllowSlugs = false;
 
   for (let i = 0; i < lines.length; i += 1) {
     const [body] = yamlSplitEol(lines[i]);
     if (yamlBlankOrComment(body) || body.startsWith(' ') || body.startsWith('\t')) continue;
+
+    // P1-2: Reject quoted allow_slugs keys or YAML multi-doc separators in secrets files
+    if (/^(?:---|\.\.\.)(?:\s|$)/.test(body) || /^["']allow_slugs["'][ \t]*:/.test(body)) {
+      duplicateAllowSlugs = true;
+      continue;
+    }
 
     const mTok = /^CLOUDDIVE_API_TOKEN[ \t]*:(.*)$/.exec(body);
     if (mTok && !apiToken) {
@@ -1024,6 +1431,12 @@ function parseCnbSecretsYaml(rawYaml = '') {
     }
     const mAllow = /^allow_slugs[ \t]*:(.*)$/.exec(body);
     if (mAllow) {
+      allowSlugsKeyCount += 1;
+      if (allowSlugsKeyCount > 1) {
+        // P1-2: Duplicate allow_slugs keys MUST NEVER be unioned; Fail-Closed!
+        duplicateAllowSlugs = true;
+        continue;
+      }
       const rest = mAllow[1].trim();
       const flowM = /^\[(.*)\](?:\s*#.*)?$/.exec(rest);
       if (flowM) {
@@ -1049,7 +1462,12 @@ function parseCnbSecretsYaml(rawYaml = '') {
     }
   }
 
-  return { apiToken, archiveKey, allowSlugs };
+  return {
+    apiToken,
+    archiveKey,
+    allowSlugs: duplicateAllowSlugs ? [] : allowSlugs,
+    duplicateAllowSlugs,
+  };
 }
 
 async function readCnbRemoteSecretsFile({
@@ -1057,6 +1475,7 @@ async function readCnbRemoteSecretsFile({
   secretsRepo,
   secretsFile,
   branch = DEFAULT_BRANCH,
+  verifyAuthenticatedPrivacy = false,
   _testGitBaseUrl = '',
   _testApiEndpoint = 'https://api.cnb.cool',
   _testSkipAnonymousCheck = false,
@@ -1065,9 +1484,13 @@ async function readCnbRemoteSecretsFile({
   const cleanFile = validateSecretsFilename(secretsFile || 'clouddive.yml');
   const cleanBranch = validateBranch(branch || DEFAULT_BRANCH);
   const remoteUrl = buildCnbRemoteUrl(cleanRepo, _testGitBaseUrl || '');
+  const apiEndpoint = _testApiEndpoint || 'https://api.cnb.cool';
 
   if (!_testSkipAnonymousCheck) {
-    await verifyCnbAnonymousDenied(cleanRepo, { apiEndpoint: _testApiEndpoint || 'https://api.cnb.cool' });
+    await verifyCnbAnonymousDenied(cleanRepo, { apiEndpoint });
+  }
+  if (verifyAuthenticatedPrivacy) {
+    await verifyCnbAuthenticatedPrivateRepo(cleanRepo, cnbToken, { apiEndpoint });
   }
 
   return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
@@ -1080,7 +1503,18 @@ async function readCnbRemoteSecretsFile({
     const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, cleanBranch);
     const hasRemoteBranch = Boolean(expectedOldOid);
     if (!hasRemoteBranch) {
-      return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
+      return {
+        exists: false,
+        apiToken: '',
+        archiveKey: '',
+        allowSlugs: [],
+        secretsRepo: cleanRepo,
+        secretsFile: cleanFile,
+        branch: cleanBranch,
+        commitOid: '',
+        blobOid: '',
+        secretsOid: '',
+      };
     }
     const workDir = path.join(tmpRoot, 'secrets-ro');
     fs.mkdirSync(workDir, { recursive: true });
@@ -1097,18 +1531,36 @@ async function readCnbRemoteSecretsFile({
     runGit(['checkout', '-B', cleanBranch, expectedOldOid], { cwd: workDir });
     const { targetPath } = resolveConfinedRepoFile(workDir, cleanFile);
     if (!fs.existsSync(targetPath)) {
-      return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
+      return {
+        exists: false,
+        apiToken: '',
+        archiveKey: '',
+        allowSlugs: [],
+        secretsRepo: cleanRepo,
+        secretsFile: cleanFile,
+        branch: cleanBranch,
+        commitOid: fetchedOid,
+        blobOid: '',
+        secretsOid: '',
+      };
     }
     const raw = fs.readFileSync(targetPath, 'utf8');
+    const blobProc = runGit(['rev-parse', `HEAD:${cleanFile}`], { cwd: workDir, check: false });
+    const blobOid = blobProc.status === 0 ? String(blobProc.stdout || '').trim().toLowerCase() : '';
+    const secretsOid = blobOid ? `${fetchedOid}:${blobOid}` : fetchedOid;
     const parsed = parseCnbSecretsYaml(raw);
     return {
       exists: true,
       apiToken: parsed.apiToken,
       archiveKey: parsed.archiveKey,
       allowSlugs: parsed.allowSlugs,
+      duplicateAllowSlugs: Boolean(parsed.duplicateAllowSlugs),
       secretsRepo: cleanRepo,
       secretsFile: cleanFile,
       branch: cleanBranch,
+      commitOid: fetchedOid,
+      blobOid,
+      secretsOid,
     };
   });
 }
@@ -1126,22 +1578,38 @@ async function opCnbInspectRemoteSecrets(params, secrets, rpcContext = null) {
   const localGatewayToken = String(secrets?.gateway_sync_token || '').trim();
   const localArchiveKey = String(secrets?.archive_key || '').trim();
   const runnerRepo = params?.repo ? validateRepoSlug(params.repo, 'repo') : '';
+  const requireExplicitAllowSlug = params?.requireExplicitAllowSlug === true;
+  const verifyAuthenticatedPrivacy = params?.verifyAuthenticatedPrivacy === true;
+  const apiEndpoint = readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext);
+
+  if (params?.expectedAccountLogin || verifyAuthenticatedPrivacy) {
+    await verifyCnbTokenAccountLogin(cnbToken, params?.expectedAccountLogin, {
+      apiEndpoint,
+      requireExpectedLogin: verifyAuthenticatedPrivacy,
+    });
+  }
 
   const info = await readCnbRemoteSecretsFile({
     cnbToken,
     secretsRepo: params?.secretsRepo,
     secretsFile: params?.secretsFile || 'clouddive.yml',
     branch: params?.branch || DEFAULT_BRANCH,
+    verifyAuthenticatedPrivacy,
     _testGitBaseUrl: readTestOverride(params, '_testGitBaseUrl', '', rpcContext),
-    _testApiEndpoint: readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext),
+    _testApiEndpoint: apiEndpoint,
     _testSkipAnonymousCheck: Boolean(readTestOverride(params, '_testSkipAnonymousCheck', false, rpcContext)),
   });
 
   const hasApiToken = Boolean(info.apiToken && info.apiToken.length >= 16);
   const hasArchiveKey = Boolean(info.archiveKey && info.archiveKey.length >= 16);
-  const repoAllowed = runnerRepo
-    ? info.allowSlugs.length === 0 || info.allowSlugs.some((pat) => globMatchesSlug(pat, runnerRepo))
-    : true;
+  const duplicateAllowSlugs = Boolean(info.duplicateAllowSlugs);
+  const repoAllowed = duplicateAllowSlugs
+    ? false
+    : requireExplicitAllowSlug
+      ? Boolean(runnerRepo && isExactAllowedSlug(info.allowSlugs, runnerRepo))
+      : runnerRepo
+        ? info.allowSlugs.length === 0 || info.allowSlugs.some((pat) => globMatchesSlug(pat, runnerRepo))
+        : true;
 
   // Strictly redacted return: ONLY booleans, 8-char SHA-256 hex fingerprints, and non-secret metadata.
   return {
@@ -1159,7 +1627,12 @@ async function opCnbInspectRemoteSecrets(params, secrets, rpcContext = null) {
     localArchiveKeyPresent: Boolean(localArchiveKey && localArchiveKey.length >= 16),
     matchesLocalArchiveKey: Boolean(hasArchiveKey && localArchiveKey && constantTimeEqualSecrets(info.archiveKey, localArchiveKey)),
     allowSlugs: info.allowSlugs,
+    duplicateAllowSlugs,
     repoAllowed,
+    requireExplicitAllowSlug,
+    secretsOid: info.secretsOid || '',
+    commitOid: info.commitOid || '',
+    blobOid: info.blobOid || '',
   };
 }
 
@@ -1174,14 +1647,28 @@ async function opCnbAdoptRemoteSecretsToScope(params, secrets, rpcContext = null
   }
   const targetScope = vaultProvider.validateVaultScope(params?.targetScope || params?.scope, { allowDefault: false });
   const mode = params?.mode === 'local-http' ? 'local-http' : 'file-encrypted';
+  const runnerRepo = params?.repo ? validateRepoSlug(params.repo, 'repo') : '';
+  const requireExplicitAllowSlug = params?.requireExplicitAllowSlug === true;
+  const requireArchiveKey = params?.requireArchiveKey === true;
+  const verifyAuthenticatedPrivacy = params?.verifyAuthenticatedPrivacy === true;
+  const expectedSecretsOid = typeof params?.expectedSecretsOid === 'string' ? params.expectedSecretsOid.trim() : '';
+  const apiEndpoint = readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext);
+
+  if (params?.expectedAccountLogin || verifyAuthenticatedPrivacy) {
+    await verifyCnbTokenAccountLogin(cnbToken, params?.expectedAccountLogin, {
+      apiEndpoint,
+      requireExpectedLogin: verifyAuthenticatedPrivacy,
+    });
+  }
 
   const info = await readCnbRemoteSecretsFile({
     cnbToken,
     secretsRepo: params?.secretsRepo,
     secretsFile: params?.secretsFile || 'clouddive.yml',
     branch: params?.branch || DEFAULT_BRANCH,
+    verifyAuthenticatedPrivacy,
     _testGitBaseUrl: readTestOverride(params, '_testGitBaseUrl', '', rpcContext),
-    _testApiEndpoint: readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext),
+    _testApiEndpoint: apiEndpoint,
     _testSkipAnonymousCheck: Boolean(readTestOverride(params, '_testSkipAnonymousCheck', false, rpcContext)),
   });
 
@@ -1191,6 +1678,29 @@ async function opCnbAdoptRemoteSecretsToScope(params, secrets, rpcContext = null
       `Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' does not exist.`,
     );
   }
+  if (info.duplicateAllowSlugs === true) {
+    throw makeCodedError(
+      'DUPLICATE_ALLOW_SLUGS_FORBIDDEN',
+      `SECURITY REFUSAL: Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' contains duplicate allow_slugs keys; refusing adoption.`,
+    );
+  }
+  if (expectedSecretsOid && (!info.secretsOid || info.secretsOid !== expectedSecretsOid)) {
+    throw makeCodedError(
+      'REMOTE_SECRETS_OID_MISMATCH',
+      `SECURITY REFUSAL: Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' changed between inspect and adopt (expected OID '${expectedSecretsOid}', got '${info.secretsOid || '<missing>'}').`,
+    );
+  }
+  const repoAllowed = requireExplicitAllowSlug
+    ? Boolean(runnerRepo && isExactAllowedSlug(info.allowSlugs, runnerRepo))
+    : Boolean(runnerRepo && isRepoAllowedBySlugs(info.allowSlugs, runnerRepo));
+  if (requireExplicitAllowSlug) {
+    if (!repoAllowed) {
+      throw makeCodedError(
+        'REMOTE_SECRETS_REPO_NOT_ALLOWED',
+        `SECURITY REFUSAL: Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' allow_slugs does not contain an explicit exact match for '${runnerRepo || '<missing>'}'.`,
+      );
+    }
+  }
   if (!info.apiToken || info.apiToken.length < 16) {
     throw makeCodedError(
       'REMOTE_API_TOKEN_MISSING',
@@ -1199,6 +1709,13 @@ async function opCnbAdoptRemoteSecretsToScope(params, secrets, rpcContext = null
   }
 
   const hasArchiveKey = Boolean(info.archiveKey && info.archiveKey.length >= 16);
+  if (requireArchiveKey && !hasArchiveKey) {
+    throw makeCodedError(
+      'REMOTE_ARCHIVE_KEY_MISSING',
+      `SECURITY REFUSAL: Remote CNB secrets file '${info.secretsRepo}/${info.secretsFile}' is missing a valid CLOUDDIVE_ARCHIVE_KEY (>=16 chars); refusing automatic adoption.`,
+    );
+  }
+
   const initialSecrets = {
     cnb_token: cnbToken,
     clouddive_api_token: info.apiToken,
@@ -1235,11 +1752,101 @@ async function opCnbAdoptRemoteSecretsToScope(params, secrets, rpcContext = null
     secretsRepo: info.secretsRepo,
     secretsFile: info.secretsFile,
     branch: info.branch,
+    secretsOid: info.secretsOid || '',
+    repoAllowed,
     hasCnbToken: true,
     hasApiToken: true,
     hasArchiveKey,
     apiTokenFingerprint: sha256Fingerprint8(info.apiToken),
     archiveKeyFingerprint: hasArchiveKey ? sha256Fingerprint8(info.archiveKey) : '',
+  };
+}
+
+async function opCnbPrepareIsolatedNew(params, secrets, rpcContext = null) {
+  const cnbToken = String(secrets?.cnb_git_token || '').trim();
+  if (!cnbToken) {
+    throw makeCodedError(
+      'CNB_TOKEN_MISSING',
+      'CNB Git token (cnb_git_token) is missing. Re-save your CNB Token in CloudDive Settings first.',
+      -32010,
+    );
+  }
+  const targetScope = vaultProvider.validateVaultScope(params?.targetScope || params?.scope, { allowDefault: false });
+  const ownerProfileId = String(params?.ownerProfileId || '').trim().slice(0, 64);
+  if (!ownerProfileId) {
+    throw makeCodedError('INVALID_ARGUMENT', 'prepare_isolated_new requires non-empty ownerProfileId.');
+  }
+  const boundRepo = validateRepoSlug(params?.repo || params?.boundRepo, 'repo');
+  const targetBranch = validateBranch(params?.branch || params?.targetBranch || DEFAULT_BRANCH);
+  const secretsRepo = validateRepoSlug(params?.secretsRepo, 'secretsRepo');
+  const secretsBranch = validateBranch(params?.secretsBranch || DEFAULT_BRANCH);
+  const secretsFile = validateSecretsFilename(params?.secretsFile || 'clouddive.yml');
+  const apiEndpoint = readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext);
+
+  // P0-2: prepare_isolated_new ALWAYS enforces non-empty expectedAccountLogin and verifies token ownership!
+  await verifyCnbTokenAccountLogin(cnbToken, params?.expectedAccountLogin, {
+    apiEndpoint,
+    requireExpectedLogin: true,
+  });
+
+  const generatedApiToken = crypto.randomBytes(32).toString('base64url');
+  const generatedArchiveKey = crypto.randomBytes(32).toString('base64url');
+  const initialSecrets = {
+    cnb_token: cnbToken,
+    clouddive_api_token: generatedApiToken,
+    archive_key: generatedArchiveKey,
+  };
+
+  let initRes;
+  try {
+    initRes = await vaultProvider.initVaultScope({
+      pluginHome: readTestOverride(params, '_testPluginHome', undefined, rpcContext) || params?.pluginHome,
+      scope: targetScope,
+      mode: 'file-encrypted',
+      ownerProfileId,
+      createOnly: true,
+      allowOverwrite: false,
+      initJournal: {
+        ownerProfileId,
+        boundBackend: 'cnb',
+        boundRepo,
+        repoStableId: '',
+        repoExistsNow: false,
+        runnerRepoCreateState: 'pending_create',
+        remoteSideEffectOccurred: false,
+        createdRunnerRepo: false,
+        allowArchiveKeyInit: false,
+        targetBranch,
+        emptyRepoConfirmed: true,
+        secretsRepo,
+        secretsBranch,
+        secretsFile,
+      },
+      initialSecrets,
+      pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+    });
+  } catch (err) {
+    const safeMsg = sanitizeSecretText(err instanceof Error ? err.message : String(err), [cnbToken, generatedApiToken, generatedArchiveKey]);
+    throw makeCodedError(err?.code || 'VAULT_INIT_FAILED', safeMsg);
+  }
+
+  return {
+    ok: true,
+    prepared: true,
+    scope: targetScope,
+    vaultScope: targetScope,
+    provider: 'local-vault',
+    mode: 'file-encrypted',
+    ownerProfileId,
+    initOpId: String(initRes?.initOpId || ''),
+    generation: Number.isSafeInteger(initRes?.generation) ? initRes.generation : 1,
+    leaseToken: String(initRes?.leaseToken || ''),
+    journal: initRes?.journal || null,
+    hasCnbToken: true,
+    hasApiToken: true,
+    hasArchiveKey: true,
+    apiTokenFingerprint: sha256Fingerprint8(generatedApiToken),
+    archiveKeyFingerprint: sha256Fingerprint8(generatedArchiveKey),
   };
 }
 
@@ -1270,16 +1877,101 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
   const secretsRepo = validateRepoSlug(params?.secretsRepo, 'secretsRepo');
   const secretsFile = validateSecretsFilename(params?.secretsFile || 'clouddive.yml');
   const branch = validateBranch(params?.branch || DEFAULT_BRANCH);
-  const allowSlugs = Array.isArray(params?.allowSlugs)
-    ? params.allowSlugs.map((s) => String(s || '').trim()).filter(Boolean)
-    : [];
+  // Round 9 P0: Strictly validate requested allowSlugs (no wildcards */?, no blank/non-string entries, deduplicated exact repo slugs)
+  if (params?.allowSlugs !== undefined && !Array.isArray(params.allowSlugs)) {
+    throw makeCodedError('INVALID_ALLOW_SLUGS', 'SECURITY REFUSAL: allowSlugs must be an array of exact repository slugs.');
+  }
+  const rawAllowSlugs = Array.isArray(params?.allowSlugs) ? params.allowSlugs : [];
+  const allowSlugs = [];
+  const allowSlugsLower = new Set();
+  for (const rawItem of rawAllowSlugs) {
+    if (typeof rawItem !== 'string' || !rawItem.trim()) {
+      throw makeCodedError('INVALID_ALLOW_SLUGS', 'SECURITY REFUSAL: allowSlugs must not contain empty or non-string entries.');
+    }
+    const cleanSlug = rawItem.trim().replace(/^\/+|\/+$/g, '');
+    if (/[*?\s]/.test(cleanSlug)) {
+      throw makeCodedError(
+        'UNVERIFIED_ALLOW_SLUG',
+        `SECURITY REFUSAL: Wildcard or whitespace allow_slug '${cleanSlug}' is forbidden in cnb/sync_secrets (0 commits).`,
+      );
+    }
+    let validatedSlug;
+    try {
+      validatedSlug = validateRepoSlug(cleanSlug, 'allowSlugs');
+    } catch (err) {
+      throw makeCodedError('INVALID_ALLOW_SLUGS', err?.message || `Invalid allow_slug '${cleanSlug}'.`);
+    }
+    const low = validatedSlug.toLowerCase();
+    if (!allowSlugsLower.has(low)) {
+      allowSlugsLower.add(low);
+      allowSlugs.push(validatedSlug);
+    }
+  }
   const force = Boolean(params?.force);
+  const createOnlySecretsFile = params?.createOnlySecretsFile === true;
+  const verifyAuthenticatedPrivacy = params?.verifyAuthenticatedPrivacy === true;
+  const expectedSecretsRepoStableId = extractScalarExpectedStableIdWorker(params?.expectedSecretsRepoStableId);
+  const runnerRepo = params?.runnerRepo ? validateRepoSlug(params.runnerRepo, 'runnerRepo') : '';
+  const runnerBranch = params?.runnerBranch ? validateBranch(params.runnerBranch) : DEFAULT_BRANCH;
+  const expectedRunnerRepoStableId = extractScalarExpectedStableIdWorker(params?.expectedRunnerRepoStableId);
+  const expectedRunnerCommitOid = typeof params?.expectedRunnerCommitOid === 'string' ? params.expectedRunnerCommitOid.trim().toLowerCase() : '';
   const skipAnon = Boolean(readTestOverride(params, '_testSkipAnonymousCheck', false, rpcContext));
+  const apiEndpoint = readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext);
+  const gitBaseOverride = readTestOverride(params, '_testGitBaseUrl', '', rpcContext);
   const beforePushHook = readTestOverride(params, '_testBeforePush', null, rpcContext);
-  const remoteUrl = buildCnbRemoteUrl(secretsRepo, readTestOverride(params, '_testGitBaseUrl', '', rpcContext));
+  const remoteUrl = buildCnbRemoteUrl(secretsRepo, gitBaseOverride);
 
+  // Round 8 P0 & Round 9 P0: Single-repo sync MUST bind exact non-empty runnerRepo + scalar expectedRunnerRepoStableId
+  // AND requested allowSlugs deduplicated/normalized MUST equal exact [runnerRepo] (0 wildcards, 0 foreign/extra targets)!
+  const hasAuthorizedTargetRepo = Boolean(runnerRepo || allowSlugs.length > 0);
+  if (hasAuthorizedTargetRepo) {
+    if (!runnerRepo || !expectedRunnerRepoStableId) {
+      throw makeCodedError(
+        'REPO_STABLE_ID_MISSING',
+        `SECURITY REFUSAL: cnb/sync_secrets requires non-empty runnerRepo and scalar expectedRunnerRepoStableId when authorizing target repo(s) (runnerRepo='${runnerRepo || '<missing>'}', allowSlugs=${allowSlugs.length}); refusing secret commit.`,
+      );
+    }
+    if (allowSlugs.length === 0) {
+      throw makeCodedError(
+        'INVALID_ALLOW_SLUGS',
+        `SECURITY REFUSAL: cnb/sync_secrets requires explicit allowSlugs=[runnerRepo] ('${runnerRepo}'); refusing empty allowSlugs (0 commits).`,
+      );
+    }
+    if (allowSlugs.length !== 1 || allowSlugs[0].toLowerCase() !== runnerRepo.toLowerCase()) {
+      throw makeCodedError(
+        'UNVERIFIED_ALLOW_SLUG',
+        `SECURITY REFUSAL: cnb/sync_secrets allowSlugs (${JSON.stringify(allowSlugs)}) MUST exactly equal verified [runnerRepo] ('${runnerRepo}'); refusing foreign/extra authorization (0 commits).`,
+      );
+    }
+  } else {
+    throw makeCodedError(
+      'INVALID_ALLOW_SLUGS',
+      'SECURITY REFUSAL: cnb/sync_secrets requires explicit runnerRepo and matching allowSlugs=[runnerRepo] (0 commits).',
+    );
+  }
   if (!skipAnon) {
-    await verifyCnbAnonymousDenied(secretsRepo, { apiEndpoint: readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext) });
+    await verifyCnbAnonymousDenied(secretsRepo, { apiEndpoint });
+  }
+  // P0-4, Round 7 P0-1 & Round 8 P0: Authenticated private visibility + scalar repoStableId check on secretsRepo and target runnerRepo!
+  if (!skipAnon || verifyAuthenticatedPrivacy || expectedSecretsRepoStableId) {
+    await verifyCnbAuthenticatedPrivateRepo(secretsRepo, cnbToken, {
+      apiEndpoint,
+      expectedRepoStableId: expectedSecretsRepoStableId,
+      fieldLabel: 'secretsRepo',
+    });
+  }
+  if (hasAuthorizedTargetRepo) {
+    await verifyCnbAuthenticatedPrivateRepo(runnerRepo, cnbToken, {
+      apiEndpoint,
+      expectedRepoStableId: expectedRunnerRepoStableId,
+      fieldLabel: 'runnerRepo',
+    });
+  }
+  if (params?.expectedAccountLogin) {
+    await verifyCnbTokenAccountLogin(cnbToken, params.expectedAccountLogin, {
+      apiEndpoint,
+      requireExpectedLogin: true,
+    });
   }
 
   // When apiTokenOnly is true, NEVER touch CLOUDDIVE_ARCHIVE_KEY so existing encrypted archives remain readable.
@@ -1288,6 +1980,31 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
     : { CLOUDDIVE_API_TOKEN: apiToken, CLOUDDIVE_ARCHIVE_KEY: archiveKey };
 
   return withCnbGitSession({ cnbToken, secretValues: [apiToken, archiveKey].filter(Boolean) }, ({ tmpRoot, runGit }) => {
+    // P0-4 & P1-1: Verify runner repo HEAD commitOid was not replaced before granting secrets access!
+    // NEVER allow omitting or using non-40/64-hex expectedRunnerCommitOid on createOnlySecretsFile or verifyAuthenticatedPrivacy!
+    const requireHeadVerify = Boolean(createOnlySecretsFile || verifyAuthenticatedPrivacy || expectedRunnerCommitOid);
+    if (requireHeadVerify) {
+      if (!runnerRepo || !expectedRunnerCommitOid || !EXACT_GIT_HEX_OID_RE.test(expectedRunnerCommitOid)) {
+        throw makeCodedError(
+          'RUNNER_TEMPLATE_DRIFT',
+          `SECURITY REFUSAL: Runner commit OID verification is mandatory before granting secrets (runnerRepo='${runnerRepo || '<missing>'}', expectedRunnerCommitOid='${expectedRunnerCommitOid ? `${expectedRunnerCommitOid.length} chars` : '<missing>'}').`,
+        );
+      }
+      const runnerRemoteUrl = buildCnbRemoteUrl(runnerRepo, gitBaseOverride);
+      const runnerExactRef = `refs/heads/${runnerBranch}`;
+      const rLs = runGit(['ls-remote', '--heads', runnerRemoteUrl, runnerExactRef], { check: false });
+      if (rLs.status !== 0) {
+        const detail = sanitizeSecretText(String(rLs.stderr || rLs.stdout || '').trim().slice(0, 260), [cnbToken, apiToken, archiveKey]);
+        throw makeCodedError('RUNNER_TEMPLATE_DRIFT', `Failed to verify runner repo '${runnerRepo}' commit continuity before granting secrets: ${detail}`);
+      }
+      const liveRunnerOid = findExactRemoteHeadOid(rLs.stdout, runnerBranch);
+      if (!liveRunnerOid || liveRunnerOid !== expectedRunnerCommitOid) {
+        throw makeCodedError(
+          'RUNNER_TEMPLATE_DRIFT',
+          `SECURITY REFUSAL: Runner repo '${runnerRepo}' (${runnerBranch}) HEAD OID drifted before secret grant (expected '${expectedRunnerCommitOid}', got '${liveRunnerOid || '<missing>'}').`,
+        );
+      }
+    }
     const exactRef = `refs/heads/${branch}`;
     const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
     if (lsProc.status !== 0) {
@@ -1319,16 +2036,31 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
 
     const { targetPath } = resolveConfinedRepoFile(workDir, secretsFile);
     const existed = fs.existsSync(targetPath);
+    if (createOnlySecretsFile && existed) {
+      throw makeCodedError(
+        'SECRETS_FILE_ALREADY_EXISTS',
+        `SECURITY REFUSAL: CNB secrets file '${secretsRepo}/${secretsFile}' already exists and createOnlySecretsFile=true forbids merging or overwriting.`,
+      );
+    }
     const existingRaw = existed ? fs.readFileSync(targetPath, 'utf8') : '';
+    // Round 9 P0: Before merging or updating secrets on an existing file, verify its existing allow_slugs is strictly exact [runnerRepo]
+    // (reject duplicate allow_slugs, wildcards like acme/*, empty allow_slugs, or any extra/foreign repo -> 0 commits, 0 pushes)!
+    if (existed) {
+      assertExistingSecretsAllowSlugsExact(existingRaw, runnerRepo);
+    }
     const merged = mergeCnbSecretsYaml(existingRaw, updates, {
       allowSlugs,
       isNewFile: !existed,
       force,
     });
+    // Belt-and-suspenders post-merge verification before any write/commit/push!
+    assertExistingSecretsAllowSlugsExact(merged.text, runnerRepo);
     if (!merged.changed) {
       return {
         ok: true,
         synced: true,
+        apiTokenSynced: true,
+        archiveKeySynced: !apiTokenOnly,
         updated: false,
         created: false,
         apiTokenOnly,
@@ -1366,6 +2098,8 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
     return {
       ok: true,
       synced: true,
+      apiTokenSynced: true,
+      archiveKeySynced: !apiTokenOnly,
       updated: true,
       created: !existed,
       apiTokenOnly,
@@ -1390,6 +2124,10 @@ function opCnbPatchSpec(params, secrets, rpcContext = null) {
   const resolution = params?.resolution !== undefined && params?.resolution !== null && String(params.resolution).trim() !== ''
     ? validateResolution(params.resolution)
     : null;
+  const rawExpectedSha = typeof params?.expectedTemplateSha === 'string' ? params.expectedTemplateSha.trim().toLowerCase() : '';
+  if (rawExpectedSha && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(rawExpectedSha)) {
+    throw makeCodedError('INVALID_EXPECTED_TEMPLATE_SHA', `Invalid expectedTemplateSha '${rawExpectedSha}'.`);
+  }
   if (cpus === null && resolution === null) {
     return { ok: true, updated: false, changes: [], file: '.cnb.yml' };
   }
@@ -1400,12 +2138,34 @@ function opCnbPatchSpec(params, secrets, rpcContext = null) {
     runGit(['clone', '--depth', '1', '--branch', branch, '--single-branch', remoteUrl, workDir]);
     const { targetPath: cnbPath } = resolveConfinedRepoFile(workDir, '.cnb.yml');
     if (!fs.existsSync(cnbPath)) {
+      if (rawExpectedSha) {
+        throw makeCodedError(
+          'REPO_TEMPLATE_DRIFT',
+          `SECURITY REFUSAL (REPO_TEMPLATE_DRIFT): .cnb.yml missing in '${repo}' (branch '${branch}') while bound to '${rawExpectedSha}'; aborted with 0 commits and 0 pushes.`,
+        );
+      }
       throw new Error(`Cannot update .cnb.yml in '${repo}' (branch '${branch}'): file not found.`);
+    }
+    const oldTplProc = runGit(['rev-parse', 'HEAD:.cnb.yml'], { cwd: workDir, check: false });
+    const actualOldSha = oldTplProc && oldTplProc.status === 0 ? String(oldTplProc.stdout || '').trim().toLowerCase() : '';
+    const validOldSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(actualOldSha) ? actualOldSha : '';
+    // P0-4: Verify actual cloned HEAD:.cnb.yml blob SHA against expectedTemplateSha BEFORE mutating/committing/pushing!
+    if (rawExpectedSha && (!validOldSha || validOldSha !== rawExpectedSha)) {
+      throw makeCodedError(
+        'REPO_TEMPLATE_DRIFT',
+        `SECURITY REFUSAL (REPO_TEMPLATE_DRIFT): .cnb.yml blob SHA drifted before spec patch (expected '${rawExpectedSha}', actual '${validOldSha || '<missing>'}'); aborted with 0 commits and 0 pushes.`,
+      );
     }
     const curText = fs.readFileSync(cnbPath, 'utf8');
     const patched = patchCnbYamlSpec(curText, { cpus, resolution });
     if (patched.changes.length === 0 || patched.text === curText) {
-      return { ok: true, updated: false, changes: [], file: '.cnb.yml' };
+      return {
+        ok: true,
+        updated: false,
+        changes: [],
+        file: '.cnb.yml',
+        ...(validOldSha ? { templateSha: validOldSha } : {}),
+      };
     }
     resolveConfinedRepoFile(workDir, '.cnb.yml');
     fs.writeFileSync(cnbPath, patched.text, 'utf8');
@@ -1424,16 +2184,39 @@ function opCnbPatchSpec(params, secrets, rpcContext = null) {
       { cwd: workDir },
     );
     runGit(['push', 'origin', `HEAD:${branch}`], { cwd: workDir });
-    return { ok: true, updated: true, changes: patched.changes, file: '.cnb.yml' };
+    const tplProc = runGit(['rev-parse', 'HEAD:.cnb.yml'], { cwd: workDir, check: false });
+    const rawSha = tplProc && tplProc.status === 0 ? String(tplProc.stdout || '').trim().toLowerCase() : '';
+    const templateSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(rawSha) ? rawSha : '';
+    return {
+      ok: true,
+      updated: true,
+      changes: patched.changes,
+      file: '.cnb.yml',
+      ...(templateSha ? { templateSha } : {}),
+    };
   });
 }
 
 function opGithubSyncSecrets(params, secrets, rpcContext = null) {
   const repo = validateRepoSlug(params?.repo, 'repo');
   const apiTokenOnly = resolveSyncApiTokenOnly(params);
+  // P0-6: Unconditionally forbid non-atomic `gh secret set CLOUDDIVE_ARCHIVE_KEY` at the Worker layer!
+  if (!apiTokenOnly || params?.allowArchiveKeyWrite === true) {
+    throw makeCodedError(
+      'GITHUB_ARCHIVE_KEY_AUTO_WRITE_FORBIDDEN',
+      'SECURITY REFUSAL: GitHub Secrets API lacks atomic create-only guarantees; automatic `gh secret set CLOUDDIVE_ARCHIVE_KEY` is physically disabled in Worker. Configure CLOUDDIVE_ARCHIVE_KEY manually in GitHub Codespaces Secrets.',
+    );
+  }
   const apiToken = String(secrets?.gateway_sync_token || '').trim();
-  const archiveKey = apiTokenOnly ? '' : String(secrets?.archive_key || '').trim();
   const ghPat = String(secrets?.github_sync_pat || '').trim();
+  const expectedAccountLogin = typeof params?.expectedAccountLogin === 'string' ? params.expectedAccountLogin.trim() : '';
+  const expectedRepoStableId = extractScalarExpectedStableIdWorker(params?.expectedRepoStableId);
+  if (!expectedRepoStableId) {
+    throw makeCodedError(
+      'REPO_STABLE_ID_MISSING',
+      `SECURITY REFUSAL: github/sync_secrets requires a non-empty scalar expectedRepoStableId for '${repo}'; refusing to sync secrets (0 writes).`,
+    );
+  }
   const isolatedScope =
     params?.vaultScope && String(params.vaultScope).trim() && String(params.vaultScope).trim() !== vaultProvider.DEFAULT_VAULT_SCOPE
       ? vaultProvider.validateVaultScope(params.vaultScope, { allowDefault: false })
@@ -1445,13 +2228,6 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
       isolatedScope
         ? `Isolated vault scope '${isolatedScope}' is missing valid clouddive_api_token (>=16 chars).`
         : 'CloudDive gateway token (gateway_sync_token) is missing or shorter than 16 chars.',
-    );
-  }
-  if (!apiTokenOnly && (!archiveKey || archiveKey.length < 16)) {
-    throw new Error(
-      isolatedScope
-        ? `Isolated vault scope '${isolatedScope}' is missing valid archive_key (>=16 chars).`
-        : 'CloudDive archive key (archive_key) is missing or shorter than 16 chars.',
     );
   }
   if (isolatedScope && !ghPat) {
@@ -1466,24 +2242,25 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
   const ghBin = rawTestGhBin === null || rawTestGhBin === '__NONE__'
     ? ''
     : (rawTestGhBin || findExecutableOnPath('gh'));
-  // When apiTokenOnly is true, NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!
-  const pairs = apiTokenOnly
-    ? [['CLOUDDIVE_API_TOKEN', apiToken]]
-    : [
-        ['CLOUDDIVE_API_TOKEN', apiToken],
-        ['CLOUDDIVE_ARCHIVE_KEY', archiveKey],
-      ];
+  // Strictly CLOUDDIVE_API_TOKEN only — CLOUDDIVE_ARCHIVE_KEY is NEVER sent to `gh secret set`.
+  const pairs = [['CLOUDDIVE_API_TOKEN', apiToken]];
 
   if (!ghBin) {
     return {
       ok: true,
       synced: false,
+      apiTokenSynced: false,
+      archiveKeySynced: false,
       status: 'manual_sync_required',
-      apiTokenOnly,
+      apiTokenOnly: true,
       touchedArchiveKey: false,
       needsManualSecrets: true,
       secretsUrl,
       syncedNames: [],
+      items: {
+        apiToken: 'manual_sync_required',
+        archiveKey: 'manual_required',
+      },
       results: pairs.map(([name]) => ({ name, synced: false, status: 'manual_sync_required' })),
       reason: 'gh CLI not found on PATH',
     };
@@ -1502,13 +2279,51 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
     childEnv.GH_TOKEN = ghPat;
     childEnv.GITHUB_TOKEN = ghPat;
   }
-  const allSecrets = [apiToken, archiveKey, ghPat].filter(Boolean);
+  const allSecrets = [apiToken, ghPat].filter(Boolean);
   const syncedNames = [];
   const results = [];
   const failureReasons = [];
+  const items = {
+    apiToken: 'pending',
+    archiveKey: 'manual_required',
+  };
 
   try {
+    if (expectedAccountLogin) {
+      const uProc = spawnSync(ghBin, ['api', '/user'], { env: childEnv, encoding: 'utf8', timeout: 15000 });
+      if (uProc.error || uProc.status !== 0) {
+        throw makeCodedError('GITHUB_AUTH_FAILED', `gh CLI identity check failed before syncing secrets.`);
+      }
+      let uJson = null;
+      try { uJson = JSON.parse(String(uProc.stdout || '')); } catch {}
+      const ghLogin = String(uJson?.login || '').trim();
+      if (!ghLogin || ghLogin.toLowerCase() !== expectedAccountLogin.toLowerCase()) {
+        throw makeCodedError(
+          'GITHUB_ACCOUNT_MISMATCH',
+          `SECURITY REFUSAL: gh CLI is authenticated as '${ghLogin || '<unknown>'}', not expected account '${expectedAccountLogin}'.`,
+        );
+      }
+    }
+    // Round 8 P0: Unconditionally verify live GitHub repository privacy & scalar repoStableId BEFORE any `gh secret set`!
+    const rProc = spawnSync(ghBin, ['api', `/repos/${repo}`], { env: childEnv, encoding: 'utf8', timeout: 15000 });
+    if (rProc.error || rProc.status !== 0) {
+      throw makeCodedError('REPO_IDENTITY_UNVERIFIED', `gh CLI failed to verify repository '${repo}' before syncing secrets.`);
+    }
+    let rJson = null;
+    try { rJson = JSON.parse(String(rProc.stdout || '')); } catch {}
+    const actualId = extractScalarRepoStableIdWorker(rJson);
+    if (rJson?.private !== true) {
+      throw makeCodedError('PUBLIC_REPO_REFUSED', `SECURITY REFUSAL: gh CLI verification found '${repo}' is not private.`);
+    }
+    if (!actualId || actualId !== expectedRepoStableId) {
+      throw makeCodedError(
+        'REPO_STABLE_ID_MISMATCH',
+        `SECURITY REFUSAL: gh CLI repo stable ID mismatch for '${repo}' (expected '${expectedRepoStableId}', got '${actualId || '<missing>'}').`,
+      );
+    }
+
     for (const [name, value] of pairs) {
+      const itemKey = 'apiToken';
       const res = spawnSync(
         ghBin,
         ['secret', 'set', name, '--app', 'codespaces', '-R', repo],
@@ -1522,25 +2337,31 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
       if (res.error || res.status !== 0) {
         const rawErr = res.error ? res.error.message : String(res.stderr || res.stdout || `exit code ${res.status}`);
         const cleanErr = sanitizeSecretText(rawErr.trim().slice(0, 200), allSecrets);
-        results.push({ name, synced: false, status: 'retryable_sync_failed', error: cleanErr });
-        failureReasons.push(`gh secret set ${name} failed: ${cleanErr}`);
+        const isUnknown = Boolean(res.error?.code === 'ETIMEDOUT' || res.signal === 'SIGTERM' || /timed?\s*out/i.test(rawErr));
+        items[itemKey] = isUnknown ? 'unknown' : 'failed';
+        results.push({ name, synced: false, status: isUnknown ? 'unknown' : 'retryable_sync_failed', error: cleanErr });
+        failureReasons.push(`gh secret set ${name} ${isUnknown ? 'timed out (outcome unknown)' : 'failed'}: ${cleanErr}`);
         continue;
       }
       syncedNames.push(name);
+      items[itemKey] = 'synced';
       results.push({ name, synced: true, status: 'synced' });
     }
 
+    const apiTokenSynced = syncedNames.includes('CLOUDDIVE_API_TOKEN');
     if (failureReasons.length > 0) {
-      // Any secret write failure MUST return ok: false + status: 'retryable_sync_failed' + per-item results!
       return {
         ok: false,
         synced: false,
+        apiTokenSynced,
+        archiveKeySynced: false,
         status: 'retryable_sync_failed',
-        apiTokenOnly,
-        touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
+        apiTokenOnly: true,
+        touchedArchiveKey: false,
         needsManualSecrets: true,
         secretsUrl,
         syncedNames,
+        items,
         results,
         reason: failureReasons.join('; '),
       };
@@ -1549,12 +2370,15 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
     return {
       ok: true,
       synced: true,
+      apiTokenSynced,
+      archiveKeySynced: false,
       status: 'synced',
-      apiTokenOnly,
-      touchedArchiveKey: syncedNames.includes('CLOUDDIVE_ARCHIVE_KEY'),
+      apiTokenOnly: true,
+      touchedArchiveKey: false,
       needsManualSecrets: false,
       secretsUrl,
       syncedNames,
+      items,
       results,
     };
   } finally {
@@ -1568,16 +2392,34 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
 // Local ~/.config/clouddive Non-Secret Profile Scanner & Workdir File Helpers
 // ---------------------------------------------------------------------------
 
+const MAX_CLI_CONFIG_BYTES = 64 * 1024;
+
 function parseSafeEnvFile(filePath) {
   const out = {};
-  if (!filePath || !fs.existsSync(filePath)) return out;
+  if (!filePath) return out;
   let raw = '';
+  let fd = null;
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > 256 * 1024) return out;
-    raw = fs.readFileSync(filePath, 'utf8');
+    // P2-1: Open atomically with O_NOFOLLOW + fstatSync(fd) + bounded readSync(fd, 65537) to eliminate TOCTOU!
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+    fd = fs.openSync(filePath, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_CLI_CONFIG_BYTES) return out;
+    const buf = Buffer.allocUnsafe(MAX_CLI_CONFIG_BYTES + 1);
+    let totalRead = 0;
+    while (totalRead <= MAX_CLI_CONFIG_BYTES) {
+      const n = fs.readSync(fd, buf, totalRead, MAX_CLI_CONFIG_BYTES + 1 - totalRead, null);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    if (totalRead > MAX_CLI_CONFIG_BYTES) return out;
+    raw = buf.subarray(0, totalRead).toString('utf8');
   } catch {
     return out;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
   }
   for (const rawLine of raw.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -1627,9 +2469,11 @@ function buildProfileRecord(id, label, merged, sourceDir, hasLocalSecrets) {
 function listSubdirs(dirPath) {
   try {
     if (!fs.existsSync(dirPath)) return [];
+    const dStat = fs.lstatSync(dirPath);
+    if (dStat.isSymbolicLink() || !dStat.isDirectory()) return [];
     return fs
       .readdirSync(dirPath, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+      .filter((d) => !d.isSymbolicLink() && d.isDirectory() && !d.name.startsWith('.'))
       .map((d) => d.name)
       .sort();
   } catch {
@@ -1643,6 +2487,27 @@ function scanCloudDiveHome(customHomeDir) {
     : path.join(os.homedir(), '.config', 'clouddive');
 
   if (!fs.existsSync(homeDir)) {
+    return {
+      ok: true,
+      found: false,
+      homeExists: false,
+      profiles: [],
+      defaults: {},
+    };
+  }
+  try {
+    const hStat = fs.lstatSync(homeDir);
+    if (hStat.isSymbolicLink() || !hStat.isDirectory()) {
+      return {
+        ok: true,
+        found: false,
+        homeExists: false,
+        symlinkRejected: true,
+        profiles: [],
+        defaults: {},
+      };
+    }
+  } catch {
     return {
       ok: true,
       found: false,
@@ -2068,7 +2933,7 @@ async function opVaultProxyFetch(params, { _transportFn = null, _pluginHome = un
     throw makeCodedError('PROXY_INVALID_METHOD', `Unsupported HTTP method '${method}'.`);
   }
   const cleanHeaders = sanitizeProxyRequestHeaders(params?.headers);
-  const timeoutMs = Math.max(1000, Math.min(115000, Number(params?.timeoutMs) || 30000));
+  const timeoutMs = Math.max(1, Math.min(115000, Number(params?.timeoutMs) || 30000));
   const bodyStr =
     params?.body === undefined || params?.body === null
       ? null
@@ -2891,6 +3756,19 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         patch: params?.patch || {},
       });
     }
+    case 'vault/reconcile_devcontainer_journal': {
+      return vaultProvider.reconcileDevcontainerJournal({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        ownerProfileId: params?.ownerProfileId || '',
+        expectedRepo: params?.expectedRepo || '',
+        expectedRepoStableId: params?.expectedRepoStableId || '',
+        expectedBranch: params?.expectedBranch || '',
+        verifiedTemplateSha: params?.verifiedTemplateSha || '',
+        expectedInitOpId: params?.expectedInitOpId || '',
+        expectedGeneration: params?.expectedGeneration || 0,
+      });
+    }
     case 'vault/mark_scope_ready': {
       return vaultProvider.markScopeReady({
         pluginHome: params?.pluginHome ?? testPluginHome,
@@ -3095,7 +3973,7 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       if (!ALLOWED_CNB_SYNC_ACTIONS.has(rawAction)) {
         throw makeCodedError(
           'INVALID_ACTION',
-          `Unsupported cnb/sync_secrets action '${rawAction}'. Allowed: sync, inspect, adopt_to_scope.`,
+          `Unsupported cnb/sync_secrets action '${rawAction}'. Allowed: sync, inspect, adopt_to_scope, prepare_isolated_new.`,
           -32602,
         );
       }
@@ -3114,6 +3992,12 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
           vaultScope: srcScope,
         });
         return opCnbAdoptRemoteSecretsToScope(params || {}, eff, rpcContext);
+      }
+      if (rawAction === 'prepare_isolated_new') {
+        const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+          pluginHome: testPluginHome,
+        });
+        return opCnbPrepareIsolatedNew(params || {}, eff, rpcContext);
       }
       const apiTokenOnly = resolveSyncApiTokenOnly(params);
       const needKeys = apiTokenOnly
@@ -3310,6 +4194,7 @@ module.exports = {
   resolveConfinedRepoFile,
   patchCnbYamlSpec,
   parseCnbSecretsYaml,
+  isExactAllowedSlug,
   sha256Fingerprint8,
   mergeCnbSecretsYaml,
   renderCnbBootstrapFiles,
@@ -3317,6 +4202,7 @@ module.exports = {
   opCnbBootstrapRepo,
   opCnbInspectRemoteSecrets,
   opCnbAdoptRemoteSecretsToScope,
+  opCnbPrepareIsolatedNew,
   opCnbSyncSecrets,
   opCnbPatchSpec,
   opGithubSyncSecrets,

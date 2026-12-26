@@ -15,7 +15,10 @@
           <h2 class="cd-title" data-i18n="sec_backends">CNB / GitHub 双后端总览</h2>
           <p class="cd-desc" data-i18n="sec_backends_desc">双后端可同时配置并随时一键无感切换，私有运行仓与加密快照彼此隔离。</p>
         </div>
-        <button type="button" class="cd-btn cd-btn-ghost" id="btn-doctor" data-i18n="btn_doctor">运行体检</button>
+        <div class="cd-inline-row">
+          <button type="button" class="cd-btn cd-btn-primary cd-btn-sm" id="btn-set-quick-start" hidden data-i18n="btn_quick_start">一键快速启动</button>
+          <button type="button" class="cd-btn cd-btn-ghost" id="btn-doctor" data-i18n="btn_doctor">运行体检</button>
+        </div>
       </div>
       <div class="cd-backend-grid">
         <div class="cd-backend-box" id="backend-card-cnb">
@@ -42,11 +45,13 @@
       <div class="cd-banner" id="doctor-output" hidden></div>
     </section>
 
-    <!-- 3-Step Consumer Onboarding: Pick Backend -> Connect Once -> Discover & Attach / Create -->
+    <!-- 3-Step Consumer Onboarding: Pick Backend -> Connect Once -> Discover & Attach / Create (auto-collapses once profiles exist) -->
     <section class="cd-card cd-card-accent">
+      <details class="cd-details cd-details-top" id="set-onboarding-details" open>
+        <summary class="cd-summary cd-summary-title" id="set-onboarding-summary" data-i18n="sec_init">+ 添加 / 接入云桌面私有仓（极速 3 步引导）</summary>
+        <div class="cd-details-body">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_init">3 步接入已有私有仓或新建私有仓</h2>
           <p class="cd-desc" data-i18n="sec_init_desc">无需安装任何命令行工具：选 CNB（推荐）或 GitHub → 连一次默认令牌自动复用 → 自动拉取我的组织与私有仓，一键无损接入或新建私有仓。</p>
         </div>
         <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-discover-repos" data-i18n="btn_refresh_repos">拉取我的组织与私有仓</button>
@@ -62,49 +67,54 @@
           </select>
         </label>
 
-        <!-- Game-Save Vault Isolation Switch (ONLY on New / Attach Profile Creation) -->
+        <!-- Game-Save Vault Isolation Switch (ONLY on New / Attach Profile Creation; folded by default) -->
         <div class="cd-vault-toggle-card cd-field-wide">
-          <div class="cd-check">
-            <input type="checkbox" id="init-vault-isolated">
-            <label class="cd-check-stack" for="init-vault-isolated">
-              <span class="cd-label-with-help">
-                <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
-                <button type="button" class="cd-help-btn" id="btn-set-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
-              </span>
-              <span class="cd-hint cd-hint-tight" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
-            </label>
-          </div>
-          <div class="cd-form-grid cd-vault-iso-grid" id="init-vault-config" hidden>
-            <label class="cd-field">
-              <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
-              <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
-            </label>
-            <label class="cd-field">
-              <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
-              <select class="cd-select" id="init-vault-mode">
-                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
-                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
-              </select>
-            </label>
-            <div class="cd-field cd-field-wide" id="init-vault-token-wrap">
-              <span class="cd-label-with-help">
-                <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
-                <button type="button" class="cd-help-btn" id="btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
-              </span>
-              <div class="cd-inline-row">
-                <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
-                <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+          <details class="cd-details" id="set-vault-adv-details">
+            <summary class="cd-summary" data-i18n="sec_create_vault_adv">高级选项：多账号独立 Vault 隔离（可选）</summary>
+            <div class="cd-details-body">
+              <div class="cd-check">
+                <input type="checkbox" id="init-vault-isolated">
+                <label class="cd-check-stack" for="init-vault-isolated">
+                  <span class="cd-label-with-help">
+                    <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
+                    <button type="button" class="cd-help-btn" id="btn-set-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
+                  </span>
+                  <span class="cd-hint cd-hint-tight" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
+                </label>
+              </div>
+              <div class="cd-form-grid cd-vault-iso-grid" id="init-vault-config" hidden>
+                <label class="cd-field">
+                  <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
+                  <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
+                </label>
+                <label class="cd-field">
+                  <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
+                  <select class="cd-select" id="init-vault-mode">
+                    <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+                    <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+                  </select>
+                </label>
+                <div class="cd-field cd-field-wide" id="init-vault-token-wrap">
+                  <span class="cd-label-with-help">
+                    <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+                    <button type="button" class="cd-help-btn" id="btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
+                  </span>
+                  <div class="cd-inline-row">
+                    <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
+                    <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+                  </div>
+                </div>
+                <label class="cd-field" id="init-vault-endpoint-wrap" hidden>
+                  <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+                  <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+                </label>
+                <label class="cd-field" id="init-vault-token-env-wrap" hidden>
+                  <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+                  <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+                </label>
               </div>
             </div>
-            <label class="cd-field" id="init-vault-endpoint-wrap" hidden>
-              <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
-              <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
-            </label>
-            <label class="cd-field" id="init-vault-token-env-wrap" hidden>
-              <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
-              <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
-            </label>
-          </div>
+          </details>
         </div>
       </div>
 
@@ -227,28 +237,33 @@
           <input type="text" class="cd-input" id="init-profile-id" required value="cindy-desktop" placeholder="cindy-desktop">
         </label>
 
-        <label class="cd-field">
-          <span data-i18n="f_cpus">CPU 核数</span>
-          <select class="cd-select" id="init-cpus">
-            <option value="2">2 核</option>
-            <option value="4" selected>4 核（默认）</option>
-            <option value="8">8 核</option>
-            <option value="16">16 核</option>
-          </select>
-        </label>
+        <details class="cd-details cd-field-wide" id="set-init-spec-details">
+          <summary class="cd-summary" data-i18n="sec_init_spec_adv">可选：自定义 CPU 核数 / 分辨率（默认 4 核 · 1920×1080）</summary>
+          <div class="cd-form-grid">
+            <label class="cd-field">
+              <span data-i18n="f_cpus">CPU 核数</span>
+              <select class="cd-select" id="init-cpus">
+                <option value="2">2 核</option>
+                <option value="4" selected>4 核（默认）</option>
+                <option value="8">8 核</option>
+                <option value="16">16 核</option>
+              </select>
+            </label>
 
-        <label class="cd-field">
-          <span data-i18n="f_init_res">默认分辨率</span>
-          <select class="cd-select" id="init-resolution">
-            <option value="1920x1080" selected>1920×1080（推荐）</option>
-            <option value="1280x800">1280×800</option>
-            <option value="1440x900">1440×900</option>
-            <option value="1600x900">1600×900</option>
-            <option value="1920x1200">1920×1200</option>
-            <option value="2560x1440">2560×1440</option>
-            <option value="auto">auto（按核数自适应）</option>
-          </select>
-        </label>
+            <label class="cd-field">
+              <span data-i18n="f_init_res">默认分辨率</span>
+              <select class="cd-select" id="init-resolution">
+                <option value="1920x1080" selected>1920×1080（推荐）</option>
+                <option value="1280x800">1280×800</option>
+                <option value="1440x900">1440×900</option>
+                <option value="1600x900">1600×900</option>
+                <option value="1920x1200">1920×1200</option>
+                <option value="2560x1440">2560×1440</option>
+                <option value="auto">auto（按核数自适应）</option>
+              </select>
+            </label>
+          </div>
+        </details>
 
         <details class="cd-details cd-field-wide" id="init-cnb-secrets-details">
           <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>
@@ -319,6 +334,8 @@
       </form>
 
       <div class="cd-banner" id="init-output" hidden></div>
+        </div>
+      </details>
     </section>
 
     <!-- Credentials Vault -->
@@ -379,45 +396,51 @@
           </details>
         </div>
 
-        <!-- CloudDive API Token -->
-        <div class="cd-secret-item" data-secret-key="clouddive_api_token">
-          <div class="cd-secret-top">
-            <span class="cd-secret-name" data-i18n="secret_api_label">CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)</span>
-            <span class="cd-pill" id="pill-clouddive_api_token">…</span>
-          </div>
-          <p class="cd-hint" data-i18n="secret_api_hint">与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（建议 ≥ 24 位），一键初始化时若未填将自动生成并同步。</p>
-          <div class="cd-secret-row">
-            <input type="password" class="cd-input" id="input-clouddive_api_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_api_token" placeholder="粘贴网关口令，或点击右侧生成">
-            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="clouddive_api_token" data-i18n="btn_save">保存</button>
-            <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-token" data-i18n="btn_gen_token">生成强口令</button>
-            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="clouddive_api_token" data-i18n="btn_clear">清除</button>
-          </div>
-          <div class="cd-ephemeral-box" id="gen-token-box" hidden>
-            <div class="cd-ephemeral-head">
-              <span id="gen-token-notice" data-i18n="gen_token_notice">已生成并存入 Cindy 保险库（仅本次显示，建议备份保存）：</span>
+        <!-- Advanced Gateway & Archive Secrets (Collapsed by default; auto-expands ONLY when missing gateway/archive secrets) -->
+        <details class="cd-details" id="advanced-gateway-secrets-details">
+          <summary class="cd-summary" data-i18n="sec_adv_gateway_secrets">高级密钥管理：网关口令 (CLOUDDIVE_API_TOKEN) 与加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)</summary>
+          <div class="cd-secret-list cd-details-body">
+            <!-- CloudDive API Token -->
+            <div class="cd-secret-item" data-secret-key="clouddive_api_token">
+              <div class="cd-secret-top">
+                <span class="cd-secret-name" data-i18n="secret_api_label">CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)</span>
+                <span class="cd-pill" id="pill-clouddive_api_token">…</span>
+              </div>
+              <p class="cd-hint" data-i18n="secret_api_hint">与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（建议 ≥ 24 位），一键初始化时若未填将自动生成并同步。</p>
+              <div class="cd-secret-row">
+                <input type="password" class="cd-input" id="input-clouddive_api_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_api_token" placeholder="粘贴网关口令，或点击右侧生成">
+                <button type="button" class="cd-btn cd-btn-primary" data-save-secret="clouddive_api_token" data-i18n="btn_save">保存</button>
+                <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-token" data-i18n="btn_gen_token">生成强口令</button>
+                <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="clouddive_api_token" data-i18n="btn_clear">清除</button>
+              </div>
+              <div class="cd-ephemeral-box" id="gen-token-box" hidden>
+                <div class="cd-ephemeral-head">
+                  <span id="gen-token-notice" data-i18n="gen_token_notice">已生成并存入 Cindy 保险库（仅本次显示，建议备份保存）：</span>
+                </div>
+                <div class="cd-ephemeral-row">
+                  <code class="cd-code-token" id="gen-token-val"></code>
+                  <button type="button" class="cd-btn cd-btn-ghost" id="btn-copy-gen" data-i18n="btn_copy">复制</button>
+                  <button type="button" class="cd-btn cd-btn-ghost" id="btn-hide-gen" data-i18n="btn_hide">隐藏</button>
+                </div>
+              </div>
             </div>
-            <div class="cd-ephemeral-row">
-              <code class="cd-code-token" id="gen-token-val"></code>
-              <button type="button" class="cd-btn cd-btn-ghost" id="btn-copy-gen" data-i18n="btn_copy">复制</button>
-              <button type="button" class="cd-btn cd-btn-ghost" id="btn-hide-gen" data-i18n="btn_hide">隐藏</button>
-            </div>
-          </div>
-        </div>
 
-        <!-- Archive Encryption Key -->
-        <div class="cd-secret-item" data-secret-key="archive_key">
-          <div class="cd-secret-top">
-            <span class="cd-secret-name" data-i18n="secret_archive_label">加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)</span>
-            <span class="cd-pill" id="pill-archive_key">…</span>
+            <!-- Archive Encryption Key -->
+            <div class="cd-secret-item" data-secret-key="archive_key">
+              <div class="cd-secret-top">
+                <span class="cd-secret-name" data-i18n="secret_archive_label">加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)</span>
+                <span class="cd-pill" id="pill-archive_key">…</span>
+              </div>
+              <p class="cd-hint" data-i18n="secret_archive_hint">用于加密云端持久化快照。一键初始化时若未设置将自动生成并同步；如已有旧存档，请粘贴原密钥避免无法解密。</p>
+              <div class="cd-secret-row">
+                <input type="password" class="cd-input" id="input-archive_key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_archive_key" placeholder="粘贴存档密钥，或点击生成">
+                <button type="button" class="cd-btn cd-btn-primary" data-save-secret="archive_key" data-i18n="btn_save">保存</button>
+                <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-archive" data-i18n="btn_gen_archive">生成存档密钥</button>
+                <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="archive_key" data-i18n="btn_clear">清除</button>
+              </div>
+            </div>
           </div>
-          <p class="cd-hint" data-i18n="secret_archive_hint">用于加密云端持久化快照。一键初始化时若未设置将自动生成并同步；如已有旧存档，请粘贴原密钥避免无法解密。</p>
-          <div class="cd-secret-row">
-            <input type="password" class="cd-input" id="input-archive_key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_archive_key" placeholder="粘贴存档密钥，或点击生成">
-            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="archive_key" data-i18n="btn_save">保存</button>
-            <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-archive" data-i18n="btn_gen_archive">生成存档密钥</button>
-            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="archive_key" data-i18n="btn_clear">清除</button>
-          </div>
-        </div>
+        </details>
       </div>
     </section>
 
@@ -431,6 +454,7 @@
       </div>
 
       <div class="cd-banner" id="profile-banner" hidden></div>
+      <div class="cd-pending-ops-box" id="pending-ops-box" hidden></div>
       <div class="cd-banner cd-banner-warn" id="restart-banner" hidden>
         <div id="restart-banner-text"></div>
         <div class="cd-banner-actions">
@@ -560,115 +584,122 @@
           </select>
         </label>
 
-        <div class="cd-field cd-field-wide">
-          <span class="cd-label-with-help">
-            <label for="pref-profileStrategy" data-i18n="pref_strategy">多任务实例策略</label>
-            <button type="button" class="cd-help-btn" id="btn-set-hybrid-guide-strat" data-open-guide="hybrid-workflow" aria-haspopup="dialog" aria-label="查看半云模式、多任务策略与登录交接图解" title="查看半云模式、多任务策略与登录交接图解">?</button>
-          </span>
-          <select class="cd-select" id="pref-profileStrategy">
-            <option value="default" data-i18n="opt_strat_default">使用默认选中档案（推荐）</option>
-            <option value="by-workdir" data-i18n="opt_strat_workdir">按本机项目目录匹配已绑定档案</option>
-            <option value="by-session" data-i18n="opt_strat_session">按当前会话 / 任务类型优先匹配已绑定档案</option>
-          </select>
-        </div>
+        <details class="cd-details cd-field-wide" id="set-prefs-more-details">
+          <summary class="cd-summary" data-i18n="sec_prefs_more">更多交互与多任务偏好</summary>
+          <div class="cd-form-grid cd-details-body">
+            <div class="cd-field cd-field-wide">
+              <span class="cd-label-with-help">
+                <label for="pref-profileStrategy" data-i18n="pref_strategy">多任务实例策略</label>
+                <button type="button" class="cd-help-btn" id="btn-set-hybrid-guide-strat" data-open-guide="hybrid-workflow" aria-haspopup="dialog" aria-label="查看半云模式、多任务策略与登录交接图解" title="查看半云模式、多任务策略与登录交接图解">?</button>
+              </span>
+              <select class="cd-select" id="pref-profileStrategy">
+                <option value="default" data-i18n="opt_strat_default">使用默认选中档案（推荐）</option>
+                <option value="by-workdir" data-i18n="opt_strat_workdir">按本机项目目录匹配已绑定档案</option>
+                <option value="by-session" data-i18n="opt_strat_session">按当前会话 / 任务类型优先匹配已绑定档案</option>
+              </select>
+            </div>
 
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="pref-autoOpenOnHandoff">
-          <span data-i18n="pref_auto_handoff">登录/扫码交接时自动在 Cindy 右侧栏展开实时云桌面</span>
-        </label>
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="pref-autoOpenOnHandoff">
+              <span data-i18n="pref_auto_handoff">登录/扫码交接时自动在 Cindy 右侧栏展开实时云桌面</span>
+            </label>
 
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="pref-autoOverlay">
-          <span data-i18n="pref_auto_overlay">在 AI 操控浏览器与桌面时自动显示 Skydive 滑行光标与步骤提示（实时同步容器）</span>
-        </label>
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="pref-autoOverlay">
+              <span data-i18n="pref_auto_overlay">在 AI 操控浏览器与桌面时自动显示 Skydive 滑行光标与步骤提示（实时同步容器）</span>
+            </label>
+          </div>
+        </details>
       </div>
     </section>
 
-    <!-- Hybrid Host Mode & Global AI Model Gateway (Memory-Only Hot Injection) -->
+    <!-- Hybrid Host Mode & Global AI Model Gateway (Collapsed by default with live status pill) -->
     <section class="cd-card" id="sec-hybrid-ai-card">
-      <div class="cd-section-head">
-        <div>
+      <details class="cd-details cd-details-top" id="set-hybrid-ai-details">
+        <summary class="cd-summary cd-summary-title cd-summary-between">
           <span class="cd-label-with-help">
-            <h2 class="cd-title" data-i18n="sec_hybrid_ai">宿主半云模式（Hybrid）与全局 AI 模型网关</h2>
+            <span data-i18n="sec_hybrid_ai">宿主半云模式（Hybrid）与全局 AI 模型网关</span>
             <button type="button" class="cd-help-btn" id="btn-set-hybrid-guide" data-open-guide="hybrid-workflow" aria-haspopup="dialog" aria-label="查看半云模式、多任务策略与登录交接图解" title="查看半云模式、多任务策略与登录交接图解">?</button>
           </span>
+          <span class="cd-pill" id="pill-set-ai-key" data-i18n="pill_ai_key_unset">未设密钥</span>
+        </summary>
+        <div class="cd-details-body">
           <p class="cd-desc" data-i18n="sec_hybrid_ai_desc">全局模型 API Key 仅加密保存在本机 ~/.clouddive-plugin/vaults/default/secrets.enc（0600 + AES-256-GCM），开机自动以纯内存模式热注入容器，云端私有仓彻底零模型密钥。</p>
+
+          <div class="cd-form-grid">
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="pref-hybridMode" checked>
+              <span data-i18n="pref_hybrid_mode">启用宿主半云模式（Hybrid · 锁定云端纯内存托管，不写云端密钥仓；关闭可切回纯云模式）</span>
+            </label>
+
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="pref-hybridHideChat" checked>
+              <span data-i18n="pref_hybrid_hide_chat">隐藏云端内置聊天抽屉（防侧栏对话套娃，释放 100% 画布；取消勾选可随时呼出）</span>
+            </label>
+
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="pref-hybridCompactBar" checked>
+              <span data-i18n="pref_hybrid_compact_bar">启用精简云端顶栏（保留地址栏、标签、分辨率与交还按钮，隐藏冗余外层控件）</span>
+            </label>
+          </div>
+
+          <div class="cd-ai-divider"></div>
+
+          <form class="cd-form-grid" id="set-global-ai-form" autocomplete="off">
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="set-ai-enabled">
+              <span data-i18n="pref_global_ai_enabled">开启全局 AI 模型配置（开机自动以纯内存模式热注入运行中云桌面）</span>
+            </label>
+
+            <label class="cd-field">
+              <span data-i18n="f_ai_provider">模型供应商 (Provider)</span>
+              <select class="cd-select" id="set-ai-provider">
+                <option value="qwen">通义千问 (Qwen)</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="ark">火山方舟 (Ark)</option>
+                <option value="zhipu">智谱 GLM</option>
+                <option value="openai">OpenAI</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="cnb">CNB 内置 AI</option>
+                <option value="custom">自定义 OpenAI 兼容</option>
+              </select>
+            </label>
+
+            <label class="cd-field">
+              <span data-i18n="f_ai_model">模型名称 (Model)</span>
+              <input type="text" class="cd-input" id="set-ai-model" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
+            </label>
+
+            <label class="cd-field">
+              <span data-i18n="f_ai_base_url">Base URL（可选）</span>
+              <input type="text" class="cd-input" id="set-ai-base-url" autocomplete="off" spellcheck="false" placeholder="留空使用供应商默认接口">
+            </label>
+
+            <label class="cd-field">
+              <span data-i18n="f_ai_vision_model">视觉模型（可选）</span>
+              <input type="text" class="cd-input" id="set-ai-vision-model" autocomplete="off" spellcheck="false" placeholder="如 qwen-vl-max">
+            </label>
+
+            <label class="cd-field cd-field-wide" id="set-ai-key-wrap">
+              <span data-i18n="f_ai_api_key">模型 API Key（仅加密存本机 default Vault，绝不写入 /kv 或云仓）</span>
+              <input type="password" class="cd-input" id="set-ai-api-key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_ai_api_key" placeholder="输入新 Key（留空保留已存密钥）">
+            </label>
+
+            <label class="cd-check cd-field-wide">
+              <input type="checkbox" id="set-ai-inject-boot" checked>
+              <span data-i18n="pref_ai_inject_boot">每次云桌面唤醒就绪后自动内存注入（injectOnBoot）</span>
+            </label>
+
+            <div class="cd-form-actions cd-field-wide">
+              <button type="submit" class="cd-btn cd-btn-primary" id="btn-set-save-ai" data-i18n="btn_save_ai">保存全局模型配置</button>
+              <button type="button" class="cd-btn cd-btn-secondary" id="btn-set-sync-ai" data-i18n="btn_sync_running">立即同步到运行中云桌面</button>
+              <button type="button" class="cd-btn cd-btn-ghost" id="btn-set-clear-ai-key" hidden data-i18n="btn_clear_key">清除已存密钥</button>
+            </div>
+          </form>
+          <div class="cd-banner" id="set-ai-output" hidden></div>
         </div>
-        <span class="cd-pill" id="pill-set-ai-key" data-i18n="pill_ai_key_unset">未设密钥</span>
-      </div>
-
-      <div class="cd-form-grid">
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="pref-hybridMode" checked>
-          <span data-i18n="pref_hybrid_mode">启用宿主半云模式（Hybrid · 锁定云端纯内存托管，不写云端密钥仓；关闭可切回纯云模式）</span>
-        </label>
-
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="pref-hybridHideChat" checked>
-          <span data-i18n="pref_hybrid_hide_chat">隐藏云端内置聊天抽屉（防侧栏对话套娃，释放 100% 画布；取消勾选可随时呼出）</span>
-        </label>
-
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="pref-hybridCompactBar" checked>
-          <span data-i18n="pref_hybrid_compact_bar">启用精简云端顶栏（保留地址栏、标签、分辨率与交还按钮，隐藏冗余外层控件）</span>
-        </label>
-      </div>
-
-      <div class="cd-ai-divider"></div>
-
-      <form class="cd-form-grid" id="set-global-ai-form" autocomplete="off">
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="set-ai-enabled">
-          <span data-i18n="pref_global_ai_enabled">开启全局 AI 模型配置（开机自动以纯内存模式热注入运行中云桌面）</span>
-        </label>
-
-        <label class="cd-field">
-          <span data-i18n="f_ai_provider">模型供应商 (Provider)</span>
-          <select class="cd-select" id="set-ai-provider">
-            <option value="qwen">通义千问 (Qwen)</option>
-            <option value="deepseek">DeepSeek</option>
-            <option value="ark">火山方舟 (Ark)</option>
-            <option value="zhipu">智谱 GLM</option>
-            <option value="openai">OpenAI</option>
-            <option value="gemini">Google Gemini</option>
-            <option value="openrouter">OpenRouter</option>
-            <option value="cnb">CNB 内置 AI</option>
-            <option value="custom">自定义 OpenAI 兼容</option>
-          </select>
-        </label>
-
-        <label class="cd-field">
-          <span data-i18n="f_ai_model">模型名称 (Model)</span>
-          <input type="text" class="cd-input" id="set-ai-model" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
-        </label>
-
-        <label class="cd-field">
-          <span data-i18n="f_ai_base_url">Base URL（可选）</span>
-          <input type="text" class="cd-input" id="set-ai-base-url" autocomplete="off" spellcheck="false" placeholder="留空使用供应商默认接口">
-        </label>
-
-        <label class="cd-field">
-          <span data-i18n="f_ai_vision_model">视觉模型（可选）</span>
-          <input type="text" class="cd-input" id="set-ai-vision-model" autocomplete="off" spellcheck="false" placeholder="如 qwen-vl-max">
-        </label>
-
-        <label class="cd-field cd-field-wide" id="set-ai-key-wrap">
-          <span data-i18n="f_ai_api_key">模型 API Key（仅加密存本机 default Vault，绝不写入 /kv 或云仓）</span>
-          <input type="password" class="cd-input" id="set-ai-api-key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_ai_api_key" placeholder="输入新 Key（留空保留已存密钥）">
-        </label>
-
-        <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="set-ai-inject-boot" checked>
-          <span data-i18n="pref_ai_inject_boot">每次云桌面唤醒就绪后自动内存注入（injectOnBoot）</span>
-        </label>
-
-        <div class="cd-form-actions cd-field-wide">
-          <button type="submit" class="cd-btn cd-btn-primary" id="btn-set-save-ai" data-i18n="btn_save_ai">保存全局模型配置</button>
-          <button type="button" class="cd-btn cd-btn-secondary" id="btn-set-sync-ai" data-i18n="btn_sync_running">立即同步到运行中云桌面</button>
-          <button type="button" class="cd-btn cd-btn-ghost" id="btn-set-clear-ai-key" hidden data-i18n="btn_clear_key">清除已存密钥</button>
-        </div>
-      </form>
-      <div class="cd-banner" id="set-ai-output" hidden></div>
+      </details>
     </section>
 
     <!-- Advanced, Independent Plugin Home, Local Vault & Optional Legacy Migration -->

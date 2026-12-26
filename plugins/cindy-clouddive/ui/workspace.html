@@ -36,8 +36,11 @@
     <!-- 3-Step Consumer Onboarding Panel (reuses ui/discover_account_repos & ui/attach_existing_repo) -->
     <section class="cd-card cd-init-panel" id="ws-init-panel" hidden>
       <div class="cd-card-head">
-        <h2 class="cd-h2" data-i18n="init_panel_title">3 步接入或新建云桌面私有运行仓</h2>
-        <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-init" data-i18n="btn_close">关闭</button>
+        <h2 class="cd-h2" data-i18n="init_panel_title">极速上手 · 接入或新建云桌面私有运行仓</h2>
+        <div class="cd-inline-row">
+          <button type="button" class="cd-btn cd-btn-primary" id="ws-btn-quick-start" hidden data-i18n="btn_quick_start">一键快速启动</button>
+          <button type="button" class="cd-btn cd-btn-ghost" id="btn-close-init" data-i18n="btn_close">关闭</button>
+        </div>
       </div>
 
       <input type="hidden" id="ws-init-backend" value="cnb">
@@ -113,49 +116,54 @@
         </div>
       </div>
 
-      <!-- Optional Multi-Account / Isolated Local Vault Switch (New / Attach Profile ONLY) -->
+      <!-- Optional Multi-Account / Isolated Local Vault Switch (New / Attach Profile ONLY; folded by default) -->
       <div class="cd-vault-toggle-card">
-        <div class="cd-check-row">
-          <input type="checkbox" id="ws-init-vault-isolated">
-          <label class="cd-check-text" for="ws-init-vault-isolated">
-            <span class="cd-label-with-help">
-              <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
-              <button type="button" class="cd-help-btn" id="ws-btn-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
-            </span>
-            <span class="cd-check-sub" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
-          </label>
-        </div>
-        <div class="cd-form-grid cd-vault-iso-grid" id="ws-init-vault-config" hidden>
-          <label class="cd-field">
-            <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
-            <input type="text" class="cd-input" id="ws-init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
-          </label>
-          <label class="cd-field">
-            <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
-            <select class="cd-select" id="ws-init-vault-mode">
-              <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
-              <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
-            </select>
-          </label>
-          <div class="cd-field cd-field-wide" id="ws-init-vault-token-wrap">
-            <span class="cd-label-with-help">
-              <span id="ws-init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
-              <button type="button" class="cd-help-btn" id="ws-btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
-            </span>
-            <div class="cd-inline-row">
-              <input type="password" class="cd-input" id="ws-init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局">
-              <button type="button" class="cd-btn cd-btn-secondary" id="ws-btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+        <details class="cd-details" id="ws-vault-adv-details">
+          <summary class="cd-summary" data-i18n="sec_create_vault_adv">高级选项：多账号独立 Vault 隔离（可选）</summary>
+          <div class="cd-details-body">
+            <div class="cd-check-row">
+              <input type="checkbox" id="ws-init-vault-isolated">
+              <label class="cd-check-text" for="ws-init-vault-isolated">
+                <span class="cd-label-with-help">
+                  <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
+                  <button type="button" class="cd-help-btn" id="ws-btn-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
+                </span>
+                <span class="cd-check-sub" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
+              </label>
+            </div>
+            <div class="cd-form-grid cd-vault-iso-grid" id="ws-init-vault-config" hidden>
+              <label class="cd-field">
+                <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
+                <input type="text" class="cd-input" id="ws-init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
+              </label>
+              <label class="cd-field">
+                <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
+                <select class="cd-select" id="ws-init-vault-mode">
+                  <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+                  <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+                </select>
+              </label>
+              <div class="cd-field cd-field-wide" id="ws-init-vault-token-wrap">
+                <span class="cd-label-with-help">
+                  <span id="ws-init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+                  <button type="button" class="cd-help-btn" id="ws-btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
+                </span>
+                <div class="cd-inline-row">
+                  <input type="password" class="cd-input" id="ws-init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局">
+                  <button type="button" class="cd-btn cd-btn-secondary" id="ws-btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+                </div>
+              </div>
+              <label class="cd-field" id="ws-init-vault-endpoint-wrap" hidden>
+                <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+                <input type="text" class="cd-input" id="ws-init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+              </label>
+              <label class="cd-field" id="ws-init-vault-token-env-wrap" hidden>
+                <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+                <input type="text" class="cd-input" id="ws-init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+              </label>
             </div>
           </div>
-          <label class="cd-field" id="ws-init-vault-endpoint-wrap" hidden>
-            <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
-            <input type="text" class="cd-input" id="ws-init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
-          </label>
-          <label class="cd-field" id="ws-init-vault-token-env-wrap" hidden>
-            <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
-            <input type="text" class="cd-input" id="ws-init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
-          </label>
-        </div>
+        </details>
       </div>
 
       <!-- Step 3: Auto-Discovered Orgs & Private Repos -> Attach Existing OR Create New -->
@@ -194,57 +202,62 @@
                 <span data-i18n="f_profile_id">档案标识 (ID)</span>
                 <input type="text" class="cd-input" id="ws-attach-profile-id" required autocomplete="off" spellcheck="false">
               </label>
-              <div class="cd-field" id="ws-attach-adopt-wrap">
-                <span class="cd-label-with-help">
-                  <label for="ws-attach-adoption-mode" data-i18n="f_secret_adoption">密钥续接方式</label>
-                  <button type="button" class="cd-help-btn" id="ws-btn-secret-adopt-guide" data-open-guide="secret-adoption" aria-haspopup="dialog" aria-label="查看已有仓密钥安全续接对照图" title="查看已有仓密钥安全续接对照图">?</button>
-                </span>
-                <select class="cd-select" id="ws-attach-adoption-mode"></select>
-              </div>
+              <details class="cd-details cd-field-wide" id="ws-attach-adv-details">
+                <summary class="cd-summary" data-i18n="sec_attach_adv">高级选项：密钥续接方式与 AI 模型策略</summary>
+                <div class="cd-form-grid cd-details-grid">
+                  <div class="cd-field cd-field-wide" id="ws-attach-adopt-wrap">
+                    <span class="cd-label-with-help">
+                      <label for="ws-attach-adoption-mode" data-i18n="f_secret_adoption">密钥续接方式</label>
+                      <button type="button" class="cd-help-btn" id="ws-btn-secret-adopt-guide" data-open-guide="secret-adoption" aria-haspopup="dialog" aria-label="查看已有仓密钥安全续接对照图" title="查看已有仓密钥安全续接对照图">?</button>
+                    </span>
+                    <select class="cd-select" id="ws-attach-adoption-mode"></select>
+                  </div>
+                  <label class="cd-field cd-field-wide">
+                    <span data-i18n="f_ai_override_mode">该档案 AI 模型策略</span>
+                    <select class="cd-select" id="ws-attach-ai-override-mode">
+                      <option value="inherit-global" data-i18n="opt_ai_inherit">沿用插件全局 AI 模型（推荐）</option>
+                      <option value="disabled" data-i18n="opt_ai_disabled">禁用云端自动注入</option>
+                      <option value="isolated-custom" data-i18n="opt_ai_iso_custom">独立 Vault 专属模型与密钥</option>
+                    </select>
+                  </label>
+                  <label class="cd-check cd-field-wide" id="ws-attach-allow-global-inherit-wrap" hidden>
+                    <input type="checkbox" id="ws-attach-allow-global-inherit">
+                    <span data-i18n="confirm_iso_inherit_global">确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥</span>
+                  </label>
+                  <div class="cd-form-grid cd-field-wide" id="ws-attach-ai-override-custom" hidden>
+                    <label class="cd-field">
+                      <span data-i18n="f_ai_provider">模型供应商</span>
+                      <select class="cd-select" id="ws-attach-ai-provider">
+                        <option value="qwen">通义千问 (Qwen)</option>
+                        <option value="deepseek">DeepSeek</option>
+                        <option value="ark">火山方舟 (Ark)</option>
+                        <option value="zhipu">智谱 GLM</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="openrouter">OpenRouter</option>
+                        <option value="cnb">CNB 内置 AI</option>
+                        <option value="custom">自定义 OpenAI 兼容</option>
+                      </select>
+                    </label>
+                    <label class="cd-field">
+                      <span data-i18n="f_ai_model">模型名称</span>
+                      <input type="text" class="cd-input" id="ws-attach-ai-model" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
+                    </label>
+                    <label class="cd-field">
+                      <span data-i18n="f_ai_base_url">Base URL（可选）</span>
+                      <input type="text" class="cd-input" id="ws-attach-ai-base-url" autocomplete="off" spellcheck="false" placeholder="留空使用默认接口">
+                    </label>
+                    <label class="cd-field">
+                      <span data-i18n="f_ai_api_key">独立域模型 API Key</span>
+                      <input type="password" class="cd-input" id="ws-attach-ai-api-key" autocomplete="off" spellcheck="false" placeholder="仅加密写入该独立 Vault 域">
+                    </label>
+                  </div>
+                </div>
+              </details>
               <label class="cd-field cd-field-wide" id="ws-attach-user-tok-wrap" hidden>
                 <span data-i18n="f_user_api_token">粘贴该仓原有 CLOUDDIVE_API_TOKEN</span>
                 <input type="password" class="cd-input" id="ws-attach-user-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_user_api_token" placeholder="至少 16 位；仅写入本地保险库，不改远端">
               </label>
-              <label class="cd-field cd-field-wide">
-                <span data-i18n="f_ai_override_mode">该档案 AI 模型策略</span>
-                <select class="cd-select" id="ws-attach-ai-override-mode">
-                  <option value="inherit-global" data-i18n="opt_ai_inherit">沿用插件全局 AI 模型（推荐）</option>
-                  <option value="disabled" data-i18n="opt_ai_disabled">禁用云端自动注入</option>
-                  <option value="isolated-custom" data-i18n="opt_ai_iso_custom">独立 Vault 专属模型与密钥</option>
-                </select>
-              </label>
-              <label class="cd-check cd-field-wide" id="ws-attach-allow-global-inherit-wrap" hidden>
-                <input type="checkbox" id="ws-attach-allow-global-inherit">
-                <span data-i18n="confirm_iso_inherit_global">确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥</span>
-              </label>
-              <div class="cd-form-grid cd-field-wide" id="ws-attach-ai-override-custom" hidden>
-                <label class="cd-field">
-                  <span data-i18n="f_ai_provider">模型供应商</span>
-                  <select class="cd-select" id="ws-attach-ai-provider">
-                    <option value="qwen">通义千问 (Qwen)</option>
-                    <option value="deepseek">DeepSeek</option>
-                    <option value="ark">火山方舟 (Ark)</option>
-                    <option value="zhipu">智谱 GLM</option>
-                    <option value="openai">OpenAI</option>
-                    <option value="gemini">Google Gemini</option>
-                    <option value="openrouter">OpenRouter</option>
-                    <option value="cnb">CNB 内置 AI</option>
-                    <option value="custom">自定义 OpenAI 兼容</option>
-                  </select>
-                </label>
-                <label class="cd-field">
-                  <span data-i18n="f_ai_model">模型名称</span>
-                  <input type="text" class="cd-input" id="ws-attach-ai-model" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
-                </label>
-                <label class="cd-field">
-                  <span data-i18n="f_ai_base_url">Base URL（可选）</span>
-                  <input type="text" class="cd-input" id="ws-attach-ai-base-url" autocomplete="off" spellcheck="false" placeholder="留空使用默认接口">
-                </label>
-                <label class="cd-field">
-                  <span data-i18n="f_ai_api_key">独立域模型 API Key</span>
-                  <input type="password" class="cd-input" id="ws-attach-ai-api-key" autocomplete="off" spellcheck="false" placeholder="仅加密写入该独立 Vault 域">
-                </label>
-              </div>
             </div>
             <div class="cd-check-sub" id="ws-attach-hint"></div>
             <div class="cd-form-actions">
@@ -282,27 +295,32 @@
             <span data-i18n="f_profile_id">档案标识 (ID)</span>
             <input type="text" class="cd-input" id="ws-init-profile" required value="cindy-desktop">
           </label>
-          <label class="cd-field">
-            <span data-i18n="f_cpus">CPU 核数</span>
-            <select class="cd-select" id="ws-init-cpus">
-              <option value="2">2 核</option>
-              <option value="4" selected>4 核（默认）</option>
-              <option value="8">8 核</option>
-              <option value="16">16 核</option>
-            </select>
-          </label>
-          <label class="cd-field">
-            <span data-i18n="f_resolution">默认分辨率</span>
-            <select class="cd-select" id="ws-init-res">
-              <option value="1920x1080" selected>1920×1080</option>
-              <option value="1280x800">1280×800</option>
-              <option value="1440x900">1440×900</option>
-              <option value="1600x900">1600×900</option>
-              <option value="1920x1200">1920×1200</option>
-              <option value="2560x1440">2560×1440</option>
-              <option value="auto">auto</option>
-            </select>
-          </label>
+          <details class="cd-details cd-field-wide" id="ws-init-spec-details">
+            <summary class="cd-summary" data-i18n="sec_init_spec_adv">可选：自定义 CPU 核数 / 分辨率（默认 4 核 · 1920×1080）</summary>
+            <div class="cd-form-grid cd-details-grid">
+              <label class="cd-field">
+                <span data-i18n="f_cpus">CPU 核数</span>
+                <select class="cd-select" id="ws-init-cpus">
+                  <option value="2">2 核</option>
+                  <option value="4" selected>4 核（默认）</option>
+                  <option value="8">8 核</option>
+                  <option value="16">16 核</option>
+                </select>
+              </label>
+              <label class="cd-field">
+                <span data-i18n="f_resolution">默认分辨率</span>
+                <select class="cd-select" id="ws-init-res">
+                  <option value="1920x1080" selected>1920×1080</option>
+                  <option value="1280x800">1280×800</option>
+                  <option value="1440x900">1440×900</option>
+                  <option value="1600x900">1600×900</option>
+                  <option value="1920x1200">1920×1200</option>
+                  <option value="2560x1440">2560×1440</option>
+                  <option value="auto">auto</option>
+                </select>
+              </label>
+            </div>
+          </details>
 
           <details class="cd-details cd-field-wide" id="ws-init-cnb-secrets-details">
             <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>
