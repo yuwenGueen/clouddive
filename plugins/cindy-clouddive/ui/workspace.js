@@ -1,5 +1,5 @@
 /* global fetch, document, window */
-// CloudDive Cindy Plugin Workspace Console v0.5.13
+// CloudDive Cindy Plugin Workspace Console v0.6.0
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
@@ -8,21 +8,21 @@
 
   const STRINGS = {
     'zh-CN': {
-      title: 'CloudDive 云桌面控制台',
-      subtitle: '无需安装 CLI，3 步完成接入或建仓：选 CNB（推荐）→ 连一次令牌默认复用 → 自动发现组织与私有仓。',
+      title: 'CloudDive 云桌面',
+      subtitle: '选平台 → 贴令牌 → 选仓开机',
       btn_init_toggle: '+ 接入 / 新建云桌面',
       btn_refresh: '刷新状态',
       btn_refreshing: '刷新中…',
       btn_close: '关闭',
-      ph_url_go: '输入任意网址回车直达云端 Chrome（休眠自动唤醒，如 github.com）',
+      ph_url_go: '输入网址回车直开云端浏览器（如 github.com）',
       btn_url_go: '直达浏览',
       btn_url_going: '正在打开…',
-      init_panel_title: '3 步接入或新建云桌面私有运行仓',
-      step1_title: '选择云端后端',
+      init_panel_title: '3 步配置云桌面',
+      step1_title: '选择平台',
       badge_recommended: '推荐',
       backend_cnb_sub: '国内直连 · 免费算力',
       backend_gh_sub: '海外网络 · 免费额度',
-      step2_title: '连接账号令牌（保存一次 · 默认复用）',
+      step2_title: '贴 1 个令牌（存一次，以后自动用）',
       btn_rotate_token: '更换令牌',
       btn_use_pat: '改用备用 PAT',
       btn_recheck: '重新检测',
@@ -67,19 +67,19 @@
       ph_cnb_token: '粘贴 CNB_TOKEN',
       btn_connect_cnb: '保存并连接 CNB',
       link_cnb_token: '前往 CNB 创建令牌 ↗',
-      inline_gh_title: '连接 GitHub 访问令牌 (PAT)',
-      inline_gh_hint: '未检测到本机 gh 登录。勾选 repo 与 codespace 权限粘贴后自动拉取仓库（或先运行 gh auth login 后点重新检测）。',
+      inline_gh_title: '连接 GitHub 令牌 (PAT)',
+      inline_gh_hint: '未登录本机 gh 时，贴一个含 repo、codespace 权限的 PAT 即可。',
       ph_gh_token: '粘贴 ghp_... 或 github_pat_...',
       btn_connect_gh: '保存并连接 GitHub',
       link_gh_token: '前往 GitHub 创建 PAT ↗',
-      step3_title: '选择或新建私有仓',
+      step3_title: '选已有仓或新建',
       btn_refresh_repos: '刷新我的仓库',
       mode_attach: '接入已有仓库',
       mode_create: '新建私有仓',
       btn_discover_iso: '用该独立令牌拉取仓库',
-      f_secret_adoption: '密钥续接方式',
-      f_user_api_token: '粘贴该仓原有 CLOUDDIVE_API_TOKEN',
-      ph_user_api_token: '至少 16 位；仅写入本地保险库，不改远端',
+      f_secret_adoption: '密码接入方式',
+      f_user_api_token: '粘贴原连接密码（CLOUDDIVE_API_TOKEN）',
+      ph_user_api_token: '至少 16 位，仅存本机，不改原仓',
       btn_attach_submit: '一键安全接入',
       btn_attach_init_submit: '初始化模板并接入',
       btn_attaching: '正在接入…',
@@ -87,11 +87,13 @@
       f_owner: '组织 / 用户名 (Owner)',
       btn_discover: '自动识别',
       f_repo_name: '私有仓名称',
+      btn_repo_ts: '按时间生成',
       f_profile_id: '档案标识 (ID)',
       f_cpus: 'CPU 核数',
       f_resolution: '默认分辨率',
-      vault_iso_toggle: '为该档案新开局部独立 Vault / 使用独立账号',
-      vault_iso_sub: '关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号',
+      vault_iso_summary: '高级选项：多账号隔离（通常不用管）',
+      vault_iso_toggle: '启用多账号隔离',
+      vault_iso_sub: '关闭 = 用默认账号；开启 = 单独存密钥，不串号',
       f_vault_scope: '局部 Vault 域名称',
       f_vault_provider: '独立 Vault 提供方',
       opt_vault_enc: '本地独立加密 Vault（AES-256-GCM，推荐）',
@@ -134,8 +136,8 @@
       btn_archives: '存档历史',
       btn_doctor: '体检',
       btn_ext_open: '在外部浏览器打开 ↗',
-      empty_title: '开启你的第一台 CloudDive 云桌面',
-      empty_desc: '已在上方展开 3 步引导：选 CNB（推荐）或 GitHub → 连一次默认令牌 → 一键接入已有私有仓或新建私有仓即可开机。',
+      empty_title: '打开你的第一台云桌面',
+      empty_desc: '在上方选平台、贴令牌，再选已有仓或新建就能直接开机。',
       archives_header: (id, tag) => `${id} · 远端加密快照（${tag}）`,
       archives_empty: '当前 Release 中暂无加密存档文件。',
       banner_saved: (id) => `${id} 加密存档完成。`,
@@ -150,21 +152,21 @@
       loading: '正在加载云桌面状态…',
     },
     en: {
-      title: 'CloudDive Workspace Console',
-      subtitle: 'Zero-CLI 3-step setup: pick CNB (recommended) → connect token once → auto-discover orgs & private repos.',
+      title: 'CloudDive Desktop',
+      subtitle: 'Pick a platform → Paste token → Launch',
       btn_init_toggle: '+ Attach / New Desktop',
       btn_refresh: 'Refresh',
       btn_refreshing: 'Refreshing…',
       btn_close: 'Close',
-      ph_url_go: 'Enter any URL to open in cloud Chrome (auto-wakes if sleeping, e.g. github.com)',
+      ph_url_go: 'Enter a URL to open in cloud browser (e.g. github.com)',
       btn_url_go: 'Open URL',
       btn_url_going: 'Opening…',
-      init_panel_title: '3-Step Attach Existing or Create Private Repo',
-      step1_title: 'Choose Cloud Backend',
+      init_panel_title: '3-Step Setup',
+      step1_title: 'Choose Platform',
       badge_recommended: 'Recommended',
       backend_cnb_sub: 'Direct CN · Free compute',
       backend_gh_sub: 'Global · Free quota',
-      step2_title: 'Connect Account Token (Save Once · Reused by Default)',
+      step2_title: 'Connect Token (Saved Once)',
       btn_rotate_token: 'Change Token',
       btn_use_pat: 'Use Fallback PAT',
       btn_recheck: 'Recheck',
@@ -210,18 +212,18 @@
       btn_connect_cnb: 'Save & Connect CNB',
       link_cnb_token: 'Create CNB Token ↗',
       inline_gh_title: 'Connect GitHub PAT',
-      inline_gh_hint: 'No local gh login found. Paste a PAT with repo & codespace scopes (or run gh auth login and click Recheck).',
+      inline_gh_hint: 'Paste a PAT with repo & codespace scopes if local gh is not signed in.',
       ph_gh_token: 'Paste ghp_... or github_pat_...',
       btn_connect_gh: 'Save & Connect GitHub',
       link_gh_token: 'Create GitHub PAT ↗',
-      step3_title: 'Attach Existing or Create Private Repo',
+      step3_title: 'Pick or Create Repo',
       btn_refresh_repos: 'Refresh Repos',
       mode_attach: 'Attach Existing',
       mode_create: 'Create New Private',
       btn_discover_iso: 'Fetch Repos w/ Token',
-      f_secret_adoption: 'Secret Adoption Mode',
-      f_user_api_token: 'Paste existing CLOUDDIVE_API_TOKEN',
-      ph_user_api_token: '>= 16 chars; stored locally only, remote untouched',
+      f_secret_adoption: 'Password Setup',
+      f_user_api_token: 'Paste existing gateway password (CLOUDDIVE_API_TOKEN)',
+      ph_user_api_token: '16+ chars, saved locally only, remote untouched',
       btn_attach_submit: 'Attach Safely',
       btn_attach_init_submit: 'Initialize & Attach',
       btn_attaching: 'Attaching…',
@@ -229,11 +231,13 @@
       f_owner: 'Owner / Org',
       btn_discover: 'Detect',
       f_repo_name: 'Private Repo Name',
+      btn_repo_ts: 'Timestamp',
       f_profile_id: 'Profile ID',
       f_cpus: 'CPU Cores',
       f_resolution: 'Default Resolution',
-      vault_iso_toggle: 'Create isolated local Vault / separate account',
-      vault_iso_sub: 'Off = reuse global token; On = isolated directory & keys, zero cross-account mixing',
+      vault_iso_summary: 'Advanced: Multi-account isolation (optional)',
+      vault_iso_toggle: 'Use a separate account / vault',
+      vault_iso_sub: 'Off = reuse default token; On = keep keys separate',
       f_vault_scope: 'Isolated Vault Scope',
       f_vault_provider: 'Isolated Vault Provider',
       opt_vault_enc: 'Local Encrypted Vault (AES-256-GCM, Recommended)',
@@ -276,8 +280,8 @@
       btn_archives: 'Archives',
       btn_doctor: 'Doctor',
       btn_ext_open: 'Open in External Browser ↗',
-      empty_title: 'Launch Your First CloudDive Desktop',
-      empty_desc: 'Follow the 3-step onboarding above: choose CNB (recommended) or GitHub → connect once → attach an existing private repo or create a new one.',
+      empty_title: 'Launch Your First Cloud Desktop',
+      empty_desc: 'Pick a platform, paste a token, then attach or create a repo above.',
       archives_header: (id, tag) => `${id} · Encrypted Archives (${tag})`,
       archives_empty: 'No encrypted archives found in this release tag yet.',
       banner_saved: (id) => `Encrypted archive saved for ${id}.`,
@@ -296,6 +300,7 @@
   let locale = 'zh-CN';
   let wsScopeManuallyEdited = false;
   let wsWizardBackend = 'cnb';
+  let wsBackendUserChosen = false;
   let wsWizardMode = 'create';
   let wsModeUserChosen = false;
   let wsRotatingToken = false;
@@ -421,9 +426,11 @@
     prefix: 'ws',
     isZh,
     onBroadcast(data) {
+      if (wsBootLogCtrl?.handleBroadcast(data)) return;
       if (data.type === 'locale-changed' && data.context) {
         locale = data.context.uiLocale || data.context.locale || locale;
         applyI18n();
+        wsBootLogCtrl?.render();
         return;
       }
       if (data.type === 'settings-changed') {
@@ -432,6 +439,12 @@
     },
   });
   const rpcCall = rpcClient.rpcCall;
+  const wsBootLogCtrl = shared.createBootLogController({
+    containerId: 'ws-boot-log-box',
+    isZh,
+    getActiveProfileId: () => document.getElementById('ws-url-profile')?.value || state.defaultProfileId || '',
+    rpcCall,
+  });
 
   async function initLocale() {
     try {
@@ -503,9 +516,14 @@
       state = {
         profiles: Array.isArray(res?.profiles) ? res.profiles : [],
         defaultProfileId: res?.defaultProfileId || '',
-        defaultBackend: res?.defaultBackend || 'cnb',
+        defaultBackend: res?.defaultBackend === 'github' ? 'github' : 'cnb',
         loaded: true,
       };
+      if (!wsBackendUserChosen) {
+        wsWizardBackend = state.defaultBackend;
+        const hiddenEl = document.getElementById('ws-init-backend');
+        if (hiddenEl) hiddenEl.value = wsWizardBackend;
+      }
       // Auto-open 3-step onboarding when 0 profiles exist
       if (state.profiles.length === 0 && !wsInitPanelAutoOpened) {
         wsInitPanelAutoOpened = true;
@@ -535,12 +553,14 @@
 
   function handlePreviewFeedback(res, id, url = '') {
     const p = pack();
+    const isMob = Boolean(typeof window !== 'undefined' && window.cindyMobile);
     if (res && res.previewOpened === false && res.viewerUrl) {
       showBanner(p.banner_host_not_ready(url), 'warn', { viewerUrl: res.viewerUrl });
       return;
     }
-    if (url) showBanner(p.banner_browsed(id, url), 'ok');
-    else showBanner(p.banner_opened(id), 'ok');
+    const opts = isMob && res?.viewerUrl ? { viewerUrl: res.viewerUrl } : undefined;
+    if (url) showBanner(p.banner_browsed(id, url), 'ok', opts);
+    else showBanner(p.banner_opened(id), 'ok', opts);
   }
 
   async function openArchives(profileId) {
@@ -578,6 +598,76 @@
     }
   }
 
+  async function runWsQuickUp(extraParams = {}, triggerBtn = null) {
+    const zh = isZh();
+    const backend = extraParams.backend || (wsBackendUserChosen ? wsWizardBackend : (state.defaultBackend || wsWizardBackend || 'cnb'));
+    const prevText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = zh ? '正在智能启动…' : 'Launching…';
+    }
+    try {
+      const res = await rpcCall(
+        'ui/up',
+        { backend, autoBootstrap: true, openViewer: true, ...extraParams },
+        240000,
+      );
+      if (res?.secretsStatus === 'pending_manual_sync' || res?.needsManualSecrets) {
+        showBanner(res.message || (zh ? '已建仓并保存档案，请补齐远端 Secrets 后再启动。' : 'Repo created; complete remote Secrets setup before booting.'), 'warn');
+        const linksEl = document.getElementById('global-banner-links');
+        if (linksEl && res.secretsUrl) {
+          const a = document.createElement('a');
+          a.className = 'cd-link-btn';
+          a.href = res.secretsUrl;
+          a.textContent = zh ? '前往配置 GitHub Codespaces Secrets ↗' : 'Open GitHub Secrets ↗';
+          linksEl.appendChild(a);
+        }
+      } else {
+        handlePreviewFeedback(res, res?.profile || res?.repo || 'CloudDive');
+      }
+      await refreshStatuses();
+    } catch (err) {
+      const code = err?.code || '';
+      const details = err?.details || {};
+      const msg = err instanceof Error ? err.message : String(err);
+      showBanner(msg, code === 'MULTIPLE_EXISTING_REPOS' || code === 'CNB_OWNER_REQUIRED' ? 'warn' : 'err');
+      const linksEl = document.getElementById('global-banner-links');
+      if (linksEl) {
+        const addActionBtn = (label, params) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'cd-btn cd-btn-secondary cd-btn-sm';
+          b.textContent = label;
+          b.addEventListener('click', () => void runWsQuickUp(params, b));
+          linksEl.appendChild(b);
+        };
+        if (code === 'MULTIPLE_EXISTING_REPOS' && Array.isArray(details.candidates)) {
+          for (const c of details.candidates.slice(0, 8)) {
+            addActionBtn(`${c.slug}${c.branch ? ` (${c.branch})` : ''}`, { backend, repo: c.slug, branch: c.branch });
+          }
+          addActionBtn(zh ? '新建独立私仓' : 'Create New Private Repo', { backend, createNew: true });
+        } else if (code === 'CNB_OWNER_REQUIRED' && Array.isArray(details.owners)) {
+          for (const org of details.owners.slice(0, 8)) {
+            addActionBtn(org, { backend: 'cnb', owner: org, createNew: true });
+          }
+        } else if (code === 'EXISTING_REPO_DISCOVERY_AMBIGUOUS') {
+          addActionBtn(zh ? '新建独立私仓' : 'Create New Private Repo', { backend, createNew: true });
+        } else {
+          const panel = document.getElementById('ws-init-panel');
+          if (panel) {
+            panel.hidden = false;
+            syncWsInitFormUi();
+          }
+        }
+      }
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText;
+      }
+    }
+  }
+
   function renderGrid() {
     const grid = document.getElementById('profiles-grid');
     if (!grid) return;
@@ -602,9 +692,20 @@
       desc.textContent = p.empty_desc;
       const acts = document.createElement('div');
       acts.className = 'cd-empty-actions';
+
+      const btnQuickUp = document.createElement('button');
+      btnQuickUp.type = 'button';
+      btnQuickUp.id = 'btn-ws-quick-up';
+      btnQuickUp.className = 'cd-btn cd-btn-primary';
+      btnQuickUp.textContent = isZh() ? '一键启动云桌面' : 'One-Click Launch Desktop';
+      btnQuickUp.addEventListener('click', () => {
+        void runWsQuickUp({}, btnQuickUp);
+      });
+      acts.appendChild(btnQuickUp);
+
       const btnInit = document.createElement('button');
       btnInit.type = 'button';
-      btnInit.className = 'cd-btn cd-btn-primary';
+      btnInit.className = 'cd-btn cd-btn-ghost';
       btnInit.textContent = p.btn_init_toggle;
       btnInit.addEventListener('click', () => {
         const panel = document.getElementById('ws-init-panel');
@@ -786,8 +887,9 @@
         btnOpen.addEventListener('click', async () => {
           btnOpen.disabled = true;
           try {
-            const res = await rpcCall('ui/open_viewer', { profile: item.id }, 30000);
+            const res = await rpcCall('ui/open_viewer', { profile: item.id }, 210000);
             handlePreviewFeedback(res, item.id);
+            if (res?.startedNew) await refresh();
           } catch (err) {
             showBanner(err instanceof Error ? err.message : String(err), 'err');
           } finally {
@@ -984,12 +1086,14 @@
   // 3-Step Onboarding Panel Logic
   // -------------------------------------------------------------------------
 
-  function setWsBackend(nextBackend, { triggerDiscover = true } = {}) {
+  function setWsBackend(nextBackend, { triggerDiscover = true, user = true } = {}) {
+    if (user) wsBackendUserChosen = true;
     wsWizardBackend = nextBackend === 'github' ? 'github' : 'cnb';
     wsRotatingToken = false;
     wsModeUserChosen = false;
     wsSelectedAttachSlug = '';
     wsSelectedInspect = null;
+    resetWsAttachSelectionUi();
     wsDiscoveryError = '';
     const hiddenEl = document.getElementById('ws-init-backend');
     if (hiddenEl) hiddenEl.value = wsWizardBackend;
@@ -1016,6 +1120,7 @@
     }
     if (paneA) paneA.hidden = wsWizardMode !== 'attach';
     if (paneC) paneC.hidden = wsWizardMode !== 'create';
+    if (wsWizardMode === 'create') applyWsTimestampRepoName();
     if (!wsScopeManuallyEdited) {
       const activePid =
         wsWizardMode === 'attach'
@@ -1037,6 +1142,22 @@
     });
   }
 
+  let wsLastAttachUiState = null;
+
+  function resetWsAttachSelectionUi() {
+    wsLastAttachUiState = null;
+    const modeSel = document.getElementById('ws-attach-adoption-mode');
+    if (modeSel) {
+      modeSel.textContent = '';
+      modeSel.value = '';
+    }
+    const tokEl = document.getElementById('ws-attach-user-token');
+    if (tokEl) tokEl.value = '';
+    const tokWrap = document.getElementById('ws-attach-user-tok-wrap');
+    if (tokWrap) tokWrap.hidden = true;
+    shared.renderAttachExtraBox(document.getElementById('ws-attach-secret-link-box'), null);
+  }
+
   function renderWsAttachConfirm() {
     const form = document.getElementById('ws-attach-form');
     if (!form) return;
@@ -1044,6 +1165,7 @@
     const repo = (cached?.repos || []).find((r) => r.slug === wsSelectedAttachSlug);
     if (!repo || repo.alreadyBoundProfileId) {
       form.hidden = true;
+      shared.renderAttachExtraBox(document.getElementById('ws-attach-secret-link-box'), null);
       return;
     }
     form.hidden = false;
@@ -1056,18 +1178,18 @@
     const modeSel = document.getElementById('ws-attach-adoption-mode');
     const tokWrap = document.getElementById('ws-attach-user-tok-wrap');
     const hintEl = document.getElementById('ws-attach-hint');
+    const linkBox = document.getElementById('ws-attach-secret-link-box');
     const submitBtn = document.getElementById('ws-attach-submit');
     syncWsAttachAiOverrideUi();
 
-    const effProbeState =
-      wsSelectedInspect && wsSelectedInspect.repo === repo.slug && wsSelectedInspect.probeState
-        ? wsSelectedInspect.probeState
-        : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+    const effInspect = wsSelectedInspect && wsSelectedInspect.repo === repo.slug ? wsSelectedInspect : null;
+    const effProbeState = effInspect?.probeState || repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
 
     if (wsInspecting || effProbeState === 'unprobed') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      if (hintEl) hintEl.textContent = isZh() ? '正在实时探测仓库模板与远端密钥状态，请稍候…' : 'Probing repository template & secrets status…';
+      shared.renderAttachExtraBox(linkBox, null);
+      if (hintEl) hintEl.textContent = isZh() ? '正在检查仓库配置与密码状态…' : 'Checking repository template & password status…';
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.textContent = isZh() ? '正在探测…' : 'Probing…';
@@ -1078,11 +1200,12 @@
     if (effProbeState === 'probe_failed') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      const errMsg = wsSelectedInspect?.probeError || repo.probeError || '';
+      shared.renderAttachExtraBox(linkBox, null);
+      const errMsg = effInspect?.probeError || repo.probeError || '';
       if (hintEl) {
         hintEl.textContent = isZh()
-          ? `模板探测失败${errMsg ? `（${errMsg}）` : ''}：为防止误把已有仓当空仓覆盖，已阻止接入。请检查网络或令牌权限后重新点击该仓库复检。`
-          : `Template probe failed${errMsg ? ` (${errMsg})` : ''}: attach blocked to prevent overwriting an existing repo. Check network/permissions and click the repo to re-probe.`;
+          ? `检查仓库配置失败${errMsg ? `（${errMsg}）` : ''}：为防误改原仓已暂停接入，请重新点击该仓库重试。`
+          : `Template probe failed${errMsg ? ` (${errMsg})` : ''}: attach blocked to prevent overwriting an existing repo. Click the repo to re-probe.`;
       }
       if (submitBtn) {
         submitBtn.disabled = true;
@@ -1096,7 +1219,13 @@
     if (effProbeState === 'confirmed_empty') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      if (hintEl) hintEl.textContent = isZh() ? '已明确确认该私有仓暂无 CloudDive 模板，接入时将写入启动配置并仅同步网关口令（不覆写既有存档密钥）。' : 'Confirmed empty private repo: attaching will bootstrap templates & sync gateway token (never overwrites existing archive key).';
+      shared.renderAttachExtraBox(linkBox, null);
+      const br = effInspect?.branch || repo.branch || '';
+      if (hintEl) {
+        hintEl.textContent = isZh()
+          ? `该私有仓${br ? `（分支 ${br}）` : ''}暂未配置 CloudDive，继续接入会写入启动配置；如需全新隔离环境可切到「新建私有仓」。`
+          : `This private repo${br ? ` (branch ${br})` : ''} has no CloudDive config yet. Continuing will write startup files, or switch to "Create New Private" for a fresh repo.`;
+      }
       if (submitBtn) submitBtn.textContent = p.btn_attach_init_submit;
       return;
     }
@@ -1105,42 +1234,30 @@
     if (submitBtn) submitBtn.textContent = p.btn_attach_submit;
     if (!modeSel) return;
 
+    const uiState = shared.deriveAttachSecretUiState(effInspect, {
+      backend: wsWizardBackend,
+      isIso,
+      localGatewayTokenPresent: Boolean(wsSecretsStatus.clouddive_api_token?.saved),
+      zh: isZh(),
+    });
+    wsLastAttachUiState = uiState;
+
     const prev = modeSel.value;
     modeSel.textContent = '';
-    const opts = [];
-    if (wsWizardBackend === 'cnb') {
-      const sec = wsSelectedInspect?.secretsInspect;
-      const matched = Boolean(!isIso && sec?.exists && sec?.hasApiToken && sec?.matchesLocalGatewayToken);
-      if (matched) opts.push(['inherit-global', isZh() ? '沿用全局 Vault 无损绑定（指纹一致 · 推荐）' : 'Bind w/ Global Vault (Matched · Recommended)']);
-      opts.push(['adopt-isolated', isZh() ? '独立 Vault 无损承接原密钥（推荐 · 不改远端）' : 'Adopt into Isolated Vault (Recommended · Zero Remote Edits)']);
-      if (!isIso) opts.push(['sync-api-token-only', isZh() ? '仅同步本地全局网关口令（保留存档密钥不动）' : 'Sync API Token Only (Keep Remote Archive Key)']);
-      opts.push(['user-supplied-token', isZh() ? '手动粘贴该仓原有 CLOUDDIVE_API_TOKEN' : 'Paste Existing CLOUDDIVE_API_TOKEN']);
-      for (const [v, lbl] of opts) {
-        const o = document.createElement('option');
-        o.value = v;
-        o.textContent = lbl;
-        modeSel.appendChild(o);
-      }
-      modeSel.value = prev && opts.some(([v]) => v === prev) ? prev : matched ? 'inherit-global' : 'adopt-isolated';
-    } else {
-      const hasGw = Boolean(wsSecretsStatus.clouddive_api_token?.saved);
-      if (!isIso && hasGw) opts.push(['reuse-local', isZh() ? '沿用本地网关口令直接绑定（不改远端）' : 'Reuse Local Gateway Token (Remote Untouched)']);
-      opts.push(['user-supplied-token', isZh() ? '粘贴该仓原有 CLOUDDIVE_API_TOKEN（不改远端）' : 'Paste Existing CLOUDDIVE_API_TOKEN']);
-      opts.push(['sync-api-token-only', isZh() ? '仅同步新 CLOUDDIVE_API_TOKEN（不动存档密钥）' : 'Sync CLOUDDIVE_API_TOKEN Only (Keep Archive Key)']);
-      for (const [v, lbl] of opts) {
-        const o = document.createElement('option');
-        o.value = v;
-        o.textContent = lbl;
-        modeSel.appendChild(o);
-      }
-      modeSel.value = prev && opts.some(([v]) => v === prev) ? prev : !isIso && hasGw ? 'reuse-local' : 'user-supplied-token';
+    for (const [v, lbl] of uiState.options) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = lbl;
+      modeSel.appendChild(o);
     }
+    modeSel.value = prev && uiState.options.some(([v]) => v === prev) ? prev : uiState.defaultMode;
     if (tokWrap) tokWrap.hidden = modeSel.value !== 'user-supplied-token';
     if (hintEl) {
-      hintEl.textContent = isZh()
-        ? '接入已有仓绝不覆盖 .cnb.yml / devcontainer.json，也绝不覆写远端 CLOUDDIVE_ARCHIVE_KEY。'
-        : 'Attaching never overwrites .cnb.yml / devcontainer.json or remote CLOUDDIVE_ARCHIVE_KEY.';
+      hintEl.textContent = uiState.statusText;
     }
+    shared.renderAttachExtraBox(linkBox, uiState, {
+      onSwitchToCreate: () => setWsMode('create', { user: true }),
+    });
   }
 
   function syncWsInitFormUi() {
@@ -1354,11 +1471,16 @@
         btn.appendChild(top);
         const sub = document.createElement('div');
         sub.className = 'cd-check-sub';
-        sub.textContent = [r.detected?.cpus ? `${r.detected.cpus}c` : '', r.detected?.resolution || '', r.detected?.secretsFile || ''].filter(Boolean).join(' · ');
+        if (pState === 'confirmed_clouddive' && r.detected) {
+          sub.textContent = [r.detected.cpus ? `${r.detected.cpus}c` : '', r.detected.resolution || '', r.detected.secretsFile || ''].filter(Boolean).join(' · ');
+        } else {
+          sub.textContent = r.description || (r.branch ? `${isZh() ? '分支' : 'branch'} ${r.branch}` : '');
+        }
         if (sub.textContent) btn.appendChild(sub);
         btn.addEventListener('click', () => {
           wsSelectedAttachSlug = r.slug;
           wsSelectedInspect = null;
+          resetWsAttachSelectionUi();
           const pidEl = document.getElementById('ws-attach-profile-id');
           if (pidEl) pidEl.value = deriveUniqueProfileId(b, r.slug || r.name);
           syncWsInitFormUi();
@@ -1379,14 +1501,18 @@
     try {
       const isIso = Boolean(document.getElementById('ws-init-vault-isolated')?.checked);
       const isoTok = isIso ? String(document.getElementById('ws-init-vault-token')?.value || '').trim() : '';
+      const confirmedBranch =
+        (repo.probeState === 'confirmed_clouddive' || repo.probeState === 'confirmed_empty') && repo.branch
+          ? repo.branch
+          : '';
       const res = await rpcCall(
         'ui/inspect_existing_repo',
         {
           backend: wsWizardBackend,
           repo: repo.slug,
-          ...(repo.branch ? { branch: repo.branch } : {}),
-          ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
-          ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
+          ...(confirmedBranch ? { branch: confirmedBranch } : {}),
+          ...(repo.probeState === 'confirmed_clouddive' && repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
+          ...(repo.probeState === 'confirmed_clouddive' && repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
           ...(isoTok ? { ephemeralToken: isoTok } : {}),
         },
         35000,
@@ -1398,7 +1524,7 @@
         repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
         repo.isCloudDive = repo.probeState === 'confirmed_clouddive';
         repo.probeError = res.probeError || '';
-        if (res.detected) repo.detected = res.detected;
+        repo.detected = repo.probeState === 'confirmed_clouddive' ? (res.detected || null) : null;
       }
     } catch (err) {
       if (!wsInspectGuard.isCurrent(token)) return;
@@ -1498,7 +1624,37 @@
     }
   });
   document.getElementById('ws-init-vault-mode')?.addEventListener('change', syncWsInitFormUi);
-  document.getElementById('ws-init-profile')?.addEventListener('input', syncWsInitFormUi);
+  let wsRepoNameUserEdited = false;
+  let wsProfileIdUserEdited = false;
+
+  function applyWsTimestampRepoName({ force = false } = {}) {
+    if (!force && wsRepoNameUserEdited) return;
+    const repoEl = document.getElementById('ws-init-repo');
+    const profEl = document.getElementById('ws-init-profile');
+    const name = shared.generateTimestampRepoName();
+    if (repoEl) repoEl.value = name;
+    if (profEl && !wsProfileIdUserEdited) profEl.value = name;
+    syncWsInitFormUi();
+  }
+
+  document.getElementById('ws-btn-init-repo-ts')?.addEventListener('click', () => {
+    wsRepoNameUserEdited = false;
+    applyWsTimestampRepoName({ force: true });
+  });
+  document.getElementById('ws-init-repo')?.addEventListener('input', () => {
+    wsRepoNameUserEdited = true;
+    const raw = String(document.getElementById('ws-init-repo')?.value || '').trim();
+    const profEl = document.getElementById('ws-init-profile');
+    if (profEl && !wsProfileIdUserEdited && raw) profEl.value = shared.deriveScopeSlug(raw);
+    syncWsInitFormUi();
+  });
+  document.getElementById('ws-init-profile')?.addEventListener('input', () => {
+    wsProfileIdUserEdited = true;
+    syncWsInitFormUi();
+  });
+  document.getElementById('ws-url-profile')?.addEventListener('change', () => {
+    void wsBootLogCtrl.syncFromBackend();
+  });
   document.getElementById('ws-attach-profile-id')?.addEventListener('input', syncWsInitFormUi);
   document.getElementById('ws-attach-ai-override-mode')?.addEventListener('change', syncWsAttachAiOverrideUi);
   document.getElementById('ws-init-vault-scope')?.addEventListener('input', () => { wsScopeManuallyEdited = true; });
@@ -1529,6 +1685,7 @@
     }
     wsSelectedAttachSlug = slug;
     wsSelectedInspect = null;
+    resetWsAttachSelectionUi();
     const pidEl = document.getElementById('ws-attach-profile-id');
     if (pidEl) pidEl.value = deriveUniqueProfileId(wsWizardBackend, entry.slug || entry.name);
     setWsMode('attach', { user: true });
@@ -1549,8 +1706,13 @@
   document.getElementById('ws-mode-attach')?.addEventListener('click', () => setWsMode('attach', { user: true }));
   document.getElementById('ws-mode-create')?.addEventListener('click', () => setWsMode('create', { user: true }));
   document.getElementById('ws-attach-adoption-mode')?.addEventListener('change', () => {
+    const val = document.getElementById('ws-attach-adoption-mode')?.value || '';
     const tokWrap = document.getElementById('ws-attach-user-tok-wrap');
-    if (tokWrap) tokWrap.hidden = document.getElementById('ws-attach-adoption-mode')?.value !== 'user-supplied-token';
+    if (tokWrap) tokWrap.hidden = val !== 'user-supplied-token';
+    const hintEl = document.getElementById('ws-attach-hint');
+    if (hintEl && wsLastAttachUiState?.hintsByMode?.[val]) {
+      hintEl.textContent = wsLastAttachUiState.hintsByMode[val];
+    }
   });
   document.getElementById('ws-init-owner-select')?.addEventListener('change', (ev) => {
     const v = String(ev.target.value || '');
@@ -1820,6 +1982,9 @@
         const isoBox = document.getElementById('ws-init-vault-isolated');
         if (isoBox) isoBox.checked = false;
         wsScopeManuallyEdited = false;
+        wsRepoNameUserEdited = false;
+        wsProfileIdUserEdited = false;
+        applyWsTimestampRepoName({ force: true });
         const panel = document.getElementById('ws-init-panel');
         if (panel) panel.hidden = true;
         showBanner(
@@ -1843,6 +2008,7 @@
   // Universal Visual Guide Lightbox Modal via shared.js (includes collapsed CNB least-privilege scopes)
   wsGuideModal.bindDomEvents();
 
+  applyWsTimestampRepoName();
   syncWsInitFormUi();
-  void initLocale().then(() => Promise.all([refreshWsSecrets(), refreshStatuses()]));
+  void initLocale().then(() => Promise.all([refreshWsSecrets(), refreshStatuses()])).then(() => wsBootLogCtrl.syncFromBackend());
 })();

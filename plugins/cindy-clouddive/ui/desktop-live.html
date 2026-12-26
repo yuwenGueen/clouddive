@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>CloudDive 云桌面</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --cd-bg: var(--color-background-primary, #f7f8fa);
+      --cd-card: var(--color-background-secondary, #ffffff);
+      --cd-border: var(--color-border-primary, rgba(15, 23, 42, 0.12));
+      --cd-text: var(--color-text-primary, #0f172a);
+      --cd-muted: var(--color-text-secondary, #475569);
+      --cd-brand: #1949E7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --cd-bg: var(--color-background-primary, #0b0e14);
+        --cd-card: var(--color-background-secondary, #131926);
+        --cd-border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
+        --cd-text: var(--color-text-primary, #e2e8f0);
+        --cd-muted: var(--color-text-secondary, #94a3b8);
+      }
+    }
+    html[data-theme="dark"] {
+      --cd-bg: var(--color-background-primary, #0b0e14);
+      --cd-card: var(--color-background-secondary, #131926);
+      --cd-border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
+      --cd-text: var(--color-text-primary, #e2e8f0);
+      --cd-muted: var(--color-text-secondary, #94a3b8);
+    }
+    html[data-theme="light"] {
+      --cd-bg: var(--color-background-primary, #f7f8fa);
+      --cd-card: var(--color-background-secondary, #ffffff);
+      --cd-border: var(--color-border-primary, rgba(15, 23, 42, 0.12));
+      --cd-text: var(--color-text-primary, #0f172a);
+      --cd-muted: var(--color-text-secondary, #475569);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--cd-bg);
+      color: var(--cd-text);
+      font: 13px/1.5 var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif);
+    }
+    #frame {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #0b0e14;
+    }
+    #frame[hidden] { display: none; }
+    #overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--cd-bg);
+    }
+    #overlay[hidden] { display: none; }
+    .card {
+      width: min(360px, 100%);
+      padding: 20px;
+      border-radius: 14px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-card);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      text-align: center;
+    }
+    .spinner {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: 2.5px solid var(--cd-border);
+      border-top-color: var(--cd-brand);
+      animation: spin 0.8s linear infinite;
+    }
+    .spinner[hidden] { display: none; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .title {
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--cd-text);
+    }
+    .desc {
+      font-size: 12.5px;
+      color: var(--cd-muted);
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: center;
+      margin-top: 4px;
+    }
+    .actions[hidden] { display: none; }
+    .btn {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 8px;
+      border: 1px solid var(--cd-border);
+      background: transparent;
+      color: var(--cd-text);
+      font: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: var(--cd-brand);
+      border-color: var(--cd-brand);
+      color: #fff;
+      font-weight: 600;
+    }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <iframe
+    id="frame"
+    hidden
+    title="CloudDive 云桌面"
+    allow="fullscreen"
+    allowfullscreen
+  ></iframe>
+
+  <div id="overlay" role="status" aria-live="polite">
+    <div class="card">
+      <div class="spinner" id="spinner"></div>
+      <div class="title" id="title">正在连接 CloudDive 云桌面…</div>
+      <p class="desc" id="desc">已开机时秒级进入，休眠时自动唤醒并恢复存档。</p>
+      <div class="actions" id="actions" hidden>
+        <button type="button" class="btn primary" id="retryBtn">重试连接 / 唤醒</button>
+        <button type="button" class="btn" id="openExtBtn" hidden>浏览器打开 ↗</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+
+    const frameEl = document.getElementById('frame');
+    const overlayEl = document.getElementById('overlay');
+    const spinnerEl = document.getElementById('spinner');
+    const titleEl = document.getElementById('title');
+    const descEl = document.getElementById('desc');
+    const actionsEl = document.getElementById('actions');
+    const retryBtn = document.getElementById('retryBtn');
+    const openExtBtn = document.getElementById('openExtBtn');
+
+    let app = null;
+    let disposed = false;
+    let busy = false;
+    let checkingAlive = false;
+    let lastViewerUrl = '';
+    let activeSn = '';
+    let activeProfile = '';
+    let lastCheckedAt = 0;
+    let activeAbort = null;
+    let checkAbort = null;
+    let slowTimer = null;
+
+    function isZh() {
+      const loc = app?.getHostContext?.()?.locale || 'zh-CN';
+      return /^zh\b/i.test(loc);
+    }
+
+    function applyHostContext() {
+      const ctx = app?.getHostContext?.() || {};
+      if (ctx.theme === 'dark' || ctx.theme === 'light') {
+        document.documentElement.dataset.theme = ctx.theme;
+      }
+      const vars = ctx.styles?.variables;
+      if (vars && typeof vars === 'object') {
+        for (const [k, v] of Object.entries(vars)) {
+          if (k.startsWith('--') && typeof v === 'string') {
+            document.documentElement.style.setProperty(k, v);
+          }
+        }
+      }
+      const inputProfile = typeof ctx.cindy?.input?.profile === 'string' ? ctx.cindy.input.profile.trim() : '';
+      if (inputProfile && inputProfile !== activeProfile) {
+        activeProfile = inputProfile;
+        if (app && !busy) {
+          void ensureDesktop({ forceReload: true });
+        }
+        return;
+      }
+      const winVisible = ctx.cindy?.window?.visible;
+      if (winVisible === false) {
+        if (checkAbort) {
+          try { checkAbort.abort(); } catch {}
+          checkAbort = null;
+        }
+        return;
+      }
+      if (winVisible !== false && activeSn && !busy && !checkingAlive && Date.now() - lastCheckedAt >= 15_000) {
+        void verifyStillAliveSilently();
+      }
+    }
+
+    function showLoading(title, desc) {
+      overlayEl.hidden = false;
+      spinnerEl.hidden = false;
+      actionsEl.hidden = true;
+      titleEl.textContent = title;
+      descEl.textContent = desc;
+    }
+
+    function showError(msg) {
+      overlayEl.hidden = false;
+      spinnerEl.hidden = true;
+      actionsEl.hidden = false;
+      titleEl.textContent = isZh() ? '暂时无法连接云桌面' : 'Could not connect to CloudDive';
+      descEl.textContent = msg || (isZh() ? '请点击重试或检查插件凭证配置。' : 'Click Retry or check plugin credentials.');
+      retryBtn.textContent = isZh() ? '重试连接 / 唤醒' : 'Retry / Wake';
+      openExtBtn.textContent = isZh() ? '浏览器打开 ↗' : 'Open in Browser ↗';
+      openExtBtn.hidden = !lastViewerUrl;
+    }
+
+    function parseToolPayload(res) {
+      if (res?.structuredContent && typeof res.structuredContent === 'object') {
+        return res.structuredContent;
+      }
+      const txt = res?.content?.find((b) => b.type === 'text')?.text;
+      if (txt) {
+        try { return JSON.parse(txt); } catch {}
+      }
+      return { ok: !res?.isError, error: txt || '' };
+    }
+
+    function buildIframeSrc(viewerUrl) {
+      try {
+        const u = new URL(viewerUrl);
+        if (u.protocol !== 'https:' && u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') {
+          return '';
+        }
+        const tk = u.searchParams.get('ticket');
+        if (tk && !u.hash) {
+          u.hash = `ticket=${encodeURIComponent(tk)}`;
+        }
+        return u.toString();
+      } catch {
+        return '';
+      }
+    }
+
+    async function verifyStillAliveSilently() {
+      if (disposed || busy || checkingAlive || !app || !activeSn) return;
+      checkingAlive = true;
+      lastCheckedAt = Date.now();
+      if (checkAbort) {
+        try { checkAbort.abort(); } catch {}
+      }
+      checkAbort = new AbortController();
+      try {
+        const args = activeProfile ? { profile: activeProfile } : {};
+        const res = await app.callServerTool(
+          { name: 'clouddive_ui_state', arguments: args },
+          { timeout: 10_000, maxTotalTimeout: 10_000, signal: checkAbort.signal },
+        );
+        if (disposed) return;
+        const data = parseToolPayload(res);
+        if (!res?.isError && data?.ok !== false) {
+          const liveSn = String(data?.running?.sn || '');
+          if (!liveSn || liveSn !== activeSn) {
+            void ensureDesktop({ forceReload: true });
+          }
+        }
+      } catch {
+        // Silent check errors never disrupt a mounted iframe.
+      } finally {
+        checkingAlive = false;
+      }
+    }
+
+    async function ensureDesktop({ forceReload = false } = {}) {
+      if (disposed || busy || !app) return;
+      busy = true;
+      retryBtn.disabled = true;
+      clearTimeout(slowTimer);
+      if (activeAbort) {
+        try { activeAbort.abort(); } catch {}
+      }
+      activeAbort = new AbortController();
+
+      if (forceReload || !activeSn) {
+        frameEl.hidden = true;
+        showLoading(
+          isZh() ? '正在连接 CloudDive 云桌面…' : 'Connecting to CloudDive…',
+          isZh() ? '已开机时秒级进入，休眠时自动唤醒并恢复存档。' : 'Instant when running; auto-wakes if hibernated.',
+        );
+      }
+
+      slowTimer = setTimeout(() => {
+        if (!disposed && busy) {
+          showLoading(
+            isZh() ? '正在唤醒休眠中的云电脑…' : 'Waking hibernated cloud desktop…',
+            isZh() ? '正在拉起容器并恢复加密存档，通常需要 15～25 秒。' : 'Booting container and restoring encrypted snapshot (~15–25s).',
+          );
+        }
+      }, 2200);
+
+      try {
+        const args = { action: 'ensure_live', ...(activeProfile ? { profile: activeProfile } : {}) };
+        const res = await app.callServerTool(
+          { name: 'clouddive_ui_action', arguments: args },
+          { timeout: 240_000, maxTotalTimeout: 240_000, signal: activeAbort.signal },
+        );
+        clearTimeout(slowTimer);
+        if (disposed) return;
+        const data = parseToolPayload(res);
+        if (res?.isError || data?.ok === false || !data?.viewerUrl) {
+          throw new Error(data?.error || (isZh() ? '云桌面暂未就绪，请重试。' : 'Cloud desktop is not ready.'));
+        }
+        lastViewerUrl = data.viewerUrl;
+        lastCheckedAt = Date.now();
+        const src = buildIframeSrc(data.viewerUrl);
+        if (!src) {
+          throw new Error(isZh() ? '返回的云桌面地址无效。' : 'Invalid cloud desktop URL.');
+        }
+        const sameLive = !forceReload && activeSn && data.sn && activeSn === data.sn && !frameEl.hidden;
+        activeSn = String(data.sn || '');
+        if (data.profile) activeProfile = String(data.profile);
+        if (!sameLive) {
+          frameEl.src = src;
+          frameEl.hidden = false;
+        }
+        overlayEl.hidden = true;
+      } catch (err) {
+        clearTimeout(slowTimer);
+        if (disposed) return;
+        showError(err instanceof Error ? err.message : String(err));
+      } finally {
+        busy = false;
+        retryBtn.disabled = false;
+      }
+    }
+
+    retryBtn.addEventListener('click', () => {
+      void ensureDesktop({ forceReload: true });
+    });
+    openExtBtn.addEventListener('click', () => {
+      if (lastViewerUrl && app?.openLink) {
+        void app.openLink({ url: lastViewerUrl }).catch(() => {});
+      }
+    });
+
+    async function boot() {
+      const nextApp = new App({ name: 'CloudDive Desktop Live', version: '0.6.0' }, {}, { autoResize: false });
+      nextApp.onhostcontextchanged = () => {
+        applyHostContext();
+      };
+      nextApp.onteardown = async () => {
+        disposed = true;
+        clearTimeout(slowTimer);
+        if (activeAbort) {
+          try { activeAbort.abort(); } catch {}
+        }
+        if (checkAbort) {
+          try { checkAbort.abort(); } catch {}
+        }
+        return {};
+      };
+      app = nextApp;
+      try {
+        await nextApp.connect(undefined, { timeout: 10_000, maxTotalTimeout: 10_000 });
+        if (disposed) return;
+        const initProfile = nextApp.getHostContext?.()?.cindy?.input?.profile;
+        if (typeof initProfile === 'string' && initProfile.trim()) {
+          activeProfile = initProfile.trim();
+        }
+        applyHostContext();
+        await ensureDesktop();
+      } catch (err) {
+        if (disposed) return;
+        showError(err instanceof Error ? err.message : (isZh() ? '无法连接 Cindy 宿主，请点重试。' : 'Could not connect to Cindy host.'));
+      }
+    }
+
+    void boot();
+  </script>
+</body>
+</html>

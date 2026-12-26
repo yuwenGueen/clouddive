@@ -1,6 +1,6 @@
 'use strict';
 
-// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.5.13).
+// Zero-dependency Node JSON-RPC 2.0 worker for the CloudDive Cindy plugin (v0.6.0).
 // Security invariants:
 //   - NEVER reads local ~/.config/clouddive/secrets.env or returns any token/key/password.
 //   - Independent plugin home (~/.clouddive-plugin or CLOUDDIVE_PLUGIN_HOME) is strictly confined
@@ -29,10 +29,88 @@ const path = require('node:path');
 const readline = require('node:readline');
 const vaultProvider = require('./vault-provider.cjs');
 
-const PLUGIN_VERSION_DEFAULT = '0.5.13';
-const ALLOWED_CNB_SYNC_ACTIONS = new Set(['sync', 'inspect', 'adopt_to_scope']);
+const PLUGIN_VERSION_DEFAULT = '0.6.0';
 const WORKER_INSTANCE_ID = crypto.randomUUID();
 const liveInMemoryOpTokens = new Set();
+
+function assertSyncActionOnly(method, params) {
+  if (params !== undefined && params !== null && Object.prototype.hasOwnProperty.call(params, 'action')) {
+    if (params.action !== undefined && params.action !== 'sync') {
+      throw makeCodedError(
+        'INVALID_ACTION',
+        `Unsupported ${method} action ${JSON.stringify(params.action)}. Only omitted or 'sync' is allowed.`,
+        -32602,
+      );
+    }
+  }
+}
+
+function assertApiTokenOnlyMethod(method, params) {
+  if (params?.allowArchiveKeyWrite === true || params?.apiTokenOnly === false) {
+    throw makeCodedError(
+      'ARCHIVE_KEY_WRITE_FORBIDDEN',
+      `Method '${method}' is strictly API-token-only and forbids writing CLOUDDIVE_ARCHIVE_KEY.`,
+      -32602,
+    );
+  }
+}
+
+function assertGlobalOnlySource(method, params, { allowTargetScope = false } = {}) {
+  const rawVaultScope = String(params?.vaultScope || '').trim();
+  const rawSourceScope = String(params?.sourceVaultScope || '').trim();
+  const rawEphemeral = typeof params?.ephemeralToken === 'string' ? params.ephemeralToken.trim() : '';
+  if (rawVaultScope && rawVaultScope !== vaultProvider.DEFAULT_VAULT_SCOPE) {
+    throw makeCodedError(
+      'SCOPED_METHOD_REQUIRED',
+      `Global method '${method}' forbids isolated vaultScope '${rawVaultScope}'; use the dedicated *_scoped or unbound method instead.`,
+      -32602,
+    );
+  }
+  if (rawSourceScope && rawSourceScope !== vaultProvider.DEFAULT_VAULT_SCOPE) {
+    throw makeCodedError(
+      'SCOPED_METHOD_REQUIRED',
+      `Global method '${method}' forbids sourceVaultScope '${rawSourceScope}'; use the unbound method instead.`,
+      -32602,
+    );
+  }
+  if (rawEphemeral) {
+    throw makeCodedError(
+      'SCOPED_METHOD_REQUIRED',
+      `Global method '${method}' forbids ephemeralToken; use the unbound method instead.`,
+      -32602,
+    );
+  }
+  if (!allowTargetScope) {
+    const rawScope = String(params?.scope || '').trim();
+    if (rawScope && rawScope !== vaultProvider.DEFAULT_VAULT_SCOPE) {
+      throw makeCodedError(
+        'SCOPED_METHOD_REQUIRED',
+        `Global method '${method}' forbids scope '${rawScope}'; use the dedicated *_scoped method instead.`,
+        -32602,
+      );
+    }
+  }
+}
+
+function requireIsolatedScope(method, params) {
+  if (typeof params?.ephemeralToken === 'string' && params.ephemeralToken.trim()) {
+    throw makeCodedError(
+      'INVALID_ARGUMENT',
+      `Scoped method '${method}' forbids ephemeralToken; store credentials in the isolated vault scope.`,
+      -32602,
+    );
+  }
+  const cleanScope = vaultProvider.validateVaultScope(params?.vaultScope, { allowDefault: false });
+  const rawSourceScope = String(params?.sourceVaultScope || '').trim();
+  if (rawSourceScope && rawSourceScope !== cleanScope) {
+    throw makeCodedError(
+      'INVALID_ARGUMENT',
+      `Scoped method '${method}' forbids mixed sourceVaultScope '${rawSourceScope}'.`,
+      -32602,
+    );
+  }
+  return cleanScope;
+}
 
 function isTestOverridesAllowed(rpcContext) {
   if (rpcContext?.fromStdio === true) {
@@ -143,7 +221,7 @@ const DEFAULT_MAX_FILE_BYTES = 220 * 1024; // Keeps payload safely under Cindy's
 const MAX_STDOUT_LINE_BYTES = 950 * 1024;
 const RESOLUTION_RE = /^(\d{3,4})x(\d{3,4})$/i;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
-const SECRETS_FILE_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*\.ya?ml$/i;
+const SECRETS_FILE_RE = /^[A-Za-z0-9_.-]+\.ya?ml$/i;
 const TEMPLATES_DIR = path.join(__dirname, '..', 'templates');
 
 // ---------------------------------------------------------------------------
@@ -177,9 +255,22 @@ function validateBranch(raw) {
 }
 
 function validateSecretsFilename(raw) {
-  const s = String(raw || 'clouddive.yml').trim().replace(/^\/+/, '');
-  if (!s || !SECRETS_FILE_RE.test(s) || s.includes('..') || s.split('/').some((p) => p.toLowerCase().startsWith('.git'))) {
-    throw new Error(`Invalid CNB secrets filename '${raw}'. Expected a safe .yml path such as clouddive.yml.`);
+  const s = String(raw || 'clouddive.yml').trim();
+  const lower = s.toLowerCase();
+  if (
+    !s ||
+    s.includes('/') ||
+    s.includes('\\') ||
+    s.includes('..') ||
+    lower === '.cnb.yml' ||
+    lower === '.cnb.yaml' ||
+    lower.startsWith('.git') ||
+    !SECRETS_FILE_RE.test(s)
+  ) {
+    throw makeCodedError(
+      'INVALID_SECRETS_FILE',
+      `Invalid CNB secrets filename '${raw}'. Expected a single root-level .yml/.yaml filename (not .cnb.yml).`,
+    );
   }
   return s;
 }
@@ -756,6 +847,91 @@ function verifyCnbAnonymousDenied(repoSlug, { apiEndpoint = 'https://api.cnb.coo
   });
 }
 
+function isCnbSecretRepoTokenForbidden(status, data) {
+  if (status === 403 && data && typeof data === 'object') {
+    if (Number(data.errcode) === 7) return true;
+    if (typeof data.errmsg === 'string' && /secret\s+repos?(?:itory)?(?:\s*\(s\))?(?:\s+that)?\s+do(?:es)?\s+not\s+support\s+token\s+access/i.test(data.errmsg)) {
+      return true;
+    }
+  }
+  if (status === 200 && data && typeof data === 'object') {
+    const raw =
+      typeof data.visibility_level === 'string'
+        ? data.visibility_level
+        : typeof data.visibility === 'string'
+          ? data.visibility
+          : '';
+    if (raw.trim().toLowerCase() === 'secret') return true;
+  }
+  return false;
+}
+
+function verifyCnbAuthenticatedPrivateRepo(repoSlug, cnbToken, { apiEndpoint = 'https://api.cnb.cool', timeoutMs = 8000 } = {}) {
+  const encodedPath = `/${repoSlug.split('/').map(encodeURIComponent).join('/')}`;
+  const targetUrl = new URL(encodedPath, apiEndpoint);
+  const client = targetUrl.protocol === 'http:' ? http : https;
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.cnb.api+json',
+          Authorization: `Bearer ${cnbToken}`,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let bytes = 0;
+        res.on('data', (c) => {
+          if (bytes < 65536) {
+            chunks.push(c);
+            bytes += c.length;
+          }
+        });
+        res.on('end', () => {
+          const code = Number(res.statusCode || 0);
+          let data = null;
+          try {
+            data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {}
+          if (isCnbSecretRepoTokenForbidden(code, data)) {
+            reject(
+              makeCodedError(
+                'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+                `CNB repository '${repoSlug}' is a Secret repository that does not support token access (HTTP ${code}${data?.errcode !== undefined ? `, errcode=${data.errcode}` : ''}).`,
+              ),
+            );
+            return;
+          }
+          if (code === 200) {
+            const rawVis =
+              typeof data?.visibility_level === 'string'
+                ? data.visibility_level
+                : typeof data?.visibility === 'string'
+                  ? data.visibility
+                  : '';
+            const vis = rawVis.trim().toLowerCase();
+            if (!vis) {
+              reject(makeCodedError('REPO_VISIBILITY_UNKNOWN', `SECURITY REFUSAL: CNB repo '${repoSlug}' returned missing visibility.`));
+              return;
+            }
+            if (vis !== 'private') {
+              reject(makeCodedError('PUBLIC_REPO_REFUSED', `SECURITY REFUSAL: CNB repo '${repoSlug}' is not private (visibility=${rawVis}).`));
+              return;
+            }
+          }
+          resolve({ ok: code === 200, status: code, data });
+        });
+      },
+    );
+    req.on('timeout', () => req.destroy(new Error('CNB repo check timed out.')));
+    req.on('error', (err) => reject(new Error(sanitizeSecretText(err.message, [cnbToken]))));
+    req.end();
+  });
+}
+
 function withCnbGitSession({ cnbToken, secretValues = [] }, fn) {
   const gitBin = findExecutableOnPath('git');
   if (!gitBin) {
@@ -1070,47 +1246,66 @@ async function readCnbRemoteSecretsFile({
     await verifyCnbAnonymousDenied(cleanRepo, { apiEndpoint: _testApiEndpoint || 'https://api.cnb.cool' });
   }
 
-  return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
-    const exactRef = `refs/heads/${cleanBranch}`;
-    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
-    if (lsProc.status !== 0) {
-      const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken]);
-      throw new Error(`Failed to inspect CNB secrets repo '${cleanRepo}': ${detail}`);
+  try {
+    return withCnbGitSession({ cnbToken }, ({ tmpRoot, runGit }) => {
+      const exactRef = `refs/heads/${cleanBranch}`;
+      const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
+      if (lsProc.status !== 0) {
+        const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken]);
+        const gitErr = new Error(`Failed to inspect CNB secrets repo '${cleanRepo}': ${detail}`);
+        gitErr._lsRemoteFailed = true;
+        throw gitErr;
+      }
+      const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, cleanBranch);
+      const hasRemoteBranch = Boolean(expectedOldOid);
+      if (!hasRemoteBranch) {
+        return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
+      }
+      const workDir = path.join(tmpRoot, 'secrets-ro');
+      fs.mkdirSync(workDir, { recursive: true });
+      runGit(['init'], { cwd: workDir });
+      runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+      runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${cleanBranch}`], { cwd: workDir });
+      const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
+      if (fetchedOid !== expectedOldOid) {
+        throw makeCodedError(
+          'BRANCH_OID_MISMATCH',
+          `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting secrets read.`,
+        );
+      }
+      runGit(['checkout', '-B', cleanBranch, expectedOldOid], { cwd: workDir });
+      const { targetPath } = resolveConfinedRepoFile(workDir, cleanFile);
+      if (!fs.existsSync(targetPath)) {
+        return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
+      }
+      const raw = fs.readFileSync(targetPath, 'utf8');
+      const parsed = parseCnbSecretsYaml(raw);
+      return {
+        exists: true,
+        apiToken: parsed.apiToken,
+        archiveKey: parsed.archiveKey,
+        allowSlugs: parsed.allowSlugs,
+        secretsRepo: cleanRepo,
+        secretsFile: cleanFile,
+        branch: cleanBranch,
+      };
+    });
+  } catch (err) {
+    if (err?._lsRemoteFailed && !_testSkipAnonymousCheck) {
+      let secretErr = null;
+      try {
+        await verifyCnbAuthenticatedPrivateRepo(cleanRepo, cnbToken, {
+          apiEndpoint: _testApiEndpoint || 'https://api.cnb.cool',
+        });
+      } catch (probeErr) {
+        if (probeErr?.code === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN' || probeErr?.code === 'PUBLIC_REPO_REFUSED') {
+          secretErr = probeErr;
+        }
+      }
+      if (secretErr) throw secretErr;
     }
-    const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, cleanBranch);
-    const hasRemoteBranch = Boolean(expectedOldOid);
-    if (!hasRemoteBranch) {
-      return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
-    }
-    const workDir = path.join(tmpRoot, 'secrets-ro');
-    fs.mkdirSync(workDir, { recursive: true });
-    runGit(['init'], { cwd: workDir });
-    runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
-    runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${cleanBranch}`], { cwd: workDir });
-    const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
-    if (fetchedOid !== expectedOldOid) {
-      throw makeCodedError(
-        'BRANCH_OID_MISMATCH',
-        `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting secrets read.`,
-      );
-    }
-    runGit(['checkout', '-B', cleanBranch, expectedOldOid], { cwd: workDir });
-    const { targetPath } = resolveConfinedRepoFile(workDir, cleanFile);
-    if (!fs.existsSync(targetPath)) {
-      return { exists: false, apiToken: '', archiveKey: '', allowSlugs: [], secretsRepo: cleanRepo, secretsFile: cleanFile, branch: cleanBranch };
-    }
-    const raw = fs.readFileSync(targetPath, 'utf8');
-    const parsed = parseCnbSecretsYaml(raw);
-    return {
-      exists: true,
-      apiToken: parsed.apiToken,
-      archiveKey: parsed.archiveKey,
-      allowSlugs: parsed.allowSlugs,
-      secretsRepo: cleanRepo,
-      secretsFile: cleanFile,
-      branch: cleanBranch,
-    };
-  });
+    throw err;
+  }
 }
 
 async function opCnbInspectRemoteSecrets(params, secrets, rpcContext = null) {
@@ -1273,13 +1468,20 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
   const allowSlugs = Array.isArray(params?.allowSlugs)
     ? params.allowSlugs.map((s) => String(s || '').trim()).filter(Boolean)
     : [];
+  if (allowSlugs.some((s) => s.toLowerCase() === secretsRepo.toLowerCase())) {
+    throw makeCodedError(
+      'INVALID_SECRETS_REPO',
+      `CNB secrets repo '${secretsRepo}' must not be the same as the runner repository.`,
+    );
+  }
   const force = Boolean(params?.force);
   const skipAnon = Boolean(readTestOverride(params, '_testSkipAnonymousCheck', false, rpcContext));
   const beforePushHook = readTestOverride(params, '_testBeforePush', null, rpcContext);
   const remoteUrl = buildCnbRemoteUrl(secretsRepo, readTestOverride(params, '_testGitBaseUrl', '', rpcContext));
+  const apiEndpoint = readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext);
 
   if (!skipAnon) {
-    await verifyCnbAnonymousDenied(secretsRepo, { apiEndpoint: readTestOverride(params, '_testApiEndpoint', 'https://api.cnb.cool', rpcContext) });
+    await verifyCnbAnonymousDenied(secretsRepo, { apiEndpoint });
   }
 
   // When apiTokenOnly is true, NEVER touch CLOUDDIVE_ARCHIVE_KEY so existing encrypted archives remain readable.
@@ -1287,94 +1489,111 @@ async function opCnbSyncSecrets(params, secrets, rpcContext = null) {
     ? { CLOUDDIVE_API_TOKEN: apiToken }
     : { CLOUDDIVE_API_TOKEN: apiToken, CLOUDDIVE_ARCHIVE_KEY: archiveKey };
 
-  return withCnbGitSession({ cnbToken, secretValues: [apiToken, archiveKey].filter(Boolean) }, ({ tmpRoot, runGit }) => {
-    const exactRef = `refs/heads/${branch}`;
-    const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
-    if (lsProc.status !== 0) {
-      const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken, apiToken, archiveKey]);
-      throw new Error(`Failed to inspect CNB secrets repo '${secretsRepo}': ${detail}`);
-    }
-    const workDir = path.join(tmpRoot, 'secrets');
-    const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, branch);
-    const hasRemoteBranch = Boolean(expectedOldOid);
-    if (hasRemoteBranch) {
-      fs.mkdirSync(workDir, { recursive: true });
-      runGit(['init'], { cwd: workDir });
-      runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
-      runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${branch}`], { cwd: workDir });
-      const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
-      if (fetchedOid !== expectedOldOid) {
-        throw makeCodedError(
-          'BRANCH_OID_MISMATCH',
-          `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting secrets sync.`,
-        );
+  try {
+    return withCnbGitSession({ cnbToken, secretValues: [apiToken, archiveKey].filter(Boolean) }, ({ tmpRoot, runGit }) => {
+      const exactRef = `refs/heads/${branch}`;
+      const lsProc = runGit(['ls-remote', '--heads', remoteUrl, exactRef], { check: false });
+      if (lsProc.status !== 0) {
+        const detail = sanitizeSecretText(String(lsProc.stderr || lsProc.stdout || '').trim().slice(0, 320), [cnbToken, apiToken, archiveKey]);
+        const gitErr = new Error(`Failed to inspect CNB secrets repo '${secretsRepo}': ${detail}`);
+        gitErr._lsRemoteFailed = true;
+        throw gitErr;
       }
-      runGit(['checkout', '-B', branch, expectedOldOid], { cwd: workDir });
-    } else {
-      fs.mkdirSync(workDir, { recursive: true });
-      runGit(['init'], { cwd: workDir });
-      runGit(['checkout', '-B', branch], { cwd: workDir });
-      runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
-    }
+      const workDir = path.join(tmpRoot, 'secrets');
+      const expectedOldOid = findExactRemoteHeadOid(lsProc.stdout, branch);
+      const hasRemoteBranch = Boolean(expectedOldOid);
+      if (hasRemoteBranch) {
+        fs.mkdirSync(workDir, { recursive: true });
+        runGit(['init'], { cwd: workDir });
+        runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+        runGit(['fetch', '--depth', '1', 'origin', `+${exactRef}:refs/remotes/origin/${branch}`], { cwd: workDir });
+        const fetchedOid = String(runGit(['rev-parse', 'FETCH_HEAD'], { cwd: workDir }).stdout || '').trim().toLowerCase();
+        if (fetchedOid !== expectedOldOid) {
+          throw makeCodedError(
+            'BRANCH_OID_MISMATCH',
+            `Fetched OID (${fetchedOid}) for '${exactRef}' did not match preflight OID (${expectedOldOid}); aborting secrets sync.`,
+          );
+        }
+        runGit(['checkout', '-B', branch, expectedOldOid], { cwd: workDir });
+      } else {
+        fs.mkdirSync(workDir, { recursive: true });
+        runGit(['init'], { cwd: workDir });
+        runGit(['checkout', '-B', branch], { cwd: workDir });
+        runGit(['remote', 'add', 'origin', remoteUrl], { cwd: workDir });
+      }
 
-    const { targetPath } = resolveConfinedRepoFile(workDir, secretsFile);
-    const existed = fs.existsSync(targetPath);
-    const existingRaw = existed ? fs.readFileSync(targetPath, 'utf8') : '';
-    const merged = mergeCnbSecretsYaml(existingRaw, updates, {
-      allowSlugs,
-      isNewFile: !existed,
-      force,
-    });
-    if (!merged.changed) {
+      const { targetPath } = resolveConfinedRepoFile(workDir, secretsFile);
+      const existed = fs.existsSync(targetPath);
+      const existingRaw = existed ? fs.readFileSync(targetPath, 'utf8') : '';
+      const merged = mergeCnbSecretsYaml(existingRaw, updates, {
+        allowSlugs,
+        isNewFile: !existed,
+        force,
+      });
+      if (!merged.changed) {
+        return {
+          ok: true,
+          synced: true,
+          updated: false,
+          created: false,
+          apiTokenOnly,
+          touchedArchiveKey: false,
+          secretsRepo,
+          secretsFile,
+          secretsFileUrl: `https://cnb.cool/${secretsRepo}/-/blob/${branch}/${secretsFile}`,
+        };
+      }
+
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      resolveConfinedRepoFile(workDir, secretsFile);
+      fs.writeFileSync(targetPath, merged.text, { encoding: 'utf8', mode: 0o600 });
+      runGit(['add', secretsFile], { cwd: workDir });
+      runGit(
+        [
+          '-c', 'commit.gpgsign=false',
+          '-c', 'core.autocrlf=false',
+          '-c', 'user.name=CloudDive',
+          '-c', 'user.email=clouddive@noreply.local',
+          'commit', '-m', apiTokenOnly ? 'chore: sync CloudDive API token only' : 'chore: sync CloudDive desktop secrets',
+        ],
+        { cwd: workDir },
+      );
+      if (typeof beforePushHook === 'function') {
+        beforePushHook({ secretsRepo, secretsFile, branch, exactRef, expectedOldOid, hasRemoteBranch, workDir });
+      }
+      if (hasRemoteBranch) {
+        // CAS push: refuses to recreate a deleted branch or overwrite concurrent commits!
+        runGit(['push', `--force-with-lease=${exactRef}:${expectedOldOid}`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
+      } else {
+        // CAS create-only push: succeeds ONLY if target branch still does not exist on remote!
+        runGit(['push', `--force-with-lease=${exactRef}:`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
+      }
       return {
         ok: true,
         synced: true,
-        updated: false,
-        created: false,
+        updated: true,
+        created: !existed,
         apiTokenOnly,
-        touchedArchiveKey: false,
+        touchedArchiveKey: !apiTokenOnly,
         secretsRepo,
         secretsFile,
         secretsFileUrl: `https://cnb.cool/${secretsRepo}/-/blob/${branch}/${secretsFile}`,
       };
+    });
+  } catch (err) {
+    if (err?._lsRemoteFailed && !skipAnon) {
+      let secretErr = null;
+      try {
+        await verifyCnbAuthenticatedPrivateRepo(secretsRepo, cnbToken, { apiEndpoint });
+      } catch (probeErr) {
+        if (probeErr?.code === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN' || probeErr?.code === 'PUBLIC_REPO_REFUSED') {
+          secretErr = probeErr;
+        }
+      }
+      if (secretErr) throw secretErr;
     }
-
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    resolveConfinedRepoFile(workDir, secretsFile);
-    fs.writeFileSync(targetPath, merged.text, { encoding: 'utf8', mode: 0o600 });
-    runGit(['add', secretsFile], { cwd: workDir });
-    runGit(
-      [
-        '-c', 'commit.gpgsign=false',
-        '-c', 'core.autocrlf=false',
-        '-c', 'user.name=CloudDive',
-        '-c', 'user.email=clouddive@noreply.local',
-        'commit', '-m', apiTokenOnly ? 'chore: sync CloudDive API token only' : 'chore: sync CloudDive desktop secrets',
-      ],
-      { cwd: workDir },
-    );
-    if (typeof beforePushHook === 'function') {
-      beforePushHook({ secretsRepo, secretsFile, branch, exactRef, expectedOldOid, hasRemoteBranch, workDir });
-    }
-    if (hasRemoteBranch) {
-      // CAS push: refuses to recreate a deleted branch or overwrite concurrent commits!
-      runGit(['push', `--force-with-lease=${exactRef}:${expectedOldOid}`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
-    } else {
-      // CAS create-only push: succeeds ONLY if target branch still does not exist on remote!
-      runGit(['push', `--force-with-lease=${exactRef}:`, 'origin', `HEAD:${exactRef}`], { cwd: workDir });
-    }
-    return {
-      ok: true,
-      synced: true,
-      updated: true,
-      created: !existed,
-      apiTokenOnly,
-      touchedArchiveKey: !apiTokenOnly,
-      secretsRepo,
-      secretsFile,
-      secretsFileUrl: `https://cnb.cool/${secretsRepo}/-/blob/${branch}/${secretsFile}`,
-    };
-  });
+    throw err;
+  }
 }
 
 function opCnbPatchSpec(params, secrets, rpcContext = null) {
@@ -1568,31 +1787,88 @@ function opGithubSyncSecrets(params, secrets, rpcContext = null) {
 // Local ~/.config/clouddive Non-Secret Profile Scanner & Workdir File Helpers
 // ---------------------------------------------------------------------------
 
-function parseSafeEnvFile(filePath) {
-  const out = {};
-  if (!filePath || !fs.existsSync(filePath)) return out;
-  let raw = '';
+const MAX_LOCAL_CLI_ENV_BYTES = 256 * 1024;
+const ALLOWED_CLI_SECRET_KEYS = new Set(['CLOUDDIVE_API_TOKEN', 'CNB_TOKEN', 'GITHUB_TOKEN', 'CLOUDDIVE_ARCHIVE_KEY']);
+
+function isSafeRealDir(dirPath, onSymlink = null) {
+  if (!dirPath) return false;
   try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile() || stat.size > 256 * 1024) return out;
-    raw = fs.readFileSync(filePath, 'utf8');
+    const lst = fs.lstatSync(dirPath);
+    if (lst.isSymbolicLink()) {
+      if (typeof onSymlink === 'function') onSymlink(dirPath);
+      return false;
+    }
+    return lst.isDirectory();
   } catch {
-    return out;
+    return false;
   }
+}
+
+function openRegularFileNoFollow(filePath, { maxBytes = MAX_LOCAL_CLI_ENV_BYTES, rejectSymlink = false } = {}) {
+  let lst;
+  try { lst = fs.lstatSync(filePath); } catch { return null; }
+  if (lst.isSymbolicLink()) {
+    if (rejectSymlink) throw makeCodedError('LOCAL_CLI_SYMLINK_FORBIDDEN', `Refusing symlink file in local CLI home: ${path.basename(filePath)}`);
+    return null;
+  }
+  if (!lst.isFile() || lst.size > maxBytes) return null;
+  const flags = fs.constants.O_RDONLY | (typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0);
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) { fs.closeSync(fd); fd = -1; return null; }
+    return { fd, size: st.size };
+  } catch (err) {
+    if (fd >= 0) try { fs.closeSync(fd); } catch {}
+    if (rejectSymlink && (err?.code === 'ELOOP' || err?.code === 'EMLINK')) {
+      throw makeCodedError('LOCAL_CLI_SYMLINK_FORBIDDEN', `Refusing symlink file in local CLI home: ${path.basename(filePath)}`);
+    }
+    return null;
+  }
+}
+
+function hasOwnRegularSecretsFile(dirPath) {
+  const opened = openRegularFileNoFollow(path.join(dirPath, 'secrets.env'));
+  if (!opened) return false;
+  try { fs.closeSync(opened.fd); } catch {}
+  return true;
+}
+
+function readSafeRegularEnvText(filePath, opts = {}) {
+  const maxBytes = opts.maxBytes || MAX_LOCAL_CLI_ENV_BYTES;
+  const opened = openRegularFileNoFollow(filePath, opts);
+  if (!opened) return null;
+  try {
+    const raw = fs.readFileSync(opened.fd, 'utf8');
+    return Buffer.byteLength(raw, 'utf8') > maxBytes ? null : raw;
+  } catch {
+    return null;
+  } finally {
+    try { fs.closeSync(opened.fd); } catch {}
+  }
+}
+
+function parseEnvKeysStrict(raw, allowedKeys) {
+  const out = {};
+  if (typeof raw !== 'string' || !raw) return out;
   for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    let line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
+    if (/^export\s+/.test(line)) line = line.replace(/^export\s+/, '').trim();
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
-    if (!ALLOWED_CONFIG_KEYS.has(key)) continue;
+    if (!allowedKeys.has(key)) continue;
     let val = line.slice(eq + 1).trim();
-    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
-      val = val.slice(1, -1);
-    }
-    out[key] = val;
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) val = val.slice(1, -1);
+    if (!/[\r\n\0]/.test(val)) out[key] = val;
   }
   return out;
+}
+
+function parseSafeEnvFile(filePath) {
+  return filePath ? parseEnvKeysStrict(readSafeRegularEnvText(filePath) || '', ALLOWED_CONFIG_KEYS) : {};
 }
 
 function normalizeBackend(raw) {
@@ -1600,7 +1876,7 @@ function normalizeBackend(raw) {
   return s === 'github' ? 'github' : 'cnb';
 }
 
-function buildProfileRecord(id, label, merged, sourceDir, hasLocalSecrets) {
+function buildProfileRecord(id, label, merged, sourceDir, hasLocalSecrets, explicitRepo = false) {
   const repo = String(merged.CLOUDDIVE_REPO || '').trim().replace(/^\/+|\/+$/g, '');
   if (!repo || !repo.includes('/')) return null;
   const backend = normalizeBackend(merged.CLOUDDIVE_BACKEND);
@@ -1619,17 +1895,25 @@ function buildProfileRecord(id, label, merged, sourceDir, hasLocalSecrets) {
     machine: String(merged.CLOUDDIVE_GITHUB_MACHINE || '').trim(),
     location: String(merged.CLOUDDIVE_GITHUB_LOCATION || '').trim(),
     hasLocalSecrets: Boolean(hasLocalSecrets),
+    explicitRepo: Boolean(explicitRepo),
     source: 'local-cli',
     sourceDirName: path.basename(sourceDir),
   };
 }
 
-function listSubdirs(dirPath) {
+function listSubdirs(dirPath, onSymlink = null) {
+  if (!isSafeRealDir(dirPath, onSymlink)) return [];
   try {
-    if (!fs.existsSync(dirPath)) return [];
     return fs
       .readdirSync(dirPath, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+      .filter((d) => {
+        if (d.name.startsWith('.')) return false;
+        if (d.isSymbolicLink()) {
+          if (typeof onSymlink === 'function') onSymlink(path.join(dirPath, d.name));
+          return false;
+        }
+        return d.isDirectory() && isSafeRealDir(path.join(dirPath, d.name), onSymlink);
+      })
       .map((d) => d.name)
       .sort();
   } catch {
@@ -1642,7 +1926,7 @@ function scanCloudDiveHome(customHomeDir) {
     ? path.resolve(String(customHomeDir))
     : path.join(os.homedir(), '.config', 'clouddive');
 
-  if (!fs.existsSync(homeDir)) {
+  if (!isSafeRealDir(homeDir)) {
     return {
       ok: true,
       found: false,
@@ -1653,7 +1937,7 @@ function scanCloudDiveHome(customHomeDir) {
   }
 
   const rootCfg = parseSafeEnvFile(path.join(homeDir, 'config.env'));
-  const rootHasSecrets = fs.existsSync(path.join(homeDir, 'secrets.env')) || fs.existsSync(path.join(homeDir, 'shared-secrets.env'));
+  const rootHasSecrets = hasOwnRegularSecretsFile(homeDir);
   const profiles = [];
   const seenIds = new Set();
 
@@ -1664,7 +1948,7 @@ function scanCloudDiveHome(customHomeDir) {
   };
 
   // 1. Root default profile
-  pushProfile(buildProfileRecord('default', 'default', rootCfg, homeDir, rootHasSecrets));
+  pushProfile(buildProfileRecord('default', 'default', rootCfg, homeDir, rootHasSecrets, Boolean(rootCfg.CLOUDDIVE_REPO)));
 
   // 2. Top-level profiles/<name>
   const topProfilesDir = path.join(homeDir, 'profiles');
@@ -1672,8 +1956,7 @@ function scanCloudDiveHome(customHomeDir) {
     const dir = path.join(topProfilesDir, name);
     const pCfg = parseSafeEnvFile(path.join(dir, 'config.env'));
     const merged = { ...rootCfg, ...pCfg };
-    const hasSec = fs.existsSync(path.join(dir, 'secrets.env')) || rootHasSecrets;
-    pushProfile(buildProfileRecord(name, name, merged, dir, hasSec));
+    pushProfile(buildProfileRecord(name, name, merged, dir, hasOwnRegularSecretsFile(dir), Boolean(pCfg.CLOUDDIVE_REPO)));
   }
 
   // 3. Project namespaces projects/<project> and projects/<project>/profiles/<name>
@@ -1682,18 +1965,18 @@ function scanCloudDiveHome(customHomeDir) {
     const projDir = path.join(projectsDir, project);
     const projCfg = parseSafeEnvFile(path.join(projDir, 'config.env'));
     const projMerged = { ...rootCfg, ...projCfg };
-    const projHasSec = fs.existsSync(path.join(projDir, 'secrets.env')) || rootHasSecrets;
     if (projCfg.CLOUDDIVE_REPO) {
-      pushProfile(buildProfileRecord(`${project}/default`, `${project}/default`, projMerged, projDir, projHasSec));
+      pushProfile(
+        buildProfileRecord(`${project}/default`, `${project}/default`, projMerged, projDir, hasOwnRegularSecretsFile(projDir), true),
+      );
     }
     const subProfilesDir = path.join(projDir, 'profiles');
     for (const bot of listSubdirs(subProfilesDir)) {
       const botDir = path.join(subProfilesDir, bot);
       const botCfg = parseSafeEnvFile(path.join(botDir, 'config.env'));
       const botMerged = { ...projMerged, ...botCfg };
-      const botHasSec = fs.existsSync(path.join(botDir, 'secrets.env')) || projHasSec;
       const id = `${project}/${bot}`;
-      pushProfile(buildProfileRecord(id, id, botMerged, botDir, botHasSec));
+      pushProfile(buildProfileRecord(id, id, botMerged, botDir, hasOwnRegularSecretsFile(botDir), Boolean(botCfg.CLOUDDIVE_REPO)));
     }
   }
 
@@ -1709,6 +1992,140 @@ function scanCloudDiveHome(customHomeDir) {
       secretsRepo: rootCfg.CLOUDDIVE_SECRETS_REPO || '',
       secretsFile: rootCfg.CLOUDDIVE_SECRETS_FILE || '',
     },
+  };
+}
+
+async function opLocalAdoptCliSecretsToScope(params, rpcContext = null) {
+  if (params && Object.prototype.hasOwnProperty.call(params, 'homeDir') && params.homeDir !== undefined && params.homeDir !== '') {
+    throw makeCodedError('INVALID_ARGUMENT', 'local/adopt_cli_secrets_to_scope forbids external homeDir override.', -32602);
+  }
+  const hasTestHome = Boolean(params && Object.prototype.hasOwnProperty.call(params, '_testHomeDir') && params._testHomeDir !== undefined && params._testHomeDir !== '');
+  if (hasTestHome && rpcContext?.fromStdio === true) {
+    throw makeCodedError('INVALID_ARGUMENT', 'local/adopt_cli_secrets_to_scope forbids _testHomeDir override in stdio production mode.', -32602);
+  }
+  const cliHomeDir = hasTestHome && rpcContext?.fromStdio !== true ? path.resolve(String(params._testHomeDir)) : path.join(os.homedir(), '.config', 'clouddive');
+  const rawBackend = String(params?.backend || '').trim().toLowerCase();
+  if (rawBackend !== 'cnb' && rawBackend !== 'github') throw makeCodedError('INVALID_ARGUMENT', `Invalid backend '${params?.backend || ''}'.`, -32602);
+  const targetRepo = validateRepoSlug(params?.repo, 'repo');
+  const targetRepoLower = targetRepo.toLowerCase();
+  const targetScope = vaultProvider.validateVaultScope(params?.targetScope || params?.scope, { allowDefault: false });
+  const ownerProfileId = String(params?.ownerProfileId || '').trim().slice(0, 64);
+  if (!ownerProfileId) throw makeCodedError('INVALID_ARGUMENT', 'local/adopt_cli_secrets_to_scope requires ownerProfileId.', -32602);
+  if ((params?.mode !== undefined && params.mode !== '' && params.mode !== 'file-encrypted') || (params?.endpoint !== undefined && String(params.endpoint).trim() !== '')) {
+    throw makeCodedError('VAULT_MODE_FORBIDDEN', 'local/adopt_cli_secrets_to_scope only allows new file-encrypted isolated scope without external endpoint.', -32602);
+  }
+  if (params?.allowOverwrite === true || params?.createOnly === false) {
+    throw makeCodedError('INVALID_ARGUMENT', 'local/adopt_cli_secrets_to_scope requires createOnly=true.', -32602);
+  }
+
+  let homeLstat;
+  try { homeLstat = fs.lstatSync(cliHomeDir); } catch { throw makeCodedError('LOCAL_CLI_SECRETS_NOT_FOUND', 'Local ~/.config/clouddive directory not found.'); }
+  if (homeLstat.isSymbolicLink()) throw makeCodedError('LOCAL_CLI_SYMLINK_FORBIDDEN', 'Refusing symlink ~/.config/clouddive directory.');
+  if (!homeLstat.isDirectory()) throw makeCodedError('LOCAL_CLI_SECRETS_NOT_FOUND', 'Local ~/.config/clouddive path is not a directory.');
+
+  let sawSymlink = false;
+  const markSymlink = () => { sawSymlink = true; };
+  const candidates = [{ id: 'default', dir: cliHomeDir }];
+  const topProfilesDir = path.join(cliHomeDir, 'profiles');
+  for (const name of listSubdirs(topProfilesDir, markSymlink)) candidates.push({ id: name, dir: path.join(topProfilesDir, name) });
+  const projectsDir = path.join(cliHomeDir, 'projects');
+  for (const project of listSubdirs(projectsDir, markSymlink)) {
+    const projDir = path.join(projectsDir, project);
+    candidates.push({ id: `${project}/default`, dir: projDir });
+    const subProfilesDir = path.join(projDir, 'profiles');
+    for (const bot of listSubdirs(subProfilesDir, markSymlink)) candidates.push({ id: `${project}/${bot}`, dir: path.join(subProfilesDir, bot) });
+  }
+
+  const matches = [];
+  let matchedConfigWithoutSecrets = false;
+  for (const cand of candidates) {
+    let cfgRaw = null;
+    try { cfgRaw = readSafeRegularEnvText(path.join(cand.dir, 'config.env'), { rejectSymlink: true }); } catch (err) {
+      if (err?.code === 'LOCAL_CLI_SYMLINK_FORBIDDEN') { sawSymlink = true; continue; }
+      throw err;
+    }
+    if (!cfgRaw) continue;
+    const ownCfg = parseEnvKeysStrict(cfgRaw, ALLOWED_CONFIG_KEYS);
+    const ownRepo = String(ownCfg.CLOUDDIVE_REPO || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!ownRepo || ownRepo.toLowerCase() !== targetRepoLower) continue;
+    if ((ownCfg.CLOUDDIVE_BACKEND ? normalizeBackend(ownCfg.CLOUDDIVE_BACKEND) : 'cnb') !== rawBackend) continue;
+    const secRaw = readSafeRegularEnvText(path.join(cand.dir, 'secrets.env'), { rejectSymlink: true });
+    if (!secRaw) { matchedConfigWithoutSecrets = true; continue; }
+    const secMap = parseEnvKeysStrict(secRaw, ALLOWED_CLI_SECRET_KEYS);
+    matches.push({
+      id: cand.id,
+      apiToken: String(secMap.CLOUDDIVE_API_TOKEN || '').trim(),
+      platformToken: String(rawBackend === 'github' ? secMap.GITHUB_TOKEN || '' : secMap.CNB_TOKEN || '').trim(),
+      archiveKey: String(secMap.CLOUDDIVE_ARCHIVE_KEY || '').trim(),
+    });
+  }
+
+  if (matches.length === 0) {
+    const symlinkBlocked = sawSymlink && !matchedConfigWithoutSecrets;
+    throw makeCodedError(
+      symlinkBlocked ? 'LOCAL_CLI_SYMLINK_FORBIDDEN' : 'LOCAL_CLI_SECRETS_NOT_FOUND',
+      symlinkBlocked ? 'Refusing symlink path in local ~/.config/clouddive.' : `No matching local CLI profile with same-directory secrets.env found for ${rawBackend.toUpperCase()} repo '${targetRepo}'.`,
+    );
+  }
+  const chosen = matches[0];
+  const eqSec = (a, b) => (a === '' && b === '' ? true : Boolean(a && b && constantTimeEqualSecrets(a, b)));
+  for (let i = 1; i < matches.length; i += 1) {
+    if (!eqSec(chosen.apiToken, matches[i].apiToken) || !eqSec(chosen.platformToken, matches[i].platformToken) || !eqSec(chosen.archiveKey, matches[i].archiveKey)) {
+      throw makeCodedError('LOCAL_CLI_SECRETS_AMBIGUOUS', `Multiple local CLI profiles declare ${rawBackend.toUpperCase()} repo '${targetRepo}' with conflicting credentials.`);
+    }
+  }
+  if (!chosen.apiToken || chosen.apiToken.length < 16 || /[\r\n\0]/.test(chosen.apiToken)) {
+    throw makeCodedError('LOCAL_CLI_API_TOKEN_MISSING', `Local CLI profile '${chosen.id}' secrets.env is missing a valid CLOUDDIVE_API_TOKEN (>=16 chars).`);
+  }
+  if (!chosen.platformToken || /[\r\n\0]/.test(chosen.platformToken)) {
+    throw makeCodedError('LOCAL_CLI_PLATFORM_TOKEN_MISSING', `Local CLI profile '${chosen.id}' secrets.env is missing required ${rawBackend === 'github' ? 'GITHUB_TOKEN' : 'CNB_TOKEN'}.`);
+  }
+  const hasArchiveKey = Boolean(chosen.archiveKey && chosen.archiveKey.length >= 16 && !/[\r\n\0]/.test(chosen.archiveKey));
+  const initialSecrets = {
+    [rawBackend === 'github' ? 'github_token' : 'cnb_token']: chosen.platformToken,
+    clouddive_api_token: chosen.apiToken,
+    ...(hasArchiveKey ? { archive_key: chosen.archiveKey } : {}),
+  };
+
+  let initRes;
+  try {
+    initRes = await vaultProvider.initVaultScope({
+      pluginHome: readTestOverride(params, '_testPluginHome', undefined, rpcContext) || params?.pluginHome,
+      scope: targetScope,
+      mode: 'file-encrypted',
+      passphraseEnv: String(params?.passphraseEnv || '').trim(),
+      initialSecrets,
+      ownerProfileId,
+      createOnly: true,
+      allowOverwrite: false,
+      initJournal: {
+        ownerProfileId,
+        boundBackend: rawBackend,
+        boundRepo: targetRepo,
+        repoStableId: String(params?.repoStableId || '').trim(),
+        targetBranch: String(params?.branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH,
+        runnerRepoCreateState: 'not_needed',
+        secretsRepo: String(params?.secretsRepo || '').trim(),
+        secretsBranch: String(params?.secretsBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH,
+        secretsFile: String(params?.secretsFile || '').trim(),
+      },
+      pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+    });
+  } catch (err) {
+    throw makeCodedError(err?.code || 'VAULT_INIT_FAILED', sanitizeSecretText(err instanceof Error ? err.message : String(err), [chosen.apiToken, chosen.platformToken, chosen.archiveKey]));
+  }
+
+  return {
+    ok: true,
+    adopted: true,
+    cliProfileId: chosen.id,
+    apiTokenFingerprint: sha256Fingerprint8(chosen.apiToken),
+    hasPlatformToken: true,
+    hasArchiveKey,
+    scope: targetScope,
+    initOpId: initRes.initOpId,
+    generation: initRes.generation,
+    leaseToken: initRes.leaseToken,
   };
 }
 
@@ -2902,6 +3319,16 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         kvInitOpId: params?.kvInitOpId,
       });
     }
+    case 'vault/commit_scope': {
+      return vaultProvider.commitVaultScope({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: params?.scope,
+        ownerProfileId: params?.ownerProfileId || '',
+        initOpId: params?.initOpId,
+        generation: params?.generation,
+        leaseToken: params?.leaseToken,
+      });
+    }
     case 'vault/rollback_scope': {
       return vaultProvider.rollbackVaultScope({
         pluginHome: params?.pluginHome ?? testPluginHome,
@@ -3035,16 +3462,19 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       return opVaultProxyFetch(params || {}, { _rpcContext: rpcContext });
     case 'local/scan_clouddive_home':
       return scanCloudDiveHome(params?.homeDir);
+    case 'local/adopt_cli_secrets_to_scope':
+      return opLocalAdoptCliSecretsToScope(params || {}, rpcContext);
     case 'local/read_workdir_file':
       return readWorkdirTextFile(params || {});
     case 'local/write_workdir_file':
       return writeWorkdirTextFile(params || {});
     case 'cnb/bootstrap_repo': {
+      assertGlobalOnlySource(method, params);
       const targetHome = params?.pluginHome ?? testPluginHome;
       return withTrackedPendingInitOp(
         {
           pluginHome: targetHome,
-          scope: params?.vaultScope,
+          scope: '',
           initOpId: params?.initOpId,
           generation: params?.generation,
           leaseToken: params?.leaseToken,
@@ -3054,7 +3484,28 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
         async () => {
           const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
             pluginHome: targetHome,
-            vaultScope: params?.vaultScope,
+          });
+          return opCnbBootstrapRepo(params || {}, eff, rpcContext);
+        },
+      );
+    }
+    case 'cnb/bootstrap_repo_scoped': {
+      const cleanScope = requireIsolatedScope(method, params);
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: cleanScope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'cnb/bootstrap_repo_scoped',
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets({}, ['cnb_git_token'], {
+            pluginHome: targetHome,
+            vaultScope: cleanScope,
             requireOwnershipIfPending: true,
             initOpId: params?.initOpId,
             generation: params?.generation,
@@ -3065,56 +3516,135 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       );
     }
     case 'cnb/inspect_remote_secrets': {
-      const hasEphemeral = Boolean(typeof params?.ephemeralToken === 'string' && params.ephemeralToken.trim());
-      const eff = hasEphemeral && !params?.vaultScope
-        ? { cnb_git_token: params.ephemeralToken.trim() }
-        : await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
-            pluginHome: testPluginHome,
-            vaultScope: params?.vaultScope,
-            optionalKeys: ['gateway_sync_token', 'archive_key'],
-          });
+      const rawEphemeral = typeof params?.ephemeralToken === 'string' ? params.ephemeralToken.trim() : '';
+      const rawScope = String(params?.vaultScope || '').trim();
+      if (rawEphemeral && rawScope) {
+        throw makeCodedError('INVALID_ARGUMENT', 'cnb/inspect_remote_secrets forbids mixing vaultScope and ephemeralToken.', -32602);
+      }
+      let eff;
+      if (rawEphemeral) {
+        eff = { cnb_git_token: rawEphemeral };
+      } else {
+        const cleanScope = vaultProvider.validateVaultScope(rawScope, { allowDefault: false });
+        eff = await resolveOperationSecrets({}, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
+          pluginHome: params?.pluginHome ?? testPluginHome,
+          vaultScope: cleanScope,
+          optionalKeys: ['gateway_sync_token', 'archive_key'],
+        });
+      }
+      return opCnbInspectRemoteSecrets(params || {}, eff, rpcContext);
+    }
+    case 'cnb/inspect_remote_secrets_global':
+    case 'cnb/inspect_remote_secrets_global_gateway':
+    case 'cnb/inspect_remote_secrets_global_archive':
+    case 'cnb/inspect_remote_secrets_global_both': {
+      assertGlobalOnlySource(method, params);
+      const keys = ['cnb_git_token'];
+      const optionalKeys = [];
+      if (method === 'cnb/inspect_remote_secrets_global_gateway' || method === 'cnb/inspect_remote_secrets_global_both') {
+        keys.push('gateway_sync_token');
+        optionalKeys.push('gateway_sync_token');
+      }
+      if (method === 'cnb/inspect_remote_secrets_global_archive' || method === 'cnb/inspect_remote_secrets_global_both') {
+        keys.push('archive_key');
+        optionalKeys.push('archive_key');
+      }
+      const eff = await resolveOperationSecrets(secrets, keys, {
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        optionalKeys,
+      });
       return opCnbInspectRemoteSecrets(params || {}, eff, rpcContext);
     }
     case 'cnb/adopt_remote_secrets_to_scope': {
-      const srcScope = params?.sourceVaultScope || params?.vaultScope || '';
-      const hasEphemeral = Boolean(typeof params?.ephemeralToken === 'string' && params.ephemeralToken.trim());
-      const eff = hasEphemeral && !srcScope
-        ? { cnb_git_token: params.ephemeralToken.trim() }
-        : await resolveOperationSecrets(secrets, ['cnb_git_token'], {
-            pluginHome: testPluginHome,
-            vaultScope: srcScope,
-          });
+      const srcScope = String(params?.sourceVaultScope || params?.vaultScope || '').trim();
+      const rawEphemeral = typeof params?.ephemeralToken === 'string' ? params.ephemeralToken.trim() : '';
+      if (rawEphemeral && srcScope) {
+        throw makeCodedError('INVALID_ARGUMENT', 'cnb/adopt_remote_secrets_to_scope forbids mixing sourceVaultScope and ephemeralToken.', -32602);
+      }
+      let eff;
+      if (rawEphemeral) {
+        eff = { cnb_git_token: rawEphemeral };
+      } else {
+        const cleanSrcScope = vaultProvider.validateVaultScope(srcScope, { allowDefault: false });
+        eff = await resolveOperationSecrets({}, ['cnb_git_token'], {
+          pluginHome: params?.pluginHome ?? testPluginHome,
+          vaultScope: cleanSrcScope,
+        });
+      }
       return opCnbAdoptRemoteSecretsToScope(params || {}, eff, rpcContext);
     }
-    case 'cnb/sync_secrets': {
-      // Explicit action whitelist prevents unknown actions from falling through to secret writes
-      const rawAction =
-        params?.action === undefined || params?.action === null || params?.action === ''
-          ? 'sync'
-          : String(params.action).trim();
-      if (!ALLOWED_CNB_SYNC_ACTIONS.has(rawAction)) {
+    case 'cnb/adopt_remote_secrets_to_scope_global': {
+      assertGlobalOnlySource(method, params, { allowTargetScope: true });
+      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+        pluginHome: params?.pluginHome ?? testPluginHome,
+      });
+      return opCnbAdoptRemoteSecretsToScope(params || {}, eff, rpcContext);
+    }
+    case 'cnb/prepare_isolated_new': {
+      assertGlobalOnlySource(method, params, { allowTargetScope: true });
+      const hostCnbToken = String(secrets?.cnb_git_token || '').trim();
+      if (!hostCnbToken) {
         throw makeCodedError(
-          'INVALID_ACTION',
-          `Unsupported cnb/sync_secrets action '${rawAction}'. Allowed: sync, inspect, adopt_to_scope.`,
-          -32602,
+          'CNB_TOKEN_MISSING',
+          'CNB Git token (cnb_git_token) is missing. Save your CNB Token in CloudDive Settings first.',
+          -32010,
         );
       }
-      if (rawAction === 'inspect') {
-        const eff = await resolveOperationSecrets(secrets, ['cnb_git_token', 'gateway_sync_token', 'archive_key'], {
-          pluginHome: testPluginHome,
-          vaultScope: params?.vaultScope,
-          optionalKeys: ['gateway_sync_token', 'archive_key'],
-        });
-        return opCnbInspectRemoteSecrets(params || {}, eff, rpcContext);
+      const targetScope = vaultProvider.validateVaultScope(params?.scope, { allowDefault: false });
+      return vaultProvider.initVaultScope({
+        pluginHome: params?.pluginHome ?? testPluginHome,
+        scope: targetScope,
+        mode: params?.mode === 'local-http' ? 'local-http' : 'file-encrypted',
+        endpoint: params?.endpoint || '',
+        tokenEnv: params?.tokenEnv || '',
+        tokenHeader: params?.tokenHeader || 'X-Vault-Token',
+        passphraseEnv: params?.passphraseEnv || '',
+        initialSecrets: { cnb_token: hostCnbToken },
+        ownerProfileId: params?.ownerProfileId || '',
+        createOnly: Boolean(params?.createOnly),
+        allowOverwrite: Boolean(params?.allowOverwrite),
+        resumeInit: Boolean(params?.resumeInit),
+        allowIdleHandover: Boolean(params?.allowIdleHandover),
+        expectedInitOpId: params?.expectedInitOpId || '',
+        expectedGeneration: params?.expectedGeneration,
+        initJournal: params?.initJournal || null,
+        pluginVersion: params?.pluginVersion || PLUGIN_VERSION_DEFAULT,
+      });
+    }
+    case 'cnb/sync_secrets_api_only':
+    case 'cnb/sync_secrets': {
+      assertSyncActionOnly(method, params);
+      assertGlobalOnlySource(method, params);
+      if (method === 'cnb/sync_secrets_api_only') {
+        assertApiTokenOnlyMethod(method, params);
       }
-      if (rawAction === 'adopt_to_scope') {
-        const srcScope = params?.sourceVaultScope || params?.vaultScope || '';
-        const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
-          pluginHome: testPluginHome,
-          vaultScope: srcScope,
-        });
-        return opCnbAdoptRemoteSecretsToScope(params || {}, eff, rpcContext);
-      }
+      const apiTokenOnly = method === 'cnb/sync_secrets_api_only' ? true : resolveSyncApiTokenOnly(params);
+      const effectiveParams = apiTokenOnly ? { ...(params || {}), apiTokenOnly: true, allowArchiveKeyWrite: false } : (params || {});
+      const needKeys = apiTokenOnly
+        ? ['cnb_git_token', 'gateway_sync_token']
+        : ['cnb_git_token', 'gateway_sync_token', 'archive_key'];
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: '',
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: method,
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets(secrets, needKeys, {
+            pluginHome: targetHome,
+          });
+          return opCnbSyncSecrets(effectiveParams, eff, rpcContext);
+        },
+      );
+    }
+    case 'cnb/sync_secrets_scoped': {
+      assertSyncActionOnly(method, params);
+      const cleanScope = requireIsolatedScope(method, params);
       const apiTokenOnly = resolveSyncApiTokenOnly(params);
       const needKeys = apiTokenOnly
         ? ['cnb_git_token', 'gateway_sync_token']
@@ -3123,17 +3653,17 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       return withTrackedPendingInitOp(
         {
           pluginHome: targetHome,
-          scope: params?.vaultScope,
+          scope: cleanScope,
           initOpId: params?.initOpId,
           generation: params?.generation,
           leaseToken: params?.leaseToken,
-          kind: 'cnb/sync_secrets',
+          kind: 'cnb/sync_secrets_scoped',
           requireIfPending: true,
         },
         async () => {
-          const eff = await resolveOperationSecrets(secrets, needKeys, {
+          const eff = await resolveOperationSecrets({}, needKeys, {
             pluginHome: targetHome,
-            vaultScope: params?.vaultScope,
+            vaultScope: cleanScope,
             autoGenerate: Boolean(params?.autoGenerateSecrets),
             requireOwnershipIfPending: true,
             initOpId: params?.initOpId,
@@ -3145,13 +3675,88 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       );
     }
     case 'cnb/patch_spec': {
-      const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
-        pluginHome: params?.pluginHome ?? testPluginHome,
-        vaultScope: params?.vaultScope,
-      });
-      return opCnbPatchSpec(params || {}, eff, rpcContext);
+      assertGlobalOnlySource(method, params);
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: '',
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'cnb/patch_spec',
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets(secrets, ['cnb_git_token'], {
+            pluginHome: targetHome,
+          });
+          return opCnbPatchSpec(params || {}, eff, rpcContext);
+        },
+      );
     }
+    case 'cnb/patch_spec_scoped': {
+      const cleanScope = requireIsolatedScope(method, params);
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: cleanScope,
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: 'cnb/patch_spec_scoped',
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets({}, ['cnb_git_token'], {
+            pluginHome: targetHome,
+            vaultScope: cleanScope,
+            requireOwnershipIfPending: true,
+            initOpId: params?.initOpId,
+            generation: params?.generation,
+            leaseToken: params?.leaseToken,
+          });
+          return opCnbPatchSpec(params || {}, eff, rpcContext);
+        },
+      );
+    }
+    case 'github/sync_secrets_gh_api_only':
+    case 'github/sync_secrets_gh':
+    case 'github/sync_secrets_pat_api_only':
     case 'github/sync_secrets': {
+      assertGlobalOnlySource(method, params);
+      const isApiOnlyMethod = method === 'github/sync_secrets_gh_api_only' || method === 'github/sync_secrets_pat_api_only';
+      const isPatMethod = method === 'github/sync_secrets_pat_api_only' || method === 'github/sync_secrets';
+      if (isApiOnlyMethod) {
+        assertApiTokenOnlyMethod(method, params);
+      }
+      const apiTokenOnly = isApiOnlyMethod ? true : resolveSyncApiTokenOnly(params);
+      const effectiveParams = apiTokenOnly ? { ...(params || {}), apiTokenOnly: true, allowArchiveKeyWrite: false } : (params || {});
+      const needKeys = ['gateway_sync_token'];
+      if (!apiTokenOnly) needKeys.push('archive_key');
+      if (isPatMethod) needKeys.push('github_sync_pat');
+      const targetHome = params?.pluginHome ?? testPluginHome;
+      return withTrackedPendingInitOp(
+        {
+          pluginHome: targetHome,
+          scope: '',
+          initOpId: params?.initOpId,
+          generation: params?.generation,
+          leaseToken: params?.leaseToken,
+          kind: method,
+          requireIfPending: true,
+        },
+        async () => {
+          const eff = await resolveOperationSecrets(secrets, needKeys, {
+            pluginHome: targetHome,
+          });
+          return opGithubSyncSecrets(effectiveParams, eff, rpcContext);
+        },
+      );
+    }
+    case 'github/sync_secrets_scoped': {
+      const cleanScope = requireIsolatedScope(method, params);
       const apiTokenOnly = resolveSyncApiTokenOnly(params);
       const needKeys = apiTokenOnly
         ? ['gateway_sync_token', 'github_sync_pat']
@@ -3160,17 +3765,17 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
       return withTrackedPendingInitOp(
         {
           pluginHome: targetHome,
-          scope: params?.vaultScope,
+          scope: cleanScope,
           initOpId: params?.initOpId,
           generation: params?.generation,
           leaseToken: params?.leaseToken,
-          kind: 'github/sync_secrets',
+          kind: 'github/sync_secrets_scoped',
           requireIfPending: true,
         },
         async () => {
-          const eff = await resolveOperationSecrets(secrets, needKeys, {
+          const eff = await resolveOperationSecrets({}, needKeys, {
             pluginHome: targetHome,
-            vaultScope: params?.vaultScope,
+            vaultScope: cleanScope,
             autoGenerate: Boolean(params?.autoGenerateSecrets),
             requireOwnershipIfPending: true,
             initOpId: params?.initOpId,
@@ -3305,6 +3910,7 @@ module.exports = {
   opVaultPushChatConfig,
   parseSafeEnvFile,
   scanCloudDiveHome,
+  opLocalAdoptCliSecretsToScope,
   readWorkdirTextFile,
   writeWorkdirTextFile,
   resolveConfinedRepoFile,
@@ -3320,6 +3926,9 @@ module.exports = {
   opCnbSyncSecrets,
   opCnbPatchSpec,
   opGithubSyncSecrets,
+  isCnbSecretRepoTokenForbidden,
+  verifyCnbAuthenticatedPrivateRepo,
+  validateSecretsFilename,
   resolveOperationSecrets,
   handleRpcMethod,
   vaultProvider,

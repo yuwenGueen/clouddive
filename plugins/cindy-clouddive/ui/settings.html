@@ -8,19 +8,19 @@
 </head>
 <body>
   <main class="cd-settings" id="app">
-    <!-- Dual-Backend Readiness Overview -->
+    <!-- Step 1 & 2: Choose Cloud Backend & Connect Account Token -->
     <section class="cd-card">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_backends">CNB / GitHub 双后端总览</h2>
-          <p class="cd-desc" data-i18n="sec_backends_desc">双后端可同时配置并随时一键无感切换，私有运行仓与加密快照彼此隔离。</p>
+          <h2 class="cd-title" data-i18n="sec_backends">① 选平台 · ② 贴令牌</h2>
+          <p class="cd-desc" data-i18n="sec_backends_desc">贴 1 个令牌，回对话直接说「打开云电脑」就能用。</p>
         </div>
         <button type="button" class="cd-btn cd-btn-ghost" id="btn-doctor" data-i18n="btn_doctor">运行体检</button>
       </div>
       <div class="cd-backend-grid">
         <div class="cd-backend-box" id="backend-card-cnb">
           <div class="cd-backend-head">
-            <span class="cd-secret-name">CNB（国内直连）</span>
+            <span class="cd-secret-name">CNB（推荐 · 国内直连）</span>
             <span class="cd-pill" id="pill-backend-cnb">…</span>
           </div>
           <div class="cd-hint" id="desc-backend-cnb">检查状态中…</div>
@@ -40,19 +40,114 @@
         </div>
       </div>
       <div class="cd-banner" id="doctor-output" hidden></div>
+
+      <div class="cd-secret-list cd-mt-sm">
+        <!-- CNB Token -->
+        <div class="cd-secret-item" data-secret-key="cnb_token">
+          <div class="cd-secret-top">
+            <span class="cd-label-with-help">
+              <span class="cd-secret-name" data-i18n="secret_cnb_label">CNB 访问令牌</span>
+              <button type="button" class="cd-help-btn" id="btn-cnb-guide-secret" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
+            </span>
+            <span class="cd-pill" id="pill-cnb_token">…</span>
+          </div>
+          <p class="cd-hint" id="hint-cnb-git" data-i18n="secret_cnb_hint">资源选「全部」，权限每行最右点满（点 ? 看图）。</p>
+          <div class="cd-secret-row">
+            <input type="password" class="cd-input" id="input-cnb_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_secret_token" placeholder="粘贴令牌后点击保存">
+            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="cnb_token" data-i18n="btn_save">保存</button>
+            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="cnb_token" data-i18n="btn_clear">清除</button>
+          </div>
+          <div class="cd-link-row">
+            <a class="cd-link" href="https://cnb.cool/profile/token" data-i18n="link_cnb_token">前往 CNB 控制台创建令牌 ↗</a>
+            <button type="button" class="cd-link-btn" id="btn-cnb-guide-link" data-open-cnb-guide aria-haspopup="dialog" data-i18n="guide_link_trigger">查看权限勾选示意图</button>
+          </div>
+        </div>
+
+        <!-- GitHub Token (gh-cli priority) -->
+        <div class="cd-secret-item" data-secret-key="github_token">
+          <div class="cd-secret-top">
+            <span class="cd-label-with-help">
+              <span class="cd-secret-name" data-i18n="secret_gh_label">GitHub 凭证（仅 GitHub 需要）</span>
+              <button type="button" class="cd-help-btn" id="btn-gh-guide-secret" data-open-guide="github-pat" aria-haspopup="dialog" aria-label="查看 GitHub Classic PAT 创建要点" title="查看 GitHub Classic PAT 创建要点">?</button>
+            </span>
+            <span class="cd-pill" id="pill-github_token">…</span>
+          </div>
+          <p class="cd-hint" id="gh-status-hint" data-i18n="secret_gh_hint">用 CNB 可跳过；用 GitHub 会自动复用本机 gh，也可填备用 PAT。</p>
+          <details class="cd-details" id="gh-fallback-details">
+            <summary class="cd-summary" data-i18n="gh_fallback_summary">填写备用 GitHub PAT</summary>
+            <div class="cd-details-body">
+              <p class="cd-hint" data-i18n="secret_gh_pat_hint">勾选 repo 和 codespace 权限后粘贴。</p>
+              <div class="cd-secret-row">
+                <input type="password" class="cd-input" id="input-github_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_gh_pat" placeholder="ghp_... 或 github_pat_...">
+                <button type="button" class="cd-btn cd-btn-primary" data-save-secret="github_token" data-i18n="btn_save">保存</button>
+                <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="github_token" data-i18n="btn_clear">清除</button>
+              </div>
+              <div class="cd-link-row">
+                <a class="cd-link" href="https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive" data-i18n="link_gh_token">前往 GitHub 创建 Classic PAT ↗</a>
+                <button type="button" class="cd-link-btn" id="btn-gh-guide-link" data-open-guide="github-pat" aria-haspopup="dialog" data-i18n="guide_gh_link_trigger">查看 PAT 创建示意图</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <details class="cd-details" id="set-advanced-secrets-details">
+          <summary class="cd-summary" data-i18n="sec_credentials">高级密钥（默认自动生成，通常不用填）</summary>
+          <div class="cd-secret-list cd-mt-xs">
+            <!-- CloudDive API Token -->
+            <div class="cd-secret-item" data-secret-key="clouddive_api_token">
+              <div class="cd-secret-top">
+                <span class="cd-secret-name" data-i18n="secret_api_label">云桌面网关口令 (CLOUDDIVE_API_TOKEN)</span>
+                <span class="cd-pill" id="pill-clouddive_api_token">…</span>
+              </div>
+              <p class="cd-hint" data-i18n="secret_api_hint">与云端仓库密钥一致；留空会在首次开机时自动生成。</p>
+              <div class="cd-secret-row">
+                <input type="password" class="cd-input" id="input-clouddive_api_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_api_token" placeholder="粘贴网关口令，或点击右侧生成">
+                <button type="button" class="cd-btn cd-btn-primary" data-save-secret="clouddive_api_token" data-i18n="btn_save">保存</button>
+                <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-token" data-i18n="btn_gen_token">生成强口令</button>
+                <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="clouddive_api_token" data-i18n="btn_clear">清除</button>
+              </div>
+              <div class="cd-ephemeral-box" id="gen-token-box" hidden>
+                <div class="cd-ephemeral-head">
+                  <span id="gen-token-notice" data-i18n="gen_token_notice">已生成并存入 Cindy 保险库（仅本次显示，建议备份保存）：</span>
+                </div>
+                <div class="cd-ephemeral-row">
+                  <code class="cd-code-token" id="gen-token-val"></code>
+                  <button type="button" class="cd-btn cd-btn-ghost" id="btn-copy-gen" data-i18n="btn_copy">复制</button>
+                  <button type="button" class="cd-btn cd-btn-ghost" id="btn-hide-gen" data-i18n="btn_hide">隐藏</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Archive Encryption Key -->
+            <div class="cd-secret-item" data-secret-key="archive_key">
+              <div class="cd-secret-top">
+                <span class="cd-secret-name" data-i18n="secret_archive_label">加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)</span>
+                <span class="cd-pill" id="pill-archive_key">…</span>
+              </div>
+              <p class="cd-hint" data-i18n="secret_archive_hint">用于加密桌面存档；留空自动生成，迁旧存档请填原密钥。</p>
+              <div class="cd-secret-row">
+                <input type="password" class="cd-input" id="input-archive_key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_archive_key" placeholder="粘贴存档密钥，或点击生成">
+                <button type="button" class="cd-btn cd-btn-primary" data-save-secret="archive_key" data-i18n="btn_save">保存</button>
+                <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-archive" data-i18n="btn_gen_archive">生成存档密钥</button>
+                <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="archive_key" data-i18n="btn_clear">清除</button>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
     </section>
 
-    <!-- 3-Step Consumer Onboarding: Pick Backend -> Connect Once -> Discover & Attach / Create -->
+    <!-- Step 3: Auto-Discover Existing Private Repo or One-Click Create New Private Repo -->
     <section class="cd-card cd-card-accent">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_init">3 步接入已有私有仓或新建私有仓</h2>
-          <p class="cd-desc" data-i18n="sec_init_desc">无需安装任何命令行工具：选 CNB（推荐）或 GitHub → 连一次默认令牌自动复用 → 自动拉取我的组织与私有仓，一键无损接入或新建私有仓。</p>
+          <h2 class="cd-title" data-i18n="sec_init">③ 选已有仓或新建</h2>
+          <p class="cd-desc" data-i18n="sec_init_desc">点右上角拉取已有仓，或直接新建一个私有仓。</p>
         </div>
-        <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-discover-repos" data-i18n="btn_refresh_repos">拉取我的组织与私有仓</button>
+        <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-discover-repos" data-i18n="btn_refresh_repos">自动识别已有仓</button>
       </div>
 
-      <!-- Shared Backend & Optional Multi-Account Isolated Vault Controls (New / Attach Profile ONLY) -->
+      <!-- Shared Backend & Collapsed Optional Isolated Vault Controls (New / Attach Profile ONLY) -->
       <div class="cd-form-grid" id="set-onboarding-top">
         <label class="cd-field">
           <span data-i18n="f_backend">云端后端</span>
@@ -62,50 +157,53 @@
           </select>
         </label>
 
-        <!-- Game-Save Vault Isolation Switch (ONLY on New / Attach Profile Creation) -->
-        <div class="cd-vault-toggle-card cd-field-wide">
-          <div class="cd-check">
-            <input type="checkbox" id="init-vault-isolated">
-            <label class="cd-check-stack" for="init-vault-isolated">
-              <span class="cd-label-with-help">
-                <strong data-i18n="vault_iso_toggle">为该档案新开局部独立 Vault / 使用独立账号</strong>
-                <button type="button" class="cd-help-btn" id="btn-set-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
-              </span>
-              <span class="cd-hint cd-hint-tight" data-i18n="vault_iso_sub">关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号</span>
-            </label>
-          </div>
-          <div class="cd-form-grid cd-vault-iso-grid" id="init-vault-config" hidden>
-            <label class="cd-field">
-              <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
-              <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
-            </label>
-            <label class="cd-field">
-              <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
-              <select class="cd-select" id="init-vault-mode">
-                <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
-                <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
-              </select>
-            </label>
-            <div class="cd-field cd-field-wide" id="init-vault-token-wrap">
-              <span class="cd-label-with-help">
-                <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
-                <button type="button" class="cd-help-btn" id="btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
-              </span>
-              <div class="cd-inline-row">
-                <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
-                <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
-              </div>
+        <!-- Game-Save Vault Isolation Switch (Collapsed by default, ONLY on New / Attach Profile Creation) -->
+        <details class="cd-details cd-field-wide" id="set-vault-iso-details">
+          <summary class="cd-summary" data-i18n="vault_iso_summary">高级选项：多账号隔离（通常不用管）</summary>
+          <div class="cd-vault-toggle-card cd-mt-xs">
+            <div class="cd-check">
+              <input type="checkbox" id="init-vault-isolated">
+              <label class="cd-check-stack" for="init-vault-isolated">
+                <span class="cd-label-with-help">
+                  <strong data-i18n="vault_iso_toggle">启用多账号隔离</strong>
+                  <button type="button" class="cd-help-btn" id="btn-set-vault-iso-guide" data-open-guide="vault-isolation" aria-haspopup="dialog" aria-label="查看全局 Vault 与局部独立 Vault 对比图" title="查看全局 Vault 与局部独立 Vault 对比图">?</button>
+                </span>
+                <span class="cd-hint cd-hint-tight" data-i18n="vault_iso_sub">关闭 = 用默认账号；开启 = 单独存密钥，不串号</span>
+              </label>
             </div>
-            <label class="cd-field" id="init-vault-endpoint-wrap" hidden>
-              <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
-              <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
-            </label>
-            <label class="cd-field" id="init-vault-token-env-wrap" hidden>
-              <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
-              <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
-            </label>
+            <div class="cd-form-grid cd-vault-iso-grid" id="init-vault-config" hidden>
+              <label class="cd-field">
+                <span data-i18n="f_vault_scope">局部 Vault 域名称</span>
+                <input type="text" class="cd-input" id="init-vault-scope" autocomplete="off" spellcheck="false" placeholder="cindy-desktop">
+              </label>
+              <label class="cd-field">
+                <span data-i18n="f_vault_provider">独立 Vault 提供方</span>
+                <select class="cd-select" id="init-vault-mode">
+                  <option value="file-encrypted" data-i18n="opt_vault_enc">本地独立加密 Vault（AES-256-GCM，推荐）</option>
+                  <option value="local-http" data-i18n="opt_vault_http">本地回环 HTTP Vault 服务（如自建/企业 Vault）</option>
+                </select>
+              </label>
+              <div class="cd-field cd-field-wide" id="init-vault-token-wrap">
+                <span class="cd-label-with-help">
+                  <span id="init-vault-token-label" data-i18n="f_vault_token_cnb">该隔离域专属 CNB_TOKEN</span>
+                  <button type="button" class="cd-help-btn" id="btn-cnb-guide-iso" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
+                </span>
+                <div class="cd-inline-row">
+                  <input type="password" class="cd-input" id="init-vault-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_vault_token" placeholder="仅加密存入 vaults/<scope>/secrets.enc，不污染全局保险库">
+                  <button type="button" class="cd-btn cd-btn-secondary cd-btn-sm" id="btn-discover-iso" data-i18n="btn_discover_iso">用该独立令牌拉取仓库</button>
+                </div>
+              </div>
+              <label class="cd-field" id="init-vault-endpoint-wrap" hidden>
+                <span data-i18n="f_vault_endpoint">回环 Vault 服务地址</span>
+                <input type="text" class="cd-input" id="init-vault-endpoint" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:8200">
+              </label>
+              <label class="cd-field" id="init-vault-token-env-wrap" hidden>
+                <span data-i18n="f_vault_token_env">鉴权令牌环境变量名（可选）</span>
+                <input type="text" class="cd-input" id="init-vault-token-env" autocomplete="off" spellcheck="false" placeholder="CLOUDDIVE_LOCAL_VAULT_TOKEN">
+              </label>
+            </div>
           </div>
-        </div>
+        </details>
       </div>
 
       <!-- Discovered Private Repos Quick Attach Drawer (auto-populated via ui/discover_account_repos) -->
@@ -139,14 +237,14 @@
               </label>
               <div class="cd-field" id="set-attach-adopt-wrap">
                 <span class="cd-label-with-help">
-                  <label for="set-attach-adoption-mode" data-i18n="f_secret_adoption">密钥续接方式</label>
-                  <button type="button" class="cd-help-btn" id="btn-set-secret-adopt-guide" data-open-guide="secret-adoption" aria-haspopup="dialog" aria-label="查看已有仓密钥安全续接对照图" title="查看已有仓密钥安全续接对照图">?</button>
+                  <label for="set-attach-adoption-mode" data-i18n="f_secret_adoption">密码接入方式</label>
+                  <button type="button" class="cd-help-btn" id="btn-set-secret-adopt-guide" data-open-guide="secret-adoption" aria-haspopup="dialog" aria-label="查看已有仓密码接入说明" title="查看已有仓密码接入说明">?</button>
                 </span>
                 <select class="cd-select" id="set-attach-adoption-mode"></select>
               </div>
               <label class="cd-field cd-field-wide" id="set-attach-user-tok-wrap" hidden>
-                <span data-i18n="f_user_api_token">粘贴该仓原有 CLOUDDIVE_API_TOKEN</span>
-                <input type="password" class="cd-input" id="set-attach-user-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_user_api_token" placeholder="至少 16 位；仅写入本地保险库，不改远端">
+                <span data-i18n="f_user_api_token">粘贴原连接密码（CLOUDDIVE_API_TOKEN）</span>
+                <input type="password" class="cd-input" id="set-attach-user-token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_user_api_token" placeholder="至少 16 位，仅存本机，不改原仓">
               </label>
               <label class="cd-field cd-field-wide">
                 <span data-i18n="f_ai_override_mode">该档案 AI 模型策略</span>
@@ -190,6 +288,7 @@
               </div>
             </div>
             <div class="cd-hint cd-hint-tight" id="set-attach-hint"></div>
+            <div class="cd-attach-extra" id="set-attach-secret-link-box" hidden></div>
             <div class="cd-form-actions">
               <button type="submit" class="cd-btn cd-btn-primary" id="btn-set-attach-submit" data-i18n="btn_attach_submit">一键安全接入</button>
             </div>
@@ -217,10 +316,13 @@
           </div>
         </div>
 
-        <label class="cd-field">
-          <span data-i18n="f_repo_name">私有仓名称</span>
-          <input type="text" class="cd-input" id="init-repo-name" required value="clouddive-desktop" placeholder="clouddive-desktop">
-        </label>
+        <div class="cd-field">
+          <label for="init-repo-name" data-i18n="f_repo_name">私有仓名称</label>
+          <div class="cd-inline-row">
+            <input type="text" class="cd-input" id="init-repo-name" required value="" placeholder="clouddive-YYYYMMDD-HHMM">
+            <button type="button" class="cd-btn cd-btn-ghost cd-btn-sm" id="btn-set-init-repo-ts" data-i18n="btn_repo_ts">按时间生成</button>
+          </div>
+        </div>
 
         <label class="cd-field">
           <span data-i18n="f_profile_id">档案标识 (ID)</span>
@@ -251,11 +353,11 @@
         </label>
 
         <details class="cd-details cd-field-wide" id="init-cnb-secrets-details">
-          <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-&lt;id&gt;.yml）</summary>
+          <summary class="cd-summary" data-i18n="sec_cnb_secrets_adv">可选：自定义 CNB 密钥仓与独立密钥文件名（留空自动回退 clouddive-secrets）</summary>
           <div class="cd-form-grid">
             <label class="cd-field" id="init-secrets-repo-wrap">
-              <span data-i18n="f_secrets_repo">CNB 私有密钥仓（默认 &lt;owner&gt;/secrets）</span>
-              <input type="text" class="cd-input" id="init-secrets-repo" placeholder="留空自动使用 <owner>/secrets">
+              <span data-i18n="f_secrets_repo">CNB 私有密钥仓（留空自动检测 &lt;owner&gt;/secrets 或 clouddive-secrets）</span>
+              <input type="text" class="cd-input" id="init-secrets-repo" placeholder="留空自动使用 <owner>/secrets（Secret 仓自动回退 clouddive-secrets）">
             </label>
 
             <label class="cd-field" id="init-secrets-file-wrap">
@@ -321,112 +423,12 @@
       <div class="cd-banner" id="init-output" hidden></div>
     </section>
 
-    <!-- Credentials Vault -->
-    <section class="cd-card">
-      <div class="cd-section-head">
-        <div>
-          <h2 class="cd-title" data-i18n="sec_credentials">云端凭证与加密密钥保险库</h2>
-          <p class="cd-desc" data-i18n="sec_credentials_desc">凭证由 Cindy 加密保险库保管，绝不写入 /kv 或日志；保存令牌时自动同步受限方法级建仓/改配绑定。</p>
-        </div>
-      </div>
-
-      <div class="cd-secret-list">
-        <!-- CNB Token -->
-        <div class="cd-secret-item" data-secret-key="cnb_token">
-          <div class="cd-secret-top">
-            <span class="cd-label-with-help">
-              <span class="cd-secret-name" data-i18n="secret_cnb_label">CNB 访问令牌 (CNB_TOKEN)</span>
-              <button type="button" class="cd-help-btn" id="btn-cnb-guide-secret" data-open-cnb-guide aria-haspopup="dialog" aria-label="查看 CNB 令牌权限勾选示例" title="查看 CNB 令牌权限勾选示例">?</button>
-            </span>
-            <span class="cd-pill" id="pill-cnb_token">…</span>
-          </div>
-          <p class="cd-hint" id="hint-cnb-git" data-i18n="secret_cnb_hint">最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「?」看完整示意图）。仅写入 Cindy 加密保险库。</p>
-          <div class="cd-secret-row">
-            <input type="password" class="cd-input" id="input-cnb_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_secret_token" placeholder="粘贴令牌后点击保存">
-            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="cnb_token" data-i18n="btn_save">保存</button>
-            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="cnb_token" data-i18n="btn_clear">清除</button>
-          </div>
-          <div class="cd-link-row">
-            <a class="cd-link" href="https://cnb.cool/profile/token" data-i18n="link_cnb_token">前往 CNB 控制台创建令牌 ↗</a>
-            <button type="button" class="cd-link-btn" id="btn-cnb-guide-link" data-open-cnb-guide aria-haspopup="dialog" data-i18n="guide_link_trigger">查看权限勾选示意图</button>
-          </div>
-        </div>
-
-        <!-- GitHub Token (gh-cli priority) -->
-        <div class="cd-secret-item" data-secret-key="github_token">
-          <div class="cd-secret-top">
-            <span class="cd-label-with-help">
-              <span class="cd-secret-name" data-i18n="secret_gh_label">GitHub 凭证（仅 GitHub Codespaces 后端需要）</span>
-              <button type="button" class="cd-help-btn" id="btn-gh-guide-secret" data-open-guide="github-pat" aria-haspopup="dialog" aria-label="查看 GitHub Classic PAT 创建要点" title="查看 GitHub Classic PAT 创建要点">?</button>
-            </span>
-            <span class="cd-pill" id="pill-github_token">…</span>
-          </div>
-          <p class="cd-hint" id="gh-status-hint" data-i18n="secret_gh_hint">若使用国内直连 CNB 后端可直接跳过本项；使用 GitHub 后端时会自动复用本机 gh 登录，也可展开填写备用 PAT。</p>
-          <details class="cd-details" id="gh-fallback-details">
-            <summary class="cd-summary" data-i18n="gh_fallback_summary">其他连接方式：填写备用 GitHub PAT</summary>
-            <div class="cd-details-body">
-              <p class="cd-hint" data-i18n="secret_gh_pat_hint">未安装或未登录本机 gh CLI 时生效，需要勾选 repo 与 codespace 权限。</p>
-              <div class="cd-secret-row">
-                <input type="password" class="cd-input" id="input-github_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_gh_pat" placeholder="ghp_... 或 github_pat_...">
-                <button type="button" class="cd-btn cd-btn-primary" data-save-secret="github_token" data-i18n="btn_save">保存</button>
-                <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="github_token" data-i18n="btn_clear">清除</button>
-              </div>
-              <div class="cd-link-row">
-                <a class="cd-link" href="https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive" data-i18n="link_gh_token">前往 GitHub 创建 Classic PAT ↗</a>
-                <button type="button" class="cd-link-btn" id="btn-gh-guide-link" data-open-guide="github-pat" aria-haspopup="dialog" data-i18n="guide_gh_link_trigger">查看 PAT 创建示意图</button>
-              </div>
-            </div>
-          </details>
-        </div>
-
-        <!-- CloudDive API Token -->
-        <div class="cd-secret-item" data-secret-key="clouddive_api_token">
-          <div class="cd-secret-top">
-            <span class="cd-secret-name" data-i18n="secret_api_label">CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)</span>
-            <span class="cd-pill" id="pill-clouddive_api_token">…</span>
-          </div>
-          <p class="cd-hint" data-i18n="secret_api_hint">与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（建议 ≥ 24 位），一键初始化时若未填将自动生成并同步。</p>
-          <div class="cd-secret-row">
-            <input type="password" class="cd-input" id="input-clouddive_api_token" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_api_token" placeholder="粘贴网关口令，或点击右侧生成">
-            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="clouddive_api_token" data-i18n="btn_save">保存</button>
-            <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-token" data-i18n="btn_gen_token">生成强口令</button>
-            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="clouddive_api_token" data-i18n="btn_clear">清除</button>
-          </div>
-          <div class="cd-ephemeral-box" id="gen-token-box" hidden>
-            <div class="cd-ephemeral-head">
-              <span id="gen-token-notice" data-i18n="gen_token_notice">已生成并存入 Cindy 保险库（仅本次显示，建议备份保存）：</span>
-            </div>
-            <div class="cd-ephemeral-row">
-              <code class="cd-code-token" id="gen-token-val"></code>
-              <button type="button" class="cd-btn cd-btn-ghost" id="btn-copy-gen" data-i18n="btn_copy">复制</button>
-              <button type="button" class="cd-btn cd-btn-ghost" id="btn-hide-gen" data-i18n="btn_hide">隐藏</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Archive Encryption Key -->
-        <div class="cd-secret-item" data-secret-key="archive_key">
-          <div class="cd-secret-top">
-            <span class="cd-secret-name" data-i18n="secret_archive_label">加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)</span>
-            <span class="cd-pill" id="pill-archive_key">…</span>
-          </div>
-          <p class="cd-hint" data-i18n="secret_archive_hint">用于加密云端持久化快照。一键初始化时若未设置将自动生成并同步；如已有旧存档，请粘贴原密钥避免无法解密。</p>
-          <div class="cd-secret-row">
-            <input type="password" class="cd-input" id="input-archive_key" autocomplete="off" spellcheck="false" data-i18n-placeholder="ph_archive_key" placeholder="粘贴存档密钥，或点击生成">
-            <button type="button" class="cd-btn cd-btn-primary" data-save-secret="archive_key" data-i18n="btn_save">保存</button>
-            <button type="button" class="cd-btn cd-btn-ghost" id="btn-gen-archive" data-i18n="btn_gen_archive">生成存档密钥</button>
-            <button type="button" class="cd-btn cd-btn-ghost" data-del-secret="archive_key" data-i18n="btn_clear">清除</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
     <!-- Profiles & Dynamic Spec Tuning -->
     <section class="cd-card">
       <div class="cd-section-head">
         <div>
-          <h2 class="cd-title" data-i18n="sec_profiles">私有运行仓档案 (Profiles)</h2>
-          <p class="cd-desc" data-i18n="sec_profiles_desc">每个档案绑定一个私有运行仓与独立加密存档，可直接调整核数/分辨率并实时同步到云端配置。</p>
+          <h2 class="cd-title" data-i18n="sec_profiles">已保存的云桌面</h2>
+          <p class="cd-desc" data-i18n="sec_profiles_desc">可调核数、改分辨率或切换默认桌面。</p>
         </div>
       </div>
 
@@ -510,17 +512,18 @@
       </details>
     </section>
 
-    <!-- Dynamic Global Preferences -->
+    <!-- Dynamic Global Preferences (Collapsible Advanced Section) -->
     <section class="cd-card">
-      <div class="cd-section-head">
-        <div>
-          <h2 class="cd-title" data-i18n="sec_prefs">默认桌面与交互偏好（动态真生效）</h2>
-          <p class="cd-desc" data-i18n="sec_prefs_desc">修改核数、分辨率或光标标注时实时同步到运行中云桌面与私有仓配置。</p>
+      <details class="cd-details cd-details-top" id="set-advanced-prefs-details">
+        <summary class="cd-summary cd-summary-title" data-i18n="sec_prefs">高级设置：默认画面与交互偏好</summary>
+        <div class="cd-section-head cd-mt-sm">
+          <div>
+            <p class="cd-desc" data-i18n="sec_prefs_desc">修改后自动同步到运行中的云桌面。</p>
+          </div>
+          <span class="cd-toast" id="prefs-toast"></span>
         </div>
-        <span class="cd-toast" id="prefs-toast"></span>
-      </div>
 
-      <div class="cd-form-grid">
+        <div class="cd-form-grid">
         <label class="cd-field">
           <span data-i18n="pref_backend">默认云端后端</span>
           <select class="cd-select" id="pref-defaultBackend">
@@ -581,21 +584,24 @@
           <input type="checkbox" id="pref-autoOverlay">
           <span data-i18n="pref_auto_overlay">在 AI 操控浏览器与桌面时自动显示 Skydive 滑行光标与步骤提示（实时同步容器）</span>
         </label>
-      </div>
+        </div>
+      </details>
     </section>
 
-    <!-- Hybrid Host Mode & Global AI Model Gateway (Memory-Only Hot Injection) -->
+    <!-- Hybrid Host Mode & Global AI Model Gateway (Collapsible Advanced Section) -->
     <section class="cd-card" id="sec-hybrid-ai-card">
-      <div class="cd-section-head">
-        <div>
-          <span class="cd-label-with-help">
-            <h2 class="cd-title" data-i18n="sec_hybrid_ai">宿主半云模式（Hybrid）与全局 AI 模型网关</h2>
-            <button type="button" class="cd-help-btn" id="btn-set-hybrid-guide" data-open-guide="hybrid-workflow" aria-haspopup="dialog" aria-label="查看半云模式、多任务策略与登录交接图解" title="查看半云模式、多任务策略与登录交接图解">?</button>
-          </span>
-          <p class="cd-desc" data-i18n="sec_hybrid_ai_desc">全局模型 API Key 仅加密保存在本机 ~/.clouddive-plugin/vaults/default/secrets.enc（0600 + AES-256-GCM），开机自动以纯内存模式热注入容器，云端私有仓彻底零模型密钥。</p>
+      <details class="cd-details cd-details-top" id="set-advanced-ai-details">
+        <summary class="cd-summary cd-summary-title" data-i18n="sec_hybrid_ai">高级设置：半云模式与 AI 模型</summary>
+        <div class="cd-section-head cd-mt-sm">
+          <div>
+            <span class="cd-label-with-help">
+              <strong data-i18n="sec_hybrid_ai">半云模式与 AI 模型</strong>
+              <button type="button" class="cd-help-btn" id="btn-set-hybrid-guide" data-open-guide="hybrid-workflow" aria-haspopup="dialog" aria-label="查看半云模式、多任务策略与登录交接图解" title="查看半云模式、多任务策略与登录交接图解">?</button>
+            </span>
+            <p class="cd-desc" data-i18n="sec_hybrid_ai_desc">模型 API Key 仅加密存在本机，不会写进云端仓库。</p>
+          </div>
+          <span class="cd-pill" id="pill-set-ai-key" data-i18n="pill_ai_key_unset">未设密钥</span>
         </div>
-        <span class="cd-pill" id="pill-set-ai-key" data-i18n="pill_ai_key_unset">未设密钥</span>
-      </div>
 
       <div class="cd-form-grid">
         <label class="cd-check cd-field-wide">
@@ -604,7 +610,7 @@
         </label>
 
         <label class="cd-check cd-field-wide">
-          <input type="checkbox" id="pref-hybridHideChat" checked>
+          <input type="checkbox" id="pref-hybridHideChat">
           <span data-i18n="pref_hybrid_hide_chat">隐藏云端内置聊天抽屉（防侧栏对话套娃，释放 100% 画布；取消勾选可随时呼出）</span>
         </label>
 
@@ -669,6 +675,7 @@
         </div>
       </form>
       <div class="cd-banner" id="set-ai-output" hidden></div>
+      </details>
     </section>
 
     <!-- Advanced, Independent Plugin Home, Local Vault & Optional Legacy Migration -->

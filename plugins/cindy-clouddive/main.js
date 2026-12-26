@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.5.13
+// CloudDive Cindy Plugin Brain v0.6.0
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.5.13';
+const PLUGIN_VERSION = '0.6.0';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -55,7 +55,8 @@ const DEFAULT_SETTINGS = {
   auto_overlay: true,
   hybrid_mode_enabled: true,
   hybrid_intent_gen: 0,
-  hybrid_embedded_chat: 'hidden',
+  hybrid_embedded_chat: 'visible',
+  hybrid_embedded_chat_explicit: false,
   hybrid_compact_bar: true,
   global_ai: { ...DEFAULT_GLOBAL_AI },
   pending_ai_revocations: {},
@@ -623,6 +624,16 @@ function sanitizeProfileForKv(raw) {
     const cleanAi = sanitizeProfileAiOverride(copy.aiOverride);
     if (cleanAi) copy.aiOverride = cleanAi;
     else delete copy.aiOverride;
+  }
+  if (copy.pendingSecretsSync !== undefined) {
+    if (copy.pendingSecretsSync && typeof copy.pendingSecretsSync === 'object' && copy.pendingSecretsSync.required === true) {
+      copy.pendingSecretsSync = {
+        required: true,
+        secretsUrl: sanitizeSingleLineText(copy.pendingSecretsSync.secretsUrl || '', 512),
+      };
+    } else {
+      delete copy.pendingSecretsSync;
+    }
   }
   return copy;
 }
@@ -2377,7 +2388,8 @@ async function readKvConfig() {
     host_inject_seq: normalizeNonNegInt(obj.host_inject_seq, 0),
     hybrid_mode_enabled: obj.hybrid_mode_enabled !== false,
     hybrid_intent_gen: normalizeNonNegInt(obj.hybrid_intent_gen, 0),
-    hybrid_embedded_chat: obj.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+    hybrid_embedded_chat: obj.hybrid_embedded_chat === 'hidden' && obj.hybrid_embedded_chat_explicit === true ? 'hidden' : 'visible',
+    hybrid_embedded_chat_explicit: Boolean(obj.hybrid_embedded_chat_explicit),
     hybrid_compact_bar: obj.hybrid_compact_bar !== false,
     global_ai: sanitizeGlobalAiConfig(obj.global_ai),
     pending_ai_revocations: cleanPending,
@@ -2444,7 +2456,8 @@ async function writeKvConfigUnlocked(nextCfg, { expectedRev = undefined, lockHan
     host_inject_seq: normalizeNonNegInt(nextCfg?.host_inject_seq, 0),
     hybrid_mode_enabled: nextCfg?.hybrid_mode_enabled !== false,
     hybrid_intent_gen: normalizeNonNegInt(nextCfg?.hybrid_intent_gen, 0),
-    hybrid_embedded_chat: nextCfg?.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+    hybrid_embedded_chat: nextCfg?.hybrid_embedded_chat === 'hidden' && nextCfg?.hybrid_embedded_chat_explicit === true ? 'hidden' : 'visible',
+    hybrid_embedded_chat_explicit: Boolean(nextCfg?.hybrid_embedded_chat_explicit),
     hybrid_compact_bar: nextCfg?.hybrid_compact_bar !== false,
     global_ai: sanitizeGlobalAiConfig(nextCfg?.global_ai),
     pending_ai_revocations: cleanPending,
@@ -2966,6 +2979,38 @@ async function readSecretsReadiness() {
   }
 }
 
+async function readHostSavedSecrets() {
+  const r = await readSecretsReadiness();
+  return {
+    available: r.available,
+    ghCliAvailable: r.ghCliAvailable,
+    cnb_git_token: Boolean(r.secrets.cnb_git_token),
+    gateway_sync_token: Boolean(r.secrets.gateway_sync_token),
+    archive_key: Boolean(r.secrets.archive_key),
+    github_sync_pat: Boolean(r.secrets.github_sync_pat),
+  };
+}
+
+function selectCnbInspectGlobalMethod(hostSec) {
+  const hasG = Boolean(hostSec?.gateway_sync_token);
+  const hasA = Boolean(hostSec?.archive_key);
+  if (hasG && hasA) return 'cnb/inspect_remote_secrets_global_both';
+  if (hasG) return 'cnb/inspect_remote_secrets_global_gateway';
+  if (hasA) return 'cnb/inspect_remote_secrets_global_archive';
+  return 'cnb/inspect_remote_secrets_global';
+}
+
+function selectCnbSyncMethod({ vaultScope = '', apiTokenOnly = true } = {}) {
+  if (vaultScope) return 'cnb/sync_secrets_scoped';
+  return apiTokenOnly ? 'cnb/sync_secrets_api_only' : 'cnb/sync_secrets';
+}
+
+function selectGithubSyncMethod({ vaultScope = '', apiTokenOnly = true, hasHostPat = false } = {}) {
+  if (vaultScope) return 'github/sync_secrets_scoped';
+  if (hasHostPat) return apiTokenOnly ? 'github/sync_secrets_pat_api_only' : 'github/sync_secrets';
+  return apiTokenOnly ? 'github/sync_secrets_gh_api_only' : 'github/sync_secrets_gh';
+}
+
 async function readPluginHomeSummary({ ensureInit = false } = {}) {
   const fallback = {
     path: '~/.clouddive-plugin',
@@ -3441,6 +3486,7 @@ function resolveTargetProfile(cfg, args = {}, sessionCtx = null) {
     vaultScope,
     vaultProviderMode: String(chosen?.vaultProviderMode || '').trim(),
     aiOverride: sanitizeProfileAiOverride(chosen?.aiOverride),
+    pendingSecretsSync: chosen?.pendingSecretsSync?.required === true ? chosen.pendingSecretsSync : null,
     matchedBy,
   };
 }
@@ -3727,6 +3773,198 @@ function extractStrictCnbVisibility(data) {
     if (v) return { ok: true, raw: data.visibility.trim(), vis: v, invalidType: false };
   }
   return { ok: false, raw: '', vis: '', invalidType: false };
+}
+
+const CNB_SECRET_REPO_ERR_RE = /secret\s+repos?(?:itory)?(?:\s*\(s\))?(?:\s+that)?\s+do(?:es)?\s+not\s+support\s+token\s+access/i;
+
+function isCnbSecretRepoErrorMessage(msg) {
+  const s = String(msg || '');
+  if (!s) return false;
+  return s.includes('CNB_SECRET_REPO_TOKEN_FORBIDDEN') || CNB_SECRET_REPO_ERR_RE.test(s);
+}
+
+function isCnbSecretRepoTokenForbidden(status, data) {
+  if (status === 403 && data && typeof data === 'object') {
+    if (Number(data.errcode) === 7) return true;
+    if (typeof data.errmsg === 'string' && CNB_SECRET_REPO_ERR_RE.test(data.errmsg)) {
+      return true;
+    }
+  }
+  if (status === 200) {
+    const visCheck = extractStrictCnbVisibility(data);
+    if (visCheck.ok && visCheck.vis === 'secret') return true;
+  }
+  return false;
+}
+
+function normalizeCnbBranchRefName(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('refs/heads/')) {
+    return trimmed.slice('refs/heads/'.length).trim();
+  }
+  return trimmed;
+}
+
+function validateCnbSecretsFileName(raw) {
+  const s = String(raw || '').trim();
+  const lower = s.toLowerCase();
+  if (
+    !s ||
+    s.includes('/') ||
+    s.includes('\\') ||
+    s.includes('..') ||
+    lower === '.cnb.yml' ||
+    lower === '.cnb.yaml' ||
+    lower.startsWith('.git') ||
+    !/^[A-Za-z0-9_.-]+\.ya?ml$/i.test(s)
+  ) {
+    throw new PluginError(
+      'INVALID_SECRETS_FILE',
+      t(
+        `CNB 密钥文件名「${raw}」非法：必须为仓库根目录单层 .yml/.yaml 文件（不含 / 或 ..，且不能为 .cnb.yml）。`,
+        `Invalid CNB secrets filename '${raw}': must be a single root-level .yml/.yaml file (no '/', '..', or '.cnb.yml').`,
+      ),
+      { secretsFile: raw },
+    );
+  }
+  return s;
+}
+
+function getHeaderCI(headers, name) {
+  if (!headers || typeof headers !== 'object') return '';
+  const target = String(name || '').toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === target) return String(v ?? '').trim();
+  }
+  return '';
+}
+
+async function fetchCnbHeadBranch({ fullRepo, apiOpts }) {
+  try {
+    const res = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}/-/git/head`, apiOpts);
+    if (res.status === 404) {
+      return { ok: true, found: false, name: '', status: 404 };
+    }
+    if (res.status !== 200 || res.truncated) {
+      return {
+        ok: false,
+        found: false,
+        name: '',
+        status: res.status || 0,
+        error: res.truncated ? 'CNB /-/git/head response truncated' : `CNB /-/git/head HTTP ${res.status || 0}`,
+      };
+    }
+    const d = res.data;
+    if (!d || typeof d !== 'object' || Array.isArray(d)) {
+      return { ok: false, found: false, name: '', status: 200, error: 'Invalid CNB /-/git/head payload' };
+    }
+    const hasErr =
+      d.ok === false ||
+      d.success === false ||
+      Boolean(d.error) ||
+      Boolean(d.errmsg) ||
+      (d.errcode !== undefined && d.errcode !== null && d.errcode !== 0 && d.errcode !== '0');
+    if (hasErr) {
+      return { ok: false, found: false, name: '', status: 200, error: String(d.error || d.errmsg || d.message || 'CNB /-/git/head error') };
+    }
+    const name = normalizeCnbBranchRefName(d.name);
+    if (!name) {
+      return { ok: false, found: false, name: '', status: 200, error: 'CNB /-/git/head missing branch name' };
+    }
+    return { ok: true, found: true, name, status: 200 };
+  } catch (err) {
+    return { ok: false, found: false, name: '', status: 0, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+async function fetchCnbPaginatedList(basePath, apiOpts, { maxPages = 5, pageSize = 50 } = {}) {
+  const items = [];
+  const sep = basePath.includes('?') ? '&' : '?';
+  for (let page = 1; page <= maxPages; page += 1) {
+    let res;
+    try {
+      res = await cnbApi('GET', `${basePath}${sep}page=${page}&page_size=${pageSize}`, apiOpts);
+    } catch (err) {
+      return { complete: false, items, status: 0, reason: err instanceof Error ? err.message : String(err) };
+    }
+    if (res.status !== 200 || res.truncated) {
+      return {
+        complete: false,
+        items,
+        status: res.status || 0,
+        reason: res.truncated ? 'truncated' : `HTTP ${res.status || 0}`,
+      };
+    }
+    const d = res.data;
+    let arr = null;
+    if (Array.isArray(d)) {
+      arr = d;
+    } else if (d && typeof d === 'object') {
+      const hasErr =
+        d.ok === false ||
+        d.success === false ||
+        Boolean(d.error) ||
+        (typeof d.errmsg === 'string' && d.errmsg.trim().length > 0) ||
+        (d.errcode !== undefined && d.errcode !== null && d.errcode !== 0 && d.errcode !== '0') ||
+        (d.code !== undefined && d.code !== null && d.code !== 0 && d.code !== '0');
+      if (hasErr) {
+        return {
+          complete: false,
+          items,
+          status: 200,
+          reason: `HTTP 200 error payload: ${String(d.errmsg || d.error || d.message || d.errcode || d.code || 'ok:false')}`,
+        };
+      }
+      if (Array.isArray(d.list)) arr = d.list;
+      else if (Array.isArray(d.data)) arr = d.data;
+    }
+    if (!Array.isArray(arr)) {
+      return { complete: false, items, status: 200, reason: 'invalid-list-payload' };
+    }
+    items.push(...arr);
+    const totalRaw = getHeaderCI(res.headers, 'x-cnb-total') || getHeaderCI(res.headers, 'x-total') || getHeaderCI(res.headers, 'x-total-count');
+    const total = /^\d+$/.test(totalRaw) ? Number(totalRaw) : null;
+    if (total !== null) {
+      if (items.length >= total) return { complete: true, items, status: 200, reason: '' };
+      if (arr.length === 0) return { complete: false, items, status: 200, reason: `short-page(${items.length}/${total})` };
+    } else if (arr.length < pageSize) {
+      return { complete: true, items, status: 200, reason: '' };
+    }
+    if (page === maxPages) {
+      return { complete: false, items, status: 200, reason: 'page-cap-reached' };
+    }
+  }
+  return { complete: true, items, status: 200, reason: '' };
+}
+
+async function fetchGithubPaginatedList(basePath, apiOpts, { maxPages = 5, perPage = 50 } = {}) {
+  const items = [];
+  const sep = basePath.includes('?') ? '&' : '?';
+  for (let page = 1; page <= maxPages; page += 1) {
+    let res;
+    try {
+      res = await githubApi('GET', `${basePath}${sep}per_page=${perPage}&page=${page}`, apiOpts);
+    } catch (err) {
+      return { complete: false, items, status: 0, reason: err instanceof Error ? err.message : String(err) };
+    }
+    if (res.status !== 200 || res.truncated || !Array.isArray(res.data)) {
+      return {
+        complete: false,
+        items,
+        status: res.status || 0,
+        reason: res.truncated ? 'truncated' : `HTTP ${res.status || 0}`,
+      };
+    }
+    items.push(...res.data);
+    const hasNext = hasNextLinkHeader(res.headers);
+    if (!hasNext) return { complete: true, items, status: 200, reason: '' };
+    if (page === maxPages) {
+      return { complete: false, items, status: 200, reason: 'page-cap-reached' };
+    }
+  }
+  return { complete: true, items, status: 200, reason: '' };
 }
 
 const CNB_KNOWN_OFFLINE_STATES = new Set([
@@ -4400,7 +4638,7 @@ function buildDesiredRuntimeMode(cfg) {
   }
   return {
     hostMode: 'hybrid',
-    embeddedChat: cfg?.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+    embeddedChat: cfg?.hybrid_embedded_chat === 'hidden' && cfg?.hybrid_embedded_chat_explicit === true ? 'hidden' : 'visible',
     compactBar: cfg?.hybrid_compact_bar !== false,
     chatPersistPolicy: 'memory-only',
     hostCapabilities: { modelInject: true, nativeNotify: true },
@@ -6636,15 +6874,32 @@ async function syncRunningProfilesHybridAndAi(
 function publishStatusbarContribution(nextSummary = null) {
   if (nextSummary) lastStatusbarSummary = { ...lastStatusbarSummary, ...nextSummary };
   if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return Promise.resolve();
-  return cindy.ui
-    .updateContribution('statusbar-browser', () => {
-      if (lastStatusbarSummary.running) {
-        const bTag = lastStatusbarSummary.backend === 'github' ? 'GH' : 'CNB';
-        return { title: `CloudDive · ${bTag}`, visible: true, disabled: false };
-      }
-      return { title: 'CloudDive', visible: true, disabled: false };
-    })
-    .catch(() => {});
+  const isWaking = Boolean(lastStatusbarSummary.waking);
+  const isRunning = Boolean(lastStatusbarSummary.running);
+  const bTag = lastStatusbarSummary.backend === 'github' ? 'GH' : 'CNB';
+  return Promise.all([
+    cindy.ui
+      .updateContribution('statusbar-browser', () => {
+        if (isWaking) return { title: t('CloudDive · 唤醒中…', 'CloudDive · Waking…'), visible: true, disabled: false };
+        if (isRunning) return { title: `CloudDive · ${bTag}`, visible: true, disabled: false };
+        return { title: 'CloudDive', visible: true, disabled: false };
+      })
+      .catch(() => {}),
+    cindy.ui
+      .updateContribution('titlebar-desktop', () => {
+        if (isWaking) return { title: t('云桌面 · 唤醒中…', 'Desktop · Waking…'), visible: true, disabled: false };
+        if (isRunning) return { title: t('云桌面 · 在线（一键打开）', 'Desktop · Online'), visible: true, disabled: false };
+        return { title: t('一键唤醒云桌面', 'Wake CloudDive Desktop'), visible: true, disabled: false };
+      })
+      .catch(() => {}),
+    cindy.ui
+      .updateContribution('session-header-desktop', () => {
+        if (isWaking) return { title: t('云桌面 · 唤醒中…', 'Desktop · Waking…'), visible: true, disabled: false };
+        if (isRunning) return { title: t('云桌面 · 在线', 'Desktop · On'), visible: true, disabled: false };
+        return { title: t('云桌面', 'Desktop'), visible: true, disabled: false };
+      })
+      .catch(() => {}),
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -6658,11 +6913,25 @@ function sendProgress(callId, progress, total, message) {
   } catch {}
 }
 
-function updateCard(callId, html, height = 220) {
+const cardLastSentAt = new Map();
+
+function updateCard(callId, html, height = 220, state) {
   if (!callId) return;
   try {
-    cindy.send({ type: 'card-update', v: 2, callId, html, height });
+    cardLastSentAt.set(callId, Date.now());
+    cindy.send({ type: 'card-update', v: 2, callId, html, height, ...(state ? { state } : {}) });
+    if (state === 'done') cardLastSentAt.delete(callId);
   } catch {}
+}
+
+async function updateCardFinal(callId, html, height = 220) {
+  if (!callId) return;
+  const prev = cardLastSentAt.get(callId);
+  if (prev) {
+    const gap = 1080 - (Date.now() - prev);
+    if (gap > 0) await sleep(gap);
+  }
+  updateCard(callId, html, height, 'done');
 }
 
 function formatIdleMinutes(idleMs, timeoutMs) {
@@ -6674,7 +6943,7 @@ function formatIdleMinutes(idleMs, timeoutMs) {
 function renderProgressCard({ label, repo, backend, stageText, step, totalSteps }) {
   const pct = Math.min(95, Math.max(8, Math.round((step / totalSteps) * 100)));
   return `
-<div data-ghost-width="full" style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:inherit">
+<div data-ghost-width="full" data-ghost-placement="turn-end" data-ghost-status="running" style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:inherit">
   <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
     <span data-ghost-live style="width:10px;height:10px;border-radius:999px;background:#3b82f6;display:inline-block;flex:0 0 auto"></span>
     <div style="font-weight:600;font-size:14px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
@@ -6692,8 +6961,33 @@ function renderProgressCard({ label, repo, backend, stageText, step, totalSteps 
 </div>`;
 }
 
+function encodeCardActionRef(action, callId, profileId) {
+  const safeCall = String(callId || 'live').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64) || 'live';
+  const pid = String(profileId || '').trim();
+  if (pid) {
+    try {
+      const b64u = utf8ToBase64(pid).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      const full = `${action}:${safeCall}:${b64u}`;
+      if (full.length <= 128 && /^[A-Za-z0-9_:-]+$/.test(full)) return full;
+    } catch {}
+  }
+  return `${action}:${safeCall}`;
+}
+
+function decodeCardActionProfile(rawB64u) {
+  const s = String(rawB64u || '').trim();
+  if (!s || !/^[A-Za-z0-9_-]+$/.test(s)) return '';
+  try {
+    const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+    return base64ToUtf8(s.replace(/-/g, '+').replace(/_/g, '/') + pad).trim();
+  } catch {
+    return '';
+  }
+}
+
 function renderDesktopCard({
   callId,
+  profileId = '',
   label,
   repo,
   backend,
@@ -6707,8 +7001,11 @@ function renderDesktopCard({
   running = true,
   note = '',
 }) {
-  const key = encodeURIComponent(callId || 'live');
+  const openAct = encodeCardActionRef('open_viewer', callId, profileId);
+  const saveAct = encodeCardActionRef('save', callId, profileId);
+  const downAct = encodeCardActionRef('down', callId, profileId);
   const dotColor = !running ? '#94a3b8' : restoreFailed ? '#ef4444' : '#22c55e';
+  const cardStatus = !running ? 'cancelled' : restoreFailed ? 'failure' : 'success';
   const statusText = !running
     ? t('已停止并销毁', 'Stopped & destroyed')
     : restoreFailed
@@ -6718,26 +7015,31 @@ function renderDesktopCard({
   const actionsHtml = running
     ? `
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
-        <button data-ghost-action="open_viewer:${key}" data-ghost-pending-label="${escHtml(t('打开中…', 'Opening…'))}" data-ghost-task-shortcut="globe" data-ghost-task-shortcut-title="${escHtml(t('打开云桌面', 'Open Desktop'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#1949E7;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
-          ${escHtml(t('右侧栏打开云桌面', 'Open in Sidebar'))}
+        <button data-ghost-action="${escHtml(openAct)}" data-ghost-primary data-ghost-pending-label="${escHtml(t('打开中…', 'Opening…'))}" data-ghost-task-shortcut="globe" data-ghost-task-shortcut-title="${escHtml(t('打开云桌面', 'Open Desktop'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#1949E7;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
+          ${escHtml(t('打开云桌面', 'Open Desktop'))}
         </button>
-        <button data-ghost-action="save:${key}" data-ghost-pending-label="${escHtml(t('存档中…', 'Saving…'))}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,0.3);background:transparent;color:inherit;font-size:12px;cursor:pointer">
+        <button data-ghost-action="${escHtml(saveAct)}" data-ghost-pending-label="${escHtml(t('存档中…', 'Saving…'))}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,0.3);background:transparent;color:inherit;font-size:12px;cursor:pointer">
           ${escHtml(t('立即存档', 'Save State'))}
         </button>
-        <button data-ghost-action="down:${key}" data-ghost-pending-label="${escHtml(t('关机中…', 'Shutting down…'))}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:transparent;color:#ef4444;font-size:12px;cursor:pointer">
+        <button data-ghost-action="${escHtml(downAct)}" data-ghost-pending-label="${escHtml(t('关机中…', 'Shutting down…'))}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(239,68,68,0.45);background:transparent;color:#ef4444;font-size:12px;cursor:pointer">
           ${escHtml(t('存档并关机', 'Save & Shut Down'))}
         </button>
         ${viewerUrl ? `<a href="${escHtml(viewerUrl)}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,0.25);text-decoration:none;color:inherit;font-size:12px">${escHtml(t('浏览器打开 ↗', 'Browser ↗'))}</a>` : ''}
       </div>`
-    : '';
+    : `
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
+        <button data-ghost-action="${escHtml(openAct)}" data-ghost-primary data-ghost-pending-label="${escHtml(t('唤醒中…', 'Waking…'))}" data-ghost-task-shortcut="globe" data-ghost-task-shortcut-title="${escHtml(t('唤醒云桌面', 'Wake Desktop'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#1949E7;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
+          ${escHtml(t('重新唤醒并打开', 'Wake & Open'))}
+        </button>
+      </div>`;
 
   return `
-<div data-ghost-width="full" style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:inherit">
+<div data-ghost-width="full" data-ghost-placement="turn-end" data-ghost-status="${cardStatus}" style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:inherit">
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
     <span ${running ? 'data-ghost-live' : ''} style="width:10px;height:10px;border-radius:999px;background:${dotColor};display:inline-block;flex:0 0 auto"></span>
     <span style="font-weight:600;font-size:14px">CloudDive · ${escHtml(label)}</span>
     <span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(128,128,128,0.14)">${escHtml(backend.toUpperCase())}</span>
-    <span style="font-size:12px;opacity:0.8;margin-left:auto">${escHtml(statusText)}</span>
+    <span ${running ? `data-ghost-live-label="${escHtml(statusText)}"` : ''} style="font-size:12px;opacity:0.8;margin-left:auto">${escHtml(statusText)}</span>
   </div>
   <div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;font-size:12px;opacity:0.82">
     ${resolution ? `<span>📐 ${escHtml(resolution)}</span>` : ''}
@@ -6751,10 +7053,12 @@ function renderDesktopCard({
 </div>`;
 }
 
-function renderHandoffCard({ callId, label, title, message, url, viewerUrl, state = 'waiting', pageTitle = '' }) {
-  const key = encodeURIComponent(callId || 'handoff');
+function renderHandoffCard({ callId, profileId = '', label, title, message, url, viewerUrl, state = 'waiting', pageTitle = '' }) {
+  const openAct = encodeCardActionRef('open_viewer', callId || 'handoff', profileId);
+  const returnAct = encodeCardActionRef('return_control', callId || 'handoff', profileId);
   const waiting = state === 'waiting';
   const dotColor = waiting ? '#f59e0b' : state === 'returned' ? '#22c55e' : '#94a3b8';
+  const handoffStatus = waiting ? 'waiting' : state === 'returned' ? 'success' : 'cancelled';
   const badge = waiting
     ? t('等待人工操作', 'Waiting for you')
     : state === 'returned'
@@ -6762,11 +7066,11 @@ function renderHandoffCard({ callId, label, title, message, url, viewerUrl, stat
       : t('等待超时', 'Timed out');
 
   return `
-<div data-ghost-width="full" data-ghost-placement="turn-end" style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:inherit">
+<div data-ghost-width="full" data-ghost-placement="turn-end" data-ghost-status="${handoffStatus}" style="padding:14px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:inherit">
   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
     <span ${waiting ? 'data-ghost-live' : ''} style="width:10px;height:10px;border-radius:999px;background:${dotColor};display:inline-block;flex:0 0 auto"></span>
     <span style="font-weight:600;font-size:14px">${escHtml(title || t('需要你接管云桌面', 'Action Needed on CloudDive'))}</span>
-    <span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.16);margin-left:auto">${escHtml(badge)}</span>
+    <span ${waiting ? `data-ghost-live-label="${escHtml(badge)}"` : ''} style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.16);margin-left:auto">${escHtml(badge)}</span>
   </div>
   <div style="font-size:13px;margin-top:8px;line-height:1.5">${escHtml(message)}</div>
   ${url ? `<div style="font-size:11px;opacity:0.65;margin-top:4px;word-break:break-all">${escHtml(url)}</div>` : ''}
@@ -6774,10 +7078,10 @@ function renderHandoffCard({ callId, label, title, message, url, viewerUrl, stat
   ${
     waiting
       ? `<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px">
-          <button data-ghost-action="open_viewer:${key}" data-ghost-pending-label="${escHtml(t('正在展开…', 'Opening…'))}" data-ghost-task-shortcut="globe" data-ghost-task-shortcut-title="${escHtml(t('打开云桌面登录', 'Open Desktop Login'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#1949E7;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
+          <button data-ghost-action="${escHtml(openAct)}" data-ghost-primary data-ghost-pending-label="${escHtml(t('正在展开…', 'Opening…'))}" data-ghost-task-shortcut="globe" data-ghost-task-shortcut-title="${escHtml(t('打开云桌面登录', 'Open Desktop Login'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#1949E7;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
             ${escHtml(t('右侧栏打开并操作', 'Open in Sidebar'))}
           </button>
-          <button data-ghost-action="return_control:${key}" data-ghost-pending-label="${escHtml(t('正在交还…', 'Returning…'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#16a34a;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
+          <button data-ghost-action="${escHtml(returnAct)}" data-ghost-pending-label="${escHtml(t('正在交还…', 'Returning…'))}" style="padding:6px 12px;border-radius:8px;border:none;background:#16a34a;color:#fff;font-size:12px;font-weight:600;cursor:pointer">
             ${escHtml(t('✓ 已完成 · 交还控制权', '✓ Done · Return to Agent'))}
           </button>
           ${viewerUrl ? `<a href="${escHtml(viewerUrl)}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(128,128,128,0.25);text-decoration:none;color:inherit;font-size:12px">${escHtml(t('外部浏览器 ↗', 'External ↗'))}</a>` : ''}
@@ -6788,8 +7092,8 @@ function renderHandoffCard({ callId, label, title, message, url, viewerUrl, stat
 </div>`;
 }
 
-async function mintViewerTicket(baseUrl, { mode, callId, vaultScope = '' } = {}) {
-  const res = await gatewayApi(baseUrl, 'POST', '/viewer-ticket', { body: {}, timeoutMs: 25000, callId, vaultScope });
+async function mintViewerTicket(baseUrl, { mode, callId, vaultScope = '', timeoutMs = 25000 } = {}) {
+  const res = await gatewayApi(baseUrl, 'POST', '/viewer-ticket', { body: {}, timeoutMs, callId, vaultScope });
   if (res.status !== 200 || !res.data?.viewerPath) {
     throw new PluginError('VIEWER_TICKET_FAILED', t(`签发 Viewer 票据失败（HTTP ${res.status}）。`, `Failed to mint viewer ticket (HTTP ${res.status}).`));
   }
@@ -6806,14 +7110,132 @@ async function mintViewerTicket(baseUrl, { mode, callId, vaultScope = '' } = {})
   };
 }
 
-async function openSidebarPreview(viewerUrl, sessionId) {
+const PREVIEW_COOKIE_REUSE_TTL_MS = 4 * 60 * 60 * 1000;
+const KNOWN_ACTIVE_WORKSPACE_TTL_MS = 25 * 60 * 1000;
+const KNOWN_ACTIVE_FAST_VERIFY_MS = 90 * 1000;
+const PREVIEW_RATE_LIMIT_MS = 5200;
+const previewCookieSeeded = new Map();
+const knownActiveWorkspaces = new Map();
+const inFlightUiQuickOpen = new Map();
+const inFlightUiEnsureLive = new Map();
+let lastPreviewSentAt = 0;
+let lastPreviewOpenedMeta = null;
+
+function rememberActiveWorkspace(profileId, { sn = '', baseUrl = '', backend = 'cnb', label = '', repo = '' } = {}) {
+  const pid = String(profileId || '').trim();
+  const cleanBase = baseUrl ? String(baseUrl).trim().replace(/\/+$/, '') : '';
+  if (!pid || !cleanBase) return;
+  knownActiveWorkspaces.set(pid, {
+    sn: String(sn || '').trim(),
+    baseUrl: cleanBase,
+    backend: backend === 'github' ? 'github' : 'cnb',
+    label: String(label || pid),
+    repo: String(repo || ''),
+    verifiedAt: Date.now(),
+  });
+}
+
+function buildCleanViewerUrl(baseUrl, mode = '') {
+  const cleanBase = assertValidGatewayUrl(baseUrl);
+  const cleanMode = mode && ['auto', 'h264', 'jpeg', 'novnc'].includes(mode) ? mode : '';
+  return `${cleanBase}/viewer/index.html${cleanMode ? `?mode=${encodeURIComponent(cleanMode)}` : ''}`;
+}
+
+function clearPreviewCookieCache({ profileId = '', sn = '', baseUrl = '' } = {}) {
+  const normBase = baseUrl ? String(baseUrl).replace(/\/+$/, '') : '';
+  for (const [k, v] of previewCookieSeeded.entries()) {
+    if ((sn && v.sn === sn) || (normBase && v.baseUrl === normBase)) {
+      previewCookieSeeded.delete(k);
+    }
+  }
+  if (lastPreviewOpenedMeta && ((sn && lastPreviewOpenedMeta.sn === sn) || (normBase && lastPreviewOpenedMeta.baseUrl === normBase))) {
+    lastPreviewOpenedMeta = null;
+  }
+  if (profileId) knownActiveWorkspaces.delete(profileId);
+  for (const [pid, w] of knownActiveWorkspaces.entries()) {
+    if ((sn && w.sn === sn) || (normBase && w.baseUrl === normBase)) {
+      knownActiveWorkspaces.delete(pid);
+    }
+  }
+}
+
+function hasSeededPreviewCookie({ baseUrl = '', sn = '', mode = '', sessionId = '' } = {}) {
+  const rawBase = baseUrl ? String(baseUrl).trim().replace(/\/+$/, '') : '';
+  if (!rawBase) return false;
+  const key = `${String(sessionId || '').trim() || '__fg__'}::${rawBase}`;
+  const cached = previewCookieSeeded.get(key);
+  return Boolean(
+    cached &&
+      cached.sn === String(sn || '').trim() &&
+      cached.mode === String(mode || '').trim() &&
+      Date.now() - cached.seededAt < PREVIEW_COOKIE_REUSE_TTL_MS,
+  );
+}
+
+async function openSidebarPreview(viewerUrl, sessionId, mobilePageId, meta = null) {
   if (typeof cindy.preview !== 'function' || !viewerUrl) {
     return { ok: false, skipped: true, errorCode: 'PREVIEW_UNAVAILABLE' };
   }
+  const cleanMobilePageId = typeof mobilePageId === 'string' ? mobilePageId.trim() : '';
+  const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : '';
+  const rawBase = meta && typeof meta.baseUrl === 'string' && meta.baseUrl.trim() ? meta.baseUrl.trim().replace(/\/+$/, '') : '';
+  const rawSn = meta && typeof meta.sn === 'string' ? meta.sn.trim() : '';
+  const rawMode = meta && typeof meta.mode === 'string' ? meta.mode.trim() : '';
+  const forceFreshTicket = Boolean(meta?.forceFreshTicket);
+  const cookieKey = rawBase ? `${cleanSessionId || '__fg__'}::${rawBase}` : '';
+
+  let targetUrl = viewerUrl;
+  let reusedCleanUrl = false;
+  if (!cleanMobilePageId && !forceFreshTicket && cookieKey) {
+    const cached = previewCookieSeeded.get(cookieKey);
+    if (
+      cached &&
+      cached.sn === rawSn &&
+      cached.mode === rawMode &&
+      Date.now() - cached.seededAt < PREVIEW_COOKIE_REUSE_TTL_MS
+    ) {
+      try {
+        targetUrl = buildCleanViewerUrl(rawBase, rawMode);
+        reusedCleanUrl = true;
+      } catch {}
+    }
+  }
+
+  const now = Date.now();
+  if (
+    !cleanMobilePageId &&
+    !forceFreshTicket &&
+    lastPreviewOpenedMeta &&
+    now - lastPreviewOpenedMeta.at < PREVIEW_RATE_LIMIT_MS &&
+    rawSn &&
+    lastPreviewOpenedMeta.sn === rawSn &&
+    lastPreviewOpenedMeta.sessionId === (cleanSessionId || '__fg__')
+  ) {
+    return { ok: true, opened: true, alreadyOpened: true, reusedCleanUrl: true };
+  }
+
+  const req = {
+    url: targetUrl,
+    reuseExisting: true,
+    ...(!cleanMobilePageId ? { slot: 'desktop' } : {}),
+    ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+    ...(cleanMobilePageId ? { mobilePageId: cleanMobilePageId } : {}),
+  };
+
   try {
-    const req = { url: viewerUrl, reuseExisting: true };
-    if (sessionId) req.sessionId = sessionId;
-    const res = await cindy.preview(req);
+    // Cindy Host's GhostPreviewSlot records lastAttemptAt BEFORE checking the 5s window,
+    // so firing inside the window fails AND resets the 5s clock. Pace cross-session calls first.
+    if (!cleanMobilePageId && lastPreviewSentAt > 0) {
+      const sinceLast = Date.now() - lastPreviewSentAt;
+      if (sinceLast < PREVIEW_RATE_LIMIT_MS) {
+        await sleep(PREVIEW_RATE_LIMIT_MS - sinceLast + 50);
+      }
+    }
+    let res = await cindy.preview(req);
+    if (res && !res.ok && res.errorCode === 'RATE_LIMITED') {
+      await sleep(PREVIEW_RATE_LIMIT_MS + 50);
+      res = await cindy.preview(req);
+    }
     if (!res || !res.ok) {
       return {
         ok: false,
@@ -6821,7 +7243,23 @@ async function openSidebarPreview(viewerUrl, sessionId) {
         message: res?.message || t('当前没有处于台前的任务会话，无法自动展开右侧栏预览。', 'No active foreground task to host sidebar preview.'),
       };
     }
-    return res;
+    lastPreviewSentAt = Date.now();
+    if (!cleanMobilePageId) {
+      lastPreviewOpenedMeta = {
+        at: lastPreviewSentAt,
+        sn: rawSn,
+        baseUrl: rawBase,
+        sessionId: cleanSessionId || '__fg__',
+      };
+    }
+    if (!cleanMobilePageId && rawBase) {
+      const entry = { sn: rawSn, baseUrl: rawBase, mode: rawMode, seededAt: Date.now() };
+      previewCookieSeeded.set(cookieKey, entry);
+      if (cleanSessionId) {
+        previewCookieSeeded.set(`__fg__::${rawBase}`, entry);
+      }
+    }
+    return { ...res, reusedCleanUrl };
   } catch (err) {
     return {
       ok: false,
@@ -6884,9 +7322,13 @@ function parseCnbYmlMetadata(rawYml) {
   let secretsRepo = '';
   let secretsBranch = DEFAULT_BRANCH;
   let secretsFile = '';
+  const nonCommentText = text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
   const importRe = /https:\/\/cnb\.cool\/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)\/-\/blob\/([^/\s"'#]+)\/([^\s"'#]+\.ya?ml)\b/gi;
   let im;
-  while ((im = importRe.exec(text)) !== null) {
+  while ((im = importRe.exec(nonCommentText)) !== null) {
     const candRepo = im[1];
     const candBranch = im[2];
     const candFile = im[3];
@@ -7033,6 +7475,8 @@ function allocateUniqueIsolatedScope(cfg, preferredScope, profileId) {
 
 async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   const backend = params.backend === 'github' ? 'github' : 'cnb';
+  const probeAll = Boolean(params.probeAll);
+  const maxProbes = probeAll ? 60 : 12;
   const ownerFilter = String(params.owner || '').trim().replace(/^\/+|\/+$/g, '');
   const rawScope = String(params.vaultScope || '').trim();
   const vaultScope = rawScope && rawScope !== DEFAULT_VAULT_SCOPE ? validateIsolatedVaultScope(rawScope) : '';
@@ -7061,9 +7505,9 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
     const displayName = String(userRes.data.name || login).trim();
     const owners = [login];
 
-    const [orgsRes, reposRes] = await Promise.all([
+    const [orgsRes, reposPage] = await Promise.all([
       githubApi('GET', '/user/orgs?per_page=30', apiOpts).catch(() => ({ status: 0, data: [] })),
-      githubApi('GET', '/user/repos?visibility=private&affiliation=owner,organization_member&sort=updated&per_page=50', apiOpts).catch(() => ({ status: 0, data: [] })),
+      fetchGithubPaginatedList('/user/repos?visibility=private&affiliation=owner,organization_member&sort=updated', apiOpts, { maxPages: 5, perPage: 50 }),
     ]);
 
     if (orgsRes.status === 200 && Array.isArray(orgsRes.data)) {
@@ -7073,40 +7517,65 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
       }
     }
 
+    const enumerationComplete = Boolean(reposPage.complete);
+    const enumerationReason = reposPage.complete ? '' : `repos:${reposPage.reason || 'incomplete'}`;
+
     const dedup = new Map();
-    if (reposRes.status === 200 && Array.isArray(reposRes.data)) {
-      for (const r of reposRes.data) {
-        // Strict private-only enforcement: NEVER list public repositories
-        if (r?.private !== true) continue;
-        const slug = String(r.full_name || '').trim().replace(/^\/+|\/+$/g, '');
-        if (!slug || !REPO_SLUG_RE.test(slug)) continue;
-        const lastSlash = slug.lastIndexOf('/');
-        const rOwner = slug.slice(0, lastSlash);
-        const rName = slug.slice(lastSlash + 1);
-        if (ownerFilter && rOwner.toLowerCase() !== ownerFilter.toLowerCase()) continue;
-        const key = slug.toLowerCase();
-        if (dedup.has(key)) continue;
-        dedup.set(key, {
-          slug,
-          owner: rOwner,
-          name: rName,
-          branch: String(r.default_branch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH,
-          private: true,
-          updatedAt: String(r.updated_at || r.pushed_at || r.created_at || ''),
-          description: String(r.description || '').slice(0, 140),
-          isCloudDive: false,
-          probeState: 'unprobed',
-          probeError: '',
-          alreadyBoundProfileId: boundMap.get(key) || '',
-          detected: null,
-        });
-      }
+    for (const r of reposPage.items) {
+      // Strict private-only enforcement: NEVER list public repositories
+      if (r?.private !== true) continue;
+      const slug = String(r.full_name || '').trim().replace(/^\/+|\/+$/g, '');
+      if (!slug || !REPO_SLUG_RE.test(slug)) continue;
+      const lastSlash = slug.lastIndexOf('/');
+      const rOwner = slug.slice(0, lastSlash);
+      const rName = slug.slice(lastSlash + 1);
+      if (ownerFilter && rOwner.toLowerCase() !== ownerFilter.toLowerCase()) continue;
+      const key = slug.toLowerCase();
+      if (dedup.has(key)) continue;
+      dedup.set(key, {
+        slug,
+        owner: rOwner,
+        name: rName,
+        branch: String(r.default_branch || '').trim(),
+        private: true,
+        updatedAt: String(r.updated_at || r.pushed_at || r.created_at || ''),
+        description: String(r.description || '').slice(0, 140),
+        isCloudDive: false,
+        probeState: 'unprobed',
+        probeError: '',
+        alreadyBoundProfileId: boundMap.get(key) || '',
+        detected: null,
+      });
     }
 
     const repoList = [...dedup.values()];
-    const candidates = pickProbeCandidates(repoList, 12);
+    const candidates = pickProbeCandidates(repoList, maxProbes);
     await mapWithConcurrency(candidates, 4, async (item) => {
       try {
+        if (!item.branch) {
+          const list = await inspectBranchesList({ backend: 'github', fullRepo: item.slug, apiOpts: { ...apiOpts, timeoutMs: 10000 } });
+          if (!list.trusted) {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = list.error || 'Untrusted branches list';
+            item.detected = null;
+            return;
+          }
+          if (list.names.length === 0) {
+            item.isCloudDive = false;
+            item.probeState = 'confirmed_empty';
+            item.detected = null;
+            return;
+          }
+          if (list.names.length > 1) {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = `Multiple branches without default (${list.names.slice(0, 4).join(', ')})`;
+            item.detected = null;
+            return;
+          }
+          item.branch = list.names[0];
+        }
         const [oEnc, nEnc] = splitGithubRepo(item.slug);
         const dcRes = await githubApi(
           'GET',
@@ -7126,7 +7595,7 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
           } else {
             item.isCloudDive = meta.isCloudDive;
             item.probeState = meta.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
-            item.detected = meta;
+            item.detected = meta.isCloudDive ? meta : null;
           }
         } else if (dcRes.status === 404) {
           const msgLower = String(dcRes.data?.message || '').toLowerCase();
@@ -7151,6 +7620,9 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
     });
 
     const sortedRepos = sortDiscoveredRepos(repoList);
+    const unprobedCount = sortedRepos.filter((r) => r.probeState === 'unprobed').length;
+    const probeFailedCount = sortedRepos.filter((r) => r.probeState === 'probe_failed').length;
+    const cloudDiveRepos = sortedRepos.filter((r) => r.isCloudDive);
     return {
       ok: true,
       backend: 'github',
@@ -7158,18 +7630,19 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
       suggestedOwner: owners[0] || login,
       owners,
       repos: sortedRepos,
-      unboundCloudDiveCount: sortedRepos.filter((r) => r.isCloudDive && !r.alreadyBoundProfileId).length,
+      enumerationComplete,
+      ...(enumerationReason ? { enumerationReason } : {}),
+      unprobedCount,
+      probeFailedCount,
+      cloudDiveRepos,
+      unboundCloudDiveCount: cloudDiveRepos.filter((r) => !r.alreadyBoundProfileId).length,
     };
   }
 
-  // CNB account, groups & private repos discovery
-  const [userRes, groupsRes] = await Promise.all([
+  // CNB account, groups & private repos discovery (paginated with complete coverage tracking)
+  const [userRes, groupsPage] = await Promise.all([
     cnbApi('GET', '/user', apiOpts),
-    cnbApi('GET', '/user/groups?page=1&page_size=50', apiOpts).catch((err) => ({
-      status: 0,
-      data: [],
-      error: err instanceof Error ? err.message : String(err),
-    })),
+    fetchCnbPaginatedList('/user/groups', apiOpts, { maxPages: 5, pageSize: 50 }),
   ]);
 
   if (userRes.status === 401 || userRes.status === 403) {
@@ -7178,10 +7651,10 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
       t(`CNB 鉴权失败（HTTP ${userRes.status}），请检查 CNB_TOKEN 是否有效。`, `CNB auth failed (HTTP ${userRes.status}). Check your CNB_TOKEN.`),
     );
   }
-  if (userRes.status !== 200 && groupsRes.status !== 200) {
+  if (userRes.status !== 200 && groupsPage.status !== 200) {
     throw new PluginError(
       'CNB_API_ERROR',
-      t(`无法连接 CNB 账号接口（HTTP ${userRes.status}/${groupsRes.status}），请稍后重试。`, `Failed to query CNB account API (HTTP ${userRes.status}/${groupsRes.status}).`),
+      t(`无法连接 CNB 账号接口（HTTP ${userRes.status}/${groupsPage.status}），请稍后重试。`, `Failed to query CNB account API (HTTP ${userRes.status}/${groupsPage.status}).`),
     );
   }
   const login = String(userRes.data?.username || userRes.data?.login || '').trim();
@@ -7190,43 +7663,52 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   const owners = [];
   let ownersUnknown = false;
   let ownersError = '';
-  if (groupsRes.status === 200) {
-    for (const g of extractCnbArray(groupsRes.data)) {
-      // Prefer full_path so nested sub-organizations (team/sub) preserve full path
+  const enumerationReasons = [];
+  if (groupsPage.status === 200 && (groupsPage.complete || groupsPage.items.length > 0)) {
+    for (const g of groupsPage.items) {
       const slug = String(g?.full_path || g?.path || g?.name || '').trim().replace(/^\/+|\/+$/g, '');
       if (slug && !owners.includes(slug)) owners.push(slug);
     }
+    if (!groupsPage.complete) {
+      enumerationReasons.push(`groups:${groupsPage.reason || 'incomplete'}`);
+    }
   } else {
     ownersUnknown = true;
-    ownersError = groupsRes.error || groupsRes.data?.message || `HTTP ${groupsRes.status || 0}`;
+    ownersError = groupsPage.reason || `HTTP ${groupsPage.status || 0}`;
+    enumerationReasons.push(`groups:${ownersError}`);
   }
   // Do NOT stuff personal login into CNB owners when /user/groups is empty so 0-org creation guidance triggers accurately!
 
-  const groupTargets = owners.slice(0, 10);
+  const groupCap = probeAll ? 50 : 10;
+  if (!ownerFilter && owners.length > groupCap) {
+    enumerationReasons.push(`groups-capped(${groupCap}/${owners.length})`);
+  }
+  const groupTargets = owners.slice(0, groupCap);
   if (ownerFilter && !groupTargets.some((g) => g.toLowerCase() === ownerFilter.toLowerCase())) {
     groupTargets.unshift(ownerFilter);
   }
 
   const endpoints = [
-    { group: '', path: '/user/repos?page=1&page_size=50' },
-    ...groupTargets.map((g) => ({ group: g, path: `/${encodeSlugPath(g)}/-/repos?page=1&page_size=50` })),
+    { group: '', label: 'user/repos', path: '/user/repos' },
+    ...groupTargets.map((g) => ({ group: g, label: `${g}/-/repos`, path: `/${encodeSlugPath(g)}/-/repos` })),
   ];
 
   const fetchedPages = await mapWithConcurrency(endpoints, 4, async (ep) => {
-    try {
-      const res = await cnbApi('GET', ep.path, { ...apiOpts, timeoutMs: 12000 });
-      if (res.status !== 200) return [];
-      return extractCnbArray(res.data).map((item) => ({ item, group: ep.group }));
-    } catch {
-      return [];
+    const pageRes = await fetchCnbPaginatedList(ep.path, { ...apiOpts, timeoutMs: 12000 }, { maxPages: 5, pageSize: 50 });
+    if (!pageRes.complete) {
+      enumerationReasons.push(`${ep.label}:${pageRes.reason || 'incomplete'}`);
     }
+    return pageRes.items.map((item) => ({ item, group: ep.group }));
   });
+
+  const enumerationComplete = enumerationReasons.length === 0;
+  const enumerationReason = enumerationReasons.join('; ');
 
   const dedup = new Map();
   for (const page of fetchedPages) {
     for (const { item: r, group } of page) {
       if (!r || typeof r !== 'object') continue;
-      // Strict private-only enforcement: NEVER list public repositories or non-string visibility fields
+      // Strict private-only enforcement: naturally skips Public and Secret repositories
       const visCheck = extractStrictCnbVisibility(r);
       if (!visCheck.ok || visCheck.vis !== 'private') continue;
 
@@ -7241,11 +7723,13 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
       }
       const key = slug.toLowerCase();
       if (dedup.has(key)) continue;
+      const listBranch = normalizeCnbBranchRefName(r.default_branch) || normalizeCnbBranchRefName(r.head_ref);
       dedup.set(key, {
         slug,
         owner: rOwner,
         name: rName,
-        branch: String(r.default_branch || r.head_ref || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH,
+        branch: listBranch,
+        _listBranch: listBranch,
         private: true,
         updatedAt: String(r.last_updated_at || r.updated_at || r.last_update_time || r.created_at || ''),
         description: String(r.description || '').slice(0, 140),
@@ -7259,25 +7743,83 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
   }
 
   const repoList = [...dedup.values()];
-  const candidates = pickProbeCandidates(repoList, 12);
+  const candidates = pickProbeCandidates(repoList, maxProbes);
   await mapWithConcurrency(candidates, 4, async (item) => {
     try {
+      const probeOpts = { ...apiOpts, timeoutMs: 10000 };
+      let branchConfirmed = false;
+      if (!item._listBranch) {
+        const head = await fetchCnbHeadBranch({ fullRepo: item.slug, apiOpts: probeOpts });
+        if (!head.ok) {
+          item.isCloudDive = false;
+          item.probeState = 'probe_failed';
+          item.probeError = head.error || 'CNB /-/git/head failed';
+          return;
+        }
+        if (head.found) {
+          item.branch = head.name;
+          branchConfirmed = true;
+        } else {
+          const list = await inspectBranchesList({ backend: 'cnb', fullRepo: item.slug, apiOpts: probeOpts });
+          if (!list.trusted) {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = list.error || 'Untrusted branches list';
+            return;
+          }
+          if (list.names.length === 0) {
+            item.isCloudDive = false;
+            item.probeState = 'confirmed_empty';
+            return;
+          }
+          if (list.names.length > 1) {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = `Multiple branches without default/HEAD (${list.names.slice(0, 4).join(', ')})`;
+            return;
+          }
+          item.branch = list.names[0];
+          branchConfirmed = true;
+        }
+      }
+
       const ymlRes = await cnbApi(
         'GET',
         `/${encodeSlugPath(item.slug)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(item.branch)}`,
-        { ...apiOpts, timeoutMs: 10000 },
+        probeOpts,
       );
-      if (ymlRes.status === 200 && ymlRes.data?.content) {
-        const raw = String(ymlRes.data.encoding || 'base64').toLowerCase() === 'base64'
-          ? base64ToUtf8(ymlRes.data.content)
-          : String(ymlRes.data.content);
-        const meta = parseCnbYmlMetadata(raw);
-        item.isCloudDive = meta.isCloudDive;
-        item.probeState = meta.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
-        item.detected = meta;
+      if (ymlRes.status === 200) {
+        if (ymlRes.data && typeof ymlRes.data === 'object' && String(ymlRes.data.type || '').toLowerCase() === 'empty') {
+          item.isCloudDive = false;
+          item.probeState = 'confirmed_empty';
+        } else if (!ymlRes.truncated && typeof ymlRes.data?.content === 'string') {
+          const raw = String(ymlRes.data.encoding || 'base64').toLowerCase() === 'base64'
+            ? base64ToUtf8(ymlRes.data.content)
+            : String(ymlRes.data.content);
+          const meta = parseCnbYmlMetadata(raw);
+          item.isCloudDive = meta.isCloudDive;
+          item.probeState = meta.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty';
+          item.detected = meta.isCloudDive ? meta : null;
+        } else {
+          item.isCloudDive = false;
+          item.probeState = 'probe_failed';
+          item.probeError = 'Missing or truncated .cnb.yml content';
+        }
       } else if (ymlRes.status === 404) {
-        item.isCloudDive = false;
-        item.probeState = 'confirmed_empty';
+        if (branchConfirmed) {
+          item.isCloudDive = false;
+          item.probeState = 'confirmed_empty';
+        } else {
+          const exact = await verifyExactBranch({ backend: 'cnb', fullRepo: item.slug, branch: item.branch, apiOpts: probeOpts });
+          if (exact.verified && exact.exists) {
+            item.isCloudDive = false;
+            item.probeState = 'confirmed_empty';
+          } else {
+            item.isCloudDive = false;
+            item.probeState = 'probe_failed';
+            item.probeError = exact.error || `Branch '${item.branch}' unverified on 404`;
+          }
+        }
       } else {
         item.isCloudDive = false;
         item.probeState = 'probe_failed';
@@ -7289,8 +7831,12 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
       item.probeError = err instanceof Error ? err.message : String(err);
     }
   });
+  for (const item of repoList) delete item._listBranch;
 
   const sortedRepos = sortDiscoveredRepos(repoList);
+  const unprobedCount = sortedRepos.filter((r) => r.probeState === 'unprobed').length;
+  const probeFailedCount = sortedRepos.filter((r) => r.probeState === 'probe_failed').length;
+  const cloudDiveRepos = sortedRepos.filter((r) => r.isCloudDive);
   return {
     ok: true,
     backend: 'cnb',
@@ -7301,7 +7847,12 @@ async function opDiscoverAccountRepos(cfg, params = {}, { callId } = {}) {
     ...(ownersError ? { ownersError } : {}),
     needsOrgCreation: !ownersUnknown && owners.length === 0,
     repos: sortedRepos,
-    unboundCloudDiveCount: sortedRepos.filter((r) => r.isCloudDive && !r.alreadyBoundProfileId).length,
+    enumerationComplete,
+    ...(enumerationReason ? { enumerationReason } : {}),
+    unprobedCount,
+    probeFailedCount,
+    cloudDiveRepos,
+    unboundCloudDiveCount: cloudDiveRepos.filter((r) => !r.alreadyBoundProfileId).length,
   };
 }
 
@@ -7357,7 +7908,7 @@ function isBranchesResponsePaginatedOrTruncated(res, arr, pageLimit = 100) {
   if (link && /rel=["']?next["']?/i.test(link)) return true;
   const nextPage = headerVal('x-next-page');
   if (nextPage && nextPage !== '0' && nextPage !== 'false') return true;
-  for (const hName of ['x-total', 'x-total-count', 'x-page-total']) {
+  for (const hName of ['x-cnb-total', 'x-total', 'x-total-count', 'x-page-total']) {
     const raw = headerVal(hName);
     if (/^\d+$/.test(raw) && Number(raw) > arr.length) return true;
   }
@@ -7410,7 +7961,8 @@ async function inspectBranchesList({ backend, fullRepo, apiOpts }) {
     }
     const names = [];
     for (const item of arr) {
-      const n = typeof item === 'string' ? item.trim() : typeof item?.name === 'string' ? item.name.trim() : '';
+      const rawName = typeof item === 'string' ? item : typeof item?.name === 'string' ? item.name : '';
+      const n = backend === 'cnb' ? normalizeCnbBranchRefName(rawName) : rawName.trim();
       if (!n) {
         return { trusted: false, names: [], status: 200, error: 'Malformed branch entry in branches list' };
       }
@@ -7485,7 +8037,10 @@ async function verifyExactBranch({ backend, fullRepo, branch, apiOpts }) {
         error: `Branch '${cleanBranch}' lookup returned HTTP 200 error payload: ${String(d.error || d.errmsg || d.message || d.errcode || d.code || 'ok:false')}`,
       };
     }
-    const returnedName = typeof d.name === 'string' ? d.name.trim() : '';
+    const returnedName =
+      backend === 'cnb'
+        ? normalizeCnbBranchRefName(d.name)
+        : (typeof d.name === 'string' ? d.name.trim() : '');
     if (returnedName !== cleanBranch) {
       return {
         verified: false,
@@ -7530,6 +8085,29 @@ async function resolveBranchAndProbeTemplate({ backend, fullRepo, explicitBranch
     }
     return branchListCache;
   };
+
+  if (!targetBranch && backend === 'cnb') {
+    const head = await fetchCnbHeadBranch({ fullRepo, apiOpts });
+    if (!head.ok) {
+      return {
+        branch: '',
+        repoDefaultBranch,
+        repoStableId,
+        emptyRepoConfirmed: false,
+        branchVerified: false,
+        probeState: 'probe_failed',
+        probeError: t(
+          `仓库 ${fullRepo} 查询默认分支 /-/git/head 失败（${head.error || `HTTP ${head.status || 0}`}），拒绝盲目默认 main。`,
+          `Repo ${fullRepo} failed to resolve /-/git/head (${head.error || `HTTP ${head.status || 0}`}); refusing to guess branch.`,
+        ),
+        detected: emptyDetected,
+        templateRes: null,
+      };
+    }
+    if (head.found) {
+      targetBranch = head.name;
+    }
+  }
 
   if (!targetBranch) {
     const list = await getBranchesList();
@@ -7746,6 +8324,19 @@ async function resolveBranchAndProbeTemplate({ backend, fullRepo, explicitBranch
       apiOpts,
     );
     if (ymlRes.status === 200) {
+      if (ymlRes.data && typeof ymlRes.data === 'object' && String(ymlRes.data.type || '').toLowerCase() === 'empty') {
+        return {
+          branch: targetBranch,
+          repoDefaultBranch,
+          repoStableId,
+          emptyRepoConfirmed: true,
+          branchVerified: true,
+          probeState: 'confirmed_empty',
+          probeError: '',
+          detected: emptyDetected,
+          templateRes: ymlRes,
+        };
+      }
       if (ymlRes.truncated || typeof ymlRes.data?.content !== 'string') {
         return {
           branch: targetBranch,
@@ -7841,6 +8432,79 @@ async function resolveBranchAndProbeTemplate({ backend, fullRepo, explicitBranch
   }
 }
 
+function isSafeUrlPathSegments(raw, { minSegments = 1, maxSegments = 20 } = {}) {
+  const s = String(raw || '');
+  if (!s || /[\s\x00-\x1f\x7f#?%\\]/.test(s) || s.includes('..')) return false;
+  const parts = s.split('/');
+  if (parts.length < minSegments || parts.length > maxSegments) return false;
+  return parts.every((seg) => Boolean(seg) && seg !== '.' && seg !== '..' && /^[A-Za-z0-9._-]+$/.test(seg));
+}
+
+function buildTrustedCnbSecretsFileUrl(detected) {
+  const rawRepo = String(detected?.secretsRepo || '').trim();
+  const rawFile = String(detected?.secretsFile || '').trim();
+  const rawBranch = String(detected?.secretsBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+  if (!rawRepo || !rawFile) return '';
+  if (!isSafeUrlPathSegments(rawRepo, { minSegments: 2 })) return '';
+  if (!isSafeUrlPathSegments(rawBranch, { minSegments: 1 })) return '';
+  if (!isSafeUrlPathSegments(rawFile, { minSegments: 1 }) || !/\.ya?ml$/i.test(rawFile)) return '';
+  return `https://cnb.cool/${rawRepo}/-/blob/${rawBranch}/${rawFile}`;
+}
+
+function buildTrustedGithubSecretsManageUrl(fullRepo) {
+  const clean = String(fullRepo || '').trim();
+  if (!isSafeUrlPathSegments(clean, { minSegments: 2, maxSegments: 2 })) return '';
+  return `https://github.com/${clean}/settings/secrets/codespaces`;
+}
+
+async function findLocalCliMatch(backend, fullRepo) {
+  if (!cindy.node || typeof cindy.node.request !== 'function') return null;
+  try {
+    const res = await cindy.node.request({ method: 'local/scan_clouddive_home', params: {}, timeoutMs: 8000 });
+    const list = Array.isArray(res?.result?.profiles) ? res.result.profiles : [];
+    const targetLower = String(fullRepo || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+    const matches = list.filter((p) => {
+      if (!p || p.explicitRepo !== true || p.hasLocalSecrets !== true) return false;
+      const pBackend = p.backend === 'github' ? 'github' : 'cnb';
+      if (pBackend !== backend) return false;
+      const pRepo = String(p.repo || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+      return pRepo === targetLower;
+    });
+    if (matches.length === 0) return null;
+    return {
+      profileId: String(matches[0].id || 'default'),
+      hasLocalSecrets: true,
+      matchCount: matches.length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractUserIdentity(backend, data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return { id: '', login: '' };
+  const id = data.id !== undefined && data.id !== null ? String(data.id).trim() : '';
+  const login =
+    backend === 'github'
+      ? String(data.login || '').trim().toLowerCase()
+      : String(data.username || data.login || '').trim().toLowerCase();
+  return { id, login };
+}
+
+function isSameAccountIdentity(a, b) {
+  if (!a || !b || !(a.id || a.login) || !(b.id || b.login)) return false;
+  let compared = false;
+  if (a.id && b.id) {
+    if (a.id !== b.id) return false;
+    compared = true;
+  }
+  if (a.login && b.login) {
+    if (a.login !== b.login) return false;
+    compared = true;
+  }
+  return compared;
+}
+
 async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
   const backend = params.backend === 'github' ? 'github' : 'cnb';
   const fullRepo = normalizeRepoSlug(params.repo);
@@ -7878,6 +8542,8 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
 
     const secReady = await readSecretsReadiness();
     const localGatewayTokenPresent = Boolean(secReady.secrets.clouddive_api_token);
+    const secretsManageUrl = buildTrustedGithubSecretsManageUrl(fullRepo);
+    const localCliMatch = probe.probeState === 'confirmed_clouddive' ? await findLocalCliMatch('github', fullRepo) : null;
     return {
       ok: true,
       backend: 'github',
@@ -7891,19 +8557,35 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
       ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
       ...(probe.branches ? { branches: probe.branches } : {}),
       ...(probe.probeError ? { probeError: probe.probeError } : {}),
-      detected: probe.detected,
+      detected: probe.probeState === 'confirmed_clouddive' ? probe.detected : null,
       localGatewayTokenPresent,
+      secretsManageUrl,
+      ...(localCliMatch ? { localCliMatch } : {}),
       recommendedAdoptionMode:
         probe.probeState === 'probe_failed'
           ? 'probe-failed'
           : probe.probeState === 'confirmed_clouddive'
-            ? (localGatewayTokenPresent && !vaultScope && !ephemeralToken ? 'reuse-local' : 'user-supplied-token')
+            ? (localCliMatch && !vaultScope && !ephemeralToken
+                ? 'adopt-local-cli'
+                : localGatewayTokenPresent && !vaultScope && !ephemeralToken
+                  ? 'reuse-local'
+                  : 'user-supplied-token')
             : 'init-empty',
     };
   }
 
   // CNB private check + unified branch & .cnb.yml probe + Worker read-only remote secrets inspection
   const repoRes = await cnbApi('GET', `/${encodeSlugPath(fullRepo)}`, apiOpts);
+  if (isCnbSecretRepoTokenForbidden(repoRes.status, repoRes.data)) {
+    throw new PluginError(
+      'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+      t(
+        `CNB 仓库 ${fullRepo} 属于 Secret 密钥仓（禁止 Token 读取），不能直接作为运行仓接入。`,
+        `CNB repo '${fullRepo}' is a Secret repository that forbids token access.`,
+      ),
+      { repo: fullRepo, status: repoRes.status },
+    );
+  }
   if (repoRes.status === 401 || repoRes.status === 403) {
     throw new PluginError('CNB_AUTH_FAILED', t(`CNB 鉴权失败（HTTP ${repoRes.status}）。`, `CNB auth failed (HTTP ${repoRes.status}).`));
   }
@@ -7934,17 +8616,22 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
 
   let secretsInspect = null;
   let secretsInspectError = '';
+  let secretsInspectErrorCode = '';
   const detected = probe.detected;
+  const secretsFileUrl = probe.probeState === 'confirmed_clouddive' ? buildTrustedCnbSecretsFileUrl(detected) : '';
   const secretsRepo = String(params.secretsRepo || detected.secretsRepo || `${owner}/secrets`).trim();
   const secretsFile = String(params.secretsFile || detected.secretsFile || 'clouddive.yml').trim();
   const secretsBranch = String(detected.secretsBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
 
   if (probe.probeState === 'confirmed_clouddive' && cindy.node && typeof cindy.node.request === 'function') {
     try {
-      // Global Vault uses action-multiplexed cnb/sync_secrets (zero ghost.json permission changes); isolated uses cnb/inspect_remote_secrets
-      const nodeMethod = vaultScope || ephemeralToken ? 'cnb/inspect_remote_secrets' : 'cnb/sync_secrets';
+      // Isolated/ephemeral uses unbound cnb/inspect_remote_secrets; global selects exact Host secretBindings subset
+      let nodeMethod = 'cnb/inspect_remote_secrets';
+      if (!vaultScope && !ephemeralToken) {
+        const hostSec = await readHostSavedSecrets();
+        nodeMethod = selectCnbInspectGlobalMethod(hostSec);
+      }
       const nodeParams = {
-        ...(nodeMethod === 'cnb/sync_secrets' ? { action: 'inspect' } : {}),
         repo: fullRepo,
         secretsRepo,
         secretsFile,
@@ -7955,22 +8642,41 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
       const insp = await cindy.node.request({ method: nodeMethod, params: nodeParams, timeoutMs: 35000 });
       if (insp?.ok && insp.result) {
         secretsInspect = insp.result;
-      } else if (insp?.message) {
-        secretsInspectError = insp.message;
+      } else {
+        secretsInspectError = insp?.message || 'Failed to inspect remote CNB secrets';
+        secretsInspectErrorCode = String(insp?.errorCode || '').trim();
       }
     } catch (err) {
       secretsInspectError = err instanceof Error ? err.message : String(err);
+      secretsInspectErrorCode = typeof err?.code === 'string' ? err.code : '';
     }
   }
+  if (secretsInspectErrorCode === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN' || isCnbSecretRepoErrorMessage(secretsInspectError)) {
+    secretsInspectErrorCode = 'CNB_SECRET_REPO_TOKEN_FORBIDDEN';
+  }
+  const secretsRepoTokenForbidden = secretsInspectErrorCode === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN';
+  const localCliMatch =
+    probe.probeState === 'confirmed_clouddive' && secretsInspectErrorCode !== 'PERMISSION_DENIED'
+      ? await findLocalCliMatch('cnb', fullRepo)
+      : null;
+  const secretsRepoGuidance = secretsRepoTokenForbidden
+    ? t(
+        `CNB 密钥仓 ${secretsRepo} 属于 Secret 仓，不能通过令牌直接读取。${localCliMatch ? '已检测到本机 CLI 保存了该仓配置，可在设置页直接选「使用本机已存密码接入」（adopt-local-cli），或' : '请'}${secretsFileUrl ? `在网页打开密钥文件（${secretsFileUrl}）复制 CLOUDDIVE_API_TOKEN 粘回设置页接入（不改原仓）` : '在设置页手动粘贴原连接密码接入（不改原仓）'}，也可新建独立私有仓（createNew: true）。`,
+        `CNB secrets repo '${secretsRepo}' is a Secret repo that forbids token reads. ${localCliMatch ? 'Local CLI credentials were detected for this repo — select adopt-local-cli in Settings, or ' : ''}${secretsFileUrl ? `open ${secretsFileUrl} to copy CLOUDDIVE_API_TOKEN and paste it in Settings (remote untouched)` : 'paste your existing CLOUDDIVE_API_TOKEN in Settings (remote untouched)'}, or pass createNew: true to create a fresh private repo.`,
+      )
+    : '';
 
   let recommendedAdoptionMode = probe.probeState === 'probe_failed' ? 'probe-failed' : 'init-empty';
   if (probe.probeState === 'confirmed_clouddive') {
-    if (secretsInspectError) {
+    if (secretsRepoTokenForbidden) {
+      recommendedAdoptionMode = localCliMatch && !vaultScope && !ephemeralToken ? 'adopt-local-cli' : 'user-supplied-token';
+    } else if (secretsInspectError) {
       recommendedAdoptionMode = 'inspect-failed';
     } else if (secretsInspect?.exists && secretsInspect?.hasApiToken) {
-      recommendedAdoptionMode = !vaultScope && !ephemeralToken && secretsInspect.matchesLocalGatewayToken
-        ? 'inherit-global'
-        : 'adopt-isolated';
+      recommendedAdoptionMode =
+        !vaultScope && !ephemeralToken && secretsInspect.localGatewayTokenPresent === true && secretsInspect.matchesLocalGatewayToken === true
+          ? 'inherit-global'
+          : 'adopt-isolated';
     } else {
       recommendedAdoptionMode = 'sync-api-token-only';
     }
@@ -7989,9 +8695,13 @@ async function opInspectExistingRepo(cfg, params = {}, { callId } = {}) {
     ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
     ...(probe.branches ? { branches: probe.branches } : {}),
     ...(probe.probeError ? { probeError: probe.probeError } : {}),
-    detected: { ...detected, secretsRepo, secretsFile, secretsBranch },
+    detected: probe.probeState === 'confirmed_clouddive' ? { ...detected, secretsRepo, secretsFile, secretsBranch } : null,
+    secretsFileUrl,
+    ...(localCliMatch ? { localCliMatch } : {}),
     secretsInspect,
     ...(secretsInspectError ? { secretsInspectError } : {}),
+    ...(secretsInspectErrorCode ? { secretsInspectErrorCode } : {}),
+    ...(secretsRepoTokenForbidden ? { secretsRepoTokenForbidden: true, secretsRepoGuidance } : {}),
     recommendedAdoptionMode,
   };
 }
@@ -8088,6 +8798,26 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
 
   // Confirmed empty non-CloudDive private repo: require explicit confirmation before delegating to opInitRepo
   if (inspected.probeState === 'confirmed_empty') {
+    if (adoptionMode === 'adopt-local-cli') {
+      throw new PluginError(
+        'LOCAL_CLI_ADOPT_REQUIRES_CLOUDDIVE_REPO',
+        t(
+          `私有仓 ${fullRepo} 尚未初始化 CloudDive 启动模板，不能使用本机 CLI 密码复用（已中止，未建仓、未同步密钥、未写入模板）。`,
+          `Private repo ${fullRepo} is confirmed empty of CloudDive templates; refusing adopt-local-cli without initializing repo.`,
+        ),
+        { probeState: 'confirmed_empty', repo: fullRepo, backend },
+      );
+    }
+    if (backend === 'cnb' && adoptionMode === 'inherit-global') {
+      throw new PluginError(
+        'INHERIT_GLOBAL_MISMATCH',
+        t(
+          `私有仓 ${fullRepo} 尚未初始化 CloudDive 启动模板，无法使用 inherit-global 继承绑定（已中止，未建仓、未同步密钥、未写入模板）。`,
+          `Private repo ${fullRepo} is confirmed empty of CloudDive templates; refusing inherit-global without creating repos, syncing secrets, or writing templates.`,
+        ),
+        { probeState: 'confirmed_empty', repo: fullRepo, backend },
+      );
+    }
     if (params.confirmInitEmpty !== true) {
       return {
         ok: false,
@@ -8162,9 +8892,157 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
     }
   };
 
+  if (adoptionMode === 'adopt-local-cli') {
+    if (wantIsolated && vaultProviderMode === 'local-http') {
+      throw new PluginError('VAULT_MODE_FORBIDDEN', t('本机 CLI 密码复用仅支持 file-encrypted 独立域，禁止与 local-http 混用。', 'adopt-local-cli forbids local-http mode.'));
+    }
+    if (existingProfile) {
+      throw new PluginError('PROFILE_ALREADY_EXISTS', t(`档案「${profileId}」已存在，请换用新档案 ID。`, `Profile '${profileId}' already exists.`), { profileId });
+    }
+    let cnbSecretsRepo = '';
+    let cnbSecretsFile = '';
+    let cnbSecretsBranch = DEFAULT_BRANCH;
+    if (backend === 'cnb') {
+      cnbSecretsRepo = normalizeRepoSlug(params.secretsRepo || detected.secretsRepo || `${owner}/secrets`);
+      if (cnbSecretsRepo.toLowerCase() === fullRepo.toLowerCase()) {
+        throw new PluginError('INVALID_SECRETS_REPO', t(`安全拦截：CNB 密钥仓不能与运行仓 ${fullRepo} 相同。`, `CNB secrets repo cannot match '${fullRepo}'.`), { repo: fullRepo, secretsRepo: cnbSecretsRepo });
+      }
+      cnbSecretsFile = validateCnbSecretsFileName(params.secretsFile || detected.secretsFile || 'clouddive.yml');
+      cnbSecretsBranch = String(detected.secretsBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
+    }
+
+    const finalVaultScope = allocateUniqueIsolatedScope(cfg, rawScopeParam, profileId);
+    assertVaultScopeNotInUse(cfg, finalVaultScope, profileId);
+    const hostUserRes = backend === 'github' ? await githubApi('GET', '/user', { callId, timeoutMs: 15000 }) : await cnbApi('GET', '/user', { callId, timeoutMs: 15000 });
+    if (hostUserRes.status === 401 || hostUserRes.status === 403) {
+      throw new PluginError(backend === 'github' ? 'GITHUB_AUTH_FAILED' : 'CNB_AUTH_FAILED', t(`核验当前账号失败（HTTP ${hostUserRes.status}）。`, `Failed to verify current account (HTTP ${hostUserRes.status}).`));
+    }
+    const hostIdentity = hostUserRes.status === 200 ? extractUserIdentity(backend, hostUserRes.data) : { id: '', login: '' };
+    if (!hostIdentity.id && !hostIdentity.login) {
+      throw new PluginError('ACCOUNT_VERIFY_FAILED', t('无法读取当前账号身份，已中止本机 CLI 密码复用。', 'Could not resolve current Host account identity.'));
+    }
+
+    const adoptRes = await cindy.node.request({
+      method: 'local/adopt_cli_secrets_to_scope',
+      params: {
+        backend, repo: fullRepo, targetScope: finalVaultScope, ownerProfileId: profileId, mode: 'file-encrypted',
+        branch: effectiveBranch, repoStableId: inspected.repoStableId || '',
+        ...(backend === 'cnb' ? { secretsRepo: cnbSecretsRepo, secretsBranch: cnbSecretsBranch, secretsFile: cnbSecretsFile } : {}),
+        ...(params.vaultPassphraseEnv ? { passphraseEnv: String(params.vaultPassphraseEnv).trim() } : {}),
+        pluginVersion: PLUGIN_VERSION,
+      },
+      timeoutMs: 30000,
+    });
+    if (!adoptRes?.ok || !adoptRes.result?.adopted || !adoptRes.result.initOpId || !adoptRes.result.leaseToken) {
+      throw new PluginError(adoptRes?.errorCode || 'LOCAL_CLI_ADOPT_FAILED', adoptRes?.message || t('无法从本机 CLI 配置复用该仓密码。', 'Failed to adopt local CLI credentials.'));
+    }
+    const { initOpId, leaseToken } = adoptRes.result;
+    const generation = Number.isSafeInteger(Number(adoptRes.result.generation)) ? Number(adoptRes.result.generation) : 1;
+
+    let kvCommitted = false;
+    let skipRollbackForUnknownKv = false;
+    try {
+      const pendingApiOpts = { callId, vaultScope: finalVaultScope, initLease: { initOpId, generation, leaseToken }, timeoutMs: 15000 };
+      const cliUserRes = backend === 'github' ? await githubApi('GET', '/user', pendingApiOpts) : await cnbApi('GET', '/user', pendingApiOpts);
+      if (cliUserRes.status === 401 || cliUserRes.status === 403) {
+        throw new PluginError('LOCAL_CLI_TOKEN_INVALID', t('本机 CLI 保存的平台令牌已失效，已清理临时配置；请改用手动粘贴密码。', 'Local CLI platform token is invalid; rolled back pending scope.'));
+      }
+      if (cliUserRes.status !== 200 || !isSameAccountIdentity(hostIdentity, extractUserIdentity(backend, cliUserRes.data))) {
+        throw new PluginError(cliUserRes.status !== 200 ? 'LOCAL_CLI_ACCOUNT_VERIFY_FAILED' : 'LOCAL_CLI_ACCOUNT_MISMATCH', t('安全拦截：本机 CLI 配置账号与当前登录账号不一致，已拒绝并清理临时配置。', 'SECURITY REFUSAL: Local CLI account mismatch; rolled back pending scope.'));
+      }
+      const cliRepoRes = backend === 'github'
+        ? (() => { const [oEnc, nEnc] = splitGithubRepo(fullRepo); return githubApi('GET', `/repos/${oEnc}/${nEnc}`, pendingApiOpts); })()
+        : cnbApi('GET', `/${encodeSlugPath(fullRepo)}`, pendingApiOpts);
+      const repoCheckRes = await cliRepoRes;
+      if (repoCheckRes.status === 401 || repoCheckRes.status === 403) {
+        throw new PluginError('LOCAL_CLI_TOKEN_INVALID', t(`本机 CLI 令牌无权访问 ${fullRepo}（HTTP ${repoCheckRes.status}），已清理临时配置。`, `Local CLI token cannot access '${fullRepo}'.`));
+      }
+      if (repoCheckRes.status !== 200) {
+        throw new PluginError('LOCAL_CLI_REPO_VERIFY_FAILED', t(`核验私有仓 ${fullRepo} 失败（HTTP ${repoCheckRes.status}），已清理临时配置。`, `Failed to verify '${fullRepo}' (HTTP ${repoCheckRes.status}).`));
+      }
+      const isPriv = backend === 'github' ? repoCheckRes.data?.private === true : (() => { const v = extractStrictCnbVisibility(repoCheckRes.data); return v.ok && v.vis === 'private'; })();
+      if (!isPriv) throw new PluginError('PUBLIC_REPO_REFUSED', t(`安全拦截：${fullRepo} 不是明确私有仓，已清理临时配置。`, `SECURITY REFUSAL: '${fullRepo}' is not private.`));
+      const cliSlug = extractRepoSlugFromMeta(backend, repoCheckRes.data);
+      const cliStableId = extractRepoStableId(backend, repoCheckRes.data);
+      if (!cliSlug || cliSlug.toLowerCase() !== fullRepo.toLowerCase() || !inspected.repoStableId || !cliStableId || cliStableId !== inspected.repoStableId) {
+        throw new PluginError('REPO_IDENTITY_MISMATCH', t(`安全拦截：仓库身份与目标仓 ${fullRepo} 不一致，已中止并清理临时配置。`, `SECURITY REFUSAL: Repo identity mismatch for '${fullRepo}'.`));
+      }
+
+      const entry = {
+        id: profileId, label: String(params.label || profileId).trim() || profileId, backend, repo: fullRepo,
+        branch: effectiveBranch, port: effectivePort, stateTag: effectiveStateTag, cpus: effectiveCpus, resolution: effectiveResolution,
+        ...(backend === 'cnb' ? { secretsRepo: cnbSecretsRepo, secretsFile: cnbSecretsFile } : { machine: String(params.machine || detected.machine || '').trim(), location: String(params.location || '').trim() }),
+        vaultMode: 'isolated', vaultScope: finalVaultScope, vaultProviderMode: 'file-encrypted',
+        ...(attachAiOverride ? { aiOverride: attachAiOverride } : {}),
+        workdirBinding: String(params.workdirBinding || '').trim(), sessionBinding: String(params.sessionBinding || '').trim(), taskKindBinding: String(params.taskKindBinding || '').trim(),
+      };
+      let nextDefault = profileId;
+      try {
+        await mutateKvConfig((latestCfg) => {
+          const latestProfiles = Array.isArray(latestCfg.profiles) ? latestCfg.profiles : [];
+          if (latestProfiles.some((p) => p.id === profileId)) {
+            throw new PluginError('PROFILE_ALREADY_EXISTS', t(`档案「${profileId}」已被并发占用，已中止并回滚。`, `Profile '${profileId}' concurrently claimed.`), { profileId });
+          }
+          assertVaultScopeNotInUse(latestCfg, finalVaultScope, profileId);
+          nextDefault = setDefault || !latestCfg.defaultProfileId ? profileId : latestCfg.defaultProfileId;
+          return { ...latestCfg, default_backend: setDefault ? backend : latestCfg.default_backend, defaultProfileId: nextDefault, profiles: [...latestProfiles, entry] };
+        });
+        kvCommitted = true;
+      } catch (kvErr) {
+        const verifyCfg = await readKvConfig().catch(() => null);
+        if (!verifyCfg) { skipRollbackForUnknownKv = true; throw kvErr; }
+        if ((Array.isArray(verifyCfg.profiles) ? verifyCfg.profiles : []).some((p) => p.id === profileId && p.vaultScope === finalVaultScope)) {
+          kvCommitted = true;
+          nextDefault = verifyCfg.defaultProfileId || profileId;
+        } else {
+          throw kvErr;
+        }
+      }
+
+      const commitRes = await cindy.node.request({
+        method: 'vault/commit_scope',
+        params: { scope: finalVaultScope, initOpId, generation, leaseToken, ownerProfileId: profileId },
+        timeoutMs: 15000,
+      });
+      if (!commitRes?.ok) {
+        throw new PluginError(commitRes?.errorCode || 'VAULT_COMMIT_FAILED', commitRes?.message || t(`提交独立保险库「${finalVaultScope}」失败。`, `Failed to commit scope '${finalVaultScope}'.`));
+      }
+      if (attachAiOverride?.mode === 'isolated-custom' && attachAiOverrideApiKey) {
+        await saveChatApiKeyWithFence({
+          scope: finalVaultScope, apiKey: attachAiOverrideApiKey, provider: attachAiOverride.provider || '',
+          baseUrl: attachAiOverride.baseUrl || '', expectedEntryClearSeq: getAiKeyPushGate(cfg, finalVaultScope).clearSeq,
+        });
+      }
+      bc?.postMessage({ type: 'settings-changed' });
+      bc?.postMessage({ type: 'vault-scopes-changed', scope: finalVaultScope });
+      return {
+        ok: true, attached: true, backend, profileId, repo: fullRepo, branch: effectiveBranch, cpus: effectiveCpus, resolution: effectiveResolution,
+        ...(backend === 'cnb' ? { secretsRepo: cnbSecretsRepo, secretsFile: cnbSecretsFile } : {}),
+        strategy: 'adopt-local-cli', cliProfileId: adoptRes.result.cliProfileId || '', vaultMode: 'isolated', vaultScope: finalVaultScope, vaultProviderMode: 'file-encrypted',
+        apiTokenFingerprint: adoptRes.result.apiTokenFingerprint || '', hasArchiveKey: Boolean(adoptRes.result.hasArchiveKey),
+        touchedRunnerRepo: false, touchedSecretsRepo: false, touchedArchiveKey: false,
+        ...(inspected.secretsInspectErrorCode ? { secretsInspectErrorCode: inspected.secretsInspectErrorCode } : {}),
+        ...(inspected.secretsRepoTokenForbidden ? { secretsRepoTokenForbidden: true } : {}),
+        defaultProfileId: nextDefault,
+      };
+    } catch (adoptErr) {
+      if (!kvCommitted && !skipRollbackForUnknownKv) {
+        await cindy.node.request({ method: 'vault/rollback_scope', params: { scope: finalVaultScope, initOpId, generation, leaseToken, ownerProfileId: profileId }, timeoutMs: 15000 }).catch(() => null);
+      }
+      throw adoptErr;
+    }
+  }
+
   if (backend === 'cnb') {
     const secretsRepo = normalizeRepoSlug(params.secretsRepo || detected.secretsRepo || `${owner}/secrets`);
-    const secretsFile = String(params.secretsFile || detected.secretsFile || 'clouddive.yml').trim().replace(/^\/+/, '') || 'clouddive.yml';
+    if (secretsRepo.toLowerCase() === fullRepo.toLowerCase()) {
+      throw new PluginError(
+        'INVALID_SECRETS_REPO',
+        t(`安全拦截：CNB 密钥仓不能与运行仓 ${fullRepo} 相同。`, `SECURITY REFUSAL: CNB secrets repo cannot be the same as runner repo '${fullRepo}'.`),
+        { repo: fullRepo, secretsRepo },
+      );
+    }
+    const secretsFile = validateCnbSecretsFileName(params.secretsFile || detected.secretsFile || 'clouddive.yml');
     const secretsBranch = String(detected.secretsBranch || DEFAULT_BRANCH).trim() || DEFAULT_BRANCH;
     const secInsp = inspected.secretsInspect;
 
@@ -8180,10 +9058,30 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       !wantIsolated &&
       secInsp?.exists &&
       secInsp?.hasApiToken &&
-      secInsp?.matchesLocalGatewayToken,
+      secInsp?.localGatewayTokenPresent === true &&
+      secInsp?.matchesLocalGatewayToken === true,
     );
 
     const assertCnbSecretsInspected = () => {
+      if (inspected.secretsRepoTokenForbidden || inspected.secretsInspectErrorCode === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN') {
+        throw new PluginError(
+          'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+          inspected.secretsRepoGuidance ||
+            t(
+              `CNB 密钥仓 ${secretsRepo} 属于 Secret 仓，不能通过令牌直接读取。请在设置页使用本机已存密码或手动粘贴原连接密码无损接入（不改原仓），也可新建独立私有仓（createNew: true）。`,
+              `CNB secrets repo '${secretsRepo}' is a Secret repo forbidding token reads. Reuse your local CLI password or paste the existing gateway password in Settings (remote untouched), or pass createNew: true.`,
+            ),
+          {
+            secretsRepo,
+            secretsFile,
+            secretsFileUrl: inspected.secretsFileUrl || '',
+            ...(inspected.localCliMatch ? { localCliMatch: inspected.localCliMatch } : {}),
+            secretsInspectErrorCode: 'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+            secretsRepoTokenForbidden: true,
+            detail: inspected.secretsInspectError || '',
+          },
+        );
+      }
       if (inspected.secretsInspectError || !secInsp) {
         throw new PluginError(
           'REMOTE_SECRETS_INSPECT_FAILED',
@@ -8191,7 +9089,12 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
             `探测远端 CNB 密钥仓 ${secretsRepo}/${secretsFile} 失败（${inspected.secretsInspectError || '无法确认远端密钥状态'}），为防止误判缺密钥并覆写远端网关口令，已中止接入；请检查令牌权限后重试。`,
             `Failed to inspect remote CNB secrets repo '${secretsRepo}/${secretsFile}' (${inspected.secretsInspectError || 'unknown status'}); refusing to sync or overwrite remote gateway token.`,
           ),
-          { secretsRepo, secretsFile, detail: inspected.secretsInspectError || '' },
+          {
+            secretsRepo,
+            secretsFile,
+            ...(inspected.secretsInspectErrorCode ? { secretsInspectErrorCode: inspected.secretsInspectErrorCode } : {}),
+            detail: inspected.secretsInspectError || '',
+          },
         );
       }
     };
@@ -8254,9 +9157,8 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
           throw new PluginError(initRes?.errorCode || 'VAULT_INIT_FAILED', initRes?.message || t('初始化独立 Vault 域失败。', 'Failed to initialize isolated Vault scope.'));
         }
         const syncRes = await cindy.node.request({
-          method: 'cnb/sync_secrets',
+          method: 'cnb/sync_secrets_scoped',
           params: {
-            action: 'sync',
             secretsRepo,
             secretsFile,
             branch: secretsBranch,
@@ -8274,9 +9176,8 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       } else {
         assertVaultImmutable('inherit', DEFAULT_VAULT_SCOPE);
         const syncRes = await cindy.node.request({
-          method: 'cnb/sync_secrets',
+          method: 'cnb/sync_secrets_api_only',
           params: {
-            action: 'sync',
             secretsRepo,
             secretsFile,
             branch: secretsBranch,
@@ -8290,7 +9191,51 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
         }
         touchedSecretsRepo = Boolean(syncRes.result?.updated);
       }
-    } else if ((adoptionMode === 'auto' || adoptionMode === 'inherit-global') && canMatchGlobal) {
+    } else if (adoptionMode === 'inherit-global') {
+      assertCnbSecretsInspected();
+      if (wantIsolated) {
+        throw new PluginError(
+          'INHERIT_GLOBAL_CONFLICT',
+          t(
+            'inherit-global 模式不支持同时开启独立 Vault；请改用 adopt-isolated 或关闭独立 Vault。',
+            'inherit-global mode cannot be combined with isolated Vault; use adopt-isolated or disable isolated Vault.',
+          ),
+        );
+      }
+      if (!secInsp?.exists || !secInsp?.hasApiToken) {
+        throw new PluginError(
+          'INHERIT_GLOBAL_MISMATCH',
+          t(
+            `远端 CNB 密钥文件 ${secretsRepo}/${secretsFile} 缺少有效的 CLOUDDIVE_API_TOKEN，无法沿用全局口令继承绑定（已中止，未修改远端）。`,
+            `Remote CNB secrets '${secretsRepo}/${secretsFile}' does not contain a valid CLOUDDIVE_API_TOKEN; aborting inherit-global without writing remote secrets.`,
+          ),
+        );
+      }
+      if (secInsp.localGatewayTokenPresent !== true || secInsp.matchesLocalGatewayToken !== true) {
+        throw new PluginError(
+          'INHERIT_GLOBAL_MISMATCH',
+          t(
+            secInsp.localGatewayTokenPresent !== true
+              ? '本机尚未保存全局网关口令同步副本（gateway_sync_token），无法核对远端密钥是否一致；已中止继承绑定（未修改远端），请改用 adopt-isolated 或先在设置页保存网关口令。'
+              : `本机全局网关口令与远端 ${secretsRepo}/${secretsFile} 中的 CLOUDDIVE_API_TOKEN 不一致；已中止继承绑定（未修改远端），请改用 adopt-isolated 无损承接或 user-supplied-token。`,
+            secInsp.localGatewayTokenPresent !== true
+              ? 'Local gateway_sync_token is not saved, so global token match cannot be verified; aborting inherit-global without writing remote secrets.'
+              : `Local global gateway token does not match remote CLOUDDIVE_API_TOKEN in '${secretsRepo}/${secretsFile}'; aborting inherit-global without writing remote secrets.`,
+          ),
+          {
+            secretsRepo,
+            secretsFile,
+            localGatewayTokenPresent: Boolean(secInsp.localGatewayTokenPresent),
+            matchesLocalGatewayToken: Boolean(secInsp.matchesLocalGatewayToken),
+          },
+        );
+      }
+      strategy = 'matched-global';
+      finalVaultMode = 'inherit';
+      finalVaultScope = DEFAULT_VAULT_SCOPE;
+      finalProviderMode = 'host-safe-storage';
+      assertVaultImmutable('inherit', DEFAULT_VAULT_SCOPE);
+    } else if (adoptionMode === 'auto' && canMatchGlobal) {
       strategy = 'matched-global';
       finalVaultMode = 'inherit';
       finalVaultScope = DEFAULT_VAULT_SCOPE;
@@ -8344,11 +9289,10 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
           timeoutMs: 60000,
         });
       } else {
-        // Global CNB token: multiplex via cnb/sync_secrets (action='adopt_to_scope') for ZERO ghost.json permission changes!
+        // Global CNB token source -> dedicated cnb_git_token-only global adopt method
         adoptRes = await cindy.node.request({
-          method: 'cnb/sync_secrets',
+          method: 'cnb/adopt_remote_secrets_to_scope_global',
           params: {
-            action: 'adopt_to_scope',
             targetScope: finalVaultScope,
             ownerProfileId: profileId,
             createOnly: !existingProfile,
@@ -8380,6 +9324,12 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
     } else {
       // NEVER treat a CNB remote secrets inspect error (403/500/network) as "missing secrets" and overwrite remote gateway token!
       assertCnbSecretsInspected();
+      if (adoptionMode !== 'auto') {
+        throw new PluginError(
+          'INVALID_ADOPTION_MODE',
+          t(`不支持的密钥续接方式：${adoptionMode}`, `Unsupported secretAdoptionMode '${adoptionMode}'.`),
+        );
+      }
       // Existing CloudDive repo with confirmed-missing remote secrets: sync API token ONLY by default (NEVER overwrite CLOUDDIVE_ARCHIVE_KEY!)
       strategy = 'bootstrap-missing-secrets';
       assertVaultImmutable(finalVaultMode, finalVaultScope);
@@ -8406,9 +9356,11 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       });
       const allowArchiveInit = params.allowArchiveKeyInit === true;
       const syncRes = await cindy.node.request({
-        method: 'cnb/sync_secrets',
+        method: selectCnbSyncMethod({
+          vaultScope: finalVaultMode === 'isolated' ? finalVaultScope : '',
+          apiTokenOnly: !allowArchiveInit,
+        }),
         params: {
-          action: 'sync',
           secretsRepo,
           secretsFile,
           branch: secretsBranch,
@@ -8498,6 +9450,8 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
       touchedRunnerRepo: false,
       touchedSecretsRepo,
       touchedArchiveKey: false,
+      ...(inspected.secretsInspectErrorCode ? { secretsInspectErrorCode: inspected.secretsInspectErrorCode } : {}),
+      ...(inspected.secretsRepoTokenForbidden ? { secretsRepoTokenForbidden: true } : {}),
       defaultProfileId: nextDefault,
     };
   }
@@ -8547,8 +9501,13 @@ async function opAttachExistingRepo(cfg, params = {}, { callId } = {}) {
   let secretsSync = null;
   let touchedSecretsRepo = false;
   if (ghMode === 'sync-api-token-only') {
+    const ghHostSec = !wantIsolated ? await readHostSavedSecrets() : null;
     const sRes = await cindy.node.request({
-      method: 'github/sync_secrets',
+      method: selectGithubSyncMethod({
+        vaultScope: wantIsolated ? finalVaultScope : '',
+        apiTokenOnly: true,
+        hasHostPat: Boolean(ghHostSec?.github_sync_pat),
+      }),
       params: {
         repo: fullRepo,
         apiTokenOnly: true,
@@ -8722,6 +9681,16 @@ async function opDiscoverOwner(backend, { callId, vaultScope = '' } = {}) {
 async function probeCnbPrivateRepo(repoSlug, { callId, vaultScope = '', ephemeralToken = '' } = {}) {
   const clean = normalizeRepoSlug(repoSlug);
   const getRes = await cnbApi('GET', `/${encodeSlugPath(clean)}`, { callId, vaultScope, ephemeralToken });
+  if (isCnbSecretRepoTokenForbidden(getRes.status, getRes.data)) {
+    throw new PluginError(
+      'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+      t(
+        `CNB 仓库 ${clean} 属于 Secret 密钥仓（HTTP ${getRes.status}${getRes.data?.errcode !== undefined ? `, errcode=${getRes.data.errcode}` : ''}），CNB 禁止通过访问令牌读取或推送 Secret 仓。`,
+        `CNB repo '${clean}' is a Secret repository (HTTP ${getRes.status}) that forbids token access.`,
+      ),
+      { repo: clean, status: getRes.status, errcode: getRes.data?.errcode },
+    );
+  }
   if (getRes.status === 200) {
     const visCheck = extractStrictCnbVisibility(getRes.data);
     if (!visCheck.ok) {
@@ -8784,7 +9753,7 @@ async function probeGithubPrivateRepo(repoSlug, { callId, vaultScope = '', ephem
 //     requiring readback.exists && readback.visibility === 'Private' && readback.returnedSlug === fullRepo && readback.repoStableId === createdId;
 //     any mismatch / non-private / missing field -> REPO_IDENTITY_MISMATCH (stays attempted_unknown!)
 //   - 201 missing valid scalar createdId -> NEVER substitute same-name GET readback; throw REPO_IDENTITY_UNVERIFIED!
-async function verifyCreatedPrivateRepoIdentity({ backend, fullRepo, createRes, probeFn }) {
+async function verifyCreatedPrivateRepoIdentity({ backend, fullRepo, createRes, probeFn, apiOpts = {} }) {
   const clean = normalizeRepoSlug(fullRepo);
   const repoLeaf = clean.slice(clean.lastIndexOf('/') + 1);
   if (createRes.status !== 201) {
@@ -8795,6 +9764,57 @@ async function verifyCreatedPrivateRepoIdentity({ backend, fullRepo, createRes, 
         `${backend.toUpperCase()} repo create for '${clean}' returned HTTP ${createRes.status} (expected 201); refusing to grant archive key write.`,
       ),
     );
+  }
+  // Real api.cnb.cool returns 201 Created with an empty response body: verify via read-only GET + empty branches check!
+  if (backend === 'cnb' && !createRes.truncated && typeof createRes.rawBody === 'string' && createRes.rawBody === '') {
+    let readback = null;
+    try {
+      readback = await probeFn(clean);
+      if (!readback?.exists) {
+        await sleep(500);
+        readback = await probeFn(clean);
+      }
+    } catch (err) {
+      throw new PluginError(
+        'REPO_IDENTITY_MISMATCH',
+        t(
+          `安全拦截：新建 CNB 仓库 ${clean} 空体 201 回查失败（${err instanceof Error ? err.message : String(err)}）。`,
+          `SECURITY REFUSAL: Read-only verification failed after CNB empty-body 201 for '${clean}': ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        { cause: err?.code },
+      );
+    }
+    const rbSlug = String(readback?.returnedSlug || '').trim();
+    const rbId = String(readback?.repoStableId || '').trim();
+    if (!readback?.exists || readback.visibility !== 'Private' || !rbSlug || rbSlug.toLowerCase() !== clean.toLowerCase() || !rbId) {
+      throw new PluginError(
+        'REPO_IDENTITY_MISMATCH',
+        t(
+          `安全拦截：新建 CNB 仓库 ${clean} 空体 201 回查未确认私有身份（slug=${rbSlug || '<missing>'}, id=${rbId || '<missing>'}, visibility=${readback?.visibility || '<missing>'}）。`,
+          `SECURITY REFUSAL: CNB empty-body 201 readback for '${clean}' failed private identity check.`,
+        ),
+      );
+    }
+    const brList = await inspectBranchesList({ backend: 'cnb', fullRepo: clean, apiOpts });
+    if (!brList.trusted || brList.names.length !== 0) {
+      throw new PluginError(
+        'REPO_IDENTITY_MISMATCH',
+        t(
+          `安全拦截：新建 CNB 仓库 ${clean} 空体 201 分支核验非空或不可信（trusted=${brList.trusted}, branches=${brList.names.length}），拒绝授予归档写权限。`,
+          `SECURITY REFUSAL: CNB empty-body 201 repo '${clean}' is not confirmed empty (trusted=${brList.trusted}, branches=${brList.names.length}).`,
+        ),
+      );
+    }
+    return {
+      repo: clean,
+      created: true,
+      status: 201,
+      visibility: 'Private',
+      defaultBranch: '',
+      repoStableId: rbId,
+      returnedSlug: rbSlug,
+      repoMeta: readback.repoMeta,
+    };
   }
   if (backend === 'github') {
     if (typeof createRes.data?.private !== 'boolean') {
@@ -8926,6 +9946,7 @@ async function createCnbPrivateRepo(repoSlug, description, { callId, vaultScope 
     fullRepo: clean,
     createRes,
     probeFn: (slug) => probeCnbPrivateRepo(slug, { callId, vaultScope, ephemeralToken }),
+    apiOpts: { callId, vaultScope, ephemeralToken },
   });
 }
 
@@ -8940,7 +9961,7 @@ async function ensureCnbPrivateRepoExists(repoSlug, description, { callId, vault
 async function opInitRepo(cfg, params = {}, { callId } = {}) {
   const backend = params.backend === 'github' ? 'github' : 'cnb';
   const ownerRaw = String(params.owner || '').trim().replace(/^\/+|\/+$/g, '');
-  const repoNameRaw = String(params.repoName || '').trim().replace(/^\/+|\/+$/g, '');
+  const repoNameRaw = String(params.repoName || '').trim().replace(/^\/+|\/+$/g, '') || (!params.repo && ownerRaw ? formatLocalTimestampRepoName() : '');
   const fullRepo = params.repo ? normalizeRepoSlug(params.repo) : normalizeRepoSlug(`${ownerRaw}/${repoNameRaw}`);
   const lastSlash = fullRepo.lastIndexOf('/');
   const owner = fullRepo.slice(0, lastSlash);
@@ -9024,6 +10045,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
 
   const effectiveScope = isIsolated ? vaultScope : '';
   const scopedToken = typeof params.vaultPlatformToken === 'string' ? params.vaultPlatformToken.trim() : '';
+  const useHostCnbTokenForIsolated = Boolean(isIsolated && backend === 'cnb' && !scopedToken && params.useHostCnbTokenForIsolated === true);
   const userApiToken = typeof params.userApiToken === 'string' ? params.userApiToken.trim() : '';
 
   // In-process active-actor exclusivity guard (paired with cross-process .init-lease.json activeOps in Worker)
@@ -9293,8 +10315,9 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         const completedShort = await tryAlreadyCompletedSameOpShortCircuit(inspectedScope.initState, inspectedScope.journal);
         if (completedShort) return completedShort;
       }
-      // Tokenless isolated init: ONLY allowed when reading an existing same-target bound scope that already has the platform token!
-      if (!scopedToken) {
+      // Tokenless isolated init: ONLY allowed when reading an existing same-target bound scope that already has the platform token
+      // (or internal zero-profile CNB single-token bootstrap via cnb/sync_secrets action='prepare_isolated_new')!
+      if (!scopedToken && !useHostCnbTokenForIsolated) {
         const tokenKey = backend === 'github' ? 'github_token' : 'cnb_token';
         const hasStoredPlatformToken = Boolean(inspectedScope?.exists && inspectedScope.keys?.[tokenKey]);
         const matchesExistingTarget = Boolean(
@@ -9342,54 +10365,63 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       if (scopedToken) {
         initialSecrets[backend === 'github' ? 'github_token' : 'cnb_token'] = scopedToken;
       }
-      const initVaultRes = await cindy.node.request({
-        method: 'vault/init_scope',
-        params: {
-          scope: vaultScope,
-          mode: vaultProviderMode,
+      const sharedInitParams = {
+        scope: vaultScope,
+        mode: vaultProviderMode,
+        ownerProfileId: profileId,
+        createOnly: !existingProfile && !isPendingResume,
+        resumeInit: isPendingResume,
+        allowIdleHandover: canIdleHandover,
+        ...(canIdleHandover
+          ? {
+              expectedInitOpId: inspectedScope.activeLease.initOpId,
+              expectedGeneration: inspectedScope.activeLease.generation,
+            }
+          : {}),
+        initJournal: {
           ownerProfileId: profileId,
-          createOnly: !existingProfile && !isPendingResume,
-          resumeInit: isPendingResume,
-          allowIdleHandover: canIdleHandover,
-          ...(canIdleHandover
-            ? {
-                expectedInitOpId: inspectedScope.activeLease.initOpId,
-                expectedGeneration: inspectedScope.activeLease.generation,
-              }
+          boundBackend: backend,
+          boundRepo: fullRepo,
+          repoStableId: journalMeta.repoStableId || '',
+          repoExistsNow: Boolean(journalMeta.repoExistsNow),
+          runnerRepoCreateState: journalMeta.runnerRepoCreateState || 'not_needed',
+          remoteSideEffectOccurred: Boolean(journalMeta.remoteSideEffectOccurred),
+          createdRunnerRepo: Boolean(journalMeta.createdRunnerRepo),
+          allowArchiveKeyInit: Boolean(journalMeta.allowArchiveKeyInit),
+          ...(typeof params.allowArchiveKeyInit === 'boolean'
+            ? { explicitAllowArchiveKeyInit: params.allowArchiveKeyInit }
             : {}),
-          initJournal: {
-            ownerProfileId: profileId,
-            boundBackend: backend,
-            boundRepo: fullRepo,
-            repoStableId: journalMeta.repoStableId || '',
-            repoExistsNow: Boolean(journalMeta.repoExistsNow),
-            runnerRepoCreateState: journalMeta.runnerRepoCreateState || 'not_needed',
-            remoteSideEffectOccurred: Boolean(journalMeta.remoteSideEffectOccurred),
-            createdRunnerRepo: Boolean(journalMeta.createdRunnerRepo),
-            allowArchiveKeyInit: Boolean(journalMeta.allowArchiveKeyInit),
-            ...(typeof params.allowArchiveKeyInit === 'boolean'
-              ? { explicitAllowArchiveKeyInit: params.allowArchiveKeyInit }
-              : {}),
-            targetBranch: journalMeta.targetBranch || DEFAULT_BRANCH,
-            emptyRepoConfirmed: Boolean(journalMeta.emptyRepoConfirmed),
-            secretsRepo: journalMeta.secretsRepo || '',
-            secretsBranch: journalMeta.secretsBranch || '',
-            secretsFile: journalMeta.secretsFile || '',
-          },
-          ...(vaultProviderMode === 'local-http'
-            ? {
-                endpoint: String(params.vaultEndpoint || '').trim(),
-                tokenEnv: String(params.vaultTokenEnv || '').trim(),
-                tokenHeader: String(params.vaultTokenHeader || 'X-Vault-Token').trim(),
-              }
-            : {
-                passphraseEnv: String(params.vaultPassphraseEnv || '').trim(),
-              }),
-          ...(Object.keys(initialSecrets).length > 0 ? { initialSecrets } : {}),
-          pluginVersion: PLUGIN_VERSION,
+          targetBranch: journalMeta.targetBranch || DEFAULT_BRANCH,
+          emptyRepoConfirmed: Boolean(journalMeta.emptyRepoConfirmed),
+          secretsRepo: journalMeta.secretsRepo || '',
+          secretsBranch: journalMeta.secretsBranch || '',
+          secretsFile: journalMeta.secretsFile || '',
         },
-        timeoutMs: 25000,
-      });
+        ...(vaultProviderMode === 'local-http'
+          ? {
+              endpoint: String(params.vaultEndpoint || '').trim(),
+              tokenEnv: String(params.vaultTokenEnv || '').trim(),
+              tokenHeader: String(params.vaultTokenHeader || 'X-Vault-Token').trim(),
+            }
+          : {
+              passphraseEnv: String(params.vaultPassphraseEnv || '').trim(),
+            }),
+        pluginVersion: PLUGIN_VERSION,
+      };
+      const initVaultRes = useHostCnbTokenForIsolated
+        ? await cindy.node.request({
+            method: 'cnb/prepare_isolated_new',
+            params: { ...sharedInitParams },
+            timeoutMs: 25000,
+          })
+        : await cindy.node.request({
+            method: 'vault/init_scope',
+            params: {
+              ...sharedInitParams,
+              ...(Object.keys(initialSecrets).length > 0 ? { initialSecrets } : {}),
+            },
+            timeoutMs: 25000,
+          });
       if (!initVaultRes?.ok) {
         throw new PluginError(
           initVaultRes?.errorCode || 'VAULT_INIT_FAILED',
@@ -9473,17 +10505,26 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       };
     };
 
-    // Preflight API options: use ephemeralToken when isolated+token so remote failures leave ZERO local files!
+    // Preflight API options: use ephemeralToken when isolated+token so remote failures leave ZERO local files;
+    // for zero-profile CNB single-token bootstrap, preflight uses Host cnb_token before provisioning the new isolated scope!
     const preflightApiOpts = isIsolated && scopedToken
       ? { callId, ephemeralToken: scopedToken }
-      : { callId, vaultScope: effectiveScope };
+      : (useHostCnbTokenForIsolated ? { callId } : { callId, vaultScope: effectiveScope });
 
     if (backend === 'cnb') {
-      const secretsRepo = normalizeRepoSlug(params.secretsRepo || `${owner}/secrets`);
-      const explicitFile = String(params.secretsFile || '').trim().replace(/^\/+/, '');
-      const secretsFile = explicitFile || deriveCnbSecretsFilename(profileId);
+      const hasExplicitSecretsRepo = Boolean(String(params.secretsRepo || '').trim());
+      let secretsRepo = normalizeRepoSlug(hasExplicitSecretsRepo ? params.secretsRepo : `${owner}/secrets`);
+      if (secretsRepo.toLowerCase() === fullRepo.toLowerCase()) {
+        throw new PluginError(
+          'INVALID_SECRETS_REPO',
+          t(`安全拦截：CNB 密钥仓不能与运行仓 ${fullRepo} 相同。`, `SECURITY REFUSAL: CNB secrets repo cannot equal runner repo '${fullRepo}'.`),
+          { repo: fullRepo, secretsRepo },
+        );
+      }
+      const explicitFile = String(params.secretsFile || '').trim();
+      const secretsFile = validateCnbSecretsFileName(explicitFile || deriveCnbSecretsFilename(profileId));
       const secretsBranch = 'main';
-      const secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/${secretsBranch}/${secretsFile}`;
+      let secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/${secretsBranch}/${secretsFile}`;
 
       // 1. Unified remote preflight BEFORE creating local isolated Vault
       const runnerProbe = await probeCnbPrivateRepo(fullRepo, preflightApiOpts);
@@ -9510,20 +10551,37 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         emptyRepoConfirmed = Boolean(branchProbe.emptyRepoConfirmed);
         repoStableId = branchProbe.repoStableId || repoStableId;
       }
-      const secretsProbe = await probeCnbPrivateRepo(secretsRepo, preflightApiOpts);
+      let secretsProbe;
+      try {
+        secretsProbe = await probeCnbPrivateRepo(secretsRepo, preflightApiOpts);
+      } catch (err) {
+        if (!hasExplicitSecretsRepo && err instanceof PluginError && err.code === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN') {
+          secretsRepo = normalizeRepoSlug(`${owner}/clouddive-secrets`);
+          if (secretsRepo.toLowerCase() === fullRepo.toLowerCase()) {
+            throw new PluginError(
+              'INVALID_SECRETS_REPO',
+              t(`安全拦截：自动回退的 CNB 密钥仓不能与运行仓 ${fullRepo} 相同。`, `SECURITY REFUSAL: Fallback secrets repo cannot equal runner repo '${fullRepo}'.`),
+              { repo: fullRepo, secretsRepo },
+            );
+          }
+          secretsFileUrl = `https://cnb.cool/${secretsRepo}/-/blob/${secretsBranch}/${secretsFile}`;
+          secretsProbe = await probeCnbPrivateRepo(secretsRepo, preflightApiOpts);
+        } else {
+          throw err;
+        }
+      }
 
       const willCreateRunnerRepo = !runnerProbe.exists;
-      const explicitAllowArchiveOnExisting = Boolean(!willCreateRunnerRepo && (params.allowArchiveKeyInit === true || params.force === true));
 
       // 2. Provision or resume isolated Vault scope + operation journal
-      // NEVER treat willCreateRunnerRepo as already created! Starts false until HTTP 201 + slug + repoStableId confirmed!
+      // NEVER treat willCreateRunnerRepo as already created, and NEVER allow existing repos to overwrite CLOUDDIVE_ARCHIVE_KEY!
       const scopeInit = await ensureIsolatedScopeReady({
         repoStableId,
         repoExistsNow: runnerProbe.exists,
         runnerRepoCreateState: willCreateRunnerRepo ? 'pending_create' : 'not_needed',
         remoteSideEffectOccurred: false,
         createdRunnerRepo: false,
-        allowArchiveKeyInit: explicitAllowArchiveOnExisting,
+        allowArchiveKeyInit: false,
         targetBranch: resolvedBranch,
         emptyRepoConfirmed,
         secretsRepo,
@@ -9581,9 +10639,12 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       const idempotentDone = await tryIdempotentMarkReadyOnly(scopeInit.resumed);
       if (idempotentDone) return idempotentDone;
 
-      // Journal's createdRunnerRepo / allowArchiveKeyInit / emptyRepoConfirmed are authoritative across resumes!
+      // Journal's createdRunnerRepo / allowArchiveKeyInit / emptyRepoConfirmed are authoritative across resumes;
+      // existing repos NEVER allow archive key overwrite via params.force / params.allowArchiveKeyInit!
       let effectiveCreatedRunnerRepo = activeJournal ? Boolean(activeJournal.createdRunnerRepo) : false;
-      let effectiveAllowArchiveKeyInit = activeJournal ? Boolean(activeJournal.allowArchiveKeyInit) : explicitAllowArchiveOnExisting;
+      let effectiveAllowArchiveKeyInit = activeJournal
+        ? Boolean(activeJournal.createdRunnerRepo && activeJournal.allowArchiveKeyInit)
+        : false;
       let effectiveEmptyRepoConfirmed = activeJournal ? Boolean(activeJournal.emptyRepoConfirmed) : emptyRepoConfirmed;
 
       if (!runnerProbe.exists) {
@@ -9739,14 +10800,15 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
             await patchJournal({ remoteSecretsSyncUnknown: true });
           }
           const syncRes = await cindy.node.request({
-            method: 'cnb/sync_secrets',
+            method: selectCnbSyncMethod({
+              vaultScope: effectiveScope,
+              apiTokenOnly: protectExistingArchiveKey,
+            }),
             params: {
-              action: 'sync',
               secretsRepo,
               secretsFile,
               branch: secretsBranch,
               allowSlugs: [fullRepo],
-              force: Boolean(params.force),
               apiTokenOnly: protectExistingArchiveKey,
               ...(!protectExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
               ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: false, ...getLeaseFields() } : {}),
@@ -9771,7 +10833,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       if (!activeJournal?.steps?.bootstrapped) {
         const allowCreateBranch = Boolean(effectiveCreatedRunnerRepo || effectiveEmptyRepoConfirmed);
         const bootRes = await cindy.node.request({
-          method: 'cnb/bootstrap_repo',
+          method: effectiveScope ? 'cnb/bootstrap_repo_scoped' : 'cnb/bootstrap_repo',
           params: {
             repo: fullRepo,
             branch: resolvedBranch,
@@ -9949,16 +11011,16 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     }
 
     const willCreateGhRepo = checkRes.status === 404;
-    const explicitGhAllowArchiveOnExisting = Boolean(!willCreateGhRepo && (params.allowArchiveKeyInit === true || params.force === true));
 
-    // Provision or resume isolated Vault scope + journal (NEVER treat willCreateGhRepo as already created!)
+    // Provision or resume isolated Vault scope + journal (NEVER treat willCreateGhRepo as already created,
+    // and NEVER allow existing repos to overwrite CLOUDDIVE_ARCHIVE_KEY!)
     const scopeInit = await ensureIsolatedScopeReady({
       repoStableId,
       repoExistsNow: !willCreateGhRepo,
       runnerRepoCreateState: willCreateGhRepo ? 'pending_create' : 'not_needed',
       remoteSideEffectOccurred: false,
       createdRunnerRepo: false,
-      allowArchiveKeyInit: explicitGhAllowArchiveOnExisting,
+      allowArchiveKeyInit: false,
       targetBranch: actualBranch,
       emptyRepoConfirmed,
       secretsRepo: '',
@@ -10017,7 +11079,9 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
     if (idempotentDone) return idempotentDone;
 
     let effectiveGhCreated = activeJournal ? Boolean(activeJournal.createdRunnerRepo) : false;
-    let effectiveGhAllowArchive = activeJournal ? Boolean(activeJournal.allowArchiveKeyInit) : explicitGhAllowArchiveOnExisting;
+    let effectiveGhAllowArchive = activeJournal
+      ? Boolean(activeJournal.createdRunnerRepo && activeJournal.allowArchiveKeyInit)
+      : false;
 
     if (checkRes.status === 404) {
       remoteSideEffectOccurred = true;
@@ -10106,12 +11170,8 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
           throw new PluginError('DEVCONTAINER_WRITE_FAILED', t(`写入 .devcontainer/devcontainer.json 失败（HTTP ${lastStatus}）。`, `Failed to write .devcontainer/devcontainer.json (HTTP ${lastStatus}).`));
         }
       } else if (dcCheck.status === 200) {
-        const upd = await updateGithubDevcontainerResolution(fullRepo, actualBranch, resolution, {
-          callId,
-          vaultScope: effectiveScope,
-          initLease: isIsolated ? getLeaseFields() : null,
-        });
-        devcontainerWritten = Boolean(upd.updated);
+        // Never overwrite an existing .devcontainer/devcontainer.json on an existing repository!
+        devcontainerWritten = false;
       } else {
         throw new PluginError(
           'REPO_PROBE_FAILED',
@@ -10190,54 +11250,79 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         }
       }
 
-      if (isIsolated) {
-        await patchJournal({ remoteSecretsSyncUnknown: true });
-      }
-      const sRes = await cindy.node.request({
-        method: 'github/sync_secrets',
-        params: {
-          repo: fullRepo,
-          apiTokenOnly: protectGhExistingArchiveKey,
-          ...(!protectGhExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
-          ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: false, ...getLeaseFields() } : {}),
-        },
-        timeoutMs: 45000,
-      });
+      const ghSecReady = !isIsolated ? await readSecretsReadiness() : null;
+      const missingLocalGhSecrets = Boolean(
+        !isIsolated &&
+          ghSecReady?.available &&
+          (!ghSecReady.secrets.gateway_sync_token || (!protectGhExistingArchiveKey && !ghSecReady.secrets.archive_key)),
+      );
 
-      if (sRes?.ok && sRes.result) {
-        if (sRes.result.status === 'retryable_sync_failed' || (sRes.result.ok === false && sRes.result.status !== 'manual_sync_required')) {
-          throw new PluginError(
-            'GITHUB_SECRETS_SYNC_FAILED',
-            sRes.result.reason || t('同步 GitHub Codespaces 密钥失败（可重试），已中止初始化。', 'Failed to sync GitHub Codespaces secrets (retryable).'),
-            { secretsSync: sRes.result },
-          );
-        }
-        secretsSync = sRes.result;
-        if (isIsolated) {
-          if (secretsSync.status === 'manual_sync_required' || (!secretsSync.synced && secretsSync.needsManualSecrets)) {
-            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsManualRequired: true } });
-          } else {
-            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsSynced: true } });
-          }
-        }
-      } else if (sRes?.errorCode === 'GH_NOT_INSTALLED') {
+      if (missingLocalGhSecrets) {
         secretsSync = {
           synced: false,
           status: 'manual_sync_required',
           needsManualSecrets: true,
           touchedArchiveKey: false,
           secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`,
-          reason: sRes?.message || 'gh CLI not installed',
+          reason: t(
+            '本机尚未配齐网关口令（gateway_sync_token）或存档密钥（archive_key），已先保存档案防止孤儿仓；请在设置页补齐密钥并同步至 GitHub Codespaces Secrets 后再开机。',
+            'Local gateway_sync_token or archive_key is not configured yet. Profile saved without leaving an orphan repo; configure keys in Settings and sync to GitHub Codespaces Secrets before booting.',
+          ),
         };
-        if (isIsolated) {
-          await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsManualRequired: true } });
-        }
       } else {
-        throw new PluginError(
-          sRes?.errorCode || 'GITHUB_SECRETS_SYNC_FAILED',
-          sRes?.message || t('同步 GitHub Codespaces 密钥失败。', 'Failed to sync GitHub Codespaces secrets.'),
-          { result: sRes?.result || null },
-        );
+        if (isIsolated) {
+          await patchJournal({ remoteSecretsSyncUnknown: true });
+        }
+        const sRes = await cindy.node.request({
+          method: selectGithubSyncMethod({
+            vaultScope: effectiveScope,
+            apiTokenOnly: protectGhExistingArchiveKey,
+            hasHostPat: Boolean(ghSecReady?.secrets?.github_sync_pat),
+          }),
+          params: {
+            repo: fullRepo,
+            apiTokenOnly: protectGhExistingArchiveKey,
+            ...(!protectGhExistingArchiveKey ? { allowArchiveKeyWrite: true } : {}),
+            ...(effectiveScope ? { vaultScope: effectiveScope, autoGenerateSecrets: false, ...getLeaseFields() } : {}),
+          },
+          timeoutMs: 45000,
+        });
+
+        if (sRes?.ok && sRes.result) {
+          if (sRes.result.status === 'retryable_sync_failed' || (sRes.result.ok === false && sRes.result.status !== 'manual_sync_required')) {
+            throw new PluginError(
+              'GITHUB_SECRETS_SYNC_FAILED',
+              sRes.result.reason || t('同步 GitHub Codespaces 密钥失败（可重试），已中止初始化。', 'Failed to sync GitHub Codespaces secrets (retryable).'),
+              { secretsSync: sRes.result },
+            );
+          }
+          secretsSync = sRes.result;
+          if (isIsolated) {
+            if (secretsSync.status === 'manual_sync_required' || (!secretsSync.synced && secretsSync.needsManualSecrets)) {
+              await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsManualRequired: true } });
+            } else {
+              await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsSynced: true } });
+            }
+          }
+        } else if (sRes?.errorCode === 'GH_NOT_INSTALLED') {
+          secretsSync = {
+            synced: false,
+            status: 'manual_sync_required',
+            needsManualSecrets: true,
+            touchedArchiveKey: false,
+            secretsUrl: `https://github.com/${fullRepo}/settings/secrets/codespaces`,
+            reason: sRes?.message || 'gh CLI not installed',
+          };
+          if (isIsolated) {
+            await patchJournal({ remoteSecretsSyncUnknown: false, steps: { secretsManualRequired: true } });
+          }
+        } else {
+          throw new PluginError(
+            sRes?.errorCode || 'GITHUB_SECRETS_SYNC_FAILED',
+            sRes?.message || t('同步 GitHub Codespaces 密钥失败。', 'Failed to sync GitHub Codespaces secrets.'),
+            { result: sRes?.result || null },
+          );
+        }
       }
     }
 
@@ -10252,6 +11337,11 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
         expectedEntryClearSeq: getAiKeyPushGate(cfg, vaultScope).clearSeq,
       });
     }
+
+    const ghPendingManual = !secretsSync.synced || Boolean(secretsSync.needsManualSecrets);
+    const pendingSecretsSync = ghPendingManual
+      ? { required: true, secretsUrl: secretsSync.secretsUrl || `https://github.com/${fullRepo}/settings/secrets/codespaces` }
+      : null;
 
     const entry = {
       id: profileId,
@@ -10268,6 +11358,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       vaultMode,
       vaultScope,
       vaultProviderMode,
+      pendingSecretsSync,
       ...(initOpId ? { initOpId } : {}),
       ...(validatedAiOverride ? { aiOverride: validatedAiOverride } : {}),
       workdirBinding: String(params.workdirBinding || '').trim(),
@@ -10281,8 +11372,9 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       if (isIsolated) assertVaultScopeNotInUse(latestCfg, vaultScope, profileId);
       const nextProfiles = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
       const idx = nextProfiles.findIndex((p) => p.id === profileId);
-      if (idx >= 0) nextProfiles[idx] = { ...nextProfiles[idx], ...entry };
-      else nextProfiles.push(entry);
+      const mergedEntry = sanitizeProfileForKv(idx >= 0 ? { ...nextProfiles[idx], ...entry } : entry);
+      if (idx >= 0) nextProfiles[idx] = mergedEntry;
+      else nextProfiles.push(mergedEntry);
       nextDefault = setDefault || !latestCfg.defaultProfileId ? profileId : latestCfg.defaultProfileId;
       return {
         ...latestCfg,
@@ -10317,7 +11409,6 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
 
     bc?.postMessage({ type: 'settings-changed' });
 
-    const ghPendingManual = !secretsSync.synced || Boolean(secretsSync.needsManualSecrets);
     return {
       ok: true,
       backend: 'github',
@@ -10329,6 +11420,7 @@ async function opInitRepo(cfg, params = {}, { callId } = {}) {
       secretsSynced: Boolean(secretsSync.synced),
       needsManualSecrets: ghPendingManual,
       secretsStatus: ghPendingManual ? 'pending_manual_sync' : (secretsSync.synced ? 'synced' : 'unverified'),
+      ...(pendingSecretsSync ? { pendingSecretsSync } : {}),
       touchedArchiveKey: !protectGhExistingArchiveKey && Boolean(secretsSync.touchedArchiveKey),
       secretsUrl: secretsSync.secretsUrl,
       secretsSyncReason: secretsSync.reason || '',
@@ -10477,7 +11569,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
   if (target.backend === 'cnb') {
     if (hasCpus || hasRes) {
       const patchRes = await cindy.node.request({
-        method: 'cnb/patch_spec',
+        method: vaultScope ? 'cnb/patch_spec_scoped' : 'cnb/patch_spec',
         params: {
           repo: target.repo,
           branch: target.branch,
@@ -10556,30 +11648,571 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Real-Time Boot Progress & Log Buffer (in-memory, redacted, 0 extra permissions)
+// ---------------------------------------------------------------------------
+
+const MAX_BOOT_LOG_ENTRIES = 60;
+const bootLogBuffers = new Map();
+let lastBootLogProfileId = '';
+
+function sanitizeBootLogLine(raw) {
+  let s = String(raw || '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  s = s
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
+    .replace(/((?:CLOUDDIVE_API_TOKEN|CLOUDDIVE_ARCHIVE_KEY|CNB_TOKEN|GITHUB_TOKEN|api[_-]?token|token|ticket)\s*[=:]\s*)[^\s&"';,]{4,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:ticket|token)=)[^&#\s]+/gi, '$1[REDACTED]');
+  return s.slice(0, 240);
+}
+
+function buildTrustedCnbBuildLogUrl(repo, sn, rawUrl = '') {
+  const candidate = String(rawUrl || '').trim();
+  if (candidate && candidate.startsWith('https://cnb.cool/') && !/[\s\x00-\x1f\x7f#?%\\]/.test(candidate) && !candidate.includes('..')) {
+    return candidate;
+  }
+  const cleanRepo = String(repo || '').trim().replace(/^\/+|\/+$/g, '');
+  const cleanSn = String(sn || '').trim();
+  if (isSafeUrlPathSegments(cleanRepo, { minSegments: 2 }) && /^[A-Za-z0-9._-]{1,128}$/.test(cleanSn)) {
+    return `https://cnb.cool/${cleanRepo}/-/build/logs/${cleanSn}`;
+  }
+  return '';
+}
+
+function extractCnbBuildStageInfo(data) {
+  const status = String(data?.status || '').trim();
+  const pipelines = data?.pipelinesStatus;
+  let stageName = '';
+  let stageStatus = '';
+  let pipelineId = '';
+  let stageId = '';
+  let hasFailedPipeline = false;
+  const inspectStages = (pId, stages) => {
+    const arr = Array.isArray(stages) ? stages : (stages && typeof stages === 'object' ? Object.values(stages) : []);
+    for (const st of arr) {
+      if (!st || typeof st !== 'object') continue;
+      const stState = String(st.status || st.state || '').trim().toLowerCase();
+      const stName = String(st.name || st.id || '').trim();
+      const stId = String(st.id || '').trim();
+      if (['error', 'failed', 'cancel'].includes(stState)) {
+        stageName = stName;
+        stageStatus = stState;
+        pipelineId = pId;
+        stageId = stId;
+        return true;
+      }
+      if (!stageName && ['running', 'pending', 'building', 'in_progress'].includes(stState)) {
+        stageName = stName;
+        stageStatus = stState;
+        pipelineId = pId;
+        stageId = stId;
+      }
+    }
+    return false;
+  };
+  if (pipelines && typeof pipelines === 'object') {
+    const entries = Array.isArray(pipelines) ? pipelines.map((p, idx) => [String(p?.id || idx), p]) : Object.entries(pipelines);
+    for (const [pKey, pVal] of entries) {
+      if (!pVal || typeof pVal !== 'object') continue;
+      const pId = String(pVal.id || pKey || '').trim();
+      const pState = String(pVal.status || pVal.state || '').trim().toLowerCase();
+      if (['error', 'failed', 'cancel'].includes(pState)) hasFailedPipeline = true;
+      if (inspectStages(pId, pVal.stages)) break;
+    }
+  }
+  if (!stageName && data?.stages) inspectStages(String(data.pipelineId || ''), data.stages);
+  return { status, stageName, stageStatus, pipelineId, stageId, hasFailedPipeline };
+}
+
+async function fetchCnbFailedStageTail(target, sn, stageInfo, { callId, vaultScope } = {}) {
+  const pId = String(stageInfo?.pipelineId || '').trim();
+  const sId = String(stageInfo?.stageId || '').trim();
+  if (!sn || !pId || !sId) return [];
+  try {
+    const res = await cnbApi(
+      'GET',
+      `/${encodeSlugPath(target.repo)}/-/build/logs/stage/${encodeURIComponent(sn)}/${encodeURIComponent(pId)}/${encodeURIComponent(sId)}`,
+      { callId, vaultScope, timeoutMs: 5000 },
+    );
+    if (res.status !== 200) return [];
+    let lines = [];
+    if (Array.isArray(res.data?.content)) {
+      lines = res.data.content.map((item) => (typeof item === 'string' ? item : item?.content || item?.message || ''));
+    } else if (typeof res.data?.content === 'string') {
+      lines = res.data.content.split(/\r?\n/);
+    } else if (typeof res.rawBody === 'string' && !res.rawBody.trim().startsWith('{')) {
+      lines = res.rawBody.split(/\r?\n/);
+    }
+    return lines.map((l) => sanitizeBootLogLine(l)).filter(Boolean).slice(-15);
+  } catch {
+    return [];
+  }
+}
+
+function createBootLogger(target) {
+  const now = new Date().toISOString();
+  const rec = {
+    profileId: target.id,
+    label: target.label || target.id,
+    backend: target.backend,
+    repo: target.repo,
+    sn: '',
+    buildLogUrl: '',
+    running: true,
+    done: false,
+    ok: false,
+    stage: 'check',
+    startedAt: now,
+    updatedAt: now,
+    entries: [],
+  };
+  bootLogBuffers.set(target.id, rec);
+  lastBootLogProfileId = target.id;
+  let lastDedupeKey = '';
+
+  const push = (stage, message, { level = 'info', sn, buildLogUrl, dedupeKey = '', done = false, ok = false } = {}) => {
+    const cleanMsg = sanitizeBootLogLine(message);
+    if (!cleanMsg) return;
+    if (sn) rec.sn = String(sn).trim();
+    if (buildLogUrl) rec.buildLogUrl = String(buildLogUrl).trim();
+    if (dedupeKey && dedupeKey === lastDedupeKey && !done) return;
+    lastDedupeKey = dedupeKey || '';
+    const ts = new Date().toISOString();
+    rec.stage = stage;
+    rec.done = Boolean(done);
+    rec.ok = Boolean(ok);
+    rec.running = !rec.done;
+    rec.updatedAt = ts;
+    const entry = { ts, stage, level, message: cleanMsg, sn: rec.sn, buildLogUrl: rec.buildLogUrl };
+    rec.entries.push(entry);
+    if (rec.entries.length > MAX_BOOT_LOG_ENTRIES) {
+      rec.entries.splice(0, rec.entries.length - MAX_BOOT_LOG_ENTRIES);
+    }
+    bc?.postMessage({
+      type: 'boot-log',
+      profileId: rec.profileId,
+      label: rec.label,
+      backend: rec.backend,
+      repo: rec.repo,
+      sn: rec.sn,
+      buildLogUrl: rec.buildLogUrl,
+      stage: rec.stage,
+      running: rec.running,
+      done: rec.done,
+      ok: rec.ok,
+      entry,
+      entries: rec.entries,
+    });
+  };
+  return { rec, push };
+}
+
+function getBootLogSnapshot(profileId = '') {
+  const cleanId = String(profileId || '').trim();
+  const targetId = cleanId || lastBootLogProfileId;
+  const rec = targetId ? bootLogBuffers.get(targetId) : null;
+  if (!rec) {
+    return { ok: true, hasLogs: false, profileId: cleanId, entries: [], profiles: [...bootLogBuffers.keys()] };
+  }
+  return {
+    ok: true,
+    hasLogs: rec.entries.length > 0,
+    profileId: rec.profileId,
+    label: rec.label,
+    backend: rec.backend,
+    repo: rec.repo,
+    sn: rec.sn,
+    buildLogUrl: rec.buildLogUrl,
+    stage: rec.stage,
+    running: rec.running,
+    done: rec.done,
+    okState: rec.ok,
+    startedAt: rec.startedAt,
+    updatedAt: rec.updatedAt,
+    entries: [...rec.entries],
+    profiles: [...bootLogBuffers.keys()],
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Core Operations
 // ---------------------------------------------------------------------------
 
-async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+function formatLocalTimestampRepoName(now = new Date(), { withSeconds = false } = {}) {
+  const d = now && typeof now.getTime === 'function' && !Number.isNaN(now.getTime()) ? now : new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const base = `clouddive-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
+  return withSeconds ? `${base}${pad(d.getSeconds())}` : base;
+}
+
+async function pickAvailablePrivateRepoName(backend, owner, { callId, now = new Date() } = {}) {
+  const cleanOwner = String(owner || '').trim().replace(/^\/+|\/+$/g, '');
+  const probeFn = backend === 'github' ? probeGithubPrivateRepo : probeCnbPrivateRepo;
+  const base = formatLocalTimestampRepoName(now);
+  const withSec = formatLocalTimestampRepoName(now, { withSeconds: true });
+  const candidates = [base];
+  if (withSec !== base) candidates.push(withSec);
+  candidates.push(`${base}-2`, `${base}-3`);
+  for (let i = 0; i < 3; i += 1) {
+    const hex = Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+    candidates.push(`${base}-${hex}`);
+  }
+  for (const name of candidates) {
+    const slug = `${cleanOwner}/${name}`;
+    try {
+      const p = await probeFn(slug, { callId });
+      if (!p.exists) return slug;
+    } catch (err) {
+      if (
+        err instanceof PluginError &&
+        (err.code === 'PUBLIC_REPO_REFUSED' || err.code === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN' || err.code === 'REPO_VISIBILITY_UNKNOWN')
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new PluginError(
+    'REPO_NAME_COLLISION',
+    t(`在 ${cleanOwner} 下未能找到可用私有仓名（${base} 及递增/随机后缀均已存在），请手动指定 repo。`, `Could not allocate a free private repo name under '${cleanOwner}' (${base}); pass repo explicitly.`),
+    { owner: cleanOwner },
+  );
+}
+
+async function runZeroProfileAutoBootstrap(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageId } = {}) {
+  const backend = args.backend === 'github' ? 'github' : args.backend === 'cnb' ? 'cnb' : (cfg.default_backend === 'github' ? 'github' : 'cnb');
+  const diag = await buildReadinessDiagnostics(cfg, { backend });
+
+  // Strictly validate target backend credentials — NEVER silently switch backend, NEVER suggest connect_account for CNB!
+  if (backend === 'cnb') {
+    if (!diag.backends.cnb.tokenReady || !diag.backends.cnb.gitSyncReady) {
+      throw new PluginError(
+        'PROFILE_NOT_CONFIGURED',
+        t(
+          '尚未配置 CNB 访问令牌或 Git 同步绑定（cnb_token / cnb_git_token）。严禁对 CNB 调用 connect_account（否则会误弹 GitHub 登录窗）！请使用 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页保存 CNB 令牌后直接重试 clouddive_up。',
+          'CNB credentials (cnb_token / cnb_git_token) are not configured yet. NEVER call connect_account for CNB (it triggers GitHub sign-in)! Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to save your CNB token, then retry clouddive_up.',
+        ),
+        { backend: 'cnb', settingsLink: { page: 'ghosts', query: 'CloudDive' }, forbidConnectAccountForCnb: true, nextStep: diag.nextStep },
+      );
+    }
+  } else if (!diag.backends.github.ghCliAvailable && !diag.backends.github.patReady) {
+    throw new PluginError(
+      'PROFILE_NOT_CONFIGURED',
+      t(
+        '尚未配置 GitHub 凭证（缺少本机 gh 登录或备用 PAT）。请先登录 gh CLI，或通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页填写备用 PAT 后再启动。',
+        'GitHub credentials are not configured (no local gh login or PAT). Sign in with gh CLI or save a PAT via get_settings_link(page="ghosts", query="CloudDive").',
+      ),
+      { backend: 'github', settingsLink: { page: 'ghosts', query: 'CloudDive' }, nextStep: diag.nextStep },
+    );
+  }
+
+  const attachAndBootExistingCnb = async (repoSlug, branchHint = '') => {
+    const insp = await opInspectExistingRepo(cfg, { backend: 'cnb', repo: repoSlug, branch: branchHint }, { callId });
+    if (insp.probeState === 'probe_failed') {
+      throw new PluginError(
+        insp.errorCode || 'REPO_PROBE_FAILED',
+        insp.probeError || t(`探测 CNB 私有仓 ${insp.repo} 失败。`, `Failed to probe CNB repo '${insp.repo}'.`),
+        { repo: insp.repo, backend: 'cnb' },
+      );
+    }
+    if (insp.probeState !== 'confirmed_clouddive') {
+      throw new PluginError(
+        'EXISTING_REPO_NOT_INITIALIZED',
+        t(
+          `私有仓 ${insp.repo} 尚未初始化 CloudDive 启动模板，为避免静默改写已有仓库，请前往插件设置页确认初始化，或传 createNew: true 新建独立私仓。`,
+          `Private repo '${insp.repo}' is not initialized with CloudDive templates. Confirm initialization in Settings or pass createNew: true to create a fresh private repo.`,
+        ),
+        { repo: insp.repo, backend: 'cnb', branch: insp.branch },
+      );
+    }
+    if (insp.secretsRepoTokenForbidden || insp.secretsInspectErrorCode === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN') {
+      throw new PluginError(
+        'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+        insp.secretsRepoGuidance ||
+          t(
+            `CNB 密钥仓 ${insp.detected?.secretsRepo || ''} 属于 Secret 仓，不能通过令牌直接读取。请前往设置页选择使用本机已存密码或手动粘贴原连接密码接入（不改原仓），或传 createNew: true 新建独立私仓。`,
+            `CNB secrets repo '${insp.detected?.secretsRepo || ''}' is a Secret repo forbidding token reads. Open CloudDive Settings to reuse your local password or paste your existing gateway password (remote untouched), or pass createNew: true.`,
+          ),
+        {
+          repo: insp.repo,
+          secretsRepo: insp.detected?.secretsRepo || '',
+          secretsFileUrl: insp.secretsFileUrl || '',
+          ...(insp.localCliMatch ? { localCliMatch: insp.localCliMatch } : {}),
+          secretsInspectErrorCode: 'CNB_SECRET_REPO_TOKEN_FORBIDDEN',
+          secretsRepoTokenForbidden: true,
+          settingsLink: { page: 'ghosts', query: 'CloudDive' },
+        },
+      );
+    }
+    if (insp.secretsInspect?.exists && insp.secretsInspect?.hasApiToken) {
+      const attached = await opAttachExistingRepo(
+        cfg,
+        {
+          backend: 'cnb',
+          repo: insp.repo,
+          branch: insp.branch,
+          secretAdoptionMode: 'adopt-isolated',
+          setDefault: true,
+        },
+        { callId },
+      );
+      const latestCfg = await readKvConfig();
+      const booted = await opUp(
+        latestCfg,
+        { ...args, profile: attached.profileId, repo: undefined, branch: attached.branch, autoBootstrap: false, skipTemplateWrite: true },
+        { callId, sessionId, sessionCtx, mobilePageId },
+      );
+      return { ...booted, bootstrapped: true, attachedExisting: true };
+    }
+    if (insp.secretsInspectError) {
+      throw new PluginError('REMOTE_SECRETS_INSPECT_FAILED', insp.secretsInspectError, {
+        repo: insp.repo,
+        ...(insp.secretsInspectErrorCode ? { secretsInspectErrorCode: insp.secretsInspectErrorCode } : {}),
+      });
+    }
+    throw new PluginError(
+      'EXISTING_REPO_REQUIRES_SECRET_CHOICE',
+      t(
+        `已发现 CloudDive 仓库 ${insp.repo}，但远端缺少可读网关口令。请前往插件设置页确认密钥续接方式，或传 createNew: true 新建独立私仓。`,
+        `Found CloudDive repo '${insp.repo}', but remote gateway token is missing. Confirm secret adoption in Settings or pass createNew: true.`,
+      ),
+      { repo: insp.repo, backend: 'cnb', branch: insp.branch, settingsLink: { page: 'ghosts', query: 'CloudDive' } },
+    );
+  };
+
+  // 1. Explicit args.repo provided
+  const explicitRepo = String(args.repo || '').trim();
+  if (explicitRepo) {
+    const cleanRepo = normalizeRepoSlug(explicitRepo);
+    if (backend === 'github') {
+      throw new PluginError(
+        'EXISTING_REPO_REQUIRES_SECRET_CHOICE',
+        t(
+          `GitHub 仓库 ${cleanRepo} 的 Codespaces Secrets 只写不可读，请通过 get_settings_link(page="ghosts", query="CloudDive") 前往插件设置页确认网关口令来源后接入，或传 createNew: true 新建私有仓。`,
+          `GitHub repo '${cleanRepo}' has write-only Codespaces Secrets. Confirm your gateway token source in CloudDive Settings or pass createNew: true.`,
+        ),
+        { backend: 'github', repo: cleanRepo, settingsLink: { page: 'ghosts', query: 'CloudDive' } },
+      );
+    }
+    return attachAndBootExistingCnb(cleanRepo, String(args.branch || '').trim());
+  }
+
+  // 2. Auto-discover existing CloudDive repos (unless createNew === true)
+  let disc = null;
+  if (args.createNew !== true) {
+    disc = await opDiscoverAccountRepos(cfg, { backend, owner: args.owner, probeAll: true }, { callId });
+    const foundCd = (disc.cloudDiveRepos || disc.repos.filter((r) => r.isCloudDive)).map((r) => ({
+      slug: r.slug,
+      branch: r.branch,
+    }));
+    if (!disc.enumerationComplete || disc.unprobedCount > 0 || disc.probeFailedCount > 0) {
+      throw new PluginError(
+        'EXISTING_REPO_DISCOVERY_AMBIGUOUS',
+        t(
+          `仓库探测不完整（完整枚举=${disc.enumerationComplete}，未探测=${disc.unprobedCount}，探测失败=${disc.probeFailedCount}），为防止重复建仓已中止自动新建。请指定 repo、重试，或传 createNew: true 显式新建独立私仓。`,
+          `Repository discovery was incomplete (enumerationComplete=${disc.enumerationComplete}, unprobed=${disc.unprobedCount}, probeFailed=${disc.probeFailedCount}); refusing implicit creation. Specify repo, retry, or pass createNew: true.`,
+        ),
+        {
+          backend,
+          enumerationComplete: disc.enumerationComplete,
+          enumerationReason: disc.enumerationReason || '',
+          unprobedCount: disc.unprobedCount,
+          probeFailedCount: disc.probeFailedCount,
+          candidates: foundCd,
+        },
+      );
+    }
+    if (foundCd.length === 1) {
+      const sole = foundCd[0];
+      if (backend === 'github') {
+        throw new PluginError(
+          'EXISTING_REPO_REQUIRES_SECRET_CHOICE',
+          t(
+            `已发现 GitHub CloudDive 私有仓 ${sole.slug}（分支 ${sole.branch}），因 GitHub Secrets 只写不可读，请前往插件设置页确认口令来源后接入，或传 createNew: true 新建独立私仓。`,
+            `Found existing GitHub CloudDive repo '${sole.slug}' (branch '${sole.branch}'). Confirm gateway token source in Settings or pass createNew: true.`,
+          ),
+          { backend: 'github', repo: sole.slug, branch: sole.branch, candidates: foundCd, settingsLink: { page: 'ghosts', query: 'CloudDive' } },
+        );
+      }
+      const reqBranch = String(args.branch || '').trim();
+      return attachAndBootExistingCnb(sole.slug, reqBranch || sole.branch);
+    }
+    if (foundCd.length >= 2) {
+      throw new PluginError(
+        'MULTIPLE_EXISTING_REPOS',
+        t(
+          `发现 ${foundCd.length} 个已有 CloudDive 私有仓（${foundCd.map((c) => c.slug).join(', ')}），请指定 repo 参数选择要接入的仓库，或传 createNew: true 新建独立私仓。`,
+          `Found ${foundCd.length} existing CloudDive private repos (${foundCd.map((c) => c.slug).join(', ')}). Pass repo to select one, or pass createNew: true.`,
+        ),
+        { backend, candidates: foundCd },
+      );
+    }
+  }
+
+  // 3. Zero existing CloudDive repos (or createNew === true): pick owner, allocate repo name, init & boot!
+  const reqOwner = String(args.owner || '').trim().replace(/^\/+|\/+$/g, '');
+  let chosenOwner = '';
+  if (backend === 'cnb') {
+    let owners = [];
+    if (disc && !disc.ownersUnknown && disc.enumerationComplete) {
+      owners = Array.isArray(disc.owners) ? disc.owners : [];
+    } else {
+      const gPage = await fetchCnbPaginatedList('/user/groups', { callId, timeoutMs: 18000 }, { maxPages: 5, pageSize: 50 });
+      if (!gPage.complete) {
+        throw new PluginError('CNB_API_ERROR', t(`查询 CNB 组织列表失败（${gPage.reason || `HTTP ${gPage.status}`}）。`, `Failed to query CNB organizations (${gPage.reason || `HTTP ${gPage.status}`}).`));
+      }
+      for (const g of gPage.items) {
+        const slug = String(g?.full_path || g?.path || g?.name || '').trim().replace(/^\/+|\/+$/g, '');
+        if (slug && !owners.includes(slug)) owners.push(slug);
+      }
+    }
+    if (owners.length === 0) {
+      throw new PluginError(
+        'CNB_ORG_REQUIRED',
+        t('当前 CNB 账号尚未创建任何组织，请先前往 https://cnb.cool 点左上角「+」创建免费组织后再重试 clouddive_up。', 'No CNB organization found. Create a free org at https://cnb.cool first, then retry clouddive_up.'),
+        { backend: 'cnb', createOrgUrl: 'https://cnb.cool' },
+      );
+    }
+    if (reqOwner) {
+      const hit = owners.find((o) => o.toLowerCase() === reqOwner.toLowerCase());
+      if (!hit) {
+        throw new PluginError(
+          'CNB_OWNER_REQUIRED',
+          t(`指定的 CNB 组织「${reqOwner}」不在当前账号组织列表中（可选：${owners.join(', ')}）。`, `Specified CNB org '${reqOwner}' was not found in your organizations (${owners.join(', ')}).`),
+          { backend: 'cnb', owner: reqOwner, owners },
+        );
+      }
+      chosenOwner = hit;
+    } else if (owners.length === 1) {
+      chosenOwner = owners[0];
+    } else {
+      throw new PluginError(
+        'CNB_OWNER_REQUIRED',
+        t(`检测到多个 CNB 组织（${owners.join(', ')}），请传 owner 参数指定建仓组织。`, `Multiple CNB organizations found (${owners.join(', ')}); pass owner to choose one.`),
+        { backend: 'cnb', owners },
+      );
+    }
+  } else {
+    let accountLogin = disc?.account?.login || '';
+    if (!accountLogin) {
+      const uRes = await githubApi('GET', '/user', { callId, timeoutMs: 15000 });
+      if (uRes.status !== 200 || !uRes.data?.login) {
+        throw new PluginError('GITHUB_AUTH_FAILED', t(`无法读取 GitHub 账号信息（HTTP ${uRes.status}）。`, `Failed to query GitHub user (HTTP ${uRes.status}).`));
+      }
+      accountLogin = String(uRes.data.login).trim();
+    }
+    chosenOwner = reqOwner || accountLogin;
+  }
+
+  const targetRepo = await pickAvailablePrivateRepoName(backend, chosenOwner, { callId });
+  const repoLeaf = targetRepo.slice(targetRepo.lastIndexOf('/') + 1);
+  const profileId = deriveRepoProfileId(backend, targetRepo, []);
+
+  if (backend === 'cnb') {
+    const initRes = await opInitRepo(
+      cfg,
+      {
+        backend: 'cnb',
+        repo: targetRepo,
+        owner: chosenOwner,
+        repoName: repoLeaf,
+        branch: args.branch,
+        cpus: args.cpus,
+        resolution: args.resolution,
+        profileId,
+        vaultMode: 'isolated',
+        useHostCnbTokenForIsolated: true,
+        setDefault: true,
+      },
+      { callId },
+    );
+    const latestCfg = await readKvConfig();
+    const booted = await opUp(
+      latestCfg,
+      { ...args, profile: initRes.profileId, repo: undefined, autoBootstrap: false },
+      { callId, sessionId, sessionCtx, mobilePageId },
+    );
+    return { ...booted, bootstrapped: true, repoCreated: Boolean(initRes.repoCreated), secretsRepo: initRes.secretsRepo };
+  }
+
+  const initRes = await opInitRepo(
+    cfg,
+    {
+      backend: 'github',
+      repo: targetRepo,
+      owner: chosenOwner,
+      repoName: repoLeaf,
+      branch: args.branch,
+      cpus: args.cpus,
+      resolution: args.resolution,
+      machine: args.machine,
+      location: args.location,
+      profileId,
+      setDefault: true,
+    },
+    { callId },
+  );
+  if (initRes.secretsStatus === 'pending_manual_sync' || initRes.needsManualSecrets) {
+    return {
+      ok: true,
+      bootstrapped: true,
+      startedNew: false,
+      profile: initRes.profileId,
+      backend: 'github',
+      repo: initRes.repo,
+      branch: initRes.branch,
+      repoCreated: Boolean(initRes.repoCreated),
+      secretsSynced: false,
+      needsManualSecrets: true,
+      secretsStatus: 'pending_manual_sync',
+      secretsUrl: initRes.secretsUrl,
+      pendingSecretsSync: initRes.pendingSecretsSync || { required: true, secretsUrl: initRes.secretsUrl },
+      message: t(
+        `已自动创建 GitHub 私有仓 ${initRes.repo} 并保存档案「${initRes.profileId}」，但尚需补齐本地网关口令与远端 Secrets（${initRes.secretsUrl}）。请在插件设置页配置并同步完成后再启动云桌面。`,
+        `Created private GitHub repo '${initRes.repo}' and saved profile '${initRes.profileId}', but local/remote Codespaces Secrets are pending (${initRes.secretsUrl}). Complete secrets setup in Settings before booting.`,
+      ),
+    };
+  }
+  const latestCfg = await readKvConfig();
+  const booted = await opUp(
+    latestCfg,
+    { ...args, profile: initRes.profileId, repo: undefined, autoBootstrap: false },
+    { callId, sessionId, sessionCtx, mobilePageId },
+  );
+  return { ...booted, bootstrapped: true, repoCreated: Boolean(initRes.repoCreated) };
+}
+
+async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageId } = {}) {
+  const existingProfiles = Array.isArray(cfg?.profiles) ? cfg.profiles : [];
+  const hasExplicitProfile = Boolean(String(args.profile || '').trim());
+  if (existingProfiles.length === 0 && !hasExplicitProfile && args.autoBootstrap !== false) {
+    return runZeroProfileAutoBootstrap(cfg, args, { callId, sessionId, sessionCtx, mobilePageId });
+  }
+
   const startHybridIntentGen = normalizeNonNegInt(cfg?.hybrid_intent_gen, 0);
   const target = resolveTargetProfile(cfg, args, sessionCtx);
+  if (target.pendingSecretsSync?.required === true) {
+    const sUrl = target.pendingSecretsSync.secretsUrl || (target.backend === 'github' ? `https://github.com/${target.repo}/settings/secrets/codespaces` : '');
+    throw new PluginError(
+      'PENDING_SECRETS_SYNC',
+      t(
+        `档案「${target.id}」（${target.repo}）尚未完成远端密钥同步，已阻止开机。请先前往插件设置页补齐本地网关口令与存档密钥并同步至 ${sUrl || '远端 Secrets'}，解除待同步标记后再启动。`,
+        `Profile '${target.id}' (${target.repo}) is pending remote secrets sync. Configure local keys in CloudDive Settings, sync to ${sUrl || 'remote Codespaces Secrets'}, and clear pending status before booting.`,
+      ),
+      { profile: target.id, repo: target.repo, backend: target.backend, secretsUrl: sUrl, pendingSecretsSync: target.pendingSecretsSync },
+    );
+  }
+  const skipTemplateWrite = args.skipTemplateWrite === true;
   const vaultScope = getIsolatedVaultScope(target);
   const waitSec = Math.max(15, Math.min(300, Number(args.waitSeconds) || 180));
   const shouldOpen = args.openViewer !== undefined ? Boolean(args.openViewer) : cfg.viewer_open_mode !== 'card';
+  const bootLog = createBootLogger(target);
 
-  if (callId) {
-    updateCard(
-      callId,
-      renderProgressCard({
-        label: target.label,
-        repo: target.repo,
-        backend: target.backend,
-        stageText: t('正在检查运行中实例与仓库安全属性…', 'Checking running workspace and repository privacy…'),
-        step: 1,
-        totalSteps: 4,
-      }),
-      135,
-    );
-  }
+  try {
+  bootLog.push('check', t(`开始唤醒 ${target.label}（${target.repo}），正在检查已有运行中实例…`, `Waking ${target.label} (${target.repo}), checking running workspaces…`));
+
+  // Defer emitting progress card until actual cold-start (!baseUrl) so fast reuse (<1s) never hits Cindy's >=1s card-update throttle and drops the final desktop card.
   sendProgress(callId, 1, 4, t('检查云桌面状态…', 'Checking workspace state…'));
 
   await verifyPrivateRepo(target, callId);
@@ -10652,9 +12285,12 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
 
   let startedNew = false;
   let resumedFromOffline = false;
+  let cnbStartRequestedAt = 0;
+  let cnbTransientErrCount = 0;
   let sn = '';
   let baseUrl = '';
   let webideUrl = '';
+  let buildLogUrl = '';
   let chosenMachine = '';
   let specSyncNote = '';
 
@@ -10709,6 +12345,8 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     baseUrl = active.baseUrl;
     webideUrl = active.webideUrl || '';
     chosenMachine = active.machine || '';
+    if (target.backend === 'cnb') buildLogUrl = buildTrustedCnbBuildLogUrl(target.repo, sn);
+    bootLog.push('reuse', t(`命中运行中实例 ${sn}，直接复用连接…`, `Reusing running workspace ${sn}…`), { sn, buildLogUrl });
   } else if (hasListIntegrityProblem) {
     // P0-2: strictly distinguish truly clean empty list vs list containing conflicts / ownership anomalies / incomplete pages!
     // Abort BEFORE any .devcontainer/devcontainer.json write, machine query, POST /start, or POST /codespaces cold-create!
@@ -10781,9 +12419,10 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       }
       resumedFromOffline = true;
       startedNew = true;
+      bootLog.push('start', t(`已触发恢复已有 Codespace（${sn}）`, `Triggered resume of Codespace (${sn})`), { sn });
     } else {
       // Truly clean empty list with no matching offline candidate -> update devcontainer resolution (best-effort) & cold-create!
-      if (target.resolutionSpec) {
+      if (target.resolutionSpec && !skipTemplateWrite) {
         await updateGithubDevcontainerResolution(target.repo, target.branch, target.resolutionSpec, { callId, vaultScope }).catch(() => {});
       }
       const payload = {
@@ -10800,40 +12439,43 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       sn = createRes.data.name;
       webideUrl = createRes.data.web_url || '';
       startedNew = true;
+      bootLog.push('start', t(`已触发创建 Codespace（${sn}）`, `Created Codespace (${sn})`), { sn });
     }
   } else {
-    // Cold-starting CNB: best-effort sync .cnb.yml runner.cpus / CLOUDDIVE_RESOLUTION if differs from desired config
-    try {
-      const fst = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(target.branch)}`, { callId, vaultScope });
-      let needsPatch = false;
-      if (fst.status === 200 && fst.data?.content) {
-        const rawYml = String(fst.data.encoding || 'base64').toLowerCase() === 'base64'
-          ? base64ToUtf8(fst.data.content)
-          : String(fst.data.content);
-        const cpuM = /^\s*cpus:\s*(\d+)/m.exec(rawYml);
-        const curCpus = cpuM ? Number(cpuM[1]) : null;
-        if (curCpus !== null && curCpus !== target.cpus) needsPatch = true;
-        const resM = /^\s*CLOUDDIVE_RESOLUTION:\s*["']?([^"'\r\n#]+)["']?/m.exec(rawYml);
-        const curRes = resM ? resM[1].trim().toLowerCase() : DEFAULT_RESOLUTION;
-        if (curRes !== target.resolutionSpec) needsPatch = true;
-      }
-      if (needsPatch) {
-        const pRes = await cindy.node.request({
-          method: 'cnb/patch_spec',
-          params: {
-            repo: target.repo,
-            branch: target.branch,
-            cpus: target.cpus,
-            resolution: target.resolutionSpec,
-            ...(vaultScope ? { vaultScope } : {}),
-          },
-          timeoutMs: 45000,
-        });
-        if (!pRes?.ok && pRes?.message) {
-          specSyncNote = pRes.message;
+    // Cold-starting CNB: best-effort sync .cnb.yml runner.cpus / CLOUDDIVE_RESOLUTION if differs from desired config (skipped on lossless attach!)
+    if (!skipTemplateWrite) {
+      try {
+        const fst = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/git/contents/.cnb.yml?ref=${encodeURIComponent(target.branch)}`, { callId, vaultScope });
+        let needsPatch = false;
+        if (fst.status === 200 && fst.data?.content) {
+          const rawYml = String(fst.data.encoding || 'base64').toLowerCase() === 'base64'
+            ? base64ToUtf8(fst.data.content)
+            : String(fst.data.content);
+          const cpuM = /^\s*cpus:\s*(\d+)/m.exec(rawYml);
+          const curCpus = cpuM ? Number(cpuM[1]) : null;
+          if (curCpus !== null && curCpus !== target.cpus) needsPatch = true;
+          const resM = /^\s*CLOUDDIVE_RESOLUTION:\s*["']?([^"'\r\n#]+)["']?/m.exec(rawYml);
+          const curRes = resM ? resM[1].trim().toLowerCase() : DEFAULT_RESOLUTION;
+          if (curRes !== target.resolutionSpec) needsPatch = true;
         }
-      }
-    } catch {}
+        if (needsPatch) {
+          const pRes = await cindy.node.request({
+            method: vaultScope ? 'cnb/patch_spec_scoped' : 'cnb/patch_spec',
+            params: {
+              repo: target.repo,
+              branch: target.branch,
+              cpus: target.cpus,
+              resolution: target.resolutionSpec,
+              ...(vaultScope ? { vaultScope } : {}),
+            },
+            timeoutMs: 45000,
+          });
+          if (!pRes?.ok && pRes?.message) {
+            specSyncNote = pRes.message;
+          }
+        }
+      } catch {}
+    }
 
     const startRes = await cnbApi('POST', `/${encodeSlugPath(target.repo)}/-/workspace/start`, {
       body: { branch: target.branch },
@@ -10845,7 +12487,11 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
       throw new PluginError('UP_FAILED', t(`启动 CNB 云桌面失败（HTTP ${startRes.status}）。`, `Failed to start CNB workspace (HTTP ${startRes.status}).`));
     }
     sn = startRes.data.sn;
+    buildLogUrl = buildTrustedCnbBuildLogUrl(target.repo, sn, startRes.data.buildLogUrl);
     startedNew = true;
+    cnbStartRequestedAt = Date.now();
+    cnbTransientErrCount = 0;
+    bootLog.push('start', t(`已触发云端容器创建（${sn}）`, `Triggered cloud container creation (${sn})`), { sn, buildLogUrl });
   }
 
   restartRequiredProfiles.delete(target.id);
@@ -10880,6 +12526,9 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
             requireFields: resumedFromOffline,
           });
           const st = String(info.data.state || '');
+          if (st) {
+            bootLog.push('build', t(`Codespace 状态：${st}`, `Codespace state: ${st}`), { dedupeKey: `gh-st:${st}` });
+          }
           if (st === 'Available') {
             baseUrl = githubBaseUrl(info.data, target.port);
             webideUrl = info.data.web_url || webideUrl;
@@ -10894,13 +12543,54 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
         // Strictly match the exact launched sn; NEVER silently fall back to another running instance!
         const hit = cur.running.find((w) => w.sn === sn);
         if (hit && hit.baseUrl) {
+          cnbTransientErrCount = 0;
           sn = hit.sn;
           baseUrl = hit.baseUrl;
           break;
         }
         const binfo = await cnbApi('GET', `/${encodeSlugPath(target.repo)}/-/build/status/${encodeURIComponent(sn)}`, { callId, vaultScope });
-        if (binfo.status === 200 && ['error', 'failed', 'cancel'].includes(String(binfo.data?.status || ''))) {
-          throw new PluginError('BOOT_FAILED', t(`CNB 构建 ${sn} 异常结束（status=${binfo.data?.status}）。`, `CNB build ${sn} failed (status=${binfo.data?.status}).`));
+        if (binfo.status === 200 && binfo.data && typeof binfo.data === 'object') {
+          const stInfo = extractCnbBuildStageInfo(binfo.data);
+          const statusLower = String(stInfo.status || '').toLowerCase();
+          const isBuildErr = ['error', 'failed', 'cancel'].includes(statusLower);
+          if (isBuildErr) {
+            const hasConcreteFailure = ['error', 'failed', 'cancel'].includes(stInfo.stageStatus) || stInfo.hasFailedPipeline;
+            if (!hasConcreteFailure && startedNew && cnbTransientErrCount + 1 < 3 && (Date.now() - cnbStartRequestedAt) < 10000) {
+              cnbTransientErrCount += 1;
+              bootLog.push(
+                'build',
+                t('CNB 构建记录初始化中，正在二次确认…', 'CNB build record initializing, re-checking…'),
+                { dedupeKey: 'cnb-build-transient-init' },
+              );
+            } else {
+              const stageSuffix = stInfo.stageName ? ` · ${t('阶段', 'stage')}: ${stInfo.stageName}` : '';
+              bootLog.push(
+                'build',
+                t(`CNB 构建状态：${stInfo.status || 'error'}${stageSuffix}`, `CNB build: ${stInfo.status || 'error'}${stageSuffix}`),
+                { dedupeKey: `cnb-build:${stInfo.status}:${stInfo.stageName}:${stInfo.stageStatus}` },
+              );
+              const tailLines = await fetchCnbFailedStageTail(target, sn, stInfo, { callId, vaultScope });
+              for (const line of tailLines) {
+                bootLog.push('build', line, { level: 'warn' });
+              }
+              throw new PluginError(
+                'BOOT_FAILED',
+                t(`CNB 构建 ${sn} 异常结束（status=${stInfo.status}${stInfo.stageName ? ` · ${stInfo.stageName}` : ''}）。`, `CNB build ${sn} failed (status=${stInfo.status}${stInfo.stageName ? ` · ${stInfo.stageName}` : ''}).`),
+              );
+            }
+          } else {
+            if (['pending', 'running', 'success', 'building', 'in_progress'].includes(statusLower)) {
+              cnbTransientErrCount = 0;
+            }
+            if (stInfo.status || stInfo.stageName) {
+              const stageSuffix = stInfo.stageName ? ` · ${t('阶段', 'stage')}: ${stInfo.stageName}` : '';
+              bootLog.push(
+                'build',
+                t(`CNB 构建状态：${stInfo.status || 'running'}${stageSuffix}`, `CNB build: ${stInfo.status || 'running'}${stageSuffix}`),
+                { dedupeKey: `cnb-build:${stInfo.status}:${stInfo.stageName}:${stInfo.stageStatus}` },
+              );
+            }
+          }
         }
       }
       await sleep(2500);
@@ -10910,8 +12600,9 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   if (!baseUrl) {
     throw new PluginError('BOOT_TIMEOUT', t(`等待云桌面 ${sn} 分配网关地址超时。`, `Timed out waiting for workspace ${sn} gateway URL.`));
   }
+  bootLog.push('gateway', t('网关地址已就绪，开始等待云桌面服务健康检查…', 'Gateway URL ready, waiting for desktop health…'));
 
-  if (callId) {
+  if (callId && startedNew) {
     updateCard(
       callId,
       renderProgressCard({
@@ -10936,16 +12627,27 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     }
     try {
       const hRes = await gatewayApi(baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
-      if (hRes.status === 200 && hRes.data?.ok && hRes.data?.ready) {
-        health = hRes.data;
-        if (health.chrome && health.viewer && (health.runtime === undefined || health.runtime)) {
-          break;
+      if (hRes.status === 200 && hRes.data && typeof hRes.data === 'object') {
+        const hd = hRes.data;
+        const parts = [
+          `${t('画面流', 'Viewer')} ${hd.viewer ? '✓' : t('启动中', 'starting')}`,
+          `Chrome ${hd.chrome ? '✓' : t('启动中', 'starting')}`,
+          ...(hd.restoring ? [t('存档恢复中', 'restoring archive')] : hd.runtime === false ? [t('运行时启动中', 'runtime starting')] : []),
+        ];
+        bootLog.push('health', parts.join(' · '), { dedupeKey: `health:${parts.join('|')}` });
+        if (hd.ok && hd.ready) {
+          health = hd;
+          if (health.chrome && health.viewer && (health.runtime === undefined || health.runtime)) {
+            break;
+          }
         }
       } else {
         lastHealthErr = `HTTP ${hRes.status}`;
+        bootLog.push('health', t(`等待网关端口监听（HTTP ${hRes.status}）`, `Waiting for gateway listener (HTTP ${hRes.status})`), { dedupeKey: `health-http:${hRes.status}` });
       }
     } catch (err) {
       lastHealthErr = err instanceof Error ? err.message : String(err);
+      bootLog.push('health', t(`等待网关端口监听（${lastHealthErr}）`, `Waiting for gateway listener (${lastHealthErr})`), { dedupeKey: `health-err:${lastHealthErr.slice(0, 60)}` });
     }
     await sleep(2000);
   }
@@ -11019,10 +12721,16 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
 
   let previewResult = null;
   if (shouldOpen) {
-    previewResult = await openSidebarPreview(ticket.viewerUrl, sessionId);
+    previewResult = await openSidebarPreview(ticket.viewerUrl, sessionId, mobilePageId, {
+      baseUrl,
+      sn,
+      mode: args.mode || '',
+      forceFreshTicket: Boolean(startedNew),
+    });
   }
 
-  void publishStatusbarContribution({ running: true, backend: target.backend, label: target.label });
+  rememberActiveWorkspace(target.id, { sn, baseUrl, backend: target.backend, label: target.label, repo: target.repo });
+  void publishStatusbarContribution({ waking: false, running: true, backend: target.backend, label: target.label });
 
   const cardState = {
     profile: target.id,
@@ -11041,10 +12749,11 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
   };
   if (callId) {
     cardContexts.set(callId, cardState);
-    updateCard(
+    await updateCardFinal(
       callId,
       renderDesktopCard({
         callId,
+        profileId: target.id,
         label: target.label,
         repo: target.repo,
         backend: target.backend,
@@ -11062,6 +12771,16 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     );
   }
 
+  const finalRes = health.resolution || statusData.resolution || desiredResolution;
+  bootLog.push(
+    'ready',
+    t(
+      `云桌面已就绪（${finalRes} · ${actualCpus}核${liveResized ? ' · 已自动对齐分辨率' : ''}）`,
+      `Cloud desktop ready (${finalRes} · ${actualCpus}c${liveResized ? ' · auto-resized' : ''})`,
+    ),
+    { level: 'ok', done: true, ok: true },
+  );
+
   return {
     ok: true,
     profile: target.id,
@@ -11073,6 +12792,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     sn,
     baseUrl,
     webideUrl,
+    ...(buildLogUrl ? { buildLogUrl } : {}),
     viewerUrl: ticket.viewerUrl,
     previewOpened: Boolean(previewResult?.ok),
     ...(previewResult && !previewResult.ok ? { previewErrorCode: previewResult.errorCode || 'HOST_NOT_READY', previewMessage: previewResult.message || '' } : {}),
@@ -11090,9 +12810,13 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
     ...(specSyncNote ? { specSyncNote } : {}),
     health,
     restoreFailed: Boolean(health.restoreFailed || statusData.restoreFailed),
-    resolution: health.resolution || statusData.resolution || desiredResolution,
+    resolution: finalRes,
     cpus: actualCpus,
   };
+  } catch (err) {
+    bootLog.push('error', err instanceof Error ? err.message : String(err), { level: 'error', done: true, ok: false });
+    throw err;
+  }
 }
 
 async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
@@ -11206,13 +12930,39 @@ async function opStatus(cfg, args = {}, { callId, sessionCtx } = {}) {
   };
 }
 
-async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageId } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
-  const active = await resolveActiveWorkspace(target, callId);
-  const ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId, vaultScope });
   const openInSidebar = args.openInSidebar !== false;
-  const preview = openInSidebar ? await openSidebarPreview(ticket.viewerUrl, sessionId) : null;
+  let active;
+  try {
+    active = await resolveActiveWorkspace(target, callId);
+  } catch (err) {
+    if (args.autoWake !== false && err instanceof PluginError && (err.code === 'NOT_RUNNING' || err.code === 'NO_RUNNING_WORKSPACE')) {
+      return opUp(
+        cfg,
+        {
+          profile: target.id,
+          repo: args.repo,
+          backend: args.backend,
+          branch: args.branch,
+          mode: args.mode,
+          openViewer: openInSidebar,
+        },
+        { callId, sessionId, sessionCtx, mobilePageId },
+      );
+    }
+    throw err;
+  }
+  const ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId, vaultScope });
+  rememberActiveWorkspace(target.id, { sn: active.sn, baseUrl: active.baseUrl, backend: target.backend, label: target.label, repo: target.repo });
+  const preview = openInSidebar
+    ? await openSidebarPreview(ticket.viewerUrl, sessionId, mobilePageId, {
+        baseUrl: active.baseUrl,
+        sn: active.sn,
+        mode: args.mode || '',
+      })
+    : null;
 
   let health = {};
   try {
@@ -11240,6 +12990,7 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = 
       callId,
       renderDesktopCard({
         callId,
+        profileId: target.id,
         label: target.label,
         repo: target.repo,
         backend: target.backend,
@@ -11253,6 +13004,7 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = 
         running: true,
       }),
       180,
+      'done',
     );
   }
 
@@ -11268,7 +13020,7 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx } = 
   };
 }
 
-async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageId } = {}) {
   const url = normalizeBrowseUrl(args.url);
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
@@ -11279,7 +13031,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
     active = await resolveActiveWorkspace(target, callId);
   } catch (err) {
     if (err?.code === 'NOT_RUNNING') {
-      const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx });
+      const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx, mobilePageId });
       active = { sn: booted.sn, baseUrl: booted.baseUrl };
       startedNew = true;
     } else {
@@ -11336,8 +13088,13 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
   }
 
   const ticket = await mintViewerTicket(active.baseUrl, { callId, vaultScope });
-  const preview = await openSidebarPreview(ticket.viewerUrl, sessionId);
-  void publishStatusbarContribution({ running: true, backend: target.backend, label: target.label });
+  const preview = await openSidebarPreview(ticket.viewerUrl, sessionId, mobilePageId, {
+    baseUrl: active.baseUrl,
+    sn: active.sn,
+    forceFreshTicket: Boolean(startedNew),
+  });
+  rememberActiveWorkspace(target.id, { sn: active.sn, baseUrl: active.baseUrl, backend: target.backend, label: target.label, repo: target.repo });
+  void publishStatusbarContribution({ waking: false, running: true, backend: target.backend, label: target.label });
 
   return {
     ok: true,
@@ -11355,7 +13112,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx } = {
   };
 }
 
-async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageId } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
   let active;
@@ -11364,7 +13121,7 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
     active = await resolveActiveWorkspace(target, callId);
   } catch (err) {
     if (err?.code === 'NOT_RUNNING') {
-      const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx });
+      const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx, mobilePageId });
       active = { sn: booted.sn, baseUrl: booted.baseUrl };
       startedNew = true;
     } else {
@@ -11406,7 +13163,13 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
   const ticket = await mintViewerTicket(active.baseUrl, { callId, vaultScope });
 
   const openSidebar = cfg.auto_open_on_handoff !== false;
-  const preview = openSidebar ? await openSidebarPreview(ticket.viewerUrl, sessionId) : null;
+  const preview = openSidebar
+    ? await openSidebarPreview(ticket.viewerUrl, sessionId, mobilePageId, {
+        baseUrl: active.baseUrl,
+        sn: active.sn,
+        forceFreshTicket: Boolean(startedNew),
+      })
+    : null;
 
   try {
     await cindy.send({ type: 'notify', text: `${title}：${message.slice(0, 140)}`, tone: 'warning' });
@@ -11433,7 +13196,7 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
     });
     updateCard(
       callId,
-      renderHandoffCard({ callId, label: target.label, title, message, url: targetUrl, viewerUrl: ticket.viewerUrl, state: 'waiting' }),
+      renderHandoffCard({ callId, profileId: target.id, label: target.label, title, message, url: targetUrl, viewerUrl: ticket.viewerUrl, state: 'waiting' }),
       195,
     );
   }
@@ -11501,6 +13264,7 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx } = {})
       callId,
       renderHandoffCard({
         callId,
+        profileId: target.id,
         label: target.label,
         title,
         message,
@@ -11863,8 +13627,12 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
       }
     }
   }
+  for (const w of toStop) {
+    clearPreviewCookieCache({ profileId: target.id, sn: w.sn || '', baseUrl: w.baseUrl || '' });
+  }
+  clearPreviewCookieCache({ profileId: target.id });
   restartRequiredProfiles.delete(target.id);
-  void publishStatusbarContribution({ running: false, backend: target.backend, label: target.label });
+  void publishStatusbarContribution({ waking: false, running: false, backend: target.backend, label: target.label });
   return {
     ok: deleteErrors.length === 0,
     alreadyStopped: false,
@@ -12304,6 +14072,11 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   }
 
   const isRunning = Boolean(ws);
+  if (isRunning && ws?.baseUrl) {
+    rememberActiveWorkspace(target.id, { sn: ws.sn, baseUrl: ws.baseUrl, backend: target.backend, label: target.label, repo: target.repo });
+  } else if (!statusError) {
+    knownActiveWorkspaces.delete(target.id);
+  }
   void publishStatusbarContribution({ running: isRunning, backend: target.backend, label: target.label });
 
   return {
@@ -12335,19 +14108,302 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   };
 }
 
-async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) {
+async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageId } = {}) {
   const act = String(args.action || '').trim().toLowerCase();
-  const effSessionId = String(args.sessionId || sessionId || '').trim() || undefined;
-  const ctx = { callId, sessionId: effSessionId, sessionCtx };
+  const hostUiSessionId = typeof args.cindy_ui?.sessionId === 'string' && args.cindy_ui.sessionId.trim() ? args.cindy_ui.sessionId.trim() : '';
+  const effSessionId = String(args.sessionId || hostUiSessionId || sessionId || '').trim() || undefined;
+  const fromHostButton = Boolean((args.cindy_ui && typeof args.cindy_ui === 'object') || !args.profile);
+  const ctx = { callId, sessionId: effSessionId, sessionCtx, mobilePageId };
 
   if (act === 'browse') {
     return opBrowseUrl(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, url: args.url }, ctx);
   }
+  if (act === 'ensure_live') {
+    // Dedicated zero-cooldown fast-path for ui/desktop-live.html (never calls cindy.preview -> zero 5s RATE_LIMITED!)
+    const ensureKey = `${String(args.profile || '').trim()}::${String(args.repo || '').trim()}`;
+    const existingEnsure = inFlightUiEnsureLive.get(ensureKey);
+    if (existingEnsure) {
+      return existingEnsure;
+    }
+    const runEnsure = (async () => {
+      const canTryFastPath = Array.isArray(cfg.profiles) && cfg.profiles.length > 0 && !args.repo;
+      if (canTryFastPath) {
+        let fastTarget = null;
+        try {
+          fastTarget = resolveTargetProfile(cfg, args, sessionCtx);
+        } catch {}
+        const hasPendingObs = fastTarget ? getProfileObligations(cfg, fastTarget.id).length > 0 : true;
+        if (fastTarget && !hasPendingObs) {
+          const fastVaultScope = getIsolatedVaultScope(fastTarget);
+          const cached = knownActiveWorkspaces.get(fastTarget.id);
+          if (cached && Date.now() - cached.verifiedAt < KNOWN_ACTIVE_WORKSPACE_TTL_MS) {
+            try {
+              const tk = await mintViewerTicket(cached.baseUrl, { vaultScope: fastVaultScope, timeoutMs: 8000 });
+              rememberActiveWorkspace(fastTarget.id, cached);
+              void publishStatusbarContribution({ waking: false, running: true, backend: fastTarget.backend, label: fastTarget.label });
+              return {
+                ok: true,
+                profile: fastTarget.id,
+                backend: fastTarget.backend,
+                repo: fastTarget.repo,
+                sn: cached.sn,
+                baseUrl: cached.baseUrl,
+                viewerUrl: tk.viewerUrl,
+                startedNew: false,
+                fastOpened: true,
+              };
+            } catch {
+              clearPreviewCookieCache({ profileId: fastTarget.id, sn: cached.sn, baseUrl: cached.baseUrl });
+            }
+          }
+          try {
+            const { running } = await listRunningWorkspaces(fastTarget, callId);
+            if (running.length > 0 && running[0]?.baseUrl) {
+              const w0 = running[0];
+              const tk = await mintViewerTicket(w0.baseUrl, { vaultScope: fastVaultScope, timeoutMs: 8000 });
+              rememberActiveWorkspace(fastTarget.id, {
+                sn: w0.sn,
+                baseUrl: w0.baseUrl,
+                backend: fastTarget.backend,
+                label: fastTarget.label,
+                repo: fastTarget.repo,
+              });
+              void publishStatusbarContribution({ waking: false, running: true, backend: fastTarget.backend, label: fastTarget.label });
+              return {
+                ok: true,
+                profile: fastTarget.id,
+                backend: fastTarget.backend,
+                repo: fastTarget.repo,
+                sn: w0.sn,
+                baseUrl: w0.baseUrl,
+                viewerUrl: tk.viewerUrl,
+                startedNew: false,
+                fastOpened: true,
+              };
+            }
+          } catch {}
+        }
+      }
+      void publishStatusbarContribution({ waking: true });
+      try {
+        return await opUp(
+          cfg,
+          { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openViewer: false },
+          ctx,
+        );
+      } finally {
+        if (lastStatusbarSummary.waking) {
+          void publishStatusbarContribution({ waking: false });
+        }
+      }
+    })();
+    inFlightUiEnsureLive.set(ensureKey, runEnsure);
+    try {
+      return await runEnsure;
+    } finally {
+      if (inFlightUiEnsureLive.get(ensureKey) === runEnsure) {
+        inFlightUiEnsureLive.delete(ensureKey);
+      }
+    }
+  }
   if (act === 'up') {
-    return opUp(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openViewer: true }, ctx);
+    const dedupeKey = `${effSessionId || '__fg__'}::${String(args.profile || '').trim()}`;
+    const existingFlight = inFlightUiQuickOpen.get(dedupeKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+    const runQuickUp = (async () => {
+      const emitPreviewFeedback = async (booted) => {
+        if (!fromHostButton) return;
+        if (booted?.previewOpened === false) {
+          const errCode = String(booted.previewErrorCode || '');
+          const tip =
+            errCode === 'HOST_NOT_READY'
+              ? t(
+                  '新对话请先发送一条消息创建会话后再点右上角展开云桌面，或点左侧「CloudDive」进入工作台。',
+                  'Send a message to start the chat before opening the sidebar preview, or open CloudDive from the left navigation.',
+                )
+              : errCode === 'RATE_LIMITED'
+                ? t('点击太快啦，请稍等 5 秒后再点打开云桌面。', 'Clicked too quickly — wait 5 seconds and try again.')
+                : t(
+                    `云桌面已就绪，但当前页无法自动展开右侧栏（${booted.previewMessage || errCode || 'HOST_NOT_READY'}）。`,
+                    `CloudDive desktop is ready, but preview could not open here (${booted.previewMessage || errCode || 'HOST_NOT_READY'}).`,
+                  );
+          try {
+            await cindy.send({
+              type: 'notify',
+              text: tip,
+              tone: 'warning',
+              ...(mobilePageId ? { mobilePageId } : {}),
+            });
+          } catch {}
+        } else if (booted?.startedNew) {
+          try {
+            await cindy.send({
+              type: 'notify',
+              text: t('云桌面已重新唤醒并在右侧栏展开。', 'CloudDive desktop woke up and opened in the sidebar.'),
+              tone: 'info',
+              ...(mobilePageId ? { mobilePageId } : {}),
+            });
+          } catch {}
+        }
+      };
+
+      try {
+        // Instant fast-path for already-running desktops (0 Worker lock, 0 CNB verify, 0 false "唤醒中…" flash!)
+        const canTryFastPath =
+          Array.isArray(cfg.profiles) &&
+          cfg.profiles.length > 0 &&
+          !args.repo;
+        if (canTryFastPath) {
+          let fastTarget = null;
+          try {
+            fastTarget = resolveTargetProfile(cfg, args, sessionCtx);
+          } catch {}
+          const hasPendingObs = fastTarget ? getProfileObligations(cfg, fastTarget.id).length > 0 : true;
+          if (fastTarget && !hasPendingObs) {
+            const fastVaultScope = getIsolatedVaultScope(fastTarget);
+            let fastActive = null;
+            const cached = knownActiveWorkspaces.get(fastTarget.id);
+            const cacheFresh = Boolean(cached && Date.now() - cached.verifiedAt < KNOWN_ACTIVE_WORKSPACE_TTL_MS);
+
+            // 1A: Ultra-fast <10ms path when running desktop was recently verified AND desktop cookie is already seeded!
+            if (
+              cacheFresh &&
+              !mobilePageId &&
+              Date.now() - cached.verifiedAt < KNOWN_ACTIVE_FAST_VERIFY_MS &&
+              hasSeededPreviewCookie({ baseUrl: cached.baseUrl, sn: cached.sn, sessionId: effSessionId })
+            ) {
+              const cleanUrl = buildCleanViewerUrl(cached.baseUrl);
+              const preview = await openSidebarPreview(cleanUrl, effSessionId, '', {
+                baseUrl: cached.baseUrl,
+                sn: cached.sn,
+              });
+              void publishStatusbarContribution({ waking: false, running: true, backend: fastTarget.backend, label: fastTarget.label });
+              // Silent background liveness check so stale cache auto-evicts if container just slept
+              void gatewayApi(cached.baseUrl, 'GET', '/health', { timeoutMs: 4000, vaultScope: fastVaultScope })
+                .then((hRes) => {
+                  if (hRes.status === 200 && hRes.data?.ready) {
+                    rememberActiveWorkspace(fastTarget.id, cached);
+                  } else {
+                    clearPreviewCookieCache({ profileId: fastTarget.id, sn: cached.sn, baseUrl: cached.baseUrl });
+                  }
+                })
+                .catch(() => {
+                  clearPreviewCookieCache({ profileId: fastTarget.id, sn: cached.sn, baseUrl: cached.baseUrl });
+                });
+              const fastOut = {
+                ok: true,
+                profile: fastTarget.id,
+                backend: fastTarget.backend,
+                repo: fastTarget.repo,
+                sn: cached.sn,
+                baseUrl: cached.baseUrl,
+                viewerUrl: cleanUrl,
+                startedNew: false,
+                fastOpened: true,
+                previewOpened: Boolean(preview?.ok),
+                ...(preview && !preview.ok
+                  ? { previewErrorCode: preview.errorCode || 'HOST_NOT_READY', previewMessage: preview.message || '' }
+                  : {}),
+              };
+              await emitPreviewFeedback(fastOut);
+              return fastOut;
+            }
+
+            // 1B: Hot cache hit needing fresh ticket (e.g. brand-new conversation!) -> 1 fast gateway call (~150ms)
+            if (cacheFresh) {
+              try {
+                const tk = await mintViewerTicket(cached.baseUrl, { vaultScope: fastVaultScope, timeoutMs: 8000 });
+                rememberActiveWorkspace(fastTarget.id, cached);
+                fastActive = { sn: cached.sn, baseUrl: cached.baseUrl, ticket: tk };
+              } catch {
+                clearPreviewCookieCache({ profileId: fastTarget.id, sn: cached.sn, baseUrl: cached.baseUrl });
+              }
+            }
+
+            // 1C: Cold plugin restart (empty hot cache) -> 1 lightweight running check before ever showing "唤醒中…"
+            if (!fastActive) {
+              try {
+                const { running } = await listRunningWorkspaces(fastTarget, callId);
+                if (running.length > 0 && running[0]?.baseUrl) {
+                  const w0 = running[0];
+                  const tk = await mintViewerTicket(w0.baseUrl, { vaultScope: fastVaultScope, timeoutMs: 8000 });
+                  rememberActiveWorkspace(fastTarget.id, {
+                    sn: w0.sn,
+                    baseUrl: w0.baseUrl,
+                    backend: fastTarget.backend,
+                    label: fastTarget.label,
+                    repo: fastTarget.repo,
+                  });
+                  fastActive = { sn: w0.sn, baseUrl: w0.baseUrl, ticket: tk };
+                }
+              } catch {}
+            }
+
+            if (fastActive) {
+              const preview = await openSidebarPreview(fastActive.ticket.viewerUrl, effSessionId, mobilePageId, {
+                baseUrl: fastActive.baseUrl,
+                sn: fastActive.sn,
+              });
+              void publishStatusbarContribution({ waking: false, running: true, backend: fastTarget.backend, label: fastTarget.label });
+              const fastOut = {
+                ok: true,
+                profile: fastTarget.id,
+                backend: fastTarget.backend,
+                repo: fastTarget.repo,
+                sn: fastActive.sn,
+                baseUrl: fastActive.baseUrl,
+                viewerUrl: fastActive.ticket.viewerUrl,
+                startedNew: false,
+                fastOpened: true,
+                previewOpened: Boolean(preview?.ok),
+                ...(preview && !preview.ok
+                  ? { previewErrorCode: preview.errorCode || 'HOST_NOT_READY', previewMessage: preview.message || '' }
+                  : {}),
+              };
+              await emitPreviewFeedback(fastOut);
+              return fastOut;
+            }
+          }
+        }
+
+        // Only show "唤醒中…" when desktop is genuinely sleeping / unconfigured and needs full opUp boot!
+        void publishStatusbarContribution({ waking: true });
+        const booted = await opUp(
+          cfg,
+          { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openViewer: true },
+          ctx,
+        );
+        await emitPreviewFeedback(booted);
+        return booted;
+      } catch (err) {
+        if (fromHostButton) {
+          const msgText = err instanceof Error ? err.message : String(err);
+          try {
+            await cindy.send({
+              type: 'notify',
+              text: t(`无法打开云桌面：${msgText.slice(0, 140)}`, `Could not open CloudDive: ${msgText.slice(0, 140)}`),
+              tone: 'warning',
+              ...(mobilePageId ? { mobilePageId } : {}),
+            });
+          } catch {}
+        }
+        throw err;
+      } finally {
+        if (lastStatusbarSummary.waking) {
+          void publishStatusbarContribution({ waking: false });
+        }
+        if (inFlightUiQuickOpen.get(dedupeKey) === runQuickUp) {
+          inFlightUiQuickOpen.delete(dedupeKey);
+        }
+      }
+    })();
+    inFlightUiQuickOpen.set(dedupeKey, runQuickUp);
+    return runQuickUp;
   }
   if (act === 'open_viewer') {
-    return opOpenViewer(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openInSidebar: true }, ctx);
+    return opOpenViewer(cfg, { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openInSidebar: true, autoWake: true }, ctx);
   }
   if (act === 'set_resolution') {
     return opManage(cfg, { operation: 'set_resolution', profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, resolution: args.resolution }, ctx);
@@ -12433,10 +14489,43 @@ async function handleCardAction(msg) {
   };
 
   const actionStr = String(msg.actionId || '');
-  const sepIdx = actionStr.indexOf(':');
-  const action = sepIdx >= 0 ? actionStr.slice(0, sepIdx) : actionStr;
-  const ctxKey = sepIdx >= 0 ? decodeURIComponent(actionStr.slice(sepIdx + 1)) : msg.callId;
-  const cardCtx = cardContexts.get(ctxKey) || cardContexts.get(msg.callId);
+  const parts = actionStr.split(':');
+  const action = parts[0] || '';
+  const ctxKey = parts[1] ? decodeURIComponent(parts[1]) : msg.callId;
+  const encodedProfileId = parts[2] ? decodeCardActionProfile(parts[2]) : '';
+  let cardCtx = cardContexts.get(ctxKey) || cardContexts.get(msg.callId);
+  let recoveredCfg = null;
+
+  // Survive on-demand plugin sleep / hot-update / restart: rehydrate card context from /kv profile metadata
+  if (!cardCtx) {
+    try {
+      recoveredCfg = await readKvConfig();
+      const profiles = Array.isArray(recoveredCfg?.profiles) ? recoveredCfg.profiles : [];
+      const matchedProf = encodedProfileId
+        ? profiles.find((p) => p && p.id === encodedProfileId) || null
+        : action === 'open_viewer' && profiles.length === 1
+          ? profiles[0]
+          : null;
+      if (matchedProf) {
+        const resolvedTarget = resolveTargetProfile(recoveredCfg, { profile: matchedProf.id });
+        cardCtx = {
+          profile: resolvedTarget.id,
+          label: resolvedTarget.label,
+          backend: resolvedTarget.backend,
+          repo: resolvedTarget.repo,
+          branch: resolvedTarget.branch || DEFAULT_BRANCH,
+          port: resolvedTarget.port || DEFAULT_PORT,
+          vaultMode: resolvedTarget.vaultMode,
+          vaultScope: resolvedTarget.vaultScope,
+          sn: '',
+          baseUrl: '',
+          viewerUrl: '',
+          sessionId: msg.sessionId || undefined,
+          kind: 'desktop',
+        };
+      }
+    } catch {}
+  }
 
   if (!cardCtx) {
     ack('rejected', t('该卡片上下文已过期，请刷新状态或重新打开云桌面。', 'Card context expired. Refresh status or reopen desktop.'));
@@ -12459,15 +14548,110 @@ async function handleCardAction(msg) {
 
   try {
     if (action === 'open_viewer') {
-      const ticket = await mintViewerTicket(cardCtx.baseUrl, { vaultScope });
+      let ticket = null;
+      if (cardCtx.baseUrl) {
+        try {
+          ticket = await mintViewerTicket(cardCtx.baseUrl, { vaultScope });
+        } catch {}
+      }
+      if (!ticket) {
+        try {
+          const active = await resolveActiveWorkspace(target);
+          cardCtx.sn = active.sn;
+          cardCtx.baseUrl = active.baseUrl;
+          ticket = await mintViewerTicket(active.baseUrl, { vaultScope });
+        } catch (err) {
+          if (err instanceof PluginError && (err.code === 'NOT_RUNNING' || err.code === 'NO_RUNNING_WORKSPACE')) {
+            const cfgForWake = recoveredCfg || (await readKvConfig());
+            void publishStatusbarContribution({ waking: true });
+            let booted;
+            try {
+              booted = await opUp(
+                cfgForWake,
+                { profile: target.id, openViewer: true },
+                { sessionId: msg.sessionId || cardCtx.sessionId, mobilePageId: msg.mobilePageId },
+              );
+            } catch (wakeErr) {
+              void publishStatusbarContribution({ waking: false });
+              throw wakeErr;
+            }
+            cardCtx.sn = booted.sn || '';
+            cardCtx.baseUrl = booted.baseUrl || '';
+            cardCtx.viewerUrl = booted.viewerUrl || '';
+            if (ctxKey) cardContexts.set(ctxKey, cardCtx);
+            if (msg.callId && cardCtx.kind !== 'handoff') {
+              updateCard(
+                msg.callId,
+                renderDesktopCard({
+                  callId: msg.callId,
+                  profileId: target.id,
+                  label: cardCtx.label,
+                  repo: cardCtx.repo,
+                  backend: cardCtx.backend,
+                  sn: cardCtx.sn,
+                  resolution: booted.resolution || '',
+                  cpus: booted.cpus || 0,
+                  displayBackend: booted.displayBackend || '',
+                  restoreFailed: Boolean(booted.restoreFailed),
+                  idleText: '',
+                  viewerUrl: cardCtx.viewerUrl,
+                  running: true,
+                  note: t('已自动重新唤醒，当前链接已刷新。', 'Auto-waked desktop and refreshed link.'),
+                }),
+                195,
+                'done',
+              );
+            }
+            if (!booted.previewOpened) {
+              ack('rejected', t('云桌面已唤醒，但无法自动打开预览，请点击「浏览器打开 ↗」。', 'Desktop woke up, but preview could not open; use Browser link.'));
+              return;
+            }
+            ack('done');
+            return;
+          }
+          throw err;
+        }
+      }
       cardCtx.viewerUrl = ticket.viewerUrl;
-      const prev = await openSidebarPreview(ticket.viewerUrl, msg.sessionId || cardCtx.sessionId);
+      if (ctxKey) cardContexts.set(ctxKey, cardCtx);
+      const prev = await openSidebarPreview(ticket.viewerUrl, msg.sessionId || cardCtx.sessionId, msg.mobilePageId, {
+        baseUrl: cardCtx.baseUrl,
+        sn: cardCtx.sn || '',
+      });
+      if (msg.callId && cardCtx.kind !== 'handoff') {
+        updateCard(
+          msg.callId,
+          renderDesktopCard({
+            callId: msg.callId,
+            profileId: target.id,
+            label: cardCtx.label,
+            repo: cardCtx.repo,
+            backend: cardCtx.backend,
+            sn: cardCtx.sn || '',
+            resolution: '',
+            cpus: 0,
+            displayBackend: '',
+            restoreFailed: false,
+            idleText: '',
+            viewerUrl: ticket.viewerUrl,
+            running: true,
+          }),
+          180,
+          'done',
+        );
+      }
       if (!prev?.ok) {
-        ack('rejected', t('无法自动展开右侧栏，请点击「浏览器打开 ↗」。', 'Could not open sidebar preview; use External link.'));
+        ack('rejected', t('无法自动打开云桌面预览，请点击「浏览器打开 ↗」。', 'Could not open desktop preview; use Browser link.'));
         return;
       }
       ack('done');
       return;
+    }
+
+    if (!cardCtx.baseUrl) {
+      const active = await resolveActiveWorkspace(target);
+      cardCtx.sn = active.sn;
+      cardCtx.baseUrl = active.baseUrl;
     }
 
     if (action === 'return_control') {
@@ -12496,6 +14680,7 @@ async function handleCardAction(msg) {
         msg.callId,
         renderDesktopCard({
           callId: msg.callId,
+          profileId: target.id,
           label: cardCtx.label,
           repo: cardCtx.repo,
           backend: cardCtx.backend,
@@ -12509,6 +14694,7 @@ async function handleCardAction(msg) {
           note: t(`已加密存档：${saved.archive || '最新快照'}`, `Encrypted save complete: ${saved.archive || 'latest snapshot'}`),
         }),
         210,
+        'done',
       );
       return;
     }
@@ -12519,19 +14705,25 @@ async function handleCardAction(msg) {
         ack('rejected', (downRes?.error || t('实例已停止但销毁失败，请稍后重试。', 'Workspace stopped but destroy failed.')).slice(0, 180));
         return;
       }
+      cardCtx.sn = '';
+      cardCtx.baseUrl = '';
+      cardCtx.viewerUrl = '';
+      if (ctxKey) cardContexts.set(ctxKey, cardCtx);
       updateCard(
         msg.callId,
         renderDesktopCard({
           callId: msg.callId,
+          profileId: target.id,
           label: cardCtx.label,
           repo: cardCtx.repo,
           backend: cardCtx.backend,
-          sn: cardCtx.sn,
+          sn: '',
           viewerUrl: '',
           running: false,
           note: t('已完成加密存档并安全销毁云端实例。', 'Encrypted archive saved and cloud workspace destroyed.'),
         }),
-        155,
+        175,
+        'done',
       );
       return;
     }
@@ -12581,6 +14773,11 @@ async function handleUiRpc(msg) {
 
   try {
     const cfg = await readKvConfig();
+    const rpcMobilePageId =
+      (typeof msg.mobilePageId === 'string' && msg.mobilePageId.trim()) ||
+      (typeof params?.mobilePageId === 'string' && params.mobilePageId.trim()) ||
+      undefined;
+    const rpcCtx = rpcMobilePageId ? { mobilePageId: rpcMobilePageId } : {};
 
     if (method === 'ui/discover_owner') {
       const rawScope = String(params?.vaultScope || '').trim();
@@ -12609,7 +14806,11 @@ async function handleUiRpc(msg) {
     }
 
     if (method === 'ui/init_repo') {
-      const result = await opInitRepo(cfg, params || {}, {});
+      const safeInitParams = params && typeof params === 'object' ? { ...params } : {};
+      delete safeInitParams.useHostCnbTokenForIsolated;
+      delete safeInitParams.force;
+      delete safeInitParams.allowArchiveKeyInit;
+      const result = await opInitRepo(cfg, safeInitParams, {});
       reply(true, result);
       return;
     }
@@ -12635,13 +14836,13 @@ async function handleUiRpc(msg) {
           allowSkippedSave: params?.allowSkippedSave,
           openViewer: params?.openViewer !== false,
         },
-        {},
+        rpcCtx,
       );
       reply(true, result);
       return;
     }
 
-    if (method === 'ui/browse') {
+    if (method === 'ui/browse' || method === 'ui/open_url') {
       const result = await opBrowseUrl(
         cfg,
         {
@@ -12651,7 +14852,7 @@ async function handleUiRpc(msg) {
           branch: params?.branch,
           url: params?.url,
         },
-        {},
+        rpcCtx,
       );
       reply(true, result);
       return;
@@ -12660,7 +14861,7 @@ async function handleUiRpc(msg) {
     if (method === 'ui/mutate_profiles') {
       const input = params && typeof params === 'object' ? params : {};
       const action = String(input.action || '').trim();
-      const allowedActions = new Set(['set_default', 'delete', 'switch_default_backend', 'upsert_profile']);
+      const allowedActions = new Set(['set_default', 'delete', 'switch_default_backend', 'upsert_profile', 'clear_pending_secrets']);
       if (!allowedActions.has(action)) {
         throw new PluginError('INVALID_ARGUMENT', t(`不支持的档案变更操作：${action}`, `Unsupported profile mutation action: ${action}`));
       }
@@ -12669,6 +14870,17 @@ async function handleUiRpc(msg) {
       let disabledAiExpectedObs = null;
       const nextCfg = await mutateKvConfig((latestCfg) => {
         const list = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
+        if (action === 'clear_pending_secrets') {
+          const pid = String(input.profileId || input.profile || '').trim();
+          const idx = list.findIndex((p) => p.id === pid);
+          if (idx < 0) {
+            throw new PluginError('PROFILE_NOT_FOUND', t(`未找到档案「${pid}」。`, `Profile '${pid}' not found.`), { profile: pid });
+          }
+          const copy = { ...list[idx] };
+          delete copy.pendingSecretsSync;
+          list[idx] = copy;
+          return { ...latestCfg, profiles: list };
+        }
         if (action === 'set_default') {
           const pid = String(input.profileId || input.profile || '').trim();
           const found = list.find((p) => p.id === pid);
@@ -12881,8 +15093,9 @@ async function handleUiRpc(msg) {
           draft.hybrid_mode_enabled = input.hybrid_mode_enabled;
         }
         if (input.hybrid_embedded_chat === 'hidden' || input.hybrid_embedded_chat === 'visible') {
-          if ((draft.hybrid_embedded_chat || 'hidden') !== input.hybrid_embedded_chat) changedKeys.push('hybrid_embedded_chat');
+          if ((draft.hybrid_embedded_chat || 'visible') !== input.hybrid_embedded_chat) changedKeys.push('hybrid_embedded_chat');
           draft.hybrid_embedded_chat = input.hybrid_embedded_chat;
+          draft.hybrid_embedded_chat_explicit = true;
         }
         if (typeof input.hybrid_compact_bar === 'boolean') {
           if ((draft.hybrid_compact_bar !== false) !== input.hybrid_compact_bar) changedKeys.push('hybrid_compact_bar');
@@ -13404,7 +15617,7 @@ async function handleUiRpc(msg) {
           auto_open_on_handoff: nextCfg.auto_open_on_handoff !== false,
           auto_overlay: nextCfg.auto_overlay !== false,
           hybrid_mode_enabled: nextCfg.hybrid_mode_enabled !== false,
-          hybrid_embedded_chat: nextCfg.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+          hybrid_embedded_chat: nextCfg.hybrid_embedded_chat === 'hidden' && nextCfg.hybrid_embedded_chat_explicit === true ? 'hidden' : 'visible',
           hybrid_compact_bar: nextCfg.hybrid_compact_bar !== false,
           global_ai: sanitizeGlobalAiConfig(nextCfg.global_ai),
           defaultProfileId: nextCfg.defaultProfileId || '',
@@ -13469,7 +15682,7 @@ async function handleUiRpc(msg) {
         ...(keyErrorCode ? { errorCode: keyErrorCode } : {}),
         ...(keyError ? { error: keyError } : {}),
         hybrid_mode_enabled: cfg.hybrid_mode_enabled !== false,
-        hybrid_embedded_chat: cfg.hybrid_embedded_chat === 'visible' ? 'visible' : 'hidden',
+        hybrid_embedded_chat: cfg.hybrid_embedded_chat === 'hidden' && cfg.hybrid_embedded_chat_explicit === true ? 'hidden' : 'visible',
         hybrid_compact_bar: cfg.hybrid_compact_bar !== false,
         global_ai: sanitizeGlobalAiConfig(cfg.global_ai),
       });
@@ -14351,6 +16564,9 @@ async function handleUiRpc(msg) {
         {
           profile: params?.profile,
           repo: params?.repo,
+          owner: params?.owner,
+          createNew: params?.createNew,
+          autoBootstrap: params?.autoBootstrap,
           backend: params?.backend,
           branch: params?.branch,
           resolution: params?.resolution,
@@ -14360,7 +16576,7 @@ async function handleUiRpc(msg) {
           waitSeconds: params?.waitSeconds,
           openViewer: params?.openViewer !== false,
         },
-        {},
+        rpcCtx,
       );
       reply(true, result);
       return;
@@ -14376,7 +16592,7 @@ async function handleUiRpc(msg) {
           branch: params?.branch,
           openInSidebar: true,
         },
-        {},
+        rpcCtx,
       );
       reply(true, result);
       return;
@@ -14454,6 +16670,11 @@ async function handleUiRpc(msg) {
       return;
     }
 
+    if (method === 'ui/get_boot_logs') {
+      reply(true, getBootLogSnapshot(params?.profile || ''));
+      return;
+    }
+
     reply(false, `Unknown UI RPC method: ${method}`, { errorCode: 'UNKNOWN_METHOD' });
   } catch (err) {
     const errorCode = err instanceof PluginError ? err.code : (typeof err?.code === 'string' ? err.code : '');
@@ -14513,8 +16734,11 @@ cindy.onHostMessage(async (msg) => {
   const callId = msg.callId;
   const args = msg.args && typeof msg.args === 'object' ? msg.args : {};
   const sessionCtx = args.session_context && typeof args.session_context === 'object' ? args.session_context : null;
-  const sessionId = sessionCtx?.session_id || undefined;
-  const ctx = { callId, sessionId, sessionCtx };
+  const uiSessionId = typeof args.cindy_ui?.sessionId === 'string' && args.cindy_ui.sessionId.trim() ? args.cindy_ui.sessionId.trim() : undefined;
+  const msgSessionId = typeof msg.sessionId === 'string' && msg.sessionId.trim() ? msg.sessionId.trim() : undefined;
+  const sessionId = sessionCtx?.session_id || uiSessionId || msgSessionId || undefined;
+  const mobilePageId = typeof msg.mobilePageId === 'string' && msg.mobilePageId.trim() ? msg.mobilePageId.trim() : undefined;
+  const ctx = { callId, sessionId, sessionCtx, ...(mobilePageId ? { mobilePageId } : {}) };
 
   const isAppUiTool = msg.tool === 'clouddive_ui_state' || msg.tool === 'clouddive_ui_action';
 

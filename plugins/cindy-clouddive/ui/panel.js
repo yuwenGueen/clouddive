@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Panel v0.5.13 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
+// CloudDive Cindy Plugin Panel v0.6.0 — 3-Step Consumer Onboarding, Hybrid AI & Workbench
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const CHANNEL_NAME = shared.CHANNEL_NAME || 'clouddive-plugin-v1';
@@ -45,10 +45,10 @@
       tab_workbench: '工作台',
       tab_create: '新建',
       tab_prefs: '偏好',
-      sec_url_bar: '远程浏览器网址直达',
-      url_bar_hint: '休眠时自动唤醒',
-      ph_url: '输入网址回车直达（如 github.com）',
-      ph_url_empty: '请先在 3 步引导中接入或新建私有仓',
+      sec_url_bar: '网址直达',
+      url_bar_hint: '休眠自动唤醒',
+      ph_url: '输入网址回车直开（如 github.com）',
+      ph_url_empty: '先完成上方配置就能用',
       btn_go: '直达',
       btn_going: '打开中…',
       sec_resolution: '快捷分辨率',
@@ -78,12 +78,12 @@
       btn_update_token: '更新令牌',
       btn_updating: '更新中…',
       // 3-Step Consumer Onboarding
-      step1_title: '选择云端后端',
+      step1_title: '选择平台',
       badge_recommended: '推荐',
       backend_cnb_sub: '国内直连 · 免费算力',
       backend_gh_sub: '海外网络 · 免费额度',
-      step2_title: '连接账号令牌',
-      step2_reuse_hint: '保存一次 · 默认复用',
+      step2_title: '贴 1 个令牌',
+      step2_reuse_hint: '存一次，以后自动用',
       btn_rotate_token: '更换令牌',
       btn_use_pat_instead: '改用备用 PAT',
       btn_rotate_pat: '更换 PAT',
@@ -141,14 +141,14 @@
       pill_ai_key_set: '已存本机密钥',
       pill_ai_key_unset: '未设密钥',
       pill_ai_key_cnb: 'CNB 内置免密',
-      pref_hybrid_mode: '宿主半云模式（Hybrid）',
-      pref_hybrid_mode_sub: '密钥留本机、锁定云端不写模型密钥；关闭可切回纯云',
-      pref_hybrid_hide_chat: '隐藏云端内置聊天框（防套娃）',
-      pref_hybrid_hide_chat_sub: '释放 100% 桌面画布；关闭即可随时呼出云端对话',
+      pref_hybrid_mode: '半云模式',
+      pref_hybrid_mode_sub: '密钥只留本机，不写进云端仓库',
+      pref_hybrid_hide_chat: '隐藏云端内置聊天栏',
+      pref_hybrid_hide_chat_sub: '留出完整云桌面画面',
       pref_hybrid_compact_bar: '精简云端顶栏',
-      pref_hybrid_compact_bar_sub: '保留地址栏、标签、分辨率与交还，收起冗余外层控件',
-      pref_global_ai_enabled: '全局 AI 模型开机内存热注入',
-      pref_global_ai_sub: '仅加密存本机 vaults/default/secrets.enc，绝不写云仓',
+      pref_hybrid_compact_bar_sub: '只保留地址栏、标签和交还按钮',
+      pref_global_ai_enabled: '开机自动注入全局 AI 模型',
+      pref_global_ai_sub: '密钥仅加密存在本机，不写云仓',
       sec_ai_adv: '可选：自定义 Base URL / 视觉模型 / 开机注入开关',
       pref_ai_inject_boot: '唤醒就绪后自动内存注入',
       btn_save_ai: '保存模型配置',
@@ -165,16 +165,17 @@
       btn_close: '关闭',
       ph_cnb_token: '粘贴 CNB_TOKEN',
       btn_connect_cnb: '保存并连接 CNB',
-      inline_gh_title: '连接 GitHub 访问令牌 (PAT)',
-      inline_gh_hint: '未检测到本机 gh 登录。勾选 repo 与 codespace 权限粘贴后即可自动拉取仓库（也可先在终端运行 gh auth login 后点重新检测）。仅写入 Cindy 加密保险库。',
+      inline_gh_title: '连接 GitHub 令牌 (PAT)',
+      inline_gh_hint: '未登录本机 gh 时，贴一个含 repo、codespace 权限的 PAT 即可。',
       ph_gh_token: '粘贴 ghp_... 或 github_pat_...',
       btn_connect_gh: '保存并连接 GitHub',
       btn_saving_secret: '连接中…',
       btn_save: '保存',
       link_cnb_token: '前往 CNB 创建令牌 ↗',
       link_gh_token: '前往 GitHub 创建 PAT ↗',
-      vault_iso_toggle: '为该档案新开局部独立 Vault / 使用独立账号',
-      vault_iso_sub: '默认关闭 = 复用全局默认令牌；开启 = 独立目录与独立密钥，多账号彻底不串号',
+      vault_iso_summary: '高级选项：多账号隔离（通常不用管）',
+      vault_iso_toggle: '启用多账号隔离',
+      vault_iso_sub: '关闭 = 用默认账号；开启 = 单独存密钥，不串号',
       f_vault_scope: '局部 Vault 域名称',
       f_vault_provider: '独立 Vault 提供方',
       opt_vault_enc: '本地独立加密 Vault（AES-256-GCM，推荐）',
@@ -186,7 +187,7 @@
       btn_discovering_iso: '正在用独立令牌拉取…',
       f_vault_endpoint: '回环 Vault 服务地址',
       f_vault_token_env: '鉴权令牌环境变量名（可选）',
-      step3_title: '选择或新建私有仓',
+      step3_title: '选已有仓或新建',
       btn_refresh_repos: '刷新列表',
       mode_attach: '接入已有仓库',
       mode_create: '新建私有仓',
@@ -208,31 +209,30 @@
       badge_other_priv: '私有仓',
       attach_already_bound_msg: (id) => `该仓库已绑定到档案「${id}」，无需重复建档。`,
       btn_switch_bound: '切换到该档案',
-      f_secret_adoption: '密钥续接方式',
-      f_user_api_token: '粘贴该仓原有 CLOUDDIVE_API_TOKEN',
-      ph_user_api_token: '至少 16 位；仅写入本地保险库，不改远端',
-      attach_inspecting: '正在核验私有仓属性与远端密钥指纹…',
-      attach_cnb_matched: (fp) => `✓ 远端密钥与本地全局网关口令一致（指纹 ${fp}），将直接无损绑定（不改 .cnb.yml 与远端密钥）。`,
-      attach_cnb_mismatch: (fp, hasAk) =>
-        `检测到远端已有密钥（网关指纹 ${fp || '已有'}${hasAk ? ' · 含加密存档密钥' : ''}），默认推荐「独立 Vault 无损承接」，不断连运行中实例且不改动远端！`,
-      attach_cnb_no_remote_sec: '未在远端密钥仓找到对应密钥文件，接入时将补充写入密钥（绝不覆盖 .cnb.yml）。',
+      f_secret_adoption: '密码接入方式',
+      f_user_api_token: '粘贴原连接密码（CLOUDDIVE_API_TOKEN）',
+      ph_user_api_token: '至少 16 位，仅存本机，不改原仓',
+      attach_inspecting: '正在检查仓库配置与密码状态…',
+      attach_cnb_matched: () => '密码与本机一致，直接接入就能用（不改原仓）。',
+      attach_cnb_mismatch: () => '已读到原仓密码，推荐直接自动接管，不改原仓也不会断开运行中云电脑。',
+      attach_cnb_no_remote_sec: '远端还没有写入连接密码，接入时会自动补写（不动启动配置和存档密钥）。',
       attach_gh_info: (hasLocal) =>
         hasLocal
-          ? 'GitHub Codespaces Secrets 只写不可读。本地已有网关口令，可直接沿用绑定，或选择下方其他安全续接方式（绝不覆盖 .devcontainer 与存档密钥）。'
-          : 'GitHub Codespaces Secrets 只写不可读。请粘贴该仓原有 CLOUDDIVE_API_TOKEN，或选择仅同步新网关口令（不动已有存档密钥）。',
-      opt_adopt_inherit: '直接沿用全局 Vault 无损绑定（指纹一致 · 推荐）',
-      opt_adopt_isolated: '独立 Vault 无损承接原密钥（推荐 · 不改远端/不断连）',
-      opt_adopt_sync_api: '仅同步本地全局网关口令到远端（保留存档密钥不动）',
-      opt_adopt_user_tok: '手动粘贴该仓原有 CLOUDDIVE_API_TOKEN（不改远端）',
-      opt_gh_reuse: '沿用本地已保存网关口令直接绑定（不改远端）',
-      opt_gh_user_tok: '粘贴该仓原有 CLOUDDIVE_API_TOKEN（不改远端）',
-      opt_gh_sync_api: '重新生成并仅同步 CLOUDDIVE_API_TOKEN（不动存档密钥）',
-      hint_adopt_isolated: '零破坏：在本地 Worker 进程内把远端原密钥直接加密存入独立 Vault，明文不离 Worker，不影响 CLI、其他设备或运行中实例。',
-      hint_adopt_sync_api: '保留远端 CLOUDDIVE_ARCHIVE_KEY 绝对不动（历史加密存档不受影响）；若该仓当前正在运行，新网关口令将在下次重启后生效。',
-      hint_adopt_user_tok: '将你粘贴的原网关口令写入本地保险库后直接绑定，不改动远端任何文件或密钥。',
-      hint_adopt_inherit: '远端与本地口令完全匹配，直接绑定档案即可立即使用。',
-      hint_gh_reuse: '直接绑定档案并沿用本地已保存的 CLOUDDIVE_API_TOKEN，不修改远端任何配置或 Secrets。',
-      hint_gh_sync_api: '仅更新 GitHub Codespaces 的 CLOUDDIVE_API_TOKEN（绝不盲覆已有 CLOUDDIVE_ARCHIVE_KEY）；运行中 Codespace 下次重启生效。',
+          ? 'GitHub 不支持读回已存密码，可直接用本机密码接入，或粘贴该仓原密码（不改原仓）。'
+          : 'GitHub 不支持读回已存密码，请粘贴该仓原连接密码，或只更新连接密码（不动存档密钥）。',
+      opt_adopt_inherit: '直接接入（密码一致 · 推荐）',
+      opt_adopt_isolated: '自动接管原密码（推荐 · 不改原仓）',
+      opt_adopt_sync_api: '用本机密码更新连接口令（不动存档密钥）',
+      opt_adopt_user_tok: '手动粘贴原连接密码（不改原仓）',
+      opt_gh_reuse: '直接用本机已存密码接入（不改原仓）',
+      opt_gh_user_tok: '手动粘贴原连接密码（不改原仓）',
+      opt_gh_sync_api: '只更新连接密码（不动存档密钥）',
+      hint_adopt_isolated: '自动把原仓密码加密存到本档案，不改原仓，也不影响其他设备或运行中云电脑。',
+      hint_adopt_sync_api: '只更新连接密码，保留原存档密钥不动；运行中的实例下次重启生效。',
+      hint_adopt_user_tok: '把你粘贴的原密码存到本机后直接接入，不改动原仓任何内容。',
+      hint_adopt_inherit: '密码一致，直接接入就能打开云电脑，不会改动原仓。',
+      hint_gh_reuse: '直接用本机已存密码绑定，不改动远端配置和密钥。',
+      hint_gh_sync_api: '只更新连接密码，保留原存档密钥不动；运行中的实例下次重启生效。',
       attach_empty_warn: '该私有仓尚未包含 CloudDive 启动模板，接入时将自动写入配置并同步密钥（严禁公开仓）。',
       btn_attach_submit: '一键安全接入',
       btn_attach_init_submit: '初始化模板并接入',
@@ -242,6 +242,7 @@
       btn_discover: '识别',
       btn_discovering: '识别中…',
       f_repo: '私有仓名称',
+      btn_repo_ts: '按时间生成',
       f_profile: '档案 ID',
       f_cpus: 'CPU 核数',
       f_resolution: '默认分辨率',
@@ -345,10 +346,10 @@
       tab_workbench: 'Workbench',
       tab_create: 'New',
       tab_prefs: 'Prefs',
-      sec_url_bar: 'Remote Browser Direct URL',
+      sec_url_bar: 'Open URL',
       url_bar_hint: 'Auto-wakes if sleeping',
       ph_url: 'Enter URL & press Enter (e.g. github.com)',
-      ph_url_empty: 'Attach or create a private repo in 3-step setup first',
+      ph_url_empty: 'Complete setup above first',
       btn_go: 'Go',
       btn_going: 'Opening…',
       sec_resolution: 'Quick Resolution',
@@ -377,12 +378,12 @@
       ph_iso_token_update: 'Enter new token for this isolated scope',
       btn_update_token: 'Update Token',
       btn_updating: 'Updating…',
-      step1_title: 'Choose Cloud Backend',
+      step1_title: 'Choose Platform',
       badge_recommended: 'Recommended',
       backend_cnb_sub: 'Direct CN · Free compute',
       backend_gh_sub: 'Global · Free quota',
-      step2_title: 'Connect Account Token',
-      step2_reuse_hint: 'Save once · Reused by default',
+      step2_title: 'Connect Token',
+      step2_reuse_hint: 'Saved once',
       btn_rotate_token: 'Change Token',
       btn_use_pat_instead: 'Use Fallback PAT',
       btn_rotate_pat: 'Change PAT',
@@ -465,15 +466,16 @@
       ph_cnb_token: 'Paste CNB_TOKEN',
       btn_connect_cnb: 'Save & Connect CNB',
       inline_gh_title: 'Connect GitHub PAT',
-      inline_gh_hint: 'No local gh login found. Paste a PAT with repo & codespace scopes to load your repos (or run gh auth login and click Recheck). Saved only in Cindy Vault.',
+      inline_gh_hint: 'Paste a PAT with repo & codespace scopes if local gh is not signed in.',
       ph_gh_token: 'Paste ghp_... or github_pat_...',
       btn_connect_gh: 'Save & Connect GitHub',
       btn_saving_secret: 'Connecting…',
       btn_save: 'Save',
       link_cnb_token: 'Create CNB Token ↗',
       link_gh_token: 'Create GitHub PAT ↗',
-      vault_iso_toggle: 'Create isolated local Vault / separate account',
-      vault_iso_sub: 'Off = reuse global token; On = separate directory & keys with zero cross-account mixing',
+      vault_iso_summary: 'Advanced: Multi-account isolation (optional)',
+      vault_iso_toggle: 'Use a separate account',
+      vault_iso_sub: 'Off = reuse default token; On = keep keys separate',
       f_vault_scope: 'Isolated Vault Scope',
       f_vault_provider: 'Isolated Vault Provider',
       opt_vault_enc: 'Local Encrypted Vault (AES-256-GCM, Recommended)',
@@ -485,7 +487,7 @@
       btn_discovering_iso: 'Fetching with isolated token…',
       f_vault_endpoint: 'Loopback Vault Endpoint',
       f_vault_token_env: 'Auth Token Env Var (Optional)',
-      step3_title: 'Attach Existing or Create Private Repo',
+      step3_title: 'Pick or Create Repo',
       btn_refresh_repos: 'Refresh',
       mode_attach: 'Attach Existing',
       mode_create: 'Create New Private',
@@ -507,31 +509,30 @@
       badge_other_priv: 'Private Repo',
       attach_already_bound_msg: (id) => `Already bound to profile '${id}'.`,
       btn_switch_bound: 'Switch to Profile',
-      f_secret_adoption: 'Secret Adoption Mode',
-      f_user_api_token: 'Paste existing CLOUDDIVE_API_TOKEN',
-      ph_user_api_token: '>= 16 chars; stored locally only, remote untouched',
-      attach_inspecting: 'Checking private repo & remote secret fingerprint…',
-      attach_cnb_matched: (fp) => `✓ Remote secret matches your local global gateway token (fp ${fp}). Lossless bind with zero remote edits.`,
-      attach_cnb_mismatch: (fp, hasAk) =>
-        `Remote secrets detected (fp ${fp || 'set'}${hasAk ? ' · archive key intact' : ''}). Recommended: lossless isolated Vault adoption (zero remote edits, running desktops stay connected).`,
-      attach_cnb_no_remote_sec: 'Remote secrets file not found yet; attaching will sync secrets without modifying .cnb.yml.',
+      f_secret_adoption: 'Password Setup',
+      f_user_api_token: 'Paste existing gateway password (CLOUDDIVE_API_TOKEN)',
+      ph_user_api_token: '16+ chars, saved locally only, remote untouched',
+      attach_inspecting: 'Checking repo template and password status…',
+      attach_cnb_matched: () => 'Password matches your local saved one — ready to attach with zero remote edits.',
+      attach_cnb_mismatch: () => 'Found this repo’s existing password — auto-import it safely without touching remote or running desktops.',
+      attach_cnb_no_remote_sec: 'No connection password in remote secrets yet. Attaching will sync one without changing templates or archive key.',
       attach_gh_info: (hasLocal) =>
         hasLocal
-          ? 'GitHub Codespaces Secrets are write-only. Reuse your local gateway token directly, or pick another option below (never overwrites devcontainer or archive key).'
-          : 'GitHub Codespaces Secrets are write-only. Paste the repo’s existing CLOUDDIVE_API_TOKEN or sync a new API token only (archive key untouched).',
-      opt_adopt_inherit: 'Bind with Global Vault (Fingerprint Matched · Recommended)',
-      opt_adopt_isolated: 'Adopt into Isolated Vault (Recommended · Zero Remote Edits)',
-      opt_adopt_sync_api: 'Sync Global API Token Only (Keep Remote Archive Key)',
-      opt_adopt_user_tok: 'Paste Existing CLOUDDIVE_API_TOKEN (Remote Untouched)',
-      opt_gh_reuse: 'Reuse Local Gateway Token (Remote Untouched)',
-      opt_gh_user_tok: 'Paste Existing CLOUDDIVE_API_TOKEN (Remote Untouched)',
-      opt_gh_sync_api: 'Generate & Sync CLOUDDIVE_API_TOKEN Only (Keep Archive Key)',
-      hint_adopt_isolated: 'Zero disruption: Worker copies remote secrets directly into an isolated encrypted Vault (plaintext never leaves Worker; CLI & running desktops stay intact).',
-      hint_adopt_sync_api: 'Preserves remote CLOUDDIVE_ARCHIVE_KEY untouched so encrypted archives remain readable; running workspaces apply the new API token on next restart.',
-      hint_adopt_user_tok: 'Saves your existing gateway token locally and binds immediately without touching remote files or secrets.',
-      hint_adopt_inherit: 'Remote secret matches local global token — zero remote changes needed.',
-      hint_gh_reuse: 'Binds profile using your existing local CLOUDDIVE_API_TOKEN without changing remote configs or Secrets.',
-      hint_gh_sync_api: 'Updates only CLOUDDIVE_API_TOKEN in Codespaces Secrets (never blindly overwrites CLOUDDIVE_ARCHIVE_KEY).',
+          ? 'GitHub hides saved secrets. Reuse your local saved password or paste this repo’s password (remote untouched).'
+          : 'GitHub hides saved secrets. Paste this repo’s existing password or sync a new connection password only.',
+      opt_adopt_inherit: 'Attach directly (password matches · Recommended)',
+      opt_adopt_isolated: 'Auto-import existing password (Recommended · Remote untouched)',
+      opt_adopt_sync_api: 'Sync local password only (keeps archive key)',
+      opt_adopt_user_tok: 'Paste existing gateway password (remote untouched)',
+      opt_gh_reuse: 'Use local saved password (remote untouched)',
+      opt_gh_user_tok: 'Paste existing gateway password (remote untouched)',
+      opt_gh_sync_api: 'Sync connection password only (keeps archive key)',
+      hint_adopt_isolated: 'Imports the repo’s existing password into this profile’s encrypted vault with zero remote edits.',
+      hint_adopt_sync_api: 'Updates only the connection password while keeping your archive encryption key untouched.',
+      hint_adopt_user_tok: 'Saves your pasted password locally and attaches immediately with zero remote edits.',
+      hint_adopt_inherit: 'Password matches your local saved one — attach directly without changing remote.',
+      hint_gh_reuse: 'Reuses your local saved password without touching remote config or secrets.',
+      hint_gh_sync_api: 'Updates only the connection password while keeping your archive encryption key untouched.',
       attach_empty_warn: 'This private repo does not have CloudDive templates yet. Confirming will bootstrap templates and sync secrets (public repos refused).',
       btn_attach_submit: 'Attach Safely',
       btn_attach_init_submit: 'Initialize & Attach',
@@ -541,6 +542,7 @@
       btn_discover: 'Detect',
       btn_discovering: 'Detecting…',
       f_repo: 'Private Repo Name',
+      btn_repo_ts: 'Timestamp',
       f_profile: 'Profile ID',
       f_cpus: 'CPU Cores',
       f_resolution: 'Default Resolution',
@@ -641,7 +643,8 @@
   };
 
   // 3-step onboarding state
-  let wizardBackend = 'cnb'; // default CNB (recommended)
+  let wizardBackend = 'cnb'; // synced from kvState.default_backend until manually picked
+  let wizardBackendUserChosen = false;
   let wizardMode = 'create'; // 'attach' | 'create'
   let wizardModeUserChosen = false;
   let rotatingToken = false;
@@ -665,7 +668,7 @@
     profile_strategy: 'default',
     auto_overlay: true,
     hybrid_mode_enabled: true,
-    hybrid_embedded_chat: 'hidden',
+    hybrid_embedded_chat: 'visible',
     hybrid_compact_bar: true,
     global_ai: { enabled: false, provider: 'qwen', baseUrl: '', model: 'qwen-plus', visionModel: '', injectOnBoot: true },
     defaultProfileId: '',
@@ -739,7 +742,11 @@
     txt.textContent = text;
   }
 
-  function showPreviewHandoff(viewerUrl, navigatedUrl) {
+  function isMobileHost() {
+    return Boolean(typeof window !== 'undefined' && window.cindyMobile);
+  }
+
+  function showPreviewHandoff(viewerUrl, navigatedUrl, { mobileDirect = false } = {}) {
     const box = $('preview-box');
     const desc = $('preview-box-desc');
     const link = $('preview-box-link');
@@ -749,9 +756,15 @@
       box.hidden = true;
       return;
     }
-    desc.textContent = p.preview_host_not_ready(navigatedUrl || '');
+    desc.textContent = mobileDirect
+      ? (isZh()
+          ? (navigatedUrl ? `已定位至 ${navigatedUrl}，点下方可在 Safari / 浏览器横屏全屏操作。` : '云桌面已就绪，点下方可在 Safari / 浏览器横屏全屏操作。')
+          : (navigatedUrl ? `Navigated to ${navigatedUrl}. Open in Safari / external browser for landscape fullscreen.` : 'Desktop is ready. Open in Safari / external browser for landscape fullscreen.'))
+      : p.preview_host_not_ready(navigatedUrl || '');
     link.href = viewerUrl;
-    link.textContent = p.preview_link_label;
+    link.removeAttribute('target');
+    link.removeAttribute('rel');
+    link.textContent = mobileDirect ? (isZh() ? '在浏览器打开（推荐横屏）↗' : 'Open in Browser (Landscape) ↗') : p.preview_link_label;
     box.hidden = false;
   }
 
@@ -850,28 +863,45 @@
       }
       if (pane) pane.hidden = !active;
     }
+    try {
+      window.cindyMobile?.setNavigation?.(nextTab !== 'workbench');
+    } catch {}
     if (nextTab === 'create') {
       renderOnboarding();
       if (!Boolean($('init-vault-isolated')?.checked) && isGlobalCredReadyFor(wizardBackend) && !discoveryCache[wizardBackend] && !discoveryLoading) {
         void discoverAccountRepos({ backend: wizardBackend });
       }
+    } else if (nextTab === 'workbench') {
+      void bootLogCtrl?.syncFromBackend();
     } else if (nextTab === 'prefs' && pluginHomeStatus !== 'ready') {
       void refreshPluginHome();
     }
   }
 
-  function setWizardBackend(nextBackend, { triggerDiscover = true } = {}) {
+  function syncWizardBackendFromDefault() {
+    if (!wizardBackendUserChosen) {
+      wizardBackend = kvState.default_backend === 'github' ? 'github' : 'cnb';
+      const hiddenEl = $('init-backend');
+      if (hiddenEl) hiddenEl.value = wizardBackend;
+    }
+    return wizardBackend;
+  }
+
+  function setWizardBackend(nextBackend, { triggerDiscover = true, user = true } = {}) {
     const b = nextBackend === 'github' ? 'github' : 'cnb';
+    if (user) wizardBackendUserChosen = true;
     wizardBackend = b;
     rotatingToken = false;
     wizardModeUserChosen = false;
     attachOwnerFilter = '';
     selectedAttachSlug = '';
     selectedInspectResult = null;
+    resetAttachSelectionUi();
     discoveryError = '';
     const hiddenEl = $('init-backend');
     if (hiddenEl) hiddenEl.value = b;
 
+    renderHero();
     renderOnboarding();
 
     const isIso = Boolean($('init-vault-isolated')?.checked);
@@ -897,6 +927,7 @@
     }
     if (attachPane) attachPane.hidden = wizardMode !== 'attach';
     if (createPane) createPane.hidden = wizardMode !== 'create';
+    if (wizardMode === 'create') applyInitTimestampRepoName();
     syncWizardVaultScopeDefault();
     syncAttachAiOverrideUi();
   }
@@ -982,9 +1013,11 @@
       }
       if (restartStrip) restartStrip.hidden = true;
       if (primaryBtn) {
+        const effBackend = syncWizardBackendFromDefault();
+        const credReady = isGlobalCredReadyFor(effBackend);
         primaryBtn.className = 'cd-btn cd-btn-primary';
-        primaryBtn.textContent = p.btn_init_now;
-        primaryBtn.dataset.action = 'goto-init';
+        primaryBtn.textContent = credReady ? (isZh() ? '一键启动云桌面' : 'One-Click Launch') : p.btn_init_now;
+        primaryBtn.dataset.action = credReady ? 'quick-up' : 'goto-init';
         primaryBtn.disabled = false;
       }
       if (secondaryBtn) {
@@ -1107,6 +1140,7 @@
         if (archDrawer) archDrawer.hidden = true;
         hidePreviewHandoff();
         renderAll();
+        void bootLogCtrl.syncFromBackend(item.id);
       });
       strip.appendChild(btn);
     }
@@ -1364,20 +1398,32 @@
     }
   }
 
+  let lastAttachUiState = null;
+
+  function resetAttachSelectionUi() {
+    lastAttachUiState = null;
+    const modeSel = $('attach-adoption-mode');
+    if (modeSel) {
+      modeSel.textContent = '';
+      modeSel.value = '';
+    }
+    const tokEl = $('attach-user-token');
+    if (tokEl) tokEl.value = '';
+    const tokWrap = $('attach-user-token-wrap');
+    if (tokWrap) tokWrap.hidden = true;
+    const hintEl = $('attach-adoption-hint');
+    if (hintEl) hintEl.textContent = '';
+    shared.renderAttachExtraBox($('attach-secret-link-box'), null);
+  }
+
   function renderAdoptionHint() {
-    const p = pack();
     const modeSel = $('attach-adoption-mode');
     const hintEl = $('attach-adoption-hint');
     const tokWrap = $('attach-user-token-wrap');
     if (!modeSel || !hintEl || !tokWrap) return;
     const val = modeSel.value;
     tokWrap.hidden = val !== 'user-supplied-token';
-    if (val === 'inherit-global') hintEl.textContent = p.hint_adopt_inherit;
-    else if (val === 'adopt-isolated') hintEl.textContent = p.hint_adopt_isolated;
-    else if (val === 'sync-api-token-only') hintEl.textContent = wizardBackend === 'github' ? p.hint_gh_sync_api : p.hint_adopt_sync_api;
-    else if (val === 'user-supplied-token') hintEl.textContent = p.hint_adopt_user_tok;
-    else if (val === 'reuse-local') hintEl.textContent = p.hint_gh_reuse;
-    else hintEl.textContent = '';
+    hintEl.textContent = lastAttachUiState?.hintsByMode?.[val] || '';
   }
 
   function renderAttachConfirmBox() {
@@ -1390,6 +1436,7 @@
 
     if (!repo) {
       form.hidden = true;
+      shared.renderAttachExtraBox($('attach-secret-link-box'), null);
       return;
     }
     form.hidden = false;
@@ -1412,20 +1459,23 @@
 
     const cdBox = $('attach-clouddive-box');
     const emptyBox = $('attach-empty-repo-box');
+    const selectWrap = $('attach-adoption-select-wrap');
+    const tokWrap = $('attach-user-token-wrap');
+    const linkBox = $('attach-secret-link-box');
+    const hintEl = $('attach-adoption-hint');
     const submitBtn = $('btn-attach-submit');
     const isIso = Boolean($('init-vault-isolated')?.checked);
-    const effProbeState =
-      selectedInspectResult && selectedInspectResult.repo === repo.slug && selectedInspectResult.probeState
-        ? selectedInspectResult.probeState
-        : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
-    const effProbeError =
-      (selectedInspectResult && selectedInspectResult.repo === repo.slug ? selectedInspectResult.probeError : '') ||
-      repo.probeError ||
-      '';
+    const effInspect = selectedInspectResult && selectedInspectResult.repo === repo.slug ? selectedInspectResult : null;
+    const effProbeState = effInspect?.probeState || repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+    const effProbeError = effInspect?.probeError || repo.probeError || '';
 
     if (selectedInspectLoading || effProbeState === 'unprobed') {
       if (cdBox) cdBox.hidden = false;
       if (emptyBox) emptyBox.hidden = true;
+      if (selectWrap) selectWrap.hidden = true;
+      if (tokWrap) tokWrap.hidden = true;
+      if (hintEl) hintEl.textContent = '';
+      shared.renderAttachExtraBox(linkBox, null);
       const statusEl = $('attach-inspect-status');
       if (statusEl) {
         statusEl.className = 'cd-adopt-status';
@@ -1441,12 +1491,16 @@
     if (effProbeState === 'probe_failed') {
       if (cdBox) cdBox.hidden = false;
       if (emptyBox) emptyBox.hidden = true;
+      if (selectWrap) selectWrap.hidden = true;
+      if (tokWrap) tokWrap.hidden = true;
+      if (hintEl) hintEl.textContent = '';
+      shared.renderAttachExtraBox(linkBox, null);
       const statusEl = $('attach-inspect-status');
       if (statusEl) {
         statusEl.className = 'cd-adopt-status is-warn';
         statusEl.textContent = isZh()
-          ? `探测仓库模板失败（${effProbeError || '网络/权限异常'}），为防覆盖已有配置或存档密钥已禁止当作空仓初始化；请点击刷新重试。`
-          : `Template probe failed (${effProbeError || 'network/auth error'}). Refusing to initialize as empty; retry refresh.`;
+          ? `检查仓库配置失败（${effProbeError || '网络或权限异常'}），为防误改原仓已暂停接入，请点刷新重试。`
+          : `Template check failed (${effProbeError || 'network/auth error'}). Retry refresh before attaching.`;
       }
       if (submitBtn) {
         submitBtn.disabled = true;
@@ -1460,92 +1514,54 @@
     if (effProbeState !== 'confirmed_clouddive') {
       if (cdBox) cdBox.hidden = true;
       if (emptyBox) emptyBox.hidden = false;
+      const emptyMsgEl = $('attach-empty-repo-msg');
+      if (emptyMsgEl) {
+        const br = effInspect?.branch || repo.branch || '';
+        emptyMsgEl.textContent = isZh()
+          ? `该私有仓${br ? `（分支 ${br}）` : ''}暂未配置 CloudDive，继续接入会写入启动配置；如需全新隔离环境可切到「新建私有仓」。`
+          : `This private repo${br ? ` (branch ${br})` : ''} has no CloudDive config yet. Continuing will write startup files, or switch to "Create New Private" for a fresh repo.`;
+      }
+      shared.renderAttachExtraBox(linkBox, null);
       if (submitBtn) submitBtn.textContent = p.btn_attach_init_submit;
       return;
     }
 
     if (cdBox) cdBox.hidden = false;
     if (emptyBox) emptyBox.hidden = true;
+    if (selectWrap) selectWrap.hidden = false;
     if (submitBtn) submitBtn.textContent = p.btn_attach_submit;
 
     const statusEl = $('attach-inspect-status');
     const modeSel = $('attach-adoption-mode');
     if (!statusEl || !modeSel) return;
 
-    if (selectedInspectLoading) {
-      statusEl.className = 'cd-adopt-status';
-      statusEl.textContent = p.attach_inspecting;
-    }
+    const uiState = shared.deriveAttachSecretUiState(effInspect, {
+      backend: wizardBackend,
+      isIso,
+      localGatewayTokenPresent: Boolean(secretsStatus.clouddive_api_token?.saved),
+      zh: isZh(),
+    });
+    lastAttachUiState = uiState;
+
+    statusEl.className = `cd-adopt-status ${uiState.statusKind === 'ok' ? 'is-ok' : uiState.statusKind === 'warn' ? 'is-warn' : ''}`.trim();
+    statusEl.textContent = uiState.statusText;
 
     const prevSelectedMode = modeSel.value;
     modeSel.textContent = '';
-
-    if (wizardBackend === 'cnb') {
-      const secInsp = selectedInspectResult?.secretsInspect;
-      const matched = Boolean(!isIso && secInsp?.exists && secInsp?.hasApiToken && secInsp?.matchesLocalGatewayToken);
-      if (!selectedInspectLoading) {
-        if (matched) {
-          statusEl.className = 'cd-adopt-status is-ok';
-          statusEl.textContent = p.attach_cnb_matched(secInsp.apiTokenFingerprint || '');
-        } else if (secInsp && !secInsp.exists) {
-          statusEl.className = 'cd-adopt-status is-warn';
-          statusEl.textContent = p.attach_cnb_no_remote_sec;
-        } else {
-          statusEl.className = 'cd-adopt-status is-warn';
-          statusEl.textContent = p.attach_cnb_mismatch(secInsp?.apiTokenFingerprint || '', Boolean(secInsp?.hasArchiveKey));
-        }
-      }
-
-      const opts = [];
-      if (matched) {
-        opts.push(['inherit-global', p.opt_adopt_inherit]);
-      }
-      opts.push(['adopt-isolated', p.opt_adopt_isolated]);
-      if (!isIso) {
-        opts.push(['sync-api-token-only', p.opt_adopt_sync_api]);
-      }
-      opts.push(['user-supplied-token', p.opt_adopt_user_tok]);
-
-      for (const [val, label] of opts) {
-        const opt = document.createElement('option');
-        opt.value = val;
-        opt.textContent = label;
-        modeSel.appendChild(opt);
-      }
-      if (prevSelectedMode && opts.some(([v]) => v === prevSelectedMode)) {
-        modeSel.value = prevSelectedMode;
-      } else {
-        modeSel.value = matched ? 'inherit-global' : 'adopt-isolated';
-      }
-    } else {
-      const hasLocalGw = Boolean(
-        selectedInspectResult?.localGatewayTokenPresent !== undefined
-          ? selectedInspectResult.localGatewayTokenPresent
-          : secretsStatus.clouddive_api_token?.saved,
-      );
-      if (!selectedInspectLoading) {
-        statusEl.className = `cd-adopt-status ${hasLocalGw ? 'is-ok' : 'is-warn'}`;
-        statusEl.textContent = p.attach_gh_info(hasLocalGw);
-      }
-      const opts = [];
-      if (!isIso && hasLocalGw) {
-        opts.push(['reuse-local', p.opt_gh_reuse]);
-      }
-      opts.push(['user-supplied-token', p.opt_gh_user_tok]);
-      opts.push(['sync-api-token-only', p.opt_gh_sync_api]);
-      for (const [val, label] of opts) {
-        const opt = document.createElement('option');
-        opt.value = val;
-        opt.textContent = label;
-        modeSel.appendChild(opt);
-      }
-      if (prevSelectedMode && opts.some(([v]) => v === prevSelectedMode)) {
-        modeSel.value = prevSelectedMode;
-      } else {
-        modeSel.value = !isIso && hasLocalGw ? 'reuse-local' : 'user-supplied-token';
-      }
+    for (const [val, label] of uiState.options) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = label;
+      modeSel.appendChild(opt);
     }
+    modeSel.value =
+      prevSelectedMode && uiState.options.some(([v]) => v === prevSelectedMode)
+        ? prevSelectedMode
+        : uiState.defaultMode;
 
+    shared.renderAttachExtraBox(linkBox, uiState, {
+      onSwitchToCreate: () => setWizardMode('create', { user: true }),
+    });
     renderAdoptionHint();
   }
 
@@ -1714,10 +1730,14 @@
           btn.appendChild(top);
 
           const metaParts = [];
-          if (repo.detected?.cpus) metaParts.push(`${repo.detected.cpus}${isZh() ? '核' : 'c'}`);
-          if (repo.detected?.resolution) metaParts.push(repo.detected.resolution.replace('x', '×'));
-          if (repo.detected?.secretsFile) metaParts.push(`secrets: ${repo.detected.secretsFile}`);
-          if (metaParts.length === 0 && repo.description) metaParts.push(repo.description);
+          if (pState === 'confirmed_clouddive' && repo.detected) {
+            if (repo.detected.cpus) metaParts.push(`${repo.detected.cpus}${isZh() ? '核' : 'c'}`);
+            if (repo.detected.resolution) metaParts.push(repo.detected.resolution.replace('x', '×'));
+            if (repo.detected.secretsFile) metaParts.push(`secrets: ${repo.detected.secretsFile}`);
+          } else {
+            if (repo.description) metaParts.push(repo.description);
+            else if (repo.branch) metaParts.push(`${isZh() ? '分支' : 'branch'} ${repo.branch}`);
+          }
           if (metaParts.length > 0) {
             const meta = document.createElement('div');
             meta.className = 'cd-repo-meta';
@@ -1741,15 +1761,12 @@
     if (!repo) return;
     selectedAttachSlug = repo.slug;
     selectedInspectResult = null;
+    resetAttachSelectionUi();
     const pidEl = $('attach-profile-id');
     if (pidEl) {
       pidEl.value = deriveUniqueProfileId(wizardBackend, repo.slug || repo.name);
     }
     syncWizardVaultScopeDefault();
-    const modeSel = $('attach-adoption-mode');
-    if (modeSel) modeSel.value = '';
-    const tokEl = $('attach-user-token');
-    if (tokEl) tokEl.value = '';
 
     renderStep3Repos();
 
@@ -1766,14 +1783,18 @@
     try {
       const isIso = Boolean($('init-vault-isolated')?.checked);
       const isoTok = isIso ? String($('init-vault-token')?.value || '').trim() : '';
+      const confirmedBranch =
+        (repo.probeState === 'confirmed_clouddive' || repo.probeState === 'confirmed_empty') && repo.branch
+          ? repo.branch
+          : '';
       const res = await rpcCall(
         'ui/inspect_existing_repo',
         {
           backend: wizardBackend,
           repo: repo.slug,
-          ...(repo.branch ? { branch: repo.branch } : {}),
-          ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
-          ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
+          ...(confirmedBranch ? { branch: confirmedBranch } : {}),
+          ...(repo.probeState === 'confirmed_clouddive' && repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
+          ...(repo.probeState === 'confirmed_clouddive' && repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
           ...(isoTok ? { ephemeralToken: isoTok } : {}),
         },
         35000,
@@ -1785,7 +1806,7 @@
         repo.isCloudDive = Boolean(res.isCloudDive);
         repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
         repo.probeError = res.probeError || '';
-        if (res.detected) repo.detected = res.detected;
+        repo.detected = repo.probeState === 'confirmed_clouddive' ? (res.detected || null) : null;
       }
     } catch (err) {
       if (!inspectGuard.isCurrent(seq)) return;
@@ -1925,7 +1946,7 @@
     if (hm) hm.checked = hybridOn;
     const hc = $('pref-hybrid-hide-chat');
     if (hc) {
-      hc.checked = kvState.hybrid_embedded_chat !== 'visible';
+      hc.checked = kvState.hybrid_embedded_chat === 'hidden';
       hc.disabled = !hybridOn;
     }
     const hb = $('pref-hybrid-compact-bar');
@@ -2164,6 +2185,7 @@
     if (!selectedProfileId || !kvState.profiles.some((x) => x.id === selectedProfileId)) {
       selectedProfileId = kvState.defaultProfileId || kvState.profiles[0]?.id || '';
     }
+    syncWizardBackendFromDefault();
     // 0-profile auto-entry into 3-step onboarding flow!
     if (kvState.profiles.length === 0 && !userSelectedTabManually && activeTab !== 'create') {
       setTab('create', { auto: true });
@@ -2175,6 +2197,7 @@
     const next = await shared.fetchSecretsStatus();
     if (!next) return;
     secretsStatus = next;
+    renderHero();
     renderOnboarding();
   }
 
@@ -2268,7 +2291,7 @@
     const p = pack();
     if (res && res.previewOpened === false) {
       if (res.viewerUrl) {
-        showPreviewHandoff(res.viewerUrl, navigatedUrl);
+        showPreviewHandoff(res.viewerUrl, navigatedUrl, { mobileDirect: isMobileHost() });
         showNotice('', '');
         return;
       }
@@ -2276,7 +2299,11 @@
       showNotice(res.previewMessage || p.preview_host_not_ready(navigatedUrl), 'warn');
       return;
     }
-    hidePreviewHandoff();
+    if (isMobileHost() && res && res.viewerUrl) {
+      showPreviewHandoff(res.viewerUrl, navigatedUrl, { mobileDirect: true });
+    } else {
+      hidePreviewHandoff();
+    }
     if (navigatedUrl) showNotice(p.msg_browsed(profileLabel, navigatedUrl), 'ok');
     else showNotice(p.msg_opened(profileLabel), 'ok');
   }
@@ -2397,6 +2424,9 @@
       if (pendingPrefWrites <= 1 && res?.preferences) {
         kvState = { ...kvState, ...res.preferences };
       }
+      if ('default_backend' in patch || res?.preferences?.default_backend) {
+        syncWizardBackendFromDefault();
+      }
       if (res?.specSync?.restartRequired) {
         showPrefsToast(p.toast_spec_restart);
         void refreshStatuses();
@@ -2492,6 +2522,31 @@
       const p = pack();
       const prof = getActiveProfile();
 
+      if (action === 'quick-up') {
+        const effBackend = syncWizardBackendFromDefault();
+        btn.disabled = true;
+        btn.textContent = p.btn_waking;
+        try {
+          const res = await rpcCall(
+            'ui/up',
+            { backend: effBackend, autoBootstrap: true, openViewer: true },
+            240000,
+          );
+          if (res?.secretsStatus === 'pending_manual_sync' || res?.needsManualSecrets) {
+            showNotice(res.message || (isZh() ? '已建仓并保存档案，请先配置远端 Secrets 后再启动。' : 'Repo created; complete remote Secrets before booting.'), 'warn');
+          } else {
+            handlePreviewOutcome(res, res?.profile || res?.repo || 'CloudDive');
+          }
+          await refreshAll();
+          setTab('workbench');
+        } catch (err) {
+          showNotice(err instanceof Error ? err.message : String(err), err?.code === 'MULTIPLE_EXISTING_REPOS' || err?.code === 'CNB_OWNER_REQUIRED' ? 'warn' : 'err');
+          setTab('create');
+          renderHero();
+        }
+        return;
+      }
+
       if (action === 'goto-init') {
         setTab('create');
         const tokBox = wizardBackend === 'github' ? $('panel-gh-token-box') : $('panel-cnb-token-box');
@@ -2515,8 +2570,9 @@
       } else if (action === 'open-remote') {
         btn.textContent = p.btn_opening;
         try {
-          const res = await rpcCall('ui/open_viewer', { profile: prof.id }, 30000);
+          const res = await rpcCall('ui/open_viewer', { profile: prof.id }, 210000);
           handlePreviewOutcome(res, prof.label || prof.id);
+          if (res?.startedNew) await refreshStatuses();
         } catch (err) {
           showNotice(err instanceof Error ? err.message : String(err), 'err');
         } finally {
@@ -2791,7 +2847,23 @@
       }
     });
     $('init-vault-mode')?.addEventListener('change', renderStep1And2);
-    $('init-profile')?.addEventListener('input', renderStep1And2);
+    $('btn-init-repo-ts')?.addEventListener('click', () => {
+      initRepoNameUserEdited = false;
+      applyInitTimestampRepoName({ force: true });
+    });
+    $('init-repo')?.addEventListener('input', () => {
+      initRepoNameUserEdited = true;
+      const raw = String($('init-repo')?.value || '').trim();
+      const profEl = $('init-profile');
+      if (profEl && !initProfileIdUserEdited && raw) {
+        profEl.value = shared.deriveScopeSlug(raw);
+      }
+      renderStep1And2();
+    });
+    $('init-profile')?.addEventListener('input', () => {
+      initProfileIdUserEdited = true;
+      renderStep1And2();
+    });
     $('attach-profile-id')?.addEventListener('input', syncWizardVaultScopeDefault);
     $('attach-ai-override-mode')?.addEventListener('change', syncAttachAiOverrideUi);
     $('init-vault-scope')?.addEventListener('input', () => {
@@ -3165,6 +3237,9 @@
           const isoToggle = $('init-vault-isolated');
           if (isoToggle) isoToggle.checked = false;
           vaultScopeManuallyEdited = false;
+          initRepoNameUserEdited = false;
+          initProfileIdUserEdited = false;
+          applyInitTimestampRepoName({ force: true });
           discoveryCache[backend] = null;
           selectedProfileId = res?.profileId || profileId;
           await refreshAll();
@@ -3207,6 +3282,10 @@
       el.addEventListener('change', () => {
         const val = kind === 'bool' ? Boolean(el.checked) : kind === 'num' ? Number(el.value) || 4 : el.value;
         kvState[key] = val;
+        if (key === 'default_backend') {
+          syncWizardBackendFromDefault();
+          renderHero();
+        }
         if (key === 'hybrid_mode_enabled') syncPrefsForm();
         void savePreferencePatch({ [key]: val });
       });
@@ -3367,10 +3446,34 @@
     });
   }
 
+  let initRepoNameUserEdited = false;
+  let initProfileIdUserEdited = false;
+
+  function applyInitTimestampRepoName({ force = false } = {}) {
+    if (!force && initRepoNameUserEdited) return;
+    const repoEl = $('init-repo');
+    const profEl = $('init-profile');
+    const name = shared.generateTimestampRepoName();
+    if (repoEl) repoEl.value = name;
+    if (profEl && !initProfileIdUserEdited) {
+      profEl.value = name;
+    }
+    syncWizardVaultScopeDefault();
+  }
+
+  const bootLogCtrl = shared.createBootLogController({
+    containerId: 'boot-log-box',
+    isZh,
+    getActiveProfileId: () => getActiveProfile()?.id || '',
+    rpcCall,
+  });
+
   function handleChannelBroadcast(data) {
+    if (bootLogCtrl.handleBroadcast(data)) return;
     if (data.type === 'locale-changed' && data.context) {
       locale = data.context.uiLocale || data.context.locale || locale;
       applyI18n();
+      bootLogCtrl.render();
       return;
     }
     if (data.type === 'vault-scopes-changed') {
@@ -3384,6 +3487,20 @@
   }
 
   bindEvents();
+  try {
+    const mobileBridge = typeof window !== 'undefined' ? window.cindyMobile : null;
+    if (mobileBridge && typeof mobileBridge.onBack === 'function') {
+      const unsubBack = mobileBridge.onBack(() => {
+        if (activeTab !== 'workbench') {
+          setTab('workbench');
+        }
+      });
+      window.addEventListener?.('pagehide', () => {
+        try { unsubBack?.(); } catch {}
+      }, { once: true });
+    }
+  } catch {}
+  applyInitTimestampRepoName();
   void fetch('/wake').catch(() => {});
   void initLocale()
     .then(() => Promise.all([loadKv(), refreshSecrets()]))
@@ -3391,6 +3508,6 @@
       if (activeTab === 'create' && isGlobalCredReadyFor(wizardBackend) && !discoveryCache[wizardBackend]) {
         void discoverAccountRepos({ backend: wizardBackend });
       }
-      return Promise.all([refreshStatuses(), refreshPluginHome(), refreshGlobalAiStatus()]);
+      return Promise.all([refreshStatuses(), refreshPluginHome(), refreshGlobalAiStatus()]).then(() => bootLogCtrl.syncFromBackend());
     });
 })();

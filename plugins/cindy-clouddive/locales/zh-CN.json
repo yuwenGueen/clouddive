@@ -1,6 +1,6 @@
 {
   "name": "CloudDive 云桌面",
-  "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 私有仓接入、建仓初始化与登录交接。",
+  "description": "不用装命令行，在 Cindy 里直接打开专属云端 Linux 桌面和浏览器，支持 CNB / GitHub 私有仓一键开机与扫码接管。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "panel": {
     "title": "CloudDive 云桌面"
@@ -11,42 +11,42 @@
   "network": {
     "secrets": {
       "cnb_token": {
-        "label": "CNB 访问令牌 (CNB_TOKEN)",
-        "hint": "在 cnb.cool/profile/token 创建：到期选永久有效、资源范围选「全部」，下方授权范围每行把最右边一列点满即可（介意删除可跳过 *-delete 项）。"
+        "label": "CNB 访问令牌",
+        "hint": "在 cnb.cool/profile/token 创建：资源选「全部」，权限每行最右点满（可跳过 *-delete）。"
       },
       "github_token": {
-        "label": "GitHub 凭证（仅 GitHub 后端使用，优先复用本机 gh）",
-        "hint": "仅在使用 GitHub Codespaces 后端时需要（使用 CNB 后端请留空，且勿触发 GitHub 登录）。本机已登录 gh CLI 时自动复用；未登录时可在折叠区填入含 repo 与 codespace 权限的备用 PAT。"
+        "label": "GitHub 凭证（仅 GitHub 需要）",
+        "hint": "用 CNB 请留空。用 GitHub 自动复用本机 gh 登录，也可填含 repo 和 codespace 权限的 PAT。"
       },
       "clouddive_api_token": {
-        "label": "CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)",
-        "hint": "与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（至少 16 位），用于鉴权访问云桌面网关。"
+        "label": "云桌面网关口令",
+        "hint": "连接云桌面的口令（至少 16 位），首次开机可自动生成。"
       }
     }
   },
   "node": {
     "secretBindings": {
       "cnb_git_token": {
-        "label": "CNB Git 同步令牌（建仓与改配）",
-        "hint": "在设置页保存 CNB 访问令牌时自动同步写入，仅用于私有仓初始化、密钥同步与调整 .cnb.yml 核数。"
+        "label": "CNB 同步令牌",
+        "hint": "保存 CNB 令牌时自动同步，用于建仓与调整配置。"
       },
       "gateway_sync_token": {
-        "label": "网关口令同步副本 (CLOUDDIVE_API_TOKEN)",
-        "hint": "在设置页保存或生成网关口令时自动同步写入，仅用于一键初始化向私有仓同步 CLOUDDIVE_API_TOKEN。"
+        "label": "网关口令同步副本",
+        "hint": "保存网关口令时自动同步，用于初始化私有仓密钥。"
       },
       "archive_key": {
-        "label": "加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)",
-        "hint": "用于加密云桌面持久化快照，一键初始化时自动生成并同步至私有仓密钥（不会覆盖已有不同密钥）。"
+        "label": "加密存档密钥",
+        "hint": "加密云桌面存档，首次建仓自动生成，不会覆盖已有密钥。"
       },
       "github_sync_pat": {
         "label": "GitHub 备用 PAT 同步副本（可选）",
-        "hint": "仅在未使用本机 gh 登录且保存了备用 PAT 时，用于向 GitHub Codespaces 写入密钥。"
+        "hint": "未登录本机 gh 时，用于向 GitHub Codespaces 同步密钥。"
       }
     }
   },
   "tools": {
     "clouddive_up": {
-      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。"
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并在 Cindy 右侧栏展开 20fps 高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token。"
     },
     "clouddive_handoff": {
       "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。"

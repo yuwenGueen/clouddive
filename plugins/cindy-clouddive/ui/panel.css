@@ -1862,3 +1862,40 @@ body.is-scrolling::-webkit-scrollbar-thumb:hover {
   border-radius: 4px;
   background: rgba(128, 128, 128, 0.14);
 }
+
+.cd-attach-extra { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
+.cd-attach-extra-note { font-size: 11px; color: var(--text-secondary, rgba(128, 128, 128, 0.9)); line-height: 1.4; }
+.cd-boot-log { border-radius: 10px; border: 1px solid var(--border-default, rgba(128, 128, 128, 0.24)); background: var(--surface, rgba(128, 128, 128, 0.05)); padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; }
+.cd-boot-log.is-ok { border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.06); }
+.cd-boot-log.is-err { border-color: rgba(239, 68, 68, 0.42); background: rgba(239, 68, 68, 0.07); }
+.cd-boot-log-toggle { width: 100%; display: flex; align-items: center; gap: 7px; border: 0; background: transparent; color: inherit; font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; text-align: left; }
+.cd-boot-log-dot { width: 7px; height: 7px; border-radius: 999px; flex: 0 0 auto; background: #2563eb; }
+.cd-boot-log-dot.is-ok { background: #16a34a; }
+.cd-boot-log-dot.is-err { background: #dc2626; }
+.cd-boot-log-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.cd-boot-log-caret { flex: 0 0 auto; font-size: 11px; color: var(--text-secondary, rgba(128, 128, 128, 0.9)); }
+.cd-boot-log-lines { max-height: 160px; overflow-y: auto; border-radius: 7px; background: rgba(0, 0, 0, 0.05); padding: 6px 8px; display: flex; flex-direction: column; gap: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.4; }
+.cd-boot-log-line { display: flex; gap: 6px; word-break: break-word; }
+.cd-boot-log-line.is-err { color: #dc2626; }
+.cd-boot-log-line.is-warn { color: #d97706; }
+.cd-boot-log-line.is-ok { color: #16a34a; }
+.cd-boot-log-ts { flex: 0 0 auto; opacity: 0.65; }
+.cd-boot-log-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+
+@media (pointer: coarse), (max-width: 480px) {
+  .cd-panel {
+    padding: 12px 12px max(24px, env(safe-area-inset-bottom));
+    gap: 12px;
+  }
+  .cd-btn,
+  .cd-tab,
+  .cd-tile-btn,
+  .cd-preview-link {
+    min-height: 40px;
+  }
+  .cd-input,
+  .cd-select {
+    font-size: 16px;
+    min-height: 40px;
+  }
+}

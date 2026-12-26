@@ -1,6 +1,6 @@
 {
   "name": "CloudDive Desktop",
-  "description": "Zero-CLI on-demand persistent Linux cloud desktop and remote browser in Cindy's sidebar with CNB/GitHub private repo attach, repo initialization, and login handoff.",
+  "description": "Open your own cloud Linux desktop and browser right inside Cindy—no CLI needed. Supports one-step CNB/GitHub private repo setup and login handoff.",
   "whenToUse": "When the user wants a cloud browser to visit or sign into websites, drive Linux desktop apps, run isolated cloud shell commands, complete human QR/CAPTCHA handoffs, or manage CloudDive desktop instances.",
   "panel": {
     "title": "CloudDive Desktop"
@@ -11,42 +11,42 @@
   "network": {
     "secrets": {
       "cnb_token": {
-        "label": "CNB Access Token (CNB_TOKEN)",
-        "hint": "Create at cnb.cool/profile/token: choose never expire, \"All\" resources, and select the rightmost option on every permission row (skip *-delete if preferred)."
+        "label": "CNB Token",
+        "hint": "Create at cnb.cool/profile/token: choose \"All\" resources and pick the rightmost option on every row (skip *-delete if preferred)."
       },
       "github_token": {
-        "label": "GitHub Credentials (GitHub backend only; prefers local gh CLI)",
-        "hint": "Only needed for the GitHub Codespaces backend (leave unused for CNB and do not trigger GitHub sign-in). Reuses local gh CLI automatically, or paste a fallback PAT with repo and codespace scopes."
+        "label": "GitHub Credentials (GitHub only)",
+        "hint": "Leave blank for CNB. Reuses local gh login automatically, or paste a PAT with repo and codespace scopes."
       },
       "clouddive_api_token": {
-        "label": "CloudDive Gateway Token (CLOUDDIVE_API_TOKEN)",
-        "hint": "Must match the CLOUDDIVE_API_TOKEN secret (>=16 chars) configured in your private runner repository."
+        "label": "Gateway Token",
+        "hint": "Access token for your cloud desktop (16+ chars); auto-generated on first launch."
       }
     }
   },
   "node": {
     "secretBindings": {
       "cnb_git_token": {
-        "label": "CNB Git Sync Token (bootstrap & spec updates)",
-        "hint": "Automatically mirrored when saving your CNB Token in Settings; injected only for private repo bootstrap, secret sync, and .cnb.yml CPU/resolution patches."
+        "label": "CNB Sync Token",
+        "hint": "Mirrored automatically when saving your CNB token for repo setup and config updates."
       },
       "gateway_sync_token": {
-        "label": "Gateway Token Sync Copy (CLOUDDIVE_API_TOKEN)",
-        "hint": "Automatically mirrored when saving or generating your gateway token; injected only during one-click private repo secret sync."
+        "label": "Gateway Token Sync Copy",
+        "hint": "Mirrored automatically when saving your gateway token for repo secret sync."
       },
       "archive_key": {
-        "label": "Encrypted Archive Key (CLOUDDIVE_ARCHIVE_KEY)",
-        "hint": "Encrypts persistent cloud desktop snapshots. Generated and synced automatically during one-click setup without silently rotating existing keys."
+        "label": "Archive Encryption Key",
+        "hint": "Encrypts desktop snapshots. Generated automatically on first setup without overwriting existing keys."
       },
       "github_sync_pat": {
-        "label": "GitHub Fallback PAT Sync Copy (Optional)",
-        "hint": "Used only when writing GitHub Codespaces secrets without local gh CLI login."
+        "label": "GitHub Fallback PAT Copy (Optional)",
+        "hint": "Used to sync GitHub Codespaces secrets when local gh login is unavailable."
       }
     }
   },
   "tools": {
     "clouddive_up": {
-      "description": "Primary one-step entry point for opening, starting, connecting to, or viewing the cloud desktop (call directly without calling clouddive_status or clouddive_handoff first). Wakes or reuses a private CloudDive Linux cloud desktop on CNB or GitHub Codespaces, auto-aligns resolution and autoOverlay preference, and opens the 20fps HD stream in Cindy's sidebar. If unconfigured or missing CNB credentials, NEVER call connect_account (which opens a GitHub login dialog); direct the user to CloudDive Settings via get_settings_link(page='ghosts', query='CloudDive')."
+      "description": "Primary one-step entry point for opening, starting, connecting to, or viewing the cloud desktop (call directly without calling clouddive_status or clouddive_handoff first). Supports zero-profile one-step bootstrap: when no profile exists and profile is omitted, verifies target backend credentials, discovers and losslessly attaches an existing CloudDive private repo or creates a new private repo, and boots immediately. Wakes or reuses private CloudDive cloud desktops on CNB or GitHub Codespaces, auto-aligns resolution and autoOverlay, and opens the 20fps HD stream in Cindy's sidebar. If missing CNB credentials, NEVER call connect_account (which opens a GitHub login dialog); direct the user to CloudDive Settings via get_settings_link(page='ghosts', query='CloudDive')."
     },
     "clouddive_status": {
       "description": "Inspect running CloudDive workspaces, health, resolution, CPU, idle countdown, control owner, version drift, and saved profiles. Even with zero profiles configured, always returns redacted dual-backend & secret readiness (backends, secrets), independent pluginHome/Vault status, and zero-CLI nextStep guidance. NEVER call connect_account when configuring CNB."

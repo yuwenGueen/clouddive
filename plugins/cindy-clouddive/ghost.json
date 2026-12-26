@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "0.5.13",
-  "releaseNotes": "v0.5.13（唯一 P0 彻底解封 + 4 条 P1/P2 终极满分封板，严格 < 1.0.0，零新增权限）：\n1. 全入口基线固化与无条件连续 +1 校验：executeLockedInstanceSync 在调用方未提供 baselineMode/initialModeSnap（普通同步 syncRunningProfilesHybridAndAi 与偏好同步 ui/update_preferences）时，于首次撤销或模式写前复用单次 GET /runtime/mode（与双能力预检共用同一份响应、零重复请求）固化本轮不可变 immutableBaseline 与 expectedEpoch；缺 modeBootId 或非法 modeEpoch 立即同步锁存 writeAndInjectBlocked=true（BASELINE_MODE_MISSING）同时允许独立带围栏撤销与独立记账；对 opUp / 普通同步 / 偏好同步全部入口的每条非 stale 且 watermarkRecorded===true 回执无条件严格校验 (immutableBaseline.modeBootId, expectedEpoch + 1)，任意缺基线、首条跳步、两条间跳步、未递增或换 boot 均先同步锁存阻断后续模式写与注入，且继续完成其余有效义务独立带围栏撤销与记账。\n2. 最终 GET /kv 失败保留前序逐条错误：executeLockedInstanceSync 写模式/注入前最终重读 GET /kv 包裹 try/catch，失败时同步锁存 writeAndInjectBlocked=true、完整保留前序逐条记账错误并追加 KV_READ_FAILED，统一透传至外层 settlementErrors。\n3. 云模式仅 deleted B 结算后消除误报无 SN unrevokedOffline：running.length===0 时先完成 finalizeObligationInKv 结算，再按结算后实际剩余未核销义务与离线实例汇总 unrevokedOffline，已完整核销时不再残留空 SN 占位误触发“1 台离线未撤销”。\n4. 测试深度与进程回收强化：两轮核销与 409/503 模拟网关真实维护每台实例的 hostKeySource / hostKeyGen / hostInjectSeq 状态并严格校验撤销围栏请求体；跨进程锁测试 finally 中对已拉起子进程先 SIGTERM 短等再 SIGKILL 并 await 回收。权限集与上一版本完全一致，零新增权限。",
+  "version": "0.6.0",
+  "releaseNotes": "v0.6.0（零档案极速一步启动 + 简化渐进式配置 UI + 真实 api.cnb.cool 协议兼容，严格 < 1.0.0，零新增权限）：\n1. 真实 api.cnb.cool 5 处协议兼容：完整识别 CNB Secret 密钥仓（visibility_level=Secret / HTTP 403 errcode 7，抛出 CNB_SECRET_REPO_TOKEN_FORBIDDEN，未显式指定密钥仓时自动回退 <owner>/clouddive-secrets）；单分支精确剥离 refs/heads/ 前缀；支持 GET /<slug>/-/git/head 默认分支解析、CNB 空仓 200 {type:'empty'} 与完整 X-Cnb-Total / Link 分页枚举；兼容 CNB POST /{owner}/-/repos 空体 201 Created 只读回查与空分支核验；禁止 secretsRepo 与运行仓同名并严格校验根目录单层密钥文件名。\n2. clouddive_up 零档案极速一步启动：0 档案且未传 profile 时自动校验目标后端凭证（严禁跨后端切换、CNB 严禁调用 connect_account）、全量分页发现已有 CloudDive 私有仓（枚举/探测不全报 EXISTING_REPO_DISCOVERY_AMBIGUOUS，多仓报 MULTIPLE_EXISTING_REPOS，单仓 CNB 无损 adopt-isolated 接入并带 skipTemplateWrite 保护冷启动不改 .cnb.yml，0 仓或 createNew:true 自动按单令牌 prepare_isolated_new 建仓并立即开机）；GitHub 缺本地密钥自动建仓落盘 pendingSecretsSync 不留孤儿仓；ui/up 与工作台/面板同步接通一键零档案启动。\n3. 简化渐进式配置 UI：设置页首屏聚焦 3 步极简引导（选后端 → 贴令牌 → 识别已有仓或一键建仓），将低频专家项整洁折叠进 <details> 高级设置；工作台与面板 0 档案态新增一键启动云桌面与多仓/多组织交互选择。权限集与上一版本完全一致，零新增权限。",
   "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 私有仓接入、建仓初始化与登录交接。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
@@ -33,6 +33,13 @@
     "icon": "globe",
     "navIcon": "assets/nav.svg",
     "html": "ui/workspace.html"
+  },
+  "mobile": {
+    "channels": [
+      "clouddive-plugin-v1"
+    ],
+    "panel": "ui/panel.html",
+    "mainView": "ui/workspace.html"
   },
   "preview": {
     "hosts": [
@@ -107,8 +114,15 @@
         "label": "CNB Git 同步令牌（建仓与改配）",
         "methods": [
           "cnb/bootstrap_repo",
-          "cnb/sync_secrets",
-          "cnb/patch_spec"
+          "cnb/patch_spec",
+          "cnb/inspect_remote_secrets_global",
+          "cnb/inspect_remote_secrets_global_gateway",
+          "cnb/inspect_remote_secrets_global_archive",
+          "cnb/inspect_remote_secrets_global_both",
+          "cnb/adopt_remote_secrets_to_scope_global",
+          "cnb/prepare_isolated_new",
+          "cnb/sync_secrets_api_only",
+          "cnb/sync_secrets"
         ],
         "hint": "在设置页保存 CNB 访问令牌时自动同步写入，仅在私有仓初始化、密钥同步与调整 .cnb.yml 核数时按方法临时注入。",
         "url": "https://cnb.cool/profile/token"
@@ -117,7 +131,13 @@
         "key": "gateway_sync_token",
         "label": "网关口令同步副本 (CLOUDDIVE_API_TOKEN)",
         "methods": [
+          "cnb/inspect_remote_secrets_global_gateway",
+          "cnb/inspect_remote_secrets_global_both",
+          "cnb/sync_secrets_api_only",
           "cnb/sync_secrets",
+          "github/sync_secrets_gh_api_only",
+          "github/sync_secrets_gh",
+          "github/sync_secrets_pat_api_only",
           "github/sync_secrets"
         ],
         "hint": "在设置页保存或生成网关口令时自动同步写入，仅用于一键初始化向私有仓同步 CLOUDDIVE_API_TOKEN。"
@@ -126,7 +146,10 @@
         "key": "archive_key",
         "label": "加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)",
         "methods": [
+          "cnb/inspect_remote_secrets_global_archive",
+          "cnb/inspect_remote_secrets_global_both",
           "cnb/sync_secrets",
+          "github/sync_secrets_gh",
           "github/sync_secrets"
         ],
         "hint": "用于加密云桌面持久化快照，一键初始化时自动生成并同步至私有仓密钥（不会覆盖已有不同密钥）。"
@@ -135,6 +158,7 @@
         "key": "github_sync_pat",
         "label": "GitHub 备用 PAT 同步副本（可选）",
         "methods": [
+          "github/sync_secrets_pat_api_only",
           "github/sync_secrets"
         ],
         "hint": "仅在未使用本机 gh 登录且保存了备用 PAT 时，用于向 GitHub Codespaces 写入密钥。",
@@ -173,6 +197,19 @@
             "connectDomains": [],
             "resourceDomains": []
           }
+        },
+        {
+          "uri": "ui://clouddive/desktop-live",
+          "file": "ui/desktop-live.html",
+          "prefersBorder": false,
+          "csp": {
+            "connectDomains": [],
+            "resourceDomains": [],
+            "frameDomains": [
+              "https://*.cnb.run",
+              "https://*.app.github.dev"
+            ]
+          }
         }
       ],
       "tools": {
@@ -191,9 +228,32 @@
           "title": "CloudDive 远程浏览器",
           "resourceUri": "ui://clouddive/quick-browser",
           "scope": "task"
+        },
+        {
+          "id": "desktop-live",
+          "title": "CloudDive 云桌面",
+          "resourceUri": "ui://clouddive/desktop-live",
+          "scope": "global"
         }
       ],
       "contributions": [
+        {
+          "id": "titlebar-desktop",
+          "title": "CloudDive 云桌面",
+          "position": "window.titlebar",
+          "icon": "globe",
+          "view": "desktop-live",
+          "visible": true
+        },
+        {
+          "id": "session-header-desktop",
+          "title": "CloudDive",
+          "position": "session.header",
+          "kind": "button",
+          "icon": "globe",
+          "view": "desktop-live",
+          "visible": true
+        },
         {
           "id": "statusbar-browser",
           "title": "CloudDive",
@@ -203,6 +263,14 @@
           "view": "quick-browser",
           "presentation": "popover",
           "visible": true
+        }
+      ],
+      "commands": [
+        {
+          "id": "quick-open-desktop",
+          "title": "打开/唤醒 CloudDive 云桌面",
+          "view": "desktop-live",
+          "shortcut": "Mod+Alt+Shift+D"
         }
       ],
       "capabilities": ["context"],
@@ -283,6 +351,17 @@
           "description": "在浏览器和桌面操控时显示 Skydive AI 滑行光标与轻提示，唤醒及修改设置时实时同步到云桌面。",
           "type": "boolean",
           "default": true
+        },
+        {
+          "id": "hybrid_embedded_chat",
+          "title": "云桌面内置对话按钮",
+          "description": "默认显示云电脑顶栏与工具抽屉里的「对话」按钮；如只用 Cindy 侧聊天操控，也可切为隐藏。",
+          "type": "string",
+          "default": "visible",
+          "options": [
+            { "label": "显示（默认）", "value": "visible" },
+            { "label": "隐藏", "value": "hidden" }
+          ]
         }
       ]
     }
@@ -290,7 +369,7 @@
   "tools": [
     {
       "name": "clouddive_up",
-      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。按需唤醒或复用指定 CloudDive 私有云桌面实例（访问 api.cnb.cool 或 api.github.com 及云桌面网关），等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并按配置在 Cindy 右侧栏展开 20fps 高清画面。若返回未配置或缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token 并一键初始化私有仓。",
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并在 Cindy 右侧栏展开 20fps 高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -303,6 +382,21 @@
             "type": "string",
             "title": "私有运行仓",
             "description": "可选：临时指定私有仓库 slug（owner/repo），仅允许私有仓库。"
+          },
+          "owner": {
+            "type": "string",
+            "title": "组织 / 用户名",
+            "description": "可选：零档案自动发现或新建私有仓时指定 CNB 组织或 GitHub 用户名。"
+          },
+          "createNew": {
+            "type": "boolean",
+            "title": "显式新建私有仓",
+            "description": "可选：零档案启动时为 true 则跳过已有仓接入，直接自动新建独立私有仓并开机。"
+          },
+          "autoBootstrap": {
+            "type": "boolean",
+            "title": "零档案自动引导",
+            "description": "可选：默认 true；设为 false 时在 0 档案下不执行自动发现与建仓。"
           },
           "backend": {
             "type": "string",
@@ -690,6 +784,7 @@
             "enum": [
               "browse",
               "up",
+              "ensure_live",
               "open_viewer",
               "set_resolution",
               "set_default",

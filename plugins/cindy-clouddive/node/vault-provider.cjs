@@ -1,6 +1,6 @@
 'use strict';
 
-// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.5.13)
+// Independent CloudDive Cindy Plugin Home & Multi-Scope Pluggable VaultProvider (v0.6.0)
 // Zero third-party dependencies — uses only Node.js built-ins.
 //
 // Security invariants:
@@ -61,7 +61,7 @@ const VAULT_SCHEMA_VERSION = 2;
 const DEFAULT_PLUGIN_HOME_DIRNAME = '.clouddive-plugin';
 const DEFAULT_VAULT_PROVIDER = 'cindy-vault';
 const DEFAULT_VAULT_SCOPE = 'default';
-const DEFAULT_PLUGIN_VERSION = '0.5.13';
+const DEFAULT_PLUGIN_VERSION = '0.6.0';
 const FSYNC_UNSUPPORTED_CODES = new Set(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
 const VAULT_FILE_AAD_V1 = Buffer.from('clouddive-plugin-vault-v1', 'utf8');
 const CHAT_KEY_BUNDLE_KEY = 'chat_api_key_bundle';
@@ -4813,6 +4813,39 @@ async function markScopeReady({ pluginHome, scope, ownerProfileId, initOpId, gen
   });
 }
 
+async function commitVaultScope({ pluginHome, scope, ownerProfileId, initOpId, generation, leaseToken } = {}) {
+  const cleanScope = validateVaultScope(scope, { allowDefault: false });
+  return withVaultScopeLock({ pluginHome, scope: cleanScope, ensureHome: false }, async ({ homeReal }) => {
+    const { doc: rawDoc } = readScopeProviderDocRaw(homeReal, cleanScope);
+    if (!rawDoc || typeof rawDoc !== 'object') throw makeError('VAULT_SCOPE_NOT_FOUND', `Isolated vault scope '${cleanScope}' not found.`);
+    if (rawDoc.initState !== 'pending') {
+      throw makeError('VAULT_SCOPE_ALREADY_READY', `Vault scope '${cleanScope}' is not in pending state (initState='${rawDoc.initState || 'legacy'}').`);
+    }
+    if (rawDoc.createdRunnerRepo === true || (rawDoc.runnerRepoCreateState && rawDoc.runnerRepoCreateState !== 'not_needed')) {
+      throw makeError('INIT_INCOMPLETE_STEPS', `Scope '${cleanScope}' requires full repo bootstrap completion via vault/mark_scope_ready.`);
+    }
+    const effGen = generation !== undefined && generation !== null && generation !== '' ? generation : rawDoc.generation;
+    const { providerFile, doc, activeLease } = assertPendingScopeOwnershipUnlocked({
+      homeReal, scope: cleanScope, initOpId, generation: effGen, leaseToken, allowReady: false,
+    });
+    if (activeLease && getAliveActiveOps(activeLease.doc).length > 0) {
+      throw makeError('VAULT_LEASE_OPERATION_STILL_ACTIVE', `Cannot commit scope '${cleanScope}' while active operation(s) are still running.`);
+    }
+    if (ownerProfileId && doc.ownerProfileId && doc.ownerProfileId !== ownerProfileId) {
+      throw makeError('INIT_OWNERSHIP_CONFLICT', `Owner profile mismatch on commit_scope for '${cleanScope}'.`);
+    }
+    const now = new Date().toISOString();
+    doc.initState = 'ready';
+    doc.lastCompletedInitOpId = doc.initOpId;
+    doc.steps = { ...(doc.steps || {}), kvCommitted: true };
+    doc.readyAt = now;
+    doc.updatedAt = now;
+    persistProviderDocChecked(providerFile, doc);
+    releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation: effGen, leaseToken });
+    return { ok: true, scope: cleanScope, initState: 'ready', lastCompletedInitOpId: doc.lastCompletedInitOpId, journal: buildPublicJournalSnapshot(doc) };
+  });
+}
+
 async function rollbackVaultScope({ pluginHome, scope, ownerProfileId, initOpId, generation, leaseToken } = {}) {
   const cleanScope = validateVaultScope(scope, { allowDefault: false });
   const homePath = resolvePluginHomePath(pluginHome);
@@ -4836,11 +4869,17 @@ async function rollbackVaultScope({ pluginHome, scope, ownerProfileId, initOpId,
         `Refusing rollback of scope '${cleanScope}': ownerProfileId mismatch.`,
       );
     }
+    const effGen =
+      generation !== undefined && generation !== null && generation !== ''
+        ? generation
+        : doc.runnerRepoCreateState === 'not_needed' && !doc.createdRunnerRepo
+          ? doc.generation
+          : generation;
     const { activeLease } = assertPendingScopeOwnershipUnlocked({
       homeReal,
       scope: cleanScope,
       initOpId,
-      generation,
+      generation: effGen,
       leaseToken,
       allowReady: false,
     });
@@ -4876,7 +4915,7 @@ async function rollbackVaultScope({ pluginHome, scope, ownerProfileId, initOpId,
       homeReal,
     });
     try {
-      releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation, leaseToken });
+      releaseInitLeaseUnlocked({ homeReal, scope: cleanScope, initOpId, generation: effGen, leaseToken });
     } catch {}
     return { ok: true, scope: cleanScope, rolledBack: true, removedCount: rbRes.removedCount };
   });
@@ -6375,6 +6414,7 @@ module.exports = {
   prepareInitSecrets,
   updateInitJournal,
   markScopeReady,
+  commitVaultScope,
   rollbackVaultScope,
   setScopeSecret,
   deleteScopeSecret,

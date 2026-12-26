@@ -1,8 +1,11 @@
-Zero CLI installation required (preview release `v0.5.13`) — bring only your own private CNB (`cnb.cool`, recommended) or GitHub Codespaces runner repository. Tokens, gateway secrets, and archive keys stay in Cindy's encrypted vault by default, backed by an independent plugin directory (`~/.clouddive-plugin`) with multi-scope isolated local Vaults, host hybrid mode sync, and memory-only global AI model hot-injection.
+Open your own cloud Linux desktop and browser right inside Cindy—no CLI needed.
 
-- **3-step consumer onboarding (zero-profile auto-entry)**: Click **Use** on CloudDive in Cindy's Plugins page to enter the 3-step setup automatically — (1) pick cloud backend (CNB recommended by default); (2) connect your account token once for default reuse (with a built-in **`?`** visual permission guide modal right next to CNB token inputs; local `gh` login skips PAT input automatically); (3) auto-discover your organizations and private repositories to safely attach an existing CloudDive repo or create a new private repo.
-- **Lossless existing-repo attach & isolated Vault scopes**: Attaching an existing CloudDive repo never overwrites `.cnb.yml`, `devcontainer.json`, or remote `CLOUDDIVE_ARCHIVE_KEY`. When CNB remote secrets differ locally, lossless isolated Vault adoption (`~/.clouddive-plugin/vaults/<scope>/`) keeps plaintext strictly inside Worker without disrupting CLI tools or running desktops; separate accounts can also fetch their own orgs and private repos via an isolated token.
-- **Built-in remote browser in Cindy**: Click **CloudDive** in the task status bar to enter any URL, wake on demand, and open a 20fps cloud Chrome in Cindy's right sidebar with address bar, navigation, and tab switching.
-- **Dual-backend live tuning & one-shot login handoff**: Run CNB and GitHub side by side with lossless spec sync and interactive QR/CAPTCHA handoff cards.
+**Get started in 30 seconds**
+1. Open **Settings** and choose **CNB** (free, direct in China) or **GitHub**.
+2. Paste one **CNB token** (click `?` for the checklist; local `gh` login skips GitHub PAT automatically).
+3. Say **"Open my cloud desktop"** in chat—it creates a private repo and boots automatically.
 
-Try saying: *"Wake my CloudDive desktop and open example.com in the cloud browser."*
+**Everyday shortcuts**
+- Click **CloudDive** in the status bar to open any URL in the cloud browser.
+- Hit a QR code or CAPTCHA? Click the card to take over, then click **Return Control**.
+- Your desktop saves an encrypted snapshot on shutdown and picks up where you left off.

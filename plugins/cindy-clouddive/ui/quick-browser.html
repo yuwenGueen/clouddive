@@ -584,7 +584,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.5.13' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.6.0' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -636,13 +636,40 @@
       const s = tr();
       void runAction({ action: 'bind_session', profile: selectedProfileId }, '…', s.doneBound, 15_000);
     });
-    openBtn.addEventListener('click', () => {
+    async function openLiveDesktopView(fallbackAction) {
       const s = tr();
-      void runAction({ action: 'open_viewer', profile: selectedProfileId }, s.opening, s.doneOpened, 40_000);
+      if (connected && app && !busy && !disposed) {
+        try {
+          setStatus(s.opening, '');
+          const openRes = await app.callServerTool(
+            {
+              name: 'cindy.ui.open',
+              arguments: {
+                viewId: 'desktop-live',
+                ...(selectedProfileId ? { input: { profile: selectedProfileId } } : {}),
+              },
+            },
+            { timeout: 10_000, maxTotalTimeout: 10_000 },
+          );
+          if (!openRes?.isError) {
+            setStatus(s.doneOpened, 'ok');
+            return;
+          }
+        } catch {}
+      }
+      await runAction(
+        { action: fallbackAction, profile: selectedProfileId },
+        fallbackAction === 'up' ? s.wakingBrowse : s.opening,
+        s.doneOpened,
+        240_000,
+      );
+    }
+
+    openBtn.addEventListener('click', () => {
+      void openLiveDesktopView('open_viewer');
     });
     wakeBtn.addEventListener('click', () => {
-      const s = tr();
-      void runAction({ action: 'up', profile: selectedProfileId }, s.wakingBrowse, s.doneOpened, 240_000);
+      void openLiveDesktopView('up');
     });
     restartBtn.addEventListener('click', () => {
       const s = tr();

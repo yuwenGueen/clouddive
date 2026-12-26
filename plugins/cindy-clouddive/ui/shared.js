@@ -1,5 +1,5 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Shared UI Runtime v0.5.13
+// CloudDive Cindy Plugin Shared UI Runtime v0.6.0
 // Minimal 3-surface shared convergence for ui/panel.html, ui/workspace.html, and ui/settings.html:
 //   - BroadcastChannel RPC handshake/retry + request generation guard
 //   - Dual-write credential verification & safe init-secret guard (never silently rotates existing gateway token)
@@ -10,7 +10,7 @@
   'use strict';
 
   const CHANNEL_NAME = 'clouddive-plugin-v1';
-  const PLUGIN_VERSION = '0.5.13';
+  const PLUGIN_VERSION = '0.6.0';
 
   const CNB_MINIMAL_SCOPES = Object.freeze([
     { scope: 'account-profile:r', zh: '读取账号基本信息', en: 'Read basic account profile' },
@@ -28,6 +28,12 @@
     let bin = '';
     for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
     return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function generateTimestampRepoName(now = new Date()) {
+    const d = now && typeof now.getTime === 'function' && !Number.isNaN(now.getTime()) ? now : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `clouddive-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
   }
 
   function deriveScopeSlug(raw) {
@@ -168,6 +174,320 @@
       return { ok: true, wroteGlobalToken: true };
     }
     return { ok: true, wroteGlobalToken: false };
+  }
+
+  function isSafeExternalSecretsUrl(rawUrl, kind = 'cnb') {
+    const s = String(rawUrl || '').trim();
+    if (!s || /[\s\x00-\x1f\x7f#?%\\]/.test(s) || s.includes('..')) return false;
+    if (kind === 'github') return /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/settings\/secrets\/codespaces$/.test(s);
+    if (!s.startsWith('https://cnb.cool/')) return false;
+    const rest = s.slice('https://cnb.cool/'.length);
+    const idx = rest.indexOf('/-/blob/');
+    if (idx <= 0) return false;
+    const repoSegs = rest.slice(0, idx).split('/');
+    const tailSegs = rest.slice(idx + '/-/blob/'.length).split('/');
+    const segOk = (seg) => Boolean(seg) && seg !== '.' && seg !== '..' && /^[A-Za-z0-9._-]+$/.test(seg);
+    return repoSegs.length >= 2 && tailSegs.length >= 2 && repoSegs.every(segOk) && tailSegs.every(segOk) && /\.ya?ml$/i.test(tailSegs[tailSegs.length - 1]);
+  }
+
+  function deriveAttachSecretUiState(inspectRes, { backend = 'cnb', isIso = false, localGatewayTokenPresent = false, zh = true } = {}) {
+    const hintsByMode = {
+      'inherit-global': zh ? '密码一致，直接接入就能打开云电脑，不会改动原仓。' : 'Password matches your saved one — attach directly without changing remote.',
+      'adopt-isolated': zh ? '自动把原仓密码存到本档案独立加密区，不改原仓，也不影响其他设备。' : 'Imports the repo’s existing password into this profile’s encrypted vault with zero remote edits.',
+      'adopt-local-cli': zh ? '从本机已保存的该仓配置复制连接密码到本档案，核验账号后生效，不改原仓。' : 'Copies this repo’s password from local CLI config after verifying your account; remote untouched.',
+      'reuse-local': zh ? '直接用本机已存密码绑定，不改动远端配置和密钥。' : 'Reuses your local saved password without touching remote config or secrets.',
+      'user-supplied-token': zh ? '把你粘贴的原密码存到本机后直接接入，不改动原仓任何内容。' : 'Saves your pasted password locally and attaches immediately with zero remote edits.',
+      'sync-api-token-only': zh ? '只更新连接密码，保留原存档密钥不动；运行中的实例下次重启生效。' : 'Updates only the connection password while keeping your archive key untouched.',
+    };
+    const hasLocalCli = Boolean(inspectRes?.localCliMatch?.hasLocalSecrets && !isIso);
+    const optLocalCli = ['adopt-local-cli', zh ? '尝试使用本机已存密码接入（不改原仓）' : 'Use password saved by local CLI (remote untouched)'];
+    const optManual = ['user-supplied-token', zh ? '手动粘贴原连接密码（不改原仓）' : 'Paste existing gateway password (remote untouched)'];
+
+    if (backend === 'github') {
+      const hasGw = Boolean(inspectRes?.localGatewayTokenPresent !== undefined ? inspectRes.localGatewayTokenPresent : localGatewayTokenPresent);
+      const linkUrl = isSafeExternalSecretsUrl(inspectRes?.secretsManageUrl, 'github') ? String(inspectRes.secretsManageUrl).trim() : '';
+      const options = [
+        ...(hasLocalCli ? [optLocalCli] : []),
+        ...(!isIso && hasGw ? [['reuse-local', zh ? '直接用本机已存密码接入（不改原仓）' : 'Use local saved password (remote untouched)']] : []),
+        optManual,
+        ['sync-api-token-only', zh ? '只更新连接密码（不动存档密钥）' : 'Sync connection password only (keeps archive key)'],
+      ];
+      const defaultMode = hasLocalCli ? 'adopt-local-cli' : !isIso && hasGw ? 'reuse-local' : 'user-supplied-token';
+      const statusText = hasLocalCli
+        ? zh ? 'GitHub 不支持读回已存密码，但检测到本机已有该仓配置，可直接复用（不改原仓）。' : 'GitHub hides secrets, but local CLI credentials for this repo were found — reuse them safely.'
+        : !isIso && hasGw
+          ? zh ? 'GitHub 不支持读回已存密码，可直接用本机密码接入，或粘贴该仓原密码（不改原仓）。' : 'GitHub hides secrets. Reuse your local saved password or paste this repo’s password.'
+          : zh ? 'GitHub 不支持读回已存密码，请粘贴该仓原连接密码，或只更新连接密码（不动存档密钥）。' : 'GitHub hides secrets. Paste this repo’s password or sync a new connection password only.';
+      return {
+        statusKind: hasLocalCli || (!isIso && hasGw) ? 'ok' : 'info', statusText, options, defaultMode, showTokenInput: defaultMode === 'user-supplied-token',
+        hintsByMode, linkUrl,
+        linkText: linkUrl ? (zh ? '打开 Codespaces 密钥管理页 ↗（GitHub 不展示旧值）' : 'Open Codespaces Secrets Page ↗ (GitHub hides values)') : '',
+        linkNote: linkUrl ? (zh ? 'GitHub 网页仅可查看名称或重设，不会显示旧密码原值。' : 'GitHub only shows names or lets you replace them—never old values.') : '',
+        showSwitchToCreate: false, switchToCreateText: '',
+      };
+    }
+
+    const sec = inspectRes?.secretsInspect || null;
+    const secErr = String(inspectRes?.secretsInspectError || '').trim();
+    const isSecretForbidden = Boolean(inspectRes?.secretsRepoTokenForbidden || String(inspectRes?.secretsInspectErrorCode || '').trim() === 'CNB_SECRET_REPO_TOKEN_FORBIDDEN');
+    const linkUrl = isSafeExternalSecretsUrl(inspectRes?.secretsFileUrl, 'cnb') ? String(inspectRes.secretsFileUrl).trim() : '';
+    const switchText = zh ? '或切到新建私有仓' : 'Or switch to Create New';
+
+    // Secret repo OR inspect null/error: NEVER claim remote secrets detected, NEVER expose adopt-isolated or sync-api-token-only!
+    if (isSecretForbidden || !sec || secErr) {
+      const options = [...(hasLocalCli ? [optLocalCli] : []), optManual];
+      const defaultMode = hasLocalCli ? 'adopt-local-cli' : 'user-supplied-token';
+      const statusText = isSecretForbidden
+        ? zh ? '这个仓库的密码放在 CNB Secret 仓里，插件无法直接读取；选一种安全方式接入即可（不改原仓）。' : 'This repo uses a CNB Secret repo that tokens cannot read. Pick a safe way to attach (remote untouched).'
+        : secErr
+          ? zh ? `暂时无法读取远端密码状态（${secErr}），为防误改原仓，可手动粘贴原密码接入或重试。` : `Could not read remote secrets (${secErr}). Paste your existing password to attach safely.`
+          : zh ? '暂未读到远端密码状态，为防误改原仓，可手动粘贴原密码接入或刷新重试。' : 'Remote secrets status unavailable. Paste your existing password to attach safely or refresh.';
+      return {
+        statusKind: 'warn', statusText, options, defaultMode, showTokenInput: defaultMode === 'user-supplied-token', hintsByMode, linkUrl,
+        linkText: linkUrl ? (zh ? '打开 CNB 密钥文件 ↗' : 'Open CNB Secrets File ↗') : '',
+        linkNote: linkUrl ? (zh ? '点开后复制 CLOUDDIVE_API_TOKEN 粘回下方即可，不会改动原仓。' : 'Copy CLOUDDIVE_API_TOKEN from the file and paste below; remote stays untouched.') : '',
+        showSwitchToCreate: true, switchToCreateText: switchText,
+      };
+    }
+
+    if (sec.exists === true && sec.hasApiToken === true) {
+      const matched = Boolean(!isIso && sec.localGatewayTokenPresent === true && sec.matchesLocalGatewayToken === true);
+      const options = [
+        ...(matched ? [['inherit-global', zh ? '直接接入（密码一致 · 推荐）' : 'Attach directly (password matches · Recommended)']] : []),
+        ['adopt-isolated', zh ? '自动接管原密码（推荐 · 不改原仓）' : 'Auto-import existing password (Recommended · Remote untouched)'],
+        ...(hasLocalCli ? [optLocalCli] : []),
+        ...(!isIso ? [['sync-api-token-only', zh ? '用本机密码更新连接口令（不动存档密钥）' : 'Sync local password only (keeps archive key)']] : []),
+        optManual,
+      ];
+      return {
+        statusKind: matched ? 'ok' : 'info',
+        statusText: matched
+          ? zh ? '密码与本机一致，直接接入就能用（不改原仓）。' : 'Password matches your local saved one — ready to attach with zero remote edits.'
+          : zh ? '已读到原仓密码，推荐直接自动接管，不改原仓也不会断开正在运行的云电脑。' : 'Found this repo’s existing password — auto-import it safely without touching remote or running desktops.',
+        options, defaultMode: matched ? 'inherit-global' : 'adopt-isolated', showTokenInput: false, hintsByMode,
+        linkUrl: '', linkText: '', linkNote: '', showSwitchToCreate: false, switchToCreateText: '',
+      };
+    }
+
+    const options = [
+      ...(!isIso ? [['sync-api-token-only', zh ? '自动补写连接密码（推荐 · 不动存档密钥）' : 'Sync connection password (Recommended · Keeps archive key)']] : []),
+      ...(hasLocalCli ? [optLocalCli] : []),
+      optManual,
+    ];
+    const defaultMode = !isIso ? 'sync-api-token-only' : hasLocalCli ? 'adopt-local-cli' : 'user-supplied-token';
+    return {
+      statusKind: 'warn',
+      statusText: zh ? '远端还没有写入连接密码，接入时会自动补写（不会改动启动配置和存档密钥）。' : 'No connection password in remote secrets yet. Attaching will sync one without changing templates or archive key.',
+      options, defaultMode, showTokenInput: defaultMode === 'user-supplied-token', hintsByMode,
+      linkUrl: '', linkText: '', linkNote: '', showSwitchToCreate: false, switchToCreateText: '',
+    };
+  }
+
+  function renderAttachExtraBox(boxEl, uiState, { onSwitchToCreate = null } = {}) {
+    if (!boxEl) return;
+    boxEl.textContent = '';
+    const hasLink = Boolean(uiState?.linkUrl && uiState?.linkText);
+    const hasSwitch = Boolean(uiState?.showSwitchToCreate && uiState?.switchToCreateText && typeof onSwitchToCreate === 'function');
+    if (!hasLink && !hasSwitch) { boxEl.hidden = true; return; }
+    boxEl.hidden = false;
+    if (hasLink) {
+      const a = document.createElement('a');
+      a.className = 'cd-inline-link';
+      a.href = uiState.linkUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = uiState.linkText;
+      boxEl.appendChild(a);
+      if (uiState.linkNote) {
+        const note = document.createElement('div');
+        note.className = 'cd-attach-extra-note';
+        note.textContent = uiState.linkNote;
+        boxEl.appendChild(note);
+      }
+    }
+    if (hasSwitch) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cd-btn cd-btn-ghost cd-btn-sm cd-attach-switch-create';
+      btn.textContent = uiState.switchToCreateText;
+      btn.addEventListener('click', () => onSwitchToCreate());
+      boxEl.appendChild(btn);
+    }
+  }
+
+  function isSafeCnbBuildLogUrl(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    return Boolean(s && s.startsWith('https://cnb.cool/') && !/[\s\x00-\x1f\x7f#?%\\]/.test(s) && !s.includes('..'));
+  }
+
+  function createBootLogController({ containerId = 'boot-log-box', isZh = () => true, getActiveProfileId = () => '', rpcCall = null } = {}) {
+    let state = null;
+    let expanded = false;
+    let userToggled = false;
+    let copyTimer = null;
+    let copied = false;
+
+    const formatClock = (iso) => {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return String(iso).slice(11, 19);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    };
+
+    const render = () => {
+      const box = document.getElementById(containerId);
+      if (!box) return;
+      box.textContent = '';
+      if (!state || !Array.isArray(state.entries) || state.entries.length === 0) {
+        box.hidden = true;
+        return;
+      }
+      const zh = typeof isZh === 'function' ? isZh() : Boolean(isZh);
+      box.hidden = false;
+      const isErr = Boolean(state.done && !state.ok);
+      const isOk = Boolean(state.done && state.ok);
+      const isRun = !state.done;
+      box.className = `cd-boot-log ${isErr ? 'is-err' : isOk ? 'is-ok' : 'is-running'}`;
+
+      const head = document.createElement('div');
+      head.className = 'cd-boot-log-head';
+
+      const statusWrap = document.createElement('button');
+      statusWrap.type = 'button';
+      statusWrap.className = 'cd-boot-log-toggle';
+      const dot = document.createElement('span');
+      dot.className = `cd-boot-log-dot ${isErr ? 'is-err' : isOk ? 'is-ok' : 'is-running'}`;
+      statusWrap.appendChild(dot);
+
+      const latest = state.entries[state.entries.length - 1];
+      const title = document.createElement('span');
+      title.className = 'cd-boot-log-title';
+      if (isOk && !expanded) {
+        title.textContent = zh ? '已就绪 · 查看本次启动日志' : 'Ready · View boot log';
+      } else if (isErr) {
+        title.textContent = zh ? `启动失败 · ${latest?.message || ''}` : `Boot failed · ${latest?.message || ''}`;
+      } else {
+        title.textContent = latest?.message || (zh ? '正在启动云桌面…' : 'Starting cloud desktop…');
+      }
+      statusWrap.appendChild(title);
+
+      const caret = document.createElement('span');
+      caret.className = 'cd-boot-log-caret';
+      caret.textContent = expanded ? (zh ? '收起' : 'Hide') : (zh ? '展开' : 'Logs');
+      statusWrap.appendChild(caret);
+
+      statusWrap.addEventListener('click', () => {
+        expanded = !expanded;
+        userToggled = true;
+        render();
+      });
+      head.appendChild(statusWrap);
+      box.appendChild(head);
+
+      if (expanded) {
+        const list = document.createElement('div');
+        list.className = 'cd-boot-log-lines';
+        for (const item of state.entries) {
+          const row = document.createElement('div');
+          row.className = `cd-boot-log-line ${item.level === 'error' ? 'is-err' : item.level === 'warn' ? 'is-warn' : item.level === 'ok' ? 'is-ok' : ''}`.trim();
+          const tsSpan = document.createElement('span');
+          tsSpan.className = 'cd-boot-log-ts';
+          tsSpan.textContent = formatClock(item.ts);
+          const msgSpan = document.createElement('span');
+          msgSpan.className = 'cd-boot-log-msg';
+          msgSpan.textContent = item.message || '';
+          row.appendChild(tsSpan);
+          row.appendChild(msgSpan);
+          list.appendChild(row);
+        }
+        box.appendChild(list);
+
+        const safeUrl = isSafeCnbBuildLogUrl(state.buildLogUrl) ? state.buildLogUrl : '';
+        const foot = document.createElement('div');
+        foot.className = 'cd-boot-log-foot';
+        if (safeUrl) {
+          const a = document.createElement('a');
+          a.className = 'cd-inline-link';
+          a.href = safeUrl;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = zh ? '查看 CNB 原始日志 ↗' : 'View CNB Build Log ↗';
+          foot.appendChild(a);
+        }
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'cd-btn cd-btn-ghost cd-btn-xs';
+        copyBtn.textContent = copied ? (zh ? '已复制' : 'Copied') : (zh ? '复制日志' : 'Copy Log');
+        copyBtn.addEventListener('click', () => {
+          const txt = state.entries.map((e) => `[${formatClock(e.ts)}] ${e.message || ''}`).join('\n');
+          const nav = typeof navigator !== 'undefined' ? navigator : null;
+          if (nav?.clipboard && typeof nav.clipboard.writeText === 'function') {
+            void nav.clipboard.writeText(txt).catch(() => {});
+          }
+          copied = true;
+          render();
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(() => { copied = false; render(); }, 1800);
+        });
+        foot.appendChild(copyBtn);
+        box.appendChild(foot);
+      }
+    };
+
+    const applySnapshot = (snap) => {
+      if (!snap || !Array.isArray(snap.entries) || snap.entries.length === 0) {
+        state = null;
+        expanded = false;
+        userToggled = false;
+        render();
+        return;
+      }
+      const prevDone = Boolean(state?.done);
+      const prevProf = state?.profileId || '';
+      const nextDone = Boolean(snap.done);
+      const nextOk = Boolean(snap.okState !== undefined ? snap.okState : snap.ok);
+      state = {
+        profileId: snap.profileId || '',
+        sn: snap.sn || '',
+        buildLogUrl: snap.buildLogUrl || '',
+        done: nextDone,
+        ok: nextOk,
+        running: !nextDone,
+        entries: snap.entries,
+      };
+      if (prevProf !== state.profileId || (prevDone && !nextDone)) userToggled = false;
+      if (nextDone && !nextOk) {
+        expanded = true; // Always auto-expand on failure!
+      } else if (nextDone && nextOk && !prevDone) {
+        expanded = false; // Auto-collapse to compact row on success!
+        userToggled = false;
+      } else if (!nextDone && !userToggled) {
+        expanded = false; // Compact live status line while running; user can click to expand stream
+      }
+      render();
+    };
+
+    return {
+      render,
+      handleBroadcast(data) {
+        if (!data || data.type !== 'boot-log') return false;
+        const activeId = typeof getActiveProfileId === 'function' ? String(getActiveProfileId() || '').trim() : '';
+        if (activeId && data.profileId && activeId !== data.profileId && state?.running) return false;
+        applySnapshot(data);
+        return true;
+      },
+      async syncFromBackend(profileId = '') {
+        if (typeof rpcCall !== 'function') return;
+        const pid = String(profileId || (typeof getActiveProfileId === 'function' ? getActiveProfileId() : '') || '').trim();
+        try {
+          const res = await rpcCall('ui/get_boot_logs', pid ? { profile: pid } : {}, 12000);
+          if (res?.ok && res.hasLogs) applySnapshot(res);
+          else if (!state?.running) applySnapshot(null);
+        } catch {}
+      },
+      getState: () => state,
+    };
   }
 
   function createRequestGuard() {
@@ -720,12 +1040,17 @@
     PLUGIN_VERSION,
     CNB_MINIMAL_SCOPES,
     generateStrongToken,
+    generateTimestampRepoName,
     deriveScopeSlug,
     deriveSecretsFilePlaceholder,
     deriveRepoProfileId,
     buildProfileAiOverride,
     syncIsolatedAiPolicyControl,
     finalizeAttachManualToken,
+    isSafeExternalSecretsUrl,
+    deriveAttachSecretUiState,
+    renderAttachExtraBox,
+    createBootLogController,
     createRequestGuard,
     createRpcClient,
     fetchSecretsStatus,

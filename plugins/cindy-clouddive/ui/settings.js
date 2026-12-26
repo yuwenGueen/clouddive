@@ -1,5 +1,5 @@
 /* global fetch, navigator, document, window */
-// CloudDive Cindy Plugin Settings v0.5.13
+// CloudDive Cindy Plugin Settings v0.6.0
 (function () {
   const shared = window.CloudDiveUiShared || {};
   const deriveScopeSlug = shared.deriveScopeSlug;
@@ -8,20 +8,20 @@
 
   const STRINGS = {
     'zh-CN': {
-      sec_backends: 'CNB / GitHub 双后端总览',
-      sec_backends_desc: '双后端可同时配置并随时一键无感切换，私有运行仓与加密快照彼此隔离。',
-      btn_switch_cnb: '切换默认到 CNB',
-      btn_switch_github: '切换默认到 GitHub',
-      btn_active_backend: '当前默认后端',
-      sec_init: '3 步接入已有私有仓或新建私有仓',
-      sec_init_desc: '无需安装任何命令行工具：选 CNB（推荐）或 GitHub → 连一次默认令牌自动复用 → 自动拉取我的组织与私有仓，一键无损接入或新建私有仓。',
-      btn_refresh_repos: '拉取我的组织与私有仓',
+      sec_backends: '① 选平台 · ② 贴令牌',
+      sec_backends_desc: '贴 1 个令牌，回对话直接说「打开云电脑」就能用。',
+      btn_switch_cnb: '设为默认 CNB',
+      btn_switch_github: '设为默认 GitHub',
+      btn_active_backend: '当前默认',
+      sec_init: '③ 选已有仓或新建',
+      sec_init_desc: '点右上角拉取已有仓，或直接新建一个私有仓。',
+      btn_refresh_repos: '自动识别已有仓',
       mode_attach: '接入已有仓库',
       mode_create: '新建私有仓',
       btn_discover_iso: '用该独立令牌拉取仓库',
-      f_secret_adoption: '密钥续接方式',
-      f_user_api_token: '粘贴该仓原有 CLOUDDIVE_API_TOKEN',
-      ph_user_api_token: '至少 16 位；仅写入本地保险库，不改远端',
+      f_secret_adoption: '密码接入方式',
+      f_user_api_token: '粘贴原连接密码（CLOUDDIVE_API_TOKEN）',
+      ph_user_api_token: '至少 16 位，仅存本机，不改原仓',
       btn_attach_submit: '一键安全接入',
       btn_attach_init_submit: '初始化模板并接入',
       btn_attaching: '正在安全接入…',
@@ -29,13 +29,15 @@
       btn_discover: '自动识别',
       btn_discovering: '识别中…',
       f_repo_name: '私有仓名称',
+      btn_repo_ts: '按时间生成',
       f_cpus: 'CPU 核数',
       f_init_res: '默认分辨率',
       f_secrets_repo: 'CNB 私有密钥仓（默认 <owner>/secrets）',
       f_secrets_file: 'CNB 独立密钥文件名',
       sec_cnb_secrets_adv: '可选：自定义 CNB 密钥仓与独立密钥文件名（默认 clouddive-<id>.yml）',
-      vault_iso_toggle: '为该档案新开局部独立 Vault',
-      vault_iso_sub: '关闭 = 继承全局 Vault（省事）；开启 = 独立目录与独立密钥，与全局和其他档案彻底隔离',
+      vault_iso_summary: '高级选项：多账号隔离（通常不用管）',
+      vault_iso_toggle: '启用多账号隔离',
+      vault_iso_sub: '关闭 = 用默认账号；开启 = 单独存密钥，不串号',
       f_vault_scope: '局部 Vault 域名称',
       f_vault_provider: '独立 Vault 提供方',
       opt_vault_enc: '本地独立加密 Vault（AES-256-GCM，推荐）',
@@ -56,11 +58,11 @@
       scope_default_tag: '全局默认域',
       btn_init_repo: '一键创建并初始化私有仓',
       btn_initializing: '正在建仓并同步密钥…',
-      sec_credentials: '云端凭证与加密密钥保险库',
-      sec_credentials_desc: '凭证由 Cindy 加密保险库保管，绝不写入 /kv 或日志；保存令牌时自动同步受限方法级建仓/改配绑定。',
+      sec_credentials: '高级密钥（默认自动生成，通常不用填）',
+      sec_credentials_desc: '密钥仅加密保存在本机 Cindy 保险库。',
       btn_doctor: '运行体检',
       btn_doctor_running: '正在体检…',
-      secret_cnb_label: 'CNB 访问令牌 (CNB_TOKEN)',
+      secret_cnb_label: 'CNB 访问令牌',
       secret_cnb_hint: '最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「?」看完整示意图）。仅写入 Cindy 加密保险库。',
       secret_cnb_git_upgrade: '已保留旧版令牌；如需一键建仓、读取远端密钥或自动更新 .cnb.yml 核数，请在此重新粘贴保存一次以启用 Git 同步绑定。',
       guide_help_aria: '查看 CNB 令牌权限勾选示例',
@@ -102,8 +104,8 @@
       f_ai_iso_key: '专属模型 API Key（仅存该独立 Vault）',
       confirm_iso_inherit_global: '确认授权该隔离档案跨域读取全局 default Vault 的 AI 模型密钥',
       ph_ai_api_key: '输入新 Key（留空保留已存密钥）',
-      sec_hybrid_ai: '宿主半云模式（Hybrid）与全局 AI 模型网关',
-      sec_hybrid_ai_desc: '全局模型 API Key 仅加密保存在本机 ~/.clouddive-plugin/vaults/default/secrets.enc（0600 + AES-256-GCM），开机自动以纯内存模式热注入容器，云端私有仓彻底零模型密钥。',
+      sec_hybrid_ai: '高级设置：半云模式与 AI 模型',
+      sec_hybrid_ai_desc: '模型 API Key 仅加密存在本机，不会写进云端仓库。',
       pill_ai_key_set: '已存本机密钥',
       pill_ai_key_unset: '未设密钥',
       pill_ai_key_cnb: 'CNB 内置免密',
@@ -122,28 +124,28 @@
       btn_save: '保存',
       btn_clear: '清除',
       link_cnb_token: '前往 CNB 控制台创建令牌 ↗',
-      secret_gh_label: 'GitHub 凭证（仅 GitHub Codespaces 后端需要）',
-      secret_gh_hint: '若使用国内直连 CNB 后端可直接跳过本项；使用 GitHub 后端时会自动复用本机 gh 登录，也可展开填写备用 PAT。',
-      secret_gh_ready_cli: '已检测到本机 gh CLI，可直接使用 GitHub Codespaces。',
-      secret_gh_managed: 'GitHub 连接由 Cindy 宿主统一管理；如需使用独立 PAT，可展开下方配置。',
-      gh_fallback_summary: '其他连接方式：填写备用 GitHub PAT',
-      secret_gh_pat_hint: '未安装或未登录本机 gh CLI 时生效，需要勾选 repo 与 codespace 权限。',
+      secret_gh_label: 'GitHub 凭证（仅 GitHub 需要）',
+      secret_gh_hint: '用 CNB 可跳过；用 GitHub 会自动复用本机 gh，也可填备用 PAT。',
+      secret_gh_ready_cli: '已检测到本机 gh，可直接用 GitHub Codespaces。',
+      secret_gh_managed: '已由宿主管理 GitHub 连接；如需独立 PAT 可展开填写。',
+      gh_fallback_summary: '填写备用 GitHub PAT',
+      secret_gh_pat_hint: '勾选 repo 和 codespace 权限后粘贴。',
       ph_gh_pat: 'ghp_... 或 github_pat_...',
       link_gh_token: '前往 GitHub 创建 Classic PAT ↗',
-      secret_api_label: 'CloudDive 网关口令 (CLOUDDIVE_API_TOKEN)',
-      secret_api_hint: '与私有运行仓密钥中的 CLOUDDIVE_API_TOKEN 一致（建议 ≥ 24 位），一键初始化时若未填将自动生成并同步。',
+      secret_api_label: '云桌面网关口令 (CLOUDDIVE_API_TOKEN)',
+      secret_api_hint: '与云端仓库密钥一致；留空会在首次开机时自动生成。',
       ph_api_token: '粘贴网关口令，或点击右侧生成',
       btn_gen_token: '生成强口令',
-      gen_token_notice: '已生成并存入 Cindy 保险库（仅本次显示，建议备份保存）：',
+      gen_token_notice: '已生成并存入保险库（仅显示一次）：',
       secret_archive_label: '加密存档密钥 (CLOUDDIVE_ARCHIVE_KEY)',
-      secret_archive_hint: '用于加密云端持久化快照。一键初始化时若未设置将自动生成并同步；如已有旧存档，请粘贴原密钥避免无法解密。',
+      secret_archive_hint: '用于加密桌面存档；留空自动生成，迁旧存档请填原密钥。',
       ph_archive_key: '粘贴存档密钥，或点击生成',
       btn_gen_archive: '生成存档密钥',
       btn_copy: '复制',
       btn_copied: '已复制',
       btn_hide: '隐藏',
-      sec_profiles: '私有运行仓档案 (Profiles)',
-      sec_profiles_desc: '每个档案绑定一个私有运行仓与独立加密存档，可直接调整核数/分辨率并实时同步到云端配置。',
+      sec_profiles: '已保存的云桌面',
+      sec_profiles_desc: '可调核数、改分辨率或切换默认桌面。',
       btn_import_cli: '从本机 ~/.config/clouddive 导入',
       btn_importing: '正在扫描…',
       btn_restart_spec: '存档并按新规格重启',
@@ -161,8 +163,8 @@
       opt_follow_global: '跟随全局默认',
       f_workdir: '绑定本机项目目录（可选，用于按项目自动匹配）',
       btn_save_profile: '保存并同步规格',
-      sec_prefs: '默认桌面与交互偏好（动态真生效）',
-      sec_prefs_desc: '修改核数、分辨率或光标标注时实时同步到运行中云桌面与私有仓配置。',
+      sec_prefs: '高级设置：默认画面与交互偏好',
+      sec_prefs_desc: '修改后自动同步到运行中的云桌面。',
       pref_backend: '默认云端后端',
       pref_resolution: '默认桌面分辨率',
       pref_cpus: '默认 CPU 核数',
@@ -183,7 +185,7 @@
       pill_need_setup: '待配置',
       btn_set_default: '设为默认',
       btn_delete: '删除',
-      profile_empty: '暂无档案。请先保存平台凭证，再使用上方「一键初始化私有运行仓」创建你的第一个云桌面。',
+      profile_empty: '还没有云桌面。贴好令牌后，回对话说「打开云电脑」或在上方新建即可。',
       saved_toast: '已保存',
       synced_toast: '已同步生效',
       sec_advanced: '高级与迁移（可选）：独立插件目录、本地 Vault 接入与旧版 CLI 导入',
@@ -210,20 +212,20 @@
       restart_notice: (id, cpus) => `档案「${id}」的新规格（${cpus} 核）已写入私有仓配置。为避免丢失会话，运行中实例未被强杀；点击下方按钮即可安全存档并按新规格重启。`,
     },
     en: {
-      sec_backends: 'CNB & GitHub Dual-Backend Overview',
-      sec_backends_desc: 'Configure CNB and GitHub side by side and switch default backends seamlessly.',
+      sec_backends: '1. Pick Platform · 2. Paste Token',
+      sec_backends_desc: 'Paste one token, then say "open my cloud desktop" in chat.',
       btn_switch_cnb: 'Use CNB as Default',
       btn_switch_github: 'Use GitHub as Default',
       btn_active_backend: 'Active Default',
-      sec_init: '3-Step Attach Existing or Create Private Repo',
-      sec_init_desc: 'Zero CLI required: choose CNB (recommended) or GitHub → connect token once (reused by default) → auto-discover your orgs & private repos to attach safely or create a new one.',
-      btn_refresh_repos: 'Fetch Orgs & Private Repos',
+      sec_init: '3. Attach or Create Repo',
+      sec_init_desc: 'Fetch your existing repos or create a new private one below.',
+      btn_refresh_repos: 'Find Existing Repos',
       mode_attach: 'Attach Existing',
       mode_create: 'Create New Private',
       btn_discover_iso: 'Fetch Repos w/ Token',
-      f_secret_adoption: 'Secret Adoption Mode',
-      f_user_api_token: 'Paste existing CLOUDDIVE_API_TOKEN',
-      ph_user_api_token: '>= 16 chars; stored locally only, remote untouched',
+      f_secret_adoption: 'Password Setup',
+      f_user_api_token: 'Paste existing gateway password (CLOUDDIVE_API_TOKEN)',
+      ph_user_api_token: '16+ chars, saved locally only, remote untouched',
       btn_attach_submit: 'Attach Safely',
       btn_attach_init_submit: 'Initialize & Attach',
       btn_attaching: 'Attaching…',
@@ -231,13 +233,15 @@
       btn_discover: 'Auto-Detect',
       btn_discovering: 'Detecting…',
       f_repo_name: 'Private Repo Name',
+      btn_repo_ts: 'Timestamp',
       f_cpus: 'CPU Cores',
       f_init_res: 'Default Resolution',
       f_secrets_repo: 'CNB Secrets Repo (default <owner>/secrets)',
       f_secrets_file: 'CNB Independent Secrets File',
       sec_cnb_secrets_adv: 'Optional: Custom CNB Secrets Repo & Filename (default clouddive-<id>.yml)',
-      vault_iso_toggle: 'Create isolated local Vault for this profile',
-      vault_iso_sub: 'Off = inherit global Vault (easy); On = isolated directory & keys, separated from global and other profiles',
+      vault_iso_summary: 'Advanced: Multi-account isolation (optional)',
+      vault_iso_toggle: 'Use separate account / isolated vault',
+      vault_iso_sub: 'Off = reuse default token; On = keep keys separate',
       f_vault_scope: 'Isolated Vault Scope',
       f_vault_provider: 'Isolated Vault Provider',
       opt_vault_enc: 'Local Encrypted Vault (AES-256-GCM, Recommended)',
@@ -258,11 +262,11 @@
       scope_default_tag: 'Global Default',
       btn_init_repo: 'One-Click Create & Initialize Private Repo',
       btn_initializing: 'Provisioning & syncing secrets…',
-      sec_credentials: 'Cloud Credentials & Encryption Vault',
-      sec_credentials_desc: 'Secrets stay in Cindy’s encrypted vault and never enter /kv or logs; saving mirrors method-scoped Node bindings for zero-CLI setup.',
+      sec_credentials: 'Advanced Keys (auto-generated, usually leave blank)',
+      sec_credentials_desc: 'Stored encrypted in Cindy vault only.',
       btn_doctor: 'Run Doctor',
       btn_doctor_running: 'Checking…',
-      secret_cnb_label: 'CNB Token (CNB_TOKEN)',
+      secret_cnb_label: 'CNB Token',
       secret_cnb_hint: 'Easiest setup: choose "All" resources and select the rightmost option on every permission row (click "?" for the visual guide). Saved only to Cindy encrypted vault.',
       secret_cnb_git_upgrade: 'Legacy token retained. Re-save once here to enable zero-CLI Git bootstrap, remote secret inspection, and automatic .cnb.yml CPU patching.',
       guide_help_aria: 'View CNB token permission guide',
@@ -304,8 +308,8 @@
       f_ai_iso_key: 'Dedicated API Key (stored only in isolated Vault)',
       confirm_iso_inherit_global: 'Confirm allowing this isolated profile to read the global default Vault AI key',
       ph_ai_api_key: 'Paste new key (leave blank to keep existing)',
-      sec_hybrid_ai: 'Host Hybrid Mode & Global AI Model Gateway',
-      sec_hybrid_ai_desc: 'Global AI API key stays encrypted locally in ~/.clouddive-plugin/vaults/default/secrets.enc (0600 + AES-256-GCM) and hot-injects into container RAM on boot—zero model keys in cloud repos.',
+      sec_hybrid_ai: 'Advanced: Hybrid Mode & AI Model',
+      sec_hybrid_ai_desc: 'Model API keys stay encrypted locally and are never written to cloud repos.',
       pill_ai_key_set: 'Local Key Saved',
       pill_ai_key_unset: 'No Key',
       pill_ai_key_cnb: 'CNB Built-in',
@@ -324,28 +328,28 @@
       btn_save: 'Save',
       btn_clear: 'Clear',
       link_cnb_token: 'Open CNB Token Console ↗',
-      secret_gh_label: 'GitHub Credentials (GitHub Codespaces Backend Only)',
-      secret_gh_hint: 'Skip this if you use CNB. For GitHub Codespaces, local gh CLI login is reused automatically or expand below for a fallback PAT.',
-      secret_gh_ready_cli: 'Local gh CLI login detected — GitHub Codespaces is ready.',
-      secret_gh_managed: 'GitHub sign-in is managed by Cindy host. Expand below only for a fallback PAT.',
-      gh_fallback_summary: 'Other connection: fallback GitHub PAT',
-      secret_gh_pat_hint: 'Used when local gh CLI is unavailable. Needs repo and codespace scopes.',
+      secret_gh_label: 'GitHub Credentials (GitHub only)',
+      secret_gh_hint: 'Skip for CNB. Reuses local gh automatically, or add a fallback PAT below.',
+      secret_gh_ready_cli: 'Local gh login detected — GitHub Codespaces is ready.',
+      secret_gh_managed: 'Managed by Cindy host. Expand below only for a fallback PAT.',
+      gh_fallback_summary: 'Use a fallback GitHub PAT',
+      secret_gh_pat_hint: 'Paste a PAT with repo and codespace scopes.',
       ph_gh_pat: 'ghp_... or github_pat_...',
       link_gh_token: 'Create GitHub Classic PAT ↗',
-      secret_api_label: 'CloudDive Gateway Token (CLOUDDIVE_API_TOKEN)',
-      secret_api_hint: 'Must match CLOUDDIVE_API_TOKEN in your private runner secrets (24+ chars). Auto-generated if unset during one-click init.',
+      secret_api_label: 'Gateway Token (CLOUDDIVE_API_TOKEN)',
+      secret_api_hint: 'Matches your repo secret; auto-generated on first launch if blank.',
       ph_api_token: 'Paste gateway token or generate one',
       btn_gen_token: 'Generate Strong Token',
-      gen_token_notice: 'Generated and saved to Cindy vault (shown once — back up if needed):',
-      secret_archive_label: 'Encrypted Archive Key (CLOUDDIVE_ARCHIVE_KEY)',
-      secret_archive_hint: 'Encrypts persistent snapshots. Auto-generated during one-click setup; paste existing key if migrating old archives.',
+      gen_token_notice: 'Generated and saved to vault (shown once):',
+      secret_archive_label: 'Archive Encryption Key (CLOUDDIVE_ARCHIVE_KEY)',
+      secret_archive_hint: 'Encrypts desktop snapshots; auto-generated unless migrating old archives.',
       ph_archive_key: 'Paste archive key or generate one',
       btn_gen_archive: 'Generate Archive Key',
       btn_copy: 'Copy',
       btn_copied: 'Copied',
       btn_hide: 'Hide',
-      sec_profiles: 'Private Runner Profiles',
-      sec_profiles_desc: 'Each profile binds a private runner repository and encrypted archive with live CPU/resolution sync.',
+      sec_profiles: 'Saved Desktops',
+      sec_profiles_desc: 'Adjust CPUs, resolution, or default desktop per profile.',
       btn_import_cli: 'Import from ~/.config/clouddive',
       btn_importing: 'Scanning…',
       btn_restart_spec: 'Save & Restart with New Spec',
@@ -363,8 +367,8 @@
       opt_follow_global: 'Follow global default',
       f_workdir: 'Bound Local Project Path (Optional)',
       btn_save_profile: 'Save & Sync Spec',
-      sec_prefs: 'Default Desktop & Interaction Preferences (Live Sync)',
-      sec_prefs_desc: 'CPU, resolution, and auto-overlay changes actively drive GitHub SKUs, CNB .cnb.yml, and running gateways.',
+      sec_prefs: 'Advanced: Display & Interaction Preferences',
+      sec_prefs_desc: 'Changes sync live to running desktops.',
       pref_backend: 'Default Backend',
       pref_resolution: 'Default Desktop Resolution',
       pref_cpus: 'Default CPU Cores',
@@ -385,7 +389,7 @@
       pill_need_setup: 'Setup needed',
       btn_set_default: 'Set Default',
       btn_delete: 'Delete',
-      profile_empty: 'No profiles yet. Save your platform token and use One-Click Private Runner Setup above to create your first cloud desktop.',
+      profile_empty: 'No desktops yet. Save a token, then say "open my cloud desktop" in chat or create one above.',
       saved_toast: 'Saved',
       synced_toast: 'Synced live',
       sec_advanced: 'Advanced & Migration (Optional): Plugin Home, Local Vault & Legacy CLI Import',
@@ -435,7 +439,7 @@
     profile_strategy: 'default',
     auto_overlay: true,
     hybrid_mode_enabled: true,
-    hybrid_embedded_chat: 'hidden',
+    hybrid_embedded_chat: 'visible',
     hybrid_compact_bar: true,
     global_ai: { enabled: false, provider: 'qwen', baseUrl: '', model: 'qwen-plus', visionModel: '', injectOnBoot: true },
     defaultProfileId: '',
@@ -837,7 +841,7 @@
     if (hm) hm.checked = hybridOn;
     const hc = document.getElementById('pref-hybridHideChat');
     if (hc) {
-      hc.checked = kvState.hybrid_embedded_chat !== 'visible';
+      hc.checked = kvState.hybrid_embedded_chat === 'hidden';
       hc.disabled = !hybridOn;
     }
     const hb = document.getElementById('pref-hybridCompactBar');
@@ -962,6 +966,13 @@
         title.appendChild(defPill);
       }
 
+      if (p.pendingSecretsSync?.required) {
+        const pendPill = document.createElement('span');
+        pendPill.className = 'cd-pill cd-pill-warn';
+        pendPill.textContent = isZh() ? '待同步 Secrets' : 'Secrets Pending';
+        title.appendChild(pendPill);
+      }
+
       const effCpus = Number(p.cpus || kvState.default_cpus || 4);
       const sub = document.createElement('div');
       sub.className = 'cd-profile-sub';
@@ -1016,6 +1027,26 @@
         }
       });
       acts.appendChild(cpuSel);
+
+      if (p.pendingSecretsSync?.required) {
+        const btnClearPend = document.createElement('button');
+        btnClearPend.type = 'button';
+        btnClearPend.className = 'cd-btn cd-btn-warn cd-btn-sm';
+        btnClearPend.textContent = isZh() ? '已配齐 Secrets' : 'Mark Synced';
+        btnClearPend.addEventListener('click', async () => {
+          btnClearPend.disabled = true;
+          try {
+            await applyProfileMutation({ action: 'clear_pending_secrets', profileId: p.id });
+            renderProfiles();
+            showToast(pack.saved_toast);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            btnClearPend.disabled = false;
+          }
+        });
+        acts.appendChild(btnClearPend);
+      }
 
       if (p.id !== kvState.defaultProfileId) {
         const btnDef = document.createElement('button');
@@ -1308,7 +1339,24 @@
     }
     if (paneA) paneA.hidden = setWizardMode !== 'attach';
     if (formC) formC.hidden = setWizardMode !== 'create';
+    if (setWizardMode === 'create') applySetTimestampRepoName();
     syncInitBackendVisibility();
+  }
+
+  let setLastAttachUiState = null;
+
+  function resetSettingsAttachSelectionUi() {
+    setLastAttachUiState = null;
+    const modeSel = document.getElementById('set-attach-adoption-mode');
+    if (modeSel) {
+      modeSel.textContent = '';
+      modeSel.value = '';
+    }
+    const tokEl = document.getElementById('set-attach-user-token');
+    if (tokEl) tokEl.value = '';
+    const tokWrap = document.getElementById('set-attach-user-tok-wrap');
+    if (tokWrap) tokWrap.hidden = true;
+    shared.renderAttachExtraBox(document.getElementById('set-attach-secret-link-box'), null);
   }
 
   function renderSettingsAttachConfirm() {
@@ -1319,6 +1367,7 @@
     const repo = (cached?.repos || []).find((r) => r.slug === setSelectedAttachSlug);
     if (!repo || repo.alreadyBoundProfileId) {
       form.hidden = true;
+      shared.renderAttachExtraBox(document.getElementById('set-attach-secret-link-box'), null);
       return;
     }
     form.hidden = false;
@@ -1332,18 +1381,18 @@
     const modeSel = document.getElementById('set-attach-adoption-mode');
     const tokWrap = document.getElementById('set-attach-user-tok-wrap');
     const hintEl = document.getElementById('set-attach-hint');
+    const linkBox = document.getElementById('set-attach-secret-link-box');
     const btn = document.getElementById('btn-set-attach-submit');
     syncSetAttachAiOverrideUi();
 
-    const effProbeState =
-      setSelectedInspect && setSelectedInspect.repo === repo.slug && setSelectedInspect.probeState
-        ? setSelectedInspect.probeState
-        : repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
+    const effInspect = setSelectedInspect && setSelectedInspect.repo === repo.slug ? setSelectedInspect : null;
+    const effProbeState = effInspect?.probeState || repo.probeState || (repo.isCloudDive ? 'confirmed_clouddive' : 'unprobed');
 
     if (setInspecting || effProbeState === 'unprobed') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      if (hintEl) hintEl.textContent = zh ? '正在实时探测仓库模板与远端密钥状态，请稍候…' : 'Probing repository template & secrets status…';
+      shared.renderAttachExtraBox(linkBox, null);
+      if (hintEl) hintEl.textContent = zh ? '正在检查仓库配置与密码状态…' : 'Checking repository template & password status…';
       if (btn) {
         btn.disabled = true;
         btn.textContent = zh ? '正在探测…' : 'Probing…';
@@ -1354,11 +1403,12 @@
     if (effProbeState === 'probe_failed') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      const errMsg = setSelectedInspect?.probeError || repo.probeError || '';
+      shared.renderAttachExtraBox(linkBox, null);
+      const errMsg = effInspect?.probeError || repo.probeError || '';
       if (hintEl) {
         hintEl.textContent = zh
-          ? `模板探测失败${errMsg ? `（${errMsg}）` : ''}：为防止误把已有仓当空仓覆盖，已阻止接入。请检查网络或令牌权限后重新点击该仓库复检。`
-          : `Template probe failed${errMsg ? ` (${errMsg})` : ''}: attach blocked to prevent overwriting an existing repo. Check network/permissions and click the repo to re-probe.`;
+          ? `检查仓库配置失败${errMsg ? `（${errMsg}）` : ''}：为防误改原仓已暂停接入，请重新点击该仓库重试。`
+          : `Template probe failed${errMsg ? ` (${errMsg})` : ''}: attach blocked to prevent overwriting an existing repo. Click the repo to re-probe.`;
       }
       if (btn) {
         btn.disabled = true;
@@ -1372,7 +1422,13 @@
     if (effProbeState === 'confirmed_empty') {
       if (adoptWrap) adoptWrap.hidden = true;
       if (tokWrap) tokWrap.hidden = true;
-      if (hintEl) hintEl.textContent = zh ? '已明确确认该私有仓暂无 CloudDive 模板，接入时将写入启动配置并仅同步网关口令（不覆写既有存档密钥）。' : 'Confirmed empty private repo: attaching will bootstrap templates & sync gateway token (never overwrites existing archive key).';
+      shared.renderAttachExtraBox(linkBox, null);
+      const br = effInspect?.branch || repo.branch || '';
+      if (hintEl) {
+        hintEl.textContent = zh
+          ? `该私有仓${br ? `（分支 ${br}）` : ''}暂未配置 CloudDive，继续接入会写入启动配置；如需全新隔离环境可切到「新建私有仓」。`
+          : `This private repo${br ? ` (branch ${br})` : ''} has no CloudDive config yet. Continuing will write startup files, or switch to "Create New Private" for a fresh repo.`;
+      }
       if (btn) btn.textContent = pack.btn_attach_init_submit;
       return;
     }
@@ -1381,42 +1437,30 @@
     if (btn) btn.textContent = pack.btn_attach_submit;
     if (!modeSel) return;
 
+    const uiState = shared.deriveAttachSecretUiState(effInspect, {
+      backend,
+      isIso,
+      localGatewayTokenPresent: Boolean(secretsStatus.clouddive_api_token?.saved),
+      zh,
+    });
+    setLastAttachUiState = uiState;
+
     const prev = modeSel.value;
     modeSel.textContent = '';
-    const opts = [];
-    if (backend === 'cnb') {
-      const sec = setSelectedInspect?.secretsInspect;
-      const matched = Boolean(!isIso && sec?.exists && sec?.hasApiToken && sec?.matchesLocalGatewayToken);
-      if (matched) opts.push(['inherit-global', zh ? '沿用全局 Vault 无损绑定（指纹一致 · 推荐）' : 'Bind w/ Global Vault (Matched · Recommended)']);
-      opts.push(['adopt-isolated', zh ? '独立 Vault 无损承接原密钥（推荐 · 不改远端）' : 'Adopt into Isolated Vault (Recommended · Zero Remote Edits)']);
-      if (!isIso) opts.push(['sync-api-token-only', zh ? '仅同步本地全局网关口令（保留存档密钥不动）' : 'Sync API Token Only (Keep Remote Archive Key)']);
-      opts.push(['user-supplied-token', zh ? '手动粘贴该仓原有 CLOUDDIVE_API_TOKEN' : 'Paste Existing CLOUDDIVE_API_TOKEN']);
-      for (const [v, lbl] of opts) {
-        const o = document.createElement('option');
-        o.value = v;
-        o.textContent = lbl;
-        modeSel.appendChild(o);
-      }
-      modeSel.value = prev && opts.some(([v]) => v === prev) ? prev : matched ? 'inherit-global' : 'adopt-isolated';
-    } else {
-      const hasGw = Boolean(secretsStatus.clouddive_api_token?.saved);
-      if (!isIso && hasGw) opts.push(['reuse-local', zh ? '沿用本地网关口令直接绑定（不改远端）' : 'Reuse Local Gateway Token (Remote Untouched)']);
-      opts.push(['user-supplied-token', zh ? '粘贴该仓原有 CLOUDDIVE_API_TOKEN（不改远端）' : 'Paste Existing CLOUDDIVE_API_TOKEN']);
-      opts.push(['sync-api-token-only', zh ? '仅同步新 CLOUDDIVE_API_TOKEN（不动存档密钥）' : 'Sync CLOUDDIVE_API_TOKEN Only (Keep Archive Key)']);
-      for (const [v, lbl] of opts) {
-        const o = document.createElement('option');
-        o.value = v;
-        o.textContent = lbl;
-        modeSel.appendChild(o);
-      }
-      modeSel.value = prev && opts.some(([v]) => v === prev) ? prev : !isIso && hasGw ? 'reuse-local' : 'user-supplied-token';
+    for (const [v, lbl] of uiState.options) {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = lbl;
+      modeSel.appendChild(o);
     }
+    modeSel.value = prev && uiState.options.some(([v]) => v === prev) ? prev : uiState.defaultMode;
     if (tokWrap) tokWrap.hidden = modeSel.value !== 'user-supplied-token';
     if (hintEl) {
-      hintEl.textContent = zh
-        ? '接入已有仓绝不覆盖 .cnb.yml / devcontainer.json，也绝不覆写远端 CLOUDDIVE_ARCHIVE_KEY。'
-        : 'Attaching never overwrites .cnb.yml / devcontainer.json or remote CLOUDDIVE_ARCHIVE_KEY.';
+      hintEl.textContent = uiState.statusText;
     }
+    shared.renderAttachExtraBox(linkBox, uiState, {
+      onSwitchToCreate: () => setSettingsMode('create'),
+    });
   }
 
   function renderSettingsDiscovery() {
@@ -1491,11 +1535,16 @@
         btn.appendChild(top);
         const sub = document.createElement('div');
         sub.className = 'cd-hint cd-hint-tight';
-        sub.textContent = [r.detected?.cpus ? `${r.detected.cpus}c` : '', r.detected?.resolution || '', r.detected?.secretsFile || ''].filter(Boolean).join(' · ');
+        if (pState === 'confirmed_clouddive' && r.detected) {
+          sub.textContent = [r.detected.cpus ? `${r.detected.cpus}c` : '', r.detected.resolution || '', r.detected.secretsFile || ''].filter(Boolean).join(' · ');
+        } else {
+          sub.textContent = r.description || (r.branch ? `${zh ? '分支' : 'branch'} ${r.branch}` : '');
+        }
         if (sub.textContent) btn.appendChild(sub);
         btn.addEventListener('click', () => {
           setSelectedAttachSlug = r.slug;
           setSelectedInspect = null;
+          resetSettingsAttachSelectionUi();
           const pidEl = document.getElementById('set-attach-profile-id');
           if (pidEl) pidEl.value = deriveSettingsProfileId(backend, r.slug);
           renderSettingsDiscovery();
@@ -1516,15 +1565,19 @@
     const backend = document.getElementById('init-backend')?.value === 'github' ? 'github' : 'cnb';
     const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
     const isoTok = isIso ? String(document.getElementById('init-vault-token')?.value || '').trim() : '';
+    const confirmedBranch =
+      (repo.probeState === 'confirmed_clouddive' || repo.probeState === 'confirmed_empty') && repo.branch
+        ? repo.branch
+        : '';
     try {
       const res = await rpcCall(
         'ui/inspect_existing_repo',
         {
           backend,
           repo: repo.slug,
-          ...(repo.branch ? { branch: repo.branch } : {}),
-          ...(repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
-          ...(repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
+          ...(confirmedBranch ? { branch: confirmedBranch } : {}),
+          ...(repo.probeState === 'confirmed_clouddive' && repo.detected?.secretsRepo ? { secretsRepo: repo.detected.secretsRepo } : {}),
+          ...(repo.probeState === 'confirmed_clouddive' && repo.detected?.secretsFile ? { secretsFile: repo.detected.secretsFile } : {}),
           ...(isoTok ? { ephemeralToken: isoTok } : {}),
         },
         35000,
@@ -1536,7 +1589,7 @@
         repo.probeState = res.probeState || (res.isCloudDive ? 'confirmed_clouddive' : 'confirmed_empty');
         repo.isCloudDive = repo.probeState === 'confirmed_clouddive';
         repo.probeError = res.probeError || '';
-        if (res.detected) repo.detected = res.detected;
+        repo.detected = repo.probeState === 'confirmed_clouddive' ? (res.detected || null) : null;
       }
     } catch (err) {
       if (!setInspectGuard.isCurrent(token)) return;
@@ -1563,6 +1616,8 @@
       setWizardMode = firstCd ? 'attach' : 'create';
       if (firstCd) {
         setSelectedAttachSlug = firstCd.slug;
+        setSelectedInspect = null;
+        resetSettingsAttachSelectionUi();
         const pidEl = document.getElementById('set-attach-profile-id');
         if (pidEl) pidEl.value = deriveSettingsProfileId(backend, firstCd.slug);
         void inspectSettingsRepo(firstCd);
@@ -1578,6 +1633,19 @@
     }
   }
 
+  let setRepoNameUserEdited = false;
+  let setProfileIdUserEdited = false;
+
+  function applySetTimestampRepoName({ force = false } = {}) {
+    if (!force && setRepoNameUserEdited) return;
+    const repoEl = document.getElementById('init-repo-name');
+    const profEl = document.getElementById('init-profile-id');
+    const name = shared.generateTimestampRepoName();
+    if (repoEl) repoEl.value = name;
+    if (profEl && !setProfileIdUserEdited) profEl.value = name;
+    syncInitBackendVisibility();
+  }
+
   function bindEvents() {
     document.getElementById('btn-use-cnb')?.addEventListener('click', () => switchDefaultBackend('cnb'));
     document.getElementById('btn-use-github')?.addEventListener('click', () => switchDefaultBackend('github'));
@@ -1585,11 +1653,26 @@
       syncInitBackendVisibility();
       setSelectedAttachSlug = '';
       setSelectedInspect = null;
+      resetSettingsAttachSelectionUi();
       renderSettingsDiscovery();
     });
     document.getElementById('init-vault-isolated')?.addEventListener('change', syncInitBackendVisibility);
     document.getElementById('init-vault-mode')?.addEventListener('change', syncInitBackendVisibility);
-    document.getElementById('init-profile-id')?.addEventListener('input', syncInitBackendVisibility);
+    document.getElementById('btn-set-init-repo-ts')?.addEventListener('click', () => {
+      setRepoNameUserEdited = false;
+      applySetTimestampRepoName({ force: true });
+    });
+    document.getElementById('init-repo-name')?.addEventListener('input', () => {
+      setRepoNameUserEdited = true;
+      const raw = String(document.getElementById('init-repo-name')?.value || '').trim();
+      const profEl = document.getElementById('init-profile-id');
+      if (profEl && !setProfileIdUserEdited && raw) profEl.value = shared.deriveScopeSlug(raw);
+      syncInitBackendVisibility();
+    });
+    document.getElementById('init-profile-id')?.addEventListener('input', () => {
+      setProfileIdUserEdited = true;
+      syncInitBackendVisibility();
+    });
     document.getElementById('set-attach-profile-id')?.addEventListener('input', syncInitBackendVisibility);
     document.getElementById('set-attach-ai-override-mode')?.addEventListener('change', syncSetAttachAiOverrideUi);
     document.getElementById('init-vault-scope')?.addEventListener('input', () => { initScopeManuallyEdited = true; });
@@ -1628,6 +1711,7 @@
       }
       setSelectedAttachSlug = slug;
       setSelectedInspect = null;
+      resetSettingsAttachSelectionUi();
       const pidEl = document.getElementById('set-attach-profile-id');
       if (pidEl) pidEl.value = deriveSettingsProfileId(backend, entry.slug);
       setWizardMode = 'attach';
@@ -1636,8 +1720,13 @@
       await inspectSettingsRepo(entry);
     });
     document.getElementById('set-attach-adoption-mode')?.addEventListener('change', () => {
+      const val = document.getElementById('set-attach-adoption-mode')?.value || '';
       const wrap = document.getElementById('set-attach-user-tok-wrap');
-      if (wrap) wrap.hidden = document.getElementById('set-attach-adoption-mode')?.value !== 'user-supplied-token';
+      if (wrap) wrap.hidden = val !== 'user-supplied-token';
+      const hintEl = document.getElementById('set-attach-hint');
+      if (hintEl && setLastAttachUiState?.hintsByMode?.[val]) {
+        hintEl.textContent = setLastAttachUiState.hintsByMode[val];
+      }
     });
     document.getElementById('btn-discover-repos')?.addEventListener('click', () => {
       const isIso = Boolean(document.getElementById('init-vault-isolated')?.checked);
@@ -1885,6 +1974,8 @@
             await refreshSecrets();
             const generatedNotices = Array.isArray(initSec?.generated) ? initSec.generated : [];
             if (generatedNotices.length > 0) {
+              const advSec = document.getElementById('set-advanced-secrets-details');
+              if (advSec) advSec.open = true;
               const genBox = document.getElementById('gen-token-box');
               const genVal = document.getElementById('gen-token-val');
               if (genBox && genVal) {
@@ -1926,7 +2017,7 @@
                     ...(vaultEndpoint ? { vaultEndpoint, vaultTokenEnv } : {}),
                   }
                 : {}),
-              ...(backend === 'cnb' ? { secretsRepo: secretsRepo || `${owner}/secrets`, ...(secretsFile ? { secretsFile } : {}) } : {}),
+              ...(backend === 'cnb' ? { ...(secretsRepo ? { secretsRepo } : {}), ...(secretsFile ? { secretsFile } : {}) } : {}),
               setDefault: true,
             },
             90000,
@@ -1964,6 +2055,9 @@
           initOutput.hidden = false;
           initOutput.className = `cd-banner ${res.secretsSynced !== false ? 'cd-banner-ok' : 'cd-banner-warn'}`;
           initOutput.textContent = lines.join('\n');
+          setRepoNameUserEdited = false;
+          setProfileIdUserEdited = false;
+          applySetTimestampRepoName({ force: true });
         } catch (err) {
           initOutput.hidden = false;
           initOutput.className = 'cd-banner cd-banner-err';
@@ -2472,6 +2566,7 @@
   }
 
   bindEvents();
+  applySetTimestampRepoName();
   syncInitBackendVisibility();
   void initLocale().then(() => Promise.all([refreshSecrets(), loadKv(), refreshPluginHome(), refreshSetAiStatus()]));
 })();
