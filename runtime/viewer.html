@@ -2953,7 +2953,13 @@ let waitingCount = 0;
 let interactiveWaitingCount = 0;
 let directTakeover = true;
 let takeoverInFlight = null;
+const RETURN_GRACE_MS = 2500;
+let returnGraceUntil = 0;
 let feedbackText = "";
+
+function isAutoTakeoverBlocked() {
+  return Date.now() < returnGraceUntil;
+}
 let feedbackTimer = null;
 let toastTimer = null;
 let connected = false;
@@ -4485,7 +4491,12 @@ function connectEvents() {
       const prevControl = control;
       if (typeof d.userControl === "boolean") {
         control = d.userControl;
-        if (!control) releaseDesktopInput();
+        if (!control) {
+          releaseDesktopInput();
+          if (prevControl) {
+            returnGraceUntil = Date.now() + RETURN_GRACE_MS;
+          }
+        }
       }
       if (typeof d.revision === "number") revision = d.revision;
       if (typeof d.waitingCount === "number") waitingCount = d.waitingCount;
@@ -4861,9 +4872,11 @@ const inputTransport = new ViewerInputTransport({
 });
 inputTransport.open();
 
-async function setBrowserControl(wantUser) {
+async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
   if (wantUser && takeoverInFlight) return takeoverInFlight;
   if (!wantUser) releaseDesktopInput();
+  if (!wantUser) returnGraceUntil = Date.now() + RETURN_GRACE_MS;
+  else if (!fromAutoTakeover) returnGraceUntil = 0;
   toggleBtn.disabled = true;
   handoffReturnBtn.disabled = true;
   const p = (async () => {
@@ -4883,10 +4896,13 @@ async function setBrowserControl(wantUser) {
           interactiveWaitingCount = data.interactiveWaitingCount;
         }
         if (!wantUser && !control) {
+          returnGraceUntil = Date.now() + RETURN_GRACE_MS;
           const resumed =
             Number(data.resumedWaiters || 0) > 0 ||
             (Array.isArray(data.resumedInteractiveWaiters) && data.resumedInteractiveWaiters.length > 0);
           showFeedback(resumed ? "Returned to Agent — Bot resumed" : "Returned to Agent", resumed ? 3500 : 2500);
+        } else if (wantUser && control && !prevControl && fromAutoTakeover) {
+          showFeedback("你已接管控制权 · 操作完点「Return to Agent」交还", 3000);
         } else {
           clearTimeout(feedbackTimer);
           feedbackText = "";
@@ -4917,12 +4933,13 @@ async function setBrowserControl(wantUser) {
   return p;
 }
 
-function submitDesktopInput(action) {
+function submitDesktopInput(action, { allowAutoTakeover = true } = {}) {
   if (lifecyclePhase !== "running") return;
   notifyStreamActivity();
   if (!control) {
+    if (!allowAutoTakeover || isAutoTakeoverBlocked()) return;
     if (!directTakeover && !takeoverInFlight) return;
-    void setBrowserControl(true).then((ok) => {
+    void setBrowserControl(true, { fromAutoTakeover: true }).then((ok) => {
       if (ok && control) inputTransport.enqueue(action);
     });
     return;
@@ -5000,8 +5017,8 @@ touch.addEventListener("pointerdown", (evt) => {
   const deskPt = mapClientToDesktop(evt.clientX, evt.clientY, currentLayout);
   if (!deskPt && !isPanMode) return;
   if (deskPt) report("point", { y: evt.clientY / Math.max(1, window.innerHeight) });
-  if (!control && directTakeover && deskPt && zoom <= 1.05) {
-    void setBrowserControl(true);
+  if (!control && directTakeover && !isAutoTakeoverBlocked() && deskPt && zoom <= 1.05) {
+    void setBrowserControl(true, { fromAutoTakeover: true });
   }
 
   activeDrag = {
@@ -5104,10 +5121,11 @@ touch.addEventListener("pointercancel", () => {
 touch.addEventListener("contextmenu", (evt) => evt.preventDefault());
 touch.addEventListener("wheel", (evt) => {
   evt.preventDefault();
+  if (!control) return;
   const deskPt = mapClientToDesktop(evt.clientX, evt.clientY, currentLayout);
   if (!deskPt) return;
   const sc = mapWheelToDesktopScroll(evt.deltaX, evt.deltaY, { rotated: landscapeFill });
-  submitDesktopInput({ action: "scroll", ...deskPt, dx: sc.dx, dy: sc.dy });
+  submitDesktopInput({ action: "scroll", ...deskPt, dx: sc.dx, dy: sc.dy }, { allowAutoTakeover: false });
 }, { passive: false });
 
 const DESKTOP_KEY_TABLE = Object.freeze({

@@ -13123,6 +13123,16 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
     ...(chosenMachine ? { machine: chosenMachine } : {}),
     ...(specSyncNote ? { specSyncNote } : {}),
     health,
+    control: statusData?.control?.control || (statusData?.control?.userControl ? 'user' : 'agent'),
+    userControl: Boolean(statusData?.control?.userControl),
+    ...(statusData?.control?.userControl
+      ? {
+          controlNote: t(
+            '当前云桌面处于人工接管状态，如需 Agent 操控请先确认用户已交还控制权（用户明确口头确认已交还时，可调用 clouddive_manage(operation="control", owner="agent") 接回）。',
+            'Desktop is currently under human control. Ask the user to return control, or call clouddive_manage(operation="control", owner="agent") once the user explicitly confirms in chat.',
+          ),
+        }
+      : {}),
     restoreFailed: Boolean(health.restoreFailed || statusData.restoreFailed),
     resolution: finalRes,
     cpus: actualCpus,
@@ -13460,6 +13470,16 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
         vaultScope,
       });
     }
+  } else {
+    // Even when url is omitted, bring the active browser tab visibly to front so the user never sees a stale tab.
+    try {
+      await gatewayApi(active.baseUrl, 'POST', '/browser', {
+        body: { args: { action: 'focus_tab' } },
+        timeoutMs: 8000,
+        callId,
+        vaultScope,
+      });
+    } catch {}
   }
 
   const handoffId = 'handoff-callout';

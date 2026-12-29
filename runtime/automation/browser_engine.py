@@ -3756,11 +3756,15 @@ class BrowserEngine:
         self._revoked_revisions_lt: int = 0
         self._revocation_waiters: set[asyncio.Event] = set()
         self._any_dialog_waiters: set[asyncio.Event] = set()
+        self._needs_foreground_sync: bool = False
         self._lock = asyncio.Lock()
 
     def notify_control_state(self, control: Any, revision: Any = None) -> None:
         """Immediately record human takeover revocation without waiting for delayed CDP detach or self._lock."""
-        if str(control or "").strip().lower() == "user":
+        ctrl_low = str(control or "").strip().lower()
+        if ctrl_low in ("user", "agent"):
+            self._needs_foreground_sync = True
+        if ctrl_low == "user":
             try:
                 rev_int = int(revision)
             except (TypeError, ValueError):
@@ -4127,12 +4131,13 @@ class BrowserEngine:
     async def detach(self) -> dict[str, Any]:
         """Release Playwright CDP connection cleanly without terminating Chrome."""
         async with self._lock:
-            await self._reset_connection()
+            await self._reset_connection(keep_playwright=True)
             return {"ok": True, "detached": True}
 
-    async def _reset_connection(self) -> None:
+    async def _reset_connection(self, *, keep_playwright: bool = False) -> None:
         self._active_page = None
         self._context = None
+        self._needs_foreground_sync = True
         self._opened_from.clear()
         self._last_download.clear()
         self._crashed_pages.clear()
@@ -4153,7 +4158,7 @@ class BrowserEngine:
             except Exception:
                 pass
             self._browser = None
-        if self._playwright is not None:
+        if not keep_playwright and self._playwright is not None:
             try:
                 await self._playwright.stop()
             except Exception:
@@ -4521,14 +4526,15 @@ class BrowserEngine:
             return fresh_page, True
 
     async def _connect_over_cdp_once(self, timeout_ms: int) -> None:
-        await self._reset_connection()
-        from playwright.async_api import async_playwright
+        await self._reset_connection(keep_playwright=True)
+        if self._playwright is None:
+            from playwright.async_api import async_playwright
 
-        self._playwright = await async_playwright().start()
+            self._playwright = await async_playwright().start()
         try:
             self._browser = await self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=timeout_ms)
         except Exception:
-            await self._reset_connection()
+            await self._reset_connection(keep_playwright=False)
             raise
 
     async def _ensure_connected(self):
@@ -5009,7 +5015,40 @@ class BrowserEngine:
                 error_category=cat,
             )
 
-    async def _get_active_page(self, *, observe_current: bool = False):
+    async def _detect_foreground_page(self, pages: list[Any], current: Any) -> Any:
+        if len(pages) == 1:
+            return pages[0]
+        cur_visible = False
+        if current is not None and current not in self._pending_dialogs:
+            cur_visible, cur_focused = await self._probe_page_state(current)
+            if cur_focused:
+                return current
+
+        other_visible: list[Any] = []
+        for pg in reversed(pages):
+            if pg is current or pg in self._pending_dialogs:
+                continue
+            visible, focused = await self._probe_page_state(pg)
+            if focused:
+                return pg
+            if visible:
+                other_visible.append(pg)
+
+        # When no tab holds document focus (e.g. overlapping Chrome windows or non-browser X11 focus),
+        # preserve current as long as it is still visible instead of letting a higher-index
+        # background window tab hijack it.
+        if current is not None and cur_visible:
+            return current
+
+        if len(other_visible) == 1:
+            return other_visible[0]
+        if len(other_visible) > 1:
+            win_title = await self._get_x11_active_window_title()
+            matched = await self._match_page_by_window_title(other_visible, win_title)
+            return matched or other_visible[0]
+        return current if current is not None else pages[-1]
+
+    async def _get_active_page(self, *, observe_current: bool = False, sync_foreground: bool = True):
         await self._ensure_connected()
         pages = self._valid_pages()
         if not pages:
@@ -5020,42 +5059,16 @@ class BrowserEngine:
         current = self._active_page if self._active_page in pages else None
         if observe_current:
             # Read-only observation MUST NEVER mutate self._active_page or wake/create tabs.
-            if len(pages) == 1:
-                return pages[0]
-            cur_visible = False
-            if current is not None and current not in self._pending_dialogs:
-                cur_visible, cur_focused = await self._probe_page_state(current)
-                if cur_focused:
-                    return current
+            return await self._detect_foreground_page(pages, current)
 
-            other_visible: list[Any] = []
-            for pg in reversed(pages):
-                if pg is current or pg in self._pending_dialogs:
-                    continue
-                visible, focused = await self._probe_page_state(pg)
-                if focused:
-                    return pg
-                if visible:
-                    other_visible.append(pg)
+        if current is None or (sync_foreground and self._needs_foreground_sync):
+            # Sync with Chrome's real visible foreground tab after reconnect or human takeover/return
+            # so Agent reads/acts on the tab the user is actually viewing instead of a stale tab.
+            self._active_page = await self._detect_foreground_page(pages, current)
+            self._needs_foreground_sync = False
+            return self._active_page
 
-            # When no tab holds document focus (e.g. overlapping Chrome windows or non-browser X11 focus),
-            # preserve current as long as it is still visible instead of letting a higher-index
-            # background window tab hijack it.
-            if current is not None and cur_visible:
-                return current
-
-            if len(other_visible) == 1:
-                return other_visible[0]
-            if len(other_visible) > 1:
-                win_title = await self._get_x11_active_window_title()
-                matched = await self._match_page_by_window_title(other_visible, win_title)
-                return matched or other_visible[0]
-            return current if current is not None else pages[-1]
-
-        if current is not None:
-            return current
-        self._active_page = pages[-1]
-        return self._active_page
+        return current
 
     async def _collect_tabs_info(
         self, active_page: Any, pages: list[Any] | None = None,
@@ -6202,7 +6215,10 @@ class BrowserEngine:
             page = bound_page
         else:
             initial_page_ids = None
-            page = await self._get_active_page(observe_current=observe_current and action not in ("switch_tab", "new_tab"))
+            page = await self._get_active_page(
+                observe_current=observe_current and action not in ("switch_tab", "new_tab"),
+                sync_foreground=action not in ("switch_tab", "new_tab"),
+            )
         overlay_hint: dict[str, Any] | None = None
         auto_dismissed_dialog: dict[str, Any] | None = None
 
@@ -6272,6 +6288,12 @@ class BrowserEngine:
                 nav_coro = _protected_goto_coro()
                 guard_is_dispatched = lambda: goto_dispatched[0]
             else:
+                # Raise the target tab visibly before navigation starts so the viewer immediately
+                # shows the page loading instead of leaving an older background tab on screen.
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
                 nav_coro = self._goto_with_crash_recovery(
                     page,
                     url,
@@ -6313,6 +6335,7 @@ class BrowserEngine:
 
         elif action == "new_tab":
             page = await self._create_fresh_page()
+            self._needs_foreground_sync = False
             recovered = False
             if args.get("url"):
                 dialog_triggered, goto_res = await self._await_with_dialog_guard(
@@ -6898,6 +6921,13 @@ class BrowserEngine:
         elif action == "tabs":
             out = {"ok": True, "action": "tabs", **(await self._page_meta(page))}
 
+        elif action == "focus_tab":
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
+            out = {"ok": True, "action": "focus_tab", **(await self._page_meta(page))}
+
         elif action == "switch_tab":
             pages = self._valid_pages()
             if not pages:
@@ -6925,6 +6955,7 @@ class BrowserEngine:
                 if target_idx is None:
                     raise ValueError(f"No open tab matched '{query.lower()}'.")
             self._active_page = pages[target_idx]
+            self._needs_foreground_sync = False
             page = self._active_page
             try:
                 await page.bring_to_front()

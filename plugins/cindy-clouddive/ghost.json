@@ -507,14 +507,14 @@
     },
     {
       "name": "clouddive_handoff",
-      "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。",
+      "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开并将目标网址置顶到 Chrome 前台、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片。强烈建议保持默认 wait=true（不要随便传 wait=false），这样用户在云桌面点「交还控制权」后会自动无缝续跑并返回最新页面 URL 与标题，无需用户回聊天再打字提醒；同时建议始终传入当前目标 url，确保用户一眼看到正确页面而非旧标签页。",
       "parameters": {
         "type": "object",
         "properties": {
           "url": {
             "type": "string",
             "title": "目标网址",
-            "description": "可选：交接前在云端 Chrome 中打开的 http/https 网址。"
+            "description": "推荐传入：交接前在云端 Chrome 前台打开并置顶的 http/https 网址（如登录页/个人中心 URL），避免旧标签遮挡。"
           },
           "message": {
             "type": "string",
@@ -529,7 +529,7 @@
           "wait": {
             "type": "boolean",
             "title": "是否阻塞等待交还",
-            "description": "可选：默认 true，等待用户点击交还按钮后返回最新页面 URL 与标题；设为 false 时立即返回交互卡。"
+            "description": "强烈建议保持默认 true：等待用户点击「交还控制权」后自动无缝继续任务并返回最新页面 URL 与标题，无需用户回聊天发消息；仅当用户明确要求长期移交、不需本轮继续时才设为 false。"
           },
           "timeoutSeconds": {
             "type": "integer",
@@ -717,7 +717,7 @@
     },
     {
       "name": "clouddive_manage",
-      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。",
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权；若用户在聊天中已明确说明「已交还 / 我已登录你继续」但仍遇到 HUMAN_CONTROL_ACTIVE，应直接调用 control + owner='agent' 接回控制权并继续，避免反复让用户点击）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。",
       "parameters": {
         "type": "object",
         "properties": {

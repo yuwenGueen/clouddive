@@ -16,9 +16,12 @@
 
 ## 3. 一步登录 / 扫码 / 验证码交接
 
-**仅在自动化执行中**遇到需要人类登录、扫码、短信验证码或图形验证码的页面，需要暂停自动化移交控制权并等待交还时，调用 `clouddive_handoff({ url, message, wait: true, timeoutSeconds: 300 })`（若用户只是说「帮我打开云电脑」，严禁调用 `clouddive_handoff`，直接调用 `clouddive_up`）：自动确保云桌面在线、打开目标网址、推送顶部警告指引条、移交控制权并在右侧栏展开画面，收到交还后返回最新 URL 与标题。
+**仅在自动化执行中**遇到需要人类登录、扫码、短信验证码或图形验证码的页面，需要暂停自动化移交控制权并等待交还时，调用 `clouddive_handoff({ url, message, wait: true, timeoutSeconds: 300 })`（若用户只是说「帮我打开云电脑」，严禁调用 `clouddive_handoff`，直接调用 `clouddive_up`）：
+- **必须保持 `wait: true`（默认）**：这样用户在云桌面点击「交还控制权」后本工具会自动无缝唤醒继续执行，无需用户切回聊天再打字提醒；切勿随意传 `wait: false`。
+- **尽量传入当前 `url`**：确保目标登录页置顶在 Chrome 前台，不被其他旧标签遮挡。
+- 交还恢复后，`clouddive_browser` 会自动对齐用户当前真实停留的 Chrome 前台标签页，直接读取最新状态即可。
 
 ## 4. 人工抢权（HTTP 409）与错误处理
 
-- 当 `clouddive_browser` 或 `clouddive_desktop` 返回 `HUMAN_CONTROL_ACTIVE`（HTTP 409）时，立即停止后续自动化操作并等待用户交还。
+- 当 `clouddive_browser` 或 `clouddive_desktop` 返回 `HUMAN_CONTROL_ACTIVE`（HTTP 409）时，先暂停后续自动化操作并等待用户交还；但若用户已在聊天中明确确认「已交还 / 已登录你继续」，可直接调用 `clouddive_manage({ operation: "control", owner: "agent" })` 接回控制权并立刻继续任务，避免让用户反复点击。
 - 遇到 `CREDENTIALS_MISSING` 或 `PROFILE_NOT_CONFIGURED` 时，先查 `clouddive_manage({ operation: "doctor" })` 或 `clouddive_status` 获取 `backends`、`secrets`、`pluginHome` 与 `nextStep`：配置 CNB **严禁调用 `connect_account`**（否则会误弹 GitHub 登录窗），直接用 `get_settings_link({ page: "ghosts", query: "CloudDive" })` 引导用户在插件设置页完成零 CLI 一键初始化，也绝不要让用户把任何 Token 粘贴到聊天消息里。
