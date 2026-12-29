@@ -14028,6 +14028,13 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   });
 
   if (profiles.length === 0) {
+    let backends = null;
+    let nextStep = null;
+    try {
+      const diag = await buildReadinessDiagnostics(cfg, args);
+      backends = diag.backends;
+      nextStep = diag.nextStep;
+    } catch {}
     return {
       ok: true,
       configured: false,
@@ -14036,6 +14043,9 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
       activeProfile: null,
       profiles: [],
       running: false,
+      presets: PRESET_RESOLUTIONS,
+      ...(backends ? { backends } : {}),
+      ...(nextStep ? { nextStep } : {}),
     };
   }
 
@@ -14207,6 +14217,27 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
     }
   }
   if (act === 'up') {
+    if (args.openViewer === false) {
+      void publishStatusbarContribution({ waking: true });
+      try {
+        return await opUp(
+          cfg,
+          {
+            profile: args.profile,
+            repo: args.repo,
+            backend: args.backend,
+            branch: args.branch,
+            autoBootstrap: args.autoBootstrap !== false,
+            openViewer: false,
+          },
+          ctx,
+        );
+      } finally {
+        if (lastStatusbarSummary.waking) {
+          void publishStatusbarContribution({ waking: false });
+        }
+      }
+    }
     const dedupeKey = `${effSessionId || '__fg__'}::${String(args.profile || '').trim()}`;
     const existingFlight = inFlightUiQuickOpen.get(dedupeKey);
     if (existingFlight) {
@@ -14408,6 +14439,27 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
   if (act === 'set_resolution') {
     return opManage(cfg, { operation: 'set_resolution', profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, resolution: args.resolution }, ctx);
   }
+  if (act === 'update_spec') {
+    return opManage(
+      cfg,
+      {
+        operation: 'update_spec',
+        profile: args.profile,
+        repo: args.repo,
+        backend: args.backend,
+        branch: args.branch,
+        ...(args.cpus !== undefined ? { cpus: args.cpus } : {}),
+        ...(args.resolution !== undefined ? { resolution: args.resolution } : {}),
+      },
+      ctx,
+    );
+  }
+  if (act === 'archives') {
+    return opManage(cfg, { operation: 'archives', profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch }, ctx);
+  }
+  if (act === 'doctor') {
+    return opDoctor(cfg, { profile: args.profile, repo: args.repo, backend: args.backend }, ctx);
+  }
   if (act === 'save') {
     return opManage(cfg, { operation: 'save', profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, sn: typeof args.sn === 'string' ? args.sn : '', force: args.force }, ctx);
   }
@@ -14442,7 +14494,7 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
         noSave: args.noSave,
         force: args.force,
         allowSkippedSave: args.allowSkippedSave,
-        openViewer: true,
+        openViewer: args.openViewer !== false,
       },
       ctx,
     );
@@ -14735,7 +14787,7 @@ async function handleCardAction(msg) {
 }
 
 // ---------------------------------------------------------------------------
-// BroadcastChannel RPC Bridge for ui/panel.html, ui/settings.html & ui/workspace.html
+// BroadcastChannel RPC Bridge for ui/settings.html
 // ---------------------------------------------------------------------------
 
 const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;

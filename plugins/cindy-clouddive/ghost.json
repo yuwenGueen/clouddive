@@ -23,23 +23,11 @@
   "launch": "on-demand",
   "showTaskPreferences": false,
   "settingsHtml": "ui/settings.html",
-  "panel": {
-    "title": "CloudDive 云桌面",
-    "html": "ui/panel.html",
-    "position": "tab"
-  },
-  "mainView": {
-    "title": "CloudDive",
-    "icon": "globe",
-    "navIcon": "assets/nav.svg",
-    "html": "ui/workspace.html"
-  },
   "mobile": {
     "channels": [
       "clouddive-plugin-v1"
     ],
-    "panel": "ui/panel.html",
-    "mainView": "ui/workspace.html"
+    "settings": "ui/settings.html"
   },
   "preview": {
     "hosts": [
@@ -199,6 +187,16 @@
           }
         },
         {
+          "uri": "ui://clouddive/workbench",
+          "file": "ui/workbench.html",
+          "prefersBorder": false,
+          "localOnly": true,
+          "csp": {
+            "connectDomains": [],
+            "resourceDomains": []
+          }
+        },
+        {
           "uri": "ui://clouddive/desktop-live",
           "file": "ui/desktop-live.html",
           "prefersBorder": false,
@@ -225,9 +223,15 @@
       "views": [
         {
           "id": "quick-browser",
-          "title": "CloudDive 远程浏览器",
+          "title": "CloudDive 快捷控制",
           "resourceUri": "ui://clouddive/quick-browser",
           "scope": "task"
+        },
+        {
+          "id": "workbench",
+          "title": "CloudDive 工作台",
+          "resourceUri": "ui://clouddive/workbench",
+          "scope": "global"
         },
         {
           "id": "desktop-live",
@@ -237,6 +241,14 @@
         }
       ],
       "contributions": [
+        {
+          "id": "nav-workbench",
+          "title": "CloudDive",
+          "position": "sidebar.navigation",
+          "icon": "globe",
+          "view": "workbench",
+          "visible": true
+        },
         {
           "id": "titlebar-desktop",
           "title": "CloudDive 云桌面",
@@ -762,7 +774,7 @@
     },
     {
       "name": "clouddive_ui_state",
-      "description": "仅供插件状态栏弹层读取当前 CloudDive 档案列表、运行态、分辨率、核数与后端摘要。",
+      "description": "仅供插件内置工作台与状态栏弹层读取当前 CloudDive 档案列表、运行态、分辨率、核数与后端摘要。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -775,7 +787,7 @@
     },
     {
       "name": "clouddive_ui_action",
-      "description": "仅供插件状态栏弹层执行远程浏览器直达、切换档案、热切分辨率、打开右侧栏、加密存档、关机与按新规格重启操作。",
+      "description": "仅供插件内置工作台、实时云桌面视图与状态栏弹层执行唤醒开机、切换档案、调整分辨率/核数、加密存档、查看快照、运行体检、关机与按新规格重启操作。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -787,20 +799,26 @@
               "ensure_live",
               "open_viewer",
               "set_resolution",
+              "update_spec",
               "set_default",
               "bind_session",
               "save",
+              "archives",
+              "doctor",
               "down",
               "restart_with_spec"
             ],
             "title": "界面动作",
-            "description": "必填：状态栏弹层发起的动作。"
+            "description": "必填：插件内置界面发起的动作。"
           },
           "profile": { "type": "string", "title": "档案标识", "description": "目标档案标识。" },
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "后端覆盖", "description": "可选：临时覆盖后端。" },
           "url": { "type": "string", "title": "目标网址", "description": "action=browse 时导航的目标网址。" },
-          "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 时目标分辨率。" },
+          "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 或 update_spec 时目标分辨率。" },
+          "cpus": { "type": "integer", "minimum": 1, "maximum": 128, "title": "目标核数", "description": "action=update_spec 时目标 CPU 核数。" },
           "sn": { "type": "string", "title": "实例标识", "description": "可选：action=save/down 时精确指定目标实例 SN。" },
+          "autoBootstrap": { "type": "boolean", "title": "零档案自动引导", "description": "可选：action=up 时是否自动发现或新建私有仓。" },
+          "openViewer": { "type": "boolean", "title": "打开预览", "description": "可选：action=up 或 restart_with_spec 时是否调用旧预览通道。" },
           "sessionId": { "type": "string", "title": "会话 ID", "description": "用于右侧栏定位或会话绑定。" }
         },
         "required": ["action"],

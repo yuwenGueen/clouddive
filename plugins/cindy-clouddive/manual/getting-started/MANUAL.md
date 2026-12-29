@@ -8,13 +8,13 @@ CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，�
 - **先体检再引导**：首次配置或排查问题时，先调用 `clouddive_manage({ operation: "doctor" })` 或 `clouddive_status`。即使插件内尚未配置任何档案，两者也会返回完整脱敏的 `backends`、`secrets`、`pluginHome`（含多域 `scopes`）与 `nextStep`（零明文、零尾号）。
 - **CNB 后端严禁调用 `connect_account`**：
   - 本插件仅对可选的 GitHub Codespaces 后端声明了 `gh-cli` 复用，对未选 GitHub 的用户调用 `connect_account` 会直接弹出 **GitHub 登录窗**，严重打扰想配置 CNB 的用户。
-  - 引导配置 CNB 时，建议用户直接在插件页点 **「使用」** 自动进入 3 步引导原地连接 CNB 并一键接入/新建私有仓，或调用 `get_settings_link({ page: "ghosts", query: "CloudDive" })` 打开插件设置页。
-- **GitHub 后端**：仅当用户明确选择 GitHub Codespaces 且 `backends.github.ghCliAvailable` 为 `false`（或要求重新授权 `gh`）时，才可调用 `connect_account`；或者引导用户在「使用」工作台第 2 步 / 设置页折叠区粘贴含 `repo` 与 `codespace` 权限的备用 PAT。
-- **绝不在聊天中索取密钥**：任何 Token 或密钥只能由用户在插件工作台面板或设置页填入。
+  - 引导配置 CNB 时，调用 `get_settings_link({ page: "ghosts", query: "CloudDive" })` 引导用户在插件设置页完成 3 步引导原地连接 CNB 并一键接入/新建私有仓（配置好后也可在左侧导航 `CloudDive` 工作台一键启动）。
+- **GitHub 后端**：仅当用户明确选择 GitHub Codespaces 且 `backends.github.ghCliAvailable` 为 `false`（或要求重新授权 `gh`）时，才可调用 `connect_account`；或者引导用户在插件设置页折叠区粘贴含 `repo` 与 `codespace` 权限的备用 PAT。
+- **绝不在聊天中索取密钥**：任何 Token 或密钥只能由用户在插件设置页填入。
 
-## 2. 纯新用户 3 步完成零 CLI 上手（0 档案直入引导）
+## 2. 纯新用户 3 步完成零 CLI 上手
 
-在「插件 → CloudDive 云桌面」点击 **「使用」** 唤出右侧快捷工作台（0 档案时自动直入引导页，无需面对空工作台）：
+在「插件 → CloudDive 云桌面 → 设置」中按 3 步完成配置：
 
 1. **第 1 步：选择云端后端（默认推荐 CNB）**
    - 默认选中 **CNB（推荐）**（国内直连、免费算力），也可随时切换为 **GitHub Codespaces**（海外网络）；切换时第 2 步与第 3 步立即同步更新。
@@ -23,7 +23,7 @@ CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，�
    - **GitHub（对称体验）**：若本机 `gh` CLI 已登录，直接显示 **「已通过本机 gh 连接 GitHub（@login）· 默认复用」** 并跳过填框；否则原地给出 `https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive` 链接与密码框 **「保存并连接 GitHub」**，连接后同样自动折叠复用。
 3. **第 3 步：自动拉取「我的组织与私有仓库」，一键接入已有仓或新建私有仓**
    - 插件自动拉取账号名下组织与私有仓（**严格过滤公开仓**），并轻量探测已有 CloudDive 特征（`.cnb.yml` 核数/分辨率/密钥路径或 `.devcontainer/devcontainer.json`），将未绑定的已有 CloudDive 仓置顶高亮并优先展示 **「接入已有仓库」**；若暂无则默认落到 **「新建私有仓」**（组织下拉框自动预填）。
-   - 接入或建档完成后自动切回 **「工作台」**，直接点 **「唤醒并打开」** 即可开机。
+   - 接入或建档完成后，直接点右上角 🌐 或左侧 **「CloudDive」** 工作台的 **「唤醒并打开」** 即可内置开机。
 
 ## 3. 已有私有仓无损接入与密钥续接规则
 

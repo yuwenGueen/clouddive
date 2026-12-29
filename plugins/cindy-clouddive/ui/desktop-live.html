@@ -146,7 +146,6 @@
       <p class="desc" id="desc">已开机时秒级进入，休眠时自动唤醒并恢复存档。</p>
       <div class="actions" id="actions" hidden>
         <button type="button" class="btn primary" id="retryBtn">重试连接 / 唤醒</button>
-        <button type="button" class="btn" id="openExtBtn" hidden>浏览器打开 ↗</button>
       </div>
     </div>
   </div>
@@ -161,15 +160,14 @@
     const descEl = document.getElementById('desc');
     const actionsEl = document.getElementById('actions');
     const retryBtn = document.getElementById('retryBtn');
-    const openExtBtn = document.getElementById('openExtBtn');
 
     let app = null;
     let disposed = false;
     let busy = false;
     let checkingAlive = false;
-    let lastViewerUrl = '';
     let activeSn = '';
     let activeProfile = '';
+    let lastReqId = '';
     let lastCheckedAt = 0;
     let activeAbort = null;
     let checkAbort = null;
@@ -194,10 +192,23 @@
         }
       }
       const inputProfile = typeof ctx.cindy?.input?.profile === 'string' ? ctx.cindy.input.profile.trim() : '';
+      const rawReqId = ctx.cindy?.input?.reqId;
+      const inputReqId = rawReqId !== undefined && rawReqId !== null ? String(rawReqId) : '';
+      const hasNewReq = Boolean(inputReqId && inputReqId !== lastReqId);
+      if (hasNewReq) lastReqId = inputReqId;
+
       if (inputProfile && inputProfile !== activeProfile) {
         activeProfile = inputProfile;
         if (app && !busy) {
           void ensureDesktop({ forceReload: true });
+        }
+        return;
+      }
+      if (hasNewReq && app && !busy) {
+        if (!activeSn || frameEl.hidden) {
+          void ensureDesktop({ forceReload: true });
+        } else if (!checkingAlive) {
+          void verifyStillAliveSilently();
         }
         return;
       }
@@ -229,8 +240,6 @@
       titleEl.textContent = isZh() ? '暂时无法连接云桌面' : 'Could not connect to CloudDive';
       descEl.textContent = msg || (isZh() ? '请点击重试或检查插件凭证配置。' : 'Click Retry or check plugin credentials.');
       retryBtn.textContent = isZh() ? '重试连接 / 唤醒' : 'Retry / Wake';
-      openExtBtn.textContent = isZh() ? '浏览器打开 ↗' : 'Open in Browser ↗';
-      openExtBtn.hidden = !lastViewerUrl;
     }
 
     function parseToolPayload(res) {
@@ -328,7 +337,6 @@
         if (res?.isError || data?.ok === false || !data?.viewerUrl) {
           throw new Error(data?.error || (isZh() ? '云桌面暂未就绪，请重试。' : 'Cloud desktop is not ready.'));
         }
-        lastViewerUrl = data.viewerUrl;
         lastCheckedAt = Date.now();
         const src = buildIframeSrc(data.viewerUrl);
         if (!src) {
@@ -355,11 +363,6 @@
     retryBtn.addEventListener('click', () => {
       void ensureDesktop({ forceReload: true });
     });
-    openExtBtn.addEventListener('click', () => {
-      if (lastViewerUrl && app?.openLink) {
-        void app.openLink({ url: lastViewerUrl }).catch(() => {});
-      }
-    });
 
     async function boot() {
       const nextApp = new App({ name: 'CloudDive Desktop Live', version: '0.6.0' }, {}, { autoResize: false });
@@ -381,9 +384,12 @@
       try {
         await nextApp.connect(undefined, { timeout: 10_000, maxTotalTimeout: 10_000 });
         if (disposed) return;
-        const initProfile = nextApp.getHostContext?.()?.cindy?.input?.profile;
-        if (typeof initProfile === 'string' && initProfile.trim()) {
-          activeProfile = initProfile.trim();
+        const initInput = nextApp.getHostContext?.()?.cindy?.input || {};
+        if (typeof initInput.profile === 'string' && initInput.profile.trim()) {
+          activeProfile = initInput.profile.trim();
+        }
+        if (initInput.reqId !== undefined && initInput.reqId !== null) {
+          lastReqId = String(initInput.reqId);
         }
         applyHostContext();
         await ensureDesktop();

@@ -6,6 +6,6 @@ Open your own cloud Linux desktop and browser right inside Cindy—no CLI needed
 3. Say **"Open my cloud desktop"** in chat—it creates a private repo and boots automatically.
 
 **Everyday shortcuts**
-- Click **CloudDive** in the status bar to open any URL in the cloud browser.
-- Hit a QR code or CAPTCHA? Click the card to take over, then click **Return Control**.
-- Your desktop saves an encrypted snapshot on shutdown and picks up where you left off.
+- Click the top-right 🌐 button or press `⌘+⌥+⇧+D` to open your built-in cloud desktop anytime (auto-wakes if sleeping).
+- Click **CloudDive** in the left sidebar for the workbench: switch profiles, change resolution, save snapshots, run health checks, or shut down.
+- Hit a QR code or CAPTCHA? Take over directly in the live desktop, then click **Return Control**; shutdown saves an encrypted snapshot automatically.

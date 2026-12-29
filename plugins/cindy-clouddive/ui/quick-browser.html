@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>CloudDive Remote Browser</title>
+  <title>CloudDive 快捷控制</title>
   <style>
     :root {
       color-scheme: light dark;
@@ -78,12 +78,7 @@
     .pill.github { background: rgba(147, 51, 234, 0.16); color: #9333ea; }
     .pill.ok { background: rgba(22, 163, 74, 0.16); color: #16a34a; }
     .pill.warn { background: rgba(217, 119, 6, 0.18); color: #d97706; }
-    .url-form {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-    }
-    .input, .select {
+    .select {
       width: 100%;
       min-width: 0;
       height: 30px;
@@ -94,11 +89,10 @@
       color: var(--cd-text);
       font: inherit;
     }
-    .input:focus, .select:focus {
+    .select:focus {
       outline: 2px solid rgba(25, 73, 231, 0.35);
       border-color: var(--cd-brand);
     }
-    .url-form .input { flex: 1 1 auto; }
     .btn {
       display: inline-flex;
       align-items: center;
@@ -185,7 +179,7 @@
       color: var(--cd-muted);
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 8px;
     }
     [hidden] { display: none !important; }
   </style>
@@ -195,11 +189,12 @@
     <div class="head">
       <div class="title-wrap">
         <span class="dot" id="dot"></span>
-        <span class="title" id="title">CloudDive 远程浏览器</span>
+        <span class="title" id="title">CloudDive 快捷控制</span>
         <span class="pill" id="backendPill" hidden>CNB</span>
       </div>
       <div class="row">
         <span class="pill" id="statePill">连接中…</span>
+        <button type="button" class="btn mini" id="workbenchBtn" disabled>工作台</button>
         <button type="button" class="btn icon" id="refreshBtn" title="刷新" aria-label="刷新" disabled>↻</button>
       </div>
     </div>
@@ -214,15 +209,13 @@
     </div>
 
     <div id="emptyBox" class="empty-box" hidden>
-      <div id="emptyText">尚未配置云桌面。请先在「插件 → CloudDive 云桌面」点击「使用」完成 3 步引导（选 CNB 推荐 → 连一次令牌 → 一键接入已有私有仓或新建私有仓）。</div>
+      <div id="emptyText">尚未配置云桌面。请先在「插件 → CloudDive 云桌面 → 设置」里粘贴令牌，再一键启动。</div>
+      <div class="row">
+        <button type="button" class="btn primary mini" id="emptyLaunchBtn">一键启动</button>
+      </div>
     </div>
 
     <div id="contentBox" hidden style="display:flex;flex-direction:column;gap:8px">
-      <form class="url-form" id="urlForm" autocomplete="off">
-        <input class="input" id="urlInput" type="text" autocomplete="off" spellcheck="false" placeholder="输入网址回车直达（如 github.com）">
-        <button type="submit" class="btn primary" id="goBtn">前往</button>
-      </form>
-
       <div class="section">
         <div class="profile-row">
           <select class="select" id="profileSelect" aria-label="选择云桌面档案"></select>
@@ -234,7 +227,7 @@
       </div>
 
       <div class="actions" id="actionRow">
-        <button type="button" class="btn primary" id="openBtn" hidden>打开右侧栏</button>
+        <button type="button" class="btn primary" id="openBtn" hidden>打开云桌面</button>
         <button type="button" class="btn primary" id="wakeBtn" hidden>唤醒并打开</button>
         <button type="button" class="btn warn" id="restartBtn" hidden>按新规格重启</button>
         <button type="button" class="btn" id="saveBtn" hidden>存档</button>
@@ -250,30 +243,30 @@
 
     const STRINGS = {
       zh: {
-        title: 'CloudDive 远程浏览器',
+        title: 'CloudDive 快捷控制',
+        workbench: '工作台',
         connecting: '连接中…',
         loading: '正在加载云桌面状态…',
         online: '在线',
         idle: '已休眠',
         unconfigured: '未配置',
-        go: '前往',
-        urlPlaceholder: '输入网址回车直达（如 github.com）',
         setDefault: '设为默认',
         bindSession: '绑此会话',
-        openSidebar: '打开右侧栏',
+        openSidebar: '打开云桌面',
         wakeAndOpen: '唤醒并打开',
         restartSpec: '按新规格重启',
         save: '存档',
         down: '关机',
         retry: '重试',
-        emptyHint: '尚未配置云桌面。请先在「插件 → CloudDive 云桌面」点击「使用」完成 3 步引导（选 CNB 推荐 → 连一次令牌 → 一键接入已有私有仓或新建私有仓）。',
-        wakingBrowse: '正在唤醒云桌面并打开目标网址…',
-        opening: '正在打开右侧栏远程浏览器…',
+        emptyLaunch: '一键启动',
+        emptyHint: '尚未配置云桌面。请先在「插件 → CloudDive 云桌面 → 设置」里粘贴令牌，或直接一键启动。',
+        opening: '正在内置打开云桌面…',
+        waking: '正在唤醒云桌面…',
         saving: '正在执行加密存档…',
         downing: '正在存档并销毁实例…',
         restarting: '正在存档并按新规格重启…',
         resizing: '正在无重启热切分辨率…',
-        doneOpened: '已在 Cindy 右侧栏展开远程浏览器。',
+        doneOpened: '已在 Cindy 内置页签展开云桌面。',
         doneSaved: '加密存档完成。',
         doneDown: '已存档并安全关机。',
         doneDefault: '已设为默认档案。',
@@ -282,30 +275,30 @@
         loadFailed: '读取状态失败，请重试。',
       },
       en: {
-        title: 'CloudDive Remote Browser',
+        title: 'CloudDive Quick Control',
+        workbench: 'Workbench',
         connecting: 'Connecting…',
         loading: 'Loading desktop state…',
         online: 'Online',
         idle: 'Sleeping',
         unconfigured: 'Not set up',
-        go: 'Go',
-        urlPlaceholder: 'Enter URL and press Enter (e.g. github.com)',
         setDefault: 'Set Default',
         bindSession: 'Bind Task',
-        openSidebar: 'Open Sidebar',
+        openSidebar: 'Open Desktop',
         wakeAndOpen: 'Wake & Open',
         restartSpec: 'Restart with Spec',
         save: 'Save',
         down: 'Shut Down',
         retry: 'Retry',
-        emptyHint: 'No cloud desktop configured yet. Click "Use" on CloudDive in Plugins to complete the 3-step setup (pick CNB recommended → connect token once → attach or create a private repo).',
-        wakingBrowse: 'Waking cloud desktop and opening URL…',
-        opening: 'Opening remote browser in sidebar…',
+        emptyLaunch: 'Quick Launch',
+        emptyHint: 'No cloud desktop configured yet. Paste your token in Plugins → CloudDive → Settings, or click Quick Launch.',
+        opening: 'Opening built-in cloud desktop…',
+        waking: 'Waking cloud desktop…',
         saving: 'Saving encrypted archive…',
         downing: 'Saving and shutting down…',
         restarting: 'Saving and restarting with new spec…',
         resizing: 'Live-switching resolution…',
-        doneOpened: 'Opened remote browser in Cindy sidebar.',
+        doneOpened: 'Opened cloud desktop inside Cindy.',
         doneSaved: 'Encrypted snapshot saved.',
         doneDown: 'Saved and destroyed cleanly.',
         doneDefault: 'Updated default profile.',
@@ -320,6 +313,7 @@
     const titleEl = $('title');
     const backendPill = $('backendPill');
     const statePill = $('statePill');
+    const workbenchBtn = $('workbenchBtn');
     const refreshBtn = $('refreshBtn');
     const loadingBox = $('loadingBox');
     const errorBox = $('errorBox');
@@ -327,10 +321,8 @@
     const retryBtn = $('retryBtn');
     const emptyBox = $('emptyBox');
     const emptyText = $('emptyText');
+    const emptyLaunchBtn = $('emptyLaunchBtn');
     const contentBox = $('contentBox');
-    const urlForm = $('urlForm');
-    const urlInput = $('urlInput');
-    const goBtn = $('goBtn');
     const profileSelect = $('profileSelect');
     const setDefaultBtn = $('setDefaultBtn');
     const bindSessionBtn = $('bindSessionBtn');
@@ -361,8 +353,7 @@
       const s = tr();
       document.documentElement.lang = /^zh\b/i.test(locale) ? 'zh-CN' : 'en';
       titleEl.textContent = s.title;
-      urlInput.placeholder = s.urlPlaceholder;
-      goBtn.textContent = s.go;
+      workbenchBtn.textContent = s.workbench;
       setDefaultBtn.textContent = s.setDefault;
       bindSessionBtn.textContent = s.bindSession;
       openBtn.textContent = s.openSidebar;
@@ -371,6 +362,7 @@
       saveBtn.textContent = s.save;
       downBtn.textContent = s.down;
       retryBtn.textContent = s.retry;
+      emptyLaunchBtn.textContent = s.emptyLaunch;
       emptyText.textContent = s.emptyHint;
     }
 
@@ -415,7 +407,10 @@
 
     function setBusy(nextBusy) {
       busy = Boolean(nextBusy);
-      for (const el of [refreshBtn, goBtn, urlInput, profileSelect, setDefaultBtn, bindSessionBtn, openBtn, wakeBtn, restartBtn, saveBtn, downBtn]) {
+      for (const el of [
+        workbenchBtn, refreshBtn, emptyLaunchBtn, profileSelect, setDefaultBtn,
+        bindSessionBtn, openBtn, wakeBtn, restartBtn, saveBtn, downBtn,
+      ]) {
         if (el) el.disabled = busy || !connected;
       }
       for (const chip of resChips.querySelectorAll('button')) {
@@ -549,7 +544,7 @@
     }
 
     async function runAction(args, pendingText, successText, timeoutMs = 240_000) {
-      if (!connected || !app || busy || disposed) return;
+      if (!connected || !app || busy || disposed) return null;
       const info = getSessionInfo();
       setBusy(true);
       setStatus(pendingText, '');
@@ -560,18 +555,47 @@
           { name: 'clouddive_ui_action', arguments: payloadArgs },
           { timeout: timeoutMs, maxTotalTimeout: timeoutMs },
         );
-        if (disposed) return;
+        if (disposed) return null;
         const data = parseToolPayload(res);
         if (res.isError || data.ok === false) {
           throw new Error(data.error || 'Action failed');
         }
-        setStatus(successText || 'OK', 'ok');
+        if (successText) setStatus(successText, 'ok');
         await loadState(payloadArgs.profile || selectedProfileId);
+        return data;
       } catch (err) {
-        if (disposed) return;
+        if (disposed) return null;
         setStatus(err instanceof Error ? err.message : String(err), 'err');
         setBusy(false);
+        return null;
       }
+    }
+
+    async function openBuiltInView(viewId, input = {}) {
+      if (!connected || !app || disposed) return false;
+      const res = await app.callServerTool(
+        { name: 'cindy.ui.open', arguments: { viewId, input } },
+        { timeout: 10_000, maxTotalTimeout: 10_000 },
+      );
+      return !res?.isError;
+    }
+
+    async function openLiveDesktopView(wake = false, profileOverride = '') {
+      const s = tr();
+      const targetProfile = profileOverride || selectedProfileId;
+      try {
+        setStatus(s.opening, '');
+        const ok = await openBuiltInView('desktop-live', {
+          ...(targetProfile ? { profile: targetProfile } : {}),
+          ...(wake ? { wake: true } : {}),
+          reqId: Date.now(),
+        });
+        if (ok) {
+          setStatus(s.doneOpened, 'ok');
+          return;
+        }
+      } catch {}
+      setStatus(s.connectFailed, 'err');
     }
 
     async function connectHost() {
@@ -584,7 +608,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Remote Browser', version: '0.6.0' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Quick Control', version: '0.6.0' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -609,12 +633,8 @@
       }
     }
 
-    urlForm.addEventListener('submit', (ev) => {
-      ev.preventDefault();
-      const raw = String(urlInput.value || '').trim();
-      if (!raw) return;
-      const s = tr();
-      void runAction({ action: 'browse', profile: selectedProfileId, url: raw }, s.wakingBrowse, s.doneOpened);
+    workbenchBtn.addEventListener('click', () => {
+      void openBuiltInView('workbench', selectedProfileId ? { profile: selectedProfileId } : {}).catch(() => {});
     });
     profileSelect.addEventListener('change', () => {
       selectedProfileId = profileSelect.value;
@@ -628,6 +648,18 @@
       if (!connected) void connectHost();
       else void loadState(selectedProfileId);
     });
+    emptyLaunchBtn.addEventListener('click', async () => {
+      const s = tr();
+      const data = await runAction(
+        { action: 'up', autoBootstrap: true, openViewer: false },
+        s.waking,
+        '',
+        240_000,
+      );
+      if (data?.ok) {
+        await openLiveDesktopView(false, data.profile || selectedProfileId);
+      }
+    });
     setDefaultBtn.addEventListener('click', () => {
       const s = tr();
       void runAction({ action: 'set_default', profile: selectedProfileId }, '…', s.doneDefault, 15_000);
@@ -636,44 +668,28 @@
       const s = tr();
       void runAction({ action: 'bind_session', profile: selectedProfileId }, '…', s.doneBound, 15_000);
     });
-    async function openLiveDesktopView(fallbackAction) {
-      const s = tr();
-      if (connected && app && !busy && !disposed) {
-        try {
-          setStatus(s.opening, '');
-          const openRes = await app.callServerTool(
-            {
-              name: 'cindy.ui.open',
-              arguments: {
-                viewId: 'desktop-live',
-                ...(selectedProfileId ? { input: { profile: selectedProfileId } } : {}),
-              },
-            },
-            { timeout: 10_000, maxTotalTimeout: 10_000 },
-          );
-          if (!openRes?.isError) {
-            setStatus(s.doneOpened, 'ok');
-            return;
-          }
-        } catch {}
-      }
-      await runAction(
-        { action: fallbackAction, profile: selectedProfileId },
-        fallbackAction === 'up' ? s.wakingBrowse : s.opening,
-        s.doneOpened,
-        240_000,
-      );
-    }
-
     openBtn.addEventListener('click', () => {
-      void openLiveDesktopView('open_viewer');
+      void openLiveDesktopView(false);
     });
     wakeBtn.addEventListener('click', () => {
-      void openLiveDesktopView('up');
+      void openLiveDesktopView(true);
     });
-    restartBtn.addEventListener('click', () => {
+    restartBtn.addEventListener('click', async () => {
       const s = tr();
-      void runAction({ action: 'restart_with_spec', profile: selectedProfileId }, s.restarting, s.doneOpened, 240_000);
+      const data = await runAction(
+        {
+          action: 'restart_with_spec',
+          profile: selectedProfileId,
+          ...(activeWorkspaceSn ? { sn: activeWorkspaceSn } : {}),
+          openViewer: false,
+        },
+        s.restarting,
+        '',
+        240_000,
+      );
+      if (data?.ok) {
+        await openLiveDesktopView(true);
+      }
     });
     saveBtn.addEventListener('click', () => {
       const s = tr();

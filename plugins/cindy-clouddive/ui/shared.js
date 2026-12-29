@@ -1,6 +1,6 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
 // CloudDive Cindy Plugin Shared UI Runtime v0.6.0
-// Minimal 3-surface shared convergence for ui/panel.html, ui/workspace.html, and ui/settings.html:
+// Shared runtime helpers for ui/settings.html (BroadcastChannel RPC, secret setup & guide modals):
 //   - BroadcastChannel RPC handshake/retry + request generation guard
 //   - Dual-write credential verification & safe init-secret guard (never silently rotates existing gateway token)
 //   - Unified `?` visual guide modal controller (including collapsed CNB least-privilege scope list)
