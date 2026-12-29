@@ -176,3 +176,38 @@ export async function openInOrcaTab(viewerUrl, baseUrl = '', { split = 'right', 
     };
   }
 }
+
+export async function openOrcaSidebarPanel({ pluginKey = 'local.clouddive', orcaCliPath = '' } = {}) {
+  const orcaBin = resolveOrcaCliPath(orcaCliPath);
+  const env = buildExecEnv();
+  try {
+    const { stdout } = await execFileAsync(orcaBin, ['plugin', 'open', pluginKey, '--json'], {
+      timeout: 10_000,
+      maxBuffer: 1024 * 1024,
+      env,
+    });
+    let parsed = {};
+    try {
+      parsed = JSON.parse(String(stdout || '{}'));
+    } catch {}
+    if (parsed && parsed.ok === false) {
+      return {
+        ok: false,
+        code: parsed?.error?.code || 'open_failed',
+        message: parsed?.error?.message || 'Unable to open CloudDive panel',
+      };
+    }
+    return { ok: true, result: parsed?.result || parsed };
+  } catch (err) {
+    const raw = [err?.stdout, err?.stderr, err?.message].filter(Boolean).join('\n');
+    let parsed = null;
+    try {
+      parsed = JSON.parse(String(err?.stdout || '').trim());
+    } catch {}
+    return {
+      ok: false,
+      code: parsed?.error?.code || 'open_failed',
+      message: parsed?.error?.message || raw.trim() || 'Unable to open CloudDive panel',
+    };
+  }
+}

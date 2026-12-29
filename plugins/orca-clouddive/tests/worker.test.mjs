@@ -123,8 +123,15 @@ describe('CloudDive Orca Plugin v0.6.0 worker', () => {
       assert.equal(polled.result.panelTheme, 'dark');
       assert.ok(w.posts.some((p) => p.event === 'clouddive.job_done' && p.payload?.jobId === started.jobId));
 
-      // 6. StatusBar update reached Orca host and zero calls were refused
-      assert.ok(host.callsOf('statusBar.update').length >= 1);
+      // 6. Clicking statusbar command clouddive.openTab when 0 profiles configured returns friendly message (never throws)
+      const cmdMsg = await w.command('clouddive.openTab');
+      assert.equal(typeof cmdMsg, 'string');
+      assert.ok(cmdMsg.length > 0);
+
+      // 7. StatusBar update reached Orca host with clean text (no duplicate emoji dot) and zero calls were refused
+      const sbCalls = host.callsOf('statusBar.update');
+      assert.ok(sbCalls.length >= 1);
+      assert.equal(/^[🟢🟡⚪🔴]/.test(String(sbCalls[sbCalls.length - 1]?.text || '')), false);
       assert.deepEqual(w.refusals, []);
     } finally {
       await w.deactivate();

@@ -219,17 +219,20 @@ export async function createCloudDiveBridge(
 
   // Statusbar updater bridge
   async function updateOrcaStatusBarFromTitle(titleRaw, { running = false, waking = false } = {}) {
-    const title = String(titleRaw || 'CloudDive').trim().slice(0, 64) || 'CloudDive';
+    const cleaned = String(titleRaw || 'CloudDive')
+      .replace(/^[🟢🟡⚪🔴⚫🔵●•\s]+/u, '')
+      .trim()
+      .slice(0, 64) || 'CloudDive';
     const tone = waking ? 'warning' : running ? 'success' : 'neutral';
     try {
       await orca.host.call('statusBar.update', {
         id: 'clouddive-status',
-        text: title,
+        text: cleaned,
         icon: 'cloud',
         tone,
         tooltip: running
-          ? `${title} — 点击在 Orca 分屏打开云桌面`
-          : 'CloudDive 云桌面 — 点击唤醒或打开控制面板',
+          ? `${cleaned} — 点击在 Orca 分屏打开云桌面`
+          : 'CloudDive 云桌面 — 点击打开侧边栏配置或唤醒',
       });
     } catch (err) {
       orca.log?.(`statusBar.update skipped: ${err instanceof Error ? err.message : String(err)}`);
@@ -650,6 +653,7 @@ export async function createCloudDiveBridge(
   return {
     callUiRpc,
     callTool,
+    readOrcaSetting,
     getSecretsStatus: getSecretsStatusList,
     setSecret: setSecretRaw,
     deleteSecret: deleteSecretRaw,

@@ -25,6 +25,7 @@ const FILE_MAPPINGS = [
   ['ui/shared.js', 'panel/shared.js'],
   ['ui/panel.js', 'panel/panel.js'],
   ['assets/cnb-token-guide.jpg', 'panel/assets/cnb-token-guide.jpg'],
+  ['assets/icon.png', 'assets/icon.png'],
 ];
 
 function sha256Buf(buf) {

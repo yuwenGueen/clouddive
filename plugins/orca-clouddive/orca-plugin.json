@@ -5,6 +5,11 @@
   "name": "CloudDive 云桌面",
   "version": "0.6.0",
   "description": "在 Orca 右侧边栏管理多台 CNB / GitHub 云端 Linux 桌面：分层选仓、自适应高帧率、多 AI / 实时语音、一键分屏展开与加密存档。",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "CloudDive 云桌面 Orca 右侧控制面板"
+  },
   "author": {
     "name": "CloudDive Contributors",
     "url": "https://cnb.cool/yuwen-gueen/clouddive"
