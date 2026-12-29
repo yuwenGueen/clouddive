@@ -793,6 +793,9 @@
             "description": "必填：插件内置界面发起的动作。"
           },
           "profile": { "type": "string", "title": "档案标识", "description": "目标档案标识。" },
+          "repo": { "type": "string", "title": "目标仓库", "description": "可选：零档案接入已有私有仓时的仓库 slug。" },
+          "branch": { "type": "string", "title": "目标分支", "description": "可选：接入已有仓库时的分支名。" },
+          "createNew": { "type": "boolean", "title": "新建独立私仓", "description": "可选：零档案启动时显式新建独立私有仓。" },
           "backend": { "type": "string", "enum": ["cnb", "github"], "title": "后端覆盖", "description": "可选：临时覆盖后端。" },
           "url": { "type": "string", "title": "目标网址", "description": "action=browse 时导航的目标网址。" },
           "resolution": { "type": "string", "title": "目标分辨率", "description": "action=set_resolution 或 update_spec 时目标分辨率。" },

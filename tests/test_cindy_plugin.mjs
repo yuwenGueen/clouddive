@@ -21498,3 +21498,94 @@ test('v0.6.0 Max concurrent running cloud hosts cap (<= 3): refuses waking 4th h
   assert.equal(allowed.resMsg.result.sn, 'sn-h4');
   assert.equal(startCalls, 1);
 });
+
+test('v0.6.0 Two-step delete verification & desktop-live multi-repo picker (zero dead-end after deleting all local profiles)', async () => {
+  // 1. Plugin panel two-step delete verification modal + Viewer chat two-step delete audit
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
+  const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.css'), 'utf8');
+  const liveHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/desktop-live.html'), 'utf8');
+  const viewerChatJs = fs.readFileSync(path.join(REPO_ROOT, 'runtime/viewer-chat.mjs'), 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
+
+  assert.match(panelHtml, /id="confirm-delete-modal"/);
+  assert.match(panelHtml, /id="confirm-delete-input"/);
+  assert.match(panelHtml, /id="confirm-delete-check"/);
+  assert.match(panelHtml, /id="btn-ok-confirm-delete"/);
+  assert.match(panelJs, /function requestTwoStepDeleteConfirm/);
+  assert.match(panelJs, /requireText:\s*hostName/, 'handleRemoveProfile must require typing profile name in step 2');
+  assert.match(panelJs, /handleDeleteChatModel\(m\)/, 'model delete buttons must pass model object for 2-step verify');
+  assert.match(panelJs, /confirmLabel:\s*t\('确认清除密钥'/);
+  assert.doesNotMatch(panelJs, /window\.confirm\s*\(/, 'panel.js must not rely on native window.confirm');
+  assert.match(panelCss, /\.cd-confirm-card/);
+
+  assert.match(viewerChatJs, /function armPendingDeleteProfile/);
+  assert.match(viewerChatJs, /clearOverrideArmed/);
+
+  // 2. ghost.json clouddive_ui_action accepts repo / branch / createNew, and desktop-live.html renders interactive picker
+  const uiActionProps = manifest.tools.find((t) => t.name === 'clouddive_ui_action')?.parameters?.properties || {};
+  assert.equal(uiActionProps.repo?.type, 'string');
+  assert.equal(uiActionProps.branch?.type, 'string');
+  assert.equal(uiActionProps.createNew?.type, 'boolean');
+
+  assert.match(liveHtml, /id="pickerWrap"/);
+  assert.match(liveHtml, /id="pickerList"/);
+  assert.match(liveHtml, /id="createNewBtn"/);
+  assert.match(liveHtml, /MULTIPLE_EXISTING_REPOS/);
+  assert.match(liveHtml, /PROFILE_NOT_FOUND/);
+  assert.doesNotMatch(liveHtml, /innerHTML\s*=/);
+
+  // 3. Runtime: clouddive_ui_action(ensure_live) with 0 profiles & 2 existing CNB CloudDive repos returns structured candidates
+  const hPicker = createBrainHarness({
+    fastTimers: true,
+    kvInitial: { default_backend: 'cnb', profiles: [] },
+    secretsInitial: [
+      { key: 'cnb_token', saved: true },
+      { key: 'cnb_git_token', saved: true },
+    ],
+    fetchHandler: async (req) => {
+      const u = String(req.url || '');
+      if (u === 'https://api.cnb.cool/user') {
+        return { ok: true, status: 200, body: JSON.stringify({ username: 'alice' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/user/groups')) {
+        return { ok: true, status: 200, body: JSON.stringify([{ full_path: 'acme' }]) };
+      }
+      if (u.startsWith('https://api.cnb.cool/user/repos')) {
+        return { ok: true, status: 200, body: JSON.stringify([]) };
+      }
+      if (u.startsWith('https://api.cnb.cool/acme/-/repos')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify([
+            { path: 'acme/cd-one', visibility_level: 'Private', default_branch: 'main' },
+            { path: 'acme/cd-two', visibility_level: 'Private', default_branch: 'dev' },
+          ]),
+        };
+      }
+      if (u.includes('/-/git/contents/.cnb.yml')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            content: Buffer.from('main:\n  vscode:\n    - runner:\n        cpus: 4\n      docker:\n        image: docker.cnb.cool/yuwen-gueen/clouddive:latest\n').toString('base64'),
+            encoding: 'base64',
+          }),
+        };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const multiRes = await hPicker.callTool('clouddive_ui_action', { action: 'ensure_live' });
+  assert.equal(multiRes.resMsg.ok, true);
+  const payload = multiRes.resMsg.result?.structuredContent;
+  assert.equal(payload?.ok, false);
+  assert.equal(payload?.errorCode, 'MULTIPLE_EXISTING_REPOS');
+  assert.equal(payload?.backend, 'cnb');
+  assert.deepEqual(JSON.parse(JSON.stringify(payload?.candidates || [])), [
+    { slug: 'acme/cd-one', branch: 'main' },
+    { slug: 'acme/cd-two', branch: 'dev' },
+  ]);
+});

@@ -69,7 +69,8 @@
     }
     #overlay[hidden] { display: none; }
     .card {
-      width: min(360px, 100%);
+      width: min(440px, 100%);
+      max-height: min(86vh, 620px);
       padding: 20px;
       border-radius: 14px;
       border: 1px solid var(--cd-border);
@@ -79,6 +80,84 @@
       align-items: center;
       gap: 12px;
       text-align: center;
+      overflow: hidden;
+    }
+    .picker-wrap {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-height: 0;
+      text-align: left;
+    }
+    .picker-wrap[hidden] { display: none; }
+    .picker-search {
+      width: 100%;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 8px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-bg);
+      color: var(--cd-text);
+      font: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .picker-search:focus { border-color: var(--cd-brand); }
+    .picker-list {
+      width: 100%;
+      max-height: 260px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-right: 2px;
+    }
+    .picker-item {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 10px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-bg);
+      color: var(--cd-text);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .picker-item:hover:not(:disabled) {
+      border-color: var(--cd-brand);
+    }
+    .picker-item:disabled { opacity: 0.55; cursor: not-allowed; }
+    .picker-item-main {
+      min-width: 0;
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .picker-item-slug {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--cd-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .picker-item-meta {
+      font-size: 11px;
+      color: var(--cd-muted);
+    }
+    .picker-item-go {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--cd-brand);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .spinner {
       width: 24px;
@@ -144,7 +223,12 @@
       <div class="spinner" id="spinner"></div>
       <div class="title" id="title">正在连接 CloudDive 云桌面…</div>
       <p class="desc" id="desc">已开机时秒级进入，休眠时自动唤醒并恢复存档。</p>
+      <div class="picker-wrap" id="pickerWrap" hidden>
+        <input type="search" class="picker-search" id="pickerSearch" placeholder="搜索私有仓名称…" autocomplete="off" spellcheck="false" hidden>
+        <div class="picker-list" id="pickerList"></div>
+      </div>
       <div class="actions" id="actions" hidden>
+        <button type="button" class="btn primary" id="createNewBtn" hidden>＋ 新建独立私仓并唤醒</button>
         <button type="button" class="btn primary" id="retryBtn">重试连接 / 唤醒</button>
       </div>
     </div>
@@ -158,7 +242,11 @@
     const spinnerEl = document.getElementById('spinner');
     const titleEl = document.getElementById('title');
     const descEl = document.getElementById('desc');
+    const pickerWrapEl = document.getElementById('pickerWrap');
+    const pickerSearchEl = document.getElementById('pickerSearch');
+    const pickerListEl = document.getElementById('pickerList');
     const actionsEl = document.getElementById('actions');
+    const createNewBtn = document.getElementById('createNewBtn');
     const retryBtn = document.getElementById('retryBtn');
 
     let app = null;
@@ -172,6 +260,8 @@
     let activeAbort = null;
     let checkAbort = null;
     let slowTimer = null;
+    let pendingCandidates = [];
+    let pendingBackend = '';
 
     function isZh() {
       const loc = app?.getHostContext?.()?.locale || 'zh-CN';
@@ -228,15 +318,93 @@
     function showLoading(title, desc) {
       overlayEl.hidden = false;
       spinnerEl.hidden = false;
+      pickerWrapEl.hidden = true;
+      createNewBtn.hidden = true;
       actionsEl.hidden = true;
       titleEl.textContent = title;
       descEl.textContent = desc;
     }
 
-    function showError(msg) {
+    function renderRepoPickerList(filterText = '') {
+      pickerListEl.textContent = '';
+      const q = String(filterText || '').trim().toLowerCase();
+      const matched = q
+        ? pendingCandidates.filter((c) => String(c.slug || '').toLowerCase().includes(q))
+        : pendingCandidates;
+      if (!matched.length) {
+        const empty = document.createElement('div');
+        empty.className = 'desc';
+        empty.textContent = isZh() ? '没有匹配的私有仓。' : 'No matching private repos.';
+        pickerListEl.appendChild(empty);
+        return;
+      }
+      for (const c of matched) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'picker-item';
+        btn.disabled = busy;
+        const main = document.createElement('div');
+        main.className = 'picker-item-main';
+        const slugEl = document.createElement('div');
+        slugEl.className = 'picker-item-slug';
+        slugEl.textContent = c.slug;
+        const metaEl = document.createElement('div');
+        metaEl.className = 'picker-item-meta';
+        metaEl.textContent = `${(pendingBackend || 'cnb').toUpperCase()} · ${c.branch || 'main'}`;
+        main.appendChild(slugEl);
+        main.appendChild(metaEl);
+        const goEl = document.createElement('span');
+        goEl.className = 'picker-item-go';
+        goEl.textContent = isZh() ? '接入并唤醒 →' : 'Connect →';
+        btn.appendChild(main);
+        btn.appendChild(goEl);
+        btn.addEventListener('click', () => {
+          void ensureDesktop({
+            forceReload: true,
+            repo: c.slug,
+            branch: c.branch || 'main',
+            backend: pendingBackend || undefined,
+          });
+        });
+        pickerListEl.appendChild(btn);
+      }
+    }
+
+    function showRepoPicker({ candidates = [], backend = '', msg = '' } = {}) {
+      pendingCandidates = Array.isArray(candidates) ? candidates : [];
+      pendingBackend = String(backend || '').trim();
       overlayEl.hidden = false;
       spinnerEl.hidden = true;
+      pickerWrapEl.hidden = pendingCandidates.length === 0;
+      pickerSearchEl.hidden = pendingCandidates.length <= 5;
+      pickerSearchEl.value = '';
+      pickerSearchEl.placeholder = isZh() ? '搜索私有仓名称…' : 'Search private repo…';
       actionsEl.hidden = false;
+      createNewBtn.hidden = false;
+      createNewBtn.disabled = false;
+      createNewBtn.textContent = isZh() ? '＋ 新建独立私仓并唤醒' : '+ Create New Private Repo';
+      retryBtn.className = 'btn';
+      retryBtn.textContent = isZh() ? '重新扫描' : 'Rescan';
+      titleEl.textContent = isZh()
+        ? `选择要接入的云主机仓库（${pendingCandidates.length}）`
+        : `Choose a CloudDive Repo (${pendingCandidates.length})`;
+      descEl.textContent =
+        msg ||
+        (isZh()
+          ? '检测到已有 CloudDive 私有仓（加密存档均保留），点选一个即可恢复并唤醒，或新建独立私仓。'
+          : 'Select an existing CloudDive private repo to restore & boot, or create a new private repo.');
+      renderRepoPickerList('');
+    }
+
+    function showError(msg) {
+      pendingCandidates = [];
+      pendingBackend = '';
+      overlayEl.hidden = false;
+      spinnerEl.hidden = true;
+      pickerWrapEl.hidden = true;
+      createNewBtn.hidden = true;
+      actionsEl.hidden = false;
+      retryBtn.className = 'btn primary';
       titleEl.textContent = isZh() ? '暂时无法连接云桌面' : 'Could not connect to CloudDive';
       descEl.textContent = msg || (isZh() ? '请点击重试或检查插件凭证配置。' : 'Click Retry or check plugin credentials.');
       retryBtn.textContent = isZh() ? '重试连接 / 唤醒' : 'Retry / Wake';
@@ -298,10 +466,11 @@
       }
     }
 
-    async function ensureDesktop({ forceReload = false } = {}) {
+    async function ensureDesktop({ forceReload = false, repo = '', branch = '', backend = '', createNew = false } = {}) {
       if (disposed || busy || !app) return;
       busy = true;
       retryBtn.disabled = true;
+      createNewBtn.disabled = true;
       clearTimeout(slowTimer);
       if (activeAbort) {
         try { activeAbort.abort(); } catch {}
@@ -311,7 +480,11 @@
       if (forceReload || !activeSn) {
         frameEl.hidden = true;
         showLoading(
-          isZh() ? '正在连接 CloudDive 云桌面…' : 'Connecting to CloudDive…',
+          createNew
+            ? (isZh() ? '正在新建独立私仓并唤醒云桌面…' : 'Creating private repo & booting…')
+            : repo
+              ? (isZh() ? `正在接入 ${repo} 并唤醒云桌面…` : `Connecting ${repo} & booting…`)
+              : (isZh() ? '正在连接 CloudDive 云桌面…' : 'Connecting to CloudDive…'),
           isZh() ? '已开机时秒级进入，休眠时自动唤醒并恢复存档。' : 'Instant when running; auto-wakes if hibernated.',
         );
       }
@@ -326,7 +499,14 @@
       }, 2200);
 
       try {
-        const args = { action: 'ensure_live', ...(activeProfile ? { profile: activeProfile } : {}) };
+        const args = {
+          action: 'ensure_live',
+          ...(activeProfile && !repo && !createNew ? { profile: activeProfile } : {}),
+          ...(repo ? { repo } : {}),
+          ...(branch ? { branch } : {}),
+          ...(backend ? { backend } : {}),
+          ...(createNew ? { createNew: true } : {}),
+        };
         const res = await app.callServerTool(
           { name: 'clouddive_ui_action', arguments: args },
           { timeout: 240_000, maxTotalTimeout: 240_000, signal: activeAbort.signal },
@@ -335,6 +515,26 @@
         if (disposed) return;
         const data = parseToolPayload(res);
         if (res?.isError || data?.ok === false || !data?.viewerUrl) {
+          if (data?.errorCode === 'PROFILE_NOT_FOUND' && activeProfile && !repo && !createNew) {
+            activeProfile = '';
+            busy = false;
+            return await ensureDesktop({ forceReload: true });
+          }
+          if (
+            data?.errorCode === 'MULTIPLE_EXISTING_REPOS' ||
+            data?.errorCode === 'EXISTING_REPO_DISCOVERY_AMBIGUOUS'
+          ) {
+            activeProfile = '';
+            showRepoPicker({
+              candidates: Array.isArray(data.candidates) ? data.candidates : [],
+              backend: data.backend || backend || '',
+              msg:
+                data.errorCode === 'EXISTING_REPO_DISCOVERY_AMBIGUOUS'
+                  ? (data.error || '')
+                  : '',
+            });
+            return;
+          }
           throw new Error(data?.error || (isZh() ? '云桌面暂未就绪，请重试。' : 'Cloud desktop is not ready.'));
         }
         lastCheckedAt = Date.now();
@@ -357,9 +557,16 @@
       } finally {
         busy = false;
         retryBtn.disabled = false;
+        createNewBtn.disabled = false;
       }
     }
 
+    pickerSearchEl?.addEventListener('input', () => {
+      renderRepoPickerList(pickerSearchEl.value);
+    });
+    createNewBtn?.addEventListener('click', () => {
+      void ensureDesktop({ forceReload: true, createNew: true, backend: pendingBackend || undefined });
+    });
     retryBtn.addEventListener('click', () => {
       void ensureDesktop({ forceReload: true });
     });

@@ -1280,3 +1280,97 @@ details.cd-fold .cd-fold-body {
   justify-content: space-between;
   gap: 8px;
 }
+
+/* Two-Step Delete Verification Modal */
+.cd-confirm-card {
+  width: min(380px, 100%);
+  border-color: var(--cd-err);
+}
+.cd-confirm-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.cd-confirm-badge {
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--cd-err-soft);
+  color: var(--cd-err);
+  white-space: nowrap;
+}
+.cd-confirm-target {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--cd-surface-2, var(--cd-bg));
+  border: 1px solid var(--cd-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cd-confirm-target[hidden] { display: none; }
+.cd-confirm-target-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--cd-text-1);
+  word-break: break-word;
+}
+.cd-confirm-target-sub {
+  font-size: 11px;
+  color: var(--cd-text-3);
+  word-break: break-all;
+}
+.cd-confirm-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--cd-text-2);
+}
+.cd-confirm-step {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cd-confirm-step[hidden] { display: none; }
+.cd-confirm-step-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cd-text-1);
+}
+.cd-confirm-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--cd-err-soft);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--cd-text-1);
+  cursor: pointer;
+}
+.cd-confirm-check-row[hidden] { display: none; }
+.cd-confirm-check-row input {
+  margin-top: 2px;
+  accent-color: var(--cd-err);
+  cursor: pointer;
+}
+.cd-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
+.cd-btn-danger-solid {
+  background: var(--cd-err);
+  border-color: var(--cd-err);
+  color: #ffffff;
+  font-weight: 600;
+}
+.cd-btn-danger-solid:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}

@@ -923,6 +923,10 @@ export function createChatController({
   let hostPersistPolicy = "default";
   let configRefreshSeq = 0;
   let configOpen = false;
+  let pendingDeleteProfileId = "";
+  let pendingDeleteTimer = null;
+  let clearOverrideArmed = false;
+  let clearOverrideTimer = null;
   let modelPickerOpen = false;
   let modelsLoading = false;
   let modelsApplying = false;
@@ -1447,16 +1451,67 @@ export function createChatController({
         useBtn.addEventListener("click", () => void switchToProviderOrProfile({ switchProfileId: sp.id }));
         act.appendChild(useBtn);
       }
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "drawer-btn mini danger";
-      delBtn.textContent = "删";
-      delBtn.title = "移除该模型配置";
-      delBtn.addEventListener("click", () => void deleteSavedProfile(sp.id));
-      act.appendChild(delBtn);
+      const isArmedDel = pendingDeleteProfileId === sp.id;
+      if (isArmedDel) {
+        const confirmDelBtn = document.createElement("button");
+        confirmDelBtn.type = "button";
+        confirmDelBtn.className = "drawer-btn mini danger";
+        confirmDelBtn.textContent = "确认删除";
+        confirmDelBtn.title = "第 2 步：再次点击确认移除该模型";
+        confirmDelBtn.addEventListener("click", () => {
+          clearPendingDeleteArm();
+          void deleteSavedProfile(sp.id);
+        });
+        const cancelDelBtn = document.createElement("button");
+        cancelDelBtn.type = "button";
+        cancelDelBtn.className = "drawer-btn mini";
+        cancelDelBtn.textContent = "取消";
+        cancelDelBtn.addEventListener("click", () => {
+          clearPendingDeleteArm();
+          renderSavedProfiles();
+        });
+        act.appendChild(confirmDelBtn);
+        act.appendChild(cancelDelBtn);
+      } else {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "drawer-btn mini danger";
+        delBtn.textContent = "删";
+        delBtn.title = "移除该模型配置（需二次确认）";
+        delBtn.addEventListener("click", () => armPendingDeleteProfile(sp.id));
+        act.appendChild(delBtn);
+      }
       row.appendChild(act);
       savedProfilesWrapEl.appendChild(row);
     }
+  }
+
+  function clearPendingDeleteArm() {
+    pendingDeleteProfileId = "";
+    if (pendingDeleteTimer) {
+      clearTimeout(pendingDeleteTimer);
+      pendingDeleteTimer = null;
+    }
+  }
+
+  function armPendingDeleteProfile(profileId) {
+    clearPendingDeleteArm();
+    pendingDeleteProfileId = String(profileId || "");
+    renderSavedProfiles();
+    pendingDeleteTimer = setTimeout(() => {
+      pendingDeleteProfileId = "";
+      pendingDeleteTimer = null;
+      renderSavedProfiles();
+    }, 5000);
+  }
+
+  function resetClearOverrideArm() {
+    clearOverrideArmed = false;
+    if (clearOverrideTimer) {
+      clearTimeout(clearOverrideTimer);
+      clearOverrideTimer = null;
+    }
+    if (cfgClearOverrideBtn) cfgClearOverrideBtn.textContent = "清除内存覆盖";
   }
 
   async function switchToProviderOrProfile(body) {
@@ -2536,6 +2591,13 @@ export function createChatController({
   }
 
   async function clearMemoryOverride() {
+    if (!clearOverrideArmed) {
+      clearOverrideArmed = true;
+      if (cfgClearOverrideBtn) cfgClearOverrideBtn.textContent = "再次点击确认清除";
+      clearOverrideTimer = setTimeout(resetClearOverrideArm, 5000);
+      return;
+    }
+    resetClearOverrideArm();
     if (cfgClearOverrideBtn) cfgClearOverrideBtn.disabled = true;
     try {
       const res = await fetch(withTicket("./chat/config"), { method: "DELETE" });

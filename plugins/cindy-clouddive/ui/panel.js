@@ -1443,7 +1443,7 @@
                   className: 'cd-btn-mini danger',
                   text: '×',
                   title: t('删除该模型配置', 'Delete model'),
-                  onClick: () => void handleDeleteChatModel(m.id),
+                  onClick: () => void handleDeleteChatModel(m),
                 })
               : null,
           ]),
@@ -1462,7 +1462,7 @@
             !m.free
               ? el('div', { className: 'cd-model-actions' }, [
                   el('button', { type: 'button', className: 'cd-btn-mini', text: t('重测', 'Retry'), onClick: () => void handleTestSavedChatModel(m) }),
-                  el('button', { type: 'button', className: 'cd-btn-mini danger', text: '×', onClick: () => void handleDeleteChatModel(m.id) }),
+                  el('button', { type: 'button', className: 'cd-btn-mini danger', text: '×', onClick: () => void handleDeleteChatModel(m) }),
                 ])
               : null,
           ]))),
@@ -1986,12 +1986,131 @@
     }
   }
 
+  let activeDeleteConfirmResolver = null;
+  let activeDeleteExpectedText = '';
+
+  function closeTwoStepDeleteModal(confirmed = false) {
+    const modal = document.getElementById('confirm-delete-modal');
+    if (modal) modal.hidden = true;
+    activeDeleteExpectedText = '';
+    const resolveFn = activeDeleteConfirmResolver;
+    activeDeleteConfirmResolver = null;
+    if (resolveFn) resolveFn(Boolean(confirmed));
+  }
+
+  function syncTwoStepDeleteReady() {
+    const okBtn = document.getElementById('btn-ok-confirm-delete');
+    if (!okBtn) return;
+    if (activeDeleteExpectedText) {
+      const inp = document.getElementById('confirm-delete-input');
+      okBtn.disabled = String(inp?.value || '').trim() !== activeDeleteExpectedText;
+    } else {
+      const chk = document.getElementById('confirm-delete-check');
+      okBtn.disabled = !Boolean(chk?.checked);
+    }
+  }
+
+  function requestTwoStepDeleteConfirm({
+    title,
+    desc,
+    targetName = '',
+    targetSub = '',
+    requireText = '',
+    checkLabel = '',
+    confirmLabel = '',
+  } = {}) {
+    closeTwoStepDeleteModal(false);
+    const modal = document.getElementById('confirm-delete-modal');
+    if (!modal) return Promise.resolve(false);
+    const badgeEl = document.getElementById('confirm-delete-badge');
+    const titleEl = document.getElementById('confirm-delete-title');
+    const targetWrap = document.getElementById('confirm-delete-target');
+    const targetNameEl = document.getElementById('confirm-delete-target-name');
+    const targetSubEl = document.getElementById('confirm-delete-target-sub');
+    const descEl = document.getElementById('confirm-delete-desc');
+    const textWrap = document.getElementById('confirm-delete-text-wrap');
+    const inputLabelEl = document.getElementById('confirm-delete-input-label');
+    const inputEl = document.getElementById('confirm-delete-input');
+    const checkWrap = document.getElementById('confirm-delete-check-wrap');
+    const checkEl = document.getElementById('confirm-delete-check');
+    const checkLabelEl = document.getElementById('confirm-delete-check-label');
+    const cancelBtn = document.getElementById('btn-cancel-confirm-delete');
+    const okBtn = document.getElementById('btn-ok-confirm-delete');
+
+    if (badgeEl) badgeEl.textContent = t('两步验证', '2-Step Verify');
+    if (titleEl) titleEl.textContent = title || t('确认删除', 'Confirm Delete');
+    if (targetWrap) {
+      targetWrap.hidden = !targetName;
+      if (targetNameEl) targetNameEl.textContent = targetName;
+      if (targetSubEl) targetSubEl.textContent = targetSub;
+    }
+    if (descEl) descEl.textContent = desc || '';
+
+    activeDeleteExpectedText = String(requireText || '').trim();
+    if (activeDeleteExpectedText) {
+      if (textWrap) textWrap.hidden = false;
+      if (checkWrap) checkWrap.hidden = true;
+      if (inputLabelEl) {
+        inputLabelEl.textContent = t(
+          `第 2 步：输入「${activeDeleteExpectedText}」以解锁删除`,
+          `Step 2: Type "${activeDeleteExpectedText}" to unlock`,
+        );
+      }
+      if (inputEl) {
+        inputEl.value = '';
+        inputEl.placeholder = activeDeleteExpectedText;
+      }
+    } else {
+      if (textWrap) textWrap.hidden = true;
+      if (checkWrap) checkWrap.hidden = false;
+      if (checkEl) checkEl.checked = false;
+      if (checkLabelEl) {
+        checkLabelEl.textContent = checkLabel || t('第 2 步：我确认执行此删除操作', 'Step 2: I confirm this deletion');
+      }
+    }
+
+    if (cancelBtn) cancelBtn.textContent = t('取消', 'Cancel');
+    if (okBtn) {
+      okBtn.textContent = confirmLabel || t('确认删除', 'Delete');
+      okBtn.disabled = true;
+    }
+    modal.hidden = false;
+    setTimeout(() => {
+      if (activeDeleteExpectedText) inputEl?.focus?.();
+      else checkEl?.focus?.();
+    }, 20);
+
+    return new Promise((resolve) => {
+      activeDeleteConfirmResolver = resolve;
+    });
+  }
+
   async function handleRemoveProfile(p) {
+    if (!p || state.busy) return;
+    const hostName = String(p.label || p.id || '').trim();
+    const isLast = (state.profiles || []).length <= 1;
+    const ok = await requestTwoStepDeleteConfirm({
+      title: t(`移除本地档案「${hostName}」？`, `Remove "${hostName}"?`),
+      targetName: hostName,
+      targetSub: p.repo ? `${(p.backend || 'cnb').toUpperCase()} · ${p.repo}` : '',
+      desc: isLast
+        ? t(
+            '这是最后一台本地云主机档案。仅解除本地绑定（云端私有仓与加密存档均完整保留），移除后再次打开云桌面需重新选仓或新建私仓。',
+            'This is your last local host profile. Cloud repo & encrypted archives stay intact; reopening CloudDive will prompt you to pick or create a repo.',
+          )
+        : t(
+            '仅移除本机档案绑定，云端私有仓与加密存档不会删除；后续可在「连接」页随时无损接回。',
+            'Removes local profile only; cloud private repo & encrypted archives are preserved and can be reconnected anytime.',
+          ),
+      requireText: hostName,
+      confirmLabel: t('确认移除档案', 'Remove Profile'),
+    });
+    if (!ok) return;
     state.busy = true;
     renderAll();
     try {
       await rpc.rpcCall('ui/mutate_profiles', { action: 'delete', profileId: p.id }, 12000);
-      showToast(t(`已移除「${p.label || p.id}」（云端私有仓加密存档已保留）`, `Removed "${p.label || p.id}" (cloud archive preserved)`), 'ok');
+      showToast(t(`已移除「${hostName}」（云端私有仓加密存档已保留）`, `Removed "${hostName}" (cloud archive preserved)`), 'ok');
       await refreshAll({ quiet: true });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'err');
@@ -2318,7 +2437,25 @@
     }
   }
 
-  async function handleDeleteChatModel(id) {
+  async function handleDeleteChatModel(modelOrId) {
+    const id = typeof modelOrId === 'string' ? modelOrId : String(modelOrId?.id || '');
+    if (!id || state.busy) return;
+    const modelObj = typeof modelOrId === 'object' && modelOrId
+      ? modelOrId
+      : (state.modelsData?.chatModels || []).find((x) => x.id === id);
+    const label = String(modelObj?.label || id);
+    const ok = await requestTwoStepDeleteConfirm({
+      title: t(`删除对话模型「${label}」？`, `Delete model "${label}"?`),
+      targetName: label,
+      targetSub: [modelObj?.provider, modelObj?.model].filter(Boolean).join(' · '),
+      desc: t(
+        '将同时清除该模型保存在本地加密库中的 API Key，删除后如需再次使用需要重新填写 Key。',
+        'This also removes the saved API key from your local encrypted vault.',
+      ),
+      checkLabel: t(`第 2 步：我确认删除「${label}」及其本地密钥`, `Step 2: Confirm deleting "${label}" and its local key`),
+      confirmLabel: t('确认删除模型', 'Delete Model'),
+    });
+    if (!ok) return;
     state.busy = true;
     renderModelsPane();
     try {
@@ -2389,6 +2526,21 @@
   }
 
   async function handleClearLiveKey(provider) {
+    if (!provider || state.busy) return;
+    const spec = VOICE_CATALOG.find((x) => x.id === provider);
+    const provLabel = spec?.label || provider;
+    const ok = await requestTwoStepDeleteConfirm({
+      title: t(`清除「${provLabel}」独立语音密钥？`, `Clear "${provLabel}" voice key?`),
+      targetName: provLabel,
+      targetSub: t('实时语音独立 API Key', 'Independent Live Voice API Key'),
+      desc: t(
+        '将从本地加密库中永久移除该语音提供商的独立 API Key；清除后需重新填写密钥或复用同厂商对话 Key。',
+        'Removes the independent voice API key from your local encrypted vault.',
+      ),
+      checkLabel: t(`第 2 步：我确认清除「${provLabel}」独立语音密钥`, `Step 2: Confirm clearing "${provLabel}" voice key`),
+      confirmLabel: t('确认清除密钥', 'Clear Key'),
+    });
+    if (!ok) return;
     state.busy = true;
     renderModelsPane();
     try {
@@ -2474,6 +2626,38 @@
       if (img) img.style.transform = zoomed ? 'scale(1.5)' : '';
       if (img) img.style.transformOrigin = 'top left';
       e.target.textContent = zoomed ? t('还原尺寸', 'Reset Zoom') : t('放大查看', 'Zoom In');
+    });
+
+    const delModal = document.getElementById('confirm-delete-modal');
+    document.getElementById('btn-close-confirm-delete')?.addEventListener('click', () => closeTwoStepDeleteModal(false));
+    document.getElementById('btn-cancel-confirm-delete')?.addEventListener('click', () => closeTwoStepDeleteModal(false));
+    delModal?.addEventListener('click', (e) => { if (e.target === delModal) closeTwoStepDeleteModal(false); });
+    document.getElementById('confirm-delete-input')?.addEventListener('input', syncTwoStepDeleteReady);
+    document.getElementById('confirm-delete-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        syncTwoStepDeleteReady();
+        const okBtn = document.getElementById('btn-ok-confirm-delete');
+        if (okBtn && !okBtn.disabled) {
+          e.preventDefault();
+          closeTwoStepDeleteModal(true);
+        }
+      }
+    });
+    document.getElementById('confirm-delete-check')?.addEventListener('change', syncTwoStepDeleteReady);
+    document.getElementById('btn-ok-confirm-delete')?.addEventListener('click', () => {
+      syncTwoStepDeleteReady();
+      const okBtn = document.getElementById('btn-ok-confirm-delete');
+      if (okBtn && !okBtn.disabled) closeTwoStepDeleteModal(true);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (delModal && !delModal.hidden) {
+        e.preventDefault();
+        closeTwoStepDeleteModal(false);
+      } else if (modal && !modal.hidden) {
+        e.preventDefault();
+        modal.hidden = true;
+      }
     });
   }
 

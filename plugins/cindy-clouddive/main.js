@@ -14506,13 +14506,13 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
       !args.profile && !args.repo && boundDesktopProfileId && (cfg.profiles || []).some((p) => p.id === boundDesktopProfileId)
         ? { ...args, profile: boundDesktopProfileId }
         : args;
-    const ensureKey = `${String(effectiveArgs.profile || '').trim()}::${String(effectiveArgs.repo || '').trim()}`;
+    const ensureKey = `${String(effectiveArgs.profile || '').trim()}::${String(effectiveArgs.repo || '').trim()}::${effectiveArgs.createNew === true ? 'new' : ''}`;
     const existingEnsure = inFlightUiEnsureLive.get(ensureKey);
     if (existingEnsure) {
       return existingEnsure;
     }
     const runEnsure = (async () => {
-      const canTryFastPath = Array.isArray(cfg.profiles) && cfg.profiles.length > 0 && !effectiveArgs.repo;
+      const canTryFastPath = Array.isArray(cfg.profiles) && cfg.profiles.length > 0 && !effectiveArgs.repo && effectiveArgs.createNew !== true;
       if (canTryFastPath) {
         let fastTarget = null;
         try {
@@ -14574,7 +14574,14 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
       try {
         return await opUp(
           cfg,
-          { profile: args.profile, repo: args.repo, backend: args.backend, branch: args.branch, openViewer: false },
+          {
+            profile: args.profile,
+            repo: args.repo,
+            backend: args.backend,
+            branch: args.branch,
+            ...(args.createNew === true ? { createNew: true } : {}),
+            openViewer: false,
+          },
           ctx,
         );
       } finally {
@@ -14603,6 +14610,7 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
             repo: args.repo,
             backend: args.backend,
             branch: args.branch,
+            ...(args.createNew === true ? { createNew: true } : {}),
             autoBootstrap: args.autoBootstrap !== false,
             openViewer: false,
           },
@@ -17658,11 +17666,28 @@ cindy.onHostMessage(async (msg) => {
     const code = err instanceof PluginError ? err.code : 'CLOUDDIVE_ERROR';
     const message = err instanceof Error ? err.message : String(err);
     if (isAppUiTool) {
+      const extraDetails =
+        err instanceof PluginError && err.details && typeof err.details === 'object'
+          ? {
+              ...(typeof err.details.backend === 'string' && err.details.backend ? { backend: err.details.backend } : {}),
+              ...(Array.isArray(err.details.candidates)
+                ? {
+                    candidates: err.details.candidates
+                      .filter((c) => c && typeof c.slug === 'string' && c.slug.trim())
+                      .map((c) => ({ slug: String(c.slug).trim(), branch: String(c.branch || 'main').trim() || 'main' })),
+                  }
+                : {}),
+              ...(typeof err.details.repo === 'string' && err.details.repo ? { repo: err.details.repo } : {}),
+              ...(typeof err.details.branch === 'string' && err.details.branch ? { branch: err.details.branch } : {}),
+              ...(typeof err.details.maxRunning === 'number' ? { maxRunning: err.details.maxRunning } : {}),
+              ...(Array.isArray(err.details.runningHosts) ? { runningHosts: err.details.runningHosts } : {}),
+            }
+          : {};
       await cindy.send({
         type: 'tool-result',
         callId,
         ok: true,
-        result: wrapMcpToolResult({ ok: false, errorCode: code, error: message }, true),
+        result: wrapMcpToolResult({ ok: false, errorCode: code, error: message, ...extraDetails }, true),
       });
       return;
     }
