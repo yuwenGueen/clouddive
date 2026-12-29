@@ -954,6 +954,14 @@ html, body {
   border-color: var(--cd-brand);
   background: var(--cd-brand-soft);
 }
+.cd-repo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 224px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
 .cd-repo-item {
   display: flex;
   align-items: center;
@@ -968,10 +976,47 @@ html, body {
   font: inherit;
   color: var(--cd-text-1);
   width: 100%;
+  flex: 0 0 auto;
 }
 .cd-repo-item.is-selected {
   border-color: var(--cd-brand);
   background: var(--cd-brand-soft);
+}
+.cd-repo-item.is-bound {
+  opacity: 0.72;
+}
+.cd-repo-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cd-repo-slug {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--cd-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cd-repo-meta {
+  font-size: 10.5px;
+  color: var(--cd-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cd-repo-preview {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--cd-subtle);
+  font-size: 11px;
+  color: var(--cd-text-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cd-sub-tab {
   height: 29px;

@@ -12928,8 +12928,13 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
       // Multi-AI filtered hot-injection (only when user has configured multi-AI entries and legacy global_ai didn't already inject)
       if (!aiInject.injected && Array.isArray(freshCfg.ai_models) && freshCfg.ai_models.length > 0) {
         const filtered = resolveFilteredChatModelsForBackend(freshCfg, target.backend);
-        if (filtered.effectiveModel && filtered.effectiveModel.id !== 'cnb-default') {
-          const em = filtered.effectiveModel;
+        const externalAvail = (filtered.availableModels || []).filter((m) => m.id !== 'cnb-default').slice(0, 6);
+        const effId = filtered.effectiveModel?.id || '';
+        const ordered = [
+          ...externalAvail.filter((m) => m.id !== effId),
+          ...externalAvail.filter((m) => m.id === effId),
+        ];
+        for (const em of ordered) {
           await cindy.node.request({
             method: 'vault/push_model_config',
             params: {
@@ -12937,9 +12942,23 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
               ...(vaultScope ? { vaultScope } : { viewerTicket: viewerTk }),
               provider: em.provider,
               modelEntryId: em.id,
+              label: em.label || '',
               modelBaseUrl: em.baseUrl,
               model: em.model,
               visionModel: em.visionModel,
+            },
+            timeoutMs: 12000,
+          }).catch(() => {});
+        }
+        if (effId === 'cnb-default' && ordered.length > 0) {
+          await cindy.node.request({
+            method: 'vault/push_model_config',
+            params: {
+              baseUrl,
+              ...(vaultScope ? { vaultScope } : { viewerTicket: viewerTk }),
+              provider: 'cnb',
+              model: 'hy4-flash',
+              visionModel: 'hy4-flash',
             },
             timeoutMs: 12000,
           }).catch(() => {});
@@ -17234,7 +17253,7 @@ async function handleUiRpc(msg) {
             const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
             const pr = await cindy.node.request({
               method: 'vault/push_model_config',
-              params: { baseUrl: running[0].baseUrl, ...(vs ? { vaultScope: vs } : { viewerTicket: tk }), provider, modelEntryId: rawId, modelBaseUrl: baseUrl, model, visionModel },
+              params: { baseUrl: running[0].baseUrl, ...(vs ? { vaultScope: vs } : { viewerTicket: tk }), provider, modelEntryId: rawId, label, modelBaseUrl: baseUrl, model, visionModel },
               timeoutMs: 12000,
             });
             hotPushed = Boolean(pr?.ok);
@@ -17292,7 +17311,7 @@ async function handleUiRpc(msg) {
                   baseUrl: running[0].baseUrl,
                   ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
                   provider: entry.provider,
-                  ...(id !== 'cnb-default' ? { modelEntryId: id } : {}),
+                  ...(id !== 'cnb-default' ? { modelEntryId: id, label: entry.label || '' } : {}),
                   modelBaseUrl: entry.baseUrl,
                   model: entry.model,
                   visionModel: entry.visionModel,

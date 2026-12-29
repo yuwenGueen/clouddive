@@ -1645,6 +1645,9 @@ export function createChatSecretsManager({
   getChatPersistPolicy = () => "default",
 } = {}) {
   let memoryOverride = null;
+  // In-memory multi-provider registry so users can configure multiple providers (including arbitrary
+  // custom OpenAI-compatible endpoints) and switch instantaneously without re-entering API keys.
+  const savedProfiles = new Map();
   // Monotonic per-boot revocation watermarks (same lifetime as modeBootId):
   //   - revokedSourceKeyGenWatermarks: keyed host injections (non-empty apiKey or hostKeyGen > 0)
   //   - revokedSourceInjectSeqWatermarks: keyless host injections under a source (no apiKey & hostKeyGen === 0)
@@ -2075,17 +2078,64 @@ export function createChatSecretsManager({
     };
   }
 
+  function sanitizeSavedProfileId(rawId, provider, baseUrl) {
+    const clean = String(rawId || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64);
+    if (clean && clean !== "cnb" && clean !== "cnb-default") return clean;
+    const normBase = normalizeBaseUrlForCompare(baseUrl) || "default";
+    let h = 0;
+    for (let i = 0; i < normBase.length; i += 1) h = ((h * 31) + normBase.charCodeAt(i)) >>> 0;
+    return `${provider}-${h.toString(36)}`.slice(0, 48);
+  }
+
+  function listSavedProfilesPublic(resolved) {
+    const activeBaseNorm = normalizeBaseUrlForCompare(resolved?.baseUrl || "");
+    const out = [];
+    for (const sp of savedProfiles.values()) {
+      const spBaseNorm = normalizeBaseUrlForCompare(sp.baseUrl || "");
+      const isActive = Boolean(
+        resolved?.hasMemoryOverride &&
+          memoryOverride &&
+          ((memoryOverride.profileId && memoryOverride.profileId === sp.id) ||
+            (!memoryOverride.profileId &&
+              resolved.provider === sp.provider &&
+              spBaseNorm === activeBaseNorm &&
+              (!sp.model || resolved.model === sp.model))),
+      );
+      out.push({
+        id: sp.id,
+        label: sp.label || CHAT_PROVIDERS[sp.provider]?.shortLabel || sp.provider,
+        provider: sp.provider,
+        baseUrl: sp.baseUrlRedacted || redactBaseUrl(sp.baseUrl),
+        model: sp.model || "",
+        visionModel: sp.visionModel || "",
+        apiKeyMask: maskApiKey(sp.apiKey),
+        keyConfigured: Boolean(sp.apiKey) || isKeylessAllowed(sp.provider, sp.baseUrl),
+        managedByHost: Boolean(sp.managedByHost),
+        active: isActive,
+      });
+    }
+    return out;
+  }
+
   function getPublicConfig() {
     const resolved = getResolvedConfig();
     const openAiEnvBase = resolveOpenAiEnvBaseUrl(env);
+    const savedProfilesPub = listSavedProfilesPublic(resolved);
     const providers = CHAT_PROVIDER_ORDER.map((id) => {
       const spec = CHAT_PROVIDERS[id];
       const envHit = detectProviderEnvKey(id);
       const baseInfo = getProviderDefaultBaseInfo(id);
       const activeForProvider = resolved.provider === id;
       const loopbackOpenAi = id === "openai" && openAiEnvBase.isLoopback;
+      const hasSavedForProvider = savedProfilesPub.some((sp) => sp.provider === id && sp.keyConfigured);
       const keyAvailable =
         (activeForProvider && Boolean(resolved.apiKey)) ||
+        hasSavedForProvider ||
         Boolean(envHit.apiKey) ||
         loopbackOpenAi ||
         (getEnv("CLOUDDIVE_CHAT_PROVIDER").toLowerCase() === id && Boolean(getChatEnv("CLOUDDIVE_CHAT_API_KEY")));
@@ -2104,16 +2154,19 @@ export function createChatSecretsManager({
         ...(spec.pipelineManaged ? { pipelineManaged: true, available: Boolean(baseInfo.baseUrl) } : {}),
         detectedInEnv: spec.pipelineManaged ? Boolean(baseInfo.baseUrl) : Boolean(envHit.apiKey) || loopbackOpenAi,
         keyConfigured: spec.pipelineManaged ? Boolean(baseInfo.baseUrl)
-          : id === "custom" ? Boolean(activeForProvider ? resolved.baseUrl : getChatEnv("CLOUDDIVE_CHAT_BASE_URL")) : keyAvailable,
+          : id === "custom" ? Boolean(hasSavedForProvider || (activeForProvider ? resolved.baseUrl : getChatEnv("CLOUDDIVE_CHAT_BASE_URL"))) : keyAvailable,
       };
     });
 
+    const activeSaved = savedProfilesPub.find((sp) => sp.active) || null;
     return {
       configured: resolved.configured,
       keyConfigured: resolved.keyConfigured,
       needsModel: resolved.needsModel,
       provider: resolved.provider,
-      providerLabel: resolved.providerSpec.label,
+      providerLabel: activeSaved?.label || resolved.providerSpec.label,
+      activeProfileId: activeSaved?.id || "",
+      savedProfiles: savedProfilesPub,
       baseUrl: resolved.baseUrlRedacted || redactBaseUrl(resolved.baseUrl),
       model: resolved.model,
       visionModel: resolved.visionModel,
@@ -2144,6 +2197,9 @@ export function createChatSecretsManager({
     const current = getResolvedConfig();
     if (current.apiKey) vals.add(current.apiKey);
     if (memoryOverride?.apiKey) vals.add(memoryOverride.apiKey);
+    for (const sp of savedProfiles.values()) {
+      if (sp?.apiKey) vals.add(sp.apiKey);
+    }
     const openAiEnvBase = resolveOpenAiEnvBaseUrl(env);
     for (const sp of openAiEnvBase.secretParts) {
       if (sp) vals.add(sp);
@@ -2517,7 +2573,14 @@ export function createChatSecretsManager({
     }
 
     // Branch A/B passed OR Branch C (explicit unconditional clear): clear host-managed override
+    const clearedSource = memoryOverride?.hostKeySource || "";
     memoryOverride = null;
+    for (const [spId, sp] of savedProfiles.entries()) {
+      if (!sp?.managedByHost) continue;
+      if (!clearedSource || !sp.hostKeySource || sp.hostKeySource === clearedSource) {
+        savedProfiles.delete(spId);
+      }
+    }
     return {
       ok: true,
       cleared: true,
@@ -2536,6 +2599,68 @@ export function createChatSecretsManager({
     // Host revocation path: remove ONLY a host-managed memory override without touching container env or user-local overrides.
     if (body.clearHostManaged === true) {
       return clearHostManagedMemoryOverride(body);
+    }
+
+    // Multi-provider quick-switch between already-saved in-memory profiles (zero key re-entry, origin-bound)
+    if (typeof body.switchProfileId === "string" && body.switchProfileId.trim()) {
+      const targetId = body.switchProfileId.trim();
+      const sp = savedProfiles.get(targetId);
+      if (!sp) {
+        throw new ChatSecretError(`未找到已保存的模型配置：${targetId}`, 404, "PROFILE_NOT_FOUND");
+      }
+      memoryOverride = {
+        profileId: sp.id,
+        label: sp.label,
+        provider: sp.provider,
+        baseUrl: sp.baseUrl,
+        baseUrlRedacted: sp.baseUrlRedacted,
+        model: sp.model,
+        visionModel: sp.visionModel,
+        apiKey: sp.apiKey,
+        clearApiKey: false,
+        managedByHost: Boolean(sp.managedByHost),
+        ...(sp.hostKeySource ? { hostKeySource: sp.hostKeySource } : {}),
+        ...(Number.isSafeInteger(sp.hostKeyGen) ? { hostKeyGen: sp.hostKeyGen } : {}),
+        ...(Number.isSafeInteger(sp.hostInjectSeq) ? { hostInjectSeq: sp.hostInjectSeq } : {}),
+        boundProvider: sp.provider,
+        boundBaseUrl: normalizeBaseUrlForCompare(sp.baseUrl),
+      };
+      return {
+        ok: true,
+        config: getPublicConfig(),
+        persistence: { mode: "memory", persisted: false },
+      };
+    }
+
+    // Delete a saved in-memory provider profile cleanly
+    if (typeof body.deleteProfileId === "string" && body.deleteProfileId.trim()) {
+      const delId = body.deleteProfileId.trim();
+      const existed = savedProfiles.delete(delId);
+      if (memoryOverride && memoryOverride.profileId === delId) {
+        const fallback = [...savedProfiles.values()][0] || null;
+        memoryOverride = fallback
+          ? {
+              profileId: fallback.id,
+              label: fallback.label,
+              provider: fallback.provider,
+              baseUrl: fallback.baseUrl,
+              baseUrlRedacted: fallback.baseUrlRedacted,
+              model: fallback.model,
+              visionModel: fallback.visionModel,
+              apiKey: fallback.apiKey,
+              clearApiKey: false,
+              managedByHost: Boolean(fallback.managedByHost),
+              boundProvider: fallback.provider,
+              boundBaseUrl: normalizeBaseUrlForCompare(fallback.baseUrl),
+            }
+          : null;
+      }
+      return {
+        ok: true,
+        deleted: existed,
+        config: getPublicConfig(),
+        persistence: { mode: "memory", persisted: false },
+      };
     }
 
     if (
@@ -2956,6 +3081,14 @@ export function createChatSecretsManager({
       };
     }
 
+    const profileLabel =
+      !spec.pipelineManaged && body.label !== undefined
+        ? validateSingleLine(body.label, "label", { allowEmpty: true, maxLen: 48 })
+        : "";
+    const nextProfileId = !spec.pipelineManaged
+      ? sanitizeSavedProfileId(body.profileId || body.modelEntryId || "", rawProvider, baseUrl)
+      : "";
+
     memoryOverride = spec.pipelineManaged
       ? {
           provider: rawProvider,
@@ -2967,6 +3100,8 @@ export function createChatSecretsManager({
           boundBaseUrl: normalizeBaseUrlForCompare(baseUrl),
         }
       : {
+          profileId: nextProfileId,
+          label: profileLabel || spec.shortLabel,
           provider: rawProvider,
           baseUrl,
           baseUrlRedacted,
@@ -2979,6 +3114,28 @@ export function createChatSecretsManager({
           boundProvider: rawProvider,
           boundBaseUrl: nextBaseNorm,
         };
+
+    // Remember configured non-CNB providers in multi-provider memory map for instant switching
+    if (!spec.pipelineManaged && !clearApiKey && (effectiveKey || isKeylessAllowed(rawProvider, baseUrl))) {
+      const prevSaved = savedProfiles.get(nextProfileId);
+      savedProfiles.set(nextProfileId, {
+        id: nextProfileId,
+        label: profileLabel || prevSaved?.label || spec.shortLabel,
+        provider: rawProvider,
+        baseUrl,
+        baseUrlRedacted,
+        model,
+        visionModel,
+        apiKey: effectiveKey || storedMemKey || "",
+        managedByHost: nextManagedByHost,
+        ...(nextHostMeta.hostKeySource ? { hostKeySource: nextHostMeta.hostKeySource } : {}),
+        ...(nextHostMeta.hostKeyGen !== undefined ? { hostKeyGen: nextHostMeta.hostKeyGen } : {}),
+        ...(nextHostMeta.hostInjectSeq !== undefined ? { hostInjectSeq: nextHostMeta.hostInjectSeq } : {}),
+        updatedAt: Date.now(),
+      });
+    } else if (!spec.pipelineManaged && clearApiKey && nextProfileId) {
+      savedProfiles.delete(nextProfileId);
+    }
 
     return {
       ok: true,
@@ -3050,8 +3207,9 @@ export function createChatSecretsManager({
   }
 
   function clearMemoryOverride() {
-    const hadOverride = Boolean(memoryOverride);
+    const hadOverride = Boolean(memoryOverride) || savedProfiles.size > 0;
     memoryOverride = null;
+    savedProfiles.clear();
     return {
       ok: true,
       cleared: hadOverride,

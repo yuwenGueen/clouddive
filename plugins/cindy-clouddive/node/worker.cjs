@@ -4114,8 +4114,11 @@ async function opVaultPushModelConfig(params, { _transportFn = null, _pluginHome
       throw makeCodedError('CHAT_API_KEY_MISSING', `Missing saved API key for model '${params?.modelEntryId || provider}'.`, -32012);
     }
   }
+  const label = validateSingleLine(String(params?.label || '').trim(), 'label', { allowEmpty: true });
   const payload = {
     provider,
+    ...(params?.modelEntryId ? { profileId: String(params.modelEntryId).trim() } : {}),
+    ...(label ? { label } : {}),
     ...(provider !== 'cnb' && modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
     ...(model ? { model } : {}),
     ...(visionModel ? { visionModel } : {}),

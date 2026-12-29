@@ -875,7 +875,10 @@ export function createChatController({
 
   // Collapsible config panel
   const configPanel = document.getElementById("chatConfigPanel");
+  const savedProfilesWrapEl = document.getElementById("chatSavedProfilesWrap");
   const cfgProviderEl = document.getElementById("chatCfgProvider");
+  const cfgLabelFieldEl = document.getElementById("chatCfgLabelField");
+  const cfgLabelEl = document.getElementById("chatCfgLabel");
   const cfgBaseUrlEl = document.getElementById("chatCfgBaseUrl");
   const cfgModelEl = document.getElementById("chatCfgModel");
   const cfgModelHintEl = document.getElementById("chatCfgModelHint");
@@ -1265,9 +1268,71 @@ export function createChatController({
 
   function populateProviderSelects() {
     const providers = configState?.providers || [];
-    for (const sel of [quickProviderEl, cfgProviderEl]) {
-      if (!sel) continue;
-      sel.textContent = "";
+    const savedProfiles = Array.isArray(configState?.savedProfiles) ? configState.savedProfiles : [];
+
+    // 1. Top quick-switch dropdown (#chatQuickProvider):
+    //    Strictly realtime config-driven — show ONLY usable/configured models & providers
+    //    (plus CNB unavailable status note when off-CNB, and "+ 添加模型提供商…" entry).
+    if (quickProviderEl) {
+      quickProviderEl.textContent = "";
+      const renderedOpts = [];
+      const addOpt = (value, text, { disabled = false } = {}) => {
+        const opt = document.createElement("option");
+        opt.value = value;
+        opt.textContent = text;
+        opt.disabled = Boolean(disabled);
+        quickProviderEl.appendChild(opt);
+        renderedOpts.push(opt);
+      };
+
+      const cnbSpec = providers.find((p) => p.pipelineManaged);
+      if (cnbSpec) {
+        addOpt(
+          cnbSpec.id,
+          cnbSpec.available ? "CNB 内置 AI · 免费 AI Credits ✓" : "CNB 内置 AI · 仅 CNB 流水线可用",
+          { disabled: !cnbSpec.available },
+        );
+      }
+
+      const savedProviderIds = new Set();
+      for (const sp of savedProfiles) {
+        if (!sp || !sp.id) continue;
+        savedProviderIds.add(sp.provider);
+        const modelTag = sp.model ? ` · ${sp.model}` : "";
+        addOpt(`profile:${sp.id}`, `${sp.label || sp.provider}${modelTag} ✓`);
+      }
+
+      for (const p of providers) {
+        if (p.pipelineManaged) continue;
+        const isActiveSingle = configState?.provider === p.id && !configState?.activeProfileId && configState?.configured;
+        const usableEnvOrKey = Boolean(p.keyConfigured || p.detectedInEnv);
+        if (!usableEnvOrKey && !isActiveSingle) continue;
+        if (savedProviderIds.has(p.id) && !p.detectedInEnv) continue;
+        const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? " (环境)" : "";
+        addOpt(p.id, `${p.shortLabel} · ${p.regionHint}${badge}`);
+      }
+
+      const hasAnyUsable = renderedOpts.some((o) => !o.disabled);
+      if (!hasAnyUsable) {
+        addOpt("", "暂无可用对话模型（请添加）", { disabled: true });
+      }
+      addOpt("__add_provider__", "＋ 新增 / 添加模型提供商…");
+
+      const activeSavedValue = configState?.activeProfileId ? `profile:${configState.activeProfileId}` : "";
+      if (activeSavedValue && renderedOpts.some((o) => o.value === activeSavedValue)) {
+        quickProviderEl.value = activeSavedValue;
+      } else if (configState?.provider && renderedOpts.some((o) => o.value === configState.provider && !o.disabled)) {
+        quickProviderEl.value = configState.provider;
+      } else {
+        const firstEnabled = renderedOpts.find((o) => !o.disabled && o.value !== "__add_provider__");
+        quickProviderEl.value = firstEnabled ? firstEnabled.value : "__add_provider__";
+      }
+    }
+
+    // 2. Config panel template dropdown (#chatCfgProvider):
+    //    Always lists ALL provider templates so user can add any vendor or Custom OpenAI-compatible host.
+    if (cfgProviderEl) {
+      cfgProviderEl.textContent = "";
       const renderedOpts = [];
       for (const p of providers) {
         const opt = document.createElement("option");
@@ -1277,22 +1342,172 @@ export function createChatController({
         opt.textContent = p.pipelineManaged
           ? `CNB 内置 AI · ${p.available ? "免费 AI Credits ✓" : "仅 CNB 流水线可用"}`
           : `${p.shortLabel} · ${p.regionHint}${badge}`;
-        sel.appendChild(opt);
+        cfgProviderEl.appendChild(opt);
         renderedOpts.push(opt);
       }
       if (configState?.provider && renderedOpts.some((o) => o.value === configState.provider)) {
-        sel.value = configState.provider;
+        cfgProviderEl.value = configState.provider;
       } else {
         const firstEnabled = renderedOpts.find((o) => !o.disabled);
-        if (firstEnabled) sel.value = firstEnabled.value;
+        if (firstEnabled) cfgProviderEl.value = firstEnabled.value;
       }
     }
+  }
+
+  function renderSavedProfilesList() {
+    if (!savedProfilesWrapEl) return;
+    const savedProfiles = Array.isArray(configState?.savedProfiles) ? configState.savedProfiles : [];
+    const cnbSpec = (configState?.providers || []).find((p) => p.pipelineManaged && p.available);
+    savedProfilesWrapEl.textContent = "";
+    if (savedProfiles.length === 0 && !cnbSpec) {
+      savedProfilesWrapEl.hidden = true;
+      return;
+    }
+    savedProfilesWrapEl.hidden = false;
+
+    const head = document.createElement("div");
+    head.className = "chat-saved-head";
+    const headTitle = document.createElement("span");
+    headTitle.textContent = `当前可用模型（${savedProfiles.length + (cnbSpec ? 1 : 0)}）`;
+    head.appendChild(headTitle);
+    const addNewBtn = document.createElement("button");
+    addNewBtn.type = "button";
+    addNewBtn.className = "drawer-btn mini";
+    addNewBtn.textContent = "+ 新增自定义";
+    addNewBtn.addEventListener("click", () => {
+      if (cfgProviderEl) cfgProviderEl.value = "custom";
+      fillConfigFormFromProvider("custom", { preserveCurrent: false });
+      if (cfgLabelEl) cfgLabelEl.value = "";
+      if (cfgBaseUrlEl) cfgBaseUrlEl.focus?.({ preventScroll: true });
+    });
+    head.appendChild(addNewBtn);
+    savedProfilesWrapEl.appendChild(head);
+
+    if (cnbSpec) {
+      const isAct = configState?.provider === "cnb";
+      const row = document.createElement("div");
+      row.className = `chat-saved-item${isAct ? " active" : ""}`;
+      const main = document.createElement("div");
+      main.className = "chat-saved-main";
+      const tEl = document.createElement("div");
+      tEl.className = "chat-saved-title";
+      tEl.textContent = "CNB 内置 AI · hy4-flash";
+      const sEl = document.createElement("div");
+      sEl.className = "chat-saved-sub";
+      sEl.textContent = "免费 AI Credits · CNB 流水线自动鉴权";
+      main.appendChild(tEl);
+      main.appendChild(sEl);
+      row.appendChild(main);
+      const act = document.createElement("div");
+      act.className = "chat-saved-actions";
+      if (isAct) {
+        const pill = document.createElement("span");
+        pill.className = "drawer-pill ok";
+        pill.textContent = "使用中";
+        act.appendChild(pill);
+      } else {
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "drawer-btn mini primary";
+        useBtn.textContent = "切换";
+        useBtn.addEventListener("click", () => void switchToProviderOrProfile({ provider: "cnb" }));
+        act.appendChild(useBtn);
+      }
+      row.appendChild(act);
+      savedProfilesWrapEl.appendChild(row);
+    }
+
+    for (const sp of savedProfiles) {
+      const row = document.createElement("div");
+      row.className = `chat-saved-item${sp.active ? " active" : ""}`;
+      const main = document.createElement("div");
+      main.className = "chat-saved-main";
+      const tEl = document.createElement("div");
+      tEl.className = "chat-saved-title";
+      tEl.textContent = `${sp.label || sp.provider}${sp.model ? ` · ${sp.model}` : ""}`;
+      const sEl = document.createElement("div");
+      sEl.className = "chat-saved-sub";
+      sEl.textContent = `${sp.baseUrl || sp.provider}${sp.apiKeyMask ? ` · ${sp.apiKeyMask}` : ""}`;
+      main.appendChild(tEl);
+      main.appendChild(sEl);
+      row.appendChild(main);
+
+      const act = document.createElement("div");
+      act.className = "chat-saved-actions";
+      if (sp.active) {
+        const pill = document.createElement("span");
+        pill.className = "drawer-pill ok";
+        pill.textContent = "使用中";
+        act.appendChild(pill);
+      } else {
+        const useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "drawer-btn mini primary";
+        useBtn.textContent = "切换";
+        useBtn.addEventListener("click", () => void switchToProviderOrProfile({ switchProfileId: sp.id }));
+        act.appendChild(useBtn);
+      }
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "drawer-btn mini danger";
+      delBtn.textContent = "删";
+      delBtn.title = "移除该模型配置";
+      delBtn.addEventListener("click", () => void deleteSavedProfile(sp.id));
+      act.appendChild(delBtn);
+      row.appendChild(act);
+      savedProfilesWrapEl.appendChild(row);
+    }
+  }
+
+  async function switchToProviderOrProfile(body) {
+    try {
+      const res = await fetch(withTicket("./chat/config"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...body, persistMode: "memory" }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        configRefreshSeq += 1;
+        configState = data.config;
+        modelsState.loaded = false;
+        syncConfigUi({ saved: true });
+        showToast?.(`已切换对话模型为 ${configState.providerLabel} (${configState.model})`, 1800);
+        return true;
+      }
+      showToast?.(data?.error || "切换模型失败", 2200);
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : "切换模型失败", 2200);
+    }
+    return false;
+  }
+
+  async function deleteSavedProfile(profileId) {
+    try {
+      const res = await fetch(withTicket("./chat/config"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ deleteProfileId: profileId }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        configRefreshSeq += 1;
+        configState = data.config;
+        modelsState.loaded = false;
+        syncConfigUi({ saved: true });
+        showToast?.("已移除该模型提供商", 1800);
+      }
+    } catch {}
   }
 
   function fillConfigFormFromProvider(providerId, { preserveCurrent = false } = {}) {
     const spec = findProviderSpec(providerId);
     const managed = Boolean(spec?.pipelineManaged);
     const sameAsActive = preserveCurrent && configState && configState.provider === providerId;
+    if (cfgLabelFieldEl) cfgLabelFieldEl.hidden = managed;
+    if (cfgLabelEl) {
+      cfgLabelEl.value = sameAsActive && !managed ? (configState.providerLabel || "") : "";
+    }
     if (cfgBaseUrlEl) {
       cfgBaseUrlEl.value = sameAsActive ? configState.baseUrl || "" : spec?.defaultBaseUrl || "";
       cfgBaseUrlEl.disabled = managed;
@@ -1341,6 +1556,7 @@ export function createChatController({
   function syncConfigUi({ saved = false } = {}) {
     if (!configState) return;
     populateProviderSelects();
+    renderSavedProfilesList();
     fillConfigFormFromProvider(configState.provider, { preserveCurrent: true });
 
     if (modelBadgeEl) {
@@ -2253,6 +2469,8 @@ export function createChatController({
     };
     if (!managed) {
       payload.baseUrl = baseUrl;
+      const customLabel = (cfgLabelEl?.value || "").trim();
+      if (customLabel) payload.label = customLabel;
       const apiKey = (cfgApiKeyEl?.value || "").trim();
       if (apiKey) payload.apiKey = apiKey;
     }
@@ -2821,28 +3039,34 @@ export function createChatController({
     if (!nextProv) return;
     setModelPickerOpen(false);
     modelsState.loaded = false;
+    if (nextProv === "__add_provider__") {
+      // Restore quick dropdown to currently active model and open add-provider config form
+      populateProviderSelects();
+      const firstUnconfigured = (configState?.providers || []).find((p) => !p.pipelineManaged && !p.keyConfigured);
+      const targetTpl = firstUnconfigured?.id || "custom";
+      if (cfgProviderEl) cfgProviderEl.value = targetTpl;
+      fillConfigFormFromProvider(targetTpl, { preserveCurrent: false });
+      setConfigOpen(true);
+      if (targetTpl === "custom") cfgBaseUrlEl?.focus?.({ preventScroll: true });
+      else cfgApiKeyEl?.focus?.({ preventScroll: true });
+      return;
+    }
+    if (nextProv.startsWith("profile:")) {
+      const switchProfileId = nextProv.slice("profile:".length);
+      await switchToProviderOrProfile({ switchProfileId });
+      return;
+    }
     if (cfgProviderEl) cfgProviderEl.value = nextProv;
     fillConfigFormFromProvider(nextProv, { preserveCurrent: false });
     const spec = findProviderSpec(nextProv);
-    // If target provider already has an env key and a default model, switch immediately in memory;
+    // If target provider already has an env key and a default model (or CNB pipeline AI), switch immediately in memory;
     // otherwise open config form so user can fill key/model cleanly.
     if (spec?.keyConfigured && spec.defaultModel) {
-      const res = await fetch(withTicket("./chat/config"), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ provider: nextProv, persistMode: "memory" }),
-      });
-      const data = await res.json().catch(() => null);
-      if (res.ok && data?.ok) {
-        configRefreshSeq += 1;
-        configState = data.config;
-        syncConfigUi({ saved: true });
-        showToast?.(`已切换对话模型为 ${configState.providerLabel} (${configState.model})`, 1800);
-        return;
-      }
+      const ok = await switchToProviderOrProfile({ provider: nextProv });
+      if (ok) return;
     }
     setConfigOpen(true);
-    cfgApiKeyEl?.focus({ preventScroll: true });
+    cfgApiKeyEl?.focus?.({ preventScroll: true });
   });
 
   cfgProviderEl?.addEventListener("change", () => {

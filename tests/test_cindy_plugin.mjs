@@ -2316,6 +2316,10 @@ test('v0.5.0 UI regression assertions cover 3-step consumer onboarding and symme
   assert.match(panelJs, /ui\/discover_account_repos/);
   assert.match(panelJs, /ui\/attach_existing_repo/);
   assert.match(panelJs, /ui\/init_repo/);
+  assert.match(panelJs, /r\.slug\s*\|\|/, 'ui/panel.js must read r.slug from ui/discover_account_repos');
+  assert.match(panelJs, /suggestedOwner/, 'ui/panel.js must populate default org/owner from suggestedOwner/owners');
+  assert.match(panelJs, /cd-repo-slug/, 'ui/panel.js must display full repo slug in attach list');
+  assert.match(panelJs, /create-repo-preview/, 'ui/panel.js must render live full-slug preview in create repo form');
 
   for (const [name, txt] of [
     ['ui/panel.html', panelHtml],

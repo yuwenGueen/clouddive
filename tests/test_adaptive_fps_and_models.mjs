@@ -255,3 +255,117 @@ test("createLiveConfigManager decouples Live Voice from Chat AI and probeLivePro
   assert.equal(failProbe.errorCode, "INVALID_API_KEY");
   assert.ok(!failProbe.message.includes("sk-bad-live-key"));
 });
+
+
+test("chat-secrets savedProfiles & viewer-chat quick dropdown dynamically filter usable models and support custom providers", async (t) => {
+  const { createChatSecretsManager } = await import("../runtime/chat-secrets.mjs");
+  const { createChatController } = await import("../runtime/viewer-chat.mjs");
+
+  const mgr = createChatSecretsManager({
+    env: {
+      CNB_BUILD_ID: "b-1",
+      CNB_REPO_SLUG: "acme/desk",
+      CNB_TOKEN: "cnb-pipe-tok-123456",
+    },
+  });
+
+  // Initially on CNB with no external keys: savedProfiles is empty, only CNB is usable
+  const pub0 = mgr.getPublicConfig();
+  assert.equal(pub0.provider, "cnb");
+  assert.equal(pub0.savedProfiles.length, 0);
+
+  // Add two distinct custom OpenAI-compatible providers in memory
+  const s1 = await mgr.updateConfig({
+    provider: "custom",
+    profileId: "siliconflow",
+    label: "硅基流动",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "Qwen/Qwen2.5-72B-Instruct",
+    apiKey: "sk-sf-secret-1111",
+    persistMode: "memory",
+  });
+  assert.equal(s1.ok, true);
+  assert.equal(s1.config.savedProfiles.length, 1);
+  assert.equal(s1.config.activeProfileId, "siliconflow");
+  assert.equal(JSON.stringify(s1.config).includes("sk-sf-secret-1111"), false);
+
+  const s2 = await mgr.updateConfig({
+    provider: "custom",
+    profileId: "my-proxy",
+    label: "自建代理",
+    baseUrl: "https://proxy.example.com/v1",
+    model: "claude-sonnet-4",
+    apiKey: "sk-proxy-secret-2222",
+    persistMode: "memory",
+  });
+  assert.equal(s2.config.savedProfiles.length, 2);
+  assert.equal(s2.config.activeProfileId, "my-proxy");
+
+  // Instant 1-click switch back to siliconflow without re-sending API key
+  const sw = await mgr.updateConfig({ switchProfileId: "siliconflow" });
+  assert.equal(sw.ok, true);
+  assert.equal(sw.config.activeProfileId, "siliconflow");
+  assert.equal(sw.config.model, "Qwen/Qwen2.5-72B-Instruct");
+  assert.equal(mgr.getResolvedConfig().apiKey, "sk-sf-secret-1111");
+
+  // Viewer quickProviderEl MUST filter out unconfigured static vendors and show ONLY usable models + "+ 新增"
+  const mkEl = () => ({
+    children: [],
+    handlers: {},
+    value: "",
+    _text: "",
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v ?? ""); if (this._text === "") this.children.length = 0; },
+    disabled: false,
+    hidden: false,
+    dataset: {},
+    style: {},
+    classList: { toggle() {}, add() {}, remove() {} },
+    setAttribute() {},
+    appendChild(c) { this.children.push(c); },
+    addEventListener(n, fn) { this.handlers[n] = fn; },
+    focus() {},
+  });
+  const els = {};
+  for (const id of [
+    "chatQuickProvider", "chatCfgProvider", "chatCfgLabel", "chatCfgLabelField",
+    "chatCfgBaseUrl", "chatCfgModel", "chatCfgApiKey", "chatCfgKeyStatus",
+    "chatSavedProfilesWrap", "chatConfigPanel", "chatModelBadge",
+  ]) {
+    els[id] = mkEl();
+  }
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: (id) => els[id] || null, querySelectorAll: () => [], createElement: mkEl };
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  });
+
+  t.mock.method(globalThis, "fetch", async (_url, opts) => {
+    if (opts?.method === "POST") {
+      return Response.json(await mgr.updateConfig(JSON.parse(opts.body)));
+    }
+    return Response.json({ ok: true, ...mgr.getPublicConfig() });
+  });
+
+  const ctrl = createChatController({ withTicket: (u) => u });
+  await ctrl.loadConfig();
+
+  const quickVals = els.chatQuickProvider.children.map((o) => o.value);
+  assert.deepEqual(quickVals, ["cnb", "profile:siliconflow", "profile:my-proxy", "__add_provider__"]);
+  assert.equal(quickVals.includes("qwen"), false, "Unconfigured Qwen must be filtered out of quick dropdown");
+  assert.equal(quickVals.includes("deepseek"), false, "Unconfigured DeepSeek must be filtered out of quick dropdown");
+  assert.equal(quickVals.includes("openai"), false, "Unconfigured OpenAI must be filtered out of quick dropdown");
+
+  // Config template dropdown still lists all 9 templates so user can add any vendor
+  assert.ok(els.chatCfgProvider.children.length >= 9);
+
+  // Deleting a saved profile updates config and removes it cleanly from dropdown
+  const del = await mgr.updateConfig({ deleteProfileId: "my-proxy" });
+  assert.equal(del.deleted, true);
+  ctrl.applyPublicConfig(del.config);
+  assert.deepEqual(
+    els.chatQuickProvider.children.map((o) => o.value),
+    ["cnb", "profile:siliconflow", "__add_provider__"],
+  );
+});

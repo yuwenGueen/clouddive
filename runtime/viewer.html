@@ -1167,6 +1167,26 @@
     font-size: 12px; outline: none; user-select: text; -webkit-user-select: text;
   }
   .chat-cfg-field input:focus, .chat-cfg-field select:focus { border-color: #38bdf8; }
+  #chatSavedProfilesWrap {
+    display: flex; flex-direction: column; gap: 5px;
+    padding-bottom: 7px; border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  }
+  #chatSavedProfilesWrap[hidden] { display: none; }
+  .chat-saved-head { font-size: 11px; color: #94a3b8; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  .chat-saved-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 5px 7px; border-radius: 7px; border: 1px solid rgba(148, 163, 184, 0.2);
+    background: rgba(2, 6, 23, 0.55); font-size: 11.5px;
+  }
+  .chat-saved-item.active { border-color: rgba(56, 189, 248, 0.65); background: rgba(14, 165, 233, 0.14); }
+  .chat-saved-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+  .chat-saved-title { font-weight: 600; color: #e2e8f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-saved-sub { font-size: 10.5px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-saved-actions { display: inline-flex; gap: 4px; flex-shrink: 0; }
+  :root[data-theme="light"] .chat-saved-item { background: rgba(241, 245, 249, 0.85); border-color: rgba(15, 23, 42, 0.12); }
+  :root[data-theme="light"] .chat-saved-item.active { background: rgba(37, 99, 235, 0.1); border-color: rgba(37, 99, 235, 0.45); }
+  :root[data-theme="light"] .chat-saved-title { color: #0f172a; }
+  :root[data-theme="light"] .chat-saved-sub, :root[data-theme="light"] .chat-saved-head { color: #475569; }
   .chat-radio-group { display: flex; flex-direction: column; gap: 4px; }
   .chat-radio-item {
     display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; color: #cbd5e1;
@@ -1876,9 +1896,14 @@
       </div>
     </div>
     <div id="chatConfigPanel" hidden>
+      <div id="chatSavedProfilesWrap" hidden></div>
       <div class="chat-cfg-field">
-        <label for="chatCfgProvider">供应商 (Provider)</label>
+        <label for="chatCfgProvider">新增 / 编辑提供商 (Provider)</label>
         <select id="chatCfgProvider"></select>
+      </div>
+      <div class="chat-cfg-field" id="chatCfgLabelField">
+        <label for="chatCfgLabel">显示名称（可选，方便区分多自定义接口）</label>
+        <input id="chatCfgLabel" type="text" maxlength="48" autocomplete="off" spellcheck="false" placeholder="如：硅基流动 / DeepSeek / 自建网关">
       </div>
       <div class="chat-cfg-field">
         <label for="chatCfgBaseUrl">Base URL (OpenAI 兼容接口)</label>

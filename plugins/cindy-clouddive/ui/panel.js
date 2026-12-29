@@ -179,12 +179,19 @@
     rotatingToken: false,
     tokenDraft: '',
     repoMode: 'attach', // attach | create
+    discoveredAccount: '',
     discoveredOwner: '',
+    discoveredOwners: [],
+    needsOrgCreation: false,
     discoveredRepos: [],
     discoverLoading: false,
+    repoSearch: '',
+    manualAttachRepo: false,
     selectedRepo: '',
     newMachineName: '',
+    newMachineNameEdited: false,
     newRepoOwner: '',
+    manualOwnerInput: false,
     newRepoLeaf: shared.generateTimestampRepoName(),
     newSetDefault: false,
     // Models tab state
@@ -654,11 +661,25 @@
 
   function openAddMachineFlow() {
     state.tab = 'connect';
-    state.newMachineName = clampChars(t(`云主机${state.profiles.length + 1}`, `Host ${state.profiles.length + 1}`), MAX_NAME_LEN);
+    state.newMachineName = '';
+    state.newMachineNameEdited = false;
     state.newRepoLeaf = shared.generateTimestampRepoName();
     state.newSetDefault = state.profiles.length === 0;
     renderAll();
     void maybeDiscoverRepos();
+  }
+
+  function resetConnectDiscoveryForBackend(nextBackend) {
+    state.connectBackend = nextBackend;
+    state.discoveredAccount = '';
+    state.discoveredOwner = '';
+    state.discoveredOwners = [];
+    state.needsOrgCreation = false;
+    state.discoveredRepos = [];
+    state.selectedRepo = '';
+    state.repoSearch = '';
+    state.newRepoOwner = '';
+    state.manualOwnerInput = false;
   }
 
   // ---- 3. Tab Bar ----
@@ -836,22 +857,21 @@
     const hasProfiles = state.profiles.length > 0;
 
     // Compact connected bar when user already has profiles & token saved (keeps Step 3 above the fold!)
+    const connectedTag = state.discoveredAccount || state.discoveredOwner;
     if (hasProfiles && hasToken && !state.rotatingToken) {
       pane.appendChild(
         el('div', { className: 'cd-card', style: 'gap:6px' }, [
           el('div', { className: 'cd-connected-strip' }, [
-            el('span', { text: `● ${t('已连接', 'Connected')} ${isCnb ? 'CNB' : 'GitHub'}${state.discoveredOwner ? ` (@${state.discoveredOwner})` : ''}` }),
+            el('span', { text: `● ${t('已连接', 'Connected')} ${isCnb ? 'CNB' : 'GitHub'}${connectedTag ? ` (@${connectedTag})` : ''}` }),
             el('div', { style: 'display:inline-flex;gap:10px' }, [
               el('button', {
                 type: 'button',
                 className: 'cd-link',
                 text: isCnb ? t('切 GitHub', 'Switch GitHub') : t('切 CNB', 'Switch CNB'),
                 onClick: () => {
-                  state.connectBackend = isCnb ? 'github' : 'cnb';
-                  state.discoveredRepos = [];
-                  state.selectedRepo = '';
+                  resetConnectDiscoveryForBackend(isCnb ? 'github' : 'cnb');
                   renderConnectPane();
-                  void maybeDiscoverRepos();
+                  void maybeDiscoverRepos({ force: true });
                 },
               }),
               el('button', {
@@ -877,10 +897,9 @@
               type: 'button',
               className: `cd-backend-card${isCnb ? ' is-selected' : ''}`,
               onClick: () => {
-                state.connectBackend = 'cnb';
-                state.discoveredRepos = [];
+                resetConnectDiscoveryForBackend('cnb');
                 renderConnectPane();
-                void maybeDiscoverRepos();
+                void maybeDiscoverRepos({ force: true });
               },
             }, [
               el('div', { style: 'display:flex;justify-content:space-between;align-items:center;font-weight:650' }, [
@@ -893,10 +912,9 @@
               type: 'button',
               className: `cd-backend-card${!isCnb ? ' is-selected' : ''}`,
               onClick: () => {
-                state.connectBackend = 'github';
-                state.discoveredRepos = [];
+                resetConnectDiscoveryForBackend('github');
                 renderConnectPane();
-                void maybeDiscoverRepos();
+                void maybeDiscoverRepos({ force: true });
               },
             }, [
               el('div', { style: 'font-weight:650', text: 'GitHub' }),
@@ -982,11 +1000,13 @@
         className: 'cd-input',
         value: nameVal,
         maxlength: MAX_NAME_LEN,
+        spellcheck: 'false',
         placeholder: t('例如：小温主力、电商运营、海外测试', 'e.g. Main, Dev, Overseas'),
         onInput: (e) => {
           const v = clampChars(e.target.value, MAX_NAME_LEN);
           if (e.target.value !== v) e.target.value = v;
           state.newMachineName = v;
+          state.newMachineNameEdited = Boolean(v.trim());
           nameCountEl.textContent = `${[...v].length} / ${MAX_NAME_LEN} ${t('字', 'ch')}`;
         },
       }),
@@ -1001,32 +1021,116 @@
           type: 'button',
           className: `cd-sub-tab${state.repoMode === 'create' ? ' is-active' : ''}`,
           text: t('新建私有仓', 'Create New Repo'),
-          onClick: () => { state.repoMode = 'create'; renderConnectPane(); },
+          onClick: () => {
+            state.repoMode = 'create';
+            renderConnectPane();
+            if (!state.discoveredOwners.length && !state.discoveredOwner) void maybeDiscoverRepos();
+          },
         }),
       ]),
     ]);
 
     if (state.repoMode === 'attach') {
       if (state.discoverLoading) {
-        step3.appendChild(el('div', { className: 'cd-hint', text: t('正在扫描已有 CloudDive 私有仓…', 'Scanning existing private repos…') }));
-      } else if (state.discoveredRepos.length > 0) {
-        for (const r of state.discoveredRepos.slice(0, 6)) {
-          const slug = r.repo || r.fullName || r.path || '';
-          const selected = state.selectedRepo === slug;
-          step3.appendChild(
+        step3.appendChild(el('div', { className: 'cd-hint', text: t('正在扫描已有私有仓与 CloudDive 配置文件…', 'Scanning private repos…') }));
+      } else if (state.discoveredRepos.length > 0 && !state.manualAttachRepo) {
+        const listBox = el('div', { className: 'cd-repo-list' });
+        const selectedHintEl = el('span', { className: 'cd-hint' });
+
+        const renderRepoRows = () => {
+          listBox.textContent = '';
+          const q = String(state.repoSearch || '').trim().toLowerCase();
+          const filteredRepos = state.discoveredRepos.filter((r) => {
+            const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+            if (!slug) return false;
+            if (!q) return true;
+            return slug.toLowerCase().includes(q) || String(r.description || '').toLowerCase().includes(q);
+          });
+          selectedHintEl.textContent = state.selectedRepo
+            ? t(`已选：${state.selectedRepo}`, `Selected: ${state.selectedRepo}`)
+            : t('请点选上方一个私有仓', 'Pick a private repo above');
+          if (!filteredRepos.length) {
+            listBox.appendChild(el('div', { className: 'cd-hint', style: 'padding:6px 4px', text: t('没有匹配的私有仓，试试换个关键词或手动输入。', 'No matching private repos.') }));
+            return;
+          }
+          for (const r of filteredRepos) {
+            const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+            const isBound = Boolean(r.alreadyBoundProfileId);
+            const selected = Boolean(slug) && state.selectedRepo === slug;
+            const metaParts = [];
+            if (r.branch) metaParts.push(r.branch);
+            if (r.detected?.cpus) metaParts.push(`${r.detected.cpus}${t('核', 'C')}`);
+            if (r.detected?.resolution) metaParts.push(String(r.detected.resolution).replace('x', '×'));
+            metaParts.push(t('私有仓', 'Private'));
+            const boundProf = isBound ? state.profiles.find((x) => x.id === r.alreadyBoundProfileId) : null;
+            const badgeEl = isBound
+              ? el('span', { className: 'cd-pill muted', text: boundProf ? t(`已接入·${boundProf.label || boundProf.id}`, 'Bound') : t('已接入', 'Bound') })
+              : r.isCloudDive
+                ? el('span', { className: 'cd-pill ok', text: 'CloudDive' })
+                : el('span', { className: 'cd-pill muted', text: t('私有', 'Private') });
+
+            listBox.appendChild(
+              el('button', {
+                type: 'button',
+                className: `cd-repo-item${selected ? ' is-selected' : ''}${isBound ? ' is-bound' : ''}`,
+                title: slug,
+                onClick: () => {
+                  state.selectedRepo = slug;
+                  if (!state.newMachineNameEdited) {
+                    const leaf = slug.split('/').pop() || '';
+                    state.newMachineName = clampChars(leaf, MAX_NAME_LEN);
+                    renderConnectPane();
+                  } else {
+                    renderRepoRows();
+                  }
+                },
+              }, [
+                el('div', { className: 'cd-repo-main' }, [
+                  el('div', { className: 'cd-repo-slug', text: slug }),
+                  el('div', { className: 'cd-repo-meta', text: metaParts.join(' · ') }),
+                ]),
+                badgeEl,
+              ]),
+            );
+          }
+        };
+
+        step3.appendChild(
+          el('div', { className: 'cd-input-row' }, [
+            el('input', {
+              type: 'search',
+              className: 'cd-input',
+              value: state.repoSearch,
+              spellcheck: 'false',
+              placeholder: t(`筛选私有仓（共 ${state.discoveredRepos.length} 个）`, `Filter repos (${state.discoveredRepos.length})`),
+              onInput: (e) => {
+                state.repoSearch = e.target.value;
+                renderRepoRows();
+              },
+            }),
             el('button', {
               type: 'button',
-              className: `cd-repo-item${selected ? ' is-selected' : ''}`,
-              onClick: () => { state.selectedRepo = slug; renderConnectPane(); },
-            }, [
-              el('div', { style: 'min-width:0' }, [
-                el('div', { style: 'font-size:12px;font-weight:650', text: slug }),
-                el('div', { className: 'cd-hint', text: `${r.isCloudDive ? 'CloudDive · ' : ''}Private` }),
-              ]),
-              r.isCloudDive ? el('span', { className: 'cd-pill ok', text: 'CloudDive' }) : null,
-            ]),
-          );
-        }
+              className: 'cd-btn-mini',
+              text: t('刷新', 'Scan'),
+              disabled: state.discoverLoading,
+              onClick: () => void maybeDiscoverRepos({ force: true }),
+            }),
+          ]),
+        );
+
+        renderRepoRows();
+        step3.appendChild(listBox);
+
+        const footRow = el('div', { className: 'cd-card-head' }, [
+          selectedHintEl,
+          el('button', {
+            type: 'button',
+            className: 'cd-link',
+            text: t('手动填仓名', 'Enter manually'),
+            onClick: () => { state.manualAttachRepo = true; renderConnectPane(); },
+          }),
+        ]);
+        step3.appendChild(footRow);
       } else {
         step3.appendChild(
           el('div', { className: 'cd-input-row' }, [
@@ -1034,6 +1138,7 @@
               type: 'text',
               className: 'cd-input',
               value: state.selectedRepo,
+              spellcheck: 'false',
               placeholder: isCnb ? 'owner/clouddive' : 'user/clouddive',
               onInput: (e) => { state.selectedRepo = e.target.value; },
             }),
@@ -1042,29 +1147,146 @@
               className: 'cd-btn-mini',
               text: t('扫描', 'Scan'),
               disabled: state.discoverLoading,
-              onClick: () => void maybeDiscoverRepos({ force: true }),
+              onClick: () => { state.manualAttachRepo = false; void maybeDiscoverRepos({ force: true }); },
             }),
           ]),
         );
+        if (state.discoveredRepos.length > 0) {
+          step3.appendChild(
+            el('button', {
+              type: 'button',
+              className: 'cd-link',
+              style: 'align-self:flex-start',
+              text: t(`← 返回已扫描列表 (${state.discoveredRepos.length})`, `← Back to scanned list`),
+              onClick: () => { state.manualAttachRepo = false; renderConnectPane(); },
+            }),
+          );
+        }
       }
     } else {
+      // Create New Private Repo (full-width stacked rows: Org/Owner dropdown + Repo leaf + live full-slug preview)
+      const activeOwner = String(state.newRepoOwner || state.discoveredOwner || state.discoveredOwners[0] || '').trim();
+      const activeLeaf = String(state.newRepoLeaf || '').trim();
+
+      if (isCnb && state.needsOrgCreation && !state.discoveredOwners.length) {
+        step3.appendChild(
+          el('div', { className: 'cd-banner warn', style: 'margin-top:0;flex-direction:column;align-items:flex-start;gap:6px' }, [
+            el('span', { text: t('当前 CNB 账号还没有组织，请先在 CNB 网页端创建 1 个组织后再刷新，或手动填写已有组织路径。', 'Your CNB account has no organization yet. Create one on cnb.cool first or enter an org slug manually.') }),
+            el('div', { style: 'display:flex;gap:10px;align-items:center' }, [
+              el('a', { className: 'cd-link', href: 'https://cnb.cool', rel: 'noopener noreferrer', text: t('打开 CNB 建组织 ↗', 'Open cnb.cool ↗') }),
+              el('button', { type: 'button', className: 'cd-btn-mini', text: t('重新检测', 'Re-check'), onClick: () => void maybeDiscoverRepos({ force: true }) }),
+            ]),
+          ]),
+        );
+      }
+
       step3.appendChild(
-        el('div', { className: 'cd-input-row' }, [
-          el('input', {
-            type: 'text',
-            className: 'cd-input',
-            value: state.newRepoOwner || state.discoveredOwner,
-            placeholder: t('组织 / 用户名', 'Owner / Org'),
-            onInput: (e) => { state.newRepoOwner = e.target.value; },
-          }),
-          el('input', {
-            type: 'text',
-            className: 'cd-input',
-            value: state.newRepoLeaf,
-            placeholder: t('私有仓名', 'Repo name'),
-            onInput: (e) => { state.newRepoLeaf = e.target.value; },
+        el('div', { className: 'cd-field-head' }, [
+          el('span', { text: isCnb ? t('所属 CNB 组织（自动拉取）', 'CNB Organization') : t('所属 GitHub 账号 / 组织', 'GitHub Owner / Org') }),
+          el('button', {
+            type: 'button',
+            className: 'cd-link',
+            text: state.discoverLoading ? t('检测中…', 'Scanning…') : t('重新拉取', 'Refresh'),
+            disabled: state.discoverLoading,
+            onClick: () => void maybeDiscoverRepos({ force: true }),
           }),
         ]),
+      );
+
+      if (state.discoveredOwners.length > 0 && !state.manualOwnerInput) {
+        const ownerOpts = state.discoveredOwners.map((ow) =>
+          el('option', { value: ow, text: ow, selected: ow === activeOwner }),
+        );
+        ownerOpts.push(el('option', { value: '__manual__', text: t('手动输入其他组织/子组织…', 'Enter another org manually…') }));
+        step3.appendChild(
+          el('select', {
+            className: 'cd-select',
+            style: 'width:100%',
+            onChange: (e) => {
+              if (e.target.value === '__manual__') {
+                state.manualOwnerInput = true;
+                state.newRepoOwner = activeOwner;
+              } else {
+                state.newRepoOwner = e.target.value;
+              }
+              renderConnectPane();
+            },
+          }, ownerOpts),
+        );
+      } else {
+        step3.appendChild(
+          el('div', { className: 'cd-input-row' }, [
+            el('input', {
+              type: 'text',
+              className: 'cd-input',
+              value: activeOwner,
+              spellcheck: 'false',
+              autocomplete: 'off',
+              placeholder: isCnb ? t('例如：my-org 或 my-org/sub', 'e.g. my-org') : t('GitHub 用户名或组织', 'GitHub user or org'),
+              onInput: (e) => {
+                state.newRepoOwner = e.target.value;
+                const pv = document.getElementById('create-repo-preview');
+                if (pv) {
+                  const ow = String(state.newRepoOwner || '').trim();
+                  const lf = String(state.newRepoLeaf || '').trim();
+                  pv.textContent = ow && lf ? t(`将创建私有仓：${ow}/${lf}`, `Will create private repo: ${ow}/${lf}`) : t('填写组织与仓名后一键初始化私有仓', 'Fill owner & repo name to initialize');
+                }
+              },
+            }),
+            state.discoveredOwners.length > 0
+              ? el('button', {
+                  type: 'button',
+                  className: 'cd-btn-mini',
+                  text: t('选列表', 'Pick'),
+                  onClick: () => { state.manualOwnerInput = false; renderConnectPane(); },
+                })
+              : null,
+          ]),
+        );
+      }
+
+      step3.appendChild(
+        el('div', { className: 'cd-field-head' }, [
+          el('span', { text: t('私有仓名称（自动防重，可自定义）', 'Private Repo Name') }),
+          el('button', {
+            type: 'button',
+            className: 'cd-link',
+            text: t('↻ 随机换名', '↻ Regenerate'),
+            onClick: () => {
+              state.newRepoLeaf = shared.generateTimestampRepoName();
+              renderConnectPane();
+            },
+          }),
+        ]),
+      );
+      step3.appendChild(
+        el('input', {
+          type: 'text',
+          className: 'cd-input',
+          style: 'width:100%',
+          value: activeLeaf,
+          spellcheck: 'false',
+          autocomplete: 'off',
+          placeholder: 'clouddive-20261229-1730',
+          onInput: (e) => {
+            state.newRepoLeaf = e.target.value;
+            const pv = document.getElementById('create-repo-preview');
+            if (pv) {
+              const ow = String(state.newRepoOwner || state.discoveredOwner || state.discoveredOwners[0] || '').trim();
+              const lf = String(state.newRepoLeaf || '').trim();
+              pv.textContent = ow && lf ? t(`将创建私有仓：${ow}/${lf}`, `Will create private repo: ${ow}/${lf}`) : t('填写组织与仓名后一键初始化私有仓', 'Fill owner & repo name to initialize');
+            }
+          },
+        }),
+      );
+      step3.appendChild(
+        el('div', {
+          id: 'create-repo-preview',
+          className: 'cd-repo-preview',
+          text: activeOwner && activeLeaf
+            ? t(`将创建私有仓：${activeOwner}/${activeLeaf}`, `Will create private repo: ${activeOwner}/${activeLeaf}`)
+            : t('填写组织与仓名后一键初始化私有仓', 'Fill owner & repo name to initialize'),
+        }),
       );
     }
 
@@ -1840,7 +2062,7 @@
   async function maybeDiscoverRepos({ force = false } = {}) {
     const isCnb = state.connectBackend !== 'github';
     if (isCnb && !isSecretSaved('cnb_token')) return;
-    if (state.discoverLoading || (!force && state.discoveredRepos.length > 0)) return;
+    if (state.discoverLoading || (!force && state.discoveredRepos.length > 0 && (state.discoveredOwners.length > 0 || state.discoveredOwner))) return;
     state.discoverLoading = true;
     renderConnectPane();
     try {
@@ -1848,15 +2070,46 @@
         rpc.rpcCall('ui/discover_owner', { backend: state.connectBackend }, 15000).catch(() => null),
         rpc.rpcCall('ui/discover_account_repos', { backend: state.connectBackend }, 25000).catch(() => null),
       ]);
-      if (ownerRes?.owner) {
-        state.discoveredOwner = ownerRes.owner;
-        if (!state.newRepoOwner) state.newRepoOwner = ownerRes.owner;
+      const ownersMerged = [];
+      for (const src of [ownerRes?.owners, repoRes?.owners]) {
+        if (Array.isArray(src)) {
+          for (const ow of src) {
+            const clean = String(ow || '').trim();
+            if (clean && !ownersMerged.includes(clean)) ownersMerged.push(clean);
+          }
+        }
       }
+      const suggested = String(
+        ownerRes?.suggestedOwner ||
+        repoRes?.suggestedOwner ||
+        ownerRes?.login ||
+        ownerRes?.owner ||
+        ownersMerged[0] ||
+        '',
+      ).trim();
+      if (suggested && !ownersMerged.includes(suggested)) ownersMerged.unshift(suggested);
+      state.discoveredOwners = ownersMerged;
+      state.discoveredOwner = suggested;
+      state.discoveredAccount = String(repoRes?.account?.login || ownerRes?.login || suggested || '').trim();
+      state.needsOrgCreation = Boolean((ownerRes?.needsOrgCreation || repoRes?.needsOrgCreation) && ownersMerged.length === 0);
+      if (!state.newRepoOwner && suggested) state.newRepoOwner = suggested;
+
       const list = Array.isArray(repoRes?.repos) ? repoRes.repos : [];
       state.discoveredRepos = list;
-      if (list.length > 0 && !state.selectedRepo) {
-        const firstCd = list.find((x) => x.isCloudDive) || list[0];
-        state.selectedRepo = firstCd.repo || firstCd.fullName || firstCd.path || '';
+      if (list.length > 0) {
+        const hasCurrent = state.selectedRepo && list.some((x) => String(x.slug || x.repo || x.fullName || x.path || '').trim() === state.selectedRepo);
+        if (!hasCurrent) {
+          const pick =
+            list.find((x) => x.isCloudDive && !x.alreadyBoundProfileId) ||
+            list.find((x) => !x.alreadyBoundProfileId) ||
+            list.find((x) => x.isCloudDive) ||
+            list[0];
+          const pickedSlug = String(pick?.slug || pick?.repo || pick?.fullName || pick?.path || '').trim();
+          state.selectedRepo = pickedSlug;
+          if (!state.newMachineNameEdited && pickedSlug) {
+            state.newMachineName = clampChars(pickedSlug.split('/').pop() || '', MAX_NAME_LEN);
+          }
+        }
       }
       if (!list.length) state.repoMode = 'create';
     } catch {} finally {
@@ -1894,9 +2147,9 @@
   }
 
   async function handleCreateRepo() {
-    const owner = String(state.newRepoOwner || state.discoveredOwner || '').trim();
-    const leaf = String(state.newRepoLeaf || '').trim();
-    if (!owner || !leaf) { showToast(t('请填写组织/用户名与私有仓名称', 'Owner and repo name are required'), 'err'); return; }
+    const owner = String(state.newRepoOwner || state.discoveredOwner || state.discoveredOwners[0] || '').trim().replace(/^\/+|\/+$/g, '');
+    const leaf = String(state.newRepoLeaf || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!owner || !leaf) { showToast(t('请选择或填写所属组织/用户名与私有仓名称', 'Owner and repo name are required'), 'err'); return; }
     state.busy = true;
     renderConnectPane();
     try {
