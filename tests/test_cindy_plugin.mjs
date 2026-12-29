@@ -21425,3 +21425,76 @@ test('v0.6.0 Host-aware multi-AI filtering, custom OpenAI providers, independent
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+
+test('v0.6.0 Max concurrent running cloud hosts cap (<= 3): refuses waking 4th host with zero start calls, allows reusing already-running host, and unblocks after stopping 1', async () => {
+  const runningRepos = new Set(['acme/h1', 'acme/h2', 'acme/h3']);
+  let startCalls = 0;
+
+  const hCap = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'p1',
+      profiles: [
+        { id: 'p1', label: '主机一', backend: 'cnb', repo: 'acme/h1', branch: 'main', cpus: 4, resolution: '1920x1080' },
+        { id: 'p2', label: '主机二', backend: 'cnb', repo: 'acme/h2', branch: 'main', cpus: 4, resolution: '1920x1080' },
+        { id: 'p3', label: '主机三', backend: 'cnb', repo: 'acme/h3', branch: 'main', cpus: 4, resolution: '1920x1080' },
+        { id: 'p4', label: '主机四', backend: 'cnb', repo: 'acme/h4', branch: 'main', cpus: 4, resolution: '1920x1080' },
+      ],
+    },
+    secretsInitial: [
+      { key: 'cnb_token', saved: true },
+      { key: 'cnb_git_token', saved: true },
+      { key: 'clouddive_api_token', saved: true },
+    ],
+    fetchHandler: async (req) => {
+      const u = String(req.url || '');
+      const m = req.method || 'GET';
+      const repoM = /^https:\/\/api\.cnb\.cool\/(acme\/h[1-4])$/.exec(u);
+      if (repoM) {
+        return { ok: true, status: 200, body: JSON.stringify({ id: repoM[1], path: repoM[1], visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        const slug = new URL(u).searchParams.get('slug') || '';
+        const list = runningRepos.has(slug)
+          ? [{ sn: `sn-${slug.slice(-2)}`, slug, branch: 'main', status: 'running', business_id: `biz-${slug.slice(-2)}` }]
+          : [];
+        return { ok: true, status: 200, body: JSON.stringify({ list }) };
+      }
+      const startM = /^https:\/\/api\.cnb\.cool\/(acme\/h[1-4])\/-\/workspace\/start$/.exec(u);
+      if (startM && m === 'POST') {
+        startCalls += 1;
+        runningRepos.add(startM[1]);
+        return { ok: true, status: 200, body: JSON.stringify({ sn: `sn-${startM[1].slice(-2)}` }) };
+      }
+      if (u.includes('/-/build/status/')) {
+        return { ok: true, status: 200, body: JSON.stringify({ status: 'running', pipelinesStatus: { p1: { status: 'running', stages: [] } } }) };
+      }
+      if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, viewer: true, chrome: true, resolution: '1920x1080', cpus: 4 }) };
+      if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ cpus: 4, autoOverlay: true, runtimeMode: { mode: 'hybrid', modeBootId: 'cap1', modeEpoch: 1 } }) };
+      if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, mode: 'hybrid', modeBootId: 'cap1', modeEpoch: 2 }) };
+      if (u.endsWith('/viewer-ticket')) return { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=tk-cap' }) };
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  // 1. Waking 4th host while 3 peers are online MUST fail with MAX_CONCURRENT_HOSTS_REACHED and 0 start calls!
+  const blocked = await hCap.callTool('clouddive_up', { profile: 'p4', openViewer: false });
+  assert.equal(blocked.resMsg.ok, false);
+  assert.equal(blocked.resMsg.errorCode, 'MAX_CONCURRENT_HOSTS_REACHED');
+  assert.equal(startCalls, 0, 'Must NOT trigger start API when 3 concurrent hosts are already running');
+
+  // 2. Opening/reusing one of the 3 already-running hosts STILL works!
+  const reuse = await hCap.callTool('clouddive_up', { profile: 'p1', openViewer: false });
+  assert.equal(reuse.resMsg.ok, true);
+  assert.equal(reuse.resMsg.result.sn, 'sn-h1');
+  assert.equal(startCalls, 0);
+
+  // 3. Stopping 1 peer frees a slot -> waking 4th host now succeeds cleanly!
+  runningRepos.delete('acme/h3');
+  const allowed = await hCap.callTool('clouddive_up', { profile: 'p4', openViewer: false });
+  assert.equal(allowed.resMsg.ok, true);
+  assert.equal(allowed.resMsg.result.sn, 'sn-h4');
+  assert.equal(startCalls, 1);
+});

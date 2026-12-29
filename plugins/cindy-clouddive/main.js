@@ -37,6 +37,7 @@ const ALLOWED_AI_OVERRIDE_MODES = new Set(['inherit-global', 'isolated-custom', 
 const PROTECTED_CHAT_SECRET_KEYS = new Set(['chat_api_key', 'chat_api_key_origin', 'chat_api_key_bundle']);
 const MAX_AI_BASE_URL_LENGTH = 512;
 const MAX_PROFILE_LABEL_LEN = 10;
+const MAX_CONCURRENT_RUNNING_HOSTS = 3;
 const DEFAULT_GLOBAL_AI = Object.freeze({
   enabled: false,
   provider: 'qwen',
@@ -12570,7 +12571,47 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
         coverageReason,
       },
     );
-  } else if (target.backend === 'github') {
+  } else {
+    // Enforce max concurrent running cloud hosts cap (at most 3 hosts online simultaneously)
+    const peerProfiles = (Array.isArray(cfg.profiles) ? cfg.profiles : []).filter(
+      (p) => p && typeof p.id === 'string' && p.id && p.id !== target.id,
+    );
+    if (peerProfiles.length >= MAX_CONCURRENT_RUNNING_HOSTS) {
+      const runningPeers = [];
+      await Promise.all(
+        peerProfiles.slice(0, 12).map(async (peer) => {
+          try {
+            const pt = resolveTargetProfile(cfg, { profile: peer.id });
+            const peerList = await listRunningWorkspaces(pt, callId);
+            if (Array.isArray(peerList?.running) && peerList.running.length > 0) {
+              runningPeers.push({
+                id: peer.id,
+                label: peer.label || peer.id,
+                backend: peer.backend || 'cnb',
+                sn: peerList.running[0].sn,
+              });
+            }
+          } catch {}
+        }),
+      );
+      if (runningPeers.length >= MAX_CONCURRENT_RUNNING_HOSTS) {
+        const names = runningPeers.map((r) => `「${r.label}」`).join('、');
+        throw new PluginError(
+          'MAX_CONCURRENT_HOSTS_REACHED',
+          t(
+            `当前已有 ${runningPeers.length} 台云主机同时在线（${names}），最多同时开启 ${MAX_CONCURRENT_RUNNING_HOSTS} 台。请先存档关机其中 1 台后再唤醒「${target.label}」。`,
+            `${runningPeers.length} cloud hosts are already running (${runningPeers.map((r) => r.label).join(', ')}). Maximum concurrent hosts is ${MAX_CONCURRENT_RUNNING_HOSTS}; please stop one before waking '${target.label}'.`,
+          ),
+          {
+            maxConcurrentHosts: MAX_CONCURRENT_RUNNING_HOSTS,
+            runningCount: runningPeers.length,
+            runningProfiles: runningPeers,
+          },
+        );
+      }
+    }
+
+  if (target.backend === 'github') {
     const [owner, name] = splitGithubRepo(target.repo);
     const desiredMachine = target.machineExplicit
       ? target.machineExplicit
@@ -12688,6 +12729,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
     cnbStartRequestedAt = Date.now();
     cnbTransientErrCount = 0;
     bootLog.push('start', t(`已触发云端容器创建（${sn}）`, `Triggered cloud container creation (${sn})`), { sn, buildLogUrl });
+  }
   }
 
   restartRequiredProfiles.delete(target.id);
@@ -17005,6 +17047,7 @@ async function handleUiRpc(msg) {
       reply(true, {
         profiles: results,
         onlineCount,
+        maxConcurrentHosts: MAX_CONCURRENT_RUNNING_HOSTS,
         defaultProfileId: cfg.defaultProfileId,
         boundDesktopProfileId: boundDesktopProfileId || cfg.defaultProfileId || '',
         defaultBackend: cfg.default_backend || 'cnb',

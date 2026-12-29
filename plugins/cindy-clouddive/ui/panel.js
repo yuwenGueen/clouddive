@@ -11,6 +11,7 @@
   if (!shared) return;
 
   const MAX_NAME_LEN = 10;
+  const MAX_CONCURRENT_HOSTS = 3;
   const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
   const CPU_PRESETS = [2, 4, 8, 16];
   const CNB_TOKEN_URL = 'https://cnb.cool/profile/token';
@@ -164,6 +165,7 @@
     defaultBackend: 'cnb',
     defaultProfileId: '',
     boundDesktopProfileId: '',
+    maxConcurrentHosts: MAX_CONCURRENT_HOSTS,
     profiles: [],
     activeProfileId: '',
     showRunningAlert: false,
@@ -292,18 +294,24 @@
     const onlineBtn = document.getElementById('btn-online-summary');
     const topHint = document.getElementById('top-hint');
     const onlineList = state.profiles.filter(isProfileOnline);
+    const cap = state.maxConcurrentHosts || MAX_CONCURRENT_HOSTS;
+    const atCap = onlineList.length >= cap;
     if (!state.profiles.length) {
       onlineBtn.hidden = true;
       topHint.textContent = t('首次 3 步快速连接', '3-step quick setup');
     } else if (onlineList.length >= 2) {
       onlineBtn.hidden = false;
       onlineBtn.className = 'cd-online-pill is-multi';
-      onlineBtn.textContent = t(`● ${onlineList.length} 台在线 ▾`, `● ${onlineList.length} online ▾`);
+      onlineBtn.textContent = atCap
+        ? t(`● ${onlineList.length}/${cap} 台在线（已满）▾`, `● ${onlineList.length}/${cap} online (Max) ▾`)
+        : t(`● ${onlineList.length}/${cap} 台在线 ▾`, `● ${onlineList.length}/${cap} online ▾`);
       topHint.textContent = '';
     } else if (onlineList.length === 1) {
       onlineBtn.hidden = false;
       onlineBtn.className = 'cd-online-pill';
-      onlineBtn.textContent = t('● 1 台在线', '● 1 online');
+      onlineBtn.textContent = state.profiles.length > 1
+        ? t(`● 1/${cap} 台在线`, `● 1/${cap} online`)
+        : t('● 1 台在线', '● 1 online');
       topHint.textContent = '';
     } else {
       onlineBtn.hidden = false;
@@ -317,6 +325,7 @@
   function renderRunningAlert(onlineList) {
     const box = document.getElementById('running-alert');
     box.textContent = '';
+    const cap = state.maxConcurrentHosts || MAX_CONCURRENT_HOSTS;
     if (!state.showRunningAlert || onlineList.length < 2) {
       box.hidden = true;
       return;
@@ -324,7 +333,7 @@
     box.hidden = false;
     box.appendChild(
       el('div', { className: 'cd-running-alert-head' }, [
-        el('span', { text: t(`⚡ 当前有 ${onlineList.length} 台云主机在线（防忘关耗额度）`, `⚡ ${onlineList.length} cloud hosts running`) }),
+        el('span', { text: t(`⚡ 当前已有 ${onlineList.length}/${cap} 台在线（最多同时开 ${cap} 台）`, `⚡ ${onlineList.length}/${cap} hosts running (max ${cap})`) }),
         el('button', {
           type: 'button',
           className: 'cd-link',
@@ -521,6 +530,24 @@
       );
     }
 
+    const onlineCount = state.profiles.filter(isProfileOnline).length;
+    const cap = state.maxConcurrentHosts || MAX_CONCURRENT_HOSTS;
+    const wakeBlockedByCap = !online && onlineCount >= cap;
+
+    if (wakeBlockedByCap) {
+      body.appendChild(
+        el('div', { className: 'cd-banner warn' }, [
+          el('span', { text: t(`已同时开启 ${onlineCount}/${cap} 台（上限 ${cap} 台），先关机 1 台再唤醒`, `${onlineCount}/${cap} hosts running (max ${cap}). Stop one first.`) }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini',
+            text: t('去关机', 'Manage'),
+            onClick: () => { state.showRunningAlert = true; renderTopStrip(); },
+          }),
+        ]),
+      );
+    }
+
     body.appendChild(
       el('div', { className: 'cd-hero-btns' }, online
         ? [
@@ -543,8 +570,12 @@
             el('button', {
               type: 'button',
               className: 'cd-btn-hero primary',
-              text: isWaking ? t('唤醒中…', 'Waking…') : (isMulti && !isDef ? t('唤醒这台主机', 'Wake This Host') : t('唤醒云电脑', 'Wake Desktop')),
-              disabled: state.busy || isWaking,
+              text: isWaking
+                ? t('唤醒中…', 'Waking…')
+                : wakeBlockedByCap
+                  ? t(`已达上限 (${onlineCount}/${cap})`, `Limit (${onlineCount}/${cap})`)
+                  : (isMulti && !isDef ? t('唤醒这台主机', 'Wake This Host') : t('唤醒云电脑', 'Wake Desktop')),
+              disabled: state.busy || isWaking || wakeBlockedByCap,
               onClick: () => void handleWake(p.id),
             }),
             el('button', {
@@ -1792,6 +1823,7 @@
       if (sec) state.secrets = sec;
       if (res) {
         state.profiles = Array.isArray(res.profiles) ? res.profiles : [];
+        if (Number(res.maxConcurrentHosts) > 0) state.maxConcurrentHosts = Number(res.maxConcurrentHosts);
         state.defaultProfileId = res.defaultProfileId || state.profiles[0]?.id || '';
         state.boundDesktopProfileId = res.boundDesktopProfileId || state.defaultProfileId;
         state.defaultBackend = res.defaultBackend || 'cnb';
