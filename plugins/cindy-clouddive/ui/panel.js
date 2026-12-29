@@ -148,6 +148,77 @@
     return [...String(str || '').replace(/[\r\n\t]+/g, ' ')].slice(0, maxLen).join('');
   }
 
+  function splitRepoSlug(rawSlug) {
+    const clean = String(rawSlug || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!clean) return { owner: '', leaf: '', slug: '' };
+    const parts = clean.split('/').filter(Boolean);
+    if (parts.length <= 1) return { owner: '', leaf: parts[0] || '', slug: clean };
+    const leaf = parts.pop() || '';
+    return { owner: parts.join('/'), leaf, slug: clean };
+  }
+
+  function isCloudDivePrefixedLeaf(leaf) {
+    return /^clouddive-/i.test(String(leaf || '').trim());
+  }
+
+  function stripCloudDivePrefix(name) {
+    return String(name || '').trim().replace(/^clouddive[-_]+/i, '');
+  }
+
+  function suggestHostNameFromLeaf(leaf) {
+    const cleanLeaf = String(leaf || '').trim();
+    if (!cleanLeaf) return '';
+    let base = stripCloudDivePrefix(cleanLeaf);
+    if (!base) base = cleanLeaf;
+    const tsMatch = /^20\d{2}(\d{4}-\d{4})$/.exec(base);
+    if (tsMatch) base = tsMatch[1];
+    if ([...base].length > MAX_NAME_LEN && /^(cindy|orca)[-_]+/i.test(base)) {
+      base = base.replace(/^(cindy|orca)[-_]+/i, '');
+    }
+    return clampChars(base || cleanLeaf, MAX_NAME_LEN);
+  }
+
+  function generateDefaultSuffix() {
+    return stripCloudDivePrefix(shared.generateTimestampRepoName()) || String(Date.now()).slice(-6);
+  }
+
+  function resolveCreateRepoLeaf() {
+    const raw = String(state.newRepoLeaf || '').trim().replace(/^\/+|\/+$/g, '');
+    if (!raw) return '';
+    if (state.newRepoUsePrefix) {
+      const suffix = stripCloudDivePrefix(raw);
+      return suffix ? `clouddive-${suffix}` : '';
+    }
+    return raw;
+  }
+
+  function collectRepoNamespaces() {
+    const map = new Map();
+    const ensure = (ow) => {
+      if (!ow) return null;
+      if (!map.has(ow)) map.set(ow, { owner: ow, total: 0, prefixed: 0, cloudDive: 0 });
+      return map.get(ow);
+    };
+    for (const ow of state.discoveredOwners || []) {
+      ensure(String(ow || '').trim());
+    }
+    for (const r of state.discoveredRepos || []) {
+      const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+      const { owner, leaf } = splitRepoSlug(slug);
+      const entry = ensure(owner);
+      if (!entry) continue;
+      entry.total += 1;
+      if (isCloudDivePrefixedLeaf(leaf)) entry.prefixed += 1;
+      if (r.isCloudDive) entry.cloudDive += 1;
+    }
+    return [...map.values()].sort((a, b) => {
+      if (b.prefixed !== a.prefixed) return b.prefixed - a.prefixed;
+      if (b.cloudDive !== a.cloudDive) return b.cloudDive - a.cloudDive;
+      if (b.total !== a.total) return b.total - a.total;
+      return a.owner.localeCompare(b.owner);
+    });
+  }
+
   const state = {
     locale: 'zh-CN',
     loading: true,
@@ -187,6 +258,8 @@
     needsOrgCreation: false,
     discoveredRepos: [],
     discoverLoading: false,
+    selectedOwnerFilter: '', // '' -> auto-pick top namespace | '__all__' -> all namespaces | '<owner>'
+    onlyCloudDivePrefix: true,
     repoSearch: '',
     manualAttachRepo: false,
     selectedRepo: '',
@@ -194,7 +267,8 @@
     newMachineNameEdited: false,
     newRepoOwner: '',
     manualOwnerInput: false,
-    newRepoLeaf: shared.generateTimestampRepoName(),
+    newRepoUsePrefix: true,
+    newRepoLeaf: stripCloudDivePrefix(shared.generateTimestampRepoName()),
     newSetDefault: false,
     // Models tab state
     modelsData: null,
@@ -1065,34 +1139,163 @@
       if (state.discoverLoading) {
         step3.appendChild(el('div', { className: 'cd-hint', text: t('正在扫描已有私有仓与 CloudDive 配置文件…', 'Scanning private repos…') }));
       } else if (state.discoveredRepos.length > 0 && !state.manualAttachRepo) {
+        const namespaces = collectRepoNamespaces().filter((n) => n.total > 0);
+        const hasValidOwner =
+          state.selectedOwnerFilter === '__all__' ||
+          namespaces.some((n) => n.owner === state.selectedOwnerFilter);
+        if (!hasValidOwner) {
+          state.selectedOwnerFilter =
+            (state.discoveredOwner && namespaces.some((n) => n.owner === state.discoveredOwner)
+              ? state.discoveredOwner
+              : namespaces[0]?.owner) || '__all__';
+        }
+        const activeNs = state.selectedOwnerFilter || '__all__';
+        const nsRepos = state.discoveredRepos.filter((r) => {
+          const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+          if (!slug) return false;
+          if (activeNs === '__all__') return true;
+          return splitRepoSlug(slug).owner === activeNs;
+        });
+        const prefixedCount = nsRepos.filter((r) => {
+          const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+          return isCloudDivePrefixedLeaf(splitRepoSlug(slug).leaf);
+        }).length;
+
+        // Layer 1: Choose Namespace / Org first so narrow list only needs to display short repo names!
+        step3.appendChild(
+          el('div', { className: 'cd-field-head' }, [
+            el('span', { text: isCnb ? t('① 选择组织 / 仓层', '① Organization / Namespace') : t('① 选择账号 / 组织', '① Owner / Organization') }),
+            el('button', {
+              type: 'button',
+              className: 'cd-link',
+              text: t('刷新扫描', 'Rescan'),
+              disabled: state.discoverLoading,
+              onClick: () => void maybeDiscoverRepos({ force: true }),
+            }),
+          ]),
+        );
+
+        const nsOptions = namespaces.map((n) => {
+          const countHint = state.onlyCloudDivePrefix
+            ? t(`${n.prefixed} / 共 ${n.total} 仓`, `${n.prefixed}/${n.total}`)
+            : t(`共 ${n.total} 仓`, `${n.total} repos`);
+          return el('option', { value: n.owner, text: `${n.owner}（${countHint}）`, selected: n.owner === activeNs });
+        });
+        if (namespaces.length >= 2) {
+          const totalPrefixed = namespaces.reduce((sum, n) => sum + n.prefixed, 0);
+          nsOptions.push(
+            el('option', {
+              value: '__all__',
+              text: state.onlyCloudDivePrefix
+                ? t(`全部组织（${totalPrefixed} / 共 ${state.discoveredRepos.length} 仓）`, `All orgs (${totalPrefixed}/${state.discoveredRepos.length})`)
+                : t(`全部组织（共 ${state.discoveredRepos.length} 仓）`, `All orgs (${state.discoveredRepos.length})`),
+              selected: activeNs === '__all__',
+            }),
+          );
+        }
+        step3.appendChild(
+          el('select', {
+            className: 'cd-select',
+            style: 'width:100%',
+            'aria-label': t('选择仓库所属组织', 'Select repository namespace'),
+            onChange: (e) => {
+              state.selectedOwnerFilter = e.target.value;
+              if (e.target.value && e.target.value !== '__all__') {
+                state.newRepoOwner = e.target.value;
+              }
+              renderConnectPane();
+            },
+          }, nsOptions),
+        );
+
+        // Prefix filter toggle (default ON: only clouddive-* repos; click to show all repos in selected namespace)
+        const prefixToggle = el('input', {
+          type: 'checkbox',
+          className: 'cd-toggle',
+          id: 'toggle-clouddive-prefix',
+          checked: state.onlyCloudDivePrefix,
+          onChange: (e) => {
+            state.onlyCloudDivePrefix = Boolean(e.target.checked);
+            renderConnectPane();
+          },
+        });
+        step3.appendChild(
+          el('label', { className: 'cd-filter-bar', for: 'toggle-clouddive-prefix' }, [
+            el('div', { className: 'cd-filter-bar-text' }, [
+              el('span', {
+                className: 'cd-filter-bar-title',
+                text: t('仅看 clouddive- 开头仓库', 'Only clouddive-* repos'),
+              }),
+              el('span', {
+                className: 'cd-filter-bar-sub',
+                text: state.onlyCloudDivePrefix
+                  ? t(`已过滤出 ${prefixedCount} 个（关闭可查看全部 ${nsRepos.length} 个）`, `${prefixedCount} shown (toggle off for all ${nsRepos.length})`)
+                  : t(`已展开当前仓层全部 ${nsRepos.length} 个私有仓`, `Showing all ${nsRepos.length} private repos`),
+              }),
+            ]),
+            prefixToggle,
+          ]),
+        );
+
         const listBox = el('div', { className: 'cd-repo-list' });
-        const selectedHintEl = el('span', { className: 'cd-hint' });
+        const selectedHintEl = el('span', { className: 'cd-hint', style: 'word-break:break-all' });
 
         const renderRepoRows = () => {
           listBox.textContent = '';
           const q = String(state.repoSearch || '').trim().toLowerCase();
-          const filteredRepos = state.discoveredRepos.filter((r) => {
+          const baseRepos = state.onlyCloudDivePrefix
+            ? nsRepos.filter((r) => isCloudDivePrefixedLeaf(splitRepoSlug(r.slug || r.repo || r.fullName || r.path || '').leaf))
+            : nsRepos;
+          const filteredRepos = baseRepos.filter((r) => {
             const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+            const { leaf } = splitRepoSlug(slug);
             if (!slug) return false;
             if (!q) return true;
-            return slug.toLowerCase().includes(q) || String(r.description || '').toLowerCase().includes(q);
+            return (
+              leaf.toLowerCase().includes(q) ||
+              slug.toLowerCase().includes(q) ||
+              String(r.description || '').toLowerCase().includes(q)
+            );
           });
           selectedHintEl.textContent = state.selectedRepo
             ? t(`已选：${state.selectedRepo}`, `Selected: ${state.selectedRepo}`)
             : t('请点选上方一个私有仓', 'Pick a private repo above');
           if (!filteredRepos.length) {
-            listBox.appendChild(el('div', { className: 'cd-hint', style: 'padding:6px 4px', text: t('没有匹配的私有仓，试试换个关键词或手动输入。', 'No matching private repos.') }));
+            const emptyCard = el('div', { className: 'cd-repo-empty' }, [
+              el('span', {
+                text:
+                  state.onlyCloudDivePrefix && !q && nsRepos.length > 0
+                    ? t(`当前仓层下暂无 clouddive- 开头的私有仓（共有 ${nsRepos.length} 个其他私有仓）。`, `No clouddive-* repos here (${nsRepos.length} other repos available).`)
+                    : t('没有匹配的私有仓，可切换组织、关闭前缀过滤或换个关键词。', 'No matching private repos.'),
+              }),
+            ]);
+            if (state.onlyCloudDivePrefix && nsRepos.length > 0) {
+              emptyCard.appendChild(
+                el('button', {
+                  type: 'button',
+                  className: 'cd-btn-mini primary',
+                  text: t(`展开查看全部 ${nsRepos.length} 个私有仓`, `Show all ${nsRepos.length} repos`),
+                  onClick: () => {
+                    state.onlyCloudDivePrefix = false;
+                    renderConnectPane();
+                  },
+                }),
+              );
+            }
+            listBox.appendChild(emptyCard);
             return;
           }
           for (const r of filteredRepos) {
             const slug = String(r.slug || r.repo || r.fullName || r.path || '').trim();
+            const { owner, leaf } = splitRepoSlug(slug);
             const isBound = Boolean(r.alreadyBoundProfileId);
             const selected = Boolean(slug) && state.selectedRepo === slug;
             const metaParts = [];
+            if (activeNs === '__all__' && owner) metaParts.push(owner);
             if (r.branch) metaParts.push(r.branch);
             if (r.detected?.cpus) metaParts.push(`${r.detected.cpus}${t('核', 'C')}`);
             if (r.detected?.resolution) metaParts.push(String(r.detected.resolution).replace('x', '×'));
-            metaParts.push(t('私有仓', 'Private'));
+            metaParts.push(t('私有', 'Private'));
             const boundProf = isBound ? state.profiles.find((x) => x.id === r.alreadyBoundProfileId) : null;
             const badgeEl = isBound
               ? el('span', { className: 'cd-pill muted', text: boundProf ? t(`已接入·${boundProf.label || boundProf.id}`, 'Bound') : t('已接入', 'Bound') })
@@ -1108,8 +1311,7 @@
                 onClick: () => {
                   state.selectedRepo = slug;
                   if (!state.newMachineNameEdited) {
-                    const leaf = slug.split('/').pop() || '';
-                    state.newMachineName = clampChars(leaf, MAX_NAME_LEN);
+                    state.newMachineName = suggestHostNameFromLeaf(leaf);
                     renderConnectPane();
                   } else {
                     renderRepoRows();
@@ -1117,46 +1319,51 @@
                 },
               }, [
                 el('div', { className: 'cd-repo-main' }, [
-                  el('div', { className: 'cd-repo-slug', text: slug }),
-                  el('div', { className: 'cd-repo-meta', text: metaParts.join(' · ') }),
+                  el('div', { className: 'cd-repo-slug', text: leaf || slug }),
+                  el('div', { className: 'cd-repo-foot' }, [
+                    el('span', { className: 'cd-repo-meta', text: metaParts.join(' · ') }),
+                    badgeEl,
+                  ]),
                 ]),
-                badgeEl,
               ]),
             );
           }
         };
 
         step3.appendChild(
-          el('div', { className: 'cd-input-row' }, [
-            el('input', {
-              type: 'search',
-              className: 'cd-input',
-              value: state.repoSearch,
-              spellcheck: 'false',
-              placeholder: t(`筛选私有仓（共 ${state.discoveredRepos.length} 个）`, `Filter repos (${state.discoveredRepos.length})`),
-              onInput: (e) => {
-                state.repoSearch = e.target.value;
-                renderRepoRows();
-              },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'cd-btn-mini',
-              text: t('刷新', 'Scan'),
-              disabled: state.discoverLoading,
-              onClick: () => void maybeDiscoverRepos({ force: true }),
+          el('div', { className: 'cd-field-head' }, [
+            el('span', { text: t('② 选择私有仓', '② Select Private Repo') }),
+            el('span', {
+              className: 'cd-hint',
+              text: state.onlyCloudDivePrefix
+                ? t(`${prefixedCount} 个匹配`, `${prefixedCount} matched`)
+                : t(`共 ${nsRepos.length} 个`, `${nsRepos.length} total`),
             }),
           ]),
+        );
+
+        step3.appendChild(
+          el('input', {
+            type: 'search',
+            className: 'cd-input',
+            value: state.repoSearch,
+            spellcheck: 'false',
+            placeholder: t('按仓库名关键词筛选…', 'Filter by repo name…'),
+            onInput: (e) => {
+              state.repoSearch = e.target.value;
+              renderRepoRows();
+            },
+          }),
         );
 
         renderRepoRows();
         step3.appendChild(listBox);
 
-        const footRow = el('div', { className: 'cd-card-head' }, [
+        const footRow = el('div', { className: 'cd-card-head', style: 'align-items:flex-start' }, [
           selectedHintEl,
           el('button', {
             type: 'button',
-            className: 'cd-link',
+            className: 'cd-link cd-nowrap',
             text: t('手动填仓名', 'Enter manually'),
             onClick: () => { state.manualAttachRepo = true; renderConnectPane(); },
           }),
@@ -1195,11 +1402,21 @@
         }
       }
     } else {
-      // Create New Private Repo (full-width stacked rows: Org/Owner dropdown + Repo leaf + live full-slug preview)
-      const activeOwner = String(state.newRepoOwner || state.discoveredOwner || state.discoveredOwners[0] || '').trim();
-      const activeLeaf = String(state.newRepoLeaf || '').trim();
+      // Create New Private Repo (mirrors 2-layer Org + clouddive- prefix switch design)
+      const namespaces = collectRepoNamespaces();
+      const ownerList = namespaces.map((n) => n.owner);
+      const activeOwner = String(state.newRepoOwner || state.discoveredOwner || ownerList[0] || '').trim();
+      const updateCreatePreview = () => {
+        const pv = document.getElementById('create-repo-preview');
+        if (!pv) return;
+        const ow = String(state.newRepoOwner || state.discoveredOwner || ownerList[0] || '').trim().replace(/^\/+|\/+$/g, '');
+        const fullLeaf = resolveCreateRepoLeaf();
+        pv.textContent = ow && fullLeaf
+          ? t(`将创建私有仓：${ow}/${fullLeaf}`, `Will create private repo: ${ow}/${fullLeaf}`)
+          : t('选择组织并填写仓名后一键初始化私有仓', 'Pick org & enter repo name to initialize');
+      };
 
-      if (isCnb && state.needsOrgCreation && !state.discoveredOwners.length) {
+      if (isCnb && state.needsOrgCreation && !ownerList.length) {
         step3.appendChild(
           el('div', { className: 'cd-banner warn', style: 'margin-top:0;flex-direction:column;align-items:flex-start;gap:6px' }, [
             el('span', { text: t('当前 CNB 账号还没有组织，请先在 CNB 网页端创建 1 个组织后再刷新，或手动填写已有组织路径。', 'Your CNB account has no organization yet. Create one on cnb.cool first or enter an org slug manually.') }),
@@ -1213,7 +1430,7 @@
 
       step3.appendChild(
         el('div', { className: 'cd-field-head' }, [
-          el('span', { text: isCnb ? t('所属 CNB 组织（自动拉取）', 'CNB Organization') : t('所属 GitHub 账号 / 组织', 'GitHub Owner / Org') }),
+          el('span', { text: isCnb ? t('① 选择所属组织 / 仓层', '① CNB Organization / Namespace') : t('① 选择所属账号 / 组织', '① GitHub Owner / Org') }),
           el('button', {
             type: 'button',
             className: 'cd-link',
@@ -1224,10 +1441,19 @@
         ]),
       );
 
-      if (state.discoveredOwners.length > 0 && !state.manualOwnerInput) {
-        const ownerOpts = state.discoveredOwners.map((ow) =>
-          el('option', { value: ow, text: ow, selected: ow === activeOwner }),
-        );
+      if (ownerList.length > 0 && !state.manualOwnerInput) {
+        const ownerOpts = namespaces.map((n) => {
+          const hint = n.prefixed > 0
+            ? t(`已有 ${n.prefixed} 个 clouddive-`, `${n.prefixed} clouddive-*`)
+            : n.total > 0
+              ? t(`共 ${n.total} 仓`, `${n.total} repos`)
+              : '';
+          return el('option', {
+            value: n.owner,
+            text: hint ? `${n.owner}（${hint}）` : n.owner,
+            selected: n.owner === activeOwner,
+          });
+        });
         ownerOpts.push(el('option', { value: '__manual__', text: t('手动输入其他组织/子组织…', 'Enter another org manually…') }));
         step3.appendChild(
           el('select', {
@@ -1239,6 +1465,7 @@
                 state.newRepoOwner = activeOwner;
               } else {
                 state.newRepoOwner = e.target.value;
+                state.selectedOwnerFilter = e.target.value;
               }
               renderConnectPane();
             },
@@ -1256,15 +1483,10 @@
               placeholder: isCnb ? t('例如：my-org 或 my-org/sub', 'e.g. my-org') : t('GitHub 用户名或组织', 'GitHub user or org'),
               onInput: (e) => {
                 state.newRepoOwner = e.target.value;
-                const pv = document.getElementById('create-repo-preview');
-                if (pv) {
-                  const ow = String(state.newRepoOwner || '').trim();
-                  const lf = String(state.newRepoLeaf || '').trim();
-                  pv.textContent = ow && lf ? t(`将创建私有仓：${ow}/${lf}`, `Will create private repo: ${ow}/${lf}`) : t('填写组织与仓名后一键初始化私有仓', 'Fill owner & repo name to initialize');
-                }
+                updateCreatePreview();
               },
             }),
-            state.discoveredOwners.length > 0
+            ownerList.length > 0
               ? el('button', {
                   type: 'button',
                   className: 'cd-btn-mini',
@@ -1276,47 +1498,100 @@
         );
       }
 
+      // Layer 2: Repo name + clouddive- prefix switch (default ON)
+      const createPrefixToggle = el('input', {
+        type: 'checkbox',
+        className: 'cd-toggle',
+        id: 'toggle-create-prefix',
+        checked: state.newRepoUsePrefix,
+        onChange: (e) => {
+          const next = Boolean(e.target.checked);
+          const cur = String(state.newRepoLeaf || '').trim();
+          if (next) {
+            state.newRepoLeaf = stripCloudDivePrefix(cur) || generateDefaultSuffix();
+          } else if (cur && !isCloudDivePrefixedLeaf(cur)) {
+            state.newRepoLeaf = `clouddive-${cur}`;
+          }
+          state.newRepoUsePrefix = next;
+          renderConnectPane();
+        },
+      });
+      step3.appendChild(
+        el('label', { className: 'cd-filter-bar', for: 'toggle-create-prefix' }, [
+          el('div', { className: 'cd-filter-bar-text' }, [
+            el('span', { className: 'cd-filter-bar-title', text: t('固定 clouddive- 前缀（推荐）', 'Use clouddive- prefix (rec)') }),
+            el('span', {
+              className: 'cd-filter-bar-sub',
+              text: state.newRepoUsePrefix
+                ? t('只需填后缀，后续接入时自动归类筛选', 'Suffix only; auto-matched when attaching')
+                : t('已关闭前缀，可自由输入完整仓库名', 'Prefix off; enter any custom repo name'),
+            }),
+          ]),
+          createPrefixToggle,
+        ]),
+      );
+
       step3.appendChild(
         el('div', { className: 'cd-field-head' }, [
-          el('span', { text: t('私有仓名称（自动防重，可自定义）', 'Private Repo Name') }),
+          el('span', { text: state.newRepoUsePrefix ? t('② 仓库后缀名（自动防重）', '② Repo Suffix') : t('② 自定义私有仓名称', '② Custom Private Repo Name') }),
           el('button', {
             type: 'button',
             className: 'cd-link',
             text: t('↻ 随机换名', '↻ Regenerate'),
             onClick: () => {
-              state.newRepoLeaf = shared.generateTimestampRepoName();
+              state.newRepoLeaf = state.newRepoUsePrefix ? generateDefaultSuffix() : shared.generateTimestampRepoName();
               renderConnectPane();
             },
           }),
         ]),
       );
-      step3.appendChild(
-        el('input', {
-          type: 'text',
-          className: 'cd-input',
-          style: 'width:100%',
-          value: activeLeaf,
-          spellcheck: 'false',
-          autocomplete: 'off',
-          placeholder: 'clouddive-20261229-1730',
-          onInput: (e) => {
-            state.newRepoLeaf = e.target.value;
-            const pv = document.getElementById('create-repo-preview');
-            if (pv) {
-              const ow = String(state.newRepoOwner || state.discoveredOwner || state.discoveredOwners[0] || '').trim();
-              const lf = String(state.newRepoLeaf || '').trim();
-              pv.textContent = ow && lf ? t(`将创建私有仓：${ow}/${lf}`, `Will create private repo: ${ow}/${lf}`) : t('填写组织与仓名后一键初始化私有仓', 'Fill owner & repo name to initialize');
-            }
-          },
-        }),
-      );
+
+      if (state.newRepoUsePrefix) {
+        const suffixVal = stripCloudDivePrefix(state.newRepoLeaf);
+        step3.appendChild(
+          el('div', { className: 'cd-prefix-input-wrap' }, [
+            el('span', { className: 'cd-prefix-tag', text: 'clouddive-' }),
+            el('input', {
+              type: 'text',
+              className: 'cd-prefix-input',
+              value: suffixVal,
+              spellcheck: 'false',
+              autocomplete: 'off',
+              placeholder: '20261229-1845',
+              onInput: (e) => {
+                const cleaned = stripCloudDivePrefix(e.target.value);
+                state.newRepoLeaf = cleaned;
+                updateCreatePreview();
+              },
+            }),
+          ]),
+        );
+      } else {
+        step3.appendChild(
+          el('input', {
+            type: 'text',
+            className: 'cd-input',
+            style: 'width:100%',
+            value: String(state.newRepoLeaf || '').trim(),
+            spellcheck: 'false',
+            autocomplete: 'off',
+            placeholder: 'my-cloud-desktop',
+            onInput: (e) => {
+              state.newRepoLeaf = e.target.value;
+              updateCreatePreview();
+            },
+          }),
+        );
+      }
+
+      const fullLeafPreview = resolveCreateRepoLeaf();
       step3.appendChild(
         el('div', {
           id: 'create-repo-preview',
           className: 'cd-repo-preview',
-          text: activeOwner && activeLeaf
-            ? t(`将创建私有仓：${activeOwner}/${activeLeaf}`, `Will create private repo: ${activeOwner}/${activeLeaf}`)
-            : t('填写组织与仓名后一键初始化私有仓', 'Fill owner & repo name to initialize'),
+          text: activeOwner && fullLeafPreview
+            ? t(`将创建私有仓：${activeOwner}/${fullLeafPreview}`, `Will create private repo: ${activeOwner}/${fullLeafPreview}`)
+            : t('选择组织并填写仓名后一键初始化私有仓', 'Pick org & enter repo name to initialize'),
         }),
       );
     }
@@ -2251,14 +2526,19 @@
         const hasCurrent = state.selectedRepo && list.some((x) => String(x.slug || x.repo || x.fullName || x.path || '').trim() === state.selectedRepo);
         if (!hasCurrent) {
           const pick =
+            list.find((x) => isCloudDivePrefixedLeaf(splitRepoSlug(x.slug || x.repo || x.fullName || x.path || '').leaf) && x.isCloudDive && !x.alreadyBoundProfileId) ||
             list.find((x) => x.isCloudDive && !x.alreadyBoundProfileId) ||
             list.find((x) => !x.alreadyBoundProfileId) ||
             list.find((x) => x.isCloudDive) ||
             list[0];
           const pickedSlug = String(pick?.slug || pick?.repo || pick?.fullName || pick?.path || '').trim();
+          const pickedParts = splitRepoSlug(pickedSlug);
           state.selectedRepo = pickedSlug;
-          if (!state.newMachineNameEdited && pickedSlug) {
-            state.newMachineName = clampChars(pickedSlug.split('/').pop() || '', MAX_NAME_LEN);
+          if (!state.selectedOwnerFilter && pickedParts.owner) {
+            state.selectedOwnerFilter = pickedParts.owner;
+          }
+          if (!state.newMachineNameEdited && pickedParts.leaf) {
+            state.newMachineName = suggestHostNameFromLeaf(pickedParts.leaf);
           }
         }
       }
@@ -2275,7 +2555,8 @@
     state.busy = true;
     renderConnectPane();
     try {
-      const label = clampChars(state.newMachineName || slug.split('/').pop(), MAX_NAME_LEN) || 'CloudDive';
+      const { leaf } = splitRepoSlug(slug);
+      const label = clampChars(state.newMachineName || suggestHostNameFromLeaf(leaf), MAX_NAME_LEN) || 'CloudDive';
       const existingIds = state.profiles.map((x) => x.id);
       const profileId = shared.deriveRepoProfileId(state.connectBackend, slug, existingIds);
       await rpc.rpcCall('ui/attach_existing_repo', {
@@ -2299,14 +2580,14 @@
 
   async function handleCreateRepo() {
     const owner = String(state.newRepoOwner || state.discoveredOwner || state.discoveredOwners[0] || '').trim().replace(/^\/+|\/+$/g, '');
-    const leaf = String(state.newRepoLeaf || '').trim().replace(/^\/+|\/+$/g, '');
+    const leaf = resolveCreateRepoLeaf();
     if (!owner || !leaf) { showToast(t('请选择或填写所属组织/用户名与私有仓名称', 'Owner and repo name are required'), 'err'); return; }
     state.busy = true;
     renderConnectPane();
     try {
       await shared.ensureInitSecretsReady({ isZh: isZh() });
       const slug = `${owner}/${leaf}`;
-      const label = clampChars(state.newMachineName || leaf, MAX_NAME_LEN) || 'CloudDive';
+      const label = clampChars(state.newMachineName || suggestHostNameFromLeaf(leaf), MAX_NAME_LEN) || 'CloudDive';
       const existingIds = state.profiles.map((x) => x.id);
       const profileId = shared.deriveRepoProfileId(state.connectBackend, slug, existingIds);
       await rpc.rpcCall('ui/init_repo', {

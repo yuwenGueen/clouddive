@@ -91,6 +91,20 @@
       text-align: left;
     }
     .picker-wrap[hidden] { display: none; }
+    .picker-select {
+      width: 100%;
+      height: 32px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-bg);
+      color: var(--cd-text);
+      font: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+    .picker-select[hidden] { display: none; }
+    .picker-select:focus { border-color: var(--cd-brand); }
     .picker-search {
       width: 100%;
       height: 32px;
@@ -224,6 +238,7 @@
       <div class="title" id="title">正在连接 CloudDive 云桌面…</div>
       <p class="desc" id="desc">已开机时秒级进入，休眠时自动唤醒并恢复存档。</p>
       <div class="picker-wrap" id="pickerWrap" hidden>
+        <select class="picker-select" id="pickerOwnerSelect" aria-label="选择仓库所属组织" hidden></select>
         <input type="search" class="picker-search" id="pickerSearch" placeholder="搜索私有仓名称…" autocomplete="off" spellcheck="false" hidden>
         <div class="picker-list" id="pickerList"></div>
       </div>
@@ -243,6 +258,7 @@
     const titleEl = document.getElementById('title');
     const descEl = document.getElementById('desc');
     const pickerWrapEl = document.getElementById('pickerWrap');
+    const pickerOwnerSelectEl = document.getElementById('pickerOwnerSelect');
     const pickerSearchEl = document.getElementById('pickerSearch');
     const pickerListEl = document.getElementById('pickerList');
     const actionsEl = document.getElementById('actions');
@@ -325,12 +341,27 @@
       descEl.textContent = desc;
     }
 
+    function splitSlug(slug) {
+      const clean = String(slug || '').trim().replace(/^\/+|\/+$/g, '');
+      const parts = clean.split('/').filter(Boolean);
+      if (parts.length <= 1) return { owner: '', leaf: parts[0] || clean };
+      const leaf = parts.pop() || clean;
+      return { owner: parts.join('/'), leaf };
+    }
+
     function renderRepoPickerList(filterText = '') {
       pickerListEl.textContent = '';
       const q = String(filterText || '').trim().toLowerCase();
-      const matched = q
-        ? pendingCandidates.filter((c) => String(c.slug || '').toLowerCase().includes(q))
+      const selectedOwner = pickerOwnerSelectEl && !pickerOwnerSelectEl.hidden ? pickerOwnerSelectEl.value : '__all__';
+      const byOwner = selectedOwner && selectedOwner !== '__all__'
+        ? pendingCandidates.filter((c) => splitSlug(c.slug).owner === selectedOwner)
         : pendingCandidates;
+      const matched = q
+        ? byOwner.filter((c) => {
+            const p = splitSlug(c.slug);
+            return p.leaf.toLowerCase().includes(q) || String(c.slug || '').toLowerCase().includes(q);
+          })
+        : byOwner;
       if (!matched.length) {
         const empty = document.createElement('div');
         empty.className = 'desc';
@@ -339,18 +370,20 @@
         return;
       }
       for (const c of matched) {
+        const { owner, leaf } = splitSlug(c.slug);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'picker-item';
+        btn.title = c.slug;
         btn.disabled = busy;
         const main = document.createElement('div');
         main.className = 'picker-item-main';
         const slugEl = document.createElement('div');
         slugEl.className = 'picker-item-slug';
-        slugEl.textContent = c.slug;
+        slugEl.textContent = leaf || c.slug;
         const metaEl = document.createElement('div');
         metaEl.className = 'picker-item-meta';
-        metaEl.textContent = `${(pendingBackend || 'cnb').toUpperCase()} · ${c.branch || 'main'}`;
+        metaEl.textContent = `${owner ? `${owner} · ` : ''}${(pendingBackend || 'cnb').toUpperCase()} · ${c.branch || 'main'}`;
         main.appendChild(slugEl);
         main.appendChild(metaEl);
         const goEl = document.createElement('span');
@@ -376,6 +409,24 @@
       overlayEl.hidden = false;
       spinnerEl.hidden = true;
       pickerWrapEl.hidden = pendingCandidates.length === 0;
+      const owners = [...new Set(pendingCandidates.map((c) => splitSlug(c.slug).owner).filter(Boolean))];
+      if (pickerOwnerSelectEl) {
+        pickerOwnerSelectEl.textContent = '';
+        pickerOwnerSelectEl.hidden = owners.length < 2;
+        if (owners.length >= 2) {
+          const allOpt = document.createElement('option');
+          allOpt.value = '__all__';
+          allOpt.textContent = isZh() ? `全部组织（${pendingCandidates.length}）` : `All orgs (${pendingCandidates.length})`;
+          pickerOwnerSelectEl.appendChild(allOpt);
+          for (const ow of owners) {
+            const cnt = pendingCandidates.filter((c) => splitSlug(c.slug).owner === ow).length;
+            const opt = document.createElement('option');
+            opt.value = ow;
+            opt.textContent = `${ow}（${cnt}）`;
+            pickerOwnerSelectEl.appendChild(opt);
+          }
+        }
+      }
       pickerSearchEl.hidden = pendingCandidates.length <= 5;
       pickerSearchEl.value = '';
       pickerSearchEl.placeholder = isZh() ? '搜索私有仓名称…' : 'Search private repo…';
@@ -561,6 +612,9 @@
       }
     }
 
+    pickerOwnerSelectEl?.addEventListener('change', () => {
+      renderRepoPickerList(pickerSearchEl?.value || '');
+    });
     pickerSearchEl?.addEventListener('input', () => {
       renderRepoPickerList(pickerSearchEl.value);
     });

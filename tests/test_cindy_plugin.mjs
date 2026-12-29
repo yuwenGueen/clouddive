@@ -21588,4 +21588,15 @@ test('v0.6.0 Two-step delete verification & desktop-live multi-repo picker (zero
     { slug: 'acme/cd-one', branch: 'main' },
     { slug: 'acme/cd-two', branch: 'dev' },
   ]);
+
+  // 4. Layered namespace-first filtering + default clouddive- prefix toggle (Attach & Create) + smart short host naming
+  assert.match(panelJs, /onlyCloudDivePrefix:\s*true/);
+  assert.match(panelJs, /newRepoUsePrefix:\s*true/);
+  assert.match(panelJs, /id:\s*'toggle-clouddive-prefix'/);
+  assert.match(panelJs, /id:\s*'toggle-create-prefix'/);
+  assert.match(panelJs, /function collectRepoNamespaces/);
+  assert.match(panelJs, /function suggestHostNameFromLeaf/);
+  assert.match(panelCss, /\.cd-filter-bar/);
+  assert.match(panelCss, /\.cd-prefix-input-wrap/);
+  assert.match(liveHtml, /id="pickerOwnerSelect"/);
 });
