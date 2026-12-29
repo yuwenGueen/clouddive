@@ -5,15 +5,15 @@
  */
 
 :root {
-  --cd-bg: var(--panel-bg, var(--surface, #f8f8f7));
-  --cd-card: var(--card-bg, #ffffff);
-  --cd-subtle: var(--surface-subtle, rgba(128, 128, 136, 0.09));
-  --cd-seg: var(--surface-muted, rgba(128, 128, 136, 0.11));
-  --cd-text-1: var(--text-primary, #18181b);
-  --cd-text-2: var(--text-secondary, #64646b);
-  --cd-text-3: var(--text-muted, #8e8e96);
-  --cd-border: var(--border-default, rgba(24, 24, 27, 0.09));
-  --cd-border-strong: var(--border-strong, rgba(24, 24, 27, 0.16));
+  --cd-bg: var(--panel-bg, var(--orca-background, var(--surface, #f8f8f7)));
+  --cd-card: var(--card-bg, var(--orca-card, #ffffff));
+  --cd-subtle: var(--surface-subtle, var(--orca-muted, rgba(128, 128, 136, 0.09)));
+  --cd-seg: var(--surface-muted, var(--orca-muted, rgba(128, 128, 136, 0.11)));
+  --cd-text-1: var(--text-primary, var(--orca-foreground, #18181b));
+  --cd-text-2: var(--text-secondary, var(--orca-muted-foreground, #64646b));
+  --cd-text-3: var(--text-muted, var(--orca-muted-foreground, #8e8e96));
+  --cd-border: var(--border-default, var(--orca-border, rgba(24, 24, 27, 0.09)));
+  --cd-border-strong: var(--border-strong, var(--orca-border, rgba(24, 24, 27, 0.16)));
   --cd-brand: #2563eb;
   --cd-brand-hover: #1d4ed8;
   --cd-brand-soft: rgba(37, 99, 235, 0.11);
@@ -94,16 +94,17 @@
   --cd-glass: rgba(255, 255, 255, 0.86);
 }
 
+:root.dark:not([data-theme="light"]),
 :root[data-theme="dark"] {
-  --cd-bg: #1a1a1e;
-  --cd-card: #232329;
+  --cd-bg: var(--panel-bg, var(--orca-background, #1a1a1e));
+  --cd-card: var(--card-bg, var(--orca-card, #232329));
   --cd-subtle: #2a2a31;
   --cd-seg: #26262d;
-  --cd-text-1: #f4f4f5;
-  --cd-text-2: #a1a1aa;
-  --cd-text-3: #71717a;
-  --cd-border: rgba(255, 255, 255, 0.09);
-  --cd-border-strong: rgba(255, 255, 255, 0.17);
+  --cd-text-1: var(--text-primary, var(--orca-foreground, #f4f4f5));
+  --cd-text-2: var(--text-secondary, var(--orca-muted-foreground, #a1a1aa));
+  --cd-text-3: var(--text-muted, #71717a);
+  --cd-border: var(--border-default, var(--orca-border, rgba(255, 255, 255, 0.09)));
+  --cd-border-strong: var(--border-strong, rgba(255, 255, 255, 0.17));
   --cd-brand: #3b82f6;
   --cd-brand-hover: #2563eb;
   --cd-brand-soft: rgba(59, 130, 246, 0.19);
@@ -122,6 +123,17 @@
   --cd-glass: rgba(26, 26, 30, 0.80);
   --cd-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.28);
   --cd-shadow-md: 0 4px 14px rgba(0, 0, 0, 0.34);
+}
+
+.cd-orca-live-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.cd-orca-live-row .cd-btn-mini {
+  width: 100%;
+  height: 30px;
+  justify-content: center;
 }
 
 * { box-sizing: border-box; }

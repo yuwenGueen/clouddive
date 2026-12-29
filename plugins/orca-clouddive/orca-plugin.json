@@ -2,9 +2,9 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "clouddive",
-  "name": "CloudDive Cloud Skydive",
-  "version": "1.0.0",
-  "description": "Control your encrypted, persistent CNB cloud desktop from Orca's right sidebar: live preview, one-click Orca embedded browser H.264 stream, takeover/return, wake/save/shutdown, and built-in MCP registration.",
+  "name": "CloudDive 云桌面",
+  "version": "0.6.0",
+  "description": "在 Orca 右侧边栏管理多台 CNB / GitHub 云端 Linux 桌面：分层选仓、自适应高帧率、多 AI / 实时语音、一键分屏展开与加密存档。",
   "author": {
     "name": "CloudDive Contributors",
     "url": "https://cnb.cool/yuwen-gueen/clouddive"
@@ -19,6 +19,8 @@
   "main": "src/worker.mjs",
   "capabilities": [
     { "kind": "settings:own" },
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
     { "kind": "notifications:show" }
   ],
   "contributes": {
@@ -34,19 +36,23 @@
     "commands": [
       {
         "id": "clouddive.up",
-        "title": "CloudDive: Wake Cloud Desktop"
+        "title": "CloudDive: 唤醒云桌面并在 Orca 分屏打开"
       },
       {
         "id": "clouddive.openTab",
-        "title": "CloudDive: Open Live Skydive Stream in Orca Tab"
+        "title": "CloudDive: 在 Orca 分屏标签页打开云桌面"
       },
       {
         "id": "clouddive.openWindow",
-        "title": "CloudDive: Open Live Skydive Standalone Window"
+        "title": "CloudDive: 在独立窗口打开云桌面"
+      },
+      {
+        "id": "clouddive.save",
+        "title": "CloudDive: 立即加密存档"
       },
       {
         "id": "clouddive.down",
-        "title": "CloudDive: Save & Shut Down Cloud Desktop"
+        "title": "CloudDive: 存档并关机"
       }
     ],
     "statusBarItems": [
@@ -55,27 +61,26 @@
         "text": "CloudDive",
         "icon": "cloud",
         "tone": "neutral",
-        "tooltip": "CloudDive Cloud Skydive — click to open Live Desktop Tab",
+        "tooltip": "CloudDive 云桌面 — 点击在 Orca 分屏打开",
         "command": "clouddive.openTab"
       }
     ],
     "settings": [
       {
-        "key": "cliPath",
-        "title": "CloudDive CLI Path",
-        "description": "Optional path to the `clouddive` executable. Leave blank to auto-detect ~/.local/bin/clouddive or PATH.",
+        "key": "defaultSplit",
+        "title": "Orca 分屏打开位置",
+        "description": "在 Orca 内嵌浏览器打开云桌面时的默认布局：right（右侧分屏）或 none（当前标签栏）。",
         "type": "string",
-        "default": "",
-        "placeholder": "~/.local/bin/clouddive"
+        "default": "right",
+        "placeholder": "right"
       },
       {
-        "key": "previewIntervalSec",
-        "title": "Sidebar Preview Refresh (seconds)",
-        "description": "Interval for live screenshot previews inside the sandboxed sidebar panel (0 disables auto-refresh).",
-        "type": "integer",
-        "default": 3,
-        "minimum": 0,
-        "maximum": 60
+        "key": "orcaCliPath",
+        "title": "Orca CLI 路径（可选）",
+        "description": "留空自动检测 PATH 或 /opt/homebrew/bin/orca。",
+        "type": "string",
+        "default": "",
+        "placeholder": "/opt/homebrew/bin/orca"
       }
     ],
     "mcpServers": [

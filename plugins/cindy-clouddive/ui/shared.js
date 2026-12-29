@@ -12,6 +12,10 @@
   const CHANNEL_NAME = 'clouddive-plugin-v1';
   const PLUGIN_VERSION = '0.6.0';
 
+  function isOrcaHost() {
+    return Boolean(typeof window !== 'undefined' && window.orca && window.orca.plugin && typeof window.orca.plugin.request === 'function');
+  }
+
   const CNB_MINIMAL_SCOPES = Object.freeze([
     { scope: 'account-profile:r', zh: '读取账号基本信息', en: 'Read basic account profile' },
     { scope: 'account-engage:rw', zh: '列出、启动、停止与删除云桌面实例', en: 'List, start, stop & delete workspaces' },
@@ -507,6 +511,106 @@
   }
 
   function createRpcClient({ channelName = CHANNEL_NAME, prefix = 'ui', isZh = () => true, onBroadcast = null } = {}) {
+    if (isOrcaHost()) {
+      const orcaJobs = new Map();
+      if (typeof window.orca.plugin.on === 'function') {
+        window.orca.plugin.on('clouddive.broadcast', (data) => {
+          if (data && typeof data === 'object' && typeof onBroadcast === 'function') {
+            onBroadcast(data);
+          }
+        });
+        window.orca.plugin.on('clouddive.job_done', (data) => {
+          if (!data || !data.jobId || !orcaJobs.has(data.jobId)) return;
+          const entry = orcaJobs.get(data.jobId);
+          orcaJobs.delete(data.jobId);
+          entry.finish(data);
+        });
+      }
+
+      const unwrapReply = (res) => {
+        if (res && typeof res === 'object' && res.__clouddiveRpcEnvelope === true) {
+          if (res.ok) return res.result;
+          const err = new Error(res.error || 'RPC failed');
+          if (res.errorCode) err.code = res.errorCode;
+          if (res.details !== undefined) err.details = res.details;
+          throw err;
+        }
+        return res;
+      };
+
+      async function rpcCall(method, params, timeoutMs) {
+        const requestedTimeout = Number(timeoutMs) || 65000;
+        // Orca plugin.request enforces timeoutMs <= 120000; route long-running jobs through async start+poll/event.
+        if (requestedTimeout <= 115000) {
+          const res = await window.orca.plugin.request(
+            'clouddive.rpc',
+            { method, params: params || {} },
+            { timeoutMs: Math.min(Math.max(5000, requestedTimeout), 115000) },
+          );
+          return unwrapReply(res);
+        }
+
+        const started = await window.orca.plugin.request(
+          'clouddive.rpc_start',
+          { method, params: params || {} },
+          { timeoutMs: 30000 },
+        );
+        const jobId = started?.jobId;
+        if (!jobId) {
+          return unwrapReply(started);
+        }
+
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const cleanup = () => {
+            orcaJobs.delete(jobId);
+            clearInterval(pollTimer);
+            clearTimeout(deadlineTimer);
+          };
+          const finish = (payload) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            try {
+              resolve(unwrapReply(payload));
+            } catch (err) {
+              reject(err);
+            }
+          };
+          const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          };
+          orcaJobs.set(jobId, { finish });
+
+          const pollTimer = setInterval(async () => {
+            if (settled) return;
+            try {
+              const polled = await window.orca.plugin.request('clouddive.rpc_poll', { jobId }, { timeoutMs: 15000 });
+              if (polled && polled.done) {
+                finish(polled);
+              }
+            } catch {
+              // Transient poll miss; retry until deadline
+            }
+          }, 1500);
+
+          const deadlineTimer = setTimeout(() => {
+            const zh = typeof isZh === 'function' ? isZh() : Boolean(isZh);
+            fail(new Error(zh ? '请求超时，请重试' : 'Request timed out'));
+          }, requestedTimeout);
+        });
+      }
+
+      return {
+        bc: null,
+        rpcCall,
+        postMessage() {},
+      };
+    }
+
     const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(channelName) : null;
     const pendingRpc = new Map();
 
@@ -591,9 +695,14 @@
 
   async function fetchSecretsStatus() {
     try {
-      const resp = await fetch('/secrets');
-      if (!resp.ok) return null;
-      const list = await resp.json();
+      let list;
+      if (isOrcaHost()) {
+        list = await window.orca.plugin.request('clouddive.secrets.status', {}, { timeoutMs: 15000 });
+      } else {
+        const resp = await fetch('/secrets');
+        if (!resp.ok) return null;
+        list = await resp.json();
+      }
       if (!Array.isArray(list)) return null;
       const map = {};
       for (const item of list) {
@@ -614,6 +723,14 @@
     const clean = String(value || '').trim();
     if (!clean) return { ok: false, status: 0, error: 'Empty secret value' };
     try {
+      if (isOrcaHost()) {
+        const res = await window.orca.plugin.request('clouddive.secrets.set', { key, value: clean }, { timeoutMs: 15000 });
+        return {
+          ok: Boolean(res?.ok),
+          status: res?.ok ? 200 : 500,
+          ...(!res?.ok ? { error: res?.error || 'Failed to save secret' } : {}),
+        };
+      }
       const resp = await fetch(`/secrets/${encodeURIComponent(key)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -1038,6 +1155,7 @@
   window.CloudDiveUiShared = Object.freeze({
     CHANNEL_NAME,
     PLUGIN_VERSION,
+    isOrcaHost,
     CNB_MINIMAL_SCOPES,
     generateStrongToken,
     generateTimestampRepoName,

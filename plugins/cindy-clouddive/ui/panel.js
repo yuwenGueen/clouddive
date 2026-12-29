@@ -306,6 +306,12 @@
   function t(zh, en) {
     return isZh() ? zh : en;
   }
+  function isOrca() {
+    return Boolean(typeof shared.isOrcaHost === 'function' && shared.isOrcaHost());
+  }
+  function hostName() {
+    return isOrca() ? 'Orca' : 'Cindy';
+  }
 
   let toastTimer = null;
   function showToast(text, tone = 'info', durationMs = 4500) {
@@ -628,7 +634,9 @@
             el('button', {
               type: 'button',
               className: 'cd-btn-hero primary',
-              text: isMulti && !isDef ? t('打开这台桌面', 'Open This Host') : t('打开云桌面', 'Open Desktop'),
+              text: isOrca()
+                ? (isMulti && !isDef ? t('在 Orca 打开这台', 'Open in Orca') : t('在 Orca 分屏打开', 'Open in Orca Tab'))
+                : (isMulti && !isDef ? t('打开这台桌面', 'Open This Host') : t('打开云桌面', 'Open Desktop')),
               disabled: state.busy,
               onClick: () => void handleOpenBoundDesktop(p),
             }),
@@ -663,15 +671,35 @@
     );
 
     if (state.openBannerProfileId === p.id && online) {
-      body.appendChild(
-        el('div', {
-          className: 'cd-banner ok',
-          text: t(
-            `✓ 内置画布已绑定「${p.label || p.id}」（${p.cpus || 4}核 · ${effFps}fps），点窗口右上角 🌐 或按 ⌘⌥⇧D 秒开（零外链弹窗）`,
-            `✓ Built-in canvas bound to "${p.label || p.id}". Click top-right 🌐 or press ⌘⌥⇧D to open.`,
-          ),
-        }),
-      );
+      if (isOrca()) {
+        body.appendChild(
+          el('div', { className: 'cd-banner ok' }, [
+            el('span', {
+              text: t(
+                `✓ 已在 Orca 分屏展开「${p.label || p.id}」（${p.cpus || 4}核 · ${effFps}fps）`,
+                `✓ Opened "${p.label || p.id}" in Orca split tab (${p.cpus || 4}C · ${effFps}fps).`,
+              ),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-mini',
+              text: t('独立窗口', 'Pop Out'),
+              disabled: state.busy,
+              onClick: () => void handleOpenViewerWindow(p),
+            }),
+          ]),
+        );
+      } else {
+        body.appendChild(
+          el('div', {
+            className: 'cd-banner ok',
+            text: t(
+              `✓ 内置画布已绑定「${p.label || p.id}」（${p.cpus || 4}核 · ${effFps}fps），点窗口右上角 🌐 或按 ⌘⌥⇧D 秒开（零外链弹窗）`,
+              `✓ Built-in canvas bound to "${p.label || p.id}". Click top-right 🌐 or press ⌘⌥⇧D to open.`,
+            ),
+          }),
+        );
+      }
     }
   }
 
@@ -841,6 +869,37 @@
         el('button', { type: 'button', className: 'cd-tile is-danger', disabled: state.busy, onClick: () => void handleRemoveProfile(p) }, [svgIcon('trash', 17), el('span', { text: t('移除档案', 'Remove') })]),
       ]),
     );
+
+    // Orca-native quick live-session strip (pop-out window, human/agent takeover, clear overlays)
+    if (isOrca() && online) {
+      const ws0 = p.workspaces?.[0] || {};
+      const isHumanCtrl = Boolean(ws0.gatewayStatus?.control?.userControl || ws0.userControl);
+      pane.appendChild(
+        el('div', { className: 'cd-orca-live-row' }, [
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini',
+            disabled: state.busy,
+            text: t('独立窗口', 'Pop Out'),
+            onClick: () => void handleOpenViewerWindow(p),
+          }),
+          el('button', {
+            type: 'button',
+            className: `cd-btn-mini${isHumanCtrl ? ' primary' : ''}`,
+            disabled: state.busy,
+            text: isHumanCtrl ? t('交还 Agent', 'Return to Agent') : t('人工接管', 'Take Control'),
+            onClick: () => void handleOrcaControlToggle(p.id, isHumanCtrl ? 'agent' : 'user'),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini',
+            disabled: state.busy,
+            text: t('清除标注', 'Clear Overlays'),
+            onClick: () => void handleOrcaClearOverlays(p.id),
+          }),
+        ]),
+      );
+    }
 
     // Inline Archives Drawer
     if (state.drawer === 'archives') {
@@ -1635,7 +1694,7 @@
         el('div', { className: 'cd-banner warn', style: 'margin-top:0;flex-direction:column;align-items:flex-start;gap:6px' }, [
           el('span', {
             text: isGithub
-              ? t('当前为 GitHub 主机，CNB 内置 AI 不可用且尚未配置外部模型（不影响开机与 Cindy 聊天操控；若要在云桌面内对话请添加 1 个模型）。', 'GitHub host cannot use CNB AI and no external model is configured yet.')
+              ? t(`当前为 GitHub 主机，CNB 内置 AI 不可用且尚未配置外部模型（不影响开机与 ${hostName()} 聊天操控；若要在云桌面内对话请添加 1 个模型）。`, 'GitHub host cannot use CNB AI and no external model is configured yet.')
               : t('当前暂无可用对话模型，请添加 1 个模型提供商。', 'No usable chat model available yet.'),
           }),
           el('button', {
@@ -1999,7 +2058,7 @@
           el('span', { className: 'cd-hint', text: t('也可点顶部 ☾ / ☀ 秒切', 'Or tap ☾ / ☀ above') }),
         ]),
         el('div', { className: 'cd-theme-seg' }, [
-          el('button', { type: 'button', className: state.panelTheme === 'auto' ? 'is-active' : '', text: t('跟随 Cindy', 'Auto'), onClick: () => void handleSetTheme('auto') }),
+          el('button', { type: 'button', className: state.panelTheme === 'auto' ? 'is-active' : '', text: t(`跟随 ${hostName()}`, 'Auto'), onClick: () => void handleSetTheme('auto') }),
           el('button', { type: 'button', className: state.panelTheme === 'light' ? 'is-active' : '', text: t('☀ 浅色', '☀ Light'), onClick: () => void handleSetTheme('light') }),
           el('button', { type: 'button', className: state.panelTheme === 'dark' ? 'is-active' : '', text: t('☾ 深色', '☾ Dark'), onClick: () => void handleSetTheme('dark') }),
         ]),
@@ -2011,7 +2070,7 @@
         el('div', { className: 'cd-pref-row' }, [
           el('div', {}, [
             el('div', { className: 'cd-pref-label', text: t('右下角状态栏自动标点', 'Statusbar Online Dot') }),
-            el('div', { className: 'cd-pref-sub', text: t('开机绿点 / 休眠灰点自动同步到 Cindy 底栏', 'Sync green/gray online dot to Cindy footer') }),
+            el('div', { className: 'cd-pref-sub', text: t(`开机绿点 / 休眠灰点自动同步到 ${hostName()} 底栏`, `Sync green/gray online dot to ${hostName()} footer`) }),
           ]),
           el('input', {
             type: 'checkbox',
@@ -2114,7 +2173,7 @@
         }
         if (!state.profiles.length && state.tab === 'control') {
           state.tab = 'connect';
-          state.newMachineName = t('小温主力', 'Main');
+          state.newMachineName = isOrca() ? t('Orca 主力', 'Orca Main') : t('小温主力', 'Main');
         }
       }
     } catch (err) {
@@ -2182,10 +2241,71 @@
     state.busy = true;
     renderHero();
     try {
-      await rpc.rpcCall('ui/bind_desktop_profile', { profileId: p.id }, 10000);
-      state.boundDesktopProfileId = p.id;
-      state.openBannerProfileId = p.id;
-      showToast(t(`已将内置画布切到「${p.label || p.id}」，点窗口右上角 🌐 或按 ⌘⌥⇧D 立即查看`, `Bound canvas to "${p.label || p.id}".`), 'ok');
+      if (isOrca()) {
+        const res = await rpc.rpcCall('ui/open_viewer', { profile: p.id, openMode: 'orca-tab', split: 'right' }, 45000);
+        state.boundDesktopProfileId = p.id;
+        state.openBannerProfileId = p.id;
+        const reused = Boolean(res?.previewResult?.reused);
+        showToast(
+          reused
+            ? t(`已切回「${p.label || p.id}」的 Orca 分屏标签页`, `Focused Orca tab for "${p.label || p.id}"`)
+            : t(`已在 Orca 分屏标签页打开「${p.label || p.id}」`, `Opened "${p.label || p.id}" in Orca split tab`),
+          'ok',
+        );
+      } else {
+        await rpc.rpcCall('ui/bind_desktop_profile', { profileId: p.id }, 10000);
+        state.boundDesktopProfileId = p.id;
+        state.openBannerProfileId = p.id;
+        showToast(t(`已将内置画布切到「${p.label || p.id}」，点窗口右上角 🌐 或按 ⌘⌥⇧D 立即查看`, `Bound canvas to "${p.label || p.id}".`), 'ok');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleOpenViewerWindow(p) {
+    state.busy = true;
+    renderHero();
+    try {
+      await rpc.rpcCall('ui/open_viewer', { profile: p.id, openMode: 'window' }, 45000);
+      showToast(t(`已在独立窗口打开「${p.label || p.id}」`, `Opened "${p.label || p.id}" in standalone window`), 'ok');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleOrcaControlToggle(profileId, targetOwner) {
+    state.busy = true;
+    renderControlPane();
+    try {
+      await rpc.rpcCall('ui/control', { profile: profileId, owner: targetOwner }, 30000);
+      showToast(
+        targetOwner === 'user'
+          ? t('已切为人工接管（Agent 已暂停操作）', 'Human control active')
+          : t('已将控制权交还给 Agent', 'Returned control to Agent'),
+        'ok',
+      );
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleOrcaClearOverlays(profileId) {
+    state.busy = true;
+    renderControlPane();
+    try {
+      await rpc.rpcCall('ui/overlay_clear', { profile: profileId }, 20000);
+      showToast(t('已清除云桌面上的 Skydive 标注', 'Cleared Skydive overlays'), 'ok');
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'err');
     } finally {
@@ -2199,9 +2319,15 @@
     renderAll();
     try {
       await rpc.rpcCall('ui/bind_desktop_profile', { profileId }, 8000).catch(() => {});
-      await rpc.rpcCall('ui/up', { profile: profileId, openViewer: false }, 180000);
-      state.openBannerProfileId = profileId;
-      showToast(t('云主机已唤醒，点窗口右上角 🌐 或按 ⌘⌥⇧D 秒开画面', 'Host is ready! Click 🌐 or press ⌘⌥⇧D.'), 'ok');
+      if (isOrca()) {
+        await rpc.rpcCall('ui/up', { profile: profileId, openViewer: true, openMode: 'orca-tab', split: 'right' }, 330000);
+        state.openBannerProfileId = profileId;
+        showToast(t('云主机已唤醒，已在 Orca 分屏标签页展开', 'Host ready & opened in Orca split tab.'), 'ok');
+      } else {
+        await rpc.rpcCall('ui/up', { profile: profileId, openViewer: false }, 180000);
+        state.openBannerProfileId = profileId;
+        showToast(t('云主机已唤醒，点窗口右上角 🌐 或按 ⌘⌥⇧D 秒开画面', 'Host is ready! Click 🌐 or press ⌘⌥⇧D.'), 'ok');
+      }
       await refreshAll({ quiet: true });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'err');
@@ -2475,7 +2601,7 @@
       state.tokenDraft = '';
       state.rotatingToken = false;
       state.secrets = (await shared.fetchSecretsStatus().catch(() => null)) || state.secrets;
-      showToast(t('令牌已安全存入 Cindy 加密库', 'Token saved securely'), 'ok');
+      showToast(t(`令牌已安全存入 ${hostName()} 加密库`, 'Token saved securely'), 'ok');
       await maybeDiscoverRepos({ force: true });
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), 'err');
@@ -2944,14 +3070,37 @@
 
   async function init() {
     bindStaticEvents();
-    try {
-      const ctxRes = await fetch('/app-context');
-      if (ctxRes.ok) {
-        const ctx = await ctxRes.json();
-        if (ctx?.locale) state.locale = ctx.locale;
-        if (ctx?.theme === 'dark') state.hostDark = true;
-      }
-    } catch {}
+    if (isOrca()) {
+      try {
+        if (window.orca?.locale) state.locale = window.orca.locale;
+        state.hostDark = document.documentElement.classList.contains('dark');
+        if (typeof window.orca?.on === 'function') {
+          window.orca.on('theme', (ev) => {
+            state.hostDark = ev?.colorScheme === 'dark';
+            applyTheme(state.panelTheme);
+          });
+        }
+        // Intercept external links in Orca's zero-network sandboxed panel frame
+        document.addEventListener('click', (ev) => {
+          const anchor = ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('a[href]') : null;
+          if (!anchor) return;
+          const href = String(anchor.getAttribute('href') || '').trim();
+          if (/^https?:\/\//i.test(href) && typeof window.orca?.shell?.openExternal === 'function') {
+            ev.preventDefault();
+            void window.orca.shell.openExternal(href).catch(() => {});
+          }
+        });
+      } catch {}
+    } else {
+      try {
+        const ctxRes = await fetch('/app-context');
+        if (ctxRes.ok) {
+          const ctx = await ctxRes.json();
+          if (ctx?.locale) state.locale = ctx.locale;
+          if (ctx?.theme === 'dark') state.hostDark = true;
+        }
+      } catch {}
+    }
     applyTheme(state.panelTheme);
     renderAll();
     await refreshAll();
