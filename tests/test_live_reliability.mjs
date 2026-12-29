@@ -25,7 +25,13 @@ import {
   safeDiagnostic,
   validVisionFrame,
 } from "../runtime/live-engine.mjs";
-import { PROVIDER_ADAPTERS } from "../runtime/live-providers.mjs";
+import {
+  buildToolResponseMessage,
+  PROVIDER_ADAPTERS,
+  sanitizeOutboundToolReceipt,
+  sanitizeSensitiveUrl,
+  sanitizeSnapshotText,
+} from "../runtime/live-providers.mjs";
 import { createLiveTasks, receipt } from "../runtime/live-tasks.mjs";
 import { decodeWsFrames, encodeWsFrame } from "../runtime/stream.mjs";
 
@@ -1320,5 +1326,434 @@ engine.shutdown();
   assert.ok(viewerHtmlSrc.includes("网络波动，正在自动重连"), "viewer.html missing auto-reconnect status copy");
   const voiceBlock = viewerHtmlSrc.slice(viewerHtmlSrc.indexOf("function goToUnlockPage()"));
   assert.equal(voiceBlock.includes("innerHTML"), false, "new voice/session handlers in viewer.html must never use innerHTML");
+}
+
+// ---------------------------------------------------------------------------
+// P1-9: Zero pageKey / errorSensitive leak into Live providers & URL sensitive query sanitization
+// ---------------------------------------------------------------------------
+{
+  const rawReceipt = {
+    ok: true,
+    action: "open",
+    url: "https://app.example.test/oauth/cb?code=live-secret-code&ok=1&access_token=tok_live_999#token=hash_live_tok",
+    pageKey: "pk_live_internal_must_not_leak",
+    errorSensitive: true,
+    tabId: "t7",
+    timeoutMs: 4000,
+    tabs: ["0*: https://app.example.test/oauth/cb?code=live-secret-code&ok=1"],
+    tabDetails: [{ index: 0, tabId: "t7", active: true, url: "https://app.example.test/?api_key=k123&ok=1", title: "App" }],
+    popups: [{ index: 1, url: "https://idp.example.test/?sig=sig999&ok=1", title: "IdP", newFrom: 0 }],
+    results: [{ step: 1, action: "click", ok: false, pageKey: "pk_step_secret", errorSensitive: true, timeoutMs: 4000, error: "err" }],
+  };
+
+  // 1. Direct buildToolResponseMessage & all 5 PROVIDER_ADAPTERS strip internal fields and redact URL secrets
+  const gemMsg = buildToolResponseMessage("c1", "browser", rawReceipt);
+  const gemJson = JSON.stringify(gemMsg);
+  assert.doesNotMatch(gemJson, /pk_live_internal|pk_step_secret|errorSensitive|tabId|live-secret-code|tok_live_999|hash_live_tok|k123|sig999/);
+  assert.match(gemJson, /ok=1/);
+  for (const pid of ["gemini", "qwen", "glm", "openai", "custom"]) {
+    const msgs = PROVIDER_ADAPTERS[pid].buildToolResponseMessages("c2", "browser", rawReceipt);
+    const serialized = JSON.stringify(msgs);
+    assert.doesNotMatch(serialized, /pk_live_internal|pk_step_secret|errorSensitive|live-secret-code|tok_live_999|k123|sig999/, `Provider ${pid} leaked internal or sensitive fields`);
+    assert.match(serialized, /ok=1/, `Provider ${pid} must preserve non-sensitive query ok=1`);
+  }
+
+  // 2. End-to-end createLiveTasks -> respond receives sanitized payload (no pageKey, no errorSensitive, no raw URL code, no timeoutMs on sensitive error)
+  const responded = [];
+  const emitted = [];
+  const tasks = createLiveTasks({
+    executeTool: async () => ({
+      exitCode: 1,
+      result: {
+        ok: false,
+        action: "click",
+        timeoutMs: 4000,
+        pageKey: "pk_live_task_internal",
+        url: "https://app.example.test/cb?code=secret_live_code&ok=1",
+        error: "ElementHandle.click: Timeout 4000ms exceeded " + "z".repeat(600) + " password=live-tail-secret",
+      },
+    }),
+    emit: (ev) => emitted.push(ev),
+    current: () => true,
+    respond: async (_ev, output) => responded.push(output),
+    log: () => {},
+  });
+  tasks.begin("click");
+  await tasks.enqueue({ id: "lt_1", name: "browser", args: { action: "click", ref: 1 } });
+  assert.equal(responded.length, 1);
+  assert.equal(responded[0].pageKey, undefined);
+  assert.equal(responded[0].errorSensitive, undefined);
+  assert.equal(responded[0].timeoutMs, undefined);
+  assert.equal(responded[0].error, "[已隐藏]");
+  assert.doesNotMatch(JSON.stringify(responded[0]), /pk_live_task_internal|live-tail-secret|secret_live_code/);
+  const trEv = emitted.find((e) => e.type === "tool_result");
+  assert.ok(trEv);
+  assert.doesNotMatch(JSON.stringify(trEv), /live-tail-secret|secret_live_code/);
+
+  // 3. Direct URL sanitizer preserves non-sensitive URLs & data: URLs verbatim
+  assert.equal(sanitizeSensitiveUrl("https://example.test/page?ok=1"), "https://example.test/page?ok=1");
+  assert.equal(sanitizeSensitiveUrl("data:text/plain,success"), "data:text/plain,success");
+  assert.equal(sanitizeSensitiveUrl("https://user:pw@example.test/p?token=abc&ok=1"), "https://example.test/p?token=REDACTED&ok=1");
+  assert.equal(sanitizeOutboundToolReceipt({ ok: true, pageKey: "pk_1", errorSensitive: true, timeoutMs: 1000 }).timeoutMs, undefined);
+
+  // 4. P0-8 & P0-9: Live provider & createLiveTasks sanitize elements[].href, excerpt, text, snapshot, mixed #code=PRIVATE?x=1,
+  //    AND continue_on_error outer ok=true batch with pure keyword-less secret ("AlphaValue42") vs unregistered control ("PlainValue77")!
+  assert.equal(
+    sanitizeSensitiveUrl("https://u:p@example.test/cb#code=PRIVATE?x=1"),
+    "https://example.test/cb#code=REDACTED?x=1",
+  );
+  const liveRawSecret = "AlphaValue42";
+  const liveUnregPlain = "PlainValue77";
+  const snapAndBatchPayload = {
+    ok: true,
+    action: "batch",
+    target: "ref:1 <button> Open https://u:p@example.test/btn?code=BTNPRIV",
+    dialog: {
+      pending: true,
+      type: "prompt",
+      message: "Confirm https://u:p@example.test/dlg?code=DLGPRIV",
+      defaultValue: "https://a:b@example.test/def?ticket=DEFPRIV",
+    },
+    excerpt: "Excerpt link https://u:p@example.test/ex#code=EXPRIV?x=1&ok=1",
+    elements: [
+      { ref: 1, tag: "a", name: "Open https://u:p@example.test/nm#code=NMPRIV?x=1", href: "https://a:b@example.test/link#code=HREFPRIV?x=1&ok=1" },
+    ],
+    text: "Body URL https://u:p@example.test/body#code=BODYPRIV?x=1&ok=1",
+    snapshot: "Page: Callback | https://u:p@example.test/callback#code=PRIVATE?x=1&ok=1\n[1] btn Go",
+    results: [
+      { step: 1, action: "click", ok: false, timeoutMs: 4000, error: `Click failed near ${liveRawSecret}` },
+      { step: 2, action: "click", ok: false, timeoutMs: 3500, error: `Click failed near ${liveUnregPlain} at https://u:p@example.test/err?code=ERRPRIV` },
+      {
+        step: 3,
+        action: "open",
+        ok: true,
+        excerpt: "Sub excerpt https://u:p@example.test/sub#code=SUBEX?x=1",
+        elements: [{ ref: 2, tag: "a", href: "https://u:p@example.test/subh#code=SUBHREF?x=1" }],
+        snapshot: "Page: CB | https://u:p@example.test/callback?code=PRIVATE&ok=1",
+      },
+    ],
+  };
+  for (const pid of ["gemini", "qwen", "glm", "openai", "custom"]) {
+    const msgs = PROVIDER_ADAPTERS[pid].buildToolResponseMessages("c3", "browser", {
+      ...snapAndBatchPayload,
+      results: [{ ...snapAndBatchPayload.results[0], errorSensitive: true }, snapAndBatchPayload.results[1], snapAndBatchPayload.results[2]],
+    });
+    const serialized = JSON.stringify(msgs);
+    assert.doesNotMatch(
+      serialized,
+      /u:p|a:b|PRIVATE|EXPRIV|NMPRIV|HREFPRIV|BODYPRIV|SUBEX|SUBHREF|BTNPRIV|DLGPRIV|DEFPRIV|ERRPRIV|AlphaValue42|4000|errorSensitive/,
+      `Provider ${pid} leaked snapshot/elements/excerpt/target/dialog/sub-step secret`,
+    );
+    assert.match(serialized, /ok=1/);
+    assert.match(serialized, /PlainValue77/, `Provider ${pid} must not falsely scrub unregistered plain text`);
+  }
+  const respondedCoe = [];
+  const emittedCoe = [];
+  const tasksCoe = createLiveTasks({
+    executeTool: async () => ({ exitCode: 0, result: snapAndBatchPayload }),
+    emit: (ev) => emittedCoe.push(ev),
+    current: () => true,
+    respond: async (_ev, output) => respondedCoe.push(output),
+    log: () => {},
+    getSecrets: () => [liveRawSecret],
+  });
+  tasksCoe.begin("batch");
+  await tasksCoe.enqueue({
+    id: "lt_coe",
+    name: "browser",
+    args: { action: "batch", continue_on_error: true, steps: [{ action: "click", ref: 1 }, { action: "click", ref: 2 }, { action: "open", url: "https://example.test" }] },
+  });
+  assert.equal(respondedCoe.length, 1);
+  assert.equal(respondedCoe[0].ok, true);
+  // Registered keyword-less secret scrubbed & timeoutMs removed:
+  assert.equal(respondedCoe[0].results[0].error, "[已隐藏]");
+  assert.equal(respondedCoe[0].results[0].timeoutMs, undefined);
+  assert.equal(respondedCoe[0].results[0].errorSensitive, undefined);
+  // Unregistered plain control preserved (with its embedded URL scrubbed!):
+  assert.match(respondedCoe[0].results[1].error, /PlainValue77/);
+  assert.equal(respondedCoe[0].results[1].timeoutMs, 3500);
+  // All URL copies (target, dialog, error, snapshot, excerpt, elements[].href, text, mixed #code=PRIVATE?x=1) scrubbed!
+  const respJson = JSON.stringify(respondedCoe[0]);
+  assert.doesNotMatch(respJson, /AlphaValue42|u:p|a:b|PRIVATE|EXPRIV|NMPRIV|HREFPRIV|BODYPRIV|SUBEX|SUBHREF|BTNPRIV|DLGPRIV|DEFPRIV|ERRPRIV/);
+  assert.match(respondedCoe[0].target, /https:\/\/example\.test\/btn\?code=REDACTED/);
+  assert.match(respondedCoe[0].dialog.message, /https:\/\/example\.test\/dlg\?code=REDACTED/);
+  assert.match(respondedCoe[0].dialog.defaultValue, /https:\/\/example\.test\/def\?ticket=REDACTED/);
+  assert.match(respondedCoe[0].snapshot, /#code=REDACTED\?x=1&ok=1/);
+  assert.match(respondedCoe[0].excerpt, /#code=REDACTED\?x=1&ok=1/);
+  assert.match(respondedCoe[0].text, /#code=REDACTED\?x=1&ok=1/);
+  assert.doesNotMatch(JSON.stringify(emittedCoe), /AlphaValue42|u:p|a:b|PRIVATE|EXPRIV|BTNPRIV|DLGPRIV|DEFPRIV|ERRPRIV/);
+
+  // 5. P0-9: Depth-7+ nested evaluate.value, depth-35 "[truncated]", cyclic objects, malformed-port URLs,
+  //    AND batch non-string `value` sanitized BEFORE JSON.stringify with unclosed URL truncation!
+  assert.equal(
+    sanitizeSensitiveUrl("https://u:p@example.test:bad/x?code=PRIVATE&ok=1"),
+    "https://example.test:bad/x?code=REDACTED&ok=1",
+  );
+  assert.equal(sanitizeSensitiveUrl("https://u:p@:bad/x?code=PRIVATE"), "[url_redacted]");
+  const cycObj = { url: "https://u:p@example.test/cyc?code=CYCPRIV" };
+  cycObj.self = cycObj;
+  const cleanCyc = sanitizeOutboundToolReceipt(cycObj);
+  assert.equal(cleanCyc.url, "https://example.test/cyc?code=REDACTED");
+  assert.equal(cleanCyc.self, "[circular]");
+
+  let overDeep35 = { url: "https://u:p@example.test/d35?code=OVERDEEP35LIVE" };
+  for (let i = 0; i < 35; i += 1) overDeep35 = { next: overDeep35 };
+  const pad90kLive = "界".repeat(90000);
+  const overUtf8In = `{"u": "https:\\/\\/utf8.test\\/?code\\u003dPRIVATE_UTF8L", "pad": "${pad90kLive}"}`;
+  const overUtf8Exp = `{"u": "https://utf8.test/?code=REDACTED", "pad": "${pad90kLive}"}`;
+  const overUtf8M1In = `{"u": "https:/\\u002fm1.test/?code\\u003dPRIVATE_M1L", "pad": "${pad90kLive}"}`;
+  const overUtf8M1Exp = `{"u": "https://m1.test/?code=REDACTED", "pad": "${pad90kLive}"}`;
+  const overUtf8M2In = `{"u": "https:\\u002f/m2.test/?code\\u003dPRIVATE_M2L", "pad": "${pad90kLive}"}`;
+  const overUtf8M2Exp = `{"u": "https://m2.test/?code=REDACTED", "pad": "${pad90kLive}"}`;
+  const overUtf8M3In = `{"u": "https:/\\/m3.test/?code\\u003dPRIVATE_M3L", "pad": "${pad90kLive}"}`;
+  const overUtf8M3Exp = `{"u": "https://m3.test/?code=REDACTED", "pad": "${pad90kLive}"}`;
+  const overUtf8U20In = `{"u": "https:\\/\\/sp.test\\/x\\u0020?code\\u003dPRIVATE_SP20L", "pad": "${pad90kLive}"}`;
+  const overUtf8U20Exp = `{"u": "[url_redacted]", "pad": "${pad90kLive}"}`;
+  const overNodesIn = `["https:\\/\\/nodes.test\\/?code\\u003dPRIVATE_NODESL", ${Array(10000).fill("0").join(", ")}]`;
+  const overNodesExp = `["https://nodes.test/?code=REDACTED", ${Array(10000).fill("0").join(", ")}]`;
+  const deepPayload = {
+    ok: true,
+    action: "batch",
+    value: {
+      url: "https://a.test/,https://o'neil:p@example.test/cb?code=CEAPRIVLIVE",
+      href: "https://a.test/,https://o'neil:p@example.test/cb?code=CEAHREFLIVE",
+      matchedUrl: "https://a.test/,https://o'neil:p@example.test/cb?code=CEAMATCHLIVE",
+      quoteUser: "Contact https://o'neil:p@example.test/cb?code=QUOTLIVE and 'https://o'neil:p@example.test/q?code=WRAPPEDLIVE'",
+      adjacent: "'https://a.test/','https://o'neil:p@example.test/cb?code=ADJPRIVLIVE'",
+      tokenUrlQuery: "https://a.test/cb?token=https://files.test/PRIVATE_QL",
+      tokenUrlHash: "https://a.test/cb#token=https://files.test/PRIVATE_HL",
+      tokenUrlQueryOk: "https://a.test/cb?token=https://files.test/PRIVATE_QOL&ok=1",
+      tokenUrlParen: "https://a.test/cb?token=(https://files.test/PRIVATE_PARENL)&ok=1",
+      tokenUrlDquote: 'https://a.test/cb?token="https://files.test/PRIVATE_DQUOTEL"&ok=1',
+      jsonEscapedDquote: '{"a":"https://a.test/cb?token=\\"https://files.test/PRIVATE_ESCJSONL\\"&ok=1","b":"https://b.test/"}',
+      jsonEscapedSlash: '{"a":"https:\\/\\/a.test\\/?token=PRIVATE_SLASHL"}',
+      jsonTruncPrefixEscaped: '{"a":"see https://a.test/?token=\\"PRIVATE_TPREFL\\""',
+      jsonTruncUnclosedQuote: '{"a":"see https://a.test/?token=\\"PRIVATE_UNCLSL',
+      jsonTruncPrefixEvenBs: '{"a":"see https://a.test/?token=\\\\","b":"https://b.test/"',
+      jsonInf1e400: '{"n":1e400,"a":"https://a.test/?code=PRIVATE_INFL"}',
+      jsonInf1e400NoUrlChange: '{"n":1e400,"a":"https://a.test/"}',
+      jsonOver256kUtf8: overUtf8In,
+      jsonOver256kUtf8Mixed1: overUtf8M1In,
+      jsonOver256kUtf8Mixed2: overUtf8M2In,
+      jsonOver256kUtf8Mixed3: overUtf8M3In,
+      jsonOver256kUtf8U0020: overUtf8U20In,
+      jsonOver10kNodes: overNodesIn,
+      jsonStringBoundary: '{"a":"https://a.test/cb?token=SECRET_JSONLIVE","b":"https://b.test/"}',
+      jsonEmptyToken: '{"a":"https://a.test/cb?token=","b":"https://b.test/"}',
+      jsonTruncatedEscaped: '{"truncated":"https://a.test/cb?token=\\"https://files.test/PRIVATE_TRUNCL\\"&ok=1","b":"https://b.test/"',
+      pathQhBeforeProto: "https://a.test/x%3Ftoken%3Dhttps%3A%2F%2Fb.test%2FPRIVATE_PQHL",
+      pathHiddenKeylessUrl: "https://a.test/x%3Fhttps%3A%2F%2Fu%3Ap%40b.test%2F",
+      keySideUrlWithCode: "https://a.test/?https://u:p@b.test/x?code=PRIVATE_KSL",
+      keySideUrlEq1: "https://a.test/?https://u:p@b.test/=1",
+      keySideSkDemo: "https://a.test/?https://u:p@b.test/=sk-demo",
+      keySideEncCodeSkDemo: "https://a.test/?https%3A%2F%2Fu%3Ap%40b.test%2Fx%3Fcode%3DPRIVATE_KSEL=sk-demo",
+      escapedSpaceAmbig: "https:\\/\\/a.test\\/x\\u0020?code\\u003dPRIVATE_U20L",
+      nestedNextUrl: "https://a.test/cb?next=https://u:p@files.test/x?code=PRIVATE_NEXTL",
+      nextMixedEncoded: "https://a.test/cb?next=https://files.test/x%3Fcode%3DPRIVATE_MIXL",
+      nextMixedDepthQ: "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%253Fcode%253DPRIVATE_MDQLIVE",
+      nextMixedDepthPct2520Q: "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%253Fcode%253DPRIVATE_MD2520L",
+      nextEncodedPct2520: "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DPRIVATE_PCT2520L",
+      pathEncodedPct2520: "https://a.test/https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DPRIVATE_PATH2520L",
+      nextEncodedRealSpace: "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%20file%3Fcode%3DPRIVATE_SPACEL",
+      nextDoubleEncodedProto: "https://a.test/cb?next=https%253A%252F%252Fu%253Ap%2540files.test%252Fmy%252520file%253Fcode%253DPRIVATE_DBLLIVE",
+      nextTripleEncodedProto: "https://a.test/cb?next=https%25253A%25252F%25252Fu%25253Ap%252540files.test%25252Fx%25253Fcode%25253DPRIVATE_TRPLIVE",
+      pathEncodedUrl: "https://a.test/https%3A%2F%2Fu%3Ap%40files.test%2Fx%3Fcode%3DPRIVATE_PATHL",
+      urlDepth4: "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next=https://a.test/3?next=https://u:p@leaf.test/x?code=LEAF4LIVE",
+      urlDepth5: "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next=https://a.test/3?next=https://a.test/4?next=https://u:p@leaf.test/x?code=LEAF5LIVE",
+      a: { b: { c: { d: { e: { f: {
+        url: "See https://u:p@example.test/deep7?code=DEEP7LIVE&ok=1",
+        badPort: "https://u:p@example.test:bad/x?code=BADPORTLIVE",
+      } } } } } },
+      overDeep35,
+    },
+    results: [
+      {
+        step: 1,
+        action: "evaluate",
+        ok: true,
+        value: {
+          pad: "q".repeat(360),
+          link: "https://AlphaValue42:pw@example.test/very/long/boundary/path?code=BATCHVALLIVE",
+        },
+      },
+    ],
+  };
+  const assertExactDeepValue = (val, label) => {
+    assert.strictEqual(val.url, "https://a.test/,https://example.test/cb?code=REDACTED", `${label}: url`);
+    assert.strictEqual(val.href, "https://a.test/,https://example.test/cb?code=REDACTED", `${label}: href`);
+    assert.strictEqual(val.matchedUrl, "https://a.test/,https://example.test/cb?code=REDACTED", `${label}: matchedUrl`);
+    assert.strictEqual(
+      val.quoteUser,
+      "Contact https://example.test/cb?code=REDACTED and 'https://example.test/q?code=REDACTED'",
+      `${label}: quoteUser`,
+    );
+    assert.strictEqual(val.adjacent, "'https://a.test/','https://example.test/cb?code=REDACTED'", `${label}: adjacent`);
+    assert.strictEqual(val.tokenUrlQuery, "https://a.test/cb?token=REDACTED", `${label}: tokenUrlQuery`);
+    assert.strictEqual(val.tokenUrlHash, "https://a.test/cb#token=REDACTED", `${label}: tokenUrlHash`);
+    assert.strictEqual(val.tokenUrlQueryOk, "https://a.test/cb?token=REDACTED&ok=1", `${label}: tokenUrlQueryOk`);
+    assert.strictEqual(val.tokenUrlParen, "https://a.test/cb?token=REDACTED&ok=1", `${label}: tokenUrlParen`);
+    assert.strictEqual(val.tokenUrlDquote, "https://a.test/cb?token=REDACTED&ok=1", `${label}: tokenUrlDquote`);
+    const escJsonParsed = JSON.parse(val.jsonEscapedDquote);
+    assert.strictEqual(escJsonParsed.a, "https://a.test/cb?token=REDACTED&ok=1", `${label}: jsonEscapedDquote.a`);
+    assert.strictEqual(escJsonParsed.b, "https://b.test/", `${label}: jsonEscapedDquote.b`);
+    const slashJsonParsed = JSON.parse(val.jsonEscapedSlash);
+    assert.strictEqual(slashJsonParsed.a, "https://a.test/?token=REDACTED", `${label}: jsonEscapedSlash.a`);
+    assert.strictEqual(val.jsonTruncPrefixEscaped, '{"a":"see https://a.test/?token=REDACTED"', `${label}: jsonTruncPrefixEscaped`);
+    assert.strictEqual(val.jsonTruncUnclosedQuote, '{"a":"see https://a.test/?token=REDACTED', `${label}: jsonTruncUnclosedQuote`);
+    assert.strictEqual(val.jsonTruncPrefixEvenBs, '{"a":"see https://a.test/?token=REDACTED","b":"https://b.test/"', `${label}: jsonTruncPrefixEvenBs`);
+    assert.strictEqual(val.jsonInf1e400, '{"n":null,"a":"https://a.test/?code=REDACTED"}', `${label}: jsonInf1e400`);
+    assert.strictEqual(val.jsonInf1e400NoUrlChange, '{"n":null,"a":"https://a.test/"}', `${label}: jsonInf1e400NoUrlChange`);
+    assert.strictEqual(val.jsonOver256kUtf8, overUtf8Exp, `${label}: jsonOver256kUtf8`);
+    assert.strictEqual(val.jsonOver256kUtf8Mixed1, overUtf8M1Exp, `${label}: jsonOver256kUtf8Mixed1`);
+    assert.strictEqual(val.jsonOver256kUtf8Mixed2, overUtf8M2Exp, `${label}: jsonOver256kUtf8Mixed2`);
+    assert.strictEqual(val.jsonOver256kUtf8Mixed3, overUtf8M3Exp, `${label}: jsonOver256kUtf8Mixed3`);
+    assert.strictEqual(val.jsonOver256kUtf8U0020, overUtf8U20Exp, `${label}: jsonOver256kUtf8U0020`);
+    assert.strictEqual(val.jsonOver10kNodes, overNodesExp, `${label}: jsonOver10kNodes`);
+    assert.strictEqual(
+      val.jsonStringBoundary,
+      '{"a":"https://a.test/cb?token=REDACTED","b":"https://b.test/"}',
+      `${label}: jsonStringBoundary`,
+    );
+    assert.strictEqual(
+      val.jsonEmptyToken,
+      '{"a":"https://a.test/cb?token=REDACTED","b":"https://b.test/"}',
+      `${label}: jsonEmptyToken`,
+    );
+    assert.strictEqual(
+      val.jsonTruncatedEscaped,
+      '{"truncated":"https://a.test/cb?token=REDACTED&ok=1","b":"https://b.test/"',
+      `${label}: jsonTruncatedEscaped`,
+    );
+    assert.strictEqual(val.pathQhBeforeProto, "https://a.test/x%3Ftoken%3DREDACTED", `${label}: pathQhBeforeProto`);
+    assert.strictEqual(val.pathHiddenKeylessUrl, "https://a.test/x%3Fhttps%3A%2F%2Fb.test%2F", `${label}: pathHiddenKeylessUrl`);
+    assert.strictEqual(val.keySideUrlWithCode, "https://a.test/?https://b.test/x?code=REDACTED", `${label}: keySideUrlWithCode`);
+    assert.strictEqual(val.keySideUrlEq1, "https://a.test/?https://b.test/=1", `${label}: keySideUrlEq1`);
+    assert.strictEqual(val.keySideSkDemo, "https://a.test/?https://b.test/=REDACTED", `${label}: keySideSkDemo`);
+    assert.strictEqual(sanitizeSnapshotText(val.keySideSkDemo), val.keySideSkDemo, `${label}: keySideSkDemo idempotent`);
+    assert.strictEqual(
+      val.keySideEncCodeSkDemo,
+      "https://a.test/?https%3A%2F%2Fb.test%2Fx%3Fcode%3DREDACTED=REDACTED",
+      `${label}: keySideEncCodeSkDemo`,
+    );
+    assert.strictEqual(
+      sanitizeSnapshotText(val.keySideEncCodeSkDemo),
+      val.keySideEncCodeSkDemo,
+      `${label}: keySideEncCodeSkDemo idempotent`,
+    );
+    assert.strictEqual(val.escapedSpaceAmbig, "[url_redacted]", `${label}: escapedSpaceAmbig`);
+    assert.strictEqual(val.nestedNextUrl, "https://a.test/cb?next=https://files.test/x?code=REDACTED", `${label}: nestedNextUrl`);
+    assert.strictEqual(val.nextMixedEncoded, "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%3Fcode%3DREDACTED", `${label}: nextMixedEncoded`);
+    assert.strictEqual(
+      val.nextMixedDepthQ,
+      "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fx%253Fcode%253DREDACTED",
+      `${label}: nextMixedDepthQ`,
+    );
+    assert.strictEqual(
+      val.nextMixedDepthPct2520Q,
+      "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%253Fcode%253DREDACTED",
+      `${label}: nextMixedDepthPct2520Q`,
+    );
+    assert.strictEqual(
+      val.nextEncodedPct2520,
+      "https://a.test/cb?next=https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DREDACTED",
+      `${label}: nextEncodedPct2520`,
+    );
+    assert.strictEqual(
+      val.pathEncodedPct2520,
+      "https://a.test/https%3A%2F%2Ffiles.test%2Fmy%2520file%3Fcode%3DREDACTED",
+      `${label}: pathEncodedPct2520`,
+    );
+    assert.strictEqual(val.nextEncodedRealSpace, "https://a.test/cb?next=[url_redacted]", `${label}: nextEncodedRealSpace`);
+    assert.strictEqual(
+      val.nextDoubleEncodedProto,
+      "https://a.test/cb?next=https%253A%252F%252Ffiles.test%252Fmy%252520file%253Fcode%253DREDACTED",
+      `${label}: nextDoubleEncodedProto`,
+    );
+    assert.strictEqual(val.nextTripleEncodedProto, "https://a.test/cb?next=[url_redacted]", `${label}: nextTripleEncodedProto`);
+    assert.strictEqual(val.pathEncodedUrl, "https://a.test/https%3A%2F%2Ffiles.test%2Fx%3Fcode%3DREDACTED", `${label}: pathEncodedUrl`);
+    assert.strictEqual(
+      val.urlDepth4,
+      "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next=https://a.test/3?next=https://leaf.test/x?code=REDACTED",
+      `${label}: urlDepth4`,
+    );
+    assert.strictEqual(
+      val.urlDepth5,
+      "https://a.test/0?next=https://a.test/1?next=https://a.test/2?next=https://a.test/3?next=https://a.test/4?next=[url_redacted]",
+      `${label}: urlDepth5`,
+    );
+    assert.strictEqual(val.a.b.c.d.e.f.url, "See https://example.test/deep7?code=REDACTED&ok=1", `${label}: deep7 url`);
+    assert.strictEqual(val.a.b.c.d.e.f.badPort, "https://example.test:bad/x?code=REDACTED", `${label}: deep7 badPort`);
+  };
+  const leakPattern = /u:p|u%3Ap%40|o'neil|sk-demo|CEAPRIVLIVE|CEAHREFLIVE|CEAMATCHLIVE|QUOTLIVE|WRAPPEDLIVE|ADJPRIVLIVE|files\.test\/PRIVATE|PRIVATE_QL|PRIVATE_HL|PRIVATE_QOL|PRIVATE_PARENL|PRIVATE_DQUOTEL|PRIVATE_ESCJSONL|PRIVATE_SLASHL|PRIVATE_TPREFL|PRIVATE_UNCLSL|PRIVATE_INFL|PRIVATE_UTF8L|PRIVATE_M1L|PRIVATE_M2L|PRIVATE_M3L|PRIVATE_SP20L|PRIVATE_NODESL|PRIVATE_PQHL|PRIVATE_KSL|PRIVATE_KSEL|PRIVATE_U20L|PRIVATE_TRUNCL|SECRET_JSONLIVE|PRIVATE_NEXTL|PRIVATE_MIXL|PRIVATE_MDQLIVE|PRIVATE_MD2520L|PRIVATE_PCT2520L|PRIVATE_PATH2520L|PRIVATE_SPACEL|PRIVATE_DBLLIVE|PRIVATE_TRPLIVE|PRIVATE_PATHL|LEAF4LIVE|LEAF5LIVE|DEEP7LIVE|BADPORTLIVE|OVERDEEP35LIVE|AlphaValue42|BATCHVALLIVE/;
+  for (const pid of ["gemini", "qwen", "glm", "openai", "custom"]) {
+    const msgs = PROVIDER_ADAPTERS[pid].buildToolResponseMessages("c4", "browser", deepPayload);
+    const serialized = JSON.stringify(msgs);
+    assert.doesNotMatch(
+      serialized,
+      leakPattern,
+      `Provider ${pid} leaked deep/malformed/single-quote/adjacent/encoded/paren/depth/batch value URL`,
+    );
+    // Parse out the exact structured receipt object for EACH provider and assert strictEqual per key!
+    const parsedReceipt = pid === "gemini"
+      ? msgs[0].toolResponse.functionResponses[0].response
+      : JSON.parse(msgs[0].item.output);
+    assertExactDeepValue(parsedReceipt.value, `provider:${pid}`);
+    assert.match(JSON.stringify(parsedReceipt.value.overDeep35), /\[truncated\]/);
+  }
+  const respondedDeep = [];
+  const tasksDeep = createLiveTasks({
+    executeTool: async () => ({ exitCode: 0, result: deepPayload }),
+    emit: () => {},
+    current: () => true,
+    respond: async (_ev, output) => respondedDeep.push(output),
+    log: () => {},
+  });
+  tasksDeep.begin("batch");
+  await tasksDeep.enqueue({ id: "lt_deep", name: "browser", args: { action: "batch", steps: [{ action: "evaluate", script: "x" }] } });
+  assert.equal(respondedDeep.length, 1);
+  assertExactDeepValue(respondedDeep[0].value, "liveTasks");
+  assert.match(String(respondedDeep[0].results[0].value), /\[url_truncated\]/);
+  assert.doesNotMatch(JSON.stringify(respondedDeep[0]), leakPattern);
+
+  // 6. P1-9: Hard tree-wide node budget invariant (root + all containers + all scalars + all "[truncated]" <= 10,000)!
+  const countTreeNodes = (node) => {
+    if (Array.isArray(node)) {
+      let sum = 1;
+      for (const it of node) sum += countTreeNodes(it);
+      return sum;
+    }
+    if (node && typeof node === "object") {
+      let sum = 1;
+      for (const v of Object.values(node)) sum += countTreeNodes(v);
+      return sum;
+    }
+    return 1;
+  };
+  const wide10001 = Array.from({ length: 10_001 }, (_, i) => `item-${i}`);
+  const cleanWide = sanitizeOutboundToolReceipt(wide10001);
+  assert.ok(Array.isArray(cleanWide));
+  assert.ok(cleanWide.length < 10_001, `Expected 10,001-string array truncated within 10,000 node budget, got ${cleanWide.length}`);
+  assert.ok(countTreeNodes(cleanWide) <= 10_000, `Expected <= 10,000 total nodes, got ${countTreeNodes(cleanWide)}`);
+  assert.equal(cleanWide[cleanWide.length - 1], "[truncated]");
+
+  // 9,999 nested sub-arrays (first has 9,998 scalars, remaining 9,998 non-empty OR empty): MUST stay <= 10,000 total nodes!
+  const nestedNonEmpty = [Array(9_998).fill("a"), ...Array.from({ length: 9_998 }, () => ["b"])];
+  const cleanNestedNE = sanitizeOutboundToolReceipt(nestedNonEmpty);
+  assert.ok(
+    countTreeNodes(cleanNestedNE) <= 10_000,
+    `9,999 nested non-empty sub-arrays exceeded 10,000 total nodes: ${countTreeNodes(cleanNestedNE)}`,
+  );
+  assert.ok(cleanNestedNE.includes("[truncated]"));
+
+  const nestedMixedEmpty = [Array(9_998).fill("a"), ...Array.from({ length: 9_998 }, () => [])];
+  const cleanNestedME = sanitizeOutboundToolReceipt(nestedMixedEmpty);
+  assert.ok(countTreeNodes(cleanNestedME) <= 10_000);
+  assert.equal(cleanNestedME[0], "[truncated]");
+  assert.deepEqual(cleanNestedME[1], []);
+
+  const nestedTwo = [Array(9_998).fill("a"), ["b"]];
+  const cleanNestedTwo = sanitizeOutboundToolReceipt(nestedTwo);
+  assert.ok(countTreeNodes(cleanNestedTwo) <= 10_000);
+  assert.equal(cleanNestedTwo[1], "[truncated]");
 }
 console.log("PASS test_live_reliability.mjs");

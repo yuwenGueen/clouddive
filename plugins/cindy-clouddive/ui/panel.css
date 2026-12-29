@@ -1267,3 +1267,16 @@ details.cd-fold .cd-fold-body {
   align-items: center;
   justify-content: space-between;
 }
+
+.cd-details-flush {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.cd-summary-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}

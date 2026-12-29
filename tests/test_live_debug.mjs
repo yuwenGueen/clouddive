@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { createLiveDebug, failureCategory, parseLiveDebugEnabled } from "../runtime/live-debug.mjs";
+import {
+  createLiveDebug,
+  failureCategory,
+  formatChatToolErrorLog,
+  normalizeTrustedTimeoutMs,
+  parseLiveDebugEnabled,
+  redactText,
+} from "../runtime/live-debug.mjs";
 import { createLiveEngine } from "../runtime/live-engine.mjs";
 import { decodeWsFrames, encodeWsFrame } from "../runtime/stream.mjs";
 
@@ -53,7 +60,7 @@ assert.equal(parseLiveDebugEnabled(undefined, false), false);
   });
   time += 10050;
   finish(
-    { ok: false, error: 'Locator.click: Timeout 10000ms exceeded.\nwaiting for locator("hidden-dom")' },
+    { ok: false, timeoutMs: 10000, error: 'Locator.click: Timeout 10000ms exceeded.\nwaiting for locator("hidden-dom")' },
     { name: "browser", action: "click", stale: false, retried: false },
   );
   a.text("model", "已停止。known-private-");
@@ -100,7 +107,112 @@ assert.equal(parseLiveDebugEnabled(undefined, false), false);
   assert.equal(result.category, "locator_timeout");
   assert.equal(result.ms, 10050);
   assert.equal(result.timeoutMs, 10000);
+  assert.equal(result.method, "Locator.click");
   assert.ok(result.errorSummary && !result.errorSummary.includes("hidden"));
+
+  // Optimization 4 regressions:
+  // (a) Same error text WITHOUT trusted timeoutMs field MUST NOT emit timeoutMs;
+  //     ElementHandle.click method is captured; evaluate cannot forge timeoutMs.
+  const finishUntrusted = a.tool({ name: "browser", args: { action: "click", ref: 9 } });
+  time += 4020;
+  finishUntrusted(
+    { ok: false, error: 'ElementHandle.click: Timeout 4000ms exceeded.\nwaiting for locator("hidden-dom")' },
+    { name: "browser", action: "click", stale: false, retried: false },
+  );
+  const finishEvalForged = a.tool({ name: "browser", args: { action: "evaluate" } });
+  finishEvalForged(
+    { ok: false, timeoutMs: 4000, error: "Evaluation failed: Timeout 4000ms exceeded" },
+    { name: "browser", action: "evaluate", stale: false, retried: false },
+  );
+  const finishTrustedEl = a.tool({ name: "browser", args: { action: "click", ref: 10 } });
+  time += 4015;
+  finishTrustedEl(
+    { ok: false, timeoutMs: 4000, error: "ElementHandle.click: Timeout 4000ms exceeded." },
+    { name: "browser", action: "click", stale: false, retried: false },
+  );
+  // (b) Sensitive keyword / secret mixed with trusted timeoutMs -> full redaction, NO timeoutMs
+  const finishSensTimeout = a.tool({ name: "browser", args: { action: "click", ref: 11 } });
+  finishSensTimeout(
+    {
+      ok: false,
+      timeoutMs: 4000,
+      error: 'ElementHandle.click: Timeout 4000ms exceeded.\nwaiting for locator("password=hidden-pwd known-private-key")',
+    },
+    { name: "browser", action: "click", stale: false, retried: false },
+  );
+  // (b2) Upstream pre-truncation errorSensitive=true flag suppresses timeoutMs & masks errorSummary even when truncated text looks clean
+  const finishPreTruncFlag = a.tool({ name: "browser", args: { action: "click", ref: 13 } });
+  finishPreTruncFlag(
+    {
+      ok: false,
+      timeoutMs: 4000,
+      errorSensitive: true,
+      error: "ElementHandle.click: Timeout 4000ms exceeded.",
+    },
+    { name: "browser", action: "click", stale: false, retried: false },
+  );
+  // (c) Numeric-looking sensitive patterns in error text stay fully masked by unchanged redactText
+  const finishNumericPii = a.tool({ name: "browser", args: { action: "click", ref: 12 } });
+  finishNumericPii(
+    {
+      ok: false,
+      error: "Failed after 138-0013-8000 ms or 1.13800138000s code=12345 ref #123456",
+    },
+    { name: "browser", action: "click", stale: false, retried: false },
+  );
+  const extraRows = debug.api("show", exported.session).rows;
+  const untrustedRow = extraRows.find(r => r.event === "tool_result" && r.ms === 4020);
+  assert.equal(untrustedRow.timeoutMs, undefined, "Same wording without trusted timeoutMs must NOT emit timeoutMs");
+  assert.equal(untrustedRow.method, "ElementHandle.click");
+  const evalRow = extraRows.find(r => r.event === "tool_result" && r.action === "evaluate");
+  assert.equal(evalRow.timeoutMs, undefined, "evaluate must NEVER emit timeoutMs");
+  const trustedElRow = extraRows.find(r => r.event === "tool_result" && r.ms === 4015);
+  assert.equal(trustedElRow.timeoutMs, 4000);
+  assert.equal(trustedElRow.method, "ElementHandle.click");
+  const sensRow = extraRows.filter(r => r.event === "tool_result" && r.name === "browser").at(-3);
+  assert.equal(sensRow.timeoutMs, undefined, "Sensitive/secret error must suppress timeoutMs");
+  assert.equal(sensRow.errorSummary, "[已隐藏]");
+  const preTruncRow = extraRows.filter(r => r.event === "tool_result" && r.name === "browser").at(-2);
+  assert.equal(preTruncRow.timeoutMs, undefined, "errorSensitive:true must suppress timeoutMs in live-debug");
+  assert.equal(preTruncRow.errorSummary, "[已隐藏]");
+  const piiRow = extraRows.filter(r => r.event === "tool_result" && r.name === "browser").at(-1);
+  assert.equal(piiRow.timeoutMs, undefined);
+  assert.doesNotMatch(piiRow.errorSummary, /138|0013|8000|12345|123456/);
+
+  // Direct redactText & formatChatToolErrorLog (server.log) assertions
+  assert.equal(normalizeTrustedTimeoutMs(4000), 4000);
+  assert.equal(normalizeTrustedTimeoutMs(99), undefined);
+  assert.equal(normalizeTrustedTimeoutMs(300_001), undefined);
+  assert.equal(normalizeTrustedTimeoutMs("4000"), undefined);
+  for (const sample of ["138-0013-8000 ms", "1.13800138000s", "code=12345", "ref #123456"]) {
+    const masked = redactText(sample, ["known-private-key"]);
+    assert.doesNotMatch(masked, /138|0013|8000|12345|123456/, `redactText must mask ${sample}: ${masked}`);
+  }
+  const logPos = formatChatToolErrorLog(
+    { name: "browser", action: "click", ms: 4012, timeoutMs: 4000, error: "ElementHandle.click: Timeout 4000ms exceeded." },
+    { secrets: ["known-private-key"] },
+  );
+  assert.match(logPos, /\[clouddive-chat\] tool_error name=browser action=click ms=4012 timeoutMs=4000 err=ElementHandle\.click: Timeout \[已隐藏\]ms exceeded\./);
+  const logNoTrusted = formatChatToolErrorLog(
+    { name: "browser", action: "click", ms: 4012, error: "ElementHandle.click: Timeout 4000ms exceeded." },
+    { secrets: ["known-private-key"] },
+  );
+  assert.doesNotMatch(logNoTrusted, /timeoutMs=/);
+  const logEvalForged = formatChatToolErrorLog(
+    { name: "browser", action: "evaluate", ms: 4012, timeoutMs: 4000, error: "Timeout 4000ms exceeded." },
+    { secrets: ["known-private-key"] },
+  );
+  assert.doesNotMatch(logEvalForged, /timeoutMs=/);
+  const logSensitive = formatChatToolErrorLog(
+    { name: "browser", action: "click", ms: 4012, timeoutMs: 4000, error: "Timeout 4000ms password=abc known-private-key" },
+    { secrets: ["known-private-key"] },
+  );
+  assert.equal(logSensitive, "[clouddive-chat] tool_error name=browser action=click ms=4012 err=[已隐藏]");
+  const logPreTruncSens = formatChatToolErrorLog(
+    { name: "browser", action: "click", ms: 4012, timeoutMs: 4000, error: "Timeout 4000ms exceeded." },
+    { secrets: ["known-private-key"], errorSensitive: true },
+  );
+  assert.equal(logPreTruncSens, "[clouddive-chat] tool_error name=browser action=click ms=4012 err=[已隐藏]");
   const execCalls = exported.rows.filter(r => r.event === "tool_call" && r.name === "exec");
   assert.equal(execCalls[0].args.cmdSummary, "npm install -g larkcli");
   assert.equal(execCalls[1].args.cmdSummary, "[已隐藏]");

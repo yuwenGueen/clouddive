@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from itertools import count
 import json
 import math
@@ -34,9 +35,756 @@ except ImportError:  # pragma: no cover
 
 ControlCheckFn = Callable[[int | None], Awaitable[None]]
 
-ELEMENT_LABEL_JS = r"""
+_JS_URL_SCRUBBER_HELPERS = r"""
+  const SENS_URL_PARAM_RE = /^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|oauth[_-]?token|token|code|auth[_-]?code|secret|client[_-]?secret|api[_-]?key|apikey|key|sig|signature|ticket|password|passwd|pwd|passcode|auth|authorization|session|session[_-]?id|sid|cookie|jwt|bearer|credential|credentials|nonce|otp|pin|private[_-]?key|x-amz-signature|x-amz-security-token|x-amz-credential)$/i;
+  const SENS_URL_VAL_RE = /^(?:sk-|gh[pousr]_|github_pat_|AKIA|Bearer\s+)/i;
+  const URL_SPLIT_SEP_CHARS = ",;')]}|([{";
+  const INTERNAL_PROTO_RE = /(?:https?|wss?|ftp):\/\//i;
+  const PROTO_OR_ESCAPED_RE_TEST = /(?:https?|wss?|ftp)(?::|\\u003a)(?:\/|\\\/|\\u002f){2}/i;
+  const ENCODED_PROTO_RE = /(?:https?|wss?|ftp)(?::|%(?:25)*3a)(?:\/|%(?:25)*2f){2}/i;
+  const ENCODED_STRUCT_RE = /%(?:25)*(?:3a|2f|3f|23|26|3d|40)/i;
+  const HIDDEN_PATH_QH_RE = /%(?:25)*(?:3f|23)/i;
+  const OVER_ENCODED_QH_RE = /%(?:25)+(?:3f|23|3d|26)/i;
+  const UNSAFE_NESTED_URL_CHAR_RE = /[\s"<>\x00-\x1f\x7f]/;
+  const mayContainUrl = (s) => {
+    if (!s) return false;
+    if (s.includes("://") || PROTO_OR_ESCAPED_RE_TEST.test(s)) return true;
+    const t = s.trim();
+    if (((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) && /(?:https?|wss?|ftp)(?::|\\u003a)/i.test(t)) {
+      return true;
+    }
+    return false;
+  };
+  const normalizeJsonEscapesInChunk = (rawChunk) => {
+    if (!rawChunk.includes("\\/") && !rawChunk.includes("\\u00")) return { ok: true, value: rawChunk, escaped: false };
+    let out = rawChunk.replace(/(\\+)\//g, (m, bs) => (bs.length % 2 === 1 ? `${bs.slice(1)}/` : m));
+    let unsafe = false;
+    out = out.replace(/(\\+)u00([0-9a-fA-F]{2})/g, (m, bs, hex) => {
+      if (bs.length % 2 === 0) return m;
+      const code = parseInt(hex, 16);
+      if (code <= 0x20 || code === 0x3c || code === 0x3e || code === 0x7f) {
+        unsafe = true;
+        return "";
+      }
+      return `${bs.slice(1)}${String.fromCharCode(code)}`;
+    });
+    if (unsafe) return { ok: false, value: "[url_redacted]", escaped: true };
+    return { ok: true, value: out, escaped: true };
+  };
+  const utf8ByteLen = (s) => {
+    if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(s).length;
+    let n = 0;
+    for (let i = 0; i < s.length; i += 1) {
+      const c = s.charCodeAt(i);
+      if (c < 0x80) n += 1;
+      else if (c < 0x800) n += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) { n += 4; i += 1; }
+      else n += 3;
+    }
+    return n;
+  };
+  const firstProtoOffset = (s) => {
+    const m1 = INTERNAL_PROTO_RE.exec(s);
+    const m2 = ENCODED_PROTO_RE.exec(s);
+    if (m1 && m2) return Math.min(m1.index, m2.index);
+    return m1 ? m1.index : m2 ? m2.index : -1;
+  };
+  const safeDecodePercent = (s) => {
+    if (!s || !s.includes("%")) return s;
+    try { return decodeURIComponent(s); } catch {
+      return s.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+        try { return decodeURIComponent(seq); } catch { return seq; }
+      });
+    }
+  };
+  const decodeConverge = (s, maxLayers = 2) => {
+    let cur = s;
+    for (let i = 0; i < maxLayers; i += 1) {
+      if (!cur || !cur.includes("%")) break;
+      const next = safeDecodePercent(cur);
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur;
+  };
+  const encodeLayers = (s, layers) => {
+    let cur = s;
+    for (let i = 0; i < layers; i += 1) cur = encodeURIComponent(cur);
+    return cur;
+  };
+  const decodeForNestedUrl = (s, maxLayers = 2) => {
+    let cur = s;
+    let layers = 0;
+    for (let i = 0; i < maxLayers; i += 1) {
+      if (!cur || !cur.includes("%")) break;
+      const next = safeDecodePercent(cur);
+      if (next === cur) break;
+      cur = next;
+      layers += 1;
+      if (INTERNAL_PROTO_RE.test(cur)) {
+        return { decoded: cur, layers, hasProto: true, overEncoded: false };
+      }
+    }
+    return { decoded: cur, layers, hasProto: false, overEncoded: ENCODED_PROTO_RE.test(cur) };
+  };
+  const scrubNestedEncodedComponent = (raw, depth) => {
+    const d = decodeForNestedUrl(raw, 2);
+    if (d.hasProto) {
+      if (depth >= 4 || UNSAFE_NESTED_URL_CHAR_RE.test(d.decoded)) {
+        return { handled: true, changed: true, value: "[url_redacted]" };
+      }
+      const cleanDec = scrubUrls(d.decoded, depth + 1);
+      if (cleanDec !== d.decoded) {
+        return { handled: true, changed: true, value: encodeLayers(cleanDec, d.layers) };
+      }
+      return { handled: true, changed: false, value: raw };
+    }
+    if (d.overEncoded) {
+      return { handled: true, changed: true, value: "[url_redacted]" };
+    }
+    return { handled: false, changed: false, value: raw };
+  };
+  const splitQueryPairs = (q) => {
+    const rawParts = q.split("&");
+    const merged = [];
+    for (let i = 0; i < rawParts.length; i += 1) {
+      let cur = rawParts[i];
+      const eq = cur.indexOf("=");
+      if (eq > 0) {
+        const k = safeDecodePercent(cur.slice(0, eq)).trim();
+        const v = cur.slice(eq + 1);
+        if (SENS_URL_PARAM_RE.test(k)) {
+          const openTok = v.startsWith('\\"')
+            ? '\\"'
+            : v.startsWith("\\%22")
+              ? "\\%22"
+              : v.startsWith('"')
+                ? '"'
+                : v.startsWith("%22")
+                  ? "%22"
+                  : "";
+          if (openTok && (v.length === openTok.length || !v.endsWith(openTok))) {
+            let j = i + 1;
+            while (j < rawParts.length && !rawParts[j].endsWith(openTok)) j += 1;
+            if (j < rawParts.length) {
+              cur = rawParts.slice(i, j + 1).join("&");
+              i = j;
+            }
+          }
+        }
+      }
+      merged.push(cur);
+    }
+    return merged;
+  };
+  const scrubNestedUrlField = (rawField, depth) => {
+    if (!rawField) return { changed: false, value: rawField };
+    if (rawField.includes("%")) {
+      if (!rawField.includes("://") || ENCODED_STRUCT_RE.test(rawField)) {
+        const res = scrubNestedEncodedComponent(rawField, depth);
+        if (res.handled) {
+          if (res.changed) return { changed: true, value: res.value };
+          if (!rawField.includes("://")) return { changed: false, value: rawField };
+        }
+      }
+      if (rawField.includes("://")) {
+        if (depth >= 4) return { changed: true, value: "[url_redacted]" };
+        const cleanRaw = scrubUrls(rawField, depth + 1);
+        if (cleanRaw !== rawField) return { changed: true, value: cleanRaw };
+      }
+    } else if (rawField.includes("://")) {
+      if (depth >= 4) return { changed: true, value: "[url_redacted]" };
+      const cleanRaw = scrubUrls(rawField, depth + 1);
+      if (cleanRaw !== rawField) return { changed: true, value: cleanRaw };
+    }
+    return { changed: false, value: rawField };
+  };
+  const scrubQuery = (q, depth = 0) => splitQueryPairs(q).map((part) => {
+    if (!part) return part;
+    const eq = part.indexOf("=");
+    if (eq === -1) {
+      const valCheck = decodeConverge(part, 2);
+      if (SENS_URL_VAL_RE.test(valCheck.trim())) return "REDACTED";
+      return scrubNestedUrlField(part, depth).value;
+    }
+    if (eq === 0) {
+      const rawV = part.slice(1);
+      const valCheck = decodeConverge(rawV, 2);
+      if (SENS_URL_VAL_RE.test(valCheck.trim())) return "=REDACTED";
+      const rv = scrubNestedUrlField(rawV, depth);
+      return rv.changed ? `=${rv.value}` : part;
+    }
+    const rawK = part.slice(0, eq);
+    const rawV = part.slice(eq + 1);
+    const k = safeDecodePercent(rawK);
+    const vValCheck = decodeConverge(rawV, 2);
+    if (SENS_URL_PARAM_RE.test(k.trim()) || SENS_URL_VAL_RE.test(vValCheck.trim())) {
+      const rk = (rawK.includes("://") || rawK.includes("%")) ? scrubNestedUrlField(rawK, depth) : { changed: false, value: rawK };
+      return `${rk.value}=REDACTED`;
+    }
+    const encRawKNeedsFull = (() => {
+      if (!rawK.includes("%") || !ENCODED_PROTO_RE.test(rawK) || !HIDDEN_PATH_QH_RE.test(rawK)) return false;
+      const dec = decodeConverge(rawK, 2);
+      const sep = Math.max(dec.lastIndexOf("?"), dec.lastIndexOf("#"), dec.lastIndexOf("&"));
+      return sep >= 0 && !dec.slice(sep + 1).includes("=");
+    })();
+    if ((rawK.includes("://") && (rawK.includes("?") || rawK.includes("#"))) || encRawKNeedsFull) {
+      const fullRes = scrubNestedUrlField(part, depth);
+      if (fullRes.changed) return fullRes.value;
+    }
+    const rk = (rawK.includes("://") || rawK.includes("%")) ? scrubNestedUrlField(rawK, depth) : { changed: false, value: rawK };
+    const rv = scrubNestedUrlField(rawV, depth);
+    if (rk.changed || rv.changed) return `${rk.value}=${rv.value}`;
+    return part;
+  }).join("&");
+  const isSensitiveUrlPrefix = (prefix) => {
+    const amp = prefix.lastIndexOf("&");
+    const lastPart = amp >= 0 ? prefix.slice(amp + 1) : prefix;
+    const eq = lastPart.indexOf("=");
+    if (eq <= 0) return false;
+    const k = safeDecodePercent(lastPart.slice(0, eq));
+    const v = lastPart.slice(eq + 1);
+    return v.includes("://") && SENS_URL_PARAM_RE.test(k.trim());
+  };
+  const scrubHashBody = (body, depth = 0) => {
+    if (!body) return body;
+    const hqPos = body.indexOf("?");
+    if (hqPos >= 0) {
+      const pf = body.slice(0, hqPos);
+      if (isSensitiveUrlPrefix(pf)) {
+        return scrubQuery(body, depth);
+      }
+      let cleanPf = pf;
+      if (pf.includes("=")) {
+        cleanPf = scrubQuery(pf, depth);
+      } else if (pf.includes("%")) {
+        let handled = false;
+        if (!pf.includes("://") || ENCODED_STRUCT_RE.test(pf)) {
+          const res = scrubNestedEncodedComponent(pf, depth);
+          if (res.handled) {
+            handled = true;
+            if (res.changed) cleanPf = res.value;
+          }
+        }
+        if ((!handled || cleanPf === pf) && pf.includes("://")) {
+          cleanPf = depth >= 4 ? "[url_redacted]" : scrubUrls(pf, depth + 1);
+        }
+      } else if (pf.includes("://")) {
+        cleanPf = depth >= 4 ? "[url_redacted]" : scrubUrls(pf, depth + 1);
+      }
+      return `${cleanPf}?${scrubQuery(body.slice(hqPos + 1), depth)}`;
+    }
+    if (body.includes("=")) return scrubQuery(body, depth);
+    if (body.includes("%")) {
+      if (!body.includes("://") || ENCODED_STRUCT_RE.test(body)) {
+        const res = scrubNestedEncodedComponent(body, depth);
+        if (res.handled) {
+          if (res.changed) return res.value;
+          if (!body.includes("://")) return body;
+        }
+      }
+    }
+    if (body.includes("://")) return depth >= 4 ? "[url_redacted]" : scrubUrls(body, depth + 1);
+    return body;
+  };
+  const scrubHiddenPathSuffix = (suffix, depth) => {
+    if (depth >= 4 || OVER_ENCODED_QH_RE.test(suffix)) return "[url_redacted]";
+    const decSuffix = safeDecodePercent(suffix);
+    if (UNSAFE_NESTED_URL_CHAR_RE.test(decSuffix)) return "[url_redacted]";
+    if (decSuffix.startsWith("?")) {
+      const hPos = decSuffix.indexOf("#");
+      let cleanDec;
+      if (hPos >= 0) {
+        cleanDec = `?${scrubQuery(decSuffix.slice(1, hPos), depth + 1)}#${scrubHashBody(decSuffix.slice(hPos + 1), depth + 1)}`;
+      } else {
+        cleanDec = `?${scrubQuery(decSuffix.slice(1), depth + 1)}`;
+      }
+      if (cleanDec !== decSuffix) return encodeLayers(cleanDec, 1);
+    } else if (decSuffix.startsWith("#")) {
+      const cleanDec = `#${scrubHashBody(decSuffix.slice(1), depth + 1)}`;
+      if (cleanDec !== decSuffix) return encodeLayers(cleanDec, 1);
+    }
+    return suffix;
+  };
+  const scrubCrossSegmentEncodedPath = (p, handledSegs, depth) => {
+    if (!p.includes("%")) return p;
+    const checkPath = handledSegs.size > 0
+      ? p.split("/").map((s, idx) => (handledSegs.has(idx) ? "[seg_ok]" : s)).join("/")
+      : p;
+    if (!checkPath.includes("%")) return p;
+    const dCheck = decodeForNestedUrl(checkPath, 2);
+    if (dCheck.hasProto) {
+      if (depth >= 4 || UNSAFE_NESTED_URL_CHAR_RE.test(dCheck.decoded)) return "/[url_redacted]";
+      const dOrig = decodeForNestedUrl(p, 2);
+      if (!dOrig.hasProto || UNSAFE_NESTED_URL_CHAR_RE.test(dOrig.decoded)) return "/[url_redacted]";
+      const cleanWhole = scrubUrls(dOrig.decoded, depth + 1);
+      if (cleanWhole !== dOrig.decoded) return cleanWhole.replace(/\?/g, "%3F").replace(/#/g, "%23");
+    } else if (dCheck.overEncoded) {
+      return "/[url_redacted]";
+    }
+    return p;
+  };
+  const scrubEmbeddedPathUrls = (pathPart, depth = 0) => {
+    if (!pathPart || (!pathPart.includes("://") && !pathPart.includes("%"))) return pathPart;
+    let outPath = pathPart;
+    const handledSegs = new Set();
+    let earlyHiddenSplit = -1;
+    if (outPath.includes("%")) {
+      const segs = outPath.split("/");
+      let segChanged = false;
+      let charOff = 0;
+      for (let i = 0; i < segs.length; i += 1) {
+        const seg = segs[i];
+        if (seg && seg.includes("%")) {
+          const hm = HIDDEN_PATH_QH_RE.exec(seg);
+          const pOff = firstProtoOffset(seg);
+          if (hm && (pOff < 0 || hm.index < pOff)) {
+            earlyHiddenSplit = charOff + hm.index;
+            break;
+          }
+          const res = scrubNestedEncodedComponent(seg, depth);
+          if (res.handled) {
+            handledSegs.add(i);
+            if (res.changed) {
+              segs[i] = res.value;
+              segChanged = true;
+            }
+          }
+        }
+        charOff += segs[i].length + 1;
+      }
+      if (segChanged) outPath = segs.join("/");
+    }
+    const litM = INTERNAL_PROTO_RE.exec(outPath);
+    const litProtoOff = litM ? litM.index : -1;
+    if (earlyHiddenSplit >= 0 && (litProtoOff < 0 || earlyHiddenSplit < litProtoOff)) {
+      const prefix = scrubCrossSegmentEncodedPath(outPath.slice(0, earlyHiddenSplit), handledSegs, depth);
+      const cleanSuffix = scrubHiddenPathSuffix(outPath.slice(earlyHiddenSplit), depth);
+      return `${prefix}${cleanSuffix}`;
+    }
+    if (outPath.includes("://")) {
+      if (depth >= 4) {
+        outPath = outPath.replace(/(?:https?|wss?|ftp):\/\/.*$/i, "[url_redacted]");
+      } else {
+        if (outPath.includes("%") && ENCODED_STRUCT_RE.test(outPath)) {
+          const d = decodeForNestedUrl(outPath, 2);
+          if (d.hasProto) {
+            if (UNSAFE_NESTED_URL_CHAR_RE.test(d.decoded)) {
+              outPath = outPath.replace(/(?:https?|wss?|ftp):\/\/.*$/i, "[url_redacted]");
+            } else {
+              const cleanWhole = scrubUrls(d.decoded, depth + 1);
+              if (cleanWhole !== d.decoded) {
+                outPath = cleanWhole.replace(/\?/g, "%3F").replace(/#/g, "%23");
+              } else {
+                outPath = scrubUrls(outPath, depth + 1);
+              }
+            }
+          } else {
+            outPath = scrubUrls(outPath, depth + 1);
+          }
+        } else {
+          outPath = scrubUrls(outPath, depth + 1);
+        }
+        if (/(?:https?|wss?|ftp):\/\/[^\s"<>/?#]*@/i.test(outPath)) {
+          outPath = outPath.replace(/(?:https?|wss?|ftp):\/\/.*$/i, "[url_redacted]");
+        }
+      }
+    } else if (outPath.includes("%")) {
+      outPath = scrubCrossSegmentEncodedPath(outPath, handledSegs, depth);
+    }
+    if (outPath.includes("%")) {
+      const segs = outPath.split("/");
+      let charOff = 0;
+      let splitIdx = -1;
+      for (let i = 0; i < segs.length; i += 1) {
+        if (!handledSegs.has(i) && segs[i].includes("%")) {
+          const hm = HIDDEN_PATH_QH_RE.exec(segs[i]);
+          if (hm) {
+            splitIdx = charOff + hm.index;
+            break;
+          }
+        }
+        charOff += segs[i].length + 1;
+      }
+      if (splitIdx >= 0) {
+        outPath = `${outPath.slice(0, splitIdx)}${scrubHiddenPathSuffix(outPath.slice(splitIdx), depth)}`;
+      }
+    }
+    return outPath;
+  };
+  const scrubSingleUrl = (u, depth = 0) => {
+    const raw = String(u || "");
+    const trimmed = raw.trim();
+    if (!trimmed || !/^(?:https?|wss?|ftp):\/\//i.test(trimmed)) return raw;
+    const m = /^((?:https?|wss?|ftp):\/\/)([^/?#]+)(.*)$/i.exec(trimmed);
+    if (!m) return "[url_redacted]";
+    let auth = m[2];
+    const at = auth.lastIndexOf("@");
+    if (at >= 0) auth = auth.slice(at + 1);
+    if (!auth || auth.startsWith(":")) return "[url_redacted]";
+    let rest = m[3] || "";
+    const hPos = rest.indexOf("#");
+    let beforeHash = hPos >= 0 ? rest.slice(0, hPos) : rest;
+    let hashPart = hPos >= 0 ? rest.slice(hPos + 1) : "";
+    const qPos = beforeHash.indexOf("?");
+    let pathPart = qPos >= 0 ? beforeHash.slice(0, qPos) : beforeHash;
+    let queryPart = qPos >= 0 ? scrubQuery(beforeHash.slice(qPos + 1), depth) : "";
+    pathPart = scrubEmbeddedPathUrls(pathPart, depth);
+    if (hashPart) hashPart = scrubHashBody(hashPart, depth);
+    return `${m[1]}${auth}${pathPart}${qPos >= 0 ? "?" + queryPart : ""}${hPos >= 0 ? "#" + hashPart : ""}`;
+  };
+  const peelWrapperTrail = (seg, leadCh) => {
+    if (!seg) return { url: seg, trail: "" };
+    let re = null;
+    if (leadCh === "'") re = /'[,.;:!?\])}]*$/;
+    else if (leadCh === "(") re = /\)[,.;:!?\]]*$/;
+    else if (leadCh === "[") re = /\][,.;:!?)]*$/;
+    else if (leadCh === "{") re = /\}[,.;:!?)\]]*$/;
+    if (!re) return { url: seg, trail: "" };
+    const tm = re.exec(seg);
+    return tm ? { url: seg.slice(0, tm.index), trail: tm[0] } : { url: seg, trail: "" };
+  };
+  const isBlockedSplitInParamValue = (chunk, segStart, splitPos, leadCh) => {
+    const prefix = chunk.slice(segStart, splitPos);
+    const qIdx = prefix.indexOf("?");
+    const hIdx = prefix.indexOf("#");
+    if (qIdx < 0 && hIdx < 0) return false;
+    let pStart = Math.max(prefix.lastIndexOf("?"), prefix.lastIndexOf("#"), prefix.lastIndexOf("&"));
+    const activeParam = prefix.slice(pStart + 1);
+    const eqIdx = activeParam.indexOf("=");
+    if (eqIdx <= 0) return false;
+    const valPrefix = activeParam.slice(eqIdx + 1);
+    const prevCh = chunk[splitPos - 1];
+    // Allow explicit outer-wrapper list separators when outer wrapper (`'...'`/`(...)`/`[...]`/`{...}`) closed.
+    if (leadCh === "'" && /'[,;|]*'$/.test(valPrefix)) return false;
+    const outerClose = leadCh === "(" ? ")" : leadCh === "[" ? "]" : leadCh === "{" ? "}" : "";
+    let depthB = 0;
+    for (let i = 0; i < valPrefix.length; i += 1) {
+      const c = valPrefix[i];
+      if (c === "(" || c === "[" || c === "{") depthB += 1;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (depthB > 0) depthB -= 1;
+        else if (outerClose && c === outerClose) return false;
+      }
+    }
+    if (prevCh === "(" || prevCh === "[" || prevCh === "{" || prevCh === "'" || prevCh === '"') return true;
+    if (leadCh !== "'" && valPrefix.startsWith("'")) {
+      let sq = 0;
+      for (let i = 0; i < valPrefix.length; i += 1) {
+        if (valPrefix[i] === "'") sq += 1;
+      }
+      if (sq % 2 === 1) return true;
+    }
+    if (leadCh !== '"' && valPrefix.startsWith('"')) {
+      let dq = 0;
+      for (let i = 0; i < valPrefix.length; i += 1) {
+        if (valPrefix[i] === '"') dq += 1;
+      }
+      if (dq % 2 === 1) return true;
+    }
+    if (valPrefix.startsWith('\\"')) {
+      let edq = 0;
+      for (let i = 0; i < valPrefix.length - 1; i += 1) {
+        if (valPrefix[i] === "\\" && valPrefix[i + 1] === '"') {
+          edq += 1;
+          i += 1;
+        }
+      }
+      if (edq % 2 === 1) return true;
+    }
+    return depthB > 0;
+  };
+  const endsWithSensitiveParamEq = (prefix) => {
+    let p = prefix;
+    if (p.includes("\\u00")) {
+      const norm = normalizeJsonEscapesInChunk(p);
+      if (!norm.ok) return false;
+      p = norm.value;
+    }
+    if (!p.endsWith("=")) return false;
+    if (!p.includes("?") && !p.includes("#")) return false;
+    const pStart = Math.max(p.lastIndexOf("?"), p.lastIndexOf("#"), p.lastIndexOf("&"));
+    const rawK = p.slice(pStart + 1, -1);
+    return Boolean(rawK) && SENS_URL_PARAM_RE.test(safeDecodePercent(rawK).trim());
+  };
+  const isEscapedAt = (raw, pos) => {
+    let bs = 0;
+    for (let i = pos - 1; i >= 0 && raw[i] === "\\"; i -= 1) bs += 1;
+    return bs % 2 === 1;
+  };
+  const scanUnclosedSensitiveQuoteEnd = (raw, startPos, outerClose) => {
+    const n = raw.length;
+    let k = startPos;
+    while (k < n) {
+      const c = raw[k];
+      if (/[\s<>&\#,}\]]/.test(c)) break;
+      if (outerClose && c === outerClose) break;
+      if (c === '"' && !isEscapedAt(raw, k)) break;
+      k += 1;
+    }
+    return k;
+  };
+  const scanUrlChunkEnd = (raw, start, leadCh) => {
+    const n = raw.length;
+    let pos = start;
+    while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+    const outerClose = leadCh === "(" ? ")" : leadCh === "[" ? "]" : leadCh === "{" ? "}" : leadCh === "'" ? "'" : "";
+    while (pos < n && raw[pos] === '"') {
+      if (isEscapedAt(raw, pos)) {
+        if (leadCh === '"') {
+          pos += 1;
+          while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+          continue;
+        }
+        if (!endsWithSensitiveParamEq(raw.slice(start, pos - 1))) break;
+        const closePos = raw.indexOf('"', pos + 1);
+        if (closePos >= 0 && !isEscapedAt(raw, closePos)) {
+          const innerUnesc = raw.slice(pos + 1, closePos);
+          if (!/[\s<>]/.test(innerUnesc)) {
+            pos = closePos;
+          } else {
+            const unclosedEnd = scanUnclosedSensitiveQuoteEnd(raw, pos + 1, outerClose);
+            if (unclosedEnd > pos + 1) pos = unclosedEnd;
+          }
+          break;
+        }
+        let pairedOk = false;
+        if (closePos >= 0) {
+          const inner = raw.slice(pos + 1, closePos - 1);
+          const afterCh = closePos + 1 < n ? raw[closePos + 1] : "";
+          const validAfter =
+            afterCh === "" ||
+            afterCh === "&" ||
+            afterCh === "#" ||
+            afterCh === '"' ||
+            /\s/.test(afterCh) ||
+            (outerClose !== "" && afterCh === outerClose);
+          if (!/[\s<>]/.test(inner) && validAfter) {
+            pairedOk = true;
+            pos = closePos + 1;
+            while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+          }
+        }
+        if (pairedOk) continue;
+        const unclosedEnd = scanUnclosedSensitiveQuoteEnd(raw, pos + 1, outerClose);
+        if (unclosedEnd > pos + 1) {
+          pos = unclosedEnd;
+          if (pos < n && (raw[pos] === "&" || raw[pos] === "#")) {
+            while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+            continue;
+          }
+        }
+        break;
+      }
+      if (leadCh === '"') break;
+      if (!endsWithSensitiveParamEq(raw.slice(start, pos))) break;
+      const closePos = raw.indexOf('"', pos + 1);
+      let pairedOk = false;
+      if (closePos >= 0) {
+        const inner = raw.slice(pos + 1, closePos);
+        const afterCh = closePos + 1 < n ? raw[closePos + 1] : "";
+        const validAfter =
+          afterCh === "" ||
+          afterCh === "&" ||
+          afterCh === "#" ||
+          /\s/.test(afterCh) ||
+          (outerClose !== "" && afterCh === outerClose);
+        if (!/[\s<>]/.test(inner) && validAfter) {
+          pairedOk = true;
+          pos = closePos + 1;
+          while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+        }
+      }
+      if (pairedOk) continue;
+      const unclosedEnd = scanUnclosedSensitiveQuoteEnd(raw, pos + 1, outerClose);
+      if (unclosedEnd > pos + 1) {
+        pos = unclosedEnd;
+        if (pos < n && (raw[pos] === "&" || raw[pos] === "#")) {
+          while (pos < n && !/[\s"<>]/.test(raw[pos])) pos += 1;
+          continue;
+        }
+      }
+      break;
+    }
+    return pos;
+  };
+  const trySanitizeJsonText = (raw, depth, jsonDepth) => {
+    if (jsonDepth >= 2 || utf8ByteLen(raw) > 262144) return null;
+    const trimmed = raw.trim();
+    const isObj = trimmed.startsWith("{") && trimmed.endsWith("}");
+    const isArr = trimmed.startsWith("[") && trimmed.endsWith("]");
+    if (!isObj && !isArr) return null;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== "object") return null;
+    let changed = false;
+    let visited = 1;
+    const stack = [[parsed, 0]];
+    while (stack.length > 0) {
+      const [node, d] = stack.pop();
+      if (d > 32) return null;
+      if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i += 1) {
+          visited += 1;
+          if (visited > 10000) return null;
+          const item = node[i];
+          if (typeof item === "string") {
+            if (mayContainUrl(item)) {
+              const clean = scrubUrls(item, depth, jsonDepth + 1);
+              if (clean !== item) {
+                node[i] = clean;
+                changed = true;
+              }
+            }
+          } else if (typeof item === "number" && !Number.isFinite(item)) {
+            node[i] = null;
+            changed = true;
+          } else if (item && typeof item === "object") {
+            if (d + 1 > 32) return null;
+            stack.push([item, d + 1]);
+          }
+        }
+      } else {
+        const keys = Object.keys(node);
+        let keyRenamed = false;
+        const rebuiltEntries = [];
+        for (let i = 0; i < keys.length; i += 1) {
+          visited += 1;
+          if (visited > 10000) return null;
+          const k = keys[i];
+          let nk = k;
+          if (mayContainUrl(k)) {
+            const ck = scrubUrls(k, depth, jsonDepth + 1);
+            if (ck !== k) {
+              nk = ck;
+              keyRenamed = true;
+              changed = true;
+            }
+          }
+          let val = node[k];
+          if (typeof val === "string") {
+            if (mayContainUrl(val)) {
+              const cv = scrubUrls(val, depth, jsonDepth + 1);
+              if (cv !== val) {
+                val = cv;
+                changed = true;
+              }
+            }
+          } else if (typeof val === "number" && !Number.isFinite(val)) {
+            val = null;
+            changed = true;
+          } else if (val && typeof val === "object") {
+            if (d + 1 > 32) return null;
+            stack.push([val, d + 1]);
+          }
+          rebuiltEntries.push([nk, val]);
+        }
+        if (keyRenamed) {
+          for (let i = 0; i < keys.length; i += 1) delete node[keys[i]];
+          for (let i = 0; i < rebuiltEntries.length; i += 1) {
+            const [nk, val] = rebuiltEntries[i];
+            Object.defineProperty(node, nk, { value: val, enumerable: true, writable: true, configurable: true });
+          }
+        } else {
+          for (let i = 0; i < rebuiltEntries.length; i += 1) {
+            const [nk, val] = rebuiltEntries[i];
+            if (node[nk] !== val) {
+              Object.defineProperty(node, nk, { value: val, enumerable: true, writable: true, configurable: true });
+            }
+          }
+        }
+      }
+    }
+    if (!changed) return raw;
+    try {
+      const serialized = JSON.stringify(parsed);
+      const leadWs = raw.slice(0, raw.indexOf(trimmed[0]));
+      const trailStart = raw.lastIndexOf(trimmed[trimmed.length - 1]) + 1;
+      const trailWs = raw.slice(trailStart);
+      return `${leadWs}${serialized}${trailWs}`;
+    } catch {
+      return null;
+    }
+  };
+  const scrubChunk = (chunk, leadBeforeChunk, depth) => {
+    const splits = [];
+    const protoRe = /(?:https?|wss?|ftp):\/\//gi;
+    let pm;
+    let curSegStart = 0;
+    let curLeadCh = leadBeforeChunk;
+    while ((pm = protoRe.exec(chunk)) !== null) {
+      if (
+        pm.index > 0 &&
+        URL_SPLIT_SEP_CHARS.includes(chunk[pm.index - 1]) &&
+        !isBlockedSplitInParamValue(chunk, curSegStart, pm.index, curLeadCh)
+      ) {
+        splits.push(pm.index);
+        curSegStart = pm.index;
+        curLeadCh = chunk[pm.index - 1];
+      }
+    }
+    if (splits.length === 0) {
+      const p = peelWrapperTrail(chunk, leadBeforeChunk);
+      return scrubSingleUrl(p.url, depth) + p.trail;
+    }
+    let out = "";
+    let segStart = 0;
+    let leadCh = leadBeforeChunk;
+    for (let i = 0; i <= splits.length; i += 1) {
+      const rawEnd = i < splits.length ? splits[i] : chunk.length;
+      let segEnd = rawEnd;
+      let sep = "";
+      if (i < splits.length) {
+        let cut = rawEnd;
+        const minEnd = segStart + 8;
+        while (cut > minEnd && /[,.;:!?\])}'([{|}]$/.test(chunk[cut - 1])) cut -= 1;
+        segEnd = cut;
+        sep = chunk.slice(cut, rawEnd);
+      }
+      const seg = chunk.slice(segStart, segEnd);
+      const p = peelWrapperTrail(seg, leadCh);
+      out += scrubSingleUrl(p.url, depth) + p.trail + sep;
+      segStart = rawEnd;
+      leadCh = rawEnd > 0 ? chunk[rawEnd - 1] : "";
+    }
+    return out;
+  };
+  const scrubUrls = (s, depth = 0, jsonDepth = 0) => {
+    const raw = String(s || "");
+    if (!mayContainUrl(raw)) return raw;
+    const jsonOut = trySanitizeJsonText(raw, depth, jsonDepth);
+    if (jsonOut !== null) return jsonOut;
+    const protoRe = new RegExp(PROTO_OR_ESCAPED_RE_TEST.source, "gi");
+    let out = "";
+    let cursor = 0;
+    let m;
+    while ((m = protoRe.exec(raw)) !== null) {
+      const start = m.index;
+      if (start < cursor) continue;
+      const leadCh = start > 0 ? raw[start - 1] : "";
+      const end = scanUrlChunkEnd(raw, start, leadCh);
+      const rawChunk = raw.slice(start, end);
+      const norm = normalizeJsonEscapesInChunk(rawChunk);
+      let scrubbed = norm.ok ? scrubChunk(norm.value, leadCh, depth) : "[url_redacted]";
+      if (norm.escaped && leadCh === '"' && /(?:^|[^\\])(?:\\\\)*"/.test(scrubbed)) {
+        scrubbed = "[url_redacted]";
+      }
+      out += raw.slice(cursor, start) + scrubbed;
+      cursor = end;
+      protoRe.lastIndex = end;
+    }
+    return cursor === 0 ? raw : out + raw.slice(cursor);
+  };
+  const scrubOneUrl = (u) => scrubUrls(String(u || ""), 0);
+"""
+
+ELEMENT_LABEL_JS = _JS_URL_SCRUBBER_HELPERS + r"""
   const trimText = (s, n = 96) => {
-    const cleaned = String(s || "").replace(/\s+/g, " ").trim();
+    const cleaned = scrubUrls(String(s || "").replace(/\s+/g, " ").trim());
     return cleaned.length > n ? cleaned.slice(0, n - 1) + "…" : cleaned;
   };
 
@@ -190,7 +938,7 @@ SNAPSHOT_COLLECTOR_JS = r"""
             value: value || undefined,
             checked: (inputType === "checkbox" || inputType === "radio") ? Boolean(node.checked) : undefined,
             disabled: Boolean(node.disabled || node.getAttribute("aria-disabled") === "true") || undefined,
-            href: tag === "A" && node.href ? trimText(node.href, 120) : undefined,
+            href: tag === "A" && node.href ? scrubOneUrl(String(node.href).trim()).slice(0, 2048) : undefined,
             rect: {
               x: Math.round(r.left),
               y: Math.round(r.top),
@@ -213,7 +961,7 @@ SNAPSHOT_COLLECTOR_JS = r"""
   if (!opts.root) registry.visible = visible;
 
   const rawBody = viewportOnly ? viewportText.join("\n") : (opts.root && !isVisible(root) ? "" : root?.innerText || "");
-  const bodyExcerpt = rawBody.replace(/\n{3,}/g, "\n\n").trim().slice(0, 3000);
+  const bodyExcerpt = scrubUrls(rawBody.replace(/\n{3,}/g, "\n\n").trim()).slice(0, 3000);
   return {
     epoch: registry.epoch,
     documentId: registry.documentId,
@@ -235,6 +983,9 @@ _OVERLAY_BOX_REF_HEIGHT = 800
 DEFAULT_CDP_CONNECT_TIMEOUT_MS = 8_000
 CDP_TARGET_PROBE_TIMEOUT_S = 1.2
 OVERLAY_PROBE_TIMEOUT_S = 0.6
+POINTER_DIAG_BUDGET_S = 0.6
+MIN_TRUSTED_TIMEOUT_MS = 100
+MAX_TRUSTED_TIMEOUT_MS = 300_000
 CONTEXT_COLLECT_TIMEOUT_S = 1.5
 CONTEXT_MAX_EXCERPT_CHARS = 1200
 CONTEXT_MAX_ELEMENTS = 45
@@ -279,8 +1030,12 @@ REF_VISIBILITY_CHECK_JS = r"""
 }
 """
 
-BROWSER_FETCH_JS = r"""
+BROWSER_FETCH_JS = (
+    r"""
 async (opts) => {
+"""
+    + _JS_URL_SCRUBBER_HELPERS
+    + r"""
   const controller = new AbortController();
   const timeoutMs = Math.max(500, Math.min(30000, Number(opts.timeoutMs) || 10000));
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -314,29 +1069,69 @@ async (opts) => {
         ok: Boolean(resp.ok),
         status: Number(resp.status) || 0,
         statusText: String(resp.statusText || ""),
-        url: String(resp.url || opts.url),
+        url: scrubOneUrl(String(resp.url || opts.url)),
         contentType,
         binary: true,
         bytes: buf ? buf.byteLength : 0,
         body: "",
         truncated: false,
+        urlsSanitized: true,
       };
     }
     const rawText = await resp.text();
     const bytes = typeof TextEncoder === "function" ? new TextEncoder().encode(rawText).length : rawText.length;
     const limit = Math.max(100, Number(opts.maxChars) || 24000);
     const truncated = rawText.length > limit;
-    const body = truncated ? rawText.slice(0, limit) : rawText;
+    // Sanitize URLs BEFORE slicing to `limit` using a lookahead window; drop any ultra-long
+    // unclosed URL token at the lookahead boundary to "[url_truncated]" (never leaks half-userinfo as host!).
+    let windowText = rawText;
+    if (truncated) {
+      const lookLimit = Math.min(rawText.length, limit + 4096);
+      let end = lookLimit;
+      while (end < rawText.length && end < lookLimit + 2048 && !/[\s"<>]/.test(rawText[end])) end++;
+      if (end < rawText.length && !/[\s"<>]/.test(rawText[end])) {
+        let tokStart = end;
+        while (tokStart > 0 && !/[\s"<>]/.test(rawText[tokStart - 1])) tokStart--;
+        const tok = rawText.slice(tokStart, end);
+        const uIdx = tok.search(/(?:https?|wss?|ftp):\/\//i);
+        if (uIdx >= 0) {
+          windowText = rawText.slice(0, tokStart + uIdx) + "[url_truncated]";
+        } else {
+          windowText = rawText.slice(0, end);
+        }
+      } else {
+        windowText = rawText.slice(0, end);
+      }
+    }
+    const cleanWindow = scrubUrls(windowText);
+    let body = cleanWindow.length > limit ? cleanWindow.slice(0, limit) : cleanWindow;
+    if (cleanWindow.length > limit) {
+      // If slicing at `limit` cut inside an already-sanitized URL token, replace the cut fragment with `[url_truncated]`.
+      let tStart = limit;
+      while (tStart > 0 && !/[\s"<>]/.test(cleanWindow[tStart - 1])) tStart--;
+      let tEnd = limit;
+      while (tEnd < cleanWindow.length && !/[\s"<>]/.test(cleanWindow[tEnd])) tEnd++;
+      const span = cleanWindow.slice(tStart, tEnd);
+      const uIdx = span.search(/(?:https?|wss?|ftp):\/\//i);
+      if (tEnd > limit && uIdx >= 0) {
+        const prefix = cleanWindow.slice(0, tStart + uIdx);
+        const marker = "[url_truncated]";
+        body = prefix.length + marker.length <= limit
+          ? prefix + marker
+          : prefix.slice(0, Math.max(0, limit - marker.length)) + marker;
+      }
+    }
     return {
       ok: Boolean(resp.ok),
       status: Number(resp.status) || 0,
       statusText: String(resp.statusText || ""),
-      url: String(resp.url || opts.url),
+      url: scrubOneUrl(String(resp.url || opts.url)),
       contentType,
       binary: false,
       bytes,
       body,
       truncated,
+      urlsSanitized: true,
     };
   } catch (err) {
     if (err && err.name === "AbortError") {
@@ -348,6 +1143,7 @@ async (opts) => {
   }
 }
 """
+)
 RESIZE_CDP_STEP_TIMEOUT_S = 0.45
 RESIZE_CDP_TOTAL_TIMEOUT_S = 0.9
 RESIZE_X11_STEP_TIMEOUT_S = 0.5
@@ -429,6 +1225,1515 @@ ELEMENT_OVERLAY_PROBE_JS = r"""
   }
 }
 """
+
+_POINTER_CLASSIFIER_HELPERS_JS = r"""
+  const MODAL_ROLES = new Set(["dialog", "alertdialog"]);
+  const NON_MODAL_ROLES = new Set([
+    "navigation", "toolbar", "banner", "complementary", "contentinfo",
+    "tablist", "menubar", "grid", "table", "row", "main", "region"
+  ]);
+  const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "LABEL", "SUMMARY", "OPTION"]);
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "textbox", "searchbox", "combobox", "listbox",
+    "option", "checkbox", "radio", "switch", "tab", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "slider"
+  ]);
+  const LANDMARK_TAGS = new Set(["HEADER", "NAV", "ASIDE", "FOOTER", "MAIN", "TABLE", "THEAD", "TBODY", "TR", "TD", "TH"]);
+  const SAFE_ROLES = new Set([
+    "dialog", "alertdialog", "menu", "listbox", "combobox", "tooltip",
+    "navigation", "toolbar", "banner", "complementary", "contentinfo",
+    "tablist", "menubar", "grid", "table", "row", "main", "region",
+    "button", "link", "tab", "menuitem", "presentation", "none"
+  ]);
+
+  const safeTag = (node) => {
+    const t = String(node?.tagName || "").toLowerCase();
+    return /^[a-z][a-z0-9-]{0,23}$/.test(t) ? t : "";
+  };
+  const safeRole = (node) => {
+    const r = String(node?.getAttribute?.("role") || "").trim().toLowerCase();
+    return SAFE_ROLES.has(r) ? r : "";
+  };
+  const parentOrHost = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (root && root !== node && root.host && root.host.nodeType === 1) return root.host;
+    return null;
+  };
+  const containsDeep = (ancestor, descendant) => {
+    if (!ancestor || !descendant) return false;
+    for (let cur = descendant; cur; cur = parentOrHost(cur)) {
+      if (cur === ancestor) return true;
+    }
+    return false;
+  };
+  const isInteractiveNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (INTERACTIVE_TAGS.has(node.tagName)) return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) return true;
+    const ti = node.getAttribute?.("tabindex");
+    return ti !== null && ti !== "" && Number(ti) >= 0;
+  };
+  const parseZ = (cs) => {
+    if (!cs) return 0;
+    const n = Number(cs.zIndex);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const isExplicitModalNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === "DIALOG" && node.hasAttribute("open")) return true;
+    if (String(node.getAttribute?.("aria-modal") || "").trim().toLowerCase() === "true") return true;
+    try {
+      if (typeof node.matches === "function" && node.matches(":modal")) return true;
+    } catch {}
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (MODAL_ROLES.has(role)) return true;
+    return false;
+  };
+  const hasVisibleActiveModalInRoot = (root, win) => {
+    if (!root || typeof root.querySelectorAll !== "function") return false;
+    try {
+      const nodes = root.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]');
+      for (const n of nodes) {
+        if (!n || n.nodeType !== 1) continue;
+        const cs = win.getComputedStyle(n);
+        if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+        const rect = n.getBoundingClientRect();
+        if (rect.width >= 2 && rect.height >= 2) return true;
+      }
+    } catch {}
+    return false;
+  };
+  const isModalScrimNode = (node, doc, win, targetEl) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (targetEl && containsDeep(node, targetEl)) return false;
+    const cs = win.getComputedStyle(node);
+    if (!cs || cs.position !== "fixed" || parseZ(cs) < 10) return false;
+    const rect = node.getBoundingClientRect();
+    const vpW = Math.max(1, win.innerWidth || 1);
+    const vpH = Math.max(1, win.innerHeight || 1);
+    if (rect.width < vpW * 0.9 || rect.height < vpH * 0.9) return false;
+    // A modal scrim/backdrop is a non-interactive full-viewport layer paired with an active modal,
+    // never a standalone fixed workspace container.
+    try {
+      if (node.querySelector("a,button,input,select,textarea,[role='button'],[role='link'],[role='textbox']")) return false;
+    } catch {}
+    if (String(node.textContent || "").trim().length > 48) return false;
+    const nodeRoot = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (hasVisibleActiveModalInRoot(nodeRoot, win)) return true;
+    if (nodeRoot !== doc && hasVisibleActiveModalInRoot(doc, win)) return true;
+    return false;
+  };
+  const isModalNode = (node, doc, win, targetEl, allowScrim = true) => {
+    if (isExplicitModalNode(node)) return true;
+    if (allowScrim && isModalScrimNode(node, doc, win, targetEl)) return true;
+    return false;
+  };
+  const isNonModalContainerNode = (node, win) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (LANDMARK_TAGS.has(node.tagName)) return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (NON_MODAL_ROLES.has(role)) return true;
+    const cs = win.getComputedStyle(node);
+    if (cs) {
+      const ov = [cs.overflow, cs.overflowX, cs.overflowY];
+      if (ov.some((v) => v === "hidden" || v === "clip" || v === "auto" || v === "scroll")) return true;
+      if (cs.position === "sticky") return true;
+    }
+    return false;
+  };
+  const deepHit = (rootDoc, x, y) => {
+    let hit = rootDoc.elementFromPoint ? rootDoc.elementFromPoint(x, y) : null;
+    let depth = 0;
+    while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 8) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+      depth += 1;
+    }
+    return hit;
+  };
+  const classifyBlocker = (blocker, doc, win, targetAncestors, targetEl = null) => {
+    let foundNonModalContainer = false;
+    let modalNode = null;
+    for (let cur = blocker; cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement; cur = parentOrHost(cur)) {
+      if (targetAncestors && targetAncestors.has(cur)) break;
+      if (isModalNode(cur, doc, win, targetEl, true)) {
+        modalNode = cur;
+        break;
+      }
+      if (isNonModalContainerNode(cur, win)) {
+        foundNonModalContainer = true;
+      }
+    }
+    if (modalNode) {
+      return {
+        category: "pointer_intercepted_modal",
+        blockerTag: safeTag(modalNode) || safeTag(blocker),
+        blockerRole: safeRole(modalNode) || safeRole(blocker),
+      };
+    }
+    if (foundNonModalContainer || isInteractiveNode(blocker)) {
+      return {
+        category: "pointer_intercepted_non_modal",
+        blockerTag: safeTag(blocker),
+        blockerRole: safeRole(blocker),
+      };
+    }
+    return {
+      category: "pointer_intercepted_unknown",
+      blockerTag: safeTag(blocker),
+      blockerRole: safeRole(blocker),
+    };
+  };
+"""
+
+POINTER_INTERCEPT_DIAG_JS = (
+    r"""
+(el) => {
+"""
+    + _POINTER_CLASSIFIER_HELPERS_JS
+    + r"""
+  if (!el || !el.isConnected) {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "", hitSelf: false, localPoint: null };
+  }
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+  const r = el.getBoundingClientRect();
+  if (!r || r.width <= 0 || r.height <= 0) {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "", hitSelf: false, localPoint: null };
+  }
+  const vx1 = Math.max(0, r.left);
+  const vy1 = Math.max(0, r.top);
+  const vx2 = Math.min(win.innerWidth || 0, r.right);
+  const vy2 = Math.min(win.innerHeight || 0, r.bottom);
+  if (vx2 <= vx1 || vy2 <= vy1) {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "", hitSelf: false, localPoint: null };
+  }
+  const cx = (vx1 + vx2) / 2;
+  const cy = (vy1 + vy2) / 2;
+
+  const blocker = deepHit(doc, cx, cy);
+  if (!blocker || blocker === doc.documentElement || blocker === doc.body) {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "", hitSelf: false, localPoint: { x: cx, y: cy } };
+  }
+  if (blocker === el) {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "", hitSelf: true, localPoint: { x: cx, y: cy } };
+  }
+  if (containsDeep(el, blocker)) {
+    if (isExplicitModalNode(blocker)) {
+      return {
+        category: "pointer_intercepted_modal",
+        blockerTag: safeTag(blocker),
+        blockerRole: safeRole(blocker),
+        hitSelf: false,
+        localPoint: { x: cx, y: cy },
+      };
+    }
+    if (isInteractiveNode(blocker)) {
+      return {
+        category: "pointer_intercepted_non_modal",
+        blockerTag: safeTag(blocker),
+        blockerRole: safeRole(blocker),
+        hitSelf: false,
+        localPoint: { x: cx, y: cy },
+      };
+    }
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "", hitSelf: true, localPoint: { x: cx, y: cy } };
+  }
+
+  const targetAncestors = new Set();
+  for (let a = el; a && a.nodeType === 1; a = parentOrHost(a)) {
+    targetAncestors.add(a);
+  }
+  if (targetAncestors.has(blocker)) {
+    // An ancestor directly intercepted the click (e.g. target has pointer-events: none).
+    // Check explicit modal signals FIRST (including across Shadow DOM) so an aria-modal="true"
+    // or <dialog open> ancestor is never prematurely misclassified as non_modal.
+    if (isExplicitModalNode(blocker)) {
+      return {
+        category: "pointer_intercepted_modal",
+        blockerTag: safeTag(blocker),
+        blockerRole: safeRole(blocker),
+        hitSelf: false,
+        localPoint: { x: cx, y: cy },
+      };
+    }
+    const blockerIsNonModal = isNonModalContainerNode(blocker, win);
+    let modalAnc = null;
+    let nonModalAnc = blockerIsNonModal ? blocker : null;
+    for (let cur = parentOrHost(blocker); cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement; cur = parentOrHost(cur)) {
+      if (isExplicitModalNode(cur)) {
+        modalAnc = cur;
+        break;
+      }
+      if (!nonModalAnc && isNonModalContainerNode(cur, win)) {
+        nonModalAnc = cur;
+      }
+    }
+    if (modalAnc) {
+      return {
+        category: "pointer_intercepted_modal",
+        blockerTag: safeTag(modalAnc) || safeTag(blocker),
+        blockerRole: safeRole(modalAnc) || safeRole(blocker),
+        hitSelf: false,
+        localPoint: { x: cx, y: cy },
+      };
+    }
+    if (nonModalAnc || isInteractiveNode(blocker)) {
+      return {
+        category: "pointer_intercepted_non_modal",
+        blockerTag: safeTag(blocker),
+        blockerRole: safeRole(blocker),
+        hitSelf: false,
+        localPoint: { x: cx, y: cy },
+      };
+    }
+    return {
+      category: "pointer_intercepted_unknown",
+      blockerTag: safeTag(blocker),
+      blockerRole: safeRole(blocker),
+      hitSelf: false,
+      localPoint: { x: cx, y: cy },
+    };
+  }
+  const classified = classifyBlocker(blocker, doc, win, targetAncestors, el);
+  return { ...classified, hitSelf: false, localPoint: { x: cx, y: cy } };
+}
+"""
+)
+
+POINTER_POINT_DIAG_JS = (
+    r"""
+(pt) => {
+"""
+    + _POINTER_CLASSIFIER_HELPERS_JS
+    + r"""
+  if (!pt || typeof pt.x !== "number" || typeof pt.y !== "number") {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "" };
+  }
+  const doc = document;
+  const win = window;
+  const blocker = deepHit(doc, pt.x, pt.y);
+  if (!blocker || blocker === doc.documentElement || blocker === doc.body || blocker.tagName === "IFRAME") {
+    return { category: "pointer_intercepted_unknown", blockerTag: "", blockerRole: "" };
+  }
+  return classifyBlocker(blocker, doc, win, null, null);
+}
+"""
+)
+
+_SAFE_BLOCKER_ROLES = frozenset({
+    "dialog", "alertdialog", "menu", "listbox", "combobox", "tooltip",
+    "navigation", "toolbar", "banner", "complementary", "contentinfo",
+    "tablist", "menubar", "grid", "table", "row", "main", "region",
+    "button", "link", "tab", "menuitem", "presentation", "none",
+})
+_POINTER_INTERCEPT_CATEGORIES = frozenset({
+    "pointer_intercepted_modal",
+    "pointer_intercepted_non_modal",
+    "pointer_intercepted_unknown",
+})
+_STRUCTURED_ERROR_CATEGORIES = _POINTER_INTERCEPT_CATEGORIES | frozenset({
+    "cross_tab_guard",
+    "foreground_uncertain",
+})
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|oauth[_-]?token|"
+    r"token|code|auth[_-]?code|secret|client[_-]?secret|api[_-]?key|apikey|key|sig|signature|"
+    r"ticket|password|passwd|pwd|passcode|auth|authorization|session|session[_-]?id|sid|"
+    r"cookie|jwt|bearer|credential|credentials|nonce|otp|pin|private[_-]?key|"
+    r"x-amz-signature|x-amz-security-token|x-amz-credential)$",
+    re.I,
+)
+_SENSITIVE_QUERY_VAL_RE = re.compile(r"^(?:sk-|gh[pousr]_|github_pat_|AKIA|Bearer\s+)", re.I)
+
+
+_URL_SPLIT_SEP_CHARS = frozenset(",;')]}|([{")
+_INTERNAL_PROTO_RE = re.compile(r"(?:https?|wss?|ftp)://", re.I)
+_PROTO_OR_ESCAPED_RE = re.compile(r"(?:https?|wss?|ftp)(?::|\\u003a)(?:/|\\/|\\u002f){2}", re.I)
+_ENCODED_PROTO_RE = re.compile(r"(?:https?|wss?|ftp)(?::|%(?:25)*3a)(?:/|%(?:25)*2f){2}", re.I)
+_ENCODED_STRUCT_RE = re.compile(r"%(?:25)*(?:3a|2f|3f|23|26|3d|40)", re.I)
+_HIDDEN_PATH_QH_RE = re.compile(r"%(?:25)*(?:3f|23)", re.I)
+_OVER_ENCODED_QH_RE = re.compile(r"%(?:25)+(?:3f|23|3d|26)", re.I)
+_UNSAFE_NESTED_URL_CHAR_RE = re.compile(r'[\s"<>\x00-\x1f\x7f]')
+_JSON_PROTO_HINT_RE = re.compile(r"(?:https?|wss?|ftp)(?::|\\u003a)", re.I)
+_ESCAPED_SLASH_RUN_RE = re.compile(r"(\\+)/")
+_ESCAPED_U00_RUN_RE = re.compile(r"(\\+)u00([0-9a-fA-F]{2})")
+_UNESCAPED_DQUOTE_RE = re.compile(r'(?:^|[^\\])(?:\\\\)*"')
+
+
+def _may_contain_url(s: str) -> bool:
+    if not s:
+        return False
+    if "://" in s or _PROTO_OR_ESCAPED_RE.search(s):
+        return True
+    t = s.strip()
+    if ((t.startswith("{") and t.endswith("}")) or (t.startswith("[") and t.endswith("]"))) and _JSON_PROTO_HINT_RE.search(t):
+        return True
+    return False
+
+
+def _normalize_json_escapes_in_chunk(raw_chunk: str) -> tuple[bool, str, bool]:
+    if "\\/" not in raw_chunk and "\\u00" not in raw_chunk:
+        return True, raw_chunk, False
+    out = _ESCAPED_SLASH_RUN_RE.sub(lambda m: f"{m.group(1)[1:]}/" if (len(m.group(1)) % 2 == 1) else m.group(0), raw_chunk)
+    unsafe = False
+
+    def _repl_u00(m: re.Match[str]) -> str:
+        nonlocal unsafe
+        bs = m.group(1)
+        if len(bs) % 2 == 0:
+            return m.group(0)
+        code = int(m.group(2), 16)
+        if code <= 0x20 or code in (0x3C, 0x3E, 0x7F):
+            unsafe = True
+            return ""
+        return f"{bs[1:]}{chr(code)}"
+
+    out = _ESCAPED_U00_RUN_RE.sub(_repl_u00, out)
+    if unsafe:
+        return False, "[url_redacted]", True
+    return True, out, True
+
+
+def _first_proto_offset(s: str) -> int:
+    m1 = _INTERNAL_PROTO_RE.search(s)
+    m2 = _ENCODED_PROTO_RE.search(s)
+    if m1 is not None and m2 is not None:
+        return min(m1.start(), m2.start())
+    if m1 is not None:
+        return m1.start()
+    if m2 is not None:
+        return m2.start()
+    return -1
+_AMBIGUOUS_PATH_USERINFO_RE = re.compile(r"(?:https?|wss?|ftp)://[^\s\"<>/?#]*@", re.I)
+_AMBIGUOUS_PATH_PROTO_TAIL_RE = re.compile(r"(?:https?|wss?|ftp)://.*$", re.I)
+_WRAPPER_TRAIL_RES = {
+    "'": re.compile(r"'[,.;:!?\])}]*$"),
+    "(": re.compile(r"\)[,.;:!?\]]*$"),
+    "[": re.compile(r"\][,.;:!?)]*$"),
+    "{": re.compile(r"\}[,.;:!?)\]]*$"),
+}
+_SEP_PEEL_CHARS = frozenset(",.;:!?])}'([{|} ")
+
+
+_ENCODE_URI_COMP_SAFE = "-_.!~*'()"
+_OUTER_SQUOTE_LIST_SEP_RE = re.compile(r"'[,;|]*'$")
+
+
+def _decode_converge(raw: str, max_layers: int = 2) -> str:
+    from urllib.parse import unquote
+    cur = raw
+    for _ in range(max_layers):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _encode_layers(raw: str, layers: int) -> str:
+    cur = raw
+    for _ in range(layers):
+        cur = quote(cur, safe=_ENCODE_URI_COMP_SAFE)
+    return cur
+
+
+def _decode_for_nested_url(raw: str, max_layers: int = 2) -> tuple[str, int, bool, bool]:
+    """Decode layer-by-layer and STOP immediately once a plaintext protocol forms,
+    preserving `%20` inside nested paths instead of prematurely decoding `%2520` to a space."""
+    from urllib.parse import unquote
+    cur = raw
+    layers = 0
+    for _ in range(max_layers):
+        if "%" not in cur:
+            break
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+        layers += 1
+        if _INTERNAL_PROTO_RE.search(cur):
+            return cur, layers, True, False
+    return cur, layers, False, bool(_ENCODED_PROTO_RE.search(cur))
+
+
+def _scrub_nested_encoded_component(raw: str, *, _depth: int = 0) -> tuple[bool, bool, str]:
+    decoded, layers, has_proto, over_encoded = _decode_for_nested_url(raw, 2)
+    if has_proto:
+        if _depth >= 4 or _UNSAFE_NESTED_URL_CHAR_RE.search(decoded):
+            return True, True, "[url_redacted]"
+        clean_dec = sanitize_urls_in_text(decoded, _depth=_depth + 1)
+        if clean_dec != decoded:
+            return True, True, _encode_layers(clean_dec, layers)
+        return True, False, raw
+    if over_encoded:
+        return True, True, "[url_redacted]"
+    return False, False, raw
+
+
+def _split_query_pairs(raw_query: str) -> list[str]:
+    from urllib.parse import unquote
+    raw_parts = raw_query.split("&")
+    merged: list[str] = []
+    i = 0
+    n = len(raw_parts)
+    while i < n:
+        cur = raw_parts[i]
+        eq = cur.find("=")
+        if eq > 0:
+            dec_k = unquote(cur[:eq]).strip()
+            raw_v = cur[eq + 1:]
+            if _SENSITIVE_QUERY_KEY_RE.match(dec_k):
+                open_tok = (
+                    '\\"'
+                    if raw_v.startswith('\\"')
+                    else "\\%22"
+                    if raw_v.startswith("\\%22")
+                    else '"'
+                    if raw_v.startswith('"')
+                    else "%22"
+                    if raw_v.startswith("%22")
+                    else ""
+                )
+                if open_tok and (len(raw_v) == len(open_tok) or not raw_v.endswith(open_tok)):
+                    j = i + 1
+                    while j < n and not raw_parts[j].endswith(open_tok):
+                        j += 1
+                    if j < n:
+                        cur = "&".join(raw_parts[i : j + 1])
+                        i = j
+        merged.append(cur)
+        i += 1
+    return merged
+
+
+def _scrub_nested_url_field(raw_field: str, *, _depth: int = 0) -> tuple[bool, str]:
+    if not raw_field:
+        return False, raw_field
+    if "%" in raw_field:
+        if "://" not in raw_field or _ENCODED_STRUCT_RE.search(raw_field):
+            comp_handled, comp_changed, comp_val = _scrub_nested_encoded_component(raw_field, _depth=_depth)
+            if comp_handled:
+                if comp_changed:
+                    return True, comp_val
+                if "://" not in raw_field:
+                    return False, raw_field
+        if "://" in raw_field:
+            if _depth >= 4:
+                return True, "[url_redacted]"
+            clean_v = sanitize_urls_in_text(raw_field, _depth=_depth + 1)
+            if clean_v != raw_field:
+                return True, clean_v
+    elif "://" in raw_field:
+        if _depth >= 4:
+            return True, "[url_redacted]"
+        clean_v = sanitize_urls_in_text(raw_field, _depth=_depth + 1)
+        if clean_v != raw_field:
+            return True, clean_v
+    return False, raw_field
+
+
+def _sanitize_query_string(raw_query: str, *, _depth: int = 0) -> tuple[bool, str]:
+    if not raw_query:
+        return False, raw_query
+    from urllib.parse import unquote
+    changed = False
+    out_parts: list[str] = []
+    for pair in _split_query_pairs(raw_query):
+        if not pair:
+            out_parts.append(pair)
+            continue
+        if "=" not in pair:
+            val_check = _decode_converge(pair, 2)
+            if _SENSITIVE_QUERY_VAL_RE.match(val_check.strip()):
+                changed = True
+                out_parts.append("REDACTED")
+            else:
+                p_changed, p_val = _scrub_nested_url_field(pair, _depth=_depth)
+                if p_changed:
+                    changed = True
+                out_parts.append(p_val)
+            continue
+        eq = pair.find("=")
+        if eq == 0:
+            raw_v = pair[1:]
+            val_check = _decode_converge(raw_v, 2)
+            if _SENSITIVE_QUERY_VAL_RE.match(val_check.strip()):
+                changed = True
+                out_parts.append("=REDACTED")
+            else:
+                v_changed, v_val = _scrub_nested_url_field(raw_v, _depth=_depth)
+                if v_changed:
+                    changed = True
+                    out_parts.append(f"={v_val}")
+                else:
+                    out_parts.append(pair)
+            continue
+        raw_k, raw_v = pair[:eq], pair[eq + 1:]
+        dec_k = unquote(raw_k).strip()
+        val_check = _decode_converge(raw_v, 2)
+        if _SENSITIVE_QUERY_KEY_RE.match(dec_k) or _SENSITIVE_QUERY_VAL_RE.match(val_check.strip()):
+            _, k_val = (
+                _scrub_nested_url_field(raw_k, _depth=_depth) if ("://" in raw_k or "%" in raw_k) else (False, raw_k)
+            )
+            changed = True
+            out_parts.append(f"{k_val}=REDACTED")
+            continue
+        enc_raw_k_needs_full = False
+        if "%" in raw_k and _ENCODED_PROTO_RE.search(raw_k) and _HIDDEN_PATH_QH_RE.search(raw_k):
+            dec_full_k = _decode_converge(raw_k, 2)
+            sep_pos = max(dec_full_k.rfind("?"), dec_full_k.rfind("#"), dec_full_k.rfind("&"))
+            enc_raw_k_needs_full = sep_pos >= 0 and "=" not in dec_full_k[sep_pos + 1:]
+        if ("://" in raw_k and ("?" in raw_k or "#" in raw_k)) or enc_raw_k_needs_full:
+            full_changed, full_val = _scrub_nested_url_field(pair, _depth=_depth)
+            if full_changed:
+                changed = True
+                out_parts.append(full_val)
+                continue
+        k_changed, k_val = (
+            _scrub_nested_url_field(raw_k, _depth=_depth) if ("://" in raw_k or "%" in raw_k) else (False, raw_k)
+        )
+        v_changed, v_val = _scrub_nested_url_field(raw_v, _depth=_depth)
+        if k_changed or v_changed:
+            changed = True
+            out_parts.append(f"{k_val}={v_val}")
+        else:
+            out_parts.append(pair)
+    return changed, "&".join(out_parts)
+
+
+def _is_sensitive_url_prefix(prefix: str) -> bool:
+    from urllib.parse import unquote
+    last_part = prefix.rsplit("&", 1)[-1]
+    if "=" not in last_part:
+        return False
+    raw_k, raw_v = last_part.split("=", 1)
+    return "://" in raw_v and bool(_SENSITIVE_QUERY_KEY_RE.match(unquote(raw_k).strip()))
+
+
+def _sanitize_hash_body(body: str, *, _depth: int = 0) -> tuple[bool, str]:
+    if not body:
+        return False, body
+    if "?" in body:
+        frag_prefix, frag_q = body.split("?", 1)
+        if _is_sensitive_url_prefix(frag_prefix):
+            return _sanitize_query_string(body, _depth=_depth)
+        if "=" in frag_prefix:
+            pf_changed, pf_val = _sanitize_query_string(frag_prefix, _depth=_depth)
+        elif "%" in frag_prefix:
+            pf_changed, pf_val = False, frag_prefix
+            handled = False
+            if "://" not in frag_prefix or _ENCODED_STRUCT_RE.search(frag_prefix):
+                comp_handled, comp_changed, comp_val = _scrub_nested_encoded_component(frag_prefix, _depth=_depth)
+                if comp_handled:
+                    handled = True
+                    if comp_changed:
+                        pf_changed, pf_val = True, comp_val
+            if (not handled or not pf_changed) and "://" in frag_prefix:
+                pf_val = "[url_redacted]" if _depth >= 4 else sanitize_urls_in_text(frag_prefix, _depth=_depth + 1)
+                pf_changed = pf_val != frag_prefix
+        elif "://" in frag_prefix:
+            pf_val = "[url_redacted]" if _depth >= 4 else sanitize_urls_in_text(frag_prefix, _depth=_depth + 1)
+            pf_changed = pf_val != frag_prefix
+        else:
+            pf_changed, pf_val = False, frag_prefix
+        q_changed, q_val = _sanitize_query_string(frag_q, _depth=_depth)
+        return (pf_changed or q_changed), f"{pf_val}?{q_val}"
+    if "=" in body:
+        return _sanitize_query_string(body, _depth=_depth)
+    if "%" in body:
+        if "://" not in body or _ENCODED_STRUCT_RE.search(body):
+            comp_handled, comp_changed, comp_val = _scrub_nested_encoded_component(body, _depth=_depth)
+            if comp_handled:
+                if comp_changed:
+                    return True, comp_val
+                if "://" not in body:
+                    return False, body
+    if "://" in body:
+        clean_b = "[url_redacted]" if _depth >= 4 else sanitize_urls_in_text(body, _depth=_depth + 1)
+        return (clean_b != body), clean_b
+    return False, body
+
+
+def _scrub_hidden_path_suffix(suffix: str, *, _depth: int = 0) -> str:
+    if _depth >= 4 or _OVER_ENCODED_QH_RE.search(suffix):
+        return "[url_redacted]"
+    from urllib.parse import unquote
+    dec_suffix = unquote(suffix)
+    if _UNSAFE_NESTED_URL_CHAR_RE.search(dec_suffix):
+        return "[url_redacted]"
+    if dec_suffix.startswith("?"):
+        h_pos = dec_suffix.find("#")
+        if h_pos >= 0:
+            _, q_val = _sanitize_query_string(dec_suffix[1:h_pos], _depth=_depth + 1)
+            _, h_val = _sanitize_hash_body(dec_suffix[h_pos + 1:], _depth=_depth + 1)
+            clean_dec = f"?{q_val}#{h_val}"
+        else:
+            _, q_val = _sanitize_query_string(dec_suffix[1:], _depth=_depth + 1)
+            clean_dec = f"?{q_val}"
+        if clean_dec != dec_suffix:
+            return _encode_layers(clean_dec, 1)
+    elif dec_suffix.startswith("#"):
+        _, h_val = _sanitize_hash_body(dec_suffix[1:], _depth=_depth + 1)
+        clean_dec = f"#{h_val}"
+        if clean_dec != dec_suffix:
+            return _encode_layers(clean_dec, 1)
+    return suffix
+
+
+def _scrub_cross_segment_encoded_path(p: str, handled_segs: set[int], *, _depth: int = 0) -> str:
+    if "%" not in p:
+        return p
+    check_path = (
+        "/".join("[seg_ok]" if idx in handled_segs else s for idx, s in enumerate(p.split("/")))
+        if handled_segs
+        else p
+    )
+    if "%" not in check_path:
+        return p
+    dec_check, _, has_proto, over_encoded = _decode_for_nested_url(check_path, 2)
+    if has_proto:
+        if _depth >= 4 or _UNSAFE_NESTED_URL_CHAR_RE.search(dec_check):
+            return "/[url_redacted]"
+        dec_orig, _, orig_has_proto, _ = _decode_for_nested_url(p, 2)
+        if not orig_has_proto or _UNSAFE_NESTED_URL_CHAR_RE.search(dec_orig):
+            return "/[url_redacted]"
+        clean_whole = sanitize_urls_in_text(dec_orig, _depth=_depth + 1)
+        if clean_whole != dec_orig:
+            return clean_whole.replace("?", "%3F").replace("#", "%23")
+    elif over_encoded:
+        return "/[url_redacted]"
+    return p
+
+
+def _sanitize_embedded_path_urls(path: str, *, _depth: int = 0) -> tuple[bool, str]:
+    if "://" not in path and "%" not in path:
+        return False, path
+    out_path = path
+    handled_segs: set[int] = set()
+    early_hidden_split = -1
+    if "%" in out_path:
+        segs = out_path.split("/")
+        seg_changed = False
+        char_off = 0
+        for i, seg in enumerate(segs):
+            if seg and "%" in seg:
+                hm = _HIDDEN_PATH_QH_RE.search(seg)
+                p_off = _first_proto_offset(seg)
+                if hm is not None and (p_off < 0 or hm.start() < p_off):
+                    early_hidden_split = char_off + hm.start()
+                    break
+                comp_handled, comp_changed, comp_val = _scrub_nested_encoded_component(seg, _depth=_depth)
+                if comp_handled:
+                    handled_segs.add(i)
+                    if comp_changed:
+                        segs[i] = comp_val
+                        seg_changed = True
+            char_off += len(segs[i]) + 1
+        if seg_changed:
+            out_path = "/".join(segs)
+    lit_m = _INTERNAL_PROTO_RE.search(out_path)
+    lit_proto_off = lit_m.start() if lit_m is not None else -1
+    if early_hidden_split >= 0 and (lit_proto_off < 0 or early_hidden_split < lit_proto_off):
+        prefix = _scrub_cross_segment_encoded_path(out_path[:early_hidden_split], handled_segs, _depth=_depth)
+        clean_suffix = _scrub_hidden_path_suffix(out_path[early_hidden_split:], _depth=_depth)
+        rebuilt_path = f"{prefix}{clean_suffix}"
+        return (rebuilt_path != path), rebuilt_path
+    if "://" in out_path:
+        if _depth >= 4:
+            out_path = _AMBIGUOUS_PATH_PROTO_TAIL_RE.sub("[url_redacted]", out_path)
+        else:
+            if "%" in out_path and _ENCODED_STRUCT_RE.search(out_path):
+                dec_whole, _, has_proto, _ = _decode_for_nested_url(out_path, 2)
+                if has_proto:
+                    if _UNSAFE_NESTED_URL_CHAR_RE.search(dec_whole):
+                        out_path = _AMBIGUOUS_PATH_PROTO_TAIL_RE.sub("[url_redacted]", out_path)
+                    else:
+                        clean_whole = sanitize_urls_in_text(dec_whole, _depth=_depth + 1)
+                        if clean_whole != dec_whole:
+                            out_path = clean_whole.replace("?", "%3F").replace("#", "%23")
+                        else:
+                            out_path = sanitize_urls_in_text(out_path, _depth=_depth + 1)
+                else:
+                    out_path = sanitize_urls_in_text(out_path, _depth=_depth + 1)
+            else:
+                out_path = sanitize_urls_in_text(out_path, _depth=_depth + 1)
+            if _AMBIGUOUS_PATH_USERINFO_RE.search(out_path):
+                out_path = _AMBIGUOUS_PATH_PROTO_TAIL_RE.sub("[url_redacted]", out_path)
+    elif "%" in out_path:
+        out_path = _scrub_cross_segment_encoded_path(out_path, handled_segs, _depth=_depth)
+    if "%" in out_path:
+        segs = out_path.split("/")
+        char_off = 0
+        split_idx = -1
+        for i, seg in enumerate(segs):
+            if i not in handled_segs and "%" in seg:
+                hm = _HIDDEN_PATH_QH_RE.search(seg)
+                if hm is not None:
+                    split_idx = char_off + hm.start()
+                    break
+            char_off += len(seg) + 1
+        if split_idx >= 0:
+            out_path = f"{out_path[:split_idx]}{_scrub_hidden_path_suffix(out_path[split_idx:], _depth=_depth)}"
+    return (out_path != path), out_path
+
+
+def _sanitize_malformed_url_fallback(trimmed: str, *, _depth: int = 0) -> str:
+    """Conservative exception-free URL scrubber when urlparse/port parsing fails.
+    Never returns an unparsed scheme://... string verbatim."""
+    m = re.match(r"^((?:https?|wss?|ftp)://)([^/?#]+)(.*)$", trimmed, re.I)
+    if not m:
+        return "[url_redacted]"
+    scheme_prefix, authority, rest = m.group(1), m.group(2), m.group(3) or ""
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if not authority or authority.startswith(":"):
+        return "[url_redacted]"
+    h_pos = rest.find("#")
+    before_hash = rest[:h_pos] if h_pos >= 0 else rest
+    hash_part = rest[h_pos + 1:] if h_pos >= 0 else ""
+    q_pos = before_hash.find("?")
+    path_part = before_hash[:q_pos] if q_pos >= 0 else before_hash
+    _, path_part = _sanitize_embedded_path_urls(path_part, _depth=_depth)
+    query_suffix = ""
+    if q_pos >= 0:
+        _, q_val = _sanitize_query_string(before_hash[q_pos + 1:], _depth=_depth)
+        query_suffix = f"?{q_val}"
+    if hash_part:
+        _, hash_part = _sanitize_hash_body(hash_part, _depth=_depth)
+    hash_suffix = f"#{hash_part}" if h_pos >= 0 else ""
+    return f"{scheme_prefix}{authority}{path_part}{query_suffix}{hash_suffix}"
+
+
+def _sanitize_single_url(raw_url: str, *, _depth: int = 0) -> str:
+    trimmed = raw_url.strip()
+    if not trimmed or not re.match(r"^(?:https?|wss?|ftp)://", trimmed, re.I):
+        return raw_url
+    try:
+        parsed = urlparse(trimmed)
+        scheme = (parsed.scheme or "").lower()
+        host = parsed.hostname or ""
+    except Exception:
+        return _sanitize_malformed_url_fallback(trimmed, _depth=_depth)
+    if scheme not in ("http", "https", "ws", "wss", "ftp") or not host:
+        return _sanitize_malformed_url_fallback(trimmed, _depth=_depth)
+    changed = bool(parsed.username or parsed.password)
+    if ":" in host and not host.startswith("["):
+        host_fmt = f"[{host}]"
+    else:
+        host_fmt = host
+    try:
+        port_val = parsed.port
+        authority = f"{host_fmt}:{port_val}" if port_val else host_fmt
+    except ValueError:
+        raw_netloc = parsed.netloc or host_fmt
+        if "@" in raw_netloc:
+            raw_netloc = raw_netloc.rsplit("@", 1)[1]
+            changed = True
+        authority = raw_netloc
+    path = parsed.path or ""
+    p_changed, path = _sanitize_embedded_path_urls(path, _depth=_depth)
+    if p_changed:
+        changed = True
+    clean_query = parsed.query
+    if parsed.query:
+        q_changed, q_val = _sanitize_query_string(parsed.query, _depth=_depth)
+        if q_changed:
+            clean_query = q_val
+            changed = True
+    clean_frag = parsed.fragment
+    if parsed.fragment:
+        f_changed, f_val = _sanitize_hash_body(parsed.fragment, _depth=_depth)
+        if f_changed:
+            clean_frag = f_val
+            changed = True
+    if not changed:
+        return raw_url
+    rebuilt = f"{scheme}://{authority}{path}"
+    if clean_query:
+        rebuilt += f"?{clean_query}"
+    if clean_frag:
+        rebuilt += f"#{clean_frag}"
+    return rebuilt
+
+
+def _peel_wrapper_trail(seg: str, lead_ch: str) -> tuple[str, str]:
+    rx = _WRAPPER_TRAIL_RES.get(lead_ch)
+    if rx is None or not seg:
+        return seg, ""
+    tm = rx.search(seg)
+    if tm is None:
+        return seg, ""
+    return seg[: tm.start()], tm.group(0)
+
+
+def _is_blocked_split_in_param_value(chunk: str, seg_start: int, split_pos: int, lead_ch: str) -> bool:
+    """Prevent splitting inside a query/hash parameter value (e.g. `?token=(https://files.test/PRIVATE)&ok=1`),
+    while preserving explicit list separators between adjacent URLs (`url1,url2`, `'url1','url2'`)."""
+    prefix = chunk[seg_start:split_pos]
+    if "?" not in prefix and "#" not in prefix:
+        return False
+    p_start = max(prefix.rfind("?"), prefix.rfind("#"), prefix.rfind("&"))
+    active_param = prefix[p_start + 1:]
+    eq_idx = active_param.find("=")
+    if eq_idx <= 0:
+        return False
+    val_prefix = active_param[eq_idx + 1:]
+    prev_ch = chunk[split_pos - 1]
+    if lead_ch == "'" and _OUTER_SQUOTE_LIST_SEP_RE.search(val_prefix):
+        return False
+    outer_close = ")" if lead_ch == "(" else "]" if lead_ch == "[" else "}" if lead_ch == "{" else ""
+    depth_b = 0
+    for c in val_prefix:
+        if c in ("(", "[", "{"):
+            depth_b += 1
+        elif c in (")", "]", "}"):
+            if depth_b > 0:
+                depth_b -= 1
+            elif outer_close and c == outer_close:
+                return False
+    if prev_ch in ("(", "[", "{", "'", '"'):
+        return True
+    if lead_ch != "'" and val_prefix.startswith("'") and (val_prefix.count("'") % 2 == 1):
+        return True
+    if lead_ch != '"' and val_prefix.startswith('"') and (val_prefix.count('"') % 2 == 1):
+        return True
+    if val_prefix.startswith('\\"') and (val_prefix.count('\\"') % 2 == 1):
+        return True
+    return depth_b > 0
+
+
+def _ends_with_sensitive_param_eq(prefix: str) -> bool:
+    p = prefix
+    if "\\u00" in p:
+        ok, norm_p, _ = _normalize_json_escapes_in_chunk(p)
+        if not ok:
+            return False
+        p = norm_p
+    if not p.endswith("=") or ("?" not in p and "#" not in p):
+        return False
+    from urllib.parse import unquote
+    p_start = max(p.rfind("?"), p.rfind("#"), p.rfind("&"))
+    raw_k = p[p_start + 1 : -1]
+    return bool(raw_k) and bool(_SENSITIVE_QUERY_KEY_RE.match(unquote(raw_k).strip()))
+
+
+def _is_escaped_at(raw: str, pos: int) -> bool:
+    bs = 0
+    i = pos - 1
+    while i >= 0 and raw[i] == "\\":
+        bs += 1
+        i -= 1
+    return (bs % 2) == 1
+
+
+def _scan_unclosed_sensitive_quote_end(raw: str, start_pos: int, outer_close: str) -> int:
+    n = len(raw)
+    k = start_pos
+    while k < n:
+        c = raw[k]
+        if c.isspace() or c in "<>&#,}]":
+            break
+        if outer_close and c == outer_close:
+            break
+        if c == '"' and not _is_escaped_at(raw, k):
+            break
+        k += 1
+    return k
+
+
+def _scan_url_chunk_end(raw: str, start: int, lead_ch: str) -> int:
+    n = len(raw)
+    pos = start
+    while pos < n and not raw[pos].isspace() and raw[pos] not in '"<>':
+        pos += 1
+    outer_close = (
+        ")" if lead_ch == "(" else "]" if lead_ch == "[" else "}" if lead_ch == "{" else "'" if lead_ch == "'" else ""
+    )
+    while pos < n and raw[pos] == '"':
+        if _is_escaped_at(raw, pos):
+            if lead_ch == '"':
+                pos += 1
+                while pos < n and not raw[pos].isspace() and raw[pos] not in '"<>':
+                    pos += 1
+                continue
+            if not _ends_with_sensitive_param_eq(raw[start : pos - 1]):
+                break
+            close_pos = raw.find('"', pos + 1)
+            if close_pos >= 0 and not _is_escaped_at(raw, close_pos):
+                inner_unesc = raw[pos + 1 : close_pos]
+                if not any(c.isspace() or c in "<>" for c in inner_unesc):
+                    pos = close_pos
+                else:
+                    unclosed_end = _scan_unclosed_sensitive_quote_end(raw, pos + 1, outer_close)
+                    if unclosed_end > pos + 1:
+                        pos = unclosed_end
+                break
+            paired_ok = False
+            if close_pos >= 0:
+                inner = raw[pos + 1 : close_pos - 1]
+                after_ch = raw[close_pos + 1] if (close_pos + 1) < n else ""
+                valid_after = (
+                    after_ch == ""
+                    or after_ch in ("&", "#", '"')
+                    or after_ch.isspace()
+                    or (outer_close != "" and after_ch == outer_close)
+                )
+                if not any(c.isspace() or c in "<>" for c in inner) and valid_after:
+                    paired_ok = True
+                    pos = close_pos + 1
+                    while pos < n and not raw[pos].isspace() and raw[pos] not in '"<>':
+                        pos += 1
+            if paired_ok:
+                continue
+            unclosed_end = _scan_unclosed_sensitive_quote_end(raw, pos + 1, outer_close)
+            if unclosed_end > pos + 1:
+                pos = unclosed_end
+                if pos < n and raw[pos] in ("&", "#"):
+                    while pos < n and not raw[pos].isspace() and raw[pos] not in '"<>':
+                        pos += 1
+                    continue
+            break
+        if lead_ch == '"':
+            break
+        if not _ends_with_sensitive_param_eq(raw[start:pos]):
+            break
+        close_pos = raw.find('"', pos + 1)
+        paired_ok = False
+        if close_pos >= 0:
+            inner = raw[pos + 1 : close_pos]
+            after_ch = raw[close_pos + 1] if (close_pos + 1) < n else ""
+            valid_after = (
+                after_ch == ""
+                or after_ch in ("&", "#")
+                or after_ch.isspace()
+                or (outer_close != "" and after_ch == outer_close)
+            )
+            if not any(c.isspace() or c in "<>" for c in inner) and valid_after:
+                paired_ok = True
+                pos = close_pos + 1
+                while pos < n and not raw[pos].isspace() and raw[pos] not in '"<>':
+                    pos += 1
+        if paired_ok:
+            continue
+        unclosed_end = _scan_unclosed_sensitive_quote_end(raw, pos + 1, outer_close)
+        if unclosed_end > pos + 1:
+            pos = unclosed_end
+            if pos < n and raw[pos] in ("&", "#"):
+                while pos < n and not raw[pos].isspace() and raw[pos] not in '"<>':
+                    pos += 1
+                continue
+        break
+    return pos
+
+
+def _reject_json_constant(_val: str) -> Any:
+    raise ValueError("Non-standard JSON constant")
+
+
+def _try_sanitize_json_text(raw: str, *, _depth: int = 0, _json_depth: int = 0) -> Optional[str]:
+    if _json_depth >= 2 or len(raw.encode("utf-8", errors="replace")) > 262144:
+        return None
+    trimmed = raw.strip()
+    is_obj = trimmed.startswith("{") and trimmed.endswith("}")
+    is_arr = trimmed.startswith("[") and trimmed.endswith("]")
+    if not (is_obj or is_arr):
+        return None
+    try:
+        parsed = json.loads(trimmed, parse_constant=_reject_json_constant)
+    except Exception:
+        return None
+    if not isinstance(parsed, (dict, list)):
+        return None
+    changed = False
+    visited = 1
+    stack: list[tuple[Any, int]] = [(parsed, 0)]
+    while stack:
+        node, d = stack.pop()
+        if d > 32:
+            return None
+        if isinstance(node, list):
+            for i, item in enumerate(node):
+                visited += 1
+                if visited > 10000:
+                    return None
+                if isinstance(item, str):
+                    if _may_contain_url(item):
+                        clean = sanitize_urls_in_text(item, _depth=_depth, _json_depth=_json_depth + 1)
+                        if clean != item:
+                            node[i] = clean
+                            changed = True
+                elif isinstance(item, float) and not math.isfinite(item):
+                    node[i] = None
+                    changed = True
+                elif isinstance(item, (dict, list)):
+                    if d + 1 > 32:
+                        return None
+                    stack.append((item, d + 1))
+        else:
+            key_renamed = False
+            rebuilt_items: list[tuple[str, Any]] = []
+            for k, val in list(node.items()):
+                visited += 1
+                if visited > 10000:
+                    return None
+                nk = k
+                if isinstance(k, str) and _may_contain_url(k):
+                    ck = sanitize_urls_in_text(k, _depth=_depth, _json_depth=_json_depth + 1)
+                    if ck != k:
+                        nk = ck
+                        key_renamed = True
+                        changed = True
+                nv = val
+                if isinstance(val, str):
+                    if _may_contain_url(val):
+                        cv = sanitize_urls_in_text(val, _depth=_depth, _json_depth=_json_depth + 1)
+                        if cv != val:
+                            nv = cv
+                            changed = True
+                elif isinstance(val, float) and not math.isfinite(val):
+                    nv = None
+                    changed = True
+                elif isinstance(val, (dict, list)):
+                    if d + 1 > 32:
+                        return None
+                    stack.append((val, d + 1))
+                rebuilt_items.append((nk, nv))
+            if key_renamed:
+                node.clear()
+                for nk, nv in rebuilt_items:
+                    node[nk] = nv
+            else:
+                for nk, nv in rebuilt_items:
+                    if node[nk] is not nv:
+                        node[nk] = nv
+    if not changed:
+        return raw
+    try:
+        serialized = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except Exception:
+        return None
+    lead_ws = raw[: raw.find(trimmed[0])]
+    trail_ws = raw[raw.rfind(trimmed[-1]) + 1 :]
+    return f"{lead_ws}{serialized}{trail_ws}"
+
+
+def _scrub_url_chunk(chunk: str, lead_before_chunk: str, *, _depth: int = 0) -> str:
+    # Split adjacent spaceless URLs ONLY when a subsequent protocol immediately follows an explicit
+    # separator outside an active parameter value's brackets/quotes (so `?token=(https://files.test/PRIVATE)&ok=1`
+    # stays intact -> `?token=REDACTED&ok=1` while `https://a.test/,https://o'neil:p@...` still splits cleanly!).
+    splits: list[int] = []
+    cur_seg_start = 0
+    cur_lead_ch = lead_before_chunk
+    for pm in _INTERNAL_PROTO_RE.finditer(chunk):
+        pos = pm.start()
+        if (
+            pos > 0
+            and chunk[pos - 1] in _URL_SPLIT_SEP_CHARS
+            and not _is_blocked_split_in_param_value(chunk, cur_seg_start, pos, cur_lead_ch)
+        ):
+            splits.append(pos)
+            cur_seg_start = pos
+            cur_lead_ch = chunk[pos - 1]
+    if not splits:
+        url_part, trail = _peel_wrapper_trail(chunk, lead_before_chunk)
+        return _sanitize_single_url(url_part, _depth=_depth) + trail
+
+    parts: list[str] = []
+    seg_start = 0
+    lead_ch = lead_before_chunk
+    for i in range(len(splits) + 1):
+        raw_end = splits[i] if i < len(splits) else len(chunk)
+        seg_end = raw_end
+        sep = ""
+        if i < len(splits):
+            cut = raw_end
+            min_end = seg_start + 8
+            while cut > min_end and chunk[cut - 1] in _SEP_PEEL_CHARS:
+                cut -= 1
+            seg_end = cut
+            sep = chunk[cut:raw_end]
+        seg = chunk[seg_start:seg_end]
+        url_part, trail = _peel_wrapper_trail(seg, lead_ch)
+        parts.append(_sanitize_single_url(url_part, _depth=_depth) + trail + sep)
+        seg_start = raw_end
+        lead_ch = chunk[raw_end - 1] if raw_end > 0 else ""
+    return "".join(parts)
+
+
+def sanitize_urls_in_text(raw_text: Any, *, _depth: int = 0, _json_depth: int = 0) -> str:
+    """Unified URL scanner & sanitizer for both free text and URL-typed fields."""
+    if not isinstance(raw_text, str):
+        return str(raw_text or "")
+    if not _may_contain_url(raw_text):
+        return raw_text
+    json_out = _try_sanitize_json_text(raw_text, _depth=_depth, _json_depth=_json_depth)
+    if json_out is not None:
+        return json_out
+    out: list[str] = []
+    cursor = 0
+    for m in _PROTO_OR_ESCAPED_RE.finditer(raw_text):
+        start = m.start()
+        if start < cursor:
+            continue
+        lead_ch = raw_text[start - 1] if start > 0 else ""
+        end = _scan_url_chunk_end(raw_text, start, lead_ch)
+        raw_chunk = raw_text[start:end]
+        norm_ok, norm_val, was_escaped = _normalize_json_escapes_in_chunk(raw_chunk)
+        scrubbed = _scrub_url_chunk(norm_val, lead_ch, _depth=_depth) if norm_ok else "[url_redacted]"
+        if was_escaped and lead_ch == '"' and _UNESCAPED_DQUOTE_RE.search(scrubbed):
+            scrubbed = "[url_redacted]"
+        out.append(raw_text[cursor:start])
+        out.append(scrubbed)
+        cursor = end
+    if cursor == 0:
+        return raw_text
+    out.append(raw_text[cursor:])
+    return "".join(out)
+
+
+def sanitize_sensitive_url(raw_url: Any) -> str:
+    """Unified entry point matching JS `sanitizeSensitiveUrl` (handles single URL, embedded URL,
+    comma/quote-adjacent URLs, and nested query/hash URLs identically)."""
+    if not isinstance(raw_url, str):
+        return str(raw_url or "")
+    return sanitize_urls_in_text(raw_url)
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int = 65_536) -> tuple[str, bool]:
+    """Truncate text by UTF-8 byte length; returns (bounded_text, was_truncated)."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text, False
+    return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+
+
+_MAX_VALUE_SANITIZE_DEPTH = 32
+_MAX_VALUE_SANITIZE_NODES = 10_000
+
+
+def _sanitize_value_urls(value: Any) -> Any:
+    """Iteratively sanitize embedded URLs in arbitrary JSON-like structures (e.g. evaluate.value).
+    Hard tree-wide node budget invariant via slot pre-deduction: total materialized nodes in the
+    returned tree (root + all containers + all scalars + all '[truncated]'/'[circular]') is ALWAYS
+    strictly <= `_MAX_VALUE_SANITIZE_NODES` (10,000)."""
+    if isinstance(value, str):
+        return sanitize_urls_in_text(value)
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+
+    ancestors: set[int] = set()
+    root_holder: list[Any] = [None]
+    # Root slot is pre-deducted (1 node); every slot added to any container deducts 1 from `remaining`.
+    remaining = _MAX_VALUE_SANITIZE_NODES - 1
+    stack: list[tuple[Any, ...]] = [("enter", value, root_holder, 0, 0)]
+
+    while stack:
+        frame = stack.pop()
+        if frame[0] == "exit":
+            ancestors.discard(frame[1])
+            continue
+        _, src, parent, key_or_idx, depth = frame
+        # `parent[key_or_idx]` is ALREADY pre-paid in `remaining`. Replacing it in-place adds 0 nodes.
+        if isinstance(src, str):
+            parent[key_or_idx] = sanitize_urls_in_text(src)
+            continue
+        if not isinstance(src, (dict, list, tuple)):
+            parent[key_or_idx] = src
+            continue
+        src_id = id(src)
+        if src_id in ancestors:
+            parent[key_or_idx] = "[circular]"
+            continue
+        if depth >= _MAX_VALUE_SANITIZE_DEPTH:
+            parent[key_or_idx] = "[truncated]"
+            continue
+
+        if isinstance(src, (list, tuple)):
+            n = len(src)
+            if n == 0:
+                parent[key_or_idx] = []
+                continue
+            if remaining <= 0:
+                # Replace pre-paid placeholder slot in-place with "[truncated]" (0 new nodes!).
+                parent[key_or_idx] = "[truncated]"
+                continue
+            ancestors.add(src_id)
+            stack.append(("exit", src_id))
+            truncated = n > remaining
+            take = max(0, remaining - 1) if truncated else n
+            slots = take + (1 if truncated else 0)
+            remaining -= slots
+            arr_out: list[Any] = [None] * slots
+            parent[key_or_idx] = arr_out
+            child_frames: list[tuple[Any, ...]] = []
+            for i in range(take):
+                item = src[i]
+                if isinstance(item, str):
+                    arr_out[i] = sanitize_urls_in_text(item)
+                elif isinstance(item, (dict, list, tuple)):
+                    child_frames.append(("enter", item, arr_out, i, depth + 1))
+                else:
+                    arr_out[i] = item
+            if truncated:
+                arr_out[take] = "[truncated]"
+            for cf in reversed(child_frames):
+                stack.append(cf)
+        else:
+            if len(src) == 0:
+                parent[key_or_idx] = {}
+                continue
+            if remaining <= 0:
+                # Replace pre-paid placeholder slot in-place with "[truncated]" (0 new nodes!).
+                parent[key_or_idx] = "[truncated]"
+                continue
+            ancestors.add(src_id)
+            stack.append(("exit", src_id))
+            obj_out: dict[Any, Any] = {}
+            parent[key_or_idx] = obj_out
+            child_frames = []
+
+            def _commit_kv(k_raw: Any, v_raw: Any) -> None:
+                clean_k = sanitize_urls_in_text(k_raw) if isinstance(k_raw, str) else k_raw
+                if isinstance(v_raw, str):
+                    obj_out[clean_k] = (
+                        sanitize_sensitive_url(v_raw)
+                        if clean_k in ("url", "matchedUrl", "href")
+                        else sanitize_urls_in_text(v_raw)
+                    )
+                elif isinstance(v_raw, (dict, list, tuple)):
+                    obj_out[clean_k] = None
+                    child_frames.append(("enter", v_raw, obj_out, clean_k, depth + 1))
+                else:
+                    obj_out[clean_k] = v_raw
+
+            pending: tuple[Any, Any] | None = None
+            for k, v in src.items():
+                if pending is None:
+                    pending = (k, v)
+                    continue
+                if remaining <= 1:
+                    obj_out["__truncated__"] = "[truncated]"
+                    remaining -= 1
+                    pending = None
+                    break
+                remaining -= 1
+                _commit_kv(pending[0], pending[1])
+                pending = (k, v)
+            if pending is not None:
+                if remaining >= 1:
+                    remaining -= 1
+                    _commit_kv(pending[0], pending[1])
+                else:
+                    parent[key_or_idx] = "[truncated]"
+                    child_frames.clear()
+            for cf in reversed(child_frames):
+                stack.append(cf)
+    return root_holder[0]
+
+
+def _collect_raw_error_text(err: Any) -> tuple[str, bool]:
+    """Collect full raw exception text (and __cause__) for host-side secret gate; returns (text, unreadable)."""
+    if err is None:
+        return "", False
+    parts: list[str] = []
+    try:
+        s = str(err)
+        if s:
+            parts.append(s)
+    except Exception:
+        return "", True
+    cause = getattr(err, "__cause__", None)
+    if cause is not None and cause is not err:
+        try:
+            cs = str(cause)
+            if cs and cs not in parts:
+                parts.append(cs)
+        except Exception:
+            return "\n".join(parts), True
+    return "\n".join(parts), False
+_SENSITIVE_ERROR_RE = re.compile(
+    r"密码|口令|验证码|校验码|动态码|密钥|银行卡|身份证|住址|私钥"
+    r"|password|passcode|cookie|authorization"
+    r"|\b(?:otp|pin|token|secret|bearer)\b"
+    r"|api[_ -]?key|access[_ -]?token"
+    r"|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]+",
+    re.I,
+)
+
+
+def _normalize_trusted_timeout_ms(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if not math.isfinite(val):
+        return None
+    iv = int(round(val))
+    if MIN_TRUSTED_TIMEOUT_MS <= iv <= MAX_TRUSTED_TIMEOUT_MS:
+        return iv
+    return None
+
+
+def _is_pointer_intercepted_error(err: Any) -> bool:
+    return "intercepts pointer events" in str(err or "").lower()
+
+
+def _is_real_timeout_exception(err: Any) -> bool:
+    """Return True ONLY for genuine timeout exception types (Python/asyncio/Playwright TimeoutError)."""
+    if err is None:
+        return False
+    if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    for cls in type(err).__mro__:
+        if cls.__name__ == "TimeoutError":
+            mod = str(getattr(cls, "__module__", "") or "")
+            if mod in ("builtins", "asyncio", "asyncio.exceptions", "concurrent.futures._base") or mod.startswith("playwright"):
+                return True
+    return False
+
+
+def _is_sensitive_raw_error(err: Any) -> bool:
+    """Check sensitive/secret patterns on the full raw exception BEFORE any rewrite or truncation."""
+    if err is None:
+        return False
+    try:
+        raw = str(err)
+    except Exception:
+        return True  # Undecidable -> conservatively suppress.
+    if raw and _SENSITIVE_ERROR_RE.search(raw):
+        return True
+    cause = getattr(err, "__cause__", None)
+    if cause is not None and cause is not err:
+        try:
+            cause_raw = str(cause)
+        except Exception:
+            return True
+        if cause_raw and _SENSITIVE_ERROR_RE.search(cause_raw):
+            return True
+    return False
+
+
+def _is_timeout_error(err: Any) -> bool:
+    return _is_real_timeout_exception(err)
+
+
+def _deadline_remaining_ms(deadline: float | None, *, cap_ms: int | None = None) -> int:
+    """Return remaining integer ms before monotonic deadline (<= 0 when exhausted; never returns 0 to Playwright)."""
+    if deadline is None:
+        return cap_ms if cap_ms is not None else 0
+    rem_s = deadline - time.monotonic()
+    if rem_s <= 0:
+        return 0
+    rem = int(math.ceil(rem_s * 1000.0))
+    if cap_ms is not None:
+        rem = min(rem, cap_ms)
+    return max(0, rem)
+
+
+def _safe_blocker_label(tag: Any, role: Any) -> str:
+    clean_tag = str(tag or "").strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,23}", clean_tag):
+        clean_tag = ""
+    clean_role = str(role or "").strip().lower()
+    if clean_role not in _SAFE_BLOCKER_ROLES:
+        clean_role = ""
+    if clean_tag and clean_role:
+        return f'<{clean_tag} role="{clean_role}">'
+    if clean_tag:
+        return f"<{clean_tag}>"
+    return ""
+
+
+def _format_pointer_intercepted_message(category: str, blocker_tag: str = "", blocker_role: str = "") -> str:
+    label = _safe_blocker_label(blocker_tag, blocker_role)
+    subject = f" {label}" if label else ""
+    if category == "pointer_intercepted_modal":
+        return (
+            f"Blocked by modal/overlay{subject} (intercepts pointer events). "
+            "Press Escape, select an option inside the popup, or close the modal/overlay first."
+        )
+    if category == "pointer_intercepted_non_modal":
+        return (
+            f"Blocked by non-modal container/element{subject} (intercepts pointer events). "
+            "未发现弹窗，建议先检查溢出菜单、滚动容器或 hover 展开，或先用 snapshot 确认实际可点击目标。"
+        )
+    return (
+        f"Blocked by overlapping element{subject} (intercepts pointer events). "
+        "暂无法确认遮挡来源，请先用 snapshot 检查当前页面布局或可见遮挡后再尝试。"
+    )
+
+
+def _compute_internal_page_key(tab_id: str, raw_url: str, doc_id: str = "") -> str:
+    """Compute an opaque hash key for (stable tab_id + canonical origin/port/path/SPA route).
+
+    Distinguishes dev/test hosts, ports, paths, and SPA hash routes without persisting raw URLs or query params.
+    """
+    tid = str(tab_id or "").strip()
+    url = str(raw_url or "").strip()
+    if not tid and not url:
+        return ""
+    canon_loc = ""
+    if url:
+        try:
+            parsed = urlparse(url)
+            scheme = (parsed.scheme or "").lower()
+            if scheme in ("http", "https"):
+                host = (parsed.hostname or "").lower()
+                if host:
+                    port = parsed.port or (443 if scheme == "https" else 80)
+                    path = parsed.path or "/"
+                    if len(path) > 1:
+                        path = path.rstrip("/") or "/"
+                    spa_route = ""
+                    frag = (parsed.fragment or "").strip()
+                    if frag.startswith(("/", "!/")):
+                        route = frag[1:] if frag.startswith("!") else frag
+                        route = route.split("?", 1)[0].split("&", 1)[0].strip()
+                        if route and "=" not in route:
+                            if len(route) > 1:
+                                route = route.rstrip("/") or "/"
+                            spa_route = f"#{route[:160]}"
+                    canon_loc = f"{scheme}://{host}:{port}{path}{spa_route}"
+            elif scheme in ("about", "chrome", "file"):
+                canon_loc = f"{scheme}:{parsed.path or ''}"
+            elif scheme in ("data", "blob"):
+                canon_loc = f"{scheme}:{doc_id or 'opaque'}"
+        except Exception:
+            canon_loc = ""
+    if not canon_loc:
+        if not tid:
+            return ""
+        canon_loc = f"opaque:{doc_id or 'unknown'}"
+    digest = hashlib.sha256(f"{tid}|{canon_loc}".encode("utf-8")).hexdigest()[:24]
+    return f"pk_{digest}"
+
+
+class _StructuredBrowserError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_category: str = "",
+        timeout_ms: int | None = None,
+        click_strategy: str = "",
+        blocker_tag: str = "",
+        blocker_role: str = "",
+        page_key: str = "",
+        error_sensitive: bool = False,
+    ):
+        super().__init__(message)
+        self.error_category = error_category if error_category in _STRUCTURED_ERROR_CATEGORIES else ""
+        self.error_sensitive = bool(error_sensitive)
+        self.timeout_ms = None if self.error_sensitive else _normalize_trusted_timeout_ms(timeout_ms)
+        self.click_strategy = click_strategy
+        self.blocker_tag = blocker_tag
+        self.blocker_role = blocker_role
+        self.page_key = page_key
 
 
 def _upload_paths(args: dict[str, Any]) -> list[str]:
@@ -877,7 +3182,8 @@ def _format_frame_url_summary(raw_url: Any, max_len: int = 80) -> str:
 
 
 def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
-    lines = [f"Page: {title or '(untitled)'} | {url}"]
+    safe_url = sanitize_sensitive_url(url)
+    lines = [f"Page: {title or '(untitled)'} | {safe_url}"]
     elems = data.get("elements") or []
     lines.append(f"Interactive elements ({len(elems)}):")
     for item in elems:
@@ -895,7 +3201,7 @@ def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
         if item.get("disabled") is True:
             attrs.append("disabled")
         if item.get("href"):
-            attrs.append(f'href="{item["href"]}"')
+            attrs.append(f'href="{sanitize_sensitive_url(item["href"])}"')
         attr_str = (" " + " ".join(attrs)) if attrs else ""
         r = item.get("rect") or {}
         cx = int(r.get("x", 0)) + int(r.get("w", 0)) // 2
@@ -910,7 +3216,10 @@ def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
     return "\n".join(lines)
 
 
-PAGE_CRASHED_ERROR_RE = re.compile(r"page\s+crashed|target\s+crashed|\bcrashed\b", re.I)
+PAGE_CRASHED_ERROR_RE = re.compile(
+    r"page\s+crashed|target\s+crashed|renderer(?:\s+process)?\s+crashed|tab\s+crashed",
+    re.I,
+)
 
 
 def _is_page_crashed_error(err: Any) -> bool:
@@ -929,17 +3238,15 @@ def _is_page_target_closed_error(err: Any) -> bool:
     )
 
 
-def _sanitize_crash_log(text: Any) -> str:
-    raw = str(text or "").replace("\r", " ").replace("\n", " ")
-    raw = re.sub(r"(?:https?|wss?)://[^\s'\"<>]+", "[URL]", raw, flags=re.I)
-    raw = re.sub(r"\bBearer\s+\S+|\bsk-[\w-]+", "[REDACTED]", raw, flags=re.I)
-    raw = re.sub(
-        r"((?:token|authorization|api[_-]?key|secret|password|cookie)[\"']?\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s,}]+)",
-        r"\1[REDACTED]",
-        raw,
-        flags=re.I,
-    )
-    return raw[:240]
+def _classify_crash_log_code(err: Any) -> str:
+    """Map raw browser crash/disconnect exceptions to fixed safe category codes (never logs raw exception text)."""
+    if err is None:
+        return "page_crash_event"
+    if _is_page_crashed_error(err):
+        return "page_crashed"
+    if _is_page_target_closed_error(err):
+        return "target_closed"
+    return "browser_error"
 
 
 def _context_priority(item: dict[str, Any]) -> int:
@@ -1442,9 +3749,148 @@ class BrowserEngine:
         self._dialog_paused_tasks: dict[Any, list[asyncio.Task]] = {}
         # Share one monotonically increasing sequence so a stale ref cannot hit another tab.
         self._next_global_ref = count(1)
+        self._next_tab_id = count(1)
+        self._page_tab_ids: dict[Any, str] = {}
         self._frame_ref_maps: dict[Any, _PageRefs] = {}
         self._last_cdp_recovery: dict[str, Any] | None = None
+        self._revoked_revisions_lt: int = 0
+        self._revocation_waiters: set[asyncio.Event] = set()
+        self._any_dialog_waiters: set[asyncio.Event] = set()
         self._lock = asyncio.Lock()
+
+    def notify_control_state(self, control: Any, revision: Any = None) -> None:
+        """Immediately record human takeover revocation without waiting for delayed CDP detach or self._lock."""
+        if str(control or "").strip().lower() == "user":
+            try:
+                rev_int = int(revision)
+            except (TypeError, ValueError):
+                rev_int = self._revoked_revisions_lt + 1
+            if rev_int > self._revoked_revisions_lt:
+                self._revoked_revisions_lt = rev_int
+            for ev in tuple(self._revocation_waiters):
+                ev.set()
+
+    def _is_revision_revoked(self, revision: Any) -> bool:
+        if revision is None or self._revoked_revisions_lt <= 0:
+            return False
+        try:
+            return int(revision) < self._revoked_revisions_lt
+        except (TypeError, ValueError):
+            return False
+
+    def _assert_revision_not_revoked(self, revision: Any) -> None:
+        if self._is_revision_revoked(revision):
+            raise HandoffInterrupted("Desktop is currently under human control (revision revoked).")
+
+    async def _await_abortable_for_revision(
+        self,
+        coro,
+        *,
+        revision: Any = None,
+        abort_on_dialog: bool = False,
+    ):
+        """Await a probe coroutine while immediately cancelling & raising on takeover revocation
+        (highest priority -> HandoffInterrupted 125/409) or pre-goto dialog (cross_tab_guard)."""
+        self._assert_revision_not_revoked(revision)
+        if abort_on_dialog and any(pg in self._pending_dialogs for pg in self._valid_pages()):
+            raise _StructuredBrowserError(
+                "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。请先用 browser(action='dialog') 或 tabs 核实。",
+                error_category="cross_tab_guard",
+            )
+        if revision is None and not abort_on_dialog:
+            return await coro
+        wait_tasks: set[asyncio.Task] = set()
+        probe_task = asyncio.create_task(coro)
+        wait_tasks.add(probe_task)
+        revoke_ev: asyncio.Event | None = None
+        revoke_task: asyncio.Task | None = None
+        if revision is not None:
+            revoke_ev = asyncio.Event()
+            self._revocation_waiters.add(revoke_ev)
+            revoke_task = asyncio.create_task(revoke_ev.wait())
+            wait_tasks.add(revoke_task)
+        dialog_ev: asyncio.Event | None = None
+        dialog_task: asyncio.Task | None = None
+        if abort_on_dialog:
+            dialog_ev = asyncio.Event()
+            self._any_dialog_waiters.add(dialog_ev)
+            dialog_task = asyncio.create_task(dialog_ev.wait())
+            wait_tasks.add(dialog_task)
+        try:
+            done, _ = await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+            # Revocation ALWAYS takes precedence over dialogs and probe completion.
+            if self._is_revision_revoked(revision):
+                if not probe_task.done():
+                    probe_task.cancel()
+                    try:
+                        await probe_task
+                    except BaseException:
+                        pass
+                raise HandoffInterrupted("Desktop is currently under human control (revision revoked).")
+            if probe_task in done and not probe_task.cancelled():
+                p_exc = probe_task.exception()
+                if p_exc is not None:
+                    raise p_exc
+            if abort_on_dialog and (
+                (dialog_task is not None and dialog_task in done)
+                or any(pg in self._pending_dialogs for pg in self._valid_pages())
+            ):
+                if not probe_task.done():
+                    probe_task.cancel()
+                    try:
+                        await probe_task
+                    except BaseException:
+                        pass
+                self._assert_revision_not_revoked(revision)
+                raise _StructuredBrowserError(
+                    "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。请先用 browser(action='dialog') 或 tabs 核实。",
+                    error_category="cross_tab_guard",
+                )
+            res = await probe_task
+            self._assert_revision_not_revoked(revision)
+            if abort_on_dialog and any(pg in self._pending_dialogs for pg in self._valid_pages()):
+                raise _StructuredBrowserError(
+                    "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。请先用 browser(action='dialog') 或 tabs 核实。",
+                    error_category="cross_tab_guard",
+                )
+            return res
+        finally:
+            for t in (revoke_task, dialog_task):
+                if t is not None and not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except asyncio.CancelledError:
+                        pass
+            if not probe_task.done():
+                probe_task.cancel()
+                try:
+                    await probe_task
+                except BaseException:
+                    pass
+            if revoke_ev is not None:
+                self._revocation_waiters.discard(revoke_ev)
+            if dialog_ev is not None:
+                self._any_dialog_waiters.discard(dialog_ev)
+
+    def _get_page_tab_id(self, page: Any) -> str:
+        if page is None:
+            return ""
+        tid = self._page_tab_ids.get(page)
+        if tid is None:
+            tid = f"t{next(self._next_tab_id)}"
+            self._page_tab_ids[page] = tid
+        return tid
+
+    def _build_page_key(self, page: Any) -> str:
+        if page is None:
+            return ""
+        tid = self._get_page_tab_id(page)
+        raw_url = str(getattr(page, "url", "") or "")
+        refs = self._frame_ref_maps.get(page)
+        main_frame = getattr(page, "main_frame", None) or page
+        doc_id = refs.documents.get(main_frame, "") if refs else ""
+        return _compute_internal_page_key(tid, raw_url, doc_id=doc_id)
 
     def set_resolution(self, width: int, height: int) -> None:
         self.width = max(1, int(width))
@@ -1700,6 +4146,7 @@ class BrowserEngine:
                     t.cancel()
         self._dialog_paused_tasks.clear()
         self._frame_ref_maps.clear()
+        self._page_tab_ids.clear()
         if self._browser is not None:
             try:
                 await self._browser.close()
@@ -1714,9 +4161,10 @@ class BrowserEngine:
             self._playwright = None
 
     def _log_crash_event(self, context: str, err: Any = None) -> None:
-        detail = _sanitize_crash_log(err) if err is not None else "page_crash_event"
+        safe_ctx = re.sub(r"[^a-zA-Z0-9_:-]", "_", str(context or "unknown"))[:48]
+        code = _classify_crash_log_code(err)
         try:
-            print(f"[clouddive-browser] crashed tab handled ({context}): {detail}", file=sys.stderr, flush=True)
+            print(f"[clouddive-browser] crashed tab handled ({safe_ctx}): {code}", file=sys.stderr, flush=True)
         except Exception:
             pass
 
@@ -1749,8 +4197,8 @@ class BrowserEngine:
         return {
             "pending": True,
             "type": entry.get("type") or "alert",
-            "message": entry.get("message") or "",
-            "defaultValue": entry.get("defaultValue") or "",
+            "message": sanitize_urls_in_text(entry.get("message") or ""),
+            "defaultValue": sanitize_urls_in_text(entry.get("defaultValue") or ""),
         }
 
     def _attach_page_listeners(self, pg: Any) -> None:
@@ -1767,6 +4215,7 @@ class BrowserEngine:
 
             def _on_close(*_args):
                 self._frame_ref_maps.pop(pg, None)
+                self._page_tab_ids.pop(pg, None)
                 self._opened_from.pop(pg, None)
                 self._last_download.pop(pg, None)
                 self._crash_listener_pages.discard(pg)
@@ -1796,6 +4245,8 @@ class BrowserEngine:
                 ev = self._dialog_events.get(pg)
                 if ev is not None:
                     ev.set()
+                for any_ev in tuple(self._any_dialog_waiters):
+                    any_ev.set()
 
             try:
                 on_fn("dialog", _on_dialog)
@@ -1828,45 +4279,176 @@ class BrowserEngine:
             for t in still:
                 t.cancel()
 
-    async def _await_with_dialog_guard(self, page: Any, coro) -> tuple[bool, Any]:
-        """Await a Playwright action without deadlocking if the page opens a blocking JS dialog."""
+    async def _await_with_dialog_guard(
+        self,
+        page: Any,
+        coro,
+        *,
+        eager: bool = False,
+        is_dispatched: Callable[[], bool] | None = None,
+        revision: Any = None,
+    ) -> tuple[bool, Any]:
+        """Await a Playwright action without deadlocking if the page opens a blocking JS dialog.
+        - Revocation (`HandoffInterrupted`) & safety guards (`_StructuredBrowserError`) ALWAYS take precedence
+          over dialog pause handling and are never swallowed.
+        - When `is_dispatched` is supplied (protected open), any dialog firing BEFORE `is_dispatched()` becomes
+          True immediately cancels & awaits `action_task` cleanly (never tracks it as a paused task, never returns
+          `ok=True`), raising `cross_tab_guard` (or `HandoffInterrupted` if revoked)."""
         ev = self._dialog_events.get(page)
         if ev is None:
             ev = asyncio.Event()
             self._dialog_events[page] = ev
         ev.clear()
 
-        action_task = asyncio.create_task(coro)
+        if eager:
+            loop = asyncio.get_running_loop()
+            try:
+                action_task = asyncio.Task(coro, loop=loop, eager_start=True)
+            except TypeError:
+                action_task = asyncio.create_task(coro)
+            if action_task.done():
+                res = action_task.result()
+                return (page in self._pending_dialogs), res
+        else:
+            action_task = asyncio.create_task(coro)
+
         dialog_wait_task = asyncio.create_task(ev.wait())
+        any_dlg_ev: asyncio.Event | None = None
+        any_dlg_task: asyncio.Task | None = None
+        revoke_ev: asyncio.Event | None = None
+        revoke_task: asyncio.Task | None = None
+        if is_dispatched is not None:
+            any_dlg_ev = asyncio.Event()
+            self._any_dialog_waiters.add(any_dlg_ev)
+            any_dlg_task = asyncio.create_task(any_dlg_ev.wait())
+            if revision is not None:
+                revoke_ev = asyncio.Event()
+                self._revocation_waiters.add(revoke_ev)
+                revoke_task = asyncio.create_task(revoke_ev.wait())
+
+        async def _cancel_and_drain(t: asyncio.Task | None) -> BaseException | None:
+            if t is None:
+                return None
+            if not t.done():
+                t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                return None
+            except BaseException as exc:
+                return exc
+            return None
+
         try:
-            done, _ = await asyncio.wait(
-                {action_task, dialog_wait_task},
-                return_when=asyncio.FIRST_COMPLETED,
+            wait_set: set[asyncio.Task] = {action_task, dialog_wait_task}
+            if any_dlg_task is not None:
+                wait_set.add(any_dlg_task)
+            if revoke_task is not None:
+                wait_set.add(revoke_task)
+            done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+
+            # 1. Revocation / structured guard errors raised by `action_task` ALWAYS win immediately!
+            if action_task.done() and not action_task.cancelled():
+                act_exc = action_task.exception()
+                if isinstance(act_exc, (HandoffInterrupted, _StructuredBrowserError)):
+                    raise act_exc
+
+            # 2. Pre-dispatch revocation ALWAYS takes precedence over dialogs!
+            dispatched_now = True if is_dispatched is None else bool(is_dispatched())
+            if not dispatched_now and revision is not None and self._is_revision_revoked(revision):
+                drained_exc = await _cancel_and_drain(action_task)
+                if isinstance(drained_exc, HandoffInterrupted):
+                    raise drained_exc
+                raise HandoffInterrupted("Desktop is currently under human control (revision revoked).")
+
+            # 3. Pre-dispatch dialog on ANY page: cancel & drain `action_task` cleanly (ZERO paused task,
+            #    ZERO navigation after dialog dismiss, NEVER returns open.ok=true) -> raise cross_tab_guard!
+            any_pending_now = any(pg in self._pending_dialogs for pg in self._valid_pages())
+            pre_dialog_hit = (
+                not dispatched_now
+                and (
+                    (dialog_wait_task in done)
+                    or (any_dlg_task is not None and any_dlg_task in done)
+                    or any_pending_now
+                )
             )
+            if pre_dialog_hit:
+                drained_exc = await _cancel_and_drain(action_task)
+                if isinstance(drained_exc, HandoffInterrupted) or (
+                    revision is not None and self._is_revision_revoked(revision)
+                ):
+                    raise HandoffInterrupted("Desktop is currently under human control (revision revoked).")
+                if isinstance(drained_exc, _StructuredBrowserError):
+                    raise drained_exc
+                raise _StructuredBrowserError(
+                    "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。请先用 browser(action='dialog') 或 tabs 核实。",
+                    error_category="cross_tab_guard",
+                )
+
+            # 4. Post-dispatch dialog on `page` (ONLY when goto/action was genuinely dispatched!):
             if dialog_wait_task in done and page in self._pending_dialogs:
                 if not action_task.done():
                     await asyncio.wait({action_task}, timeout=0.05)
-                if not action_task.done():
-                    self._track_paused_dialog_task(page, action_task)
-                else:
+                if action_task.done() and not action_task.cancelled():
+                    act_exc = action_task.exception()
+                    if isinstance(act_exc, (HandoffInterrupted, _StructuredBrowserError)):
+                        raise act_exc
                     try:
                         action_task.result()
                     except Exception:
                         pass
+                elif not action_task.done():
+                    self._track_paused_dialog_task(page, action_task)
                 return True, self._pending_dialog_payload(page)
 
-            dialog_wait_task.cancel()
-            try:
-                await dialog_wait_task
-            except asyncio.CancelledError:
-                pass
+            # 5. If only `any_dlg_task` or `revoke_task` fired AFTER `goto` was already dispatched,
+            #    wait for `action_task` vs `dialog_wait_task` to finish normally.
+            if action_task not in done:
+                done2, _ = await asyncio.wait(
+                    {action_task, dialog_wait_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if action_task.done() and not action_task.cancelled():
+                    act_exc = action_task.exception()
+                    if isinstance(act_exc, (HandoffInterrupted, _StructuredBrowserError)):
+                        raise act_exc
+                if dialog_wait_task in done2 and page in self._pending_dialogs:
+                    if not action_task.done():
+                        await asyncio.wait({action_task}, timeout=0.05)
+                    if action_task.done() and not action_task.cancelled():
+                        act_exc = action_task.exception()
+                        if isinstance(act_exc, (HandoffInterrupted, _StructuredBrowserError)):
+                            raise act_exc
+                        try:
+                            action_task.result()
+                        except Exception:
+                            pass
+                    elif not action_task.done():
+                        self._track_paused_dialog_task(page, action_task)
+                    return True, self._pending_dialog_payload(page)
+
             res = await action_task
             return (page in self._pending_dialogs), res
         except BaseException:
-            dialog_wait_task.cancel()
             if not action_task.done():
                 action_task.cancel()
+                try:
+                    await action_task
+                except BaseException:
+                    pass
             raise
+        finally:
+            for t in (dialog_wait_task, any_dlg_task, revoke_task):
+                if t is not None and not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except asyncio.CancelledError:
+                        pass
+            if any_dlg_ev is not None:
+                self._any_dialog_waiters.discard(any_dlg_ev)
+            if revoke_ev is not None:
+                self._revocation_waiters.discard(revoke_ev)
 
     async def _dismiss_stale_dialog_for_navigation(self, page: Any) -> dict[str, Any] | None:
         entry = self._pending_dialogs.pop(page, None)
@@ -1922,12 +4504,13 @@ class BrowserEngine:
         wait_until: str = "domcontentloaded",
         timeout_ms: int = 30_000,
         action: str = "open",
+        allow_crash_recovery: bool = True,
     ) -> tuple[Any, bool]:
         try:
             await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
             return page, False
         except Exception as err:
-            if not (_is_page_crashed_error(err) or _is_page_target_closed_error(err)):
+            if not allow_crash_recovery or not (_is_page_crashed_error(err) or _is_page_target_closed_error(err)):
                 raise
             self._log_crash_event(f"{action}:goto_retry", err)
             await self._close_crashed_page(page)
@@ -2005,10 +4588,12 @@ class BrowserEngine:
                     self._crash_listener_pages.discard(pg)
                     self._dialog_listener_pages.discard(pg)
                     self._frame_ref_maps.pop(pg, None)
+                    self._page_tab_ids.pop(pg, None)
                     self._clear_page_dialog_state(pg)
                     continue
                 if pg in self._crashed_pages:
                     self._frame_ref_maps.pop(pg, None)
+                    self._page_tab_ids.pop(pg, None)
                     self._clear_page_dialog_state(pg)
                     continue
                 self._attach_page_listeners(pg)
@@ -2068,7 +4653,13 @@ class BrowserEngine:
             return ""
         return stdout.decode("utf-8", "replace").strip()
 
-    async def _match_page_by_window_title(self, pages: list[Any], win_title: str) -> Any | None:
+    async def _match_page_by_window_title(
+        self,
+        pages: list[Any],
+        win_title: str,
+        *,
+        require_unique: bool = False,
+    ) -> Any | None:
         raw_win = str(win_title or "").strip()
         if not raw_win:
             return None
@@ -2080,7 +4671,7 @@ class BrowserEngine:
         ).strip()
         win_clean_low = clean_win.lower()
         win_raw_low = raw_win.lower()
-        best_page = None
+        best_pages: list[Any] = []
         best_rank: tuple[int, int] = (0, 0)
         for pg in pages:
             try:
@@ -2099,49 +4690,367 @@ class BrowserEngine:
                 rank = (1, len(t_low))
             if rank > best_rank:
                 best_rank = rank
-                best_page = pg
-        return best_page
+                best_pages = [pg]
+            elif rank == best_rank and rank > (0, 0):
+                best_pages.append(pg)
+        if not best_pages:
+            return None
+        if require_unique and len(best_pages) != 1:
+            return None
+        return best_pages[0]
+
+    async def _probe_foreground_readonly(self, action: str = "url") -> dict[str, Any]:
+        """Strictly read-only foreground probe (`url`/`title`/`tabs`): never connects, wakes,
+        creates pages, closes pages, mutates self._active_page, switches focus, or dismisses dialogs."""
+        eff_action = action if action in ("url", "title", "tabs") else "url"
+        if not self.connected or self._context is None:
+            return {
+                "ok": True,
+                "action": eff_action,
+                "url": "",
+                "title": "",
+                "tabId": "",
+                "activeTabId": "",
+                "tabCount": 0,
+                **({"tabs": [], "tabDetails": [], "activeIndex": -1} if eff_action == "tabs" else {}),
+                "foregroundKnown": False,
+                "browserFocused": False,
+                "foregroundReason": "browser_disconnected",
+                "pendingDialogTabIds": [],
+            }
+
+        pages = self._valid_pages()
+        active_page = self._active_page if self._active_page in pages else None
+        active_tab_id = self._get_page_tab_id(active_page) if active_page is not None else ""
+        pending_dialog_tab_ids = [self._get_page_tab_id(pg) for pg in pages if pg in self._pending_dialogs]
+        if not pages:
+            return {
+                "ok": True,
+                "action": eff_action,
+                "url": "",
+                "title": "",
+                "tabId": "",
+                "activeTabId": active_tab_id,
+                "tabCount": 0,
+                **({"tabs": [], "tabDetails": [], "activeIndex": -1} if eff_action == "tabs" else {}),
+                "foregroundKnown": False,
+                "browserFocused": False,
+                "foregroundReason": "no_pages",
+                "pendingDialogTabIds": pending_dialog_tab_ids,
+            }
+
+        async def _unknown_payload(reason: str) -> dict[str, Any]:
+            live_pages = self._valid_pages()
+            live_active = self._active_page if self._active_page in live_pages else None
+            live_active_id = self._get_page_tab_id(live_active) if live_active is not None else ""
+            live_pending = [self._get_page_tab_id(pg) for pg in live_pages if pg in self._pending_dialogs]
+            extra_tabs: dict[str, Any] = {}
+            if eff_action == "tabs" and live_pages:
+                t_strs, t_dets, t_idx = await self._collect_tabs_info(live_active or live_pages[-1], live_pages)
+                live_pending = [self._get_page_tab_id(pg) for pg in self._valid_pages() if pg in self._pending_dialogs]
+                extra_tabs = {"tabs": t_strs, "tabDetails": t_dets, "activeIndex": t_idx}
+            return {
+                "ok": True,
+                "action": eff_action,
+                "url": "",
+                "title": "",
+                "tabId": "",
+                "activeTabId": live_active_id,
+                "tabCount": len(live_pages),
+                **extra_tabs,
+                "foregroundKnown": False,
+                "browserFocused": False,
+                "foregroundReason": reason,
+                "pendingDialogTabIds": live_pending,
+            }
+
+        win_title = await self._get_x11_active_window_title()
+        if win_title and not re.search(
+            r"(?:^|[-–—]\s*)(?:Google Chrome|Chromium)(?:\s*\([^)]*\))?$",
+            win_title,
+            flags=re.I,
+        ):
+            return await _unknown_payload("non_browser_window")
+
+        focused_pages: list[Any] = []
+        dialog_blocked_pages: list[Any] = []
+        # Probe focus on EVERY page including single-tab (never assume 1 tab == focused).
+        for pg in pages:
+            if pg in self._pending_dialogs:
+                dialog_blocked_pages.append(pg)
+                continue
+            _vis, focused = await self._probe_page_state(pg)
+            if focused:
+                focused_pages.append(pg)
+
+        fg_page: Any | None = None
+        if len(focused_pages) == 1:
+            fg_page = focused_pages[0]
+        elif len(focused_pages) > 1 and win_title:
+            # Strict uniqueness required: if two focused tabs tie on title (e.g. both "Work"),
+            # NEVER guess the first tab — report ambiguous_focus / foregroundKnown=False.
+            fg_page = await self._match_page_by_window_title(focused_pages, win_title, require_unique=True)
+
+        if fg_page is None:
+            if dialog_blocked_pages:
+                reason = "pending_dialog"
+            elif len(focused_pages) > 1:
+                reason = "ambiguous_focus"
+            else:
+                reason = "no_focused_tab"
+            return await _unknown_payload(reason)
+
+        tabs, details, active_idx = await self._collect_tabs_info(fg_page, pages)
+        # Re-read live pending dialog & active state after awaiting pg.title() so stale snapshots cannot slip through.
+        live_pages = self._valid_pages()
+        live_pending = [self._get_page_tab_id(pg) for pg in live_pages if pg in self._pending_dialogs]
+        live_active = self._active_page if self._active_page in live_pages else None
+        live_active_id = self._get_page_tab_id(live_active) if live_active is not None else ""
+        if live_pending or fg_page not in live_pages:
+            return await _unknown_payload("pending_dialog" if live_pending else "no_focused_tab")
+
+        fg_tab_id = self._get_page_tab_id(fg_page)
+        fg_page_key = self._build_page_key(fg_page)
+        out: dict[str, Any] = {
+            "ok": True,
+            "action": eff_action,
+            "url": sanitize_sensitive_url(fg_page.url or ""),
+            "title": details[active_idx]["title"] if details else "",
+            "tabId": fg_tab_id,
+            "activeTabId": live_active_id,
+            "tabCount": len(live_pages),
+            "activeIndex": active_idx,
+            "tabs": tabs,
+            "tabDetails": details,
+            "foregroundKnown": True,
+            "browserFocused": True,
+            "pendingDialogTabIds": live_pending,
+        }
+        if fg_page_key:
+            out["pageKey"] = fg_page_key
+        return out
+
+    async def _verify_protected_open_target(
+        self,
+        target_page: Any,
+        expected_tab_id: str,
+        *,
+        baseline_page_ids: tuple[int, ...] | None = None,
+        control_check: ControlCheck | None = None,
+        revision: Any = None,
+    ) -> None:
+        """Live atomic re-verification on the bound target_page inside the navigation task right before goto.
+        Never re-selects another page, never absorbs newly appeared tabs into baseline, aborts immediately on
+        takeover revocation during slow probes, and re-verifies original revision before the final target_page check."""
+        self._assert_revision_not_revoked(revision)
+        if not self.connected or self._context is None:
+            raise _StructuredBrowserError(
+                "导航前原子复核发现浏览器未连接，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category="foreground_uncertain",
+            )
+
+        def _check_pages(cur_pages: list[Any], *, prefix: str = "导航前原子复核") -> None:
+            self._assert_revision_not_revoked(revision)
+            if not cur_pages or target_page not in cur_pages:
+                raise _StructuredBrowserError(
+                    f"{prefix}发现目标标签页已关闭或不存在，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            if baseline_page_ids is not None and tuple(id(pg) for pg in cur_pages) != baseline_page_ids:
+                raise _StructuredBrowserError(
+                    f"{prefix}发现标签页集合相对初始基线发生变化（新增/替换/关闭标签页），已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            if self._get_page_tab_id(target_page) != expected_tab_id:
+                raise _StructuredBrowserError(
+                    f"{prefix}发现绑定页面与 expectedTabId 不一致，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            if self._active_page is not target_page:
+                raise _StructuredBrowserError(
+                    f"{prefix}发现活动标签页已偏离目标标签页，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            if any(pg in self._pending_dialogs for pg in cur_pages):
+                raise _StructuredBrowserError(
+                    "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。请先用 browser(action='dialog') 或 tabs 核实。",
+                    error_category="cross_tab_guard",
+                )
+
+        pages = self._valid_pages()
+        _check_pages(pages)
+
+        win_title = await self._await_abortable_for_revision(
+            self._get_x11_active_window_title(),
+            revision=revision,
+            abort_on_dialog=True,
+        )
+        if win_title and not re.search(
+            r"(?:^|[-–—]\s*)(?:Google Chrome|Chromium)(?:\s*\([^)]*\))?$",
+            win_title,
+            flags=re.I,
+        ):
+            raise _StructuredBrowserError(
+                "导航前原子复核发现当前前台不是浏览器窗口，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category="foreground_uncertain",
+            )
+
+        # Re-read live page list & probe NON-TARGET pages first (abortable on immediate takeover revocation
+        # or any dialog), then re-verify `control_check(revision)` BEFORE directly awaiting `target_page`
+        # focus probe (NO extra child task around final target_page probe -> zero scheduling gap before goto!).
+        live_pages = self._valid_pages()
+        _check_pages(live_pages)
+        non_target_pages = [pg for pg in live_pages if pg is not target_page]
+        focused_pages: list[Any] = []
+        for pg in non_target_pages:
+            if pg in self._pending_dialogs:
+                raise _StructuredBrowserError(
+                    "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            _vis, focused = await self._await_abortable_for_revision(
+                self._probe_page_state(pg),
+                revision=revision,
+                abort_on_dialog=True,
+            )
+            if focused:
+                focused_pages.append(pg)
+
+        self._assert_revision_not_revoked(revision)
+        if control_check is not None:
+            await control_check(revision)
+        self._assert_revision_not_revoked(revision)
+        _check_pages(self._valid_pages())
+
+        if target_page in self._pending_dialogs:
+            raise _StructuredBrowserError(
+                "检测到待处理 JS 弹窗，受保护导航已暂停（零导航、零关闭弹窗）。",
+                error_category="cross_tab_guard",
+            )
+        # Direct in-task await for the final target_page probe (NO extra create_task scheduling gap!).
+        _t_vis, t_focused = await self._probe_page_state(target_page)
+        if t_focused:
+            focused_pages.append(target_page)
+
+        # Final post-probe check: catch any revocation, new tab, dialog, or active-page change during async checks.
+        final_pages = self._valid_pages()
+        _check_pages(final_pages)
+
+        if not focused_pages:
+            raise _StructuredBrowserError(
+                "导航前原子复核发现浏览器前台焦点不明，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category="foreground_uncertain",
+            )
+        if len(focused_pages) == 1:
+            if focused_pages[0] is not target_page:
+                raise _StructuredBrowserError(
+                    "导航前原子复核发现前台已切换到另一标签页，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            return
+
+        # Multiple pages reported focused: require strict unique match to target_page, then re-confirm live state!
+        matched = (
+            await self._await_abortable_for_revision(
+                self._match_page_by_window_title(focused_pages, win_title, require_unique=True),
+                revision=revision,
+                abort_on_dialog=True,
+            )
+            if win_title
+            else None
+        )
+        if matched is None:
+            raise _StructuredBrowserError(
+                "导航前原子复核发现多标签页焦点歧义，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category="foreground_uncertain",
+            )
+        if matched is not target_page:
+            raise _StructuredBrowserError(
+                "导航前原子复核发现前台已切换到另一标签页，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category="cross_tab_guard",
+            )
+        # Re-check focus (non-target pages first, then control_check, then direct in-task target_page probe LAST)!
+        post_title_pages = self._valid_pages()
+        _check_pages(post_title_pages, prefix="读标题后复核")
+        re_focused: list[Any] = []
+        for pg in [pg for pg in post_title_pages if pg is not target_page]:
+            if pg in self._pending_dialogs:
+                raise _StructuredBrowserError(
+                    "读标题后复核发现待处理 JS 弹窗，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            _v2, f2 = await self._await_abortable_for_revision(
+                self._probe_page_state(pg),
+                revision=revision,
+                abort_on_dialog=True,
+            )
+            if f2:
+                re_focused.append(pg)
+        self._assert_revision_not_revoked(revision)
+        if control_check is not None:
+            await control_check(revision)
+        self._assert_revision_not_revoked(revision)
+        _check_pages(self._valid_pages(), prefix="读标题后复核")
+        if target_page in self._pending_dialogs:
+            raise _StructuredBrowserError(
+                "读标题后复核发现待处理 JS 弹窗，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category="cross_tab_guard",
+            )
+        _vt, ft = await self._probe_page_state(target_page)
+        if ft:
+            re_focused.append(target_page)
+        # Synchronously verify ALL live pages for revocation, baseline identity, pending dialogs & active binding!
+        after_recheck_pages = self._valid_pages()
+        _check_pages(after_recheck_pages, prefix="读标题后复核")
+        if len(re_focused) != 1 or re_focused[0] is not target_page:
+            cat = "cross_tab_guard" if (len(re_focused) == 1 and re_focused[0] is not target_page) else "foreground_uncertain"
+            raise _StructuredBrowserError(
+                "读标题后复核发现前台焦点已变化或仍不唯一，已暂停受保护导航（零导航、零关闭弹窗）。",
+                error_category=cat,
+            )
 
     async def _get_active_page(self, *, observe_current: bool = False):
         await self._ensure_connected()
         pages = self._valid_pages()
         if not pages:
+            if observe_current:
+                raise RuntimeError("No open browser tab to observe.")
             return await self._create_fresh_page()
 
         current = self._active_page if self._active_page in pages else None
-        if observe_current and len(pages) > 1:
+        if observe_current:
+            # Read-only observation MUST NEVER mutate self._active_page or wake/create tabs.
+            if len(pages) == 1:
+                return pages[0]
             cur_visible = False
-            if current is not None:
+            if current is not None and current not in self._pending_dialogs:
                 cur_visible, cur_focused = await self._probe_page_state(current)
                 if cur_focused:
                     return current
 
             other_visible: list[Any] = []
             for pg in reversed(pages):
-                if pg is current:
+                if pg is current or pg in self._pending_dialogs:
                     continue
                 visible, focused = await self._probe_page_state(pg)
                 if focused:
-                    self._active_page = pg
                     return pg
                 if visible:
                     other_visible.append(pg)
 
             # When no tab holds document focus (e.g. overlapping Chrome windows or non-browser X11 focus),
-            # preserve self._active_page as long as it is still visible instead of letting a higher-index
+            # preserve current as long as it is still visible instead of letting a higher-index
             # background window tab hijack it.
             if current is not None and cur_visible:
                 return current
 
             if len(other_visible) == 1:
-                self._active_page = other_visible[0]
                 return other_visible[0]
             if len(other_visible) > 1:
                 win_title = await self._get_x11_active_window_title()
                 matched = await self._match_page_by_window_title(other_visible, win_title)
-                chosen = matched or other_visible[0]
-                self._active_page = chosen
-                return chosen
+                return matched or other_visible[0]
+            return current if current is not None else pages[-1]
 
         if current is not None:
             return current
@@ -2170,11 +5079,12 @@ class BrowserEngine:
             is_active = pg is active_page
             if is_active:
                 active_idx = idx
-            url = pg.url or ""
+            url = sanitize_sensitive_url(pg.url or "")
+            safe_title = sanitize_urls_in_text(title) if title else ""
             mark = "*" if is_active else ""
-            label = f"{idx}{mark}: {url}" + (f" — {title}" if title else "")
+            label = f"{idx}{mark}: {url}" + (f" — {safe_title}" if safe_title else "")
             tab_strings.append(label)
-            detail = {"index": idx, "active": is_active, "url": url, "title": title}
+            detail = {"index": idx, "tabId": self._get_page_tab_id(pg), "active": is_active, "url": url, "title": safe_title}
             if pg in self._opened_from:
                 detail["newFrom"] = self._opened_from[pg]
             tab_details.append(detail)
@@ -2384,9 +5294,16 @@ class BrowserEngine:
                 rect["x"] += round(frame_box["x"])
                 rect["y"] += round(frame_box["y"])
                 item["frameIndex"] = page.frames.index(target_frame)
-            combined_elements.append({**item, "ref": refs.register(target_frame, local_rid)})
+            clean_item = {**item, "ref": refs.register(target_frame, local_rid)}
+            if isinstance(clean_item.get("href"), str) and clean_item["href"]:
+                clean_item["href"] = sanitize_sensitive_url(clean_item["href"])[:120]
+            if isinstance(clean_item.get("name"), str) and clean_item["name"]:
+                clean_item["name"] = sanitize_urls_in_text(clean_item["name"])
+            if isinstance(clean_item.get("value"), str) and clean_item["value"]:
+                clean_item["value"] = sanitize_urls_in_text(clean_item["value"])
+            combined_elements.append(clean_item)
 
-        main_excerpt = str(collected.get("excerpt") or "").strip()
+        main_excerpt = sanitize_urls_in_text(str(collected.get("excerpt") or "").strip())
         extra_excerpts: list[str] = []
 
         if norm_scope != "subtree" and len(combined_elements) < max_items:
@@ -2457,13 +5374,19 @@ class BrowserEngine:
                     }
                     if frame_url_summary:
                         translated["frameUrl"] = frame_url_summary
+                    if isinstance(translated.get("href"), str) and translated["href"]:
+                        translated["href"] = sanitize_sensitive_url(translated["href"])[:120]
+                    if isinstance(translated.get("name"), str) and translated["name"]:
+                        translated["name"] = sanitize_urls_in_text(translated["name"])
+                    if isinstance(translated.get("value"), str) and translated["value"]:
+                        translated["value"] = sanitize_urls_in_text(translated["value"])
                     combined_elements.append(translated)
 
-                child_excerpt = str(child_data.get("excerpt") or "").strip()
+                child_excerpt = sanitize_urls_in_text(str(child_data.get("excerpt") or "").strip())
                 if child_excerpt:
                     extra_excerpts.append(child_excerpt[:600])
 
-        full_excerpt = main_excerpt
+        full_excerpt = sanitize_urls_in_text(main_excerpt)
         if extra_excerpts and len(full_excerpt) < 3000:
             joined_extra = "\n".join(extra_excerpts)
             full_excerpt = (f"{full_excerpt}\n{joined_extra}" if full_excerpt else joined_extra)[:3000]
@@ -2500,29 +5423,44 @@ class BrowserEngine:
                 for k in ("ref", "tag", "type", "name", "value", "href", "frameIndex"):
                     v = item.get(k)
                     if v is not None and v != "":
-                        entry[k] = v
+                        if k == "href" and isinstance(v, str):
+                            entry[k] = sanitize_sensitive_url(v)[:120]
+                        elif k in ("name", "value") and isinstance(v, str):
+                            entry[k] = sanitize_urls_in_text(v)
+                        else:
+                            entry[k] = v
                 compact_elems.append(entry)
 
-        raw_excerpt = str(collected.get("excerpt") or "").strip()
+        raw_excerpt = sanitize_urls_in_text(str(collected.get("excerpt") or "").strip())
         excerpt = raw_excerpt[:CONTEXT_MAX_EXCERPT_CHARS]
         return {"excerpt": excerpt, "elements": compact_elems}
 
     async def _page_meta(self, page: Any, *, new_pages=()) -> dict[str, Any]:
         pages = self._valid_pages()
         tabs, details, active_idx = await self._collect_tabs_info(page, pages)
+        page_key = self._build_page_key(page)
+        tab_id = self._get_page_tab_id(page)
         meta = {
-            "url": page.url or "",
+            "url": sanitize_sensitive_url(page.url or ""),
             "title": details[active_idx]["title"] if details else "",
             "tabs": tabs,
             "tabDetails": details,
             "activeIndex": active_idx,
         }
+        if tab_id:
+            meta["tabId"] = tab_id
+        if page_key:
+            meta["pageKey"] = page_key
         if len(details) > 1 or new_pages:
             # Retain the active page and most recent tabs even for long-lived sessions.
             recent = [i for i in range(len(details)) if i != active_idx][-7:]
             indexes = sorted([active_idx, *recent])
             meta["tabsSummary"] = [
-                {**details[i], "title": details[i]["title"][:80], "url": details[i]["url"][:180]}
+                {
+                    **details[i],
+                    "title": details[i]["title"][:80],
+                    "url": sanitize_sensitive_url(details[i]["url"])[:180],
+                }
                 for i in indexes
             ]
         if new_pages:
@@ -2721,9 +5659,19 @@ class BrowserEngine:
                 )
             await asyncio.sleep(min(0.06, rem))
 
-    async def _resolve_element_handle(self, page: Any, args: dict[str, Any]):
+    async def _resolve_element_handle(self, page: Any, args: dict[str, Any], *, deadline: float | None = None):
         """Resolve an ElementHandle via cross-frame __cdRefMap ref, CSS selector, or visible text."""
-        timeout_ms = _timeout_ms(args, 3500)
+        default_ms = _timeout_ms(args, 3500)
+        if deadline is not None:
+            timeout_ms = _deadline_remaining_ms(deadline, cap_ms=default_ms)
+            if timeout_ms <= 0:
+                raise _StructuredBrowserError(
+                    f"Locator.wait_for: Timeout {default_ms}ms exceeded before resolving target.",
+                    timeout_ms=default_ms,
+                    page_key=self._build_page_key(page),
+                )
+        else:
+            timeout_ms = default_ms
         main_frame = getattr(page, "main_frame", None) or page
 
         if args.get("ref") is not None:
@@ -2737,7 +5685,7 @@ class BrowserEngine:
             if self._is_frame_detached(target_frame):
                 raise ValueError(f"Element ref #{ref_id} belongs to a detached iframe. Run snapshot again.")
 
-            handle = await target_frame.evaluate_handle(
+            eval_coro = target_frame.evaluate_handle(
                 """([id, documentId]) => {
                   const registry = window.__cdRefMap;
                   const el = registry?.documentId === documentId && registry.byId.get(id);
@@ -2745,6 +5693,28 @@ class BrowserEngine:
                 }""",
                 [local_ref_id, document_id],
             )
+            if deadline is not None:
+                ref_rem_ms = _deadline_remaining_ms(deadline)
+                if ref_rem_ms <= 0:
+                    raise _StructuredBrowserError(
+                        f"Timeout {default_ms}ms exceeded resolving ref #{ref_id}.",
+                        timeout_ms=default_ms,
+                        page_key=self._build_page_key(page),
+                    )
+                try:
+                    handle = await asyncio.wait_for(eval_coro, timeout=ref_rem_ms / 1000.0)
+                except Exception as err:
+                    raw_sens = _is_sensitive_raw_error(err)
+                    if _is_real_timeout_exception(err):
+                        raise _StructuredBrowserError(
+                            str(err),
+                            timeout_ms=None if raw_sens else ref_rem_ms,
+                            error_sensitive=raw_sens,
+                            page_key=self._build_page_key(page),
+                        ) from err
+                    raise
+            else:
+                handle = await eval_coro
             elem = handle.as_element()
             if elem is None:
                 await handle.dispose()
@@ -2754,29 +5724,52 @@ class BrowserEngine:
         if not any(args.get(k) for k in ("selector", "role", "text")):
             return None, "", main_frame
         make_locator, desc, state = self._locator_spec(args)
+        stage_ms = timeout_ms
         try:
             loc, frame = await self._wait_for_locator_state(
                 page, make_locator=make_locator, desc=desc, state=state, timeout_ms=timeout_ms,
             )
-            return await asyncio.wait_for(loc.element_handle(), timeout=timeout_ms / 1000), desc, frame
+            if deadline is not None:
+                eh_rem_ms = _deadline_remaining_ms(deadline, cap_ms=timeout_ms)
+                if eh_rem_ms <= 0:
+                    raise TimeoutError(f"Locator.element_handle: Timeout {stage_ms}ms exceeded for {desc}.")
+                stage_ms = eh_rem_ms
+                eh_timeout_s = eh_rem_ms / 1000.0
+            else:
+                eh_timeout_s = timeout_ms / 1000.0
+            return await asyncio.wait_for(loc.element_handle(), timeout=eh_timeout_s), desc, frame
         except Exception as err:
-            if "timeout" not in str(err).lower() and not isinstance(err, TimeoutError):
+            is_real_to = _is_real_timeout_exception(err)
+            if not is_real_to and "timeout" not in str(err).lower():
                 raise
-            raise TimeoutError(
-                f"Locator.wait_for: Timeout {timeout_ms}ms exceeded waiting for {desc}. "
-                "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers."
+            raw_sens = _is_sensitive_raw_error(err)
+            raise _StructuredBrowserError(
+                f"Locator.wait_for: Timeout {stage_ms}ms exceeded waiting for {desc}. "
+                "Call browser(action='snapshot') first to inspect the current page and get real element ref numbers.",
+                timeout_ms=(stage_ms if is_real_to and not raw_sens else None),
+                error_sensitive=raw_sens,
+                page_key=self._build_page_key(page),
             ) from err
 
     @staticmethod
-    async def _describe_target(target: Any, locator: str, expression: str = TARGET_DESCRIPTION_JS) -> str:
+    async def _describe_target(
+        target: Any,
+        locator: str,
+        expression: str = TARGET_DESCRIPTION_JS,
+        *,
+        timeout_s: float = OVERLAY_PROBE_TIMEOUT_S,
+    ) -> str:
         # Read the label before clicking (which may navigate), never the input value.
+        safe_loc = sanitize_urls_in_text(locator)
+        if timeout_s <= 0.01:
+            return safe_loc
         try:
-            label = await asyncio.wait_for(target.evaluate(expression), timeout=OVERLAY_PROBE_TIMEOUT_S)
+            label = await asyncio.wait_for(target.evaluate(expression), timeout=timeout_s)
             if isinstance(label, str) and label:
-                return f"{locator} {label}"
+                return sanitize_urls_in_text(f"{safe_loc} {label}")
         except Exception:
             pass
-        return locator
+        return safe_loc
 
     async def _compute_element_overlay(
         self,
@@ -2784,10 +5777,19 @@ class BrowserEngine:
         *,
         page: Any = None,
         frame: Any = None,
+        deadline: float | None = None,
     ) -> dict[str, Any] | None:
         """Best-effort element center & box in X11 desktop coordinates (supports cross-origin iframes); never raises."""
+        def _probe_budget() -> float:
+            if deadline is None:
+                return OVERLAY_PROBE_TIMEOUT_S
+            return max(0.0, min(OVERLAY_PROBE_TIMEOUT_S, deadline - time.monotonic()))
+
+        b = _probe_budget()
+        if b <= 0.01:
+            return None
         try:
-            raw = await asyncio.wait_for(elem.evaluate(ELEMENT_OVERLAY_PROBE_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
+            raw = await asyncio.wait_for(elem.evaluate(ELEMENT_OVERLAY_PROBE_JS), timeout=b)
         except Exception:
             raw = None
         if isinstance(raw, dict):
@@ -2805,13 +5807,19 @@ class BrowserEngine:
             rect: dict[str, Any] | None = None
             main_frame = getattr(page, "main_frame", None)
             if frame is not None and frame is not main_frame and frame is not page:
+                b = _probe_budget()
+                if b <= 0.01:
+                    return None
                 local_rect = await asyncio.wait_for(
                     elem.evaluate(ELEMENT_LOCAL_RECT_JS),
-                    timeout=OVERLAY_PROBE_TIMEOUT_S,
+                    timeout=b,
                 )
+                b = _probe_budget()
+                if b <= 0.01:
+                    return None
                 frame_box = await asyncio.wait_for(
                     self._get_frame_viewport_box(frame, main_frame),
-                    timeout=OVERLAY_PROBE_TIMEOUT_S,
+                    timeout=b,
                 )
                 if isinstance(local_rect, dict) and isinstance(frame_box, dict):
                     lx = _finite_number(local_rect.get("x"))
@@ -2828,12 +5836,18 @@ class BrowserEngine:
             if rect is None:
                 bb_fn = getattr(elem, "bounding_box", None)
                 if callable(bb_fn):
-                    bb = await asyncio.wait_for(bb_fn(), timeout=OVERLAY_PROBE_TIMEOUT_S)
+                    b = _probe_budget()
+                    if b <= 0.01:
+                        return None
+                    bb = await asyncio.wait_for(bb_fn(), timeout=b)
                     if isinstance(bb, dict):
                         rect = bb
             if rect is None:
                 return None
-            metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
+            b = _probe_budget()
+            if b <= 0.01:
+                return None
+            metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=b)
             return _map_viewport_rect_to_desktop(
                 rect,
                 metrics,
@@ -2843,10 +5857,106 @@ class BrowserEngine:
         except Exception:
             return None
 
-    async def _compute_viewport_point_overlay(self, page: Any, x: float, y: float) -> dict[str, Any] | None:
-        """Best-effort viewport point in X11 desktop coordinates; never raises."""
+    async def _diagnose_pointer_interception(
+        self,
+        elem: Any,
+        *,
+        page: Any = None,
+        frame: Any = None,
+        dialog_pending: bool = False,
+        deadline: float | None = None,
+        budget_s: float = POINTER_DIAG_BUDGET_S,
+    ) -> dict[str, Any]:
+        """Read-only pointer interception diagnosis executed before ElementHandle disposal within the shared deadline."""
+        fallback = {"category": "pointer_intercepted_unknown", "blockerTag": "", "blockerRole": ""}
+        if elem is None or dialog_pending:
+            return fallback
+        if deadline is None:
+            effective_deadline = time.monotonic() + max(0.05, float(budget_s))
+        else:
+            effective_deadline = min(deadline, time.monotonic() + max(0.05, float(budget_s)))
+
+        def remaining_s() -> float:
+            return max(0.0, effective_deadline - time.monotonic())
+
         try:
-            metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=OVERLAY_PROBE_TIMEOUT_S)
+            rem = remaining_s()
+            if rem <= 0.005:
+                return fallback
+            raw = await asyncio.wait_for(elem.evaluate(POINTER_INTERCEPT_DIAG_JS), timeout=rem)
+        except Exception:
+            return fallback
+
+        if not isinstance(raw, dict):
+            return fallback
+
+        category = str(raw.get("category") or "")
+        if category not in _POINTER_INTERCEPT_CATEGORIES:
+            category = "pointer_intercepted_unknown"
+        blocker_tag = str(raw.get("blockerTag") or "")
+        blocker_role = str(raw.get("blockerRole") or "")
+
+        # When target is inside an iframe and locally unblocked, inspect top-level document at translated point.
+        main_frame = getattr(page, "main_frame", None) if page is not None else None
+        local_pt = raw.get("localPoint") if isinstance(raw.get("localPoint"), dict) else None
+        if (
+            raw.get("hitSelf") is True
+            and page is not None
+            and frame is not None
+            and frame is not main_frame
+            and frame is not page
+            and local_pt is not None
+        ):
+            lx = _finite_number(local_pt.get("x"))
+            ly = _finite_number(local_pt.get("y"))
+            rem = remaining_s()
+            if lx is not None and ly is not None and rem > 0.01:
+                try:
+                    frame_box = await asyncio.wait_for(
+                        self._get_frame_viewport_box(frame, main_frame),
+                        timeout=rem,
+                    )
+                    rem2 = remaining_s()
+                    if isinstance(frame_box, dict) and rem2 > 0.01:
+                        top_raw = await asyncio.wait_for(
+                            page.evaluate(
+                                POINTER_POINT_DIAG_JS,
+                                {"x": lx + frame_box["x"], "y": ly + frame_box["y"]},
+                            ),
+                            timeout=rem2,
+                        )
+                        if isinstance(top_raw, dict):
+                            top_cat = str(top_raw.get("category") or "")
+                            if top_cat in _POINTER_INTERCEPT_CATEGORIES:
+                                category = top_cat
+                                blocker_tag = str(top_raw.get("blockerTag") or "")
+                                blocker_role = str(top_raw.get("blockerRole") or "")
+                except Exception:
+                    pass
+
+        return {
+            "category": category,
+            "blockerTag": blocker_tag,
+            "blockerRole": blocker_role,
+        }
+
+    async def _compute_viewport_point_overlay(
+        self,
+        page: Any,
+        x: float,
+        y: float,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Best-effort viewport point in X11 desktop coordinates; never raises."""
+        if deadline is None:
+            budget = OVERLAY_PROBE_TIMEOUT_S
+        else:
+            budget = max(0.0, min(OVERLAY_PROBE_TIMEOUT_S, deadline - time.monotonic()))
+        if budget <= 0.01:
+            return None
+        try:
+            metrics = await asyncio.wait_for(page.evaluate(WINDOW_METRICS_JS), timeout=budget)
         except Exception:
             return None
         return _map_viewport_point_to_desktop(
@@ -2910,9 +6020,9 @@ class BrowserEngine:
             return {"exitCode": 1, "result": {"ok": False, "error": "Missing browser action."}}
 
         async with self._lock:
-            if control_check is not None:
-                await control_check(revision)
             try:
+                if control_check is not None:
+                    await control_check(revision)
                 result = await self._run_action(action, args, control_check, revision)
                 overlay = result.pop("_overlay", None) if isinstance(result, dict) else None
                 resp: dict[str, Any] = {"exitCode": 0, "result": result}
@@ -2936,29 +6046,108 @@ class BrowserEngine:
                     },
                 }
             except Exception as err:
+                # Evaluate sensitive/secret gate on the FULL raw exception BEFORE any rewrite or truncation.
+                # Enforce the 65536 limit in UTF-8 bytes so multi-byte characters cannot bypass truncation detection.
+                raw_full, raw_unreadable = _collect_raw_error_text(err)
+                raw_capped, raw_exceeded_cap = _truncate_utf8_bytes(raw_full, 65_536)
+                error_sensitive = raw_unreadable or raw_exceeded_cap or _is_sensitive_raw_error(err)
                 msg = str(err)
-                if action == "wait" and ("timeout" in msg.lower() or isinstance(err, TimeoutError)):
+                error_category = ""
+                timeout_ms: int | None = None
+                click_strategy = ""
+                page_key = ""
+                tab_id = ""
+                if isinstance(err, _StructuredBrowserError):
+                    error_category = err.error_category
+                    error_sensitive = error_sensitive or err.error_sensitive
+                    timeout_ms = None if error_sensitive else err.timeout_ms
+                    click_strategy = err.click_strategy
+                    page_key = err.page_key
+                is_pointer_intercept = (
+                    error_category in _POINTER_INTERCEPT_CATEGORIES
+                    or (action == "click" and _is_pointer_intercepted_error(err))
+                )
+                is_guard_pause = error_category in ("cross_tab_guard", "foreground_uncertain")
+                is_real_wait_timeout = (
+                    action == "wait"
+                    and (
+                        _is_real_timeout_exception(err)
+                        or (isinstance(err, _StructuredBrowserError) and _is_real_timeout_exception(err.__cause__))
+                    )
+                )
+                if is_real_wait_timeout:
                     msg = (msg[:350] + " 若元素未出现，请勿猜测选择器死等，请改用 snapshot 检查当前页面"
                            "或检查 tabsSummary 是否打开了新标签页。")
-                if action == "click" and "intercepts pointer events" in msg:
-                    line = next(line for line in reversed(msg.splitlines()) if "intercepts pointer events" in line)
-                    tags = re.findall(r"<[a-zA-Z][^>]*>", line)
-                    blocker = " inside ".join(tag[:140] for tag in tags[:2]) or "overlay"
-                    msg = (f"Blocked by overlapping element {blocker} (intercepts pointer events). "
-                           "Press Escape, select an option inside the popup, or close the overlay first.")
-                if _is_page_crashed_error(err):
-                    bad_page = self._active_page
-                    self._log_crash_event(f"dispatch:{action}", err)
-                    if bad_page is not None:
-                        await self._close_crashed_page(bad_page)
-                    self._active_page = None
-                elif "Target closed" in msg or "Connection closed" in msg or "Browser has been closed" in msg:
-                    # If CDP transport broke mid-call, reset so next call reconnects cleanly.
-                    await self._reset_connection()
-                return {
+                if action == "click":
+                    if error_category in _POINTER_INTERCEPT_CATEGORIES:
+                        msg = _format_pointer_intercepted_message(
+                            error_category,
+                            getattr(err, "blocker_tag", ""),
+                            getattr(err, "blocker_role", ""),
+                        )
+                    elif _is_pointer_intercepted_error(err):
+                        error_category = "pointer_intercepted_unknown"
+                        msg = _format_pointer_intercepted_message(error_category)
+                    if not click_strategy:
+                        click_strategy = "standard"
+                if is_pointer_intercept or is_guard_pause:
+                    # Structured pointer interception / protected-navigation pause MUST NEVER trigger
+                    # crash detection, page closure, or raw-DOM crash logging.
+                    if not page_key and self._active_page is not None:
+                        try:
+                            if not self._active_page.is_closed():
+                                page_key = self._build_page_key(self._active_page)
+                                tab_id = self._get_page_tab_id(self._active_page)
+                        except Exception:
+                            page_key = ""
+                else:
+                    if not page_key and self._active_page is not None and not _is_page_crashed_error(err):
+                        try:
+                            if not self._active_page.is_closed():
+                                page_key = self._build_page_key(self._active_page)
+                                tab_id = self._get_page_tab_id(self._active_page)
+                        except Exception:
+                            page_key = ""
+                    if _is_page_crashed_error(err):
+                        bad_page = self._active_page
+                        self._log_crash_event(f"dispatch:{action}", err)
+                        if bad_page is not None:
+                            await self._close_crashed_page(bad_page)
+                        self._active_page = None
+                        page_key = ""
+                        tab_id = ""
+                    elif "Target closed" in msg or "Connection closed" in msg or "Browser has been closed" in msg:
+                        # If CDP transport broke mid-call, reset so next call reconnects cleanly.
+                        await self._reset_connection()
+                        page_key = ""
+                        tab_id = ""
+                if error_sensitive:
+                    timeout_ms = None
+                safe_err_msg = sanitize_urls_in_text(msg)[:600]
+                res_payload: dict[str, Any] = {"ok": False, "action": action, "error": safe_err_msg}
+                if error_category:
+                    res_payload["errorCategory"] = error_category
+                if timeout_ms is not None:
+                    res_payload["timeoutMs"] = timeout_ms
+                if error_sensitive:
+                    res_payload["errorSensitive"] = True
+                if click_strategy:
+                    res_payload["clickStrategy"] = click_strategy
+                if page_key:
+                    res_payload["pageKey"] = page_key
+                if tab_id:
+                    res_payload["tabId"] = tab_id
+                err_resp: dict[str, Any] = {
                     "exitCode": 1,
-                    "result": {"ok": False, "action": action, "error": msg[:600]},
+                    "result": res_payload,
                 }
+                # Private in-memory UDS-only field consumed and immediately deleted by server.mjs
+                # so known runtime secrets in truncated/rewritten raw errors suppress timeoutMs cleanly.
+                if raw_capped:
+                    err_resp["_rawErrorForSecretGate"] = raw_capped
+                if raw_exceeded_cap or raw_unreadable:
+                    err_resp["_rawErrorTruncated"] = True
+                return err_resp
 
     async def _run_action(
         self,
@@ -2977,14 +6166,50 @@ class BrowserEngine:
             args["value"] = args.pop("text", None)
         if action in ("click", "fill", "type", "press", "hover", "scroll", "select", "upload", "wait"):
             args = _parse_target(args)
-        observe_current = bool(args.get("observe_current"))
-        page = await self._get_active_page(observe_current=observe_current and action not in ("switch_tab", "new_tab"))
+        # Strict boolean semantics matching Node server.mjs (`=== true`): non-bool strings like "true"/"false" are False.
+        observe_current = (args.get("observe_current") is True)
+        is_fg_probe = (args.get("foreground_probe") is True)
+        if action in ("url", "title", "tabs") and (is_fg_probe or observe_current):
+            return await self._probe_foreground_readonly(action=action)
+
+        # P0-1: Atomic pre-navigation verification for protected open (expectedTabId / requireSafeNavigation).
+        # Binds the exact target_page by expectedTabId (NEVER re-selects pages, NEVER wakes/creates pages,
+        # NEVER dismisses pending dialogs) and re-verifies live focus & pending dialogs right before goto.
+        require_safe_nav = (args.get("requireSafeNavigation") is True) or bool(str(args.get("expectedTabId") or "").strip())
+        if action == "open" and not args.get("new_tab") and require_safe_nav:
+            expected_tab_id = str(args.get("expectedTabId") or "").strip()
+            if not expected_tab_id:
+                raise _StructuredBrowserError(
+                    "受保护的导航缺少 expectedTabId，已暂停覆盖（零导航、零关闭弹窗）。请先核实当前标签页。",
+                    error_category="cross_tab_guard",
+                )
+            if not self.connected or self._context is None:
+                raise _StructuredBrowserError(
+                    "导航前原子复核发现浏览器未连接，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="foreground_uncertain",
+                )
+            initial_open_pages = self._valid_pages()
+            initial_page_ids: tuple[int, ...] | None = tuple(id(pg) for pg in initial_open_pages)
+            bound_page = next(
+                (pg for pg in initial_open_pages if self._get_page_tab_id(pg) == expected_tab_id),
+                None,
+            )
+            if bound_page is None:
+                raise _StructuredBrowserError(
+                    "导航前原子复核未找到目标标签页，已暂停受保护导航（零导航、零关闭弹窗）。",
+                    error_category="cross_tab_guard",
+                )
+            page = bound_page
+        else:
+            initial_page_ids = None
+            page = await self._get_active_page(observe_current=observe_current and action not in ("switch_tab", "new_tab"))
         overlay_hint: dict[str, Any] | None = None
         auto_dismissed_dialog: dict[str, Any] | None = None
 
-        if action in ("open", "reload", "back", "forward", "close_tab") and page in self._pending_dialogs:
+        is_protected_open_pre = (action == "open" and not args.get("new_tab") and require_safe_nav)
+        if not is_protected_open_pre and action in ("open", "reload", "back", "forward", "close_tab") and page in self._pending_dialogs:
             auto_dismissed_dialog = await self._dismiss_stale_dialog_for_navigation(page)
-        elif action not in ("dialog", "tabs", "switch_tab", "new_tab", "url", "title", "cookies") and page in self._pending_dialogs:
+        elif not is_protected_open_pre and action not in ("dialog", "tabs", "switch_tab", "new_tab", "url", "title", "cookies") and page in self._pending_dialogs:
             pending_info = self._pending_dialog_payload(page) or {"pending": True}
             raise _PendingDialogError(
                 f"A JS {pending_info.get('type', 'alert')} dialog is pending on this page; "
@@ -2998,27 +6223,90 @@ class BrowserEngine:
 
         if action == "open":
             url = _normalize_url(args.get("url") or args.get("target") or "")
+            is_protected_open = not args.get("new_tab") and require_safe_nav
             if args.get("new_tab"):
                 page = await self._create_fresh_page()
             wait_until = str(args.get("wait_until") or "domcontentloaded")
-            timeout_ms = int(args.get("timeout_ms") or 30_000)
-            dialog_triggered, goto_res = await self._await_with_dialog_guard(
-                page,
-                self._goto_with_crash_recovery(
+            timeout_ms = _normalize_trusted_timeout_ms(int(args.get("timeout_ms") or 30_000)) or 30_000
+            if is_protected_open:
+                exp_tid = str(args.get("expectedTabId") or "").strip()
+
+                def _assert_protected_open_sync() -> None:
+                    self._assert_revision_not_revoked(revision)
+                    cur_pages = self._valid_pages()
+                    if (
+                        not self.connected
+                        or self._context is None
+                        or (initial_page_ids is not None and tuple(id(pg) for pg in cur_pages) != initial_page_ids)
+                        or page not in cur_pages
+                        or self._active_page is not page
+                        or self._get_page_tab_id(page) != exp_tid
+                        or any(pg in self._pending_dialogs for pg in cur_pages)
+                    ):
+                        raise _StructuredBrowserError(
+                            "派发 goto 前同步复核发现标签页变化或出现待处理弹窗，已暂停受保护导航（零导航、零关闭弹窗）。",
+                            error_category="cross_tab_guard",
+                        )
+
+                # Execute final live focus/page-set/dialog/revision verification INSIDE the task with a
+                # strict `goto_dispatched` phase boundary:
+                # - Pre-dispatch (`goto_dispatched[0] == False`): any dialog immediately cancels & drains
+                #   the verification task cleanly and raises `cross_tab_guard` (never pauses or returns ok=True);
+                # - Post-dispatch (`goto_dispatched[0] == True`): only genuinely dispatched `page.goto()` uses
+                #   dialog guard, with ZERO await/create_task gap between final target probe and `page.goto()`.
+                goto_dispatched = [False]
+
+                async def _protected_goto_coro():
+                    await self._verify_protected_open_target(
+                        page,
+                        exp_tid,
+                        baseline_page_ids=initial_page_ids,
+                        control_check=control_check,
+                        revision=revision,
+                    )
+                    _assert_protected_open_sync()
+                    goto_dispatched[0] = True
+                    await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                    return page, False
+
+                nav_coro = _protected_goto_coro()
+                guard_is_dispatched = lambda: goto_dispatched[0]
+            else:
+                nav_coro = self._goto_with_crash_recovery(
                     page,
                     url,
                     wait_until=wait_until,
                     timeout_ms=timeout_ms,
                     action="open",
-                ),
-            )
+                    allow_crash_recovery=True,
+                )
+                guard_is_dispatched = None
+            try:
+                dialog_triggered, goto_res = await self._await_with_dialog_guard(
+                    page,
+                    nav_coro,
+                    eager=is_protected_open,
+                    is_dispatched=guard_is_dispatched,
+                    revision=revision if is_protected_open else None,
+                )
+            except Exception as open_err:
+                raw_sens = _is_sensitive_raw_error(open_err)
+                if _is_real_timeout_exception(open_err):
+                    raise _StructuredBrowserError(
+                        str(open_err),
+                        timeout_ms=None if raw_sens else timeout_ms,
+                        error_sensitive=raw_sens,
+                        page_key=self._build_page_key(page),
+                    ) from open_err
+                raise
             recovered = False
             if not dialog_triggered and isinstance(goto_res, tuple):
                 page, recovered = goto_res
-            try:
-                await page.bring_to_front()
-            except Exception:
-                pass
+            if not is_protected_open:
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
             out = {"ok": True, "action": "open", **(await self._page_meta(page))}
             if recovered:
                 out["recoveredFromCrash"] = True
@@ -3070,50 +6358,222 @@ class BrowserEngine:
 
         elif action == "read":
             max_chars = max(500, min(100_000, int(args.get("max_chars") or 24_000)))
-            text = await page.evaluate(
-                "(limit) => ((document.body && document.body.innerText) || '').replace(/\\n{3,}/g, '\\n\\n').trim().slice(0, limit)",
-                max_chars,
+            # Fetch beyond max_chars (up to +4096 chars + +2048 lookahead for boundary URL) so sanitize_urls_in_text
+            # ALWAYS runs on complete URLs BEFORE slicing to max_chars; if an ultra-long URL remains unclosed
+            # beyond lookahead, drop/replace that unclosed URL fragment with "[url_truncated]" (never pass half-userinfo as host!).
+            raw_limit = min(max_chars + 4096, 150_000)
+            raw_text = await page.evaluate(
+                """(limit) => {
+                  const s = ((document.body && document.body.innerText) || '').replace(/\\n{3,}/g, '\\n\\n').trim();
+                  if (s.length <= limit) return s;
+                  let end = limit;
+                  while (end < s.length && end < limit + 2048 && !/\\s/.test(s[end])) end++;
+                  if (end < s.length && !/\\s/.test(s[end])) {
+                    let tokStart = end;
+                    while (tokStart > 0 && !/\\s/.test(s[tokStart - 1])) tokStart--;
+                    const tok = s.slice(tokStart, end);
+                    if (/(?:https?|wss?|ftp):\\/\\//i.test(tok)) {
+                      const urlIdx = tok.search(/(?:https?|wss?|ftp):\\/\\//i);
+                      return s.slice(0, tokStart + urlIdx) + '[url_truncated]';
+                    }
+                  }
+                  return s.slice(0, end);
+                }""",
+                raw_limit,
             )
-            out = {"ok": True, "action": "read", **(await self._page_meta(page)), "text": text}
+            raw_str = str(raw_text or "")
+            # Python-side defensive guard: if raw_str hit raw_limit with an unclosed trailing URL token, drop it before sanitizing!
+            if len(raw_str) >= raw_limit and not raw_str[-1].isspace():
+                tok_start = len(raw_str)
+                while tok_start > 0 and not raw_str[tok_start - 1].isspace():
+                    tok_start -= 1
+                trailing_tok = raw_str[tok_start:]
+                url_m = re.search(r"(?:https?|wss?|ftp)://", trailing_tok, re.I)
+                if url_m is not None:
+                    raw_str = raw_str[: tok_start + url_m.start()] + "[url_truncated]"
+            clean_text = sanitize_urls_in_text(raw_str)[:max_chars]
+            out = {"ok": True, "action": "read", **(await self._page_meta(page)), "text": clean_text}
 
         elif action == "click":
             self._last_download.pop(page, None)
             click_timeout = _timeout_ms(args, 4000)
+            click_deadline = time.monotonic() + (click_timeout / 1000.0)
             button = str(args.get("button") or "left")
             double = bool(args.get("double"))
             dialog_triggered = False
             if args.get("ref") is not None or args.get("selector") or args.get("role") or args.get("text"):
-                elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
+                elem, target_desc, elem_frame = await self._resolve_element_handle(
+                    page, args, deadline=click_deadline,
+                )
                 try:
-                    await elem.scroll_into_view_if_needed(timeout=click_timeout)
-                    target_desc = await self._describe_target(elem, target_desc)
-                    overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
+                    scroll_budget_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
+                    if scroll_budget_ms <= 0:
+                        raise _StructuredBrowserError(
+                            f"ElementHandle.scroll_into_view_if_needed: Timeout {click_timeout}ms exceeded.",
+                            timeout_ms=click_timeout,
+                            click_strategy="standard",
+                            page_key=self._build_page_key(page),
+                        )
+                    try:
+                        await elem.scroll_into_view_if_needed(timeout=scroll_budget_ms)
+                    except Exception as scroll_err:
+                        raw_sens = _is_sensitive_raw_error(scroll_err)
+                        if _is_real_timeout_exception(scroll_err):
+                            raise _StructuredBrowserError(
+                                str(scroll_err),
+                                timeout_ms=None if raw_sens else scroll_budget_ms,
+                                error_sensitive=raw_sens,
+                                click_strategy="standard",
+                                page_key=self._build_page_key(page),
+                            ) from scroll_err
+                        raise
+                    rem_after_scroll_s = max(0.0, click_deadline - time.monotonic())
+                    if rem_after_scroll_s > 0.08:
+                        probe_cap = min(OVERLAY_PROBE_TIMEOUT_S, rem_after_scroll_s * 0.25)
+                        target_desc = await self._describe_target(elem, target_desc, timeout_s=probe_cap)
+                        rem_for_ov = max(0.0, click_deadline - time.monotonic())
+                        if rem_for_ov > 0.08:
+                            ov_deadline = time.monotonic() + min(OVERLAY_PROBE_TIMEOUT_S, rem_for_ov * 0.25)
+                            overlay_hint = await self._compute_element_overlay(
+                                elem, page=page, frame=elem_frame, deadline=ov_deadline,
+                            )
                     if control_check is not None:
-                        await control_check(revision)
+                        ctrl_rem = click_deadline - time.monotonic()
+                        if ctrl_rem <= 0:
+                            raise _StructuredBrowserError(
+                                f"ElementHandle.click: Timeout {click_timeout}ms exceeded before control check.",
+                                timeout_ms=click_timeout,
+                                click_strategy="standard",
+                                page_key=self._build_page_key(page),
+                            )
+                        await asyncio.wait_for(control_check(revision), timeout=ctrl_rem)
+                    rem_for_click_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
+                    if rem_for_click_ms <= 0:
+                        raise _StructuredBrowserError(
+                            f"ElementHandle.click: Timeout {click_timeout}ms exceeded.",
+                            timeout_ms=click_timeout,
+                            click_strategy="standard",
+                            page_key=self._build_page_key(page),
+                        )
+                    # Reserve a bounded slice INSIDE click_deadline for read-only interception diagnosis
+                    # so total click+diagnosis never overruns the single monotonic deadline.
+                    if rem_for_click_ms >= 150:
+                        diag_reserve_ms = min(120, rem_for_click_ms - MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms // 4)
+                        click_phase_ms = max(MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms - diag_reserve_ms)
+                    else:
+                        click_phase_ms = rem_for_click_ms
                     click_coro = (
-                        elem.dblclick(button=button, timeout=click_timeout)
+                        elem.dblclick(button=button, timeout=click_phase_ms)
                         if double
-                        else elem.click(button=button, timeout=click_timeout)
+                        else elem.click(button=button, timeout=click_phase_ms)
                     )
-                    dialog_triggered, _ = await self._await_with_dialog_guard(page, click_coro)
+                    try:
+                        dialog_triggered, _ = await self._await_with_dialog_guard(page, click_coro)
+                    except Exception as click_err:
+                        raw_sens = _is_sensitive_raw_error(click_err)
+                        is_real_to = _is_real_timeout_exception(click_err)
+                        if _is_pointer_intercepted_error(click_err):
+                            diag = await self._diagnose_pointer_interception(
+                                elem,
+                                page=page,
+                                frame=elem_frame,
+                                dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                                deadline=click_deadline,
+                            )
+                            raise _StructuredBrowserError(
+                                str(click_err),
+                                error_category=diag["category"],
+                                timeout_ms=(click_phase_ms if is_real_to and not raw_sens else None),
+                                error_sensitive=raw_sens,
+                                click_strategy="standard",
+                                blocker_tag=diag.get("blockerTag", ""),
+                                blocker_role=diag.get("blockerRole", ""),
+                                page_key=self._build_page_key(page),
+                            ) from click_err
+                        if is_real_to:
+                            raise _StructuredBrowserError(
+                                str(click_err),
+                                timeout_ms=None if raw_sens else click_phase_ms,
+                                error_sensitive=raw_sens,
+                                click_strategy="standard",
+                                page_key=self._build_page_key(page),
+                            ) from click_err
+                        raise
                 finally:
                     await self._safe_dispose_elem(elem, dialog_pending=dialog_triggered or (page in self._pending_dialogs))
             elif args.get("x") is not None and args.get("y") is not None:
                 x, y = float(args["x"]), float(args["y"])
-                target_desc = await self._describe_target(
-                    page, f"coord:{int(x)},{int(y)}", f"() => ({TARGET_DESCRIPTION_JS})(document.elementFromPoint({x},{y}))",
-                )
-                overlay_hint = await self._compute_viewport_point_overlay(page, x, y)
+                target_desc = f"coord:{int(x)},{int(y)}"
+                rem_coord_s = click_deadline - time.monotonic()
+                if rem_coord_s > 0.08:
+                    desc_cap = min(OVERLAY_PROBE_TIMEOUT_S, rem_coord_s * 0.25)
+                    target_desc = await self._describe_target(
+                        page,
+                        target_desc,
+                        f"() => ({TARGET_DESCRIPTION_JS})(document.elementFromPoint({x},{y}))",
+                        timeout_s=desc_cap,
+                    )
+                    rem_ov_s = click_deadline - time.monotonic()
+                    if rem_ov_s > 0.08:
+                        ov_dl = time.monotonic() + min(OVERLAY_PROBE_TIMEOUT_S, rem_ov_s * 0.25)
+                        overlay_hint = await self._compute_viewport_point_overlay(page, x, y, deadline=ov_dl)
+                if control_check is not None:
+                    ctrl_rem_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
+                    if ctrl_rem_ms <= 0:
+                        raise _StructuredBrowserError(
+                            f"Mouse.click: Timeout {click_timeout}ms exceeded before control check.",
+                            timeout_ms=click_timeout,
+                            click_strategy="standard",
+                            page_key=self._build_page_key(page),
+                        )
+                    try:
+                        await asyncio.wait_for(control_check(revision), timeout=ctrl_rem_ms / 1000.0)
+                    except HandoffInterrupted:
+                        raise
+                    except Exception as ctrl_err:
+                        raw_sens = _is_sensitive_raw_error(ctrl_err)
+                        if _is_real_timeout_exception(ctrl_err):
+                            raise _StructuredBrowserError(
+                                str(ctrl_err),
+                                timeout_ms=None if raw_sens else ctrl_rem_ms,
+                                error_sensitive=raw_sens,
+                                click_strategy="standard",
+                                page_key=self._build_page_key(page),
+                            ) from ctrl_err
+                        raise
+                rem_mouse_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
+                if rem_mouse_ms <= 0:
+                    raise _StructuredBrowserError(
+                        f"Mouse.click: Timeout {click_timeout}ms exceeded before dispatch.",
+                        timeout_ms=click_timeout,
+                        click_strategy="standard",
+                        page_key=self._build_page_key(page),
+                    )
                 mouse_coro = (
                     page.mouse.dblclick(x, y, button=button)
                     if double
                     else page.mouse.click(x, y, button=button)
                 )
-                dialog_triggered, _ = await self._await_with_dialog_guard(page, mouse_coro)
+                try:
+                    dialog_triggered, _ = await asyncio.wait_for(
+                        self._await_with_dialog_guard(page, mouse_coro),
+                        timeout=rem_mouse_ms / 1000.0,
+                    )
+                except Exception as mouse_err:
+                    raw_sens = _is_sensitive_raw_error(mouse_err)
+                    if _is_real_timeout_exception(mouse_err):
+                        raise _StructuredBrowserError(
+                            str(mouse_err),
+                            timeout_ms=None if raw_sens else rem_mouse_ms,
+                            error_sensitive=raw_sens,
+                            click_strategy="standard",
+                            page_key=self._build_page_key(page),
+                        ) from mouse_err
+                    raise
             else:
                 raise ValueError("click requires ref, selector, role, text, or x/y coordinates.")
 
-            out = {"ok": True, "action": "click", "target": target_desc}
+            out = {"ok": True, "action": "click", "target": target_desc, "clickStrategy": "standard"}
 
         elif action in ("fill", "type"):
             text_val = args.get("value")
@@ -3143,10 +6603,32 @@ class BrowserEngine:
                 if elem and action == "fill":
                     if hasattr(elem, "get_attribute") and await elem.get_attribute("readonly") is not None:
                         raise ValueError("Input is readonly. Click the calendar or use evaluate to remove readonly first.")
-                    dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.fill(text_val, timeout=10_000))
+                    try:
+                        dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.fill(text_val, timeout=10_000))
+                    except Exception as fill_err:
+                        raw_sens = _is_sensitive_raw_error(fill_err)
+                        if _is_real_timeout_exception(fill_err):
+                            raise _StructuredBrowserError(
+                                str(fill_err),
+                                timeout_ms=None if raw_sens else 10_000,
+                                error_sensitive=raw_sens,
+                                page_key=self._build_page_key(page),
+                            ) from fill_err
+                        raise
                 else:
                     if elem:
-                        dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.click(timeout=4000))
+                        try:
+                            dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.click(timeout=4000))
+                        except Exception as focus_err:
+                            raw_sens = _is_sensitive_raw_error(focus_err)
+                            if _is_real_timeout_exception(focus_err):
+                                raise _StructuredBrowserError(
+                                    str(focus_err),
+                                    timeout_ms=None if raw_sens else 4000,
+                                    error_sensitive=raw_sens,
+                                    page_key=self._build_page_key(page),
+                                ) from focus_err
+                            raise
                     if not dialog_triggered:
                         if control_check is not None:
                             await control_check(revision)
@@ -3334,8 +6816,8 @@ class BrowserEngine:
                     "handled": True,
                     "accepted": accept,
                     "type": entry["type"],
-                    "message": entry["message"],
-                    "defaultValue": entry["defaultValue"],
+                    "message": sanitize_urls_in_text(entry["message"]),
+                    "defaultValue": sanitize_urls_in_text(entry["defaultValue"]),
                     **(await self._page_meta(page)),
                 }
                 if accept and prompt_text is not None:
@@ -3386,15 +6868,28 @@ class BrowserEngine:
             http_ok = bool(fetched.get("ok"))
             status = int(fetched.get("status") or 0)
             status_text = str(fetched.get("statusText") or "")
+            raw_fetch_body = str(fetched.get("body") or "")
+            is_fetch_truncated = bool(fetched.get("truncated"))
+            # Defensive Python guard: if a raw stub truncated at the 24,000-char boundary without running
+            # BROWSER_FETCH_JS URL sanitization, drop any unclosed trailing URL token BEFORE sanitizing!
+            if is_fetch_truncated and not fetched.get("urlsSanitized") and raw_fetch_body and not raw_fetch_body[-1].isspace():
+                tok_start = len(raw_fetch_body)
+                while tok_start > 0 and raw_fetch_body[tok_start - 1] not in " \t\r\n\"<>":
+                    tok_start -= 1
+                trailing_tok = raw_fetch_body[tok_start:]
+                url_m = re.search(r"(?:https?|wss?|ftp)://", trailing_tok, re.I)
+                if url_m is not None:
+                    raw_fetch_body = raw_fetch_body[: tok_start + url_m.start()] + "[url_truncated]"
+            clean_fetch_body = sanitize_urls_in_text(raw_fetch_body)[:FETCH_MAX_BODY_CHARS]
             out = {
                 "ok": http_ok,
                 "action": "fetch",
                 "status": status,
                 "statusText": status_text,
-                "url": str(fetched.get("url") or target_url),
+                "url": sanitize_sensitive_url(str(fetched.get("url") or target_url)),
                 "contentType": str(fetched.get("contentType") or ""),
-                "body": str(fetched.get("body") or ""),
-                "truncated": bool(fetched.get("truncated")),
+                "body": clean_fetch_body,
+                "truncated": is_fetch_truncated,
                 "bytes": int(fetched.get("bytes") or 0),
                 **({"binary": True} if fetched.get("binary") else {}),
                 **({} if http_ok else {"error": f"HTTP {status} {status_text}".strip()}),
@@ -3468,7 +6963,7 @@ class BrowserEngine:
                     page,
                     self._evaluate_js(page, str(script)),
                 )
-                val = None if dialog_triggered else eval_res
+                val = None if dialog_triggered else _sanitize_value_urls(eval_res)
             out = {"ok": True, "action": "evaluate", "value": val, **(await self._page_meta(page))}
 
         elif action == "screenshot":
@@ -3523,30 +7018,61 @@ class BrowserEngine:
                 raise ValueError(f"Invalid wait state '{state}'. Use 'visible' or 'hidden'.")
             wait_url = str(args.get("url") or "").strip()
             condition = str(args.get("condition") or "").strip()
-            deadline = time.monotonic() + timeout_ms / 1000
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            stage_budget_ms: int | None = None
 
-            def remaining_ms():
-                return max(1, round((deadline - time.monotonic()) * 1000))
+            def remaining_ms() -> int:
+                return _deadline_remaining_ms(deadline, cap_ms=timeout_ms)
 
-            if wait_url:
-                await self._wait_for_url(page, wait_url, timeout_ms / 1000, control_check, revision)
-            if condition:
-                handle = await _interruptible(
-                    page.wait_for_function(condition, timeout=remaining_ms()), control_check, revision,
-                )
-                if handle is not None:
-                    await handle.dispose()
-            if args.get("ref") is not None:
-                await self._wait_for_ref_state(page, int(args["ref"]), state, remaining_ms() / 1000, control_check, revision)
-            elif args.get("selector") or args.get("role") or args.get("text"):
-                make_locator, desc, _ = self._locator_spec(args)
-                await _interruptible(self._wait_for_locator_state(
-                    page, make_locator=make_locator, desc=desc, state=state, timeout_ms=remaining_ms(),
-                ), control_check, revision)
-            elif not wait_url and not condition:
-                raw_sec = args.get("seconds")
-                sec = 1.0 if (raw_sec is None or raw_sec == "") else max(0.0, min(30.0, float(raw_sec)))
-                await _interruptible(asyncio.sleep(sec), control_check, revision)
+            try:
+                if wait_url:
+                    rem = remaining_ms()
+                    if rem <= 0:
+                        raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for URL.")
+                    stage_budget_ms = rem
+                    await self._wait_for_url(page, wait_url, rem / 1000.0, control_check, revision)
+                if condition:
+                    rem = remaining_ms()
+                    if rem <= 0:
+                        raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for condition.")
+                    stage_budget_ms = rem
+                    handle = await _interruptible(
+                        page.wait_for_function(condition, timeout=rem), control_check, revision,
+                    )
+                    if handle is not None:
+                        await handle.dispose()
+                if args.get("ref") is not None:
+                    rem = remaining_ms()
+                    if rem <= 0:
+                        raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for ref.")
+                    stage_budget_ms = rem
+                    await self._wait_for_ref_state(page, int(args["ref"]), state, rem / 1000.0, control_check, revision)
+                elif args.get("selector") or args.get("role") or args.get("text"):
+                    rem = remaining_ms()
+                    if rem <= 0:
+                        raise TimeoutError(f"Timeout {timeout_ms}ms exceeded waiting for element.")
+                    stage_budget_ms = rem
+                    make_locator, desc, _ = self._locator_spec(args)
+                    await _interruptible(self._wait_for_locator_state(
+                        page, make_locator=make_locator, desc=desc, state=state, timeout_ms=rem,
+                    ), control_check, revision)
+                elif not wait_url and not condition:
+                    raw_sec = args.get("seconds")
+                    sec = 1.0 if (raw_sec is None or raw_sec == "") else max(0.0, min(30.0, float(raw_sec)))
+                    await _interruptible(asyncio.sleep(sec), control_check, revision)
+            except HandoffInterrupted:
+                raise
+            except Exception as wait_err:
+                raw_sens = _is_sensitive_raw_error(wait_err)
+                if _is_real_timeout_exception(wait_err):
+                    actual_ms = stage_budget_ms if stage_budget_ms is not None else timeout_ms
+                    raise _StructuredBrowserError(
+                        str(wait_err),
+                        timeout_ms=None if raw_sens else actual_ms,
+                        error_sensitive=raw_sens,
+                        page_key=self._build_page_key(page),
+                    ) from wait_err
+                raise
 
             out = {"ok": True, "action": "wait", "state": state, **(await self._page_meta(page))}
             if wait_url:

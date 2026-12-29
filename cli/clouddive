@@ -4172,6 +4172,10 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         out["bootstrapFile"] = provision_info["bootstrapFile"]
         if provision_info.get("bootstrapFiles"):
             out["bootstrapFiles"] = list(provision_info["bootstrapFiles"])
+        if "gitignoreWritten" in provision_info:
+            out["gitignoreWritten"] = bool(provision_info["gitignoreWritten"])
+        if provision_info.get("gitignoreStatus"):
+            out["gitignoreStatus"] = str(provision_info["gitignoreStatus"])
         out["image"] = provision_info["image"]
         out["imageSource"] = image_info["source"]
         out["isForkImage"] = bool(image_info["isForkDerived"])
@@ -7017,20 +7021,76 @@ def render_github_devcontainer_json(
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
 
+def _safe_url_for_error(raw_url):
+    """Strip userinfo, path, query, and fragment so error messages/stderr NEVER echo credentials."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return "[empty]"
+    try:
+        p = urllib.parse.urlparse(s)
+        scheme = (p.scheme or "").lower()
+        if scheme == "file":
+            return "file://[redacted]"
+        host = p.hostname or ""
+        if scheme and host:
+            try:
+                port = p.port
+            except ValueError:
+                port = None
+            host_fmt = f"[{host}]" if ":" in host else host
+            return f"{scheme}://{host_fmt}:{port}" if port else f"{scheme}://{host_fmt}"
+    except Exception:
+        pass
+    return "[redacted]"
+
+
+def _scrub_url_userinfo_in_text(text):
+    """Defensive stderr scrubber ensuring no `scheme://user:pass@host` credentials appear in CLI errors."""
+    s = str(text or "")
+    if "://" not in s or "@" not in s:
+        return s
+    return re.sub(
+        r"((?:https?|wss?|git|ssh)://)[^/\s@\"'<>]+@",
+        r"\1[redacted]@",
+        s,
+        flags=re.I,
+    )
+
+
 def _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=None, env=None):
     env = os.environ if env is None else env
+    eff_api = str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/")
     git_base = str(env.get("CLOUDDIVE_CNB_GIT_BASE_URL") or "").strip().rstrip("/")
     if git_base:
-        return f"{git_base}/{repo_slug}.git"
+        override_url = f"{git_base}/{repo_slug}.git"
+        # NEVER bypass write-remote validation for CLOUDDIVE_CNB_GIT_BASE_URL!
+        # Route EVERY override (including isolated local test `file://` root and network URLs) through
+        # `_repo_url_matches_trusted_source(..., purpose="write")` so plaintext `git://`, HTTPS->HTTP downgrade,
+        # foreign `ssh://`/host, embedded credentials, or untrusted `file://` paths immediately raise SECURITY REFUSAL
+        # with 0 Git writes AND without echoing raw `git_base` / credentials in exception or stderr!
+        if not _repo_url_matches_trusted_source(
+            override_url,
+            repo_slug,
+            api_endpoint=eff_api,
+            env=env,
+            purpose="write",
+            allow_local_file_override=True,
+        ):
+            raise CloudDiveError(
+                f"SECURITY REFUSAL: Untrusted CLOUDDIVE_CNB_GIT_BASE_URL override ({_safe_url_for_error(git_base)}) "
+                f"for '{repo_slug}' (API endpoint '{_safe_url_for_error(eff_api)}'). Refusing Git write."
+            )
+        return override_url
     if isinstance(repo_info, dict):
+        # Strictly enforce WRITE remote protocol allowlist (trusted HTTPS only, no git://, no ssh://, no file://, no HTTP downgrade).
         for key in ("git_url", "clone_url", "http_url_to_repo"):
             val = str(repo_info.get(key) or "").strip()
-            if val and "@" not in urllib.parse.urlparse(val).netloc:
+            if val and _repo_url_matches_trusted_source(val, repo_slug, api_endpoint=eff_api, env=env, purpose="write"):
                 return val
         web_url = str(repo_info.get("web_url") or "").strip().rstrip("/")
-        if web_url and "@" not in urllib.parse.urlparse(web_url).netloc:
+        if web_url and _repo_url_matches_trusted_source(web_url, repo_slug, api_endpoint=eff_api, env=env, purpose="write"):
             return web_url if web_url.endswith(".git") else f"{web_url}.git"
-    parsed = urllib.parse.urlparse(str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/"))
+    parsed = urllib.parse.urlparse(eff_api)
     host = parsed.netloc
     if host.startswith("api."):
         host = host[4:]
@@ -7177,6 +7237,14 @@ def _cnb_update_bootstrap_file(*, cfg, repo_slug, branch, cpus=None, resolution=
         return {"updated": True, "changes": changes, "file": ".cnb.yml"}
 
 
+def render_private_repo_gitignore():
+    """Return the root-anchored .gitignore template for newly created private CloudDive runtime repos."""
+    return (
+        "# CloudDive runtime state & browser profile (persisted via encrypted release archive, never commit to Git)\n"
+        "/.clouddive/\n"
+    )
+
+
 def bootstrap_cnb_repo_files(
     *,
     remote_url,
@@ -7222,18 +7290,52 @@ def bootstrap_cnb_repo_files(
             run_git(["remote", "add", "origin", remote_url], cwd=work_dir)
 
         work_root = work_dir.resolve()
+        work_norm_prefix = os.path.normpath(str(work_dir)) + os.sep
         written = []
         for rel_path, content in files.items():
             clean_rel = str(rel_path or "").strip().lstrip("/")
             if not clean_rel:
                 continue
-            target_path = (work_dir / clean_rel).resolve()
-            if not str(target_path).startswith(str(work_root) + os.sep):
+            parts = [p for p in clean_rel.replace("\\", "/").split("/") if p]
+            if "\\" in clean_rel or not parts or any(p in (".", "..", ".git") for p in parts):
                 raise CloudDiveError(f"Unsafe bootstrap file path '{rel_path}'.")
-            if has_remote_branch and target_path.is_file():
+            clean_rel = "/".join(parts)
+            raw_target = work_dir.joinpath(*parts)
+            if not os.path.normpath(str(raw_target)).startswith(work_norm_prefix):
+                raise CloudDiveError(f"Unsafe bootstrap file path '{rel_path}'.")
+            # Never overwrite any existing entry on the remote branch (regular file, dir, symlink, dangling symlink).
+            if has_remote_branch and (os.path.lexists(raw_target) or raw_target.is_symlink()):
                 continue
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(str(content), encoding="utf-8")
+            # Also skip safely if any existing ancestor in the cloned branch is a symlink or non-directory.
+            unsafe_existing_parent = False
+            cur_dir = work_dir
+            for seg in parts[:-1]:
+                cur_dir = cur_dir / seg
+                if os.path.lexists(cur_dir) or cur_dir.is_symlink():
+                    if os.path.islink(cur_dir) or not os.path.isdir(cur_dir):
+                        unsafe_existing_parent = True
+                        break
+            if unsafe_existing_parent:
+                continue
+            raw_target.parent.mkdir(parents=True, exist_ok=True)
+            resolved_parent = raw_target.parent.resolve()
+            if resolved_parent != work_root and not str(resolved_parent).startswith(str(work_root) + os.sep):
+                raise CloudDiveError(f"Unsafe bootstrap file path '{rel_path}'.")
+            if os.path.lexists(raw_target) or raw_target.is_symlink():
+                continue
+            fd = os.open(
+                raw_target,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+            try:
+                data = str(content).encode("utf-8")
+                view = memoryview(data)
+                pos = 0
+                while pos < len(view):
+                    pos += os.write(fd, view[pos:])
+            finally:
+                os.close(fd)
             written.append(clean_rel)
 
         if not written:
@@ -7632,6 +7734,278 @@ def _collect_other_local_bound_repos(
     return used
 
 
+def _strip_git_suffix(text):
+    s = str(text or "").strip().strip("/")
+    if s.lower().endswith(".git"):
+        s = s[:-4]
+    return s.strip("/")
+
+
+def _repo_url_matches_trusted_source(
+    raw_url,
+    expected_slug,
+    *,
+    api_endpoint="",
+    env=None,
+    purpose="metadata",
+    allow_local_file_override=False,
+):
+    """Strictly validate protocol, trusted platform host, and exact <owner>/<repo> path match.
+
+    Separates metadata identity verification (`purpose="metadata"`) from Git write remote selection (`purpose="write"`):
+    - `purpose="metadata"` allows trusted-host `https://` (no HTTPS->HTTP downgrade), `ssh://` / SCP `git@host:`,
+      platform read-only `git://` (e.g. GitHub `git://github.com/alice/desk.git`), and explicit test-isolated `file://`.
+    - `purpose="write"` ONLY allows trusted-host `https://` (or `http://` strictly when API endpoint itself is `http://`),
+      plus explicitly isolated local test `file://` directory root ONLY when `allow_local_file_override=True` is passed
+      by `_cnb_git_remote_url`; it strictly rejects unencrypted `git://`, `ssh://`, HTTP downgrade, and API-returned `file://`.
+    """
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    expected_low = _strip_git_suffix(expected_slug).lower()
+    if not expected_low or "/" not in expected_low:
+        return False
+
+    eff_api = str(api_endpoint or "").strip().rstrip("/")
+    parsed_api = urllib.parse.urlparse(eff_api) if eff_api else None
+    api_scheme = (parsed_api.scheme or "https").lower() if parsed_api else "https"
+    api_netloc = (parsed_api.netloc or "").lower() if parsed_api else ""
+    api_host = (parsed_api.hostname or "").lower() if parsed_api else ""
+    canonical_netloc = api_netloc[4:] if api_netloc.startswith("api.") else api_netloc
+    canonical_host = api_host[4:] if api_host.startswith("api.") else api_host
+    allowed_netlocs = {n for n in (api_netloc, canonical_netloc) if n}
+    allowed_hosts = {h for h in (api_host, canonical_host) if h}
+    is_write = (purpose == "write")
+
+    # SCP-style SSH URL: e.g. git@github.com:alice/desk.git (metadata identity only, never token-HTTPS write)
+    if "://" not in s and ":" in s:
+        if is_write:
+            return False
+        lhs, rhs = s.split(":", 1)
+        scp_host = (lhs.rsplit("@", 1)[-1] if "@" in lhs else lhs).strip().lower()
+        if not scp_host or not allowed_hosts or scp_host not in allowed_hosts:
+            return False
+        return _strip_git_suffix(rhs).lower() == expected_low
+
+    parsed = urllib.parse.urlparse(s)
+    scheme = (parsed.scheme or "").lower()
+
+    if scheme == "file":
+        # Never accept API-returned file:// for write remote selection; only allow explicitly isolated
+        # local test directory root when validating the CLOUDDIVE_CNB_GIT_BASE_URL env override.
+        if is_write and not allow_local_file_override:
+            return False
+        env_map = os.environ if env is None else env
+        git_base = str(env_map.get("CLOUDDIVE_CNB_GIT_BASE_URL") or "").strip().rstrip("/")
+        if not git_base.lower().startswith("file://"):
+            return False
+        base_parsed = urllib.parse.urlparse(git_base)
+        if base_parsed.netloc not in ("", "localhost") or parsed.netloc not in ("", "localhost"):
+            return False
+        base_path = os.path.normpath(base_parsed.path or "")
+        if not base_path or not os.path.isabs(base_path):
+            return False
+        slug_parts = [p for p in _strip_git_suffix(expected_slug).split("/") if p]
+        if len(slug_parts) < 2 or any(p in (".", "..") for p in slug_parts):
+            return False
+        cand_path = os.path.normpath(parsed.path or "")
+        expected_bare = os.path.normpath(os.path.join(base_path, "/".join(slug_parts) + ".git"))
+        expected_plain = os.path.normpath(os.path.join(base_path, "/".join(slug_parts)))
+        return cand_path.lower() in (expected_bare.lower(), expected_plain.lower())
+
+    if scheme in ("ssh", "git"):
+        # Plaintext git:// (GitHub read-only git_url) and ssh:// are valid for metadata identity verification
+        # ONLY on trusted platform hosts + exact slug, NEVER for Git write remotes!
+        if is_write:
+            return False
+        if scheme == "git" and "@" in parsed.netloc:
+            return False
+        proto_host = (parsed.hostname or "").lower()
+        if not proto_host or not allowed_hosts or proto_host not in allowed_hosts:
+            return False
+        return _strip_git_suffix(parsed.path).lower() == expected_low
+
+    if scheme in ("http", "https"):
+        if "@" in parsed.netloc:
+            return False
+        # Never allow HTTPS -> HTTP protocol downgrade when trusted API endpoint is HTTPS.
+        if api_scheme == "https" and scheme != "https":
+            return False
+        cand_netloc = (parsed.netloc or "").lower()
+        if not cand_netloc or not allowed_netlocs or cand_netloc not in allowed_netlocs:
+            return False
+        return _strip_git_suffix(parsed.path).lower() == expected_low
+
+    return False
+
+
+def _repo_url_matches_slug(raw_url, expected_slug, *, api_endpoint="", env=None, purpose="metadata"):
+    return _repo_url_matches_trusted_source(
+        raw_url, expected_slug, api_endpoint=api_endpoint, env=env, purpose=purpose,
+    )
+
+
+def _extract_repo_owner_value(meta):
+    """Extract normalized owner/namespace path from CNB or GitHub repository metadata."""
+    for key in ("owner", "namespace", "group"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().strip("/")
+        if isinstance(val, dict):
+            for sub in ("full_path", "path", "slug", "login", "username", "name"):
+                sv = str(val.get(sub) or "").strip().strip("/")
+                if sv:
+                    return sv
+    return ""
+
+
+def _verify_cnb_private_repo_meta(meta, expected_slug, *, api_endpoint=DEFAULT_API_ENDPOINT, env=None):
+    """Verify affirmative private visibility AND full owner/slug identity for CNB metadata.
+
+    Returns `(is_explicitly_non_private, is_explicit_conflict, is_verified_private_same_repo, reason)`.
+    Never treats empty `{}`, leaf-name-only metadata, or `visibility="public"` as a verified private repo.
+    Explicit identity or URL conflicts always flag `is_explicit_conflict=True` so callers abort immediately
+    without whitewashing via a follow-up GET or writing any bootstrap files.
+    """
+    if not isinstance(meta, dict) or not meta:
+        return False, False, False, "empty_response"
+    vl = meta.get("visibility_level")
+    v = meta.get("visibility")
+    if vl is not None and str(vl).strip().lower() != "private":
+        return True, True, False, f"visibility_level={vl!r}"
+    if v is not None and str(v).strip().lower() != "private":
+        return True, True, False, f"visibility={v!r}"
+    vis_verified = (vl is not None or v is not None)
+
+    expected_low = _strip_git_suffix(expected_slug).lower()
+    expected_owner_low, leaf_low = expected_low.rsplit("/", 1)
+    full_ident_matched = False
+
+    for key in ("path", "full_path", "full_name", "slug"):
+        raw = str(meta.get(key) or "").strip()
+        if raw:
+            if _strip_git_suffix(raw).lower() != expected_low:
+                return False, True, False, f"{key}_mismatch"
+            full_ident_matched = True
+
+    owner_val = _extract_repo_owner_value(meta)
+    owner_matched = False
+    if owner_val:
+        if owner_val.lower() != expected_owner_low:
+            return False, True, False, "owner_mismatch"
+        owner_matched = True
+
+    name_val = str(meta.get("name") or "").strip()
+    name_matched = False
+    if name_val:
+        norm_name = _strip_git_suffix(name_val).lower()
+        if "/" in norm_name:
+            if norm_name != expected_low:
+                return False, True, False, "name_mismatch"
+            full_ident_matched = True
+            name_matched = True
+        else:
+            if norm_name != leaf_low:
+                return False, True, False, "name_mismatch"
+            name_matched = True
+    if owner_matched and name_matched:
+        full_ident_matched = True
+
+    for url_key in ("git_url", "clone_url", "ssh_url", "web_url", "http_url_to_repo"):
+        raw_u = str(meta.get(url_key) or "").strip()
+        if raw_u:
+            if not _repo_url_matches_trusted_source(
+                raw_u, expected_slug, api_endpoint=api_endpoint, env=env, purpose="metadata",
+            ):
+                return False, True, False, f"{url_key}_mismatch"
+            full_ident_matched = True
+
+    if not vis_verified:
+        return False, False, False, "missing_visibility"
+    if not full_ident_matched:
+        return False, False, False, "missing_full_identity"
+    return False, False, True, "ok"
+
+
+def _verify_github_private_repo_meta(meta, expected_slug, *, api_endpoint=DEFAULT_GITHUB_API_ENDPOINT, env=None):
+    """Verify affirmative private=True AND full owner/repo identity for GitHub metadata.
+
+    Returns `(is_explicitly_non_private, is_explicit_conflict, is_verified_private_same_repo, reason)`.
+    Never treats empty `{}`, leaf-name-only metadata, or `visibility="public"` as a verified private repo.
+    Explicit identity or URL conflicts always flag `is_explicit_conflict=True` so callers abort immediately
+    without whitewashing via a follow-up GET or writing any bootstrap files.
+    """
+    if not isinstance(meta, dict) or not meta:
+        return False, False, False, "empty_response"
+    if "private" in meta and meta.get("private") is not True:
+        return True, True, False, f"private={meta.get('private')!r}"
+    if meta.get("visibility") is not None and str(meta.get("visibility")).strip().lower() != "private":
+        return True, True, False, f"visibility={meta.get('visibility')!r}"
+    vis_verified = (meta.get("private") is True)
+
+    expected_low = _strip_git_suffix(expected_slug).lower()
+    expected_owner_low, leaf_low = expected_low.rsplit("/", 1)
+    full_ident_matched = False
+
+    full_name = str(meta.get("full_name") or "").strip()
+    if full_name:
+        if _strip_git_suffix(full_name).lower() != expected_low:
+            return False, True, False, "full_name_mismatch"
+        full_ident_matched = True
+
+    owner_val = _extract_repo_owner_value(meta)
+    owner_matched = False
+    if owner_val:
+        if owner_val.lower() != expected_owner_low:
+            return False, True, False, "owner_mismatch"
+        owner_matched = True
+
+    name_val = str(meta.get("name") or "").strip()
+    name_matched = False
+    if name_val:
+        norm_name = _strip_git_suffix(name_val).lower()
+        if "/" in norm_name:
+            if norm_name != expected_low:
+                return False, True, False, "name_mismatch"
+            full_ident_matched = True
+            name_matched = True
+        else:
+            if norm_name != leaf_low:
+                return False, True, False, "name_mismatch"
+            name_matched = True
+    if owner_matched and name_matched:
+        full_ident_matched = True
+
+    for url_key in ("html_url", "clone_url", "git_url", "ssh_url"):
+        raw_u = str(meta.get(url_key) or "").strip()
+        if raw_u:
+            if not _repo_url_matches_trusted_source(
+                raw_u, expected_slug, api_endpoint=api_endpoint, env=env, purpose="metadata",
+            ):
+                return False, True, False, f"{url_key}_mismatch"
+            full_ident_matched = True
+
+    if not vis_verified:
+        return False, False, False, "missing_private"
+    if not full_ident_matched:
+        return False, False, False, "missing_full_identity"
+    return False, False, True, "ok"
+
+
+def _cnb_content_file_exists(status_code, payload, expected_name):
+    return (
+        status_code == 200
+        and isinstance(payload, dict)
+        and str(payload.get("type") or "").strip().lower() not in ("", "empty")
+        and (
+            str(payload.get("name") or "").strip() == expected_name
+            or str(payload.get("path") or "").strip() == expected_name
+            or bool(payload.get("sha"))
+            or bool(payload.get("content"))
+        )
+    )
+
+
 def provision_cnb_private_repo(
     *,
     api_endpoint,
@@ -7671,6 +8045,7 @@ def provision_cnb_private_repo(
 
     actual_slug = None
     repo_created = False
+    verified_new_private_repo = False
     repo_info = {}
     last_conflict = None
 
@@ -7687,11 +8062,12 @@ def provision_cnb_private_repo(
             if avoid_collision:
                 last_conflict = (candidate, 200, "already exists remotely")
                 continue
-            vis_raw = data.get("visibility_level")
-            if vis_raw is None:
-                vis_raw = data.get("visibility")
-            vis_str = str(vis_raw or "").strip()
-            if vis_str.lower() != "private":
+            vl_raw = data.get("visibility_level")
+            v_raw = data.get("visibility")
+            vl_bad = vl_raw is not None and str(vl_raw).strip().lower() != "private"
+            v_bad = v_raw is not None and str(v_raw).strip().lower() != "private"
+            if (vl_raw is None and v_raw is None) or vl_bad or v_bad:
+                vis_str = str(vl_raw if vl_raw is not None else (v_raw if v_raw is not None else "unknown")).strip()
                 raise CloudDiveError(
                     f"SECURITY REFUSAL: CNB repository '{candidate}' already exists with "
                     f"visibility_level='{vis_str or 'unknown'}' (must be 'Private'). "
@@ -7709,14 +8085,48 @@ def provision_cnb_private_repo(
             }
             cst, cdata = cnb_api(tmp_cfg, "POST", f"/{encoded_owner}/-/repos", create_payload)
             if cst in (200, 201):
-                if isinstance(cdata, dict):
-                    created_vis = cdata.get("visibility_level")
-                    if created_vis is not None and str(created_vis).strip().lower() != "private":
-                        raise CloudDiveError(
-                            f"SECURITY REFUSAL: Newly created CNB repository '{candidate}' reported "
-                            f"visibility_level='{created_vis}' (expected 'Private'). Aborting."
+                is_non_priv, is_conflict, is_verified, _reason = _verify_cnb_private_repo_meta(
+                    cdata, candidate, api_endpoint=api_endpoint, env=env,
+                )
+                if is_non_priv:
+                    raise CloudDiveError(
+                        f"SECURITY REFUSAL: Newly created CNB repository '{candidate}' reported "
+                        f"non-private visibility ({_reason}, expected 'Private'). Aborting."
+                    )
+                if is_conflict:
+                    # Explicit identity or untrusted remote URL conflict in POST response:
+                    # immediately abort with ZERO follow-up GET and ZERO template/bootstrap writes!
+                    raise CloudDiveError(
+                        f"SECURITY REFUSAL: Newly created CNB repository '{candidate}' returned conflicting "
+                        f"or untrusted repository metadata ({_reason}). Refusing to write any files."
+                    )
+                if is_verified:
+                    repo_info = dict(cdata) if isinstance(cdata, dict) else {}
+                    verified_new_private_repo = True
+                else:
+                    # Incomplete create response (missing visibility/full identity, no explicit conflict):
+                    # confirm both privacy and full owner/slug identity via GET, discarding unverified POST metadata.
+                    repo_info = {}
+                    vst, vdata = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}")
+                    if vst == 200 and isinstance(vdata, dict):
+                        v_non_priv, v_conflict, v_verified, v_reason = _verify_cnb_private_repo_meta(
+                            vdata, candidate, api_endpoint=api_endpoint, env=env,
                         )
-                    repo_info = cdata
+                        if v_non_priv:
+                            raise CloudDiveError(
+                                f"SECURITY REFUSAL: Newly created CNB repository '{candidate}' reported "
+                                f"non-private visibility ({v_reason}, expected 'Private'). Aborting."
+                            )
+                        if v_conflict:
+                            # Unconditionally reject any metadata/URL conflict on follow-up GET regardless of
+                            # CLOUDDIVE_CNB_GIT_BASE_URL — never set repo_created=True and write ZERO files!
+                            raise CloudDiveError(
+                                f"SECURITY REFUSAL: CNB repository '{candidate}' returned conflicting "
+                                f"or untrusted metadata on verification ({v_reason}). Refusing to write any files."
+                            )
+                        if v_verified:
+                            repo_info = dict(vdata)
+                            verified_new_private_repo = True
                 actual_slug = candidate
                 repo_created = True
                 break
@@ -7775,17 +8185,9 @@ def provision_cnb_private_repo(
 
     ref_q = urllib.parse.quote(branch, safe="")
     fst, fdata = cnb_api(tmp_cfg, "GET", f"/{encoded_actual}/-/git/contents/.cnb.yml?ref={ref_q}")
-    cnb_yml_exists = (
-        fst == 200
-        and isinstance(fdata, dict)
-        and str(fdata.get("type") or "").strip().lower() not in ("", "empty")
-        and (
-            str(fdata.get("name") or "").strip() == ".cnb.yml"
-            or str(fdata.get("path") or "").strip() == ".cnb.yml"
-            or bool(fdata.get("sha"))
-            or bool(fdata.get("content"))
-        )
-    )
+    cnb_yml_exists = _cnb_content_file_exists(fst, fdata, ".cnb.yml")
+
+    bootstrap_payload = {}
     if not cnb_yml_exists:
         cnb_yml = render_cnb_bootstrap_yaml(
             image=image,
@@ -7798,21 +8200,45 @@ def provision_cnb_private_repo(
         )
         web_trigger_yml = render_cnb_web_trigger_yml(image=image, env=env)
         api_trigger_yml = render_cnb_api_trigger_yml(image=image, env=env)
+        bootstrap_payload[".cnb.yml"] = cnb_yml
+        bootstrap_payload[".cnb/web_trigger.yml"] = web_trigger_yml
+        bootstrap_payload[".cnb/api_trigger.yml"] = api_trigger_yml
+
+    gitignore_exists_remote = False
+    if verified_new_private_repo:
+        if cnb_yml_exists:
+            gist, gidata = cnb_api(tmp_cfg, "GET", f"/{encoded_actual}/-/git/contents/.gitignore?ref={ref_q}")
+            gitignore_exists_remote = _cnb_content_file_exists(gist, gidata, ".gitignore")
+        if not gitignore_exists_remote:
+            bootstrap_payload[".gitignore"] = render_private_repo_gitignore()
+
+    if bootstrap_payload:
         remote_url = _cnb_git_remote_url(api_endpoint, actual_slug, repo_info=repo_info, env=env)
+        commit_msg = (
+            "chore: bootstrap CloudDive .cnb.yml and CNB web triggers"
+            if ".cnb.yml" in bootstrap_payload
+            else "chore: bootstrap CloudDive .gitignore"
+        )
         bootstrap_files = bootstrap_cnb_repo_files(
             remote_url=remote_url,
             cnb_token=cnb_token,
             branch=branch,
-            files={
-                ".cnb.yml": cnb_yml,
-                ".cnb/web_trigger.yml": web_trigger_yml,
-                ".cnb/api_trigger.yml": api_trigger_yml,
-            },
+            files=bootstrap_payload,
             repo_created=repo_created,
-            commit_message="chore: bootstrap CloudDive .cnb.yml and CNB web triggers",
+            commit_message=commit_msg,
             env=env,
         )
         bootstrap_file_written = ".cnb.yml" in bootstrap_files
+
+    gitignore_written = ".gitignore" in bootstrap_files
+    if gitignore_written:
+        gitignore_status = "created"
+    elif verified_new_private_repo:
+        gitignore_status = "exists"
+    elif repo_created:
+        gitignore_status = "skipped_unverified_private"
+    else:
+        gitignore_status = "skipped_existing_repo"
 
     return {
         "repo": actual_slug,
@@ -7822,6 +8248,8 @@ def provision_cnb_private_repo(
         "bootstrapFileWritten": bootstrap_file_written,
         "bootstrapFile": ".cnb.yml",
         "bootstrapFiles": bootstrap_files,
+        "gitignoreWritten": gitignore_written,
+        "gitignoreStatus": gitignore_status,
         "image": image,
         "secretsRepo": secrets_repo,
         "secretsFileName": eff_secrets_filename,
@@ -7860,6 +8288,7 @@ def provision_github_private_repo(
 
     actual_slug = None
     repo_created = False
+    verified_new_private_repo = False
     repo_info = {}
     auth_login = None
     last_conflict = None
@@ -7906,12 +8335,44 @@ def provision_github_private_repo(
             }
             cst, cdata = github_api(tmp_cfg, "POST", create_path, create_payload)
             if cst in (200, 201):
-                if isinstance(cdata, dict):
-                    if "private" in cdata and cdata.get("private") is not True:
-                        raise CloudDiveError(
-                            f"SECURITY REFUSAL: Newly created GitHub repository '{candidate}' did not confirm private=true. Aborting."
+                is_non_priv, is_conflict, is_verified, _reason = _verify_github_private_repo_meta(
+                    cdata, candidate, api_endpoint=api_endpoint, env=env,
+                )
+                if is_non_priv:
+                    raise CloudDiveError(
+                        f"SECURITY REFUSAL: Newly created GitHub repository '{candidate}' did not confirm private=true ({_reason}). Aborting."
+                    )
+                if is_conflict:
+                    # Explicit identity or untrusted URL conflict in POST response:
+                    # immediately abort with ZERO follow-up GET and ZERO template/bootstrap writes!
+                    raise CloudDiveError(
+                        f"SECURITY REFUSAL: Newly created GitHub repository '{candidate}' returned conflicting "
+                        f"or untrusted repository metadata ({_reason}). Refusing to write any files."
+                    )
+                if is_verified:
+                    repo_info = dict(cdata) if isinstance(cdata, dict) else {}
+                    verified_new_private_repo = True
+                else:
+                    # Incomplete create response (missing private=true/full owner/repo identity, no conflict):
+                    # confirm both private=true and full identity via GET, discarding unverified POST metadata.
+                    repo_info = {}
+                    vst, vdata = github_api(tmp_cfg, "GET", f"/repos/{owner_q}/{repo_q}")
+                    if vst == 200 and isinstance(vdata, dict):
+                        v_non_priv, v_conflict, v_verified, v_reason = _verify_github_private_repo_meta(
+                            vdata, candidate, api_endpoint=api_endpoint, env=env,
                         )
-                    repo_info = cdata
+                        if v_non_priv:
+                            raise CloudDiveError(
+                                f"SECURITY REFUSAL: Newly created GitHub repository '{candidate}' did not confirm private=true ({v_reason}). Aborting."
+                            )
+                        if v_conflict:
+                            raise CloudDiveError(
+                                f"SECURITY REFUSAL: GitHub repository '{candidate}' returned conflicting "
+                                f"or untrusted metadata on verification ({v_reason}). Refusing to write any files."
+                            )
+                        if v_verified:
+                            repo_info = dict(vdata)
+                            verified_new_private_repo = True
                 actual_slug = candidate
                 repo_created = True
                 break
@@ -7953,6 +8414,52 @@ def provision_github_private_repo(
         or DEFAULT_BRANCH
     )
     ref_q = urllib.parse.quote(target_branch, safe="")
+
+    # Only when this call explicitly created AND verified the private repository (same repo identity
+    # and affirmative private=true): create-only `.gitignore` (no sha) BEFORE `.devcontainer/devcontainer.json`.
+    # Re-check on 409/422 conflict, never write on unknown errors, and safely skip+report on pre-existing or unverified repos.
+    gitignore_written = False
+    gitignore_status = (
+        "skipped_unverified_private"
+        if (repo_created and not verified_new_private_repo)
+        else "skipped_existing_repo"
+    )
+    if verified_new_private_repo:
+        gi_path = f"/repos/{owner_q}/{actual_repo_q}/contents/.gitignore"
+        gi_get_st, _gi_get_data = github_api(tmp_cfg, "GET", f"{gi_path}?ref={ref_q}")
+        if gi_get_st == 200:
+            gitignore_status = "exists"
+        elif gi_get_st == 404:
+            gi_payload = {
+                "message": "chore: bootstrap CloudDive .gitignore",
+                "content": base64.b64encode(render_private_repo_gitignore().encode("utf-8")).decode("ascii"),
+                "branch": target_branch,
+            }
+            gitignore_status = "skipped_error"
+            for attempt in range(3):
+                gpst, _gpdata = github_api(tmp_cfg, "PUT", gi_path, gi_payload)
+                if gpst in (200, 201):
+                    gitignore_written = True
+                    gitignore_status = "created"
+                    break
+                if gpst in (409, 422):
+                    chk_st, _chk_data = github_api(tmp_cfg, "GET", f"{gi_path}?ref={ref_q}")
+                    if chk_st == 200:
+                        gitignore_status = "exists"
+                        break
+                    if chk_st == 404 and attempt + 1 < 3:
+                        time.sleep(0.05 if "127.0.0.1" in api_endpoint else 1.0)
+                        continue
+                    gitignore_status = "skipped_error"
+                    break
+                if gpst == 404 and attempt + 1 < 3:
+                    time.sleep(0.05 if "127.0.0.1" in api_endpoint else 1.0)
+                    continue
+                gitignore_status = "skipped_error"
+                break
+        else:
+            gitignore_status = "skipped_error"
+
     content_path = f"/repos/{owner_q}/{actual_repo_q}/contents/.devcontainer/devcontainer.json"
     fst, _fdata = github_api(tmp_cfg, "GET", f"{content_path}?ref={ref_q}")
     bootstrap_file_written = False
@@ -7993,6 +8500,11 @@ def provision_github_private_repo(
             f"{_sanitize_secret_text(_fdata, github_token)}"
         )
 
+    bootstrap_files = [
+        *( [".gitignore"] if gitignore_written else [] ),
+        *( [".devcontainer/devcontainer.json"] if bootstrap_file_written else [] ),
+    ]
+
     return {
         "repo": actual_slug,
         "requestedRepo": requested_slug,
@@ -8000,6 +8512,9 @@ def provision_github_private_repo(
         "repoCreated": repo_created,
         "bootstrapFileWritten": bootstrap_file_written,
         "bootstrapFile": ".devcontainer/devcontainer.json",
+        "bootstrapFiles": bootstrap_files,
+        "gitignoreWritten": gitignore_written,
+        "gitignoreStatus": gitignore_status,
         "image": image,
         "branch": target_branch,
         "secretsSettingsUrl": f"https://github.com/{actual_slug}/settings/secrets/codespaces",
@@ -9388,6 +9903,10 @@ def op_profile_init(
         out["bootstrapFile"] = provision_info["bootstrapFile"]
         if provision_info.get("bootstrapFiles"):
             out["bootstrapFiles"] = list(provision_info["bootstrapFiles"])
+        if "gitignoreWritten" in provision_info:
+            out["gitignoreWritten"] = bool(provision_info["gitignoreWritten"])
+        if provision_info.get("gitignoreStatus"):
+            out["gitignoreStatus"] = str(provision_info["gitignoreStatus"])
         out["image"] = provision_info["image"]
         out["imageSource"] = image_info["source"]
         out["isForkImage"] = bool(image_info["isForkDerived"])
@@ -13768,10 +14287,11 @@ def main():
         )
         args.func(cfg, args)
     except CloudDiveError as err:
+        safe_err = _scrub_url_userinfo_in_text(str(err))
         if getattr(args, "json", False) and isinstance(err.details, dict) and err.details.get("needsSecretsPaste"):
-            payload = {"ok": False, "error": str(err), **err.details}
+            payload = {"ok": False, "error": safe_err, **err.details}
             print(json.dumps(payload, ensure_ascii=False, indent=2))
-        print(f"ERROR: {err}", file=sys.stderr)
+        print(f"ERROR: {safe_err}", file=sys.stderr)
         sys.exit(err.exit_code)
 
 

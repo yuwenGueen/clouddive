@@ -188,20 +188,128 @@ class BrowserParity(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 1.0)
 
     async def test_fast_blocker_diagnostics_and_readonly(self):
+        # Pure semantic modal dialog (no site-specific class names, no full-viewport fixed smuggling)
         await self.page.set_content("""
-          <input readonly id="date"><button>Search</button>
-          <ul id="ul_list1" class="popcitylist" style="position:fixed;inset:0;margin:0">Select</ul>
+          <input readonly id="date"><button id="target-btn" style="position:relative;width:120px;height:40px">Search</button>
+          <div id="dlg_panel_1" role="dialog" aria-modal="true" style="position:absolute;left:0;top:0;width:240px;height:120px;z-index:10">City Picker Dialog</div>
         """)
         started = time.monotonic()
         result = await self.engine.dispatch({"action": "fill", "selector": "#date", "value": "2026"})
         self.assertIn("readonly", result["result"]["error"])
         self.assertLess(time.monotonic() - started, 1.5)
-        for options, limit in (({}, 5.5), ({"timeout_ms": 350}, 1.5)):
+        for options, limit, max_to in (({}, 5.0, 4000), ({"timeout_ms": 350}, 0.9, 350)):
             started = time.monotonic()
-            result = await self.engine.dispatch({"action": "click", "target": "button", **options})
+            result = await self.engine.dispatch({"action": "click", "target": "#target-btn", **options})
             self.assertLess(time.monotonic() - started, limit)
-            self.assertIn("ul_list1", result["result"]["error"])
+            self.assertEqual(result["exitCode"], 1)
+            self.assertEqual(result["result"].get("errorCategory"), "pointer_intercepted_modal")
+            self.assertGreaterEqual(result["result"].get("timeoutMs", 0), 100)
+            self.assertLessEqual(result["result"].get("timeoutMs", 999999), max_to)
+            self.assertEqual(result["result"].get("clickStrategy"), "standard")
+            self.assertIn('role="dialog"', result["result"]["error"])
             self.assertIn("Escape", result["result"]["error"])
+            self.assertNotIn("dlg_panel_1", result["result"]["error"])
+            self.assertNotIn("City Picker Dialog", result["result"]["error"])
+
+        # Pure semantic non-modal overflow container (NO UI-library class names)
+        await self.page.set_content("""
+          <div style="position:relative;width:300px;height:60px">
+            <button id="ov-target" style="position:absolute;left:10px;top:10px;width:120px;height:40px">Export</button>
+            <nav id="overflow_nav_id" style="position:absolute;left:0;top:0;width:200px;height:60px;overflow:hidden">Overflow Label</nav>
+          </div>
+        """)
+        ov_res = await self.engine.dispatch({"action": "click", "target": "#ov-target", "timeout_ms": 300})
+        self.assertEqual(ov_res["exitCode"], 1)
+        self.assertEqual(ov_res["result"].get("errorCategory"), "pointer_intercepted_non_modal")
+        self.assertGreaterEqual(ov_res["result"].get("timeoutMs", 0), 100)
+        self.assertLessEqual(ov_res["result"].get("timeoutMs", 999999), 300)
+        self.assertIn("未发现弹窗", ov_res["result"]["error"])
+        self.assertNotIn("Press Escape", ov_res["result"]["error"])
+        self.assertNotIn("overflow_nav_id", ov_res["result"]["error"])
+        self.assertNotIn("Overflow Label", ov_res["result"]["error"])
+
+        # Shadow DOM cross-host modal + aria-modal="true" ancestor blocking pointer-events:none child
+        await self.page.set_content("""
+          <button id="sd-target" style="position:fixed;left:20px;top:20px;width:120px;height:40px">Go</button>
+          <div id="sd-host" role="dialog" aria-modal="true" style="position:fixed;left:0;top:0;width:260px;height:140px;z-index:20"></div>
+          <script>
+            const host = document.getElementById("sd-host");
+            const sr = host.attachShadow({ mode: "open" });
+            sr.innerHTML = '<div style="width:100%;height:100%">Shadow Modal Panel</div>';
+          </script>
+        """)
+        sd_res = await self.engine.dispatch({"action": "click", "target": "#sd-target", "timeout_ms": 300})
+        self.assertEqual(sd_res["exitCode"], 1)
+        self.assertEqual(sd_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+
+        await self.page.set_content("""
+          <div aria-modal="true" style="position:fixed;left:0;top:0;width:260px;height:140px">
+            <button id="pe-child" style="pointer-events:none;width:120px;height:40px">Child</button>
+          </div>
+        """)
+        pe_res = await self.engine.dispatch({"action": "click", "target": "#pe-child", "timeout_ms": 300})
+        self.assertEqual(pe_res["exitCode"], 1)
+        self.assertEqual(pe_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+
+        # P1-5: Nested aria-modal="true" > overflow:hidden container > pointer-events:none child MUST NOT return non_modal!
+        await self.page.set_content("""
+          <div aria-modal="true" role="dialog" style="position:fixed;left:0;top:0;width:280px;height:160px">
+            <div style="position:relative;overflow:hidden;width:220px;height:100px">
+              <button id="pe-nested-ov" style="pointer-events:none;width:120px;height:40px">Nested Child</button>
+            </div>
+          </div>
+        """)
+        pe_ov_res = await self.engine.dispatch({"action": "click", "target": "#pe-nested-ov", "timeout_ms": 300})
+        self.assertEqual(pe_ov_res["exitCode"], 1)
+        self.assertNotEqual(pe_ov_res["result"].get("errorCategory"), "pointer_intercepted_non_modal")
+        self.assertEqual(pe_ov_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+
+        # Permanent role=menu, inline combobox, and large fixed workspace MUST NOT misclassify as modal;
+        # class="crashed" on blocker MUST NOT close page!
+        await self.page.set_content("""
+          <button id="ws-target" style="position:fixed;left:20px;top:20px;width:100px;height:40px">Go</button>
+          <div class="crashed" role="menu" style="position:fixed;inset:0;z-index:20">Workspace Menu</div>
+        """)
+        ws_res = await self.engine.dispatch({"action": "click", "target": "#ws-target", "timeout_ms": 300})
+        self.assertEqual(ws_res["exitCode"], 1)
+        self.assertNotEqual(ws_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+        self.assertFalse(self.page.is_closed())
+
+        # Nested interactive child / sibling control covering target -> non-modal
+        await self.page.set_content("""
+          <div style="position:relative;width:240px;height:60px">
+            <button id="base-ctl" style="position:absolute;left:0;top:0;width:160px;height:40px">Base</button>
+            <button id="nested-ctl" style="position:absolute;left:0;top:0;width:160px;height:40px;z-index:2">Nested Control</button>
+          </div>
+        """)
+        nested_res = await self.engine.dispatch({"action": "click", "target": "#base-ctl", "timeout_ms": 300})
+        self.assertEqual(nested_res["exitCode"], 1)
+        self.assertEqual(nested_res["result"].get("errorCategory"), "pointer_intercepted_non_modal")
+        self.assertNotIn("Nested Control", nested_res["result"]["error"])
+
+        # Floating unlabeled div (neither modal nor non-modal container/interactive) -> unknown neutral hint
+        await self.page.set_content("""
+          <button id="unk-target" style="position:fixed;left:20px;top:20px;width:100px;height:40px">Go</button>
+          <div id="opaque_box_42" style="position:fixed;left:10px;top:10px;width:140px;height:80px;z-index:50">Opaque</div>
+        """)
+        unk_res = await self.engine.dispatch({"action": "click", "target": "#unk-target", "timeout_ms": 300})
+        self.assertEqual(unk_res["exitCode"], 1)
+        self.assertEqual(unk_res["result"].get("errorCategory"), "pointer_intercepted_unknown")
+        self.assertNotIn("Press Escape", unk_res["result"]["error"])
+        self.assertNotIn("opaque_box_42", unk_res["result"]["error"])
+
+        # Iframe target covered by parent-document modal backdrop -> pointer_intercepted_modal
+        await self.page.set_content("""
+          <iframe id="child" srcdoc="<button id='in-frame' style='width:120px;height:40px'>Inside</button>"
+                  style="width:240px;height:120px;border:0"></iframe>
+          <div role="dialog" aria-modal="true" id="parent_modal_box"
+               style="position:fixed;inset:0;z-index:999">Parent Modal</div>
+        """)
+        frame_res = await self.engine.dispatch({"action": "click", "target": "#in-frame", "timeout_ms": 300})
+        self.assertEqual(frame_res["exitCode"], 1)
+        self.assertEqual(frame_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+        self.assertIn("Escape", frame_res["result"]["error"])
+        self.assertNotIn("parent_modal_box", frame_res["result"]["error"])
 
     async def test_upload_input_chooser_and_download(self):
         await self.page.set_content("""

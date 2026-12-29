@@ -6,8 +6,48 @@ const SESSION_MS = 30 * 60_000;
 const RETENTION_MS = 60 * 60_000;
 const LIMIT = 600;
 const MASK = "[已隐藏]";
+export const MIN_TRUSTED_TIMEOUT_MS = 100;
+export const MAX_TRUSTED_TIMEOUT_MS = 300_000;
+const SENSITIVE_KEYWORD_RE = /密码|口令|验证码|校验码|动态码|密钥|银行卡|身份证|住址|私钥|password|passcode|cookie|authorization|\b(?:otp|pin|token|secret|bearer)\b|api[_ -]?key|access[_ -]?token/i;
 const LIVE_DEBUG_ON_VALUES = new Set(["1", "true", "yes", "on"]);
 const LIVE_DEBUG_OFF_VALUES = new Set(["0", "false", "no", "off"]);
+
+export function normalizeTrustedTimeoutMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) return undefined;
+  if (value < MIN_TRUSTED_TIMEOUT_MS || value > MAX_TRUSTED_TIMEOUT_MS) return undefined;
+  return value;
+}
+
+export function containsSensitiveOrSecret(value, secrets = []) {
+  const text = String(value ?? "");
+  if (!text) return false;
+  for (const secret of secrets) {
+    if (secret && text.includes(secret)) return true;
+  }
+  return SENSITIVE_KEYWORD_RE.test(text);
+}
+
+export function formatChatToolErrorLog(payload, { secrets = [], redactExtra = null, errorSensitive = false } = {}) {
+  const rawErr = String(payload?.error || "");
+  const preRedacted = typeof redactExtra === "function" ? String(redactExtra(rawErr) ?? "") : rawErr;
+  const hitSensitive = Boolean(errorSensitive) || containsSensitiveOrSecret(rawErr, secrets) || containsSensitiveOrSecret(preRedacted, secrets);
+  const cleanedErr = rawErr
+    ? (hitSensitive ? MASK : redactText(preRedacted, secrets).replace(/[\r\n\t]+/g, " ").trim().slice(0, 180))
+    : "";
+  const trustedTimeoutMs = !hitSensitive && payload?.action !== "evaluate"
+    ? normalizeTrustedTimeoutMs(payload?.timeoutMs)
+    : undefined;
+  const parts = [
+    `name=${String(payload?.name || "unknown")}`,
+    `action=${String(payload?.action || "unknown")}`,
+    `ms=${Number(payload?.ms) || 0}`,
+  ];
+  if (trustedTimeoutMs !== undefined) parts.push(`timeoutMs=${trustedTimeoutMs}`);
+  if (Number.isInteger(payload?.exitCode)) parts.push(`exit=${payload.exitCode}`);
+  if (payload?.timedOut) parts.push("timedOut=true");
+  if (cleanedErr) parts.push(`err=${cleanedErr}`);
+  return `[clouddive-chat] tool_error ${parts.join(" ")}`;
+}
 
 export function parseLiveDebugEnabled(value, fallback = true) {
   if (value === undefined || value === null) return Boolean(fallback);
@@ -60,7 +100,7 @@ function summarizeErrorForDebug(output) {
   const err = String(output?.error || "").trim();
   if (!err) return "";
   const firstLine = err.split(/\r?\n/).map(l => l.trim()).find(Boolean) || "";
-  if (/^(?:Page|Locator|Frame)\.[a-z_]+:/i.test(firstLine) || /Call log:|waiting for locator/i.test(err)) {
+  if (/^(?:Page|Locator|Frame|ElementHandle)\.[a-z_]+:/i.test(firstLine) || /Call log:|waiting for locator/i.test(err)) {
     return firstLine.replace(/locator\([^)]*\)/gi, "locator(…)").replace(/(["']).*?\1/g, "…");
   }
   return firstLine;
@@ -224,16 +264,28 @@ export function createLiveDebug({ secrets = [], now = Date.now, defaultEnabled =
             if (typeof output.exitCode === "number" && Number.isFinite(output.exitCode)) {
               data.exitCode = output.exitCode;
             }
-            // Playwright call logs may contain DOM snippets and typed values.
+            // Determine sensitive/secret gate and trusted engine timeoutMs BEFORE truncation/rewriting.
+            // Never extract timeoutMs from free-form error text, evaluate results, or caller args.
             const rawErr = String(output.error || "");
-            const timeout = /timeout (\d+)ms/i.exec(rawErr);
-            if (timeout) data.timeoutMs = Number(timeout[1]);
-            const method = /^(?:Page|Locator|Frame)\.[a-z_]+(?=:)/i.exec(rawErr);
+            const rawStderr = typeof output.stderr === "string" ? output.stderr : "";
+            const errSensitive =
+              Boolean(output.errorSensitive) ||
+              containsSensitiveOrSecret(rawErr, secrets) ||
+              containsSensitiveOrSecret(rawStderr, secrets);
+            const trustedTimeoutMs = !errSensitive && info.action !== "evaluate"
+              ? normalizeTrustedTimeoutMs(output.timeoutMs)
+              : undefined;
+            if (trustedTimeoutMs !== undefined) data.timeoutMs = trustedTimeoutMs;
+            const method = /^(?:Page|Locator|Frame|ElementHandle)\.[a-z_]+(?=:)/i.exec(rawErr);
             if (method) data.method = method[0];
-            const summarySource = summarizeErrorForDebug(output);
-            if (summarySource) {
-              const errorSummary = clean(summarySource).replace(/\s+/g, " ").trim().slice(0, 200);
-              if (errorSummary) data.errorSummary = errorSummary;
+            if (errSensitive) {
+              data.errorSummary = MASK;
+            } else {
+              const summarySource = summarizeErrorForDebug(output);
+              if (summarySource) {
+                const errorSummary = clean(summarySource).replace(/\s+/g, " ").trim().slice(0, 200);
+                if (errorSummary) data.errorSummary = errorSummary;
+              }
             }
           }
           push("tool_result", data, now(), atTurn);

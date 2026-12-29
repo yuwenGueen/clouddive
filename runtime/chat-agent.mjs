@@ -10,9 +10,14 @@ import {
   buildLocalTaskContext,
   normalizeCopilotToolCall,
   safeJsonParse,
+  sanitizeOutboundToolReceipt,
+  sanitizeSensitiveUrl,
+  sanitizeSnapshotText,
   toNestedFunctionTools,
+  truncateUrlSafe,
 } from "./live-providers.mjs";
 import { receipt } from "./live-tasks.mjs";
+import { containsSensitiveOrSecret, normalizeTrustedTimeoutMs } from "./live-debug.mjs";
 import { CNB_AI_UNAVAILABLE, classifyChatModelCapability, redactChatSecrets } from "./chat-secrets.mjs";
 
 export const MAX_CHAT_ITERATIONS = 40;
@@ -97,6 +102,183 @@ function stripAttachmentVision(att) {
 }
 
 const LOOP_WARNING = "相同调用已连续失败 2 次，请勿原样重试。根据报错改策略或参数。网页操作请检查 popups、tabsSummary 和遮挡浮层，用 snapshot(scope='viewport') 或 snapshot(scope='subtree', root=已知目标) 核实元素，联想框用 type(clear=true, submit=true) 替代 fill。";
+
+const POINTER_INTERCEPT_CATEGORIES = new Set([
+  "pointer_intercepted_modal",
+  "pointer_intercepted_non_modal",
+  "pointer_intercepted_unknown",
+]);
+const PROBE_BROWSER_ACTIONS = new Set([
+  "snapshot", "read", "url", "title", "tabs", "wait", "screenshot", "cookies", "pdf",
+]);
+const PROGRESS_DOM_ACTIONS = new Set(["click", "fill", "type", "select", "upload"]);
+const NAV_BROWSER_ACTIONS = new Set(["open", "new_tab", "switch_tab", "back", "forward", "close_tab"]);
+const SSO_HOST_RE = /^(?:sso|oauth|auth|idp|login|signin|accounts|passport)\./i;
+const SSO_PATH_RE = /\/(?:oauth2?|sso|saml|authorize|openid|oidc|cas\/login|login|signin)(?:\/|$)/i;
+const FOREGROUND_PROBE_TIMEOUT_MS = 1500;
+
+function pointerInterceptWarning(category) {
+  if (category === "pointer_intercepted_non_modal") {
+    return "当前页面已连续 2 次发生非模态指针拦截（未发现弹窗）。请勿反复按 Escape、执行 evaluate 或盲目更换 ref/坐标点击，先检查溢出菜单、滚动容器或 hover 展开，或确认目标元素是否被局部容器遮挡。";
+  }
+  if (category === "pointer_intercepted_modal") {
+    return "当前页面已连续 2 次被弹窗/遮罩拦截。请勿盲目更换 ref 重试，先明确关闭弹窗/遮罩或选择弹窗内选项，若无法关闭请停止并交由用户处理。";
+  }
+  return "当前页面已连续 2 次发生指针拦截。请勿盲目更换 ref 或坐标重试，请先用 snapshot 核实当前页面可见结构后再决定下一步，或交由用户处理。";
+}
+
+function pointerInterceptStopNotice(categories, safeError) {
+  const detail = truncateText(safeError || "指针事件被遮挡", 200);
+  const catList = Array.isArray(categories)
+    ? [...new Set(categories.filter((c) => POINTER_INTERCEPT_CATEGORIES.has(c)))]
+    : POINTER_INTERCEPT_CATEGORIES.has(categories)
+      ? [categories]
+      : [];
+  if (catList.length === 1 && catList[0] === "pointer_intercepted_non_modal") {
+    return `\n\n当前页面点击已累计 4 次被非模态容器/元素拦截，已停止本轮操作以避免继续空转。原因：${detail}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+  }
+  if (catList.length === 1 && catList[0] === "pointer_intercepted_modal") {
+    return `\n\n当前页面点击已累计 4 次被弹窗/遮罩拦截，已停止本轮操作以避免继续空转。原因：${detail}。请关闭遮挡弹窗或接管桌面处理后让我继续。`;
+  }
+  if (catList.length > 1) {
+    return `\n\n当前页面点击已累计 4 次发生多种类型的指针拦截，已停止本轮操作以避免继续空转。原因：${detail}。请先核实当前页面遮挡与布局，或接管桌面处理后让我继续。`;
+  }
+  return `\n\n当前页面点击已累计 4 次发生指针拦截，已停止本轮操作以避免继续空转。原因：${detail}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+}
+
+function isCoordinateOnlyClick(stepAction, stepArgs) {
+  if (stepAction !== "click") return false;
+  if (!stepArgs || typeof stepArgs !== "object") return false;
+  const hasCoords =
+    stepArgs.x !== undefined && stepArgs.x !== null && stepArgs.y !== undefined && stepArgs.y !== null;
+  const hasDomTarget =
+    (stepArgs.ref !== undefined && stepArgs.ref !== null && String(stepArgs.ref).trim() !== "") ||
+    Boolean(stepArgs.selector || stepArgs.role || stepArgs.text || stepArgs.target);
+  return hasCoords && !hasDomTarget;
+}
+
+function createBoundedSignal(parentSignal, timeoutMs) {
+  const ac = new AbortController();
+  if (parentSignal?.aborted) {
+    ac.abort(parentSignal.reason);
+    return { signal: ac.signal, cleanup: () => {} };
+  }
+  const onParentAbort = () => ac.abort(parentSignal.reason);
+  parentSignal?.addEventListener?.("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    ac.abort(new Error("Foreground probe timed out."));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener?.("abort", onParentAbort);
+    },
+  };
+}
+
+function canonicalUrlLocation(rawUrl) {
+  const url = String(rawUrl || "").trim();
+  if (!url) return "";
+  try {
+    const parsed = new URL(url);
+    const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+    if (scheme === "http" || scheme === "https") {
+      const host = (parsed.hostname || "").toLowerCase();
+      if (!host) return "";
+      const port = parsed.port || (scheme === "https" ? "443" : "80");
+      let path = parsed.pathname || "/";
+      if (path.length > 1) path = path.replace(/\/+$/, "") || "/";
+      let spaRoute = "";
+      const frag = (parsed.hash || "").replace(/^#/, "").trim();
+      if (frag.startsWith("/") || frag.startsWith("!/")) {
+        let route = frag.startsWith("!") ? frag.slice(1) : frag;
+        route = route.split("?")[0].split("&")[0].trim();
+        if (route && !route.includes("=")) {
+          if (route.length > 1) route = route.replace(/\/+$/, "") || "/";
+          spaRoute = `#${route.slice(0, 160)}`;
+        }
+      }
+      return `${scheme}://${host}:${port}${path}${spaRoute}`;
+    }
+    if (scheme === "about" || scheme === "chrome" || scheme === "file") {
+      return `${scheme}:${parsed.pathname || ""}`;
+    }
+    if (scheme === "data" || scheme === "blob") {
+      return `${scheme}:opaque`;
+    }
+  } catch {}
+  return "";
+}
+
+function canonicalTargetUrlKey(rawUrl) {
+  let text = String(rawUrl || "").trim();
+  if (!text) return "";
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(text)) text = `https://${text}`;
+  const loc = canonicalUrlLocation(text);
+  if (!loc) return "";
+  return `uk_${createHash("sha256").update(loc).digest("hex").slice(0, 24)}`;
+}
+
+function isLikelySsoOrAuthUrl(rawUrl) {
+  const text = String(rawUrl || "").trim();
+  if (!text) return false;
+  try {
+    const parsed = new URL(/^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`);
+    if (SSO_HOST_RE.test(parsed.hostname || "")) return true;
+    if (SSO_PATH_RE.test(parsed.pathname || "")) return true;
+  } catch {}
+  return false;
+}
+
+function extractStableTabId(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  return typeof obj.tabId === "string" && obj.tabId.trim() ? obj.tabId.trim() : "";
+}
+
+function extractTabKey(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const stable = extractStableTabId(obj);
+  if (stable) return stable;
+  if (Number.isInteger(obj.activeIndex)) return `idx${obj.activeIndex}`;
+  return "";
+}
+
+function resolveInternalPageKey(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  if (typeof obj.pageKey === "string" && obj.pageKey.trim()) return obj.pageKey.trim();
+  const loc = canonicalUrlLocation(obj.url);
+  if (!loc) return "";
+  const tid = extractTabKey(obj) || "active";
+  return `pk_${createHash("sha256").update(`${tid}|${loc}`).digest("hex").slice(0, 24)}`;
+}
+
+function isCrossTabOrPendingDialog(osc, obs) {
+  if (!osc || !obs || typeof obs !== "object") return false;
+  if (Array.isArray(obs.pendingDialogTabIds) && obs.pendingDialogTabIds.length > 0) return true;
+  const obsTabId = extractStableTabId(obs);
+  const obsActiveTabId = typeof obs.activeTabId === "string" && obs.activeTabId.trim() ? obs.activeTabId.trim() : "";
+  if (osc.anchorTabId) {
+    if (obsTabId && obsTabId !== osc.anchorTabId) return true;
+    if (obsActiveTabId && obsActiveTabId !== osc.anchorTabId) return true;
+  }
+  return false;
+}
+
+function isObservedJumpAway(osc, obs) {
+  if (!osc || !obs || typeof obs !== "object") return false;
+  if (obs.foregroundKnown !== true || obs.browserFocused !== true) return false;
+  if (!osc.anchorTabId || !extractStableTabId(obs)) return false;
+  if (isCrossTabOrPendingDialog(osc, obs)) return false;
+  const obsPageKey = resolveInternalPageKey(obs);
+  const obsUrlKey = canonicalTargetUrlKey(obs.url);
+  if (!obsPageKey && !obsUrlKey) return false;
+  if (isLikelySsoOrAuthUrl(obs.url) && !osc.anchorIsSso) return false;
+  if (obsPageKey && osc.anchorPageKey && obsPageKey === osc.anchorPageKey) return false;
+  if (obsUrlKey && (obsUrlKey === osc.anchorTargetKey || obsUrlKey === osc.anchorLandingKey)) return false;
+  return true;
+}
 
 function iterationLimit(value) {
   const n = Number(value);
@@ -406,7 +588,7 @@ function summarizeOutcome(name, action, out, secrets) {
         pieces.push(`${out.failedSteps} 步失败`);
       }
       const title = clean(out.title || "", 50);
-      const url = clean(out.url || "", 70);
+      const url = clean(sanitizeSensitiveUrl(out.url || ""), 70);
       if (title) pieces.push(title);
       else if (url) pieces.push(url);
       return pieces.join(" · ");
@@ -423,7 +605,7 @@ function summarizeOutcome(name, action, out, secrets) {
       return "无挂起弹窗";
     }
     const title = clean(out.title || "", 60);
-    const url = clean(out.url || "", 80);
+    const url = clean(sanitizeSensitiveUrl(out.url || ""), 80);
     const elemCount = Array.isArray(out.elements) ? out.elements.length : 0;
     const pieces = [];
     if (out.dialog?.pending) pieces.push(`待处理弹窗(${out.dialog.type || "dialog"})`);
@@ -717,13 +899,14 @@ async function readChatCompletion(resp, { model, signal, secrets, screenAttached
 }
 
 function serializeReceiptForModel(toolReceipt) {
-  const raw = JSON.stringify(toolReceipt);
+  const sanitized = sanitizeOutboundToolReceipt(toolReceipt);
+  const raw = JSON.stringify(sanitized);
   if (raw.length <= MAX_TOOL_CONTENT_CHARS) return raw;
-  if (toolReceipt.imageVisibleToModel === false || toolReceipt.loopWarning) {
-    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, failedStep } = toolReceipt;
-    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, loopWarning, error, failedStep, truncated: true });
+  if (sanitized.imageVisibleToModel === false || sanitized.loopWarning) {
+    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, failedStep } = sanitized;
+    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, failedStep, truncated: true });
   }
-  return `${raw.slice(0, MAX_TOOL_CONTENT_CHARS)}…`;
+  return truncateUrlSafe(raw, MAX_TOOL_CONTENT_CHARS);
 }
 
 function appendAssistantTextSegment(entry, chunk) {
@@ -1066,7 +1249,213 @@ export function createChatAgent({
     let lastFailure = null;
     let consecutiveFailures = 0;
     let loopDetected = false;
+    let stopNoticeText = "";
     let aborted = false;
+    const clickInterceptCounts = new Map();
+    let activeBrowserPageKey = "";
+    let oscillation = null;
+
+    const updateOscillationAnchorFromOpen = (openArgs, openRec, pendingCycle) => {
+      if (!openRec?.ok || openArgs?.new_tab) return;
+      const reqUrlRaw = openArgs?.url || openArgs?.target;
+      const reqKey = canonicalTargetUrlKey(reqUrlRaw);
+      const landKey = canonicalTargetUrlKey(openRec.url) || reqKey;
+      const pageKey = resolveInternalPageKey(openRec);
+      const tabId = extractStableTabId(openRec);
+      const activeIndex = Number.isInteger(openRec.activeIndex) ? openRec.activeIndex : null;
+      const tabCount = Array.isArray(openRec.tabs) ? openRec.tabs.length : null;
+      if (pendingCycle && oscillation) {
+        if (pendingCycle.observedJumpB) {
+          oscillation.observedJumpCount += 1;
+          oscillation.unconfirmedRepeatCount = 0;
+        }
+        oscillation.phase = "at_anchor";
+        if (landKey) oscillation.anchorLandingKey = landKey;
+        if (pageKey) oscillation.anchorPageKey = pageKey;
+        if (tabId) oscillation.anchorTabId = tabId;
+        if (activeIndex !== null) oscillation.anchorActiveIndex = activeIndex;
+        if (tabCount !== null) oscillation.anchorTabCount = tabCount;
+      } else if (reqKey || pageKey) {
+        oscillation = {
+          anchorTargetKey: reqKey || landKey,
+          anchorLandingKey: landKey || reqKey,
+          anchorPageKey: pageKey,
+          anchorTabId: tabId,
+          anchorActiveIndex: activeIndex,
+          anchorTabCount: tabCount,
+          anchorIsSso: isLikelySsoOrAuthUrl(reqUrlRaw) || isLikelySsoOrAuthUrl(openRec.url),
+          phase: "at_anchor",
+          observedJumpCount: 0,
+          unconfirmedRepeatCount: 0,
+        };
+      }
+    };
+
+    const checkPreOpenGuard = async (openArgs) => {
+      if (!openArgs || openArgs.new_tab || !oscillation || oscillation.phase !== "after_desktop_click") {
+        return { allow: true, pendingCycle: null };
+      }
+      const reqTargetKey = canonicalTargetUrlKey(openArgs.url || openArgs.target);
+      const matchesAnchor = Boolean(
+        reqTargetKey && (reqTargetKey === oscillation.anchorTargetKey || reqTargetKey === oscillation.anchorLandingKey),
+      );
+      if (!matchesAnchor) {
+        return { allow: true, pendingCycle: null };
+      }
+
+      let probeRec = null;
+      const bounded = createBoundedSignal(controller.signal, FOREGROUND_PROBE_TIMEOUT_MS);
+      try {
+        const probeRaw = await executeTool(
+          "browser",
+          { action: "url", observe_current: true, foreground_probe: true, include_context: false },
+          { signal: bounded.signal },
+        );
+        probeRec = receipt(probeRaw);
+      } catch {
+        probeRec = { ok: false, handoff: false, foregroundKnown: false, browserFocused: false, error: "probe failed" };
+      } finally {
+        bounded.cleanup();
+      }
+
+      if (probeRec?.handoff) {
+        return { handoff: true, receipt: probeRec };
+      }
+      if (isCrossTabOrPendingDialog(oscillation, probeRec)) {
+        return {
+          pause: true,
+          errorCategory: "cross_tab_guard",
+          error:
+            "检测到浏览器前台已切换至其他标签页或存在待处理弹窗，已暂停本次 open 覆盖操作（未断言桌面点击误跳）。请先用 browser(action='tabs') / browser(action='dialog') 核实标签页与未保存内容，再决定是否导航。",
+        };
+      }
+      // P0-1: Missing focus fields OR missing stable tabId MUST be treated as uncertain and paused (never allowed through!).
+      const probeTabId = extractStableTabId(probeRec);
+      if (
+        !probeRec?.ok ||
+        probeRec.foregroundKnown !== true ||
+        probeRec.browserFocused !== true ||
+        !oscillation.anchorTabId ||
+        !probeTabId
+      ) {
+        return {
+          pause: true,
+          errorCategory: "foreground_uncertain",
+          error:
+            "当前浏览器前台焦点状态缺失或不明确（缺少确定焦点证据或稳定 tabId，可能焦点位于终端/其他窗口或存在多焦点歧义），已暂停本次 open 覆盖操作（未断言桌面点击误跳）。请先用 browser(action='tabs') 或 desktop(action='windows') 核实前台状态后再继续。",
+        };
+      }
+      const protectedBinding = {
+        expectedTabId: oscillation.anchorTabId,
+        requireSafeNavigation: true,
+      };
+      if (isLikelySsoOrAuthUrl(probeRec.url) && !oscillation.anchorIsSso) {
+        // Normal SSO / OAuth redirect on the same focused tab -> do not flag oscillation, still atomically bind expectedTabId.
+        return { allow: true, pendingCycle: null, protectedBinding };
+      }
+      if (isObservedJumpAway(oscillation, probeRec)) {
+        if (oscillation.observedJumpCount + 1 >= 2) {
+          oscillation.observedJumpCount += 1;
+          return {
+            hardStop: true,
+            reason: "browser_oscillation",
+            errorCategory: "browser_oscillation",
+            error: "检测到浏览器震荡循环（open(A) → desktop.click → 跳离原页 → open(A) 已确认 2 次），已阻断并停止本轮操作。",
+            notice:
+              "\n\n检测到浏览器震荡循环（open(A) → desktop.click → 跳转到其他页面 → open(A) 已确认 2 次），已在执行前拦截本次重复恢复并停止本轮操作。请改用页面元素核实或接管桌面处理后让我继续。",
+          };
+        }
+        return { allow: true, pendingCycle: { observedJumpB: true }, protectedBinding };
+      }
+      // Fresh read-only probe confirms we are already back at A on the same focused tab -> clean state.
+      oscillation.phase = "at_anchor";
+      oscillation.observedJumpCount = 0;
+      oscillation.unconfirmedRepeatCount = 0;
+      return { allow: true, pendingCycle: null, protectedBinding };
+    };
+
+    const recordBrowserStepOutcome = (stepAction, stepArgs, stepRes) => {
+      const effAction = String(stepAction || "").trim().toLowerCase();
+      const stepPageKey = resolveInternalPageKey(stepRes);
+      if (stepRes?.handoff) {
+        return { stop: false, warning: "", count: 0, category: "", categories: [] };
+      }
+      if (stepRes?.ok) {
+        if (PROBE_BROWSER_ACTIONS.has(effAction) || effAction === "evaluate") {
+          if (stepPageKey) activeBrowserPageKey = stepPageKey;
+          return { stop: false, warning: "", count: 0, category: "", categories: [] };
+        }
+        if (effAction === "press") {
+          const pressedKey = String(stepArgs?.key || stepArgs?.keys || "").trim().toLowerCase();
+          if (pressedKey === "escape" || pressedKey === "esc") {
+            return { stop: false, warning: "", count: 0, category: "", categories: [] };
+          }
+          const navigated =
+            (stepPageKey && activeBrowserPageKey && stepPageKey !== activeBrowserPageKey) ||
+            (Array.isArray(stepRes.popups) && stepRes.popups.length > 0) ||
+            Boolean(stepRes.download);
+          if (navigated) {
+            if (activeBrowserPageKey) clickInterceptCounts.delete(activeBrowserPageKey);
+            if (stepPageKey) activeBrowserPageKey = stepPageKey;
+          }
+          return { stop: false, warning: "", count: 0, category: "", categories: [] };
+        }
+        if (PROGRESS_DOM_ACTIONS.has(effAction) || (effAction === "dialog" && stepRes.handled === true)) {
+          // A blank coordinate click `browser.click(x, y)` returning ok on the same page
+          // MUST NOT clear the same-page DOM interception counter unless verifiable progress occurred.
+          if (isCoordinateOnlyClick(effAction, stepArgs)) {
+            const verifiableProgress =
+              (stepPageKey && activeBrowserPageKey && stepPageKey !== activeBrowserPageKey) ||
+              (Array.isArray(stepRes.popups) && stepRes.popups.length > 0) ||
+              Boolean(stepRes.download) ||
+              Boolean(stepRes.dialog);
+            if (!verifiableProgress) {
+              if (stepPageKey) activeBrowserPageKey = stepPageKey;
+              return { stop: false, warning: "", count: 0, category: "", categories: [] };
+            }
+          }
+          if (stepPageKey) clickInterceptCounts.delete(stepPageKey);
+          if (activeBrowserPageKey) clickInterceptCounts.delete(activeBrowserPageKey);
+          if (stepPageKey) activeBrowserPageKey = stepPageKey;
+          oscillation = null;
+          return { stop: false, warning: "", count: 0, category: "", categories: [] };
+        }
+        if (NAV_BROWSER_ACTIONS.has(effAction)) {
+          if (["new_tab", "switch_tab", "close_tab"].includes(effAction) || (effAction === "open" && Boolean(stepArgs?.new_tab))) {
+            oscillation = null;
+          }
+          if (effAction === "open" && stepPageKey && clickInterceptCounts.has(stepPageKey)) {
+            activeBrowserPageKey = stepPageKey;
+          } else {
+            if (stepPageKey && activeBrowserPageKey && stepPageKey !== activeBrowserPageKey) {
+              clickInterceptCounts.delete(activeBrowserPageKey);
+            }
+            if (stepPageKey) activeBrowserPageKey = stepPageKey;
+          }
+        }
+        return { stop: false, warning: "", count: 0, category: "", categories: [] };
+      }
+      const cat = typeof stepRes?.errorCategory === "string" ? stepRes.errorCategory : "";
+      if (cat === "cross_tab_guard" || cat === "foreground_uncertain") {
+        return { stop: true, reason: cat, pauseReason: cat, warning: "", count: 0, category: cat, categories: [cat] };
+      }
+      if (effAction === "click" && POINTER_INTERCEPT_CATEGORIES.has(cat) && stepPageKey) {
+        const prev = clickInterceptCounts.get(stepPageKey) || { count: 0, lastCategory: "", categories: new Set() };
+        const nextCount = prev.count + 1;
+        const nextCats = new Set(prev.categories);
+        nextCats.add(cat);
+        clickInterceptCounts.set(stepPageKey, { count: nextCount, lastCategory: cat, categories: nextCats });
+        activeBrowserPageKey = stepPageKey;
+        if (nextCount === 2) {
+          return { stop: false, warning: pointerInterceptWarning(cat), count: nextCount, category: cat, categories: [...nextCats] };
+        }
+        if (nextCount >= 4) {
+          return { stop: true, reason: "click_interception_loop", warning: "", count: nextCount, category: cat, categories: [...nextCats] };
+        }
+        return { stop: false, warning: "", count: nextCount, category: cat, categories: [...nextCats] };
+      }
+      return { stop: false, warning: "", count: 0, category: "", categories: [] };
+    };
 
     try {
       const cap = iterationLimit(maxIterations);
@@ -1166,9 +1555,18 @@ export function createChatAgent({
           const startedAt = Date.now();
           let normName = tc.function.name;
           let normArgs = {};
+          let rawRes = null;
           let toolReceipt = null;
           let actionLabel = "command";
           let argsSummary = "";
+          let batchDecisionCount = 0;
+          let batchGuardStop = null;
+          let batchInterceptWarning = "";
+          let preBlockedReason = "";
+          let preBlockedNotice = "";
+          let prePausedReason = "";
+          let pendingOscillationCycle = null;
+          const batchPendingOpenCycles = new Map();
 
           const parsed = safeJsonParse(tc.function.arguments);
           try {
@@ -1186,25 +1584,152 @@ export function createChatAgent({
               iteration: iterations,
             });
 
-            const rawRes = await executeTool(normName, normArgs, {
-              signal: controller.signal,
-              onProgress: (prog) => {
-                if (!prog || typeof prog !== "object" || controller.signal.aborted) return;
-                emit("tool_progress", {
-                  id: tc.id,
-                  name: normName,
-                  action: actionLabel,
-                  stepIndex: prog.stepIndex,
-                  totalSteps: prog.totalSteps,
-                  stepAction: prog.action,
-                  ...(prog.stepLabel ? { stepLabel: String(prog.stepLabel) } : {}),
-                  status: prog.status,
-                  ...(prog.ok !== undefined ? { ok: Boolean(prog.ok) } : {}),
-                  ...(Number.isFinite(prog.ms) ? { ms: prog.ms } : {}),
-                });
-              },
-            });
-            toolReceipt = receipt(rawRes);
+            // Non-browser desktop switches or multi-tab operations leave the single-tab browser oscillation context.
+            if (normName === "desktop" && actionLabel === "launch") {
+              oscillation = null;
+            } else if (normName === "desktop" && actionLabel === "focus" && !/chrome|chromium/i.test(String(normArgs.window || ""))) {
+              oscillation = null;
+            } else if (normName === "browser" && (["new_tab", "switch_tab", "close_tab"].includes(actionLabel) || (actionLabel === "open" && Boolean(normArgs.new_tab)))) {
+              oscillation = null;
+            }
+
+            // Browser oscillation & cross-tab guard BEFORE executeTool:
+            // 1) Block blind desktop.click after a confirmed 2-cycle oscillation.
+            if (
+              normName === "desktop" &&
+              (actionLabel === "click" || actionLabel === "double_click") &&
+              oscillation &&
+              oscillation.observedJumpCount >= 2
+            ) {
+              preBlockedReason = "browser_oscillation";
+              preBlockedNotice =
+                "\n\n检测到浏览器震荡循环（open(A) → desktop.click → 跳转到其他页面 → open(A) 已确认 2 次），已在执行前拦截后续桌面盲点并停止本轮操作。请提供新的操作线索，或接管桌面处理后让我继续。";
+              toolReceipt = {
+                ok: false,
+                handoff: false,
+                errorCategory: "browser_oscillation",
+                error: "检测到浏览器震荡循环（已确认 2 次桌面盲点导致跳离原页），已阻断后续盲点并停止本轮操作。",
+              };
+            } else if (
+              // 2) Before repeated top-level open(A) overwrites current page after desktop.click,
+              //    run the shared read-only foreground & cross-tab guard.
+              normName === "browser" &&
+              actionLabel === "open" &&
+              !normArgs.new_tab
+            ) {
+              const preOpen = await checkPreOpenGuard(normArgs);
+              if (preOpen.handoff) {
+                toolReceipt = preOpen.receipt;
+              } else if (preOpen.hardStop) {
+                preBlockedReason = preOpen.reason;
+                preBlockedNotice = preOpen.notice;
+                toolReceipt = {
+                  ok: false,
+                  handoff: false,
+                  errorCategory: preOpen.errorCategory,
+                  error: preOpen.error,
+                };
+              } else if (preOpen.pause) {
+                prePausedReason = preOpen.errorCategory;
+                toolReceipt = {
+                  ok: false,
+                  handoff: false,
+                  errorCategory: preOpen.errorCategory,
+                  error: preOpen.error,
+                };
+              } else {
+                pendingOscillationCycle = preOpen.pendingCycle || null;
+                if (preOpen.protectedBinding) {
+                  normArgs = { ...normArgs, ...preOpen.protectedBinding };
+                }
+              }
+            }
+
+            if (!toolReceipt) {
+              rawRes = await executeTool(normName, normArgs, {
+                signal: controller.signal,
+                onProgress: (prog) => {
+                  if (!prog || typeof prog !== "object" || controller.signal.aborted) return;
+                  emit("tool_progress", {
+                    id: tc.id,
+                    name: normName,
+                    action: actionLabel,
+                    stepIndex: prog.stepIndex,
+                    totalSteps: prog.totalSteps,
+                    stepAction: prog.action,
+                    ...(prog.stepLabel ? { stepLabel: String(prog.stepLabel) } : {}),
+                    status: prog.status,
+                    ...(prog.ok !== undefined ? { ok: Boolean(prog.ok) } : {}),
+                    ...(Number.isFinite(prog.ms) ? { ms: prog.ms } : {}),
+                  });
+                },
+                beforeBatchStep: normName === "browser" && actionLabel === "batch"
+                  ? async ({ stepIndex, stepArgs }) => {
+                      const subAct = String(stepArgs?.action || "").trim().toLowerCase();
+                      if (subAct !== "open" || stepArgs?.new_tab) return { stop: false };
+                      const preOpen = await checkPreOpenGuard(stepArgs);
+                      if (preOpen.handoff) {
+                        return { handoff: true, error: preOpen.receipt?.error };
+                      }
+                      if (preOpen.hardStop) {
+                        preBlockedReason = preOpen.reason;
+                        preBlockedNotice = preOpen.notice;
+                        return {
+                          stop: true,
+                          reason: preOpen.reason,
+                          errorCategory: preOpen.errorCategory,
+                          error: preOpen.error,
+                          notice: preOpen.notice,
+                        };
+                      }
+                      if (preOpen.pause) {
+                        prePausedReason = preOpen.errorCategory;
+                        return {
+                          stop: true,
+                          reason: preOpen.errorCategory,
+                          errorCategory: preOpen.errorCategory,
+                          error: preOpen.error,
+                        };
+                      }
+                      if (preOpen.pendingCycle) {
+                        batchPendingOpenCycles.set(stepIndex, preOpen.pendingCycle);
+                      }
+                      if (preOpen.protectedBinding) {
+                        return { stop: false, patchArgs: preOpen.protectedBinding };
+                      }
+                      return { stop: false };
+                    }
+                  : null,
+                onBatchStepDecision: normName === "browser" && actionLabel === "batch"
+                  ? ({ stepIndex, stepArgs, stepResult }) => {
+                      batchDecisionCount += 1;
+                      const subAct = String(stepResult?.action || stepArgs?.action || "").trim().toLowerCase();
+                      const dec = recordBrowserStepOutcome(subAct, stepArgs, stepResult);
+                      if (subAct === "open" && stepResult?.ok && !stepArgs?.new_tab) {
+                        updateOscillationAnchorFromOpen(stepArgs, stepResult, batchPendingOpenCycles.get(stepIndex) || null);
+                      }
+                      if (dec.pauseReason) {
+                        prePausedReason = dec.pauseReason;
+                        return { stop: true, reason: dec.pauseReason, errorCategory: dec.pauseReason };
+                      }
+                      if (dec.warning) batchInterceptWarning = dec.warning;
+                      if (dec.stop) {
+                        batchGuardStop = dec;
+                        return { stop: true, reason: dec.reason };
+                      }
+                      return { stop: false };
+                    }
+                  : null,
+              });
+              toolReceipt = receipt(rawRes, { secrets });
+              if (
+                !prePausedReason &&
+                !toolReceipt.ok &&
+                (toolReceipt.errorCategory === "cross_tab_guard" || toolReceipt.errorCategory === "foreground_uncertain")
+              ) {
+                prePausedReason = toolReceipt.errorCategory;
+              }
+            }
           } catch (err) {
             if (controller.signal.aborted || err?.name === "AbortError") {
               aborted = true;
@@ -1221,6 +1746,52 @@ export function createChatAgent({
             break;
           }
 
+          // P0-8: Independently scrub batch sub-steps EVEN when continue_on_error: true makes outer toolReceipt.ok === true!
+          let batchHasSensitiveStep = false;
+          if (Array.isArray(toolReceipt.results)) {
+            const rawSteps = Array.isArray(rawRes?.result?.results) ? rawRes.result.results : [];
+            toolReceipt.results = toolReceipt.results.map((sub, si) => {
+              if (!sub || typeof sub !== "object") return sub;
+              const rawSub = rawSteps[si];
+              const subSens =
+                Boolean(sub.errorSensitive) ||
+                Boolean(rawSub?.errorSensitive) ||
+                (!sub.ok && containsSensitiveOrSecret(rawSub?.error || sub.error || "", secrets));
+              if (!subSens) return sub;
+              batchHasSensitiveStep = true;
+              const copy = { ...sub, error: "[已隐藏]" };
+              delete copy.timeoutMs;
+              delete copy.errorSensitive;
+              return copy;
+            });
+          }
+
+          // Determine sensitive/secret gate and trusted engine timeoutMs BEFORE truncation/rewriting.
+          const rawErrForGate = [
+            rawRes?.result?.error,
+            rawRes?.error,
+            rawRes?.result?.stderr,
+            rawRes?.stderr,
+            toolReceipt?.error,
+            toolReceipt?.stderr,
+          ].filter((s) => typeof s === "string" && s).join("\n");
+          const errorSensitive =
+            !toolReceipt.handoff &&
+            (batchHasSensitiveStep ||
+              (!toolReceipt.ok &&
+                (Boolean(rawRes?.result?.errorSensitive) ||
+                  Boolean(rawRes?.errorSensitive) ||
+                  Boolean(toolReceipt?.errorSensitive) ||
+                  containsSensitiveOrSecret(rawErrForGate, secrets))));
+          const trustedTimeoutMs =
+            !toolReceipt.ok && !toolReceipt.handoff && !errorSensitive && actionLabel !== "evaluate"
+              ? normalizeTrustedTimeoutMs(toolReceipt.timeoutMs)
+              : undefined;
+          if (errorSensitive) {
+            // Suppress timeoutMs across ALL outbound surfaces (model receipt, stepRecord, SSE, logs).
+            delete toolReceipt.timeoutMs;
+          }
+
           if ((normName === "desktop" || normName === "browser") &&
               (actionLabel === "screenshot" || toolReceipt.screenshot ||
                 (actionLabel === "batch" && normArgs.steps?.some((step) => step.action === "screenshot")))) {
@@ -1232,62 +1803,190 @@ export function createChatAgent({
             toolReceipt = { imageVisibleToModel: false, warning, ...toolReceipt };
           }
 
+          // 1) Original normalized-arg-hash 2/3 circuit breaker ALWAYS takes priority (handoff beats all).
+          let exactLoopTriggered = false;
           if (toolReceipt.ok || toolReceipt.handoff) {
             lastFailure = null;
             consecutiveFailures = 0;
-          } else {
+          } else if (!preBlockedReason) {
             const failedArgs = Object.keys(normArgs).length ? normArgs : parsed;
             toolReceipt.error = redactFailure(toolReceipt.error, failedArgs, secrets);
-            const signature = failureSignature(normName, failedArgs);
-            consecutiveFailures = signature === lastFailure ? consecutiveFailures + 1 : 1;
-            lastFailure = signature;
-            if (consecutiveFailures === 2) toolReceipt = { loopWarning: LOOP_WARNING, ...toolReceipt };
-            loopDetected = consecutiveFailures >= 3;
+            if (errorSensitive) {
+              // If sensitive keywords/secrets remain after configured-secret scrubbing, raw error was truncated,
+              // or upstream flagged pre-truncation sensitivity on a non-template error, fully mask outbound error/streams.
+              const isSafePointerTemplate = POINTER_INTERCEPT_CATEGORIES.has(toolReceipt.errorCategory);
+              const upstreamFlagged = Boolean(rawRes?.result?.errorSensitive || rawRes?.errorSensitive);
+              const rawErrTruncated = String(rawRes?.result?.error || rawRes?.error || "").trim().length > 500;
+              if (
+                containsSensitiveOrSecret(toolReceipt.error, secrets) ||
+                rawErrTruncated ||
+                (upstreamFlagged && !isSafePointerTemplate)
+              ) {
+                toolReceipt.error = "[已隐藏]";
+              } else {
+                // Inline secret was cleanly scrubbed (e.g. "浮层遮挡 ***") or replaced by safe pointer template,
+                // and timeoutMs is already deleted + errorSensitive stays true for server.log/SSE gate.
+                delete toolReceipt.errorSensitive;
+              }
+              if (toolReceipt.stderr && (upstreamFlagged || containsSensitiveOrSecret(toolReceipt.stderr, secrets))) {
+                toolReceipt.stderr = "[已隐藏]";
+              }
+              if (toolReceipt.stdout && containsSensitiveOrSecret(toolReceipt.stdout, secrets)) {
+                toolReceipt.stdout = "[已隐藏]";
+              }
+            }
+            if (!prePausedReason) {
+              const signature = failureSignature(normName, failedArgs);
+              consecutiveFailures = signature === lastFailure ? consecutiveFailures + 1 : 1;
+              lastFailure = signature;
+              if (consecutiveFailures === 2) toolReceipt = { loopWarning: LOOP_WARNING, ...toolReceipt };
+              if (consecutiveFailures >= 3) {
+                exactLoopTriggered = true;
+                loopDetected = true;
+              }
+            }
+          }
+
+          // 2) Same-page different-ref pointer interception aggregation (2 warn, 4 hard stop) & oscillation state update.
+          let interceptStop = batchGuardStop;
+          let interceptWarn = batchInterceptWarning;
+          if (!toolReceipt.handoff && !preBlockedReason) {
+            if (normName === "browser") {
+              if (actionLabel === "batch") {
+                if (batchDecisionCount === 0 && Array.isArray(toolReceipt.results)) {
+                  const stepsInput = Array.isArray(normArgs.steps) ? normArgs.steps : [];
+                  for (let si = 0; si < toolReceipt.results.length; si += 1) {
+                    const subRes = toolReceipt.results[si];
+                    const subArgs = stepsInput[si] || {};
+                    const subAct = String(subRes?.action || subArgs?.action || "").trim().toLowerCase();
+                    const dec = recordBrowserStepOutcome(subAct, subArgs, subRes);
+                    if (subAct === "open" && subRes?.ok && !subArgs?.new_tab) {
+                      updateOscillationAnchorFromOpen(subArgs, subRes, batchPendingOpenCycles.get(si + 1) || null);
+                    }
+                    if (dec.pauseReason) {
+                      prePausedReason = dec.pauseReason;
+                      break;
+                    }
+                    if (dec.warning) interceptWarn = dec.warning;
+                    if (dec.stop) {
+                      interceptStop = dec;
+                      break;
+                    }
+                  }
+                }
+              } else {
+                const dec = recordBrowserStepOutcome(actionLabel, normArgs, toolReceipt);
+                if (dec.pauseReason) {
+                  prePausedReason = dec.pauseReason;
+                } else {
+                  if (dec.warning) interceptWarn = dec.warning;
+                  if (dec.stop) interceptStop = dec;
+                }
+              }
+            }
+            if (toolReceipt.ok) {
+              if (normName === "browser" && actionLabel === "open" && !normArgs.new_tab) {
+                updateOscillationAnchorFromOpen(normArgs, toolReceipt, pendingOscillationCycle);
+              } else if (normName === "desktop" && (actionLabel === "click" || actionLabel === "double_click") && oscillation) {
+                oscillation.phase = "after_desktop_click";
+              }
+            }
+          }
+
+          if (interceptWarn && !toolReceipt.loopWarning && !loopDetected && !preBlockedReason) {
+            toolReceipt = { loopWarning: interceptWarn, ...toolReceipt };
+          }
+          if (preBlockedReason) {
+            loopDetected = true;
+            stopNoticeText = preBlockedNotice;
+          } else if (!exactLoopTriggered && interceptStop) {
+            loopDetected = true;
           }
 
           const ms = Date.now() - startedAt;
-          const summary = summarizeToolResult(normName, actionLabel, toolReceipt, secrets);
-          const safeError = toolReceipt.error ? redactChatSecrets(toolReceipt.error, secrets) : undefined;
+          // Sanitize the outbound receipt ONCE (stripping internal fields & recursively sanitizing ALL URLs)
+          // and reuse the exact same cleaned object for stepRecord, SSE events, AND model llmMessages!
+          const cleanedReceipt = sanitizeOutboundToolReceipt(toolReceipt);
+          if (typeof cleanedReceipt.error === "string") {
+            cleanedReceipt.error = sanitizeSnapshotText(redactChatSecrets(cleanedReceipt.error, secrets));
+          }
+          const summary = sanitizeSnapshotText(summarizeToolResult(normName, actionLabel, cleanedReceipt, secrets));
+          const safeError = cleanedReceipt.error || undefined;
+          const safeUrl = sanitizeSensitiveUrl(cleanedReceipt.url);
 
           const stepRecord = {
             id: tc.id,
             name: normName,
             action: actionLabel,
             argsSummary,
-            ok: Boolean(toolReceipt.ok),
+            ok: Boolean(cleanedReceipt.ok),
             ms,
-            handoff: Boolean(toolReceipt.handoff),
-            ...(toolReceipt.timedOut ? { timedOut: true } : {}),
-            exitCode: Number.isInteger(toolReceipt.exitCode) ? toolReceipt.exitCode : undefined,
+            handoff: Boolean(cleanedReceipt.handoff),
+            ...(cleanedReceipt.timedOut ? { timedOut: true } : {}),
+            ...(trustedTimeoutMs !== undefined ? { timeoutMs: trustedTimeoutMs } : {}),
+            ...(cleanedReceipt.errorCategory ? { errorCategory: cleanedReceipt.errorCategory } : {}),
+            ...(cleanedReceipt.clickStrategy ? { clickStrategy: cleanedReceipt.clickStrategy } : {}),
+            exitCode: Number.isInteger(cleanedReceipt.exitCode) ? cleanedReceipt.exitCode : undefined,
             error: safeError,
-            url: toolReceipt.url,
+            url: safeUrl,
             summary,
             iteration: iterations,
           };
           assistantPublicEntry.steps.push(stepRecord);
           appendAssistantStepSegment(assistantPublicEntry, stepRecord.id);
 
-          emit("tool_result", stepRecord);
+          emit("tool_result", stepRecord, { errorSensitive });
 
           if (historyEpoch === runEpoch) {
             llmMessages.push({
               role: "tool",
               tool_call_id: tc.id,
               name: tc.function.name,
-              content: serializeReceiptForModel(toolReceipt),
+              content: serializeReceiptForModel(cleanedReceipt),
             });
           }
 
           if (loopDetected) {
             // Only retain calls paired with actual tool replies, even in a multi-call turn.
             assistantMsg.tool_calls = turn.toolCalls.slice(0, idx + 1);
-            const substep = Number.isInteger(toolReceipt.failedStep) ? ` 中的第 ${toolReceipt.failedStep} 步` : "";
-            const step = `${normName}.${actionLabel}${substep}`;
-            const notice = `\n\n第 ${toolCallsCount} 步（${step}）连续失败 3 次，已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+            let notice = stopNoticeText;
+            if (!notice) {
+              if (exactLoopTriggered) {
+                const substep = Number.isInteger(toolReceipt.failedStep) ? ` 中的第 ${toolReceipt.failedStep} 步` : "";
+                const step = `${normName}.${actionLabel}${substep}`;
+                notice = `\n\n第 ${toolCallsCount} 步（${step}）连续失败 3 次，已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+              } else if (interceptStop) {
+                notice = pointerInterceptStopNotice(interceptStop.categories || interceptStop.category, safeError);
+              } else {
+                notice = `\n\n已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+              }
+            }
             assistantPublicEntry.content += notice;
             appendAssistantTextSegment(assistantPublicEntry, notice);
             emit("delta", { text: notice });
             if (historyEpoch === runEpoch) llmMessages.push({ role: "assistant", content: notice });
+            break;
+          }
+
+          // P1-6: When prePausedReason pauses open(A) / batch, immediately truncate all remaining queued
+          // sibling tool calls in the same assistant reply (0 execution) while preserving 1:1 tool_call_id pairing!
+          if (prePausedReason && !toolReceipt.handoff) {
+            if (historyEpoch === runEpoch) {
+              for (let remIdx = idx + 1; remIdx < turn.toolCalls.length; remIdx += 1) {
+                const remTc = turn.toolCalls[remIdx];
+                llmMessages.push({
+                  role: "tool",
+                  tool_call_id: remTc.id,
+                  name: remTc.function.name,
+                  content: JSON.stringify({
+                    ok: false,
+                    skipped: true,
+                    errorCategory: prePausedReason,
+                    error: "Skipped because the preceding navigation was paused by foreground/cross-tab safety guard; verify current tab/window first.",
+                  }),
+                });
+              }
+            }
             break;
           }
 

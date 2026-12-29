@@ -560,17 +560,22 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
             )
             self.assertTrue(prov["repoCreated"])
             self.assertTrue(prov["bootstrapFileWritten"])
+            self.assertTrue(prov["gitignoreWritten"])
+            self.assertEqual(prov["gitignoreStatus"], "created")
             self.assertEqual(
                 prov["bootstrapFiles"],
-                [".cnb.yml", ".cnb/web_trigger.yml", ".cnb/api_trigger.yml"],
+                [".cnb.yml", ".cnb/web_trigger.yml", ".cnb/api_trigger.yml", ".gitignore"],
             )
             fresh_bare = bare_root / "demo-org" / "clouddive-fresh.git"
             commit_cnt = int(subprocess.check_output(["git", "--git-dir", str(fresh_bare), "rev-list", "--count", "main"], text=True).strip())
-            self.assertEqual(commit_cnt, 1, "Bootstrap must create all 3 files in a single commit")
+            self.assertEqual(commit_cnt, 1, "Bootstrap must create all 4 files in a single commit")
             for rel in (".cnb.yml", ".cnb/web_trigger.yml", ".cnb/api_trigger.yml"):
                 blob = subprocess.check_output(["git", "--git-dir", str(fresh_bare), "show", f"main:{rel}"], text=True)
                 parsed = yaml.safe_load(blob)
                 self.assertIsInstance(parsed, dict, rel)
+            gi_blob = subprocess.check_output(["git", "--git-dir", str(fresh_bare), "show", "main:.gitignore"], text=True)
+            self.assertIn("/.clouddive/", gi_blob.splitlines())
+            self.assertNotIn(".clouddive/", [l.strip() for l in gi_blob.splitlines()])
 
             # B. `profile sync-triggers --dry-run --json` via subprocess on legacy private repo
             cfg_dir = Path(env["CLOUDDIVE_HOME"])
@@ -642,6 +647,617 @@ class TestCnbWebTriggersAndSync(unittest.TestCase):
             )
             self.assertNotEqual(pub_proc.returncode, 0)
             self.assertIn("SECURITY REFUSAL", pub_proc.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cnb_bootstrap_path_safety_dangling_symlink_and_existing_repo_no_gitignore_injection(self):
+        bare_root = Path(self.tmp.name) / "bare-safety"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        env = self._isolated_env(
+            Path(self.tmp.name) / "home-safety",
+            {"CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}"},
+        )
+
+        # 1. Generic bootstrap_cnb_repo_files does NOT globally inject .gitignore and NEVER overwrites
+        #    existing regular files, directories, or dangling symlinks (internal or external targets).
+        sym_bare = bare_root / "demo-org" / "sym-repo.git"
+        sym_bare.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(sym_bare)], check=True, capture_output=True)
+        seed = Path(self.tmp.name) / "seed-sym"
+        subprocess.run(["git", "clone", str(sym_bare), str(seed)], check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=seed, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.local"], cwd=seed, check=True)
+        os.symlink("/nonexistent/outside-target", seed / ".gitignore")
+        os.symlink("./missing-local-target", seed / ".cnb.yml")
+        (seed / "README.md").write_text("keep\n", encoding="utf-8")
+        subprocess.run(["git", "add", ".gitignore", ".cnb.yml", "README.md"], cwd=seed, check=True)
+        subprocess.run(["git", "commit", "-m", "seed dangling symlinks"], cwd=seed, check=True, capture_output=True)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=seed, check=True, capture_output=True)
+
+        written = self.cli.bootstrap_cnb_repo_files(
+            remote_url=f"file://{sym_bare}",
+            cnb_token="tok-test-cnb",
+            branch="main",
+            files={
+                ".gitignore": "should-not-overwrite\n",
+                ".cnb.yml": "should-not-overwrite\n",
+                "new-only.txt": "created-cleanly\n",
+            },
+            env=env,
+        )
+        self.assertEqual(written, ["new-only.txt"])
+        self.assertEqual(
+            subprocess.check_output(["git", "--git-dir", str(sym_bare), "show", "main:.gitignore"], text=True),
+            "/nonexistent/outside-target",
+        )
+        self.assertEqual(
+            subprocess.check_output(["git", "--git-dir", str(sym_bare), "show", "main:.cnb.yml"], text=True),
+            "./missing-local-target",
+        )
+        # Unsafe traversal / .git target rejected
+        with self.assertRaises(self.cli.CloudDiveError):
+            self.cli.bootstrap_cnb_repo_files(
+                remote_url=f"file://{sym_bare}",
+                cnb_token="tok-test-cnb",
+                branch="main",
+                files={"../escape.txt": "bad"},
+                env=env,
+            )
+
+        # 2. Existing private CNB repo without .cnb.yml receives .cnb.yml/triggers ONLY, NOT .gitignore!
+        existing_bare = bare_root / "demo-org" / "existing-priv.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(existing_bare)], check=True, capture_output=True)
+        seed2 = Path(self.tmp.name) / "seed-existing"
+        subprocess.run(["git", "clone", str(existing_bare), str(seed2)], check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=seed2, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.local"], cwd=seed2, check=True)
+        (seed2 / "README.md").write_text("existing repo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=seed2, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=seed2, check=True, capture_output=True)
+        subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=seed2, check=True, capture_output=True)
+
+        class MockExistingCnb(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if "/-/git/contents/" in path:
+                    self._send(404, {"message": "not found"})
+                    return
+                if path == "/demo-org/existing-priv":
+                    self._send(200, {"visibility_level": "Private", "git_url": f"file://{existing_bare}"})
+                    return
+                self._send(404, {"message": "not found"})
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), MockExistingCnb)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            prov_ex = self.cli.provision_cnb_private_repo(
+                api_endpoint=f"http://127.0.0.1:{port}",
+                cnb_token="tok-test-cnb",
+                repo_slug="demo-org/existing-priv",
+                branch="main",
+                image="docker.cnb.cool/demo-org/clouddive:latest",
+                secrets_repo="demo-org/secrets",
+                secrets_filename="existing.yml",
+                env=env,
+            )
+            self.assertFalse(prov_ex["repoCreated"])
+            self.assertFalse(prov_ex["gitignoreWritten"])
+            self.assertEqual(prov_ex["gitignoreStatus"], "skipped_existing_repo")
+            self.assertEqual(
+                prov_ex["bootstrapFiles"],
+                [".cnb.yml", ".cnb/web_trigger.yml", ".cnb/api_trigger.yml"],
+            )
+            ls_tree = subprocess.check_output(
+                ["git", "--git-dir", str(existing_bare), "ls-tree", "--name-only", "main"],
+                text=True,
+            ).splitlines()
+            self.assertNotIn(".gitignore", ls_tree)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_cnb_p1_11_private_verification_and_decoupled_gitignore(self):
+        bare_root = Path(self.tmp.name) / "bare-p111"
+        bare_root.mkdir(parents=True, exist_ok=True)
+        env = self._isolated_env(
+            Path(self.tmp.name) / "home-p111",
+            {"CLOUDDIVE_CNB_GIT_BASE_URL": f"file://{bare_root}"},
+        )
+
+        def make_bare(slug, with_cnb_yml=False):
+            bp = bare_root / f"{slug}.git"
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bp)], check=True, capture_output=True)
+            if with_cnb_yml:
+                seed = Path(self.tmp.name) / f"seed-{slug.replace('/', '-')}"
+                subprocess.run(["git", "clone", str(bp), str(seed)], check=True, capture_output=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=seed, check=True)
+                subprocess.run(["git", "config", "user.email", "t@e.local"], cwd=seed, check=True)
+                (seed / ".cnb.yml").write_text("# pre-existing\n", encoding="utf-8")
+                subprocess.run(["git", "add", ".cnb.yml"], cwd=seed, check=True)
+                subprocess.run(["git", "commit", "-m", "seed cnb.yml"], cwd=seed, check=True, capture_output=True)
+                subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=seed, check=True, capture_output=True)
+            return bp
+
+        post_responses = {}
+        get_responses = {}
+        get_after_post_counts = {}
+        post_seen = set()
+        contents_present = set()
+
+        class MockP111Cnb(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                if "/-/git/contents/" in path:
+                    slug, rel = path.lstrip("/").split("/-/git/contents/", 1)
+                    if f"{slug}:{rel}" in contents_present:
+                        self._send(200, {"type": "file", "name": rel, "path": rel, "sha": "abc"})
+                    else:
+                        self._send(404, {"message": "not found"})
+                    return
+                slug = path.lstrip("/")
+                if slug in post_seen:
+                    get_after_post_counts[slug] = get_after_post_counts.get(slug, 0) + 1
+                    if slug in get_responses:
+                        code, payload = get_responses[slug]
+                        self._send(code, payload)
+                        return
+                self._send(404, {"message": "not found"})
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.endswith("/-/repos"):
+                    owner = self.path.lstrip("/")[:-len("/-/repos")]
+                    slug = f"{owner}/{body['name']}"
+                    post_seen.add(slug)
+                    resp = post_responses.get(slug, (201, {}))
+                    self._send(resp[0], resp[1])
+                    return
+                self._send(404, {"message": "not found"})
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), MockP111Cnb)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        api_base = f"http://127.0.0.1:{port}"
+        try:
+            # 1. POST 201 {} (empty object, no follow-up verification) -> MUST NOT write .gitignore!
+            bp_empty = make_bare("demo-org/empty-meta")
+            post_responses["demo-org/empty-meta"] = (201, {})
+            contents_present.add("demo-org/empty-meta:.cnb.yml")
+            prov_empty = self.cli.provision_cnb_private_repo(
+                api_endpoint=api_base,
+                cnb_token="tok-test-cnb",
+                repo_slug="demo-org/empty-meta",
+                branch="main",
+                image="docker.cnb.cool/demo-org/clouddive:latest",
+                secrets_repo="demo-org/secrets",
+                secrets_filename="empty.yml",
+                env=env,
+            )
+            self.assertTrue(prov_empty["repoCreated"])
+            self.assertFalse(prov_empty["gitignoreWritten"])
+            self.assertEqual(prov_empty["gitignoreStatus"], "skipped_unverified_private")
+            self.assertEqual(
+                subprocess.run(["git", "--git-dir", str(bp_empty), "rev-parse", "--verify", "main"], capture_output=True).returncode,
+                128,
+            )
+
+            # 2. POST 201 {"visibility": "public"} -> MUST raise SECURITY REFUSAL!
+            post_responses["demo-org/pub-vis"] = (201, {"visibility": "public", "path": "demo-org/pub-vis"})
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_pub:
+                self.cli.provision_cnb_private_repo(
+                    api_endpoint=api_base,
+                    cnb_token="tok-test-cnb",
+                    repo_slug="demo-org/pub-vis",
+                    branch="main",
+                    image="docker.cnb.cool/demo-org/clouddive:latest",
+                    secrets_repo="demo-org/secrets",
+                    secrets_filename="pub.yml",
+                    env=env,
+                )
+            self.assertIn("SECURITY REFUSAL", str(ctx_pub.exception))
+
+            # 3. Identity mismatch (wrong repo path returned, NO pre-seeded .cnb.yml!) ->
+            #    MUST immediately raise SECURITY REFUSAL, 0 follow-up GET, 0 .cnb.yml, 0 .gitignore, 0 commits!
+            bp_mm = make_bare("demo-org/mismatch-meta")
+            post_responses["demo-org/mismatch-meta"] = (201, {"visibility_level": "Private", "path": "other-org/wrong-repo"})
+            get_responses["demo-org/mismatch-meta"] = (200, {"visibility_level": "Private", "path": "demo-org/mismatch-meta"})
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_mm:
+                self.cli.provision_cnb_private_repo(
+                    api_endpoint=api_base,
+                    cnb_token="tok-test-cnb",
+                    repo_slug="demo-org/mismatch-meta",
+                    branch="main",
+                    image="docker.cnb.cool/demo-org/clouddive:latest",
+                    secrets_repo="demo-org/secrets",
+                    secrets_filename="mm.yml",
+                    env=env,
+                )
+            self.assertIn("SECURITY REFUSAL", str(ctx_mm.exception))
+            self.assertEqual(get_after_post_counts.get("demo-org/mismatch-meta", 0), 0, "Explicit conflict must NEVER whitewash via GET")
+            self.assertEqual(
+                subprocess.run(["git", "--git-dir", str(bp_mm), "rev-parse", "--verify", "main"], capture_output=True).returncode,
+                128,
+                "Identity conflict must write ZERO commits (.cnb.yml / triggers / .gitignore all blocked)",
+            )
+
+            # 4. Decoupled from .cnb.yml: verified new private CNB repo where .cnb.yml ALREADY exists
+            #    STILL creates .gitignore cleanly without overwriting .cnb.yml!
+            bp_dec = make_bare("demo-org/decoupled-gi", with_cnb_yml=True)
+            post_responses["demo-org/decoupled-gi"] = (
+                201,
+                {"visibility_level": "Private", "path": "demo-org/decoupled-gi", "git_url": f"file://{bp_dec}"},
+            )
+            contents_present.add("demo-org/decoupled-gi:.cnb.yml")
+            prov_dec = self.cli.provision_cnb_private_repo(
+                api_endpoint=api_base,
+                cnb_token="tok-test-cnb",
+                repo_slug="demo-org/decoupled-gi",
+                branch="main",
+                image="docker.cnb.cool/demo-org/clouddive:latest",
+                secrets_repo="demo-org/secrets",
+                secrets_filename="dec.yml",
+                env=env,
+            )
+            self.assertTrue(prov_dec["repoCreated"])
+            self.assertFalse(prov_dec["bootstrapFileWritten"])
+            self.assertTrue(prov_dec["gitignoreWritten"])
+            self.assertEqual(prov_dec["gitignoreStatus"], "created")
+            self.assertEqual(prov_dec["bootstrapFiles"], [".gitignore"])
+            gi_blob = subprocess.check_output(["git", "--git-dir", str(bp_dec), "show", "main:.gitignore"], text=True)
+            self.assertIn("/.clouddive/", gi_blob.splitlines())
+            self.assertEqual(
+                subprocess.check_output(["git", "--git-dir", str(bp_dec), "show", "main:.cnb.yml"], text=True),
+                "# pre-existing\n",
+            )
+
+            # 5. P0-11: POST returns wrong git_url (file://other-org/wrong.git) + GET would return valid private path!
+            #    NO pre-seeded .cnb.yml, NO CLOUDDIVE_CNB_GIT_BASE_URL ->
+            #    MUST immediately raise SECURITY REFUSAL, 0 follow-up GET, 0 commits to BOTH wrong_bare AND target_bad_url_bare!
+            env_no_base = self._isolated_env(Path(self.tmp.name) / "home-p011-nobase")
+            wrong_bare = make_bare("other-org/wrong-dest")
+            target_bad_url_bare = make_bare("demo-org/bad-post-url")
+            post_responses["demo-org/bad-post-url"] = (
+                201,
+                {"visibility_level": "Private", "git_url": f"file://{wrong_bare}"},
+            )
+            get_responses["demo-org/bad-post-url"] = (
+                200,
+                {"visibility_level": "Private", "path": "demo-org/bad-post-url"},
+            )
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_bad_url:
+                self.cli.provision_cnb_private_repo(
+                    api_endpoint=api_base,
+                    cnb_token="tok-test-cnb",
+                    repo_slug="demo-org/bad-post-url",
+                    branch="main",
+                    image="docker.cnb.cool/demo-org/clouddive:latest",
+                    secrets_repo="demo-org/secrets",
+                    secrets_filename="bad.yml",
+                    env=env_no_base,
+                )
+            self.assertIn("SECURITY REFUSAL", str(ctx_bad_url.exception))
+            self.assertEqual(get_after_post_counts.get("demo-org/bad-post-url", 0), 0, "Wrong git_url conflict must NOT call GET to whitewash")
+            self.assertEqual(
+                subprocess.run(["git", "--git-dir", str(wrong_bare), "rev-parse", "--verify", "main"], capture_output=True).returncode,
+                128,
+                "Wrong destination bare repo must receive ZERO commits",
+            )
+            self.assertEqual(
+                subprocess.run(["git", "--git-dir", str(target_bad_url_bare), "rev-parse", "--verify", "main"], capture_output=True).returncode,
+                128,
+                "Conflicting target repo must ALSO receive ZERO commits (.cnb.yml / triggers / .gitignore all blocked)",
+            )
+
+            # 6. P0-11: POST returns incomplete {} (no conflict), follow-up GET confirms private + target git_url
+            #    under explicit test CLOUDDIVE_CNB_GIT_BASE_URL -> writes .gitignore ONCE strictly to verified good_bare!
+            good_bare = make_bare("demo-org/get-verified-desk", with_cnb_yml=True)
+            post_responses["demo-org/get-verified-desk"] = (201, {})
+            get_responses["demo-org/get-verified-desk"] = (
+                200,
+                {"visibility_level": "Private", "path": "demo-org/get-verified-desk", "git_url": f"file://{good_bare}"},
+            )
+            contents_present.add("demo-org/get-verified-desk:.cnb.yml")
+            prov_gv = self.cli.provision_cnb_private_repo(
+                api_endpoint=api_base,
+                cnb_token="tok-test-cnb",
+                repo_slug="demo-org/get-verified-desk",
+                branch="main",
+                image="docker.cnb.cool/demo-org/clouddive:latest",
+                secrets_repo="demo-org/secrets",
+                secrets_filename="gv.yml",
+                env=env,
+            )
+            self.assertEqual(get_after_post_counts.get("demo-org/get-verified-desk", 0), 1)
+            self.assertTrue(prov_gv["gitignoreWritten"])
+            self.assertEqual(prov_gv["gitignoreStatus"], "created")
+            self.assertEqual(
+                int(subprocess.check_output(["git", "--git-dir", str(good_bare), "rev-list", "--count", "main"], text=True).strip()),
+                2,
+            )
+            self.assertIn(
+                "/.clouddive/",
+                subprocess.check_output(["git", "--git-dir", str(good_bare), "show", "main:.gitignore"], text=True).splitlines(),
+            )
+            # Strict protocol/host/path validation: reject foreign ssh://, unconfigured file://, HTTPS->HTTP downgrade,
+            # and foreign host while accepting matching https://cnb.cool/alice/desk.git!
+            for bad_url in (
+                "ssh://other.example/alice/desk.git",
+                "git@other.example:alice/desk.git",
+                "file:///other/alice/desk.git",
+                "http://cnb.cool/alice/desk.git",
+                "https://evil.example/alice/desk.git",
+                "https://cnb.cool/extra/alice/desk.git",
+            ):
+                self.assertFalse(
+                    self.cli._repo_url_matches_trusted_source(
+                        bad_url, "alice/desk", api_endpoint="https://api.cnb.cool", env={},
+                    ),
+                    f"Must reject untrusted URL: {bad_url}",
+                )
+                _, is_conf, is_ver, _ = self.cli._verify_cnb_private_repo_meta(
+                    {"visibility_level": "Private", "git_url": bad_url},
+                    "alice/desk",
+                    api_endpoint="https://api.cnb.cool",
+                    env={},
+                )
+                self.assertTrue(is_conf, f"Must flag explicit conflict for {bad_url}")
+                self.assertFalse(is_ver)
+                self.assertEqual(
+                    self.cli._cnb_git_remote_url(
+                        "https://api.cnb.cool",
+                        "alice/desk",
+                        repo_info={"git_url": bad_url},
+                        env={},
+                    ),
+                    "https://cnb.cool/alice/desk.git",
+                )
+            self.assertTrue(
+                self.cli._repo_url_matches_trusted_source(
+                    "https://cnb.cool/alice/desk.git", "alice/desk", api_endpoint="https://api.cnb.cool", env={},
+                )
+            )
+            # Even when CLOUDDIVE_CNB_GIT_BASE_URL=file:///tmp/safe, file:///other/alice/desk.git is STILL rejected!
+            self.assertFalse(
+                self.cli._repo_url_matches_trusted_source(
+                    "file:///other/alice/desk.git",
+                    "alice/desk",
+                    api_endpoint="https://api.cnb.cool",
+                    env={"CLOUDDIVE_CNB_GIT_BASE_URL": "file:///tmp/safe"},
+                )
+            )
+
+            # 7. P0-11: Leaf-name-only POST {"visibility_level":"Private","name":"leaf-only"} without owner/path/url
+            #    MUST NOT verify without full owner/slug confirmation!
+            make_bare("demo-org/leaf-only")
+            post_responses["demo-org/leaf-only"] = (201, {"visibility_level": "Private", "name": "leaf-only"})
+            contents_present.add("demo-org/leaf-only:.cnb.yml")
+            prov_leaf = self.cli.provision_cnb_private_repo(
+                api_endpoint=api_base,
+                cnb_token="tok-test-cnb",
+                repo_slug="demo-org/leaf-only",
+                branch="main",
+                image="docker.cnb.cool/demo-org/clouddive:latest",
+                secrets_repo="demo-org/secrets",
+                secrets_filename="leaf.yml",
+                env=env,
+            )
+            self.assertFalse(prov_leaf["gitignoreWritten"])
+            self.assertEqual(prov_leaf["gitignoreStatus"], "skipped_unverified_private")
+
+            # 8. P0-11: Even WITH CLOUDDIVE_CNB_GIT_BASE_URL set, POST {} + GET private path with foreign git_url
+            #    AND missing .cnb.yml MUST unconditionally raise SECURITY REFUSAL and write ZERO commits!
+            bp_get_conf = make_bare("demo-org/get-url-conflict")
+            post_responses["demo-org/get-url-conflict"] = (201, {})
+            get_responses["demo-org/get-url-conflict"] = (
+                200,
+                {
+                    "visibility_level": "Private",
+                    "path": "demo-org/get-url-conflict",
+                    "git_url": "https://other.example/demo-org/get-url-conflict.git",
+                },
+            )
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_gc:
+                self.cli.provision_cnb_private_repo(
+                    api_endpoint=api_base,
+                    cnb_token="tok-test-cnb",
+                    repo_slug="demo-org/get-url-conflict",
+                    branch="main",
+                    image="docker.cnb.cool/demo-org/clouddive:latest",
+                    secrets_repo="demo-org/secrets",
+                    secrets_filename="gc.yml",
+                    env=env,
+                )
+            self.assertIn("SECURITY REFUSAL", str(ctx_gc.exception))
+            self.assertEqual(
+                subprocess.run(["git", "--git-dir", str(bp_get_conf), "rev-parse", "--verify", "main"], capture_output=True).returncode,
+                128,
+                "GET metadata URL conflict with CLOUDDIVE_CNB_GIT_BASE_URL set must write ZERO commits (.cnb.yml/.gitignore all blocked)",
+            )
+
+            # 9. P0-11: Foreign ssh_url ONLY -> conflict refused with ZERO writes; write allowlist NEVER allows git://!
+            bp_ssh_conf = make_bare("demo-org/bad-ssh-url")
+            post_responses["demo-org/bad-ssh-url"] = (
+                201,
+                {
+                    "visibility_level": "Private",
+                    "path": "demo-org/bad-ssh-url",
+                    "ssh_url": "git@other.example:demo-org/bad-ssh-url.git",
+                },
+            )
+            with self.assertRaises(self.cli.CloudDiveError) as ctx_ssh:
+                self.cli.provision_cnb_private_repo(
+                    api_endpoint=api_base,
+                    cnb_token="tok-test-cnb",
+                    repo_slug="demo-org/bad-ssh-url",
+                    branch="main",
+                    image="docker.cnb.cool/demo-org/clouddive:latest",
+                    secrets_repo="demo-org/secrets",
+                    secrets_filename="ssh.yml",
+                    env=env,
+                )
+            self.assertIn("SECURITY REFUSAL", str(ctx_ssh.exception))
+            self.assertEqual(
+                subprocess.run(["git", "--git-dir", str(bp_ssh_conf), "rev-parse", "--verify", "main"], capture_output=True).returncode,
+                128,
+            )
+            # Metadata identity allows platform git:// while Git write remote strictly forbids git:// and uses HTTPS!
+            self.assertTrue(
+                self.cli._repo_url_matches_trusted_source(
+                    "git://cnb.cool/alice/desk.git", "alice/desk", api_endpoint="https://api.cnb.cool", env={}, purpose="metadata",
+                )
+            )
+            self.assertFalse(
+                self.cli._repo_url_matches_trusted_source(
+                    "git://cnb.cool/alice/desk.git", "alice/desk", api_endpoint="https://api.cnb.cool", env={}, purpose="write",
+                )
+            )
+            self.assertEqual(
+                self.cli._cnb_git_remote_url(
+                    "https://api.cnb.cool",
+                    "alice/desk",
+                    repo_info={"git_url": "git://cnb.cool/alice/desk.git", "clone_url": "https://cnb.cool/alice/desk.git"},
+                    env={},
+                ),
+                "https://cnb.cool/alice/desk.git",
+            )
+
+            # 10. P1-11: Non-empty `CLOUDDIVE_CNB_GIT_BASE_URL` overrides (`git://cnb.cool`, `http://cnb.cool`
+            #     against HTTPS API, foreign `ssh://other.example`, foreign `https://other.example`, bad `file://`)
+            #     MUST NEVER bypass `_repo_url_matches_trusted_source(..., purpose="write")` -> SECURITY REFUSAL & 0 Git writes!
+            for bad_base in (
+                "git://cnb.cool",
+                "http://cnb.cool",
+                "ssh://other.example",
+                "https://other.example",
+                "file://evil.example/tmp/bare",
+            ):
+                with self.assertRaises(self.cli.CloudDiveError, msg=f"Expected SECURITY REFUSAL for {bad_base}") as ctx_ov:
+                    self.cli._cnb_git_remote_url(
+                        "https://api.cnb.cool",
+                        "alice/desk",
+                        env={"CLOUDDIVE_CNB_GIT_BASE_URL": bad_base},
+                    )
+                self.assertIn("SECURITY REFUSAL", str(ctx_ov.exception))
+
+            # End-to-end provision_cnb_private_repo with HTTPS API + untrusted CLOUDDIVE_CNB_GIT_BASE_URL
+            # (`git://cnb.cool` and `http://cnb.cool`): raises SECURITY REFUSAL AND asserts Git write calls === 0!
+            orig_cnb_api = self.cli.cnb_api
+            orig_bootstrap = self.cli.bootstrap_cnb_repo_files
+            git_write_calls = [0]
+
+            def _fake_https_cnb_api(cfg, method, path, body=None, **kw):
+                if method == "GET" and path.endswith("/-/git/contents/.cnb.yml?ref=main"):
+                    return 404, {"message": "not found"}
+                if method == "GET" and path == "/alice/desk":
+                    return 404, {"message": "not found"}
+                if method == "POST" and path == "/alice/-/repos":
+                    return 201, {
+                        "visibility_level": "Private",
+                        "path": "alice/desk",
+                        "git_url": "https://cnb.cool/alice/desk.git",
+                    }
+                return 404, {}
+
+            def _spy_bootstrap(*args, **kwargs):
+                git_write_calls[0] += 1
+                return orig_bootstrap(*args, **kwargs)
+
+            self.cli.cnb_api = _fake_https_cnb_api
+            self.cli.bootstrap_cnb_repo_files = _spy_bootstrap
+            try:
+                for bad_override in (
+                    "git://cnb.cool",
+                    "http://cnb.cool",
+                    "https://alice:AlphaValue42@cnb.cool",
+                ):
+                    git_write_calls[0] = 0
+                    with self.assertRaises(self.cli.CloudDiveError) as ctx_prov_ov:
+                        self.cli.provision_cnb_private_repo(
+                            api_endpoint="https://api.cnb.cool",
+                            cnb_token="tok-test-cnb",
+                            repo_slug="alice/desk",
+                            branch="main",
+                            image="docker.cnb.cool/alice/clouddive:latest",
+                            secrets_repo="alice/secrets",
+                            secrets_filename="desk.yml",
+                            env={"CLOUDDIVE_CNB_GIT_BASE_URL": bad_override},
+                        )
+                    err_text = str(ctx_prov_ov.exception)
+                    self.assertIn("SECURITY REFUSAL", err_text)
+                    self.assertNotIn("AlphaValue42", err_text, "Refusal exception MUST NEVER echo password/userinfo")
+                    self.assertEqual(
+                        git_write_calls[0],
+                        0,
+                        f"CLOUDDIVE_CNB_GIT_BASE_URL={bad_override} must perform ZERO Git write calls",
+                    )
+
+                # Also verify `main()` stderr formatting NEVER leaks `AlphaValue42`!
+                import io as _io
+                stderr_buf = _io.StringIO()
+                orig_stderr = sys.stderr
+                orig_argv = sys.argv
+                orig_load_config = self.cli.load_config
+
+                def _raise_bad_git_base_cmd(_cfg, _args):
+                    self.cli._cnb_git_remote_url(
+                        "https://api.cnb.cool",
+                        "alice/desk",
+                        env={"CLOUDDIVE_CNB_GIT_BASE_URL": "https://alice:AlphaValue42@cnb.cool"},
+                    )
+
+                try:
+                    sys.stderr = stderr_buf
+                    sys.argv = ["clouddive", "status"]
+                    self.cli.load_config = lambda **_kw: {}
+                    orig_build_parser = self.cli.build_parser
+
+                    def _fake_parser():
+                        p = orig_build_parser()
+                        orig_parse = p.parse_args
+
+                        def _patched_parse(*pa, **pkw):
+                            ns = orig_parse(*pa, **pkw)
+                            ns.func = _raise_bad_git_base_cmd
+                            return ns
+
+                        p.parse_args = _patched_parse
+                        return p
+
+                    self.cli.build_parser = _fake_parser
+                    with self.assertRaises(SystemExit):
+                        self.cli.main()
+                finally:
+                    self.cli.build_parser = orig_build_parser
+                    self.cli.load_config = orig_load_config
+                    sys.argv = orig_argv
+                    sys.stderr = orig_stderr
+                stderr_out = stderr_buf.getvalue()
+                self.assertIn("SECURITY REFUSAL", stderr_out)
+                self.assertNotIn("AlphaValue42", stderr_out, "CLI stderr MUST NEVER echo credential from CLOUDDIVE_CNB_GIT_BASE_URL")
+            finally:
+                self.cli.cnb_api = orig_cnb_api
+                self.cli.bootstrap_cnb_repo_files = orig_bootstrap
         finally:
             srv.shutdown()
             srv.server_close()

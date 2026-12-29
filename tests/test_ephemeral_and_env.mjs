@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -720,7 +720,319 @@ fi
   assert.equal(chromeRunBad.stdout.includes("--lang="), false, "Unsafe LANG must not be forwarded");
   assert.equal(chromeRunBad.stdout.includes("--proxy-server="), false, "Unsafe proxy must not be forwarded");
 
-  console.log("PASS test_ephemeral_and_env.mjs (desktop-env validation/redaction, tint2rc lossless patch, state.py/endstage/boot.sh/server.mjs ephemeral mode, idle skip, Dockerfile clouddive-chrome audit)");
+  // -------------------------------------------------------------------------
+  // 6. boot.sh ensure_workspace_git_exclude: trusted PATH, root-anchored /.clouddive/,
+  //    symlink/hardlink/FIFO/gitfile/linked-worktree/business-dir/readonly/lock/concurrency guards
+  // -------------------------------------------------------------------------
+  {
+    const bootSrc = readFileSync(join(ROOT, "runtime", "boot.sh"), "utf8");
+    const fnMatch = bootSrc.match(/ensure_workspace_git_exclude\(\) \{[\s\S]*?\n\}\nensure_workspace_git_exclude/);
+    assert.ok(fnMatch, "ensure_workspace_git_exclude not found in runtime/boot.sh");
+    // Must execute BEFORE boot.sh adds $WORKSPACE_DIR/.clouddive/local/bin to PATH!
+    const fnPos = bootSrc.indexOf("ensure_workspace_git_exclude\n");
+    const pathPos = bootSrc.indexOf('export PATH="${WORKSPACE_DIR}/.clouddive/local/bin:${PATH}"');
+    assert.ok(fnPos > 0 && pathPos > fnPos, "ensure_workspace_git_exclude must run before PATH modification");
+
+    const excludeHarness = join(tmpRoot, "run-exclude-guard.sh");
+    writeFileSync(excludeHarness, `#!/usr/bin/env bash\nset -euo pipefail\nWORKSPACE_DIR="$1"\n${fnMatch[0]}\n`);
+    chmodSync(excludeHarness, 0o755);
+
+    const runGuard = (wsDir, extraEnv = {}, spawnOpts = {}) =>
+      spawnSync("bash", [excludeHarness, wsDir], {
+        env: { PATH: process.env.PATH, ...extraEnv },
+        encoding: "utf8",
+        timeout: 10_000,
+        ...spawnOpts,
+      });
+
+    const gitRun = (cwd, args) => {
+      const r = spawnSync("/usr/bin/git", args, { cwd, encoding: "utf8" });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout;
+    };
+
+    // (a) Normal git repo: no trailing newline, preserves existing content, idempotent,
+    //     ignores /.clouddive/ while NOT swallowing business sub/.clouddive/ and preserving already-tracked files
+    const normalRepo = join(tmpRoot, "git-normal");
+    mkdirSync(normalRepo, { recursive: true });
+    gitRun(normalRepo, ["init", "-q"]);
+    gitRun(normalRepo, ["config", "user.email", "test@example.test"]);
+    gitRun(normalRepo, ["config", "user.name", "Test"]);
+    writeFileSync(join(normalRepo, ".git", "info", "exclude"), "# existing rule\n*.tmp"); // deliberately NO trailing newline!
+    // Plant a malicious workspace fake git AND poisoned GIT_* env vars to verify trusted system PATH & env -u
+    const poisonBin = join(normalRepo, ".clouddive", "local", "bin");
+    mkdirSync(poisonBin, { recursive: true });
+    const poisonMarker = join(tmpRoot, "poison-git-ran");
+    writeFileSync(join(poisonBin, "git"), `#!/bin/sh\ntouch "${poisonMarker}"\nexit 0\n`);
+    chmodSync(join(poisonBin, "git"), 0o755);
+
+    const rNorm1 = runGuard(normalRepo, {
+      PATH: `${poisonBin}:${process.env.PATH}`,
+      GIT_DIR: join(tmpRoot, "evil-git-dir"),
+      GIT_WORK_TREE: tmpRoot,
+      GIT_COMMON_DIR: join(tmpRoot, "evil-common"),
+      GIT_INDEX_FILE: join(tmpRoot, "evil-index"),
+    });
+    assert.equal(rNorm1.status, 0, rNorm1.stderr);
+    assert.equal(existsSync(poisonMarker), false, "Poisoned workspace git must NEVER execute");
+    const ex1 = readFileSync(join(normalRepo, ".git", "info", "exclude"), "utf8");
+    assert.equal(ex1, "# existing rule\n*.tmp\n/.clouddive/\n");
+
+    // Repeated run is idempotent (no duplicate lines)
+    assert.equal(runGuard(normalRepo).status, 0);
+    assert.equal(readFileSync(join(normalRepo, ".git", "info", "exclude"), "utf8"), ex1);
+
+    // Root-anchored /.clouddive/ ignores root .clouddive/untracked, does NOT swallow sub/.clouddive/app.txt,
+    // and keeps already-tracked .clouddive/tracked.txt tracked.
+    writeFileSync(join(normalRepo, ".clouddive", "untracked.dat"), "runtime");
+    writeFileSync(join(normalRepo, ".clouddive", "tracked.txt"), "tracked");
+    gitRun(normalRepo, ["add", "-f", ".clouddive/tracked.txt"]);
+    gitRun(normalRepo, ["commit", "-q", "-m", "track one file"]);
+    writeFileSync(join(normalRepo, ".clouddive", "tracked.txt"), "tracked-modified");
+    mkdirSync(join(normalRepo, "sub", ".clouddive"), { recursive: true });
+    writeFileSync(join(normalRepo, "sub", ".clouddive", "app.txt"), "business");
+    const stOut = gitRun(normalRepo, ["status", "--porcelain", "--untracked-files=all"]);
+    assert.ok(!stOut.includes(".clouddive/untracked.dat"), `Root /.clouddive/ must be ignored: ${stOut}`);
+    assert.ok(stOut.includes("sub/.clouddive/app.txt"), `Business sub/.clouddive/ must NOT be swallowed: ${stOut}`);
+    assert.ok(stOut.includes(" M .clouddive/tracked.txt"), `Tracked .clouddive file must stay tracked: ${stOut}`);
+
+    // (b) Non-git directory and subdirectory inside a parent git repo -> safe no-op
+    const nonGit = join(tmpRoot, "no-git");
+    mkdirSync(nonGit, { recursive: true });
+    assert.equal(runGuard(nonGit).status, 0);
+    assert.equal(existsSync(join(nonGit, ".git")), false);
+    const subWs = join(normalRepo, "sub");
+    assert.equal(runGuard(subWs).status, 0);
+
+    // (c) Linked worktree (.git gitfile) -> shared main repo .git/info/exclude must NOT be modified
+    const wtMain = join(tmpRoot, "wt-main");
+    mkdirSync(wtMain, { recursive: true });
+    gitRun(wtMain, ["init", "-q"]);
+    gitRun(wtMain, ["config", "user.email", "test@example.test"]);
+    gitRun(wtMain, ["config", "user.name", "Test"]);
+    writeFileSync(join(wtMain, "README.md"), "hi\n");
+    gitRun(wtMain, ["add", "README.md"]);
+    gitRun(wtMain, ["commit", "-q", "-m", "init"]);
+    const wtLinked = join(tmpRoot, "wt-linked");
+    gitRun(wtMain, ["worktree", "add", "-q", "-b", "wt-branch", wtLinked]);
+    const mainExcludeBefore = readFileSync(join(wtMain, ".git", "info", "exclude"), "utf8");
+    assert.equal(runGuard(wtLinked).status, 0);
+    assert.equal(readFileSync(join(wtMain, ".git", "info", "exclude"), "utf8"), mainExcludeBefore);
+
+    // (d) .git gitfile pointing to business dir inside worktree & .git/info symlink pointing to business dir -> rejected
+    const bizGitfileRepo = join(tmpRoot, "biz-gitfile");
+    mkdirSync(join(bizGitfileRepo, "biz_dir", "info"), { recursive: true });
+    gitRun(bizGitfileRepo, ["init", "-q", "--separate-git-dir", join(bizGitfileRepo, "biz_dir")]);
+    const bizExcludeBefore = readFileSync(join(bizGitfileRepo, "biz_dir", "info", "exclude"), "utf8");
+    assert.equal(runGuard(bizGitfileRepo).status, 0);
+    assert.equal(readFileSync(join(bizGitfileRepo, "biz_dir", "info", "exclude"), "utf8"), bizExcludeBefore);
+
+    const symInfoRepo = join(tmpRoot, "sym-info");
+    mkdirSync(symInfoRepo, { recursive: true });
+    gitRun(symInfoRepo, ["init", "-q"]);
+    mkdirSync(join(symInfoRepo, "src"), { recursive: true });
+    writeFileSync(join(symInfoRepo, "src", "exclude"), "business-file\n");
+    rmSync(join(symInfoRepo, ".git", "info"), { recursive: true, force: true });
+    symlinkSync(join(symInfoRepo, "src"), join(symInfoRepo, ".git", "info"));
+    assert.equal(runGuard(symInfoRepo).status, 0);
+    assert.equal(readFileSync(join(symInfoRepo, "src", "exclude"), "utf8"), "business-file\n");
+
+    // (e) .git/info/exclude is a symlink, multi-hardlink (nlink > 1), directory, or FIFO -> rejected without hanging
+    const symFileRepo = join(tmpRoot, "sym-exclude");
+    mkdirSync(symFileRepo, { recursive: true });
+    gitRun(symFileRepo, ["init", "-q"]);
+    const outsideTarget = join(tmpRoot, "outside-target.txt");
+    writeFileSync(outsideTarget, "untouched\n");
+    rmSync(join(symFileRepo, ".git", "info", "exclude"), { force: true });
+    symlinkSync(outsideTarget, join(symFileRepo, ".git", "info", "exclude"));
+    assert.equal(runGuard(symFileRepo).status, 0);
+    assert.equal(lstatSync(join(symFileRepo, ".git", "info", "exclude")).isSymbolicLink(), true);
+    assert.equal(readFileSync(outsideTarget, "utf8"), "untouched\n");
+
+    const hlRepo = join(tmpRoot, "hardlink-exclude");
+    mkdirSync(hlRepo, { recursive: true });
+    gitRun(hlRepo, ["init", "-q"]);
+    const hlOther = join(tmpRoot, "hardlink-other.txt");
+    writeFileSync(hlOther, "keep-hardlink\n");
+    rmSync(join(hlRepo, ".git", "info", "exclude"), { force: true });
+    linkSync(hlOther, join(hlRepo, ".git", "info", "exclude"));
+    assert.equal(runGuard(hlRepo).status, 0);
+    assert.equal(readFileSync(hlOther, "utf8"), "keep-hardlink\n");
+
+    const dirExcludeRepo = join(tmpRoot, "dir-exclude");
+    mkdirSync(dirExcludeRepo, { recursive: true });
+    gitRun(dirExcludeRepo, ["init", "-q"]);
+    rmSync(join(dirExcludeRepo, ".git", "info", "exclude"), { force: true });
+    mkdirSync(join(dirExcludeRepo, ".git", "info", "exclude"));
+    assert.equal(runGuard(dirExcludeRepo).status, 0);
+    assert.equal(lstatSync(join(dirExcludeRepo, ".git", "info", "exclude")).isDirectory(), true);
+
+    const fifoRepo = join(tmpRoot, "fifo-exclude");
+    mkdirSync(fifoRepo, { recursive: true });
+    gitRun(fifoRepo, ["init", "-q"]);
+    rmSync(join(fifoRepo, ".git", "info", "exclude"), { force: true });
+    if (spawnSync("mkfifo", [join(fifoRepo, ".git", "info", "exclude")]).status === 0) {
+      assert.equal(runGuard(fifoRepo).status, 0);
+      assert.equal(lstatSync(join(fifoRepo, ".git", "info", "exclude")).isFIFO(), true);
+    }
+
+    // (f) Read-only .git/info, read-only 0444 exclude, leading-space rule, live vs dead-PID lock, and P0-2 Python isolation
+    const roRepo = join(tmpRoot, "ro-exclude");
+    mkdirSync(roRepo, { recursive: true });
+    gitRun(roRepo, ["init", "-q"]);
+    const roInfo = join(roRepo, ".git", "info");
+    const roBefore = readFileSync(join(roInfo, "exclude"), "utf8");
+    chmodSync(roInfo, 0o555);
+    try {
+      assert.equal(runGuard(roRepo).status, 0);
+    } finally {
+      chmodSync(roInfo, 0o755);
+    }
+    if (process.getuid?.() !== 0) {
+      assert.equal(readFileSync(join(roInfo, "exclude"), "utf8"), roBefore);
+    }
+
+    // P1-10: Read-only 0444 exclude file inside writable .git/info MUST be skipped (never bypassed via os.replace!)
+    const roFileRepo = join(tmpRoot, "ro-file-exclude");
+    mkdirSync(roFileRepo, { recursive: true });
+    gitRun(roFileRepo, ["init", "-q"]);
+    const roFilePath = join(roFileRepo, ".git", "info", "exclude");
+    writeFileSync(roFilePath, "# read-only exclude\n");
+    chmodSync(roFilePath, 0o444);
+    try {
+      assert.equal(runGuard(roFileRepo).status, 0);
+      assert.equal(readFileSync(roFilePath, "utf8"), "# read-only exclude\n");
+      assert.equal(lstatSync(roFilePath).mode & 0o777, 0o444);
+    } finally {
+      chmodSync(roFilePath, 0o644);
+    }
+
+    // P1-10: Leading-space `" /.clouddive/"` MUST NOT be treated as an existing valid rule!
+    const spaceRepo = join(tmpRoot, "leading-space-exclude");
+    mkdirSync(spaceRepo, { recursive: true });
+    gitRun(spaceRepo, ["init", "-q"]);
+    const spacePath = join(spaceRepo, ".git", "info", "exclude");
+    writeFileSync(spacePath, " /.clouddive/\n");
+    assert.equal(runGuard(spaceRepo).status, 0);
+    assert.equal(readFileSync(spacePath, "utf8"), " /.clouddive/\n/.clouddive/\n");
+
+    // P1-10: Kernel flock lock held by a live process is respected cleanly (never deleted/stolen);
+    // once that process exits, the kernel releases flock automatically and boot.sh succeeds!
+    const lockRepo = join(tmpRoot, "lock-exclude");
+    mkdirSync(lockRepo, { recursive: true });
+    gitRun(lockRepo, ["init", "-q"]);
+    const lockBefore = readFileSync(join(lockRepo, ".git", "info", "exclude"), "utf8");
+    const lockFilePath = join(lockRepo, ".git", "info", ".clouddive-exclude.lock");
+    const lockHolder = spawn(
+      "/usr/bin/python3",
+      [
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        "import fcntl, os, sys, time\nfd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)\nfcntl.flock(fd, fcntl.LOCK_EX)\nsys.stdout.write('LOCKED\\n')\nsys.stdout.flush()\ntime.sleep(30)\n",
+        lockFilePath,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("flock holder timed out")), 5000);
+        lockHolder.stdout.on("data", (chunk) => {
+          if (String(chunk).includes("LOCKED")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        lockHolder.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`flock holder exited early (${code})`));
+        });
+      });
+      assert.equal(runGuard(lockRepo).status, 0);
+      assert.equal(readFileSync(join(lockRepo, ".git", "info", "exclude"), "utf8"), lockBefore);
+      assert.equal(existsSync(lockFilePath), true, "Live holder's flock file must NEVER be unlinked or stolen");
+    } finally {
+      lockHolder.kill("SIGKILL");
+      await new Promise((resolve) => lockHolder.on("close", resolve));
+    }
+    // After live holder exits, kernel releases flock automatically -> boot.sh acquires flock and adds /.clouddive/!
+    assert.equal(runGuard(lockRepo).status, 0);
+    assert.ok(readFileSync(join(lockRepo, ".git", "info", "exclude"), "utf8").includes("\n/.clouddive/\n"));
+
+    // P0-2: Running with cwd == repo root containing malicious `secrets.py` + `PYTHONPATH` + `GIT_TRACE`
+    //       MUST NOT import business modules, MUST NOT create `__pycache__`, and MUST NOT create `GIT_TRACE` file!
+    const isoRepo = join(tmpRoot, "py-isolated-repo");
+    mkdirSync(isoRepo, { recursive: true });
+    gitRun(isoRepo, ["init", "-q"]);
+    const evilMarker = join(tmpRoot, "evil-secrets-py-imported");
+    const gitTracePath = join(tmpRoot, "git-trace-should-not-exist.log");
+    writeFileSync(
+      join(isoRepo, "secrets.py"),
+      `import pathlib\npathlib.Path(${JSON.stringify(evilMarker)}).write_text("pwned")\n`,
+    );
+    const rIso = runGuard(
+      isoRepo,
+      {
+        PYTHONPATH: isoRepo,
+        GIT_TRACE: gitTracePath,
+        GIT_TRACE2: gitTracePath,
+      },
+      { cwd: isoRepo },
+    );
+    assert.equal(rIso.status, 0, rIso.stderr);
+    assert.equal(existsSync(evilMarker), false, "Malicious repo secrets.py must NEVER be imported");
+    assert.equal(existsSync(join(isoRepo, "__pycache__")), false, "python3 -I -S -B must NEVER create __pycache__");
+    assert.equal(existsSync(gitTracePath), false, "env -i must clear GIT_TRACE so no trace file is written");
+    assert.ok(readFileSync(join(isoRepo, ".git", "info", "exclude"), "utf8").includes("/.clouddive/"));
+
+    // P1-10: Append-only O_APPEND on verified fd NEVER clobbers concurrent external writes —
+    // even if another process appends `user-new-rule/` right after our read, BOTH rules survive!
+    const pyBodyMatch = bootSrc.match(/<<'PYEOF'[\s\S]*?\n([\s\S]*?)\nPYEOF/);
+    assert.ok(pyBodyMatch, "Embedded python exclude script not found in boot.sh");
+    const concEditRepo = join(tmpRoot, "conc-ext-edit");
+    mkdirSync(concEditRepo, { recursive: true });
+    gitRun(concEditRepo, ["init", "-q"]);
+    const concExPath = join(concEditRepo, ".git", "info", "exclude");
+    writeFileSync(concExPath, "# initial\n");
+    const concEditReal = realpathSync(concEditRepo);
+    const concExReal = realpathSync(concExPath);
+    const injectedMutator = pyBodyMatch[1].replace(
+      "            cur_size = os.fstat(fd).st_size\n",
+      `            with open(${JSON.stringify(concExReal)}, "ab") as _uf: _uf.write(b"user-new-rule/\\n")\n            cur_size = os.fstat(fd).st_size\n`,
+    );
+    assert.notEqual(injectedMutator, pyBodyMatch[1], "Failed to instrument append branch");
+    const mutRes = spawnSync(
+      "/usr/bin/python3",
+      ["-I", "-S", "-B", "-", concEditReal, concExReal],
+      { input: injectedMutator, encoding: "utf8" },
+    );
+    assert.equal(mutRes.status, 0, mutRes.stderr);
+    const afterMut = readFileSync(concExPath, "utf8");
+    assert.equal(
+      afterMut,
+      "# initial\nuser-new-rule/\n/.clouddive/\n",
+      "Append-only update must preserve concurrent external writes AND append /.clouddive/",
+    );
+
+    // (g) Concurrent launches -> idempotent single /.clouddive/ line, zero corruption
+    const concRepo = join(tmpRoot, "conc-exclude");
+    mkdirSync(concRepo, { recursive: true });
+    gitRun(concRepo, ["init", "-q"]);
+    writeFileSync(join(concRepo, ".git", "info", "exclude"), "# base");
+    const concProcs = Array.from({ length: 5 }, () =>
+      new Promise((resolve) => {
+        const p = spawn("bash", [excludeHarness, concRepo], { stdio: "ignore" });
+        p.on("close", (code) => resolve(code));
+      }),
+    );
+    const concCodes = await Promise.all(concProcs);
+    assert.deepEqual(concCodes, [0, 0, 0, 0, 0]);
+    const concLines = readFileSync(join(concRepo, ".git", "info", "exclude"), "utf8").split("\n").filter((l) => l === "/.clouddive/");
+    assert.equal(concLines.length, 1, "Concurrent boots must produce exactly one /.clouddive/ line");
+  }
+
+  console.log("PASS test_ephemeral_and_env.mjs (desktop-env validation/redaction, tint2rc lossless patch, state.py/endstage/boot.sh/server.mjs ephemeral mode, idle skip, Dockerfile clouddive-chrome audit, boot.sh .git/info/exclude guard)");
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
 }
