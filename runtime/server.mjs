@@ -27,7 +27,7 @@ import { formatShortSha, resolveBuildInfo } from "./build-info.mjs";
 import { createChatAgent, probeChatModel } from "./chat-agent.mjs";
 import {
   CHAT_PROVIDERS, CNB_AI_UNAVAILABLE, ChatSecretError, createChatSecretsManager,
-  filterAndRankChatModels, isCnbPipelineAiAvailable, redactChatSecrets,
+  filterAndRankChatModels, isCnbPipelineAiAvailable, redactChatSecrets, testChatConnection,
 } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
@@ -44,7 +44,11 @@ import { createFeedbackController } from "./feedback.mjs";
 import { redactText } from "./live-debug.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
-import { mapCopilotToolToGatewayRequest } from "./live-providers.mjs";
+import {
+  createLiveConfigManager,
+  mapCopilotToolToGatewayRequest,
+  probeLiveProviderConnection,
+} from "./live-providers.mjs";
 import {
   activateCdpTab,
   closeCdpTab,
@@ -57,6 +61,7 @@ import {
   applyXrandrResolution,
   computeLightFrameSize,
   detectCpuCount,
+  detectEffectiveCpuCount,
   isValidResolution,
   parseResolutionSpec,
 } from "./resolution.mjs";
@@ -69,7 +74,7 @@ import {
   resolveInitialRuntimeMode,
 } from "./runtime-mode.mjs";
 import { executeShellCommand } from "./shell-runner.mjs";
-import { createStreamHub } from "./stream.mjs";
+import { AVAILABLE_FPS_MODES, createStreamHub, normalizeFpsMode } from "./stream.mjs";
 import {
   DEFAULT_CLIPBOARD_IMAGE_MAX_BYTES,
   DEFAULT_CLIPBOARD_MAX_BYTES,
@@ -247,7 +252,7 @@ const CLIPBOARD_WATCH_MS =
 
 // Live resolution switching is enabled dynamically when desktop-session.sh starts Xtigervnc
 // (recorded in `${RUN_DIR}/display-backend`), and gracefully falls back to 501 boot-time mode on Xvfb.
-const RUNTIME_CPU_COUNT = detectCpuCount();
+const RUNTIME_CPU_COUNT = detectEffectiveCpuCount();
 
 function resolveDisplayBackend() {
   if (existsSync(DISPLAY_BACKEND_FILE)) {
@@ -2281,6 +2286,7 @@ const streamHub = createStreamHub({
   display: DISPLAY_ID,
   width: desktopWidth,
   height: desktopHeight,
+  cpuCount: RUNTIME_CPU_COUNT,
   resolutionSwitchable: () => isResolutionSwitchable(),
   availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
@@ -3019,9 +3025,14 @@ const feedbackCtrl = createFeedbackController({
   }),
 });
 
+const liveConfigManager = createLiveConfigManager({
+  env: process.env,
+  getChatLiveEnvOverrides: () => chatSecrets.getLiveEnvOverrides(),
+});
+
 const liveEngine = createLiveEngine({
   env: process.env,
-  getExtraEnv: () => chatSecrets.getLiveEnvOverrides(),
+  getExtraEnv: () => liveConfigManager.getExtraEnv(),
   executeTool: executeLiveTool,
   controlHub,
   captureFrameBase64: captureLiveFrameBase64,
@@ -3337,6 +3348,85 @@ async function handleChatConfigRequest(req, res, { isBearerRoute = false } = {})
   return json(res, 405, { ok: false, error: "Method not allowed" });
 }
 
+async function handleChatTestRequest(req, res) {
+  let body;
+  try {
+    body = await readJson(req, 16 * 1024);
+  } catch (err) {
+    return json(res, 400, { ok: false, errorCode: "INVALID_BODY", message: err instanceof Error ? err.message : "无效请求体。" });
+  }
+  try {
+    const resolved = chatSecrets.resolveForTest(body || {});
+    const out = await testChatConnection({ ...resolved, env: process.env });
+    return json(res, 200, out, { "cache-control": "no-store" });
+  } catch (err) {
+    const status = err instanceof ChatSecretError ? err.statusCode : 400;
+    const code = err instanceof ChatSecretError ? err.code : "INVALID_ARGUMENT";
+    return json(res, status, {
+      ok: false,
+      errorCode: code,
+      message: redactChatSecrets(err instanceof Error ? err.message : String(err), chatSecrets.getSecretValues()),
+    }, { "cache-control": "no-store" });
+  }
+}
+
+async function handleLiveConfigRequest(req, res, { isBearerRoute = false } = {}) {
+  if (req.method === "GET") {
+    return json(res, 200, { ok: true, ...liveConfigManager.getPublicConfig() }, { "cache-control": "no-store" });
+  }
+  if (req.method === "POST") {
+    let body;
+    try {
+      body = await readJson(req, 16 * 1024);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : "无效请求体。" });
+    }
+    if (!isBearerRoute && body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "clearHostManaged")) {
+      return json(res, 403, { ok: false, error: "clearHostManaged requires Bearer authentication." });
+    }
+    try {
+      const out = liveConfigManager.updateConfig(body || {}, {
+        managedByHost: Boolean(isBearerRoute && body?.managedByHost !== false),
+      });
+      controlHub.touchActivity();
+      broadcastViewerEvent("live_config", out.config);
+      return json(res, 200, out, { "cache-control": "no-store" });
+    } catch (err) {
+      return json(res, 400, {
+        ok: false,
+        error: redactChatSecrets(err instanceof Error ? err.message : String(err), liveConfigManager.getSecretValues()),
+      });
+    }
+  }
+  if (req.method === "DELETE") {
+    const out = liveConfigManager.clearMemoryOverride();
+    controlHub.touchActivity();
+    broadcastViewerEvent("live_config", out.config);
+    return json(res, 200, out, { "cache-control": "no-store" });
+  }
+  return json(res, 405, { ok: false, error: "Method not allowed" });
+}
+
+async function handleLiveTestRequest(req, res) {
+  let body;
+  try {
+    body = await readJson(req, 16 * 1024);
+  } catch (err) {
+    return json(res, 400, { ok: false, errorCode: "INVALID_BODY", message: err instanceof Error ? err.message : "无效请求体。" });
+  }
+  try {
+    const resolved = liveConfigManager.resolveForProbe(body || {});
+    const out = await probeLiveProviderConnection(resolved);
+    return json(res, 200, out, { "cache-control": "no-store" });
+  } catch (err) {
+    return json(res, 400, {
+      ok: false,
+      errorCode: "INVALID_CONFIG",
+      message: redactChatSecrets(err instanceof Error ? err.message : String(err), liveConfigManager.getSecretValues()),
+    }, { "cache-control": "no-store" });
+  }
+}
+
 async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) {
   const xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip";
   const xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel";
@@ -3640,6 +3730,41 @@ async function handleResolutionSwitchRequest(req, res) {
   }
 }
 
+async function handleFpsSwitchRequest(req, res) {
+  let body;
+  try {
+    body = await readJson(req, 8 * 1024);
+  } catch (err) {
+    return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+  const raw = body?.fpsMode !== undefined ? body.fpsMode : body?.fps;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== "") {
+    const s = String(raw).trim().toLowerCase();
+    if (!["auto", "default", "20", "30", "60"].includes(s)) {
+      return json(res, 400, {
+        ok: false,
+        error: `Invalid fpsMode '${raw}'. Supported values: auto, 20, 30, 60.`,
+        availableFpsModes: [...AVAILABLE_FPS_MODES],
+      });
+    }
+  }
+  const nextMode = normalizeFpsMode(raw);
+  const result = streamHub.setFpsMode(nextMode);
+  controlHub.touchActivity();
+  const curAutoReturnMs = controlHub.getAutoReturnMs();
+  broadcastViewerEvent("preferences", {
+    autoOverlay: autoOverlayEnabled,
+    autoReturnMs: curAutoReturnMs,
+    autoReturnEnabled: curAutoReturnMs > 0,
+    runtimeMode: getRuntimeModeSnapshot(),
+    fpsMode: result.fpsMode,
+    fps: result.fps,
+    autoFps: result.autoFps,
+    cpuCount: result.cpuCount,
+  });
+  return json(res, 200, { ok: true, ...result });
+}
+
 async function handle(req, res) {
   const url = new URL(req.url ?? "/", "http://clouddive");
 
@@ -3650,6 +3775,7 @@ async function handle(req, res) {
       automationClient.ping(500),
     ]);
     const viewer = displaySocketExists() || novnc;
+    const stStats = streamHub.stats();
     return json(res, 200, {
       ok: true,
       version: BUILD_INFO.version,
@@ -3668,6 +3794,11 @@ async function handle(req, res) {
       idleMs: controlHub.getIdleMs(inflight),
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleShutdownState,
+      cpus: RUNTIME_CPU_COUNT,
+      fps: stStats.fps,
+      fpsMode: stStats.fpsMode,
+      autoFps: stStats.autoFps,
+      availableFpsModes: stStats.availableFpsModes,
       ...desktopResolutionMeta(),
     });
   }
@@ -3870,6 +4001,12 @@ async function handle(req, res) {
     return handleResolutionSwitchRequest(req, res);
   }
 
+  // Live stream FPS switching (auto CPU-matched / 20 / 30 / 60 fps)
+  if (req.method === "POST" && url.pathname === "/viewer/fps") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleFpsSwitchRequest(req, res);
+  }
+
   // Human-initiated link opening from Viewer (e.g. clicking a link in AI Chat) -> opens in cloud Chrome
   if (req.method === "POST" && url.pathname === "/viewer/browser/open") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
@@ -3909,22 +4046,39 @@ async function handle(req, res) {
   if (req.method === "GET" && url.pathname === "/viewer/live/providers") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     const slidingCookie = maybeBuildSlidingViewerCookie(req);
+    const livePub = liveConfigManager.getPublicConfig();
     return json(
       res,
       200,
       {
         ok: true,
-        ...liveEngine.getProvidersInfo(),
+        ...livePub.providersInfo,
+        liveConfig: livePub,
         activeSessions: liveEngine.activeCount(),
       },
       slidingCookie ? { "set-cookie": slidingCookie } : {},
     );
   }
 
+  if (url.pathname === "/viewer/live/config") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleLiveConfigRequest(req, res, { isBearerRoute: false });
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/live/test") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleLiveTestRequest(req, res);
+  }
+
   // Built-in AI Chat Drawer routes (protected by viewerAuthorized; never returns plaintext keys)
   if (url.pathname === "/viewer/chat/config") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
     return handleChatConfigRequest(req, res, { isBearerRoute: false });
+  }
+
+  if (req.method === "POST" && url.pathname === "/viewer/chat/test") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleChatTestRequest(req, res);
   }
 
   if (req.method === "POST" && url.pathname === "/viewer/chat/probe") {
@@ -4595,6 +4749,18 @@ async function handle(req, res) {
     return handleChatConfigRequest(req, res, { isBearerRoute: true });
   }
 
+  if (req.method === "POST" && url.pathname === "/chat/test") {
+    return handleChatTestRequest(req, res);
+  }
+
+  if (url.pathname === "/live/config") {
+    return handleLiveConfigRequest(req, res, { isBearerRoute: true });
+  }
+
+  if (req.method === "POST" && url.pathname === "/live/test") {
+    return handleLiveTestRequest(req, res);
+  }
+
   if (req.method === "GET" && url.pathname === "/chat/history") {
     const pendingReturn = chatAgent.getPendingReturn?.() || null;
     return json(res, 200, {
@@ -4612,6 +4778,10 @@ async function handle(req, res) {
 
   if (req.method === "POST" && url.pathname === "/resolution") {
     return handleResolutionSwitchRequest(req, res);
+  }
+
+  if (req.method === "POST" && url.pathname === "/fps") {
+    return handleFpsSwitchRequest(req, res);
   }
 
   if (req.method === "POST" && url.pathname === "/web-search") {

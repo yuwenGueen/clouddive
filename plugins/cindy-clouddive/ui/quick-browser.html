@@ -194,7 +194,6 @@
       </div>
       <div class="row">
         <span class="pill" id="statePill">连接中…</span>
-        <button type="button" class="btn mini" id="workbenchBtn" disabled>工作台</button>
         <button type="button" class="btn icon" id="refreshBtn" title="刷新" aria-label="刷新" disabled>↻</button>
       </div>
     </div>
@@ -209,7 +208,7 @@
     </div>
 
     <div id="emptyBox" class="empty-box" hidden>
-      <div id="emptyText">尚未配置云桌面。请先在「插件 → CloudDive 云桌面 → 设置」里粘贴令牌，再一键启动。</div>
+      <div id="emptyText">尚未配置云桌面。请点插件页蓝色「使用」在右侧面板完成连接，或直接一键启动。</div>
       <div class="row">
         <button type="button" class="btn primary mini" id="emptyLaunchBtn">一键启动</button>
       </div>
@@ -259,7 +258,7 @@
         down: '关机',
         retry: '重试',
         emptyLaunch: '一键启动',
-        emptyHint: '尚未配置云桌面。请先在「插件 → CloudDive 云桌面 → 设置」里粘贴令牌，或直接一键启动。',
+        emptyHint: '尚未配置云桌面。请点插件页蓝色「使用」在右侧面板完成连接，或直接一键启动。',
         opening: '正在内置打开云桌面…',
         waking: '正在唤醒云桌面…',
         saving: '正在执行加密存档…',
@@ -291,7 +290,7 @@
         down: 'Shut Down',
         retry: 'Retry',
         emptyLaunch: 'Quick Launch',
-        emptyHint: 'No cloud desktop configured yet. Paste your token in Plugins → CloudDive → Settings, or click Quick Launch.',
+        emptyHint: 'No cloud desktop configured yet. Click Use on the plugin page to connect in the right panel, or click Quick Launch.',
         opening: 'Opening built-in cloud desktop…',
         waking: 'Waking cloud desktop…',
         saving: 'Saving encrypted archive…',
@@ -313,7 +312,6 @@
     const titleEl = $('title');
     const backendPill = $('backendPill');
     const statePill = $('statePill');
-    const workbenchBtn = $('workbenchBtn');
     const refreshBtn = $('refreshBtn');
     const loadingBox = $('loadingBox');
     const errorBox = $('errorBox');
@@ -353,7 +351,6 @@
       const s = tr();
       document.documentElement.lang = /^zh\b/i.test(locale) ? 'zh-CN' : 'en';
       titleEl.textContent = s.title;
-      workbenchBtn.textContent = s.workbench;
       setDefaultBtn.textContent = s.setDefault;
       bindSessionBtn.textContent = s.bindSession;
       openBtn.textContent = s.openSidebar;
@@ -408,7 +405,7 @@
     function setBusy(nextBusy) {
       busy = Boolean(nextBusy);
       for (const el of [
-        workbenchBtn, refreshBtn, emptyLaunchBtn, profileSelect, setDefaultBtn,
+        refreshBtn, emptyLaunchBtn, profileSelect, setDefaultBtn,
         bindSessionBtn, openBtn, wakeBtn, restartBtn, saveBtn, downBtn,
       ]) {
         if (el) el.disabled = busy || !connected;
@@ -474,6 +471,7 @@
       if (ap.vaultMode === 'isolated' && ap.vaultScope) addMeta(`· Vault:${ap.vaultScope}`);
       if (ap.resolution) addMeta(`· ${ap.resolution}`);
       if (ap.cpus) addMeta(`· ${ap.cpus}c`);
+      if (ap.effectiveFps || ap.fps) addMeta(`· ${ap.effectiveFps || ap.fps}fps`);
       if (ap.idleText) addMeta(`· ${ap.idleText}`);
 
       resChips.textContent = '';
@@ -633,9 +631,6 @@
       }
     }
 
-    workbenchBtn.addEventListener('click', () => {
-      void openBuiltInView('workbench', selectedProfileId ? { profile: selectedProfileId } : {}).catch(() => {});
-    });
     profileSelect.addEventListener('change', () => {
       selectedProfileId = profileSelect.value;
       void loadState(selectedProfileId);

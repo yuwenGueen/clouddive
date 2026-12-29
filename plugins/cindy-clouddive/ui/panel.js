@@ -1,0 +1,2218 @@
+/* CloudDive Cindy Plugin Right-Side Quick Config & Multi-Host Control Panel v0.6.0
+ * Strict CSP & Security:
+ *   - External script only; zero inline scripts/handlers; zero innerHTML.
+ *   - Zero external viewer links (only whitelisted CNB/GitHub token console links).
+ *   - Automatically adapts to Cindy Light/Dark theme + optional user override (auto/light/dark).
+ */
+(function () {
+  'use strict';
+
+  const shared = window.CloudDiveUiShared;
+  if (!shared) return;
+
+  const MAX_NAME_LEN = 10;
+  const PRESET_RESOLUTIONS = ['1920x1080', '1280x800', '1440x900', '1600x900', '1920x1200', '2560x1440'];
+  const CPU_PRESETS = [2, 4, 8, 16];
+  const CNB_TOKEN_URL = 'https://cnb.cool/profile/token';
+  const GH_TOKEN_URL = 'https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive';
+
+  const AI_PROVIDER_CATALOG = [
+    { id: 'qwen', label: '通义千问 (DashScope)', defaultModel: 'qwen-plus', defaultVision: 'qwen-vl-max', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' },
+    { id: 'deepseek', label: 'DeepSeek', defaultModel: 'deepseek-chat', defaultVision: '', baseUrl: 'https://api.deepseek.com/v1' },
+    { id: 'ark', label: '火山方舟 (豆包 / Ark)', defaultModel: '', defaultVision: '', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3' },
+    { id: 'zhipu', label: '智谱 GLM', defaultModel: 'glm-4.5', defaultVision: 'glm-4v-plus', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
+    { id: 'openai', label: 'OpenAI', defaultModel: 'gpt-4o-mini', defaultVision: 'gpt-4o', baseUrl: 'https://api.openai.com/v1' },
+    { id: 'gemini', label: 'Google Gemini', defaultModel: 'gemini-2.5-flash', defaultVision: 'gemini-2.5-flash', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+    { id: 'openrouter', label: 'OpenRouter', defaultModel: 'openai/gpt-4o-mini', defaultVision: 'openai/gpt-4o-mini', baseUrl: 'https://openrouter.ai/api/v1' },
+    { id: 'custom', label: '自定义提供商 (OpenAI 兼容)', defaultModel: '', defaultVision: '', baseUrl: '' },
+  ];
+
+  const VOICE_CATALOG = [
+    { id: 'qwen', label: '千问 Qwen-Omni', region: '国内直连 · 推荐', model: 'qwen-omni-turbo-realtime', voices: ['Chelsie', 'Cherry', 'Ethan', 'Serena'] },
+    { id: 'glm', label: '智谱 GLM-Realtime', region: '国内直连', model: 'glm-realtime', voices: ['tongtong', 'xiaochen', 'chuichui', 'xiaoyun'] },
+    { id: 'gemini', label: 'Gemini Live', region: '视觉+语音', model: 'gemini-4-live', voices: ['Aoede', 'Puck', 'Charon', 'Kore', 'Fenrir'] },
+    { id: 'openai', label: 'OpenAI Realtime', region: '海外线路', model: 'gpt-realtime', voices: ['alloy', 'verse', 'marin', 'cedar'] },
+    { id: 'custom', label: '自定义 Realtime WS', region: '任意 wss:// 提供商', model: 'gpt-realtime', voices: ['alloy', 'echo', 'shimmer', 'Aoede'] },
+  ];
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const ICONS = {
+    pc: [
+      ['rect', { x: '3', y: '4', width: '18', height: '12', rx: '2' }],
+      ['path', { d: 'M8 20h8' }],
+      ['path', { d: 'M12 16v4' }],
+    ],
+    plus: [
+      ['line', { x1: '12', y1: '5', x2: '12', y2: '19' }],
+      ['line', { x1: '5', y1: '12', x2: '19', y2: '12' }],
+    ],
+    pencil: [
+      ['path', { d: 'M12 20h9' }],
+      ['path', { d: 'M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z' }],
+    ],
+    save: [
+      ['path', { d: 'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z' }],
+      ['polyline', { points: '17 21 17 13 7 13 7 21' }],
+      ['polyline', { points: '7 3 7 8 15 8' }],
+    ],
+    history: [
+      ['path', { d: 'M3 12a9 9 0 1 0 3-6.7L3 8' }],
+      ['path', { d: 'M3 3v5h5' }],
+      ['path', { d: 'M12 7v5l3 2' }],
+    ],
+    shield: [
+      ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }],
+      ['path', { d: 'm9 12 2 2 4-4' }],
+    ],
+    star: [
+      ['polygon', { points: '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2' }],
+    ],
+    restart: [
+      ['path', { d: 'M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }],
+      ['path', { d: 'M3 3v5h5' }],
+    ],
+    refresh: [
+      ['path', { d: 'M21 12a9 9 0 1 1-2.64-6.36' }],
+      ['polyline', { points: '21 3 21 9 15 9' }],
+    ],
+    trash: [
+      ['polyline', { points: '3 6 5 6 21 6' }],
+      ['path', { d: 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6' }],
+      ['path', { d: 'M10 11v6' }],
+      ['path', { d: 'M14 11v6' }],
+    ],
+  };
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'className') node.className = v;
+      else if (k === 'text') node.textContent = String(v);
+      else if (k === 'dataset' && typeof v === 'object') {
+        for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
+      } else if (k.startsWith('on') && typeof v === 'function') {
+        node.addEventListener(k.slice(2).toLowerCase(), v);
+      } else if (k === 'checked' || k === 'disabled' || k === 'hidden' || k === 'selected' || k === 'value' || k === 'readOnly') {
+        node[k] = v;
+      } else {
+        node.setAttribute(k, String(v));
+      }
+    }
+    const list = Array.isArray(children) ? children : [children];
+    for (const c of list) {
+      if (c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+    }
+    return node;
+  }
+
+  function svgIcon(name, size = 18) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.85');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const [tag, attrs] of ICONS[name] || []) {
+      const child = document.createElementNS(SVG_NS, tag);
+      for (const [ak, av] of Object.entries(attrs)) child.setAttribute(ak, av);
+      svg.appendChild(child);
+    }
+    return svg;
+  }
+
+  function computeAutoFps(cpus, resolution) {
+    const c = Math.max(1, Number(cpus) || 4);
+    const m = /^(\d{3,4})x(\d{3,4})$/i.exec(String(resolution || '1920x1080').trim());
+    const w = m ? Number(m[1]) : 1920;
+    const h = m ? Number(m[2]) : 1080;
+    if (w * h > 1920 * 1080) return c >= 8 ? 30 : 20;
+    if (c >= 16) return 60;
+    if (c >= 4) return 30;
+    return 20;
+  }
+
+  function effectiveFpsFor(p) {
+    if (!p) return 30;
+    const mode = String(p.fpsMode || 'auto').toLowerCase();
+    if (mode === '20' || mode === '30' || mode === '60') return Number(mode);
+    return computeAutoFps(p.cpus, p.resolution);
+  }
+
+  function clampChars(str, maxLen = MAX_NAME_LEN) {
+    return [...String(str || '').replace(/[\r\n\t]+/g, ' ')].slice(0, maxLen).join('');
+  }
+
+  const state = {
+    locale: 'zh-CN',
+    loading: true,
+    busy: false,
+    wakingProfileId: '',
+    tab: 'control', // control | connect | models | prefs
+    panelTheme: 'auto', // auto | light | dark
+    hostDark: false,
+    statusbarAutoDot: true,
+    autoOverlay: true,
+    hybridEmbeddedChat: 'visible',
+    profileStrategy: 'default',
+    defaultResolution: '1920x1080',
+    defaultCpus: 4,
+    defaultBackend: 'cnb',
+    defaultProfileId: '',
+    boundDesktopProfileId: '',
+    profiles: [],
+    activeProfileId: '',
+    showRunningAlert: false,
+    renaming: false,
+    renameDraft: '',
+    openBannerProfileId: '',
+    drawer: '', // '' | 'archives' | 'doctor'
+    archivesData: null,
+    doctorData: null,
+    // Connect tab state
+    secrets: {},
+    connectBackend: 'cnb',
+    rotatingToken: false,
+    tokenDraft: '',
+    repoMode: 'attach', // attach | create
+    discoveredOwner: '',
+    discoveredRepos: [],
+    discoverLoading: false,
+    selectedRepo: '',
+    newMachineName: '',
+    newRepoOwner: '',
+    newRepoLeaf: shared.generateTimestampRepoName(),
+    newSetDefault: false,
+    // Models tab state
+    modelsData: null,
+    modelsLoading: false,
+    showAddChatForm: false,
+    chatDraft: {
+      provider: 'qwen',
+      label: '通义千问',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus',
+      visionModel: 'qwen-vl-max',
+      apiKey: '',
+    },
+    chatTestResult: null,
+    chatDiscoveredModels: [],
+    testingChatId: '',
+    voiceDraft: {
+      enabled: false,
+      provider: 'qwen',
+      label: '千问 Qwen-Omni',
+      model: 'qwen-omni-turbo-realtime',
+      voice: 'Chelsie',
+      wsUrl: '',
+      reuseChatKey: true,
+      apiKey: '',
+    },
+    voiceTestResult: null,
+    testingVoice: false,
+    toast: null, // { text, tone: 'info'|'ok'|'err' }
+  };
+
+  function isZh() {
+    return /^zh\b/i.test(state.locale);
+  }
+  function t(zh, en) {
+    return isZh() ? zh : en;
+  }
+
+  let toastTimer = null;
+  function showToast(text, tone = 'info', durationMs = 4500) {
+    state.toast = text ? { text: String(text), tone } : null;
+    if (toastTimer) clearTimeout(toastTimer);
+    renderToast();
+    if (text && durationMs > 0) {
+      toastTimer = setTimeout(() => {
+        state.toast = null;
+        renderToast();
+      }, durationMs);
+    }
+  }
+
+  const rpc = shared.createRpcClient({
+    prefix: 'panel',
+    isZh,
+    onBroadcast(msg) {
+      if (msg?.type === 'settings-changed' || msg?.type === 'vault-scopes-changed') {
+        void refreshAll({ quiet: true });
+      }
+    },
+  });
+
+  function getActiveProfile() {
+    if (!state.profiles.length) return null;
+    return state.profiles.find((p) => p.id === state.activeProfileId) ||
+      state.profiles.find((p) => p.id === state.defaultProfileId) ||
+      state.profiles[0];
+  }
+
+  function isProfileOnline(p) {
+    return Boolean(p && ((p.runningCount || 0) > 0 || p.running === true));
+  }
+
+  function isSecretSaved(key) {
+    const entry = state.secrets?.[key];
+    if (typeof entry === 'boolean') return entry;
+    return Boolean(entry && (entry.saved || entry.hostAvailable));
+  }
+
+  function applyTheme(mode = state.panelTheme) {
+    const m = mode === 'light' || mode === 'dark' ? mode : 'auto';
+    state.panelTheme = m;
+    if (m === 'light' || m === 'dark') {
+      document.documentElement.dataset.theme = m;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    const effectiveDark = m === 'dark' || (m === 'auto' && (state.hostDark || window.matchMedia?.('(prefers-color-scheme: dark)')?.matches));
+    const btn = document.getElementById('btn-quick-theme');
+    if (btn) {
+      btn.textContent = effectiveDark ? '☀' : '☾';
+      btn.title = effectiveDark ? t('切换为浅色主题', 'Switch to Light') : t('切换为深色主题', 'Switch to Dark');
+    }
+  }
+
+  // ---- Top Strip & Toast ----
+  function renderTopStrip() {
+    const onlineBtn = document.getElementById('btn-online-summary');
+    const topHint = document.getElementById('top-hint');
+    const onlineList = state.profiles.filter(isProfileOnline);
+    if (!state.profiles.length) {
+      onlineBtn.hidden = true;
+      topHint.textContent = t('首次 3 步快速连接', '3-step quick setup');
+    } else if (onlineList.length >= 2) {
+      onlineBtn.hidden = false;
+      onlineBtn.className = 'cd-online-pill is-multi';
+      onlineBtn.textContent = t(`● ${onlineList.length} 台在线 ▾`, `● ${onlineList.length} online ▾`);
+      topHint.textContent = '';
+    } else if (onlineList.length === 1) {
+      onlineBtn.hidden = false;
+      onlineBtn.className = 'cd-online-pill';
+      onlineBtn.textContent = t('● 1 台在线', '● 1 online');
+      topHint.textContent = '';
+    } else {
+      onlineBtn.hidden = false;
+      onlineBtn.className = 'cd-online-pill is-off';
+      onlineBtn.textContent = t('● 全部休眠', '● All sleeping');
+      topHint.textContent = '';
+    }
+    renderRunningAlert(onlineList);
+  }
+
+  function renderRunningAlert(onlineList) {
+    const box = document.getElementById('running-alert');
+    box.textContent = '';
+    if (!state.showRunningAlert || onlineList.length < 2) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.appendChild(
+      el('div', { className: 'cd-running-alert-head' }, [
+        el('span', { text: t(`⚡ 当前有 ${onlineList.length} 台云主机在线（防忘关耗额度）`, `⚡ ${onlineList.length} cloud hosts running`) }),
+        el('button', {
+          type: 'button',
+          className: 'cd-link',
+          text: t('收起', 'Hide'),
+          onClick: () => { state.showRunningAlert = false; renderTopStrip(); },
+        }),
+      ]),
+    );
+    for (const item of onlineList) {
+      box.appendChild(
+        el('div', { className: 'cd-running-row' }, [
+          el('span', { text: `${item.label || item.id} · ${item.cpus || 4}核 · ${effectiveFpsFor(item)}fps` }),
+          el('div', { className: 'cd-running-actions' }, [
+            el('button', {
+              type: 'button',
+              className: 'cd-link',
+              text: t('切换', 'Focus'),
+              onClick: () => {
+                state.activeProfileId = item.id;
+                state.showRunningAlert = false;
+                state.renaming = false;
+                renderAll();
+                void loadModelsState();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'cd-link',
+              text: t('关机', 'Stop'),
+              onClick: () => void handleShutdown(item.id),
+            }),
+          ]),
+        ]),
+      );
+    }
+  }
+
+  function renderToast() {
+    const box = document.getElementById('panel-toast');
+    const txt = document.getElementById('panel-toast-text');
+    if (!state.toast) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.className = `cd-toast${state.toast.tone === 'err' ? ' is-err' : state.toast.tone === 'ok' ? ' is-ok' : ''}`;
+    txt.textContent = state.toast.text;
+  }
+
+  // ---- 1. Hero Card ----
+  function renderHero() {
+    const p = getActiveProfile();
+    const dot = document.getElementById('hero-status-dot');
+    const statusText = document.getElementById('hero-status-text');
+    const monitor = document.getElementById('hero-monitor');
+    const monitorCenter = document.getElementById('hero-monitor-center');
+    const body = document.getElementById('hero-body');
+    body.textContent = '';
+
+    if (state.loading && !p) {
+      dot.className = 'cd-dot is-warn';
+      statusText.textContent = t('同步状态中…', 'Syncing…');
+      monitor.classList.add('is-sleeping');
+      monitorCenter.textContent = 'CloudDive';
+      body.appendChild(el('div', { className: 'cd-hero-sub', text: t('正在读取云主机配置…', 'Loading cloud hosts…') }));
+      return;
+    }
+
+    if (!p) {
+      dot.className = 'cd-dot is-warn';
+      statusText.textContent = t('待连接平台', 'Setup required');
+      monitor.classList.add('is-sleeping');
+      monitorCenter.textContent = t('3 步快速开始', '3-step setup');
+      body.appendChild(el('div', { className: 'cd-hero-name-row' }, [
+        el('span', { className: 'cd-hero-name', text: t('连接你的云电脑', 'Connect CloudDive') }),
+      ]));
+      body.appendChild(el('div', { className: 'cd-hero-sub', text: t('选平台 → 贴 1 个令牌 → 选/建仓，30 秒开机', 'Pick platform → paste token → select repo') }));
+      body.appendChild(el('div', { className: 'cd-hero-btns' }, [
+        el('button', {
+          type: 'button',
+          className: 'cd-btn-hero primary',
+          text: t('连接 CNB（推荐）', 'Connect CNB'),
+          onClick: () => { state.connectBackend = 'cnb'; state.tab = 'connect'; renderAll(); },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'cd-btn-hero',
+          text: t('用 GitHub', 'Use GitHub'),
+          onClick: () => { state.connectBackend = 'github'; state.tab = 'connect'; renderAll(); },
+        }),
+      ]));
+      return;
+    }
+
+    const isWaking = state.wakingProfileId === p.id;
+    const online = isProfileOnline(p);
+    const effFps = effectiveFpsFor(p);
+    const resStr = String(p.resolution || '1920x1080').replace('x', '×');
+    const isMulti = state.profiles.length >= 2;
+    const isDef = p.id === state.defaultProfileId;
+
+    dot.className = `cd-dot${isWaking ? ' is-warn' : online ? ' is-on' : ''}`;
+    statusText.textContent = isWaking
+      ? t('正在唤醒…', 'Waking…')
+      : online
+        ? t(`在线 · ${effFps}fps`, `Online · ${effFps}fps`)
+        : t(`离线休眠 · ${effFps}fps 就绪`, `Sleeping · ${effFps}fps`);
+
+    monitor.classList.toggle('is-sleeping', !online);
+    monitorCenter.textContent = '';
+    if (online) {
+      monitorCenter.appendChild(document.createTextNode(resStr + ' '));
+      monitorCenter.appendChild(el('span', { className: 'cd-monitor-fps', text: `${effFps}fps` }));
+    } else {
+      monitorCenter.textContent = isWaking ? t('开机中…', 'Booting…') : t('点击即唤醒', 'Click to wake');
+    }
+
+    // Name row OR inline 10-char rename
+    if (state.renaming) {
+      const countEl = el('span', {
+        className: `cd-char-count${[...state.renameDraft].length >= MAX_NAME_LEN ? ' is-full' : ''}`,
+        text: `${[...state.renameDraft].length}/${MAX_NAME_LEN}`,
+      });
+      const inputEl = el('input', {
+        type: 'text',
+        className: 'cd-rename-input',
+        value: state.renameDraft,
+        maxlength: MAX_NAME_LEN,
+        placeholder: t('最多 10 字', 'Max 10 chars'),
+        onInput: (e) => {
+          const clamped = clampChars(e.target.value, MAX_NAME_LEN);
+          if (e.target.value !== clamped) e.target.value = clamped;
+          state.renameDraft = clamped;
+          const len = [...clamped].length;
+          countEl.textContent = `${len}/${MAX_NAME_LEN}`;
+          countEl.classList.toggle('is-full', len >= MAX_NAME_LEN);
+        },
+        onKeydown: (e) => {
+          if (e.key === 'Enter') void handleSaveRename(p.id);
+          else if (e.key === 'Escape') { state.renaming = false; renderHero(); }
+        },
+      });
+      body.appendChild(
+        el('div', { className: 'cd-rename-wrap' }, [
+          el('div', { className: 'cd-rename-row' }, [
+            el('span', { className: 'cd-input-count-wrap' }, [inputEl, countEl]),
+            el('button', { type: 'button', className: 'cd-btn-mini primary', text: t('保存', 'Save'), disabled: state.busy, onClick: () => void handleSaveRename(p.id) }),
+            el('button', { type: 'button', className: 'cd-btn-mini', text: t('取消', 'Cancel'), onClick: () => { state.renaming = false; renderHero(); } }),
+          ]),
+          el('div', { className: 'cd-hint', text: t('建议 2~6 字，最多 10 字（聊天里可直接点名）', '2–6 chars recommended, max 10') }),
+        ]),
+      );
+      setTimeout(() => inputEl.focus(), 10);
+    } else {
+      body.appendChild(
+        el('div', { className: 'cd-hero-name-row' }, [
+          el('span', { className: 'cd-hero-name', text: p.label || p.id }),
+          isDef ? el('span', { className: 'cd-pill ok', text: t('默认', 'Default') }) : null,
+          el('span', { className: `cd-pill ${p.backend === 'github' ? 'github' : 'cnb'}`, text: p.backend === 'github' ? 'GitHub' : 'CNB' }),
+          el('button', {
+            type: 'button',
+            className: 'cd-icon-btn',
+            title: t('重命名（最多 10 字）', 'Rename (max 10 chars)'),
+            'aria-label': t('重命名', 'Rename'),
+            onClick: () => {
+              state.renaming = true;
+              state.renameDraft = clampChars(p.label || p.id, MAX_NAME_LEN);
+              renderHero();
+            },
+          }, [svgIcon('pencil', 13)]),
+        ]),
+      );
+    }
+
+    const idlePart = online ? (p.workspaces?.[0]?.idleText || t('运行中', 'Running')) : t('已休眠', 'Sleeping');
+    body.appendChild(el('div', { className: 'cd-hero-sub', text: `${p.repo} · ${p.cpus || 4} 核 · ${idlePart}` }));
+
+    if (isMulti) {
+      body.appendChild(el('div', { className: 'cd-chat-tip', text: t(`聊天里可直接说：用「${p.label || p.id}」打开网页`, `Chat tip: mention "${p.label || p.id}" to target this host`) }));
+    }
+
+    if (p.restartRequired && online) {
+      body.appendChild(
+        el('div', { className: 'cd-banner warn' }, [
+          el('span', { text: t(`新规格（${p.cpus} 核）已写入，重启生效`, `New spec (${p.cpus}c) saved; restart to apply`) }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini primary',
+            text: t('重启生效', 'Restart'),
+            disabled: state.busy,
+            onClick: () => void handleRestartWithSpec(p.id),
+          }),
+        ]),
+      );
+    }
+
+    body.appendChild(
+      el('div', { className: 'cd-hero-btns' }, online
+        ? [
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-hero primary',
+              text: isMulti && !isDef ? t('打开这台桌面', 'Open This Host') : t('打开云桌面', 'Open Desktop'),
+              disabled: state.busy,
+              onClick: () => void handleOpenBoundDesktop(p),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-hero danger',
+              text: t('存档关机', 'Save & Stop'),
+              disabled: state.busy,
+              onClick: () => void handleShutdown(p.id),
+            }),
+          ]
+        : [
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-hero primary',
+              text: isWaking ? t('唤醒中…', 'Waking…') : (isMulti && !isDef ? t('唤醒这台主机', 'Wake This Host') : t('唤醒云电脑', 'Wake Desktop')),
+              disabled: state.busy || isWaking,
+              onClick: () => void handleWake(p.id),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-hero',
+              text: t('运行体检', 'Doctor'),
+              disabled: state.busy,
+              onClick: () => { state.tab = 'control'; void handleToggleDrawer('doctor'); },
+            }),
+          ]),
+    );
+
+    if (state.openBannerProfileId === p.id && online) {
+      body.appendChild(
+        el('div', {
+          className: 'cd-banner ok',
+          text: t(
+            `✓ 内置画布已绑定「${p.label || p.id}」（${p.cpus || 4}核 · ${effFps}fps），点窗口右上角 🌐 或按 ⌘⌥⇧D 秒开（零外链弹窗）`,
+            `✓ Built-in canvas bound to "${p.label || p.id}". Click top-right 🌐 or press ⌘⌥⇧D to open.`,
+          ),
+        }),
+      );
+    }
+  }
+
+  // ---- 2. Single-Machine Quiet Bar OR Multi-Machine Switcher ----
+  function renderMachineStrip() {
+    const wrap = document.getElementById('machine-strip-wrap');
+    wrap.textContent = '';
+    if (!state.profiles.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    const active = getActiveProfile();
+
+    if (state.profiles.length === 1) {
+      wrap.appendChild(
+        el('div', { className: 'cd-single-bar' }, [
+          el('span', { text: t('当前 1 台云主机（独立加密存档）', '1 cloud host (isolated archive)') }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini primary',
+            text: t('+ 添加第 2 台', '+ Add Host'),
+            onClick: () => openAddMachineFlow(),
+          }),
+        ]),
+      );
+      return;
+    }
+
+    const defProf = state.profiles.find((x) => x.id === state.defaultProfileId) || state.profiles[0];
+    wrap.appendChild(
+      el('div', { className: 'cd-sec-head' }, [
+        el('span', { className: 'cd-sec-label', text: t(`云主机（共 ${state.profiles.length} 台 · 默认「${defProf.label || defProf.id}」）`, `Hosts (${state.profiles.length})`) }),
+        el('span', { className: 'cd-legend' }, [
+          el('span', {}, [el('i', { className: 'cd-legend-dot', style: 'background:var(--cd-ok)' }), t('在线', 'On')]),
+          el('span', {}, [el('i', { className: 'cd-legend-dot', style: 'background:var(--cd-offline)' }), t('离线', 'Off')]),
+        ]),
+      ]),
+    );
+
+    const row = el('div', { className: 'cd-profile-row' });
+    for (const item of state.profiles) {
+      const isAct = active && item.id === active.id;
+      const isDef = item.id === state.defaultProfileId;
+      const online = isProfileOnline(item);
+      const waking = state.wakingProfileId === item.id;
+      const dotCls = waking ? 'is-waking' : online ? 'is-on' : '';
+      row.appendChild(
+        el('button', {
+          type: 'button',
+          className: `cd-profile-item${isAct ? ' is-active' : ''}`,
+          onClick: () => {
+            state.activeProfileId = item.id;
+            state.renaming = false;
+            state.drawer = '';
+            state.archivesData = null;
+            state.doctorData = null;
+            renderAll();
+            void loadModelsState();
+          },
+        }, [
+          el('span', { className: 'cd-avatar' }, [
+            el('span', { className: `cd-avatar-plat${item.backend === 'github' ? ' gh' : ''}`, text: item.backend === 'github' ? 'GH' : 'CNB' }),
+            svgIcon('pc', 19),
+            el('span', {
+              className: `cd-avatar-state ${dotCls}`,
+              title: waking ? t('唤醒中', 'Waking') : online ? t('在线运行中', 'Online') : t('已离线休眠', 'Offline'),
+            }),
+          ]),
+          el('span', { className: 'cd-profile-name', text: item.label || item.id }),
+          el('span', {
+            className: `cd-profile-meta${isDef ? ' is-def' : ''}`,
+            text: isDef ? t('默认', 'Default') : `${item.cpus || 4}核·${effectiveFpsFor(item)}fps`,
+          }),
+        ]),
+      );
+    }
+
+    row.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'cd-profile-item',
+        onClick: () => openAddMachineFlow(),
+      }, [
+        el('span', { className: 'cd-avatar is-add' }, [svgIcon('plus', 19)]),
+        el('span', { className: 'cd-profile-name', text: t('新增主机', 'Add Host') }),
+        el('span', { className: 'cd-profile-meta', text: t('最多10字', 'Max 10') }),
+      ]),
+    );
+    wrap.appendChild(row);
+  }
+
+  function openAddMachineFlow() {
+    state.tab = 'connect';
+    state.newMachineName = clampChars(t(`云主机${state.profiles.length + 1}`, `Host ${state.profiles.length + 1}`), MAX_NAME_LEN);
+    state.newRepoLeaf = shared.generateTimestampRepoName();
+    state.newSetDefault = state.profiles.length === 0;
+    renderAll();
+    void maybeDiscoverRepos();
+  }
+
+  // ---- 3. Tab Bar ----
+  function renderTabBar() {
+    const tabs = ['control', 'connect', 'models', 'prefs'];
+    for (const id of tabs) {
+      const btn = document.getElementById(`tab-btn-${id}`);
+      const pane = document.getElementById(`pane-${id}`);
+      if (btn) {
+        btn.classList.toggle('is-active', state.tab === id);
+        btn.setAttribute('aria-selected', state.tab === id ? 'true' : 'false');
+      }
+      if (pane) pane.hidden = state.tab !== id;
+    }
+  }
+
+  // ---- Pane 1: 控制 ----
+  function renderControlPane() {
+    const pane = document.getElementById('pane-control');
+    pane.textContent = '';
+    const p = getActiveProfile();
+    if (!p) {
+      pane.appendChild(
+        el('div', { className: 'cd-card', style: 'text-align:center;padding:18px 12px' }, [
+          el('div', { className: 'cd-hint', text: t('还没有云主机，切到「连接」3 步完成配置即可开机。', 'No cloud hosts configured yet. Go to Connect to set up.') }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-full',
+            text: t('去连接云平台', 'Go to Connect'),
+            onClick: () => { state.tab = 'connect'; renderAll(); },
+          }),
+        ]),
+      );
+      return;
+    }
+
+    const online = isProfileOnline(p);
+    const isMulti = state.profiles.length >= 2;
+    const isDef = p.id === state.defaultProfileId;
+    const curFpsMode = String(p.fpsMode || 'auto').toLowerCase();
+    const autoFps = computeAutoFps(p.cpus, p.resolution);
+    const effFps = effectiveFpsFor(p);
+
+    // 6 non-duplicate tactile tiles
+    pane.appendChild(
+      el('div', { className: 'cd-tile-grid' }, [
+        el('button', { type: 'button', className: 'cd-tile', disabled: state.busy || !online, onClick: () => void handleSaveArchive(p.id) }, [svgIcon('save', 17), el('span', { text: t('立即存档', 'Save') })]),
+        el('button', { type: 'button', className: `cd-tile${state.drawer === 'archives' ? ' is-active' : ''}`, disabled: state.busy, onClick: () => void handleToggleDrawer('archives') }, [svgIcon('history', 17), el('span', { text: t('存档历史', 'Archives') })]),
+        el('button', { type: 'button', className: `cd-tile${state.drawer === 'doctor' ? ' is-active' : ''}`, disabled: state.busy, onClick: () => void handleToggleDrawer('doctor') }, [svgIcon('shield', 17), el('span', { text: t('运行体检', 'Doctor') })]),
+        isMulti
+          ? el('button', { type: 'button', className: `cd-tile${isDef ? ' is-active' : ''}`, disabled: state.busy || isDef, onClick: () => void handleSetDefault(p.id) }, [svgIcon('star', 17), el('span', { text: isDef ? t('已是默认', 'Default') : t('设为默认', 'Set Default') })])
+          : el('button', { type: 'button', className: 'cd-tile', disabled: state.busy, onClick: () => void refreshAll() }, [svgIcon('refresh', 17), el('span', { text: t('同步状态', 'Sync') })]),
+        el('button', { type: 'button', className: 'cd-tile', disabled: state.busy || !online, onClick: () => void handleRestartWithSpec(p.id) }, [svgIcon('restart', 17), el('span', { text: t('重启桌面', 'Restart') })]),
+        el('button', { type: 'button', className: 'cd-tile is-danger', disabled: state.busy, onClick: () => void handleRemoveProfile(p) }, [svgIcon('trash', 17), el('span', { text: t('移除档案', 'Remove') })]),
+      ]),
+    );
+
+    // Inline Archives Drawer
+    if (state.drawer === 'archives') {
+      const card = el('div', { className: 'cd-card' }, [
+        el('div', { className: 'cd-card-head' }, [
+          el('span', { className: 'cd-card-title', text: t(`「${p.label || p.id}」远端加密快照`, 'Encrypted Snapshots') }),
+          el('button', { type: 'button', className: 'cd-icon-btn', text: '×', onClick: () => { state.drawer = ''; renderControlPane(); } }),
+        ]),
+      ]);
+      const list = state.archivesData?.archives || [];
+      if (!state.archivesData) {
+        card.appendChild(el('div', { className: 'cd-hint', text: t('正在读取快照…', 'Loading snapshots…') }));
+      } else if (!list.length) {
+        card.appendChild(el('div', { className: 'cd-hint', text: t('暂无加密快照，点「立即存档」即可生成。', 'No snapshots yet.') }));
+      } else {
+        for (const a of list.slice(0, 6)) {
+          const mb = a.size ? `${(a.size / (1024 * 1024)).toFixed(1)} MB` : '';
+          card.appendChild(el('div', { className: 'cd-drawer-row' }, [
+            el('span', { text: a.name || a.filename || 'state.tar.zst.enc' }),
+            el('span', { className: 'cd-hint', text: mb }),
+          ]));
+        }
+      }
+      pane.appendChild(card);
+    }
+
+    // Inline Doctor Drawer
+    if (state.drawer === 'doctor') {
+      const card = el('div', { className: 'cd-card' }, [
+        el('div', { className: 'cd-card-head' }, [
+          el('span', { className: 'cd-card-title', text: t(`「${p.label || p.id}」体检报告`, 'Health Check') }),
+          el('button', { type: 'button', className: 'cd-icon-btn', text: '×', onClick: () => { state.drawer = ''; renderControlPane(); } }),
+        ]),
+      ]);
+      if (!state.doctorData) {
+        card.appendChild(el('div', { className: 'cd-hint', text: t('正在检查凭证、私有仓与网关…', 'Running diagnostics…') }));
+      } else {
+        const checks = Array.isArray(state.doctorData.checks) ? state.doctorData.checks : [];
+        if (!checks.length) {
+          card.appendChild(el('div', { className: 'cd-drawer-row' }, [
+            el('span', { text: state.doctorData.ok ? t('✓ 全部检查通过', '✓ All checks passed') : (state.doctorData.error || t('检测到异常', 'Issues found')) }),
+          ]));
+        } else {
+          for (const c of checks.slice(0, 6)) {
+            const mark = c.ok ? '✓ ' : '⚠ ';
+            card.appendChild(el('div', { className: 'cd-drawer-row' }, [
+              el('span', { text: `${mark}${c.name || c.id || ''}` }),
+              el('span', { className: 'cd-hint', text: String(c.detail || c.status || '').slice(0, 28) }),
+            ]));
+          }
+        }
+      }
+      pane.appendChild(card);
+    }
+
+    // Spec + CPU-Matched FPS + Resolution Card
+    const specCard = el('div', { className: 'cd-card' });
+    specCard.appendChild(
+      el('div', { className: 'cd-card-head' }, [
+        el('span', { className: 'cd-card-title', text: t('CPU 核数', 'CPU Cores') }),
+        el('span', { className: 'cd-hint', text: t('按核数自动匹配帧率', 'Auto-matches FPS') }),
+      ]),
+    );
+    specCard.appendChild(
+      el('div', { className: 'cd-grid-4' }, CPU_PRESETS.map((c) => el('button', {
+        type: 'button',
+        className: `cd-spec-btn${Number(p.cpus) === c ? ' is-active' : ''}`,
+        disabled: state.busy,
+        onClick: () => void handleUpdateSpec(p.id, { cpus: c }),
+      }, [
+        el('span', { text: `${c} ${t('核', 'C')}` }),
+        el('small', { text: `${computeAutoFps(c, p.resolution)}fps` }),
+      ]))),
+    );
+
+    specCard.appendChild(
+      el('div', { className: 'cd-card-head', style: 'margin-top:3px' }, [
+        el('span', { className: 'cd-card-title', text: t('画面帧率', 'Frame Rate') }),
+        el('span', { className: 'cd-hint', text: curFpsMode === 'auto' ? t(`自动 → ${autoFps}fps`, `Auto → ${autoFps}fps`) : t(`手动 ${effFps}fps`, `Manual ${effFps}fps`) }),
+      ]),
+    );
+    specCard.appendChild(
+      el('div', { className: 'cd-grid-4' }, [
+        el('button', { type: 'button', className: `cd-spec-btn${curFpsMode === 'auto' ? ' is-active' : ''}`, disabled: state.busy, onClick: () => void handleUpdateSpec(p.id, { fpsMode: 'auto' }) }, [el('span', { text: t('自动', 'Auto') }), el('small', { text: `${autoFps}fps` })]),
+        el('button', { type: 'button', className: `cd-spec-btn${curFpsMode === '20' ? ' is-active' : ''}`, disabled: state.busy, onClick: () => void handleUpdateSpec(p.id, { fpsMode: 20 }) }, [el('span', { text: '20 fps' }), el('small', { text: t('省流', 'Light') })]),
+        el('button', { type: 'button', className: `cd-spec-btn${curFpsMode === '30' ? ' is-active' : ''}`, disabled: state.busy, onClick: () => void handleUpdateSpec(p.id, { fpsMode: 30 }) }, [el('span', { text: '30 fps' }), el('small', { text: t('均衡', 'Smooth') })]),
+        el('button', { type: 'button', className: `cd-spec-btn${curFpsMode === '60' ? ' is-active' : ''}`, disabled: state.busy, onClick: () => void handleUpdateSpec(p.id, { fpsMode: 60 }) }, [el('span', { text: '60 fps' }), el('small', { text: t('丝滑', 'High') })]),
+      ]),
+    );
+    if (curFpsMode === '60' && Number(p.cpus) <= 4) {
+      specCard.appendChild(el('div', { className: 'cd-banner warn', style: 'margin-top:0', text: t(`当前 ${p.cpus} 核软编开 60fps 负载偏高，若卡顿建议切回自动（${autoFps}fps）。`, `${p.cpus}C software x264 at 60fps can be heavy; Auto (${autoFps}fps) is smoother.`) }));
+    } else {
+      specCard.appendChild(el('div', { className: 'cd-hint', text: t('自动规则：2核→20fps · 4/8核→30fps · 16核+→60fps（2K 封顶 30fps）', 'Auto: 2C→20 · 4/8C→30 · 16C+→60 (2K capped at 30)') }));
+    }
+
+    specCard.appendChild(
+      el('div', { className: 'cd-card-head', style: 'margin-top:3px' }, [
+        el('span', { className: 'cd-card-title', text: t('分辨率', 'Resolution') }),
+        el('span', { className: 'cd-hint', text: online ? t('运行中无重启热切', 'Live resize') : t('下次开机生效', 'Next boot') }),
+      ]),
+    );
+    specCard.appendChild(
+      el('div', { className: 'cd-grid-3' }, PRESET_RESOLUTIONS.map((r) => el('button', {
+        type: 'button',
+        className: `cd-spec-btn${String(p.resolution) === r ? ' is-active' : ''}`,
+        disabled: state.busy,
+        onClick: () => void handleUpdateSpec(p.id, { resolution: r }),
+      }, [el('span', { text: r.replace('x', '×') })]))),
+    );
+    pane.appendChild(specCard);
+  }
+
+  // ---- Pane 2: 连接 / 新增云主机 ----
+  function renderConnectPane() {
+    const pane = document.getElementById('pane-connect');
+    pane.textContent = '';
+    const isCnb = state.connectBackend !== 'github';
+    const hasToken = isCnb ? isSecretSaved('cnb_token') : isSecretSaved('github_token');
+    const hasProfiles = state.profiles.length > 0;
+
+    // Compact connected bar when user already has profiles & token saved (keeps Step 3 above the fold!)
+    if (hasProfiles && hasToken && !state.rotatingToken) {
+      pane.appendChild(
+        el('div', { className: 'cd-card', style: 'gap:6px' }, [
+          el('div', { className: 'cd-connected-strip' }, [
+            el('span', { text: `● ${t('已连接', 'Connected')} ${isCnb ? 'CNB' : 'GitHub'}${state.discoveredOwner ? ` (@${state.discoveredOwner})` : ''}` }),
+            el('div', { style: 'display:inline-flex;gap:10px' }, [
+              el('button', {
+                type: 'button',
+                className: 'cd-link',
+                text: isCnb ? t('切 GitHub', 'Switch GitHub') : t('切 CNB', 'Switch CNB'),
+                onClick: () => {
+                  state.connectBackend = isCnb ? 'github' : 'cnb';
+                  state.discoveredRepos = [];
+                  state.selectedRepo = '';
+                  renderConnectPane();
+                  void maybeDiscoverRepos();
+                },
+              }),
+              el('button', {
+                type: 'button',
+                className: 'cd-link',
+                text: t('换令牌', 'Rotate Token'),
+                onClick: () => { state.rotatingToken = true; renderConnectPane(); },
+              }),
+            ]),
+          ]),
+        ]),
+      );
+    } else {
+      // Step 1: Platform
+      pane.appendChild(
+        el('div', { className: 'cd-card' }, [
+          el('div', { className: 'cd-step-head' }, [
+            el('span', { className: 'cd-step-num is-done', text: '1' }),
+            el('span', { className: 'cd-card-title', text: t('选择云端平台', 'Choose Platform') }),
+          ]),
+          el('div', { className: 'cd-grid-2' }, [
+            el('button', {
+              type: 'button',
+              className: `cd-backend-card${isCnb ? ' is-selected' : ''}`,
+              onClick: () => {
+                state.connectBackend = 'cnb';
+                state.discoveredRepos = [];
+                renderConnectPane();
+                void maybeDiscoverRepos();
+              },
+            }, [
+              el('div', { style: 'display:flex;justify-content:space-between;align-items:center;font-weight:650' }, [
+                el('span', { text: 'CNB' }),
+                el('span', { className: 'cd-pill cnb', text: t('推荐', 'Rec') }),
+              ]),
+              el('span', { className: 'cd-hint', text: t('国内直连 · 免费算力', 'China direct · Free') }),
+            ]),
+            el('button', {
+              type: 'button',
+              className: `cd-backend-card${!isCnb ? ' is-selected' : ''}`,
+              onClick: () => {
+                state.connectBackend = 'github';
+                state.discoveredRepos = [];
+                renderConnectPane();
+                void maybeDiscoverRepos();
+              },
+            }, [
+              el('div', { style: 'font-weight:650', text: 'GitHub' }),
+              el('span', { className: 'cd-hint', text: t('Codespaces · 海外额度', 'Codespaces · Global') }),
+            ]),
+          ]),
+        ]),
+      );
+
+      // Step 2: Token
+      const step2 = el('div', { className: 'cd-card' }, [
+        el('div', { className: 'cd-step-head' }, [
+          el('span', { className: `cd-step-num${hasToken && !state.rotatingToken ? ' is-done' : ''}`, text: '2' }),
+          el('span', { className: 'cd-card-title', text: t('连接账号令牌', 'Connect Token') }),
+          el('span', { className: 'cd-hint', style: 'margin-left:auto', text: t('存一次，多台复用', 'Saved once') }),
+        ]),
+      ]);
+      if (hasToken && !state.rotatingToken) {
+        step2.appendChild(
+          el('div', { className: 'cd-connected-strip' }, [
+            el('span', { text: `● ${t('已保存', 'Saved')} ${isCnb ? 'CNB_TOKEN' : 'GitHub Token'}` }),
+            el('button', { type: 'button', className: 'cd-link', text: t('更换', 'Change'), onClick: () => { state.rotatingToken = true; renderConnectPane(); } }),
+          ]),
+        );
+      } else {
+        const tokInput = el('input', {
+          type: 'password',
+          className: 'cd-input',
+          value: state.tokenDraft,
+          placeholder: isCnb ? t('粘贴 CNB_TOKEN', 'Paste CNB_TOKEN') : t('粘贴 GitHub PAT (repo + codespace)', 'Paste GitHub PAT'),
+          onInput: (e) => { state.tokenDraft = e.target.value; },
+        });
+        step2.appendChild(
+          el('div', { className: 'cd-input-row' }, [
+            tokInput,
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-compact',
+              text: t('保存连接', 'Save'),
+              disabled: state.busy,
+              onClick: () => void handleSaveToken(isCnb ? 'cnb' : 'github'),
+            }),
+          ]),
+        );
+        const linkRow = el('div', { className: 'cd-card-head' }, [
+          el('a', {
+            className: 'cd-link',
+            href: isCnb ? CNB_TOKEN_URL : GH_TOKEN_URL,
+            rel: 'noopener noreferrer',
+            text: isCnb ? t('前往 CNB 创建令牌 ↗', 'Create CNB Token ↗') : t('前往 GitHub 创建 PAT ↗', 'Create GitHub PAT ↗'),
+          }),
+        ]);
+        if (isCnb) {
+          linkRow.appendChild(
+            el('button', {
+              type: 'button',
+              className: 'cd-link',
+              'aria-label': t('查看 CNB 令牌权限勾选示例', 'View CNB token permission guide'),
+              dataset: { openCnbGuide: '1' },
+              onClick: () => openCnbGuide(),
+            }, [el('span', { className: 'cd-help-q', text: '?' }), t('权限勾选图', 'Scope guide')]),
+          );
+        }
+        step2.appendChild(linkRow);
+      }
+      pane.appendChild(step2);
+    }
+
+    // Step 3: Name (max 10 chars) + Attach or Create Repo
+    const nameVal = clampChars(state.newMachineName, MAX_NAME_LEN);
+    const nameCountEl = el('span', { text: `${[...nameVal].length} / ${MAX_NAME_LEN} ${t('字', 'ch')}` });
+    const step3 = el('div', { className: 'cd-card' }, [
+      el('div', { className: 'cd-step-head' }, [
+        el('span', { className: 'cd-step-num', text: hasProfiles && hasToken && !state.rotatingToken ? '+' : '3' }),
+        el('span', { className: 'cd-card-title', text: hasProfiles ? t('新增一台独立云主机', 'Add Cloud Host') : t('命名并绑定私有仓', 'Name & Bind Repo') }),
+      ]),
+      el('div', { className: 'cd-field-head' }, [
+        el('span', { text: t('云主机名称（聊天里可直接点名）', 'Host Name (max 10 chars)') }),
+        nameCountEl,
+      ]),
+      el('input', {
+        type: 'text',
+        className: 'cd-input',
+        value: nameVal,
+        maxlength: MAX_NAME_LEN,
+        placeholder: t('例如：小温主力、电商运营、海外测试', 'e.g. Main, Dev, Overseas'),
+        onInput: (e) => {
+          const v = clampChars(e.target.value, MAX_NAME_LEN);
+          if (e.target.value !== v) e.target.value = v;
+          state.newMachineName = v;
+          nameCountEl.textContent = `${[...v].length} / ${MAX_NAME_LEN} ${t('字', 'ch')}`;
+        },
+      }),
+      el('div', { className: 'cd-grid-2' }, [
+        el('button', {
+          type: 'button',
+          className: `cd-sub-tab${state.repoMode === 'attach' ? ' is-active' : ''}`,
+          text: t(`接入已有仓${state.discoveredRepos.length ? ` (${state.discoveredRepos.length})` : ''}`, `Attach Existing`),
+          onClick: () => { state.repoMode = 'attach'; renderConnectPane(); void maybeDiscoverRepos(); },
+        }),
+        el('button', {
+          type: 'button',
+          className: `cd-sub-tab${state.repoMode === 'create' ? ' is-active' : ''}`,
+          text: t('新建私有仓', 'Create New Repo'),
+          onClick: () => { state.repoMode = 'create'; renderConnectPane(); },
+        }),
+      ]),
+    ]);
+
+    if (state.repoMode === 'attach') {
+      if (state.discoverLoading) {
+        step3.appendChild(el('div', { className: 'cd-hint', text: t('正在扫描已有 CloudDive 私有仓…', 'Scanning existing private repos…') }));
+      } else if (state.discoveredRepos.length > 0) {
+        for (const r of state.discoveredRepos.slice(0, 6)) {
+          const slug = r.repo || r.fullName || r.path || '';
+          const selected = state.selectedRepo === slug;
+          step3.appendChild(
+            el('button', {
+              type: 'button',
+              className: `cd-repo-item${selected ? ' is-selected' : ''}`,
+              onClick: () => { state.selectedRepo = slug; renderConnectPane(); },
+            }, [
+              el('div', { style: 'min-width:0' }, [
+                el('div', { style: 'font-size:12px;font-weight:650', text: slug }),
+                el('div', { className: 'cd-hint', text: `${r.isCloudDive ? 'CloudDive · ' : ''}Private` }),
+              ]),
+              r.isCloudDive ? el('span', { className: 'cd-pill ok', text: 'CloudDive' }) : null,
+            ]),
+          );
+        }
+      } else {
+        step3.appendChild(
+          el('div', { className: 'cd-input-row' }, [
+            el('input', {
+              type: 'text',
+              className: 'cd-input',
+              value: state.selectedRepo,
+              placeholder: isCnb ? 'owner/clouddive' : 'user/clouddive',
+              onInput: (e) => { state.selectedRepo = e.target.value; },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-mini',
+              text: t('扫描', 'Scan'),
+              disabled: state.discoverLoading,
+              onClick: () => void maybeDiscoverRepos({ force: true }),
+            }),
+          ]),
+        );
+      }
+    } else {
+      step3.appendChild(
+        el('div', { className: 'cd-input-row' }, [
+          el('input', {
+            type: 'text',
+            className: 'cd-input',
+            value: state.newRepoOwner || state.discoveredOwner,
+            placeholder: t('组织 / 用户名', 'Owner / Org'),
+            onInput: (e) => { state.newRepoOwner = e.target.value; },
+          }),
+          el('input', {
+            type: 'text',
+            className: 'cd-input',
+            value: state.newRepoLeaf,
+            placeholder: t('私有仓名', 'Repo name'),
+            onInput: (e) => { state.newRepoLeaf = e.target.value; },
+          }),
+        ]),
+      );
+    }
+
+    step3.appendChild(
+      el('label', { className: 'cd-check-line' }, [
+        el('input', {
+          type: 'checkbox',
+          checked: state.newSetDefault || !hasProfiles,
+          onChange: (e) => { state.newSetDefault = e.target.checked; },
+        }),
+        el('span', { text: t('添加后设为默认云主机', 'Set as default cloud host') }),
+      ]),
+    );
+    step3.appendChild(
+      el('button', {
+        type: 'button',
+        className: 'cd-btn-full',
+        text: state.repoMode === 'attach' ? t('一键无损接入这台云主机', 'Attach Cloud Host') : t('一键新建私有仓并添加', 'Create & Initialize Host'),
+        disabled: state.busy,
+        onClick: () => void (state.repoMode === 'attach' ? handleAttachRepo() : handleCreateRepo()),
+      }),
+    );
+    pane.appendChild(step3);
+  }
+
+  // ---- Pane 3: 模型（按主机过滤 + 多 AI 提供商 + 校验 + 独立语音） ----
+  function renderModelsPane() {
+    const pane = document.getElementById('pane-models');
+    pane.textContent = '';
+    const p = getActiveProfile();
+    const backend = state.modelsData?.backend || p?.backend || state.defaultBackend || 'cnb';
+    const isGithub = backend === 'github';
+    const available = state.modelsData?.availableModels || [];
+    const unavailable = state.modelsData?.unavailableModels || [];
+    const effective = state.modelsData?.effectiveModel || null;
+
+    // Host-aware empty warning (e.g. GitHub host with 0 external AI models configured)
+    if (state.modelsData && available.length === 0) {
+      pane.appendChild(
+        el('div', { className: 'cd-banner warn', style: 'margin-top:0;flex-direction:column;align-items:flex-start;gap:6px' }, [
+          el('span', {
+            text: isGithub
+              ? t('当前为 GitHub 主机，CNB 内置 AI 不可用且尚未配置外部模型（不影响开机与 Cindy 聊天操控；若要在云桌面内对话请添加 1 个模型）。', 'GitHub host cannot use CNB AI and no external model is configured yet.')
+              : t('当前暂无可用对话模型，请添加 1 个模型提供商。', 'No usable chat model available yet.'),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini primary',
+            text: t('+ 添加模型提供商', '+ Add Model Provider'),
+            onClick: () => { state.showAddChatForm = true; renderModelsPane(); },
+          }),
+        ]),
+      );
+    }
+
+    // 3A. Chat AI Models Card
+    const chatCard = el('div', { className: 'cd-card' }, [
+      el('div', { className: 'cd-card-head' }, [
+        el('span', { className: 'cd-card-title', text: t('💬 对话 AI 模型', '💬 Chat AI Models') }),
+        el('button', {
+          type: 'button',
+          className: 'cd-btn-mini',
+          text: state.showAddChatForm ? t('收起', 'Close') : t('+ 添加提供商', '+ Add Provider'),
+          onClick: () => {
+            state.showAddChatForm = !state.showAddChatForm;
+            state.chatTestResult = null;
+            renderModelsPane();
+          },
+        }),
+      ]),
+      el('div', {
+        className: 'cd-hint',
+        text: isGithub
+          ? t(`已按当前 GitHub 主机自动过滤可用模型（CNB 内置仅限 CNB 主机）`, 'Filtered for GitHub host (CNB built-in excluded)')
+          : t('CNB 主机默认免费使用 hy4-flash；可添加多个厂商或自定义提供商随时热切', 'CNB hosts default to free hy4-flash; add custom providers anytime'),
+      }),
+    ]);
+
+    if (state.modelsLoading && !state.modelsData) {
+      chatCard.appendChild(el('div', { className: 'cd-hint', text: t('正在读取模型列表…', 'Loading models…') }));
+    } else {
+      for (const m of available) {
+        const isAct = effective && effective.id === m.id;
+        const vBadge = m.verified?.ok
+          ? (m.verified.latencyMs ? `✓ ${m.verified.latencyMs}ms` : '✓')
+          : m.verified && m.verified.ok === false
+            ? '⚠'
+            : '';
+        const row = el('div', { className: `cd-model-item${isAct ? ' is-active' : ''}` }, [
+          el('div', { className: 'cd-model-main' }, [
+            el('div', { className: 'cd-model-title' }, [
+              el('span', { text: m.label }),
+              m.free ? el('span', { className: 'cd-pill ok', text: t('默认免费', 'Free') }) : null,
+              vBadge ? el('span', { className: `cd-pill ${m.verified?.ok ? 'ok' : 'warn'}`, text: vBadge }) : null,
+            ]),
+            el('div', {
+              className: 'cd-model-sub',
+              text: `${m.model || m.provider} · ${m.free ? t('复用 CNB 流水线，零配置', 'CNB auto-auth') : (m.keyMask ? t(`密钥 ${m.keyMask}`, `Key ${m.keyMask}`) : t('已配置', 'Configured'))}`,
+            }),
+          ]),
+          el('div', { className: 'cd-model-actions' }, [
+            !m.free
+              ? el('button', {
+                  type: 'button',
+                  className: 'cd-btn-mini',
+                  text: state.testingChatId === m.id ? '…' : t('校验', 'Test'),
+                  disabled: Boolean(state.testingChatId),
+                  onClick: () => void handleTestSavedChatModel(m),
+                })
+              : null,
+            isAct
+              ? el('span', { className: 'cd-pill cnb', text: t('使用中', 'Active') })
+              : el('button', {
+                  type: 'button',
+                  className: 'cd-btn-mini primary',
+                  text: t('切换', 'Use'),
+                  disabled: state.busy,
+                  onClick: () => void handleSelectChatModel(m.id),
+                }),
+            !m.free
+              ? el('button', {
+                  type: 'button',
+                  className: 'cd-btn-mini danger',
+                  text: '×',
+                  title: t('删除该模型配置', 'Delete model'),
+                  onClick: () => void handleDeleteChatModel(m.id),
+                })
+              : null,
+          ]),
+        ]);
+        chatCard.appendChild(row);
+      }
+
+      if (unavailable.length > 0) {
+        const fold = el('details', { className: 'cd-fold' }, [
+          el('summary', { text: t(`当前主机不可用（${unavailable.length}）`, `Unavailable on this host (${unavailable.length})`) }),
+          el('div', { className: 'cd-fold-body' }, unavailable.map((m) => el('div', { className: 'cd-model-item is-disabled' }, [
+            el('div', { className: 'cd-model-main' }, [
+              el('div', { className: 'cd-model-title' }, [el('span', { text: m.label }), el('span', { className: 'cd-pill muted', text: m.provider })]),
+              el('div', { className: 'cd-model-sub', text: m.unavailableReason || t('不可用', 'Unavailable') }),
+            ]),
+            !m.free
+              ? el('div', { className: 'cd-model-actions' }, [
+                  el('button', { type: 'button', className: 'cd-btn-mini', text: t('重测', 'Retry'), onClick: () => void handleTestSavedChatModel(m) }),
+                  el('button', { type: 'button', className: 'cd-btn-mini danger', text: '×', onClick: () => void handleDeleteChatModel(m.id) }),
+                ])
+              : null,
+          ]))),
+        ]);
+        chatCard.appendChild(fold);
+      }
+    }
+
+    // Add New Chat Model Provider Form
+    if (state.showAddChatForm) {
+      const form = el('div', { className: 'cd-model-form' });
+      const provSel = el('select', {
+        className: 'cd-select',
+        onChange: (e) => {
+          const spec = AI_PROVIDER_CATALOG.find((x) => x.id === e.target.value) || AI_PROVIDER_CATALOG[0];
+          state.chatDraft.provider = spec.id;
+          state.chatDraft.label = spec.id === 'custom' ? '' : spec.label.split(' ')[0];
+          state.chatDraft.baseUrl = spec.baseUrl;
+          state.chatDraft.model = spec.defaultModel;
+          state.chatDraft.visionModel = spec.defaultVision;
+          state.chatTestResult = null;
+          state.chatDiscoveredModels = [];
+          renderModelsPane();
+        },
+      }, AI_PROVIDER_CATALOG.map((x) => el('option', { value: x.id, text: x.label, selected: x.id === state.chatDraft.provider })));
+
+      form.appendChild(el('div', { className: 'cd-input-row' }, [
+        provSel,
+        el('input', {
+          type: 'text',
+          className: 'cd-input',
+          value: state.chatDraft.label,
+          maxlength: 20,
+          placeholder: t('显示名（如 硅基流动）', 'Display name'),
+          onInput: (e) => { state.chatDraft.label = e.target.value; },
+        }),
+      ]));
+      form.appendChild(el('input', {
+        type: 'url',
+        className: 'cd-input',
+        value: state.chatDraft.baseUrl,
+        placeholder: 'Base URL (https://.../v1)',
+        onInput: (e) => { state.chatDraft.baseUrl = e.target.value; },
+      }));
+      form.appendChild(el('div', { className: 'cd-input-row' }, [
+        el('input', {
+          type: 'password',
+          className: 'cd-input',
+          value: state.chatDraft.apiKey,
+          placeholder: t('粘贴 API Key（自动剥离 Bearer，仅存本机加密库）', 'Paste API Key'),
+          onInput: (e) => { state.chatDraft.apiKey = e.target.value; },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'cd-btn-mini',
+          text: state.testingChatId === '__draft__' ? t('校验中…', 'Testing…') : t('校验并拉模型', 'Test & Pull'),
+          disabled: Boolean(state.testingChatId),
+          onClick: () => void handleTestDraftChatModel(),
+        }),
+      ]));
+      form.appendChild(el('div', { className: 'cd-input-row' }, [
+        el('input', {
+          type: 'text',
+          className: 'cd-input',
+          value: state.chatDraft.model,
+          placeholder: state.chatDraft.provider === 'ark' ? t('模型或接入点 ID (ep-xxx)', 'Model / ep-xxx') : t('模型 ID（可点上方拉取）', 'Model ID'),
+          onInput: (e) => { state.chatDraft.model = e.target.value; },
+        }),
+        el('input', {
+          type: 'text',
+          className: 'cd-input',
+          value: state.chatDraft.visionModel,
+          placeholder: t('视觉模型（可选）', 'Vision model (opt)'),
+          onInput: (e) => { state.chatDraft.visionModel = e.target.value; },
+        }),
+      ]));
+
+      if (state.chatDiscoveredModels.length > 0) {
+        form.appendChild(el('div', { className: 'cd-hint', text: t('已拉取账号可用模型（点击填入）：', 'Discovered models (click to fill):') }));
+        form.appendChild(
+          el('div', { className: 'cd-discovered-chips' }, state.chatDiscoveredModels.slice(0, 18).map((mid) => el('button', {
+            type: 'button',
+            className: 'cd-chip-pick',
+            text: mid,
+            onClick: () => { state.chatDraft.model = mid; renderModelsPane(); },
+          }))),
+        );
+      }
+
+      if (state.chatTestResult) {
+        const tr = state.chatTestResult;
+        form.appendChild(el('div', {
+          className: `cd-banner ${tr.ok ? 'ok' : tr.networkReachable === false ? 'warn' : 'err'}`,
+          style: 'margin-top:0',
+          text: tr.ok ? `✓ ${tr.message}` : `✕ ${tr.message || t('校验未通过', 'Check failed')}`,
+        }));
+      }
+
+      const hardFail = Boolean(state.chatTestResult && !state.chatTestResult.ok && ['INVALID_API_KEY', 'QUOTA_EXCEEDED', 'ACCESS_DENIED'].includes(state.chatTestResult.errorCode));
+      form.appendChild(
+        el('div', { className: 'cd-input-row' }, [
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-full',
+            text: state.chatTestResult?.networkReachable === false ? t('仍保存（待云端再验）', 'Save Anyway') : t('校验并保存启用', 'Save & Activate'),
+            disabled: state.busy || hardFail,
+            onClick: () => void handleSaveNewChatModel(),
+          }),
+        ]),
+      );
+      chatCard.appendChild(form);
+    }
+    pane.appendChild(chatCard);
+
+    // 3B. Independent Live Voice Model Card
+    const lv = state.voiceDraft;
+    const lvMeta = state.modelsData?.liveVoice || {};
+    const vSpec = VOICE_CATALOG.find((x) => x.id === lv.provider) || VOICE_CATALOG[0];
+    const hasIndepKey = Boolean(lvMeta.keyStatuses?.[lv.provider]?.configured);
+    const indepMask = lvMeta.keyStatuses?.[lv.provider]?.mask || '';
+
+    const voiceCard = el('div', { className: 'cd-card' }, [
+      el('div', { className: 'cd-card-head' }, [
+        el('div', {}, [
+          el('div', { className: 'cd-card-title', text: t('🎙 实时语音模型（独立配置）', '🎙 Live Voice Model (Independent)') }),
+          el('div', { className: 'cd-hint', text: t('CNB 仅支持文字，语音需单独选实时双工模型', 'Independent from Chat AI; works with CNB text default') }),
+        ]),
+        el('input', {
+          type: 'checkbox',
+          className: 'cd-toggle',
+          checked: lv.enabled,
+          onChange: (e) => {
+            lv.enabled = e.target.checked;
+            renderModelsPane();
+            void handleSaveLiveVoice({ quiet: true });
+          },
+        }),
+      ]),
+    ]);
+
+    if (lv.enabled) {
+      voiceCard.appendChild(
+        el('div', { className: 'cd-grid-2' }, VOICE_CATALOG.map((item) => el('button', {
+          type: 'button',
+          className: `cd-voice-card${lv.provider === item.id ? ' is-active' : ''}`,
+          onClick: () => {
+            lv.provider = item.id;
+            lv.label = item.label;
+            lv.model = item.model;
+            lv.voice = item.voices[0];
+            state.voiceTestResult = null;
+            renderModelsPane();
+          },
+        }, [
+          el('span', { className: 'cd-voice-top' }, [
+            el('span', { text: item.label }),
+            item.id === 'qwen' ? el('span', { className: 'cd-pill ok', text: t('推荐', 'Rec') }) : null,
+          ]),
+          el('span', { className: 'cd-voice-sub', text: item.region }),
+        ]))),
+      );
+
+      if (lv.provider === 'custom') {
+        voiceCard.appendChild(el('input', {
+          type: 'url',
+          className: 'cd-input',
+          value: lv.wsUrl,
+          placeholder: 'wss://your-realtime-endpoint/v1/realtime',
+          onInput: (e) => { lv.wsUrl = e.target.value; },
+        }));
+      } else if (lvMeta.canReuseChatKey && lvMeta.provider === lv.provider) {
+        voiceCard.appendChild(
+          el('div', { className: 'cd-connected-strip' }, [
+            el('span', { text: lv.reuseChatKey ? t(`✓ 复用上方「${lvMeta.reusableChatLabel}」Key`, `✓ Reusing ${lvMeta.reusableChatLabel} key`) : t('已切为独立语音 Key', 'Using independent key') }),
+            el('button', {
+              type: 'button',
+              className: 'cd-link',
+              text: lv.reuseChatKey ? t('改用独立 Key', 'Use Own Key') : t('一键复用', 'Reuse Key'),
+              onClick: () => { lv.reuseChatKey = !lv.reuseChatKey; renderModelsPane(); },
+            }),
+          ]),
+        );
+      }
+
+      if (lv.provider === 'custom' || !lv.reuseChatKey || !lvMeta.canReuseChatKey || lvMeta.provider !== lv.provider) {
+        voiceCard.appendChild(
+          el('div', { className: 'cd-input-row' }, [
+            el('input', {
+              type: 'password',
+              className: 'cd-input',
+              value: lv.apiKey,
+              placeholder: hasIndepKey ? t(`已存独立 Key (${indepMask})，留空保留`, `Saved (${indepMask})`) : t(`粘贴 ${vSpec.label} 独立 API Key`, `Paste ${vSpec.label} API Key`),
+              onInput: (e) => { lv.apiKey = e.target.value; },
+            }),
+            hasIndepKey
+              ? el('button', { type: 'button', className: 'cd-btn-mini danger', text: t('清 Key', 'Clear'), onClick: () => void handleClearLiveKey(lv.provider) })
+              : null,
+          ]),
+        );
+      }
+
+      voiceCard.appendChild(
+        el('div', { className: 'cd-pref-row' }, [
+          el('div', {}, [
+            el('div', { className: 'cd-pref-label', text: t('语音音色', 'Voice') }),
+            el('div', { className: 'cd-pref-sub', text: lv.model || vSpec.model }),
+          ]),
+          el('select', {
+            className: 'cd-select-sm',
+            onChange: (e) => { lv.voice = e.target.value; },
+          }, vSpec.voices.map((vn) => el('option', { value: vn, text: vn, selected: vn === lv.voice }))),
+        ]),
+      );
+
+      if (state.voiceTestResult) {
+        const vr = state.voiceTestResult;
+        voiceCard.appendChild(el('div', {
+          className: `cd-banner ${vr.ok ? 'ok' : vr.networkReachable === false ? 'warn' : 'err'}`,
+          style: 'margin-top:0',
+          text: vr.ok ? `✓ ${vr.message}` : `✕ ${vr.message || t('语音握手失败', 'Handshake failed')}`,
+        }));
+      }
+
+      voiceCard.appendChild(
+        el('div', { className: 'cd-grid-2' }, [
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini',
+            style: 'height:33px',
+            text: state.testingVoice ? t('握手中…', 'Testing…') : t('测试语音握手', 'Test Handshake'),
+            disabled: state.testingVoice,
+            onClick: () => void handleTestLiveVoice(),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-mini primary',
+            style: 'height:33px',
+            text: t('保存并热生效', 'Save & Apply'),
+            disabled: state.busy,
+            onClick: () => void handleSaveLiveVoice(),
+          }),
+        ]),
+      );
+    } else {
+      voiceCard.appendChild(el('div', { className: 'cd-hint', text: t('已关闭云端实时语音，开启后可边看屏边语音操作云电脑。', 'Live voice disabled. Turn on to configure.') }));
+    }
+    pane.appendChild(voiceCard);
+  }
+
+  // ---- Pane 4: 偏好（黑白主题 + 状态栏标点 + 行为开关） ----
+  function renderPrefsPane() {
+    const pane = document.getElementById('pane-prefs');
+    pane.textContent = '';
+
+    pane.appendChild(
+      el('div', { className: 'cd-card' }, [
+        el('div', { className: 'cd-card-head' }, [
+          el('span', { className: 'cd-card-title', text: t('面板外观主题', 'Panel Appearance') }),
+          el('span', { className: 'cd-hint', text: t('也可点顶部 ☾ / ☀ 秒切', 'Or tap ☾ / ☀ above') }),
+        ]),
+        el('div', { className: 'cd-theme-seg' }, [
+          el('button', { type: 'button', className: state.panelTheme === 'auto' ? 'is-active' : '', text: t('跟随 Cindy', 'Auto'), onClick: () => void handleSetTheme('auto') }),
+          el('button', { type: 'button', className: state.panelTheme === 'light' ? 'is-active' : '', text: t('☀ 浅色', '☀ Light'), onClick: () => void handleSetTheme('light') }),
+          el('button', { type: 'button', className: state.panelTheme === 'dark' ? 'is-active' : '', text: t('☾ 深色', '☾ Dark'), onClick: () => void handleSetTheme('dark') }),
+        ]),
+      ]),
+    );
+
+    pane.appendChild(
+      el('div', { className: 'cd-card' }, [
+        el('div', { className: 'cd-pref-row' }, [
+          el('div', {}, [
+            el('div', { className: 'cd-pref-label', text: t('右下角状态栏自动标点', 'Statusbar Online Dot') }),
+            el('div', { className: 'cd-pref-sub', text: t('开机绿点 / 休眠灰点自动同步到 Cindy 底栏', 'Sync green/gray online dot to Cindy footer') }),
+          ]),
+          el('input', {
+            type: 'checkbox',
+            className: 'cd-toggle',
+            checked: state.statusbarAutoDot,
+            onChange: (e) => void handleUpdatePref({ statusbar_auto_dot: e.target.checked }),
+          }),
+        ]),
+        el('div', { className: 'cd-pref-row' }, [
+          el('div', {}, [
+            el('div', { className: 'cd-pref-label', text: t('AI 操作光标标注', 'AI Cursor Overlay') }),
+            el('div', { className: 'cd-pref-sub', text: t('操控云端浏览器和桌面时显示滑行光标', 'Show smooth cursor when AI acts') }),
+          ]),
+          el('input', {
+            type: 'checkbox',
+            className: 'cd-toggle',
+            checked: state.autoOverlay,
+            onChange: (e) => void handleUpdatePref({ auto_overlay: e.target.checked }),
+          }),
+        ]),
+        el('div', { className: 'cd-pref-row' }, [
+          el('div', {}, [
+            el('div', { className: 'cd-pref-label', text: t('云桌面内置对话与语音栏', 'In-Desktop Chat & Voice') }),
+            el('div', { className: 'cd-pref-sub', text: t('在云桌面顶栏显示对话与语音入口', 'Show chat & voice buttons inside desktop') }),
+          ]),
+          el('input', {
+            type: 'checkbox',
+            className: 'cd-toggle',
+            checked: state.hybridEmbeddedChat !== 'hidden',
+            onChange: (e) => void handleUpdatePref({ hybrid_embedded_chat: e.target.checked ? 'visible' : 'hidden' }),
+          }),
+        ]),
+        el('div', { className: 'cd-pref-row' }, [
+          el('div', {}, [
+            el('div', { className: 'cd-pref-label', text: t('新主机默认核数', 'Default CPU Spec') }),
+            el('div', { className: 'cd-pref-sub', text: t('按核数自动匹配默认帧率', 'Auto-matches default FPS') }),
+          ]),
+          el('select', {
+            className: 'cd-select-sm',
+            onChange: (e) => void handleUpdatePref({ default_cpus: Number(e.target.value) }),
+          }, CPU_PRESETS.map((c) => el('option', { value: String(c), text: `${c}核 (${computeAutoFps(c, state.defaultResolution)}fps)`, selected: Number(state.defaultCpus) === c }))),
+        ]),
+        el('div', { className: 'cd-pref-row' }, [
+          el('div', {}, [
+            el('div', { className: 'cd-pref-label', text: t('多主机默认路由', 'Multi-Host Routing') }),
+            el('div', { className: 'cd-pref-sub', text: t('聊天未点名主机时的路由策略', 'When chat does not name a host') }),
+          ]),
+          el('select', {
+            className: 'cd-select-sm',
+            onChange: (e) => void handleUpdatePref({ profile_strategy: e.target.value }),
+          }, [
+            el('option', { value: 'default', text: t('默认主机', 'Default host'), selected: state.profileStrategy === 'default' }),
+            el('option', { value: 'by-workdir', text: t('按项目目录', 'By workdir'), selected: state.profileStrategy === 'by-workdir' }),
+            el('option', { value: 'by-session', text: t('按会话绑定', 'By session'), selected: state.profileStrategy === 'by-session' }),
+          ]),
+        ]),
+      ]),
+    );
+  }
+
+  function renderAll() {
+    renderTopStrip();
+    renderHero();
+    renderMachineStrip();
+    renderTabBar();
+    renderControlPane();
+    renderConnectPane();
+    renderModelsPane();
+    renderPrefsPane();
+    renderToast();
+  }
+
+  // ---- Actions ----
+  async function refreshAll({ quiet = false } = {}) {
+    if (!quiet) {
+      state.loading = true;
+      renderAll();
+    }
+    try {
+      const [sec, res] = await Promise.all([
+        shared.fetchSecretsStatus().catch(() => null),
+        rpc.rpcCall('ui/list_statuses', {}, 20000),
+      ]);
+      if (sec) state.secrets = sec;
+      if (res) {
+        state.profiles = Array.isArray(res.profiles) ? res.profiles : [];
+        state.defaultProfileId = res.defaultProfileId || state.profiles[0]?.id || '';
+        state.boundDesktopProfileId = res.boundDesktopProfileId || state.defaultProfileId;
+        state.defaultBackend = res.defaultBackend || 'cnb';
+        state.statusbarAutoDot = res.statusbarAutoDot !== false;
+        state.autoOverlay = res.autoOverlay !== false;
+        state.hybridEmbeddedChat = res.hybridEmbeddedChat || 'visible';
+        state.profileStrategy = res.profileStrategy || 'default';
+        state.defaultResolution = res.defaultResolution || '1920x1080';
+        state.defaultCpus = res.defaultCpus || 4;
+        if (res.panelTheme) applyTheme(res.panelTheme);
+        if (!state.activeProfileId || !state.profiles.some((p) => p.id === state.activeProfileId)) {
+          state.activeProfileId = state.defaultProfileId || state.profiles[0]?.id || '';
+        }
+        if (!state.profiles.length && state.tab === 'control') {
+          state.tab = 'connect';
+          state.newMachineName = t('小温主力', 'Main');
+        }
+      }
+    } catch (err) {
+      if (!quiet) showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.loading = false;
+      renderAll();
+    }
+    if (state.tab === 'models') void loadModelsState();
+    if (state.tab === 'connect' && !state.discoveredRepos.length) void maybeDiscoverRepos();
+  }
+
+  async function loadModelsState() {
+    const p = getActiveProfile();
+    state.modelsLoading = true;
+    renderModelsPane();
+    try {
+      const res = await rpc.rpcCall('ui/models_state', {
+        profile: p?.id || '',
+        backend: p?.backend || state.defaultBackend || 'cnb',
+      }, 15000);
+      if (res?.ok) {
+        state.modelsData = res;
+        if (res.liveVoice) {
+          state.voiceDraft = {
+            ...state.voiceDraft,
+            enabled: Boolean(res.liveVoice.enabled),
+            provider: res.liveVoice.provider || 'qwen',
+            label: res.liveVoice.label || '千问 Qwen-Omni',
+            model: res.liveVoice.model || '',
+            voice: res.liveVoice.voice || 'Chelsie',
+            wsUrl: res.liveVoice.wsUrl || '',
+            reuseChatKey: res.liveVoice.reuseChatKey !== false,
+            apiKey: '',
+          };
+        }
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.modelsLoading = false;
+      renderModelsPane();
+    }
+  }
+
+  async function handleSaveRename(profileId) {
+    const clean = clampChars(state.renameDraft, MAX_NAME_LEN).trim();
+    if (!clean) { showToast(t('云主机名称不能为空', 'Name cannot be empty'), 'err'); return; }
+    state.busy = true;
+    renderHero();
+    try {
+      await rpc.rpcCall('ui/mutate_profiles', { action: 'rename', profileId, label: clean }, 12000);
+      state.renaming = false;
+      showToast(t(`已重命名为「${clean}」`, `Renamed to "${clean}"`), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleOpenBoundDesktop(p) {
+    state.busy = true;
+    renderHero();
+    try {
+      await rpc.rpcCall('ui/bind_desktop_profile', { profileId: p.id }, 10000);
+      state.boundDesktopProfileId = p.id;
+      state.openBannerProfileId = p.id;
+      showToast(t(`已将内置画布切到「${p.label || p.id}」，点窗口右上角 🌐 或按 ⌘⌥⇧D 立即查看`, `Bound canvas to "${p.label || p.id}".`), 'ok');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleWake(profileId) {
+    state.wakingProfileId = profileId;
+    renderAll();
+    try {
+      await rpc.rpcCall('ui/bind_desktop_profile', { profileId }, 8000).catch(() => {});
+      await rpc.rpcCall('ui/up', { profile: profileId, openViewer: false }, 180000);
+      state.openBannerProfileId = profileId;
+      showToast(t('云主机已唤醒，点窗口右上角 🌐 或按 ⌘⌥⇧D 秒开画面', 'Host is ready! Click 🌐 or press ⌘⌥⇧D.'), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.wakingProfileId = '';
+      renderAll();
+    }
+  }
+
+  async function handleShutdown(profileId) {
+    const prof = state.profiles.find((x) => x.id === profileId);
+    const sn = String(prof?.workspaces?.[0]?.sn || '').trim();
+    state.busy = true;
+    renderAll();
+    try {
+      await rpc.rpcCall('ui/down', { profile: profileId, ...(sn ? { sn } : {}) }, 120000);
+      if (state.openBannerProfileId === profileId) state.openBannerProfileId = '';
+      showToast(t('已自动加密存档并安全关机', 'Archived & stopped safely'), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleSaveArchive(profileId) {
+    const prof = state.profiles.find((x) => x.id === profileId);
+    const sn = String(prof?.workspaces?.[0]?.sn || '').trim();
+    state.busy = true;
+    renderControlPane();
+    try {
+      await rpc.rpcCall('ui/save', { profile: profileId, ...(sn ? { sn } : {}) }, 120000);
+      showToast(t('已完成加密存档快照', 'Encrypted snapshot saved'), 'ok');
+      if (state.drawer === 'archives') void handleToggleDrawer('archives', { forceReload: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderControlPane();
+    }
+  }
+
+  async function handleSetDefault(profileId) {
+    state.busy = true;
+    renderAll();
+    try {
+      await rpc.rpcCall('ui/mutate_profiles', { action: 'set_default', profileId }, 12000);
+      showToast(t('已更新默认云主机', 'Default host updated'), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleRemoveProfile(p) {
+    state.busy = true;
+    renderAll();
+    try {
+      await rpc.rpcCall('ui/mutate_profiles', { action: 'delete', profileId: p.id }, 12000);
+      showToast(t(`已移除「${p.label || p.id}」（云端私有仓加密存档已保留）`, `Removed "${p.label || p.id}" (cloud archive preserved)`), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleUpdateSpec(profileId, patch) {
+    state.busy = true;
+    renderControlPane();
+    try {
+      const res = await rpc.rpcCall('ui/update_spec', { profile: profileId, ...patch }, 45000);
+      if (patch.fpsMode !== undefined) {
+        showToast(res?.liveFpsSwitched ? t(`推流帧率已热切为 ${res.fps}fps`, `FPS live-switched to ${res.fps}fps`) : t(`已保存帧率策略（${res?.fps || ''}fps）`, 'FPS preference saved'), 'ok');
+      } else if (patch.resolution) {
+        showToast(res?.liveResized ? t(`分辨率已热切为 ${res.liveResolution}`, `Live-resized to ${res.liveResolution}`) : t(`已保存分辨率 ${patch.resolution}`, 'Resolution saved'), 'ok');
+      } else if (patch.cpus) {
+        showToast(res?.restartRequired ? t(`已写入 ${patch.cpus} 核（自动 ${res.autoFps}fps），点上方「重启生效」`, `Saved ${patch.cpus}C; click Restart to apply`) : t(`已设为 ${patch.cpus} 核（自动 ${res?.autoFps || ''}fps）`, `Set to ${patch.cpus}C`), 'ok');
+      }
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleRestartWithSpec(profileId) {
+    const prof = state.profiles.find((x) => x.id === profileId);
+    const sn = String(prof?.workspaces?.[0]?.sn || '').trim();
+    state.wakingProfileId = profileId;
+    renderAll();
+    try {
+      await rpc.rpcCall('ui/restart_with_spec', { profile: profileId, ...(sn ? { sn } : {}), openViewer: false }, 180000);
+      showToast(t('已按新规格重启就绪', 'Restarted with new spec'), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.wakingProfileId = '';
+      renderAll();
+    }
+  }
+
+  async function handleToggleDrawer(kind, { forceReload = false } = {}) {
+    if (!forceReload && state.drawer === kind) {
+      state.drawer = '';
+      renderControlPane();
+      return;
+    }
+    state.drawer = kind;
+    if (kind === 'archives') state.archivesData = null;
+    if (kind === 'doctor') state.doctorData = null;
+    renderControlPane();
+    const p = getActiveProfile();
+    if (!p) return;
+    try {
+      const res = await rpc.rpcCall(kind === 'archives' ? 'ui/archives' : 'ui/doctor', { profile: p.id }, 25000);
+      if (state.drawer !== kind) return;
+      if (kind === 'archives') state.archivesData = res;
+      else state.doctorData = res;
+      renderControlPane();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+      state.drawer = '';
+      renderControlPane();
+    }
+  }
+
+  // ---- Connect Actions ----
+  async function handleSaveToken(backend) {
+    const val = String(state.tokenDraft || '').trim();
+    if (!val) { showToast(t('请先粘贴访问令牌', 'Please paste a token first'), 'err'); return; }
+    state.busy = true;
+    renderConnectPane();
+    try {
+      if (backend === 'cnb') {
+        const pairRes = await shared.saveSecretPair('cnb_token', 'cnb_git_token', val, { isZh: isZh() });
+        if (!pairRes.ok) throw new Error(pairRes.error || t('保存 CNB 令牌失败', 'Failed to save CNB token'));
+      } else {
+        const ghRes = await shared.saveSingleSecret('github_token', val);
+        if (!ghRes.ok) throw new Error(ghRes.error || t('保存 GitHub 令牌失败', 'Failed to save GitHub token'));
+      }
+      state.tokenDraft = '';
+      state.rotatingToken = false;
+      state.secrets = (await shared.fetchSecretsStatus().catch(() => null)) || state.secrets;
+      showToast(t('令牌已安全存入 Cindy 加密库', 'Token saved securely'), 'ok');
+      await maybeDiscoverRepos({ force: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderConnectPane();
+    }
+  }
+
+  async function maybeDiscoverRepos({ force = false } = {}) {
+    const isCnb = state.connectBackend !== 'github';
+    if (isCnb && !isSecretSaved('cnb_token')) return;
+    if (state.discoverLoading || (!force && state.discoveredRepos.length > 0)) return;
+    state.discoverLoading = true;
+    renderConnectPane();
+    try {
+      const [ownerRes, repoRes] = await Promise.all([
+        rpc.rpcCall('ui/discover_owner', { backend: state.connectBackend }, 15000).catch(() => null),
+        rpc.rpcCall('ui/discover_account_repos', { backend: state.connectBackend }, 25000).catch(() => null),
+      ]);
+      if (ownerRes?.owner) {
+        state.discoveredOwner = ownerRes.owner;
+        if (!state.newRepoOwner) state.newRepoOwner = ownerRes.owner;
+      }
+      const list = Array.isArray(repoRes?.repos) ? repoRes.repos : [];
+      state.discoveredRepos = list;
+      if (list.length > 0 && !state.selectedRepo) {
+        const firstCd = list.find((x) => x.isCloudDive) || list[0];
+        state.selectedRepo = firstCd.repo || firstCd.fullName || firstCd.path || '';
+      }
+      if (!list.length) state.repoMode = 'create';
+    } catch {} finally {
+      state.discoverLoading = false;
+      renderConnectPane();
+    }
+  }
+
+  async function handleAttachRepo() {
+    const slug = String(state.selectedRepo || '').trim();
+    if (!slug || !slug.includes('/')) { showToast(t('请选择或填写私有仓（如 owner/repo）', 'Select or enter a private repo'), 'err'); return; }
+    state.busy = true;
+    renderConnectPane();
+    try {
+      const label = clampChars(state.newMachineName || slug.split('/').pop(), MAX_NAME_LEN) || 'CloudDive';
+      const existingIds = state.profiles.map((x) => x.id);
+      const profileId = shared.deriveRepoProfileId(state.connectBackend, slug, existingIds);
+      await rpc.rpcCall('ui/attach_existing_repo', {
+        backend: state.connectBackend,
+        repo: slug,
+        profileId,
+        label,
+        setDefault: state.newSetDefault || state.profiles.length === 0,
+      }, 60000);
+      state.activeProfileId = profileId;
+      state.tab = 'control';
+      showToast(t(`已无损接入「${label}」`, `Attached "${label}"`), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  async function handleCreateRepo() {
+    const owner = String(state.newRepoOwner || state.discoveredOwner || '').trim();
+    const leaf = String(state.newRepoLeaf || '').trim();
+    if (!owner || !leaf) { showToast(t('请填写组织/用户名与私有仓名称', 'Owner and repo name are required'), 'err'); return; }
+    state.busy = true;
+    renderConnectPane();
+    try {
+      await shared.ensureInitSecretsReady({ isZh: isZh() });
+      const slug = `${owner}/${leaf}`;
+      const label = clampChars(state.newMachineName || leaf, MAX_NAME_LEN) || 'CloudDive';
+      const existingIds = state.profiles.map((x) => x.id);
+      const profileId = shared.deriveRepoProfileId(state.connectBackend, slug, existingIds);
+      await rpc.rpcCall('ui/init_repo', {
+        backend: state.connectBackend,
+        owner,
+        repoName: leaf,
+        repo: slug,
+        profileId,
+        label,
+        cpus: state.defaultCpus || 4,
+        resolution: state.defaultResolution || '1920x1080',
+        setDefault: state.newSetDefault || state.profiles.length === 0,
+      }, 120000);
+      state.activeProfileId = profileId;
+      state.tab = 'control';
+      showToast(t(`已创建并初始化「${label}」`, `Created "${label}"`), 'ok');
+      await refreshAll({ quiet: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
+  // ---- Model & Live Voice Actions ----
+  async function handleTestDraftChatModel() {
+    const d = state.chatDraft;
+    state.testingChatId = '__draft__';
+    state.chatTestResult = null;
+    renderModelsPane();
+    try {
+      const p = getActiveProfile();
+      const res = await rpc.rpcCall('ui/test_chat_model', {
+        profile: p?.id || '',
+        provider: d.provider,
+        baseUrl: d.baseUrl,
+        apiKey: d.apiKey,
+        model: d.model,
+      }, 20000);
+      state.chatTestResult = res;
+      if (Array.isArray(res?.models) && res.models.length > 0) {
+        state.chatDiscoveredModels = res.models;
+        if (!d.model && res.models[0]) d.model = res.models[0];
+      }
+    } catch (err) {
+      state.chatTestResult = { ok: false, message: err instanceof Error ? err.message : String(err) };
+    } finally {
+      state.testingChatId = '';
+      renderModelsPane();
+    }
+  }
+
+  async function handleTestSavedChatModel(m) {
+    state.testingChatId = m.id;
+    renderModelsPane();
+    try {
+      const p = getActiveProfile();
+      const res = await rpc.rpcCall('ui/test_chat_model', {
+        profile: p?.id || '',
+        modelEntryId: m.id,
+        provider: m.provider,
+        baseUrl: m.baseUrl,
+        model: m.model,
+      }, 20000);
+      showToast(res?.ok ? `✓ ${m.label}: ${res.message}` : `⚠ ${m.label}: ${res?.message || t('校验失败', 'Failed')}`, res?.ok ? 'ok' : 'err');
+      await loadModelsState();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.testingChatId = '';
+      renderModelsPane();
+    }
+  }
+
+  async function handleSaveNewChatModel() {
+    const d = state.chatDraft;
+    if (d.provider === 'custom' && !d.baseUrl.trim()) {
+      showToast(t('自定义提供商必须填写 Base URL', 'Base URL is required for custom provider'), 'err');
+      return;
+    }
+    if (!d.model.trim()) {
+      showToast(t('请填写或点选模型 ID', 'Please specify a model ID'), 'err');
+      return;
+    }
+    state.busy = true;
+    renderModelsPane();
+    try {
+      const p = getActiveProfile();
+      const res = await rpc.rpcCall('ui/save_chat_model', {
+        profile: p?.id || '',
+        provider: d.provider,
+        label: d.label.trim() || d.model.trim(),
+        baseUrl: d.baseUrl.trim(),
+        model: d.model.trim(),
+        visionModel: d.visionModel.trim(),
+        apiKey: d.apiKey.trim(),
+        setActive: true,
+        verified: state.chatTestResult ? { ...state.chatTestResult, at: Date.now() } : undefined,
+      }, 20000);
+      state.showAddChatForm = false;
+      state.chatDraft.apiKey = '';
+      state.chatTestResult = null;
+      state.chatDiscoveredModels = [];
+      showToast(res?.hotPushed ? t('模型已保存并热切到运行中的云桌面', 'Saved & hot-pushed to running desktop') : t('模型已保存，将在开机时自动生效', 'Model saved for next boot'), 'ok');
+      await loadModelsState();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderModelsPane();
+    }
+  }
+
+  async function handleSelectChatModel(id) {
+    state.busy = true;
+    renderModelsPane();
+    try {
+      const p = getActiveProfile();
+      const res = await rpc.rpcCall('ui/select_chat_model', { id, profile: p?.id || '' }, 15000);
+      showToast(res?.hotPushed ? t('已热切换云桌面当前对话模型', 'Hot-switched active chat model') : t('已切换默认对话模型', 'Active chat model updated'), 'ok');
+      await loadModelsState();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderModelsPane();
+    }
+  }
+
+  async function handleDeleteChatModel(id) {
+    state.busy = true;
+    renderModelsPane();
+    try {
+      await rpc.rpcCall('ui/delete_chat_model', { id }, 12000);
+      showToast(t('已删除该模型配置', 'Model deleted'), 'ok');
+      await loadModelsState();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderModelsPane();
+    }
+  }
+
+  async function handleTestLiveVoice() {
+    const lv = state.voiceDraft;
+    state.testingVoice = true;
+    state.voiceTestResult = null;
+    renderModelsPane();
+    try {
+      const res = await rpc.rpcCall('ui/test_live_voice', {
+        provider: lv.provider,
+        wsUrl: lv.provider === 'custom' ? lv.wsUrl.trim() : '',
+        apiKey: lv.apiKey.trim(),
+        model: lv.model.trim(),
+        voice: lv.voice,
+        reuseChatKey: lv.reuseChatKey,
+      }, 18000);
+      state.voiceTestResult = res;
+    } catch (err) {
+      state.voiceTestResult = { ok: false, message: err instanceof Error ? err.message : String(err) };
+    } finally {
+      state.testingVoice = false;
+      renderModelsPane();
+    }
+  }
+
+  async function handleSaveLiveVoice({ quiet = false } = {}) {
+    const lv = state.voiceDraft;
+    if (!quiet) {
+      state.busy = true;
+      renderModelsPane();
+    }
+    try {
+      const p = getActiveProfile();
+      const res = await rpc.rpcCall('ui/save_live_voice', {
+        profile: p?.id || '',
+        enabled: lv.enabled,
+        provider: lv.provider,
+        label: lv.label,
+        model: lv.model.trim(),
+        voice: lv.voice,
+        wsUrl: lv.provider === 'custom' ? lv.wsUrl.trim() : '',
+        reuseChatKey: lv.reuseChatKey,
+        ...(lv.apiKey.trim() ? { apiKey: lv.apiKey.trim() } : {}),
+      }, 18000);
+      lv.apiKey = '';
+      if (!quiet) {
+        showToast(res?.hotPushed ? t('语音配置已保存并热生效到云桌面', 'Voice config hot-pushed') : t('语音配置已保存', 'Voice config saved'), 'ok');
+      }
+      await loadModelsState();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderModelsPane();
+    }
+  }
+
+  async function handleClearLiveKey(provider) {
+    state.busy = true;
+    renderModelsPane();
+    try {
+      await rpc.rpcCall('ui/clear_live_voice_key', { provider }, 10000);
+      showToast(t('已清除独立语音密钥', 'Voice key cleared'), 'ok');
+      await loadModelsState();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderModelsPane();
+    }
+  }
+
+  // ---- Prefs & Theme ----
+  async function handleSetTheme(mode) {
+    applyTheme(mode);
+    renderPrefsPane();
+    await handleUpdatePref({ panel_theme: mode }, { silent: true });
+  }
+
+  async function handleUpdatePref(patch, { silent = false } = {}) {
+    try {
+      await rpc.rpcCall('ui/update_preferences', patch, 15000);
+      if (patch.statusbar_auto_dot !== undefined) state.statusbarAutoDot = patch.statusbar_auto_dot;
+      if (patch.auto_overlay !== undefined) state.autoOverlay = patch.auto_overlay;
+      if (patch.hybrid_embedded_chat !== undefined) state.hybridEmbeddedChat = patch.hybrid_embedded_chat;
+      if (patch.default_cpus !== undefined) state.defaultCpus = patch.default_cpus;
+      if (patch.profile_strategy !== undefined) state.profileStrategy = patch.profile_strategy;
+      if (!silent) showToast(t('偏好已保存', 'Preference saved'), 'ok');
+      renderPrefsPane();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }
+
+  // ---- Guide Modal ----
+  function openCnbGuide() {
+    const modal = document.getElementById('cnb-guide-modal');
+    if (modal) modal.hidden = false;
+  }
+
+  function bindStaticEvents() {
+    // Scrollbar reveal contract (.is-scrolling for 2s)
+    const scrollEl = document.getElementById('panel-scroll');
+    let scrollTimer = null;
+    scrollEl?.addEventListener('scroll', () => {
+      scrollEl.classList.add('is-scrolling');
+      if (scrollTimer) clearTimeout(scrollTimer);
+      scrollTimer = setTimeout(() => scrollEl.classList.remove('is-scrolling'), 2000);
+    }, { passive: true });
+
+    document.getElementById('btn-online-summary')?.addEventListener('click', () => {
+      if (state.profiles.filter(isProfileOnline).length >= 2) {
+        state.showRunningAlert = !state.showRunningAlert;
+        renderTopStrip();
+      }
+    });
+    document.getElementById('btn-quick-theme')?.addEventListener('click', () => {
+      const effectiveDark = state.panelTheme === 'dark' || (state.panelTheme === 'auto' && (state.hostDark || window.matchMedia?.('(prefers-color-scheme: dark)')?.matches));
+      void handleSetTheme(effectiveDark ? 'light' : 'dark');
+    });
+    document.getElementById('btn-top-refresh')?.addEventListener('click', () => void refreshAll());
+    document.getElementById('btn-toast-close')?.addEventListener('click', () => { state.toast = null; renderToast(); });
+
+    document.querySelectorAll('.cd-seg-tab').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.tab || 'control';
+        state.tab = next;
+        renderTabBar();
+        if (next === 'models') void loadModelsState();
+        if (next === 'connect' && !state.discoveredRepos.length) void maybeDiscoverRepos();
+      });
+    });
+
+    const modal = document.getElementById('cnb-guide-modal');
+    document.getElementById('btn-close-cnb-guide')?.addEventListener('click', () => { if (modal) modal.hidden = true; });
+    modal?.addEventListener('click', (e) => { if (e.target === modal) modal.hidden = true; });
+    let zoomed = false;
+    document.getElementById('btn-zoom-cnb-guide')?.addEventListener('click', (e) => {
+      zoomed = !zoomed;
+      const img = document.getElementById('cnb-guide-img');
+      if (img) img.style.transform = zoomed ? 'scale(1.5)' : '';
+      if (img) img.style.transformOrigin = 'top left';
+      e.target.textContent = zoomed ? t('还原尺寸', 'Reset Zoom') : t('放大查看', 'Zoom In');
+    });
+  }
+
+  async function init() {
+    bindStaticEvents();
+    try {
+      const ctxRes = await fetch('/app-context');
+      if (ctxRes.ok) {
+        const ctx = await ctxRes.json();
+        if (ctx?.locale) state.locale = ctx.locale;
+        if (ctx?.theme === 'dark') state.hostDark = true;
+      }
+    } catch {}
+    applyTheme(state.panelTheme);
+    renderAll();
+    await refreshAll();
+
+    // Auto-refresh online/offline dots every 25s while panel is visible
+    setInterval(() => {
+      if (document.visibilityState === 'visible' && !state.busy && !state.wakingProfileId && !state.renaming) {
+        void refreshAll({ quiet: true });
+      }
+    }, 25000);
+  }
+
+  void init();
+})();

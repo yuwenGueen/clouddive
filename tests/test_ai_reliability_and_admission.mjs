@@ -193,6 +193,7 @@ try {
   globalThis.fetch = previousFetch;
 }
 const serverSrc = readFileSync(new URL("../runtime/server.mjs", import.meta.url), "utf8");
-assert.match(serverSrc, /getExtraEnv:\s*\(\)\s*=>\s*chatSecrets\.getLiveEnvOverrides\(\)/);
+assert.match(serverSrc, /getChatLiveEnvOverrides:\s*\(\)\s*=>\s*chatSecrets\.getLiveEnvOverrides\(\)/);
+assert.match(serverSrc, /getExtraEnv:\s*\(\)\s*=>\s*liveConfigManager\.getExtraEnv\(\)/);
 assert.match(html, /onConfigSaved:\s*\(\)\s*=>\s*\{\s*void fetchLiveProviders\(\);\s*\}/);
 console.log("PASS test_ai_reliability_and_admission.mjs");

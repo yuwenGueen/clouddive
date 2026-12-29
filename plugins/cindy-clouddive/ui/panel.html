@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CloudDive 云桌面</title>
+  <link rel="stylesheet" href="/ui/panel.css">
+</head>
+<body>
+  <div class="cd-panel-root" id="panel-root">
+    <!-- Slim inline status bar (Cindy host draws the tab header & close button) -->
+    <div class="cd-top-strip">
+      <div class="cd-top-left">
+        <button type="button" class="cd-online-pill" id="btn-online-summary" hidden></button>
+        <span class="cd-top-hint" id="top-hint"></span>
+      </div>
+      <div class="cd-top-right">
+        <button type="button" class="cd-icon-btn" id="btn-quick-theme" title="切换浅色 / 深色" aria-label="切换浅色 / 深色">☾</button>
+        <button type="button" class="cd-icon-btn" id="btn-top-refresh" title="刷新云主机状态" aria-label="刷新云主机状态">↻</button>
+      </div>
+    </div>
+
+    <div class="cd-panel-scroll" id="panel-scroll">
+      <!-- Anti-burnout multi-online quick stop popover -->
+      <section class="cd-running-alert" id="running-alert" hidden></section>
+
+      <!-- 1. Hero Visual Card -->
+      <section class="cd-hero-card" id="hero-card">
+        <div class="cd-hero-stage">
+          <span class="cd-hero-status" id="hero-status-pill">
+            <span class="cd-dot" id="hero-status-dot"></span>
+            <span id="hero-status-text">同步状态中…</span>
+          </span>
+          <div class="cd-hero-visual">
+            <div class="cd-monitor is-sleeping" id="hero-monitor">
+              <div class="cd-monitor-dots"><span></span><span></span><span></span></div>
+              <div class="cd-monitor-center" id="hero-monitor-center">CloudDive</div>
+              <div class="cd-monitor-dock"></div>
+            </div>
+            <div class="cd-monitor-stand"></div>
+            <div class="cd-monitor-base"></div>
+          </div>
+        </div>
+        <div class="cd-hero-body" id="hero-body"></div>
+      </section>
+
+      <!-- Transient feedback banner -->
+      <div class="cd-toast" id="panel-toast" role="status" aria-live="polite" hidden>
+        <span id="panel-toast-text"></span>
+        <button type="button" class="cd-icon-btn cd-toast-close" id="btn-toast-close" aria-label="关闭提示">×</button>
+      </div>
+
+      <!-- 2. Single-machine quiet bar OR Multi-machine avatar strip -->
+      <section id="machine-strip-wrap" hidden></section>
+
+      <!-- 3. 4-Segment Tab Bar: 控制 | 连接 | 模型 | 偏好 -->
+      <nav class="cd-seg-tabs" role="tablist" aria-label="CloudDive 功能区">
+        <button type="button" class="cd-seg-tab is-active" role="tab" data-tab="control" id="tab-btn-control">控制</button>
+        <button type="button" class="cd-seg-tab" role="tab" data-tab="connect" id="tab-btn-connect">连接</button>
+        <button type="button" class="cd-seg-tab" role="tab" data-tab="models" id="tab-btn-models">模型</button>
+        <button type="button" class="cd-seg-tab" role="tab" data-tab="prefs" id="tab-btn-prefs">偏好</button>
+      </nav>
+
+      <!-- Pane 1: 控制 -->
+      <section class="cd-pane" id="pane-control" role="tabpanel"></section>
+
+      <!-- Pane 2: 连接 / 新增云主机 -->
+      <section class="cd-pane" id="pane-connect" role="tabpanel" hidden></section>
+
+      <!-- Pane 3: 模型（过滤可用对话 AI + 自定义提供商 + 校验 + 独立实时语音） -->
+      <section class="cd-pane" id="pane-models" role="tabpanel" hidden></section>
+
+      <!-- Pane 4: 偏好（黑白外观主题 + 状态栏标点 + 行为开关） -->
+      <section class="cd-pane" id="pane-prefs" role="tabpanel" hidden></section>
+    </div>
+  </div>
+
+  <!-- CNB Token Scope Guide Modal (whitelisted local asset) -->
+  <div id="cnb-guide-modal" class="cd-modal-backdrop" hidden>
+    <div class="cd-modal-card" role="dialog" aria-modal="true" aria-labelledby="cnb-guide-title">
+      <div class="cd-card-head">
+        <span class="cd-card-title" id="cnb-guide-title">CNB 访问令牌勾选参考</span>
+        <button type="button" class="cd-icon-btn" id="btn-close-cnb-guide" aria-label="关闭">×</button>
+      </div>
+      <p class="cd-hint" id="cnb-guide-caption">资源范围选「全部」，下面每行把最右边一列点满即可（介意删除可跳过 *-delete）。</p>
+      <div class="cd-guide-img-wrap" id="cnb-guide-img-wrap">
+        <img id="cnb-guide-img" src="/assets/cnb-token-guide.jpg" alt="CNB 令牌权限勾选示意图">
+      </div>
+      <div class="cd-guide-actions">
+        <button type="button" class="cd-btn-mini" id="btn-zoom-cnb-guide">放大查看</button>
+        <a class="cd-link" id="cnb-guide-console-link" href="https://cnb.cool/profile/token" rel="noopener noreferrer">前往 CNB 创建令牌 ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <script src="/ui/shared.js"></script>
+  <script src="/ui/panel.js"></script>
+</body>
+</html>

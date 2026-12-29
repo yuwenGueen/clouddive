@@ -1268,6 +1268,7 @@ export function createChatController({
     for (const sel of [quickProviderEl, cfgProviderEl]) {
       if (!sel) continue;
       sel.textContent = "";
+      const renderedOpts = [];
       for (const p of providers) {
         const opt = document.createElement("option");
         opt.value = p.id;
@@ -1277,8 +1278,14 @@ export function createChatController({
           ? `CNB 内置 AI · ${p.available ? "免费 AI Credits ✓" : "仅 CNB 流水线可用"}`
           : `${p.shortLabel} · ${p.regionHint}${badge}`;
         sel.appendChild(opt);
+        renderedOpts.push(opt);
       }
-      if (configState?.provider) sel.value = configState.provider;
+      if (configState?.provider && renderedOpts.some((o) => o.value === configState.provider)) {
+        sel.value = configState.provider;
+      } else {
+        const firstEnabled = renderedOpts.find((o) => !o.disabled);
+        if (firstEnabled) sel.value = firstEnabled.value;
+      }
     }
   }
 
@@ -2139,6 +2146,64 @@ export function createChatController({
     syncBusyUi();
   }
 
+  async function testChatDraftConnection() {
+    const cfgTestBtn = document.getElementById("chatCfgTestBtn");
+    const provider = cfgProviderEl?.value || configState?.provider || "openai";
+    const baseUrl = (cfgBaseUrlEl?.value || "").trim();
+    const apiKey = (cfgApiKeyEl?.value || "").trim();
+    const model = (cfgModelEl?.value || "").trim();
+    const spec = findProviderSpec(provider);
+    if (spec?.pipelineManaged && !spec.available) {
+      if (cfgFeedbackEl) {
+        cfgFeedbackEl.textContent = "CNB 内置 AI 仅在 CNB 主机可用，请切换其他厂商或自定义接口。";
+        cfgFeedbackEl.className = "drawer-hint warn-text";
+      }
+      return;
+    }
+    if (cfgTestBtn) cfgTestBtn.disabled = true;
+    if (cfgFeedbackEl) {
+      cfgFeedbackEl.textContent = "正在校验连接并拉取可用模型…";
+      cfgFeedbackEl.className = "drawer-hint";
+    }
+    try {
+      const res = await fetch(withTicket("./chat/test"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          provider,
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(apiKey ? { apiKey } : {}),
+          ...(model ? { model } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, message: `HTTP ${res.status}` }));
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        modelsState = {
+          provider,
+          live: Boolean(data.liveModels),
+          models: data.models,
+          fallbackReason: "",
+          loaded: true,
+        };
+        if (cfgModelEl && !cfgModelEl.value.trim()) {
+          cfgModelEl.value = data.model || data.models[0];
+        }
+        renderModelPickerList();
+      }
+      if (cfgFeedbackEl) {
+        cfgFeedbackEl.textContent = data.ok ? `✓ ${data.message}` : `✕ ${data.message || "校验失败"}`;
+        cfgFeedbackEl.className = data.ok ? "drawer-hint ok-text" : "drawer-hint err-text";
+      }
+    } catch {
+      if (cfgFeedbackEl) {
+        cfgFeedbackEl.textContent = "连接测试失败，请检查网络。";
+        cfgFeedbackEl.className = "drawer-hint err-text";
+      }
+    } finally {
+      if (cfgTestBtn) cfgTestBtn.disabled = false;
+    }
+  }
+
   async function probeModel() {
     const model = cfgModelEl.value.trim();
     const current = configState;
@@ -2799,6 +2864,7 @@ export function createChatController({
   });
 
   cfgProbeBtn?.addEventListener("click", () => void probeModel());
+  document.getElementById("chatCfgTestBtn")?.addEventListener("click", () => void testChatDraftConnection());
   cfgSaveBtn?.addEventListener("click", () => void saveConfigFromForm());
   cfgClearOverrideBtn?.addEventListener("click", () => void clearMemoryOverride());
   sendBtn?.addEventListener("click", () => void sendCurrentInput());

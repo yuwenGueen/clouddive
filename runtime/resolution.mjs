@@ -4,6 +4,7 @@
 // and as a CLI helper invoked by boot.sh / desktop-session.sh (`--resolve [spec]`).
 
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { availableParallelism, cpus as osCpus } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -59,6 +60,42 @@ export function detectCpuCount() {
     if (Array.isArray(list) && list.length >= 1) return list.length;
   } catch {}
   return 1;
+}
+
+/**
+ * Container-aware effective CPU quota detection.
+ * Prefers explicit CLOUDDIVE_CPUS env, then Linux cgroup v2/v1 CPU quota, falling back to OS CPU count.
+ */
+export function detectEffectiveCpuCount({
+  env = process.env,
+  cgroupV2Path = "/sys/fs/cgroup/cpu.max",
+  cgroupV1QuotaPath = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+  cgroupV1PeriodPath = "/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+} = {}) {
+  const hostCpus = detectCpuCount();
+  const envRaw = String(env?.CLOUDDIVE_CPUS ?? "").trim();
+  if (/^\d{1,3}$/.test(envRaw)) {
+    const n = Number(envRaw);
+    if (Number.isInteger(n) && n >= 1 && n <= 128) return n;
+  }
+  try {
+    const v2 = readFileSync(cgroupV2Path, "utf8").trim().split(/\s+/);
+    if (v2.length >= 2 && v2[0] !== "max") {
+      const quota = Number(v2[0]);
+      const period = Number(v2[1]);
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+        return Math.max(1, Math.min(hostCpus, Math.ceil(quota / period)));
+      }
+    }
+  } catch {}
+  try {
+    const quota = Number(readFileSync(cgroupV1QuotaPath, "utf8").trim());
+    const period = Number(readFileSync(cgroupV1PeriodPath, "utf8").trim());
+    if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+      return Math.max(1, Math.min(hostCpus, Math.ceil(quota / period)));
+    }
+  } catch {}
+  return hostCpus;
 }
 
 export function isValidResolution(width, height) {

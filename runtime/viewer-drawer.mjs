@@ -231,6 +231,22 @@ export function createToolDrawerController({
   const drawerResPresets = document.getElementById("drawerResPresets");
   const drawerResFitBtn = document.getElementById("drawerResFitBtn");
   const drawerResStatus = document.getElementById("drawerResStatus");
+  const drawerFpsPresets = document.getElementById("drawerFpsPresets");
+  const drawerFpsStatus = document.getElementById("drawerFpsStatus");
+  const drawerThemePresets = document.getElementById("drawerThemePresets");
+  const drawerLiveEnabledToggle = document.getElementById("drawerLiveEnabledToggle");
+  const drawerLiveProvider = document.getElementById("drawerLiveProvider");
+  const drawerLiveWsWrap = document.getElementById("drawerLiveWsWrap");
+  const drawerLiveWsUrl = document.getElementById("drawerLiveWsUrl");
+  const drawerLiveModel = document.getElementById("drawerLiveModel");
+  const drawerLiveVoice = document.getElementById("drawerLiveVoice");
+  const drawerLiveReuseRow = document.getElementById("drawerLiveReuseRow");
+  const drawerLiveReuseToggle = document.getElementById("drawerLiveReuseToggle");
+  const drawerLiveReuseHint = document.getElementById("drawerLiveReuseHint");
+  const drawerLiveApiKey = document.getElementById("drawerLiveApiKey");
+  const drawerLiveSaveBtn = document.getElementById("drawerLiveSaveBtn");
+  const drawerLiveTestBtn = document.getElementById("drawerLiveTestBtn");
+  const drawerLiveStatus = document.getElementById("drawerLiveStatus");
   const drawerAudioToggle = document.getElementById("drawerAudioToggle");
   const drawerAudioStatus = document.getElementById("drawerAudioStatus");
   const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
@@ -320,6 +336,258 @@ export function createToolDrawerController({
   let pendingCloudClip = null;
   let latestCloudClipImage = null;
   let clipImageThumbUrl = null;
+  let currentFpsMode = "auto";
+  let currentEffectiveFps = 20;
+  let currentAutoFps = 20;
+  let currentCpuCount = 4;
+  let fpsSwitching = false;
+  let liveCfgState = null;
+  let liveBusy = false;
+
+  const LIVE_DEFAULTS = {
+    qwen: { model: "qwen-omni-turbo-realtime", voices: ["Chelsie", "Cherry", "Ethan", "Serena"] },
+    glm: { model: "glm-realtime", voices: ["tongtong", "xiaochen", "chuichui", "xiaoyun"] },
+    gemini: { model: "gemini-4-live", voices: ["Aoede", "Puck", "Charon", "Kore", "Fenrir"] },
+    openai: { model: "gpt-realtime", voices: ["alloy", "verse", "marin", "cedar", "shimmer"] },
+    custom: { model: "gpt-realtime", voices: ["alloy", "echo", "shimmer", "Aoede"] },
+  };
+
+  function populateLiveVoiceOptions(provider, selectedVoice = "") {
+    if (!drawerLiveVoice) return;
+    const spec = liveCfgState?.providersInfo?.providers?.find((x) => x.id === provider);
+    const voices = Array.isArray(spec?.voices) && spec.voices.length ? spec.voices : (LIVE_DEFAULTS[provider]?.voices || ["alloy"]);
+    drawerLiveVoice.textContent = "";
+    for (const v of voices) {
+      const opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v;
+      if (v === selectedVoice) opt.selected = true;
+      drawerLiveVoice.appendChild(opt);
+    }
+    if (selectedVoice && !voices.includes(selectedVoice)) {
+      const opt = document.createElement("option");
+      opt.value = selectedVoice;
+      opt.textContent = selectedVoice;
+      opt.selected = true;
+      drawerLiveVoice.appendChild(opt);
+    }
+  }
+
+  function syncLiveConfigUi() {
+    const cfg = liveCfgState;
+    const prov = (drawerLiveProvider?.value || cfg?.provider || "qwen").trim().toLowerCase();
+    if (drawerLiveWsWrap) drawerLiveWsWrap.hidden = prov !== "custom";
+    if (drawerLiveReuseRow) drawerLiveReuseRow.hidden = prov === "custom";
+    if (drawerLiveReuseHint && cfg) {
+      drawerLiveReuseHint.textContent = cfg.canReuseChatKey
+        ? "已检测到上方同厂商对话 Key，开启后将自动复用。"
+        : "若对话 AI 已配置同厂商官方 Key，开启后可直接复用；也可在下方填独立 Key。";
+    }
+    if (drawerLiveStatus && cfg) {
+      if (!cfg.enabled) {
+        drawerLiveStatus.textContent = "已关闭云端实时语音。";
+      } else if (cfg.available) {
+        const keyNote = cfg.hasIndependentKey ? `独立 Key (${cfg.apiKeyMask})` : "复用环境/对话 Key";
+        drawerLiveStatus.textContent = `✓ 已就绪：${cfg.label || cfg.provider} · ${cfg.model} · ${keyNote}`;
+      } else {
+        drawerLiveStatus.textContent = "未配置可用语音 Key（对话用 CNB 默认免费模型时，需在此单独配语音 Key）。";
+      }
+    }
+  }
+
+  function applyLiveConfig(cfg) {
+    if (!cfg || typeof cfg !== "object") return;
+    liveCfgState = cfg;
+    if (drawerLiveEnabledToggle) drawerLiveEnabledToggle.checked = cfg.enabled !== false;
+    if (drawerLiveProvider && cfg.provider) drawerLiveProvider.value = cfg.provider;
+    if (drawerLiveWsUrl) drawerLiveWsUrl.value = cfg.wsUrl || "";
+    if (drawerLiveModel) drawerLiveModel.value = cfg.model || LIVE_DEFAULTS[cfg.provider]?.model || "";
+    if (drawerLiveReuseToggle) drawerLiveReuseToggle.checked = cfg.reuseChatKey !== false;
+    populateLiveVoiceOptions(cfg.provider || "qwen", cfg.voice || "");
+    syncLiveConfigUi();
+  }
+
+  async function loadLiveConfig() {
+    try {
+      const res = await fetch(withTicket("./live/config"), { cache: "no-store" });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok !== false) applyLiveConfig(data);
+    } catch {}
+  }
+
+  async function saveLiveConfig() {
+    if (liveBusy) return;
+    liveBusy = true;
+    if (drawerLiveSaveBtn) drawerLiveSaveBtn.disabled = true;
+    if (drawerLiveStatus) drawerLiveStatus.textContent = "正在保存并热生效语音配置…";
+    try {
+      const provider = drawerLiveProvider?.value || "qwen";
+      const payload = {
+        enabled: drawerLiveEnabledToggle ? drawerLiveEnabledToggle.checked : true,
+        provider,
+        model: (drawerLiveModel?.value || "").trim(),
+        voice: drawerLiveVoice?.value || "",
+        wsUrl: provider === "custom" ? (drawerLiveWsUrl?.value || "").trim() : "",
+        reuseChatKey: drawerLiveReuseToggle ? drawerLiveReuseToggle.checked : true,
+      };
+      const key = (drawerLiveApiKey?.value || "").trim();
+      if (key) payload.apiKey = key;
+      const res = await fetch(withTicket("./live/config"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        if (drawerLiveStatus) drawerLiveStatus.textContent = `保存失败：${data.error || `HTTP ${res.status}`}`;
+        showToast(`语音配置保存失败：${data.error || `HTTP ${res.status}`}`, 2600);
+        return;
+      }
+      if (drawerLiveApiKey) drawerLiveApiKey.value = "";
+      if (data.config) applyLiveConfig(data.config);
+      showToast("实时语音配置已热生效", 1800);
+    } catch (err) {
+      if (drawerLiveStatus) drawerLiveStatus.textContent = `保存失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      liveBusy = false;
+      if (drawerLiveSaveBtn) drawerLiveSaveBtn.disabled = false;
+    }
+  }
+
+  async function testLiveConfig() {
+    if (liveBusy) return;
+    liveBusy = true;
+    if (drawerLiveTestBtn) drawerLiveTestBtn.disabled = true;
+    if (drawerLiveStatus) drawerLiveStatus.textContent = "正在发起实时语音 WebSocket 握手校验（零音频消耗）…";
+    try {
+      const provider = drawerLiveProvider?.value || "qwen";
+      const payload = {
+        provider,
+        model: (drawerLiveModel?.value || "").trim(),
+        voice: drawerLiveVoice?.value || "",
+        wsUrl: provider === "custom" ? (drawerLiveWsUrl?.value || "").trim() : "",
+      };
+      const key = (drawerLiveApiKey?.value || "").trim();
+      if (key) payload.apiKey = key;
+      const res = await fetch(withTicket("./live/test"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({ ok: false, message: `HTTP ${res.status}` }));
+      if (drawerLiveStatus) {
+        drawerLiveStatus.textContent = data.ok ? `✓ ${data.message}` : `✕ ${data.message || "语音握手校验失败"}`;
+      }
+      showToast(data.ok ? data.message : (data.message || "语音握手校验失败"), 2600);
+    } catch (err) {
+      if (drawerLiveStatus) drawerLiveStatus.textContent = `校验失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      liveBusy = false;
+      if (drawerLiveTestBtn) drawerLiveTestBtn.disabled = false;
+    }
+  }
+  const THEME_STORAGE_KEY = "clouddive.viewer.theme";
+  let viewerThemeMode = "dark";
+  try {
+    const savedTheme = (storage || window.localStorage)?.getItem?.(THEME_STORAGE_KEY);
+    if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "auto") {
+      viewerThemeMode = savedTheme;
+    }
+  } catch {}
+
+  function applyViewerTheme(mode = viewerThemeMode, { persist = false } = {}) {
+    const normalized = mode === "light" || mode === "auto" ? mode : "dark";
+    viewerThemeMode = normalized;
+    if (persist) {
+      try { (storage || window.localStorage)?.setItem?.(THEME_STORAGE_KEY, normalized); } catch {}
+    }
+    const prefersLight = typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-color-scheme: light)").matches
+      : false;
+    const effective = normalized === "auto" ? (prefersLight ? "light" : "dark") : normalized;
+    try {
+      document.documentElement.dataset.theme = effective;
+    } catch {}
+    if (drawerThemePresets) {
+      for (const btn of drawerThemePresets.querySelectorAll("button[data-theme-mode]")) {
+        btn.classList.toggle("active", btn.dataset.themeMode === normalized);
+      }
+    }
+  }
+
+  function syncFpsUi() {
+    const disabled = fpsSwitching || getLifecyclePhase?.() !== "running";
+    if (drawerFpsPresets) {
+      for (const btn of drawerFpsPresets.querySelectorAll("button[data-fps-mode]")) {
+        const val = btn.dataset.fpsMode || "auto";
+        btn.classList.toggle("active", String(currentFpsMode) === val);
+        btn.disabled = disabled;
+        if (val === "auto") {
+          btn.textContent = `自动 (${currentAutoFps}fps)`;
+        }
+      }
+    }
+    if (drawerFpsStatus) {
+      if (fpsSwitching) {
+        drawerFpsStatus.textContent = "正在热切推流帧率…";
+      } else if (String(currentFpsMode) === "60" && currentCpuCount <= 4) {
+        drawerFpsStatus.textContent = `当前 ${currentCpuCount} 核 · 手动 60fps（软编负载偏高，若网页卡顿建议切回自动 ${currentAutoFps}fps）`;
+      } else if (String(currentFpsMode) === "auto") {
+        drawerFpsStatus.textContent = `当前 ${currentCpuCount} 核 · 自动匹配 ${currentEffectiveFps}fps（2核→20 / 4·8核→30 / 16核+→60，2K 封顶 30fps）`;
+      } else {
+        drawerFpsStatus.textContent = `当前 ${currentCpuCount} 核 · 手动锁定 ${currentEffectiveFps}fps（自动推荐 ${currentAutoFps}fps）`;
+      }
+    }
+  }
+
+  function applyFpsMeta(meta = {}) {
+    if (!meta || typeof meta !== "object") return;
+    if (meta.fpsMode !== undefined && meta.fpsMode !== null) {
+      currentFpsMode = String(meta.fpsMode).toLowerCase() === "auto" ? "auto" : String(meta.fpsMode);
+    }
+    if (Number.isFinite(Number(meta.fps)) && Number(meta.fps) > 0) {
+      currentEffectiveFps = Math.round(Number(meta.fps));
+    }
+    if (Number.isFinite(Number(meta.autoFps)) && Number(meta.autoFps) > 0) {
+      currentAutoFps = Math.round(Number(meta.autoFps));
+    }
+    if (Number.isFinite(Number(meta.cpuCount)) && Number(meta.cpuCount) > 0) {
+      currentCpuCount = Math.round(Number(meta.cpuCount));
+    } else if (Number.isFinite(Number(meta.cpus)) && Number(meta.cpus) > 0) {
+      currentCpuCount = Math.round(Number(meta.cpus));
+    }
+    syncFpsUi();
+  }
+
+  async function requestFpsChange(mode) {
+    if (fpsSwitching || getLifecyclePhase?.() !== "running") return;
+    fpsSwitching = true;
+    syncFpsUi();
+    try {
+      const res = await fetch(withTicket("./fps"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fpsMode: mode === "auto" ? "auto" : Number(mode) }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data.ok === false) {
+        showToast(`切换帧率失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        return;
+      }
+      applyFpsMeta(data);
+      showToast(
+        data.fpsMode === "auto"
+          ? `已切为自动帧率（当前 ${data.fps}fps）`
+          : `已切换推流帧率为 ${data.fps}fps`,
+        1800,
+      );
+    } catch (err) {
+      showToast(`切换帧率失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+    } finally {
+      fpsSwitching = false;
+      syncFpsUi();
+    }
+  }
 
   function syncResolutionUi() {
     const desk = getDesktopSize?.() || { width: 1920, height: 1080 };
@@ -414,6 +682,8 @@ export function createToolDrawerController({
   }
 
   function syncSettingsUi() {
+    syncFpsUi();
+    applyViewerTheme(viewerThemeMode);
     if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
     if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
     if (drawerAutoReturnToggle) {
@@ -2251,6 +2521,38 @@ export function createToolDrawerController({
       void requestResolutionChange(fit);
     }
   });
+  drawerFpsPresets?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-fps-mode]");
+    if (btn && btn.dataset.fpsMode) {
+      void requestFpsChange(btn.dataset.fpsMode);
+    }
+  });
+  drawerThemePresets?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-theme-mode]");
+    if (btn && btn.dataset.themeMode) {
+      applyViewerTheme(btn.dataset.themeMode, { persist: true });
+      showToast(
+        btn.dataset.themeMode === "light" ? "云桌面工具栏已切为浅色" : btn.dataset.themeMode === "dark" ? "云桌面工具栏已切为深色" : "云桌面工具栏已设为跟随系统",
+        1600,
+      );
+    }
+  });
+  drawerLiveProvider?.addEventListener("change", () => {
+    const prov = drawerLiveProvider.value || "qwen";
+    if (drawerLiveModel) drawerLiveModel.value = LIVE_DEFAULTS[prov]?.model || "";
+    populateLiveVoiceOptions(prov, LIVE_DEFAULTS[prov]?.voices?.[0] || "");
+    syncLiveConfigUi();
+  });
+  drawerLiveEnabledToggle?.addEventListener("change", syncLiveConfigUi);
+  drawerLiveSaveBtn?.addEventListener("click", () => void saveLiveConfig());
+  drawerLiveTestBtn?.addEventListener("click", () => void testLiveConfig());
+  void loadLiveConfig();
+  try {
+    window.matchMedia?.("(prefers-color-scheme: light)")?.addEventListener?.("change", () => {
+      if (viewerThemeMode === "auto") applyViewerTheme("auto");
+    });
+  } catch {}
+  applyViewerTheme(viewerThemeMode);
   drawerAudioToggle?.addEventListener("change", () => {
     const ok = setAudioEnabled?.(drawerAudioToggle.checked);
     if (drawerAudioToggle.checked && ok === false) {
@@ -2425,6 +2727,9 @@ export function createToolDrawerController({
     hideCopySyncHint,
     applyGatewayStateMeta,
     applyResolutionMeta,
+    applyFpsMeta,
+    applyViewerTheme,
+    applyLiveConfig,
     setServerAutoOverlay: (val) => {
       serverAutoOverlay = Boolean(val);
       syncSettingsUi();

@@ -19,6 +19,67 @@
     --cd-desk-w: 1920px;
     --cd-desk-h: 1080px;
   }
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+  :root[data-theme="light"] #toolDrawer {
+    background: rgba(248, 250, 252, 0.97) !important;
+    color: #0f172a !important;
+    border-color: rgba(15, 23, 42, 0.12) !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-header,
+  :root[data-theme="light"] #toolDrawer #drawerTabs {
+    background: rgba(241, 245, 249, 0.92) !important;
+    border-color: rgba(15, 23, 42, 0.10) !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-tab {
+    color: #475569 !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-tab.active {
+    color: #1d4ed8 !important;
+    background: rgba(37, 99, 235, 0.10) !important;
+    border-color: rgba(37, 99, 235, 0.25) !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-card {
+    background: #ffffff !important;
+    border-color: rgba(15, 23, 42, 0.10) !important;
+    color: #0f172a !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-card-title,
+  :root[data-theme="light"] #toolDrawer .drawer-toggle-row strong {
+    color: #0f172a !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-hint,
+  :root[data-theme="light"] #toolDrawer #drawerResStatus,
+  :root[data-theme="light"] #toolDrawer #drawerFpsStatus {
+    color: #64748b !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-chip,
+  :root[data-theme="light"] #toolDrawer .drawer-btn:not(.primary) {
+    background: #f1f5f9 !important;
+    color: #1e293b !important;
+    border-color: rgba(15, 23, 42, 0.14) !important;
+  }
+  :root[data-theme="light"] #toolDrawer .drawer-chip.active {
+    background: #2563eb !important;
+    color: #ffffff !important;
+    border-color: #2563eb !important;
+  }
+  :root[data-theme="light"] #toolDrawer input[type="text"],
+  :root[data-theme="light"] #toolDrawer input[type="password"],
+  :root[data-theme="light"] #toolDrawer textarea,
+  :root[data-theme="light"] #toolDrawer select {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-color: rgba(15, 23, 42, 0.18) !important;
+  }
+  :root[data-theme="light"] #browserBar {
+    background: rgba(248, 250, 252, 0.96) !important;
+    border-bottom-color: rgba(15, 23, 42, 0.12) !important;
+    color: #0f172a !important;
+  }
+  :root[data-theme="light"] .bb-btn { color: #334155 !important; }
+  :root[data-theme="light"] .bb-btn:hover:not(:disabled) { background: rgba(15, 23, 42, 0.08) !important; color: #0f172a !important; }
   #safeAreaProbe {
     position: fixed; top: 0; left: 0; width: 0; height: 0;
     visibility: hidden; pointer-events: none;
@@ -1868,6 +1929,7 @@
       <div id="chatCfgPersistHint" class="drawer-hint"></div>
       <div class="drawer-row">
         <button id="chatCfgSaveBtn" type="button" class="drawer-btn primary">保存配置</button>
+        <button id="chatCfgTestBtn" type="button" class="drawer-btn" title="免保存直接校验 Key、接口连通性并拉取可用模型">测试连接</button>
         <button id="chatCfgProbeBtn" type="button" class="drawer-btn" title="用已保存的接口检测当前模型能否调用工具">检测能力</button>
         <button id="chatCfgClearOverrideBtn" type="button" class="drawer-btn danger" hidden>清除内存覆盖</button>
       </div>
@@ -1990,6 +2052,69 @@
           <button type="button" class="drawer-chip" data-res="2560x1440">2560×1440</button>
         </div>
         <div id="drawerResStatus" class="drawer-hint">正在检测显示后端…</div>
+      </div>
+      <div class="drawer-card">
+        <div class="drawer-card-title"><span>画面帧率（CPU 自适应）</span></div>
+        <div id="drawerFpsPresets" class="drawer-chips">
+          <button type="button" class="drawer-chip active" data-fps-mode="auto">自动 (30fps)</button>
+          <button type="button" class="drawer-chip" data-fps-mode="20">20 fps</button>
+          <button type="button" class="drawer-chip" data-fps-mode="30">30 fps</button>
+          <button type="button" class="drawer-chip" data-fps-mode="60">60 fps</button>
+        </div>
+        <div id="drawerFpsStatus" class="drawer-hint">2核→20fps · 4/8核→30fps · 16核+→60fps（2K 自动封顶 30fps）</div>
+      </div>
+      <div class="drawer-card">
+        <div class="drawer-card-title"><span>界面外观主题</span></div>
+        <div id="drawerThemePresets" class="drawer-chips">
+          <button type="button" class="drawer-chip active" data-theme-mode="dark">☾ 深色</button>
+          <button type="button" class="drawer-chip" data-theme-mode="light">☀ 浅色</button>
+          <button type="button" class="drawer-chip" data-theme-mode="auto">跟随系统</button>
+        </div>
+      </div>
+      <div class="drawer-card" id="drawerLiveCard">
+        <div class="drawer-card-title">
+          <span>实时语音模型（独立配置）</span>
+          <input id="drawerLiveEnabledToggle" type="checkbox" checked aria-label="启用实时语音">
+        </div>
+        <div class="drawer-hint">与对话 AI 独立配置：CNB 默认仅支持文字对话，这里单独配实时双工语音模型即可边看屏边语音操作。</div>
+        <div class="chat-cfg-field" style="margin-top:6px">
+          <label for="drawerLiveProvider">语音引擎</label>
+          <select id="drawerLiveProvider">
+            <option value="qwen">通义千问 Qwen-Omni（国内直连 · 推荐）</option>
+            <option value="glm">智谱 GLM-Realtime（国内直连）</option>
+            <option value="gemini">Google Gemini Live</option>
+            <option value="openai">OpenAI Realtime</option>
+            <option value="custom">自定义 Realtime WS 提供商</option>
+          </select>
+        </div>
+        <div class="chat-cfg-field" id="drawerLiveWsWrap" hidden>
+          <label for="drawerLiveWsUrl">WebSocket 地址 (wss://)</label>
+          <input id="drawerLiveWsUrl" type="url" autocomplete="off" spellcheck="false" placeholder="wss://your-realtime-host/v1/realtime">
+        </div>
+        <div class="chat-cfg-field">
+          <label for="drawerLiveModel">语音模型 ID</label>
+          <input id="drawerLiveModel" type="text" autocomplete="off" spellcheck="false" placeholder="qwen-omni-turbo-realtime">
+        </div>
+        <div class="chat-cfg-field">
+          <label for="drawerLiveVoice">音色</label>
+          <select id="drawerLiveVoice"></select>
+        </div>
+        <label class="drawer-toggle-row" id="drawerLiveReuseRow">
+          <span>
+            <strong>复用同厂商对话 Key</strong><br>
+            <span id="drawerLiveReuseHint" class="drawer-hint">若对话 AI 已配置同厂商官方 Key，可直接复用。</span>
+          </span>
+          <input id="drawerLiveReuseToggle" type="checkbox" checked>
+        </label>
+        <div class="chat-cfg-field">
+          <label for="drawerLiveApiKey">独立语音 API Key</label>
+          <input id="drawerLiveApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="留空保留已有或复用同厂商 Key">
+        </div>
+        <div class="drawer-row">
+          <button id="drawerLiveSaveBtn" type="button" class="drawer-btn primary">保存语音配置</button>
+          <button id="drawerLiveTestBtn" type="button" class="drawer-btn">测试语音握手</button>
+        </div>
+        <div id="drawerLiveStatus" class="drawer-hint" role="status">正在读取语音配置…</div>
       </div>
       <div class="drawer-card">
         <div class="drawer-card-title"><span>远程音频回传</span></div>
@@ -3950,6 +4075,14 @@ function handleStreamHello(msg, ws) {
     resolutionSwitchable = msg.resolutionSwitchable;
     toolDrawerCtrl?.applyResolutionMeta?.({ resolutionSwitchable });
   }
+  if (msg.fpsMode !== undefined || msg.autoFps !== undefined || msg.fps !== undefined) {
+    toolDrawerCtrl?.applyFpsMeta?.({
+      fpsMode: msg.fpsMode,
+      fps: msg.fps,
+      autoFps: msg.autoFps,
+      cpuCount: msg.cpuCount,
+    });
+  }
   const helloW = Math.round(Number(msg.width));
   const helloH = Math.round(Number(msg.height));
   const hasValidHelloDims =
@@ -4258,6 +4391,14 @@ function connectEvents() {
       if (d.runtimeMode && typeof d.runtimeMode === "object") {
         applyRuntimeMode(d.runtimeMode);
       }
+      if (d.fpsMode !== undefined || d.autoFps !== undefined || d.fps !== undefined) {
+        toolDrawerCtrl?.applyFpsMeta?.({
+          fpsMode: d.fpsMode,
+          fps: d.fps,
+          autoFps: d.autoFps,
+          cpuCount: d.cpuCount,
+        });
+      }
     } catch {}
   });
   es.addEventListener("runtime_mode", (e) => {
@@ -4273,6 +4414,15 @@ function connectEvents() {
       const d = JSON.parse(e.data);
       if (d && typeof d === "object") {
         chatCtrl?.applyPublicConfig?.(d);
+      }
+    } catch {}
+  });
+  es.addEventListener("live_config", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d && typeof d === "object") {
+        if (d.providersInfo) populateVoiceProviders(d.providersInfo);
+        toolDrawerCtrl?.applyLiveConfig?.(d);
       }
     } catch {}
   });
@@ -5652,7 +5802,10 @@ async function fetchLiveProviders() {
     const res = await fetch(withTicket("./live/providers"), { cache: "no-store" });
     if (res.ok) {
       const data = await res.json().catch(() => null);
-      if (data && data.ok !== false) populateVoiceProviders(data);
+      if (data && data.ok !== false) {
+        populateVoiceProviders(data);
+        if (data.liveConfig) toolDrawerCtrl?.applyLiveConfig?.(data.liveConfig);
+      }
     }
   } catch {}
 }

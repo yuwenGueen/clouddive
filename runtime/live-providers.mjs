@@ -2024,3 +2024,408 @@ export function connectUpstreamWebSocket(wsUrl, { headers = {}, timeoutMs = 15_0
 
   return emitter;
 }
+
+// ---------------------------------------------------------------------------
+// Independent Live Voice Configuration Manager & Zero-Audio WS Handshake Probe
+// ---------------------------------------------------------------------------
+
+const LIVE_PROVIDER_KEY_ENV = Object.freeze({
+  qwen: "DASHSCOPE_API_KEY",
+  glm: "ZHIPU_API_KEY",
+  gemini: "GEMINI_API_KEY",
+  openai: "OPENAI_API_KEY",
+  custom: "CLOUDDIVE_LIVE_API_KEY",
+});
+
+function maskLiveSecret(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (s.length <= 4) return "****";
+  if (s.length <= 8) return `****${s.slice(-2)}`;
+  return `****${s.slice(-4)}`;
+}
+
+function stripLiveBearer(raw) {
+  const s = String(raw ?? "").trim();
+  return /^bearer\s+/i.test(s) ? s.replace(/^bearer\s+/i, "").trim() : s;
+}
+
+export function validateLiveWsUrl(raw, { allowEmpty = false } = {}) {
+  const s = String(raw ?? "").trim();
+  if (!s) {
+    if (allowEmpty) return "";
+    throw new Error("自定义实时语音需要填写 wss:// 地址。");
+  }
+  if (/[\r\n\x00-\x1f\x7f\s]/.test(s) || s.length > 512) {
+    throw new Error("WebSocket 地址包含非法字符或过长。");
+  }
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new Error("WebSocket 地址格式无效，需以 wss:// 开头。");
+  }
+  const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  if (parsed.protocol !== "wss:" && !(parsed.protocol === "ws:" && isLoopback)) {
+    throw new Error("实时语音地址必须使用 wss://（仅本机回环允许 ws://）。");
+  }
+  return parsed.toString();
+}
+
+export function classifyLiveTestError(rawMessage = "") {
+  const low = String(rawMessage || "").toLowerCase();
+  if (/401|invalid[_ -]?api[_ -]?key|unauthorized|unauthenticated|authentication|鉴权|密钥无效/.test(low)) {
+    return { errorCode: "INVALID_API_KEY", message: "语音 API Key 无效或已过期（401）。" };
+  }
+  if (/402|quota|insufficient|balance|billing|余额|欠费|额度/.test(low)) {
+    return { errorCode: "QUOTA_EXCEEDED", message: "账号余额不足或实时语音配额耗尽。" };
+  }
+  if (/403|forbidden|access[_ -]?denied|permission|无权限|未开通/.test(low)) {
+    return { errorCode: "ACCESS_DENIED", message: "Key 有效但未开通实时语音权限或地区受限（403）。" };
+  }
+  if (/404|model[_ -]?not[_ -]?found|not found|模型/.test(low)) {
+    return { errorCode: "MODEL_NOT_FOUND", message: "实时语音模型名称无效或未开通（404）。" };
+  }
+  if (/timeout|timed out|abort/.test(low)) {
+    return { errorCode: "TIMEOUT", message: "实时语音握手超时（海外服务如 Gemini / OpenAI 可能受当前网络影响）。" };
+  }
+  if (/enotfound|econnrefused|econnreset|socket|tls|ssl|network/.test(low)) {
+    return { errorCode: "NETWORK_UNREACHABLE", message: "无法建立语音 WebSocket 连接，请检查地址或网络。" };
+  }
+  return {
+    errorCode: "LIVE_HANDSHAKE_FAILED",
+    message: `实时语音握手失败：${String(rawMessage || "未知错误").slice(0, 140)}`,
+  };
+}
+
+/**
+ * Real zero-audio Realtime WebSocket handshake probe.
+ * Connects, sends minimal session setup, waits for session.created / setupComplete (or upstream error), then closes immediately.
+ */
+export async function probeLiveProviderConnection({
+  provider = "qwen",
+  apiKey = "",
+  model = "",
+  wsUrl = "",
+  voice = "",
+  languageCode = DEFAULT_LIVE_LANGUAGE,
+  timeoutMs = 8000,
+  wsConnector = connectUpstreamWebSocket,
+} = {}) {
+  const startedAt = Date.now();
+  const pid = String(provider || "").trim().toLowerCase();
+  const adapter = PROVIDER_ADAPTERS[pid];
+  if (!adapter) {
+    return { ok: false, provider: pid, errorCode: "INVALID_PROVIDER", message: `不支持的语音引擎：${pid}`, latencyMs: 0 };
+  }
+  const cleanKey = stripLiveBearer(apiKey);
+  const cleanModel = String(model || adapter.defaultModel || "").trim();
+  const cleanVoice = String(voice || adapter.defaultVoice || "").trim();
+  let cleanWsUrl = "";
+  try {
+    cleanWsUrl = validateLiveWsUrl(wsUrl, { allowEmpty: pid !== "custom" });
+  } catch (err) {
+    return { ok: false, provider: pid, errorCode: "INVALID_WS_URL", message: err.message, latencyMs: 0 };
+  }
+  if (pid !== "custom" && !cleanKey) {
+    return { ok: false, provider: pid, errorCode: "MISSING_API_KEY", message: "请先填写语音模型 API Key。", latencyMs: 0 };
+  }
+
+  let conn;
+  try {
+    conn = adapter.buildConnection({ apiKey: cleanKey, model: cleanModel, wsUrl: cleanWsUrl });
+  } catch (err) {
+    return { ok: false, provider: pid, errorCode: "INVALID_CONFIG", message: err instanceof Error ? err.message : String(err), latencyMs: 0 };
+  }
+
+  const clampedTimeout = Math.max(1500, Math.min(15_000, Number(timeoutMs) || 8000));
+  const redact = (s) => {
+    let out = String(s || "");
+    if (cleanKey && cleanKey.length >= 4) out = out.replaceAll(cleanKey, "[REDACTED]");
+    return out.replace(/\bBearer\s+\S+|\bsk-[\w-]+/gi, "[REDACTED]");
+  };
+
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    let ws = null;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { ws?.close?.(1000, "probe_done"); } catch {}
+      resolveProbe({
+        provider: pid,
+        model: cleanModel,
+        voice: cleanVoice,
+        latencyMs: Date.now() - startedAt,
+        ...result,
+      });
+    };
+    const timer = setTimeout(() => {
+      done({ ok: false, ...classifyLiveTestError("timeout") });
+    }, clampedTimeout);
+    timer.unref?.();
+
+    try {
+      ws = wsConnector(conn.url, { headers: conn.headers, timeoutMs: clampedTimeout });
+    } catch (err) {
+      done({ ok: false, ...classifyLiveTestError(redact(err instanceof Error ? err.message : String(err))) });
+      return;
+    }
+
+    let setupSent = false;
+    ws.on("open", () => {
+      try {
+        const msgs = adapter.buildSetupMessages({
+          model: cleanModel,
+          voice: cleanVoice,
+          languageCode,
+          systemInstruction: "Connection test.",
+          tools: [],
+        });
+        setupSent = true;
+        for (const m of msgs || []) {
+          ws.send(JSON.stringify(m));
+        }
+      } catch (err) {
+        done({ ok: false, ...classifyLiveTestError(redact(err instanceof Error ? err.message : String(err))) });
+      }
+    });
+
+    ws.on("message", (raw) => {
+      try {
+        const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw || "");
+        const parsed = JSON.parse(text);
+        const type = String(parsed?.type || "").toLowerCase();
+        if (parsed?.error || type === "error") {
+          const errMsg = redact(parsed?.error?.message || parsed?.message || text);
+          done({ ok: false, ...classifyLiveTestError(errMsg) });
+          return;
+        }
+        if (
+          parsed?.setupComplete ||
+          type === "session.created" ||
+          type === "session.updated" ||
+          type === "response.created"
+        ) {
+          const latencyMs = Date.now() - startedAt;
+          done({
+            ok: true,
+            latencyMs,
+            message: `${adapter.label} 实时语音握手成功（${latencyMs}ms）`,
+          });
+        }
+      } catch {}
+    });
+
+    ws.on("error", (err) => {
+      done({ ok: false, ...classifyLiveTestError(redact(err instanceof Error ? err.message : String(err))) });
+    });
+
+    ws.on("close", (code, reason) => {
+      if (settled) return;
+      const msg = redact(reason || (setupSent ? `WebSocket closed (${code})` : `Handshake failed (${code})`));
+      done({ ok: false, ...classifyLiveTestError(msg) });
+    });
+  });
+}
+
+/**
+ * Independent in-memory Live Voice config manager (decoupled from Chat AI).
+ * Supports independent API key OR optional reuse of matching official Chat AI key,
+ * custom wss:// endpoints, voice selection, and host-managed memory overrides.
+ */
+export function createLiveConfigManager({
+  env = process.env,
+  getChatLiveEnvOverrides = null,
+} = {}) {
+  let override = null; // { enabled, provider, model, voice, wsUrl, apiKey, label, reuseChatKey, languageCode, managedByHost }
+
+  function buildEffectiveEnv() {
+    const reuse = override ? override.reuseChatKey !== false : true;
+    const chatEnv = reuse && typeof getChatLiveEnvOverrides === "function" ? (getChatLiveEnvOverrides() || {}) : {};
+    const extra = { ...chatEnv };
+    if (override) {
+      if (override.enabled === false) {
+        return { __CLOUDDIVE_LIVE_DISABLED__: "1" };
+      }
+      if (override.provider && PROVIDER_ADAPTERS[override.provider]) {
+        extra.CLOUDDIVE_LIVE_PROVIDER = override.provider;
+        const envKey = LIVE_PROVIDER_KEY_ENV[override.provider];
+        if (override.apiKey && envKey) {
+          extra[envKey] = override.apiKey;
+        }
+      }
+      if (override.model) extra.CLOUDDIVE_LIVE_MODEL = override.model;
+      if (override.voice) extra.CLOUDDIVE_LIVE_VOICE = override.voice;
+      if (override.wsUrl) {
+        if (override.provider === "custom") extra.CLOUDDIVE_LIVE_WS_URL = override.wsUrl;
+        else if (override.provider === "qwen") extra.DASHSCOPE_REALTIME_URL = override.wsUrl;
+        else if (override.provider === "glm") extra.GLM_REALTIME_URL = override.wsUrl;
+        else if (override.provider === "gemini") extra.GEMINI_REALTIME_URL = override.wsUrl;
+        else if (override.provider === "openai") extra.OPENAI_REALTIME_URL = override.wsUrl;
+      }
+      if (override.languageCode) extra.CLOUDDIVE_LIVE_LANG = override.languageCode;
+    }
+    return extra;
+  }
+
+  function getExtraEnv() {
+    const eff = buildEffectiveEnv();
+    if (eff.__CLOUDDIVE_LIVE_DISABLED__) return {};
+    return eff;
+  }
+
+  function getPublicConfig() {
+    const disabled = Boolean(override && override.enabled === false);
+    const mergedEnv = disabled ? {} : { ...env, ...buildEffectiveEnv() };
+    const resolved = disabled
+      ? {
+          publicInfo: {
+            ok: true,
+            available: false,
+            defaultProvider: null,
+            languageCode: override?.languageCode || DEFAULT_LIVE_LANGUAGE,
+            providers: PROVIDER_ORDER.map((id) => {
+              const a = PROVIDER_ADAPTERS[id];
+              return {
+                id,
+                label: a.label,
+                regionHint: a.regionHint,
+                configured: false,
+                model: a.defaultModel,
+                defaultVoice: a.defaultVoice,
+                voices: a.voices,
+                inputSampleRate: a.inputSampleRate,
+                outputSampleRate: a.outputSampleRate,
+              };
+            }),
+            configuredProviders: [],
+          },
+        }
+      : resolveLiveProviderConfig(mergedEnv);
+    const activeProvider = override?.provider || resolved.publicInfo.defaultProvider || "qwen";
+    const adapter = PROVIDER_ADAPTERS[activeProvider] || PROVIDER_ADAPTERS.qwen;
+    const chatReuseEnv = typeof getChatLiveEnvOverrides === "function" ? (getChatLiveEnvOverrides() || {}) : {};
+    const reusableKeyEnv = LIVE_PROVIDER_KEY_ENV[activeProvider];
+    const canReuseChatKey = Boolean(reusableKeyEnv && activeProvider !== "custom" && chatReuseEnv[reusableKeyEnv]);
+    return {
+      enabled: !disabled,
+      provider: activeProvider,
+      label: override?.label || adapter.label,
+      model: override?.model || resolved.publicInfo.providers.find((x) => x.id === activeProvider)?.model || adapter.defaultModel,
+      voice: override?.voice || resolved.publicInfo.providers.find((x) => x.id === activeProvider)?.defaultVoice || adapter.defaultVoice,
+      wsUrl: override?.wsUrl || "",
+      languageCode: override?.languageCode || resolved.publicInfo.languageCode || DEFAULT_LIVE_LANGUAGE,
+      reuseChatKey: override ? override.reuseChatKey !== false : true,
+      canReuseChatKey,
+      apiKeyMask: maskLiveSecret(override?.apiKey || ""),
+      hasIndependentKey: Boolean(override?.apiKey),
+      hasMemoryOverride: Boolean(override),
+      managedByHost: Boolean(override?.managedByHost),
+      available: resolved.publicInfo.available,
+      defaultProvider: resolved.publicInfo.defaultProvider,
+      providersInfo: resolved.publicInfo,
+    };
+  }
+
+  function updateConfig(body = {}, { managedByHost = false } = {}) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new Error("Request body must be a JSON object.");
+    }
+    if (body.clearHostManaged === true) {
+      const had = Boolean(override?.managedByHost);
+      if (had) override = null;
+      return { ok: true, cleared: had, config: getPublicConfig() };
+    }
+    const prev = override || {};
+    const enabled = body.enabled !== undefined ? Boolean(body.enabled) : (prev.enabled !== undefined ? prev.enabled : true);
+    const providerRaw = body.provider !== undefined ? String(body.provider || "").trim().toLowerCase() : (prev.provider || "qwen");
+    if (providerRaw && !PROVIDER_ADAPTERS[providerRaw]) {
+      throw new Error(`不支持的语音引擎：${providerRaw}`);
+    }
+    const provider = providerRaw || "qwen";
+    const adapter = PROVIDER_ADAPTERS[provider];
+    const cleanSingle = (v, max = 160) => {
+      const s = String(v ?? "").trim();
+      if (/[\r\n\x00-\x1f\x7f]/.test(s) || s.length > max) throw new Error("配置字段包含非法字符或过长。");
+      return s;
+    };
+    const model = body.model !== undefined ? cleanSingle(body.model, 160) : (provider === prev.provider ? (prev.model || "") : "");
+    const voice = body.voice !== undefined ? cleanSingle(body.voice, 80) : (provider === prev.provider ? (prev.voice || "") : "");
+    const label = body.label !== undefined ? cleanSingle(body.label, 40) : (provider === prev.provider ? (prev.label || "") : "");
+    const languageCode = body.languageCode !== undefined ? cleanSingle(body.languageCode, 32) : (prev.languageCode || "");
+    const wsUrl = body.wsUrl !== undefined
+      ? validateLiveWsUrl(body.wsUrl, { allowEmpty: provider !== "custom" || !enabled })
+      : (provider === prev.provider ? (prev.wsUrl || "") : "");
+    const reuseChatKey = body.reuseChatKey !== undefined ? Boolean(body.reuseChatKey) : (prev.reuseChatKey !== undefined ? prev.reuseChatKey : true);
+    const clearApiKey = body.clearApiKey === true;
+    const rawKey = body.apiKey !== undefined ? stripLiveBearer(body.apiKey) : "";
+    let apiKey = "";
+    if (clearApiKey) {
+      apiKey = "";
+    } else if (rawKey) {
+      if (/[\r\n\x00-\x1f\x7f]/.test(rawKey) || rawKey.length > 512) throw new Error("语音 API Key 格式无效。");
+      apiKey = rawKey;
+    } else if (provider === prev.provider && wsUrl === (prev.wsUrl || "")) {
+      apiKey = prev.apiKey || "";
+    }
+
+    override = {
+      enabled,
+      provider,
+      label: label || adapter.label,
+      model: model || adapter.defaultModel,
+      voice: voice || adapter.defaultVoice,
+      wsUrl,
+      apiKey,
+      reuseChatKey,
+      languageCode: languageCode || DEFAULT_LIVE_LANGUAGE,
+      managedByHost: Boolean(managedByHost),
+    };
+    return { ok: true, config: getPublicConfig() };
+  }
+
+  function clearMemoryOverride() {
+    const had = Boolean(override);
+    override = null;
+    return { ok: true, cleared: had, config: getPublicConfig() };
+  }
+
+  function resolveForProbe(body = {}) {
+    const prev = override || {};
+    const provider = String(body.provider || prev.provider || "qwen").trim().toLowerCase();
+    const adapter = PROVIDER_ADAPTERS[provider];
+    if (!adapter) throw new Error(`不支持的语音引擎：${provider}`);
+    const wsUrl = body.wsUrl !== undefined ? validateLiveWsUrl(body.wsUrl, { allowEmpty: provider !== "custom" }) : (provider === prev.provider ? (prev.wsUrl || "") : "");
+    const model = String(body.model ?? "").trim() || (provider === prev.provider ? prev.model : "") || adapter.defaultModel;
+    const voice = String(body.voice ?? "").trim() || (provider === prev.provider ? prev.voice : "") || adapter.defaultVoice;
+    const explicitKey = stripLiveBearer(body.apiKey);
+    let apiKey = explicitKey;
+    if (!apiKey) {
+      // Never forward stored key to a different caller-supplied wsUrl
+      const sameUrl = wsUrl === (prev.wsUrl || "");
+      if (provider === prev.provider && sameUrl && prev.apiKey) {
+        apiKey = prev.apiKey;
+      } else if (!wsUrl) {
+        const merged = { ...env, ...buildEffectiveEnv() };
+        const envKey = LIVE_PROVIDER_KEY_ENV[provider];
+        if (envKey && merged[envKey]) apiKey = String(merged[envKey]).trim();
+      }
+    }
+    return { provider, apiKey, model, wsUrl, voice, languageCode: prev.languageCode || DEFAULT_LIVE_LANGUAGE };
+  }
+
+  function getSecretValues() {
+    return override?.apiKey ? [override.apiKey] : [];
+  }
+
+  return {
+    getExtraEnv,
+    getPublicConfig,
+    updateConfig,
+    clearMemoryOverride,
+    resolveForProbe,
+    getSecretValues,
+  };
+}

@@ -430,6 +430,295 @@ function buildFallbackModelsList(currentModel, suggestedModels = []) {
   return out;
 }
 
+export function stripBearerPrefix(raw) {
+  const s = String(raw ?? "").trim();
+  return /^bearer\s+/i.test(s) ? s.replace(/^bearer\s+/i, "").trim() : s;
+}
+
+export function classifyChatTestError(status, detail = "") {
+  const low = `${status || ""} ${detail || ""}`.toLowerCase();
+  if (status === 401 || /invalid[_ -]?api[_ -]?key|unauthorized|unauthenticated|incorrect api key|authentication|鉴权|密钥无效/.test(low)) {
+    return { errorCode: "INVALID_API_KEY", message: "API Key 无效或已过期，请检查后重试。" };
+  }
+  if (status === 402 || /insufficient[_ -]?(?:quota|balance|credit|funds)|billing|arrears|余额不足|欠费|配额|额度/.test(low)) {
+    return { errorCode: "QUOTA_EXCEEDED", message: "账号余额不足或额度已用尽。" };
+  }
+  if (status === 403 || /forbidden|access[_ -]?denied|permission[_ -]?denied|无权限/.test(low)) {
+    return { errorCode: "ACCESS_DENIED", message: "API Key 无权访问该模型或接口（HTTP 403）。" };
+  }
+  if (status === 404 || /model[_ -]?not[_ -]?found|does not exist|not found|模型不存在/.test(low)) {
+    return { errorCode: "MODEL_NOT_FOUND", message: "模型名称不存在或尚未开通，请检查模型 ID。" };
+  }
+  if (status === 429 || /rate[_ -]?limit|too many requests|限流/.test(low)) {
+    return { errorCode: "RATE_LIMITED", message: "请求被限流（HTTP 429），密钥有效但当前频率受限。" };
+  }
+  if (/timeout|timed out|abort|etimedout/.test(low)) {
+    return { errorCode: "TIMEOUT", message: "连接接口超时（如为海外模型，可能受当前出口网络限制）。" };
+  }
+  if (/enotfound|econnrefused|econnreset|fetch failed|network|dns/.test(low)) {
+    return { errorCode: "NETWORK_UNREACHABLE", message: "无法连接到接口地址，请检查 Base URL 或当前网络。" };
+  }
+  return {
+    errorCode: status ? `HTTP_${status}` : "CONNECTION_FAILED",
+    message: detail ? `连接校验失败：${detail.slice(0, 140)}` : "连接校验失败，请检查配置。",
+  };
+}
+
+/**
+ * Live connectivity & model discovery check for any Chat AI provider.
+ * Uses GET /models first (0 token cost), falling back to a minimal max_tokens=1 completion probe when needed.
+ * Never follows HTTP redirects (prevents credential exfiltration) and redacts all secrets.
+ */
+export async function testChatConnection({
+  provider = "openai",
+  baseUrl = "",
+  apiKey = "",
+  model = "",
+  env = process.env,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 8000,
+} = {}) {
+  const startedAt = Date.now();
+  const providerId = String(provider || "openai").trim().toLowerCase() || "openai";
+  const spec = CHAT_PROVIDERS[providerId] || null;
+  if (!spec) {
+    return { ok: false, errorCode: "INVALID_PROVIDER", message: `不支持的模型供应商：${providerId}`, latencyMs: 0, models: [] };
+  }
+
+  const cleanModel = String(model ?? "").trim();
+  const cleanKey = stripBearerPrefix(apiKey);
+  const secrets = [...new Set([cleanKey, ...extractUrlSecretParts(baseUrl), String(env?.CNB_TOKEN || "").trim()].filter(Boolean))];
+  const clampedTimeout = Math.max(1000, Math.min(20_000, Number(timeoutMs) || 8000));
+
+  if (spec.pipelineManaged) {
+    const avail = isCnbPipelineAiAvailable(env);
+    if (!avail) {
+      return {
+        ok: false,
+        provider: providerId,
+        errorCode: "CNB_AI_UNAVAILABLE",
+        message: CNB_AI_UNAVAILABLE,
+        latencyMs: Date.now() - startedAt,
+        models: [],
+      };
+    }
+    const endpoint = (String(env?.CNB_API_ENDPOINT || "").trim() || "https://api.cnb.cool").replace(/\/+$/, "");
+    const cnbBase = `${endpoint}/${encodeSlugPath(String(env?.CNB_REPO_SLUG || "").trim())}/-/ai`;
+    const targetModel = cleanModel || spec.defaultModel;
+    const cnbToken = String(env?.CNB_TOKEN || "").trim();
+    try {
+      const resp = await fetchImpl(`${cnbBase}/chat/completions`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          authorization: `Bearer ${cnbToken}`,
+        },
+        body: JSON.stringify({
+          model: targetModel,
+          messages: [{ role: "user", content: "ping" }],
+          max_tokens: 1,
+          stream: false,
+        }),
+        signal: AbortSignal.timeout(clampedTimeout),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (resp && resp.ok) {
+        return {
+          ok: true,
+          provider: providerId,
+          model: targetModel,
+          latencyMs,
+          models: [...spec.suggestedModels],
+          liveModels: false,
+          message: `CNB 内置 AI 连通正常（${latencyMs}ms）`,
+        };
+      }
+      const txt = await resp?.text?.().catch(() => "") || "";
+      const classified = classifyChatTestError(resp?.status || 0, redactChatSecrets(txt, secrets));
+      return {
+        ok: false,
+        provider: providerId,
+        status: resp?.status || 0,
+        latencyMs,
+        models: [...spec.suggestedModels],
+        ...classified,
+      };
+    } catch (err) {
+      const msg = redactChatSecrets(err instanceof Error ? err.message : String(err), secrets);
+      return {
+        ok: false,
+        provider: providerId,
+        latencyMs: Date.now() - startedAt,
+        models: [...spec.suggestedModels],
+        ...classifyChatTestError(0, msg),
+      };
+    }
+  }
+
+  const rawBase = String(baseUrl || spec.defaultBaseUrl || "").trim();
+  let validatedBase;
+  try {
+    validatedBase = validateHttpBaseUrl(rawBase);
+  } catch (err) {
+    return {
+      ok: false,
+      provider: providerId,
+      errorCode: "INVALID_BASE_URL",
+      message: err instanceof Error ? err.message : "Base URL 格式无效（须为 https:// 地址）。",
+      latencyMs: Date.now() - startedAt,
+      models: [],
+    };
+  }
+  const safeBase = stripBaseUrlUserinfo(validatedBase) || validatedBase;
+  const keylessOk = providerId === "custom" || (providerId === "openai" && isLoopbackHttpUrl(safeBase));
+  if (!cleanKey && !keylessOk) {
+    return {
+      ok: false,
+      provider: providerId,
+      errorCode: "MISSING_API_KEY",
+      message: "请先填写 API Key。",
+      latencyMs: Date.now() - startedAt,
+      models: [],
+    };
+  }
+
+  const headers = { accept: "application/json" };
+  if (cleanKey) headers.authorization = `Bearer ${cleanKey}`;
+
+  // Step 1: Try GET /models (0 token cost + live model discovery)
+  const modelsUrl = buildModelsUrl(safeBase);
+  let discoveredModels = [];
+  let modelsHttpStatus = 0;
+  let modelsErrDetail = "";
+  if (modelsUrl) {
+    try {
+      const resp = await fetchImpl(modelsUrl, {
+        method: "GET",
+        redirect: "error",
+        headers,
+        signal: AbortSignal.timeout(Math.min(clampedTimeout, 6000)),
+      });
+      modelsHttpStatus = resp?.status ?? 0;
+      if (resp && resp.ok) {
+        const data = await resp.json().catch(() => null);
+        const rawList = Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [];
+        const ids = [];
+        const seen = new Set();
+        for (const item of rawList) {
+          const id = typeof item === "string" ? item.trim() : String(item?.id ?? item?.name ?? "").trim();
+          if (!id || seen.has(id) || id.length > 160 || /[\r\n\x00-\x1f\x7f]/.test(id)) continue;
+          seen.add(id);
+          ids.push(id);
+          if (ids.length >= 120) break;
+        }
+        discoveredModels = ids;
+        const latencyMs = Date.now() - startedAt;
+        // If no explicit model given, or explicit model is verified in returned /models list -> immediate success (0 tokens spent!)
+        if (!cleanModel || discoveredModels.includes(cleanModel)) {
+          return {
+            ok: true,
+            provider: providerId,
+            model: cleanModel || discoveredModels[0] || spec.defaultModel,
+            latencyMs,
+            models: discoveredModels,
+            liveModels: true,
+            message: `校验通过（${latencyMs}ms，发现 ${discoveredModels.length} 个可用模型）`,
+          };
+        }
+      } else if (modelsHttpStatus === 401 || modelsHttpStatus === 402 || modelsHttpStatus === 403) {
+        const txt = await resp?.text?.().catch(() => "") || "";
+        const classified = classifyChatTestError(modelsHttpStatus, redactChatSecrets(txt, secrets));
+        return {
+          ok: false,
+          provider: providerId,
+          status: modelsHttpStatus,
+          latencyMs: Date.now() - startedAt,
+          models: [],
+          ...classified,
+        };
+      } else {
+        modelsErrDetail = await resp?.text?.().catch(() => "") || "";
+      }
+    } catch (err) {
+      modelsErrDetail = redactChatSecrets(err instanceof Error ? err.message : String(err), secrets);
+    }
+  }
+
+  // Step 2: Minimal completion probe (max_tokens=1) when model wasn't in /models or /models isn't supported (e.g. Ark / proxies)
+  const targetModel = cleanModel || spec.defaultModel;
+  if (!targetModel) {
+    if (modelsHttpStatus >= 200 && modelsHttpStatus < 300) {
+      const latencyMs = Date.now() - startedAt;
+      return { ok: true, provider: providerId, latencyMs, models: discoveredModels, liveModels: discoveredModels.length > 0, message: `连通正常（${latencyMs}ms），请填写模型 ID` };
+    }
+    return {
+      ok: false,
+      provider: providerId,
+      status: modelsHttpStatus,
+      latencyMs: Date.now() - startedAt,
+      models: discoveredModels,
+      ...classifyChatTestError(modelsHttpStatus, modelsErrDetail),
+    };
+  }
+
+  const chatUrl = `${safeBase.replace(/\/+$/, "")}/chat/completions`;
+  try {
+    const resp = await fetchImpl(chatUrl, {
+      method: "POST",
+      redirect: "error",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: targetModel,
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 1,
+        stream: false,
+      }),
+      signal: AbortSignal.timeout(clampedTimeout),
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (resp && resp.ok) {
+      return {
+        ok: true,
+        provider: providerId,
+        model: targetModel,
+        latencyMs,
+        models: discoveredModels.length ? discoveredModels : [targetModel],
+        liveModels: discoveredModels.length > 0,
+        message: `校验通过（${latencyMs}ms）`,
+      };
+    }
+    const status = resp?.status ?? 0;
+    const rawTxt = await resp?.text?.().catch(() => "") || "";
+    let detail = rawTxt;
+    try {
+      const parsed = JSON.parse(rawTxt);
+      detail = String(parsed?.error?.message || parsed?.message || parsed?.msg || rawTxt);
+    } catch {}
+    const classified = classifyChatTestError(status, redactChatSecrets(detail, secrets));
+    return {
+      ok: false,
+      provider: providerId,
+      model: targetModel,
+      status,
+      latencyMs,
+      models: discoveredModels,
+      ...classified,
+    };
+  } catch (err) {
+    const msg = redactChatSecrets(err instanceof Error ? err.message : String(err), secrets);
+    return {
+      ok: false,
+      provider: providerId,
+      model: targetModel,
+      latencyMs: Date.now() - startedAt,
+      models: discoveredModels,
+      ...classifyChatTestError(0, msg),
+    };
+  }
+}
+
 export async function fetchAvailableModels({
   provider = "openai",
   env = process.env,
@@ -2782,6 +3071,43 @@ export function createChatSecretsManager({
     return { [spec.envKeys[0]]: apiKey };
   }
 
+  // Server-only helper for POST /chat/test and POST /viewer/chat/test.
+  // Never forwards stored API keys to a different caller-supplied baseUrl!
+  function resolveForTest({ provider = "", baseUrl = "", apiKey = "", model = "" } = {}) {
+    const current = getResolvedConfig();
+    const targetProvider = String(provider || current.provider || "openai").trim().toLowerCase();
+    const spec = CHAT_PROVIDERS[targetProvider] || null;
+    if (!spec) {
+      throw new ChatSecretError(`不支持的模型供应商：${targetProvider}`, 400, "INVALID_PROVIDER");
+    }
+    const cleanModel = String(model ?? "").trim() || (targetProvider === current.provider ? current.model : spec.defaultModel);
+    if (spec.pipelineManaged) {
+      return { provider: targetProvider, baseUrl: "", apiKey: "", model: cleanModel };
+    }
+    const defaultInfo = getProviderDefaultBaseInfo(targetProvider);
+    const effectiveBaseUrl = String(baseUrl ?? "").trim()
+      ? validateHttpBaseUrl(String(baseUrl).trim())
+      : (targetProvider === current.provider && current.baseUrl) || defaultInfo.baseUrl;
+    const explicitKey = stripBearerPrefix(apiKey);
+    let effectiveKey = explicitKey;
+    if (!effectiveKey) {
+      const effNorm = normalizeBaseUrlForCompare(effectiveBaseUrl);
+      const curNorm = normalizeBaseUrlForCompare(current.baseUrl);
+      const defNorm = normalizeBaseUrlForCompare(defaultInfo.baseUrl);
+      if (targetProvider === current.provider && curNorm && effNorm === curNorm && current.apiKey) {
+        effectiveKey = current.apiKey;
+      } else if (defNorm && effNorm === defNorm) {
+        effectiveKey = detectProviderEnvKey(targetProvider).apiKey;
+      }
+    }
+    return {
+      provider: targetProvider,
+      baseUrl: effectiveBaseUrl,
+      apiKey: effectiveKey,
+      model: cleanModel,
+    };
+  }
+
   return {
     getLiveEnvOverrides,
     getResolvedConfig,
@@ -2792,5 +3118,6 @@ export function createChatSecretsManager({
     clearHostManagedMemoryOverride,
     clearMemoryOverride,
     fetchAvailableModels: listAvailableModels,
+    resolveForTest,
   };
 }

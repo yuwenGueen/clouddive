@@ -2,6 +2,9 @@
   "name": "CloudDive 云桌面",
   "description": "不用装命令行，在 Cindy 里直接打开专属云端 Linux 桌面和浏览器，支持 CNB / GitHub 私有仓一键开机与扫码接管。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
+  "panel": {
+    "title": "CloudDive 云桌面"
+  },
   "network": {
     "secrets": {
       "cnb_token": {
@@ -40,7 +43,7 @@
   },
   "tools": {
     "clouddive_up": {
-      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并在 Cindy 右侧栏展开 20fps 高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token。"
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率、自适应帧率与 autoOverlay 偏好，并在 Cindy 内展开高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在插件详情页点「使用」展开右侧面板保存 cnb_token。"
     },
     "clouddive_handoff": {
       "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。"

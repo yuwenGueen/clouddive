@@ -44,9 +44,9 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
     'node/worker.cjs',
     'node/vault-provider.cjs',
     'ui/quick-browser.html',
-    'ui/workbench.html',
     'ui/desktop-live.html',
     'ui/shared.js',
+    'ui/panel.js',
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
@@ -129,8 +129,9 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
   }
   assert.equal(manifest.entry, 'main.js');
   assert.equal(manifest.settingsHtml, 'ui/settings.html');
-  assert.equal('panel' in manifest, false, 'Legacy panel must be removed in favor of mcpApps.host.views');
-  assert.equal('mainView' in manifest, false, 'Legacy mainView must be removed in favor of sidebar.navigation workbench view');
+  assert.equal(manifest.panel?.html, 'ui/panel.html');
+  assert.equal(manifest.panel?.position, 'tab');
+  assert.equal('mainView' in manifest, false, 'Legacy mainView must remain removed');
   assert.equal(manifest.node?.entry, 'node/worker.cjs');
   assert.equal(manifest.node?.protocol, 'json-rpc-stdio');
   assert.equal(manifest.card?.externalLinks, true);
@@ -146,33 +147,22 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
   assert.deepEqual(manifest.mcpApps?.ui?.tools?.clouddive_ui_state?.visibility, ['app']);
   assert.deepEqual(manifest.mcpApps?.ui?.tools?.clouddive_ui_action?.visibility, ['app']);
 
-  // Statusbar trailing popover, global workbench & global live desktop views
+  // Statusbar trailing popover & global live desktop views (controls consolidated into right-side panel)
   const uiRes = manifest.mcpApps?.ui?.resources || [];
-  assert.equal(uiRes.length, 3);
+  assert.equal(uiRes.length, 2);
   assert.equal(uiRes[0].uri, 'ui://clouddive/quick-browser');
   assert.equal(uiRes[0].file, 'ui/quick-browser.html');
   assert.equal(uiRes[0].localOnly, true);
-  assert.equal(uiRes[1].uri, 'ui://clouddive/workbench');
-  assert.equal(uiRes[1].file, 'ui/workbench.html');
-  assert.equal(uiRes[1].localOnly, true);
-  assert.equal(uiRes[2].uri, 'ui://clouddive/desktop-live');
-  assert.equal(uiRes[2].file, 'ui/desktop-live.html');
-  assert.deepEqual(uiRes[2].csp?.frameDomains, ['https://*.cnb.run', 'https://*.app.github.dev']);
+  assert.equal(uiRes[1].uri, 'ui://clouddive/desktop-live');
+  assert.equal(uiRes[1].file, 'ui/desktop-live.html');
+  assert.deepEqual(uiRes[1].csp?.frameDomains, ['https://*.cnb.run', 'https://*.app.github.dev']);
 
   const views = manifest.mcpApps?.host?.views || [];
   assert.ok(views.some((v) => v.id === 'quick-browser' && v.resourceUri === 'ui://clouddive/quick-browser' && v.scope === 'task'));
-  assert.ok(views.some((v) => v.id === 'workbench' && v.resourceUri === 'ui://clouddive/workbench' && v.scope === 'global'));
   assert.ok(views.some((v) => v.id === 'desktop-live' && v.resourceUri === 'ui://clouddive/desktop-live' && v.scope === 'global'));
+  assert.equal(views.some((v) => v.id === 'workbench'), false, 'Redundant workbench view must be removed in favor of right-side panel');
   const contribs = manifest.mcpApps?.host?.contributions || [];
-  assert.ok(
-    contribs.some(
-      (c) =>
-        c.id === 'nav-workbench' &&
-        c.position === 'sidebar.navigation' &&
-        c.view === 'workbench',
-    ),
-    'Missing sidebar.navigation workbench contribution',
-  );
+  assert.equal(contribs.some((c) => c.id === 'nav-workbench'), false, 'Redundant sidebar.navigation nav-workbench must be removed');
   assert.ok(
     contribs.some(
       (c) =>
@@ -208,6 +198,9 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
     'assets/guide-secret-adoption.svg',
     'assets/guide-hybrid-workflow.svg',
     manifest.settingsHtml,
+    manifest.panel.html,
+    'ui/panel.css',
+    'ui/panel.js',
     manifest.node.entry,
     'node/vault-provider.cjs',
     'docs/LOCAL_VAULT_CONTRACT.md',
@@ -262,7 +255,7 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
   for (const locFile of Object.values(manifest.locales)) {
     const loc = readJson(locFile);
     assert.equal('releaseNotes' in loc, false, `${locFile} must not contain releaseNotes`);
-    assert.equal('panel' in loc, false, `${locFile} must not contain removed panel key`);
+    assert.equal(typeof loc.panel?.title, 'string', `${locFile} should localize panel.title`);
     assert.equal('mainView' in loc, false, `${locFile} must not contain removed mainView key`);
     for (const [toolName, tLoc] of Object.entries(loc.tools || {})) {
       const baseTool = toolMap.get(toolName);
@@ -286,7 +279,7 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
 });
 
 test('UI pages obey Cindy sandbox CSP, MCP Apps protocol, theming, locale, and secret rules', () => {
-  for (const htmlRel of ['ui/settings.html']) {
+  for (const htmlRel of ['ui/panel.html', 'ui/settings.html']) {
     const html = fs.readFileSync(path.join(PLUGIN_DIR, htmlRel), 'utf8');
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${htmlRel} must not contain inline <script>`);
     assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${htmlRel} must not contain inline event handlers`);
@@ -301,18 +294,19 @@ test('UI pages obey Cindy sandbox CSP, MCP Apps protocol, theming, locale, and s
   assert.match(sharedJs, /fetch\(\s*['"]\/wake['"]\s*\)/, 'ui/shared.js must wake brain via /wake');
   assert.match(sharedJs, /BroadcastChannel\(\s*channelName\s*\)/, 'ui/shared.js must use BroadcastChannel');
 
-  for (const jsRel of ['ui/settings.js']) {
+  for (const jsRel of ['ui/panel.js', 'ui/settings.js']) {
     const js = fs.readFileSync(path.join(PLUGIN_DIR, jsRel), 'utf8');
     assert.doesNotMatch(js, /navigator\.language/i, `${jsRel} must not read navigator.language`);
     assert.doesNotMatch(js, /window\.open\s*\(/i, `${jsRel} must not call window.open`);
     assert.doesNotMatch(js, /innerHTML\s*=/i, `${jsRel} must avoid innerHTML assignment`);
+    assert.doesNotMatch(js, /target\s*:\s*['"]_blank['"]/i, `${jsRel} must not set target: _blank`);
     assert.match(js, /fetch\(\s*['"]\/app-context['"]\s*\)/, `${jsRel} must load locale from /app-context`);
     assert.match(js, /CloudDiveUiShared/, `${jsRel} must reuse shared UI runtime`);
     assert.match(js, /createRpcClient/, `${jsRel} must create RPC client via ui/shared.js`);
   }
 
-  // Statusbar popover, Global Workbench & Global Desktop Live MCP Apps contract
-  for (const appHtmlRel of ['ui/quick-browser.html', 'ui/workbench.html', 'ui/desktop-live.html']) {
+  // Statusbar popover & Global Desktop Live MCP Apps contract
+  for (const appHtmlRel of ['ui/quick-browser.html', 'ui/desktop-live.html']) {
     const appHtml = fs.readFileSync(path.join(PLUGIN_DIR, appHtmlRel), 'utf8');
     assert.match(appHtml, /import\s*\{\s*App\s*\}\s*from\s*['"]@modelcontextprotocol\/ext-apps['"]/);
     assert.doesNotMatch(appHtml, /importmap|unpkg\.com|cdn\.jsdelivr/i, `${appHtmlRel} must use Cindy built-in SDK, not CDN`);
@@ -323,9 +317,9 @@ test('UI pages obey Cindy sandbox CSP, MCP Apps protocol, theming, locale, and s
     assert.match(appHtml, /timeout:\s*10_000/);
   }
 
-  const setCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.css'), 'utf8');
-  assert.doesNotMatch(setCss, /color-scheme\s*:/i, 'must not hardcode color-scheme');
-  assert.doesNotMatch(setCss, /100vh/i, 'settings.css should let auto-resize compute height naturally');
+  const panelCss = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.css'), 'utf8');
+  assert.doesNotMatch(panelCss, /(?<!-)color-scheme\s*:/i, 'panel.css must not hardcode color-scheme property');
+  assert.match(panelCss, /\.cd-panel-scroll\.is-scrolling::-webkit-scrollbar-thumb/);
 });
 
 test('worker.cjs losslessly patches .cnb.yml, protects archive keys, and runs zero-CLI CNB/GitHub syncs', async () => {
@@ -1622,58 +1616,52 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
   assert.match(statusTool.description, /connect_account/);
   assert.match(manageTool.description, /connect_account/);
 
-  // Built-in workbench, live desktop & statusbar quick-control must NOT force ~/.config/clouddive or CLI import
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workbench.html'), 'utf8');
+  // Right-side panel, live desktop, settings stub & statusbar quick-control must NOT force ~/.config/clouddive or CLI import
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
   const liveHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'desktop-live.html'), 'utf8');
   const quickHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'quick-browser.html'), 'utf8');
+  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
   for (const [name, content] of [
-    ['ui/workbench.html', wbHtml],
+    ['ui/panel.html', panelHtml],
+    ['ui/panel.js', panelJs],
     ['ui/desktop-live.html', liveHtml],
     ['ui/quick-browser.html', quickHtml],
+    ['ui/settings.html', setHtml],
   ]) {
     assert.doesNotMatch(content, /\.config\/clouddive/, `${name} must not mention ~/.config/clouddive`);
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document built-in workbench & desktop-live views and v0.6.0
+  // READMEs document right-side panel & desktop-live views and v0.6.0
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
   assert.match(pluginReadme, /v0\.6\.0/);
-  assert.match(pluginReadme, /ui\/workbench\.html/);
+  assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /ui\/desktop-live\.html/);
   assert.match(pluginsRootReadme, /v0\.6\.0/);
   assert.match(pluginsRootReadme, /mcpApps\.host\.views/);
-
-  // Settings page places legacy CLI import strictly inside collapsed bottom <details id="advanced-migration-details">
-  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
-  const advStart = setHtml.indexOf('id="advanced-migration-details"');
-  const importIdx = setHtml.indexOf('id="btn-import-cli"');
-  assert.ok(advStart > 0, 'settings.html must have collapsed advanced-migration-details section');
-  assert.ok(importIdx > advStart, 'btn-import-cli must be tucked inside advanced-migration-details');
-  assert.match(setHtml, /id="btn-init-plugin-home"/);
-  assert.match(setHtml, /id="btn-check-vault"/);
-  assert.doesNotMatch(setHtml.slice(0, advStart), /\.config\/clouddive/, 'Main settings sections must not mention ~/.config/clouddive');
 });
 
 // ---------------------------------------------------------------------------
-// v1.3.0 Tests: Plugin-Page "Use" Workbench Panel & ui/update_preferences RPC
+// Right-Side Panel Controls & ui/update_preferences RPC
 // ---------------------------------------------------------------------------
 
-test('workbench view exposes core controls (no URL direct bar) and main.js ui/update_preferences persists /kv, broadcasts settings-changed, and syncs live state', async () => {
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workbench.html'), 'utf8');
+test('right-side panel exposes 4-tab core controls (no URL direct bar) and main.js ui/update_preferences persists /kv, broadcasts settings-changed, and syncs live state', async () => {
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
 
-  // Verify core workbench elements exist cleanly & URL direct bar is absent
+  // Verify core right-panel elements exist cleanly & URL direct bar is absent
   for (const id of [
-    'hero-card', 'btn-refresh', 'restart-strip', 'btn-open-desktop', 'btn-down',
-    'profile-strip', 'res-grid', 'cpu-grid', 'btn-save', 'btn-archives', 'btn-doctor', 'btn-sync',
-    'archives-drawer', 'doctor-drawer', 'btn-empty-launch', 'btn-empty-doctor',
+    'hero-card', 'btn-quick-theme', 'btn-top-refresh', 'btn-online-summary',
+    'machine-strip-wrap', 'tab-btn-control', 'tab-btn-connect', 'tab-btn-models', 'tab-btn-prefs',
+    'pane-control', 'pane-connect', 'pane-models', 'pane-prefs', 'cnb-guide-modal',
   ]) {
-    assert.ok(wbHtml.includes(`id="${id}"`), `ui/workbench.html missing expected element #${id}`);
+    assert.ok(panelHtml.includes(`id="${id}"`), `ui/panel.html missing expected element #${id}`);
   }
-  assert.doesNotMatch(wbHtml, /网址直达|panel-url-form|ws-url-form|urlForm/, 'workbench.html must NOT include redundant URL direct bar');
-  assert.match(wbHtml, /cindy\.ui\.open/);
-  assert.match(wbHtml, /desktop-live/);
-  assert.match(wbHtml, /1920x1080.*1280x800.*1440x900.*1600x900.*1920x1200.*2560x1440/);
+  assert.doesNotMatch(panelHtml, /网址直达|panel-url-form|ws-url-form|urlForm/, 'panel.html must NOT include redundant URL direct bar');
+  assert.doesNotMatch(panelJs, /网址直达|panel-url-form|ws-url-form|urlForm/, 'panel.js must NOT include redundant URL direct bar');
+  assert.match(panelJs, /1920x1080.*1280x800.*1440x900.*1600x900.*1920x1200.*2560x1440/);
 
   const overlayPosts = [];
   const nodeCalls = [];
@@ -2307,94 +2295,61 @@ test('main.js derives independent CNB secretsFile per new profile, routes isolat
   assert.match(String(mutateAttempt2.error || ''), /不支持原地切换|switching Vault ownership/i);
 });
 
-test('v0.5.0 UI regression assertions cover 3-step consumer onboarding, symmetric CNB/GitHub connect, and New-Profile-only Vault toggle in Settings', () => {
+test('v0.5.0 UI regression assertions cover 3-step consumer onboarding and symmetric CNB/GitHub connect in Right Panel', () => {
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
   const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
   const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.js'), 'utf8');
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'workbench.html'), 'utf8');
   const manifest = readJson('ghost.json');
 
   const sharedJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'shared.js'), 'utf8');
   assert.match(sharedJs, /rpc-ack/);
-  assert.match(setJs, /createRpcClient/);
-  assert.match(setJs, /lastPluginHomeError/);
+  assert.match(panelJs, /createRpcClient/);
 
   // Symmetric in-place write-only CNB & GitHub token save matching exact ghost.json URLs
   const manifestCnbUrl = manifest.network.secrets.find((s) => s.key === 'cnb_token')?.url;
   const manifestGhUrl = manifest.network.secrets.find((s) => s.key === 'github_token')?.url;
   assert.equal(manifestCnbUrl, 'https://cnb.cool/profile/token');
   assert.equal(manifestGhUrl, 'https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive');
-  assert.ok(setHtml.includes(`href="${manifestCnbUrl}"`), 'Settings CNB link must match ghost.json url verbatim');
-  assert.ok(setHtml.includes(`href="${manifestGhUrl}"`), 'Settings GitHub link must match ghost.json url verbatim');
-  assert.match(setJs, /ui\/discover_account_repos/);
-  assert.match(setJs, /ui\/attach_existing_repo/);
+  assert.ok(panelJs.includes(manifestCnbUrl), 'Panel CNB link must match ghost.json url verbatim');
+  assert.ok(panelJs.includes(manifestGhUrl), 'Panel GitHub link must match ghost.json url verbatim');
+  assert.match(panelJs, /ui\/discover_account_repos/);
+  assert.match(panelJs, /ui\/attach_existing_repo/);
+  assert.match(panelJs, /ui\/init_repo/);
 
   for (const [name, txt] of [
-    ['ui/workbench.html', wbHtml],
+    ['ui/panel.html', panelHtml],
+    ['ui/panel.js', panelJs],
     ['ui/settings.html', setHtml],
     ['ui/settings.js', setJs],
   ]) {
     assert.doesNotMatch(txt, /右上角齿轮|top-right gear/i, `${name} must not use outdated gear icon copy`);
   }
-
-  // Game-save Vault isolation toggle appears ONLY in New/Attach onboarding areas, NEVER in existing profile editor
-  const setTop = setHtml.slice(setHtml.indexOf('id="set-onboarding-top"'), setHtml.indexOf('id="set-discover-wrap"'));
-  const setEditForm = setHtml.slice(setHtml.indexOf('id="profile-form"'), setHtml.indexOf('</form>', setHtml.indexOf('id="profile-form"')));
-  assert.ok(setTop.includes('id="init-vault-isolated"'), 'settings onboarding must contain Vault isolation switch');
-  assert.equal(setEditForm.includes('vault-isolated'), false, 'settings existing profile edit form must NOT allow switching Vault mode');
-  assert.ok(setHtml.includes('id="settings-vault-scopes"'), 'settings must display Vault scopes overview');
-  assert.ok(wbHtml.includes('id="hero-vault"'), 'workbench Hero must display read-only Vault badge');
 });
 
-test('v0.5.1 CNB token visual guide modal, ? help buttons, and plain-language hints exist in settings', () => {
+test('v0.5.1 CNB token visual guide modal, ? help button, and plain-language hints exist in Right Panel', () => {
   const guideImgPath = path.join(PLUGIN_DIR, 'assets', 'cnb-token-guide.jpg');
   assert.ok(fs.existsSync(guideImgPath), 'assets/cnb-token-guide.jpg must exist');
   const guideSize = fs.statSync(guideImgPath).size;
   assert.ok(guideSize > 10 * 1024 && guideSize <= 120 * 1024, `assets/cnb-token-guide.jpg size ${guideSize} out of expected range`);
 
-  const surfaces = [
-    { name: 'settings', html: 'ui/settings.html', css: 'ui/settings.css', js: 'ui/settings.js', minButtons: 2 },
-  ];
+  const html = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.html'), 'utf8');
+  const css = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.css'), 'utf8');
+  const js = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
 
-  for (const s of surfaces) {
-    const html = fs.readFileSync(path.join(PLUGIN_DIR, s.html), 'utf8');
-    const css = fs.readFileSync(path.join(PLUGIN_DIR, s.css), 'utf8');
-    const js = fs.readFileSync(path.join(PLUGIN_DIR, s.js), 'utf8');
+  assert.ok(html.includes('id="cnb-guide-modal"'), 'ui/panel.html must include #cnb-guide-modal dialog');
+  assert.ok(html.includes('role="dialog"') && html.includes('aria-modal="true"'), 'ui/panel.html modal must declare dialog/aria-modal');
+  assert.ok(html.includes('src="/assets/cnb-token-guide.jpg"'), 'ui/panel.html modal must reference /assets/cnb-token-guide.jpg');
+  assert.ok(html.includes('href="https://cnb.cool/profile/token"'), 'ui/panel.html modal footer must link to CNB token console');
+  assert.ok(js.includes('openCnbGuide'), 'ui/panel.js must wire CNB visual guide modal opener');
 
-    const helpBtnMatches = html.match(/class="cd-help-btn"[^>]*data-open-cnb-guide/g) || [];
-    assert.ok(
-      helpBtnMatches.length >= s.minButtons,
-      `${s.html} must render at least ${s.minButtons} circular ? help buttons (found ${helpBtnMatches.length})`,
-    );
-    assert.ok(html.includes('aria-label="查看 CNB 令牌权限勾选示例"'), `${s.html} must include accessible aria-label on ? button`);
-    assert.ok(html.includes('id="cnb-guide-modal"'), `${s.html} must include #cnb-guide-modal dialog`);
-    assert.ok(html.includes('role="dialog"') && html.includes('aria-modal="true"'), `${s.html} modal must declare dialog/aria-modal`);
-    assert.ok(html.includes('src="/assets/cnb-token-guide.jpg"'), `${s.html} modal must reference /assets/cnb-token-guide.jpg`);
-    assert.ok(html.includes('href="https://cnb.cool/profile/token"'), `${s.html} modal footer must link to CNB token console`);
-
-    // Zero inline scripts / handlers / innerHTML / target="_blank"
-    assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${s.html} must not have inline <script>`);
-    assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${s.html} must not have inline event handlers`);
-    assert.doesNotMatch(html, /target\s*=\s*["']_blank["']/i, `${s.html} must not use target="_blank"`);
-    assert.doesNotMatch(js, /innerHTML\s*=/i, `${s.js} must not assign innerHTML`);
-
-    // Plain-language bilingual CNB hint & modal interactive logic (shared via ui/shared.js)
-    const sharedJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'shared.js'), 'utf8');
-    assert.match(js, /最省心：资源范围选「全部」，下面授权范围每一行直接把最右边一列点满即可（点「\?」看完整示意图）。仅写入 Cindy 加密保险库。/);
-    assert.match(js, /Easiest setup: choose "All" resources and select the rightmost option on every permission row \(click "\?" for the visual guide\)\. Saved only to Cindy encrypted vault\./);
-    assert.match(js, /guide_modal_title/);
-    assert.match(js, /guide_modal_tip/);
-    assert.match(js, /createGuideModalController/);
-    assert.match(sharedJs, /Escape/);
-    assert.match(sharedJs, /is-zoomed/);
-    assert.match(sharedJs, /is-scrolling/);
-
-    // CSS styling & dark/light compatibility
-    assert.match(css, /\.cd-help-btn\b/);
-    assert.match(css, /\.cd-modal-backdrop\b/);
-    assert.match(css, /\.cd-guide-img\.is-zoomed\b/);
-    assert.match(css, /\.cd-modal-body\.is-scrolling::-webkit-scrollbar-thumb/);
-    assert.doesNotMatch(css, /color-scheme\s*:/i, `${s.css} must not hardcode color-scheme`);
-  }
+  // Zero inline scripts / handlers / innerHTML / target="_blank"
+  assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, 'ui/panel.html must not have inline <script>');
+  assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'ui/panel.html must not have inline event handlers');
+  assert.doesNotMatch(html, /target\s*=\s*["']_blank["']/i, 'ui/panel.html must not use target="_blank"');
+  assert.doesNotMatch(js, /innerHTML\s*=/i, 'ui/panel.js must not assign innerHTML');
+  assert.match(css, /\.cd-modal-backdrop\b/);
+  assert.doesNotMatch(css, /(?<!-)color-scheme\s*:/i, 'ui/panel.css must not hardcode color-scheme property');
 
   // Ensure stale 0.5.0 / 0.5.1 / 0.5.2 .cindy artifacts are removed
   for (const oldVer of ['0.5.0', '0.5.1', '0.5.2']) {
@@ -3415,15 +3370,11 @@ test('v0.5.2 ships all 4+ local SVG guides (<= 8KB each, zero external URLs) and
   }
 
   for (const surface of [
-    { html: 'ui/settings.html', js: 'ui/settings.js', requiredGuides: ['cnb-owner', 'github-pat', 'vault-isolation', 'secret-adoption', 'hybrid-workflow'] },
+    { html: 'ui/panel.html', js: 'ui/panel.js' },
+    { html: 'ui/settings.html', js: 'ui/settings.js' },
   ]) {
     const html = fs.readFileSync(path.join(PLUGIN_DIR, surface.html), 'utf8');
     const js = fs.readFileSync(path.join(PLUGIN_DIR, surface.js), 'utf8');
-    for (const g of surface.requiredGuides) {
-      assert.ok(html.includes(`data-open-guide="${g}"`), `${surface.html} must wire ? button for guide '${g}'`);
-    }
-    assert.ok(html.includes('cnb-zero-org-banner'), `${surface.html} must include CNB zero-org creation guidance banner`);
-    assert.ok(html.includes('create_ai_inherit_note'), `${surface.html} create form must keep minimal AI inheritance note`);
     assert.doesNotMatch(html, /<script(?![^>]*\bsrc=)/i, `${surface.html} must not have inline scripts`);
     assert.doesNotMatch(html, /\son[a-z]+\s*=/i, `${surface.html} must not have inline handlers`);
     assert.doesNotMatch(js, /innerHTML\s*=/i, `${surface.js} must not assign innerHTML`);
@@ -3534,8 +3485,8 @@ test('v0.5.3 P0-1: exact single-instance shutdown, multi-instance refusal withou
   assert.equal(delFailRes.resMsg.result.deleteErrors.length, 1);
   assert.equal(delFailRes.resMsg.result.deleteErrors[0].sn, 'sn-delfail');
 
-  // 6. Both workbench & quick-browser forward sn on shutdown
-  for (const rel of ['ui/workbench.html', 'ui/quick-browser.html']) {
+  // 6. Both panel & quick-browser forward sn on shutdown
+  for (const rel of ['ui/panel.js', 'ui/quick-browser.html']) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
     assert.match(src, /sn:\s*[a-zA-Z0-9_?.]+|\{\s*sn\s*\}/, `${rel} must pass sn on shutdown`);
   }
@@ -3704,16 +3655,12 @@ test('v0.5.3 P0-3: isolated Vault enforces one-profile-one-scope VAULT_SCOPE_IN_
     assert.equal(overwriteGlobal.ok, false);
     assert.match(String(overwriteGlobal.error || ''), /GLOBAL_TOKEN_OVERWRITE_RISK|共享全局|污染其他档案/i);
 
-    // 3. UI static check: attach mode derives scope from attach profileId and never saves global token before attach succeeds
-    for (const [rel, attachIdEl] of [
-      ['ui/settings.js', 'set-attach-profile-id'],
-    ]) {
-      const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-      assert.ok(src.includes(attachIdEl), `${rel} must derive vault scope from ${attachIdEl} in attach mode`);
-      const attachIdx = src.indexOf("'ui/attach_existing_repo'");
-      const beforeAttach = src.slice(Math.max(0, attachIdx - 900), attachIdx);
-      assert.doesNotMatch(beforeAttach, /saveGlobalGatewayToken|saveSecret\(\s*['"]clouddive_api_token['"]/, `${rel} must NOT overwrite global token before ui/attach_existing_repo succeeds`);
-    }
+    // 3. UI static check: panel attach never saves global gateway token before attach succeeds
+    const panelJsSrc = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
+    const attachIdx = panelJsSrc.indexOf("'ui/attach_existing_repo'");
+    assert.ok(attachIdx > 0, 'ui/panel.js must invoke ui/attach_existing_repo');
+    const beforeAttach = panelJsSrc.slice(Math.max(0, attachIdx - 900), attachIdx);
+    assert.doesNotMatch(beforeAttach, /saveGlobalGatewayToken|saveSingleSecret\(\s*['"]clouddive_api_token['"]/, 'ui/panel.js must NOT overwrite global token before ui/attach_existing_repo succeeds');
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -5111,16 +5058,11 @@ test('v0.5.4 P0-7 & UI polish: ui/mutate_profiles prevents 2->4 concurrent clobb
   await assert.rejects(() => win.CloudDiveUiShared.ensureInitSecretsReady({ apiTokenOnly: false, isZh: true }));
   assert.equal(putSecrets.length, 0, '/secrets 500 MUST NEVER trigger token/archive_key rotation');
 
-  // 4. Static regression checks: zero persistKv in settings.js + UI polish fixes
+  // 4. Static regression checks: zero persistKv in panel.js & settings.js
   const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.js'), 'utf8');
-  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
   assert.doesNotMatch(setJs, /\bpersistKv\b/, 'settings.js must have zero whole-blob persistKv calls left');
-  assert.match(setJs, /specSync\?\.profile\s*\|\|\s*res\?\.specSync\?\.profileId/);
-  assert.doesNotMatch(
-    setHtml.slice(setHtml.indexOf('id="set-attach-ai-override-custom"'), setHtml.indexOf('id="set-attach-hint"')),
-    /data-i18n="f_ai_api_key"/,
-    'settings.html isolated attach AI key label must use f_ai_iso_key, not default-Vault f_ai_api_key',
-  );
+  assert.doesNotMatch(panelJs, /\bpersistKv\b/, 'panel.js must have zero whole-blob persistKv calls left');
 });
 
 // ---------------------------------------------------------------------------
@@ -5868,9 +5810,9 @@ test('v0.5.5 P1-1..P1-4: CNB HTTP 200 delete error payloads fail, ui/save target
     assert.equal(kvWrites, 0);
   }
 
-  // 4. P1-4: settings.js & main.js derive org-scoped profile IDs consistently
-  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.js'), 'utf8');
-  assert.match(setJs, /shared\.deriveRepoProfileId\(/);
+  // 4. P1-4: panel.js & main.js derive org-scoped profile IDs consistently
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
+  assert.match(panelJs, /shared\.deriveRepoProfileId\(/);
 
   // Behavioral check on main.js: opInitRepo without explicit profileId derives org-scoped IDs for orgA/desk vs orgB/desk (0 collision!)
   const hDerive = createBrainHarness({
@@ -7655,10 +7597,10 @@ test('v0.5.6 Group 9: schema allowSkippedSave & bilingual clouddive_browser alig
   assert.equal(isoShot.resMsg.result.xdt_image_urls, undefined);
   assert.equal(mediaCalls.length, 0);
 
-  // 9d. Workbench & quick-browser Save buttons pass sn symmetrically with Down buttons
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/workbench.html'), 'utf8');
+  // 9d. Panel & quick-browser Save buttons pass sn symmetrically with Down buttons
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
   const qbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/quick-browser.html'), 'utf8');
-  assert.match(wbHtml, /action:\s*'save',\s*profile:\s*selectedProfileId,\s*\.\.\.\(sn \? \{ sn \} : \{\}\)/);
+  assert.match(panelJs, /rpcCall\(\s*'ui\/save',\s*\{\s*profile:\s*profileId,\s*\.\.\.\(sn \? \{ sn \} : \{\}\)\s*\}/);
   assert.match(qbHtml, /action:\s*'save',\s*profile:\s*selectedProfileId,\s*\.\.\.\(activeWorkspaceSn \? \{ sn: activeWorkspaceSn \} : \{\}\)/);
 
   // 9e. ui/save_ai_config propagates exact errorCode & ui/shared.js attaches err.code!
@@ -18445,19 +18387,14 @@ test('v0.6.0 Group 3 (GitHub missing local secrets -> pending_manual_sync withou
   const upProps = manifest.tools.find((t) => t.name === 'clouddive_up')?.parameters?.properties || {};
   assert.ok(upProps.owner && upProps.createNew && upProps.autoBootstrap, 'clouddive_up schema must expose owner, createNew, autoBootstrap');
 
-  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.js'), 'utf8');
-  assert.doesNotMatch(setJs, /secretsRepo:\s*secretsRepo\s*\|\|\s*`\$\{owner\}\/secrets`/, 'ui/settings.js must omit secretsRepo when blank');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
+  assert.doesNotMatch(panelJs, /secretsRepo:\s*secretsRepo\s*\|\|\s*`\$\{owner\}\/secrets`/, 'ui/panel.js must omit secretsRepo when blank');
 
   const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/settings.html'), 'utf8');
-  assert.match(setHtml, /id="set-advanced-secrets-details"/);
-  assert.match(setHtml, /id="set-vault-iso-details"/);
-  assert.match(setHtml, /id="set-advanced-prefs-details"/);
-  assert.match(setHtml, /id="set-advanced-ai-details"/);
+  assert.match(setHtml, /id="entry-title"/);
+  assert.match(setHtml, /id="entry-status"/);
 
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/workbench.html'), 'utf8');
   const qbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/quick-browser.html'), 'utf8');
-  assert.match(wbHtml, /btn-empty-launch/);
-  assert.match(wbHtml, /autoBootstrap:\s*true/);
   assert.match(qbHtml, /emptyLaunchBtn/);
   assert.match(qbHtml, /autoBootstrap:\s*true/);
 });
@@ -18532,10 +18469,8 @@ test('v0.6.0 Group 5 (Astra review 4 fixes): existing-repo ui/init_repo strips f
   assert.equal(ghSyncCalls[0].apiTokenOnly, true);
   assert.equal(ghSyncCalls[0].allowArchiveKeyWrite, undefined);
 
-  // 2 (P1). Both ui/workbench.html & ui/quick-browser.html delegate zero-profile autoBootstrap without hardcoding a stale backend
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/workbench.html'), 'utf8');
+  // 2 (P1). ui/quick-browser.html delegates zero-profile autoBootstrap without hardcoding a stale backend
   const qbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/quick-browser.html'), 'utf8');
-  assert.match(wbHtml, /action:\s*'up',\s*autoBootstrap:\s*true,\s*openViewer:\s*false/);
   assert.match(qbHtml, /action:\s*'up',\s*autoBootstrap:\s*true,\s*openViewer:\s*false/);
 
   // 3 (P1). Zero-profile single-candidate attach honors explicit args.branch (refuses missing branch) AND unconditionally skips patch_spec even when cpus/resolution passed
@@ -20663,8 +20598,9 @@ test('v0.6.0 Top-right session.header quick-launch, mobile manifest adaptation, 
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
   assert.equal(manifest.version, '0.6.0');
   assert.deepEqual(manifest.mobile?.channels, ['clouddive-plugin-v1']);
-  assert.equal(manifest.mobile?.settings, 'ui/settings.html');
-  assert.equal('panel' in (manifest.mobile || {}), false);
+  assert.equal(manifest.mobile?.panel, 'ui/panel.html');
+  assert.equal(manifest.panel?.html, 'ui/panel.html');
+  assert.equal(manifest.panel?.position, 'tab');
   assert.equal('mainView' in (manifest.mobile || {}), false);
 
   const resources = manifest.mcpApps?.ui?.resources || [];
@@ -20907,23 +20843,27 @@ test('v0.6.0 Top-right preview deduplicates repeat clicks via clean cookie URL, 
   assert.match(notifyMsg.text, /先发送一条消息|Send a message/);
 });
 
-test('v0.6.0 Unified built-in views: legacy panel/mainView & URL direct bars removed, zero external-link popup, and workbench app-UI actions (update_spec, archives, doctor, zero-preview up/restart)', async () => {
-  // 1. Legacy panel & workspace files are deleted and absent from manifest
+test('v0.6.0 Unified right-side panel & built-in views: legacy workbench/workspace & URL direct bars removed, zero external-link popup, and app-UI actions (update_spec, archives, doctor, zero-preview up/restart)', async () => {
+  // 1. Legacy workbench & workspace files are deleted; new right-side panel exists
   for (const removed of [
-    'ui/panel.html', 'ui/panel.css', 'ui/panel.js',
+    'ui/workbench.html', 'ui/settings.css',
     'ui/workspace.html', 'ui/workspace.css', 'ui/workspace.js',
   ]) {
     assert.equal(fs.existsSync(path.join(PLUGIN_DIR, removed)), false, `Legacy file ${removed} must be removed`);
   }
+  for (const present of ['ui/panel.html', 'ui/panel.css', 'ui/panel.js', 'ui/settings.html', 'ui/settings.js']) {
+    assert.equal(fs.existsSync(path.join(PLUGIN_DIR, present)), true, `Required UI file ${present} must exist`);
+  }
 
-  // 2. Zero URL direct bar & zero external-link viewer fallback across built-in MCP Apps views
-  const wbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/workbench.html'), 'utf8');
+  // 2. Zero URL direct bar & zero external-link viewer fallback across panel & built-in MCP Apps views
+  const panelHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.html'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/panel.js'), 'utf8');
   const qbHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/quick-browser.html'), 'utf8');
   const liveHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui/desktop-live.html'), 'utf8');
-  assert.doesNotMatch(wbHtml, /网址直达|urlForm|urlInput|openLink/, 'workbench.html must have no URL direct bar and no external openLink popup');
-  assert.doesNotMatch(qbHtml, /网址直达|urlForm|urlInput|openLink/, 'quick-browser.html must have no URL direct bar and no external openLink popup');
+  assert.doesNotMatch(panelHtml, /网址直达|urlForm|urlInput|openLink/, 'panel.html must have no URL direct bar and no external openLink popup');
+  assert.doesNotMatch(panelJs, /网址直达|urlForm|urlInput|openLink/, 'panel.js must have no URL direct bar and no external openLink popup');
+  assert.doesNotMatch(qbHtml, /网址直达|urlForm|urlInput|openLink|workbenchBtn/, 'quick-browser.html must have no URL direct bar, no external openLink popup, and no removed workbench button');
   assert.doesNotMatch(liveHtml, /openExtBtn|openLink/, 'desktop-live.html must not fall back to external link popup');
-  assert.match(wbHtml, /cindy\.ui\.open/);
   assert.match(qbHtml, /cindy\.ui\.open/);
   assert.match(liveHtml, /inputReqId/);
 
@@ -21071,4 +21011,413 @@ test('v0.6.0 Unified built-in views: legacy panel/mainView & URL direct bars rem
   assert.ok(downStops >= 1);
   assert.equal(hWb.previewCalls.length, 0, 'Empty-state workbench actions MUST NEVER invoke legacy cindy.preview');
   assert.equal(hWbCfg.previewCalls.length, 0, 'Workbench actions with openViewer:false MUST NEVER invoke legacy cindy.preview');
+});
+
+
+// ---------------------------------------------------------------------------
+// v0.6.0 Right-Side Panel Upgrades: CPU-Adaptive FPS, 10-Char Multi-Host
+// Naming, Statusbar Auto Online Dots, Host-Filtered Multi-AI & Independent Voice
+// ---------------------------------------------------------------------------
+
+test('v0.6.0 Right-side panel RPCs: 10-char rename, per-profile CPU-matched FPS + live POST /fps, statusbar auto-dot, theme pref, and single-canvas profile binding', async () => {
+  const fpsPosts = [];
+  const h = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'cnb-main',
+      panel_theme: 'auto',
+      statusbar_auto_dot: true,
+      profiles: [
+        { id: 'cnb-main', label: '主力云机', backend: 'cnb', repo: 'acme/main', branch: 'main', cpus: 4, resolution: '1920x1080', fpsMode: 'auto' },
+        { id: 'gh-overseas', label: '海外机', backend: 'github', repo: 'octo/overseas', branch: 'main', cpus: 2, resolution: '1920x1080', fpsMode: 'auto' },
+      ],
+    },
+    secretsInitial: [
+      { key: 'cnb_token', saved: true },
+      { key: 'cnb_git_token', saved: true },
+      { key: 'github_token', saved: true },
+      { key: 'clouddive_api_token', saved: true },
+    ],
+    nodeHandler: async (req) => {
+      if (req.method === 'cnb/patch_spec') return { ok: true, result: { updated: true, changes: ['cpus'] } };
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      const u = String(req.url || '');
+      const m = req.method || 'GET';
+      if (u === 'https://api.cnb.cool/acme/main') return { ok: true, status: 200, body: JSON.stringify({ id: 'id-m', path: 'acme/main', visibility_level: 'Private', default_branch: 'main' }) };
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-fps-1', slug: 'acme/main', branch: 'main', status: 'running', business_id: 'biz-fps-1' }] }) };
+      }
+      if (u === 'https://api.github.com/repos/octo/overseas') return { ok: true, status: 200, body: JSON.stringify({ id: 901, full_name: 'octo/overseas', private: true, default_branch: 'main' }) };
+      if (u.startsWith('https://api.github.com/repos/octo/overseas/codespaces')) {
+        return { ok: true, status: 200, body: JSON.stringify({ total_count: 0, codespaces: [] }) };
+      }
+      if (u === 'https://biz-fps-1-18866.cnb.run/health') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, resolution: '1920x1080', cpus: 4, fps: 30, fpsMode: 'auto' }) };
+      }
+      if (u === 'https://biz-fps-1-18866.cnb.run/status') {
+        return { ok: true, status: 200, body: JSON.stringify({ cpus: 4, autoOverlay: true, runtimeMode: { mode: 'hybrid', modeBootId: 'fb1', modeEpoch: 1 } }) };
+      }
+      if (u === 'https://biz-fps-1-18866.cnb.run/viewer-ticket') {
+        return { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=tk-fps-1' }) };
+      }
+      if (u === 'https://biz-fps-1-18866.cnb.run/fps' && m === 'POST') {
+        const body = JSON.parse(req.body || '{}');
+        fpsPosts.push(body);
+        const rawFps = body.fpsMode ?? body.fps;
+        const eff = rawFps === 'auto' ? 30 : Number(rawFps);
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, fps: eff, fpsMode: rawFps, autoFps: 30 }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const rpc = (method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v060-pnl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) {
+          ch.close();
+          resolve(ev.data);
+        }
+      };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // 1. ui/list_statuses returns per-profile CPU-adaptive FPS & syncs green online dot on Cindy statusbar
+  const listRes = await rpc('ui/list_statuses', {});
+  assert.equal(listRes.ok, true);
+  assert.equal(listRes.result.onlineCount, 1);
+  const cnbRow = listRes.result.profiles.find((p) => p.id === 'cnb-main');
+  const ghRow = listRes.result.profiles.find((p) => p.id === 'gh-overseas');
+  assert.equal(cnbRow.autoFps, 30, '4C 1080p must auto-match 30fps');
+  assert.equal(cnbRow.effectiveFps, 30);
+  assert.equal(ghRow.autoFps, 20, '2C 1080p must auto-match 20fps');
+  assert.equal(ghRow.effectiveFps, 20);
+  const sbUpdate = [...h.uiUpdates].reverse().find((u) => u.id === 'statusbar-browser');
+  assert.ok(sbUpdate?.state?.title, 'Statusbar must receive auto online dot update');
+  assert.match(sbUpdate.state.title, /🟢/, 'Online statusbar must display green dot');
+
+  // 2. Rename validation: reject empty, >10 chars, duplicate; accept <=10 chars & sync statusbar
+  const emptyName = await rpc('ui/mutate_profiles', { action: 'rename', profileId: 'cnb-main', label: '   ' });
+  assert.equal(emptyName.ok, false);
+  assert.equal(emptyName.errorCode, 'INVALID_ARGUMENT');
+
+  const tooLong = await rpc('ui/mutate_profiles', { action: 'rename', profileId: 'cnb-main', label: '一二三四五六七八九十超' });
+  assert.equal(tooLong.ok, false);
+  assert.equal(tooLong.errorCode, 'NAME_TOO_LONG');
+
+  const dupName = await rpc('ui/mutate_profiles', { action: 'rename', profileId: 'cnb-main', label: '海外机' });
+  assert.equal(dupName.ok, false);
+  assert.equal(dupName.errorCode, 'DUPLICATE_LABEL');
+
+  const okRename = await rpc('ui/mutate_profiles', { action: 'rename', profileId: 'cnb-main', label: '小温开发主机10字内' });
+  assert.equal(okRename.ok, true);
+  const renamedEntry = okRename.result.profiles.find((p) => p.id === 'cnb-main');
+  assert.equal(renamedEntry.label, '小温开发主机10字内');
+  const sbAfterRename = [...h.uiUpdates].reverse().find((u) => u.id === 'statusbar-browser');
+  assert.match(sbAfterRename.state.title, /小温开发主机10字内/);
+
+  // 3. Per-profile live FPS switching via ui/update_spec pushes POST /fps and persists fpsMode
+  const fpsRes = await rpc('ui/update_spec', { profile: 'cnb-main', fpsMode: 60 });
+  assert.equal(fpsRes.ok, true);
+  assert.equal(fpsRes.result.fpsMode, 60);
+  assert.equal(fpsRes.result.liveFpsSwitched, true);
+  assert.equal(fpsPosts.length, 1);
+  assert.deepEqual(fpsPosts[0], { fpsMode: 60 });
+
+  // 4. panel_theme & statusbar_auto_dot preferences persist cleanly
+  const prefRes = await rpc('ui/update_preferences', { panel_theme: 'dark', statusbar_auto_dot: false });
+  assert.equal(prefRes.ok, true);
+  const listAfterPref = await rpc('ui/list_statuses', {});
+  assert.equal(listAfterPref.result.panelTheme, 'dark');
+  assert.equal(listAfterPref.result.statusbarAutoDot, false);
+  const sbNoDot = [...h.uiUpdates].reverse().find((u) => u.id === 'statusbar-browser');
+  assert.doesNotMatch(sbNoDot.state.title, /🟢|⚪/, 'Disabling statusbar_auto_dot must omit status dot');
+
+  // 5. ui/bind_desktop_profile binds single desktop-live canvas to selected host
+  const bindRes = await rpc('ui/bind_desktop_profile', { profileId: 'cnb-main' });
+  assert.equal(bindRes.ok, true);
+  assert.equal(bindRes.result.boundDesktopProfileId, 'cnb-main');
+  const ensureRes = await h.callTool('clouddive_ui_action', { action: 'ensure_live' });
+  const ensurePayload = JSON.parse(ensureRes.resMsg.result.content[0].text);
+  assert.equal(ensurePayload.ok, true);
+  assert.equal(ensurePayload.profile, 'cnb-main');
+  assert.match(ensurePayload.viewerUrl, /ticket=tk-fps-1/);
+});
+
+test('v0.6.0 Host-aware multi-AI filtering, custom OpenAI providers, independent Live Voice RPCs, and real worker encrypted vault + local HTTP/WS probes', async () => {
+  // Part A: Plugin Brain multi-AI filtering (CNB vs GitHub), zero plaintext in /kv, and independent Live Voice
+  const storedModelKeys = new Map();
+  const storedLiveKeys = new Map();
+  const pushCalls = [];
+  const cloudTestBodies = [];
+
+  const hAi = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'cnb-p',
+      profiles: [
+        { id: 'cnb-p', label: 'CNB主力', backend: 'cnb', repo: 'acme/cnb-p', branch: 'main', cpus: 4, resolution: '1920x1080' },
+        { id: 'gh-p', label: 'GH海外', backend: 'github', repo: 'octo/gh-p', branch: 'main', cpus: 4, resolution: '1920x1080' },
+      ],
+    },
+    secretsInitial: [
+      { key: 'cnb_token', saved: true },
+      { key: 'github_token', saved: true },
+      { key: 'clouddive_api_token', saved: true },
+    ],
+    nodeHandler: async (req) => {
+      if (req.method === 'vault/set_model_key') {
+        storedModelKeys.set(req.params.id, { provider: req.params.provider, baseUrl: req.params.baseUrl, apiKey: req.params.apiKey });
+        return { ok: true, result: { ok: true, mask: 'sk-****9999' } };
+      }
+      if (req.method === 'vault/delete_model_key') {
+        storedModelKeys.delete(req.params.id);
+        return { ok: true, result: { ok: true } };
+      }
+      if (req.method === 'vault/list_model_keys') {
+        const keys = {};
+        for (const id of req.params.ids || []) {
+          keys[id] = { configured: storedModelKeys.has(id), mask: storedModelKeys.has(id) ? 'sk-****9999' : '' };
+        }
+        return { ok: true, result: { ok: true, keys } };
+      }
+      if (req.method === 'vault/push_model_config') {
+        pushCalls.push({ kind: 'model', params: req.params });
+        return { ok: true, result: { ok: true } };
+      }
+      if (req.method === 'vault/set_live_key') {
+        storedLiveKeys.set(req.params.provider, { wsUrl: req.params.wsUrl, apiKey: req.params.apiKey });
+        return { ok: true, result: { ok: true, mask: 'lv-****8888' } };
+      }
+      if (req.method === 'vault/clear_live_key') {
+        storedLiveKeys.delete(req.params.provider);
+        return { ok: true, result: { ok: true } };
+      }
+      if (req.method === 'vault/live_key_status') {
+        const providers = {};
+        for (const [k] of storedLiveKeys.entries()) providers[k] = { configured: true, mask: 'lv-****8888' };
+        return { ok: true, result: { ok: true, providers } };
+      }
+      if (req.method === 'vault/push_live_config') {
+        pushCalls.push({ kind: 'live', params: req.params });
+        return { ok: true, result: { ok: true } };
+      }
+      if (req.method === 'ai/test_chat') {
+        return { ok: true, result: { ok: true, latencyMs: 42, models: ['deepseek-chat', 'deepseek-reasoner'], message: '校验通过（42ms）' } };
+      }
+      if (req.method === 'ai/test_live') {
+        return { ok: true, result: { ok: true, latencyMs: 68, provider: req.params.provider, message: '语音握手成功（68ms）' } };
+      }
+      return { ok: true, result: {} };
+    },
+    fetchHandler: async (req) => {
+      const u = String(req.url || '');
+      if (u === 'https://api.cnb.cool/acme/cnb-p') return { ok: true, status: 200, body: JSON.stringify({ id: 'c1', path: 'acme/cnb-p', visibility_level: 'Private', default_branch: 'main' }) };
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-ai-1', slug: 'acme/cnb-p', branch: 'main', status: 'running', business_id: 'biz-ai-1' }] }) };
+      }
+      if (u === 'https://biz-ai-1-18866.cnb.run/viewer-ticket') {
+        return { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=tk-ai-1' }) };
+      }
+      if (u === 'https://biz-ai-1-18866.cnb.run/chat/test') {
+        cloudTestBodies.push(JSON.parse(req.body || '{}'));
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, latencyMs: 25, models: ['qwen-plus'], message: '云端校验通过' }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  const rpcAi = (method, params) =>
+    new Promise((resolve) => {
+      const ch = new hAi.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `v060-ai-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) {
+          ch.close();
+          resolve(ev.data);
+        }
+      };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  // A1. On CNB host with 0 external models -> cnb-default (hy4-flash) is available & active!
+  const cnbModels0 = await rpcAi('ui/models_state', { profile: 'cnb-p' });
+  assert.equal(cnbModels0.ok, true);
+  assert.equal(cnbModels0.result.availableModels.length, 1);
+  assert.equal(cnbModels0.result.availableModels[0].id, 'cnb-default');
+  assert.equal(cnbModels0.result.effectiveModel.model, 'hy4-flash');
+
+  // A2. On GitHub host with 0 external models -> cnb-default filtered into unavailableModels, effectiveModel=null cleanly!
+  const ghModels0 = await rpcAi('ui/models_state', { profile: 'gh-p' });
+  assert.equal(ghModels0.ok, true);
+  assert.equal(ghModels0.result.availableModels.length, 0);
+  assert.equal(ghModels0.result.unavailableModels.length, 1);
+  assert.equal(ghModels0.result.unavailableModels[0].id, 'cnb-default');
+  assert.equal(ghModels0.result.effectiveModel, null);
+
+  // A3. Selecting cnb-default on GitHub host is explicitly refused
+  const badSel = await rpcAi('ui/select_chat_model', { id: 'cnb-default', profile: 'gh-p' });
+  assert.equal(badSel.ok, false);
+  assert.equal(badSel.errorCode, 'MODEL_UNAVAILABLE_ON_HOST');
+
+  // A4. Add custom OpenAI-compatible provider -> stores key in worker vault, ZERO plaintext in /kv, hot-pushes to running CNB host!
+  const secretChatKey = 'sk-super-secret-custom-9999';
+  const saveMod = await rpcAi('ui/save_chat_model', {
+    profile: 'cnb-p',
+    provider: 'custom',
+    label: '硅基流动',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'Qwen/Qwen2.5-72B-Instruct',
+    apiKey: secretChatKey,
+    setActive: true,
+  });
+  assert.equal(saveMod.ok, true);
+  assert.equal(saveMod.result.hotPushed, true);
+  assert.ok(storedModelKeys.has(saveMod.result.id));
+  assert.equal(JSON.stringify(hAi.getKv()).includes(secretChatKey), false, 'API key MUST NEVER leak into /kv');
+  assert.ok(pushCalls.some((c) => c.kind === 'model' && c.params.modelEntryId === saveMod.result.id));
+
+  // A5. Now GitHub host automatically exposes & selects the newly saved custom provider while keeping CNB built-in filtered out!
+  const ghModels1 = await rpcAi('ui/models_state', { profile: 'gh-p' });
+  assert.equal(ghModels1.result.availableModels.length, 1);
+  assert.equal(ghModels1.result.availableModels[0].id, saveMod.result.id);
+  assert.equal(ghModels1.result.effectiveModel.id, saveMod.result.id);
+
+  // A6. Test Chat model locally via worker fallback & delete model cleanly
+  const testChatRes = await rpcAi('ui/test_chat_model', {
+    profile: 'gh-p',
+    provider: 'deepseek',
+    apiKey: 'sk-test-probe',
+    model: 'deepseek-chat',
+  });
+  assert.equal(testChatRes.ok, true);
+  assert.equal(testChatRes.result.via, 'local');
+
+  // A7. Decoupled Live Voice works independently of CNB default text model -> stores key in worker vault, probes WS, hot-pushes to running host!
+  const secretVoiceKey = 'lv-independent-voice-8888';
+  const saveVoice = await rpcAi('ui/save_live_voice', {
+    profile: 'cnb-p',
+    enabled: true,
+    provider: 'qwen',
+    label: '千问 Qwen-Omni',
+    model: 'qwen-omni-turbo-realtime',
+    voice: 'Chelsie',
+    reuseChatKey: false,
+    apiKey: secretVoiceKey,
+  });
+  assert.equal(saveVoice.ok, true);
+  assert.equal(saveVoice.result.hotPushed, true);
+  assert.equal(JSON.stringify(hAi.getKv()).includes(secretVoiceKey), false, 'Live voice key MUST NEVER leak into /kv');
+  assert.ok(pushCalls.some((c) => c.kind === 'live' && c.params.provider === 'qwen' && c.params.enabled === true));
+
+  const testVoice = await rpcAi('ui/test_live_voice', { provider: 'qwen', model: 'qwen-omni-turbo-realtime', voice: 'Chelsie' });
+  assert.equal(testVoice.ok, true);
+  assert.equal(testVoice.result.ok, true);
+
+  const clrVoice = await rpcAi('ui/clear_live_voice_key', { provider: 'qwen' });
+  assert.equal(clrVoice.ok, true);
+  assert.equal(storedLiveKeys.has('qwen'), false);
+
+  const delMod = await rpcAi('ui/delete_chat_model', { id: saveMod.result.id });
+  assert.equal(delMod.ok, true);
+  assert.equal(storedModelKeys.has(saveMod.result.id), false);
+
+  // Part B: Real worker.cjs encrypted model/voice key storage + real local HTTP /models & RFC6455 WS probes
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v060-ai-worker-'));
+  const chatSrv = http.createServer((req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth !== 'Bearer sk-real-worker-key-1234') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'Invalid key sk-bad-secret-leak' } }));
+      return;
+    }
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'custom-fast-1' }, { id: 'custom-vl-2' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  const wsSrv = http.createServer((_req, res) => { res.writeHead(426); res.end(); });
+  wsSrv.on('upgrade', (req, socket) => {
+    const auth = req.headers.authorization || '';
+    if (auth !== 'Bearer lv-real-ws-key-5678') {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const key = req.headers['sec-websocket-key'] || '';
+    const crypto = require('node:crypto');
+    const accept = crypto.createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    const payload = Buffer.from(JSON.stringify({ type: 'session.created' }), 'utf8');
+    const wsFrame = Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.write(wsFrame);
+  });
+
+  try {
+    await new Promise((r) => chatSrv.listen(0, '127.0.0.1', r));
+    await new Promise((r) => wsSrv.listen(0, '127.0.0.1', r));
+    const chatPort = chatSrv.address().port;
+    const wsPort = wsSrv.address().port;
+    const baseUrl = `http://127.0.0.1:${chatPort}/v1`;
+    const wsUrl = `ws://127.0.0.1:${wsPort}/v1/realtime`;
+
+    // B1. Store & read model key encrypted in worker vault (with Bearer prefix stripped!)
+    const setK = await workerMod.opVaultSetModelKey(
+      { id: 'custom-local', provider: 'custom', baseUrl, apiKey: 'Bearer sk-real-worker-key-1234', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    assert.equal(setK.ok, true);
+    assert.match(setK.mask, /\*\*\*\*/);
+    const listK = await workerMod.opVaultListModelKeys({ ids: ['custom-local'], _testPluginHome: tmpHome }, { isDirectCall: true });
+    assert.equal(listK.keys['custom-local'].configured, true);
+
+    // B2. Probe using stored encrypted modelEntryId -> pulls model list cleanly!
+    const probeOk = await workerMod.opAiTestChat(
+      { provider: 'custom', baseUrl, modelEntryId: 'custom-local', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    assert.equal(probeOk.ok, true);
+    assert.deepEqual(probeOk.models, ['custom-fast-1', 'custom-vl-2']);
+
+    // B3. Probe with wrong key -> 401 INVALID_API_KEY and redacts secret from error message!
+    const probeBad = await workerMod.opAiTestChat(
+      { provider: 'custom', baseUrl, apiKey: 'sk-bad-secret-leak', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    assert.equal(probeBad.ok, false);
+    assert.equal(probeBad.errorCode, 'INVALID_API_KEY');
+    assert.equal(JSON.stringify(probeBad).includes('sk-bad-secret-leak'), false, 'Failed probe must redact API key');
+
+    // B4. Store independent Live Voice key & run real RFC6455 zero-audio WS handshake probe!
+    const setLv = await workerMod.opVaultSetLiveKey(
+      { provider: 'custom', wsUrl, apiKey: 'Bearer lv-real-ws-key-5678', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    assert.equal(setLv.ok, true);
+    const wsOk = await workerMod.opAiTestLive(
+      { provider: 'custom', wsUrl, _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    assert.equal(wsOk.ok, true);
+
+    const wsBad = await workerMod.opAiTestLive(
+      { provider: 'custom', wsUrl, apiKey: 'wrong-ws-key', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    assert.equal(wsBad.ok, false);
+    assert.equal(wsBad.errorCode, 'INVALID_API_KEY');
+  } finally {
+    chatSrv.close();
+    wsSrv.close();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

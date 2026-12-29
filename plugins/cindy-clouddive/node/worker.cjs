@@ -24,9 +24,11 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
+const tls = require('node:tls');
 const vaultProvider = require('./vault-provider.cjs');
 
 const PLUGIN_VERSION_DEFAULT = '0.6.0';
@@ -3458,6 +3460,26 @@ async function handleRpcMethod(method, params, cindyMeta = null, rpcContext = nu
     }
     case 'vault/push_chat_config':
       return opVaultPushChatConfig(params || {}, { _rpcContext: rpcContext });
+    case 'vault/set_model_key':
+      return opVaultSetModelKey(params || {}, rpcContext);
+    case 'vault/delete_model_key':
+      return opVaultDeleteModelKey(params || {}, rpcContext);
+    case 'vault/list_model_keys':
+      return opVaultListModelKeys(params || {}, rpcContext);
+    case 'vault/push_model_config':
+      return opVaultPushModelConfig(params || {}, { _rpcContext: rpcContext });
+    case 'vault/set_live_key':
+      return opVaultSetLiveKey(params || {}, rpcContext);
+    case 'vault/clear_live_key':
+      return opVaultClearLiveKey(params || {}, rpcContext);
+    case 'vault/live_key_status':
+      return opVaultLiveKeyStatus(params || {}, rpcContext);
+    case 'vault/push_live_config':
+      return opVaultPushLiveConfig(params || {}, { _rpcContext: rpcContext });
+    case 'ai/test_chat':
+      return opAiTestChat(params || {}, rpcContext);
+    case 'ai/test_live':
+      return opAiTestLive(params || {}, rpcContext);
     case 'vault/proxy_fetch':
       return opVaultProxyFetch(params || {}, { _rpcContext: rpcContext });
     case 'local/scan_clouddive_home':
@@ -3869,6 +3891,793 @@ function startServer() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Multi-Model Encrypted Key Vault, Independent Live Voice Vault & Offline Probes
+// ---------------------------------------------------------------------------
+
+const LIVE_PROVIDERS_SET = new Set(['qwen', 'glm', 'gemini', 'openai', 'custom']);
+const LIVE_DEFAULT_MODELS = {
+  qwen: 'qwen-omni-turbo-realtime',
+  glm: 'glm-realtime',
+  gemini: 'gemini-4-live',
+  openai: 'gpt-realtime',
+  custom: 'gpt-realtime',
+};
+const LIVE_DEFAULT_VOICES = {
+  qwen: 'Chelsie',
+  glm: 'tongtong',
+  gemini: 'Aoede',
+  openai: 'alloy',
+  custom: 'alloy',
+};
+const LIVE_OFFICIAL_WS_URLS = {
+  qwen: 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime',
+  glm: 'wss://open.bigmodel.cn/api/paas/v4/realtime',
+  gemini: 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+  openai: 'wss://api.openai.com/v1/realtime',
+};
+
+function sanitizeModelEntryId(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  if (!s) throw makeCodedError('INVALID_ARGUMENT', 'Invalid model entry id.');
+  return s;
+}
+
+function maskSecretShort(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.length <= 4) return '****';
+  if (s.length <= 8) return `****${s.slice(-2)}`;
+  return `****${s.slice(-4)}`;
+}
+
+function stripBearerToken(raw) {
+  const s = String(raw || '').trim();
+  return /^bearer\s+/i.test(s) ? s.replace(/^bearer\s+/i, '').trim() : s;
+}
+
+function validateSafeWsUrl(raw, { allowEmpty = false } = {}) {
+  const s = String(raw || '').trim();
+  if (!s) {
+    if (allowEmpty) return '';
+    throw makeCodedError('INVALID_WS_URL', '自定义实时语音需要填写 wss:// 地址。');
+  }
+  if (/[\r\n\x00-\x1f\x7f\s]/.test(s) || s.length > 512) {
+    throw makeCodedError('INVALID_WS_URL', 'WebSocket 地址包含非法字符或过长。');
+  }
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    throw makeCodedError('INVALID_WS_URL', 'WebSocket 地址格式无效，需以 wss:// 开头。');
+  }
+  const loopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '::1';
+  if (u.protocol !== 'wss:' && !(u.protocol === 'ws:' && loopback)) {
+    throw makeCodedError('INVALID_WS_URL', '实时语音地址必须使用 wss://（仅本机允许 ws://）。');
+  }
+  return u.toString();
+}
+
+async function resolveGatewayPushAuth(params, pluginHome) {
+  const gatewayRaw = String(params?.baseUrl || params?.gatewayUrl || params?.url || '').trim();
+  const { parsed, host, backend } = assertAllowedProxyUrl(gatewayRaw);
+  if (backend !== 'gateway') {
+    throw makeCodedError('PROXY_HOST_FORBIDDEN', `SECURITY REFUSAL: only CloudDive gateway hosts are allowed; refused '${host}'.`);
+  }
+  const rawGatewayScope = String(params?.vaultScope || '').trim();
+  const isIsolatedGateway = Boolean(rawGatewayScope && rawGatewayScope !== vaultProvider.DEFAULT_VAULT_SCOPE);
+  const gatewayScope = isIsolatedGateway
+    ? vaultProvider.validateVaultScope(rawGatewayScope, { allowDefault: false })
+    : vaultProvider.DEFAULT_VAULT_SCOPE;
+
+  let gatewayToken = '';
+  let viewerTicket = '';
+  const authHeaders = {};
+  let isIsolated = false;
+  if (isIsolatedGateway) {
+    const gwProv = vaultProvider.createVaultProvider({ pluginHome, scope: gatewayScope });
+    gatewayToken = (await gwProv.getSecret('clouddive_api_token')) || '';
+    if (!gatewayToken) {
+      throw makeCodedError('VAULT_SECRET_MISSING', `Isolated vault scope '${gatewayScope}' is missing 'clouddive_api_token' for ${host}.`, -32011);
+    }
+    authHeaders.Authorization = `Bearer ${gatewayToken}`;
+    isIsolated = true;
+  } else {
+    viewerTicket = String(params?.viewerTicket || '').trim();
+    if (!viewerTicket || /[\r\n\0\s]/.test(viewerTicket)) {
+      throw makeCodedError('VIEWER_TICKET_REQUIRED', 'Missing or invalid viewerTicket for gateway push.');
+    }
+    authHeaders['X-CloudDive-Ticket'] = viewerTicket;
+  }
+  return { parsed, host, authHeaders, isIsolated, gatewayToken, viewerTicket };
+}
+
+const AI_MODEL_KEYS_MAP_SECRET = 'ai_model_keys_map';
+const LIVE_VOICE_KEYS_MAP_SECRET = 'live_voice_keys_map';
+
+function openLocalAiVault(pluginHome, { autoInit = false } = {}) {
+  const resolved = vaultProvider.resolveChatKeyVaultProvider({
+    pluginHome,
+    scope: vaultProvider.DEFAULT_VAULT_SCOPE,
+    autoInitMasterKey: Boolean(autoInit),
+  });
+  return resolved?.provider || null;
+}
+
+async function readSecretJsonMap(vp, secretKey) {
+  if (!vp) return {};
+  const raw = await vp.getSecret(secretKey).catch(() => '');
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return {};
+}
+
+async function opVaultSetModelKey(params, rpcContext) {
+  const id = sanitizeModelEntryId(params?.id);
+  const provider = String(params?.provider || 'custom').trim().toLowerCase();
+  if (!ALLOWED_CHAT_PROVIDERS.has(provider)) {
+    throw makeCodedError('CHAT_INVALID_PROVIDER', `Unsupported AI provider '${provider}'.`);
+  }
+  const apiKey = stripBearerToken(params?.apiKey ?? params?.value);
+  if (!apiKey || /[\r\n\0]/.test(apiKey) || apiKey.length > 512) {
+    throw makeCodedError('INVALID_ARGUMENT', 'API Key 不能为空或包含换行字符。');
+  }
+  const baseUrlRaw = String(params?.baseUrl || '').trim();
+  const baseUrl = provider === 'cnb'
+    ? ''
+    : baseUrlRaw
+      ? vaultProvider.validateStrictAiBaseUrl(baseUrlRaw, { allowEmpty: false })
+      : (provider === 'custom' ? '' : vaultProvider.resolveDefaultProviderBaseUrl(provider));
+  if (provider === 'custom' && !baseUrl) {
+    throw makeCodedError('CUSTOM_BASE_URL_REQUIRED', '自定义提供商必须填写合法的 https:// Base URL。');
+  }
+  const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+  const vp = openLocalAiVault(pluginHome, { autoInit: true });
+  const map = await readSecretJsonMap(vp, AI_MODEL_KEYS_MAP_SECRET);
+  map[id] = { apiKey, provider, baseUrl, updatedAt: Date.now() };
+  await vp.setSecret(AI_MODEL_KEYS_MAP_SECRET, JSON.stringify(map));
+  return { ok: true, id, provider, configured: true, mask: maskSecretShort(apiKey) };
+}
+
+async function opVaultDeleteModelKey(params, rpcContext) {
+  const id = sanitizeModelEntryId(params?.id);
+  const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+  const vp = openLocalAiVault(pluginHome, { autoInit: false });
+  if (vp) {
+    const map = await readSecretJsonMap(vp, AI_MODEL_KEYS_MAP_SECRET);
+    if (Object.prototype.hasOwnProperty.call(map, id)) {
+      delete map[id];
+      await vp.setSecret(AI_MODEL_KEYS_MAP_SECRET, JSON.stringify(map)).catch(() => {});
+    }
+  }
+  return { ok: true, id, deleted: true };
+}
+
+async function readStoredModelKeyRecord(vp, id) {
+  if (!vp) return null;
+  const map = await readSecretJsonMap(vp, AI_MODEL_KEYS_MAP_SECRET);
+  const rec = map && Object.prototype.hasOwnProperty.call(map, id) ? map[id] : null;
+  if (rec && typeof rec === 'object' && typeof rec.apiKey === 'string' && rec.apiKey.trim()) {
+    return rec;
+  }
+  return null;
+}
+
+async function opVaultListModelKeys(params, rpcContext) {
+  const ids = Array.isArray(params?.ids) ? params.ids : [];
+  const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+  const vp = openLocalAiVault(pluginHome, { autoInit: false });
+  const keys = {};
+  for (const rawId of ids.slice(0, 64)) {
+    let id;
+    try { id = sanitizeModelEntryId(rawId); } catch { continue; }
+    const rec = await readStoredModelKeyRecord(vp, id);
+    keys[id] = rec ? { configured: true, mask: maskSecretShort(rec.apiKey), provider: rec.provider || '' } : { configured: false, mask: '' };
+  }
+  return { ok: true, keys };
+}
+
+async function opVaultPushModelConfig(params, { _transportFn = null, _pluginHome = undefined, _rpcContext = null } = {}) {
+  const pluginHome = _pluginHome !== undefined ? _pluginHome : readTestOverride(params, '_testPluginHome', undefined, _rpcContext);
+  const gw = await resolveGatewayPushAuth(params, pluginHome);
+  const provider = String(params?.provider || 'cnb').trim().toLowerCase();
+  if (!ALLOWED_CHAT_PROVIDERS.has(provider)) {
+    throw makeCodedError('CHAT_INVALID_PROVIDER', `Unsupported AI provider '${provider}'.`);
+  }
+  const model = validateSingleLine(String(params?.model || '').trim(), 'model', { allowEmpty: true });
+  const visionModel = validateSingleLine(String(params?.visionModel || '').trim(), 'visionModel', { allowEmpty: true });
+  let modelBaseUrl = '';
+  let chatApiKey = '';
+  if (provider !== 'cnb') {
+    const rawBase = String(params?.modelBaseUrl || params?.aiBaseUrl || '').trim();
+    modelBaseUrl = provider === 'custom'
+      ? vaultProvider.validateStrictAiBaseUrl(rawBase, { allowEmpty: false, emptyErrorCode: 'CUSTOM_BASE_URL_REQUIRED' })
+      : rawBase
+        ? vaultProvider.validateStrictAiBaseUrl(rawBase, { allowEmpty: false })
+        : vaultProvider.resolveDefaultProviderBaseUrl(provider);
+    if (params?.modelEntryId) {
+      const vp = openLocalAiVault(pluginHome, { autoInit: false });
+      const rec = await readStoredModelKeyRecord(vp, sanitizeModelEntryId(params.modelEntryId));
+      if (rec?.apiKey) {
+        const recBaseNorm = rec.baseUrl ? vaultProvider.normalizeOriginBaseUrl(rec.baseUrl) : '';
+        const tgtBaseNorm = vaultProvider.normalizeOriginBaseUrl(modelBaseUrl);
+        if (recBaseNorm && tgtBaseNorm && recBaseNorm !== tgtBaseNorm) {
+          throw makeCodedError('CHAT_KEY_ORIGIN_MISMATCH', 'Saved model key baseUrl does not match target baseUrl.');
+        }
+        chatApiKey = rec.apiKey;
+      }
+    }
+    if (!chatApiKey && provider !== 'custom') {
+      throw makeCodedError('CHAT_API_KEY_MISSING', `Missing saved API key for model '${params?.modelEntryId || provider}'.`, -32012);
+    }
+  }
+  const payload = {
+    provider,
+    ...(provider !== 'cnb' && modelBaseUrl ? { baseUrl: modelBaseUrl } : {}),
+    ...(model ? { model } : {}),
+    ...(visionModel ? { visionModel } : {}),
+    ...(provider !== 'cnb' && chatApiKey ? { apiKey: chatApiKey } : {}),
+    persistMode: 'memory',
+    managedByHost: true,
+  };
+  const bodyStr = JSON.stringify(payload);
+  const endpointPath = gw.isIsolated ? '/chat/config' : '/viewer/chat/config';
+  const targetUrl = new URL(endpointPath, gw.parsed.origin).toString();
+  const transport = _transportFn || defaultHttpsProxyTransport;
+  const secrets = [gw.gatewayToken, gw.viewerTicket, chatApiKey].filter(Boolean);
+  let resp;
+  try {
+    resp = await transport({
+      url: targetUrl,
+      method: 'POST',
+      headers: { ...gw.authHeaders, 'Content-Type': 'application/json', Accept: 'application/json', 'Content-Length': String(Buffer.byteLength(bodyStr, 'utf8')) },
+      body: bodyStr,
+      timeoutMs: Math.max(2000, Math.min(30_000, Number(params?.timeoutMs) || 15_000)),
+    });
+  } catch (err) {
+    throw makeCodedError(err?.code || 'PUSH_CHAT_FAILED', sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets));
+  }
+  let parsedBody = null;
+  try { parsedBody = JSON.parse(resp.body || '{}'); } catch {}
+  return {
+    ok: resp.status >= 200 && resp.status < 300 && parsedBody?.ok !== false,
+    status: resp.status,
+    provider,
+    model: parsedBody?.config?.model || model,
+    error: resp.status >= 200 && resp.status < 300 ? '' : sanitizeSecretText(parsedBody?.error || resp.body || `HTTP ${resp.status}`, secrets).slice(0, 240),
+  };
+}
+
+async function opVaultSetLiveKey(params, rpcContext) {
+  const provider = String(params?.provider || 'qwen').trim().toLowerCase();
+  if (!LIVE_PROVIDERS_SET.has(provider)) {
+    throw makeCodedError('INVALID_ARGUMENT', `Unsupported live voice provider '${provider}'.`);
+  }
+  const apiKey = stripBearerToken(params?.apiKey ?? params?.value);
+  if (!apiKey || /[\r\n\0]/.test(apiKey) || apiKey.length > 512) {
+    throw makeCodedError('INVALID_ARGUMENT', '语音 API Key 不能为空或包含换行字符。');
+  }
+  const wsUrl = validateSafeWsUrl(params?.wsUrl || '', { allowEmpty: provider !== 'custom' });
+  const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+  const vp = openLocalAiVault(pluginHome, { autoInit: true });
+  const map = await readSecretJsonMap(vp, LIVE_VOICE_KEYS_MAP_SECRET);
+  map[provider] = { apiKey, provider, wsUrl, updatedAt: Date.now() };
+  await vp.setSecret(LIVE_VOICE_KEYS_MAP_SECRET, JSON.stringify(map));
+  return { ok: true, provider, configured: true, mask: maskSecretShort(apiKey) };
+}
+
+async function opVaultClearLiveKey(params, rpcContext) {
+  const provider = String(params?.provider || 'qwen').trim().toLowerCase();
+  if (!LIVE_PROVIDERS_SET.has(provider)) {
+    throw makeCodedError('INVALID_ARGUMENT', `Unsupported live voice provider '${provider}'.`);
+  }
+  const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+  const vp = openLocalAiVault(pluginHome, { autoInit: false });
+  if (vp) {
+    const map = await readSecretJsonMap(vp, LIVE_VOICE_KEYS_MAP_SECRET);
+    if (Object.prototype.hasOwnProperty.call(map, provider)) {
+      delete map[provider];
+      await vp.setSecret(LIVE_VOICE_KEYS_MAP_SECRET, JSON.stringify(map)).catch(() => {});
+    }
+  }
+  return { ok: true, provider, cleared: true };
+}
+
+async function readStoredLiveKeyRecord(vp, provider) {
+  if (!vp) return null;
+  const map = await readSecretJsonMap(vp, LIVE_VOICE_KEYS_MAP_SECRET);
+  const rec = map && Object.prototype.hasOwnProperty.call(map, provider) ? map[provider] : null;
+  if (rec && typeof rec === 'object' && typeof rec.apiKey === 'string' && rec.apiKey.trim()) return rec;
+  return null;
+}
+
+async function opVaultLiveKeyStatus(params, rpcContext) {
+  const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+  const vp = openLocalAiVault(pluginHome, { autoInit: false });
+  const providers = {};
+  for (const prov of LIVE_PROVIDERS_SET) {
+    const rec = await readStoredLiveKeyRecord(vp, prov);
+    providers[prov] = rec ? { configured: true, mask: maskSecretShort(rec.apiKey), wsUrl: rec.wsUrl || '' } : { configured: false, mask: '', wsUrl: '' };
+  }
+  return { ok: true, providers };
+}
+
+async function opVaultPushLiveConfig(params, { _transportFn = null, _pluginHome = undefined, _rpcContext = null } = {}) {
+  const pluginHome = _pluginHome !== undefined ? _pluginHome : readTestOverride(params, '_testPluginHome', undefined, _rpcContext);
+  const gw = await resolveGatewayPushAuth(params, pluginHome);
+  const enabled = params?.enabled !== false;
+  const provider = String(params?.provider || 'qwen').trim().toLowerCase();
+  if (!LIVE_PROVIDERS_SET.has(provider)) {
+    throw makeCodedError('INVALID_ARGUMENT', `Unsupported live voice provider '${provider}'.`);
+  }
+  const wsUrl = validateSafeWsUrl(params?.wsUrl || '', { allowEmpty: provider !== 'custom' || !enabled });
+  const model = validateSingleLine(String(params?.model || LIVE_DEFAULT_MODELS[provider] || '').trim(), 'model', { allowEmpty: true });
+  const voice = validateSingleLine(String(params?.voice || LIVE_DEFAULT_VOICES[provider] || '').trim(), 'voice', { allowEmpty: true });
+  const label = validateSingleLine(String(params?.label || '').trim(), 'label', { allowEmpty: true });
+  const reuseChatKey = params?.reuseChatKey !== false;
+
+  const vp = openLocalAiVault(pluginHome, { autoInit: false });
+  let liveApiKey = '';
+  if (enabled) {
+    const liveRec = await readStoredLiveKeyRecord(vp, provider);
+    if (liveRec?.apiKey && (!wsUrl || !liveRec.wsUrl || liveRec.wsUrl === wsUrl)) {
+      liveApiKey = liveRec.apiKey;
+    } else if (reuseChatKey && provider !== 'custom' && params?.reuseModelEntryId) {
+      const chatRec = await readStoredModelKeyRecord(vp, sanitizeModelEntryId(params.reuseModelEntryId));
+      const chatProv = String(chatRec?.provider || '').trim().toLowerCase();
+      const matchingProv = (provider === 'glm' && chatProv === 'zhipu') || chatProv === provider;
+      if (chatRec?.apiKey && matchingProv) {
+        const officialBase = vaultProvider.normalizeOriginBaseUrl(vaultProvider.resolveDefaultProviderBaseUrl(chatProv));
+        const savedBase = chatRec.baseUrl ? vaultProvider.normalizeOriginBaseUrl(chatRec.baseUrl) : officialBase;
+        if (!officialBase || savedBase === officialBase) {
+          liveApiKey = chatRec.apiKey;
+        }
+      }
+    }
+  }
+
+  const payload = {
+    enabled,
+    provider,
+    model,
+    voice,
+    ...(wsUrl ? { wsUrl } : {}),
+    ...(label ? { label } : {}),
+    reuseChatKey,
+    ...(liveApiKey ? { apiKey: liveApiKey } : {}),
+    managedByHost: true,
+  };
+  const bodyStr = JSON.stringify(payload);
+  const endpointPath = gw.isIsolated ? '/live/config' : '/viewer/live/config';
+  const targetUrl = new URL(endpointPath, gw.parsed.origin).toString();
+  const transport = _transportFn || defaultHttpsProxyTransport;
+  const secrets = [gw.gatewayToken, gw.viewerTicket, liveApiKey].filter(Boolean);
+  let resp;
+  try {
+    resp = await transport({
+      url: targetUrl,
+      method: 'POST',
+      headers: { ...gw.authHeaders, 'Content-Type': 'application/json', Accept: 'application/json', 'Content-Length': String(Buffer.byteLength(bodyStr, 'utf8')) },
+      body: bodyStr,
+      timeoutMs: Math.max(2000, Math.min(30_000, Number(params?.timeoutMs) || 15_000)),
+    });
+  } catch (err) {
+    throw makeCodedError(err?.code || 'PUSH_LIVE_FAILED', sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets));
+  }
+  let parsedBody = null;
+  try { parsedBody = JSON.parse(resp.body || '{}'); } catch {}
+  return {
+    ok: resp.status >= 200 && resp.status < 300 && parsedBody?.ok !== false,
+    status: resp.status,
+    provider,
+    enabled,
+    config: parsedBody?.config || null,
+    error: resp.status >= 200 && resp.status < 300 ? '' : sanitizeSecretText(parsedBody?.error || resp.body || `HTTP ${resp.status}`, secrets).slice(0, 240),
+  };
+}
+
+function localHttpJsonRequest({ url, method = 'GET', headers = {}, body = '', timeoutMs = 8000 }) {
+  return new Promise((resolveReq, rejectReq) => {
+    let parsed;
+    try { parsed = new URL(url); } catch { rejectReq(new Error('Invalid URL')); return; }
+    const mod = parsed.protocol === 'http:' ? http : https;
+    const req = mod.request(parsed, { method, headers, timeout: timeoutMs }, (res) => {
+      const status = Number(res.statusCode || 0);
+      if (status >= 300 && status < 400) {
+        res.resume();
+        rejectReq(makeCodedError('REDIRECT_BLOCKED', `Refused HTTP redirect (${status}) during model probe.`));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (c) => {
+        if (total < 256 * 1024) {
+          chunks.push(c);
+          total += c.length;
+        }
+      });
+      res.on('end', () => resolveReq({ status, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('timeout', () => req.destroy(new Error('Request timeout')));
+    req.on('error', (err) => rejectReq(err));
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+function classifyLocalTestError(status, rawDetail = '') {
+  const low = `${status || ''} ${rawDetail || ''}`.toLowerCase();
+  if (status === 401 || /invalid[_ -]?api[_ -]?key|unauthorized|unauthenticated|incorrect api key|authentication|鉴权|密钥无效/.test(low)) {
+    return { errorCode: 'INVALID_API_KEY', networkReachable: true, message: 'API Key 无效或已过期（401）。' };
+  }
+  if (status === 402 || /insufficient[_ -]?(?:quota|balance|credit|funds)|billing|arrears|余额|欠费|配额|额度/.test(low)) {
+    return { errorCode: 'QUOTA_EXCEEDED', networkReachable: true, message: '账号余额不足或额度耗尽（402）。' };
+  }
+  if (status === 403 || /forbidden|access[_ -]?denied|permission|无权限|未开通/.test(low)) {
+    return { errorCode: 'ACCESS_DENIED', networkReachable: true, message: 'API Key 无权限访问该接口或模型（403）。' };
+  }
+  if (status === 404 || /model[_ -]?not[_ -]?found|does not exist|not found|模型不存在/.test(low)) {
+    return { errorCode: 'MODEL_NOT_FOUND', networkReachable: true, message: '模型名称不存在或未开通（404）。' };
+  }
+  if (status === 429 || /rate[_ -]?limit|too many requests|限流/.test(low)) {
+    return { errorCode: 'RATE_LIMITED', networkReachable: true, message: '触发限流（429），密钥有效但请求过频。' };
+  }
+  if (/timeout|timed out|abort|etimedout/.test(low)) {
+    return { errorCode: 'LOCAL_NETWORK_UNREACHABLE', networkReachable: false, message: '本机直连超时（海外接口在云端可能可用，可选择仍保存）。' };
+  }
+  if (/enotfound|econnrefused|econnreset|socket|tls|ssl|network/.test(low)) {
+    return { errorCode: 'LOCAL_NETWORK_UNREACHABLE', networkReachable: false, message: '本机网络无法直连该接口（海外接口在云端可能可用，可选择仍保存）。' };
+  }
+  return {
+    errorCode: status ? `HTTP_${status}` : 'CONNECTION_FAILED',
+    networkReachable: Boolean(status),
+    message: rawDetail ? `校验失败：${String(rawDetail).slice(0, 140)}` : '连接校验失败。',
+  };
+}
+
+async function opAiTestChat(params, rpcContext) {
+  const startedAt = Date.now();
+  const provider = String(params?.provider || 'openai').trim().toLowerCase();
+  if (!ALLOWED_CHAT_PROVIDERS.has(provider)) {
+    return { ok: false, errorCode: 'INVALID_PROVIDER', message: `不支持的供应商：${provider}`, latencyMs: 0, models: [] };
+  }
+  if (provider === 'cnb') {
+    return {
+      ok: true,
+      provider: 'cnb',
+      model: String(params?.model || 'hy4-flash').trim() || 'hy4-flash',
+      latencyMs: 0,
+      models: ['hy4-flash'],
+      liveModels: false,
+      message: 'CNB 内置 AI 在 CNB 云主机开机后由流水线自动鉴权（免费额度）',
+    };
+  }
+  const rawBase = String(params?.baseUrl || '').trim();
+  let safeBase = '';
+  try {
+    safeBase = provider === 'custom'
+      ? vaultProvider.validateStrictAiBaseUrl(rawBase, { allowEmpty: false, emptyErrorCode: 'CUSTOM_BASE_URL_REQUIRED' })
+      : rawBase
+        ? vaultProvider.validateStrictAiBaseUrl(rawBase, { allowEmpty: false })
+        : vaultProvider.resolveDefaultProviderBaseUrl(provider);
+  } catch (err) {
+    return { ok: false, provider, errorCode: 'INVALID_BASE_URL', message: err instanceof Error ? err.message : 'Base URL 格式无效。', latencyMs: 0, models: [] };
+  }
+
+  let apiKey = stripBearerToken(params?.apiKey);
+  if (!apiKey && params?.modelEntryId) {
+    const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+    const vp = openLocalAiVault(pluginHome, { autoInit: false });
+    const rec = await readStoredModelKeyRecord(vp, sanitizeModelEntryId(params.modelEntryId));
+    if (rec?.apiKey) {
+      const recNorm = rec.baseUrl ? vaultProvider.normalizeOriginBaseUrl(rec.baseUrl) : '';
+      const tgtNorm = vaultProvider.normalizeOriginBaseUrl(safeBase);
+      if (!recNorm || recNorm === tgtNorm) apiKey = rec.apiKey;
+    }
+  }
+  const isLoopback = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(safeBase);
+  if (!apiKey && provider !== 'custom' && !isLoopback) {
+    return { ok: false, provider, errorCode: 'MISSING_API_KEY', message: '请先填写 API Key。', latencyMs: 0, models: [] };
+  }
+
+  const secrets = [apiKey].filter(Boolean);
+  const headers = { Accept: 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const cleanModel = String(params?.model || '').trim();
+  const baseTrimmed = safeBase.replace(/\/+$/, '');
+  const modelsUrl = /\/models$/i.test(baseTrimmed) ? baseTrimmed : `${baseTrimmed}/models`;
+  const timeoutMs = Math.max(1500, Math.min(15_000, Number(params?.timeoutMs) || 7000));
+
+  let discoveredModels = [];
+  let modelsStatus = 0;
+  let modelsErr = '';
+  try {
+    const resp = await localHttpJsonRequest({ url: modelsUrl, method: 'GET', headers, timeoutMs: Math.min(timeoutMs, 5500) });
+    modelsStatus = resp.status;
+    if (resp.status >= 200 && resp.status < 300) {
+      const parsed = JSON.parse(resp.body || '{}');
+      const rawList = Array.isArray(parsed?.data) ? parsed.data : Array.isArray(parsed?.models) ? parsed.models : [];
+      const seen = new Set();
+      for (const item of rawList) {
+        const id = typeof item === 'string' ? item.trim() : String(item?.id ?? item?.name ?? '').trim();
+        if (!id || seen.has(id) || id.length > 160 || /[\r\n\x00-\x1f\x7f]/.test(id)) continue;
+        seen.add(id);
+        discoveredModels.push(id);
+        if (discoveredModels.length >= 120) break;
+      }
+      const latencyMs = Date.now() - startedAt;
+      if (!cleanModel || discoveredModels.includes(cleanModel)) {
+        return {
+          ok: true,
+          provider,
+          model: cleanModel || discoveredModels[0] || '',
+          latencyMs,
+          models: discoveredModels,
+          liveModels: true,
+          message: `校验通过（${latencyMs}ms，拉取 ${discoveredModels.length} 个模型）`,
+        };
+      }
+    } else if (resp.status === 401 || resp.status === 402 || resp.status === 403) {
+      return {
+        ok: false,
+        provider,
+        status: resp.status,
+        latencyMs: Date.now() - startedAt,
+        models: [],
+        ...classifyLocalTestError(resp.status, sanitizeSecretText(resp.body, secrets)),
+      };
+    } else {
+      modelsErr = sanitizeSecretText(resp.body, secrets);
+    }
+  } catch (err) {
+    modelsErr = sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets);
+  }
+
+  if (!cleanModel) {
+    return {
+      ok: false,
+      provider,
+      status: modelsStatus,
+      latencyMs: Date.now() - startedAt,
+      models: discoveredModels,
+      ...classifyLocalTestError(modelsStatus, modelsErr),
+    };
+  }
+
+  const chatUrl = `${baseTrimmed}/chat/completions`;
+  const reqBody = JSON.stringify({ model: cleanModel, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1, stream: false });
+  try {
+    const resp = await localHttpJsonRequest({
+      url: chatUrl,
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(reqBody, 'utf8')) },
+      body: reqBody,
+      timeoutMs,
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (resp.status >= 200 && resp.status < 300) {
+      return {
+        ok: true,
+        provider,
+        model: cleanModel,
+        latencyMs,
+        models: discoveredModels.length ? discoveredModels : [cleanModel],
+        liveModels: discoveredModels.length > 0,
+        message: `校验通过（${latencyMs}ms）`,
+      };
+    }
+    let detail = resp.body || '';
+    try {
+      const p = JSON.parse(resp.body || '{}');
+      detail = String(p?.error?.message || p?.message || p?.msg || resp.body);
+    } catch {}
+    return {
+      ok: false,
+      provider,
+      model: cleanModel,
+      status: resp.status,
+      latencyMs,
+      models: discoveredModels,
+      ...classifyLocalTestError(resp.status, sanitizeSecretText(detail, secrets)),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      provider,
+      model: cleanModel,
+      latencyMs: Date.now() - startedAt,
+      models: discoveredModels,
+      ...classifyLocalTestError(0, sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets)),
+    };
+  }
+}
+
+function encodeClientWsTextFrame(str) {
+  const payload = Buffer.from(String(str), 'utf8');
+  const mask = crypto.randomBytes(4);
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.allocUnsafe(6);
+    hdr[0] = 0x81;
+    hdr[1] = 0x80 | len;
+    mask.copy(hdr, 2);
+  } else {
+    hdr = Buffer.allocUnsafe(8);
+    hdr[0] = 0x81;
+    hdr[1] = 0x80 | 126;
+    hdr.writeUInt16BE(len, 2);
+    mask.copy(hdr, 4);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) masked[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([hdr, masked]);
+}
+
+async function opAiTestLive(params, rpcContext) {
+  const startedAt = Date.now();
+  const provider = String(params?.provider || 'qwen').trim().toLowerCase();
+  if (!LIVE_PROVIDERS_SET.has(provider)) {
+    return { ok: false, provider, errorCode: 'INVALID_PROVIDER', message: `不支持的语音引擎：${provider}`, latencyMs: 0 };
+  }
+  const model = String(params?.model || LIVE_DEFAULT_MODELS[provider] || '').trim();
+  const voice = String(params?.voice || LIVE_DEFAULT_VOICES[provider] || '').trim();
+  let wsUrl = '';
+  try {
+    wsUrl = validateSafeWsUrl(params?.wsUrl || '', { allowEmpty: provider !== 'custom' });
+  } catch (err) {
+    return { ok: false, provider, errorCode: 'INVALID_WS_URL', message: err.message, latencyMs: 0 };
+  }
+
+  let apiKey = stripBearerToken(params?.apiKey);
+  if (!apiKey) {
+    const pluginHome = readTestOverride(params, '_testPluginHome', undefined, rpcContext);
+    const vp = openLocalAiVault(pluginHome, { autoInit: false });
+    const liveRec = await readStoredLiveKeyRecord(vp, provider);
+    if (liveRec?.apiKey && (!wsUrl || !liveRec.wsUrl || liveRec.wsUrl === wsUrl)) {
+      apiKey = liveRec.apiKey;
+    } else if (params?.reuseModelEntryId && provider !== 'custom') {
+      const chatRec = await readStoredModelKeyRecord(vp, sanitizeModelEntryId(params.reuseModelEntryId));
+      const chatProv = String(chatRec?.provider || '').trim().toLowerCase();
+      if (chatRec?.apiKey && ((provider === 'glm' && chatProv === 'zhipu') || chatProv === provider)) {
+        apiKey = chatRec.apiKey;
+      }
+    }
+  }
+  if (provider !== 'custom' && !apiKey) {
+    return { ok: false, provider, errorCode: 'MISSING_API_KEY', message: '请先填写语音 API Key。', latencyMs: 0 };
+  }
+
+  const baseWs = wsUrl || LIVE_OFFICIAL_WS_URLS[provider] || '';
+  const u = new URL(baseWs);
+  const headers = {};
+  if (provider === 'gemini') {
+    u.searchParams.set('key', apiKey);
+  } else {
+    if (model && !u.searchParams.has('model')) u.searchParams.set('model', model);
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    if (provider === 'openai') headers['OpenAI-Beta'] = 'realtime=v1';
+  }
+  const secrets = [apiKey].filter(Boolean);
+  const timeoutMs = Math.max(2000, Math.min(12_000, Number(params?.timeoutMs) || 8000));
+
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    let sock = null;
+    const done = (out) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock?.destroy(); } catch {}
+      resolveProbe({ provider, model, voice, latencyMs: Date.now() - startedAt, ...out });
+    };
+    const timer = setTimeout(() => {
+      done({ ok: false, errorCode: 'LOCAL_NETWORK_UNREACHABLE', networkReachable: false, message: '本机语音握手超时（海外语音引擎在云端可能可用，可选择仍保存）。' });
+    }, timeoutMs);
+    timer.unref?.();
+
+    const isSecure = u.protocol === 'wss:';
+    const port = Number(u.port || (isSecure ? 443 : 80));
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const onConnect = () => {
+      const pathAndQuery = `${u.pathname || '/'}${u.search || ''}`;
+      const lines = [
+        `GET ${pathAndQuery} HTTP/1.1`,
+        `Host: ${u.host}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${wsKey}`,
+        'Sec-WebSocket-Version: 13',
+        ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+        '',
+        '',
+      ];
+      sock.write(lines.join('\r\n'));
+    };
+
+    try {
+      sock = isSecure
+        ? tls.connect({ host: u.hostname, port, servername: u.hostname }, onConnect)
+        : net.connect({ host: u.hostname, port }, onConnect);
+    } catch (err) {
+      done({ ok: false, ...classifyLocalTestError(0, sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets)) });
+      return;
+    }
+
+    let upgraded = false;
+    let rx = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      rx = rx.length ? Buffer.concat([rx, chunk]) : chunk;
+      if (!upgraded) {
+        const sep = rx.indexOf('\r\n\r\n');
+        if (sep < 0) return;
+        const headText = rx.subarray(0, sep).toString('latin1');
+        const statusMatch = /^HTTP\/1\.\d\s+(\d{3})/.exec(headText);
+        const status = statusMatch ? Number(statusMatch[1]) : 0;
+        if (status !== 101) {
+          const rest = rx.subarray(sep + 4).toString('utf8');
+          done({ ok: false, status, ...classifyLocalTestError(status, sanitizeSecretText(`${headText.split('\r\n')[0]} ${rest}`, secrets)) });
+          return;
+        }
+        upgraded = true;
+        rx = rx.subarray(sep + 4);
+        // Send minimal zero-audio setup packet
+        const setupObj = provider === 'gemini'
+          ? { setup: { model: model.startsWith('models/') ? model : `models/${model}`, generationConfig: { responseModalities: ['AUDIO'] } } }
+          : { type: 'session.update', session: { modalities: ['text', 'audio'], voice } };
+        try { sock.write(encodeClientWsTextFrame(JSON.stringify(setupObj))); } catch {}
+      }
+      // Parse minimal WS frames for setupComplete / session.created / error
+      while (upgraded && rx.length >= 2) {
+        const op = rx[0] & 0x0f;
+        let len = rx[1] & 0x7f;
+        let pos = 2;
+        if (len === 126) {
+          if (rx.length < 4) break;
+          len = rx.readUInt16BE(2);
+          pos = 4;
+        } else if (len === 127) {
+          if (rx.length < 10) break;
+          len = Number(rx.readBigUInt64BE(2));
+          pos = 10;
+        }
+        if (rx.length < pos + len) break;
+        const payload = rx.subarray(pos, pos + len);
+        rx = rx.subarray(pos + len);
+        if (op === 0x08) {
+          const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : 'closed';
+          done({ ok: false, ...classifyLocalTestError(0, sanitizeSecretText(reason, secrets)) });
+          return;
+        }
+        if (op === 0x01) {
+          try {
+            const msg = JSON.parse(payload.toString('utf8'));
+            const t = String(msg?.type || '').toLowerCase();
+            if (msg?.error || t === 'error') {
+              done({ ok: false, ...classifyLocalTestError(0, sanitizeSecretText(msg?.error?.message || msg?.message || '', secrets)) });
+              return;
+            }
+            if (msg?.setupComplete || t === 'session.created' || t === 'session.updated') {
+              const latencyMs = Date.now() - startedAt;
+              done({ ok: true, latencyMs, message: `实时语音握手成功（${latencyMs}ms）` });
+              return;
+            }
+          } catch {}
+        }
+      }
+    });
+    sock.on('error', (err) => {
+      done({ ok: false, ...classifyLocalTestError(0, sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets)) });
+    });
+    sock.on('close', () => {
+      if (!settled) done({ ok: false, errorCode: 'LIVE_HANDSHAKE_FAILED', message: '语音 WebSocket 握手未完成即断开。' });
+    });
+  });
+}
+
 function isCloudDiveGhostId(rawId) {
   const id = String(rawId || '').trim();
   if (!id) return false;
@@ -3908,6 +4717,16 @@ module.exports = {
   sanitizeProxyRequestHeaders,
   opVaultProxyFetch,
   opVaultPushChatConfig,
+  opVaultSetModelKey,
+  opVaultDeleteModelKey,
+  opVaultListModelKeys,
+  opVaultPushModelConfig,
+  opVaultSetLiveKey,
+  opVaultClearLiveKey,
+  opVaultLiveKeyStatus,
+  opVaultPushLiveConfig,
+  opAiTestChat,
+  opAiTestLive,
   parseSafeEnvFile,
   scanCloudDiveHome,
   opLocalAdoptCliSecretsToScope,

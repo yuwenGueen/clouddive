@@ -6425,6 +6425,7 @@ module.exports = {
   decryptVaultEnvelope,
   redactVaultSummary,
   getPluginHomeStatus,
+  resolveChatKeyVaultProvider,
   parseAndValidateChatBundle,
   readChatKeyState,
   setChatApiKey,

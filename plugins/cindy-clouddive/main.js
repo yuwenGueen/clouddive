@@ -32,9 +32,11 @@ const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 const GATEWAY_URL_RE = /^https:\/\/[a-z0-9-]+(?:\.cnb\.run|\.app\.github\.dev)$/i;
 const VALID_TASK_KINDS = new Set(['chat', 'im', 'scheduler', 'companion', 'orca_lead', 'orca_worker', 'plugin_task', 'learn']);
 const ALLOWED_AI_PROVIDERS = new Set(['qwen', 'deepseek', 'ark', 'zhipu', 'openai', 'gemini', 'openrouter', 'cnb', 'custom']);
+const ALLOWED_LIVE_PROVIDERS = new Set(['qwen', 'glm', 'gemini', 'openai', 'custom']);
 const ALLOWED_AI_OVERRIDE_MODES = new Set(['inherit-global', 'isolated-custom', 'disabled']);
 const PROTECTED_CHAT_SECRET_KEYS = new Set(['chat_api_key', 'chat_api_key_origin', 'chat_api_key_bundle']);
 const MAX_AI_BASE_URL_LENGTH = 512;
+const MAX_PROFILE_LABEL_LEN = 10;
 const DEFAULT_GLOBAL_AI = Object.freeze({
   enabled: false,
   provider: 'qwen',
@@ -42,6 +44,16 @@ const DEFAULT_GLOBAL_AI = Object.freeze({
   model: 'qwen-plus',
   visionModel: '',
   injectOnBoot: true,
+});
+const DEFAULT_LIVE_VOICE = Object.freeze({
+  enabled: false,
+  provider: 'qwen',
+  label: '千问 Qwen-Omni',
+  model: 'qwen-omni-turbo-realtime',
+  voice: 'Chelsie',
+  wsUrl: '',
+  reuseChatKey: true,
+  verified: null,
 });
 
 const DEFAULT_SETTINGS = {
@@ -53,12 +65,17 @@ const DEFAULT_SETTINGS = {
   auto_open_on_handoff: true,
   profile_strategy: 'default',
   auto_overlay: true,
+  panel_theme: 'auto',
+  statusbar_auto_dot: true,
   hybrid_mode_enabled: true,
   hybrid_intent_gen: 0,
   hybrid_embedded_chat: 'visible',
   hybrid_embedded_chat_explicit: false,
   hybrid_compact_bar: true,
   global_ai: { ...DEFAULT_GLOBAL_AI },
+  ai_models: [],
+  active_ai_model_id: 'cnb-default',
+  live_voice: { ...DEFAULT_LIVE_VOICE },
   pending_ai_revocations: {},
   pending_ai_revocations_seq: 0,
   ai_key_push_gates: {},
@@ -73,7 +90,143 @@ const restartRequiredProfiles = new Set(); // profileId -> true when CPU/machine
 const instanceOperationLocks = new Map(); // canonical instance key -> Promise chain tail
 const activeInitOps = new Map(); // isolated vaultScope -> { status: 'running'|'draining', initOpId, generation, leaseToken }
 let currentLocale = 'zh-CN';
-let lastStatusbarSummary = { running: false, backend: '', label: '' };
+let boundDesktopProfileId = '';
+let lastStatusbarSummary = { running: false, backend: '', label: '', onlineCount: 0, autoDot: true };
+
+function normalizeProfileLabel(raw, fallback = '') {
+  const cleaned = String(raw ?? '').replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const chars = [...cleaned];
+  if (chars.length === 0) return String(fallback || '').trim();
+  return chars.slice(0, MAX_PROFILE_LABEL_LEN).join('').trim();
+}
+
+function normalizeFpsModePlugin(raw) {
+  if (raw === null || raw === undefined) return 'auto';
+  const s = String(raw).trim().toLowerCase();
+  if (!s || s === 'auto' || s === 'default') return 'auto';
+  const n = Number(s);
+  if (n === 20 || n === 30 || n === 60) return n;
+  return 'auto';
+}
+
+function computeAdaptiveFpsPlugin(cpus = 4, resolution = DEFAULT_RESOLUTION) {
+  const c = Math.max(1, Number(cpus) || 4);
+  const m = RESOLUTION_RE.exec(String(resolution || DEFAULT_RESOLUTION).trim());
+  const w = m ? Number(m[1]) : 1920;
+  const h = m ? Number(m[2]) : 1080;
+  if (w * h > 1920 * 1080) return c >= 8 ? 30 : 20;
+  if (c >= 16) return 60;
+  if (c >= 4) return 30;
+  return 20;
+}
+
+function resolveEffectiveFpsPlugin(fpsMode, cpus = 4, resolution = DEFAULT_RESOLUTION) {
+  const mode = normalizeFpsModePlugin(fpsMode);
+  return mode === 'auto' ? computeAdaptiveFpsPlugin(cpus, resolution) : mode;
+}
+
+function sanitizeVerifiedMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    ok: Boolean(raw.ok),
+    latencyMs: Number.isFinite(Number(raw.latencyMs)) ? Math.max(0, Math.round(Number(raw.latencyMs))) : 0,
+    errorCode: sanitizeSingleLineText(raw.errorCode || '', 64),
+    message: sanitizeSingleLineText(raw.message || '', 180),
+    at: Number.isFinite(Number(raw.at)) ? Number(raw.at) : Date.now(),
+    ...(Array.isArray(raw.models) ? { models: raw.models.filter((x) => typeof x === 'string' && x.trim()).slice(0, 80) } : {}),
+  };
+}
+
+function sanitizeAiModelsList(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList.slice(0, 32)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = String(item.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+    if (!id || id === 'cnb-default' || seen.has(id)) continue;
+    const provider = String(item.provider || 'custom').trim().toLowerCase();
+    if (!ALLOWED_AI_PROVIDERS.has(provider) || provider === 'cnb') continue;
+    seen.add(id);
+    out.push({
+      id,
+      label: sanitizeSingleLineText(item.label || item.model || provider, 32) || provider,
+      provider,
+      baseUrl: sanitizeSingleLineText(item.baseUrl || '', MAX_AI_BASE_URL_LENGTH),
+      model: sanitizeSingleLineText(item.model || '', 160),
+      visionModel: sanitizeSingleLineText(item.visionModel || '', 160),
+      hasKey: Boolean(item.hasKey),
+      keyMask: sanitizeSingleLineText(item.keyMask || '', 24),
+      verified: sanitizeVerifiedMeta(item.verified),
+    });
+  }
+  return out;
+}
+
+function sanitizeLiveVoiceConfig(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const prov = String(src.provider || DEFAULT_LIVE_VOICE.provider).trim().toLowerCase();
+  const provider = ALLOWED_LIVE_PROVIDERS.has(prov) ? prov : DEFAULT_LIVE_VOICE.provider;
+  return {
+    enabled: Boolean(src.enabled),
+    provider,
+    label: sanitizeSingleLineText(src.label || '', 32) || DEFAULT_LIVE_VOICE.label,
+    model: sanitizeSingleLineText(src.model || '', 160),
+    voice: sanitizeSingleLineText(src.voice || '', 64),
+    wsUrl: sanitizeSingleLineText(src.wsUrl || '', MAX_AI_BASE_URL_LENGTH),
+    reuseChatKey: src.reuseChatKey !== false,
+    verified: sanitizeVerifiedMeta(src.verified),
+  };
+}
+
+function resolveFilteredChatModelsForBackend(cfg, backend = 'cnb', keyStatusMap = null) {
+  const isCnb = backend !== 'github';
+  const saved = sanitizeAiModelsList(cfg?.ai_models);
+  const cnbEntry = {
+    id: 'cnb-default',
+    label: t('CNB 内置默认 AI', 'CNB Built-in AI'),
+    provider: 'cnb',
+    baseUrl: '',
+    model: 'hy4-flash',
+    visionModel: 'hy4-flash',
+    free: true,
+    hasKey: isCnb,
+    available: isCnb,
+    unavailableReason: isCnb ? '' : t('仅 CNB 云主机可用', 'Only available on CNB hosts'),
+    verified: isCnb ? { ok: true, latencyMs: 0, errorCode: '', message: t('CNB 流水线自动鉴权（免费额度）', 'CNB pipeline auto-auth (free credits)'), at: 0 } : null,
+  };
+
+  const mappedSaved = saved.map((m) => {
+    const kInfo = keyStatusMap && keyStatusMap[m.id] ? keyStatusMap[m.id] : null;
+    const hasKey = kInfo ? Boolean(kInfo.configured) : Boolean(m.hasKey);
+    const keyMask = kInfo ? (kInfo.mask || '') : (m.keyMask || '');
+    const keyInvalid = m.verified && m.verified.ok === false && ['INVALID_API_KEY', 'QUOTA_EXCEEDED', 'ACCESS_DENIED'].includes(m.verified.errorCode);
+    const keylessCustom = m.provider === 'custom' && Boolean(m.baseUrl);
+    const available = Boolean((hasKey || keylessCustom) && !keyInvalid);
+    const unavailableReason = keyInvalid
+      ? (m.verified.message || t('密钥校验未通过', 'Key validation failed'))
+      : (!hasKey && !keylessCustom ? t('尚未保存 API Key', 'API Key missing') : '');
+    return { ...m, hasKey, keyMask, available, unavailableReason };
+  });
+
+  const all = [cnbEntry, ...mappedSaved];
+  const requestedId = String(cfg?.active_ai_model_id || 'cnb-default').trim();
+  let effective = all.find((x) => x.id === requestedId && x.available) || null;
+  let autoFallback = false;
+  if (!effective) {
+    effective = all.find((x) => x.available) || null;
+    if (effective && effective.id !== requestedId) autoFallback = true;
+  }
+  return {
+    backend: isCnb ? 'cnb' : 'github',
+    requestedId,
+    effectiveModel: effective,
+    autoFallback,
+    availableModels: all.filter((x) => x.available),
+    unavailableModels: all.filter((x) => !x.available),
+    allModels: all,
+  };
+}
 
 function isValidModeBootId(raw) {
   if (typeof raw !== 'string') return false;
@@ -634,6 +787,9 @@ function sanitizeProfileForKv(raw) {
     } else {
       delete copy.pendingSecretsSync;
     }
+  }
+  if (copy.fpsMode !== undefined) {
+    copy.fpsMode = normalizeFpsModePlugin(copy.fpsMode);
   }
   return copy;
 }
@@ -2392,6 +2548,11 @@ async function readKvConfig() {
     hybrid_embedded_chat_explicit: Boolean(obj.hybrid_embedded_chat_explicit),
     hybrid_compact_bar: obj.hybrid_compact_bar !== false,
     global_ai: sanitizeGlobalAiConfig(obj.global_ai),
+    panel_theme: ['auto', 'light', 'dark'].includes(String(obj.panel_theme || '')) ? String(obj.panel_theme) : 'auto',
+    statusbar_auto_dot: obj.statusbar_auto_dot !== false,
+    ai_models: sanitizeAiModelsList(obj.ai_models),
+    active_ai_model_id: sanitizeSingleLineText(obj.active_ai_model_id || 'cnb-default', 64) || 'cnb-default',
+    live_voice: sanitizeLiveVoiceConfig(obj.live_voice),
     pending_ai_revocations: cleanPending,
     pending_ai_revocations_seq: seqRef.seq,
     ai_key_push_gates: sanitizeAiKeyPushGates(obj.ai_key_push_gates),
@@ -6876,13 +7037,22 @@ function publishStatusbarContribution(nextSummary = null) {
   if (!cindy.ui || typeof cindy.ui.updateContribution !== 'function') return Promise.resolve();
   const isWaking = Boolean(lastStatusbarSummary.waking);
   const isRunning = Boolean(lastStatusbarSummary.running);
+  const onlineCount = Math.max(0, Number(lastStatusbarSummary.onlineCount) || (isRunning ? 1 : 0));
+  const autoDot = lastStatusbarSummary.autoDot !== false;
   const bTag = lastStatusbarSummary.backend === 'github' ? 'GH' : 'CNB';
+  const shortLabel = normalizeProfileLabel(lastStatusbarSummary.label || '', '');
   return Promise.all([
     cindy.ui
       .updateContribution('statusbar-browser', () => {
-        if (isWaking) return { title: t('CloudDive · 唤醒中…', 'CloudDive · Waking…'), visible: true, disabled: false };
-        if (isRunning) return { title: `CloudDive · ${bTag}`, visible: true, disabled: false };
-        return { title: 'CloudDive', visible: true, disabled: false };
+        if (isWaking) {
+          return { title: `${autoDot ? '🟡 ' : ''}CloudDive · ${t('唤醒中…', 'Waking…')}`, visible: true, disabled: false };
+        }
+        if (isRunning) {
+          const suffix = onlineCount >= 2 ? ` (${onlineCount})` : '';
+          const namePart = shortLabel || bTag;
+          return { title: `${autoDot ? '🟢 ' : ''}CloudDive · ${namePart}${suffix}`, visible: true, disabled: false };
+        }
+        return { title: `${autoDot ? '⚪ ' : ''}CloudDive`, visible: true, disabled: false };
       })
       .catch(() => {}),
     cindy.ui
@@ -11532,10 +11702,13 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
   const hasCpus = args.cpus !== undefined && args.cpus !== null && args.cpus !== '';
   const hasRes = args.resolution !== undefined && args.resolution !== null && String(args.resolution).trim() !== '';
   const hasMachine = args.machine !== undefined;
+  const hasFpsMode = args.fpsMode !== undefined && args.fpsMode !== null && String(args.fpsMode).trim() !== '';
 
   const nextCpus = hasCpus ? normalizeCpus(args.cpus, target.cpus) : target.cpus;
   const nextRes = hasRes ? normalizeResolution(args.resolution) : target.resolutionSpec;
   const nextMachineExplicit = hasMachine ? String(args.machine || '').trim() : target.machineExplicit;
+  const curProfObj = (cfg.profiles || []).find((p) => p.id === target.id);
+  const nextFpsMode = hasFpsMode ? normalizeFpsModePlugin(args.fpsMode) : normalizeFpsModePlugin(curProfObj?.fpsMode);
 
   // Update profile in /kv via serialized incremental merge (never mutates vaultMode / vaultScope)
   let specKvUpdated = false;
@@ -11548,6 +11721,7 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
       ...(hasCpus ? { cpus: nextCpus } : {}),
       ...(hasRes ? { resolution: nextRes } : {}),
       ...(hasMachine ? { machine: nextMachineExplicit } : {}),
+      ...(hasFpsMode ? { fpsMode: nextFpsMode } : {}),
     };
     specKvUpdated = true;
     return { ...latestCfg, profiles };
@@ -11619,6 +11793,24 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
     } catch {}
   }
 
+  // If currently running and fpsMode changed, live-switch FPS immediately without container restart!
+  let liveFpsSwitched = false;
+  let liveFps = resolveEffectiveFpsPlugin(nextFpsMode, active?.cpus || nextCpus, liveResolution || nextRes);
+  if (active && active.baseUrl && hasFpsMode) {
+    try {
+      const fpsRes = await gatewayApi(active.baseUrl, 'POST', '/fps', {
+        body: { fpsMode: nextFpsMode },
+        timeoutMs: 10000,
+        callId,
+        vaultScope,
+      });
+      if (fpsRes.status === 200 && fpsRes.data?.ok) {
+        liveFpsSwitched = true;
+        if (Number(fpsRes.data.fps) > 0) liveFps = Number(fpsRes.data.fps);
+      }
+    } catch {}
+  }
+
   // Compute non-destructive restartRequired when compute spec (CPU/machine) changed while running
   const computeChanged = hasCpus || (target.backend === 'github' && hasMachine);
   const restartRequired = Boolean(active && computeChanged);
@@ -11635,6 +11827,10 @@ async function opUpdateSpec(cfg, args = {}, { callId, sessionCtx } = {}) {
     repo: target.repo,
     cpus: nextCpus,
     resolution: nextRes,
+    fpsMode: nextFpsMode,
+    fps: liveFps,
+    autoFps: computeAdaptiveFpsPlugin(nextCpus, liveResolution || nextRes),
+    liveFpsSwitched,
     ...(mappedMachine ? { mappedMachine } : {}),
     repoFileUpdated,
     repoChanges,
@@ -12718,6 +12914,63 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
   const overlaySync = lockedSync.overlayRes || { synced: false, alreadyMatched: false };
   const runtimeModeSync = lockedSync.modeRes || { synced: false };
   const aiInject = lockedSync.aiRes || { injected: false, skipped: true };
+
+  // Push per-profile FPS preference, host-filtered Multi-AI model, and independent Live Voice config (best-effort, never blocks boot)
+  try {
+    const freshCfg = await loadConfig();
+    const profRec = (freshCfg.profiles || []).find((p) => p.id === target.id);
+    const profFpsMode = normalizeFpsModePlugin(profRec?.fpsMode);
+    if (profFpsMode !== 'auto') {
+      await gatewayApi(baseUrl, 'POST', '/fps', { body: { fpsMode: profFpsMode }, timeoutMs: 8000, callId, vaultScope }).catch(() => {});
+    }
+    const viewerTk = extractTicketFromViewerResult(ticket);
+    if (cindy.node && typeof cindy.node.request === 'function') {
+      // Multi-AI filtered hot-injection (only when user has configured multi-AI entries and legacy global_ai didn't already inject)
+      if (!aiInject.injected && Array.isArray(freshCfg.ai_models) && freshCfg.ai_models.length > 0) {
+        const filtered = resolveFilteredChatModelsForBackend(freshCfg, target.backend);
+        if (filtered.effectiveModel && filtered.effectiveModel.id !== 'cnb-default') {
+          const em = filtered.effectiveModel;
+          await cindy.node.request({
+            method: 'vault/push_model_config',
+            params: {
+              baseUrl,
+              ...(vaultScope ? { vaultScope } : { viewerTicket: viewerTk }),
+              provider: em.provider,
+              modelEntryId: em.id,
+              modelBaseUrl: em.baseUrl,
+              model: em.model,
+              visionModel: em.visionModel,
+            },
+            timeoutMs: 12000,
+          }).catch(() => {});
+        }
+      }
+      // Independent Live Voice hot-injection (decoupled from Chat AI so CNB-default users can still use Qwen-Omni / Gemini Live)
+      const lv = sanitizeLiveVoiceConfig(freshCfg.live_voice);
+      if (lv.enabled) {
+        const reuseModel = (freshCfg.ai_models || []).find((m) => {
+          const mp = String(m.provider || '').toLowerCase();
+          return (lv.provider === 'glm' && mp === 'zhipu') || mp === lv.provider;
+        });
+        await cindy.node.request({
+          method: 'vault/push_live_config',
+          params: {
+            baseUrl,
+            ...(vaultScope ? { vaultScope } : { viewerTicket: viewerTk }),
+            enabled: true,
+            provider: lv.provider,
+            label: lv.label,
+            model: lv.model,
+            voice: lv.voice,
+            wsUrl: lv.wsUrl,
+            reuseChatKey: lv.reuseChatKey,
+            ...(reuseModel ? { reuseModelEntryId: reuseModel.id } : {}),
+          },
+          timeoutMs: 12000,
+        }).catch(() => {});
+      }
+    }
+  } catch {}
 
   let previewResult = null;
   if (shouldOpen) {
@@ -14012,13 +14265,24 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   };
   const profiles = (cfg.profiles || []).map((p) => {
     const vMode = p.vaultMode === 'isolated' ? 'isolated' : 'inherit';
+    const cpus = normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4);
+    const resolution = p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION;
+    const fpsMode = normalizeFpsModePlugin(p.fpsMode);
+    const autoFps = computeAdaptiveFpsPlugin(cpus, resolution);
+    const effectiveFps = resolveEffectiveFpsPlugin(fpsMode, cpus, resolution);
+    const cached = knownActiveWorkspaces.get(p.id);
+    const cachedAlive = Boolean(cached && Date.now() - cached.verifiedAt < KNOWN_ACTIVE_WORKSPACE_TTL_MS);
     return {
       id: p.id,
       label: p.label || p.id,
       backend: p.backend || 'cnb',
       repo: p.repo,
-      cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
-      resolution: p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION,
+      cpus,
+      resolution,
+      fpsMode,
+      autoFps,
+      effectiveFps,
+      running: cachedAlive,
       vaultMode: vMode,
       vaultScope: vMode === 'isolated' ? (p.vaultScope || '') : DEFAULT_VAULT_SCOPE,
       isDefault: p.id === cfg.defaultProfileId,
@@ -14035,11 +14299,15 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
       backends = diag.backends;
       nextStep = diag.nextStep;
     } catch {}
+    void publishStatusbarContribution({ running: false, onlineCount: 0, autoDot: cfg.statusbar_auto_dot !== false, label: '' });
     return {
       ok: true,
       configured: false,
       defaultBackend: cfg.default_backend || 'cnb',
       defaultProfileId: '',
+      panelTheme: cfg.panel_theme || 'auto',
+      statusbarAutoDot: cfg.statusbar_auto_dot !== false,
+      onlineCount: 0,
       activeProfile: null,
       profiles: [],
       running: false,
@@ -14087,13 +14355,53 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   } else if (!statusError) {
     knownActiveWorkspaces.delete(target.id);
   }
-  void publishStatusbarContribution({ running: isRunning, backend: target.backend, label: target.label });
+  const activeEntry = profiles.find((x) => x.id === target.id);
+  if (activeEntry) activeEntry.running = isRunning;
+
+  // When scanning multi-profile panel state (includeAllStatus: true), refresh peer online dots in parallel (bounded to 6)
+  if (args.includeAllStatus === true && profiles.length > 1) {
+    const peers = profiles.filter((x) => x.id !== target.id).slice(0, 5);
+    await Promise.all(
+      peers.map(async (peer) => {
+        try {
+          const pt = resolveTargetProfile(cfg, { profile: peer.id });
+          const { running: pr } = await listRunningWorkspaces(pt, callId);
+          const peerUp = pr.length > 0;
+          peer.running = peerUp;
+          if (peerUp && pr[0]?.baseUrl) {
+            rememberActiveWorkspace(peer.id, { sn: pr[0].sn, baseUrl: pr[0].baseUrl, backend: pt.backend, label: pt.label, repo: pt.repo });
+          } else {
+            knownActiveWorkspaces.delete(peer.id);
+          }
+        } catch {}
+      }),
+    );
+  }
+  const onlineCount = profiles.filter((x) => x.running).length;
+  const defSummary = profiles.find((x) => x.isDefault) || activeEntry || profiles[0];
+  void publishStatusbarContribution({
+    running: onlineCount > 0,
+    onlineCount,
+    autoDot: cfg.statusbar_auto_dot !== false,
+    backend: (isRunning ? target.backend : defSummary?.backend) || target.backend,
+    label: (isRunning ? target.label : defSummary?.label) || target.label,
+  });
+
+  const activeCpus = Number(gatewayStatus?.cpus || health?.cpus || target.cpus || 4);
+  const activeRes = health?.resolution || gatewayStatus?.resolution || target.resolution;
+  const activeFpsMode = normalizeFpsModePlugin(health?.fpsMode ?? activeEntry?.fpsMode ?? 'auto');
+  const activeAutoFps = Number(health?.autoFps) || computeAdaptiveFpsPlugin(activeCpus, activeRes);
+  const activeEffFps = Number(health?.fps) || resolveEffectiveFpsPlugin(activeFpsMode, activeCpus, activeRes);
 
   return {
     ok: true,
     configured: true,
     defaultBackend: cfg.default_backend || 'cnb',
     defaultProfileId: cfg.defaultProfileId || '',
+    boundDesktopProfileId: boundDesktopProfileId || cfg.defaultProfileId || '',
+    panelTheme: cfg.panel_theme || 'auto',
+    statusbarAutoDot: cfg.statusbar_auto_dot !== false,
+    onlineCount,
     profileStrategy: cfg.profile_strategy || 'default',
     profiles,
     activeProfile: {
@@ -14103,8 +14411,11 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
       repo: target.repo,
       vaultMode: target.vaultMode,
       vaultScope: target.vaultScope,
-      cpus: Number(gatewayStatus?.cpus || target.cpus || 4),
-      resolution: health?.resolution || gatewayStatus?.resolution || target.resolution,
+      cpus: activeCpus,
+      resolution: activeRes,
+      fpsMode: activeFpsMode,
+      autoFps: activeAutoFps,
+      effectiveFps: activeEffFps,
       resolutionSwitchable: Boolean(health?.resolutionSwitchable),
       displayBackend: health?.displayBackend || '',
       restoreFailed: Boolean(health?.restoreFailed),
@@ -14130,17 +14441,21 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
   }
   if (act === 'ensure_live') {
     // Dedicated zero-cooldown fast-path for ui/desktop-live.html (never calls cindy.preview -> zero 5s RATE_LIMITED!)
-    const ensureKey = `${String(args.profile || '').trim()}::${String(args.repo || '').trim()}`;
+    const effectiveArgs =
+      !args.profile && !args.repo && boundDesktopProfileId && (cfg.profiles || []).some((p) => p.id === boundDesktopProfileId)
+        ? { ...args, profile: boundDesktopProfileId }
+        : args;
+    const ensureKey = `${String(effectiveArgs.profile || '').trim()}::${String(effectiveArgs.repo || '').trim()}`;
     const existingEnsure = inFlightUiEnsureLive.get(ensureKey);
     if (existingEnsure) {
       return existingEnsure;
     }
     const runEnsure = (async () => {
-      const canTryFastPath = Array.isArray(cfg.profiles) && cfg.profiles.length > 0 && !args.repo;
+      const canTryFastPath = Array.isArray(cfg.profiles) && cfg.profiles.length > 0 && !effectiveArgs.repo;
       if (canTryFastPath) {
         let fastTarget = null;
         try {
-          fastTarget = resolveTargetProfile(cfg, args, sessionCtx);
+          fastTarget = resolveTargetProfile(cfg, effectiveArgs, sessionCtx);
         } catch {}
         const hasPendingObs = fastTarget ? getProfileObligations(cfg, fastTarget.id).length > 0 : true;
         if (fastTarget && !hasPendingObs) {
@@ -14913,7 +15228,7 @@ async function handleUiRpc(msg) {
     if (method === 'ui/mutate_profiles') {
       const input = params && typeof params === 'object' ? params : {};
       const action = String(input.action || '').trim();
-      const allowedActions = new Set(['set_default', 'delete', 'switch_default_backend', 'upsert_profile', 'clear_pending_secrets']);
+      const allowedActions = new Set(['set_default', 'delete', 'rename', 'switch_default_backend', 'upsert_profile', 'clear_pending_secrets']);
       if (!allowedActions.has(action)) {
         throw new PluginError('INVALID_ARGUMENT', t(`不支持的档案变更操作：${action}`, `Unsupported profile mutation action: ${action}`));
       }
@@ -14922,6 +15237,26 @@ async function handleUiRpc(msg) {
       let disabledAiExpectedObs = null;
       const nextCfg = await mutateKvConfig((latestCfg) => {
         const list = Array.isArray(latestCfg.profiles) ? [...latestCfg.profiles] : [];
+        if (action === 'rename') {
+          const pid = String(input.profileId || input.profile || '').trim();
+          const idx = list.findIndex((p) => p.id === pid);
+          if (idx < 0) {
+            throw new PluginError('PROFILE_NOT_FOUND', t(`未找到档案「${pid}」。`, `Profile '${pid}' not found.`), { profile: pid });
+          }
+          const rawLabel = String(input.label ?? input.name ?? '').replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+          if (!rawLabel) {
+            throw new PluginError('INVALID_ARGUMENT', t('云主机名称不能为空。', 'Machine name cannot be empty.'));
+          }
+          if ([...rawLabel].length > MAX_PROFILE_LABEL_LEN) {
+            throw new PluginError('NAME_TOO_LONG', t(`云主机名称最多 ${MAX_PROFILE_LABEL_LEN} 个字。`, `Machine name must be at most ${MAX_PROFILE_LABEL_LEN} characters.`));
+          }
+          const dup = list.find((p) => p.id !== pid && String(p.label || p.id).trim().toLowerCase() === rawLabel.toLowerCase());
+          if (dup) {
+            throw new PluginError('DUPLICATE_LABEL', t(`已有叫「${rawLabel}」的云主机，请换一个名称。`, `A machine named '${rawLabel}' already exists.`));
+          }
+          list[idx] = { ...list[idx], label: rawLabel };
+          return { ...latestCfg, profiles: list };
+        }
         if (action === 'clear_pending_secrets') {
           const pid = String(input.profileId || input.profile || '').trim();
           const idx = list.findIndex((p) => p.id === pid);
@@ -15060,6 +15395,18 @@ async function handleUiRpc(msg) {
         });
       }
 
+      if (action === 'rename') {
+        const renamedProf = (nextCfg.profiles || []).find((p) => p.id === String(input.profileId || input.profile || '').trim());
+        if (renamedProf && (renamedProf.id === nextCfg.defaultProfileId || knownActiveWorkspaces.has(renamedProf.id))) {
+          const cached = knownActiveWorkspaces.get(renamedProf.id);
+          if (cached) cached.label = renamedProf.label || renamedProf.id;
+          void publishStatusbarContribution({
+            label: renamedProf.label || renamedProf.id,
+            autoDot: nextCfg.statusbar_auto_dot !== false,
+          });
+        }
+      }
+
       bc?.postMessage({ type: 'settings-changed' });
       reply(true, {
         ok: true,
@@ -15120,6 +15467,15 @@ async function handleUiRpc(msg) {
           const normCpus = normalizeCpus(input.default_cpus, latestCfg.default_cpus || 4);
           if (draft.default_cpus !== normCpus) changedKeys.push('default_cpus');
           draft.default_cpus = normCpus;
+        }
+        if (input.panel_theme === 'auto' || input.panel_theme === 'light' || input.panel_theme === 'dark') {
+          if (draft.panel_theme !== input.panel_theme) changedKeys.push('panel_theme');
+          draft.panel_theme = input.panel_theme;
+        }
+        if (typeof input.statusbar_auto_dot === 'boolean') {
+          if (draft.statusbar_auto_dot !== input.statusbar_auto_dot) changedKeys.push('statusbar_auto_dot');
+          draft.statusbar_auto_dot = input.statusbar_auto_dot;
+          void publishStatusbarContribution({ autoDot: input.statusbar_auto_dot });
         }
         if (input.viewer_open_mode === 'sidebar' || input.viewer_open_mode === 'card') {
           if (draft.viewer_open_mode !== input.viewer_open_mode) changedKeys.push('viewer_open_mode');
@@ -16562,6 +16918,11 @@ async function handleUiRpc(msg) {
             const vScope = vMode === 'isolated' ? (p.vaultScope || '') : DEFAULT_VAULT_SCOPE;
             try {
               const st = await opStatus(cfg, { profile: p.id }, {});
+              const effCpus = normalizeCpus(st?.workspaces?.[0]?.cpus ?? p.cpus ?? cfg.default_cpus ?? 4, 4);
+              const effRes = st?.workspaces?.[0]?.resolution || p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION;
+              const fpsMode = normalizeFpsModePlugin(p.fpsMode);
+              const autoFps = computeAdaptiveFpsPlugin(effCpus, effRes);
+              const effectiveFps = resolveEffectiveFpsPlugin(fpsMode, effCpus, effRes);
               return {
                 id: p.id,
                 label: p.label || p.id,
@@ -16572,12 +16933,19 @@ async function handleUiRpc(msg) {
                 vaultProviderMode: p.vaultProviderMode || (vMode === 'isolated' ? 'file-encrypted' : 'host-safe-storage'),
                 secretsRepo: p.secretsRepo || '',
                 secretsFile: p.secretsFile || 'clouddive.yml',
-                cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+                cpus: effCpus,
+                resolution: effRes,
+                fpsMode,
+                autoFps,
+                effectiveFps,
                 machine: p.machine || (p.backend === 'github' ? resolveGithubMachineStatic(p.cpus ?? cfg.default_cpus ?? 4).machine : ''),
                 ok: true,
                 ...st,
               };
             } catch (err) {
+              const effCpus = normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4);
+              const effRes = p.resolution || cfg.default_resolution || DEFAULT_RESOLUTION;
+              const fpsMode = normalizeFpsModePlugin(p.fpsMode);
               return {
                 id: p.id,
                 label: p.label || p.id,
@@ -16588,7 +16956,11 @@ async function handleUiRpc(msg) {
                 vaultProviderMode: p.vaultProviderMode || (vMode === 'isolated' ? 'file-encrypted' : 'host-safe-storage'),
                 secretsRepo: p.secretsRepo || '',
                 secretsFile: p.secretsFile || 'clouddive.yml',
-                cpus: normalizeCpus(p.cpus ?? cfg.default_cpus ?? 4, 4),
+                cpus: effCpus,
+                resolution: effRes,
+                fpsMode,
+                autoFps: computeAdaptiveFpsPlugin(effCpus, effRes),
+                effectiveFps: resolveEffectiveFpsPlugin(fpsMode, effCpus, effRes),
                 ok: false,
                 errorCode: err?.code || 'ERROR',
                 error: err instanceof Error ? err.message : String(err),
@@ -16601,10 +16973,29 @@ async function handleUiRpc(msg) {
         ),
         readPluginHomeSummary({ ensureInit: false }).catch(() => null),
       ]);
+      const onlineList = results.filter((r) => (r.runningCount || 0) > 0);
+      const onlineCount = onlineList.length;
+      const defProf = results.find((r) => r.id === cfg.defaultProfileId) || onlineList[0] || results[0];
+      void publishStatusbarContribution({
+        running: onlineCount > 0,
+        onlineCount,
+        autoDot: cfg.statusbar_auto_dot !== false,
+        backend: (onlineList[0]?.backend || defProf?.backend || cfg.default_backend || 'cnb'),
+        label: (defProf && (defProf.runningCount || 0) > 0 ? defProf.label : onlineList[0]?.label) || defProf?.label || '',
+      });
       reply(true, {
         profiles: results,
+        onlineCount,
         defaultProfileId: cfg.defaultProfileId,
+        boundDesktopProfileId: boundDesktopProfileId || cfg.defaultProfileId || '',
         defaultBackend: cfg.default_backend || 'cnb',
+        panelTheme: cfg.panel_theme || 'auto',
+        statusbarAutoDot: cfg.statusbar_auto_dot !== false,
+        autoOverlay: cfg.auto_overlay !== false,
+        hybridEmbeddedChat: cfg.hybrid_embedded_chat || 'visible',
+        profileStrategy: cfg.profile_strategy || 'default',
+        defaultResolution: cfg.default_resolution || DEFAULT_RESOLUTION,
+        defaultCpus: cfg.default_cpus || 4,
         ...(homeSummary ? { pluginHome: homeSummary } : {}),
       });
       return;
@@ -16724,6 +17115,371 @@ async function handleUiRpc(msg) {
 
     if (method === 'ui/get_boot_logs') {
       reply(true, getBootLogSnapshot(params?.profile || ''));
+      return;
+    }
+
+    if (method === 'ui/bind_desktop_profile') {
+      const pid = String(params?.profileId || params?.profile || '').trim();
+      const found = (cfg.profiles || []).find((p) => p.id === pid);
+      if (!found) {
+        throw new PluginError('PROFILE_NOT_FOUND', t(`未找到档案「${pid}」。`, `Profile '${pid}' not found.`));
+      }
+      boundDesktopProfileId = found.id;
+      bc?.postMessage({ type: 'settings-changed' });
+      reply(true, { ok: true, boundDesktopProfileId, label: found.label || found.id });
+      return;
+    }
+
+    if (method === 'ui/models_state') {
+      const reqPid = String(params?.profile || cfg.defaultProfileId || '').trim();
+      const prof = (cfg.profiles || []).find((p) => p.id === reqPid) || (cfg.profiles || [])[0] || null;
+      const backend = String(params?.backend || prof?.backend || cfg.default_backend || 'cnb').toLowerCase() === 'github' ? 'github' : 'cnb';
+      const savedModels = sanitizeAiModelsList(cfg.ai_models);
+      let keyStatusMap = {};
+      let liveKeys = {};
+      if (cindy.node && typeof cindy.node.request === 'function') {
+        try {
+          if (savedModels.length > 0) {
+            const lk = await cindy.node.request({ method: 'vault/list_model_keys', params: { ids: savedModels.map((m) => m.id) }, timeoutMs: 8000 });
+            if (lk?.ok && lk.keys) keyStatusMap = lk.keys;
+          }
+          const lvs = await cindy.node.request({ method: 'vault/live_key_status', params: {}, timeoutMs: 8000 });
+          if (lvs?.ok && lvs.providers) liveKeys = lvs.providers;
+        } catch {}
+      }
+      const filtered = resolveFilteredChatModelsForBackend(cfg, backend, keyStatusMap);
+      const liveVoice = sanitizeLiveVoiceConfig(cfg.live_voice);
+      const matchingChat = filtered.availableModels.find((m) => {
+        const mp = String(m.provider || '').toLowerCase();
+        return m.id !== 'cnb-default' && m.hasKey && ((liveVoice.provider === 'glm' && mp === 'zhipu') || mp === liveVoice.provider);
+      });
+      reply(true, {
+        ok: true,
+        backend,
+        profileId: prof?.id || '',
+        profileLabel: prof?.label || prof?.id || '',
+        ...filtered,
+        liveVoice: {
+          ...liveVoice,
+          hasIndependentKey: Boolean(liveKeys[liveVoice.provider]?.configured),
+          keyMask: liveKeys[liveVoice.provider]?.mask || '',
+          canReuseChatKey: Boolean(matchingChat && liveVoice.provider !== 'custom'),
+          reusableChatLabel: matchingChat?.label || '',
+          reusableChatId: matchingChat?.id || '',
+          keyStatuses: liveKeys,
+        },
+      });
+      return;
+    }
+
+    if (method === 'ui/save_chat_model') {
+      const input = params && typeof params === 'object' ? params : {};
+      const provider = String(input.provider || 'custom').trim().toLowerCase();
+      if (!ALLOWED_AI_PROVIDERS.has(provider) || provider === 'cnb') {
+        throw new PluginError('INVALID_ARGUMENT', t(`不支持添加该供应商：${provider}`, `Unsupported provider: ${provider}`));
+      }
+      const rawId = String(input.id || `${provider}-${Date.now().toString(36)}`).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+      if (!rawId || rawId === 'cnb-default') throw new PluginError('INVALID_ARGUMENT', t('模型标识无效。', 'Invalid model entry ID.'));
+      const label = sanitizeSingleLineText(input.label || input.model || provider, 32) || provider;
+      const baseUrl = sanitizeSingleLineText(input.baseUrl || '', MAX_AI_BASE_URL_LENGTH);
+      const model = sanitizeSingleLineText(input.model || '', 160);
+      const visionModel = sanitizeSingleLineText(input.visionModel || '', 160);
+      const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      let keyMask = '';
+      let hasKey = false;
+      if (apiKey) {
+        if (!cindy.node || typeof cindy.node.request !== 'function') {
+          throw new PluginError('NODE_WORKER_UNAVAILABLE', t('本机加密库不可用。', 'Local vault worker unavailable.'));
+        }
+        const saved = await cindy.node.request({
+          method: 'vault/set_model_key',
+          params: { id: rawId, provider, baseUrl, apiKey },
+          timeoutMs: 10000,
+        });
+        if (!saved?.ok) throw new PluginError('VAULT_ERROR', saved?.message || t('保存 API Key 失败。', 'Failed to store API key.'));
+        hasKey = true;
+        keyMask = saved.mask || '';
+      }
+      const nextCfg = await mutateKvConfig((latestCfg) => {
+        const list = sanitizeAiModelsList(latestCfg.ai_models);
+        const idx = list.findIndex((m) => m.id === rawId);
+        const prev = idx >= 0 ? list[idx] : null;
+        const entry = {
+          id: rawId,
+          label,
+          provider,
+          baseUrl,
+          model,
+          visionModel,
+          hasKey: hasKey || Boolean(prev?.hasKey),
+          keyMask: keyMask || prev?.keyMask || '',
+          verified: input.verified !== undefined ? sanitizeVerifiedMeta(input.verified) : (prev?.verified || null),
+        };
+        if (idx >= 0) list[idx] = entry;
+        else list.push(entry);
+        return {
+          ...latestCfg,
+          ai_models: list,
+          ...(input.setActive ? { active_ai_model_id: rawId } : {}),
+        };
+      });
+      bc?.postMessage({ type: 'settings-changed' });
+      let hotPushed = false;
+      if (input.setActive && input.profile) {
+        try {
+          const target = resolveTargetProfile(nextCfg, { profile: input.profile });
+          const { running } = await listRunningWorkspaces(target);
+          if (running.length > 0 && running[0].baseUrl) {
+            const vs = getIsolatedVaultScope(target);
+            const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
+            const pr = await cindy.node.request({
+              method: 'vault/push_model_config',
+              params: { baseUrl: running[0].baseUrl, ...(vs ? { vaultScope: vs } : { viewerTicket: tk }), provider, modelEntryId: rawId, modelBaseUrl: baseUrl, model, visionModel },
+              timeoutMs: 12000,
+            });
+            hotPushed = Boolean(pr?.ok);
+          }
+        } catch {}
+      }
+      reply(true, { ok: true, id: rawId, hotPushed, ai_models: nextCfg.ai_models, active_ai_model_id: nextCfg.active_ai_model_id });
+      return;
+    }
+
+    if (method === 'ui/delete_chat_model') {
+      const id = String(params?.id || '').trim();
+      if (!id || id === 'cnb-default') throw new PluginError('INVALID_ARGUMENT', t('不能删除 CNB 内置默认模型。', 'Cannot delete CNB built-in model.'));
+      if (cindy.node && typeof cindy.node.request === 'function') {
+        await cindy.node.request({ method: 'vault/delete_model_key', params: { id }, timeoutMs: 8000 }).catch(() => {});
+      }
+      const nextCfg = await mutateKvConfig((latestCfg) => {
+        const list = sanitizeAiModelsList(latestCfg.ai_models).filter((m) => m.id !== id);
+        const nextActive = latestCfg.active_ai_model_id === id ? 'cnb-default' : latestCfg.active_ai_model_id;
+        return { ...latestCfg, ai_models: list, active_ai_model_id: nextActive };
+      });
+      bc?.postMessage({ type: 'settings-changed' });
+      reply(true, { ok: true, id, ai_models: nextCfg.ai_models, active_ai_model_id: nextCfg.active_ai_model_id });
+      return;
+    }
+
+    if (method === 'ui/select_chat_model') {
+      const id = String(params?.id || 'cnb-default').trim();
+      const targetProfileId = String(params?.profile || cfg.defaultProfileId || '').trim();
+      const prof = (cfg.profiles || []).find((p) => p.id === targetProfileId) || (cfg.profiles || [])[0] || null;
+      const backend = prof?.backend === 'github' ? 'github' : 'cnb';
+      if (id === 'cnb-default' && backend === 'github') {
+        throw new PluginError('MODEL_UNAVAILABLE_ON_HOST', t('CNB 内置 AI 仅在 CNB 云主机可用，GitHub 主机请添加外部模型。', 'CNB built-in AI is unavailable on GitHub hosts.'));
+      }
+      const nextCfg = await mutateKvConfig((latestCfg) => {
+        if (id !== 'cnb-default' && !sanitizeAiModelsList(latestCfg.ai_models).some((m) => m.id === id)) {
+          throw new PluginError('MODEL_NOT_FOUND', t('未找到指定模型配置。', 'Model entry not found.'));
+        }
+        return { ...latestCfg, active_ai_model_id: id };
+      });
+      bc?.postMessage({ type: 'settings-changed' });
+      let hotPushed = false;
+      if (prof) {
+        try {
+          const target = resolveTargetProfile(nextCfg, { profile: prof.id });
+          const { running } = await listRunningWorkspaces(target);
+          if (running.length > 0 && running[0].baseUrl) {
+            const vs = getIsolatedVaultScope(target);
+            const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
+            const entry = id === 'cnb-default' ? { provider: 'cnb', baseUrl: '', model: 'hy4-flash', visionModel: 'hy4-flash' } : sanitizeAiModelsList(nextCfg.ai_models).find((m) => m.id === id);
+            if (entry) {
+              const pr = await cindy.node.request({
+                method: 'vault/push_model_config',
+                params: {
+                  baseUrl: running[0].baseUrl,
+                  ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
+                  provider: entry.provider,
+                  ...(id !== 'cnb-default' ? { modelEntryId: id } : {}),
+                  modelBaseUrl: entry.baseUrl,
+                  model: entry.model,
+                  visionModel: entry.visionModel,
+                },
+                timeoutMs: 12000,
+              });
+              hotPushed = Boolean(pr?.ok);
+            }
+          }
+        } catch {}
+      }
+      reply(true, { ok: true, active_ai_model_id: id, hotPushed });
+      return;
+    }
+
+    if (method === 'ui/test_chat_model') {
+      const input = params && typeof params === 'object' ? params : {};
+      const provider = String(input.provider || 'openai').trim().toLowerCase();
+      const targetPid = String(input.profile || cfg.defaultProfileId || '').trim();
+      const prof = (cfg.profiles || []).find((p) => p.id === targetPid) || null;
+      // Prefer testing via running cloud desktop gateway when available (measures real cloud egress!)
+      let testResult = null;
+      if (prof && input.preferCloud !== false) {
+        try {
+          const target = resolveTargetProfile(cfg, { profile: prof.id });
+          const cached = knownActiveWorkspaces.get(target.id);
+          if (cached?.baseUrl && Date.now() - cached.verifiedAt < KNOWN_ACTIVE_WORKSPACE_TTL_MS && (!input.modelEntryId || input.apiKey)) {
+            const vs = getIsolatedVaultScope(target);
+            const resp = await gatewayApi(cached.baseUrl, 'POST', '/chat/test', {
+              body: {
+                provider,
+                ...(input.baseUrl ? { baseUrl: input.baseUrl } : {}),
+                ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+                ...(input.model ? { model: input.model } : {}),
+              },
+              timeoutMs: 10000,
+              vaultScope: vs,
+            });
+            if (resp.status === 200 && resp.data) {
+              testResult = { ...resp.data, via: 'cloud' };
+            }
+          }
+        } catch {}
+      }
+      if (!testResult) {
+        if (!cindy.node || typeof cindy.node.request !== 'function') {
+          throw new PluginError('NODE_WORKER_UNAVAILABLE', t('本机校验通道不可用。', 'Local probe worker unavailable.'));
+        }
+        const localRes = await cindy.node.request({
+          method: 'ai/test_chat',
+          params: {
+            provider,
+            baseUrl: input.baseUrl || '',
+            apiKey: input.apiKey || '',
+            model: input.model || '',
+            ...(input.modelEntryId ? { modelEntryId: input.modelEntryId } : {}),
+          },
+          timeoutMs: 16000,
+        });
+        testResult = { ...(localRes || { ok: false, message: '校验无响应' }), via: 'local' };
+      }
+      // Persist verification badge if testing an existing saved model entry
+      if (input.modelEntryId && input.modelEntryId !== 'cnb-default') {
+        const entryId = String(input.modelEntryId).trim();
+        await mutateKvConfig((latestCfg) => {
+          const list = sanitizeAiModelsList(latestCfg.ai_models);
+          const idx = list.findIndex((m) => m.id === entryId);
+          if (idx < 0) return null;
+          list[idx] = {
+            ...list[idx],
+            verified: sanitizeVerifiedMeta({
+              ok: Boolean(testResult.ok),
+              latencyMs: testResult.latencyMs || 0,
+              errorCode: testResult.errorCode || '',
+              message: testResult.message || '',
+              models: Array.isArray(testResult.models) ? testResult.models : undefined,
+              at: Date.now(),
+            }),
+          };
+          return { ...latestCfg, ai_models: list };
+        }).catch(() => {});
+      }
+      reply(true, testResult);
+      return;
+    }
+
+    if (method === 'ui/save_live_voice') {
+      const input = params && typeof params === 'object' ? params : {};
+      const curLv = sanitizeLiveVoiceConfig(cfg.live_voice);
+      const nextLv = sanitizeLiveVoiceConfig({ ...curLv, ...input });
+      const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+      if (apiKey && cindy.node && typeof cindy.node.request === 'function') {
+        const saved = await cindy.node.request({
+          method: 'vault/set_live_key',
+          params: { provider: nextLv.provider, wsUrl: nextLv.wsUrl, apiKey },
+          timeoutMs: 10000,
+        });
+        if (!saved?.ok) throw new PluginError('VAULT_ERROR', saved?.message || t('保存语音 API Key 失败。', 'Failed to store live voice key.'));
+      }
+      const nextCfg = await mutateKvConfig((latestCfg) => ({ ...latestCfg, live_voice: nextLv }));
+      bc?.postMessage({ type: 'settings-changed' });
+      let hotPushed = false;
+      const targetPid = String(input.profile || nextCfg.defaultProfileId || '').trim();
+      const prof = (nextCfg.profiles || []).find((p) => p.id === targetPid) || null;
+      if (prof && cindy.node && typeof cindy.node.request === 'function') {
+        try {
+          const target = resolveTargetProfile(nextCfg, { profile: prof.id });
+          const { running } = await listRunningWorkspaces(target);
+          if (running.length > 0 && running[0].baseUrl) {
+            const vs = getIsolatedVaultScope(target);
+            const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
+            const reuseModel = sanitizeAiModelsList(nextCfg.ai_models).find((m) => {
+              const mp = String(m.provider || '').toLowerCase();
+              return m.hasKey && ((nextLv.provider === 'glm' && mp === 'zhipu') || mp === nextLv.provider);
+            });
+            const pr = await cindy.node.request({
+              method: 'vault/push_live_config',
+              params: {
+                baseUrl: running[0].baseUrl,
+                ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
+                enabled: nextLv.enabled,
+                provider: nextLv.provider,
+                label: nextLv.label,
+                model: nextLv.model,
+                voice: nextLv.voice,
+                wsUrl: nextLv.wsUrl,
+                reuseChatKey: nextLv.reuseChatKey,
+                ...(reuseModel ? { reuseModelEntryId: reuseModel.id } : {}),
+              },
+              timeoutMs: 12000,
+            });
+            hotPushed = Boolean(pr?.ok);
+          }
+        } catch {}
+      }
+      reply(true, { ok: true, liveVoice: nextLv, hotPushed });
+      return;
+    }
+
+    if (method === 'ui/clear_live_voice_key') {
+      const provider = String(params?.provider || cfg.live_voice?.provider || 'qwen').trim().toLowerCase();
+      if (cindy.node && typeof cindy.node.request === 'function') {
+        await cindy.node.request({ method: 'vault/clear_live_key', params: { provider }, timeoutMs: 8000 }).catch(() => {});
+      }
+      bc?.postMessage({ type: 'settings-changed' });
+      reply(true, { ok: true, provider, cleared: true });
+      return;
+    }
+
+    if (method === 'ui/test_live_voice') {
+      const input = params && typeof params === 'object' ? params : {};
+      const provider = String(input.provider || cfg.live_voice?.provider || 'qwen').trim().toLowerCase();
+      const reuseModel = input.reuseChatKey !== false
+        ? sanitizeAiModelsList(cfg.ai_models).find((m) => {
+            const mp = String(m.provider || '').toLowerCase();
+            return m.hasKey && ((provider === 'glm' && mp === 'zhipu') || mp === provider);
+          })
+        : null;
+      if (!cindy.node || typeof cindy.node.request !== 'function') {
+        throw new PluginError('NODE_WORKER_UNAVAILABLE', t('本机语音校验通道不可用。', 'Local voice probe worker unavailable.'));
+      }
+      const res = await cindy.node.request({
+        method: 'ai/test_live',
+        params: {
+          provider,
+          wsUrl: input.wsUrl || '',
+          apiKey: input.apiKey || '',
+          model: input.model || '',
+          voice: input.voice || '',
+          ...(reuseModel ? { reuseModelEntryId: reuseModel.id } : {}),
+        },
+        timeoutMs: 15000,
+      });
+      await mutateKvConfig((latestCfg) => ({
+        ...latestCfg,
+        live_voice: {
+          ...sanitizeLiveVoiceConfig(latestCfg.live_voice),
+          verified: sanitizeVerifiedMeta({
+            ok: Boolean(res?.ok),
+            latencyMs: res?.latencyMs || 0,
+            errorCode: res?.errorCode || '',
+            message: res?.message || '',
+            at: Date.now(),
+          }),
+        },
+      })).catch(() => {});
+      reply(true, res || { ok: false, message: '语音校验无响应' });
       return;
     }
 

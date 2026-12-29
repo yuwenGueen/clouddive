@@ -4,8 +4,8 @@
   "id": "clouddive",
   "name": "CloudDive 云桌面",
   "version": "0.6.0",
-  "releaseNotes": "v0.6.0（零档案极速一步启动 + 简化渐进式配置 UI + 真实 api.cnb.cool 协议兼容，严格 < 1.0.0，零新增权限）：\n1. 真实 api.cnb.cool 5 处协议兼容：完整识别 CNB Secret 密钥仓（visibility_level=Secret / HTTP 403 errcode 7，抛出 CNB_SECRET_REPO_TOKEN_FORBIDDEN，未显式指定密钥仓时自动回退 <owner>/clouddive-secrets）；单分支精确剥离 refs/heads/ 前缀；支持 GET /<slug>/-/git/head 默认分支解析、CNB 空仓 200 {type:'empty'} 与完整 X-Cnb-Total / Link 分页枚举；兼容 CNB POST /{owner}/-/repos 空体 201 Created 只读回查与空分支核验；禁止 secretsRepo 与运行仓同名并严格校验根目录单层密钥文件名。\n2. clouddive_up 零档案极速一步启动：0 档案且未传 profile 时自动校验目标后端凭证（严禁跨后端切换、CNB 严禁调用 connect_account）、全量分页发现已有 CloudDive 私有仓（枚举/探测不全报 EXISTING_REPO_DISCOVERY_AMBIGUOUS，多仓报 MULTIPLE_EXISTING_REPOS，单仓 CNB 无损 adopt-isolated 接入并带 skipTemplateWrite 保护冷启动不改 .cnb.yml，0 仓或 createNew:true 自动按单令牌 prepare_isolated_new 建仓并立即开机）；GitHub 缺本地密钥自动建仓落盘 pendingSecretsSync 不留孤儿仓；ui/up 与工作台/面板同步接通一键零档案启动。\n3. 简化渐进式配置 UI：设置页首屏聚焦 3 步极简引导（选后端 → 贴令牌 → 识别已有仓或一键建仓），将低频专家项整洁折叠进 <details> 高级设置；工作台与面板 0 档案态新增一键启动云桌面与多仓/多组织交互选择。权限集与上一版本完全一致，零新增权限。",
-  "description": "无需安装 CLI，在 Cindy 右侧栏按需拉起持久化 Linux 云桌面与远程浏览器，支持 CNB/GitHub 私有仓接入、建仓初始化与登录交接。",
+  "releaseNotes": "v0.6.0：全新「使用」右侧四栏快捷面板（控制 / 连接 / 模型 / 偏好），清爽插件详情页、浅深色外观切换、在线/离线双圆点自动标注、10 字限长多主机命名与热切、CPU 核数自适应帧率（2C→20 / 4·8C→30 / 16C+→60fps）、按主机过滤多 AI 模型与自定义提供商连通校验、独立实时语音模型热注入与握手校验，以及零外链确认弹窗内置秒开云桌面（严格 < 1.0.0，零新增权限）。",
+  "description": "不用装命令行，在 Cindy 里按需拉起专属云端 Linux 桌面和浏览器，支持多云主机命名、自适应高帧率与多 AI / 独立语音模型。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
   "readme": {
@@ -23,11 +23,16 @@
   "launch": "on-demand",
   "showTaskPreferences": false,
   "settingsHtml": "ui/settings.html",
+  "panel": {
+    "title": "CloudDive 云桌面",
+    "html": "ui/panel.html",
+    "position": "tab"
+  },
   "mobile": {
     "channels": [
       "clouddive-plugin-v1"
     ],
-    "settings": "ui/settings.html"
+    "panel": "ui/panel.html"
   },
   "preview": {
     "hosts": [
@@ -187,16 +192,6 @@
           }
         },
         {
-          "uri": "ui://clouddive/workbench",
-          "file": "ui/workbench.html",
-          "prefersBorder": false,
-          "localOnly": true,
-          "csp": {
-            "connectDomains": [],
-            "resourceDomains": []
-          }
-        },
-        {
           "uri": "ui://clouddive/desktop-live",
           "file": "ui/desktop-live.html",
           "prefersBorder": false,
@@ -228,12 +223,6 @@
           "scope": "task"
         },
         {
-          "id": "workbench",
-          "title": "CloudDive 工作台",
-          "resourceUri": "ui://clouddive/workbench",
-          "scope": "global"
-        },
-        {
           "id": "desktop-live",
           "title": "CloudDive 云桌面",
           "resourceUri": "ui://clouddive/desktop-live",
@@ -241,14 +230,6 @@
         }
       ],
       "contributions": [
-        {
-          "id": "nav-workbench",
-          "title": "CloudDive",
-          "position": "sidebar.navigation",
-          "icon": "globe",
-          "view": "workbench",
-          "visible": true
-        },
         {
           "id": "titlebar-desktop",
           "title": "CloudDive 云桌面",
@@ -330,7 +311,7 @@
         {
           "id": "viewer_open_mode",
           "title": "默认画面打开方式",
-          "description": "唤醒或登录交接时如何在 Cindy 中展示 20fps 实时云桌面。",
+          "description": "唤醒或登录交接时如何在 Cindy 中展示自适应高清实时云桌面。",
           "type": "string",
           "default": "sidebar",
           "options": [
@@ -381,7 +362,7 @@
   "tools": [
     {
       "name": "clouddive_up",
-      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率与 autoOverlay 偏好，并在 Cindy 右侧栏展开 20fps 高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在设置页保存 cnb_token。",
+      "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率、自适应帧率与 autoOverlay 偏好，并在 Cindy 内展开高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在插件详情页点「使用」展开右侧面板保存 cnb_token。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -490,7 +471,7 @@
     },
     {
       "name": "clouddive_open_viewer",
-      "description": "为运行中的 CloudDive 云桌面签发 30 分钟有效 Viewer 票据，并直接在 Cindy 右侧栏内置浏览器中展开 20fps 高清交互画面。",
+      "description": "为运行中的 CloudDive 云桌面签发 30 分钟有效 Viewer 票据，并直接在 Cindy 内置云桌面视图中展开高清交互画面。",
       "parameters": {
         "type": "object",
         "properties": {

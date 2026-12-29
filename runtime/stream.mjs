@@ -15,7 +15,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
-import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS, detectCpuCount } from "./resolution.mjs";
+import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS, detectCpuCount, detectEffectiveCpuCount } from "./resolution.mjs";
 
 export const FRAME_H264_KEY = 0x01;
 export const FRAME_H264_DELTA = 0x02;
@@ -32,6 +32,47 @@ export const MAX_STILL_PNG_BYTES = 1536 * 1024; // 1.5 MiB cap at 1280x800 befor
 export const MAX_STILL_PNG_BYTES_HI_RES = 5 * 1024 * 1024; // 5 MiB upper bound for high-resolution lossless PNG stills
 export const H264_DEFAULT_FPS = 20;
 export const MJPEG_DEFAULT_FPS = 12;
+export const FPS_PRESETS = Object.freeze([20, 30, 60]);
+export const AVAILABLE_FPS_MODES = Object.freeze(["auto", 20, 30, 60]);
+
+export function normalizeFpsMode(raw) {
+  if (raw === null || raw === undefined) return "auto";
+  const s = String(raw).trim().toLowerCase();
+  if (!s || s === "auto" || s === "default") return "auto";
+  const n = Number(s);
+  if (n === 20 || n === 30 || n === 60) return n;
+  return "auto";
+}
+
+/**
+ * Match H.264 stream frame rate to effective container CPU quota and resolution:
+ * - >1080p (e.g. 1920x1200, 2560x1440): >=8C -> 30fps, <=4C -> 20fps
+ * - <=1080p: >=16C -> 60fps, >=4C -> 30fps, <=2C -> 20fps
+ */
+export function resolveAdaptiveH264Fps({
+  cpuCount = null,
+  width = DEFAULT_WIDTH,
+  height = DEFAULT_HEIGHT,
+  env = process.env,
+} = {}) {
+  const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
+  const effCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectEffectiveCpuCount({ env });
+  const w = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
+  const h = Math.max(16, Math.round(Number(height) || DEFAULT_HEIGHT));
+  const isHiRes = w * h > DEFAULT_WIDTH * DEFAULT_HEIGHT;
+  if (isHiRes) {
+    return effCpus >= 8 ? 30 : 20;
+  }
+  if (effCpus >= 16) return 60;
+  if (effCpus >= 4) return 30;
+  return 20;
+}
+
+export function resolveEffectiveH264Fps(fpsMode = "auto", opts = {}) {
+  const mode = normalizeFpsMode(fpsMode);
+  if (mode === "auto") return resolveAdaptiveH264Fps(opts);
+  return mode;
+}
 
 // ITU-T H.264 Annex A Table A-1 level limits (MaxFS in 16x16 macroblocks, MaxMBPS, MaxBR in kbps).
 export const H264_LEVELS = Object.freeze([
@@ -162,6 +203,11 @@ export function resolveH264EncodingSpec(
   const pixels = w * h;
   const ratio = pixels / BASE_PIXELS;
 
+  const rate = Math.max(1, Number(fps) || H264_DEFAULT_FPS);
+  const fpsScale = rate > H264_DEFAULT_FPS ? Math.pow(rate / H264_DEFAULT_FPS, 0.45) : 1;
+  const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
+  const effCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectEffectiveCpuCount();
+
   let bitrate = base.bitrate;
   let maxrate = base.maxrate;
   let bufsize = base.bufsize;
@@ -171,23 +217,39 @@ export function resolveH264EncodingSpec(
   if (ratio > 1) {
     const hi = HIGH_RES_H264_TUNING[q];
     const factor = Math.sqrt(ratio);
-    const bK = Math.min(hi.maxBitrateKbps, scaleKbps(hi.baseBitrateKbps, factor));
-    const mK = Math.min(hi.maxMaxrateKbps, scaleKbps(hi.baseMaxrateKbps, factor));
+    const fpsCapMult = rate > H264_DEFAULT_FPS ? Math.min(1.5, fpsScale) : 1;
+    const maxBK = scaleKbps(hi.maxBitrateKbps, fpsCapMult);
+    const maxMK = scaleKbps(hi.maxMaxrateKbps, fpsCapMult);
+    const bK = Math.min(maxBK, scaleKbps(hi.baseBitrateKbps, factor * fpsScale));
+    const mK = Math.min(maxMK, scaleKbps(hi.baseMaxrateKbps, factor * fpsScale));
     const bufK = scaleKbps(mK, 0.5);
-    const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
-    const effCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectCpuCount();
     bitrate = `${bK}k`;
     maxrate = `${mK}k`;
     bufsize = `${bufK}k`;
     preset = "ultrafast";
-    threads = Math.max(2, Math.min(4, Math.floor(effCpus / 2)));
+    const threadCap = rate >= 60 && effCpus >= 16 ? 8 : rate >= 30 && effCpus >= 8 ? 6 : 4;
+    threads = Math.max(2, Math.min(threadCap, Math.floor(effCpus / 2)));
+    maxrateKbps = mK;
+  } else if (rate > H264_DEFAULT_FPS) {
+    const bK = scaleKbps(parseKbps(base.bitrate), fpsScale);
+    const mK = scaleKbps(parseKbps(base.maxrate), fpsScale);
+    const bufK = scaleKbps(mK, 0.5);
+    bitrate = `${bK}k`;
+    maxrate = `${mK}k`;
+    bufsize = `${bufK}k`;
+    preset = rate >= 60 ? "ultrafast" : base.preset;
+    const threadCap = rate >= 60 && effCpus >= 16 ? 8 : rate >= 30 && effCpus >= 8 ? 6 : 4;
+    threads = Math.max(2, Math.min(threadCap, Math.floor(effCpus / 2)));
     maxrateKbps = mK;
   }
+
+  const gop = rate > H264_DEFAULT_FPS ? Math.max(H264_GOP_FRAMES, Math.round(rate * 5)) : H264_GOP_FRAMES;
+  const keyintMin = rate > H264_DEFAULT_FPS ? Math.max(H264_KEYINT_MIN_FRAMES, Math.round(rate * 2.5)) : H264_KEYINT_MIN_FRAMES;
 
   const lvl = resolveH264Level({
     width: w,
     height: h,
-    fps,
+    fps: rate,
     profile: base.profile,
     maxrateKbps,
     minLevel: base.level,
@@ -200,6 +262,9 @@ export function resolveH264EncodingSpec(
     bufsize,
     preset,
     threads,
+    gop,
+    keyintMin,
+    fps: rate,
     level: lvl.level,
     avcCodec: `${prefix}${lvl.idc}`,
   };
@@ -245,7 +310,7 @@ export function buildH264Args(display, width, height, quality = "hd", fps = H264
     ...(spec.threads ? ["-threads", String(spec.threads)] : []),
     "-preset", spec.preset, "-tune", "zerolatency",
     "-pix_fmt", "yuv420p", "-profile:v", spec.profile, "-level", spec.level,
-    "-g", String(H264_GOP_FRAMES), "-keyint_min", String(H264_KEYINT_MIN_FRAMES), "-sc_threshold", "0",
+    "-g", String(spec.gop || H264_GOP_FRAMES), "-keyint_min", String(spec.keyintMin || H264_KEYINT_MIN_FRAMES), "-sc_threshold", "0",
     "-b:v", spec.bitrate, "-maxrate", spec.maxrate, "-bufsize", spec.bufsize,
     "-x264-params", "repeat-headers=1:annexb=1:aud=1",
     "-f", "h264", "pipe:1",
@@ -441,6 +506,8 @@ export function createStreamHub({
   display = process.env.DISPLAY || ":99",
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
+  cpuCount = null,
+  fpsMode = undefined,
   resolutionSwitchable = false,
   availableResolutions = PRESET_RESOLUTIONS,
   childEnv = process.env,
@@ -451,6 +518,15 @@ export function createStreamHub({
 } = {}) {
   let curWidth = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
   let curHeight = Math.max(16, Math.round(Number(height) || DEFAULT_HEIGHT));
+  const parsedHubCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
+  const effectiveCpuCount = Number.isInteger(parsedHubCpu) && parsedHubCpu >= 1
+    ? parsedHubCpu
+    : detectEffectiveCpuCount({ env: childEnv });
+  let hubFpsMode = normalizeFpsMode(
+    fpsMode !== undefined ? fpsMode : (childEnv?.CLOUDDIVE_FPS_MODE ?? childEnv?.CLOUDDIVE_FPS ?? "auto"),
+  );
+  const currentAutoFps = () => resolveAdaptiveH264Fps({ cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv });
+  const desiredH264Fps = () => resolveEffectiveH264Fps(hubFpsMode, { cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv });
   const isSwitchable = () =>
     typeof resolutionSwitchable === "function"
       ? Boolean(resolutionSwitchable())
@@ -468,6 +544,7 @@ export function createStreamHub({
   // Shared H.264 producer state
   let h264Proc = null;
   let h264Quality = "hd";
+  let h264Fps = desiredH264Fps();
   let h264StopTimer = null;
   let h264Gen = 0;
   let lastKeyframe = null;
@@ -533,6 +610,8 @@ export function createStreamHub({
 
   function sendHello(client) {
     const effectiveQuality = client.codec === "h264" ? desiredQualityFor("h264") : desiredQualityFor("jpeg");
+    const autoFps = currentAutoFps();
+    const activeH264Fps = desiredH264Fps();
     client.awaitingMotionNotify = false;
     sendJson(client, {
       type: "hello",
@@ -544,8 +623,12 @@ export function createStreamHub({
       resolution: `${curWidth}x${curHeight}`,
       resolutionSwitchable: isSwitchable(),
       availableResolutions: [...availableResolutions],
-      fps: client.codec === "h264" ? H264_DEFAULT_FPS : MJPEG_DEFAULT_FPS,
-      avcCodec: avcCodecForQuality(effectiveQuality, curWidth, curHeight, H264_DEFAULT_FPS),
+      fps: client.codec === "h264" ? activeH264Fps : MJPEG_DEFAULT_FPS,
+      fpsMode: hubFpsMode,
+      autoFps,
+      cpuCount: effectiveCpuCount,
+      availableFpsModes: [...AVAILABLE_FPS_MODES],
+      avcCodec: avcCodecForQuality(effectiveQuality, curWidth, curHeight, activeH264Fps),
       stillProtocol: STILL_PROTOCOL_VERSION,
       stillFormat: preferredStillFormat(client.quality),
       motionEpoch,
@@ -808,17 +891,19 @@ export function createStreamHub({
       h264StopTimer = null;
     }
     const wantQuality = desiredQualityFor("h264");
-    if (h264Proc && h264Quality === wantQuality) return false;
-    const qualityChanged = Boolean(h264Proc && h264Quality !== wantQuality);
-    if (qualityChanged) {
+    const wantFps = desiredH264Fps();
+    if (h264Proc && h264Quality === wantQuality && h264Fps === wantFps) return false;
+    const paramsChanged = Boolean(h264Proc && (h264Quality !== wantQuality || h264Fps !== wantFps));
+    if (paramsChanged) {
       stopH264Producer();
     }
     if (!preserveStreamGen) {
       streamGen += 1;
     }
     h264Quality = wantQuality;
+    h264Fps = wantFps;
     const gen = ++h264Gen;
-    const didNotifyPeers = Boolean((qualityChanged || notifyOnStart) && notifyPeers);
+    const didNotifyPeers = Boolean((paramsChanged || notifyOnStart) && notifyPeers);
     if (didNotifyPeers) {
       lastKeyframe = null;
       bumpMotion(Date.now(), { scheduleStill: true });
@@ -834,6 +919,7 @@ export function createStreamHub({
           onH264Au(au);
         },
         quality: wantQuality,
+        fps: wantFps,
         width: curWidth,
         height: curHeight,
       });
@@ -843,7 +929,7 @@ export function createStreamHub({
       if (gen !== h264Gen) return;
       onH264Au(au);
     });
-    const args = buildH264Args(display, curWidth, curHeight, wantQuality);
+    const args = buildH264Args(display, curWidth, curHeight, wantQuality, wantFps, { cpuCount: effectiveCpuCount });
     const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
     const proc = spawn(wrapped.command, wrapped.args, {
       env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
@@ -1081,6 +1167,8 @@ export function createStreamHub({
                   scheduleClientStill(client);
                 }
               }
+            } else if (msg.type === "fps" || msg.type === "set_fps") {
+              setFpsMode(msg.fpsMode !== undefined ? msg.fpsMode : msg.fps);
             } else if (msg.type === "mode") {
               const next = resolveCodec(msg.codec);
               if (next !== "none" && next !== client.codec) {
@@ -1153,13 +1241,50 @@ export function createStreamHub({
     return true;
   }
 
+  function setFpsMode(rawMode) {
+    const nextMode = normalizeFpsMode(rawMode);
+    const prevMode = hubFpsMode;
+    const prevFps = desiredH264Fps();
+    hubFpsMode = nextMode;
+    const nextFps = desiredH264Fps();
+    const autoFps = currentAutoFps();
+    const modeChanged = nextMode !== prevMode;
+    const fpsChanged = nextFps !== prevFps;
+    if (fpsChanged) {
+      const restarted = clientsFor("h264").length > 0 ? ensureH264Producer({ notifyPeers: true }) : false;
+      if (!restarted) {
+        h264Fps = nextFps;
+        for (const c of activeClients()) sendHello(c);
+      } else {
+        for (const c of clientsFor("jpeg")) sendHello(c);
+      }
+    } else if (modeChanged) {
+      for (const c of activeClients()) sendHello(c);
+    }
+    return {
+      changed: modeChanged || fpsChanged,
+      fpsMode: hubFpsMode,
+      fps: nextFps,
+      autoFps,
+      cpuCount: effectiveCpuCount,
+      availableFpsModes: [...AVAILABLE_FPS_MODES],
+    };
+  }
+
   function stats() {
+    const autoFps = currentAutoFps();
+    const activeFps = desiredH264Fps();
     return {
       capabilities: caps,
       width: curWidth,
       height: curHeight,
       resolution: `${curWidth}x${curHeight}`,
       resolutionSwitchable: isSwitchable(),
+      fps: activeFps,
+      fpsMode: hubFpsMode,
+      autoFps,
+      cpuCount: effectiveCpuCount,
+      availableFpsModes: [...AVAILABLE_FPS_MODES],
       clients: clients.size,
       h264Clients: clientsFor("h264").length,
       jpegClients: clientsFor("jpeg").length,
@@ -1171,5 +1296,5 @@ export function createStreamHub({
     };
   }
 
-  return { handleUpgrade, shutdown, stats, notifyActivity, setResolution };
+  return { handleUpgrade, shutdown, stats, notifyActivity, setResolution, setFpsMode };
 }
