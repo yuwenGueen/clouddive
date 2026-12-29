@@ -388,6 +388,7 @@ export function createControlHub({
       willShutdown: extra.willShutdown !== undefined ? Boolean(extra.willShutdown) : lifecycle.willShutdown,
       message: extra.message !== undefined ? extra.message : null,
       archive: extra.archive !== undefined ? extra.archive : null,
+      ...(extra.archiveSkipped !== undefined ? { archiveSkipped: Boolean(extra.archiveSkipped) } : {}),
       updatedAt: Date.now(),
     };
     emitter.emit("lifecycle", { ...lifecycle });

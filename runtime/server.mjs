@@ -2276,8 +2276,149 @@ async function stopCurrentWorkspace() {
   return { ok: false, backend: "cnb", error: "All CNB workspace stop API attempts failed.", attempts };
 }
 
+function getSelfShutdownCapabilities(env = process.env) {
+  const backend = detectRuntimeBackend(env);
+  const restoreFailed = existsSync(RESTORE_FAILED_FILE);
+  if (backend === "github") {
+    const codespaceName = (env.CODESPACE_NAME || "").trim();
+    const token = (env.CLOUDDIVE_GH_TOKEN || env.GITHUB_TOKEN || env.GH_TOKEN || "").trim();
+    return {
+      supported: Boolean(token && codespaceName),
+      backend: "github",
+      ephemeral: EPHEMERAL,
+      restoreFailed,
+    };
+  }
+  const sn = (env.CNB_BUILD_ID || "").trim();
+  const token = (env.CLOUDDIVE_CNB_TOKEN || env.CNB_TOKEN || "").trim();
+  return {
+    supported: Boolean(token && sn),
+    backend: "cnb",
+    ephemeral: EPHEMERAL,
+    restoreFailed,
+  };
+}
+
+function isJsonContentType(req) {
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  return ct === "application/json" || ct.startsWith("application/json;");
+}
+
+let manualShutdownPromise = null;
+
+async function runSelfShutdown({ reason = "manual-shutdown", skipSave = false, forceSave = false } = {}) {
+  if (manualShutdownPromise) return manualShutdownPromise;
+  const caps = getSelfShutdownCapabilities(process.env);
+  if (!caps.supported) {
+    const errMsg =
+      caps.backend === "github"
+        ? "Current environment lacks GitHub Codespaces self-shutdown credentials (GITHUB_TOKEN / CODESPACE_NAME). Stop the container from your host or CLI instead."
+        : "Current environment lacks CNB workspace self-shutdown credentials (CNB_TOKEN / CNB_BUILD_ID). Stop the container from your host or CLI instead.";
+    return {
+      ok: false,
+      status: 501,
+      code: "SELF_SHUTDOWN_UNSUPPORTED",
+      backend: caps.backend,
+      error: errMsg,
+    };
+  }
+  if (shuttingDown) {
+    return {
+      ok: true,
+      status: 200,
+      shuttingDown: true,
+      alreadyShuttingDown: true,
+      backend: caps.backend,
+    };
+  }
+
+  manualShutdownPromise = (async () => {
+    let saveResult = null;
+    let archiveSkipped = false;
+    if (skipSave) {
+      archiveSkipped = true;
+      saveResult = { ok: true, skipped: true, reason: "skip_save" };
+    } else if (EPHEMERAL) {
+      archiveSkipped = true;
+      saveResult = await runSave({ reason, force: false, restartChrome: false, willShutdown: true });
+    } else if (existsSync(RESTORE_FAILED_FILE) && !forceSave) {
+      archiveSkipped = true;
+      console.warn(
+        `[clouddive] manual shutdown (${reason}): restore-failed marker present, skipping upload to protect remote archives.`,
+      );
+      saveResult = { ok: true, skipped: true, reason: "restore_failed_protected", restoreFailed: true };
+    } else {
+      saveResult = await runSave({ reason, force: Boolean(forceSave), restartChrome: false, willShutdown: true });
+      if (!saveResult?.ok) {
+        return {
+          ok: false,
+          status: 409,
+          stage: "save",
+          code: "SAVE_FAILED",
+          error: saveResult?.error || "Encrypted archive save failed; shutdown aborted to protect data.",
+          save: saveResult,
+        };
+      }
+      archiveSkipped = Boolean(saveResult.skipped);
+    }
+
+    shuttingDown = true;
+    idleShutdownState = "stopping";
+    const archiveName = saveResult?.archive || null;
+    controlHub.setLifecycle("shutting_down", {
+      reason: String(reason),
+      willShutdown: true,
+      archive: archiveName,
+      archiveSkipped,
+      message: archiveSkipped
+        ? "Cloud desktop shutting down (archive skipped)..."
+        : "Cloud desktop state saved; shutting down...",
+    });
+    if (viewerEventClients.size > 0) {
+      await new Promise((r) => setTimeout(r, 60));
+    }
+
+    const stopRes = await stopCurrentWorkspace();
+    console.log(`[clouddive] manual self-stop result (reason=${reason}): ${JSON.stringify(stopRes)}`);
+    if (!stopRes.ok) {
+      shuttingDown = false;
+      idleShutdownState = "stop-failed";
+      controlHub.setLifecycle("running", {
+        reason: String(reason),
+        willShutdown: false,
+        archive: archiveName,
+        message: null,
+      });
+      return {
+        ok: false,
+        status: 502,
+        stage: "stop",
+        code: "WORKSPACE_STOP_FAILED",
+        error: stopRes.error || "Workspace stop API call failed.",
+        save: saveResult,
+        stop: stopRes,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      shuttingDown: true,
+      backend: stopRes.backend || caps.backend,
+      method: stopRes.method || null,
+      archiveSkipped,
+      save: saveResult,
+      stop: stopRes,
+    };
+  })().finally(() => {
+    manualShutdownPromise = null;
+  });
+
+  return manualShutdownPromise;
+}
+
 async function checkIdleShutdown() {
-  if (IDLE_TIMEOUT_MS <= 0 || idleCheckRunning || shuttingDown || savePromise || inflight > 0) return;
+  if (IDLE_TIMEOUT_MS <= 0 || idleCheckRunning || shuttingDown || manualShutdownPromise || savePromise || inflight > 0) return;
   if (!existsSync(READY_FILE)) return;
   const idleMs = controlHub.getIdleMs(inflight);
   if (idleMs < IDLE_TIMEOUT_MS) return;
@@ -4443,6 +4584,44 @@ async function handle(req, res) {
     return handleFpsSwitchRequest(req, res);
   }
 
+  // Viewer-initiated encrypted snapshot save (restarts Chrome automatically so session stays live)
+  if (req.method === "POST" && url.pathname === "/viewer/save") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    if (!isJsonContentType(req)) {
+      return json(res, 415, { ok: false, error: "Content-Type must be application/json." });
+    }
+    const body = await readJson(req, 16 * 1024).catch(() => ({}));
+    const result = await runSave({
+      reason: "viewer-manual",
+      force: Boolean(body?.force),
+      restartChrome: body?.restartChrome !== false,
+      willShutdown: false,
+    });
+    return json(res, result.ok ? 200 : 409, result);
+  }
+
+  // Viewer-initiated one-click save & self-shutdown (requires JSON + explicit confirm: true)
+  if (req.method === "POST" && url.pathname === "/viewer/shutdown") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    if (!isJsonContentType(req)) {
+      return json(res, 415, { ok: false, error: "Content-Type must be application/json." });
+    }
+    const body = await readJson(req, 16 * 1024).catch(() => ({}));
+    if (body?.confirm !== true) {
+      return json(res, 400, {
+        ok: false,
+        code: "CONFIRM_REQUIRED",
+        error: "Pass confirm: true to shut down this cloud desktop.",
+      });
+    }
+    const out = await runSelfShutdown({
+      reason: "viewer-shutdown",
+      skipSave: Boolean(body?.skipSave),
+      forceSave: Boolean(body?.force),
+    });
+    return json(res, out.status || (out.ok ? 200 : 500), out);
+  }
+
   // Human-initiated link opening from Viewer (e.g. clicking a link in AI Chat) -> opens in cloud Chrome
   if (req.method === "POST" && url.pathname === "/viewer/browser/open") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
@@ -4800,6 +4979,7 @@ async function handle(req, res) {
       idleMs: controlHub.getIdleMs(inflight),
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleShutdownState,
+      selfShutdown: getSelfShutdownCapabilities(process.env),
       health: {
         ready: existsSync(READY_FILE),
         restoreFailed: existsSync(RESTORE_FAILED_FILE),
@@ -5297,6 +5477,7 @@ async function handle(req, res) {
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleAutoShutdown: IDLE_TIMEOUT_MS > 0,
       idleShutdownState,
+      selfShutdown: getSelfShutdownCapabilities(process.env),
       cdpIdleDetachMs: CDP_IDLE_DETACH_MS,
       lastIdleError: lastIdleError || undefined,
       cpus: RUNTIME_CPU_COUNT,
@@ -5547,6 +5728,16 @@ async function handle(req, res) {
       willShutdown: Boolean(body.willShutdown),
     });
     return json(res, result.ok ? 200 : 409, result);
+  }
+
+  if (req.method === "POST" && url.pathname === "/shutdown") {
+    const body = await readJson(req, 16 * 1024).catch(() => ({}));
+    const out = await runSelfShutdown({
+      reason: String(body?.reason || "api-shutdown").slice(0, 64),
+      skipSave: Boolean(body?.skipSave),
+      forceSave: Boolean(body?.force),
+    });
+    return json(res, out.status || (out.ok ? 200 : 500), out);
   }
 
   return json(res, 404, { error: "not found" });

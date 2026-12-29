@@ -141,6 +141,7 @@ export function createToolDrawerController({
   showToast,
   probeGatewayState,
   getLifecyclePhase,
+  onLifecycleUpdate,
   getDesktopSize,
   getViewportFitResolution,
   onResolutionApplied,
@@ -266,6 +267,20 @@ export function createToolDrawerController({
   const drawerStateGrid = document.getElementById("drawerStateGrid");
   const drawerFeedbackBtn = document.getElementById("drawerFeedbackBtn");
   const drawerFeedbackSummary = document.getElementById("drawerFeedbackSummary");
+  const drawerPowerBadge = document.getElementById("drawerPowerBadge");
+  const drawerSaveNowBtn = document.getElementById("drawerSaveNowBtn");
+  const drawerShutdownBtn = document.getElementById("drawerShutdownBtn");
+  const drawerPowerHint = document.getElementById("drawerPowerHint");
+
+  // Shutdown confirmation modal elements
+  const shutdownBackdrop = document.getElementById("shutdownBackdrop");
+  const shutdownTargetPill = document.getElementById("shutdownTargetPill");
+  const shutdownCloseBtn = document.getElementById("shutdownCloseBtn");
+  const shutdownModalDesc = document.getElementById("shutdownModalDesc");
+  const shutdownModalError = document.getElementById("shutdownModalError");
+  const shutdownCancelBtn = document.getElementById("shutdownCancelBtn");
+  const shutdownSkipSaveBtn = document.getElementById("shutdownSkipSaveBtn");
+  const shutdownConfirmBtn = document.getElementById("shutdownConfirmBtn");
 
   // Feedback modal elements
   const feedbackBackdrop = document.getElementById("feedbackBackdrop");
@@ -313,6 +328,10 @@ export function createToolDrawerController({
   let feedbackMeta = null;
   let feedbackType = "feature";
   let feedbackBusy = false;
+  let shutdownOpen = false;
+  let shutdownBusy = false;
+  let saveNowBusy = false;
+  let selfShutdownInfo = null;
   let previewOpen = false;
   let previewObjectUrl = null;
   let previewCurrentText = "";
@@ -758,6 +777,214 @@ export function createToolDrawerController({
     }
     syncResolutionUi();
     syncAudioUi();
+    syncPowerUi();
+  }
+
+  function resolveSelfShutdownInfo() {
+    if (selfShutdownInfo && typeof selfShutdownInfo === "object") return selfShutdownInfo;
+    if (lastGatewayState?.selfShutdown && typeof lastGatewayState.selfShutdown === "object") {
+      return lastGatewayState.selfShutdown;
+    }
+    return {
+      supported: true,
+      backend: lastGatewayState?.backend || "cnb",
+      ephemeral: Boolean(lastGatewayState?.ephemeral),
+      restoreFailed: Boolean(lastGatewayState?.health?.restoreFailed),
+    };
+  }
+
+  function syncPowerUi() {
+    const info = resolveSelfShutdownInfo();
+    const running = !getLifecyclePhase || getLifecyclePhase() === "running";
+    if (drawerPowerBadge) {
+      if (!info.supported) {
+        drawerPowerBadge.className = "drawer-pill warn";
+        drawerPowerBadge.textContent = "仅外部关机";
+      } else if (info.ephemeral) {
+        drawerPowerBadge.className = "drawer-pill warn";
+        drawerPowerBadge.textContent = "临时模式";
+      } else {
+        drawerPowerBadge.className = "drawer-pill ok";
+        drawerPowerBadge.textContent = "可一键关机";
+      }
+    }
+    if (drawerSaveNowBtn) {
+      drawerSaveNowBtn.hidden = Boolean(info.ephemeral);
+      drawerSaveNowBtn.disabled = saveNowBusy || shutdownBusy || !running;
+      drawerSaveNowBtn.textContent = saveNowBusy ? "存档中…" : "立即存档";
+    }
+    if (drawerShutdownBtn) {
+      drawerShutdownBtn.disabled = shutdownBusy || saveNowBusy || !running;
+      drawerShutdownBtn.textContent = info.ephemeral ? "⏻ 立即关机" : "⏻ 存档并关机";
+    }
+    if (drawerPowerHint) {
+      if (!info.supported) {
+        drawerPowerHint.textContent = "当前环境未配置云端自停机凭证（如本地 Docker），请在外部终端或控制台停止容器。";
+      } else if (info.ephemeral) {
+        drawerPowerHint.textContent = "当前为临时体验模式：关机将直接销毁实例并释放算力，不上传存档。";
+      } else if (info.restoreFailed) {
+        drawerPowerHint.textContent = "本次启动恢复存档失败：为保护远端历史存档，关机将跳过覆盖上传并释放算力。";
+      } else {
+        drawerPowerHint.textContent = "关机前自动加密保存登录态与工作区，停机后立即释放云端算力。";
+      }
+    }
+  }
+
+  async function handleSaveNow() {
+    if (saveNowBusy || shutdownBusy) return;
+    if (getLifecyclePhase && getLifecyclePhase() !== "running") return;
+    saveNowBusy = true;
+    syncPowerUi();
+    try {
+      const res = await fetch(withTicket("./save"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ restartChrome: true }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data?.ok === false) {
+        showToast(`立即存档失败：${data?.error || `HTTP ${res.status}`}`, 3000);
+        return;
+      }
+      if (data.skipped) {
+        showToast(`已跳过存档（${data.reason || "无需上传"}）`, 2200);
+      } else {
+        const archiveLabel = data.archive ? `：${data.archive}` : "";
+        showToast(`✓ 加密存档完成${archiveLabel}`, 2400);
+      }
+    } catch (err) {
+      showToast(`立即存档异常：${err instanceof Error ? err.message : String(err)}`, 2800);
+    } finally {
+      saveNowBusy = false;
+      syncPowerUi();
+    }
+  }
+
+  function closeShutdownModal() {
+    if (shutdownBusy) return;
+    shutdownOpen = false;
+    if (shutdownBackdrop) shutdownBackdrop.style.display = "none";
+  }
+
+  function renderShutdownModalState({ errorText = "", showSkipSave = false } = {}) {
+    const info = resolveSelfShutdownInfo();
+    const backendLabel = info.backend === "github" ? "GitHub Codespace" : "CNB 云主机";
+    if (shutdownTargetPill) {
+      shutdownTargetPill.className = `drawer-pill ${info.supported ? (info.ephemeral ? "warn" : "ok") : "warn"}`;
+      shutdownTargetPill.textContent = !info.supported
+        ? "未配置自停机"
+        : info.ephemeral
+          ? `${backendLabel} · 临时`
+          : backendLabel;
+    }
+    if (shutdownModalDesc) {
+      if (!info.supported) {
+        shutdownModalDesc.textContent =
+          "当前环境未配置云端自停机凭证（如本地 Docker 运行），无法从网页直接停机；请在宿主机终端或外部控制台停止容器。";
+      } else if (info.ephemeral) {
+        shutdownModalDesc.textContent =
+          "当前为临时体验模式，关机将直接停止并销毁云端实例，不会保存浏览器数据或工作区文件。";
+      } else if (info.restoreFailed) {
+        shutdownModalDesc.textContent =
+          "检测到本次启动恢复存档失败：为保护远端历史存档，本次关机将跳过覆盖上传并直接释放算力。";
+      } else {
+        shutdownModalDesc.textContent =
+          "将先加密保存浏览器登录态与 /workspace 文件，存档完成后自动关机并释放云端算力。";
+      }
+    }
+    if (shutdownModalError) {
+      shutdownModalError.hidden = !errorText;
+      shutdownModalError.textContent = errorText;
+    }
+    if (shutdownSkipSaveBtn) {
+      shutdownSkipSaveBtn.hidden = !showSkipSave || !info.supported || info.ephemeral;
+      shutdownSkipSaveBtn.disabled = shutdownBusy;
+    }
+    if (shutdownConfirmBtn) {
+      shutdownConfirmBtn.hidden = !info.supported;
+      shutdownConfirmBtn.disabled = shutdownBusy || !info.supported;
+      shutdownConfirmBtn.textContent = shutdownBusy
+        ? "正在关机…"
+        : info.ephemeral || info.restoreFailed
+          ? "⏻ 立即关机"
+          : "⏻ 存档并关机";
+    }
+    if (shutdownCancelBtn) shutdownCancelBtn.disabled = shutdownBusy;
+    if (shutdownCloseBtn) shutdownCloseBtn.disabled = shutdownBusy;
+  }
+
+  async function openShutdownModal() {
+    if (!shutdownBackdrop) return;
+    if (getLifecyclePhase && getLifecyclePhase() !== "running") return;
+    closePreviewModal();
+    closeFeedbackModal();
+    shutdownOpen = true;
+    renderShutdownModalState({ errorText: "", showSkipSave: false });
+    shutdownBackdrop.style.display = "flex";
+    if (!selfShutdownInfo) {
+      await refreshState({ force: true }).catch(() => {});
+      if (shutdownOpen) renderShutdownModalState({ errorText: "", showSkipSave: false });
+    }
+    (shutdownConfirmBtn && !shutdownConfirmBtn.hidden ? shutdownConfirmBtn : shutdownCancelBtn)?.focus?.({
+      preventScroll: true,
+    });
+  }
+
+  async function executeShutdown({ skipSave = false } = {}) {
+    if (shutdownBusy) return;
+    if (getLifecyclePhase && getLifecyclePhase() !== "running") return;
+    shutdownBusy = true;
+    renderShutdownModalState({ errorText: "", showSkipSave: false });
+    syncPowerUi();
+    // Hide the confirmation modal so the server's frosted lifecycle overlay ("正在保存并关机…") is clearly visible.
+    shutdownOpen = false;
+    if (shutdownBackdrop) shutdownBackdrop.style.display = "none";
+    try {
+      const res = await fetch(withTicket("./shutdown"), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirm: true, skipSave: Boolean(skipSave) }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      if (!res.ok || data?.ok === false) {
+        const errMsg = data?.error || `关机请求失败 (HTTP ${res.status})`;
+        const isSaveFailure = data?.code === "SAVE_FAILED" || data?.stage === "save";
+        shutdownBusy = false;
+        syncPowerUi();
+        shutdownOpen = true;
+        renderShutdownModalState({
+          errorText: isSaveFailure
+            ? `存档失败，已中止关机以保护数据：${errMsg}`
+            : `关机失败：${errMsg}`,
+          showSkipSave: isSaveFailure,
+        });
+        if (shutdownBackdrop) shutdownBackdrop.style.display = "flex";
+        return;
+      }
+      onLifecycleUpdate?.({
+        phase: "shutting_down",
+        willShutdown: true,
+        archive: data?.save?.archive || null,
+        archiveSkipped: Boolean(data?.archiveSkipped),
+        reason: "viewer-shutdown",
+      });
+    } catch (err) {
+      // Container self-stop can close the reverse proxy connection right after SSE transitions to shutting_down.
+      if (getLifecyclePhase && getLifecyclePhase() !== "running") {
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : String(err);
+      shutdownBusy = false;
+      syncPowerUi();
+      shutdownOpen = true;
+      renderShutdownModalState({ errorText: `关机请求异常：${errMsg}`, showSkipSave: false });
+      if (shutdownBackdrop) shutdownBackdrop.style.display = "flex";
+    } finally {
+      if (getLifecyclePhase && getLifecyclePhase() === "running") {
+        shutdownBusy = false;
+        syncPowerUi();
+      }
+    }
   }
 
   function renderStateGrid(state) {
@@ -867,6 +1094,9 @@ export function createToolDrawerController({
     if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
     if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
     if (typeof data.audioAvailable === "boolean") onAudioAvailability?.(data.audioAvailable);
+    if (data.selfShutdown && typeof data.selfShutdown === "object") {
+      selfShutdownInfo = { ...data.selfShutdown };
+    }
     if (typeof data.workspaceDir === "string" && data.workspaceDir) {
       drawerWorkspaceRoot = data.workspaceDir;
       if (drawerJumpRoot) drawerJumpRoot.textContent = drawerWorkspaceRoot;
@@ -1149,6 +1379,7 @@ export function createToolDrawerController({
   async function openFeedbackModal({ initialText = "", initialType = "" } = {}) {
     if (!feedbackBackdrop) return;
     closePreviewModal();
+    closeShutdownModal();
     feedbackOpen = true;
     clearFeedbackResult();
     if (initialType) setFeedbackType(initialType);
@@ -2296,6 +2527,7 @@ export function createToolDrawerController({
     }
   });
   isolateElementEvents(previewBackdrop, closePreviewModal);
+  isolateElementEvents(shutdownBackdrop, closeShutdownModal);
   isolateElementEvents(clipSyncHint, hideCopySyncHint);
 
   drawerCloseBtn?.addEventListener("click", () => setOpen(false));
@@ -2662,6 +2894,15 @@ export function createToolDrawerController({
     syncSettingsUi();
   });
   drawerStateRefreshBtn?.addEventListener("click", () => void refreshState({ force: true }));
+  drawerSaveNowBtn?.addEventListener("click", () => void handleSaveNow());
+  drawerShutdownBtn?.addEventListener("click", () => void openShutdownModal());
+  shutdownCloseBtn?.addEventListener("click", closeShutdownModal);
+  shutdownCancelBtn?.addEventListener("click", closeShutdownModal);
+  shutdownBackdrop?.addEventListener("click", (e) => {
+    if (e.target === shutdownBackdrop) closeShutdownModal();
+  });
+  shutdownConfirmBtn?.addEventListener("click", () => void executeShutdown({ skipSave: false }));
+  shutdownSkipSaveBtn?.addEventListener("click", () => void executeShutdown({ skipSave: true }));
 
   syncSettingsUi();
   syncDockLayout();
@@ -2704,12 +2945,16 @@ export function createToolDrawerController({
     isFeedbackOpen: () => feedbackOpen,
     openFeedbackModal,
     closeFeedbackModal,
+    isShutdownOpen: () => shutdownOpen,
+    openShutdownModal,
+    closeShutdownModal,
     containsTarget: (node) =>
       Boolean(
         (node && toolDrawer?.contains(node)) ||
         (node && dockResizer?.contains(node)) ||
         (node && previewBackdrop?.contains(node)) ||
         (node && feedbackBackdrop?.contains(node)) ||
+        (node && shutdownBackdrop?.contains(node)) ||
         (node && clipSyncHint?.contains(node)),
       ),
     setOpen,
