@@ -402,16 +402,35 @@ try {
   assert.ok(overlayModSrc.includes('params?.get?.("overlay")'), "Missing ?overlay=0 URL param support");
   assert.ok(overlayModSrc.includes("export function isProtectedOverlayItem("), "Missing handoff warning protection when hiding auto overlays");
   assert.ok(viewerHtml.includes('id="drawerOverlayLocalToggle"') && viewerHtml.includes('id="drawerAutoOverlayServerToggle"'));
-  assert.ok(viewerHtml.includes('id="drawerAutoReturnToggle"') && viewerHtml.includes('已自动接管控制权执行指令') && viewerHtml.includes('空闲未操作，已自动交还控制权给 AI'));
+  const viewerI18nSrc = readFileSync(join(ROOT, "runtime", "viewer-i18n.mjs"), "utf8");
+  assert.ok(
+    viewerHtml.includes('id="drawerAutoReturnToggle"') &&
+      viewerHtml.includes('t("toast.autoTakeover")') &&
+      viewerHtml.includes('t("toast.autoReturn")') &&
+      viewerI18nSrc.includes("已自动接管控制权执行指令") &&
+      viewerI18nSrc.includes("空闲未操作，已自动交还控制权给 AI"),
+  );
   assert.ok(drawerModSrc.includes("drawerAutoReturnToggle") && drawerModSrc.includes("autoReturnEnabled"));
-  assert.ok(chatModSrc.includes("buildInterleavedRenderItems") && chatModSrc.includes("流连接中断，正在同步最新状态…"));
+  assert.ok(
+    chatModSrc.includes("buildInterleavedRenderItems") &&
+      chatModSrc.includes('t("chat.disconnectSyncing")') &&
+      viewerI18nSrc.includes("流连接中断，正在同步最新状态…"),
+  );
   assert.ok(viewerHtml.includes('data-tab="clipboard"') && viewerHtml.includes('id="drawerClipText"'));
   assert.ok(viewerHtml.includes('id="drawerNewFolderBtn"') && viewerHtml.includes('id="drawerPreviewBackdrop"'));
   assert.ok(viewerHtml.includes('id="clipSyncHint"') && viewerHtml.includes("showCopySyncHint()"));
   assert.ok(drawerModSrc.includes('withTicket(`./files/upload?') && drawerModSrc.includes('withTicket(`./files/download?path='));
   assert.ok(drawerModSrc.includes('withTicket("./files/mkdir")') && drawerModSrc.includes('withTicket("./files/rename")'));
   assert.ok(drawerModSrc.includes('withTicket(`./files?path=') && drawerModSrc.includes('withTicket(`./files/preview?path='));
-  assert.ok(drawerModSrc.includes('withTicket("./clipboard")') && drawerModSrc.includes("镜像版本") && drawerModSrc.includes("镜像 SHA") && drawerModSrc.includes("构建时间"));
+  assert.ok(
+    drawerModSrc.includes('withTicket("./clipboard")') &&
+      drawerModSrc.includes('t("settings.stateVersion")') &&
+      drawerModSrc.includes('t("settings.stateSha")') &&
+      drawerModSrc.includes('t("settings.stateBuiltAt")') &&
+      viewerI18nSrc.includes("镜像版本") &&
+      viewerI18nSrc.includes("镜像 SHA") &&
+      viewerI18nSrc.includes("构建时间"),
+  );
   assert.ok(drawerModSrc.includes('withTicket("./exec")') && drawerModSrc.includes('withTicket("./preferences")'));
   assert.ok(drawerModSrc.includes("evt.stopPropagation();"), "Drawer must stop pointer/key event propagation to X11 canvas");
 

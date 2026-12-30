@@ -1,6 +1,8 @@
 // Skydive SVG + HTML overlay renderer for CloudDive Live Viewer.
 // Pure browser ES Module (zero build tools); pure helpers are also unit-testable in Node.
 
+import { getViewerLang, localizeServerMessage, onViewerLangChange } from "./viewer-i18n.mjs";
+
 export const OVERLAY_STORAGE_KEY = "clouddive_viewer_overlay_visible";
 export const CURSOR_GLIDE_MIN_MS = 180;
 export const CURSOR_GLIDE_MAX_MS = 360;
@@ -297,12 +299,16 @@ export function createOverlayRenderer({
         activeCalloutIds.add(id);
         const pos = item.position || "top";
         const tone = item.tone || "action";
+        const lang = getViewerLang();
+        const titleText = localizeServerMessage(item.title || "", lang);
+        const bodyText = localizeServerMessage(item.text || "", lang);
         const sig = JSON.stringify([
+          lang,
           pos,
           tone,
           Boolean(item.pending),
-          item.title || "",
-          item.text || "",
+          titleText,
+          bodyText,
           item.step || 0,
           item.totalSteps || 0,
           item.x ?? null,
@@ -338,7 +344,7 @@ export function createOverlayRenderer({
             div.appendChild(badge);
           }
           const body = document.createElement("span");
-          body.textContent = item.title ? `${item.title}: ${item.text}` : item.text;
+          body.textContent = titleText ? `${titleText}: ${bodyText}` : bodyText;
           div.appendChild(body);
         }
       } else if (item.type === "cursor") {
@@ -356,7 +362,7 @@ export function createOverlayRenderer({
     if (cursorItem) {
       ensureCursorElements();
       cursorEl.style.display = "block";
-      const labelText = String(cursorItem.label || "").trim();
+      const labelText = localizeServerMessage(String(cursorItem.label || "").trim(), getViewerLang());
       cursorLabelEl.textContent = labelText;
       cursorLabelEl.style.display = labelText ? "block" : "none";
 
@@ -414,6 +420,10 @@ export function createOverlayRenderer({
     render(lastOverlayItems);
     onVisibilityChange?.({ visible: viewerOverlayVisible, silent });
   }
+
+  onViewerLangChange(() => {
+    if (lastOverlayItems.length > 0) render(lastOverlayItems);
+  });
 
   return {
     render,

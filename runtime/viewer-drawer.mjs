@@ -15,6 +15,14 @@ import {
   normalizeDockMode,
   resolveEffectiveDockMode,
 } from "./viewer-math.mjs";
+import {
+  getViewerLang,
+  localizeProviderLabel,
+  localizeServerMessage,
+  onViewerLangChange,
+  setViewerLang,
+  t,
+} from "./viewer-i18n.mjs";
 
 export { DOCK_MIN_VIEWPORT_WIDTH, clampDockWidth, normalizeDockMode, resolveEffectiveDockMode };
 
@@ -235,6 +243,7 @@ export function createToolDrawerController({
   const drawerFpsPresets = document.getElementById("drawerFpsPresets");
   const drawerFpsStatus = document.getElementById("drawerFpsStatus");
   const drawerThemePresets = document.getElementById("drawerThemePresets");
+  const drawerLangPresets = document.getElementById("drawerLangPresets");
   const drawerLiveEnabledToggle = document.getElementById("drawerLiveEnabledToggle");
   const drawerLiveProvider = document.getElementById("drawerLiveProvider");
   const drawerLiveWsWrap = document.getElementById("drawerLiveWsWrap");
@@ -317,6 +326,7 @@ export function createToolDrawerController({
   let refreshStateInFlight = null;
   let drawerWorkspaceRoot = "/workspace";
   let drawerCurrentDir = "";
+  let lastFilesListing = null;
   let drawerFilesLoadedOnce = false;
   let drawerFocusBeforeOpen = null;
   const drawerCmdHistory = [];
@@ -399,17 +409,23 @@ export function createToolDrawerController({
     if (drawerLiveReuseRow) drawerLiveReuseRow.hidden = prov === "custom";
     if (drawerLiveReuseHint && cfg) {
       drawerLiveReuseHint.textContent = cfg.canReuseChatKey
-        ? "已检测到上方同厂商对话 Key，开启后将自动复用。"
-        : "若对话 AI 已配置同厂商官方 Key，开启后可直接复用；也可在下方填独立 Key。";
+        ? t("settings.liveReuseDetected")
+        : t("settings.liveReuseHintOther");
     }
     if (drawerLiveStatus && cfg) {
       if (!cfg.enabled) {
-        drawerLiveStatus.textContent = "已关闭云端实时语音。";
+        drawerLiveStatus.textContent = t("settings.liveDisabled");
       } else if (cfg.available) {
-        const keyNote = cfg.hasIndependentKey ? `独立 Key (${cfg.apiKeyMask})` : "复用环境/对话 Key";
-        drawerLiveStatus.textContent = `✓ 已就绪：${cfg.label || cfg.provider} · ${cfg.model} · ${keyNote}`;
+        const keyNote = cfg.hasIndependentKey
+          ? t("settings.liveKeyIndep", { mask: cfg.apiKeyMask })
+          : t("settings.liveKeyReuse");
+        drawerLiveStatus.textContent = t("settings.liveReady", {
+          label: localizeProviderLabel(cfg.provider, cfg.label || cfg.provider),
+          model: cfg.model,
+          keyNote,
+        });
       } else {
-        drawerLiveStatus.textContent = "未配置可用语音 Key（对话用 CNB 默认免费模型时，需在此单独配语音 Key）。";
+        drawerLiveStatus.textContent = t("settings.liveMissingKey");
       }
     }
   }
@@ -438,7 +454,7 @@ export function createToolDrawerController({
     if (liveBusy) return;
     liveBusy = true;
     if (drawerLiveSaveBtn) drawerLiveSaveBtn.disabled = true;
-    if (drawerLiveStatus) drawerLiveStatus.textContent = "正在保存并热生效语音配置…";
+    if (drawerLiveStatus) drawerLiveStatus.textContent = t("settings.liveSaving");
     try {
       const provider = drawerLiveProvider?.value || "qwen";
       const payload = {
@@ -453,20 +469,21 @@ export function createToolDrawerController({
       if (key) payload.apiKey = key;
       const res = await fetch(withTicket("./live/config"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        if (drawerLiveStatus) drawerLiveStatus.textContent = `保存失败：${data.error || `HTTP ${res.status}`}`;
-        showToast(`语音配置保存失败：${data.error || `HTTP ${res.status}`}`, 2600);
+        const errText = localizeServerMessage(data.error || `HTTP ${res.status}`);
+        if (drawerLiveStatus) drawerLiveStatus.textContent = t("settings.liveSaveFailed", { error: errText });
+        showToast(t("settings.liveSaveFailedToast", { error: errText }), 2600);
         return;
       }
       if (drawerLiveApiKey) drawerLiveApiKey.value = "";
       if (data.config) applyLiveConfig(data.config);
-      showToast("实时语音配置已热生效", 1800);
+      showToast(t("settings.liveSavedToast"), 1800);
     } catch (err) {
-      if (drawerLiveStatus) drawerLiveStatus.textContent = `保存失败：${err instanceof Error ? err.message : String(err)}`;
+      if (drawerLiveStatus) drawerLiveStatus.textContent = t("settings.liveSaveFailed", { error: err instanceof Error ? err.message : String(err) });
     } finally {
       liveBusy = false;
       if (drawerLiveSaveBtn) drawerLiveSaveBtn.disabled = false;
@@ -477,7 +494,7 @@ export function createToolDrawerController({
     if (liveBusy) return;
     liveBusy = true;
     if (drawerLiveTestBtn) drawerLiveTestBtn.disabled = true;
-    if (drawerLiveStatus) drawerLiveStatus.textContent = "正在发起实时语音 WebSocket 握手校验（零音频消耗）…";
+    if (drawerLiveStatus) drawerLiveStatus.textContent = t("settings.liveTesting");
     try {
       const provider = drawerLiveProvider?.value || "qwen";
       const payload = {
@@ -490,16 +507,17 @@ export function createToolDrawerController({
       if (key) payload.apiKey = key;
       const res = await fetch(withTicket("./live/test"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({ ok: false, message: `HTTP ${res.status}` }));
+      const msg = localizeServerMessage(data.message || "");
       if (drawerLiveStatus) {
-        drawerLiveStatus.textContent = data.ok ? `✓ ${data.message}` : `✕ ${data.message || "语音握手校验失败"}`;
+        drawerLiveStatus.textContent = data.ok ? `✓ ${msg}` : `✕ ${msg || t("settings.liveTestFailDefault")}`;
       }
-      showToast(data.ok ? data.message : (data.message || "语音握手校验失败"), 2600);
+      showToast(data.ok ? msg : (msg || t("settings.liveTestFailDefault")), 2600);
     } catch (err) {
-      if (drawerLiveStatus) drawerLiveStatus.textContent = `校验失败：${err instanceof Error ? err.message : String(err)}`;
+      if (drawerLiveStatus) drawerLiveStatus.textContent = t("settings.liveTestErr", { error: err instanceof Error ? err.message : String(err) });
     } finally {
       liveBusy = false;
       if (drawerLiveTestBtn) drawerLiveTestBtn.disabled = false;
@@ -534,6 +552,15 @@ export function createToolDrawerController({
     }
   }
 
+  function syncLangPresetsUi() {
+    const lang = getViewerLang();
+    if (drawerLangPresets) {
+      for (const btn of drawerLangPresets.querySelectorAll("button[data-lang-mode]")) {
+        btn.classList.toggle("active", btn.dataset.langMode === lang);
+      }
+    }
+  }
+
   function syncFpsUi() {
     const disabled = fpsSwitching || getLifecyclePhase?.() !== "running";
     if (drawerFpsPresets) {
@@ -542,19 +569,19 @@ export function createToolDrawerController({
         btn.classList.toggle("active", String(currentFpsMode) === val);
         btn.disabled = disabled;
         if (val === "auto") {
-          btn.textContent = `自动 (${currentAutoFps}fps)`;
+          btn.textContent = t("settings.fpsAuto", { fps: currentAutoFps });
         }
       }
     }
     if (drawerFpsStatus) {
       if (fpsSwitching) {
-        drawerFpsStatus.textContent = "正在热切推流帧率…";
+        drawerFpsStatus.textContent = t("settings.fpsSwitching");
       } else if (String(currentFpsMode) === "60" && currentCpuCount <= 4) {
-        drawerFpsStatus.textContent = `当前 ${currentCpuCount} 核 · 手动 60fps（软编负载偏高，若网页卡顿建议切回自动 ${currentAutoFps}fps）`;
+        drawerFpsStatus.textContent = t("settings.fpsHighWarn", { cpus: currentCpuCount, autoFps: currentAutoFps });
       } else if (String(currentFpsMode) === "auto") {
-        drawerFpsStatus.textContent = `当前 ${currentCpuCount} 核 · 自动匹配 ${currentEffectiveFps}fps（2核→20 / 4·8核→30 / 16核+→60，2K 封顶 30fps）`;
+        drawerFpsStatus.textContent = t("settings.fpsAutoStatus", { cpus: currentCpuCount, fps: currentEffectiveFps });
       } else {
-        drawerFpsStatus.textContent = `当前 ${currentCpuCount} 核 · 手动锁定 ${currentEffectiveFps}fps（自动推荐 ${currentAutoFps}fps）`;
+        drawerFpsStatus.textContent = t("settings.fpsManualStatus", { cpus: currentCpuCount, fps: currentEffectiveFps, autoFps: currentAutoFps });
       }
     }
   }
@@ -590,18 +617,18 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        showToast(`切换帧率失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        showToast(t("settings.fpsFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) }), 2400);
         return;
       }
       applyFpsMeta(data);
       showToast(
         data.fpsMode === "auto"
-          ? `已切为自动帧率（当前 ${data.fps}fps）`
-          : `已切换推流帧率为 ${data.fps}fps`,
+          ? t("settings.fpsAutoDone", { fps: data.fps })
+          : t("settings.fpsManualDone", { fps: data.fps }),
         1800,
       );
     } catch (err) {
-      showToast(`切换帧率失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+      showToast(t("settings.fpsFailed", { error: err instanceof Error ? err.message : String(err) }), 2200);
     } finally {
       fpsSwitching = false;
       syncFpsUi();
@@ -621,15 +648,15 @@ export function createToolDrawerController({
     }
     if (drawerResFitBtn) {
       drawerResFitBtn.disabled = disabled;
-      drawerResFitBtn.textContent = resolutionSwitching ? "切换中…" : "适配窗口";
+      drawerResFitBtn.textContent = resolutionSwitching ? t("settings.resSwitchingBtn") : t("settings.resFit");
     }
     if (drawerResStatus) {
       if (resolutionSwitching) {
-        drawerResStatus.textContent = "正在无重启切换分辨率并重建视频流…";
+        drawerResStatus.textContent = t("settings.resSwitching");
       } else if (resolutionSwitchable) {
-        drawerResStatus.textContent = `当前 ${desk.width}×${desk.height}（Xtigervnc 支持无重启热切，点击预设或「适配窗口」即时生效）`;
+        drawerResStatus.textContent = t("settings.resSwitchable", { width: desk.width, height: desk.height });
       } else {
-        drawerResStatus.textContent = `当前 ${desk.width}×${desk.height}（Xvfb 启动期生效；如需热切请启用 Xtigervnc 或重启更改 CLOUDDIVE_RESOLUTION）`;
+        drawerResStatus.textContent = t("settings.resFixed", { width: desk.width, height: desk.height });
       }
     }
   }
@@ -657,7 +684,7 @@ export function createToolDrawerController({
         if (typeof data.displayBackend === "string" && data.displayBackend) {
           displayBackend = data.displayBackend;
         }
-        showToast(`切换分辨率失败：${data.error || `HTTP ${res.status}`}`, 2600);
+        showToast(t("settings.resFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) }), 2600);
         return;
       }
       // Update local state directly from the response metadata (never triggering a redundant
@@ -667,12 +694,12 @@ export function createToolDrawerController({
       applyResolutionMeta(data);
       showToast(
         data.changed === false
-          ? `当前已是 ${data.width}×${data.height}`
-          : `分辨率已无重启切换为 ${data.width}×${data.height}`,
+          ? t("settings.resAlready", { width: data.width, height: data.height })
+          : t("settings.resDone", { width: data.width, height: data.height }),
         2000,
       );
     } catch (err) {
-      showToast(`切换分辨率失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+      showToast(t("settings.resFailed", { error: err instanceof Error ? err.message : String(err) }), 2400);
     } finally {
       resolutionSwitching = false;
       syncResolutionUi();
@@ -687,15 +714,13 @@ export function createToolDrawerController({
     }
     if (drawerAudioStatus) {
       if (!st.available) {
-        drawerAudioStatus.textContent = "容器远程音频未就绪（PulseAudio 未运行或 CLOUDDIVE_AUDIO=0）。";
+        drawerAudioStatus.textContent = t("settings.audioUnavailable");
       } else if (st.voiceActive || st.mutedByVoice) {
-        drawerAudioStatus.textContent = "实时语音副驾运行中：为避免回声啸叫，桌面音频已自动静音（停止语音后可重新开启）。";
+        drawerAudioStatus.textContent = t("settings.audioMutedByVoice");
       } else if (st.enabled) {
-        drawerAudioStatus.textContent = st.connected
-          ? "正在通过 Web Audio API 低延迟播放桌面声音（关闭后容器 2 秒内停采）。"
-          : "正在连接 /viewer/audio 音频通道…";
+        drawerAudioStatus.textContent = st.connected ? t("settings.audioPlaying") : t("settings.audioConnecting");
       } else {
-        drawerAudioStatus.textContent = "已静音（按需采集 PulseAudio 虚拟声卡；无人收听时容器 0% 额外开销）。";
+        drawerAudioStatus.textContent = t("settings.audioMuted");
       }
     }
   }
@@ -703,6 +728,7 @@ export function createToolDrawerController({
   function syncSettingsUi() {
     syncFpsUi();
     applyViewerTheme(viewerThemeMode);
+    syncLangPresetsUi();
     if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
     if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
     if (drawerAutoReturnToggle) {
@@ -712,9 +738,9 @@ export function createToolDrawerController({
     if (drawerAutoReturnStatus) {
       if (serverAutoReturnMs > 0) {
         const secs = Math.round(serverAutoReturnMs / 1000);
-        drawerAutoReturnStatus.textContent = `当前开启（${secs}s 无键鼠操作自动交还给 AI，外部 handoff 等待期间不生效）。`;
+        drawerAutoReturnStatus.textContent = t("settings.autoReturnOn", { secs });
       } else {
-        drawerAutoReturnStatus.textContent = "已关闭（仅发送新指令时自动接管，或手动点击 Return to Agent 交还）。";
+        drawerAutoReturnStatus.textContent = t("settings.autoReturnOff");
       }
     }
     const sc = getShortcutSettings?.() || {
@@ -732,8 +758,8 @@ export function createToolDrawerController({
     }
     if (drawerUnloadGuardStatus) {
       drawerUnloadGuardStatus.textContent = sc.unloadGuard
-        ? `已开启：接管云桌面或 AI/语音活跃时，误按 ${modClose}、${modReload} 或关闭标签将弹确认框。`
-        : "已关闭：关闭或刷新本页不再弹出二次确认。";
+        ? t("settings.unloadGuardOn", { modClose, modReload })
+        : t("settings.unloadGuardOff");
     }
     if (drawerKeyboardLockToggle) {
       drawerKeyboardLockToggle.checked = Boolean(sc.keyboardLockEnabled);
@@ -741,17 +767,13 @@ export function createToolDrawerController({
     }
     if (drawerKeyboardLockStatus) {
       if (!sc.keyboardLockSupported) {
-        drawerKeyboardLockStatus.textContent =
-          "当前浏览器不支持全屏直通（仅 Chrome/Edge 支持）；请用顶部「快捷键」面板一键发送，或点「按住组合」再敲键盘。";
+        drawerKeyboardLockStatus.textContent = t("settings.kbdLockUnsupported");
       } else if (sc.keyboardLockActive) {
-        drawerKeyboardLockStatus.textContent =
-          `当前已激活直通：${modClose}/T/N/R/Tab 与 Esc 正直达云端桌面（长按 Esc 可退出全屏）。`;
+        drawerKeyboardLockStatus.textContent = t("settings.kbdLockActive", { modClose });
       } else if (sc.keyboardLockEnabled) {
-        drawerKeyboardLockStatus.textContent =
-          "已就绪：进入全屏并接管云桌面时自动启用直通，退出全屏或切去聊天框自动释放。";
+        drawerKeyboardLockStatus.textContent = t("settings.kbdLockReady");
       } else {
-        drawerKeyboardLockStatus.textContent =
-          "已关闭：全屏时保持浏览器默认快捷键，仍可通过「快捷键」面板发送组合键。";
+        drawerKeyboardLockStatus.textContent = t("settings.kbdLockOff");
       }
     }
     if (drawerClipAutoSyncToggle) {
@@ -759,8 +781,8 @@ export function createToolDrawerController({
     }
     if (drawerClipAutoSyncStatus) {
       drawerClipAutoSyncStatus.textContent = autoSyncCloudToLocal
-        ? `已开启：云端 ${modCopy}、右键复制文字或图片都会实时同步到本机（Chrome/Edge 免弹窗直写；Safari 拦截时自动弹一键同步条）。`
-        : "已关闭：需手动在「剪贴板」面板拉取云端复制内容。";
+        ? t("settings.clipAutoSyncOn", { modCopy })
+        : t("settings.clipAutoSyncOff");
     }
     if (drawerClipAutoPushToggle) {
       drawerClipAutoPushToggle.checked = autoPushLocalToCloud;
@@ -768,16 +790,17 @@ export function createToolDrawerController({
     }
     if (drawerClipAutoPushStatus) {
       if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
-        drawerClipAutoPushStatus.textContent = `当前浏览器不支持后台读取本机剪贴板；直接按 ${modPaste} 仍可零弹窗粘贴文字与截图。`;
+        drawerClipAutoPushStatus.textContent = t("settings.clipAutoPushUnsupported", { modPaste });
       } else if (autoPushLocalToCloud) {
-        drawerClipAutoPushStatus.textContent = `已开启：切回云桌面窗口时自动同步本机剪贴板，支持直接右键粘贴（同时支持 ${modPaste} 粘贴文字和截图）。`;
+        drawerClipAutoPushStatus.textContent = t("settings.clipAutoPushOn", { modPaste });
       } else {
-        drawerClipAutoPushStatus.textContent = `默认关闭免弹权限框；直接按 ${modPaste} 已支持零弹窗粘贴本机文字与截图，需要右键粘贴时可开启。`;
+        drawerClipAutoPushStatus.textContent = t("settings.clipAutoPushOff", { modPaste });
       }
     }
     syncResolutionUi();
     syncAudioUi();
     syncPowerUi();
+    syncLiveConfigUi();
   }
 
   function resolveSelfShutdownInfo() {
@@ -799,33 +822,33 @@ export function createToolDrawerController({
     if (drawerPowerBadge) {
       if (!info.supported) {
         drawerPowerBadge.className = "drawer-pill warn";
-        drawerPowerBadge.textContent = "仅外部关机";
+        drawerPowerBadge.textContent = t("settings.powerBadgeExternal");
       } else if (info.ephemeral) {
         drawerPowerBadge.className = "drawer-pill warn";
-        drawerPowerBadge.textContent = "临时模式";
+        drawerPowerBadge.textContent = t("settings.powerBadgeEphemeral");
       } else {
         drawerPowerBadge.className = "drawer-pill ok";
-        drawerPowerBadge.textContent = "可一键关机";
+        drawerPowerBadge.textContent = t("settings.powerBadgeReady");
       }
     }
     if (drawerSaveNowBtn) {
       drawerSaveNowBtn.hidden = Boolean(info.ephemeral);
       drawerSaveNowBtn.disabled = saveNowBusy || shutdownBusy || !running;
-      drawerSaveNowBtn.textContent = saveNowBusy ? "存档中…" : "立即存档";
+      drawerSaveNowBtn.textContent = saveNowBusy ? t("settings.savingNow") : t("settings.saveNow");
     }
     if (drawerShutdownBtn) {
       drawerShutdownBtn.disabled = shutdownBusy || saveNowBusy || !running;
-      drawerShutdownBtn.textContent = info.ephemeral ? "⏻ 立即关机" : "⏻ 存档并关机";
+      drawerShutdownBtn.textContent = info.ephemeral ? t("settings.shutdownNow") : t("settings.shutdownSave");
     }
     if (drawerPowerHint) {
       if (!info.supported) {
-        drawerPowerHint.textContent = "当前环境未配置云端自停机凭证（如本地 Docker），请在外部终端或控制台停止容器。";
+        drawerPowerHint.textContent = t("settings.powerHintExternal");
       } else if (info.ephemeral) {
-        drawerPowerHint.textContent = "当前为临时体验模式：关机将直接销毁实例并释放算力，不上传存档。";
+        drawerPowerHint.textContent = t("settings.powerHintEphemeral");
       } else if (info.restoreFailed) {
-        drawerPowerHint.textContent = "本次启动恢复存档失败：为保护远端历史存档，关机将跳过覆盖上传并释放算力。";
+        drawerPowerHint.textContent = t("settings.powerHintRestoreFailed");
       } else {
-        drawerPowerHint.textContent = "关机前自动加密保存登录态与工作区，停机后立即释放云端算力。";
+        drawerPowerHint.textContent = t("settings.powerHintDefault");
       }
     }
   }
@@ -843,17 +866,17 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data?.ok === false) {
-        showToast(`立即存档失败：${data?.error || `HTTP ${res.status}`}`, 3000);
+        showToast(t("settings.saveNowFailed", { error: localizeServerMessage(data?.error || `HTTP ${res.status}`) }), 3000);
         return;
       }
       if (data.skipped) {
-        showToast(`已跳过存档（${data.reason || "无需上传"}）`, 2200);
+        showToast(t("settings.saveNowSkipped", { reason: data.reason || t("settings.saveNowSkippedDefault") }), 2200);
       } else {
-        const archiveLabel = data.archive ? `：${data.archive}` : "";
-        showToast(`✓ 加密存档完成${archiveLabel}`, 2400);
+        const archiveLabel = data.archive ? `: ${data.archive}` : "";
+        showToast(t("settings.saveNowDone", { archive: archiveLabel }), 2400);
       }
     } catch (err) {
-      showToast(`立即存档异常：${err instanceof Error ? err.message : String(err)}`, 2800);
+      showToast(t("settings.saveNowErr", { error: err instanceof Error ? err.message : String(err) }), 2800);
     } finally {
       saveNowBusy = false;
       syncPowerUi();
@@ -868,28 +891,24 @@ export function createToolDrawerController({
 
   function renderShutdownModalState({ errorText = "", showSkipSave = false } = {}) {
     const info = resolveSelfShutdownInfo();
-    const backendLabel = info.backend === "github" ? "GitHub Codespace" : "CNB 云主机";
+    const backendLabel = info.backend === "github" ? t("shutdown.backendGithub") : t("shutdown.backendCnb");
     if (shutdownTargetPill) {
       shutdownTargetPill.className = `drawer-pill ${info.supported ? (info.ephemeral ? "warn" : "ok") : "warn"}`;
       shutdownTargetPill.textContent = !info.supported
-        ? "未配置自停机"
+        ? t("shutdown.badgeNoStop")
         : info.ephemeral
-          ? `${backendLabel} · 临时`
+          ? t("shutdown.badgeEphemeral", { backend: backendLabel })
           : backendLabel;
     }
     if (shutdownModalDesc) {
       if (!info.supported) {
-        shutdownModalDesc.textContent =
-          "当前环境未配置云端自停机凭证（如本地 Docker 运行），无法从网页直接停机；请在宿主机终端或外部控制台停止容器。";
+        shutdownModalDesc.textContent = t("shutdown.descNoStop");
       } else if (info.ephemeral) {
-        shutdownModalDesc.textContent =
-          "当前为临时体验模式，关机将直接停止并销毁云端实例，不会保存浏览器数据或工作区文件。";
+        shutdownModalDesc.textContent = t("shutdown.descEphemeral");
       } else if (info.restoreFailed) {
-        shutdownModalDesc.textContent =
-          "检测到本次启动恢复存档失败：为保护远端历史存档，本次关机将跳过覆盖上传并直接释放算力。";
+        shutdownModalDesc.textContent = t("shutdown.descRestoreFailed");
       } else {
-        shutdownModalDesc.textContent =
-          "将先加密保存浏览器登录态与 /workspace 文件，存档完成后自动关机并释放云端算力。";
+        shutdownModalDesc.textContent = t("shutdown.descDefault");
       }
     }
     if (shutdownModalError) {
@@ -904,10 +923,10 @@ export function createToolDrawerController({
       shutdownConfirmBtn.hidden = !info.supported;
       shutdownConfirmBtn.disabled = shutdownBusy || !info.supported;
       shutdownConfirmBtn.textContent = shutdownBusy
-        ? "正在关机…"
+        ? t("settings.shuttingDown")
         : info.ephemeral || info.restoreFailed
-          ? "⏻ 立即关机"
-          : "⏻ 存档并关机";
+          ? t("settings.shutdownNow")
+          : t("settings.shutdownSave");
     }
     if (shutdownCancelBtn) shutdownCancelBtn.disabled = shutdownBusy;
     if (shutdownCloseBtn) shutdownCloseBtn.disabled = shutdownBusy;
@@ -947,15 +966,15 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data?.ok === false) {
-        const errMsg = data?.error || `关机请求失败 (HTTP ${res.status})`;
+        const errMsg = data?.error ? localizeServerMessage(data.error) : t("shutdown.reqFailed", { status: res.status });
         const isSaveFailure = data?.code === "SAVE_FAILED" || data?.stage === "save";
         shutdownBusy = false;
         syncPowerUi();
         shutdownOpen = true;
         renderShutdownModalState({
           errorText: isSaveFailure
-            ? `存档失败，已中止关机以保护数据：${errMsg}`
-            : `关机失败：${errMsg}`,
+            ? t("shutdown.saveFailedAborted", { error: errMsg })
+            : t("shutdown.failed", { error: errMsg }),
           showSkipSave: isSaveFailure,
         });
         if (shutdownBackdrop) shutdownBackdrop.style.display = "flex";
@@ -977,7 +996,7 @@ export function createToolDrawerController({
       shutdownBusy = false;
       syncPowerUi();
       shutdownOpen = true;
-      renderShutdownModalState({ errorText: `关机请求异常：${errMsg}`, showSkipSave: false });
+      renderShutdownModalState({ errorText: t("shutdown.reqErr", { error: errMsg }), showSkipSave: false });
       if (shutdownBackdrop) shutdownBackdrop.style.display = "flex";
     } finally {
       if (getLifecyclePhase && getLifecyclePhase() === "running") {
@@ -994,7 +1013,7 @@ export function createToolDrawerController({
     if (!s) {
       const empty = document.createElement("div");
       empty.className = "drawer-empty";
-      empty.textContent = "加载状态中…";
+      empty.textContent = t("settings.stateLoading");
       drawerStateGrid.appendChild(empty);
       return;
     }
@@ -1011,28 +1030,45 @@ export function createToolDrawerController({
     };
 
     const desk = getDesktopSize?.() || { width: 1920, height: 1080 };
-    addRow("镜像版本", s.version ? `v${s.version}` : "legacy");
-    addRow("镜像 SHA", formatShortSha(s.imageSha));
-    addRow("构建时间", s.builtAt || "开发构建");
-    addRow("运行模式", s.ephemeral ? "临时模式 (Ephemeral)" : "持久化模式 (Persistent)");
+    addRow(t("settings.stateVersion"), s.version ? `v${s.version}` : "legacy");
+    addRow(t("settings.stateSha"), formatShortSha(s.imageSha));
+    addRow(t("settings.stateBuiltAt"), s.builtAt || t("settings.stateDevBuild"));
+    addRow(t("settings.stateMode"), s.ephemeral ? t("settings.stateEphemeral") : t("settings.statePersistent"));
     const secUser = s.desktopUser || "root";
-    addRow("安全模式", s.dropPrivileges ? `非 root 降权 (${secUser})` : `兼容模式 (${secUser})`);
-    addRow("分辨率", `${s.width || desk.width}×${s.height || desk.height}`);
-    const be = s.displayBackend || displayBackend || "xvfb";
-    addRow("显示后端", be === "xtigervnc" ? "Xtigervnc（支持热切）" : "Xvfb（启动期生效）");
     addRow(
-      "远程音频",
-      s.audioEnabled === false ? "已关闭 (CLOUDDIVE_AUDIO=0)" : s.audioAvailable ? "PulseAudio 就绪（按需采集）" : "未检测到 PulseAudio",
+      t("settings.stateSecurity"),
+      s.dropPrivileges ? t("settings.stateNonRoot", { user: secUser }) : t("settings.stateCompat", { user: secUser }),
     );
-    addRow("Dock 任务栏", s.hideDock ? "自动隐藏 (autohide=1)" : "常驻显示 (autohide=0)");
-    addRow("时区 (TZ)", s.timezone || "默认 (UTC)");
-    addRow("语言 (LANG)", s.lang || "C.UTF-8");
-    addRow("浏览器代理", s.proxyConfigured ? (s.proxyRedacted || "已配置（已脱敏）") : "未配置");
-    const idleMin = Number(s.idleTimeoutMs) > 0 ? `${Math.round(s.idleTimeoutMs / 60000)} 分钟` : "已关闭";
-    const idleCur = Number.isFinite(Number(s.idleMs)) ? `（已闲置 ${Math.round(s.idleMs / 1000)}s）` : "";
-    addRow("闲置关机", `${idleMin}${Number(s.idleTimeoutMs) > 0 ? idleCur : ""}`);
+    addRow(t("settings.stateResolution"), `${s.width || desk.width}×${s.height || desk.height}`);
+    const be = s.displayBackend || displayBackend || "xvfb";
+    addRow(t("settings.stateDisplayBackend"), be === "xtigervnc" ? t("settings.stateXtigervnc") : t("settings.stateXvfb"));
+    addRow(
+      t("settings.stateAudio"),
+      s.audioEnabled === false
+        ? t("settings.stateAudioOff")
+        : s.audioAvailable
+          ? t("settings.stateAudioReady")
+          : t("settings.stateAudioMissing"),
+    );
+    addRow(t("settings.stateDock"), s.hideDock ? t("settings.stateDockHidden") : t("settings.stateDockShown"));
+    addRow(t("settings.stateTz"), s.effectiveTimezone || s.timezone || t("settings.stateTzDefault"));
+    addRow(t("settings.stateLang"), s.lang || "C.UTF-8");
+    addRow(
+      t("settings.stateProxy"),
+      s.proxyConfigured ? (s.proxyRedacted || t("settings.stateProxyConfigured")) : t("settings.stateProxyNone"),
+    );
+    const idleMin = Number(s.idleTimeoutMs) > 0
+      ? t("settings.stateIdleMin", { min: Math.round(s.idleTimeoutMs / 60000) })
+      : t("settings.stateOff");
+    const idleCur = Number.isFinite(Number(s.idleMs))
+      ? t("settings.stateIdleCur", { sec: Math.round(s.idleMs / 1000) })
+      : "";
+    addRow(t("settings.stateIdle"), `${idleMin}${Number(s.idleTimeoutMs) > 0 ? idleCur : ""}`);
     const retMs = typeof s.autoReturnMs === "number" ? s.autoReturnMs : serverAutoReturnMs;
-    addRow("空闲交还", retMs > 0 ? `${Math.round(retMs / 1000)}s 无操作交还给 AI` : "已关闭");
+    addRow(
+      t("settings.stateAutoReturn"),
+      retMs > 0 ? t("settings.stateAutoReturnVal", { sec: Math.round(retMs / 1000) }) : t("settings.stateOff"),
+    );
 
     const h = s.health || {};
     const pills = document.createElement("div");
@@ -1048,7 +1084,7 @@ export function createToolDrawerController({
       sp.textContent = ok ? `${lbl}: OK` : `${lbl}: --`;
       pills.appendChild(sp);
     }
-    addRow("服务健康", pills);
+    addRow(t("settings.stateHealth"), pills);
   }
 
   async function refreshState({ force = false } = {}) {
@@ -1145,7 +1181,7 @@ export function createToolDrawerController({
     desc = "",
     inputValue = null,
     placeholder = "",
-    confirmLabel = "确认",
+    confirmLabel = t("files.confirm"),
     danger = false,
   }) {
     closeInlineDialog(null);
@@ -1207,7 +1243,7 @@ export function createToolDrawerController({
     closePreviewModal();
     previewOpen = true;
     previewTitle.textContent = item.name;
-    previewMeta.textContent = "加载预览中…";
+    previewMeta.textContent = t("files.previewLoadingMeta");
     previewZoomBtn.hidden = true;
     previewCopyBtn.hidden = true;
     previewDownloadLink.href = withTicket(`./files/download?path=${encodeURIComponent(item.relPath)}`);
@@ -1215,7 +1251,7 @@ export function createToolDrawerController({
     previewBody.textContent = "";
     const loading = document.createElement("div");
     loading.className = "drawer-empty";
-    loading.textContent = "正在安全读取文件预览…";
+    loading.textContent = t("files.previewLoadingBody");
     previewBody.appendChild(loading);
     previewBackdrop.style.display = "flex";
     previewBackdrop.focus({ preventScroll: true });
@@ -1233,7 +1269,7 @@ export function createToolDrawerController({
         previewObjectUrl = URL.createObjectURL(blob);
         previewMeta.textContent = `${ctype.split(";")[0]} · ${formatBytesHuman(blob.size)}`;
         previewZoomBtn.hidden = false;
-        previewZoomBtn.textContent = "放大 2x";
+        previewZoomBtn.textContent = t("files.previewZoom2x");
         previewBody.textContent = "";
         const wrap = document.createElement("div");
         wrap.className = "preview-img-wrap";
@@ -1244,7 +1280,7 @@ export function createToolDrawerController({
         img.addEventListener("click", () => {
           previewImgZoomed = !previewImgZoomed;
           img.classList.toggle("zoomed", previewImgZoomed);
-          previewZoomBtn.textContent = previewImgZoomed ? "适应窗口" : "放大 2x";
+          previewZoomBtn.textContent = previewImgZoomed ? t("files.previewZoomFit") : t("files.previewZoom2x");
         });
         wrap.appendChild(img);
         previewBody.appendChild(wrap);
@@ -1253,17 +1289,19 @@ export function createToolDrawerController({
 
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        previewMeta.textContent = `无法在线预览 (${res.status})`;
+        previewMeta.textContent = t("files.previewUnavailable", { status: res.status });
         previewBody.textContent = "";
         const msg = document.createElement("div");
         msg.className = "drawer-empty";
-        msg.textContent = data.error || `暂不支持预览该文件（HTTP ${res.status}），请点击右上角下载。`;
+        msg.textContent = data.error ? localizeServerMessage(data.error) : t("files.previewUnsupported", { status: res.status });
         previewBody.appendChild(msg);
         return;
       }
 
       previewCurrentText = String(data.content || "");
-      const truncNote = data.truncated ? ` · 已截断至 ${formatBytesHuman(data.bytes)} / 共 ${formatBytesHuman(data.totalBytes)}` : "";
+      const truncNote = data.truncated
+        ? t("files.previewTruncated", { bytes: formatBytesHuman(data.bytes), total: formatBytesHuman(data.totalBytes) })
+        : "";
       previewMeta.textContent = `${data.mime || "text/plain"} · ${formatBytesHuman(data.bytes)}${truncNote}`;
       previewCopyBtn.hidden = false;
       previewBody.textContent = "";
@@ -1273,11 +1311,11 @@ export function createToolDrawerController({
       previewBody.appendChild(pre);
     } catch (err) {
       if (!previewOpen) return;
-      previewMeta.textContent = "预览失败";
+      previewMeta.textContent = t("files.previewFailed");
       previewBody.textContent = "";
       const msg = document.createElement("div");
       msg.className = "drawer-empty";
-      msg.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
+      msg.textContent = t("chat.networkErr", { error: err instanceof Error ? err.message : String(err) });
       previewBody.appendChild(msg);
     }
   }
@@ -1291,15 +1329,15 @@ export function createToolDrawerController({
     if (!img) return;
     previewImgZoomed = !previewImgZoomed;
     img.classList.toggle("zoomed", previewImgZoomed);
-    previewZoomBtn.textContent = previewImgZoomed ? "适应窗口" : "放大 2x";
+    previewZoomBtn.textContent = previewImgZoomed ? t("files.previewZoomFit") : t("files.previewZoom2x");
   });
   previewCopyBtn?.addEventListener("click", async () => {
     if (!previewCurrentText) return;
     try {
       await navigator.clipboard?.writeText(previewCurrentText);
-      showToast("已复制预览文本", 1500);
+      showToast(t("files.previewCopied"), 1500);
     } catch {
-      showToast("浏览器拒绝自动复制，请在预览区手动选中复制", 2000);
+      showToast(t("files.previewCopyManual"), 2000);
     }
   });
 
@@ -1341,21 +1379,21 @@ export function createToolDrawerController({
       if (feedbackMeta.platform) feedbackPlatformSelect.value = feedbackMeta.platform;
     }
     if (feedbackSubmitBtn && !feedbackBusy) {
-      feedbackSubmitBtn.textContent = `创建 ${platLabel} Issue`;
+      feedbackSubmitBtn.textContent = t("feedback.submitPlatform", { platform: platLabel });
     }
     if (feedbackAiDraftBtn) {
       feedbackAiDraftBtn.disabled = feedbackBusy || !feedbackMeta.aiDraftAvailable;
       feedbackAiDraftBtn.title = feedbackMeta.aiDraftAvailable
-        ? "使用当前已配置的 AI 对话模型将原始描述整理为规范 Issue 标题与正文"
-        : "请先在「AI 对话」配置模型后再使用 AI 整理";
+        ? t("feedback.aiDraftTitle")
+        : t("feedback.aiDraftDisabled");
     }
     if (feedbackStatus && !feedbackBusy) {
       feedbackStatus.textContent = feedbackMeta.canAutoCreate
-        ? `将自动提交到 ${platLabel} 仓库 ${feedbackMeta.repo}`
-        : `将生成 ${platLabel} 仓库 ${feedbackMeta.repo} 的预填 Issue 链接`;
+        ? t("feedback.statusDirect", { platform: platLabel, repo: feedbackMeta.repo })
+        : t("feedback.statusPrefill", { platform: platLabel, repo: feedbackMeta.repo });
     }
     if (drawerFeedbackSummary) {
-      drawerFeedbackSummary.textContent = `当前启动环境：${platLabel} → 自动路由至 ${feedbackMeta.repo}（绝不附带密钥或私有仓名）。`;
+      drawerFeedbackSummary.textContent = t("settings.feedbackSummary", { platform: platLabel, repo: feedbackMeta.repo });
     }
   }
 
@@ -1399,26 +1437,30 @@ export function createToolDrawerController({
     const platLabel = data.platformLabel || (data.platform === "github" ? "GitHub" : "CNB");
     if (data.created) {
       feedbackResultBox.className = "ok";
-      feedbackResultMsg.textContent = `✓ 已自动创建 ${platLabel} Issue${data.number ? ` #${data.number}` : ""}：${data.title || ""}`;
+      feedbackResultMsg.textContent = t("feedback.createdMsg", {
+        platform: platLabel,
+        num: data.number ? ` #${data.number}` : "",
+        title: data.title || "",
+      });
       if (data.url) {
         const openLink = document.createElement("a");
         openLink.className = "drawer-btn mini primary";
         openLink.href = data.url;
         openLink.target = "_blank";
         openLink.rel = "noopener noreferrer";
-        openLink.textContent = `打开 ${platLabel} Issue ↗`;
+        openLink.textContent = t("feedback.openIssueLink", { platform: platLabel });
         feedbackResultActions.appendChild(openLink);
 
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
         copyBtn.className = "drawer-btn mini";
-        copyBtn.textContent = "复制链接";
+        copyBtn.textContent = t("feedback.copyLink");
         copyBtn.addEventListener("click", async () => {
           try {
             await navigator.clipboard?.writeText(data.url);
-            showToast("已复制 Issue 链接", 1600);
+            showToast(t("feedback.copiedLink"), 1600);
           } catch {
-            showToast("请手动右键复制链接", 1800);
+            showToast(t("feedback.copyLinkManual"), 1800);
           }
         });
         feedbackResultActions.appendChild(copyBtn);
@@ -1431,35 +1473,37 @@ export function createToolDrawerController({
     }
 
     feedbackResultBox.className = "warn";
-    feedbackResultMsg.textContent = data.reason || `已为你生成 ${platLabel} 预填 Issue，点击下方按钮一键提交。`;
+    feedbackResultMsg.textContent = data.reason
+      ? localizeServerMessage(data.reason)
+      : t("feedback.prefillFallback", { platform: platLabel });
     if (data.fallbackUrl) {
       const prefillLink = document.createElement("a");
       prefillLink.className = "drawer-btn mini primary";
       prefillLink.href = data.fallbackUrl;
       prefillLink.target = "_blank";
       prefillLink.rel = "noopener noreferrer";
-      prefillLink.textContent = `在 ${platLabel} 打开预填 Issue ↗`;
+      prefillLink.textContent = t("feedback.openPrefillLink", { platform: platLabel });
       feedbackResultActions.appendChild(prefillLink);
     }
     if (data.body) {
       const copyMdBtn = document.createElement("button");
       copyMdBtn.type = "button";
       copyMdBtn.className = "drawer-btn mini";
-      copyMdBtn.textContent = "复制 Markdown";
+      copyMdBtn.textContent = t("feedback.copyMd");
       copyMdBtn.addEventListener("click", async () => {
         try {
           const full = data.title ? `# ${data.title}\n\n${data.body}` : data.body;
           await navigator.clipboard?.writeText(full);
-          showToast("已复制 Issue 内容", 1600);
+          showToast(t("feedback.copiedMd"), 1600);
         } catch {
-          showToast("复制失败，请手动复制", 1800);
+          showToast(t("feedback.copyMdManual"), 1800);
         }
       });
       feedbackResultActions.appendChild(copyMdBtn);
     }
     if (feedbackResultHint) {
       feedbackResultHint.hidden = !data.permissionHint;
-      feedbackResultHint.textContent = data.permissionHint || "";
+      feedbackResultHint.textContent = data.permissionHint ? localizeServerMessage(data.permissionHint) : "";
     }
   }
 
@@ -1467,37 +1511,37 @@ export function createToolDrawerController({
     if (feedbackBusy) return;
     const rawText = String(feedbackBodyInput?.value || "").trim() || String(feedbackTitleInput?.value || "").trim();
     if (!rawText) {
-      showToast("请先输入简要需求或问题描述", 1800);
+      showToast(t("feedback.enterDescFirst"), 1800);
       feedbackBodyInput?.focus({ preventScroll: true });
       return;
     }
     feedbackBusy = true;
     if (feedbackAiDraftBtn) feedbackAiDraftBtn.disabled = true;
     if (feedbackSubmitBtn) feedbackSubmitBtn.disabled = true;
-    if (feedbackStatus) feedbackStatus.textContent = "AI 正在整理需求为规范 Issue…";
+    if (feedbackStatus) feedbackStatus.textContent = t("feedback.aiDrafting");
     clearFeedbackResult();
     try {
       const res = await fetch(withTicket("./feedback/draft"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: rawText, type: feedbackType }),
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
+        body: JSON.stringify({ text: rawText, type: feedbackType, lang: getViewerLang() }),
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        const msg = data.error || `HTTP ${res.status}`;
-        if (feedbackStatus) feedbackStatus.textContent = `AI 整理失败：${msg}`;
-        showToast(`AI 整理失败：${msg}`, 2400);
+        const msg = localizeServerMessage(data.error || `HTTP ${res.status}`);
+        if (feedbackStatus) feedbackStatus.textContent = t("feedback.aiDraftFailed", { error: msg });
+        showToast(t("feedback.aiDraftFailed", { error: msg }), 2400);
         return;
       }
       if (data.type) setFeedbackType(data.type);
       if (feedbackTitleInput && data.title) feedbackTitleInput.value = data.title;
       if (feedbackBodyInput && data.body) feedbackBodyInput.value = data.body;
-      if (feedbackStatus) feedbackStatus.textContent = `已由 ${data.model || "AI"} 整理完成，确认无误后点击创建 Issue`;
-      showToast("AI 已整理好标题和需求正文", 1800);
+      if (feedbackStatus) feedbackStatus.textContent = t("feedback.aiDraftDone", { model: data.model || "AI" });
+      showToast(t("feedback.aiDraftToast"), 1800);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (feedbackStatus) feedbackStatus.textContent = `AI 整理异常：${msg}`;
-      showToast(`AI 整理异常：${msg}`, 2200);
+      if (feedbackStatus) feedbackStatus.textContent = t("feedback.aiDraftErr", { error: msg });
+      showToast(t("feedback.aiDraftErr", { error: msg }), 2200);
     } finally {
       feedbackBusy = false;
       if (feedbackSubmitBtn) feedbackSubmitBtn.disabled = false;
@@ -1510,30 +1554,31 @@ export function createToolDrawerController({
     const title = String(feedbackTitleInput?.value || "").trim();
     const body = String(feedbackBodyInput?.value || "").trim();
     if (!title && !body) {
-      showToast("请先填写需求描述或标题", 1800);
+      showToast(t("feedback.enterTitleOrDesc"), 1800);
       feedbackBodyInput?.focus({ preventScroll: true });
       return;
     }
     feedbackBusy = true;
     if (feedbackSubmitBtn) {
       feedbackSubmitBtn.disabled = true;
-      feedbackSubmitBtn.textContent = "提交中…";
+      feedbackSubmitBtn.textContent = t("feedback.submitting");
     }
     if (feedbackAiDraftBtn) feedbackAiDraftBtn.disabled = true;
     clearFeedbackResult();
-    const platLabel = feedbackMeta?.platformLabel || "目标仓库";
-    if (feedbackStatus) feedbackStatus.textContent = `正在向 ${platLabel} 创建 Issue…`;
+    const platLabel = feedbackMeta?.platformLabel || t("feedback.targetFallback");
+    if (feedbackStatus) feedbackStatus.textContent = t("feedback.submittingStatus", { platform: platLabel });
     try {
       const ua = typeof navigator !== "undefined" ? String(navigator.userAgent || "").slice(0, 120) : "";
       const platform =
         feedbackMeta?.configurablePlatform && feedbackPlatformSelect ? feedbackPlatformSelect.value : "";
       const res = await fetch(withTicket("./feedback"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify({
           type: feedbackType,
           title,
           body,
+          lang: getViewerLang(),
           includeEnv: feedbackIncludeEnv ? Boolean(feedbackIncludeEnv.checked) : true,
           clientInfo: ua,
           ...(platform ? { platform } : {}),
@@ -1541,24 +1586,27 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        const msg = data.error || `HTTP ${res.status}`;
-        if (feedbackStatus) feedbackStatus.textContent = `提交失败：${msg}`;
-        showToast(`提交失败：${msg}`, 2600);
+        const msg = localizeServerMessage(data.error || `HTTP ${res.status}`);
+        if (feedbackStatus) feedbackStatus.textContent = t("feedback.submitFailed", { error: msg });
+        showToast(t("feedback.submitFailed", { error: msg }), 2600);
         return;
       }
       renderFeedbackResult(data);
       if (data.created) {
         if (feedbackTitleInput) feedbackTitleInput.value = "";
         if (feedbackBodyInput) feedbackBodyInput.value = "";
-        if (feedbackStatus) feedbackStatus.textContent = `Issue 创建成功 (${data.repo})`;
-        showToast(`已创建 ${data.platformLabel || platLabel} Issue${data.number ? ` #${data.number}` : ""}`, 2400);
+        if (feedbackStatus) feedbackStatus.textContent = t("feedback.submitSuccessStatus", { repo: data.repo });
+        showToast(t("feedback.submitSuccessToast", {
+          platform: data.platformLabel || platLabel,
+          num: data.number ? ` #${data.number}` : "",
+        }), 2400);
       } else {
-        if (feedbackStatus) feedbackStatus.textContent = "已生成预填 Issue 链接，可一键打开提交";
+        if (feedbackStatus) feedbackStatus.textContent = t("feedback.submitPrefillStatus");
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (feedbackStatus) feedbackStatus.textContent = `网络异常：${msg}`;
-      showToast(`提交失败：${msg}`, 2400);
+      if (feedbackStatus) feedbackStatus.textContent = t("chat.networkErr", { error: msg });
+      showToast(t("feedback.submitFailed", { error: msg }), 2400);
     } finally {
       feedbackBusy = false;
       if (feedbackSubmitBtn) feedbackSubmitBtn.disabled = false;
@@ -1622,11 +1670,11 @@ export function createToolDrawerController({
 
   async function handleMkdir() {
     const name = await openInlineDialog({
-      title: "新建文件夹",
-      desc: `将在 ${drawerCurrentDir ? `${drawerWorkspaceRoot}/${drawerCurrentDir}` : drawerWorkspaceRoot} 中创建`,
+      title: t("files.newFolderTitle"),
+      desc: t("files.newFolderDesc", { dir: drawerCurrentDir ? `${drawerWorkspaceRoot}/${drawerCurrentDir}` : drawerWorkspaceRoot }),
       inputValue: "",
-      placeholder: "输入文件夹名称…",
-      confirmLabel: "创建",
+      placeholder: t("files.newFolderPlaceholder"),
+      confirmLabel: t("files.create"),
     });
     if (typeof name !== "string" || !name.trim()) return;
     try {
@@ -1637,23 +1685,24 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        showToast(`新建失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        showToast(t("files.createFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) }), 2400);
         return;
       }
-      showToast(`已创建文件夹 ${data.name}`, 1600);
+      showToast(t("files.createdToast", { name: data.name }), 1600);
       await loadFiles(drawerCurrentDir, { fallbackToRoot: true });
     } catch (err) {
-      showToast(`新建失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+      showToast(t("files.createFailed", { error: err instanceof Error ? err.message : String(err) }), 2200);
     }
   }
 
   async function handleRename(item) {
+    const kind = item.type === "dir" ? t("files.kindDir") : t("files.kindFile");
     const nextName = await openInlineDialog({
-      title: `重命名 ${item.type === "dir" ? "文件夹" : "文件"}`,
-      desc: `原路径：${item.relPath}`,
+      title: t("files.renameTitle", { kind }),
+      desc: t("files.origPath", { path: item.relPath }),
       inputValue: item.name,
-      placeholder: "输入新名称…",
-      confirmLabel: "重命名",
+      placeholder: t("files.renamePlaceholder"),
+      confirmLabel: t("files.rename"),
     });
     if (typeof nextName !== "string" || !nextName.trim() || nextName.trim() === item.name) return;
     try {
@@ -1664,24 +1713,25 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        showToast(`重命名失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        showToast(t("files.renameFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) }), 2400);
         return;
       }
-      showToast(`已重命名为 ${data.name}`, 1600);
+      showToast(t("files.renamedToast", { name: data.name }), 1600);
       await loadFiles(drawerCurrentDir, { fallbackToRoot: true });
     } catch (err) {
-      showToast(`重命名失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+      showToast(t("files.renameFailed", { error: err instanceof Error ? err.message : String(err) }), 2200);
     }
   }
 
   async function handleDelete(item) {
+    const kind = item.type === "dir" ? t("files.kindDir") : t("files.kindFile");
     const confirmed = await openInlineDialog({
-      title: `确认删除${item.type === "dir" ? "文件夹" : "文件"}？`,
+      title: t("files.deleteTitle", { kind }),
       desc: item.type === "dir"
-        ? `将永久删除目录及其内部全部文件：${item.relPath}`
-        : `将永久删除文件：${item.relPath}`,
+        ? t("files.deleteDirDesc", { path: item.relPath })
+        : t("files.deleteFileDesc", { path: item.relPath }),
       inputValue: null,
-      confirmLabel: "确认删除",
+      confirmLabel: t("files.deleteConfirm"),
       danger: true,
     });
     if (confirmed !== true) return;
@@ -1691,23 +1741,24 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        showToast(`删除失败：${data.error || `HTTP ${res.status}`}`, 2400);
+        showToast(t("files.deleteFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) }), 2400);
         return;
       }
-      showToast(`已删除 ${item.name}`, 1600);
+      showToast(t("files.deletedToast", { name: item.name }), 1600);
       await loadFiles(drawerCurrentDir, { fallbackToRoot: true });
     } catch (err) {
-      showToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+      showToast(t("files.deleteFailed", { error: err instanceof Error ? err.message : String(err) }), 2200);
     }
   }
 
   function renderFileList(listing) {
+    lastFilesListing = listing;
     drawerFileList.textContent = "";
     const entries = Array.isArray(listing.entries) ? listing.entries : [];
     if (entries.length === 0) {
       const empty = document.createElement("div");
       empty.className = "drawer-empty";
-      empty.textContent = "当前目录为空，可新建文件夹或拖拽/点击上方按钮上传文件。";
+      empty.textContent = t("files.emptyDir");
       drawerFileList.appendChild(empty);
       return;
     }
@@ -1718,7 +1769,7 @@ export function createToolDrawerController({
       const main = document.createElement("button");
       main.type = "button";
       main.className = `drawer-file-main ${item.type === "dir" ? "dir" : "file"}`;
-      main.title = item.type === "dir" ? `打开目录：${item.name}` : `点击预览：${item.name}`;
+      main.title = item.type === "dir" ? t("files.openDirTitle", { name: item.name }) : t("files.previewFileTitle", { name: item.name });
       const nameEl = document.createElement("div");
       nameEl.className = "drawer-file-name";
       nameEl.textContent = `${item.type === "dir" ? "📁 " : "📄 "}${item.name}`;
@@ -1726,7 +1777,7 @@ export function createToolDrawerController({
       const metaEl = document.createElement("div");
       metaEl.className = "drawer-file-meta";
       metaEl.textContent = item.type === "dir"
-        ? `目录 · ${formatShortTime(item.mtime)}`
+        ? t("files.dirMeta", { time: formatShortTime(item.mtime) })
         : `${formatBytesHuman(item.size)} · ${formatShortTime(item.mtime)}`;
       main.appendChild(nameEl);
       main.appendChild(metaEl);
@@ -1744,13 +1795,13 @@ export function createToolDrawerController({
         const prevBtn = document.createElement("button");
         prevBtn.type = "button";
         prevBtn.className = "drawer-btn mini";
-        prevBtn.textContent = "预览";
+        prevBtn.textContent = t("files.preview");
         prevBtn.addEventListener("click", () => void openFilePreview(item));
         actions.appendChild(prevBtn);
 
         const dlLink = document.createElement("a");
         dlLink.className = "drawer-btn mini";
-        dlLink.textContent = "下载";
+        dlLink.textContent = t("files.download");
         dlLink.href = withTicket(`./files/download?path=${encodeURIComponent(item.relPath)}`);
         dlLink.download = item.name;
         actions.appendChild(dlLink);
@@ -1760,16 +1811,16 @@ export function createToolDrawerController({
         const renBtn = document.createElement("button");
         renBtn.type = "button";
         renBtn.className = "drawer-btn mini";
-        renBtn.textContent = "改名";
-        renBtn.title = "重命名";
+        renBtn.textContent = t("files.renameShort");
+        renBtn.title = t("files.rename");
         renBtn.addEventListener("click", () => void handleRename(item));
         actions.appendChild(renBtn);
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "drawer-btn mini danger";
-        delBtn.textContent = "删";
-        delBtn.title = "删除";
+        delBtn.textContent = t("files.deleteShort");
+        delBtn.title = t("files.delete");
         delBtn.addEventListener("click", () => void handleDelete(item));
         actions.appendChild(delBtn);
       }
@@ -1793,7 +1844,7 @@ export function createToolDrawerController({
           drawerFileList.textContent = "";
           const errDiv = document.createElement("div");
           errDiv.className = "drawer-empty";
-          errDiv.textContent = `加载失败：${data.error || `HTTP ${res.status}`}`;
+          errDiv.textContent = t("files.loadFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) });
           drawerFileList.appendChild(errDiv);
         }
         return null;
@@ -1809,7 +1860,7 @@ export function createToolDrawerController({
         drawerFileList.textContent = "";
         const errDiv = document.createElement("div");
         errDiv.className = "drawer-empty";
-        errDiv.textContent = `网络异常：${err instanceof Error ? err.message : String(err)}`;
+        errDiv.textContent = t("chat.networkErr", { error: err instanceof Error ? err.message : String(err) });
         drawerFileList.appendChild(errDiv);
       }
       return null;
@@ -1824,7 +1875,7 @@ export function createToolDrawerController({
       .replace(/^\/+|\/+$/g, "");
     const parts = cleanRel ? cleanRel.split("/").filter(Boolean) : [];
     if (parts.length === 0 || parts.some((seg) => seg === "." || seg === ".." || seg.includes("\0"))) {
-      showToast?.("无效的工作区路径", 2000);
+      showToast?.(t("files.invalidPath"), 2000);
       return { ok: false, relPath: cleanRel };
     }
     const normalizedRel = parts.join("/");
@@ -1839,7 +1890,7 @@ export function createToolDrawerController({
       .replace(/^\/+|\/+$/g, "");
     const parts = cleanRel ? cleanRel.split("/").filter(Boolean) : [];
     if (parts.some((seg) => seg === "." || seg === ".." || seg.includes("\0"))) {
-      showToast?.("无效的工作区路径", 2000);
+      showToast?.(t("files.invalidPath"), 2000);
       return { ok: false, relPath: cleanRel };
     }
     const normalizedRel = parts.join("/");
@@ -1875,7 +1926,7 @@ export function createToolDrawerController({
       return { ok: true, kind: "dir", relPath: directDir.relDir || normalizedRel };
     }
     await loadFiles(parentDir, { fallbackToRoot: true });
-    showToast?.(`未找到文件或目录：${drawerWorkspaceRoot}/${normalizedRel}`, 2400);
+    showToast?.(t("files.notFound", { path: `${drawerWorkspaceRoot}/${normalizedRel}` }), 2400);
     return { ok: false, relPath: normalizedRel };
   }
 
@@ -1888,7 +1939,12 @@ export function createToolDrawerController({
     let lastErr = "";
     for (let i = 0; i < files.length; i += 1) {
       const f = files[i];
-      drawerUploadStatus.textContent = `正在上传 (${i + 1}/${files.length}): ${f.name} (${formatBytesHuman(f.size)})…`;
+      drawerUploadStatus.textContent = t("files.uploading", {
+        cur: i + 1,
+        total: files.length,
+        name: f.name,
+        size: formatBytesHuman(f.size),
+      });
       try {
         const qs = new URLSearchParams({ dir: targetDir, name: f.name });
         const res = await fetch(withTicket(`./files/upload?${qs.toString()}`), {
@@ -1908,8 +1964,8 @@ export function createToolDrawerController({
     }
     drawerUploadBtn.disabled = false;
     drawerUploadStatus.textContent = lastErr
-      ? `上传完成 ${okCount}/${files.length}（失败：${lastErr}）`
-      : `已上传 ${okCount} 个文件到 ${targetDir}`;
+      ? t("files.uploadPartial", { ok: okCount, total: files.length, error: lastErr })
+      : t("files.uploadDone", { ok: okCount, dir: targetDir });
     await loadFiles(targetDir, { fallbackToRoot: true });
   }
 
@@ -2043,7 +2099,7 @@ export function createToolDrawerController({
       showClipImageCard({ blob: pngBlob || rawBlob, bytes, mime, hash: serverHash });
 
       if (!autoSyncCloudToLocal) {
-        if (drawerClipStatus) drawerClipStatus.textContent = `云端剪贴板有图片（${formatBytesHuman(bytes)}），可点击下方「复制图片到本机」`;
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.hasCloudImage", { size: formatBytesHuman(bytes) });
         return false;
       }
 
@@ -2052,16 +2108,16 @@ export function createToolDrawerController({
         lastSyncedCloudHash = `img:${serverHash}`;
         pendingCloudClip = null;
         hideCopySyncHint();
-        if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步云端图片到本机（${formatBytesHuman(bytes)}）`;
-        showToast(`已自动同步云端图片到本机剪贴板（${formatBytesHuman(bytes)}）`, 1800);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.syncedImgStatus", { size: formatBytesHuman(bytes) });
+        showToast(t("clip.syncedImgToast", { size: formatBytesHuman(bytes) }), 1800);
         return true;
       }
 
       pendingCloudClip = { kind: "image", blob: pngBlob || rawBlob, bytes, hash: `img:${serverHash}`, mime };
       if (drawerClipStatus) {
-        drawerClipStatus.textContent = `云端有新图片（${formatBytesHuman(bytes)}），点击「拉取到本机」即可写入本机剪贴板`;
+        drawerClipStatus.textContent = t("clip.newCloudImgStatus", { size: formatBytesHuman(bytes) });
       }
-      showCopySyncHint(`云端新图片（${formatBytesHuman(bytes)}）`);
+      showCopySyncHint(t("clip.newCloudImgBar", { size: formatBytesHuman(bytes) }));
       return false;
     } catch {
       return false;
@@ -2082,10 +2138,10 @@ export function createToolDrawerController({
     }
     clearClipImageCard();
     if (drawerClipText) drawerClipText.value = text;
-    const truncHint = payload.truncated ? "（已截断至 256 KiB）" : "";
+    const truncHint = payload.truncated ? t("clip.truncatedHint") : "";
 
     if (!autoSyncCloudToLocal) {
-      if (drawerClipStatus) drawerClipStatus.textContent = `云端剪贴板已更新（${formatBytesHuman(bytes)}）${truncHint}`;
+      if (drawerClipStatus) drawerClipStatus.textContent = t("clip.cloudUpdated", { size: formatBytesHuman(bytes), trunc: truncHint });
       return false;
     }
 
@@ -2095,23 +2151,23 @@ export function createToolDrawerController({
       lastSyncedCloudText = text;
       pendingCloudClip = null;
       hideCopySyncHint();
-      if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步到本机（${formatBytesHuman(bytes)}）${truncHint}`;
-      showToast(`已自动同步到本机剪贴板（${formatBytesHuman(bytes)}）`, 1500);
+      if (drawerClipStatus) drawerClipStatus.textContent = t("clip.syncedTextStatus", { size: formatBytesHuman(bytes), trunc: truncHint });
+      showToast(t("clip.syncedTextToast", { size: formatBytesHuman(bytes) }), 1500);
       return true;
     }
 
     pendingCloudClip = { kind: "text", text, bytes, hash, truncated: Boolean(payload.truncated) };
     if (drawerClipStatus) {
-      drawerClipStatus.textContent = `云端有新复制（${formatBytesHuman(bytes)}）${truncHint}，点击「拉取到本机」即可写入`;
+      drawerClipStatus.textContent = t("clip.newCloudTextStatus", { size: formatBytesHuman(bytes), trunc: truncHint });
     }
-    showCopySyncHint(`云端新复制（${formatBytesHuman(bytes)}）`);
+    showCopySyncHint(t("clip.newCloudTextBar", { size: formatBytesHuman(bytes) }));
     return false;
   }
 
   function syncCloudClipboardAfterCopy() {
     if (getLifecyclePhase?.() !== "running") return;
     if (!autoSyncCloudToLocal) {
-      showCopySyncHint("已向云端发送复制");
+      showCopySyncHint(t("clip.syncBarCopied"));
       return;
     }
     clearTimeout(copySyncTimer);
@@ -2138,8 +2194,8 @@ export function createToolDrawerController({
         lastSyncedCloudHash = item.hash;
         pendingCloudClip = null;
         hideCopySyncHint();
-        if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步云端图片到本机（${formatBytesHuman(item.bytes)}）`;
-        showToast(`已自动同步云端图片到本机剪贴板（${formatBytesHuman(item.bytes)}）`, 1600);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.syncedImgStatus", { size: formatBytesHuman(item.bytes) });
+        showToast(t("clip.syncedImgToast", { size: formatBytesHuman(item.bytes) }), 1600);
         return true;
       }
       return false;
@@ -2149,8 +2205,8 @@ export function createToolDrawerController({
       lastSyncedCloudText = item.text;
       pendingCloudClip = null;
       hideCopySyncHint();
-      if (drawerClipStatus) drawerClipStatus.textContent = `已实时同步到本机（${formatBytesHuman(item.bytes)}）`;
-      showToast(`已自动同步到本机剪贴板（${formatBytesHuman(item.bytes)}）`, 1400);
+      if (drawerClipStatus) drawerClipStatus.textContent = t("clip.syncedTextStatus", { size: formatBytesHuman(item.bytes), trunc: "" });
+      showToast(t("clip.syncedTextToast", { size: formatBytesHuman(item.bytes) }), 1400);
       return true;
     }
     return false;
@@ -2195,14 +2251,14 @@ export function createToolDrawerController({
 
   async function pullCloudClipboard({ autoCopy = true, notifyToast = true } = {}) {
     if (drawerClipPullBtn) drawerClipPullBtn.disabled = true;
-    if (drawerClipStatus) drawerClipStatus.textContent = "正在从云端拉取剪贴板…";
+    if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pulling");
     try {
       const res = await fetch(withTicket("./clipboard"), { cache: "no-store" });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        const errMsg = data.error || `HTTP ${res.status}`;
-        if (drawerClipStatus) drawerClipStatus.textContent = `拉取失败：${errMsg}`;
-        if (notifyToast) showToast(`拉取云端剪贴板失败：${errMsg}`, 2200);
+        const errMsg = localizeServerMessage(data.error || `HTTP ${res.status}`);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pullFailed", { error: errMsg });
+        if (notifyToast) showToast(t("clip.pullFailedToast", { error: errMsg }), 2200);
         return { ok: false, error: errMsg };
       }
       const text = String(data.text || "");
@@ -2217,8 +2273,8 @@ export function createToolDrawerController({
         if (latestCloudClipImage) {
           return { ok: true, kind: "image", copied: false };
         }
-        if (drawerClipStatus) drawerClipStatus.textContent = "云端剪贴板当前为空";
-        if (notifyToast) showToast("云端剪贴板为空", 1600);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.empty");
+        if (notifyToast) showToast(t("clip.emptyToast"), 1600);
         return { ok: true, text: "", bytes: 0 };
       }
       clearClipImageCard();
@@ -2226,19 +2282,19 @@ export function createToolDrawerController({
       if (autoCopy) {
         copied = await tryCopyTextToLocalClipboard(text);
       }
-      const truncHint = data.truncated ? "（已截断至 256 KiB）" : "";
+      const truncHint = data.truncated ? t("clip.truncatedHint") : "";
       if (copied) {
-        if (drawerClipStatus) drawerClipStatus.textContent = `已拉取并复制到本机（${formatBytesHuman(bytes)}）${truncHint}`;
-        if (notifyToast) showToast(`已同步云端剪贴板到本机（${formatBytesHuman(bytes)}）`, 1800);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pulledCopied", { size: formatBytesHuman(bytes), trunc: truncHint });
+        if (notifyToast) showToast(t("clip.pulledToast", { size: formatBytesHuman(bytes) }), 1800);
       } else {
-        if (drawerClipStatus) drawerClipStatus.textContent = `已拉取（${formatBytesHuman(bytes)}）${truncHint}，浏览器限制自动写入，请点「选中复制」`;
-        if (notifyToast) showToast("已拉取云端内容到抽屉，请点击「选中复制」", 2200);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pulledManual", { size: formatBytesHuman(bytes), trunc: truncHint });
+        if (notifyToast) showToast(t("clip.pulledManualToast"), 2200);
       }
       return { ok: true, text, bytes, copied };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (drawerClipStatus) drawerClipStatus.textContent = `网络异常：${errMsg}`;
-      if (notifyToast) showToast(`拉取失败：${errMsg}`, 2200);
+      if (drawerClipStatus) drawerClipStatus.textContent = t("chat.networkErr", { error: errMsg });
+      if (notifyToast) showToast(t("clip.pullFailed", { error: errMsg }), 2200);
       return { ok: false, error: errMsg };
     } finally {
       if (drawerClipPullBtn) drawerClipPullBtn.disabled = false;
@@ -2249,7 +2305,7 @@ export function createToolDrawerController({
     const text = drawerClipText ? drawerClipText.value : "";
     if (drawerClipPushBtn) drawerClipPushBtn.disabled = true;
     if (drawerClipPushPasteBtn) drawerClipPushPasteBtn.disabled = true;
-    if (drawerClipStatus) drawerClipStatus.textContent = paste ? "正在写入云端并粘贴…" : "正在写入云端剪贴板…";
+    if (drawerClipStatus) drawerClipStatus.textContent = paste ? t("clip.pushingPaste") : t("clip.pushing");
     try {
       if (paste && typeof ensureUserControl === "function") {
         await ensureUserControl();
@@ -2261,9 +2317,9 @@ export function createToolDrawerController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        const errMsg = data.error || `HTTP ${res.status}`;
-        if (drawerClipStatus) drawerClipStatus.textContent = `写入失败：${errMsg}`;
-        showToast(`写入云端剪贴板失败：${errMsg}`, 2200);
+        const errMsg = localizeServerMessage(data.error || `HTTP ${res.status}`);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pushFailed", { error: errMsg });
+        showToast(t("clip.pushFailedToast", { error: errMsg }), 2200);
         return { ok: false, error: errMsg };
       }
       const norm = normalizeClipboardTextForCloud(text);
@@ -2272,17 +2328,17 @@ export function createToolDrawerController({
       if (data.hash) lastSyncedCloudHash = String(data.hash);
       const sizeStr = formatBytesHuman(data.bytes || 0);
       if (paste && data.pasted) {
-        if (drawerClipStatus) drawerClipStatus.textContent = `已写入云端（${sizeStr}）并发送 ${data.pasteChord || "Ctrl+V"}`;
-        showToast(`已写入云端剪贴板并粘贴（${sizeStr}）`, 1800);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pushedPasted", { size: sizeStr, chord: data.pasteChord || "Ctrl+V" });
+        showToast(t("clip.pushedPastedToast", { size: sizeStr }), 1800);
       } else {
-        if (drawerClipStatus) drawerClipStatus.textContent = `已写入云端剪贴板（${sizeStr}）`;
-        showToast(`已写入云端剪贴板（${sizeStr}）`, 1600);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pushed", { size: sizeStr });
+        showToast(t("clip.pushedToast", { size: sizeStr }), 1600);
       }
       return { ok: true, ...data };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (drawerClipStatus) drawerClipStatus.textContent = `网络异常：${errMsg}`;
-      showToast(`写入失败：${errMsg}`, 2200);
+      if (drawerClipStatus) drawerClipStatus.textContent = t("chat.networkErr", { error: errMsg });
+      showToast(t("clip.pushFailed", { error: errMsg }), 2200);
       return { ok: false, error: errMsg };
     } finally {
       if (drawerClipPushBtn) drawerClipPushBtn.disabled = false;
@@ -2309,7 +2365,7 @@ export function createToolDrawerController({
     drawerCmdHistIdx = drawerCmdHistory.length;
     drawerCmdRunBtn.disabled = true;
     drawerTermExit.className = "";
-    drawerTermExit.textContent = "运行中…";
+    drawerTermExit.textContent = t("term.running");
     drawerTermDuration.textContent = "";
     drawerTermOut.textContent = "";
     const hdr = document.createElement("span");
@@ -2424,13 +2480,13 @@ export function createToolDrawerController({
       const msg =
         requestedDockMode === "left"
           ? eff === "left"
-            ? "已切换为左侧并排分屏"
-            : "已记住左侧停靠（宽屏 ≥1024px 自动生效）"
+            ? t("drawer.dockedLeft")
+            : t("drawer.dockedLeftRemembered")
           : requestedDockMode === "right"
             ? eff === "right"
-              ? "已切换为右侧并排分屏"
-              : "已记住右侧停靠（宽屏 ≥1024px 自动生效）"
-            : "已切换为浮层覆盖模式";
+              ? t("drawer.dockedRight")
+              : t("drawer.dockedRightRemembered")
+            : t("drawer.dockedOverlay");
       showToast?.(msg, 1600);
     }
     return eff;
@@ -2573,7 +2629,7 @@ export function createToolDrawerController({
       customDockWidth = null;
       saveDockWidth(null, storage);
       syncDockLayout();
-      showToast?.("已重置侧栏为默认自适应宽度", 1500);
+      showToast?.(t("drawer.widthReset"), 1500);
     });
   }
   drawerTabs?.addEventListener("click", (e) => {
@@ -2617,31 +2673,31 @@ export function createToolDrawerController({
   drawerClipCopyLocalBtn?.addEventListener("click", async () => {
     const text = drawerClipText?.value || "";
     if (!text) {
-      showToast("文本框暂无可复制内容", 1500);
+      showToast(t("clip.nothingToCopy"), 1500);
       return;
     }
     const ok = await tryCopyTextToLocalClipboard(text);
-    showToast(ok ? "已复制到本机剪贴板" : "已全选内容，请按 Ctrl/Cmd+C 复制", 1800);
+    showToast(ok ? t("clip.copiedLocal") : t("clip.selectedForCopy"), 1800);
   });
   drawerClipReadLocalBtn?.addEventListener("click", async () => {
     if (navigator.clipboard?.readText) {
       try {
         const localText = await navigator.clipboard.readText();
         if (drawerClipText) drawerClipText.value = localText;
-        if (drawerClipStatus) drawerClipStatus.textContent = `已读取本机剪贴板（${formatBytesHuman(new TextEncoder().encode(localText).length)}）`;
-        showToast("已读取本机剪贴板，点击「写入云端」即可同步", 1800);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.readLocalStatus", { size: formatBytesHuman(new TextEncoder().encode(localText).length) });
+        showToast(t("clip.readLocalToast"), 1800);
         return;
       } catch {}
     }
     drawerClipText?.focus();
-    showToast("浏览器限制自动读取，请在文本框内直接按 Ctrl/Cmd+V 粘贴", 2200);
+    showToast(t("clip.readLocalManual"), 2200);
   });
   drawerClipPushBtn?.addEventListener("click", () => void pushClipboardToCloud({ paste: false }));
   drawerClipPushPasteBtn?.addEventListener("click", () => void pushClipboardToCloud({ paste: true }));
 
   drawerClipCopyImgBtn?.addEventListener("click", async () => {
     if (!latestCloudClipImage?.blob) {
-      showToast("当前没有可复制的云端剪贴板图片", 1600);
+      showToast(t("clip.noCloudImg"), 1600);
       return;
     }
     const ok = await tryWriteImageToLocalClipboard(latestCloudClipImage.blob);
@@ -2649,9 +2705,9 @@ export function createToolDrawerController({
       lastSyncedCloudHash = `img:${latestCloudClipImage.hash}`;
       pendingCloudClip = null;
       hideCopySyncHint();
-      showToast(`已复制图片到本机剪贴板（${formatBytesHuman(latestCloudClipImage.bytes)}）`, 1800);
+      showToast(t("clip.copiedImgToast", { size: formatBytesHuman(latestCloudClipImage.bytes) }), 1800);
     } else {
-      showToast("浏览器限制自动写入图片，可点右侧「下载」保存", 2200);
+      showToast(t("clip.copyImgManual"), 2200);
     }
   });
 
@@ -2663,8 +2719,8 @@ export function createToolDrawerController({
       if (ok) {
         lastSyncedCloudHash = item.hash;
         pendingCloudClip = null;
-        if (drawerClipStatus) drawerClipStatus.textContent = `已同步图片到本机（${formatBytesHuman(item.bytes)}）`;
-        showToast(`已同步云端图片到本机剪贴板（${formatBytesHuman(item.bytes)}）`, 1800);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.syncedImgManual", { size: formatBytesHuman(item.bytes) });
+        showToast(t("clip.syncedImgManualToast", { size: formatBytesHuman(item.bytes) }), 1800);
         return;
       }
       setOpen(true);
@@ -2678,8 +2734,8 @@ export function createToolDrawerController({
         lastSyncedCloudHash = item.hash;
         lastSyncedCloudText = item.text;
         pendingCloudClip = null;
-        if (drawerClipStatus) drawerClipStatus.textContent = `已同步到本机（${formatBytesHuman(item.bytes)}）`;
-        showToast(`已同步云端剪贴板到本机（${formatBytesHuman(item.bytes)}）`, 1800);
+        if (drawerClipStatus) drawerClipStatus.textContent = t("clip.syncedTextManual", { size: formatBytesHuman(item.bytes) });
+        showToast(t("clip.pulledToast", { size: formatBytesHuman(item.bytes) }), 1800);
         return;
       }
       setOpen(true);
@@ -2728,15 +2784,15 @@ export function createToolDrawerController({
     if (!txt) return;
     try {
       await navigator.clipboard?.writeText(txt);
-      showToast("已复制终端输出", 1400);
+      showToast(t("term.copiedOut"), 1400);
     } catch {
-      showToast("请手动选中终端输出复制", 1800);
+      showToast(t("term.copyManual"), 1800);
     }
   });
   drawerTermClearBtn?.addEventListener("click", () => {
     drawerTermOut.textContent = "";
     drawerTermExit.className = "";
-    drawerTermExit.textContent = "已清空";
+    drawerTermExit.textContent = t("term.cleared");
     drawerTermDuration.textContent = "";
   });
 
@@ -2764,9 +2820,21 @@ export function createToolDrawerController({
     if (btn && btn.dataset.themeMode) {
       applyViewerTheme(btn.dataset.themeMode, { persist: true });
       showToast(
-        btn.dataset.themeMode === "light" ? "云桌面工具栏已切为浅色" : btn.dataset.themeMode === "dark" ? "云桌面工具栏已切为深色" : "云桌面工具栏已设为跟随系统",
+        btn.dataset.themeMode === "light"
+          ? t("settings.themeToastLight")
+          : btn.dataset.themeMode === "dark"
+            ? t("settings.themeToastDark")
+            : t("settings.themeToastAuto"),
         1600,
       );
+    }
+  });
+  drawerLangPresets?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-lang-mode]");
+    if (btn && btn.dataset.langMode) {
+      const next = setViewerLang(btn.dataset.langMode, { persist: true });
+      syncLangPresetsUi();
+      showToast(next === "zh" ? t("lang.switchedZh") : t("lang.switchedEn"), 1600);
     }
   });
   drawerLiveProvider?.addEventListener("change", () => {
@@ -2807,14 +2875,14 @@ export function createToolDrawerController({
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok) {
         serverAutoOverlay = Boolean(data.autoOverlay);
-        showToast(serverAutoOverlay ? "已开启容器自动标注推送" : "已关闭容器自动标注推送（handoff 警告条保留）", 2000);
+        showToast(serverAutoOverlay ? t("settings.overlayServerOn") : t("settings.overlayServerOff"), 2000);
       } else {
         drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
-        showToast("切换服务端自动标注失败", 1800);
+        showToast(t("settings.overlayServerFailed"), 1800);
       }
     } catch {
       drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
-      showToast("网络异常，切换失败", 1800);
+      showToast(t("settings.networkToggleFailed"), 1800);
     } finally {
       drawerAutoOverlayServerToggle.disabled = false;
       syncSettingsUi();
@@ -2834,17 +2902,17 @@ export function createToolDrawerController({
         serverAutoReturnMs = typeof data.autoReturnMs === "number" ? data.autoReturnMs : want ? 60_000 : 0;
         showToast(
           serverAutoReturnMs > 0
-            ? `已开启空闲自动交还控制权（${Math.round(serverAutoReturnMs / 1000)}s）`
-            : "已关闭空闲自动交还控制权",
+            ? t("settings.autoReturnToastOn", { secs: Math.round(serverAutoReturnMs / 1000) })
+            : t("settings.autoReturnToastOff"),
           2000,
         );
       } else {
         drawerAutoReturnToggle.checked = serverAutoReturnMs > 0;
-        showToast("切换空闲自动交还失败", 1800);
+        showToast(t("settings.autoReturnFailed"), 1800);
       }
     } catch {
       drawerAutoReturnToggle.checked = serverAutoReturnMs > 0;
-      showToast("网络异常，切换失败", 1800);
+      showToast(t("settings.networkToggleFailed"), 1800);
     } finally {
       drawerAutoReturnToggle.disabled = false;
       syncSettingsUi();
@@ -2869,7 +2937,7 @@ export function createToolDrawerController({
       hideCopySyncHint();
     }
     syncSettingsUi();
-    showToast(autoSyncCloudToLocal ? "已开启云端复制实时同步到本机" : "已关闭云端复制自动同步", 1800);
+    showToast(autoSyncCloudToLocal ? t("settings.clipAutoSyncToastOn") : t("settings.clipAutoSyncToastOff"), 1800);
   });
   drawerClipAutoPushToggle?.addEventListener("change", async () => {
     const want = Boolean(drawerClipAutoPushToggle.checked);
@@ -2879,17 +2947,17 @@ export function createToolDrawerController({
         autoPushLocalToCloud = true;
         try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_PUSH_STORAGE_KEY, "1"); } catch {}
         if (localText) void mirrorLocalTextToCloud(localText);
-        showToast("已开启切回窗口自动同步本机剪贴板到云端", 2000);
+        showToast(t("settings.clipAutoPushToastOn"), 2000);
       } catch {
         autoPushLocalToCloud = false;
         drawerClipAutoPushToggle.checked = false;
         try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_PUSH_STORAGE_KEY, "0"); } catch {}
-        showToast("浏览器未授予剪贴板读取权限，可继续直接按粘贴快捷键使用", 2400);
+        showToast(t("settings.clipAutoPushDenied"), 2400);
       }
     } else {
       autoPushLocalToCloud = false;
       try { resolveStorage(storage)?.setItem?.(CLIP_AUTO_PUSH_STORAGE_KEY, "0"); } catch {}
-      showToast("已关闭切回窗口自动同步本机剪贴板", 1600);
+      showToast(t("settings.clipAutoPushToastOff"), 1600);
     }
     syncSettingsUi();
   });
@@ -2906,6 +2974,14 @@ export function createToolDrawerController({
 
   syncSettingsUi();
   syncDockLayout();
+
+  onViewerLangChange(() => {
+    syncSettingsUi();
+    if (lastGatewayState) renderStateGrid(lastGatewayState);
+    if (feedbackMeta) syncFeedbackMetaUi();
+    if (shutdownOpen) renderShutdownModalState({ errorText: shutdownModalError?.textContent || "" });
+    if (lastFilesListing) renderFileList(lastFilesListing);
+  });
 
   function setEmbeddedChatHidden(hidden) {
     const nextHidden = Boolean(hidden);

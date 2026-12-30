@@ -61,32 +61,45 @@ export const FEEDBACK_TYPES = Object.freeze({
   feature: Object.freeze({
     id: "feature",
     label: "功能需求",
+    labelEn: "Feature Request",
     prefix: "[Feature]",
     defaultLabels: Object.freeze(["enhancement"]),
     bodyHeading: "需求描述",
+    bodyHeadingEn: "Feature Description",
   }),
   bug: Object.freeze({
     id: "bug",
     label: "Bug 反馈",
+    labelEn: "Bug Report",
     prefix: "[Bug]",
     defaultLabels: Object.freeze(["bug"]),
     bodyHeading: "问题描述",
+    bodyHeadingEn: "Problem Description",
   }),
   ux: Object.freeze({
     id: "ux",
     label: "体验优化",
+    labelEn: "UX Improvement",
     prefix: "[UX]",
     defaultLabels: Object.freeze(["enhancement"]),
     bodyHeading: "优化建议",
+    bodyHeadingEn: "Improvement Suggestion",
   }),
   question: Object.freeze({
     id: "question",
     label: "使用咨询",
+    labelEn: "Question",
     prefix: "[Feedback]",
     defaultLabels: Object.freeze(["question"]),
     bodyHeading: "反馈内容",
+    bodyHeadingEn: "Feedback",
   }),
 });
+
+function isEnglishLang(lang) {
+  const s = String(lang || "").trim().toLowerCase();
+  return s === "en" || s.startsWith("en-") || s.startsWith("en_");
+}
 
 export function normalizeFeedbackType(raw) {
   const key = String(raw || "").trim().toLowerCase();
@@ -275,7 +288,9 @@ export function buildFeedbackIssueBody({
   platform = "cnb",
   secrets = [],
   privateRepos = [],
+  lang = "zh",
 } = {}) {
+  const en = isEnglishLang(lang);
   const spec = FEEDBACK_TYPES[normalizeFeedbackType(type)] || FEEDBACK_TYPES.feature;
   const clean = (val) => redactFeedbackText(String(val || "").trim(), { secrets, privateRepos });
   const descClean = clean(description);
@@ -287,14 +302,14 @@ export function buildFeedbackIssueBody({
     if (/^#{1,3}\s+/.test(descClean)) {
       sections.push(descClean);
     } else {
-      sections.push(`### ${spec.bodyHeading}\n\n${descClean}`);
+      sections.push(`### ${en ? spec.bodyHeadingEn : spec.bodyHeading}\n\n${descClean}`);
     }
   }
   if (stepsClean) {
-    sections.push(`### 复现步骤 / 使用场景\n\n${stepsClean}`);
+    sections.push(`### ${en ? "Steps to Reproduce / Context" : "复现步骤 / 使用场景"}\n\n${stepsClean}`);
   }
   if (expectedClean) {
-    sections.push(`### 期望效果\n\n${expectedClean}`);
+    sections.push(`### ${en ? "Expected Behavior" : "期望效果"}\n\n${expectedClean}`);
   }
 
   if (includeEnv && envMeta && typeof envMeta === "object") {
@@ -312,7 +327,7 @@ export function buildFeedbackIssueBody({
     const safeClient = clean(String(clientInfo || "").slice(0, 140));
     if (safeClient) rows.push(`- **Client**: \`${safeClient}\``);
     if (rows.length > 0) {
-      sections.push(`### 运行环境（已脱敏）\n\n${rows.join("\n")}`);
+      sections.push(`### ${en ? "Environment (Redacted)" : "运行环境（已脱敏）"}\n\n${rows.join("\n")}`);
     }
   }
 
@@ -321,7 +336,11 @@ export function buildFeedbackIssueBody({
   return full.length > MAX_FEEDBACK_BODY_CHARS ? `${full.slice(0, MAX_FEEDBACK_BODY_CHARS - 20)}\n\n…(truncated)` : full;
 }
 
-export function buildFeedbackPrefillUrl({ platform, repo, webBase, title = "", body = "", labels = [] } = {}) {
+export function buildFeedbackPrefillUrl({ platform, repo, webBase, title = "", body = "", labels = [], lang = "zh" } = {}) {
+  const en = isEnglishLang(lang);
+  const truncSuffix = en
+    ? "\n\n…(Truncated due to URL length; click \"Copy Markdown\" for the full text)"
+    : "\n\n…（内容较长已截断，完整内容请点「复制 Markdown」粘贴）";
   const safeRepo = sanitizeRepoSlug(repo) || (platform === "github" ? DEFAULT_GITHUB_FEEDBACK_REPO : DEFAULT_CNB_FEEDBACK_REPO);
   const base =
     platform === "github"
@@ -345,11 +364,11 @@ export function buildFeedbackPrefillUrl({ platform, repo, webBase, title = "", b
     let high = bodyText.length;
     while (low < high) {
       const mid = Math.ceil((low + high) / 2);
-      const cand = buildWithBody(`${bodyText.slice(0, mid)}\n\n…（内容较长已截断，完整内容请点「复制 Markdown」粘贴）`);
+      const cand = buildWithBody(`${bodyText.slice(0, mid)}${truncSuffix}`);
       if (cand.length <= MAX_PREFILL_URL_CHARS) low = mid;
       else high = mid - 1;
     }
-    url = buildWithBody(`${bodyText.slice(0, low)}\n\n…（内容较长已截断，完整内容请点「复制 Markdown」粘贴）`);
+    url = buildWithBody(`${bodyText.slice(0, low)}${truncSuffix}`);
   }
   return url;
 }
@@ -469,22 +488,24 @@ export async function draftFeedbackWithAi({
   chatSecrets,
   fetchImpl = globalThis.fetch,
   signal = null,
+  lang = "zh",
 } = {}) {
+  const en = isEnglishLang(lang);
   const input = String(rawText || "").trim();
   if (!input) {
-    const err = new Error("请先输入你的需求或问题描述，再使用 AI 整理。");
+    const err = new Error(en ? "Enter your request or problem first before using AI Draft." : "请先输入你的需求或问题描述，再使用 AI 整理。");
     err.statusCode = 400;
     throw err;
   }
   const cfg = chatSecrets?.getResolvedConfig?.();
   if (!cfg?.configured) {
-    const err = new Error("当前未配置 AI 对话模型，请直接填写标题与描述提交，或先配置 AI 模型。");
+    const err = new Error(en ? "No AI chat model configured. Fill out the form directly or configure a model first." : "当前未配置 AI 对话模型，请直接填写标题与描述提交，或先配置 AI 模型。");
     err.statusCode = 400;
     throw err;
   }
   const url = buildChatCompletionsUrl(cfg.baseUrl);
   if (!url) {
-    const err = new Error("无效的模型接口地址。");
+    const err = new Error(en ? "Invalid model endpoint URL." : "无效的模型接口地址。");
     err.statusCode = 400;
     throw err;
   }
@@ -530,7 +551,8 @@ export async function draftFeedbackWithAi({
     });
     if (!resp.ok) {
       const errText = await resp.text().catch(() => "");
-      throw new Error(`AI 整理失败 (HTTP ${resp.status})：${parseIssueErrorMessage(errText, resp.status, secrets)}`);
+      const detail = parseIssueErrorMessage(errText, resp.status, secrets);
+      throw new Error(en ? `AI draft failed (HTTP ${resp.status}): ${detail}` : `AI 整理失败 (HTTP ${resp.status})：${detail}`);
     }
 
     const content = (await readCompletionText(resp, { signal: ac.signal })).trim();
@@ -639,13 +661,14 @@ export function createFeedbackController({
     };
   }
 
-  async function draft({ text, type = "feature", signal = null } = {}) {
+  async function draft({ text, type = "feature", signal = null, lang = "zh" } = {}) {
     return draftFeedbackWithAi({
       rawText: text,
       type,
       chatSecrets,
       fetchImpl,
       signal,
+      lang,
     });
   }
 
@@ -661,16 +684,22 @@ export function createFeedbackController({
     platform: preferredPlatform = "",
     labels: rawLabels = [],
     signal = null,
+    lang = "zh",
   } = {}) {
+    const en = isEnglishLang(lang);
     const rawDesc = String(body || description || "").trim();
     const rawTitle = String(title || "").trim();
     if (!rawTitle && !rawDesc) {
-      const err = new Error("请填写反馈标题或需求描述。");
+      const err = new Error(en ? "Enter a feedback title or description." : "请填写反馈标题或需求描述。");
       err.statusCode = 400;
       throw err;
     }
     if (rawTitle.length > 300 || rawDesc.length > MAX_FEEDBACK_BODY_CHARS) {
-      const err = new Error(`反馈内容过长（正文上限 ${MAX_FEEDBACK_BODY_CHARS} 字符）。`);
+      const err = new Error(
+        en
+          ? `Feedback is too long (max ${MAX_FEEDBACK_BODY_CHARS} characters).`
+          : `反馈内容过长（正文上限 ${MAX_FEEDBACK_BODY_CHARS} 字符）。`,
+      );
       err.statusCode = 400;
       throw err;
     }
@@ -696,6 +725,7 @@ export function createFeedbackController({
       platform: target.platform,
       secrets,
       privateRepos,
+      lang,
     });
     const labels = sanitizeLabels(rawLabels, normType);
     const fallbackUrl = buildFeedbackPrefillUrl({
@@ -705,12 +735,17 @@ export function createFeedbackController({
       title: safeTitle,
       body: safeBody,
       labels,
+      lang,
     });
 
     const permissionHint =
       target.platform === "cnb"
-        ? "如需在云桌面内一键直出 CNB Issue，请在私有 Secret 中添加具备 repo-issue:rw 权限的 CLOUDDIVE_FEEDBACK_TOKEN 或 CLOUDDIVE_CNB_TOKEN；也可直接在本机终端运行 `clouddive feedback`。"
-        : "如需在云桌面内一键直出 GitHub Issue，请确保环境变量中包含具备 public_repo/repo 权限的 CLOUDDIVE_FEEDBACK_TOKEN 或 GITHUB_TOKEN；也可直接在本机终端运行 `clouddive feedback`。";
+        ? (en
+            ? "To create CNB Issues automatically from the desktop, add a CLOUDDIVE_FEEDBACK_TOKEN or CLOUDDIVE_CNB_TOKEN with repo-issue:rw in your private Secret, or run `clouddive feedback` locally."
+            : "如需在云桌面内一键直出 CNB Issue，请在私有 Secret 中添加具备 repo-issue:rw 权限的 CLOUDDIVE_FEEDBACK_TOKEN 或 CLOUDDIVE_CNB_TOKEN；也可直接在本机终端运行 `clouddive feedback`。")
+        : (en
+            ? "To create GitHub Issues automatically from the desktop, provide a CLOUDDIVE_FEEDBACK_TOKEN or GITHUB_TOKEN with public_repo/repo scope, or run `clouddive feedback` locally."
+            : "如需在云桌面内一键直出 GitHub Issue，请确保环境变量中包含具备 public_repo/repo 权限的 CLOUDDIVE_FEEDBACK_TOKEN 或 GITHUB_TOKEN；也可直接在本机终端运行 `clouddive feedback`。");
 
     const { token } = resolveFeedbackToken(target.platform, env);
     if (!token) {
@@ -724,14 +759,20 @@ export function createFeedbackController({
         title: safeTitle,
         body: safeBody,
         fallbackUrl,
-        reason: `当前容器未注入可创建 ${target.platformLabel} Issue 的凭据，已为你准备好预填链接。`,
+        reason: en
+          ? `No token configured to create ${target.platformLabel} Issues automatically. Prepared a prefilled link instead.`
+          : `当前容器未注入可创建 ${target.platformLabel} Issue 的凭据，已为你准备好预填链接。`,
         permissionHint,
       };
     }
 
     pruneRateLimit();
     if (createdTimestamps.length >= RATE_LIMIT_MAX_CREATES) {
-      const err = new Error("短时间内创建 Issue 过于频繁，请稍后再试或通过预填链接手动提交。");
+      const err = new Error(
+        en
+          ? "Too many Issues created recently. Wait a moment or use the prefilled link."
+          : "短时间内创建 Issue 过于频繁，请稍后再试或通过预填链接手动提交。",
+      );
       err.statusCode = 429;
       throw err;
     }
@@ -798,7 +839,9 @@ export function createFeedbackController({
       title: safeTitle,
       body: safeBody,
       fallbackUrl,
-      reason: `${target.platformLabel} API 返回 ${attempt.status}（${reasonText}），已回退为预填页面。`,
+      reason: en
+        ? `${target.platformLabel} API returned ${attempt.status} (${reasonText}). Fell back to a prefilled page.`
+        : `${target.platformLabel} API 返回 ${attempt.status}（${reasonText}），已回退为预填页面。`,
       permissionHint,
     };
   }

@@ -93,6 +93,7 @@ main:
               test -f /opt/clouddive/runtime/web-search.mjs
               test -x /opt/clouddive/runtime/automation/daemon.py
               test -f /opt/clouddive/runtime/viewer/index.html
+              test -f /opt/clouddive/runtime/viewer/viewer-i18n.mjs
               test -f /opt/clouddive/runtime/viewer/viewer-math.mjs
               test -f /opt/clouddive/runtime/viewer/viewer-overlay.mjs
               test -f /opt/clouddive/runtime/viewer/viewer-drawer.mjs

@@ -41,6 +41,7 @@ DESK_DROP_PRIVILEGES=0
 DESK_USER="clouddive"
 DESK_ALLOW_SUDO=0
 DESK_TZ=""
+DESK_EFFECTIVE_TZ=""
 DESK_LANG="en_US.UTF-8"
 DESK_CHROME_LANG="en-US"
 DESK_LANGUAGE="en_US:en"
@@ -59,6 +60,7 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_USER) DESK_USER="$_v" ;;
       DESK_ALLOW_SUDO) DESK_ALLOW_SUDO="$_v" ;;
       DESK_TZ) DESK_TZ="$_v" ;;
+      DESK_EFFECTIVE_TZ) DESK_EFFECTIVE_TZ="$_v" ;;
       DESK_EFFECTIVE_LANG) DESK_LANG="$_v" ;;
       DESK_EFFECTIVE_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
       DESK_EFFECTIVE_LANGUAGE) DESK_LANGUAGE="$_v" ;;
@@ -147,7 +149,9 @@ export QT_IM_MODULE="fcitx"
 export XMODIFIERS="@im=fcitx"
 export SDL_IM_MODULE="fcitx"
 
-if [ -n "$DESK_TZ" ]; then
+if [ -n "$DESK_EFFECTIVE_TZ" ]; then
+  export TZ="$DESK_EFFECTIVE_TZ"
+elif [ -n "$DESK_TZ" ]; then
   export TZ="$DESK_TZ"
 fi
 unset LC_ALL

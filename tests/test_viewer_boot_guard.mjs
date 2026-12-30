@@ -345,7 +345,15 @@ test("viewer.html lifecycleCard localizes all states to Chinese, wraps #lifecycl
   assert.equal(html.includes("run clouddive up"), false, "raw English CLI command prompt must be removed");
   assert.equal(html.includes("Retry Connection"), false, "English Retry Connection button must be localized");
   assert.equal(html.includes("Checking connection..."), false, "English Checking connection must be localized");
-  assert.ok(html.includes("正在保存加密存档…") && html.includes("云桌面已关机") && html.includes("重新连接") && html.includes("正在重连…"));
+  const i18nSrc = fs.readFileSync(new URL("../runtime/viewer-i18n.mjs", import.meta.url), "utf8");
+  assert.ok(
+    html.includes("正在保存加密存档…") &&
+      html.includes('t("lifecycle.titlePoweredOff")') &&
+      html.includes("重新连接") &&
+      html.includes('t("lifecycle.reconnecting")') &&
+      i18nSrc.includes("云桌面已关机") &&
+      i18nSrc.includes("正在重连…"),
+  );
 
   // 3. Execute exact parseOfflineHttpStatus + buildLifecycleOfflineView in vm
   const parseFn = extractFunction(moduleSrc, "function parseOfflineHttpStatus(");

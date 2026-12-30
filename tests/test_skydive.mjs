@@ -1361,15 +1361,28 @@ try {
 
   // 7. Static & structural guard audit of runtime/viewer.html (freeze last frame, offline card, mobile clarity/fullscreen/landscape/shortcuts)
   const viewerHtml = readFileSync(join(ROOT, "runtime", "viewer.html"), "utf8");
+  const viewerI18n = readFileSync(join(ROOT, "runtime", "viewer-i18n.mjs"), "utf8");
   assert.ok(viewerHtml.includes('es.addEventListener("lifecycle"'), "viewer.html must listen to SSE lifecycle");
   assert.ok(viewerHtml.includes('report("lifecycle"'), "viewer.html must forward lifecycle via postMessage bridge");
-  assert.ok(viewerHtml.includes("云桌面已关机"), "viewer.html missing localized Powered Off frosted card");
-  assert.ok(viewerHtml.includes("云桌面连接已断开") && viewerHtml.includes("云桌面已自动休眠或到期回收"), "viewer.html missing localized Offline / Recycled frosted card");
-  assert.ok(viewerHtml.includes("Offline · Saved"), "viewer.html missing Offline · Saved HUD state");
+  assert.ok(
+    viewerHtml.includes('t("lifecycle.titlePoweredOff")') && viewerI18n.includes("云桌面已关机"),
+    "viewer.html missing localized Powered Off frosted card",
+  );
+  assert.ok(
+    viewerHtml.includes("云桌面连接已断开") && viewerHtml.includes("云桌面已自动休眠或到期回收"),
+    "viewer.html missing localized Offline / Recycled frosted card",
+  );
+  assert.ok(
+    viewerHtml.includes('t("hud.statusOfflineSaved")') && viewerI18n.includes("Offline · Saved"),
+    "viewer.html missing Offline · Saved HUD state",
+  );
   assert.ok(viewerHtml.includes("重新连接"), "viewer.html missing localized reconnect button");
   assert.ok(viewerHtml.includes("handoffBar"), "viewer.html missing floating handoffBar");
   assert.ok(viewerHtml.includes("handoffReturnBtn"), "viewer.html missing clickable handoffReturnBtn");
-  assert.ok(viewerHtml.includes("✓ Done · Return to Agent"), "viewer.html missing prominent Done · Return to Agent copy");
+  assert.ok(
+    viewerHtml.includes('data-i18n="hud.doneReturnToAgent"') && viewerI18n.includes("✓ Done · Return to Agent"),
+    "viewer.html missing prominent Done · Return to Agent copy",
+  );
   assert.ok(viewerHtml.includes("waiting-pulse"), "viewer.html missing pulsing HUD button class");
   assert.ok(viewerHtml.includes("positionHandoffBar"), "viewer.html missing visible-canvas positioning for handoffBar");
   assert.ok(viewerHtml.includes("if (frameFrozen) return;"), "viewer.html must freeze canvas drawing when frameFrozen=true");

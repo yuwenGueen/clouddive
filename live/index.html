@@ -107,12 +107,13 @@
   <div id="deskPane">
     <div id="deskBar">
       <span class="brand">CloudDive Cloud Skydive</span>
-      <span id="streamPill" class="pill">Stream...</span>
+      <span id="streamPill" class="pill" data-i18n="hud.metricsStream">Stream...</span>
       <span id="ctrlPill" class="pill">Agent</span>
       <span class="spacer"></span>
-      <button id="takeBtn" type="button" class="secondary">接管控制</button>
+      <button id="takeBtn" type="button" class="secondary" data-i18n="live.takeControl">接管控制</button>
       <button id="modeBtn" type="button" class="secondary">H.264 / Auto</button>
-      <button id="clearOvBtn" type="button" class="secondary">清空标注</button>
+      <button id="clearOvBtn" type="button" class="secondary" data-i18n="live.clearOverlay">清空标注</button>
+      <button id="langToggleBtn" type="button" class="secondary" data-i18n-title="lang.toggleTitle" title="切换界面语言（中文 / English）">EN</button>
     </div>
     <iframe id="viewerFrame" allow="clipboard-read; clipboard-write"></iframe>
   </div>
@@ -120,60 +121,74 @@
   <div id="copilotPane">
     <div id="copilotHeader">
       <div class="row">
-        <strong>CloudDive 实时语音副驾驶</strong>
+        <strong data-i18n="live.title">CloudDive 实时语音副驾驶</strong>
         <span id="modelPill" class="pill">--</span>
       </div>
       <div class="row">
-        <select id="providerSelect" title="选择实时语音模型厂商（对话中可直接切换）"></select>
+        <select id="providerSelect" data-i18n-title="live.providerTitle" title="选择实时语音模型厂商（对话中可直接切换）"></select>
       </div>
       <div id="micRow">
-      <select id="micDevice" aria-label="麦克风"><option>连接后选择麦克风</option></select>
-      <button type="button" id="micRefresh" title="刷新麦克风列表">刷新</button>
-      <button type="button" id="voiceResume" hidden>继续</button>
+      <select id="micDevice" data-i18n-aria-label="voice.micAria" aria-label="麦克风"><option data-i18n="voice.micPlaceholder">连接后选择麦克风</option></select>
+      <button type="button" id="micRefresh" data-i18n="voice.micRefresh" data-i18n-title="voice.micRefreshTitle" title="刷新麦克风列表">刷新</button>
+      <button type="button" id="voiceResume" data-i18n="voice.resume" hidden>继续</button>
     </div>
     <div id="micHint" role="status"></div>
-    <button id="micSettings" class="secondary" type="button" hidden>复制设置地址</button>
+    <button id="micSettings" class="secondary" type="button" data-i18n="voice.micCopySettings" hidden>复制设置地址</button>
     <div id="voiceTask" role="status"></div>
     <div id="voiceDebug">
-      <label title="仅保存在内存中最多 30 分钟（自动脱敏、不落盘），取消勾选即可关闭"><input type="checkbox" id="debugToggle" disabled>调试日志</label>
-      <button type="button" id="debugExport" disabled>导出本次</button>
-      <button type="button" id="debugClear" disabled>清空本次</button>
+      <label data-i18n-title="voice.debugTitle" title="仅保存在内存中最多 30 分钟（自动脱敏、不落盘），取消勾选即可关闭"><input type="checkbox" id="debugToggle" disabled><span data-i18n="voice.debugLabel">调试日志</span></label>
+      <button type="button" id="debugExport" data-i18n="voice.debugExport" disabled>导出本次</button>
+      <button type="button" id="debugClear" data-i18n="voice.debugClear" disabled>清空本次</button>
       <span id="voiceDebugNote" role="status"></span>
     </div>
-    <div id="voiceState"><span id="vdot" class="dot"></span><span id="vtext">未连接</span></div>
+    <div id="voiceState"><span id="vdot" class="dot"></span><span id="vtext" data-i18n="live.stateDisconnected">未连接</span></div>
       <div class="row">
-        <button id="connectBtn" type="button" class="success">🎙️ 开始语音</button>
-        <button id="muteBtn" type="button" class="secondary" disabled>静音</button>
-        <select id="langSelect" title="交互语言">
-          <option value="cmn-CN">中文 (普通话)</option>
+        <button id="connectBtn" type="button" class="success" data-i18n="live.startBtn">🎙️ 开始语音</button>
+        <button id="muteBtn" type="button" class="secondary" data-i18n="live.muteBtn" disabled>静音</button>
+        <select id="langSelect" data-i18n-title="live.langTitle" title="交互语言">
+          <option value="cmn-CN" data-i18n="live.langZh">中文 (普通话)</option>
           <option value="en-US">English</option>
           <option value="auto">Auto</option>
         </select>
-        <select id="voiceSelect" title="音色"></select>
-        <select id="fpsSelect" title="视觉抽帧率">
-          <option value="0.5" selected>视觉: 0.5 fps (快)</option>
-          <option value="1">视觉: 1 fps</option>
-          <option value="2">视觉: 2 fps</option>
-          <option value="0">视觉: 关闭</option>
+        <select id="voiceSelect" data-i18n-title="live.voiceTitle" title="音色"></select>
+        <select id="fpsSelect" data-i18n-title="live.fpsTitle" title="视觉抽帧率">
+          <option value="0.5" selected data-i18n="live.fps05">视觉: 0.5 fps (快)</option>
+          <option value="1" data-i18n="live.fps1">视觉: 1 fps</option>
+          <option value="2" data-i18n="live.fps2">视觉: 2 fps</option>
+          <option value="0" data-i18n="live.fps0">视觉: 关闭</option>
         </select>
       </div>
     </div>
     <div id="notice"></div>
     <div id="feed"></div>
     <form id="composer">
-      <input id="textInput" type="text" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
-      <button type="submit">发送</button>
+      <input id="textInput" type="text" data-i18n-placeholder="voice.textPlaceholder" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
+      <button type="submit" data-i18n="voice.send">发送</button>
     </form>
   </div>
 </div>
 <script type="module">
 import { createVoiceSession } from "./live-audio.mjs";
+import {
+  getDefaultLiveVoiceLang,
+  getViewerLang,
+  initViewerI18n,
+  localizeProviderLabel,
+  localizeServerMessage,
+  onViewerLangChange,
+  t,
+  toggleViewerLang,
+} from "./viewer-i18n.mjs";
+
+initViewerI18n();
+
 const viewerFrame = document.getElementById("viewerFrame");
 const streamPill = document.getElementById("streamPill");
 const ctrlPill = document.getElementById("ctrlPill");
 const takeBtn = document.getElementById("takeBtn");
 const modeBtn = document.getElementById("modeBtn");
 const clearOvBtn = document.getElementById("clearOvBtn");
+const langToggleBtn = document.getElementById("langToggleBtn");
 const modelPill = document.getElementById("modelPill");
 const providerSelect = document.getElementById("providerSelect");
 const vdot = document.getElementById("vdot");
@@ -189,17 +204,63 @@ const composer = document.getElementById("composer");
 const textInput = document.getElementById("textInput");
 
 let providersList = [];
+let sessionInfo = null;
 let userControl = false;
 let streamModeIdx = 0;
 const streamModes = ["auto", "h264", "jpeg", "novnc"];
 let ws = null;
 let muted = false;
+let hasConnectedOnce = false;
 const voice = createVoiceSession({ socket: () => ws, status: vtext, indicator: vdot, local: true });
 let lastTranscriptBubble = null;
 let lastTranscriptRole = null;
 let clientCaptureTimer = null;
 let clientCaptureSupported = false;
 let pendingForceFrame = false;
+
+function syncLiveLangUi() {
+  const lang = getViewerLang();
+  document.title = t("page.liveTitle");
+  if (langToggleBtn) {
+    langToggleBtn.textContent = lang === "zh" ? t("lang.toggleToEn") : t("lang.toggleToZh");
+    langToggleBtn.title = t("lang.toggleTitle");
+  }
+  ctrlPill.textContent = userControl ? t("live.ctrlHuman") : t("live.ctrlAgent");
+  takeBtn.textContent = userControl ? t("live.returnAgent") : t("live.takeControl");
+  muteBtn.textContent = muted ? t("live.unmuteBtn") : t("live.muteBtn");
+  connectBtn.textContent = ws ? t("live.stopBtn") : t("live.startBtn");
+  if (!ws && !hasConnectedOnce) {
+    vtext.textContent = t("live.stateDisconnected");
+  }
+  if (providersList.length) {
+    const selectedId = providerSelect.value;
+    providerSelect.replaceChildren();
+    for (const p of providersList) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      const pLabel = localizeProviderLabel(p.id, p.label, lang);
+      opt.textContent = p.configured ? pLabel : `${pLabel}${t("live.noKeySuffix")}`;
+      opt.disabled = !p.configured;
+      if (p.id === selectedId) opt.selected = true;
+      providerSelect.appendChild(opt);
+    }
+  }
+  if (sessionInfo && !sessionInfo.defaultProvider && !sessionInfo.model) {
+    modelPill.textContent = t("live.modelUnconfigured");
+  }
+  if (sessionInfo && !sessionInfo.available) {
+    notice.textContent = t("live.noKeysNotice");
+  }
+}
+
+syncLiveLangUi();
+onViewerLangChange((nextLang) => {
+  syncLiveLangUi();
+  sendViewerCmd({ type: "set_lang", lang: nextLang });
+});
+langToggleBtn?.addEventListener("click", () => {
+  toggleViewerLang();
+});
 
 function appendMsg(role, text, cls = role, { streamMerge = false } = {}) {
   if (streamMerge && lastTranscriptBubble && lastTranscriptRole === role) {
@@ -209,12 +270,17 @@ function appendMsg(role, text, cls = role, { streamMerge = false } = {}) {
   }
   const div = document.createElement("div");
   div.className = `msg ${cls}`;
-  div.innerHTML = `<div class="role">${role}</div><div></div>`;
-  div.lastChild.textContent = text;
+  const roleEl = document.createElement("div");
+  roleEl.className = "role";
+  roleEl.textContent = role;
+  const bodyEl = document.createElement("div");
+  bodyEl.textContent = text;
+  div.appendChild(roleEl);
+  div.appendChild(bodyEl);
   feed.appendChild(div);
   feed.scrollTop = feed.scrollHeight;
   if (streamMerge) {
-    lastTranscriptBubble = div.lastChild;
+    lastTranscriptBubble = bodyEl;
     lastTranscriptRole = role;
   } else {
     lastTranscriptBubble = null;
@@ -235,8 +301,8 @@ window.addEventListener("message", (event) => {
     streamPill.textContent = d.codec === "novnc" ? "noVNC" : `${codec} · ${d.fps || 0} fps${rtt}`;
   } else if (d.type === "control_changed") {
     userControl = Boolean(d.userControl);
-    ctrlPill.textContent = userControl ? "人工接管" : "Agent";
-    takeBtn.textContent = userControl ? "归还 Agent" : "接管控制";
+    ctrlPill.textContent = userControl ? t("live.ctrlHuman") : t("live.ctrlAgent");
+    takeBtn.textContent = userControl ? t("live.returnAgent") : t("live.takeControl");
     takeBtn.className = userControl ? "danger" : "secondary";
   } else if (d.type === "frame" && typeof d.data === "string") {
     clientCaptureSupported = true;
@@ -259,7 +325,7 @@ clearOvBtn.addEventListener("click", () => void fetch("/api/overlay/clear", { me
 function populateVoicesForProvider(providerId, preferredVoice) {
   const p = providersList.find((x) => x.id === providerId);
   const voices = Array.isArray(p?.voices) && p.voices.length ? p.voices : [p?.voice || "alloy"];
-  voiceSelect.innerHTML = "";
+  voiceSelect.replaceChildren();
   for (const v of voices) {
     const opt = document.createElement("option");
     opt.value = v;
@@ -298,23 +364,24 @@ async function stopVoice() {
   stopClientCapture();
   voice.stop();
   muted = false;
-  muteBtn.textContent = "静音";
+  muteBtn.textContent = t("live.muteBtn");
   if (ws) {
     const old = ws;
     ws = null;
     try { old.onclose = null; old.close(); } catch {}
   }
   vdot.className = "dot";
-  vtext.textContent = "已断开";
-  connectBtn.textContent = "🎙️ 开始语音";
+  vtext.textContent = t("live.stateOffline");
+  connectBtn.textContent = t("live.startBtn");
   connectBtn.className = "success";
   muteBtn.disabled = true;
 }
 
 function startVoice() {
+  hasConnectedOnce = true;
   voice.unlock();
   vdot.className = "dot warn";
-  vtext.textContent = "正在连接实时模型...";
+  vtext.textContent = t("live.stateConnecting");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const qs = new URLSearchParams({
     provider: providerSelect.value || "auto",
@@ -331,14 +398,15 @@ function startVoice() {
     if (msg.type === "ping" || msg.type === "pong") {
       return;
     } else if (msg.type === "go_away") {
-      appendMsg("system", msg.message || "上游会话即将到期，断开后将自动平滑重连…", "tool");
+      appendMsg("system", msg.message ? localizeServerMessage(msg.message) : t("voice.goAwayDefault"), "tool");
     } else if (msg.type === "session_meta") {
       if (msg.provider) providerSelect.value = msg.provider;
       if (msg.model) modelPill.textContent = msg.model;
-      vtext.textContent = `连接 ${msg.label || msg.provider}...`;
+      const lbl = localizeProviderLabel(msg.provider, msg.label || msg.provider);
+      vtext.textContent = t("voice.connectingProvider", { label: lbl });
     } else if (msg.type === "ready") {
       if (msg.model) modelPill.textContent = msg.model;
-      connectBtn.textContent = "⏹ 停止语音";
+      connectBtn.textContent = t("live.stopBtn");
       connectBtn.className = "danger";
       muteBtn.disabled = false;
       const fps = Number(fpsSelect.value);
@@ -353,26 +421,27 @@ function startVoice() {
       lastTranscriptBubble = null;
       lastTranscriptRole = null;
     } else if (msg.type === "transcript") {
-      appendMsg(msg.role === "user" ? "你" : "副驾驶", msg.text, msg.role, { streamMerge: true });
+      appendMsg(msg.role === "user" ? t("live.roleUser") : t("live.roleCopilot"), msg.text, msg.role, { streamMerge: true });
     } else if (msg.type === "tool_call") {
       appendMsg("tool", `${msg.name}(${JSON.stringify(msg.args).slice(0, 140)})`, "tool");
     } else if (msg.type === "tool_result") {
       const detail = msg.ok
         ? (msg.url ? `OK · ${msg.url}` : "OK")
         : msg.handoff
-          ? "当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作"
-          : `FAILED: ${msg.error || "error"}`;
+          ? t("toast.userInControlReturnToAgent")
+          : `FAILED: ${localizeServerMessage(msg.error || "error")}`;
       appendMsg("tool", `${msg.name} -> ${detail}`, "tool");
     } else if (msg.type === "vision_frame") {
-      vtext.title = `画面已发送 ${msg.count} 帧`;
+      vtext.title = t("live.framesSent", { count: msg.count });
     } else if (msg.type === "request_client_frame") {
       requestCanvasFrame(Boolean(msg.force));
     } else if (msg.type === "error") {
-      appendMsg("error", msg.message, "tool");
+      appendMsg("error", localizeServerMessage(msg.message), "tool");
     } else if (msg.type === "closed") {
-      appendMsg("system", `实时会话已断开 (code=${msg.code}${msg.reason ? `: ${msg.reason}` : ""})，可点击开始重连。`, "tool");
+      const reasonPart = msg.reason ? `: ${localizeServerMessage(msg.reason)}` : "";
+      appendMsg("system", t("live.closedNotice", { code: msg.code, reason: reasonPart }), "tool");
       void stopVoice();
-      vtext.textContent = `已断开 (${msg.code})`;
+      vtext.textContent = t("live.stateOfflineCode", { code: msg.code });
     }
   };
   ws.onclose = () => { if (ws === current) void stopVoice(); };
@@ -389,7 +458,7 @@ providerSelect.addEventListener("change", () => {
   if (ws?.readyState === WebSocket.OPEN) {
     voice.interrupt();
     vdot.className = "dot warn";
-    vtext.textContent = `切换到 ${nextId}...`;
+    vtext.textContent = t("voice.switchingProvider", { provider: nextId });
     ws.send(JSON.stringify({
       type: "switch_provider",
       provider: nextId,
@@ -401,7 +470,7 @@ providerSelect.addEventListener("change", () => {
 
 muteBtn.addEventListener("click", () => {
   muted = !muted;
-  muteBtn.textContent = muted ? "取消静音" : "静音";
+  muteBtn.textContent = muted ? t("live.unmuteBtn") : t("live.muteBtn");
   voice.mute(muted);
 });
 
@@ -420,20 +489,22 @@ composer.addEventListener("submit", (e) => {
   if (!val) return;
   textInput.value = "";
   if (ws?.readyState === WebSocket.OPEN) {
-    appendMsg("你", val, "user");
+    appendMsg(t("live.roleUser"), val, "user");
     voice.text(val);
   } else {
-    appendMsg("system", "请先点击「🎙️ 开始语音」建立连接。", "tool");
+    appendMsg("system", t("live.connectFirst"), "tool");
   }
 });
 
 const info = await fetch("/api/session-info").then((r) => r.json());
+sessionInfo = info;
 providersList = Array.isArray(info.providers) ? info.providers : [];
-providerSelect.innerHTML = "";
+providerSelect.replaceChildren();
 for (const p of providersList) {
   const opt = document.createElement("option");
   opt.value = p.id;
-  opt.textContent = p.configured ? `${p.label}` : `${p.label}（未配 Key）`;
+  const pLabel = localizeProviderLabel(p.id, p.label);
+  opt.textContent = p.configured ? pLabel : `${pLabel}${t("live.noKeySuffix")}`;
   opt.disabled = !p.configured;
   if (p.id === info.defaultProvider) opt.selected = true;
   providerSelect.appendChild(opt);
@@ -441,16 +512,24 @@ for (const p of providersList) {
 if (info.defaultProvider) {
   populateVoicesForProvider(info.defaultProvider, info.voice);
 } else {
-  modelPill.textContent = info.model || "未配置";
+  modelPill.textContent = info.model || t("live.modelUnconfigured");
 }
-if (info.languageCode && [...langSelect.options].some((o) => o.value === info.languageCode)) {
-  langSelect.value = info.languageCode;
+const preferredVoiceLang = info.languageCode || getDefaultLiveVoiceLang();
+if (preferredVoiceLang && [...langSelect.options].some((o) => o.value === preferredVoiceLang)) {
+  langSelect.value = preferredVoiceLang;
 }
-if (info.viewerEmbedUrl) viewerFrame.src = info.viewerEmbedUrl;
+if (info.viewerEmbedUrl) {
+  try {
+    const embedUrl = new URL(info.viewerEmbedUrl, location.href);
+    if (!embedUrl.searchParams.get("lang")) embedUrl.searchParams.set("lang", getViewerLang());
+    viewerFrame.src = embedUrl.toString();
+  } catch {
+    viewerFrame.src = info.viewerEmbedUrl;
+  }
+}
 if (!info.available) {
   notice.style.display = "block";
-  notice.textContent =
-    "本机未检测到任何实时模型 API Key（支持 DASHSCOPE_API_KEY / ZHIPU_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY / CLOUDDIVE_LIVE_WS_URL）。左侧云桌面画面、Skydive 标注与零摩擦接管 100% 正常可用；导出任一 Key 后重启 clouddive live 即可启用语音副驾驶。";
+  notice.textContent = t("live.noKeysNotice");
   connectBtn.disabled = true;
 }
 </script>

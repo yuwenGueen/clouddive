@@ -1825,21 +1825,21 @@
 <div id="safeAreaProbe" aria-hidden="true"></div>
 <div id="appShell">
 <div id="stageWrap">
-<div id="browserBar" role="region" aria-label="远程浏览器地址栏" hidden>
+<div id="browserBar" role="region" data-i18n-aria-label="browserBar.region" aria-label="远程浏览器地址栏" hidden>
   <div class="bb-nav-group">
-    <button id="browserBackBtn" type="button" class="bb-btn" title="后退" aria-label="后退">←</button>
-    <button id="browserForwardBtn" type="button" class="bb-btn" title="前进" aria-label="前进">→</button>
-    <button id="browserReloadBtn" type="button" class="bb-btn" title="刷新当前页面" aria-label="刷新">↻</button>
-    <button id="browserNewTabBtn" type="button" class="bb-btn" title="新建标签页" aria-label="新建标签页">+</button>
+    <button id="browserBackBtn" type="button" class="bb-btn" data-i18n-title="browserBar.back" data-i18n-aria-label="browserBar.back" title="后退" aria-label="后退">←</button>
+    <button id="browserForwardBtn" type="button" class="bb-btn" data-i18n-title="browserBar.forward" data-i18n-aria-label="browserBar.forward" title="前进" aria-label="前进">→</button>
+    <button id="browserReloadBtn" type="button" class="bb-btn" data-i18n-title="browserBar.reloadTitle" data-i18n-aria-label="browserBar.reload" title="刷新当前页面" aria-label="刷新">↻</button>
+    <button id="browserNewTabBtn" type="button" class="bb-btn" data-i18n-title="browserBar.newTab" data-i18n-aria-label="browserBar.newTab" title="新建标签页" aria-label="新建标签页">+</button>
   </div>
   <form id="browserUrlForm" autocomplete="off">
-    <input id="browserUrlInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="输入网址回车导航（如 github.com）" aria-label="云端浏览器网址">
+    <input id="browserUrlInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-i18n-placeholder="browserBar.urlPlaceholder" data-i18n-aria-label="browserBar.urlAria" placeholder="输入网址回车导航（如 github.com）" aria-label="云端浏览器网址">
   </form>
-  <select id="browserTabSelect" class="bb-select" title="切换云端 Chrome 标签页" aria-label="切换标签页">
-    <option value="">标签页…</option>
+  <select id="browserTabSelect" class="bb-select" data-i18n-title="browserBar.tabsTitle" data-i18n-aria-label="browserBar.tabsAria" title="切换云端 Chrome 标签页" aria-label="切换标签页">
+    <option value="" data-i18n="browserBar.tabsPlaceholder">标签页…</option>
   </select>
-  <span id="browserBackendBadge" class="bb-badge" title="当前云桌面运行后端">CNB</span>
-  <select id="browserResSelect" class="bb-select" title="无重启热切分辨率" aria-label="分辨率" hidden>
+  <span id="browserBackendBadge" class="bb-badge" data-i18n-title="browserBar.backendTitle" title="当前云桌面运行后端">CNB</span>
+  <select id="browserResSelect" class="bb-select" data-i18n-title="browserBar.resTitle" data-i18n-aria-label="browserBar.resAria" title="无重启热切分辨率" aria-label="分辨率" hidden>
     <option value="1280x800">1280×800</option>
     <option value="1440x900">1440×900</option>
     <option value="1600x900">1600×900</option>
@@ -1847,14 +1847,15 @@
     <option value="1920x1200">1920×1200</option>
     <option value="2560x1440">2560×1440</option>
   </select>
-  <button id="browserChatBtn" type="button" class="bb-btn" title="打开/收起云端内置 AI 对话" aria-label="AI 对话" hidden>对话</button>
-  <button id="browserAudioBtn" type="button" class="bb-btn" title="开启或静音云桌面声音回传（默认静音，按需采集）" aria-label="桌面音频" hidden>🔇</button>
-  <button id="browserKbBtn" type="button" class="bb-btn" title="快捷键面板：发送远程组合键而不误关本机标签页" aria-label="快捷键面板" hidden>⌨</button>
-  <button id="browserFullscreenBtn" type="button" class="bb-btn" title="切换全屏显示" aria-label="全屏" hidden>⛶</button>
-  <button id="browserToolsBtn" type="button" class="bb-btn" title="打开/收起工具抽屉（文件管理 / 剪贴板 / 终端 / 设置）" aria-label="工具抽屉" hidden>工具</button>
-  <button id="browserControlBtn" type="button" class="bb-btn bb-control" title="接管或交还云桌面控制权">接管</button>
-  <button id="browserShutdownBtn" type="button" class="bb-btn bb-danger" title="存档并关机（停止当前云主机并释放算力）" aria-label="存档并关机">⏻</button>
-  <button id="browserBarCloseBtn" type="button" class="bb-btn" title="收起远程浏览器地址栏" aria-label="收起地址栏">▴</button>
+  <button id="browserChatBtn" type="button" class="bb-btn" data-i18n="browserBar.chatBtn" data-i18n-title="browserBar.chatTitle" data-i18n-aria-label="browserBar.chatAria" title="打开/收起云端内置 AI 对话" aria-label="AI 对话" hidden>对话</button>
+  <button id="browserAudioBtn" type="button" class="bb-btn" data-i18n-title="browserBar.audioTitle" data-i18n-aria-label="browserBar.audioAria" title="开启或静音云桌面声音回传（默认静音，按需采集）" aria-label="桌面音频" hidden>🔇</button>
+  <button id="browserKbBtn" type="button" class="bb-btn" data-i18n-title="browserBar.kbTitle" data-i18n-aria-label="browserBar.kbAria" title="快捷键面板：发送远程组合键而不误关本机标签页" aria-label="快捷键面板" hidden>⌨</button>
+  <button id="browserFullscreenBtn" type="button" class="bb-btn" data-i18n-title="browserBar.fullscreenTitle" data-i18n-aria-label="browserBar.fullscreenAria" title="切换全屏显示" aria-label="全屏" hidden>⛶</button>
+  <button id="browserToolsBtn" type="button" class="bb-btn" data-i18n="browserBar.toolsBtn" data-i18n-title="browserBar.toolsTitle" data-i18n-aria-label="browserBar.toolsAria" title="打开/收起工具抽屉（文件管理 / 剪贴板 / 终端 / 设置）" aria-label="工具抽屉" hidden>工具</button>
+  <button id="browserLangBtn" type="button" class="bb-btn" data-i18n-title="lang.toggleTitle" title="切换界面语言（中文 / English）">EN</button>
+  <button id="browserControlBtn" type="button" class="bb-btn bb-control" data-i18n="browserBar.controlTake" data-i18n-title="browserBar.controlTitle" title="接管或交还云桌面控制权">接管</button>
+  <button id="browserShutdownBtn" type="button" class="bb-btn bb-danger" data-i18n-title="browserBar.shutdownTitle" data-i18n-aria-label="browserBar.shutdownAria" title="存档并关机（停止当前云主机并释放算力）" aria-label="存档并关机">⏻</button>
+  <button id="browserBarCloseBtn" type="button" class="bb-btn" data-i18n-title="browserBar.closeTitle" data-i18n-aria-label="browserBar.closeAria" title="收起远程浏览器地址栏" aria-label="收起地址栏">▴</button>
 </div>
 <div id="stage">
   <div id="desktopBox">
@@ -1875,204 +1876,205 @@
   </div>
 </div>
 <div id="touch"></div>
-<div id="reconnectBanner">Stream reconnecting (last frame held)...</div>
-<div id="voiceStrip" role="region" aria-label="Built-in voice copilot">
+<div id="reconnectBanner" data-i18n="hud.reconnectBanner">画面重连中（已保留最后一帧）…</div>
+<div id="voiceStrip" role="region" data-i18n-aria-label="voice.stripAria" aria-label="内置实时语音副驾驶">
   <div id="voiceStripHead">
-    <span id="voiceDragHandle" class="drag-grip" title="拖拽移动语音条（双击恢复默认位置）" aria-label="拖拽移动语音条">⋮⋮</span>
+    <span id="voiceDragHandle" class="drag-grip" data-i18n-title="voice.dragTitle" data-i18n-aria-label="voice.dragAria" title="拖拽移动语音条（双击恢复默认位置）" aria-label="拖拽移动语音条">⋮⋮</span>
     <span id="voiceDot"></span>
-    <span id="voiceStatusLabel">语音副驾驶连接中...</span>
-    <button id="voiceReconnectBtn" type="button" class="reconnect" title="立即重新连接实时语音" hidden>重连</button>
-    <button id="voiceUnlockBtn" type="button" class="unlock" title="前往解锁页重新解锁会话" hidden>重新解锁</button>
-    <button id="voiceMuteBtn" type="button" title="Mute or unmute microphone">🔇</button>
-    <button id="voiceCollapseBtn" type="button" title="Collapse or expand caption strip">—</button>
-    <button id="voiceStopBtn" type="button" class="danger" title="Stop voice session">⏹</button>
+    <span id="voiceStatusLabel" data-i18n="voice.connecting">语音副驾驶连接中...</span>
+    <button id="voiceReconnectBtn" type="button" class="reconnect" data-i18n="voice.reconnectBtn" data-i18n-title="voice.reconnectTitle" title="立即重新连接实时语音" hidden>重连</button>
+    <button id="voiceUnlockBtn" type="button" class="unlock" data-i18n="voice.unlockBtn" data-i18n-title="voice.unlockTitle" title="前往解锁页重新解锁会话" hidden>重新解锁</button>
+    <button id="voiceMuteBtn" type="button" data-i18n-title="voice.muteTitle" title="静音或取消静音麦克风">🔇</button>
+    <button id="voiceCollapseBtn" type="button" data-i18n-title="voice.collapseTitle" title="折叠或展开语音字幕条">—</button>
+    <button id="voiceStopBtn" type="button" class="danger" data-i18n-title="voice.stopTitle" title="停止语音会话">⏹</button>
   </div>
   <div id="voiceStripBody">
     <div id="voiceStripTools">
-      <select id="voiceStripProvider" aria-label="Switch voice provider"></select>
+      <select id="voiceStripProvider" data-i18n-aria-label="voice.providerAria" aria-label="切换语音引擎"></select>
     </div>
     <div id="micRow">
-      <select id="micDevice" aria-label="麦克风"><option>连接后选择麦克风</option></select>
-      <button type="button" id="micRefresh" title="刷新麦克风列表">刷新</button>
-      <button type="button" id="voiceResume" hidden>继续</button>
+      <select id="micDevice" data-i18n-aria-label="voice.micAria" aria-label="麦克风"><option data-i18n="voice.micPlaceholder">连接后选择麦克风</option></select>
+      <button type="button" id="micRefresh" data-i18n="voice.micRefresh" data-i18n-title="voice.micRefreshTitle" title="刷新麦克风列表">刷新</button>
+      <button type="button" id="voiceResume" data-i18n="voice.resume" hidden>继续</button>
     </div>
     <div id="micHint" role="status"></div>
-    <button id="micSettings" class="secondary" type="button" hidden>复制设置地址</button>
+    <button id="micSettings" class="secondary" type="button" data-i18n="voice.micCopySettings" hidden>复制设置地址</button>
     <div id="voiceTask" role="status"></div>
     <div id="voiceDebug">
-      <label title="仅保存在内存中最多 30 分钟（自动脱敏、不落盘），取消勾选即可关闭"><input type="checkbox" id="debugToggle" disabled>调试日志</label>
-      <button type="button" id="debugExport" disabled>导出本次</button>
-      <button type="button" id="debugClear" disabled>清空本次</button>
+      <label data-i18n-title="voice.debugTitle" title="仅保存在内存中最多 30 分钟（自动脱敏、不落盘），取消勾选即可关闭"><input type="checkbox" id="debugToggle" disabled><span data-i18n="voice.debugLabel">调试日志</span></label>
+      <button type="button" id="debugExport" data-i18n="voice.debugExport" disabled>导出本次</button>
+      <button type="button" id="debugClear" data-i18n="voice.debugClear" disabled>清空本次</button>
       <span id="voiceDebugNote" role="status"></span>
     </div>
-    <div id="voiceCaption">可在下方输入文字指令…</div>
+    <div id="voiceCaption" data-i18n="voice.captionPlaceholder">可在下方输入文字指令…</div>
     <form id="voiceTextForm">
-      <input id="voiceTextInput" type="text" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
-      <button id="voiceTextSendBtn" type="submit">发送</button>
+      <input id="voiceTextInput" type="text" data-i18n-placeholder="voice.textPlaceholder" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
+      <button id="voiceTextSendBtn" type="submit" data-i18n="voice.send">发送</button>
     </form>
   </div>
 </div>
 <div id="hud">
-  <span id="hudDragHandle" class="drag-grip" title="拖拽移动控制栏（双击恢复默认位置）" aria-label="拖拽移动控制栏">⋮⋮</span>
+  <span id="hudDragHandle" class="drag-grip" data-i18n-title="hud.dragTitle" data-i18n-aria-label="hud.dragAria" title="拖拽移动控制栏（双击恢复默认位置）" aria-label="拖拽移动控制栏">⋮⋮</span>
   <span id="dot"></span>
-  <button id="voiceBtn" type="button" class="secondary" style="display:none" title="Start or stop built-in realtime voice copilot">🎙️ 语音</button>
-  <button id="chatBtn" type="button" class="secondary" title="打开/收起 AI 自然语言对话抽屉">对话</button>
-  <button id="toggleBtn" type="button" title="Take or return control (Alt+Shift+R to return)">Take Control</button>
-  <button id="kbdLockBadge" type="button" data-remote-key="1" hidden title="全屏按键直通或粘滞修饰键状态"></button>
-  <button id="sessionUnlockBtn" type="button" class="session-expired-btn" title="访问会话已过期，点击前往解锁页重新解锁" hidden>重新解锁</button>
-  <button id="browserBarToggleBtn" type="button" class="secondary" title="展开/收起远程浏览器地址栏">🌐 地址栏</button>
-  <button id="hudMenuBtn" type="button" class="secondary" title="Expand or collapse controls">Menu</button>
+  <button id="voiceBtn" type="button" class="secondary" style="display:none" data-i18n="hud.voiceBtn" data-i18n-title="hud.voiceTitle" title="开启或停止内置实时语音副驾驶">🎙️ 语音</button>
+  <button id="chatBtn" type="button" class="secondary" data-i18n="hud.chatBtn" data-i18n-title="hud.chatTitle" title="打开/收起 AI 自然语言对话抽屉">对话</button>
+  <button id="toggleBtn" type="button" data-i18n="hud.takeControl" data-i18n-title="hud.toggleTitle" title="接管或交还控制权（Alt+Shift+R 交还）">Take Control</button>
+  <button id="kbdLockBadge" type="button" data-remote-key="1" hidden data-i18n-title="hud.kbdLockTitle" title="全屏按键直通或粘滞修饰键状态"></button>
+  <button id="sessionUnlockBtn" type="button" class="session-expired-btn" data-i18n="hud.sessionUnlock" data-i18n-title="hud.sessionUnlockTitle" title="访问会话已过期，点击前往解锁页重新解锁" hidden>重新解锁</button>
+  <button id="browserBarToggleBtn" type="button" class="secondary" data-i18n="hud.browserBarBtn" data-i18n-title="hud.browserBarTitle" title="展开/收起远程浏览器地址栏">🌐 地址栏</button>
+  <button id="hudMenuBtn" type="button" class="secondary" data-i18n="hud.menuExpand" data-i18n-title="hud.menuTitle" title="展开或收起控制栏按钮">Menu</button>
   <div id="hudExtras">
-    <span id="statusText">Connecting...</span>
-    <span id="metrics">Stream...</span>
-    <button id="resBadge" type="button" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1920×1080</button>
-    <select id="voiceProviderSelect" class="hud-select" style="display:none" aria-label="Voice provider"></select>
-    <button id="landscapeBtn" type="button" class="secondary" title="Rotate 90° clockwise to fill phone portrait screen">↻ 横屏</button>
-    <button id="fullscreenBtn" type="button" class="secondary" title="Toggle fullscreen (falls back to Landscape Fill on iOS/WebView)">⛶ 全屏</button>
-    <button id="audioBtn" type="button" class="secondary" title="开启或静音云桌面声音回传（默认静音，按需采集）">🔇 静音</button>
-    <button id="qualityBtn" type="button" class="feature-on" title="Switch HD / ULTRA / SD stream quality">HD</button>
-    <button id="modeBtn" type="button" class="secondary" title="Switch video transport">AUTO</button>
-    <button id="directBtn" type="button" class="direct-on" title="Click or type anywhere to take over immediately (double-Esc always interrupts)">Direct: ON</button>
-    <button id="zoomBtn" type="button" class="secondary" title="Toggle 2x / 1x zoom (drag to pan when zoomed)">1x</button>
-    <button id="kbBtn" type="button" class="secondary" title="快捷键面板：一键发送关标签/新标签/切窗口，或先点「按住组合」再敲键盘，绝不误关本机标签页">快捷键</button>
-    <button id="toolsBtn" type="button" class="secondary" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
-    <button id="feedbackBtn" type="button" class="secondary" title="提交产品反馈：CNB 启动自动建 CNB Issue，GitHub 启动自动建 GitHub Issue">反馈</button>
-    <button id="shutdownBtn" type="button" class="danger-subtle" title="存档并关机（停止当前云主机并释放算力）">⏻ 关机</button>
+    <span id="statusText" data-i18n="hud.statusConnecting">连接中…</span>
+    <span id="metrics" data-i18n="hud.metricsStream">连接画面中…</span>
+    <button id="resBadge" type="button" data-i18n-title="hud.resTitle" title="当前桌面分辨率；点击在抽屉「设置」中查看或切换">1920×1080</button>
+    <select id="voiceProviderSelect" class="hud-select" style="display:none" data-i18n-aria-label="hud.voiceProviderAria" aria-label="切换语音引擎"></select>
+    <button id="landscapeBtn" type="button" class="secondary" data-i18n="hud.landscape" data-i18n-title="hud.landscapeTitle" title="顺时针旋转 90° 铺满手机竖屏">↻ 横屏</button>
+    <button id="fullscreenBtn" type="button" class="secondary" data-i18n="hud.fullscreen" data-i18n-title="hud.fullscreenTitle" title="切换全屏（iOS / WebView 自动回退横屏铺满）">⛶ 全屏</button>
+    <button id="audioBtn" type="button" class="secondary" data-i18n="hud.audioMuted" data-i18n-title="hud.audioTitleOff" title="开启或静音云桌面声音回传（默认静音，按需采集）">🔇 静音</button>
+    <button id="qualityBtn" type="button" class="feature-on" data-i18n-title="hud.qualityTitle" title="切换 HD / ULTRA / SD 视频画质">HD</button>
+    <button id="modeBtn" type="button" class="secondary" data-i18n-title="hud.modeTitle" title="切换视频传输模式">AUTO</button>
+    <button id="directBtn" type="button" class="direct-on" data-i18n="hud.directOn" data-i18n-title="hud.directTitle" title="点击画面或输入即接管控制权（连按两次 Esc 随时打断）">Direct: ON</button>
+    <button id="zoomBtn" type="button" class="secondary" data-i18n-title="hud.zoomTitle" title="切换 2x / 1x 缩放（放大后可拖拽平移）">1x</button>
+    <button id="kbBtn" type="button" class="secondary" data-i18n="hud.kbBtn" data-i18n-title="hud.kbTitle" title="快捷键面板：一键发送关标签/新标签/切窗口，或先点「按住组合」再敲键盘，绝不误关本机标签页">快捷键</button>
+    <button id="toolsBtn" type="button" class="secondary" data-i18n="hud.toolsBtn" data-i18n-title="hud.toolsTitle" title="打开/收起轻量工具抽屉（AI 对话 / 文件 / 剪贴板 / 终端 / 设置）">工具</button>
+    <button id="langToggleBtn" type="button" class="secondary" data-i18n-title="lang.toggleTitle" title="切换界面语言（中文 / English）">EN</button>
+    <button id="feedbackBtn" type="button" class="secondary" data-i18n="hud.feedbackBtn" data-i18n-title="hud.feedbackTitle" title="提交产品反馈：CNB 启动自动建 CNB Issue，GitHub 启动自动建 GitHub Issue">反馈</button>
+    <button id="shutdownBtn" type="button" class="danger-subtle" data-i18n="hud.shutdownBtn" data-i18n-title="hud.shutdownTitle" title="存档并关机（停止当前云主机并释放算力）">⏻ 关机</button>
   </div>
 </div>
 </div>
-<div id="dockResizer" role="separator" aria-orientation="vertical" aria-label="拖拽调整侧栏宽度（双击重置）" title="拖拽调整宽度（双击重置）"></div>
-<aside id="toolDrawer" role="complementary" aria-label="CloudDive 工具抽屉" aria-hidden="true" tabindex="-1">
+<div id="dockResizer" role="separator" aria-orientation="vertical" data-i18n-aria-label="drawer.resizerAria" data-i18n-title="drawer.resizerTitle" aria-label="拖拽调整侧栏宽度（双击重置）" title="拖拽调整宽度（双击重置）"></div>
+<aside id="toolDrawer" role="complementary" data-i18n-aria-label="drawer.aria" aria-label="CloudDive 工具抽屉" aria-hidden="true" tabindex="-1">
   <div id="drawerHeader">
     <div id="drawerTabs" role="tablist">
-      <button type="button" role="tab" data-tab="chat" class="active" aria-selected="true">AI 对话</button>
-      <button type="button" role="tab" data-tab="files" aria-selected="false">文件</button>
-      <button type="button" role="tab" data-tab="clipboard" aria-selected="false">剪贴板</button>
-      <button type="button" role="tab" data-tab="terminal" aria-selected="false">终端</button>
-      <button type="button" role="tab" data-tab="settings" aria-selected="false">设置</button>
+      <button type="button" role="tab" data-tab="chat" class="active" aria-selected="true" data-i18n="drawer.tabChat">AI 对话</button>
+      <button type="button" role="tab" data-tab="files" aria-selected="false" data-i18n="drawer.tabFiles">文件</button>
+      <button type="button" role="tab" data-tab="clipboard" aria-selected="false" data-i18n="drawer.tabClipboard">剪贴板</button>
+      <button type="button" role="tab" data-tab="terminal" aria-selected="false" data-i18n="drawer.tabTerminal">终端</button>
+      <button type="button" role="tab" data-tab="settings" aria-selected="false" data-i18n="drawer.tabSettings">设置</button>
     </div>
-    <div id="drawerDockControls" role="group" aria-label="停靠模式">
-      <button type="button" data-dock="left" title="停靠左侧" aria-label="停靠左侧">◧</button>
-      <button type="button" data-dock="right" title="停靠右侧（左屏右聊）" aria-label="停靠右侧">◨</button>
-      <button type="button" data-dock="overlay" title="浮层覆盖" aria-label="浮层覆盖">❐</button>
+    <div id="drawerDockControls" role="group" data-i18n-aria-label="drawer.dockAria" aria-label="停靠模式">
+      <button type="button" data-dock="left" data-i18n-title="drawer.dockLeft" data-i18n-aria-label="drawer.dockLeft" title="停靠左侧" aria-label="停靠左侧">◧</button>
+      <button type="button" data-dock="right" data-i18n-title="drawer.dockRight" data-i18n-aria-label="drawer.dockRightAria" title="停靠右侧（左屏右聊）" aria-label="停靠右侧">◨</button>
+      <button type="button" data-dock="overlay" data-i18n-title="drawer.dockOverlay" data-i18n-aria-label="drawer.dockOverlay" title="浮层覆盖" aria-label="浮层覆盖">❐</button>
     </div>
-    <button id="drawerCloseBtn" type="button" title="关闭工具抽屉 (Esc)" aria-label="关闭工具抽屉">✕</button>
+    <button id="drawerCloseBtn" type="button" data-i18n-title="drawer.closeTitle" data-i18n-aria-label="drawer.closeAria" title="关闭工具抽屉 (Esc)" aria-label="关闭工具抽屉">✕</button>
   </div>
   <section id="drawerPaneChat" class="drawer-pane active" role="tabpanel" data-pane="chat">
     <div id="chatTopBar">
-      <select id="chatQuickProvider" aria-label="切换 AI 对话供应商"></select>
-      <button id="chatModelBadge" type="button" class="drawer-pill warn chat-model-trigger" aria-haspopup="listbox" aria-expanded="false" title="点击搜索或切换模型">未配置模型 ▾</button>
-      <button id="chatConfigToggleBtn" type="button" class="drawer-btn mini" title="展开/收起模型与密钥配置">⚙ 配置</button>
-      <button id="chatClearBtn" type="button" class="drawer-btn mini" title="清空当前内存对话历史">清空</button>
+      <select id="chatQuickProvider" data-i18n-aria-label="chat.quickProviderAria" aria-label="切换 AI 对话供应商"></select>
+      <button id="chatModelBadge" type="button" class="drawer-pill warn chat-model-trigger" aria-haspopup="listbox" aria-expanded="false" data-i18n="chat.modelUnconfigured" data-i18n-title="chat.modelBadgeTitle" title="点击搜索或切换模型">未配置模型 ▾</button>
+      <button id="chatConfigToggleBtn" type="button" class="drawer-btn mini" data-i18n="chat.configBtn" data-i18n-title="chat.configTitle" title="展开/收起模型与密钥配置">⚙ 配置</button>
+      <button id="chatClearBtn" type="button" class="drawer-btn mini" data-i18n="chat.clearBtn" data-i18n-title="chat.clearTitle" title="清空当前内存对话历史">清空</button>
     </div>
-    <div id="chatModelPicker" role="dialog" aria-label="快速切换对话模型" hidden>
+    <div id="chatModelPicker" role="dialog" data-i18n-aria-label="chat.modelPickerAria" aria-label="快速切换对话模型" hidden>
       <div class="chat-mp-head">
-        <input id="chatModelSearchInput" type="search" autocomplete="off" spellcheck="false" placeholder="搜索模型…" aria-label="搜索可用模型">
-        <button id="chatModelRefreshBtn" type="button" class="drawer-btn mini" title="从上游 /v1/models 刷新模型列表">刷新</button>
+        <input id="chatModelSearchInput" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat.modelSearchPlaceholder" data-i18n-aria-label="chat.modelSearchAria" placeholder="搜索模型…" aria-label="搜索可用模型">
+        <button id="chatModelRefreshBtn" type="button" class="drawer-btn mini" data-i18n="chat.modelRefresh" data-i18n-title="chat.modelRefreshTitle" title="从上游 /v1/models 刷新模型列表">刷新</button>
       </div>
       <div id="chatModelMeta" class="chat-mp-meta"></div>
-      <div id="chatModelList" class="chat-mp-list" role="listbox" aria-label="可用模型列表"></div>
+      <div id="chatModelList" class="chat-mp-list" role="listbox" data-i18n-aria-label="chat.modelListAria" aria-label="可用模型列表"></div>
       <div class="chat-mp-manual">
-        <input id="chatModelManualInput" type="text" autocomplete="off" spellcheck="false" placeholder="自定义 ID / ep-…（能力未验证）" aria-label="手动输入自定义模型 ID">
-        <button id="chatModelManualApplyBtn" type="button" class="drawer-btn mini primary">应用</button>
+        <input id="chatModelManualInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat.modelManualPlaceholder" data-i18n-aria-label="chat.modelManualAria" placeholder="自定义 ID / ep-…（能力未验证）" aria-label="手动输入自定义模型 ID">
+        <button id="chatModelManualApplyBtn" type="button" class="drawer-btn mini primary" data-i18n="chat.modelManualApply">应用</button>
       </div>
     </div>
     <div id="chatConfigPanel" hidden>
       <div id="chatSavedProfilesWrap" hidden></div>
       <div class="chat-cfg-field">
-        <label for="chatCfgProvider">新增 / 编辑提供商 (Provider)</label>
+        <label for="chatCfgProvider" data-i18n="chat.cfgProviderLabel">新增 / 编辑提供商 (Provider)</label>
         <select id="chatCfgProvider"></select>
       </div>
       <div class="chat-cfg-field" id="chatCfgLabelField">
-        <label for="chatCfgLabel">显示名称（可选，方便区分多自定义接口）</label>
-        <input id="chatCfgLabel" type="text" maxlength="48" autocomplete="off" spellcheck="false" placeholder="如：硅基流动 / DeepSeek / 自建网关">
+        <label for="chatCfgLabel" data-i18n="chat.cfgLabelLabel">显示名称（可选，方便区分多自定义接口）</label>
+        <input id="chatCfgLabel" type="text" maxlength="48" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat.cfgLabelPlaceholder" placeholder="如：硅基流动 / DeepSeek / 自建网关">
       </div>
       <div class="chat-cfg-field">
-        <label for="chatCfgBaseUrl">Base URL (OpenAI 兼容接口)</label>
+        <label for="chatCfgBaseUrl" data-i18n="chat.cfgBaseUrlLabel">Base URL (OpenAI 兼容接口)</label>
         <input id="chatCfgBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
       </div>
       <div class="chat-cfg-field">
-        <label for="chatCfgModel">模型名称 (Model / 接入点 ID)</label>
+        <label for="chatCfgModel" data-i18n="chat.cfgModelLabel">模型名称 (Model / 接入点 ID)</label>
         <input id="chatCfgModel" type="text" autocomplete="off" spellcheck="false" placeholder="qwen-plus">
         <span id="chatCfgModelHint" class="drawer-hint"></span>
       </div>
       <div class="chat-cfg-field">
-        <label for="chatCfgVisionModel">视觉模型 (Vision Model，可选)</label>
-        <input id="chatCfgVisionModel" type="text" autocomplete="off" spellcheck="false" placeholder="附带画面截图时优先使用（如 qwen-vl-max）">
+        <label for="chatCfgVisionModel" data-i18n="chat.cfgVisionLabel">视觉模型 (Vision Model，可选)</label>
+        <input id="chatCfgVisionModel" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat.cfgVisionPlaceholder" placeholder="附带画面截图时优先使用（如 qwen-vl-max）">
       </div>
       <div class="chat-cfg-field">
         <label for="chatCfgApiKey">API Key</label>
-        <input id="chatCfgApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="输入新 Key（留空保留已有 Key）">
+        <input id="chatCfgApiKey" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat.cfgApiKeyPlaceholder" placeholder="输入新 Key（留空保留已有 Key）">
         <span id="chatCfgKeyStatus" class="drawer-hint"></span>
       </div>
       <div class="chat-cfg-field">
-        <label>保存去向</label>
-        <div id="chatPersistHostBadge" class="chat-host-persist-badge" hidden>由宿主内存托管 · 不写入云端仓库</div>
+        <label data-i18n="chat.persistLabel">保存去向</label>
+        <div id="chatPersistHostBadge" class="chat-host-persist-badge" data-i18n="chat.persistHostBadge" hidden>由宿主内存托管 · 不写入云端仓库</div>
         <div class="chat-radio-group">
           <label class="chat-radio-item">
             <input type="radio" name="chatPersistMode" value="memory" checked>
-            <span>仅本次内存生效（重启自动销毁，不写仓/不落盘）</span>
+            <span data-i18n="chat.persistMemory">仅本次内存生效（重启自动销毁，不写仓/不落盘）</span>
           </label>
           <label class="chat-radio-item" data-cnb-persist-option="1">
             <input type="radio" name="chatPersistMode" value="independent">
-            <span>存到独立私有 Secret（强校验 private 仓 + 自动补 .cnb.yml）</span>
+            <span data-i18n="chat.persistDedicated">存到独立私有 Secret（强校验 private 仓 + 自动补 .cnb.yml）</span>
           </label>
           <label class="chat-radio-item" data-cnb-persist-option="1">
             <input type="radio" name="chatPersistMode" value="shared">
-            <span>存到公共私有 Secret 文件（无损保留其他 Key）</span>
+            <span data-i18n="chat.persistCommon">存到公共私有 Secret 文件（无损保留其他 Key）</span>
           </label>
         </div>
       </div>
       <div id="chatCfgSecretTargets" hidden>
         <div class="chat-cfg-field">
-          <label for="chatCfgSecretsRepo">私有 Secret 仓库 (owner/repo)</label>
+          <label for="chatCfgSecretsRepo" data-i18n="chat.persistRepoLabel">私有 Secret 仓库 (owner/repo)</label>
           <input id="chatCfgSecretsRepo" type="text" autocomplete="off" spellcheck="false" placeholder="owner/secrets">
         </div>
         <div class="chat-cfg-field">
-          <label for="chatCfgSecretsFile">Secret 文件名 (.yml)</label>
+          <label for="chatCfgSecretsFile" data-i18n="chat.persistFileLabel">Secret 文件名 (.yml)</label>
           <input id="chatCfgSecretsFile" type="text" autocomplete="off" spellcheck="false" placeholder="clouddive-chat-default.yml">
         </div>
       </div>
       <div id="chatCfgPersistHint" class="drawer-hint"></div>
       <div class="drawer-row">
-        <button id="chatCfgSaveBtn" type="button" class="drawer-btn primary">保存配置</button>
-        <button id="chatCfgTestBtn" type="button" class="drawer-btn" title="免保存直接校验 Key、接口连通性并拉取可用模型">测试连接</button>
-        <button id="chatCfgProbeBtn" type="button" class="drawer-btn" title="用已保存的接口检测当前模型能否调用工具">检测能力</button>
-        <button id="chatCfgClearOverrideBtn" type="button" class="drawer-btn danger" hidden>清除内存覆盖</button>
+        <button id="chatCfgSaveBtn" type="button" class="drawer-btn primary" data-i18n="chat.cfgSaveBtn">保存配置</button>
+        <button id="chatCfgTestBtn" type="button" class="drawer-btn" data-i18n="chat.cfgTestBtn" data-i18n-title="chat.cfgTestTitle" title="免保存直接校验 Key、接口连通性并拉取可用模型">测试连接</button>
+        <button id="chatCfgProbeBtn" type="button" class="drawer-btn" data-i18n="chat.cfgProbeBtn" data-i18n-title="chat.cfgProbeTitle" title="用已保存的接口检测当前模型能否调用工具">检测能力</button>
+        <button id="chatCfgClearOverrideBtn" type="button" class="drawer-btn danger" data-i18n="chat.cfgClearOverrideBtn" hidden>清除内存覆盖</button>
       </div>
       <div id="chatCfgFeedback" class="drawer-hint" role="status"></div>
     </div>
     <div id="chatMessages" role="log" aria-live="polite"></div>
     <div id="chatHandoffNotice" hidden>
-      <span>人工接管中，操作完成后点击交还控制权</span>
+      <span data-i18n="chat.handoffBanner">人工接管中，操作完成后点击交还控制权</span>
       <button id="chatHandoffReturnBtn" type="button" class="drawer-btn mini primary">Return to Agent</button>
     </div>
     <div id="chatRunPill" role="status" aria-live="polite" hidden>
       <span class="chat-run-dot" aria-hidden="true"></span>
-      <span id="chatRunStatus">思考中…</span>
+      <span id="chatRunStatus" data-i18n="chat.runThinking">思考中…</span>
       <span id="chatRunTimer">0:00</span>
-      <button id="chatRunStopBtn" type="button" title="停止当前任务">停止</button>
+      <button id="chatRunStopBtn" type="button" data-i18n="chat.stopBtn" data-i18n-title="chat.stopTitle" title="停止当前任务">停止</button>
     </div>
     <div id="chatComposer">
-      <div id="chatComposerResizer" role="separator" aria-orientation="horizontal" title="上下拖拽调整输入框高度（双击恢复自动高度）"></div>
-      <div id="chatDropHint" aria-hidden="true">松开即可添加图片 / 文件到对话（最多 4 个）</div>
-      <div id="chatPendingAttachments" role="list" aria-label="待发送附件" hidden></div>
-      <textarea id="chatInput" rows="2" placeholder="用自然语言指挥云桌面… 支持粘贴截图或拖拽图片/文件 (Enter 发送，Shift+Enter 换行)" spellcheck="false"></textarea>
+      <div id="chatComposerResizer" role="separator" aria-orientation="horizontal" data-i18n-title="chat.composerResizerTitle" title="上下拖拽调整输入框高度（双击恢复自动高度）"></div>
+      <div id="chatDropHint" aria-hidden="true" data-i18n="chat.dropHint">松开即可添加图片 / 文件到对话（最多 4 个）</div>
+      <div id="chatPendingAttachments" role="list" data-i18n-aria-label="chat.pendingAttachmentsAria" aria-label="待发送附件" hidden></div>
+      <textarea id="chatInput" rows="2" data-i18n-placeholder="chat.inputPlaceholder" placeholder="用自然语言指挥云桌面… 支持粘贴截图或拖拽图片/文件 (Enter 发送，Shift+Enter 换行)" spellcheck="false"></textarea>
       <div id="chatScreenHint" class="drawer-hint" role="status" hidden></div>
       <div id="chatComposerBar">
         <div class="chat-composer-tools">
-          <button id="chatAttachBtn" type="button" class="drawer-btn mini" title="上传图片或文件附件（也支持直接粘贴截图或拖拽到对话框）">📎 附件</button>
+          <button id="chatAttachBtn" type="button" class="drawer-btn mini" data-i18n="chat.attachBtn" data-i18n-title="chat.attachTitle" title="上传图片或文件附件（也支持直接粘贴截图或拖拽到对话框）">📎 附件</button>
           <input id="chatFileInput" type="file" multiple hidden>
           <label class="chat-attach-label">
             <input id="chatAttachScreen" type="checkbox" aria-describedby="chatScreenHint">
-            <span>附带画面截图</span>
+            <span data-i18n="chat.attachScreen">附带画面截图</span>
           </label>
-          <button id="chatExpandBtn" type="button" class="drawer-btn mini" aria-pressed="false" title="展开大输入框，方便编写长需求或粘贴日志（展开时 Enter 换行，Cmd/Ctrl+Enter 发送）">⤢ 展开</button>
+          <button id="chatExpandBtn" type="button" class="drawer-btn mini" aria-pressed="false" data-i18n="chat.expandBtn" data-i18n-title="chat.expandTitle" title="展开大输入框，方便编写长需求或粘贴日志（展开时 Enter 换行，Cmd/Ctrl+Enter 发送）">⤢ 展开</button>
         </div>
         <div class="drawer-row">
           <span id="chatCharCounter" class="chat-char-counter" hidden></span>
-          <button id="chatSendBtn" type="button" class="drawer-btn primary">发送</button>
-          <button id="chatStopBtn" type="button" class="drawer-btn danger" hidden>⏹ 停止</button>
+          <button id="chatSendBtn" type="button" class="drawer-btn primary" data-i18n="chat.sendBtn">发送</button>
+          <button id="chatStopBtn" type="button" class="drawer-btn danger" data-i18n="chat.stopBtnIcon" hidden>⏹ 停止</button>
         </div>
       </div>
     </div>
@@ -2081,22 +2083,22 @@
     <div class="drawer-row">
       <button id="drawerJumpDownloads" type="button" class="drawer-btn">downloads</button>
       <button id="drawerJumpRoot" type="button" class="drawer-btn">/workspace</button>
-      <button id="drawerNewFolderBtn" type="button" class="drawer-btn">+ 新建文件夹</button>
-      <button id="drawerFilesRefresh" type="button" class="drawer-btn" style="margin-left:auto">刷新</button>
+      <button id="drawerNewFolderBtn" type="button" class="drawer-btn" data-i18n="files.newFolder">+ 新建文件夹</button>
+      <button id="drawerFilesRefresh" type="button" class="drawer-btn" style="margin-left:auto" data-i18n="files.refresh">刷新</button>
     </div>
     <div id="drawerInlineDialog" hidden>
       <div id="drawerDialogTitle"></div>
       <div id="drawerDialogDesc"></div>
       <input id="drawerDialogInput" type="text" autocomplete="off" spellcheck="false">
       <div id="drawerDialogActions">
-        <button id="drawerDialogCancelBtn" type="button" class="drawer-btn">取消</button>
-        <button id="drawerDialogConfirmBtn" type="button" class="drawer-btn primary">确认</button>
+        <button id="drawerDialogCancelBtn" type="button" class="drawer-btn" data-i18n="files.cancel">取消</button>
+        <button id="drawerDialogConfirmBtn" type="button" class="drawer-btn primary" data-i18n="files.confirm">确认</button>
       </div>
     </div>
     <div id="drawerBreadcrumb"></div>
     <div id="drawerDropZone">
-      <span>拖拽文件到此上传（默认限 100 MiB）</span>
-      <button id="drawerUploadBtn" type="button" class="drawer-btn primary">选择文件</button>
+      <span data-i18n="files.dropHint">拖拽文件到此上传（默认限 100 MiB）</span>
+      <button id="drawerUploadBtn" type="button" class="drawer-btn primary" data-i18n="files.chooseFiles">选择文件</button>
       <input id="drawerFileInput" type="file" multiple hidden>
     </div>
     <div id="drawerUploadStatus" role="status"></div>
@@ -2104,62 +2106,62 @@
   </section>
   <section id="drawerPaneClipboard" class="drawer-pane" role="tabpanel" data-pane="clipboard">
     <div class="drawer-row">
-      <button id="drawerClipPullBtn" type="button" class="drawer-btn primary">从云端拉取并复制</button>
-      <button id="drawerClipCopyLocalBtn" type="button" class="drawer-btn">选中复制</button>
+      <button id="drawerClipPullBtn" type="button" class="drawer-btn primary" data-i18n="clip.pullBtn">从云端拉取并复制</button>
+      <button id="drawerClipCopyLocalBtn" type="button" class="drawer-btn" data-i18n="clip.copyLocalBtn">选中复制</button>
     </div>
-    <div id="drawerClipStatus" role="status">支持云端 ↔ 本机双向文字与图片实时剪贴板同步</div>
+    <div id="drawerClipStatus" role="status" data-i18n="clip.statusDefault">支持云端 ↔ 本机双向文字与图片实时剪贴板同步</div>
     <div id="drawerClipImageCard" hidden>
-      <img id="drawerClipImageThumb" alt="云端剪贴板图片">
+      <img id="drawerClipImageThumb" data-i18n-alt="clip.imgAlt" alt="云端剪贴板图片">
       <div id="drawerClipImageBar">
         <span id="drawerClipImageMeta">image/png</span>
-        <button id="drawerClipCopyImgBtn" type="button" class="drawer-btn primary mini">复制图片到本机</button>
-        <a id="drawerClipDownloadImgBtn" class="drawer-btn mini" download="cloud-clipboard.png">下载</a>
+        <button id="drawerClipCopyImgBtn" type="button" class="drawer-btn primary mini" data-i18n="clip.copyImgBtn">复制图片到本机</button>
+        <a id="drawerClipDownloadImgBtn" class="drawer-btn mini" download="cloud-clipboard.png" data-i18n="clip.downloadImgBtn">下载</a>
       </div>
     </div>
-    <textarea id="drawerClipText" placeholder="点击「从云端拉取并复制」读取云桌面剪贴板（文字/图片），或粘贴文本后写入云端…" spellcheck="false"></textarea>
+    <textarea id="drawerClipText" data-i18n-placeholder="clip.textPlaceholder" placeholder="点击「从云端拉取并复制」读取云桌面剪贴板（文字/图片），或粘贴文本后写入云端…" spellcheck="false"></textarea>
     <div class="drawer-row">
-      <button id="drawerClipReadLocalBtn" type="button" class="drawer-btn">读取本机剪贴板</button>
-      <button id="drawerClipPushBtn" type="button" class="drawer-btn">写入云端</button>
-      <button id="drawerClipPushPasteBtn" type="button" class="drawer-btn primary">写入并粘贴 (Ctrl+V)</button>
+      <button id="drawerClipReadLocalBtn" type="button" class="drawer-btn" data-i18n="clip.readLocalBtn">读取本机剪贴板</button>
+      <button id="drawerClipPushBtn" type="button" class="drawer-btn" data-i18n="clip.pushBtn">写入云端</button>
+      <button id="drawerClipPushPasteBtn" type="button" class="drawer-btn primary" data-i18n="clip.pushPasteBtn">写入并粘贴 (Ctrl+V)</button>
     </div>
-    <div class="drawer-hint">提示：云端复制文字或右键「复制图片」会实时同步到本机；本机复制文字或截图在云桌面按粘贴快捷键可直接粘贴。</div>
+    <div class="drawer-hint" data-i18n="clip.hint">提示：云端复制文字或右键「复制图片」会实时同步到本机；本机复制文字或截图在云桌面按粘贴快捷键可直接粘贴。</div>
   </section>
   <section id="drawerPaneTerminal" class="drawer-pane" role="tabpanel" data-pane="terminal">
     <div class="drawer-chips">
       <button type="button" class="drawer-chip" data-cmd="ls -la">ls -la</button>
-      <button type="button" class="drawer-chip" data-cmd="df -h /workspace && free -h">磁盘 / 内存</button>
-      <button type="button" class="drawer-chip" data-cmd="ps aux | head -n 15">进程</button>
-      <button type="button" class="drawer-chip" data-cmd="pwd && uname -a">系统信息</button>
+      <button type="button" class="drawer-chip" data-cmd="df -h /workspace && free -h" data-i18n="term.chipDisk">磁盘 / 内存</button>
+      <button type="button" class="drawer-chip" data-cmd="ps aux | head -n 15" data-i18n="term.chipProc">进程</button>
+      <button type="button" class="drawer-chip" data-cmd="pwd && uname -a" data-i18n="term.chipSys">系统信息</button>
     </div>
     <form id="drawerTermForm">
-      <input id="drawerCmdInput" type="text" placeholder="输入 Shell 命令（脱敏环境执行）…" autocomplete="off" spellcheck="false">
-      <button id="drawerCmdRunBtn" type="submit" class="drawer-btn primary">运行</button>
+      <input id="drawerCmdInput" type="text" data-i18n-placeholder="term.cmdPlaceholder" placeholder="输入 Shell 命令（脱敏环境执行）…" autocomplete="off" spellcheck="false">
+      <button id="drawerCmdRunBtn" type="submit" class="drawer-btn primary" data-i18n="term.run">运行</button>
     </form>
     <div id="drawerTermMeta">
-      <span id="drawerTermExit">就绪</span>
+      <span id="drawerTermExit" data-i18n="term.ready">就绪</span>
       <span id="drawerTermDuration"></span>
-      <button id="drawerTermCopyBtn" type="button" class="drawer-btn" style="margin-left:auto">复制</button>
-      <button id="drawerTermClearBtn" type="button" class="drawer-btn">清空</button>
+      <button id="drawerTermCopyBtn" type="button" class="drawer-btn" style="margin-left:auto" data-i18n="term.copy">复制</button>
+      <button id="drawerTermClearBtn" type="button" class="drawer-btn" data-i18n="term.clear">清空</button>
     </div>
-    <pre id="drawerTermOut">输入命令并回车执行（子进程已通过 env-policy 剥离全部敏感凭证）。</pre>
+    <pre id="drawerTermOut" data-i18n="term.initialOut">输入命令并回车执行（子进程已通过 env-policy 剥离全部敏感凭证）。</pre>
   </section>
   <section id="drawerPaneSettings" class="drawer-pane" role="tabpanel" data-pane="settings">
     <div id="drawerSettingsScroll">
       <div class="drawer-card" id="drawerPowerCard">
         <div class="drawer-card-title">
-          <span>存档与电源</span>
-          <span id="drawerPowerBadge" class="drawer-pill ok">可一键关机</span>
+          <span data-i18n="settings.powerTitle">存档与电源</span>
+          <span id="drawerPowerBadge" class="drawer-pill ok" data-i18n="settings.powerBadgeReady">可一键关机</span>
         </div>
         <div class="drawer-row">
-          <button id="drawerSaveNowBtn" type="button" class="drawer-btn">立即存档</button>
-          <button id="drawerShutdownBtn" type="button" class="drawer-btn danger">⏻ 存档并关机</button>
+          <button id="drawerSaveNowBtn" type="button" class="drawer-btn" data-i18n="settings.saveNow">立即存档</button>
+          <button id="drawerShutdownBtn" type="button" class="drawer-btn danger" data-i18n="settings.shutdownSave">⏻ 存档并关机</button>
         </div>
-        <div id="drawerPowerHint" class="drawer-hint">关机前自动加密保存登录态与工作区，停机后立即释放云端算力。</div>
+        <div id="drawerPowerHint" class="drawer-hint" data-i18n="settings.powerHintDefault">关机前自动加密保存登录态与工作区，停机后立即释放云端算力。</div>
       </div>
       <div class="drawer-card">
         <div class="drawer-card-title">
-          <span>桌面分辨率</span>
-          <button id="drawerResFitBtn" type="button" class="drawer-btn mini primary">适配窗口</button>
+          <span data-i18n="settings.resTitle">桌面分辨率</span>
+          <button id="drawerResFitBtn" type="button" class="drawer-btn mini primary" data-i18n="settings.resFit">适配窗口</button>
         </div>
         <div id="drawerResPresets" class="drawer-chips">
           <button type="button" class="drawer-chip" data-res="1280x800">1280×800</button>
@@ -2169,156 +2171,164 @@
           <button type="button" class="drawer-chip" data-res="1920x1200">1920×1200</button>
           <button type="button" class="drawer-chip" data-res="2560x1440">2560×1440</button>
         </div>
-        <div id="drawerResStatus" class="drawer-hint">正在检测显示后端…</div>
+        <div id="drawerResStatus" class="drawer-hint" data-i18n="settings.resDetecting">正在检测显示后端…</div>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span>画面帧率（CPU 自适应）</span></div>
+        <div class="drawer-card-title"><span data-i18n="settings.fpsTitle">画面帧率（CPU 自适应）</span></div>
         <div id="drawerFpsPresets" class="drawer-chips">
-          <button type="button" class="drawer-chip active" data-fps-mode="auto">自动 (30fps)</button>
+          <button type="button" class="drawer-chip active" data-fps-mode="auto" data-i18n="settings.fpsAutoDefault">自动 (30fps)</button>
           <button type="button" class="drawer-chip" data-fps-mode="20">20 fps</button>
           <button type="button" class="drawer-chip" data-fps-mode="30">30 fps</button>
           <button type="button" class="drawer-chip" data-fps-mode="60">60 fps</button>
         </div>
-        <div id="drawerFpsStatus" class="drawer-hint">2核→20fps · 4/8核→30fps · 16核+→60fps（2K 自动封顶 30fps）</div>
+        <div id="drawerFpsStatus" class="drawer-hint" data-i18n="settings.fpsDefaultHint">2核→20fps · 4/8核→30fps · 16核+→60fps（2K 自动封顶 30fps）</div>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span>界面外观主题</span></div>
+        <div class="drawer-card-title"><span data-i18n="settings.themeTitle">界面外观主题</span></div>
         <div id="drawerThemePresets" class="drawer-chips">
-          <button type="button" class="drawer-chip active" data-theme-mode="dark">☾ 深色</button>
-          <button type="button" class="drawer-chip" data-theme-mode="light">☀ 浅色</button>
-          <button type="button" class="drawer-chip" data-theme-mode="auto">跟随系统</button>
+          <button type="button" class="drawer-chip active" data-theme-mode="dark" data-i18n="settings.themeDark">☾ 深色</button>
+          <button type="button" class="drawer-chip" data-theme-mode="light" data-i18n="settings.themeLight">☀ 浅色</button>
+          <button type="button" class="drawer-chip" data-theme-mode="auto" data-i18n="settings.themeAuto">跟随系统</button>
         </div>
+      </div>
+      <div class="drawer-card">
+        <div class="drawer-card-title"><span data-i18n="lang.cardTitle">界面语言</span></div>
+        <div id="drawerLangPresets" class="drawer-chips">
+          <button type="button" class="drawer-chip" data-lang-mode="zh" data-i18n="lang.zh">简体中文</button>
+          <button type="button" class="drawer-chip" data-lang-mode="en" data-i18n="lang.en">English</button>
+        </div>
+        <div class="drawer-hint" data-i18n="lang.hint">仅切换网页控制台语言，不会改动云电脑内部系统语言或 Chrome 时区（防风控）。</div>
       </div>
       <div class="drawer-card" id="drawerLiveCard">
         <div class="drawer-card-title">
-          <span>实时语音模型（独立配置）</span>
-          <input id="drawerLiveEnabledToggle" type="checkbox" checked aria-label="启用实时语音">
+          <span data-i18n="settings.liveTitle">实时语音模型（独立配置）</span>
+          <input id="drawerLiveEnabledToggle" type="checkbox" checked data-i18n-aria-label="settings.liveToggleAria" aria-label="启用实时语音">
         </div>
-        <div class="drawer-hint">与对话 AI 独立配置：CNB 默认仅支持文字对话，这里单独配实时双工语音模型即可边看屏边语音操作。</div>
+        <div class="drawer-hint" data-i18n="settings.liveDesc">与对话 AI 独立配置：CNB 默认仅支持文字对话，这里单独配实时双工语音模型即可边看屏边语音操作。</div>
         <div class="chat-cfg-field" style="margin-top:6px">
-          <label for="drawerLiveProvider">语音引擎</label>
+          <label for="drawerLiveProvider" data-i18n="settings.liveProviderLabel">语音引擎</label>
           <select id="drawerLiveProvider">
-            <option value="qwen">通义千问 Qwen-Omni（国内直连 · 推荐）</option>
-            <option value="glm">智谱 GLM-Realtime（国内直连）</option>
+            <option value="qwen" data-i18n="settings.liveOptQwen">通义千问 Qwen-Omni（国内直连 · 推荐）</option>
+            <option value="glm" data-i18n="settings.liveOptGlm">智谱 GLM-Realtime（国内直连）</option>
             <option value="gemini">Google Gemini Live</option>
             <option value="openai">OpenAI Realtime</option>
-            <option value="custom">自定义 Realtime WS 提供商</option>
+            <option value="custom" data-i18n="settings.liveOptCustom">自定义 Realtime WS 提供商</option>
           </select>
         </div>
         <div class="chat-cfg-field" id="drawerLiveWsWrap" hidden>
-          <label for="drawerLiveWsUrl">WebSocket 地址 (wss://)</label>
+          <label for="drawerLiveWsUrl" data-i18n="settings.liveWsUrlLabel">WebSocket 地址 (wss://)</label>
           <input id="drawerLiveWsUrl" type="url" autocomplete="off" spellcheck="false" placeholder="wss://your-realtime-host/v1/realtime">
         </div>
         <div class="chat-cfg-field">
-          <label for="drawerLiveModel">语音模型 ID</label>
+          <label for="drawerLiveModel" data-i18n="settings.liveModelLabel">语音模型 ID</label>
           <input id="drawerLiveModel" type="text" autocomplete="off" spellcheck="false" placeholder="qwen-omni-turbo-realtime">
         </div>
         <div class="chat-cfg-field">
-          <label for="drawerLiveVoice">音色</label>
+          <label for="drawerLiveVoice" data-i18n="settings.liveVoiceLabel">音色</label>
           <select id="drawerLiveVoice"></select>
         </div>
         <label class="drawer-toggle-row" id="drawerLiveReuseRow">
           <span>
-            <strong>复用同厂商对话 Key</strong><br>
-            <span id="drawerLiveReuseHint" class="drawer-hint">若对话 AI 已配置同厂商官方 Key，可直接复用。</span>
+            <strong data-i18n="settings.liveReuseTitle">复用同厂商对话 Key</strong><br>
+            <span id="drawerLiveReuseHint" class="drawer-hint" data-i18n="settings.liveReuseHintDefault">若对话 AI 已配置同厂商官方 Key，可直接复用。</span>
           </span>
           <input id="drawerLiveReuseToggle" type="checkbox" checked>
         </label>
         <div class="chat-cfg-field">
-          <label for="drawerLiveApiKey">独立语音 API Key</label>
-          <input id="drawerLiveApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="留空保留已有或复用同厂商 Key">
+          <label for="drawerLiveApiKey" data-i18n="settings.liveApiKeyLabel">独立语音 API Key</label>
+          <input id="drawerLiveApiKey" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="settings.liveApiKeyPlaceholder" placeholder="留空保留已有或复用同厂商 Key">
         </div>
         <div class="drawer-row">
-          <button id="drawerLiveSaveBtn" type="button" class="drawer-btn primary">保存语音配置</button>
-          <button id="drawerLiveTestBtn" type="button" class="drawer-btn">测试语音握手</button>
+          <button id="drawerLiveSaveBtn" type="button" class="drawer-btn primary" data-i18n="settings.liveSaveBtn">保存语音配置</button>
+          <button id="drawerLiveTestBtn" type="button" class="drawer-btn" data-i18n="settings.liveTestBtn">测试语音握手</button>
         </div>
-        <div id="drawerLiveStatus" class="drawer-hint" role="status">正在读取语音配置…</div>
+        <div id="drawerLiveStatus" class="drawer-hint" role="status" data-i18n="settings.liveLoading">正在读取语音配置…</div>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span>远程音频回传</span></div>
+        <div class="drawer-card-title"><span data-i18n="settings.audioTitle">远程音频回传</span></div>
         <label class="drawer-toggle-row">
           <span>
-            <strong>桌面声音播放（默认静音）</strong><br>
-            <span id="drawerAudioStatus" class="drawer-hint">按需采集 PulseAudio 虚拟声卡；无人收听时容器零开销。</span>
+            <strong data-i18n="settings.audioLabel">桌面声音播放（默认静音）</strong><br>
+            <span id="drawerAudioStatus" class="drawer-hint" data-i18n="settings.audioHintDefault">按需采集 PulseAudio 虚拟声卡；无人收听时容器零开销。</span>
           </span>
           <input id="drawerAudioToggle" type="checkbox">
         </label>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span>Skydive 标注显隐</span></div>
+        <div class="drawer-card-title"><span data-i18n="settings.overlayTitle">Skydive 标注显隐</span></div>
         <label class="drawer-toggle-row">
           <span>
-            <strong>显示自动标注（本浏览器）</strong><br>
-            <span class="drawer-hint">联动 ?overlay=0|1 与 localStorage；关闭时隐藏普通自动提示/光标，人工接管（handoff）警告条始终保留显示。</span>
+            <strong data-i18n="settings.overlayLocalLabel">显示自动标注（本浏览器）</strong><br>
+            <span class="drawer-hint" data-i18n="settings.overlayLocalHint">联动 ?overlay=0|1 与 localStorage；关闭时隐藏普通自动提示/光标，人工接管（handoff）警告条始终保留显示。</span>
           </span>
           <input id="drawerOverlayLocalToggle" type="checkbox" checked>
         </label>
         <label class="drawer-toggle-row">
           <span>
-            <strong>服务端自动标注推送</strong><br>
-            <span class="drawer-hint">实时切换容器 autoOverlay 开关（不影响显式 /overlay 与 handoff 警告条）。</span>
+            <strong data-i18n="settings.overlayServerLabel">服务端自动标注推送</strong><br>
+            <span class="drawer-hint" data-i18n="settings.overlayServerHint">实时切换容器 autoOverlay 开关（不影响显式 /overlay 与 handoff 警告条）。</span>
           </span>
           <input id="drawerAutoOverlayServerToggle" type="checkbox" checked>
         </label>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span>人机控制权接管</span></div>
+        <div class="drawer-card-title"><span data-i18n="settings.controlTitle">人机控制权接管</span></div>
         <label class="drawer-toggle-row">
           <span>
-            <strong>空闲自动交还控制权</strong><br>
-            <span id="drawerAutoReturnStatus" class="drawer-hint">默认 60s 无键鼠操作自动交还给 AI，外部 handoff 等待期间不生效。</span>
+            <strong data-i18n="settings.autoReturnLabel">空闲自动交还控制权</strong><br>
+            <span id="drawerAutoReturnStatus" class="drawer-hint" data-i18n="settings.autoReturnDefault">默认 60s 无键鼠操作自动交还给 AI，外部 handoff 等待期间不生效。</span>
           </span>
           <input id="drawerAutoReturnToggle" type="checkbox" checked>
         </label>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span>实时剪贴板同步（跨系统）</span></div>
+        <div class="drawer-card-title"><span data-i18n="settings.clipTitle">实时剪贴板同步（跨系统）</span></div>
         <label class="drawer-toggle-row">
           <span>
-            <strong>云端复制自动同步到本机</strong><br>
-            <span id="drawerClipAutoSyncStatus" class="drawer-hint">云端复制内容实时同步到本机剪贴板（支持 Windows / macOS）。</span>
+            <strong data-i18n="settings.clipAutoSyncLabel">云端复制自动同步到本机</strong><br>
+            <span id="drawerClipAutoSyncStatus" class="drawer-hint" data-i18n="settings.clipAutoSyncDefault">云端复制内容实时同步到本机剪贴板（支持 Windows / macOS）。</span>
           </span>
           <input id="drawerClipAutoSyncToggle" type="checkbox" checked>
         </label>
         <label class="drawer-toggle-row">
           <span>
-            <strong>切回窗口同步本机剪贴板到云端</strong><br>
-            <span id="drawerClipAutoPushStatus" class="drawer-hint">用于云端右键粘贴；默认关闭免弹权限框，直接按粘贴快捷键已支持文字和截图。</span>
+            <strong data-i18n="settings.clipAutoPushLabel">切回窗口同步本机剪贴板到云端</strong><br>
+            <span id="drawerClipAutoPushStatus" class="drawer-hint" data-i18n="settings.clipAutoPushDefault">用于云端右键粘贴；默认关闭免弹权限框，直接按粘贴快捷键已支持文字和截图。</span>
           </span>
           <input id="drawerClipAutoPushToggle" type="checkbox">
         </label>
       </div>
       <div class="drawer-card">
         <div class="drawer-card-title">
-          <span>防误关与远程快捷键</span>
-          <button id="drawerOpenKeysBtn" type="button" class="drawer-btn mini">打开快捷键面板</button>
+          <span data-i18n="settings.guardTitle">防误关与远程快捷键</span>
+          <button id="drawerOpenKeysBtn" type="button" class="drawer-btn mini" data-i18n="settings.openKeysBtn">打开快捷键面板</button>
         </div>
         <label class="drawer-toggle-row">
           <span>
-            <strong>防误关 / 防误刷确认</strong><br>
-            <span id="drawerUnloadGuardStatus" class="drawer-hint">接管云桌面或 AI/语音活跃时，误按 Cmd/Ctrl+W 或刷新将弹窗确认。</span>
+            <strong data-i18n="settings.unloadGuardLabel">防误关 / 防误刷确认</strong><br>
+            <span id="drawerUnloadGuardStatus" class="drawer-hint" data-i18n="settings.unloadGuardDefault">接管云桌面或 AI/语音活跃时，误按 Cmd/Ctrl+W 或刷新将弹窗确认。</span>
           </span>
           <input id="drawerUnloadGuardToggle" type="checkbox" checked>
         </label>
         <label class="drawer-toggle-row">
           <span>
-            <strong>全屏按键直通（Keyboard Lock）</strong><br>
-            <span id="drawerKeyboardLockStatus" class="drawer-hint">Chrome/Edge 全屏接管时将 Ctrl/Cmd+W/T/N/R/Tab 与 Esc 直达云端（长按 Esc 退全屏）。</span>
+            <strong data-i18n="settings.kbdLockLabel">全屏按键直通（Keyboard Lock）</strong><br>
+            <span id="drawerKeyboardLockStatus" class="drawer-hint" data-i18n="settings.kbdLockDefault">Chrome/Edge 全屏接管时将 Ctrl/Cmd+W/T/N/R/Tab 与 Esc 直达云端（长按 Esc 退全屏）。</span>
           </span>
           <input id="drawerKeyboardLockToggle" type="checkbox" checked>
         </label>
       </div>
       <div class="drawer-card">
         <div class="drawer-card-title">
-          <span>产品反馈 &amp; 自动创建 Issue</span>
-          <button id="drawerFeedbackBtn" type="button" class="drawer-btn mini primary">提交反馈</button>
+          <span data-i18n="settings.feedbackTitle">产品反馈 &amp; 自动创建 Issue</span>
+          <button id="drawerFeedbackBtn" type="button" class="drawer-btn mini primary" data-i18n="settings.feedbackBtn">提交反馈</button>
         </div>
-        <div id="drawerFeedbackSummary" class="drawer-hint">CNB 启动自动发往 CNB 仓库 Issue；GitHub 启动自动发往 GitHub 仓库 Issue（绝不附带密钥或私有仓名）。</div>
+        <div id="drawerFeedbackSummary" class="drawer-hint" data-i18n="settings.feedbackDefault">CNB 启动自动发往 CNB 仓库 Issue；GitHub 启动自动发往 GitHub 仓库 Issue（绝不附带密钥或私有仓名）。</div>
       </div>
       <div class="drawer-card">
         <div class="drawer-card-title">
-          <span>容器环境与运行状态</span>
-          <button id="drawerStateRefreshBtn" type="button" class="drawer-btn">刷新状态</button>
+          <span data-i18n="settings.stateTitle">容器环境与运行状态</span>
+          <button id="drawerStateRefreshBtn" type="button" class="drawer-btn" data-i18n="settings.stateRefresh">刷新状态</button>
         </div>
         <div id="drawerStateGrid"></div>
       </div>
@@ -2327,102 +2337,102 @@
 </aside>
 </div>
 <div id="toast" role="status" aria-live="polite"></div>
-<div id="handoffBar" role="region" aria-label="Agent waiting for your action">
+<div id="handoffBar" role="region" data-i18n-aria-label="hud.handoffRegion" aria-label="AI 正在等待你完成操作">
   <span id="handoffDot"></span>
-  <span id="handoffText">Bot waiting for you · Finish your action, then click</span>
-  <button id="handoffReturnBtn" type="button">✓ Done · Return to Agent</button>
+  <span id="handoffText" data-i18n="hud.handoffExternal">AI 正在等你完成操作 · 完成后点击</span>
+  <button id="handoffReturnBtn" type="button" data-i18n="hud.doneReturnToAgent">✓ 完成 · Return to Agent</button>
   <span id="handoffShortcut">Alt+Shift+R</span>
 </div>
 <div id="mobileDock">
   <div id="imeComposer">
-    <input id="imeField" type="text" placeholder="输入中文或粘贴文本后点发送…" autocomplete="off">
-    <button id="imePasteBtn" type="button">粘贴</button>
-    <button id="imeSendBtn" type="button">发送</button>
+    <input id="imeField" type="text" data-i18n-placeholder="ime.placeholder" placeholder="输入中文或粘贴文本后点发送…" autocomplete="off">
+    <button id="imePasteBtn" type="button" data-i18n="ime.paste">粘贴</button>
+    <button id="imeSendBtn" type="button" data-i18n="ime.send">发送</button>
     <button id="imeCloseBtn" type="button" aria-label="Close">✕</button>
   </div>
   <div id="shortcutPad" role="toolbar" aria-label="Remote shortcut combinations and sticky modifiers">
     <div class="shortcut-row" id="stickyModRow">
-      <span class="shortcut-row-label" title="先点亮这里的键，再敲你电脑键盘上的字母，就能只发给云电脑、不触发本机浏览器">按住组合</span>
-      <button type="button" class="sticky-mod" data-sticky="ctrl" data-remote-key="1" title="先点亮 Ctrl，再敲键盘 W 即可关闭云端标签页，不会误关本机页面">Ctrl</button>
-      <button type="button" class="sticky-mod" data-sticky="alt" data-remote-key="1" title="先点亮 Alt，再敲 Tab 切换云端窗口、敲 F4 关闭云端窗口">Alt</button>
-      <button type="button" class="sticky-mod" data-sticky="shift" data-remote-key="1" title="可与 Ctrl 或 Alt 一起点亮，再敲键盘发三键组合">Shift</button>
-      <button type="button" class="sticky-mod" data-sticky="super" data-remote-key="1" title="云端 Linux 的 Win / Super 键（对应 Mac 的 Command 键位置）">Win键</button>
-      <button type="button" id="stickyClearBtn" data-remote-key="1" hidden title="取消当前按住的修饰键">取消</button>
-      <span id="shortcutGuardPill" class="shortcut-status-pill" title="当前防误关与按键直通状态">防误关已开</span>
+      <span class="shortcut-row-label" data-i18n="kb.holdLabel" data-i18n-title="kb.holdTitle" title="先点亮这里的键，再敲你电脑键盘上的字母，就能只发给云电脑、不触发本机浏览器">按住组合</span>
+      <button type="button" class="sticky-mod" data-sticky="ctrl" data-remote-key="1" data-i18n-title="kb.ctrlTitle" title="先点亮 Ctrl，再敲键盘 W 即可关闭云端标签页，不会误关本机页面">Ctrl</button>
+      <button type="button" class="sticky-mod" data-sticky="alt" data-remote-key="1" data-i18n-title="kb.altTitle" title="先点亮 Alt，再敲 Tab 切换云端窗口、敲 F4 关闭云端窗口">Alt</button>
+      <button type="button" class="sticky-mod" data-sticky="shift" data-remote-key="1" data-i18n-title="kb.shiftTitle" title="可与 Ctrl 或 Alt 一起点亮，再敲键盘发三键组合">Shift</button>
+      <button type="button" class="sticky-mod" data-sticky="super" data-remote-key="1" data-i18n="kb.superLabel" data-i18n-title="kb.superTitle" title="云端 Linux 的 Win / Super 键（对应 Mac 的 Command 键位置）">Win键</button>
+      <button type="button" id="stickyClearBtn" data-remote-key="1" hidden data-i18n="kb.stickyClear" data-i18n-title="kb.stickyClearTitle" title="取消当前按住的修饰键">取消</button>
+      <span id="shortcutGuardPill" class="shortcut-status-pill" data-i18n="kb.guardPillDefault" data-i18n-title="kb.guardPillTitle" title="当前防误关与按键直通状态">防误关已开</span>
     </div>
     <div class="shortcut-row" id="shortcutComboRow">
-      <span class="shortcut-row-label">一键发送</span>
+      <span class="shortcut-row-label" data-i18n="kb.oneTapLabel">一键发送</span>
     </div>
   </div>
   <div id="mobileBar" role="toolbar" aria-label="Mobile quick actions">
-    <button type="button" data-key="Escape" data-remote-key="1" title="取消 / 关闭弹窗 (Esc)">Esc</button>
-    <button type="button" data-key="Return" data-remote-key="1" title="回车确认 (Enter)">回车</button>
-    <button type="button" data-key="BackSpace" data-remote-key="1" title="退格删除 (Backspace)">⌫ 退格</button>
-    <button type="button" data-key="Tab" data-remote-key="1" title="切换焦点 / 缩进 (Tab)">Tab</button>
-    <button type="button" id="barImeBtn" class="accent">粘贴/输中文</button>
-    <button type="button" id="barVoiceBtn" style="display:none">🎙️ 语音</button>
+    <button type="button" data-key="Escape" data-remote-key="1" data-i18n-title="kb.escTitle" title="取消 / 关闭弹窗 (Esc)">Esc</button>
+    <button type="button" data-key="Return" data-remote-key="1" data-i18n="kb.enter" data-i18n-title="kb.enterTitle" title="回车确认 (Enter)">回车</button>
+    <button type="button" data-key="BackSpace" data-remote-key="1" data-i18n="kb.backspace" data-i18n-title="kb.backspaceTitle" title="退格删除 (Backspace)">⌫ 退格</button>
+    <button type="button" data-key="Tab" data-remote-key="1" data-i18n-title="kb.tabTitle" title="切换焦点 / 缩进 (Tab)">Tab</button>
+    <button type="button" id="barImeBtn" class="accent" data-i18n="kb.imeBtn">粘贴/输中文</button>
+    <button type="button" id="barVoiceBtn" style="display:none" data-i18n="hud.voiceBtn">🎙️ 语音</button>
     <button type="button" id="barZoomBtn">2x</button>
-    <button type="button" id="barLandscapeBtn">↻ 横屏</button>
-    <button type="button" id="barFullscreenBtn">⛶ 全屏</button>
-    <button type="button" data-key="Page_Up" data-remote-key="1" title="向上翻页 (Page Up)">上翻页</button>
-    <button type="button" data-key="Page_Down" data-remote-key="1" title="向下翻页 (Page Down)">下翻页</button>
-    <button type="button" id="barCloseBtn" aria-label="Hide bar" title="收起快捷键栏">✕</button>
+    <button type="button" id="barLandscapeBtn" data-i18n="hud.landscape">↻ 横屏</button>
+    <button type="button" id="barFullscreenBtn" data-i18n="hud.fullscreen">⛶ 全屏</button>
+    <button type="button" data-key="Page_Up" data-remote-key="1" data-i18n="kb.pageUp" data-i18n-title="kb.pageUpTitle" title="向上翻页 (Page Up)">上翻页</button>
+    <button type="button" data-key="Page_Down" data-remote-key="1" data-i18n="kb.pageDown" data-i18n-title="kb.pageDownTitle" title="向下翻页 (Page Down)">下翻页</button>
+    <button type="button" id="barCloseBtn" aria-label="Hide bar" data-i18n-title="kb.closeTitle" title="收起快捷键栏">✕</button>
   </div>
 </div>
 <div id="lifecycleBackdrop" role="status" aria-live="polite">
   <div id="lifecycleCard">
-    <div id="lifecycleBadge">存档中</div>
-    <h2 id="lifecycleTitle">正在保存加密存档…</h2>
+    <div id="lifecycleBadge" data-i18n="lifecycle.badgeSaving">存档中</div>
+    <h2 id="lifecycleTitle" data-i18n="lifecycle.titleSaving">正在保存加密存档…</h2>
     <p id="lifecycleDesc"></p>
     <div id="lifecycleMeta"></div>
-    <button id="retryConnBtn" type="button">重新连接</button>
+    <button id="retryConnBtn" type="button" data-i18n="lifecycle.reconnect">重新连接</button>
   </div>
 </div>
-<div id="drawerPreviewBackdrop" role="dialog" aria-modal="true" aria-label="安全只读文件预览" tabindex="-1">
+<div id="drawerPreviewBackdrop" role="dialog" aria-modal="true" data-i18n-aria-label="files.previewAria" aria-label="安全只读文件预览" tabindex="-1">
   <div id="drawerPreviewModal">
     <div id="drawerPreviewHead">
-      <span id="drawerPreviewTitle">文件预览</span>
+      <span id="drawerPreviewTitle" data-i18n="files.previewTitle">文件预览</span>
       <span id="drawerPreviewMeta"></span>
-      <button id="drawerPreviewZoomBtn" type="button" class="drawer-btn mini" hidden>放大 2x</button>
-      <button id="drawerPreviewCopyBtn" type="button" class="drawer-btn mini" hidden>复制文本</button>
-      <a id="drawerPreviewDownloadLink" class="drawer-btn mini" href="#" download>下载</a>
-      <button id="drawerPreviewCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭预览">✕</button>
+      <button id="drawerPreviewZoomBtn" type="button" class="drawer-btn mini" data-i18n="files.previewZoom2x" hidden>放大 2x</button>
+      <button id="drawerPreviewCopyBtn" type="button" class="drawer-btn mini" data-i18n="files.previewCopyText" hidden>复制文本</button>
+      <a id="drawerPreviewDownloadLink" class="drawer-btn mini" href="#" download data-i18n="files.download">下载</a>
+      <button id="drawerPreviewCloseBtn" type="button" class="drawer-btn mini" data-i18n-aria-label="files.previewCloseAria" aria-label="关闭预览">✕</button>
     </div>
     <div id="drawerPreviewBody"></div>
   </div>
 </div>
-<div id="feedbackBackdrop" role="dialog" aria-modal="true" aria-label="提交 CloudDive 产品反馈" tabindex="-1">
+<div id="feedbackBackdrop" role="dialog" aria-modal="true" data-i18n-aria-label="feedback.modalAria" aria-label="提交 CloudDive 产品反馈" tabindex="-1">
   <div id="feedbackModal">
     <div id="feedbackHead">
-      <span id="feedbackModalTitle">提交产品反馈</span>
-      <span id="feedbackTargetPill" class="drawer-pill ok">检测目标仓库…</span>
-      <select id="feedbackPlatformSelect" aria-label="选择目标平台" hidden>
-        <option value="cnb">CNB 仓库</option>
-        <option value="github">GitHub 仓库</option>
+      <span id="feedbackModalTitle" data-i18n="feedback.modalTitle">提交产品反馈</span>
+      <span id="feedbackTargetPill" class="drawer-pill ok" data-i18n="feedback.detecting">检测目标仓库…</span>
+      <select id="feedbackPlatformSelect" data-i18n-aria-label="feedback.platformAria" aria-label="选择目标平台" hidden>
+        <option value="cnb" data-i18n="feedback.optCnb">CNB 仓库</option>
+        <option value="github" data-i18n="feedback.optGithub">GitHub 仓库</option>
       </select>
-      <button id="feedbackCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭反馈弹窗">✕</button>
+      <button id="feedbackCloseBtn" type="button" class="drawer-btn mini" data-i18n-aria-label="feedback.closeAria" aria-label="关闭反馈弹窗">✕</button>
     </div>
     <div id="feedbackFormBody">
-      <div id="feedbackTypeGroup" class="drawer-chips" role="radiogroup" aria-label="反馈类型">
-        <button type="button" class="drawer-chip active" data-fb-type="feature" aria-checked="true">✨ 功能需求</button>
-        <button type="button" class="drawer-chip" data-fb-type="bug" aria-checked="false">🐛 Bug 反馈</button>
-        <button type="button" class="drawer-chip" data-fb-type="ux" aria-checked="false">⚡ 体验优化</button>
-        <button type="button" class="drawer-chip" data-fb-type="question" aria-checked="false">💬 使用咨询</button>
+      <div id="feedbackTypeGroup" class="drawer-chips" role="radiogroup" data-i18n-aria-label="feedback.typeAria" aria-label="反馈类型">
+        <button type="button" class="drawer-chip active" data-fb-type="feature" aria-checked="true" data-i18n="feedback.typeFeature">✨ 功能需求</button>
+        <button type="button" class="drawer-chip" data-fb-type="bug" aria-checked="false" data-i18n="feedback.typeBug">🐛 Bug 反馈</button>
+        <button type="button" class="drawer-chip" data-fb-type="ux" aria-checked="false" data-i18n="feedback.typeUx">⚡ 体验优化</button>
+        <button type="button" class="drawer-chip" data-fb-type="question" aria-checked="false" data-i18n="feedback.typeQuestion">💬 使用咨询</button>
       </div>
       <div class="chat-cfg-field">
-        <label for="feedbackBodyInput">需求 / 问题描述</label>
-        <textarea id="feedbackBodyInput" rows="5" placeholder="直接描述你的需求、遇到的问题或建议（可点下方「✨ AI 整理需求」自动提炼为规范 Issue）…" spellcheck="false"></textarea>
+        <label for="feedbackBodyInput" data-i18n="feedback.bodyLabel">需求 / 问题描述</label>
+        <textarea id="feedbackBodyInput" rows="5" data-i18n-placeholder="feedback.bodyPlaceholder" placeholder="直接描述你的需求、遇到的问题或建议（可点下方「✨ AI 整理需求」自动提炼为规范 Issue）…" spellcheck="false"></textarea>
       </div>
       <div class="chat-cfg-field">
-        <label for="feedbackTitleInput">Issue 标题（可选，留空自动从首句提炼）</label>
-        <input id="feedbackTitleInput" type="text" autocomplete="off" spellcheck="false" placeholder="例如：支持自动路由创建 CNB / GitHub Issue">
+        <label for="feedbackTitleInput" data-i18n="feedback.titleLabel">Issue 标题（可选，留空自动从首句提炼）</label>
+        <input id="feedbackTitleInput" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="feedback.titlePlaceholder" placeholder="例如：支持自动路由创建 CNB / GitHub Issue">
       </div>
       <div class="drawer-row" style="justify-content:space-between">
         <label class="chat-attach-label">
           <input id="feedbackIncludeEnv" type="checkbox" checked>
-          <span>附带脱敏运行环境（不含密钥/私有仓名）</span>
+          <span data-i18n="feedback.attachEnv">附带脱敏运行环境（不含密钥/私有仓名）</span>
         </label>
-        <button id="feedbackAiDraftBtn" type="button" class="drawer-btn mini" title="使用当前已配置的 AI 对话模型将原始描述整理为规范 Issue 标题与正文">✨ AI 整理需求</button>
+        <button id="feedbackAiDraftBtn" type="button" class="drawer-btn mini" data-i18n="feedback.aiDraftBtn" data-i18n-title="feedback.aiDraftTitle" title="使用当前已配置的 AI 对话模型将原始描述整理为规范 Issue 标题与正文">✨ AI 整理需求</button>
       </div>
       <div id="feedbackResultBox" hidden>
         <div id="feedbackResultMsg"></div>
@@ -2431,39 +2441,39 @@
       </div>
     </div>
     <div id="feedbackFoot">
-      <span id="feedbackStatus" role="status">将按当前启动后端自动创建对应仓库 Issue</span>
+      <span id="feedbackStatus" role="status" data-i18n="feedback.statusDefault">将按当前启动后端自动创建对应仓库 Issue</span>
       <div class="drawer-row">
-        <button id="feedbackCancelBtn" type="button" class="drawer-btn">关闭</button>
-        <button id="feedbackSubmitBtn" type="button" class="drawer-btn primary">创建 Issue</button>
+        <button id="feedbackCancelBtn" type="button" class="drawer-btn" data-i18n="feedback.closeBtn">关闭</button>
+        <button id="feedbackSubmitBtn" type="button" class="drawer-btn primary" data-i18n="feedback.submitBtn">创建 Issue</button>
       </div>
     </div>
   </div>
 </div>
-<div id="shutdownBackdrop" role="dialog" aria-modal="true" aria-label="确认关闭云桌面" tabindex="-1">
+<div id="shutdownBackdrop" role="dialog" aria-modal="true" data-i18n-aria-label="shutdown.modalAria" aria-label="确认关闭云桌面" tabindex="-1">
   <div id="shutdownModal">
     <div id="shutdownHead">
-      <span id="shutdownModalTitle">确认关闭云电脑？</span>
+      <span id="shutdownModalTitle" data-i18n="shutdown.modalTitle">确认关闭云电脑？</span>
       <span id="shutdownTargetPill" class="drawer-pill ok">CNB</span>
-      <button id="shutdownCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭弹窗">✕</button>
+      <button id="shutdownCloseBtn" type="button" class="drawer-btn mini" data-i18n-aria-label="shutdown.closeAria" aria-label="关闭弹窗">✕</button>
     </div>
     <div id="shutdownBody">
-      <p id="shutdownModalDesc">将先加密保存浏览器登录态与 /workspace 文件，存档完成后自动关机并释放算力。</p>
+      <p id="shutdownModalDesc" data-i18n="shutdown.descDefault">将先加密保存浏览器登录态与 /workspace 文件，存档完成后自动关机并释放算力。</p>
       <div id="shutdownModalError" hidden></div>
     </div>
     <div id="shutdownFoot">
-      <button id="shutdownCancelBtn" type="button" class="drawer-btn">取消</button>
+      <button id="shutdownCancelBtn" type="button" class="drawer-btn" data-i18n="shutdown.cancel">取消</button>
       <div class="drawer-row">
-        <button id="shutdownSkipSaveBtn" type="button" class="drawer-btn danger" hidden>跳过存档直接关机</button>
-        <button id="shutdownConfirmBtn" type="button" class="drawer-btn danger">⏻ 存档并关机</button>
+        <button id="shutdownSkipSaveBtn" type="button" class="drawer-btn danger" data-i18n="shutdown.skipSave" hidden>跳过存档直接关机</button>
+        <button id="shutdownConfirmBtn" type="button" class="drawer-btn danger" data-i18n="settings.shutdownSave">⏻ 存档并关机</button>
       </div>
     </div>
   </div>
 </div>
 <div id="clipSyncHint" role="status" aria-live="polite">
-  <span>已向云端发送复制</span>
-  <button id="clipSyncPullBtn" type="button" class="drawer-btn mini primary">拉取到本机</button>
-  <button id="clipSyncOpenBtn" type="button" class="drawer-btn mini">打开剪贴板</button>
-  <button id="clipSyncCloseBtn" type="button" class="drawer-btn mini" aria-label="关闭提示">✕</button>
+  <span data-i18n="clip.syncBarCopied">已向云端发送复制</span>
+  <button id="clipSyncPullBtn" type="button" class="drawer-btn mini primary" data-i18n="clip.syncBarPull">拉取到本机</button>
+  <button id="clipSyncOpenBtn" type="button" class="drawer-btn mini" data-i18n="clip.syncBarOpen">打开剪贴板</button>
+  <button id="clipSyncCloseBtn" type="button" class="drawer-btn mini" data-i18n-aria-label="clip.syncBarCloseAria" aria-label="关闭提示">✕</button>
 </div>
 <input id="mobileInput" type="text" tabindex="-1" aria-label="Cloud desktop keyboard" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
 <script>
@@ -2476,11 +2486,36 @@
     quality: 1,
     overlay: 1,
     debug: 1,
+    lang: 1,
     hostMode: 1,
     embeddedChat: 1,
     compactBar: 1,
     chatPersistPolicy: 1,
   };
+
+  function resolveBootLang() {
+    try {
+      var sp = new URLSearchParams(window.location && window.location.search ? window.location.search : "");
+      var q = String(sp.get("lang") || "").trim().toLowerCase();
+      if (q === "zh" || q.indexOf("zh-") === 0 || q.indexOf("zh_") === 0) return "zh";
+      if (q === "en" || q.indexOf("en-") === 0 || q.indexOf("en_") === 0) return "en";
+    } catch (_e) {}
+    try {
+      var st = window.localStorage && window.localStorage.getItem("clouddive_viewer_lang");
+      var s = String(st || "").trim().toLowerCase();
+      if (s === "zh" || s.indexOf("zh-") === 0) return "zh";
+      if (s === "en" || s.indexOf("en-") === 0) return "en";
+    } catch (_e) {}
+    try {
+      var nav = typeof navigator !== "undefined" ? String(navigator.language || "").trim().toLowerCase() : "";
+      if (nav) return nav === "zh" || nav.indexOf("zh-") === 0 || nav.indexOf("zh_") === 0 ? "zh" : "en";
+    } catch (_e) {}
+    return "en";
+  }
+
+  function bootMsg(zhText, enText) {
+    return resolveBootLang() === "zh" ? zhText : enText;
+  }
 
   window.__cdViewerBooted = false;
   window.__cdViewerFirstFrame = false;
@@ -2592,7 +2627,7 @@
     reloadBtn.id = "cdBootGuardReloadBtn";
     reloadBtn.type = "button";
     reloadBtn.className = "cd-boot-guard-btn primary";
-    reloadBtn.textContent = "刷新重试";
+    reloadBtn.textContent = bootMsg("刷新重试", "Refresh");
     reloadBtn.addEventListener("click", function () {
       window.location.reload();
     });
@@ -2601,7 +2636,7 @@
     jpegBtn.id = "cdBootGuardJpegBtn";
     jpegBtn.type = "button";
     jpegBtn.className = "cd-boot-guard-btn";
-    jpegBtn.textContent = "切换 JPEG 兼容模式";
+    jpegBtn.textContent = bootMsg("切换 JPEG 兼容模式", "Switch to JPEG Mode");
     jpegBtn.addEventListener("click", function () {
       window.location.assign(buildJpegCompatUrl());
     });
@@ -2610,7 +2645,7 @@
     closeBtn.id = "cdBootGuardCloseBtn";
     closeBtn.type = "button";
     closeBtn.className = "cd-boot-guard-btn ghost";
-    closeBtn.textContent = "关闭";
+    closeBtn.textContent = bootMsg("关闭", "Close");
     closeBtn.addEventListener("click", function () {
       dismissed = true;
       hideCard();
@@ -2651,9 +2686,9 @@
     var kind = opts && opts.kind === "timeout" ? "timeout" : "error";
     guardRoot.setAttribute("data-kind", kind);
     guardCard.setAttribute("data-kind", kind);
-    guardTitle.textContent = (opts && opts.title) || "云桌面加载异常";
-    guardBadge.textContent = (opts && opts.badge) || (kind === "timeout" ? "等待首帧" : "启动异常");
-    guardDesc.textContent = (opts && opts.desc) || "可点击下方按钮刷新重试或切换 JPEG 兼容模式。";
+    guardTitle.textContent = (opts && opts.title) || bootMsg("云桌面加载异常", "Desktop failed to load");
+    guardBadge.textContent = (opts && opts.badge) || (kind === "timeout" ? bootMsg("等待首帧", "Waiting for frame") : bootMsg("启动异常", "Startup error"));
+    guardDesc.textContent = (opts && opts.desc) || bootMsg("可点击下方按钮刷新重试或切换 JPEG 兼容模式。", "Try refreshing or switching to JPEG compatibility mode.");
     var safeDetail = sanitizeErrorSummary(opts && opts.detail);
     if (safeDetail) {
       guardDetail.textContent = safeDetail;
@@ -2679,13 +2714,13 @@
     }
     if (ev.target && ev.target.tagName === "SCRIPT") {
       var src = ev.target.getAttribute ? (ev.target.getAttribute("src") || "") : "";
-      return src ? "脚本模块加载失败: " + src : "脚本模块加载失败";
+      return src ? bootMsg("脚本模块加载失败: ", "Script module failed to load: ") + src : bootMsg("脚本模块加载失败", "Script module failed to load");
     }
     return "";
   }
 
   function formatRejectionReason(reason) {
-    if (reason == null) return "未处理的异步异常";
+    if (reason == null) return bootMsg("未处理的异步异常", "Unhandled promise rejection");
     if (typeof reason === "string") return reason;
     if (typeof reason === "object") {
       var n = reason.name ? String(reason.name) : "";
@@ -2703,12 +2738,12 @@
     clearWatchdog();
     showGuard({
       kind: "error",
-      badge: booted ? "运行异常" : "启动异常",
-      title: booted ? "云桌面画面加载异常" : "云桌面页面启动失败",
+      badge: booted ? bootMsg("运行异常", "Runtime error") : bootMsg("启动异常", "Startup error"),
+      title: booted ? bootMsg("云桌面画面加载异常", "Desktop stream error") : bootMsg("云桌面页面启动失败", "Desktop failed to start"),
       desc: booted
-        ? "页面在收到首帧画面前发生未捕获异常，可刷新重试或切换 JPEG 兼容模式。"
-        : "检测到未捕获的前端启动异常，已拦截静默黑屏。可点击刷新重试或切换 JPEG 兼容模式。",
-      detail: summary || "未知前端启动异常（详情已在控制台记录）",
+        ? bootMsg("页面在收到首帧画面前发生未捕获异常，可刷新重试或切换 JPEG 兼容模式。", "An error occurred before the first frame arrived. Refresh or switch to JPEG mode.")
+        : bootMsg("检测到未捕获的前端启动异常，已拦截静默黑屏。可点击刷新重试或切换 JPEG 兼容模式。", "Startup error detected before the UI loaded. Refresh or switch to JPEG mode."),
+      detail: summary || bootMsg("未知前端启动异常（详情已在控制台记录）", "Unknown startup error (see browser console)"),
     });
   }
 
@@ -2729,10 +2764,13 @@
     if (document.visibilityState === "hidden") return;
     showGuard({
       kind: "timeout",
-      badge: "等待首帧",
-      title: "桌面画面加载较慢",
-      desc: "超过 12 秒尚未收到首帧画面，可能是当前浏览器 WebCodecs 编解码兼容问题、网络受阻或实例仍在初始化。可刷新重试或切换 JPEG 兼容模式。",
-      detail: window.__cdViewerBooted ? "" : "主界面脚本尚未完成初始化，建议点击「刷新重试」。",
+      badge: bootMsg("等待首帧", "Waiting for frame"),
+      title: bootMsg("桌面画面加载较慢", "Desktop is taking longer than expected"),
+      desc: bootMsg(
+        "超过 12 秒尚未收到首帧画面，可能是当前浏览器 WebCodecs 编解码兼容问题、网络受阻或实例仍在初始化。可刷新重试或切换 JPEG 兼容模式。",
+        "No video frame after 12 seconds. This may be a browser WebCodecs issue, network delay, or instance startup. Refresh or switch to JPEG mode."
+      ),
+      detail: window.__cdViewerBooted ? "" : bootMsg("主界面脚本尚未完成初始化，建议点击「刷新重试」。", "Main UI script did not finish initializing. Try Refresh."),
     });
   }
 
@@ -2809,7 +2847,21 @@ import {
   shouldGuardPageUnload,
   shouldHoldKeyboardLock,
 } from "./viewer-math.mjs";
+import {
+  getDefaultLiveVoiceLang,
+  getViewerLang,
+  initViewerI18n,
+  localizeProviderLabel,
+  localizeServerMessage,
+  onViewerLangChange,
+  setViewerLang,
+  t,
+  toggleViewerLang,
+} from "./viewer-i18n.mjs";
 import { createOverlayRenderer, loadInitialOverlayVisibility } from "./viewer-overlay.mjs";
+
+initViewerI18n();
+document.title = t("page.title");
 
 let rfbCtorPromise = null;
 function loadRfbCtor() {
@@ -2882,6 +2934,8 @@ const zoomBtn = document.getElementById("zoomBtn");
 const kbBtn = document.getElementById("kbBtn");
 const chatBtn = document.getElementById("chatBtn");
 const toolsBtn = document.getElementById("toolsBtn");
+const langToggleBtn = document.getElementById("langToggleBtn");
+const browserLangBtn = document.getElementById("browserLangBtn");
 const mobileInput = document.getElementById("mobileInput");
 const toastEl = document.getElementById("toast");
 const reconnectBanner = document.getElementById("reconnectBanner");
@@ -3015,7 +3069,9 @@ let voiceStripCollapsed = false;
 // Viewer session sliding refresh & 401 expiry state
 const SESSION_REFRESH_INTERVAL_MS = 15 * 60_000;
 const SESSION_REFRESH_VISIBILITY_THROTTLE_MS = 5 * 60_000;
-const SESSION_EXPIRED_MESSAGE = "当前访问会话已过期，请重新打开 Viewer 链接或前往解锁页重新解锁";
+function getSessionExpiredMessage() {
+  return t("lifecycle.sessionExpiredDesc");
+}
 let sessionExpired = false;
 let lastSessionRefreshAt = 0;
 let sessionRefreshInFlight = null;
@@ -3232,6 +3288,7 @@ function parseOfflineHttpStatus(status, reason) {
 }
 
 function buildLifecycleOfflineView({ status = 0, reason = "", retried = false, hostMode = "cloud" } = {}) {
+  const tr = (key, zhFallback, paramsObj) => (typeof t === "function" ? t(key, paramsObj) : zhFallback);
   const httpStatus = parseOfflineHttpStatus(status, reason);
   const isHybrid = hostMode === "hybrid";
   const isDefiniteRecycled = httpStatus === 500 || httpStatus === 404;
@@ -3239,51 +3296,51 @@ function buildLifecycleOfflineView({ status = 0, reason = "", retried = false, h
 
   if (isDefiniteRecycled || isTransientGateway) {
     const desc = isHybrid
-      ? "当前实例已运行结束并自动回收（原预览链接已失效，您的进度会在关机前自动加密存档）。请回到宿主工作台点击「唤醒并打开」拉起新实例。"
-      : "当前实例可能已休眠或到达运行时长上限被回收（原链接已失效）。可关闭此标签页，并在控制台或 CLI 重新唤醒新实例。";
+      ? tr("lifecycle.descRecycledHybrid", "当前实例已运行结束并自动回收（原预览链接已失效，您的进度会在关机前自动加密存档）。请回到宿主工作台点击「唤醒并打开」拉起新实例。")
+      : tr("lifecycle.descRecycledCloud", "当前实例可能已休眠或到达运行时长上限被回收（原链接已失效）。可关闭此标签页，并在控制台或 CLI 重新唤醒新实例。");
     const meta = isDefiniteRecycled
-      ? `原临时访问入口已失效（网关状态 ${httpStatus}），旧链接不可复用，请重新唤醒新实例`
-      : `网关暂时无法连接原实例（状态 ${httpStatus}），可能正在重启或已休眠回收`;
+      ? tr("lifecycle.metaRecycledHard", `原临时访问入口已失效（网关状态 ${httpStatus}），旧链接不可复用，请重新唤醒新实例`, { status: httpStatus })
+      : tr("lifecycle.metaRecycledSoft", `网关暂时无法连接原实例（状态 ${httpStatus}），可能正在重启或已休眠回收`, { status: httpStatus });
     if (isDefiniteRecycled) {
       return {
-        badgeText: "已休眠 / 已回收",
+        badgeText: tr("lifecycle.badgeRecycled", "已休眠 / 已回收"),
         badgeClass: "offline",
-        title: "云桌面已自动休眠或到期回收",
+        title: tr("lifecycle.titleRecycled", "云桌面已自动休眠或到期回收"),
         desc,
         meta,
         showRetry: !retried,
-        retryLabel: "再次检测",
+        retryLabel: tr("lifecycle.checkAgain", "再次检测"),
       };
     }
     return {
-      badgeText: "已休眠 / 已回收",
+      badgeText: tr("lifecycle.badgeRecycled", "已休眠 / 已回收"),
       badgeClass: "offline",
-      title: "云桌面已自动休眠或到期回收",
+      title: tr("lifecycle.titleRecycled", "云桌面已自动休眠或到期回收"),
       desc,
       meta,
       showRetry: true,
-      retryLabel: retried ? "再次检测" : "重新连接",
+      retryLabel: retried ? tr("lifecycle.checkAgain", "再次检测") : tr("lifecycle.reconnect", "重新连接"),
     };
   }
 
   return {
-    badgeText: "连接中断",
+    badgeText: tr("lifecycle.badgeDisconnected", "连接中断"),
     badgeClass: "offline",
-    title: "云桌面连接已断开",
+    title: tr("lifecycle.titleDisconnected", "云桌面连接已断开"),
     desc: isHybrid
-      ? "暂时无法连接到云桌面网关，可能是本地网络波动或实例已休眠。可先点击下方「重新连接」，或回到宿主工作台重新唤醒。"
-      : "暂时无法连接到云桌面网关，可能是网络波动或实例已停止。可点击下方「重新连接」，或关闭此标签页后重新唤醒新实例。",
+      ? tr("lifecycle.descDisconnectedHybrid", "暂时无法连接到云桌面网关，可能是本地网络波动或实例已休眠。可先点击下方「重新连接」，或回到宿主工作台重新唤醒。")
+      : tr("lifecycle.descDisconnectedCloud", "暂时无法连接到云桌面网关，可能是网络波动或实例已停止。可点击下方「重新连接」，或关闭此标签页后重新唤醒新实例。"),
     meta: retried
       ? (httpStatus > 0
-          ? `仍无法连接云桌面网关（状态 ${httpStatus}），请检查网络或重新唤醒新实例`
-          : "仍无法连接云桌面网关，请检查网络状态或重新唤醒新实例")
+          ? tr("lifecycle.metaStillUnreachableStatus", `仍无法连接云桌面网关（状态 ${httpStatus}），请检查网络或重新唤醒新实例`, { status: httpStatus })
+          : tr("lifecycle.metaStillUnreachable", "仍无法连接云桌面网关，请检查网络状态或重新唤醒新实例"))
       : "",
     showRetry: true,
-    retryLabel: "重新连接",
+    retryLabel: tr("lifecycle.reconnect", "重新连接"),
   };
 }
 
-function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", showRetry = false, retryLabel = "重新连接" }) {
+function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", showRetry = false, retryLabel = t("lifecycle.reconnect") }) {
   lifecycleBadge.textContent = badgeText;
   lifecycleBadge.className = badgeClass || "";
   lifecycleTitle.textContent = title;
@@ -3297,7 +3354,7 @@ function showLifecycleCard({ badgeText, badgeClass, title, desc, meta = "", show
   }
   retryConnBtn.style.display = showRetry ? "inline-flex" : "none";
   retryConnBtn.disabled = false;
-  retryConnBtn.textContent = retryLabel || "重新连接";
+  retryConnBtn.textContent = retryLabel || t("lifecycle.reconnect");
   lifecycleBackdrop.style.display = "flex";
 }
 
@@ -3368,18 +3425,18 @@ function applyLifecycle(payload = {}) {
     if (willShutdown) {
       stopConnectionsForInactive({ keepEventSource: true });
       showLifecycleCard({
-        badgeText: "正在关机",
+        badgeText: t("lifecycle.badgeShuttingDown"),
         badgeClass: "",
-        title: "正在保存并关机…",
-        desc: "正在加密存档云桌面状态并准备关机，请稍候…",
+        title: t("lifecycle.titleShuttingDown"),
+        desc: t("lifecycle.descShuttingDown"),
         showRetry: false,
       });
     } else {
       showLifecycleCard({
-        badgeText: "存档中",
+        badgeText: t("lifecycle.badgeSaving"),
         badgeClass: "",
-        title: "正在保存加密存档…",
-        desc: "状态正在加密存档，完成后将自动恢复实时画面。",
+        title: t("lifecycle.titleSaving"),
+        desc: t("lifecycle.descSaving"),
         showRetry: false,
       });
     }
@@ -3394,17 +3451,13 @@ function applyLifecycle(payload = {}) {
     const archiveSkipped = Boolean(payload.archiveSkipped) || (!lifecycleArchive && String(payload.message || "").includes("archive skipped"));
     if (archiveSkipped) lifecycleArchive = null;
     showLifecycleCard({
-      badgeText: archiveSkipped ? "已关机" : "已存档 · 已关机",
+      badgeText: archiveSkipped ? t("lifecycle.badgePoweredOff") : t("lifecycle.badgeSavedOff"),
       badgeClass: "saved",
-      title: "云桌面已关机",
+      title: t("lifecycle.titlePoweredOff"),
       desc: archiveSkipped
-        ? (isHybrid
-            ? "云桌面已安全关机（本次未上传存档）。请回到宿主工作台点击「唤醒并打开」拉起新实例。"
-            : "云桌面已安全关机（本次未上传存档），可关闭此标签页，并在控制台或 CLI 重新唤醒新实例。")
-        : (isHybrid
-            ? "状态已加密存档并安全关机。请回到宿主工作台点击「唤醒并打开」拉起新实例。"
-            : "状态已加密存档，可关闭此标签页，并在控制台或 CLI 重新唤醒新实例。"),
-      meta: lifecycleArchive ? `存档文件：${lifecycleArchive}` : "",
+        ? (isHybrid ? t("lifecycle.descOffNoArchiveHybrid") : t("lifecycle.descOffNoArchiveCloud"))
+        : (isHybrid ? t("lifecycle.descOffSavedHybrid") : t("lifecycle.descOffSavedCloud")),
+      meta: lifecycleArchive ? t("lifecycle.metaArchive", { archive: lifecycleArchive }) : "",
       showRetry: false,
     });
     updateHud();
@@ -3553,7 +3606,7 @@ async function toggleFullscreen() {
   }
   if (!landscapeFill) {
     setLandscapeFill(true);
-    showToast("系统全屏不可用，已切换横屏铺满");
+    showToast(t("toast.fullscreenFallback"));
   }
 }
 
@@ -3617,7 +3670,7 @@ function toggleQuality() {
   const idx = order.indexOf(requestedQuality);
   const next = order[(idx + 1) % order.length];
   if (next === requestedQuality && activeCodec === "h264" && !highUsable) {
-    showToast("当前浏览器仅支持 H.264 Baseline，保持 SD 档位（可切 JPEG 获得更高画质）", 2200);
+    showToast(t("toast.h264BaselineOnly"), 2200);
     return;
   }
   requestedQuality = next;
@@ -3628,8 +3681,8 @@ function toggleQuality() {
   }
   autoCollapseHudIfMobile();
   updateHud();
-  const label = next === "ultra" ? "ULTRA 超清" : next === "hd" ? "HD 高清" : "SD 省流量";
-  showToast(`画质已切换为 ${label}`, 1800);
+  const label = next === "ultra" ? t("toast.qualityUltra") : next === "hd" ? t("toast.qualityHd") : t("toast.qualitySd");
+  showToast(t("toast.qualitySwitched", { label }), 1800);
 }
 
 function positionHandoffBar() {
@@ -3705,8 +3758,8 @@ function applyDesktopResolution(nextW, nextH) {
     resBadgeEl.textContent = `${DESK_W}×${DESK_H}`;
     resBadgeEl.classList.toggle("switchable", Boolean(resolutionSwitchable));
     resBadgeEl.title = resolutionSwitchable
-      ? `当前分辨率 ${DESK_W}×${DESK_H}（Xtigervnc 支持无重启热切，点击展开设置）`
-      : `当前分辨率 ${DESK_W}×${DESK_H}（Xvfb 启动期生效；点击展开设置查看）`;
+      ? (typeof t === "function" ? t("hud.resTitleSwitchable", { width: DESK_W, height: DESK_H }) : `桌面分辨率 ${DESK_W}×${DESK_H}（点击前往工具抽屉热切）`)
+      : (typeof t === "function" ? t("hud.resTitleFixed", { width: DESK_W, height: DESK_H }) : `当前桌面分辨率 ${DESK_W}×${DESK_H}`);
   }
   if (changed) {
     applyViewportTransform();
@@ -3767,9 +3820,24 @@ function syncOverlayRect() {
   updateOverlayLayout();
 }
 
+function syncLangToggleButtons() {
+  const lang = getViewerLang();
+  const label = lang === "zh" ? t("lang.toggleToEn") : t("lang.toggleToZh");
+  const title = t("lang.toggleTitle");
+  if (langToggleBtn) {
+    langToggleBtn.textContent = label;
+    langToggleBtn.title = title;
+  }
+  if (browserLangBtn) {
+    browserLangBtn.textContent = label;
+    browserLangBtn.title = title;
+  }
+}
+
 function updateHud() {
   hudEl.classList.toggle("collapsed", hudCollapsed);
-  hudMenuBtn.textContent = hudCollapsed ? "Menu" : "收起";
+  hudMenuBtn.textContent = hudCollapsed ? t("hud.menuExpand") : t("hud.menuCollapse");
+  syncLangToggleButtons();
 
   const inactive = isLifecycleInactive();
   const controlsDisabled = inactive || lifecyclePhase === "saving";
@@ -3785,12 +3853,12 @@ function updateHud() {
     audioBtn.disabled = controlsDisabled || !audioAvail;
     audioBtn.style.display = audioAvail ? "" : "none";
     audioBtn.className = audioOn ? "feature-on" : "secondary";
-    audioBtn.textContent = audioOn ? (audioConn ? "🔊 声音" : "🔊 连接中") : "🔇 静音";
+    audioBtn.textContent = audioOn ? (audioConn ? t("hud.audioOn") : t("hud.audioConnecting")) : t("hud.audioMuted");
     audioBtn.title = voiceMute
-      ? "实时语音副驾运行中：为防回声啸叫已自动静音桌面音频"
+      ? t("hud.audioTitleMutedByVoice")
       : audioOn
-        ? "点击静音云桌面音频回传（断开后容器自动停止采集）"
-        : "点击开启云桌面音频回传（默认静音，按需采集）";
+        ? t("hud.audioTitleOn")
+        : t("hud.audioTitleOff");
   }
   kbBtn.disabled = controlsDisabled;
   if (chatBtn) chatBtn.disabled = controlsDisabled;
@@ -3808,16 +3876,16 @@ function updateHud() {
   barVoiceBtn.style.display = canShowVoice ? "" : "none";
   voiceProviderSelect.style.display = canShowVoice && configuredVoiceProviders().length > 0 ? "" : "none";
   if (canShowVoice) {
-    voiceBtn.textContent = voiceActive ? "⏹ 停语音" : (hudCollapsed ? "🎙️" : "🎙️ 语音");
+    voiceBtn.textContent = voiceActive ? t("hud.voiceStop") : (hudCollapsed ? "🎙️" : t("hud.voiceBtn"));
     voiceBtn.className = voiceActive ? "voice-live" : "secondary";
-    barVoiceBtn.textContent = voiceActive ? "⏹ 停语音" : "🎙️ 语音";
+    barVoiceBtn.textContent = voiceActive ? t("hud.voiceStop") : t("hud.voiceBtn");
     barVoiceBtn.classList.toggle("on", voiceActive);
   }
 
   landscapeBtn.className = landscapeFill ? "feature-on" : "secondary";
-  landscapeBtn.textContent = landscapeFill ? "↻ 退出横屏" : "↻ 横屏";
+  landscapeBtn.textContent = landscapeFill ? t("hud.landscapeExit") : t("hud.landscape");
   barLandscapeBtn.classList.toggle("on", landscapeFill);
-  barLandscapeBtn.textContent = landscapeFill ? "↻ 竖屏" : "↻ 横屏";
+  barLandscapeBtn.textContent = landscapeFill ? t("hud.portrait") : t("hud.landscape");
 
   const nativeFs = supportsNativeFullscreen();
   fullscreenBtn.style.display = nativeFs ? "" : "none";
@@ -3825,7 +3893,7 @@ function updateHud() {
   if (nativeFs) {
     const fsOn = isFullscreenActive();
     fullscreenBtn.className = fsOn ? "feature-on" : "secondary";
-    fullscreenBtn.textContent = fsOn ? "⛶ 退出全屏" : "⛶ 全屏";
+    fullscreenBtn.textContent = fsOn ? t("hud.fullscreenExit") : t("hud.fullscreen");
     barFullscreenBtn.classList.toggle("on", fsOn);
   }
 
@@ -3833,7 +3901,7 @@ function updateHud() {
   qualityBtn.className =
     requestedQuality === "ultra" ? "quality-ultra" : requestedQuality === "hd" ? "feature-on" : "secondary";
 
-  const zoomLabel = zoom > 1.05 ? `${zoom.toFixed(1).replace(/\.0$/, "")}x 复位` : "2x";
+  const zoomLabel = zoom > 1.05 ? t("hud.zoomReset", { zoom: zoom.toFixed(1).replace(/\.0$/, "") }) : "2x";
   zoomBtn.textContent = zoom > 1.05 ? `${zoom.toFixed(1).replace(/\.0$/, "")}x` : "1x";
   zoomBtn.className = zoom > 1.05 ? "feature-on" : "secondary";
   barZoomBtn.textContent = zoomLabel;
@@ -3863,10 +3931,10 @@ function updateHud() {
     browserAudioBtn.textContent = audioOn ? "🔊" : "🔇";
     browserAudioBtn.classList.toggle("active", audioOn);
     browserAudioBtn.title = voiceMute
-      ? "实时语音副驾运行中：为防回声啸叫已自动静音桌面音频"
+      ? t("hud.audioTitleMutedByVoice")
       : audioOn
-        ? (audioConn ? "点击静音云桌面音频回传" : "云桌面音频连接中…")
-        : "点击开启云桌面音频回传（默认静音，按需采集）";
+        ? (audioConn ? t("hud.audioTitleOnShort") : t("hud.audioTitleConnecting"))
+        : t("hud.audioTitleOff");
   }
   if (browserKbBtn) {
     browserKbBtn.hidden = !runtimeMode.compactBar;
@@ -3878,7 +3946,7 @@ function updateHud() {
     browserFullscreenBtn.hidden = !(runtimeMode.compactBar && nativeFs);
     browserFullscreenBtn.disabled = controlsDisabled;
     browserFullscreenBtn.classList.toggle("active", fsOn);
-    browserFullscreenBtn.title = fsOn ? "退出全屏" : "进入全屏显示";
+    browserFullscreenBtn.title = fsOn ? t("browserBar.fullscreenExit") : t("browserBar.fullscreenEnter");
   }
   if (browserToolsBtn) {
     browserToolsBtn.hidden = !runtimeMode.compactBar;
@@ -3902,24 +3970,24 @@ function updateHud() {
 
   if (lifecyclePhase === "shutting_down") {
     dot.className = "offline";
-    statusText.textContent = "Offline · Saved";
-    metricsEl.textContent = "Powered Off";
+    statusText.textContent = t("hud.statusOfflineSaved");
+    metricsEl.textContent = t("hud.metricsPoweredOff");
     touch.className = "";
     handoffBar.style.display = "none";
     return;
   }
   if (lifecyclePhase === "offline") {
     dot.className = "err";
-    statusText.textContent = "Offline";
-    metricsEl.textContent = "Disconnected";
+    statusText.textContent = t("hud.statusOffline");
+    metricsEl.textContent = t("hud.metricsDisconnected");
     touch.className = "";
     handoffBar.style.display = "none";
     return;
   }
   if (lifecyclePhase === "saving") {
     dot.className = "saving";
-    statusText.textContent = lifecycleWillShutdown ? "Powering Off..." : "Saving...";
-    metricsEl.textContent = "Frozen";
+    statusText.textContent = lifecycleWillShutdown ? t("hud.statusPoweringOff") : t("hud.statusSaving");
+    metricsEl.textContent = t("hud.metricsFrozen");
     touch.className = "";
     handoffBar.style.display = "none";
     return;
@@ -3929,34 +3997,34 @@ function updateHud() {
   const botWaitingUser = control && anyBotWaiting;
   if (sessionExpired) {
     dot.className = "err";
-    statusText.textContent = "访问会话已过期 · 请重新解锁";
+    statusText.textContent = t("hud.statusExpired");
   } else if (!connected) {
     dot.className = inputFailed ? "err" : "";
-    statusText.textContent = inputFailed ? "Disconnected" : "Connecting...";
+    statusText.textContent = inputFailed ? t("hud.statusDisconnected") : t("hud.statusConnecting");
   } else if (feedbackText) {
     dot.className = "ok";
     statusText.textContent = feedbackText;
   } else if (control) {
     dot.className = "human";
-    statusText.textContent = anyBotWaiting ? "Human Control · Bot waiting" : "Human Control";
+    statusText.textContent = anyBotWaiting ? t("hud.statusHumanWaiting") : t("hud.statusHuman");
   } else {
     dot.className = "ok";
-    statusText.textContent = directTakeover ? "View Only · Click to Take Over" : "View Only";
+    statusText.textContent = directTakeover ? t("hud.statusViewOnlyDirect") : t("hud.statusViewOnly");
   }
   toggleBtn.textContent = botWaitingUser
-    ? "✓ Done · Return to Agent"
-    : (control ? "Return to Agent" : (hudCollapsed ? "Control" : "Take Control"));
+    ? t("hud.doneReturnToAgent")
+    : (control ? t("hud.returnToAgent") : (hudCollapsed ? t("hud.controlShort") : t("hud.takeControl")));
   toggleBtn.className = botWaitingUser ? "active waiting-pulse" : (control ? "active" : "");
   if (handoffText) {
     handoffText.textContent =
       waitingCount === 0 && interactiveWaitingCount > 0
-        ? "AI 正在等待你完成操作，交还控制权后将自动继续"
-        : "Bot waiting for you · Finish your action, then click";
+        ? t("hud.handoffInteractive")
+        : t("hud.handoffExternal");
   }
   handoffBar.style.display = botWaitingUser ? "flex" : "none";
   if (botWaitingUser) positionHandoffBar();
   else positionToast();
-  directBtn.textContent = directTakeover ? "Direct: ON" : "Direct: OFF";
+  directBtn.textContent = directTakeover ? t("hud.directOn") : t("hud.directOff");
   directBtn.className = directTakeover ? "direct-on" : "secondary";
   modeBtn.textContent = requestedMode.toUpperCase();
   touch.className = zoom > 1.05 ? "pan-active" : (control ? "human-active" : (directTakeover ? "takeover-ready" : ""));
@@ -3964,7 +4032,7 @@ function updateHud() {
   const codecLabel = activeCodec === "h264" ? "H.264" : activeCodec === "jpeg" ? "JPEG" : activeCodec === "novnc" ? "noVNC" : "...";
   const rttLabel = currentRttMs !== null ? `${currentRttMs}ms` : "--";
   const rateLabel = stillLock.isLocked()
-    ? (stillLock.getFormat() === "png" ? "PNG Still" : "Crisp Still")
+    ? (stillLock.getFormat() === "png" ? t("hud.stillPng") : t("hud.stillCrisp"))
     : `${currentFps} fps`;
   metricsEl.textContent = activeCodec === "novnc"
     ? "noVNC"
@@ -3985,7 +4053,7 @@ const overlayRenderer = createOverlayRenderer({
   onVisibilityChange: ({ visible, silent }) => {
     toolDrawerCtrl?.syncSettingsUi();
     if (!silent) {
-      showToast(visible ? "已显示 Skydive 自动标注" : "已隐藏普通自动标注（handoff 警告条保留）", 2000);
+      showToast(visible ? t("toast.overlayShown") : t("toast.overlayHidden"), 2000);
     }
   },
 });
@@ -4156,7 +4224,7 @@ function downgradeH264Decoder(ws) {
     pendingStill = null;
     updateHud();
     try { ws.send(JSON.stringify({ type: "quality", quality: "sd" })); } catch {}
-    showToast("High Profile 解码不可用，已安全降级为 SD Baseline", 2400);
+    showToast(t("toast.highProfileDowngraded"), 2400);
     return;
   }
   try { ws.send(JSON.stringify({ type: "mode", codec: "jpeg" })); } catch {}
@@ -4517,9 +4585,9 @@ function connectEvents() {
         toolDrawerCtrl?.setAutoReturnMs?.(d.autoReturnMs);
       }
       if (d.autoTakeover === true) {
-        showToast("已自动接管控制权执行指令（点画面或连按两次 Esc 可随时打断）", 2800);
+        showToast(t("toast.autoTakeover"), 2800);
       } else if (d.autoReturned === true) {
-        showToast("空闲未操作，已自动交还控制权给 AI", 2600);
+        showToast(t("toast.autoReturn"), 2600);
       }
       updateHud();
       chatCtrl?.handleControlEvent?.(d, prevControl);
@@ -4912,9 +4980,9 @@ async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
           const resumed =
             Number(data.resumedWaiters || 0) > 0 ||
             (Array.isArray(data.resumedInteractiveWaiters) && data.resumedInteractiveWaiters.length > 0);
-          showFeedback(resumed ? "Returned to Agent — Bot resumed" : "Returned to Agent", resumed ? 3500 : 2500);
+          showFeedback(resumed ? t("hud.feedbackReturnedResumed") : t("hud.feedbackReturned"), resumed ? 3500 : 2500);
         } else if (wantUser && control && !prevControl && fromAutoTakeover) {
-          showFeedback("你已接管控制权 · 操作完点「Return to Agent」交还", 3000);
+          showFeedback(t("hud.feedbackTaken"), 3000);
         } else {
           clearTimeout(feedbackTimer);
           feedbackText = "";
@@ -5375,7 +5443,7 @@ function sendImeFieldText() {
   if (!val) return;
   submitDesktopInput({ action: "type", text: val });
   imeField.value = "";
-  showToast("已发送文本到云桌面", 1400);
+  showToast(t("ime.sentToast"), 1400);
 }
 imeSendBtn.addEventListener("click", sendImeFieldText);
 imeField.addEventListener("keydown", (e) => {
@@ -5396,7 +5464,7 @@ imePasteBtn.addEventListener("click", async () => {
     } catch {}
   }
   imeField.focus();
-  showToast("请长按输入框直接粘贴内容", 2000);
+  showToast(t("ime.longPressPaste"), 2000);
 });
 imeCloseBtn.addEventListener("click", () => {
   imeComposer.style.display = "none";
@@ -5435,7 +5503,7 @@ async function normalizeClipboardImageToPng(blob) {
 
 async function handleDesktopImagePaste(rawBlob) {
   if (!rawBlob || lifecyclePhase !== "running") return;
-  showToast("正在粘贴本机截图到云端…", 1800);
+  showToast(t("ime.pastingImage"), 1800);
   try {
     if (!control && directTakeover) {
       await setBrowserControl(true);
@@ -5448,12 +5516,12 @@ async function handleDesktopImagePaste(rawBlob) {
     });
     const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
     if (!res.ok || data?.ok === false) {
-      showToast(`粘贴图片失败：${data?.error || `HTTP ${res.status}`}`, 2400);
+      showToast(t("ime.pasteImgFailed", { error: localizeServerMessage(data?.error || `HTTP ${res.status}`) }), 2400);
       return;
     }
-    showToast(`已粘贴图片到云端（${Math.max(1, Math.round((data.bytes || 0) / 1024))} KB）`, 1800);
+    showToast(t("ime.pastedImg", { kb: Math.max(1, Math.round((data.bytes || 0) / 1024)) }), 1800);
   } catch (err) {
-    showToast(`粘贴图片失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+    showToast(t("ime.pasteImgFailed", { error: err instanceof Error ? err.message : String(err) }), 2400);
   }
 }
 
@@ -5499,7 +5567,7 @@ function consumeStickyDesktopKey(evt) {
   if (res.ignore) return res;
   stickyModifiers.clear();
   updateShortcutGuardUi();
-  showToast(`已发送 ${res.keys} 到云端`, 1400);
+  showToast(t("kb.sentKeys", { keys: res.keys }), 1400);
   return res;
 }
 
@@ -5521,16 +5589,16 @@ function updateShortcutGuardUi() {
   }
   if (shortcutGuardPill) {
     if (keyboardLockActive) {
-      shortcutGuardPill.textContent = "⌨ 全屏直通中 · 长按 Esc 退全屏";
+      shortcutGuardPill.textContent = t("kb.guardPillLocked");
       shortcutGuardPill.className = "shortcut-status-pill active";
     } else if (stickyActive) {
-      shortcutGuardPill.textContent = `已按住 ${stickyLabel} · 直接敲字母发往云端（不触发本机）`;
+      shortcutGuardPill.textContent = t("kb.guardPillSticky", { keys: stickyLabel });
       shortcutGuardPill.className = "shortcut-status-pill active";
     } else if (unloadGuardEnabled) {
-      shortcutGuardPill.textContent = hasKeyboardLockApi ? "防误关已开 · 全屏自动直通" : "防误关已开 · 点下面按钮发云端";
+      shortcutGuardPill.textContent = hasKeyboardLockApi ? t("kb.guardPillOnLock") : t("kb.guardPillOnNoLock");
       shortcutGuardPill.className = "shortcut-status-pill";
     } else {
-      shortcutGuardPill.textContent = "防误关已关";
+      shortcutGuardPill.textContent = t("kb.guardPillOff");
       shortcutGuardPill.className = "shortcut-status-pill";
     }
   }
@@ -5538,13 +5606,13 @@ function updateShortcutGuardUi() {
     if (stickyActive && lifecyclePhase === "running") {
       kbdLockBadge.hidden = false;
       kbdLockBadge.className = "sticky";
-      kbdLockBadge.textContent = `⌨ 按住 ${stickyLabel}`;
-      kbdLockBadge.title = `已按住 ${stickyLabel}，敲键盘任意键将发往云端；点击取消`;
+      kbdLockBadge.textContent = t("kb.kbdBadgeSticky", { keys: stickyLabel });
+      kbdLockBadge.title = t("kb.kbdBadgeStickyTitle", { keys: stickyLabel });
     } else if (keyboardLockActive && lifecyclePhase === "running") {
       kbdLockBadge.hidden = false;
       kbdLockBadge.className = "";
-      kbdLockBadge.textContent = "⌨ 全屏直通";
-      kbdLockBadge.title = "全屏按键直通已开启：Ctrl/Cmd+W/T/N/R/Tab 与 Esc 直达云端；长按 Esc 退出全屏，点击可打开快捷键面板";
+      kbdLockBadge.textContent = t("kb.kbdBadgeLocked");
+      kbdLockBadge.title = t("kb.kbdBadgeLockedTitle");
     } else {
       kbdLockBadge.hidden = true;
     }
@@ -5580,7 +5648,7 @@ function syncKeyboardLock() {
         updateShortcutGuardUi();
         if (!keyboardLockToastShown) {
           keyboardLockToastShown = true;
-          showToast("全屏按键直通已开启：Ctrl/Cmd+W/T/R/Tab 直达云端（长按 Esc 退全屏）", 2800);
+          showToast(t("kb.lockedToast"), 2800);
         }
       })
       .catch(() => {
@@ -5650,26 +5718,50 @@ function sendRemoteShortcutAction(payload, displayLabel) {
   }
   submitDesktopInput(payload);
   if (displayLabel) {
-    showToast(`已发送 ${displayLabel} 到云端`, 1400);
+    showToast(t("kb.sentKeys", { keys: displayLabel }), 1400);
   }
   if (!isTouchDeviceLike()) {
     focusDesktopInput();
   }
 }
 
+function getShortcutPresetCopy(preset) {
+  const nameKey = `kb.preset.${preset.id}.name`;
+  const hintKey = `kb.preset.${preset.id}.hint`;
+  const name = t(nameKey);
+  const hint = t(hintKey);
+  return {
+    name: name !== nameKey ? name : (preset.name || preset.label),
+    hint: hint !== hintKey ? hint : (preset.hint || ""),
+  };
+}
+
+function refreshShortcutPresetLabels() {
+  if (!shortcutComboRow) return;
+  for (const btn of shortcutComboRow.querySelectorAll("button[data-preset-id]")) {
+    const preset = REMOTE_SHORTCUT_PRESETS.find((p) => p.id === btn.dataset.presetId);
+    if (!preset) continue;
+    const copy = getShortcutPresetCopy(preset);
+    btn.title = `${copy.hint} (${preset.label})`;
+    const nameEl = btn.querySelector(".sc-name");
+    if (nameEl) nameEl.textContent = copy.name;
+  }
+}
+
 // Build JumpServer-style shortcut combo buttons strictly via DOM API (zero markup injection)
 if (shortcutComboRow) {
   for (const preset of REMOTE_SHORTCUT_PRESETS) {
+    const copy = getShortcutPresetCopy(preset);
     const btn = document.createElement("button");
     btn.type = "button";
     btn.dataset.remoteKey = "1";
     btn.dataset.presetId = preset.id;
     if (preset.keys) btn.dataset.hotkey = preset.keys;
     if (preset.key) btn.dataset.key = preset.key;
-    btn.title = `${preset.hint}（${preset.label}）`;
+    btn.title = `${copy.hint} (${preset.label})`;
     const nameEl = document.createElement("span");
     nameEl.className = "sc-name";
-    nameEl.textContent = preset.name || preset.label;
+    nameEl.textContent = copy.name;
     const keyEl = document.createElement("span");
     keyEl.className = "sc-key";
     keyEl.textContent = preset.label;
@@ -5686,7 +5778,8 @@ if (shortcutComboRow) {
       const actionPayload = preset.keys
         ? { action: "hotkey", keys: preset.keys }
         : { action: "key", key: preset.key };
-      sendRemoteShortcutAction(actionPayload, `${preset.name || ""} (${preset.label})`.trim());
+      const curCopy = getShortcutPresetCopy(preset);
+      sendRemoteShortcutAction(actionPayload, `${curCopy.name} (${preset.label})`.trim());
     });
     shortcutComboRow.appendChild(btn);
   }
@@ -5704,7 +5797,7 @@ stickyModRow?.addEventListener("click", (e) => {
   if (stickyModifiers.isAnyActive()) {
     if (!control && !directTakeover) void setBrowserControl(true);
     if (!isTouchDeviceLike()) focusDesktopInput();
-    showToast(`已按住 ${stickyModifiers.formatLabel()}：请直接敲目标按键发送到云端`, 2000);
+    showToast(t("kb.stickyToast", { keys: stickyModifiers.formatLabel() }), 2000);
   }
 });
 
@@ -5719,7 +5812,7 @@ kbdLockBadge?.addEventListener("click", (e) => {
   e.stopPropagation();
   if (stickyModifiers.isAnyActive()) {
     clearStickyModifiers();
-    showToast("已取消按住的组合键", 1200);
+    showToast(t("kb.stickyClearedToast"), 1200);
   } else {
     setMobileBarOpen(!mobileBarOpen);
   }
@@ -5810,7 +5903,7 @@ retryConnBtn.addEventListener("click", async () => {
     return;
   }
   retryConnBtn.disabled = true;
-  retryConnBtn.textContent = "正在重连…";
+  retryConnBtn.textContent = t("lifecycle.reconnecting");
   const probe = await probeGatewayState();
   if (probe.reachable && probe.data) {
     const srvPhase = probe.data.lifecycle || "running";
@@ -5870,6 +5963,9 @@ async function handleHostCommand(message) {
   }
   if (message.type === "set_overlay_visible") {
     setViewerOverlayVisible(Boolean(message.value), { persist: message.persist !== false, silent: true });
+  }
+  if (message.type === "set_lang" && message.lang) {
+    setViewerLang(String(message.lang), { persist: message.persist !== false });
   }
   if (message.type === "capture_frame") {
     const maxW = Math.max(320, Math.min(DESK_W, Number(message.maxWidth) || 640));
@@ -5956,7 +6052,7 @@ function populateVoiceProviders(info) {
     for (const p of configured) {
       const opt = document.createElement("option");
       opt.value = p.id;
-      opt.textContent = p.label || p.id;
+      opt.textContent = localizeProviderLabel(p.id, p.label || p.id);
       if (p.id === selectedVoiceProvider) opt.selected = true;
       sel.appendChild(opt);
     }
@@ -5979,7 +6075,7 @@ async function fetchLiveProviders() {
 }
 
 function setVoiceCaption(role, chunk, { append = false } = {}) {
-  const prefix = role === "user" ? "你：" : role === "model" ? "AI：" : "";
+  const prefix = role === "user" ? t("voice.speakerUser") : role === "model" ? t("voice.speakerModel") : "";
   if (append && voiceCaptionRole === role && voiceCaption.textContent.startsWith(prefix)) {
     voiceCaption.textContent += chunk;
   } else {
@@ -6068,32 +6164,33 @@ function handleViewerSessionExpired({ fromVoice = false, showCard = false } = {}
     try { eventSource.close(); } catch {}
     eventSource = null;
   }
+  const expiredMsg = getSessionExpiredMessage();
   if (wasVoiceOpen) {
     voiceStripCollapsed = false;
     voiceStrip.classList.remove("collapsed");
     voiceCollapseBtn.textContent = "—";
     voiceStrip.style.display = "flex";
     voiceDot.className = "err";
-    voiceStatusLabel.textContent = "访问会话已过期，请重新解锁";
+    voiceStatusLabel.textContent = t("voice.expiredStatus");
     voiceReconnectBtn.hidden = true;
     voiceUnlockBtn.hidden = false;
-    setVoiceCaption("system", SESSION_EXPIRED_MESSAGE);
+    setVoiceCaption("system", expiredMsg);
   }
   if (showCard) {
     frameFrozen = true;
     reconnectBanner.style.display = "none";
     showLifecycleCard({
-      badgeText: "会话已过期",
+      badgeText: t("lifecycle.badgeExpired"),
       badgeClass: "offline",
-      title: "访问会话已过期",
-      desc: SESSION_EXPIRED_MESSAGE,
+      title: t("lifecycle.titleExpired"),
+      desc: expiredMsg,
       showRetry: true,
-      retryLabel: "重新解锁",
+      retryLabel: t("hud.sessionUnlock"),
     });
   }
-  showToast(SESSION_EXPIRED_MESSAGE, 5000);
+  showToast(expiredMsg, 5000);
   updateHud();
-  report("session_expired", { message: SESSION_EXPIRED_MESSAGE });
+  report("session_expired", { message: expiredMsg });
 }
 
 async function refreshViewerSession({ force = false, source = "auto" } = {}) {
@@ -6209,7 +6306,7 @@ async function handleUnexpectedVoiceDisconnect({ code = "", reason = "" } = {}) 
     onReconnect: (attempt, maxAttempts) => {
       if (voiceUserStopped || sessionExpired || lifecyclePhase !== "running") return;
       voiceDot.className = "warn";
-      voiceStatusLabel.textContent = `网络波动，正在自动重连 (${attempt}/${maxAttempts})…`;
+      voiceStatusLabel.textContent = t("voice.reconnecting", { attempt, max: maxAttempts });
       void openVoiceSocket({ isReconnect: true, attempt, maxAttempts });
     },
   });
@@ -6217,11 +6314,16 @@ async function handleUnexpectedVoiceDisconnect({ code = "", reason = "" } = {}) 
   if (plan.scheduled) {
     voiceActive = true;
     voiceDot.className = "warn";
-    voiceStatusLabel.textContent = `网络波动，正在自动重连 (${plan.attempt}/${plan.maxAttempts})…`;
+    voiceStatusLabel.textContent = t("voice.reconnecting", { attempt: plan.attempt, max: plan.maxAttempts });
     const sec = Math.max(1, Math.round(plan.delayMs / 1000));
     setVoiceCaption(
       "system",
-      `语音连接中断（${reason || code || "network"}），${sec} 秒后自动重连 (${plan.attempt}/${plan.maxAttempts})，也可点击「重连」立即重试…`,
+      t("voice.reconnectingCaption", {
+        reason: reason || code || "network",
+        sec,
+        attempt: plan.attempt,
+        max: plan.maxAttempts,
+      }),
     );
     updateHud();
     return;
@@ -6232,11 +6334,11 @@ async function handleUnexpectedVoiceDisconnect({ code = "", reason = "" } = {}) 
   voice.stop({ preserveMute: true });
   voiceDot.className = "err";
   if (plan.reason === "non_recoverable") {
-    voiceStatusLabel.textContent = "语音连接失败，请检查配置后重试";
-    setVoiceCaption("system", `会话无法自动恢复（${reason || code || "error"}），请检查模型配置后点击「重连」或稍后再试。`);
+    voiceStatusLabel.textContent = t("voice.failedStatus");
+    setVoiceCaption("system", t("voice.failedCaption", { reason: reason || code || "error" }));
   } else {
-    voiceStatusLabel.textContent = "自动重连失败，请点击「重连」";
-    setVoiceCaption("system", `连续 ${plan.maxAttempts} 次自动重连失败，请点击「重连」按钮或稍后再试。`);
+    voiceStatusLabel.textContent = t("voice.reconnectFailedStatus");
+    setVoiceCaption("system", t("voice.reconnectFailedCaption", { max: plan.maxAttempts }));
   }
   updateHud();
 }
@@ -6253,7 +6355,7 @@ async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts =
   if (seq !== voiceConnectSeq || voiceUserStopped || lifecyclePhase !== "running") return;
   if (auth.expired) return;
 
-  const qs = new URLSearchParams({ lang: "cmn-CN" });
+  const qs = new URLSearchParams({ lang: getDefaultLiveVoiceLang() });
   if (selectedVoiceProvider) qs.set("provider", selectedVoiceProvider);
   const ws = new WebSocket(wsUrl(`./live?${qs.toString()}`));
   voiceWs = ws;
@@ -6279,18 +6381,19 @@ async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts =
         voiceProviderSelect.value = msg.provider;
         voiceStripProvider.value = msg.provider;
       }
+      const lbl = localizeProviderLabel(msg.provider, msg.label || msg.provider);
       voiceStatusLabel.textContent = isReconnect && attempt > 0
-        ? `重连 ${msg.label || msg.provider} (${attempt}/${maxAttempts})…`
-        : `连接 ${msg.label || msg.provider}...`;
+        ? t("voice.reconnectingProvider", { label: lbl, attempt, max: maxAttempts })
+        : t("voice.connectingProvider", { label: lbl });
     } else if (msg.type === "ready") {
       voiceReconnect.markReady();
       voiceReconnectBtn.hidden = true;
       voiceUnlockBtn.hidden = true;
       if (voiceMuted) voice.mute(true);
-      setVoiceCaption("system", isReconnect ? "语音已重新连接。显示「聆听中」后可继续说话。" : "模型已连接。显示「聆听中」后可说话，也可输入文字。");
+      setVoiceCaption("system", isReconnect ? t("voice.readyReconnect") : t("voice.readyInitial"));
       if (!msg.visionSuspended) startVoiceVisionTimer();
     } else if (msg.type === "go_away") {
-      setVoiceCaption("system", msg.message || "上游会话即将到期，稍后将自动平滑重连…");
+      setVoiceCaption("system", msg.message ? localizeServerMessage(msg.message) : t("voice.goAwayDefault"));
     } else if (msg.type === "sleeping" || msg.type === "reconnecting") {
       stopVoiceVisionTimer();
       if (msg.type === "reconnecting") {
@@ -6303,18 +6406,18 @@ async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts =
     } else if (msg.type === "transcript") {
       setVoiceCaption(msg.role === "user" ? "user" : "model", msg.text || "", { append: true });
     } else if (msg.type === "tool_call") {
-      setVoiceCaption("system", `执行操作: ${msg.name}(${msg.args?.action || msg.args?.type || ""})`);
+      setVoiceCaption("system", t("voice.toolCallCaption", { name: msg.name, action: msg.args?.action || msg.args?.type || "" }));
     } else if (msg.type === "tool_result") {
       if (msg.handoff) {
-        showToast("当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作", 4000);
-        setVoiceCaption("system", "当前由你控制画面，请先点击底部 Return to Agent 交还控制权");
+        showToast(t("toast.userInControlReturnToAgent"), 4000);
+        setVoiceCaption("system", t("voice.handoffCaption"));
       } else if (!msg.ok) {
-        setVoiceCaption("system", `${msg.name} 失败: ${msg.error || "错误"}`);
+        setVoiceCaption("system", t("voice.toolFailedCaption", { name: msg.name, error: msg.error ? localizeServerMessage(msg.error) : t("voice.errorDefault") }));
       }
     } else if (msg.type === "request_client_frame") {
       sendBuiltInCanvasFrame(Boolean(msg.force));
     } else if (msg.type === "error") {
-      setVoiceCaption("system", msg.message || "连接异常");
+      setVoiceCaption("system", msg.message ? localizeServerMessage(msg.message) : t("voice.connErrorDefault"));
       if (msg.code === "NO_PROVIDER" || msg.code === "PROVIDER_NOT_CONFIGURED" || isNonRecoverableVoiceReason(msg.message)) {
         voiceReconnectBtn.hidden = false;
       }
@@ -6338,7 +6441,7 @@ async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts =
 
 function startBuiltInVoice({ preserveMute = false } = {}) {
   if (!liveInfo.available) {
-    showToast("容器尚未配置实时语音 Key（支持千问/智谱/Gemini/OpenAI）", 2600);
+    showToast(t("voice.noKeyToast"), 2600);
     return;
   }
   desktopAudio.setVoiceCopilotActive(true);
@@ -6355,8 +6458,8 @@ function startBuiltInVoice({ preserveMute = false } = {}) {
   voiceReconnectBtn.hidden = true;
   voiceUnlockBtn.hidden = true;
   voiceDot.className = "warn";
-  voiceStatusLabel.textContent = "正在连接实时语音...";
-  setVoiceCaption("system", "正在建立实时连接…");
+  voiceStatusLabel.textContent = t("voice.connectingSession");
+  setVoiceCaption("system", t("voice.connectingCaption"));
   autoCollapseHudIfMobile();
   updateHud();
   void openVoiceSocket({ isReconnect: preserveMute });
@@ -6370,13 +6473,13 @@ function handleVoiceProviderChange(nextId) {
   if (voiceWs && voiceWs.readyState === WebSocket.OPEN) {
     voice.interrupt();
     voiceDot.className = "warn";
-    voiceStatusLabel.textContent = `切换到 ${nextId}...`;
-    setVoiceCaption("system", "正在切换厂商并重连…");
+    voiceStatusLabel.textContent = t("voice.switchingProvider", { provider: nextId });
+    setVoiceCaption("system", t("voice.switchingCaption"));
     voiceWs.send(JSON.stringify({ type: "switch_provider", provider: nextId }));
   } else if (voiceActive && !voiceUserStopped && !sessionExpired) {
     startBuiltInVoice({ preserveMute: true });
   } else {
-    showToast(`默认语音厂商已切换为 ${nextId}`, 1600);
+    showToast(t("voice.switchedToast", { provider: nextId }), 1600);
   }
 }
 
@@ -6403,7 +6506,7 @@ voiceMuteBtn.addEventListener("click", () => {
 voiceCollapseBtn.addEventListener("click", () => {
   voiceStripCollapsed = !voiceStripCollapsed;
   voiceStrip.classList.toggle("collapsed", voiceStripCollapsed);
-  voiceCollapseBtn.textContent = voiceStripCollapsed ? "字幕" : "—";
+  voiceCollapseBtn.textContent = voiceStripCollapsed ? t("voice.collapseCaption") : "—";
 });
 voiceProviderSelect.addEventListener("change", () => handleVoiceProviderChange(voiceProviderSelect.value));
 voiceStripProvider.addEventListener("change", () => handleVoiceProviderChange(voiceStripProvider.value));
@@ -6495,17 +6598,14 @@ toolDrawerCtrl = createToolDrawerController({
     unloadGuardEnabled = Boolean(want);
     try { window.localStorage?.setItem(UNLOAD_GUARD_STORAGE_KEY, unloadGuardEnabled ? "1" : "0"); } catch {}
     updateShortcutGuardUi();
-    showToast(unloadGuardEnabled ? "已开启防误关 / 防误刷确认" : "已关闭防误关确认", 1800);
+    showToast(unloadGuardEnabled ? t("toast.unloadGuardOn") : t("toast.unloadGuardOff"), 1800);
   },
   setKeyboardLockEnabled: (want) => {
     keyboardLockEnabled = Boolean(want);
     try { window.localStorage?.setItem(KBD_LOCK_STORAGE_KEY, keyboardLockEnabled ? "1" : "0"); } catch {}
     syncKeyboardLock();
     updateShortcutGuardUi();
-    showToast(
-      keyboardLockEnabled ? "已开启全屏按键直通（全屏接管时自动生效）" : "已关闭全屏按键直通",
-      1800,
-    );
+    showToast(keyboardLockEnabled ? t("toast.kbdLockOn") : t("toast.kbdLockOff"), 1800);
   },
   onOpenShortcutPad: () => {
     if (lifecyclePhase !== "running") return;
@@ -6531,7 +6631,7 @@ toolDrawerCtrl = createToolDrawerController({
     if (voiceActive && !voiceStripCollapsed) {
       voiceStripCollapsed = true;
       voiceStrip.classList.add("collapsed");
-      voiceCollapseBtn.textContent = "字幕";
+      voiceCollapseBtn.textContent = t("voice.collapseCaption");
     }
   },
   onChatTabActivate: () => {
@@ -6718,7 +6818,11 @@ function attachFloatingDrag({
     el.style.top = "";
     persistAnchor(null);
     onPositionChange?.();
-    if (!silent) showToast(`已恢复${label}默认位置`, 1400);
+    if (!silent) {
+      const resolvedLabel = typeof label === "function" ? label() : label;
+      const msg = typeof t === "function" ? t("hud.dragReset", { label: resolvedLabel }) : `已恢复${resolvedLabel}默认位置`;
+      showToast(msg, 1400);
+    }
   }
 
   function isDragStartAllowed(target) {
@@ -6838,7 +6942,7 @@ hudDragCtrl = attachFloatingDrag({
   handleEl: document.getElementById("hudDragHandle"),
   dragRegionEl: hudEl,
   storageKey: "clouddive.hud.pos.v1",
-  label: "控制栏",
+  label: () => t("hud.dragLabelHud"),
   onPositionChange: () => positionTopCallouts(),
 });
 
@@ -6848,7 +6952,7 @@ voiceStripDragCtrl = attachFloatingDrag({
   handleEl: document.getElementById("voiceDragHandle"),
   dragRegionEl: document.getElementById("voiceStripHead"),
   storageKey: "clouddive.voiceStrip.pos.v1",
-  label: "语音条",
+  label: () => t("hud.dragLabelVoice"),
 });
 
 // Initial bootstrap
@@ -6900,7 +7004,7 @@ function updateBrowserBackendBadge(backend) {
   const isGh = runtimeBackend === "github";
   browserBackendBadge.textContent = isGh ? "GitHub" : "CNB";
   browserBackendBadge.classList.toggle("github", isGh);
-  browserBackendBadge.title = isGh ? "当前运行在 GitHub Codespaces 后端" : "当前运行在 CNB 后端";
+  browserBackendBadge.title = isGh ? t("browserBar.backendGithubTitle") : t("browserBar.backendCnbTitle");
 }
 
 function applyBrowserBarState(data) {
@@ -6919,13 +7023,13 @@ function applyBrowserBarState(data) {
     if (data.tabs.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = data.available === false ? "Chrome 未启动" : "无打开标签";
+      opt.textContent = data.available === false ? t("browserBar.chromeNotRunning") : t("browserBar.noOpenTabs");
       browserTabSelect.appendChild(opt);
     } else {
       data.tabs.forEach((tab, idx) => {
         const opt = document.createElement("option");
         opt.value = tab.id || String(idx);
-        const labelTitle = (tab.title || tab.url || `标签 ${idx + 1}`).replace(/\s+/g, " ").trim();
+        const labelTitle = (tab.title || tab.url || t("browserBar.tabFallback", { index: idx + 1 })).replace(/\s+/g, " ").trim();
         opt.textContent = `${idx + 1}/${data.tabs.length} · ${labelTitle.slice(0, 34)}`;
         opt.title = tab.url || labelTitle;
         if (tab.active || (data.activeId && tab.id === data.activeId)) {
@@ -6977,13 +7081,15 @@ function syncBrowserBarHud(controlsDisabled) {
     const anyBotWaiting = waitingCount > 0 || interactiveWaitingCount > 0;
     const botWaitingUser = control && anyBotWaiting;
     browserControlBtn.disabled = Boolean(controlsDisabled);
-    browserControlBtn.textContent = botWaitingUser ? "✓ 交还" : (control ? "交还" : "接管");
+    browserControlBtn.textContent = botWaitingUser
+      ? t("browserBar.controlDoneReturn")
+      : (control ? t("browserBar.controlReturn") : t("browserBar.controlTake"));
     browserControlBtn.className = botWaitingUser
       ? "bb-btn bb-control waiting-pulse"
       : (control ? "bb-btn bb-control active" : "bb-btn bb-control");
     browserControlBtn.title = botWaitingUser
-      ? "已完成操作，交还控制权给 AI"
-      : (control ? "点击交还控制权给 AI (Alt+Shift+R)" : "点击接管云端鼠标和键盘");
+      ? t("browserBar.controlTitleDone")
+      : (control ? t("browserBar.controlTitleReturn") : t("browserBar.controlTitleTake"));
   }
 }
 
@@ -7042,7 +7148,7 @@ async function runBrowserBarNav(payload) {
       return;
     }
     if (!resp.ok || data.ok === false) {
-      showToast(`浏览器操作失败：${data.error || `HTTP ${resp.status}`}`, 2600);
+      showToast(t("browserBar.opFailed", { error: localizeServerMessage(data.error || `HTTP ${resp.status}`) }), 2600);
       return;
     }
     if (data.browserState) {
@@ -7051,7 +7157,7 @@ async function runBrowserBarNav(payload) {
       browserUrlInput.value = data.url;
     }
   } catch (err) {
-    showToast(`浏览器操作失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+    showToast(t("browserBar.opFailed", { error: err instanceof Error ? err.message : String(err) }), 2400);
   } finally {
     browserBarBusy = false;
     syncBrowserBarHud(isLifecycleInactive() || lifecyclePhase === "saving");
@@ -7103,20 +7209,46 @@ browserResSelect?.addEventListener("change", async () => {
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
     if (!resp.ok || data.ok === false) {
-      showToast(`切换分辨率失败：${data.error || `HTTP ${resp.status}`}`, 2600);
+      showToast(t("settings.resFailed", { error: localizeServerMessage(data.error || `HTTP ${resp.status}`) }), 2600);
       syncBrowserBarHud(false);
       return;
     }
     if (data.width && data.height) applyDesktopResolution(data.width, data.height);
     toolDrawerCtrl?.applyResolutionMeta?.(data);
-    showToast(`分辨率已热切为 ${data.width}×${data.height}`, 1800);
+    showToast(t("settings.resHotDone", { width: data.width, height: data.height }), 1800);
   } catch (err) {
-    showToast(`切换分辨率失败：${err instanceof Error ? err.message : String(err)}`, 2400);
+    showToast(t("settings.resFailed", { error: err instanceof Error ? err.message : String(err) }), 2400);
   }
 });
 browserControlBtn?.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
   void setBrowserControl(!control);
+});
+
+function handleViewerLangToggle() {
+  const next = toggleViewerLang({ persist: true });
+  showToast(next === "zh" ? t("lang.switchedZh") : t("lang.switchedEn"), 1600);
+}
+langToggleBtn?.addEventListener("click", handleViewerLangToggle);
+browserLangBtn?.addEventListener("click", handleViewerLangToggle);
+
+onViewerLangChange(() => {
+  document.title = t("page.title");
+  syncLangToggleButtons();
+  refreshShortcutPresetLabels();
+  updateBrowserBackendBadge(runtimeBackend);
+  if (resBadgeEl) {
+    resBadgeEl.title = resolutionSwitchable
+      ? t("hud.resTitleSwitchable", { width: DESK_W, height: DESK_H })
+      : t("hud.resTitleFixed", { width: DESK_W, height: DESK_H });
+  }
+  if (voiceStripCollapsed && voiceCollapseBtn) {
+    voiceCollapseBtn.textContent = t("voice.collapseCaption");
+  }
+  if (liveInfo.providers.length > 0) populateVoiceProviders(liveInfo);
+  updateHud();
+  hudDragCtrl?.reflow?.();
+  voiceStripDragCtrl?.reflow?.();
 });
 
 function applyRuntimeMode(nextMode) {

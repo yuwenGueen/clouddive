@@ -373,7 +373,13 @@ exit 1
   assert.ok(compose.includes("CLOUDDIVE_DROP_PRIVILEGES"));
 
   const drawer = readFileSync(join(ROOT, "runtime", "viewer-drawer.mjs"), "utf8");
-  assert.ok(drawer.includes("安全模式") && drawer.includes("s.dropPrivileges") && drawer.includes("s.desktopUser"));
+  const viewerI18n = readFileSync(join(ROOT, "runtime", "viewer-i18n.mjs"), "utf8");
+  assert.ok(
+    drawer.includes('t("settings.stateSecurity")') &&
+      viewerI18n.includes("安全模式") &&
+      drawer.includes("s.dropPrivileges") &&
+      drawer.includes("s.desktopUser"),
+  );
 
   console.log("PASS test_privilege_drop.mjs (username validation, passwd lookup, setpriv --no-new-privs wrapping, env-policy secret stripping, /health+/status+/viewer/state metadata, shell/Dockerfile audit)");
 } finally {

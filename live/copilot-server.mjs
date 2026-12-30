@@ -95,6 +95,7 @@ export function createCopilotServer(options = {}) {
   if (options.wsUrl) overrides.wsUrl = String(options.wsUrl);
 
   const audioModule = readFileSync(join(LIVE_DIR, "../runtime/live-audio.mjs"));
+  const i18nModule = readFileSync(join(LIVE_DIR, "../runtime/viewer-i18n.mjs"));
   const indexHtml = readFileSync(join(LIVE_DIR, "index.html"), "utf8");
 
   async function callGateway(method, path, body) {
@@ -182,6 +183,11 @@ export function createCopilotServer(options = {}) {
     if (req.method === "GET" && url.pathname === "/live-audio.mjs") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" });
       res.end(audioModule);
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/viewer-i18n.mjs") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-store" });
+      res.end(i18nModule);
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/session-info") {

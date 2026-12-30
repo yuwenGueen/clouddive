@@ -835,6 +835,119 @@ def validate_resolution(raw, *, allow_empty=False, label="--resolution"):
     )
 
 
+DESKTOP_LANG_FORMAT_RE = re.compile(
+    r"^(?:(C|POSIX)(?:\.(?:UTF-8|utf8))?|([A-Za-z]{2,3})(?:[_-]([A-Za-z]{2,4}))?(?:\.([A-Za-z0-9-]+))?)$",
+    re.IGNORECASE,
+)
+DESKTOP_TZ_FORMAT_RE = re.compile(
+    r"^(?:UTC|GMT|PRC|Etc/UTC|Etc/GMT(?:[+-](?:1[0-4]|[0-9]))?|[A-Za-z][A-Za-z0-9_+-]{0,23}(?:/[A-Za-z0-9_+-]{1,32}){1,2})$"
+)
+_BARE_DESKTOP_LANG_MAP = {
+    "zh": "zh_CN.UTF-8",
+    "en": "en_US.UTF-8",
+    "ja": "ja_JP.UTF-8",
+    "ko": "ko_KR.UTF-8",
+    "fr": "fr_FR.UTF-8",
+    "de": "de_DE.UTF-8",
+    "es": "es_ES.UTF-8",
+}
+_SCRIPT_DESKTOP_LANG_MAP = {
+    "zh:hans": "zh_CN.UTF-8",
+    "zh:hant": "zh_TW.UTF-8",
+}
+
+
+def validate_desktop_lang(raw, *, allow_empty=False, label="--lang"):
+    """Validate CLOUDDIVE_LANG: 'auto', 'C.UTF-8', or locale such as zh_CN.UTF-8 / en_US.UTF-8 / zh-CN / en-US."""
+    val = str(raw if raw is not None else "").strip()
+    if not val:
+        if allow_empty:
+            return ""
+        raise CloudDiveError(f"{label} cannot be empty. Use 'auto' or a locale like zh_CN.UTF-8 / en_US.UTF-8.")
+    if val.lower() == "auto":
+        return "auto"
+    if len(val) > 32:
+        raise CloudDiveError(f"Invalid {label} '{val[:32]}': too long.")
+    m = DESKTOP_LANG_FORMAT_RE.fullmatch(val)
+    if not m:
+        raise CloudDiveError(
+            f"Invalid {label} '{val}'. Use 'auto' or a locale such as zh_CN.UTF-8, en_US.UTF-8, zh-CN, en-US."
+        )
+    if m.group(1):
+        return "C.UTF-8"
+    lang = m.group(2).lower()
+    region_or_script = m.group(3) or ""
+    if not region_or_script:
+        return _BARE_DESKTOP_LANG_MAP.get(lang, f"{lang}.UTF-8")
+    script_key = f"{lang}:{region_or_script.lower()}"
+    if script_key in _SCRIPT_DESKTOP_LANG_MAP:
+        return _SCRIPT_DESKTOP_LANG_MAP[script_key]
+    return f"{lang}_{region_or_script.upper()}.UTF-8"
+
+
+def validate_desktop_tz(raw, *, allow_empty=False, label="--tz"):
+    """Validate CLOUDDIVE_TZ: 'auto' or a valid IANA timezone such as Asia/Shanghai or UTC."""
+    val = str(raw if raw is not None else "").strip()
+    if not val:
+        if allow_empty:
+            return ""
+        raise CloudDiveError(f"{label} cannot be empty. Use 'auto' or an IANA timezone like Asia/Shanghai / UTC.")
+    if val.lower() == "auto":
+        return "auto"
+    if len(val) > 64 or ".." in val or not DESKTOP_TZ_FORMAT_RE.fullmatch(val):
+        raise CloudDiveError(
+            f"Invalid {label} '{val}'. Use 'auto' or a valid IANA timezone such as Asia/Shanghai or UTC."
+        )
+    try:
+        from zoneinfo import ZoneInfo  # Python 3.9+
+        ZoneInfo(val)
+    except ImportError:
+        pass
+    except Exception:
+        # Allow basic UTC/GMT/PRC even on minimal containers without tzdata
+        if val not in ("UTC", "GMT", "PRC"):
+            raise CloudDiveError(f"Unknown IANA timezone for {label}: '{val}'.")
+    return val
+
+
+def derive_default_live_lang(cfg, env=None, *, explicit_lang=None):
+    """Derive default Realtime Voice language without hardcoding Chinese for overseas/GitHub users.
+
+    Priority: explicit --lang (if non-auto) -> CLOUDDIVE_LIVE_LANG (if non-auto) ->
+              CLOUDDIVE_LANG (if non-auto) -> backend default (github -> en-US, cnb -> cmn-CN).
+    """
+    src_env = env if env is not None else (cfg.get("_env") if isinstance(cfg, dict) and cfg.get("_env") is not None else os.environ)
+    exp = str(explicit_lang or "").strip()
+    if exp and exp.lower() != "auto":
+        return exp
+    live_lang = str(src_env.get("CLOUDDIVE_LIVE_LANG") or (cfg.get("CLOUDDIVE_LIVE_LANG") if isinstance(cfg, dict) else "") or "").strip()
+    if live_lang and live_lang.lower() != "auto":
+        return live_lang
+    desk_lang = str(src_env.get("CLOUDDIVE_LANG") or (cfg.get("CLOUDDIVE_LANG") if isinstance(cfg, dict) else "") or "").strip().lower()
+    if desk_lang and desk_lang != "auto":
+        if desk_lang.startswith("zh"):
+            return "cmn-CN"
+        if desk_lang.startswith("en"):
+            return "en-US"
+        if desk_lang.startswith("ja"):
+            return "ja-JP"
+        if desk_lang.startswith("ko"):
+            return "ko-KR"
+        if desk_lang.startswith("fr"):
+            return "fr-FR"
+        if desk_lang.startswith("de"):
+            return "de-DE"
+        if desk_lang.startswith("es"):
+            return "es-ES"
+    backend = normalize_backend((cfg.get("CLOUDDIVE_BACKEND") if isinstance(cfg, dict) else None) or src_env.get("CLOUDDIVE_BACKEND") or DEFAULT_BACKEND)
+    if backend == "github":
+        return "en-US"
+    tz_val = str(src_env.get("CLOUDDIVE_TZ") or (cfg.get("CLOUDDIVE_TZ") if isinstance(cfg, dict) else "") or "").strip()
+    if tz_val and tz_val.lower() != "auto" and tz_val not in ("Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi", "PRC"):
+        return "en-US"
+    return "cmn-CN"
+
+
 def resolve_effective_spec(cfg, *, backend=None, cpus=None, machine=None, resolution=None):
     """Resolve effective cpus/machine/resolution using unified precedence:
     CLI flag > env > profile config.env > project config.env > root config.env > backend default.
@@ -3364,6 +3477,7 @@ def _finish_cnb_init(out, target, *, endpoint, env, token, api_token, archive_ke
 
 def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
             cnb_token=None, github_token=None, machine=None, location=None, cpus=None, resolution=None,
+            lang=None, tz=None,
             api_token=None, archive_key=None,
             generate_keys=False, force=False, interactive=False, persist_archive_key=False,
             skip_verify=False, quiet_stdout=False, create_repo=False, bot_name=None, owner=None,
@@ -3425,8 +3539,14 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
     )
     existing_cpus_raw = str(existing_cfg.get("CLOUDDIVE_CPUS") or "").strip()
     existing_res_raw = str(existing_cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
+    explicit_lang = validate_desktop_lang(lang, label="--lang") if (lang is not None and str(lang).strip() != "") else ""
+    explicit_tz = validate_desktop_tz(tz, label="--tz") if (tz is not None and str(tz).strip() != "") else ""
+    existing_lang_raw = str(existing_cfg.get("CLOUDDIVE_LANG") or "").strip()
+    existing_tz_raw = str(existing_cfg.get("CLOUDDIVE_TZ") or "").strip()
     final_cpus = explicit_cpus if explicit_cpus is not None else (validate_cpus(existing_cpus_raw, label="CLOUDDIVE_CPUS") if existing_cpus_raw else None)
     final_resolution = explicit_resolution or (validate_resolution(existing_res_raw, label="CLOUDDIVE_RESOLUTION") if existing_res_raw else "")
+    final_lang = explicit_lang or (validate_desktop_lang(existing_lang_raw, label="CLOUDDIVE_LANG") if existing_lang_raw else "")
+    final_tz = explicit_tz or (validate_desktop_tz(existing_tz_raw, label="CLOUDDIVE_TZ") if existing_tz_raw else "")
     existing_machine = str(existing_cfg.get("CLOUDDIVE_GITHUB_MACHINE") or "").strip()
     if explicit_machine:
         final_machine = explicit_machine
@@ -4007,6 +4127,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 state_tag=final_tag,
                 cpus=prov_spec["cpus"],
                 resolution=prov_spec["resolution"] or None,
+                lang=final_lang or None,
+                tz=final_tz or None,
                 profile_name=effective_bot_name or identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -4027,6 +4149,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 port=final_port,
                 state_tag=final_tag,
                 resolution=prov_spec["resolution"] or None,
+                lang=final_lang or None,
+                tz=final_tz or None,
                 profile_name=effective_bot_name or identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -4075,6 +4199,10 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         config_lines.append(f"CLOUDDIVE_CPUS={final_cpus}")
     if final_resolution:
         config_lines.append(f"CLOUDDIVE_RESOLUTION={final_resolution}")
+    if final_lang:
+        config_lines.append(f"CLOUDDIVE_LANG={final_lang}")
+    if final_tz:
+        config_lines.append(f"CLOUDDIVE_TZ={final_tz}")
     if existing_cfg.get("CLOUDDIVE_IMAGE"):
         config_lines.append(f"CLOUDDIVE_IMAGE={existing_cfg['CLOUDDIVE_IMAGE'].strip()}")
     persisted_bot_mode_raw = existing_cfg.get("CLOUDDIVE_BOT_MODE") or ""
@@ -4172,6 +4300,10 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
             out["cpusHint"] = hint
     if final_resolution:
         out["resolution"] = final_resolution
+    if final_lang:
+        out["lang"] = final_lang
+    if final_tz:
+        out["tz"] = final_tz
     if final_backend == "github":
         if final_machine:
             out["machine"] = final_machine
@@ -5174,11 +5306,13 @@ def _build_fallback_cnb_web_trigger_inputs():
             inputs:
               CLOUDDIVE_LANG:
                 name: 桌面与浏览器语言
-                description: 透传至 Linux 桌面 locale 与 Chrome 启动语言
+                description: 透传至 Linux 桌面 locale 与 Chrome 启动语言（auto 在 CNB 默认简体中文、海外后端默认英文，开机后保持稳定）
                 required: false
                 type: select
-                default: "zh_CN.UTF-8"
+                default: "auto"
                 options:
+                  - name: auto（自动：CNB 默认简体中文 / 海外默认 English）
+                    value: "auto"
                   - name: 简体中文 (zh_CN.UTF-8)
                     value: "zh_CN.UTF-8"
                   - name: English (en_US.UTF-8)
@@ -5191,12 +5325,14 @@ def _build_fallback_cnb_web_trigger_inputs():
                     value: "ko_KR.UTF-8"
               CLOUDDIVE_TZ:
                 name: 时区（IANA）
-                description: 桌面系统与 Chrome 使用的时区
+                description: 桌面系统与 Chrome 使用的时区（auto 在 CNB 默认 Asia/Shanghai、海外后端默认 UTC，开机后保持稳定）
                 required: false
                 type: select
-                default: "Asia/Shanghai"
+                default: "auto"
                 options:
-                  - name: Asia/Shanghai（默认）
+                  - name: auto（自动：CNB 默认 Asia/Shanghai / 海外默认 UTC）
+                    value: "auto"
+                  - name: Asia/Shanghai
                     value: "Asia/Shanghai"
                   - name: UTC
                     value: "UTC"
@@ -5533,8 +5669,8 @@ def _find_cnb_vscode_item_section(lines, key):
     return None
 
 
-def patch_cnb_yaml_spec(raw_yaml, *, cpus=None, resolution=None):
-    """Losslessly update runner.cpus and/or env.CLOUDDIVE_RESOLUTION under `$ -> vscode[0]`.
+def patch_cnb_yaml_spec(raw_yaml, *, cpus=None, resolution=None, lang=None, tz=None):
+    """Losslessly update runner.cpus and/or env.CLOUDDIVE_RESOLUTION/LANG/TZ under `$ -> vscode[0]`.
 
     Preserves all comments, blank lines, ordering, and user-defined fields.
     Raises CloudDiveError when required YAML anchors are missing instead of overwriting the file.
@@ -5542,7 +5678,9 @@ def patch_cnb_yaml_spec(raw_yaml, *, cpus=None, resolution=None):
     """
     want_cpus = validate_cpus(cpus, label="--cpus") if cpus is not None else None
     want_res = validate_resolution(resolution, label="--resolution") if resolution is not None else None
-    if want_cpus is None and want_res is None:
+    want_lang = validate_desktop_lang(lang, label="--lang") if (lang is not None and str(lang).strip() != "") else None
+    want_tz = validate_desktop_tz(tz, label="--tz") if (tz is not None and str(tz).strip() != "") else None
+    if want_cpus is None and want_res is None and want_lang is None and want_tz is None:
         return raw_yaml, []
 
     default_eol = "\r\n" if "\r\n" in raw_yaml else "\n"
@@ -5611,6 +5749,24 @@ def patch_cnb_yaml_spec(raw_yaml, *, cpus=None, resolution=None):
             skip_if_missing_default=(want_res == DEFAULT_RESOLUTION),
         ):
             changes.append("resolution")
+
+    if want_lang is not None:
+        if _upsert_mapping_key(
+            "env",
+            "CLOUDDIVE_LANG",
+            f'"{want_lang}"',
+            raw_compare=want_lang,
+        ):
+            changes.append("lang")
+
+    if want_tz is not None:
+        if _upsert_mapping_key(
+            "env",
+            "CLOUDDIVE_TZ",
+            f'"{want_tz}"',
+            raw_compare=want_tz,
+        ):
+            changes.append("tz")
 
     if not changes:
         return raw_yaml, []
@@ -6774,6 +6930,8 @@ def render_cnb_bootstrap_yaml(
     state_tag=DEFAULT_STATE_TAG,
     cpus=None,
     resolution=None,
+    lang=None,
+    tz=None,
     env=None,
     repo_root=None,
 ):
@@ -6784,6 +6942,8 @@ def render_cnb_bootstrap_yaml(
     clean_tag = _validate_single_line(state_tag, "state_tag")
     clean_cpus = validate_cpus(cpus, allow_empty=True, label="--cpus")
     clean_res = validate_resolution(resolution, allow_empty=True, label="--resolution")
+    clean_lang = validate_desktop_lang(lang, allow_empty=True, label="--lang")
+    clean_tz = validate_desktop_tz(tz, allow_empty=True, label="--tz")
 
     tpl_path = REPO_ROOT / "template" / ".cnb.yml"
     raw = tpl_path.read_text("utf-8") if tpl_path.is_file() else _FALLBACK_CNB_YML_TEMPLATE
@@ -6817,11 +6977,13 @@ def render_cnb_bootstrap_yaml(
         rendered,
         flags=re.MULTILINE,
     )
-    if clean_cpus is not None or (clean_res and clean_res != DEFAULT_RESOLUTION):
+    if clean_cpus is not None or (clean_res and clean_res != DEFAULT_RESOLUTION) or clean_lang or clean_tz:
         rendered, _ = patch_cnb_yaml_spec(
             rendered,
             cpus=clean_cpus,
             resolution=(clean_res if (clean_res and clean_res != DEFAULT_RESOLUTION) else None),
+            lang=clean_lang or None,
+            tz=clean_tz or None,
         )
     if not rendered.endswith("\n"):
         rendered += "\n"
@@ -7003,6 +7165,8 @@ def render_github_devcontainer_json(
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
     resolution=None,
+    lang=None,
+    tz=None,
     env=None,
     repo_root=None,
 ):
@@ -7011,6 +7175,8 @@ def render_github_devcontainer_json(
     clean_port = _validate_single_line(port, "port")
     clean_tag = _validate_single_line(state_tag, "state_tag")
     clean_res = validate_resolution(resolution, allow_empty=True, label="--resolution")
+    clean_lang = validate_desktop_lang(lang, allow_empty=True, label="--lang")
+    clean_tz = validate_desktop_tz(tz, allow_empty=True, label="--tz")
     try:
         port_int = int(clean_port)
     except ValueError:
@@ -7043,6 +7209,10 @@ def render_github_devcontainer_json(
     cenv["CLOUDDIVE_STATE_TAG"] = clean_tag
     if clean_res and clean_res != DEFAULT_RESOLUTION:
         cenv["CLOUDDIVE_RESOLUTION"] = clean_res
+    if clean_lang:
+        cenv["CLOUDDIVE_LANG"] = clean_lang
+    if clean_tz:
+        cenv["CLOUDDIVE_TZ"] = clean_tz
     data["containerEnv"] = cenv
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
@@ -8047,6 +8217,8 @@ def provision_cnb_private_repo(
     state_tag=DEFAULT_STATE_TAG,
     cpus=None,
     resolution=None,
+    lang=None,
+    tz=None,
     profile_name="",
     avoid_collision=False,
     local_used_repos=None,
@@ -8234,6 +8406,8 @@ def provision_cnb_private_repo(
             state_tag=state_tag,
             cpus=cpus,
             resolution=resolution,
+            lang=lang,
+            tz=tz,
             env=env,
         )
         web_trigger_yml = render_cnb_web_trigger_yml(image=image, env=env)
@@ -8306,6 +8480,8 @@ def provision_github_private_repo(
     port=DEFAULT_PORT,
     state_tag=DEFAULT_STATE_TAG,
     resolution=None,
+    lang=None,
+    tz=None,
     profile_name="",
     avoid_collision=False,
     local_used_repos=None,
@@ -8327,6 +8503,7 @@ def provision_github_private_repo(
 
     actual_slug = None
     repo_created = False
+    reused_empty_repo = False
     verified_new_private_repo = False
     repo_info = {}
     auth_login = None
@@ -8510,6 +8687,8 @@ def provision_github_private_repo(
             port=port,
             state_tag=state_tag,
             resolution=resolution,
+            lang=lang,
+            tz=tz,
             env=env,
         )
         put_payload = {
@@ -9402,6 +9581,8 @@ def op_profile_init(
     location=None,
     cpus=None,
     resolution=None,
+    lang=None,
+    tz=None,
     api_token=None,
     archive_key=None,
     generate_keys=False,
@@ -9666,6 +9847,24 @@ def op_profile_init(
         or str(root_cfg.get("CLOUDDIVE_RESOLUTION") or "").strip()
     )
     eff_prov_res = validate_resolution(eff_res_raw, allow_empty=True, label="CLOUDDIVE_RESOLUTION")
+    explicit_lang = validate_desktop_lang(lang, label="--lang") if (lang is not None and str(lang).strip() != "") else ""
+    explicit_tz = validate_desktop_tz(tz, label="--tz") if (tz is not None and str(tz).strip() != "") else ""
+    eff_lang_raw = (
+        explicit_lang
+        or str(env.get("CLOUDDIVE_LANG") or "").strip()
+        or str(existing_profile_cfg.get("CLOUDDIVE_LANG") or "").strip()
+        or str(project_cfg.get("CLOUDDIVE_LANG") or "").strip()
+        or str(root_cfg.get("CLOUDDIVE_LANG") or "").strip()
+    )
+    eff_prov_lang = validate_desktop_lang(eff_lang_raw, allow_empty=True, label="CLOUDDIVE_LANG")
+    eff_tz_raw = (
+        explicit_tz
+        or str(env.get("CLOUDDIVE_TZ") or "").strip()
+        or str(existing_profile_cfg.get("CLOUDDIVE_TZ") or "").strip()
+        or str(project_cfg.get("CLOUDDIVE_TZ") or "").strip()
+        or str(root_cfg.get("CLOUDDIVE_TZ") or "").strip()
+    )
+    eff_prov_tz = validate_desktop_tz(eff_tz_raw, allow_empty=True, label="CLOUDDIVE_TZ")
     eff_machine = (
         machine
         or existing_profile_cfg.get("CLOUDDIVE_GITHUB_MACHINE")
@@ -9761,6 +9960,8 @@ def op_profile_init(
                 state_tag=eff_tag,
                 cpus=eff_prov_cpus,
                 resolution=eff_prov_res or None,
+                lang=eff_prov_lang or None,
+                tz=eff_prov_tz or None,
                 profile_name=identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -9780,6 +9981,8 @@ def op_profile_init(
                 port=eff_port,
                 state_tag=eff_tag,
                 resolution=eff_prov_res or None,
+                lang=eff_prov_lang or None,
+                tz=eff_prov_tz or None,
                 profile_name=identity,
                 avoid_collision=avoid_collision,
                 local_used_repos=local_used,
@@ -9915,6 +10118,8 @@ def op_profile_init(
         location=eff_location,
         cpus=explicit_cpus,
         resolution=explicit_resolution or None,
+        lang=explicit_lang or None,
+        tz=explicit_tz or None,
         api_token=init_api_token,
         archive_key=init_archive_key,
         generate_keys=need_fresh_keys,
@@ -11880,6 +12085,8 @@ def cmd_init(cfg, args):
             location=args.location,
             cpus=getattr(args, "cpus", None),
             resolution=getattr(args, "resolution", None),
+            lang=getattr(args, "lang", None),
+            tz=getattr(args, "tz", None),
             api_token=args.api_token,
             archive_key=args.archive_key,
             generate_keys=args.generate_keys,
@@ -11918,6 +12125,8 @@ def cmd_init(cfg, args):
         location=args.location,
         cpus=getattr(args, "cpus", None),
         resolution=getattr(args, "resolution", None),
+        lang=getattr(args, "lang", None),
+        tz=getattr(args, "tz", None),
         api_token=args.api_token,
         archive_key=args.archive_key,
         generate_keys=args.generate_keys,
@@ -11961,6 +12170,10 @@ def cmd_init(cfg, args):
             print(f"  CPU Note:     {out['cpusHint']}")
         if out.get("resolution"):
             print(f"  Resolution:   {out['resolution']}")
+        if out.get("lang"):
+            print(f"  Locale:       {out['lang']}")
+        if out.get("tz"):
+            print(f"  Timezone:     {out['tz']}")
         print(f"  Config file:  {out['configFile']}")
         print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
         if out.get("backend") == "cnb" and out.get("secretsSyncNote"):
@@ -13028,7 +13241,7 @@ def cmd_live(cfg, args):
             env[k] = v
 
     effective_provider = (args.provider or env.get("CLOUDDIVE_LIVE_PROVIDER") or "auto").strip().lower()
-    effective_lang = (args.lang or env.get("CLOUDDIVE_LIVE_LANG") or "cmn-CN").strip()
+    effective_lang = derive_default_live_lang(cfg, env, explicit_lang=args.lang)
     effective_fps = str(args.fps) if args.fps is not None else str(env.get("CLOUDDIVE_LIVE_FPS") or "0.5").strip()
 
     env.update({
@@ -13329,6 +13542,10 @@ def _print_profile_init_result(out):
         print(f"  CPU Note:     {out['cpusHint']}")
     if out.get("resolution"):
         print(f"  Resolution:   {out['resolution']}")
+    if out.get("lang"):
+        print(f"  Locale:       {out['lang']}")
+    if out.get("tz"):
+        print(f"  Timezone:     {out['tz']}")
     print(f"  Config file:  {out['configFile']}")
     print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
     if out.get("backend") == "cnb" and out.get("secretsSyncNote"):
@@ -13390,6 +13607,8 @@ def cmd_profile_init(cfg, args):
         location=args.location,
         cpus=getattr(args, "cpus", None),
         resolution=getattr(args, "resolution", None),
+        lang=getattr(args, "lang", None),
+        tz=getattr(args, "tz", None),
         api_token=args.api_token,
         archive_key=args.archive_key,
         generate_keys=args.generate_keys,
@@ -13769,6 +13988,8 @@ def build_parser():
     p_init.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
     p_init.add_argument("--cpus", default=None, help="Default CPU core count (positive integer, e.g. 2, 4, 8, 16; persisted as CLOUDDIVE_CPUS)")
     p_init.add_argument("--resolution", default=None, help="Default desktop resolution: default (1920x1080), auto, or even WxH (640..3840 x 480..2160; persisted as CLOUDDIVE_RESOLUTION)")
+    p_init.add_argument("--lang", default=None, help="Desktop & Chrome locale: auto (CNB->zh_CN.UTF-8, GitHub->en_US.UTF-8) or explicit e.g. zh_CN.UTF-8 / en_US.UTF-8 (persisted as CLOUDDIVE_LANG)")
+    p_init.add_argument("--tz", default=None, help="Desktop & Chrome IANA timezone: auto (CNB->Asia/Shanghai, GitHub->UTC) or explicit e.g. Asia/Shanghai / UTC (persisted as CLOUDDIVE_TZ)")
     p_init.add_argument("--api-token", default=None)
     p_init.add_argument("--archive-key", default=None)
     p_init.add_argument("--generate-keys", action="store_true", help="Generate random API token and archive encryption key")
@@ -13867,6 +14088,8 @@ def build_parser():
     p_pr_in.add_argument("--location", default=None, help="Default GitHub Codespaces region (e.g. SoutheastAsia, WestUs2)")
     p_pr_in.add_argument("--cpus", default=None, help="Default CPU core count for this profile (positive integer, e.g. 2, 4, 8, 16)")
     p_pr_in.add_argument("--resolution", default=None, help="Default desktop resolution for this profile: default (1920x1080), auto, or even WxH (640..3840 x 480..2160)")
+    p_pr_in.add_argument("--lang", default=None, help="Desktop & Chrome locale for this profile: auto or explicit e.g. zh_CN.UTF-8 / en_US.UTF-8")
+    p_pr_in.add_argument("--tz", default=None, help="Desktop & Chrome IANA timezone for this profile: auto or explicit e.g. Asia/Shanghai / UTC")
     p_pr_in.add_argument("--api-token", default=None)
     p_pr_in.add_argument("--archive-key", default=None)
     p_pr_in.add_argument("--generate-keys", action="store_true", help="Generate dedicated random API token and archive encryption key")
@@ -14139,7 +14362,7 @@ def build_parser():
     p_lv.add_argument("--provider", choices=["auto", "qwen", "glm", "gemini", "openai", "custom"], default=None, help="Realtime provider (default: configured CLOUDDIVE_LIVE_PROVIDER or auto-detect)")
     p_lv.add_argument("--model", default="", help="Override realtime model name (defaults to selected provider's recommended model)")
     p_lv.add_argument("--voice", default="", help="Override preset voice name")
-    p_lv.add_argument("--lang", default=None, help="Spoken language code (default: configured CLOUDDIVE_LIVE_LANG or cmn-CN)")
+    p_lv.add_argument("--lang", default=None, help="Spoken language code (default: auto from CLOUDDIVE_LIVE_LANG / CLOUDDIVE_LANG / backend)")
     p_lv.add_argument("--ws-url", dest="ws_url", default="", help="Custom OpenAI-Realtime-compatible WebSocket URL (for --provider custom)")
     p_lv.add_argument("--api-key", dest="api_key", default="", help="Temporary API key for the selected provider (never printed)")
     p_lv.add_argument("--fps", type=float, default=None, help="Vision frame rate sent to realtime model (0.25..2; default: 0.5)")

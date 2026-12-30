@@ -442,7 +442,7 @@ export function buildPrivilegeDropCommand(command, args = [], privSpec = null) {
 
 export function validateTimezone(raw) {
   const val = String(raw ?? "").trim();
-  if (!val) {
+  if (!val || val.toLowerCase() === "auto") {
     return { timezone: "", valid: true, warning: null };
   }
   if (val.length > 64 || val.includes("..") || !TZ_FORMAT_RE.test(val)) {
@@ -466,7 +466,7 @@ export function validateTimezone(raw) {
 
 export function parseLangConfig(raw) {
   const val = String(raw ?? "").trim();
-  if (!val) {
+  if (!val || val.toLowerCase() === "auto") {
     return { desktopLang: "", chromeLang: "", language: "", valid: true, warning: null };
   }
   if (val.length > 32) {
@@ -645,6 +645,18 @@ function resolveEffectiveLang(configured, useChinese) {
   };
 }
 
+function deriveDefaultLiveVoiceLang(effectiveDesktopLang, preferChinese) {
+  const norm = String(effectiveDesktopLang || "").trim().toLowerCase();
+  if (norm.startsWith("zh")) return "cmn-CN";
+  if (norm.startsWith("en")) return "en-US";
+  if (norm.startsWith("ja")) return "ja-JP";
+  if (norm.startsWith("ko")) return "ko-KR";
+  if (norm.startsWith("fr")) return "fr-FR";
+  if (norm.startsWith("de")) return "de-DE";
+  if (norm.startsWith("es")) return "es-ES";
+  return preferChinese ? "cmn-CN" : "en-US";
+}
+
 export function resolveDesktopEnv(env = process.env) {
   const src = env || {};
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
@@ -653,9 +665,18 @@ export function resolveDesktopEnv(env = process.env) {
   const displayBackendInfo = parseDisplayBackend(src.CLOUDDIVE_DISPLAY_BACKEND);
   const audioEnabled = parseAudioEnabledFlag(src.CLOUDDIVE_AUDIO);
   const privilegeSpec = resolvePrivilegeSpec(src);
-  const rawTz = String(src.CLOUDDIVE_TZ ?? "").trim() || String(src.TZ ?? "").trim();
+  const rawCloudTz = String(src.CLOUDDIVE_TZ ?? "").trim();
+  const cloudTzIsAuto = rawCloudTz.toLowerCase() === "auto";
+  const rawHostTz = String(src.TZ ?? "").trim();
+  const rawTz = cloudTzIsAuto ? rawHostTz : (rawCloudTz || rawHostTz);
   const tzInfo = validateTimezone(rawTz);
-  const langInfo = parseLangConfig(src.CLOUDDIVE_LANG);
+  const tzMode = !cloudTzIsAuto && rawCloudTz && tzInfo.valid && tzInfo.timezone ? "explicit" : "auto";
+  const rawCloudLang = String(src.CLOUDDIVE_LANG ?? "").trim();
+  const langInfo = parseLangConfig(rawCloudLang);
+  const langMode =
+    rawCloudLang && rawCloudLang.toLowerCase() !== "auto" && langInfo.valid && langInfo.desktopLang
+      ? "explicit"
+      : "auto";
   const proxyInfo = parseProxyConfig(src.CLOUDDIVE_PROXY);
   const startUrlInfo = validateStartUrl(src.CLOUDDIVE_START_URL);
   const idleTimeoutMs = resolveIdleTimeoutMs(src);
@@ -665,10 +686,21 @@ export function resolveDesktopEnv(env = process.env) {
     if (item.warning) warnings.push(item.warning);
   }
 
-  const codespaces = src.CODESPACES === "true" || Boolean(src.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN);
-  const cnb = Boolean(src.CNB_BUILD_ID || src.CNB_REPO_SLUG || src.CNB_WORKSPACE || src.CNB_VSCODE_PROXY_URI);
+  const backendRaw = String(src.CLOUDDIVE_BACKEND ?? "").trim().toLowerCase();
+  const isGithubBackend = backendRaw === "github";
+  const isCnbBackend = backendRaw === "cnb";
+  const codespaces = isGithubBackend || src.CODESPACES === "true" || Boolean(src.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN);
+  const cnb = isCnbBackend || Boolean(src.CNB_BUILD_ID || src.CNB_REPO_SLUG || src.CNB_WORKSPACE || src.CNB_VSCODE_PROXY_URI);
   const preferBaidu = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
-  const preferChinese = !codespaces && (cnb || tzInfo.timezone === "Asia/Shanghai");
+  const preferChinese = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
+  const effectiveTimezone =
+    tzMode === "explicit"
+      ? tzInfo.timezone
+      : (codespaces
+          ? (tzInfo.timezone && !CHINA_TIMEZONES.has(tzInfo.timezone) ? tzInfo.timezone : "UTC")
+          : (tzInfo.timezone || (preferChinese ? "Asia/Shanghai" : "UTC")));
+  const effectiveLangs = resolveEffectiveLang(langInfo, preferChinese);
+  const defaultLiveLang = deriveDefaultLiveVoiceLang(effectiveLangs.effectiveDesktopLang, preferChinese);
   let searchEngineMode = String(src.CLOUDDIVE_SEARCH_ENGINE ?? "").trim().toLowerCase() || "auto";
   if (searchEngineMode !== "auto" && !Object.hasOwn(SEARCH_PROVIDERS, searchEngineMode)) {
     warnings.push("Invalid CLOUDDIVE_SEARCH_ENGINE value, defaulting to auto.");
@@ -694,10 +726,14 @@ export function resolveDesktopEnv(env = process.env) {
     allowSudo: privilegeSpec.allowSudo,
     privilegeSpec,
     timezone: tzInfo.timezone,
+    effectiveTimezone,
+    tzMode,
     desktopLang: langInfo.desktopLang,
     chromeLang: langInfo.chromeLang,
     language: langInfo.language,
-    ...resolveEffectiveLang(langInfo, preferChinese),
+    langMode,
+    ...effectiveLangs,
+    defaultLiveLang,
     searchEngineMode,
     searchEngine: searchEngineMode === "auto" ? (preferBaidu ? "baidu" : "google") : searchEngineMode,
     chromeTranslate,
@@ -721,7 +757,10 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     desktopUser: String(resolved.desktopUser || "root"),
     audioEnabled: Boolean(resolved.audioEnabled),
     timezone: resolved.timezone || "",
+    effectiveTimezone: resolved.effectiveTimezone || resolved.timezone || "UTC",
+    tzMode: resolved.tzMode || "auto",
     lang: resolved.effectiveDesktopLang || resolved.desktopLang || fallbackLang || "C.UTF-8",
+    langMode: resolved.langMode || "auto",
     chromeLang: resolved.effectiveChromeLang || resolved.chromeLang || "",
     searchEngine: resolved.searchEngine,
     chromeTranslate: Boolean(resolved.chromeTranslate),
@@ -842,7 +881,10 @@ function runCli(argv) {
       ["DESK_USER", resolved.desktopUserTarget || DEFAULT_DESKTOP_USER],
       ["DESK_ALLOW_SUDO", resolved.allowSudo ? "1" : "0"],
       ["DESK_TZ", resolved.timezone],
+      ["DESK_EFFECTIVE_TZ", resolved.effectiveTimezone || resolved.timezone || ""],
+      ["DESK_TZ_MODE", resolved.tzMode || "auto"],
       ["DESK_LANG", resolved.desktopLang],
+      ["DESK_LANG_MODE", resolved.langMode || "auto"],
       ["DESK_CHROME_LANG", resolved.chromeLang],
       ["DESK_LANGUAGE", resolved.language],
       ["DESK_EFFECTIVE_LANG", resolved.effectiveDesktopLang],

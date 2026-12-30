@@ -1,3 +1,5 @@
+import { getViewerLang, localizeProviderLabel, localizeServerMessage, onViewerLangChange, t, toLocaleForLang } from "./viewer-i18n.mjs";
+
 // Shared by the embedded viewer and localhost copilot. On Mac, prefer the
 // built-in mic and skip iPhone Continuity mics; when an origin is still in
 // "prompt" state with hidden device labels, trigger the normal permission
@@ -221,20 +223,19 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
   }
   function needPermission() {
     waiting = true;
-    report("未开麦");
+    report("off");
     const denied = permission?.state === "denied";
-    hint.textContent = (denied ? "未开麦，麦克风权限已被阻止。" : "未开麦，需要授予麦克风权限才能语音对话。") +
-      (chrome ? "复制设置地址，在 Chrome 地址栏粘贴并回车，将麦克风改成「允许」，再返回本页。" :
-        "请在浏览器的网站设置中允许麦克风，返回后自动重试。");
+    hint.textContent = (denied ? t("voice.micDenied") : t("voice.micNeedGrant")) +
+      (chrome ? t("voice.micChromeHint") : t("voice.micOtherHint"));
     settings.hidden = !chrome;
   }
   settings.onclick = async () => {
     const url = "chrome://settings/content/siteDetails?site=" + encodeURIComponent(location.origin);
     try {
       await navigator.clipboard.writeText(url);
-      settings.textContent = "已复制";
+      settings.textContent = t("voice.micCopied");
     } catch {
-      hint.textContent = "请将以下地址粘贴到 Chrome 地址栏并回车，再将麦克风改为「允许」：" + url;
+      hint.textContent = t("voice.micPasteUrl", { url });
     }
   };
   function retryIfAllowed() {
@@ -280,7 +281,7 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
     if (!enabled || !stream || !pcm.length) return;
     const track = stream.getAudioTracks()[0];
     if (!track || track.muted || track.readyState !== "live" || !track.enabled) return;
-    report("聆听中");
+    report("listening");
     const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
     send(btoa(String.fromCharCode(...bytes)));
   }
@@ -288,8 +289,8 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
     enabled = true;
     waiting = false;
     settings.hidden = true;
-    settings.textContent = "复制设置地址";
-    report("正在检测麦克风");
+    settings.textContent = t("voice.micCopySettings");
+    report("detecting");
     release();
     const epoch = generation;
     hint.textContent = "";
@@ -302,13 +303,13 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
     });
     const populateDevices = (devices) => {
       const res = microphoneOptions(devices, mac, saved);
-      select.replaceChildren(new Option(mac ? "请选择麦克风" : "系统默认麦克风", ""));
+      select.replaceChildren(new Option(mac ? t("voice.micSelect") : t("voice.micSystemDefault"), ""));
       for (const item of res.inputs) select.add(new Option(item.label, item.deviceId));
       select.value = res.id;
       return res;
     };
     try {
-      if (!ctx || !media?.getUserMedia) throw new Error("此浏览器不支持麦克风");
+      if (!ctx || !media?.getUserMedia) throw new Error(t("voice.micUnsupported"));
       if (!permission && permissionReady) await permissionReady;
       if (epoch !== generation) return;
       if (permission?.state === "denied") return needPermission();
@@ -320,16 +321,16 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
 
       if (mac && !id) {
         if (inputs.length) {
-          report("未开麦");
-          hint.textContent = "未开麦，请从列表中选择本机麦克风。";
+          report("off");
+          hint.textContent = t("voice.micChooseLocal");
           return;
         }
         if (permission?.state === "granted") {
-          report("未开麦");
-          hint.textContent = "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
+          report("off");
+          hint.textContent = t("voice.micMacNotFound");
           return;
         }
-        report("正在请求麦克风权限");
+        report("requesting");
         input = await media.getUserMedia({ video: false, audio: audioConstraints() });
         if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
         list = await media.enumerateDevices();
@@ -346,10 +347,8 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
           }
         } else if (initialIsPhone) {
           input.getTracks().forEach(t => t.stop());
-          report("未开麦");
-          hint.textContent = inputs.length
-            ? "未开麦，已避开 iPhone 麦克风，请从列表中选择本机麦克风。"
-            : "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
+          report("off");
+          hint.textContent = inputs.length ? t("voice.micAvoidIphone") : t("voice.micMacNotFound");
           return;
         } else if (inputs.length) {
           if (initialId && inputs.some(item => item.deviceId === initialId)) {
@@ -357,19 +356,19 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
             select.value = id;
           } else {
             input.getTracks().forEach(t => t.stop());
-            report("未开麦");
-            hint.textContent = "未开麦，请从列表中选择本机麦克风。";
+            report("off");
+            hint.textContent = t("voice.micChooseLocal");
             return;
           }
         } else {
           input.getTracks().forEach(t => t.stop());
-          report("未开麦");
-          hint.textContent = "未开麦，找不到本机麦克风。请检查 Mac 系统设置中的「隐私与安全性 → 麦克风」，然后刷新。";
+          report("off");
+          hint.textContent = t("voice.micMacNotFound");
           return;
         }
       }
 
-      report("正在开麦");
+      report("opening");
       if (!input) {
         input = await media.getUserMedia({ video: false, audio: audioConstraints(id) });
         if (epoch !== generation) { input.getTracks().forEach(t => t.stop()); return; }
@@ -383,15 +382,15 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
       }
       stream = input;
       const track = stream.getAudioTracks()[0];
-      if (!track) throw new Error("未检测到麦克风音轨");
+      if (!track) throw new Error(t("voice.micNoTrack"));
       const actual = track.getSettings?.().deviceId;
-      if (mac && (phone.test(track.label) || (actual && id && actual !== id))) throw new Error("麦克风与选择不符，已停止");
-      track.onmute = () => { if (epoch === generation) report("麦克风暂停"); };
+      if (mac && (phone.test(track.label) || (actual && id && actual !== id))) throw new Error(t("voice.micMismatch"));
+      track.onmute = () => { if (epoch === generation) report("paused"); };
       track.onended = () => {
         if (epoch !== generation) return;
         release();
-        report("未开麦");
-        hint.textContent = "麦克风已断开，请重新选择";
+        report("off");
+        hint.textContent = t("voice.micDisconnected");
       };
       if (ctx.audioWorklet && typeof AudioWorkletNode === "function") {
         try {
@@ -421,9 +420,8 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
       if (epoch !== generation) return;
       release();
       if (error.name === "NotAllowedError" && permission?.state !== "granted") return needPermission();
-      report("未开麦");
-      hint.textContent = error.name === "NotReadableError" ? "未开麦，设备正忙或不可用。请检查设备后刷新。" :
-        "未开麦，请检查浏览器和系统麦克风权限后刷新。可继续输入文字。";
+      report("off");
+      hint.textContent = error.name === "NotReadableError" ? t("voice.micBusy") : t("voice.micCheckPerms");
     }
   }
   select.onchange = () => {
@@ -445,7 +443,7 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
       release();
       settings.hidden = true;
       hint.textContent = "";
-      report("未开麦");
+      report("off");
     },
     play(data, hz) { unlock(); if (ctx) playback.play(ctx, data, hz); },
     interrupt() { playback.stop(); },
@@ -458,9 +456,25 @@ export function createVoiceAudio({ select, refresh, hint, send, onInput }) {
 export function createVoiceSession({ socket, status, indicator, local = false }) {
   const resume = document.getElementById("voiceResume");
   const task = document.getElementById("voiceTask");
-  let state = "off", muted = false, label = "", voiced = 0, capturing = false;
+  let state = "off", muted = false, rawProviderId = "", rawProviderLabel = "", visionSuspended = false, voiced = 0, capturing = false;
   const pending = [];
-  let inputState = "未开麦";
+  let inputState = "off";
+  let lastDebugMsg = null;
+  let debugClearedFlag = false;
+  function formatInputState(key) {
+    switch (key) {
+      case "listening": return t("voice.micListening");
+      case "detecting": return t("voice.micDetecting");
+      case "requesting": return t("voice.micRequesting");
+      case "opening": return t("voice.micOpening");
+      case "paused": return t("voice.micPaused");
+      default: return t("voice.micOff");
+    }
+  }
+  function formatProviderLabel() {
+    const base = localizeProviderLabel(rawProviderId, rawProviderLabel || rawProviderId, getViewerLang());
+    return base + (visionSuspended ? ` · ${t("voice.audioOnly")}` : "");
+  }
   function send(msg) {
     const ws = socket();
     const openState = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
@@ -471,12 +485,21 @@ export function createVoiceSession({ socket, status, indicator, local = false })
   const download = document.getElementById("debugExport");
   const clear = document.getElementById("debugClear");
   const note = document.getElementById("voiceDebugNote");
+  function renderDebugNote() {
+    if (debugClearedFlag) {
+      note.textContent = toggle.checked ? t("voice.debugClearedStillOn") : t("voice.debugCleared");
+      return;
+    }
+    note.textContent = lastDebugMsg?.enabled
+      ? t("voice.debugRecording", { time: new Date(lastDebugMsg.until).toLocaleTimeString(toLocaleForLang()) })
+      : "";
+  }
   function debugStatus(msg) {
+    lastDebugMsg = msg;
+    debugClearedFlag = false;
     toggle.disabled = download.disabled = clear.disabled = !msg;
     toggle.checked = Boolean(msg?.enabled);
-    note.textContent = msg?.enabled
-      ? "内存脱敏记录至 " + new Date(msg.until).toLocaleTimeString() + "（不落盘，取消勾选可关闭）"
-      : "";
+    renderDebugNote();
   }
   toggle.onchange = () => {
     toggle.disabled = true;
@@ -513,20 +536,25 @@ export function createVoiceSession({ socket, status, indicator, local = false })
     status.textContent = message;
   }
   function listening() {
-    const text = (muted ? "已静音" : inputState) + " · " + label;
-    if (status.textContent !== text) display(text, !muted && inputState === "聆听中");
+    const text = (muted ? t("voice.micMuted") : formatInputState(inputState)) + " · " + formatProviderLabel();
+    if (status.textContent !== text) display(text, !muted && inputState === "listening");
   }
   function sleeping() {
-    display(!muted && inputState === "聆听中" ? "闲置休眠，开口或输入继续" : "闲置休眠，输入或点击继续");
+    display(!muted && inputState === "listening" ? t("voice.sleepingMic") : t("voice.sleepingText"));
   }
   function wake() {
     if (state !== "sleeping") return;
     state = "waking";
     resume.hidden = true;
-    display("正在恢复语音…");
+    display(t("voice.resuming"));
     send({ type: "resume" });
   }
   resume.onclick = () => { audio.unlock(); wake(); };
+  onViewerLangChange(() => {
+    if (state === "ready") listening();
+    else if (state === "sleeping") sleeping();
+    renderDebugNote();
+  });
   function stop({ preserveMute = false } = {}) {
     state = "off";
     pending.length = voiced = 0;
@@ -567,7 +595,7 @@ export function createVoiceSession({ socket, status, indicator, local = false })
         wake();
       }
       if (state === "ready") listening();
-      else if (state === "sleeping") display("闲置休眠，输入或点击继续");
+      else if (state === "sleeping") display(t("voice.sleepingText"));
     },
     handle(msg) {
       if (!msg || typeof msg !== "object") return;
@@ -587,7 +615,8 @@ export function createVoiceSession({ socket, status, indicator, local = false })
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       } else if (msg.type === "debug_cleared") {
-        note.textContent = "本次记录已清空" + (toggle.checked ? "（仍在内存脱敏记录，取消勾选可关闭）" : "");
+        debugClearedFlag = true;
+        renderDebugNote();
       } else if (msg.type === "session_meta") {
         audio.setRate(msg.inputSampleRate);
         if (state !== "waking") state = "connecting";
@@ -595,7 +624,9 @@ export function createVoiceSession({ socket, status, indicator, local = false })
       } else if (msg.type === "ready") {
         audio.setRate(msg.inputSampleRate);
         state = "ready";
-        label = (msg.label || msg.provider) + (msg.visionSuspended ? " · 纯语音" : "");
+        rawProviderId = msg.provider || "";
+        rawProviderLabel = msg.label || msg.provider || "";
+        visionSuspended = Boolean(msg.visionSuspended);
         listening();
         for (const data of pending.splice(0)) send({ type: "audio", data });
         if (!capturing && !muted) {
@@ -611,23 +642,23 @@ export function createVoiceSession({ socket, status, indicator, local = false })
       } else if (msg.type === "reconnecting") {
         state = "waking";
         audio.interrupt();
-        display(msg.message);
+        display(localizeServerMessage(msg.message));
       } else if (msg.type === "error") {
-        display("语音提示 · " + msg.message);
+        display(t("voice.noticePrefix", { message: localizeServerMessage(msg.message) }));
       } else if (msg.type === "audio" || msg.type === "transcript") {
         if (state === "ready") listening();
         if (msg.type === "audio") audio.play(msg.data, msg.sampleRate || 24000);
       } else if (msg.type === "interrupted") audio.interrupt();
       else if (msg.type === "turn_state" && msg.turnComplete) audio.endTurn();
       else if (msg.type === "task_state") {
-        task.textContent = msg.message;
+        task.textContent = localizeServerMessage(msg.message);
         task.style.color = msg.state === "failed" ? "#fbbf24" : "#7dd3fc";
       } else if (msg.type === "control_returned") {
-        task.textContent = msg.message || "已感知交还控制权，正在继续…";
+        task.textContent = msg.message ? localizeServerMessage(msg.message) : t("voice.controlReturnedDefault");
         task.style.color = "#6ee7b7";
       } else if (msg.type === "closed") {
         stop();
-        display("连接断开，请重新开始语音");
+        display(t("voice.disconnected"));
       }
     },
   };

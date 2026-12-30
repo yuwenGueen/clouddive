@@ -389,8 +389,8 @@ if (AUDIO_ENABLED) {
   childEnvExtra.PULSE_SERVER = PULSE_SERVER_ADDR;
   childEnvExtra.PULSE_SINK = PULSE_SINK_NAME;
 }
-if (desktopEnv.timezone) {
-  childEnvExtra.TZ = desktopEnv.timezone;
+if (desktopEnv.effectiveTimezone || desktopEnv.timezone) {
+  childEnvExtra.TZ = desktopEnv.effectiveTimezone || desktopEnv.timezone;
 }
 if (desktopEnv.proxy) {
   childEnvExtra.HTTP_PROXY = desktopEnv.proxy;
@@ -594,22 +594,46 @@ function escapeHtml(raw) {
 const UNLOCK_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
 
-function renderUnlockPageHtml({ errorMessage = "", autoClaim = false } = {}) {
+function detectRequestUiLang(req, url = null, fallback = "zh") {
+  const q = String(url?.searchParams?.get?.("lang") || "").trim().toLowerCase();
+  if (q === "zh" || q.startsWith("zh-") || q.startsWith("zh_")) return "zh";
+  if (q === "en" || q.startsWith("en-") || q.startsWith("en_")) return "en";
+  const hdr = String(req?.headers?.["x-clouddive-lang"] || "").trim().toLowerCase();
+  if (hdr === "zh" || hdr.startsWith("zh-") || hdr.startsWith("zh_")) return "zh";
+  if (hdr === "en" || hdr.startsWith("en-") || hdr.startsWith("en_")) return "en";
+  const acc = String(req?.headers?.["accept-language"] || "").trim().toLowerCase();
+  if (acc) {
+    const primary = acc.split(",")[0]?.split(";")[0]?.trim() || "";
+    if (primary === "zh" || primary.startsWith("zh-")) return "zh";
+    if (primary) return "en";
+  }
+  return fallback;
+}
+
+function renderUnlockPageHtml({ errorMessage = "", autoClaim = false, lang = "zh" } = {}) {
+  const isEn = lang === "en";
   const verText = escapeHtml(`v${BUILD_INFO.version}`);
   const shaText = escapeHtml(formatShortSha(BUILD_INFO.imageSha));
-  const modeLabel = autoClaim
+  const modeKey = autoClaim ? "autoClaim" : EPHEMERAL ? "ephemeral" : "persist";
+  const modeLabelZh = autoClaim
     ? "临时体验模式 · 自动解锁"
     : EPHEMERAL
       ? "临时体验模式 · 不存档"
       : "持久化加密模式";
+  const modeLabelEn = autoClaim
+    ? "Ephemeral Demo · Auto-Unlock"
+    : EPHEMERAL
+      ? "Ephemeral Mode · No Archive"
+      : "Persistent Encrypted Mode";
+  const modeLabel = isEn ? modeLabelEn : modeLabelZh;
   const modeClass = EPHEMERAL ? "badge-ephemeral" : "badge-persist";
   const errHtml = errorMessage
     ? `<div id="errBox" class="err show" role="alert">${escapeHtml(errorMessage)}</div>`
     : `<div id="errBox" class="err" role="alert"></div>`;
   const autoClaimBlock = autoClaim
     ? `<div id="autoClaimBox" class="claim-box" role="status" aria-live="polite">
-      <div class="claim-row"><span class="claim-spin" aria-hidden="true"></span><span>正在自动解锁并进入云桌面…</span></div>
-      <div class="claim-sub">公开临时体验首次访问将自动一次性认领会话并立即上锁。</div>
+      <div class="claim-row"><span class="claim-spin" aria-hidden="true"></span><span id="claimTitle">${escapeHtml(isEn ? "Unlocking and opening desktop…" : "正在自动解锁并进入云桌面…")}</span></div>
+      <div id="claimSub" class="claim-sub">${escapeHtml(isEn ? "The first browser to open this public demo claims the one-time session automatically and locks further auto-entry." : "公开临时体验首次访问将自动一次性认领会话并立即上锁。")}</div>
     </div>`
     : "";
   const manualHiddenAttr = autoClaim ? " hidden" : "";
@@ -618,12 +642,12 @@ function renderUnlockPageHtml({ errorMessage = "", autoClaim = false } = {}) {
     : "";
 
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${isEn ? "en" : "zh-CN"}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#090b10">
-<title>CloudDive · 解锁云桌面</title>
+<title>${isEn ? "CloudDive · Unlock Desktop" : "CloudDive · 解锁云桌面"}</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root { color-scheme: dark; }
@@ -640,7 +664,12 @@ function renderUnlockPageHtml({ errorMessage = "", autoClaim = false } = {}) {
   }
   .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
   .brand img { width: 36px; height: 36px; border-radius: 10px; }
-  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; flex: 1; }
+  .lang-btn {
+    border: 1px solid rgba(148, 163, 184, 0.25); background: rgba(15, 23, 42, 0.65); color: #cbd5e1;
+    border-radius: 8px; padding: 4px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .lang-btn:hover { color: #f8fafc; border-color: rgba(148, 163, 184, 0.48); }
   .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 18px; }
   .badge {
     display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
@@ -666,7 +695,7 @@ function renderUnlockPageHtml({ errorMessage = "", autoClaim = false } = {}) {
   label { display: block; font-size: 12px; font-weight: 600; color: #cbd5e1; margin-bottom: 7px; }
   .field { position: relative; display: flex; align-items: center; }
   input[type="password"], input[type="text"] {
-    width: 100%; height: 42px; padding: 0 46px 0 13px; border-radius: 10px;
+    width: 100%; height: 42px; padding: 0 54px 0 13px; border-radius: 10px;
     background: rgba(9, 11, 16, 0.85); color: #f8fafc; font-size: 14px;
     border: 1px solid rgba(148, 163, 184, 0.28); outline: none; transition: border-color .15s, box-shadow .15s;
   }
@@ -698,41 +727,158 @@ ${noscriptFallback}
   <main class="card">
     <div class="brand">
       <img src="/favicon.svg" alt="CloudDive">
-      <h1>CloudDive 云桌面</h1>
+      <h1 id="unlockTitle">${isEn ? "CloudDive Desktop" : "CloudDive 云桌面"}</h1>
+      <button id="unlockLangBtn" class="lang-btn" type="button" aria-label="Switch language">${isEn ? "中文" : "EN"}</button>
     </div>
     <div class="meta">
       <span class="badge">${verText} · ${shaText}</span>
-      <span class="badge ${modeClass}">${escapeHtml(modeLabel)}</span>
+      <span id="modeBadge" class="badge ${modeClass}" data-mode="${modeKey}">${escapeHtml(modeLabel)}</span>
     </div>
     ${autoClaimBlock}
     <div id="manualUnlockWrap"${manualHiddenAttr}>
-      <p class="desc">请输入本次会话的访问口令（<code>CLOUDDIVE_API_TOKEN</code>）以解锁实时云桌面与内置工具。</p>
+      <p id="unlockDesc" class="desc">${isEn ? "Enter this session's access token (<code>CLOUDDIVE_API_TOKEN</code>) to unlock the live desktop and tools." : "请输入本次会话的访问口令（<code>CLOUDDIVE_API_TOKEN</code>）以解锁实时云桌面与内置工具。"}</p>
       <form id="unlockForm" method="POST" action="/viewer/login" autocomplete="on">
-        <label for="tokenInput">访问口令</label>
+        <label id="tokenLabel" for="tokenInput">${isEn ? "Access Token" : "访问口令"}</label>
         <div class="field">
-          <input id="tokenInput" name="token" type="password" autocomplete="current-password" placeholder="输入 CLOUDDIVE_API_TOKEN" required${autoClaim ? "" : " autofocus"}>
-          <button id="toggleVis" class="toggle" type="button" aria-label="显示或隐藏口令">显示</button>
+          <input id="tokenInput" name="token" type="password" autocomplete="current-password" placeholder="${isEn ? "Enter CLOUDDIVE_API_TOKEN" : "输入 CLOUDDIVE_API_TOKEN"}" required${autoClaim ? "" : " autofocus"}>
+          <button id="toggleVis" class="toggle" type="button" aria-label="${isEn ? "Show or hide token" : "显示或隐藏口令"}">${isEn ? "Show" : "显示"}</button>
         </div>
         ${errHtml}
-        <button id="submitBtn" class="btn" type="submit">解锁进入云桌面</button>
+        <button id="submitBtn" class="btn" type="submit">${isEn ? "Unlock Desktop" : "解锁进入云桌面"}</button>
       </form>
     </div>
-    <div class="foot">访问口令仅用于签发 HttpOnly 会话凭证，绝不写入构建日志或服务端日志。</div>
+    <div id="unlockFoot" class="foot">${isEn ? "The token is only used to issue an HttpOnly session cookie and is never written to build or server logs." : "访问口令仅用于签发 HttpOnly 会话凭证，绝不写入构建日志或服务端日志。"}</div>
   </main>
 <script>
 (function () {
+  var COPY = {
+    zh: {
+      pageTitle: "CloudDive · 解锁云桌面",
+      title: "CloudDive 云桌面",
+      toggleLang: "EN",
+      mode: { autoClaim: "临时体验模式 · 自动解锁", ephemeral: "临时体验模式 · 不存档", persist: "持久化加密模式" },
+      claimTitle: "正在自动解锁并进入云桌面…",
+      claimSub: "公开临时体验首次访问将自动一次性认领会话并立即上锁。",
+      descBefore: "请输入本次会话的访问口令（",
+      descAfter: "）以解锁实时云桌面与内置工具。",
+      tokenLabel: "访问口令",
+      tokenPlaceholder: "输入 CLOUDDIVE_API_TOKEN",
+      show: "显示",
+      hide: "隐藏",
+      toggleAria: "显示或隐藏口令",
+      submit: "解锁进入云桌面",
+      verifying: "正在验证…",
+      foot: "访问口令仅用于签发 HttpOnly 会话凭证，绝不写入构建日志或服务端日志。",
+      claimed403: "一次性自动解锁名额已被首个浏览器认领并上锁；如需继续访问，请输入访问口令。",
+      claimFail: "自动解锁失败，请输入访问口令解锁。",
+      claimNetErr: "自动解锁请求失败，请刷新重试或输入访问口令解锁。",
+      enterToken: "请输入访问口令。",
+      rateLimitPrefix: "尝试次数过多，请等待 ",
+      rateLimitSuffix: " 秒后重试。",
+      badToken: "访问口令不正确，请重试。",
+      netErr: "网络请求失败，请检查连接后重试。"
+    },
+    en: {
+      pageTitle: "CloudDive · Unlock Desktop",
+      title: "CloudDive Desktop",
+      toggleLang: "中文",
+      mode: { autoClaim: "Ephemeral Demo · Auto-Unlock", ephemeral: "Ephemeral Mode · No Archive", persist: "Persistent Encrypted Mode" },
+      claimTitle: "Unlocking and opening desktop…",
+      claimSub: "The first browser to open this public demo claims the one-time session automatically and locks further auto-entry.",
+      descBefore: "Enter this session's access token (",
+      descAfter: ") to unlock the live desktop and tools.",
+      tokenLabel: "Access Token",
+      tokenPlaceholder: "Enter CLOUDDIVE_API_TOKEN",
+      show: "Show",
+      hide: "Hide",
+      toggleAria: "Show or hide token",
+      submit: "Unlock Desktop",
+      verifying: "Verifying…",
+      foot: "The token is only used to issue an HttpOnly session cookie and is never written to build or server logs.",
+      claimed403: "The one-time demo session was already claimed by the first visitor. Enter the access token to continue.",
+      claimFail: "Auto-unlock failed. Enter the access token to unlock.",
+      claimNetErr: "Auto-unlock request failed. Refresh or enter the access token.",
+      enterToken: "Please enter the access token.",
+      rateLimitPrefix: "Too many attempts. Wait ",
+      rateLimitSuffix: "s and try again.",
+      badToken: "Invalid access token. Please try again.",
+      netErr: "Network error. Check your connection and try again."
+    }
+  };
+  function detectLang() {
+    try {
+      var sp = new URLSearchParams(window.location.search || "");
+      var q = String(sp.get("lang") || "").trim().toLowerCase();
+      if (q === "zh" || q.indexOf("zh-") === 0) return "zh";
+      if (q === "en" || q.indexOf("en-") === 0) return "en";
+    } catch (_e) {}
+    try {
+      var st = String(window.localStorage && window.localStorage.getItem("clouddive_viewer_lang") || "").trim().toLowerCase();
+      if (st === "zh" || st === "en") return st;
+    } catch (_e) {}
+    var nav = typeof navigator !== "undefined" ? String(navigator.language || "").trim().toLowerCase() : "";
+    if (nav) return nav === "zh" || nav.indexOf("zh-") === 0 ? "zh" : "en";
+    return "en";
+  }
+  var lang = detectLang();
   var form = document.getElementById("unlockForm");
   var input = document.getElementById("tokenInput");
   var btn = document.getElementById("submitBtn");
   var errBox = document.getElementById("errBox");
   var toggle = document.getElementById("toggleVis");
+  var langBtn = document.getElementById("unlockLangBtn");
   var autoClaimBox = document.getElementById("autoClaimBox");
   var manualWrap = document.getElementById("manualUnlockWrap");
+
+  function applyLang(nextLang, persist) {
+    lang = nextLang === "zh" ? "zh" : "en";
+    if (persist) {
+      try { window.localStorage && window.localStorage.setItem("clouddive_viewer_lang", lang); } catch (_e) {}
+    }
+    var c = COPY[lang];
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.title = c.pageTitle;
+    var titleEl = document.getElementById("unlockTitle");
+    if (titleEl) titleEl.textContent = c.title;
+    if (langBtn) langBtn.textContent = c.toggleLang;
+    var badge = document.getElementById("modeBadge");
+    if (badge) badge.textContent = c.mode[badge.getAttribute("data-mode")] || c.mode.persist;
+    var ct = document.getElementById("claimTitle");
+    if (ct) ct.textContent = c.claimTitle;
+    var cs = document.getElementById("claimSub");
+    if (cs) cs.textContent = c.claimSub;
+    var descEl = document.getElementById("unlockDesc");
+    if (descEl) {
+      descEl.textContent = "";
+      descEl.appendChild(document.createTextNode(c.descBefore));
+      var codeEl = document.createElement("code");
+      codeEl.textContent = "CLOUDDIVE_API_TOKEN";
+      descEl.appendChild(codeEl);
+      descEl.appendChild(document.createTextNode(c.descAfter));
+    }
+    var lbl = document.getElementById("tokenLabel");
+    if (lbl) lbl.textContent = c.tokenLabel;
+    if (input) input.placeholder = c.tokenPlaceholder;
+    if (toggle && input) {
+      toggle.setAttribute("aria-label", c.toggleAria);
+      toggle.textContent = input.type === "text" ? c.hide : c.show;
+    }
+    if (btn && !btn.disabled) btn.textContent = c.submit;
+    var foot = document.getElementById("unlockFoot");
+    if (foot) foot.textContent = c.foot;
+  }
+
+  applyLang(lang, false);
+  if (langBtn) {
+    langBtn.addEventListener("click", function () {
+      applyLang(lang === "zh" ? "en" : "zh", true);
+    });
+  }
   if (toggle && input) {
     toggle.addEventListener("click", function () {
       var show = input.type === "password";
       input.type = show ? "text" : "password";
-      toggle.textContent = show ? "隐藏" : "显示";
+      toggle.textContent = show ? COPY[lang].hide : COPY[lang].show;
     });
   }
   function setErr(msg) {
@@ -759,12 +905,12 @@ ${noscriptFallback}
         }
         showManualUnlock(
           resp.status === 403
-            ? "一次性自动解锁名额已被首个浏览器认领并上锁；如需继续访问，请输入访问口令。"
-            : ((data && data.error) || "自动解锁失败，请输入访问口令解锁。")
+            ? COPY[lang].claimed403
+            : ((data && data.error) || COPY[lang].claimFail)
         );
       });
     }).catch(function () {
-      showManualUnlock("自动解锁请求失败，请刷新重试或输入访问口令解锁。");
+      showManualUnlock(COPY[lang].claimNetErr);
     });
   }
   if (form && window.fetch) {
@@ -772,12 +918,12 @@ ${noscriptFallback}
       e.preventDefault();
       var token = (input && input.value ? input.value : "").trim();
       if (!token) {
-        setErr("请输入访问口令。");
+        setErr(COPY[lang].enterToken);
         if (input) input.focus();
         return;
       }
       setErr("");
-      if (btn) { btn.disabled = true; btn.textContent = "正在验证…"; }
+      if (btn) { btn.disabled = true; btn.textContent = COPY[lang].verifying; }
       fetch("/viewer/login", {
         method: "POST",
         headers: { "content-type": "application/json", "accept": "application/json" },
@@ -791,16 +937,16 @@ ${noscriptFallback}
           }
           if (resp.status === 429) {
             var sec = Number(data && data.retryAfter) || Number(resp.headers.get("retry-after")) || 60;
-            setErr("尝试次数过多，请等待 " + sec + " 秒后重试。");
+            setErr(COPY[lang].rateLimitPrefix + sec + COPY[lang].rateLimitSuffix);
           } else {
-            setErr((data && data.error) || "访问口令不正确，请重试。");
+            setErr((data && data.error) || COPY[lang].badToken);
           }
           if (input) { input.focus(); input.select(); }
         });
       }).catch(function () {
-        setErr("网络请求失败，请检查连接后重试。");
+        setErr(COPY[lang].netErr);
       }).finally(function () {
-        if (btn) { btn.disabled = false; btn.textContent = "解锁进入云桌面"; }
+        if (btn) { btn.disabled = false; btn.textContent = COPY[lang].submit; }
       });
     });
   }
@@ -811,8 +957,8 @@ ${noscriptFallback}
 `;
 }
 
-function sendUnlockPage(res, status = 200, { errorMessage = "", headOnly = false, autoClaim = false, extraHeaders = {} } = {}) {
-  const html = renderUnlockPageHtml({ errorMessage, autoClaim });
+function sendUnlockPage(res, status = 200, { errorMessage = "", headOnly = false, autoClaim = false, lang = "zh", extraHeaders = {} } = {}) {
+  const html = renderUnlockPageHtml({ errorMessage, autoClaim, lang });
   res.writeHead(status, {
     "content-type": "text/html; charset=utf-8",
     "content-length": Buffer.byteLength(html),
@@ -1641,7 +1787,7 @@ function buildSessionScriptEnv() {
     CLOUDDIVE_DESKTOP_USER: desktopEnv.desktopUserTarget || "clouddive",
     CLOUDDIVE_ALLOW_SUDO: desktopEnv.allowSudo ? "1" : "0",
     CLOUDDIVE_HIDE_DOCK: desktopEnv.hideDock ? "1" : "0",
-    ...(desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.timezone } : {}),
+    ...(desktopEnv.effectiveTimezone || desktopEnv.timezone ? { CLOUDDIVE_TZ: desktopEnv.effectiveTimezone || desktopEnv.timezone } : {}),
     CLOUDDIVE_LANG: desktopEnv.effectiveDesktopLang,
     CLOUDDIVE_SEARCH_ENGINE: desktopEnv.searchEngine,
     CLOUDDIVE_CHROME_TRANSLATE: childEnvExtra.DESK_CHROME_TRANSLATE,
@@ -3730,6 +3876,7 @@ const MIME_TYPES = {
 };
 
 const CLIENT_VIEWER_MODULES = new Set([
+  "/viewer-i18n.mjs",
   "/viewer-math.mjs",
   "/viewer-overlay.mjs",
   "/viewer-drawer.mjs",
@@ -3741,7 +3888,7 @@ const CLIENT_VIEWER_MODULES = new Set([
 function viewerAssetPath(pathname) {
   if (pathname === "/viewer" || pathname === "/viewer/") return "/index.html";
   if (
-    /^\/viewer\/(?:index\.html|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|viewer-chat\.mjs|viewer-audio\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
+    /^\/viewer\/(?:index\.html|viewer-i18n\.mjs|viewer-math\.mjs|viewer-overlay\.mjs|viewer-drawer\.mjs|viewer-chat\.mjs|viewer-audio\.mjs|live-audio\.mjs|app\.js|(?:core|vendor)\/[A-Za-z0-9_./-]+)$/.test(pathname) &&
     !pathname.includes("..")
   ) {
     return pathname.slice(7);
@@ -4505,7 +4652,11 @@ async function handle(req, res) {
       });
       return res.end();
     }
-    return sendUnlockPage(res, 200, { headOnly: req.method === "HEAD", autoClaim: demoClaimArmed });
+    return sendUnlockPage(res, 200, {
+      headOnly: req.method === "HEAD",
+      autoClaim: demoClaimArmed,
+      lang: detectRequestUiLang(req, url, "zh"),
+    });
   }
 
   // One-time 0-click auto-claim endpoint for public ephemeral demo (never triggered by GET/HEAD probes)
@@ -4539,8 +4690,12 @@ async function handle(req, res) {
       const ct = String(req.headers["content-type"] || "").toLowerCase();
       const acc = String(req.headers.accept || "").toLowerCase();
       if (ct.includes("application/x-www-form-urlencoded") && !acc.includes("application/json")) {
+        const uiLang = detectRequestUiLang(req, url, "zh");
         return sendUnlockPage(res, 429, {
-          errorMessage: `尝试次数过多，请等待 ${rl.retryAfterSec} 秒后重试。`,
+          lang: uiLang,
+          errorMessage: uiLang === "en"
+            ? `Too many attempts. Wait ${rl.retryAfterSec}s and try again.`
+            : `尝试次数过多，请等待 ${rl.retryAfterSec} 秒后重试。`,
           extraHeaders: { "retry-after": String(rl.retryAfterSec) },
         });
       }
@@ -4573,7 +4728,11 @@ async function handle(req, res) {
     if (!matched) {
       recordLoginFailure(clientIp);
       if (payload.wantsHtml) {
-        return sendUnlockPage(res, 401, { errorMessage: "访问口令不正确，请重试。" });
+        const uiLang = detectRequestUiLang(req, url, "zh");
+        return sendUnlockPage(res, 401, {
+          lang: uiLang,
+          errorMessage: uiLang === "en" ? "Invalid access token. Please try again." : "访问口令不正确，请重试。",
+        });
       }
       return json(res, 401, { ok: false, error: "Invalid access token." });
     }
@@ -5006,6 +5165,7 @@ async function handle(req, res) {
       const out = await feedbackCtrl.draft({
         text: body?.text ?? body?.body ?? body?.description ?? "",
         type: body?.type || "feature",
+        lang: body?.lang || detectRequestUiLang(req, url, "zh"),
       });
       return json(res, 200, out);
     } catch (err) {
@@ -5034,6 +5194,7 @@ async function handle(req, res) {
         clientInfo: body?.clientInfo,
         platform: body?.platform,
         labels: body?.labels,
+        lang: body?.lang || detectRequestUiLang(req, url, "zh"),
       });
       return json(res, 200, out);
     } catch (err) {
@@ -5760,6 +5921,7 @@ async function handle(req, res) {
         clientInfo: body?.clientInfo,
         platform: body?.platform,
         labels: body?.labels,
+        lang: body?.lang || detectRequestUiLang(req, url, "zh"),
       });
       return json(res, 200, out);
     } catch (err) {
@@ -6009,8 +6171,8 @@ server.listen(PORT, HOST, () => {
       `(version=${BUILD_INFO.version}, imageSha=${BUILD_INFO.imageSha}, ` +
       `resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
       `dropPrivileges=${Boolean(privilegeDrop?.active)}, desktopUser=${privilegeDrop?.desktopUser || "root"}, ` +
-      `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.timezone || "default"}, ` +
-      `lang=${desktopEnv.desktopLang || "default"}, proxy=${desktopEnv.proxyRedacted || "none"}, ` +
+      `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.effectiveTimezone || desktopEnv.timezone || "default"}(${desktopEnv.tzMode || "auto"}), ` +
+      `lang=${desktopEnv.effectiveDesktopLang || desktopEnv.desktopLang || "default"}(${desktopEnv.langMode || "auto"}), proxy=${desktopEnv.proxyRedacted || "none"}, ` +
       `startUrl=${desktopEnv.startUrlRedacted || "none"}, ` +
       `idleTimeoutMs=${IDLE_TIMEOUT_MS}, checkIntervalMs=${IDLE_CHECK_INTERVAL_MS}, controlSock=${CONTROL_SOCK})`,
   );

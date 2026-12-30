@@ -19,6 +19,41 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 export const DEFAULT_LIVE_MODEL = "gemini-4-live";
 export const DEFAULT_LIVE_VOICE = "Aoede";
 export const DEFAULT_LIVE_LANGUAGE = "cmn-CN";
+
+/**
+ * Derive default realtime voice language from CLOUDDIVE_LIVE_LANG, CLOUDDIVE_LANG, backend, or TZ.
+ * Explicit CLOUDDIVE_LIVE_LANG (anything other than "auto") always wins.
+ */
+export function deriveDefaultLiveLanguage(env = process.env) {
+  const get = (k) => String(env?.[k] ?? "").trim();
+  const explicitLive = get("CLOUDDIVE_LIVE_LANG");
+  if (explicitLive && explicitLive.toLowerCase() !== "auto") {
+    return explicitLive;
+  }
+  const deskLang = get("CLOUDDIVE_LANG");
+  if (deskLang && deskLang.toLowerCase() !== "auto") {
+    const low = deskLang.toLowerCase().replace(/_/g, "-");
+    if (low === "zh" || low.startsWith("zh-") || low.startsWith("cmn")) return "cmn-CN";
+    if (low === "en" || low.startsWith("en-")) return "en-US";
+    if (low === "ja" || low.startsWith("ja-")) return "ja-JP";
+    if (low === "ko" || low.startsWith("ko-")) return "ko-KR";
+  }
+  const backend = get("CLOUDDIVE_BACKEND").toLowerCase();
+  const isGithub = get("CODESPACES") === "true" || Boolean(get("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")) || backend === "github";
+  if (isGithub) return "en-US";
+  const isCnb = Boolean(get("CNB_BUILD_ID") || get("CNB_REPO_SLUG") || get("CNB_WORKSPACE") || get("CNB_VSCODE_PROXY_URI")) || backend === "cnb";
+  if (isCnb) return "cmn-CN";
+  const tz = get("CLOUDDIVE_TZ") || get("TZ");
+  if (tz && tz.toLowerCase() !== "auto") {
+    if (tz === "Asia/Shanghai" || tz === "Asia/Chongqing" || tz === "Asia/Hong_Kong" || tz === "Asia/Taipei") {
+      return "cmn-CN";
+    }
+    if (/^(?:America|Europe|Australia|Pacific|UTC)/i.test(tz)) {
+      return "en-US";
+    }
+  }
+  return DEFAULT_LIVE_LANGUAGE;
+}
 export const GEMINI_LIVE_WS_BASE =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 export const QWEN_REALTIME_WS_BASE = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
@@ -2772,12 +2807,18 @@ export function resolveLiveProviderConfig(env = process.env, overrides = {}) {
     defaultProvider = configuredList[0].id;
   }
 
+  const rawOverrideLang = String(overrides.languageCode || "").trim();
+  const resolvedLanguageCode =
+    rawOverrideLang && rawOverrideLang.toLowerCase() !== "auto"
+      ? rawOverrideLang
+      : deriveDefaultLiveLanguage(env);
+
   return {
     publicInfo: {
       ok: true,
       available: configuredList.length > 0,
       defaultProvider,
-      languageCode: overrides.languageCode || get("CLOUDDIVE_LIVE_LANG") || DEFAULT_LIVE_LANGUAGE,
+      languageCode: resolvedLanguageCode,
       providers,
       configuredProviders: configuredList.map((p) => p.id),
     },

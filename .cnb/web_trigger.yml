@@ -134,11 +134,13 @@ branch:
             inputs:
               CLOUDDIVE_LANG:
                 name: 桌面与浏览器语言
-                description: 透传至 Linux 桌面 locale 与 Chrome 启动语言
+                description: 透传至 Linux 桌面 locale 与 Chrome 启动语言（auto 在 CNB 默认简体中文、海外后端默认英文，开机后保持稳定）
                 required: false
                 type: select
-                default: "zh_CN.UTF-8"
+                default: "auto"
                 options:
+                  - name: auto（自动：CNB 默认简体中文 / 海外默认 English）
+                    value: "auto"
                   - name: 简体中文 (zh_CN.UTF-8)
                     value: "zh_CN.UTF-8"
                   - name: English (en_US.UTF-8)
@@ -151,12 +153,14 @@ branch:
                     value: "ko_KR.UTF-8"
               CLOUDDIVE_TZ:
                 name: 时区（IANA）
-                description: 桌面系统与 Chrome 使用的时区
+                description: 桌面系统与 Chrome 使用的时区（auto 在 CNB 默认 Asia/Shanghai、海外后端默认 UTC，开机后保持稳定）
                 required: false
                 type: select
-                default: "Asia/Shanghai"
+                default: "auto"
                 options:
-                  - name: Asia/Shanghai（默认）
+                  - name: auto（自动：CNB 默认 Asia/Shanghai / 海外默认 UTC）
+                    value: "auto"
+                  - name: Asia/Shanghai
                     value: "Asia/Shanghai"
                   - name: UTC
                     value: "UTC"

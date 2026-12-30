@@ -1317,13 +1317,18 @@ engine.shutdown();
   assert.ok(viewerHtmlSrc.includes('id="sessionUnlockBtn"'), "viewer.html missing #sessionUnlockBtn");
   assert.ok(viewerHtmlSrc.includes('withTicket("./session/refresh")'), "viewer.html must call POST ./session/refresh");
   assert.ok(viewerHtmlSrc.includes("visibilitychange"), "viewer.html must refresh session on visibilitychange");
+  const viewerI18nSrc = readFileSync(fileURLToPath(new URL("../runtime/viewer-i18n.mjs", import.meta.url)), "utf8");
   assert.ok(
-    viewerHtmlSrc.includes("当前访问会话已过期，请重新打开 Viewer 链接或前往解锁页重新解锁"),
+    viewerHtmlSrc.includes('t("lifecycle.sessionExpiredDesc")') &&
+      viewerI18nSrc.includes("当前访问会话已过期，请重新打开 Viewer 链接或前往解锁页重新解锁"),
     "viewer.html missing explicit 401 expired guidance copy",
   );
   assert.ok(viewerHtmlSrc.includes("voiceUserStopped"), "viewer.html must distinguish user stop vs unexpected disconnect");
   assert.ok(viewerHtmlSrc.includes("createVoiceReconnectController"), "viewer.html must use createVoiceReconnectController");
-  assert.ok(viewerHtmlSrc.includes("网络波动，正在自动重连"), "viewer.html missing auto-reconnect status copy");
+  assert.ok(
+    viewerHtmlSrc.includes('t("voice.reconnecting"') && viewerI18nSrc.includes("网络波动，正在自动重连"),
+    "viewer.html missing auto-reconnect status copy",
+  );
   const voiceBlock = viewerHtmlSrc.slice(viewerHtmlSrc.indexOf("function goToUnlockPage()"));
   assert.equal(voiceBlock.includes("innerHTML"), false, "new voice/session handlers in viewer.html must never use innerHTML");
 }

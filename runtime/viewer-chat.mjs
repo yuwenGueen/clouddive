@@ -2,6 +2,17 @@
 // Pure browser ES Module (zero build tools, strict DOM-only textContent/createElement XSS safety).
 // Pure helpers are exported for Node unit testing.
 
+import {
+  getViewerLang,
+  localizeCapabilityBadge,
+  localizeModelHint,
+  localizeProviderLabel,
+  localizeRegionHint,
+  localizeServerMessage,
+  onViewerLangChange,
+  t,
+} from "./viewer-i18n.mjs";
+
 export function parseSseChunk(chunkText, state) {
   const events = [];
   const combined = (state.buffer || "") + String(chunkText || "");
@@ -65,7 +76,7 @@ export function formatElapsedTimer(ms) {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
-export function formatLiveRunPillText({ phase = "thinking", step = null, progress = null } = {}) {
+export function formatLiveRunPillText({ phase = "thinking", step = null, progress = null, lang = null } = {}) {
   const clip = (val, max = 36) => {
     const s = String(val || "").replace(/\s+/g, " ").trim();
     if (!s) return "";
@@ -75,32 +86,35 @@ export function formatLiveRunPillText({ phase = "thinking", step = null, progres
     if (step.name === "browser" && step.action === "batch") {
       const cur = Number(progress?.stepIndex);
       const tot = Number(progress?.totalSteps);
-      const stepDesc = clip(progress?.stepLabel || progress?.stepAction || "", 18);
+      const rawStepDesc = progress?.stepLabel
+        ? localizeServerMessage(progress.stepLabel, lang)
+        : (progress?.stepAction || "");
+      const stepDesc = clip(rawStepDesc, 18);
       if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
-        return `批量操作浏览器 · ${cur}/${tot}${stepDesc ? ` · ${stepDesc}` : ""}`;
+        return t("chat.runBatchStep", { cur, tot, stepDesc: stepDesc ? ` · ${stepDesc}` : "" }, lang);
       }
-      return "批量操作浏览器…";
+      return t("chat.runBatch", null, lang);
     }
     if (step.name === "web_search") {
       const q = clip(step.argsSummary, 28);
-      return q ? `联网搜索 · ${q}` : "联网搜索中…";
+      return q ? t("chat.runSearchQuery", { query: q }, lang) : t("chat.runSearch", null, lang);
     }
     if (step.name === "browser") {
-      const act = String(step.action || "操作");
-      const arg = clip(step.argsSummary, 24);
-      return arg ? `操作浏览器 · ${act} · ${arg}` : `操作浏览器 · ${act}`;
+      const act = String(step.action || t("chat.runBrowserDefaultAct", null, lang));
+      const arg = clip(localizeServerMessage(step.argsSummary || "", lang), 24);
+      return arg ? t("chat.runBrowserArg", { action: act, arg }, lang) : t("chat.runBrowser", { action: act }, lang);
     }
     if (step.name === "exec") {
       const cmd = clip(step.argsSummary, 28);
-      return cmd ? `执行命令 · ${cmd}` : "执行命令中…";
+      return cmd ? t("chat.runExecCmd", { cmd }, lang) : t("chat.runExec", null, lang);
     }
     if (step.name === "desktop") {
-      return `操作桌面 · ${step.action || "GUI"}`;
+      return t("chat.runDesktop", { action: step.action || "GUI" }, lang);
     }
-    return `执行 ${formatToolBadgeLabel(step.name, step.action)}…`;
+    return t("chat.runTool", { label: formatToolBadgeLabel(step.name, step.action) }, lang);
   }
-  if (phase === "streaming") return "生成回复中…";
-  return "思考中…";
+  if (phase === "streaming") return t("chat.runStreaming", null, lang);
+  return t("chat.runThinking", null, lang);
 }
 
 export function filterChatModels(models, query) {
@@ -469,11 +483,11 @@ export function formatChatLinkDisplay(rawLabel, url, { maxLen = 56 } = {}) {
 
     const cnbNew = cleanPath.match(/^\/([^/]+(?:\/[^/]+)+)\/-\/issues\/new$/i);
     if (cnbNew) {
-      return { text: `${host}/${cnbNew[1]} · 新建 Issue`, compacted: true };
+      return { text: t("chat.linkNewIssue", { repo: `${host}/${cnbNew[1]}` }), compacted: true };
     }
     const ghNew = cleanPath.match(/^\/([^/]+\/[^/]+)\/issues\/new$/i);
     if (ghNew) {
-      return { text: `${host}/${ghNew[1]} · 新建 Issue`, compacted: true };
+      return { text: t("chat.linkNewIssue", { repo: `${host}/${ghNew[1]}` }), compacted: true };
     }
     const cnbIssue = cleanPath.match(/^\/([^/]+(?:\/[^/]+)+)\/-\/(?:issues|pulls)\/(\d+)$/i);
     if (cnbIssue) {
@@ -520,7 +534,7 @@ function buildLinkGroupEl(token, handlers) {
   link.href = token.url;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  link.title = `点击在云端 Chrome 新标签页打开 · Cmd/Ctrl+点击在本机浏览器打开\n${token.url}`;
+  link.title = t("chat.linkOpenCloudTitle", { url: token.url });
   if (formatted.compacted) {
     const ico = document.createElement("span");
     ico.className = "chat-link-ico";
@@ -552,8 +566,8 @@ function buildLinkGroupEl(token, handlers) {
   ext.href = token.url;
   ext.target = "_blank";
   ext.rel = "noopener noreferrer";
-  ext.title = "在本机浏览器新标签页打开";
-  ext.setAttribute("aria-label", "在本机浏览器新标签页打开");
+  ext.title = t("chat.linkOpenLocalTitle");
+  ext.setAttribute("aria-label", t("chat.linkOpenLocalTitle"));
   ext.textContent = "↗";
   group.appendChild(ext);
 
@@ -566,8 +580,8 @@ function buildWorkspacePathChipEl(token, handlers) {
   btn.className = "chat-path-chip";
   btn.dataset.workspacePath = token.relPath || "";
   btn.title = token.isExplicitDir
-    ? `点击在「文件」面板中打开目录：${token.displayPath}`
-    : `点击在「文件」面板中定位并预览：${token.displayPath}`;
+    ? t("chat.pathOpenDirTitle", { path: token.displayPath })
+    : t("chat.pathOpenFileTitle", { path: token.displayPath });
   const icon = document.createElement("span");
   icon.setAttribute("aria-hidden", "true");
   icon.textContent = token.isExplicitDir ? "📁" : "📄";
@@ -629,13 +643,13 @@ function renderMessageTextSafe(container, rawText, showToast, handlers) {
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
       copyBtn.className = "drawer-btn mini";
-      copyBtn.textContent = "复制";
+      copyBtn.textContent = t("chat.codeCopy");
       copyBtn.addEventListener("click", async () => {
         try {
           await navigator.clipboard?.writeText(blk.code);
-          showToast?.("已复制代码块", 1400);
+          showToast?.(t("chat.codeCopied"), 1400);
         } catch {
-          showToast?.("请手动选中代码复制", 1600);
+          showToast?.(t("chat.codeCopyManual"), 1600);
         }
       });
       bar.appendChild(langSpan);
@@ -698,7 +712,7 @@ export function computeChatInputHeight({
   };
 }
 
-export function formatChatInputCounter(rawText, maxChars = MAX_CHAT_INPUT_CHARS) {
+export function formatChatInputCounter(rawText, maxChars = MAX_CHAT_INPUT_CHARS, lang = null) {
   const text = String(rawText ?? "");
   const chars = text.length;
   const lines = text ? text.split(/\r?\n/).length : 0;
@@ -707,13 +721,13 @@ export function formatChatInputCounter(rawText, maxChars = MAX_CHAT_INPUT_CHARS)
   const visible = chars >= 120 || lines >= 4 || overLimit;
   let label = "";
   if (overLimit) {
-    label = `超出 ${chars.toLocaleString()} / ${maxChars.toLocaleString()} 字`;
+    label = t("chat.counterOver", { chars: chars.toLocaleString(), max: maxChars.toLocaleString() }, lang);
   } else if (chars > warnLimit) {
-    label = `${chars.toLocaleString()} / ${maxChars.toLocaleString()} 字`;
+    label = t("chat.counterNear", { chars: chars.toLocaleString(), max: maxChars.toLocaleString() }, lang);
   } else if (lines >= 2) {
-    label = `${chars.toLocaleString()} 字 · ${lines} 行`;
+    label = t("chat.counterLines", { chars: chars.toLocaleString(), lines }, lang);
   } else {
-    label = `${chars.toLocaleString()} 字`;
+    label = t("chat.counterChars", { chars: chars.toLocaleString() }, lang);
   }
   return {
     visible,
@@ -1058,15 +1072,15 @@ export function createChatController({
       const srcBadge = document.createElement("span");
       if (modelsLoading) {
         srcBadge.className = "chat-mp-source";
-        srcBadge.textContent = "加载中…";
+        srcBadge.textContent = t("chat.modelsLoading");
       } else if (modelsState.live) {
         srcBadge.className = "chat-mp-source live";
-        srcBadge.textContent = "实时 /v1/models";
+        srcBadge.textContent = t("chat.modelsLive");
       } else {
         srcBadge.className = "chat-mp-source fallback";
-        srcBadge.textContent = "预设推荐";
+        srcBadge.textContent = t("chat.modelsPreset");
         if (modelsState.fallbackReason) {
-          srcBadge.title = `回退原因：${modelsState.fallbackReason}`;
+          srcBadge.title = t("chat.modelsFallbackTitle", { reason: localizeServerMessage(modelsState.fallbackReason) });
         }
       }
       modelMetaEl.appendChild(srcBadge);
@@ -1074,9 +1088,11 @@ export function createChatController({
       const filteredCount = filterChatModels(modelsState.models, modelSearchInput?.value || "").length;
       const countSpan = document.createElement("span");
       countSpan.textContent = modelsLoading
-        ? "正在拉取模型列表…"
-        : `${filteredCount}/${modelsState.models.length} 个模型`;
-      if (!modelsLoading && modelsState.filteredOutCount) countSpan.textContent += ` · 已过滤 ${modelsState.filteredOutCount} 个专用模型`;
+        ? t("chat.modelsFetching")
+        : t("chat.modelsCount", { filtered: filteredCount, total: modelsState.models.length });
+      if (!modelsLoading && modelsState.filteredOutCount) {
+        countSpan.textContent += t("chat.modelsFilteredOut", { count: modelsState.filteredOutCount });
+      }
       modelMetaEl.appendChild(countSpan);
     }
 
@@ -1084,7 +1100,7 @@ export function createChatController({
     if (modelsLoading && modelsState.models.length === 0) {
       const empty = document.createElement("div");
       empty.className = "chat-mp-empty";
-      empty.textContent = "正在从上游获取可用模型列表…";
+      empty.textContent = t("chat.modelsLoadingEmpty");
       modelListEl.appendChild(empty);
       return;
     }
@@ -1094,15 +1110,17 @@ export function createChatController({
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "chat-mp-empty";
-      empty.textContent = query.trim()
-        ? "无匹配模型，可在下方直接输入自定义模型 ID 回车应用"
-        : "暂无候选模型，可在下方手动输入模型 ID";
+      empty.textContent = query.trim() ? t("chat.modelsNoMatch") : t("chat.modelsEmpty");
       modelListEl.appendChild(empty);
       return;
     }
 
     const activeModel = String(configState?.model || "").trim();
-    const groups = { recommended: "推荐 · 桌面全能", text_only: "仅文本（不可看图）", other: "其他（未验证）" };
+    const groups = {
+      recommended: t("chat.groupRecommended"),
+      text_only: t("chat.groupTextOnly"),
+      other: t("chat.groupOther"),
+    };
     let previousTier = "";
     for (const modelId of filtered) {
       const capability = modelsState.capabilities?.get(modelId);
@@ -1130,7 +1148,7 @@ export function createChatController({
       itemBtn.appendChild(idSpan);
       const badge = document.createElement("span");
       badge.className = `chat-mp-source ${tier === "recommended" ? "live" : tier === "text_only" ? "fallback" : ""}`;
-      badge.textContent = capability?.badge || "未验证";
+      badge.textContent = localizeCapabilityBadge(tier, capability?.badge);
       itemBtn.appendChild(badge);
 
       if (isCurrent) {
@@ -1215,7 +1233,7 @@ export function createChatController({
   async function applyQuickModel(rawModelId) {
     const modelId = String(rawModelId || "").trim();
     if (!modelId) {
-      showToast?.("请输入有效的模型 ID", 1600);
+      showToast?.(t("chat.enterValidModelId"), 1600);
       modelManualInput?.focus({ preventScroll: true });
       return;
     }
@@ -1226,12 +1244,12 @@ export function createChatController({
     try {
       const res = await fetch(withTicket("./chat/config"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify({ model: modelId, persistMode: "memory" }),
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data?.ok === false) {
-        showToast?.(`切换模型失败：${data?.error || `HTTP ${res.status}`}`, 2400);
+        showToast?.(t("chat.switchFailedDetail", { error: localizeServerMessage(data?.error || `HTTP ${res.status}`) }), 2400);
         return;
       }
       configRefreshSeq += 1;
@@ -1239,10 +1257,10 @@ export function createChatController({
       if (!modelsState.live) modelsState.loaded = false;
       syncConfigUi({ saved: true });
       setModelPickerOpen(false);
-      showToast?.(`已切换对话模型：${configState.model || modelId}`, 1800);
+      showToast?.(t("chat.switchedModel", { model: configState.model || modelId }), 1800);
       renderMessages({ scrollToBottom: false });
     } catch (err) {
-      showToast?.(`切换模型失败：${err instanceof Error ? err.message : String(err)}`, 2200);
+      showToast?.(t("chat.switchFailedDetail", { error: err instanceof Error ? err.message : String(err) }), 2200);
     } finally {
       modelsApplying = false;
       if (modelManualApplyBtn) modelManualApplyBtn.disabled = false;
@@ -1293,7 +1311,7 @@ export function createChatController({
       if (cnbSpec) {
         addOpt(
           cnbSpec.id,
-          cnbSpec.available ? "CNB 内置 AI · 免费 AI Credits ✓" : "CNB 内置 AI · 仅 CNB 流水线可用",
+          cnbSpec.available ? t("chat.cnbOptionAvailable") : t("chat.cnbOptionUnavailable"),
           { disabled: !cnbSpec.available },
         );
       }
@@ -1303,7 +1321,7 @@ export function createChatController({
         if (!sp || !sp.id) continue;
         savedProviderIds.add(sp.provider);
         const modelTag = sp.model ? ` · ${sp.model}` : "";
-        addOpt(`profile:${sp.id}`, `${sp.label || sp.provider}${modelTag} ✓`);
+        addOpt(`profile:${sp.id}`, `${localizeProviderLabel(sp.provider, sp.label || sp.provider)}${modelTag} ✓`);
       }
 
       for (const p of providers) {
@@ -1312,15 +1330,15 @@ export function createChatController({
         const usableEnvOrKey = Boolean(p.keyConfigured || p.detectedInEnv);
         if (!usableEnvOrKey && !isActiveSingle) continue;
         if (savedProviderIds.has(p.id) && !p.detectedInEnv) continue;
-        const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? " (环境)" : "";
-        addOpt(p.id, `${p.shortLabel} · ${p.regionHint}${badge}`);
+        const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? t("chat.envBadge") : "";
+        addOpt(p.id, `${p.shortLabel} · ${localizeRegionHint(p.regionHint)}${badge}`);
       }
 
       const hasAnyUsable = renderedOpts.some((o) => !o.disabled);
       if (!hasAnyUsable) {
-        addOpt("", "暂无可用对话模型（请添加）", { disabled: true });
+        addOpt("", t("chat.noProviders"), { disabled: true });
       }
-      addOpt("__add_provider__", "＋ 新增 / 添加模型提供商…");
+      addOpt("__add_provider__", t("chat.addProviderOption"));
 
       const activeSavedValue = configState?.activeProfileId ? `profile:${configState.activeProfileId}` : "";
       if (activeSavedValue && renderedOpts.some((o) => o.value === activeSavedValue)) {
@@ -1341,11 +1359,11 @@ export function createChatController({
       for (const p of providers) {
         const opt = document.createElement("option");
         opt.value = p.id;
-        const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? " (环境)" : "";
+        const badge = p.keyConfigured ? " ✓" : p.detectedInEnv ? t("chat.envBadge") : "";
         opt.disabled = Boolean(p.pipelineManaged && !p.available);
         opt.textContent = p.pipelineManaged
-          ? `CNB 内置 AI · ${p.available ? "免费 AI Credits ✓" : "仅 CNB 流水线可用"}`
-          : `${p.shortLabel} · ${p.regionHint}${badge}`;
+          ? (p.available ? t("chat.cnbOptionAvailable") : t("chat.cnbOptionUnavailable"))
+          : `${p.shortLabel} · ${localizeRegionHint(p.regionHint)}${badge}`;
         cfgProviderEl.appendChild(opt);
         renderedOpts.push(opt);
       }
@@ -1372,12 +1390,12 @@ export function createChatController({
     const head = document.createElement("div");
     head.className = "chat-saved-head";
     const headTitle = document.createElement("span");
-    headTitle.textContent = `当前可用模型（${savedProfiles.length + (cnbSpec ? 1 : 0)}）`;
+    headTitle.textContent = t("chat.savedModelsTitle", { count: savedProfiles.length + (cnbSpec ? 1 : 0) });
     head.appendChild(headTitle);
     const addNewBtn = document.createElement("button");
     addNewBtn.type = "button";
     addNewBtn.className = "drawer-btn mini";
-    addNewBtn.textContent = "+ 新增自定义";
+    addNewBtn.textContent = t("chat.addCustomBtn");
     addNewBtn.addEventListener("click", () => {
       if (cfgProviderEl) cfgProviderEl.value = "custom";
       fillConfigFormFromProvider("custom", { preserveCurrent: false });
@@ -1395,10 +1413,10 @@ export function createChatController({
       main.className = "chat-saved-main";
       const tEl = document.createElement("div");
       tEl.className = "chat-saved-title";
-      tEl.textContent = "CNB 内置 AI · hy4-flash";
+      tEl.textContent = t("chat.cnbCardTitle");
       const sEl = document.createElement("div");
       sEl.className = "chat-saved-sub";
-      sEl.textContent = "免费 AI Credits · CNB 流水线自动鉴权";
+      sEl.textContent = t("chat.cnbCardSub");
       main.appendChild(tEl);
       main.appendChild(sEl);
       row.appendChild(main);
@@ -1407,13 +1425,13 @@ export function createChatController({
       if (isAct) {
         const pill = document.createElement("span");
         pill.className = "drawer-pill ok";
-        pill.textContent = "使用中";
+        pill.textContent = t("chat.inUse");
         act.appendChild(pill);
       } else {
         const useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "drawer-btn mini primary";
-        useBtn.textContent = "切换";
+        useBtn.textContent = t("chat.switchBtn");
         useBtn.addEventListener("click", () => void switchToProviderOrProfile({ provider: "cnb" }));
         act.appendChild(useBtn);
       }
@@ -1428,7 +1446,7 @@ export function createChatController({
       main.className = "chat-saved-main";
       const tEl = document.createElement("div");
       tEl.className = "chat-saved-title";
-      tEl.textContent = `${sp.label || sp.provider}${sp.model ? ` · ${sp.model}` : ""}`;
+      tEl.textContent = `${localizeProviderLabel(sp.provider, sp.label || sp.provider)}${sp.model ? ` · ${sp.model}` : ""}`;
       const sEl = document.createElement("div");
       sEl.className = "chat-saved-sub";
       sEl.textContent = `${sp.baseUrl || sp.provider}${sp.apiKeyMask ? ` · ${sp.apiKeyMask}` : ""}`;
@@ -1441,13 +1459,13 @@ export function createChatController({
       if (sp.active) {
         const pill = document.createElement("span");
         pill.className = "drawer-pill ok";
-        pill.textContent = "使用中";
+        pill.textContent = t("chat.inUse");
         act.appendChild(pill);
       } else {
         const useBtn = document.createElement("button");
         useBtn.type = "button";
         useBtn.className = "drawer-btn mini primary";
-        useBtn.textContent = "切换";
+        useBtn.textContent = t("chat.switchBtn");
         useBtn.addEventListener("click", () => void switchToProviderOrProfile({ switchProfileId: sp.id }));
         act.appendChild(useBtn);
       }
@@ -1456,8 +1474,8 @@ export function createChatController({
         const confirmDelBtn = document.createElement("button");
         confirmDelBtn.type = "button";
         confirmDelBtn.className = "drawer-btn mini danger";
-        confirmDelBtn.textContent = "确认删除";
-        confirmDelBtn.title = "第 2 步：再次点击确认移除该模型";
+        confirmDelBtn.textContent = t("chat.confirmDelete");
+        confirmDelBtn.title = t("chat.confirmDeleteTitle");
         confirmDelBtn.addEventListener("click", () => {
           clearPendingDeleteArm();
           void deleteSavedProfile(sp.id);
@@ -1465,10 +1483,10 @@ export function createChatController({
         const cancelDelBtn = document.createElement("button");
         cancelDelBtn.type = "button";
         cancelDelBtn.className = "drawer-btn mini";
-        cancelDelBtn.textContent = "取消";
+        cancelDelBtn.textContent = t("chat.cancel");
         cancelDelBtn.addEventListener("click", () => {
           clearPendingDeleteArm();
-          renderSavedProfiles();
+          renderSavedProfilesList();
         });
         act.appendChild(confirmDelBtn);
         act.appendChild(cancelDelBtn);
@@ -1476,8 +1494,8 @@ export function createChatController({
         const delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "drawer-btn mini danger";
-        delBtn.textContent = "删";
-        delBtn.title = "移除该模型配置（需二次确认）";
+        delBtn.textContent = t("chat.deleteShort");
+        delBtn.title = t("chat.deleteTitle");
         delBtn.addEventListener("click", () => armPendingDeleteProfile(sp.id));
         act.appendChild(delBtn);
       }
@@ -1497,11 +1515,11 @@ export function createChatController({
   function armPendingDeleteProfile(profileId) {
     clearPendingDeleteArm();
     pendingDeleteProfileId = String(profileId || "");
-    renderSavedProfiles();
+    renderSavedProfilesList();
     pendingDeleteTimer = setTimeout(() => {
       pendingDeleteProfileId = "";
       pendingDeleteTimer = null;
-      renderSavedProfiles();
+      renderSavedProfilesList();
     }, 5000);
   }
 
@@ -1511,14 +1529,14 @@ export function createChatController({
       clearTimeout(clearOverrideTimer);
       clearOverrideTimer = null;
     }
-    if (cfgClearOverrideBtn) cfgClearOverrideBtn.textContent = "清除内存覆盖";
+    if (cfgClearOverrideBtn) cfgClearOverrideBtn.textContent = t("chat.cfgClearOverrideBtn");
   }
 
   async function switchToProviderOrProfile(body) {
     try {
       const res = await fetch(withTicket("./chat/config"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify({ ...body, persistMode: "memory" }),
       });
       const data = await res.json().catch(() => null);
@@ -1527,12 +1545,15 @@ export function createChatController({
         configState = data.config;
         modelsState.loaded = false;
         syncConfigUi({ saved: true });
-        showToast?.(`已切换对话模型为 ${configState.providerLabel} (${configState.model})`, 1800);
+        showToast?.(t("chat.switchedProvider", {
+          provider: localizeProviderLabel(configState.provider, configState.providerLabel),
+          model: configState.model,
+        }), 1800);
         return true;
       }
-      showToast?.(data?.error || "切换模型失败", 2200);
+      showToast?.(data?.error ? localizeServerMessage(data.error) : t("chat.switchFailed"), 2200);
     } catch (err) {
-      showToast?.(err instanceof Error ? err.message : "切换模型失败", 2200);
+      showToast?.(err instanceof Error ? err.message : t("chat.switchFailed"), 2200);
     }
     return false;
   }
@@ -1541,7 +1562,7 @@ export function createChatController({
     try {
       const res = await fetch(withTicket("./chat/config"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify({ deleteProfileId: profileId }),
       });
       const data = await res.json().catch(() => null);
@@ -1550,7 +1571,7 @@ export function createChatController({
         configState = data.config;
         modelsState.loaded = false;
         syncConfigUi({ saved: true });
-        showToast?.("已移除该模型提供商", 1800);
+        showToast?.(t("chat.removedProvider"), 1800);
       }
     } catch {}
   }
@@ -1566,44 +1587,44 @@ export function createChatController({
     if (cfgBaseUrlEl) {
       cfgBaseUrlEl.value = sameAsActive ? configState.baseUrl || "" : spec?.defaultBaseUrl || "";
       cfgBaseUrlEl.disabled = managed;
-      cfgBaseUrlEl.placeholder = managed ? "由当前 CNB 仓库自动推导" : spec?.defaultBaseUrl || "https://your-openai-compatible-host/v1";
+      cfgBaseUrlEl.placeholder = managed ? t("chat.cfgBaseUrlCnbPlaceholder") : spec?.defaultBaseUrl || "https://your-openai-compatible-host/v1";
     }
+    const localizedModelHint = localizeModelHint(spec?.modelHint || "");
     if (cfgModelEl) {
       cfgModelEl.value = sameAsActive ? configState.model || "" : spec?.defaultModel || "";
-      cfgModelEl.placeholder = spec?.modelHint || spec?.defaultModel || "输入模型名称 / 接入点 ID";
+      cfgModelEl.placeholder = localizedModelHint || spec?.defaultModel || t("chat.cfgModelPlaceholder");
     }
     if (cfgModelHintEl) {
-      cfgModelHintEl.textContent = spec?.modelHint || (spec?.suggestedModels?.length ? `推荐：${spec.suggestedModels.join(" / ")}` : "");
+      cfgModelHintEl.textContent = localizedModelHint || (spec?.suggestedModels?.length ? t("chat.cfgModelSuggested", { models: spec.suggestedModels.join(" / ") }) : "");
     }
     if (cfgVisionModelEl) {
       cfgVisionModelEl.value = sameAsActive ? configState.visionModel || "" : spec?.defaultVisionModel || "";
-      cfgVisionModelEl.placeholder = spec?.defaultVisionModel || "可选：附带截图时使用的视觉模型";
+      cfgVisionModelEl.placeholder = spec?.defaultVisionModel || t("chat.cfgVisionFallbackPlaceholder");
     }
-    const authHint = "CNB 流水线自动鉴权，无需填写密钥";
     if (cfgApiKeyEl) {
       cfgApiKeyEl.value = "";
       cfgApiKeyEl.disabled = managed;
-      cfgApiKeyEl.placeholder = managed ? authHint : "输入新 Key（留空保留已有 Key）";
+      cfgApiKeyEl.placeholder = managed ? t("chat.cfgApiKeyCnbAuto") : t("chat.cfgApiKeyPlaceholder");
     }
     if (cfgKeyStatusEl) {
       if (managed) {
         cfgKeyStatusEl.textContent = spec.available
-          ? `${authHint}。接口地址由当前 CNB 仓库自动推导，使用 CNB 组织每月免费 AI Credits。`
-          : "CNB 内置 AI 仅在 CNB 流水线中可用，请切换供应商。";
+          ? t("chat.cfgApiKeyCnbAutoDetail")
+          : t("chat.cfgApiKeyCnbUnavailable");
       } else if (sameAsActive && configState?.apiKeyMask) {
         const srcText =
           configState.keySource === "memory"
-            ? "本次内存"
+            ? t("chat.sourceMemory")
             : configState.keySource === "chat_env"
-              ? "独立 Chat Secret"
-              : configState.sourceDetail || "外部环境变量";
-        cfgKeyStatusEl.textContent = `已配置 (${configState.apiKeyMask} · 来源: ${srcText})，留空保存将保留现有 Key`;
+              ? t("chat.sourceChatSecret")
+              : configState.sourceDetail || t("chat.sourceEnv");
+        cfgKeyStatusEl.textContent = t("chat.cfgKeyConfigured", { mask: configState.apiKeyMask, source: srcText });
       } else if (spec?.detectedInEnv) {
-        cfgKeyStatusEl.textContent = "已从环境检测到该供应商通用 Key，留空保存将直接复用";
+        cfgKeyStatusEl.textContent = t("chat.cfgKeyEnvDetected");
       } else if (spec && !spec.apiKeyRequired) {
-        cfgKeyStatusEl.textContent = "可选：本地或无需鉴权的 OpenAI 兼容接口可留空";
+        cfgKeyStatusEl.textContent = t("chat.cfgKeyOptional");
       } else {
-        cfgKeyStatusEl.textContent = "未配置 API Key（仅加密传输，界面永不回显明文）";
+        cfgKeyStatusEl.textContent = t("chat.cfgKeyMissing");
       }
     }
   }
@@ -1616,19 +1637,28 @@ export function createChatController({
 
     if (modelBadgeEl) {
       if (configState.configured) {
-        const srcTag = configState.hasMemoryOverride ? "内存" : configState.source === "chat_env" ? "Chat Secret" : "环境";
+        const srcTag = configState.hasMemoryOverride
+          ? t("chat.sourceShortMemory")
+          : configState.source === "chat_env"
+            ? t("chat.sourceShortSecret")
+            : t("chat.sourceShortEnv");
         modelBadgeEl.textContent = `${configState.model} ▾`;
-        const badge = configState.modelCapability?.badge || "未验证";
+        const badge = localizeCapabilityBadge(configState.modelCapability?.tier, configState.modelCapability?.badge);
         modelBadgeEl.className = "drawer-pill ok chat-model-trigger";
-        modelBadgeEl.title = `${configState.providerLabel} · ${badge} · ${srcTag} (${configState.baseUrl}) — 点击搜索或切换模型`;
+        modelBadgeEl.title = t("chat.modelBadgeTitleConfigured", {
+          provider: localizeProviderLabel(configState.provider, configState.providerLabel),
+          badge,
+          source: srcTag,
+          baseUrl: configState.baseUrl,
+        });
       } else if (configState.needsModel) {
-        modelBadgeEl.textContent = "请填模型 ID ▾";
+        modelBadgeEl.textContent = t("chat.modelFillId");
         modelBadgeEl.className = "drawer-pill warn chat-model-trigger";
-        modelBadgeEl.title = "点击选择或输入模型 ID";
+        modelBadgeEl.title = t("chat.modelBadgeTitleFill");
       } else {
-        modelBadgeEl.textContent = "未配置模型 ▾";
+        modelBadgeEl.textContent = t("chat.modelUnconfigured");
         modelBadgeEl.className = "drawer-pill warn chat-model-trigger";
-        modelBadgeEl.title = "点击选择模型或展开右上角齿轮配置 API Key";
+        modelBadgeEl.title = t("chat.modelBadgeTitleEmpty");
       }
       modelBadgeEl.setAttribute("aria-expanded", modelPickerOpen ? "true" : "false");
     }
@@ -1656,14 +1686,13 @@ export function createChatController({
 
     if (cfgPersistHintEl) {
       if (memoryOnly) {
-        cfgPersistHintEl.textContent = "由宿主内存托管 · 当前模型配置仅在运行内存中生效，不会写入任何云端仓库。";
+        cfgPersistHintEl.textContent = t("chat.persistHostHint");
         cfgPersistHintEl.className = "drawer-hint";
       } else if (canCnb) {
-        cfgPersistHintEl.textContent =
-          `CNB 持久化就绪（运行仓 ${caps.runtimeRepo}）：写入前强制校验目标仓为 private，绝不写入公开仓或 Release。`;
+        cfgPersistHintEl.textContent = t("chat.persistCnbReady", { repo: caps.runtimeRepo });
         cfgPersistHintEl.className = "drawer-hint";
       } else {
-        cfgPersistHintEl.textContent = caps.reason || "当前环境仅支持内存生效。";
+        cfgPersistHintEl.textContent = caps.reason ? localizeServerMessage(caps.reason) : t("chat.persistMemoryOnlyFallback");
         cfgPersistHintEl.className = "drawer-hint warn-text";
       }
     }
@@ -1675,11 +1704,11 @@ export function createChatController({
     const screen = configState.screenCapability;
     const blocked = screen?.vision === false;
     let hint = "";
-    if (screen?.tier === "excluded") hint = "该专用模型不支持桌面对话，请切换推荐模型。";
-    else if (blocked) hint = "仅文本模型，不支持画面截图。请在配置中指定视觉模型。";
-    else if (screen?.tier === "other") hint = "截图能力未验证，请先确认模型支持图片。";
+    if (screen?.tier === "excluded") hint = t("chat.screenHintExcluded");
+    else if (blocked) hint = t("chat.screenHintTextOnly");
+    else if (screen?.tier === "other") hint = t("chat.screenHintOther");
     else if (configState.visionModel && configState.visionModel !== configState.model) {
-      hint = `附带截图时将使用 ${configState.visionModel}`;
+      hint = t("chat.screenHintVisionModel", { model: configState.visionModel });
     }
     if (attachScreenEl) {
       attachScreenEl.disabled = blocked;
@@ -1747,12 +1776,10 @@ export function createChatController({
     if (expandBtn) {
       expandBtn.classList.toggle("active", composerExpanded);
       expandBtn.setAttribute("aria-pressed", composerExpanded ? "true" : "false");
-      expandBtn.textContent = composerExpanded ? "⤡ 收起" : "⤢ 展开";
+      expandBtn.textContent = composerExpanded ? t("chat.collapseBtn") : t("chat.expandBtn");
     }
     if (inputEl) {
-      inputEl.placeholder = composerExpanded
-        ? "长文本编辑模式：Enter 换行，Cmd/Ctrl+Enter 或点击「发送」发送…"
-        : "用自然语言指挥云桌面… 支持粘贴截图或拖拽图片/文件 (Enter 发送，Shift+Enter 换行)";
+      inputEl.placeholder = composerExpanded ? t("chat.inputPlaceholderExpanded") : t("chat.inputPlaceholder");
     }
     syncChatComposerLayout();
     inputEl?.focus?.({ preventScroll: true });
@@ -1764,8 +1791,12 @@ export function createChatController({
     if (sendBtn) {
       sendBtn.hidden = busy;
       sendBtn.disabled = sendLocked || inputOverLimit;
-      sendBtn.textContent = uploadingAttachments ? "上传中…" : composerExpanded ? "发送 ⌘↵" : "发送";
-      sendBtn.title = composerExpanded ? "Cmd/Ctrl+Enter 发送" : "Enter 发送（Shift+Enter 换行）";
+      sendBtn.textContent = uploadingAttachments
+        ? t("chat.sendBtnUploading")
+        : composerExpanded
+          ? t("chat.sendBtnExpanded")
+          : t("chat.sendBtn");
+      sendBtn.title = composerExpanded ? t("chat.sendTitleExpanded") : t("chat.sendTitleNormal");
     }
     if (stopBtn) {
       stopBtn.hidden = !busy;
@@ -1778,8 +1809,8 @@ export function createChatController({
       attachBtn.disabled = sendLocked;
       attachBtn.textContent =
         pendingAttachments.length > 0
-          ? `📎 附件 (${pendingAttachments.length}/${MAX_PENDING_ATTACHMENTS})`
-          : "📎 附件";
+          ? t("chat.attachBtnCount", { count: pendingAttachments.length, max: MAX_PENDING_ATTACHMENTS })
+          : t("chat.attachBtn");
     }
     if (expandBtn) expandBtn.disabled = disabled || uploadingAttachments;
     if (clearBtn) clearBtn.disabled = disabled || uploadingAttachments;
@@ -1840,7 +1871,7 @@ export function createChatController({
       nameEl.title = item.name;
       const metaEl = document.createElement("span");
       metaEl.className = "chat-att-meta";
-      metaEl.textContent = `${item.kind === "image" ? "图片" : "文件"} · ${formatAttachmentBytes(item.size)}`;
+      metaEl.textContent = `${item.kind === "image" ? t("chat.attKindImage") : t("chat.attKindFile")} · ${formatAttachmentBytes(item.size)}`;
       info.appendChild(nameEl);
       info.appendChild(metaEl);
       chip.appendChild(info);
@@ -1848,8 +1879,8 @@ export function createChatController({
       const rmBtn = document.createElement("button");
       rmBtn.type = "button";
       rmBtn.className = "chat-att-remove";
-      rmBtn.title = `移除 ${item.name}`;
-      rmBtn.setAttribute("aria-label", `移除 ${item.name}`);
+      rmBtn.title = t("chat.attRemove", { name: item.name });
+      rmBtn.setAttribute("aria-label", t("chat.attRemove", { name: item.name }));
       rmBtn.textContent = "✕";
       rmBtn.disabled = uploadingAttachments;
       rmBtn.addEventListener("click", (e) => {
@@ -1865,11 +1896,11 @@ export function createChatController({
 
   function addPendingFiles(fileList, { source = "picker" } = {}) {
     if (getLifecyclePhase?.() !== "running") {
-      showToast?.("云桌面未运行，暂时无法添加附件", 1800);
+      showToast?.(t("chat.attNotRunning"), 1800);
       return 0;
     }
     if (uploadingAttachments) {
-      showToast?.("正在上传附件，请稍候", 1500);
+      showToast?.(t("chat.attUploading"), 1500);
       return 0;
     }
     const files = Array.from(fileList || []).filter((f) => f && typeof f.size === "number");
@@ -1916,18 +1947,18 @@ export function createChatController({
       syncBusyUi();
       if (source === "paste") {
         showToast?.(
-          added === 1 ? "已粘贴附件到输入框，可直接按 Enter 发送" : `已粘贴 ${added} 个附件到输入框`,
+          added === 1 ? t("chat.attPastedOne") : t("chat.attPastedMany", { count: added }),
           1800,
         );
       } else if (source === "drop") {
-        showToast?.(added === 1 ? "已添加拖拽附件" : `已添加 ${added} 个附件`, 1600);
+        showToast?.(added === 1 ? t("chat.attDroppedOne") : t("chat.attDroppedMany", { count: added }), 1600);
       }
       inputEl?.focus({ preventScroll: true });
     }
     if (skippedSize > 0) {
-      showToast?.(`有 ${skippedSize} 个文件超过 100 MiB 限制，已忽略`, 2400);
+      showToast?.(t("chat.attTooLarge", { count: skippedSize }), 2400);
     } else if (skippedCap > 0) {
-      showToast?.(`单条消息最多附带 ${MAX_PENDING_ATTACHMENTS} 个附件`, 2200);
+      showToast?.(t("chat.attMaxReached", { max: MAX_PENDING_ATTACHMENTS }), 2200);
     }
     return added;
   }
@@ -2006,13 +2037,13 @@ export function createChatController({
 
   async function openUrlInCloudBrowser(url, triggerEl) {
     if (getLifecyclePhase?.() !== "running") {
-      showToast?.("云桌面未运行，无法在云端浏览器打开", 2000);
+      showToast?.(t("chat.openUrlNotRunning"), 2000);
       return false;
     }
     if (triggerEl?.dataset?.opening === "1") return false;
     if (triggerEl?.dataset) triggerEl.dataset.opening = "1";
     triggerEl?.classList?.add?.("opening");
-    showToast?.("正在云端 Chrome 新标签页打开…", 1600);
+    showToast?.(t("chat.openUrlOpening"), 1600);
     try {
       const res = await fetch(withTicket("./browser/open"), {
         method: "POST",
@@ -2021,15 +2052,15 @@ export function createChatController({
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data?.ok === false) {
-        showToast?.(`云端浏览器打开失败：${data?.error || `HTTP ${res.status}`}`, 2600);
+        showToast?.(t("chat.openUrlFailed", { error: localizeServerMessage(data?.error || `HTTP ${res.status}`) }), 2600);
         return false;
       }
       const label = String(data?.title || url).replace(/\s+/g, " ").trim();
-      showToast?.(`已在云端 Chrome 打开：${label.length > 56 ? `${label.slice(0, 55)}…` : label}`, 2200);
+      showToast?.(t("chat.openUrlOpened", { label: label.length > 56 ? `${label.slice(0, 55)}…` : label }), 2200);
       onCloudLinkOpened?.({ url: data?.url || url, title: data?.title || "" });
       return true;
     } catch (err) {
-      showToast?.(`云端浏览器打开失败：${err instanceof Error ? err.message : String(err)}`, 2600);
+      showToast?.(t("chat.openUrlFailed", { error: err instanceof Error ? err.message : String(err) }), 2600);
       return false;
     } finally {
       if (triggerEl?.dataset) delete triggerEl.dataset.opening;
@@ -2043,7 +2074,7 @@ export function createChatController({
       if (typeof onOpenWorkspacePath === "function") {
         await onOpenWorkspacePath(relPath, displayPath);
       } else {
-        showToast?.(`路径：${displayPath || `/workspace/${relPath}`}`, 1800);
+        showToast?.(t("chat.pathToast", { path: displayPath || `/workspace/${relPath}` }), 1800);
       }
     },
   };
@@ -2063,7 +2094,7 @@ export function createChatController({
     badge.textContent = step.running
       ? step.progressLabel || "…"
       : step.handoff
-        ? "接管"
+        ? t("chat.stepHandoff")
         : step.ok
           ? "✓"
           : "✕";
@@ -2104,35 +2135,35 @@ export function createChatController({
     body.className = "chat-step-body";
     if (step.argsSummary) {
       const line = document.createElement("div");
-      line.textContent = `参数：${step.argsSummary}`;
+      line.textContent = t("chat.stepArgs", { value: localizeServerMessage(step.argsSummary) });
       body.appendChild(line);
     }
     if (step.url) {
       const line = document.createElement("div");
       const safeStepUrl = normalizeSafeHttpUrl(step.url);
       if (safeStepUrl) {
-        line.appendChild(document.createTextNode("页面："));
+        line.appendChild(document.createTextNode(t("chat.stepPage")));
         line.appendChild(buildLinkGroupEl({ type: "link", label: step.url, url: safeStepUrl }, inlineHandlers));
       } else {
-        line.textContent = `页面：${step.url}`;
+        line.textContent = `${t("chat.stepPage")}${step.url}`;
       }
       body.appendChild(line);
     }
     if (Number.isInteger(step.exitCode)) {
       const line = document.createElement("div");
-      line.textContent = `退出码：${step.exitCode}`;
+      line.textContent = t("chat.stepExitCode", { value: step.exitCode });
       body.appendChild(line);
     }
     if (step.summary) {
       const line = document.createElement("div");
       line.className = "chat-step-summary";
-      line.textContent = `结果：${step.summary}`;
+      line.textContent = t("chat.stepResult", { value: localizeServerMessage(step.summary) });
       body.appendChild(line);
     }
     if (step.error && !step.ok) {
       const line = document.createElement("div");
       line.className = "chat-step-error";
-      line.textContent = `错误：${step.error}`;
+      line.textContent = t("chat.stepError", { value: localizeServerMessage(step.error) });
       body.appendChild(line);
     }
     details.appendChild(body);
@@ -2150,20 +2181,14 @@ export function createChatController({
       empty.className = "chat-welcome";
       const title = document.createElement("div");
       title.className = "chat-welcome-title";
-      title.textContent = "CloudDive 内置 AI 自然语言助手";
+      title.textContent = t("chat.welcomeTitle");
       const desc = document.createElement("div");
       desc.className = "chat-welcome-desc";
-      desc.textContent = configState?.configured
-        ? "支持多步工具协同：联网搜索 (web_search)、操控浏览器 (browser)、执行命令 (exec)、桌面 GUI (desktop) 与 Skydive 标注。"
-        : "请先点击右上角「⚙ 配置」选择供应商。CNB 流水线可直接使用内置 AI。";
+      desc.textContent = configState?.configured ? t("chat.welcomeReady") : t("chat.welcomeSetup");
       empty.appendChild(title);
       empty.appendChild(desc);
 
-      const starters = [
-        "帮我检查 /workspace 目录和系统资源使用情况",
-        "帮我联网搜索最新的 Node.js LTS 版本号",
-        "查看云端浏览器当前打开了哪些标签页",
-      ];
+      const starters = [t("chat.starter1"), t("chat.starter2"), t("chat.starter3")];
       const chips = document.createElement("div");
       chips.className = "chat-starter-chips";
       for (const s of starters) {
@@ -2190,7 +2215,7 @@ export function createChatController({
         if (msg.attachedScreen) {
           const tag = document.createElement("div");
           tag.className = "chat-attach-tag";
-          tag.textContent = "📷 已附带当前桌面截图";
+          tag.textContent = t("chat.attachedScreenshotTag");
           row.appendChild(tag);
         }
         const bubble = document.createElement("div");
@@ -2205,10 +2230,10 @@ export function createChatController({
               const imgBtn = document.createElement("button");
               imgBtn.type = "button";
               imgBtn.className = "chat-msg-att-img-btn";
-              imgBtn.title = `点击预览大图 · ${att.path || `/workspace/${att.relPath}`}`;
+              imgBtn.title = t("chat.attPreviewImgTitle", { path: att.path || `/workspace/${att.relPath}` });
               const img = document.createElement("img");
               img.className = "chat-msg-att-img";
-              img.alt = att.name || "图片附件";
+              img.alt = att.name || t("chat.attImgAlt");
               img.loading = "lazy";
               img.src = withTicket(`./files/preview?path=${encodeURIComponent(att.relPath)}`);
               imgBtn.appendChild(img);
@@ -2230,7 +2255,7 @@ export function createChatController({
               const fileBtn = document.createElement("button");
               fileBtn.type = "button";
               fileBtn.className = "chat-msg-att-file";
-              fileBtn.title = `点击在「文件」面板中定位并预览 · ${att.path || `/workspace/${att.relPath}`}`;
+              fileBtn.title = t("chat.attLocateFileTitle", { path: att.path || `/workspace/${att.relPath}` });
               const ico = document.createElement("span");
               ico.setAttribute("aria-hidden", "true");
               ico.textContent = "📎";
@@ -2267,7 +2292,9 @@ export function createChatController({
             const toggleBtn = document.createElement("button");
             toggleBtn.type = "button";
             toggleBtn.className = "chat-user-expand-btn";
-            toggleBtn.textContent = isExpanded ? "收起" : `展开全部（共 ${msg.content.length.toLocaleString()} 字）`;
+            toggleBtn.textContent = isExpanded
+              ? t("chat.msgCollapse")
+              : t("chat.msgExpandAll", { count: msg.content.length.toLocaleString() });
             toggleBtn.addEventListener("click", (e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -2310,7 +2337,11 @@ export function createChatController({
             statusHost.className = "chat-msg-text";
             const typing = document.createElement("span");
             typing.className = "chat-typing";
-            typing.textContent = hasRunningStep ? "正在执行工具…" : renderItems.length === 0 ? "思考中…" : "继续生成中…";
+            typing.textContent = hasRunningStep
+              ? t("chat.runExecTool")
+              : renderItems.length === 0
+                ? t("chat.runThinking")
+                : t("chat.runContinue");
             statusHost.appendChild(typing);
             card.appendChild(statusHost);
           }
@@ -2319,40 +2350,38 @@ export function createChatController({
         if (msg.externalHandoffNotice) {
           const ext = document.createElement("div");
           ext.className = "chat-msg-banner warn";
-          ext.textContent = msg.externalHandoffNotice;
+          ext.textContent = localizeServerMessage(msg.externalHandoffNotice);
           card.appendChild(ext);
         }
         if (msg.sessionNotice && msg.sessionNotice !== msg.externalHandoffNotice) {
           const sn = document.createElement("div");
           sn.className = "chat-msg-banner warn";
-          sn.textContent = msg.sessionNotice;
+          sn.textContent = localizeServerMessage(msg.sessionNotice);
           card.appendChild(sn);
         }
         if (msg.handoff) {
           const ho = document.createElement("div");
           ho.className = "chat-msg-banner warn";
-          ho.textContent = msg.handoffMessage || "已因人工接管暂停后续操作；完成桌面操作后请点击「Return to Agent」再继续。";
+          ho.textContent = msg.handoffMessage ? localizeServerMessage(msg.handoffMessage) : t("chat.handoffPausedDefault");
           card.appendChild(ho);
         }
         if (msg.disconnectNotice) {
           const dc = document.createElement("div");
           dc.className = "chat-msg-banner warn";
-          dc.textContent = msg.disconnectNotice;
+          dc.textContent = localizeServerMessage(msg.disconnectNotice);
           card.appendChild(dc);
         }
         if (msg.aborted) {
           const ab = document.createElement("div");
           ab.className = msg.abortReason === "disconnect" ? "chat-msg-banner warn" : "chat-msg-banner muted";
           ab.textContent =
-            msg.abortReason === "disconnect"
-              ? "流连接中断，已同步服务端最新状态（未手动停止）。"
-              : "已手动停止本轮回复。";
+            msg.abortReason === "disconnect" ? t("chat.disconnectedSynced") : t("chat.abortedManual");
           card.appendChild(ab);
         }
         if (msg.error) {
           const er = document.createElement("div");
           er.className = "chat-msg-banner err";
-          er.textContent = msg.error;
+          er.textContent = localizeServerMessage(msg.error);
           card.appendChild(er);
         }
         row.appendChild(card);
@@ -2426,20 +2455,20 @@ export function createChatController({
     const spec = findProviderSpec(provider);
     if (spec?.pipelineManaged && !spec.available) {
       if (cfgFeedbackEl) {
-        cfgFeedbackEl.textContent = "CNB 内置 AI 仅在 CNB 主机可用，请切换其他厂商或自定义接口。";
+        cfgFeedbackEl.textContent = t("chat.testCnbUnavailable");
         cfgFeedbackEl.className = "drawer-hint warn-text";
       }
       return;
     }
     if (cfgTestBtn) cfgTestBtn.disabled = true;
     if (cfgFeedbackEl) {
-      cfgFeedbackEl.textContent = "正在校验连接并拉取可用模型…";
+      cfgFeedbackEl.textContent = t("chat.testRunning");
       cfgFeedbackEl.className = "drawer-hint";
     }
     try {
       const res = await fetch(withTicket("./chat/test"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify({
           provider,
           ...(baseUrl ? { baseUrl } : {}),
@@ -2462,12 +2491,13 @@ export function createChatController({
         renderModelPickerList();
       }
       if (cfgFeedbackEl) {
-        cfgFeedbackEl.textContent = data.ok ? `✓ ${data.message}` : `✕ ${data.message || "校验失败"}`;
+        const msg = localizeServerMessage(data.message || "");
+        cfgFeedbackEl.textContent = data.ok ? `✓ ${msg}` : `✕ ${msg || t("chat.testFailed")}`;
         cfgFeedbackEl.className = data.ok ? "drawer-hint ok-text" : "drawer-hint err-text";
       }
     } catch {
       if (cfgFeedbackEl) {
-        cfgFeedbackEl.textContent = "连接测试失败，请检查网络。";
+        cfgFeedbackEl.textContent = t("chat.testNetworkErr");
         cfgFeedbackEl.className = "drawer-hint err-text";
       }
     } finally {
@@ -2480,7 +2510,7 @@ export function createChatController({
     const current = configState;
     if (!current?.keyConfigured || cfgProviderEl.value !== current.provider ||
         cfgBaseUrlEl.value.trim() !== current.baseUrl || cfgApiKeyEl.value.trim()) {
-      cfgFeedbackEl.textContent = "请先保存供应商配置，再检测模型。";
+      cfgFeedbackEl.textContent = t("chat.probeSaveFirst");
       cfgFeedbackEl.className = "drawer-hint warn-text";
       return;
     }
@@ -2489,20 +2519,20 @@ export function createChatController({
       return;
     }
     cfgProbeBtn.disabled = true;
-    cfgFeedbackEl.textContent = "正在检测工具调用能力…";
+    cfgFeedbackEl.textContent = t("chat.probeRunning");
     cfgFeedbackEl.className = "drawer-hint";
     try {
       const response = await fetch(withTicket("./chat/probe"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify({ model, provider: current.provider }),
       });
       const data = await response.json();
       if (current !== configState) return;
-      cfgFeedbackEl.textContent = `${model} · ${data.message || "检测失败，请稍后重试。"}`;
+      cfgFeedbackEl.textContent = `${model} · ${data.message ? localizeServerMessage(data.message) : t("chat.probeFailed")}`;
       cfgFeedbackEl.className = data.ok ? "drawer-hint ok-text" : "drawer-hint warn-text";
     } catch {
-      if (current === configState) cfgFeedbackEl.textContent = "检测失败，请检查网络连接。";
+      if (current === configState) cfgFeedbackEl.textContent = t("chat.probeNetworkErr");
     } finally {
       cfgProbeBtn.disabled = false;
     }
@@ -2538,23 +2568,23 @@ export function createChatController({
 
     if (cfgSaveBtn) cfgSaveBtn.disabled = true;
     if (cfgFeedbackEl) {
-      cfgFeedbackEl.textContent = persistMode === "memory" ? "正在保存内存配置…" : "正在校验私有仓并实时保存 Secret…";
+      cfgFeedbackEl.textContent = persistMode === "memory" ? t("chat.saveMemoryBusy") : t("chat.saveSecretBusy");
       cfgFeedbackEl.className = "drawer-hint";
     }
     try {
       const res = await fetch(withTicket("./chat/config"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        const errMsg = data.error || `HTTP ${res.status}`;
+        const errMsg = localizeServerMessage(data.error || `HTTP ${res.status}`);
         if (cfgFeedbackEl) {
-          cfgFeedbackEl.textContent = `保存失败：${errMsg}`;
+          cfgFeedbackEl.textContent = t("chat.saveFailed", { error: errMsg });
           cfgFeedbackEl.className = "drawer-hint err-text";
         }
-        showToast?.(`保存失败：${errMsg}`, 2800);
+        showToast?.(t("chat.saveFailed", { error: errMsg }), 2800);
         return;
       }
       configRefreshSeq += 1;
@@ -2562,12 +2592,16 @@ export function createChatController({
       modelsState.loaded = false;
       syncConfigUi({ saved: true });
       const p = data.persistence || {};
-      let okText = "已更新本次内存配置（立即生效）";
+      let okText = t("chat.saveMemoryOk");
       if (p.persisted) {
         okText =
           p.mode === "independent"
-            ? `已写入独立私有 Secret (${p.secretsRepo}/${p.secretsFile})${p.cnbYmlUpdated ? " 并更新 .cnb.yml imports" : ""}`
-            : `已无损合并到公共私有 Secret (${p.secretsRepo}/${p.secretsFile})`;
+            ? t("chat.saveDedicatedOk", {
+              repo: p.secretsRepo,
+              file: p.secretsFile,
+              updated: p.cnbYmlUpdated ? t("chat.saveCnbYmlUpdated") : "",
+            })
+            : t("chat.saveCommonOk", { repo: p.secretsRepo, file: p.secretsFile });
       }
       if (cfgFeedbackEl) {
         cfgFeedbackEl.textContent = okText;
@@ -2581,10 +2615,10 @@ export function createChatController({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (cfgFeedbackEl) {
-        cfgFeedbackEl.textContent = `网络异常：${msg}`;
+        cfgFeedbackEl.textContent = t("chat.networkErr", { error: msg });
         cfgFeedbackEl.className = "drawer-hint err-text";
       }
-      showToast?.(`保存失败：${msg}`, 2400);
+      showToast?.(t("chat.saveFailed", { error: msg }), 2400);
     } finally {
       if (cfgSaveBtn) cfgSaveBtn.disabled = false;
     }
@@ -2593,7 +2627,7 @@ export function createChatController({
   async function clearMemoryOverride() {
     if (!clearOverrideArmed) {
       clearOverrideArmed = true;
-      if (cfgClearOverrideBtn) cfgClearOverrideBtn.textContent = "再次点击确认清除";
+      if (cfgClearOverrideBtn) cfgClearOverrideBtn.textContent = t("chat.cfgClearOverrideConfirm");
       clearOverrideTimer = setTimeout(resetClearOverrideArm, 5000);
       return;
     }
@@ -2603,7 +2637,7 @@ export function createChatController({
       const res = await fetch(withTicket("./chat/config"), { method: "DELETE" });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
       if (!res.ok || data.ok === false) {
-        showToast?.(`清除失败：${data.error || `HTTP ${res.status}`}`, 2200);
+        showToast?.(t("chat.clearOverrideFailed", { error: localizeServerMessage(data.error || `HTTP ${res.status}`) }), 2200);
         return;
       }
       configRefreshSeq += 1;
@@ -2611,10 +2645,10 @@ export function createChatController({
       modelsState.loaded = false;
       syncConfigUi({ saved: true });
       if (cfgFeedbackEl) {
-        cfgFeedbackEl.textContent = "已清除本次内存覆盖，回落至外部 Secret / 环境变量配置。";
+        cfgFeedbackEl.textContent = t("chat.clearOverrideOk");
         cfgFeedbackEl.className = "drawer-hint";
       }
-      showToast?.("已清除本次内存覆盖", 1800);
+      showToast?.(t("chat.clearOverrideToast"), 1800);
     } finally {
       if (cfgClearOverrideBtn) cfgClearOverrideBtn.disabled = false;
     }
@@ -2661,7 +2695,7 @@ export function createChatController({
       }
     } catch {}
     if (aiMsg) {
-      aiMsg.disconnectNotice = "流连接中断，同步最新状态失败，请刷新页面或重新发送。";
+      aiMsg.disconnectNotice = t("chat.disconnectSyncFailed");
       renderMessages({ scrollToBottom: true });
     }
     return false;
@@ -2676,9 +2710,9 @@ export function createChatController({
       awaitingReturnRevision = null;
       if (handoffNoticeEl) handoffNoticeEl.hidden = true;
       renderMessages({ scrollToBottom: false });
-      showToast?.("已清空对话历史（仅内存）", 1600);
+      showToast?.(t("chat.clearedHistory"), 1600);
     } catch {
-      showToast?.("清空对话失败", 1800);
+      showToast?.(t("chat.clearHistoryFailed"), 1800);
     }
   }
 
@@ -2712,7 +2746,7 @@ export function createChatController({
     try {
       const res = await fetch(withTicket("./chat/send"), {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
         body: JSON.stringify(payload),
         signal: ac.signal,
       });
@@ -2727,7 +2761,7 @@ export function createChatController({
           return;
         }
         aiMsg.streaming = false;
-        aiMsg.error = data.error || `请求失败 (HTTP ${res.status})`;
+        aiMsg.error = data.error ? localizeServerMessage(data.error) : t("chat.requestFailedHttp", { status: res.status });
         if (data.needsConfig) setConfigOpen(true);
         renderMessages({ scrollToBottom: true });
         return;
@@ -2753,12 +2787,12 @@ export function createChatController({
             if (d.externalHandoffWaiting === true) {
               aiMsg.externalHandoffWaiting = true;
               aiMsg.externalHandoffNotice =
-                d.notice || "当前存在外部 handoff 等待中，未自动接管控制权；请先完成桌面操作并点击「Return to Agent」。";
+                d.notice ? localizeServerMessage(d.notice) : t("chat.externalHandoffNotice");
               if (handoffNoticeEl) handoffNoticeEl.hidden = false;
               showToast?.(aiMsg.externalHandoffNotice, 3000);
             } else if (typeof d.notice === "string" && d.notice) {
-              aiMsg.sessionNotice = d.notice;
-              showToast?.(d.notice, 3200);
+              aiMsg.sessionNotice = localizeServerMessage(d.notice);
+              showToast?.(aiMsg.sessionNotice, 3200);
             }
           } else if (ev.event === "delta") {
             const deltaText = String(d.text || "");
@@ -2789,7 +2823,7 @@ export function createChatController({
               const cur = Number(d.stepIndex);
               const tot = Number(d.totalSteps);
               const act = d.stepLabel
-                ? ` · ${String(d.stepLabel)}`
+                ? ` · ${localizeServerMessage(String(d.stepLabel))}`
                 : d.stepAction
                   ? ` · ${String(d.stepAction)}`
                   : "";
@@ -2827,7 +2861,7 @@ export function createChatController({
             if (handoffNoticeEl) handoffNoticeEl.hidden = false;
           } else if (ev.event === "error") {
             sawError = true;
-            aiMsg.error = String(d.message || "模型请求出错");
+            aiMsg.error = d.message ? localizeServerMessage(String(d.message)) : t("chat.modelRequestError");
           } else if (ev.event === "done") {
             sawDone = true;
             aiMsg.streaming = false;
@@ -2856,7 +2890,7 @@ export function createChatController({
         aiMsg.abortReason = "user";
         renderMessages({ scrollToBottom: true });
       } else if (outcome === "disconnected") {
-        aiMsg.disconnectNotice = "流连接中断，正在同步最新状态…";
+        aiMsg.disconnectNotice = t("chat.disconnectSyncing");
         renderMessages({ scrollToBottom: true });
         await syncHistoryAfterDisconnect(aiMsg);
       } else {
@@ -2875,7 +2909,7 @@ export function createChatController({
         aiMsg.abortReason = "user";
         renderMessages({ scrollToBottom: true });
       } else {
-        aiMsg.disconnectNotice = "流连接中断，正在同步最新状态…";
+        aiMsg.disconnectNotice = t("chat.disconnectSyncing");
         renderMessages({ scrollToBottom: true });
         await syncHistoryAfterDisconnect(aiMsg);
       }
@@ -2894,14 +2928,14 @@ export function createChatController({
     const hasPending = pendingAttachments.length > 0;
     if (!text && !hasPending) return;
     if (text.length > MAX_CHAT_INPUT_CHARS) {
-      showToast?.(`消息超出 ${MAX_CHAT_INPUT_CHARS.toLocaleString()} 字上限，请精简后再发送`, 2600);
+      showToast?.(t("chat.inputTooLong", { max: MAX_CHAT_INPUT_CHARS.toLocaleString() }), 2600);
       return;
     }
 
     if (!configState) await loadConfig();
     if (!configState?.configured) {
       setConfigOpen(true);
-      showToast?.("请先完成供应商与模型配置", 2200);
+      showToast?.(t("chat.configureFirst"), 2200);
       return;
     }
 
@@ -2952,7 +2986,7 @@ export function createChatController({
         uploadingAttachments = false;
         renderPendingAttachments();
         syncBusyUi();
-        showToast?.(`附件上传失败：${err instanceof Error ? err.message : String(err)}`, 3000);
+        showToast?.(t("chat.attUploadFailed", { error: err instanceof Error ? err.message : String(err) }), 3000);
         return;
       }
       uploadingAttachments = false;
@@ -2986,11 +3020,11 @@ export function createChatController({
 
   async function resumeAfterReturn(revision = null) {
     if (busy || getLifecyclePhase?.() !== "running") return;
-    showToast?.("已感知交还控制权，AI 自动继续处理中…", 2400);
+    showToast?.(t("chat.returnedResuming"), 2400);
     const userMsg = {
       id: `local_u_${Date.now()}`,
       role: "user",
-      content: "✓ 已交还控制权，继续任务",
+      content: t("chat.returnedResumeMsg"),
       attachedScreen: false,
       resumedFromHandoff: true,
     };
@@ -3213,7 +3247,7 @@ export function createChatController({
       if (expandBtn) {
         expandBtn.classList.remove("active");
         expandBtn.setAttribute("aria-pressed", "false");
-        expandBtn.textContent = "⤢ 展开";
+        expandBtn.textContent = t("chat.expandBtn");
       }
       manualInputHeight = nextH;
       syncChatComposerLayout();
@@ -3312,6 +3346,22 @@ export function createChatController({
 
   syncChatComposerLayout();
   syncBusyUi();
+
+  onViewerLangChange(() => {
+    if (configState) syncConfigUi({ saved: false });
+    if (modelPickerOpen) renderModelPickerList();
+    if (inputEl) {
+      inputEl.placeholder = composerExpanded ? t("chat.inputPlaceholderExpanded") : t("chat.inputPlaceholder");
+    }
+    if (expandBtn) {
+      expandBtn.textContent = composerExpanded ? t("chat.collapseBtn") : t("chat.expandBtn");
+    }
+    renderPendingAttachments();
+    syncChatComposerLayout();
+    syncBusyUi();
+    if (busy) updateRunPillUi();
+    renderMessages({ scrollToBottom: false });
+  });
 
   function setRuntimeMode(nextMode) {
     if (!nextMode || typeof nextMode !== "object") return;

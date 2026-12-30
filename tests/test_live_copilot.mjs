@@ -790,8 +790,10 @@ try {
 {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
   const viewerHtml = readFileSync(join(repoRoot, "runtime/viewer.html"), "utf8");
+  const i18nSrc = readFileSync(join(repoRoot, "runtime/viewer-i18n.mjs"), "utf8");
   assert.ok(
-    viewerHtml.includes('showToast("当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作", 4000)'),
+    viewerHtml.includes('showToast(t("toast.userInControlReturnToAgent"), 4000)') &&
+      i18nSrc.includes("当前由你控制画面，点击底部 Return to Agent 后 AI 才能操作"),
     "viewer.html must show Return to Agent toast on handoff tool_result",
   );
 }

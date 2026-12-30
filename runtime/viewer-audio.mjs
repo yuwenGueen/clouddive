@@ -2,6 +2,8 @@
 // Pure browser ES Module (zero build tools); pure PCM decoding & jitter scheduler helpers
 // are exported for Node unit tests.
 
+import { t } from "./viewer-i18n.mjs";
+
 export const AUDIO_FRAME_PCM16 = 0x11;
 export const AUDIO_HEADER_BYTES = 13;
 
@@ -248,17 +250,17 @@ export function createDesktopAudioPlayer({
 
   function enable() {
     if (!available) {
-      showToast?.("当前容器未就绪远程音频（PulseAudio 未启动或 CLOUDDIVE_AUDIO=0）", 2400);
+      showToast?.(t("toast.audioUnavailable"), 2400);
       return false;
     }
     if (voiceActive) {
-      showToast?.("实时语音副驾运行中：为避免回声啸叫，桌面音频已保持静音（停止语音后可开启）", 2600);
+      showToast?.(t("toast.audioMutedByVoice"), 2600);
       mutedByVoice = true;
       emitState();
       return false;
     }
     if (!ensureAudioContextUnlocked()) {
-      showToast?.("当前浏览器不支持 Web Audio API 音频播放", 2200);
+      showToast?.(t("toast.audioUnsupported"), 2200);
       return false;
     }
     mutedByVoice = false;
@@ -275,7 +277,7 @@ export function createDesktopAudioPlayer({
     stopPlaybackNodes();
     emitState();
     if (wasEnabled && !silent) {
-      showToast?.("桌面音频已静音（服务端将在 2 秒后停止采集）", 1800);
+      showToast?.(t("toast.audioMuted"), 1800);
     }
   }
 
@@ -303,7 +305,7 @@ export function createDesktopAudioPlayer({
     if (voiceActive && enabled) {
       mutedByVoice = true;
       disable({ silent: true });
-      showToast?.("实时语音副驾已开启，已自动静音桌面回传音频以防回声啸叫", 2800);
+      showToast?.(t("toast.audioAutoMutedByVoice"), 2800);
     } else if (!voiceActive) {
       mutedByVoice = false;
       emitState();
