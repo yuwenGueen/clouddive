@@ -1530,6 +1530,7 @@ const VALID_BROWSER_BATCH_STEP_ACTIONS = new Set([
   "switch_tab",
   "read",
   "snapshot",
+  "screenshot",
   "url",
   "title",
   "evaluate",

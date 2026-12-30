@@ -340,6 +340,10 @@ sleep 0.2
         if (failOnStep !== null && args.ref === failOnStep) {
           return { exitCode: 1, result: { ok: false, action: args.action, error: `Ref ${failOnStep} not found` } };
         }
+        const mockTabs = [
+          { index: 0, tabId: "t1", active: false, url: "https://old.example.test", title: "Old" },
+          { index: 1, tabId: "t2", active: true, url: args.url || `https://example.test/step-${callIdx}`, title: `Step ${callIdx}` },
+        ];
         return {
           exitCode: 0,
           result: {
@@ -347,6 +351,14 @@ sleep 0.2
             action: args.action,
             url: args.url || `https://example.test/step-${callIdx}`,
             title: `Step ${callIdx}`,
+            tabs: mockTabs.map((t) => `${t.index}: ${t.url} — ${t.title}`),
+            tabDetails: mockTabs,
+            tabsSummary: mockTabs,
+            activeIndex: 1,
+            tabId: "t2",
+            ...(args.action === "screenshot" || args.screenshot === true
+              ? { screenshot: `/tmp/clouddive-run/shot-step-${callIdx}${args.full_page ? "-full" : ""}.jpg` }
+              : {}),
             ...(args.include_context === true
               ? { excerpt: `Context@${callIdx}`, elements: [{ ref: callIdx, tag: "button", name: `Btn ${callIdx}` }] }
               : {}),
@@ -435,6 +447,55 @@ sleep 0.2
       assert.equal(gw.browserCalls[3].args.include_context, true, "Last step must default include_context=true");
       assert.equal(bOk.result.excerpt, "Context@4");
       assert.equal(bOk.result.elements[0].ref, 4);
+      // Payload deduplication: no per-step tabsSummary, no duplicate top-level tabs/tabDetails, and last promoted context isn't repeated in results[last]
+      assert.equal(bOk.result.results.every((s) => s.tabsSummary === undefined), true, "Per-step results must omit redundant tabsSummary");
+      assert.equal(Array.isArray(bOk.result.tabsSummary), true, "Top-level tabsSummary must remain present");
+      assert.equal(bOk.result.tabs, undefined, "Top-level batch result must omit redundant tabs array");
+      assert.equal(bOk.result.tabDetails, undefined, "Top-level batch result must omit redundant tabDetails array");
+      assert.equal(bOk.result.results[3].excerpt, undefined, "Last step must not duplicate top-level excerpt");
+      assert.equal(bOk.result.results[3].elements, undefined, "Last step must not duplicate top-level elements");
+      assert.equal(bOk.result.results[1].excerpt, "Context@2", "Distinct explicit intermediate context must still be preserved");
+
+      // (c2) Batch supports both explicit { action: "screenshot" } step and top-level screenshot: true (+ full_page)
+      gw.browserCalls.length = 0;
+      const bStepShot = await fetch(`${gw.base}/browser`, {
+        method: "POST",
+        headers: gw.auth,
+        body: JSON.stringify({
+          args: {
+            action: "batch",
+            steps: [
+              { action: "scroll", direction: "down", amount: 400 },
+              { action: "screenshot", full_page: true },
+            ],
+          },
+        }),
+      }).then((r) => r.json());
+      assert.equal(bStepShot.exitCode, 0, JSON.stringify(bStepShot));
+      assert.match(String(bStepShot.result.screenshot || ""), /shot-step-\d+-full\.jpg$/);
+      assert.equal(bStepShot.result.results[1].screenshot, bStepShot.result.screenshot);
+
+      gw.browserCalls.length = 0;
+      const bTopShot = await fetch(`${gw.base}/browser`, {
+        method: "POST",
+        headers: gw.auth,
+        body: JSON.stringify({
+          args: {
+            action: "batch",
+            screenshot: true,
+            full_page: true,
+            steps: [
+              { action: "scroll", direction: "down", amount: 300 },
+              { action: "click", ref: 5 },
+            ],
+          },
+        }),
+      }).then((r) => r.json());
+      assert.equal(bTopShot.exitCode, 0, JSON.stringify(bTopShot));
+      assert.equal(gw.browserCalls[0].args.screenshot, undefined, "Top-level screenshot must only attach to final step");
+      assert.equal(gw.browserCalls[1].args.screenshot, true, "Final step must receive top-level screenshot: true");
+      assert.equal(gw.browserCalls[1].args.full_page, true, "Final step must receive top-level full_page: true");
+      assert.match(String(bTopShot.result.screenshot || ""), /shot-step-\d+-full\.jpg$/);
 
       await new Promise((r) => setTimeout(r, 60));
       // Real-time cursor overlays were pushed for multiple distinct positions (step 1..4)

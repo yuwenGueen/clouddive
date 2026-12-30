@@ -206,6 +206,7 @@ const BATCH_ALLOWED_ACTIONS = new Set([
   "switch_tab",
   "read",
   "snapshot",
+  "screenshot",
   "url",
   "title",
   "evaluate",
@@ -2691,6 +2692,8 @@ async function dispatchBrowserBatch(
   const steps = validated.steps;
   const totalSteps = steps.length;
   const continueOnError = parseTruthyFlag(cleanArgs.continue_on_error, false);
+  const topScreenshot = parseTruthyFlag(cleanArgs.screenshot, false);
+  const topFullPage = parseTruthyFlag(cleanArgs.full_page, false);
   const topIncludeContext =
     Object.prototype.hasOwnProperty.call(cleanArgs, "include_context") &&
     cleanArgs.include_context !== undefined &&
@@ -2781,6 +2784,20 @@ async function dispatchBrowserBatch(
     let timedOut = false;
     let lastMeta = {};
     let lastContext = {};
+    let lastContextStepIdx = -1;
+
+    const finalizeBatchPayload = () => {
+      if (lastContextStepIdx >= 0 && results[lastContextStepIdx] && Object.keys(lastContext).length > 0) {
+        if (lastContext.excerpt !== undefined) delete results[lastContextStepIdx].excerpt;
+        if (lastContext.elements !== undefined) delete results[lastContextStepIdx].elements;
+      }
+      const compactMeta = { ...lastMeta };
+      if (Array.isArray(compactMeta.tabsSummary) || (compactMeta.url && compactMeta.title !== undefined)) {
+        delete compactMeta.tabs;
+        delete compactMeta.tabDetails;
+      }
+      return compactMeta;
+    };
 
     const emitProgress = (payload) => {
       if (typeof onProgress !== "function") return;
@@ -2855,6 +2872,13 @@ async function dispatchBrowserBatch(
         stepArgs.include_context = false;
       } else {
         stepArgs.include_context = true;
+      }
+
+      if (isLast && topScreenshot && item.action !== "screenshot" && stepArgs.screenshot === undefined) {
+        stepArgs.screenshot = true;
+      }
+      if (isLast && topFullPage && (item.action === "screenshot" || stepArgs.screenshot === true) && stepArgs.full_page === undefined) {
+        stepArgs.full_page = true;
       }
 
       const preDecision = await runBeforeStep(i + 1, stepArgs);
@@ -3006,7 +3030,7 @@ async function dispatchBrowserBatch(
       if (stepOk) {
         succeededSteps += 1;
         const metaUpdate = {};
-        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex", "tabId", "tabsSummary", "download", "pageKey"]) {
+        for (const k of ["url", "title", "tabs", "tabDetails", "activeIndex", "tabId", "tabsSummary", "download", "pageKey", "screenshot"]) {
           if (stepRes[k] !== undefined) metaUpdate[k] = stepRes[k];
         }
         if (Array.isArray(stepRes.popups)) metaUpdate.popups = [...(lastMeta.popups || []), ...stepRes.popups];
@@ -3017,6 +3041,7 @@ async function dispatchBrowserBatch(
             ...(stepRes.excerpt !== undefined ? { excerpt: stepRes.excerpt } : {}),
             ...(Array.isArray(stepRes.elements) ? { elements: stepRes.elements } : {}),
           };
+          lastContextStepIdx = results.length;
         }
       } else {
         failedSteps += 1;
@@ -3039,6 +3064,7 @@ async function dispatchBrowserBatch(
         ...(stepRes.target ? { target: stepRes.target } : {}),
         ...(typeof stepRes.tabId === "string" && stepRes.tabId ? { tabId: stepRes.tabId } : {}),
         ...(typeof stepRes.pageKey === "string" && stepRes.pageKey ? { pageKey: stepRes.pageKey } : {}),
+        ...(typeof stepRes.screenshot === "string" && stepRes.screenshot ? { screenshot: stepRes.screenshot } : {}),
         ...(typeof stepRes.errorCategory === "string" && stepRes.errorCategory ? { errorCategory: stepRes.errorCategory } : {}),
         ...(stepSensitive ? { errorSensitive: true } : {}),
         ...(stepTrustedTimeout !== undefined ? { timeoutMs: stepTrustedTimeout } : {}),
@@ -3049,7 +3075,6 @@ async function dispatchBrowserBatch(
         ...(stepRes.excerpt !== undefined ? { excerpt: stepRes.excerpt } : {}),
         ...(Array.isArray(stepRes.elements) ? { elements: stepRes.elements } : {}),
         ...(stepRes.popups ? { popups: stepRes.popups } : {}),
-        ...(stepRes.tabsSummary ? { tabsSummary: stepRes.tabsSummary } : {}),
         ...(stepRes.download ? { download: stepRes.download } : {}),
         ...(stepRes.count !== undefined ? { count: stepRes.count } : {}),
         ...(stepRes.dialog ? { dialog: stepRes.dialog } : {}),
@@ -3105,6 +3130,7 @@ async function dispatchBrowserBatch(
     }
 
     const durationMs = Date.now() - batchStartedAt;
+    const finalMeta = finalizeBatchPayload();
     if (aborted) {
       return {
         status: 200,
@@ -3120,7 +3146,7 @@ async function dispatchBrowserBatch(
             failedSteps,
             durationMs,
             results,
-            ...lastMeta,
+            ...finalMeta,
             ...lastContext,
             error: "Browser batch aborted.",
           },
@@ -3143,7 +3169,7 @@ async function dispatchBrowserBatch(
             failedSteps,
             durationMs,
             results,
-            ...lastMeta,
+            ...finalMeta,
             ...lastContext,
             error: `Browser batch exceeded time limit (${BATCH_DEFAULT_TIMEOUT_MS}ms).`,
           },
@@ -3173,7 +3199,7 @@ async function dispatchBrowserBatch(
             ...(failedStep !== null ? { failedStep } : {}),
             durationMs,
             results,
-            ...lastMeta,
+            ...finalMeta,
             ...lastContext,
             ...failedStructured,
             error: failedError || "Browser batch stopped by safety guard.",
@@ -3196,7 +3222,7 @@ async function dispatchBrowserBatch(
             failedStep,
             durationMs,
             results,
-            ...lastMeta,
+            ...finalMeta,
             ...lastContext,
             ...failedStructured,
             error: failedError,
@@ -3218,7 +3244,7 @@ async function dispatchBrowserBatch(
           failedSteps,
           durationMs,
           results,
-          ...lastMeta,
+          ...finalMeta,
           ...lastContext,
         },
       },

@@ -63,7 +63,7 @@ function compactBatchStepResults(steps, secrets = []) {
       Boolean(s.errorSensitive) ||
       (!s.ok && containsSensitiveOrSecret(s.error || "", secrets));
     const out = {};
-    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "status", "handled", "accepted", "dialog", "popups", "download", "error"]) {
+    for (const k of ["step", "action", "ok", "ms", "url", "title", "target", "screenshot", "status", "handled", "accepted", "dialog", "popups", "download", "error"]) {
       if (s[k] !== undefined && s[k] !== null && s[k] !== "") {
         const v = s[k];
         if (k === "url" && typeof v === "string") out[k] = sanitizeSensitiveUrl(v);

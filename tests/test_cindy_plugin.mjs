@@ -21823,3 +21823,127 @@ test('v0.6.0 Active-workspace hot-path cache reuse & safe stale-gateway recovery
   assert.equal(afterDown.resMsg.errorCode, 'NOT_RUNNING');
   assert.equal(workspaceListCalls, listAfterDown + 1, 'After down clears cache, next call must re-check control plane');
 });
+
+test('v0.6.0 clouddive_browser compacts duplicate tabs/tabDetails/batch context and auto-deposits batch screenshots into xdt_image_urls', async () => {
+  const sampleTabs = [
+    { index: 0, tabId: 't1', active: false, url: 'https://a.example.test', title: 'A' },
+    { index: 1, tabId: 't2', active: true, url: 'https://b.example.test', title: 'B' },
+  ];
+  const h = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'p1',
+      profiles: [{ id: 'p1', label: 'P1', backend: 'cnb', repo: 'acme/p1', branch: 'main', port: '18866' }],
+    },
+    fetchHandler: async (req) => {
+      const u = String(req?.url || '');
+      const m = String(req?.method || 'GET').toUpperCase();
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({ list: [{ sn: 'sn-1', slug: 'acme/p1', branch: 'main', status: 'running', business_id: 'biz-1' }] }),
+        };
+      }
+      if (u.startsWith('https://biz-1-18866.cnb.run/file?path=') && req.as === 'media') {
+        return { ok: true, status: 200, media: { url: 'cindy-media://blobs/batch-shot-1.jpg' } };
+      }
+      if (u === 'https://biz-1-18866.cnb.run/browser' && m === 'POST') {
+        const parsed = JSON.parse(req.body || '{}');
+        const act = parsed?.args?.action;
+        if (act === 'tabs') {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              exitCode: 0,
+              result: { ok: true, action: 'tabs', url: 'https://b.example.test', title: 'B', tabs: ['0: A', '1*: B'], tabDetails: sampleTabs, tabsSummary: sampleTabs, activeIndex: 1 },
+            }),
+          };
+        }
+        if (act === 'batch') {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              exitCode: 0,
+              result: {
+                ok: true,
+                action: 'batch',
+                completedSteps: 2,
+                totalSteps: 2,
+                url: 'https://b.example.test',
+                title: 'B',
+                screenshot: '/tmp/clouddive-run/shot-batch.jpg',
+                tabs: ['0: A', '1*: B'],
+                tabDetails: sampleTabs,
+                tabsSummary: sampleTabs,
+                excerpt: 'Final Excerpt',
+                elements: [{ ref: 1, tag: 'a', name: 'Link' }],
+                results: [
+                  { step: 1, action: 'scroll', ok: true, ms: 12, tabsSummary: sampleTabs },
+                  { step: 2, action: 'click', ok: true, ms: 88, screenshot: '/tmp/clouddive-run/shot-batch.jpg', tabsSummary: sampleTabs, excerpt: 'Final Excerpt', elements: [{ ref: 1, tag: 'a', name: 'Link' }] },
+                ],
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            exitCode: 0,
+            result: {
+              ok: true,
+              action: act,
+              url: 'https://b.example.test',
+              title: 'B',
+              snapshot: '[1] button "Submit"',
+              elements: [{ ref: 1, tag: 'button', name: 'Submit' }],
+              tabs: ['0: A', '1*: B'],
+              tabDetails: sampleTabs,
+              tabsSummary: sampleTabs,
+              activeIndex: 1,
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  // 1. snapshot: strips redundant tabs, tabDetails, and duplicate elements (snapshot already carries refs)
+  const snap = await h.callTool('clouddive_browser', { profile: 'p1', action: 'snapshot' });
+  assert.equal(snap.resMsg.ok, true);
+  assert.equal(snap.resMsg.result.result.tabs, undefined);
+  assert.equal(snap.resMsg.result.result.tabDetails, undefined);
+  assert.equal(snap.resMsg.result.result.elements, undefined);
+  assert.equal(snap.resMsg.result.result.tabsSummary.length, 2);
+
+  // 2. tabs: explicit tabs listing keeps full tabs/tabDetails untouched
+  const tabsRes = await h.callTool('clouddive_browser', { profile: 'p1', action: 'tabs' });
+  assert.equal(tabsRes.resMsg.ok, true);
+  assert.equal(tabsRes.resMsg.result.result.tabs.length, 2);
+  assert.equal(tabsRes.resMsg.result.result.tabDetails.length, 2);
+
+  // 3. batch with screenshot: compacts duplicate per-step tabsSummary & final context, and deposits screenshot into xdt_image_urls
+  const batchRes = await h.callTool('clouddive_browser', {
+    profile: 'p1',
+    action: 'batch',
+    screenshot: true,
+    steps: [{ action: 'scroll', direction: 'down' }, { action: 'click', ref: 1 }],
+  });
+  assert.equal(batchRes.resMsg.ok, true);
+  assert.deepEqual(Array.from(batchRes.resMsg.result.xdt_image_urls || []), ['cindy-media://blobs/batch-shot-1.jpg']);
+  const br = batchRes.resMsg.result.result;
+  assert.equal(br.tabs, undefined);
+  assert.equal(br.tabDetails, undefined);
+  assert.equal(br.tabsSummary.length, 2);
+  assert.equal(br.results[0].tabsSummary, undefined);
+  assert.equal(br.results[1].tabsSummary, undefined);
+  assert.equal(br.results[1].excerpt, undefined);
+  assert.equal(br.results[1].elements, undefined);
+  assert.equal(br.excerpt, 'Final Excerpt');
+  assert.equal(br.elements.length, 1);
+});

@@ -13837,6 +13837,46 @@ async function opWebSearch(cfg, args = {}, { callId, sessionCtx } = {}) {
   return res.data;
 }
 
+function compactBrowserToolOutput(out, action) {
+  if (!out || typeof out !== 'object') return out;
+  const resultObj = out.result && typeof out.result === 'object' ? out.result : out;
+  const effAction = String(action || resultObj.action || '').trim().toLowerCase();
+
+  // Keep full tab metadata only when explicitly listing tabs; otherwise deduplicate tabs/tabDetails vs tabsSummary.
+  if (effAction !== 'tabs') {
+    if (Array.isArray(resultObj.tabsSummary) || (resultObj.url && resultObj.title !== undefined)) {
+      delete resultObj.tabs;
+      delete resultObj.tabDetails;
+    }
+  }
+  // snapshot already embeds numbered refs; avoid sending duplicate elements array.
+  if (typeof resultObj.snapshot === 'string' && resultObj.snapshot) {
+    delete resultObj.elements;
+  }
+  // For batch responses (including against older container images), strip repeated per-step tabsSummary and duplicate last-step context.
+  if (effAction === 'batch' && Array.isArray(resultObj.results)) {
+    let lastCtxIdx = -1;
+    for (let i = 0; i < resultObj.results.length; i += 1) {
+      const st = resultObj.results[i];
+      if (!st || typeof st !== 'object') continue;
+      delete st.tabsSummary;
+      if (st.excerpt !== undefined || Array.isArray(st.elements)) {
+        lastCtxIdx = i;
+      }
+    }
+    if (lastCtxIdx >= 0) {
+      const st = resultObj.results[lastCtxIdx];
+      if (resultObj.excerpt !== undefined && st.excerpt === resultObj.excerpt) {
+        delete st.excerpt;
+      }
+      if (Array.isArray(resultObj.elements) && Array.isArray(st.elements) && st.elements.length === resultObj.elements.length) {
+        delete st.elements;
+      }
+    }
+  }
+  return out;
+}
+
 async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
@@ -13877,7 +13917,7 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
       out.xdt_image_urls = [media.url];
     }
   }
-  return out;
+  return compactBrowserToolOutput(out, payload.action);
 }
 
 async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
