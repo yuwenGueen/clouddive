@@ -108,6 +108,8 @@ const POINTER_INTERCEPT_CATEGORIES = new Set([
   "pointer_intercepted_non_modal",
   "pointer_intercepted_unknown",
 ]);
+const POINTER_INTERCEPT_ACTIONS = new Set(["click", "fill", "type"]);
+const SAFE_MODAL_KINDS = new Set(["auth", "payment", "consent", "generic"]);
 const PROBE_BROWSER_ACTIONS = new Set([
   "snapshot", "read", "url", "title", "tabs", "wait", "screenshot", "cookies", "pdf",
 ]);
@@ -117,33 +119,60 @@ const SSO_HOST_RE = /^(?:sso|oauth|auth|idp|login|signin|accounts|passport)\./i;
 const SSO_PATH_RE = /\/(?:oauth2?|sso|saml|authorize|openid|oidc|cas\/login|login|signin)(?:\/|$)/i;
 const FOREGROUND_PROBE_TIMEOUT_MS = 1500;
 
-function pointerInterceptWarning(category) {
+function modalRecoveryHint(modalKind = "", { escalated = false } = {}) {
+  const kind = SAFE_MODAL_KINDS.has(modalKind) ? modalKind : "generic";
+  if (escalated) {
+    if (kind === "auth") {
+      return "尝试处理后仍被登录/扫码/安全验证弹窗遮挡。禁止继续点击被挡目标或重复 batch！请立即调用 control(action='user') 将桌面交给用户完成登录/扫码，完成后等待用户点击 Return to Agent。";
+    }
+    if (kind === "payment") {
+      return "尝试处理后仍被会员/VIP/付费弹窗遮挡。禁止继续点击被挡目标或重复 batch！请立即调用 control(action='user') 交由用户处理，或用 snapshot 点击弹窗关闭按钮 / 另选可用条目。";
+    }
+    if (kind === "consent") {
+      return "尝试处理后仍被协议/确认弹窗遮挡。禁止继续点击被挡目标或重复 batch！请先用 browser(action='snapshot', scope='viewport') 找到弹窗内确认或关闭按钮后再操作。";
+    }
+    return "尝试关闭后仍被弹窗/遮罩遮挡。禁止继续点击弹窗背后的背景 ref 或重复 batch！请先用 snapshot 查看弹窗内关闭按钮，若为登录/扫码/安全验证/付费门禁请立即调用 control(action='user') 交由用户接管。";
+  }
+  if (kind === "auth") {
+    return "检测到登录/扫码/安全验证弹窗遮挡。禁止原样重试被挡目标或重复相同 batch！请立即调用 control(action='user') 将桌面交给用户完成登录/扫码，并简短提示用户完成后点击 Return to Agent（若无需登录再尝试 press(key='Escape') 或点击弹窗关闭按钮）。";
+  }
+  if (kind === "payment") {
+    return "检测到会员/VIP/付费弹窗遮挡。禁止原样重试被挡目标或重复相同 batch！如需用户处理权益请立即调用 control(action='user') 交由用户接管，否则先 press(key='Escape') 或点击弹窗关闭按钮，或另选可用条目。";
+  }
+  if (kind === "consent") {
+    return "检测到协议/确认弹窗遮挡。禁止原样重试被挡目标或重复相同 batch！请先用 browser(action='snapshot') 查看弹窗内确认/关闭按钮，或按 press(key='Escape')。";
+  }
+  return "检测到活动弹窗遮挡目标元素。禁止原样重试被挡目标或重复相同 batch！若为普通弹窗请先 press(key='Escape') 或用 snapshot 找到并点击弹窗关闭按钮；若为登录/扫码/安全验证/付费弹窗请立即调用 control(action='user') 交由用户接管。";
+}
+
+function pointerInterceptWarning(category, modalKind = "") {
   if (category === "pointer_intercepted_non_modal") {
     return "当前页面已连续 2 次发生非模态指针拦截（未发现弹窗）。请勿反复按 Escape、执行 evaluate 或盲目更换 ref/坐标点击，先检查溢出菜单、滚动容器或 hover 展开，或确认目标元素是否被局部容器遮挡。";
   }
   if (category === "pointer_intercepted_modal") {
-    return "当前页面已连续 2 次被弹窗/遮罩拦截。请勿盲目更换 ref 重试，先明确关闭弹窗/遮罩或选择弹窗内选项，若无法关闭请停止并交由用户处理。";
+    return modalRecoveryHint(modalKind, { escalated: true });
   }
   return "当前页面已连续 2 次发生指针拦截。请勿盲目更换 ref 或坐标重试，请先用 snapshot 核实当前页面可见结构后再决定下一步，或交由用户处理。";
 }
 
-function pointerInterceptStopNotice(categories, safeError) {
+function pointerInterceptStopNotice(categories, safeError, count = 4) {
   const detail = truncateText(safeError || "指针事件被遮挡", 200);
+  const n = Number.isInteger(count) && count > 0 ? count : 4;
   const catList = Array.isArray(categories)
     ? [...new Set(categories.filter((c) => POINTER_INTERCEPT_CATEGORIES.has(c)))]
     : POINTER_INTERCEPT_CATEGORIES.has(categories)
       ? [categories]
       : [];
   if (catList.length === 1 && catList[0] === "pointer_intercepted_non_modal") {
-    return `\n\n当前页面点击已累计 4 次被非模态容器/元素拦截，已停止本轮操作以避免继续空转。原因：${detail}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+    return `\n\n当前页面点击已累计 ${n} 次被非模态容器/元素拦截，已停止本轮操作以避免继续空转。原因：${detail}。请提供新的操作线索，或接管桌面处理后让我继续。`;
   }
   if (catList.length === 1 && catList[0] === "pointer_intercepted_modal") {
-    return `\n\n当前页面点击已累计 4 次被弹窗/遮罩拦截，已停止本轮操作以避免继续空转。原因：${detail}。请关闭遮挡弹窗或接管桌面处理后让我继续。`;
+    return `\n\n当前页面操作已累计 ${n} 次被弹窗/遮罩拦截，已停止本轮操作以避免继续原地撞墙。原因：${detail}。请先关闭弹窗、完成登录/扫码或接管桌面处理后让我继续。`;
   }
   if (catList.length > 1) {
-    return `\n\n当前页面点击已累计 4 次发生多种类型的指针拦截，已停止本轮操作以避免继续空转。原因：${detail}。请先核实当前页面遮挡与布局，或接管桌面处理后让我继续。`;
+    return `\n\n当前页面点击已累计 ${n} 次发生多种类型的指针拦截，已停止本轮操作以避免继续空转。原因：${detail}。请先核实当前页面遮挡与布局，或接管桌面处理后让我继续。`;
   }
-  return `\n\n当前页面点击已累计 4 次发生指针拦截，已停止本轮操作以避免继续空转。原因：${detail}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+  return `\n\n当前页面点击已累计 ${n} 次发生指针拦截，已停止本轮操作以避免继续空转。原因：${detail}。请提供新的操作线索，或接管桌面处理后让我继续。`;
 }
 
 function isCoordinateOnlyClick(stepAction, stepArgs) {
@@ -347,7 +376,8 @@ export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
     "需要复用当前站点登录态调接口读取数据时，可用 `browser(action='fetch', url='/api/...')` 直接在页面上下文发起原生同源请求。\n" +
     "9. 截图工具只返回文件路径，你看不到图像像素。严禁根据 desktop(action='screenshot') 或 browser(action='screenshot') 猜测画面。只有本轮消息实际附带的图片才可用于视觉判断。\n" +
     "10. 用户要求打开或查看网站时，必须以本轮实时 browser(action='open') 或 browser(action='url'|'tabs'|'snapshot'|'read') 的结果为准，严禁仅凭上一轮对话历史宣称已经打开。未经确认坐标，禁止用 desktop click 猜地址栏位置。\n" +
-    "11. 产品反馈与建 Issue：仅当用户明确要求提交 CloudDive 反馈、报 Bug 或创建 Issue 时，才调用 `feedback(action='create', type='feature|bug|ux|question', title=..., body=...)`；调用前自动根据需求整理清晰标题与结构化 Markdown 正文，系统会按当前后端自动路由到 CNB 或 GitHub 仓库创建 Issue（或返回预填链接）。展示返回的链接时务必写成简短 Markdown 超链接（如 `[打开 CNB Issue #12](url)` 或 `[打开预填 Issue](url)`），严禁贴出超长裸链接，严禁自行编造其他仓库地址，严禁包含任何密钥、Token 或私有运行仓名。"
+    "11. 产品反馈与建 Issue：仅当用户明确要求提交 CloudDive 反馈、报 Bug 或创建 Issue 时，才调用 `feedback(action='create', type='feature|bug|ux|question', title=..., body=...)`；调用前自动根据需求整理清晰标题与结构化 Markdown 正文，系统会按当前后端自动路由到 CNB 或 GitHub 仓库创建 Issue（或返回预填链接）。展示返回的链接时务必写成简短 Markdown 超链接（如 `[打开 CNB Issue #12](url)` 或 `[打开预填 Issue](url)`），严禁贴出超长裸链接，严禁自行编造其他仓库地址，严禁包含任何密钥、Token 或私有运行仓名。\n" +
+    "12. 搜索与列表页核对：在搜索结果或列表页执行关键操作（如播放、下单、提交、下载等）前，需同时核对标题、作者/来源及可用状态（如 VIP/付费/灰显/需登录）；遇到登录、扫码、权限或权益门禁时，禁止原地重复撞墙点击或将就点击无关/山寨条目，应先关闭无关弹窗或调用 `control(action='user')` 交由用户接管。"
   );
 }
 
@@ -903,8 +933,8 @@ function serializeReceiptForModel(toolReceipt) {
   const raw = JSON.stringify(sanitized);
   if (raw.length <= MAX_TOOL_CONTENT_CHARS) return raw;
   if (sanitized.imageVisibleToModel === false || sanitized.loopWarning) {
-    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, failedStep } = sanitized;
-    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, failedStep, truncated: true });
+    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, modalKind, failedStep } = sanitized;
+    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, modalKind, failedStep, truncated: true });
   }
   return truncateUrlSafe(raw, MAX_TOOL_CONTENT_CHARS);
 }
@@ -1382,12 +1412,24 @@ export function createChatAgent({
       }
       if (stepRes?.ok) {
         if (PROBE_BROWSER_ACTIONS.has(effAction) || effAction === "evaluate") {
+          if (effAction === "snapshot") {
+            const pk = stepPageKey || activeBrowserPageKey;
+            const prevEntry = pk ? clickInterceptCounts.get(pk) : null;
+            if (prevEntry && prevEntry.modalTotal > 0) {
+              prevEntry.modalDismissAttempted = true;
+            }
+          }
           if (stepPageKey) activeBrowserPageKey = stepPageKey;
           return { stop: false, warning: "", count: 0, category: "", categories: [] };
         }
         if (effAction === "press") {
           const pressedKey = String(stepArgs?.key || stepArgs?.keys || "").trim().toLowerCase();
           if (pressedKey === "escape" || pressedKey === "esc") {
+            const pk = stepPageKey || activeBrowserPageKey;
+            const prevEntry = pk ? clickInterceptCounts.get(pk) : null;
+            if (prevEntry && prevEntry.modalTotal > 0) {
+              prevEntry.modalDismissAttempted = true;
+            }
             return { stop: false, warning: "", count: 0, category: "", categories: [] };
           }
           const navigated =
@@ -1439,13 +1481,63 @@ export function createChatAgent({
       if (cat === "cross_tab_guard" || cat === "foreground_uncertain") {
         return { stop: true, reason: cat, pauseReason: cat, warning: "", count: 0, category: cat, categories: [cat] };
       }
-      if (effAction === "click" && POINTER_INTERCEPT_CATEGORIES.has(cat) && stepPageKey) {
-        const prev = clickInterceptCounts.get(stepPageKey) || { count: 0, lastCategory: "", categories: new Set() };
+      if (POINTER_INTERCEPT_ACTIONS.has(effAction) && POINTER_INTERCEPT_CATEGORIES.has(cat)) {
+        if (!stepPageKey) {
+          if (cat === "pointer_intercepted_modal") {
+            return { stop: false, warning: modalRecoveryHint(stepRes?.modalKind), count: 1, category: cat, categories: [cat] };
+          }
+          return { stop: false, warning: "", count: 0, category: "", categories: [] };
+        }
+        const prev = clickInterceptCounts.get(stepPageKey) || {
+          count: 0,
+          lastCategory: "",
+          categories: new Set(),
+          modalTotal: 0,
+          modalConsec: 0,
+          modalDismissAttempted: false,
+        };
         const nextCount = prev.count + 1;
         const nextCats = new Set(prev.categories);
         nextCats.add(cat);
-        clickInterceptCounts.set(stepPageKey, { count: nextCount, lastCategory: cat, categories: nextCats });
         activeBrowserPageKey = stepPageKey;
+        if (cat === "pointer_intercepted_modal") {
+          const nextModalTotal = prev.modalTotal + 1;
+          const nextModalConsec = prev.modalConsec + 1;
+          const triedDismiss = Boolean(prev.modalDismissAttempted);
+          clickInterceptCounts.set(stepPageKey, {
+            count: nextCount,
+            lastCategory: cat,
+            categories: nextCats,
+            modalTotal: nextModalTotal,
+            modalConsec: nextModalConsec,
+            modalDismissAttempted: false,
+          });
+          if ((nextModalConsec >= 2 && !triedDismiss) || nextModalTotal >= 3 || nextCount >= 4) {
+            return {
+              stop: true,
+              reason: "click_interception_loop",
+              warning: "",
+              count: nextCats.size === 1 ? nextModalTotal : nextCount,
+              category: cat,
+              categories: [...nextCats],
+            };
+          }
+          return {
+            stop: false,
+            warning: modalRecoveryHint(stepRes?.modalKind, { escalated: nextModalTotal >= 2 }),
+            count: nextCount,
+            category: cat,
+            categories: [...nextCats],
+          };
+        }
+        clickInterceptCounts.set(stepPageKey, {
+          count: nextCount,
+          lastCategory: cat,
+          categories: nextCats,
+          modalTotal: prev.modalTotal,
+          modalConsec: 0,
+          modalDismissAttempted: false,
+        });
         if (nextCount === 2) {
           return { stop: false, warning: pointerInterceptWarning(cat), count: nextCount, category: cat, categories: [...nextCats] };
         }
@@ -1788,8 +1880,10 @@ export function createChatAgent({
               ? normalizeTrustedTimeoutMs(toolReceipt.timeoutMs)
               : undefined;
           if (errorSensitive) {
-            // Suppress timeoutMs across ALL outbound surfaces (model receipt, stepRecord, SSE, logs).
+            // Suppress timeoutMs and modal metadata across ALL outbound surfaces (model receipt, stepRecord, SSE, logs).
             delete toolReceipt.timeoutMs;
+            delete toolReceipt.modalKind;
+            delete toolReceipt.modalCloseable;
           }
 
           if ((normName === "desktop" || normName === "browser") &&
@@ -1835,11 +1929,22 @@ export function createChatAgent({
                 toolReceipt.stdout = "[已隐藏]";
               }
             }
+            const failedBatchModalStep =
+              actionLabel === "batch" && Array.isArray(toolReceipt.results)
+                ? [...toolReceipt.results].reverse().find((s) => s && !s.ok && s.errorCategory === "pointer_intercepted_modal")
+                : null;
+            const isModalFail =
+              toolReceipt.errorCategory === "pointer_intercepted_modal" || Boolean(failedBatchModalStep);
             if (!prePausedReason) {
               const signature = failureSignature(normName, failedArgs);
               consecutiveFailures = signature === lastFailure ? consecutiveFailures + 1 : 1;
               lastFailure = signature;
-              if (consecutiveFailures === 2) toolReceipt = { loopWarning: LOOP_WARNING, ...toolReceipt };
+              if (consecutiveFailures === 2 && isModalFail) {
+                exactLoopTriggered = true;
+                loopDetected = true;
+              } else if (consecutiveFailures === 2) {
+                toolReceipt = { loopWarning: LOOP_WARNING, ...toolReceipt };
+              }
               if (consecutiveFailures >= 3) {
                 exactLoopTriggered = true;
                 loopDetected = true;
@@ -1893,6 +1998,15 @@ export function createChatAgent({
             }
           }
 
+          const failedBatchModalForWarn =
+            actionLabel === "batch" && Array.isArray(toolReceipt.results)
+              ? [...toolReceipt.results].reverse().find((s) => s && !s.ok && s.errorCategory === "pointer_intercepted_modal")
+              : null;
+          const modalErrorPresent =
+            toolReceipt.errorCategory === "pointer_intercepted_modal" || Boolean(failedBatchModalForWarn);
+          if (!interceptWarn && !toolReceipt.handoff && !preBlockedReason && !toolReceipt.ok && modalErrorPresent) {
+            interceptWarn = modalRecoveryHint(toolReceipt.modalKind || failedBatchModalForWarn?.modalKind || "");
+          }
           if (interceptWarn && !toolReceipt.loopWarning && !loopDetected && !preBlockedReason) {
             toolReceipt = { loopWarning: interceptWarn, ...toolReceipt };
           }
@@ -1926,6 +2040,7 @@ export function createChatAgent({
             ...(trustedTimeoutMs !== undefined ? { timeoutMs: trustedTimeoutMs } : {}),
             ...(cleanedReceipt.errorCategory ? { errorCategory: cleanedReceipt.errorCategory } : {}),
             ...(cleanedReceipt.clickStrategy ? { clickStrategy: cleanedReceipt.clickStrategy } : {}),
+            ...(cleanedReceipt.focusStrategy ? { focusStrategy: cleanedReceipt.focusStrategy } : {}),
             exitCode: Number.isInteger(cleanedReceipt.exitCode) ? cleanedReceipt.exitCode : undefined,
             error: safeError,
             url: safeUrl,
@@ -1951,12 +2066,14 @@ export function createChatAgent({
             assistantMsg.tool_calls = turn.toolCalls.slice(0, idx + 1);
             let notice = stopNoticeText;
             if (!notice) {
-              if (exactLoopTriggered) {
+              if (exactLoopTriggered && modalErrorPresent) {
+                notice = pointerInterceptStopNotice(["pointer_intercepted_modal"], safeError, consecutiveFailures);
+              } else if (exactLoopTriggered) {
                 const substep = Number.isInteger(toolReceipt.failedStep) ? ` 中的第 ${toolReceipt.failedStep} 步` : "";
                 const step = `${normName}.${actionLabel}${substep}`;
-                notice = `\n\n第 ${toolCallsCount} 步（${step}）连续失败 3 次，已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
+                notice = `\n\n第 ${toolCallsCount} 步（${step}）连续失败 ${consecutiveFailures} 次，已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
               } else if (interceptStop) {
-                notice = pointerInterceptStopNotice(interceptStop.categories || interceptStop.category, safeError);
+                notice = pointerInterceptStopNotice(interceptStop.categories || interceptStop.category, safeError, interceptStop.count);
               } else {
                 notice = `\n\n已停止本轮操作。原因：${truncateText(safeError || "执行失败", 200)}。请提供新的操作线索，或接管桌面处理后让我继续。`;
               }

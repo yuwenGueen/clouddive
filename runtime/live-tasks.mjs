@@ -13,6 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const SAFE_CATEGORY_RE = /^[a-z0-9_]{1,64}$/;
 const SAFE_STRATEGY_RE = /^[a-z0-9_-]{1,40}$/;
+const SAFE_MODAL_KINDS = new Set(["auth", "payment", "consent", "generic"]);
 
 function pickStructuredBrowserFields(source, action) {
   if (!source || typeof source !== "object") return {};
@@ -23,6 +24,9 @@ function pickStructuredBrowserFields(source, action) {
   if (typeof source.clickStrategy === "string" && SAFE_STRATEGY_RE.test(source.clickStrategy)) {
     out.clickStrategy = source.clickStrategy;
   }
+  if (typeof source.focusStrategy === "string" && SAFE_STRATEGY_RE.test(source.focusStrategy)) {
+    out.focusStrategy = source.focusStrategy;
+  }
   if (typeof source.pageKey === "string" && source.pageKey.trim() && source.pageKey.length <= 128) {
     out.pageKey = source.pageKey.trim();
   }
@@ -31,6 +35,14 @@ function pickStructuredBrowserFields(source, action) {
   }
   if (source.errorSensitive === true) {
     out.errorSensitive = true;
+  }
+  if (source.errorSensitive !== true) {
+    if (typeof source.modalKind === "string" && SAFE_MODAL_KINDS.has(source.modalKind)) {
+      out.modalKind = source.modalKind;
+    }
+    if (typeof source.modalCloseable === "boolean") {
+      out.modalCloseable = source.modalCloseable;
+    }
   }
   if (action !== "evaluate" && source.errorSensitive !== true) {
     const trustedTimeout = normalizeTrustedTimeoutMs(source.timeoutMs);
@@ -76,6 +88,8 @@ function compactBatchStepResults(steps, secrets = []) {
     if (stepSensitive) {
       out.errorSensitive = true;
       delete out.timeoutMs;
+      delete out.modalKind;
+      delete out.modalCloseable;
       out.error = "[已隐藏]";
     }
     if (typeof s.snapshot === "string" && s.snapshot) {
@@ -211,6 +225,8 @@ export function receipt(result, { secrets = [] } = {}) {
     if (errorSensitive) {
       errOut.errorSensitive = true;
       delete errOut.timeoutMs;
+      delete errOut.modalKind;
+      delete errOut.modalCloseable;
     }
     if (exitCode !== undefined) errOut.exitCode = exitCode;
     if (timedOut) errOut.timedOut = true;

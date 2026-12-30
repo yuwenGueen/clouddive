@@ -1442,3 +1442,254 @@ test("P0-9: evaluate depth-7 nested object, malformed-port URL, and >400-char ba
     /u:p|u%3Ap%40|o'neil|sk-demo|CEAPRIVCHAT|CEAHREFCHAT|CEAMATCHCHAT|QUOTCHAT|WRAPPEDCHAT|ADJPRIVCHAT|files\.test\/PRIVATE|PRIVATE_Q|PRIVATE_H|PRIVATE_QO|PRIVATE_PAREN|PRIVATE_DQUOTE|PRIVATE_ESCJSONC|PRIVATE_SLASHC|PRIVATE_TPREFC|PRIVATE_UNCLSC|PRIVATE_INFC|PRIVATE_PQHC|PRIVATE_KSC|PRIVATE_KSEC|PRIVATE_U20C|PRIVATE_UTF8C|PRIVATE_M1C|PRIVATE_M2C|PRIVATE_M3C|PRIVATE_NODESC|PRIVATE_TRUNCC|SECRET_JSONCHAT|PRIVATE_NEXT|PRIVATE_MIX|PRIVATE_MDQCHAT|PRIVATE_MD2520C|PRIVATE_PCT2520|PRIVATE_PATH2520|PRIVATE_SPACECHAT|PRIVATE_DBLCHAT|PRIVATE_TRPCHAT|PRIVATE_PATH|LEAF4CHAT|LEAF5CHAT|DEEP7CHAT|BADPORTCHAT|OVERDEEP35PRIV|AlphaValue42|BATCHVALCHAT/,
   );
 });
+
+test("modal pointer_intercepted_modal: immediate recovery hint, fast stop on repeated batch/click wall-bang, Escape escalation, fill/type tracking, and system prompt verification rule", async () => {
+  // 0. System prompt includes universal search/list verification rule
+  const sysPrompt = buildChatSystemPrompt({ width: 1280, height: 800 });
+  assert.match(sysPrompt, /搜索结果.*列表页.*标题.*作者\/来源.*可用状态/);
+  assert.match(sysPrompt, /control\(action='user'\)/);
+
+  // 1. Batch hitting auth modal -> 1st hit immediately injects actionable control(action='user') loopWarning;
+  //    stubborn 2nd identical batch HARD-STOPS immediately (never wastes a 3rd retry!).
+  {
+    const requests = [];
+    const events = [];
+    let execCount = 0;
+    const agent = createChatAgent({
+      chatSecrets: { getResolvedConfig: () => ({ configured: true, model: "hy4-flash", baseUrl: "https://example.test" }), getSecretValues: () => [] },
+      executeTool: async (_name, args, { onBatchStepDecision } = {}) => {
+        execCount += 1;
+        const stepResult = {
+          step: 1,
+          action: "click",
+          ok: false,
+          ms: 400,
+          errorCategory: "pointer_intercepted_modal",
+          modalKind: "auth",
+          modalCloseable: true,
+          pageKey: "pk_modal_batch_1",
+          error: "Blocked by auth/login modal <div role=\"dialog\">.",
+        };
+        const dec = onBatchStepDecision
+          ? await onBatchStepDecision({ stepIndex: 1, totalSteps: 2, stepArgs: args.steps[0], stepResult })
+          : null;
+        return {
+          exitCode: 1,
+          result: {
+            ok: false,
+            action: "batch",
+            failedStep: 1,
+            errorCategory: "pointer_intercepted_modal",
+            modalKind: "auth",
+            modalCloseable: true,
+            pageKey: "pk_modal_batch_1",
+            ...(dec?.stop ? { stoppedByGuard: { step: 1, reason: dec.reason } } : {}),
+            error: stepResult.error,
+            results: [stepResult],
+          },
+        };
+      },
+      fetchImpl: async (_, { body }) => {
+        requests.push(JSON.parse(body).messages);
+        return Response.json({
+          choices: [{
+            message: {
+              tool_calls: [{
+                id: `mb_${requests.length}`,
+                type: "function",
+                function: {
+                  name: "browser",
+                  arguments: JSON.stringify({
+                    action: "batch",
+                    steps: [{ action: "click", ref: 12 }, { action: "wait", seconds: 1 }],
+                  }),
+                },
+              }],
+            },
+          }],
+        });
+      },
+    });
+    await agent.sendMessage({ message: "播放搜索结果", emit: (e, d) => events.push({ e, d }) });
+    assert.equal(execCount, 2, "Repeated modal batch wall-bang must hard-stop on 2nd attempt (never 3rd)");
+    assert.equal(events.at(-1).d.reason, "repeated_failure");
+    const firstReceipt = JSON.parse(requests[1].at(-1).content);
+    assert.equal(firstReceipt.errorCategory, "pointer_intercepted_modal");
+    assert.equal(firstReceipt.modalKind, "auth");
+    assert.match(firstReceipt.loopWarning, /禁止原样重试.*control\(action='user'\)/);
+    assert.match(agent.getPublicHistory().at(-1).content, /2 次被弹窗\/遮罩拦截/);
+  }
+
+  // 2. continue_on_error batch with 4 modal-blocked steps (click + fill + type) stops at step 2!
+  {
+    const executed = [];
+    const events = [];
+    const agent = createChatAgent({
+      chatSecrets: { getResolvedConfig: () => ({ configured: true, model: "hy4-flash", baseUrl: "https://example.test" }), getSecretValues: () => [] },
+      executeTool: async (_name, args, { onBatchStepDecision } = {}) => {
+        const results = [];
+        let stoppedByGuard = null;
+        for (let i = 0; i < args.steps.length; i += 1) {
+          const st = args.steps[i];
+          executed.push(`${st.action}:${st.ref}`);
+          const stepResult = {
+            step: i + 1,
+            action: st.action,
+            ok: false,
+            ms: 20,
+            errorCategory: "pointer_intercepted_modal",
+            modalKind: "payment",
+            pageKey: "pk_modal_coe_1",
+            error: "Blocked by VIP/paywall modal <div role=\"dialog\">.",
+          };
+          results.push(stepResult);
+          const dec = await onBatchStepDecision({ stepIndex: i + 1, totalSteps: args.steps.length, stepArgs: st, stepResult });
+          if (dec?.stop) {
+            stoppedByGuard = { step: i + 1, reason: dec.reason };
+            break;
+          }
+        }
+        return {
+          exitCode: 1,
+          result: {
+            ok: false,
+            action: "batch",
+            ...(stoppedByGuard ? { stoppedByGuard, failedStep: stoppedByGuard.step } : {}),
+            errorCategory: "pointer_intercepted_modal",
+            modalKind: "payment",
+            pageKey: "pk_modal_coe_1",
+            error: "Blocked by VIP/paywall modal <div role=\"dialog\">.",
+            results,
+          },
+        };
+      },
+      fetchImpl: async () => Response.json({
+        choices: [{
+          message: {
+            tool_calls: [{
+              id: "mcoe_1",
+              type: "function",
+              function: {
+                name: "browser",
+                arguments: JSON.stringify({
+                  action: "batch",
+                  continue_on_error: true,
+                  steps: [
+                    { action: "type", ref: 1, value: "abc" },
+                    { action: "fill", ref: 2, value: "def" },
+                    { action: "click", ref: 3 },
+                    { action: "click", ref: 4 },
+                  ],
+                }),
+              },
+            }],
+          },
+        }],
+      }),
+    });
+    await agent.sendMessage({ message: "批量尝试", emit: (e, d) => events.push({ e, d }) });
+    assert.deepEqual(executed, ["type:1", "fill:2"], "Modal continue_on_error batch must halt at step 2");
+    assert.equal(events.at(-1).d.reason, "repeated_failure");
+  }
+
+  // 3. Trying press(Escape) between modal hit 1 and hit 2 allows hit 2 with escalated warning, then stops on hit 3
+  {
+    const requests = [];
+    const events = [];
+    const plan = [
+      { action: "click", ref: 1 },
+      { action: "press", key: "Escape" },
+      { action: "click", ref: 2 },
+      { action: "click", ref: 3 },
+    ];
+    let step = 0;
+    const executed = [];
+    const agent = createChatAgent({
+      chatSecrets: { getResolvedConfig: () => ({ configured: true, model: "qwen-max", baseUrl: "https://example.test" }), getSecretValues: () => [] },
+      executeTool: async (_name, args) => {
+        executed.push(args.action === "press" ? `press:${args.key}` : `click:${args.ref}`);
+        if (args.action === "press") {
+          return { exitCode: 0, result: { ok: true, action: "press", key: "Escape", pageKey: "pk_modal_esc" } };
+        }
+        return {
+          exitCode: 1,
+          result: {
+            ok: false,
+            action: "click",
+            errorCategory: "pointer_intercepted_modal",
+            modalKind: "generic",
+            pageKey: "pk_modal_esc",
+            error: "Blocked by modal/overlay <div role=\"dialog\">.",
+          },
+        };
+      },
+      fetchImpl: async (_, { body }) => {
+        requests.push(JSON.parse(body).messages);
+        const entry = plan[step++];
+        if (!entry) return Response.json({ choices: [{ message: { content: "done" } }] });
+        return Response.json({
+          choices: [{
+            message: {
+              tool_calls: [{ id: `esc_${step}`, type: "function", function: { name: "browser", arguments: JSON.stringify(entry) } }],
+            },
+          }],
+        });
+      },
+    });
+    await agent.sendMessage({ message: "尝试关闭弹窗", emit: (e, d) => events.push({ e, d }) });
+    assert.deepEqual(executed, ["click:1", "press:Escape", "click:2", "click:3"]);
+    assert.equal(events.at(-1).d.reason, "repeated_failure");
+    const rec2 = JSON.parse(requests[3].at(-1).content);
+    assert.match(rec2.loopWarning, /尝试关闭后仍被弹窗/);
+    assert.match(agent.getPublicHistory().at(-1).content, /3 次被弹窗\/遮罩拦截/);
+  }
+
+  // 4. Sensitive modal error suppresses modalKind, modalCloseable, timeoutMs, and errorSensitive in model receipt
+  for (const [errText, expectMasked] of [
+    ["Blocked near SecretModalToken99", false],
+    ["Blocked near password=SecretModalToken99", true],
+  ]) {
+    const requests = [];
+    let turn = 0;
+    const agent = createChatAgent({
+      chatSecrets: { getResolvedConfig: () => ({ configured: true, model: "qwen-max", baseUrl: "https://example.test" }), getSecretValues: () => ["SecretModalToken99"] },
+      executeTool: async () => ({
+        exitCode: 1,
+        result: {
+          ok: false,
+          action: "fill",
+          errorCategory: "pointer_intercepted_modal",
+          modalKind: "auth",
+          modalCloseable: true,
+          timeoutMs: 4000,
+          errorSensitive: true,
+          pageKey: "pk_modal_sens",
+          error: errText,
+        },
+      }),
+      fetchImpl: async (_, { body }) => {
+        requests.push(JSON.parse(body).messages);
+        turn += 1;
+        if (turn === 1) {
+          return Response.json({
+            choices: [{
+              message: {
+                tool_calls: [{ id: "ms_1", type: "function", function: { name: "browser", arguments: JSON.stringify({ action: "fill", ref: 7, value: "abc" }) } }],
+              },
+            }],
+          });
+        }
+        return Response.json({ choices: [{ message: { content: "handing off" } }] });
+      },
+    });
+    await agent.sendMessage({ message: "填表", emit: () => {} });
+    const toolRec = JSON.parse(requests[1].at(-1).content);
+    assert.equal(toolRec.timeoutMs, undefined);
+    assert.equal(toolRec.modalKind, undefined);
+    assert.equal(toolRec.modalCloseable, undefined);
+    assert.equal(toolRec.errorSensitive, undefined);
+    if (expectMasked) assert.equal(toolRec.error, "[已隐藏]");
+    assert.ok(toolRec.loopWarning, "Safe generic modal warning still guides model without leaking secret");
+    assert.doesNotMatch(JSON.stringify(requests), /SecretModalToken99/);
+  }
+});

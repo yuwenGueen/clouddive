@@ -311,6 +311,53 @@ class BrowserParity(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Escape", frame_res["result"]["error"])
         self.assertNotIn("parent_modal_box", frame_res["result"]["error"])
 
+        # Benign custom <label class="ph"> placeholder overlay covering <input>: type & fill succeed fast!
+        await self.page.set_content("""
+          <div class="search-box" style="position:relative;width:240px;height:36px">
+            <input id="srch" type="text" style="width:240px;height:36px;box-sizing:border-box">
+            <label class="ph" style="position:absolute;left:0;top:0;width:240px;height:36px;cursor:text"
+                   onclick="document.getElementById('srch').focus();this.style.display='none'">Search music</label>
+          </div>
+        """)
+        t_start = time.monotonic()
+        t_res = await self.engine.dispatch({"action": "type", "target": "#srch", "value": "hello"})
+        self.assertEqual(t_res["exitCode"], 0, t_res)
+        self.assertLess(time.monotonic() - t_start, 1.5)
+        self.assertIn(t_res["result"].get("focusStrategy"), ("label_fallback", "direct_focus"))
+        self.assertEqual(await self.page.eval_on_selector("#srch", "el => el.value"), "hello")
+
+        # Same-container <span> placeholder (stays visible until input event): fill still succeeds fast!
+        await self.page.set_content("""
+          <div class="field" style="position:relative;width:240px;height:36px">
+            <input id="srch2" type="text" style="width:240px;height:36px;box-sizing:border-box"
+                   oninput="if(this.value) document.getElementById('ph2').style.display='none'">
+            <span id="ph2" style="position:absolute;left:0;top:0;width:240px;height:36px">Enter keyword</span>
+          </div>
+        """)
+        f_start = time.monotonic()
+        f_res = await self.engine.dispatch({"action": "fill", "target": "#srch2", "value": "world"})
+        self.assertEqual(f_res["exitCode"], 0, f_res)
+        self.assertLess(time.monotonic() - f_start, 1.5)
+        self.assertEqual(f_res["result"].get("focusStrategy"), "direct_focus")
+        self.assertEqual(await self.page.eval_on_selector("#srch2", "el => el.value"), "world")
+
+        # Real <div role="dialog"> blocking <input>: type & fill MUST NOT bypass; snapshot shows [ACTIVE MODAL]!
+        await self.page.set_content("""
+          <input id="blocked-input" type="text" style="position:relative;width:220px;height:36px">
+          <div role="dialog" aria-modal="true" style="position:fixed;inset:0;z-index:50;background:#fff">
+            <h2>请扫码登录</h2>
+            <button aria-label="关闭">×</button>
+          </div>
+        """)
+        snap_res = await self.run_action("snapshot")
+        self.assertIn("[ACTIVE MODAL]", snap_res["snapshot"])
+        for act in ("type", "fill"):
+            m_res = await self.engine.dispatch({"action": act, "target": "#blocked-input", "value": "blocked", "timeout_ms": 300})
+            self.assertEqual(m_res["exitCode"], 1)
+            self.assertEqual(m_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+            self.assertEqual(m_res["result"].get("modalKind"), "auth")
+            self.assertEqual(await self.page.eval_on_selector("#blocked-input", "el => el.value"), "")
+
     async def test_upload_input_chooser_and_download(self):
         await self.page.set_content("""
           <input type=file hidden id=file>

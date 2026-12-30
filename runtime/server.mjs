@@ -2187,6 +2187,8 @@ function applyBrowserRawErrorSecretGate(out, actionName) {
   if (hitSensitive) {
     inner.errorSensitive = true;
     delete inner.timeoutMs;
+    delete inner.modalKind;
+    delete inner.modalCloseable;
     inner.error = "[已隐藏]";
     if (typeof inner.stderr === "string" && containsSensitiveOrSecret(inner.stderr, secrets)) {
       inner.stderr = "[已隐藏]";
@@ -3287,6 +3289,9 @@ async function dispatchBrowserBatch(
         ...(stepSensitive ? { errorSensitive: true } : {}),
         ...(stepTrustedTimeout !== undefined ? { timeoutMs: stepTrustedTimeout } : {}),
         ...(typeof stepRes.clickStrategy === "string" && stepRes.clickStrategy ? { clickStrategy: stepRes.clickStrategy } : {}),
+        ...(typeof stepRes.focusStrategy === "string" && stepRes.focusStrategy ? { focusStrategy: stepRes.focusStrategy } : {}),
+        ...(!stepSensitive && typeof stepRes.modalKind === "string" && stepRes.modalKind ? { modalKind: stepRes.modalKind } : {}),
+        ...(!stepSensitive && typeof stepRes.modalCloseable === "boolean" ? { modalCloseable: stepRes.modalCloseable } : {}),
         ...(stepRes.value !== undefined ? { value: stepRes.value } : {}),
         ...(stepRes.text !== undefined ? { text: stepRes.text } : {}),
         ...(stepRes.snapshot !== undefined ? { snapshot: stepRes.snapshot } : {}),
@@ -3399,6 +3404,8 @@ async function dispatchBrowserBatch(
       ...(lastFailedMeta?.errorSensitive ? { errorSensitive: true } : {}),
       ...(!lastFailedMeta?.errorSensitive && lastFailedMeta?.timeoutMs !== undefined ? { timeoutMs: lastFailedMeta.timeoutMs } : {}),
       ...(lastFailedMeta?.clickStrategy ? { clickStrategy: lastFailedMeta.clickStrategy } : {}),
+      ...(!lastFailedMeta?.errorSensitive && lastFailedMeta?.modalKind ? { modalKind: lastFailedMeta.modalKind } : {}),
+      ...(!lastFailedMeta?.errorSensitive && typeof lastFailedMeta?.modalCloseable === "boolean" ? { modalCloseable: lastFailedMeta.modalCloseable } : {}),
       ...(lastFailedMeta?.pageKey ? { pageKey: lastFailedMeta.pageKey } : {}),
     };
     if (stoppedByGuard) {

@@ -1453,7 +1453,7 @@ export function sanitizeOutboundToolReceipt(payload) {
     for (const key in src) {
       if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
       if (INTERNAL_RECEIPT_KEYS.has(key)) continue;
-      if (isSensitive && key === "timeoutMs") continue;
+      if (isSensitive && (key === "timeoutMs" || key === "modalKind" || key === "modalCloseable")) continue;
       firstExportableKey = key;
       break;
     }
@@ -1493,7 +1493,7 @@ export function sanitizeOutboundToolReceipt(payload) {
     for (const key in src) {
       if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
       if (INTERNAL_RECEIPT_KEYS.has(key)) continue;
-      if (isSensitive && key === "timeoutMs") continue;
+      if (isSensitive && (key === "timeoutMs" || key === "modalKind" || key === "modalCloseable")) continue;
       if (pendingKey === null) {
         pendingKey = key;
         continue;

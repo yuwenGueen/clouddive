@@ -888,6 +888,95 @@ SNAPSHOT_COLLECTOR_JS = r"""
 
   const results = [];
   const viewportText = [];
+  const activeModals = [];
+  const recordedModalNodes = new WeakSet();
+  const MODAL_AUTH_RE = /(?:登录|登陆|扫码|二维码|手机号|注册|账号登录|微信登录|快捷登录|人机验证|安全验证|滑块验证|验证码|身份验证|sign\s*in|log\s*in|login|qr\s*code|scan\s*to|captcha|verify\s*you|two[- ]?factor|2fa|authenticate)/i;
+  const MODAL_PAYMENT_RE = /(?:开通\s*vip|vip\s*专享|会员专享|开通会员|黑胶|付费|立即购买|立即开通|升级会员|订阅|付费解锁|去支付|充值|subscribe|upgrade|paywall|membership|premium|checkout|purchase)/i;
+  const MODAL_CONSENT_RE = /(?:cookie|隐私政策|隐私协议|用户协议|服务协议|同意并继续|全部接受|accept\s*all|privacy\s*policy|terms\s*of\s*service|consent)/i;
+  const MODAL_CLOSE_LABEL_RE = /(?:close|dismiss|cancel|关闭|取消|跳过|暂不|以后再说|不登录|关闭弹窗)/i;
+  const MODAL_CLOSE_TEXT_RE = /^(?:×|✕|✖|╳|x|关闭|取消|跳过|暂不|稍后|以后再说|close|cancel|dismiss|skip|no thanks)$/i;
+
+  const isExplicitActiveModal = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === "DIALOG" && node.hasAttribute("open")) return true;
+    if (String(node.getAttribute("aria-modal") || "").trim().toLowerCase() === "true") return true;
+    const role = (node.getAttribute("role") || "").trim().toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    try {
+      if (typeof node.matches === "function" && node.matches(":modal")) return true;
+    } catch {}
+    return false;
+  };
+
+  const hasRecordedModalAncestor = (node) => {
+    let cur = node.parentElement;
+    while (cur && cur.nodeType === 1) {
+      if (recordedModalNodes.has(cur)) return true;
+      cur = cur.parentElement;
+    }
+    const rn = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (rn && rn !== document && rn.host && rn.host.nodeType === 1) {
+      return recordedModalNodes.has(rn.host) || hasRecordedModalAncestor(rn.host);
+    }
+    return false;
+  };
+
+  const inspectActiveModal = (node) => {
+    let kind = "generic";
+    let label = "";
+    let closeable = false;
+    try {
+      if (typeof node.getAttribute === "function") {
+        const al = String(node.getAttribute("aria-label") || "").trim();
+        if (al) label = al;
+        if (!label) {
+          const lb = String(node.getAttribute("aria-labelledby") || "").trim();
+          if (lb) {
+            const parts = lb.split(/\s+/).map((id) => {
+              const target = document.getElementById ? document.getElementById(id) : null;
+              return target ? String(target.textContent || "").trim() : "";
+            }).filter(Boolean);
+            if (parts.length) label = parts.join(" ");
+          }
+        }
+      }
+      if (!label && typeof node.querySelector === "function") {
+        const heading = node.querySelector('h1, h2, h3, [role="heading"]');
+        if (heading) label = String(heading.innerText || heading.textContent || "").trim();
+      }
+      const hasAuthInput = typeof node.querySelector === "function" && Boolean(
+        node.querySelector('input[type="password"], input[autocomplete*="one-time-code" i], input[autocomplete*="current-password" i]')
+      );
+      const sample = [label, String(node.innerText || node.textContent || "").slice(0, 600)].filter(Boolean).join(" ");
+      if (hasAuthInput || MODAL_AUTH_RE.test(sample)) kind = "auth";
+      else if (MODAL_PAYMENT_RE.test(sample)) kind = "payment";
+      else if (MODAL_CONSENT_RE.test(sample)) kind = "consent";
+
+      if (typeof node.querySelectorAll === "function") {
+        const controls = node.querySelectorAll('button, [role="button"], a, [aria-label], [title]');
+        for (let i = 0; i < controls.length && i < 60; i++) {
+          const c = controls[i];
+          if (!c || c === node || !isVisible(c)) continue;
+          const cl = String(c.getAttribute("aria-label") || c.getAttribute("title") || "").trim();
+          const ct = String(c.innerText || c.textContent || "").replace(/\s+/g, " ").trim();
+          if ((cl && MODAL_CLOSE_LABEL_RE.test(cl)) || (ct && ct.length <= 12 && MODAL_CLOSE_TEXT_RE.test(ct))) {
+            closeable = true;
+            break;
+          }
+        }
+      }
+    } catch {}
+    const cleanLabel = label ? scrubUrls(label.replace(/\s+/g, " ").trim()).slice(0, 60) : "";
+    const role = (node.getAttribute("role") || "").trim().toLowerCase() || (node.tagName === "DIALOG" ? "dialog" : "");
+    return {
+      tag: node.tagName.toLowerCase(),
+      role: role || undefined,
+      kind,
+      label: cleanLabel || undefined,
+      closeable,
+    };
+  };
+
   const visitRoot = (root, includeRoot = false) => {
     if (!root || results.length >= limit) return;
     const stack = [];
@@ -901,6 +990,13 @@ SNAPSHOT_COLLECTOR_JS = r"""
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
 
       const visibleNode = isVisible(node);
+      if (visibleNode && !opts.root && activeModals.length < 3 && isExplicitActiveModal(node) && !hasRecordedModalAncestor(node)) {
+        const mr = node.getBoundingClientRect();
+        if (mr.bottom >= 0 && mr.top <= window.innerHeight && mr.right >= 0 && mr.left <= window.innerWidth) {
+          recordedModalNodes.add(node);
+          activeModals.push(inspectActiveModal(node));
+        }
+      }
       if (viewportOnly && visibleNode && viewportText.length < 500) {
         const r = node.getBoundingClientRect();
         if (r.bottom >= 0 && r.top <= innerHeight && r.right >= 0 && r.left <= innerWidth) {
@@ -962,7 +1058,7 @@ SNAPSHOT_COLLECTOR_JS = r"""
 
   const rawBody = viewportOnly ? viewportText.join("\n") : (opts.root && !isVisible(root) ? "" : root?.innerText || "");
   const bodyExcerpt = scrubUrls(rawBody.replace(/\n{3,}/g, "\n\n").trim()).slice(0, 3000);
-  return {
+  const snapshotOut = {
     epoch: registry.epoch,
     documentId: registry.documentId,
     removedRefs,
@@ -971,6 +1067,8 @@ SNAPSHOT_COLLECTOR_JS = r"""
     elements: results,
     excerpt: bodyExcerpt,
   };
+  if (activeModals.length > 0) snapshotOut.activeModals = activeModals;
+  return snapshotOut;
 }
 """
 
@@ -1292,8 +1390,14 @@ _POINTER_CLASSIFIER_HELPERS_JS = r"""
     if (MODAL_ROLES.has(role)) return true;
     return false;
   };
-  const hasVisibleActiveModalInRoot = (root, win) => {
-    if (!root || typeof root.querySelectorAll !== "function") return false;
+  const MODAL_AUTH_RE = /(?:登录|登陆|扫码|二维码|手机号|注册|账号登录|微信登录|快捷登录|人机验证|安全验证|滑块验证|验证码|身份验证|sign\s*in|log\s*in|login|qr\s*code|scan\s*to|captcha|verify\s*you|two[- ]?factor|2fa|authenticate)/i;
+  const MODAL_PAYMENT_RE = /(?:开通\s*vip|vip\s*专享|会员专享|开通会员|黑胶|付费|立即购买|立即开通|升级会员|订阅|付费解锁|去支付|充值|subscribe|upgrade|paywall|membership|premium|checkout|purchase)/i;
+  const MODAL_CONSENT_RE = /(?:cookie|隐私政策|隐私协议|用户协议|服务协议|同意并继续|全部接受|accept\s*all|privacy\s*policy|terms\s*of\s*service|consent)/i;
+  const MODAL_CLOSE_LABEL_RE = /(?:close|dismiss|cancel|关闭|取消|跳过|暂不|以后再说|不登录|关闭弹窗)/i;
+  const MODAL_CLOSE_TEXT_RE = /^(?:×|✕|✖|╳|x|关闭|取消|跳过|暂不|稍后|以后再说|close|cancel|dismiss|skip|no thanks)$/i;
+
+  const findVisibleActiveModalInRoot = (root, win) => {
+    if (!root || typeof root.querySelectorAll !== "function") return null;
     try {
       const nodes = root.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]');
       for (const n of nodes) {
@@ -1301,10 +1405,60 @@ _POINTER_CLASSIFIER_HELPERS_JS = r"""
         const cs = win.getComputedStyle(n);
         if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
         const rect = n.getBoundingClientRect();
-        if (rect.width >= 2 && rect.height >= 2) return true;
+        if (rect.width >= 2 && rect.height >= 2) return n;
       }
     } catch {}
-    return false;
+    return null;
+  };
+  const hasVisibleActiveModalInRoot = (root, win) => Boolean(findVisibleActiveModalInRoot(root, win));
+  const inspectModalSemantics = (modalNode, doc, win) => {
+    let targetModal = modalNode;
+    if (targetModal && !isExplicitModalNode(targetModal)) {
+      const nr = typeof targetModal.getRootNode === "function" ? targetModal.getRootNode() : null;
+      const found = findVisibleActiveModalInRoot(nr, win) || (nr !== doc ? findVisibleActiveModalInRoot(doc, win) : null);
+      if (found) targetModal = found;
+    }
+    let modalKind = "generic";
+    let modalCloseable = null;
+    if (!targetModal || targetModal.nodeType !== 1) {
+      return { modalKind, modalCloseable };
+    }
+    try {
+      const hasAuthInput = typeof targetModal.querySelector === "function" && Boolean(
+        targetModal.querySelector('input[type="password"], input[autocomplete*="one-time-code" i], input[autocomplete*="current-password" i]')
+      );
+      const ariaLabel = typeof targetModal.getAttribute === "function" ? String(targetModal.getAttribute("aria-label") || "") : "";
+      let headingText = "";
+      if (typeof targetModal.querySelector === "function") {
+        const heading = targetModal.querySelector('h1, h2, h3, [role="heading"]');
+        if (heading) headingText = String(heading.innerText || heading.textContent || "");
+      }
+      const bodyText = String(targetModal.innerText || targetModal.textContent || "").slice(0, 600);
+      const sample = [ariaLabel, headingText, bodyText].filter(Boolean).join(" ");
+      if (hasAuthInput || MODAL_AUTH_RE.test(sample)) modalKind = "auth";
+      else if (MODAL_PAYMENT_RE.test(sample)) modalKind = "payment";
+      else if (MODAL_CONSENT_RE.test(sample)) modalKind = "consent";
+
+      if (typeof targetModal.querySelectorAll === "function") {
+        modalCloseable = false;
+        const controls = targetModal.querySelectorAll('button, [role="button"], a, [aria-label], [title]');
+        for (let i = 0; i < controls.length && i < 60; i++) {
+          const c = controls[i];
+          if (!c || c === targetModal) continue;
+          const cs = win.getComputedStyle ? win.getComputedStyle(c) : null;
+          if (cs && (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0)) continue;
+          const cr = typeof c.getBoundingClientRect === "function" ? c.getBoundingClientRect() : null;
+          if (cr && (cr.width < 2 || cr.height < 2)) continue;
+          const cl = typeof c.getAttribute === "function" ? String(c.getAttribute("aria-label") || c.getAttribute("title") || "").trim() : "";
+          const ct = String(c.innerText || c.textContent || "").replace(/\s+/g, " ").trim();
+          if ((cl && MODAL_CLOSE_LABEL_RE.test(cl)) || (ct && ct.length <= 12 && MODAL_CLOSE_TEXT_RE.test(ct))) {
+            modalCloseable = true;
+            break;
+          }
+        }
+      }
+    } catch {}
+    return { modalKind, modalCloseable };
   };
   const isModalScrimNode = (node, doc, win, targetEl) => {
     if (!node || node.nodeType !== 1) return false;
@@ -1369,10 +1523,13 @@ _POINTER_CLASSIFIER_HELPERS_JS = r"""
       }
     }
     if (modalNode) {
+      const modalSem = inspectModalSemantics(modalNode, doc, win);
       return {
         category: "pointer_intercepted_modal",
         blockerTag: safeTag(modalNode) || safeTag(blocker),
         blockerRole: safeRole(modalNode) || safeRole(blocker),
+        modalKind: modalSem.modalKind,
+        modalCloseable: modalSem.modalCloseable,
       };
     }
     if (foundNonModalContainer || isInteractiveNode(blocker)) {
@@ -1424,10 +1581,13 @@ POINTER_INTERCEPT_DIAG_JS = (
   }
   if (containsDeep(el, blocker)) {
     if (isExplicitModalNode(blocker)) {
+      const modalSem = inspectModalSemantics(blocker, doc, win);
       return {
         category: "pointer_intercepted_modal",
         blockerTag: safeTag(blocker),
         blockerRole: safeRole(blocker),
+        modalKind: modalSem.modalKind,
+        modalCloseable: modalSem.modalCloseable,
         hitSelf: false,
         localPoint: { x: cx, y: cy },
       };
@@ -1453,10 +1613,13 @@ POINTER_INTERCEPT_DIAG_JS = (
     // Check explicit modal signals FIRST (including across Shadow DOM) so an aria-modal="true"
     // or <dialog open> ancestor is never prematurely misclassified as non_modal.
     if (isExplicitModalNode(blocker)) {
+      const modalSem = inspectModalSemantics(blocker, doc, win);
       return {
         category: "pointer_intercepted_modal",
         blockerTag: safeTag(blocker),
         blockerRole: safeRole(blocker),
+        modalKind: modalSem.modalKind,
+        modalCloseable: modalSem.modalCloseable,
         hitSelf: false,
         localPoint: { x: cx, y: cy },
       };
@@ -1474,10 +1637,13 @@ POINTER_INTERCEPT_DIAG_JS = (
       }
     }
     if (modalAnc) {
+      const modalSem = inspectModalSemantics(modalAnc, doc, win);
       return {
         category: "pointer_intercepted_modal",
         blockerTag: safeTag(modalAnc) || safeTag(blocker),
         blockerRole: safeRole(modalAnc) || safeRole(blocker),
+        modalKind: modalSem.modalKind,
+        modalCloseable: modalSem.modalCloseable,
         hitSelf: false,
         localPoint: { x: cx, y: cy },
       };
@@ -1524,6 +1690,294 @@ POINTER_POINT_DIAG_JS = (
 }
 """
 )
+
+# Read-only probe for benign non-modal placeholder overlays covering editable inputs
+# (associated <label> or same-container placeholder <label>/<span>/<div> when zero modals are open).
+BENIGN_INPUT_OVERLAY_PROBE_JS = r"""
+(el) => {
+  const NO = { isEditable: false, benignOverlay: false };
+  if (!el || !el.isConnected || el.nodeType !== 1) return NO;
+  const NON_TEXT_INPUT_TYPES = new Set([
+    "hidden", "checkbox", "radio", "button", "submit", "reset", "image", "file", "range", "color"
+  ]);
+  const tag = String(el.tagName || "").toUpperCase();
+  if (el.disabled || String(el.getAttribute?.("aria-disabled") || "").toLowerCase() === "true") return NO;
+  const isEditable =
+    tag === "TEXTAREA" ||
+    (tag === "INPUT" && !NON_TEXT_INPUT_TYPES.has(String(el.getAttribute?.("type") || "text").trim().toLowerCase())) ||
+    Boolean(el.isContentEditable);
+  if (!isEditable) return NO;
+  if ((tag === "INPUT" || tag === "TEXTAREA") && (el.readOnly === true || el.hasAttribute?.("readonly"))) {
+    return { isEditable: true, readonly: true, benignOverlay: false };
+  }
+
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r || r.width <= 0 || r.height <= 0) return { isEditable: true, benignOverlay: false };
+  const vpW = Math.max(1, win.innerWidth || 0);
+  const vpH = Math.max(1, win.innerHeight || 0);
+  const vx1 = Math.max(0, r.left);
+  const vy1 = Math.max(0, r.top);
+  const vx2 = Math.min(vpW, r.right);
+  const vy2 = Math.min(vpH, r.bottom);
+  if (vx2 <= vx1 || vy2 <= vy1) return { isEditable: true, benignOverlay: false };
+  const cx = (vx1 + vx2) / 2;
+  const cy = (vy1 + vy2) / 2;
+
+  const parentOrHost = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const rn = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (rn && rn !== node && rn.host && rn.host.nodeType === 1) return rn.host;
+    return null;
+  };
+  const containsDeep = (anc, desc) => {
+    if (!anc || !desc) return false;
+    for (let cur = desc; cur; cur = parentOrHost(cur)) {
+      if (cur === anc) return true;
+    }
+    return false;
+  };
+  const deepHit = (rootDoc, x, y) => {
+    let hit = rootDoc.elementFromPoint ? rootDoc.elementFromPoint(x, y) : null;
+    let depth = 0;
+    while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 8) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+      depth += 1;
+    }
+    return hit;
+  };
+  const isExplicitModal = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === "DIALOG" && node.hasAttribute?.("open")) return true;
+    if (String(node.getAttribute?.("aria-modal") || "").trim().toLowerCase() === "true") return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    try {
+      if (typeof node.matches === "function" && node.matches(":modal")) return true;
+    } catch {}
+    return false;
+  };
+  const hasVisibleModalIn = (root) => {
+    if (!root || typeof root.querySelectorAll !== "function") return false;
+    try {
+      const nodes = root.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]');
+      for (const n of nodes) {
+        if (!n || n.nodeType !== 1) continue;
+        const cs = win.getComputedStyle ? win.getComputedStyle(n) : null;
+        if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+        const nr = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+        if (nr && nr.width >= 2 && nr.height >= 2) return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  const blocker = deepHit(doc, cx, cy);
+  if (!blocker || blocker === el || blocker === doc.body || blocker === doc.documentElement || containsDeep(el, blocker)) {
+    return { isEditable: true, hitSelf: Boolean(blocker === el || containsDeep(el, blocker)), benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+
+  // Strictly reject when ANY visible modal is open in the document or shadow root.
+  const elRoot = typeof el.getRootNode === "function" ? el.getRootNode() : doc;
+  if (hasVisibleModalIn(doc) || (elRoot && elRoot !== doc && hasVisibleModalIn(elRoot))) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, hasActiveModal: true, localPoint: { x: cx, y: cy } };
+  }
+
+  const ALLOWED_OVERLAY_TAGS = new Set(["LABEL", "SPAN", "DIV"]);
+  const ALLOWED_INLINE_TAGS = new Set(["LABEL", "SPAN", "DIV", "I", "EM", "STRONG", "SMALL", "P", "B"]);
+  const FORBIDDEN_CONTAINER_TAGS = new Set(["BODY", "HTML", "MAIN", "HEADER", "NAV", "ASIDE", "FOOTER"]);
+  const FORBIDDEN_INTERACTIVE_TAGS = new Set([
+    "A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY", "OPTION", "IFRAME", "VIDEO", "CANVAS", "DIALOG"
+  ]);
+  const SAFE_NON_INTERACTIVE_ROLES = new Set(["", "presentation", "none"]);
+
+  const isNodeDisqualified = (node) => {
+    if (!node || node.nodeType !== 1) return true;
+    if (isExplicitModal(node)) return true;
+    if (FORBIDDEN_INTERACTIVE_TAGS.has(node.tagName)) return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (!SAFE_NON_INTERACTIVE_ROLES.has(role)) return true;
+    const ti = node.getAttribute?.("tabindex");
+    if (ti !== null && ti !== "" && Number(ti) >= 0) return true;
+    const cs = win.getComputedStyle ? win.getComputedStyle(node) : null;
+    if (cs && cs.position === "fixed") return true;
+    return false;
+  };
+
+  const hasOtherInteractiveDescendants = (node) => {
+    if (!node || typeof node.querySelectorAll !== "function") return false;
+    try {
+      const items = node.querySelectorAll(
+        'a, button, input, select, textarea, iframe, dialog[open], [aria-modal="true"], ' +
+        '[role="dialog"], [role="alertdialog"], [role="button"], [role="link"], [role="menu"], ' +
+        '[role="listbox"], [role="menuitem"], [role="option"], [tabindex]:not([tabindex="-1"])'
+      );
+      for (const item of items) {
+        if (item === el || containsDeep(el, item)) continue;
+        return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  if (!ALLOWED_INLINE_TAGS.has(blocker.tagName) || isNodeDisqualified(blocker)) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+
+  const elAncestors = new Set();
+  for (let a = el; a && a.nodeType === 1; a = parentOrHost(a)) elAncestors.add(a);
+
+  // Verify no ancestor between blocker and shared container is modal, fixed, or interactive.
+  let labelNode = null;
+  let stepsUp = 0;
+  for (let cur = blocker; cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement; cur = parentOrHost(cur)) {
+    if (cur === el) break;
+    if (!elAncestors.has(cur) && isNodeDisqualified(cur)) {
+      return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+    }
+    if (!labelNode && stepsUp <= 4 && cur.tagName === "LABEL") {
+      if (!isNodeDisqualified(cur)) labelNode = cur;
+    }
+    if (elAncestors.has(cur)) break;
+    stepsUp += 1;
+  }
+
+  // Case A: Associated <label> (via label.control, for=id, el.labels, or wrapping <label><input></label>).
+  if (labelNode && !hasOtherInteractiveDescendants(labelNode)) {
+    const elId = String(el.id || "");
+    const labelForId = String(labelNode.getAttribute?.("for") || "");
+    const associated =
+      labelNode.control === el ||
+      (Boolean(elId) && labelForId === elId) ||
+      containsDeep(labelNode, el) ||
+      Boolean(el.labels && Array.prototype.indexOf.call(el.labels, labelNode) >= 0);
+    if (associated) {
+      const lr = labelNode.getBoundingClientRect ? labelNode.getBoundingClientRect() : null;
+      if (!lr || (lr.width < vpW * 0.9 && lr.height < vpH * 0.5)) {
+        return {
+          isEditable: true,
+          hitSelf: false,
+          benignOverlay: true,
+          overlayTag: "label",
+          associatedLabel: true,
+          localPoint: { x: cx, y: cy },
+        };
+      }
+    }
+  }
+
+  // Case B: Non-modal placeholder <label>/<span>/<div> inside the same direct input container.
+  let cand = labelNode || (ALLOWED_OVERLAY_TAGS.has(blocker.tagName) ? blocker : null);
+  if (!cand && blocker.parentElement && ALLOWED_OVERLAY_TAGS.has(blocker.parentElement.tagName) && !isNodeDisqualified(blocker.parentElement)) {
+    cand = blocker.parentElement;
+  }
+  if (!cand || !ALLOWED_OVERLAY_TAGS.has(cand.tagName) || isNodeDisqualified(cand) || hasOtherInteractiveDescendants(cand)) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+  if (String(cand.textContent || "").trim().length > 120) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+  const cr = cand.getBoundingClientRect ? cand.getBoundingClientRect() : null;
+  if (!cr || cr.width <= 0 || cr.height <= 0) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+  if (
+    cr.width > Math.max(r.width * 1.6, r.width + 80) ||
+    cr.height > Math.max(r.height * 2.2, r.height + 40) ||
+    cr.width >= vpW * 0.85 ||
+    cr.height >= vpH * 0.5
+  ) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+
+  const p1 = parentOrHost(el);
+  const p2 = p1 ? parentOrHost(p1) : null;
+  let sharedContainer = null;
+  for (const parentCand of [p1, p2]) {
+    if (!parentCand || parentCand.nodeType !== 1) continue;
+    if (FORBIDDEN_CONTAINER_TAGS.has(parentCand.tagName)) continue;
+    if (containsDeep(parentCand, cand)) {
+      const sr = parentCand.getBoundingClientRect ? parentCand.getBoundingClientRect() : null;
+      if (sr && sr.height <= Math.max(r.height * 4.0, 180) && sr.width <= Math.max(r.width * 2.5, 800)) {
+        sharedContainer = parentCand;
+        break;
+      }
+    }
+  }
+  if (!sharedContainer) {
+    return { isEditable: true, hitSelf: false, benignOverlay: false, localPoint: { x: cx, y: cy } };
+  }
+  return {
+    isEditable: true,
+    hitSelf: false,
+    benignOverlay: true,
+    overlayTag: cand.tagName.toLowerCase(),
+    associatedLabel: false,
+    localPoint: { x: cx, y: cy },
+  };
+}
+"""
+
+TOP_FRAME_IFRAME_UNCOVERED_JS = r"""
+(pt) => {
+  if (!pt || typeof pt.x !== "number" || typeof pt.y !== "number") return false;
+  const doc = document;
+  const win = window;
+  try {
+    const modals = doc.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]');
+    for (const n of modals) {
+      const cs = win.getComputedStyle(n);
+      if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+      const r = n.getBoundingClientRect();
+      if (r.width >= 2 && r.height >= 2) return false;
+    }
+  } catch {}
+  let hit = doc.elementFromPoint ? doc.elementFromPoint(pt.x, pt.y) : null;
+  let depth = 0;
+  while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 8) {
+    const inner = hit.shadowRoot.elementFromPoint(pt.x, pt.y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+    depth += 1;
+  }
+  return Boolean(hit && hit.tagName === "IFRAME");
+}
+"""
+
+EDITABLE_FOCUS_STATE_JS = r"""
+(el) => {
+  if (!el || !el.isConnected) return { focused: false, stillCovered: true };
+  const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+  const doc = el.ownerDocument || document;
+  const focused = Boolean((root && root.activeElement === el) || (doc && doc.activeElement === el));
+  if (!focused) return { focused: false, stillCovered: true };
+  const win = doc.defaultView || window;
+  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r || r.width <= 0 || r.height <= 0) return { focused: true, stillCovered: false };
+  const vx1 = Math.max(0, r.left);
+  const vy1 = Math.max(0, r.top);
+  const vx2 = Math.min(win.innerWidth || 0, r.right);
+  const vy2 = Math.min(win.innerHeight || 0, r.bottom);
+  if (vx2 <= vx1 || vy2 <= vy1) return { focused: true, stillCovered: false };
+  let hit = doc.elementFromPoint ? doc.elementFromPoint((vx1 + vx2) / 2, (vy1 + vy2) / 2) : null;
+  let depth = 0;
+  while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 8) {
+    const inner = hit.shadowRoot.elementFromPoint((vx1 + vx2) / 2, (vy1 + vy2) / 2);
+    if (!inner || inner === hit) break;
+    hit = inner;
+    depth += 1;
+  }
+  const stillCovered = Boolean(hit && hit !== el && !(typeof el.contains === "function" && el.contains(hit)));
+  return { focused: true, stillCovered };
+}
+"""
+
+_SAFE_MODAL_KINDS = frozenset({"auth", "payment", "consent", "generic"})
+_SAFE_FOCUS_STRATEGIES = frozenset({"label_fallback", "direct_focus"})
 
 _SAFE_BLOCKER_ROLES = frozenset({
     "dialog", "alertdialog", "menu", "listbox", "combobox", "tooltip",
@@ -2649,10 +3103,73 @@ def _safe_blocker_label(tag: Any, role: Any) -> str:
     return ""
 
 
-def _format_pointer_intercepted_message(category: str, blocker_tag: str = "", blocker_role: str = "") -> str:
+def _normalize_modal_kind(kind: Any) -> str:
+    val = str(kind or "").strip().lower()
+    return val if val in _SAFE_MODAL_KINDS else ""
+
+
+def _sanitize_active_modals(raw_modals: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_modals, list) or not raw_modals:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_modals[:3]:
+        if not isinstance(item, dict):
+            continue
+        tag = str(item.get("tag") or "").strip().lower()
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,23}", tag):
+            tag = "div"
+        role = str(item.get("role") or "").strip().lower()
+        if role not in _SAFE_BLOCKER_ROLES:
+            role = ""
+        kind = _normalize_modal_kind(item.get("kind")) or "generic"
+        raw_label = str(item.get("label") or "").strip()
+        clean_label = ""
+        if raw_label:
+            candidate = re.sub(r"\s+", " ", sanitize_urls_in_text(raw_label)).strip()
+            if candidate and not _SENSITIVE_ERROR_RE.search(candidate):
+                clean_label = candidate[:48]
+        entry: dict[str, Any] = {"tag": tag, "kind": kind}
+        if role:
+            entry["role"] = role
+        if clean_label:
+            entry["label"] = clean_label
+        if isinstance(item.get("closeable"), bool):
+            entry["closeable"] = item["closeable"]
+        out.append(entry)
+    return out
+
+
+def _format_pointer_intercepted_message(
+    category: str,
+    blocker_tag: str = "",
+    blocker_role: str = "",
+    modal_kind: str = "",
+    modal_closeable: bool | None = None,
+) -> str:
     label = _safe_blocker_label(blocker_tag, blocker_role)
     subject = f" {label}" if label else ""
     if category == "pointer_intercepted_modal":
+        kind = _normalize_modal_kind(modal_kind)
+        if kind == "auth":
+            return (
+                f"Blocked by auth/login modal{subject} (intercepts pointer events; likely requires sign-in, QR scan, or human verification). "
+                "Do NOT retry the blocked target; call control(action='user') to hand over to the user, or press Escape / close the dialog if sign-in is not needed."
+            )
+        if kind == "payment":
+            return (
+                f"Blocked by VIP/paywall modal{subject} (intercepts pointer events; likely requires membership or purchase). "
+                "Do NOT retry the blocked target; call control(action='user') if user action is needed, or press Escape / close the dialog first."
+            )
+        if kind == "consent":
+            return (
+                f"Blocked by consent/notice modal{subject} (intercepts pointer events). "
+                "Do NOT retry the blocked target; accept or dismiss the dialog inside the popup or press Escape first."
+            )
+        if modal_closeable is True:
+            return (
+                f"Blocked by closeable modal/overlay{subject} (intercepts pointer events). "
+                "Do NOT retry the blocked target; press Escape, click its close button, or select an option inside the popup first."
+            )
         return (
             f"Blocked by modal/overlay{subject} (intercepts pointer events). "
             "Press Escape, select an option inside the popup, or close the modal/overlay first."
@@ -2723,6 +3240,8 @@ class _StructuredBrowserError(RuntimeError):
         click_strategy: str = "",
         blocker_tag: str = "",
         blocker_role: str = "",
+        modal_kind: str = "",
+        modal_closeable: bool | None = None,
         page_key: str = "",
         error_sensitive: bool = False,
     ):
@@ -2733,6 +3252,8 @@ class _StructuredBrowserError(RuntimeError):
         self.click_strategy = click_strategy
         self.blocker_tag = blocker_tag
         self.blocker_role = blocker_role
+        self.modal_kind = "" if self.error_sensitive else _normalize_modal_kind(modal_kind)
+        self.modal_closeable = None if self.error_sensitive or not isinstance(modal_closeable, bool) else modal_closeable
         self.page_key = page_key
 
 
@@ -3184,6 +3705,23 @@ def _format_frame_url_summary(raw_url: Any, max_len: int = 80) -> str:
 def _format_snapshot_lines(data: dict[str, Any], url: str, title: str) -> str:
     safe_url = sanitize_sensitive_url(url)
     lines = [f"Page: {title or '(untitled)'} | {safe_url}"]
+    active_modals = _sanitize_active_modals(data.get("activeModals"))
+    if active_modals:
+        top_modal = active_modals[0]
+        modal_el = _safe_blocker_label(top_modal.get("tag"), top_modal.get("role")) or "<dialog>"
+        modal_label = f"「{top_modal['label']}」" if top_modal.get("label") else ""
+        modal_kind = top_modal.get("kind") or "generic"
+        if modal_kind == "auth":
+            action_tip = "疑似登录/扫码/安全验证弹窗，如需人工完成请调用 control(action='user')，否则请先操作弹窗内关闭按钮或按 Escape"
+        elif modal_kind == "payment":
+            action_tip = "疑似会员/VIP/付费弹窗，如需用户操作请调用 control(action='user')，否则请先关闭弹窗"
+        elif modal_kind == "consent":
+            action_tip = "疑似协议/确认弹窗，请先操作弹窗内按钮或按 Escape 关闭"
+        else:
+            action_tip = "请优先操作弹窗内控件，或按 Escape / 点击弹窗关闭按钮"
+        lines.append(
+            f"[ACTIVE MODAL] 检测到活跃弹窗遮挡背景元素（{modal_el}{modal_label}）：{action_tip}，请勿继续点击弹窗背后的背景 ref。"
+        )
     elems = data.get("elements") or []
     lines.append(f"Interactive elements ({len(elems)}):")
     for item in elems:
@@ -5404,12 +5942,18 @@ class BrowserEngine:
             joined_extra = "\n".join(extra_excerpts)
             full_excerpt = (f"{full_excerpt}\n{joined_extra}" if full_excerpt else joined_extra)[:3000]
 
-        return {
+        active_modals = _sanitize_active_modals(collected.get("activeModals"))
+        snapshot_result: dict[str, Any] = {
             **collected,
             "scope": norm_scope,
             "elements": combined_elements,
             "excerpt": full_excerpt,
         }
+        if active_modals:
+            snapshot_result["activeModals"] = active_modals
+        else:
+            snapshot_result.pop("activeModals", None)
+        return snapshot_result
 
     async def _collect_compact_context(self, page: Any) -> dict[str, Any] | None:
         """Collect bounded visible excerpt + viewport-prioritized compact interactive refs (incl. iframes).
@@ -5446,7 +5990,11 @@ class BrowserEngine:
 
         raw_excerpt = sanitize_urls_in_text(str(collected.get("excerpt") or "").strip())
         excerpt = raw_excerpt[:CONTEXT_MAX_EXCERPT_CHARS]
-        return {"excerpt": excerpt, "elements": compact_elems}
+        compact_out: dict[str, Any] = {"excerpt": excerpt, "elements": compact_elems}
+        active_modals = _sanitize_active_modals(collected.get("activeModals"))
+        if active_modals:
+            compact_out["activeModals"] = active_modals
+        return compact_out
 
     async def _page_meta(self, page: Any, *, new_pages=()) -> dict[str, Any]:
         pages = self._valid_pages()
@@ -5908,6 +6456,8 @@ class BrowserEngine:
             category = "pointer_intercepted_unknown"
         blocker_tag = str(raw.get("blockerTag") or "")
         blocker_role = str(raw.get("blockerRole") or "")
+        modal_kind = _normalize_modal_kind(raw.get("modalKind"))
+        modal_closeable = raw.get("modalCloseable") if isinstance(raw.get("modalCloseable"), bool) else None
 
         # When target is inside an iframe and locally unblocked, inspect top-level document at translated point.
         main_frame = getattr(page, "main_frame", None) if page is not None else None
@@ -5944,14 +6494,174 @@ class BrowserEngine:
                                 category = top_cat
                                 blocker_tag = str(top_raw.get("blockerTag") or "")
                                 blocker_role = str(top_raw.get("blockerRole") or "")
+                                modal_kind = _normalize_modal_kind(top_raw.get("modalKind"))
+                                modal_closeable = (
+                                    top_raw.get("modalCloseable")
+                                    if isinstance(top_raw.get("modalCloseable"), bool)
+                                    else None
+                                )
                 except Exception:
                     pass
 
-        return {
+        diag_out: dict[str, Any] = {
             "category": category,
             "blockerTag": blocker_tag,
             "blockerRole": blocker_role,
         }
+        if category == "pointer_intercepted_modal":
+            diag_out["modalKind"] = modal_kind or "generic"
+            if isinstance(modal_closeable, bool):
+                diag_out["modalCloseable"] = modal_closeable
+        return diag_out
+
+    async def _probe_benign_input_overlay(
+        self,
+        elem: Any,
+        *,
+        page: Any = None,
+        frame: Any = None,
+        dialog_pending: bool = False,
+        deadline: float | None = None,
+        budget_s: float = 0.25,
+    ) -> dict[str, Any] | None:
+        """Read-only fast probe detecting benign non-modal placeholder overlays covering an editable input."""
+        if elem is None or dialog_pending or not hasattr(elem, "evaluate"):
+            return None
+        if deadline is None:
+            effective_deadline = time.monotonic() + max(0.05, float(budget_s))
+        else:
+            effective_deadline = min(deadline, time.monotonic() + max(0.05, float(budget_s)))
+
+        def remaining_s() -> float:
+            return max(0.0, effective_deadline - time.monotonic())
+
+        try:
+            rem = remaining_s()
+            if rem <= 0.01:
+                return None
+            raw = await asyncio.wait_for(elem.evaluate(BENIGN_INPUT_OVERLAY_PROBE_JS), timeout=rem)
+        except Exception:
+            return None
+
+        if not isinstance(raw, dict) or raw.get("benignOverlay") is not True:
+            return None
+
+        local_pt = raw.get("localPoint") if isinstance(raw.get("localPoint"), dict) else None
+        lx = _finite_number(local_pt.get("x")) if local_pt else None
+        ly = _finite_number(local_pt.get("y")) if local_pt else None
+        click_pt: dict[str, float] | None = {"x": lx, "y": ly} if (lx is not None and ly is not None) else None
+
+        main_frame = getattr(page, "main_frame", None) if page is not None else None
+        if page is not None and frame is not None and frame is not main_frame and frame is not page:
+            # Verify parent document has NO active modal or non-iframe blocker covering this child iframe point.
+            if lx is None or ly is None:
+                return None
+            rem = remaining_s()
+            if rem <= 0.01:
+                return None
+            try:
+                frame_box = await asyncio.wait_for(
+                    self._get_frame_viewport_box(frame, main_frame),
+                    timeout=rem,
+                )
+                rem2 = remaining_s()
+                if not isinstance(frame_box, dict) or rem2 <= 0.01:
+                    return None
+                top_pt = {"x": lx + frame_box["x"], "y": ly + frame_box["y"]}
+                uncovered = await asyncio.wait_for(
+                    page.evaluate(TOP_FRAME_IFRAME_UNCOVERED_JS, top_pt),
+                    timeout=rem2,
+                )
+                if uncovered is not True:
+                    return None
+                click_pt = top_pt
+            except Exception:
+                return None
+
+        return {
+            "overlayTag": str(raw.get("overlayTag") or ""),
+            "associatedLabel": bool(raw.get("associatedLabel")),
+            "clickPoint": click_pt,
+        }
+
+    async def _focus_editable_with_benign_overlay(
+        self,
+        elem: Any,
+        benign_info: dict[str, Any],
+        *,
+        page: Any,
+        control_check: ControlCheckFn | None = None,
+        revision: int | None = None,
+        deadline: float | None = None,
+    ) -> tuple[bool, str, bool] | None:
+        """Focus an editable control covered by a verified benign placeholder overlay.
+
+        Returns (dialog_triggered, focus_strategy, still_covered) on success, or None to fall back.
+        """
+        async def _check_focus_state() -> tuple[bool, bool]:
+            rem_s = 0.25 if deadline is None else max(0.0, min(0.25, deadline - time.monotonic()))
+            if rem_s <= 0.005:
+                return False, True
+            try:
+                st = await asyncio.wait_for(elem.evaluate(EDITABLE_FOCUS_STATE_JS), timeout=rem_s)
+                if isinstance(st, dict):
+                    return bool(st.get("focused")), bool(st.get("stillCovered"))
+            except Exception:
+                pass
+            return False, True
+
+        # Step 1: Lightweight click on the benign overlay itself (triggers site placeholder-hide listeners).
+        click_pt = benign_info.get("clickPoint") if isinstance(benign_info, dict) else None
+        if isinstance(click_pt, dict) and hasattr(page, "mouse") and hasattr(page.mouse, "click"):
+            if control_check is not None:
+                rem_s = 1.0 if deadline is None else (deadline - time.monotonic())
+                if rem_s <= 0:
+                    return None
+                await asyncio.wait_for(control_check(revision), timeout=rem_s)
+            rem_click_s = 0.6 if deadline is None else max(0.0, min(0.6, deadline - time.monotonic()))
+            if rem_click_s > 0.02:
+                try:
+                    dialog_triggered, _ = await asyncio.wait_for(
+                        self._await_with_dialog_guard(
+                            page, page.mouse.click(float(click_pt["x"]), float(click_pt["y"])),
+                        ),
+                        timeout=rem_click_s,
+                    )
+                    if dialog_triggered or page in self._pending_dialogs:
+                        return True, "label_fallback", False
+                    focused, still_covered = await _check_focus_state()
+                    if focused:
+                        return False, "label_fallback", still_covered
+                except (HandoffInterrupted, _PendingDialogError):
+                    raise
+                except Exception:
+                    pass
+
+        # Step 2: Direct programmatic focus on the verified editable target.
+        if hasattr(elem, "focus"):
+            if control_check is not None:
+                rem_s = 1.0 if deadline is None else (deadline - time.monotonic())
+                if rem_s <= 0:
+                    return None
+                await asyncio.wait_for(control_check(revision), timeout=rem_s)
+            rem_focus_s = 0.6 if deadline is None else max(0.0, min(0.6, deadline - time.monotonic()))
+            if rem_focus_s > 0.02:
+                try:
+                    dialog_triggered, _ = await asyncio.wait_for(
+                        self._await_with_dialog_guard(page, elem.focus()),
+                        timeout=rem_focus_s,
+                    )
+                    if dialog_triggered or page in self._pending_dialogs:
+                        return True, "direct_focus", False
+                    focused, still_covered = await _check_focus_state()
+                    if focused:
+                        return False, "direct_focus", still_covered
+                except (HandoffInterrupted, _PendingDialogError):
+                    raise
+                except Exception:
+                    pass
+
+        return None
 
     async def _compute_viewport_point_overlay(
         self,
@@ -6068,6 +6778,8 @@ class BrowserEngine:
                 error_category = ""
                 timeout_ms: int | None = None
                 click_strategy = ""
+                modal_kind = ""
+                modal_closeable: bool | None = None
                 page_key = ""
                 tab_id = ""
                 if isinstance(err, _StructuredBrowserError):
@@ -6075,10 +6787,12 @@ class BrowserEngine:
                     error_sensitive = error_sensitive or err.error_sensitive
                     timeout_ms = None if error_sensitive else err.timeout_ms
                     click_strategy = err.click_strategy
+                    modal_kind = "" if error_sensitive else err.modal_kind
+                    modal_closeable = None if error_sensitive else err.modal_closeable
                     page_key = err.page_key
                 is_pointer_intercept = (
                     error_category in _POINTER_INTERCEPT_CATEGORIES
-                    or (action == "click" and _is_pointer_intercepted_error(err))
+                    or (action in ("click", "fill", "type") and _is_pointer_intercepted_error(err))
                 )
                 is_guard_pause = error_category in ("cross_tab_guard", "foreground_uncertain")
                 is_real_wait_timeout = (
@@ -6091,17 +6805,19 @@ class BrowserEngine:
                 if is_real_wait_timeout:
                     msg = (msg[:350] + " 若元素未出现，请勿猜测选择器死等，请改用 snapshot 检查当前页面"
                            "或检查 tabsSummary 是否打开了新标签页。")
-                if action == "click":
+                if action in ("click", "fill", "type"):
                     if error_category in _POINTER_INTERCEPT_CATEGORIES:
                         msg = _format_pointer_intercepted_message(
                             error_category,
                             getattr(err, "blocker_tag", ""),
                             getattr(err, "blocker_role", ""),
+                            modal_kind=modal_kind,
+                            modal_closeable=modal_closeable,
                         )
                     elif _is_pointer_intercepted_error(err):
                         error_category = "pointer_intercepted_unknown"
                         msg = _format_pointer_intercepted_message(error_category)
-                    if not click_strategy:
+                    if action == "click" and not click_strategy:
                         click_strategy = "standard"
                 if is_pointer_intercept or is_guard_pause:
                     # Structured pointer interception / protected-navigation pause MUST NEVER trigger
@@ -6136,6 +6852,8 @@ class BrowserEngine:
                         tab_id = ""
                 if error_sensitive:
                     timeout_ms = None
+                    modal_kind = ""
+                    modal_closeable = None
                 safe_err_msg = sanitize_urls_in_text(msg)[:600]
                 res_payload: dict[str, Any] = {"ok": False, "action": action, "error": safe_err_msg}
                 if error_category:
@@ -6146,6 +6864,10 @@ class BrowserEngine:
                     res_payload["errorSensitive"] = True
                 if click_strategy:
                     res_payload["clickStrategy"] = click_strategy
+                if error_category == "pointer_intercepted_modal" and modal_kind:
+                    res_payload["modalKind"] = modal_kind
+                if error_category == "pointer_intercepted_modal" and isinstance(modal_closeable, bool):
+                    res_payload["modalCloseable"] = modal_closeable
                 if page_key:
                     res_payload["pageKey"] = page_key
                 if tab_id:
@@ -6378,6 +7100,8 @@ class BrowserEngine:
                 "height": self.height,
                 "viewport": collected.get("viewport"),
             }
+            if collected.get("activeModals"):
+                out["activeModals"] = collected["activeModals"]
 
         elif action == "read":
             max_chars = max(500, min(100_000, int(args.get("max_chars") or 24_000)))
@@ -6424,6 +7148,7 @@ class BrowserEngine:
             button = str(args.get("button") or "left")
             double = bool(args.get("double"))
             dialog_triggered = False
+            focus_strategy = ""
             if args.get("ref") is not None or args.get("selector") or args.get("role") or args.get("text"):
                 elem, target_desc, elem_frame = await self._resolve_element_handle(
                     page, args, deadline=click_deadline,
@@ -6470,58 +7195,82 @@ class BrowserEngine:
                                 page_key=self._build_page_key(page),
                             )
                         await asyncio.wait_for(control_check(revision), timeout=ctrl_rem)
-                    rem_for_click_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
-                    if rem_for_click_ms <= 0:
-                        raise _StructuredBrowserError(
-                            f"ElementHandle.click: Timeout {click_timeout}ms exceeded.",
-                            timeout_ms=click_timeout,
-                            click_strategy="standard",
-                            page_key=self._build_page_key(page),
+                    benign_handled = False
+                    if not double and button == "left":
+                        benign_info = await self._probe_benign_input_overlay(
+                            elem,
+                            page=page,
+                            frame=elem_frame,
+                            dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                            deadline=click_deadline,
                         )
-                    # Reserve a bounded slice INSIDE click_deadline for read-only interception diagnosis
-                    # so total click+diagnosis never overruns the single monotonic deadline.
-                    if rem_for_click_ms >= 150:
-                        diag_reserve_ms = min(120, rem_for_click_ms - MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms // 4)
-                        click_phase_ms = max(MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms - diag_reserve_ms)
-                    else:
-                        click_phase_ms = rem_for_click_ms
-                    click_coro = (
-                        elem.dblclick(button=button, timeout=click_phase_ms)
-                        if double
-                        else elem.click(button=button, timeout=click_phase_ms)
-                    )
-                    try:
-                        dialog_triggered, _ = await self._await_with_dialog_guard(page, click_coro)
-                    except Exception as click_err:
-                        raw_sens = _is_sensitive_raw_error(click_err)
-                        is_real_to = _is_real_timeout_exception(click_err)
-                        if _is_pointer_intercepted_error(click_err):
-                            diag = await self._diagnose_pointer_interception(
+                        if benign_info is not None:
+                            focus_res = await self._focus_editable_with_benign_overlay(
                                 elem,
+                                benign_info,
                                 page=page,
-                                frame=elem_frame,
-                                dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                                control_check=control_check,
+                                revision=revision,
                                 deadline=click_deadline,
                             )
+                            if focus_res is not None:
+                                dialog_triggered, focus_strategy, _ = focus_res
+                                benign_handled = True
+                    if not benign_handled:
+                        rem_for_click_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
+                        if rem_for_click_ms <= 0:
                             raise _StructuredBrowserError(
-                                str(click_err),
-                                error_category=diag["category"],
-                                timeout_ms=(click_phase_ms if is_real_to and not raw_sens else None),
-                                error_sensitive=raw_sens,
-                                click_strategy="standard",
-                                blocker_tag=diag.get("blockerTag", ""),
-                                blocker_role=diag.get("blockerRole", ""),
-                                page_key=self._build_page_key(page),
-                            ) from click_err
-                        if is_real_to:
-                            raise _StructuredBrowserError(
-                                str(click_err),
-                                timeout_ms=None if raw_sens else click_phase_ms,
-                                error_sensitive=raw_sens,
+                                f"ElementHandle.click: Timeout {click_timeout}ms exceeded.",
+                                timeout_ms=click_timeout,
                                 click_strategy="standard",
                                 page_key=self._build_page_key(page),
-                            ) from click_err
-                        raise
+                            )
+                        # Reserve a bounded slice INSIDE click_deadline for read-only interception diagnosis
+                        # so total click+diagnosis never overruns the single monotonic deadline.
+                        if rem_for_click_ms >= 150:
+                            diag_reserve_ms = min(120, rem_for_click_ms - MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms // 4)
+                            click_phase_ms = max(MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms - diag_reserve_ms)
+                        else:
+                            click_phase_ms = rem_for_click_ms
+                        click_coro = (
+                            elem.dblclick(button=button, timeout=click_phase_ms)
+                            if double
+                            else elem.click(button=button, timeout=click_phase_ms)
+                        )
+                        try:
+                            dialog_triggered, _ = await self._await_with_dialog_guard(page, click_coro)
+                        except Exception as click_err:
+                            raw_sens = _is_sensitive_raw_error(click_err)
+                            is_real_to = _is_real_timeout_exception(click_err)
+                            if _is_pointer_intercepted_error(click_err):
+                                diag = await self._diagnose_pointer_interception(
+                                    elem,
+                                    page=page,
+                                    frame=elem_frame,
+                                    dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                                    deadline=click_deadline,
+                                )
+                                raise _StructuredBrowserError(
+                                    str(click_err),
+                                    error_category=diag["category"],
+                                    timeout_ms=(click_phase_ms if is_real_to and not raw_sens else None),
+                                    error_sensitive=raw_sens,
+                                    click_strategy="standard",
+                                    blocker_tag=diag.get("blockerTag", ""),
+                                    blocker_role=diag.get("blockerRole", ""),
+                                    modal_kind=diag.get("modalKind", ""),
+                                    modal_closeable=diag.get("modalCloseable"),
+                                    page_key=self._build_page_key(page),
+                                ) from click_err
+                            if is_real_to:
+                                raise _StructuredBrowserError(
+                                    str(click_err),
+                                    timeout_ms=None if raw_sens else click_phase_ms,
+                                    error_sensitive=raw_sens,
+                                    click_strategy="standard",
+                                    page_key=self._build_page_key(page),
+                                ) from click_err
+                            raise
                 finally:
                     await self._safe_dispose_elem(elem, dialog_pending=dialog_triggered or (page in self._pending_dialogs))
             elif args.get("x") is not None and args.get("y") is not None:
@@ -6597,6 +7346,8 @@ class BrowserEngine:
                 raise ValueError("click requires ref, selector, role, text, or x/y coordinates.")
 
             out = {"ok": True, "action": "click", "target": target_desc, "clickStrategy": "standard"}
+            if focus_strategy:
+                out["focusStrategy"] = focus_strategy
 
         elif action in ("fill", "type"):
             text_val = args.get("value")
@@ -6607,51 +7358,275 @@ class BrowserEngine:
             text_val = str(text_val)
             has_target = args.get("ref") is not None or any(args.get(k) for k in ("selector", "role", "text"))
             should_clear = _parse_bool_flag(args.get("clear"), has_target)
+            action_timeout = _timeout_ms(args, 4000)
+            action_deadline = time.monotonic() + (action_timeout / 1000.0)
             dialog_triggered = False
+            focus_strategy = ""
             elem = None
+            elem_frame = None
             try:
                 if has_target:
-                    elem, target_desc, elem_frame = await self._resolve_element_handle(page, args)
+                    elem, target_desc, elem_frame = await self._resolve_element_handle(
+                        page, args, deadline=action_deadline,
+                    )
                     if control_check is not None:
-                        await control_check(revision)
-                    await elem.scroll_into_view_if_needed(timeout=5000)
-                    target_desc = await self._describe_target(elem, target_desc)
-                    overlay_hint = await self._compute_element_overlay(elem, page=page, frame=elem_frame)
+                        ctrl_rem = action_deadline - time.monotonic()
+                        if ctrl_rem <= 0:
+                            raise _StructuredBrowserError(
+                                f"ElementHandle.{action}: Timeout {action_timeout}ms exceeded before control check.",
+                                timeout_ms=action_timeout,
+                                page_key=self._build_page_key(page),
+                            )
+                        await asyncio.wait_for(control_check(revision), timeout=ctrl_rem)
+                    scroll_budget_ms = _deadline_remaining_ms(action_deadline, cap_ms=action_timeout)
+                    if scroll_budget_ms <= 0:
+                        raise _StructuredBrowserError(
+                            f"ElementHandle.scroll_into_view_if_needed: Timeout {action_timeout}ms exceeded.",
+                            timeout_ms=action_timeout,
+                            page_key=self._build_page_key(page),
+                        )
+                    try:
+                        await elem.scroll_into_view_if_needed(timeout=scroll_budget_ms)
+                    except Exception as scroll_err:
+                        raw_sens = _is_sensitive_raw_error(scroll_err)
+                        if _is_real_timeout_exception(scroll_err):
+                            raise _StructuredBrowserError(
+                                str(scroll_err),
+                                timeout_ms=None if raw_sens else scroll_budget_ms,
+                                error_sensitive=raw_sens,
+                                page_key=self._build_page_key(page),
+                            ) from scroll_err
+                        raise
+                    rem_after_scroll_s = max(0.0, action_deadline - time.monotonic())
+                    if rem_after_scroll_s > 0.08:
+                        probe_cap = min(OVERLAY_PROBE_TIMEOUT_S, rem_after_scroll_s * 0.25)
+                        target_desc = await self._describe_target(elem, target_desc, timeout_s=probe_cap)
+                        rem_for_ov = max(0.0, action_deadline - time.monotonic())
+                        if rem_for_ov > 0.08:
+                            ov_deadline = time.monotonic() + min(OVERLAY_PROBE_TIMEOUT_S, rem_for_ov * 0.25)
+                            overlay_hint = await self._compute_element_overlay(
+                                elem, page=page, frame=elem_frame, deadline=ov_deadline,
+                            )
                 else:
                     target_desc = await self._describe_target(
                         page, "focused", f"() => ({TARGET_DESCRIPTION_JS})(document.activeElement)",
                     )
                 if control_check is not None:
-                    await control_check(revision)
+                    ctrl_rem = action_deadline - time.monotonic()
+                    if has_target and ctrl_rem <= 0:
+                        raise _StructuredBrowserError(
+                            f"ElementHandle.{action}: Timeout {action_timeout}ms exceeded before control check.",
+                            timeout_ms=action_timeout,
+                            page_key=self._build_page_key(page),
+                        )
+                    await (
+                        asyncio.wait_for(control_check(revision), timeout=ctrl_rem)
+                        if has_target
+                        else control_check(revision)
+                    )
                 if elem and action == "fill":
                     if hasattr(elem, "get_attribute") and await elem.get_attribute("readonly") is not None:
                         raise ValueError("Input is readonly. Click the calendar or use evaluate to remove readonly first.")
-                    try:
-                        dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.fill(text_val, timeout=10_000))
-                    except Exception as fill_err:
-                        raw_sens = _is_sensitive_raw_error(fill_err)
-                        if _is_real_timeout_exception(fill_err):
-                            raise _StructuredBrowserError(
-                                str(fill_err),
-                                timeout_ms=None if raw_sens else 10_000,
-                                error_sensitive=raw_sens,
-                                page_key=self._build_page_key(page),
-                            ) from fill_err
-                        raise
-                else:
-                    if elem:
-                        try:
-                            dialog_triggered, _ = await self._await_with_dialog_guard(page, elem.click(timeout=4000))
-                        except Exception as focus_err:
-                            raw_sens = _is_sensitive_raw_error(focus_err)
-                            if _is_real_timeout_exception(focus_err):
+                    benign_handled = False
+                    benign_still_covered = False
+                    benign_info = await self._probe_benign_input_overlay(
+                        elem,
+                        page=page,
+                        frame=elem_frame,
+                        dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                        deadline=action_deadline,
+                    )
+                    if benign_info is not None:
+                        focus_res = await self._focus_editable_with_benign_overlay(
+                            elem,
+                            benign_info,
+                            page=page,
+                            control_check=control_check,
+                            revision=revision,
+                            deadline=action_deadline,
+                        )
+                        if focus_res is not None:
+                            dialog_triggered, focus_strategy, benign_still_covered = focus_res
+                            benign_handled = True
+
+                    if benign_handled:
+                        if not dialog_triggered and page not in self._pending_dialogs:
+                            fill_rem_ms = _deadline_remaining_ms(action_deadline, cap_ms=action_timeout)
+                            if fill_rem_ms <= 0:
                                 raise _StructuredBrowserError(
-                                    str(focus_err),
-                                    timeout_ms=None if raw_sens else 4000,
+                                    f"ElementHandle.fill: Timeout {action_timeout}ms exceeded.",
+                                    timeout_ms=action_timeout,
+                                    page_key=self._build_page_key(page),
+                                )
+                            try:
+                                if benign_still_covered:
+                                    # Target is already verified focused with zero active modals; placeholder only hides on input.
+                                    try:
+                                        dialog_triggered, _ = await self._await_with_dialog_guard(
+                                            page, elem.fill(text_val, timeout=fill_rem_ms, force=True),
+                                        )
+                                    except TypeError:
+                                        if control_check is not None:
+                                            await control_check(revision)
+                                        await page.keyboard.press("Meta+a" if sys.platform == "darwin" else "Control+a")
+                                        await page.keyboard.press("Backspace")
+                                        if hasattr(page.keyboard, "insert_text"):
+                                            dialog_triggered, _ = await self._await_with_dialog_guard(
+                                                page, page.keyboard.insert_text(text_val),
+                                            )
+                                        else:
+                                            typing = self._type_keys(page, elem, text_val, True, control_check, revision)
+                                            dialog_triggered, _ = await self._await_with_dialog_guard(page, typing)
+                                else:
+                                    dialog_triggered, _ = await self._await_with_dialog_guard(
+                                        page, elem.fill(text_val, timeout=fill_rem_ms),
+                                    )
+                            except Exception as benign_fill_err:
+                                raw_sens = _is_sensitive_raw_error(benign_fill_err)
+                                is_real_to = _is_real_timeout_exception(benign_fill_err)
+                                if _is_pointer_intercepted_error(benign_fill_err):
+                                    diag = await self._diagnose_pointer_interception(
+                                        elem,
+                                        page=page,
+                                        frame=elem_frame,
+                                        dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                                        deadline=action_deadline,
+                                    )
+                                    raise _StructuredBrowserError(
+                                        str(benign_fill_err),
+                                        error_category=diag["category"],
+                                        timeout_ms=(fill_rem_ms if is_real_to and not raw_sens else None),
+                                        error_sensitive=raw_sens,
+                                        blocker_tag=diag.get("blockerTag", ""),
+                                        blocker_role=diag.get("blockerRole", ""),
+                                        modal_kind=diag.get("modalKind", ""),
+                                        modal_closeable=diag.get("modalCloseable"),
+                                        page_key=self._build_page_key(page),
+                                    ) from benign_fill_err
+                                if is_real_to:
+                                    raise _StructuredBrowserError(
+                                        str(benign_fill_err),
+                                        timeout_ms=None if raw_sens else fill_rem_ms,
+                                        error_sensitive=raw_sens,
+                                        page_key=self._build_page_key(page),
+                                    ) from benign_fill_err
+                                raise
+                    else:
+                        rem_for_fill_ms = _deadline_remaining_ms(action_deadline, cap_ms=action_timeout)
+                        if rem_for_fill_ms <= 0:
+                            raise _StructuredBrowserError(
+                                f"ElementHandle.fill: Timeout {action_timeout}ms exceeded.",
+                                timeout_ms=action_timeout,
+                                page_key=self._build_page_key(page),
+                            )
+                        if rem_for_fill_ms >= 150:
+                            diag_reserve_ms = min(120, rem_for_fill_ms - MIN_TRUSTED_TIMEOUT_MS, rem_for_fill_ms // 4)
+                            fill_phase_ms = max(MIN_TRUSTED_TIMEOUT_MS, rem_for_fill_ms - diag_reserve_ms)
+                        else:
+                            fill_phase_ms = rem_for_fill_ms
+                        try:
+                            dialog_triggered, _ = await self._await_with_dialog_guard(
+                                page, elem.fill(text_val, timeout=fill_phase_ms),
+                            )
+                        except Exception as fill_err:
+                            raw_sens = _is_sensitive_raw_error(fill_err)
+                            is_real_to = _is_real_timeout_exception(fill_err)
+                            if _is_pointer_intercepted_error(fill_err):
+                                diag = await self._diagnose_pointer_interception(
+                                    elem,
+                                    page=page,
+                                    frame=elem_frame,
+                                    dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                                    deadline=action_deadline,
+                                )
+                                raise _StructuredBrowserError(
+                                    str(fill_err),
+                                    error_category=diag["category"],
+                                    timeout_ms=(fill_phase_ms if is_real_to and not raw_sens else None),
+                                    error_sensitive=raw_sens,
+                                    blocker_tag=diag.get("blockerTag", ""),
+                                    blocker_role=diag.get("blockerRole", ""),
+                                    modal_kind=diag.get("modalKind", ""),
+                                    modal_closeable=diag.get("modalCloseable"),
+                                    page_key=self._build_page_key(page),
+                                ) from fill_err
+                            if is_real_to:
+                                raise _StructuredBrowserError(
+                                    str(fill_err),
+                                    timeout_ms=None if raw_sens else fill_phase_ms,
                                     error_sensitive=raw_sens,
                                     page_key=self._build_page_key(page),
-                                ) from focus_err
+                                ) from fill_err
                             raise
+                else:
+                    if elem:
+                        benign_focused = False
+                        benign_info = await self._probe_benign_input_overlay(
+                            elem,
+                            page=page,
+                            frame=elem_frame,
+                            dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                            deadline=action_deadline,
+                        )
+                        if benign_info is not None:
+                            focus_res = await self._focus_editable_with_benign_overlay(
+                                elem,
+                                benign_info,
+                                page=page,
+                                control_check=control_check,
+                                revision=revision,
+                                deadline=action_deadline,
+                            )
+                            if focus_res is not None:
+                                dialog_triggered, focus_strategy, _ = focus_res
+                                benign_focused = True
+                        if not benign_focused:
+                            rem_for_focus_ms = _deadline_remaining_ms(action_deadline, cap_ms=action_timeout)
+                            if rem_for_focus_ms <= 0:
+                                raise _StructuredBrowserError(
+                                    f"ElementHandle.click: Timeout {action_timeout}ms exceeded.",
+                                    timeout_ms=action_timeout,
+                                    page_key=self._build_page_key(page),
+                                )
+                            if rem_for_focus_ms >= 150:
+                                diag_reserve_ms = min(120, rem_for_focus_ms - MIN_TRUSTED_TIMEOUT_MS, rem_for_focus_ms // 4)
+                                focus_phase_ms = max(MIN_TRUSTED_TIMEOUT_MS, rem_for_focus_ms - diag_reserve_ms)
+                            else:
+                                focus_phase_ms = rem_for_focus_ms
+                            try:
+                                dialog_triggered, _ = await self._await_with_dialog_guard(
+                                    page, elem.click(timeout=focus_phase_ms),
+                                )
+                            except Exception as focus_err:
+                                raw_sens = _is_sensitive_raw_error(focus_err)
+                                is_real_to = _is_real_timeout_exception(focus_err)
+                                if _is_pointer_intercepted_error(focus_err):
+                                    diag = await self._diagnose_pointer_interception(
+                                        elem,
+                                        page=page,
+                                        frame=elem_frame,
+                                        dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                                        deadline=action_deadline,
+                                    )
+                                    raise _StructuredBrowserError(
+                                        str(focus_err),
+                                        error_category=diag["category"],
+                                        timeout_ms=(focus_phase_ms if is_real_to and not raw_sens else None),
+                                        error_sensitive=raw_sens,
+                                        blocker_tag=diag.get("blockerTag", ""),
+                                        blocker_role=diag.get("blockerRole", ""),
+                                        modal_kind=diag.get("modalKind", ""),
+                                        modal_closeable=diag.get("modalCloseable"),
+                                        page_key=self._build_page_key(page),
+                                    ) from focus_err
+                                if is_real_to:
+                                    raise _StructuredBrowserError(
+                                        str(focus_err),
+                                        timeout_ms=None if raw_sens else focus_phase_ms,
+                                        error_sensitive=raw_sens,
+                                        page_key=self._build_page_key(page),
+                                    ) from focus_err
+                                raise
                     if not dialog_triggered:
                         if control_check is not None:
                             await control_check(revision)
@@ -6671,6 +7646,8 @@ class BrowserEngine:
                 if page not in self._pending_dialogs:
                     await self._await_with_dialog_guard(page, page.keyboard.press("Enter"))
             out = {"ok": True, "action": action, "target": target_desc, "length": len(text_val)}
+            if focus_strategy:
+                out["focusStrategy"] = focus_strategy
 
         elif action == "press":
             key = str(args.get("key") or args.get("keys") or "").strip()

@@ -166,4 +166,7 @@ test("image verifies its default policy and session starts the IME before Chrome
   assert.match(session, /fcitx5 -d\s+sleep 0\.2/);
   assert.match(session, /ensure_dbus\s+ensure_pulseaudio\s+ensure_desktop_shell\s+ensure_chrome/);
   assert.ok(session.includes('chrome_args+=("--lang=${DESK_CHROME_LANG}")'));
+  assert.ok(session.includes('"--log-level=3"'), "desktop-session.sh should reduce noisy non-fatal Chrome stderr logs via --log-level=3");
+  assert.equal(session.includes("--disable-webgl"), false, "desktop-session.sh must not disable WebGL");
+  assert.equal(session.includes("--disable-webrtc"), false, "desktop-session.sh must not disable WebRTC");
 });

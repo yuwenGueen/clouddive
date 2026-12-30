@@ -444,7 +444,7 @@ ensure_chrome() {
   fi
   if ! pgrep -f "[-]-user-data-dir=${CHROME_DIR}" >/dev/null 2>&1; then
     rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
-    local chrome_args=("--window-size=${DESK_W},${DESK_H}" "--window-position=0,0")
+    local chrome_args=("--window-size=${DESK_W},${DESK_H}" "--window-position=0,0" "--log-level=3")
     if [ -n "$DESK_CHROME_LANG" ]; then
       chrome_args+=("--lang=${DESK_CHROME_LANG}")
     fi

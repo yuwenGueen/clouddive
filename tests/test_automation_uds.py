@@ -21,8 +21,10 @@ sys.path.insert(0, str(RUNTIME_DIR))
 
 from automation import HandoffInterrupted
 from automation.browser_engine import (
+    BENIGN_INPUT_OVERLAY_PROBE_JS,
     BROWSER_FETCH_JS,
     BrowserEngine,
+    EDITABLE_FOCUS_STATE_JS,
     ELEMENT_OVERLAY_PROBE_JS,
     POINTER_INTERCEPT_DIAG_JS,
     POINTER_POINT_DIAG_JS,
@@ -30,6 +32,7 @@ from automation.browser_engine import (
     WINDOW_METRICS_JS,
     _JS_URL_SCRUBBER_HELPERS,
     _compute_internal_page_key,
+    _format_pointer_intercepted_message,
     _format_snapshot_lines,
     _is_page_crashed_error,
     _map_viewport_point_to_desktop,
@@ -4283,6 +4286,544 @@ console.log("DIAG_OK");
                 finally:
                     huge_srv.close()
                     await huge_srv.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_benign_input_overlay_fallback_and_modal_blocking_for_fill_type_and_snapshot(self):
+        # 1. Verify BENIGN_INPUT_OVERLAY_PROBE_JS, POINTER_INTERCEPT_DIAG_JS modal semantics,
+        #    and SNAPSHOT_COLLECTOR_JS active modal detection in Node against synthetic DOM trees.
+        node_script = (
+            f"const benignProbe = {BENIGN_INPUT_OVERLAY_PROBE_JS};\n"
+            f"const diag = {POINTER_INTERCEPT_DIAG_JS};\n"
+            f"const snap = {SNAPSHOT_COLLECTOR_JS};\n"
+            + r"""
+const makeEl = (tag, opts = {}) => {
+  const attrs = { ...(opts.attrs || {}) };
+  const el = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    id: opts.id || attrs.id || "",
+    isConnected: true,
+    ownerDocument: opts.doc || null,
+    parentElement: opts.parent || null,
+    children: [],
+    childNodes: [],
+    disabled: Boolean(opts.disabled),
+    readOnly: Boolean(opts.readOnly),
+    isContentEditable: Boolean(opts.contentEditable),
+    control: opts.control || null,
+    labels: opts.labels || [],
+    textContent: opts.text || "",
+    innerText: opts.text || "",
+    _style: opts.style || { position: "static", zIndex: "auto", overflow: "visible", display: "block", visibility: "visible", opacity: "1" },
+    _rect: opts.rect || { left: 10, top: 10, right: 210, bottom: 42, width: 200, height: 32 },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => k in attrs,
+    getBoundingClientRect: () => el._rect,
+    getRootNode: () => opts.rootNode || el.ownerDocument,
+    contains: (other) => {
+      for (let c = other; c; c = c.parentElement) if (c === el) return true;
+      return false;
+    },
+    querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+    querySelectorAll: (sel) => {
+      const out = [];
+      const walk = (node) => {
+        for (const ch of node.children || []) {
+          if (matchesSimple(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(el);
+      return out;
+    },
+  };
+  if (opts.parent && Array.isArray(opts.parent.children)) {
+    opts.parent.children.push(el);
+    opts.parent.childNodes.push(el);
+  }
+  return el;
+};
+
+const matchesSimple = (node, selectorList) => {
+  for (const raw of selectorList.split(",")) {
+    const s = raw.trim();
+    if (!s) continue;
+    if (s === 'dialog[open]' && node.tagName === "DIALOG" && node.hasAttribute("open")) return true;
+    if (s === '[aria-modal="true"]' && node.getAttribute("aria-modal") === "true") return true;
+    if (s === '[role="dialog"]' && node.getAttribute("role") === "dialog") return true;
+    if (s === '[role="alertdialog"]' && node.getAttribute("role") === "alertdialog") return true;
+    if (s === 'input[type="password"]' && node.tagName === "INPUT" && node.getAttribute("type") === "password") return true;
+    if (/^(a|button|input|select|textarea|iframe|h1|h2|h3)$/i.test(s) && node.tagName === s.toUpperCase()) return true;
+    if (s === '[role="button"]' && node.getAttribute("role") === "button") return true;
+    if (s === '[role="link"]' && node.getAttribute("role") === "link") return true;
+    if (s === '[role="heading"]' && node.getAttribute("role") === "heading") return true;
+    if (s === '[aria-label]' && node.hasAttribute("aria-label")) return true;
+    if (s === '[title]' && node.hasAttribute("title")) return true;
+  }
+  return false;
+};
+
+const makeEnv = (hitRef) => {
+  const body = makeEl("body", { rect: { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 } });
+  const doc = {
+    nodeType: 9,
+    documentElement: { nodeType: 1, tagName: "HTML", children: [body] },
+    body,
+    elementFromPoint: () => hitRef.current,
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    getElementById: (id) => {
+      const stack = [...body.children];
+      while (stack.length) {
+        const n = stack.pop();
+        if (n.id === id) return n;
+        for (const c of n.children || []) stack.push(c);
+      }
+      return null;
+    },
+  };
+  body.ownerDocument = doc;
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    getComputedStyle: (n) => n._style || { display: "block", visibility: "visible", opacity: "1", position: "static" },
+  };
+  doc.defaultView = win;
+  return { doc, win, body };
+};
+
+// Benign Case 1: <label class="ph"> in same direct container (NO for attribute) covering <input>
+{
+  const hit = { current: null };
+  const { doc, body } = makeEnv(hit);
+  const box = makeEl("div", { doc, parent: body, style: { position: "relative" }, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+  const input = makeEl("input", { doc, parent: box, attrs: { type: "text" }, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+  const ph = makeEl("label", { doc, parent: box, text: "Search songs / artists", style: { position: "absolute", overflow: "hidden" }, rect: { left: 12, top: 10, right: 226, bottom: 44, width: 214, height: 34 } });
+  hit.current = ph;
+  const r = benignProbe(input);
+  if (!r.benignOverlay || r.overlayTag !== "label") throw new Error("Benign Case 1 failed: " + JSON.stringify(r));
+}
+
+// Benign Case 2: Associated <label for="q"> covering <input id="q">
+{
+  const hit = { current: null };
+  const { doc, body } = makeEnv(hit);
+  const form = makeEl("form", { doc, parent: body, rect: { left: 0, top: 0, right: 900, bottom: 500, width: 900, height: 500 } });
+  const input = makeEl("input", { doc, parent: form, id: "q", attrs: { id: "q", type: "search" } });
+  const lbl = makeEl("label", { doc, parent: form, attrs: { for: "q" }, text: "Search" });
+  hit.current = lbl;
+  const r = benignProbe(input);
+  if (!r.benignOverlay || !r.associatedLabel) throw new Error("Benign Case 2 failed: " + JSON.stringify(r));
+}
+
+// Benign Case 3: Wrapping <label><span>Placeholder</span><input></label>
+{
+  const hit = { current: null };
+  const { doc, body } = makeEnv(hit);
+  const lbl = makeEl("label", { doc, parent: body, rect: { left: 10, top: 10, right: 220, bottom: 44, width: 210, height: 34 } });
+  const span = makeEl("span", { doc, parent: lbl, text: "Enter keyword" });
+  const input = makeEl("input", { doc, parent: lbl, attrs: { type: "text" } });
+  hit.current = span;
+  const r = benignProbe(input);
+  if (!r.benignOverlay || !r.associatedLabel) throw new Error("Benign Case 3 failed: " + JSON.stringify(r));
+}
+
+// Benign Case 4: Same direct container <span> placeholder covering <input>
+{
+  const hit = { current: null };
+  const { doc, body } = makeEnv(hit);
+  const wrap = makeEl("div", { doc, parent: body, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+  const input = makeEl("input", { doc, parent: wrap, attrs: { type: "text" } });
+  const ph = makeEl("span", { doc, parent: wrap, text: "Type here..." });
+  hit.current = ph;
+  const r = benignProbe(input);
+  if (!r.benignOverlay || r.overlayTag !== "span") throw new Error("Benign Case 4 failed: " + JSON.stringify(r));
+}
+
+// Reject Case 1: Active visible <div role="dialog"> exists on page even if <label> hits <input>
+{
+  const hit = { current: null };
+  const { doc, body } = makeEnv(hit);
+  const wrap = makeEl("div", { doc, parent: body, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+  const input = makeEl("input", { doc, parent: wrap, attrs: { type: "text" } });
+  const ph = makeEl("label", { doc, parent: wrap, text: "Search" });
+  makeEl("div", { doc, parent: body, attrs: { role: "dialog", "aria-modal": "true" }, text: "请扫码登录", rect: { left: 200, top: 100, right: 500, bottom: 400, width: 300, height: 300 } });
+  hit.current = ph;
+  const r = benignProbe(input);
+  if (r.benignOverlay || !r.hasActiveModal) throw new Error("Reject Case 1 (active modal) failed: " + JSON.stringify(r));
+}
+
+// Reject Case 2: Interactive <button> / <a> / fixed overlay / readonly input / non-editable <button>
+{
+  for (const [name, setup] of [
+    ["button_blocker", (doc, body, hit) => {
+      const wrap = makeEl("div", { doc, parent: body, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+      const input = makeEl("input", { doc, parent: wrap, attrs: { type: "text" } });
+      hit.current = makeEl("button", { doc, parent: wrap, text: "Action" });
+      return input;
+    }],
+    ["fixed_div_blocker", (doc, body, hit) => {
+      const wrap = makeEl("div", { doc, parent: body, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+      const input = makeEl("input", { doc, parent: wrap, attrs: { type: "text" } });
+      hit.current = makeEl("div", { doc, parent: wrap, style: { position: "fixed" }, text: "Banner" });
+      return input;
+    }],
+    ["readonly_input", (doc, body, hit) => {
+      const wrap = makeEl("div", { doc, parent: body, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+      const input = makeEl("input", { doc, parent: wrap, readOnly: true, attrs: { type: "text", readonly: "" } });
+      hit.current = makeEl("label", { doc, parent: wrap, text: "Date" });
+      return input;
+    }],
+    ["non_editable_button_target", (doc, body, hit) => {
+      const wrap = makeEl("div", { doc, parent: body, rect: { left: 10, top: 10, right: 230, bottom: 44, width: 220, height: 34 } });
+      const btn = makeEl("button", { doc, parent: wrap, text: "Go" });
+      hit.current = makeEl("span", { doc, parent: wrap, text: "Overlay" });
+      return btn;
+    }],
+  ]) {
+    const hit = { current: null };
+    const { doc, body } = makeEnv(hit);
+    const target = setup(doc, body, hit);
+    const r = benignProbe(target);
+    if (r.benignOverlay) throw new Error("Reject Case " + name + " falsely allowed benignOverlay: " + JSON.stringify(r));
+  }
+}
+
+// Modal semantics in POINTER_INTERCEPT_DIAG_JS: auth, payment, consent, closeable generic
+{
+  const cases = [
+    ["auth", "请扫码登录账号", true, true],
+    ["payment", "开通 VIP 会员尊享完整版", true, false],
+    ["consent", "隐私政策与用户协议", false, false],
+    ["generic", "City Picker Dialog", true, false],
+  ];
+  for (const [expectKind, text, withClose, withPw] of cases) {
+    const hit = { current: null };
+    const { doc, body } = makeEnv(hit);
+    const input = makeEl("input", { doc, parent: body, attrs: { type: "text" } });
+    const modal = makeEl("div", { doc, parent: body, attrs: { role: "dialog", "aria-modal": "true" }, text });
+    if (withPw) makeEl("input", { doc, parent: modal, attrs: { type: "password" } });
+    if (withClose) makeEl("button", { doc, parent: modal, attrs: { "aria-label": "关闭" }, text: "×" });
+    hit.current = modal;
+    const r = diag(input);
+    if (r.category !== "pointer_intercepted_modal" || r.modalKind !== expectKind || r.modalCloseable !== withClose) {
+      throw new Error("Modal semantics failed for " + expectKind + ": " + JSON.stringify(r));
+    }
+  }
+}
+
+// SNAPSHOT_COLLECTOR_JS active visible modal detection (and hidden modal ignored)
+{
+  const hit = { current: null };
+  const { doc, win, body } = makeEnv(hit);
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.innerHeight = win.innerHeight;
+  globalThis.innerWidth = win.innerWidth;
+  globalThis.crypto = { getRandomValues: (arr) => arr.fill(7) };
+  makeEl("button", { doc, parent: body, text: "Background Play" });
+  const visibleDlg = makeEl("div", {
+    doc, parent: body,
+    attrs: { role: "dialog", "aria-modal": "true" },
+    text: "请扫码登录继续播放",
+    rect: { left: 300, top: 150, right: 700, bottom: 500, width: 400, height: 350 },
+  });
+  makeEl("h2", { doc, parent: visibleDlg, text: "扫码登录" });
+  makeEl("button", { doc, parent: visibleDlg, attrs: { "aria-label": "关闭" }, text: "×" });
+  makeEl("div", {
+    doc, parent: body,
+    attrs: { role: "dialog", "aria-modal": "true" },
+    style: { display: "none" },
+    text: "Hidden Modal",
+  });
+  const s = snap(50);
+  if (!Array.isArray(s.activeModals) || s.activeModals.length !== 1) {
+    throw new Error("Expected exactly 1 visible activeModal, got: " + JSON.stringify(s.activeModals));
+  }
+  if (s.activeModals[0].kind !== "auth" || s.activeModals[0].label !== "扫码登录" || s.activeModals[0].closeable !== true) {
+    throw new Error("Unexpected activeModal payload: " + JSON.stringify(s.activeModals[0]));
+  }
+}
+console.log("BENIGN_AND_MODAL_JS_OK");
+"""
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("BENIGN_AND_MODAL_JS_OK", proc.stdout)
+
+        # 2. Verify _format_pointer_intercepted_message never contains sensitive keywords or raw text
+        for kind in ("auth", "payment", "consent", "generic"):
+            msg = _format_pointer_intercepted_message("pointer_intercepted_modal", "div", "dialog", modal_kind=kind, modal_closeable=True)
+            self.assertIn('role="dialog"', msg)
+            self.assertIn("Escape", msg)
+            self.assertNotRegex(msg, r"(?i)密码|口令|验证码|cookie|password|token|secret")
+
+        # 3. Verify _format_snapshot_lines emits [ACTIVE MODAL] notice when modal present, strips sensitive label,
+        #    and omits notice when no modal is open.
+        snap_with_modal = _format_snapshot_lines(
+            {
+                "elements": [],
+                "excerpt": "请扫码登录",
+                "activeModals": [{"tag": "div", "role": "dialog", "kind": "auth", "label": "扫码登录", "closeable": True}],
+            },
+            "https://music.example.test/search",
+            "Search",
+        )
+        self.assertIn("[ACTIVE MODAL]", snap_with_modal)
+        self.assertIn("control(action='user')", snap_with_modal)
+        self.assertIn("扫码登录", snap_with_modal)
+
+        snap_sensitive_modal = _format_snapshot_lines(
+            {
+                "elements": [],
+                "excerpt": "",
+                "activeModals": [{"tag": "div", "role": "dialog", "kind": "auth", "label": "请输入密码与验证码"}],
+            },
+            "https://music.example.test/login",
+            "Login",
+        )
+        self.assertIn("[ACTIVE MODAL]", snap_sensitive_modal)
+        self.assertNotIn("密码", snap_sensitive_modal)
+        self.assertNotIn("验证码", snap_sensitive_modal)
+
+        snap_no_modal = _format_snapshot_lines(
+            {"elements": [], "excerpt": "Normal page"},
+            "https://music.example.test/",
+            "Home",
+        )
+        self.assertNotIn("[ACTIVE MODAL]", snap_no_modal)
+
+        # 4. Async BrowserEngine dispatch tests:
+        #    (a) Benign <label> overlay covering <input>: type, fill (both dismissed & stillCovered), and click
+        #        succeed in milliseconds without waiting for elem.click(timeout=4000)!
+        #    (b) Real <div role="dialog"> blocking <input>: type & fill NEVER bypass, return pointer_intercepted_modal
+        #        with modalKind, bounded deadline, and preserve sensitive error masking!
+        async def scenario():
+            class _FakeMouse:
+                def __init__(self, on_click):
+                    self.clicks = []
+                    self._on_click = on_click
+
+                async def click(self, x, y, button="left"):
+                    self.clicks.append((x, y, button))
+                    self._on_click()
+
+            class _FakeKeyboard:
+                def __init__(self):
+                    self.events = []
+
+                async def press(self, key):
+                    self.events.append(("press", key))
+
+                async def type(self, text, delay=20):
+                    self.events.append(("type", text))
+
+                async def insert_text(self, text):
+                    self.events.append(("insert_text", text))
+
+            class _FakePage:
+                url = "https://music.example.test/discover"
+                main_frame = object()
+
+                def __init__(self, on_mouse_click=lambda: None):
+                    self.mouse = _FakeMouse(on_mouse_click)
+                    self.keyboard = _FakeKeyboard()
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return "Discover"
+
+                async def evaluate(self, *_a):
+                    return None
+
+            class _FakeCtx:
+                def __init__(self, p):
+                    self.pages = [p]
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            # (a1) type with benign <label> where clicking label focuses input -> label_fallback in ms
+            focused_state = {"focused": False, "stillCovered": True}
+            elem_click_called = [0]
+
+            class _BenignLabelElem:
+                def __init__(self, *, click_focuses: bool, still_covered_after: bool = False):
+                    self.click_focuses = click_focuses
+                    self.still_covered_after = still_covered_after
+                    self.fill_calls = []
+                    self.focus_calls = 0
+
+                async def scroll_into_view_if_needed(self, timeout=4000):
+                    return None
+
+                async def get_attribute(self, name):
+                    return None
+
+                async def evaluate(self, script, *_a):
+                    if script == BENIGN_INPUT_OVERLAY_PROBE_JS:
+                        return {
+                            "isEditable": True,
+                            "hitSelf": False,
+                            "benignOverlay": True,
+                            "overlayTag": "label",
+                            "associatedLabel": False,
+                            "localPoint": {"x": 120, "y": 24},
+                        }
+                    if script == EDITABLE_FOCUS_STATE_JS:
+                        return dict(focused_state)
+                    return ""
+
+                async def click(self, timeout=4000, **_kw):
+                    elem_click_called[0] += 1
+                    raise AssertionError("elem.click must NOT be called when benign label fallback focuses input")
+
+                async def focus(self):
+                    self.focus_calls += 1
+                    focused_state["focused"] = True
+                    focused_state["stillCovered"] = self.still_covered_after
+
+                async def fill(self, value, timeout=4000, force=False):
+                    self.fill_calls.append((value, force))
+                    if not force and focused_state["stillCovered"]:
+                        raise TimeoutError("ElementHandle.fill: <label class='ph'> intercepts pointer events")
+
+                async def dispose(self):
+                    return None
+
+            # Test label_fallback on `type`
+            page1 = _FakePage(on_mouse_click=lambda: focused_state.update(focused=True, stillCovered=False))
+            eng1 = BrowserEngine()
+            eng1._browser = _FakeBrowser()
+            eng1._context = _FakeCtx(page1)
+            eng1._active_page = page1
+            benign_el1 = _BenignLabelElem(click_focuses=True)
+
+            async def _res1(_p, _a, deadline=None):
+                return benign_el1, "ref:5", page1.main_frame
+
+            eng1._resolve_element_handle = _res1  # type: ignore[method-assign]
+            t0 = time.monotonic()
+            res_type = await eng1.dispatch({"action": "type", "ref": 5, "value": "hello", "include_context": False})
+            elapsed_type = time.monotonic() - t0
+            self.assertEqual(res_type["exitCode"], 0, res_type)
+            self.assertLess(elapsed_type, 0.5, f"Benign label type should succeed in ms, took {elapsed_type:.3f}s")
+            self.assertEqual(res_type["result"].get("focusStrategy"), "label_fallback")
+            self.assertEqual(elem_click_called[0], 0)
+            self.assertEqual(len(page1.mouse.clicks), 1)
+            self.assertTrue(any(ev[0] == "type" for ev in page1.keyboard.events))
+
+            # Test direct_focus + stillCovered=True on `fill` (clicking overlay does not focus; elem.focus() focuses!)
+            focused_state.update(focused=False, stillCovered=True)
+            page2 = _FakePage(on_mouse_click=lambda: None)
+            eng2 = BrowserEngine()
+            eng2._browser = _FakeBrowser()
+            eng2._context = _FakeCtx(page2)
+            eng2._active_page = page2
+            benign_el2 = _BenignLabelElem(click_focuses=False, still_covered_after=True)
+
+            async def _res2(_p, _a, deadline=None):
+                return benign_el2, "ref:6", page2.main_frame
+
+            eng2._resolve_element_handle = _res2  # type: ignore[method-assign]
+            t0 = time.monotonic()
+            res_fill = await eng2.dispatch({"action": "fill", "ref": 6, "value": "query text", "include_context": False})
+            elapsed_fill = time.monotonic() - t0
+            self.assertEqual(res_fill["exitCode"], 0, res_fill)
+            self.assertLess(elapsed_fill, 0.5)
+            self.assertEqual(res_fill["result"].get("focusStrategy"), "direct_focus")
+            self.assertEqual(benign_el2.focus_calls, 1)
+            self.assertEqual(benign_el2.fill_calls, [("query text", True)])
+
+            # (b) Real <div role="dialog"> blocking <input>: type & fill MUST NOT bypass, MUST return pointer_intercepted_modal
+            for act_name, sensitive_err in [
+                ("type", False),
+                ("fill", False),
+                ("fill", True),
+            ]:
+                modal_page = _FakePage()
+                modal_eng = BrowserEngine()
+                modal_eng._browser = _FakeBrowser()
+                modal_eng._context = _FakeCtx(modal_page)
+                modal_eng._active_page = modal_page
+                focus_bypass_calls = [0]
+
+                class _ModalBlockedInput:
+                    async def scroll_into_view_if_needed(self, timeout=4000):
+                        return None
+
+                    async def get_attribute(self, name):
+                        return None
+
+                    async def evaluate(self, script, *_a):
+                        if script == BENIGN_INPUT_OVERLAY_PROBE_JS:
+                            return {"isEditable": True, "hitSelf": False, "benignOverlay": False, "hasActiveModal": True}
+                        if "classifyBlocker" in script:
+                            return {
+                                "category": "pointer_intercepted_modal",
+                                "blockerTag": "div",
+                                "blockerRole": "dialog",
+                                "modalKind": "auth",
+                                "modalCloseable": True,
+                                "hitSelf": False,
+                                "localPoint": {"x": 80, "y": 20},
+                            }
+                        return ""
+
+                    async def focus(self):
+                        focus_bypass_calls[0] += 1
+
+                    async def click(self, timeout=4000):
+                        tail = " password=topsecret" if sensitive_err else ""
+                        raise TimeoutError(
+                            f'ElementHandle.click: Timeout {timeout}ms exceeded. '
+                            f'<div id="login_modal_99" role="dialog">Private Modal Text{tail}</div> intercepts pointer events'
+                        )
+
+                    async def fill(self, value, timeout=4000, force=False):
+                        if force:
+                            raise AssertionError("MUST NEVER force-fill past a real modal dialog!")
+                        tail = " password=topsecret" if sensitive_err else ""
+                        raise TimeoutError(
+                            f'ElementHandle.fill: Timeout {timeout}ms exceeded. '
+                            f'<div id="login_modal_99" role="dialog">Private Modal Text{tail}</div> intercepts pointer events'
+                        )
+
+                    async def dispose(self):
+                        return None
+
+                async def _res_m(_p, _a, deadline=None):
+                    return _ModalBlockedInput(), "ref:9", modal_page.main_frame
+
+                modal_eng._resolve_element_handle = _res_m  # type: ignore[method-assign]
+                res_m = await modal_eng.dispatch(
+                    {"action": act_name, "ref": 9, "value": "should-not-enter", "timeout_ms": 500, "include_context": False}
+                )
+                self.assertEqual(res_m["exitCode"], 1)
+                self.assertEqual(focus_bypass_calls[0], 0, f"{act_name} must NEVER bypass real modal via focus()")
+                self.assertEqual(len(modal_page.mouse.clicks), 0, f"{act_name} must NEVER click through real modal")
+                self.assertEqual(len(modal_page.keyboard.events), 0, f"{act_name} must NEVER type past real modal")
+                r = res_m["result"]
+                self.assertEqual(r.get("errorCategory"), "pointer_intercepted_modal")
+                self.assertNotIn("login_modal_99", r["error"])
+                self.assertNotIn("Private Modal Text", r["error"])
+                self.assertNotIn("topsecret", r["error"])
+                if sensitive_err:
+                    self.assertTrue(r.get("errorSensitive"))
+                    self.assertNotIn("timeoutMs", r)
+                    self.assertNotIn("modalKind", r)
+                    self.assertNotIn("modalCloseable", r)
+                else:
+                    self.assertEqual(r.get("modalKind"), "auth")
+                    self.assertEqual(r.get("modalCloseable"), True)
+                    self.assertIn("control(action='user')", r["error"])
+                    self.assertIsNotNone(r.get("timeoutMs"))
+                    self.assertLessEqual(r["timeoutMs"], 500)
 
         asyncio.run(scenario())
 
