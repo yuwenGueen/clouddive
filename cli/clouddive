@@ -3217,6 +3217,15 @@ class _CnbSyncBlocked(Exception):
     """Safe, actionable sync error, free of credentials and upstream payloads."""
 
 
+def _is_cnb_secret_repo_token_blocked(status, meta):
+    if status != 403 or not isinstance(meta, dict):
+        return False
+    if meta.get("errcode") == 7:
+        return True
+    msg = str(meta.get("errmsg") or meta.get("message") or "").lower()
+    return "secret repo" in msg and "token" in msg
+
+
 def _sync_cnb_vault(endpoint, token, env, target, slugs, updates, can_create, *, force=False):
     repo = _validate_chat_repo_slug(target["secrets_repo"])
     filename = _validate_chat_secrets_filename(target["secrets_filename"])
@@ -3235,10 +3244,17 @@ def _sync_cnb_vault(endpoint, token, env, target, slugs, updates, can_create, *,
             raise _CnbSyncBlocked("Grant group-resource:rw or use --secrets-repo with an existing private repository.")
         if status in (200, 201, 409):
             status, meta = cnb_api(cfg, "GET", path, timeout=8)
+    if _is_cnb_secret_repo_token_blocked(status, meta):
+        raise _CnbSyncBlocked(
+            f"CNB Secret Repo '{repo}' blocks OpenAPI/Token access by design (HTTP 403 errcode=7). "
+            f"Do NOT re-run `clouddive init --create-repo`; the runtime repository is already configured. "
+            f"If '{filename}' already has shared keys for other desktops, sync those existing keys locally instead of overwriting it; "
+            f"otherwise edit '{filename}' in the CNB web UI, or pass `--secrets-repo <owner>/clouddive-secrets` with a regular private Git repo for automatic sync."
+        )
     if status != 200 or not isinstance(meta, dict):
         raise _CnbSyncBlocked(f"Cannot verify secrets repository (HTTP {status}). Check repo-basic-info:r and access.")
     visibility = [str(meta[k]).strip().lower() for k in ("visibility_level", "visibility") if k in meta]
-    if not visibility or set(visibility) != {"private"} or meta.get("public") or meta.get("private") is False:
+    if not visibility or not set(visibility).issubset({"private", "secret"}) or meta.get("public") or meta.get("private") is False:
         raise _CnbSyncBlocked("SECURITY REFUSAL: secrets repository is not verified private. Do not paste secrets there.")
     # Never take a Git push destination from the API response. Bind it to the checked slug.
     remote = urllib.parse.urlsplit(_cnb_git_remote_url(endpoint, repo, env=env))
@@ -3332,8 +3348,16 @@ def _finish_cnb_init(out, target, *, endpoint, env, token, api_token, archive_ke
         out.pop("secretYamlSnippet", None)
     out.update(secretsSynced=synced, needsSecretsPaste=bool(pair and not synced), secretsSnippet=snippet)
     if not synced:
-        if "SECURITY REFUSAL" in out.get("secretsSyncNote", ""):
+        note = out.get("secretsSyncNote", "")
+        if "errcode=7" in note or "CNB Secret Repo" in note:
+            out["secretsRepoTokenBlocked"] = True
+        if "SECURITY REFUSAL" in note:
             out["nextStep"] = "Resolve the security refusal before retrying. Do not paste secrets."
+        elif out.get("secretsRepoTokenBlocked"):
+            out["nextStep"] = (
+                f"Runtime repo '{repo}' is already configured; do NOT re-run `--create-repo`. "
+                f"Sync existing shared keys from '{target['secrets_file_url']}' locally (or edit YAML in the CNB web UI), then run `clouddive up`."
+            )
         else:
             out["nextStep"] = "Verify the destination is private before merging YAML, then check the runtime .cnb.yml import."
 
@@ -4180,6 +4204,8 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
         out["imageSource"] = image_info["source"]
         out["isForkImage"] = bool(image_info["isForkDerived"])
         out["renamedDueToCollision"] = bool(provision_info.get("renamedDueToCollision"))
+        if provision_info.get("reusedEmptyRepo"):
+            out["reusedEmptyRepo"] = True
         if out["renamedDueToCollision"]:
             out["requestedRepo"] = provision_info.get("requestedRepo", "")
         if image_info.get("hint"):
@@ -8045,6 +8071,7 @@ def provision_cnb_private_repo(
 
     actual_slug = None
     repo_created = False
+    reused_empty_repo = False
     verified_new_private_repo = False
     repo_info = {}
     last_conflict = None
@@ -8054,19 +8081,30 @@ def provision_cnb_private_repo(
             last_conflict = (candidate, "local", "already bound to another local profile")
             continue
         cand_name = candidate.rsplit("/", 1)[1]
+        expected_desc = f"CloudDive isolated private desktop for profile '{profile_name or cand_name}'"
         encoded_repo = _encode_slug_path(candidate)
         st, data = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}")
         if st == 200:
             if not isinstance(data, dict):
                 raise CloudDiveError(f"Unexpected CNB repo metadata response for '{candidate}': {data}")
-            if avoid_collision:
-                last_conflict = (candidate, 200, "already exists remotely")
-                continue
             vl_raw = data.get("visibility_level")
             v_raw = data.get("visibility")
             vl_bad = vl_raw is not None and str(vl_raw).strip().lower() != "private"
             v_bad = v_raw is not None and str(v_raw).strip().lower() != "private"
-            if (vl_raw is None and v_raw is None) or vl_bad or v_bad:
+            is_verified_private = not (vl_raw is None and v_raw is None) and not vl_bad and not v_bad and not data.get("public") and data.get("private") is not False
+            if avoid_collision:
+                # If a prior init attempt created this exact profile's private repo and aborted before pushing
+                # any branch (0 branches + matching CloudDive description), reuse it instead of spawning `-2`.
+                if is_verified_private and str(data.get("description") or "").strip() == expected_desc:
+                    bst, bdata = cnb_api(tmp_cfg, "GET", f"/{encoded_repo}/-/git/branches", timeout=8)
+                    if bst == 200 and isinstance(bdata, list) and len(bdata) == 0:
+                        actual_slug = candidate
+                        repo_info = data
+                        reused_empty_repo = True
+                        break
+                last_conflict = (candidate, 200, "already exists remotely")
+                continue
+            if not is_verified_private:
                 vis_str = str(vl_raw if vl_raw is not None else (v_raw if v_raw is not None else "unknown")).strip()
                 raise CloudDiveError(
                     f"SECURITY REFUSAL: CNB repository '{candidate}' already exists with "
@@ -8081,7 +8119,7 @@ def provision_cnb_private_repo(
             create_payload = {
                 "name": cand_name,
                 "visibility": "private",
-                "description": f"CloudDive isolated private desktop for profile '{profile_name or cand_name}'",
+                "description": expected_desc,
             }
             cst, cdata = cnb_api(tmp_cfg, "POST", f"/{encoded_owner}/-/repos", create_payload)
             if cst in (200, 201):
@@ -8245,6 +8283,7 @@ def provision_cnb_private_repo(
         "requestedRepo": requested_slug,
         "renamedDueToCollision": renamed,
         "repoCreated": repo_created,
+        "reusedEmptyRepo": reused_empty_repo,
         "bootstrapFileWritten": bootstrap_file_written,
         "bootstrapFile": ".cnb.yml",
         "bootstrapFiles": bootstrap_files,
@@ -8510,6 +8549,7 @@ def provision_github_private_repo(
         "requestedRepo": requested_slug,
         "renamedDueToCollision": renamed,
         "repoCreated": repo_created,
+        "reusedEmptyRepo": reused_empty_repo,
         "bootstrapFileWritten": bootstrap_file_written,
         "bootstrapFile": ".devcontainer/devcontainer.json",
         "bootstrapFiles": bootstrap_files,
@@ -9911,6 +9951,8 @@ def op_profile_init(
         out["imageSource"] = image_info["source"]
         out["isForkImage"] = bool(image_info["isForkDerived"])
         out["renamedDueToCollision"] = bool(provision_info.get("renamedDueToCollision"))
+        if provision_info.get("reusedEmptyRepo"):
+            out["reusedEmptyRepo"] = True
         if out["renamedDueToCollision"]:
             out["requestedRepo"] = provision_info.get("requestedRepo", "")
         if image_info.get("hint"):

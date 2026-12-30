@@ -151,6 +151,9 @@ class Onboarding(unittest.TestCase):
         self.anon = 403
         self.vis = "Private"
         self.create_status = 201
+        self.secrets_get_override = None
+        self.repo_meta_overrides = {}
+        self.branches_overrides = {}
         self.calls = []
         case = self
 
@@ -174,9 +177,20 @@ class Onboarding(unittest.TestCase):
                     return self.reply(200, {"username": "test", "scopes": [
                         "repo-basic-info:r", "repo-code:rw", "repo-release:rw", "repo-cnb-trigger:rw",
                         "repo-cnb-detail:r", "repo-cnb-history:r", "account-engage:rw"]})
+                if self.path.endswith("/-/git/branches"):
+                    slug = self.path[1:-len("/-/git/branches")]
+                    if slug in case.branches_overrides:
+                        return self.reply(200, case.branches_overrides[slug])
+                    return self.reply(404, {})
+                if self.path == "/org/secrets" and case.secrets_get_override is not None:
+                    code, body = case.secrets_get_override
+                    return self.reply(code, body)
                 if self.path == "/org/existing":
                     return self.reply(200, {"visibility_level": "Private"})
-                if (case.git / (self.path.lstrip("/") + ".git")).is_dir():
+                slug = self.path.lstrip("/")
+                if slug in case.repo_meta_overrides:
+                    return self.reply(200, case.repo_meta_overrides[slug])
+                if (case.git / (slug + ".git")).is_dir():
                     return self.reply(200, {"visibility_level": case.vis, "clone_url": "https://invalid.test/wrong"})
                 self.reply(404, {})
 
@@ -273,6 +287,41 @@ class Onboarding(unittest.TestCase):
         self.calls.clear()
         self.cli(*args, "--skip-verify")
         self.assertEqual(self.calls, [])
+
+    def test_cnb_secret_repo_errcode7_gives_actionable_hint(self):
+        self.mock_cnb()
+        self.secrets_get_override = (403, {"errcode": 7, "errmsg": "Secret repos do not support token access."})
+        result = self.cli("init", "--repo", "org/existing", "--generate-keys", "--non-interactive")
+        self.assertFalse(result["secretsSynced"])
+        self.assertTrue(result["needsSecretsPaste"])
+        self.assertTrue(result["secretsRepoTokenBlocked"])
+        self.assertIn("errcode=7", result["secretsSyncNote"])
+        self.assertIn("Do NOT re-run", result["secretsSyncNote"])
+        self.assertIn("do NOT re-run `--create-repo`", result["nextStep"])
+
+    def test_retry_reuses_aborted_empty_private_repo_instead_of_suffix_2(self):
+        self.mock_cnb()
+        # Simulate an aborted prior create: empty bare repo with matching CloudDive profile description and 0 branches
+        self.command("git", "init", "--bare", self.git / "org/clouddive-retrybot.git")
+        self.repo_meta_overrides["org/clouddive-retrybot"] = {
+            "visibility_level": "Private",
+            "description": "CloudDive isolated private desktop for profile 'retrybot'",
+        }
+        self.branches_overrides["org/clouddive-retrybot"] = []
+
+        res = self.cli("init", "--backend", "cnb", "--create-repo", "--owner", "org", "--bot", "retrybot", "--non-interactive")
+        self.assertEqual(res["repo"], "org/clouddive-retrybot")
+        self.assertTrue(res.get("reusedEmptyRepo"))
+        self.assertFalse(res.get("renamedDueToCollision"))
+        self.assertFalse((self.git / "org/clouddive-retrybot-2.git").exists())
+
+        # Now verify a non-empty repo (has main branch) still avoids collision and creates -2 for a fresh profile
+        self.branches_overrides["org/clouddive-retrybot"] = [{"name": "main"}]
+        self.env["CLOUDDIVE_HOME"] = str(self.home / "fresh-home")
+        res2 = self.cli("init", "--backend", "cnb", "--create-repo", "--owner", "org", "--bot", "retrybot", "--non-interactive")
+        self.assertEqual(res2["repo"], "org/clouddive-retrybot-2")
+        self.assertTrue(res2.get("renamedDueToCollision"))
+        self.assertFalse(res2.get("reusedEmptyRepo"))
 
 
 if __name__ == "__main__":
