@@ -333,6 +333,18 @@
   .skydive-callout.anchor { transform: translate(-50%, -115%); }
   .skydive-callout.tone-success { border-color: rgba(16, 185, 129, 0.65); }
   .skydive-callout.tone-warning { border-color: rgba(245, 158, 11, 0.72); z-index: 2; }
+  .skydive-pending-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    background: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.22);
+    animation: cdPendingPulse 1.2s ease-in-out infinite;
+  }
+  @keyframes cdPendingPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.42; transform: scale(0.84); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .skydive-pending-dot { animation: none; }
+  }
   .skydive-step-badge {
     padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
     background: rgba(56, 189, 248, 0.22); color: #7dd3fc; white-space: nowrap;

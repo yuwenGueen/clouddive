@@ -300,6 +300,7 @@ export function createOverlayRenderer({
         const sig = JSON.stringify([
           pos,
           tone,
+          Boolean(item.pending),
           item.title || "",
           item.text || "",
           item.step || 0,
@@ -315,7 +316,7 @@ export function createOverlayRenderer({
             overlayCallouts.appendChild(div);
           }
           div.dataset.overlaySig = sig;
-          div.className = `skydive-callout ${pos} tone-${tone}`;
+          div.className = `skydive-callout ${pos} tone-${tone}${item.pending ? " is-pending" : ""}`;
           if (pos === "anchor" && item.x !== undefined && item.y !== undefined) {
             div.style.left = `${item.x}px`;
             div.style.top = `${item.y}px`;
@@ -324,6 +325,12 @@ export function createOverlayRenderer({
             div.style.top = "";
           }
           div.textContent = "";
+          if (item.pending) {
+            const dot = document.createElement("span");
+            dot.className = "skydive-pending-dot";
+            dot.setAttribute("aria-hidden", "true");
+            div.appendChild(dot);
+          }
           if (item.step) {
             const badge = document.createElement("span");
             badge.className = "skydive-step-badge";

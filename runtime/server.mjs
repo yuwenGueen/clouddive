@@ -1084,6 +1084,7 @@ function normalizeOverlayItem(raw) {
     title: typeof raw.title === "string" ? raw.title.slice(0, 80) : undefined,
     position: raw.position === "bottom" ? "bottom" : raw.position === "anchor" ? "anchor" : "top",
     tone: ["info", "action", "success", "warning"].includes(raw.tone) ? raw.tone : "action",
+    pending: raw.pending === true ? true : undefined,
     x: raw.x !== undefined ? clampCoord(raw.x, desktopWidth) : undefined,
     y: raw.y !== undefined ? clampCoord(raw.y, desktopHeight) : undefined,
     step: Number.isFinite(Number(raw.step)) ? Number(raw.step) : undefined,
@@ -1094,6 +1095,8 @@ function normalizeOverlayItem(raw) {
 }
 
 const AUTO_CALLOUT_TTL_MS = 4000;
+const AUTO_NAV_INFLIGHT_CALLOUT_TTL_MS = 32_000;
+const AUTO_NAV_ERROR_CALLOUT_TTL_MS = 5000;
 const AUTO_INTENT_CALLOUT_TTL_MS = 5500;
 const AUTO_CURSOR_TTL_MS = 4000;
 const AUTO_ARROW_TTL_MS = 3800;
@@ -1365,6 +1368,63 @@ function applyOverlayMutation(body, { auto = false } = {}) {
   return items;
 }
 
+function resolveNavInflightCalloutTtlMs(args = {}) {
+  const rawTimeout = Number(args?.timeout_ms ?? args?.timeoutMs);
+  if (Number.isFinite(rawTimeout) && rawTimeout > 0) {
+    return Math.min(35_000, Math.max(10_000, Math.floor(rawTimeout) + 2000));
+  }
+  return AUTO_NAV_INFLIGHT_CALLOUT_TTL_MS;
+}
+
+function formatBrowserNavigationErrorSummary(action, args, { isTimeout = false } = {}) {
+  const safeUrl = formatSanitizedUrl(args?.url || args?.target || "");
+  if (isTimeout) {
+    if (action === "new_tab") return safeUrl ? `Timed out opening tab: ${safeUrl}` : "Timed out opening new tab";
+    return safeUrl ? `Timed out opening ${safeUrl}` : "Timed out opening page";
+  }
+  if (action === "new_tab") return safeUrl ? `Failed to open tab: ${safeUrl}` : "Failed to open new tab";
+  return safeUrl ? `Failed to open ${safeUrl}` : "Failed to open page";
+}
+
+function emitBrowserNavigationOutcomeOverlay(args, out, { quiet = false, error = null } = {}) {
+  if (!autoOverlayEnabled || quiet || !args || typeof args !== "object" || hasActiveWarningCallout()) return;
+  const action = normalizeBrowserAction(args.action);
+  if (!BROWSER_NAVIGATION_CALLOUT_ACTIONS.has(action)) return;
+  if (extractOverlayLabel(args)) return;
+  if (out?.exitCode === 125 || out?.handoff || error?.handoff || error?.exitCode === 125 || error?.httpStatus === 409) {
+    return;
+  }
+  const existing = overlays.get("ai-callout");
+  if (existing && !autoOverlays.has(existing)) return;
+
+  const succeeded = !error && out && out.exitCode === 0 && out.result?.ok !== false;
+  if (succeeded) {
+    const summary = formatBrowserSummary(action, args);
+    if (!summary) return;
+    try {
+      applyOverlayMutation(
+        { type: "callout", text: summary, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS, pending: false },
+        { auto: true },
+      );
+    } catch {}
+    return;
+  }
+
+  const errText = error
+    ? (error instanceof Error ? error.message : String(error))
+    : String(out?.result?.error || "");
+  const isTimeout =
+    out?.result?.errorCategory === "timeout" ||
+    /timeout|timed out/i.test(errText);
+  const summary = formatBrowserNavigationErrorSummary(action, args, { isTimeout });
+  try {
+    applyOverlayMutation(
+      { type: "callout", text: summary, tone: "action", ttlMs: AUTO_NAV_ERROR_CALLOUT_TTL_MS, pending: false },
+      { auto: true },
+    );
+  } catch {}
+}
+
 function emitAutoActionOverlay(source, args, { quiet = false } = {}) {
   if (!autoOverlayEnabled || quiet || !args || typeof args !== "object") return;
   const action =
@@ -1417,7 +1477,13 @@ function emitAutoActionOverlay(source, args, { quiet = false } = {}) {
     } else if (source === "browser" && BROWSER_NAVIGATION_CALLOUT_ACTIONS.has(action)) {
       const summary = formatBrowserSummary(action, args);
       if (summary) {
-        items.push({ type: "callout", text: summary, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS });
+        items.push({
+          type: "callout",
+          text: summary,
+          tone: "action",
+          ttlMs: resolveNavInflightCalloutTtlMs(args),
+          pending: true,
+        });
       }
     }
   }
@@ -1435,7 +1501,7 @@ function emitWebSearchOverlay(query, { quiet = false } = {}) {
   if (!safeQuery) return;
   try {
     applyOverlayMutation(
-      { type: "callout", text: `正在联网搜索：${safeQuery}`, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS },
+      { type: "callout", text: `正在联网搜索：${safeQuery}`, tone: "action", ttlMs: AUTO_CALLOUT_TTL_MS, pending: true },
       { auto: true },
     );
   } catch {}
@@ -2971,6 +3037,9 @@ async function dispatchBrowserBatch(
           ...(errSensitive ? { errorSensitive: true } : {}),
           error: errMsg,
         };
+        if (controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
+          emitBrowserNavigationOutcomeOverlay(stepArgs, null, { quiet: stepQuiet, error: err });
+        }
         results.push(errSummary);
         emitProgress({ stepIndex: i + 1, totalSteps, action: item.action, status: "error", ok: false, ms: stepMs });
         const errDecision = await runStepDecision(i + 1, stepArgs, errSummary);
@@ -3022,8 +3091,11 @@ async function dispatchBrowserBatch(
       const stepRes = out?.result && typeof out.result === "object" ? out.result : {};
       const stepOk = out?.exitCode === 0 && stepRes.ok !== false;
 
-      if (stepOk && overlayHint && controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
-        emitBrowserResultOverlay(stepArgs, overlayHint, { quiet: stepQuiet });
+      if (controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
+        emitBrowserNavigationOutcomeOverlay(stepArgs, out, { quiet: stepQuiet });
+        if (stepOk && overlayHint) {
+          emitBrowserResultOverlay(stepArgs, overlayHint, { quiet: stepQuiet });
+        }
       }
 
       completedSteps += 1;
@@ -3356,16 +3428,17 @@ async function dispatchBrowserRpc(
         },
       };
     }
-    if (
-      overlayHint &&
-      out?.exitCode === 0 &&
-      out?.result?.ok !== false &&
-      controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed
-    ) {
-      emitBrowserResultOverlay(cleanArgs, overlayHint, { quiet: effectiveQuiet });
+    if (controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed) {
+      emitBrowserNavigationOutcomeOverlay(cleanArgs, out, { quiet: effectiveQuiet });
+      if (overlayHint && out?.exitCode === 0 && out?.result?.ok !== false) {
+        emitBrowserResultOverlay(cleanArgs, overlayHint, { quiet: effectiveQuiet });
+      }
     }
     return { status: 200, body: out };
   } catch (err) {
+    if (controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed) {
+      emitBrowserNavigationOutcomeOverlay(cleanArgs, null, { quiet: effectiveQuiet, error: err });
+    }
     return {
       status: 502,
       body: { exitCode: 1, result: { ok: false, error: err instanceof Error ? err.message : String(err) } },

@@ -1118,6 +1118,63 @@ try {
     headers: auth,
     body: JSON.stringify({ control: "agent" }),
   });
+
+  //      - slow open keeps pending navigation callout alive while in flight, resets TTL on success,
+  //        and emits sanitized timeout/error feedback when navigation fails
+  await clearOverlays();
+  let releaseSlowOpen;
+  nextBrowserRpcReply = () =>
+    new Promise((resolve) => {
+      releaseSlowOpen = resolve;
+    });
+  const slowOpenReq = postBrowser({ action: "open", url: "https://slow.example.com/path?token=sec_nav_1" });
+  await new Promise((r) => setTimeout(r, 80));
+  ov = await getOverlays();
+  co = ov.items.find((it) => it.id === "ai-callout");
+  assert.equal(co?.text, "Opening https://slow.example.com/path");
+  assert.equal(co?.pending, true, "In-flight open callout must carry pending=true");
+  assert.equal(co?.ttlMs, 32000, "In-flight open callout must outlive slow page loads");
+  assert.equal(JSON.stringify(ov.items).includes("sec_nav_1"), false);
+  releaseSlowOpen({ exitCode: 0, result: { ok: true, action: "open", url: "https://slow.example.com/path" } });
+  await slowOpenReq;
+  ov = await getOverlays();
+  co = ov.items.find((it) => it.id === "ai-callout");
+  assert.equal(co?.text, "Opening https://slow.example.com/path");
+  assert.equal(co?.pending, undefined, "Settled open callout must clear pending indicator");
+  assert.equal(co?.ttlMs, 4000, "Settled open callout must reset TTL to standard 4s fade");
+
+  //      - navigation timeout updates callout clearly without leaking query strings or raw error payloads
+  await clearOverlays();
+  nextBrowserRpcReply = async () => ({
+    exitCode: 1,
+    result: { ok: false, errorCategory: "timeout", error: "Timeout 30000ms exceeded on https://blocked.example.com/?secret=leak9" },
+  });
+  await postBrowser({ action: "open", url: "https://blocked.example.com/check?secret=leak9" });
+  ov = await getOverlays();
+  co = ov.items.find((it) => it.id === "ai-callout");
+  assert.equal(co?.text, "Timed out opening https://blocked.example.com/check");
+  assert.equal(co?.pending, undefined);
+  assert.equal(co?.ttlMs, 5000);
+  assert.equal(JSON.stringify(ov.items).includes("leak9"), false);
+
+  //      - navigation connection failure updates callout clearly, and quiet:true suppresses it
+  await clearOverlays();
+  nextBrowserRpcReply = async () => ({
+    exitCode: 1,
+    result: { ok: false, error: "net::ERR_CONNECTION_REFUSED at http://127.0.0.1/" },
+  });
+  await postBrowser({ action: "open", url: "https://ip138.example.com/?q=hidden" });
+  ov = await getOverlays();
+  co = ov.items.find((it) => it.id === "ai-callout");
+  assert.equal(co?.text, "Failed to open https://ip138.example.com");
+  assert.equal(co?.ttlMs, 5000);
+  assert.equal(JSON.stringify(ov.items).includes("hidden"), false);
+
+  await clearOverlays();
+  await postBrowser({ action: "open", url: "https://quiet.example.com/", quiet: true });
+  ov = await getOverlays();
+  assert.equal(ov.items.some((it) => it.id === "ai-callout"), false, "quiet:true must suppress navigation error callout too");
+  resetAutoReply();
   resetAutoReply();
 
   //      - takeover (both POST /control and Direct Takeover POST /viewer/control) removes stale automatic
