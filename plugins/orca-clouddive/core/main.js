@@ -4736,9 +4736,68 @@ async function listRunningWorkspaces(target, callId, { maxPages = 50, includeAll
   };
 }
 
-async function resolveActiveWorkspace(target, callId, { sn = '' } = {}) {
+const STALE_GATEWAY_HTTP_STATUSES = new Set([502, 503, 504]);
+
+function isStaleGatewayResponse(res, { allow404 = true } = {}) {
+  if (!res) return false;
+  if (STALE_GATEWAY_HTTP_STATUSES.has(res.status)) return true;
+  if (allow404 && res.status === 404) {
+    // CloudDive's own HTTP server returns JSON { error: "..." } on 404 (e.g. missing file or unknown route on older image);
+    // treat 404 as stale only when it looks like a dead edge/proxy 404 (HTML/empty/CNB proxy payload without CloudDive error string).
+    const d = res.data;
+    const isCloudDiveApp404 = Boolean(d && typeof d === 'object' && typeof d.error === 'string' && d.error.length > 0);
+    return !isCloudDiveApp404;
+  }
+  return false;
+}
+
+function isStaleGatewayNetworkError(err) {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || '');
+  if (
+    code.includes('TIMEOUT') ||
+    code === 'ABORTED' ||
+    code === 'CANCELLED' ||
+    code === 'CREDENTIALS_MISSING' ||
+    code === 'VAULT_SECRET_MISSING' ||
+    code === 'VAULT_PROXY_UNAVAILABLE' ||
+    /timed?\s*out|timeout|aborted|cancelled|canceled/i.test(msg)
+  ) {
+    return false;
+  }
+  if (code === 'NETWORK_ERROR' || code === 'FETCH_FAILED') return true;
+  return /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ECONNRESET|socket hang up|fetch failed/i.test(msg);
+}
+
+function tryGetCachedActiveWorkspace(target, { sn = '' } = {}) {
+  const pid = String(target?.id || '').trim();
+  if (!pid) return null;
+  const cached = knownActiveWorkspaces.get(pid);
+  if (!cached || !cached.baseUrl) return null;
+  if (Date.now() - cached.verifiedAt >= KNOWN_ACTIVE_WORKSPACE_TTL_MS) return null;
+  if (cached.repo !== target.repo || cached.backend !== target.backend) return null;
+  const cleanSn = String(sn || '').trim();
+  if (cleanSn && cached.sn !== cleanSn) return null;
+  return {
+    sn: cached.sn,
+    baseUrl: cached.baseUrl,
+    backend: cached.backend,
+    repo: cached.repo,
+    label: cached.label,
+    cpus: target.cpus,
+    fromCache: true,
+  };
+}
+
+async function resolveActiveWorkspace(target, callId, { sn = '', useCache = false } = {}) {
+  if (useCache) {
+    const cached = tryGetCachedActiveWorkspace(target, { sn });
+    if (cached) return cached;
+  }
   const { running } = await listRunningWorkspaces(target, callId);
   if (running.length === 0) {
+    forgetActiveWorkspace({ profileId: target.id });
     throw new PluginError(
       'NOT_RUNNING',
       t(`档案「${target.label}」（${target.repo}）当前没有运行中的云桌面，请先调用 clouddive_up 唤醒。`, `No running CloudDive workspace for '${target.label}' (${target.repo}). Call clouddive_up first.`),
@@ -4764,7 +4823,47 @@ async function resolveActiveWorkspace(target, callId, { sn = '' } = {}) {
   if (!active.baseUrl) {
     throw new PluginError('NO_GATEWAY_URL', t(`实例 ${active.sn} 尚未分配访问地址，请稍候重试。`, `Workspace ${active.sn} has no gateway URL yet.`));
   }
+  rememberActiveWorkspace(target.id, {
+    sn: active.sn,
+    baseUrl: active.baseUrl,
+    backend: target.backend,
+    label: target.label,
+    repo: target.repo,
+  });
   return active;
+}
+
+async function invokeGatewayWithActiveCache(target, callId, fn, { sn = '', allow404 = true } = {}) {
+  let active = await resolveActiveWorkspace(target, callId, { sn, useCache: true });
+  let res;
+  let staleHit = false;
+  try {
+    res = await fn(active);
+    if (active.fromCache && isStaleGatewayResponse(res, { allow404 })) {
+      staleHit = true;
+    }
+  } catch (err) {
+    if (active.fromCache && isStaleGatewayNetworkError(err)) {
+      staleHit = true;
+    } else {
+      throw err;
+    }
+  }
+  if (staleHit) {
+    forgetActiveWorkspace({ profileId: target.id, sn: active.sn, baseUrl: active.baseUrl });
+    active = await resolveActiveWorkspace(target, callId, { sn, useCache: false });
+    res = await fn(active);
+  }
+  if (res && !isStaleGatewayResponse(res, { allow404 })) {
+    rememberActiveWorkspace(target.id, {
+      sn: active.sn,
+      baseUrl: active.baseUrl,
+      backend: target.backend,
+      label: target.label,
+      repo: target.repo,
+    });
+  }
+  return { active, res };
 }
 
 async function syncAutoOverlayToGateway(baseUrl, desiredAutoOverlay, currentValue, callId, vaultScope = '') {
@@ -7328,6 +7427,10 @@ function clearPreviewCookieCache({ profileId = '', sn = '', baseUrl = '' } = {})
       knownActiveWorkspaces.delete(pid);
     }
   }
+}
+
+function forgetActiveWorkspace({ profileId = '', sn = '', baseUrl = '' } = {}) {
+  clearPreviewCookieCache({ profileId, sn, baseUrl });
 }
 
 function hasSeededPreviewCookie({ baseUrl = '', sn = '', mode = '', sessionId = '' } = {}) {
@@ -13259,8 +13362,20 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx, mob
   const vaultScope = getIsolatedVaultScope(target);
   const openInSidebar = args.openInSidebar !== false;
   let active;
+  let ticket;
   try {
-    active = await resolveActiveWorkspace(target, callId);
+    active = await resolveActiveWorkspace(target, callId, { useCache: true });
+    try {
+      ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId, vaultScope });
+    } catch (ticketErr) {
+      if (active.fromCache) {
+        forgetActiveWorkspace({ profileId: target.id, sn: active.sn, baseUrl: active.baseUrl });
+        active = await resolveActiveWorkspace(target, callId, { useCache: false });
+        ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId, vaultScope });
+      } else {
+        throw ticketErr;
+      }
+    }
   } catch (err) {
     if (args.autoWake !== false && err instanceof PluginError && (err.code === 'NOT_RUNNING' || err.code === 'NO_RUNNING_WORKSPACE')) {
       return opUp(
@@ -13278,7 +13393,6 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx, mob
     }
     throw err;
   }
-  const ticket = await mintViewerTicket(active.baseUrl, { mode: args.mode, callId, vaultScope });
   rememberActiveWorkspace(target.id, { sn: active.sn, baseUrl: active.baseUrl, backend: target.backend, label: target.label, repo: target.repo });
   const preview = openInSidebar
     ? await openSidebarPreview(ticket.viewerUrl, sessionId, mobilePageId, {
@@ -13289,10 +13403,12 @@ async function opOpenViewer(cfg, args = {}, { callId, sessionId, sessionCtx, mob
     : null;
 
   let health = {};
-  try {
-    const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
-    if (hRes.status === 200) health = hRes.data || {};
-  } catch {}
+  if (callId) {
+    try {
+      const hRes = await gatewayApi(active.baseUrl, 'GET', '/health', { timeoutMs: 8000, callId, vaultScope });
+      if (hRes.status === 200) health = hRes.data || {};
+    } catch {}
+  }
 
   if (callId) {
     cardContexts.set(callId, {
@@ -13352,7 +13468,7 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx, mobi
   let startedNew = false;
 
   try {
-    active = await resolveActiveWorkspace(target, callId);
+    active = await resolveActiveWorkspace(target, callId, { useCache: true });
   } catch (err) {
     if (err?.code === 'NOT_RUNNING') {
       const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx, mobilePageId });
@@ -13367,14 +13483,42 @@ async function opBrowseUrl(cfg, args = {}, { callId, sessionId, sessionCtx, mobi
   let navOk = false;
   let finalUrl = url;
   let finalTitle = '';
-  try {
-    const navRes = await gatewayApi(active.baseUrl, 'POST', '/viewer/browser/nav', {
+  const runNav = (cur) =>
+    gatewayApi(cur.baseUrl, 'POST', '/viewer/browser/nav', {
       body: { action: 'goto', url },
       timeoutMs: 45000,
       callId,
       vaultScope,
     });
-    if (navRes.status === 200 && navRes.data?.ok) {
+  try {
+    let navRes;
+    let navStale = false;
+    try {
+      navRes = await runNav(active);
+      if (active.fromCache && isStaleGatewayResponse(navRes)) navStale = true;
+    } catch (navErr) {
+      if (active.fromCache && isStaleGatewayNetworkError(navErr)) {
+        navStale = true;
+      } else {
+        throw navErr;
+      }
+    }
+    if (navStale) {
+      forgetActiveWorkspace({ profileId: target.id, sn: active.sn, baseUrl: active.baseUrl });
+      try {
+        active = await resolveActiveWorkspace(target, callId, { useCache: false });
+      } catch (reErr) {
+        if (reErr?.code === 'NOT_RUNNING') {
+          const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx, mobilePageId });
+          active = { sn: booted.sn, baseUrl: booted.baseUrl };
+          startedNew = true;
+        } else {
+          throw reErr;
+        }
+      }
+      navRes = await runNav(active);
+    }
+    if (navRes?.status === 200 && navRes.data?.ok) {
       navOk = true;
       finalUrl = navRes.data.url || url;
       finalTitle = navRes.data.title || '';
@@ -13442,7 +13586,7 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
   let active;
   let startedNew = false;
   try {
-    active = await resolveActiveWorkspace(target, callId);
+    active = await resolveActiveWorkspace(target, callId, { useCache: true });
   } catch (err) {
     if (err?.code === 'NOT_RUNNING') {
       const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx, mobilePageId });
@@ -13453,14 +13597,49 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
     }
   }
 
+  const refreshHandoffActive = async () => {
+    forgetActiveWorkspace({ profileId: target.id, sn: active.sn, baseUrl: active.baseUrl });
+    try {
+      active = await resolveActiveWorkspace(target, callId, { useCache: false });
+    } catch (reErr) {
+      if (reErr?.code === 'NOT_RUNNING') {
+        const booted = await opUp(cfg, { ...args, openViewer: false }, { callId, sessionId, sessionCtx, mobilePageId });
+        active = { sn: booted.sn, baseUrl: booted.baseUrl };
+        startedNew = true;
+      } else {
+        throw reErr;
+      }
+    }
+  };
+
   const targetUrl = String(args.url || '').trim();
   if (targetUrl) {
-    const nav = await gatewayApi(active.baseUrl, 'POST', '/browser', {
-      body: { args: { action: 'open', url: targetUrl } },
-      timeoutMs: 60000,
-      callId,
-      vaultScope,
-    });
+    let nav;
+    let navStale = false;
+    try {
+      nav = await gatewayApi(active.baseUrl, 'POST', '/browser', {
+        body: { args: { action: 'open', url: targetUrl } },
+        timeoutMs: 60000,
+        callId,
+        vaultScope,
+      });
+      if (active.fromCache && isStaleGatewayResponse(nav)) navStale = true;
+    } catch (navErr) {
+      if (active.fromCache && isStaleGatewayNetworkError(navErr)) {
+        navStale = true;
+      } else {
+        throw navErr;
+      }
+    }
+    if (navStale) {
+      await refreshHandoffActive();
+      nav = await gatewayApi(active.baseUrl, 'POST', '/browser', {
+        body: { args: { action: 'open', url: targetUrl } },
+        timeoutMs: 60000,
+        callId,
+        vaultScope,
+      });
+    }
     if (nav.status === 409) {
       await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: 'agent' }, callId, vaultScope });
       await gatewayApi(active.baseUrl, 'POST', '/browser', {
@@ -13472,14 +13651,29 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
     }
   } else {
     // Even when url is omitted, bring the active browser tab visibly to front so the user never sees a stale tab.
+    let focusStale = false;
     try {
-      await gatewayApi(active.baseUrl, 'POST', '/browser', {
+      const focusRes = await gatewayApi(active.baseUrl, 'POST', '/browser', {
         body: { args: { action: 'focus_tab' } },
         timeoutMs: 8000,
         callId,
         vaultScope,
       });
-    } catch {}
+      if (active.fromCache && isStaleGatewayResponse(focusRes)) focusStale = true;
+    } catch (focusErr) {
+      if (active.fromCache && isStaleGatewayNetworkError(focusErr)) focusStale = true;
+    }
+    if (focusStale) {
+      await refreshHandoffActive();
+      try {
+        await gatewayApi(active.baseUrl, 'POST', '/browser', {
+          body: { args: { action: 'focus_tab' } },
+          timeoutMs: 8000,
+          callId,
+          vaultScope,
+        });
+      } catch {}
+    }
   }
 
   const handoffId = 'handoff-callout';
@@ -13495,6 +13689,7 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
   });
   const ctrlRes = await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: 'user' }, callId, vaultScope });
   const ticket = await mintViewerTicket(active.baseUrl, { callId, vaultScope });
+  rememberActiveWorkspace(target.id, { sn: active.sn, baseUrl: active.baseUrl, backend: target.backend, label: target.label, repo: target.repo });
 
   const openSidebar = cfg.auto_open_on_handoff !== false;
   const preview = openSidebar
@@ -13630,11 +13825,12 @@ async function opWebSearch(cfg, args = {}, { callId, sessionCtx } = {}) {
   if (!query) throw new PluginError('INVALID_ARGS', t('请提供非空搜索关键词 query。', 'query must be non-empty.'));
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
-  const active = await resolveActiveWorkspace(target, callId);
   const limit = Math.max(1, Math.min(10, Number(args.limit) || 6));
   const body = { query, limit };
   if (args.quiet || cfg.auto_overlay === false) body.quiet = true;
-  const res = await gatewayApi(active.baseUrl, 'POST', '/web-search', { body, timeoutMs: 30000, callId, vaultScope });
+  const { res } = await invokeGatewayWithActiveCache(target, callId, (active) =>
+    gatewayApi(active.baseUrl, 'POST', '/web-search', { body, timeoutMs: 30000, callId, vaultScope }),
+  );
   if (res.status !== 200) {
     throw new PluginError('SEARCH_FAILED', t(`网关搜索失败（HTTP ${res.status}）。`, `Gateway web search failed (HTTP ${res.status}).`));
   }
@@ -13644,7 +13840,6 @@ async function opWebSearch(cfg, args = {}, { callId, sessionCtx } = {}) {
 async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
-  const active = await resolveActiveWorkspace(target, callId);
   const payload = { ...args };
   delete payload.profile;
   delete payload.repo;
@@ -13652,12 +13847,14 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   if (payload.quiet === undefined && cfg.auto_overlay === false) {
     payload.quiet = true;
   }
-  const res = await gatewayApi(active.baseUrl, 'POST', '/browser', {
-    body: { args: payload },
-    timeoutMs: vaultScope ? 115000 : 180000,
-    callId,
-    vaultScope,
-  });
+  const { active, res } = await invokeGatewayWithActiveCache(target, callId, (cur) =>
+    gatewayApi(cur.baseUrl, 'POST', '/browser', {
+      body: { args: payload },
+      timeoutMs: vaultScope ? 115000 : 180000,
+      callId,
+      vaultScope,
+    }),
+  );
   if (res.status === 409) {
     throw new PluginError(
       'HUMAN_CONTROL_ACTIVE',
@@ -13686,7 +13883,6 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
 async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
-  const active = await resolveActiveWorkspace(target, callId);
   const payload = { ...args };
   delete payload.profile;
   delete payload.repo;
@@ -13694,12 +13890,14 @@ async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
   if (payload.quiet === undefined && cfg.auto_overlay === false) {
     payload.quiet = true;
   }
-  const res = await gatewayApi(active.baseUrl, 'POST', '/desktop', {
-    body: { args: payload },
-    timeoutMs: vaultScope ? 115000 : 180000,
-    callId,
-    vaultScope,
-  });
+  const { active, res } = await invokeGatewayWithActiveCache(target, callId, (cur) =>
+    gatewayApi(cur.baseUrl, 'POST', '/desktop', {
+      body: { args: payload },
+      timeoutMs: vaultScope ? 115000 : 180000,
+      callId,
+      vaultScope,
+    }),
+  );
   if (res.status === 409) {
     throw new PluginError(
       'HUMAN_CONTROL_ACTIVE',
@@ -13729,14 +13927,15 @@ async function opExec(cfg, args = {}, { callId, sessionCtx } = {}) {
   if (!command) throw new PluginError('INVALID_ARGS', t('请提供要执行的非空 command。', 'command must be non-empty.'));
   const target = resolveTargetProfile(cfg, args, sessionCtx);
   const vaultScope = getIsolatedVaultScope(target);
-  const active = await resolveActiveWorkspace(target, callId);
   const timeoutSec = Math.max(1, Math.min(300, Number(args.timeoutSeconds) || 120));
-  const res = await gatewayApi(active.baseUrl, 'POST', '/exec', {
-    body: { command, cwd: args.cwd || '/workspace', timeoutMs: timeoutSec * 1000 },
-    timeoutMs: vaultScope ? Math.min(115000, (timeoutSec + 10) * 1000) : Math.min(320000, (timeoutSec + 20) * 1000),
-    callId,
-    vaultScope,
-  });
+  const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) =>
+    gatewayApi(cur.baseUrl, 'POST', '/exec', {
+      body: { command, cwd: args.cwd || '/workspace', timeoutMs: timeoutSec * 1000 },
+      timeoutMs: vaultScope ? Math.min(115000, (timeoutSec + 10) * 1000) : Math.min(320000, (timeoutSec + 20) * 1000),
+      callId,
+      vaultScope,
+    }),
+  );
   if (res.status !== 200) {
     throw new PluginError('EXEC_FAILED', t(`容器命令执行失败（HTTP ${res.status}）。`, `Container exec failed (HTTP ${res.status}).`));
   }
@@ -13778,6 +13977,7 @@ async function opDown(target, { noSave = false, force = false, sn = '', all = fa
 
   const { running } = await listRunningWorkspaces(target, callId);
   if (running.length === 0) {
+    forgetActiveWorkspace({ profileId: target.id });
     restartRequiredProfiles.delete(target.id);
     return { ok: true, alreadyStopped: true, backend: target.backend, repo: target.repo, stopped: [], deleted: [] };
   }
@@ -14197,15 +14397,22 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   }
 
   const reqSn = typeof args.sn === 'string' ? args.sn.trim() : '';
-  const active = await resolveActiveWorkspace(target, callId, { sn: reqSn });
   if (op === 'save') {
+    const active = await resolveActiveWorkspace(target, callId, { sn: reqSn, useCache: false });
     return opSave(target, active, { force: parseStrictBoolean(args.force, 'force', false), restartChrome: true, willShutdown: false, reason: 'manual', callId });
   }
   if (op === 'set_resolution') {
     const cleanSpec = normalizeResolution(args.resolution);
     if (!cleanSpec) throw new PluginError('INVALID_ARGS', t('请提供目标分辨率 resolution（如 1920x1080）。', 'Provide target resolution (e.g. 1920x1080).'));
-    const concreteRes = resolveConcreteResolution(cleanSpec, active.cpus || target.cpus);
-    const res = await gatewayApi(active.baseUrl, 'POST', '/resolution', { body: { resolution: concreteRes }, timeoutMs: 20000, callId, vaultScope });
+    const { res } = await invokeGatewayWithActiveCache(
+      target,
+      callId,
+      (cur) => {
+        const concreteRes = resolveConcreteResolution(cleanSpec, cur.cpus || target.cpus);
+        return gatewayApi(cur.baseUrl, 'POST', '/resolution', { body: { resolution: concreteRes }, timeoutMs: 20000, callId, vaultScope });
+      },
+      { sn: reqSn },
+    );
     if (res.status === 501) {
       throw new PluginError('RESTART_REQUIRED', res.data?.error || t('当前 Xvfb 后端不支持热切，请调整设置后重启实例。', 'Live resize unavailable on Xvfb; restart required.'), res.data);
     }
@@ -14216,30 +14423,51 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   }
   if (op === 'control') {
     const owner = String(args.owner || 'status').trim().toLowerCase();
-    if (owner === 'status') return (await gatewayApi(active.baseUrl, 'GET', '/control', { callId, vaultScope })).data;
+    if (owner === 'status') {
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'GET', '/control', { callId, vaultScope }), { sn: reqSn });
+      return res.data;
+    }
     if (owner !== 'user' && owner !== 'agent') {
       throw new PluginError('INVALID_ARGS', t('owner 只能为 status / user / agent。', 'owner must be status, user, or agent.'));
     }
-    return (await gatewayApi(active.baseUrl, 'POST', '/control', { body: { control: owner }, callId, vaultScope })).data;
+    const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'POST', '/control', { body: { control: owner }, callId, vaultScope }), { sn: reqSn });
+    return res.data;
   }
   if (op === 'overlay') {
     const ov = args.overlay && typeof args.overlay === 'object' ? args.overlay : { type: 'list' };
     const ovType = String(ov.type || 'list').toLowerCase();
-    if (ovType === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/overlay', { callId, vaultScope })).data;
+    if (ovType === 'list') {
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'GET', '/overlay', { callId, vaultScope }), { sn: reqSn });
+      return res.data;
+    }
     if (ovType === 'clear') {
       const q = ov.id ? `?id=${encodeURIComponent(ov.id)}` : '';
-      return (await gatewayApi(active.baseUrl, 'DELETE', `/overlay${q}`, { callId, vaultScope })).data;
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'DELETE', `/overlay${q}`, { callId, vaultScope }), { sn: reqSn });
+      return res.data;
     }
-    return (await gatewayApi(active.baseUrl, 'POST', '/overlay', { body: ov, callId, vaultScope })).data;
+    const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'POST', '/overlay', { body: ov, callId, vaultScope }), { sn: reqSn });
+    return res.data;
   }
   if (op === 'packages') {
     const pAct = String(args.packageAction || 'list').toLowerCase();
-    if (pAct === 'list') return (await gatewayApi(active.baseUrl, 'GET', '/packages', { callId, vaultScope })).data;
-    if (pAct === 'sync') return (await gatewayApi(active.baseUrl, 'POST', '/packages/sync', { body: {}, timeoutMs: vaultScope ? 115000 : 180000, callId, vaultScope })).data;
+    if (pAct === 'list') {
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'GET', '/packages', { callId, vaultScope }), { sn: reqSn });
+      return res.data;
+    }
+    if (pAct === 'sync') {
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'POST', '/packages/sync', { body: {}, timeoutMs: vaultScope ? 115000 : 180000, callId, vaultScope }), { sn: reqSn });
+      return res.data;
+    }
     const specs = Array.isArray(args.specs) ? args.specs.map((s) => String(s).trim()).filter(Boolean) : [];
     if (specs.length === 0) throw new PluginError('INVALID_ARGS', t('请提供至少一个软件包 spec（如 apt:htop）。', 'Provide at least one package spec (e.g. apt:htop).'));
-    if (pAct === 'install') return (await gatewayApi(active.baseUrl, 'POST', '/packages/install', { body: { specs, persist: true }, timeoutMs: vaultScope ? 115000 : 180000, callId, vaultScope })).data;
-    if (pAct === 'remove') return (await gatewayApi(active.baseUrl, 'POST', '/packages/remove', { body: { specs, uninstall: false }, timeoutMs: vaultScope ? 115000 : 120000, callId, vaultScope })).data;
+    if (pAct === 'install') {
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'POST', '/packages/install', { body: { specs, persist: true }, timeoutMs: vaultScope ? 115000 : 180000, callId, vaultScope }), { sn: reqSn });
+      return res.data;
+    }
+    if (pAct === 'remove') {
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'POST', '/packages/remove', { body: { specs, uninstall: false }, timeoutMs: vaultScope ? 115000 : 120000, callId, vaultScope }), { sn: reqSn });
+      return res.data;
+    }
     throw new PluginError('INVALID_ARGS', `Unknown packageAction: ${pAct}`);
   }
   if (op === 'files') {
@@ -14260,13 +14488,19 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
         cancelWithCall: Boolean(callId),
       });
       if (!readRes?.ok) throw new PluginError('LOCAL_READ_FAILED', readRes?.message || 'Failed to read local file.');
-      const putRes = await gatewayApi(active.baseUrl, 'PUT', `/file?path=${encodeURIComponent(remotePath)}`, {
-        body: readRes.result.content,
-        headers: { 'Content-Type': 'application/octet-stream' },
-        timeoutMs: 60000,
+      const { res: putRes } = await invokeGatewayWithActiveCache(
+        target,
         callId,
-        vaultScope,
-      });
+        (cur) =>
+          gatewayApi(cur.baseUrl, 'PUT', `/file?path=${encodeURIComponent(remotePath)}`, {
+            body: readRes.result.content,
+            headers: { 'Content-Type': 'application/octet-stream' },
+            timeoutMs: 60000,
+            callId,
+            vaultScope,
+          }),
+        { sn: reqSn },
+      );
       if (putRes.status < 200 || putRes.status >= 300) {
         throw new PluginError('UPLOAD_FAILED', t(`上传失败（HTTP ${putRes.status}）。`, `Upload failed (HTTP ${putRes.status}).`));
       }
@@ -14276,11 +14510,17 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
       if (sessionCtx.workdir_is_read_only) {
         throw new PluginError('WORKDIR_READ_ONLY', t('当前会话工作目录为只读模式，禁止写入本机文件。', 'Current workdir is read-only; cannot write downloaded file.'));
       }
-      const dlRes = await gatewayApi(active.baseUrl, 'GET', `/file?path=${encodeURIComponent(remotePath)}`, {
-        timeoutMs: 60000,
+      const { res: dlRes } = await invokeGatewayWithActiveCache(
+        target,
         callId,
-        vaultScope,
-      });
+        (cur) =>
+          gatewayApi(cur.baseUrl, 'GET', `/file?path=${encodeURIComponent(remotePath)}`, {
+            timeoutMs: 60000,
+            callId,
+            vaultScope,
+          }),
+        { sn: reqSn },
+      );
       if (dlRes.status !== 200) {
         throw new PluginError('DOWNLOAD_FAILED', t(`下载失败（HTTP ${dlRes.status}）。`, `Download failed (HTTP ${dlRes.status}).`));
       }

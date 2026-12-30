@@ -20668,6 +20668,9 @@ test('v0.6.0 Top-right session.header quick-launch, mobile manifest adaptation, 
       if (u.includes('/-/build/status/sn-hist-')) {
         return { ok: true, status: 200, body: JSON.stringify({ status: 'running', pipelinesStatus: { p1: { status: 'running', stages: [] } } }) };
       }
+      if (u.includes('.cnb.run/') && startedCount === 0) {
+        return { ok: true, status: 502, body: '<html>502 Bad Gateway (workspace hibernated)</html>' };
+      }
       if (u.endsWith('/health')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, viewer: true, chrome: true, resolution: '1920x1080', cpus: 4 }) };
       if (u.endsWith('/status')) return { ok: true, status: 200, body: JSON.stringify({ cpus: 4, autoOverlay: true, runtimeMode: { mode: 'hybrid', modeBootId: 'hw1', modeEpoch: 1 } }) };
       if (u.endsWith('/runtime/mode')) return { ok: true, status: 200, body: JSON.stringify({ ok: true, mode: 'hybrid', modeBootId: 'hw1', modeEpoch: 2 }) };
@@ -21599,4 +21602,224 @@ test('v0.6.0 Two-step delete verification & desktop-live multi-repo picker (zero
   assert.match(panelCss, /\.cd-filter-bar/);
   assert.match(panelCss, /\.cd-prefix-input-wrap/);
   assert.match(liveHtml, /id="pickerOwnerSelect"/);
+});
+
+test('v0.6.0 Active-workspace hot-path cache reuse & safe stale-gateway recovery (zero redundant control-plane calls)', async () => {
+  let workspaceListCalls = 0;
+  let activeBiz = 'biz-live-1';
+  let activeSn = 'sn-live-1';
+  let running = true;
+  let deadBizMode = null; // null | '502' | 'network' | '409' | 'timeout' | 'app404'
+  let gatewayBrowserCalls = 0;
+  let gatewayExecCalls = 0;
+  let otherRepoListCalls = 0;
+
+  const h = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      default_resolution: '1920x1080',
+      default_cpus: 4,
+      auto_overlay: true,
+      defaultProfileId: 'desk1',
+      profiles: [{ id: 'desk1', label: 'Desk 1', backend: 'cnb', repo: 'acme/desk-hot', branch: 'main', port: '18866' }],
+    },
+    fetchHandler: async (req) => {
+      const u = String(req?.url || '');
+      const m = String(req?.method || 'GET').toUpperCase();
+
+      if (u === 'https://api.cnb.cool/acme/desk-hot') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (u === 'https://api.cnb.cool/acme/other-desk') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        if (u.includes('acme%2Fother-desk') || u.includes('acme/other-desk')) {
+          otherRepoListCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              list: [{ sn: 'sn-other-1', slug: 'acme/other-desk', branch: 'main', status: 'running', business_id: 'biz-other-1' }],
+            }),
+          };
+        }
+        workspaceListCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            list: running
+              ? [{ sn: activeSn, slug: 'acme/desk-hot', branch: 'main', status: 'running', business_id: activeBiz }]
+              : [],
+          }),
+        };
+      }
+      if (u === 'https://api.cnb.cool/workspace/stop' && m === 'POST') {
+        running = false;
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+      }
+      if (u === 'https://api.cnb.cool/workspace/delete' && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true }) };
+      }
+
+      // Gateway endpoints for active or recycled host
+      if (u.startsWith('https://biz-live-1-18866.cnb.run/') && activeBiz !== 'biz-live-1') {
+        if (deadBizMode === '502') {
+          return { ok: true, status: 502, body: '<html>502 Bad Gateway</html>' };
+        }
+        if (deadBizMode === 'network') {
+          return { ok: false, errorCode: 'NETWORK_ERROR', message: 'connect ECONNREFUSED 127.0.0.1:443' };
+        }
+      }
+      if (u.startsWith('https://biz-live-2-18866.cnb.run/') && activeBiz !== 'biz-live-2') {
+        if (deadBizMode === 'network') {
+          return { ok: false, errorCode: 'NETWORK_ERROR', message: 'connect ECONNREFUSED 127.0.0.1:443' };
+        }
+      }
+
+      if (u.endsWith('/health')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true, resolution: '1920x1080', cpus: 4 }) };
+      }
+      if (u.endsWith('/status')) {
+        return { ok: true, status: 200, body: JSON.stringify({ resolution: '1920x1080', cpus: 4, autoOverlay: true, control: 'agent' }) };
+      }
+      if (u.endsWith('/viewer-ticket') && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.tk', viewerPath: '/viewer?ticket=v1.9999999999999.tk' }) };
+      }
+      if (u.endsWith('/browser') && m === 'POST') {
+        gatewayBrowserCalls += 1;
+        if (deadBizMode === '409') {
+          return { ok: true, status: 409, body: JSON.stringify({ ok: false, error: 'human control active' }) };
+        }
+        if (deadBizMode === 'app404') {
+          return { ok: true, status: 404, body: JSON.stringify({ error: 'not found' }) };
+        }
+        const hostTag = u.includes('biz-other-1') ? 'other' : activeBiz;
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { hostTag, url: 'https://example.com', title: 'Example' } }) };
+      }
+      if (u.endsWith('/desktop') && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { moved: true } }) };
+      }
+      if (u.endsWith('/exec') && m === 'POST') {
+        gatewayExecCalls += 1;
+        if (deadBizMode === 'timeout') {
+          return { ok: false, errorCode: 'TIMEOUT', message: 'Request timed out after 30000ms' };
+        }
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, exitCode: 0, stdout: 'hello\n', stderr: '' }) };
+      }
+      if (u.endsWith('/web-search') && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, results: [{ title: 'T1', url: 'https://example.com' }] }) };
+      }
+      if (u.endsWith('/control')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, control: m === 'POST' ? 'user' : 'agent' }) };
+      }
+      if (u.endsWith('/overlay')) {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, overlays: [] }) };
+      }
+      if (u.endsWith('/save') && m === 'POST') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, saved: true }) };
+      }
+      return { ok: true, status: 404, body: JSON.stringify({ error: 'unhandled mock url: ' + u }) };
+    },
+  });
+
+  // 1. Warm cache via clouddive_up
+  const upRes = await h.callTool('clouddive_up', { profile: 'desk1', openViewer: false });
+  assert.equal(upRes.resMsg.ok, true);
+  assert.equal(upRes.resMsg.result.sn, 'sn-live-1');
+  const listAfterUp = workspaceListCalls;
+  assert.ok(listAfterUp >= 1, 'clouddive_up should query control plane at least once');
+
+  // 2. Hot-path calls across browser, desktop, exec, web_search, manage(control/overlay), open_viewer, handoff -> ZERO extra /workspace/list calls!
+  const b1 = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'snapshot' });
+  assert.equal(b1.resMsg.ok, true);
+  const b2 = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'click', ref: 'e1' });
+  assert.equal(b2.resMsg.ok, true);
+  const d1 = await h.callTool('clouddive_desktop', { profile: 'desk1', action: 'screenshot' });
+  assert.equal(d1.resMsg.ok, true);
+  const e1 = await h.callTool('clouddive_exec', { profile: 'desk1', command: 'echo hi' });
+  assert.equal(e1.resMsg.ok, true);
+  const ws1 = await h.callTool('clouddive_web_search', { profile: 'desk1', query: 'clouddive' });
+  assert.equal(ws1.resMsg.ok, true);
+  const c1 = await h.callTool('clouddive_manage', { profile: 'desk1', operation: 'control', owner: 'status' });
+  assert.equal(c1.resMsg.ok, true);
+  const o1 = await h.callTool('clouddive_manage', { profile: 'desk1', operation: 'overlay', overlay: { type: 'list' } });
+  assert.equal(o1.resMsg.ok, true);
+  const v1 = await h.callTool('clouddive_open_viewer', { profile: 'desk1', openInSidebar: false });
+  assert.equal(v1.resMsg.ok, true);
+  const h1 = await h.callTool('clouddive_handoff', { profile: 'desk1', wait: false, title: 'Need Login' });
+  assert.equal(h1.resMsg.ok, true);
+  assert.equal(workspaceListCalls, listAfterUp, '9 consecutive hot-path tool calls MUST make 0 extra /workspace/list calls');
+
+  // 3. Stale gateway HTTP 502 recovery: container recycled to sn-live-2 / biz-live-2
+  activeBiz = 'biz-live-2';
+  activeSn = 'sn-live-2';
+  deadBizMode = '502';
+  const rec502 = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'snapshot' });
+  assert.equal(rec502.resMsg.ok, true);
+  assert.equal(rec502.resMsg.result?.result?.hostTag, 'biz-live-2');
+  assert.equal(workspaceListCalls, listAfterUp + 1, 'Stale 502 must trigger exactly 1 authoritative /workspace/list re-resolve');
+
+  // Next call hits newly cached biz-live-2 with 0 extra /workspace/list calls
+  deadBizMode = null;
+  const after502 = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'snapshot' });
+  assert.equal(after502.resMsg.ok, true);
+  assert.equal(workspaceListCalls, listAfterUp + 1, 'Cache must update to new recycled container immediately');
+
+  // 4. Stale gateway network error recovery (ECONNREFUSED) -> recycled to sn-live-3 / biz-live-3
+  activeBiz = 'biz-live-3';
+  activeSn = 'sn-live-3';
+  deadBizMode = 'network';
+  const recNet = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'snapshot' });
+  assert.equal(recNet.resMsg.ok, true);
+  assert.equal(recNet.resMsg.result?.result?.hostTag, 'biz-live-3');
+  assert.equal(workspaceListCalls, listAfterUp + 2, 'Stale network error must trigger exactly 1 re-resolve');
+
+  // 5. NEVER retry or re-resolve on 409 HUMAN_CONTROL_ACTIVE, TIMEOUT, or CloudDive app JSON 404
+  deadBizMode = '409';
+  const before409Browser = gatewayBrowserCalls;
+  const res409 = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'click', ref: 'e2' });
+  assert.equal(res409.resMsg.ok, false);
+  assert.equal(res409.resMsg.errorCode, 'HUMAN_CONTROL_ACTIVE');
+  assert.equal(gatewayBrowserCalls, before409Browser + 1, '409 MUST NOT retry non-idempotent browser action');
+  assert.equal(workspaceListCalls, listAfterUp + 2, '409 MUST NOT re-query /workspace/list');
+
+  deadBizMode = 'timeout';
+  const beforeTimeoutExec = gatewayExecCalls;
+  const resTimeout = await h.callTool('clouddive_exec', { profile: 'desk1', command: 'sleep 99' });
+  assert.equal(resTimeout.resMsg.ok, false);
+  assert.equal(gatewayExecCalls, beforeTimeoutExec + 1, 'TIMEOUT MUST NOT retry non-idempotent exec');
+  assert.equal(workspaceListCalls, listAfterUp + 2, 'TIMEOUT MUST NOT re-query /workspace/list');
+
+  deadBizMode = 'app404';
+  const before404Browser = gatewayBrowserCalls;
+  const resApp404 = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'snapshot' });
+  assert.equal(resApp404.resMsg.ok, false);
+  assert.equal(gatewayBrowserCalls, before404Browser + 1, 'CloudDive JSON { error } 404 must be recognized as live gateway and not retried');
+  assert.equal(workspaceListCalls, listAfterUp + 2);
+  deadBizMode = null;
+
+  // 6. Ad-hoc repo override MUST NOT reuse desk1's cached baseUrl
+  const otherRes = await h.callTool('clouddive_browser', { backend: 'cnb', repo: 'acme/other-desk', action: 'snapshot' });
+  assert.equal(otherRes.resMsg.ok, true);
+  assert.equal(otherRes.resMsg.result?.result?.hostTag, 'other');
+  assert.equal(otherRepoListCalls, 1, 'Ad-hoc repo override must resolve its own running workspace');
+
+  // 7. save and down MUST stay strictly authoritative, and down MUST clear cache
+  const beforeSaveList = workspaceListCalls;
+  const saveRes = await h.callTool('clouddive_manage', { profile: 'desk1', operation: 'save' });
+  assert.equal(saveRes.resMsg.ok, true);
+  assert.equal(workspaceListCalls, beforeSaveList + 1, 'opManage(save) must always perform authoritative /workspace/list');
+
+  const downRes = await h.callTool('clouddive_manage', { profile: 'desk1', operation: 'down', noSave: true });
+  assert.equal(downRes.resMsg.ok, true);
+  assert.ok(workspaceListCalls > beforeSaveList + 1, 'opManage(down) must query authoritative /workspace/list');
+  const listAfterDown = workspaceListCalls;
+
+  const afterDown = await h.callTool('clouddive_browser', { profile: 'desk1', action: 'snapshot' });
+  assert.equal(afterDown.resMsg.ok, false);
+  assert.equal(afterDown.resMsg.errorCode, 'NOT_RUNNING');
+  assert.equal(workspaceListCalls, listAfterDown + 1, 'After down clears cache, next call must re-check control plane');
 });
