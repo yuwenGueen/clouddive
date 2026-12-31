@@ -282,6 +282,7 @@ try {
       CLOUDDIVE_START_URL: `https://example.com/welcome?secret=${startSecret}`,
       CLOUDDIVE_LOGIN_MAX_ATTEMPTS: "3",
       CLOUDDIVE_LOGIN_WINDOW_MS: "60000",
+      CLOUDDIVE_TRUST_PROXY: "1",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -319,7 +320,7 @@ try {
     assert.ok(csp.includes("default-src 'none'"), `Missing strict CSP: ${csp}`);
     const rootHtml = await rootUnauth.text();
     assert.ok(rootHtml.includes('autocomplete="current-password"'));
-    assert.ok(rootHtml.includes('action="/viewer/login"'));
+    assert.ok(rootHtml.includes('action="./viewer/login"'));
     assert.ok(rootHtml.includes("临时体验模式"));
     assert.ok(rootHtml.includes(`v${health.version}`));
     assert.equal(rootHtml.includes(apiToken), false, "Unlock page must never contain API token");
@@ -581,7 +582,7 @@ try {
         assert.ok((getRes.headers.get("content-security-policy") || "").includes("default-src 'none'"));
         const body = await getRes.text();
         assert.ok(body.includes('id="autoClaimBox"'), "Armed GET / must render auto-claim transition");
-        assert.ok(body.includes('fetch("/viewer/demo-claim"'), "Armed GET / must auto-POST /viewer/demo-claim");
+        assert.ok(body.includes('fetch("./viewer/demo-claim"'), "Armed GET / must auto-POST ./viewer/demo-claim");
         assert.equal(body.includes(demoTok), false, "Armed GET / must never leak token");
         assert.equal(/https?:\/\//i.test(body), false, "Armed GET / must have zero external links");
       }

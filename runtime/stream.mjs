@@ -14,7 +14,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { buildPrivilegeDropCommand, parseProfileSetting } from "./desktop-env.mjs";
+import { buildPrivilegeDropCommand, parseMaxBitrateKbps, parseProfileSetting } from "./desktop-env.mjs";
 import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS, detectCpuCount, detectEffectiveCpuCount } from "./resolution.mjs";
 
 export const FRAME_H264_KEY = 0x01;
@@ -32,6 +32,7 @@ export const MAX_STILL_PNG_BYTES = 1536 * 1024; // 1.5 MiB cap at 1280x800 befor
 export const MAX_STILL_PNG_BYTES_HI_RES = 5 * 1024 * 1024; // 5 MiB upper bound for high-resolution lossless PNG stills
 export const H264_DEFAULT_FPS = 20;
 export const MJPEG_DEFAULT_FPS = 12;
+export const MJPEG_LITE_FPS = 10;
 export const FPS_PRESETS = Object.freeze([20, 30, 60]);
 export const AVAILABLE_FPS_MODES = Object.freeze(["auto", 20, 30, 60]);
 
@@ -137,6 +138,39 @@ export const QUALITY_PROFILES = Object.freeze({
   }),
 });
 
+export const LITE_QUALITY_PROFILES = Object.freeze({
+  sd: Object.freeze({
+    bitrate: "900k",
+    maxrate: "1200k",
+    bufsize: "600k",
+    profile: "baseline",
+    level: "3.1",
+    preset: "ultrafast",
+    avcCodec: "avc1.42E01F",
+    mjpegQv: "10",
+  }),
+  hd: Object.freeze({
+    bitrate: "1800k",
+    maxrate: "2400k",
+    bufsize: "1200k",
+    profile: "high",
+    level: "4.0",
+    preset: "ultrafast",
+    avcCodec: "avc1.640028",
+    mjpegQv: "7",
+  }),
+  ultra: Object.freeze({
+    bitrate: "3000k",
+    maxrate: "4000k",
+    bufsize: "2000k",
+    profile: "high",
+    level: "4.0",
+    preset: "ultrafast",
+    avcCodec: "avc1.640028",
+    mjpegQv: "4",
+  }),
+});
+
 // Public-network-friendly dynamic H.264 tuning for high resolutions (> 1280x800).
 // Static clarity is guaranteed by the 350ms lossless PNG / 4:4:4 JPEG still lock,
 // so dynamic motion prioritizes ultrafast encoding latency and low VBV queuing.
@@ -147,7 +181,21 @@ export const HIGH_RES_H264_TUNING = Object.freeze({
 });
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_SOCKET_BACKLOG = 2 * 1024 * 1024;
+export const MAX_SOCKET_BACKLOG = 2 * 1024 * 1024;
+export const LITE_SOCKET_BACKLOG = 192 * 1024;
+
+export function shouldSkipStillPng({ lowMem = false, profile = undefined, maxBitrateKbps = 0 } = {}) {
+  const isLowMem = lowMem === true || (profile !== undefined && parseProfileSetting(profile, false).lowMem);
+  if (isLowMem) return true;
+  const cap = parseMaxBitrateKbps(maxBitrateKbps).maxBitrateKbps;
+  return cap > 0 && cap <= 4000;
+}
+
+export function resolveSocketBacklogLimit({ codec = "h264", lowMem = false, profile = undefined, maxBitrateKbps = 0 } = {}) {
+  if (String(codec || "").toLowerCase() === "jpeg") return LITE_SOCKET_BACKLOG;
+  if (shouldSkipStillPng({ lowMem, profile, maxBitrateKbps })) return LITE_SOCKET_BACKLOG;
+  return MAX_SOCKET_BACKLOG;
+}
 
 export function normalizeQuality(raw) {
   const q = String(raw || "hd").trim().toLowerCase();
@@ -207,10 +255,12 @@ export function resolveH264EncodingSpec(
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   fps = H264_DEFAULT_FPS,
-  { cpuCount = null } = {},
+  { cpuCount = null, lowMem = false, profile = undefined, maxBitrateKbps = 0 } = {},
 ) {
   const q = normalizeQuality(quality);
-  const base = QUALITY_PROFILES[q];
+  const isLowMem = lowMem === true || (profile !== undefined && parseProfileSetting(profile, false).lowMem);
+  const capKbps = parseMaxBitrateKbps(maxBitrateKbps).maxBitrateKbps;
+  const base = isLowMem ? LITE_QUALITY_PROFILES[q] : QUALITY_PROFILES[q];
   const w = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
   const h = Math.max(16, Math.round(Number(height) || DEFAULT_HEIGHT));
   const pixels = w * h;
@@ -226,8 +276,17 @@ export function resolveH264EncodingSpec(
   let bufsize = base.bufsize;
   let preset = base.preset;
   let threads = null;
+  let bitrateKbps = parseKbps(base.bitrate);
   let maxrateKbps = parseKbps(base.maxrate);
-  if (ratio > 1) {
+  let bufsizeKbps = parseKbps(base.bufsize);
+
+  if (isLowMem) {
+    preset = "ultrafast";
+    if (ratio > 1 || rate > H264_DEFAULT_FPS) {
+      const threadCap = rate >= 60 && effCpus >= 16 ? 8 : rate >= 30 && effCpus >= 8 ? 6 : 4;
+      threads = Math.max(2, Math.min(threadCap, Math.floor(effCpus / 2)));
+    }
+  } else if (ratio > 1) {
     const hi = HIGH_RES_H264_TUNING[q];
     const factor = Math.sqrt(ratio);
     const fpsCapMult = rate > H264_DEFAULT_FPS ? Math.min(1.5, fpsScale) : 1;
@@ -236,24 +295,42 @@ export function resolveH264EncodingSpec(
     const bK = Math.min(maxBK, scaleKbps(hi.baseBitrateKbps, factor * fpsScale));
     const mK = Math.min(maxMK, scaleKbps(hi.baseMaxrateKbps, factor * fpsScale));
     const bufK = scaleKbps(mK, 0.5);
+    bitrateKbps = bK;
+    maxrateKbps = mK;
+    bufsizeKbps = bufK;
     bitrate = `${bK}k`;
     maxrate = `${mK}k`;
     bufsize = `${bufK}k`;
     preset = "ultrafast";
     const threadCap = rate >= 60 && effCpus >= 16 ? 8 : rate >= 30 && effCpus >= 8 ? 6 : 4;
     threads = Math.max(2, Math.min(threadCap, Math.floor(effCpus / 2)));
-    maxrateKbps = mK;
   } else if (rate > H264_DEFAULT_FPS) {
     const bK = scaleKbps(parseKbps(base.bitrate), fpsScale);
     const mK = scaleKbps(parseKbps(base.maxrate), fpsScale);
     const bufK = scaleKbps(mK, 0.5);
+    bitrateKbps = bK;
+    maxrateKbps = mK;
+    bufsizeKbps = bufK;
     bitrate = `${bK}k`;
     maxrate = `${mK}k`;
     bufsize = `${bufK}k`;
     preset = rate >= 60 ? "ultrafast" : base.preset;
     const threadCap = rate >= 60 && effCpus >= 16 ? 8 : rate >= 30 && effCpus >= 8 ? 6 : 4;
     threads = Math.max(2, Math.min(threadCap, Math.floor(effCpus / 2)));
-    maxrateKbps = mK;
+  }
+
+  if (capKbps > 0) {
+    const nextMax = Math.min(maxrateKbps, capKbps);
+    const capBit = Math.max(200, Math.round(capKbps * 0.75));
+    const nextBit = Math.min(bitrateKbps, capBit, nextMax);
+    const capBuf = Math.max(200, Math.round(capKbps * 0.5));
+    const nextBuf = Math.min(bufsizeKbps, capBuf, nextMax);
+    maxrateKbps = nextMax;
+    bitrateKbps = nextBit;
+    bufsizeKbps = nextBuf;
+    bitrate = `${nextBit}k`;
+    maxrate = `${nextMax}k`;
+    bufsize = `${nextBuf}k`;
   }
 
   const gop = rate > H264_DEFAULT_FPS ? Math.max(H264_GOP_FRAMES, Math.round(rate * 5)) : H264_GOP_FRAMES;
@@ -296,8 +373,9 @@ export function avcCodecForQuality(
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   fps = H264_DEFAULT_FPS,
+  opts = {},
 ) {
-  return resolveH264EncodingSpec(quality, width, height, fps).avcCodec;
+  return resolveH264EncodingSpec(quality, width, height, fps, opts).avcCodec;
 }
 
 export function detectStillFormat(buf) {
@@ -330,16 +408,19 @@ export function buildH264Args(display, width, height, quality = "hd", fps = H264
   ];
 }
 
-export function buildJpegArgs(display, width, height, quality = "hd") {
-  const spec = QUALITY_PROFILES[normalizeQuality(quality)];
+export function buildJpegArgs(display, width, height, quality = "hd", opts = {}) {
+  const isLowMem = Boolean(opts?.lowMem) || (opts?.profile !== undefined && parseProfileSetting(opts.profile, false).lowMem);
+  const q = normalizeQuality(quality);
+  const spec = isLowMem ? LITE_QUALITY_PROFILES[q] : QUALITY_PROFILES[q];
+  const fps = opts?.fps ? Math.max(1, Math.round(Number(opts.fps))) : (isLowMem ? MJPEG_LITE_FPS : MJPEG_DEFAULT_FPS);
   return [
     "-hide_banner", "-loglevel", "error",
-    "-f", "x11grab", "-framerate", "12", "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
+    "-f", "x11grab", "-framerate", String(fps), "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
     "-an", "-c:v", "mjpeg", "-q:v", spec.mjpegQv, "-f", "image2pipe", "pipe:1",
   ];
 }
 
-export function buildStillArgs(display, width, height, format = "jpeg") {
+export function buildStillArgs(display, width, height, format = "jpeg", opts = {}) {
   if (String(format || "jpeg").toLowerCase() === "png") {
     return [
       "-hide_banner", "-loglevel", "error",
@@ -348,10 +429,16 @@ export function buildStillArgs(display, width, height, format = "jpeg") {
       "-f", "image2pipe", "pipe:1",
     ];
   }
+  const qv =
+    opts?.jpegQv !== undefined && opts?.jpegQv !== null
+      ? String(opts.jpegQv)
+      : shouldSkipStillPng(opts)
+        ? "3"
+        : "1";
   return [
     "-hide_banner", "-loglevel", "error",
     "-f", "x11grab", "-video_size", `${width}x${height}`, "-draw_mouse", "1", "-i", display,
-    "-vframes", "1", "-pix_fmt", "yuvj444p", "-q:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    "-vframes", "1", "-pix_fmt", "yuvj444p", "-q:v", qv, "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
   ];
 }
 
@@ -522,6 +609,7 @@ export function createStreamHub({
   cpuCount = null,
   lowMem = undefined,
   profile = undefined,
+  maxBitrateKbps = undefined,
   fpsMode = undefined,
   resolutionSwitchable = false,
   availableResolutions = PRESET_RESOLUTIONS,
@@ -542,6 +630,17 @@ export function createStreamHub({
     lowMem !== undefined ? lowMem : (childEnv?.CLOUDDIVE_LOW_MEM ?? childEnv?.DESK_LOW_MEM),
   );
   const effectiveLowMem = resolvedProfile.lowMem;
+  const effectiveMaxBitrateKbps = parseMaxBitrateKbps(
+    maxBitrateKbps !== undefined
+      ? maxBitrateKbps
+      : (childEnv?.CLOUDDIVE_MAX_BITRATE_KBPS ?? childEnv?.DESK_MAX_BITRATE_KBPS),
+  ).maxBitrateKbps;
+  const skipStillPng = shouldSkipStillPng({
+    lowMem: effectiveLowMem,
+    maxBitrateKbps: effectiveMaxBitrateKbps,
+  });
+  const stillJpegQv = skipStillPng ? 3 : 1;
+  const mjpegFps = effectiveLowMem ? MJPEG_LITE_FPS : MJPEG_DEFAULT_FPS;
   let hubFpsMode = normalizeFpsMode(
     fpsMode !== undefined ? fpsMode : (childEnv?.CLOUDDIVE_FPS_MODE ?? childEnv?.CLOUDDIVE_FPS ?? "auto"),
   );
@@ -612,6 +711,7 @@ export function createStreamHub({
   }
 
   function preferredStillFormat(quality) {
+    if (skipStillPng) return "jpeg";
     return normalizeQuality(quality) === "sd" ? "jpeg" : (caps.hasPng ? "png" : "jpeg");
   }
 
@@ -645,12 +745,16 @@ export function createStreamHub({
       resolution: `${curWidth}x${curHeight}`,
       resolutionSwitchable: isSwitchable(),
       availableResolutions: [...availableResolutions],
-      fps: client.codec === "h264" ? activeH264Fps : MJPEG_DEFAULT_FPS,
+      fps: client.codec === "h264" ? activeH264Fps : mjpegFps,
       fpsMode: hubFpsMode,
       autoFps,
       cpuCount: effectiveCpuCount,
       availableFpsModes: [...AVAILABLE_FPS_MODES],
-      avcCodec: avcCodecForQuality(effectiveQuality, curWidth, curHeight, activeH264Fps),
+      avcCodec: avcCodecForQuality(effectiveQuality, curWidth, curHeight, activeH264Fps, {
+        cpuCount: effectiveCpuCount,
+        lowMem: effectiveLowMem,
+        maxBitrateKbps: effectiveMaxBitrateKbps,
+      }),
       stillProtocol: STILL_PROTOCOL_VERSION,
       stillFormat: preferredStillFormat(client.quality),
       motionEpoch,
@@ -661,7 +765,15 @@ export function createStreamHub({
 
   function sendBinary(client, frameType, payload, ts = Date.now()) {
     if (client.closed || client.socket.destroyed) return;
-    if (frameType === FRAME_H264_DELTA && client.socket.writableLength > MAX_SOCKET_BACKLOG) {
+    const backlogLimit = resolveSocketBacklogLimit({
+      codec: client.codec,
+      lowMem: effectiveLowMem,
+      maxBitrateKbps: effectiveMaxBitrateKbps,
+    });
+    if (frameType === FRAME_MOTION_JPEG && client.socket.writableLength > backlogLimit) {
+      return;
+    }
+    if (frameType === FRAME_H264_DELTA && client.socket.writableLength > backlogLimit) {
       client.needsKeyframe = true;
       return;
     }
@@ -690,7 +802,7 @@ export function createStreamHub({
           customProducerFactory.captureStill({
             format: fmt,
             pixFmt: fmt === "png" ? "rgb24" : "yuvj444p",
-            quality: 1,
+            quality: fmt === "png" ? 1 : stillJpegQv,
             width: curWidth,
             height: curHeight,
           }),
@@ -699,7 +811,7 @@ export function createStreamHub({
         .catch(() => null);
     }
     return new Promise((resolveCapture) => {
-      const args = buildStillArgs(display, curWidth, curHeight, fmt);
+      const args = buildStillArgs(display, curWidth, curHeight, fmt, { jpegQv: stillJpegQv });
       const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
       const p = spawn(wrapped.command, wrapped.args, {
         env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
@@ -951,7 +1063,11 @@ export function createStreamHub({
       if (gen !== h264Gen) return;
       onH264Au(au);
     });
-    const args = buildH264Args(display, curWidth, curHeight, wantQuality, wantFps, { cpuCount: effectiveCpuCount });
+    const args = buildH264Args(display, curWidth, curHeight, wantQuality, wantFps, {
+      cpuCount: effectiveCpuCount,
+      lowMem: effectiveLowMem,
+      maxBitrateKbps: effectiveMaxBitrateKbps,
+    });
     const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
     const proc = spawn(wrapped.command, wrapped.args, {
       env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
@@ -1009,6 +1125,7 @@ export function createStreamHub({
           onJpegFrame(jpg);
         },
         quality: wantQuality,
+        fps: mjpegFps,
         width: curWidth,
         height: curHeight,
       });
@@ -1018,7 +1135,7 @@ export function createStreamHub({
       if (gen !== jpegGen) return;
       onJpegFrame(jpg);
     });
-    const args = buildJpegArgs(display, curWidth, curHeight, wantQuality);
+    const args = buildJpegArgs(display, curWidth, curHeight, wantQuality, { lowMem: effectiveLowMem, fps: mjpegFps });
     const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
     const proc = spawn(wrapped.command, wrapped.args, {
       env: { ...childEnv, DISPLAY: display, ...wrapped.envOverrides },
@@ -1305,6 +1422,8 @@ export function createStreamHub({
       fps: activeFps,
       fpsMode: hubFpsMode,
       autoFps,
+      mjpegFps,
+      maxBitrateKbps: effectiveMaxBitrateKbps,
       cpuCount: effectiveCpuCount,
       availableFpsModes: [...AVAILABLE_FPS_MODES],
       clients: clients.size,

@@ -3355,6 +3355,18 @@ class GitHubBackend:
         return {"backend": "github", "sn": target_name, "codespaceName": target_name, "http": st, "status": info}
 
 
+def _join_viewer_url(base_url, viewer_path):
+    base = str(base_url or "").rstrip("/")
+    vpath = str(viewer_path or "")
+    if not base or not vpath:
+        return ""
+    parsed = urllib.parse.urlsplit(base)
+    base_path = parsed.path.rstrip("/")
+    if base_path and (vpath == base_path or vpath.startswith(base_path + "/")):
+        return f"{parsed.scheme}://{parsed.netloc}{vpath}"
+    return base + vpath
+
+
 class DockerBackend:
     name = "docker"
 
@@ -3468,7 +3480,7 @@ class DockerBackend:
 
         viewer_url = ""
         if tst == 200 and isinstance(ticket_data, dict) and ticket_data.get("viewerPath"):
-            viewer_url = base_url + ticket_data["viewerPath"]
+            viewer_url = _join_viewer_url(base_url, ticket_data["viewerPath"])
 
         return {
             "ok": True,
@@ -11345,7 +11357,7 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
                     base_url = str(cached["base_url"]).rstrip("/")
                     viewer_url = ""
                     if tst == 200 and isinstance(ticket_data, dict) and ticket_data.get("viewerPath"):
-                        viewer_url = base_url + ticket_data["viewerPath"]
+                        viewer_url = _join_viewer_url(base_url, ticket_data["viewerPath"])
                     backend_name = normalize_backend(cached.get("backend") or cfg.get("CLOUDDIVE_BACKEND"))
                     fast_res = {
                         "ok": True,
@@ -12198,7 +12210,7 @@ def op_viewer(cfg, *, embed=False, mode=None, active=None):
     if extra:
         sep = "&" if "?" in viewer_path else "?"
         viewer_path = viewer_path + sep + "&".join(extra)
-    viewer_url = active["base_url"] + viewer_path
+    viewer_url = _join_viewer_url(active["base_url"], viewer_path)
     data["viewerPath"] = viewer_path
     data["viewerUrl"] = viewer_url
     return data

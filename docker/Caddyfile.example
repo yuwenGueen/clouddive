@@ -1,9 +1,14 @@
-# Minimal Caddy v2 reverse proxy for standalone CloudDive with automatic HTTPS.
-# 1. Replace `desk.example.com` with your domain pointing to this server.
-# 2. Ensure ports 80 and 443 are open in your firewall / security group.
-# 3. Run: caddy run --config docker/Caddyfile.example
-#    (Caddy automatically obtains Let's Encrypt TLS certs and proxies WebSocket + SSE.)
+# Caddy v2 reverse proxy templates for standalone CloudDive (automatic HTTPS + WebSocket + SSE).
+# Why HTTPS matters: browsers unlock WebCodecs H.264 only on HTTPS / localhost (using ~1.8–2.4 Mbps
+# in `lite` mode instead of plain-HTTP MJPEG fallback).
+#
+# Container flags when running behind Caddy:
+#   Option 1 (subdomain):  -e CLOUDDIVE_TRUST_PROXY=1
+#   Option 2 (subpath):    -e CLOUDDIVE_TRUST_PROXY=1 -e CLOUDDIVE_BASE_PATH=/clouddive
 
+# ==============================================================================
+# Option 1: Dedicated subdomain (RECOMMENDED — strongest Same-Origin isolation)
+# ==============================================================================
 desk.example.com {
 	encode zstd gzip
 
@@ -12,5 +17,33 @@ desk.example.com {
 		flush_interval -1
 		header_up X-Forwarded-Proto {scheme}
 		header_up X-Forwarded-Host {host}
+		# Overwrite any client-spoofed X-Real-IP with the real TCP peer
+		header_up X-Real-IP {remote_host}
 	}
 }
+
+# ==============================================================================
+# Option 2: Same-domain subpath (/clouddive/) — share one domain with other apps
+# ==============================================================================
+# Security note (Same-Origin Policy):
+#   Apps on the same origin share browser SOP boundaries. Only mount CloudDive on
+#   a subpath alongside trusted apps; CloudDive automatically narrows its session
+#   cookie to `Path=/clouddive`, and a dedicated subdomain (Option 1) is always safer.
+#
+# Start container with:
+#   -e CLOUDDIVE_BASE_PATH=/clouddive -e CLOUDDIVE_TRUST_PROXY=1
+#
+# example.com {
+# 	encode zstd gzip
+#
+# 	redir /clouddive /clouddive/ 302
+# 	# Both `handle /clouddive/*` (preserve prefix) and `handle_path /clouddive/*` (strip prefix) work.
+# 	handle /clouddive/* {
+# 		reverse_proxy 127.0.0.1:18866 {
+# 			flush_interval -1
+# 			header_up X-Forwarded-Proto {scheme}
+# 			header_up X-Forwarded-Host {host}
+# 			header_up X-Real-IP {remote_host}
+# 		}
+# 	}
+# }

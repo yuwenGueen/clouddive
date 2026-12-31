@@ -31,8 +31,14 @@ services:
       CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:-}"
       # Leave blank to auto-detect (<=4C or <6GiB -> lite, else standard), or pin standard|lite:
       CLOUDDIVE_PROFILE: "${CLOUDDIVE_PROFILE:-}"
+      # Optional H.264 bitrate cap in kbps (0 = auto; valid 400..50000, e.g. 2400 for 3-6Mbps VPS):
+      CLOUDDIVE_MAX_BITRATE_KBPS: "${CLOUDDIVE_MAX_BITRATE_KBPS:-0}"
       CLOUDDIVE_DESKTOP_SLEEP_MS: "${CLOUDDIVE_DESKTOP_SLEEP_MS:-30m}"
       CLOUDDIVE_IDLE_TIMEOUT_MS: "${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
+      # Reverse proxy / subpath security (enable CLOUDDIVE_TRUST_PROXY=1 behind Caddy/Nginx):
+      CLOUDDIVE_TRUST_PROXY: "${CLOUDDIVE_TRUST_PROXY:-0}"
+      CLOUDDIVE_BASE_PATH: "${CLOUDDIVE_BASE_PATH:-}"
+      CLOUDDIVE_EMBED_ALLOWED_ORIGINS: "${CLOUDDIVE_EMBED_ALLOWED_ORIGINS:-}"
       # Leave empty to follow CLOUDDIVE_PROFILE (standard=1920x1080, lite=1280x800), or pin e.g. 1920x1080:
       CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-}"
       CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-auto}"

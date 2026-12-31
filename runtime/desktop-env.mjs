@@ -47,6 +47,10 @@ const MAX_START_URL_LENGTH = 2048;
 export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_DESKTOP_SLEEP_MS = 0;
 export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
+export const MIN_MAX_BITRATE_KBPS = 400;
+export const MAX_MAX_BITRATE_KBPS = 50_000;
+const BASE_PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
+const BASE_PATH_FORBIDDEN_RE = /[\s\x00-\x1f\x7f\\?#:]/;
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i;
 const DURATION_MULTIPLIERS = Object.freeze({
   ms: 1,
@@ -140,6 +144,245 @@ export function parseDesktopSleepSetting(raw, fallbackMs = DEFAULT_DESKTOP_SLEEP
 export function resolveDesktopSleepMs(env = process.env, fallbackMs = DEFAULT_DESKTOP_SLEEP_MS) {
   const src = env || {};
   return parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS, fallbackMs).desktopSleepMs;
+}
+
+export function parseMaxBitrateKbps(raw) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { maxBitrateKbps: 0, valid: true, warning: null };
+  }
+  if (typeof raw === "number") {
+    if (raw === 0) return { maxBitrateKbps: 0, valid: true, warning: null };
+    if (Number.isInteger(raw) && raw >= MIN_MAX_BITRATE_KBPS && raw <= MAX_MAX_BITRATE_KBPS) {
+      return { maxBitrateKbps: raw, valid: true, warning: null };
+    }
+    return {
+      maxBitrateKbps: 0,
+      valid: false,
+      warning: `Invalid CLOUDDIVE_MAX_BITRATE_KBPS value (use 0 or integer ${MIN_MAX_BITRATE_KBPS}..${MAX_MAX_BITRATE_KBPS}); defaulting to auto.`,
+    };
+  }
+  const trimmed = String(raw).trim().toLowerCase();
+  if (!trimmed || trimmed === "0" || trimmed === "auto" || trimmed === "off" || trimmed === "none") {
+    return { maxBitrateKbps: 0, valid: true, warning: null };
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isSafeInteger(n) && n >= MIN_MAX_BITRATE_KBPS && n <= MAX_MAX_BITRATE_KBPS) {
+      return { maxBitrateKbps: n, valid: true, warning: null };
+    }
+  }
+  return {
+    maxBitrateKbps: 0,
+    valid: false,
+    warning: `Invalid CLOUDDIVE_MAX_BITRATE_KBPS value (use 0 or integer ${MIN_MAX_BITRATE_KBPS}..${MAX_MAX_BITRATE_KBPS}); defaulting to auto.`,
+  };
+}
+
+export function parseTrustProxySetting(raw) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { enabled: false, mode: "off", hops: 0, trustPrivate: false, valid: true, warning: null };
+  }
+  if (raw === true) {
+    return { enabled: true, mode: "private", hops: 1, trustPrivate: true, valid: true, warning: null };
+  }
+  if (typeof raw === "number") {
+    if (raw === 0) {
+      return { enabled: false, mode: "off", hops: 0, trustPrivate: false, valid: true, warning: null };
+    }
+    if (Number.isInteger(raw) && raw >= 1 && raw <= 5) {
+      return { enabled: true, mode: `hops:${raw}`, hops: raw, trustPrivate: true, valid: true, warning: null };
+    }
+    return {
+      enabled: false,
+      mode: "off",
+      hops: 0,
+      trustPrivate: false,
+      valid: false,
+      warning: "Invalid CLOUDDIVE_TRUST_PROXY value (use 0, 1..5, true, loopback, or private); defaulting to disabled.",
+    };
+  }
+  const norm = String(raw).trim().toLowerCase();
+  if (!norm || FALSY_VALUES.has(norm)) {
+    return { enabled: false, mode: "off", hops: 0, trustPrivate: false, valid: true, warning: null };
+  }
+  if (norm === "loopback") {
+    return { enabled: true, mode: "loopback", hops: 1, trustPrivate: false, valid: true, warning: null };
+  }
+  if (norm === "private" || norm === "true" || norm === "yes" || norm === "on") {
+    return { enabled: true, mode: "private", hops: 1, trustPrivate: true, valid: true, warning: null };
+  }
+  if (/^[1-5]$/.test(norm)) {
+    const hops = Number(norm);
+    return { enabled: true, mode: `hops:${hops}`, hops, trustPrivate: true, valid: true, warning: null };
+  }
+  return {
+    enabled: false,
+    mode: "off",
+    hops: 0,
+    trustPrivate: false,
+    valid: false,
+    warning: "Invalid CLOUDDIVE_TRUST_PROXY value (use 0, 1..5, true, loopback, or private); defaulting to disabled.",
+  };
+}
+
+export function normalizeIpAddress(raw) {
+  let s = String(raw ?? "").trim();
+  if (!s) return "";
+  const pctIdx = s.indexOf("%");
+  if (pctIdx > 0) s = s.slice(0, pctIdx);
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  const lower = s.toLowerCase();
+  if (lower.startsWith("::ffff:")) {
+    const v4 = lower.slice(7);
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(v4)) return v4;
+  }
+  return lower;
+}
+
+function parseIpv4Octets(ip) {
+  const parts = String(ip || "").split(".");
+  if (parts.length !== 4) return null;
+  const nums = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+export function isLoopbackIp(raw) {
+  const ip = normalizeIpAddress(raw);
+  if (!ip) return false;
+  if (ip === "::1" || ip === "0:0:0:0:0:0:0:1") return true;
+  const octets = parseIpv4Octets(ip);
+  return Boolean(octets && octets[0] === 127);
+}
+
+export function isPrivateOrLoopbackIp(raw) {
+  const ip = normalizeIpAddress(raw);
+  if (!ip) return false;
+  if (isLoopbackIp(ip)) return true;
+  const octets = parseIpv4Octets(ip);
+  if (octets) {
+    if (octets[0] === 10) return true;
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
+    if (octets[0] === 192 && octets[1] === 168) return true;
+    return false;
+  }
+  // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
+  if (/^f[cd][0-9a-f]{2}:/.test(ip) || /^fe[89ab][0-9a-f]:/.test(ip)) return true;
+  return false;
+}
+
+export function isTrustedProxyPeer(remoteAddress, trustProxy) {
+  if (!trustProxy || !trustProxy.enabled) return false;
+  return trustProxy.trustPrivate ? isPrivateOrLoopbackIp(remoteAddress) : isLoopbackIp(remoteAddress);
+}
+
+export function extractClientIp(req, trustProxy) {
+  const peerRaw = String(req?.socket?.remoteAddress || "unknown").trim();
+  const peer = normalizeIpAddress(peerRaw) || "unknown";
+  if (!isTrustedProxyPeer(peerRaw, trustProxy)) {
+    return peer.slice(0, 128);
+  }
+  const rawXff = req?.headers?.["x-forwarded-for"];
+  const xffText = Array.isArray(rawXff) ? rawXff.join(",") : String(rawXff || "");
+  const xffParts = xffText
+    .split(",")
+    .map((part) => normalizeIpAddress(part))
+    .filter(Boolean);
+  if (xffParts.length > 0) {
+    const hops = Math.max(1, Number(trustProxy.hops) || 1);
+    const idx = Math.max(0, xffParts.length - hops);
+    return xffParts[idx].slice(0, 128);
+  }
+  const rawXri = req?.headers?.["x-real-ip"];
+  const xri = normalizeIpAddress(Array.isArray(rawXri) ? rawXri[0] : rawXri);
+  if (xri) return xri.slice(0, 128);
+  return peer.slice(0, 128);
+}
+
+export function parseEmbedAllowedOrigins(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    return { origins: [], valid: true, warning: null };
+  }
+  const origins = [];
+  const seen = new Set();
+  const invalidEntries = [];
+  for (const part of text.split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    let parsed = null;
+    try {
+      parsed = new URL(item);
+    } catch {
+      invalidEntries.push(item.slice(0, 48));
+      continue;
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      (parsed.pathname && parsed.pathname !== "/")
+    ) {
+      invalidEntries.push(item.slice(0, 48));
+      continue;
+    }
+    const norm = parsed.origin.toLowerCase();
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      origins.push(norm);
+    }
+  }
+  return {
+    origins,
+    valid: invalidEntries.length === 0,
+    warning:
+      invalidEntries.length > 0
+        ? "Ignored invalid entry in CLOUDDIVE_EMBED_ALLOWED_ORIGINS (must be comma-separated https:// origins with no path or query)."
+        : null,
+  };
+}
+
+export function parseBasePath(raw) {
+  if (raw === undefined || raw === null) {
+    return { basePath: "", valid: true, warning: null };
+  }
+  const original = String(raw);
+  const val = original.trim();
+  if (!val || val === "/") {
+    return { basePath: "", valid: true, warning: null };
+  }
+  const invalid = (reason) => ({
+    basePath: "",
+    valid: false,
+    warning: `Invalid CLOUDDIVE_BASE_PATH (${reason}); defaulting to root '/'.`,
+  });
+  if (val.length > 256 || BASE_PATH_FORBIDDEN_RE.test(val) || val.includes("//")) {
+    return invalid("contains forbidden characters, protocol, whitespace, or double slashes");
+  }
+  const withoutLeading = val.startsWith("/") ? val.slice(1) : val;
+  const withoutTrailing = withoutLeading.endsWith("/") ? withoutLeading.slice(0, -1) : withoutLeading;
+  if (!withoutTrailing) {
+    return { basePath: "", valid: true, warning: null };
+  }
+  const segments = withoutTrailing.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === ".." || !BASE_PATH_SEGMENT_RE.test(seg)) {
+      return invalid("contains empty, dot, or invalid path segment");
+    }
+  }
+  return {
+    basePath: `/${segments.join("/")}`,
+    valid: true,
+    warning: null,
+  };
 }
 
 export function redactStartUrl(raw) {
@@ -707,6 +950,10 @@ export function resolveDesktopEnv(env = process.env) {
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
   const profileInfo = parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
   const desktopSleepInfo = parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS);
+  const maxBitrateInfo = parseMaxBitrateKbps(src.CLOUDDIVE_MAX_BITRATE_KBPS);
+  const trustProxyInfo = parseTrustProxySetting(src.CLOUDDIVE_TRUST_PROXY);
+  const embedOriginsInfo = parseEmbedAllowedOrigins(src.CLOUDDIVE_EMBED_ALLOWED_ORIGINS);
+  const basePathInfo = parseBasePath(src.CLOUDDIVE_BASE_PATH);
   const autoOverlayInfo = parseAutoOverlaySetting(src.CLOUDDIVE_AUTO_OVERLAY);
   const hideDock = parseHideDockFlag(src.CLOUDDIVE_HIDE_DOCK);
   const displayBackendInfo = parseDisplayBackend(src.CLOUDDIVE_DISPLAY_BACKEND);
@@ -729,7 +976,20 @@ export function resolveDesktopEnv(env = process.env) {
   const idleTimeoutMs = resolveIdleTimeoutMs(src);
 
   const warnings = [...privilegeSpec.warnings];
-  for (const item of [profileInfo, desktopSleepInfo, autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo, startUrlInfo]) {
+  for (const item of [
+    profileInfo,
+    desktopSleepInfo,
+    maxBitrateInfo,
+    trustProxyInfo,
+    embedOriginsInfo,
+    basePathInfo,
+    autoOverlayInfo,
+    displayBackendInfo,
+    tzInfo,
+    langInfo,
+    proxyInfo,
+    startUrlInfo,
+  ]) {
     if (item.warning) warnings.push(item.warning);
   }
 
@@ -765,6 +1025,10 @@ export function resolveDesktopEnv(env = process.env) {
     profile: profileInfo.profile,
     lowMem: profileInfo.lowMem,
     desktopSleepMs: desktopSleepInfo.desktopSleepMs,
+    maxBitrateKbps: maxBitrateInfo.maxBitrateKbps,
+    trustProxy: trustProxyInfo,
+    embedAllowedOrigins: embedOriginsInfo.origins,
+    basePath: basePathInfo.basePath,
     autoOverlay: autoOverlayInfo.enabled,
     hideDock,
     displayBackend: displayBackendInfo.backend,
@@ -804,6 +1068,8 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     ephemeral: Boolean(resolved.ephemeral),
     profile: resolved.profile || "standard",
     lowMem: Boolean(resolved.lowMem),
+    maxBitrateKbps: Number(resolved.maxBitrateKbps) || 0,
+    basePath: resolved.basePath || "",
     autoOverlay: Boolean(resolved.autoOverlay),
     hideDock: Boolean(resolved.hideDock),
     dropPrivileges: Boolean(resolved.dropPrivileges),
@@ -930,6 +1196,8 @@ function runCli(argv) {
       ["DESK_PROFILE", resolved.profile || "standard"],
       ["DESK_LOW_MEM", resolved.lowMem ? "1" : "0"],
       ["DESK_SLEEP_MS", String(resolved.desktopSleepMs || 0)],
+      ["DESK_MAX_BITRATE_KBPS", String(resolved.maxBitrateKbps || 0)],
+      ["DESK_BASE_PATH", resolved.basePath || ""],
       ["DESK_HIDE_DOCK", resolved.hideDock ? "1" : "0"],
       ["DESK_DISPLAY_BACKEND", resolved.displayBackend],
       ["DESK_AUDIO_ENABLED", resolved.audioEnabled ? "1" : "0"],

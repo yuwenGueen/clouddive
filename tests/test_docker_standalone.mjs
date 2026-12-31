@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,14 +19,40 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 import {
+  extractClientIp,
+  isLoopbackIp,
+  isPrivateOrLoopbackIp,
+  parseBasePath,
   parseDesktopSleepSetting,
+  parseEmbedAllowedOrigins,
+  parseMaxBitrateKbps,
   parseProfileSetting,
+  parseTrustProxySetting,
   resolveDesktopEnv,
   resolveDesktopSleepMs,
   toPublicDesktopEnvMeta,
 } from "../runtime/desktop-env.mjs";
 import { parseResolutionSpec } from "../runtime/resolution.mjs";
-import { createStreamHub, resolveAdaptiveH264Fps, resolveEffectiveH264Fps } from "../runtime/stream.mjs";
+import {
+  FRAME_H264_DELTA,
+  FRAME_H264_KEY,
+  FRAME_MOTION_JPEG,
+  LITE_QUALITY_PROFILES,
+  LITE_SOCKET_BACKLOG,
+  MAX_SOCKET_BACKLOG,
+  MJPEG_DEFAULT_FPS,
+  MJPEG_LITE_FPS,
+  buildH264Args,
+  buildJpegArgs,
+  buildStillArgs,
+  createStreamHub,
+  decodeWsFrames,
+  resolveAdaptiveH264Fps,
+  resolveEffectiveH264Fps,
+  resolveH264EncodingSpec,
+  resolveSocketBacklogLimit,
+  shouldSkipStillPng,
+} from "../runtime/stream.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RUNTIME_DIR = join(ROOT, "runtime");
@@ -814,4 +841,605 @@ echo $! > "${fgState}/server.pid"
   const exitCode = await new Promise((resolve) => fgChild.once("exit", (c) => resolve(c)));
   assert.equal(exitCode, 0);
   assert.equal(existsSync(sigFlag), true, "entrypoint must forward SIGTERM cleanly to server.pid");
+});
+
+test("low-bandwidth VPS streaming: lite H.264 curve, CLOUDDIVE_MAX_BITRATE_KBPS cap, compact JPEG still, MJPEG 10fps & 192 KiB backpressure", async (t) => {
+  // 1. CLOUDDIVE_MAX_BITRATE_KBPS validation
+  assert.deepEqual(parseMaxBitrateKbps(undefined), { maxBitrateKbps: 0, valid: true, warning: null });
+  assert.deepEqual(parseMaxBitrateKbps("0"), { maxBitrateKbps: 0, valid: true, warning: null });
+  assert.deepEqual(parseMaxBitrateKbps("auto"), { maxBitrateKbps: 0, valid: true, warning: null });
+  assert.deepEqual(parseMaxBitrateKbps("2400"), { maxBitrateKbps: 2400, valid: true, warning: null });
+  assert.deepEqual(parseMaxBitrateKbps(400), { maxBitrateKbps: 400, valid: true, warning: null });
+  assert.deepEqual(parseMaxBitrateKbps(50000), { maxBitrateKbps: 50000, valid: true, warning: null });
+  for (const bad of ["399", "50001", "-100", "2400k", "12.5", "fast"]) {
+    const res = parseMaxBitrateKbps(bad);
+    assert.equal(res.valid, false, `Expected invalid bitrate for ${bad}`);
+    assert.equal(res.maxBitrateKbps, 0);
+    assert.match(res.warning, /CLOUDDIVE_MAX_BITRATE_KBPS/);
+  }
+
+  // 2. lite H.264 low-bandwidth curve (sd / hd / ultra, ultrafast, ITU-T H.264 Level compliant)
+  assert.equal(LITE_QUALITY_PROFILES.sd.mjpegQv, "10");
+  assert.equal(LITE_QUALITY_PROFILES.hd.mjpegQv, "7");
+  assert.equal(LITE_QUALITY_PROFILES.ultra.mjpegQv, "4");
+
+  const liteSd = resolveH264EncodingSpec("sd", 1280, 800, 20, { lowMem: true, cpuCount: 2 });
+  assert.equal(liteSd.bitrate, "900k");
+  assert.equal(liteSd.maxrate, "1200k");
+  assert.equal(liteSd.bufsize, "600k");
+  assert.equal(liteSd.preset, "ultrafast");
+  assert.equal(liteSd.level, "3.1");
+
+  const liteHd = resolveH264EncodingSpec("hd", 1280, 800, 20, { profile: "lite", cpuCount: 2 });
+  assert.equal(liteHd.bitrate, "1800k");
+  assert.equal(liteHd.maxrate, "2400k");
+  assert.equal(liteHd.bufsize, "1200k");
+  assert.equal(liteHd.preset, "ultrafast");
+  assert.equal(liteHd.level, "4.0");
+
+  const liteUltra = resolveH264EncodingSpec("ultra", 1920, 1080, 20, { profile: "lite", cpuCount: 2 });
+  assert.equal(liteUltra.bitrate, "3000k");
+  assert.equal(liteUltra.maxrate, "4000k");
+  assert.equal(liteUltra.bufsize, "2000k");
+  assert.equal(liteUltra.preset, "ultrafast");
+  assert.equal(liteUltra.level, "4.0");
+
+  // 3. CLOUDDIVE_MAX_BITRATE_KBPS caps both standard and lite cleanly (~75% bitrate, ~50% bufsize) & keeps Level compliant
+  const stdCapped = resolveH264EncodingSpec("hd", 1920, 1080, 20, { cpuCount: 4, maxBitrateKbps: 2000 });
+  assert.equal(stdCapped.maxrate, "2000k");
+  assert.equal(stdCapped.bitrate, "1500k");
+  assert.equal(stdCapped.bufsize, "1000k");
+  assert.equal(stdCapped.level, "4.0");
+
+  const liteCapped = resolveH264EncodingSpec("hd", 1920, 1200, 20, { lowMem: true, cpuCount: 2, maxBitrateKbps: 1600 });
+  assert.equal(liteCapped.maxrate, "1600k");
+  assert.equal(liteCapped.bitrate, "1200k");
+  assert.equal(liteCapped.bufsize, "800k");
+  assert.equal(liteCapped.level, "5.0"); // 1920x1200 still requires ITU-T H.264 Level 5.0
+
+  // SD under lite (1200k maxrate) is never inflated by a higher cap (2000k)
+  const liteSdWithHigherCap = resolveH264EncodingSpec("sd", 1280, 800, 20, { lowMem: true, maxBitrateKbps: 2000 });
+  assert.equal(liteSdWithHigherCap.maxrate, "1200k");
+  assert.equal(liteSdWithHigherCap.bitrate, "900k");
+  assert.equal(liteSdWithHigherCap.bufsize, "600k");
+
+  // buildH264Args passes capped values through to ffmpeg CLI
+  const cappedArgs = buildH264Args(":99", 1280, 800, "hd", 20, { lowMem: true, maxBitrateKbps: 1600 });
+  assert.equal(cappedArgs[cappedArgs.indexOf("-b:v") + 1], "1200k");
+  assert.equal(cappedArgs[cappedArgs.indexOf("-maxrate") + 1], "1600k");
+  assert.equal(cappedArgs[cappedArgs.indexOf("-bufsize") + 1], "800k");
+
+  // 4. Crisp still skips lossless PNG in lite or maxBitrateKbps <= 4000, using 4:4:4 JPEG -q:v 3
+  assert.equal(shouldSkipStillPng({ lowMem: false, maxBitrateKbps: 0 }), false);
+  assert.equal(shouldSkipStillPng({ lowMem: false, maxBitrateKbps: 4001 }), false);
+  assert.equal(shouldSkipStillPng({ lowMem: false, maxBitrateKbps: 4000 }), true);
+  assert.equal(shouldSkipStillPng({ lowMem: true, maxBitrateKbps: 0 }), true);
+
+  const stdStillArgs = buildStillArgs(":99", 1280, 800, "jpeg");
+  assert.equal(stdStillArgs[stdStillArgs.indexOf("-q:v") + 1], "1");
+  const liteStillArgs = buildStillArgs(":99", 1280, 800, "jpeg", { lowMem: true });
+  assert.equal(liteStillArgs[liteStillArgs.indexOf("-pix_fmt") + 1], "yuvj444p");
+  assert.equal(liteStillArgs[liteStillArgs.indexOf("-q:v") + 1], "3");
+
+  // 5. MJPEG lite defaults to 10fps & qv 10/7/4 while standard stays 12fps & 5/2/1
+  assert.equal(MJPEG_DEFAULT_FPS, 12);
+  assert.equal(MJPEG_LITE_FPS, 10);
+  const stdJpgHd = buildJpegArgs(":99", 1280, 800, "hd");
+  assert.equal(stdJpgHd[stdJpgHd.indexOf("-framerate") + 1], "12");
+  assert.equal(stdJpgHd[stdJpgHd.indexOf("-q:v") + 1], "2");
+  for (const [q, qv] of [["sd", "10"], ["hd", "7"], ["ultra", "4"]]) {
+    const args = buildJpegArgs(":99", 1280, 800, q, { lowMem: true });
+    assert.equal(args[args.indexOf("-framerate") + 1], "10");
+    assert.equal(args[args.indexOf("-q:v") + 1], qv);
+  }
+
+  // 6. Socket backpressure limit: 192 KiB (196608) for lite & MJPEG, 2 MiB for standard H.264
+  assert.equal(LITE_SOCKET_BACKLOG, 196608);
+  assert.equal(MAX_SOCKET_BACKLOG, 2 * 1024 * 1024);
+  assert.equal(resolveSocketBacklogLimit({ codec: "h264", lowMem: false, maxBitrateKbps: 0 }), MAX_SOCKET_BACKLOG);
+  assert.equal(resolveSocketBacklogLimit({ codec: "h264", lowMem: true }), LITE_SOCKET_BACKLOG);
+  assert.equal(resolveSocketBacklogLimit({ codec: "h264", lowMem: false, maxBitrateKbps: 2400 }), LITE_SOCKET_BACKLOG);
+  assert.equal(resolveSocketBacklogLimit({ codec: "jpeg", lowMem: false, maxBitrateKbps: 0 }), LITE_SOCKET_BACKLOG);
+
+  // 7. Live StreamHub verifies still format=jpeg (q=3, never PNG), MJPEG 10fps hello, and 192 KiB MJPEG frame drop
+  const stillRequests = [];
+  let emitJpeg = null;
+  const fakeJpg = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(160, 0xaa), Buffer.from([0xff, 0xd9])]);
+  const hub = createStreamHub({
+    width: 1280,
+    height: 800,
+    cpuCount: 2,
+    lowMem: true,
+    profile: "lite",
+    maxBitrateKbps: 2400,
+    capabilitiesOverride: { hasFfmpeg: true, hasH264: true, hasPng: true },
+    customProducerFactory: {
+      startJpeg({ onFrame }) {
+        emitJpeg = onFrame;
+        return { kill() {} };
+      },
+      captureStill(opts) {
+        stillRequests.push(opts);
+        return fakeJpg;
+      },
+    },
+  });
+  t.after(() => hub.shutdown());
+
+  // Fake socket with controllable writableLength to verify 192 KiB MJPEG backpressure drop
+  const writes = [];
+  let mockWritableLength = 0;
+  const fakeSock = {
+    destroyed: false,
+    get writableLength() {
+      return mockWritableLength;
+    },
+    setNoDelay() {},
+    write(chunk) {
+      writes.push(Buffer.from(chunk));
+      return true;
+    },
+    end() { this.destroyed = true; },
+    destroy() { this.destroyed = true; },
+    on() {},
+  };
+  await hub.handleUpgrade(
+    { url: "/viewer/stream?codec=jpeg&quality=hd", headers: { "sec-websocket-key": Buffer.from("lite-mjpeg-key12").toString("base64") } },
+    fakeSock,
+    Buffer.alloc(0),
+  );
+  // Decode hello frame
+  const wsPayload = Buffer.concat(writes.slice(1)); // skip HTTP 101 header
+  const { frames: initFrames } = decodeWsFrames(wsPayload);
+  const hello = JSON.parse(initFrames.find((f) => f.opcode === 0x01).payload.toString("utf8"));
+  assert.equal(hello.fps, 10);
+  assert.equal(hello.stillFormat, "jpeg", "lite mode must report stillFormat=jpeg (skipping PNG)");
+
+  // Emit MJPEG frame under backlog (0 bytes) -> delivered; emit over 192 KiB -> dropped!
+  const beforeNormal = writes.length;
+  emitJpeg(fakeJpg);
+  assert.ok(writes.length > beforeNormal, "MJPEG frame below 192 KiB backlog must be sent");
+
+  const beforeCongested = writes.length;
+  mockWritableLength = LITE_SOCKET_BACKLOG + 1;
+  emitJpeg(Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(161, 0xbb), Buffer.from([0xff, 0xd9])]));
+  assert.equal(writes.length, beforeCongested, "MJPEG frame above 192 KiB backlog must be dropped immediately");
+  mockWritableLength = 0;
+
+  // Wait for 350ms settle -> verify captureStill requested format="jpeg" with quality=3 (never png)
+  await new Promise((r) => setTimeout(r, 450));
+  assert.ok(stillRequests.length >= 1);
+  assert.equal(stillRequests[0].format, "jpeg");
+  assert.equal(stillRequests[0].pixFmt, "yuvj444p");
+  assert.equal(stillRequests[0].quality, 3);
+});
+
+test("public security: CLOUDDIVE_TRUST_PROXY anti-spoofing, login bucket cap, Docker SameSite=Lax & cross-site Origin 403", async (t) => {
+  // 1. Unit tests for parseTrustProxySetting, IP classifiers, right-side XFF extraction, and parseEmbedAllowedOrigins
+  assert.equal(parseTrustProxySetting(undefined).enabled, false);
+  assert.equal(parseTrustProxySetting("0").enabled, false);
+  assert.equal(parseTrustProxySetting("false").enabled, false);
+  assert.deepEqual(parseTrustProxySetting("loopback"), { enabled: true, mode: "loopback", hops: 1, trustPrivate: false, valid: true, warning: null });
+  assert.deepEqual(parseTrustProxySetting("private"), { enabled: true, mode: "private", hops: 1, trustPrivate: true, valid: true, warning: null });
+  assert.deepEqual(parseTrustProxySetting("2"), { enabled: true, mode: "hops:2", hops: 2, trustPrivate: true, valid: true, warning: null });
+  assert.equal(parseTrustProxySetting("6").valid, false);
+  assert.equal(parseTrustProxySetting("*").valid, false);
+
+  assert.equal(isLoopbackIp("::ffff:127.0.0.1"), true);
+  assert.equal(isLoopbackIp("::1"), true);
+  assert.equal(isLoopbackIp("10.0.0.5"), false);
+  assert.equal(isPrivateOrLoopbackIp("::ffff:172.18.0.2"), true);
+  assert.equal(isPrivateOrLoopbackIp("192.168.1.10"), true);
+  assert.equal(isPrivateOrLoopbackIp("203.0.113.5"), false);
+
+  // Disabled trustProxy: always uses socket peer, ignores XFF/X-Real-IP
+  const spoofReq = {
+    socket: { remoteAddress: "::ffff:198.51.100.9" },
+    headers: { "x-forwarded-for": "1.2.3.4, 203.0.113.50", "x-real-ip": "9.9.9.9" },
+  };
+  assert.equal(extractClientIp(spoofReq, parseTrustProxySetting("0")), "198.51.100.9");
+  // Enabled trustProxy but non-private TCP peer: still ignores XFF/X-Real-IP!
+  assert.equal(extractClientIp(spoofReq, parseTrustProxySetting("1")), "198.51.100.9");
+  // Enabled trustProxy (1 hop) from private/loopback proxy: takes RIGHTMOST entry (ignores spoofed leftmost!)
+  const proxied1 = {
+    socket: { remoteAddress: "::ffff:172.17.0.1" },
+    headers: { "x-forwarded-for": "1.2.3.4, 203.0.113.50" },
+  };
+  assert.equal(extractClientIp(proxied1, parseTrustProxySetting("1")), "203.0.113.50");
+  // Loopback-only mode rejects Docker bridge RFC1918 peer
+  assert.equal(extractClientIp(proxied1, parseTrustProxySetting("loopback")), "172.17.0.1");
+  // 2 hops extracts 2nd from right (real client behind CDN + Nginx)
+  const proxied2 = {
+    socket: { remoteAddress: "127.0.0.1" },
+    headers: { "x-forwarded-for": "1.2.3.4, 203.0.113.50, 198.51.100.7" },
+  };
+  assert.equal(extractClientIp(proxied2, parseTrustProxySetting("2")), "203.0.113.50");
+  // Fallback to X-Real-IP when XFF absent
+  const xriReq = { socket: { remoteAddress: "127.0.0.1" }, headers: { "x-real-ip": "203.0.113.77" } };
+  assert.equal(extractClientIp(xriReq, parseTrustProxySetting("1")), "203.0.113.77");
+
+  // Embed origins parser accepts only clean https:// origins
+  const eo = parseEmbedAllowedOrigins("https://App.Example.com/, http://insecure.com, https://ok.test:8443, https://bad.com/path");
+  assert.deepEqual(eo.origins, ["https://app.example.com", "https://ok.test:8443"]);
+  assert.equal(eo.valid, false);
+  assert.ok(eo.warning);
+
+  // 2. Live Docker server E2E with default CLOUDDIVE_TRUST_PROXY=0 (spoofed XFF MUST NOT bypass rate limit)
+  const tmp = makeTempDir(t, "cd-sec-");
+  const stateDir = join(tmp, "state");
+  const runDir = join(tmp, "run");
+  const workDir = join(tmp, "workspace");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(stateDir, "ready"), "");
+
+  const port = await getFreePort();
+  const apiToken = "docker-sec-token-0123456789abcdef";
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_RUN_DIR: runDir,
+      CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_API_TOKEN: apiToken,
+      CLOUDDIVE_BACKEND: "docker",
+      CLOUDDIVE_PROFILE: "lite",
+      CLOUDDIVE_MAX_BITRATE_KBPS: "2000",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_LOGIN_MAX_ATTEMPTS: "2",
+      CLOUDDIVE_LOGIN_WINDOW_MS: "60000",
+      CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+      CLOUDDIVE_AUDIO: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 40; i++) {
+    try {
+      if ((await fetch(`${base}/health`)).status === 200) break;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  // /health & /status expose maxBitrateKbps=2000 and trustProxy=false
+  const health = await fetch(`${base}/health`).then((r) => r.json());
+  assert.equal(health.maxBitrateKbps, 2000);
+  assert.equal(health.trustProxy, false);
+  const status = await fetch(`${base}/status`, { headers: { authorization: `Bearer ${apiToken}` } }).then((r) => r.json());
+  assert.equal(status.maxBitrateKbps, 2000);
+  assert.equal(status.trustProxy, false);
+
+  // Rotating spoofed X-Forwarded-For MUST still hit 429 on 3rd attempt (bound to socket 127.0.0.1!)
+  for (let i = 1; i <= 2; i++) {
+    const bad = await fetch(`${base}/viewer/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": `198.51.100.${i}` },
+      body: JSON.stringify({ token: "wrong-token-attempt" }),
+    });
+    assert.equal(bad.status, 401);
+  }
+  const blocked = await fetch(`${base}/viewer/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.99" },
+    body: JSON.stringify({ token: apiToken }),
+  });
+  assert.equal(blocked.status, 429, "Spoofed X-Forwarded-For must NOT bypass login rate limit when CLOUDDIVE_TRUST_PROXY=0");
+
+  // Docker HTTPS Cookie MUST be SameSite=Lax; Secure; HttpOnly (NOT SameSite=None!)
+  const ticketResp = await fetch(`${base}/viewer-ticket`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  const exHttps = await fetch(`${base}/?ticket=${encodeURIComponent(ticketResp.ticket)}`, {
+    redirect: "manual",
+    headers: { "x-forwarded-proto": "https" },
+  });
+  assert.equal(exHttps.status, 302);
+  const httpsCookie = exHttps.headers.get("set-cookie") || "";
+  assert.ok(httpsCookie.includes("SameSite=Lax; Secure"), `Docker HTTPS cookie must be SameSite=Lax; Secure: ${httpsCookie}`);
+  assert.ok(httpsCookie.includes("HttpOnly"));
+  assert.ok(!httpsCookie.includes("SameSite=None"));
+
+  const exHttp = await fetch(`${base}/?ticket=${encodeURIComponent(ticketResp.ticket)}`, { redirect: "manual" });
+  const httpCookie = exHttp.headers.get("set-cookie") || "";
+  assert.ok(httpCookie.includes("SameSite=Lax;"), httpCookie);
+  assert.ok(!httpCookie.includes("Secure"), httpCookie);
+  const cookiePair = httpCookie.split(";")[0];
+
+  // Cross-site Origin on Cookie-authenticated POST/DELETE MUST return 403
+  const csrfPost = await fetch(`${base}/viewer/control`, {
+    method: "POST",
+    headers: { cookie: cookiePair, origin: "https://evil.example", "content-type": "application/json" },
+    body: JSON.stringify({ control: "user" }),
+  });
+  assert.equal(csrfPost.status, 403);
+
+  const csrfNull = await fetch(`${base}/viewer/control`, {
+    method: "POST",
+    headers: { cookie: cookiePair, origin: "null", "content-type": "application/json" },
+    body: JSON.stringify({ control: "user" }),
+  });
+  assert.equal(csrfNull.status, 403);
+
+  // Even spoofing X-Forwarded-Host must NOT bypass Origin check when CLOUDDIVE_TRUST_PROXY=0
+  const csrfSpoofHost = await fetch(`${base}/viewer/control`, {
+    method: "POST",
+    headers: {
+      cookie: cookiePair,
+      origin: "https://evil.example",
+      "x-forwarded-host": "evil.example",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ control: "user" }),
+  });
+  assert.equal(csrfSpoofHost.status, 403);
+
+  // Same-origin Cookie POST succeeds (200)
+  const sameOriginPost = await fetch(`${base}/viewer/control`, {
+    method: "POST",
+    headers: { cookie: cookiePair, origin: `http://127.0.0.1:${port}`, "content-type": "application/json" },
+    body: JSON.stringify({ control: "user" }),
+  });
+  assert.equal(sameOriginPost.status, 200);
+
+  // Bearer POST succeeds regardless of Origin
+  const bearerPost = await fetch(`${base}/control`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiToken}`, origin: "https://cli-wrapper.example", "content-type": "application/json" },
+    body: JSON.stringify({ control: "agent" }),
+  });
+  assert.equal(bearerPost.status, 200);
+
+  // WebSocket upgrades reject cross-site Origin with HTTP 403 on ALL upgrade paths
+  async function rawWsUpgradeStatus(path, extraHeaders = "") {
+    return new Promise((resolveStatus, reject) => {
+      const sock = createConnection({ host: "127.0.0.1", port });
+      let head = "";
+      sock.on("error", reject);
+      sock.on("connect", () => {
+        const key = Buffer.from("ws-origin-test12").toString("base64");
+        sock.write(
+          `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: ${cookiePair}\r\n` +
+            `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n` +
+            `${extraHeaders}\r\n`,
+        );
+      });
+      sock.on("data", (d) => {
+        head += d.toString("latin1");
+        if (head.includes("\r\n\r\n")) {
+          const line = head.split("\r\n")[0];
+          sock.destroy();
+          resolveStatus(Number(line.split(" ")[1] || 0));
+        }
+      });
+    });
+  }
+
+  for (const wsPath of ["/viewer/stream?codec=jpeg", "/viewer/input", "/viewer/live", "/viewer/audio", "/viewer/websockify"]) {
+    assert.equal(
+      await rawWsUpgradeStatus(wsPath, "Origin: https://evil.example\r\n"),
+      403,
+      `Cross-site WS upgrade on ${wsPath} must return 403`,
+    );
+  }
+  // Same-origin WS upgrade on /viewer/input succeeds (101)
+  assert.equal(
+    await rawWsUpgradeStatus("/viewer/input", `Origin: http://127.0.0.1:${port}\r\n`),
+    101,
+    "Same-origin WS upgrade on /viewer/input must succeed with 101",
+  );
+});
+
+test("same-domain subpath CLOUDDIVE_BASE_PATH=/clouddive, proxy trust bucket eviction, viewer paths & Caddy/Nginx templates", async (t) => {
+  // 1. parseBasePath validation
+  assert.equal(parseBasePath(undefined).basePath, "");
+  assert.equal(parseBasePath("/").basePath, "");
+  assert.equal(parseBasePath("/clouddive").basePath, "/clouddive");
+  assert.equal(parseBasePath("/clouddive/").basePath, "/clouddive");
+  assert.equal(parseBasePath("tools/clouddive/").basePath, "/tools/clouddive");
+  for (const bad of ["/../etc", "/a/../b", "/a/./b", "/a//b", "/clouddive//", "/my desk", "https://evil.com/x", "/a?x=1", "/a#b", "/a\nb"]) {
+    const r = parseBasePath(bad);
+    assert.equal(r.valid, false, `Expected invalid basePath for ${JSON.stringify(bad)}`);
+    assert.equal(r.basePath, "");
+  }
+
+  // 2. viewer.html has zero root-absolute favicon/unlock paths
+  const viewerHtml = readFileSync(join(RUNTIME_DIR, "viewer.html"), "utf8");
+  assert.ok(viewerHtml.includes('href="../favicon.svg"'), "viewer.html favicon must use ../favicon.svg");
+  assert.equal(viewerHtml.includes('href="/favicon.svg"'), false);
+  assert.ok(viewerHtml.includes('window.location.assign("../")'), "viewer.html unlock redirect must use ../");
+  assert.equal(viewerHtml.includes('window.location.assign("/")'), false);
+
+  // 3. Reverse proxy templates (Caddy & Nginx) cover both subdomain + /clouddive/ subpath + SOP warning + X-Real-IP
+  const caddy = readFileSync(join(ROOT, "docker", "Caddyfile.example"), "utf8");
+  const nginx = readFileSync(join(ROOT, "docker", "nginx.conf.example"), "utf8");
+  assert.ok(caddy.includes("header_up X-Real-IP {remote_host}"));
+  assert.ok(caddy.includes("CLOUDDIVE_BASE_PATH=/clouddive"));
+  assert.ok(caddy.includes("Same-Origin Policy"));
+  assert.ok(nginx.includes("proxy_set_header Upgrade $http_upgrade;"));
+  assert.ok(nginx.includes("proxy_set_header X-Real-IP $remote_addr;"));
+  assert.ok(nginx.includes("proxy_set_header X-Forwarded-Proto $scheme;"));
+  assert.ok(nginx.includes("location /clouddive/"));
+  assert.ok(nginx.includes("Same-Origin Policy"));
+
+  // 4. Live server E2E with CLOUDDIVE_BASE_PATH=/clouddive + CLOUDDIVE_TRUST_PROXY=1 + small bucket cap (16)
+  const tmp = makeTempDir(t, "cd-subpath-");
+  const stateDir = join(tmp, "state");
+  const runDir = join(tmp, "run");
+  const workDir = join(tmp, "workspace");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(stateDir, "ready"), "");
+
+  const port = await getFreePort();
+  const apiToken = "docker-subpath-token-0123456789abcdef";
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_RUN_DIR: runDir,
+      CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_API_TOKEN: apiToken,
+      CLOUDDIVE_BACKEND: "docker",
+      CLOUDDIVE_BASE_PATH: "/clouddive/",
+      CLOUDDIVE_TRUST_PROXY: "1",
+      CLOUDDIVE_LOGIN_MAX_ATTEMPTS: "2",
+      CLOUDDIVE_LOGIN_MAX_BUCKETS: "16",
+      CLOUDDIVE_LOGIN_WINDOW_MS: "60000",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+      CLOUDDIVE_AUDIO: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 40; i++) {
+    try {
+      if ((await fetch(`${base}/clouddive/health`)).status === 200) break;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  // Exact /clouddive without trailing slash -> 302 /clouddive/ (preserving query)
+  const noSlash = await fetch(`${base}/clouddive?lang=en`, { redirect: "manual" });
+  assert.equal(noSlash.status, 302);
+  assert.equal(noSlash.headers.get("location"), "/clouddive/?lang=en");
+
+  // Both preserve-prefix (/clouddive/health) and strip-prefix (/health) work
+  const hPreserved = await fetch(`${base}/clouddive/health`).then((r) => r.json());
+  const hStripped = await fetch(`${base}/health`).then((r) => r.json());
+  assert.equal(hPreserved.basePath, "/clouddive");
+  assert.equal(hPreserved.trustProxy, true);
+  assert.equal(hStripped.basePath, "/clouddive");
+
+  // Unlock page under /clouddive/ uses relative paths only (zero root hardcodes)
+  const unlockResp = await fetch(`${base}/clouddive/`);
+  assert.equal(unlockResp.status, 200);
+  const unlockHtml = await unlockResp.text();
+  assert.ok(unlockHtml.includes('href="./favicon.svg"'));
+  assert.ok(unlockHtml.includes('src="./favicon.svg"'));
+  assert.ok(unlockHtml.includes('action="./viewer/login"'));
+  assert.ok(unlockHtml.includes('fetch("./viewer/login"'));
+  assert.ok(unlockHtml.includes('fetch("./viewer/demo-claim"'));
+  assert.equal(unlockHtml.includes('"/favicon.svg"'), false);
+  assert.equal(unlockHtml.includes('"/viewer/login"'), false);
+  assert.equal(unlockHtml.includes('"/viewer/demo-claim"'), false);
+  assert.equal(unlockHtml.includes('"/viewer/index.html"'), false);
+
+  // Favicon works under /clouddive/favicon.svg
+  assert.equal((await fetch(`${base}/clouddive/favicon.svg`)).status, 200);
+
+  // Login via /clouddive/viewer/login with trusted proxy X-Forwarded-Host & X-Forwarded-Proto
+  const loginRes = await fetch(`${base}/clouddive/viewer/login`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: "https://apps.example.com",
+      "x-forwarded-host": "apps.example.com",
+      "x-forwarded-proto": "https",
+      "x-forwarded-for": "1.1.1.1, 203.0.113.42",
+    },
+    body: JSON.stringify({ token: apiToken }),
+  });
+  assert.equal(loginRes.status, 200);
+  const subCookie = loginRes.headers.get("set-cookie") || "";
+  assert.ok(subCookie.includes("Path=/clouddive;"), `Cookie must narrow to Path=/clouddive: ${subCookie}`);
+  assert.ok(subCookie.includes("SameSite=Lax; Secure"), subCookie);
+  const loginJson = await loginRes.json();
+  assert.deepEqual(loginJson, { ok: true, redirect: "/clouddive/viewer/index.html" });
+
+  // /clouddive/viewer-ticket prepends /clouddive prefix cleanly without doubling
+  const tkRes = await fetch(`${base}/clouddive/viewer-ticket`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${apiToken}`,
+      "x-forwarded-host": "apps.example.com",
+      "x-forwarded-proto": "https",
+    },
+  }).then((r) => r.json());
+  assert.match(tkRes.viewerPath, /^\/clouddive\/viewer\/index\.html\?ticket=/);
+  assert.equal(tkRes.viewerUrl, `https://apps.example.com${tkRes.viewerPath}`);
+
+  // docker-viewer.sh avoids doubling /clouddive/clouddive when --url includes /clouddive
+  const vSubOut = await execFileAsync("bash", [VIEWER_SCRIPT, "--url", "https://apps.example.com/clouddive"], {
+    env: { PATH: process.env.PATH, CLOUDDIVE_PORT: String(port), CLOUDDIVE_API_TOKEN: apiToken },
+    encoding: "utf8",
+  });
+  assert.match(vSubOut.stdout.trim(), /^https:\/\/apps\.example\.com\/clouddive\/viewer\/index\.html\?ticket=/);
+  assert.equal(vSubOut.stdout.includes("/clouddive/clouddive/"), false);
+
+  // Trusted proxy bucket cap (MAX_LOGIN_TRACKED_IPS=16): 17 distinct clients evict the 1st cleanly
+  // First lock out client 203.0.113.1 with 2 failures (spoofed leftmost IP ignored, rightmost used)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await fetch(`${base}/clouddive/viewer/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": `9.9.9.${attempt}, 203.0.113.1` },
+      body: JSON.stringify({ token: "bad-pass" }),
+    });
+    assert.equal(r.status, 401);
+  }
+  const locked1 = await fetch(`${base}/clouddive/viewer/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-forwarded-for": "8.8.8.8, 203.0.113.1" },
+    body: JSON.stringify({ token: "bad-pass" }),
+  });
+  assert.equal(locked1.status, 429, "Rightmost IP 203.0.113.1 must stay rate-limited despite spoofed left IP");
+
+  // Fill 16 newer distinct IPs so oldest bucket (203.0.113.1) is evicted by the hard cap (16)
+  for (let ip = 2; ip <= 17; ip++) {
+    const r = await fetch(`${base}/clouddive/viewer/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": `203.0.113.${ip}` },
+      body: JSON.stringify({ token: "bad-pass" }),
+    });
+    assert.equal(r.status, 401);
+  }
+  // 203.0.113.1 was evicted, so it gets 401 (fresh bucket) rather than unbounded memory growth
+  const afterEvict = await fetch(`${base}/clouddive/viewer/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-forwarded-for": "203.0.113.1" },
+    body: JSON.stringify({ token: "bad-pass" }),
+  });
+  assert.equal(afterEvict.status, 401, "Oldest bucket should be evicted once hard cap is exceeded");
+
+  // Subpath WebSocket upgrade (/clouddive/viewer/input) succeeds with trusted X-Forwarded-Host origin
+  const subCookiePair = subCookie.split(";")[0];
+  const wsStatus = await new Promise((resolveStatus, reject) => {
+    const sock = createConnection({ host: "127.0.0.1", port });
+    let head = "";
+    sock.on("error", reject);
+    sock.on("connect", () => {
+      const key = Buffer.from("subpath-ws-key12").toString("base64");
+      sock.write(
+        `GET /clouddive/viewer/input HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: ${subCookiePair}\r\n` +
+          `Origin: https://apps.example.com\r\nX-Forwarded-Host: apps.example.com\r\nX-Forwarded-Proto: https\r\n` +
+          `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    sock.on("data", (d) => {
+      head += d.toString("latin1");
+      if (head.includes("\r\n\r\n")) {
+        const line = head.split("\r\n")[0];
+        sock.destroy();
+        resolveStatus(Number(line.split(" ")[1] || 0));
+      }
+    });
+  });
+  assert.equal(wsStatus, 101, "Subpath WS upgrade on /clouddive/viewer/input must succeed with 101");
 });

@@ -444,6 +444,14 @@ mint_viewer_url() {
     echo "Error: failed to parse viewerPath from /viewer-ticket response." >&2
     return 1
   fi
+  if [[ "$base_url" =~ ^(https?://[^/]+)(/.*)$ ]]; then
+    local _origin="${BASH_REMATCH[1]}"
+    local _bpath="${BASH_REMATCH[2]}"
+    if [ "$vpath" = "$_bpath" ] || [[ "$vpath" == "${_bpath}/"* ]]; then
+      printf '%s%s' "$_origin" "$vpath"
+      return 0
+    fi
+  fi
   printf '%s%s' "$base_url" "$vpath"
 }
 

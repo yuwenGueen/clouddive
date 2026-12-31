@@ -87,4 +87,14 @@ if [ -z "$VIEWER_PATH" ]; then
   exit 1
 fi
 
+# Avoid doubling basePath when caller passes --url https://host/clouddive and viewerPath already begins with /clouddive/...
+if [[ "$BASE_URL" =~ ^(https?://[^/]+)(/.*)$ ]]; then
+  _origin="${BASH_REMATCH[1]}"
+  _base_path="${BASH_REMATCH[2]}"
+  if [ "$VIEWER_PATH" = "$_base_path" ] || [[ "$VIEWER_PATH" == "${_base_path}/"* ]]; then
+    printf '%s%s\n' "$_origin" "$VIEWER_PATH"
+    exit 0
+  fi
+fi
+
 printf '%s%s\n' "$BASE_URL" "$VIEWER_PATH"

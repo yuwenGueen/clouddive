@@ -8,7 +8,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#090b10">
 <title>CloudDive Cloud Skydive</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/svg+xml" href="../favicon.svg">
 <style>
   :root {
     color-scheme: dark;
@@ -2694,7 +2694,7 @@
       var hashPart = nextParams.get("embed") === "1" && u.hash ? u.hash : "";
       return u.pathname + "?" + nextParams.toString() + hashPart;
     } catch (_e) {
-      return (window.location.pathname || "/viewer/index.html") + "?mode=jpeg";
+      return (window.location.pathname || "./index.html") + "?mode=jpeg";
     }
   }
 
@@ -6344,9 +6344,9 @@ function goToUnlockPage() {
     window.__cdBootGuard?.setSuppressed?.(true);
   }
   try {
-    window.location.assign("/");
+    window.location.assign("../");
   } catch {
-    window.location.href = "/";
+    window.location.href = "../";
   }
 }
 

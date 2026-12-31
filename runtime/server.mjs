@@ -32,6 +32,9 @@ import {
 import { createControlHub } from "./control-hub.mjs";
 import {
   buildPrivilegeDropCommand,
+  extractClientIp,
+  isPrivateOrLoopbackIp,
+  isTrustedProxyPeer,
   mergeNoProxy,
   parseStrictBoolFlag,
   parseTruthyFlag,
@@ -241,7 +244,8 @@ const CHAT_SSE_KEEPALIVE_MS = Math.max(100, parseNonNegInt(process.env.CLOUDDIVE
 const CHAT_MODELS_CACHE_TTL_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_CHAT_MODELS_CACHE_TTL_MS, 30_000));
 const LOGIN_WINDOW_MS = Math.max(1000, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_WINDOW_MS, 60_000));
 const LOGIN_MAX_FAILURES = Math.max(1, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_MAX_ATTEMPTS, 12));
-const MAX_LOGIN_TRACKED_IPS = 2048;
+const MAX_LOGIN_TRACKED_IPS = Math.max(16, parseNonNegInt(process.env.CLOUDDIVE_LOGIN_MAX_BUCKETS, 4096));
+const WRITE_HTTP_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const VIEWER_UPLOAD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_VIEWER_UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES));
 const CLIPBOARD_MAX_BYTES = Math.max(1024, parseNonNegInt(process.env.CLOUDDIVE_CLIPBOARD_MAX_BYTES, DEFAULT_CLIPBOARD_MAX_BYTES));
 const CLIPBOARD_IMAGE_MAX_BYTES = Math.max(
@@ -283,6 +287,10 @@ const desktopEnv = resolveDesktopEnv(process.env);
 for (const w of desktopEnv.warnings) {
   console.warn(`[clouddive] warning: ${w}`);
 }
+const MAX_BITRATE_KBPS = desktopEnv.maxBitrateKbps || 0;
+const TRUST_PROXY = desktopEnv.trustProxy;
+const EMBED_ALLOWED_ORIGINS = new Set(desktopEnv.embedAllowedOrigins || []);
+const BASE_PATH = desktopEnv.basePath || "";
 const DESKTOP_SLEEP_MS = desktopEnv.desktopSleepMs || 0;
 const DESKTOP_SLEEP_CHECK_INTERVAL_MS =
   DESKTOP_SLEEP_MS > 0
@@ -404,6 +412,8 @@ const childEnvExtra = {
   DESK_CHROME_TRANSLATE: desktopEnv.chromeTranslate ? "1" : "0",
   DESK_PROFILE: desktopEnv.profile || "standard",
   DESK_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
+  DESK_MAX_BITRATE_KBPS: String(MAX_BITRATE_KBPS),
+  DESK_BASE_PATH: BASE_PATH,
 };
 if (AUDIO_ENABLED) {
   childEnvExtra.PULSE_SERVER = PULSE_SERVER_ADDR;
@@ -538,17 +548,137 @@ function viewerAuthorized(req) {
   return false;
 }
 
-function buildViewerCookieHeader(req, ticket, ttlMs = VIEWER_SESSION_TTL_MS) {
-  const isHttps =
-    req.headers["x-forwarded-proto"] === "https" ||
-    Boolean(req.socket?.encrypted) ||
+function withBasePath(pathname) {
+  if (!BASE_PATH) return pathname;
+  return pathname.startsWith("/") ? `${BASE_PATH}${pathname}` : `${BASE_PATH}/${pathname}`;
+}
+
+function stripBasePath(pathname) {
+  if (!BASE_PATH) return { pathname, exactBaseNoSlash: false };
+  if (pathname === BASE_PATH) return { pathname: "/", exactBaseNoSlash: true };
+  if (pathname.startsWith(`${BASE_PATH}/`)) {
+    return { pathname: pathname.slice(BASE_PATH.length) || "/", exactBaseNoSlash: false };
+  }
+  return { pathname, exactBaseNoSlash: false };
+}
+
+function joinBaseUrlAndPath(baseUrl, viewerPath) {
+  const cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+  if (!cleanBase) return "";
+  try {
+    const u = new URL(cleanBase);
+    const baseP = u.pathname.replace(/\/+$/, "");
+    if (baseP && (viewerPath === baseP || viewerPath.startsWith(`${baseP}/`))) {
+      return `${u.origin}${viewerPath}`;
+    }
+  } catch {}
+  return `${cleanBase}${viewerPath}`;
+}
+
+function readForwardedHeaderRight(rawVal, hops = 1) {
+  const text = Array.isArray(rawVal) ? rawVal.join(",") : String(rawVal || "");
+  const parts = text
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return "";
+  const idx = Math.max(0, parts.length - Math.max(1, hops));
+  return parts[idx];
+}
+
+function isRequestHttps(req) {
+  if (req.socket?.encrypted) return true;
+  const backend = detectRuntimeBackend(process.env);
+  const peerTrustedForProto =
+    backend !== "docker" ||
+    isTrustedProxyPeer(req.socket?.remoteAddress, TRUST_PROXY) ||
+    isPrivateOrLoopbackIp(req.socket?.remoteAddress);
+  if (peerTrustedForProto) {
+    const xfProto = readForwardedHeaderRight(req.headers["x-forwarded-proto"], TRUST_PROXY.hops || 1).toLowerCase();
+    if (xfProto === "https") return true;
+  }
+  return (
     Boolean(process.env.CNB_VSCODE_PROXY_URI?.startsWith("https://")) ||
-    Boolean(process.env.CODESPACES === "true" || process.env.CODESPACE_NAME);
-  const sameSite = isHttps ? "SameSite=None; Secure" : "SameSite=Lax";
+    Boolean(process.env.CODESPACES === "true" || process.env.CODESPACE_NAME)
+  );
+}
+
+function normalizeHostForProtocol(rawHost, protocol) {
+  const host = String(rawHost || "").trim().toLowerCase();
+  if (!host) return "";
+  if (protocol === "https:" && host.endsWith(":443")) return host.slice(0, -4);
+  if (protocol === "http:" && host.endsWith(":80")) return host.slice(0, -3);
+  return host;
+}
+
+function isNativeCloudProxyOrigin(originUrl) {
+  const backend = detectRuntimeBackend(process.env);
+  if (backend === "docker") return false;
+  if (originUrl.protocol !== "https:") return false;
+  const pub = resolvePublicBaseUrl(process.env);
+  if (pub) {
+    try {
+      if (new URL(pub).origin.toLowerCase() === originUrl.origin.toLowerCase()) return true;
+    } catch {}
+  }
+  const hostname = originUrl.hostname.toLowerCase();
+  if (backend === "cnb" && (process.env.CNB_BUILD_ID || process.env.CNB_VSCODE_PROXY_URI)) {
+    if (hostname === "cnb.cool" || hostname.endsWith(".cnb.cool") || hostname.endsWith(".cnb.run")) {
+      return true;
+    }
+  }
+  if (backend === "github" && (process.env.CODESPACES === "true" || process.env.CODESPACE_NAME)) {
+    const domain = (process.env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN || "app.github.dev").trim().toLowerCase();
+    if (hostname === domain || hostname.endsWith(`.${domain}`) || hostname === "github.dev" || hostname.endsWith(".github.dev")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isOriginAllowed(req) {
+  const rawOrigin = Array.isArray(req.headers?.origin) ? req.headers.origin[0] : req.headers?.origin;
+  const trimmed = String(rawOrigin || "").trim();
+  if (!trimmed) return true;
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") return false;
+  const originNorm = parsedOrigin.origin.toLowerCase();
+  if (EMBED_ALLOWED_ORIGINS.has(originNorm)) return true;
+  if (isNativeCloudProxyOrigin(parsedOrigin)) return true;
+
+  const originHost = normalizeHostForProtocol(parsedOrigin.host, parsedOrigin.protocol);
+  const candidateHosts = new Set();
+  const directHost = normalizeHostForProtocol(req.headers?.host, parsedOrigin.protocol);
+  if (directHost) candidateHosts.add(directHost);
+  if (isTrustedProxyPeer(req.socket?.remoteAddress, TRUST_PROXY)) {
+    const xfHostRaw = readForwardedHeaderRight(req.headers?.["x-forwarded-host"], TRUST_PROXY.hops || 1);
+    const xfHost = normalizeHostForProtocol(xfHostRaw, parsedOrigin.protocol);
+    if (xfHost) candidateHosts.add(xfHost);
+  }
+  if (!originHost || !candidateHosts.has(originHost)) return false;
+
+  if (isRequestHttps(req) && parsedOrigin.protocol !== "https:") {
+    return false;
+  }
+  return true;
+}
+
+function buildViewerCookieHeader(req, ticket, ttlMs = VIEWER_SESSION_TTL_MS) {
+  const isHttps = isRequestHttps(req);
+  const isDocker = detectRuntimeBackend(process.env) === "docker";
+  const sameSite = isHttps
+    ? (isDocker && EMBED_ALLOWED_ORIGINS.size === 0 ? "SameSite=Lax; Secure" : "SameSite=None; Secure")
+    : "SameSite=Lax";
+  const cookiePath = BASE_PATH || "/";
   const parsed = parseVerifiedTicket(ticket);
   const remainingMs = parsed ? parsed.remainingMs : ttlMs;
   const maxAgeSec = Math.max(1, Math.ceil(remainingMs / 1000));
-  return `clouddive_viewer=${encodeURIComponent(ticket)}; Path=/; HttpOnly; ${sameSite}; Max-Age=${maxAgeSec}`;
+  return `clouddive_viewer=${encodeURIComponent(ticket)}; Path=${cookiePath}; HttpOnly; ${sameSite}; Max-Age=${maxAgeSec}`;
 }
 
 function maybeBuildSlidingViewerCookie(req, now = Date.now()) {
@@ -563,11 +693,7 @@ function maybeBuildSlidingViewerCookie(req, now = Date.now()) {
 const loginFailureBuckets = new Map();
 
 function getLoginClientIp(req) {
-  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  if (xff) return xff.slice(0, 128);
-  const xri = String(req.headers["x-real-ip"] || "").trim();
-  if (xri) return xri.slice(0, 128);
-  return String(req.socket?.remoteAddress || "unknown").slice(0, 128);
+  return extractClientIp(req, TRUST_PROXY);
 }
 
 function pruneLoginFailures(ip, now = Date.now()) {
@@ -595,10 +721,20 @@ function checkLoginRateLimit(ip, now = Date.now()) {
 function recordLoginFailure(ip, now = Date.now()) {
   const kept = pruneLoginFailures(ip, now);
   kept.push(now);
-  if (loginFailureBuckets.size >= MAX_LOGIN_TRACKED_IPS && !loginFailureBuckets.has(ip)) {
-    const oldestKey = loginFailureBuckets.keys().next().value;
-    if (oldestKey !== undefined) loginFailureBuckets.delete(oldestKey);
+  if (!loginFailureBuckets.has(ip) && loginFailureBuckets.size >= MAX_LOGIN_TRACKED_IPS) {
+    const cutoff = now - LOGIN_WINDOW_MS;
+    for (const [k, arr] of loginFailureBuckets.entries()) {
+      if (!arr || arr.length === 0 || arr[arr.length - 1] <= cutoff) {
+        loginFailureBuckets.delete(k);
+      }
+    }
+    while (loginFailureBuckets.size >= MAX_LOGIN_TRACKED_IPS) {
+      const oldestKey = loginFailureBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      loginFailureBuckets.delete(oldestKey);
+    }
   }
+  loginFailureBuckets.delete(ip);
   loginFailureBuckets.set(ip, kept);
 }
 
@@ -677,7 +813,7 @@ function renderUnlockPageHtml({ errorMessage = "", autoClaim = false, lang = "zh
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#090b10">
 <title>${isEn ? "CloudDive · Unlock Desktop" : "CloudDive · 解锁云桌面"}</title>
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/svg+xml" href="./favicon.svg">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -755,7 +891,7 @@ ${noscriptFallback}
 <body>
   <main class="card">
     <div class="brand">
-      <img src="/favicon.svg" alt="CloudDive">
+      <img src="./favicon.svg" alt="CloudDive">
       <h1 id="unlockTitle">${isEn ? "CloudDive Desktop" : "CloudDive 云桌面"}</h1>
       <button id="unlockLangBtn" class="lang-btn" type="button" aria-label="Switch language">${isEn ? "中文" : "EN"}</button>
     </div>
@@ -766,7 +902,7 @@ ${noscriptFallback}
     ${autoClaimBlock}
     <div id="manualUnlockWrap"${manualHiddenAttr}>
       <p id="unlockDesc" class="desc">${isEn ? "Enter this session's access token (<code>CLOUDDIVE_API_TOKEN</code>) to unlock the live desktop and tools." : "请输入本次会话的访问口令（<code>CLOUDDIVE_API_TOKEN</code>）以解锁实时云桌面与内置工具。"}</p>
-      <form id="unlockForm" method="POST" action="/viewer/login" autocomplete="on">
+      <form id="unlockForm" method="POST" action="./viewer/login" autocomplete="on">
         <label id="tokenLabel" for="tokenInput">${isEn ? "Access Token" : "访问口令"}</label>
         <div class="field">
           <input id="tokenInput" name="token" type="password" autocomplete="current-password" placeholder="${isEn ? "Enter CLOUDDIVE_API_TOKEN" : "输入 CLOUDDIVE_API_TOKEN"}" required${autoClaim ? "" : " autofocus"}>
@@ -922,14 +1058,14 @@ ${noscriptFallback}
     if (input) input.focus();
   }
   if (autoClaimBox && window.fetch) {
-    fetch("/viewer/demo-claim", {
+    fetch("./viewer/demo-claim", {
       method: "POST",
       headers: { "accept": "application/json" },
       credentials: "same-origin"
     }).then(function (resp) {
       return resp.json().catch(function () { return {}; }).then(function (data) {
         if (resp.ok && data && data.ok) {
-          window.location.replace(data.redirect || "/viewer/index.html");
+          window.location.replace((data && data.redirect) || "./");
           return;
         }
         showManualUnlock(
@@ -953,7 +1089,7 @@ ${noscriptFallback}
       }
       setErr("");
       if (btn) { btn.disabled = true; btn.textContent = COPY[lang].verifying; }
-      fetch("/viewer/login", {
+      fetch("./viewer/login", {
         method: "POST",
         headers: { "content-type": "application/json", "accept": "application/json" },
         credentials: "same-origin",
@@ -961,7 +1097,7 @@ ${noscriptFallback}
       }).then(function (resp) {
         return resp.json().catch(function () { return {}; }).then(function (data) {
           if (resp.ok && data && data.ok) {
-            window.location.replace(data.redirect || "/viewer/index.html");
+            window.location.replace((data && data.redirect) || "./");
             return;
           }
           if (resp.status === 429) {
@@ -1764,7 +1900,8 @@ function markDirty() {
 }
 
 function isReadOnlyProbe(req) {
-  const pathname = (req.url || "/").split("?")[0];
+  const rawPathname = (req.url || "/").split("?")[0];
+  const pathname = stripBasePath(rawPathname).pathname;
   if (req.method === "POST" && pathname === "/viewer/session/refresh") return true;
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   return (
@@ -2986,6 +3123,7 @@ const streamHub = createStreamHub({
   cpuCount: RUNTIME_CPU_COUNT,
   lowMem: desktopEnv.lowMem,
   profile: desktopEnv.profile,
+  maxBitrateKbps: MAX_BITRATE_KBPS,
   resolutionSwitchable: () => isResolutionSwitchable(),
   availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
@@ -4817,6 +4955,19 @@ async function handleFpsSwitchRequest(req, res) {
 
 async function handle(req, res) {
   const url = new URL(req.url ?? "/", "http://clouddive");
+  const strippedPath = stripBasePath(url.pathname);
+  if (strippedPath.exactBaseNoSlash && (req.method === "GET" || req.method === "HEAD")) {
+    res.writeHead(302, {
+      location: `${BASE_PATH}/${url.search}`,
+      "cache-control": "no-store",
+    });
+    return res.end();
+  }
+  url.pathname = strippedPath.pathname;
+
+  if (WRITE_HTTP_METHODS.has(req.method) && !bearerAuthorized(req) && !isOriginAllowed(req)) {
+    return json(res, 403, { ok: false, error: "Forbidden cross-site origin." });
+  }
 
   if (req.method === "GET" && url.pathname === "/health") {
     const [chrome, novnc, runtime] = await Promise.all([
@@ -4835,6 +4986,9 @@ async function handle(req, res) {
       ready: existsSync(READY_FILE),
       profile: desktopEnv.profile || "standard",
       lowMem: Boolean(desktopEnv.lowMem),
+      maxBitrateKbps: MAX_BITRATE_KBPS,
+      basePath: BASE_PATH,
+      trustProxy: TRUST_PROXY.enabled,
       desktopSleeping,
       desktopSleepMs: DESKTOP_SLEEP_MS,
       ephemeral: EPHEMERAL,
@@ -4870,7 +5024,7 @@ async function handle(req, res) {
       const session = mintViewerSession();
       const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
       const langParam = normalizeUiLang(url.searchParams.get("lang"));
-      const nextLoc = langParam ? `/viewer/index.html?lang=${langParam}` : "/viewer/index.html";
+      const nextLoc = withBasePath(langParam ? `/viewer/index.html?lang=${langParam}` : "/viewer/index.html");
       res.writeHead(302, {
         location: nextLoc,
         "set-cookie": cookieHeader,
@@ -4881,7 +5035,7 @@ async function handle(req, res) {
     if (viewerAuthorized(req)) {
       const slidingCookie = maybeBuildSlidingViewerCookie(req);
       res.writeHead(302, {
-        location: "/viewer/index.html",
+        location: withBasePath("/viewer/index.html"),
         "cache-control": "no-store",
         ...(slidingCookie ? { "set-cookie": slidingCookie } : {}),
       });
@@ -4909,7 +5063,7 @@ async function handle(req, res) {
     return json(
       res,
       200,
-      { ok: true, redirect: "/viewer/index.html" },
+      { ok: true, redirect: withBasePath("/viewer/index.html") },
       { "set-cookie": cookieHeader },
     );
   }
@@ -4978,7 +5132,7 @@ async function handle(req, res) {
     const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
     if (payload.wantsHtml) {
       res.writeHead(302, {
-        location: "/viewer/index.html",
+        location: withBasePath("/viewer/index.html"),
         "set-cookie": cookieHeader,
         "cache-control": "no-store",
       });
@@ -4987,7 +5141,7 @@ async function handle(req, res) {
     return json(
       res,
       200,
-      { ok: true, redirect: "/viewer/index.html" },
+      { ok: true, redirect: withBasePath("/viewer/index.html") },
       { "set-cookie": cookieHeader },
     );
   }
@@ -5047,7 +5201,7 @@ async function handle(req, res) {
       if (isEmbed) nextParams.set("ticket", ticket);
       const q = nextParams.toString();
       res.writeHead(302, {
-        location: `/viewer/index.html${q ? `?${q}` : ""}`,
+        location: withBasePath(`/viewer/index.html${q ? `?${q}` : ""}`),
         "set-cookie": cookieHeader,
         "cache-control": "no-store",
       });
@@ -5483,6 +5637,8 @@ async function handle(req, res) {
       idleShutdownState,
       desktopSleeping,
       desktopSleepMs: DESKTOP_SLEEP_MS,
+      trustProxy: TRUST_PROXY.enabled,
+      trustProxyMode: TRUST_PROXY.mode,
       selfShutdown: getSelfShutdownCapabilities(process.env),
       health: {
         ready: existsSync(READY_FILE),
@@ -5993,6 +6149,8 @@ async function handle(req, res) {
       idleShutdownState,
       desktopSleeping,
       desktopSleepMs: DESKTOP_SLEEP_MS,
+      trustProxy: TRUST_PROXY.enabled,
+      trustProxyMode: TRUST_PROXY.mode,
       selfShutdown: getSelfShutdownCapabilities(process.env),
       cdpIdleDetachMs: CDP_IDLE_DETACH_MS,
       lastIdleError: lastIdleError || undefined,
@@ -6008,15 +6166,21 @@ async function handle(req, res) {
     const expMs = Date.now() + TICKET_TTL_MS;
     const ticket = signTicket(expMs);
     const detectedBase = resolvePublicBaseUrl(process.env);
-    const reqHost = req.headers["x-forwarded-host"] || req.headers.host || "";
-    const reqProto = req.headers["x-forwarded-proto"] || (detectedBase.startsWith("https://") ? "https" : "http");
+    const reqHost =
+      (isTrustedProxyPeer(req.socket?.remoteAddress, TRUST_PROXY)
+        ? readForwardedHeaderRight(req.headers["x-forwarded-host"], TRUST_PROXY.hops || 1)
+        : "") ||
+      req.headers.host ||
+      "";
+    const reqProto = isRequestHttps(req) ? "https" : "http";
     const baseUrl = detectedBase || (reqHost ? `${reqProto}://${reqHost}` : "");
+    const viewerPath = withBasePath(`/viewer/index.html?ticket=${encodeURIComponent(ticket)}`);
     return json(res, 200, {
       ok: true,
       ticket,
       expiresAt: new Date(expMs).toISOString(),
-      viewerPath: `/viewer/index.html?ticket=${encodeURIComponent(ticket)}`,
-      viewerUrl: baseUrl ? `${baseUrl}/viewer/index.html?ticket=${encodeURIComponent(ticket)}` : "",
+      viewerPath,
+      viewerUrl: joinBaseUrlAndPath(baseUrl, viewerPath),
     });
   }
 
@@ -6359,6 +6523,11 @@ const server = createServer(async (req, res) => {
 
 server.on("upgrade", async (req, socket, head) => {
   const url = new URL(req.url ?? "/", "http://clouddive");
+  url.pathname = stripBasePath(url.pathname).pathname;
+  if (!isOriginAllowed(req)) {
+    socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    return;
+  }
   if (!viewerAuthorized(req)) {
     socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
     return;
