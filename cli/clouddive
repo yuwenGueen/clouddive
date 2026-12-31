@@ -1800,8 +1800,11 @@ def remove_env_file_key(path, key, *, mode=None):
 
 
 def save_state(cfg, obj):
-    state_file = cfg["_paths"]["state_file"]
-    write_secure_file(state_file, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+    _remember_active_cache(cfg, obj)
+    paths = cfg.get("_paths") if isinstance(cfg, dict) else None
+    state_file = paths.get("state_file") if isinstance(paths, dict) else None
+    if state_file is not None:
+        write_secure_file(state_file, json.dumps(obj, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
 
 def load_state(cfg):
@@ -1812,7 +1815,11 @@ def load_state(cfg):
 
 
 def clear_state(cfg):
-    cfg["_paths"]["state_file"].unlink(missing_ok=True)
+    invalidate_active_cache(cfg)
+    paths = cfg.get("_paths") if isinstance(cfg, dict) else None
+    state_file = paths.get("state_file") if isinstance(paths, dict) else None
+    if state_file is not None:
+        state_file.unlink(missing_ok=True)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2723,6 +2730,7 @@ class CnbBackend:
             st, stop_res = cnb_api(cfg, "POST", "/workspace/stop", {"sn": sn})
             if st not in (200, 204):
                 raise CloudDiveError(f"Failed to stop workspace {sn}: HTTP {st} {stop_res}")
+            invalidate_active_cache(cfg)
             stopped.append(sn)
 
             for _ in range(30):
@@ -3208,6 +3216,7 @@ class GitHubBackend:
                 st, stop_res = github_api(cfg, "POST", f"/user/codespaces/{encoded_name}/stop")
                 if st not in (200, 202, 204):
                     raise CloudDiveError(f"Failed to stop Codespace {name}: HTTP {st} {stop_res}")
+                invalidate_active_cache(cfg)
                 stopped.append(name)
             else:
                 if log_stderr:
@@ -3215,6 +3224,7 @@ class GitHubBackend:
                 dst, del_res = github_api(cfg, "DELETE", f"/user/codespaces/{encoded_name}")
                 if dst not in (200, 202, 204):
                     raise CloudDiveError(f"Failed to delete Codespace {name}: HTTP {dst} {del_res}")
+                invalidate_active_cache(cfg)
                 stopped.append(name)
                 deleted.append(name)
 
@@ -3278,13 +3288,194 @@ def get_backend(cfg):
     return CnbBackend(cfg)
 
 
-def resolve_active(cfg):
-    return get_backend(cfg).resolve_active()
+ACTIVE_CACHE_TTL_SECONDS = 90.0
+_ACTIVE_WORKSPACE_CACHE = {}
+_STALE_GATEWAY_HTTP_STATUSES = {502, 503, 504}
+
+
+def _active_cache_key(cfg):
+    if not isinstance(cfg, dict):
+        return ("cnb", "", DEFAULT_PROJECT, "default")
+    meta = cfg.get("_profile_meta") or {}
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().lower()
+    project = str(meta.get("project") or DEFAULT_PROJECT).strip() or DEFAULT_PROJECT
+    profile = str(meta.get("profile") or "default").strip() or "default"
+    return (backend, repo, project, profile)
+
+
+def invalidate_active_cache(cfg=None):
+    """Clear the in-process active workspace cache entry for `cfg` (or all entries when None)."""
+    if cfg is None:
+        _ACTIVE_WORKSPACE_CACHE.clear()
+        return
+    _ACTIVE_WORKSPACE_CACHE.pop(_active_cache_key(cfg), None)
+
+
+def _remember_active_cache(cfg, active):
+    if not isinstance(active, dict) or not str(active.get("base_url") or "").strip():
+        return
+    clean = {k: v for k, v in active.items() if k != "_from_cache"}
+    _ACTIVE_WORKSPACE_CACHE[_active_cache_key(cfg)] = {
+        "active": clean,
+        "cached_at": time.monotonic(),
+    }
+
+
+def _get_cached_active(cfg, *, ttl=None):
+    key = _active_cache_key(cfg)
+    entry = _ACTIVE_WORKSPACE_CACHE.get(key)
+    if not entry:
+        return None
+    max_age = ACTIVE_CACHE_TTL_SECONDS if ttl is None else float(ttl)
+    if max_age <= 0 or (time.monotonic() - entry["cached_at"]) >= max_age:
+        _ACTIVE_WORKSPACE_CACHE.pop(key, None)
+        return None
+    cached = entry.get("active")
+    if not isinstance(cached, dict) or not str(cached.get("base_url") or "").strip():
+        _ACTIVE_WORKSPACE_CACHE.pop(key, None)
+        return None
+    cfg_repo = str((cfg or {}).get("CLOUDDIVE_REPO") or "").strip().lower()
+    cached_repo = str(cached.get("repo") or "").strip().lower()
+    if cfg_repo and cached_repo and cfg_repo != cached_repo:
+        return None
+    return {**cached, "_from_cache": True}
+
+
+def _is_stale_gateway_response(status, data, *, allow_404=True):
+    if status in _STALE_GATEWAY_HTTP_STATUSES:
+        return True
+    if allow_404 and status == 404:
+        is_app_404 = isinstance(data, dict) and isinstance(data.get("error"), str) and bool(data["error"].strip())
+        return not is_app_404
+    return False
+
+
+def _is_timeout_error(err):
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return True
+    msg = str(err or "")
+    return bool(re.search(r"timed?\s*out|timeout", msg, re.I))
+
+
+def _is_stale_gateway_network_error(err):
+    if err is None:
+        return False
+    if isinstance(err, (ConnectionError, http.client.RemoteDisconnected, socket.gaierror)):
+        return True
+    if isinstance(err, CloudDiveError):
+        msg = str(err)
+        if _is_timeout_error(err):
+            return False
+        if msg.startswith("Network error calling "):
+            return True
+        if re.search(
+            r"connection refused|connection reset|remote end closed|nodename nor servname|"
+            r"name or service not known|no route to host|ehostunreach|econnrefused|enotfound|econnreset",
+            msg,
+            re.I,
+        ):
+            return True
+    return False
+
+
+def _probe_gateway_health(base_url, *, timeout=4):
+    """Fast GET /health probe; returns (is_alive_bool, health_dict_or_none)."""
+    clean_base = str(base_url or "").rstrip("/")
+    if not clean_base:
+        return False, None
+    try:
+        hst, hdata = http_json("GET", f"{clean_base}/health", timeout=timeout)
+    except Exception:
+        return False, None
+    if hst == 200 and isinstance(hdata, dict) and hdata.get("ok"):
+        return True, hdata
+    return False, None
+
+
+def resolve_active(cfg, *, use_cache=True):
+    if use_cache:
+        cached = _get_cached_active(cfg)
+        if cached is not None:
+            return cached
+    active = get_backend(cfg).resolve_active()
+    _remember_active_cache(cfg, active)
+    return active
 
 
 def gateway_api(cfg, active, method, path, body=None, timeout=180):
     url = active["base_url"].rstrip("/") + path
     return http_json(method, url, token=cfg["CLOUDDIVE_API_TOKEN"], body=body, timeout=timeout)
+
+
+def _call_gateway_with_active_cache(
+    cfg,
+    method,
+    path,
+    body=None,
+    *,
+    timeout=180,
+    active=None,
+    allow_404=True,
+    idempotent=False,
+):
+    """Call gateway_api using cached or supplied `active`, with safe stale-instance recovery.
+
+    Never retries 409 HUMAN_CONTROL_ACTIVE, 400, 401, 403, 422, 429, 500, or any business response
+    from a live gateway. On stale-gateway signals (502/503/504, edge proxy 404, connection failure,
+    or timeout confirmed dead via fast GET /health) from a cached entry: invalidates cache, refreshes
+    active from the remote control plane, and retries once (for non-idempotent mutations, only when
+    the resolved workspace endpoint actually changed).
+    """
+    cur = active if active is not None else resolve_active(cfg)
+    from_cache = bool(isinstance(cur, dict) and cur.get("_from_cache"))
+    stale_hit = False
+    first_err = None
+    st = None
+    data = None
+
+    def _invoke(target):
+        if body is None:
+            return gateway_api(cfg, target, method, path, timeout=timeout)
+        return gateway_api(cfg, target, method, path, body, timeout=timeout)
+
+    try:
+        st, data = _invoke(cur)
+        if from_cache and _is_stale_gateway_response(st, data, allow_404=allow_404):
+            stale_hit = True
+    except Exception as err:
+        first_err = err
+        if from_cache and _is_stale_gateway_network_error(err):
+            stale_hit = True
+        elif from_cache and _is_timeout_error(err):
+            alive, _ = _probe_gateway_health(cur.get("base_url", ""), timeout=4)
+            if not alive:
+                stale_hit = True
+            else:
+                raise
+        else:
+            raise
+
+    if stale_hit:
+        old_base = str(cur.get("base_url") or "").rstrip("/")
+        old_sn = str(cur.get("sn") or "")
+        invalidate_active_cache(cfg)
+        fresh = resolve_active(cfg, use_cache=False)
+        fresh_base = str(fresh.get("base_url") or "").rstrip("/")
+        fresh_sn = str(fresh.get("sn") or "")
+        instance_changed = (fresh_base != old_base) or (bool(fresh_sn) and fresh_sn != old_sn)
+        if instance_changed or idempotent:
+            cur = fresh
+            st, data = _invoke(cur)
+        else:
+            if first_err is not None:
+                raise first_err
+            cur = fresh
+
+    if st is not None and not _is_stale_gateway_response(st, data, allow_404=allow_404):
+        _remember_active_cache(cfg, cur)
+
+    return cur, st, data
 
 
 # ---------------------------------------------------------------------------
@@ -10468,6 +10659,60 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
             raise CloudDiveError(msg, exit_code=1, details=details)
 
     require_config(cfg)
+    has_spec_override = any([
+        branch is not None and str(branch).strip() != "",
+        machine is not None and str(machine).strip() != "",
+        location is not None and str(location).strip() != "",
+        clean_cpus is not None,
+        clean_resolution is not None,
+    ])
+    if not auto_provisioned and not has_spec_override:
+        cached = _get_cached_active(cfg)
+        if cached and cached.get("base_url") and cached.get("sn"):
+            healthy, hdata = _probe_gateway_health(cached["base_url"], timeout=6)
+            if healthy and isinstance(hdata, dict) and hdata.get("ready") and _health_services_ready(hdata):
+                try:
+                    sst, status_data = gateway_api(cfg, cached, "GET", "/status", timeout=15)
+                    tst, ticket_data = gateway_api(cfg, cached, "POST", "/viewer-ticket", {}, timeout=20)
+                except Exception:
+                    sst, status_data = None, None
+                    tst, ticket_data = None, None
+                if (
+                    sst is not None
+                    and tst is not None
+                    and not _is_stale_gateway_response(sst, status_data)
+                    and not _is_stale_gateway_response(tst, ticket_data)
+                ):
+                    _remember_active_cache(cfg, cached)
+                    base_url = str(cached["base_url"]).rstrip("/")
+                    viewer_url = ""
+                    if tst == 200 and isinstance(ticket_data, dict) and ticket_data.get("viewerPath"):
+                        viewer_url = base_url + ticket_data["viewerPath"]
+                    backend_name = normalize_backend(cached.get("backend") or cfg.get("CLOUDDIVE_BACKEND"))
+                    fast_res = {
+                        "ok": True,
+                        "backend": backend_name,
+                        "startedNew": False,
+                        "reusedFromCache": True,
+                        "repo": cached.get("repo") or cfg["CLOUDDIVE_REPO"],
+                        "sn": cached["sn"],
+                        "baseUrl": base_url,
+                        "webideUrl": cached.get("webide_url", ""),
+                        "viewerUrl": viewer_url,
+                        "health": hdata,
+                        "status": status_data if sst == 200 else {},
+                    }
+                    if backend_name == "cnb":
+                        fast_res["businessId"] = cached.get("business_id", "")
+                    else:
+                        fast_res["codespaceName"] = cached.get("codespace_name") or cached["sn"]
+                        fast_res["machine"] = cached.get("machine", "")
+                        fast_res["location"] = cached.get("location", "")
+                        fast_res["portVisibilityTriggered"] = False
+                    fast_res.update(_profile_summary_fields(cfg))
+                    return fast_res
+            invalidate_active_cache(cfg)
+
     skip_sync = bool(auto_provisioned and provision_summary and provision_summary.get("bootstrapFileWritten"))
     res = get_backend(cfg).up(
         branch=branch,
@@ -10487,9 +10732,57 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
     return res
 
 
+def _sync_active_cache_from_status(cfg, status_res):
+    if not isinstance(status_res, dict):
+        return
+    workspaces = status_res.get("workspaces") or []
+    running_count = int(status_res.get("runningCount", len(workspaces)) or 0)
+    if running_count <= 0 or not workspaces:
+        invalidate_active_cache(cfg)
+        return
+    backend_name = normalize_backend(status_res.get("backend") or cfg.get("CLOUDDIVE_BACKEND"))
+    target = None
+    if backend_name == "github":
+        target = next((w for w in workspaces if isinstance(w, dict) and w.get("state") == "Available" and w.get("baseUrl")), None)
+    if target is None:
+        target = next((w for w in workspaces if isinstance(w, dict) and w.get("baseUrl")), None)
+    if not target:
+        return
+    prev = (_ACTIVE_WORKSPACE_CACHE.get(_active_cache_key(cfg)) or {}).get("active") or {}
+    sn = target.get("sn") or target.get("codespaceName") or ""
+    if backend_name == "github":
+        active = {
+            "backend": "github",
+            "repo": status_res.get("repo") or cfg.get("CLOUDDIVE_REPO", ""),
+            "sn": sn,
+            "codespace_name": target.get("codespaceName") or sn,
+            "state": target.get("state", ""),
+            "machine": target.get("machine", ""),
+            "location": target.get("location", ""),
+            "base_url": str(target["baseUrl"]).rstrip("/"),
+            "branch": target.get("branch", ""),
+            "webide_url": target.get("webideUrl") or (prev.get("webide_url", "") if prev.get("sn") == sn else ""),
+            "create_time": target.get("create_time", ""),
+        }
+    else:
+        active = {
+            "backend": "cnb",
+            "repo": status_res.get("repo") or cfg.get("CLOUDDIVE_REPO", ""),
+            "sn": sn,
+            "pipeline_id": target.get("pipeline_id", ""),
+            "business_id": target.get("business_id", ""),
+            "base_url": str(target["baseUrl"]).rstrip("/"),
+            "branch": target.get("branch", ""),
+            "webide_url": prev.get("webide_url", "") if prev.get("sn") == sn else "",
+            "create_time": target.get("create_time", ""),
+        }
+    _remember_active_cache(cfg, active)
+
+
 def op_status(cfg):
     require_config(cfg)
     res = get_backend(cfg).status()
+    _sync_active_cache_from_status(cfg, res)
     if isinstance(res, dict):
         res.update(_profile_summary_fields(cfg))
         res["cliVersion"] = VERSION
@@ -10508,18 +10801,18 @@ def op_status(cfg):
     return res
 
 
-def op_exec(cfg, *, command, timeout=120, cwd="/workspace"):
+def op_exec(cfg, *, command, timeout=120, cwd="/workspace", active=None):
     require_config(cfg)
     if not command or not str(command).strip():
         raise CloudDiveError("Pass a non-empty command to execute.")
-    active = resolve_active(cfg)
-    st, data = gateway_api(
+    _active, st, data = _call_gateway_with_active_cache(
         cfg,
-        active,
         "POST",
         "/exec",
         {"command": str(command), "timeoutMs": int(timeout * 1000), "cwd": cwd or "/workspace"},
         timeout=int(timeout) + 30,
+        active=active,
+        idempotent=False,
     )
     if st != 200:
         raise CloudDiveError(f"/exec failed: HTTP {st} {data}")
@@ -10630,7 +10923,7 @@ def _download_gateway_screenshot(cfg, active, remote_shot, *, out_path=None, kin
     return tmp_name
 
 
-def op_web_search(cfg, query, *, limit=6, quiet=False):
+def op_web_search(cfg, query, *, limit=6, quiet=False, active=None):
     q = str(query or "").strip()
     if not q:
         raise CloudDiveError("web_search requires a non-empty query.")
@@ -10642,20 +10935,34 @@ def op_web_search(cfg, query, *, limit=6, quiet=False):
         raise CloudDiveError("--limit must be an integer between 1 and 10.")
     lim = min(10, lim)
     require_config(cfg)
-    active = resolve_active(cfg)
     body = {"query": q, "limit": lim}
     if quiet:
         body["quiet"] = True
-    st, data = gateway_api(cfg, active, "POST", "/web-search", body, timeout=30)
+    _active, st, data = _call_gateway_with_active_cache(
+        cfg,
+        "POST",
+        "/web-search",
+        body,
+        timeout=30,
+        active=active,
+        idempotent=True,
+    )
     if st != 200 or not isinstance(data, dict):
         raise CloudDiveError(f"/web-search failed: HTTP {st} {data}")
     return data
 
 
-def op_browser(cfg, payload, out_path=None):
+def op_browser(cfg, payload, out_path=None, *, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
-    st, data = gateway_api(cfg, active, "POST", "/browser", {"args": payload}, timeout=180)
+    active, st, data = _call_gateway_with_active_cache(
+        cfg,
+        "POST",
+        "/browser",
+        {"args": payload},
+        timeout=180,
+        active=active,
+        idempotent=False,
+    )
     if st == 409:
         raise CloudDiveError(
             f"/browser blocked by human control (HTTP 409): {data.get('error', 'handoff')}",
@@ -10680,12 +10987,19 @@ def op_browser(cfg, payload, out_path=None):
     return data
 
 
-def op_control(cfg, owner):
+def op_control(cfg, owner, *, active=None):
     require_config(cfg)
     if owner not in ("user", "agent"):
         raise CloudDiveError("owner must be 'user' or 'agent'.")
-    active = resolve_active(cfg)
-    st, data = gateway_api(cfg, active, "POST", "/control", {"control": owner}, timeout=30)
+    _active, st, data = _call_gateway_with_active_cache(
+        cfg,
+        "POST",
+        "/control",
+        {"control": owner},
+        timeout=30,
+        active=active,
+        idempotent=True,
+    )
     if st != 200:
         raise CloudDiveError(f"/control failed: HTTP {st} {data}")
     return data
@@ -10716,6 +11030,7 @@ def op_wait_control(
     include_page=True,
     slice_ms=25000,
     poll_interval=1.0,
+    active=None,
 ):
     require_config(cfg)
     if until not in ("agent", "user"):
@@ -10729,7 +11044,7 @@ def op_wait_control(
     if after_revision is not None:
         after_revision = int(after_revision)
 
-    active = resolve_active(cfg)
+    active = active if active is not None else resolve_active(cfg)
     started = time.monotonic()
     deadline = started + total_timeout
     fallback_polling = False
@@ -10776,10 +11091,16 @@ def op_wait_control(
                     f"/control/wait?{query}",
                     timeout=(chunk_ms / 1000.0) + 15,
                 )
-            except CloudDiveError:
+            except CloudDiveError as err:
+                if isinstance(active, dict) and active.get("_from_cache") and _is_stale_gateway_network_error(err):
+                    invalidate_active_cache(cfg)
+                    active = resolve_active(cfg, use_cache=False)
+                    consecutive_errors = 0
+                    continue
                 consecutive_errors += 1
                 if consecutive_errors >= 3:
-                    active = resolve_active(cfg)
+                    invalidate_active_cache(cfg)
+                    active = resolve_active(cfg, use_cache=False)
                     consecutive_errors = 0
                 sleep_s = min(1.5, max(0.05, deadline - time.monotonic()))
                 if sleep_s > 0:
@@ -10787,6 +11108,11 @@ def op_wait_control(
                 continue
 
             if st == 404:
+                if isinstance(active, dict) and active.get("_from_cache") and _is_stale_gateway_response(st, data, allow_404=True):
+                    invalidate_active_cache(cfg)
+                    active = resolve_active(cfg, use_cache=False)
+                    consecutive_errors = 0
+                    continue
                 fallback_polling = True
                 consecutive_errors = 0
                 continue
@@ -10795,9 +11121,15 @@ def op_wait_control(
             if st in (400, 403):
                 raise CloudDiveError(f"/control/wait failed: HTTP {st} {data}")
             if st != 200 or not isinstance(data, dict):
+                if isinstance(active, dict) and active.get("_from_cache") and _is_stale_gateway_response(st, data, allow_404=False):
+                    invalidate_active_cache(cfg)
+                    active = resolve_active(cfg, use_cache=False)
+                    consecutive_errors = 0
+                    continue
                 consecutive_errors += 1
                 if consecutive_errors >= 3:
-                    active = resolve_active(cfg)
+                    invalidate_active_cache(cfg)
+                    active = resolve_active(cfg, use_cache=False)
                     consecutive_errors = 0
                 sleep_s = min(1.5, max(0.05, deadline - time.monotonic()))
                 if sleep_s > 0:
@@ -10805,6 +11137,7 @@ def op_wait_control(
                 continue
 
             consecutive_errors = 0
+            _remember_active_cache(cfg, active)
             user_ctrl = bool(data.get("userControl"))
             ctrl_name = data.get("control") or ("user" if user_ctrl else "agent")
             rev = data.get("revision")
@@ -10831,7 +11164,8 @@ def op_wait_control(
         except CloudDiveError:
             consecutive_errors += 1
             if consecutive_errors >= 3:
-                active = resolve_active(cfg)
+                invalidate_active_cache(cfg)
+                active = resolve_active(cfg, use_cache=False)
                 consecutive_errors = 0
             sleep_s = min(float(poll_interval), max(0.05, deadline - time.monotonic()))
             if sleep_s > 0:
@@ -10842,6 +11176,7 @@ def op_wait_control(
             raise CloudDiveError("Unauthorized calling /status during control wait fallback.")
         if st == 200 and isinstance(data, dict):
             consecutive_errors = 0
+            _remember_active_cache(cfg, active)
             ctrl = data.get("control") or {}
             user_ctrl = bool(ctrl.get("userControl"))
             rev = int(ctrl.get("revision", 0))
@@ -10866,10 +11201,17 @@ def op_wait_control(
     }
 
 
-def op_desktop(cfg, payload, out_path=None):
+def op_desktop(cfg, payload, out_path=None, *, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
-    st, data = gateway_api(cfg, active, "POST", "/desktop", {"args": payload}, timeout=180)
+    active, st, data = _call_gateway_with_active_cache(
+        cfg,
+        "POST",
+        "/desktop",
+        {"args": payload},
+        timeout=180,
+        active=active,
+        idempotent=False,
+    )
     if st == 409:
         raise CloudDiveError(
             f"/desktop blocked by human control (HTTP 409): {data.get('error', 'handoff')}",
@@ -10894,16 +11236,21 @@ def op_desktop(cfg, payload, out_path=None):
     return data
 
 
-def op_overlay(cfg, method="POST", payload=None, item_id=None):
+def op_overlay(cfg, method="POST", payload=None, item_id=None, *, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
     if method == "GET":
-        st, data = gateway_api(cfg, active, "GET", "/overlay", timeout=15)
+        _active, st, data = _call_gateway_with_active_cache(
+            cfg, "GET", "/overlay", timeout=15, active=active, idempotent=True
+        )
     elif method == "DELETE":
         path = f"/overlay?id={urllib.parse.quote(str(item_id), safe='')}" if item_id else "/overlay"
-        st, data = gateway_api(cfg, active, "DELETE", path, timeout=15)
+        _active, st, data = _call_gateway_with_active_cache(
+            cfg, "DELETE", path, timeout=15, active=active, idempotent=True
+        )
     else:
-        st, data = gateway_api(cfg, active, "POST", "/overlay", payload, timeout=15)
+        _active, st, data = _call_gateway_with_active_cache(
+            cfg, "POST", "/overlay", payload, timeout=15, active=active, idempotent=True
+        )
     if st != 200:
         raise CloudDiveError(f"/overlay failed: HTTP {st} {data}")
     return data
@@ -11011,6 +11358,11 @@ def ensure_orca_viewer_tab(viewer_url, base_url, split="right"):
     return {"ok": True, "mode": "orca-tab", "reused": False}
 
 
+def _is_not_running_error(err):
+    msg = str(err or "")
+    return bool(re.search(r"No running (?:GitHub Codespace|workspace)", msg, re.I))
+
+
 def op_handoff(
     cfg,
     *,
@@ -11041,18 +11393,39 @@ def op_handoff(
         active = resolve_active(cfg)
         started_new = True
 
+    def _refresh_handoff_active(cur):
+        latest = _get_cached_active(cfg)
+        if latest and latest.get("base_url"):
+            # Strip _from_cache only when cur itself wasn't cached or after a confirmed live call.
+            return {k: v for k, v in latest.items() if k != "_from_cache"}
+        return cur
+
+    def _wake_and_rebind():
+        nonlocal active, started_new
+        invalidate_active_cache(cfg)
+        if log_stderr:
+            print("Cached CloudDive workspace is no longer running; waking workspace automatically...", file=sys.stderr)
+        op_up(cfg, wait=300, log_stderr=log_stderr)
+        active = resolve_active(cfg)
+        started_new = True
+
     navigated_url = None
     if url and str(url).strip():
         target_url = str(url).strip()
         try:
-            op_browser(cfg, {"action": "open", "url": target_url})
+            op_browser(cfg, {"action": "open", "url": target_url}, active=active)
         except CloudDiveError as err:
+            if isinstance(active, dict) and active.get("_from_cache") and _is_not_running_error(err):
+                _wake_and_rebind()
+                op_browser(cfg, {"action": "open", "url": target_url}, active=active)
             # If a previous session left human control active, reclaim briefly to navigate before handing back.
-            if "409" in str(err) or "human" in str(err).lower() or err.exit_code == 125:
-                op_control(cfg, "agent")
-                op_browser(cfg, {"action": "open", "url": target_url})
+            elif "409" in str(err) or "human" in str(err).lower() or err.exit_code == 125:
+                active = _refresh_handoff_active(active)
+                op_control(cfg, "agent", active=active)
+                op_browser(cfg, {"action": "open", "url": target_url}, active=active)
             else:
                 raise
+        active = _refresh_handoff_active(active)
         navigated_url = target_url
 
     handoff_id = "handoff-callout"
@@ -11068,10 +11441,18 @@ def op_handoff(
         "text": callout_text,
         "ttlMs": 0,
     }
-    op_overlay(cfg, method="POST", payload=callout_payload)
+    try:
+        op_overlay(cfg, method="POST", payload=callout_payload, active=active)
+    except CloudDiveError as err:
+        if isinstance(active, dict) and active.get("_from_cache") and _is_not_running_error(err):
+            _wake_and_rebind()
+            op_overlay(cfg, method="POST", payload=callout_payload, active=active)
+        else:
+            raise
+    active = _refresh_handoff_active(active)
 
-    ctrl = op_control(cfg, "user")
-    viewer_info = op_viewer(cfg)
+    ctrl = op_control(cfg, "user", active=active)
+    viewer_info = op_viewer(cfg, active=active)
     viewer_url = viewer_info.get("viewerUrl", "")
 
     viewer_opened = None
@@ -11097,11 +11478,12 @@ def op_handoff(
             "elapsedMs": round((time.monotonic() - started) * 1000),
         }
 
-    wait_res = op_wait_control(cfg, until="agent", timeout=timeout, include_page=True)
+    wait_res = op_wait_control(cfg, until="agent", timeout=timeout, include_page=True, active=active)
+    active = _refresh_handoff_active(active)
     overlay_cleared = False
     if wait_res.get("matched") and not keep_overlay:
         try:
-            op_overlay(cfg, method="DELETE", item_id=handoff_id)
+            op_overlay(cfg, method="DELETE", item_id=handoff_id, active=active)
             overlay_cleared = True
         except Exception:
             overlay_cleared = False
@@ -11124,10 +11506,17 @@ def op_handoff(
     }
 
 
-def op_viewer(cfg, *, embed=False, mode=None):
+def op_viewer(cfg, *, embed=False, mode=None, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
-    st, data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+    active, st, data = _call_gateway_with_active_cache(
+        cfg,
+        "POST",
+        "/viewer-ticket",
+        {},
+        timeout=30,
+        active=active,
+        idempotent=True,
+    )
     if st != 200:
         raise CloudDiveError(f"/viewer-ticket failed: HTTP {st} {data}")
     viewer_path = data.get("viewerPath", "")
@@ -11145,72 +11534,74 @@ def op_viewer(cfg, *, embed=False, mode=None):
     return data
 
 
-def op_packages_list(cfg):
+def op_packages_list(cfg, *, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
-    st, data = gateway_api(cfg, active, "GET", "/packages", timeout=30)
+    _active, st, data = _call_gateway_with_active_cache(
+        cfg, "GET", "/packages", timeout=30, active=active, idempotent=True
+    )
     if st != 200 or not data.get("ok"):
         raise CloudDiveError(f"/packages failed: HTTP {st} {data}")
     return data
 
 
-def op_install(cfg, specs, *, persist=True):
+def op_install(cfg, specs, *, persist=True, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
     cleaned = [str(s).strip() for s in (specs if isinstance(specs, (list, tuple)) else [specs]) if str(s).strip()]
     if not cleaned:
         raise CloudDiveError("Pass at least one package spec (e.g. apt:htop, pip:rich, npm:cowsay).")
-    st, data = gateway_api(
+    _active, st, data = _call_gateway_with_active_cache(
         cfg,
-        active,
         "POST",
         "/packages/install",
         {"specs": cleaned, "persist": bool(persist)},
         timeout=360,
+        active=active,
+        idempotent=False,
     )
     if st != 200 or not data.get("ok"):
         raise CloudDiveError(f"/packages/install failed: HTTP {st} {data}")
     return data
 
 
-def op_packages_remove(cfg, specs, *, uninstall=False):
+def op_packages_remove(cfg, specs, *, uninstall=False, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
     cleaned = [str(s).strip() for s in (specs if isinstance(specs, (list, tuple)) else [specs]) if str(s).strip()]
     if not cleaned:
         raise CloudDiveError("Pass at least one package spec to remove.")
-    st, data = gateway_api(
+    _active, st, data = _call_gateway_with_active_cache(
         cfg,
-        active,
         "POST",
         "/packages/remove",
         {"specs": cleaned, "uninstall": bool(uninstall)},
         timeout=240,
+        active=active,
+        idempotent=False,
     )
     if st != 200 or not data.get("ok"):
         raise CloudDiveError(f"/packages/remove failed: HTTP {st} {data}")
     return data
 
 
-def op_packages_sync(cfg):
+def op_packages_sync(cfg, *, active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
-    st, data = gateway_api(cfg, active, "POST", "/packages/sync", {}, timeout=360)
+    _active, st, data = _call_gateway_with_active_cache(
+        cfg, "POST", "/packages/sync", {}, timeout=360, active=active, idempotent=False
+    )
     if st != 200 or not data.get("ok"):
         raise CloudDiveError(f"/packages/sync failed: HTTP {st} {data}")
     return data
 
 
-def op_save(cfg, *, restart_chrome=True, force=False, reason="manual"):
+def op_save(cfg, *, restart_chrome=True, force=False, reason="manual", active=None):
     require_config(cfg)
-    active = resolve_active(cfg)
-    st, data = gateway_api(
+    _active, st, data = _call_gateway_with_active_cache(
         cfg,
-        active,
         "POST",
         "/save",
         {"reason": reason, "force": bool(force), "restartChrome": bool(restart_chrome), "willShutdown": False},
         timeout=360,
+        active=active,
+        idempotent=False,
     )
     if st != 200 or not data.get("ok"):
         raise CloudDiveError(f"/save failed: HTTP {st} {data}")
@@ -11219,12 +11610,14 @@ def op_save(cfg, *, restart_chrome=True, force=False, reason="manual"):
 
 def op_down(cfg, *, no_save=False, keep_record=False, force=False, log_stderr=False):
     require_config(cfg)
-    return get_backend(cfg).down(
+    res = get_backend(cfg).down(
         no_save=no_save,
         keep_record=keep_record,
         force=force,
         log_stderr=log_stderr,
     )
+    invalidate_active_cache(cfg)
+    return res
 
 
 def op_archives(cfg):

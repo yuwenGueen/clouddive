@@ -1,0 +1,30 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "clouddive",
+  "displayName": "CloudDive",
+  "version": "1.0.0",
+  "description": "On-demand cloud Linux desktop & headed Chrome on CNB or GitHub Codespaces, with encrypted snapshots, live overlays, and one-step human handoff.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Launch my CloudDive cloud desktop, open a web portal, and hand control to me whenever login or QR scan is needed",
+    "Use the CloudDive cloud browser to compare these pages across sites and summarize key findings with links",
+    "Clone and test a GitHub repo inside my isolated CloudDive Linux sandbox without touching my local machine"
+  ],
+  "author": {
+    "name": "CloudDive Contributors",
+    "url": "https://github.com/yuwenGueen/clouddive"
+  },
+  "homepage": "https://github.com/yuwenGueen/clouddive",
+  "repository": "https://github.com/yuwenGueen/clouddive",
+  "license": "MIT",
+  "keywords": [
+    "clouddive",
+    "cloud-desktop",
+    "linux",
+    "browser-automation",
+    "sandbox",
+    "cnb",
+    "codespaces",
+    "mcp"
+  ]
+}

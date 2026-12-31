@@ -1,0 +1,47 @@
+{
+  "name": "clouddive",
+  "version": "0.6.1",
+  "description": "On-demand cloud Linux desktop and headed Chrome on CNB or GitHub Codespaces, with encrypted snapshots, live overlays, and human handoff.",
+  "author": {
+    "name": "CloudDive Contributors",
+    "url": "https://github.com/yuwenGueen/clouddive"
+  },
+  "homepage": "https://github.com/yuwenGueen/clouddive",
+  "repository": "https://github.com/yuwenGueen/clouddive",
+  "license": "MIT",
+  "keywords": [
+    "clouddive",
+    "cloud-desktop",
+    "linux",
+    "browser-automation",
+    "sandbox",
+    "cnb",
+    "codespaces",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "CloudDive",
+    "shortDescription": "On-demand cloud Linux desktop and Chrome browser",
+    "longDescription": "Run an isolated cloud Linux desktop with headed Chrome on CNB or GitHub Codespaces. Keep logins across runs with encrypted snapshots, annotate steps on screen, and hand control to a human whenever QR login or CAPTCHA appears.",
+    "developerName": "CloudDive Contributors",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Launch my CloudDive desktop, open a web portal, and hand control to me if login or QR scan is needed.",
+      "Use the CloudDive cloud browser to compare these pages across sites and summarize the differences with links.",
+      "Clone and test this GitHub repo inside my isolated CloudDive Linux sandbox without touching my local machine."
+    ],
+    "brandColor": "#1949E7",
+    "logo": "./assets/clouddive-mark.png",
+    "composerIcon": "./assets/clouddive-mark.svg",
+    "websiteURL": "https://github.com/yuwenGueen/clouddive",
+    "supportURL": "https://github.com/yuwenGueen/clouddive/issues"
+  }
+}

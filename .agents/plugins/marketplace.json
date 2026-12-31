@@ -1,0 +1,23 @@
+{
+  "name": "clouddive",
+  "interface": {
+    "displayName": "CloudDive"
+  },
+  "plugins": [
+    {
+      "name": "clouddive",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-clouddive"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE",
+        "products": [
+          "CODEX"
+        ]
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

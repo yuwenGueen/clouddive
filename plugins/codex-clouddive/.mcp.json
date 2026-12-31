@@ -1,0 +1,29 @@
+{
+  "mcpServers": {
+    "clouddive": {
+      "command": "node",
+      "args": [
+        "./scripts/launch-mcp.mjs"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "CLOUDDIVE_BIN",
+        "CLOUDDIVE_PYTHON",
+        "CLOUDDIVE_HOME",
+        "CLOUDDIVE_CONFIG_DIR",
+        "CLOUDDIVE_CONFIG_FILE",
+        "CLOUDDIVE_PROJECT",
+        "CLOUDDIVE_PROFILE",
+        "CLOUDDIVE_BACKEND",
+        "CLOUDDIVE_REPO",
+        "CNB_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "CLOUDDIVE_API_TOKEN",
+        "CLOUDDIVE_ARCHIVE_KEY"
+      ],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 600
+    }
+  }
+}
